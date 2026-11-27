@@ -1065,6 +1065,10 @@ PAGES = {
             ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
              "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
              "is shown in English.", None),
+            # (port/linux/game/subtitles.c's plate)
+            ("SUBTITLE PLATE", "display.subtitles_plate", [("STANDARD", "standard"), ("SOLID", "solid"), ("NONE", "none")],
+             "The dark plate behind a subtitle. Standard is see-through; Solid is opaque for the clearest reading; "
+             "None draws only the text and its outline.", None),
             (SECTION, "ADVANCED AUDIO"),
             # (port/linux/src/dsound_sdl.c's stereo spread)
             ("STEREO SPREAD", "audio.stereo_spread", STEREO_SPREADS,
@@ -2910,6 +2914,9 @@ SETTINGS_NOT_IN_VR = {"menu_cursor", "gamma"}
 # gyroscope connected), weapon_held (in a game, a weapon held: Weapon
 # Position's THIS WEAPON rows); "!" not, "+" and, a space or.
 SETTINGS_ROW_WHEN = {
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "subtitles_plate": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",

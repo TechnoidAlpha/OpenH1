@@ -170,7 +170,13 @@
 			<choice shown="TRAD. CHINESE" value="chinese"/>
 			<choice shown="SIMP. CHINESE" value="chinese_simplified"/>
 		</row>
-		<section key="section_3" title="ADVANCED AUDIO"/>
+		<row key="subtitles_plate" kind="choice" setting="display.subtitles_plate" label="SUBTITLE PLATE" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="standard solid" when="goat_menus">
+			<help>The dark plate behind a subtitle. Standard is see-through; Solid is opaque for the clearest reading; None draws only the text and its outline.</help>
+			<choice shown="STANDARD" value="standard"/>
+			<choice shown="SOLID" value="solid"/>
+			<choice shown="NONE" value="none"/>
+		</row>
+		<section key="section_4" title="ADVANCED AUDIO"/>
 		<row key="stereo_spread" kind="slider" setting="audio.stereo_spread" label="STEREO SPREAD" crumb="AUDIO › SUBTITLES &amp; MORE" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
 			<help>How wide stereo sounds from mods and custom maps are heard: left and right from either side, narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.</help>
 		</row>
