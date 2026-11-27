@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Settings' LICENSES (docs/menu_screens.md, "Licenses"), as PROFILES' ABOUT's LICENSES › opens it (its
+stand-in screens/licenses). The tall layout: GOAT H1's own license and those of the software and fonts this build
+carries in the table at the left (the row source licenses.list, this platform's: tools/license_texts.py), each its
+kind, and in the panel the chosen one's: its name, kind and what it is for. READ (A on a row or on the panel) opens its
+text, screens/license_text.xml. B goes back. Its words: port/linux/src/licenses_page.c. -->
+<screen name="licenses">
+	<header title="LICENSES" detail="{licenses.detail}"/>
+	<table source="licenses.list" do="licenses open">
+		<column id="license" label="LICENSE" width="240" title-width="96" grow="88" touch="12 7 236 0 88"/>
+		<column id="kind" label="KIND" width="144" grow="56" align="right" touch="248 7 104 88 56"/>
+	</table>
+	<panel>
+		<heading text="{licenses.heading}" lines="2"/>
+		<text text="{licenses.kind}" lines="2"/>
+		<text text="{licenses.about}" lines="4"/>
+		<button key="accept" label="READ" do="licenses open"/>
+	</panel>
+	<buttons>
+		<button key="back" label="BACK"/>
+	</buttons>
+</screen>

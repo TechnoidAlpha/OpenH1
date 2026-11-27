@@ -42,6 +42,7 @@ kept on the item of the same id.
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
 #include "../src/dlss_addon.h" /* port: port/linux/src/dlss_addon.c */
 #include "../src/game_data_page.h" /* port: port/linux/src/game_data_page.c */
+#include "../src/licenses_page.h" /* port: port/linux/src/licenses_page.c */
 #include "custom_edition_maps.h"
 #include "mcc_maps.h"
 
@@ -345,6 +346,8 @@ static boolean screen_call_goat(struct widget_instance *widget, struct event_rec
 	boolean *deleted);
 static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
 static short screen_action_row = NONE;
@@ -569,6 +572,12 @@ static struct screen_action const screen_actions[] =
 	pinned or not) */
 	{ "checkpoints play", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
 	{ "checkpoints pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
+	/* (Settings' LICENSES, screens/licenses.xml and license_text.xml
+	(port/linux/src/licenses_page.c): the row's license's text opened, its
+	lines paged) */
+	{ "licenses open", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
+	{ "licenses page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
+	{ "licenses page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
 };
 
 static char const *const screen_action_names[] =
@@ -596,6 +605,7 @@ static char const *const screen_action_names[] =
 	"goat tab display", "goat tab graphics", "goat tab audio", "goat tab controls", "goat tab gameplay",
 	"goat tab system", "goat row", "goat left", "goat right", "goat apply", "goat cancel",
 	"goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
+	"licenses open", "licenses page up", "licenses page down",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -647,6 +657,7 @@ static char const *const screen_binding_names[] =
 	"checkpoints.when", "checkpoints.players", "checkpoints.kind", "checkpoints.unavailable", "checkpoints.available",
 	"checkpoints.pinned", "checkpoints.pin", "checkpoints.chosen", "checkpoints.shot", "checkpoints.title",
 	"checkpoints.play",
+	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -663,6 +674,8 @@ static struct menu_table_source const *const screen_sources[] =
 	&game_data_page_source,
 	&pc_menu_goat_source,
 	&pc_menu_checkpoint_source,
+	&licenses_list_source,
+	&licenses_text_source,
 };
 
 static char const *const screen_source_names[] =
@@ -678,6 +691,8 @@ static char const *const screen_source_names[] =
 	"data.sources",
 	"goat.rows",
 	"checkpoints",
+	"licenses.list",
+	"licenses.text",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -737,6 +752,9 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
 	if (!strncmp(name, "checkpoints.", 12))
 		return pc_menu_checkpoint_value(name, value, size);
+	/* (Settings' LICENSES': port/linux/src/licenses_page.c) */
+	if (!strncmp(name, "licenses.", 9))
+		return licenses_page_value(name, value, size);
 	/* (Stick Test's: the sticks' readings and drift, stick_test_menu.inc) */
 	if (!strncmp(name, "stick.", 6))
 		return pc_menu_stick_value(name, value, size);
@@ -899,6 +917,11 @@ static struct screen_place const screen_places[] =
 	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints,
 	checkpoint_menu.inc) */
 	{ "checkpoints", "screens\\checkpoints", NULL, NULL },
+	/* (Settings' LICENSES, as PROFILES' ABOUT's LICENSES › opens it: the
+	licenses this build carries, and the one chosen's text, as the list's
+	A opens it: licenses_page.c) */
+	{ "licenses", "screens\\licenses", NULL, NULL },
+	{ "license_text", "screens\\license_text", NULL, NULL },
 	/* (the on-screen keyboard, a pop-up: keyboard.c opens it, reads its
 	input each frame it is drawn and takes every event of its own) */
 	{ "keyboard", "screens\\keyboard", keyboard_frame, NULL, NULL, keyboard_event, keyboard_screen_closed },
@@ -3053,6 +3076,24 @@ static boolean screen_call_game_data(struct widget_instance *widget, struct even
 	(void)event;
 	*deleted = FALSE;
 	return game_data_page_action(name, screen_action_row) != 0;
+}
+
+/* Settings' LICENSES' actions (port/linux/src/licenses_page.c), the row
+given: the row's license's text opened in screens/license_text.xml */
+static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int open_deleted = FALSE;
+
+	*deleted = FALSE;
+	if (!licenses_page_action(name, screen_action_row))
+		return FALSE;
+	if (!strcmp(name, "licenses open"))
+	{
+		menu_screen_open_named(widget, event, "license_text", &open_deleted);
+		*deleted = open_deleted != 0;
+	}
+	return TRUE;
 }
 
 /* the lobby's actions of C's own (menu_functions.c's lobby_menu.inc), the

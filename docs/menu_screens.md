@@ -938,6 +938,19 @@ are in use while the game runs, so their COPY AGAIN asks for the maps screen at 
 (`map_sources_request`); MCC's LOOK AGAIN finds the packages put in mcc_maps since. Its words and states are
 port/linux/src/game_data_page.c's.
 
+## Licenses
+
+`screens/licenses.xml` (its stand-in `screens/licenses`) is Settings' LICENSES, which PROFILES' ABOUT's LICENSES ›
+opens. The table, the row source `licenses.list`, is GOAT H1's own license first and then those of the software and
+fonts this build carries, each its kind: exactly the notices `tools/linux_package.py` ships beside the game on this
+platform, each text reflowed to the column by `tools/license_texts.py` and embedded by `tools/embed_assets.py`
+(`licenses_embedded`, with the platforms whose builds carry it). A license that the releases carry and
+`license_texts.py` does not name fails the build. The panel is the chosen row's (`licenses.heading`,
+`licenses.kind`, `licenses.about`), and READ (`licenses open`, A on a row or the panel) opens
+`screens/license_text.xml`: the license's lines, the row source `licenses.text`, scrolled as the DLSS add-on's
+license is (left and right page it: `licenses page up`, `licenses page down`). Its words are
+port/linux/src/licenses_page.c's.
+
 ## The pause menu
 
 `screens/pause.xml` (a multiplayer game's) and `screens/pause_campaign.xml`

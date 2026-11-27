@@ -480,6 +480,9 @@
 		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT">
 			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
 		</row>
+		<row key="licenses" kind="link" label="LICENSES ›" crumb="PROFILES › ABOUT" when="goat_menus" open="screens/licenses">
+			<help>GOAT H1's license and those of the software and fonts this build carries, each to read in full.</help>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings cancel" help="Leaves Settings without keeping any change."/>
