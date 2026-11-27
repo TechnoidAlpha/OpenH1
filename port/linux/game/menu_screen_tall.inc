@@ -1782,7 +1782,8 @@ static void tall_bar_arrange(struct screen_tall *tall)
 
 	for (index = 0; tall->bar && index < tall->prompt_count; index++)
 	{
-		if (tall->prompts[index].widget && tall_shown(tall, tall->prompts[index].block))
+		if (tall->prompts[index].widget && !tall->prompts[index].block->key_only &&
+			tall_shown(tall, tall->prompts[index].block))
 			shown |= 1UL << index;
 	}
 	if (tall->bar && shown != tall->bar_shown)
@@ -1842,7 +1843,7 @@ static void tall_build_bar(struct screen_tall *tall, struct menu_screen const *f
 			"main_menu/parts/item_%dx%d", width, touch ? TOUCH_TAP : TALL_PROMPT_HEIGHT);
 		if (button->action)
 			tall_target(tall, prompt->widget, _target_button, NONE, button->action);
-		if (tall_prompt_right(button))
+		if (tall_prompt_right(button) && !button->key_only)
 			last_right = count;
 		count++;
 	}
@@ -3062,7 +3063,8 @@ static void tall_bar_frame(struct screen_tall *tall)
 
 		if (!prompt->widget)
 			continue;
-		prompt->widget->visible = tall_shown(tall, prompt->block);
+		/* (a key-only button's key works, but it is never drawn) */
+		prompt->widget->visible = !prompt->block->key_only && tall_shown(tall, prompt->block);
 		tall_text(tall, prompt->block->label, label, sizeof(label));
 		snprintf(text, sizeof(text), touch ? "%s%s" : "%s %s", touch ? "" : tall_key_picture(prompt->key), label);
 		tall_text_set(prompt->widget, text);
@@ -3625,7 +3627,8 @@ static boolean tall_key(struct screen_open *open, struct widget_instance *screen
 		{
 			struct screen_prompt *prompt = prompts[index];
 
-			if (!prompt->widget || !prompt->block || !prompt->block->action || !prompt->widget->visible ||
+			if (!prompt->widget || !prompt->block || !prompt->block->action ||
+				!(prompt->widget->visible || (prompt->block->key_only && tall_shown(tall, prompt->block))) ||
 				(prompt->widget->parent && !prompt->widget->parent->visible) ||
 				tall_key_button(prompt->key) != button || !strcmp(prompt->key, "accept"))
 			{

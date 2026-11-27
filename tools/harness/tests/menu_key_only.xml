@@ -1,0 +1,13 @@
+<!-- a fixture, not a screen of the game's: a tall screen's bar with BACK
+drawn, and Y's QUIT a key alone (key-only="true"), which works but is never
+drawn and takes no place in the bar -->
+<screen name="key_only" background="tall">
+	<header title="KEY ONLY"/>
+	<table source="profile.colors">
+		<column id="name" kind="strong" width="374"/>
+	</table>
+	<buttons>
+		<button key="back" label="BACK" do="back"/>
+		<button key="y" label="QUIT" do="quit" key-only="true"/>
+	</buttons>
+</screen>
