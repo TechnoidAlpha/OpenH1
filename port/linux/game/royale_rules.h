@@ -67,6 +67,9 @@ struct royale_rules_settings
 	short endgame_squads;
 	/* INSERTION skipped (no insertion lane): everyone starts ALIVE */
 	boolean skip_insertion;
+	/* (Glassed's) no downs: a lethal hit kills, as it does a slot with no
+	squadmate standing */
+	boolean no_downs;
 };
 
 struct royale_rules_slot

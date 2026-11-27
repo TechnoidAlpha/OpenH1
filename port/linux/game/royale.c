@@ -457,6 +457,8 @@ static void royale_settings_build(
 	royale.settings.endgame_squads = ROYALE_ENDGAME_SQUADS;
 	royale.test_end_ticks = royale_debug_seconds("HALO_ROYALE_TEST_END", 0) * TICKS_PER_SECOND;
 	royale.settings.skip_insertion = !royale_insertion_running();
+	/* (Glassed's rules) */
+	royale.settings.no_downs = royale_glassed();
 }
 
 /* the map's name without its folders ("levels\b30\b30": "b30") */
@@ -1012,7 +1014,7 @@ boolean royale_absorb_lethal_damage(
 	{
 		/* (a client's prediction, by the host's own rule on the host's
 		state; its kill comes from the host if they die) */
-		downed = royale_rules_can_be_downed(&royale.rules, slot);
+		downed = !royale.settings.no_downs && royale_rules_can_be_downed(&royale.rules, slot);
 	}
 	else
 	{

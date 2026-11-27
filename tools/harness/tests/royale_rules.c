@@ -255,6 +255,53 @@ static void case_downed_rule(void)
 	}
 }
 
+/* Glassed's no downs: a lethal hit never downs, whatever the squadmate's
+state, and the death goes on to the gulag, else out */
+static void case_no_downs(void)
+{
+	static byte const mate_states[] = { ROYALE_RULES_ALIVE, ROYALE_RULES_FALLING, ROYALE_RULES_IN_PELICAN,
+		ROYALE_RULES_GULAG, ROYALE_RULES_DOWNED, ROYALE_RULES_SPECTATING, ROYALE_RULES_ELIMINATED };
+	struct royale_rules_settings glassed = settings;
+	long a = 0;
+	long mate;
+	long enemy;
+	unsigned index;
+
+	glassed.no_downs = TRUE;
+	start(6, 3);
+	mate = royale_rules_squadmate(&rules, a);
+	enemy = enemy_of(a);
+	CHECK(mate != NONE && enemy != NONE, "no squadmate or enemy");
+	for (index = 0; index < sizeof(mate_states); index++)
+	{
+		struct royale_rules copy;
+
+		rules.slots[mate].state = mate_states[index];
+		copy = rules;
+		CHECK(!royale_rules_lethal(&copy, &glassed, a, enemy), "downed with no downs (squadmate in state %d)",
+			mate_states[index]);
+		CHECK(copy.slots[a].state == ROYALE_RULES_ALIVE, "state %d after a lethal hit with no downs",
+			copy.slots[a].state);
+	}
+	/* (the death: the gulag's, else out watching the squadmate) */
+	start(6, 3);
+	mate = royale_rules_squadmate(&rules, a);
+	enemy = enemy_of(a);
+	gulag_takes = 1;
+	CHECK(!royale_rules_lethal(&rules, &glassed, a, enemy), "downed with no downs");
+	royale_rules_died(&rules, &glassed, a, enemy, gulag);
+	CHECK(rules.slots[a].state == ROYALE_RULES_GULAG && gulag_calls == 1, "state %d after the death (gulag asked %d)",
+		rules.slots[a].state, gulag_calls);
+	CHECK(rules.slots[enemy].kills == 1, "the killer has %d kills", rules.slots[enemy].kills);
+	CHECK(!royale_rules_lethal(&rules, &glassed, mate, enemy), "the squadmate downed with no downs");
+	royale_rules_died(&rules, &glassed, mate, enemy, gulag);
+	CHECK(rules.slots[mate].state == ROYALE_RULES_ELIMINATED || rules.slots[mate].state == ROYALE_RULES_SPECTATING,
+		"the squadmate's state %d", rules.slots[mate].state);
+	/* (Royale's rule, the same squads: downed) */
+	start(6, 3);
+	CHECK(royale_rules_lethal(&rules, &settings, a, enemy_of(a)), "Royale's settings did not down");
+}
+
 /* the lanes move only what they may: a landing never stands the downed nor
 brings back one out */
 static void case_lane_states(void)
@@ -449,6 +496,8 @@ int main(int argc, char **argv)
 		case_network();
 	else if (!strcmp(name, "take"))
 		case_take();
+	else if (!strcmp(name, "no-downs"))
+		case_no_downs();
 	else
 		return 2;
 	return 0;

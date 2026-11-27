@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
-         "take"]
+         "take", "no-downs"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -52,6 +52,9 @@ NEGATIVE_CONTROLS = {
                            "return host;"), "take"),
     "gulag-not-told": (("if (gulag && gulag(slot, killer_slot) && !in_gulag)",
                         "if (!in_gulag && gulag && gulag(slot, killer_slot))"), "gulag"),
+    # Glassed's no downs ignored: a lethal hit downs as in Royale
+    "glassed-downs": (("if (settings->no_downs || !royale_rules_can_be_downed(rules, slot))",
+                       "if (!royale_rules_can_be_downed(rules, slot))"), "no-downs"),
 }
 
 

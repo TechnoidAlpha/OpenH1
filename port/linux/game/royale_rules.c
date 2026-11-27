@@ -15,7 +15,7 @@ Royale's rules as a state machine of plain data (royale_rules.h):
   after settings->results_ticks.
 
 A lethal hit downs an ALIVE slot (its unit kept, crawling) instead of
-killing it; downed, it bleeds out over settings->bleed_out_ticks unless a
+killing it (not with settings->no_downs: Glassed's); downed, it bleeds out over settings->bleed_out_ticks unless a
 squadmate holds a revive for settings->revive_ticks. A downed slot whose
 squad has no one left standing bleeds out at once. A slot that dies (downed,
 in the gulag, or killed outright) goes to the gulag if the gulag lane takes
@@ -303,7 +303,7 @@ boolean royale_rules_lethal(
 {
 	struct royale_rules_slot *entry;
 
-	if (!royale_rules_can_be_downed(rules, slot))
+	if (settings->no_downs || !royale_rules_can_be_downed(rules, slot))
 		return FALSE;
 	entry = &rules->slots[slot];
 	entry->state = ROYALE_RULES_DOWNED;
