@@ -51,6 +51,7 @@ void royale_gulag_queue_reset(
 	{
 		queue->waiting[index] = NONE;
 		queue->used[index] = FALSE;
+		queue->squad[index] = 0xFF;
 	}
 	queue->waiting_count = 0;
 	queue->fighter[0] = NONE;
@@ -89,12 +90,48 @@ static long royale_gulag_queue_pop(
 	return player_index;
 }
 
+/* the line's player at a place, out of it */
+static long royale_gulag_queue_take(
+	struct royale_gulag_queue *queue,
+	short place)
+{
+	long player_index = queue->waiting[place];
+	short index;
+
+	for (index = place + 1; index < queue->waiting_count; index++)
+		queue->waiting[index - 1] = queue->waiting[index];
+	queue->waiting[--queue->waiting_count] = NONE;
+	return player_index;
+}
+
+/* the place of the line's first one's opponent: the first after them who
+is not their squadmate (with no squads, the second), NONE if none (they are
+alone) */
+static short royale_gulag_queue_opponent_place(
+	struct royale_gulag_queue const *queue)
+{
+	byte squad;
+	short index;
+
+	if (queue->waiting_count < 2)
+		return NONE;
+	squad = queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[0])];
+	for (index = 1; index < queue->waiting_count; index++)
+	{
+		if (squad == 0xFF || queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[index])] != squad)
+			return index;
+	}
+	return NONE;
+}
+
 void royale_gulag_queue_step(
 	struct royale_gulag_queue *queue,
 	long alone_limit_ticks,
 	long fight_limit_ticks,
 	struct royale_gulag_event *event)
 {
+	short opponent = royale_gulag_queue_opponent_place(queue);
+
 	event->type = ROYALE_GULAG_EVENT_NONE;
 	event->player[0] = NONE;
 	event->player[1] = NONE;
@@ -111,18 +148,20 @@ void royale_gulag_queue_step(
 			queue->fight_ticks = 0;
 		}
 	}
-	else if (queue->waiting_count >= 2)
+	else if (opponent != NONE)
 	{
-		/* (the two who came first, first on side 0) */
+		/* (the two who came first, first on side 0; in Glassed the second the
+		first after them who is not their squadmate) */
+		queue->fighter[1] = royale_gulag_queue_take(queue, opponent);
 		queue->fighter[0] = royale_gulag_queue_pop(queue);
-		queue->fighter[1] = royale_gulag_queue_pop(queue);
 		queue->fight_ticks = 0;
 		queue->alone_ticks = 0;
 		event->type = ROYALE_GULAG_EVENT_FIGHT;
 		event->player[0] = queue->fighter[0];
 		event->player[1] = queue->fighter[1];
 	}
-	else if (queue->waiting_count == 1)
+	/* (alone in line: no one there, in Glassed, but their squadmate) */
+	else if (queue->waiting_count >= 1)
 	{
 		if (++queue->alone_ticks >= alone_limit_ticks)
 		{
@@ -547,6 +586,13 @@ boolean royale_gulag_player_died(
 			DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));
 		royale_gulag_win(winner);
 		return FALSE;
+	}
+	/* (Glassed's line knows each one's squad: squadmates never fight) */
+	if (royale_glassed() && VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), ROYALE_MAXIMUM_PLAYERS))
+	{
+		short squad = royale_squad_of(player_index);
+
+		royale_gulag.queue.squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] = squad == NONE ? 0xFF : (byte)squad;
 	}
 	return royale_gulag_queue_enter(&royale_gulag.queue, player_index, royale_gulag_open());
 }

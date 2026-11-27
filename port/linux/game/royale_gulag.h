@@ -2,10 +2,11 @@
 
 A player's first death for good sends them to the gulag (once a match, while
 the current phase has it open): a walled 1v1 arena in the map's own BSP.
-Gulag players fight in pairs, in the order they arrived, with a pistol each;
-the first kill wins. The winner redeploys (the insertion lane's
-royale_insertion_redeploy); the loser is eliminated. A player left with no
-opponent for ROYALE_GULAG_ALONE_SECONDS wins by default, and a fight that
+Gulag players fight in pairs, in the order they arrived (never two of a
+squad in Glassed), with a pistol each; the first kill wins. The winner
+redeploys (the insertion lane's royale_insertion_redeploy); the loser is
+eliminated. A player left with no opponent for ROYALE_GULAG_ALONE_SECONDS
+(in Glassed, none but their squadmate) wins by default, and a fight that
 lasts ROYALE_GULAG_FIGHT_SECONDS goes to the healthier fighter. Waiting
 players watch the fight.
 
@@ -44,6 +45,10 @@ struct royale_gulag_queue
 	long fight_ticks;
 	long alone_ticks;
 	boolean used[ROYALE_MAXIMUM_PLAYERS];
+	/* (Glassed's) a player's squad by their absolute index, 0xFF none: a
+	fighter's opponent is the first in line who is not their squadmate.
+	None given (Royale's), anyone fights anyone */
+	byte squad[ROYALE_MAXIMUM_PLAYERS];
 };
 
 void royale_gulag_queue_reset(struct royale_gulag_queue *queue);

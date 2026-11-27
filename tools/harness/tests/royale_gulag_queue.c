@@ -199,6 +199,71 @@ int main(int argc, char **argv)
 			"a player past the limit read");
 		return 0;
 	}
+	/* (Glassed) the squads given: a fighter's opponent is the first in line
+	who is not their squadmate */
+	CASE("squadmates")
+	{
+		queue.squad[1] = queue.squad[2] = 0;
+		queue.squad[3] = 1;
+		enter(P(1));
+		enter(P(2));
+		enter(P(3));
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_FIGHT && event.player[0] == P(1) && event.player[1] == P(3),
+			"the squadmates fought (%d: %ld, %ld)", event.type, event.player[0] & 0xFFFF, event.player[1] & 0xFFFF);
+		CHECK(royale_gulag_queue_place(&queue, P(2)) == 0, "the squadmate left the line");
+		CHECK(royale_gulag_queue_fighter_died(&queue, P(3)) == P(1), "the winner is wrong");
+		/* (left with no one, the squadmate wins by default) */
+		for (tick = 1; tick < ALONE; tick++)
+			CHECK(step().type == ROYALE_GULAG_EVENT_NONE, "an event while the squadmate waits alone");
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_WIN_BY_DEFAULT && event.player[0] == P(2), "no default win (%d)",
+			event.type);
+		/* (the other one first: the same) */
+		royale_gulag_queue_reset(&queue);
+		queue.squad[4] = queue.squad[6] = 2;
+		queue.squad[5] = 3;
+		enter(P(5));
+		enter(P(4));
+		enter(P(6));
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_FIGHT && event.player[0] == P(5) && event.player[1] == P(4),
+			"the first fight is not the first two (%ld, %ld)", event.player[0] & 0xFFFF, event.player[1] & 0xFFFF);
+		CHECK(royale_gulag_queue_fighter_died(&queue, P(5)) == P(4), "the winner is wrong");
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_NONE, "a fight of the squadmate alone (%d)", event.type);
+		return 0;
+	}
+	/* (Glassed) two squadmates alone in line: each alone, Royale's rule */
+	CASE("squadmates-alone")
+	{
+		queue.squad[7] = queue.squad[8] = 5;
+		enter(P(7));
+		enter(P(8));
+		for (tick = 1; tick < ALONE; tick++)
+			CHECK(step().type == ROYALE_GULAG_EVENT_NONE, "an event %d ticks before the default win", ALONE - tick);
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_WIN_BY_DEFAULT && event.player[0] == P(7), "no default win for the first");
+		for (tick = 1; tick < ALONE; tick++)
+			CHECK(step().type == ROYALE_GULAG_EVENT_NONE, "an event %d ticks before the second's default win",
+				ALONE - tick);
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_WIN_BY_DEFAULT && event.player[0] == P(8),
+			"no default win for the second");
+		/* (an enemy come in time is fought) */
+		royale_gulag_queue_reset(&queue);
+		queue.squad[7] = queue.squad[8] = 5;
+		queue.squad[9] = 6;
+		enter(P(7));
+		enter(P(8));
+		for (tick = 1; tick < ALONE; tick++)
+			step();
+		enter(P(9));
+		event = step();
+		CHECK(event.type == ROYALE_GULAG_EVENT_FIGHT && event.player[0] == P(7) && event.player[1] == P(9),
+			"the enemy come in time not fought (%d)", event.type);
+		return 0;
+	}
 	fprintf(stderr, "no case %s\n", case_name);
 	return 2;
 }

@@ -10,10 +10,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["arrival-order", "once-per-match", "win-by-default", "time-up", "leave", "every-player", "network"]
+CASES = ["arrival-order", "once-per-match", "win-by-default", "time-up", "leave", "every-player", "network",
+         "squadmates", "squadmates-alone"]
 
 FUNCTIONS = ["royale_gulag_queue_reset", "royale_gulag_queue_enter", "royale_gulag_queue_pop",
-             "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
+             "royale_gulag_queue_take", "royale_gulag_queue_opponent_place", "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
              "royale_gulag_queue_place", "royale_gulag_queue_fighter_died", "royale_gulag_queue_leave",
              "royale_gulag_queue_slot_byte", "royale_gulag_queue_write", "royale_gulag_queue_read"]
 
@@ -35,6 +36,12 @@ NEGATIVE_CONTROLS = {
     "line-reversed": (("if (player_index != NONE)\n\t\t\tqueue->waiting[queue->waiting_count++] = player_index;",
                        "if (player_index != NONE) { short at; for (at = queue->waiting_count++; at > 0; at--) queue->waiting[at] = queue->waiting[at - 1]; "
                        "queue->waiting[0] = player_index; }"), "network"),
+    # (Glassed) the squads given and not looked at: squadmates paired
+    "squads-ignored": (("squad = queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[0])];", "squad = 0xFF;"),
+                       "squadmates"),
+    # (Glassed) a player with only their squadmate in line never alone: they wait for ever
+    "squadmates-never-alone": (("else if (queue->waiting_count >= 1)", "else if (queue->waiting_count == 1)"),
+                               "squadmates-alone"),
 }
 
 
