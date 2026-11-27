@@ -59,6 +59,14 @@ static const char *config_default_of(const struct config_setting *setting)
 	return setting->default_value;
 }
 
+/* the migration record (port_config.c's, the Settings screen's notice): not
+this test's */
+static void config_note_migration(const char *name, const char *why)
+{
+	(void)name;
+	(void)why;
+}
+
 #include "under_test.inc"
 
 /* the file migrated: its text (NULL: left as it is) */

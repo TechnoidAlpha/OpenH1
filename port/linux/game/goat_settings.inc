@@ -35,6 +35,22 @@ void menu_tags_back(struct widget_instance *widget, struct event_record *event, 
 /* (a row that opens a page: its value "›") */
 #define GOAT_OPENS "\342\200\272"
 
+/* (the notices: goat_notice.inc words them, the hooks at this file's end) */
+#include "goat_notice.inc"
+struct goat_row;
+static void goat_notice_clear(void);
+static void goat_notice_migrated(void);
+static boolean goat_not_saved_stay(void);
+static boolean goat_notice_value(char const *name, char *value, unsigned long size);
+static void goat_notice_help_first(char *value, unsigned long size);
+static void goat_help_more(struct goat_row const *listed, char *value, unsigned long size);
+/* (port_config.h's: whether config.toml sets a setting, why its last write
+failed, and the settings this start carried over from an older version's) */
+int config_is_set(char const *name);
+int config_write_error(void);
+int config_migrations_total(void);
+int config_migration(int index, char const **name, char const **why);
+
 /* the tabs, by their ids (the tab bar's, screens/goat_settings.xml's): each
 the model's screen goat/<id> */
 static char const *const goat_tab_ids[GOAT_TAB_COUNT] =
@@ -477,6 +493,8 @@ static void goat_opened(void)
 	}
 	goat.tab = 0;
 	goat.refocus = TRUE;
+	goat_notice_clear();
+	goat_notice_migrated();
 }
 
 struct menu_table_source const pc_menu_goat_source =
@@ -498,6 +516,8 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 	value[0] = 0;
 	if (!strncmp(name, "goat.keep_", 10))
 		return goat_keep_value(name, value, size);
+	if (goat_notice_value(name, value, size))
+		return value[0] != 0;
 	if (!strcmp(name, "goat.tab"))
 		snprintf(value, size, "%s", goat_tab_ids[PIN(goat.tab, 0, GOAT_TAB_COUNT - 1)]);
 	else if (!strcmp(name, "goat.title"))
@@ -507,6 +527,8 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 		if (listed && listed->row->help)
 			snprintf(value, size, "%s%s%s", listed->row->help, listed->row->note ? "\n\n" : "",
 				listed->row->note ? listed->row->note : "");
+		goat_help_more(listed, value, size);
+		goat_notice_help_first(value, size);
 	}
 	else if (!strcmp(name, "goat.changed"))
 	{
@@ -577,7 +599,8 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 		if (goat_keep_take())
 			goat_keep_hold();
 		settings_pending_write(FALSE);
-		ui_play_audio_feedback_sound(SOUND_FORWARD);
+		if (!goat_not_saved_stay())
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
 		if (goat_keep.count)
 			goat_keep_open(widget, event, deleted);
 		return TRUE;
@@ -641,4 +664,231 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 		return TRUE;
 	}
 	return FALSE;
+}
+
+/* ---- notices (goat_notice.inc words them). APPLY's settings that could
+not be written stay waiting, the band says which, and the help gives the
+cause and fix first. The help gives a row's default and whether the player
+set it, and a value hand-set in config.toml that the row cannot show. The
+first opening after an update says which settings it carried over, and why.
+---- */
+
+/* the band's notice, in the place of the changes' count (empty: none),
+the changes waiting as it was made, and its words first in the help
+(empty: none) */
+static char goat_notice[96];
+static short goat_notice_changes;
+static char goat_notice_help[384];
+
+/* the screen opened: no notice */
+static void goat_notice_clear(void)
+{
+	goat_notice[0] = 0;
+	goat_notice_help[0] = 0;
+}
+
+/* a notice for the band, the changes waiting now its own */
+static void goat_notice_set(char const *text)
+{
+	snprintf(goat_notice, sizeof(goat_notice), "%s", text);
+	goat_notice_help[0] = 0;
+	goat_notice_changes = settings_pending.count;
+}
+
+/* a setting's row's label, the first of the model's rows that sets it
+(NULL: none does) */
+static char const *goat_notice_label(char const *setting)
+{
+	struct halo_menu_model const *model = menu_engine_model();
+	long index;
+
+	for (index = 0; model && index < model->row_count; index++)
+	{
+		struct halo_menu_model_row const *row = &model->rows[index];
+
+		if (row->setting && row->label && !strcmp(row->setting, setting))
+			return row->label;
+	}
+	return NULL;
+}
+
+/* after APPLY's writes: the settings not written kept waiting and the band
+saying so, the cause and fix first in the help; FALSE: all were written */
+static boolean goat_not_saved_stay(void)
+{
+	short index;
+
+	if (!settings_write_failed.count)
+	{
+		goat_notice_clear();
+		return FALSE;
+	}
+	for (index = 0; index < settings_write_failed.count; index++)
+		settings_pending_set(settings_write_failed.entries[index].name, settings_write_failed.entries[index].value);
+	goat_notice_not_saved(settings_write_failed.count, goat_notice_label(settings_write_failed.entries[0].name),
+		goat_notice, sizeof(goat_notice));
+	goat_notice_changes = settings_pending.count;
+	goat_notice_not_saved_help(config_write_error(), goat_notice_help, sizeof(goat_notice_help));
+	platform_log("menus: GOAT settings APPLY: %s (%s)", goat_notice, goat_notice_help);
+	ui_play_audio_feedback_sound(SOUND_ERROR);
+	return TRUE;
+}
+
+/* the band's text while there is a notice (TRUE: goat.pending's); a change
+made since lets it go, the count back */
+static boolean goat_notice_value(char const *name, char *value, unsigned long size)
+{
+	if (goat_notice[0] && settings_pending.count != goat_notice_changes)
+		goat_notice_clear();
+	if (strcmp(name, "goat.pending") || !goat_notice[0])
+		return FALSE;
+	snprintf(value, size, "%s", goat_notice);
+	return TRUE;
+}
+
+/* the help while a notice stands: its words first */
+static void goat_notice_help_first(char *value, unsigned long size)
+{
+	char row_help[1024];
+
+	if (!goat_notice[0] || !goat_notice_help[0])
+		return;
+	snprintf(row_help, sizeof(row_help), "%s", value);
+	snprintf(value, size, "%s%s%s", goat_notice_help, row_help[0] ? " " : "", row_help);
+}
+
+/* the first opening after an update carried settings over from an older
+version's config.toml (port_config.c's config_note_migration): the band says
+so and the help names each and why, until a change is made; once a run */
+static void goat_notice_migrated(void)
+{
+	static boolean shown;
+	int total = config_migrations_total(), index;
+	unsigned long used;
+	char notice[96];
+
+	if (shown || total <= 0)
+		return;
+	shown = TRUE;
+	snprintf(notice, sizeof(notice), "UPDATE CHANGED %d SETTING%s: SEE HELP", total, total == 1 ? "" : "S");
+	goat_notice_set(notice);
+	used = (unsigned long)snprintf(goat_notice_help, sizeof(goat_notice_help),
+		"This version updated your config.toml:");
+	for (index = 0; used < sizeof(goat_notice_help); index++)
+	{
+		char const *name, *why, *label;
+		int written;
+
+		if (!config_migration(index, &name, &why))
+			break;
+		label = goat_notice_label(name);
+		written = snprintf(goat_notice_help + used, sizeof(goat_notice_help) - used, "%s %s: %s",
+			index ? ";" : "", label ? label : name, why);
+		if (written < 0 || used + (unsigned long)written >= sizeof(goat_notice_help))
+		{
+			goat_notice_help[used] = 0;
+			break;
+		}
+		used += (unsigned long)written;
+	}
+	if (index < total && used + 32 < sizeof(goat_notice_help))
+		used += (unsigned long)snprintf(goat_notice_help + used, sizeof(goat_notice_help) - used,
+			"; and %d more in the log", total - index);
+	if (used + 1 < sizeof(goat_notice_help))
+		snprintf(goat_notice_help + used, sizeof(goat_notice_help) - used, ".");
+	platform_log("menus: GOAT settings opened: %s (%s)", notice, goat_notice_help);
+}
+
+/* a line added to the help (after a space) */
+static void goat_help_add(char *value, unsigned long size, char const *line)
+{
+	unsigned long at = strlen(value);
+
+	if (!line[0] || at + 2 >= size)
+		return;
+	snprintf(value + at, size - at, "%s%s", at ? " " : "", line);
+}
+
+/* a choice's value's shown word (UTF-8): the model's, else the value's own */
+static void goat_choice_word(struct goat_row const *listed, struct pc_menu_setting const *setting, short index,
+	char *text, unsigned int size)
+{
+	struct halo_menu_model const *model = menu_engine_model();
+	long choice;
+
+	snprintf(text, size, "%s", setting->values[index]);
+	for (choice = 0; model && choice < listed->row->choice_count; choice++)
+	{
+		struct halo_menu_model_choice const *shown = &model->choices[listed->row->first_choice + choice];
+
+		if (shown->value && shown->shown && settings_values_same(shown->value, setting->values[index]))
+		{
+			snprintf(text, size, "%s", shown->shown);
+			return;
+		}
+	}
+}
+
+/* the help's lines before the row's own (the panel's lines cut its end): a
+value hand-set in config.toml the row cannot show (none while a change
+waits), then its default and whether the player set it */
+static void goat_help_more(struct goat_row const *listed, char *value, unsigned long size)
+{
+	struct pc_menu_setting *setting = NULL;
+	struct settings_slider const *slider = NULL;
+	char const *key;
+	char fallback[96], word[96], shown[96], stored[96], line[192], more[400];
+	boolean choice, set_by_you;
+	double number;
+	short index;
+
+	if (!listed || !listed->row || !(key = listed->row->setting))
+		return;
+	more[0] = 0;
+	choice = !strcmp(listed->row->kind, "choice");
+	if (!choice && (slider = goat_slider(listed)) == NULL)
+		return;
+	if (!settings_pending_value(key) && setting_text(key, stored, sizeof(stored), FALSE))
+	{
+		line[0] = 0;
+		if (choice)
+			goat_notice_unshown(stored, 0, 0.0, 0.0, goat_choice_index(listed, &setting) != NONE, line, sizeof(line));
+		else if (!settings_slider_text_value(slider, stored, &number))
+			goat_notice_unshown(stored, 1, slider->typed_least, slider->typed_most, 0, line, sizeof(line));
+		/* (a volume's kept as an amplitude, its range a place's: not said) */
+		else if (!slider->volume && !settings_slider_valid(slider, number))
+			goat_notice_unshown(stored, 1, slider->typed_least, slider->typed_most, 0, line, sizeof(line));
+		goat_help_add(more, sizeof(more), line);
+	}
+	if (!setting_text(key, fallback, sizeof(fallback), TRUE))
+		fallback[0] = 0;
+	word[0] = 0;
+	if (choice)
+	{
+		goat_choice_index(listed, &setting);
+		for (index = 0; setting && index < setting->value_count; index++)
+		{
+			if (settings_values_same(setting->values[index], fallback))
+			{
+				goat_choice_word(listed, setting, index, word, sizeof(word));
+				break;
+			}
+		}
+	}
+	else if (settings_slider_text_value(slider, fallback, &number))
+		settings_slider_text(slider, number, word, sizeof(word));
+	goat_value_text(listed, shown, sizeof(shown));
+	/* (set by you: config.toml has it, or a profile's value is not its default) */
+	if (strncmp(key, "profile.", 8) && !config_per_player(key))
+		set_by_you = config_is_set(key) != 0;
+	else
+		set_by_you = setting_text(key, stored, sizeof(stored), FALSE) && !settings_values_same(stored, fallback);
+	/* (a value the row cannot show: its line says what was set) */
+	goat_notice_default(word, shown, set_by_you && !more[0], line, sizeof(line));
+	goat_help_add(more, sizeof(more), line);
+	if (more[0])
+	{
+		goat_help_add(more, sizeof(more), value);
+		snprintf(value, size, "%s", more);
+	}
 }

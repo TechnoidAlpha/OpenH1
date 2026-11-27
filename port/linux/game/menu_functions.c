@@ -2917,6 +2917,14 @@ static boolean setting_stash(struct widget_instance *spinner, struct pc_menu_set
 	return TRUE;
 }
 
+/* the changes the last settings_pending_write could not write (GOAT
+Settings keeps them waiting and says so: goat_settings.inc's notices) */
+static struct
+{
+	struct settings_pending entries[SETTINGS_PENDING_COUNT];
+	short count;
+} settings_write_failed;
+
 /* Settings' OK, and a page's: every change kept written (display.graphics
 first, which leaves those it chooses to it: those after it, at its values,
 stay so), the window's applied, and the profile's saved; a page's goes on
@@ -2927,6 +2935,7 @@ static void settings_pending_write(boolean finish)
 
 	short pass, index;
 
+	settings_write_failed.count = 0;
 	for (pass = 0; pass < 2; pass++)
 	{
 		for (index = 0; index < settings_pending.count; index++)
@@ -2938,7 +2947,11 @@ static void settings_pending_write(boolean finish)
 			if (setting_write(entry->name, entry->value))
 				platform_log("menus: %s = %s", entry->name, entry->value);
 			else
+			{
 				platform_log("menus: could not set %s", entry->name);
+				if (settings_write_failed.count < SETTINGS_PENDING_COUNT)
+					settings_write_failed.entries[settings_write_failed.count++] = *entry;
+			}
 		}
 	}
 	settings_pending_clear();
