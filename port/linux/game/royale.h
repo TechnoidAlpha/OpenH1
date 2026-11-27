@@ -32,8 +32,12 @@ a clock. With Royale off nothing here does anything. */
 
 /* ---- the game */
 
-/* the current game is a Royale game */
+/* the current game is a Royale game: Royale's, or Glassed's (a mode of its
+own, played with Royale's parts) */
 boolean royale_active(void);
+/* the current game is a Glassed game: the parts ask it where the two modes
+differ */
+boolean royale_glassed(void);
 
 /* ---- phases */
 
@@ -398,6 +402,9 @@ boolean royale_enabled(void);
 this machine alone) whose host has game.royale on (a client and a film take
 the host's game as it is) */
 boolean royale_game_allowed(void);
+/* the same of Glassed, by game.glassed, its own experimental setting */
+boolean royale_glassed_enabled(void);
+boolean royale_glassed_allowed(void);
 /* Slayer's engine with Royale's rules (game_modes_engine) */
 struct game_engine *royale_engine_get(struct game_engine const *slayer);
 /* a player's unit spawned (game_modes_postspawn) */

@@ -8232,6 +8232,9 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 	case _game_mode_royale:
 		usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
 		break;
+	case _game_mode_glassed:
+		usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
+		break;
 	default:
 		usnprintf(text, size - 1, L"%s\r\n%s\r\nScore to win: %ld", kind ? kind : engine_names[engine],
 			variant.universal_variant.teams ? L"Teams" : L"Free for all", variant.universal_variant.score_to_win);
@@ -16143,7 +16146,8 @@ static boolean gametype_options_save(struct widget_instance *widget)
 	{
 		if (edit_options()->mode == _game_mode_infection)
 			edit_variant()->universal_variant.teams = TRUE;
-		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale)
+		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale ||
+			edit_options()->mode == _game_mode_glassed)
 			edit_variant()->universal_variant.teams = FALSE;
 	}
 	return TRUE;

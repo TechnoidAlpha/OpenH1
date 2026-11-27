@@ -37,8 +37,12 @@ def generated(fault=None):
     defaults = re.search(r'/\* Infection\'s options when a gametype has none.*?\};', modes, re.S).group(0)
     pro = re.search(r'/\* Pro Doubles\' \(game_modes_pro_doubles\).*?\};', modes, re.S).group(0)
     order = re.search(r'static byte const gun_game_strongest_first\[\] =.*?\};', gun_game, re.S).group(0)
+    gametypes = re.search(r'static struct\s*\{\s*/\* debug\.network_test\'s \*/.*?\};', modes, re.S).group(0)
     code = '\n'.join([
         defaults, pro, enum_with(modes, 'GOAL_RADAR_NAV_POINT = 1'),
+        enum_with(modes, '_gametype_swat = 0'), gametypes, function(modes, 'game_modes_gametype_offered'),
+        function(modes, 'game_modes_gametype_listed'), function(modes, 'game_modes_gametype_count'),
+        function(modes, 'game_modes_gametype_name'),
         function(modes, 'game_modes_option'), function(modes, 'game_modes_options_default'),
         function(modes, 'game_modes_options_sanitize'), function(modes, 'game_modes_player_killed'),
         function(modes, 'game_modes_variant_mode'), '#define GAME_MODES_KIND_HARDCORE 0x80',
@@ -56,7 +60,7 @@ def generated(fault=None):
 
 CASES = ['options_default', 'hardcore_restore', 'hardcore_no_restore', 'sanitize_defaults', 'sanitize_range',
          'sanitize_keeps', 'variant_mode', 'round_result', 'state_valid', 'gun_game_order', 'gun_game_missing',
-         'gun_game_random', 'kind', 'kind_untrusted', 'pro_doubles']
+         'gun_game_random', 'kind', 'kind_untrusted', 'pro_doubles', 'gametype_list']
 
 
 @pytest.mark.parametrize('case', CASES)
@@ -72,6 +76,11 @@ def test_case(case):
     (('return variant->universal_variant.teams ? _game_mode_infection', 'return 1 ? _game_mode_infection'),
      'variant_mode'),
     (('&& royale_game_allowed()', ''), 'variant_mode'),
+    (('&& royale_glassed_allowed()', ''), 'variant_mode'),
+    # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
+    (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),
+    (('count += game_modes_gametype_offered(index) ? 1 : 0;', 'count++;'), 'gametype_list'),
+    (('if (game_modes_gametype_offered(index) && place-- == 0)', 'if (place-- == 0)'), 'gametype_list'),
     (('if (!humans)\n\t\treturn 1;', 'if (!humans)\n\t\treturn NONE;'), 'round_result'),
     (('state->revision < revision ||', ''), 'state_valid'),
     (('player->reserved[0] || player->reserved[1] || player->reserved[2]', 'player->reserved[0]'), 'state_valid'),

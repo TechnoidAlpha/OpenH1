@@ -47,11 +47,16 @@ static boolean game_modes_hardcore(void){return hardcore;}
 static struct player_datum *player_try_and_get(long index){return index==1?&killer_player:NULL;}
 static struct unit_datum *unit_try_and_get(long index){return index==7?&killer_unit:NULL;}
 /* Royale's world (royale.h): its defaults, and whether it may be played here
-(game.royale on, or the host's game) */
+(game.royale on, or the host's game); Glassed's the same by game.glassed */
 #define ROYALE_DEFAULT_BLEED_OUT 30
 #define ROYALE_DEFAULT_REVIVE 3
 static boolean royale_allowed;
 static boolean royale_game_allowed(void){return royale_allowed;}
+static boolean glassed_allowed;
+static boolean royale_glassed_allowed(void){return glassed_allowed;}
+static boolean royale_on,glassed_on;
+static boolean royale_enabled(void){return royale_on;}
+static boolean royale_glassed_enabled(void){return glassed_on;}
 #include "under_test.inc"
 
 static void wounded_killer(real body,real shield)
@@ -166,6 +171,15 @@ int main(int argc,char **argv)
   CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_royale,"Royale, free for all, allowed");
   variant.universal_variant.teams=TRUE;
   CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"no Royale on teams");
+  /* (Glassed by its own setting, not Royale's) */
+  options.mode=_game_mode_glassed;variant.universal_variant.teams=FALSE;glassed_allowed=FALSE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"no Glassed where it is not allowed");
+  glassed_allowed=TRUE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_glassed,"Glassed, free for all, allowed");
+  royale_allowed=FALSE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_glassed,"Glassed without Royale allowed");
+  variant.universal_variant.teams=TRUE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"no Glassed on teams");
   variant.universal_variant.teams=FALSE;variant.game_engine_index=game_engine_ctf;
   CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"Slayer's modes only");
   CHECK(game_modes_variant_mode(NULL,&options)==_game_mode_none&&game_modes_variant_mode(&variant,NULL)==_game_mode_none,
@@ -283,6 +297,28 @@ int main(int argc,char **argv)
   CHECK(options.mode==_game_mode_none&&!options.hardcore&&options.loadout==_loadout_category&&
    !options.no_map_weapons,"no OpenCE mode, the weapon set's own loadout, the map's weapons");
   CHECK(!memcmp(variant.human_readable_game_description,name,sizeof(name)),"named Pro Doubles");
+ } else CASE("gametype_list") {
+  /* the hidden gametypes, each offered only with its own setting on, in all
+  four ways: the list the profiles are written from (playlist_profile.c) */
+  static struct { boolean royale,glassed; short count; wchar_t const *last; } const ways[]={
+   {FALSE,FALSE,7,L"Hardcore King"},{TRUE,FALSE,8,L"Royale"},{FALSE,TRUE,8,L"Glassed"},{TRUE,TRUE,9,L"Glassed"}};
+  for(int way=0;way<4;way++) {
+   short count,index;
+   boolean royale_seen=FALSE,glassed_seen=FALSE;
+   royale_on=ways[way].royale;glassed_on=ways[way].glassed;
+   count=game_modes_gametype_count();
+   CHECK(count==ways[way].count,"Royale %d Glassed %d: %d gametypes",royale_on,glassed_on,count);
+   CHECK(!wcscmp(game_modes_gametype_name((short)(count-1)),ways[way].last),"Royale %d Glassed %d: the last is %ls",
+    royale_on,glassed_on,game_modes_gametype_name((short)(count-1)));
+   CHECK(!wcscmp(game_modes_gametype_name(count),L""),"a name past the list");
+   CHECK(!wcscmp(game_modes_gametype_name(0),L"SWAT"),"the first");
+   for(index=0;index<count;index++) {
+    royale_seen|=!wcscmp(game_modes_gametype_name(index),L"Royale");
+    glassed_seen|=!wcscmp(game_modes_gametype_name(index),L"Glassed");
+   }
+   CHECK(royale_seen==royale_on&&glassed_seen==glassed_on,"Royale %d Glassed %d: Royale listed %d, Glassed %d",
+    royale_on,glassed_on,royale_seen,glassed_seen);
+  }
  } else return 2;
  return 0;
 }

@@ -1704,6 +1704,9 @@ static const struct config_setting config_settings[] =
 	{ "game.royale", _config_boolean, "false", "HALO_ROYALE", _environment_value, _platform_all,
 		"Experimental and unfinished, for testing: an extra game type in the\n"
 		"menus. Leave it false." },
+	{ "game.glassed", _config_boolean, "false", "HALO_GLASSED", _environment_value, _platform_all,
+		"Experimental and unfinished, for testing: another extra game type in\n"
+		"the menus. Leave it false." },
 	{ "game.spectate_on_death", _config_string, "\"off\"", "HALO_SPECTATE_ON_DEATH", _environment_value,
 		_platform_all,
 		"While you are dead in co-op or a team game, waiting to respawn:\n"

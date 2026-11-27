@@ -208,10 +208,33 @@ boolean royale_game_allowed(
 			game_connection() == _game_connection_film_playback);
 }
 
+boolean royale_glassed_enabled(
+	void)
+{
+	return config_boolean("game.glassed") != 0;
+}
+
+boolean royale_glassed_allowed(
+	void)
+{
+	/* (as Royale's, by game.glassed) */
+	return network_standard_simulation_fixes() &&
+		(royale_glassed_enabled() || network_game_distributed_client() ||
+			game_connection() == _game_connection_film_playback);
+}
+
 boolean royale_active(
 	void)
 {
-	return game_modes_mode() == _game_mode_royale;
+	short mode = game_modes_mode();
+
+	return mode == _game_mode_royale || mode == _game_mode_glassed;
+}
+
+boolean royale_glassed(
+	void)
+{
+	return game_modes_mode() == _game_mode_glassed;
 }
 
 enum royale_phase royale_phase(

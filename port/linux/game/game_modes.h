@@ -19,6 +19,8 @@ first: playlist_profile.c checks it) */
 
 /* ---- the built-in gametypes */
 
+/* those offered (an experimental one only with its hidden setting on): an
+index below is a place among them */
 short game_modes_gametype_count(void);
 /* its name in the gametype lists */
 wchar_t const *game_modes_gametype_name(short index);

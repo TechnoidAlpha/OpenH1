@@ -91,6 +91,7 @@ enum
 	_gametype_hardcore_oddball,
 	_gametype_hardcore_king,
 	_gametype_royale,
+	_gametype_glassed,
 	NUMBER_OF_GAMETYPES
 };
 
@@ -113,6 +114,7 @@ static struct
 	{ "hardcore_oddball", L"Hardcore Oddball", L"HC Oddball" },
 	{ "hardcore_king", L"Hardcore King", L"HC King" },
 	{ "royale", L"Royale", L"Royale" },
+	{ "glassed", L"Glassed", L"Glassed" },
 };
 
 /* the kill being recorded is a melee's (game_modes_kill_by_melee) */
@@ -120,16 +122,50 @@ static boolean game_modes_melee_kill;
 
 /* ---- the built-in gametypes */
 
+/* (Royale's and Glassed's, the last, each only with its own hidden setting
+on: royale_enabled, royale_glassed_enabled) */
+static boolean game_modes_gametype_offered(
+	short index)
+{
+	switch (index)
+	{
+	case _gametype_royale:
+		return royale_enabled();
+	case _gametype_glassed:
+		return royale_glassed_enabled();
+	}
+	return TRUE;
+}
+
+/* the gametype at a place among those offered, NONE past them */
+static short game_modes_gametype_listed(
+	short place)
+{
+	short index;
+
+	for (index = 0; index < NUMBER_OF_GAMETYPES; index++)
+	{
+		if (game_modes_gametype_offered(index) && place-- == 0)
+			return index;
+	}
+	return NONE;
+}
+
 short game_modes_gametype_count(
 	void)
 {
-	/* (Royale's, the last, only with game.royale on: royale_enabled) */
-	return royale_enabled() ? NUMBER_OF_GAMETYPES : NUMBER_OF_GAMETYPES - 1;
+	short count = 0;
+	short index;
+
+	for (index = 0; index < NUMBER_OF_GAMETYPES; index++)
+		count += game_modes_gametype_offered(index) ? 1 : 0;
+	return count;
 }
 
 wchar_t const *game_modes_gametype_name(
 	short index)
 {
+	index = game_modes_gametype_listed(index);
 	return VALID_INDEX(index, NUMBER_OF_GAMETYPES) ? game_modes_gametypes[index].display_name : L"";
 }
 
@@ -144,7 +180,8 @@ static void game_modes_no_motion_sensor(
 	options->radar_players = _radar_players_none;
 }
 
-void game_modes_gametype(
+/* a gametype of the table, offered or not (by its name) */
+static void game_modes_gametype_build(
 	short index,
 	struct game_variant *variant,
 	struct game_variant_options *options)
@@ -164,6 +201,7 @@ void game_modes_gametype(
 		break;
 	case _gametype_gun_game:
 	case _gametype_royale:
+	case _gametype_glassed:
 		*variant = *build_game_variant_slayer(&temporary);
 		break;
 	default:
@@ -203,9 +241,10 @@ void game_modes_gametype(
 		options->no_map_weapons = TRUE;
 		break;
 	case _gametype_royale:
+	case _gametype_glassed:
 		/* (free for all: the squads are Royale's own; no respawns, no time
 		limit, no vehicles, the map's weapons the loot lane's) */
-		options->mode = _game_mode_royale;
+		options->mode = index == _gametype_glassed ? _game_mode_glassed : _game_mode_royale;
 		variant->universal_variant.vehicle_set = VEHICLE_SET_NONE;
 		variant->universal_variant.respawn_time = 0;
 		variant->universal_variant.suicide_penalty = 0;
@@ -230,6 +269,14 @@ void game_modes_gametype(
 		ustrncpy(variant->human_readable_game_description, game_modes_gametypes[index].variant_name,
 			NUMBEROF(variant->human_readable_game_description) - 1);
 	}
+}
+
+void game_modes_gametype(
+	short index,
+	struct game_variant *variant,
+	struct game_variant_options *options)
+{
+	game_modes_gametype_build(game_modes_gametype_listed(index), variant, options);
 }
 
 void game_modes_pro_doubles(
@@ -285,7 +332,7 @@ boolean game_modes_gametype_by_name(
 	{
 		if (!strcmp(name, game_modes_gametypes[index].name))
 		{
-			game_modes_gametype(index, variant, options);
+			game_modes_gametype_build(index, variant, options);
 			return TRUE;
 		}
 	}
@@ -372,6 +419,9 @@ short game_modes_variant_mode(
 	know nothing of it) */
 	case _game_mode_royale:
 		return !variant->universal_variant.teams && royale_game_allowed() ? _game_mode_royale : _game_mode_none;
+	/* (as Royale's, by its own setting) */
+	case _game_mode_glassed:
+		return !variant->universal_variant.teams && royale_glassed_allowed() ? _game_mode_glassed : _game_mode_none;
 	}
 	return _game_mode_none;
 }
@@ -397,6 +447,7 @@ wchar_t const *game_modes_kind_name(
 		{ { L"INFECTION", L"INFECTION" }, { L"HARDCORE INFECTION", L"HC INFECTION" } },
 		{ { L"GUN GAME", L"GUN GAME" }, { L"HARDCORE GUN GAME", L"HC GUN GAME" } },
 		{ { L"ROYALE", L"ROYALE" }, { L"HARDCORE ROYALE", L"HC ROYALE" } },
+		{ { L"GLASSED", L"GLASSED" }, { L"HARDCORE GLASSED", L"HC GLASSED" } },
 	};
 	static wchar_t const *const hardcore_names[][2] =
 	{
@@ -463,6 +514,7 @@ struct game_engine *game_modes_engine(
 	case _game_mode_gun_game:
 		return gun_game_engine_get(engine);
 	case _game_mode_royale:
+	case _game_mode_glassed:
 		return royale_engine_get(engine);
 	}
 	return engine;
@@ -480,6 +532,7 @@ void game_modes_postspawn(
 		gun_game_postspawn(player_index);
 		break;
 	case _game_mode_royale:
+	case _game_mode_glassed:
 		royale_postspawn(player_index);
 		break;
 	}

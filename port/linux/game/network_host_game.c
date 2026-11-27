@@ -540,12 +540,14 @@ boolean network_host_game_cooperative(
 
 	/* (a co-op game played, or one whose lobby has a campaign level: the
 	record's variant, which has no game engine in co-op, has none either as
-	a lobby is set up again after any game. Not Royale's, a multiplayer game
-	on a campaign level: its options' mode says so, the variant's engine
-	or not; its next game is the playlist's or a host_map's) */
+	a lobby is set up again after any game. Not Royale's or Glassed's, a
+	multiplayer game on a campaign level: its options' mode says so, the
+	variant's engine or not; its next game is the playlist's or a
+	host_map's) */
 	return server && (network_coop_active() ||
 		(custom_edition_maps_level_campaign(game->map.name) &&
-			game_modes_variant_mode(&game->variant, &game->variant_options) != _game_mode_royale));
+			game_modes_variant_mode(&game->variant, &game->variant_options) != _game_mode_royale &&
+			game_modes_variant_mode(&game->variant, &game->variant_options) != _game_mode_glassed));
 }
 
 boolean network_host_game_hosting(

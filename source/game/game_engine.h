@@ -234,6 +234,9 @@ enum
 	/* GOAT H1's Royale (port/linux/game/royale.c): free for all Slayer's
 	engine, squads of two, no respawns, the last squad alive wins */
 	_game_mode_royale,
+	/* GOAT H1's Glassed (port/linux/game/royale.c's royale_glassed):
+	Royale's parts with rules of its own */
+	_game_mode_glassed,
 	NUMBER_OF_GAME_MODES
 };
 
