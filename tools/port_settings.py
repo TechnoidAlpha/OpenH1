@@ -526,7 +526,8 @@ SETTINGS_WIDE_SPINNER = 120
 SEGMENTED_MOST = 3
 SEGMENT_PAD, SEGMENT_LEAST, SEGMENT_GAP, SEGMENT_HEIGHT = 8, 48, 4, 18
 SEGMENT_NOT = {"display.vrr", "display.resolution", "display.window_size", "display.refresh_rate",
-               "audio.output_device", "audio.input_device", "display.benchmark_map", "display.gpu"}
+               "audio.output_device", "audio.input_device", "display.benchmark_map", "display.gpu",
+               "display.monitor"}
 
 # ---------- the tall layout (the menu engine's: docs/menu_engine.md, "Deliberate differences")
 #
@@ -1494,6 +1495,12 @@ PAGES = {
     FRAME_RATE[0]: {
         "screen": FRAME_RATE[1], "title": "FRAME RATE & SYNC",
         "rows": [
+            # (port/linux/game/menu_tags.c adds the connected displays by
+            # name, and display.monitor's while it names one not connected)
+            ("DISPLAY", "display.monitor", [("MAIN DISPLAY", "main")],
+             "Which display the game opens on, centered. Main display is the system's own main one. A display "
+             "unplugged stays chosen; until it is back, the game opens on the main one.|Dimmed while only one "
+             "display is connected.", "computer"),
             ("VSYNC", "display.vsync", ON_OFF,
              "Shows each frame at a refresh of the display: even motion that never tears. With Low Latency it adds "
              "almost no input lag. It is on in the Steam Deck's Game Mode.", None),
@@ -2414,7 +2421,7 @@ SETTINGS_SEARCH_WORDS = {
     "bug": ["report"], "crash": ["report"],
     "intro": ["movies"],
     "lag": ["low_latency"],
-    "monitor": ["mode", "resolution", "refresh_rate"],
+    "monitor": ["monitor", "mode", "resolution", "refresh_rate"],
     "preset": ["graphics"],
 }
 # words that find no row but a place in the game that is not Settings': the
@@ -2512,10 +2519,10 @@ def settings_crumbs() -> dict:
     return crumbs
 
 
-# the settings whose rows have the wider spinner (a device's name; a GPU's
+# the settings whose rows have the wider spinner (a device's or display's name; a GPU's
 # short: menu_tags.c's pc_menu_gpu_short_name)
-WIDE_SETTINGS = {"audio.output_device", "audio.input_device", "display.gpu", "streamer.slurs", "streamer.swearing",
-                 "streamer.insults"}
+WIDE_SETTINGS = {"audio.output_device", "audio.input_device", "display.gpu", "display.monitor", "streamer.slurs",
+                 "streamer.swearing", "streamer.insults"}
 
 # Teamplay Options' rows of the port's (_teamplay_options_extras): the
 # gametype's FORCE TEAM SPAWNS, then the host's voice chat and vote kicks;
@@ -2906,10 +2913,14 @@ SETTINGS_NOT_IN_VR = {"menu_cursor", "gamma"}
 # still saying why). Their terms: "<key>=<value>", another row's value shown
 # (its spinner's); in_game, profile (one being edited), vr (the game in the
 # headset), vr_build, refresh_rates (fullscreen can set the display's rate),
+# displays (more than one display connected),
 # vrr_found and vrr_system (platform_vrr_detected's), gyro (a controller's
 # gyroscope connected), weapon_held (in a game, a weapon held: Weapon
 # Position's THIS WEAPON rows); "!" not, "+" and, a space or.
 SETTINGS_ROW_WHEN = {
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "monitor": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
@@ -2978,6 +2989,8 @@ SETTINGS_ROW_ENABLED = {
     # (macOS's Metal and ProMotion set it: SET BY MACOS; its frame cap only
     # while it is on)
     "vrr": "!vrr_system",
+    # (Frame Rate & Sync's Display while more than one display is connected)
+    "monitor": "displays",
     "vrr_cap_margin": "vrr=on+!vrr_system vrr=auto+vrr_found+!vrr_system",
     # (Modern aim's tunables only while it aims: input.aim_style, on the
     # Gyro & Flick Stick page: menu_functions.c's aim_modern)

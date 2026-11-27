@@ -767,6 +767,11 @@
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen" kind="settings" layout="page" geometry="tall" title="FRAME RATE &amp; SYNC">
+		<row key="monitor" kind="choice" setting="display.monitor" label="DISPLAY" crumb="VIDEO › FRAME RATE &amp; SYNC" search="monitor" search_choices="main display" when="computer+goat_menus" enabled="displays">
+			<help>Which display the game opens on, centered. Main display is the system's own main one. A display unplugged stays chosen; until it is back, the game opens on the main one.</help>
+			<note>Dimmed while only one display is connected.</note>
+			<choice shown="MAIN DISPLAY" value="main"/>
+		</row>
 		<row key="vsync" kind="choice" setting="display.vsync" label="VSYNC" crumb="VIDEO › FRAME RATE &amp; SYNC">
 			<help>Shows each frame at a refresh of the display: even motion that never tears. With Low Latency it adds almost no input lag. It is on in the Steam Deck's Game Mode.</help>
 			<choice shown="ON" value="true"/>
@@ -831,7 +836,7 @@
 		<row key="performance_tools" kind="link" label="PERFORMANCE TOOLS ›" crumb="VIDEO › FRAME RATE &amp; SYNC" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/performance_tools/performance_tools_screen">
 			<help>The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for finding what slows the game down.</help>
 		</row>
-		<section key="section_7" title="UPSCALING" when="desktop android"/>
+		<section key="section_8" title="UPSCALING" when="desktop android"/>
 		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr android+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr">
 			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
@@ -873,7 +878,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_14" title="RAY TRACING"/>
+		<section key="section_15" title="RAY TRACING"/>
 		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries" enabled="!rt_lighting_on">
 			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
 			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>

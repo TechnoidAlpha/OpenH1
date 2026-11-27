@@ -122,6 +122,13 @@ int platform_display_refresh_rates(long *rates, int maximum);
 that fit the desktop, and display.window_size's; how many. None on
 Android. */
 int platform_window_sizes(long *widths, long *heights, int maximum);
+/* Frame Rate & Sync's Display (display.monitor; menu_tags.c): the displays'
+names, a name that an earlier display has too followed by " (2)", " (3)";
+how many. None on Android. */
+#define PLATFORM_DISPLAY_NAME_SIZE 128
+int platform_display_names(char (*names)[PLATFORM_DISPLAY_NAME_SIZE], int maximum);
+/* ... how many displays are connected (1 on Android) */
+int platform_display_count(void);
 /* Frame Rate & Sync's Variable Refresh (menu_tags.c, menu_functions.c):
 PLATFORM_VRR_FOUND or _NONE where the system is asked (the Linux builds:
 gamescope's word, a display's DRM), PLATFORM_VRR_UNKNOWN where nothing
