@@ -1,0 +1,11 @@
+<!-- [Menu 1C] a <dialog style="alert"> with a bar: the stock alert's box, its words from the left in the title's
+blue, and a countdown's bar over its foot (goat.keep_left: thousandths of its width, the whole of it while the
+keep question has not started) -->
+<screen name="menu_dialog_alert">
+	<dialog title="KEEP THESE SETTINGS?" text="{goat.keep_text}" style="alert" bar="goat.keep_left">
+		<list>
+			<item label="KEEP" do="back"/>
+			<item label="REVERT" do="back"/>
+		</list>
+	</dialog>
+</screen>

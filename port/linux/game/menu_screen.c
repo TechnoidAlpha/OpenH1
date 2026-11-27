@@ -265,6 +265,12 @@ this far above the box's foot */
 #define DIALOG_CHOICE_WIDTH 128
 #define DIALOG_CHOICES_UP 27
 #define DIALOG_CHOICES_ROOM 5
+/* (a <dialog style="alert">'s box at least this tall, the stock alert's:
+its words at its top, the room under them empty) */
+#define DIALOG_ALERT_LEAST_HEIGHT 159
+/* (a <dialog bar>'s: 2 pixels tall, in the title's blue) */
+#define DIALOG_BAR_HEIGHT 2
+#define DIALOG_BAR_COLOR 0xFF2896FFUL
 
 /* a <stick>'s layout (Stick Test's), from its top, about its middle: its
 label (blocks.xml's screens/stick_label, this tall), its circle this far
@@ -629,7 +635,7 @@ static char const *const screen_binding_names[] =
 	"dlss.can_remove", "dlss.can_restart", "dlss.panel",
 	"data.detail", "data.heading", "data.status", "data.from", "data.folder", "data.opened", "data.add",
 	"goat.tab", "goat.title", "goat.help", "goat.changed", "goat.pending", "goat.empty",
-	"goat.keep_text", "goat.keep_revert",
+	"goat.keep_text", "goat.keep_revert", "goat.keep_left",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -972,6 +978,8 @@ struct screen_open
 	the screen behind) */
 	struct widget_instance *dialog_under[4];
 	short dialog_width, dialog_height;
+	/* (its <dialog>: its bar's binding, read each frame) */
+	struct menu_screen_block const *dialog_block;
 	/* (its <stick>s) */
 	struct screen_stick sticks[SCREEN_MAXIMUM_STICKS];
 	long stick_count;
@@ -1002,7 +1010,7 @@ static struct
 	long objectives_left_tag, objectives_center_tag, objectives_right_tag, objectives_title_tag, objectives_text_tag;
 	/* (a <dialog>'s) */
 	long dialog_tag, dialog_title_tag, dialog_text_tag, dialog_list_tag, dialog_choice_tag, dialog_foot_tag,
-		dialog_dim_tag;
+		dialog_dim_tag, dialog_alert_text_tag;
 	/* (a <stick>'s) */
 	long stick_tag, stick_label_tag, stick_value_tag, stick_note_tag, stick_hint_tag;
 	/* (a <keyboard>'s) */
@@ -1093,6 +1101,7 @@ static boolean screen_blocks_found(void)
 	screens.dialog_choice_tag = screen_block_tag("pc\\screens\\dialog_choice");
 	screens.dialog_foot_tag = screen_block_tag("pc\\screens\\dialog_foot");
 	screens.dialog_dim_tag = screen_block_tag("pc\\screens\\dialog_dim");
+	screens.dialog_alert_text_tag = screen_block_tag("pc\\screens\\dialog_alert_text");
 	screens.stick_tag = screen_block_tag("pc\\screens\\stick");
 	screens.stick_label_tag = screen_block_tag("pc\\screens\\stick_label");
 	screens.stick_value_tag = screen_block_tag("pc\\screens\\stick_value");
@@ -1112,7 +1121,8 @@ static boolean screen_blocks_found(void)
 		screens.objectives_right_tag == NONE || screens.objectives_title_tag == NONE ||
 		screens.objectives_text_tag == NONE || screens.dialog_tag == NONE || screens.dialog_title_tag == NONE ||
 		screens.dialog_text_tag == NONE || screens.dialog_list_tag == NONE || screens.dialog_choice_tag == NONE ||
-		screens.dialog_foot_tag == NONE || screens.dialog_dim_tag == NONE || screens.stick_tag == NONE ||
+		screens.dialog_foot_tag == NONE || screens.dialog_dim_tag == NONE || screens.dialog_alert_text_tag == NONE ||
+		screens.stick_tag == NONE ||
 		screens.stick_label_tag == NONE || screens.stick_value_tag == NONE || screens.stick_note_tag == NONE ||
 		screens.stick_hint_tag == NONE || screens.keyboard_area_tag == NONE)
 	{
@@ -2161,7 +2171,10 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 	open->dialog_box = screen_widget_add(widget, screens.dialog_tag, left, 0);
 	open->dialog_foot = screen_widget_add(widget, screens.dialog_foot_tag, left, 0);
 	open->dialog_title = screen_widget_add(widget, screens.dialog_title_tag, (short)(left + DIALOG_TEXT_X), 0);
-	open->dialog_text = screen_widget_add(widget, screens.dialog_text_tag, (short)(left + DIALOG_TEXT_X), 0);
+	open->dialog_text = screen_widget_add(widget,
+		dialog->style == MENU_SCREEN_STYLE_ALERT ? screens.dialog_alert_text_tag : screens.dialog_text_tag,
+		(short)(left + DIALOG_TEXT_X), 0);
+	open->dialog_block = dialog;
 	if (!open->dialog_box || !open->dialog_foot || !open->dialog_title || !open->dialog_text)
 		return FALSE;
 	if (dialog->label && menu_screen_text(dialog->label, screen_value, &values, label, sizeof(label)))
@@ -2175,8 +2188,11 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 			(unsigned short const *)open->dialog_text->parameters.text_box.text,
 			(short)(shown - 2 * DIALOG_TEXT_X), DIALOG_MOST_LINES));
 	}
-	/* (as tall as its words, in the middle of the screen) */
+	/* (as tall as its words, in the middle of the screen; an alert's the
+	stock alert's height at least) */
 	height = (short)(DIALOG_HEAD + DIALOG_TEXT_ROOM * 2 + lines * DIALOG_LINE + DIALOG_FOOT_BAND);
+	if (dialog->style == MENU_SCREEN_STYLE_ALERT)
+		height = (short)MAX(height, DIALOG_ALERT_LEAST_HEIGHT);
 	top = (short)((SCREEN_HEIGHT - height) / 2);
 	open->dialog_width = width;
 	open->dialog_height = height;
@@ -2663,6 +2679,33 @@ boolean menu_screen_wheel(struct widget_instance *screen, long notches, short x,
 	return TRUE;
 }
 
+/* a dialog's bar (its <dialog>'s bar): DIALOG_BAR_HEIGHT tall over its foot,
+inside its picture's margins, from the left as long as its binding's
+thousandths of the room (0 to 1000; none at 0), drawn as its title is */
+static void dialog_bar_draw(struct screen_open const *open, struct widget_instance const *widget, point2d offset)
+{
+	struct screen_values values;
+	char text[32];
+	real x0, x1, y0, room;
+	long thousandths;
+
+	if (widget != open->dialog_title || !open->dialog_block || !open->dialog_block->value || !open->dialog_foot)
+		return;
+	screen_values_clear(&values, open);
+	if (!screen_value(&values, open->dialog_block->value, text, sizeof(text)))
+		return;
+	thousandths = PIN(atol(text), 0, 1000);
+	if (!thousandths)
+		return;
+	/* (the box's shown width, its picture's transparent right left out, less
+	half the margin in from each side) */
+	room = (real)(open->dialog_width - 2 * DIALOG_PICTURE_MARGIN);
+	x0 = (real)(offset.x + open->dialog_foot->horizontal_offset) + 0.5f * (real)DIALOG_PICTURE_MARGIN;
+	x1 = x0 + room * (real)thousandths / 1000.0f;
+	y0 = (real)(offset.y + open->dialog_foot->vertical_offset);
+	menu_shape_rounded_box(x0, y0, x1, y0 + (real)DIALOG_BAR_HEIGHT, 1.0f, 0.0f, (pixel32)DIALOG_BAR_COLOR, 0);
+}
+
 void menu_screen_widget_drawing(struct widget_instance const *widget, point2d offset)
 {
 	long index;
@@ -2691,6 +2734,9 @@ void menu_screen_widget_drawing(struct widget_instance const *widget, point2d of
 				pc_menu_stick_test_draw(stick->stick, (real)(offset.x + widget->horizontal_offset) + radius,
 					(real)(offset.y + widget->vertical_offset) + radius, radius);
 		}
+		/* (its dialog's bar, over its foot) */
+		if (open->widget && open->dialog_box)
+			dialog_bar_draw(open, widget, offset);
 		/* (its <keyboard>, where its anchor is) */
 		if (open->widget && open->keyboard_area == widget)
 			keyboard_draw((real)(offset.x + widget->horizontal_offset), (real)(offset.y + widget->vertical_offset));

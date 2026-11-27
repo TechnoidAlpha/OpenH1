@@ -1301,7 +1301,7 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "dialog"))
 	{
-		static char const *const names[] = { "title", "text", NULL };
+		static char const *const names[] = { "title", "text", "style", "bar", NULL };
 
 		element = _element_dialog;
 		attributes_read(reader, name, attributes, names, values);
@@ -1318,6 +1318,14 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 		{
 			screen->blocks[block].label = values[0];
 			screen->blocks[block].text = values[1];
+			if (!reader->failed && values[2] && strcmp(values[2], "stock") && strcmp(values[2], "alert"))
+				reader_problem(reader, "a <dialog>'s style is stock or alert", NULL);
+			if (values[2] && !strcmp(values[2], "alert"))
+				screen->blocks[block].style = MENU_SCREEN_STYLE_ALERT;
+			/* (its bar: the binding giving its length) */
+			if (values[3])
+				binding_check(reader, values[3]);
+			screen->blocks[block].value = values[3];
 		}
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "buttons"))

@@ -117,16 +117,19 @@ enum menu_screen_block_kind
 /* a <dialog>'s choices, at most */
 #define MENU_SCREEN_MAXIMUM_CHOICES 4
 
-/* how a block is drawn (its style): a <table>'s rows as the stock rows, as
-plates, or as plates in a pop-up's box in the middle of the screen; <tabs> as
-the stock tabs, or as folders (the current one's outline open into a line
-across the strip, the others their words, a marked one with a dot after them) */
+/* how a block is drawn (its style): stock's (its pictures, as the stock
+screens draw it); a <table>'s rows as plates, or as plates in a pop-up's box
+in the middle of the screen; <tabs> as folders (the current one's outline
+open into a line across the strip, the others their words, a marked one with
+a dot after them); or a <dialog>'s alert (the stock alert's box: 159 tall at
+least, its words at its top from the left in the title's blue) */
 enum menu_screen_style
 {
 	MENU_SCREEN_STYLE_STOCK,
 	MENU_SCREEN_STYLE_PLATE,
 	MENU_SCREEN_STYLE_LIST,
-	MENU_SCREEN_STYLE_FOLDER
+	MENU_SCREEN_STYLE_FOLDER,
+	MENU_SCREEN_STYLE_ALERT
 };
 
 /* how a <table>'s rows scroll (its scroll): a row at a time, as the stock
@@ -244,8 +247,9 @@ struct menu_screen_block
 	char const *left_action;
 	char const *right_action;
 	char const *dim;
-	/* (a block's style, MENU_SCREEN_STYLE_*: a <table>'s or a <tabs>'; and
-	a table's action of a click on a row's pin mark, NULL for none) */
+	/* (a block's style, MENU_SCREEN_STYLE_*: a <table>'s, a <tabs>' or a
+	<dialog>'s; and a table's action of a click on a row's pin mark, NULL for
+	none) */
 	short style;
 	char const *pin_action;
 	/* (a table's scroll, MENU_SCREEN_SCROLL_*) */
