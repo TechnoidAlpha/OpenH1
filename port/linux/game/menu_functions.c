@@ -15905,6 +15905,30 @@ static short gametype_option_index(struct gametype_option const *option, long va
 	return best;
 }
 
+/* the place a spinner shows a value at: gametype_option_index's, and an item
+not offered (past the first offered: MODE's hidden last) as the first */
+static short gametype_option_shown(struct gametype_option const *option, short offered, long value)
+{
+	short index = gametype_option_index(option, value);
+
+	return index >= offered ? 0 : index;
+}
+
+/* whether OK keeps the option's value as it was: one the spinner does not
+offer (Glassed's MODE, a value a file or a server wrote), its spinner left
+where it showed it */
+static boolean gametype_option_kept(struct gametype_option const *option, short offered, short selected, long value)
+{
+	short index;
+
+	for (index = 0; index < offered; index++)
+	{
+		if (option->values[index] == value)
+			return FALSE;
+	}
+	return selected == gametype_option_shown(option, offered, value);
+}
+
 /* each of the screen's option rows' spinner, with the option */
 static void gametype_options_each(struct widget_instance *list, boolean save)
 {
@@ -15953,16 +15977,17 @@ static void gametype_options_each(struct widget_instance *list, boolean save)
 			{
 				short index = (short)PIN(spinner->parameters.list.selected_index, 0, option->count - 1);
 
-				gametype_option_value_set(option, option->values[index], variant, options);
+				if (!gametype_option_kept(option, option->count - pc_menu_spinner_hidden_items(spinner), index,
+					gametype_option_value(option, variant, options)))
+				{
+					gametype_option_value_set(option, option->values[index], variant, options);
+				}
 			}
 			else
 			{
-				short index = gametype_option_index(option, gametype_option_value(option, variant, options));
-
 				/* (an item not offered shows as the first: MODE's NONE) */
-				if (index >= option->count - pc_menu_spinner_hidden_items(spinner))
-					index = 0;
-				spinner->parameters.list.selected_index = index;
+				spinner->parameters.list.selected_index = gametype_option_shown(option,
+					option->count - pc_menu_spinner_hidden_items(spinner), gametype_option_value(option, variant, options));
 			}
 		}
 	}
