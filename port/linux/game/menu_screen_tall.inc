@@ -1219,14 +1219,14 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 			tall->source = screen_sources[index];
 	}
 	/* (the columns' places: one after another, each moved by the growth of
-	those before it) */
+	those before it; a column whose if has no value takes none) */
 	for (index = 0; index < file->block_count && tall->column_count < TALL_MAXIMUM_COLUMNS; index++)
 	{
 		struct menu_screen_block const *block = &file->blocks[index];
 		struct screen_column *column;
 		short words;
 
-		if (block->kind != MENU_SCREEN_COLUMN || block->parent != table_index || !menu_screen_when(block->when))
+		if (block->kind != MENU_SCREEN_COLUMN || block->parent != table_index || !tall_shown(tall, block))
 			continue;
 		column = &tall->columns[tall->column_count++];
 		memset(column, 0, sizeof(*column));

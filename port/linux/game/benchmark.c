@@ -142,6 +142,9 @@ frozen: its game time under a quarter of the real time's */
 /* the share of the time (percent) waiting for vsync or the frame cap the
 results call held back (report.c's REPORT_PACED_PERCENT) */
 #define BENCHMARK_PACED_PERCENT 20.0
+/* the fewest frames a 0.1% low is the mean of for the results not to call
+it rough (CapFrameX's warning: a short capture's 0.1% low is a few frames') */
+#define BENCHMARK_LOW_FRAMES 10
 
 /* the stress test's level, results' name, measure and log (its seconds
 from the player's first unit, as the cues') */
@@ -323,6 +326,11 @@ static struct
 	char file[160];
 	char window[32];
 	char processor[160];
+	/* the last run of the same scenario and pacing (report_benchmark_last),
+	the results' LAST RUN column */
+	int has_last;
+	struct report_measure last;
+	char last_file[160];
 } benchmark;
 
 static void benchmark_set(
@@ -434,7 +442,8 @@ static void benchmark_begin(
 	benchmark.playing = FALSE;
 	benchmark.failure[0] = 0;
 	memset(&benchmark.measure, 0, sizeof(benchmark.measure));
-	benchmark.file[0] = benchmark.verdict[0] = 0;
+	benchmark.file[0] = benchmark.verdict[0] = benchmark.last_file[0] = 0;
+	benchmark.has_last = 0;
 	benchmark.stress_log_second = 0.0;
 	benchmark.enemies_most = 0;
 	benchmark.partner_brought = FALSE;
@@ -573,6 +582,12 @@ static void benchmark_finish(
 		}
 		snprintf(benchmark.file, sizeof(benchmark.file), "(the results could not be saved)");
 	}
+	/* (the newest earlier file of this scenario and pacing; with none saved
+	this time, the newest of them) */
+	benchmark.has_last = report_benchmark_last(about, strncmp(benchmark.file, "benchmarks/", 11) ? NULL :
+		benchmark.file, &benchmark.last, benchmark.last_file, sizeof(benchmark.last_file));
+	if (benchmark.has_last)
+		platform_log("benchmark: the last run of this scenario: %s", benchmark.last_file);
 	if (benchmark.stress)
 	{
 		unsigned long feeds = spartan_link_feeds_drawn() - benchmark.feeds_before;
@@ -880,6 +895,7 @@ enum
 	_benchmark_row_p50,
 	_benchmark_row_p95,
 	_benchmark_row_p99,
+	_benchmark_row_spread,
 	_benchmark_row_gpu,
 	_benchmark_row_game,
 	_benchmark_row_render,
@@ -887,40 +903,54 @@ enum
 	NUMBER_OF_BENCHMARK_ROWS
 };
 
+/* row index's label and its value in measure (a last run's from an older
+file may lack one: -1, a dash) */
 static void benchmark_row(
 	short index,
+	struct report_measure const *measure,
 	char *label,
 	char *value,
 	unsigned long size)
 {
-	struct report_measure const *measure = &benchmark.measure;
 
 	label[0] = value[0] = 0;
 	switch (index)
 	{
 	case _benchmark_row_average:
 		snprintf(label, size, "Average");
-		snprintf(value, size, "%.1f fps (%.2f ms)", measure->average_fps, measure->average_ms);
+		snprintf(value, size, "%.1f fps", measure->average_fps);
 		break;
 	case _benchmark_row_low_1:
-		snprintf(label, size, "1%% low");
+		snprintf(label, size, "1%% low (by frames)");
 		snprintf(value, size, "%.1f fps", measure->low_1_fps);
 		break;
 	case _benchmark_row_low_01:
-		snprintf(label, size, "0.1%% low");
-		snprintf(value, size, "%.1f fps", measure->low_01_fps);
+		snprintf(label, size, "0.1%% low (by frames)");
+		/* (rough when it is the mean of fewer than BENCHMARK_LOW_FRAMES frames:
+		a short or slow run's) */
+		if (measure->frames / 1000 < BENCHMARK_LOW_FRAMES)
+			snprintf(value, size, "%.1f fps (rough)", measure->low_01_fps);
+		else
+			snprintf(value, size, "%.1f fps", measure->low_01_fps);
 		break;
 	case _benchmark_row_p50:
 		snprintf(label, size, "Frame time, median");
 		snprintf(value, size, "%.2f ms", measure->p50_ms);
 		break;
 	case _benchmark_row_p95:
-		snprintf(label, size, "Frame time, 95th percentile");
+		snprintf(label, size, "Frame time, p95");
 		snprintf(value, size, "%.2f ms", measure->p95_ms);
 		break;
 	case _benchmark_row_p99:
-		snprintf(label, size, "Frame time, 99th percentile");
+		snprintf(label, size, "Frame time, p99");
 		snprintf(value, size, "%.2f ms", measure->p99_ms);
+		break;
+	case _benchmark_row_spread:
+		snprintf(label, size, "Spread, p1 to p99");
+		if (measure->p1_ms < 0.0)
+			snprintf(value, size, "-");
+		else
+			snprintf(value, size, "%.2f ms", measure->p99_ms - measure->p1_ms);
 		break;
 	case _benchmark_row_gpu:
 		snprintf(label, size, "GPU, a frame");
@@ -986,7 +1016,17 @@ static void benchmark_source_cell(
 	char label[64], value[64];
 
 	(void)focused;
-	benchmark_row(index, label, value, sizeof(label));
+	if (!strcmp(column, "last"))
+	{
+		/* (no earlier run of this scenario: a dash) */
+		if (benchmark.has_last)
+			benchmark_row(index, &benchmark.last, label, value, sizeof(label));
+		else
+			snprintf(value, sizeof(value), "-");
+		benchmark_widen(value, cell->text, MENU_TABLE_TEXT_LENGTH);
+		return;
+	}
+	benchmark_row(index, &benchmark.measure, label, value, sizeof(label));
 	benchmark_widen(strcmp(column, "value") ? label : value, cell->text, MENU_TABLE_TEXT_LENGTH);
 }
 
@@ -1027,6 +1067,12 @@ int benchmark_value(
 		snprintf(value, size, "%s", benchmark.processor);
 	else if (!strcmp(name, "benchmark.file") && !failed)
 		snprintf(value, size, "%s", benchmark.file);
+	/* (the results' columns: LAST RUN's with the GOAT menus, the stock two
+	without) */
+	else if (!strcmp(name, "benchmark.goat") && config_boolean("display.goat_menus"))
+		snprintf(value, size, "1");
+	else if (!strcmp(name, "benchmark.stock") && !config_boolean("display.goat_menus"))
+		snprintf(value, size, "1");
 	else if (!strcmp(name, "benchmark.scenario") && benchmark.stress)
 		snprintf(value, size, "Stress test: Halo, second half, enemies %ldx (up to %ld at once), %.0f seconds",
 			benchmark.multiplier, benchmark.enemies_most, STRESS_SECONDS);
