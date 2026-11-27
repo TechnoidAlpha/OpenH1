@@ -296,6 +296,10 @@ struct menu_screen
 	/* (the menus' scene's sky from when the screen opens: MENU_SCREEN_SKY_*,
 	sky="stock|galaxy"; unset leaves it as the screens before set it) */
 	int sky;
+	/* (the baked layers under the galaxy sky from when the screen opens:
+	MENU_SCREEN_SKY_*, sky-layers="stock|baked" (baked as GALAXY); unset
+	leaves them as the screens before set them) */
+	int sky_layers;
 	char const *file;
 	struct menu_screen_block blocks[MENU_SCREEN_MAXIMUM_BLOCKS];
 	int block_count;

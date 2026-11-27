@@ -1469,6 +1469,8 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 	/* (the menus' scene's sky, from this screen on: galaxy_sky.c) */
 	if (screen->sky != MENU_SCREEN_SKY_UNSET)
 		galaxy_sky_declare(screen->sky == MENU_SCREEN_SKY_GALAXY);
+	if (screen->sky_layers != MENU_SCREEN_SKY_UNSET)
+		galaxy_sky_declare_layers(screen->sky_layers == MENU_SCREEN_SKY_GALAXY);
 	/* (a screen with a table: the tall layout's, menu_screen_tall.inc) */
 	for (index = 0; index < screen->block_count; index++)
 	{

@@ -622,6 +622,14 @@ static const struct config_setting config_settings[] =
 		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
 		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
 		"ui.map's original bitmap. Other renderers keep it." },
+	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
+		_platform_all,
+		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
+		"point stars this many times as bright, 1.0 (as the original) to 4.0." },
+	{ "display.menu_planet_bump", _config_real, "0.0", "HALO_MENU_PLANET_BUMP", _environment_value,
+		_platform_all,
+		"With display.menu_galaxy: the menu planet's surface relief, from its\n"
+		"own texture's fine detail, 0.0 (none, as the original) to 2.0." },
 	{ "display.menu_language", _config_string, "\"maps\"", "HALO_MENU_LANGUAGE", _environment_value, _platform_all,
 		"The PC menus' language: \"maps\" for the language of the Custom Edition\n"
 		"whose loc.map is in custom_maps (as that edition shows them; English\n"
