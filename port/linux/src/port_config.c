@@ -648,14 +648,20 @@ static const struct config_setting config_settings[] =
 		"\"chinese\" or \"chinese_simplified\". A line with letters the game's\n"
 		"font cannot draw is shown in English." },
 	{ "display.perf_overlay", _config_string, "\"off\"", "HALO_PERF_OVERLAY", _environment_value, _platform_all,
-		"The performance overlay at the bottom right: \"off\"; \"simple\", the\n"
-		"frame rate averaged over half a second, green at 30 and over (the\n"
-		"console's display_framerate draws it too); or \"detailed\", with the\n"
+		"The performance overlay, in display.perf_overlay_corner's corner: \"off\";\n"
+		"\"simple\", the frame rate averaged over half a second, green at 30 and\n"
+		"over (the console's display_framerate draws it too); or \"detailed\", with the\n"
 		"frame's time, the 1% low over the last 10 seconds, and a frame's\n"
 		"milliseconds on the GPU (as the backend measures it), the renderer's\n"
 		"thread, waiting for the display and on the game's thread. An older\n"
 		"version's display.show_fps or display.show_frame_rate = true reads as\n"
 		"\"simple\"." },
+	{ "display.perf_overlay_corner", _config_string, "\"bottom_right\"", "HALO_PERF_OVERLAY_CORNER",
+		_environment_value, _platform_all,
+		"The performance overlay's corner: \"bottom_right\" (the console's\n"
+		"place), \"bottom_left\", \"top_right\" or \"top_left\". The frame rate\n"
+		"sits in the corner and the detailed view's times beside it, toward\n"
+		"the middle." },
 	{ "display.benchmark_pacing", _config_string, "\"uncapped\"", "HALO_BENCHMARK_PACING", _environment_value,
 		_platform_all,
 		"The built-in benchmark's frame pacing (Settings > Video > Frame Rate &\n"

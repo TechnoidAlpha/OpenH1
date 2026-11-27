@@ -908,6 +908,13 @@
 			<choice shown="SIMPLE" value="simple"/>
 			<choice shown="DETAILED" value="detailed"/>
 		</row>
+		<row key="perf_overlay_corner" kind="choice" setting="display.perf_overlay_corner" label="OVERLAY CORNER" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS" search_choices="bottom right left top" when="goat_menus">
+			<help>The corner the performance overlay sits in: the frame rate in the corner, the Detailed times beside it. Bottom right is where the console drew it.</help>
+			<choice shown="BOTTOM RIGHT" value="bottom_right"/>
+			<choice shown="BOTTOM LEFT" value="bottom_left"/>
+			<choice shown="TOP RIGHT" value="top_right"/>
+			<choice shown="TOP LEFT" value="top_left"/>
+		</row>
 		<row key="timings" kind="choice" setting="debug.timings" label="DEVELOPER TIMINGS" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS">
 			<help>Times the game's own work (AI, objects, effects, scripts...) and, with Vulkan, each graphics setting's passes on the GPU, shown in the Detailed overlay with counts of objects and effects. Off times nothing.</help>
 			<choice shown="ON" value="true"/>
@@ -918,7 +925,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_3" title="BENCHMARK"/>
+		<section key="section_4" title="BENCHMARK"/>
 		<row key="benchmark_pacing" kind="choice" setting="display.benchmark_pacing" label="BENCHMARK PACING" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS" search_choices="uncapped your settings" when="!in_game">
 			<help>What the benchmark measures. Uncapped turns VSync, Variable Refresh and the frame cap off for the run: what your computer can draw. Your Settings keeps them: what you see as you play.</help>
 			<choice shown="UNCAPPED" value="uncapped"/>
