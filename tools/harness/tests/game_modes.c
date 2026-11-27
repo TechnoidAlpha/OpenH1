@@ -50,6 +50,7 @@ static struct unit_datum *unit_try_and_get(long index){return index==7?&killer_u
 (game.royale on, or the host's game); Glassed's the same by game.glassed */
 #define ROYALE_DEFAULT_BLEED_OUT 30
 #define ROYALE_DEFAULT_REVIVE 3
+#define ROYALE_GLASSED_DEFAULT_SQUAD 2
 static boolean royale_allowed;
 static boolean royale_game_allowed(void){return royale_allowed;}
 static boolean glassed_allowed;
@@ -94,6 +95,7 @@ int main(int argc,char **argv)
   CHECK(options.infection_initial_zombies==1&&options.infection_zombie_speed==150&&
    options.infection_skull_damage==200&&options.infection_respawn_time==5,"Infection's defaults");
   CHECK(options.infection_countdown==0,"a countdown of 0 is one");
+  CHECK(options.glassed_squad==2,"Glassed's squads of two (%d)",options.glassed_squad);
  } else CASE("options_default") {
   memset(&options,0xAA,sizeof(options));
   game_modes_options_default(&options);
@@ -103,6 +105,7 @@ int main(int argc,char **argv)
   CHECK(options.time_limit==(short)0xAAAA,"the game type's own options left alone");
   game_modes_options_sanitize(&options);
   CHECK(options.infection_countdown==10&&options.infection_zombie_speed==150,"the defaults are in range");
+  CHECK(options.glassed_squad==2,"Glassed's default squad (%d)",options.glassed_squad);
  } else CASE("hardcore_restore") {
   wounded_killer(0.25f,0.0f);
   game_modes_player_killed(1,2,FALSE);
@@ -138,17 +141,19 @@ int main(int argc,char **argv)
    "booleans are 0 or 1");
   CHECK(options.infection_initial_zombies==1&&options.infection_zombie_speed==150&&options.infection_skull_damage==200&&
    options.infection_respawn_time==5&&options.infection_countdown==10,"out of range: the defaults");
+  CHECK(options.glassed_squad==2,"a squad of 255: Glassed's default (%d)",options.glassed_squad);
   CHECK(options.gun_game_order==_gun_game_order_strongest_first,"an unknown order");
   for(int index=0;index<(int)sizeof(options.reserved);index++) CHECK(options.reserved[index]==0,"reserved cleared");
  } else CASE("sanitize_keeps") {
   memset(&options,0,sizeof(options));
   options.mode=_game_mode_infection;options.infection_initial_zombies=16;options.infection_zombie_speed=200;
   options.infection_skull_damage=100;options.infection_respawn_time=30;options.infection_countdown=30;
-  options.gun_game_order=_gun_game_order_random;
+  options.gun_game_order=_gun_game_order_random;options.glassed_squad=1;
   game_modes_options_sanitize(&options);
   CHECK(options.mode==_game_mode_infection&&options.infection_initial_zombies==16&&options.infection_zombie_speed==200&&
    options.infection_skull_damage==100&&options.infection_respawn_time==30&&options.infection_countdown==30&&
    options.gun_game_order==_gun_game_order_random,"values in range are kept");
+  CHECK(options.glassed_squad==1,"Glassed's solos kept (%d)",options.glassed_squad);
  } else CASE("variant_mode") {
   struct game_variant variant;
   memset(&variant,0,sizeof(variant));memset(&options,0,sizeof(options));

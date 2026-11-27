@@ -70,6 +70,9 @@ struct royale_rules_settings
 	/* (Glassed's) no downs: a lethal hit kills, as it does a slot with no
 	squadmate standing */
 	boolean no_downs;
+	/* (Glassed's) a squad's slots at the draw: 1 plays solos; any other
+	value ROYALE_RULES_SQUAD_SIZE */
+	short squad_size;
 };
 
 struct royale_rules_slot

@@ -77,6 +77,11 @@ def test_case(case):
      'variant_mode'),
     (('&& royale_game_allowed()', ''), 'variant_mode'),
     (('&& royale_glassed_allowed()', ''), 'variant_mode'),
+    # (Glassed's squad left as given: 255 players, or solos lost)
+    (('options->glassed_squad = game_modes_option(options->glassed_squad, 1, 2, ROYALE_GLASSED_DEFAULT_SQUAD);', ''),
+     'sanitize_range'),
+    (('game_modes_option(options->glassed_squad, 1, 2,', 'game_modes_option(options->glassed_squad, 2, 2,'),
+     'sanitize_keeps'),
     # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
     (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),
     (('count += game_modes_gametype_offered(index) ? 1 : 0;', 'count++;'), 'gametype_list'),

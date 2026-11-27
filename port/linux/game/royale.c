@@ -459,6 +459,7 @@ static void royale_settings_build(
 	royale.settings.skip_insertion = !royale_insertion_running();
 	/* (Glassed's rules) */
 	royale.settings.no_downs = royale_glassed();
+	royale.settings.squad_size = royale_glassed() ? options->glassed_squad : ROYALE_RULES_SQUAD_SIZE;
 }
 
 /* the map's name without its folders ("levels\b30\b30": "b30") */

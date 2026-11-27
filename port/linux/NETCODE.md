@@ -431,6 +431,11 @@ revive's time (seconds), and whether the dead go to the Reclaimer
 empty and ignore them; only a Royale game (its game mode, which they do
 not know) reads them. A build without Royale that joins a Royale host
 plays a broken game, which the hidden setting keeps from players for now.
+Glassed (a mode of its own played with Royale's parts and Royale's state,
+hidden behind `game.glassed`) takes one more the same way, a squad's
+players (`glassed_squad`: 1 or 2, 0 for 2; the struct is still 0x2C
+bytes), and a client learns the mode from the variant's options. A build
+without Glassed reads its mode as none and plays plain Slayer.
 
 OpenH1's own games ("OpenH1 60 Tick" and the like, below; Standard games in
 the code) have a protocol version of their own,

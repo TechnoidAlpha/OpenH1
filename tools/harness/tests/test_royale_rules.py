@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
-         "take", "no-downs"]
+         "take", "no-downs", "solos"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -55,6 +55,9 @@ NEGATIVE_CONTROLS = {
     # Glassed's no downs ignored: a lethal hit downs as in Royale
     "glassed-downs": (("if (settings->no_downs || !royale_rules_can_be_downed(rules, slot))",
                        "if (!royale_rules_can_be_downed(rules, slot))"), "no-downs"),
+    # Glassed's squads of one drawn as pairs
+    "solos-paired": (("long size = settings->squad_size == 1 ? 1 : ROYALE_RULES_SQUAD_SIZE;",
+                      "long size = ROYALE_RULES_SQUAD_SIZE;"), "solos"),
 }
 
 

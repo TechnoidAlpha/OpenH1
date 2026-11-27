@@ -5,8 +5,9 @@ Royale's rules as a state machine of plain data (royale_rules.h):
 
 - LOBBY: players gather for settings->lobby_ticks; then the squads are drawn
   (the slots in the game shuffled with the game's seed, paired in order: a
-  last odd one plays alone) and INSERTION begins with everyone IN_PELICAN
-  (ALIVE at once without an insertion lane).
+  last odd one plays alone; with settings->squad_size 1, each one) and
+  INSERTION begins with everyone IN_PELICAN (ALIVE at once without an
+  insertion lane).
 - INSERTION: the insertion lane moves slots to FALLING and ALIVE; PLAY once
   none is aboard or falling, or after settings->insertion_ticks (those left
   are ALIVE).
@@ -355,9 +356,10 @@ void royale_rules_set_state(
 }
 
 /* the squads drawn: the slots in the game shuffled (a xorshift of the
-seed), paired in order */
+seed), paired in order (or each alone: Glassed's solos) */
 static void royale_rules_draw_squads(
 	struct royale_rules *rules,
+	struct royale_rules_settings const *settings,
 	unsigned long seed)
 {
 	byte order[ROYALE_RULES_MAXIMUM_SLOTS];
@@ -365,6 +367,7 @@ static void royale_rules_draw_squads(
 	long slot;
 	long index;
 	unsigned long state = seed ? seed : 0x9E3779B9UL;
+	long size = settings->squad_size == 1 ? 1 : ROYALE_RULES_SQUAD_SIZE;
 
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 	{
@@ -385,10 +388,10 @@ static void royale_rules_draw_squads(
 		order[other] = swap;
 	}
 	rules->squad_count = 0;
-	for (index = 0; index < count && index / ROYALE_RULES_SQUAD_SIZE < ROYALE_RULES_MAXIMUM_SQUADS; index++)
+	for (index = 0; index < count && index / size < ROYALE_RULES_MAXIMUM_SQUADS; index++)
 	{
-		rules->slots[order[index]].squad = (byte)(index / ROYALE_RULES_SQUAD_SIZE);
-		rules->squad_count = (byte)(index / ROYALE_RULES_SQUAD_SIZE + 1);
+		rules->slots[order[index]].squad = (byte)(index / size);
+		rules->squad_count = (byte)(index / size + 1);
 	}
 	/* (past the squads' count: no squad, out) */
 	for (; index < count; index++)
@@ -414,7 +417,7 @@ void royale_rules_tick(
 	case ROYALE_RULES_PHASE_LOBBY:
 		if (rules->phase_time >= settings->lobby_ticks)
 		{
-			royale_rules_draw_squads(rules, seed);
+			royale_rules_draw_squads(rules, settings, seed);
 			royale_rules_set_phase(rules, ROYALE_RULES_PHASE_INSERTION);
 			for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 			{

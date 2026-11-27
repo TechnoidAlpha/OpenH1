@@ -102,6 +102,8 @@ const struct server_rule_definition server_rule_definitions[] =
 		"Hardcore: no motion sensor, no aim assist, a kill restores the killer's health and shields"),
 	RULE_BOOLEAN("force_team_spawns", NULL, "options", ALL,
 		"A team game spawns its players only at their own team's CTF spawn points"),
+	RULE_INTEGER("glassed_squad", NULL, "options", _server_engine_slayer, 0, 2,
+		"Glassed: a squad's players, 1 (solos) or 2; 0 for the default, 2"),
 
 	RULE_BOOLEAN("assault", NULL, "ctf", _server_engine_ctf, "One team defends the flag, the other attacks"),
 	RULE_BOOLEAN("reset_on_capture", NULL, "ctf", _server_engine_ctf, "Both flags go home at a capture"),

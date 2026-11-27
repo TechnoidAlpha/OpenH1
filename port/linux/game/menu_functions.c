@@ -8233,7 +8233,10 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 		usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
 		break;
 	case _game_mode_glassed:
-		usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
+		if (options.glassed_squad == 1)
+			usnprintf(text, size - 1, L"%s\r\nSolos\r\nThe last player alive wins", kind);
+		else
+			usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
 		break;
 	default:
 		usnprintf(text, size - 1, L"%s\r\n%s\r\nScore to win: %ld", kind ? kind : engine_names[engine],

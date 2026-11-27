@@ -303,7 +303,10 @@ struct game_variant_options
 	byte royale_bleed_out;
 	byte royale_revive;
 	boolean royale_gulag;
-	byte reserved[2];
+	/* port: Glassed (royale.c): a squad's players, 1 or 2 (0: 2). Taken
+	from reserved, which older builds zero and ignore */
+	byte glassed_squad;
+	byte reserved[1];
 };
 
 typedef char verify_game_variant_options_size[sizeof(struct game_variant_options) == 0x2C ? 1 : -1];

@@ -302,6 +302,44 @@ static void case_no_downs(void)
 	CHECK(royale_rules_lethal(&rules, &settings, a, enemy_of(a)), "Royale's settings did not down");
 }
 
+/* Glassed's squads of one: every player drawn alone, none with a squadmate
+to down them for; a squad size of 2 draws Royale's pairs */
+static void case_solos(void)
+{
+	struct royale_rules_settings glassed = settings;
+	byte royale_squads[6];
+	long slot;
+	int seen[ROYALE_RULES_MAXIMUM_SQUADS] = { 0 };
+
+	start(6, 77);
+	for (slot = 0; slot < 6; slot++)
+		royale_squads[slot] = rules.slots[slot].squad;
+	glassed.squad_size = 1;
+	royale_rules_reset(&rules);
+	for (slot = 0; slot < 6; slot++)
+		royale_rules_join(&rules, slot);
+	while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.squad_count == 6 && rules.squads_alive == 6, "%d squads (%d alive) of 6 solos", rules.squad_count,
+		rules.squads_alive);
+	for (slot = 0; slot < 6; slot++)
+	{
+		CHECK(rules.slots[slot].squad < 6, "slot %ld squad %d", slot, rules.slots[slot].squad);
+		CHECK(!seen[rules.slots[slot].squad]++, "slot %ld shares squad %d", slot, rules.slots[slot].squad);
+		CHECK(royale_rules_squadmate(&rules, slot) == NONE, "slot %ld has a squadmate", slot);
+	}
+	CHECK(!royale_rules_lethal(&rules, &glassed, 0, 1), "a solo downed");
+	/* (2: Royale's pairs, the same seed the same squads) */
+	glassed.squad_size = 2;
+	royale_rules_reset(&rules);
+	for (slot = 0; slot < 6; slot++)
+		royale_rules_join(&rules, slot);
+	while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	for (slot = 0; slot < 6; slot++)
+		CHECK(rules.slots[slot].squad == royale_squads[slot], "slot %ld drew another squad of two", slot);
+}
+
 /* the lanes move only what they may: a landing never stands the downed nor
 brings back one out */
 static void case_lane_states(void)
@@ -498,6 +536,8 @@ int main(int argc, char **argv)
 		case_take();
 	else if (!strcmp(name, "no-downs"))
 		case_no_downs();
+	else if (!strcmp(name, "solos"))
+		case_solos();
 	else
 		return 2;
 	return 0;
