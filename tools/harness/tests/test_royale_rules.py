@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
-         "take", "no-downs", "solos"]
+         "take", "no-downs", "solos", "solos-limit"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -58,6 +58,11 @@ NEGATIVE_CONTROLS = {
     # Glassed's squads of one drawn as pairs
     "solos-paired": (("long size = settings->squad_size == 1 ? 1 : ROYALE_RULES_SQUAD_SIZE;",
                       "long size = ROYALE_RULES_SQUAD_SIZE;"), "solos"),
+    # the squads' limit one short: a player who could play is out
+    "squad-limit-short": (("index / size < ROYALE_RULES_MAXIMUM_SQUADS;", "index / size < ROYALE_RULES_MAXIMUM_SQUADS - 1;"),
+                          "solos-limit"),
+    # the players past the limit left in, with no squad
+    "past-limit-in": (("\t\trules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;", "\t\t;"), "solos-limit"),
 }
 
 

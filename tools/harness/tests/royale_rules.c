@@ -340,6 +340,43 @@ static void case_solos(void)
 		CHECK(rules.slots[slot].squad == royale_squads[slot], "slot %ld drew another squad of two", slot);
 }
 
+/* more solos than squads: the first 64 drawn get one each, the rest are out,
+no squad past the arrays */
+static void case_solos_limit(void)
+{
+	struct royale_rules_settings glassed = settings;
+	int seen[ROYALE_RULES_MAXIMUM_SQUADS] = { 0 };
+	long slot;
+	int in = 0;
+	int out = 0;
+
+	glassed.squad_size = 1;
+	royale_rules_reset(&rules);
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+		royale_rules_join(&rules, slot);
+	while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.squad_count == ROYALE_RULES_MAXIMUM_SQUADS && rules.squads_alive == ROYALE_RULES_MAXIMUM_SQUADS,
+		"%d squads (%d alive) of %d solos", rules.squad_count, rules.squads_alive, ROYALE_RULES_MAXIMUM_SLOTS);
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		struct royale_rules_slot const *entry = &rules.slots[slot];
+
+		if (entry->squad == SLOT_NONE)
+		{
+			CHECK(entry->state == ROYALE_RULES_ELIMINATED, "slot %ld with no squad in state %d", slot, entry->state);
+			out++;
+			continue;
+		}
+		CHECK(entry->squad < ROYALE_RULES_MAXIMUM_SQUADS, "slot %ld squad %d past the arrays", slot, entry->squad);
+		CHECK(!seen[entry->squad]++, "slot %ld shares squad %d", slot, entry->squad);
+		CHECK(entry->state == ROYALE_RULES_ALIVE, "slot %ld in a squad in state %d", slot, entry->state);
+		in++;
+	}
+	CHECK(in == ROYALE_RULES_MAXIMUM_SQUADS && out == ROYALE_RULES_MAXIMUM_SLOTS - ROYALE_RULES_MAXIMUM_SQUADS,
+		"%d played, %d out", in, out);
+}
+
 /* the lanes move only what they may: a landing never stands the downed nor
 brings back one out */
 static void case_lane_states(void)
@@ -538,6 +575,8 @@ int main(int argc, char **argv)
 		case_no_downs();
 	else if (!strcmp(name, "solos"))
 		case_solos();
+	else if (!strcmp(name, "solos-limit"))
+		case_solos_limit();
 	else
 		return 2;
 	return 0;

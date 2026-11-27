@@ -356,7 +356,9 @@ void royale_rules_set_state(
 }
 
 /* the squads drawn: the slots in the game shuffled (a xorshift of the
-seed), paired in order (or each alone: Glassed's solos) */
+seed), paired in order (or each alone: Glassed's solos). With squads of
+one the squads' limit, ROYALE_RULES_MAXIMUM_SQUADS, caps the players who
+play: those past it are out at the draw */
 static void royale_rules_draw_squads(
 	struct royale_rules *rules,
 	struct royale_rules_settings const *settings,
