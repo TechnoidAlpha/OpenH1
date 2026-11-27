@@ -737,7 +737,8 @@ static void cinema_draw_flyover(
 	bounds.x1 = window.x1;
 	bounds.y0 = (short)(window.y0 + bar + height / 14);
 	bounds.y1 = (short)(bounds.y0 + cinema_font_height(large) * 3);
-	cinema_text(&bounds, large, 2, 2.4f, L"R O Y A L E", 1.0f, 1.0f, 1.0f, fade);
+	cinema_text(&bounds, large, 2, 2.4f, royale_glassed() ? L"G L A S S E D" : L"R O Y A L E", 1.0f, 1.0f, 1.0f,
+		fade);
 	bounds.y0 = (short)(bounds.y0 + cinema_font_height(large) * 5 / 2);
 	bounds.y1 = (short)(bounds.y0 + line * 2);
 	cinema_text(&bounds, small, 2, 1.0f, cinema_map_title(), 0.62f, 0.78f, 1.0f, fade);
@@ -998,14 +999,22 @@ static void cinema_draw_report(
 	report_quad(&report, report.left - 24, 64, report.right + 24, 410, 0xE0061433);
 	report_quad(&report, report.left - 24, 63, report.right + 24, 64.5f, CARNAGE_TABLE_EDGE);
 	report_quad(&report, report.left - 24, 409.5f, report.right + 24, 411, CARNAGE_TABLE_EDGE);
-	report_text(&report, report.left, 34, report.right, 62, L"ROYALE CARNAGE REPORT", large, 2, 24.0f,
-		CARNAGE_BLUE);
+	report_text(&report, report.left, 34, report.right, 62,
+		royale_glassed() ? L"GLASSED CARNAGE REPORT" : L"ROYALE CARNAGE REPORT", large, 2, 24.0f, CARNAGE_BLUE);
 	/* the game's line */
 	{
 		long match_seconds = royale_match_time() / TICKS_PER_SECOND;
 
-		usnprintf(text, NUMBEROF(text) - 1, L"ROYALE   \x00B7   %s   \x00B7   %ld:%02ld   \x00B7   %d SQUADS",
-			cinema_map_title(), match_seconds / 60, match_seconds % 60, squad_count);
+		if (royale_glassed())
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"GLASSED   \x00B7   %s   \x00B7   %ld:%02ld   \x00B7   %d SQUADS",
+				cinema_map_title(), match_seconds / 60, match_seconds % 60, squad_count);
+		}
+		else
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"ROYALE   \x00B7   %s   \x00B7   %ld:%02ld   \x00B7   %d SQUADS",
+				cinema_map_title(), match_seconds / 60, match_seconds % 60, squad_count);
+		}
 		text[NUMBEROF(text) - 1] = 0;
 		report_text(&report, report.left, 72, report.right, 88, text, small, 0, 10.0f, CARNAGE_INFO);
 	}

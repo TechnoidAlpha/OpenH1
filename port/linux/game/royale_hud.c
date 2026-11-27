@@ -721,7 +721,8 @@ static void royale_hud_draw_state(
 	}
 	case ROYALE_PLAYER_NONE:
 		if (royale_phase() != ROYALE_PHASE_LOBBY)
-			royale_hud_text(&bounds, 2, L"SPECTATING  -  THE NEXT ROYALE STARTS AFTER THIS ONE", &color);
+			royale_hud_text(&bounds, 2, royale_glassed() ? L"SPECTATING  -  THE NEXT GLASSED STARTS AFTER THIS ONE" :
+				L"SPECTATING  -  THE NEXT ROYALE STARTS AFTER THIS ONE", &color);
 		break;
 	default:
 		break;

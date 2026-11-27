@@ -1082,7 +1082,9 @@ static void royale_config_check(
 	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
 	{
 		if (local_player_get_player_index(local_player_index) != NONE)
-			hud_print_message(local_player_index, L"Your Royale map data differs from the host's: update the game.");
+			hud_print_message(local_player_index, royale_glassed() ?
+				L"Your Glassed map data differs from the host's: update the game." :
+				L"Your Royale map data differs from the host's: update the game.");
 	}
 }
 
@@ -1275,7 +1277,10 @@ static void royale_draw_banner(
 	{
 	case ROYALE_RULES_PHASE_LOBBY:
 		seconds = MAX(royale.settings.lobby_ticks - royale.rules.phase_time, 0) / TICKS_PER_SECOND;
-		usnprintf(text, NUMBEROF(text) - 1, L"ROYALE  -  SQUADS DRAWN IN %ld", seconds + 1);
+		if (royale_glassed())
+			usnprintf(text, NUMBEROF(text) - 1, L"GLASSED  -  SQUADS DRAWN IN %ld", seconds + 1);
+		else
+			usnprintf(text, NUMBEROF(text) - 1, L"ROYALE  -  SQUADS DRAWN IN %ld", seconds + 1);
 		break;
 	case ROYALE_RULES_PHASE_INSERTION:
 		if (state != ROYALE_PLAYER_IN_PELICAN && state != ROYALE_PLAYER_FALLING)
