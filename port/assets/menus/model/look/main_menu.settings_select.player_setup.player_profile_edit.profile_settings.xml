@@ -22,6 +22,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_report" x="28" y="331"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/section_11" x="28" y="362"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_about" x="28" y="384"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_about_copy" x="28" y="384"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_licenses" x="28" y="409"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/button_bar" x="0" y="448"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/tabs" x="0" y="46"/>
@@ -209,11 +210,18 @@
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/about_label" type="text" box="0 0 332 24" wide="0 244" past="0 193">
 		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" index="12" scale="1 1.2"/>
 	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_about_copy" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/about_copy_label" x="0" y="0"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/about_copy_label" type="text" box="0 0 332 24" wide="0 244" past="0 193">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" index="13" scale="1 1.2"/>
+	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_licenses" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
 		<text color="#FF2896FF"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/licenses_label" x="0" y="0"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/licenses_label" type="text" box="0 0 332 24" wide="0 244" past="0 193">
-		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" index="13" scale="1 1.2"/>
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" index="14" scale="1 1.2"/>
 	</look>
 </model>

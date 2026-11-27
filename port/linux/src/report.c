@@ -87,6 +87,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include "port_config.h"
 #include "posix.h"
 #include "report.h"
+#include "build_line.h"
 #include "input_trace.h"
 #include "xgpu_backend.h"
 #include "frame_gpu.h"
@@ -98,6 +99,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/utsname.h>
 
 int mkdir(const char *path, unsigned int mode);
 /* errors.c's: debug.txt's reference address is its own */
@@ -2973,6 +2975,50 @@ void platform_video_drawable_size(int *width, int *height);
 void report_processor_text(char *text, size_t size)
 {
 	report_processor(text, size);
+}
+
+/* the OS's words, its version with them: report_platform's, with the
+host's uname release (Windows' 10.0.B, as Windows 10 or 11; Darwin's; the
+kernel's). Never the computer's name, which uname gives too */
+void report_os_text(char *text, size_t size)
+{
+	struct utsname host;
+
+	if (!text || !size)
+		return;
+	if (uname(&host) != 0)
+		build_line_os(report_platform(), NULL, NULL, text, (unsigned long)size);
+	else
+		build_line_os(report_platform(), host.sysname, host.release, text, (unsigned long)size);
+}
+
+/* the build and system details Settings' ABOUT copies, one line: "GOAT H1
+<build> | <OS> | GPU: <gpu> | CPU: <cpu>", to paste into a problem report
+written by hand (nothing is sent; build_line.c) */
+void report_about_text(char *text, size_t size)
+{
+	char build[160], os[128], processor[256];
+
+	if (!text || !size)
+		return;
+	updater_build_text(build, sizeof(build));
+	report_os_text(os, sizeof(os));
+	report_processor(processor, sizeof(processor));
+	build_line_about(build, os, xgpu_backend_device()[0] ? xgpu_backend_device() : "unknown (no renderer)",
+		processor, text, (unsigned long)size);
+}
+
+/* REPORT A PROBLEM's help: what its report names, this build's version and
+the OS (build_line_version_os) */
+void report_version_os_text(char *text, size_t size)
+{
+	char build[160], os[128];
+
+	if (!text || !size)
+		return;
+	updater_build_text(build, sizeof(build));
+	report_os_text(os, sizeof(os));
+	build_line_version_os(build, os, text, (unsigned long)size);
 }
 
 unsigned long report_frames_mark(void)

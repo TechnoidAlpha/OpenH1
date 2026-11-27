@@ -106,6 +106,12 @@ void report_measure_frames(const uint32_t *micros, const struct report_frame_wor
 	uint32_t *scratch, struct report_measure *measure);
 /* the processor's name and its cores, as report.md gives them */
 void report_processor_text(char *text, size_t size);
+/* the OS's words and version (never the computer's name); Settings' ABOUT
+copy, one line of the build, OS, GPU and processor; and REPORT A PROBLEM's
+help naming this build and the OS (build_line.c) */
+void report_os_text(char *text, size_t size);
+void report_about_text(char *text, size_t size);
+void report_version_os_text(char *text, size_t size);
 /* the frames presented so far: a mark a benchmark's measure begins or ends
 at */
 unsigned long report_frames_mark(void);

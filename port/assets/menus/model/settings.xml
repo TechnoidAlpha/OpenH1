@@ -477,8 +477,12 @@
 			<help>Saves a report (the log, your settings and GPU, the frame rate and a screenshot) and opens a GitHub issue filled in with it: say what happened, drag in the report's file, submit. F8 does the same in a game, its screenshot that moment.</help>
 		</row>
 		<section key="section_11" title="ABOUT"/>
-		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT">
+		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT" when="!goat_menus">
 			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
+		</row>
+		<row key="about_copy" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT" when="goat_menus" run="port settings about" same_place="true">
+			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
+			<note>Select it to copy this build's and your computer's details in one line, to paste into a problem report.</note>
 		</row>
 		<row key="licenses" kind="link" label="LICENSES ›" crumb="PROFILES › ABOUT" when="goat_menus" open="screens/licenses">
 			<help>GOAT H1's license and those of the software and fonts this build carries, each to read in full.</help>

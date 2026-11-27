@@ -2996,6 +2996,7 @@ static boolean settings_profile_new(struct widget_instance *widget, struct event
 
 static void settings_weapon_reset(struct widget_instance *screen);
 static void clear_caches_press(void);
+static void about_press(void);
 static void mcc_import_press(void);
 static void mcc_import_remove_press(void);
 /* Settings' search, the menu engine's (settings_search_menu.inc) */
@@ -3153,6 +3154,12 @@ static boolean settings_function(char const *name, struct widget_instance *widge
 		opened for it, port/linux/src/report.c, which says where) */
 		report_request(FALSE);
 		ui_play_audio_feedback_sound(SOUND_FORWARD);
+	}
+	else if (!strcmp(name, "about"))
+	{
+		/* (ABOUT: this build's and the computer's details copied, one line;
+		nothing is sent) */
+		about_press();
 	}
 	else if (!strcmp(name, "profiles"))
 	{
@@ -4110,9 +4117,33 @@ static boolean hdr_display_panel(struct widget_instance *row, wchar_t *value, wc
 	return TRUE;
 }
 
-/* Profile's ABOUT row's panel: this build (its number, or a local build's),
-and in the note its label and the Xbox build the game's sources were
-decompiled from, which the main menu used to show (the others': FALSE) */
+/* how long ABOUT's value says COPIED after a press */
+#define ABOUT_COPIED_MILLISECONDS 3000
+
+/* ABOUT's last press, 0: none */
+static unsigned long about_copied;
+
+void platform_clipboard_set(char const *text);
+
+/* "port settings about": this build's and the computer's details copied in
+one line, for a problem report written by hand (report.c's
+report_about_text; nothing is sent, and a test run leaves the clipboard
+alone: sdl_platform.c's platform_clipboard_left_alone) */
+static void about_press(void)
+{
+	char text[640];
+
+	report_about_text(text, sizeof(text));
+	platform_clipboard_set(text);
+	platform_log("menus: Settings ABOUT: build and system details copied");
+	about_copied = system_milliseconds() | 1;
+	ui_play_audio_feedback_sound(SOUND_CURSOR);
+}
+
+/* Profile's ABOUT row's panel: this build (its number, or a local build's;
+COPIED for a moment after a press), and in the note its label and the Xbox
+build the game's sources were decompiled from, which the main menu used to
+show (the others': FALSE) */
 static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t const **help)
 {
 	static wchar_t words[SETTINGS_PANEL_TEXT_LENGTH];
@@ -4121,7 +4152,7 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 	long number;
 	short length;
 
-	if (!settings_row_is(row, "about"))
+	if (!settings_row_is(row, "about") && !settings_row_is(row, "about_copy"))
 		return FALSE;
 	main_build_identity(&number, flavor, sizeof(flavor), repository, sizeof(repository), version, sizeof(version));
 	/* (the label's " | ", a comma) */
@@ -4130,7 +4161,9 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 		bar[0] = ',';
 		memmove(bar + 1, bar + 2, strlen(bar + 2) + 1);
 	}
-	if (number > 0)
+	if (about_copied && system_milliseconds() - about_copied < ABOUT_COPIED_MILLISECONDS)
+		snprintf(text, sizeof(text), "COPIED");
+	else if (number > 0)
 		snprintf(text, sizeof(text), "BUILD %ld", number);
 	else
 		snprintf(text, sizeof(text), "LOCAL BUILD");
@@ -4141,6 +4174,28 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 	}
 	snprintf(text, sizeof(text), "|%s. Made from the Xbox game's build 01.01.14.2342.%s%s", version,
 		dlss_addon_attribution() ? " " : "", dlss_addon_attribution() ? dlss_addon_attribution() : "");
+	discord_widen(text, words + length, (short)(SETTINGS_PANEL_TEXT_LENGTH - length));
+	*help = words;
+	return TRUE;
+}
+
+/* Profile's REPORT A PROBLEM row's panel, with the GOAT menus: its help,
+then which build and which OS its report names (report.c's
+report_version_os_text; the others', and the stock menus': FALSE) */
+static boolean report_panel(struct widget_instance *row, wchar_t const **help)
+{
+	static wchar_t words[SETTINGS_PANEL_TEXT_LENGTH];
+	char text[320];
+	short length;
+
+	if (!settings_row_is(row, "report") || !config_boolean("display.goat_menus"))
+		return FALSE;
+	settings_wide_copy(words, *help, SETTINGS_PANEL_TEXT_LENGTH);
+	for (length = 0; words[length]; length++)
+	{
+	}
+	text[0] = '|';
+	report_version_os_text(text + 1, sizeof(text) - 1);
 	discord_widen(text, words + length, (short)(SETTINGS_PANEL_TEXT_LENGTH - length));
 	*help = words;
 	return TRUE;
@@ -4964,6 +5019,8 @@ static void settings_panel_show(struct widget_instance *list, short tab)
 		vrr_panel(row, &help);
 		/* (Profile's ABOUT: this build) */
 		about_panel(row, value, &help);
+		/* (Profile's REPORT A PROBLEM: the build and OS its report names) */
+		report_panel(row, &help);
 		/* (Profile's CLEAR CACHES: their size, and what a press does) */
 		clear_caches_panel(row, value, &help);
 		/* (MCC Packages' IMPORT FROM MCC: where it stands, what a press does) */

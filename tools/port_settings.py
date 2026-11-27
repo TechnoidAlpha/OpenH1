@@ -1304,6 +1304,12 @@ PAGES = {
             ("GOAT H1", None, None,
              "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 "
              "is a free fan project.", None, "about"),
+            # (with the GOAT menus, in its place: a press copies this build's and
+            # the computer's details, menu_functions.c's about_press)
+            ("GOAT H1", None, None,
+             "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 "
+             "is a free fan project.|Select it to copy this build's and your computer's details in one line, to paste "
+             "into a problem report.", None, "about_copy", "port settings about"),
             # (port/linux/src/licenses_page.c: this build's)
             ("LICENSES ›", None, LICENSES,
              "GOAT H1's license and those of the software and fonts this build carries, each to read in full.",
@@ -2899,7 +2905,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -2917,6 +2923,8 @@ SETTINGS_NOT_IN_VR = {"menu_cursor", "gamma"}
 # gyroscope connected), weapon_held (in a game, a weapon held: Weapon
 # Position's THIS WEAPON rows); "!" not, "+" and, a space or.
 SETTINGS_ROW_WHEN = {
+    # (ABOUT's copy with the GOAT menus, in the stock row's place)
+    "about": "!goat_menus", "about_copy": "goat_menus",
     # (a row a GOAT feature adds to a stock page: shown only with the GOAT
     # menus, settings_condition_term's goat_menus)
     "licenses": "goat_menus",
