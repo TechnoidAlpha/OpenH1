@@ -50,7 +50,6 @@ static struct unit_datum *unit_try_and_get(long index){return index==7?&killer_u
 (game.royale on, or the host's game); Glassed's the same by game.glassed */
 #define ROYALE_DEFAULT_BLEED_OUT 30
 #define ROYALE_DEFAULT_REVIVE 3
-#define ROYALE_GLASSED_DEFAULT_SQUAD 2
 static boolean royale_allowed;
 static boolean royale_game_allowed(void){return royale_allowed;}
 static boolean glassed_allowed;
@@ -95,7 +94,7 @@ int main(int argc,char **argv)
   CHECK(options.infection_initial_zombies==1&&options.infection_zombie_speed==150&&
    options.infection_skull_damage==200&&options.infection_respawn_time==5,"Infection's defaults");
   CHECK(options.infection_countdown==0,"a countdown of 0 is one");
-  CHECK(options.glassed_squad==2,"Glassed's squads of two (%d)",options.glassed_squad);
+  CHECK(options.glassed_squad==0,"Glassed's squads of two kept as 0 (%d)",options.glassed_squad);
  } else CASE("options_default") {
   memset(&options,0xAA,sizeof(options));
   game_modes_options_default(&options);
@@ -105,7 +104,7 @@ int main(int argc,char **argv)
   CHECK(options.time_limit==(short)0xAAAA,"the game type's own options left alone");
   game_modes_options_sanitize(&options);
   CHECK(options.infection_countdown==10&&options.infection_zombie_speed==150,"the defaults are in range");
-  CHECK(options.glassed_squad==2,"Glassed's default squad (%d)",options.glassed_squad);
+  CHECK(options.glassed_squad==0,"Glassed's default squad not 0 (%d)",options.glassed_squad);
  } else CASE("hardcore_restore") {
   wounded_killer(0.25f,0.0f);
   game_modes_player_killed(1,2,FALSE);
@@ -141,7 +140,7 @@ int main(int argc,char **argv)
    "booleans are 0 or 1");
   CHECK(options.infection_initial_zombies==1&&options.infection_zombie_speed==150&&options.infection_skull_damage==200&&
    options.infection_respawn_time==5&&options.infection_countdown==10,"out of range: the defaults");
-  CHECK(options.glassed_squad==2,"a squad of 255: Glassed's default (%d)",options.glassed_squad);
+  CHECK(options.glassed_squad==0,"a squad of 255: Glassed's default, 0 (%d)",options.glassed_squad);
   CHECK(options.gun_game_order==_gun_game_order_strongest_first,"an unknown order");
   for(int index=0;index<(int)sizeof(options.reserved);index++) CHECK(options.reserved[index]==0,"reserved cleared");
  } else CASE("sanitize_keeps") {
@@ -154,6 +153,8 @@ int main(int argc,char **argv)
    options.infection_skull_damage==100&&options.infection_respawn_time==30&&options.infection_countdown==30&&
    options.gun_game_order==_gun_game_order_random,"values in range are kept");
   CHECK(options.glassed_squad==1,"Glassed's solos kept (%d)",options.glassed_squad);
+  options.glassed_squad=2;game_modes_options_sanitize(&options);
+  CHECK(options.glassed_squad==0,"Glassed's squads of two kept as 0 (%d)",options.glassed_squad);
  } else CASE("variant_mode") {
   struct game_variant variant;
   memset(&variant,0,sizeof(variant));memset(&options,0,sizeof(options));
@@ -323,6 +324,22 @@ int main(int argc,char **argv)
    }
    CHECK(royale_seen==royale_on&&glassed_seen==glassed_on,"Royale %d Glassed %d: Royale listed %d, Glassed %d",
     royale_on,glassed_on,royale_seen,glassed_seen);
+  }
+ } else CASE("gametype_build") {
+  /* the gametype built at the place that shows its name (playlist_profile.c's
+  default profiles): Glassed's where "Glassed" shows, whichever is offered */
+  static struct { boolean royale,glassed; short place; byte mode; } const ways[]={
+   {FALSE,TRUE,7,_game_mode_glassed},{TRUE,FALSE,7,_game_mode_royale},{TRUE,TRUE,7,_game_mode_royale},
+   {TRUE,TRUE,8,_game_mode_glassed},{FALSE,FALSE,0,_game_mode_swat}};
+  for(int way=0;way<5;way++) {
+   struct game_variant variant;
+   royale_on=ways[way].royale;glassed_on=ways[way].glassed;
+   memset(&variant,0xAA,sizeof(variant));memset(&options,0xAA,sizeof(options));
+   game_modes_gametype(ways[way].place,&variant,&options);
+   CHECK(options.mode==ways[way].mode,"Royale %d Glassed %d: place %d (%ls) built mode %d",royale_on,glassed_on,
+    ways[way].place,game_modes_gametype_name(ways[way].place),options.mode);
+   if(options.mode==_game_mode_glassed||options.mode==_game_mode_royale)
+    CHECK(!variant.universal_variant.teams&&options.glassed_squad==0,"free for all, squads of two");
   }
  } else return 2;
  return 0;

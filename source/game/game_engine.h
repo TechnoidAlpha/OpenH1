@@ -303,8 +303,8 @@ struct game_variant_options
 	byte royale_bleed_out;
 	byte royale_revive;
 	boolean royale_gulag;
-	/* port: Glassed (royale.c): a squad's players, 1 or 2 (0: 2). Taken
-	from reserved, which older builds zero and ignore */
+	/* port: Glassed (royale.c): 1 for squads of one, 0 for two (the byte
+	older builds send). Taken from reserved, which they zero and ignore */
 	byte glassed_squad;
 	byte reserved[1];
 };

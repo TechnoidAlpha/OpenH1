@@ -391,8 +391,6 @@ boolean royale_winners_label(wchar_t *text, short count);
 
 #define ROYALE_DEFAULT_BLEED_OUT 30
 #define ROYALE_DEFAULT_REVIVE 3
-/* (Glassed's option glassed_squad: 1 plays solos) */
-#define ROYALE_GLASSED_DEFAULT_SQUAD 2
 
 struct game_engine;
 struct unit_control_data;

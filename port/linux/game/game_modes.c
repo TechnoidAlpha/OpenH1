@@ -357,7 +357,7 @@ void game_modes_options_default(
 	options->royale_bleed_out = ROYALE_DEFAULT_BLEED_OUT;
 	options->royale_revive = ROYALE_DEFAULT_REVIVE;
 	options->royale_gulag = TRUE;
-	options->glassed_squad = ROYALE_GLASSED_DEFAULT_SQUAD;
+	options->glassed_squad = 0;
 	csmemset(options->reserved, 0, sizeof(options->reserved));
 }
 
@@ -398,7 +398,9 @@ void game_modes_options_sanitize(
 		options->royale_gulag = TRUE;
 	options->royale_bleed_out = game_modes_option(options->royale_bleed_out, 5, 120, ROYALE_DEFAULT_BLEED_OUT);
 	options->royale_revive = game_modes_option(options->royale_revive, 1, 15, ROYALE_DEFAULT_REVIVE);
-	options->glassed_squad = game_modes_option(options->glassed_squad, 1, 2, ROYALE_GLASSED_DEFAULT_SQUAD);
+	/* (Glassed's squads: 1 solos, anything else two, kept as 0 so that the
+	byte is the empty one older builds send) */
+	options->glassed_squad = options->glassed_squad == 1 ? 1 : 0;
 	options->royale_gulag = options->royale_gulag != FALSE;
 	csmemset(options->reserved, 0, sizeof(options->reserved));
 }

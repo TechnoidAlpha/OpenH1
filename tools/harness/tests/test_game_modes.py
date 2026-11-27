@@ -52,7 +52,16 @@ def generated(fault=None):
         '#define GUN_GAME_MAXIMUM_LEVELS NUMBEROF(gun_game_strongest_first)',
         function(gun_game, 'gun_game_levels_build'),
         function(engine_code, 'build_game_variant_team_slayer'), function(engine_code, 'game_variant_options_default'),
-        function(modes, 'game_modes_pro_doubles')])
+        function(modes, 'game_modes_pro_doubles'),
+        # (a built-in gametype at a place in the list; the other engines' builders stand-ins: Team Slayer's, its
+        # free for all Slayer's)
+        'static struct game_variant *build_game_variant_slayer(struct game_variant *variant)'
+        '{build_game_variant_team_slayer(variant);variant->universal_variant.teams=FALSE;return variant;}',
+        '#define build_game_variant_ctf build_game_variant_team_slayer',
+        '#define build_game_variant_team_oddball build_game_variant_team_slayer',
+        '#define build_game_variant_team_king build_game_variant_team_slayer',
+        function(modes, 'game_modes_no_motion_sensor'), function(modes, 'game_modes_gametype_build'),
+        function(modes, 'game_modes_gametype')])
     if fault:
         code = mutated(code, *fault)
     return (('enums.inc', enums), ('structures.inc', structures), ('under_test.inc', code))
@@ -60,7 +69,7 @@ def generated(fault=None):
 
 CASES = ['options_default', 'hardcore_restore', 'hardcore_no_restore', 'sanitize_defaults', 'sanitize_range',
          'sanitize_keeps', 'variant_mode', 'round_result', 'state_valid', 'gun_game_order', 'gun_game_missing',
-         'gun_game_random', 'kind', 'kind_untrusted', 'pro_doubles', 'gametype_list']
+         'gun_game_random', 'kind', 'kind_untrusted', 'pro_doubles', 'gametype_list', 'gametype_build']
 
 
 @pytest.mark.parametrize('case', CASES)
@@ -78,14 +87,19 @@ def test_case(case):
     (('&& royale_game_allowed()', ''), 'variant_mode'),
     (('&& royale_glassed_allowed()', ''), 'variant_mode'),
     # (Glassed's squad left as given: 255 players, or solos lost)
-    (('options->glassed_squad = game_modes_option(options->glassed_squad, 1, 2, ROYALE_GLASSED_DEFAULT_SQUAD);', ''),
+    (('options->glassed_squad = options->glassed_squad == 1 ? 1 : 0;', ''),
      'sanitize_range'),
-    (('game_modes_option(options->glassed_squad, 1, 2,', 'game_modes_option(options->glassed_squad, 2, 2,'),
+    (('options->glassed_squad == 1 ? 1 : 0;', 'options->glassed_squad == 1 ? 0 : 0;'),
+     'sanitize_keeps'),
+    (('options->glassed_squad == 1 ? 1 : 0;', 'options->glassed_squad >= 1 && options->glassed_squad <= 2 ? options->glassed_squad : 0;'),
      'sanitize_keeps'),
     # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
     (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),
     (('count += game_modes_gametype_offered(index) ? 1 : 0;', 'count++;'), 'gametype_list'),
     (('if (game_modes_gametype_offered(index) && place-- == 0)', 'if (place-- == 0)'), 'gametype_list'),
+    # (a place in the list built as the table's index: Glassed's place builds Royale's)
+    (('game_modes_gametype_build(game_modes_gametype_listed(index), variant, options);',
+      'game_modes_gametype_build(index, variant, options);'), 'gametype_build'),
     (('if (!humans)\n\t\treturn 1;', 'if (!humans)\n\t\treturn NONE;'), 'round_result'),
     (('state->revision < revision ||', ''), 'state_valid'),
     (('player->reserved[0] || player->reserved[1] || player->reserved[2]', 'player->reserved[0]'), 'state_valid'),

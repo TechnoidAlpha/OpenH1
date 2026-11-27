@@ -334,7 +334,7 @@ static void server_gametype_rule(
 	else if (!strcmp(key, "royale_bleed_out")) options->royale_bleed_out = (byte)value;
 	else if (!strcmp(key, "royale_revive")) options->royale_revive = (byte)value;
 	else if (!strcmp(key, "royale_gulag")) options->royale_gulag = (boolean)(value != 0);
-	else if (!strcmp(key, "glassed_squad")) options->glassed_squad = (byte)value;
+	else if (!strcmp(key, "glassed_squad")) options->glassed_squad = (byte)(value == 1 ? 1 : 0);
 	else if (!strcmp(key, "team_vehicles"))
 	{
 		byte set = value == 1 ? VARIANT_VEHICLE_SET_PC : value == 2 ? VARIANT_VEHICLE_SET_CUSTOM :
