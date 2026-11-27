@@ -3460,6 +3460,8 @@ void main_screen_shell_begin_fade(
 	return;
 }
 
+int config_boolean(char const *name); /* port: port/linux/src/port_config.c */
+
 static void play_sound_tag(
 	long sound_tag_index)
 {
@@ -3475,6 +3477,9 @@ void ui_play_audio_feedback_sound(
 	/* port: debug.latency_log, a press the menus took */
 	if (audio_feedback != _ui_audio_feedback_none)
 		LATENCY_LOG(latency_log_menu_acted());
+	/* port: audio.menu_sounds off, the menus play none */
+	if (!config_boolean("audio.menu_sounds"))
+		return;
 	switch (audio_feedback)
 	{
 	case _ui_audio_feedback_cursor:
@@ -7292,7 +7297,6 @@ static struct ui_debug_mark ui_debug_down_mark, ui_debug_tap_mark;
 static long ui_debug_frame, ui_debug_click_frame;
 
 void platform_log(char const *format, ...);
-int config_boolean(char const *name);
 
 /* whether debug.touch_targets is on; read once: settings do not change
 while the game runs */

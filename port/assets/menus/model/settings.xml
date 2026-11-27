@@ -180,6 +180,11 @@
 			<choice shown="CLEAN" value="sinc"/>
 			<choice shown="CLASSIC" value="linear"/>
 		</row>
+		<row key="menu_sounds" kind="choice" setting="audio.menu_sounds" label="MENU SOUNDS" crumb="AUDIO › SUBTITLES &amp; MORE" when="goat_menus">
+			<help>The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own sounds play as set.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
