@@ -65,6 +65,40 @@ columns is theirs, <column gap>), the gap before a
 pill or a lock after a cell's words, a lock's room, a ping's bars' width
 and the gap before its number */
 #define TALL_CELLS_X 6
+/* a table of plates (style="plate"): each row a rounded plate in the place
+of its picture, a step apart from where the column titles would be (it has
+none), its cells from in its left; its fill, the focused one's fill and
+ring; a row with a change waiting's bar at its left; the color under a
+plate, which a row not enabled's words are taken two thirds of the way to;
+a row's pin mark: its radius, its room before the cells, its hollow ring
+and its fill */
+#define TALL_PLATE_STEP 29
+#define TALL_PLATE_CELLS_X 14
+#define TALL_PLATE_RADIUS 10.0f
+#define TALL_PLATE_FILL 0x99000021UL
+#define TALL_PLATE_FOCUSED 0xFF000C21UL
+#define TALL_PLATE_RING 0xFF2896FFUL
+#define TALL_PLATE_EDGE 2.0f
+#define TALL_PLATE_BAR_X 5.0f
+#define TALL_PLATE_BAR_WIDTH 2.0f
+#define TALL_PLATE_BAR_INSET 5.0f
+#define TALL_PLATE_SEEN 0x020A29UL
+#define TALL_PLATE_PIN_RADIUS 3.0f
+#define TALL_PLATE_PIN_ROOM 14
+#define TALL_PLATE_PIN_HOLLOW 0xB0FFFFFFUL
+#define TALL_PLATE_PIN_FILLED 0xFFFFFFFFUL
+/* a cell's words' own color (blocks.xml's screens/cell), 0xRRGGBBAA */
+#define TALL_CELL_COLOR 0xC9DCF7FFUL
+/* a pop-up's table (style="list"): its least width, the most rows it shows
+at once, its box's room round its rows and its buttons, the gap over its
+buttons, its box's corners and its fill, shaded down */
+#define TALL_LIST_LEAST 200
+#define TALL_LIST_MOST 10
+#define TALL_LIST_PAD 8.0f
+#define TALL_LIST_BAR_GAP 8
+#define TALL_LIST_RADIUS 8.75f
+#define TALL_LIST_TOP 0xBF092549UL
+#define TALL_LIST_FOOT 0xBF050D1CUL
 #define TALL_CELL_ICON_Y 4
 #define TALL_BADGE_GAP 4
 #define TALL_BADGE_WIDTH 30
@@ -333,6 +367,10 @@ struct screen_row_widgets
 	unsigned long symbol_fill[TALL_MAXIMUM_COLUMNS];
 	short symbol_shape[TALL_MAXIMUM_COLUMNS];
 	short symbol_width[TALL_MAXIMUM_COLUMNS];
+	/* (a plate's marks, this frame's: a change waiting, its pin mark as
+	tall_plate_pin_mark gives it, and whether it is a heading, no plate) */
+	short edited, pin;
+	boolean headed, pinnable;
 };
 
 struct screen_search
@@ -427,6 +465,11 @@ struct screen_tall
 	struct screen_row_widgets rows[TALL_MAXIMUM_ROWS];
 	short row_count;
 	short row_height, row_step, rows_y;
+	/* (a table of plates, style="plate" or "list" off a touchscreen; a
+	pop-up's, "list": its rows' left and width, from its columns, its rows'
+	top and height and its bar's place now, from how many it lists) */
+	boolean plates, listing;
+	short list_x, list_width, list_top, list_rows_height, list_bar_y;
 	struct widget_instance *table_bar;
 	struct screen_prompt table_button;
 	struct menu_table_view view;
@@ -1016,6 +1059,44 @@ static void tall_build_lanes(struct screen_tall *tall, struct menu_screen const 
 /* the table: its columns' titles (the computer's), the line under them, its
 rows (as many as fit over the panel's foot), each its cells, its words for
 no rows and its button */
+/* a row not enabled's words' color on its plate (0xRRGGBBAA): each of its
+red, green and blue two thirds of the way to the color under the plate,
+its alpha kept */
+static unsigned long tall_plate_dimmed(unsigned long rgba)
+{
+	unsigned long dimmed = rgba & 0xFFUL;
+	int shift;
+
+	for (shift = 8; shift <= 24; shift += 8)
+		dimmed |= ((((rgba >> shift) & 0xFFUL) + 2 * ((TALL_PLATE_SEEN >> (shift - 8)) & 0xFFUL)) / 3) << shift;
+	return dimmed;
+}
+
+/* a row's pin mark as it is drawn: 0 none, 1 hollow (unpinned, while its
+row is focused), 2 filled (pinned) */
+static short tall_plate_pin_mark(short pin, int focused)
+{
+	if (pin == 2)
+		return 2;
+	return (short)(pin == 1 && focused ? 1 : 0);
+}
+
+/* a pop-up's table's place in the middle of the screen: as wide as its
+columns or its least, as many rows as it lists up to its most (one at
+least), its bar's room under them where it has one */
+static void tall_list_place(short columns, short listed, int bar, short *x, short *width, short *top,
+	short *rows_height)
+{
+	short fit = (short)(listed < 1 ? 1 : listed > TALL_LIST_MOST ? TALL_LIST_MOST : listed);
+	short whole;
+
+	*width = (short)(columns > TALL_LIST_LEAST ? columns : TALL_LIST_LEAST);
+	*rows_height = (short)(fit * TALL_PLATE_STEP - (TALL_PLATE_STEP - TALL_ROW_HEIGHT));
+	whole = (short)(*rows_height + (bar ? TALL_LIST_BAR_GAP + PROMPT_TOP + TALL_PROMPT_HEIGHT : 0));
+	*x = (short)(320 - *width / 2);
+	*top = (short)(240 - whole / 2);
+}
+
 static void tall_build_table(struct screen_tall *tall, struct menu_screen const *file, long table_index)
 {
 	boolean touch = ui_widget_port_touch_menus() != 0;
@@ -1025,6 +1106,13 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 	short table_width = touch ? TOUCH_TABLE_WIDTH : TALL_TABLE_WIDTH;
 
 	tall->table = &file->blocks[table_index];
+	/* (a table of plates': its cells from in its plates' left, past a pin
+	mark's room where it has a pin, with no titles; a touchscreen's are the
+	stock rows) */
+	tall->plates = !touch && tall->table->style != MENU_SCREEN_STYLE_STOCK && tall->table->lanes < 2;
+	tall->listing = tall->plates && tall->table->style == MENU_SCREEN_STYLE_LIST;
+	if (tall->plates)
+		x = (short)(TALL_PLATE_CELLS_X + (tall->table->pin_action ? TALL_PLATE_PIN_ROOM : 0));
 	/* (a table of lanes': its columns from its rows' left (in from its
 	rounded end), with no titles) */
 	if (tall->table->lanes > 1)
@@ -1070,7 +1158,7 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 		move = (short)(move + block->grow);
 	}
 	/* (the titles, a searched column's with room for its glass) */
-	if (!touch && tall->table->lanes < 2)
+	if (!touch && tall->table->lanes < 2 && !tall->plates)
 	{
 		tall->titles = tall_add(tall, tall->body, tall_tag("titles"), 0, TALL_TITLES_Y, 0, 0, 0, 0);
 		for (column_index = 0; column_index < tall->column_count; column_index++)
@@ -1147,6 +1235,27 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 			tall->rows_y + tall->row_step - tall->row_height) / tall->row_step);
 		tall->row_count = (short)(tall->lane_rows * tall->lanes);
 	}
+	/* (plates from where the titles would be, a step apart) */
+	if (tall->plates)
+	{
+		tall->rows_y = TALL_TITLES_Y;
+		tall->row_step = TALL_PLATE_STEP;
+		tall->row_count = (short)MIN(TALL_MAXIMUM_ROWS, (tall_rows_bottom(tall) - tall->rows_y +
+			tall->row_step - tall->row_height) / tall->row_step);
+	}
+	/* (a pop-up's: its most rows, in the middle; tall_list_frame moves them
+	and its bar by how many it lists) */
+	if (tall->listing)
+	{
+		short columns = (short)(tall->column_count ? tall->columns[tall->column_count - 1].x +
+			tall->columns[tall->column_count - 1].width + TALL_PLATE_CELLS_X : 0);
+
+		tall_list_place(columns, TALL_LIST_MOST, FALSE, &tall->list_x, &tall->list_width, &tall->list_top,
+			&tall->list_rows_height);
+		tall->rows_y = tall->list_top;
+		tall->row_count = (short)MIN(TALL_MAXIMUM_ROWS, TALL_LIST_MOST);
+		tall->list_bar_y = (short)(tall->list_top + tall->list_rows_height + TALL_LIST_BAR_GAP);
+	}
 	for (index = 0; index < tall->row_count; index++)
 	{
 		struct screen_row_widgets *row = &tall->rows[index];
@@ -1166,12 +1275,21 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 			row_grow = (short)(TALL_TABLE_GROW / tall->lanes);
 			row_move = (short)(-106 + lane * row_grow);
 		}
+		else if (tall->listing)
+		{
+			row_x = tall->list_x;
+			row_width = tall->list_width;
+			row_move = 0;
+			row_grow = 0;
+		}
 		row->row = tall_add(tall, tall->body, tall_tag(laned ? "lane_row" : touch ? "touch_row" : "row"), row_x, y,
 			row_move, row_grow, row_width, laned ? tall->row_height : 0);
 		if (!row->row)
 			break;
-		tall_box_picture(tall, row->row, laned ? "main_menu/parts/lane_row_%dx%d" : touch ?
-			"main_menu/parts/touch_row_%dx%d" : "main_menu/parts/row_%dx%d", row_width, tall->row_height);
+		/* (a plate no picture: tall_plate_draw) */
+		if (!tall->plates)
+			tall_box_picture(tall, row->row, laned ? "main_menu/parts/lane_row_%dx%d" : touch ?
+				"main_menu/parts/touch_row_%dx%d" : "main_menu/parts/row_%dx%d", row_width, tall->row_height);
 		tall_target(tall, row->row, _target_row, (short)index, tall->table->action);
 		row->row->visible = FALSE;
 		for (column_index = 0; column_index < tall->column_count; column_index++)
@@ -1211,6 +1329,13 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 				cgrow = block->touch_grow;
 				icon_y = 0;
 				large = block->touch_y < 20 && block->cell != MENU_SCREEN_CELL_STAR;
+			}
+			else if (tall->listing)
+			{
+				/* (a pop-up's: from its row's left, which stays in the middle) */
+				cx = (short)(row_x + column->x);
+				cmove = 0;
+				cgrow = 0;
 			}
 			switch (block->cell)
 			{
@@ -1268,8 +1393,8 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 			row->heading = touch ?
 				tall_add(tall, row->row, tall_tag("touch_cell_large"), (short)(TALL_TABLE_X + from),
 					(short)(y + TOUCH_ROW_HEADING_Y), -106, TALL_TABLE_GROW, (short)(table_width - 2 * from), 0) :
-				tall_add(tall, row->row, tall_tag("cell"), (short)(TALL_TABLE_X + from), y, -106, TALL_TABLE_GROW,
-					(short)(to - from), 0);
+				tall_add(tall, row->row, tall_tag("cell"), (short)((tall->listing ? row_x : TALL_TABLE_X) + from), y,
+					(short)(tall->listing ? 0 : -106), (short)(tall->listing ? 0 : TALL_TABLE_GROW), (short)(to - from), 0);
 			if (row->heading)
 				row->heading->visible = FALSE;
 		}
@@ -1280,6 +1405,18 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 		TALL_EMPTY_HEIGHT);
 	if (tall->empty)
 		tall->empty->visible = FALSE;
+	/* (a pop-up's: in its box, where its first row would be) */
+	if (tall->empty && tall->listing)
+	{
+		struct screen_box *box = tall_box_of(tall, tall->empty);
+
+		box->x = tall->list_x;
+		box->y = tall->list_top;
+		box->dx = 0;
+		box->dw = 0;
+		box->width = tall->list_width;
+		box->height = TALL_ROW_HEIGHT;
+	}
 }
 
 /* the table's button (under its words for none: CLEAR SEARCH), in a bar of
@@ -1774,6 +1911,28 @@ static void tall_bar_lay_out(struct screen_tall *tall, unsigned long shown)
 			cursor = (short)(cursor - TALL_PROMPT_GAP);
 		}
 	}
+	/* (a pop-up's: side by side in the middle, under its rows, as wide at
+	every shape so as to stay there) */
+	if (tall->listing && !touch)
+	{
+		short total = 0;
+
+		for (index = 0; index < count; index++)
+			total = (short)(total + (index ? TALL_PROMPT_GAP : 0) + widths[index]);
+		place = (short)(320 - total / 2);
+		for (index = 0; index < count; index++)
+		{
+			struct screen_box *box = tall_box_of(tall, prompts[index]->widget);
+
+			if (box)
+			{
+				box->x = place;
+				box->dx = 0;
+				box->dw = 0;
+			}
+			place = (short)(place + widths[index] + TALL_PROMPT_GAP);
+		}
+	}
 }
 
 /* the shown prompts of the bar now (a bit of each), and laid out again as
@@ -1798,7 +1957,7 @@ tall_bar_lay_out */
 static void tall_build_bar(struct screen_tall *tall, struct menu_screen const *file, long bar_index)
 {
 	boolean touch = ui_widget_port_touch_menus() != 0;
-	short y = touch ? TOUCH_BAR_Y : TALL_BAR_Y;
+	short y = touch ? TOUCH_BAR_Y : tall->listing ? tall->list_bar_y : TALL_BAR_Y;
 	long index, count = 0, last_right = NONE;
 
 	tall->bar = tall_add(tall, tall->body, tall_tag(touch ? "bar" : "prompts"), 0, y, 0, 0, 0, touch ? TOUCH_TAP : 0);
@@ -2358,6 +2517,61 @@ static void tall_searches_frame(struct screen_tall *tall)
 		tall_focus_off_hidden(tall->searches[index].list);
 }
 
+/* whether a box is a widget's or in it */
+static boolean tall_box_in(struct screen_tall const *tall, long index, struct widget_instance const *widget)
+{
+	for (; index != NONE; index = tall->boxes[index].parent)
+	{
+		if (tall->boxes[index].widget == widget)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* a pop-up's table in the middle of the screen for as many rows as it
+lists: its rows, and its bar under them, moved there as that changes */
+static void tall_list_frame(struct screen_tall *tall)
+{
+	short x, width, top, rows_height, rows_by, bar_by;
+	long index, row_index;
+
+	if (!tall->listing)
+		return;
+	tall_list_place(tall->list_width, tall->view.count, tall->bar && tall->bar_shown, &x, &width, &top,
+		&rows_height);
+	rows_by = (short)(top - tall->list_top);
+	bar_by = (short)(top + rows_height + TALL_LIST_BAR_GAP - tall->list_bar_y);
+	tall->list_rows_height = rows_height;
+	if (!rows_by && !bar_by)
+		return;
+	for (index = 0; index < tall->box_count; index++)
+	{
+		struct screen_box *box = &tall->boxes[index];
+
+		if (tall->empty && box->widget == tall->empty)
+		{
+			box->y = (short)(box->y + rows_by);
+			continue;
+		}
+		if (tall->bar && tall_box_in(tall, index, tall->bar))
+		{
+			box->y = (short)(box->y + bar_by);
+			continue;
+		}
+		for (row_index = 0; row_index < tall->row_count; row_index++)
+		{
+			if (tall->rows[row_index].row && tall_box_in(tall, index, tall->rows[row_index].row))
+			{
+				box->y = (short)(box->y + rows_by);
+				break;
+			}
+		}
+	}
+	tall->list_top = top;
+	tall->list_bar_y = (short)(tall->list_bar_y + bar_by);
+	tall->rows_y = top;
+}
+
 /* the rows: the source's, from its first, each its cells or a heading;
 each row's picture normal, focused or chosen */
 static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *screen)
@@ -2399,6 +2613,7 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 		unsigned short words[MENU_TABLE_TEXT_LENGTH];
 		boolean heading;
 		boolean row_focused = tall->body->focused_child == row->row;
+		boolean disabled = FALSE;
 		int state = MENU_TABLE_ROW_PLAIN;
 
 		if (!row->row)
@@ -2416,6 +2631,11 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			continue;
 		heading = tall->lanes < 2 && tall->source && tall->source->heading(row_index, words, MENU_TABLE_TEXT_LENGTH);
 		visible_set_safe(row->heading, heading);
+		row->headed = heading;
+		row->edited = 0;
+		row->pin = 0;
+		row->pinnable = FALSE;
+		disabled = FALSE;
 		/* (the game chosen marked while the focus is on the rows, the
 		pointer's or the keyboard's; with a controller's prompts not while
 		it is on another block, which alone looks focused then) */
@@ -2451,6 +2671,14 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			cell.speaker = NONE;
 			if (tall->source)
 				tall->source->cell(row_index, column->block->id, row_focused, &cell);
+			/* (a row's marks, its first cell's) */
+			if (column_index == 0)
+			{
+				row->edited = cell.edited;
+				row->pin = tall->table->pin_action ? tall_plate_pin_mark(cell.pin, row_focused) : 0;
+				row->pinnable = tall->table->pin_action && cell.pin != 0;
+				disabled = cell.disabled != 0;
+			}
 			if (row->picture[column_index])
 			{
 				row->picture[column_index]->visible = cell.frame != NONE;
@@ -2477,8 +2705,15 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			}
 			if (cell.speaker != NONE)
 				pc_menu_speaker_note(row->text[column_index], cell.speaker);
-			tall_color(tall, row->text[column_index], cell.color ? cell.color :
-				column->block->cell == MENU_SCREEN_CELL_STRONG ? 0xFFFFFFFFUL : 0);
+			{
+				unsigned long color = cell.color ? cell.color :
+					column->block->cell == MENU_SCREEN_CELL_STRONG ? 0xFFFFFFFFUL : 0;
+
+				/* (a row not enabled's words, toward its plate) */
+				if (tall->plates && disabled)
+					color = tall_plate_dimmed(color ? color : TALL_CELL_COLOR);
+				tall_color(tall, row->text[column_index], color);
+			}
 			box = tall_box_of(tall, row->text[column_index]);
 			x = (short)(box->x + drawn + TALL_BADGE_GAP);
 			if (row->badge[column_index])
@@ -3249,6 +3484,7 @@ static void tall_frame(struct screen_open *open)
 	{
 		tall_titles_frame(tall);
 		tall_rows_frame(tall, screen);
+		tall_list_frame(tall);
 	}
 	tall_panel_frame(tall, open);
 	tall_chat_frame(tall);
@@ -3339,6 +3575,72 @@ long halo_screen_width(void);
 /* (port/linux/game/menu_shapes.c) */
 void menu_shape_rounded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
 	pixel32 color);
+void menu_shape_shaded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 top, pixel32 bottom,
+	pixel32 color);
+
+/* a pop-up's box behind its rows (from x0 to x1, its first's top y0) and
+its bar's room under them while it shows a prompt: one shaded box */
+static void tall_list_box_draw(struct screen_tall const *tall, real x0, real y0, real x1)
+{
+	real foot = y0 + (real)tall->list_rows_height + (tall->bar && tall->bar_shown ?
+		(real)(TALL_LIST_BAR_GAP + PROMPT_TOP + TALL_PROMPT_HEIGHT) : 0.0f);
+
+	menu_shape_shaded_box(x0 - TALL_LIST_PAD, y0 - TALL_LIST_PAD, x1 + TALL_LIST_PAD, foot + TALL_LIST_PAD,
+		TALL_LIST_RADIUS, TALL_PLATE_EDGE, TALL_LIST_TOP, TALL_LIST_FOOT, TALL_PLATE_RING);
+}
+
+/* a table of plates' plates, each drawn as its row's widget is, under its
+cells: one rounded box, the focused one's ringed; a change waiting's bar at
+its left, its pin mark before its cells; a heading none. A pop-up's box
+behind them all, with its first row */
+static void tall_plate_draw(struct screen_tall *tall, struct widget_instance const *widget, point2d offset)
+{
+	short index;
+
+	if (!tall->plates || !widget)
+		return;
+	if (tall->listing && widget == tall->empty && widget->visible)
+	{
+		real x0 = (real)(offset.x + widget->horizontal_offset), y0 = (real)(offset.y + widget->vertical_offset);
+
+		tall_list_box_draw(tall, x0, y0, x0 + (real)tall_width(tall, (struct widget_instance *)widget));
+		return;
+	}
+	for (index = 0; index < tall->row_count; index++)
+	{
+		struct screen_row_widgets const *row = &tall->rows[index];
+		real x0, y0, x1, y1, middle;
+		boolean focused;
+
+		if (row->row != widget || !widget->visible)
+			continue;
+		x0 = (real)(offset.x + widget->horizontal_offset);
+		y0 = (real)(offset.y + widget->vertical_offset);
+		x1 = x0 + (real)tall_width(tall, row->row);
+		y1 = y0 + (real)tall->row_height;
+		if (tall->listing && index == 0)
+			tall_list_box_draw(tall, x0, y0, x1);
+		if (row->headed)
+			return;
+		focused = tall->body->focused_child == row->row;
+		menu_shape_rounded_box(x0, y0, x1, y1, TALL_PLATE_RADIUS, focused ? TALL_PLATE_EDGE : 0.0f,
+			focused ? TALL_PLATE_FOCUSED : TALL_PLATE_FILL, TALL_PLATE_RING);
+		if (row->edited)
+			menu_shape_rounded_box(x0 + TALL_PLATE_BAR_X, y0 + TALL_PLATE_BAR_INSET,
+				x0 + TALL_PLATE_BAR_X + TALL_PLATE_BAR_WIDTH, y1 - TALL_PLATE_BAR_INSET, 1.0f, 0.0f, TALL_PLATE_RING,
+				TALL_PLATE_RING);
+		middle = (y0 + y1) * 0.5f;
+		if (row->pin == 2)
+			menu_shape_rounded_box(x0 + TALL_PLATE_CELLS_X - TALL_PLATE_PIN_RADIUS, middle - TALL_PLATE_PIN_RADIUS,
+				x0 + TALL_PLATE_CELLS_X + TALL_PLATE_PIN_RADIUS, middle + TALL_PLATE_PIN_RADIUS, TALL_PLATE_PIN_RADIUS,
+				0.0f, TALL_PLATE_PIN_FILLED, TALL_PLATE_PIN_FILLED);
+		else if (row->pin == 1)
+			menu_shape_rounded_box(x0 + TALL_PLATE_CELLS_X - TALL_PLATE_PIN_RADIUS, middle - TALL_PLATE_PIN_RADIUS,
+				x0 + TALL_PLATE_CELLS_X + TALL_PLATE_PIN_RADIUS, middle + TALL_PLATE_PIN_RADIUS, TALL_PLATE_PIN_RADIUS,
+				1.0f, 0, TALL_PLATE_PIN_HOLLOW);
+		return;
+	}
+}
 
 /* a symbol cell's cap (Controller Layout's), drawn as its words' widget is,
 under them: about its legend, as wide as it is tall or wider, round or
@@ -3484,7 +3786,24 @@ static boolean tall_do(struct screen_open *open, struct widget_instance *widget,
 		{
 			long column_index;
 			short x, y;
+			boolean clicked = FALSE;
 
+			/* (a click on a plate's pin mark, where it shows one, from the
+			plate's left to its cells: the table's pin) */
+			if (tall->plates && tall->rows[target->index].pinnable &&
+				ui_widget_port_take_click(&x, &y))
+			{
+				short left = tall_box_of(tall, tall->rows[target->index].row)->at_x;
+
+				clicked = TRUE;
+				if (x >= left && x < left + TALL_PLATE_CELLS_X + TALL_PLATE_PIN_ROOM)
+				{
+					screen_action_row = target->index;
+					result = screen_action_run(widget, event, tall->table->pin_action, deleted);
+					screen_action_row = NONE;
+					return result;
+				}
+			}
 			/* (a click on a cell of a column of its own do: that) */
 			for (column_index = 0; column_index < tall->column_count; column_index++)
 			{
@@ -3492,7 +3811,7 @@ static boolean tall_do(struct screen_open *open, struct widget_instance *widget,
 
 				if (!tall->columns[column_index].block->action || !cell || !cell->visible)
 					continue;
-				if (ui_widget_port_take_click(&x, &y))
+				if (clicked || ui_widget_port_take_click(&x, &y))
 				{
 					short left = tall_box_of(tall, cell)->at_x;
 

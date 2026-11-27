@@ -67,6 +67,13 @@ struct menu_table_cell
 	/* a symbol cell's (kind="symbol") cap's fill, 0xRRGGBBAA (0: none, its
 	words alone); its frame its shape, 0 round, 1 square */
 	unsigned long fill;
+	/* (its row's, column 0's: a table of plates' marks) its row has a
+	change waiting (a bar at its plate's left); it is not enabled (its
+	words dimmed toward its plate); its pin mark: 0 none, 1 unpinned (hollow,
+	while its row is focused), 2 pinned (filled) */
+	short edited;
+	short disabled;
+	short pin;
 };
 
 /* a row's state (a table's source's state): not shown (a lane's place

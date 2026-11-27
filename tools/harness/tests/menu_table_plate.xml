@@ -1,0 +1,8 @@
+<!-- A tall screen with a <table style="plate"> (test_menu_table_plate.py), for a
+local run: each row a plate, Pin its pin. -->
+<screen name="menu-table-plate">
+	<table source="profile.colors" style="plate" do="profile color" pin="profile color">
+		<column id="color" label="COLOR" width="180"/>
+		<column id="name" label="NAME" width="180"/>
+	</table>
+</screen>
