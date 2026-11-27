@@ -71,6 +71,7 @@ centred, and the bar's wide layout reaches the screen's edges up to 16:9.
 | `<spartan>` | `x`, `y`, `width`, `height`, `touch-height`, `color` (`focus`, `profile`, or a binding), `players` (1 to 4) | The Spartan, which the game draws (port/linux/game/menu_spartan.c) standing in this box of the 640 by 480 canvas, its feet at the box's foot, as tall as the box. Each Spartan is drawn in a view of its own where its block is in the screen's order: over the screen's background and the blocks before it, under those after, with its own fixed camera looking at it from about its knees, a little up, as the original pictures were taken (one at a screen's edge is drawn as one in its middle, not seen from the side), depth and light, so nothing of the menus' scene (the ring, the sky) cuts it and the scene's camera never moves or tilts it. It takes no room in the layout. `color="focus"` follows the focused `<colors>` item; `profile` (the default) is the color of the profile being edited, else the player's own, live as it changes; any other word is a binding, read each frame, whose value is the color's word: a profile color's number, `random`, or a team game's `red` or `blue` (as the game gives its teams their colors); while it has no value there is neither Spartan nor picture. A binding of a screen's own `<spartan>` may give several words, up to 8, each a place side by side (`-` an empty place): a lineup. `players` puts that many side by side, each its local player's profile's color. A screen has one `<spartan>` of its own and one in each `<panel>`; `touch-height` is its height on a touchscreen, `when` the platforms it is on. A random color's Spartan cycles through the profile colors in their list's order, one a second (each held three quarters of a second, then blended into the next), on the menus' frame clock, so it cycles while the game is paused too; side by side, each random one is an eighth of the round on from the one before. Where there is no Spartan (no multiplayer map exported one, a refused file, `display.menu_pictures` off, no profile), the box shows the original picture of the color (ui.map's `player_color_marine_large`, frame 18, the "?", for random or no profile). It stands in the rifle's idle, aimed nearly at the camera (the rifle at its shoulder, its muzzle at the viewer, as the original pictures hold it), both hands on the rifle as a unit's are (the rifle class's weapon IK puts the left hand on the rifle's forend; off while it reloads or readies, whose own hands are blended to), and every 10 to 20 seconds, each at its own times (never two starting together), fidgets: reloads, checks its weapon (puts it away and readies it again), looks around (its aim and head turned slowly to one side and the other, through the cyborg's aiming and looking screens) or dips into a crouch and stands again, each blended in from the idle and back out to it; all on the menus' frame clock, drawn only. It is gone as soon as its screen closes |
 | `<keyboard/>` | | The on-screen keyboard's block ("The on-screen keyboard", below): the game draws it and reads its input; a screen with one is a pop-up. A screen has one |
 | `<stick>` | `id` (required: `left`, `right`), `label` (required), `x`, `y` (required), `value`, `detail`, `hint`, `radius`, `when` | A stick's reading (Stick Test's): its label, large, at the top of a column 240 wide about `x`, from `y`; under it the stick's circle, `radius` (16 to 120, 88 by default) round, which the engine draws (menu_screen.c's `menu_screen_widget_drawing`, `stick_test_menu.inc`'s `pc_menu_stick_test_draw`): its travel, its outer and inner dead zones (round, or square for each direction's own), the raw reading a white dot and the reading after the dead zones a blue one (without a controller, the rings alone); under the circle its `value` and `detail`, filled again every frame (a line whose binding has no value empty), and its `hint`, a line. It takes no room in the layout. A screen has one of each id |
+| `<art>` | `src` (required: an `.svg` in `port/assets/menus/`), `width`, `height` (required: 1 to 640), `x`, `y` (-640 to 640), `if`, `when` | (on a screen, or in a `<panel>`) An SVG drawn whole at its size, `x` and `y` from the screen's top left (a panel's, in a panel), behind the screen's other blocks ("Vector art", below). It takes no room in the layout |
 
 ### A box of rows: the pause menu's
 
@@ -174,6 +175,31 @@ search are words alone: the focus passes over them. Each text of a tall screen (
 the panel's lines, the buttons' labels, the words for none) is filled again
 every frame, and the `if`s read, so a binding's value can change while the
 screen is open.
+
+## Vector art
+
+An `<art>` draws an SVG of the menu files at the size the screen gives it, as
+a bitmap's `svg` frame is drawn (`bitmaps.xml`): plutosvg draws it to a
+texture at that size once, at the screen's resolution, and keeps it. The
+menus' build (port/linux/game/menu_tags.c) makes one bitmap for each SVG at
+each size the screens give it, up to 256; the screen's layout (menu_screen.c's
+`screen_art_add`) puts each under the screen's widgets, or a panel's, in a
+widget of its own, `screens/art` (`blocks.xml`), shown while its `if` has a
+value and its `when` holds. The SVG carries its own colors. A screen has up
+to 32.
+
+An `<art>` added while the game runs (a hot reload) at a size no bitmap has
+is drawn once the menus are built again (the log says so).
+
+Keep the SVG to the subset `tools/menu_svg_lint.py` checks: `<path>`s (each
+shape one path, a hole an `evenodd` subpath), `<g>`, gradients, clip paths,
+`viewBox` set, no text, images, scripts, styles or links out of the file. The
+file must be listed in `port/assets/menus/menus.json` to be in the game.
+
+```sh
+python tools/menu_svg_lint.py            # every <art> the screens name
+python tools/menu_svg_lint.py some.svg   # one file
+```
 
 ## Row sources
 

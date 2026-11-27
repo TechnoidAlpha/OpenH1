@@ -1366,13 +1366,16 @@ static void tall_build_panel(struct screen_tall *tall, struct screen_open *open,
 	if (!tall->panel_widget)
 		tall->panel_widget = panel;
 	tall->panel_count++;
+	/* (its <art>, over its plate, behind its lines) */
+	if (panel)
+		screen_art_add(open, panel, file, panel_index);
 	for (index = 0; panel && index < file->block_count; index++)
 	{
 		struct menu_screen_block const *block = &file->blocks[index];
 		struct screen_line *line;
 		short gap = 0;
 
-		if (block->parent != panel_index || !menu_screen_when(block->when))
+		if (block->parent != panel_index || !menu_screen_when(block->when) || block->kind == MENU_SCREEN_ART)
 			continue;
 		if (block->kind == MENU_SCREEN_BUTTON)
 		{
@@ -1936,6 +1939,8 @@ static boolean tall_build(struct screen_open *open, struct menu_screen const *sc
 		menu_tags_background_set(widget->definition_tag_index, tall_tag("background"));
 	if (menu_tags_background(widget->definition_tag_index) == NONE)
 		tall_add(tall, widget, tall_tag("background"), 0, 0, 0, 0, 0, 0);
+	/* (its <art>, over its background, behind the rest) */
+	screen_art_add(open, widget, screen, NONE);
 	/* (the parts that take no focus are the screen's, the rest the body's,
 	in the order the focus steps through them) */
 	tall->owner = tall_add(tall, widget, tall_tag("layer"), 0, 0, 0, 0, 0, 0);

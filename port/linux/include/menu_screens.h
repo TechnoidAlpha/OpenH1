@@ -106,7 +106,12 @@ enum menu_screen_block_kind
 	/* (the on-screen keyboard: its block, which the game draws and whose
 	input it reads (port/linux/game/keyboard.c); a screen with one is a pop-up,
 	opened over the screen it is typed for; it takes no room in the layout) */
-	MENU_SCREEN_KEYBOARD
+	MENU_SCREEN_KEYBOARD,
+	/* (a vector picture, an SVG of the menus' folder drawn whole at its
+	box's size (art its src, box_x box_y its place in the screen or its
+	panel, box_width box_height its size, in the menus' units); behind the
+	screen's other blocks, it takes no room in the layout) */
+	MENU_SCREEN_ART
 };
 
 /* a <dialog>'s choices, at most */
@@ -219,6 +224,8 @@ struct menu_screen_block
 	char const *text;
 	/* (a <stick>'s line under its reading) */
 	char const *detail;
+	/* (an <art>'s SVG) */
+	char const *art;
 	long line;
 };
 
@@ -283,6 +290,10 @@ int menu_screen_when(char const *when);
 
 /* the screen of the name, its last good reading: NULL if no file has it */
 struct menu_screen const *menu_screens_find(char const *name);
+
+/* the screens read, one by one from 0 (NULL past the last): the menus'
+build finds their art there (menu_tags.c) */
+struct menu_screen const *menu_screens_at(int index);
 /* the number of the screen's reading (it changes when its file is read
 again), 0 for none */
 unsigned long menu_screens_generation(char const *name);
