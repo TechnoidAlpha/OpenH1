@@ -366,7 +366,10 @@ the same in layout, pixels and behaviour.
   ranks the rows against what is typed (a label's whole word, then the start
   of one, then a part of one; the other words of
   `SETTINGS_SEARCH_WORDS`; the choices' words but the common ones; the
-  help's; every word typed must find something); `menu_engine.c` makes the
+  help's; last, a label's or other word typed with a slip, one in a word
+  of 4 to 7 letters, two in a longer one, while `ui.search_typo_tolerance`
+  is on; every word typed must find
+  something); `menu_engine.c` makes the
   rows found in the screen's list from their own pages' widgets (each the
   real row, which `menu_functions.c` runs as on its page, its model's row
   given by `menu_engine_model_row_of`), as many as fit, grouped under the way

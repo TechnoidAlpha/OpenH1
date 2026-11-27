@@ -7,8 +7,11 @@ menus' model that match what is typed, best first. The words typed are
 compared, without case, with the words of each row's label, the other words
 it is found by (its search: "fov" for FIELD OF VIEW), its choices' words
 (BORDERLESS) and its help's: a whole word first, then the start of one, then
-a part of a label's (SYNC in VSYNC). Every word typed must find something of
-the row; the row's score is what they find added up, a label's matches above
+a part of a label's (SYNC in VSYNC); last, a label's or other word typed
+with a slip (SENSITIVTY, VSNYC: a letter wrong, missing, added or two
+swapped, one in a word of 4 to 7 letters, two in a longer one; while
+ui.search_typo_tolerance is on). Every word
+typed must find something of the row; the row's score is what they find added up, a label's matches above
 the others', a help's least. A word is letters and digits: ANTI-ALIASING is
 the words ANTI and ALIASING, and ANTIALIASING too.
 
@@ -18,6 +21,7 @@ the rows found and lays them out, and menu_functions.c takes what is typed.
 
 #include "halo_menus.h"
 #include "menu_search.h"
+#include "../src/port_config.h" /* port: port/linux/src/port_config.c */
 
 #include <string.h>
 
@@ -98,6 +102,81 @@ static int search_words_match(char const *text, char const *typed)
 	return best;
 }
 
+/* how many slips (a letter changed, added or missing, or two next to each
+other swapped) make a word typed one of the text's: the optimal string
+alignment distance, past most: most + 1 */
+static int search_slips(char const *typed, char const *word, int most)
+{
+	int before[SEARCH_WORD_LENGTH], last[SEARCH_WORD_LENGTH], now[SEARCH_WORD_LENGTH];
+	int typed_length = (int)strlen(typed), word_length = (int)strlen(word);
+	int row, column;
+
+	if (typed_length - word_length > most || word_length - typed_length > most)
+		return most + 1;
+	for (column = 0; column <= word_length; column++)
+		last[column] = column;
+	for (row = 1; row <= typed_length; row++)
+	{
+		int least;
+
+		now[0] = least = row;
+		for (column = 1; column <= word_length; column++)
+		{
+			int changed = last[column - 1] + (typed[row - 1] != word[column - 1]);
+			int added = now[column - 1] + 1;
+			int missing = last[column] + 1;
+
+			now[column] = changed < added ? changed : added;
+			if (missing < now[column])
+				now[column] = missing;
+			if (row > 1 && column > 1 && typed[row - 1] == word[column - 2] && typed[row - 2] == word[column - 1] &&
+				before[column - 2] + 1 < now[column])
+			{
+				now[column] = before[column - 2] + 1;
+			}
+			if (now[column] < least)
+				least = now[column];
+		}
+		/* (every way past most already) */
+		if (least > most)
+			return most + 1;
+		memcpy(before, last, sizeof(int) * (size_t)(word_length + 1));
+		memcpy(last, now, sizeof(int) * (size_t)(word_length + 1));
+	}
+	return last[word_length];
+}
+
+/* the slips a word typed may have: none under MENU_SEARCH_LEAST_SLIP
+letters, one to MENU_SEARCH_LEAST_SLIPS, two past */
+static int search_slips_allowed(size_t length)
+{
+	return length < MENU_SEARCH_LEAST_SLIP ? 0 : length < MENU_SEARCH_LEAST_SLIPS ? 1 : 2;
+}
+
+/* whether a word typed is one of the text's words (or, joined, ANTIALIASING)
+but for the slips it may have */
+static int search_words_near(char const *text, char const *typed)
+{
+	char word[SEARCH_WORD_LENGTH];
+	int most = search_slips_allowed(strlen(typed));
+	int joined;
+
+	if (!most || !text)
+		return 0;
+	for (joined = 0; joined < 2; joined++)
+	{
+		char const *at = text;
+		int length;
+
+		while ((length = search_next_word(&at, word, joined)) != 0)
+		{
+			if (length > 0 && search_slips(typed, word, most) <= most)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 /* whether a word typed is a part of one of the text's words (joined: VSYNC,
 ANTIALIASING) */
 static int search_part_of(char const *text, char const *typed)
@@ -136,6 +215,11 @@ static long search_word_score(struct halo_menu_model_row const *row, char const 
 		if (match)
 			return match == 2 ? MENU_SEARCH_HELP_WORD : MENU_SEARCH_HELP_START;
 	}
+	/* (nothing else: a label's word or another word it is found by, typed
+	with a slip, while ui.search_typo_tolerance is on) */
+	if (config_boolean("ui.search_typo_tolerance") &&
+		(search_words_near(row->label, typed) || search_words_near(row->search, typed)))
+		return MENU_SEARCH_SLIP;
 	return 0;
 }
 

@@ -2662,6 +2662,12 @@ static const struct config_setting config_settings[] =
 	{ "streamer.insults", _config_string, "\"off\"", "HALO_STREAMER_INSULTS", _environment_value, _platform_all,
 		"With streamer.enabled, the insults that are not slurs hidden: \"off\",\n"
 		"\"severe\", \"strong\" (and severe) or \"mild\" (all)." },
+	{ "ui.search_typo_tolerance", _config_boolean, "false", "HALO_SEARCH_TYPO_TOLERANCE", _environment_value,
+		_platform_all,
+		"Settings' search also finds a row by a word typed with a slip\n"
+		"(SENSITIVTY, VSNYC: a letter wrong, missing, added or two swapped; one\n"
+		"in a word of 4 to 7 letters, two in a longer one), after the rows found\n"
+		"without one (port/linux/game/menu_search.c)." },
 	{ "crash_reports.upload", _config_string, "\"ask\"", "HALO_CRASH_REPORTS", _environment_value, _platform_windows,
 		"Send a report of each crash (a minidump and halo.log) to the developers'\n"
 		"Sentry project (port/windows/host/host_crash_win.c): \"yes\" sends them, \"no\"\n"
