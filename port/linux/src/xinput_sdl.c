@@ -206,6 +206,8 @@ take (multipliers) */
 inner's most (STICK_DEAD_ZONE_MAXIMUM), a fifth of the travel still between */
 #define STICK_OUTER_DEAD_ZONE_MAXIMUM 30
 
+#include "stick_dead_zone.inc"
+
 /* each gamepad's player's settings: the local player of the gamepad's
 index (as controller_remap.c's ports are), their profile's; another
 gamepad's config.toml's */
@@ -216,6 +218,23 @@ void halo_stick_ranges(long percent, long outer, short *dead_range, short *live_
 {
 	*dead_range = percent < 0 || percent > STICK_DEAD_ZONE_MAXIMUM ? STICK_DEAD_RANGE : (short)(percent * 32767 / 100);
 	*live_range = outer <= 0 || outer > STICK_OUTER_DEAD_ZONE_MAXIMUM ? 32767 : (short)(32767 - outer * 32767 / 100);
+}
+
+/* a local player's (0 to 3; -1 config.toml's) stick's dead zone setting as
+the game takes it, in percent (below 0: the game's own): -2, STICK TEST, the
+stick's tested dead zone (stick_dead_zone.inc) */
+long halo_stick_dead_zone_percent(int local_player, short stick, long setting)
+{
+	static const char *const tested[2] = { "input.left_stick_tested_dead_zone", "input.right_stick_tested_dead_zone" };
+
+	return stick_dead_zone_resolve(setting, config_player_integer(local_player, tested[stick ? 1 : 0]), stick ? 1 : 0);
+}
+
+/* the dead zone the Stick Test suggests for a stick's drift at rest, of
+32767, in percent (stick_dead_zone.inc) */
+long halo_stick_dead_zone_suggestion(long drift)
+{
+	return stick_dead_zone_suggestion(drift);
 }
 
 /* a gamepad's sticks' dead zones (stick 0 the left, 1 the right), of 32767:
@@ -244,8 +263,11 @@ static void stick_dead_zones(short gamepad, short ranges[2], short live_ranges[2
 		pads[slot].read_at = config_changes();
 		for (index = 0; index < 2; index++)
 		{
-			halo_stick_ranges(config_player_integer(slot < PAD_PLAYERS ? slot : -1, settings[index]),
-				config_player_integer(slot < PAD_PLAYERS ? slot : -1, outer_settings[index]),
+			int player = slot < PAD_PLAYERS ? slot : -1;
+
+			halo_stick_ranges(halo_stick_dead_zone_percent(player, (short)index,
+					config_player_integer(player, settings[index])),
+				config_player_integer(player, outer_settings[index]),
 				&pads[slot].ranges[index], &pads[slot].live_ranges[index]);
 		}
 	}

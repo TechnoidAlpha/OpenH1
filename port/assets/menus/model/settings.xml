@@ -1481,7 +1481,7 @@
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/dead_zones/dead_zones_screen" kind="settings" layout="page" geometry="tall" title="ADVANCED STICK SETTINGS">
 		<section key="section_0" title="DEAD ZONES"/>
-		<row key="left_stick_dead_zone" kind="choice" setting="input.left_stick_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift">
+		<row key="left_stick_dead_zone" kind="choice" setting="input.left_stick_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="!goat_menus">
 			<help>How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start walking sooner. Default is the game's own, 27%.</help>
 			<note>The touch controls' stick too.</note>
 			<choice shown="DEFAULT (27%)" value="-1"/>
@@ -1497,7 +1497,24 @@
 			<choice shown="45%" value="45"/>
 			<choice shown="50%" value="50"/>
 		</row>
-		<row key="right_stick_dead_zone" kind="choice" setting="input.right_stick_dead_zone" label="RIGHT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift">
+		<row key="left_stick_dead_zone_tested" kind="choice" setting="input.left_stick_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" search_choices="stick test" when="goat_menus" same_place="true">
+			<help>How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start walking sooner. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from the stick's drift (24% before it has).</help>
+			<note>The touch controls' stick too.</note>
+			<choice shown="DEFAULT (27%)" value="-1"/>
+			<choice shown="STICK TEST" value="-2"/>
+			<choice shown="0%" value="0"/>
+			<choice shown="5%" value="5"/>
+			<choice shown="10%" value="10"/>
+			<choice shown="15%" value="15"/>
+			<choice shown="20%" value="20"/>
+			<choice shown="25%" value="25"/>
+			<choice shown="30%" value="30"/>
+			<choice shown="35%" value="35"/>
+			<choice shown="40%" value="40"/>
+			<choice shown="45%" value="45"/>
+			<choice shown="50%" value="50"/>
+		</row>
+		<row key="right_stick_dead_zone" kind="choice" setting="input.right_stick_dead_zone" label="RIGHT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="!goat_menus">
 			<help>How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for finer aim. Default is the game's own, 27%.</help>
 			<choice shown="DEFAULT (27%)" value="-1"/>
 			<choice shown="0%" value="0"/>
@@ -1512,10 +1529,29 @@
 			<choice shown="45%" value="45"/>
 			<choice shown="50%" value="50"/>
 		</row>
-		<row key="stick_test" kind="link" label="STICK TEST ›" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" open="screens/stick_test">
+		<row key="right_stick_dead_zone_tested" kind="choice" setting="input.right_stick_dead_zone" label="RIGHT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" search_choices="stick test" when="goat_menus" same_place="true">
+			<help>How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for finer aim. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from the stick's drift (27% before it has).</help>
+			<choice shown="DEFAULT (27%)" value="-1"/>
+			<choice shown="STICK TEST" value="-2"/>
+			<choice shown="0%" value="0"/>
+			<choice shown="5%" value="5"/>
+			<choice shown="10%" value="10"/>
+			<choice shown="15%" value="15"/>
+			<choice shown="20%" value="20"/>
+			<choice shown="25%" value="25"/>
+			<choice shown="30%" value="30"/>
+			<choice shown="35%" value="35"/>
+			<choice shown="40%" value="40"/>
+			<choice shown="45%" value="45"/>
+			<choice shown="50%" value="50"/>
+		</row>
+		<row key="stick_test" kind="link" label="STICK TEST ›" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="!goat_menus" open="screens/stick_test">
 			<help>See what each stick reads, and what the game takes from it with the dead zones and shape set here: find a stick's drift, then set its dead zone just past it.</help>
 		</row>
-		<section key="section_4" title="OUTER DEAD ZONES"/>
+		<row key="stick_test_tested" kind="link" label="STICK TEST ›" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="goat_menus" open="screens/stick_test" same_place="true">
+			<help>See what each stick reads, and what the game takes from it with the dead zones and shape set here: find a stick's drift, then set its dead zone just past it, or to STICK TEST, which keeps it. Turn a stick round its edge to see how far its middle is off.</help>
+		</row>
+		<section key="section_7" title="OUTER DEAD ZONES"/>
 		<row key="left_stick_outer_dead_zone" kind="choice" setting="input.left_stick_outer_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone">
 			<help>How much of the left stick's travel at its edge counts as a full push. Raise it for a worn stick that stops short of its edge and never reaches full speed. None is the game's own.</help>
 			<choice shown="NONE" value="0"/>
@@ -1536,7 +1572,7 @@
 			<choice shown="25%" value="25"/>
 			<choice shown="30%" value="30"/>
 		</row>
-		<section key="section_7" title="LOOK STICK"/>
+		<section key="section_10" title="LOOK STICK"/>
 		<row key="look_dead_zone_shape" kind="choice" setting="input.look_dead_zone_shape" label="SHAPE" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="aim deadzone" search_choices="axial round">
 			<help>The shape of the look stick's dead zone. Axial: each direction its own, a square in the middle, as Classic aim. Round: the same whichever way you push, as Modern aim. Auto follows your Aim Style.</help>
 			<choice shown="AUTO" value="auto"/>

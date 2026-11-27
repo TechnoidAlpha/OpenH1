@@ -826,8 +826,10 @@ stick side by side, each its label, its circle, its reading
 (`{stick.left}`: side to side, then up and down, in percent of its travel,
 raw | after the dead zones; `NO CONTROLLER` without one), DRIFT AT REST
 (`{stick.left.drift}`: the largest push it held still near its middle since
-the screen opened) and a line of what it shows. B (BACK) goes back to the
-page. The sticks are the controller's alone (never the keyboard's) of the
+the screen opened), then how far the middle of a full turn of the stick is
+off center (`{stick.left.center}`: ROTATE IT ROUND ITS EDGE until it has
+one, then CENTER OFF n%, FINE or a dead zone to try) and a line of what it
+shows. B (BACK) goes back to the page. The sticks are the controller's alone (never the keyboard's) of the
 player whose profile Settings edits, read each frame the screen is drawn
 (its place's frame, `stick_test_menu.inc`'s `pc_menu_stick_test_frame`), by
 the dead zones and shape Advanced Stick Settings shows, its changes not yet
