@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Royale's built-in map configs: port/assets/royale/<map>.toml into port/linux/game/royale_maps.inc, the texts the
-game parses (port/linux/game/royale_config.c). Run it after changing a config:
+game parses (port/linux/game/royale_config.c), and Glassed's own, port/assets/glassed/<map>.toml, beside them. Run it
+after changing a config:
 
     python3 tools/royale_maps.py           # writes the .inc
     python3 tools/royale_maps.py --check   # fails if the .inc is out of date
@@ -11,7 +12,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIGS = ROOT / "port/assets/royale"
+# each mode's table in the .inc, and its folder
+CONFIGS = [("royale_maps", ROOT / "port/assets/royale"), ("glassed_maps", ROOT / "port/assets/glassed")]
 OUTPUT = ROOT / "port/linux/game/royale_maps.inc"
 
 
@@ -24,13 +26,15 @@ def c_string(text):
 
 
 def generated():
-    out = ["/* Royale's built-in map configs, port/assets/royale: made by tools/royale_maps.py, not by hand */", "",
-           "static struct", "{", "\tchar const *name;", "\tchar const *text;", "} const royale_maps[] =", "{"]
-    for path in sorted(CONFIGS.glob("*.toml")) if CONFIGS.is_dir() else []:
-        out.append(f'\t{{ "{path.stem}",')
-        out.append(c_string(path.read_text(encoding="utf-8")) + " },")
-    out.append("\t{ NULL, NULL },")
-    out.append("};")
+    out = ["/* Royale's built-in map configs, port/assets/royale, and Glassed's, port/assets/glassed: made by",
+           "tools/royale_maps.py, not by hand */"]
+    for table, configs in CONFIGS:
+        out += ["", "static struct", "{", "\tchar const *name;", "\tchar const *text;", f"}} const {table}[] =", "{"]
+        for path in sorted(configs.glob("*.toml")) if configs.is_dir() else []:
+            out.append(f'\t{{ "{path.stem}",')
+            out.append(c_string(path.read_text(encoding="utf-8")) + " },")
+        out.append("\t{ NULL, NULL },")
+        out.append("};")
     return "\n".join(out) + "\n"
 
 

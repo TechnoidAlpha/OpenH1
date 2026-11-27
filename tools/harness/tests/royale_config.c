@@ -26,6 +26,13 @@ static char const *royale_test_setting(char const *variable)
 	return NULL;
 }
 
+/* (royale.c's: the game a Glassed game) */
+static boolean glassed;
+static boolean royale_glassed(void)
+{
+	return glassed;
+}
+
 #include "royale_config.inc"
 
 static struct royale_map_config config;
@@ -101,6 +108,45 @@ int main(int argc, char **argv)
 		CHECK(!reads_with("duration = 60\n", "duration = 0\n"), "a duration of 0 read");
 		CHECK(!reads_with("duration = 60\n", ""), "a stage with no duration read");
 		CHECK(!reads_with("end = 0.25\n", "end = 1.5\n"), "a stage past the map's length read");
+		return 0;
+	}
+	/* Glassed's own island file (port/assets/glassed/b30.toml) parses and
+	hashes, and a Glassed game is given it, a Royale game Royale's */
+	CASE("glassed-file")
+	{
+		char const *glassed_text = NULL;
+		char const *royale_text = NULL;
+		unsigned long hash;
+		short index;
+
+		for (index = 0; index < (short)NUMBEROF(glassed_maps); index++)
+		{
+			if (glassed_maps[index].name && !strcmp(glassed_maps[index].name, "b30"))
+				glassed_text = glassed_maps[index].text;
+		}
+		for (index = 0; index < (short)NUMBEROF(royale_maps); index++)
+		{
+			if (royale_maps[index].name && !strcmp(royale_maps[index].name, "b30"))
+				royale_text = royale_maps[index].text;
+		}
+		CHECK(glassed_text && royale_text, "no built-in b30 (Glassed's %d, Royale's %d)", glassed_text != NULL,
+			royale_text != NULL);
+		CHECK(strstr(glassed_text, "as Glassed's map") && !strstr(royale_text, "Glassed"),
+			"the files' headers do not say whose they are");
+		CHECK(royale_map_config_parse(glassed_text, &config), "Glassed's b30 refused");
+		CHECK(!strcmp(config.map_name, "b30") && config.flight_path_count > 0 && config.beam_stage_count > 0 &&
+			config.loot_spot_count > 0 && config.gulag.bounds.maximum.x > config.gulag.bounds.minimum.x,
+			"Glassed's b30 read otherwise");
+		hash = royale_map_config_hash(&config);
+		CHECK(hash != 0 && hash != royale_map_config_hash(&(struct royale_map_config){ 0 }), "a hash of nothing");
+		glassed = TRUE;
+		CHECK(royale_map_config_builtin("b30") == glassed_text, "a Glassed game given another file");
+		CHECK(royale_map_config_load("b30", &config) && royale_map_config_hash(&config) == hash,
+			"a Glassed game's b30 loaded otherwise");
+		CHECK(royale_map_config_builtin("a10") == NULL, "a map with no file given one");
+		glassed = FALSE;
+		CHECK(royale_map_config_builtin("b30") == royale_text, "a Royale game given another file");
+		CHECK(royale_map_config_load("b30", &config), "Royale's b30 refused");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

@@ -1,6 +1,6 @@
 """The real Royale map config reader (port/linux/game/royale_config.c): a good file reads; a value out of range (an
 infinity or a NaN, a box upside down, a structure BSP the scenario cannot have, a speed or a beam stage's duration of
-nothing) refuses the whole file, so no machine plays a broken map."""
+nothing) refuses the whole file, so no machine plays a broken map; a Glassed game reads Glassed's own file."""
 
 import re
 import sys
@@ -11,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structure  # noqa: E402
 
-CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration"]
+CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "glassed-file"]
 
 # a check taken out, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -21,6 +21,8 @@ NEGATIVE_CONTROLS = {
     "any-bsp-read": (("number != (real)(short)number || number < 0.0f ||", ""), "structure-bsp"),
     "zero-speed-read": (("&path->speed) && path->speed > 0.0f;", "&path->speed);"), "speed-duration"),
     "zero-duration-read": (("if (!(stage->duration > 0.0f) || ", "if ("), "speed-duration"),
+    # a Glassed game given Royale's file
+    "mode-ignored": (("\tif (royale_glassed())\n\t{\n\t\tfor", "\tif (FALSE)\n\t{\n\t\tfor"), "glassed-file"),
 }
 
 LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
@@ -39,8 +41,8 @@ def generated(fault=None):
     head = "".join(re.search(r"^#define " + name + r" .*$", royale, re.M).group(0) + "\n" for name in LIMITS)
     head += enum_with(royale, "ROYALE_SIDE_NORTH = 0") + "\n" + enum_with(royale, "ROYALE_LOOT_COMMON = 0") + "\n"
     head += "\n".join(structure(royale, name) for name in STRUCTURES) + "\n"
-    head += "#include <math.h>\nstatic struct { char const *name; char const *text; } const royale_maps[] = " \
-            "{ { NULL, NULL } };\n"
+    # (the built-in configs as the game has them: Royale's and Glassed's, tools/royale_maps.py's)
+    head += "#include <math.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
     return (("royale_config.inc", head + body),)
 
 

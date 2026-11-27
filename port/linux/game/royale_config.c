@@ -2,9 +2,10 @@
 ROYALE_CONFIG.C
 
 A Royale map's config (royale.h's struct royale_map_config), from
-port/assets/royale/<map>.toml: built into the game (royale_maps.inc, written
-by tools/royale_maps.py from those files), or for fast iteration (a network
-test's run alone) read from the file HALO_ROYALE_MAP_CONFIG names.
+port/assets/royale/<map>.toml (a Glassed game's from its own,
+port/assets/glassed/<map>.toml): built into the game (royale_maps.inc,
+written by tools/royale_maps.py from those files), or for fast iteration (a
+network test's run alone) read from the file HALO_ROYALE_MAP_CONFIG names.
 
 The files are a small part of TOML: comments (#), key = value lines, [table]
 and [[array of tables]] headers; a value is a number, a "string", or an
@@ -62,7 +63,7 @@ line that does not parse fails the whole file.
 
 void platform_log(char const *format, ...);
 
-/* the built-in configs: { map name, text } */
+/* the built-in configs: { map name, text }, Royale's and Glassed's */
 #include "royale_maps.inc"
 
 #define ROYALE_CONFIG_MAXIMUM_VALUES 8
@@ -488,13 +489,37 @@ fail:
 	return FALSE;
 }
 
+/* a map's built-in config, the current mode's (Glassed's own files in a
+Glassed game: royale_glassed), NULL if none */
+static char const *royale_map_config_builtin(
+	char const *map_name)
+{
+	short index;
+
+	if (royale_glassed())
+	{
+		for (index = 0; index < (short)NUMBEROF(glassed_maps); index++)
+		{
+			if (glassed_maps[index].name && !strcmp(glassed_maps[index].name, map_name))
+				return glassed_maps[index].text;
+		}
+		return NULL;
+	}
+	for (index = 0; index < (short)NUMBEROF(royale_maps); index++)
+	{
+		if (royale_maps[index].name && !strcmp(royale_maps[index].name, map_name))
+			return royale_maps[index].text;
+	}
+	return NULL;
+}
+
 boolean royale_map_config_load(
 	char const *map_name,
 	struct royale_map_config *config)
 {
 	/* (a test's file: royale_test_setting) */
 	char const *path = royale_test_setting("HALO_ROYALE_MAP_CONFIG");
-	short index;
+	char const *text;
 
 	csmemset(config, 0, sizeof(*config));
 	if (path && *path)
@@ -534,12 +559,8 @@ boolean royale_map_config_load(
 		else
 			platform_log("royale: map config %s not found", path);
 	}
-	for (index = 0; index < (short)NUMBEROF(royale_maps); index++)
-	{
-		if (royale_maps[index].name && !strcmp(royale_maps[index].name, map_name))
-			return royale_map_config_parse(royale_maps[index].text, config);
-	}
-	return FALSE;
+	text = royale_map_config_builtin(map_name);
+	return text ? royale_map_config_parse(text, config) : FALSE;
 }
 
 unsigned long royale_map_config_hash(
