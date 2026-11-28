@@ -261,6 +261,8 @@ and a tag of it is one of Halo PC's own (custom_edition_cache.c) */
 boolean mod_sounds_replaced(long tag_index);
 boolean custom_edition_cache_tags_loaded(void);
 boolean custom_edition_cache_stock_tag(long tag_index);
+/* port: whether audio.propagation is "inhouse" (port/linux/game/acoustic_game.c) */
+boolean acoustic_game_inhouse(void);
 
 #ifdef HALO_VR
 /* port: the VR mode's listener, the head (port/linux/game/vr_render.c) */
@@ -727,6 +729,10 @@ static void update_channels(
 /* port: audio.propagation "enhanced" (port/linux/game/acoustic_game.c) */
 void acoustic_game_channel(short channel_index, long sound_index, struct sound_location const *location,
 	real_matrix4x3 const *listener);
+/* (HALO_ACOUSTIC_TRACE: each sound as a channel takes it, for the audit of
+which sounds the engine hears) */
+void acoustic_game_voice_started(short channel_index, long sound_index, char const *name, short sound_class,
+	short encoding, short spatialization_mode, unsigned long channel_type_flags, float minimum_distance);
 static void render_debug_sound(
 	long sound_index);
 static void render_debug_looping_sound(
@@ -2649,6 +2655,10 @@ static void update_channel_for_impulse_sound(
 		channel_set_properties_hardware(channel_index, &properties, FALSE);
 		channel_queue_sound(channel_index, permutation);
 		sound->playing_channel_index = channel_index;
+		acoustic_game_voice_started(channel_index, channel_get(channel_index)->sound_index,
+			tag_get_name(sound->definition_index), definition->sound_class, definition->encoding,
+			sound->source.spatialization_mode, (unsigned long)channel_get(channel_index)->type_flags,
+			sound_definition_get_minimum_distance(sound->definition_index));
 	}
 	else
 	{
@@ -3309,6 +3319,9 @@ static void update_channel_for_looping_sound(
 			permutation,
 			coop_sound_sync_take_offset(channel->sound_index, permutation));
 		sound->playing_channel_index = channel_index;
+		acoustic_game_voice_started(channel_index, channel->sound_index, tag_get_name(sound->definition_index),
+			definition->sound_class, definition->encoding, sound->source.spatialization_mode,
+			(unsigned long)channel->type_flags, sound_definition_get_minimum_distance(sound->definition_index));
 	}
 	else
 	{
@@ -4018,12 +4031,16 @@ distance, and so do a Halo PC tag's on a Custom Edition map. Placed are the
 stereo sounds that are not the game's: a mod's or a loose tag file's in
 place of a map's sound (mod_sounds_replaced), and a Custom Edition map's own
 (not in Halo PC's resource maps: custom_edition_cache_stock_tag), whose
-stereo gunfire would otherwise come from nowhere. */
+stereo gunfire would otherwise come from nowhere. audio.propagation
+"inhouse" places every stereo sound of the world, the game's own too: a
+flyby is the cue to where the fire comes from, and the Xbox played it in
+the middle of the head ("xbox" and "enhanced" as they were) */
 static boolean sound_stereo_placed(
 	long definition_index)
 {
 	return mod_sounds_replaced(definition_index) ||
-		(custom_edition_cache_tags_loaded() && !custom_edition_cache_stock_tag(definition_index));
+		(custom_edition_cache_tags_loaded() && !custom_edition_cache_stock_tag(definition_index)) ||
+		acoustic_game_inhouse();
 }
 
 /* port: a stereo channel's fade with distance: placed (sound_stereo_placed),

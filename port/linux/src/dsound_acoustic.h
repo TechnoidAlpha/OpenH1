@@ -39,6 +39,21 @@ struct voice_acoustic
 	doorway it arrives by (0: none, the source in the listener's room), and
 	that room's decay (seconds, mid band) and its high band's share of that */
 	float coupled_gain, coupled_decay, coupled_decay_hf;
+	/* inhouse: its share of the listener's own room's diffuse tail, the
+	room's absorption area (square metres; 0: none), decay (seconds, mid
+	band) and its high band's share of that; the mixer sets its level from
+	the voice's distance (acoustic_room_diffuse_ratio's) */
+	float late_area, late_decay, late_decay_hf;
+	/* (its headroom share, millibels: direct, reflections and tail alike) */
+	float late_trim;
+	/* inhouse: a mono voice heard as a body, not a point (a vehicle's
+	engine): how wide it is, world units (0: a point); its sound spread
+	either side of its place as a placed stereo voice's channels are, the
+	second side decorrelated (dsound_sdl.c, the stereo spread) */
+	float width;
+	/* inhouse: the latest its reflections may come, seconds (a distant
+	wall's echo; 0: 80 ms) */
+	float echo_longest;
 };
 #endif
 

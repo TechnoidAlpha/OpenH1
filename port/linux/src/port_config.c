@@ -908,7 +908,10 @@ static const struct config_setting config_settings[] =
 		"Xbox did, muffled whenever one line from the sound to you is blocked;\n"
 		"\"enhanced\" through the level's shape, heard through a doorway from\n"
 		"the doorway, through a thin wall or glass less muffled than through\n"
-		"rock, and fading smoothly as a corner comes between you." },
+		"rock, and fading smoothly as a corner comes between you; \"inhouse\"\n"
+		"(a test) \"enhanced\" with the in-tree\n"
+		"engine's newer parts: the air's absorption over distance, and what\n"
+		"stands in the way graded by the share of the sound it hides." },
 	{ "audio.listening_mode", _config_string, "\"default\"", "HALO_AUDIO_LISTENING_MODE", _environment_value,
 		_platform_all,
 		"How wide the sound's range of loudness is: \"default\" plays the mix as\n"
@@ -3565,8 +3568,9 @@ static const struct config_setting config_settings[] =
 		"enhanced dynamic lights)." },
 	{ "debug.audio_propagation_key", _config_boolean, "false", "HALO_AUDIO_PROPAGATION_KEY", _environment_value,
 		_platform_all,
-		"F8 switches audio.propagation between \"xbox\" and \"enhanced\" for the\n"
-		"run (not saved), to compare them while playing; the switch is logged." },
+		"F8 switches audio.propagation between \"xbox\", \"enhanced\" and\n"
+		"\"inhouse\" for the run (not saved), to compare them while playing; the\n"
+		"switch is logged." },
 	{ "debug.doors_pass_light", _config_boolean, "false", "HALO_DOORS_PASS_LIGHT", _environment_value, _platform_all,
 		"Leave the closed doors' portals open to the dynamic lights, as the game\n"
 		"did: a light behind a closed door lights the near side (for comparing)." },
@@ -5506,7 +5510,7 @@ static const struct
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
-	{ "audio.propagation", { "xbox", "enhanced", NULL }, NULL },
+	{ "audio.propagation", { "xbox", "enhanced", "inhouse", NULL }, NULL },
 	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
 	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },

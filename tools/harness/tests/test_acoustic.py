@@ -80,7 +80,7 @@ if __name__ == "__main__":
         out.mkdir(parents=True, exist_ok=True)
         gain = sys.argv[3] if len(sys.argv) > 3 else "1.0"
         for scene in SCENES:
-            for mode in ("xbox", "enhanced"):
+            for mode in ("xbox", "enhanced", "inhouse"):
                 result = subprocess.run([str(executable), "scene", scene, mode, str(out / f"{scene}-{mode}.wav"), gain],
                                         capture_output=True, text=True, timeout=600)
                 print(result.stdout.strip() or result.stderr.strip())

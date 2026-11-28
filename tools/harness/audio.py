@@ -80,7 +80,8 @@ typedef void (*LPFNXMEDIAOBJECTCALLBACK)(void *, void *, unsigned long);
         # These SDK status expressions include casts, unlike integer capacities.
         text += next(line for line in statuses.splitlines() if line.startswith("#define " + name + " ")) + "\n"
     for name in ["MAXIMUM_STREAM_PACKETS", "RESAMPLER_HISTORY", "HRTF_FRAMES", "HRTF_BANDS", "MAXIMUM_OUTPUT_CHANNELS",
-                 "CUT_FADE_FRAMES", "VOICE_FLUSHING", "VOICE_FLUSHED", "VOICE_ACOUSTIC_REFLECTIONS"]:
+                 "CUT_FADE_FRAMES", "VOICE_FLUSHING", "VOICE_FLUSHED", "VOICE_ACOUSTIC_REFLECTIONS",
+                 "WIDTH_LINE_FIRST", "WIDTH_LINE_SECOND"]:
         text += f"#define {name} {constant(backend, name)}\n"
     for name in ["MAXIMUM_SOUND_CHANNELS", "NUMBER_OF_SOUND_CHANNEL_TYPES"]:
         text += f"#define {name} {constant(game, name)}\n"

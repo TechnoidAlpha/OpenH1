@@ -138,10 +138,11 @@
 		<row key="background_volume" kind="slider" setting="audio.background_volume" label="BACKGROUND VOLUME" crumb="AUDIO › VOLUME" when="desktop" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it as it is.</help>
 		</row>
-		<row key="propagation" kind="choice" setting="audio.propagation" label="AUDIO MODE" crumb="AUDIO › VOLUME" search_choices="xbox" when="goat_menus">
-			<help>How sounds reach you past walls and doors. Xbox plays as the Xbox did, muffled whenever one line to the sound is blocked; Enhanced follows the level's shape, round corners and through doorways.</help>
+		<row key="propagation" kind="choice" setting="audio.propagation" label="AUDIO MODE" crumb="AUDIO › VOLUME" search_choices="xbox in house" when="goat_menus">
+			<help>How sounds reach you past walls and doors. Xbox as the Xbox did; Enhanced follows the level's shape; In-house adds the air and edges.</help>
 			<choice shown="XBOX" value="xbox"/>
 			<choice shown="ENHANCED" value="enhanced"/>
+			<choice shown="IN-HOUSE" value="inhouse"/>
 		</row>
 		<row key="listening_mode" kind="choice" setting="audio.listening_mode" label="LISTENING MODE" crumb="AUDIO › VOLUME" search_choices="night">
 			<help>Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds come up, explosions and gunfire come down.</help>

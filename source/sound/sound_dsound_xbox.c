@@ -2107,6 +2107,44 @@ void dsound_port_set_channel_acoustic(
 			acoustic.coupled_gain= PIN(coupled[0], 0.f, 1.f);
 			acoustic.coupled_decay= coupled[1];
 			acoustic.coupled_decay_hf= coupled[2];
+			/* inhouse: its width (a vehicle's engine: acoustic_game.c) */
+			acoustic.width= coupled[7]>0.f ? coupled[7] : 0.f;
+			/* inhouse: the latest its echoes come (distant walls) */
+			acoustic.echo_longest= coupled[8]>0.f ? coupled[8] : 0.f;
+			/* inhouse: the listener's room's own tail, for a sound the
+			class sends to the room at all */
+			if (room_gain>0.f)
+			{
+				acoustic.late_area= coupled[3];
+				acoustic.late_decay= coupled[4];
+				acoustic.late_decay_hf= coupled[5];
+				/* its headroom: the tail's first 80 ms (the part the ear
+				sums into the shot's loudness, 1 - 10^(-6 x 0.08 / decay)
+				of the diffuse energy, 16 pi r^2 / A of the direct's, at
+				most its direct's, r no nearer than the minimum distance)
+				shares the Xbox's direct energy with the direct sound and
+				reflections, as S4's reflections do: all three lowered
+				alike. Added on top, the tail held a10's mix at the
+				limiter 3.6 times as often as "enhanced" */
+				if (acoustic.late_area>0.f && acoustic.late_decay>0.f)
+				{
+					real distance= coupled[6]<channel->minimum_distance ? channel->minimum_distance : coupled[6];
+					real metres= 3.048f*distance;
+					real ratio= 50.2654825f*metres*metres/acoustic.late_area;
+					real early= 1.f-powf(10.f, -0.48f/acoustic.late_decay);
+					long trim= (long)(-1000.f*log10f(1.f+(ratio<1.f ? ratio : 1.f)*early));
+					real scale= powf(10.f, (real)trim/2000.f);
+					long index;
+
+					acoustic.direct= PIN(acoustic.direct+trim, DSBVOLUME_MIN, 0);
+					acoustic.direct_hf= PIN(acoustic.direct_hf+trim, DSBVOLUME_MIN, 0);
+					acoustic.late_trim= (real)trim;
+					for (index= 0; index<acoustic.reflection_count; index++)
+					{
+						acoustic.reflection_gain[index]*= scale;
+					}
+				}
+			}
 		}
 		dsound_sdl_stream_set_acoustic(channel->stream, &acoustic);
 		dsound_port_formats.acoustic_on[channel_index]= TRUE;

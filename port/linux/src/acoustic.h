@@ -67,6 +67,17 @@ struct acoustic_portal
 	int open; /* a door shut across it: 0 */
 };
 
+/* ("inhouse") the wedge at a doorway's edge, found once as the scene is
+built (at the edge's middle): its exterior angle n pi, the direction of
+the face its angles are measured from (square to the edge) and the one
+they grow toward; found 0: no edge there that bends the sound (open, a
+flat floor, or more than one solid) */
+struct acoustic_wedge
+{
+	float n, face[3], toward[3];
+	int found;
+};
+
 struct acoustic_scene
 {
 	struct acoustic_triangle *triangles;
@@ -82,6 +93,9 @@ struct acoustic_scene
 	cluster_portals[cluster_first[n]] to [cluster_first[n + 1] - 1] */
 	int *cluster_first, *cluster_portals;
 	int adjacency_clusters, adjacency_portals;
+	/* each portal's four edges' wedges (acoustic_scene_build): at s = -1
+	and +1 (along v), then t = -1 and +1 (along u) */
+	struct acoustic_wedge *wedges;
 };
 
 /* the most portals a way through them crosses (past them, none is found:
@@ -98,6 +112,7 @@ struct acoustic_path
 	float arrival[3]; /* the unit direction it is heard from */
 	float path_length; /* through the portals; 0 none */
 	int portals_crossed;
+	int first_portal; /* the way round's first doorway (from the source's side); -1 none */
 };
 
 /* a voice's path smoothed (acoustic_smooth) */
@@ -149,11 +164,26 @@ struct acoustic_wall
 	float normal[3], offset; /* normal . p = offset */
 	int triangle;
 };
+/* (inhouse: a distant wall, a cliff, a far probe met past
+acoustic_reflection_range out to acoustic_echo_range: its point, normal and
+material, and the probe's solid angle, which it scatters back as a
+Lambertian patch. The far probes are rings near the horizon, where distant
+walls stand: ACOUSTIC_FAR_RINGS of ACOUSTIC_FAR_AZIMUTHS) */
+#define ACOUSTIC_FAR_RINGS 3
+#define ACOUSTIC_FAR_AZIMUTHS 24
+#define ACOUSTIC_FAR_PROBES (ACOUSTIC_FAR_RINGS * ACOUSTIC_FAR_AZIMUTHS)
+struct acoustic_far_wall
+{
+	float point[3], normal[3], solid_angle;
+	int material;
+};
 struct acoustic_walls
 {
 	float listener[3];
 	int count;
 	struct acoustic_wall walls[ACOUSTIC_WALL_PROBES];
+	int far_count;
+	struct acoustic_far_wall far[ACOUSTIC_FAR_PROBES];
 };
 void acoustic_listener_walls(const struct acoustic_scene *scene, const float listener[3], struct acoustic_walls *walls);
 int acoustic_early_reflections_from(const struct acoustic_scene *scene, const struct acoustic_walls *walls,
@@ -162,6 +192,12 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 112.5, a world unit 10 feet) and how far the walls are looked for (30) */
 extern float acoustic_speed_of_sound;
 extern float acoustic_reflection_range;
+/* inhouse: how far distant walls (cliffs) are looked for, their echoes
+heard (0: none; at most the mixer's longest echo, ACOUSTIC_ECHO_SECONDS) */
+extern float acoustic_echo_range;
+/* the scene's up axis (the far probes' horizon): 2, z (the game's), or 1 */
+extern int acoustic_up_axis;
+#define ACOUSTIC_ECHO_SECONDS 0.58f
 
 /* S5: a room's reverberation from a point in it: rays bounced diffusely off
 its walls give its mean free path (4 V / S) and the share of the sound its
@@ -174,9 +210,28 @@ struct acoustic_room
 	float mean_free_path; /* metres */
 	float open; /* the share of bounces that escaped */
 	int rays;
+	/* inhouse: the volume the point sees (cubic metres, the mean of 4/3 pi
+	d^3 over the first legs, an escape its whole length) and the room's
+	absorption area (square metres, mid band, Eyring's with the air's:
+	4 V / mean free path x its loss a bounce), the diffuse field's level
+	from it (acoustic_room_diffuse_ratio) */
+	float volume, absorption_area;
+	/* (acoustic_room_trace) the early decay (seconds, 0 to -10 dB times 6)
+	and the clarity (dB, the first 50 ms over the rest) by band; decay is
+	then T30 */
+	float edt[ACOUSTIC_BANDS], c50[ACOUSTIC_BANDS];
 };
 void acoustic_room_estimate(const struct acoustic_scene *scene, const float point[3], int rays, int bounces,
 	struct acoustic_room *room);
+/* inhouse: the room round point as heard at it: rays (at most 1024) of
+bounces each from point, their energy rained back on it into a histogram
+by band and time; decay its T30, edt and c50 from Schroeder's integral of
+it; seed turns the rays (a new one each time, the noise averages out) */
+void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3], int rays, int bounces,
+	unsigned long seed, struct acoustic_room *room);
+/* the room's reverberant energy over a source's direct energy at a
+distance (metres; a diffuse field, Q 1): 16 pi r^2 / A */
+float acoustic_room_diffuse_ratio(const struct acoustic_room *room, float distance);
 /* the same by trying every triangle (the tests' reference) */
 int acoustic_segment_brute(const struct acoustic_scene *scene, const float from[3], const float to[3]);
 
@@ -185,12 +240,49 @@ sixteen); the rays traced so far, for the bench */
 extern int acoustic_adaptive_rays;
 extern long acoustic_rays_traced;
 
+/* audio.propagation "inhouse" (groundwork for the in-tree engine, on top of
+"enhanced"; 0 is "enhanced" as it was):
+- the source's points spread evenly over the disc it shows the listener (a
+  Vogel sunflower), not over a sphere's surface, whose outline the rays
+  crowd: what a pillar hides is graded by the share of the source's face it
+  covers;
+- the air's absorption by band over the way the sound travels (ISO 9613-1,
+  20 C, 50% humidity), the straight line and the way round each their own */
+extern int acoustic_inhouse;
+/* the air's absorption over a distance in the scene's units, by band (the
+amplitude's share left) */
+void acoustic_air(float distance, float air[ACOUSTIC_BANDS]);
+/* ISO 9613-1, dB a metre (frequency Hz, Celsius, percent humidity) */
+float acoustic_air_decibels(float frequency, float celsius, float humidity);
+/* inhouse: the map's air (humidity 0: the default, 20 C and 50%) */
+void acoustic_set_air(float celsius, float humidity);
+
 /* the path of a sound of radius at source to the listener */
 void acoustic_propagate(const struct acoustic_scene *scene, const float source[3], float radius,
 	const float listener[3], struct acoustic_path *path);
 /* the same, the clusters given (the game's own; -1 none) */
 void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float source[3], int source_cluster,
 	float radius, const float listener[3], int listener_cluster, struct acoustic_path *path);
+/* ("inhouse") the way round's reflected share: the sound of the source's
+room that its walls send through the way round's first doorway (the
+doorway's area lit by the sound straight from the source, and by the
+room's diffuse field, Sabine's S / A of the power, only the part of it
+within ACOUSTIC_EARLY_SECONDS of the sound by the room's decay), heard as
+the doorway radiates it, a Lambertian opening, into the listener's.
+Round a corner of a live corridor the walls carry far more than the
+edge does (acoustic_ab corner_energy). What the edge's diffraction
+(path->around) does not already carry is one reflection, tap: heard from
+the doorway, as late as the way through it is long, so it shares the
+voice's early sound as S4's do (as Steam's reflections carry it, not its
+direct path). One doorway only; the source's room as
+acoustic_room_estimate has it (NULL: none); 1 if there is a tap */
+#define ACOUSTIC_EARLY_SECONDS 0.05f
+int acoustic_reflected_around(const struct acoustic_scene *scene, const float source[3], const float listener[3],
+	const struct acoustic_room *source_room, const struct acoustic_path *path, struct acoustic_reflection *tap);
+/* tap among reflections (count of maximum), in the weakest one's place
+when they are full and it is weaker */
+void acoustic_reflection_add(struct acoustic_reflection *reflections, int *count, int maximum,
+	const struct acoustic_reflection *tap);
 /* the voice's path smoothed over seconds (about 100 ms to settle), and as the
 mixer takes it: the place it is heard from at the true distance, and the
 direct, direct high frequency and room levels in millibels */

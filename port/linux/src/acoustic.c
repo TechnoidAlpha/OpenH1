@@ -244,6 +244,8 @@ static int build_node(struct acoustic_scene *scene, int first, int count)
 	return index;
 }
 
+static void portal_wedges(struct acoustic_scene *scene);
+
 void acoustic_scene_build(struct acoustic_scene *scene)
 {
 	int n;
@@ -303,6 +305,7 @@ void acoustic_scene_build(struct acoustic_scene *scene)
 		scene->adjacency_clusters = clusters;
 		scene->adjacency_portals = scene->portal_count;
 	}
+	portal_wedges(scene);
 }
 
 void acoustic_scene_dispose(struct acoustic_scene *scene)
@@ -314,6 +317,7 @@ void acoustic_scene_dispose(struct acoustic_scene *scene)
 	free(scene->portals);
 	free(scene->cluster_first);
 	free(scene->cluster_portals);
+	free(scene->wedges);
 	memset(scene, 0, sizeof(*scene));
 }
 
@@ -492,15 +496,45 @@ static const float reflectance[ACOUSTIC_MATERIALS][ACOUSTIC_BANDS] = {
 	{ 0.95f, 0.96f, 0.97f }, /* wood */
 };
 
+/* (inhouse, round 7 step 6) Steam Audio's own absorption presets, the share
+of the energy a bounce takes, low, mid and high (concrete; metal for both
+metals; glass; wood), as Steam Audio ships them: the table above
+was taken from them as amplitudes and is more reflective than they are, the
+metals' lows most (3% taken, not 20%), which left the metal levels' rooms
+ringing nine seconds in the lows. Inhouse a reflection's amplitude is the
+square root of what is kept, a room's energy what is kept */
+static const float preset_absorption[ACOUSTIC_MATERIALS][ACOUSTIC_BANDS] = {
+	{ 0.05f, 0.07f, 0.08f },
+	{ 0.20f, 0.07f, 0.06f },
+	{ 0.20f, 0.07f, 0.06f },
+	{ 0.06f, 0.03f, 0.02f },
+	{ 0.11f, 0.07f, 0.06f },
+};
+
+/* the share of a material's amplitude, and of its energy, a bounce keeps
+(presets: Steam Audio's presets, whatever the mode) */
+static float material_amplitude(int material, int band)
+{
+	return acoustic_inhouse ? sqrtf(1.0f - preset_absorption[material][band]) : reflectance[material][band];
+}
+
+static float material_energy(int material, int band, int presets)
+{
+	return presets || acoustic_inhouse ? 1.0f - preset_absorption[material][band] : reflectance[material][band];
+}
+
 #define REFLECTION_PROBES ACOUSTIC_WALL_PROBES
 
 float acoustic_speed_of_sound = 343.0f;
 float acoustic_reflection_range = 30.0f;
+float acoustic_echo_range = 0.0f;
+int acoustic_up_axis = 2;
 
 /* the planes of the walls round the listener, from probes evenly over the
 sphere (a Fibonacci spiral) to acoustic_reflection_range, one per plane */
 static int reflection_planes(const struct acoustic_scene *scene, const float listener[3], struct acoustic_wall *planes)
 {
+	const float range = acoustic_reflection_range;
 	int count = 0, n, m;
 
 	for (n = 0; n < REFLECTION_PROBES; n++)
@@ -510,9 +544,9 @@ static int reflection_planes(const struct acoustic_scene *scene, const float lis
 		const struct acoustic_triangle *triangle;
 		int index, same = 0;
 
-		to[0] = listener[0] + acoustic_reflection_range * r * cosf(angle);
-		to[1] = listener[1] + acoustic_reflection_range * r * sinf(angle);
-		to[2] = listener[2] + acoustic_reflection_range * z;
+		to[0] = listener[0] + range * r * cosf(angle);
+		to[1] = listener[1] + range * r * sinf(angle);
+		to[2] = listener[2] + range * z;
 		index = acoustic_nearest(scene, listener, to, &fraction);
 		if (index < 0)
 			continue;
@@ -536,6 +570,43 @@ void acoustic_listener_walls(const struct acoustic_scene *scene, const float lis
 {
 	memcpy(walls->listener, listener, sizeof(walls->listener));
 	walls->count = reflection_planes(scene, listener, walls->walls);
+	walls->far_count = 0;
+	/* inhouse: the distant walls, from rings of probes at 0, 10 and 20
+	degrees up (each 10 degrees deep, the ground's own far hits below them
+	left out), each probe its ring's share of the band's solid angle */
+	if (acoustic_inhouse && acoustic_echo_range > acoustic_reflection_range)
+	{
+		int ring, k, axis;
+
+		for (ring = 0; ring < ACOUSTIC_FAR_RINGS; ring++)
+		{
+			float up = 0.17453293f * ring, low = up - 0.08726646f, high = up + 0.08726646f;
+			float solid = 6.28318531f * (sinf(high) - sinf(low)) / ACOUSTIC_FAR_AZIMUTHS;
+
+			for (k = 0; k < ACOUSTIC_FAR_AZIMUTHS; k++)
+			{
+				/* (each ring turned half a step from the last) */
+				float angle = 6.28318531f * (k + 0.5f * ring) / ACOUSTIC_FAR_AZIMUTHS, to[3], fraction;
+				struct acoustic_far_wall *wall;
+				int index;
+
+				int vertical = acoustic_up_axis == 1 ? 1 : 2, across = vertical == 1 ? 2 : 1;
+
+				to[0] = listener[0] + acoustic_echo_range * cosf(up) * cosf(angle);
+				to[across] = listener[across] + acoustic_echo_range * cosf(up) * sinf(angle);
+				to[vertical] = listener[vertical] + acoustic_echo_range * sinf(up);
+				index = acoustic_nearest(scene, listener, to, &fraction);
+				if (index < 0 || fraction * acoustic_echo_range <= acoustic_reflection_range)
+					continue;
+				wall = &walls->far[walls->far_count++];
+				for (axis = 0; axis < 3; axis++)
+					wall->point[axis] = listener[axis] + (to[axis] - listener[axis]) * fraction;
+				memcpy(wall->normal, scene->triangles[index].normal, sizeof(wall->normal));
+				wall->material = scene->triangles[index].material;
+				wall->solid_angle = solid;
+			}
+		}
+	}
 }
 
 int acoustic_early_reflections(const struct acoustic_scene *scene, const float source[3], const float listener[3],
@@ -589,7 +660,7 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 		normalize(found.arrival);
 		found.delay = (length - direct) / acoustic_speed_of_sound;
 		for (band = 0; band < ACOUSTIC_BANDS; band++)
-			found.gain[band] = direct / length * reflectance[scene->triangles[hit].material][band];
+			found.gain[band] = direct / length * material_amplitude(scene->triangles[hit].material, band);
 		/* (the strongest kept) */
 		if (count < maximum)
 			slot = count++;
@@ -605,6 +676,99 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 				continue;
 		}
 		reflections[slot] = found;
+	}
+	/* inhouse: distant walls' echoes (a cliff past the near range). Each
+	far probe's patch scatters as a Lambertian surface: its energy of the
+	direct sound's is R^2 solid angle cos(the source's slant) direct^2 /
+	(pi the source's distance^2), the listener's own slant cancelling the
+	patch's, and the
+	air's over the longer way. They are gathered round the two strongest by
+	delay (within 50 ms), each heard as one echo that takes a slot from the
+	weakest near reflection */
+	if (acoustic_inhouse && walls->far_count > 0 && maximum >= 3)
+	{
+		float energy[ACOUSTIC_FAR_PROBES][ACOUSTIC_BANDS], delay[ACOUSTIC_FAR_PROBES];
+		float air_direct[ACOUSTIC_BANDS], air_far[ACOUSTIC_BANDS];
+		int used[ACOUSTIC_FAR_PROBES], group, echo_slot = -1, axis;
+
+		acoustic_air(direct, air_direct);
+		for (n = 0; n < walls->far_count; n++)
+		{
+			const struct acoustic_far_wall *wall = &walls->far[n];
+			float toward[3], along[3], to_source, to_listener, facing;
+
+			used[n] = 1;
+			subtract(source, wall->point, toward);
+			to_source = sqrtf(dot(toward, toward));
+			to_listener = distance_between(wall->point, listener);
+			facing = to_source > 1e-4f ? dot(toward, wall->normal) / to_source : 0.0f;
+			delay[n] = (to_source + to_listener - direct) / acoustic_speed_of_sound;
+			if (facing <= 0.0f || delay[n] > ACOUSTIC_ECHO_SECONDS)
+				continue;
+			for (axis = 0; axis < 3; axis++)
+				along[axis] = wall->point[axis] + wall->normal[axis] * 0.01f;
+			if (acoustic_segment(scene, source, along, 1, NULL))
+				continue;
+			acoustic_air(to_source + to_listener, air_far);
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+			{
+				float r = material_amplitude(wall->material, band), a = air_far[band] / air_direct[band];
+
+				energy[n][band] = r * r * walls->far[n].solid_angle * facing * direct * direct /
+					(3.14159265f * to_source * to_source) * a * a;
+			}
+			used[n] = 0;
+		}
+		for (group = 0; group < 2; group++)
+		{
+			struct acoustic_reflection echo;
+			float total[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f }, when = 0.0f;
+			int strongest = -1, slot;
+
+			for (n = 0; n < walls->far_count; n++)
+			{
+				if (!used[n] && (strongest < 0 || energy[n][1] > energy[strongest][1]))
+					strongest = n;
+			}
+			if (strongest < 0)
+				break;
+			memset(&echo, 0, sizeof(echo));
+			for (n = 0; n < walls->far_count; n++)
+			{
+				float toward[3];
+
+				if (used[n] || fabsf(delay[n] - delay[strongest]) > 0.05f)
+					continue;
+				used[n] = 1;
+				for (band = 0; band < ACOUSTIC_BANDS; band++)
+					total[band] += energy[n][band];
+				when += energy[n][1] * delay[n];
+				subtract(walls->far[n].point, listener, toward);
+				normalize(toward);
+				for (axis = 0; axis < 3; axis++)
+					echo.arrival[axis] += energy[n][1] * toward[axis];
+			}
+			/* (quieter than -60 dB of the direct sound: none) */
+			if (total[1] < 1e-6f)
+				break;
+			echo.delay = when / total[1];
+			normalize(echo.arrival);
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+				echo.gain[band] = sqrtf(total[band]);
+			if (count < maximum)
+				slot = count++;
+			else
+			{
+				slot = -1;
+				for (n = 0; n < count; n++)
+				{
+					if (n != echo_slot && (slot < 0 || reflections[n].gain[1] < reflections[slot].gain[1]))
+						slot = n;
+				}
+			}
+			reflections[slot] = echo;
+			echo_slot = slot;
+		}
 	}
 	return count;
 }
@@ -625,7 +789,7 @@ static float room_random(unsigned long *state)
 void acoustic_room_estimate(const struct acoustic_scene *scene, const float point[3], int rays, int bounces,
 	struct acoustic_room *room)
 {
-	double travelled = 0.0, absorbed[ACOUSTIC_BANDS] = { 0.0, 0.0, 0.0 };
+	double travelled = 0.0, absorbed[ACOUSTIC_BANDS] = { 0.0, 0.0, 0.0 }, volume = 0.0;
 	long hits = 0, escapes = 0;
 	unsigned long state = 12345;
 	float far = acoustic_reflection_range * 4.0f, metres = 343.0f / acoustic_speed_of_sound;
@@ -653,6 +817,12 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 			for (k = 0; k < 3; k++)
 				to[k] = from[k] + direction[k] * far;
 			hit = acoustic_nearest(scene, from, to, &fraction);
+			if (bounce == 0)
+			{
+				double leg = (hit < 0 ? 1.0 : fraction) * far * metres;
+
+				volume += 4.18879020 * leg * leg * leg;
+			}
 			if (hit < 0)
 			{
 				escapes++;
@@ -662,7 +832,7 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 			hits++;
 			travelled += fraction * far;
 			for (band = 0; band < ACOUSTIC_BANDS; band++)
-				absorbed[band] += 1.0f - reflectance[wall->material][band];
+				absorbed[band] += 1.0f - material_energy(wall->material, band, 0);
 			for (k = 0; k < 3; k++)
 				from[k] = from[k] + direction[k] * far * fraction + wall->normal[k] * far * 2.0f * SEGMENT_EPSILON;
 			/* (a Lambertian bounce off the wall's front) */
@@ -701,7 +871,256 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 
 		room->absorption[band] = (float)alpha;
 		room->decay[band] = hits ? (float)(0.161 * room->mean_free_path / 4.0 / loss) : 0.0f;
+		if (band == 1)
+		{
+			room->volume = rays ? (float)(volume / rays) : 0.0f;
+			room->absorption_area = hits && room->mean_free_path > 0.0f ?
+				(float)(4.0 * room->volume * loss / room->mean_free_path) : 0.0f;
+		}
 	}
+}
+
+/* (inhouse) the listener's room traced: rays from the point bounce
+diffusely, each bounce's energy rained back on the point (a sphere of
+ACOUSTIC_TRACE_RECEIVER metres: a Lambertian patch sends cos r^2 / d^2 of
+it there, if it sees the point), into a histogram by band and time; past
+the time most rays have run out of bounces it goes on at the rays' own rate
+of loss (their walls' and the air's, an escape taking it all). Schroeder's
+backward integral of that gives the early decay (0 to -10 dB), the late
+(T30: -5 to -35 dB) and the clarity (C50) */
+#define ACOUSTIC_TRACE_BIN 0.005f
+#define ACOUSTIC_TRACE_BINS 400
+#define ACOUSTIC_TRACE_RECEIVER 1.0f
+
+static float trace_decay_fit(const double *level, int bins, double top, double bottom)
+{
+	double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, slope;
+	int k, n = 0;
+
+	for (k = 0; k < bins; k++)
+	{
+		if (level[k] > top)
+			continue;
+		if (level[k] < bottom)
+			break;
+		sx += k * ACOUSTIC_TRACE_BIN;
+		sy += level[k];
+		sxx += (double)k * k * ACOUSTIC_TRACE_BIN * ACOUSTIC_TRACE_BIN;
+		sxy += k * ACOUSTIC_TRACE_BIN * level[k];
+		n++;
+	}
+	if (n < 2)
+		return 0.0f;
+	slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+	return slope < -1e-3 ? (float)(-60.0 / slope) : 0.0f;
+}
+
+void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3], int rays, int bounces,
+	unsigned long seed, struct acoustic_room *room)
+{
+	static const double low = 1e-6;
+	double histogram[ACOUSTIC_BANDS][ACOUSTIC_TRACE_BINS], loss[ACOUSTIC_BANDS] = { 0.0, 0.0, 0.0 };
+	double absorbed[ACOUSTIC_BANDS] = { 0.0, 0.0, 0.0 };
+	long chords = 0, escapes_first = 0;
+	double travelled = 0.0, time_total = 0.0, volume = 0.0, ends[1024];
+	float far = acoustic_reflection_range * 4.0f, metres = 343.0f / acoustic_speed_of_sound;
+	float receiver = ACOUSTIC_TRACE_RECEIVER / metres, turn = 6.28318531f * (float)(seed % 997) / 997.0f;
+	long hits = 0, escapes = 0;
+	unsigned long state = 12345 + seed * 7919;
+	int ray, bounce, band, ended = 0;
+
+	memset(room, 0, sizeof(*room));
+	memset(histogram, 0, sizeof(histogram));
+	if (rays > 1024)
+		rays = 1024;
+	for (ray = 0; ray < rays; ray++)
+	{
+		float z = 1.0f - 2.0f * (ray + 0.5f) / rays, r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
+		float angle = 2.39996323f * ray + turn, from[3], direction[3], energy[ACOUSTIC_BANDS];
+		double length = 0.0, last = 0.0;
+
+		memcpy(from, point, sizeof(from));
+		direction[0] = r * cosf(angle);
+		direction[1] = r * sinf(angle);
+		direction[2] = z;
+		for (band = 0; band < ACOUSTIC_BANDS; band++)
+			energy[band] = 1.0f / rays;
+		for (bounce = 0; bounce < bounces; bounce++)
+		{
+			const struct acoustic_triangle *wall;
+			float to[3], fraction, tangent[3], other[3], back[3], u, phi, s, h, leg, air[ACOUSTIC_BANDS], d, cosine;
+			int hit, k;
+
+			for (k = 0; k < 3; k++)
+				to[k] = from[k] + direction[k] * far;
+			hit = acoustic_nearest(scene, from, to, &fraction);
+			if (bounce == 0)
+			{
+				double first = (hit < 0 ? 1.0 : fraction) * far * metres;
+
+				volume += 4.18879020 * first * first * first;
+			}
+			if (hit < 0)
+			{
+				escapes++;
+				escapes_first += bounce == 0;
+				for (band = 0; band < ACOUSTIC_BANDS; band++)
+					absorbed[band] += bounce > 0 ? 1.0 : 0.0;
+				chords += bounce > 0;
+				break;
+			}
+			wall = &scene->triangles[hit];
+			hits++;
+			leg = fraction * far;
+			length += leg;
+			travelled += leg;
+			acoustic_air(leg, air);
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+			{
+				double kept = (double)material_energy(wall->material, band, 1) * air[band] * air[band];
+
+				energy[band] *= (float)kept;
+				/* (the rate from the chords between walls, as Eyring's: the
+				first leg, from inside the room, is shorter than they are; an
+				escape a bounce that takes it all) */
+				if (bounce > 0)
+				{
+					absorbed[band] += 1.0 - material_energy(wall->material, band, 1);
+					loss[band] -= 2.0 * log(fmax((double)air[band], low));
+				}
+			}
+			if (bounce > 0)
+			{
+				time_total += leg / acoustic_speed_of_sound;
+				chords++;
+			}
+			for (k = 0; k < 3; k++)
+				from[k] = from[k] + direction[k] * leg + wall->normal[k] * far * 2.0f * SEGMENT_EPSILON;
+			/* (rained back on the point, if it sees it) */
+			subtract(point, from, back);
+			d = normalize(back);
+			cosine = dot(back, wall->normal);
+			if (cosine > 0.0f && !acoustic_segment(scene, from, point, 1, NULL))
+			{
+				float share, when;
+				int bin;
+
+				d = fmaxf(d, 2.0f * receiver);
+				share = cosine * receiver * receiver / (d * d);
+				acoustic_air(d, air);
+				when = (float)(length + d) / acoustic_speed_of_sound;
+				last = when;
+				bin = (int)(when / ACOUSTIC_TRACE_BIN);
+				if (bin < ACOUSTIC_TRACE_BINS)
+				{
+					for (band = 0; band < ACOUSTIC_BANDS; band++)
+						histogram[band][bin] += energy[band] * share * air[band] * air[band];
+				}
+			}
+			/* (a Lambertian bounce off the wall's front) */
+			if (fabsf(wall->normal[0]) < 0.9f)
+			{
+				float x[3] = { 1.0f, 0.0f, 0.0f };
+
+				cross(wall->normal, x, tangent);
+			}
+			else
+			{
+				float y[3] = { 0.0f, 1.0f, 0.0f };
+
+				cross(wall->normal, y, tangent);
+			}
+			normalize(tangent);
+			cross(wall->normal, tangent, other);
+			u = room_random(&state);
+			phi = 6.28318531f * room_random(&state);
+			s = sqrtf(u);
+			h = sqrtf(1.0f - u);
+			for (k = 0; k < 3; k++)
+				direction[k] = tangent[k] * s * cosf(phi) + other[k] * s * sinf(phi) + wall->normal[k] * h;
+		}
+		if (bounce == bounces)
+			ends[ended++] = last > 0.0 ? last : length / acoustic_speed_of_sound;
+	}
+	room->rays = rays;
+	room->open = hits + escapes ? (float)escapes / (hits + escapes) : 1.0f;
+	room->mean_free_path = hits ? (float)(travelled / hits) * metres : 0.0f;
+	room->volume = rays ? (float)(volume / rays) : 0.0f;
+	if (!hits || time_total <= 0.0)
+		return;
+	{
+		/* (the rays that ran out of bounces by each bin: the histogram
+		after it is short of them, so made up for; past the time half of
+		them have, it goes on at the rays' rate) */
+		double out[ACOUSTIC_TRACE_BINS], gone = 0.0;
+		int i, cover_bin = ACOUSTIC_TRACE_BINS;
+
+		memset(out, 0, sizeof(out));
+		for (i = 0; i < ended; i++)
+		{
+			int bin = (int)(ends[i] / ACOUSTIC_TRACE_BIN);
+
+			if (bin < ACOUSTIC_TRACE_BINS)
+				out[bin] += 1.0;
+		}
+		for (i = 0; i < ACOUSTIC_TRACE_BINS; i++)
+		{
+			double alive = 1.0 - gone / rays;
+
+			if (alive < 0.5)
+			{
+				cover_bin = i;
+				break;
+			}
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+				histogram[band][i] /= alive;
+			gone += out[i];
+		}
+		if (cover_bin < 8)
+			cover_bin = 8;
+		for (band = 0; band < ACOUSTIC_BANDS; band++)
+		{
+			/* (the rays' rate of loss, energy a second: the late decay) */
+			double alpha = chords ? absorbed[band] / chords : 1.0;
+			double walls = (double)(hits - (rays - escapes_first));
+			double rate = walls > 0.0 ? (-log(fmax(1.0 - alpha, low)) * walls + loss[band]) / time_total : 0.0;
+			double level = 0.0, step = exp(-rate * ACOUSTIC_TRACE_BIN);
+			double schroeder[ACOUSTIC_TRACE_BINS], decibels[ACOUSTIC_TRACE_BINS], sum, early = 0.0;
+			int k;
+
+			room->decay[band] = rate > 0.0 ? (float)(13.8155106 / rate) : 0.0f;
+			room->absorption[band] = (float)alpha;
+			for (k = cover_bin - 4; k < cover_bin; k++)
+				level += histogram[band][k] / 4.0;
+			/* (on from the cover at that rate: the tail's sum, a geometric series) */
+			sum = step < 1.0 ? level * step / (1.0 - step) : 0.0;
+			for (k = cover_bin - 1; k >= 0; k--)
+			{
+				sum += histogram[band][k];
+				schroeder[k] = sum;
+			}
+			for (k = 0; k < (int)(0.05f / ACOUSTIC_TRACE_BIN + 0.5f) && k < cover_bin; k++)
+				early += histogram[band][k];
+			if (schroeder[0] <= 0.0)
+				continue;
+			for (k = 0; k < cover_bin; k++)
+				decibels[k] = 10.0 * log10(fmax(schroeder[k] / schroeder[0], 1e-12));
+			room->edt[band] = trace_decay_fit(decibels, cover_bin, 0.0, -10.0);
+			if (room->edt[band] <= 0.0f)
+				room->edt[band] = room->decay[band];
+			room->c50[band] = schroeder[0] - early > 0.0 ?
+				(float)(10.0 * log10(fmax(early, 1e-30) / (schroeder[0] - early))) : 30.0f;
+		}
+		if (room->decay[1] > 0.0f)
+			room->absorption_area = (float)(0.161 * room->volume / room->decay[1]);
+	}
+}
+
+float acoustic_room_diffuse_ratio(const struct acoustic_room *room, float distance)
+{
+	if (!room || room->absorption_area <= 0.0f)
+		return 0.0f;
+	return 50.2654825f * distance * distance / room->absorption_area;
 }
 
 int acoustic_segment_brute(const struct acoustic_scene *scene, const float from[3], const float to[3])
@@ -911,10 +1330,411 @@ static void portal_point(const struct acoustic_portal *portal, const float *befo
 		point[axis] = portal->centre[axis] + portal->u[axis] * s + portal->v[axis] * t;
 }
 
+/* ("inhouse") the loss at the edge a doorway pulls the way round taut
+against, by band, as the uniform theory of diffraction has it
+(Kouyoumjian and Pathak 1974): a rigid wedge, its diffracted wave against
+the free field over the same unfolded length, |D| / sqrt(L), L = rho r /
+(rho + r). Only the turn is known, not the wedge's faces: a corner's 90
+degrees (exterior angle n pi, n = 1.5; wider when the turn needs it), the
+source and the listener as far from their faces as each other. Against an
+exact wedge (Biot-Tolstoy-Medwin) that is within 0.3 dB on average at a
+corridor's corner, and 3 dB louder at a thin wall's edge. The bands as the
+mixer uses them: the voice's level (the 125, 250 and 500 Hz octaves, by
+energy), the room send (1, 2 and 4 kHz) and the HF level at its 5 kHz
+reference */
+#define EDGE_FREQUENCIES 3
+static const float edge_frequency[ACOUSTIC_BANDS][EDGE_FREQUENCIES] = {
+	{ 125.0f, 250.0f, 500.0f }, { 1000.0f, 2000.0f, 4000.0f }, { 5000.0f, 0.0f, 0.0f } };
+
+/* the same for a wedge whose faces are known: exterior angle n pi, the
+source and the listener at incident and diffracted from its face 0, and
+the way skewed to the edge (sine squared of the angle between them, 1
+square): Keller's cone, D over sin, L by sin squared */
+static void wedge_gain(float n, float incident, float diffracted, float skew, float before, float after,
+	float gain[ACOUSTIC_BANDS])
+{
+	const float pi = 3.14159265f;
+	float length, weight[4], spread[4];
+	int term, band, k;
+
+	length = before * after / (before + after);
+	/* each term's cot((pi -+ beta) / 2n) and a(beta) = 2 cos^2((2 n pi N - beta) / 2),
+	N the nearest integer to (beta +- pi) / (2 n pi) */
+	for (term = 0; term < 4; term++)
+	{
+		float beta = term < 2 ? diffracted - incident : diffracted + incident, sign = term & 1 ? -1.0f : 1.0f;
+		float tangent = tanf((pi + sign * beta) / (2.0f * n)), c;
+		int nearest = (int)floorf((beta + sign * pi) / (2.0f * n * pi) + 0.5f);
+
+		weight[term] = fabsf(tangent) > 1e-6f ? 1.0f / tangent : 0.0f;
+		c = cosf((2.0f * n * pi * nearest - beta) * 0.5f);
+		spread[term] = 2.0f * c * c;
+	}
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		float energy = 0.0f;
+		int used = 0;
+
+		for (k = 0; k < EDGE_FREQUENCIES && edge_frequency[band][k] > 0.0f; k++, used++)
+		{
+			float wave = 2.0f * pi * edge_frequency[band][k] / acoustic_speed_of_sound, re = 0.0f, im = 0.0f;
+
+			for (term = 0; term < 4; term++)
+			{
+				/* the transition function F(X) = sqrt(2 pi X) (f + i g), f and g
+				Abramowitz and Stegun's 7.3.32-33 at z = sqrt(2 X / pi) */
+				float x = wave * length * skew * spread[term], z = sqrtf(x * 0.63661977f);
+				float root = sqrtf(6.28318531f * x);
+				float f = (1.0f + 0.926f * z) / (2.0f + 1.792f * z + 3.104f * z * z);
+				float g = 1.0f / (2.0f + 4.142f * z + 3.492f * z * z + 6.670f * z * z * z);
+
+				re += weight[term] * root * f;
+				im += weight[term] * root * g;
+			}
+			/* |D|^2 / L, |D| = |sum| / (2 n sqrt(2 pi k) sin) */
+			energy += (re * re + im * im) / (4.0f * n * n * 6.28318531f * wave * skew * length);
+		}
+		gain[band] = sqrtf(energy / used);
+		gain[band] = gain[band] < 1.0f ? gain[band] : 1.0f;
+	}
+}
+
+static void edge_gain(float turn, float before, float after, float gain[ACOUSTIC_BANDS])
+{
+	const float pi = 3.14159265f;
+	float n = turn / pi + 1.02f, incident;
+
+	n = n > 1.5f ? n : 1.5f;
+	incident = 0.5f * (n * pi - pi - turn);
+	wedge_gain(n, incident, incident + pi + turn, 1.0f, before, after, gain);
+}
+
+/* ("inhouse") a portal's edge (0 to 3: s = -1, +1, t = -1, +1), its
+middle, its direction and the way into the doorway from it */
+static void portal_edge(const struct acoustic_portal *portal, int side, float *middle, float *edge, float *inward)
+{
+	const float *along = side < 2 ? portal->v : portal->u, *across = side < 2 ? portal->u : portal->v;
+	float sign = side & 1 ? 1.0f : -1.0f;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		middle[axis] = portal->centre[axis] + sign * across[axis];
+		edge[axis] = along[axis];
+		inward[axis] = -sign * across[axis];
+	}
+	normalize(edge);
+	/* (square to the edge) */
+	{
+		float lean = dot(inward, edge);
+
+		for (axis = 0; axis < 3; axis++)
+			inward[axis] -= lean * edge[axis];
+		normalize(inward);
+	}
+}
+
+/* the solid about a point on an edge: a circle of points round it, square
+to the edge, walked from the doorway's side (open), each step's surfaces
+entered and left counted (front faces both ways); one solid stretch
+between two crossings is the wedge (its angles where the steps cross, by
+the nearest face) */
+#define WEDGE_STEPS 24
+static int find_wedge(const struct acoustic_scene *scene, const float *middle, const float *edge, const float *inward,
+	float radius, struct acoustic_wedge *wedge)
+{
+	const float step = 6.28318531f / WEDGE_STEPS;
+	float side[3], previous[3], start = 0.0f, end = 0.0f;
+	int k, depth = 0, stretches = 0, axis;
+
+	cross(edge, inward, side);
+	memset(wedge, 0, sizeof(*wedge));
+	/* (half a step off the square: faces along the doorway's own axes
+	never pass through a step's point) */
+	for (axis = 0; axis < 3; axis++)
+		previous[axis] = middle[axis] + radius * (cosf(0.5f * step) * inward[axis] + sinf(0.5f * step) * side[axis]);
+	for (k = 1; k <= WEDGE_STEPS; k++)
+	{
+		float angle = (k + 0.5f) * step, point[3], fraction;
+		int entered, left;
+
+		for (axis = 0; axis < 3; axis++)
+			point[axis] = middle[axis] + radius * (cosf(angle) * inward[axis] + sinf(angle) * side[axis]);
+		entered = acoustic_segment(scene, previous, point, 0, NULL);
+		left = acoustic_segment(scene, point, previous, 0, NULL);
+		if (entered && !depth)
+		{
+			acoustic_nearest(scene, previous, point, &fraction);
+			start = angle - step + fraction * step;
+			stretches++;
+		}
+		depth += entered - left;
+		if (depth < 0)
+			return 0;
+		if (left && !depth)
+		{
+			acoustic_nearest(scene, point, previous, &fraction);
+			end = angle - fraction * step;
+		}
+		memcpy(previous, point, sizeof(previous));
+	}
+	if (depth || stretches != 1 || end <= start)
+		return 0;
+	wedge->n = (6.28318531f - (end - start)) / 3.14159265f;
+	if (wedge->n < 1.05f || wedge->n > 2.0f)
+		return 0;
+	for (axis = 0; axis < 3; axis++)
+	{
+		wedge->face[axis] = cosf(end) * inward[axis] + sinf(end) * side[axis];
+		wedge->toward[axis] = -sinf(end) * inward[axis] + cosf(end) * side[axis];
+	}
+	wedge->found = 1;
+	return 1;
+}
+
+static void portal_wedges(struct acoustic_scene *scene)
+{
+	/* (about a wavelength at 1 kHz first, where a thin wall's thickness
+	hardly shows, as the sound hardly sees it; then nearer) */
+	static const float radii[] = { 0.15f, 0.05f };
+	int n, side, r;
+
+	free(scene->wedges);
+	scene->wedges = calloc(scene->portal_count * 4 + 1, sizeof(*scene->wedges));
+	if (!scene->wedges || !scene->node_count)
+		return;
+	for (n = 0; n < scene->portal_count; n++)
+	{
+		for (side = 0; side < 4; side++)
+		{
+			float middle[3], edge[3], inward[3];
+
+			portal_edge(&scene->portals[n], side, middle, edge, inward);
+			for (r = 0; r < (int)(sizeof(radii) / sizeof(radii[0])); r++)
+			{
+				if (find_wedge(scene, middle, edge, inward, radii[r], &scene->wedges[n * 4 + side]))
+					break;
+			}
+		}
+	}
+}
+
+/* ("inhouse") the loss at a portal's edge the way turns round, with the
+wedge's own faces where the scene has them: the true angles of the source
+and the listener from its face, its exterior angle, and the way's skew to
+the edge (the thin wall's edge, n = 2, and a corridor's corner, 1.5, each
+as it is); none found, edge_gain's corner. The listener on the lit side
+of the wedge (the way straight past it): no loss */
+#define WEDGE_INSIDE 0.2f
+#define WEDGE_LIT_TURN 0.35f
+#define WEDGE_FLATTEST 1.05f
+static void portal_edge_gain(const struct acoustic_scene *scene, int portal_index, const float *point,
+	const float *before, const float *after, float turn, float before_length, float after_length,
+	float gain[ACOUSTIC_BANDS])
+{
+	const struct acoustic_portal *portal = &scene->portals[portal_index];
+	const struct acoustic_wedge *wedge = NULL;
+	float offset[3], s, t;
+	int band;
+
+	if (scene->wedges)
+	{
+		subtract(point, portal->centre, offset);
+		s = dot(offset, portal->u) / fmaxf(dot(portal->u, portal->u), 1e-12f);
+		t = dot(offset, portal->v) / fmaxf(dot(portal->v, portal->v), 1e-12f);
+		if (fabsf(s) > 0.999f && scene->wedges[portal_index * 4 + (s > 0.0f)].found)
+			wedge = &scene->wedges[portal_index * 4 + (s > 0.0f)];
+		if (fabsf(t) > 0.999f && scene->wedges[portal_index * 4 + 2 + (t > 0.0f)].found &&
+			(!wedge || scene->wedges[portal_index * 4 + 2 + (t > 0.0f)].n > wedge->n))
+			wedge = &scene->wedges[portal_index * 4 + 2 + (t > 0.0f)];
+	}
+	/* (a wedge under a half-plane's exterior angle is a hollow, which
+	diffracts nothing: as none found) */
+	if (wedge && wedge->n < WEDGE_FLATTEST)
+		wedge = NULL;
+	if (wedge)
+	{
+		const float pi = 3.14159265f;
+		float edge[3], in[3], out[3], incident, diffracted, cosine, skew;
+
+		cross(wedge->face, wedge->toward, edge);
+		subtract(before, point, in);
+		subtract(after, point, out);
+		normalize(in);
+		normalize(out);
+		incident = atan2f(dot(in, wedge->toward), dot(in, wedge->face));
+		diffracted = atan2f(dot(out, wedge->toward), dot(out, wedge->face));
+		incident = incident < 0.0f ? incident + 2.0f * pi : incident;
+		diffracted = diffracted < 0.0f ? diffracted + 2.0f * pi : diffracted;
+		/* (a point in the solid, a little off: on its nearer face; well
+		inside it, the wedge found is not what the way turns round (a
+		cluster's doorway in open space, or a bevelled frame with the wall
+		beyond it): the turn's corner, as with no wedge) */
+		if (fminf(incident - wedge->n * pi, 2.0f * pi - incident) > WEDGE_INSIDE ||
+			fminf(diffracted - wedge->n * pi, 2.0f * pi - diffracted) > WEDGE_INSIDE)
+		{
+			edge_gain(turn, before_length, after_length, gain);
+			return;
+		}
+		incident = incident > wedge->n * pi ? (incident - wedge->n * pi < 2.0f * pi - incident ? wedge->n * pi : 0.0f)
+			: incident;
+		diffracted = diffracted > wedge->n * pi ?
+			(diffracted - wedge->n * pi < 2.0f * pi - diffracted ? wedge->n * pi : 0.0f) : diffracted;
+		cosine = dot(in, edge);
+		skew = fmaxf(1.0f - cosine * cosine, 0.05f);
+		wedge_gain(wedge->n, fminf(incident, diffracted), fmaxf(incident, diffracted), skew, before_length,
+			after_length, gain);
+		/* (lit: the sound straight past the edge with the diffracted wave
+		against it, 1 - |D| / sqrt(L) near the boundary, as the shadow's
+		side half the sound at it) */
+		if (fabsf(diffracted - incident) <= pi)
+		{
+			/* (but a way that turns well round at the doorway's edge is not
+			lit: the edge it turns at stands in the way, not this wedge) */
+			if (turn > WEDGE_LIT_TURN)
+			{
+				edge_gain(turn, before_length, after_length, gain);
+				return;
+			}
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+				gain[band] = fmaxf(1.0f - gain[band], 0.5f);
+		}
+		return;
+	}
+	edge_gain(turn, before_length, after_length, gain);
+}
+
 /* ---------- a sound's path */
 
 int acoustic_adaptive_rays = 0;
 long acoustic_rays_traced = 0;
+int acoustic_inhouse = 0;
+
+/* the air's absorption, dB a metre, by band: ISO 9613-1 at 20 C, 50%
+humidity, standard pressure, at 500 Hz, 2 kHz and 5 kHz (the mixer's high
+frequency reference) */
+static const float air_decibels[ACOUSTIC_BANDS] = { 0.00273f, 0.00989f, 0.04424f };
+
+/* inhouse: the air of the map being played (acoustic_set_air), in place of
+air_decibels while it is set */
+static float air_map[ACOUSTIC_BANDS];
+static int air_map_set = 0;
+
+/* the air's absorption, dB a metre, at frequency (Hz), temperature
+(Celsius) and relative humidity (percent), standard pressure: ISO 9613-1 */
+float acoustic_air_decibels(float frequency, float celsius, float humidity)
+{
+	double t = 273.15 + celsius, t0 = 293.15, t01 = 273.16, f2 = (double)frequency * frequency;
+	double saturation = pow(10.0, -6.8346 * pow(t01 / t, 1.261) + 4.6151);
+	double h = humidity * saturation;
+	double oxygen = 24.0 + 4.04e4 * h * (0.02 + h) / (0.391 + h);
+	double nitrogen = pow(t / t0, -0.5) * (9.0 + 280.0 * h * exp(-4.170 * (pow(t / t0, -1.0 / 3.0) - 1.0)));
+
+	return (float)(8.686 * f2 * (1.84e-11 * pow(t / t0, 0.5) + pow(t / t0, -2.5) *
+		(0.01275 * exp(-2239.1 / t) / (oxygen + f2 / oxygen) + 0.1068 * exp(-3352.0 / t) / (nitrogen + f2 / nitrogen))));
+}
+
+/* inhouse: the map's air, Celsius and percent humidity (a humidity of 0 or
+less: back to air_decibels); xbox and enhanced keep air_decibels */
+void acoustic_set_air(float celsius, float humidity)
+{
+	static const float frequencies[ACOUSTIC_BANDS] = { 500.0f, 2000.0f, 5000.0f };
+	int band;
+
+	air_map_set = humidity > 0.0f;
+	for (band = 0; band < ACOUSTIC_BANDS && air_map_set; band++)
+		air_map[band] = acoustic_air_decibels(frequencies[band], celsius, humidity);
+}
+
+void acoustic_air(float distance, float air[ACOUSTIC_BANDS])
+{
+	float metres = distance * (343.0f / acoustic_speed_of_sound);
+	float const *decibels = acoustic_inhouse && air_map_set ? air_map : air_decibels;
+	int band;
+
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+		air[band] = powf(10.0f, -decibels[band] * fmaxf(metres, 0.0f) / 20.0f);
+}
+
+/* a point of the source for ray of ACOUSTIC_RAYS: "enhanced", on a sphere
+of radius about it (a Fibonacci spiral); "inhouse", on the disc of radius
+it shows the listener, square to the line between them (Vogel's
+sunflower, each ray the same share of the disc's area) */
+static void source_point(const float *source, float radius, const float *toward_source, int ray, float *point)
+{
+	/* (inhouse: a ray past ACOUSTIC_RAYS, the second sixteen of a graded
+	path's thirty-two: the first's radii, turned half a circle) */
+	float angle = 2.39996323f * (ray % ACOUSTIC_RAYS) + (ray >= ACOUSTIC_RAYS ? 3.14159265f : 0.0f);
+
+	ray %= ACOUSTIC_RAYS;
+
+	if (acoustic_inhouse)
+	{
+		float u[3], v[3], r = radius * sqrtf((ray + 0.5f) / ACOUSTIC_RAYS);
+		float axis[3] = { 0.0f, 1.0f, 0.0f };
+		int k;
+
+		if (fabsf(toward_source[1]) > 0.9f)
+		{
+			axis[0] = 1.0f;
+			axis[1] = 0.0f;
+		}
+		cross(toward_source, axis, u);
+		normalize(u);
+		cross(toward_source, u, v);
+		for (k = 0; k < 3; k++)
+			point[k] = source[k] + r * (cosf(angle) * u[k] + sinf(angle) * v[k]);
+	}
+	else
+	{
+		float z = 1.0f - 2.0f * (ray + 0.5f) / ACOUSTIC_RAYS, ring = sqrtf(1.0f - z * z);
+
+		point[0] = source[0] + radius * ring * cosf(angle);
+		point[1] = source[1] + radius * z;
+		point[2] = source[2] + radius * ring * sinf(angle);
+	}
+}
+
+/* ("inhouse") the shut doors a straight way crosses, each a quad across its
+portal that the sound goes through as through thick metal (as Steam
+Audio's door quads); the count. The cluster portals know a door is shut
+(the way round avoids it), but the level's own triangles have no door in
+them, so without this a sound behind a shut door was heard through the
+doorway as if it were open */
+static int shut_doors_crossed(const struct acoustic_scene *scene, const float from[3], const float to[3],
+	float through[ACOUSTIC_BANDS])
+{
+	int n, band, crossed = 0;
+
+	for (n = 0; n < scene->portal_count; n++)
+	{
+		const struct acoustic_portal *portal = &scene->portals[n];
+		float normal[3], offset[3], line[3], near_side, far_side, along, s, t;
+		int axis;
+
+		if (portal->open)
+			continue;
+		cross(portal->u, portal->v, normal);
+		subtract(from, portal->centre, offset);
+		near_side = dot(offset, normal);
+		subtract(to, portal->centre, offset);
+		far_side = dot(offset, normal);
+		if ((near_side > 0.0f) == (far_side > 0.0f) || near_side == far_side)
+			continue;
+		along = near_side / (near_side - far_side);
+		subtract(to, from, line);
+		for (axis = 0; axis < 3; axis++)
+			offset[axis] = from[axis] + line[axis] * along - portal->centre[axis];
+		s = dot(offset, portal->u) / dot(portal->u, portal->u);
+		t = dot(offset, portal->v) / dot(portal->v, portal->v);
+		if (fabsf(s) > 1.0f || fabsf(t) > 1.0f)
+			continue;
+		crossed++;
+		for (band = 0; band < ACOUSTIC_BANDS; band++)
+			through[band] *= acoustic_materials[ACOUSTIC_METAL_THICK].transmission[band];
+	}
+	return crossed;
+}
 
 void acoustic_propagate(const struct acoustic_scene *scene, const float source[3], float radius,
 	const float listener[3], struct acoustic_path *path)
@@ -932,6 +1752,7 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 	int ray, band, open = 0;
 
 	memset(path, 0, sizeof(*path));
+	path->first_portal = -1;
 	subtract(source, listener, straight);
 	distance = normalize(straight);
 	memcpy(via, straight, sizeof(via));
@@ -946,14 +1767,20 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 		{
 			for (ray = start; ray < ACOUSTIC_RAYS; ray += step)
 			{
-				float z = 1.0f - 2.0f * (ray + 0.5f) / ACOUSTIC_RAYS, ring = sqrtf(1.0f - z * z);
-				float angle = 2.39996323f * ray, point[3], through[ACOUSTIC_BANDS], heard[ACOUSTIC_BANDS];
+				float point[3], through[ACOUSTIC_BANDS], heard[ACOUSTIC_BANDS];
 				int blocked;
 
-				point[0] = source[0] + radius * ring * cosf(angle);
-				point[1] = source[1] + radius * z;
-				point[2] = source[2] + radius * ring * sinf(angle);
+				source_point(source, radius, straight, ray, point);
+				/* ("inhouse") a sound's size does not reach through a wall:
+				a point of it the sound itself cannot reach is heard from
+				the sound's centre (Steam's volumetric samples are kept to
+				the ones its source sees). And a shut door stands between
+				two clusters only: in one, nothing does */
+				if (acoustic_inhouse && acoustic_segment(scene, source, point, 1, NULL))
+					memcpy(point, source, sizeof(point));
 				blocked = acoustic_segment(scene, point, listener, 0, through);
+				if (acoustic_inhouse && !same && source_cluster >= 0 && listener_cluster >= 0)
+					blocked += shut_doors_crossed(scene, point, listener, through);
 				traced++;
 				if (!blocked)
 					open++;
@@ -977,9 +1804,42 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 				break;
 			}
 		}
+		/* (inhouse, round 7 step 5) a graded path (open a tenth to nine
+		tenths: at an edge) traced again with as many rays more, the
+		first's radii turned half a circle, so an edge's grading steps by
+		a thirty-second, not a sixteenth; the share stays the rays' mean */
+		path->open = (float)open / ACOUSTIC_RAYS;
+		if (acoustic_inhouse && path->open >= 0.1f && path->open <= 0.9f)
+		{
+			float more[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f };
+			int more_open = 0;
+
+			for (ray = ACOUSTIC_RAYS; ray < 2 * ACOUSTIC_RAYS; ray++)
+			{
+				float point[3], through[ACOUSTIC_BANDS];
+				int blocked;
+
+				source_point(source, radius, straight, ray, point);
+				if (acoustic_segment(scene, source, point, 1, NULL))
+					memcpy(point, source, sizeof(point));
+				blocked = acoustic_segment(scene, point, listener, 0, through);
+				if (!same && source_cluster >= 0 && listener_cluster >= 0)
+					blocked += shut_doors_crossed(scene, point, listener, through);
+				traced++;
+				if (!blocked)
+					more_open++;
+				for (band = 0; band < ACOUSTIC_BANDS; band++)
+				{
+					more[band] += !blocked ? 1.0f
+						: same && through[band] < cluster_floor[band] ? cluster_floor[band] : through[band];
+				}
+			}
+			path->open = (float)(open + more_open) / (2 * ACOUSTIC_RAYS);
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+				path->direct[band] = 0.5f * (path->direct[band] + more[band]);
+		}
 		acoustic_rays_traced += traced;
 	}
-	path->open = (float)open / ACOUSTIC_RAYS;
 	for (band = 0; band < ACOUSTIC_BANDS; band++)
 		path->direct[band] /= ACOUSTIC_RAYS;
 	/* around it through the portals: the shortest way, pulled taut through
@@ -988,7 +1848,7 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 	if (!same && source_cluster >= 0 && listener_cluster >= 0 && open < ACOUSTIC_RAYS)
 	{
 		int route[ACOUSTIC_ROUTE_MAXIMUM], count, n, pass;
-		float points[ACOUSTIC_ROUTE_MAXIMUM][3], route_length, loss[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f };
+		float points[ACOUSTIC_ROUTE_MAXIMUM][3], route_length, travelled, loss[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f };
 
 		count = portal_route(scene, source, source_cluster, listener, listener_cluster, 1, route, &route_length);
 		if (count > 0)
@@ -1005,26 +1865,40 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 			}
 			path->path_length = 0.0f;
 			for (n = 0; n <= count; n++)
+				path->path_length += distance_between(n ? points[n - 1] : source, n < count ? points[n] : listener);
+			for (n = 0, travelled = 0.0f; n < count; n++)
 			{
-				const float *before = n ? points[n - 1] : source, *after = n < count ? points[n] : listener;
+				const float *before = n ? points[n - 1] : source;
+				float in[3], out[3], cosine, degrees;
 
-				path->path_length += distance_between(before, after);
-				if (n < count)
+				travelled += distance_between(before, points[n]);
+				subtract(points[n], before, in);
+				subtract(n + 1 < count ? points[n + 1] : listener, points[n], out);
+				normalize(in);
+				normalize(out);
+				cosine = dot(in, out);
+				cosine = cosine > 1.0f ? 1.0f : cosine < -1.0f ? -1.0f : cosine;
+				degrees = acosf(cosine) * 57.2957795f;
+				/* ("inhouse") a wedge's diffraction at each edge the way turns
+				round (none where it passes the doorway straight), the unfolded
+				way before and after it; "enhanced", a flat loss a degree */
+				if (acoustic_inhouse && degrees > 0.5f && travelled > 1e-4f && path->path_length - travelled > 1e-4f)
 				{
-					float in[3], out[3], cosine, degrees;
+					float edge[ACOUSTIC_BANDS];
 
-					subtract(points[n], before, in);
-					subtract(n + 1 < count ? points[n + 1] : listener, points[n], out);
-					normalize(in);
-					normalize(out);
-					cosine = dot(in, out);
-					cosine = cosine > 1.0f ? 1.0f : cosine < -1.0f ? -1.0f : cosine;
-					degrees = acosf(cosine) * 57.2957795f;
+					portal_edge_gain(scene, route[n], points[n], before, n + 1 < count ? points[n + 1] : listener,
+						degrees / 57.2957795f, travelled, path->path_length - travelled, edge);
+					for (band = 0; band < ACOUSTIC_BANDS; band++)
+						loss[band] -= 20.0f * log10f(fmaxf(edge[band], 1e-5f));
+				}
+				else if (!acoustic_inhouse)
+				{
 					for (band = 0; band < ACOUSTIC_BANDS; band++)
 						loss[band] += bend_loss[band] * degrees;
 				}
 			}
 			path->portals_crossed = count;
+			path->first_portal = route[0];
 			for (band = 0; band < ACOUSTIC_BANDS; band++)
 			{
 				float farther = path->path_length > distance && path->path_length > 0.0f ? distance / path->path_length : 1.0f;
@@ -1034,6 +1908,19 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 			/* (heard from the doorway nearest the listener) */
 			subtract(points[count - 1], listener, via);
 			normalize(via);
+		}
+	}
+	/* "inhouse": the air's share over each way's own length */
+	if (acoustic_inhouse)
+	{
+		float air_straight[ACOUSTIC_BANDS], air_around[ACOUSTIC_BANDS];
+
+		acoustic_air(distance, air_straight);
+		acoustic_air(path->portals_crossed > 0 ? path->path_length : distance, air_around);
+		for (band = 0; band < ACOUSTIC_BANDS; band++)
+		{
+			path->direct[band] *= air_straight[band];
+			path->around[band] *= air_around[band];
 		}
 	}
 	for (band = 0; band < ACOUSTIC_BANDS; band++)
@@ -1048,6 +1935,84 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 		path->arrival[band] = energy_direct * straight[band] + energy_around * via[band];
 	if (normalize(path->arrival) < 1e-9f)
 		memcpy(path->arrival, straight, sizeof(path->arrival));
+}
+
+int acoustic_reflected_around(const struct acoustic_scene *scene, const float source[3], const float listener[3],
+	const struct acoustic_room *source_room, const struct acoustic_path *path, struct acoustic_reflection *tap)
+{
+	const struct acoustic_portal *portal;
+	float normal[3], in[3], out[3], straight[3], air[ACOUSTIC_BANDS];
+	float metres = 343.0f / acoustic_speed_of_sound, area, before, after, distance, cosine_in, cosine_out;
+	int band, raised = 0;
+
+	if (!acoustic_inhouse || !source_room || source_room->absorption_area <= 0.0f || source_room->decay[1] <= 0.0f ||
+		path->portals_crossed != 1 || path->first_portal < 0 || path->first_portal >= scene->portal_count ||
+		path->open >= 1.0f)
+		return 0;
+	portal = &scene->portals[path->first_portal];
+	cross(portal->u, portal->v, normal);
+	area = 4.0f * normalize(normal);
+	subtract(portal->centre, source, in);
+	subtract(listener, portal->centre, out);
+	before = normalize(in);
+	after = normalize(out);
+	subtract(source, listener, straight);
+	distance = normalize(straight);
+	if (area <= 0.0f || before < 1e-3f || after < 1e-3f)
+		return 0;
+	cosine_in = fabsf(dot(in, normal));
+	cosine_out = fabsf(dot(out, normal));
+	acoustic_air(before + after, air);
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		/* the share of the source's power through the doorway: straight
+		from it, and from its room's diffuse field (the absorption area by
+		band as the decay goes, A ~ 1 / T), the part of that early */
+		double decay = source_room->decay[band] > 0.0f ? source_room->decay[band] : source_room->decay[1];
+		double absorption_area = source_room->absorption_area * source_room->decay[1] / decay;
+		double early = 1.0 - exp(-13.8155106 * ACOUSTIC_EARLY_SECONDS / decay);
+		double through = area * cosine_in / (12.5663706 * before * before) +
+			area * metres * metres / absorption_area * early;
+		/* radiated by the doorway (I = P cos / pi d^2), over the free field
+		at the straight distance (1 / 4 pi D^2); the edge's own diffraction
+		(path->around) already heard, the rest of the floor a reflection */
+		double ratio = through * 4.0 * cosine_out * distance * distance / (after * after) * air[band] * air[band] *
+			(1.0f - path->open) * (1.0f - path->open);
+		double rest = ratio - (double)path->around[band] * path->around[band];
+
+		tap->gain[band] = rest > 0.0 ? (float)sqrt(rest < 1.0 ? rest : 1.0) : 0.0f;
+		if (tap->gain[band] > 0.0f)
+			raised = 1;
+	}
+	if (!raised)
+		return 0;
+	/* (heard from the doorway, as late as the way through it is long) */
+	for (band = 0; band < 3; band++)
+		tap->arrival[band] = -out[band];
+	tap->delay = fmaxf(before + after - distance, 0.0f) / acoustic_speed_of_sound;
+	return 1;
+}
+
+void acoustic_reflection_add(struct acoustic_reflection *reflections, int *count, int maximum,
+	const struct acoustic_reflection *tap)
+{
+	int n, slot = *count;
+
+	if (*count >= maximum)
+	{
+		/* (in the weakest one's place, if it is weaker) */
+		slot = 0;
+		for (n = 1; n < *count; n++)
+		{
+			if (reflections[n].gain[1] < reflections[slot].gain[1])
+				slot = n;
+		}
+		if (reflections[slot].gain[1] >= tap->gain[1])
+			return;
+	}
+	else
+		(*count)++;
+	reflections[slot] = *tap;
 }
 
 void acoustic_smooth(struct acoustic_voice *voice, const struct acoustic_path *path, float seconds)

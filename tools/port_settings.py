@@ -63,7 +63,7 @@ CRASH = "main_menu/crash"
 YES_NO = [("YES", "true"), ("NO", "false")]
 ON_OFF = [("ON", "true"), ("OFF", "false")]
 # audio.propagation's: the audio modes (port/linux/game/acoustic_game.c)
-AUDIO_MODES = [("XBOX", "xbox"), ("ENHANCED", "enhanced")]
+AUDIO_MODES = [("XBOX", "xbox"), ("ENHANCED", "enhanced"), ("IN-HOUSE", "inhouse")]
 # the multiplayer armor colors, in the profile's order (player_profile.c)
 SHIELD_COLORS = ["white", "black", "red", "blue", "gray", "yellow", "green", "pink", "purple", "cyan", "cobalt",
                  "orange", "teal", "sage", "brown", "tan", "maroon", "salmon"]
@@ -1052,8 +1052,8 @@ PAGES = {
             # (port/linux/src/dsound_sdl.c's night_compress)
             # (audio.propagation: port/linux/game/acoustic_game.c)
             ("AUDIO MODE", "audio.propagation", AUDIO_MODES,
-             "How sounds reach you past walls and doors. Xbox plays as the Xbox did, muffled whenever one line "
-             "to the sound is blocked; Enhanced follows the level's shape, round corners and through doorways.", None),
+             "How sounds reach you past walls and doors. Xbox as the Xbox did; Enhanced follows the level's "
+             "shape; In-house adds the air and edges.", None),
             ("LISTENING MODE", "audio.listening_mode", [("DEFAULT", "default"), ("NIGHT", "night")],
              "Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds "
              "come up, explosions and gunfire come down.", None),

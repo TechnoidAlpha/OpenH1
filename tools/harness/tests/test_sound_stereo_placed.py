@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ['stock', 'replacement', 'custom-edition']
+CASES = ['stock', 'replacement', 'custom-edition', 'inhouse']
 NEGATIVE_CONTROLS = {
     # every stereo sound placed, as since #1157 (the stock flyby averaged to mono and spatialized)
     'stock-placed': ('return mod_sounds_replaced(definition_index) ||', 'return TRUE ||', 'stock'),
@@ -19,6 +19,8 @@ NEGATIVE_CONTROLS = {
     'halo-pc-tags-placed': (' && !custom_edition_cache_stock_tag(definition_index)', '', 'custom-edition'),
     # replacements left unplaced
     'replacement-unplaced': ('return mod_sounds_replaced(definition_index) ||', 'return FALSE ||', 'replacement'),
+    # audio.propagation "inhouse" leaving the game's own stereo sounds unplaced
+    'inhouse-unplaced': (' ||\n\t\tacoustic_game_inhouse()', '', 'inhouse'),
 }
 
 
