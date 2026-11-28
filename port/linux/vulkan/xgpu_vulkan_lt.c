@@ -847,14 +847,15 @@ static void lt_settings(void)
 	lt.reuse_on = !getenv("HALO_LT_REUSE") || strcmp(getenv("HALO_LT_REUSE"), "0");
 	/* (the unified direct light, lt/di.glsl, in place of the flashlight's
 	path, the heroes, the punctual and the light sources' ReSTIR and the
-	object lamps' RIS: the pass's own; HALO_LT_DI=old, comparing: those) */
+	object lamps' RIS: HALO_LT_DI=unified, while its outdoor and moving-light
+	noise is fixed (issue #1406); the old samplers the default) */
 	given = getenv("HALO_LT_DI");
 	{
-		int on = !(given && !strcmp(given, "old"));
+		int on = given && !strcmp(given, "unified");
 
 		if (on != lt.di_on)
-			host_logf(on ? HOST_LOG_INFO : HOST_LOG_WARN, "vulkan: light transport: the unified direct light %s",
-				on ? "on" : "off (HALO_LT_DI=old, comparing)");
+			host_logf(HOST_LOG_INFO, "vulkan: light transport: the unified direct light %s",
+				on ? "on (HALO_LT_DI=unified)" : "off");
 		lt.di_on = on;
 	}
 	for (kind = 0; kind < LT_KINDS_SCALED; kind++)
