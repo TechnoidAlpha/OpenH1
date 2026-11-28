@@ -27,7 +27,7 @@ from harness import skip_without_32_bit_abi  # noqa: E402
 SOURCE = "port/linux/src/dsound_sdl.c"
 CASES = ["reference", "impulse", "sines", "aliases", "silent-voice", "mono", "linear", "cut", "cuts", "adpcm", "doppler", "doppler-step",
          "parameter-ramp", "block-size", "hrtf-simd",
-         "limiter", "record", "night", "obstruction", "room-send", "room-send-images", "quiet-levels", "quiet-levels-3d", "resampler-xbox", "resampler-xbox-images", "channels", "surround", "speaker-pan", "surround-71", "crossover", "subwoofer", "lfe-limit", "lfe", "spatial-choice", "hrtf-cues", "hrtf-paths", "hrtf-switch", "stereo-in-world",
+         "limiter", "record", "night", "obstruction", "room-send", "room-send-images", "quiet-levels", "quiet-levels-3d", "resampler-xbox", "resampler-xbox-images", "channels", "surround", "speaker-pan", "surround-71", "crossover", "subwoofer", "lfe-limit", "lfe", "spatial-choice", "hrtf-cues", "hrtf-paths", "hrtf-switch", "transaural", "stereo-in-world",
          "stereo-spread",
          "dry-2d",
          "master-volume", "buffers", "sound-off", "background",
@@ -187,14 +187,20 @@ NEGATIVE_CONTROLS = {
     "ramp-in-one-mix": (("stream->ramp_frames = PARAMETER_RAMP_FRAMES;",
                          "stream->ramp_frames = frames < PARAMETER_RAMP_FRAMES ? frames : PARAMETER_RAMP_FRAMES;"),
                         "block-size"),
-    "hrtf-ramp-whole-mix": (("hrtf_process(stream, hrtf_direct, output, frame, ramp_frames,",
-                             "hrtf_process(stream, hrtf_direct, output, frame, frames,"), "block-size"),
+    "hrtf-ramp-whole-mix": (("hrtf_process(stream, hrtf_direct, heard, frame, ramp_frames,",
+                             "hrtf_process(stream, hrtf_direct, heard, frame, frames,"), "block-size"),
     "hrtf-fade-per-mix": (("ramp_hrtf_mix = hrtf_mix_end > hrtf_mix ? 1.0f / HRTF_FADE_FRAMES :",
                            "ramp_hrtf_mix = hrtf_mix_end > hrtf_mix ? 512.0f / HRTF_FADE_FRAMES / (float)frames :"),
                           "block-size"),
     # the LFE's low pass at the Dolby Digital LFE's 120 Hz, 8th order, as it was
     "lfe-120-hz": (("#define LFE_CUTOFF 86.0\n#define LFE_SECTIONS 2\n", "#define LFE_CUTOFF 120.0\n#define LFE_SECTIONS 4\n"),
                    "lfe"),
+    # audio.spatial "transaural": the canceller never run on the bus; no regularisation (DC, where the two speakers'
+    # paths are alike, boosted without bound); no modelling delay (its causal half lost)
+    "transaural-not-cancelled": (("\tif (transaural_mixing)\n\t\ttransaural_cancel(transaural_bus, output, frames);\n", ""),
+                                 "transaural"),
+    "transaural-unregularised": (("#define TRANSAURAL_BETA 1.0e-5", "#define TRANSAURAL_BETA 0.0"), "transaural"),
+    "transaural-no-delay": (("#define TRANSAURAL_DELAY 32", "#define TRANSAURAL_DELAY 0"), "transaural"),
     # audio.spatial: "auto" panned on stereo; "speakers" through the HRTF; the VR mode by audio.spatial
     "spatial-auto-panned": (('return strcmp(setting, "speakers") != 0;',
                              'return !strcmp(setting, "headphones");'), "spatial-choice"),

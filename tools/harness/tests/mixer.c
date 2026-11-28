@@ -68,6 +68,7 @@ round the listener to a WAV file, to listen to.
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <unistd.h>
 
 typedef int BOOL;
@@ -3561,6 +3562,151 @@ limiter left nothing to do on the LFE */
 		}
 		voice_delete(stream);
 		free(output);
+		free(samples);
+		return 0;
+	}
+	/* audio.spatial "transaural": the canceller worked out from the HRTF
+	boosts no band more than 6 dB (the deep bass, where the speakers' paths
+	are alike, about 4); the HRTF's own paths from speakers at 30 degrees to
+	the ears, then the canceller, are each ear's own signal TRANSAURAL_DELAY
+	frames late and the other's well down (300 Hz to 6 kHz); in mix(), the
+	HRTF's output is the plain mix through the canceller, and without the
+	setting the mix is the plain one */
+	CASE("transaural")
+	{
+		enum { BANDS = 24 };
+		unsigned long frames = 48000, n, chunk, chunks = frames / CHUNK;
+		short *samples = noise_samples(frames + 4096);
+		float *plain = malloc(frames * 2 * sizeof(float)), *cancelled = malloc(frames * 2 * sizeof(float));
+		float *offline = malloc(frames * 2 * sizeof(float)), heard[2][2][TRANSAURAL_FFT];
+		double worst_own = 0.0, worst_cross = 0.0, difference = 0.0, peak = 0.0, changed = 0.0;
+		int run, speaker, ear, source, band;
+
+		hrtf_initialize();
+		transaural_design();
+		CHECK(transaural.ready && transaural.peak_db <= 6.0, "the canceller's largest gain %+.2f dB (at most +6)",
+			transaural.peak_db);
+		/* (each speaker's paths to the ears again, as the design has them) */
+		for (speaker = 0; speaker < 2; speaker++)
+		{
+			double angle = (speaker ? TRANSAURAL_SPAN : -TRANSAURAL_SPAN) * PI / 180.0;
+			struct hrtf_parameters placed, current;
+			float kept[2][HRTF_FRAMES], bands[HRTF_BANDS - 1][2], impulse[TRANSAURAL_FFT / 2], out[TRANSAURAL_FFT];
+
+			memset(&placed, 0, sizeof(placed));
+			memset(kept, 0, sizeof(kept));
+			memset(bands, 0, sizeof(bands));
+			memset(impulse, 0, sizeof(impulse));
+			memset(out, 0, sizeof(out));
+			hrtf_place((float)(3.0 * sin(angle)), 0.0f, (float)(3.0 * cos(angle)), 3.0f, FALSE, &placed);
+			placed.gain = 1.0f;
+			current = placed;
+			impulse[0] = 1.0f;
+			hrtf_run(&current, kept, bands, impulse, out, TRANSAURAL_FFT / 2, 0, &placed, 1.0f, 0.0f, 1.0f);
+			for (ear = 0; ear < 2; ear++)
+				for (n = 0; n < TRANSAURAL_FFT / 2; n++)
+					heard[ear][speaker][n] = out[n * 2 + ear];
+		}
+		/* (the paths times the canceller, band by band: G[ear][source]) */
+		for (band = 0; band < BANDS; band++)
+		{
+			double hz = 300.0 * pow(20.0, (double)band / (BANDS - 1)), w = 2.0 * PI * hz / OUTPUT_RATE;
+			double hr[2][2], hi[2][2], cr[2][2], ci[2][2];
+
+			for (ear = 0; ear < 2; ear++)
+				for (speaker = 0; speaker < 2; speaker++)
+				{
+					hr[ear][speaker] = hi[ear][speaker] = 0.0;
+					for (n = 0; n < TRANSAURAL_FFT / 2; n++)
+					{
+						hr[ear][speaker] += heard[ear][speaker][n] * cos(w * n);
+						hi[ear][speaker] -= heard[ear][speaker][n] * sin(w * n);
+					}
+				}
+			for (speaker = 0; speaker < 2; speaker++)
+				for (source = 0; source < 2; source++)
+				{
+					cr[speaker][source] = ci[speaker][source] = 0.0;
+					for (n = 0; n < TRANSAURAL_TAPS; n++)
+					{
+						double tap = transaural.filter[speaker][source][TRANSAURAL_TAPS - 1 - n];
+
+						cr[speaker][source] += tap * cos(w * n);
+						ci[speaker][source] -= tap * sin(w * n);
+					}
+				}
+			for (ear = 0; ear < 2; ear++)
+				for (source = 0; source < 2; source++)
+				{
+					double gr = 0.0, gi = 0.0, db;
+
+					for (speaker = 0; speaker < 2; speaker++)
+					{
+						gr += hr[ear][speaker] * cr[speaker][source] - hi[ear][speaker] * ci[speaker][source];
+						gi += hr[ear][speaker] * ci[speaker][source] + hi[ear][speaker] * cr[speaker][source];
+					}
+					if (ear == source)
+					{
+						/* (its own, TRANSAURAL_DELAY frames late) */
+						double dr = gr - cos(w * TRANSAURAL_DELAY), di = gi + sin(w * TRANSAURAL_DELAY);
+
+						db = 10.0 * log10(dr * dr + di * di + 1e-30);
+						worst_own = band == 0 && ear == 0 ? db : (db > worst_own ? db : worst_own);
+					}
+					else
+					{
+						db = 10.0 * log10(gr * gr + gi * gi + 1e-30);
+						worst_cross = band == 0 && ear == 0 ? db : (db > worst_cross ? db : worst_cross);
+					}
+				}
+		}
+		CHECK(worst_own < -12.0 && worst_cross < -12.0, "through the HRTF's paths from the speakers, 300 Hz to 6 kHz: "
+			"each ear's own signal off by %.1f dB at most (under -12), the other's at %.1f dB (under -12)", worst_own,
+			worst_cross);
+		/* (a voice to the left through the HRTF, mixed plain, then with the
+		canceller; the plain mix through the canceller offline) */
+		listener_reset();
+		hrtf_enabled = TRUE;
+		for (run = 0; run < 2; run++)
+		{
+			struct sdl_stream *stream = voice_placed(samples, frames + 4096, 48000, -3.0f, 0.0f, 1.0f);
+			float *into = run ? cancelled : plain;
+
+			transaural_wanted = run == 1;
+			transaural_was_mixing = FALSE;
+			streams = stream;
+			for (chunk = 0; chunk < chunks; chunk++)
+				mix(into + chunk * CHUNK * 2, CHUNK, TRUE);
+			streams = NULL;
+			for (chunk = 0; chunk < 16; chunk++)
+			{
+				static float rest[CHUNK * 2];
+
+				mix(rest, CHUNK, TRUE);
+			}
+			voice_delete(stream);
+		}
+		transaural_wanted = FALSE;
+		hrtf_enabled = FALSE;
+		memset(offline, 0, frames * 2 * sizeof(float));
+		memset(transaural.history, 0, sizeof(transaural.history));
+		for (chunk = 0; chunk < chunks; chunk++)
+			transaural_cancel(plain + chunk * CHUNK * 2, offline + chunk * CHUNK * 2, CHUNK);
+		for (n = 0; n < chunks * CHUNK * 2; n++)
+		{
+			double d = fabs(cancelled[n] - offline[n]);
+
+			difference = d > difference ? d : difference;
+			peak = fabs(offline[n]) > peak ? fabs(offline[n]) : peak;
+			changed += fabs(cancelled[n] - plain[n]);
+		}
+		CHECK(peak > 0.01 && difference < 1e-5 * peak && changed > 1.0, "in mix(): the canceller's output off the plain "
+			"mix's through it by %.2g (its peak %.3f), off the plain mix by %.1f in all", difference, peak, changed);
+		fprintf(stderr, "transaural: peak %+.2f dB, own error %.1f dB, crosstalk %.1f dB\n", transaural.peak_db,
+			worst_own, worst_cross);
+		free(plain);
+		free(cancelled);
+		free(offline);
 		free(samples);
 		return 0;
 	}

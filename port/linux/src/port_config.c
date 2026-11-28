@@ -907,6 +907,10 @@ static const struct config_setting config_settings[] =
 		"any stereo output, speakers or headphones; \"speakers\" panned left and\n"
 		"right. The menus, music and HUD are not placed. On 5.1 the same, on\n"
 		"the front and back pairs of speakers, as the Xbox's Dolby Digital.\n"
+		"\"transaural\" for two speakers 30 degrees either side of you, with\n"
+		"you seated centred between them: the HRTF with each speaker's sound\n"
+		"to the far ear cancelled, so sounds are heard from beyond and behind\n"
+		"the speakers. Moving off centre loses the effect. Stereo only.\n"
 		"The VR mode keeps vr.hrtf." },
 	{ "audio.hrtf_file", _config_string, "\"\"", "HALO_AUDIO_HRTF_FILE", _environment_value, _platform_all,
 		"A SOFA file of measured head-related impulse responses (AES69,\n"
@@ -5548,7 +5552,7 @@ static const struct
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
 	{ "audio.propagation", { "xbox", "enhanced", "inhouse", NULL }, NULL },
-	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
+	{ "audio.spatial", { "auto", "headphones", "speakers", "transaural", NULL }, "auto" },
 	{ "audio.speaker_render", { "xbox", "panned", NULL }, "xbox" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
 	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },

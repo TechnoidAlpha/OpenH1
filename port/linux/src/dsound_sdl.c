@@ -70,7 +70,8 @@ buffer, so streams still drain at their real rate.
 audio.volume sets the master volume (default 1.0); audio.reverb = false
 turns the reverb off, and audio.doppler = false the Doppler shift;
 audio.listening_mode "night" evens the loudness out (night_compress);
-audio.spatial chooses the HRTF or the pan ("auto", "headphones", "speakers");
+audio.spatial chooses the HRTF or the pan ("auto", "headphones", "speakers"),
+or the HRTF over two speakers through a crosstalk canceller ("transaural");
 audio.hrtf_file fits the HRTF to a SOFA file's measured responses in place of the
 Xbox's (hrtf_load, hrtf_fit);
 audio.resampler chooses the Xbox's low pass ("xbox"), the mixer's sinc one
@@ -2236,7 +2237,219 @@ static void hrtf_process(struct sdl_stream *stream, const float *direct, float *
 		target, mix, ramp_mix, mix_end);
 }
 
-/* audio.spatial ("auto", "headphones" or "speakers"; another is "auto"):
+/* ---------- audio.spatial "transaural": the HRTF over two speakers
+
+The 3D voices through the HRTF as on headphones, then through a crosstalk
+canceller so that each ear hears its own side's signal from a pair of
+speakers at 30 degrees either side (each speaker otherwise reaches both
+ears). The canceller is the regularised inverse of the HRTF's own paths
+from the two speakers to the ears, C = (H^H H + beta(f) I)^-1 H^H, beta
+rising below TRANSAURAL_BETA_LOW_HZ and above TRANSAURAL_BETA_HIGH_HZ (so
+the deep bass, where the two paths are alike, is boosted about 4 dB on the
+Xbox's HRTF, not without bound), with TRANSAURAL_DELAY frames of modelling
+delay (0.7 ms), worked out when the sound starts from whatever HRTF is in
+use (the Xbox's or audio.hrtf_file's) and kept as TRANSAURAL_TAPS taps per
+path. Only the HRTF's output is cancelled (transaural_bus): the menus,
+music, HUD, reverb and early reflections play as plain stereo. Heard offline
+through four measured heads not the HRTF's own (speaker3d_sweep), the
+lateral angle's p95 error at the sweet spot is 12 to 21 degrees, against 54
+to 59 for plain speakers; 5 degrees of turn makes it about 20, 10 cm to one
+side about 56 (plain stereo's). For a listener seated at the centre;
+plain stereo stays the default. 128 taps hold the 2048-tap figures there
+(through the HRTF's own paths, the other ear's signal is about 15 dB down
+from 300 Hz to 6 kHz at 128 taps, 19 at 192: the heads differ more). */
+#define TRANSAURAL_TAPS 128
+#define TRANSAURAL_DELAY 32
+#define TRANSAURAL_FFT 512
+#define TRANSAURAL_SPAN 30.0
+#define TRANSAURAL_BETA 1.0e-5
+#define TRANSAURAL_BETA_LOW_HZ 200.0
+#define TRANSAURAL_BETA_HIGH_HZ 7000.0
+#define TRANSAURAL_FADE 16
+
+/* the canceller: each speaker's taps from each ear's signal, reversed
+(filter[speaker][ear][TRANSAURAL_TAPS - 1 - n] is tap n), each ear's last
+inputs, and its largest gain in any band (dB, for the log) */
+static struct
+{
+	BOOL ready;
+	float filter[2][2][TRANSAURAL_TAPS];
+	float history[2][TRANSAURAL_TAPS - 1 + MIX_CHUNK_FRAMES];
+	double peak_db;
+} transaural;
+/* (wanted: set each frame, audio.spatial "transaural" with the HRTF on, in
+stereo, not in the VR mode; mixing: the mixer's own copy for this chunk;
+the bus: the HRTF's output for it) */
+static BOOL transaural_wanted, transaural_mixing, transaural_was_mixing;
+static float transaural_bus[MIX_CHUNK_FRAMES * 2], *transaural_output;
+
+/* where a voice's HRTF output goes: the bus, for the mix's output while
+the canceller runs (a cut's fade, mixed to its own buffer, plays plain) */
+static float *transaural_heard(float *output)
+{
+	uintptr_t at = (uintptr_t)output, base = (uintptr_t)transaural_output;
+
+	if (transaural_mixing && at >= base && at < base + sizeof(transaural_bus))
+		return transaural_bus + (output - transaural_output);
+	return output;
+}
+
+static void transaural_design(void)
+{
+	static double re[2][2][TRANSAURAL_FFT], im[2][2][TRANSAURAL_FFT];
+	static double out_re[2][2][TRANSAURAL_FFT], out_im[2][2][TRANSAURAL_FFT];
+	static float impulse[TRANSAURAL_FFT / 2], heard[TRANSAURAL_FFT];
+	unsigned long k, n;
+	int speaker, ear, t;
+
+	memset(&transaural, 0, sizeof(transaural));
+	memset(re, 0, sizeof(re));
+	memset(im, 0, sizeof(im));
+	/* each speaker's paths to the two ears (re[ear][speaker]), through the
+	HRTF as the mixer runs it, 3 units away */
+	for (speaker = 0; speaker < 2; speaker++)
+	{
+		double angle = (speaker ? TRANSAURAL_SPAN : -TRANSAURAL_SPAN) * (HRTF_FIT_PI / 180.0);
+		struct hrtf_parameters placed, current;
+		float kept[2][HRTF_FRAMES], bands[HRTF_BANDS - 1][2];
+
+		memset(&placed, 0, sizeof(placed));
+		memset(kept, 0, sizeof(kept));
+		memset(bands, 0, sizeof(bands));
+		hrtf_place((float)(3.0 * sin(angle)), 0.0f, (float)(3.0 * cos(angle)), 3.0f, FALSE, &placed);
+		placed.gain = 1.0f;
+		current = placed;
+		memset(impulse, 0, sizeof(impulse));
+		memset(heard, 0, sizeof(heard));
+		impulse[0] = 1.0f;
+		hrtf_run(&current, kept, bands, impulse, heard, TRANSAURAL_FFT / 2, 0, &placed, 1.0f, 0.0f, 1.0f);
+		for (ear = 0; ear < 2; ear++)
+		{
+			for (n = 0; n < TRANSAURAL_FFT / 2; n++)
+				re[ear][speaker][n] = heard[n * 2 + ear];
+			hrtf_fit_fft(re[ear][speaker], im[ear][speaker], TRANSAURAL_FFT);
+		}
+	}
+	/* each band's regularised inverse, out[speaker][ear] */
+	for (k = 0; k <= TRANSAURAL_FFT / 2; k++)
+	{
+		double hz = (double)k * OUTPUT_RATE / TRANSAURAL_FFT, f = hz > 1.0 ? hz : 1.0;
+		double beta = TRANSAURAL_BETA * (1.0 + (TRANSAURAL_BETA_LOW_HZ / f) * (TRANSAURAL_BETA_LOW_HZ / f) +
+			(f / TRANSAURAL_BETA_HIGH_HZ) * (f / TRANSAURAL_BETA_HIGH_HZ));
+		double hr[2][2], hi[2][2], ar[2][2], ai[2][2], det_r, det_i, det, vr[2][2], vi[2][2];
+		double turn = -2.0 * HRTF_FIT_PI * (double)k * TRANSAURAL_DELAY / TRANSAURAL_FFT;
+		double wr = cos(turn), wi = sin(turn);
+		int s, u, e;
+
+		for (e = 0; e < 2; e++)
+			for (s = 0; s < 2; s++)
+			{
+				hr[e][s] = re[e][s][k];
+				hi[e][s] = im[e][s][k];
+			}
+		/* (A = H^H H + beta I) */
+		for (s = 0; s < 2; s++)
+			for (u = 0; u < 2; u++)
+			{
+				ar[s][u] = s == u ? beta : 0.0;
+				ai[s][u] = 0.0;
+				for (e = 0; e < 2; e++)
+				{
+					ar[s][u] += hr[e][s] * hr[e][u] + hi[e][s] * hi[e][u];
+					ai[s][u] += hr[e][s] * hi[e][u] - hi[e][s] * hr[e][u];
+				}
+			}
+		/* (A^-1, then A^-1 H^H, then the delay) */
+		det_r = ar[0][0] * ar[1][1] - ai[0][0] * ai[1][1] - (ar[0][1] * ar[1][0] - ai[0][1] * ai[1][0]);
+		det_i = ar[0][0] * ai[1][1] + ai[0][0] * ar[1][1] - (ar[0][1] * ai[1][0] + ai[0][1] * ar[1][0]);
+		det = det_r * det_r + det_i * det_i;
+		{
+			double nr[2][2] = { { ar[1][1], -ar[0][1] }, { -ar[1][0], ar[0][0] } };
+			double ni[2][2] = { { ai[1][1], -ai[0][1] }, { -ai[1][0], ai[0][0] } };
+
+			for (s = 0; s < 2; s++)
+				for (u = 0; u < 2; u++)
+				{
+					vr[s][u] = (nr[s][u] * det_r + ni[s][u] * det_i) / det;
+					vi[s][u] = (ni[s][u] * det_r - nr[s][u] * det_i) / det;
+				}
+		}
+		for (s = 0; s < 2; s++)
+			for (e = 0; e < 2; e++)
+			{
+				double cr = 0.0, ci = 0.0, magnitude;
+
+				for (u = 0; u < 2; u++)
+				{
+					/* (conj(H[e][u])) */
+					cr += vr[s][u] * hr[e][u] + vi[s][u] * hi[e][u];
+					ci += vi[s][u] * hr[e][u] - vr[s][u] * hi[e][u];
+				}
+				magnitude = 20.0 * log10(sqrt(cr * cr + ci * ci) + 1.0e-30);
+				if (magnitude > transaural.peak_db || (k == 0 && s == 0 && e == 0))
+					transaural.peak_db = magnitude;
+				out_re[s][e][k] = cr * wr - ci * wi;
+				out_im[s][e][k] = cr * wi + ci * wr;
+			}
+	}
+	/* back to taps (the inverse transform as the forward one of the
+	conjugate), the last TRANSAURAL_FADE faded out */
+	for (speaker = 0; speaker < 2; speaker++)
+		for (ear = 0; ear < 2; ear++)
+		{
+			double *xr = out_re[speaker][ear], *xi = out_im[speaker][ear];
+
+			for (k = 1; k < TRANSAURAL_FFT / 2; k++)
+			{
+				xr[TRANSAURAL_FFT - k] = xr[k];
+				xi[TRANSAURAL_FFT - k] = -xi[k];
+			}
+			xi[0] = xi[TRANSAURAL_FFT / 2] = 0.0;
+			for (k = 0; k < TRANSAURAL_FFT; k++)
+				xi[k] = -xi[k];
+			hrtf_fit_fft(xr, xi, TRANSAURAL_FFT);
+			for (t = 0; t < TRANSAURAL_TAPS; t++)
+			{
+				double tap = xr[t] / TRANSAURAL_FFT;
+
+				if (t >= TRANSAURAL_TAPS - TRANSAURAL_FADE)
+					tap *= 0.5 + 0.5 * cos(HRTF_FIT_PI * (double)(t - (TRANSAURAL_TAPS - TRANSAURAL_FADE) + 1) /
+						(double)(TRANSAURAL_FADE + 1));
+				transaural.filter[speaker][ear][TRANSAURAL_TAPS - 1 - t] = (float)tap;
+			}
+		}
+	transaural.ready = TRUE;
+}
+
+/* the HRTF's output this chunk (bus, stereo) through the canceller, added
+to output (stereo) */
+static void transaural_cancel(const float *bus, float *output, unsigned long frames)
+{
+	unsigned long frame;
+	int speaker, ear, t;
+
+	for (ear = 0; ear < 2; ear++)
+		for (frame = 0; frame < frames; frame++)
+			transaural.history[ear][TRANSAURAL_TAPS - 1 + frame] = bus[frame * 2 + ear];
+	for (frame = 0; frame < frames; frame++)
+		for (speaker = 0; speaker < 2; speaker++)
+		{
+			float sum = 0.0f;
+
+			for (ear = 0; ear < 2; ear++)
+			{
+				const float *x = &transaural.history[ear][frame], *h = transaural.filter[speaker][ear];
+
+				for (t = 0; t < TRANSAURAL_TAPS; t++)
+					sum += h[t] * x[t];
+			}
+			output[frame * 2 + speaker] += sum;
+		}
+	for (ear = 0; ear < 2; ear++)
+		memmove(transaural.history[ear], transaural.history[ear] + frames, (TRANSAURAL_TAPS - 1) * sizeof(float));
+}
+
+/* audio.spatial ("auto", "headphones", "speakers" or "transaural"; another is "auto"):
 whether 3D voices go through the HRTF. "auto" is the Xbox's own way, the
 HRTF on any stereo output: the game asks DirectSound for its full HRTF
 (DirectSoundUseFullHRTF, sound_dsound_xbox.c) whatever the dashboard's
@@ -5168,13 +5381,16 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	{
 		Uint64 hrtf_began = mix_profile_on ? SDL_GetTicksNS() : 0;
 
-		hrtf_process(stream, hrtf_direct, output, frame, ramp_frames, &target_hrtf, hrtf_mix_start, ramp_hrtf_mix,
+		/* (audio.spatial "transaural": to the canceller's bus) */
+		float *heard = transaural_heard(output);
+
+		hrtf_process(stream, hrtf_direct, heard, frame, ramp_frames, &target_hrtf, hrtf_mix_start, ramp_hrtf_mix,
 			hrtf_mix_end);
 		/* (a spread voice's right channel, its own way) */
 		if (spread)
 		{
 			hrtf_run(&stream->hrtf_second_current, stream->hrtf_second_frames, stream->hrtf_second_bands,
-				hrtf_second_direct, output, frame, ramp_frames, &second.hrtf, hrtf_mix_start, ramp_hrtf_mix,
+				hrtf_second_direct, heard, frame, ramp_frames, &second.hrtf, hrtf_mix_start, ramp_hrtf_mix,
 				hrtf_mix_end);
 		}
 		if (mix_profile_on)
@@ -7334,6 +7550,18 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 	memset(output, 0, frames * output_channels * sizeof(float));
 	memset(reverb.send, 0, frames * sizeof(float));
 	echo_send = reverb.send;
+	/* (audio.spatial "transaural": the HRTF's output to the bus, then
+	through the canceller; its history cleared as it starts) */
+	transaural_mixing = __atomic_load_n(&transaural_wanted, __ATOMIC_RELAXED) && output_channels == 2 &&
+		transaural.ready && frames <= MIX_CHUNK_FRAMES;
+	if (transaural_mixing)
+	{
+		if (!transaural_was_mixing)
+			memset(transaural.history, 0, sizeof(transaural.history));
+		memset(transaural_bus, 0, frames * 2 * sizeof(float));
+		transaural_output = output;
+	}
+	transaural_was_mixing = transaural_mixing;
 	voices_hand_off(wait);
 	if (mix_profile_on)
 	{
@@ -7352,6 +7580,8 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 		mix_part_end(_mix_part_voices, &part_at);
 		mix_profile.parts_ns[_mix_part_voices] -= mix_profile.parts_ns[_mix_part_hrtf] - hrtf_ns;
 	}
+	if (transaural_mixing)
+		transaural_cancel(transaural_bus, output, frames);
 	voices_publish(wait);
 	if (mix_profile_on)
 		mix_part_end(_mix_part_publish, &part_at);
@@ -8172,6 +8402,18 @@ static void audio_start(void)
 	reverb_initialize();
 	hrtf_initialize();
 	hrtf_load(config_string("audio.hrtf_file"));
+	/* (the canceller from the HRTF in use, for audio.spatial "transaural") */
+	/* (the HRTF run on stereo, before the device's channels are chosen) */
+	{
+		unsigned long channels = output_channels;
+
+		output_channels = 2;
+		transaural_design();
+		output_channels = channels;
+	}
+	if (!strcmp(config_string("audio.spatial"), "transaural"))
+		platform_log("audio: the crosstalk canceller for two speakers %g degrees either side, %d taps, at most %+.1f dB",
+			TRANSAURAL_SPAN, TRANSAURAL_TAPS, transaural.peak_db);
 	record_open();
 	paced = frames_clock(NULL);
 	if (paced)
@@ -8634,7 +8876,7 @@ VOID WINAPI DirectSoundDoWork(void)
 	static BOOL log_voices;
 	static char spatial_setting[16] = "auto";
 	static int logged_headphones = -2;
-	static BOOL logged_hrtf;
+	static BOOL logged_hrtf, logged_transaural;
 	BOOL vr_running = FALSE, vr_hrtf = FALSE;
 	int headphones;
 #ifdef HALO_VR
@@ -8684,14 +8926,19 @@ VOID WINAPI DirectSoundDoWork(void)
 	/* (on 5.1 too, to the front and back pairs, as the Xbox's AC-3:
 	surround_split) */
 	hrtf_enabled = !speaker_panned && spatial_hrtf(spatial_setting, vr_running, vr_hrtf);
-	if (headphones != logged_headphones || hrtf_enabled != logged_hrtf)
+	/* (audio.spatial "transaural": on stereo, not in the VR mode) */
+	__atomic_store_n(&transaural_wanted, hrtf_enabled && !vr_running && output_channels == 2 &&
+		!strcmp(spatial_setting, "transaural"), __ATOMIC_RELAXED);
+	if (headphones != logged_headphones || hrtf_enabled != logged_hrtf || transaural_wanted != logged_transaural)
 	{
 		logged_headphones = headphones;
 		logged_hrtf = hrtf_enabled;
+		logged_transaural = transaural_wanted;
 		platform_log("audio: the sound plays on %s; the world's sounds %s (audio.spatial \"%s\"%s)",
 			headphones > 0 ? "headphones" : headphones == 0 ? "speakers" : "a device not known (speakers)",
 			speaker_panned ? "panned over the speakers round you (audio.speaker_render \"panned\")" :
 			hrtf_enabled ? (output_channels == 6 ? "through the HRTF, on the 5.1's front and back pairs" :
+			transaural_wanted ? "through the HRTF and the crosstalk canceller, for two speakers in front" :
 			"through the HRTF") : "panned",
 			spatial_setting, vr_running ? ", the VR mode: vr.hrtf" : "");
 	}

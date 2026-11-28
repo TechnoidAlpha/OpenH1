@@ -22,6 +22,7 @@ its I3DL2 source) and as "enhanced" hears it, to 16-bit WAV files.
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef int BOOL;
 typedef unsigned long DWORD;
