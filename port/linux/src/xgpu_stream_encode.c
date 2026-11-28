@@ -885,6 +885,12 @@ void xgpu_backend_gamma(float gamma)
 		record_value(XGPU_STREAM_GAMMA, bits);
 }
 
+void xgpu_backend_color_filter(unsigned int value)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_COLOR_FILTER, (uint32_t)value);
+}
+
 void xgpu_backend_category(int category)
 {
 	uint32_t value = category >= 0 && category < (int)XGPU_STREAM_CATEGORY_NONE ? (uint32_t)category :

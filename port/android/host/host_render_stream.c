@@ -277,6 +277,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_PICTURE_POSITION] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_CATEGORY] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_GAMMA] = sizeof(struct xgpu_stream_value),
+	[XGPU_STREAM_COLOR_FILTER] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_SHARP_UPSCALE] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_HDR_SDR_CURVE] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_HDR_PEAK_NITS] = sizeof(struct xgpu_stream_value),
@@ -774,6 +775,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		break;
 	case XGPU_STREAM_GAMMA:
 		CALL(gamma, value->value);
+		break;
+	case XGPU_STREAM_COLOR_FILTER:
+		CALL(color_filter, value->value);
 		break;
 	case XGPU_STREAM_SHARP_UPSCALE:
 		CALL(sharp_upscale, value->value);

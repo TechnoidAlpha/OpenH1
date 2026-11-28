@@ -70,6 +70,7 @@ static void hdr_peak_nits_send(void) {}
 static void hdr_gamut_send(void) {}
 static void pass_times_send(void) {}
 static void sharp_upscale_send(void) {}
+static void color_filter_send(void) {}
 /* (display.render_scale: none on Android's test) */
 static float render_scale_wanted(void) { return 1.0f; }
 static unsigned long screen_settings_taken;

@@ -1693,6 +1693,8 @@ static struct
 		uint8_t format, const struct xgpu_vulkan_output *output);
 	/* display.gamma's setting (a float's bits; 0 or 1: none) */
 	uint32_t gamma_setting;
+	/* display.color_filter's (xgpu_hdr_color_filter_value's; 0 none) */
+	uint32_t color_filter_setting;
 
 	/* HALO_VULKAN_DISCARDS: the passes recorded into secondary command
 	buffers, their stores chosen at the submission (deferred); the
@@ -9354,6 +9356,11 @@ void xgpu_vulkan_gamma(float gamma)
 	__atomic_store_n(&vk.gamma_setting, bits, __ATOMIC_RELEASE);
 }
 
+void xgpu_vulkan_color_filter(uint32_t value)
+{
+	__atomic_store_n(&vk.color_filter_setting, value, __ATOMIC_RELEASE);
+}
+
 /* a rectangle in the window, its way up, as it lies in a swapchain turned
 quarter_turns clockwise from it (the frame's turn: present_turned) */
 static void rectangle_turned(int quarter_turns, uint32_t window_width, uint32_t window_height, uint32_t *x,
@@ -10115,7 +10122,7 @@ static int present_area_scaled(const struct xgpu_vulkan_image *image, uint32_t w
 in it (width, height): what it is drawn with (output) and into (format), 0
 where it is not wanted. An HDR swapchain's frame is always encoded (10-bit
 PQ dithered, scRGB's half floats not). An SDR frame is drawn where
-display.gamma curves it, or where it has more bits than the swapchain (the
+display.gamma curves it or display.color_filter shifts it, or where it has more bits than the swapchain (the
 half floats of display.hdr "on" over an SDR display, display.output_depth's
 RGBA16), and dithered then;
 an 8-bit frame at gamma 1 is the swapchain's codes already, which a dither
@@ -10128,6 +10135,7 @@ static int present_output(const struct xgpu_vulkan_image *image, uint32_t width,
 {
 	uint32_t bits = __atomic_load_n(&vk.gamma_setting, __ATOMIC_ACQUIRE);
 	float gamma;
+	int filtered;
 
 	memcpy(&gamma, &bits, sizeof(gamma));
 	memset(output, 0, sizeof(*output));
@@ -10135,6 +10143,8 @@ static int present_output(const struct xgpu_vulkan_image *image, uint32_t width,
 	output->height = height;
 	output->factors[0] = output->factors[1] = 1;
 	output->power = 1.0f;
+	/* (display.color_filter: the pass drawn for it, SDR or HDR) */
+	filtered = xgpu_hdr_color_filter_rows(__atomic_load_n(&vk.color_filter_setting, __ATOMIC_ACQUIRE), output->filter);
 	if (vk.sharp_upscale && __atomic_load_n(&vk.sharp_wanted, __ATOMIC_ACQUIRE))
 		(void)sharp_plan(image->description.width, image->description.height, width, height, output->factors);
 	switch (vk.hdr_output)
@@ -10153,7 +10163,8 @@ static int present_output(const struct xgpu_vulkan_image *image, uint32_t width,
 	*format = output->levels == 1023.0f ? XGPU_VULKAN_FORMAT_RGB10A2 : XGPU_VULKAN_FORMAT_BGRA8;
 	if (gamma > 0.0f && gamma != 1.0f)
 		output->power = 1.0f / gamma;
-	return output->power != 1.0f || (output->levels > 0.0f && image->description.format != XGPU_VULKAN_FORMAT_BGRA8) ||
+	return output->power != 1.0f || filtered ||
+		(output->levels > 0.0f && image->description.format != XGPU_VULKAN_FORMAT_BGRA8) ||
 		present_area_scaled(image, width, height);
 }
 

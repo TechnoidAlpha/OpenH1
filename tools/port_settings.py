@@ -728,6 +728,11 @@ MENU_FRAME_RATE_LIMITS = [("REFRESH", "0")] + [(str(n), str(n)) for n in (30, 60
 # display.gamma's: Halo PC's gamma, past 1 brighter; 1 none (d3d8_device.c's
 # GAMMA_LEAST and GAMMA_MOST)
 GAMMA = Slider(0.5, 2.0, 0.05, 0.5, 2.0)
+# display.color_filter's: the color-blind correction filters
+# (port/linux/src/xgpu_hdr.h), and display.color_filter_strength's:
+# how far, 0 to 100 percent
+COLOR_FILTERS = [("OFF", "off"), ("PROTAN", "protan"), ("DEUTAN", "deutan"), ("TRITAN", "tritan")]
+COLOR_FILTER_STRENGTHS = Slider(0, 100, 5, 0, 100, whole=True)
 # display.panini's: its strength, off (0) to 1; any of 0 to 1 typed; and
 # display.panini_vertical's, 0 to 1
 PANINI_STRENGTHS = Slider(0.0, 1.0, 0.25, 0.0, 1.0,
@@ -1065,6 +1070,18 @@ PAGES = {
             ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
              "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
              "is shown in English.", None),
+            (SECTION, "COLOR FILTER"),
+            # (display.color_filter: one 3x3 matrix over the whole
+            # frame in its last pass, xgpu_hdr.c's xgpu_hdr_color_filter_rows; not the VR
+            # build's: SETTINGS_ROW_WHEN)
+            ("COLOR FILTER", "display.color_filter", COLOR_FILTERS,
+             "Shifts the colors the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) "
+             "or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are.",
+             None),
+            # (dimmed while the filter is off: SETTINGS_ROW_ENABLED)
+            ("FILTER STRENGTH", "display.color_filter_strength", COLOR_FILTER_STRENGTHS,
+             "How far the color filter shifts the colors: 100% fully, lower a little. Off shows the game as it is "
+             "drawn.|Click the number (or press A) to type any from 0 to 100.", None),
             (SECTION, "ADVANCED AUDIO"),
             # (port/linux/src/dsound_sdl.c's stereo spread)
             ("STEREO SPREAD", "audio.stereo_spread", STEREO_SPREADS,
@@ -2921,7 +2938,9 @@ SETTINGS_ROW_WHEN = {
     "max_fps": "vsync=false",
     # (the headset's menus have no desktop pointer; the VR build never curves
     # its frames, nor draws through the Panini projection)
-    "menu_cursor": "!vr", "gamma": "!vr_build", "panini": "!vr_build", "panini_vertical": "!vr_build",
+    "menu_cursor": "!vr", "gamma": "!vr_build", "color_filter": "!vr_build+goat_menus",
+    "color_filter_strength": "!vr_build+goat_menus",
+    "panini": "!vr_build", "panini_vertical": "!vr_build",
     # (the VR build draws its eyes in 8 bits)
     "output_depth": "!vr_build",
     # (display.soft_particles: where the renderer draws it, Vulkan's;
@@ -2975,6 +2994,8 @@ SETTINGS_ROW_ENABLED = {
     "shadows": "!rt_lighting_on", "ambient_occlusion": "!rt_lighting_on",
     # (the flick's time while the flick stick is on)
     "flick_stick_time": "flick_stick=true",
+    # (the color filter's strength while a filter is chosen)
+    "color_filter_strength": "!color_filter=off",
     # (macOS's Metal and ProMotion set it: SET BY MACOS; its frame cap only
     # while it is on)
     "vrr": "!vrr_system",

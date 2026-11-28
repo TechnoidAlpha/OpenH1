@@ -46,8 +46,9 @@ host of 24 would not write and a guest of 24 has no room for. 26:
 CONTACT_SHADOWS (display.contact_shadows), which a host of 25 would refuse
 as a record it does not know. 27: GPUS (display.gpu's devices, Settings'
 GRAPHICS CARD), which a host of 26 would refuse so. 28: LT_LIGHTS (the
-light-transport pass's light list), which a host of 27 would refuse so */
-#define XGPU_STREAM_VERSION 28
+light-transport pass's light list), which a host of 27 would refuse so. 29:
+COLOR_FILTER, which a host of 28 would not know */
+#define XGPU_STREAM_VERSION 29
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
 /* and the picture at its own size after it, where there is one (loading_art.h's LOADING_ART_SOURCE_BYTES) */
 #define XGPU_STREAM_LOADING_ART_SOURCE_BYTES (1600u * 1200u * 4u)
@@ -375,6 +376,10 @@ enum
 	sent while the frames are recorded, for the replay's light-list unit
 	(xgpu_backend_lt_inputs); the backend takes no notice of it */
 	XGPU_STREAM_LT_INPUTS,
+	/* display.color_filter: the color-blind correction over the
+	frame as it is presented (value: xgpu_hdr.h's xgpu_hdr_color_filter_value,
+	0 none) */
+	XGPU_STREAM_COLOR_FILTER,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -396,7 +401,7 @@ struct xgpu_stream_frame_end
 };
 
 /* a record of one value: ANTI_ALIASING_PREPARE (smaa), TARGET_DELETE,
-TARGET_RESOLVE, PRESENT (the back buffer's target), PICTURE_POSITION, GAMMA, SHARP_UPSCALE, HDR_SDR_CURVE, HDR_PEAK_NITS, HDR_GAMUT, PASS_TIMES, VR_PASS, VR_TIMING
+TARGET_RESOLVE, PRESENT (the back buffer's target), PICTURE_POSITION, GAMMA, COLOR_FILTER, SHARP_UPSCALE, HDR_SDR_CURVE, HDR_PEAK_NITS, HDR_GAMUT, PASS_TIMES, VR_PASS, VR_TIMING
 (mark), PIPELINE (the id, XGPU_STREAM_PIPELINE_DEFINE's), VR_SKY (sky) */
 struct xgpu_stream_value
 {

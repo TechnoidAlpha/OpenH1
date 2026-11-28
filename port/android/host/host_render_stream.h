@@ -94,6 +94,9 @@ struct host_render_backend
 	void (*picture_top)(void *context, uint32_t top);
 	/* display.gamma: the setting (a float's bits), from the next present on */
 	void (*gamma)(void *context, uint32_t gamma);
+	/* display.color_filter: the setting (xgpu_hdr_color_filter_value's;
+	0 none), from the next present on; NULL where the backend has none */
+	void (*color_filter)(void *context, uint32_t value);
 	/* display.render_scale: a smaller frame scaled up sharply (1) or
 	smoothly (0), from the next present on */
 	void (*sharp_upscale)(void *context, uint32_t sharp);

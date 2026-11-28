@@ -234,6 +234,8 @@ static struct
 	(nil: none), and the setting (a float's bits; 0 or 1: none) */
 	id<MTLRenderPipelineState> sdr_pipeline;
 	_Atomic uint32_t gamma;
+	/* display.color_filter's setting (xgpu_hdr_color_filter_value's; 0 none) */
+	_Atomic uint32_t color_filter;
 	_Atomic int hdr_active, hdr_mode, hdr_paper_white_nits, hdr_paper_white, hdr_ui_nits;
 	/* display.hdr_sdr_curve's setting (XGPU_HDR_SDR_CURVE_*) */
 	_Atomic int hdr_sdr_curve;
@@ -561,6 +563,11 @@ void host_metal_hdr_frame(struct xgpu_hdr_frame *frame)
 void host_metal_gamma(float gamma)
 {
 	atomic_store(&presentation.gamma, float_bits(gamma));
+}
+
+void host_metal_color_filter(uint32_t value)
+{
+	atomic_store(&presentation.color_filter, value);
 }
 
 /* display.gamma's power for an SDR drawable (one over the setting), or 0
@@ -1198,15 +1205,16 @@ static void present_draw(id<MTLRenderCommandEncoder> encoder, id<CAMetalDrawable
 		uniforms.window[3] = frame.output == XGPU_HDR_OUTPUT_SDR ? 0.0f : frame.black;
 		uniforms.gamut[0] = frame.output != XGPU_HDR_OUTPUT_SDR && frame.gamut ? 1.0f : 0.0f;
 		uniforms.gamut[1] = frame.gamut_target;
+		(void)xgpu_hdr_color_filter_rows(atomic_load(&presentation.color_filter), uniforms.filter);
 		[encoder setRenderPipelineState:presentation.edr_pipeline];
 		[encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	}
 	else if (drawable.texture.pixelFormat == MTLPixelFormatBGRA8Unorm && presentation.sdr_pipeline &&
-		(gamma_power() > 0.0f || picture.pixelFormat == MTLPixelFormatRGBA16Float ||
+		(gamma_power() > 0.0f || atomic_load(&presentation.color_filter) || picture.pixelFormat == MTLPixelFormatRGBA16Float ||
 		picture.pixelFormat == MTLPixelFormatRGBA16Unorm || area_scaled(picture, viewport)))
 	{
-		/* display.gamma, or a half-float or 16-bit frame (display.hdr "on"
+		/* display.gamma or display.color_filter, or a half-float or 16-bit frame (display.hdr "on"
 		over SDR, display.output_depth): the frame curved and dithered to 8
 		bits as it is drawn into the SDR layer (no pass of its own: this is
 		the frame's last, #1108); a frame larger than the viewport, scaled
@@ -1226,6 +1234,7 @@ static void present_draw(id<MTLRenderCommandEncoder> encoder, id<CAMetalDrawable
 		uniforms.hdr[2] = (float)XGPU_HDR_OUTPUT_SDR;
 		uniforms.window[1] = 255.0f;
 		uniforms.window[2] = power > 0.0f ? power : 1.0f;
+		(void)xgpu_hdr_color_filter_rows(atomic_load(&presentation.color_filter), uniforms.filter);
 		[encoder setRenderPipelineState:presentation.sdr_pipeline];
 		[encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

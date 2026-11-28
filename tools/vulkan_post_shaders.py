@@ -94,8 +94,9 @@ SAMPLER = re.compile(r"^uniform sampler2D (\w+);\n", re.M)
 # and tangents in display.panini's; gamut, display.hdr_gamut's, in the
 # encoding's)
 # (and display.temporal_aa's motion passes' reproject0 to reproject3 and motion)
+# (and display.color_filter's rows, filter0 to filter2, in the encoding's)
 UNIFORMS = ("metrics", "bounds", "hdr", "window", "panini", "tangents", "gamut", "reproject0", "reproject1",
-            "reproject2", "reproject3", "motion")
+            "reproject2", "reproject3", "motion", "filter0", "filter1", "filter2")
 # the fragment programs, in xgpu_vulkan_post_shaders.h's order
 PROGRAMS = ("fxaa", "smaa_edges", "smaa_weights", "smaa_blend", "rotate", "hdr_tone_map", "hdr_tone_map_ms",
             "hdr_encode", "panini", "motion_resolve", "motion_view", "loading", "loading_caption",

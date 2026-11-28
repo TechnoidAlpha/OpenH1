@@ -170,7 +170,19 @@
 			<choice shown="TRAD. CHINESE" value="chinese"/>
 			<choice shown="SIMP. CHINESE" value="chinese_simplified"/>
 		</row>
-		<section key="section_3" title="ADVANCED AUDIO"/>
+		<section key="section_3" title="COLOR FILTER"/>
+		<row key="color_filter" kind="choice" setting="display.color_filter" label="COLOR FILTER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="protan deutan tritan" when="!vr_build+goat_menus">
+			<help>Shifts the colors the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="PROTAN" value="protan"/>
+			<choice shown="DEUTAN" value="deutan"/>
+			<choice shown="TRITAN" value="tritan"/>
+		</row>
+		<row key="color_filter_strength" kind="slider" setting="display.color_filter_strength" label="FILTER STRENGTH" crumb="AUDIO › SUBTITLES &amp; MORE" when="!vr_build+goat_menus" enabled="!color_filter=off" least="0" most="100" step="5" typed_least="0" typed_most="100" whole="true">
+			<help>How far the color filter shifts the colors: 100% fully, lower a little. Off shows the game as it is drawn.</help>
+			<note>Click the number (or press A) to type any from 0 to 100.</note>
+		</row>
+		<section key="section_6" title="ADVANCED AUDIO"/>
 		<row key="stereo_spread" kind="slider" setting="audio.stereo_spread" label="STEREO SPREAD" crumb="AUDIO › SUBTITLES &amp; MORE" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
 			<help>How wide stereo sounds from mods and custom maps are heard: left and right from either side, narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.</help>
 		</row>
