@@ -73,6 +73,16 @@ plate, which a row not enabled's words are taken two thirds of the way to;
 a row's pin mark: its radius, its room before the cells, its hollow ring
 and its fill */
 #define TALL_PLATE_STEP 29
+/* a table of scroll="pixel"'s (its rows scrolled by the pixel): its rows'
+cut past their window (room for the focused plate's ring), how far a row
+scrolled part past an end fades in from nothing there, and its thumb: its
+gap from the rows, its width, its least height and its colour (ARGB) */
+#define TALL_ROWS_CUT_OVER 2
+#define TALL_ROWS_FADE 8.0f
+#define TALL_THUMB_GAP 3.0f
+#define TALL_THUMB_WIDTH 2.0f
+#define TALL_THUMB_LEAST 16.0f
+#define TALL_THUMB_COLOR 0xAA2299FFUL
 #define TALL_PLATE_CELLS_X 14
 #define TALL_PLATE_RADIUS 10.0f
 #define TALL_PLATE_FILL 0x99000021UL
@@ -511,6 +521,16 @@ struct screen_tall
 	struct widget_instance *table_bar;
 	struct screen_prompt table_button;
 	struct menu_table_view view;
+	/* (a table of scroll="pixel" whose source steps its rows: a row slot
+	more than fit, partly in view at the foot as it scrolls; its rows drawn
+	up by shift; the last frame's time; its thumb held, and the pointer's y
+	and the thumb's top at the press) */
+	boolean scrolls;
+	short shift;
+	unsigned long frame_at;
+	boolean thumb_held, pointer_was_held;
+	short thumb_y0;
+	real thumb_top0;
 	/* its lanes: how many, the rows each has, and each one's block, panel,
 	title and detail; the panel across them all, while a lane's label has
 	no value (one lane then) */
@@ -1281,6 +1301,15 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 		tall->row_count = (short)MIN(TALL_MAXIMUM_ROWS, (tall_rows_bottom(tall) - tall->rows_y +
 			tall->row_step - tall->row_height) / tall->row_step);
 	}
+	/* (a table of scroll="pixel" whose source steps its rows: a slot more
+	than fit, partly in view at the foot as the rows scroll) */
+	tall->scrolls = tall->plates && !tall->listing && tall->table->scroll == MENU_SCREEN_SCROLL_PIXEL &&
+		tall->source && tall->source->step;
+	tall->shift = 0;
+	tall->frame_at = 0;
+	tall->thumb_held = FALSE;
+	if (tall->scrolls)
+		tall->row_count = (short)MIN(TALL_MAXIMUM_ROWS, tall->row_count + 1);
 	/* (a pop-up's: its most rows, in the middle; tall_list_frame moves them
 	and its bar by how many it lists) */
 	if (tall->listing)
@@ -2818,6 +2847,142 @@ static boolean tall_control_frame(struct screen_tall *tall, struct screen_row_wi
 	return TRUE;
 }
 
+/* whether a place on the screen is over a table of scroll="pixel"'s rows
+window: across its first row, from the window's top to its foot */
+static boolean tall_rows_over(struct screen_tall *tall, short x, short y)
+{
+	struct screen_box *box = tall->row_count ? tall_box_of(tall, tall->rows[0].row) : NULL;
+
+	return box && x >= box->at_x && x < box->at_x + tall_width(tall, tall->rows[0].row) && y >= tall->rows_y &&
+		y < tall_rows_bottom(tall);
+}
+
+/* a table of scroll="pixel"'s thumb, in the screen's units: its x, its top
+along its track (the rows window, from its top), its height and the
+track's; FALSE while its rows fit in the window (no thumb) */
+static boolean tall_thumb_place(struct screen_tall *tall, real *x, real *top, real *height, real *track)
+{
+	struct menu_table_view const *view = &tall->view;
+	struct screen_box *box = tall->row_count ? tall_box_of(tall, tall->rows[0].row) : NULL;
+	real most = view->content - view->window;
+
+	if (!tall->scrolls || !box || view->step <= 0.0f || most <= 0.0f)
+		return FALSE;
+	*track = view->window;
+	*height = MAX(TALL_THUMB_LEAST, *track * view->window / view->content);
+	*top = (*track - *height) * PIN(view->offset / most, 0.0f, 1.0f);
+	*x = (real)(box->at_x + tall_width(tall, tall->rows[0].row)) + TALL_THUMB_GAP;
+	return TRUE;
+}
+
+/* a table of scroll="pixel"'s thumb taken by a left press on it or on its
+track (the thumb's middle then under the pointer), then dragged until let
+go: the view put where the thumb is (its source's scroll_to) */
+static void tall_thumb_frame(struct screen_tall *tall, struct menu_table_view const *view)
+{
+	short pointer_x, pointer_y;
+	boolean held = FALSE;
+	boolean read = ui_widget_port_pointer_place(&pointer_x, &pointer_y, &held);
+	boolean pressed = read && held && !tall->pointer_was_held;
+	real x, top, height, track, range;
+
+	tall->pointer_was_held = read && held;
+	if (!read || !held || !tall_thumb_place(tall, &x, &top, &height, &track))
+	{
+		tall->thumb_held = FALSE;
+		return;
+	}
+	if (!tall->thumb_held)
+	{
+		real along = (real)(pointer_y - tall->rows_y);
+
+		/* (pressed there: not a press that began elsewhere and came) */
+		if (!pressed || (real)pointer_x < x - TALL_THUMB_GAP ||
+			(real)pointer_x >= x + TALL_THUMB_WIDTH + TALL_THUMB_GAP || along < 0.0f || along >= track)
+		{
+			return;
+		}
+		tall->thumb_held = TRUE;
+		tall->thumb_y0 = pointer_y;
+		tall->thumb_top0 = along >= top && along < top + height ? top : along - height / 2.0f;
+	}
+	range = track - height;
+	if (range > 0.0f)
+		tall->source->scroll_to(PIN(tall->thumb_top0 + (real)(pointer_y - tall->thumb_y0), 0.0f, range) / range *
+			(view->content - view->window));
+}
+
+/* a table of scroll="pixel"'s thumb, drawn with its body, under its rows */
+static void tall_thumb_draw(struct screen_tall *tall, struct widget_instance const *body, point2d offset)
+{
+	struct screen_box *box = tall_box_of(tall, body);
+	real x, top, height, track, base;
+
+	if (!box || !tall_thumb_place(tall, &x, &top, &height, &track))
+		return;
+	base = (real)(offset.y + body->vertical_offset - box->at_y + tall->rows_y);
+	menu_shape_caret((real)(offset.x + body->horizontal_offset - box->at_x) + x, base + top, base + top + height,
+		TALL_THUMB_WIDTH, TALL_THUMB_COLOR);
+}
+
+/* a table of scroll="pixel"'s rows after they are placed: drawn up by the
+view's shift, and each row's words and pictures faded by how much of it is
+past the window's top or foot (its plate and controls fade by their band,
+tall_rounded) */
+static void tall_rows_scroll(struct screen_tall *tall)
+{
+	short index;
+	short low = tall->rows_y, high = tall_rows_bottom(tall);
+
+	tall->shift = (short)(tall->view.shift + 0.5f);
+	for (index = 0; index < tall->row_count; index++)
+	{
+		struct widget_instance *row = tall->rows[index].row;
+		struct screen_box *box = row ? tall_box_of(tall, row) : NULL;
+		short top, past;
+
+		if (!box)
+			continue;
+		row->vertical_offset = (short)(row->vertical_offset - tall->shift);
+		top = (short)(box->at_y - tall->shift);
+		past = (short)MAX(MAX(low - top, top + tall->row_height - high), 0);
+		row->alpha_modifier = PIN(1.0f - (real)past / (real)MAX(tall->row_height, 1), 0.0f, 1.0f);
+	}
+}
+
+/* a row of a table of scroll="pixel" about to be drawn (at offset, its
+parent's place): its cut to the rows window, with the window's place kept
+for its shapes' band (tall_rounded) until it is drawn */
+static struct
+{
+	boolean on;
+	real low, high;
+} tall_band;
+
+static boolean tall_rows_cut(struct screen_tall *tall, struct widget_instance const *widget, point2d offset,
+	rectangle2d *cut)
+{
+	struct screen_box *box, *parent;
+	short index, top;
+
+	if (!tall->scrolls || !widget)
+		return FALSE;
+	for (index = 0; index < tall->row_count && tall->rows[index].row != widget; index++)
+		;
+	if (index >= tall->row_count || !(box = tall_box_of(tall, widget)))
+		return FALSE;
+	parent = box->parent != NONE ? &tall->boxes[box->parent] : NULL;
+	top = (short)(offset.y + tall->rows_y - (parent ? parent->at_y : 0));
+	cut->x0 = SHORT_MIN;
+	cut->x1 = SHORT_MAX;
+	cut->y0 = (short)(top - TALL_ROWS_CUT_OVER);
+	cut->y1 = (short)(top + tall_rows_bottom(tall) - tall->rows_y + TALL_ROWS_CUT_OVER);
+	tall_band.on = TRUE;
+	tall_band.low = (real)cut->y0;
+	tall_band.high = (real)cut->y1;
+	return TRUE;
+}
+
 static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *screen)
 {
 	struct menu_table_view *view = &tall->view;
@@ -2839,8 +3004,30 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 	view->lanes = tall->lanes;
 	view->chosen = NONE;
 	view->focus = NONE;
+	view->pointer = -1.0f;
+	/* (a table of scroll="pixel": its pitch, its window, the time since the
+	last frame, and the pointer's y in the window while the pointer moved
+	the focus last) */
+	if (tall->scrolls)
+	{
+		unsigned long now = ui_widget_port_milliseconds();
+		short pointer_x, pointer_y;
+		boolean held;
+
+		view->step = (float)tall->row_step;
+		view->window = (float)(tall_rows_bottom(tall) - tall->rows_y);
+		view->elapsed = tall->frame_at ? (long)MIN(now - tall->frame_at, 1000UL) : 0;
+		tall->frame_at = now;
+		if (ui_widget_port_pointer_place(&pointer_x, &pointer_y, &held) && ui_widget_port_pointer_focused() &&
+			!tall->thumb_held && tall_rows_over(tall, pointer_x, pointer_y))
+		{
+			view->pointer = (float)(pointer_y - tall->rows_y);
+		}
+	}
 	if (tall->source)
 		tall->source->update(view);
+	if (tall->scrolls && tall->source->scroll_to)
+		tall_thumb_frame(tall, view);
 	if (view->focus != NONE && view->focus >= 0 && view->focus < tall->row_count && tall->rows[view->focus].row)
 	{
 		tall->rows[view->focus].row->visible = TRUE;
@@ -3775,6 +3962,10 @@ static void tall_frame(struct screen_open *open)
 		}
 	}
 	tall_place(tall, screen);
+	/* (a table of scroll="pixel"'s rows: drawn up by its view's shift,
+	faded past its window) */
+	if (tall->scrolls)
+		tall_rows_scroll(tall);
 	/* (the panel's Spartan and pictures: in the middle of the panel as wide
 	as it is now, at their lines' places; the Spartan in its color now) */
 	if (tall->panel_widget)
@@ -3834,6 +4025,8 @@ long halo_screen_width(void);
 /* (port/linux/game/menu_shapes.c) */
 void menu_shape_rounded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
 	pixel32 color);
+void menu_shape_rounded_box_band(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
+	pixel32 color, real band_y0, real band_y1, real fade_low, real fade_high);
 void menu_shape_shaded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 top, pixel32 bottom,
 	pixel32 color);
 
@@ -3852,12 +4045,29 @@ static void tall_list_box_draw(struct screen_tall const *tall, real x0, real y0,
 cells: one rounded box, the focused one's ringed; a change waiting's bar at
 its left, its pin mark before its cells; a heading none. A pop-up's box
 behind them all, with its first row */
+/* a rounded box of a table's row (menu_shape_rounded_box): while a row of a
+table of scroll="pixel" is drawn, cut to its rows window and faded in from
+nothing at an end of the window the box is past (tall_rows_cut) */
+static void tall_rounded(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill, pixel32 color)
+{
+	if (!tall_band.on)
+	{
+		menu_shape_rounded_box(x0, y0, x1, y1, radius, edge, fill, color);
+		return;
+	}
+	menu_shape_rounded_box_band(x0, y0, x1, y1, radius, edge, fill, color, tall_band.low, tall_band.high,
+		y0 < tall_band.low ? TALL_ROWS_FADE : 0.0f, y1 > tall_band.high ? TALL_ROWS_FADE : 0.0f);
+}
+
 static void tall_plate_draw(struct screen_tall *tall, struct widget_instance const *widget, point2d offset)
 {
 	short index;
 
 	if (!tall->plates || !widget)
 		return;
+	/* (a table of scroll="pixel"'s thumb, with its body, under its rows) */
+	if (widget == tall->body && tall->scrolls)
+		tall_thumb_draw(tall, widget, offset);
 	if (tall->listing && widget == tall->empty && widget->visible)
 	{
 		real x0 = (real)(offset.x + widget->horizontal_offset), y0 = (real)(offset.y + widget->vertical_offset);
@@ -3882,19 +4092,19 @@ static void tall_plate_draw(struct screen_tall *tall, struct widget_instance con
 		if (row->headed)
 			return;
 		focused = tall->body->focused_child == row->row;
-		menu_shape_rounded_box(x0, y0, x1, y1, TALL_PLATE_RADIUS, focused ? TALL_PLATE_EDGE : 0.0f,
+		tall_rounded(x0, y0, x1, y1, TALL_PLATE_RADIUS, focused ? TALL_PLATE_EDGE : 0.0f,
 			focused ? TALL_PLATE_FOCUSED : TALL_PLATE_FILL, TALL_PLATE_RING);
 		if (row->edited)
-			menu_shape_rounded_box(x0 + TALL_PLATE_BAR_X, y0 + TALL_PLATE_BAR_INSET,
+			tall_rounded(x0 + TALL_PLATE_BAR_X, y0 + TALL_PLATE_BAR_INSET,
 				x0 + TALL_PLATE_BAR_X + TALL_PLATE_BAR_WIDTH, y1 - TALL_PLATE_BAR_INSET, 1.0f, 0.0f, TALL_PLATE_RING,
 				TALL_PLATE_RING);
 		middle = (y0 + y1) * 0.5f;
 		if (row->pin == 2)
-			menu_shape_rounded_box(x0 + TALL_PLATE_CELLS_X - TALL_PLATE_PIN_RADIUS, middle - TALL_PLATE_PIN_RADIUS,
+			tall_rounded(x0 + TALL_PLATE_CELLS_X - TALL_PLATE_PIN_RADIUS, middle - TALL_PLATE_PIN_RADIUS,
 				x0 + TALL_PLATE_CELLS_X + TALL_PLATE_PIN_RADIUS, middle + TALL_PLATE_PIN_RADIUS, TALL_PLATE_PIN_RADIUS,
 				0.0f, TALL_PLATE_PIN_FILLED, TALL_PLATE_PIN_FILLED);
 		else if (row->pin == 1)
-			menu_shape_rounded_box(x0 + TALL_PLATE_CELLS_X - TALL_PLATE_PIN_RADIUS, middle - TALL_PLATE_PIN_RADIUS,
+			tall_rounded(x0 + TALL_PLATE_CELLS_X - TALL_PLATE_PIN_RADIUS, middle - TALL_PLATE_PIN_RADIUS,
 				x0 + TALL_PLATE_CELLS_X + TALL_PLATE_PIN_RADIUS, middle + TALL_PLATE_PIN_RADIUS, TALL_PLATE_PIN_RADIUS,
 				1.0f, 0, TALL_PLATE_PIN_HOLLOW);
 		return;
@@ -3927,7 +4137,7 @@ static void tall_symbol_draw(struct screen_tall *tall, struct widget_instance co
 			height = (real)(TALL_SYMBOL_BOTTOM - TALL_SYMBOL_TOP);
 			width = MAX((real)row->symbol_width[column_index] + 2.0f * TALL_SYMBOL_INSET, height);
 			argb = (pixel32)((fill & 0xFFUL) << 24 | fill >> 8);
-			menu_shape_rounded_box(x - TALL_SYMBOL_INSET, y + TALL_SYMBOL_TOP, x - TALL_SYMBOL_INSET + width,
+			tall_rounded(x - TALL_SYMBOL_INSET, y + TALL_SYMBOL_TOP, x - TALL_SYMBOL_INSET + width,
 				y + TALL_SYMBOL_BOTTOM, row->symbol_shape[column_index] ? 3.0f : height * 0.5f, 1.0f, argb, argb);
 		}
 	}
@@ -3975,7 +4185,7 @@ static void tall_control_draw(struct screen_tall *tall, struct widget_instance c
 				real top = (real)(offset.y + widget->vertical_offset) +
 					(real)(row->control_line[column_index] - TALL_CONTROL_PIP_HEIGHT) * 0.5f;
 
-				menu_shape_rounded_box(at, top, at + TALL_CONTROL_PIP_WIDTH, top + TALL_CONTROL_PIP_HEIGHT,
+				tall_rounded(at, top, at + TALL_CONTROL_PIP_WIDTH, top + TALL_CONTROL_PIP_HEIGHT,
 					TALL_CONTROL_PIP_HEIGHT * 0.5f, 1.0f, row->control_value[column_index] > 0 ?
 					(pixel32)(alpha << 24 | TALL_CONTROL_BLUE) : 0, (pixel32)(alpha << 24 | TALL_CONTROL_BLUE));
 				continue;
@@ -4002,9 +4212,9 @@ static void tall_control_draw(struct screen_tall *tall, struct widget_instance c
 				/* (filled to its value, none at its least: one box, its
 				corners no rounder than half its length) */
 				if (value > 0)
-					menu_shape_rounded_box(x0, y0, filled, y1, MIN(TALL_CONTROL_RADIUS, (filled - x0) * 0.5f), 0.0f,
+					tall_rounded(x0, y0, filled, y1, MIN(TALL_CONTROL_RADIUS, (filled - x0) * 0.5f), 0.0f,
 						fill, 0);
-				menu_shape_rounded_box(x0, y0, x1, y1, TALL_CONTROL_RADIUS, 2.0f, 0, ring);
+				tall_rounded(x0, y0, x1, y1, TALL_CONTROL_RADIUS, 2.0f, 0, ring);
 				if (mark != NONE)
 				{
 					real at = x0 + (x1 - x0) * (real)PIN(mark, 0, 1000) / 1000.0f;
@@ -4012,7 +4222,7 @@ static void tall_control_draw(struct screen_tall *tall, struct widget_instance c
 						TALL_CONTROL_BLUE);
 
 					at = PIN(at, x0 + 2.0f, x1 - 3.0f);
-					menu_shape_rounded_box(at, y0 + 5.0f, at + 1.0f, y0 + 12.0f, 0.0f, 0.0f, notch, 0);
+					tall_rounded(at, y0 + 5.0f, at + 1.0f, y0 + 12.0f, 0.0f, 0.0f, notch, 0);
 				}
 			}
 			else if (control == MENU_TABLE_CONTROL_SEGMENTS)
@@ -4028,16 +4238,16 @@ static void tall_control_draw(struct screen_tall *tall, struct widget_instance c
 					real from = x0 + (x1 - x0) * (real)chosen / (real)count;
 					real to = x0 + (x1 - x0) * (real)(chosen + 1) / (real)count;
 
-					menu_shape_rounded_box(from, y0, to, y1, chosen == 0 || chosen == count - 1 ?
+					tall_rounded(from, y0, to, y1, chosen == 0 || chosen == count - 1 ?
 						TALL_CONTROL_RADIUS : 0.0f, 2.0f, (pixel32)(alpha << 24 | TALL_CONTROL_CHOSEN),
 						(pixel32)(alpha << 24 | TALL_CONTROL_CHOSEN_RING));
 				}
-				menu_shape_rounded_box(x0, y0, x1, y1, TALL_CONTROL_RADIUS, 1.0f, 0, ring);
+				tall_rounded(x0, y0, x1, y1, TALL_CONTROL_RADIUS, 1.0f, 0, ring);
 				for (segment = 1; segment < count; segment++)
 				{
 					real at = x0 + (x1 - x0) * (real)segment / (real)count;
 
-					menu_shape_rounded_box(at, y0 + 1.0f, at + 1.0f, y1 - 1.0f, 0.0f, 0.0f, ring, 0);
+					tall_rounded(at, y0 + 1.0f, at + 1.0f, y1 - 1.0f, 0.0f, 0.0f, ring, 0);
 				}
 			}
 		}

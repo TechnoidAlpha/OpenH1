@@ -721,6 +721,8 @@ the game's drawing, then each child from where its parent puts them, the
 focused one drawn focused (and with the plasma, in a list) */
 static void engine_draw(struct engine_screen *screen, struct widget_instance *widget, rectangle2d *clip,
 	point2d offset, boolean focus, boolean nifty);
+static void engine_draw_node(struct engine_screen *screen, struct widget_instance *widget, rectangle2d *clip,
+	point2d offset, boolean focus, boolean nifty);
 
 /* a scrolled settings list's rows, each in the rows' room (cut to it, its
 tap targets too; one wholly out of it not drawn), and the scroll's track at
@@ -783,6 +785,42 @@ static void engine_draw_rows(struct engine_screen *screen, struct widget_instanc
 }
 
 static void engine_draw(struct engine_screen *screen, struct widget_instance *widget, rectangle2d *clip,
+	point2d offset, boolean focus, boolean nifty)
+{
+	struct widget_instance *child;
+	point2d children_offset;
+	boolean children;
+	boolean rows;
+	rectangle2d cut;
+	long first = 0;
+	/* (a hand-written screen's row cut to its rows window, a table of
+	scroll="pixel"'s: its words clipped to it, its pictures, shapes and tap
+	targets cut to it) */
+	boolean cutting = screen->hand_written && menu_screen_widget_cut(widget, offset, &cut);
+
+	if (cutting)
+	{
+		if (clip)
+		{
+			cut.x0 = (short)MAX(cut.x0, clip->x0);
+			cut.y0 = (short)MAX(cut.y0, clip->y0);
+			cut.x1 = (short)MIN(cut.x1, clip->x1);
+			cut.y1 = (short)MIN(cut.y1, clip->y1);
+		}
+		clip = &cut;
+		first = ui_widget_port_targets_noted();
+		ui_widget_port_cut_set(&cut);
+	}
+	engine_draw_node(screen, widget, clip, offset, focus, nifty);
+	if (cutting)
+	{
+		ui_widget_port_cut_set(NULL);
+		ui_widget_port_targets_clip(first, &cut);
+		menu_screen_widget_uncut();
+	}
+}
+
+static void engine_draw_node(struct engine_screen *screen, struct widget_instance *widget, rectangle2d *clip,
 	point2d offset, boolean focus, boolean nifty)
 {
 	struct widget_instance *child;
@@ -1091,6 +1129,10 @@ static boolean engine_move(struct widget_instance *widget, long flags, struct ev
 	}
 	if (!vertical && !horizontal)
 		return FALSE;
+	/* (a hand-written table of scroll="pixel"'s rows: its source steps its
+	row, menu_screen.c) */
+	if (vertical && menu_screen_widget_steps(widget, vertical))
+		return TRUE;
 	if (vertical && TEST_FLAG(flags, ENGINE_UP_DOWN_TABS_CHILDREN_BIT) && widget->focused_child)
 	{
 		engine_tab(widget, vertical > 0);

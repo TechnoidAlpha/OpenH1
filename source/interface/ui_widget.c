@@ -8948,7 +8948,7 @@ item (its place and when), for a slider (menu_functions.c's settings
 slider: a click on its track sets it, the mouse held drags it) */
 static boolean ui_widget_port_pointer_active;
 static boolean ui_widget_port_pointer_held;
-static short ui_widget_port_pointer_x;
+static short ui_widget_port_pointer_x, ui_widget_port_pointer_y;
 static short ui_widget_port_click_x, ui_widget_port_click_y;
 static unsigned long ui_widget_port_click_time;
 static boolean ui_widget_port_click_taken = TRUE;
@@ -8965,6 +8965,21 @@ boolean ui_widget_port_pointer(
 	*x = ui_widget_port_pointer_x;
 
 	return ui_widget_port_pointer_active && ui_widget_port_pointer_held;
+}
+
+/* port: the pointer's place on the menus (x and y) and whether its left
+button is held, while it is over them (FALSE: no pointer); a table of
+scroll="pixel"'s rows and thumb (port/linux/game/menu_screen_tall.inc) */
+boolean ui_widget_port_pointer_place(
+	short *x,
+	short *y,
+	boolean *held)
+{
+	*x = ui_widget_port_pointer_x;
+	*y = ui_widget_port_pointer_y;
+	*held = ui_widget_port_pointer_held;
+
+	return ui_widget_port_pointer_active;
 }
 
 /* the latest click on an item, once, if it was at most a quarter of a
@@ -9079,6 +9094,7 @@ static void ui_widgets_process_mouse(
 	{
 		ui_widget_port_pointer_held = pointer.left_held != 0;
 		ui_widget_port_pointer_x = pointer.x;
+		ui_widget_port_pointer_y = pointer.y;
 	}
 	if (pointer_active && ui_debug_targets_enabled())
 	{
@@ -9150,6 +9166,14 @@ static void ui_widgets_process_mouse(
 		}
 		if (pointer.touch && ui_widget_port_finger_taken)
 			pointer.wheel_steps = 0;
+		/* port: the wheel over a hand-written table of scroll="pixel"'s
+		rows scrolls its view, its focus as it was
+		(port/linux/game/menu_screen.c) */
+		if (pointer.wheel_steps && !pointer.touch && ui_mouse_menu() &&
+			menu_screen_wheel(ui_mouse_menu(), -pointer.wheel_steps, pointer.x, pointer.y))
+		{
+			pointer.wheel_steps = 0;
+		}
 		if (pointer.wheel_steps && ui_mouse_menu())
 		{
 			boolean touch = pointer.touch != 0;

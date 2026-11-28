@@ -25,6 +25,8 @@ Only what this machine draws: nothing is sent.
 #include "rasterizer/rasterizer.h"
 #include "scenario/scenario.h"
 
+#include "menu_shape_band.h"
+
 #include <math.h>
 
 /* port/linux/src/d3d8_device.c: the display's pixels for each of the 480
@@ -37,6 +39,8 @@ void menu_shape_rounded_box_pixels(real x0, real y0, real x1, real y1, real radi
 	pixel32 color);
 void menu_shape_rounded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
 	pixel32 color);
+void menu_shape_rounded_box_band(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
+	pixel32 color, real band_y0, real band_y1, real fade_low, real fade_high);
 void menu_shape_shaded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 top, pixel32 bottom,
 	pixel32 color);
 void menu_shape_rounded_picture(struct bitmap_data *bitmap, real x0, real y0, real x1, real y1, real u0, real v0,
@@ -50,6 +54,12 @@ real menu_shape_pixels(void);
 /* (where the screen's unit 0 falls, in its units: the Xbox's pixels'
 centres, rasterizer_xbox_dynavobgeom.c) */
 #define MENU_SHAPE_PIXEL_ORIGIN 0.5f
+
+/* ---------- private variables */
+
+/* the band a menu_shape_rounded_box_band's quadrilaterals are cut to and
+faded in by, in the display's pixels, while it draws (NULL otherwise) */
+static struct menu_shape_band const *menu_shape_band_now = NULL;
 
 /* ---------- private code */
 
@@ -101,7 +111,7 @@ static pixel32 menu_shape_shaded(struct menu_shape_texture const *texture, real 
 
 /* a quadrilateral, its corners in the display's pixels and their colours,
 the colours blended between them, of the white texture or a picture's */
-static void menu_shape_quad(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+static void menu_shape_quad_draw(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
 	real const x[4], real const y[4], pixel32 const color[4])
 {
 	struct rasterizer_dynamic_screen_geometry_parameters parameters;
@@ -125,6 +135,45 @@ static void menu_shape_quad(struct bitmap_data *white, struct menu_shape_texture
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_cinematics;
 	rasterizer_psuedo_dynamic_screen_quad_draw(&parameters, vertices);
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
+}
+
+/* a quadrilateral (menu_shape_quad_draw), cut to the band being drawn to and
+faded in at its ends where there is one (menu_shape_band_split): each piece
+drawn as quadrilaterals fanned from its first corner, the last one's last two
+corners the same where it has an odd number */
+static void menu_shape_quad(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+	real const x[4], real const y[4], pixel32 const color[4])
+{
+	float px[3][MENU_SHAPE_BAND_CORNERS], py[3][MENU_SHAPE_BAND_CORNERS];
+	unsigned long pc[3][MENU_SHAPE_BAND_CORNERS];
+	short made[3], pieces, piece, first;
+
+	if (!menu_shape_band_now)
+	{
+		menu_shape_quad_draw(white, texture, pixels, x, y, color);
+		return;
+	}
+	pieces = menu_shape_band_split(menu_shape_band_now, x, y, color, 4, px, py, pc, made);
+	for (piece = 0; piece < pieces; piece++)
+	{
+		for (first = 1; first + 1 < made[piece]; first += 2)
+		{
+			short last = (short)MIN(first + 2, made[piece] - 1);
+			real qx[4], qy[4];
+			pixel32 qc[4];
+			short corner;
+
+			for (corner = 0; corner < 4; corner++)
+			{
+				short from = corner == 0 ? 0 : corner == 3 ? last : (short)(first + corner - 1);
+
+				qx[corner] = px[piece][from];
+				qy[corner] = py[piece][from];
+				qc[corner] = pc[piece][from];
+			}
+			menu_shape_quad_draw(white, texture, pixels, qx, qy, qc);
+		}
+	}
 }
 
 static void menu_shape_rectangle(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
@@ -307,6 +356,38 @@ void menu_shape_rounded_box(
 		edge > 0.0f ? MAX(floorf(edge * pixels + 0.5f), 1.0f) : 0.0f,
 		fill,
 		color);
+}
+
+/* a box in the screen's units, as menu_shape_rounded_box draws it, cut to
+the band from band_y0 to band_y1 (a table's rows window, scroll="pixel") and
+faded in from nothing over fade_low units at its top and fade_high at its
+bottom (0 for none: a row scrolled part past the window's edge fades there) */
+void menu_shape_rounded_box_band(
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	real radius,
+	real edge,
+	pixel32 fill,
+	pixel32 color,
+	real band_y0,
+	real band_y1,
+	real fade_low,
+	real fade_high)
+{
+	real pixels = menu_shape_pixels();
+	struct menu_shape_band band;
+
+	band.low = menu_shape_pixel_edge(band_y0, pixels);
+	band.high = menu_shape_pixel_edge(band_y1, pixels);
+	band.fade_low = fade_low > 0.0f ? fade_low * pixels : 0.0f;
+	band.fade_high = fade_high > 0.0f ? fade_high * pixels : 0.0f;
+	if (band.high <= band.low)
+		return;
+	menu_shape_band_now = &band;
+	menu_shape_rounded_box(x0, y0, x1, y1, radius, edge, fill, color);
+	menu_shape_band_now = NULL;
 }
 
 /* a box in the screen's units, as menu_shape_rounded_box draws it, its fill

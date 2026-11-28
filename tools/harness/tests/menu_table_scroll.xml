@@ -1,0 +1,10 @@
+<!-- A tall screen with a <table style="plate" scroll="pixel"> (test_menu_scroll.py and
+test_menu_shape_band.py test its helpers), for a local run: Profile Color's rows scrolled by
+the pixel, eased to the d-pad's step and the wheel, cut and faded at the window's ends, the
+thumb at their right. -->
+<screen name="menu-table-scroll">
+	<table source="profile.colors" style="plate" scroll="pixel" do="profile color">
+		<column id="swatch" label="COLOR" width="180"/>
+		<column id="name" label="NAME" width="180"/>
+	</table>
+</screen>

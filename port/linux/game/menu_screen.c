@@ -83,6 +83,8 @@ short ui_widget_port_foot_lift(void);
 int ui_widget_port_touch_menus(void);
 boolean ui_widget_port_hover_focused(void);
 boolean ui_widget_port_take_click(short *x, short *y);
+boolean ui_widget_port_pointer_place(short *x, short *y, boolean *held);
+void menu_shape_caret(real x, real y0, real y1, real width, pixel32 color);
 /* (menu_functions.c: the server browser's actions, for the hand-written
 browser's) */
 boolean pc_menu_browser_tab(char const *word);
@@ -2609,6 +2611,56 @@ static void screen_sticks_frame(struct screen_open *open)
 			screen_text_set(stick->detail, stick->block.detail &&
 				menu_screen_text(stick->block.detail, screen_value, &values, text, sizeof(text)) ? text : "");
 	}
+}
+
+/* a hand-written screen's tall screen whose table is of scroll="pixel" (its
+source stepping its rows), the widget's (NULL: none) */
+static struct screen_tall *menu_screen_scrolling(struct widget_instance const *widget)
+{
+	struct screen_open *open;
+	struct screen_tall *tall;
+
+	if (!widget)
+		return NULL;
+	open = screen_open_of(widget_instance_get_topmost_parent((struct widget_instance *)widget));
+	tall = open ? tall_of(open) : NULL;
+	return tall && tall->scrolls ? tall : NULL;
+}
+
+boolean menu_screen_widget_cut(struct widget_instance const *widget, point2d offset, rectangle2d *cut)
+{
+	struct screen_tall *tall = menu_screen_scrolling(widget);
+
+	return tall && tall_rows_cut(tall, widget, offset, cut);
+}
+
+void menu_screen_widget_uncut(void)
+{
+	tall_band.on = FALSE;
+}
+
+boolean menu_screen_widget_steps(struct widget_instance *widget, short vertical)
+{
+	struct screen_tall *tall = menu_screen_scrolling(widget);
+	short index;
+
+	if (!tall || widget != tall->body || !tall->body->focused_child)
+		return FALSE;
+	for (index = 0; index < tall->row_count && tall->rows[index].row != tall->body->focused_child; index++)
+		;
+	if (index >= tall->row_count)
+		return FALSE;
+	return tall->source->step(vertical) != 0;
+}
+
+boolean menu_screen_wheel(struct widget_instance *screen, long notches, short x, short y)
+{
+	struct screen_tall *tall = menu_screen_scrolling(screen);
+
+	if (!tall || !notches || !tall->source->wheel || !tall_rows_over(tall, x, y))
+		return FALSE;
+	tall->source->wheel((float)notches);
+	return TRUE;
 }
 
 void menu_screen_widget_drawing(struct widget_instance const *widget, point2d offset)
