@@ -3015,6 +3015,29 @@ def _settings_row_when(key: str, setting, platform):
     return " ".join(f"{name}+{term}" for name in platform.split() for term in condition.split())
 
 
+def goat_only(key: str) -> bool:
+    """whether a row is shown only with the GOAT menus (each term of its
+    SETTINGS_ROW_WHEN has goat_menus): a row a GOAT feature adds to a stock
+    page. The classic engine never shows the GOAT menus, so its pages do not
+    place the row (_settings_page), and a page fits without it
+    (test_port_settings.py's test_settings_rows_fit)"""
+    condition = SETTINGS_ROW_WHEN.get(key)
+    return bool(condition) and all("goat_menus" in term.split("+") for term in condition.split())
+
+
+def _goat_only_section(rows: list, start: int) -> bool:
+    """whether a section's rows are all shown only with the GOAT menus
+    (goat_only): the classic engine's pages leave it out with them"""
+    keys = []
+    for entry in rows[start + 1:]:
+        if entry[0] == SECTION:
+            break
+        label, setting, _choices, _help, _platform, *named = entry
+        keys.append(named[0] if named else setting.split(".", 1)[1] if setting else
+                    re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_"))
+    return bool(keys) and all(goat_only(key) for key in keys)
+
+
 def segmented(setting, choices) -> bool:
     """whether a row's setting is segmented (SEGMENTED_MOST)"""
     return bool(setting) and isinstance(choices, list) and 2 <= len(choices) <= SEGMENTED_MOST and \
@@ -3049,13 +3072,17 @@ def _settings_page(folder: str, page: dict, g: SettingsLayout = SETTINGS_CLASSIC
     labels, helps, children, extra = [], [page.get("about", "")], [], []
     for index, entry in enumerate(page["rows"]):
         if entry[0] == SECTION:
+            # (not placed on the classic engine's page: goat_only; its widgets
+            # kept, the tall layout's looks taken from them)
+            placed = not (g is SETTINGS_CLASSIC and _goat_only_section(page["rows"], index))
             # (a section's title over its line, which the list passes over:
             # menu_functions.c's settings_rows_pack disables it)
             platform = _settings_platform(page["rows"], index)
             name = f"{base}/section_{index}"
-            if labels:
+            if labels and placed:
                 y += g.section_gap
-            children.append(f'<child{attributes([("widget", name), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
+            if placed:
+                children.append(f'<child{attributes([("widget", name), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
             extra += _widget(name, [("width", SETTINGS_ROW_WIDTH), ("height", g.section_height),
                                     ("bitmap", g.section_picture), ("platform", platform),
                                     ("wide", wide(-WIDE_HALF, SETTINGS_WIDE_ROWS)),
@@ -3070,17 +3097,20 @@ def _settings_page(folder: str, page: dict, g: SettingsLayout = SETTINGS_CLASSIC
                                                       ("text_scale", g.text_scale)])
             labels.append(entry[1])
             helps.append("")
-            y += g.section_step
+            y += g.section_step if placed else 0
             continue
         label, setting, choices, help_text, platform, *named = entry
         # (a link's by its label: "ADVANCED GRAPHICS ›", advanced_graphics)
         key = named[0] if named else setting.split(".", 1)[1] if setting else \
             re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
         row = f"{base}/op_{key}"
-        if key in SETTINGS_SAME_PLACE or setting == "display.window_size":
-            y -= g.row_step
-        children.append(f'<child{attributes([("widget", row), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
-        y += g.row_step
+        # (not placed on the classic engine's page: goat_only; its widgets
+        # kept, the tall layout's looks taken from them)
+        if not (g is SETTINGS_CLASSIC and goat_only(key)):
+            if key in SETTINGS_SAME_PLACE or setting == "display.window_size":
+                y -= g.row_step
+            children.append(f'<child{attributes([("widget", row), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
+            y += g.row_step
         status = key in SETTINGS_STATUS_ROWS
         # (a label menu_functions.c writes: no text of a list's, which a text
         # box draws in place of its own; wider, its value narrower and at the

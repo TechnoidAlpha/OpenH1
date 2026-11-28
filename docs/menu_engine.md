@@ -118,7 +118,9 @@ reads XML and has no JSON reader.
   value held): an expression of the platforms
   (`desktop android web vr touch pointer computer`), capabilities found at
   run time (`hdr`, `refresh_rates`, `vrr_found`, `vrr_system`, `gyro`,
-  `vr_build`, ...), states (`in_game`, `profile`, `weapon_held`) and another
+  `vr_build`, ...), states (`in_game`, `profile`, `weapon_held`, `goat_menus`:
+  a row a GOAT feature adds to a stock page, shown only while
+  `display.goat_menus` is on) and another
   row's value shown (`mode=windowed`), with `!`, space for *or*, `+` for
   *and*. `tools/port_settings.py` writes them (`SETTINGS_ROW_WHEN`,
   `SETTINGS_ROW_ENABLED`) beside the rows' platforms, and `menu_functions.c`
