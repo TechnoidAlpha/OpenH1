@@ -739,6 +739,14 @@ static void goat_update(struct menu_table_view *view)
 		focused = (short)(goat.chosen - goat.first);
 		view->focus = focused;
 	}
+	/* (a key of the keyboard's, keys="extended", asked for a row past the
+	rows on the table: scrolled to, the focus given it) */
+	else if (view->want != NONE && view->want >= 0 && view->want < goat.count && shown > 0)
+	{
+		goat.first = (short)PIN(goat.first, view->want - shown + 1, view->want);
+		focused = (short)(view->want - goat.first);
+		view->focus = focused;
+	}
 	if (focused != NONE && focused == shown - 1 && goat.first + shown < goat.count && list_scrolls_at_end())
 	{
 		goat.first++;
