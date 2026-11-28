@@ -1086,6 +1086,16 @@ PAGES = {
              "In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right "
              "from the first second.|The load waits for it the first time: seconds on a fast processor, up to "
              "two minutes on a slow one. After that it is read from disk.", None),
+            # (port/linux/src/dsound_sdl.c's panned render and bass management;
+            # both read when the game starts)
+            ("SPEAKER RENDER", "audio.speaker_render", [("XBOX", "xbox"), ("PANNED", "panned")],
+             "On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back "
+             "pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. "
+             "Takes effect when the game restarts.", "desktop"),
+            ("CROSSOVER", "audio.crossover_hz",
+             [("OFF", "0"), ("60 HZ", "60"), ("80 HZ", "80"), ("100 HZ", "100"), ("120 HZ", "120")],
+             "With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for "
+             "speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.", "desktop"),
         ],
     },
     VOICE_CHAT[0]: {
@@ -2934,6 +2944,8 @@ SETTINGS_ROW_WHEN = {
     "max_fps": "vsync=false",
     # (the audio mode's row: a GOAT feature on a stock page)
     "propagation": "goat_menus",
+    # (the panned render's rows: GOAT features on a stock page)
+    "speaker_render": "goat_menus", "crossover_hz": "goat_menus",
     # (the headset's menus have no desktop pointer; the VR build never curves
     # its frames, nor draws through the Panini projection)
     "menu_cursor": "!vr", "gamma": "!vr_build", "panini": "!vr_build", "panini_vertical": "!vr_build",

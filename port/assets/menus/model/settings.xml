@@ -192,6 +192,19 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
+		<row key="speaker_render" kind="choice" setting="audio.speaker_render" label="SPEAKER RENDER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="xbox panned" when="desktop+goat_menus">
+			<help>On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. Takes effect when the game restarts.</help>
+			<choice shown="XBOX" value="xbox"/>
+			<choice shown="PANNED" value="panned"/>
+		</row>
+		<row key="crossover_hz" kind="choice" setting="audio.crossover_hz" label="CROSSOVER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="hz" when="desktop+goat_menus">
+			<help>With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.</help>
+			<choice shown="OFF" value="0"/>
+			<choice shown="60 HZ" value="60"/>
+			<choice shown="80 HZ" value="80"/>
+			<choice shown="100 HZ" value="100"/>
+			<choice shown="120 HZ" value="120"/>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
