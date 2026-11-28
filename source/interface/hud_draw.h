@@ -87,6 +87,12 @@ void hud_zoomed_layout_begin(
 	rectangle2d *saved_window_bounds);
 void hud_zoomed_layout_end(
 	rectangle2d const *saved_window_bounds);
+/* port: the HUD's window kept inside the view's safe rectangle
+(display.safe_area: port/linux/game/safe_area.inc) */
+void hud_safe_area_begin(
+	rectangle2d *saved_window_bounds);
+void hud_safe_area_end(
+	rectangle2d const *saved_window_bounds);
 long get_flash_duration(
 	struct hud_color_definition const *hud_color);
 pixel32 get_flash_color(

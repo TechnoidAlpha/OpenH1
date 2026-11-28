@@ -61,7 +61,26 @@
 		<row key="first_person" kind="link" label="FIRST PERSON ›" crumb="VIDEO › DISPLAY" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/first_person_screen">
 			<help>The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a passenger's view, and your weapon, body and shields.</help>
 		</row>
-		<section key="section_10" title="GRAPHICS"/>
+		<row key="safe_area" kind="choice" setting="display.safe_area" label="SAFE AREA" crumb="VIDEO › DISPLAY" search_choices="tv monitor" when="goat_menus">
+			<help>How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your TV's edges. 100% suits a monitor, about 90% a TV.</help>
+			<choice shown="85%" value="85"/>
+			<choice shown="86%" value="86"/>
+			<choice shown="87%" value="87"/>
+			<choice shown="88%" value="88"/>
+			<choice shown="89%" value="89"/>
+			<choice shown="90% TV" value="90"/>
+			<choice shown="91%" value="91"/>
+			<choice shown="92%" value="92"/>
+			<choice shown="93%" value="93"/>
+			<choice shown="94%" value="94"/>
+			<choice shown="95%" value="95"/>
+			<choice shown="96%" value="96"/>
+			<choice shown="97%" value="97"/>
+			<choice shown="98%" value="98"/>
+			<choice shown="99%" value="99"/>
+			<choice shown="100% MONITOR" value="100"/>
+		</row>
+		<section key="section_11" title="GRAPHICS"/>
 		<row key="graphics" kind="choice" setting="display.graphics" label="QUALITY" crumb="VIDEO › GRAPHICS" search="preset" search_choices="custom">
 			<help>Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the Xbox did.</help>
 			<note>Changing one shows CUSTOM.</note>

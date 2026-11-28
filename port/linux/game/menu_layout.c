@@ -42,6 +42,8 @@ char const *config_string(char const *name);
 int halo_keyboard_prompts(void);
 int ui_widget_port_touch_menus(void);
 void platform_log(char const *format, ...);
+/* menu_view.c's */
+boolean menu_view_screen(rectangle2d *screen, rectangle2d *safe);
 
 #define MENU_LAYOUT_EVERY 30
 #define MENU_LAYOUT_MAXIMUM_WIDGETS 4096
@@ -271,6 +273,23 @@ static void menu_layout_write_string(
 	fputc('"', file);
 }
 
+/* the whole screen in the menus' units: the wide layout's, or with
+display.safe_area's margin the canvas a full-screen screen is fitted into
+(and its safe rectangle; TRUE then) */
+static boolean menu_layout_screen(
+	rectangle2d *screen,
+	rectangle2d *safe)
+{
+	if (menu_view_screen(screen, safe))
+		return TRUE;
+	screen->x0 = (short)(-(menu_layout.screen_width - 640) / 2);
+	screen->x1 = (short)(640 + (menu_layout.screen_width - 640) / 2);
+	screen->y0 = 0;
+	screen->y1 = 480;
+	*safe = *screen;
+	return FALSE;
+}
+
 static void menu_layout_write(
 	void)
 {
@@ -278,6 +297,8 @@ static void menu_layout_write(
 	long index;
 	int written;
 	char const *separator = "";
+	rectangle2d screen, safe;
+	boolean fitted = menu_layout_screen(&screen, &safe);
 
 	snprintf(menu_layout.temporary, sizeof(menu_layout.temporary), "%s.part", menu_layout.path);
 	file = fopen(menu_layout.temporary, "w");
@@ -291,10 +312,14 @@ static void menu_layout_write(
 		return;
 	}
 	menu_layout.frame++;
-	fprintf(file, "{\"frame\":%ld,\"prompts\":\"%s\",\"touch_menus\":%s,\"screen\":[%ld,0,%ld,480],\"items\":[",
+	fprintf(file, "{\"frame\":%ld,\"prompts\":\"%s\",\"touch_menus\":%s,\"screen\":[%d,%d,%d,%d],",
 		menu_layout.frame, halo_keyboard_prompts() ? "keyboard" : "controller",
-		ui_widget_port_touch_menus() ? "true" : "false", -(menu_layout.screen_width - 640) / 2,
-		640 + (menu_layout.screen_width - 640) / 2);
+		ui_widget_port_touch_menus() ? "true" : "false", screen.x0, screen.y0, screen.x1, screen.y1);
+	/* (display.safe_area's safe rectangle, only where it is smaller than the
+	screen: without it the file is as it always was) */
+	if (fitted)
+		fprintf(file, "\"safe_area\":[%d,%d,%d,%d],", safe.x0, safe.y0, safe.x1, safe.y1);
+	fprintf(file, "\"items\":[");
 	for (index = 0; index < menu_layout.widget_count; index++)
 	{
 		struct menu_layout_widget_record const *widget = &menu_layout.widgets[index];
@@ -587,10 +612,7 @@ long menu_layout_overlay(
 	long index, second, problems = 0;
 
 	csmemset(counts, 0, NUMBER_OF_MENU_LAYOUT_PROBLEMS * sizeof(long));
-	screen.x0 = (short)(-(menu_layout.screen_width - 640) / 2);
-	screen.x1 = (short)(640 + (menu_layout.screen_width - 640) / 2);
-	screen.y0 = 0;
-	screen.y1 = 480;
+	menu_layout_screen(&screen, &safe);
 	safe = screen;
 	safe.x0 = (short)(screen.x0 + MENU_LAYOUT_PHONE_SIDE);
 	safe.x1 = (short)(screen.x1 - MENU_LAYOUT_PHONE_SIDE);

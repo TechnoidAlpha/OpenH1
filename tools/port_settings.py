@@ -700,6 +700,8 @@ STICK_OUTER_DEAD_ZONES = [("NONE", "0")] + [(f"{percent}%", str(percent)) for pe
 # PANINI_FIELD_OF_VIEW_MOST: why 160)
 FIELDS_OF_VIEW = Slider(80, 160, 5, 20, 160,
                         stops=(("DEFAULT", "0"),) + tuple((str(n), str(n)) for n in range(80, 161, 5)))
+# display.safe_area's: 85% to 100% of the screen, a monitor's whole screen and a TV's usual 90% named
+SAFE_AREAS = [(f"{n}%" + {90: " TV", 100: " MONITOR"}.get(n, ""), str(n)) for n in range(85, 101)]
 # display.viewmodel_fov's: to 150, the widest rectilinear view (menu_functions.c's
 # settings_viewmodel_fov_stops)
 WEAPON_FIELDS_OF_VIEW = Slider(80, 150, 5, 20, 150, stops=FIELDS_OF_VIEW.stops[:-2])
@@ -978,6 +980,11 @@ PAGES = {
             ("FIRST PERSON ›", None, _page_screen(*FIRST_PERSON),
              "The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a "
              "passenger's view, and your weapon, body and shields.", None),
+            # (display.safe_area: the menus fitted and the HUD's corners moved into it,
+            # port/linux/game/safe_area.inc)
+            ("SAFE AREA", "display.safe_area", SAFE_AREAS,
+             "How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your "
+             "TV's edges. 100% suits a monitor, about 90% a TV.", None),
             (SECTION, "GRAPHICS"),
             # (Classic or Enhanced, CUSTOM while any setting it chooses is
             # another value: menu_functions.c's graphics_preset_show; choosing
@@ -2910,6 +2917,9 @@ SETTINGS_NOT_IN_VR = {"menu_cursor", "gamma"}
 # gyroscope connected), weapon_held (in a game, a weapon held: Weapon
 # Position's THIS WEAPON rows); "!" not, "+" and, a space or.
 SETTINGS_ROW_WHEN = {
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "safe_area": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",

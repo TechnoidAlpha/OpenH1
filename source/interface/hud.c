@@ -1730,8 +1730,12 @@ void hud_draw_screen(
 	long player_index = local_player_get_player_index(render.local_player_index);
 	director_perspective perspective = (director_perspective)royale_cinema_hud_perspective(render.local_player_index,
 		(short)director_get_perspective(render.local_player_index)); /* port: royale_cinema.c */
+	rectangle2d window_bounds;
 
 	rasterizer_hud_begin();
+	/* port: inside the view's safe rectangle (display.safe_area:
+	hud_draw.c) */
+	hud_safe_area_begin(&window_bounds);
 	if (player_index != NONE)
 	{
 		struct player_datum *player = player_get(player_index);
@@ -1858,6 +1862,7 @@ void hud_draw_screen(
 	{
 		temporary_hud_draw();
 	}
+	hud_safe_area_end(&window_bounds);
 
 	return;
 }
