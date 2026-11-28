@@ -14,8 +14,7 @@
 // light has the next frame (-1 none: the frame before's rows, written by the next frame), y its row the frame before
 // (-1 none).
 //   rows 0 to 8191        the level's light sources' triangles (once a set);
-//   rows 8192 + 1024 p    the frame's dynamic lights (p the frame's parity): the suns first (pass.di_counts.x of
-//                         them), then the dynamic lights' rows, the flashlight, the objects' lamps' triangles;
+//   rows 8192 + 1024 p    the frame's dynamic lights (p the frame's parity): the dynamic lights' rows, the flashlight, the objects' lamps' triangles;
 //   rows 10240 + 1536 p   the frame's groups (pass.di_counts.w): the level's light sources' groups first (their ids
 //                         the same every frame, pass.di_counts.z of them), then each dynamic light alone and each
 //                         object's lamps together.
@@ -36,18 +35,18 @@
 // map, a sun's over its cone).
 //
 // Reservoirs (DI_RESERVOIR: the reservoirs' left half): x the sample's light row x 32 + its count M, y z its point's
-// two numbers (xi), w its weight W. RIS over DI_CANDIDATES mixture candidates and one per sun (disjoint techniques,
-// each counted once: GRIS's constant weights); the pick's visibility traced (an unseen pick weighs 0: visibility
-// reuse); merged with the frame before's at the same surface (the count capped before the merge, M <= DI_M_CAP). A
+// two numbers (xi), w its weight W. RIS over DI_CANDIDATES mixture candidates (GRIS's constant weights); the pick's
+// visibility traced (an unseen pick weighs 0: visibility reuse); merged with the frame before's at the same surface (the count capped before the merge, M <= DI_M_CAP). A
 // light is found the next frame by its row's texel 7 (its stable id's row now): where it has none (it left the list,
 // or its id is new) the history is dropped, never merged as a light gone dark, so that a light entering or leaving
 // the candidate set is never read as light changing. The targets are unshadowed (the light at the pixel by its
 // bump-mapped normal): the main draw reuses the reservoir and 3 neighbours' on a like surface and traces the one
-// shadow ray of the final sample. One reservoir a kind of light (the reservoirs' left half: the level's light sources
-// and suns; the right: the dynamic lights), each its own sample. Rays a pixel: 4 (each kind's pick and its history's
-// validation; the main draw shades with the visibility found), against about 15 for
-// the samplers it replaces. The merges' MIS is the balance heuristic over the techniques merged, by their counts M
-// (Bitterli et al. 2020's unbiased weights; pairwise between the pixel and each neighbour): the history's targets on
+// shadow ray of the final sample where it is a neighbour's (di_spatial). One reservoir a kind of light (the
+// reservoirs' left half: the level's light sources; the right: the dynamic lights), each its own sample. Rays a
+// pixel: 4 to 6 (each kind's pick, its history's validation, a neighbour's pick's shadow ray). The suns are not in
+// the list: one known, dominant light each, they keep their own estimator (sun_real, every sun at every pixel).
+// The merges' MIS is the balance heuristic over the techniques merged, by their counts M (Bitterli et al. 2020's
+// unbiased weights; the spatial merge's generalized over the pixel and its neighbours): the history's targets on
 // the frame before's surface by the frame before's record of the light (texel 7's y), a neighbour's on its own
 // surface. Unbiased but for visibility reuse (a pick unseen where it was drawn weighs 0 where it is merged: the
 // light it would bring through a gap there is left out until the pixel's own RIS finds it).
@@ -73,7 +72,6 @@
 #define DI_ON 1
 #define DI_EMITTERS 2
 #define DI_REUSE 4
-#define DI_SUNS 8
 // (the grid begun again: a new level set, new bounds, no frame before)
 #define DI_GRID_FRESH 16
 // control.w's: the grid drawn
@@ -100,7 +98,7 @@ uint di_ray_owner, di_ray_mask;
 
 // a row's light at p (n the geometric normal, shaded the bump-mapped one) for its point xi in [0, 1)^2, unshadowed:
 // its estimate where the point has density 1 over xi (a triangle's area-measure light by its area; a disk's light
-// from that point; a sun's power by the shaded cosine at its axis, the ray's direction on its cone). The shadow ray
+// from that point). The shadow ray
 // in di_ray_*; 0 where it lights nothing here
 vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
 {
@@ -141,27 +139,6 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
                 di_ray_owner = uint(floor(t2.w * 0.25));
         }
         return di_texel(row, 3).rgb * (lit * emitting * t1.w / (max(d2, 0.01) * 3.14159265));
-    }
-    if (kind == DIRECTIONAL)
-    {
-        vec4 t1 = di_texel(row, 1), t5 = di_texel(row, 5);
-        vec3 f = t1.xyz, up = di_texel(row, 2).xyz, left = di_texel(row, 3).xyz;
-        float half_cos = cos(0.5 * t5.w);
-        if (dot(n, f) <= -sqrt(max(1.0 - half_cos * half_cos, 0.0)))
-            return vec3(0.0);
-        vec2 disk = concentric(xi);
-        float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos), sine = sqrt(max(1.0 - c * c, 0.0));
-        vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
-        vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
-        float lit = max(dot(shaded, f), 0.0);
-        if (dot(n, d) <= 0.0 || lit <= 0.0)
-            return vec3(0.0);
-        di_ray_d = d;
-        di_ray_t = SUN_REACH;
-        di_ray_receiver = -1;
-        di_ray_mask = RT_MASK_SUN;
-        // (sun_real's estimate: the unblocked irradiance by the cone's seen share, one ray of it)
-        return t4.rgb * lit;
     }
     // (a point, a spot, a panel: light_sample's, from the record's row, its gel's origin texel 6's where it has one)
     vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t5 = di_texel(row, 5);
@@ -336,6 +313,12 @@ vec4 di_grid_texel(ivec2 at)
         float group = k == 0 ? best.x : best.z, w = k == 0 ? best.y : best.w;
         if (group < 0.0 || w <= 0.0)
             continue;
+        // (a dynamic light's group: its unshadowed weight. Its seen share cannot be averaged over frames (it
+        // moves, its group's id is the frame's), and 2 fresh rays a frame made its chance in a cell jump by up to
+        // 1 / DI_GRID_FLOOR from frame to frame: a lamp that lights the pixel drawn rarely, with a large weight,
+        // which the reuse then kept: the plasma's and the lamps' specks. Its occlusion is the pick's own ray's)
+        if (int(group) >= pass.di_counts.z)
+            continue;
         float seen = di_group_seen(int(group), low, high, h), kept = -1.0;
         if (before.x == group && before.y > 0.0)
             kept = before.y;
@@ -479,7 +462,7 @@ vec4 di_write(DiReservoir r)
     return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0, 0.0, 0.0, 0.0);
 }
 
-// RIS over the mixture's candidates and the suns at p: its sample, W, M = 1; target its unshadowed luminance
+// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
 DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout uint h, out float target)
 {
     DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
@@ -518,22 +501,6 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
                     target = t;
                 }
             }
-        }
-    }
-    // (the suns: one candidate each, a technique of their own)
-    for (int s = 0; s < (kind == 0 ? pass.di_counts.x : 0); s++)
-    {
-        vec2 xi = vec2(random(h), random(h));
-        int row = pass.di.y + s;
-        float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
-        if (t <= 0.0)
-            continue;
-        w_sum += t;
-        if (random(h) * w_sum < t)
-        {
-            r.row = row;
-            r.xi = xi;
-            target = t;
         }
     }
     r.w = target > 0.0 ? w_sum / target : 0.0;
@@ -665,6 +632,84 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     return r;
 }
 
+// ---------- the spatial reuse
+
+// the main draw's light of kind k at the pixel: its reservoir merged with DI_NEIGHBOURS neighbours' within
+// DI_REACH pixels on a like surface (the old samplers' spatial pass, which the punctual lights' and the level's light
+// sources' reservoirs had: a pick drawn with a small chance at one pixel, a large weight, is shared by its
+// neighbours at their own MIS weights instead of standing alone for the frames its history keeps it). The MIS is the
+// generalized balance heuristic over the reservoirs merged, by their counts M and their targets at their own
+// surfaces (unshadowed); the merged pick shaded with one shadow ray where it is a neighbour's (the pixel's own
+// was traced or validated this frame, W 0 where unseen). A neighbour's pick unseen where it was drawn weighs 0 here
+// (visibility reuse, as in the temporal merge)
+#define DI_REACH 12.0
+vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float distance, int k, int half_width)
+{
+    uint h = seed(pixel, 21u + uint(k));
+    vec3 ps[DI_NEIGHBOURS + 1], ns[DI_NEIGHBOURS + 1], ss[DI_NEIGHBOURS + 1];
+    int receivers[DI_NEIGHBOURS + 1];
+    DiReservoir rs[DI_NEIGHBOURS + 1];
+    ps[0] = p;
+    ns[0] = n;
+    ss[0] = shaded;
+    receivers[0] = receiver;
+    rs[0] = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+    int count = 1;
+    for (int j = 0; j < DI_NEIGHBOURS; j++)
+    {
+        float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * (DI_REACH - 2.0);
+        ivec2 at = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
+        if (any(lessThan(at, pass.corners.xy)) || any(greaterThanEqual(at, pass.corners.zw)))
+            continue;
+        uvec4 there = texelFetch(inputs, at, 0);
+        vec3 there_n = unfold(unpackSnorm2x16(there.x));
+        if ((there.y & INPUT_PRESENT) == 0u || abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance ||
+            dot(there_n, n) < 0.9)
+            continue;
+        vec3 there_shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
+        if (dot(there_shaded, there_shaded) < 0.5 || dot(there_shaded, there_n) < 0.0)
+            there_shaded = there_n;
+        ps[count] = di_point(at, there);
+        ns[count] = there_n;
+        ss[count] = there_shaded;
+        receivers[count] = int(there.w);
+        rs[count] = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
+        count++;
+    }
+    float w_sum = 0.0, chosen_target = 0.0;
+    int chosen = -1;
+    for (int i = 0; i < count; i++)
+    {
+        if (rs[i].row < 0 || rs[i].w <= 0.0)
+            continue;
+        float here = di_target(rs[i].row, rs[i].xi, p, n, shaded, receiver);
+        if (here <= 0.0)
+            continue;
+        float own = 0.0, all = 0.0;
+        for (int j = 0; j < count; j++)
+        {
+            float t = j == 0 ? here : di_target(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j]);
+            all += rs[j].m * t;
+            if (j == i)
+                own = rs[j].m * t;
+        }
+        float w = all > 0.0 ? own / all * here * rs[i].w : 0.0;
+        if (w <= 0.0)
+            continue;
+        w_sum += w;
+        if (random(h) * w_sum < w)
+        {
+            chosen = i;
+            chosen_target = here;
+        }
+    }
+    if (chosen < 0)
+        return vec3(0.0);
+    vec3 f = di_light(rs[chosen].row, p, n, shaded, rs[chosen].xi, receiver);
+    float seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0;
+    return f * (seen * w_sum / chosen_target);
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -675,7 +720,7 @@ void main()
     }
     if ((pass.control.w & GRADIENT) != 0)
         pixel = lt_gradient_pixel_in(pixel, pass.history.y);
-    // (the reservoirs' halves: the left the level's light sources' and suns', the right the dynamic lights', at the
+    // (the reservoirs' halves: the left the level's light sources', the right the dynamic lights', at the
     // pixel a window's width to the left)
     int half_width = textureSize(inputs, 0).x, kind = 0;
     if ((pass.control.w & RESERVOIR) != 0 && pixel.x >= half_width)
@@ -708,23 +753,41 @@ void main()
         return;
     vec3 lit = vec3(0.0);
     // (each kind's reservoir drawn this frame, its sample's visibility found there (traced for a fresh pick,
-    // validated for the history's: W 0 where unseen); else, the re-shade and without reuse, drawn here alike. One
-    // sample a kind: a pick of a lamp's colour is never a pick taken from the level's light, kept for frames by the
-    // reuse (one sample for both swapped a pixel's colour between them for as long as its history kept it))
+    // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface; else
+    // (the re-shade, the denoiser's gradient pixels, without reuse) RIS alone, the same on both sides of the
+    // gradient. One sample a kind: a pick of a lamp's colour is never a pick taken from the level's light, kept for
+    // frames by the reuse (one sample for both swapped a pixel's colour between them for as long as its history
+    // kept it))
+    bool spatial = (pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 &&
+        !lt_gradient_pixel(pixel, pass.history.y);
     for (int k = 0; k < 2; k++)
     {
+        if (spatial)
+        {
+            lit += di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
+            continue;
+        }
         DiReservoir r = (pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 ?
             di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0)) :
             di_sample(pixel, p, n, shaded, receiver, words.w, false, k);
         if (r.row >= 0 && r.w > 0.0)
             lit += di_light(r.row, p, n, shaded, r.xi, receiver) * r.w;
     }
-    // (a level the lightmap lights: the suns' lightmap share less what a dynamic object blocks, as before; lit live,
-    // the suns are the list's)
-    if ((pass.lights.z & LIGHTS_REAL) == 0 && receiver == 0 && pass.lights.y > 0)
+    // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
+    // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for
+    // a narrow sun, 8 for a wide fill, SUN_FIRST where the pixel has no history), so open ground has no noise at
+    // all. As one candidate among the level's light sources' it lit a pixel by one of the sun, the fill or a
+    // lamp, through one ray of a 50 degree fill, and the temporal reuse held that ray's direction for up to
+    // DI_M_CAP frames: grain on b30's sand, and a pixel come out of a moving shadow kept dark by its unseen history's
+    // count until it caught up)
+    if (pass.lights.y > 0)
     {
         bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
-        lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
+        if ((pass.lights.z & LIGHTS_REAL) != 0)
+            lit += sun_real(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
+        // (a level the lightmap lights: the suns' lightmap share less what a dynamic object blocks)
+        else if (receiver == 0)
+            lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
     }
     vec3 mean = vec3(0.0);
     float count = 0.0;

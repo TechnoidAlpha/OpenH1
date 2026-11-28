@@ -197,7 +197,6 @@ enum
 	LT_DI_ON = 1,
 	LT_DI_EMITTERS = 2,
 	LT_DI_REUSE = 4,
-	LT_DI_SUNS = 8,
 	LT_DI_GRID_FRESH = 16,
 };
 /* the objects' own lamps this frame (xgpu_vulkan_lt_object_lamps) in the
@@ -2299,9 +2298,6 @@ snapped to LT_DI_SNAP so that it seldom moves) */
 #define LT_DI_SNAP 128.0f
 #define LT_DI_KIND_TRIANGLE 4
 #define LT_DI_KIND_ENV 5
-/* a row of a sun's angular diameter past this is the sky's dome: the
-bounce's (lt/e1.frag's DOME_DIAMETER) */
-#define LT_DI_DOME_DIAMETER 3.2f
 _Static_assert(LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS <= LT_TABLE_WIDTH && LT_DI_COLUMN + LT_TABLE_TEXELS <=
 	LT_DI_GRID_COLUMN && 2 * LT_DI_CELLS <= LT_TABLE_HEIGHT, "the unified list's and grid's columns");
 _Static_assert(XGPU_VULKAN_LT_EMITTERS_MAXIMUM <= LT_DI_DYNAMIC_ROW && LT_DI_DYNAMIC_ROW + 2 * LT_DI_DYNAMIC_LIGHTS <=
@@ -2581,7 +2577,6 @@ static void lt_di_statics(void)
 }
 
 /* (keys: a light's kind of key in the top byte) */
-#define LT_DI_KEY_SUN (3ull << 56)
 #define LT_DI_KEY_ROW (2ull << 56)
 #define LT_DI_KEY_LIGHT (1ull << 56)
 #define LT_DI_KEY_FLASHLIGHT (4ull << 56)
@@ -2641,8 +2636,8 @@ params' di fields; 0 where it cannot be drawn this frame */
 static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_world_ao_pass *pass,
 	struct xgpu_vulkan_image *inputs)
 {
-	int parity, before, base, group_base, count = 0, groups = 0, suns = 0, row, index, statics, most;
-	int real = (params->lights[2] & LT_LIGHTS_REAL) != 0, emitters;
+	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most;
+	int emitters;
 	uint64_t *keys;
 	float importance, dynamic_importance;
 	int32_t rectangle[4];
@@ -2662,18 +2657,8 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		memcpy(lt_di.groups, lt_di.static_groups, sizeof(lt_di.groups[0]) * (size_t)statics);
 	groups = statics;
 	most = statics + LT_DI_DYNAMIC_GROUPS;
-	/* (the suns of a level lit live, the dome left to the bounce) */
-	for (index = 0; real && index < params->lights[1] && index < LT_SUNS; index++)
-	{
-		const float (*t)[4] = lt.texels[LT_SUN_ROW + index];
-
-		if (t[4][3] < 0.0f || t[5][3] > LT_DI_DOME_DIAMETER)
-			continue;
-		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
-		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
-		keys[count++] = LT_DI_KEY_SUN | (uint64_t)index;
-		suns++;
-	}
+	/* (no suns: they keep their own estimator, lt/e1.frag's sun_real, in
+	the main draw; a sun is one known, dominant light, not one of many) */
 	/* (the dynamic lights: the block's rows the pass lights) */
 	for (row = 0; row < params->lights[0] && row < XGPU_DYNAMIC_LIGHTS_MAXIMUM && count < LT_DI_DYNAMIC_LIGHTS &&
 		groups < most; row++)
@@ -2784,14 +2769,14 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	{
 		int moved = lt_di_grid(pass->camera[0], emitters);
 
-		params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) | (suns ? LT_DI_SUNS : 0) |
+		params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) |
 			(moved || !lt_di.had || lt_di.static_changed ? LT_DI_GRID_FRESH : 0);
 	}
 	lt_di.had = 1;
 	params->di[1] = base;
 	params->di[2] = group_base;
 	params->di[3] = parity * LT_DI_CELLS;
-	params->di_counts[0] = suns;
+	params->di_counts[0] = 0;
 	params->di_counts[1] = count;
 	params->di_counts[2] = statics;
 	params->di_counts[3] = groups;
