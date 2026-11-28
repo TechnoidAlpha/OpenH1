@@ -19,6 +19,9 @@ struct event_record;
 
 #define MENU_TABLE_TEXT_LENGTH 64
 #define MENU_TABLE_BADGE_LENGTH 8
+/* a control's choices (segments) at most, and each one's words' length */
+#define MENU_TABLE_CHOICES 4
+#define MENU_TABLE_CHOICE_LENGTH 24
 
 /* a frame's look of the table, which the source reads and answers */
 struct menu_table_view
@@ -74,7 +77,40 @@ struct menu_table_cell
 	short edited;
 	short disabled;
 	short pin;
+	/* a control cell's (kind="control") control, drawn in the place of its
+	words (MENU_TABLE_CONTROL_*: none, its words alone); for segments, how
+	many (2 to MENU_TABLE_CHOICES) and the one chosen (NONE: none), each
+	one's words in choices; for a bar, its fill and its mark (a notch at
+	its default: NONE for none) in thousandths along it, and at a limit
+	which (-1 at its least, 1 at its most, 0 neither); for a pip, on (1) or
+	off (0). The table draws its words alone where the control does not
+	fit. A control cell's own disabled, as its row's, dims it to a third */
+	short control;
+	short control_count;
+	short control_value;
+	short control_mark;
+	short control_limit;
+	unsigned short choices[MENU_TABLE_CHOICES][MENU_TABLE_CHOICE_LENGTH];
 };
+
+/* a control cell's controls (menu_table_cell's control) */
+enum
+{
+	MENU_TABLE_CONTROL_NONE,
+	/* (2 to 4 choices side by side in one ring, the chosen one filled) */
+	MENU_TABLE_CONTROL_SEGMENTS,
+	/* (a bar filled to the value between its arrows, the value's words
+	centred on it, a notch at its mark) */
+	MENU_TABLE_CONTROL_BAR,
+	/* (an on/off value's words with a pip, a capsule, before them, filled
+	when on) */
+	MENU_TABLE_CONTROL_PIP
+};
+
+/* (menu_screen.c's) while a table's row's action runs from a click or a tap
+on its control cell's segments or bar: where along them, in thousandths
+(NONE: not on one, or no click) */
+extern short menu_table_control_pick;
 
 /* a row's state (a table's source's state): not shown (a lane's place
 with no row), a row, or a row marked as its own (framed: this machine's

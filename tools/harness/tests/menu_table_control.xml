@@ -1,0 +1,7 @@
+<!-- A tall screen with a <column kind="control"> (test_menu_table_control.py), for a
+local run: profile.colors gives no control, so the column shows its words alone. -->
+<screen name="menu-table-control">
+	<table source="profile.colors" style="plate" do="profile color">
+		<column id="name" label="NAME" width="180" kind="control"/>
+	</table>
+</screen>

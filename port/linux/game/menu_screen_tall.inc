@@ -103,6 +103,31 @@ buttons, its box's corners and its fill, shaded down */
 #define TALL_BADGE_GAP 4
 #define TALL_BADGE_WIDTH 30
 #define TALL_LOCK_WIDTH 14
+/* a control cell's (kind="control"): its bar's and segments' height and
+corners, an arrow's room at each end of a bar, a pip's size and its gap
+from its words, a segment's words' inset at least, and a segment's width
+at least on a touchscreen (a tap's); its blue at the alphas of its fill and
+its ring (focused, then not), a third of them for a control not enabled,
+the chosen segment filled dark and ringed bright; its words, the chosen
+segment's and a bar's value's light, the others' blue */
+#define TALL_CONTROL_HEIGHT 17
+#define TALL_CONTROL_RADIUS 6.0f
+#define TALL_CONTROL_ARROW 12
+#define TALL_CONTROL_PIP_WIDTH 18
+#define TALL_CONTROL_PIP_HEIGHT 10
+#define TALL_CONTROL_PIP_GAP 6
+#define TALL_CONTROL_INSET 3
+#define TALL_CONTROL_TAP 48
+#define TALL_CONTROL_BLUE 0x2996FFUL
+#define TALL_CONTROL_FILL 102
+#define TALL_CONTROL_FILL_FOCUSED 153
+#define TALL_CONTROL_RING 110
+#define TALL_CONTROL_RING_FOCUSED 140
+#define TALL_CONTROL_NOTCH 85
+#define TALL_CONTROL_CHOSEN 0x002244UL
+#define TALL_CONTROL_CHOSEN_RING 0x2299FFUL
+#define TALL_CONTROL_WORDS 0xCCCCCCFFUL
+#define TALL_CONTROL_WORDS_BLUE 0x2895FFFFUL
 #define TALL_BARS_WIDTH 24
 #define TALL_BARS_GAP 2
 /* (a title's arrow's room, and the gap before a search's glass) */
@@ -371,6 +396,19 @@ struct screen_row_widgets
 	tall_plate_pin_mark gives it, and whether it is a heading, no plate) */
 	short edited, pin;
 	boolean headed, pinnable;
+	/* (a control cell's, kind="control": its choices' words, placed each
+	frame (a segment's each, a bar's value and its two arrows); its place
+	as made and its line's height; this frame's control as drawn, NONE
+	where it falls back to its words, with its count, value, mark and
+	limit, whether it is dimmed or focused, and its words' width) */
+	struct widget_instance *choice[TALL_MAXIMUM_COLUMNS][MENU_TABLE_CHOICES];
+	short control_x[TALL_MAXIMUM_COLUMNS], control_move[TALL_MAXIMUM_COLUMNS],
+		control_width[TALL_MAXIMUM_COLUMNS], control_grow[TALL_MAXIMUM_COLUMNS],
+		control_line[TALL_MAXIMUM_COLUMNS];
+	short control[TALL_MAXIMUM_COLUMNS], control_count[TALL_MAXIMUM_COLUMNS],
+		control_value[TALL_MAXIMUM_COLUMNS], control_mark[TALL_MAXIMUM_COLUMNS],
+		control_limit[TALL_MAXIMUM_COLUMNS], control_disabled[TALL_MAXIMUM_COLUMNS],
+		control_focused[TALL_MAXIMUM_COLUMNS], control_words[TALL_MAXIMUM_COLUMNS];
 };
 
 struct screen_search
@@ -1370,6 +1408,24 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 					(short)(cy + (touch && !laned ? 2 : icon_y)), cmove, 0, 0, 0);
 				row->lock[column_index] = tall_add(tall, row->row, tall_tag("cell_lock"), cx,
 					(short)(cy + (touch && !laned ? 2 : icon_y)), cmove, 0, 0, 0);
+				/* (a control cell's: its words as a column of words' are, its
+				choices' words over its place, placed each frame) */
+				if (block->cell == MENU_SCREEN_CELL_CONTROL)
+				{
+					short choice;
+
+					for (choice = 0; choice < MENU_TABLE_CHOICES; choice++)
+					{
+						row->choice[column_index][choice] = tall_add(tall, row->row, tall_tag(touch && !laned &&
+							large ? "touch_cell_large_centred" : "cell_centred"), cx, cy, cmove, 0, cw, 0);
+						visible_set_safe(row->choice[column_index][choice], FALSE);
+					}
+					row->control_x[column_index] = cx;
+					row->control_move[column_index] = cmove;
+					row->control_width[column_index] = cw;
+					row->control_grow[column_index] = cgrow;
+					row->control_line[column_index] = (short)(touch && !laned ? (large ? 20 : 16) : 24);
+				}
 				break;
 			}
 		}
@@ -2574,6 +2630,194 @@ static void tall_list_frame(struct screen_tall *tall)
 
 /* the rows: the source's, from its first, each its cells or a heading;
 each row's picture normal, focused or chosen */
+/* a control cell's place (kind="control") as it is on the screen now
+(tall_place's): its left and its width */
+static void tall_control_span(struct screen_row_widgets const *row, short column_index, short *left, short *width)
+{
+	short grow = row->control_grow[column_index];
+
+	*left = (short)(row->control_x[column_index] + tall_wide(row->control_move[column_index], grow != 0, FALSE));
+	*width = (short)(row->control_width[column_index] + tall_wide(grow, TRUE, FALSE));
+}
+
+/* a control cell's words placed over a part of its place: from x to x +
+width (0 up, out of its width at 4:3), growing with it (fixed: none, it
+keeps its width, moved as far as the place's right is when it is at the
+right) */
+static void tall_control_place(struct screen_tall *tall, struct screen_row_widgets const *row, short column_index,
+	struct widget_instance *widget, short from, short width, boolean fixed)
+{
+	struct screen_box *box = tall_box_of(tall, widget);
+	short whole = row->control_width[column_index];
+	short grow = row->control_grow[column_index];
+
+	if (!box || whole <= 0)
+		return;
+	box->x = (short)(row->control_x[column_index] + from);
+	box->width = width;
+	box->dx = (short)(row->control_move[column_index] + (fixed ? (from > 0 ? grow : 0) : (long)grow * from / whole));
+	box->dw = (short)(fixed ? 0 : (long)grow * width / whole);
+	widget->visible = TRUE;
+}
+
+/* whether count segments go in a control's place whole wide: 2 to
+MENU_TABLE_CHOICES of them, on a touchscreen each a tap wide at least */
+static boolean tall_control_segments_fit(short count, short whole, boolean touch)
+{
+	if (count < 2 || count > MENU_TABLE_CHOICES)
+		return FALSE;
+	return !touch || whole / count >= TALL_CONTROL_TAP;
+}
+
+/* where x is along a place from left, width wide, in thousandths (0 to
+999): NONE, off it */
+static short tall_control_thousandths(short x, short left, short width)
+{
+	if (width <= 0 || x < left || x >= left + width)
+		return NONE;
+	return (short)PIN((long)(x - left) * 1000 / width, 0, 999);
+}
+
+/* where along a row's control cell's segments or bar (between its arrows)
+a click or a tap at x (the screen's) is, in thousandths: NONE, not on them */
+static short tall_control_at(struct screen_row_widgets const *row, short column_index, short x)
+{
+	short control = row->control[column_index], left, width;
+
+	if (control != MENU_TABLE_CONTROL_SEGMENTS && control != MENU_TABLE_CONTROL_BAR)
+		return NONE;
+	tall_control_span(row, column_index, &left, &width);
+	if (control == MENU_TABLE_CONTROL_BAR)
+	{
+		left = (short)(left + TALL_CONTROL_ARROW);
+		width = (short)(width - 2 * TALL_CONTROL_ARROW);
+	}
+	return tall_control_thousandths(x, left, width);
+}
+
+/* which of a row's control cell's bar's arrows x (the screen's) is on: -1
+its left, 1 its right, 0 neither (or no bar); each as wide as the room the
+bar keeps for it at its end */
+static short tall_control_arrow(struct screen_row_widgets const *row, short column_index, short x)
+{
+	short left, width;
+
+	if (row->control[column_index] != MENU_TABLE_CONTROL_BAR)
+		return 0;
+	tall_control_span(row, column_index, &left, &width);
+	if (width < 2 * TALL_CONTROL_ARROW)
+		return 0;
+	if (x >= left && x < left + TALL_CONTROL_ARROW)
+		return -1;
+	if (x >= left + width - TALL_CONTROL_ARROW && x < left + width)
+		return 1;
+	return 0;
+}
+
+/* a control cell's frame (kind="control"): the control its source gives
+it, segments whose words each fit theirs (on a touchscreen each a tap wide
+at least), a bar between its arrows, a pip by its words; FALSE where it has
+none or none fits, its words then drawn as a column of words' are */
+static boolean tall_control_frame(struct screen_tall *tall, struct screen_row_widgets *row, short column_index,
+	struct menu_table_cell *cell, boolean focused, boolean disabled)
+{
+	struct widget_instance *text = row->text[column_index];
+	struct widget_instance *const *choices = row->choice[column_index];
+	short control = cell->control, count = cell->control_count;
+	short width = tall_width(tall, text), choice;
+	unsigned short none[1] = { 0 };
+
+	if (control == MENU_TABLE_CONTROL_SEGMENTS)
+	{
+		short each = (short)(count > 0 ? width / count : 0);
+
+		if (!tall_control_segments_fit(count, width, ui_widget_port_touch_menus() != 0))
+			control = MENU_TABLE_CONTROL_NONE;
+		for (choice = 0; control != MENU_TABLE_CONTROL_NONE && choice < count; choice++)
+		{
+			if (!choices[choice] ||
+				pc_menu_text_width(choices[choice], cell->choices[choice]) > each - 2 * TALL_CONTROL_INSET)
+			{
+				control = MENU_TABLE_CONTROL_NONE;
+			}
+		}
+	}
+	else if (control == MENU_TABLE_CONTROL_BAR)
+	{
+		if (!choices[2] || width < 4 * TALL_CONTROL_ARROW)
+			control = MENU_TABLE_CONTROL_NONE;
+	}
+	else if (control != MENU_TABLE_CONTROL_PIP)
+		control = MENU_TABLE_CONTROL_NONE;
+	row->control[column_index] = control;
+	row->control_count[column_index] = count;
+	row->control_value[column_index] = cell->control_value;
+	row->control_mark[column_index] = cell->control_mark;
+	row->control_limit[column_index] = cell->control_limit;
+	row->control_disabled[column_index] = disabled;
+	row->control_focused[column_index] = focused;
+	for (choice = 0; choice < MENU_TABLE_CHOICES; choice++)
+		visible_set_safe(choices[choice], FALSE);
+	if (control == MENU_TABLE_CONTROL_NONE)
+		return FALSE;
+	/* (no pill or lock by a control) */
+	visible_set_safe(row->badge[column_index], FALSE);
+	visible_set_safe(row->lock[column_index], FALSE);
+	text->visible = TRUE;
+	/* (a pip's words by it; none in the place of segments or a bar, whose
+	own words are their choices') */
+	if (control == MENU_TABLE_CONTROL_PIP)
+	{
+		short room = (short)(width - TALL_CONTROL_PIP_WIDTH - TALL_CONTROL_PIP_GAP);
+
+		if (cell->fallback[0] && pc_menu_text_width(text, cell->text) > room)
+			csmemcpy(cell->text, cell->fallback, sizeof(cell->text));
+		row->control_words[column_index] = pc_menu_text_fit(text, cell->text, room);
+		tall_color(tall, text, disabled ? tall_plate_dimmed(cell->color ? cell->color : TALL_CELL_COLOR) :
+			cell->color);
+		return TRUE;
+	}
+	row->control_words[column_index] = pc_menu_text_fit(text, none, width);
+	/* (segments' words, each centred in its own, the chosen one's light) */
+	if (control == MENU_TABLE_CONTROL_SEGMENTS)
+	{
+		for (choice = 0; choice < count; choice++)
+		{
+			short from = (short)((long)width * choice / count);
+			short to = (short)((long)width * (choice + 1) / count);
+			unsigned long color = choice == cell->control_value ? TALL_CONTROL_WORDS : TALL_CONTROL_WORDS_BLUE;
+
+			tall_control_place(tall, row, column_index, choices[choice], from, (short)(to - from), FALSE);
+			pc_menu_text_fit(choices[choice], cell->choices[choice], (short)((to - from) - 2 * TALL_CONTROL_INSET));
+			tall_color(tall, choices[choice], disabled ? tall_plate_dimmed(color) : color);
+		}
+		return TRUE;
+	}
+	/* (a bar's value centred on it, its arrows at its ends, an end's a
+	third as bright at its limit) */
+	{
+		short base = row->control_width[column_index];
+		unsigned short arrow[2] = { 0, 0 };
+
+		tall_control_place(tall, row, column_index, choices[0], TALL_CONTROL_ARROW,
+			(short)(base - 2 * TALL_CONTROL_ARROW), FALSE);
+		pc_menu_text_fit(choices[0], cell->text, (short)(width - 2 * TALL_CONTROL_ARROW - 2 * TALL_CONTROL_INSET));
+		tall_color(tall, choices[0], disabled ? tall_plate_dimmed(TALL_CONTROL_WORDS) : TALL_CONTROL_WORDS);
+		for (choice = 1; choice <= 2; choice++)
+		{
+			unsigned long color = cell->control_limit == (choice == 1 ? -1 : 1) ?
+				tall_plate_dimmed(TALL_CONTROL_WORDS_BLUE) : TALL_CONTROL_WORDS_BLUE;
+
+			arrow[0] = (unsigned short)(choice == 1 ? 0x2039 : 0x203A);
+			tall_control_place(tall, row, column_index, choices[choice], (short)(choice == 1 ? 0 :
+				base - TALL_CONTROL_ARROW), TALL_CONTROL_ARROW, TRUE);
+			pc_menu_text_fit(choices[choice], arrow, TALL_CONTROL_ARROW);
+			tall_color(tall, choices[choice], disabled ? tall_plate_dimmed(color) : color);
+		}
+	}
+	return TRUE;
+}
+
 static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *screen)
 {
 	struct menu_table_view *view = &tall->view;
@@ -2658,17 +2902,24 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			struct screen_box *box;
 
 			row->symbol_fill[column_index] = 0;
+			row->control[column_index] = MENU_TABLE_CONTROL_NONE;
 			if (heading)
 			{
+				short choice;
+
 				visible_set_safe(row->text[column_index], FALSE);
 				visible_set_safe(row->badge[column_index], FALSE);
 				visible_set_safe(row->lock[column_index], FALSE);
 				visible_set_safe(row->picture[column_index], FALSE);
+				for (choice = 0; choice < MENU_TABLE_CHOICES; choice++)
+					visible_set_safe(row->choice[column_index][choice], FALSE);
 				continue;
 			}
 			memset(&cell, 0, sizeof(cell));
 			cell.frame = NONE;
 			cell.speaker = NONE;
+			cell.control_value = NONE;
+			cell.control_mark = NONE;
 			if (tall->source)
 				tall->source->cell(row_index, column->block->id, row_focused, &cell);
 			/* (a row's marks, its first cell's) */
@@ -2686,6 +2937,14 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			}
 			if (!row->text[column_index])
 				continue;
+			/* (a control cell's control; where it has none or none fits, its
+			words, as a column of words') */
+			if (column->block->cell == MENU_SCREEN_CELL_CONTROL &&
+				tall_control_frame(tall, row, column_index, &cell, row_focused,
+					cell.disabled != 0 || (tall->plates && disabled)))
+			{
+				continue;
+			}
 			row->text[column_index]->visible = TRUE;
 			width = tall_width(tall, row->text[column_index]);
 			/* (room after the words for its pill and its lock) */
@@ -3674,6 +3933,117 @@ static void tall_symbol_draw(struct screen_tall *tall, struct widget_instance co
 	}
 }
 
+/* a control cell's control (kind="control"), drawn as its words' widget
+is, under its choices' words: segments in one ring split by rules, the
+chosen one filled and ringed; a bar's track ringed between its arrows,
+filled to its value, a notch at its mark; a pip's capsule, filled when on.
+Each shape one rounded box; a third as strong for a control not enabled */
+static void tall_control_draw(struct screen_tall *tall, struct widget_instance const *widget, point2d offset)
+{
+	short row_index, column_index;
+
+	for (row_index = 0; row_index < tall->row_count; row_index++)
+	{
+		struct screen_row_widgets const *row = &tall->rows[row_index];
+
+		if (!row->row || !row->row->visible)
+			continue;
+		for (column_index = 0; column_index < tall->column_count; column_index++)
+		{
+			short control = row->control[column_index];
+			boolean focused = row->control_focused[column_index] != 0;
+			boolean disabled = row->control_disabled[column_index] != 0;
+			unsigned long alpha = disabled ? 0x55UL : 0xFFUL;
+			struct screen_box const *box;
+			short left, width;
+			real x0, x1, y0, y1;
+			pixel32 ring, fill;
+
+			if (row->text[column_index] != widget || !widget->visible || control == MENU_TABLE_CONTROL_NONE)
+				continue;
+			box = tall_box_of(tall, widget);
+			if (!box)
+				continue;
+			if (control == MENU_TABLE_CONTROL_PIP)
+			{
+				/* (after left words, before right ones) */
+				short words = row->control_words[column_index];
+				real at = !tall->columns[column_index].block->right ?
+					(real)(offset.x + widget->horizontal_offset + words + TALL_CONTROL_PIP_GAP) :
+					(real)(offset.x + widget->horizontal_offset + tall_width(tall, row->text[column_index]) - words -
+						TALL_CONTROL_PIP_GAP - TALL_CONTROL_PIP_WIDTH);
+				real top = (real)(offset.y + widget->vertical_offset) +
+					(real)(row->control_line[column_index] - TALL_CONTROL_PIP_HEIGHT) * 0.5f;
+
+				menu_shape_rounded_box(at, top, at + TALL_CONTROL_PIP_WIDTH, top + TALL_CONTROL_PIP_HEIGHT,
+					TALL_CONTROL_PIP_HEIGHT * 0.5f, 1.0f, row->control_value[column_index] > 0 ?
+					(pixel32)(alpha << 24 | TALL_CONTROL_BLUE) : 0, (pixel32)(alpha << 24 | TALL_CONTROL_BLUE));
+				continue;
+			}
+			tall_control_span(row, column_index, &left, &width);
+			x0 = (real)(offset.x + widget->horizontal_offset + left - box->at_x);
+			x1 = x0 + (real)width;
+			y0 = (real)(offset.y + widget->vertical_offset) +
+				(real)(row->control_line[column_index] - TALL_CONTROL_HEIGHT) * 0.5f;
+			y1 = y0 + (real)TALL_CONTROL_HEIGHT;
+			ring = (pixel32)((unsigned long)((focused ? TALL_CONTROL_RING_FOCUSED : TALL_CONTROL_RING) /
+				(disabled ? 3 : 1)) << 24 | TALL_CONTROL_BLUE);
+			fill = (pixel32)((unsigned long)((focused ? TALL_CONTROL_FILL_FOCUSED : TALL_CONTROL_FILL) /
+				(disabled ? 3 : 1)) << 24 | TALL_CONTROL_BLUE);
+			if (control == MENU_TABLE_CONTROL_BAR)
+			{
+				short value = (short)PIN(row->control_value[column_index], 0, 1000);
+				short mark = row->control_mark[column_index];
+				real filled;
+
+				x0 += (real)TALL_CONTROL_ARROW;
+				x1 -= (real)TALL_CONTROL_ARROW;
+				filled = x0 + (x1 - x0) * (real)value / 1000.0f;
+				/* (filled to its value, none at its least: one box, its
+				corners no rounder than half its length) */
+				if (value > 0)
+					menu_shape_rounded_box(x0, y0, filled, y1, MIN(TALL_CONTROL_RADIUS, (filled - x0) * 0.5f), 0.0f,
+						fill, 0);
+				menu_shape_rounded_box(x0, y0, x1, y1, TALL_CONTROL_RADIUS, 2.0f, 0, ring);
+				if (mark != NONE)
+				{
+					real at = x0 + (x1 - x0) * (real)PIN(mark, 0, 1000) / 1000.0f;
+					pixel32 notch = (pixel32)((unsigned long)(TALL_CONTROL_NOTCH / (disabled ? 3 : 1)) << 24 |
+						TALL_CONTROL_BLUE);
+
+					at = PIN(at, x0 + 2.0f, x1 - 3.0f);
+					menu_shape_rounded_box(at, y0 + 5.0f, at + 1.0f, y0 + 12.0f, 0.0f, 0.0f, notch, 0);
+				}
+			}
+			else if (control == MENU_TABLE_CONTROL_SEGMENTS)
+			{
+				short count = row->control_count[column_index];
+				short chosen = row->control_value[column_index];
+				short segment;
+
+				/* (the chosen one filled and ringed inside the ring; an end's
+				with the ring's corners) */
+				if (chosen >= 0 && chosen < count)
+				{
+					real from = x0 + (x1 - x0) * (real)chosen / (real)count;
+					real to = x0 + (x1 - x0) * (real)(chosen + 1) / (real)count;
+
+					menu_shape_rounded_box(from, y0, to, y1, chosen == 0 || chosen == count - 1 ?
+						TALL_CONTROL_RADIUS : 0.0f, 2.0f, (pixel32)(alpha << 24 | TALL_CONTROL_CHOSEN),
+						(pixel32)(alpha << 24 | TALL_CONTROL_CHOSEN_RING));
+				}
+				menu_shape_rounded_box(x0, y0, x1, y1, TALL_CONTROL_RADIUS, 1.0f, 0, ring);
+				for (segment = 1; segment < count; segment++)
+				{
+					real at = x0 + (x1 - x0) * (real)segment / (real)count;
+
+					menu_shape_rounded_box(at, y0 + 1.0f, at + 1.0f, y1 - 1.0f, 0.0f, 0.0f, ring, 0);
+				}
+			}
+		}
+	}
+}
+
 static void tall_chat_keyboard_draw(struct screen_tall *tall, point2d offset)
 {
 	int keyboard = FALSE;
@@ -3811,7 +4181,7 @@ static boolean tall_do(struct screen_open *open, struct widget_instance *widget,
 
 				if (!tall->columns[column_index].block->action || !cell || !cell->visible)
 					continue;
-				if (clicked || ui_widget_port_take_click(&x, &y))
+				if (clicked || (clicked = ui_widget_port_take_click(&x, &y)) != FALSE)
 				{
 					short left = tall_box_of(tall, cell)->at_x;
 
@@ -3824,6 +4194,42 @@ static boolean tall_do(struct screen_open *open, struct widget_instance *widget,
 					}
 				}
 				break;
+			}
+			/* (a click or a tap on a control cell's bar's arrow: the table's
+			left or right, as the keys; on its segments or its bar: where along
+			them, for its column's do, else the table's) */
+			for (column_index = 0; column_index < tall->column_count; column_index++)
+			{
+				struct screen_row_widgets const *row = &tall->rows[target->index];
+				char const *action = target->action;
+				short side;
+
+				if (row->control[column_index] != MENU_TABLE_CONTROL_SEGMENTS &&
+					row->control[column_index] != MENU_TABLE_CONTROL_BAR)
+				{
+					continue;
+				}
+				if (!clicked && !(clicked = ui_widget_port_take_click(&x, &y)))
+					break;
+				side = tall_control_arrow(row, (short)column_index, x);
+				if (side)
+					action = side < 0 ? tall->table->left_action : tall->table->right_action;
+				else
+				{
+					menu_table_control_pick = tall_control_at(row, (short)column_index, x);
+					if (menu_table_control_pick != NONE && tall->columns[column_index].block->action)
+						action = tall->columns[column_index].block->action;
+				}
+				if (!action)
+				{
+					menu_table_control_pick = NONE;
+					return FALSE;
+				}
+				screen_action_row = target->index;
+				result = screen_action_run(widget, event, action, deleted);
+				screen_action_row = NONE;
+				menu_table_control_pick = NONE;
+				return result;
 			}
 			if (!target->action)
 				return FALSE;
