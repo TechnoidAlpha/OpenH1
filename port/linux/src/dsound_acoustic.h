@@ -1,0 +1,59 @@
+/*
+DSOUND_ACOUSTIC.H
+
+audio.propagation "enhanced" (port/linux/src/acoustic.h): what the game
+gives a 3D voice of its path (source/sound/sound_dsound_xbox.c,
+dsound_port_set_channel_acoustic) and the mixer takes
+(port/linux/src/dsound_sdl.c). Needs DirectSound's types first.
+*/
+
+#ifndef DSOUND_ACOUSTIC_H
+#define DSOUND_ACOUSTIC_H
+
+/* audio.propagation "enhanced": a 3D voice's direct path as the acoustic
+scene hears it (port/linux/src/acoustic.c), in place of the game's straight
+line and its one obstruction ray: where it arrives from (a doorway, around a
+corner) and its direct, high frequency and room levels, millibels as
+SetI3DL2Source's. "xbox" (the default) never sets it: on stays FALSE and the
+voice is mixed as it was, to the bit (test_mixer.py,
+test_propagation_default_is_the_mix_as_it_was) */
+#ifndef VOICE_ACOUSTIC_DEFINED
+#define VOICE_ACOUSTIC_DEFINED
+/* (S4: the early reflections a voice carries, at most) */
+#define VOICE_ACOUSTIC_REFLECTIONS 6
+struct voice_acoustic
+{
+	BOOL on;
+	float position[3];
+	LONG direct, direct_hf, room;
+	/* S4: its first order reflections off the walls round the listener, each
+	the unit direction it arrives from (the same space as position), seconds
+	after the direct sound, its gain of the direct sound's amplitude (mid
+	band) and its high band's share of that */
+	LONG reflection_count;
+	float reflection_arrival[VOICE_ACOUSTIC_REFLECTIONS][3];
+	float reflection_delay[VOICE_ACOUSTIC_REFLECTIONS];
+	float reflection_gain[VOICE_ACOUSTIC_REFLECTIONS];
+	float reflection_high[VOICE_ACOUSTIC_REFLECTIONS];
+	/* S5: its share of its own room's reverberation, heard through the
+	doorway it arrives by (0: none, the source in the listener's room), and
+	that room's decay (seconds, mid band) and its high band's share of that */
+	float coupled_gain, coupled_decay, coupled_decay_hf;
+};
+#endif
+
+
+/* the voice's path (NULL: the Xbox's again) */
+HRESULT WINAPI dsound_sdl_stream_set_acoustic(LPDIRECTSOUNDSTREAM stream, const struct voice_acoustic *acoustic);
+
+/* S5: the listener's room as the level's shape gives it (NULL: the game's
+I3DL2 room as it is): its decay, seconds, mid and high band, and how much of
+it is taken over the game's (0 to 1) */
+void dsound_sdl_set_room_shape(const float *shape);
+
+/* S6: a sound within a meter of the head on headphones through the HRTF
+heard near (each ear's own direction, a near sphere's bands): on with
+"enhanced" */
+void dsound_sdl_set_near_field(int on);
+
+#endif

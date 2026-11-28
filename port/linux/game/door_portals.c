@@ -439,6 +439,14 @@ static boolean door_portals_shut(
 		(door_portals.shut[portal_index >> 5] & (1ul << (portal_index & 31))) != 0;
 }
 
+/* whether a portal is shut this frame (audio.propagation "enhanced":
+port/linux/game/acoustic_game.c closes its portals as the lights' are) */
+boolean door_portals_portal_shut(
+	short portal_index)
+{
+	return door_portals_shut(portal_index);
+}
+
 /* the clusters a sphere floods into from a cluster through the portals, as
 structure_clusters_in_sphere finds them (each portal the sphere meets, to a
 cluster not yet reached), but not through a shut portal where shut is TRUE:

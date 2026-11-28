@@ -903,6 +903,12 @@ static const struct config_setting config_settings[] =
 		"images above a sound's own rate through; \"sinc\" with a band-limited low\n"
 		"pass, which keeps them out; \"linear\" between neighbouring samples,\n"
 		"brighter for the aliasing it lets through." },
+	{ "audio.propagation", _config_string, "\"xbox\"", "HALO_AUDIO_PROPAGATION", _environment_value, _platform_all,
+		"How the world's sounds reach you past walls and doors: \"xbox\" as the\n"
+		"Xbox did, muffled whenever one line from the sound to you is blocked;\n"
+		"\"enhanced\" through the level's shape, heard through a doorway from\n"
+		"the doorway, through a thin wall or glass less muffled than through\n"
+		"rock, and fading smoothly as a corner comes between you." },
 	{ "audio.listening_mode", _config_string, "\"default\"", "HALO_AUDIO_LISTENING_MODE", _environment_value,
 		_platform_all,
 		"How wide the sound's range of loudness is: \"default\" plays the mix as\n"
@@ -3557,6 +3563,10 @@ static const struct config_setting config_settings[] =
 	{ "debug.dynamic_lights_log", _config_boolean, "false", "HALO_DYNAMIC_LIGHTS_LOG", _environment_value, _platform_all,
 		"Log where the first projectile's light is drawn each frame (the\n"
 		"enhanced dynamic lights)." },
+	{ "debug.audio_propagation_key", _config_boolean, "false", "HALO_AUDIO_PROPAGATION_KEY", _environment_value,
+		_platform_all,
+		"F8 switches audio.propagation between \"xbox\" and \"enhanced\" for the\n"
+		"run (not saved), to compare them while playing; the switch is logged." },
 	{ "debug.doors_pass_light", _config_boolean, "false", "HALO_DOORS_PASS_LIGHT", _environment_value, _platform_all,
 		"Leave the closed doors' portals open to the dynamic lights, as the game\n"
 		"did: a light behind a closed door lights the near side (for comparing)." },
@@ -5496,6 +5506,7 @@ static const struct
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
+	{ "audio.propagation", { "xbox", "enhanced", NULL }, NULL },
 	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
 	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },

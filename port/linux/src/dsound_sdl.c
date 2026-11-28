@@ -88,6 +88,7 @@ and gains (record, voices_log).
 #include "port_config.h"
 #include "voice_audio.h"
 #include "hrtf_sofa.h"
+#include "dsound_acoustic.h"
 
 #include <SDL3/SDL.h>
 #include <math.h>
@@ -103,6 +104,11 @@ and gains (record, voices_log).
 #define MAXIMUM_OUTPUT_CHANNELS 6
 #define MAXIMUM_STREAM_PACKETS 64
 #define MIX_CHUNK_FRAMES 1024
+/* audio.propagation "enhanced" (S4): a voice's signal kept for its early
+reflections (a power of two over ECHO_LONGEST and a mix's frames), and the
+latest a reflection comes after the direct sound (80 ms) */
+#define ECHO_FRAMES 8192
+#define ECHO_LONGEST 3840
 /* the frames a voice cut off fades out over (voice_cut): 5 ms */
 #define CUT_FADE_FRAMES 240
 
@@ -212,11 +218,39 @@ struct hrtf_parameters
 	float pair[2];
 };
 
+/* struct voice_acoustic: dsound_acoustic.h's, here again for a build of
+this file's mixer alone (tools/harness: test_mixer.py, test_acoustic.py) */
+#ifndef VOICE_ACOUSTIC_DEFINED
+#define VOICE_ACOUSTIC_DEFINED
+/* (S4: the early reflections a voice carries, at most) */
+#define VOICE_ACOUSTIC_REFLECTIONS 6
+struct voice_acoustic
+{
+	BOOL on;
+	float position[3];
+	LONG direct, direct_hf, room;
+	/* S4: its first order reflections off the walls round the listener, each
+	the unit direction it arrives from (the same space as position), seconds
+	after the direct sound, its gain of the direct sound's amplitude (mid
+	band) and its high band's share of that */
+	LONG reflection_count;
+	float reflection_arrival[VOICE_ACOUSTIC_REFLECTIONS][3];
+	float reflection_delay[VOICE_ACOUSTIC_REFLECTIONS];
+	float reflection_gain[VOICE_ACOUSTIC_REFLECTIONS];
+	float reflection_high[VOICE_ACOUSTIC_REFLECTIONS];
+	/* S5: its share of its own room's reverberation, heard through the
+	doorway it arrives by (0: none, the source in the listener's room), and
+	that room's decay (seconds, mid band) and its high band's share of that */
+	float coupled_gain, coupled_decay, coupled_decay_hf;
+};
+#endif
+
 /* what the game sets on a voice, on its side (the stream's pending), which
 the mixer takes over to its own, the stream's fields of the same names
 (voice_settings_take) */
 struct voice_settings
 {
+	struct voice_acoustic acoustic;
 	BOOL paused;
 	DWORD frequency;
 	float volume;
@@ -297,6 +331,22 @@ struct sdl_stream
 	millibels with occlusion, and its rolloff factor (SetI3DL2Source) */
 	LONG room, room_hf;
 	float room_rolloff_factor;
+	/* audio.propagation "enhanced"'s direct path (voice_acoustic; off: the
+	position and levels above) */
+	struct voice_acoustic acoustic;
+	/* its early reflections (S4, echo_mix): the voice's mono signal a while
+	back (echo, ECHO_FRAMES of it, allocated once the voice has any; frame
+	echo_at next), and each reflection as the last mix left it: its delay in
+	frames, gain, high band's low pass, direction ahead of the head (right,
+	up, ahead) and the low pass's state; echo_on: running last mix */
+	float *echo;
+	unsigned long echo_at;
+	BOOL echo_on;
+	long echo_delay[VOICE_ACOUSTIC_REFLECTIONS];
+	float echo_gain[VOICE_ACOUSTIC_REFLECTIONS], echo_high[VOICE_ACOUSTIC_REFLECTIONS];
+	float echo_direction[VOICE_ACOUSTIC_REFLECTIONS][3], echo_dull;
+	/* (S5: its send to the other room's tail, as last mixed) */
+	float coupled_now;
 
 	/* the voices the mixer mixes, as it took them (mixing_streams) */
 	struct sdl_stream *mixing_link;
@@ -1512,6 +1562,226 @@ static void hrtf_place(float right, float up, float ahead, float distance, BOOL 
 	parameters->delay[!mirrored] = 0.0f;
 }
 
+/* S6 (audio.propagation "enhanced", dsound_sdl_set_near_field): a sound
+within NEAR_FIELD_FAR meters of the head through the HRTF, each ear's
+direction taken from that ear (NEAR_FIELD_HEAD from the middle), and each
+ear's bands corrected by how a rigid sphere's response at that distance
+differs from its response at NEAR_FIELD_FAR (Duda & Martens, JASA 104(5),
+1998): near_field_table, every NEAR_FIELD_STEP meters from NEAR_FIELD_NEAREST
+and every 5 degrees from the ear's axis, worked out when first turned on */
+#define NEAR_FIELD_HEAD 0.0875f
+#define NEAR_FIELD_FAR 1.0f
+#define NEAR_FIELD_NEAREST 0.1f
+#define NEAR_FIELD_STEP 0.025f
+#define NEAR_FIELD_DISTANCES 37
+#define NEAR_FIELD_ANGLES 37
+#define NEAR_FIELD_LIMIT 18.0f
+
+static BOOL near_field_on, near_field_ready;
+static float near_field_table[NEAR_FIELD_DISTANCES][NEAR_FIELD_ANGLES][HRTF_BANDS];
+
+/* the bands' middles (geometric, between hrtf_crossovers; the lowest at 250
+Hz, the highest at 16.7 kHz) */
+static const float near_field_centres[HRTF_BANDS] =
+	{ 250.0f, 707.1f, 1414.2f, 2449.5f, 3674.2f, 5489.7f, 8185.4f, 11832.2f, 16733.2f };
+
+struct near_complex
+{
+	double re, im;
+};
+
+static struct near_complex near_mul(struct near_complex a, struct near_complex b)
+{
+	struct near_complex out = { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
+
+	return out;
+}
+
+static struct near_complex near_div(struct near_complex a, struct near_complex b)
+{
+	double d = b.re * b.re + b.im * b.im;
+	struct near_complex out = { (a.re * b.re + a.im * b.im) / d, (a.im * b.re - a.re * b.im) / d };
+
+	return out;
+}
+
+static struct near_complex near_add(struct near_complex a, struct near_complex b, double scale)
+{
+	struct near_complex out = { a.re + scale * b.re, a.im + scale * b.im };
+
+	return out;
+}
+
+static double near_abs(struct near_complex a)
+{
+	return sqrt(a.re * a.re + a.im * a.im);
+}
+
+/* a rigid sphere's (radius NEAR_FIELD_HEAD) response at a point on it, to a
+source distance meters from its middle, angle radians from that point, at
+frequency, over the free field's at the middle (magnitude): Duda & Martens'
+series, its terms' Hankel functions normalised (their appendix) */
+static double near_field_sphere(double distance, double angle, double frequency)
+{
+	double mu = 2.0 * 3.14159265358979 * frequency * NEAR_FIELD_HEAD / 343.0, rho = distance / NEAR_FIELD_HEAD;
+	double x = cos(angle), p2 = 1.0, p1 = x, old_ratio = 1.0, new_ratio;
+	struct near_complex one = { 1.0, 0.0 }, zr = { 0.0, -1.0 / (mu * rho) }, za = { 0.0, -1.0 / mu };
+	struct near_complex qr2 = zr, qr1 = near_mul(zr, near_add(one, zr, -1.0));
+	struct near_complex qa2 = za, qa1 = near_mul(za, near_add(one, za, -1.0));
+	struct near_complex sum, term;
+	int m;
+
+	sum = near_div(zr, near_mul(za, near_add(za, one, -1.0)));
+	{
+		/* 3 x zr (zr - 1) / (za (2 za^2 - 2 za + 1)) */
+		struct near_complex top = near_mul(zr, near_add(zr, one, -1.0)), za2 = near_mul(za, za), bottom;
+
+		top.re *= 3.0 * x;
+		top.im *= 3.0 * x;
+		bottom = near_add(near_add(one, za2, 2.0), za, -2.0);
+		term = near_div(top, near_mul(za, bottom));
+	}
+	sum = near_add(sum, term, 1.0);
+	new_ratio = near_abs(term) / near_abs(sum);
+	for (m = 2; m < 1000 && (old_ratio > 1.0e-9 || new_ratio > 1.0e-9); m++)
+	{
+		struct near_complex qr, qa, denominator;
+		double p = ((2.0 * m - 1.0) * x * p1 - (m - 1.0) * p2) / m;
+
+		qr = near_add(qr2, near_mul(zr, qr1), -(2.0 * m - 1.0));
+		qa = near_add(qa2, near_mul(za, qa1), -(2.0 * m - 1.0));
+		denominator = near_mul(za, qa);
+		denominator.re = denominator.re * (m + 1.0) - qa1.re;
+		denominator.im = denominator.im * (m + 1.0) - qa1.im;
+		term = near_div(qr, denominator);
+		term.re *= (2.0 * m + 1.0) * p;
+		term.im *= (2.0 * m + 1.0) * p;
+		sum = near_add(sum, term, 1.0);
+		qr2 = qr1;
+		qr1 = qr;
+		qa2 = qa1;
+		qa1 = qa;
+		p2 = p1;
+		p1 = p;
+		old_ratio = new_ratio;
+		new_ratio = near_abs(term) / near_abs(sum);
+		/* (both recursions scaled down alike, their terms' ratios kept: at
+		low frequencies near the head they grow past a double before the
+		series has converged, which made the table's nearest cells NaN) */
+		if (fabs(qa1.re) > 1.0e100 || fabs(qa1.im) > 1.0e100)
+		{
+			qr2.re *= 1.0e-100;
+			qr2.im *= 1.0e-100;
+			qr1.re *= 1.0e-100;
+			qr1.im *= 1.0e-100;
+			qa2.re *= 1.0e-100;
+			qa2.im *= 1.0e-100;
+			qa1.re *= 1.0e-100;
+			qa1.im *= 1.0e-100;
+		}
+	}
+	return rho * near_abs(sum) / mu;
+}
+
+static void near_field_initialize(void)
+{
+	int d, a, band;
+
+	if (near_field_ready)
+		return;
+	for (a = 0; a < NEAR_FIELD_ANGLES; a++)
+	{
+		double angle = a * 5.0 * (3.14159265358979 / 180.0);
+
+		for (band = 0; band < HRTF_BANDS; band++)
+		{
+			double far = near_field_sphere(NEAR_FIELD_FAR, angle, near_field_centres[band]);
+
+			for (d = 0; d < NEAR_FIELD_DISTANCES; d++)
+			{
+				double here = near_field_sphere(NEAR_FIELD_NEAREST + d * NEAR_FIELD_STEP, angle, near_field_centres[band]);
+				float decibels = (float)(20.0 * log10(here / far));
+
+				/* (no correction where the series gives none) */
+				if (!isfinite(decibels))
+					decibels = 0.0f;
+				near_field_table[d][a][band] = decibels > NEAR_FIELD_LIMIT ? NEAR_FIELD_LIMIT :
+					decibels < -NEAR_FIELD_LIMIT ? -NEAR_FIELD_LIMIT : decibels;
+			}
+		}
+	}
+	near_field_ready = TRUE;
+}
+
+/* the correction (dB) of each band at meters from the middle, degrees from
+the ear's axis (interpolated) */
+static void near_field_correction(float meters, float degrees, float *decibels)
+{
+	float distance = (meters < NEAR_FIELD_NEAREST ? NEAR_FIELD_NEAREST : meters > NEAR_FIELD_FAR ? NEAR_FIELD_FAR : meters);
+	float row = (distance - NEAR_FIELD_NEAREST) / NEAR_FIELD_STEP, column = degrees / 5.0f, r, c;
+	int d, a, band;
+
+	column = column < 0.0f ? 0.0f : column > NEAR_FIELD_ANGLES - 1 ? (float)(NEAR_FIELD_ANGLES - 1) : column;
+	d = (int)row < NEAR_FIELD_DISTANCES - 1 ? (int)row : NEAR_FIELD_DISTANCES - 2;
+	a = (int)column < NEAR_FIELD_ANGLES - 1 ? (int)column : NEAR_FIELD_ANGLES - 2;
+	r = row - (float)d;
+	c = column - (float)a;
+	for (band = 0; band < HRTF_BANDS; band++)
+	{
+		float low = near_field_table[d][a][band] + (near_field_table[d][a + 1][band] - near_field_table[d][a][band]) * c;
+		float high = near_field_table[d + 1][a][band] +
+			(near_field_table[d + 1][a + 1][band] - near_field_table[d + 1][a][band]) * c;
+
+		decibels[band] = low + (high - low) * r;
+	}
+}
+
+/* hrtf_place for a sound meters (under NEAR_FIELD_FAR) from the middle of
+the head on headphones: each ear's bands from the table in that ear's own
+direction, corrected for the distance; its delay as hrtf_place's. Within
+two head radii it fades to the middle (as hrtf_place's within HRTF_NEAR) */
+static void hrtf_place_near(float right, float up, float ahead, float distance, float meters,
+	struct hrtf_parameters *parameters)
+{
+	float strength = (meters - NEAR_FIELD_HEAD) / NEAR_FIELD_HEAD, ear_offset = NEAR_FIELD_HEAD / listener.distance_factor;
+	struct hrtf_direction middle;
+	int ear, band, mirrored = right < 0.0f;
+
+	float fade = (NEAR_FIELD_FAR - meters) / (0.2f * NEAR_FIELD_FAR);
+
+	/* (each ear's own way faded in from a meter to 80 cm, so the near path
+	meets the far at a meter) */
+	strength = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
+	ear_offset *= fade < 0.0f ? 0.0f : fade > 1.0f ? 1.0f : fade;
+	hrtf_lookup(distance > 1.0e-4f ? atan2f(fabsf(right), ahead) * (180.0f / 3.14159265f) : 0.0f,
+		distance > 1.0e-4f ? atan2f(up, sqrtf(right * right + ahead * ahead)) * (180.0f / 3.14159265f) : 0.0f, &middle);
+	for (ear = 0; ear < 2; ear++)
+	{
+		/* (the left ear (0) to the left of the middle, the right to the right) */
+		float side = right - (ear ? ear_offset : -ear_offset), horizontal = sqrtf(side * side + ahead * ahead);
+		float axis = ear ? right : -right, cosine = distance > 1.0e-4f ? axis / distance : 0.0f;
+		float correction[HRTF_BANDS], gain[HRTF_BANDS];
+		struct hrtf_direction direction;
+		const float *decibels;
+
+		hrtf_lookup(atan2f(fabsf(side), ahead) * (180.0f / 3.14159265f),
+			atan2f(up, horizontal) * (180.0f / 3.14159265f), &direction);
+		decibels = ear ^ (side < 0.0f) ? direction.right : direction.left;
+		cosine = cosine < -1.0f ? -1.0f : cosine > 1.0f ? 1.0f : cosine;
+		near_field_correction(meters, acosf(cosine) * (180.0f / 3.14159265f), correction);
+		for (band = 0; band < HRTF_BANDS; band++)
+		{
+			parameters->decibels[ear][band] = strength * (decibels[band] + correction[band]);
+			gain[band] = powf(10.0f, parameters->decibels[ear][band] / 20.0f);
+		}
+		for (band = 0; band < HRTF_BANDS - 1; band++)
+			parameters->weights[ear][band] = gain[band] - gain[band + 1];
+		parameters->weights[ear][HRTF_BANDS - 1] = gain[HRTF_BANDS - 1];
+	}
+	parameters->delay[mirrored ? 1 : 0] = floorf(strength * middle.delay + 0.5f);
+	parameters->delay[!mirrored] = 0.0f;
+}
+
 /* the frame delay frames before newest (at least 1: one frame each side of
 it is read; at most HRTF_FRAMES - 2), interpolated (Catmull-Rom) */
 static float hrtf_read(const float *newest, float delay)
@@ -1980,9 +2250,14 @@ static void spatialize_at(const struct sdl_stream *stream, float side, float up,
 	*hrtf_on = hrtf_enabled || stream->hrtf_mix > 0.0f;
 	if (*hrtf_on)
 	{
-		/* (on 5.1 a sound behind as the direction mirrored ahead) */
-		hrtf_place(side, up, output_channels == 6 ? fabsf(ahead) : ahead, distance,
-			output_channels == 6 && ahead < 0.0f, hrtf_out);
+		/* (on 5.1 a sound behind as the direction mirrored ahead; S6: on
+		headphones within a meter, each ear its own way) */
+		if (near_field_on && output_channels == 2 && listener.distance_factor > 0.0f &&
+			distance * listener.distance_factor < NEAR_FIELD_FAR)
+			hrtf_place_near(side, up, ahead, distance, distance * listener.distance_factor, hrtf_out);
+		else
+			hrtf_place(side, up, output_channels == 6 ? fabsf(ahead) : ahead, distance,
+				output_channels == 6 && ahead < 0.0f, hrtf_out);
 		hrtf_out->gain = 0.70710678f * attenuation * gain_from_millibels(stream->direct);
 		hrtf_out->pair[0] = pair[0];
 		hrtf_out->pair[1] = pair[1];
@@ -2013,8 +2288,11 @@ static void spatialize(const struct sdl_stream *stream, float *left, float *righ
 	}
 	else
 	{
+		/* (audio.propagation "enhanced": from where its path arrives) */
+		const float *position = stream->acoustic.on ? stream->acoustic.position : stream->position;
+
 		for (axis = 0; axis < 3; axis++)
-			offset[axis] = stream->position[axis] - listener.position[axis];
+			offset[axis] = position[axis] - listener.position[axis];
 		/* left-handed: right = top x front */
 		right_axis[0] = listener.top[1] * listener.front[2] - listener.top[2] * listener.front[1];
 		right_axis[1] = listener.top[2] * listener.front[0] - listener.top[0] * listener.front[2];
@@ -2764,6 +3042,471 @@ static void mix_profiles_log(void)
 
 /* ---------- mixing */
 
+/* ---------- early reflections (audio.propagation "enhanced", S4)
+
+A voice whose path carries reflections (voice_acoustic) keeps its mono
+signal (echo), and each reflection reads it back its delay later, at its
+gain, through a one-pole low pass for the wall's high band, onto six
+fixed directions about the head (echo_bus: right, left, up, down, ahead,
+behind), each direction turned into the head's own frame as the mix starts
+(spatialize's orientation), so they turn with the head every mix. A
+reflection is panned onto the directions by its positive parts along them
+(their squares sum to one: its energy kept, and one from straight ahead is
+heard from there alone). The six are heard once a mix, after the reverb
+(echo_decode), each through the HRTF as a 3D voice is (or panned, without
+it): the cost is the voices' taps and six HRTF runs a mix, not six a
+voice. A reflection whose delay changes (another wall, or the same one
+further) is crossfaded over the mix from the old to the new, so nothing
+clicks. None of it runs while no voice has reflections ("xbox" never gives
+any: a voice's echo is never allocated). */
+
+#define ECHO_SPEAKERS 6
+/* (the high band left by the most absorbing wall, at the reference: the
+signal dulled to it, a reflection's own a blend of it and the signal) */
+#define ECHO_DULL_GAIN 0.25f
+
+static float echo_bus[ECHO_SPEAKERS][MIX_CHUNK_FRAMES];
+/* (written by a voice this mix; and last mix, so that the HRTF's lines play
+out) */
+static BOOL echo_bus_used, echo_bus_was_used;
+/* (the mix's reverb send, whose frames the bus's are: a voice mixed into
+anything else, mix_cut's fade, has no reflections) */
+static float *echo_send;
+static const float echo_speaker_directions[ECHO_SPEAKERS][3] = {
+	{ 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f },
+	{ 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f } };
+static struct echo_speaker
+{
+	struct hrtf_parameters hrtf;
+	float kept[2][HRTF_FRAMES], bands[HRTF_BANDS - 1][2];
+	float left, right, pair[2];
+} echo_speakers[ECHO_SPEAKERS];
+static unsigned long echo_placed_channels;
+static BOOL echo_placed, echo_placed_hrtf;
+
+/* S5, audio.propagation "enhanced": a sound in another room is heard with
+that room's own reverberation, through the doorway it arrives by. The
+voices outside the listener's room send to one more reverberator (an eight
+line feedback delay network, its lines' losses set from the room's decay,
+Jot's, with a Hadamard matrix), and its tail is heard from the way they
+arrive, on the reflections' six directions: the listener's room decays as
+its own, the other's after it as its own (a double slope). Its room is the
+voices' (weighted by their sends). It runs only while something is sent to
+it or rings in it. */
+#define COUPLED_LINES 8
+#define COUPLED_SIZE 4096
+static const long coupled_lengths[COUPLED_LINES] = { 1931, 2203, 2539, 2851, 3209, 3527, 3803, 4079 };
+static struct
+{
+	float lines[COUPLED_LINES][COUPLED_SIZE];
+	float state[COUPLED_LINES], gain[COUPLED_LINES], damping[COUPLED_LINES];
+	unsigned long at, quiet;
+	float decay, decay_hf, weights[ECHO_SPEAKERS];
+	BOOL active;
+	/* this mix's: the send, and the senders' directions and rooms weighted */
+	float send[MIX_CHUNK_FRAMES];
+	float direction[3], weight, log_decay, log_decay_hf;
+	BOOL sent;
+} coupled;
+
+/* (the mixer's thread) the tail, onto the bus's directions */
+static void coupled_run(unsigned long frames)
+{
+	float weights[ECHO_SPEAKERS], share = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	unsigned long frame;
+	int line, speaker, axis;
+
+	if (coupled.sent && coupled.weight > 0.0f)
+	{
+		float decay = expf(coupled.log_decay / coupled.weight), decay_hf = expf(coupled.log_decay_hf / coupled.weight);
+		float size = sqrtf(dot3(coupled.direction, coupled.direction));
+
+		decay = decay < 0.1f ? 0.1f : decay > 20.0f ? 20.0f : decay;
+		decay_hf = decay_hf < 0.1f ? 0.1f : decay_hf > 1.0f ? 1.0f : decay_hf;
+		/* (each line's loss for its length, and its high band's further) */
+		if (fabsf(decay - coupled.decay) > 0.02f * coupled.decay || fabsf(decay_hf - coupled.decay_hf) > 0.02f)
+		{
+			float cosine = frequency_cosine(environment.flHFReference);
+
+			for (line = 0; line < COUPLED_LINES; line++)
+			{
+				float seconds = (float)coupled_lengths[line] / OUTPUT_RATE;
+				float gain = powf(10.0f, -3.0f * seconds / decay), high = powf(10.0f, -3.0f * seconds / (decay * decay_hf));
+
+				coupled.gain[line] = gain;
+				coupled.damping[line] = lowpass_coefficient(high / gain, cosine);
+			}
+			coupled.decay = decay;
+			coupled.decay_hf = decay_hf;
+		}
+		for (axis = 0; axis < 3; axis++)
+		{
+			float part = size > 1e-6f ? coupled.direction[axis] / size : axis == 2 ? 1.0f : 0.0f;
+
+			weights[axis * 2] = part > 0.0f ? part : 0.0f;
+			weights[axis * 2 + 1] = part < 0.0f ? -part : 0.0f;
+		}
+		if (!coupled.active)
+			memcpy(coupled.weights, weights, sizeof(weights));
+		coupled.active = TRUE;
+		coupled.quiet = 0;
+	}
+	else
+		memcpy(weights, coupled.weights, sizeof(weights));
+	for (frame = 0; frame < frames; frame++)
+	{
+		float out[COUPLED_LINES], a, b, c, d, e, f, g, h, tail = 0.0f, x = coupled.sent ? coupled.send[frame] : 0.0f;
+		float t = (float)(frame + 1) * share;
+
+		for (line = 0; line < COUPLED_LINES; line++)
+		{
+			float y = coupled.lines[line][(coupled.at - coupled_lengths[line]) & (COUPLED_SIZE - 1)];
+
+			coupled.state[line] = flush_denormal(y + coupled.damping[line] * (coupled.state[line] - y));
+			out[line] = coupled.state[line] * coupled.gain[line];
+			tail += out[line];
+		}
+		/* (the Hadamard matrix of eight, over the square root of eight) */
+		a = out[0] + out[1]; b = out[0] - out[1]; c = out[2] + out[3]; d = out[2] - out[3];
+		e = out[4] + out[5]; f = out[4] - out[5]; g = out[6] + out[7]; h = out[6] - out[7];
+		out[0] = a + c; out[2] = a - c; out[1] = b + d; out[3] = b - d;
+		out[4] = e + g; out[6] = e - g; out[5] = f + h; out[7] = f - h;
+		for (line = 0; line < 4; line++)
+		{
+			float p = out[line], q = out[line + 4];
+
+			coupled.lines[line][coupled.at & (COUPLED_SIZE - 1)] = (p + q) * 0.35355339f + x;
+			coupled.lines[line + 4][coupled.at & (COUPLED_SIZE - 1)] = (p - q) * 0.35355339f + (line & 1 ? -x : x);
+		}
+		coupled.at++;
+		tail *= 0.35355339f;
+		peak = fmaxf(peak, fabsf(tail));
+		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+		{
+			float weight = coupled.weights[speaker] + (weights[speaker] - coupled.weights[speaker]) * t;
+
+			if (weight != 0.0f)
+				echo_bus[speaker][frame] += tail * weight;
+		}
+	}
+	memcpy(coupled.weights, weights, sizeof(weights));
+	echo_bus_used = TRUE;
+	/* (stopped once nothing is sent and it has rung out) */
+	if (!coupled.sent && peak < 1.0e-6f && (coupled.quiet += frames) > COUPLED_SIZE)
+	{
+		memset(coupled.lines, 0, sizeof(coupled.lines));
+		memset(coupled.state, 0, sizeof(coupled.state));
+		coupled.active = FALSE;
+	}
+	coupled.sent = FALSE;
+	coupled.weight = coupled.log_decay = coupled.log_decay_hf = 0.0f;
+	memset(coupled.direction, 0, sizeof(coupled.direction));
+	memset(coupled.send, 0, sizeof(coupled.send));
+}
+
+/* S5: the listener's room shaped by the level (dsound_sdl_set_room_shape):
+the game's I3DL2 room with its decay and its high band's ratio moved toward
+the room's own (geometrically, by the blend); none set, the game's as it is */
+static float room_shape_set[4], room_shape[4];
+static BOOL room_shape_changed;
+static DSI3DL2LISTENER room_shaped_environment;
+
+static const DSI3DL2LISTENER *room_shaped(const DSI3DL2LISTENER *properties)
+{
+	float blend = room_shape[3], decay, ratio;
+
+	if (room_shape[0] <= 0.0f || blend <= 0.0f)
+		return properties;
+	blend = blend > 1.0f ? 1.0f : blend;
+	room_shaped_environment = *properties;
+	decay = expf((1.0f - blend) * logf(fmaxf(properties->flDecayTime, 0.1f)) + blend * logf(room_shape[0]));
+	ratio = expf((1.0f - blend) * logf(fmaxf(properties->flDecayHFRatio, 0.1f)) +
+		blend * logf(fmaxf(room_shape[1], 0.05f) / room_shape[0]));
+	room_shaped_environment.flDecayTime = decay < 0.1f ? 0.1f : decay > 20.0f ? 20.0f : decay;
+	room_shaped_environment.flDecayHFRatio = ratio < 0.1f ? 0.1f : ratio > 2.0f ? 2.0f : ratio;
+	return &room_shaped_environment;
+}
+
+
+/* (the mixer's thread) a voice's reflections for frames of its mono signal
+(input), into the bus from frame bus_at; restart: the voice starts over, or
+its reflections start (its signal before is silence) */
+static void echo_mix(struct sdl_stream *stream, const float *input, unsigned long frames, unsigned long bus_at,
+	BOOL restart)
+{
+	const struct voice_acoustic *acoustic = &stream->acoustic;
+	long count = acoustic->on ? acoustic->reflection_count : 0, target_delay[VOICE_ACOUSTIC_REFLECTIONS];
+	float target_gain[VOICE_ACOUSTIC_REFLECTIONS], target_high[VOICE_ACOUSTIC_REFLECTIONS];
+	float target_direction[VOICE_ACOUSTIC_REFLECTIONS][3];
+	float right_axis[3], offset[3], attenuation, level, base, cosine, share, tap[MIX_CHUNK_FRAMES];
+	unsigned long frame, at;
+	BOOL heard = FALSE;
+	int reflection, axis;
+
+	if (count > VOICE_ACOUSTIC_REFLECTIONS)
+		count = VOICE_ACOUSTIC_REFLECTIONS;
+	if (count < 0)
+		count = 0;
+	if (restart)
+	{
+		memset(stream->echo, 0, 2 * ECHO_FRAMES * sizeof(float));
+		stream->echo_dull = 0.0f;
+		stream->echo_at = 0;
+	}
+	at = stream->echo_at;
+	cosine = frequency_cosine(environment.flHFReference);
+	/* (the signal, and beside it the signal dulled as the most absorbing
+	wall would: a wall's high band a blend of the two, one low pass a voice
+	and not one a reflection) */
+	{
+		float dull_coefficient = lowpass_coefficient(ECHO_DULL_GAIN, cosine), dull = stream->echo_dull;
+		float *dulled = stream->echo + ECHO_FRAMES;
+
+		for (frame = 0; frame < frames; frame++)
+		{
+			unsigned long slot = (at + frame) & (ECHO_FRAMES - 1);
+			float x = input[frame];
+
+			dull = flush_denormal(x + dull_coefficient * (dull - x));
+			stream->echo[slot] = x;
+			dulled[slot] = dull;
+		}
+		stream->echo_dull = dull;
+	}
+	/* each reflection's gain of the voice's direct path as it would be in
+	the open (its distance rolloff and volume, voice_gains_spread's, without
+	what stands in the way: a reflection is of a wall both see) */
+	for (axis = 0; axis < 3; axis++)
+		offset[axis] = (acoustic->on ? acoustic->position[axis] : stream->position[axis]) - listener.position[axis];
+	attenuation = distance_attenuation(stream, sqrtf(dot3(offset, offset)), listener.rolloff_factor);
+	level = VOICE_LEVEL_3D * attenuation * stream->volume;
+	base = level > 0.0f ? voice_level(level) / level * attenuation * stream->volume * master_volume : 0.0f;
+	right_axis[0] = listener.top[1] * listener.front[2] - listener.top[2] * listener.front[1];
+	right_axis[1] = listener.top[2] * listener.front[0] - listener.top[0] * listener.front[2];
+	right_axis[2] = listener.top[0] * listener.front[1] - listener.top[1] * listener.front[0];
+	for (reflection = 0; reflection < VOICE_ACOUSTIC_REFLECTIONS; reflection++)
+	{
+		if (reflection < count)
+		{
+			const float *arrival = acoustic->reflection_arrival[reflection];
+			long delay = (long)(acoustic->reflection_delay[reflection] * OUTPUT_RATE + 0.5f);
+
+			target_delay[reflection] = delay < 1 ? 1 : delay > ECHO_LONGEST ? ECHO_LONGEST : delay;
+			target_gain[reflection] = base * acoustic->reflection_gain[reflection];
+			target_high[reflection] = acoustic->reflection_high[reflection] < 0.0f ? 0.0f :
+				acoustic->reflection_high[reflection] > 1.0f ? 1.0f : acoustic->reflection_high[reflection];
+			target_direction[reflection][0] = dot3(arrival, right_axis);
+			target_direction[reflection][1] = dot3(arrival, listener.top);
+			target_direction[reflection][2] = dot3(arrival, listener.front);
+		}
+		else
+		{
+			/* (gone: faded out where it was) */
+			target_delay[reflection] = stream->echo_delay[reflection];
+			target_gain[reflection] = 0.0f;
+			target_high[reflection] = stream->echo_high[reflection];
+			memcpy(target_direction[reflection], stream->echo_direction[reflection], sizeof(target_direction[0]));
+		}
+		if (restart || !stream->echo_on)
+		{
+			stream->echo_delay[reflection] = target_delay[reflection];
+			stream->echo_gain[reflection] = target_gain[reflection];
+			stream->echo_high[reflection] = target_high[reflection];
+			memcpy(stream->echo_direction[reflection], target_direction[reflection], sizeof(target_direction[0]));
+		}
+	}
+	share = frames ? 1.0f / (float)frames : 0.0f;
+	for (reflection = 0; reflection < VOICE_ACOUSTIC_REFLECTIONS; reflection++)
+	{
+		float gain = stream->echo_gain[reflection], end_gain = target_gain[reflection];
+		float high = stream->echo_high[reflection], end_high = target_high[reflection];
+		float from_weights[ECHO_SPEAKERS], to_weights[ECHO_SPEAKERS];
+		const float *from = stream->echo_direction[reflection], *to = target_direction[reflection];
+		const float *signal = stream->echo, *dulled = stream->echo + ECHO_FRAMES;
+		unsigned long delay = (unsigned long)stream->echo_delay[reflection];
+		unsigned long end_delay = (unsigned long)target_delay[reflection];
+		int speaker;
+
+		if (gain != 0.0f || end_gain != 0.0f)
+		{
+			float bright = gain * high, dim = gain * (1.0f - high);
+
+			if (delay == end_delay && gain == end_gain && high == end_high)
+			{
+				/* (held: the common case, in runs the ring does not wrap
+				within) */
+				for (frame = 0; frame < frames;)
+				{
+					unsigned long slot = (at + frame - delay) & (ECHO_FRAMES - 1), run = ECHO_FRAMES - slot, n;
+					const float *a = signal + slot, *b = dulled + slot;
+					float *out = tap + frame;
+
+					if (run > frames - frame)
+						run = frames - frame;
+					for (n = 0; n < run; n++)
+						out[n] = bright * a[n] + dim * b[n];
+					frame += run;
+				}
+			}
+			else
+			{
+				/* (changed: the old reflection crossfaded to the new over the
+				mix) */
+				float end_bright = end_gain * end_high, end_dim = end_gain * (1.0f - end_high);
+
+				for (frame = 0; frame < frames; frame++)
+				{
+					float t = (float)(frame + 1) * share;
+					unsigned long slot = (at + frame - delay) & (ECHO_FRAMES - 1);
+					unsigned long end_slot = (at + frame - end_delay) & (ECHO_FRAMES - 1);
+
+					tap[frame] = (bright * signal[slot] + dim * dulled[slot]) * (1.0f - t) +
+						(end_bright * signal[end_slot] + end_dim * dulled[end_slot]) * t;
+				}
+			}
+			/* (onto the directions, the weights ramped if it turned) */
+			for (axis = 0; axis < 3; axis++)
+			{
+				from_weights[axis * 2] = from[axis] > 0.0f ? from[axis] : 0.0f;
+				from_weights[axis * 2 + 1] = from[axis] < 0.0f ? -from[axis] : 0.0f;
+				to_weights[axis * 2] = to[axis] > 0.0f ? to[axis] : 0.0f;
+				to_weights[axis * 2 + 1] = to[axis] < 0.0f ? -to[axis] : 0.0f;
+			}
+			for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+			{
+				float weight = from_weights[speaker], end_weight = to_weights[speaker];
+				float *bus = echo_bus[speaker] + bus_at;
+
+				if (weight == 0.0f && end_weight == 0.0f)
+					continue;
+				if (weight == end_weight)
+				{
+					for (frame = 0; frame < frames; frame++)
+						bus[frame] += tap[frame] * weight;
+				}
+				else
+				{
+					for (frame = 0; frame < frames; frame++)
+						bus[frame] += tap[frame] * (weight + (end_weight - weight) * (float)(frame + 1) * share);
+				}
+			}
+			heard = TRUE;
+		}
+		stream->echo_delay[reflection] = target_delay[reflection];
+		stream->echo_gain[reflection] = end_gain;
+		stream->echo_high[reflection] = end_high;
+		memcpy(stream->echo_direction[reflection], to, sizeof(target_direction[0]));
+	}
+	/* S5: its share of the other room's tail, from the way it arrives */
+	{
+		float wanted = acoustic->on && acoustic->coupled_gain > 0.0f ? base * fminf(acoustic->coupled_gain, 1.0f) : 0.0f;
+		float from = restart || !stream->echo_on ? wanted : stream->coupled_now;
+
+		if (from != 0.0f || wanted != 0.0f)
+		{
+			float *send = coupled.send + bus_at, size = sqrtf(dot3(offset, offset));
+
+			for (frame = 0; frame < frames; frame++)
+				send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
+			if (wanted > 0.0f && size > 1e-6f)
+			{
+				coupled.direction[0] += wanted * dot3(offset, right_axis) / size;
+				coupled.direction[1] += wanted * dot3(offset, listener.top) / size;
+				coupled.direction[2] += wanted * dot3(offset, listener.front) / size;
+				coupled.weight += wanted;
+				coupled.log_decay += wanted * logf(fmaxf(acoustic->coupled_decay, 0.1f));
+				coupled.log_decay_hf += wanted * logf(fmaxf(acoustic->coupled_decay_hf, 0.05f));
+			}
+			coupled.sent = TRUE;
+			heard = TRUE;
+		}
+		stream->coupled_now = wanted;
+	}
+	stream->echo_at = at + frames;
+	/* (on while it has reflections or a share of a tail, or one is still
+	fading out) */
+	stream->echo_on = count > 0 || heard;
+	echo_bus_used = echo_bus_used || heard;
+}
+
+/* (the mixer's thread) the bus's six directions heard, added to output,
+and the bus cleared */
+static void echo_decode(float *output, unsigned long frames)
+{
+	unsigned long frame;
+	int speaker;
+
+	if (frames > MIX_CHUNK_FRAMES)
+		frames = MIX_CHUNK_FRAMES;
+	if (coupled.active || coupled.sent)
+		coupled_run(frames);
+	/* (each direction's way to the ears, or its pan, again as the output or
+	the HRTF's choice changes) */
+	if (!echo_placed || echo_placed_channels != output_channels || echo_placed_hrtf != hrtf_enabled)
+	{
+		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+		{
+			struct echo_speaker *at = &echo_speakers[speaker];
+			const float *d = echo_speaker_directions[speaker];
+			float horizontal = sqrtf(d[0] * d[0] + d[2] * d[2]);
+			float pan = horizontal > 1.0e-4f ? d[0] / horizontal * 0.75f : 0.0f, angle = (pan + 1.0f) * 0.25f * 3.14159265f;
+
+			surround_split(d[0], d[1], d[2], at->pair);
+			at->left = cosf(angle);
+			at->right = sinf(angle);
+			memset(&at->hrtf, 0, sizeof(at->hrtf));
+			memset(at->kept, 0, sizeof(at->kept));
+			memset(at->bands, 0, sizeof(at->bands));
+			if (hrtf_enabled)
+			{
+				hrtf_place(d[0], d[1], output_channels == 6 ? fabsf(d[2]) : d[2], 100.0f,
+					output_channels == 6 && d[2] < 0.0f, &at->hrtf);
+				at->hrtf.gain = 0.70710678f;
+				at->hrtf.pair[0] = at->pair[0];
+				at->hrtf.pair[1] = at->pair[1];
+			}
+		}
+		echo_placed = TRUE;
+		echo_placed_channels = output_channels;
+		echo_placed_hrtf = hrtf_enabled;
+	}
+	for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+	{
+		struct echo_speaker *at = &echo_speakers[speaker];
+		const float *signal = echo_bus[speaker];
+
+		if (hrtf_enabled)
+		{
+			struct hrtf_parameters held = at->hrtf;
+
+			hrtf_run(&at->hrtf, at->kept, at->bands, signal, output, frames, 0, &held, 1.0f, 0.0f, 1.0f);
+		}
+		else if (output_channels == 6)
+		{
+			for (frame = 0; frame < frames; frame++)
+			{
+				float *speakers = output + frame * 6;
+
+				speakers[0] += signal[frame] * at->left * at->pair[0];
+				speakers[1] += signal[frame] * at->right * at->pair[0];
+				speakers[4] += signal[frame] * at->left * at->pair[1];
+				speakers[5] += signal[frame] * at->right * at->pair[1];
+			}
+		}
+		else
+		{
+			for (frame = 0; frame < frames; frame++)
+			{
+				output[frame * 2] += signal[frame] * at->left;
+				output[frame * 2 + 1] += signal[frame] * at->right;
+			}
+		}
+	}
+	memset(echo_bus, 0, sizeof(echo_bus));
+	echo_bus_was_used = echo_bus_used;
+	echo_bus_used = FALSE;
+}
+
 /* mixes one voice into output (frames of output_channels floats), and into
 the reverb's send (frames of mono) */
 static void mix_voice(struct sdl_stream *stream, float *output, float *send, unsigned long frames)
@@ -2796,6 +3539,10 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	float target_surround[2][MAXIMUM_OUTPUT_CHANNELS], surround_gains[2][MAXIMUM_OUTPUT_CHANNELS];
 	float ramp_surround[2][MAXIMUM_OUTPUT_CHANNELS], pair[2];
 	unsigned long speaker;
+	/* (audio.propagation "enhanced": its early reflections (echo_mix) from
+	its mono signal, into the bus at the mix's frame of send; restarting) */
+	BOOL echoing, echo_restart;
+	float echo_input[MIX_CHUNK_FRAMES];
 
 	if (stream->paused || !stream->mixing_count || !stream->sample_rate)
 		return;
@@ -2831,6 +3578,10 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	voice_gains_spread(stream, &target_left, &target_right, pair, &target_room, &target_direct_lowpass,
 		&target_room_lowpass, &hrtf_on, &target_hrtf, &second);
 	spread = second.on;
+	echoing = stream->echo && ((stream->acoustic.on && (stream->acoustic.reflection_count > 0 ||
+		stream->acoustic.coupled_gain > 0.0f)) || stream->echo_on) &&
+		echo_send && send >= echo_send && send + frames <= echo_send + MIX_CHUNK_FRAMES;
+	echo_restart = echoing && (!stream->gains_valid || !stream->echo_on);
 	downmixed = stream->channels == 2 && voice_in_world(stream) && !spread;
 	one_channel = stream->channels == 1 || downmixed;
 	if (mix_profile_on)
@@ -3003,10 +3754,10 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 		if (stream->silence > (unsigned long)(2 * width))
 			break;
 
-		if (!left && !right && !room && !ramp_left && !ramp_right && !ramp_room && !surround_heard)
+		if (!echoing && (!left && !right && !room && !ramp_left && !ramp_right && !ramp_room && !surround_heard))
 		{
 			/* a voice turned all the way down (out of earshot), and not
-			sending to the reverb, only moves on */
+			sending to the reverb or heard off the walls, only moves on */
 		}
 		else if (resampler_mode == RESAMPLER_LINEAR)
 		{
@@ -3077,6 +3828,8 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 			sample_left *= 0.5f;
 			sample_right *= 0.5f;
 		}
+		if (echoing)
+			echo_input[frame] = one_channel ? sample_left : sample_left + sample_right;
 		/* the room send, with its own low pass, through the Xbox's resampler
 		(send_phases), not the mixer's: the reverb folds the send's top
 		octave onto its bottom one, and the Xbox's let through images and
@@ -3196,6 +3949,8 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	stream->direct_lowpass[0] = direct_state[0];
 	stream->direct_lowpass[1] = direct_state[1];
 	stream->room_lowpass = room_state;
+	if (echoing)
+		echo_mix(stream, echo_input, frame, (unsigned long)(send - echo_send), echo_restart);
 	/* (the frames mixed: all of them, or those before the voice ran dry) */
 	if (hrtf_running)
 	{
@@ -4666,6 +5421,16 @@ static void voice_settings_take(struct sdl_stream *stream)
 	stream->room = settings->room;
 	stream->room_hf = settings->room_hf;
 	stream->room_rolloff_factor = settings->room_rolloff_factor;
+	stream->acoustic = settings->acoustic;
+	/* (audio.propagation "enhanced": the path's levels in place of the
+	game's obstruction and occlusion; its place only for the direction,
+	spatialize) */
+	if (stream->acoustic.on)
+	{
+		stream->direct = stream->acoustic.direct;
+		stream->direct_hf = stream->acoustic.direct_hf;
+		stream->room = stream->acoustic.room;
+	}
 }
 
 /* (the mixer's thread, voices_lock) the packets the mixer has finished,
@@ -4870,6 +5635,12 @@ static void voices_hand_off(BOOL wait)
 		environment_serial++;
 		environment_changed = FALSE;
 	}
+	if (room_shape_changed)
+	{
+		memcpy(room_shape, room_shape_set, sizeof(room_shape));
+		environment_serial++;
+		room_shape_changed = FALSE;
+	}
 	/* (debug.latency_log: the voice measured, in this buffer from its start) */
 	if (sound_latency_request_ns && sound_latency.stream && !sound_latency.mixed && !sound_latency.stream->paused &&
 		sound_latency.stream->sample_rate && voice_has_frames(sound_latency.stream))
@@ -5072,6 +5843,7 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 	}
 	memset(output, 0, frames * output_channels * sizeof(float));
 	memset(reverb.send, 0, frames * sizeof(float));
+	echo_send = reverb.send;
 	voices_hand_off(wait);
 	if (mix_profile_on)
 	{
@@ -5099,7 +5871,7 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 		mix_part_end(_mix_part_buffers, &part_at);
 	/* a new environment, once the fade to the last is over */
 	if (reverb.serial != environment_serial && !reverb.fade)
-		reverb_update(&environment, environment_serial);
+		reverb_update(room_shaped(&environment), environment_serial);
 	/* the reverb runs while something reverberates, and stops once it is
 	turned off and faded out, or quiet */
 	/* (a hold goes on while the reverb is silent) */
@@ -5111,6 +5883,9 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 		if ((!enabled && reverb.level <= 0.0f) || reverb.quiet > REVERB_QUIET_FRAMES)
 			reverb_clear();
 	}
+	/* audio.propagation "enhanced": the voices' early reflections */
+	if (echo_bus_used || echo_bus_was_used || coupled.active || coupled.sent)
+		echo_decode(output, frames);
 	if (mix_profile_on)
 		mix_part_end(_mix_part_reverb, &part_at);
 	/* (on 5.1, the LFE's band) */
@@ -6035,6 +6810,7 @@ static ULONG STDMETHODCALLTYPE stream_release(IDirectSoundStream *object)
 		}
 	}
 	/* (the mixer may hold it until its next hand-off) */
+	retire(stream->echo);
 	retire(stream);
 	pthread_mutex_unlock(&voices_lock);
 	return 0;
@@ -6398,6 +7174,27 @@ HRESULT WINAPI IDirectSound_DownloadEffectsImage(LPDIRECTSOUND sound, LPCVOID im
 
 HRESULT WINAPI IDirectSound_CommitDeferredSettings(LPDIRECTSOUND sound) { (void)sound; return DS_OK; }
 HRESULT WINAPI IDirectSound_SetMixBinHeadroom(LPDIRECTSOUND sound, DWORD mix_bin_mask, DWORD headroom) { (void)sound; (void)mix_bin_mask; (void)headroom; return DS_OK; }
+void dsound_sdl_set_room_shape(const float *shape)
+{
+	pthread_mutex_lock(&voices_lock);
+	if (shape)
+		memcpy(room_shape_set, shape, sizeof(room_shape_set));
+	else
+		memset(room_shape_set, 0, sizeof(room_shape_set));
+	room_shape_changed = TRUE;
+	pthread_mutex_unlock(&voices_lock);
+}
+
+void dsound_sdl_set_near_field(int on)
+{
+	/* (the table worked out before it is used, outside the lock) */
+	if (on)
+		near_field_initialize();
+	pthread_mutex_lock(&voices_lock);
+	near_field_on = on ? TRUE : FALSE;
+	pthread_mutex_unlock(&voices_lock);
+}
+
 HRESULT WINAPI IDirectSound_SetI3DL2Listener(LPDIRECTSOUND sound, LPCDSI3DL2LISTENER listener_properties, DWORD apply)
 {
 	(void)sound;
@@ -6677,6 +7474,31 @@ HRESULT WINAPI IDirectSoundStream_SetPosition(LPDIRECTSOUNDSTREAM stream, FLOAT 
 	(void)apply;
 	DSLOG_STREAM("X", "%.4f %.4f %.4f", x, y, z);
 	STREAM_SETTER(record->position[0] = x; record->position[1] = y; record->position[2] = z)
+}
+
+/* audio.propagation "enhanced": the voice's direct path from the acoustic
+scene (voice_acoustic; NULL: the game's own, as "xbox" leaves it) */
+HRESULT WINAPI dsound_sdl_stream_set_acoustic(LPDIRECTSOUNDSTREAM stream, const struct voice_acoustic *acoustic)
+{
+	/* (its reflections' signal, once it has any: allocated here and handed
+	over under the lock with them; none to be had, none heard) */
+	struct sdl_stream *voice = stream_from_interface(stream);
+	float *echo = acoustic && (acoustic->reflection_count > 0 || acoustic->coupled_gain > 0.0f) && !voice->echo ?
+		calloc(2 * ECHO_FRAMES, sizeof(float)) : NULL;
+
+	STREAM_SETTER(
+		if (echo) voice->echo = echo;
+		if (acoustic)
+		{
+			record->acoustic = *acoustic;
+			if (!voice->echo)
+			{
+				record->acoustic.reflection_count = 0;
+				record->acoustic.coupled_gain = 0.0f;
+			}
+		}
+		else
+			record->acoustic.on = FALSE)
 }
 
 HRESULT WINAPI IDirectSoundStream_SetMinDistance(LPDIRECTSOUNDSTREAM stream, FLOAT distance, DWORD apply)

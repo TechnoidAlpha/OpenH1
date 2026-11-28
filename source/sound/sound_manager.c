@@ -724,6 +724,9 @@ static void update_channel_for_looping_sound(
 	real fade);
 static void update_channels(
 	void);
+/* port: audio.propagation "enhanced" (port/linux/game/acoustic_game.c) */
+void acoustic_game_channel(short channel_index, long sound_index, struct sound_location const *location,
+	real_matrix4x3 const *listener);
 static void render_debug_sound(
 	long sound_index);
 static void render_debug_looping_sound(
@@ -4119,10 +4122,20 @@ static void update_channels(
 							sound->source.obstruction,
 							sound->source.occlusion,
 							listener->underwater);
+						/* port: audio.propagation "enhanced": its path to
+						the listener through the level (nothing in "xbox";
+						port/linux/game/acoustic_game.c) */
+						acoustic_game_channel(
+							channel_index,
+							channel->sound_index,
+							&sound->source.location,
+							&listener->matrix);
 					}
 					break;
 
 				case _sound_spatialization_mode_relative:
+					/* port: (about the listener: heard as it was) */
+					acoustic_game_channel(channel_index, NONE, NULL, NULL);
 #ifdef HALO_VR
 					{
 						struct sound_location location = sound->source.location;
