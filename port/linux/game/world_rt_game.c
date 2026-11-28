@@ -54,6 +54,8 @@ void platform_log(const char *format, ...);
 boolean tag_index_is_group(long tag_index, long group_tag);
 /* (mod_materials.c) a bitmap's mods' material maps (0 none) */
 void mod_materials_maps(long base_map_tag_index, unsigned int *normal_map, unsigned int *orm_map);
+/* (port/linux/src/xgpu_images.c) */
+unsigned long xgpu_image_serial(unsigned int image);
 
 /* ---------- constants */
 
@@ -1127,6 +1129,11 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh)
 {
 	return model_mesh(definition, mesh, NULL, TRUE);
+}
+
+unsigned long world_rt_source_image(unsigned int image)
+{
+	return xgpu_image_serial(image);
 }
 
 void const *world_rt_source_texture(struct world_rt_source_map const *map)

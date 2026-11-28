@@ -637,6 +637,11 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
 		/* (the instances named them) */
 		rt.given_count = 0;
 		rt.given_new = 1;
+		/* (and the textures' slots, which name the map's textures and
+		images: their memory goes with the map, and each slot is read
+		again every frame, rt_textures_find; the next map's are given
+		again) */
+		xgpu_vulkan_rt_textures_again();
 		return;
 	}
 	if (id >= XGPU_STREAM_WORLD_AO_MESHES || !count || count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES || !triangles ||

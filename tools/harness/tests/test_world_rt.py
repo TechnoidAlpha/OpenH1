@@ -39,7 +39,7 @@ CONTROLS = [
     # the instances handed again in the same frame
     ("\tif (world_rt.framed && world_rt.frame == frame)\n\t\treturn;", "", "frame"),
     # the meshes kept past the map's end
-    ("\tif (world_rt.sent)\n\t\thalo_world_ao_mesh(0, 0, NULL);", "", "frame"),
+    ("\tif (world_rt.sent || world_rt.slot_count)\n\t\thalo_world_ao_mesh(0, 0, NULL);", "", "frame"),
     # debug.rt_render_geometry's render mesh made with the switch off
     ("\tif (world_rt.render_geometry)\n\t{\n\t\tif (world_rt.bsps[bsp_index].render)",
      "\tif (1)\n\t{\n\t\tif (world_rt.bsps[bsp_index].render)", "frame"),
@@ -49,8 +49,9 @@ CONTROLS = [
     # ... or its materials carried again by another BSP's mesh (the renderer has them)
     ("\t\tif (!memcmp(&world_rt.materials[index], &key, sizeof(key)))", "\t\tif (0)", "render"),
     # ... or its textures sent every frame, or not again as one loads
-    ("\t\tif (slot->sent && header == slot->header)", "\t\tif (slot->sent)", "render"),
-    ("\t\tif (slot->sent && header == slot->header)", "\t\tif (header == slot->header)", "render"),
+    ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)", "\t\tif (slot->sent)", "render"),
+    ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)",
+     "\t\tif (header == slot->header && serial == slot->serial)", "render"),
     # ... or the alpha-tested material's alpha map not its slot
     ("\t\tworld_rt_slot(&source->maps[source->alpha_map], 0) : 0;", "\t\t0 : 0;", "render"),
     # a model's triangles left in its model's space (not each node's), or not turned to face out

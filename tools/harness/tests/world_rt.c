@@ -255,6 +255,11 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 		NULL;
 }
 
+unsigned long world_rt_source_image(unsigned int image)
+{
+	return image;
+}
+
 short world_rt_source_definition(long definition, float sphere[4], int *item)
 {
 	definitions_asked++;

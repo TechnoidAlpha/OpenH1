@@ -121,13 +121,16 @@ struct world_rt_material_key
 };
 
 /* a texture's slot: its map (bitmap NONE: an image's), and the header the
-renderer was last given (NULL none) */
+renderer was last given (NULL none); an image's serial as last given, and
+whether the image is gone (deleted: the slot emptied for good, its number
+another image's once made again) */
 struct world_rt_slot
 {
 	struct world_rt_source_map map;
 	unsigned int image;
 	void const *header;
-	int sent;
+	unsigned long serial;
+	int sent, gone;
 };
 
 /* a definition's meshes: one for each node with collision geometry (0
@@ -610,7 +613,8 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 	{
 		struct world_rt_slot const *slot = &world_rt.slots[index];
 
-		if (image ? slot->image == image : slot->map.bitmap == map->bitmap && slot->map.index == map->index)
+		if (image ? slot->image == image && !slot->gone :
+			slot->map.bitmap == map->bitmap && slot->map.index == map->index)
 			return (unsigned int)index;
 	}
 	if (world_rt.slot_count >= WORLD_RT_TEXTURES)
@@ -627,7 +631,10 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 
 /* the textures' slots whose headers changed (or were never sent) sent, each
 frame: a map's texture as the renderer has it now (loaded once asked for:
-world_rt_source_texture), an image's once */
+world_rt_source_texture), an image's as its serial changes, and an image's
+slot emptied as the image is deleted (its pixels are freed a few frames
+later: the renderer reads a slot's texture every frame, so it must be told
+before then) */
 static void world_rt_textures_frame(void)
 {
 	struct world_rt_texture changed[WORLD_RT_TEXTURES];
@@ -638,14 +645,21 @@ static void world_rt_textures_frame(void)
 	{
 		struct world_rt_slot *slot = &world_rt.slots[index];
 		void const *header = slot->image ? NULL : world_rt_source_texture(&slot->map);
+		unsigned long serial = slot->image && !slot->gone ? world_rt_source_image(slot->image) : 0;
 
-		if (slot->sent && header == slot->header)
+		if (slot->gone)
+			continue;
+		if (slot->sent && header == slot->header && serial == slot->serial)
 			continue;
 		slot->sent = 1;
 		slot->header = header;
+		slot->serial = serial;
 		changed[count].slot = (unsigned long)index;
 		changed[count].header = header;
-		changed[count].image = slot->image;
+		/* (none: the slot emptied) */
+		changed[count].image = serial ? slot->image : 0;
+		if (slot->image && !serial)
+			slot->gone = 1;
 		count++;
 	}
 	if (count)
@@ -1895,7 +1909,9 @@ int world_rt_object_traced(long object_index)
 void world_rt_map_unloaded(void)
 {
 	world_rt_source_first_person_forget();
-	if (world_rt.sent)
+	/* (the scene and its textures' slots let go of: the slots name the map's
+	textures and images, whose memory goes with the map) */
+	if (world_rt.sent || world_rt.slot_count)
 		halo_world_ao_mesh(0, 0, NULL);
 	world_rt.sent = 0;
 	world_rt.next_mesh = 1;

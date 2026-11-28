@@ -45,6 +45,9 @@ are done) */
 void xgpu_image_delete(unsigned int image);
 /* the image of a number (NULL: none) */
 const struct xgpu_image *xgpu_image_get(unsigned int image);
+/* an image's serial (changes with its pixels), 0 if there is none or it was
+deleted */
+unsigned long xgpu_image_serial(unsigned int image);
 /* moves as any image is made, changed or deleted */
 unsigned long xgpu_images_serial(void);
 /* a frame is submitted (xgpu_stream_encode.c) */

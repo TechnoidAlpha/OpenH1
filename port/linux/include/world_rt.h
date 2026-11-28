@@ -300,6 +300,9 @@ long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *m
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
+/* an image's serial (xgpu_images.h's: it changes as its pixels do), 0 once
+it is deleted */
+unsigned long world_rt_source_image(unsigned int image);
 /* a map's 2D texture's texels (ARGB words) at its first level no larger
 than largest each way, and that level's size: the caller frees them; NULL
 where it cannot be read (world_rt.c's object lamps) */
