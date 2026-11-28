@@ -62,6 +62,8 @@ UPDATE = "main_menu/update"
 CRASH = "main_menu/crash"
 YES_NO = [("YES", "true"), ("NO", "false")]
 ON_OFF = [("ON", "true"), ("OFF", "false")]
+# audio.propagation's: the audio modes (port/linux/game/acoustic_game.c)
+AUDIO_MODES = [("XBOX", "xbox"), ("ENHANCED", "enhanced")]
 # the multiplayer armor colors, in the profile's order (player_profile.c)
 SHIELD_COLORS = ["white", "black", "red", "blue", "gray", "yellow", "green", "pink", "purple", "cyan", "cobalt",
                  "orange", "teal", "sage", "brown", "tan", "maroon", "salmon"]
@@ -1048,6 +1050,10 @@ PAGES = {
              "The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it "
              "as it is.", "desktop"),
             # (port/linux/src/dsound_sdl.c's night_compress)
+            # (audio.propagation: port/linux/game/acoustic_game.c)
+            ("AUDIO MODE", "audio.propagation", AUDIO_MODES,
+             "How sounds reach you past walls and doors. Xbox plays as the Xbox did, muffled whenever one line "
+             "to the sound is blocked; Enhanced follows the level's shape, round corners and through doorways.", None),
             ("LISTENING MODE", "audio.listening_mode", [("DEFAULT", "default"), ("NIGHT", "night")],
              "Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds "
              "come up, explosions and gunfire come down.", None),
@@ -2919,6 +2925,8 @@ SETTINGS_ROW_WHEN = {
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
     "max_fps": "vsync=false",
+    # (the audio mode's row: a GOAT feature on a stock page)
+    "propagation": "goat_menus",
     # (the headset's menus have no desktop pointer; the VR build never curves
     # its frames, nor draws through the Panini projection)
     "menu_cursor": "!vr", "gamma": "!vr_build", "panini": "!vr_build", "panini_vertical": "!vr_build",
