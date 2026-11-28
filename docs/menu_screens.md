@@ -910,7 +910,7 @@ SAVE (`goat leave save`) writes them as APPLY does and goes back (if the display
 over Settings first, which stays), DISCARD (`goat leave discard`) lets go of them and goes back, CANCEL (focused)
 and B close the question. With none waiting, B goes back at once. View (CHANGES, `goat changes`, while
 `{goat.changed}`) opens `screens/goat_changes.xml`: each change a row (the row source `goat.changes`, in the order
-made), its setting's label and its new value; A on one (`goat changes row`) lets go of it (back to Settings with
+made), its setting's label and its new value (a key binding's or a button's as CONTROLS' bind rows show it); A on one (`goat changes row`) lets go of it (back to Settings with
 the last), X (REVERT ALL) and Y (SAVE ALL) ask first, `screens/goat_revert_all.xml` and
 `screens/goat_save_all.xml` (`goat changes revert ok`, `goat changes save ok`), then go back to Settings on the
 tab it was on; B goes back with the changes kept. The panel shows the chosen row's label and help (`{goat.title}`, `{goat.help}`). The code
@@ -935,6 +935,19 @@ player set it ("Default: ON. Set by you: OFF."), after a line for a value set by
 the row cannot show. The first opening after an update that carried settings over from an older version's
 `config.toml` says so ("UPDATE CHANGED 2 SETTINGS: SEE HELP"), the help naming each and why. A notice
 stands until a change is made.
+
+CONTROLS has every key binding and every button of the controller layout as a row of its own, beside KEY
+BINDINGS › and BUTTON REMAPPING ›, which still open their pages: a model row of kind `bind` (key `keys` or
+`buttons`, `GOAT_BINDS`) after its section's rows, listed while the tab lists the row that opens that page. A key's
+row is under its group's heading (KEYS › MOVEMENT, WEAPONS, ACTIONS, COMMUNICATION, VEHICLES): its two keys side
+by side, left and right choosing one, A or a click taking the next key pressed for it, as Key Bindings' page does
+(a key taken comes off the other actions of its seat), a key also on another action of its seat marked CLASH. A
+button's row is under BUTTONS › its group's heading, after PLAYER (whose layout, left and right or A stepping the
+player): left and right step its button, A takes the next button pressed on that player's controller, and a
+button another action has is put here only once A says so, leaving that one unbound. Nothing pressed in 5
+seconds leaves it as it was. Each change waits as any row's (a button's as `pad.p<player>.<action>`): X lets go
+of it, APPLY writes it (a player's whole layout), and RESET ALL KEYS or RESET ALL BUTTONS puts the defaults
+back as changes waiting. The code is `goat_bind.inc`.
 
 ## Leaving an editor with changes not saved
 

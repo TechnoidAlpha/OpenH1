@@ -9983,6 +9983,13 @@ GOAT_TABS = [
     ("SYSTEM", [("profile_settings", None), ("mods_settings", None), ("interface_settings/streaming", None)],
      [("ONLINE", "network_setup")]),
 ]
+# (a tab's bind rows, after a section's rows (by its title): every action of Key Bindings' page, or of Button
+# Remapping's, a row of its own under its group's heading, beside the row that opens that page, which stays. Each
+# is one row of kind "bind" here, its key saying which (goat_settings.inc's goat_bind_list), opening that page)
+GOAT_BINDS = {
+    "CONTROLS": {"MOUSE AND KEYBOARD": ("keys", "KEY BINDINGS", KEY_BINDINGS),
+                 "LAYOUT & FEEDBACK": ("buttons", "BUTTON REMAPPING", BUTTON_REMAPPING)},
+}
 
 
 def _page_row_key(entry) -> str:
@@ -10034,10 +10041,15 @@ def _model_goat() -> list:
              "<model>"]
     for tab, sections, links in GOAT_TABS:
         inner = []
+        binds = GOAT_BINDS.get(tab, {})
         for index, (title, rows) in enumerate(goat_tab_rows(sections)):
             inner += _model_element("section", [("key", f"section_{index}"), ("title", title)])
             inner += [f"\t\t<row{attributes([('key', key), ('kind', 'ref'), ('open', screen)])}/>"
                       for screen, key in rows]
+            if title in binds:
+                key, label, (folder, screen) = binds[title]
+                inner += _model_element("row", [("key", key), ("kind", "bind"), ("label", label),
+                                                ("open", f"{PE}/{folder}/{screen}")])
         for label, folder in links:
             inner += _model_element("row", [("key", folder.rsplit("/", 1)[-1]), ("kind", "link"), ("label", label),
                                             ("open", f"{PE}/{folder}/{PAGES[folder]['screen']}")])

@@ -760,6 +760,11 @@ static boolean settings_setting_folder(char const *name, char *folder, unsigned 
 	return TRUE;
 }
 
+/* a GOAT Settings' pad action's change waiting ("pad.p1.7": goat_bind.inc):
+its button kept, and its player's layout written */
+static boolean goat_pad_text(char const *name, char *text, unsigned int size, boolean default_value);
+static boolean goat_pad_write(char const *name, char const *value);
+
 /* a setting's value as text, or (default_value) its default: config.toml's,
 or the profile's: its controller's, or its own of a setting that is each
 player's */
@@ -768,6 +773,8 @@ static boolean setting_text(char const *name, char *text, unsigned int size, boo
 	char folder[1024];
 	short index;
 
+	if (!strncmp(name, "pad.p", 5))
+		return goat_pad_text(name, text, size, default_value);
 	if (!default_value && config_per_player(name) && settings_setting_folder(name, folder, sizeof(folder), NULL) &&
 		config_profile_text(folder, name, text, size))
 	{
@@ -834,6 +841,8 @@ static boolean setting_write(char const *name, char const *value)
 	char folder[1024];
 	short index;
 
+	if (!strncmp(name, "pad.p", 5))
+		return goat_pad_write(name, value);
 	if (config_per_player(name) && settings_setting_folder(name, folder, sizeof(folder), NULL))
 		return config_profile_write(folder, name, value);
 	if (settings_weapon_value(name) != NONE)
