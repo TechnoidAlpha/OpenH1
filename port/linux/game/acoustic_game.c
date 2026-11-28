@@ -64,6 +64,7 @@ unsigned long long SDL_GetTicksNS(void);
 int frames_clock(unsigned long *milliseconds);
 /* port/linux/game/door_portals.c */
 boolean door_portals_portal_shut(short portal_index);
+real door_portals_portal_covered(short portal_index);
 /* source/sound/sound_dsound_xbox.c: a voice's path (on FALSE: the Xbox's
 again); place in the voice's own space (the listener's, DirectSound's axes),
 levels in millibels added to the voice's own */
@@ -73,6 +74,10 @@ void dsound_port_set_channel_acoustic(short virtual_channel_index, boolean on, f
 void dsound_port_set_room_shape(float const *shape);
 /* (S6) sounds within a meter heard near */
 void dsound_port_set_near_field(boolean on);
+/* (survey #15) height heard sharper through the mixer's HRTF */
+void dsound_sdl_set_elevation_cues(int on);
+/* (survey #11) far sounds heard late, as far as sound takes to travel */
+void dsound_sdl_set_arrival_delay(int on);
 
 enum
 {
@@ -162,6 +167,9 @@ struct acoustic_game_build
 	struct acoustic_scene scene;
 	struct world_scene_triangles triangles;
 	int *materials;
+	/* inhouse (survey #12): each triangle's ground (ACOUSTIC_GROUND_*; NULL
+	all hard) */
+	unsigned char *grounds;
 	unsigned long long copied_ns, built_ns;
 	int done; /* (__atomic) */
 };
@@ -183,8 +191,25 @@ struct acoustic_game_channel
 	struct acoustic_reflection reflections[ACOUSTIC_REFLECTIONS];
 	/* (S5) its room when it is not the listener's and heard through doorways */
 	short coupled_cluster;
+	/* inhouse (survey #4): the share of its room's reverberant power the
+	doorways let into the listener's (acoustic_room_chain_transfer; 0 none) */
+	float joined;
 	/* the doors' count of changes it was last worked out with */
 	unsigned long doors_seen;
+	/* inhouse (survey #12): soft ground's effect on it, worked out with its
+	path (grounded FALSE: none) */
+	boolean grounded;
+	struct acoustic_ground_effect ground;
+	/* inhouse (survey #17): whether it is under water, worked out with its
+	path */
+	boolean underwater;
+	/* inhouse (survey #18): the share of its face the vehicles between hide,
+	worked out with its path */
+	float occluded;
+	/* inhouse (survey #22): where it and the listener were when its path
+	was last worked out, and how many updates since it was kept as it was */
+	float kept_source[3], kept_listener[3];
+	int kept;
 };
 
 /* a cluster's room worked out on its own thread (3 ms or so: a hitch on the
@@ -209,6 +234,8 @@ static struct
 	/* (for the bench: the in-tree engine's own time, ns, and its calls:
 	paths, reflections, rooms) */
 	unsigned long long costs[3], cost_counts[3];
+	/* inhouse (survey #22): the paths kept as they were, for the bench */
+	unsigned long long kept_count;
 	/* the scene, of which BSP (NONE: none) */
 	boolean built;
 	short bsp_index;
@@ -225,6 +252,16 @@ static struct
 	real_point3d listener_position;
 	short listener_cluster;
 	boolean listener_found;
+	/* inhouse (survey #17): whether the listener is under water there */
+	boolean listener_underwater;
+	/* inhouse (survey #18): the vehicles near the listener, as bodies in
+	the way, found again each update of the sound manager's */
+	struct acoustic_occluder occluders[ACOUSTIC_OCCLUDERS];
+	int occluder_count;
+	/* inhouse (survey #21): the wind at the listener, 0 still to 1 strong
+	(ACOUSTIC_GAME_WIND_STRONG), found again each update of the sound
+	manager's */
+	float wind;
 	/* the walls round the listener, for the reflections: found again as the
 	listener moves, at most about fifteen times a second */
 	struct acoustic_walls walls;
@@ -329,6 +366,12 @@ static boolean acoustic_game_enhanced(void)
 		acoustic_inhouse = inhouse ? 1 : 0;
 		/* (survey #13: leave-out k, every wall as its material's table has it) */
 		acoustic_thickness_on = acoustic_game_left_out('k') ? 0 : 1;
+		/* (survey #6: leave-out q, each sound's way searched for again) */
+		acoustic_routes_on = acoustic_game_left_out('q') ? 0 : 1;
+		/* (survey #19: leave-out C, first-order reflections alone) */
+		acoustic_second_order_on = acoustic_game_left_out('C') ? 0 : 1;
+		/* (survey #5: leave-out m, no way over a hill or rock) */
+		acoustic_edges_on = acoustic_game_left_out('m') ? 0 : 1;
 		acoustic_game.read = TRUE;
 		acoustic_game.read_at = config_changes();
 		acoustic_game.enhanced = enhanced;
@@ -384,6 +427,28 @@ static int acoustic_game_material(struct structure_bsp *structure, short materia
 		return ACOUSTIC_WOOD;
 	default:
 		return ACOUSTIC_STONE;
+	}
+}
+
+/* inhouse (survey #12): a collision material's ground (hard but for dirt,
+sand, snow and leaves) */
+static int acoustic_game_ground(struct structure_bsp *structure, short material_index)
+{
+	if (material_index < 0 || material_index >= structure->collision_materials.count)
+		return ACOUSTIC_GROUND_HARD;
+	switch (TAG_BLOCK_GET_ELEMENT(&structure->collision_materials, material_index,
+		struct structure_collision_material)->runtime_physics_material_type)
+	{
+	case _material_dirt:
+		return ACOUSTIC_GROUND_DIRT;
+	case _material_sand:
+		return ACOUSTIC_GROUND_SAND;
+	case _material_snow:
+		return ACOUSTIC_GROUND_SNOW;
+	case _material_leaves:
+		return ACOUSTIC_GROUND_LEAVES;
+	default:
+		return ACOUSTIC_GROUND_HARD;
 	}
 }
 
@@ -471,6 +536,8 @@ static void *acoustic_game_build_thread(void *argument)
 	{
 		float const *p = &build->triangles.positions[n * 9];
 
+		if (build->grounds)
+			acoustic_scene_set_ground(&build->scene, build->grounds[n]);
 		acoustic_scene_add_triangle(&build->scene, p, p + 3, p + 6, build->materials[n]);
 	}
 	acoustic_scene_build(&build->scene);
@@ -492,6 +559,7 @@ static void acoustic_game_build_end(boolean keep)
 	acoustic_game.building = FALSE;
 	world_scene_triangles_free(&build->triangles);
 	free(build->materials);
+	free(build->grounds);
 	if (!keep)
 		acoustic_scene_dispose(&build->scene);
 	free(build);
@@ -705,6 +773,10 @@ static boolean acoustic_game_scene(void)
 			build->triangles.materials ? build->triangles.materials[n] : -1,
 			build->triangles.flags ? build->triangles.flags[n] : 0);
 	}
+	build->grounds = malloc((size_t)(build->triangles.count ? build->triangles.count : 1));
+	for (n = 0; build->grounds && n < build->triangles.count; n++)
+		build->grounds[n] = (unsigned char)acoustic_game_ground(structure,
+			build->triangles.materials ? build->triangles.materials[n] : -1);
 	acoustic_game_dump(structure, bsp_index, build);
 	/* (the clusters are the game's, given with each path: none is found by
 	its box) */
@@ -735,7 +807,7 @@ static boolean acoustic_game_scene(void)
 any changed */
 static boolean acoustic_game_doors(void)
 {
-	boolean changed = FALSE;
+	boolean changed = FALSE, opened = FALSE;
 	int n;
 
 	/* (portals added in order, one each cluster portal: the same index) */
@@ -745,13 +817,33 @@ static boolean acoustic_game_doors(void)
 	for (n = 0; n < acoustic_game.scene.portal_count; n++)
 	{
 		int open = !door_portals_portal_shut((short)n);
+		/* (inhouse, survey #7: a moving door covers its portal part way, in
+		eighths so the paths are worked out again at most eight times a
+		door's travel, all of it shut; leave-out h, open as it starts to
+		move) */
+		float covered = acoustic_inhouse && open && acoustic_game.scene.portal_covered && !acoustic_game_left_out('h') ?
+			floorf(door_portals_portal_covered((short)n) * 8.0f + 0.5f) / 8.0f : 0.0f;
 
+		if (covered >= 1.0f)
+		{
+			open = 0;
+			covered = 0.0f;
+		}
 		if (acoustic_game.scene.portals[n].open != open)
 		{
 			acoustic_game.scene.portals[n].open = open;
 			changed = TRUE;
+			opened = TRUE;
+		}
+		if (acoustic_game.scene.portal_covered && acoustic_game.scene.portal_covered[n] != covered)
+		{
+			acoustic_game.scene.portal_covered[n] = covered;
+			changed = TRUE;
 		}
 	}
+	/* (survey #6: the open portals' ways as the doors now stand) */
+	if (opened)
+		acoustic_scene_routes_open(&acoustic_game.scene);
 	if (changed)
 		acoustic_game.doors_changed++;
 	return changed;
@@ -763,6 +855,83 @@ static short acoustic_game_cluster(real_point3d const *point)
 
 	scenario_location_from_point(&location, point);
 	return location.cluster_index;
+}
+
+/* inhouse (survey #18; leave-out B): the vehicles within
+ACOUSTIC_GAME_OCCLUDER_RANGE of the listener as bodies in the way: each its
+bounding sphere, ACOUSTIC_GAME_OCCLUDER_SHRINK of it (a sphere round a
+vehicle is mostly air above and about it) */
+#define ACOUSTIC_GAME_OCCLUDER_RANGE (60.0f / 3.048f)
+#define ACOUSTIC_GAME_OCCLUDER_SHRINK 0.5f
+
+/* inhouse (survey #22): how many updates in turn a still sound's path is
+kept (15: a second), and how far (world units, summed over the axes: 3 cm)
+it or the listener may have moved for it to count as still */
+#define ACOUSTIC_GAME_KEEP_MOST 15
+#define ACOUSTIC_GAME_KEEP_MOVED 0.01f
+
+/* inhouse (survey #21): the wind in the listener's cluster (its weather
+palette's, wind.c's, read only), as a share of a strong wind
+(ACOUSTIC_GAME_WIND_STRONG world units a second: about 15 m/s); 0 where the
+cluster has no weather or leave-out D */
+#define ACOUSTIC_GAME_WIND_STRONG 5.0f
+static void acoustic_game_wind(real_point3d const *listener)
+{
+	struct structure_bsp const *structure = acoustic_game.structure;
+	short cluster = acoustic_game.listener_cluster, palette;
+	real_vector3d wind;
+	float speed;
+
+	acoustic_game.wind = 0.0f;
+	if (!acoustic_inhouse || acoustic_game_left_out('D') || !structure || cluster < 0 ||
+		cluster >= structure->clusters.count)
+	{
+		return;
+	}
+	palette = TAG_BLOCK_GET_ELEMENT(&structure->clusters, cluster, struct structure_cluster)->weather_palette_index;
+	if (palette == NONE)
+		return;
+	scenario_get_current_from_weather_palette(listener, &wind, FLAG(_scenario_current_simple_bit), palette);
+	speed = sqrtf(wind.i * wind.i + wind.j * wind.j + wind.k * wind.k) / ACOUSTIC_GAME_WIND_STRONG;
+	acoustic_game.wind = speed > 1.0f ? 1.0f : speed;
+}
+static void acoustic_game_occluders(real_point3d const *listener)
+{
+	struct object_iterator iterator;
+
+	acoustic_game.occluder_count = 0;
+	if (!acoustic_inhouse || acoustic_game_left_out('B'))
+		return;
+	object_iterator_new(&iterator, _object_mask_vehicle, 0);
+	while (object_iterator_next(&iterator) && acoustic_game.occluder_count < ACOUSTIC_OCCLUDERS)
+	{
+		struct object_datum *object = object_get(iterator.index);
+		real_point3d const *centre = &object->object.bounding_sphere_center;
+		struct acoustic_occluder *occluder;
+		float dx = centre->x - listener->x, dy = centre->y - listener->y, dz = centre->z - listener->z;
+
+		if (dx * dx + dy * dy + dz * dz > ACOUSTIC_GAME_OCCLUDER_RANGE * ACOUSTIC_GAME_OCCLUDER_RANGE)
+			continue;
+		occluder = &acoustic_game.occluders[acoustic_game.occluder_count++];
+		occluder->centre[0] = centre->x;
+		occluder->centre[1] = centre->y;
+		occluder->centre[2] = centre->z;
+		occluder->radius = ACOUSTIC_GAME_OCCLUDER_SHRINK * object->object.bounding_sphere_radius;
+	}
+}
+
+/* inhouse (survey #17): whether a point is below a water fog plane (as the
+game finds the camera's, sound_manager.c), its location the one known, or
+found when it has none */
+static boolean acoustic_game_underwater(struct location const *known, real_point3d const *point)
+{
+	struct location location;
+
+	if (known && known->cluster_index != NONE)
+		location = *known;
+	else
+		scenario_location_from_point(&location, point);
+	return location.cluster_index != NONE && scenario_location_underwater(&location, point, NULL);
 }
 
 /* inhouse (round 7 step 5): a sound's size by its class, world units, the
@@ -1042,6 +1211,15 @@ static struct acoustic_room const *acoustic_game_known_room(short cluster)
 		return &acoustic_game.baked[cluster];
 	}
 	return acoustic_game.room_known[cluster] ? &acoustic_game.rooms[cluster] : NULL;
+}
+
+/* (survey #4: a known room's absorption area, m^2, 0 not known) */
+static float acoustic_game_room_area(int cluster, void *context)
+{
+	struct acoustic_room const *room = acoustic_game_known_room((short)cluster);
+
+	(void)context;
+	return room && room->decay[1] > 0.0f ? room->absorption_area : 0.0f;
 }
 
 /* the cluster's room: NULL while unknown (survey #3: its baked one once
@@ -1374,7 +1552,18 @@ it (inhouse: its eight lines, the largest room's, its decay unheld), b the
 rooms' bake (inhouse: each cluster's room from where it is first heard), f
 the rooms' furnishing (inhouse: bare shells, as the BSP has them), k the
 walls' thickness (inhouse: every wall its material's typical one), p the
-tail's direction (inhouse: the room's tail all round, open or not) */
+tail's direction (inhouse: the room's tail all round, open or not), q the
+portals' ways worked out at load (inhouse: searched for each time), h
+doors part open as they move (inhouse: a moving door open), j the
+listener's room rung by sounds in others (inhouse: by its own only), m
+sounds over hills and rocks where no doorway leads (inhouse: through them
+only), i the tail's ears made alike as a diffuse field's (inhouse, the
+mixer's own: the six lines as panned), u height heard sharper (inhouse:
+the table's elevation as the Xbox's), x guns and talkers heard by where
+they face (inhouse: all round alike), y far sounds heard as late as they
+arrive, past 30 m and at most 0.2 s (inhouse: at once), z soft ground's
+dip (dirt, sand, snow, leaves) in far sounds over it (inhouse: its floor
+bounce as hard ground's) */
 static int acoustic_game_left_out(char part)
 {
 	static char const *off = (char const *)-1;
@@ -1416,6 +1605,8 @@ static void acoustic_game_log_costs(void)
 		"in %llu", acoustic_inhouse ? "inhouse" : "enhanced", acoustic_game.costs[0] / 1e6, acoustic_game.cost_counts[0],
 		acoustic_game.costs[1] / 1e6, acoustic_game.cost_counts[1], acoustic_game.costs[2] / 1e6,
 		acoustic_game.cost_counts[2]);
+	if (acoustic_inhouse)
+		platform_log("audio.propagation: inhouse kept %llu still paths as they were", acoustic_game.kept_count);
 }
 
 /* ---------- each channel */
@@ -1464,6 +1655,32 @@ void acoustic_game_channel(
 			platform_log("audio.propagation: near field %s", enhanced ? "on" : "off");
 		}
 	}
+	/* inhouse (survey #15): height heard sharper */
+	{
+		static int elevation_cues = -1;
+		int sharper = acoustic_game_enhanced() && acoustic_inhouse &&
+			!acoustic_game_left_out('u') ? 1 : 0;
+
+		if (sharper != elevation_cues)
+		{
+			dsound_sdl_set_elevation_cues(sharper);
+			elevation_cues = sharper;
+			platform_log("audio.propagation: elevation cues %s", sharper ? "on" : "off");
+		}
+	}
+	/* inhouse (survey #11): far sounds heard late */
+	{
+		static int arrival_delay = -1;
+		int late = acoustic_game_enhanced() && acoustic_inhouse &&
+			!acoustic_game_left_out('y') ? 1 : 0;
+
+		if (late != arrival_delay)
+		{
+			dsound_sdl_set_arrival_delay(late);
+			arrival_delay = late;
+			platform_log("audio.propagation: arrival delay %s", late ? "on" : "off");
+		}
+	}
 	if (!acoustic_game_enhanced() || !location || !listener || !acoustic_game_scene())
 	{
 		acoustic_game_off(state, channel_index);
@@ -1482,6 +1699,8 @@ void acoustic_game_channel(
 	{
 		acoustic_game.doors_checked_at = now;
 		acoustic_game_doors();
+		acoustic_game_occluders(&listener->position);
+		acoustic_game_wind(&listener->position);
 	}
 	if (!acoustic_game.listener_found || memcmp(&acoustic_game.listener_position, &listener->position,
 		sizeof(real_point3d)))
@@ -1489,6 +1708,8 @@ void acoustic_game_channel(
 		acoustic_game.listener_position = listener->position;
 		acoustic_game.listener_cluster = acoustic_game_cluster(&listener->position);
 		acoustic_game.listener_found = TRUE;
+		acoustic_game.listener_underwater = acoustic_inhouse &&
+			acoustic_game_underwater(NULL, &listener->position);
 	}
 	source[0] = location->position.x;
 	source[1] = location->position.y;
@@ -1506,14 +1727,35 @@ void acoustic_game_channel(
 	last: not only the first one asked after it) */
 	doors_changed = state->doors_seen != acoustic_game.doors_changed;
 	state->doors_seen = acoustic_game.doors_changed;
+	/* inhouse (survey #22; leave-out E): a sound that has not moved, heard
+	by a listener who has not either, with no door moved and no vehicle near,
+	keeps its path (worked out afresh at least once in
+	ACOUSTIC_GAME_KEEP_MOST updates: a room baked meanwhile) */
+	if (acoustic_inhouse && !acoustic_game_left_out('E') && state->voice.started &&
+		!doors_changed && acoustic_game.occluder_count == 0 && state->kept < ACOUSTIC_GAME_KEEP_MOST &&
+		now - state->computed_at >= (unsigned long long)(ACOUSTIC_GAME_UPDATE_SECONDS * 1e9f) &&
+		fabsf(source[0] - state->kept_source[0]) + fabsf(source[1] - state->kept_source[1]) +
+		fabsf(source[2] - state->kept_source[2]) < ACOUSTIC_GAME_KEEP_MOVED &&
+		fabsf(heard_from[0] - state->kept_listener[0]) + fabsf(heard_from[1] - state->kept_listener[1]) +
+		fabsf(heard_from[2] - state->kept_listener[2]) < ACOUSTIC_GAME_KEEP_MOVED)
+	{
+		state->kept++;
+		state->computed_at = now;
+		acoustic_game.kept_count++;
+	}
 	/* its path again: a new sound, each in turn about fifteen times a
 	second (the channels spread over the updates), or a door moved */
 	if (!state->voice.started || doors_changed ||
 		now - state->computed_at >= (unsigned long long)(ACOUSTIC_GAME_UPDATE_SECONDS * 1e9f))
 	{
+		memcpy(state->kept_source, source, sizeof(state->kept_source));
+		memcpy(state->kept_listener, heard_from, sizeof(state->kept_listener));
+		state->kept = 0;
 		source_cluster = location->game_location.cluster_index;
 		if (source_cluster == NONE)
 			source_cluster = acoustic_game_cluster(&location->position);
+		state->underwater = acoustic_inhouse && !acoustic_game_left_out('A') &&
+			acoustic_game_underwater(&location->game_location, &location->position);
 		unsigned long long started = SDL_GetTicksNS(), reflected;
 
 		acoustic_propagate_clusters(&acoustic_game.scene, source, source_cluster,
@@ -1545,6 +1787,22 @@ void acoustic_game_channel(
 				acoustic_reflection_add(state->reflections, &state->reflection_count, ACOUSTIC_REFLECTIONS, &tap);
 			}
 		}
+		/* inhouse (survey #12): over soft ground, in sight, its bounce
+		off the ground as the ground's impedance gives it, in place of
+		S4's floor reflection (a hard mirror) */
+		state->grounded = FALSE;
+		if (acoustic_inhouse && !acoustic_game_left_out('z') && state->path.open >= 0.5f &&
+			acoustic_ground(&acoustic_game.scene, source, heard_from, &state->ground))
+		{
+			state->reflection_count = acoustic_ground_floor(&state->ground, heard_from, state->reflections,
+				state->reflection_count);
+			state->grounded = TRUE;
+		}
+		/* inhouse (survey #18): the vehicles in the way, over the
+		sound's face */
+		state->occluded = acoustic_game.occluder_count > 0 && !acoustic_game_left_out('B') ?
+			acoustic_occluded_share(acoustic_game.occluders, acoustic_game.occluder_count, source,
+			acoustic_game_source_radius(channel_index, sound_index), heard_from) : 0.0f;
 		started = SDL_GetTicksNS();
 		acoustic_game.costs[1] += started - reflected;
 		acoustic_game.cost_counts[1]++;
@@ -1563,10 +1821,16 @@ void acoustic_game_channel(
 				acoustic_game_shape_room(heard_from);
 		}
 		state->coupled_cluster = NONE;
+		state->joined = 0.0f;
 		if (!acoustic_game_left_out('c') && source_cluster != NONE && source_cluster != acoustic_game.listener_cluster &&
 			state->path.portals_crossed > 0 && acoustic_game_room(source_cluster, source))
 		{
 			state->coupled_cluster = source_cluster;
+			/* (survey #4: and the listener's room rung through the doorways
+			between) */
+			if (acoustic_inhouse && !acoustic_game_left_out('j'))
+				state->joined = acoustic_room_chain_transfer(&acoustic_game.scene, source, source_cluster, heard_from,
+					acoustic_game.listener_cluster, acoustic_game_room_area, NULL);
 		}
 		acoustic_game.costs[2] += SDL_GetTicksNS() - started;
 		if (++acoustic_game.cost_counts[2] % 2000 == 0)
@@ -1691,6 +1955,45 @@ void acoustic_game_channel(
 		direct = direct + trim[0] < -10000 ? -10000 : direct + trim[0];
 		direct_hf = direct_hf + trim[1] < -10000 ? -10000 : direct_hf + trim[1];
 	}
+	/* inhouse (survey #16): a gun's or a talker's sound by where it faces:
+	its direct sound towards the way it leaves by (the first doorway when
+	most of it comes round), each reflection towards its wall (its image's
+	mirror); after the loudness share, which is the sound's all round */
+	if (acoustic_inhouse && !acoustic_game_left_out('x') &&
+		acoustic_game.class_sounds[channel_index] == sound_index)
+	{
+		short sound_class = acoustic_game.classes[channel_index];
+		int kind = sound_class == _sound_class_weapon_fire ? ACOUSTIC_DIRECTIVITY_WEAPON :
+			sound_class == _sound_class_unit_dialog || sound_class == _sound_class_scripted_dialog_to_other ?
+			ACOUSTIC_DIRECTIVITY_SPEECH : ACOUSTIC_DIRECTIVITY_NONE;
+
+		if (kind != ACOUSTIC_DIRECTIVITY_NONE)
+		{
+			float forward[3], toward[3], low, high, metres;
+			int axis, portal = state->path.first_portal;
+
+			forward[0] = location->forward.i;
+			forward[1] = location->forward.j;
+			forward[2] = location->forward.k;
+			for (axis = 0; axis < 3; axis++)
+				toward[axis] = (state->path.open < 0.5f && portal >= 0 && portal < acoustic_game.scene.portal_count ?
+					acoustic_game.scene.portals[portal].centre[axis] : heard_from[axis]) - source[axis];
+			metres = 3.048f * sqrtf((source[0] - heard_from[0]) * (source[0] - heard_from[0]) +
+				(source[1] - heard_from[1]) * (source[1] - heard_from[1]) +
+				(source[2] - heard_from[2]) * (source[2] - heard_from[2]));
+			acoustic_directivity(kind, forward, toward, metres, &low, &high);
+			direct = direct + (long)(100.0f * low) < -10000 ? -10000 : direct + (long)(100.0f * low);
+			direct_hf = direct_hf + (long)(100.0f * high) < -10000 ? -10000 : direct_hf + (long)(100.0f * high);
+			for (n = 0; n < state->reflection_count; n++)
+			{
+				acoustic_reflection_departure(source, heard_from, state->reflections[n].arrival,
+					state->reflections[n].delay, toward);
+				acoustic_directivity(kind, forward, toward, metres, &low, &high);
+				reflections[n * 6 + 4] *= powf(10.0f, low / 20.0f);
+				reflections[n * 6 + 5] *= powf(10.0f, (high - low) / 20.0f);
+			}
+		}
+	}
 	coupled_room = acoustic_game_known_room(state->coupled_cluster);
 	if (coupled_room && coupled_room->decay[1] > 0.0f)
 	{
@@ -1709,7 +2012,7 @@ void acoustic_game_channel(
 	coupled[3] = coupled[4] = coupled[5] = coupled[6] = coupled[9] = 0.0f;
 	coupled[10] = coupled[11] = coupled[12] = coupled[13] = coupled[14] = coupled[15] = 0.0f;
 	if (acoustic_inhouse && !acoustic_game_left_out('l') &&
-		state->coupled_cluster == NONE && acoustic_game_known_room(acoustic_game.listener_cluster))
+		(state->coupled_cluster == NONE || state->joined > 0.0f) && acoustic_game_known_room(acoustic_game.listener_cluster))
 	{
 		struct acoustic_room const *own = acoustic_game_known_room(acoustic_game.listener_cluster);
 
@@ -1736,6 +2039,9 @@ void acoustic_game_channel(
 					coupled[9] = own->mean_free_path;
 			}
 			acoustic_room_open_tail(acoustic_game_open_gate(own), &coupled[3], &coupled[4]);
+			/* (survey #4: a sound in another room, as much as reaches here) */
+			if (state->coupled_cluster != NONE)
+				coupled[3] /= state->joined;
 			/* (survey #8: heard more from where it opens, from where the
 			listener is: the latest traces' opening, smoothed, else the
 			bake's) */
@@ -1763,6 +2069,64 @@ void acoustic_game_channel(
 					traced_cluster, own->volume, own->absorption_area, own->decay[1], own->open,
 					10.0 * log10(fmax(acoustic_room_diffuse_ratio(own, 3.0f), 1e-6)));
 			}
+		}
+	}
+	/* inhouse (survey #12): soft ground's low and high bands and its dip */
+	coupled[13] = coupled[14] = 0.0f;
+	if (acoustic_inhouse && state->grounded)
+	{
+		direct = direct + (long)(100.0f * state->ground.low) < -10000 ? -10000 :
+			direct + (long)(100.0f * state->ground.low);
+		direct_hf = direct_hf + (long)(100.0f * state->ground.high) < -10000 ? -10000 :
+			direct_hf + (long)(100.0f * state->ground.high);
+		coupled[13] = state->ground.dip_frequency;
+		coupled[14] = state->ground.dip_depth;
+	}
+	/* inhouse (survey #18): a vehicle in the way, as much as the way is
+	the straight one */
+	if (acoustic_inhouse && !acoustic_game_left_out('B') && state->occluded > 0.0f)
+	{
+		float low, high, straight = state->path.open < 1.0f ? state->path.open : 1.0f;
+
+		acoustic_occluder_loss(state->occluded, &low, &high);
+		direct = direct + (long)(100.0f * low * straight) < -10000 ? -10000 : direct + (long)(100.0f * low * straight);
+		direct_hf = direct_hf + (long)(100.0f * high * straight) < -10000 ? -10000 :
+			direct_hf + (long)(100.0f * high * straight);
+	}
+	/* inhouse (survey #21): a far sound fades and comes back with the air's
+	turbulence, more in a wind; as much as the way is the straight one */
+	if (acoustic_inhouse && !acoustic_game_left_out('D'))
+	{
+		float low, high, straight = state->path.open < 1.0f ? state->path.open : 1.0f;
+		float metres = 3.048f * sqrtf((source[0] - heard_from[0]) * (source[0] - heard_from[0]) +
+			(source[1] - heard_from[1]) * (source[1] - heard_from[1]) +
+			(source[2] - heard_from[2]) * (source[2] - heard_from[2]));
+
+		if (metres > ACOUSTIC_TURBULENCE_FROM && straight > 0.0f)
+		{
+			acoustic_turbulence(metres, acoustic_game.wind, (double)now / 1e9, (unsigned)channel_index * 2654435761u + 1u,
+				&low, &high);
+			direct = direct + (long)(100.0f * low * straight) < -10000 ? -10000 : direct + (long)(100.0f * low * straight);
+			direct_hf = direct_hf + (long)(100.0f * high * straight) < -10000 ? -10000 :
+				direct_hf + (long)(100.0f * high * straight);
+		}
+	}
+	/* inhouse (survey #17): water between: under it, the highs dulled and
+	the air's walls hardly heard; across its surface, muffled through it */
+	if (acoustic_inhouse && !acoustic_game_left_out('A') &&
+		(acoustic_game.listener_underwater || state->underwater))
+	{
+		float low, high, room_db, reflection, reflection_high;
+
+		acoustic_underwater(acoustic_game.listener_underwater, state->underwater, &low, &high, &room_db, &reflection,
+			&reflection_high);
+		direct = direct + (long)(100.0f * low) < -10000 ? -10000 : direct + (long)(100.0f * low);
+		direct_hf = direct_hf + (long)(100.0f * high) < -10000 ? -10000 : direct_hf + (long)(100.0f * high);
+		room = room + (long)(100.0f * room_db) < -10000 ? -10000 : room + (long)(100.0f * room_db);
+		for (n = 0; n < state->reflection_count; n++)
+		{
+			reflections[n * 6 + 4] *= powf(10.0f, reflection / 20.0f);
+			reflections[n * 6 + 5] *= powf(10.0f, reflection_high / 20.0f);
 		}
 	}
 	/* inhouse: a vehicle's engine as a body in the room
@@ -1820,6 +2184,7 @@ void acoustic_game_dispose(void)
 		acoustic_game_log_costs();
 		memset(acoustic_game.costs, 0, sizeof(acoustic_game.costs));
 		memset(acoustic_game.cost_counts, 0, sizeof(acoustic_game.cost_counts));
+		acoustic_game.kept_count = 0;
 	}
 	acoustic_game_dispose_scene();
 	memset(acoustic_game.channels, 0, sizeof(acoustic_game.channels));

@@ -90,7 +90,9 @@ static void add_triangle(struct acoustic_scene *scene, const float *a, const flo
 	{
 		scene->triangle_capacity = scene->triangle_capacity ? scene->triangle_capacity * 2 : 64;
 		scene->triangles = realloc(scene->triangles, scene->triangle_capacity * sizeof(*scene->triangles));
+		scene->ground = realloc(scene->ground, scene->triangle_capacity * sizeof(*scene->ground));
 	}
+	scene->ground[scene->triangle_count] = (unsigned char)scene->current_ground;
 	triangle = &scene->triangles[scene->triangle_count++];
 	memcpy(triangle->a, a, sizeof(triangle->a));
 	memcpy(triangle->b, b, sizeof(triangle->b));
@@ -247,6 +249,8 @@ static int build_node(struct acoustic_scene *scene, int first, int count)
 static void portal_wedges(struct acoustic_scene *scene);
 static void scene_thickness(struct acoustic_scene *scene);
 
+static void scene_routes(struct acoustic_scene *scene);
+
 void acoustic_scene_build(struct acoustic_scene *scene)
 {
 	int n;
@@ -308,6 +312,9 @@ void acoustic_scene_build(struct acoustic_scene *scene)
 	}
 	portal_wedges(scene);
 	scene_thickness(scene);
+	scene_routes(scene);
+	free(scene->portal_covered);
+	scene->portal_covered = calloc(scene->portal_count + 1, sizeof(float));
 }
 
 void acoustic_scene_dispose(struct acoustic_scene *scene)
@@ -321,6 +328,12 @@ void acoustic_scene_dispose(struct acoustic_scene *scene)
 	free(scene->cluster_portals);
 	free(scene->wedges);
 	free(scene->thickness);
+	free(scene->ground);
+	free(scene->route_distance[0]);
+	free(scene->route_distance[1]);
+	free(scene->route_next[0]);
+	free(scene->route_next[1]);
+	free(scene->portal_covered);
 	memset(scene, 0, sizeof(*scene));
 }
 
@@ -660,6 +673,273 @@ int acoustic_nearest(const struct acoustic_scene *scene, const float from[3], co
 	return nearest;
 }
 
+/* ---------- the ground (inhouse, survey #12) */
+
+void acoustic_scene_set_ground(struct acoustic_scene *scene, int ground)
+{
+	scene->current_ground = ground >= 0 && ground < ACOUSTIC_GROUNDS ? ground : ACOUSTIC_GROUND_HARD;
+}
+
+struct ground_complex
+{
+	double re, im;
+};
+
+static struct ground_complex ground_c(double re, double im)
+{
+	struct ground_complex z;
+
+	z.re = re;
+	z.im = im;
+	return z;
+}
+
+static struct ground_complex ground_add(struct ground_complex a, struct ground_complex b)
+{
+	return ground_c(a.re + b.re, a.im + b.im);
+}
+
+static struct ground_complex ground_sub(struct ground_complex a, struct ground_complex b)
+{
+	return ground_c(a.re - b.re, a.im - b.im);
+}
+
+static struct ground_complex ground_mul(struct ground_complex a, struct ground_complex b)
+{
+	return ground_c(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re);
+}
+
+static struct ground_complex ground_div(struct ground_complex a, struct ground_complex b)
+{
+	double d = b.re * b.re + b.im * b.im;
+
+	return ground_c((a.re * b.re + a.im * b.im) / d, (a.im * b.re - a.re * b.im) / d);
+}
+
+static struct ground_complex ground_exp(struct ground_complex a)
+{
+	double e = exp(a.re);
+
+	return ground_c(e * cos(a.im), e * sin(a.im));
+}
+
+static struct ground_complex ground_sqrt(struct ground_complex a)
+{
+	double r = sqrt(sqrt(a.re * a.re + a.im * a.im)), angle = 0.5 * atan2(a.im, a.re);
+
+	return ground_c(r * cos(angle), r * sin(angle));
+}
+
+/* the Faddeeva function w(z) = exp(-z^2) erfc(-iz) (Humlicek's W4, 1982:
+within 1e-4 of it everywhere; below the real axis w(z) = 2 exp(-z^2) -
+w(-z)) */
+static struct ground_complex ground_faddeeva(struct ground_complex z)
+{
+	struct ground_complex t, u, top, bottom;
+	double s;
+
+	if (z.im < 0.0)
+	{
+		struct ground_complex twice = ground_exp(ground_mul(ground_c(-z.re, -z.im), z));
+
+		return ground_sub(ground_c(2.0 * twice.re, 2.0 * twice.im), ground_faddeeva(ground_c(-z.re, -z.im)));
+	}
+	t = ground_c(z.im, -z.re);
+	s = fabs(z.re) + z.im;
+	if (s >= 15.0)
+		return ground_div(ground_mul(t, ground_c(0.5641896, 0.0)), ground_add(ground_c(0.5, 0.0), ground_mul(t, t)));
+	if (s >= 5.5)
+	{
+		u = ground_mul(t, t);
+		return ground_div(ground_mul(t, ground_add(ground_c(1.410474, 0.0), ground_mul(u, ground_c(0.5641896, 0.0)))),
+			ground_add(ground_c(0.75, 0.0), ground_mul(u, ground_add(ground_c(3.0, 0.0), u))));
+	}
+	if (z.im >= 0.195 * fabs(z.re) - 0.176)
+	{
+		static const double a[5] = { 16.4955, 20.20933, 11.96482, 3.778987, 0.5642236 };
+		static const double b[5] = { 16.4955, 38.82363, 39.27121, 21.69274, 6.699398 };
+		int n;
+
+		top = ground_c(a[4], 0.0);
+		bottom = ground_add(ground_c(b[4], 0.0), t);
+		for (n = 3; n >= 0; n--)
+		{
+			top = ground_add(ground_c(a[n], 0.0), ground_mul(t, top));
+			bottom = ground_add(ground_c(b[n], 0.0), ground_mul(t, bottom));
+		}
+		return ground_div(top, bottom);
+	}
+	{
+		static const double a[7] = { 36183.31, 3321.9905, 1540.787, 219.0313, 35.76683, 1.320522, 0.56419 };
+		static const double b[7] = { 32066.6, 24322.84, 9022.228, 2186.181, 364.2191, 61.57037, 1.841439 };
+		int n;
+
+		u = ground_mul(t, t);
+		top = ground_c(a[6], 0.0);
+		bottom = ground_sub(ground_c(b[6], 0.0), u);
+		for (n = 5; n >= 0; n--)
+		{
+			top = ground_sub(ground_c(a[n], 0.0), ground_mul(u, top));
+			bottom = ground_sub(ground_c(b[n], 0.0), ground_mul(u, bottom));
+		}
+		return ground_sub(ground_exp(u), ground_div(ground_mul(t, top), bottom));
+	}
+}
+
+/* (flow resistivity, Pa s / m^2: 0 hard) */
+static const double ground_resistivity[ACOUSTIC_GROUNDS] = { 0.0, 25.0e3, 50.0e3, 250.0e3, 300.0e3 };
+
+/* the two ways' sum over the level at random, as a power share: the
+reflection's spherical wave reflection coefficient Q = Rp + (1 - Rp) F(w)
+off a locally reacting ground of Delany and Bazley's impedance, its phase
+blurred by the air's turbulence (a tenth of the path difference's
+wavelengths, as gamma = exp(-(0.3 k delta)^2 / 2)) */
+static double ground_share(int ground, double source_height, double listener_height, double distance,
+	double frequency)
+{
+	double heights = source_height + listener_height;
+	double r1 = sqrt(distance * distance + (source_height - listener_height) * (source_height - listener_height));
+	double r2 = sqrt(distance * distance + heights * heights), k = 2.0 * 3.14159265358979 * frequency / 343.0;
+	double cosine = heights / r2, ratio = r1 / r2, delta = r2 - r1, gamma, random;
+	struct ground_complex q, phase, sum;
+
+	if (ground <= ACOUSTIC_GROUND_HARD || ground >= ACOUSTIC_GROUNDS)
+		q = ground_c(1.0, 0.0);
+	else
+	{
+		double x = 1.2 * frequency / ground_resistivity[ground];
+		struct ground_complex z = ground_c(1.0 + 0.0571 * pow(x, -0.754), 0.087 * pow(x, -0.732));
+		struct ground_complex zc = ground_mul(z, ground_c(cosine, 0.0)), rp, w, f;
+
+		rp = ground_div(ground_sub(zc, ground_c(1.0, 0.0)), ground_add(zc, ground_c(1.0, 0.0)));
+		w = ground_mul(ground_sqrt(ground_c(0.0, 0.5 * k * r2)),
+			ground_add(ground_c(cosine, 0.0), ground_div(ground_c(1.0, 0.0), z)));
+		f = ground_add(ground_c(1.0, 0.0), ground_mul(ground_c(0.0, sqrt(3.14159265358979)),
+			ground_mul(w, ground_faddeeva(w))));
+		q = ground_add(rp, ground_mul(ground_sub(ground_c(1.0, 0.0), rp), f));
+	}
+	q = ground_mul(q, ground_c(ratio, 0.0));
+	gamma = exp(-0.5 * (0.3 * k * delta) * (0.3 * k * delta));
+	phase = ground_mul(q, ground_c(cos(k * delta), sin(k * delta)));
+	sum = phase;
+	random = 1.0 + q.re * q.re + q.im * q.im;
+	return (random + 2.0 * gamma * sum.re) / (1.0 + ratio * ratio);
+}
+
+float acoustic_ground_level(int ground, float source_height, float listener_height, float distance, float frequency)
+{
+	double share = ground_share(ground, source_height, listener_height, distance, frequency);
+
+	return (float)(10.0 * log10(share > 1e-6 ? share : 1e-6));
+}
+
+/* how high a point is over the ground straight under it (metres; -1: none
+within ACOUSTIC_GROUND_PROBE, or the face under it not ground but a slope
+steeper than 45 degrees), and the face it found */
+static float ground_height(const struct acoustic_scene *scene, const float point[3], float metre, int *face)
+{
+	float under[3], fraction;
+	int found;
+
+	memcpy(under, point, sizeof(under));
+	under[acoustic_up_axis] -= ACOUSTIC_GROUND_PROBE * metre;
+	found = acoustic_nearest(scene, point, under, &fraction);
+	if (found < 0 || scene->triangles[found].normal[acoustic_up_axis] < 0.7071f)
+		return -1.0f;
+	*face = found;
+	return fraction * ACOUSTIC_GROUND_PROBE;
+}
+
+int acoustic_ground(const struct acoustic_scene *scene, const float source[3], const float listener[3],
+	struct acoustic_ground_effect *effect)
+{
+	/* (the scene's metre, its units as sound's speed gives them) */
+	float metre = acoustic_speed_of_sound / 343.0f, source_height, listener_height, distance, bounce[3], best;
+	float low, high = 0.0f;
+	int face = -1, ground, axis, step;
+
+	memset(effect, 0, sizeof(*effect));
+	if (!scene->ground || !scene->node_count || metre <= 0.0f)
+		return 0;
+	source_height = ground_height(scene, source, metre, &face);
+	listener_height = ground_height(scene, listener, metre, &face);
+	if (source_height < 0.0f || listener_height < 0.0f)
+		return 0;
+	/* (the floor's own height: a little above it, the ground's effect as
+	at a sound on it) */
+	source_height = source_height > 0.05f ? source_height : 0.05f;
+	listener_height = listener_height > 0.05f ? listener_height : 0.05f;
+	distance = 0.0f;
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (axis != acoustic_up_axis)
+			distance += (source[axis] - listener[axis]) * (source[axis] - listener[axis]);
+	}
+	distance = sqrtf(distance) / metre;
+	if (distance < 1.0f)
+		return 0;
+	/* the bounce's ground: under where the reflection meets it, at hs / (hs
+	+ hr) of the way */
+	for (axis = 0; axis < 3; axis++)
+		bounce[axis] = source[axis] + (listener[axis] - source[axis]) * (source_height / (source_height + listener_height));
+	if ((best = ground_height(scene, bounce, metre, &face)) < 0.0f || scene->ground[face] == ACOUSTIC_GROUND_HARD)
+		return 0;
+	ground = scene->ground[face];
+	effect->ground = ground;
+	memcpy(effect->point, bounce, sizeof(effect->point));
+	effect->point[acoustic_up_axis] -= best * metre;
+	low = acoustic_ground_level(ground, source_height, listener_height, distance, 125.0f);
+	for (step = 0; step < 4; step++)
+		high += acoustic_ground_level(ground, source_height, listener_height, distance,
+			4000.0f * powf(2.0f, (float)step / 3.0f)) * 0.25f;
+	effect->low = low < -ACOUSTIC_GROUND_DEEPEST ? -ACOUSTIC_GROUND_DEEPEST : low > 0.0f ? 0.0f : low;
+	effect->high = high < -ACOUSTIC_GROUND_DEEPEST ? -ACOUSTIC_GROUND_DEEPEST : high > 0.0f ? 0.0f : high;
+	/* the dip: the least between 100 Hz and 2.5 kHz, in twelfths of an
+	octave */
+	best = 1e30f;
+	for (step = 0; step <= 56; step++)
+	{
+		float frequency = 100.0f * powf(2.0f, (float)step / 12.0f);
+		float level = acoustic_ground_level(ground, source_height, listener_height, distance, frequency);
+
+		if (frequency > 2500.0f)
+			break;
+		if (level < best)
+		{
+			best = level;
+			effect->dip_frequency = frequency;
+		}
+	}
+	effect->dip_depth = effect->low - best;
+	effect->dip_depth = effect->dip_depth < 0.0f ? 0.0f :
+		effect->dip_depth > ACOUSTIC_GROUND_DEEPEST ? ACOUSTIC_GROUND_DEEPEST : effect->dip_depth;
+	return 1;
+}
+
+int acoustic_ground_floor(const struct acoustic_ground_effect *effect, const float listener[3],
+	struct acoustic_reflection *reflections, int count)
+{
+	float toward[3], best = 0.98f;
+	int n, floor = -1;
+
+	subtract(effect->point, listener, toward);
+	if (normalize(toward) < 1e-6f)
+		return count;
+	for (n = 0; n < count; n++)
+	{
+		float along = dot(reflections[n].arrival, toward);
+
+		if (reflections[n].arrival[acoustic_up_axis] < 0.0f && along > best)
+		{
+			best = along;
+			floor = n;
+		}
+	}
+	if (floor >= 0)
+		reflections[floor] = reflections[--count];
+	return count;
+}
+
 /* ---------- early reflections (S4) */
 
 /* the share of the amplitude each material sends back, low, mid and high
@@ -804,6 +1084,173 @@ void acoustic_listener_walls(const struct acoustic_scene *scene, const float lis
 	}
 }
 
+int acoustic_second_order_on = 1;
+
+/* inhouse (survey #19): a reflection off a chain of the listener's walls
+(the source's first), the image method's: each image the last mirrored in
+the next wall; traced back from the listener, each wall's point on the wall
+itself and seen from the one before, the source seeing the first. Its
+count: 0 not heard */
+static int reflection_chain(const struct acoustic_scene *scene, const struct acoustic_walls *walls, const int *chain,
+	int length, const float source[3], float direct, struct acoustic_reflection *found)
+{
+	const float *listener = walls->listener;
+	float images[ACOUSTIC_IMAGE_ORDER + 1][3], from[3], way;
+	int k, axis, band, triangles[ACOUSTIC_IMAGE_ORDER];
+
+	memcpy(images[0], source, sizeof(images[0]));
+	for (k = 0; k < length; k++)
+	{
+		const struct acoustic_wall *plane = &walls->walls[chain[k]];
+		float side = dot(plane->normal, images[k]) - plane->offset;
+
+		if (side <= 0.01f)
+			return 0;
+		for (axis = 0; axis < 3; axis++)
+			images[k + 1][axis] = images[k][axis] - 2.0f * side * plane->normal[axis];
+	}
+	way = distance_between(listener, images[length]);
+	memcpy(from, listener, sizeof(from));
+	for (k = length - 1; k >= 0; k--)
+	{
+		const struct acoustic_wall *plane = &walls->walls[chain[k]];
+		float side_from = dot(plane->normal, from) - plane->offset;
+		float side_image = dot(plane->normal, images[k + 1]) - plane->offset, t, fraction, point[3];
+		int hit;
+
+		if (side_from <= 0.01f || side_image >= -0.01f)
+			return 0;
+		t = side_from / (side_from - side_image);
+		for (axis = 0; axis < 3; axis++)
+			point[axis] = from[axis] + (images[k + 1][axis] - from[axis]) * t;
+		hit = acoustic_nearest(scene, from, images[k + 1], &fraction);
+		if (hit < 0 || material_open(scene->triangles[hit].material) ||
+			fabsf(dot(scene->triangles[hit].normal, plane->normal) - 1.0f) > 0.001f || fabsf(fraction - t) > 0.01f)
+		{
+			return 0;
+		}
+		triangles[k] = hit;
+		if (k == length - 1)
+		{
+			subtract(point, listener, found->arrival);
+			normalize(found->arrival);
+		}
+		for (axis = 0; axis < 3; axis++)
+			from[axis] = point[axis] + plane->normal[axis] * 0.01f;
+	}
+	if (acoustic_segment(scene, source, from, 1, NULL))
+		return 0;
+	found->delay = (way - direct) / acoustic_speed_of_sound;
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		found->gain[band] = direct / way;
+		for (k = 0; k < length; k++)
+			found->gain[band] *= material_amplitude(scene->triangles[triangles[k]].material, band);
+	}
+	return 1;
+}
+
+/* inhouse (survey #19): the second order's strongest by the image's way
+and the walls' mid band (ACOUSTIC_SECOND_TRIED of them traced), and
+between two parallel walls facing (flutter: closer than
+ACOUSTIC_FLUTTER_SPACING) the third, each in a weaker one's place */
+static void second_order_reflections(const struct acoustic_scene *scene, const struct acoustic_walls *walls,
+	const float source[3], float direct, struct acoustic_reflection *reflections, int *count, int maximum)
+{
+	int chains[ACOUSTIC_SECOND_TRIED][ACOUSTIC_IMAGE_ORDER], lengths[ACOUSTIC_SECOND_TRIED], tried = 0, a, b, k;
+	int either[ACOUSTIC_SECOND_TRIED];
+	float guesses[ACOUSTIC_SECOND_TRIED], ends[ACOUSTIC_SECOND_TRIED][3], weakest = 0.0f;
+
+	if (*count >= maximum)
+	{
+		weakest = reflections[0].gain[1];
+		for (k = 1; k < *count; k++)
+			weakest = fminf(weakest, reflections[k].gain[1]);
+	}
+	for (a = 0; a < walls->count; a++)
+	{
+		const struct acoustic_wall *first = &walls->walls[a];
+		float side_a = dot(first->normal, source) - first->offset, image_a[3];
+		float keep_a = material_amplitude(scene->triangles[first->triangle].material, 1);
+		int axis;
+
+		if (side_a <= 0.01f || keep_a <= 0.0f)
+			continue;
+		for (axis = 0; axis < 3; axis++)
+			image_a[axis] = source[axis] - 2.0f * side_a * first->normal[axis];
+		for (b = 0; b < walls->count; b++)
+		{
+			const struct acoustic_wall *second = &walls->walls[b];
+			float side_b = dot(second->normal, image_a) - second->offset, image_b[3], guess;
+			float keep_b = material_amplitude(scene->triangles[second->triangle].material, 1);
+			int length = 2, slot;
+
+			if (b == a || side_b <= 0.01f || keep_b <= 0.0f ||
+				dot(second->normal, walls->listener) - second->offset <= 0.01f)
+				continue;
+			for (axis = 0; axis < 3; axis++)
+				image_b[axis] = image_a[axis] - 2.0f * side_b * second->normal[axis];
+			guess = direct / fmaxf(distance_between(walls->listener, image_b), direct) * keep_a * keep_b;
+			/* (flutter: facing walls close together, the listener between;
+			the way back to the first wall once more) */
+			if (dot(first->normal, second->normal) < -0.999f &&
+				fabsf(first->offset + second->offset) < ACOUSTIC_FLUTTER_SPACING &&
+				dot(first->normal, walls->listener) - first->offset > 0.01f)
+				length = 3;
+			if (guess <= weakest)
+				continue;
+			for (k = 0; k < (length == 3 ? 2 : 1); k++)
+			{
+				float this_guess = k ? guess * keep_a * direct / (direct + 2.0f * fabsf(first->offset + second->offset)) :
+					guess, end[3], side_c = dot(first->normal, image_b) - first->offset;
+				int same = -1;
+
+				if (this_guess <= weakest)
+					break;
+				for (axis = 0; axis < 3; axis++)
+					end[axis] = k ? image_b[axis] - 2.0f * side_c * first->normal[axis] : image_b[axis];
+				/* (two walls at a right angle give one image in either order:
+				traced once, the other order tried if the first fails) */
+				for (slot = 0; slot < tried; slot++)
+					if (fabsf(ends[slot][0] - end[0]) + fabsf(ends[slot][1] - end[1]) + fabsf(ends[slot][2] - end[2]) < 1e-3f)
+						same = slot;
+				if (same >= 0)
+				{
+					either[same] = lengths[same] == 2;
+					continue;
+				}
+				if (tried < ACOUSTIC_SECOND_TRIED)
+					slot = tried++;
+				else
+				{
+					slot = 0;
+					for (axis = 1; axis < tried; axis++)
+						if (guesses[axis] < guesses[slot])
+							slot = axis;
+					if (guesses[slot] >= this_guess)
+						break;
+				}
+				guesses[slot] = this_guess;
+				memcpy(ends[slot], end, sizeof(ends[slot]));
+				either[slot] = 0;
+				lengths[slot] = k ? 3 : 2;
+				chains[slot][0] = a;
+				chains[slot][1] = b;
+				chains[slot][2] = a;
+			}
+		}
+	}
+	for (k = 0; k < tried; k++)
+	{
+		struct acoustic_reflection found;
+		int swapped[2] = { chains[k][1], chains[k][0] };
+
+		if (reflection_chain(scene, walls, chains[k], lengths[k], source, direct, &found) ||
+			(either[k] && reflection_chain(scene, walls, swapped, 2, source, direct, &found)))
+			acoustic_reflection_add(reflections, count, maximum, &found);
+	}
+}
+
 int acoustic_early_reflections(const struct acoustic_scene *scene, const float source[3], const float listener[3],
 	struct acoustic_reflection *reflections, int maximum)
 {
@@ -873,6 +1320,10 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 		}
 		reflections[slot] = found;
 	}
+	/* inhouse (survey #19; the game's leave-out letter C): the second
+	order's strongest, and between close parallel walls the third */
+	if (acoustic_inhouse && acoustic_second_order_on && maximum > 0)
+		second_order_reflections(scene, walls, source, direct, reflections, &count, maximum);
 	/* inhouse: distant walls' echoes (a cliff past the near range). Each
 	far probe's patch scatters as a Lambertian surface: its energy of the
 	direct sound's is R^2 solid angle cos(the source's slant) direct^2 /
@@ -1640,6 +2091,157 @@ static int heap_pop(int *heap, int *size, const float *best)
 	return top;
 }
 
+int acoustic_routes_on = 1;
+
+/* survey #6: Dijkstra's from each portal over the portals (each joined to
+the others of the two clusters it joins, as portal_route's search), the
+lengths and each portal's next toward the start kept */
+/* (one of the tables: open 1, the open portals' only) */
+static void scene_routes_table(struct acoustic_scene *scene, int open)
+{
+	int count = scene->portal_count, start, n, m, side, list_count, heap_size;
+	float *best;
+	int *heap = malloc((4 * count + 1) * sizeof(*heap));
+	unsigned char *done = malloc(count);
+	const int *list;
+
+	if (!scene->route_distance[open])
+		scene->route_distance[open] = malloc((size_t)count * count * sizeof(float));
+	if (!scene->route_next[open])
+		scene->route_next[open] = malloc((size_t)count * count * sizeof(unsigned short));
+	for (start = 0; start < count; start++)
+	{
+		float *row = &scene->route_distance[open][(size_t)start * count];
+		unsigned short *next_row = &scene->route_next[open][(size_t)start * count];
+
+		best = row;
+		for (n = 0; n < count; n++)
+		{
+			best[n] = 1e30f;
+			next_row[n] = (unsigned short)n;
+		}
+		memset(done, 0, count);
+		heap_size = 0;
+		if (open && !scene->portals[start].open)
+			continue;
+		best[start] = 0.0f;
+		heap_push(heap, &heap_size, best, start);
+		while (heap_size)
+		{
+			int at = heap_pop(heap, &heap_size, best);
+			const struct acoustic_portal *portal = &scene->portals[at];
+
+			if (done[at])
+				continue;
+			done[at] = 1;
+			for (side = 0; side < 2; side++)
+			{
+				if (side && portal->clusters[1] == portal->clusters[0])
+					break;
+				list = cluster_portal_list(scene, portal->clusters[side], &list_count);
+				for (m = 0; m < list_count; m++)
+				{
+					const struct acoustic_portal *other;
+					float step;
+
+					n = list ? list[m] : m;
+					other = &scene->portals[n];
+					if (done[n] || (!other->open && open) || (!list && !portal_touches(other, portal->clusters[side])))
+						continue;
+					step = best[at] + distance_between(portal->centre, other->centre);
+					if (step < best[n] && heap_size < 4 * count)
+					{
+						best[n] = step;
+						next_row[n] = (unsigned short)at; /* (toward the start) */
+						heap_push(heap, &heap_size, best, n);
+					}
+				}
+			}
+		}
+	}
+	free(heap);
+	free(done);
+}
+
+static void scene_routes(struct acoustic_scene *scene)
+{
+	int open;
+
+	for (open = 0; open < 2; open++)
+	{
+		free(scene->route_distance[open]);
+		free(scene->route_next[open]);
+		scene->route_distance[open] = NULL;
+		scene->route_next[open] = NULL;
+	}
+	scene->route_portals = 0;
+	if (scene->portal_count < 1 || scene->portal_count > ACOUSTIC_ROUTES_MOST || !scene->cluster_first)
+		return;
+	for (open = 0; open < 2; open++)
+		scene_routes_table(scene, open);
+	scene->route_portals = scene->portal_count;
+}
+
+void acoustic_scene_routes_open(struct acoustic_scene *scene)
+{
+	if (scene->route_portals && scene->route_portals == scene->portal_count)
+		scene_routes_table(scene, 1);
+}
+
+/* portal_route from the tables: the best entry portal p (touching the
+source's cluster) and exit q (touching the listener's) by from-p, p-q, q-to */
+static int portal_route_table(const struct acoustic_scene *scene, const float *from, int from_cluster, const float *to,
+	int to_cluster, int open_only, int *route, float *route_length)
+{
+	int count = scene->route_portals, from_count, to_count, a, b, best_p = -1, best_q = -1, n, p;
+	const int *from_list = cluster_portal_list(scene, from_cluster, &from_count);
+	const int *to_list = cluster_portal_list(scene, to_cluster, &to_count);
+	const float *distance = scene->route_distance[open_only ? 1 : 0];
+	const unsigned short *next = scene->route_next[open_only ? 1 : 0];
+	float best = 1e30f;
+
+	for (b = 0; b < to_count; b++)
+	{
+		int q = to_list ? to_list[b] : b;
+		const struct acoustic_portal *exit_portal = &scene->portals[q];
+		float tail;
+
+		if ((!exit_portal->open && open_only) || !portal_touches(exit_portal, to_cluster))
+			continue;
+		tail = distance_between(exit_portal->centre, to);
+		for (a = 0; a < from_count; a++)
+		{
+			const struct acoustic_portal *entry;
+			float total;
+
+			p = from_list ? from_list[a] : a;
+			entry = &scene->portals[p];
+			if ((!entry->open && open_only) || !portal_touches(entry, from_cluster) ||
+				distance[(size_t)q * count + p] >= 1e29f)
+				continue;
+			total = distance_between(from, entry->centre) + distance[(size_t)q * count + p] + tail;
+			if (total < best)
+			{
+				best = total;
+				best_p = p;
+				best_q = q;
+			}
+		}
+	}
+	if (best_p < 0)
+		return -1;
+	*route_length = best;
+	for (n = 0, p = best_p; n <= ACOUSTIC_ROUTE_MAXIMUM; p = next[(size_t)best_q * count + p])
+	{
+		if (n < ACOUSTIC_ROUTE_MAXIMUM)
+			route[n] = p;
+		n++;
+		if (p == best_q)
+			break;
+	}
+	return n > ACOUSTIC_ROUTE_MAXIMUM ? -1 : n;
+}
+
 /* the fewest-length way through the portals from a point in one cluster to
 a point in another (by the portals' centres; open ones only if
 open_only): the portals from the source's side in route (at most
@@ -1657,6 +2259,8 @@ static int portal_route(const struct acoustic_scene *scene, const float *from, i
 
 	if (!count)
 		return -1;
+	if (acoustic_inhouse && acoustic_routes_on && scene->route_portals == count && scene->route_distance[0])
+		return portal_route_table(scene, from, from_cluster, to, to_cluster, open_only, route, route_length);
 	best = malloc(count * sizeof(*best));
 	previous = malloc(count * sizeof(*previous));
 	heap = malloc((4 * count + 1) * sizeof(*heap));
@@ -1749,6 +2353,37 @@ static int portal_route(const struct acoustic_scene *scene, const float *from, i
 	free(heap);
 	free(done);
 	return n;
+}
+
+static float portal_covered(const struct acoustic_scene *scene, int portal);
+
+float acoustic_room_chain_transfer(const struct acoustic_scene *scene, const float source[3], int source_cluster,
+	const float listener[3], int listener_cluster, float (*area_of)(int cluster, void *context), void *context)
+{
+	int route[ACOUSTIC_ROUTE_MAXIMUM], count, n, cluster = source_cluster;
+	float length, transfer = 1.0f;
+
+	if (!scene || source_cluster < 0 || listener_cluster < 0 || source_cluster == listener_cluster)
+		return 0.0f;
+	count = portal_route(scene, source, source_cluster, listener, listener_cluster, 1, route, &length);
+	if (count < 1 || count > ACOUSTIC_CHAIN_MOST)
+		return 0.0f;
+	for (n = 0; n < count; n++)
+	{
+		const struct acoustic_portal *portal = &scene->portals[route[n]];
+		float area = area_of(cluster, context), doorway, u[3], v[3], step;
+
+		if (area <= 0.0f)
+			return 0.0f;
+		memcpy(u, portal->u, sizeof(u));
+		memcpy(v, portal->v, sizeof(v));
+		/* (its area, square metres: four half axes' rectangle) */
+		doorway = 4.0f * sqrtf(dot(u, u)) * sqrtf(dot(v, v)) * 3.048f * 3.048f * (1.0f - portal_covered(scene, route[n]));
+		step = doorway / area;
+		transfer *= step < 1.0f ? step : 1.0f;
+		cluster = portal->clusters[0] == cluster ? portal->clusters[1] : portal->clusters[0];
+	}
+	return transfer;
 }
 
 /* the point of the portal nearest the line from before to after: where the
@@ -2152,6 +2787,21 @@ Audio's door quads); the count. The cluster portals know a door is shut
 (the way round avoids it), but the level's own triangles have no door in
 them, so without this a sound behind a shut door was heard through the
 doorway as if it were open */
+int acoustic_doors_on = 1;
+
+/* (survey #7) the share of a portal a moving door covers (0: none, or not
+heard) */
+static float portal_covered(const struct acoustic_scene *scene, int portal)
+{
+	float covered;
+
+	if (!acoustic_doors_on || !scene->portal_covered || portal < 0 || portal >= scene->portal_count ||
+		!scene->portals[portal].open)
+		return 0.0f;
+	covered = scene->portal_covered[portal];
+	return covered < 0.0f ? 0.0f : covered > 1.0f ? 1.0f : covered;
+}
+
 static int shut_doors_crossed(const struct acoustic_scene *scene, const float from[3], const float to[3],
 	float through[ACOUSTIC_BANDS])
 {
@@ -2160,10 +2810,12 @@ static int shut_doors_crossed(const struct acoustic_scene *scene, const float fr
 	for (n = 0; n < scene->portal_count; n++)
 	{
 		const struct acoustic_portal *portal = &scene->portals[n];
-		float normal[3], offset[3], line[3], near_side, far_side, along, s, t;
+		float normal[3], offset[3], line[3], near_side, far_side, along, s, t, covered = portal_covered(scene, n);
 		int axis;
 
-		if (portal->open)
+		/* (survey #7: an open portal a moving door covers part of: the door
+		across its far side along u, from s = 1 - 2 covered to 1) */
+		if (portal->open && covered <= 0.0f)
 			continue;
 		cross(portal->u, portal->v, normal);
 		subtract(from, portal->centre, offset);
@@ -2178,13 +2830,264 @@ static int shut_doors_crossed(const struct acoustic_scene *scene, const float fr
 			offset[axis] = from[axis] + line[axis] * along - portal->centre[axis];
 		s = dot(offset, portal->u) / dot(portal->u, portal->u);
 		t = dot(offset, portal->v) / dot(portal->v, portal->v);
-		if (fabsf(s) > 1.0f || fabsf(t) > 1.0f)
+		if (fabsf(s) > 1.0f || fabsf(t) > 1.0f || (portal->open && s < 1.0f - 2.0f * covered))
 			continue;
 		crossed++;
 		for (band = 0; band < ACOUSTIC_BANDS; band++)
 			through[band] *= acoustic_materials[ACOUSTIC_METAL_THICK].transmission[band];
 	}
 	return crossed;
+}
+
+/* ("inhouse", survey #5) over or round what stands between, where no
+doorway leads: points raised above the line (or off to either side of it)
+at its middle, a quarter and three quarters along, each twice the last
+from a quarter of a unit, until the source and the listener both see one;
+the nearest such found, closed in by halves to its edge. 1 found (point,
+the two legs' lengths), 0 none within twice the straight way */
+int acoustic_edges_on = 1;
+
+void acoustic_reflection_departure(const float source[3], const float listener[3], const float arrival[3],
+	float delay, float toward[3])
+{
+	float image[3], normal[3], middle[3], along, across, way = distance_between(source, listener) +
+		delay * acoustic_speed_of_sound;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		image[axis] = listener[axis] + arrival[axis] * way;
+		normal[axis] = image[axis] - source[axis];
+		middle[axis] = 0.5f * (image[axis] + source[axis]);
+	}
+	/* (the wall's point: where the listener's line to the image meets the
+	plane, n . (listener + t (image - listener) - middle) = 0) */
+	across = normal[0] * (image[0] - listener[0]) + normal[1] * (image[1] - listener[1]) +
+		normal[2] * (image[2] - listener[2]);
+	along = across != 0.0f ? (normal[0] * (middle[0] - listener[0]) + normal[1] * (middle[1] - listener[1]) +
+		normal[2] * (middle[2] - listener[2])) / across : 0.0f;
+	along = along < 0.0f ? 0.0f : along > 1.0f ? 1.0f : along;
+	for (axis = 0; axis < 3; axis++)
+		toward[axis] = listener[axis] + along * (image[axis] - listener[axis]) - source[axis];
+}
+
+void acoustic_directivity(int kind, const float forward[3], const float toward[3], float metres, float *low,
+	float *high)
+{
+	/* (behind: speech 1.5 dB lower below 1 kHz and 10 above; a gun's blast
+	4 and 9; to the side half that, (1 - cos) / 2) */
+	static const float behind[3][2] = { { 0.0f, 0.0f }, { -1.5f, -10.0f }, { -4.0f, -9.0f } };
+	float facing = sqrtf(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
+	float leaving = sqrtf(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]), away, near;
+
+	*low = 0.0f;
+	*high = 0.0f;
+	if (kind <= ACOUSTIC_DIRECTIVITY_NONE || kind > ACOUSTIC_DIRECTIVITY_WEAPON || facing < 0.5f || leaving <= 0.0f ||
+		metres <= ACOUSTIC_DIRECTIVITY_NEAR)
+		return;
+	away = 0.5f * (1.0f - (forward[0] * toward[0] + forward[1] * toward[1] + forward[2] * toward[2]) / (facing * leaving));
+	away = away < 0.0f ? 0.0f : away > 1.0f ? 1.0f : away;
+	near = metres < 2.0f * ACOUSTIC_DIRECTIVITY_NEAR ? (metres - ACOUSTIC_DIRECTIVITY_NEAR) / ACOUSTIC_DIRECTIVITY_NEAR : 1.0f;
+	*low = behind[kind][0] * away * near;
+	*high = behind[kind][1] * away * near;
+}
+
+void acoustic_underwater(int listener_under, int source_under, float *low, float *high, float *room,
+	float *reflection, float *reflection_high)
+{
+	/* (the game's -12 dB with the listener under counted in: across from
+	under, 6 more below; from above, all 18) */
+	float game = listener_under ? ACOUSTIC_GAME_UNDERWATER_DIRECT : 0.0f;
+
+	*low = *high = *room = *reflection = *reflection_high = 0.0f;
+	if (listener_under && source_under)
+		*high = ACOUSTIC_UNDERWATER_HIGH;
+	else if (listener_under || source_under)
+	{
+		*low = ACOUSTIC_ACROSS_LOW - game;
+		*high = ACOUSTIC_ACROSS_HIGH - game;
+		*room = *low;
+		*reflection = *low;
+		*reflection_high = *high - *low;
+	}
+	if (listener_under)
+	{
+		*reflection += ACOUSTIC_UNDERWATER_REFLECTION;
+		*reflection_high += ACOUSTIC_UNDERWATER_REFLECTION_HIGH;
+	}
+}
+
+float acoustic_occluded_share(const struct acoustic_occluder *occluders, int count, const float source[3], float radius,
+	const float listener[3])
+{
+	float toward_source[3], length;
+	int ray, n, blocked = 0, used = 0;
+	const struct acoustic_occluder *near[ACOUSTIC_OCCLUDERS];
+
+	subtract(source, listener, toward_source);
+	length = normalize(toward_source);
+	if (length < 1e-3f || count <= 0)
+		return 0.0f;
+	/* (the bodies the line passes near, none holding either end: the
+	listener's own vehicle, or the sound's) */
+	for (n = 0; n < count && used < ACOUSTIC_OCCLUDERS; n++)
+	{
+		const struct acoustic_occluder *o = &occluders[n];
+		float to_centre[3], along, side[3], reach = o->radius + radius;
+		int k;
+
+		if (o->radius <= 0.0f)
+			continue;
+		subtract(o->centre, listener, to_centre);
+		if (dot(to_centre, to_centre) <= o->radius * o->radius)
+			continue;
+		subtract(o->centre, source, side);
+		if (dot(side, side) <= o->radius * o->radius)
+			continue;
+		along = dot(to_centre, toward_source);
+		if (along < -o->radius || along > length + o->radius)
+			continue;
+		for (k = 0; k < 3; k++)
+			side[k] = to_centre[k] - along * toward_source[k];
+		if (dot(side, side) > reach * reach)
+			continue;
+		near[used++] = o;
+	}
+	if (!used)
+		return 0.0f;
+	for (ray = 0; ray < ACOUSTIC_RAYS; ray++)
+	{
+		float point[3], line[3], span;
+
+		source_point(source, radius, toward_source, ray, point);
+		subtract(point, listener, line);
+		span = normalize(line);
+		for (n = 0; n < used; n++)
+		{
+			float to_centre[3], along, closest[3];
+			int k;
+
+			subtract(near[n]->centre, listener, to_centre);
+			along = dot(to_centre, line);
+			along = along < 0.0f ? 0.0f : along > span ? span : along;
+			for (k = 0; k < 3; k++)
+				closest[k] = to_centre[k] - along * line[k];
+			if (dot(closest, closest) < near[n]->radius * near[n]->radius)
+				break;
+		}
+		blocked += n < used;
+	}
+	return (float)blocked / ACOUSTIC_RAYS;
+}
+
+void acoustic_occluder_loss(float share, float *low, float *high)
+{
+	share = share < 0.0f ? 0.0f : share > 1.0f ? 1.0f : share;
+	*low = ACOUSTIC_OCCLUDER_LOW * share;
+	*high = ACOUSTIC_OCCLUDER_HIGH * share;
+}
+
+void acoustic_turbulence(float metres, float wind, double seconds, unsigned seed, float *low, float *high)
+{
+	/* (three slow sines a sound, their rates apart so they never line up,
+	each phase its own from the seed; their sum within -3 to 3) */
+	static const double rates[3] = { 0.23, 0.41, 0.67 };
+	double sum = 0.0;
+	float depth;
+	int k;
+
+	depth = (metres - ACOUSTIC_TURBULENCE_FROM) / (ACOUSTIC_TURBULENCE_FULL - ACOUSTIC_TURBULENCE_FROM);
+	depth = depth < 0.0f ? 0.0f : depth > 1.0f ? 1.0f : depth;
+	wind = wind < 0.0f ? 0.0f : wind > 1.0f ? 1.0f : wind;
+	depth *= 0.5f + 0.5f * wind;
+	for (k = 0; k < 3; k++)
+	{
+		seed = seed * 1664525u + 1013904223u;
+		sum += sin(2.0 * 3.14159265358979 * (rates[k] * seconds + (double)(seed >> 8) / 16777216.0));
+	}
+	/* (fades only, 0 to the depth: the mixer holds a way's gain at 0 dB) */
+	*low = (float)(-ACOUSTIC_TURBULENCE_LOW * depth * (1.0 - sum / 3.0) / 2.0);
+	*high = (float)(-ACOUSTIC_TURBULENCE_HIGH * depth * (1.0 - sum / 3.0) / 2.0);
+}
+
+static int edge_over(const struct acoustic_scene *scene, const float *source, const float *listener, float *point,
+	float *before, float *after)
+{
+	static const float alongs[3] = { 0.5f, 0.25f, 0.75f };
+	float line[3], up[3] = { 0.0f, 0.0f, 0.0f }, side[3], ways[3][3], best = 0.0f, distance;
+	int a, w, k, found = 0, segments = 0;
+
+	subtract(listener, source, line);
+	distance = sqrtf(dot(line, line));
+	if (distance < 1e-3f)
+		return 0;
+	up[acoustic_up_axis == 1 ? 1 : 2] = 1.0f;
+	cross(line, up, side);
+	memcpy(ways[0], up, sizeof(up));
+	if (normalize(side) < 1e-6f)
+		return 0;
+	memcpy(ways[1], side, sizeof(side));
+	for (k = 0; k < 3; k++)
+		ways[2][k] = -side[k];
+	best = ACOUSTIC_EDGE_DETOUR_MOST * distance;
+	for (a = 0; a < 3; a++)
+	{
+		for (w = 0; w < 3; w++)
+		{
+			float base[3], at[3], height, lowest = 0.0f;
+
+			for (k = 0; k < 3; k++)
+				base[k] = source[k] + alongs[a] * line[k];
+			for (height = ACOUSTIC_EDGE_STEP; height <= ACOUSTIC_EDGE_HEIGHT_MOST && segments < ACOUSTIC_EDGE_SEGMENTS_MOST;
+				lowest = height, height *= 2.0f)
+			{
+				float to_source[3], to_listener[3], length;
+				int clear;
+
+				for (k = 0; k < 3; k++)
+					at[k] = base[k] + height * ways[w][k];
+				subtract(at, source, to_source);
+				subtract(listener, at, to_listener);
+				length = sqrtf(dot(to_source, to_source)) + sqrtf(dot(to_listener, to_listener));
+				if (length >= best)
+					break;
+				segments++;
+				clear = !acoustic_segment(scene, source, at, 1, NULL);
+				if (clear)
+				{
+					segments++;
+					clear = !acoustic_segment(scene, at, listener, 1, NULL);
+				}
+				if (!clear)
+					continue;
+				/* (its edge between the last height blocked and this) */
+				for (k = 0; k < 4; k++)
+				{
+					float middle = 0.5f * (lowest + height), there[3];
+					int j;
+
+					for (j = 0; j < 3; j++)
+						there[j] = base[j] + middle * ways[w][j];
+					segments += 2;
+					if (!acoustic_segment(scene, source, there, 1, NULL) && !acoustic_segment(scene, there, listener, 1, NULL))
+						height = middle;
+					else
+						lowest = middle;
+				}
+				for (k = 0; k < 3; k++)
+					at[k] = base[k] + height * ways[w][k];
+				subtract(at, source, to_source);
+				subtract(listener, at, to_listener);
+				*before = sqrtf(dot(to_source, to_source));
+				*after = sqrtf(dot(to_listener, to_listener));
+				best = *before + *after;
+				memcpy(point, at, sizeof(at));
+				found = 1;
+				break;
+			}
+		}
+	}
+	return found;
 }
 
 void acoustic_propagate(const struct acoustic_scene *scene, const float source[3], float radius,
@@ -2200,7 +3103,7 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 	int same = source_cluster >= 0 && source_cluster == listener_cluster;
 	float straight[3], distance, energy_direct = 0.0f, energy_around = 0.0f;
 	float via[3];
-	int ray, band, open = 0;
+	int ray, band, open = 0, edged = 0;
 
 	memset(path, 0, sizeof(*path));
 	path->first_portal = -1;
@@ -2350,14 +3253,51 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 			}
 			path->portals_crossed = count;
 			path->first_portal = route[0];
-			for (band = 0; band < ACOUSTIC_BANDS; band++)
+			/* (survey #7: through a doorway a moving door covers part of, as
+			much as its opening's area passes) */
 			{
-				float farther = path->path_length > distance && path->path_length > 0.0f ? distance / path->path_length : 1.0f;
+				float gap = 1.0f;
 
-				path->around[band] = (1.0f - path->open) * powf(10.0f, -loss[band] / 20.0f) * farther;
+				for (n = 0; acoustic_inhouse && n < count; n++)
+					gap *= sqrtf(1.0f - portal_covered(scene, route[n]));
+				for (band = 0; band < ACOUSTIC_BANDS; band++)
+				{
+					float farther = path->path_length > distance && path->path_length > 0.0f ? distance / path->path_length : 1.0f;
+
+					path->around[band] = (1.0f - path->open) * powf(10.0f, -loss[band] / 20.0f) * farther * gap;
+				}
 			}
 			/* (heard from the doorway nearest the listener) */
 			subtract(points[count - 1], listener, via);
+			normalize(via);
+		}
+	}
+	/* ("inhouse", survey #5) no doorway leading round: over the hill or the
+	rock between, by its edge's diffraction (as at a doorway's), as much as
+	the longer way is quieter */
+	if (acoustic_inhouse && acoustic_edges_on && path->portals_crossed == 0 && path->open < 1.0f && scene->triangle_count > 0)
+	{
+		float point[3], before, after, in[3], out[3], cosine, edge[ACOUSTIC_BANDS], length;
+		int route[ACOUSTIC_ROUTE_MAXIMUM];
+
+		/* (none where a doorway leads, open or shut: a room's walls are
+		heard through, its door round) */
+		if ((same || source_cluster < 0 || listener_cluster < 0 ||
+			portal_route(scene, source, source_cluster, listener, listener_cluster, 0, route, &length) == 0) &&
+			edge_over(scene, source, listener, point, &before, &after) && before > 1e-4f && after > 1e-4f)
+		{
+			subtract(point, source, in);
+			subtract(listener, point, out);
+			normalize(in);
+			normalize(out);
+			cosine = dot(in, out);
+			cosine = cosine > 1.0f ? 1.0f : cosine < -1.0f ? -1.0f : cosine;
+			edge_gain(acosf(cosine), before, after, edge);
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+				path->around[band] = (1.0f - path->open) * edge[band] * distance / (before + after);
+			path->path_length = before + after;
+			edged = 1;
+			subtract(point, listener, via);
 			normalize(via);
 		}
 	}
@@ -2367,7 +3307,7 @@ void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float
 		float air_straight[ACOUSTIC_BANDS], air_around[ACOUSTIC_BANDS];
 
 		acoustic_air(distance, air_straight);
-		acoustic_air(path->portals_crossed > 0 ? path->path_length : distance, air_around);
+		acoustic_air(path->portals_crossed > 0 || edged ? path->path_length : distance, air_around);
 		for (band = 0; band < ACOUSTIC_BANDS; band++)
 		{
 			path->direct[band] *= air_straight[band];

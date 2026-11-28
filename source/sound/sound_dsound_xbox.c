@@ -2111,6 +2111,9 @@ void dsound_port_set_channel_acoustic(
 			acoustic.width= coupled[7]>0.f ? coupled[7] : 0.f;
 			/* inhouse: the latest its echoes come (distant walls) */
 			acoustic.echo_longest= coupled[8]>0.f ? coupled[8] : 0.f;
+			/* inhouse (survey #12): soft ground's dip (Hz, dB) */
+			acoustic.ground_frequency= coupled[13]>0.f ? coupled[13] : 0.f;
+			acoustic.ground_depth= coupled[14]>0.f ? coupled[14] : 0.f;
 			/* inhouse: the listener's room's own tail, for a sound the
 			class sends to the room at all */
 			if (room_gain>0.f)

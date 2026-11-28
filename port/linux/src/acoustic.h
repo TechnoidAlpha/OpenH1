@@ -106,7 +106,178 @@ struct acoustic_scene
 	float *thickness;
 	/* (each material's median of them: its typical wall here, 0 none) */
 	float thickness_median[ACOUSTIC_MATERIALS];
+	/* inhouse (survey #6): every portal's fewest length to every other
+	through the portals' centres (acoustic_scene_build, 1 to
+	ACOUSTIC_ROUTES_MOST portals): route_distance[open][q * route_portals
+	+ p] (open 1: open portals only; 1e30 none), and route_next[open][q *
+	route_portals + p] the portal after p on that way to q (q itself at
+	the end) */
+	float *route_distance[2];
+	unsigned short *route_next[2];
+	int route_portals;
+	/* inhouse (survey #7): each open portal's share a door moving across it
+	covers, 0 to 1 (acoustic_scene_build: all 0; the game sets them as its
+	doors move; a door at rest across one shuts it, open 0, instead) */
+	float *portal_covered;
+	/* inhouse (survey #12): each triangle's ground (ACOUSTIC_GROUND_*), the
+	scene's ground when it was added (acoustic_scene_set_ground); apart
+	from the triangles, so that the bake key is as it was */
+	unsigned char *ground;
+	int current_ground;
 };
+
+/* inhouse (survey #12): the ground's kinds, told apart by how hard air
+goes through them (Delany and Bazley's flow resistivity, kPa s / m^2):
+hard (stone, metal, wood, ice, water: sent back whole), snow (25), a
+forest's floor of leaves (50), dirt and grass (250) and sand (300) */
+enum
+{
+	ACOUSTIC_GROUND_HARD,
+	ACOUSTIC_GROUND_SNOW,
+	ACOUSTIC_GROUND_LEAVES,
+	ACOUSTIC_GROUND_DIRT,
+	ACOUSTIC_GROUND_SAND,
+	ACOUSTIC_GROUNDS
+};
+/* the ground the triangles added after this are (hard at first) */
+void acoustic_scene_set_ground(struct acoustic_scene *scene, int ground);
+/* inhouse (survey #12): a far sound over open ground, as its reflection
+off the ground meets it at the ear: the ground under each found straight
+down (within ACOUSTIC_GROUND_PROBE metres), the reflection's own ground
+under where it bounces. Soft ground's lows meet out of step and dip
+(at 1.7 m over grass, about 500 Hz, 8 dB at 40 m); its highs add up at
+random. Its effect, decibels, over the level the two would add up to at
+random: the low band (125 Hz; at most 0), the high (4 to 8 kHz; at most
+0), and the dip's middle (Hz, 100 to 2500) and depth below the low band
+(0 to ACOUSTIC_GROUND_DEEPEST), and where it bounces (on the ground). 0:
+none (no ground under either, or under the bounce; hard ground's bounce
+is S4's own floor reflection, left to it) */
+#define ACOUSTIC_GROUND_PROBE 8.0f
+#define ACOUSTIC_GROUND_DEEPEST 12.0f
+struct acoustic_ground_effect
+{
+	float low, high, dip_frequency, dip_depth;
+	float point[3];
+	int ground;
+};
+int acoustic_ground(const struct acoustic_scene *scene, const float source[3], const float listener[3],
+	struct acoustic_ground_effect *effect);
+struct acoustic_reflection;
+/* (S4's floor reflection off it taken out of reflections, the one
+arriving from its bounce: their count) */
+int acoustic_ground_floor(const struct acoustic_ground_effect *effect, const float listener[3],
+	struct acoustic_reflection *reflections, int count);
+/* (its level, dB as above, at frequency over ground at heights hs and hr
+(metres), distance apart along it (metres)) */
+float acoustic_ground_level(int ground, float source_height, float listener_height, float distance, float frequency);
+
+/* (survey #7: whether portal_covered is heard: the game's leave-out h
+clears it, a moving door then open, as before) */
+extern int acoustic_doors_on;
+
+/* inhouse (survey #6; the game's leave-out letter q): the portals' ways
+worked out once at the level's load, each sound's then the best of its
+cluster's portals to the listener's (the same way a search finds, without
+it); past this many portals, searched each time */
+#define ACOUSTIC_ROUTES_MOST 1024
+extern int acoustic_routes_on;
+/* inhouse (survey #4; the game's leave-out letter j): a sound in another
+room rings the listener's too, through the open doorways between them
+(at most ACOUSTIC_CHAIN_MOST of them): each room's reverberant power let
+into the next through a doorway of area S out of the room's absorption
+area A, S / A (Kuttruff's coupled rooms, the steady state, what comes back
+left out). The product along the way round from the source's cluster to
+the listener's (a moving door's covered share taken off its doorway), or 0
+(none, too many, or a room's area not known: area_of 0); the listener's
+room's absorption area over it is the sound's late_area */
+#define ACOUSTIC_CHAIN_MOST 3
+
+/* ("inhouse", survey #5) over or round a hill or rock where no doorway
+leads: the search's first step and highest point (units), its most
+segments traced, and the longest way taken (times the straight way's);
+acoustic_edges_on 0 leaves it out */
+#define ACOUSTIC_EDGE_STEP 0.25f
+#define ACOUSTIC_EDGE_HEIGHT_MOST 16.0f
+#define ACOUSTIC_EDGE_SEGMENTS_MOST 64
+#define ACOUSTIC_EDGE_DETOUR_MOST 2.0f
+extern int acoustic_edges_on;
+float acoustic_room_chain_transfer(const struct acoustic_scene *scene, const float source[3], int source_cluster,
+	const float listener[3], int listener_cluster, float (*area_of)(int cluster, void *context), void *context);
+
+/* ("inhouse", survey #16) a talker's or a gun's sound duller and quieter
+away from where it faces (speech: Chu and Warnock 2002, Monson et al.
+2012; a muzzle's blast); kind ACOUSTIC_DIRECTIVITY_*, forward its facing,
+toward the unit direction its sound leaves by, metres its distance (none
+within ACOUSTIC_DIRECTIVITY_NEAR, the player's own gun among them; all
+from twice that): dB to the direct sound's low and high bands */
+#define ACOUSTIC_DIRECTIVITY_NONE 0
+#define ACOUSTIC_DIRECTIVITY_SPEECH 1
+#define ACOUSTIC_DIRECTIVITY_WEAPON 2
+#define ACOUSTIC_DIRECTIVITY_NEAR 2.0f
+void acoustic_directivity(int kind, const float forward[3], const float toward[3], float metres, float *low,
+	float *high);
+
+/* ("inhouse", survey #17) water between: listener_under and source_under
+whether each is below a water fog plane (scenario_location_underwater).
+On top of the game's own -12 dB with the listener under (every mode,
+sound_dsound_xbox.c's direct_path_gain): both under, the highs dulled;
+across the surface (either way) muffled through it, 18 dB in all below,
+30 above. dB to the direct sound's low and high bands (the room's send
+by low across the surface); reflection, each reflection's gain (dB) and
+reflection_high its high share's (dB): with the listener under, the air's
+walls hardly heard, and across, through the surface as the direct sound */
+#define ACOUSTIC_UNDERWATER_HIGH -15.0f
+#define ACOUSTIC_ACROSS_LOW -18.0f
+#define ACOUSTIC_ACROSS_HIGH -30.0f
+#define ACOUSTIC_GAME_UNDERWATER_DIRECT -12.0f
+#define ACOUSTIC_UNDERWATER_REFLECTION -12.0f
+#define ACOUSTIC_UNDERWATER_REFLECTION_HIGH -14.0f
+void acoustic_underwater(int listener_under, int source_under, float *low, float *high, float *room,
+	float *reflection, float *reflection_high);
+
+/* ("inhouse", survey #18) bodies the BSP does not hold in the way (the
+game's vehicles: spheres, its leave-out letter B): the share of the
+source's face (its ACOUSTIC_RAYS points over the disc it shows the
+listener) whose rays to the listener pass through one, at most
+ACOUSTIC_OCCLUDERS looked at; one holding the source or the listener (its
+own vehicle, or the one ridden) in nothing's way. acoustic_occluder_loss:
+dB to the direct sound's low and high bands for that share (a car's body
+between, as a small barrier: a few dB below, about ten above) */
+#define ACOUSTIC_OCCLUDERS 32
+#define ACOUSTIC_OCCLUDER_LOW -3.0f
+#define ACOUSTIC_OCCLUDER_HIGH -10.0f
+struct acoustic_occluder
+{
+	float centre[3];
+	float radius;
+};
+float acoustic_occluded_share(const struct acoustic_occluder *occluders, int count, const float source[3], float radius,
+	const float listener[3]);
+void acoustic_occluder_loss(float share, float *low, float *high);
+/* inhouse (survey #21; the game's leave-out letter D): the air's turbulence
+on a far sound's way: slow fades (a few seconds each, never above its
+level: the mixer holds a way's gain at 0 dB), none to
+ACOUSTIC_TURBULENCE_FROM metres, their full depth from
+ACOUSTIC_TURBULENCE_FULL, half that in still air and all of it in a strong
+wind (wind 0 to 1), the LOW / HIGH dB the deepest. The highs more than the
+lows. dB to add to the direct
+path, at seconds (the game's paced clock), for the sound seed. The rain's
+own noise and its masking are left to the game's weather sounds; upwind
+shadows are not modelled */
+#define ACOUSTIC_TURBULENCE_FROM 30.0f
+#define ACOUSTIC_TURBULENCE_FULL 200.0f
+#define ACOUSTIC_TURBULENCE_LOW 1.0f
+#define ACOUSTIC_TURBULENCE_HIGH 3.0f
+void acoustic_turbulence(float metres, float wind, double seconds, unsigned seed, float *low, float *high);
+/* the way a reflection leaves the source (towards its wall's point): its
+image along arrival (from the listener) at the direct way plus delay's,
+the wall the plane halfway between source and image */
+void acoustic_reflection_departure(const float source[3], const float listener[3], const float arrival[3],
+	float delay, float toward[3]);
+
+/* the open portals' table worked out again (a door opened or shut: on the
+thread that finds the ways) */
+void acoustic_scene_routes_open(struct acoustic_scene *scene);
 
 /* inhouse (survey #13; the game's leave-out letter k): a wall's
 transmission by its thickness. The materials' table is the level's
@@ -229,6 +400,15 @@ extern float acoustic_reflection_range;
 /* inhouse: how far distant walls (cliffs) are looked for, their echoes
 heard (0: none; at most the mixer's longest echo, ACOUSTIC_ECHO_SECONDS) */
 extern float acoustic_echo_range;
+/* inhouse (survey #19; the game's leave-out letter C): reflections off two
+of the listener's walls in turn (the image method's second order), the
+ACOUSTIC_SECOND_TRIED likeliest traced, each kept in a weaker one's place;
+between parallel walls facing closer than ACOUSTIC_FLUTTER_SPACING (6 m, in
+the scene's units) the third too, a,b,a: the flutter's first repeat */
+#define ACOUSTIC_IMAGE_ORDER 3
+#define ACOUSTIC_SECOND_TRIED 4
+#define ACOUSTIC_FLUTTER_SPACING (6.0f * acoustic_speed_of_sound / 343.0f)
+extern int acoustic_second_order_on;
 /* the scene's up axis (the far probes' horizon): 2, z (the game's), or 1 */
 extern int acoustic_up_axis;
 #define ACOUSTIC_ECHO_SECONDS 0.58f
