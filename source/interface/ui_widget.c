@@ -10677,6 +10677,23 @@ static boolean widget_takes_events_of_controller(
 	return FALSE;
 }
 
+/* port: a held D-pad direction's repeats so far, each player's, each way's;
+and how long the next waits: with GOAT H1's menus, the first
+input.menu_repeat_delay, the rest input.menu_repeat_speed's step
+(menu_repeat_milliseconds), as a held stick's; without them, as stock,
+DPAD_EVENT_REPEAT_MILLISECONDS each */
+static long ui_widget_port_dpad_repeats[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS][NUMBER_OF_DPAD_DIRECTIONS];
+
+static unsigned long ui_widget_port_dpad_wait(
+	long repeats)
+{
+	unsigned long first, every;
+
+	if (menu_repeat_milliseconds(&first, &every))
+		return repeats ? every : first;
+	return DPAD_EVENT_REPEAT_MILLISECONDS;
+}
+
 static void widget_instance_process_one_event_recursive(
 	struct widget_instance *widget,
 	struct ui_widget_definition *definition,
@@ -10703,6 +10720,17 @@ static void widget_instance_process_one_event_recursive(
 		/* port: (ui_mouse_hovered_last) */
 		ui_mouse_hovered_last = FALSE;
 	}
+	/* port: (a fresh press: its held repeats counted again; ui_widget_port_dpad_wait) */
+	if (event->type == _event_type_button &&
+		event->data.button.value == 1 &&
+		event->controller_index >= 0 &&
+		event->controller_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+		event->data.button.index >= _widget_event_dpad_up &&
+		event->data.button.index <= _widget_event_dpad_right)
+	{
+		ui_widget_port_dpad_repeats[event->controller_index]
+			[event->data.button.index - _widget_event_dpad_up] = 0;
+	}
 	if (event->type == _event_type_button &&
 		event->data.button.value > 1 &&
 		event->controller_index >= 0 &&
@@ -10712,9 +10740,13 @@ static void widget_instance_process_one_event_recursive(
 		widget_globals.current_system_milliseconds -
 			dpad_event_times[event->controller_index]
 				[event->data.button.index - _widget_event_dpad_up] >=
-			DPAD_EVENT_REPEAT_MILLISECONDS)
+			/* port: (was DPAD_EVENT_REPEAT_MILLISECONDS; the same without GOAT H1's menus) */
+			ui_widget_port_dpad_wait(ui_widget_port_dpad_repeats[event->controller_index]
+				[event->data.button.index - _widget_event_dpad_up]))
 	{
 		event->data.button.value = 1;
+		ui_widget_port_dpad_repeats[event->controller_index]
+			[event->data.button.index - _widget_event_dpad_up]++;
 	}
 	if (widget->close_if_local_player_controller_present == TRUE)
 	{
