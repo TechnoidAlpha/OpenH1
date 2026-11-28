@@ -614,7 +614,9 @@ def needs_for(args):
         elif args.name is None:
             needs.append(("shared", "?"))  # (not built there: its key unknown until it is)
         # (run from a checkpoint: a replay kept there for this build and the recording it would use)
-        if args.what == "run" and not getattr(args, "exact", False) and getattr(args, "warm", None) is None:
+        # (only where a replay is kept: rt2_scorecard's import may re-run python under its numpy venv)
+        if args.what == "run" and not getattr(args, "exact", False) and getattr(args, "warm", None) is None \
+                and state.get("kept"):
             from rt2_scorecard import replay_path
             recordings = {f"goat-rig/rt2-bench/{n}/moment.hrpl" for n in names}
             if args.name is None and key:

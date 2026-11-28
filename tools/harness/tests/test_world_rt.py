@@ -85,6 +85,7 @@ def generated(fault=None):
         game = mutated(game, *fault)
     headers = [(name, read(f"port/linux/include/{name}"))
                for name in ("world_ao.h", "world_proxies_source.h", "world_rt.h")]
+    headers.append(("lt_light_colour.h", read("port/linux/game/lt_light_colour.h")))
     return tuple(headers) + (("under_test.inc", game),)
 
 
