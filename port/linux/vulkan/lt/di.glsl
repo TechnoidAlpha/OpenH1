@@ -51,9 +51,12 @@
 // surface. Unbiased but for visibility reuse (a pick unseen where it was drawn weighs 0 where it is merged: the
 // light it would bring through a gap there is left out until the pixel's own RIS finds it).
 //
-// The denoiser's gradient pixels (lt_gradient_pixel) and its re-shade (GRADIENT; xgpu_vulkan_lt.c's lt_di_reshade
-// gives it the frame before's list parity and grid) use RIS alone, from the seed of the pixel and frame: the same
-// estimator, the same candidates, on both sides of the gradient; only what the scene hides changes it.
+// The denoiser's gradient pixels (lt_gradient_pixel) show their own reservoir's sample (no spatial reuse), and its
+// re-shade (GRADIENT; xgpu_vulkan_lt.c's lt_di_reshade gives it the frame before's list parity and grid, and DI_KEPT
+// the frame before's reservoirs) shades that very sample again, its visibility traced now: the same sample on both
+// sides of the gradient; only what the scene hides changes it. (RIS alone there, as before, showed one pixel in 9 a
+// fresh 8-candidate sample each frame, far noisier than the reused ones about it: on a held frame the denoiser's
+// mean kept moving by it, the light never still.)
 
 #define DI_COLUMN 8
 #define GRID_COLUMN 16
@@ -74,6 +77,8 @@
 #define DI_REUSE 4
 // (the grid begun again: a new level set, new bounds, no frame before)
 #define DI_GRID_FRESH 16
+// (the re-shade: the frame before's reservoirs bound, its gradient pixels' samples shaded again)
+#define DI_KEPT 32
 // control.w's: the grid drawn
 #define DI_GRID 8192
 
@@ -757,18 +762,30 @@ void main()
         return;
     vec3 lit = vec3(0.0);
     // (each kind's reservoir drawn this frame, its sample's visibility found there (traced for a fresh pick,
-    // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface; else
-    // (the re-shade, the denoiser's gradient pixels, without reuse) RIS alone drawn here, the same on both sides of
-    // the gradient, while the gradient pixel's reservoir keeps its history. One sample a kind: a pick of a lamp's colour is never a pick taken from the level's light, kept for
-    // frames by the reuse (one sample for both swapped a pixel's colour between them for as long as its history
-    // kept it))
-    bool spatial = (pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 &&
-        !lt_gradient_pixel(pixel, pass.history.y);
+    // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface. At
+    // the denoiser's gradient pixels the reservoir's own sample alone, which the re-shade (DI_KEPT) shades again
+    // from the frame before's reservoirs with this frame's visibility: the same sample on both sides of the gradient.
+    // Without reservoirs (reuse off), RIS alone, the same on both sides too. One sample a kind: a pick of a lamp's
+    // colour is never a pick taken from the level's light, kept for frames by the reuse (one sample for both
+    // swapped a pixel's colour between them for as long as its history kept it))
+    bool reshade = (pass.control.w & GRADIENT) != 0;
+    bool reused = (pass.di.x & DI_REUSE) != 0 && !reshade, kept = reshade && (pass.di.x & DI_KEPT) != 0;
+    bool spatial = reused && !lt_gradient_pixel(pixel, pass.history.y);
     for (int k = 0; k < 2; k++)
     {
         if (spatial)
         {
             lit += di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
+            continue;
+        }
+        if (reused || kept)
+        {
+            DiReservoir own = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+            if (own.row >= 0 && own.w > 0.0)
+            {
+                vec3 f = di_light(own.row, p, n, shaded, own.xi, receiver);
+                lit += f * (own.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0));
+            }
             continue;
         }
         DiReservoir r = di_sample(pixel, p, n, shaded, receiver, words.w, false, k);

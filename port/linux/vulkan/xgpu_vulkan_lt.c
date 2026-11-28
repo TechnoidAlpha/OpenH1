@@ -198,6 +198,9 @@ enum
 	LT_DI_EMITTERS = 2,
 	LT_DI_REUSE = 4,
 	LT_DI_GRID_FRESH = 16,
+	/* (the re-shade: the frame before's reservoirs bound, their samples
+	shaded at its gradient pixels) */
+	LT_DI_KEPT = 32,
 };
 /* the objects' own lamps this frame (xgpu_vulkan_lt_object_lamps) in the
 table's last rows, from LT_OBJECT_LAMP_ROW (lt/e1.frag's OBJECT_LAMP_ROW),
@@ -353,8 +356,9 @@ static struct
 	int emitter_solved;
 	/* the unified direct light (the default; HALO_LT_DI=old off, lt_di_*): on, its
 	kernel and pipeline, the grid's image (drawn, then copied into the
-	table), whether its reservoirs are this one's */
-	int di_on, di_prepared, di_reservoirs_valid;
+	table), whether its reservoirs are this one's; the reservoirs the frame
+	before drew (lt.reservoirs' index, -1 none), which the re-shade shades */
+	int di_on, di_prepared, di_reservoirs_valid, di_reshade_reservoir;
 	VkShaderModule di_fragment;
 	struct xgpu_vulkan_pipeline_description di_pass;
 	struct xgpu_vulkan_image *di_grid_image;
@@ -2258,7 +2262,8 @@ void xgpu_vulkan_lt_reshade(struct xgpu_vulkan_image *into, const struct xgpu_wo
 	if ((lt.reshade_params.di[0] & LT_DI_ON) && !xgpu_vulkan_pipeline_ready(&lt.di_pass))
 		return;
 	lt_pass_draw(into, rectangle, previous_pass, &lt.reshade_params, (lt.reshade_params.di[0] & LT_DI_ON) ? &lt.di_pass :
-		&lt.pass, previous_inputs, lt.means[lt.current], previous_inputs, previous_guides, NULL);
+		&lt.pass, previous_inputs, lt.means[lt.current], previous_inputs, previous_guides,
+		(lt.reshade_params.di[0] & LT_DI_KEPT) ? lt.reservoirs[lt.di_reshade_reservoir] : NULL);
 }
 
 /* ---------- the unified direct light (the default; HALO_LT_DI=old off; lt/di.glsl, its
@@ -2385,6 +2390,7 @@ static void lt_di_reset(void)
 	lt_di.grid_size = 0.0f;
 	lt_di_before_valid = 0;
 	lt.di_reservoirs_valid = 0;
+	lt.di_reshade_reservoir = -1;
 }
 
 static float lt_di_luminance(const float *c)
@@ -2929,6 +2935,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		int emitters = !di && params.emitter_counts[3] > 0 && lt.reuse_on;
 		int unified = di && lt.reuse_on;
 
+		/* (the frame before's unified reservoirs, before this frame's are
+		drawn into the other image: what the re-shade shades again) */
+		lt.di_reshade_reservoir = lt.di_reservoirs_valid && lt.previous_valid ? lt.reservoir_current : -1;
+
 		if (dynamic || emitters || unified)
 		{
 			struct lt_params reservoir_params = params;
@@ -3047,7 +3057,12 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		/* (no spatial reuse in the re-shade: the last frame's reservoirs
 		are not kept; RIS alone, its seed the last frame's) */
 		lt.reshade_params.lights[2] &= ~(LT_LIGHTS_REUSE | LT_LIGHTS_EMITTER_REUSE);
-		lt.reshade_params.di[0] &= ~LT_DI_REUSE;
+		lt.reshade_params.di[0] &= ~(LT_DI_REUSE | LT_DI_KEPT);
+		/* (the unified light's gradient pixels show their own reservoir's
+		sample, so the re-shade shades that same sample again from the
+		frame before's reservoirs: lt/di.glsl's main) */
+		if (lt.di_reshade_reservoir >= 0 && (lt.reshade_params.di[0] & LT_DI_ON))
+			lt.reshade_params.di[0] |= LT_DI_KEPT;
 		/* (HALO_LT_DENOISER=rr on RTX: DLSS Ray Reconstruction instead,
 		xgpu_vulkan_dlss.c; ours then not run at all) */
 		if (xgpu_vulkan_dlss_lt_selected())
@@ -3364,7 +3379,8 @@ struct lt_history
 	float previous_texels[LT_TABLE_ROWS][LT_TABLE_TEXELS][4];
 	int previous_rows;
 	uint32_t ids[2][LT_TABLE_ROWS][2];
-	int rows[2], ids_current, reservoir_current, reservoirs_valid, emitter_reservoirs_valid;
+	int rows[2], ids_current, reservoir_current, reservoirs_valid, emitter_reservoirs_valid, di_reservoirs_valid;
+	int di_reshade_reservoir;
 	unsigned long ids_frame;
 	int live, emitter_version, emitter_uploaded, emitter_seen, emitter_solved;
 	float emitter_grid[4];
@@ -3373,8 +3389,24 @@ struct lt_history
 
 #define LT_HISTORY_FIELDS(X) X(previous_valid) X(current) X(had_light) X(last_lamp) X(since_start) X(reshade_params) \
 	X(first_person) X(handled) X(texels) X(previous_texels) X(previous_rows) X(ids) X(rows) X(ids_current) \
-	X(reservoir_current) X(reservoirs_valid) X(emitter_reservoirs_valid) X(ids_frame) X(live) X(emitter_version) \
+	X(reservoir_current) X(reservoirs_valid) X(emitter_reservoirs_valid) X(di_reservoirs_valid) X(di_reshade_reservoir) X(ids_frame) X(live) X(emitter_version) \
 	X(emitter_uploaded) X(emitter_seen) X(emitter_solved) X(emitter_grid) X(emitter_counts) X(emitter_bases)
+
+/* the pass's file-scope histories kept as they are: the unified light's
+(its list's rows, ids, parity and grid, the re-shade's frame before), the
+lamps' stable keys and the frame before's lamps. Begun again on a restore,
+the unified light's reservoirs and grid restarted cold beside the
+denoiser's warm history, which a held frame then took 30 plays to settle */
+#define LT_STATIC_FIELDS(X) X(lt_di) X(lt_di_hash_rows) X(lt_di_hash_keys) X(lt_di_before) X(lt_di_before_valid) \
+	X(lt_lamp_keys) X(lt_lamp_key_count) X(lt_lamp_was) X(lt_lamp_was_count) X(lt_lamp_next_key) \
+	X(lt_object_lamp_was) X(lt_object_lamp_was_keys) X(lt_object_lamp_was_count)
+
+struct lt_statics
+{
+#define X(name) unsigned char name[sizeof(name)];
+	LT_STATIC_FIELDS(X)
+#undef X
+};
 
 static struct
 {
@@ -3383,6 +3415,7 @@ static struct
 	int count;
 	struct xgpu_vulkan_image *images[XGPU_VULKAN_LT_IMAGES_MOST];
 	struct lt_history history;
+	struct lt_statics *statics;
 	/* the light sources' tables (their visibility's weights in them) */
 	float emitter_texels[LT_EMITTER_TEXELS][4];
 	float emitter_cell_final[LT_EMITTER_CELLS_MAXIMUM][LT_EMITTER_CELL_GROUPS];
@@ -3468,11 +3501,19 @@ static void lt_checkpoint_save(void)
 	memcpy(lt_checkpoint.object_lamp_rows, lt_object_lamp_kept, sizeof(lt_object_lamp_kept));
 	memcpy(lt_checkpoint.object_lamp_texels, lt_object_lamp_texels, sizeof(lt_object_lamp_texels));
 	lt_checkpoint.object_lamps_before = lt_object_lamps_before;
+	if (!lt_checkpoint.statics)
+		lt_checkpoint.statics = malloc(sizeof(*lt_checkpoint.statics));
+	if (lt_checkpoint.statics)
+	{
+#define X(name) memcpy(lt_checkpoint.statics->name, &name, sizeof(name));
+		LT_STATIC_FIELDS(X)
+#undef X
+	}
 	free(lt_checkpoint.indirect);
 	free(lt_checkpoint.denoise);
 	lt_checkpoint.indirect = malloc(xgpu_vulkan_lt_indirect_history(NULL, 0));
 	lt_checkpoint.denoise = malloc(xgpu_vulkan_denoise_history(NULL, 0));
-	lt_checkpoint.valid = lt_checkpoint.indirect && lt_checkpoint.denoise;
+	lt_checkpoint.valid = lt_checkpoint.indirect && lt_checkpoint.denoise && lt_checkpoint.statics;
 	if (lt_checkpoint.valid)
 	{
 		xgpu_vulkan_lt_indirect_history(lt_checkpoint.indirect, 0);
@@ -3505,9 +3546,9 @@ static void lt_checkpoint_restore(void)
 	memcpy(lt_object_lamp_kept, lt_checkpoint.object_lamp_rows, sizeof(lt_object_lamp_kept));
 	memcpy(lt_object_lamp_texels, lt_checkpoint.object_lamp_texels, sizeof(lt_object_lamp_texels));
 	lt_object_lamps_before = lt_checkpoint.object_lamps_before;
-	/* (the unified light begun again: its level's rows uploaded again into
-	the table put back, its reservoirs started over) */
-	lt_di_reset();
+#define X(name) memcpy(&name, lt_checkpoint.statics->name, sizeof(name));
+	LT_STATIC_FIELDS(X)
+#undef X
 	xgpu_vulkan_lt_indirect_history(lt_checkpoint.indirect, 1);
 	xgpu_vulkan_denoise_history(lt_checkpoint.denoise, 1);
 	/* (each image's contents put back where the pass has it; made where it
