@@ -1140,6 +1140,33 @@ int halo_keyboard_settings_keys_active(void)
 	return settings_keys_time && SDL_GetTicks() + 1 - settings_keys_time < BROWSER_KEYS_MILLISECONDS;
 }
 
+/* when a screen of the keyboard's own keys was shown last
+(halo_keyboard_menu_keys), within a quarter of a second */
+static Uint64 menu_keys_time;
+
+void halo_keyboard_menu_keys(void)
+{
+	menu_keys_time = SDL_GetTicks() + 1;
+}
+
+int halo_keyboard_menu_keys_active(void)
+{
+	return menu_keys_time && SDL_GetTicks() + 1 - menu_keys_time < BROWSER_KEYS_MILLISECONDS;
+}
+
+/* (a keystroke of those keys: Tab, Page Up, Page Down, End and Home, and a
+digit with Ctrl; none with Alt, whose Tab is the system's) */
+static BOOL menu_keys_keystroke(const struct platform_keystroke *keystroke)
+{
+	BYTE key = keystroke->virtual_key;
+
+	if (keystroke->flags & XINPUT_DEBUG_KEYSTROKE_FLAG_ALT)
+		return FALSE;
+	if (key == 0x09 /* tab */ || (key >= 0x21 /* page up */ && key <= 0x24 /* home */))
+		return TRUE;
+	return key >= '1' && key <= '9' && (keystroke->flags & XINPUT_DEBUG_KEYSTROKE_FLAG_CTRL) != 0;
+}
+
 static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GAMEPAD *pad)
 {
 	const unsigned char *k = input->keys;
@@ -1147,6 +1174,9 @@ static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GA
 	/* (on Settings, the menu engine's, W, A, S, D, F, R and L are letters that
 	start its search, not the stick and buttons: the arrows move the focus) */
 	BOOL settings = halo_keyboard_settings_keys_active();
+	/* (on a screen of the keyboard's own keys, Tab is its rows', neither X
+	nor Y: halo_keyboard_menu_keys) */
+	BOOL menu_keys = halo_keyboard_menu_keys_active();
 	BOOL mouse = !input->mouse_released;
 	const unsigned char *m = input->mouse_buttons;
 	int x = 0, y = 0;
@@ -1195,17 +1225,20 @@ static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GA
 #endif
 	/* (Delete and E as X: Load Game's, Profiles' and the gametypes' delete;
 	in a server browser Tab instead, its sort, drawn as Tab in the menus'
-	prompts while the keyboard and mouse play: ui_widget.c) */
+	prompts while the keyboard and mouse play: ui_widget.c; but on a screen
+	of the keyboard's own keys, whose Tab moves through its rows) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_X] |= analog(k[SDL_SCANCODE_DELETE] ||
-		(browser ? k[SDL_SCANCODE_TAB] : k[SDL_SCANCODE_E]));
+		(browser ? !menu_keys && k[SDL_SCANCODE_TAB] : k[SDL_SCANCODE_E]));
 	/* (Q and E as LB and RB, the white and black buttons: Settings' and the
 	server browsers' tabs) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] |= analog(k[SDL_SCANCODE_Q]);
 	pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] |= analog(k[SDL_SCANCODE_E]);
 	/* (F as Y: the server browsers' favorite, drawn as F; Tab too but in a
-	server browser: the Profiles screen's new profile) */
+	server browser: the Profiles screen's new profile; and but on a screen
+	of the keyboard's own keys, whose Tab moves through its rows:
+	halo_keyboard_menu_keys) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_Y] |= analog((!settings && k[SDL_SCANCODE_F]) ||
-		(!browser && k[SDL_SCANCODE_TAB]));
+		(!browser && !menu_keys && k[SDL_SCANCODE_TAB]));
 	/* (R as the right trigger: Multiplayer's and the server browser's
 	refresh, drawn as R) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] |= analog(!settings && k[SDL_SCANCODE_R]);
@@ -4575,9 +4608,11 @@ DWORD WINAPI XInputDebugGetKeystroke(PXINPUT_DEBUG_KEYSTROKE keystroke)
 			continue;
 		}
 		/* (and on a Settings screen of the menu engine's, whose letters start
-		its search: halo_keyboard_settings_keys) */
+		its search: halo_keyboard_settings_keys; and on a screen of the
+		keyboard's own keys, its tabs' and rows': halo_keyboard_menu_keys) */
 		if (key_up || next.virtual_key == VK_OEM_3_BACKQUOTE || console_is_active() || network_chat_typing() ||
-			((text_typing || halo_keyboard_settings_keys_active()) && next.virtual_key != 0x1B /* escape */))
+			((text_typing || halo_keyboard_settings_keys_active()) && next.virtual_key != 0x1B /* escape */) ||
+			(halo_keyboard_menu_keys_active() && menu_keys_keystroke(&next)))
 		{
 			keystroke->VirtualKey = next.virtual_key;
 			keystroke->Ascii = next.ascii;

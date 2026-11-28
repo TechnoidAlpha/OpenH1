@@ -54,6 +54,11 @@ struct menu_table_view
 	float shift;
 	float offset;
 	float content;
+	/* (in) a row (of all, 0 up) a key of the keyboard's asked the focus onto
+	(a screen's keys="extended"), past the rows on the table: a source that
+	scrolls to it gives it the focus (focus); NONE for none. One on the table
+	the table focuses itself, as focused says */
+	short want;
 	/* (out) the rows in all; the first on the table; the row chosen (its
 	details the panel's: NONE, none); the row of the table to give the focus
 	(NONE: as it is), or the titles */

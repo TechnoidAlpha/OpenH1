@@ -277,6 +277,11 @@ struct menu_screen
 	screen's own, background="tall"; else the generated screen's, the tall
 	layout's where it has none) */
 	int tall_background;
+	/* (the keyboard's own keys on a tall screen's tabs and table besides the
+	controller's: Ctrl+Tab, Ctrl+Page Up and Down and Ctrl+1 to 9 its tabs,
+	Tab and Shift+Tab its rows' groups, Page Up and Down a page of its rows,
+	Home and End its first row and its last; keys="extended") */
+	int keys_extended;
 	char const *file;
 	struct menu_screen_block blocks[MENU_SCREEN_MAXIMUM_BLOCKS];
 	int block_count;

@@ -35,6 +35,7 @@ kept on the item of the same id.
 #include "menu_engine.h"
 #include "menu_screens.h"
 #include "menu_table.h"
+#include "menu_nav.h" /* port: port/linux/game/menu_nav.c */
 #include "menu_widget.h"
 #include "menu_spartan.h"
 #include "network_host_controls.h"
@@ -81,6 +82,13 @@ short ui_widget_port_wide_extra(void);
 short ui_widget_port_past_extra(void);
 short ui_widget_port_foot_lift(void);
 int ui_widget_port_touch_menus(void);
+/* (a screen of the keyboard's own keys shown: halo_keyboard.h's) */
+void halo_keyboard_menu_keys(void);
+/* (whether the console or a chat's line is typed into: console.c's,
+network_chat.c's) */
+boolean console_is_active(void);
+boolean network_chat_typing(void);
+struct widget_instance *ui_widget_port_active_screen(short local_player_index);
 boolean ui_widget_port_hover_focused(void);
 boolean ui_widget_port_take_click(short *x, short *y);
 boolean ui_widget_port_pointer_place(short *x, short *y, boolean *held);
