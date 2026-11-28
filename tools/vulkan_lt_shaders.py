@@ -13,6 +13,7 @@ its FOLD) and denoise_atrous.frag (and its PAIR and FINAL, lt/denoise_pair.glsl)
 with lt/denoise_common.glsl and lt/gradient_pixel.glsl included.
 The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again with LT_INDIRECT (its lights' functions,
 lt/indirect.glsl's main, lt/indirect_cache.glsl's cells).
+The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_denoise_atrous_final_spirv", "denoise_atrous.frag", ["FINAL"]), ("lt_denoise_guide_spirv", "denoise_guide.frag", []),
            ("lt_denoise_guide_fold_spirv", "denoise_guide.frag", ["FOLD"]),
            ("lt_indirect_spirv", "e1.frag", ["LT_INDIRECT"]),
+           # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
+           ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"])]
 
@@ -47,6 +50,8 @@ def kernel_name(source: str, defines=()) -> str:
     with its define (e1.frag's LT_INDIRECT: e1_indirect.frag)"""
     if "LT_INDIRECT" in defines:
         return source.replace(".frag", "_indirect.frag")
+    if "LT_DI" in defines:
+        return source.replace(".frag", "_di.frag")
     for define in ("FOLD", "PAIR", "FINAL", "PROBE", "DOWN", "UP"):
         if define in defines:
             return source.replace(".frag", f"_{define.lower()}.frag")

@@ -142,6 +142,7 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 				out->owner = in[index].owner;
 				out->two_sided = (in[index].flags & XGPU_LT_LAMP_TWO_SIDED) != 0;
 				out->additive = (in[index].flags & XGPU_LT_LAMP_ADDITIVE) != 0;
+				out->id = in[index].id[0];
 			}
 			else
 				lt_lights.lights[window][kept++] = in[index];

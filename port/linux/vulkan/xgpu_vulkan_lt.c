@@ -106,8 +106,22 @@ struct lt_params
 	float emitter_grid[4];
 	int32_t emitter_counts[4];
 	int32_t emitter_bases[4];
+	/* the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl; lt_di_*):
+	its LT_DI_* flags, the frame's dynamic lights', dynamic groups' and
+	grid's first rows; the suns, dynamic lights, level's groups, dynamic
+	groups; the grid's middle and first cell; the classes' power and the
+	share of candidates drawn by it */
+	int32_t di[4];
+	int32_t di_counts[4];
+	float di_grid[4];
+	float di_power[4];
+	/* (the grid's cells along each axis and all of them; the frame
+	before's grid's first row) */
+	int32_t di_dims[4];
+	int32_t di_before_grid;
 };
 _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_params) <= 192 * 16, "the parameters within the uniforms");
+_Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_params) <= 1536, "the parameters before the indirect light's");
 enum
 {
 	LT_VISIBILITY = 1,
@@ -126,6 +140,8 @@ enum
 	/* (the level's light sources: each cell's share of rays reaching each
 	of its groups, lt_emitter_visibility) */
 	LT_EMITTER_VISIBILITY = 4096,
+	/* (the unified direct light's grid, lt/di.glsl's DI_GRID) */
+	LT_DI_GRID = 8192,
 };
 /* lights[2]'s (lt/e1.frag's LIGHTS_*) */
 enum
@@ -172,6 +188,18 @@ LT_EMITTER_ROW to LT_TABLE_HEIGHT, its texels in order (a row's 8 in turn):
   squared (lt/e1.frag's emitter_sample mixes in the level's power too) */
 #define LT_EMITTER_ROW LT_PASS_ROWS
 #define LT_TABLE_HEIGHT 16384
+/* the table's texels across: the rows above in its first LT_TABLE_TEXELS,
+the unified direct light's list and grid beside them (lt_di_*) */
+#define LT_TABLE_WIDTH 24
+/* the unified direct light's flags (lt_params' di[0], lt/di.glsl's DI_*) */
+enum
+{
+	LT_DI_ON = 1,
+	LT_DI_EMITTERS = 2,
+	LT_DI_REUSE = 4,
+	LT_DI_SUNS = 8,
+	LT_DI_GRID_FRESH = 16,
+};
 /* the objects' own lamps this frame (xgpu_vulkan_lt_object_lamps) in the
 table's last rows, from LT_OBJECT_LAMP_ROW (lt/e1.frag's OBJECT_LAMP_ROW),
 4 texels a triangle: its first corner and the lamps' power share up to and
@@ -324,6 +352,13 @@ static struct
 	float emitter_grid[4];
 	int32_t emitter_counts[4], emitter_bases[4];
 	int emitter_solved;
+	/* the unified direct light (the default; HALO_LT_DI=old off, lt_di_*): on, its
+	kernel and pipeline, the grid's image (drawn, then copied into the
+	table), whether its reservoirs are this one's */
+	int di_on, di_prepared, di_reservoirs_valid;
+	VkShaderModule di_fragment;
+	struct xgpu_vulkan_pipeline_description di_pass;
+	struct xgpu_vulkan_image *di_grid_image;
 } lt = { -1 };
 
 void xgpu_vulkan_lt_guides(struct xgpu_vulkan_image *guides)
@@ -498,6 +533,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "denoise_guide_fold.frag", lt_denoise_guide_fold_spirv, sizeof(lt_denoise_guide_fold_spirv) / sizeof(uint32_t) },
 		/* (the indirect light and reflections: xgpu_vulkan_lt_indirect.c) */
 		{ "e1_indirect.frag", lt_indirect_spirv, sizeof(lt_indirect_spirv) / sizeof(uint32_t) },
+		/* (the unified direct light: lt/di.glsl) */
+		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
@@ -512,6 +549,7 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 
 static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image);
 static void lt_object_lamps_restart(void);
+static void lt_di_reset(void);
 int xgpu_vulkan_lt_images(struct xgpu_vulkan_lt_image *out, int most)
 {
 	struct xgpu_vulkan_lt_image mine[] = { { "lt.means0", &lt.means[0] }, { "lt.means1", &lt.means[1] },
@@ -575,7 +613,7 @@ static void lt_restart(void)
 {
 	struct xgpu_vulkan_image **images[] = { &lt.means[0], &lt.means[1], &lt.previous, &lt.dump, &lt.table,
 		&lt.reservoirs[0], &lt.reservoirs[1], &lt.final, &lt.forward_table, &lt.emitter_visibility, &lt.low_inputs,
-		&lt.low_guides, &lt.full };
+		&lt.low_guides, &lt.full, &lt.di_grid_image };
 	size_t index;
 
 	xgpu_vulkan_rt_bounce_set(NULL);
@@ -604,6 +642,7 @@ static void lt_restart(void)
 	memset(lt.emitter_counts, 0, sizeof(lt.emitter_counts));
 	memset(lt.emitter_bases, 0, sizeof(lt.emitter_bases));
 	lt_object_lamps_restart();
+	lt_di_reset();
 }
 
 static int lt_shaders(void)
@@ -647,6 +686,11 @@ static int lt_shaders(void)
 	lt.pass.samples = 1;
 	lt.copy = lt.pass;
 	lt.copy.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	/* (the unified direct light's kernel, the default; HALO_LT_DI=old off) */
+	lt.di_fragment = xgpu_vulkan_lt_kernel("e1_di.frag");
+	lt.di_pass = lt.pass;
+	lt.di_pass.pixel_shader = lt.di_fragment;
+	lt.di_prepared = 0;
 	/* (the lighting at a reduced resolution, lt_scaled: the inputs and
 	guides shrunk, two outputs; the light upsampled) */
 	memset(&lt.scale_down, 0, sizeof(lt.scale_down));
@@ -801,6 +845,18 @@ static void lt_settings(void)
 	/* (HALO_LT_REUSE=0: RIS alone each frame, no reservoirs kept: unbiased,
 	the reuse's check) */
 	lt.reuse_on = !getenv("HALO_LT_REUSE") || strcmp(getenv("HALO_LT_REUSE"), "0");
+	/* (the unified direct light, lt/di.glsl, in place of the flashlight's
+	path, the heroes, the punctual and the light sources' ReSTIR and the
+	object lamps' RIS: the pass's own; HALO_LT_DI=old, comparing: those) */
+	given = getenv("HALO_LT_DI");
+	{
+		int on = !(given && !strcmp(given, "old"));
+
+		if (on != lt.di_on)
+			host_logf(on ? HOST_LOG_INFO : HOST_LOG_WARN, "vulkan: light transport: the unified direct light %s",
+				on ? "on" : "off (HALO_LT_DI=old, comparing)");
+		lt.di_on = on;
+	}
 	for (kind = 0; kind < LT_KINDS_SCALED; kind++)
 	{
 		lt.kind_scale[kind] = -1.0f;
@@ -1405,9 +1461,138 @@ static int lt_object_lamps_before;
 checkpoints') */
 static float lt_object_lamp_kept[4][1 + 2 * LT_OBJECT_LAMP_ROWS][LT_TABLE_TEXELS][4];
 
+/* an open-addressed table of keys to rows (2048 slots, -1 empty) */
+#define LT_DI_HASH 2048
+static int lt_di_hash_rows[LT_DI_HASH];
+static uint64_t lt_di_hash_keys[LT_DI_HASH];
+
+static unsigned lt_di_slot(uint64_t key)
+{
+	key ^= key >> 31;
+	key *= 0x9e3779b97f4a7c15ull;
+	return (unsigned)(key >> 40) & (LT_DI_HASH - 1);
+}
+
+static void lt_di_hash(const uint64_t *keys, int count)
+{
+	int index;
+
+	memset(lt_di_hash_rows, 0xff, sizeof(lt_di_hash_rows));
+	for (index = 0; index < count; index++)
+	{
+		unsigned slot = lt_di_slot(keys[index]);
+
+		while (lt_di_hash_rows[slot] >= 0 && lt_di_hash_keys[slot] != keys[index])
+			slot = (slot + 1) & (LT_DI_HASH - 1);
+		if (lt_di_hash_rows[slot] < 0)
+		{
+			lt_di_hash_rows[slot] = index;
+			lt_di_hash_keys[slot] = keys[index];
+		}
+	}
+}
+
+static int lt_di_find(uint64_t key)
+{
+	unsigned slot = lt_di_slot(key);
+
+	while (lt_di_hash_rows[slot] >= 0)
+	{
+		if (lt_di_hash_keys[slot] == key)
+			return lt_di_hash_rows[slot];
+		slot = (slot + 1) & (LT_DI_HASH - 1);
+	}
+	return -1;
+}
+
+/* (HALO_LT_DI=unified: each window's lamps' stable keys this frame, and
+the frame before's lamps (owner, middle, key)). A lamp's index among the
+world's lamps is no identity: an object's count of lamps changes from frame
+to frame (a shield's stages, worked out on the CPU each frame), and every
+lamp after it moves. A lamp is the frame before's lamp of the same owner
+whose middle is nearest it, within its own size and LT_LAMP_REACH (an
+object moves a little in a frame), each taken once; else a new key. The
+reservoirs (lt_di_frame) and the deterministic gradients' halves
+(lt_object_lamp_halves) both go by these keys */
+#define LT_LAMP_REACH 0.25f
+static uint32_t lt_lamp_keys[4][LT_OBJECT_LAMPS];
+static int lt_lamp_key_count[4];
+static struct
+{
+	uint32_t owner, key;
+	float middle[3];
+} lt_lamp_was[4][LT_OBJECT_LAMPS];
+static int lt_lamp_was_count[4];
+static uint32_t lt_lamp_next_key;
+
+static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lamp *lamps, int count)
+{
+	static unsigned char taken[LT_OBJECT_LAMPS];
+	static float middles[LT_OBJECT_LAMPS][3];
+	int lamp, was, axis;
+
+	memset(taken, 0, sizeof(taken));
+	for (lamp = 0; lamp < count; lamp++)
+	{
+		const float *c = lamps[lamp].corners;
+		float middle[3], reach = 0.0f, best;
+		int found = -1;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float e1 = c[3 + axis] - c[axis], e2 = c[6 + axis] - c[axis];
+
+			middle[axis] = (c[axis] + c[3 + axis] + c[6 + axis]) / 3.0f;
+			reach += e1 * e1 + e2 * e2;
+		}
+		reach = sqrtf(reach) + LT_LAMP_REACH;
+		best = reach * reach;
+		for (was = 0; was < lt_lamp_was_count[window]; was++)
+		{
+			float d2 = 0.0f;
+
+			if (taken[was] || lt_lamp_was[window][was].owner != lamps[lamp].owner)
+				continue;
+			for (axis = 0; axis < 3; axis++)
+			{
+				float d = middle[axis] - lt_lamp_was[window][was].middle[axis];
+
+				d2 += d * d;
+			}
+			if (d2 < best)
+			{
+				best = d2;
+				found = was;
+			}
+		}
+		if (found >= 0)
+			taken[found] = 1;
+		lt_lamp_keys[window][lamp] = found >= 0 ? lt_lamp_was[window][found].key : ++lt_lamp_next_key;
+		memcpy(middles[lamp], middle, sizeof(middle));
+	}
+	for (lamp = 0; lamp < count; lamp++)
+	{
+		memcpy(lt_lamp_was[window][lamp].middle, middles[lamp], sizeof(middles[lamp]));
+		lt_lamp_was[window][lamp].owner = lamps[lamp].owner;
+		lt_lamp_was[window][lamp].key = lt_lamp_keys[window][lamp];
+	}
+	lt_lamp_key_count[window] = count;
+	lt_lamp_was_count[window] = count;
+}
+
+/* (the default; HALO_LT_DI=old off: each window's lamps the frame before as they were,
+and their keys (owner, index in the world), for the halves matched by
+them: lt_object_lamp_halves) */
+static float lt_object_lamp_was[4][LT_OBJECT_LAMPS * 4][4];
+static uint64_t lt_object_lamp_was_keys[4][LT_OBJECT_LAMPS];
+static int lt_object_lamp_was_count[4];
+
 /* (lt_restart's: no lamps the frame before, as at the stream's start) */
 static void lt_object_lamps_restart(void)
 {
+	memset(lt_object_lamp_was_count, 0, sizeof(lt_object_lamp_was_count));
+	memset(lt_lamp_was_count, 0, sizeof(lt_lamp_was_count));
+	memset(lt_lamp_key_count, 0, sizeof(lt_lamp_key_count));
 	memset(lt_object_lamp_kept, 0, sizeof(lt_object_lamp_kept));
 	memset(lt_object_lamp_texels, 0, sizeof(lt_object_lamp_texels));
 	lt_object_lamps_before = 0;
@@ -1431,6 +1616,36 @@ static void lt_object_lamp_halves(int count)
 	if (count > 0)
 		memcpy(rows[1], lt_object_lamp_texels, sizeof(float) * 4 * 4 * (size_t)count);
 	rows[0][0][0] = (float)count;
+	/* (the default; HALO_LT_DI=old off: the frame before's half matched to this frame's
+	lamps by their keys, so that a lamp entering or leaving the list the
+	game sends (its 512 that matter most to the view) is not read as its
+	light changing (~/dev/rt2-unified-design.md's flicker addendum): each of
+	this frame's lamps the frame before as it was, or as it is now where it
+	was not sent; a lamp that left in neither half) */
+	if (lt.di_on)
+	{
+		const struct xgpu_vulkan_lt_object_lamp *lamps;
+		static uint64_t keys[LT_OBJECT_LAMPS];
+		float (*matched)[4] = &rows[1 + LT_OBJECT_LAMP_ROWS][0];
+		int listed, lamp;
+
+		lamps = xgpu_vulkan_lt_object_lamps(window, &listed);
+		lt_lamp_keys_make(window, lamps, lamps && listed < count ? listed : count);
+		for (lamp = 0; lamp < count; lamp++)
+			keys[lamp] = lamp < lt_lamp_key_count[window] ? lt_lamp_keys[window][lamp] : ~(uint64_t)lamp;
+		lt_di_hash(lt_object_lamp_was_keys[window], lt_object_lamp_was_count[window]);
+		for (lamp = 0; lamp < count; lamp++)
+		{
+			int was = lt_di_find(keys[lamp]);
+
+			memcpy(matched[4 * lamp], was >= 0 ? lt_object_lamp_was[window][4 * was] : lt_object_lamp_texels[4 * lamp],
+				sizeof(float) * 4 * 4);
+		}
+		rows[0][0][1] = (float)count;
+		memcpy(lt_object_lamp_was[window], lt_object_lamp_texels, sizeof(float) * 4 * 4 * (size_t)count);
+		memcpy(lt_object_lamp_was_keys[window], keys, sizeof(keys[0]) * (size_t)count);
+		lt_object_lamp_was_count[window] = count;
+	}
 	/* (the frame before's into the pass's table too, for its re-shade) */
 	lt_object_lamps_before = (int)rows[0][0][1];
 	if (lt.table && lt_object_lamps_before > 0)
@@ -1690,7 +1905,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		description.type = XGPU_VULKAN_IMAGE_2D;
 		description.format = XGPU_VULKAN_FORMAT_RGBA32F;
 		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
-		description.width = LT_TABLE_TEXELS;
+		description.width = LT_TABLE_WIDTH;
 		/* (the light sources' rows below the pass's) */
 		description.height = LT_TABLE_HEIGHT;
 		description.depth_or_layers = 1;
@@ -1849,7 +2064,8 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	/* (HALO_VULKAN_DRAW_TIMES' sub-pass: R reservoirs (kind[2] 1 the level's
 	light sources' half), F final, G the re-shade, V emitter visibility, M
 	the main draw) */
-	draw.kind[1] = (params->control[3] & LT_RESERVOIR) ? 'R' : (params->control[3] & LT_FINAL) ? 'F' :
+	draw.kind[1] = (params->control[3] & LT_DI_GRID) ? 'D' : (params->control[3] & LT_RESERVOIR) ? 'R' :
+		(params->control[3] & LT_FINAL) ? 'F' :
 		(params->control[3] & LT_GRADIENT) ? 'G' : (params->control[3] & LT_EMITTER_VISIBILITY) ? 'V' : 'M';
 	draw.kind[2] = (uint8_t)(rectangle[0] >= (int32_t)xgpu_vulkan_image_description(inputs)->width);
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
@@ -2038,8 +2254,571 @@ void xgpu_vulkan_lt_reshade(struct xgpu_vulkan_image *into, const struct xgpu_wo
 	}
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return;
-	lt_pass_draw(into, rectangle, previous_pass, &lt.reshade_params, &lt.pass, previous_inputs, lt.means[lt.current],
-		previous_inputs, previous_guides, NULL);
+	/* (the unified light's kernel where the frame before drew with it: its
+	list's parity and grid, that frame's, still in the table) */
+	if ((lt.reshade_params.di[0] & LT_DI_ON) && !xgpu_vulkan_pipeline_ready(&lt.di_pass))
+		return;
+	lt_pass_draw(into, rectangle, previous_pass, &lt.reshade_params, (lt.reshade_params.di[0] & LT_DI_ON) ? &lt.di_pass :
+		&lt.pass, previous_inputs, lt.means[lt.current], previous_inputs, previous_guides, NULL);
+}
+
+/* ---------- the unified direct light (the default; HALO_LT_DI=old off; lt/di.glsl, its
+layout and estimator; ~/dev/rt2-unified-design.md section 2A, plan step 5).
+ONE list: every light a record of LT_TABLE_TEXELS texels in the table's
+columns from LT_DI_COLUMN (the level's light sources' triangles once a set;
+the frame's suns, dynamic lights, flashlight and object lamps each frame, at
+the frame's parity's rows, so that the denoiser's re-shade, which draws with
+the frame before's uniforms, finds that frame's list as it was). Groups for
+drawing candidates: the level's light sources' groups, each dynamic light
+alone, each object's lamps together. ONE grid, drawn by the GPU each frame
+from the groups (lt/di.glsl's DI_GRID) and copied into the table's columns
+from LT_DI_GRID_COLUMN. Each dynamic light has a stable key (its id, or its
+lamp's owner and index in the world): each row of the frame before is told
+its row now (texel 7, -1 none), by which the reservoirs keep their light. */
+#define LT_DI_COLUMN 8
+#define LT_DI_GRID_COLUMN 16
+#define LT_DI_DYNAMIC_ROW 8192
+#define LT_DI_DYNAMIC_LIGHTS 1024
+/* the frame's groups at its parity's rows: the level's (their ids steady
+from frame to frame), then the dynamic lights' */
+#define LT_DI_STATIC_GROUPS 1024
+#define LT_DI_GROUP_ROW 10240
+#define LT_DI_DYNAMIC_GROUPS 512
+#define LT_DI_GROUPS (LT_DI_STATIC_GROUPS + LT_DI_DYNAMIC_GROUPS)
+#define LT_DI_CELLS 8192
+#define LT_DI_CELL_TEXELS 8
+/* the share of candidates drawn by the classes' power, not the cell's */
+#define LT_DI_GLOBAL 0.1f
+/* the grid: over the level's light sources and LT_DI_MARGIN past them, its
+cells as small as LT_DI_CELLS of them let them be, no less than
+LT_DI_CELL_LEAST (without light sources: LT_DI_REACH about the camera,
+snapped to LT_DI_SNAP so that it seldom moves) */
+#define LT_DI_MARGIN 24.0f
+#define LT_DI_CELL_LEAST 2.0f
+#define LT_DI_REACH 256.0f
+#define LT_DI_SNAP 128.0f
+#define LT_DI_KIND_TRIANGLE 4
+#define LT_DI_KIND_ENV 5
+/* a row of a sun's angular diameter past this is the sky's dome: the
+bounce's (lt/e1.frag's DOME_DIAMETER) */
+#define LT_DI_DOME_DIAMETER 3.2f
+_Static_assert(LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS <= LT_TABLE_WIDTH && LT_DI_COLUMN + LT_TABLE_TEXELS <=
+	LT_DI_GRID_COLUMN && 2 * LT_DI_CELLS <= LT_TABLE_HEIGHT, "the unified list's and grid's columns");
+_Static_assert(XGPU_VULKAN_LT_EMITTERS_MAXIMUM <= LT_DI_DYNAMIC_ROW && LT_DI_DYNAMIC_ROW + 2 * LT_DI_DYNAMIC_LIGHTS <=
+	LT_DI_GROUP_ROW && LT_EMITTER_GROUPS_MAXIMUM <= LT_DI_STATIC_GROUPS && LT_DI_GROUP_ROW + 2 * LT_DI_GROUPS <=
+	LT_TABLE_HEIGHT, "lt/di.glsl's rows");
+
+static struct
+{
+	/* the frame's dynamic records and groups, and the level's (once a set) */
+	float rows[LT_DI_DYNAMIC_LIGHTS][LT_TABLE_TEXELS][4];
+	float groups[LT_DI_GROUPS][LT_TABLE_TEXELS][4];
+	float statics[XGPU_VULKAN_LT_EMITTERS_MAXIMUM][LT_TABLE_TEXELS][4];
+	float static_groups[LT_DI_STATIC_GROUPS][LT_TABLE_TEXELS][4];
+	/* each parity's dynamic rows' keys and count (the frame before's: the
+	other parity's) */
+	uint64_t keys[2][LT_DI_DYNAMIC_LIGHTS];
+	int counts[2], parity, had;
+	/* the level's set in the table (lt.emitter_version's; 0 none), its
+	groups and power; whether it changed this frame */
+	int static_version, static_group_count, static_changed;
+	float static_power;
+	/* the level's light sources' box; the grid (its low corner, cell,
+	cells), whether it moved this frame */
+	float static_low[3], static_high[3];
+	float grid_low[3], grid_size;
+	int grid_dims[3];
+} lt_di;
+/* (the re-shade's frame before: lt_di_reshade) */
+static int lt_di_before_valid;
+
+/* the grid's box: over the level's light sources, else about the camera;
+whether it is not the frame before's */
+static int lt_di_grid(const float eye[3], int emitters)
+{
+	float low[3], high[3], size;
+	int axis, dims[3], moved = 0;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (emitters)
+		{
+			low[axis] = lt_di.static_low[axis] - LT_DI_MARGIN;
+			high[axis] = lt_di.static_high[axis] + LT_DI_MARGIN;
+		}
+		else
+		{
+			low[axis] = floorf((eye[axis] - LT_DI_REACH) / LT_DI_SNAP) * LT_DI_SNAP;
+			high[axis] = low[axis] + 2.0f * LT_DI_REACH + LT_DI_SNAP;
+		}
+	}
+	for (size = LT_DI_CELL_LEAST;; size *= 1.125f)
+	{
+		long all = 1;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			dims[axis] = (int)ceilf((high[axis] - low[axis]) / size);
+			dims[axis] = dims[axis] < 1 ? 1 : dims[axis];
+			all *= dims[axis];
+		}
+		if (all <= LT_DI_CELLS)
+			break;
+	}
+	for (axis = 0; axis < 3; axis++)
+	{
+		moved |= low[axis] != lt_di.grid_low[axis] || dims[axis] != lt_di.grid_dims[axis];
+		lt_di.grid_low[axis] = low[axis];
+		lt_di.grid_dims[axis] = dims[axis];
+	}
+	moved |= size != lt_di.grid_size;
+	lt_di.grid_size = size;
+	return moved;
+}
+
+/* as at the start (a restart, a checkpoint put back): no frame before, the
+level's set uploaded again */
+static void lt_di_reset(void)
+{
+	lt_di.counts[0] = lt_di.counts[1] = 0;
+	lt_di.had = 0;
+	lt_di.parity = 0;
+	lt_di.static_version = 0;
+	lt_di.static_group_count = 0;
+	lt_di.static_power = 0.0f;
+	lt_di.grid_size = 0.0f;
+	lt_di_before_valid = 0;
+	lt.di_reservoirs_valid = 0;
+}
+
+static float lt_di_luminance(const float *c)
+{
+	return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+}
+
+/* a group's record: first row, count, intensity; its box and flat axis
+(NULL none), 1 / its range; its class's cumulative and own shares later */
+static void lt_di_group(float (*g)[4], int first, int count, float intensity, const float low[3], const float high[3],
+	const float *axis, float inverse_range)
+{
+	memset(g, 0, sizeof(float) * LT_TABLE_TEXELS * 4);
+	lt_set(g[0], (float)first, (float)count, intensity, 0.0f);
+	lt_set(g[1], low[0], low[1], low[2], axis ? 1.0f : 0.0f);
+	lt_set(g[2], high[0], high[1], high[2], inverse_range);
+	lt_set(g[3], axis ? axis[0] : 0.0f, axis ? axis[1] : 0.0f, axis ? axis[2] : 1.0f, 0.0f);
+}
+
+/* the groups' global shares (texel 0's w up to and with each, 3's w its
+own): their importance to the view, intensity over the distance squared
+from the eye to the group's box, no nearer than its own size (the old
+object lamps' sampler's distribution: a small lamp by the player, which
+lights the ground about the player, is drawn as often as its light there
+asks, though a cell's weights, at its size, cannot see it); their sum */
+static float lt_di_shares(float (*groups)[LT_TABLE_TEXELS][4], int count, const float eye[3])
+{
+	static float importance[LT_DI_GROUPS];
+	float total = 0.0f, running = 0.0f;
+	int index, axis;
+
+	for (index = 0; index < count; index++)
+	{
+		float d2 = 0.0f, size2 = 0.0f;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float low = groups[index][1][axis], high = groups[index][2][axis];
+			float out = eye[axis] < low ? low - eye[axis] : eye[axis] > high ? eye[axis] - high : 0.0f;
+
+			d2 += out * out;
+			size2 += 0.25f * (high - low) * (high - low);
+		}
+		size2 = size2 > 0.01f ? size2 : 0.01f;
+		importance[index] = groups[index][0][2] > 0.0f ? groups[index][0][2] / (d2 > size2 ? d2 : size2) : 0.0f;
+		if (!isfinite(importance[index]))
+			importance[index] = 0.0f;
+		total += importance[index];
+	}
+	for (index = 0; index < count; index++)
+	{
+		running += importance[index];
+		groups[index][0][3] = total > 0.0f ? (index == count - 1 ? 1.0f : running / total) : 0.0f;
+		groups[index][3][3] = total > 0.0f ? importance[index] / total : 0.0f;
+	}
+	return total;
+}
+
+/* a triangle's record: corner and edges, area, flags (-1 a world
+emitter's; else owner x 4 + additive x 2 + two-sided), radiance; its
+share of its group set by the caller */
+static float lt_di_triangle(float (*t)[4], const float corners[9], const float radiance[3], float flags)
+{
+	float e1[3], e2[3], normal[3], area;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		e1[axis] = corners[3 + axis] - corners[axis];
+		e2[axis] = corners[6 + axis] - corners[axis];
+	}
+	lt_emitter_cross(e1, e2, normal);
+	area = 0.5f * sqrtf(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+	memset(t, 0, sizeof(float) * LT_TABLE_TEXELS * 4);
+	lt_set(t[0], corners[0], corners[1], corners[2], 0.0f);
+	lt_set(t[1], e1[0], e1[1], e1[2], area);
+	lt_set(t[2], e2[0], e2[1], e2[2], flags);
+	lt_set(t[3], radiance[0], radiance[1], radiance[2], 0.0f);
+	lt_set(t[4], 0.0f, 0.0f, 0.0f, (float)LT_DI_KIND_TRIANGLE);
+	lt_set(t[7], -1.0f, 0.0f, 0.0f, 0.0f);
+	/* (its intensity: L A / pi, both sides' where it glows toward both) */
+	return lt_di_luminance(radiance) * area / 3.14159265f * (flags >= 0.0f && fmodf(flags, 2.0f) > 0.5f ? 2.0f : 1.0f);
+}
+
+/* a group's triangles' shares (rows first to first + count, intensity
+each): texel 3's w up to and with each, 4's x its own */
+static void lt_di_triangle_shares(float (*rows)[LT_TABLE_TEXELS][4], const float *intensity, int count)
+{
+	float total = 0.0f, running = 0.0f;
+	int index;
+
+	for (index = 0; index < count; index++)
+		total += intensity[index];
+	for (index = 0; index < count; index++)
+	{
+		running += intensity[index];
+		rows[index][3][3] = total > 0.0f ? (index == count - 1 ? 1.0f : running / total) : 1.0f;
+		rows[index][4][0] = total > 0.0f ? intensity[index] / total : 1.0f / (float)count;
+	}
+}
+
+static void lt_di_box_add(float low[3], float high[3], const float *p)
+{
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		low[axis] = p[axis] < low[axis] ? p[axis] : low[axis];
+		high[axis] = p[axis] > high[axis] ? p[axis] : high[axis];
+	}
+}
+
+/* the level's light sources as the list's first rows and groups, once a set */
+static void lt_di_statics(void)
+{
+	const struct xgpu_vulkan_lt_emitter *set;
+	static float intensity[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
+	int count, groups, solved, version, triangle, group;
+
+	lt_di.static_changed = 0;
+	if (!lt.table)
+		return;
+	set = xgpu_vulkan_lt_emitters(&count, &groups, &solved, &version);
+	if (!set || count <= 0 || groups <= 0 || groups > LT_DI_STATIC_GROUPS || count > XGPU_VULKAN_LT_EMITTERS_MAXIMUM)
+		version = -1;
+	if (version == lt_di.static_version)
+		return;
+	lt_di.static_version = version;
+	lt_di.static_changed = 1;
+	lt_di.static_group_count = 0;
+	lt_di.static_power = 0.0f;
+	if (version < 0)
+		return;
+	for (triangle = 0; triangle < count; triangle++)
+		intensity[triangle] = lt_di_triangle(lt_di.statics[triangle], set[triangle].corners, set[triangle].radiance,
+			-1.0f);
+	/* (the triangles in their groups' order, as the game sends them) */
+	for (group = 0; group < groups; group++)
+		lt_di_group(lt_di.static_groups[group], 0, 0, 0.0f, (const float[3]){ 0.0f, 0.0f, 0.0f },
+			(const float[3]){ 0.0f, 0.0f, 0.0f }, NULL, 0.0f);
+	for (triangle = 0; triangle < count;)
+	{
+		int first = triangle, axis, corner, in = set[triangle].group;
+		float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
+		float normal[3] = { 0.0f, 0.0f, 0.0f }, area = 0.0f, power = 0.0f, length;
+
+		while (triangle < count && set[triangle].group == in)
+		{
+			float n[3];
+
+			lt_emitter_cross(lt_di.statics[triangle][1], lt_di.statics[triangle][2], n);
+			for (axis = 0; axis < 3; axis++)
+				normal[axis] += n[axis];
+			area += lt_di.statics[triangle][1][3];
+			power += intensity[triangle];
+			for (corner = 0; corner < 3; corner++)
+				lt_di_box_add(low, high, set[triangle].corners + 3 * corner);
+			triangle++;
+		}
+		if (in < 0 || in >= groups)
+			continue;
+		lt_di_triangle_shares(lt_di.statics + first, intensity + first, triangle - first);
+		length = sqrtf(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+		for (axis = 0; axis < 3 && length > 0.0f; axis++)
+			normal[axis] /= length;
+		/* (flat: the summed normal nearly as long as twice the area, as
+		lt_emitter_tables has it) */
+		lt_di_group(lt_di.static_groups[in], first, triangle - first, power, low, high,
+			length >= 0.95f * 2.0f * area ? normal : NULL, 0.0f);
+	}
+	lt_di.static_group_count = groups;
+	lt_di.static_power = 0.0f;
+	for (group = 0; group < groups; group++)
+		lt_di.static_power += lt_di.static_groups[group][0][2];
+	for (group = 0; group < 3; group++)
+	{
+		lt_di.static_low[group] = 1.0e30f;
+		lt_di.static_high[group] = -1.0e30f;
+	}
+	for (group = 0; group < groups; group++)
+		if (lt_di.static_groups[group][0][2] > 0.0f)
+		{
+			lt_di_box_add(lt_di.static_low, lt_di.static_high, lt_di.static_groups[group][1]);
+			lt_di_box_add(lt_di.static_low, lt_di.static_high, lt_di.static_groups[group][2]);
+		}
+	xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, 0, 0, LT_TABLE_TEXELS, (uint32_t)count, 1, lt_di.statics,
+		LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)count * 16);
+	host_logf(HOST_LOG_INFO, "vulkan: light transport: the unified list's level lights: %d triangles, %d groups "
+		"(intensity %.3g)", count, groups, (double)lt_di.static_power);
+}
+
+/* (keys: a light's kind of key in the top byte) */
+#define LT_DI_KEY_SUN (3ull << 56)
+#define LT_DI_KEY_ROW (2ull << 56)
+#define LT_DI_KEY_LIGHT (1ull << 56)
+#define LT_DI_KEY_FLASHLIGHT (4ull << 56)
+#define LT_DI_KEY_LAMP (5ull << 56)
+
+/* a disk light's group (a point, a spot, a panel: its row's texels) */
+static void lt_di_disk_group(float (*g)[4], int row, const float (*t)[4])
+{
+	float r = t[0][3] > 0.0f ? t[0][3] : 0.0f, low[3], high[3];
+	float intensity = lt_di_luminance(t[4]) * ((int)t[4][3] == LT_KIND_PANEL ? r * r : 1.0f);
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		low[axis] = t[0][axis] - r;
+		high[axis] = t[0][axis] + r;
+	}
+	lt_di_group(g, row, 1, intensity > 0.0f ? intensity : 0.0f, low, high, NULL, t[1][3] > 0.0f ? t[1][3] : 0.0f);
+}
+
+static uint32_t lt_di_lamp_owner;
+static const struct xgpu_vulkan_lt_object_lamp *lt_di_lamps_sorting;
+
+static int lt_di_lamp_order(const void *a, const void *b)
+{
+	const struct xgpu_vulkan_lt_object_lamp *x = &lt_di_lamps_sorting[*(const int *)a];
+	const struct xgpu_vulkan_lt_object_lamp *y = &lt_di_lamps_sorting[*(const int *)b];
+
+	if (x->owner != y->owner)
+		return x->owner < y->owner ? -1 : 1;
+	return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+/* the re-shade's unified light: the frame before's (its params' di
+fields, kept here), this frame's kept for the next; none the frame before:
+this frame's */
+static struct lt_params lt_di_before;
+
+static void lt_di_reshade(struct lt_params *reshade, const struct lt_params *now)
+{
+	if ((now->di[0] & LT_DI_ON) && lt_di_before_valid)
+	{
+		memcpy(reshade->di, lt_di_before.di, sizeof(reshade->di));
+		reshade->di[0] &= ~LT_DI_REUSE;
+		memcpy(reshade->di_counts, lt_di_before.di_counts, sizeof(reshade->di_counts));
+		memcpy(reshade->di_grid, lt_di_before.di_grid, sizeof(reshade->di_grid));
+		memcpy(reshade->di_power, lt_di_before.di_power, sizeof(reshade->di_power));
+		memcpy(reshade->di_dims, lt_di_before.di_dims, sizeof(reshade->di_dims));
+		reshade->di_before_grid = lt_di_before.di_before_grid;
+	}
+	lt_di_before = *now;
+	lt_di_before_valid = (now->di[0] & LT_DI_ON) != 0;
+}
+
+/* the frame's list, groups and grid (after lt_table, before the draws):
+params' di fields; 0 where it cannot be drawn this frame */
+static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_world_ao_pass *pass,
+	struct xgpu_vulkan_image *inputs)
+{
+	int parity, before, base, group_base, count = 0, groups = 0, suns = 0, row, index, statics, most;
+	int real = (params->lights[2] & LT_LIGHTS_REAL) != 0, emitters;
+	uint64_t *keys;
+	float importance, dynamic_importance;
+	int32_t rectangle[4];
+
+	if (!lt.table || !xgpu_vulkan_pipeline_ready(&lt.di_pass))
+		return 0;
+	lt_di_statics();
+	parity = lt_di.parity ^= 1;
+	before = parity ^ 1;
+	base = LT_DI_DYNAMIC_ROW + parity * LT_DI_DYNAMIC_LIGHTS;
+	group_base = LT_DI_GROUP_ROW + parity * LT_DI_GROUPS;
+	keys = lt_di.keys[parity];
+	/* (the level's groups first, where the level's light sources are lit) */
+	emitters = params->emitter_counts[3] > 0 && lt_di.static_group_count > 0;
+	statics = emitters ? lt_di.static_group_count : 0;
+	if (statics > 0)
+		memcpy(lt_di.groups, lt_di.static_groups, sizeof(lt_di.groups[0]) * (size_t)statics);
+	groups = statics;
+	most = statics + LT_DI_DYNAMIC_GROUPS;
+	/* (the suns of a level lit live, the dome left to the bounce) */
+	for (index = 0; real && index < params->lights[1] && index < LT_SUNS; index++)
+	{
+		const float (*t)[4] = lt.texels[LT_SUN_ROW + index];
+
+		if (t[4][3] < 0.0f || t[5][3] > LT_DI_DOME_DIAMETER)
+			continue;
+		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
+		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
+		keys[count++] = LT_DI_KEY_SUN | (uint64_t)index;
+		suns++;
+	}
+	/* (the dynamic lights: the block's rows the pass lights) */
+	for (row = 0; row < params->lights[0] && row < XGPU_DYNAMIC_LIGHTS_MAXIMUM && count < LT_DI_DYNAMIC_LIGHTS &&
+		groups < most; row++)
+	{
+		const float (*t)[4] = lt.texels[row];
+		const uint32_t *id = lt.ids[lt.ids_current][row];
+
+		if (t[4][3] < 0.0f || t[4][3] > 2.5f)
+			continue;
+		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
+		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
+		keys[count] = id[1] ? LT_DI_KEY_LIGHT | ((uint64_t)(id[1] & 0xffffffu) << 32) | id[0] : LT_DI_KEY_ROW |
+			(uint64_t)row;
+		lt_di_disk_group(lt_di.groups[groups++], base + count, t);
+		count++;
+	}
+	/* (the view's shadowed flashlight: its own row, a spot with the gel) */
+	if (light && (params->lights[2] & LT_LIGHTS_FLASHLIGHT) && (int)lt.texels[LT_FLASHLIGHT_ROW][4][3] == LT_KIND_SPOT &&
+		count < LT_DI_DYNAMIC_LIGHTS && groups < most)
+	{
+		memcpy(lt_di.rows[count], lt.texels[LT_FLASHLIGHT_ROW], sizeof(lt_di.rows[count]));
+		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
+		keys[count] = LT_DI_KEY_FLASHLIGHT;
+		lt_di_disk_group(lt_di.groups[groups++], base + count, (const float (*)[4])lt_di.rows[count]);
+		count++;
+	}
+	/* (the objects' lamps, a level lit live: each object's together) */
+	if (params->emitter_bases[3] > 0)
+	{
+		static int order[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
+		static float intensity[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
+		int lamps, at, window_now = xgpu_vulkan_lt_lights_window() & 3;
+		const struct xgpu_vulkan_lt_object_lamp *list = xgpu_vulkan_lt_object_lamps(xgpu_vulkan_lt_lights_window(),
+			&lamps);
+
+		if (lamps > params->emitter_bases[3])
+			lamps = params->emitter_bases[3];
+		if (lamps > XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM)
+			lamps = XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM;
+		for (index = 0; list && index < lamps; index++)
+			order[index] = index;
+		lt_di_lamps_sorting = list;
+		if (list && lamps > 1)
+			qsort(order, (size_t)lamps, sizeof(order[0]), lt_di_lamp_order);
+		for (at = 0; list && at < lamps && groups < most;)
+		{
+			int first = count, corner;
+			float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, power = 0.0f;
+
+			lt_di_lamp_owner = list[order[at]].owner;
+			while (at < lamps && list[order[at]].owner == lt_di_lamp_owner && count < LT_DI_DYNAMIC_LIGHTS)
+			{
+				const struct xgpu_vulkan_lt_object_lamp *lamp = &list[order[at++]];
+				float flags = (float)(lamp->owner & 0xFFFFFu) * 4.0f + (lamp->additive ? 2.0f : 0.0f) +
+					(lamp->two_sided ? 1.0f : 0.0f);
+
+				intensity[count - first] = lt_di_triangle(lt_di.rows[count], lamp->corners, lamp->radiance, flags);
+				if (!(intensity[count - first] > 0.0f) || !isfinite(intensity[count - first]))
+					intensity[count - first] = 0.0f;
+				power += intensity[count - first];
+				for (corner = 0; corner < 3; corner++)
+					lt_di_box_add(low, high, lamp->corners + 3 * corner);
+				keys[count++] = LT_DI_KEY_LAMP | (order[at - 1] < lt_lamp_key_count[window_now] ?
+					lt_lamp_keys[window_now][order[at - 1]] : 0xffffffffu - (uint32_t)order[at - 1]);
+			}
+			if (count == first)
+				break;
+			lt_di_triangle_shares(lt_di.rows + first, intensity, count - first);
+			lt_di_group(lt_di.groups[groups++], base + first, count - first, power, low, high, NULL, 0.0f);
+		}
+	}
+	/* (each kind its own shares: the level's light sources' and the
+	dynamic lights', each drawn by candidates of its own, lt/di.glsl) */
+	importance = lt_di_shares(lt_di.groups, statics, pass->camera[0]);
+	dynamic_importance = lt_di_shares(lt_di.groups + statics, groups - statics, pass->camera[0]);
+	/* (each row's row the frame before, texel 7's y, by its key: the
+	temporal merge's MIS weighs a sample by its light there too) */
+	lt_di_hash(lt_di.keys[before], lt_di.had ? lt_di.counts[before] : 0);
+	for (index = 0; index < count; index++)
+	{
+		int found = lt_di_find(keys[index]);
+
+		lt_di.rows[index][7][1] = found >= 0 ? (float)(LT_DI_DYNAMIC_ROW + before * LT_DI_DYNAMIC_LIGHTS + found) : -1.0f;
+	}
+	lt_di.counts[parity] = count;
+	if (count > 0)
+		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)base, 0, LT_TABLE_TEXELS, (uint32_t)count, 1,
+			lt_di.rows, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)count * 16);
+	if (groups > 0)
+		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)group_base, 0, LT_TABLE_TEXELS,
+			(uint32_t)groups, 1, lt_di.groups, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)groups * 16);
+	/* (the frame before's rows told their row now, by their keys) */
+	if (lt_di.had && lt_di.counts[before] > 0)
+	{
+		static float now[LT_DI_DYNAMIC_LIGHTS][4];
+		int before_count = lt_di.counts[before];
+
+		lt_di_hash(keys, count);
+		for (index = 0; index < before_count; index++)
+		{
+			int found = lt_di_find(lt_di.keys[before][index]);
+
+			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, -1.0f, 0.0f, 0.0f);
+		}
+		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN + 7, (uint32_t)(LT_DI_DYNAMIC_ROW + before *
+			LT_DI_DYNAMIC_LIGHTS), 0, 1, (uint32_t)before_count, 1, now, 16, 16 * (uint32_t)before_count);
+	}
+	{
+		int moved = lt_di_grid(pass->camera[0], emitters);
+
+		params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) | (suns ? LT_DI_SUNS : 0) |
+			(moved || !lt_di.had || lt_di.static_changed ? LT_DI_GRID_FRESH : 0);
+	}
+	lt_di.had = 1;
+	params->di[1] = base;
+	params->di[2] = group_base;
+	params->di[3] = parity * LT_DI_CELLS;
+	params->di_counts[0] = suns;
+	params->di_counts[1] = count;
+	params->di_counts[2] = statics;
+	params->di_counts[3] = groups;
+	lt_set(params->di_grid, lt_di.grid_low[0], lt_di.grid_low[1], lt_di.grid_low[2], 1.0f / lt_di.grid_size);
+	params->di_dims[0] = lt_di.grid_dims[0];
+	params->di_dims[1] = lt_di.grid_dims[1];
+	params->di_dims[2] = lt_di.grid_dims[2];
+	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
+	params->di_before_grid = before * LT_DI_CELLS;
+	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, 0.0f);
+	/* (the grid: drawn, then copied into the table at the parity's rows) */
+	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);
+	if (!lt.di_grid_image)
+		return 0;
+	{
+		struct lt_params grid_params = *params;
+
+		grid_params.control[3] = LT_DI_GRID;
+		rectangle[0] = LT_DI_GRID_COLUMN;
+		rectangle[1] = parity * LT_DI_CELLS;
+		rectangle[2] = LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS;
+		rectangle[3] = (parity + 1) * LT_DI_CELLS;
+		lt_pass_draw(lt.di_grid_image, rectangle, pass, &grid_params, &lt.di_pass, inputs, lt.means[0], lt.previous,
+			lt.guides, NULL);
+		xgpu_vulkan_image_copy_rectangle(lt.di_grid_image, 0, lt.table, rectangle);
+	}
+	return 1;
 }
 
 static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
@@ -2051,7 +2830,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	struct xgpu_vulkan_denoise_final shared;
 	struct lt_params params;
 	int32_t rectangle[4];
-	int axis, light, start;
+	int axis, light, start, di;
 	/* (the mode in effect: HALO_LT_E1's, or, not given, the game's light
 	lists' (display.ray_traced_lighting's shipping configuration: the
 	denoised pass), never the setting's unread -2: tested as lt.mode, that
@@ -2069,6 +2848,14 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	if (!lt.prepared)
 	{
 		(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
+		/* (the unified direct light's with it, so that the pass has it from
+		its first frames) */
+		lt_settings();
+		if (lt.di_on && lt.di_fragment)
+		{
+			(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
+			lt.di_prepared = 1;
+		}
 		/* (the denoiser's made with it, so that both are there together) */
 		if (mode == XGPU_VULKAN_LT_DENOISE)
 			xgpu_vulkan_denoise_prepare();
@@ -2106,8 +2893,19 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	/* (W2: every other light, from the light table) */
 	lt.ids_frame = (unsigned long)pass->history[1];
 	lt_table(cells, block, light ? lt_flashlight_index(cells, block) : -1, &params);
-	/* (the level's light sources: once a set, their cells' visibility) */
-	if (lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded && !lt.emitter_seen)
+	/* (the unified direct light, the default; HALO_LT_DI=old off: its kernel made the
+	first time it is asked for; its list, groups and grid each frame) */
+	if (lt.di_on && !lt.di_prepared && lt.di_fragment)
+	{
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
+		lt.di_prepared = 1;
+	}
+	di = lt.di_on && lt.di_fragment && lt_di_frame(&params, light, pass, inputs);
+	if (!di)
+		lt.di_reservoirs_valid = 0;
+	/* (the level's light sources: once a set, their cells' visibility;
+	none drawn for the unified light, which has no use for them) */
+	if (!di && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded && !lt.emitter_seen)
 		lt_emitter_visibility(inputs, pass, &params);
 	/* (the count started again as the light comes, goes or jumps, or the
 	last frame's inputs are not had, or the pre-pass has no history: a cut,
@@ -2142,10 +2940,11 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	lights', the right half the level's light sources' (lt/e1.frag's
 	LIGHTS_EMITTER_REUSE)) */
 	{
-		int dynamic = (params.lights[2] & LT_LIGHTS_RESTIR) && lt.handled > 2 && lt.reuse_on;
-		int emitters = params.emitter_counts[3] > 0 && lt.reuse_on;
+		int dynamic = !di && (params.lights[2] & LT_LIGHTS_RESTIR) && lt.handled > 2 && lt.reuse_on;
+		int emitters = !di && params.emitter_counts[3] > 0 && lt.reuse_on;
+		int unified = di && lt.reuse_on;
 
-		if (dynamic || emitters)
+		if (dynamic || emitters || unified)
 		{
 			struct lt_params reservoir_params = params;
 			struct xgpu_vulkan_image *before;
@@ -2179,15 +2978,37 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 						lt.guides, before);
 					params.lights[2] |= LT_LIGHTS_EMITTER_REUSE;
 				}
+				/* (the unified light's: RIS over the one list, merged
+				with the frame before's by the lights' stable ids) */
+				if (unified)
+				{
+					/* (its one shadow ray here: the frame's VISIBILITY) */
+					reservoir_params.control[3] = LT_RESERVOIR | (params.control[3] & LT_VISIBILITY) |
+						(start || !lt.di_reservoirs_valid || !lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
+					/* (a reservoir a kind: the left half the level's light
+					sources' and suns', the right the dynamic lights') */
+					int32_t right[4];
+
+					right[0] = rectangle[0] + (int32_t)size->width;
+					right[1] = rectangle[1];
+					right[2] = rectangle[2] + (int32_t)size->width;
+					right[3] = rectangle[3];
+					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_pass, inputs, history,
+						lt.previous, lt.guides, before);
+					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_pass, inputs, history,
+						lt.previous, lt.guides, before);
+					params.di[0] |= LT_DI_REUSE;
+				}
 			}
 			else
-				dynamic = emitters = 0;
+				dynamic = emitters = unified = 0;
 		}
 		lt.reservoirs_valid = dynamic;
 		lt.emitter_reservoirs_valid = emitters;
+		lt.di_reservoirs_valid = unified;
 	}
-	lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, &lt.pass, inputs, history, lt.previous, lt.guides,
-		reservoirs);
+	lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
+		lt.previous, lt.guides, reservoirs);
 	/* (the dynamic lights' indirect light and reflections,
 	xgpu_vulkan_lt_indirect.c: the direct light and the bounce one diffuse
 	signal from here) */
@@ -2225,6 +3046,11 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		int had = lt.previous_valid;
 
 		lt.reshade_params = params;
+		/* (the unified light's: the frame before's list and grid, both still
+		in the table at its parity, so that the re-shade draws the very
+		candidates that frame drew; a change of light is the deterministic
+		gradients' to see, not a new draw of candidates) */
+		lt_di_reshade(&lt.reshade_params, &params);
 		/* (its object lamps the frame before's, as that frame's sample drew
 		them (lt/e1.frag's lamp_texel): a lamp's light changes only in the
 		deterministic gradients, by the sum of every lamp's (a shield's
@@ -2236,6 +3062,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		/* (no spatial reuse in the re-shade: the last frame's reservoirs
 		are not kept; RIS alone, its seed the last frame's) */
 		lt.reshade_params.lights[2] &= ~(LT_LIGHTS_REUSE | LT_LIGHTS_EMITTER_REUSE);
+		lt.reshade_params.di[0] &= ~LT_DI_REUSE;
 		/* (HALO_LT_DENOISER=rr on RTX: DLSS Ray Reconstruction instead,
 		xgpu_vulkan_dlss.c; ours then not run at all) */
 		if (xgpu_vulkan_dlss_lt_selected())
@@ -2693,6 +3520,9 @@ static void lt_checkpoint_restore(void)
 	memcpy(lt_object_lamp_kept, lt_checkpoint.object_lamp_rows, sizeof(lt_object_lamp_kept));
 	memcpy(lt_object_lamp_texels, lt_checkpoint.object_lamp_texels, sizeof(lt_object_lamp_texels));
 	lt_object_lamps_before = lt_checkpoint.object_lamps_before;
+	/* (the unified light begun again: its level's rows uploaded again into
+	the table put back, its reservoirs started over) */
+	lt_di_reset();
 	xgpu_vulkan_lt_indirect_history(lt_checkpoint.indirect, 1);
 	xgpu_vulkan_denoise_history(lt_checkpoint.denoise, 1);
 	/* (each image's contents put back where the pass has it; made where it

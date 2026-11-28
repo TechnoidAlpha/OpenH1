@@ -78,14 +78,22 @@ float changed(vec2 at, out vec3 relight)
     bool exact = lit_weights > 0.0 && lit_larger > 1.0e-8;
     if (exact)
     {
-        // (a light where there was none: all of the history cut)
-        if (lit_was <= 1.0e-3 * lit_larger)
-            return 1.0;
-        float lit_ratio = abs(lit_is - lit_was) <= SAME * lit_larger ? 1.0 : lit_is / lit_was;
+        // (the change of the lights the tables hold, relative to the pixel's whole light: the tables' lights are only
+        // part of it (not the level's light sources, the suns, the dome, the bounce), so their change is added to the
+        // pixel's light, the stochastic samples' (every light, shadowed), and the relighting is that over the light
+        // before. Their ratio alone relit the whole history: a shield's glow, a thousandth of a pixel's light,
+        // flickering by a tenth, cut the history of half the picture (~/dev/rt2-unified-design.md's flicker addendum:
+        // only a change in the pixel's own light, relative to its total, may relight or cut it))
+        vec3 change = abs(lit_is - lit_was) <= SAME * lit_larger ? vec3(0.0) : (lit_now - lit_before) / lit_weights;
+        vec3 light = weights > 0.0 ? before_sum / weights : vec3(0.0);
+        vec3 had = max(light, lit_before / lit_weights);
+        float total = luminance(had);
+        // (a light where the pixel had none: all of the history cut)
+        if (total <= 1.0e-8)
+            return luminance(change) > 0.0 ? 1.0 : 0.0;
+        float ratio = max(total + luminance(change), 0.0) / total;
         for (int c = 0; c < 3; c++)
-            relight[c] = lit_before[c] <= 1.0e-3 * lit_was ? lit_ratio :
-                abs(lit_now[c] - lit_before[c]) <= SAME * max(lit_now[c], lit_before[c]) ? 1.0 :
-                lit_now[c] / lit_before[c];
+            relight[c] = had[c] <= 1.0e-3 * total ? ratio : max(had[c] + change[c], 0.0) / had[c];
     }
     if (weights <= 0.0 || larger <= 1.0e-8)
         return 0.0;

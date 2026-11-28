@@ -143,6 +143,19 @@ layout(set = 0, binding = 1, std140) uniform Pass
     vec4 emitter_grid;
     ivec4 emitter_counts;
     ivec4 emitter_bases;
+#ifdef LT_DI
+    // the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl): x its DI_* flags, y the frame's dynamic lights' first
+    // row, z its dynamic groups' first row, w its grid's first row; x the suns, y the dynamic lights, z the level's
+    // groups, w the dynamic groups; the grid's low corner and 1 / its cell's size; the classes' power
+    // (the level's, the frame's), the share of candidates drawn by it
+    ivec4 di;
+    ivec4 di_counts;
+    vec4 di_grid;
+    vec4 di_power;
+    // (x, y, z the grid's cells along each axis, w all of them; and the frame before's grid's first row)
+    ivec4 di_dims;
+    int di_before_grid;
+#endif
 #ifdef LT_INDIRECT
     // (the indirect light's and reflections' kernel, lt/indirect.glsl: xgpu_vulkan_lt_indirect.c's struct
     // lt_indirect_params)
@@ -1152,6 +1165,9 @@ vec4 emitter_visibility(ivec2 at)
 // (LT_INDIRECT: the indirect light's and reflections' kernel instead, its own main: lt/indirect.glsl)
 #ifdef LT_INDIRECT
 #include "indirect.glsl"
+#elif defined(LT_DI)
+// (the default; HALO_LT_DI=old off: the unified direct light's kernel, its own main)
+#include "di.glsl"
 #else
 void main()
 {

@@ -50,12 +50,14 @@ const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *gr
 world_rt_lamps: an object's self-illuminated triangles where they glow,
 this frame's place): each its corners (wound to glow toward their normal),
 radiance (linear), its object's ray-traced owner and whether it glows
-toward both sides (an additive part drawn from both); count of them */
+toward both sides (an additive part drawn from both), and its id (its index
+among every lamp in the world, lt_lights_build.c's: the same lamp's from one
+frame to the next whichever of them the list carries); count of them */
 #define XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM 512
 struct xgpu_vulkan_lt_object_lamp
 {
 	float corners[9], radiance[3];
-	uint32_t owner, two_sided, additive;
+	uint32_t owner, two_sided, additive, id;
 };
 const struct xgpu_vulkan_lt_object_lamp *xgpu_vulkan_lt_object_lamps(int window, int *count);
 
