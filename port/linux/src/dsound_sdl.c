@@ -266,6 +266,10 @@ struct voice_acoustic
 	float late_area, late_decay, late_decay_hf;
 	/* (its headroom share, millibels: direct, reflections and tail alike) */
 	float late_trim;
+	/* (clarity F2) the power it radiates all round over what it sends
+	ahead, dB, low and high band (acoustic_directivity_power; 0: all
+	round alike): its share of the tail */
+	float late_power, late_power_hf;
 	/* inhouse: a mono voice heard as a body, not a point (a vehicle's
 	engine): how wide it is, world units (0: a point); its sound spread
 	either side of its place as a placed stereo voice's channels are, the
@@ -1286,6 +1290,71 @@ static void hrtf_blend(const struct hrtf_direction *a, const struct hrtf_directi
 	out->delay = a->delay + (b->delay - a->delay) * t;
 }
 
+/* (clarity F1, dsound_sdl_set_diffuse_eq: "enhanced" and "inhouse",
+not "xbox") the HRTF equalised to its diffuse field. Every
+direction of the table shares the head's and ears' response to sound from
+all round, which headphones voiced for a diffuse field (as most are) add
+again: a 3D sound came out 4 to 6 dB down from 4 to 8 kHz ahead and 7 at
+3 kHz to the side against the same sound played in the head. Each band
+loses the table's power mean over the sphere and both ears (its rows
+weighted by the cosine of their elevation, their end columns by half, the
+poles by their 15 degree caps), less that mean's loudness: pink noise's
+share of each band K-weighted (BS.1770's), so a sound from all round is as
+loud as it was and the mix's headroom stays where it is. Worked out from
+the table in use (the Xbox's, or audio.hrtf_file's fit) the first time it
+is read. Not for the transaural canceller: its speakers' paths are the
+head's own, and through it the ears get the table's signal itself */
+static BOOL diffuse_eq_on;
+static BOOL transaural_mixing;
+static float hrtf_diffuse[HRTF_BANDS];
+static const struct hrtf_direction (*hrtf_diffuse_of)[HRTF_AZIMUTHS];
+
+static void hrtf_diffuse_make(void)
+{
+	/* (pink noise's K-weighted power in each band, 20 Hz to 20 kHz) */
+	static const double loudness[HRTF_BANDS] =
+	{
+		0.2181, 0.0768, 0.1118, 0.0950, 0.1044, 0.1047, 0.1059, 0.0890, 0.0943
+	};
+	double power[HRTF_BANDS] = { 0 }, weight = 0.0, heard = 0.0, shares = 0.0, level;
+	double radians = 3.14159265358979 / 180.0;
+	/* (a pole's cap to 75 degrees, over a row's 20 degrees of band, a
+	row's columns' weight) */
+	double cap = (1.0 - cos(15.0 * radians)) / (20.0 * radians) * (HRTF_AZIMUTHS - 1);
+	int row, column, band, end;
+
+	for (row = 0; row < HRTF_ELEVATIONS; row++)
+		for (column = 0; column < HRTF_AZIMUTHS; column++)
+		{
+			double w = cos(hrtf_elevations[row + 1] * radians) * (column == 0 || column == HRTF_AZIMUTHS - 1 ? 0.5 : 1.0);
+
+			for (band = 0; band < HRTF_BANDS; band++)
+				power[band] += w * 0.5 * (pow(10.0, hrtf_rows[row][column].left[band] / 10.0) +
+					pow(10.0, hrtf_rows[row][column].right[band] / 10.0));
+			weight += w;
+		}
+	for (end = 0; end < 2; end++)
+	{
+		for (band = 0; band < HRTF_BANDS; band++)
+			power[band] += cap * 0.5 * (pow(10.0, hrtf_ends[end].left[band] / 10.0) +
+				pow(10.0, hrtf_ends[end].right[band] / 10.0));
+		weight += cap;
+	}
+	for (band = 0; band < HRTF_BANDS; band++)
+	{
+		power[band] /= weight;
+		heard += loudness[band] * power[band];
+		shares += loudness[band];
+	}
+	level = 10.0 * log10(heard / shares);
+	for (band = 0; band < HRTF_BANDS; band++)
+		hrtf_diffuse[band] = (float)(10.0 * log10(power[band]) - level);
+	hrtf_diffuse_of = hrtf_rows;
+	platform_log("audio: the HRTF's diffuse field, dB a band: %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f",
+		hrtf_diffuse[0], hrtf_diffuse[1], hrtf_diffuse[2], hrtf_diffuse[3], hrtf_diffuse[4], hrtf_diffuse[5],
+		hrtf_diffuse[6], hrtf_diffuse[7], hrtf_diffuse[8]);
+}
+
 /* the table at azimuth (degrees, 0 ahead to 180 behind, to the right) and
 elevation (-90 to 90), interpolated round, and up and down between its rows
 and the poles */
@@ -1314,6 +1383,18 @@ static void hrtf_lookup(float azimuth, float elevation, struct hrtf_direction *o
 			hrtf_blend(&hrtf_rows[at_row - 1][first], &hrtf_rows[at_row - 1][first + 1], round, &at[side]);
 	}
 	hrtf_blend(&at[0], &at[1], (elevation - rows[row]) / (rows[row + 1] - rows[row]), out);
+	if (diffuse_eq_on && !transaural_mixing)
+	{
+		int band;
+
+		if (hrtf_diffuse_of != hrtf_rows)
+			hrtf_diffuse_make();
+		for (band = 0; band < HRTF_BANDS; band++)
+		{
+			out->left[band] -= hrtf_diffuse[band];
+			out->right[band] -= hrtf_diffuse[band];
+		}
+	}
 	if (elevation_cues_on)
 	{
 		/* (inhouse, survey #15: the pinna's notch where the elevation puts
@@ -4741,7 +4822,7 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	(16 pi r^2 / A; within its minimum distance, where its direct level
 	stops rising, at that) */
 	{
-		float wanted = 0.0f, from;
+		float wanted = 0.0f, from, bright = 1.0f;
 
 		if (acoustic->on && acoustic->late_area > 0.0f && acoustic->late_decay > 0.0f)
 		{
@@ -4750,17 +4831,37 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 			if (distance < stream->minimum_distance)
 				distance = stream->minimum_distance;
 			distance *= LATE_METRES_PER_UNIT;
-			ratio = 50.2654825f * distance * distance / acoustic->late_area;
+			/* (clarity F2: of the power it radiates all round, a gun's or a
+			talker's less than it sends ahead; its high band less again, the
+			signal blended with its dulled copy, as a reflection's is) */
+			ratio = 50.2654825f * distance * distance / acoustic->late_area *
+				powf(10.0f, acoustic->late_power / 10.0f);
 			wanted = base * sqrtf(ratio < LATE_RATIO_MOST ? ratio : LATE_RATIO_MOST) *
 				gain_from_millibels((long)acoustic->late_trim);
+			if (acoustic->late_power_hf < acoustic->late_power)
+			{
+				float high = powf(10.0f, (acoustic->late_power_hf - acoustic->late_power) / 20.0f);
+
+				bright = (high - ECHO_DULL_GAIN) / (1.0f - ECHO_DULL_GAIN);
+				bright = bright < 0.0f ? 0.0f : bright;
+			}
 		}
 		from = restart || !stream->echo_on ? wanted : stream->late_now;
 		if (from != 0.0f || wanted != 0.0f)
 		{
 			float *send = room_tail.send + bus_at;
 
-			for (frame = 0; frame < frames; frame++)
-				send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
+			if (bright < 1.0f)
+			{
+				const float *dulled = stream->echo + ECHO_FRAMES;
+
+				for (frame = 0; frame < frames; frame++)
+					send[frame] += (bright * input[frame] + (1.0f - bright) * dulled[(at + frame) & (ECHO_FRAMES - 1)]) *
+						(from + (wanted - from) * (float)(frame + 1) * share);
+			}
+			else
+				for (frame = 0; frame < frames; frame++)
+					send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
 			if (wanted > 0.0f)
 			{
 				room_tail.weight += wanted;
@@ -9568,6 +9669,13 @@ void dsound_sdl_set_elevation_cues(int on)
 {
 	pthread_mutex_lock(&voices_lock);
 	elevation_cues_on = on ? TRUE : FALSE;
+	pthread_mutex_unlock(&voices_lock);
+}
+
+void dsound_sdl_set_diffuse_eq(int on)
+{
+	pthread_mutex_lock(&voices_lock);
+	diffuse_eq_on = on ? TRUE : FALSE;
 	pthread_mutex_unlock(&voices_lock);
 }
 

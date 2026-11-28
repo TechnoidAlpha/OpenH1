@@ -46,6 +46,10 @@ struct voice_acoustic
 	float late_area, late_decay, late_decay_hf;
 	/* (its headroom share, millibels: direct, reflections and tail alike) */
 	float late_trim;
+	/* (clarity F2) the power it radiates all round over what it sends
+	ahead, dB, low and high band (acoustic_directivity_power; 0: all
+	round alike): its share of the tail */
+	float late_power, late_power_hf;
 	/* inhouse: a mono voice heard as a body, not a point (a vehicle's
 	engine): how wide it is, world units (0: a point); its sound spread
 	either side of its place as a placed stereo voice's channels are, the
@@ -86,6 +90,10 @@ void dsound_sdl_set_near_field(int on);
 /* inhouse (survey #15): height heard sharper through the mixer's HRTF, a
 pinna notch moved with elevation above 4.5 kHz */
 void dsound_sdl_set_elevation_cues(int on);
+
+/* enhanced and inhouse (clarity F1): the HRTF equalised to its
+diffuse field (dsound_sdl.c, hrtf_diffuse_make) */
+void dsound_sdl_set_diffuse_eq(int on);
 
 /* inhouse (survey #11): a far voice heard as late as its sound takes to
 arrive past 30 m, at most 0.2 s, held silent when it starts */

@@ -4285,6 +4285,29 @@ void acoustic_directivity(int kind, const float forward[3], const float toward[3
 	*high = behind[kind][1] * away * near;
 }
 
+void acoustic_directivity_power(int kind, float metres, float *low, float *high)
+{
+	/* (acoustic_directivity's table; behind, dB at away = 1) */
+	static const float behind[3][2] = { { 0.0f, 0.0f }, { -1.5f, -10.0f }, { -4.0f, -9.0f } };
+	float near, at_back[2];
+	int band;
+
+	*low = 0.0f;
+	*high = 0.0f;
+	if (kind <= ACOUSTIC_DIRECTIVITY_NONE || kind > ACOUSTIC_DIRECTIVITY_WEAPON || metres <= ACOUSTIC_DIRECTIVITY_NEAR)
+		return;
+	near = metres < 2.0f * ACOUSTIC_DIRECTIVITY_NEAR ? (metres - ACOUSTIC_DIRECTIVITY_NEAR) / ACOUSTIC_DIRECTIVITY_NEAR : 1.0f;
+	for (band = 0; band < 2; band++)
+	{
+		/* (B ln 10 / 10: the exponent's rate over a) */
+		double rate = (double)(behind[kind][band] * near) * 0.230258509299;
+
+		at_back[band] = rate < -1e-6 ? (float)(10.0 * log10(expm1(rate) / rate)) : 0.0f;
+	}
+	*low = at_back[0];
+	*high = at_back[1];
+}
+
 void acoustic_underwater(int listener_under, int source_under, float *low, float *high, float *room,
 	float *reflection, float *reflection_high)
 {

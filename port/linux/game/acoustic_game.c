@@ -84,6 +84,8 @@ void dsound_port_set_room_shape(float const *shape);
 void dsound_port_set_near_field(boolean on);
 /* (survey #15) height heard sharper through the mixer's HRTF */
 void dsound_sdl_set_elevation_cues(int on);
+/* (clarity F1) the HRTF equalised to its diffuse field */
+void dsound_sdl_set_diffuse_eq(int on);
 /* (survey #11) far sounds heard late, as far as sound takes to travel */
 void dsound_sdl_set_arrival_delay(int on);
 /* (survey #21) rain on the listener */
@@ -2355,7 +2357,9 @@ path traced with half the rays (inhouse: all of them for every voice), P
 the listener probes 3 m apart throughout (inhouse: halfway ones added
 where neighbours disagree, acoustic_probes_refine_spots), R a probe at
 every floor place (inhouse: the reachable-floor filter, coarse ones out of
-bounds) */
+bounds), Q the HRTF equalised to its diffuse field (enhanced and inhouse:
+the table as the Xbox's), T a gun's or a talker's room tail fed by
+what it radiates all round (inhouse: by what it sends ahead) */
 static int acoustic_game_left_out(char part)
 {
 	static char const *off = (char const *)-1;
@@ -2430,7 +2434,7 @@ void acoustic_game_channel(
 	long direct, direct_hf, room;
 	real_point3d place_point, relative;
 	boolean doors_changed = FALSE;
-	float reflections[ACOUSTIC_REFLECTIONS * 6], coupled[16];
+	float reflections[ACOUSTIC_REFLECTIONS * 6], coupled[17];
 	struct acoustic_room const *coupled_room;
 	int n;
 
@@ -2460,6 +2464,20 @@ void acoustic_game_channel(
 			dsound_sdl_set_elevation_cues(sharper);
 			elevation_cues = sharper;
 			platform_log("audio.propagation: elevation cues %s", sharper ? "on" : "off");
+		}
+	}
+	/* enhanced and inhouse (clarity F1): the HRTF equalised to its
+	diffuse field, as clear as a sound played in the head (dsound_sdl.c,
+	hrtf_diffuse_make) */
+	{
+		static int diffuse_eq = -1;
+		int equalised = acoustic_game_enhanced() && !acoustic_game_left_out('Q') ? 1 : 0;
+
+		if (equalised != diffuse_eq)
+		{
+			dsound_sdl_set_diffuse_eq(equalised);
+			diffuse_eq = equalised;
+			platform_log("audio.propagation: HRTF diffuse-field equalised %s", equalised ? "on" : "off");
 		}
 	}
 	/* inhouse (survey #11): far sounds heard late */
@@ -2816,7 +2834,7 @@ void acoustic_game_channel(
 	share from the voice's distance, acoustic_room_diffuse_ratio's); a
 	sound in another room rings there (the coupled tail) */
 	coupled[3] = coupled[4] = coupled[5] = coupled[6] = coupled[9] = 0.0f;
-	coupled[10] = coupled[11] = coupled[12] = coupled[13] = coupled[14] = coupled[15] = 0.0f;
+	coupled[10] = coupled[11] = coupled[12] = coupled[13] = coupled[14] = coupled[15] = coupled[16] = 0.0f;
 	if (acoustic_inhouse && !acoustic_game_left_out('l') &&
 		(state->coupled_cluster == NONE || state->joined > 0.0f) && acoustic_game_known_room(acoustic_game.listener_cluster))
 	{
@@ -2845,6 +2863,22 @@ void acoustic_game_channel(
 					coupled[9] = own->mean_free_path;
 			}
 			acoustic_room_open_tail(acoustic_game_open_gate(own), &coupled[3], &coupled[4]);
+			/* (clarity F2: a gun's or a talker's tail fed by what it radiates
+			all round, not by what it sends ahead; with its facing, survey
+			#16's) */
+			if (!acoustic_game_left_out('x') && !acoustic_game_left_out('T') &&
+				acoustic_game.class_sounds[channel_index] == sound_index)
+			{
+				short sound_class = acoustic_game.classes[channel_index];
+				int kind = sound_class == _sound_class_weapon_fire ? ACOUSTIC_DIRECTIVITY_WEAPON :
+					sound_class == _sound_class_unit_dialog || sound_class == _sound_class_scripted_dialog_to_other ?
+					ACOUSTIC_DIRECTIVITY_SPEECH : ACOUSTIC_DIRECTIVITY_NONE;
+				float metres = 3.048f * sqrtf((source[0] - heard_from[0]) * (source[0] - heard_from[0]) +
+					(source[1] - heard_from[1]) * (source[1] - heard_from[1]) +
+					(source[2] - heard_from[2]) * (source[2] - heard_from[2]));
+
+				acoustic_directivity_power(kind, metres, &coupled[15], &coupled[16]);
+			}
 			/* (survey #4: a sound in another room, as much as reaches here) */
 			if (state->coupled_cluster != NONE)
 				coupled[3] /= state->joined;

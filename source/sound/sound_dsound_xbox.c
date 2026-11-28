@@ -2130,6 +2130,10 @@ void dsound_port_set_channel_acoustic(
 				acoustic.late_direction[0]= coupled[10];
 				acoustic.late_direction[1]= coupled[11];
 				acoustic.late_direction[2]= coupled[12];
+				/* (clarity F2) what it radiates all round over what it sends
+				ahead, dB (acoustic_directivity_power) */
+				acoustic.late_power= coupled[15]<0.f ? coupled[15] : 0.f;
+				acoustic.late_power_hf= coupled[16]<0.f ? coupled[16] : 0.f;
 				/* its headroom: the tail's first 80 ms (the part the ear
 				sums into the shot's loudness, 1 - 10^(-6 x 0.08 / decay)
 				of the diffuse energy, 16 pi r^2 / A of the direct's, at
@@ -2142,7 +2146,7 @@ void dsound_port_set_channel_acoustic(
 				{
 					real distance= coupled[6]<channel->minimum_distance ? channel->minimum_distance : coupled[6];
 					real metres= 3.048f*distance;
-					real ratio= 50.2654825f*metres*metres/acoustic.late_area;
+					real ratio= 50.2654825f*metres*metres/acoustic.late_area*powf(10.f, acoustic.late_power/10.f);
 					real early= 1.f-powf(10.f, -0.48f/acoustic.late_decay);
 					long trim= (long)(-1000.f*log10f(1.f+(ratio<1.f ? ratio : 1.f)*early));
 					real scale= powf(10.f, (real)trim/2000.f);

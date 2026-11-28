@@ -225,6 +225,12 @@ from twice that): dB to the direct sound's low and high bands */
 #define ACOUSTIC_DIRECTIVITY_NEAR 2.0f
 void acoustic_directivity(int kind, const float forward[3], const float toward[3], float metres, float *low,
 	float *high);
+/* (clarity F2) the same kind's power radiated all round, over what it
+sends ahead, dB to its low and high bands: what feeds a room's diffuse
+field (acoustic_directivity's level, its (1 - cos) / 2 even over the
+sphere, so the mean of 10^(B a / 10) for a from 0 to 1; speech -0.7 and
+-4.1, a gun -1.9 and -3.8) */
+void acoustic_directivity_power(int kind, float metres, float *low, float *high);
 
 /* ("inhouse", survey #17) water between: listener_under and source_under
 whether each is below a water fog plane (scenario_location_underwater).
