@@ -566,8 +566,8 @@ vec3 di_point(ivec2 pixel, uvec4 words)
 
 // the pixel's reservoir (DI_RESERVOIR): RIS, its pick's visibility traced (an unseen pick keeps its count and weighs 0:
 // visibility reuse, so that an occluded light, a lamp behind the wall, never wins the merges after it), merged with
-// the frame before's reservoir at the same surface (not at the denoiser's gradient pixels nor in its re-shade, which
-// draw RIS alone, the same on both sides)
+// the frame before's reservoir at the same surface (at every pixel but in the denoiser's re-shade; reuse false: RIS
+// alone, what the re-shade and the main draw at the gradient pixels draw, the same on both sides)
 DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, uint owner_word, bool reuse, int kind)
 {
     uint h = seed(pixel, 11u + uint(kind));
@@ -739,8 +739,12 @@ void main()
     vec3 p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
     bool present = (words.y & INPUT_PRESENT) != 0u;
     int receiver = int(words.w);
-    // (the reuse: not at the denoiser's gradient pixels nor in its re-shade, which draw RIS alone, the same both sides)
-    bool reuse = (pass.control.w & GRADIENT) == 0 && !lt_gradient_pixel(pixel, pass.history.y);
+    // (the temporal reuse: at every pixel but in the denoiser's re-shade. A gradient pixel's reservoir keeps its
+    // history too: the RIS alone that the gradient compares is drawn again by the main draw there, from the same
+    // seed. Drawn RIS alone into the reservoir, it restarted the chain of one pixel in 9 each frame (M 1 there, and
+    // its neighbours reusing it): a pixel's history about 9 frames, not DI_M_CAP, and one pixel a 3x3 block at
+    // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
+    bool reuse = (pass.control.w & GRADIENT) == 0;
     ivec2 q;
     if ((pass.control.w & RESERVOIR) != 0)
     {
@@ -754,8 +758,8 @@ void main()
     vec3 lit = vec3(0.0);
     // (each kind's reservoir drawn this frame, its sample's visibility found there (traced for a fresh pick,
     // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface; else
-    // (the re-shade, the denoiser's gradient pixels, without reuse) RIS alone, the same on both sides of the
-    // gradient. One sample a kind: a pick of a lamp's colour is never a pick taken from the level's light, kept for
+    // (the re-shade, the denoiser's gradient pixels, without reuse) RIS alone drawn here, the same on both sides of
+    // the gradient, while the gradient pixel's reservoir keeps its history. One sample a kind: a pick of a lamp's colour is never a pick taken from the level's light, kept for
     // frames by the reuse (one sample for both swapped a pixel's colour between them for as long as its history
     // kept it))
     bool spatial = (pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 &&
@@ -767,9 +771,7 @@ void main()
             lit += di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
             continue;
         }
-        DiReservoir r = (pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 ?
-            di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0)) :
-            di_sample(pixel, p, n, shaded, receiver, words.w, false, k);
+        DiReservoir r = di_sample(pixel, p, n, shaded, receiver, words.w, false, k);
         if (r.row >= 0 && r.w > 0.0)
             lit += di_light(r.row, p, n, shaded, r.xi, receiver) * r.w;
     }

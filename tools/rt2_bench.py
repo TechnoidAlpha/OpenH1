@@ -738,6 +738,8 @@ def run(args):
         request["checkpoint"] = True
         request.pop("warm")
     request.update({"hold": args.hold} if args.hold else {"count": args.count})
+    if args.every:
+        request["every"] = args.every
     if regions:
         request["regions"] = regions
     if args.reset:
@@ -856,6 +858,11 @@ def run(args):
                 data = base64.b64decode(reply["pictures"][-1]["png_base64"])
                 picture.write_bytes(data)
                 (out / "latest.png").write_bytes(data)
+                if args.every:
+                    # (each kept play's picture, to look at consecutive frames: the flicker a deviation can average)
+                    for kept in reply["pictures"]:
+                        (out / f"v{version}_{kept['frame']:05d}_{kept['k']:04d}.png").write_bytes(
+                            base64.b64decode(kept["png_base64"]))
                 digest = hashlib.sha256(data).hexdigest()[:12]
                 stats = reply["stats"]
                 pictures.append((digest, json.dumps(stats, sort_keys=True)))
@@ -1525,6 +1532,8 @@ def main():
     parser.add_argument("--warm", type=int, default=None,
                         help="run: each try a fresh replay, only the N frames before played whole (-1: every one, "
                              "as --exact); verify --converge gives its error")
+    parser.add_argument("--every", type=int, default=0,
+                        help="run: every so many plays' picture kept as v<version>_<frame>_<play>.png (consecutive frames)")
     parser.add_argument("--last", type=int, default=20, help="run: the plays measured (the last)")
     parser.add_argument("--set", action="append", default=[], help="run: VAR=value, a light pass setting (again); record: the game's environment")
     parser.add_argument("--settings", help="run: a file of VAR=value lines, watched with --watch")
