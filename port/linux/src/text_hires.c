@@ -117,6 +117,19 @@ int text_hires_enabled(void)
 	return enabled;
 }
 
+int text_hires_fit_enabled(void)
+{
+	static int enabled;
+	static unsigned long read_at = (unsigned long)-1;
+
+	if (read_at != config_changes())
+	{
+		read_at = config_changes();
+		enabled = config_boolean("display.high_res_text_fit");
+	}
+	return enabled;
+}
+
 static void (*reset_hook)(void);
 
 void text_hires_set_reset_hook(void (*hook)(void))
