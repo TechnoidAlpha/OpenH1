@@ -62,6 +62,8 @@ loading screen for those it asked for (xgpu_vulkan_textures_thickness_settle).
 #include "host_render_record.h"
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_effects.h"
+#include "xgpu_vulkan_galaxy.h"
+#include "xgpu_galaxy.h"
 #include "xgpu_vulkan_textures.h"
 #ifdef HALO_ASTC
 #include "xgpu_astc.h"
@@ -953,6 +955,26 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 	/* (XGPU_IMAGE_RGBA, xgpu_images.h: 4 bytes a pixel) */
 	uint32_t texel = 4;
 
+	if (stage->resource_format == XGPU_GALAXY_IMAGE_FORMAT)
+	{
+		const struct xgpu_galaxy_block *block = host_pointer(stage->data);
+		uint64_t rows;
+
+		if (!block || !readable(stage->data, sizeof(*block)) || block->magic != XGPU_GALAXY_MAGIC ||
+			block->version != XGPU_GALAXY_VERSION || block->instance_count > 2000000u)
+			return NULL;
+		rows = (uint64_t)block->instance_count * 16;
+		if (rows > 0xffffffffu || (rows && !readable(block->instance_data, (uint32_t)rows)))
+			return NULL;
+		if (host_render_record_active)
+		{
+			host_render_record_note(stage->data, sizeof(*block));
+			if (rows)
+				host_render_record_note(block->instance_data, (uint32_t)rows);
+		}
+		return xgpu_vulkan_galaxy_image(stage);
+	}
+
 	if (!pixels || !width || !height || width > 16384 || height > 16384 || !readable(stage->data, width * height * texel))
 		return NULL;
 	for (entry = *bucket; entry; entry = entry->next)
@@ -1057,6 +1079,7 @@ void xgpu_vulkan_textures_frame_end(void)
 	double now = seconds();
 
 	cache.frame++;
+	xgpu_vulkan_galaxy_frame_end();
 	astc_finished();
 	/* (the bakes come back, a few images' worth a frame) */
 	thickness_collect(THICKNESS_LANDED_BYTES);

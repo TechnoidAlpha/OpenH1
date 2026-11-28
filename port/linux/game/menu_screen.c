@@ -38,6 +38,7 @@ kept on the item of the same id.
 #include "menu_nav.h" /* port: port/linux/game/menu_nav.c */
 #include "menu_widget.h"
 #include "menu_spartan.h"
+#include "galaxy_sky.h"
 #include "network_host_controls.h"
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
@@ -1465,6 +1466,9 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 	if (!screen_blocks_found())
 		return FALSE;
 	open->art_count = 0;
+	/* (the menus' scene's sky, from this screen on: galaxy_sky.c) */
+	if (screen->sky != MENU_SCREEN_SKY_UNSET)
+		galaxy_sky_declare(screen->sky == MENU_SCREEN_SKY_GALAXY);
 	/* (a screen with a table: the tall layout's, menu_screen_tall.inc) */
 	for (index = 0; index < screen->block_count; index++)
 	{

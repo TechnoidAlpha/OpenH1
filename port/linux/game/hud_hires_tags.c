@@ -41,6 +41,7 @@ are not those it was drawn for), the sprite is drawn from its bitmap.
 #include "cache/texture_cache.h"
 #include "render/render.h"
 #include "player_settings.h"
+#include "galaxy_sky.h"
 
 static boolean hud_hires_bitmap_resident(struct bitmap_data const *bitmap)
 {
@@ -220,6 +221,7 @@ void hud_hires_tags_loaded(
 	long missing = 0;
 
 	hires_bitmap_count = 0;
+	galaxy_sky_tags_loaded();
 	hud_hires_sprite_bitmaps_forget();
 	upscale_bitmap_count = 0;
 	ce_stock_bitmap_count = 0;
@@ -338,6 +340,7 @@ void hud_hires_tags_loaded(
 void hud_hires_tags_unloaded(
 	void)
 {
+	galaxy_sky_tags_unloaded();
 	hires_bitmap_count = 0;
 	upscale_bitmap_count = 0;
 	ce_stock_bitmap_count = 0;

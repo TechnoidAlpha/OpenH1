@@ -66,6 +66,7 @@ CONTROLLER_LIST = CONTROLLER_ASSETS / "buttons.json"
 FONT_ASSETS = Path("port/assets/fonts")
 FONT_LIST = FONT_ASSETS / "fonts.json"
 MSDF_ATLAS = FONT_ASSETS / "msdf_atlas.zlib"
+GALAXY_PARTICLES = Path("port/assets/galaxy/particles.zlib")
 MENU_ASSETS = Path("port/assets/menus")
 MENU_LIST = MENU_ASSETS / "menus.json"
 # the desktop windows' icon (tools/app_icon.py; port/linux/src/sdl_platform.c)
@@ -440,6 +441,7 @@ def hud_asset_inputs() -> List[Path]:
             *([LOADING_PICTURE] if (ROOT / LOADING_PICTURE).is_file() else []),
             *([LOADING_SOURCE] if (ROOT / LOADING_SOURCE).is_file() else []),
             *([MENU_CURSOR] if (ROOT / MENU_CURSOR).is_file() else []),
+            *([GALAXY_PARTICLES] if (ROOT / GALAXY_PARTICLES).is_file() else []),
             *([PICTURE_MAPS] if (ROOT / PICTURE_MAPS).is_file() else []), *picture_poses(),
             *([EFFECT_LIST] if (ROOT / EFFECT_LIST).is_file() else []),
             *([MCC_FIT_LIST] if (ROOT / MCC_FIT_LIST).is_file() else []),
@@ -649,6 +651,11 @@ def main() -> None:
     data = (ROOT / MSDF_ATLAS).read_bytes() if files and (ROOT / MSDF_ATLAS).is_file() else b""
     lines.append(f"const unsigned int text_hires_msdf_offset = {assets.add(data) if data else 0}u;")
     lines.append(f"const unsigned int text_hires_msdf_size = {len(data)}u;")
+    lines.append("")
+    # the menu galaxy's particle rows (galaxy_sky.c; optional)
+    data = (ROOT / GALAXY_PARTICLES).read_bytes() if (ROOT / GALAXY_PARTICLES).is_file() else b""
+    lines.append(f"const unsigned int galaxy_particles_offset = {assets.add(data) if data else 0}u;")
+    lines.append(f"const unsigned int galaxy_particles_size = {len(data)}u;")
     lines.append("")
     # the menus' files (menu_files.h)
     lines.append('#include "menu_files.h"')

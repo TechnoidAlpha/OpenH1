@@ -617,6 +617,11 @@ static const struct config_setting config_settings[] =
 		"the HUD keep inside, for a TV that cuts off its picture's edges\n"
 		"(overscan). 100 (the default) is the whole screen; 90 a TV's usual\n"
 		"safe area." },
+	{ "display.menu_galaxy", _config_string, "\"off\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
+		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
+		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
+		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
+		"ui.map's original bitmap. Other renderers keep it." },
 	{ "display.menu_language", _config_string, "\"maps\"", "HALO_MENU_LANGUAGE", _environment_value, _platform_all,
 		"The PC menus' language: \"maps\" for the language of the Custom Edition\n"
 		"whose loc.map is in custom_maps (as that edition shows them; English\n"

@@ -74,6 +74,8 @@ static void astc_finished(void) {}
 /* (the thicknesses' bakes come back, which the Vulkan cache makes each frame) */
 #define THICKNESS_LANDED_BYTES 0
 static void thickness_collect(uint64_t bytes) { (void)bytes; }
+/* (the menu galaxy's replacement images, let go each frame: xgpu_vulkan_galaxy.c) */
+static void xgpu_vulkan_galaxy_frame_end(void) {}
 static void resident_log(void) {}
 static void texture_release(struct entry *entry)
 {

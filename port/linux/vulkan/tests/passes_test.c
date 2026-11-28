@@ -130,6 +130,17 @@ void host_render_stream_variable_latency(int least)
 	(void)least;
 }
 
+/* the menu galaxy (xgpu_vulkan_galaxy.c): not made over the fake device */
+int xgpu_vulkan_galaxy_create(const struct xgpu_vulkan_galaxy_device *device)
+{
+	(void)device;
+	return 0;
+}
+
+void xgpu_vulkan_galaxy_destroy(void)
+{
+}
+
 void host_render_stream_frames_ahead(int frames)
 {
 	(void)frames;

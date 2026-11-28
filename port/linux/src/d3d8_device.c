@@ -53,6 +53,7 @@ Conventions carried over from the Xbox:
 #include "world_rt.h"
 #include "world_sdf.h"
 #include "text_hires.h"
+#include "galaxy_image.h"
 #include "main/console.h"
 
 #include <SDL3/SDL.h>
@@ -1002,6 +1003,8 @@ void halo_world_ao_cascades(unsigned long x, unsigned long y, unsigned long z, u
 	xgpu_backend_world_ao_cascades(x, y, z, width, height, depth, data);
 }
 
+static int galaxy_bound(void);
+
 /* a draw's tag (nv2a_pixel_shader_key.hdr): 0 but into the HDR back
 buffer */
 static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
@@ -1019,6 +1022,11 @@ static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 	draw.category = inputs.hdr_category;
 	draw.interface = !inputs.hdr_view;
 	draw.kind = inputs.hdr_kind;
+	/* (ui.map's particle galaxy, galaxy_sky.c: its stars and bright core a
+	sky's light past white, brightened as the light of the world is; the
+	bitmap it stands for is left as the sky's other layers are) */
+	if (galaxy_bound())
+		draw.kind |= HALO_HDR_KIND_LIGHT;
 	draw.mode = hdr.mode;
 	draw.boost = hdr.boost;
 	return xgpu_hdr_classify(&draw);
@@ -1712,6 +1720,12 @@ struct d3d8_device
 };
 
 static struct d3d8_device device;
+
+/* whether the draw's stages hold the menu galaxy's bitmap (hdr_tag) */
+static int galaxy_bound(void)
+{
+	return galaxy_sky_bound((void *const *)device.textures, D3DTSS_MAXSTAGES);
+}
 
 /* the draw's share of it: the window's 3D view's draws into the screen's
 targets, which the upscaler reads (not a shadow map's, a mirror's, the HUD's
