@@ -476,7 +476,13 @@
 		<row key="report" kind="link" label="REPORT A PROBLEM" crumb="PROFILES › HELP" search="bug crash" run="port settings report">
 			<help>Saves a report (the log, your settings and GPU, the frame rate and a screenshot) and opens a GitHub issue filled in with it: say what happened, drag in the report's file, submit. F8 does the same in a game, its screenshot that moment.</help>
 		</row>
-		<section key="section_11" title="ABOUT"/>
+		<row key="safe_graphics_offer" kind="choice" setting="display.safe_graphics_offer" label="SAFE GRAPHICS" crumb="PROFILES › HELP" search_choices="ask" when="computer+goat_menus">
+			<help>After a graphics driver crash, the next session plays windowed at native resolution, with HDR, upscaling and anti-aliasing off at 60 FPS; the start after it asks whether to keep them.</help>
+			<note>Off never changes your graphics.</note>
+			<choice shown="ASK" value="ask"/>
+			<choice shown="OFF" value="off"/>
+		</row>
+		<section key="section_12" title="ABOUT"/>
 		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT">
 			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
 		</row>

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The safe graphics question (KEEP SAFE / RESTORE, after a lost graphics device), in the style of the PC version's Quit (tools/port_settings.py) -->
+<menus>
+	<widget name="main_menu/safe/safe_screen" controller="1" left="180" top="160" width="280" height="160" flags="pass_unhandled_to_focused_child" bitmap="bitmaps/alert_bkd" source="tools/port_settings.py multiplayer_files/_safe">
+		<on event="b" run="port safe keep" back="true"/>
+		<on event="back" run="port safe keep" back="true"/>
+		<child widget="main_menu/safe/safe_message"/>
+		<child widget="main_menu/safe/button_bar" x="182" y="293"/>
+		<child widget="main_menu/safe/header_safe" x="182" y="164"/>
+	</widget>
+	<widget name="main_menu/safe/safe_message" type="text" controller="1" left="194" top="194" width="233" height="94" string_list="main_menu/safe/safe_prompt" font="ui\small_ui" color="#FFFFFFFF" align="center" text_flags="wrap" source="tools/port_settings.py multiplayer_files/_safe/_dialog_message">
+	</widget>
+	<widget name="main_menu/safe/header_safe" type="text" controller="1" width="200" height="20" text="SAFE GRAPHICS" font="ui\large_ui" color="#FF2896FF" source="tools/port_settings.py multiplayer_files/_safe">
+	</widget>
+	<widget name="main_menu/safe/button_bar" type="column_list" width="256" height="20" flags="pass_unhandled_to_focused_child up_down_tabs_items left_right_tabs_items" source="tools/port_settings.py multiplayer_files/_safe">
+		<child widget="main_menu/safe/button_keep"/>
+		<child widget="main_menu/safe/button_restore" x="128"/>
+	</widget>
+	<widget name="main_menu/safe/button_keep" type="text" width="128" height="24" bitmap="bitmaps/text_button_background" text="KEEP SAFE" font="ui\small_ui" color="#FFFFFFFF" align="center" text_y="2" source="tools/port_settings.py multiplayer_files/_safe/_text_button">
+		<on event="a" run="port safe keep" back="true"/>
+		<on event="start" run="port safe keep" back="true"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<widget name="main_menu/safe/button_restore" type="text" width="128" height="24" bitmap="bitmaps/text_button_background" text="RESTORE" font="ui\small_ui" color="#FFFFFFFF" align="center" text_y="2" source="tools/port_settings.py multiplayer_files/_safe/_text_button">
+		<on event="a" run="port safe restore" back="true"/>
+		<on event="start" run="port safe restore" back="true"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<strings name="main_menu/safe/safe_prompt">
+		<string text="The graphics driver crashed, so GOAT H1 last played with safe graphics. Keep them, or restore your own settings?"/>
+	</strings>
+</menus>

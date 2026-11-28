@@ -170,6 +170,7 @@
 		<row key="clear_caches" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
 		<section key="section_2" title="HELP"/>
 		<row key="report" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
+		<row key="safe_graphics_offer" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
 		<section key="section_3" title="ABOUT"/>
 		<row key="about" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
 		<section key="section_4" title="MODS"/>

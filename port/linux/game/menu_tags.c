@@ -596,6 +596,8 @@ static char const *const port_function_names[] =
 	"port update now",
 	/* (the crash question, report.c's: menu_functions.c) */
 	"port crash report", "port crash dismiss",
+	/* (the safe graphics question, report.c's: menu_functions.c) */
+	"port safe keep", "port safe restore",
 	/* (Multiplayer's panel: menu_functions.c's multiplayer_status) */
 	"port multiplayer status end", "port multiplayer refresh",
 	/* (Settings' tabs and pages: menu_functions.c's settings_*) */
