@@ -27,11 +27,14 @@ debug.audio_propagation_key: F8 switches audio.propagation for the run
 #include "real_math.h"
 #include "game/game_globals.h"
 #include "objects/objects.h"
+#include "objects/object_definitions.h"
 #include "scenario/scenario.h"
+#include "shaders/shader_definitions.h"
 #include "sound/game_sound.h"
 #include "sound/sound_classes.h"
 #include "structures/structures.h"
 #include "structures/structure_bsp_definitions.h"
+#include <errno.h>
 #include "tag_files/tag_groups.h"
 
 #include "world_scene.h"
@@ -123,6 +126,18 @@ sound's own minimum distance in place of S4's 0.5 wu floor): a small room
 answers the player's own shot as it answers a gun at that distance. No
 reflection louder than the sound */
 #define ACOUSTIC_GAME_REFLECTION_FLOOR 0.5f
+/* inhouse (survey #1): an environment shader's type (shader_definitions'),
+and a weather polyhedron as the BSP holds it (tag_schema_collision.c's): a
+shelter the designers marked in an outdoor cluster, where no rain or snow
+falls (weather_particle_systems.c: a point on the inside of all its planes) */
+#define ACOUSTIC_GAME_SHADER_ENVIRONMENT 3
+struct acoustic_game_weather_polyhedron
+{
+	real_point3d bounding_sphere_center;
+	real bounding_sphere_radius;
+	long unused;
+	struct tag_block planes;
+};
 static int acoustic_game_left_out(char part);
 
 /* the structure's cluster portal, as structures.c and door_portals.c have it */
@@ -226,6 +241,20 @@ static struct
 	boolean room_working;
 	pthread_t room_thread;
 	struct acoustic_game_room_job *room_job;
+	/* inhouse (survey #3): every cluster's room baked at load on its own
+	thread (acoustic_room_bake), or read back from the local cache; the
+	clusters done so far (__atomic), and a stop asked of it */
+	struct acoustic_room *baked;
+	/* (survey #10: each cluster's furnishing, its objects' absorption area
+	by band, counted as the bake starts; the bake as traced, before it is
+	furnished, as the cache keeps it) */
+	float (*furnish)[ACOUSTIC_BANDS];
+	struct acoustic_room *bake_raw;
+	float (*bake_points)[ACOUSTIC_BAKE_POINTS][3];
+	unsigned char *bake_point_count;
+	int baked_done, bake_stop;
+	boolean bake_working;
+	pthread_t bake_thread;
 	short shaped_cluster;
 	boolean shaped;
 	/* inhouse: the listener's room traced (its thread running:
@@ -237,6 +266,8 @@ static struct
 	unsigned long long traced_at, trace_ns;
 	unsigned long trace_seed, traces;
 	float trace_decay[ACOUSTIC_BANDS], trace_sent[ACOUSTIC_BANDS];
+	/* (survey #8: its escaped share and opening, smoothed as its decays) */
+	float trace_open, trace_opening[3];
 	struct acoustic_game_channel channels[ACOUSTIC_GAME_CHANNELS];
 	/* each channel's sound and its class, as it started
 	(acoustic_game_voice_started) */
@@ -296,6 +327,8 @@ static boolean acoustic_game_enhanced(void)
 			}
 		}
 		acoustic_inhouse = inhouse ? 1 : 0;
+		/* (survey #13: leave-out k, every wall as its material's table has it) */
+		acoustic_thickness_on = acoustic_game_left_out('k') ? 0 : 1;
 		acoustic_game.read = TRUE;
 		acoustic_game.read_at = config_changes();
 		acoustic_game.enhanced = enhanced;
@@ -307,12 +340,34 @@ static boolean acoustic_game_enhanced(void)
 
 /* a collision material's kind as acoustic.c's (the stone's, by default:
 dirt, sand, snow, ice, rubber, plastic) */
-static int acoustic_game_material(struct structure_bsp *structure, short material_index)
+static int acoustic_game_material(struct structure_bsp *structure, short material_index, unsigned char flags)
 {
 	short type;
 
-	if (material_index < 0 || material_index >= structure->collision_materials.count)
+	/* (the sky's surfaces, of no collision material, and invisible ones (the
+	surface's flag, bit 1): no wall, an opening ("inhouse" alone hears it so;
+	r9: c10's, a30's and b30's sky lids heard as stone ceilings outdoors) */
+	if (material_index < 0 || (flags & 2))
+		return ACOUSTIC_OPEN;
+	if (material_index >= structure->collision_materials.count)
 		return ACOUSTIC_STONE;
+	/* (survey #1: a two-sided sheet (bit 0) drawn alpha-tested, an
+	environment shader's cut-out (its flags' bit 0, after the shader's own
+	0x28 bytes): a grate or a fence, sound's opening too; a two-sided sheet
+	drawn solid, b40's dome and control glass, stays a wall. Leave-out o) */
+	if ((flags & 1) && !acoustic_game_left_out('o'))
+	{
+		struct structure_collision_material const *material = TAG_BLOCK_GET_ELEMENT(&structure->collision_materials,
+			material_index, struct structure_collision_material);
+		struct shader const *shader = material->shader.index != NONE ? shader_definition_get(material->shader.index) :
+			NULL;
+
+		if (shader && shader->base.type == ACOUSTIC_GAME_SHADER_ENVIRONMENT &&
+			(*(unsigned short const *)((char const *)shader + sizeof(struct shader)) & 1))
+		{
+			return ACOUSTIC_OPEN;
+		}
+	}
 	type = TAG_BLOCK_GET_ELEMENT(&structure->collision_materials, material_index,
 		struct structure_collision_material)->runtime_physics_material_type;
 	switch (type)
@@ -445,9 +500,12 @@ static void acoustic_game_build_end(boolean keep)
 
 static void acoustic_game_room_end(boolean keep);
 static void acoustic_game_trace_end(boolean keep);
+static void acoustic_game_bake_start(void);
+static void acoustic_game_bake_end(void);
 
 static void acoustic_game_rooms_free(void)
 {
+	acoustic_game_bake_end();
 	acoustic_game_room_end(FALSE);
 	acoustic_game_trace_end(FALSE);
 	acoustic_game.trace_started = FALSE;
@@ -513,6 +571,56 @@ static void acoustic_game_air(void)
 
 /* the scene of the loaded BSP (built the first time it is wanted, again
 when the BSP changes, on its own thread): FALSE while there is none */
+/* HALO_ACOUSTIC_DUMP=<prefix>: the scene's triangles written to
+<prefix>_bsp<n>.bin as the acoustics take them (an investigation's: "AD01",
+the count, then each triangle's 9 floats, its acoustic material, its
+collision material and its surface's flags), and its collision materials
+and clusters logged */
+static void acoustic_game_dump(struct structure_bsp *structure, short bsp_index, struct acoustic_game_build const *build)
+{
+	char const *prefix = getenv("HALO_ACOUSTIC_DUMP");
+	char path[1024];
+	FILE *file;
+	long n;
+
+	if (!prefix || !*prefix)
+		return;
+	for (n = 0; n < structure->collision_materials.count; n++)
+	{
+		struct structure_collision_material const *material = TAG_BLOCK_GET_ELEMENT(&structure->collision_materials, n,
+			struct structure_collision_material);
+
+		platform_log("audio.propagation: dump: bsp %d collision material %ld type %d shader %s", bsp_index, n,
+			material->runtime_physics_material_type, material->shader.name ? material->shader.name : "(none)");
+	}
+	for (n = 0; n < structure->clusters.count; n++)
+	{
+		struct structure_cluster const *cluster = TAG_BLOCK_GET_ELEMENT(&structure->clusters, n, struct structure_cluster);
+
+		platform_log("audio.propagation: dump: bsp %d cluster %ld sky %d sound environment %d", bsp_index, n,
+			cluster->sky_index, cluster->sound_environment_palette_index);
+	}
+	snprintf(path, sizeof(path), "%s_bsp%d.bin", prefix, bsp_index);
+	file = fopen(path, "wb");
+	if (!file)
+		return;
+	fwrite("AD01", 1, 4, file);
+	fwrite(&build->triangles.count, sizeof(long), 1, file);
+	for (n = 0; n < build->triangles.count; n++)
+	{
+		signed char material = (signed char)build->materials[n];
+		short collision = build->triangles.materials ? build->triangles.materials[n] : -1;
+		unsigned char flags = build->triangles.flags ? build->triangles.flags[n] : 0;
+
+		fwrite(&build->triangles.positions[n * 9], sizeof(float), 9, file);
+		fwrite(&material, 1, 1, file);
+		fwrite(&collision, sizeof(short), 1, file);
+		fwrite(&flags, 1, 1, file);
+	}
+	fclose(file);
+	platform_log("audio.propagation: dump: %ld triangles written to %s", build->triangles.count, path);
+}
+
 static boolean acoustic_game_scene(void)
 {
 	struct structure_bsp *structure = global_scenario_try_and_get() ? global_structure_bsp_get() : NULL;
@@ -541,6 +649,15 @@ static boolean acoustic_game_scene(void)
 			"game's thread, built in %.1f ms on its own)", bsp_index, acoustic_game.scene.triangle_count,
 			acoustic_game.scene.cluster_count, acoustic_game.scene.portal_count, (double)build->copied_ns / 1e6,
 			(double)build->built_ns / 1e6);
+		{
+			float median[ACOUSTIC_MATERIALS];
+			int count[ACOUSTIC_MATERIALS];
+
+			acoustic_thickness_medians(&acoustic_game.scene, median, count);
+			platform_log("audio.propagation: walls' median thickness (m, of walls known): stone %.2f (%d), thick metal %.2f (%d), "
+				"thin metal %.2f (%d), glass %.3f (%d), wood %.2f (%d)", median[0], count[0], median[1], count[1], median[2],
+				count[2], median[3], count[3], median[4], count[4]);
+		}
 		acoustic_game_build_end(TRUE);
 		acoustic_adaptive_rays = 1;
 		/* (a world unit is 10 feet: sound's 343 m/s, and the walls looked for
@@ -556,6 +673,7 @@ static boolean acoustic_game_scene(void)
 		acoustic_game.room_count = acoustic_game.scene.cluster_count;
 		acoustic_game.rooms = calloc(acoustic_game.room_count ? acoustic_game.room_count : 1, sizeof(struct acoustic_room));
 		acoustic_game.room_known = calloc(acoustic_game.room_count ? acoustic_game.room_count : 1, 1);
+		acoustic_game_bake_start();
 		acoustic_game.listener_found = FALSE;
 		return TRUE;
 	}
@@ -584,8 +702,10 @@ static boolean acoustic_game_scene(void)
 	for (n = 0; n < build->triangles.count; n++)
 	{
 		build->materials[n] = acoustic_game_material(structure,
-			build->triangles.materials ? build->triangles.materials[n] : -1);
+			build->triangles.materials ? build->triangles.materials[n] : -1,
+			build->triangles.flags ? build->triangles.flags[n] : 0);
 	}
+	acoustic_game_dump(structure, bsp_index, build);
 	/* (the clusters are the game's, given with each path: none is found by
 	its box) */
 	for (n = 0; n < structure->clusters.count; n++)
@@ -714,14 +834,230 @@ static void acoustic_game_room_end(boolean keep)
 	acoustic_game.room_job = NULL;
 }
 
-/* the cluster's room: NULL while unknown (worked out from point on its own
-thread, one at a time, the first time it is asked for) */
+/* inhouse (survey #3): the bake's cache file for the scene (its key in
+the name) on the Xbox's cache drive, z: (the save root's z folder, as the
+game's own fopen names it), or in HALO_ACOUSTIC_CACHE's Xbox folder ("off":
+none); retail-derived, so it is only ever written locally */
+static boolean acoustic_game_bake_path(char *path, size_t size, unsigned long long key)
+{
+	char const *folder = getenv("HALO_ACOUSTIC_CACHE");
+
+	if (folder && !strcmp(folder, "off"))
+		return FALSE;
+	snprintf(path, size, "%s\\acoustic-bake-%016llx.bin", folder && *folder ? folder : "z:", key);
+	return TRUE;
+}
+
+#define ACOUSTIC_GAME_BAKE_MAGIC 0x42314F48u /* "HO1B" */
+#define ACOUSTIC_GAME_BAKE_FLOORS 4000
+
+/* (the bake's own thread) */
+static void *acoustic_game_bake_thread(void *argument)
+{
+	struct acoustic_room *baked = acoustic_game.baked, *raw = acoustic_game.bake_raw;
+	int count = acoustic_game.room_count, cluster, from_cache = 0;
+	unsigned long long started = SDL_GetTicksNS(), key = acoustic_bake_key(&acoustic_game.scene);
+	char path[1024];
+	FILE *file;
+
+	(void)argument;
+	if (acoustic_game_bake_path(path, sizeof(path), key) && (file = fopen(path, "rb")) != NULL)
+	{
+		unsigned int head[3];
+
+		if (fread(head, sizeof(head), 1, file) == 1 && head[0] == ACOUSTIC_GAME_BAKE_MAGIC &&
+			head[1] == (unsigned int)sizeof(struct acoustic_room) && head[2] == (unsigned int)count &&
+			fread(raw, sizeof(*raw), (size_t)count, file) == (size_t)count)
+		{
+			from_cache = 1;
+		}
+		fclose(file);
+	}
+	if (from_cache)
+	{
+		for (cluster = 0; cluster < count; cluster++)
+		{
+			baked[cluster] = raw[cluster];
+			acoustic_room_furnish(&baked[cluster], acoustic_game.furnish[cluster]);
+		}
+	}
+	if (!from_cache)
+	{
+		for (cluster = 0; cluster < count; cluster++)
+		{
+			if (__atomic_load_n(&acoustic_game.bake_stop, __ATOMIC_ACQUIRE))
+				return NULL;
+			acoustic_room_bake_at(&acoustic_game.scene, (float const (*)[3])acoustic_game.bake_points[cluster],
+				acoustic_game.bake_point_count[cluster], ACOUSTIC_BAKE_RAYS, ACOUSTIC_GAME_ROOM_BOUNCES, &raw[cluster]);
+			baked[cluster] = raw[cluster];
+			acoustic_room_furnish(&baked[cluster], acoustic_game.furnish[cluster]);
+			__atomic_store_n(&acoustic_game.baked_done, cluster + 1, __ATOMIC_RELEASE);
+		}
+		if (acoustic_game_bake_path(path, sizeof(path), key) && (file = fopen(path, "wb")) != NULL)
+		{
+			unsigned int head[3] = { ACOUSTIC_GAME_BAKE_MAGIC, (unsigned int)sizeof(struct acoustic_room), (unsigned int)count };
+
+			fwrite(head, sizeof(head), 1, file);
+			fwrite(raw, sizeof(*raw), (size_t)count, file);
+			fclose(file);
+		}
+		else if (acoustic_game_bake_path(path, sizeof(path), key))
+			platform_log("audio.propagation: the bake's cache %s could not be written (errno %d)", path, errno);
+	}
+	__atomic_store_n(&acoustic_game.baked_done, count, __ATOMIC_RELEASE);
+	platform_log("audio.propagation: rooms baked: %d clusters, %s, %.0f ms on its own thread", count,
+		from_cache ? "from the local cache" : "traced", (double)(SDL_GetTicksNS() - started) / 1e6);
+	return NULL;
+}
+
+/* the bake started for the scene just built, whatever the mode (F8 may
+turn to inhouse; only inhouse hears it). Leave-out b: none, each cluster's
+room from where it is first heard (S5) */
+static void acoustic_game_bake_start(void)
+{
+	struct acoustic_scene const *scene = &acoustic_game.scene;
+	float ear = 1.8f / 3.048f;
+	int floors = 0, stride, n, k;
+
+	if (acoustic_game_left_out('b') || acoustic_game.room_count <= 0)
+		return;
+	acoustic_game.baked = calloc((size_t)acoustic_game.room_count, sizeof(struct acoustic_room));
+	acoustic_game.bake_points = calloc((size_t)acoustic_game.room_count, sizeof(*acoustic_game.bake_points));
+	acoustic_game.bake_point_count = calloc((size_t)acoustic_game.room_count, 1);
+	acoustic_game.furnish = calloc((size_t)acoustic_game.room_count, sizeof(*acoustic_game.furnish));
+	acoustic_game.bake_raw = calloc((size_t)acoustic_game.room_count, sizeof(struct acoustic_room));
+	if (!acoustic_game.baked || !acoustic_game.bake_points || !acoustic_game.bake_point_count || !acoustic_game.furnish ||
+		!acoustic_game.bake_raw)
+	{
+		acoustic_game_bake_end();
+		return;
+	}
+	/* (survey #10: the furnishing, the scenery and machines that collide,
+	each in the cluster its middle is in; leave-out f: none) */
+	if (!acoustic_game_left_out('f'))
+	{
+		struct object_iterator iterator;
+		int furnished = 0, seen = 0;
+
+		object_iterator_new(&iterator, _object_mask_scenery | _object_mask_machine, 0);
+		while (object_iterator_next(&iterator))
+		{
+			struct object_datum *object = object_get(iterator.index);
+			short cluster;
+
+			seen++;
+			if (object_definition_get(object->definition_index)->object.collision_model.index == NONE)
+				continue;
+			cluster = acoustic_game_cluster(&object->object.bounding_sphere_center);
+			if (cluster < 0 || cluster >= acoustic_game.room_count)
+				continue;
+			acoustic_furnish_add(object->object.bounding_sphere_radius * 3.048f, acoustic_game.furnish[cluster]);
+			furnished++;
+		}
+		platform_log("audio.propagation: rooms furnished by %d objects (of %d scenery and machines)", furnished, seen);
+	}
+	/* (its points: over floors (walls facing up), the ear's height above
+	them, each in the game's own cluster there, two metres apart at least,
+	at most ACOUSTIC_BAKE_POINTS a cluster; some 4,000 floors looked at, so
+	the game's thread is held a few milliseconds) */
+	for (n = 0; n < scene->triangle_count; n++)
+		floors += scene->triangles[n].normal[2] > 0.7f;
+	stride = floors > ACOUSTIC_GAME_BAKE_FLOORS ? floors / ACOUSTIC_GAME_BAKE_FLOORS : 1;
+	for (n = 0, floors = 0; n < scene->triangle_count; n++)
+	{
+		struct acoustic_triangle const *floor = &scene->triangles[n];
+		real_point3d point;
+		short cluster;
+		int count;
+
+		if (floor->normal[2] <= 0.7f || floors++ % stride)
+			continue;
+		point.x = (floor->a[0] + floor->b[0] + floor->c[0]) / 3.0f;
+		point.y = (floor->a[1] + floor->b[1] + floor->c[1]) / 3.0f;
+		point.z = (floor->a[2] + floor->b[2] + floor->c[2]) / 3.0f + ear;
+		cluster = acoustic_game_cluster(&point);
+		if (cluster < 0 || cluster >= acoustic_game.room_count ||
+			(count = acoustic_game.bake_point_count[cluster]) >= ACOUSTIC_BAKE_POINTS)
+		{
+			continue;
+		}
+		for (k = 0; k < count; k++)
+		{
+			float const *other = acoustic_game.bake_points[cluster][k];
+
+			if ((other[0] - point.x) * (other[0] - point.x) + (other[1] - point.y) * (other[1] - point.y) +
+				(other[2] - point.z) * (other[2] - point.z) < (2.0f / 3.048f) * (2.0f / 3.048f))
+			{
+				break;
+			}
+		}
+		if (k < count)
+			continue;
+		acoustic_game.bake_points[cluster][count][0] = point.x;
+		acoustic_game.bake_points[cluster][count][1] = point.y;
+		acoustic_game.bake_points[cluster][count][2] = point.z;
+		acoustic_game.bake_point_count[cluster] = (unsigned char)(count + 1);
+	}
+	acoustic_game.baked_done = 0;
+	acoustic_game.bake_stop = 0;
+	acoustic_game.bake_working = pthread_create(&acoustic_game.bake_thread, NULL, acoustic_game_bake_thread, NULL) == 0;
+	if (!acoustic_game.bake_working)
+	{
+		free(acoustic_game.baked);
+		acoustic_game.baked = NULL;
+	}
+}
+
+/* the bake stopped (between clusters) and let go of */
+static void acoustic_game_bake_end(void)
+{
+	if (acoustic_game.bake_working)
+	{
+		__atomic_store_n(&acoustic_game.bake_stop, 1, __ATOMIC_RELEASE);
+		pthread_join(acoustic_game.bake_thread, NULL);
+	}
+	acoustic_game.bake_working = FALSE;
+	free(acoustic_game.baked);
+	free(acoustic_game.bake_points);
+	free(acoustic_game.bake_point_count);
+	free(acoustic_game.furnish);
+	free(acoustic_game.bake_raw);
+	acoustic_game.furnish = NULL;
+	acoustic_game.bake_raw = NULL;
+	acoustic_game.baked = NULL;
+	acoustic_game.bake_points = NULL;
+	acoustic_game.bake_point_count = NULL;
+	acoustic_game.baked_done = 0;
+}
+
+/* the cluster's room if it is known (baked, for inhouse, or worked out
+already), NULL if not: never asks for it */
+static struct acoustic_room const *acoustic_game_known_room(short cluster)
+{
+	if (cluster < 0 || cluster >= acoustic_game.room_count || !acoustic_game.rooms)
+		return NULL;
+	if (acoustic_inhouse && acoustic_game.baked &&
+		cluster < __atomic_load_n(&acoustic_game.baked_done, __ATOMIC_ACQUIRE) && acoustic_game.baked[cluster].decay[1] > 0.0f)
+	{
+		return &acoustic_game.baked[cluster];
+	}
+	return acoustic_game.room_known[cluster] ? &acoustic_game.rooms[cluster] : NULL;
+}
+
+/* the cluster's room: NULL while unknown (survey #3: its baked one once
+the bake has it; else worked out from point on its own thread, one at a
+time, the first time it is asked for) */
 static struct acoustic_room const *acoustic_game_room(short cluster, float const *point)
 {
 	struct acoustic_game_room_job *job = acoustic_game.room_job;
 
 	if (cluster < 0 || cluster >= acoustic_game.room_count || !acoustic_game.rooms)
 		return NULL;
+	if (acoustic_inhouse && acoustic_game.baked &&
+		cluster < __atomic_load_n(&acoustic_game.baked_done, __ATOMIC_ACQUIRE) && acoustic_game.baked[cluster].decay[1] > 0.0f)
+	{
+		return &acoustic_game.baked[cluster];
+	}
 	if (acoustic_game.room_known[cluster])
 		return &acoustic_game.rooms[cluster];
 	/* (one done: taken) */
@@ -755,6 +1091,25 @@ static struct acoustic_room const *acoustic_game_room(short cluster, float const
 	return NULL;
 }
 
+/* inhouse (survey #2): a room's decays held to its volume's most
+(acoustic_room_decay_most): each band's by the mid band's share, so its
+colour is kept. Returns the share (1 when none is held, or left out: v) */
+static float acoustic_game_decay_held(float volume, float *decays, int count)
+{
+	float most, share;
+	int band;
+
+	if (!acoustic_inhouse || acoustic_game_left_out('v') || count < 2 || decays[1] <= 0.0f)
+		return 1.0f;
+	most = acoustic_room_decay_most(volume);
+	if (most <= 0.0f || decays[1] <= most)
+		return 1.0f;
+	share = most / decays[1];
+	for (band = 0; band < count; band++)
+		decays[band] *= share;
+	return share;
+}
+
 /* the mixer's room shaped by the listener's (once it is known) */
 static void acoustic_game_shape_room(float const *listener_point)
 {
@@ -766,11 +1121,13 @@ static void acoustic_game_shape_room(float const *listener_point)
 	room = acoustic_game_room(cluster, listener_point);
 	if (room && room->decay[1] > 0.0f)
 	{
-		float shape[4];
+		float shape[4], decays[ACOUSTIC_BANDS];
 
-		shape[0] = room->decay[1];
-		shape[1] = room->decay[2];
-		shape[2] = room->decay[0];
+		memcpy(decays, room->decay, sizeof(decays));
+		acoustic_game_decay_held(room->volume, decays, ACOUSTIC_BANDS);
+		shape[0] = decays[1];
+		shape[1] = decays[2];
+		shape[2] = decays[0];
 		shape[3] = ACOUSTIC_GAME_ROOM_BLEND;
 		dsound_port_set_room_shape(shape);
 		acoustic_game.shaped = TRUE;
@@ -782,6 +1139,57 @@ static void acoustic_game_shape_room(float const *listener_point)
 		acoustic_game.shaped = FALSE;
 		acoustic_game.shaped_cluster = NONE;
 	}
+}
+
+/* inhouse (survey #1): the listener's openness gate for its room's late
+tail (acoustic_room_openness): the room's escaped share, its cluster's sky
+and the weather polyhedra's shelter at the listener; 0 while the room is
+unknown, or leave-out o. Worked out again as the listener moves */
+static float acoustic_game_open_gate(struct acoustic_room const *own)
+{
+	static real_point3d at;
+	static short cluster = NONE;
+	static float open = -1.0f, gate;
+	struct structure_bsp const *structure = acoustic_game.structure;
+	short listener_cluster = acoustic_game.listener_cluster;
+	int sky = -1, sheltered = 0;
+	long n;
+
+	if (!own || acoustic_game_left_out('o') || !structure)
+		return 0.0f;
+	if (cluster == listener_cluster && open == own->open && !memcmp(&at, &acoustic_game.listener_position, sizeof(at)))
+		return gate;
+	if (listener_cluster >= 0 && listener_cluster < structure->clusters.count)
+	{
+		sky = TAG_BLOCK_GET_ELEMENT(&structure->clusters, listener_cluster, struct structure_cluster)->sky_index !=
+			NONE ? 1 : 0;
+	}
+	for (n = 0; n < structure->weather_polyhedra.count && !sheltered; n++)
+	{
+		struct acoustic_game_weather_polyhedron const *polyhedron = TAG_BLOCK_GET_ELEMENT(&structure->weather_polyhedra,
+			n, struct acoustic_game_weather_polyhedron);
+		real radius = polyhedron->bounding_sphere_radius;
+		long k;
+
+		if (distance_squared3d(&acoustic_game.listener_position, &polyhedron->bounding_sphere_center) > radius * radius)
+			continue;
+		for (k = 0; k < polyhedron->planes.count; k++)
+		{
+			if (plane3d_distance_to_point(TAG_BLOCK_GET_ELEMENT(&polyhedron->planes, k, real_plane3d),
+				&acoustic_game.listener_position) < 0.0f)
+			{
+				break;
+			}
+		}
+		sheltered = k == polyhedron->planes.count && k > 0;
+	}
+	at = acoustic_game.listener_position;
+	cluster = listener_cluster;
+	open = own->open;
+	gate = acoustic_room_openness(own->open, sky, sheltered);
+	if (getenv("HALO_ACOUSTIC_TRACE") && *getenv("HALO_ACOUSTIC_TRACE"))
+		platform_log("acoustic open: cl %d open %.2f sky %d sheltered %d gate %.2f", cluster, open, sky, sheltered, gate);
+	return gate;
 }
 
 /* (inhouse: the trace's own thread) */
@@ -812,6 +1220,30 @@ static void acoustic_game_trace_end(boolean keep)
 	{
 		int band;
 
+		/* (survey #10: furnished as its cluster's baked room is) */
+		if (acoustic_game.furnish && job->cluster >= 0 && job->cluster < acoustic_game.room_count)
+			acoustic_room_furnish(&job->room, acoustic_game.furnish[job->cluster]);
+		/* (survey #2: held to the room's volume first) */
+		acoustic_game_decay_held(job->room.volume, job->room.decay, ACOUSTIC_BANDS);
+		/* (survey #3: the first trace in a place refines its cluster's baked
+		room, not starts afresh) */
+		if (!acoustic_game.traced && acoustic_game.baked && !acoustic_game_left_out('b'))
+		{
+			struct acoustic_room const *baked = acoustic_game_known_room(acoustic_game.listener_cluster);
+
+			if (baked && baked == &acoustic_game.baked[acoustic_game.listener_cluster])
+			{
+				float decays[ACOUSTIC_BANDS];
+
+				memcpy(decays, baked->decay, sizeof(decays));
+				acoustic_game_decay_held(baked->volume, decays, ACOUSTIC_BANDS);
+				for (band = 0; band < ACOUSTIC_BANDS; band++)
+					acoustic_game.trace_decay[band] = decays[band] < 0.05f ? 0.05f : decays[band] > 20.0f ? 20.0f : decays[band];
+				acoustic_game.trace_open = baked->open;
+				memcpy(acoustic_game.trace_opening, baked->opening, sizeof(acoustic_game.trace_opening));
+				acoustic_game.traced = TRUE;
+			}
+		}
 		for (band = 0; band < ACOUSTIC_BANDS; band++)
 		{
 			float decay = job->room.decay[band];
@@ -820,6 +1252,14 @@ static void acoustic_game_trace_end(boolean keep)
 			acoustic_game.trace_decay[band] = acoustic_game.traced ?
 				expf((1.0f - ACOUSTIC_GAME_TRACE_WEIGHT) * logf(acoustic_game.trace_decay[band]) +
 					ACOUSTIC_GAME_TRACE_WEIGHT * logf(decay)) : decay;
+		}
+		{
+			float keep = acoustic_game.traced ? 1.0f - ACOUSTIC_GAME_TRACE_WEIGHT : 0.0f;
+			int k;
+
+			acoustic_game.trace_open = keep * acoustic_game.trace_open + (1.0f - keep) * job->room.open;
+			for (k = 0; k < 3; k++)
+				acoustic_game.trace_opening[k] = keep * acoustic_game.trace_opening[k] + (1.0f - keep) * job->room.opening[k];
 		}
 		acoustic_game.traced = TRUE;
 		acoustic_game.trace_ns += job->took_ns;
@@ -835,9 +1275,9 @@ static void acoustic_game_trace_end(boolean keep)
 			struct acoustic_room const *s5 = cluster >= 0 && cluster < acoustic_game.room_count && acoustic_game.rooms &&
 				acoustic_game.room_known[cluster] ? &acoustic_game.rooms[cluster] : NULL;
 
-			platform_log("audio.propagation: room trace: cl %d T30 %.2f %.2f %.2f EDT %.2f %.2f %.2f C50 %.1f %.1f %.1f "
+			platform_log("audio.propagation: room trace: cl %d at %.1f %.1f %.1f T30 %.2f %.2f %.2f EDT %.2f %.2f %.2f C50 %.1f %.1f %.1f "
 				"open %.2f mfp %.1f smoothed %.2f %.2f %.2f | s5 %.2f %.2f %.2f | %.2f ms",
-				cluster, job->room.decay[0], job->room.decay[1], job->room.decay[2], job->room.edt[0],
+				cluster, job->point[0], job->point[1], job->point[2], job->room.decay[0], job->room.decay[1], job->room.decay[2], job->room.edt[0],
 				job->room.edt[1], job->room.edt[2], job->room.c50[0], job->room.c50[1], job->room.c50[2],
 				job->room.open, job->room.mean_free_path, acoustic_game.trace_decay[0], acoustic_game.trace_decay[1],
 				acoustic_game.trace_decay[2], s5 ? s5->decay[0] : 0.0f, s5 ? s5->decay[1] : 0.0f,
@@ -928,7 +1368,13 @@ tail (inhouse), e the vehicles' engines' width and room (inhouse), g
 reflections from a sound's minimum distance (inhouse), w the way round's
 reflected share (inhouse), d distant walls' echoes (inhouse), t the traced
 room (inhouse: the cluster's, S5, in its place), a the map's own air
-(inhouse: 20 C and 50% everywhere) */
+(inhouse: 20 C and 50% everywhere), o the openness gate (inhouse: open
+places' tails as closed rooms', grates walls), v the room's tail sized to
+it (inhouse: its eight lines, the largest room's, its decay unheld), b the
+rooms' bake (inhouse: each cluster's room from where it is first heard), f
+the rooms' furnishing (inhouse: bare shells, as the BSP has them), k the
+walls' thickness (inhouse: every wall its material's typical one), p the
+tail's direction (inhouse: the room's tail all round, open or not) */
 static int acoustic_game_left_out(char part)
 {
 	static char const *off = (char const *)-1;
@@ -999,7 +1445,7 @@ void acoustic_game_channel(
 	long direct, direct_hf, room;
 	real_point3d place_point, relative;
 	boolean doors_changed = FALSE;
-	float reflections[ACOUSTIC_REFLECTIONS * 6], coupled[9];
+	float reflections[ACOUSTIC_REFLECTIONS * 6], coupled[16];
 	struct acoustic_room const *coupled_room;
 	int n;
 
@@ -1182,6 +1628,15 @@ void acoustic_game_channel(
 	reflections made "enhanced" 2.1 dB louder than "xbox" on a10 and
 	clipped it (108 samples against 12); the room's late send is left as
 	it was */
+	/* inhouse (survey #1): open space's far echoes in place of the tail */
+	if (state->reflection_count > 0 && acoustic_inhouse &&
+		acoustic_game_known_room(acoustic_game.listener_cluster))
+	{
+		float gate = acoustic_game_open_gate(acoustic_game_known_room(acoustic_game.listener_cluster));
+
+		for (n = 0; n < state->reflection_count && gate > 0.0f; n++)
+			reflections[n * 6 + 4] = acoustic_room_open_echo(gate, reflections[n * 6 + 3], reflections[n * 6 + 4]);
+	}
 	if (state->reflection_count > 0 && acoustic_inhouse && !acoustic_game_left_out('g'))
 	{
 		float distance = sqrtf((source[0] - heard_from[0]) * (source[0] - heard_from[0]) +
@@ -1236,8 +1691,7 @@ void acoustic_game_channel(
 		direct = direct + trim[0] < -10000 ? -10000 : direct + trim[0];
 		direct_hf = direct_hf + trim[1] < -10000 ? -10000 : direct_hf + trim[1];
 	}
-	coupled_room = state->coupled_cluster != NONE && state->coupled_cluster < acoustic_game.room_count &&
-		acoustic_game.room_known[state->coupled_cluster] ? &acoustic_game.rooms[state->coupled_cluster] : NULL;
+	coupled_room = acoustic_game_known_room(state->coupled_cluster);
 	if (coupled_room && coupled_room->decay[1] > 0.0f)
 	{
 		/* (its tail as loud as the way through the doorways lets it,
@@ -1252,13 +1706,12 @@ void acoustic_game_channel(
 	level its size and walls give (the diffuse field: the mixer sets the
 	share from the voice's distance, acoustic_room_diffuse_ratio's); a
 	sound in another room rings there (the coupled tail) */
-	coupled[3] = coupled[4] = coupled[5] = coupled[6] = 0.0f;
+	coupled[3] = coupled[4] = coupled[5] = coupled[6] = coupled[9] = 0.0f;
+	coupled[10] = coupled[11] = coupled[12] = coupled[13] = coupled[14] = coupled[15] = 0.0f;
 	if (acoustic_inhouse && !acoustic_game_left_out('l') &&
-		state->coupled_cluster == NONE && acoustic_game.listener_cluster != NONE &&
-		acoustic_game.listener_cluster < acoustic_game.room_count &&
-		acoustic_game.room_known[acoustic_game.listener_cluster])
+		state->coupled_cluster == NONE && acoustic_game_known_room(acoustic_game.listener_cluster))
 	{
-		struct acoustic_room const *own = &acoustic_game.rooms[acoustic_game.listener_cluster];
+		struct acoustic_room const *own = acoustic_game_known_room(acoustic_game.listener_cluster);
 
 		if (own->decay[1] > 0.0f && own->absorption_area > 0.0f)
 		{
@@ -1268,6 +1721,35 @@ void acoustic_game_channel(
 			coupled[3] = own->absorption_area;
 			coupled[4] = own->decay[1];
 			coupled[5] = own->decay[2] / own->decay[1];
+			/* (survey #1: an open place's tail let through by its openness;
+			the high band's ratio kept) */
+			/* (survey #2: its decay held to its volume's most, its absorption
+			area grown as much, Sabine's; its mean free path, the tail's
+			delays' size) */
+			{
+				float decays[ACOUSTIC_BANDS];
+
+				memcpy(decays, own->decay, sizeof(decays));
+				coupled[3] /= acoustic_game_decay_held(own->volume, decays, ACOUSTIC_BANDS);
+				coupled[4] = decays[1];
+				if (!acoustic_game_left_out('v'))
+					coupled[9] = own->mean_free_path;
+			}
+			acoustic_room_open_tail(acoustic_game_open_gate(own), &coupled[3], &coupled[4]);
+			/* (survey #8: heard more from where it opens, from where the
+			listener is: the latest traces' opening, smoothed, else the
+			bake's) */
+			if (!acoustic_game_left_out('p'))
+			{
+				struct acoustic_room heard = *own;
+
+				if (acoustic_game.traced)
+				{
+					heard.open = acoustic_game.trace_open;
+					memcpy(heard.opening, acoustic_game.trace_opening, sizeof(heard.opening));
+				}
+				acoustic_room_tail_direction(&heard, &coupled[10]);
+			}
 			/* (its distance, world units: the setter's headroom share) */
 			coupled[6] = sqrtf((source[0] - heard_from[0]) * (source[0] - heard_from[0]) +
 				(source[1] - heard_from[1]) * (source[1] - heard_from[1]) +

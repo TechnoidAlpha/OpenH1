@@ -245,6 +245,7 @@ static int build_node(struct acoustic_scene *scene, int first, int count)
 }
 
 static void portal_wedges(struct acoustic_scene *scene);
+static void scene_thickness(struct acoustic_scene *scene);
 
 void acoustic_scene_build(struct acoustic_scene *scene)
 {
@@ -306,6 +307,7 @@ void acoustic_scene_build(struct acoustic_scene *scene)
 		scene->adjacency_portals = scene->portal_count;
 	}
 	portal_wedges(scene);
+	scene_thickness(scene);
 }
 
 void acoustic_scene_dispose(struct acoustic_scene *scene)
@@ -318,6 +320,7 @@ void acoustic_scene_dispose(struct acoustic_scene *scene)
 	free(scene->cluster_first);
 	free(scene->cluster_portals);
 	free(scene->wedges);
+	free(scene->thickness);
 	memset(scene, 0, sizeof(*scene));
 }
 
@@ -434,17 +437,190 @@ int acoustic_segment(const struct acoustic_scene *scene, const float from[3], co
 
 			if (segment_triangle(triangle, from, direction) < 0.0f)
 				continue;
+			/* (an opening blocks nothing in "inhouse") */
+			if (triangle->material == ACOUSTIC_OPEN && acoustic_inhouse)
+				continue;
 			hits++;
 			if (transmission)
 			{
+				int material = triangle->material == ACOUSTIC_OPEN ? ACOUSTIC_STONE : triangle->material;
+				float thickness = acoustic_inhouse && acoustic_thickness_on && scene->thickness ?
+					scene->thickness[scene->order[n]] : 0.0f;
+
 				for (band = 0; band < ACOUSTIC_BANDS; band++)
-					transmission[band] *= acoustic_materials[triangle->material].transmission[band];
+				{
+					transmission[band] *= acoustic_materials[material].transmission[band];
+					if (thickness > 0.0f)
+						transmission[band] *= acoustic_thickness_factor(material, thickness,
+							scene->thickness_median[material], band);
+				}
 			}
 			if (first_only)
 				return hits;
 		}
 	}
 	return hits;
+}
+
+/* ---------- walls' thickness (inhouse, survey #13) */
+
+/* (stone: 20 cm of concrete; thick metal: a hull's 2 cm of steel; thin
+metal: 3 mm sheet; glass: 6 mm; wood: 2 cm boards) */
+const float acoustic_thickness_reference[ACOUSTIC_MATERIALS] = { 0.20f, 0.02f, 0.003f, 0.006f, 0.02f };
+/* (the coincidence frequency times thickness, Hz m: concrete, steel,
+steel, glass, wood) */
+static const float coincidence[ACOUSTIC_MATERIALS] = { 18.0f, 12.4f, 12.4f, 12.0f, 20.0f };
+int acoustic_thickness_on = 1;
+
+static int coincidence_band(int material, float thickness)
+{
+	float frequency = coincidence[material] / thickness;
+
+	return frequency < 800.0f ? 0 : frequency < 4000.0f ? 1 : 2;
+}
+
+float acoustic_thickness_factor(int material, float thickness, float typical, int band)
+{
+	float reference, factor;
+
+	if (material < 0 || material >= ACOUSTIC_MATERIALS || thickness <= 0.0f)
+		return 1.0f;
+	/* (glass: a pane measured only when the BSP holds it as one; through
+	a thicker one the ray met its frame) */
+	if (material == ACOUSTIC_GLASS && thickness >= 0.05f)
+		return 1.0f;
+	if (typical <= 0.0f)
+		return 1.0f;
+	reference = acoustic_thickness_reference[material];
+	factor = typical / thickness;
+	factor = factor < 0.5f ? 0.5f : factor > 2.0f ? 2.0f : factor;
+	if (thickness < 0.05f && coincidence_band(material, thickness) != coincidence_band(material, reference))
+	{
+		if (band == coincidence_band(material, thickness))
+			factor *= 1.41f;
+		else if (band == coincidence_band(material, reference))
+			factor /= 1.41f;
+	}
+	return factor;
+}
+
+/* where along from + t direction the segment meets the triangle from
+either side (back: 1 if from behind), or -1 */
+static float segment_triangle_any(const struct acoustic_triangle *triangle, const float *from, const float *direction,
+	int *back)
+{
+	float edge1[3], edge2[3], p[3], q[3], s[3], determinant, u, v, t;
+
+	subtract(triangle->b, triangle->a, edge1);
+	subtract(triangle->c, triangle->a, edge2);
+	cross(direction, edge2, p);
+	determinant = dot(edge1, p);
+	if (fabsf(determinant) < 1e-12f)
+		return -1.0f;
+	subtract(from, triangle->a, s);
+	u = dot(s, p) / determinant;
+	if (u < 0.0f || u > 1.0f)
+		return -1.0f;
+	cross(s, edge1, q);
+	v = dot(direction, q) / determinant;
+	if (v < 0.0f || u + v > 1.0f)
+		return -1.0f;
+	t = dot(edge2, q) / determinant;
+	*back = dot(direction, triangle->normal) > 0.0f;
+	return t > SEGMENT_EPSILON && t < 1.0f - SEGMENT_EPSILON ? t : -1.0f;
+}
+
+/* each triangle's thickness: from just behind its middle straight in, the
+nearest surface met; met from behind (the solid's far face), the distance */
+static void scene_thickness(struct acoustic_scene *scene)
+{
+	float metres = 343.0f / acoustic_speed_of_sound, most = ACOUSTIC_THICKNESS_MOST / metres;
+	int index;
+
+	free(scene->thickness);
+	scene->thickness = calloc(scene->triangle_count + 1, sizeof(float));
+	if (!scene->thickness || !scene->node_count)
+		return;
+	for (index = 0; index < scene->triangle_count; index++)
+	{
+		const struct acoustic_triangle *triangle = &scene->triangles[index];
+		int stack[64], depth = 0, axis, nearest_back = 0, n;
+		float from[3], direction[3], best = 2.0f;
+
+		if (triangle->material == ACOUSTIC_OPEN)
+			continue;
+		for (axis = 0; axis < 3; axis++)
+		{
+			from[axis] = (triangle->a[axis] + triangle->b[axis] + triangle->c[axis]) / 3.0f -
+				triangle->normal[axis] * 1e-3f;
+			direction[axis] = -triangle->normal[axis] * most;
+		}
+		stack[depth++] = 0;
+		while (depth)
+		{
+			const struct acoustic_node *node = &scene->nodes[stack[--depth]];
+
+			if (!segment_box(node, from, direction))
+				continue;
+			if (!node->count)
+			{
+				stack[depth++] = node->children[0];
+				stack[depth++] = node->children[1];
+				continue;
+			}
+			for (n = node->first; n < node->first + node->count; n++)
+			{
+				int back = 0;
+				float t;
+
+				if (scene->order[n] == index)
+					continue;
+				t = segment_triangle_any(&scene->triangles[scene->order[n]], from, direction, &back);
+				if (t >= 0.0f && t < best)
+				{
+					best = t;
+					nearest_back = back;
+				}
+			}
+		}
+		if (best <= 1.0f && nearest_back)
+			scene->thickness[index] = (best * most + 1e-3f) * metres;
+	}
+	{
+		int counts[ACOUSTIC_MATERIALS];
+
+		acoustic_thickness_medians(scene, scene->thickness_median, counts);
+	}
+}
+
+static int float_order(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+void acoustic_thickness_medians(const struct acoustic_scene *scene, float median[ACOUSTIC_MATERIALS],
+	int count[ACOUSTIC_MATERIALS])
+{
+	float *values = scene->thickness ? malloc((scene->triangle_count + 1) * sizeof(float)) : NULL;
+	int material, n;
+
+	for (material = 0; material < ACOUSTIC_MATERIALS; material++)
+	{
+		int found = 0;
+
+		for (n = 0; values && n < scene->triangle_count; n++)
+		{
+			if (scene->triangles[n].material == material && scene->thickness[n] > 0.0f && scene->thickness[n] <= 2.0f)
+				values[found++] = scene->thickness[n];
+		}
+		if (found)
+			qsort(values, found, sizeof(float), float_order);
+		median[material] = found >= 32 ? values[found / 2] : 0.0f;
+		count[material] = found;
+	}
+	free(values);
 }
 
 int acoustic_nearest(const struct acoustic_scene *scene, const float from[3], const float to[3], float *fraction)
@@ -513,13 +689,31 @@ static const float preset_absorption[ACOUSTIC_MATERIALS][ACOUSTIC_BANDS] = {
 
 /* the share of a material's amplitude, and of its energy, a bounce keeps
 (presets: Steam Audio's presets, whatever the mode) */
+/* (an opening: none comes back from it in "inhouse", stone's elsewhere) */
+static int material_open(int material)
+{
+	return material == ACOUSTIC_OPEN && acoustic_inhouse;
+}
+
 static float material_amplitude(int material, int band)
 {
+	if (material == ACOUSTIC_OPEN)
+	{
+		if (acoustic_inhouse)
+			return 0.0f;
+		material = ACOUSTIC_STONE;
+	}
 	return acoustic_inhouse ? sqrtf(1.0f - preset_absorption[material][band]) : reflectance[material][band];
 }
 
 static float material_energy(int material, int band, int presets)
 {
+	if (material == ACOUSTIC_OPEN)
+	{
+		if (acoustic_inhouse)
+			return 0.0f;
+		material = ACOUSTIC_STONE;
+	}
 	return presets || acoustic_inhouse ? 1.0f - preset_absorption[material][band] : reflectance[material][band];
 }
 
@@ -548,7 +742,7 @@ static int reflection_planes(const struct acoustic_scene *scene, const float lis
 		to[1] = listener[1] + range * r * sinf(angle);
 		to[2] = listener[2] + range * z;
 		index = acoustic_nearest(scene, listener, to, &fraction);
-		if (index < 0)
+		if (index < 0 || material_open(scene->triangles[index].material))
 			continue;
 		triangle = &scene->triangles[index];
 		for (m = 0; m < count && !same; m++)
@@ -596,7 +790,8 @@ void acoustic_listener_walls(const struct acoustic_scene *scene, const float lis
 				to[across] = listener[across] + acoustic_echo_range * cosf(up) * sinf(angle);
 				to[vertical] = listener[vertical] + acoustic_echo_range * sinf(up);
 				index = acoustic_nearest(scene, listener, to, &fraction);
-				if (index < 0 || fraction * acoustic_echo_range <= acoustic_reflection_range)
+				if (index < 0 || fraction * acoustic_echo_range <= acoustic_reflection_range ||
+					material_open(scene->triangles[index].material))
 					continue;
 				wall = &walls->far[walls->far_count++];
 				for (axis = 0; axis < 3; axis++)
@@ -645,7 +840,8 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 		for (band = 0; band < 3; band++)
 			point[band] = listener[band] + (image[band] - listener[band]) * t;
 		hit = acoustic_nearest(scene, listener, image, &fraction);
-		if (hit < 0 || fabsf(dot(scene->triangles[hit].normal, plane->normal) - 1.0f) > 0.001f ||
+		if (hit < 0 || material_open(scene->triangles[hit].material) ||
+			fabsf(dot(scene->triangles[hit].normal, plane->normal) - 1.0f) > 0.001f ||
 			fabsf(fraction - t) > 0.01f)
 		{
 			continue;
@@ -790,6 +986,7 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 	struct acoustic_room *room)
 {
 	double travelled = 0.0, absorbed[ACOUSTIC_BANDS] = { 0.0, 0.0, 0.0 }, volume = 0.0;
+	double way[3] = { 0.0, 0.0, 0.0 }, way_energy = 0.0;
 	long hits = 0, escapes = 0;
 	unsigned long state = 12345;
 	float far = acoustic_reflection_range * 4.0f, metres = 343.0f / acoustic_speed_of_sound;
@@ -802,7 +999,7 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 		mean of the lengths between bounces is the room's mean free path,
 		4 V / S, whatever its shape) */
 		float z = 1.0f - 2.0f * (ray + 0.5f) / rays, r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
-		float angle = 2.39996323f * ray, from[3], direction[3];
+		float angle = 2.39996323f * ray, from[3], direction[3], kept = 1.0f;
 
 		memcpy(from, point, sizeof(from));
 		direction[0] = r * cosf(angle);
@@ -817,6 +1014,9 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 			for (k = 0; k < 3; k++)
 				to[k] = from[k] + direction[k] * far;
 			hit = acoustic_nearest(scene, from, to, &fraction);
+			/* (the sky's, or an invisible wall's: an escape, its energy gone) */
+			if (hit >= 0 && material_open(scene->triangles[hit].material))
+				hit = -1;
 			if (bounce == 0)
 			{
 				double leg = (hit < 0 ? 1.0 : fraction) * far * metres;
@@ -825,6 +1025,10 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 			}
 			if (hit < 0)
 			{
+				/* (survey #8: the way it left, by the energy it kept) */
+				for (k = 0; k < 3; k++)
+					way[k] += kept * direction[k];
+				way_energy += kept;
 				escapes++;
 				break;
 			}
@@ -833,6 +1037,7 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 			travelled += fraction * far;
 			for (band = 0; band < ACOUSTIC_BANDS; band++)
 				absorbed[band] += 1.0f - material_energy(wall->material, band, 0);
+			kept *= material_energy(wall->material, 1, 0);
 			for (k = 0; k < 3; k++)
 				from[k] = from[k] + direction[k] * far * fraction + wall->normal[k] * far * 2.0f * SEGMENT_EPSILON;
 			/* (a Lambertian bounce off the wall's front) */
@@ -862,6 +1067,8 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 	room->rays = rays;
 	room->open = hits + escapes ? (float)escapes / (hits + escapes) : 1.0f;
 	room->mean_free_path = hits ? (float)(travelled / hits) * metres : 0.0f;
+	for (band = 0; band < 3 && way_energy > 0.0; band++)
+		room->opening[band] = (float)(way[band] / way_energy);
 	for (band = 0; band < ACOUSTIC_BANDS; band++)
 	{
 		/* (Eyring: T = 0.161 V / (-S ln(1 - a) + 4 m V), V / S the mean free
@@ -878,6 +1085,128 @@ void acoustic_room_estimate(const struct acoustic_scene *scene, const float poin
 				(float)(4.0 * room->volume * loss / room->mean_free_path) : 0.0f;
 		}
 	}
+}
+
+/* inhouse (survey #3): a cluster's room baked from several points in it:
+a grid of three by three over its box, each dropped onto the floor below it
+(an upward-facing wall) and raised to the ear's height, the box's centre if
+none is had; each point's estimate (acoustic_room_estimate) pooled, the
+rays' shares and paths averaged and the decay worked out from them once.
+Returns the points used (0: none, the room left empty) */
+int acoustic_room_bake(const struct acoustic_scene *scene, int cluster, int rays, int bounces,
+	struct acoustic_room *room)
+{
+	const struct acoustic_cluster *box;
+	float points[ACOUSTIC_BAKE_POINTS][3], ear = 1.8f * acoustic_speed_of_sound / 343.0f;
+	int count = 0, k, axis, up = acoustic_up_axis, across = 0, along = up == 2 ? 1 : 2;
+
+	memset(room, 0, sizeof(*room));
+	if (!scene || cluster < 0 || cluster >= scene->cluster_count)
+		return 0;
+	box = &scene->clusters[cluster];
+	for (k = 0; k <= 9 && count < ACOUSTIC_BAKE_POINTS; k++)
+	{
+		float *point = points[count], below[3], fraction;
+		int wall;
+
+		if (k == 9)
+		{
+			/* (the centre, if no floor was found) */
+			if (count)
+				break;
+			for (axis = 0; axis < 3; axis++)
+				point[axis] = 0.5f * (box->minimum[axis] + box->maximum[axis]);
+		}
+		else
+		{
+			static const float grid[3] = { 0.2f, 0.5f, 0.8f };
+
+			point[across] = box->minimum[across] + grid[k % 3] * (box->maximum[across] - box->minimum[across]);
+			point[along] = box->minimum[along] + grid[k / 3] * (box->maximum[along] - box->minimum[along]);
+			point[up] = box->minimum[up] + 0.75f * (box->maximum[up] - box->minimum[up]);
+			memcpy(below, point, sizeof(below));
+			below[up] = box->minimum[up] - ear;
+			wall = acoustic_nearest(scene, point, below, &fraction);
+			if (wall < 0 || scene->triangles[wall].normal[up] < 0.5f)
+				continue;
+			point[up] += (below[up] - point[up]) * fraction;
+			/* (the ear's height, or halfway to the box's top in a low room) */
+			point[up] += fminf(ear, 0.5f * (box->maximum[up] - point[up]));
+		}
+		if (acoustic_cluster_of(scene, point) == cluster)
+			count++;
+	}
+	return acoustic_room_bake_at(scene, (const float (*)[3])points, count, rays, bounces, room);
+}
+
+int acoustic_room_bake_at(const struct acoustic_scene *scene, const float (*points)[3], int count, int rays,
+	int bounces, struct acoustic_room *room)
+{
+	double alpha[ACOUSTIC_BANDS] = { 0.0, 0.0, 0.0 }, path = 0.0, volume = 0.0, open = 0.0;
+	double way[3] = { 0.0, 0.0, 0.0 };
+	int used = 0, k, band;
+
+	memset(room, 0, sizeof(*room));
+	for (k = 0; scene && k < count; k++)
+	{
+		struct acoustic_room one;
+
+		acoustic_room_estimate(scene, points[k], rays, bounces, &one);
+		/* (a point in a solid: no room) */
+		if (one.decay[1] <= 0.0f || one.mean_free_path < 0.3f)
+			continue;
+		for (band = 0; band < ACOUSTIC_BANDS; band++)
+			alpha[band] += one.absorption[band];
+		path += one.mean_free_path;
+		volume += one.volume;
+		open += one.open;
+		/* (survey #8: each point's opening by how open it is) */
+		for (band = 0; band < 3; band++)
+			way[band] += one.open * one.opening[band];
+		used++;
+	}
+	if (!used)
+		return 0;
+	room->rays = rays * used;
+	room->open = (float)(open / used);
+	for (band = 0; band < 3 && open > 0.0; band++)
+		room->opening[band] = (float)(way[band] / open);
+	room->mean_free_path = (float)(path / used);
+	room->volume = (float)(volume / used);
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		double a = alpha[band] / used, loss = -log(fmax(1.0 - a, 1e-6)) + air_absorption[band] * room->mean_free_path;
+
+		room->absorption[band] = (float)a;
+		room->decay[band] = (float)(0.161 * room->mean_free_path / 4.0 / loss);
+		if (band == 1)
+			room->absorption_area = (float)(4.0 * room->volume * loss / room->mean_free_path);
+	}
+	return used;
+}
+
+/* inhouse (survey #3): a key for a scene's bake: its walls, clusters and
+the air (FNV-1a, 64 bits), the bake's version in it */
+unsigned long long acoustic_bake_key(const struct acoustic_scene *scene)
+{
+	unsigned long long key = 1469598103934665603ULL;
+	const unsigned char *bytes;
+	size_t n, size;
+	int part;
+
+	for (part = 0; part < 4; part++)
+	{
+		static const int version = ACOUSTIC_BAKE_VERSION;
+
+		bytes = part == 0 ? (const unsigned char *)scene->triangles : part == 1 ? (const unsigned char *)scene->clusters :
+			part == 2 ? (const unsigned char *)air_absorption : (const unsigned char *)&version;
+		size = part == 0 ? (size_t)scene->triangle_count * sizeof(*scene->triangles) :
+			part == 1 ? (size_t)scene->cluster_count * sizeof(*scene->clusters) :
+			part == 2 ? sizeof(air_absorption) : sizeof(version);
+		for (n = 0; bytes && n < size; n++)
+			key = (key ^ bytes[n]) * 1099511628211ULL;
+	}
+	return key;
 }
 
 /* (inhouse) the listener's room traced: rays from the point bounce
@@ -926,6 +1255,7 @@ void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3
 	float far = acoustic_reflection_range * 4.0f, metres = 343.0f / acoustic_speed_of_sound;
 	float receiver = ACOUSTIC_TRACE_RECEIVER / metres, turn = 6.28318531f * (float)(seed % 997) / 997.0f;
 	long hits = 0, escapes = 0;
+	double way[3] = { 0.0, 0.0, 0.0 }, way_energy = 0.0;
 	unsigned long state = 12345 + seed * 7919;
 	int ray, bounce, band, ended = 0;
 
@@ -954,6 +1284,8 @@ void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3
 			for (k = 0; k < 3; k++)
 				to[k] = from[k] + direction[k] * far;
 			hit = acoustic_nearest(scene, from, to, &fraction);
+			if (hit >= 0 && material_open(scene->triangles[hit].material))
+				hit = -1;
 			if (bounce == 0)
 			{
 				double first = (hit < 0 ? 1.0 : fraction) * far * metres;
@@ -962,6 +1294,10 @@ void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3
 			}
 			if (hit < 0)
 			{
+				/* (survey #8: the way it left, by the energy it kept) */
+				for (k = 0; k < 3; k++)
+					way[k] += (double)energy[1] * direction[k];
+				way_energy += energy[1];
 				escapes++;
 				escapes_first += bounce == 0;
 				for (band = 0; band < ACOUSTIC_BANDS; band++)
@@ -1046,13 +1382,15 @@ void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3
 	room->open = hits + escapes ? (float)escapes / (hits + escapes) : 1.0f;
 	room->mean_free_path = hits ? (float)(travelled / hits) * metres : 0.0f;
 	room->volume = rays ? (float)(volume / rays) : 0.0f;
+	for (band = 0; band < 3 && way_energy > 0.0; band++)
+		room->opening[band] = (float)(way[band] / way_energy);
 	if (!hits || time_total <= 0.0)
 		return;
 	{
 		/* (the rays that ran out of bounces by each bin: the histogram
 		after it is short of them, so made up for; past the time half of
 		them have, it goes on at the rays' rate) */
-		double out[ACOUSTIC_TRACE_BINS], gone = 0.0;
+		double out[ACOUSTIC_TRACE_BINS], gone = 0.0, heard = 0.0;
 		int i, cover_bin = ACOUSTIC_TRACE_BINS;
 
 		memset(out, 0, sizeof(out));
@@ -1110,9 +1448,15 @@ void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3
 				room->edt[band] = room->decay[band];
 			room->c50[band] = schroeder[0] - early > 0.0 ?
 				(float)(10.0 * log10(fmax(early, 1e-30) / (schroeder[0] - early))) : 30.0f;
+			if (band == 1)
+				heard = schroeder[0];
 		}
 		if (room->decay[1] > 0.0f)
 			room->absorption_area = (float)(0.161 * room->volume / room->decay[1]);
+		/* (the area the energy rained back gives: Sabine's field round a
+		receiver of radius r is 4 pi r^2 / A of the sound's) */
+		if (heard > 0.0)
+			room->heard_area = (float)(12.5663706 * ACOUSTIC_TRACE_RECEIVER * ACOUSTIC_TRACE_RECEIVER / heard);
 	}
 }
 
@@ -1121,6 +1465,113 @@ float acoustic_room_diffuse_ratio(const struct acoustic_room *room, float distan
 	if (!room || room->absorption_area <= 0.0f)
 		return 0.0f;
 	return 50.2654825f * distance * distance / room->absorption_area;
+}
+
+void acoustic_room_tail_direction(const struct acoustic_room *room, float direction[3])
+{
+	float share = room ? room->open / ACOUSTIC_OPEN_FROM : 0.0f;
+	int k;
+
+	share = share < 0.0f ? 0.0f : share > 1.0f ? 1.0f : share;
+	for (k = 0; k < 3; k++)
+		direction[k] = room ? ACOUSTIC_DIRECTION_MOST * share * room->opening[k] : 0.0f;
+}
+
+float acoustic_room_openness(float open, int sky, int sheltered)
+{
+	float o = open < 0.0f ? 0.0f : open > 1.0f ? 1.0f : open, t;
+
+	/* (the sky's flag is the cluster's, which may hold a cave as well as a
+	beach: it moves the rays' share a fifth of the way to open; a weather
+	polyhedron, a shelter the designers marked inside it, halves it) */
+	if (sheltered)
+		o *= 0.5f;
+	else if (sky > 0)
+		o = 1.0f - (1.0f - o) * 0.8f;
+	t = (o - ACOUSTIC_OPEN_FROM) / (ACOUSTIC_OPEN_TO - ACOUSTIC_OPEN_FROM);
+	t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+	return t * t * (3.0f - 2.0f * t);
+}
+
+void acoustic_room_open_tail(float gate, float *area, float *decay)
+{
+	float keep = 1.0f - (gate < 0.0f ? 0.0f : gate > 1.0f ? 1.0f : gate);
+
+	if (keep >= 1.0f)
+		return;
+	if (keep < 0.02f)
+	{
+		*area = 0.0f;
+		return;
+	}
+	*area /= keep * keep;
+	*decay *= 0.5f + 0.5f * keep;
+	if (*decay < 0.1f)
+		*decay = 0.1f;
+}
+
+float acoustic_room_open_echo(float gate, float delay, float gain)
+{
+	if (delay <= 0.08f || gate <= 0.0f)
+		return gain;
+	gain *= 1.0f + 0.5f * (gate > 1.0f ? 1.0f : gate);
+	return gain < 1.0f ? gain : 1.0f;
+}
+
+float acoustic_room_decay_most(float volume)
+{
+	float most;
+
+	if (volume <= 1.0f)
+		return 0.0f;
+	most = 0.32f * log10f(volume) - 0.17f;
+	return most > 0.3f ? most : 0.3f;
+}
+
+/* (props: mostly hard, but uneven, so they scatter what they don't absorb;
+a share of the scattered energy is lost to the room's absorbing surfaces
+sooner, counted here as absorption) */
+const float acoustic_furnish_absorption[ACOUSTIC_BANDS] = { 0.10f, 0.20f, 0.25f };
+
+void acoustic_furnish_add(float radius, float area[ACOUSTIC_BANDS])
+{
+	int band;
+
+	if (radius <= 0.0f)
+		return;
+	if (radius > ACOUSTIC_FURNISH_RADIUS)
+		radius = ACOUSTIC_FURNISH_RADIUS;
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+		area[band] += 6.0f * radius * radius * acoustic_furnish_absorption[band];
+}
+
+void acoustic_room_furnish(struct acoustic_room *room, const float area[ACOUSTIC_BANDS])
+{
+	int band;
+
+	if (!room || !area || room->volume <= 0.0f)
+		return;
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		float bare, added, share;
+
+		if (room->decay[band] <= 0.0f || area[band] <= 0.0f)
+			continue;
+		bare = 0.161f * room->volume / room->decay[band];
+		added = area[band] < bare ? area[band] : bare;
+		share = bare / (bare + added);
+		room->decay[band] *= share;
+		room->edt[band] *= share;
+		if (room->absorption[band] > 0.0f && room->absorption[band] < 1.0f)
+			room->absorption[band] = 1.0f - powf(1.0f - room->absorption[band], 1.0f / share);
+		if (band == 1)
+		{
+			if (room->absorption_area > 0.0f)
+				room->absorption_area += added;
+			if (room->heard_area > 0.0f)
+				room->heard_area += added;
+		}
+	}
 }
 
 int acoustic_segment_brute(const struct acoustic_scene *scene, const float from[3], const float to[3])

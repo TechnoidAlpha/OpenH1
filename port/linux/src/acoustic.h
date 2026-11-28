@@ -29,7 +29,11 @@ enum acoustic_material_index
 	ACOUSTIC_METAL_THIN,
 	ACOUSTIC_GLASS,
 	ACOUSTIC_WOOD,
-	ACOUSTIC_MATERIALS
+	ACOUSTIC_MATERIALS,
+	/* (past the count: the sky's surfaces, of no collision material, and
+	invisible ones; in "inhouse" an opening sound leaves by, heard
+	elsewhere as stone) */
+	ACOUSTIC_OPEN = ACOUSTIC_MATERIALS
 };
 
 struct acoustic_material
@@ -96,7 +100,37 @@ struct acoustic_scene
 	/* each portal's four edges' wedges (acoustic_scene_build): at s = -1
 	and +1 (along v), then t = -1 and +1 (along u) */
 	struct acoustic_wedge *wedges;
+	/* inhouse (survey #13): each triangle's wall thickness (metres), from
+	its middle straight in to the solid's far face (acoustic_scene_build);
+	0: not known (a sheet, or past ACOUSTIC_THICKNESS_MOST) */
+	float *thickness;
+	/* (each material's median of them: its typical wall here, 0 none) */
+	float thickness_median[ACOUSTIC_MATERIALS];
 };
+
+/* inhouse (survey #13; the game's leave-out letter k): a wall's
+transmission by its thickness. The materials' table is the level's
+typical wall of that material (typical: the median of its walls 2 m thick
+or less, 32 of them at least; none: no change); a thicker one passes less
+by the mass law
+(6 dB a doubling), a thinner more, at most 6 dB either way (a BSP's walls
+are shells, not solid, so their thickness is only a guide: b40's metal
+walls' median is 0.76 m, its glass's 1.9 m, the frames behind). Glass is
+changed only as a real pane: a real pane
+or sheet (under 5 cm) also passes 3 dB more in the band its coincidence
+frequency falls in (12 Hz m / thickness for glass: 6 mm, 2 kHz), and 3 dB
+less in its physical reference's (acoustic_thickness_reference: a10's
+glass, median 2 cm, is fuller below 800 Hz than the table's 6 mm). The amplitude's factor on the material's
+transmission (1: thickness 0, not known) */
+#define ACOUSTIC_THICKNESS_MOST 4.0f
+extern const float acoustic_thickness_reference[ACOUSTIC_MATERIALS];
+float acoustic_thickness_factor(int material, float thickness, float typical, int band);
+/* the median thickness of each material's walls (0: none known), and their
+count, for the log */
+void acoustic_thickness_medians(const struct acoustic_scene *scene, float median[ACOUSTIC_MATERIALS],
+	int count[ACOUSTIC_MATERIALS]);
+/* (whether acoustic_segment uses it: the game's leave-out k clears it) */
+extern int acoustic_thickness_on;
 
 /* the most portals a way through them crosses (past them, none is found:
 the sound is too far round to be heard) */
@@ -220,9 +254,30 @@ struct acoustic_room
 	and the clarity (dB, the first 50 ms over the rest) by band; decay is
 	then T30 */
 	float edt[ACOUSTIC_BANDS], c50[ACOUSTIC_BANDS];
+	/* (acoustic_room_trace) the absorption area the energy rained back on
+	the point gives (square metres, mid band), escapes lost */
+	float heard_area;
+	/* inhouse (survey #8): the way the room's energy leaves it, as the point
+	sees it: the escaped rays' last legs' directions, each by the energy it
+	still had (mid band), their mean (its length how much they agree: 1 all
+	one way, 0 none escaped or every way alike) */
+	float opening[3];
 };
 void acoustic_room_estimate(const struct acoustic_scene *scene, const float point[3], int rays, int bounces,
 	struct acoustic_room *room);
+/* inhouse (survey #3): a cluster's room baked at the level's load, from up
+to ACOUSTIC_BAKE_POINTS points on its floors at the ear's height, rays
+each (the points used; 0: none); a key for the scene's bake (its walls,
+clusters and air, and ACOUSTIC_BAKE_VERSION), for a local cache */
+#define ACOUSTIC_BAKE_POINTS 6
+#define ACOUSTIC_BAKE_RAYS 2048
+#define ACOUSTIC_BAKE_VERSION 2
+int acoustic_room_bake(const struct acoustic_scene *scene, int cluster, int rays, int bounces,
+	struct acoustic_room *room);
+/* (the same from the points given: the game's, its clusters having no box) */
+int acoustic_room_bake_at(const struct acoustic_scene *scene, const float (*points)[3], int count, int rays,
+	int bounces, struct acoustic_room *room);
+unsigned long long acoustic_bake_key(const struct acoustic_scene *scene);
 /* inhouse: the room round point as heard at it: rays (at most 1024) of
 bounces each from point, their energy rained back on it into a histogram
 by band and time; decay its T30, edt and c50 from Schroeder's integral of
@@ -232,6 +287,59 @@ void acoustic_room_trace(const struct acoustic_scene *scene, const float point[3
 /* the room's reverberant energy over a source's direct energy at a
 distance (metres; a diffuse field, Q 1): 16 pi r^2 / A */
 float acoustic_room_diffuse_ratio(const struct acoustic_room *room, float distance);
+/* inhouse (survey #1, the openness gate; the game's leave-out letter o):
+how open the listener's place is, from the room's share of escaped bounces
+(open, 0 to 1), whether its cluster sees the sky (sky: 1 it does, 0 not, -1
+unknown) and whether a weather polyhedron shelters the point (sheltered:
+1), as the gate it gives the room's late tail: 0, the tail as it is (a
+closed room), to 1, none (open air has no exponential decay, only a few far
+echoes). It rises smoothly between ACOUSTIC_OPEN_FROM and ACOUSTIC_OPEN_TO
+of openness, so a canyon or a courtyard keeps part of its tail (the
+share's own scale: open ground, a floor alone, is 0.67, every ray up gone
+at once and every one down after a bounce; a 30 x 20 m yard 8 m deep 0.36;
+a closed room 0) */
+/* inhouse (survey #8, directional late reverb; the game's leave-out letter
+p): the room's tail heard more from where it opens (a room onto the outside
+rings out through its opening, Triton's "perceived reverb direction"): the
+direction a share of it comes from, its length that share, at most
+ACOUSTIC_DIRECTION_MOST (the rest stays diffuse), the room's opening by
+its openness (open over ACOUSTIC_OPEN_FROM, 1 at most: full where the gate
+begins to quieten the tail; an 18 x 6 x 12 m room open at one end, 0.07,
+half of it): a closed room's tail stays all round */
+#define ACOUSTIC_DIRECTION_MOST 0.5f
+void acoustic_room_tail_direction(const struct acoustic_room *room, float direction[3]);
+#define ACOUSTIC_OPEN_FROM 0.15f
+#define ACOUSTIC_OPEN_TO 0.6f
+float acoustic_room_openness(float open, int sky, int sheltered);
+/* the gated tail: its absorption area grown so its level is (1 - gate) of
+its amplitude (area 0: none left) and its decay shortened by up to half */
+void acoustic_room_open_tail(float gate, float *area, float *decay);
+/* a reflection's gain with the gate: an echo later than 80 ms (a far wall's)
+up to half as loud again, at most 1 (open space's discrete echoes in place
+of the tail) */
+float acoustic_room_open_echo(float gate, float delay, float gain);
+/* inhouse (survey #2; the game's leave-out letter v): the longest decay
+(seconds) a room of this volume (cubic metres) is heard with. Halo's rooms
+are bare shells, their furnishing objects the BSP does not hold, and Eyring's
+decay of a bare steel room (b40's: 5,800 m3, 3.7 s) is a decay no furnished
+room has; the cap is the reverberation time recommended for speech in a
+room of that volume, 0.32 lg V - 0.17 (1.0 s at 5,800 m3, 0.6 s at 250 m3,
+1.4 s at 100,000 m3), 0.3 s at least. 0 or less: no cap */
+float acoustic_room_decay_most(float volume);
+/* inhouse (survey #10; the game's leave-out letter f): a room's furnishing,
+the props the BSP does not hold (scenery, machines, crates: objects). Each
+adds its surface (6 r^2 of its bounding radius r, metres, at most
+ACOUSTIC_FURNISH_RADIUS) times ACOUSTIC_FURNISH_ABSORPTION by band to the
+room's absorption area (acoustic_furnish_add, square metres). The room is
+then heard with it (acoustic_room_furnish): each band's absorption area by
+Sabine, 0.161 V / T, grown by the furnishing's, at most doubled, so its
+decay and early decay shorten by A / (A + furnishing), its loss a bounce
+grows to match (Eyring's), and its absorption areas (the tail's level) take
+the mid band's added area */
+#define ACOUSTIC_FURNISH_RADIUS 2.0f
+extern const float acoustic_furnish_absorption[ACOUSTIC_BANDS];
+void acoustic_furnish_add(float radius, float area[ACOUSTIC_BANDS]);
+void acoustic_room_furnish(struct acoustic_room *room, const float area[ACOUSTIC_BANDS]);
 /* the same by trying every triangle (the tests' reference) */
 int acoustic_segment_brute(const struct acoustic_scene *scene, const float from[3], const float to[3]);
 

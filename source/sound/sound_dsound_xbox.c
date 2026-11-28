@@ -2118,6 +2118,12 @@ void dsound_port_set_channel_acoustic(
 				acoustic.late_area= coupled[3];
 				acoustic.late_decay= coupled[4];
 				acoustic.late_decay_hf= coupled[5];
+				/* inhouse (survey #2): its room's mean free path, its tail's size */
+				acoustic.late_path= coupled[9]>0.f ? coupled[9] : 0.f;
+				/* inhouse (survey #8): where its tail is heard more from */
+				acoustic.late_direction[0]= coupled[10];
+				acoustic.late_direction[1]= coupled[11];
+				acoustic.late_direction[2]= coupled[12];
 				/* its headroom: the tail's first 80 ms (the part the ear
 				sums into the shot's loudness, 1 - 10^(-6 x 0.08 / decay)
 				of the diffuse energy, 16 pi r^2 / A of the direct's, at

@@ -55,6 +55,9 @@ struct world_scene_triangles
 	float *positions;
 	/* count material ids (the collision surface's material index, -1 none) */
 	short *materials;
+	/* count collision surface flags (the surface's: two-sided, invisible,
+	climbable, breakable, bits 0 to 3) */
+	unsigned char *flags;
 	/* the bounds of every vertex: x0 y0 z0, x1 y1 z1 */
 	float bounds[6];
 };

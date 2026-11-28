@@ -155,8 +155,10 @@ static void corner(struct acoustic_scene *scene)
 
 /* a box of a room, one cluster, its six sides 0.1 thick outside it (or
 only its floor: open ground) */
-static void box_room(struct acoustic_scene *scene, const float minimum[3], const float maximum[3], int material,
-	BOOL closed)
+/* (sides: a bit a side, its axis twice its number and 1 its far side;
+the floor bit 2) */
+static void box_room_sides(struct acoustic_scene *scene, const float minimum[3], const float maximum[3], int material,
+	unsigned sides)
 {
 	int side;
 
@@ -167,7 +169,7 @@ static void box_room(struct acoustic_scene *scene, const float minimum[3], const
 		int axis = side / 2, k;
 		float low[3], high[3];
 
-		if (!closed && side != 2)
+		if (!(sides & (1u << side)))
 			continue;
 		for (k = 0; k < 3; k++)
 		{
@@ -183,16 +185,44 @@ static void box_room(struct acoustic_scene *scene, const float minimum[3], const
 	acoustic_scene_build(scene);
 }
 
+static void box_room(struct acoustic_scene *scene, const float minimum[3], const float maximum[3], int material,
+	BOOL closed)
+{
+	box_room_sides(scene, minimum, maximum, material, closed ? 0x3Fu : 0x04u);
+}
+
 /* ---------- the scenes' scripts */
 
 enum { SCENE_WALL, SCENE_DOORWAY, SCENE_CORNER, SCENE_DOOR, SCENE_MATERIALS, SCENE_LEAN, SCENE_CLEAR, SCENE_NEAR, SCENES,
 	/* (held still, for "impulse" alone: a sound at the player in a closed
 	hall, a closed corridor, and on open ground, for the room's response
 	to the player's own sounds) */
-	SCENE_FIRE_HALL = SCENES, SCENE_FIRE_CORRIDOR, SCENE_FIRE_OPEN, SCENES_ALL };
+	SCENE_FIRE_HALL = SCENES, SCENE_FIRE_CORRIDOR, SCENE_FIRE_OPEN, SCENE_BSP,
+	/* (survey #1: a stone yard 30 x 8 x 20 m open to the sky, a sound
+	walking across it; you stand still) */
+	SCENE_YARD,
+	/* (survey #2: a closed room 8 x 3.5 x 6 m of thick metal, b40's
+	small rooms, a sound walking across it; you stand still) */
+	SCENE_METAL_ROOM,
+	/* (survey #3: the stone hall, you walking from its corner to its middle
+	with a sound beside you: the room first heard from the corner, or its
+	bake) */
+	SCENE_HALL_WALK,
+	/* (survey #10: the metal room with six crates in it, which the BSP
+	would not hold: as metal_room, the room heard furnished) */
+	SCENE_FURNISHED_ROOM,
+	/* (survey #13: the shut doorway's thick metal wall, 0.6 m, between
+	you: heard as the level's typical wall (0-3 s, 6-9 s), and in a level
+	whose walls are 0.2 m, a10's, as three times as thick (3-6 s)) */
+	SCENE_THICK_WALL,
+	/* (survey #8: a stone room 18 x 6 x 12 m whose far end (+x) is open,
+	a sound walking across it; you stand still: its tail heard more from
+	the opening) */
+	SCENE_OPEN_SIDE, SCENES_ALL };
 static const char *const scene_names[SCENES_ALL] = { "wall", "doorway", "corner", "door", "materials", "lean", "clear",
-	"near", "fire_hall", "fire_corridor", "fire_open" };
-static const double scene_seconds[SCENES_ALL] = { 9.0, 9.0, 9.0, 9.0, 12.5, 8.0, 4.0, 8.0, 4.0, 4.0, 4.0 };
+	"near", "fire_hall", "fire_corridor", "fire_open", "bsp", "yard", "metal_room", "hall_walk",
+	"furnished_room", "thick_wall", "open_side" };
+static const double scene_seconds[SCENES_ALL] = { 9.0, 9.0, 9.0, 9.0, 12.5, 8.0, 4.0, 8.0, 4.0, 4.0, 4.0, 4.0, 6.0, 6.0, 6.0, 6.0, 9.0, 6.0 };
 
 struct moment
 {
@@ -201,7 +231,13 @@ struct moment
 };
 
 static struct acoustic_scene rooms_open, rooms_shut, corridor, panels[ACOUSTIC_MATERIALS];
-static struct acoustic_scene fire_hall, fire_corridor, fire_open;
+static struct acoustic_scene fire_hall, fire_corridor, fire_open, yard, metal_room, furnished_room, wall_typical,
+	wall_thick, open_side;
+/* (its crates: bounding radii, metres) */
+static const float furnished_crates[6] = { 0.8f, 0.8f, 0.6f, 0.6f, 0.5f, 1.0f };
+/* ("bsp": a level's structure from its dump, bsp_load; the player at bsp_point) */
+static struct acoustic_scene bsp_scene;
+static float bsp_point[3];
 static const int panel_order[ACOUSTIC_MATERIALS] = { ACOUSTIC_STONE, ACOUSTIC_METAL_THICK, ACOUSTIC_WOOD, ACOUSTIC_GLASS,
 	ACOUSTIC_METAL_THIN };
 
@@ -224,6 +260,38 @@ static void scenes_build(void)
 		box_room(&fire_hall, hall_min, hall_max, ACOUSTIC_STONE, TRUE);
 		box_room(&fire_corridor, corridor_min, corridor_max, ACOUSTIC_METAL_THICK, TRUE);
 		box_room(&fire_open, open_min, open_max, ACOUSTIC_STONE, FALSE);
+	}
+	{
+		float yard_min[3] = { -4.92f, 0.0f, -3.28f }, yard_max[3] = { 4.92f, 2.62f, 3.28f };
+
+		box_room_sides(&yard, yard_min, yard_max, ACOUSTIC_STONE, 0x37u);
+	}
+	{
+		float metal_min[3] = { -1.31f, 0.0f, -0.98f }, metal_max[3] = { 1.31f, 1.15f, 0.98f };
+
+		box_room(&metal_room, metal_min, metal_max, ACOUSTIC_METAL_THICK, TRUE);
+		box_room(&furnished_room, metal_min, metal_max, ACOUSTIC_METAL_THICK, TRUE);
+	}
+	{
+		float side_min[3] = { -2.95f, 0.0f, -1.97f }, side_max[3] = { 2.95f, 1.97f, 1.97f };
+
+		box_room_sides(&open_side, side_min, side_max, ACOUSTIC_STONE, 0x3Du);
+	}
+	/* (the levels' typical thick metal walls: none known, so unchanged; and
+	a third of this wall's measured thickness) */
+	two_rooms(&wall_typical, TRUE, ACOUSTIC_METAL_THICK, TRUE);
+	two_rooms(&wall_thick, TRUE, ACOUSTIC_METAL_THICK, TRUE);
+	wall_typical.thickness_median[ACOUSTIC_METAL_THICK] = 0.0f;
+	{
+		float measured = 0.0f;
+
+		for (n = 0; wall_thick.thickness && n < wall_thick.triangle_count; n++)
+		{
+			if (wall_thick.triangles[n].material == ACOUSTIC_METAL_THICK && wall_thick.thickness[n] <= 2.0f &&
+				wall_thick.thickness[n] > measured)
+				measured = wall_thick.thickness[n];
+		}
+		wall_thick.thickness_median[ACOUSTIC_METAL_THICK] = measured / 3.0f;
 	}
 }
 
@@ -293,6 +361,38 @@ static void scene_at(int which, double t, struct moment *moment)
 		moment->scene = which == SCENE_FIRE_HALL ? &fire_hall : which == SCENE_FIRE_CORRIDOR ? &fire_corridor : &fire_open;
 		set3(moment->listener, 0.7f, EAR_HEIGHT, 0.1f);
 		set3(moment->source, 0.7f + 0.5f / 3.048f, EAR_HEIGHT, 0.1f);
+		break;
+	case SCENE_YARD:
+		moment->scene = &yard;
+		set3(moment->listener, -2.0f, EAR_HEIGHT, 0.0f);
+		set3(moment->source, (float)(-1.0 + 4.0 * f), EAR_HEIGHT, (float)(-2.0 + 4.0 * f));
+		break;
+	case SCENE_HALL_WALK:
+		moment->scene = &fire_hall;
+		set3(moment->listener, (float)(-2.7 + 2.7 * f), EAR_HEIGHT, (float)(-2.7 + 2.7 * f));
+		set3(moment->source, (float)(-2.4 + 2.7 * f), EAR_HEIGHT, (float)(-2.7 + 2.7 * f));
+		break;
+	case SCENE_METAL_ROOM:
+	case SCENE_FURNISHED_ROOM:
+		moment->scene = which == SCENE_METAL_ROOM ? &metal_room : &furnished_room;
+		set3(moment->listener, -0.8f, EAR_HEIGHT, 0.0f);
+		set3(moment->source, (float)(-0.4 + 1.4 * f), EAR_HEIGHT, (float)(-0.6 + 1.2 * f));
+		break;
+	case SCENE_OPEN_SIDE:
+		moment->scene = &open_side;
+		set3(moment->listener, -1.5f, EAR_HEIGHT, 0.0f);
+		set3(moment->source, (float)(-2.0 + 3.0 * f), EAR_HEIGHT, (float)(-1.2 + 2.4 * f));
+		break;
+	case SCENE_THICK_WALL:
+		moment->scene = t >= 3.0 && t < 6.0 ? &wall_thick : &wall_typical;
+		set3(moment->listener, -1.2f, EAR_HEIGHT, -1.0f);
+		set3(moment->source, 1.2f, EAR_HEIGHT, -1.0f);
+		break;
+	case SCENE_BSP:
+		/* the player's own sound in a level, half a metre ahead (along x) */
+		moment->scene = &bsp_scene;
+		set3(moment->listener, bsp_point[0], bsp_point[1], bsp_point[2]);
+		set3(moment->source, bsp_point[0] + 0.5f / 3.048f, bsp_point[1], bsp_point[2]);
 		break;
 	default:
 		/* in plain sight */
@@ -421,7 +521,25 @@ static const struct acoustic_room *scene_room(const struct acoustic_scene *scene
 	}
 	if (!room_cached[cluster])
 	{
-		acoustic_room_estimate(scene, point, 128, 16, &room_cache[cluster]);
+		/* (survey #3: inhouse, the cluster's baked room, as the game's;
+		leave-out b, or none baked: from the first point) */
+		if (!acoustic_inhouse || (getenv("HALO_ACOUSTIC_OFF") && strchr(getenv("HALO_ACOUSTIC_OFF"), 'b')) ||
+			!acoustic_room_bake(scene, cluster, ACOUSTIC_BAKE_RAYS, 16, &room_cache[cluster]))
+		{
+			acoustic_room_estimate(scene, point, 128, 16, &room_cache[cluster]);
+		}
+		/* (survey #10: the furnished room's crates, inhouse; leave-out f:
+		bare) */
+		if (scene == &furnished_room && acoustic_inhouse &&
+			!(getenv("HALO_ACOUSTIC_OFF") && strchr(getenv("HALO_ACOUSTIC_OFF"), 'f')))
+		{
+			float area[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f };
+			int n;
+
+			for (n = 0; n < 6; n++)
+				acoustic_furnish_add(furnished_crates[n], area);
+			acoustic_room_furnish(&room_cache[cluster], area);
+		}
 		room_cached[cluster] = 1;
 	}
 	return &room_cache[cluster];
@@ -535,11 +653,23 @@ static void tick(struct sdl_stream *stream, const struct moment *moment, BOOL en
 			int source_cluster = acoustic_cluster_of(moment->scene, moment->source);
 			const struct acoustic_room *own = scene_room(moment->scene, listener_cluster, moment->listener);
 
-			if (own && own->decay[1] > 0.0f && room_shape[0] != own->decay[1])
+			/* (survey #2: the room's decays held to its volume's most, each
+			band by the mid's share, as acoustic_game.c) */
+			float held = 1.0f;
+
+			if (own && own->decay[1] > 0.0f && acoustic_inhouse &&
+				(!getenv("HALO_ACOUSTIC_OFF") || !strchr(getenv("HALO_ACOUSTIC_OFF"), 'v')))
 			{
-				room_shape[0] = own->decay[1];
-				room_shape[1] = own->decay[2];
-				room_shape[2] = own->decay[0];
+				float most = acoustic_room_decay_most(own->volume);
+
+				if (most > 0.0f && own->decay[1] > most)
+					held = most / own->decay[1];
+			}
+			if (own && own->decay[1] > 0.0f && room_shape[0] != own->decay[1] * held)
+			{
+				room_shape[0] = own->decay[1] * held;
+				room_shape[1] = own->decay[2] * held;
+				room_shape[2] = own->decay[0] * held;
 				room_shape[3] = 0.5f;
 				environment_serial++;
 			}
@@ -556,11 +686,40 @@ static void tick(struct sdl_stream *stream, const struct moment *moment, BOOL en
 			}
 			/* inhouse: a sound in the listener's room rings it (the
 			diffuse field, at the level its walls give) */
-			else if (acoustic_inhouse && own && own->decay[1] > 0.0f && own->absorption_area > 0.0f)
+			else if (acoustic_inhouse && own && own->decay[1] > 0.0f && own->absorption_area > 0.0f && !getenv("ACOUSTIC_AB_NOLATE"))
 			{
 				acoustic.late_area = own->absorption_area;
 				acoustic.late_decay = own->decay[1];
 				acoustic.late_decay_hf = own->decay[2] / own->decay[1];
+				/* (survey #2: its decay held to its volume's most, its area
+				grown as much; its mean free path the tail's size, as
+				acoustic_game.c) */
+				if (!getenv("HALO_ACOUSTIC_OFF") || !strchr(getenv("HALO_ACOUSTIC_OFF"), 'v'))
+				{
+					float most = acoustic_room_decay_most(own->volume);
+
+					if (most > 0.0f && acoustic.late_decay > most)
+					{
+						acoustic.late_area *= acoustic.late_decay / most;
+						acoustic.late_decay = most;
+					}
+					acoustic.late_path = own->mean_free_path;
+				}
+				/* (survey #1: an open place's tail gated, its far echoes
+				raised, as acoustic_game.c; no sky flag here) */
+				if (!getenv("HALO_ACOUSTIC_OFF") || !strchr(getenv("HALO_ACOUSTIC_OFF"), 'o'))
+				{
+					float gate = acoustic_room_openness(own->open, -1, 0);
+					int k;
+
+					acoustic_room_open_tail(gate, &acoustic.late_area, &acoustic.late_decay);
+					for (k = 0; k < acoustic.reflection_count; k++)
+						acoustic.reflection_gain[k] = acoustic_room_open_echo(gate, acoustic.reflection_delay[k],
+							acoustic.reflection_gain[k]);
+				}
+				/* (survey #8: heard more from where it opens, as acoustic_game.c) */
+				if (!getenv("HALO_ACOUSTIC_OFF") || !strchr(getenv("HALO_ACOUSTIC_OFF"), 'p'))
+					acoustic_room_tail_direction(own, acoustic.late_direction);
 			}
 			if (getenv("ACOUSTIC_AB_ROOM") && own && own != room_printed && (room_printed = own) != NULL)
 				fprintf(stderr, "room: volume %.0f m3, area %.1f m2, decay %.2f s, mean free path %.2f m, open %.2f\n",
@@ -899,6 +1058,7 @@ static int room_tail_checks(void)
 		int speaker;
 
 		memset(&room_tail, 0, sizeof(room_tail));
+		memset(&room_lines, 0, sizeof(room_lines));
 		memset(echo_bus, 0, sizeof(echo_bus));
 		for (done = 0; done < frames; done += 256)
 		{
@@ -926,6 +1086,216 @@ static int room_tail_checks(void)
 		}
 	}
 	memset(&room_tail, 0, sizeof(room_tail));
+		memset(&room_lines, 0, sizeof(room_lines));
+	memset(echo_bus, 0, sizeof(echo_bus));
+	/* (r9: no flutter: a 3 s tail heard from one direction, its envelope in 2
+	ms blocks from 0.3 to 1.3 s, its smooth decay taken out, correlates with
+	itself at no lag of 16 to 150 ms by more than 0.18; one line alone to a
+	direction, undiffused, was 0.33 at its 40 ms, b40's small metal rooms) */
+	{
+		enum { FLUTTER_BLOCK = 96, FLUTTER_FIRST = 150, FLUTTER_BLOCKS = 500 };
+		static float heard[(FLUTTER_FIRST + FLUTTER_BLOCKS) * FLUTTER_BLOCK];
+		double envelope[FLUTTER_BLOCKS], mean = 0.0, slope = 0.0, middle = (FLUTTER_BLOCKS - 1) * 0.5, spread = 0.0, best = 0.0;
+		unsigned long done, frames = (FLUTTER_FIRST + FLUTTER_BLOCKS) * FLUTTER_BLOCK;
+		int lag, best_lag = 0, k;
+
+		memset(&room_tail, 0, sizeof(room_tail));
+		memset(&room_lines, 0, sizeof(room_lines));
+		memset(echo_bus, 0, sizeof(echo_bus));
+		for (done = 0; done < frames; done += 256)
+		{
+			unsigned long chunk = frames - done < 256 ? frames - done : 256, i;
+
+			if (!done)
+			{
+				room_tail.send[0] = 1.0f;
+				room_tail.sent = TRUE;
+				room_tail.weight = 1.0f;
+				room_tail.log_decay = logf(3.0f);
+				room_tail.log_decay_hf = logf(0.6f);
+			}
+			tail_run(&room_tail, chunk, TRUE);
+			for (i = 0; i < chunk; i++)
+				heard[done + i] = echo_bus[0][i];
+			memset(echo_bus, 0, sizeof(echo_bus));
+		}
+		for (n = 0; n < FLUTTER_BLOCKS; n++)
+		{
+			double sum = 1e-30;
+
+			for (k = 0; k < FLUTTER_BLOCK; k++)
+				sum += (double)heard[(FLUTTER_FIRST + n) * FLUTTER_BLOCK + k] * heard[(FLUTTER_FIRST + n) * FLUTTER_BLOCK + k];
+			envelope[n] = log(sum);
+			mean += envelope[n] / FLUTTER_BLOCKS;
+		}
+		for (n = 0; n < FLUTTER_BLOCKS; n++)
+		{
+			slope += (n - middle) * envelope[n];
+			spread += (n - middle) * (n - middle);
+		}
+		slope /= spread;
+		for (n = 0; n < FLUTTER_BLOCKS; n++)
+			envelope[n] -= mean + slope * (n - middle);
+		for (lag = 8; lag <= 75; lag++)
+		{
+			double together = 0.0, first = 0.0, second = 0.0, r;
+
+			for (n = 0; n + lag < FLUTTER_BLOCKS; n++)
+			{
+				together += envelope[n] * envelope[n + lag];
+				first += envelope[n] * envelope[n];
+				second += envelope[n + lag] * envelope[n + lag];
+			}
+			r = together / sqrt(first * second + 1e-30);
+			if (r > best)
+			{
+				best = r;
+				best_lag = lag;
+			}
+		}
+		printf("the listener's room's tail, 3 s: its envelope's flutter %.2f at %d ms\n", best, best_lag * 2);
+		if (best > 0.18)
+		{
+			printf("FAILED: the room's tail flutters\n");
+			failures++;
+		}
+	}
+	memset(&room_tail, 0, sizeof(room_tail));
+		memset(&room_lines, 0, sizeof(room_lines));
+	memset(echo_bus, 0, sizeof(echo_bus));
+	echo_bus_used = echo_bus_was_used = FALSE;
+	return failures;
+}
+
+/* inhouse (survey #2): the room's tail sized to its room: a small room's
+and a large one's give back the energy sent and decay as asked (within 15%),
+and the small one's echoes are denser in its first 50 ms */
+static int room_sized_checks(void)
+{
+	static const float paths[3] = { 2.5f, 8.5f, 25.0f };
+	static float heard[2 * OUTPUT_RATE];
+	int failures = 0, n;
+	float dense[3];
+
+	if (room_network_off())
+		return 0;
+	for (n = 0; n < 3; n++)
+	{
+		unsigned long frames = 2 * OUTPUT_RATE, done, k;
+		static float energy[2 * OUTPUT_RATE];
+		double total = 0.0, early = 0.0, early4 = 0.0;
+		int speaker;
+		float decay;
+
+		memset(&room_tail, 0, sizeof(room_tail));
+		memset(&room_lines, 0, sizeof(room_lines));
+		memset(echo_bus, 0, sizeof(echo_bus));
+		memset(energy, 0, sizeof(energy));
+		for (done = 0; done < frames; done += 256)
+		{
+			unsigned long chunk = frames - done < 256 ? frames - done : 256;
+
+			if (!done)
+			{
+				room_tail.send[0] = 1.0f;
+				room_tail.sent = TRUE;
+				room_tail.weight = 1.0f;
+				room_tail.log_decay = logf(0.8f);
+				room_tail.log_decay_hf = 0.0f;
+				room_tail.log_path = logf(paths[n]);
+			}
+			tail_run(&room_tail, chunk, TRUE);
+			for (k = 0; k < chunk; k++)
+			{
+				for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+					energy[done + k] += echo_bus[speaker][k] * echo_bus[speaker][k];
+				heard[done + k] = echo_bus[0][k];
+			}
+			memset(echo_bus, 0, sizeof(echo_bus));
+		}
+		for (k = 0; k < frames; k++)
+			total += energy[k];
+		/* (the density: the kurtosis's inverse over 0 to 50 ms, a noise's 1/3) */
+		for (k = 0; k < OUTPUT_RATE / 20; k++)
+		{
+			early += (double)heard[k] * heard[k];
+			early4 += (double)heard[k] * heard[k] * heard[k] * heard[k];
+		}
+		dense[n] = early4 > 0.0 ? (float)(early * early / (early4 * (OUTPUT_RATE / 20))) : 0.0f;
+		decay = decay_fit(energy, frames, 0, 30.0f);
+		printf("the room's tail, a %.1f m mean free path: %.2f dB of the energy sent, T30 %.2f s (asked 0.80), density %.2f\n",
+			paths[n], 10.0 * log10(total), decay, dense[n]);
+		if (fabs(10.0 * log10(total)) > 1.0 || fabsf(decay - 0.8f) > 0.12f)
+		{
+			printf("FAILED: the sized room tail's level or decay\n");
+			failures++;
+		}
+	}
+	if (dense[0] <= dense[2])
+	{
+		printf("FAILED: the small room's tail is no denser than the large one's\n");
+		failures++;
+	}
+	memset(&room_tail, 0, sizeof(room_tail));
+	memset(&room_lines, 0, sizeof(room_lines));
+	memset(echo_bus, 0, sizeof(echo_bus));
+	echo_bus_used = echo_bus_was_used = FALSE;
+	return failures;
+}
+
+/* survey #8: the room's tail sent with a direction, half of it: that
+direction heard most, the energy the same as all round */
+static int room_direction_checks(void)
+{
+	double totals[2], facing = 0.0, others = 0.0;
+	int failures = 0, n;
+
+	if (room_network_off())
+		return 0;
+	for (n = 0; n < 2; n++)
+	{
+		unsigned long frames = OUTPUT_RATE, done, k;
+		int speaker;
+
+		memset(&room_tail, 0, sizeof(room_tail));
+		memset(&room_lines, 0, sizeof(room_lines));
+		memset(echo_bus, 0, sizeof(echo_bus));
+		totals[n] = 0.0;
+		for (done = 0; done < frames; done += 256)
+		{
+			unsigned long chunk = frames - done < 256 ? frames - done : 256;
+
+			room_tail.sent = TRUE;
+			room_tail.weight = 1.0f;
+			room_tail.log_decay = logf(0.6f);
+			room_tail.log_path = logf(8.0f);
+			room_tail.direction[0] = n ? 0.5f : 0.0f;
+			if (!done)
+				room_tail.send[0] = 1.0f;
+			tail_run(&room_tail, chunk, TRUE);
+			for (k = 0; k < chunk; k++)
+				for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+				{
+					double e = (double)echo_bus[speaker][k] * echo_bus[speaker][k];
+
+					totals[n] += e;
+					if (n && speaker == 0)
+						facing += e;
+					else if (n)
+						others += e / 5.0;
+				}
+			memset(echo_bus, 0, sizeof(echo_bus));
+		}
+	}
+	printf("the room's tail half from +x: %.2f dB against all round, +x %.1f dB over each other way\n",
+		10.0 * log10(totals[1] / totals[0]), 10.0 * log10(facing / fmax(others, 1e-30)));
+	if (fabs(10.0 * log10(totals[1] / totals[0])) > 0.5 || facing < 4.0 * others)
+	{
+		printf("FAILED: the directed room tail\n");
+		failures++;
+	}
+	memset(&room_tail, 0, sizeof(room_tail));
+	memset(&room_lines, 0, sizeof(room_lines));
 	memset(echo_bus, 0, sizeof(echo_bus));
 	echo_bus_used = echo_bus_was_used = FALSE;
 	return failures;
@@ -1367,6 +1737,303 @@ static int room_checks(void)
 /* the map's air: ISO 9613-1 gives air_decibels' own figures at 20 C and
 50%, damper or colder air absorbs as the standard's tables do, and only
 inhouse hears it */
+/* r9 inhouse: a sky (ACOUSTIC_OPEN: the collision's surfaces of no material,
+and invisible ones) is an opening: a yard under it traces and estimates as
+one with nothing over it (within 10%: that one keeps its walls' rims over the
+lid's line), its energy gone (c10's sky lid, 44 units up, had outdoors heard
+as a 4 s room); with stone over it the yard rings longer; and elsewhere
+("enhanced") the sky is still the stone it was */
+/* inhouse (survey #3): a cluster's bake is steadier than a room heard from
+one point: the metal room's and the hall's from several points on the
+floor, against 128-ray estimates from six points in each (the game's S5);
+the bake's mid decay within the points' spread and within 10% of a 4096-ray
+estimate from the middle, from four points at least; its key the same for
+the same scene, another for another */
+static int bake_checks(void)
+{
+	static const char *names[2] = { "metal room", "stone hall" };
+	struct acoustic_scene *scenes[2] = { &metal_room, &fire_hall };
+	int failures = 0, n, k;
+
+	for (n = 0; n < 2; n++)
+	{
+		const struct acoustic_cluster *box = &scenes[n]->clusters[0];
+		struct acoustic_room baked, one;
+		float least = 1e9f, most = 0.0f, middle[3];
+		double started = seconds_now();
+		int points = acoustic_room_bake(scenes[n], 0, ACOUSTIC_BAKE_RAYS, 16, &baked);
+		double took = 1000.0 * (seconds_now() - started);
+
+		for (k = 0; k < 6; k++)
+		{
+			float point[3];
+
+			point[0] = box->minimum[0] + (0.15f + 0.14f * k) * (box->maximum[0] - box->minimum[0]);
+			point[1] = EAR_HEIGHT;
+			point[2] = box->minimum[2] + (0.85f - 0.13f * k) * (box->maximum[2] - box->minimum[2]);
+			acoustic_room_estimate(scenes[n], point, 128, 16, &one);
+			least = fminf(least, one.decay[1]);
+			most = fmaxf(most, one.decay[1]);
+		}
+		for (k = 0; k < 3; k++)
+			middle[k] = 0.5f * (box->minimum[k] + box->maximum[k]);
+		middle[1] = EAR_HEIGHT;
+		acoustic_room_estimate(scenes[n], middle, 4096, 16, &one);
+		printf("the %s's bake: %d points, mid decay %.2f s (128-ray points %.2f to %.2f; 4096 rays %.2f), "
+			"mean free path %.2f, %.0f ms\n", names[n], points, baked.decay[1], least, most, one.decay[1],
+			baked.mean_free_path, took);
+		if (points < 4 || baked.decay[1] < least * 0.97f || baked.decay[1] > most * 1.03f ||
+			fabsf(baked.decay[1] / one.decay[1] - 1.0f) > 0.10f)
+		{
+			printf("FAILED: the bake\n");
+			failures++;
+		}
+	}
+	if (acoustic_bake_key(&metal_room) != acoustic_bake_key(&metal_room) ||
+		acoustic_bake_key(&metal_room) == acoustic_bake_key(&fire_hall))
+	{
+		printf("FAILED: the bake's key\n");
+		failures++;
+	}
+	return failures;
+}
+
+/* survey #10: furnishing shortens a room's decay by its share of the
+absorption area, at most by half, and leaves a bare room as it is */
+static int furnish_checks(void)
+{
+	struct acoustic_room bare, furnished, empty, crowded;
+	float area[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f }, none[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f };
+	float huge[ACOUSTIC_BANDS] = { 1e6f, 1e6f, 1e6f }, capped[ACOUSTIC_BANDS] = { 0.0f, 0.0f, 0.0f };
+	int failures = 0, n, band;
+
+	for (n = 0; n < 6; n++)
+		acoustic_furnish_add(furnished_crates[n], area);
+	acoustic_furnish_add(5.0f, capped);
+	if (fabsf(area[1] - 6.0f * 3.25f * acoustic_furnish_absorption[1]) > 1e-3f ||
+		fabsf(capped[1] - 6.0f * ACOUSTIC_FURNISH_RADIUS * ACOUSTIC_FURNISH_RADIUS * acoustic_furnish_absorption[1]) > 1e-3f)
+	{
+		printf("FAILED: the furnishing's area (%.2f, capped %.2f)\n", area[1], capped[1]);
+		failures++;
+	}
+	float speed = acoustic_speed_of_sound;
+
+	/* (the game's units: the room 8 x 3.5 x 6 m) */
+	acoustic_speed_of_sound = 112.5f;
+	acoustic_room_bake(&metal_room, 0, ACOUSTIC_BAKE_RAYS, 16, &bare);
+	acoustic_speed_of_sound = speed;
+	furnished = empty = crowded = bare;
+	acoustic_room_furnish(&furnished, area);
+	acoustic_room_furnish(&empty, none);
+	acoustic_room_furnish(&crowded, huge);
+	printf("the metal room furnished: mid decay %.2f -> %.2f s (area %.1f -> %.1f m2, loss a bounce %.3f -> %.3f); "
+		"crowded %.2f s\n", bare.decay[1], furnished.decay[1], bare.absorption_area, furnished.absorption_area,
+		bare.absorption[1], furnished.absorption[1], crowded.decay[1]);
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		float share = 0.161f * bare.volume / bare.decay[band];
+
+		share /= share + fminf(area[band], share);
+		if (fabsf(furnished.decay[band] / bare.decay[band] - share) > 1e-3f ||
+			fabsf(furnished.edt[band] / bare.edt[band] - share) > 1e-3f || furnished.absorption[band] <= bare.absorption[band] ||
+			empty.decay[band] != bare.decay[band] || fabsf(crowded.decay[band] / bare.decay[band] - 0.5f) > 1e-3f)
+		{
+			printf("FAILED: the furnished room, band %d\n", band);
+			failures++;
+		}
+	}
+	if (furnished.absorption_area <= bare.absorption_area || furnished.decay[1] > 0.9f * bare.decay[1])
+	{
+		printf("FAILED: the furnished room's level and decay\n");
+		failures++;
+	}
+	return failures;
+}
+
+/* survey #13: a wall's thickness measured through it, and the mass law
+and coincidence on its transmission */
+static int thickness_checks(void)
+{
+	struct acoustic_scene wall;
+	float minimum[3] = { -0.1f, 0.0f, -2.0f }, maximum[3] = { 0.1f, 1.0f, 2.0f }, speed = acoustic_speed_of_sound;
+	float through = 0.0f, high, mid;
+	int failures = 0, n, found = 0;
+
+	acoustic_speed_of_sound = 112.5f;
+	memset(&wall, 0, sizeof(wall));
+	acoustic_scene_add_box(&wall, minimum, maximum, ACOUSTIC_STONE);
+	acoustic_scene_build(&wall);
+	acoustic_speed_of_sound = speed;
+	for (n = 0; n < wall.triangle_count; n++)
+	{
+		if (fabsf(wall.triangles[n].normal[0]) > 0.9f && wall.thickness)
+		{
+			through += wall.thickness[n];
+			found++;
+		}
+	}
+	through = found ? through / found : 0.0f;
+	high = acoustic_thickness_factor(ACOUSTIC_GLASS, 0.003f, 0.006f, 2);
+	mid = acoustic_thickness_factor(ACOUSTIC_GLASS, 0.003f, 0.006f, 1);
+	printf("a stone wall 0.2 units thick measured %.3f m through; 3 mm glass by 6 mm's: mid x%.2f, high x%.2f\n",
+		through, mid, high);
+	if (found != 4 || fabsf(through - 0.2f * 3.048f) > 0.01f)
+	{
+		printf("FAILED: the wall's thickness\n");
+		failures++;
+	}
+	if (acoustic_thickness_factor(ACOUSTIC_STONE, 0.0f, 0.5f, 1) != 1.0f ||
+		fabsf(acoustic_thickness_factor(ACOUSTIC_STONE, 0.5f, 0.5f, 1) - 1.0f) > 1e-5f ||
+		fabsf(acoustic_thickness_factor(ACOUSTIC_STONE, 1.0f, 0.5f, 1) - 0.5f) > 1e-5f ||
+		fabsf(acoustic_thickness_factor(ACOUSTIC_STONE, 3.0f, 0.5f, 1) - 0.5f) > 1e-5f ||
+		fabsf(acoustic_thickness_factor(ACOUSTIC_STONE, 0.25f, 0.5f, 0) - 2.0f) > 1e-5f ||
+		fabsf(acoustic_thickness_factor(ACOUSTIC_GLASS, 0.006f, 0.006f, 1) - 1.0f) > 1e-5f ||
+		fabsf(high - 2.0f * 1.41f) > 1e-3f || fabsf(mid - 2.0f / 1.41f) > 1e-3f)
+	{
+		printf("FAILED: the thickness's factor\n");
+		failures++;
+	}
+	acoustic_scene_dispose(&wall);
+	return failures;
+}
+
+/* survey #8: a room open at one end leaves by it; a closed one's tail
+stays all round */
+static int opening_checks(void)
+{
+	struct acoustic_scene room, shut;
+	float minimum[3] = { -2.95f, 0.0f, -1.97f }, maximum[3] = { 2.95f, 1.97f, 1.97f }, centre[3] = { 0.0f, EAR_HEIGHT, 0.0f };
+	float way[3], none[3];
+	struct acoustic_room heard;
+	int failures = 0;
+
+	box_room_sides(&room, minimum, maximum, ACOUSTIC_STONE, 0x3Du);
+	box_room_sides(&shut, minimum, maximum, ACOUSTIC_STONE, 0x3Fu);
+	acoustic_room_estimate(&room, centre, 2048, 16, &heard);
+	acoustic_room_tail_direction(&heard, way);
+	printf("a room open at its +x end: opening %.2f %.2f %.2f (open %.2f), its tail's share that way %.2f\n",
+		heard.opening[0], heard.opening[1], heard.opening[2], heard.open, sqrtf(dot(way, way)));
+	if (heard.opening[0] < 0.5f || fabsf(heard.opening[1]) > 0.25f || fabsf(heard.opening[2]) > 0.25f ||
+		sqrtf(dot(way, way)) < 0.05f || sqrtf(dot(way, way)) > ACOUSTIC_DIRECTION_MOST + 1e-5f)
+	{
+		printf("FAILED: the open room's opening\n");
+		failures++;
+	}
+	acoustic_room_estimate(&shut, centre, 2048, 16, &heard);
+	acoustic_room_tail_direction(&heard, none);
+	printf("the same room closed: its tail's share any way %.4f (open %.4f)%c", sqrtf(dot(none, none)), heard.open, 10);
+	if (sqrtf(dot(none, none)) > 0.01f)
+	{
+		printf("FAILED: a closed room's tail has a direction\n");
+		failures++;
+	}
+	acoustic_scene_dispose(&room);
+	acoustic_scene_dispose(&shut);
+	return failures;
+}
+
+static int sky_checks(void)
+{
+	static const float yard[2][3] = { { 0.0f, 0.0f, 0.0f }, { 30.0f, 20.0f, 8.0f } };
+	static const int lids[3] = { ACOUSTIC_OPEN, -1, ACOUSTIC_STONE };
+	struct acoustic_room traced[3], estimated[3], enhanced[2];
+	float point[3] = { 9.3f, 7.4f, 1.6f };
+	int failures = 0, n, band, saved = acoustic_inhouse;
+
+	acoustic_speed_of_sound = 343.0f;
+	for (n = 0; n < 3; n++)
+	{
+		struct acoustic_scene scene;
+		int walls[6] = { ACOUSTIC_METAL_THICK, ACOUSTIC_METAL_THICK, ACOUSTIC_STONE, ACOUSTIC_STONE, ACOUSTIC_STONE,
+			lids[n] };
+
+		shoebox(&scene, yard, walls);
+		acoustic_inhouse = 1;
+		acoustic_room_trace(&scene, point, 256, 6, 7, &traced[n]);
+		acoustic_room_estimate(&scene, point, 128, 16, &estimated[n]);
+		if (n != 1)
+		{
+			acoustic_inhouse = 0;
+			acoustic_room_estimate(&scene, point, 128, 16, &enhanced[n / 2]);
+		}
+		acoustic_scene_dispose(&scene);
+	}
+	acoustic_inhouse = saved;
+	for (n = 0; n < 3; n++)
+	{
+		printf("sky: yard under %s: traced T30 %.2f %.2f %.2f open %.2f | estimate %.2f %.2f %.2f open %.2f\n",
+			n == 0 ? "the sky" : n == 1 ? "nothing" : "stone", traced[n].decay[0], traced[n].decay[1],
+			traced[n].decay[2], traced[n].open, estimated[n].decay[0], estimated[n].decay[1], estimated[n].decay[2],
+			estimated[n].open);
+	}
+	for (band = 0; band < ACOUSTIC_BANDS; band++)
+	{
+		if (fabsf(traced[0].decay[band] - traced[1].decay[band]) > 0.10f * traced[1].decay[band] ||
+			fabsf(estimated[0].decay[band] - estimated[1].decay[band]) > 0.10f * estimated[1].decay[band])
+		{
+			printf("FAILED: the sky not an opening (band %d)\n", band);
+			failures++;
+		}
+		if (traced[2].decay[band] < 1.5f * traced[0].decay[band])
+		{
+			printf("FAILED: a stone lid no longer than the sky (band %d)\n", band);
+			failures++;
+		}
+		if (enhanced[0].decay[band] != enhanced[1].decay[band])
+		{
+			printf("FAILED: the sky not stone in \"enhanced\" (band %d)\n", band);
+			failures++;
+		}
+	}
+	if (traced[0].open < 0.3f || estimated[0].open < 0.3f)
+	{
+		printf("FAILED: the sky's yard not open\n");
+		failures++;
+	}
+	/* (survey #1: the openness gate: the open yard's tail half gone (a
+	courtyard keeps some), open ground's all, the stone-lidded one's kept whole; the sky's flag opens a half-open place
+	further, a weather polyhedron's shelter closes it) */
+	{
+		float open_gate = acoustic_room_openness(estimated[0].open, -1, 0);
+		float shut_gate = acoustic_room_openness(estimated[2].open, -1, 0);
+		float area = 100.0f, decay = 2.0f, half = acoustic_room_openness(0.5f, -1, 0);
+
+		printf("sky: openness gate: open yard %.2f (open %.2f), stone lid %.2f (open %.2f); at 0.5 open %.2f, "
+			"with the sky %.2f, sheltered %.2f\n", open_gate, estimated[0].open, shut_gate, estimated[2].open, half,
+			acoustic_room_openness(0.5f, 1, 0), acoustic_room_openness(0.5f, 1, 1));
+		if (open_gate < 0.3f || open_gate > 0.7f || shut_gate > 0.05f || acoustic_room_openness(0.67f, -1, 0) < 0.99f)
+		{
+			printf("FAILED: the openness gate (open yard %.2f, stone lid %.2f)\n", open_gate, shut_gate);
+			failures++;
+		}
+		if (!(acoustic_room_openness(0.5f, 1, 0) > half && acoustic_room_openness(0.5f, 1, 1) < half))
+		{
+			printf("FAILED: the sky's flag or the shelter not heard in the gate\n");
+			failures++;
+		}
+		acoustic_room_open_tail(0.0f, &area, &decay);
+		if (area != 100.0f || decay != 2.0f)
+		{
+			printf("FAILED: a closed room's tail gated\n");
+			failures++;
+		}
+		acoustic_room_open_tail(0.5f, &area, &decay);
+		if (fabsf(area - 400.0f) > 0.1f || fabsf(decay - 1.5f) > 1e-3f)
+		{
+			printf("FAILED: the half-gated tail (area %.1f, decay %.2f)\n", area, decay);
+			failures++;
+		}
+		acoustic_room_open_tail(1.0f, &area, &decay);
+		if (area != 0.0f || acoustic_room_open_echo(1.0f, 0.05f, 0.4f) != 0.4f ||
+			fabsf(acoustic_room_open_echo(1.0f, 0.2f, 0.4f) - 0.6f) > 1e-6f)
+		{
+			printf("FAILED: the open place's tail or its far echoes\n");
+			failures++;
+		}
+	}
+	return failures;
+}
+
 static int air_checks(void)
 {
 	static const float frequencies[ACOUSTIC_BANDS] = { 500.0f, 2000.0f, 5000.0f };
@@ -1603,10 +2270,17 @@ static int checks(void)
 	failures += echo_checks();
 #endif
 	failures += room_checks();
+	failures += sky_checks();
+	failures += bake_checks();
+	failures += furnish_checks();
+	failures += thickness_checks();
+	failures += opening_checks();
 	failures += air_checks();
 #if defined(COUPLED_LINES) && defined(HAVE_ACOUSTIC_SETTER)
 	failures += coupled_checks();
 	failures += room_tail_checks();
+	failures += room_sized_checks();
+	failures += room_direction_checks();
 #endif
 #ifdef NEAR_FIELD_DISTANCES
 	failures += near_checks();
@@ -2324,8 +2998,141 @@ static int bend(void)
 	return 0;
 }
 
+/* ("bsp": a structure's triangles as the game takes them, from its dump,
+HALO_ACOUSTIC_DUMP: "AD01", the count, each triangle's 9 floats, acoustic
+material, collision material and surface flags; one cluster round it all) */
+
+static int bsp_load(const char *path)
+{
+	FILE *file = fopen(path, "rb");
+	char magic[4];
+	long count = 0, n;
+
+	if (!file || fread(magic, 1, 4, file) != 4 || memcmp(magic, "AD01", 4) || fread(&count, sizeof(long), 1, file) != 1)
+	{
+		fprintf(stderr, "%s: not a dump\n", path);
+		return 0;
+	}
+	for (n = 0; n < count; n++)
+	{
+		float p[9];
+		signed char material;
+		short collision;
+		unsigned char flags;
+
+		if (fread(p, sizeof(float), 9, file) != 9 || fread(&material, 1, 1, file) != 1 ||
+			fread(&collision, sizeof(short), 1, file) != 1 || fread(&flags, 1, 1, file) != 1)
+			break;
+		/* (acoustic_game_material's openings, for dumps made before them) */
+		acoustic_scene_add_triangle(&bsp_scene, p, p + 3, p + 6,
+			(collision < 0 || (flags & 2)) && !getenv("ACOUSTIC_AB_SKYSTONE") ? ACOUSTIC_OPEN : material);
+	}
+	fclose(file);
+	{
+		float low[3] = { -1e5f, -1e5f, -1e5f }, high[3] = { 1e5f, 1e5f, 1e5f };
+
+		acoustic_scene_add_cluster(&bsp_scene, low, high);
+	}
+	acoustic_scene_build(&bsp_scene);
+	acoustic_speed_of_sound = 343.0f / 3.048f;
+	acoustic_reflection_range = 30.0f / 3.048f;
+	return n == count;
+}
+
+/* bsp <dump> rooms x y z ...: at each point (world units) the traced room
+(8 traces, as the game's: 256 rays x 6 bounces) and the cluster's estimate
+(128 x 16) */
+static int bsp_rooms(int count, char **points)
+{
+	int n, seed, band;
+
+	acoustic_inhouse = 1;
+	printf("point\tT30 low mid high (8 traces' median)\tEDT mid\tC50 mid\topen\tmfp m\tvolume m3\t| estimate decay "
+		"low mid high\topen\tmfp\tarea m2\n");
+	for (n = 0; n + 2 < count; n += 3)
+	{
+		float point[3] = { (float)atof(points[n]), (float)atof(points[n + 1]), (float)atof(points[n + 2]) };
+		struct acoustic_room traced[8], estimate;
+		float decay[ACOUSTIC_BANDS][8];
+
+		for (seed = 0; seed < 8; seed++)
+		{
+			acoustic_room_trace(&bsp_scene, point, 256, 6, (unsigned long)seed + 1, &traced[seed]);
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+			{
+				int k = seed;
+
+				/* (sorted as they come) */
+				while (k > 0 && decay[band][k - 1] > traced[seed].decay[band])
+				{
+					decay[band][k] = decay[band][k - 1];
+					k--;
+				}
+				decay[band][k] = traced[seed].decay[band];
+			}
+		}
+		acoustic_room_estimate(&bsp_scene, point, 128, 16, &estimate);
+		printf("%.1f %.1f %.1f\t%.2f %.2f %.2f\t%.2f\t%.1f\t%.2f\t%.1f\t%.0f\t| %.2f %.2f %.2f\t%.2f\t%.1f\t%.0f\t| %.0f %.0f\n", point[0],
+			point[1], point[2], decay[0][4], decay[1][4], decay[2][4], traced[0].edt[1], traced[0].c50[1],
+			traced[0].open, traced[0].mean_free_path, traced[0].volume, estimate.decay[0], estimate.decay[1],
+			estimate.decay[2], estimate.open, estimate.mean_free_path, estimate.absorption_area, traced[0].absorption_area,
+			traced[0].heard_area);
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 4 && !strcmp(argv[1], "bsp"))
+	{
+		if (argc >= 9 && !strcmp(argv[3], "impulse"))
+		{
+			/* bsp <dump> impulse x y z mode out.wav: the player's click there and what follows */
+			unsigned long frames, from = OUTPUT_RATE - OUTPUT_RATE / 20;
+			float *output;
+
+			scenes_build();
+			if (!bsp_load(argv[2]))
+				return 2;
+			set3(bsp_point, (float)atof(argv[4]), (float)atof(argv[5]), (float)atof(argv[6]));
+			impulse_time = 0.0;
+			acoustic_inhouse = !strcmp(argv[7], "inhouse");
+			output = scene_render(SCENE_BSP, strcmp(argv[7], "xbox") != 0, &frames);
+			return wav_write(argv[8], output + from * 2, frames - from, 1.0f);
+		}
+		if (!bsp_load(argv[2]))
+			return 2;
+		if (!strcmp(argv[3], "rooms"))
+			return bsp_rooms(argc - 4, argv + 4);
+		/* (survey #3: every cluster baked, its time; then each point's
+		cluster's bake beside a 128-ray estimate from the point) */
+		if (!strcmp(argv[3], "bake"))
+		{
+			double started = seconds_now();
+			int cluster, k, baked = 0;
+			struct acoustic_room *rooms = calloc((size_t)bsp_scene.cluster_count + 1, sizeof(*rooms));
+
+			for (cluster = 0; cluster < bsp_scene.cluster_count; cluster++)
+				baked += acoustic_room_bake(&bsp_scene, cluster, ACOUSTIC_BAKE_RAYS, 16, &rooms[cluster]) > 0;
+			printf("baked %d of %d clusters in %.1f s, key %016llx\n", baked, bsp_scene.cluster_count,
+				seconds_now() - started, acoustic_bake_key(&bsp_scene));
+			for (k = 4; k + 2 < argc; k += 3)
+			{
+				float point[3] = { (float)atof(argv[k]), (float)atof(argv[k + 1]), (float)atof(argv[k + 2]) };
+				struct acoustic_room one;
+
+				cluster = acoustic_cluster_of(&bsp_scene, point);
+				acoustic_room_estimate(&bsp_scene, point, 128, 16, &one);
+				if (cluster >= 0)
+					printf("%.1f %.1f %.1f: cluster %d baked decay %.2f mfp %.1f open %.2f volume %.0f | point %.2f mfp %.1f open %.2f volume %.0f\n",
+						point[0], point[1], point[2], cluster, rooms[cluster].decay[1], rooms[cluster].mean_free_path,
+						rooms[cluster].open, rooms[cluster].volume, one.decay[1], one.mean_free_path, one.open, one.volume);
+			}
+			free(rooms);
+			return 0;
+		}
+		return 2;
+	}
 	if (argc >= 5 && !strcmp(argv[1], "scene"))
 	{
 		unsigned long frames, n;
