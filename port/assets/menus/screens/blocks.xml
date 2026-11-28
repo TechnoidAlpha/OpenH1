@@ -129,6 +129,16 @@ picture, the line, the words for no rows) -->
 		<on event="start" run="port screen do"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
+	<!-- a tab of tabs drawn as folders (style="folder"): no picture, the
+	current one's outline drawn (menu_screen_tall.inc's tall_tabs_draw); its
+	words from its left (text_x and the words' own 2 in: TALL_FOLDER_PAD),
+	its box as wide as the folder with its dot's room, all of it a click on
+	the tab -->
+	<widget name="screens/folder_tab" type="text" width="86" height="22" font="ui\small_ui" color="#FF2896FF" align="left" text_x="10" text_y="2">
+		<on event="a" run="port screen do"/>
+		<on event="start" run="port screen do"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
 	<widget name="screens/chip" type="text" width="92" height="52" bitmap="main_menu/parts/chip_92x52" font="ui\small_ui" color="#FF2896FF" align="center" text_y="19">
 		<on event="a" run="port screen do"/>
 		<on event="start" run="port screen do"/>

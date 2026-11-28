@@ -528,7 +528,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 
 	if (parent_element == _element_screen && !strcmp(name, "tabs"))
 	{
-		static char const *const names[] = { "id", "current", "if", "when", NULL };
+		static char const *const names[] = { "id", "current", "if", "when", "style", "marked", NULL };
 
 		*element = _element_tabs;
 		attributes_read(reader, name, attributes, names, values);
@@ -540,14 +540,21 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			screen->blocks[block].value = values[1];
 			screen->blocks[block].condition = values[2];
 			screen->blocks[block].when = values[3];
+			screen->blocks[block].marked = values[5];
 			if (values[1])
 				binding_check(reader, values[1]);
+			if (!reader->failed && values[4] && strcmp(values[4], "stock") && strcmp(values[4], "folder"))
+				reader_problem(reader, "a <tabs>' style is stock or folder", NULL);
+			if (values[4] && !strcmp(values[4], "folder"))
+				screen->blocks[block].style = MENU_SCREEN_STYLE_FOLDER;
+			if (!reader->failed && values[5])
+				binding_check(reader, values[5]);
 			shown_check(reader, values[2], values[3]);
 		}
 	}
 	else if (parent_element == _element_tabs && !strcmp(name, "tab"))
 	{
-		static char const *const names[] = { "id", "label", "do", "when", NULL };
+		static char const *const names[] = { "id", "label", "do", "when", "if", NULL };
 
 		*element = _element_tab;
 		attributes_read(reader, name, attributes, names, values);
@@ -560,6 +567,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			tab->label = values[1];
 			tab->action = values[2];
 			tab->when = values[3];
+			tab->condition = values[4];
 			if (!tab->id || !tab->id[0])
 				reader_problem(reader, "<tab> has no id", NULL);
 			else if (!tab->label || !tab->label[0])
@@ -569,7 +577,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			text_attribute_check(reader, tab->label);
 			if (!reader->failed)
 				action_check(reader, tab->action);
-			shown_check(reader, NULL, tab->when);
+			shown_check(reader, tab->condition, tab->when);
 		}
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "table"))
