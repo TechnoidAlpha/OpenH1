@@ -1079,6 +1079,13 @@ PAGES = {
             ("RESAMPLER", "audio.resampler", [("XBOX", "xbox"), ("CLEAN", "sinc"), ("CLASSIC", "linear")],
              "How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; "
              "Classic is brighter but harsher. Xbox and Classic cost a little less.", None),
+            # (port/linux/game/acoustic_game.c's prebake; dimmed unless
+            # audio.propagation is "inhouse": settings_condition_term's
+            # inhouse_heard)
+            ("PRE-BAKE BEFORE PLAY", "audio.inhouse_prebake", ON_OFF,
+             "In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right "
+             "from the first second.|The load waits for it the first time: seconds on a fast processor, up to "
+             "two minutes on a slow one. After that it is read from disk.", None),
         ],
     },
     VOICE_CHAT[0]: {
@@ -3009,6 +3016,9 @@ SETTINGS_ROW_ENABLED = {
     # (the headshot indicator's dot is in the high-res reticles: Interface's
     # HIGH-RES HUD, menu_functions.c's high_res_hud_on)
     "headshot_indicator": "high_res_hud_on",
+    # (audio.inhouse_prebake: only "inhouse" bakes: settings_condition_term's inhouse_heard;
+    # a GOAT feature on a stock page)
+    "inhouse_prebake": "inhouse_heard+goat_menus",
 }
 
 
