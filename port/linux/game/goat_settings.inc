@@ -20,8 +20,12 @@ change is kept as the pages keep theirs (settings_pending), the header saying
 how many. A page opened from here has the changes kept as it opened, and
 coming back puts back those it did not write. Y (APPLY) writes them, as a
 page's OK does, the profile edited still; B lets go of them and leaves
-Settings, as Settings' Cancel does. An APPLY that changes the display asks
-KEEP or REVERT over it (goat_keep_revert.inc). */
+Settings, as Settings' Cancel does, but with changes waiting it asks first
+(screens/goat_leave.xml: SAVE, DISCARD or CANCEL). An APPLY that changes the
+display asks KEEP or REVERT over it (goat_keep_revert.inc). CHANGES (View)
+opens the changes waiting as rows (the row source goat.changes,
+screens/goat_changes.xml): A lets go of one, REVERT ALL and SAVE ALL ask
+first (screens/goat_revert_all.xml, screens/goat_save_all.xml). */
 
 /* (menu_tags.c's: a screen opened from a widget, and the history's last
 gone back to) */
@@ -82,6 +86,9 @@ static struct
 	char kept_stored[SETTINGS_PENDING_COUNT][80];
 	short kept_count;
 	long profile_index;
+	/* (the changes' table, screens/goat_changes.xml: its first row and the
+	one chosen) */
+	short changes_first, changes_chosen;
 } goat;
 
 /* whether the hand-written screen takes Settings' place (menu_screen.c's
@@ -678,6 +685,162 @@ struct menu_table_source const pc_menu_goat_source =
 
 #include "goat_keep_revert.inc"
 
+/* ---- the row source goat.changes (screens/goat_changes.xml): the changes
+waiting, a row each in settings_pending's order */
+
+/* a change's row: its setting's on the first tab that lists it (FALSE where
+none does: a page's own, shown by its setting's name and value) */
+static boolean goat_pending_row(short pending, struct goat_row *listed)
+{
+	struct halo_menu_model const *model = menu_engine_model();
+	char name[32];
+	short tab;
+	long index;
+
+	if (!model || pending < 0 || pending >= settings_pending.count)
+		return FALSE;
+	for (tab = 0; tab < GOAT_TAB_COUNT; tab++)
+	{
+		struct halo_menu_model_screen const *screen;
+
+		snprintf(name, sizeof(name), "goat/%s", goat_tab_ids[tab]);
+		screen = goat_model_screen(name);
+		for (index = 0; screen && index < screen->row_count; index++)
+		{
+			struct halo_menu_model_row const *row = &model->rows[screen->first_row + index];
+			struct halo_menu_model_screen const *page;
+			struct halo_menu_model_row const *shown;
+
+			if (!row->kind || strcmp(row->kind, "ref"))
+				continue;
+			page = goat_model_screen(row->open);
+			shown = goat_model_row(page, row->key);
+			if (shown && shown->label && shown->setting &&
+				!strcmp(shown->setting, settings_pending.entries[pending].name))
+			{
+				listed->page = page;
+				listed->row = shown;
+				listed->heading = NULL;
+				return TRUE;
+			}
+		}
+	}
+	return FALSE;
+}
+
+static void goat_changes_update(struct menu_table_view *view)
+{
+	short count = settings_pending.count;
+	short shown = view->shown;
+	short focused = view->focused;
+
+	if (focused != NONE && focused == shown - 1 && goat.changes_first + shown < count && list_scrolls_at_end())
+	{
+		goat.changes_first++;
+		view->focus = --focused;
+	}
+	else if (focused == 0 && goat.changes_first > 0 && list_scrolls_at_end())
+	{
+		goat.changes_first--;
+		view->focus = ++focused;
+	}
+	goat.changes_first = (short)PIN(goat.changes_first, 0, MAX(0, count - shown));
+	if (focused != NONE && focused >= 0 && focused < shown)
+		goat.changes_chosen = (short)(goat.changes_first + focused);
+	goat.changes_chosen = (short)PIN(goat.changes_chosen, 0, MAX(0, count - 1));
+	view->count = count;
+	view->first = goat.changes_first;
+	view->chosen = count ? goat.changes_chosen : NONE;
+}
+
+static int goat_changes_heading(short index, unsigned short *words, short size)
+{
+	(void)index;
+	(void)words;
+	(void)size;
+	return FALSE;
+}
+
+/* a change's cells: its setting's label and its new value, as GOAT
+Settings' rows show them (else its setting's name and value as kept) */
+static void goat_changes_cell(short index, char const *column, int focused, struct menu_table_cell *cell)
+{
+	struct goat_row listed;
+	boolean found;
+	char text[96];
+
+	(void)focused;
+	cell->frame = NONE;
+	if (index < 0 || index >= settings_pending.count)
+		return;
+	found = goat_pending_row(index, &listed);
+	if (!strcmp(column, "label"))
+		snprintf(text, sizeof(text), "%s", found ? listed.row->label : settings_pending.entries[index].name);
+	else if (!strcmp(column, "value"))
+	{
+		text[0] = 0;
+		if (found)
+			goat_value_text(&listed, text, sizeof(text));
+		if (!text[0] || !strcmp(text, GOAT_OPENS))
+			snprintf(text, sizeof(text), "%s", settings_pending.entries[index].value);
+	}
+	else
+		return;
+	halo_menus_utf16(text, cell->text, MENU_TABLE_TEXT_LENGTH);
+}
+
+/* (the changes' screen opened: the first change chosen) */
+static void goat_changes_opened(void)
+{
+	goat.changes_first = 0;
+	goat.changes_chosen = 0;
+}
+
+struct menu_table_source const pc_menu_goat_changes_source =
+{
+	goat_changes_update, goat_changes_heading, goat_changes_cell, goat_changes_opened,
+};
+
+/* the changes waiting written, as APPLY writes them (the profile edited
+still): TRUE if a display change asks KEEP or REVERT over the screen */
+static boolean goat_save(struct widget_instance *settings, struct event_record *event, int *deleted)
+{
+	*deleted = FALSE;
+	/* (a display change: set for this run alone, config.toml's written only
+	on KEEP, and the question asked over this screen, KEEP or REVERT; the
+	other changes written as ever) */
+	if (goat_keep_take())
+		goat_keep_hold();
+	settings_pending_write(FALSE);
+	if (!goat_not_saved_stay())
+		ui_play_audio_feedback_sound(SOUND_FORWARD);
+	return goat_keep.count && goat_keep_open(settings, event, deleted);
+}
+
+/* back from Settings (as Settings' Cancel goes), the profile let go of */
+static void goat_leave(struct widget_instance *settings, struct event_record *event, int *deleted)
+{
+	boolean widget_deleted = FALSE;
+
+	settings_pending_clear();
+	player_ui_end_editing_profile();
+	menu_tags_back(settings, event, &widget_deleted);
+	*deleted = widget_deleted;
+}
+
+/* a question over Settings, or over its changes, closed (a pop-up: the
+screen under it as it was), and the screen up under it: NULL if none is */
+static struct widget_instance *goat_question_close(struct widget_instance *widget, struct event_record *event,
+	int *deleted)
+{
+	short local_player_index = widget->local_player_index;
+	boolean widget_deleted = FALSE;
+
+	menu_tags_back(widget, event, &widget_deleted);
+	*deleted = widget_deleted;
+	return ui_widget_port_active_screen(local_player_index);
+}
+
 /* ---- the goat.* bindings and the goat actions */
 
 /* a binding's value, UTF-8 ("goat.<name>": nonzero if it has one): the
@@ -775,26 +938,116 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 		/* (the B posted as KEEP or REVERT ran out, its pop-up closed already) */
 		if (goat_keep_stray_back())
 			return TRUE;
-		settings_pending_clear();
-		player_ui_end_editing_profile();
-		menu_tags_back(widget, event, &widget_deleted);
-		*deleted = widget_deleted;
+		/* (changes waiting: the question first, SAVE, DISCARD or CANCEL) */
+		if (settings_pending.count)
+		{
+			platform_log("menus: GOAT settings: leaving with %d changes: asked", (int)settings_pending.count);
+			if (menu_screen_open_named(widget, event, "goat_leave", deleted))
+				return TRUE;
+			platform_log("menus: GOAT settings: there is no screen screens/goat_leave");
+		}
+		goat_leave(widget, event, deleted);
 		return TRUE;
 	}
 	if (!strcmp(name, "goat apply"))
 	{
 		if (!settings_pending.count)
 			return FALSE;
-		/* (a display change: set for this run alone, config.toml's written
-		only on KEEP, and the question asked over this screen, KEEP or
-		REVERT; the other changes written as ever) */
-		if (goat_keep_take())
-			goat_keep_hold();
-		settings_pending_write(FALSE);
-		if (!goat_not_saved_stay())
-			ui_play_audio_feedback_sound(SOUND_FORWARD);
-		if (goat_keep.count)
-			goat_keep_open(widget, event, deleted);
+		goat_save(widget, event, deleted);
+		return TRUE;
+	}
+	/* (the question as B leaves with changes waiting, screens/goat_leave.xml:
+	SAVE saves them as APPLY does, then back from Settings, unless KEEP or
+	REVERT is asked over it; DISCARD lets go of them, then back) */
+	if (!strcmp(name, "goat leave save") || !strcmp(name, "goat leave discard"))
+	{
+		struct widget_instance *settings = goat_question_close(widget, event, deleted);
+		int settings_deleted = FALSE;
+
+		if (!settings)
+			return TRUE;
+		goat.away = FALSE;
+		goat.kept_count = 0;
+		if (!strcmp(name, "goat leave save"))
+		{
+			platform_log("menus: GOAT settings: leaving, %d changes saved", (int)settings_pending.count);
+			if (goat_save(settings, event, &settings_deleted))
+				return TRUE;
+		}
+		else
+			platform_log("menus: GOAT settings: leaving, %d changes let go of", (int)settings_pending.count);
+		goat_leave(settings, event, &settings_deleted);
+		return TRUE;
+	}
+	/* (the changes waiting, as rows: CHANGES opens them, Settings kept as it
+	is, as for a page a row opens) */
+	if (!strcmp(name, "goat changes"))
+	{
+		if (!settings_pending.count)
+			return FALSE;
+		goat.kept_count = 0;
+		goat.profile_index = player_ui_get_edit_profile_index();
+		goat.away = TRUE;
+		if (!menu_screen_open_named(widget, event, "goat_changes", deleted))
+		{
+			goat.away = FALSE;
+			platform_log("menus: GOAT settings: there is no screen screens/goat_changes");
+		}
+		return TRUE;
+	}
+	/* (A on a change: let go of, back to Settings with the last) */
+	if (!strcmp(name, "goat changes row"))
+	{
+		index = (short)(row == NONE ? goat.changes_chosen : goat.changes_first + row);
+		if (index < 0 || index >= settings_pending.count)
+		{
+			ui_play_audio_feedback_sound(SOUND_ERROR);
+			return TRUE;
+		}
+		settings_pending_remove(settings_pending.entries[index].name);
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		if (!settings_pending.count)
+		{
+			menu_tags_back(widget, event, &widget_deleted);
+			*deleted = widget_deleted;
+		}
+		return TRUE;
+	}
+	/* (REVERT ALL and SAVE ALL: the question first) */
+	if (!strcmp(name, "goat changes revert") || !strcmp(name, "goat changes save"))
+	{
+		char const *asks = !strcmp(name, "goat changes revert") ? "goat_revert_all" : "goat_save_all";
+
+		if (!settings_pending.count)
+			return FALSE;
+		if (!menu_screen_open_named(widget, event, asks, deleted))
+			platform_log("menus: GOAT settings: there is no screen screens/%s", asks);
+		return TRUE;
+	}
+	/* (its OK: every change let go of, or saved as APPLY saves them, then
+	back to Settings, KEEP or REVERT asked over it for a display change) */
+	if (!strcmp(name, "goat changes revert ok") || !strcmp(name, "goat changes save ok"))
+	{
+		boolean save = !strcmp(name, "goat changes save ok");
+		struct widget_instance *changes = goat_question_close(widget, event, deleted);
+		struct widget_instance *settings;
+		short local_player_index;
+		int settings_deleted = FALSE;
+
+		if (!changes)
+			return TRUE;
+		platform_log(save ? "menus: GOAT settings: %d changes saved" : "menus: GOAT settings: %d changes reverted",
+			(int)settings_pending.count);
+		if (!save)
+		{
+			settings_pending_clear();
+			ui_play_audio_feedback_sound(SOUND_CURSOR);
+		}
+		local_player_index = changes->local_player_index;
+		menu_tags_back(changes, event, &widget_deleted);
+		settings = ui_widget_port_active_screen(local_player_index);
+		if (save && settings)
+			goat_save(settings, event, &settings_deleted);
 		return TRUE;
 	}
 	listed = goat_row_at(row != NONE ? row : goat.chosen);
