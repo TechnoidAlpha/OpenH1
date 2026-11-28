@@ -286,24 +286,53 @@ def launch(machine, input, address, broadcast, test, init="", game=None, **envir
 
 # the first tick every player has a unit, from which a scenario's seconds (and cues) count (network_test.c)
 SLICE = re.compile(r"network test: cues from tick (\d+)")
+# where the game stopped itself, at the slice's end (debug.network_test_stop): every second of the slice is logged by
+# then, though the last logged may be before its end (each second's tick is a multiple of 30)
+STOPPED = re.compile(r"network test: stopped at tick (\d+)")
 
 
-def cue_settings(cues, players):
-    """debug.network_test_cues: the game runs each (second, console line) at its tick of the slice"""
+def cue_settings(cues, players, seconds=None):
+    """debug.network_test_cues: the game runs each (second, console line) at its tick of the slice; and with seconds,
+    debug.network_test_stop: it quits at the slice's last tick (stopped), so every play covers the same ticks"""
     return dict(HALO_NETWORK_TEST_CUES="|".join(f"{second} {line}" for second, line in sorted(cues)),
-                HALO_NETWORK_TEST_CUE_PLAYERS=str(players))
+                HALO_NETWORK_TEST_CUE_PLAYERS=str(players),
+                **({"HALO_NETWORK_TEST_STOP": str(seconds)} if seconds is not None else {}))
+
+
+# what waits for a game that stops itself at the slice's end (stopped) once its log has reached it: a build from
+# before debug.network_test_stop plays on, and is ended at this
+STOP_SECONDS = 10
+
+
+def stopped(game):
+    """the game's end, once its log reached the slice's end: it quits there itself (debug.network_test_stop), at
+    the tick after the last logged second, which no kill at a moment of the machine's clock could be (the game runs
+    as fast as it can, and a scenario whose player dies is reverted and starts its ticks over: the same ticks logged
+    again, more or fewer times each play)"""
+    try:
+        game.wait(timeout=STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        game.kill()
+        game.wait()
 
 
 def play_slice(log_path, seconds, games):
     """the slice's start, once the game has played seconds of it; a game that stops first, or never gets there
     in time, fails the run with the end of its logs"""
     deadline = time.monotonic() + LOADING_SECONDS + seconds + 60
-    while time.monotonic() < deadline and all(game.poll() is None for game in games):
+    while time.monotonic() < deadline:
+        # (whether they stopped before the log is read: a game stops itself just after the slice's end, its log
+        # then whole)
+        ended = any(game.poll() is not None for game in games)
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         start = SLICE.search(text)
         logged = ticks(log_path) if start else []
-        if logged and logged[-1][0] >= int(start.group(1)) + seconds * TICKS_PER_SECOND:
+        end = int(start.group(1)) + seconds * TICKS_PER_SECOND if start else None
+        stop = STOPPED.search(text)
+        if (logged and logged[-1][0] >= end) or (start and stop and int(stop.group(1)) >= end):
             return int(start.group(1))
+        if ended:
+            break
         time.sleep(0.05)
     stopped = [game.returncode for game in games if game.poll() is not None]
     raise RuntimeError(f"the game {'stopped ' + str(stopped) if stopped else 'ran out of time'} before {seconds} "
@@ -337,10 +366,12 @@ def play(folder, seconds, slot=0, cues=(), input="bot:1"):
     tick a frame (debug.fixed_step): as fast as the machine goes, and the same every time."""
     prepare(folder)
     game = launch(folder, input, *addresses(slot), "log",
-                  init="map_name custom_maps\\void\n", HALO_FIXED_STEP="1", **cue_settings(cues, 1))
-    # (stopped here: debug.exit_after is read with the window's events, and the null renderer opens no window)
+                  init="map_name custom_maps\\void\n", HALO_FIXED_STEP="1", **cue_settings(cues, 1, seconds))
+    # (it stops itself at the slice's last tick: debug.exit_after is read with the window's events, and the null
+    # renderer opens no window)
     try:
         start = play_slice(folder / "game.log", seconds, [game])
+        stopped(game)
     finally:
         game.kill()
         game.wait()

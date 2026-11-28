@@ -2851,6 +2851,10 @@ static const struct config_setting config_settings[] =
 	{ "debug.network_test_cue_players", _config_integer, "1", "HALO_NETWORK_TEST_CUE_PLAYERS", _environment_value,
 		_platform_all,
 		"The players debug.network_test_cues waits for." },
+	{ "debug.network_test_stop", _config_real, "0.0", "HALO_NETWORK_TEST_STOP", _environment_value, _platform_all,
+		"The game quits this many seconds after debug.network_test_cues' clock\n"
+		"starts, at that tick, once it is logged: every run of a test plays the\n"
+		"same ticks. 0 never." },
 	{ "debug.network_test_players", _config_integer, "1", "HALO_NETWORK_TEST_PLAYERS", _environment_value,
 		_platform_all,
 		"The players of a \"local:\" network test's game (1 to 4): its split\n"

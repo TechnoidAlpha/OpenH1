@@ -327,6 +327,9 @@ static struct
 	short next_cue;
 	long cue_players;
 	long cues_start;
+	/* debug.network_test_stop: the ticks from cues_start the game plays
+	before it quits, 0 never */
+	long stop_ticks;
 	/* debug.network_test_lobby_cues: the next one's place in its text */
 	short next_lobby_cue;
 } network_test;
@@ -571,6 +574,7 @@ static void network_test_read_settings(
 	network_test.maximum_players = (long)config_integer("debug.network_test_most_players");
 	network_test.cue_players = MAX(1, config_integer("debug.network_test_cue_players"));
 	network_test.cues_start = NONE;
+	network_test.stop_ticks = MAX(0L, (long)(config_real("debug.network_test_stop") * TICKS_PER_SECOND + 0.5));
 	{
 		char const *cue = config_string("debug.network_test_cues");
 
@@ -3628,6 +3632,18 @@ void network_test_update(
 				}
 			}
 		}
+	}
+	/* debug.network_test_stop: the game quits at a tick of the cues' clock,
+	once that tick's second is logged and between two ticks (not between two
+	sub-steps of an open one), so that every play of a test covers the same
+	ticks, however fast the machine is (tools/stagekit's runner) */
+	if (network_test.stop_ticks > 0 && game_in_progress() && !main_menu_loaded &&
+		network_test.cues_start != NONE && !sim_substep_next() &&
+		game_time_get() >= network_test.cues_start + network_test.stop_ticks)
+	{
+		platform_log("network test: stopped at tick %ld (debug.network_test_stop)", game_time_get());
+		fflush(stdout);
+		exit(0);
 	}
 
 	/* the next game of the list: once the scores have been shown a while,
