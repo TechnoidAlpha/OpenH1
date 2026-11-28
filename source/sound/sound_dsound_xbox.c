@@ -275,6 +275,9 @@ static struct
 		float velocity[3];
 		real minimum_distance;
 	} stereo_positions[MAXIMUM_SOUND_CHANNELS];
+	/* each channel's sound's bus for audio.listening_mode "night"
+	(dsound_port_set_channel_bus), given again to a stream switched in */
+	short buses[MAXIMUM_SOUND_CHANNELS];
 	/* audio.propagation "enhanced": a 3D channel's voice given its path
 	(dsound_port_set_channel_acoustic), and whether any ever was (until
 	then, "xbox", nothing here touches a voice) */
@@ -2243,6 +2246,30 @@ void dsound_port_set_channel_stereo_position(
 	return;
 }
 
+/* port: audio.listening_mode "night"'s bus for the sound a channel starts:
+0 effects, 1 dialogue (a class marked speech), 2 music (sound_manager.c;
+port/linux/src/dsound_sdl.c, night_mix) */
+void dsound_port_set_channel_bus(
+	short virtual_channel_index,
+	short bus)
+{
+	extern void dsound_sdl_stream_set_bus(IDirectSoundStream *stream, int bus);
+	short channel_index= dsound_virtual_touch(virtual_channel_index);
+
+	if (channel_index!=NONE)
+	{
+		struct sound_channel *channel= channel_get(channel_index);
+
+		dsound_port_formats.buses[channel_index]= bus;
+		if (channel->stream)
+		{
+			dsound_sdl_stream_set_bus(channel->stream, bus);
+		}
+	}
+
+	return;
+}
+
 static void dsound_virtual_set_properties(
 	short virtual_channel_index,
 	struct platform_sound_channel_properties const *properties,
@@ -2613,8 +2640,10 @@ static void dsound_channel_reapply(
 {
 	extern void dsound_sdl_stream_set_stereo_position(IDirectSoundStream *stream, BOOL positioned,
 		const float *position, const float *velocity, float minimum_distance);
+	extern void dsound_sdl_stream_set_bus(IDirectSoundStream *stream, int bus);
 	struct sound_channel *channel= channel_get(index);
 
+	dsound_sdl_stream_set_bus(channel->stream, dsound_port_formats.buses[index]);
 	IDirectSoundStream_SetVolume(channel->stream, dsound_volume_from_gain(PIN(channel->gain, 0.f, 1.f), 0));
 	IDirectSoundStream_SetFrequency(channel->stream,
 		dsound_frequency_from_pitch(dsound_channel_samples_per_second(index), channel->pitch));

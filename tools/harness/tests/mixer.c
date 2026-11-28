@@ -129,10 +129,23 @@ static const char *config_string(const char *name)
 }
 
 /* the players' voices (voice_audio.c): none */
+/* (voice chat: silent, or a 1 kHz tone at test_chat dBFS-ish amplitude test_chat_amplitude, stereo) */
+static float test_chat_amplitude;
+static unsigned long test_chat_phase;
+
 static void voice_audio_mix(float *output, unsigned long frames)
 {
-	(void)output;
-	(void)frames;
+	unsigned long frame;
+
+	if (test_chat_amplitude <= 0.0f)
+		return;
+	for (frame = 0; frame < frames; frame++, test_chat_phase++)
+	{
+		float sample = test_chat_amplitude * (float)sin(2.0 * 3.14159265358979 * 1000.0 * test_chat_phase / 48000.0);
+
+		output[frame * 2] += sample;
+		output[frame * 2 + 1] += sample;
+	}
 }
 
 #include "under_test.inc"
@@ -2106,19 +2119,23 @@ holds what is heard under full scale. The stereo16 file is the old one:
 		remove(path);
 		return 0;
 	}
-	/* audio.listening_mode "night": noise two seconds quiet (-36 dBFS
-	out), two loud (-12) and two quiet again, through the whole mix, each
-	measured over its last half second (the release of 300 ms has settled). As it
-	is (default) 24 dB apart; at night 3 to 1 around -24 dBFS, 8 dB apart: the
-	quiet brought up 8 dB, the loud down 8, each within a dB; the loud
-	part's gain steady (no pumping: its 20 ms windows' gains within a dB of
-	each other); nothing over full scale; and once night is turned off, the
-	gain back at 1 and the compressor stopped */
+	/* audio.listening_mode "night": effects-bus noise two seconds quiet
+	(-48 dBFS out), two loud (-12) and two quiet again, through the whole mix,
+	each measured over its last half second (the release of 800 ms has
+	settled). As it is (default) 36 dB apart; at night the quiet brought up
+	(3 to 8 dB: 2 to 1 under NIGHT_NULL_BOTTOM_DB), the loud brought down
+	(5 to 12 dB: 3 to 1 over NIGHT_NULL_TOP_DB); the loud part's gain steady
+	(its 20 ms windows' gains within a dB of each other); nothing over full
+	scale. Then a dialogue-bus voice with the noise: as it is, mixed the same
+	to the bit as an effects-bus voice; at night the effects ducked under it.
+	Once night is turned off, its gains back at 0 dB and the stage stopped */
+#ifdef NIGHT_BUS_DIALOGUE /* (the night stage with its buses: not in the mixer before it) */
 	CASE("night")
 	{
-		enum { SECOND = 48000, SEGMENT = 2 * SECOND, WINDOW = 960 };
+		enum { SECOND = 48000, SEGMENT = 3 * SECOND, WINDOW = 960 };
 		unsigned long frames = 3 * SEGMENT, n, chunk;
 		short *samples = malloc((frames + SECOND) * 2 * sizeof(short));
+		short *speech = malloc((frames + SECOND) * 2 * sizeof(short));
 		float *heard[2], peak = 0.0f;
 		double level[2][3], window_low = 1e9, window_high = -1e9;
 		int night_on;
@@ -2126,11 +2143,14 @@ holds what is heard under full scale. The stereo16 file is the old one:
 		random_state = 1;
 		for (n = 0; n < frames + SECOND; n++)
 		{
-			/* (uniform noise: its RMS a root 3rd of its peak) */
-			double size = (n >= SEGMENT && n < 2 * SEGMENT ? pow(10.0, -6.0 / 20.0) : pow(10.0, -30.0 / 20.0)) *
+			/* (uniform noise: its RMS a root 3rd of its peak; OUTPUT_GAIN's -6 dB after) */
+			double size = (n >= SEGMENT && n < 2 * SEGMENT ? pow(10.0, -6.0 / 20.0) : pow(10.0, -42.0 / 20.0)) *
 				sqrt(3.0);
 
 			samples[n * 2] = samples[n * 2 + 1] = (short)lround(random_uniform() * size * 32767.0);
+			/* (a 500 Hz tone at -20 dBFS out) */
+			speech[n * 2] = speech[n * 2 + 1] = (short)lround(sin(2.0 * 3.14159265358979 * 500.0 * n / SECOND) *
+				pow(10.0, -14.0 / 20.0) * sqrt(2.0) * 32767.0);
 		}
 		reverb_initialize();
 		for (night_on = 0; night_on < 2; night_on++)
@@ -2174,34 +2194,137 @@ holds what is heard under full scale. The stereo16 file is the old one:
 			window_low = gain_db < window_low ? gain_db : window_low;
 			window_high = gain_db > window_high ? gain_db : window_high;
 		}
-		CHECK(fabs(level[0][0] + 36.0) < 0.5 && fabs(level[0][1] + 12.0) < 0.5,
-			"as it is, the quiet second at %.2f dBFS and the loud at %.2f (-36 and -12)", level[0][0], level[0][1]);
-		CHECK(fabs(level[1][0] - level[0][0] - 8.0) < 1.0 && fabs(level[1][1] - level[0][1] + 8.0) < 1.0 &&
-			fabs(level[1][2] - level[0][2] - 8.0) < 1.0,
-			"at night the quiet seconds %+.2f and %+.2f dB, the loud %+.2f dB (+8, -8)", level[1][0] - level[0][0],
-			level[1][2] - level[0][2], level[1][1] - level[0][1]);
-		CHECK(fabs((level[1][1] - level[1][0]) - (level[0][1] - level[0][0]) / NIGHT_RATIO) < 1.0,
-			"at night the loud part %.2f dB over the quiet, as it is %.2f (a third)", level[1][1] - level[1][0],
-			level[0][1] - level[0][0]);
+		CHECK(fabs(level[0][0] + 48.0) < 0.5 && fabs(level[0][1] + 12.0) < 0.5,
+			"as it is, the quiet second at %.2f dBFS and the loud at %.2f (-48 and -12)", level[0][0], level[0][1]);
+		CHECK(level[1][0] - level[0][0] > 3.0 && level[1][0] - level[0][0] < 8.0 &&
+			level[1][2] - level[0][2] > 3.0 && level[1][2] - level[0][2] < 8.0,
+			"at night the quiet seconds %+.2f and %+.2f dB (3 to 8 up)", level[1][0] - level[0][0],
+			level[1][2] - level[0][2]);
+		CHECK(level[1][1] - level[0][1] < -5.0 && level[1][1] - level[0][1] > -12.0,
+			"at night the loud part %+.2f dB (5 to 12 down)", level[1][1] - level[0][1]);
 		CHECK(window_high - window_low < 1.0, "at night the loud part's gain moves %.2f dB (%.2f to %.2f): pumping",
 			window_high - window_low, window_low, window_high);
 		CHECK(peak <= 1.0f, "at night a peak at %f, over full scale", peak);
-		/* (turned off: back at 1 within four seconds, its release, and stopped) */
+		/* the dialogue's bus: the same to the bit as it is; ducking the rest at night */
+		{
+			unsigned long length = SEGMENT;
+			float *as_effects = malloc(length * 2 * sizeof(float)), *as_dialogue = malloc(length * 2 * sizeof(float));
+			int bus;
+			float duck_db = 0.0f;
+
+			for (night_on = 0; night_on < 2; night_on++)
+				for (bus = 0; bus < 2; bus++)
+				{
+					/* (the loud noise, -12 dBFS: over the dialogue, so ducked) */
+					struct sdl_stream *noise = voice_new(samples + SEGMENT * 2, frames + SECOND - SEGMENT, 2, 48000, 0);
+					struct sdl_stream *voice = voice_new(speech, frames + SECOND, 2, 48000, 0);
+					float *into = bus ? as_dialogue : as_effects;
+
+					voice->bus = voice->pending.bus = bus ? NIGHT_BUS_DIALOGUE : NIGHT_BUS_EFFECTS;
+					night_enabled = night_on;
+					memset(&night, 0, sizeof(night));
+					memset(&limiter, 0, sizeof(limiter));
+					memset(subsonic_state, 0, sizeof(subsonic_state));
+					reverb_initialize();
+					noise->next = voice;
+					streams = noise;
+					for (n = 0; n < length; n += CHUNK)
+						mix(into + n * 2, length - n < CHUNK ? length - n : CHUNK, TRUE);
+					if (night_on && bus)
+						duck_db = night.duck_db;
+					if (!night_on && bus)
+						CHECK(!memcmp(as_effects, as_dialogue, length * 2 * sizeof(float)),
+							"as it is, a dialogue-bus voice mixed otherwise than an effects-bus one");
+					streams = NULL;
+					voice_delete(voice);
+					voice_delete(noise);
+				}
+			CHECK(duck_db < -2.0f && duck_db >= -NIGHT_DUCK_MOST_DB - 0.01f,
+				"at night the effects ducked %.2f dB under the dialogue (2 to %.0f)", duck_db, NIGHT_DUCK_MOST_DB);
+			free(as_effects);
+			free(as_dialogue);
+		}
+		/* the players' voices (voice chat): at night the game ducked under them, as it is not */
+		{
+			unsigned long length = SEGMENT;
+			float *mixed = malloc(length * 2 * sizeof(float));
+			float chat_duck_db = 0.0f;
+			struct sdl_stream *noise = voice_new(samples + SEGMENT * 2, frames + SECOND - SEGMENT, 2, 48000, 0);
+
+			night_enabled = TRUE;
+			memset(&night, 0, sizeof(night));
+			memset(&limiter, 0, sizeof(limiter));
+			reverb_initialize();
+			test_chat_amplitude = 0.1f * sqrtf(2.0f);
+			streams = noise;
+			for (n = 0; n < length; n += CHUNK)
+				mix(mixed + n * 2, length - n < CHUNK ? length - n : CHUNK, TRUE);
+			chat_duck_db = night.chat_duck_db;
+			test_chat_amplitude = 0.0f;
+			streams = NULL;
+			voice_delete(noise);
+			free(mixed);
+			CHECK(chat_duck_db < -2.0f && chat_duck_db >= -NIGHT_CHAT_DUCK_MOST_DB - 0.01f,
+				"at night the game ducked %.2f dB under the players' voices (2 to %.0f)", chat_duck_db,
+				NIGHT_CHAT_DUCK_MOST_DB);
+		}
+		/* the presentations but the Xbox's (master_trimmed), not night: the effects ducked under the dialogue,
+		neither compressed nor the dialogue levelled */
+		{
+			unsigned long length = SEGMENT;
+			float *mixed = malloc(length * 2 * sizeof(float));
+			struct sdl_stream *noise = voice_new(samples + SEGMENT * 2, frames + SECOND - SEGMENT, 2, 48000, 0);
+			struct sdl_stream *voice = voice_new(speech, frames + SECOND, 2, 48000, 0);
+			float duck_db, effects_db, dialogue_db;
+
+			voice->bus = voice->pending.bus = NIGHT_BUS_DIALOGUE;
+			night_enabled = FALSE;
+			master_trimmed = TRUE;
+			memset(&night, 0, sizeof(night));
+			memset(&limiter, 0, sizeof(limiter));
+			reverb_initialize();
+			noise->next = voice;
+			streams = noise;
+			for (n = 0; n < length; n += CHUNK)
+				mix(mixed + n * 2, length - n < CHUNK ? length - n : CHUNK, TRUE);
+			duck_db = night.duck_db;
+			effects_db = night.effects_db;
+			dialogue_db = night.dialogue_db;
+			streams = NULL;
+			voice_delete(voice);
+			voice_delete(noise);
+			free(mixed);
+			CHECK(duck_db < -2.0f && duck_db >= -NIGHT_DUCK_MOST_DB - 0.01f && fabsf(effects_db) < 0.001f &&
+				fabsf(dialogue_db) < 0.001f,
+				"propagation's dialogue: the effects ducked %.2f dB (2 to %.0f), compressed %.3f and the dialogue "
+				"levelled %.3f (none)", duck_db, NIGHT_DUCK_MOST_DB, effects_db, dialogue_db);
+			master_trimmed = FALSE;
+			for (n = 0; n < 4 * SECOND / CHUNK; n++)
+			{
+				static float rest[CHUNK * 2];
+
+				mix(rest, CHUNK, TRUE);
+			}
+			CHECK(!night.running, "propagation's dialogue turned off: still running at %+.4f dB", night.duck_db);
+		}
+		/* (turned off: back at 0 dB within four seconds, its releases, and stopped) */
 		{
 			static float mixed[CHUNK * 2];
 
 			night_enabled = FALSE;
 			for (chunk = 0; chunk < 4 * SECOND / CHUNK; chunk++)
 				mix(mixed, CHUNK, TRUE);
-			CHECK(!night.running, "night turned off: still running at %+.4f dB",
-				night.gain_db);
+			CHECK(!night.running, "night turned off: still running at %+.4f, %+.4f, %+.4f, %+.4f dB",
+				night.effects_db, night.dialogue_db, night.duck_db, night.chat_duck_db);
 		}
 		memset(&night, 0, sizeof(night));
 		free(heard[0]);
 		free(heard[1]);
 		free(samples);
+		free(speech);
 		return 0;
 	}
+#endif
 	/* obstruction and occlusion, as the Xbox recorded them: a voice of noise
 	2 units ahead in a hall (the reverb on), its direct path's octave levels
 	(the recording's impulse response, the direct sound's 9 ms) against the
@@ -3584,8 +3707,13 @@ limiter left nothing to do on the LFE */
 
 		hrtf_initialize();
 		transaural_design();
-		CHECK(transaural.ready && transaural.peak_db <= 6.0, "the canceller's largest gain %+.2f dB (at most +6)",
-			transaural.peak_db);
+		/* (the inverse's own boost at most +6; its make-up, the speakers' sum
+		at the ears it takes away, 2 to 6 dB) */
+		CHECK(transaural.ready && transaural.peak_db - transaural.makeup_db <= 6.0,
+			"the canceller's largest gain %+.2f dB before its make-up (at most +6)",
+			transaural.peak_db - transaural.makeup_db);
+		CHECK(transaural.makeup_db >= 2.0 && transaural.makeup_db <= 6.0, "the canceller's make-up %+.2f dB (2 to 6)",
+			transaural.makeup_db);
 		/* (each speaker's paths to the ears again, as the design has them) */
 		for (speaker = 0; speaker < 2; speaker++)
 		{
@@ -3629,7 +3757,9 @@ limiter left nothing to do on the LFE */
 					cr[speaker][source] = ci[speaker][source] = 0.0;
 					for (n = 0; n < TRANSAURAL_TAPS; n++)
 					{
-						double tap = transaural.filter[speaker][source][TRANSAURAL_TAPS - 1 - n];
+						/* (the make-up taken out: the ears' own against the plain path) */
+						double tap = transaural.filter[speaker][source][TRANSAURAL_TAPS - 1 - n] *
+							pow(10.0, -transaural.makeup_db / 20.0);
 
 						cr[speaker][source] += tap * cos(w * n);
 						ci[speaker][source] -= tap * sin(w * n);
@@ -3691,7 +3821,7 @@ limiter left nothing to do on the LFE */
 		memset(offline, 0, frames * 2 * sizeof(float));
 		memset(transaural.history, 0, sizeof(transaural.history));
 		for (chunk = 0; chunk < chunks; chunk++)
-			transaural_cancel(plain + chunk * CHUNK * 2, offline + chunk * CHUNK * 2, CHUNK);
+			transaural_cancel(0, plain + chunk * CHUNK * 2, offline + chunk * CHUNK * 2, CHUNK);
 		for (n = 0; n < chunks * CHUNK * 2; n++)
 		{
 			double d = fabs(cancelled[n] - offline[n]);

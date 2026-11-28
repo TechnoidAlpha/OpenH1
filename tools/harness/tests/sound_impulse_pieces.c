@@ -28,6 +28,9 @@ static struct sound_platform_definition platform = {.channel_update=channel_upda
 #define sound_definition_get_minimum_distance(...) 0.f
 /* (inhouse: the listener's room told of each voice started; the game's side, none here) */
 #define acoustic_game_voice_started(...) ((void)0)
+/* (night: a voice's bus, audio.listening_mode; the mixer's side, none here) */
+#define dsound_port_set_channel_bus(...) ((void)0)
+#define sound_manager_port_bus(...) 0
 #define tag_get_name(...) ""
 #define sound_manager_master_gain(...) 1.f
 #define sound_cache_sound_loaded(...) TRUE

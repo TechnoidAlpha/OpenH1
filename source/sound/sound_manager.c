@@ -259,6 +259,9 @@ void dsound_port_set_channel_stereo_position(short virtual_channel_index, boolea
 (port/linux/game/mod_sounds.c), and whether a Custom Edition map is loaded
 and a tag of it is one of Halo PC's own (custom_edition_cache.c) */
 boolean mod_sounds_replaced(long tag_index);
+/* port: audio.listening_mode "night"'s bus for a channel's sound
+(sound_dsound_xbox.c): 0 effects, 1 dialogue, 2 music */
+void dsound_port_set_channel_bus(short virtual_channel_index, short bus);
 boolean custom_edition_cache_tags_loaded(void);
 boolean custom_edition_cache_stock_tag(long tag_index);
 /* port: whether audio.propagation is "inhouse" (port/linux/game/acoustic_game.c) */
@@ -2390,6 +2393,23 @@ static boolean sound_class_is_music_or_speech(
 	return class_index == _sound_class_music || sound_class_get(class_index)->speech;
 }
 
+/* port: a sound class's bus for audio.listening_mode "night"
+(dsound_port_set_channel_bus): its dialogue, music and effects mixed apart */
+static short sound_manager_port_bus(
+	short class_index)
+{
+	if (class_index == _sound_class_music)
+	{
+		return 2;
+	}
+	/* (the units' chatter: dialogue that ducks nothing, NIGHT_BUS_CHATTER) */
+	if (class_index == _sound_class_unit_dialog)
+	{
+		return 3;
+	}
+	return sound_class_get(class_index)->speech ? 1 : 0;
+}
+
 static boolean sound_preempts_sound(
 	long challenger_sound_index,
 	long champion_sound_index,
@@ -2693,6 +2713,7 @@ static void update_channel_for_impulse_sound(
 		channel_set_properties_hardware(channel_index, &properties, FALSE);
 		channel_queue_sound(channel_index, permutation);
 		sound->playing_channel_index = channel_index;
+		dsound_port_set_channel_bus(channel_index, sound_manager_port_bus(definition->sound_class));
 		acoustic_game_voice_started(channel_index, channel_get(channel_index)->sound_index,
 			tag_get_name(sound->definition_index), definition->sound_class, definition->encoding,
 			sound->source.spatialization_mode, (unsigned long)channel_get(channel_index)->type_flags,
@@ -3359,6 +3380,7 @@ static void update_channel_for_looping_sound(
 			permutation,
 			coop_sound_sync_take_offset(channel->sound_index, permutation));
 		sound->playing_channel_index = channel_index;
+		dsound_port_set_channel_bus(channel_index, sound_manager_port_bus(definition->sound_class));
 		acoustic_game_voice_started(channel_index, channel->sound_index, tag_get_name(sound->definition_index),
 			definition->sound_class, definition->encoding, sound->source.spatialization_mode,
 			(unsigned long)channel->type_flags, sound_definition_get_minimum_distance(sound->definition_index));
