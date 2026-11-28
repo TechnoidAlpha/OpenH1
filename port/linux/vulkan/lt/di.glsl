@@ -110,7 +110,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     di_ray_origin = p + n * ray_lift(p);
     di_ray_receiver = receiver;
     di_ray_owner = 0xffffffffu;
-    di_ray_mask = MASK_AO;
+    di_ray_mask = MASK_SHADOW;
     if (t4.w < 0.0 || kind == DI_KIND_ENV)
         return vec3(0.0);
     if (kind == DI_KIND_TRIANGLE)

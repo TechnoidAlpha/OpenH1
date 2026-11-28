@@ -25,6 +25,8 @@
 #define HIT_TEXTURES 512u
 #define HIT_LEVEL 1.0
 #define MASK_AO 0x13u
+// (direct light's shadow rays: MASK_AO plus the viewer's own body, XGPU_WORLD_AO_INSTANCE_PLAYER, as RT_MASK_SUN)
+#define MASK_SHADOW 0x1Bu
 #define COOKIE_SIZE 80
 #define GRID_Z 16
 #define FALLOFF 32
@@ -280,7 +282,7 @@ float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uin
 
 float visible(vec3 origin, vec3 d, float t_max, int receiver)
 {
-    return visible_by(origin, d, t_max, receiver, pass.owners.x, MASK_AO);
+    return visible_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
 }
 
 // a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map: strata stay strata)
@@ -519,7 +521,7 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
         // (ending short of the emitter: its own glow, a bolt's body, the weapon it is on: emitter_body's reach)
         float t_max = length_to - emitter_body(radius);
         if (t_max > 0.0)
-            lit *= visible_by(origin, ray / length_to, t_max, receiver, uint(t5.x), MASK_AO);
+            lit *= visible_by(origin, ray / length_to, t_max, receiver, uint(t5.x), MASK_SHADOW);
     }
     return power * lit;
 }
@@ -615,8 +617,8 @@ float emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
     vec3 ray = q - origin;
     float length_to = length(ray);
     float t_max = length_to - 0.02;
-    return t_max > 0.0 ? visible_by(origin, ray / length_to, t_max, -1, owner == 0u ? 0xffffffffu : owner, MASK_AO) :
-        0.0;
+    return t_max > 0.0 ?
+        visible_by(origin, ray / length_to, t_max, -1, owner == 0u ? 0xffffffffu : owner, MASK_SHADOW) : 0.0;
 }
 
 // whether q (a light source's point) is seen from p (normal n), the receiver's own object left out
@@ -627,7 +629,7 @@ float emitter_visible(vec3 p, vec3 n, vec3 q, int receiver)
     float length_to = length(ray);
     // (ending short of the lamp's own surface, 0.01 under the light)
     float t_max = length_to - 0.02;
-    return t_max > 0.0 ? visible_by(origin, ray / length_to, t_max, receiver, 0xffffffffu, MASK_AO) : 0.0;
+    return t_max > 0.0 ? visible_by(origin, ray / length_to, t_max, receiver, 0xffffffffu, MASK_SHADOW) : 0.0;
 }
 
 // ---------- the objects' own lamps (xgpu_vulkan_lt.c's lt_object_lamp_rows): a model's self-illuminated triangles where
