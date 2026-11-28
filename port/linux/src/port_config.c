@@ -867,9 +867,26 @@ static const struct config_setting config_settings[] =
 		"(512 on Windows), doubled up to 2048 each time the device runs dry,\n"
 		"which the log says." },
 	{ "audio.channels", _config_string, "\"auto\"", "HALO_AUDIO_CHANNELS", _environment_value, _platform_desktop,
-		"\"stereo\", \"5.1\" (surround, as the Xbox's Dolby Digital), or \"auto\"\n"
+		"\"stereo\", \"2.1\" (stereo with a subwoofer: the bass below\n"
+		"audio.crossover_hz, else 80 Hz, on it; never \"auto\"'s choice), \"5.1\"\n"
+		"(surround, as the Xbox's Dolby Digital), \"7.1\"\n"
+		"(with audio.speaker_render \"panned\"; 5.1 with \"xbox\"), or \"auto\"\n"
 		"for 5.1 when the sound device has six or more channels (a 5.1 or 7.1\n"
-		"receiver or headset) and stereo otherwise. Read when the game starts." },
+		"receiver or headset), 7.1 on eight when panned, and stereo otherwise.\n"
+		"Read when the game starts." },
+	{ "audio.speaker_render", _config_string, "\"xbox\"", "HALO_AUDIO_SPEAKER_RENDER", _environment_value,
+		_platform_desktop,
+		"On 5.1 and 7.1: \"xbox\" plays the world's sounds from the front and\n"
+		"back pairs of speakers, as the Xbox's Dolby Digital did (5.1 only);\n"
+		"\"panned\" from each sound's direction over every speaker round you,\n"
+		"the center and the sides too (7.1 as well). Read when the game starts." },
+	{ "audio.crossover_hz", _config_real, "0", "HALO_AUDIO_CROSSOVER_HZ", _environment_value, _platform_desktop,
+		"With audio.speaker_render \"panned\" on 5.1 and 7.1: the bass of every\n"
+		"speaker below this many Hz (40 to 200; 80 suits most small speakers)\n"
+		"played by the subwoofer instead, for speakers too small for it where\n"
+		"the receiver does not do so itself; the subwoofer's own limiter keeps\n"
+		"their summed bass under -3 dBFS. 0: off (on audio.channels \"2.1\": 80).\n"
+		"Read when the game starts." },
 	{ "audio.reverb", _config_boolean, "true", "HALO_REVERB", _environment_value, _platform_all,
 		"Reverberate the world's sounds as the place the player is in does (the\n"
 		"maps' sound environments, as the Xbox's I3DL2 reverb did); false keeps\n"
@@ -5532,6 +5549,7 @@ static const struct
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
 	{ "audio.propagation", { "xbox", "enhanced", "inhouse", NULL }, NULL },
 	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
+	{ "audio.speaker_render", { "xbox", "panned", NULL }, "xbox" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
 	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },
 	{ "audio.voice_chat", { "push_to_talk", "open_mic", "off", NULL }, NULL },

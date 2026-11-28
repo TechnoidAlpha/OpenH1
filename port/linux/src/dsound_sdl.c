@@ -101,7 +101,7 @@ and gains (record, voices_log).
 
 #define OUTPUT_RATE 48000
 #define OUTPUT_CHANNELS 2 /* the stereo mix's, and the reverb's outputs */
-#define MAXIMUM_OUTPUT_CHANNELS 6
+#define MAXIMUM_OUTPUT_CHANNELS 8
 #define MAXIMUM_STREAM_PACKETS 64
 #define MIX_CHUNK_FRAMES 1024
 /* audio.propagation "enhanced" (S4): a voice's signal kept for its early
@@ -518,9 +518,16 @@ static BOOL hrtf_enabled = FALSE;
 channels are heard (stereo_spread_angle); 0 mixes them to one, as a mono 3D
 voice (stereo_spread_read, DirectSoundDoWork) */
 static float stereo_spread = STEREO_SPREAD_DEFAULT;
-/* 2 or 6 (audio.channels), chosen when the device first opens; the game
-sets its mix bins by it, so it holds while the game runs */
+/* 2, 6 or 8 (audio.channels), chosen when the device first opens; the
+game sets its mix bins by it, so it holds while the game runs */
 static unsigned long output_channels = 2;
+/* audio.channels "2.1": the stereo mix played on two speakers and a
+subwoofer, the device carrying three channels (subwoofer_split) */
+static BOOL subwoofer = FALSE;
+/* audio.speaker_render "panned" on 5.1 or 7.1: the world's sounds from
+their directions over every speaker round the listener (speaker_pan),
+not from the Xbox's pairs; chosen with output_channels */
+static BOOL speaker_panned = FALSE;
 
 /* the I3DL2 listener properties (SetI3DL2Listener), which the reverb models:
 DirectSound's defaults until the game sets an environment, their room level
@@ -2250,6 +2257,345 @@ static BOOL spatial_hrtf(const char *setting, BOOL vr_running, BOOL vr_hrtf)
 	return strcmp(setting, "speakers") != 0;
 }
 
+/* ---------- the speakers' panner (audio.speaker_render "panned")
+
+On 5.1 and 7.1, "panned" plays each 3D voice from its direction over the
+speakers round the listener, rather than from the Xbox's front and back
+pairs (surround_split): two-dimensional vector base amplitude panning
+(Pulkki's VBAP) between the two speakers either side of the direction,
+spread (MDAP: the same over virtual sources at most SPEAKER_MDAP_STEP
+degrees apart across the spread, their gains summed, the power then made
+1) over at least half the layout's smallest gap between two speakers (15
+degrees on both layouts), so that a voice going round never narrows to one
+speaker and widens again. A direction above or below the speakers is heard
+from its horizontal part, fading within SPEAKER_FOLD_CONE degrees of
+straight up or down into the even field (the speakers' power spread with no
+direction: the least spread whose energy vector is zero), which straight up
+or down is alone. The LFE takes none. The power is 1 everywhere, and each
+speaker's gain reaches 1 for a voice at it. Heard offline through two
+measured heads at the speakers' places (speaker3d_sweep.py, which this
+mirrors), the median error of the lateral angle at ear level is 3.1
+degrees on 7.1 and 6.8 on 5.1, against 4.1 for the Xbox's pairs through
+the HRTF, 20 for its pan, and 2.3 on headphones. The layouts are in SDL's
+channel order, azimuths in degrees right of ahead: 5.1 front 30, center,
+LFE, back 110 (ITU-R BS.775); 7.1 front 30, center, LFE, back 150, side
+90. */
+#define SPEAKER_MDAP_STEP 10.0f
+#define SPEAKER_MDAP_POINTS 37
+#define SPEAKER_FOLD_CONE 45.0f
+#define SPEAKER_LFE 3
+#define SPEAKER_BED_BINS 6
+
+/* the speaker layouts audio.channels names, as data: each its name, the
+channels the device carries (SDL's order), which is the LFE (-1: none) and
+each channel's azimuth (the LFE's unused). The mix itself runs on stereo,
+5.1 or 7.1 (output_channels); 2.1 is the stereo mix with its bass split off
+to a subwoofer (subwoofer_split) */
+static const struct speaker_layout_data
+{
+	const char *name, *described;
+	unsigned long channels, mixed;
+	int lfe;
+	float azimuth[MAXIMUM_OUTPUT_CHANNELS];
+} speaker_layouts[] =
+{
+	{ "stereo", "stereo", 2, 2, -1, { -30.0f, 30.0f } },
+	{ "2.1", "stereo with a subwoofer (2.1)", 3, 2, 2, { -30.0f, 30.0f, 0.0f } },
+	{ "5.1", "5.1 surround", 6, 6, SPEAKER_LFE, { -30.0f, 30.0f, 0.0f, 0.0f, -110.0f, 110.0f } },
+	{ "7.1", "7.1 surround", 8, 8, SPEAKER_LFE, { -30.0f, 30.0f, 0.0f, 0.0f, -150.0f, 150.0f, -90.0f, 90.0f } },
+};
+#define SPEAKER_LAYOUTS (sizeof(speaker_layouts) / sizeof(speaker_layouts[0]))
+
+/* the layout of name (NULL: none) */
+static const struct speaker_layout_data *speaker_layout_named(const char *name)
+{
+	unsigned long index;
+
+	for (index = 0; name && index < SPEAKER_LAYOUTS; index++)
+	{
+		if (!strcmp(speaker_layouts[index].name, name))
+			return &speaker_layouts[index];
+	}
+	return NULL;
+}
+
+/* the layout the mix runs on at channels (stereo for anything else) */
+static const struct speaker_layout_data *speaker_layout_mixed(unsigned long channels)
+{
+	unsigned long index;
+
+	for (index = 0; index < SPEAKER_LAYOUTS; index++)
+	{
+		if (speaker_layouts[index].channels == channels && speaker_layouts[index].mixed == channels)
+			return &speaker_layouts[index];
+	}
+	return &speaker_layouts[0];
+}
+
+/* the layout the panner is set for (speaker_layout_set): its channels (0:
+none); its speakers round the listener, from behind on the left (channel,
+unit vector right and ahead); the even field's gains; the least spread
+(degrees); and each of the Xbox's 5.1 channels on it (bed: a 2D voice's mix
+bins, the reverb's and the rain's outputs, heard from that channel's
+direction by VBAP alone; on 5.1 each its own speaker) */
+static struct
+{
+	unsigned long channels;
+	int count, channel[MAXIMUM_OUTPUT_CHANNELS];
+	float x[MAXIMUM_OUTPUT_CHANNELS], z[MAXIMUM_OUTPUT_CHANNELS];
+	float even[MAXIMUM_OUTPUT_CHANNELS], minimum_spread;
+	float bed[SPEAKER_BED_BINS][MAXIMUM_OUTPUT_CHANNELS];
+} speaker_layout;
+
+/* VBAP: the gains of the unit direction (x right, z ahead) on the pair of
+speakers either side of it, added to gains */
+static void speaker_vbap(float x, float z, float *gains)
+{
+	int k;
+
+	for (k = 0; k < speaker_layout.count; k++)
+	{
+		int next = (k + 1) % speaker_layout.count;
+		float x1 = speaker_layout.x[k], z1 = speaker_layout.z[k];
+		float x2 = speaker_layout.x[next], z2 = speaker_layout.z[next];
+		float det = x1 * z2 - x2 * z1, g1, g2;
+
+		if (fabsf(det) < 1.0e-9f)
+			continue;
+		g1 = (x * z2 - z * x2) / det;
+		g2 = (z * x1 - x * z1) / det;
+		if (g1 >= -1.0e-6f && g2 >= -1.0e-6f)
+		{
+			gains[speaker_layout.channel[k]] += g1 > 0.0f ? g1 : 0.0f;
+			gains[speaker_layout.channel[next]] += g2 > 0.0f ? g2 : 0.0f;
+			return;
+		}
+	}
+}
+
+/* the gains (power 1) of a voice right, up and ahead, spread over spread
+degrees, at least minimum */
+static void speaker_pan_spread(float right, float up, float ahead, float spread, float minimum, float *gains)
+{
+	float length = sqrtf(right * right + up * up + ahead * ahead), horizontal, x, z, power = 0.0f;
+	int points, k;
+	unsigned long speaker;
+
+	memset(gains, 0, MAXIMUM_OUTPUT_CHANNELS * sizeof(*gains));
+	if (!speaker_layout.count)
+		return;
+	if (length < 1.0e-9f)
+	{
+		right = up = 0.0f;
+		ahead = length = 1.0f;
+	}
+	right /= length;
+	up /= length;
+	ahead /= length;
+	horizontal = sqrtf(right * right + ahead * ahead);
+	if (horizontal < 1.0e-6f)
+	{
+		memcpy(gains, speaker_layout.even, sizeof(speaker_layout.even));
+		return;
+	}
+	x = right / horizontal;
+	z = ahead / horizontal;
+	spread = spread > minimum ? spread : minimum;
+	spread = spread < 360.0f ? spread : 360.0f;
+	points = spread <= 0.0f ? 1 : (int)ceilf(spread / SPEAKER_MDAP_STEP) + 1;
+	if (points > SPEAKER_MDAP_POINTS)
+		points = SPEAKER_MDAP_POINTS;
+	for (k = 0; k < points; k++)
+	{
+		float offset = points == 1 ? 0.0f : (((float)k + 0.5f) / (float)points - 0.5f) * spread * (3.14159265f / 180.0f);
+		float c = cosf(offset), s = sinf(offset);
+
+		speaker_vbap(x * c + z * s, z * c - x * s, gains);
+	}
+	for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+		power += gains[speaker] * gains[speaker];
+	power = power > 0.0f ? 1.0f / sqrtf(power) : 0.0f;
+	for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+		gains[speaker] *= power;
+	/* (above or below: towards the even field within the cone) */
+	if (horizontal < 1.0f - 1.0e-6f)
+	{
+		float direct = horizontal / sinf(SPEAKER_FOLD_CONE * (3.14159265f / 180.0f));
+
+		direct = direct < 1.0f ? direct : 1.0f;
+		for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+		{
+			gains[speaker] = sqrtf(direct * gains[speaker] * gains[speaker] +
+				(1.0f - direct) * speaker_layout.even[speaker] * speaker_layout.even[speaker]);
+		}
+	}
+}
+
+/* (a 3D voice's, at least the layout's least spread) */
+static void speaker_pan(float right, float up, float ahead, float spread, float *gains)
+{
+	speaker_pan_spread(right, up, ahead, spread, speaker_layout.minimum_spread, gains);
+}
+
+/* the even field of the speakers at azimuths: the least-norm energy weights
+w of the speakers round the listener with sum w u = 0 and sum w = 1 (u each
+speaker's unit vector), a speaker whose weight is below 0 dropped and the
+rest solved again; the gains their square roots */
+static void speaker_even_field(const float *azimuths, unsigned long channels, float *gains)
+{
+	BOOL active[MAXIMUM_OUTPUT_CHANNELS];
+	double weight[MAXIMUM_OUTPUT_CHANNELS];
+	unsigned long speaker, round;
+
+	memset(gains, 0, MAXIMUM_OUTPUT_CHANNELS * sizeof(*gains));
+	memset(weight, 0, sizeof(weight));
+	for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+		active[speaker] = speaker < channels && speaker != SPEAKER_LFE;
+	for (round = 0; round < channels; round++)
+	{
+		/* (A A^T y = (0, 0, 1), A's rows the sines, the cosines and 1s;
+		w = A^T y) */
+		double m[3][3], y[3], determinant, column[3][3];
+		BOOL negative = FALSE;
+		int row, other, which;
+
+		memset(m, 0, sizeof(m));
+		for (speaker = 0; speaker < channels; speaker++)
+		{
+			double a[3];
+
+			if (!active[speaker])
+				continue;
+			a[0] = sin(azimuths[speaker] * (3.14159265358979 / 180.0));
+			a[1] = cos(azimuths[speaker] * (3.14159265358979 / 180.0));
+			a[2] = 1.0;
+			for (row = 0; row < 3; row++)
+				for (other = 0; other < 3; other++)
+					m[row][other] += a[row] * a[other];
+		}
+		determinant = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+			m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+		if (fabs(determinant) < 1.0e-12)
+			return;
+		/* (Cramer's rule, the right side (0, 0, 1)) */
+		for (which = 0; which < 3; which++)
+		{
+			memcpy(column, m, sizeof(m));
+			for (row = 0; row < 3; row++)
+				column[row][which] = row == 2 ? 1.0 : 0.0;
+			y[which] = (column[0][0] * (column[1][1] * column[2][2] - column[1][2] * column[2][1]) -
+				column[0][1] * (column[1][0] * column[2][2] - column[1][2] * column[2][0]) +
+				column[0][2] * (column[1][0] * column[2][1] - column[1][1] * column[2][0])) / determinant;
+		}
+		for (speaker = 0; speaker < channels; speaker++)
+		{
+			if (!active[speaker])
+				continue;
+			weight[speaker] = sin(azimuths[speaker] * (3.14159265358979 / 180.0)) * y[0] +
+				cos(azimuths[speaker] * (3.14159265358979 / 180.0)) * y[1] + y[2];
+			if (weight[speaker] < -1.0e-12)
+			{
+				active[speaker] = FALSE;
+				negative = TRUE;
+			}
+		}
+		if (!negative)
+			break;
+	}
+	for (speaker = 0; speaker < channels; speaker++)
+		gains[speaker] = active[speaker] && weight[speaker] > 0.0 ? (float)sqrt(weight[speaker]) : 0.0f;
+}
+
+/* the panner set for channels (6: 5.1, 8: 7.1; others none) */
+static void speaker_layout_set(unsigned long channels)
+{
+	const float *azimuths = channels == 6 || channels == 8 ? speaker_layout_mixed(channels)->azimuth : NULL;
+	float smallest = 360.0f;
+	int k, bin;
+	unsigned long speaker;
+
+	memset(&speaker_layout, 0, sizeof(speaker_layout));
+	if (!azimuths)
+		return;
+	speaker_layout.channels = channels;
+	for (speaker = 0; speaker < channels; speaker++)
+	{
+		/* (round from behind on the left: sorted by azimuth) */
+		if (speaker == SPEAKER_LFE)
+			continue;
+		for (k = speaker_layout.count; k > 0 && azimuths[speaker_layout.channel[k - 1]] > azimuths[speaker]; k--)
+			speaker_layout.channel[k] = speaker_layout.channel[k - 1];
+		speaker_layout.channel[k] = (int)speaker;
+		speaker_layout.count++;
+	}
+	for (k = 0; k < speaker_layout.count; k++)
+	{
+		float azimuth = azimuths[speaker_layout.channel[k]];
+		float next = azimuths[speaker_layout.channel[(k + 1) % speaker_layout.count]];
+		float gap = k + 1 < speaker_layout.count ? next - azimuth : next + 360.0f - azimuth;
+
+		speaker_layout.x[k] = sinf(azimuth * (3.14159265f / 180.0f));
+		speaker_layout.z[k] = cosf(azimuth * (3.14159265f / 180.0f));
+		smallest = gap < smallest ? gap : smallest;
+	}
+	speaker_layout.minimum_spread = 0.5f * smallest;
+	speaker_even_field(azimuths, channels, speaker_layout.even);
+	for (bin = 0; bin < SPEAKER_BED_BINS; bin++)
+	{
+		float azimuth = speaker_layout_mixed(6)->azimuth[bin] * (3.14159265f / 180.0f);
+
+		if (bin == SPEAKER_LFE)
+		{
+			memset(speaker_layout.bed[bin], 0, sizeof(speaker_layout.bed[bin]));
+			speaker_layout.bed[bin][SPEAKER_LFE] = 1.0f;
+		}
+		else
+			speaker_pan_spread(sinf(azimuth), 0.0f, cosf(azimuth), 0.0f, 0.0f, speaker_layout.bed[bin]);
+	}
+}
+
+/* frames of the Xbox's 5.1 channels (bins) added to a frame of the
+layout's speakers (bed) */
+static void speaker_bed_add(float *speakers, const float *bins)
+{
+	unsigned long speaker;
+	int bin;
+
+	for (speaker = 0; speaker < speaker_layout.channels; speaker++)
+	{
+		float sum = 0.0f;
+
+		for (bin = 0; bin < SPEAKER_BED_BINS; bin++)
+			sum += bins[bin] * speaker_layout.bed[bin][speaker];
+		speakers[speaker] += sum;
+	}
+}
+
+/* a voice within its minimum distance, nearing the head: spread so that it
+narrows towards the middle as the pan does (spatialize_at: its side times
+distance / minimum distance), the spread whose mean direction's length,
+sin(s / 2) / (s / 2), is that share; all round at the head. A spread
+voice's channel (spread) keeps its place */
+static float speaker_near_spread(const struct sdl_stream *stream, float distance, BOOL spread)
+{
+	float share, low = 0.0f, high = 3.14159265f;
+	int step;
+
+	if (spread || stream->minimum_distance <= 0.0f || distance >= stream->minimum_distance)
+		return 0.0f;
+	share = distance / stream->minimum_distance;
+	for (step = 0; step < 24; step++)
+	{
+		float middle = 0.5f * (low + high);
+
+		if (sinf(middle) / middle > share)
+			low = middle;
+		else
+			high = middle;
+	}
+	return 0.5f * (low + high) * 2.0f * (180.0f / 3.14159265f);
+}
+
 /* On 5.1 (AC-3) the Xbox played a 3D voice from the front pair of speakers
 and the back pair, never the center or the LFE: the same pair of ears' sound
 on both (the HRTF's, or the pan's), a sound behind heard as the direction
@@ -2403,7 +2749,7 @@ and back pairs, and its way through the HRTF. on: the voice is spread */
 struct spread_gains
 {
 	BOOL on;
-	float left, right, pair[2];
+	float left, right, pair[MAXIMUM_OUTPUT_CHANNELS];
 	struct hrtf_parameters hrtf;
 };
 
@@ -2436,7 +2782,10 @@ static void spatialize_at(const struct sdl_stream *stream, float side, float up,
 	/* and through the HRTF, each ear at the pan's gain in the middle (-3
 	dB), the head's filters doing the rest (a stereo voice's channels mixed
 	to one first, or spread, each its own way: mix_voice) */
-	surround_split(side, up, ahead, pair);
+	if (speaker_panned)
+		speaker_pan(side, up, ahead, speaker_near_spread(stream, distance, spread), pair);
+	else
+		surround_split(side, up, ahead, pair);
 	*hrtf_on = hrtf_enabled || stream->hrtf_mix > 0.0f;
 	if (*hrtf_on)
 	{
@@ -2644,6 +2993,16 @@ static void voice_surround_gains(const struct sdl_stream *stream, float left, fl
 	memset(gains, 0, 2 * sizeof(gains[0]));
 	if (voice_in_world(stream))
 	{
+		/* (panned: the pan's level, its power, from each speaker by
+		speaker_pan's gains in pair) */
+		if (speaker_panned)
+		{
+			float level = sqrtf(left * left + right * right);
+
+			for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+				gains[0][speaker] = level * pair[speaker];
+			return;
+		}
 		gains[0][0] = left * pair[0];
 		gains[0][4] = left * pair[1];
 		gains[0][1] = right * pair[0];
@@ -2658,6 +3017,16 @@ static void voice_surround_gains(const struct sdl_stream *stream, float left, fl
 	{
 		gains[0][speaker] = voice_level(gains[0][speaker] * stream->volume) * master_volume;
 		gains[1][speaker] = voice_level(gains[1][speaker] * stream->volume) * master_volume;
+	}
+	/* (on 7.1 the Xbox's 5.1 bins each from its own direction) */
+	if (output_channels == 8)
+	{
+		float bins[2][MAXIMUM_OUTPUT_CHANNELS];
+
+		memcpy(bins, gains, sizeof(bins));
+		memset(gains, 0, 2 * sizeof(gains[0]));
+		speaker_bed_add(gains[0], bins[0]);
+		speaker_bed_add(gains[1], bins[1]);
 	}
 }
 
@@ -3276,7 +3645,7 @@ static struct echo_speaker
 {
 	struct hrtf_parameters hrtf;
 	float kept[2][HRTF_FRAMES], bands[HRTF_BANDS - 1][2];
-	float left, right, pair[2];
+	float left, right, pair[MAXIMUM_OUTPUT_CHANNELS];
 } echo_speakers[ECHO_SPEAKERS];
 static unsigned long echo_placed_channels;
 static BOOL echo_placed, echo_placed_hrtf;
@@ -4150,7 +4519,10 @@ static void echo_decode(float *output, unsigned long frames)
 			float horizontal = sqrtf(d[0] * d[0] + d[2] * d[2]);
 			float pan = horizontal > 1.0e-4f ? d[0] / horizontal * 0.75f : 0.0f, angle = (pan + 1.0f) * 0.25f * 3.14159265f;
 
-			surround_split(d[0], d[1], d[2], at->pair);
+			if (speaker_panned)
+				speaker_pan(d[0], d[1], d[2], 0.0f, at->pair);
+			else
+				surround_split(d[0], d[1], d[2], at->pair);
 			at->left = cosf(angle);
 			at->right = sinf(angle);
 			memset(&at->hrtf, 0, sizeof(at->hrtf));
@@ -4181,6 +4553,18 @@ static void echo_decode(float *output, unsigned long frames)
 			struct hrtf_parameters held = at->hrtf;
 
 			hrtf_run(&at->hrtf, at->kept, at->bands, signal, output, frames, 0, &held, 1.0f, 0.0f, 1.0f);
+		}
+		else if (speaker_panned)
+		{
+			/* (panned: each speaker by speaker_pan's gains) */
+			for (frame = 0; frame < frames; frame++)
+			{
+				float *speakers = output + frame * output_channels;
+				unsigned long channel;
+
+				for (channel = 0; channel < output_channels; channel++)
+					speakers[channel] += signal[frame] * at->pair[channel];
+			}
 		}
 		else if (output_channels == 6)
 		{
@@ -4288,9 +4672,9 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	struct hrtf_parameters target_hrtf;
 	float hrtf_direct[MIX_CHUNK_FRAMES];
 	/* on 5.1, the speakers' gains (voice_surround_gains) */
-	BOOL surround = output_channels == 6, surround_heard = FALSE;
+	BOOL surround = output_channels >= 6, surround_heard = FALSE;
 	float target_surround[2][MAXIMUM_OUTPUT_CHANNELS], surround_gains[2][MAXIMUM_OUTPUT_CHANNELS];
-	float ramp_surround[2][MAXIMUM_OUTPUT_CHANNELS], pair[2];
+	float ramp_surround[2][MAXIMUM_OUTPUT_CHANNELS], pair[MAXIMUM_OUTPUT_CHANNELS];
 	unsigned long speaker;
 	/* (audio.propagation "enhanced": its early reflections (echo_mix) from
 	its mono signal, into the bus at the mix's frame of send; restarting) */
@@ -4402,7 +4786,14 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 	{
 		voice_surround_gains(stream, target_left, target_right, pair, target_surround);
 		/* (a spread voice's right channel from its own place) */
-		if (spread)
+		if (spread && speaker_panned)
+		{
+			float level = sqrtf(second.left * second.left + second.right * second.right);
+
+			for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+				target_surround[1][speaker] = level * second.pair[speaker];
+		}
+		else if (spread)
 		{
 			target_surround[1][0] = second.left * second.pair[0];
 			target_surround[1][4] = second.left * second.pair[1];
@@ -4679,7 +5070,7 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 			stereo voice's in the world mixed to one) channel; the second the
 			right; through the HRTF (hrtf_process, after), the pan's share
 			while the choice changes */
-			float *speakers = output + frame * MAXIMUM_OUTPUT_CHANNELS;
+				float *speakers = output + frame * output_channels;
 			float panned = hrtf_running ? 1.0f - hrtf_mix : 1.0f;
 			float first = sample_left * panned;
 			float second = (one_channel ? 0.0f : sample_right) * panned;
@@ -4690,7 +5081,7 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 				hrtf_second_direct[frame] = sample_right;
 				hrtf_mix = hrtf_mix_step(hrtf_mix, ramp_hrtf_mix, hrtf_mix_end);
 			}
-			for (speaker = 0; speaker < MAXIMUM_OUTPUT_CHANNELS; speaker++)
+			for (speaker = 0; speaker < output_channels; speaker++)
 			{
 				speakers[speaker] += first * surround_gains[0][speaker] + second * surround_gains[1][speaker];
 				surround_gains[0][speaker] += ramp_surround[0][speaker];
@@ -5337,6 +5728,17 @@ static void reverb_process(const float *send, float *output, unsigned long frame
 			output[frame * 6 + 4] += held[2] * level;
 			output[frame * 6 + 5] += held[3] * level;
 		}
+		else if (output_channels == 8)
+		{
+			float bins[SPEAKER_BED_BINS];
+
+			bins[0] = held[0] * level;
+			bins[1] = held[1] * level;
+			bins[2] = bins[3] = 0.0f;
+			bins[4] = held[2] * level;
+			bins[5] = held[3] * level;
+			speaker_bed_add(output + frame * 8, bins);
+		}
 		else
 		{
 			output[frame * 2] += (held[0] + 0.70710678f * held[2]) * level;
@@ -5425,7 +5827,7 @@ static void lfe_lowpass(float *output, unsigned long frames)
 
 	if (!lfe.ready)
 		lfe_initialize();
-	if (output_channels != 6)
+	if (output_channels < 6)
 	{
 		memset(lfe.state, 0, sizeof(lfe.state));
 		return;
@@ -5438,14 +5840,14 @@ static void lfe_lowpass(float *output, unsigned long frames)
 	}
 	if (section == LFE_SECTIONS)
 	{
-		for (frame = 0; frame < frames && !output[frame * 6 + 3]; frame++)
+		for (frame = 0; frame < frames && !output[frame * output_channels + SPEAKER_LFE]; frame++)
 			;
 		if (frame == frames)
 			return;
 	}
 	for (frame = 0; frame < frames; frame++)
 	{
-		double x = output[frame * 6 + 3];
+		double x = output[frame * output_channels + SPEAKER_LFE];
 
 		for (section = 0; section < LFE_SECTIONS; section++)
 		{
@@ -5457,7 +5859,7 @@ static void lfe_lowpass(float *output, unsigned long frames)
 			state[1] = c[0] * x - c[3] * y;
 			x = y;
 		}
-		output[frame * 6 + 3] = flush_denormal((float)x);
+		output[frame * output_channels + SPEAKER_LFE] = flush_denormal((float)x);
 	}
 	/* (fed silence, the state decays into the denormals within a second or
 	two: flush_denormal's) */
@@ -5466,6 +5868,174 @@ static void lfe_lowpass(float *output, unsigned long frames)
 		if (fabs(lfe.state[section][0]) < 1.0e-20 && fabs(lfe.state[section][1]) < 1.0e-20)
 			lfe.state[section][0] = lfe.state[section][1] = 0.0;
 	}
+}
+
+/* ---------- bass management
+
+audio.crossover_hz (with audio.speaker_render "panned" on 5.1 and 7.1): the
+bass of every main speaker below the crossover moved to the LFE, for mains
+too small to play it (a PC's speakers, a soundbar's satellites) where the
+receiver does not: each main through a 4th order Linkwitz-Riley high pass,
+their sum through its low pass added to the LFE 10 dB down (the LFE channel
+plays 10 dB above the mains in band, ITU-R BS.775), so a main's sound and
+its bass from the subwoofer add up flat (the two halves sum to an
+all-pass). 0, the default: off. CROSSOVER_LOWEST to CROSSOVER_HIGHEST Hz.
+On audio.channels "2.1" the same split, of the stereo mix's two speakers,
+always on (CROSSOVER_SUBWOOFER Hz when the setting is 0): subwoofer_split.
+
+The mains' bass added up on the LFE can pass full scale where the mains do
+not (offline, every main of 7.1 at full scale with the same bass: +7.7
+dBFS, +11 with the game's own LFE), and the master limiter, one gain over
+every channel, would turn the whole mix down on each such bass note. So the
+LFE alone has its own slow limiter after it (LFE_CEILING, LFE_ATTACK_SECONDS,
+LFE_RELEASE_SECONDS), which the master limiter then seldom meets. On 2.1 the
+sub's share of two speakers at full scale is at most LFE_IN_BAND * 2 (-4
+dBFS, a little more with the Linkwitz-Riley's overshoot): no limiter. */
+#define CROSSOVER_LOWEST 40.0
+#define CROSSOVER_HIGHEST 200.0
+#define CROSSOVER_SUBWOOFER 80.0
+#define LFE_IN_BAND 0.31622776601683794
+#define LFE_CEILING 0.70794578438413791 /* (-3 dBFS) */
+#define LFE_ATTACK_SECONDS 0.005
+#define LFE_RELEASE_SECONDS 0.2
+
+static struct
+{
+	/* the crossover (Hz; 0 off); each biquad's b0, b1, b2, a1 and a2 (a0
+	1), low pass and high pass, the Linkwitz-Riley's two Butterworth halves
+	alike; the mains' high passes' and the sum's low pass's states
+	(transposed direct form II) */
+	double hz, low[5], high[5];
+	double main_state[MAXIMUM_OUTPUT_CHANNELS][2][2], sum_state[2][2];
+	/* the LFE's limiter: its peak (falling at LFE_RELEASE_SECONDS) and gain */
+	double lfe_peak, lfe_gain;
+} crossover;
+
+static void crossover_set(double hz)
+{
+	double w, alpha, cosine, a0;
+
+	memset(&crossover, 0, sizeof(crossover));
+	crossover.lfe_gain = 1.0;
+	if (!(hz > 0.0))
+		return;
+	crossover.hz = hz < CROSSOVER_LOWEST ? CROSSOVER_LOWEST : hz > CROSSOVER_HIGHEST ? CROSSOVER_HIGHEST : hz;
+	w = 2.0 * 3.14159265358979 * crossover.hz / OUTPUT_RATE;
+	alpha = sin(w) * 0.70710678118654752;
+	cosine = cos(w);
+	a0 = 1.0 + alpha;
+	crossover.low[0] = crossover.low[2] = 0.5 * (1.0 - cosine) / a0;
+	crossover.low[1] = (1.0 - cosine) / a0;
+	crossover.high[0] = crossover.high[2] = 0.5 * (1.0 + cosine) / a0;
+	crossover.high[1] = -(1.0 + cosine) / a0;
+	crossover.low[3] = crossover.high[3] = -2.0 * cosine / a0;
+	crossover.low[4] = crossover.high[4] = (1.0 - alpha) / a0;
+}
+
+static double crossover_biquad(const double *k, double *state, double x)
+{
+	double y = k[0] * x + state[0];
+
+	state[0] = k[1] * x - k[3] * y + state[1];
+	state[1] = k[2] * x - k[4] * y;
+	return y;
+}
+
+/* frames of channels (one of them lfe) bass managed: each other channel
+high passed, their sum low passed into lfe, 10 dB down */
+static void bass_redirect(float *output, unsigned long frames, unsigned long channels, unsigned long lfe)
+{
+	unsigned long frame, channel;
+	int section;
+
+	for (frame = 0; frame < frames; frame++)
+	{
+		float *speakers = output + frame * channels;
+		double sum = 0.0;
+
+		for (channel = 0; channel < channels; channel++)
+		{
+			double x;
+
+			if (channel == lfe)
+				continue;
+			x = speakers[channel];
+			sum += x;
+			for (section = 0; section < 2; section++)
+				x = crossover_biquad(crossover.high, crossover.main_state[channel][section], x);
+			speakers[channel] = flush_denormal((float)x);
+		}
+		for (section = 0; section < 2; section++)
+			sum = crossover_biquad(crossover.low, crossover.sum_state[section], sum);
+		speakers[lfe] = flush_denormal((float)(speakers[lfe] + LFE_IN_BAND * sum));
+	}
+	/* (silence decays the states toward the denormals) */
+	for (channel = 0; channel <= MAXIMUM_OUTPUT_CHANNELS; channel++)
+	{
+		for (section = 0; section < 2; section++)
+		{
+			double *state = channel < MAXIMUM_OUTPUT_CHANNELS ? crossover.main_state[channel][section] :
+				crossover.sum_state[section];
+
+			if (fabs(state[0]) < 1e-30)
+				state[0] = 0.0;
+			if (fabs(state[1]) < 1e-30)
+				state[1] = 0.0;
+		}
+	}
+}
+
+/* frames of channels' lfe held under LFE_CEILING: a peak that falls over
+LFE_RELEASE_SECONDS, the gain that keeps it at the ceiling reached over
+LFE_ATTACK_SECONDS going down and at once going up (the peak's fall is the
+release) */
+static void lfe_limit(float *output, unsigned long frames, unsigned long channels, unsigned long lfe)
+{
+	double const attack = 1.0 - exp(-1.0 / (LFE_ATTACK_SECONDS * OUTPUT_RATE));
+	double const release = exp(-1.0 / (LFE_RELEASE_SECONDS * OUTPUT_RATE));
+	unsigned long frame;
+
+	for (frame = 0; frame < frames; frame++)
+	{
+		float *sample = output + frame * channels + lfe;
+		double level = fabs(*sample), target;
+
+		crossover.lfe_peak = level > crossover.lfe_peak ? level : crossover.lfe_peak * release;
+		target = crossover.lfe_peak > LFE_CEILING ? LFE_CEILING / crossover.lfe_peak : 1.0;
+		crossover.lfe_gain += target < crossover.lfe_gain ? (target - crossover.lfe_gain) * attack :
+			target - crossover.lfe_gain;
+		if (crossover.lfe_gain < 1.0)
+			*sample = flush_denormal((float)(*sample * crossover.lfe_gain));
+	}
+	if (crossover.lfe_peak < 1e-30)
+		crossover.lfe_peak = 0.0;
+}
+
+/* frames of output (frames of output_channels) bass managed, panned on 5.1
+and 7.1 */
+static void bass_manage(float *output, unsigned long frames)
+{
+	if (!crossover.hz || !speaker_panned || output_channels < 6)
+		return;
+	bass_redirect(output, frames, output_channels, SPEAKER_LFE);
+	lfe_limit(output, frames, output_channels, SPEAKER_LFE);
+}
+
+/* audio.channels "2.1": frames of the stereo mix (after the master stage)
+into frames of 2.1 (wide: left, right, LFE), the two speakers' bass on the
+subwoofer (debug.audio_record keeps the stereo mix, before it) */
+static void subwoofer_split(const float *stereo, float *wide, unsigned long frames)
+{
+	unsigned long frame;
+
+	for (frame = 0; frame < frames; frame++)
+	{
+		wide[frame * 3] = stereo[frame * 2];
+		wide[frame * 3 + 1] = stereo[frame * 2 + 1];
+		wide[frame * 3 + 2] = 0.0f;
+	}
+	if (crossover.hz)
+		bass_redirect(wide, frames, 3, 2);
 }
 
 /* ---------- subsonic filter
@@ -6397,7 +6967,7 @@ static void voices_report_make(void)
 	for (stream = mixing_streams; stream && voices_report.count < VOICES_REPORTED; stream = stream->mixing_link)
 	{
 		struct voice_report *report = &voices_report.voices[voices_report.count];
-		float offset[3], right_axis[3], room, direct_lowpass, room_lowpass, pair[2];
+		float offset[3], right_axis[3], room, direct_lowpass, room_lowpass, pair[MAXIMUM_OUTPUT_CHANNELS];
 		int axis;
 
 		if (!voice_in_world(stream) || stream->paused || !stream->mixing_count)
@@ -6736,6 +7306,14 @@ static void rain_mix(float *output, unsigned long frames)
 			output[frame * 6 + 4] += heard[1];
 			output[frame * 6 + 5] += heard[0];
 		}
+		else if (output_channels == 8)
+		{
+			float bins[SPEAKER_BED_BINS] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+			bins[4] = heard[1];
+			bins[5] = heard[0];
+			speaker_bed_add(output + frame * 8, bins);
+		}
 	}
 }
 
@@ -6811,9 +7389,11 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 	}
 	/* inhouse (survey #21): rain on the listener */
 	rain_mix(output, frames);
+	/* (audio.crossover_hz: the bass to the LFE) */
+	bass_manage(output, frames);
 	/* the players' voices (voice_audio.c), dry, under the limiter; on 5.1
-	from the front pair */
-	if (output_channels == 6)
+	from the front pair (7.1 too) */
+	if (output_channels >= 6)
 	{
 		float voices[MIX_CHUNK_FRAMES * OUTPUT_CHANNELS];
 		unsigned long frame;
@@ -6822,8 +7402,8 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 		voice_audio_mix(voices, frames);
 		for (frame = 0; frame < frames; frame++)
 		{
-			output[frame * 6] += voices[frame * 2];
-			output[frame * 6 + 1] += voices[frame * 2 + 1];
+			output[frame * output_channels] += voices[frame * 2];
+			output[frame * output_channels + 1] += voices[frame * 2 + 1];
 		}
 	}
 	else
@@ -6855,6 +7435,54 @@ static unsigned long output_channels_choose(const char *setting, int device_chan
 	if (setting && !strcmp(setting, "auto") && device_channels >= 6)
 		return 6;
 	return 2;
+}
+
+/* the same with audio.speaker_render (panned): "7.1", and "auto" on a
+device of eight channels or more, is 7.1 (8) when panned; the Xbox's
+render (not panned) has only 5.1, which "7.1" plays */
+static unsigned long output_channels_choose_render(const char *setting, int device_channels, BOOL panned)
+{
+	if (setting && !strcmp(setting, "7.1"))
+		return panned ? 8 : 6;
+	if (panned && setting && !strcmp(setting, "auto") && device_channels >= 8)
+		return 8;
+	return output_channels_choose(setting, device_channels);
+}
+
+/* audio.channels "2.1" (never "auto": a PC's 2.1 speakers take stereo and
+split it themselves) */
+static BOOL subwoofer_chosen(const char *setting)
+{
+	return setting && !strcmp(setting, "2.1");
+}
+
+/* the channels the device carries */
+static unsigned long stream_channels(void)
+{
+	return subwoofer ? 3 : output_channels;
+}
+
+/* how the log names the output */
+static const char *output_described(void)
+{
+	unsigned long index;
+
+	for (index = 0; index < SPEAKER_LAYOUTS; index++)
+	{
+		if (speaker_layouts[index].channels == stream_channels() && speaker_layouts[index].mixed == output_channels)
+			return speaker_layouts[index].described;
+	}
+	return "stereo";
+}
+
+/* audio.speaker_render: "panned" or (anything else) "xbox" */
+static BOOL speaker_render_panned(void)
+{
+	const char *setting = config_string("audio.speaker_render");
+
+	if (setting && strcmp(setting, "xbox") && strcmp(setting, "panned"))
+		platform_log("audio.speaker_render \"%s\" is not \"xbox\" or \"panned\"; using \"xbox\"", setting);
+	return setting && !strcmp(setting, "panned");
 }
 
 /* ---------- output */
@@ -7103,8 +7731,8 @@ static const char *audio_device_setting(void)
 
 static void SDLCALL audio_callback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount)
 {
-	float buffer[MIX_CHUNK_FRAMES * MAXIMUM_OUTPUT_CHANNELS];
-	unsigned long handed = 0;
+	float buffer[MIX_CHUNK_FRAMES * MAXIMUM_OUTPUT_CHANNELS], wide[MIX_CHUNK_FRAMES * 3];
+	unsigned long handed = 0, channels = stream_channels();
 	Sint64 now;
 	Uint64 began = mix_profile_on ? SDL_GetTicksNS() : 0;
 
@@ -7122,7 +7750,8 @@ static void SDLCALL audio_callback(void *userdata, SDL_AudioStream *stream, int 
 	sound_latency_request_ns = (Uint64)timing.request_ns;
 	while (additional_amount > 0)
 	{
-		unsigned long frames = (unsigned long)additional_amount / (output_channels * sizeof(float));
+		unsigned long frames = (unsigned long)additional_amount / (channels * sizeof(float));
+		float *played = subwoofer ? wide : buffer;
 
 		if (frames > MIX_CHUNK_FRAMES)
 			frames = MIX_CHUNK_FRAMES;
@@ -7132,16 +7761,19 @@ static void SDLCALL audio_callback(void *userdata, SDL_AudioStream *stream, int 
 		sound_latency_request_ns = 0;
 		if (mix_muted)
 			memset(buffer, 0, frames * output_channels * sizeof(float));
+		/* (audio.channels "2.1") */
+		if (subwoofer)
+			subwoofer_split(buffer, wide, frames);
 		if (mix_profile_on)
 		{
 			Uint64 put = SDL_GetTicksNS();
 
-			SDL_PutAudioStreamData(stream, buffer, (int)(frames * output_channels * sizeof(float)));
+			SDL_PutAudioStreamData(stream, played, (int)(frames * channels * sizeof(float)));
 			mix_profile.parts_ns[_mix_part_put] += SDL_GetTicksNS() - put;
 		}
 		else
-			SDL_PutAudioStreamData(stream, buffer, (int)(frames * output_channels * sizeof(float)));
-		additional_amount -= (int)(frames * output_channels * sizeof(float));
+			SDL_PutAudioStreamData(stream, played, (int)(frames * channels * sizeof(float)));
+		additional_amount -= (int)(frames * channels * sizeof(float));
 		handed += frames;
 	}
 	now = (Sint64)SDL_GetTicksNS();
@@ -7294,14 +7926,15 @@ static unsigned long choose_output_channels(SDL_AudioDeviceID device)
 
 	if (setting && !strcmp(setting, "auto") && SDL_GetAudioDeviceFormat(device, &spec, NULL))
 		device_channels = spec.channels;
-	if (setting && strcmp(setting, "auto") && strcmp(setting, "stereo") && strcmp(setting, "5.1"))
-		platform_log("audio.channels \"%s\" is not \"auto\", \"stereo\" or \"5.1\"; using stereo", setting);
+	if (setting && strcmp(setting, "auto") && !speaker_layout_named(setting))
+		platform_log("audio.channels \"%s\" is not \"auto\", \"stereo\", \"2.1\", \"5.1\" or \"7.1\"; using stereo",
+			setting);
 	if (setting && !strcmp(setting, "auto"))
 	{
 		platform_log("sound: the device has %d channels%s", device_channels,
 			device_channels ? "" : " (it cannot say: stereo)");
 	}
-	return output_channels_choose(setting, device_channels);
+	return output_channels_choose_render(setting, device_channels, speaker_render_panned());
 #endif
 }
 
@@ -7379,7 +8012,7 @@ static SDL_AudioStream *audio_open(void)
 	spec.format = SDL_AUDIO_F32;
 	/* (on a device opened again, the game's mix bins are set for the
 	channels the sound started with; SDL turns them into the device's) */
-	spec.channels = (int)output_channels;
+	spec.channels = (int)stream_channels();
 	spec.freq = OUTPUT_RATE;
 	snprintf(frames, sizeof(frames), "%ld", buffer_frames);
 	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
@@ -7548,7 +8181,21 @@ static void audio_start(void)
 	{
 		snprintf(audio_device_name, sizeof(audio_device_name), "%s", audio_device_setting());
 		output_channels = choose_output_channels(platform_audio_device(FALSE, audio_device_name));
-		platform_log("sound: %s", output_channels == 6 ? "5.1 surround" : "stereo");
+		speaker_panned = output_channels > 2 && speaker_render_panned();
+		subwoofer = output_channels == 2 && subwoofer_chosen(config_string("audio.channels"));
+		speaker_layout_set(speaker_panned ? output_channels : 0);
+		if (subwoofer)
+		{
+			double hz = config_real("audio.crossover_hz");
+
+			crossover_set(hz > 0.0 ? hz : CROSSOVER_SUBWOOFER);
+		}
+		else
+			crossover_set(speaker_panned ? config_real("audio.crossover_hz") : 0.0);
+		platform_log("sound: %s%s", output_described(),
+			speaker_panned ? ", the world's sounds panned over the speakers (audio.speaker_render)" : "");
+		if (subwoofer)
+			platform_log("sound: the bass below %g Hz on the subwoofer (audio.crossover_hz)", crossover.hz);
 		buffer_frames_choose();
 		audio_device_read_at = config_changes();
 		audio_stream = audio_open();
@@ -7556,6 +8203,10 @@ static void audio_start(void)
 			return;
 		platform_log("cannot open an audio device (%s); sound is silent", SDL_GetError());
 		output_channels = 2;
+		speaker_panned = FALSE;
+		subwoofer = FALSE;
+		speaker_layout_set(0);
+		crossover_set(0.0);
 	}
 	silent_clock_start();
 }
@@ -7582,8 +8233,7 @@ static void sound_device_open(void)
 	audio_stream = audio_open();
 	if (audio_stream)
 	{
-		platform_log("audio: the sound is on: playing on %s (%s)", audio_device_name,
-			output_channels == 6 ? "5.1 surround" : "stereo");
+		platform_log("audio: the sound is on: playing on %s (%s)", audio_device_name, output_described());
 		return;
 	}
 	platform_log("audio: cannot open an audio device (%s); sound is silent", SDL_GetError());
@@ -8033,13 +8683,14 @@ VOID WINAPI DirectSoundDoWork(void)
 	headphones = host_audio_headphones();
 	/* (on 5.1 too, to the front and back pairs, as the Xbox's AC-3:
 	surround_split) */
-	hrtf_enabled = spatial_hrtf(spatial_setting, vr_running, vr_hrtf);
+	hrtf_enabled = !speaker_panned && spatial_hrtf(spatial_setting, vr_running, vr_hrtf);
 	if (headphones != logged_headphones || hrtf_enabled != logged_hrtf)
 	{
 		logged_headphones = headphones;
 		logged_hrtf = hrtf_enabled;
 		platform_log("audio: the sound plays on %s; the world's sounds %s (audio.spatial \"%s\"%s)",
 			headphones > 0 ? "headphones" : headphones == 0 ? "speakers" : "a device not known (speakers)",
+			speaker_panned ? "panned over the speakers round you (audio.speaker_render \"panned\")" :
 			hrtf_enabled ? (output_channels == 6 ? "through the HRTF, on the 5.1's front and back pairs" :
 			"through the HRTF") : "panned",
 			spatial_setting, vr_running ? ", the VR mode: vr.hrtf" : "");
@@ -8070,7 +8721,7 @@ HRESULT WINAPI IDirectSound_GetCaps(LPDIRECTSOUND sound, LPDSCAPS caps)
 HRESULT WINAPI IDirectSound_GetSpeakerConfig(LPDIRECTSOUND sound, LPDWORD speaker_config)
 {
 	(void)sound;
-	*speaker_config = output_channels == 6 ? DSSPEAKER_ENABLE_AC3 : DSSPEAKER_STEREO;
+	*speaker_config = output_channels >= 6 ? DSSPEAKER_ENABLE_AC3 : DSSPEAKER_STEREO;
 	return DS_OK;
 }
 
