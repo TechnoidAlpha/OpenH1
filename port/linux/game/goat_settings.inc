@@ -33,7 +33,7 @@ boolean menu_tags_open(struct widget_instance *widget, struct event_record *even
 	boolean *deleted);
 void menu_tags_back(struct widget_instance *widget, struct event_record *event, boolean *deleted);
 
-#define GOAT_TAB_COUNT 6
+#define GOAT_TAB_COUNT 7
 #define GOAT_MAXIMUM_ROWS 224
 /* (a choice drawn as a bar: of this many values at least, numbers) */
 #define GOAT_BAR_LEAST 5
@@ -56,11 +56,13 @@ int config_write_error(void);
 int config_migrations_total(void);
 int config_migration(int index, char const **name, char const **why);
 
-/* the tabs, by their ids (the tab bar's, screens/goat_settings.xml's): each
-the model's screen goat/<id> */
+/* the tabs, by their ids (the tab bar's, screens/goat_settings.xml's): the
+first PINNED (the rows pinned, goat_pins), each other the model's screen
+goat/<id> */
+#define GOAT_TAB_PINNED 0
 static char const *const goat_tab_ids[GOAT_TAB_COUNT] =
 {
-	"display", "graphics", "audio", "controls", "gameplay", "system"
+	"pinned", "display", "graphics", "audio", "controls", "gameplay", "system"
 };
 
 /* a row of the table: a section's heading (row NULL), or a page's row and
@@ -205,6 +207,146 @@ static char const *goat_row_page(struct goat_row const *listed)
 	return listed->page->name;
 }
 
+/* ---- the rows pinned: display.menu_pins, their ids ("<page>:<key>": the
+row's page's screen, the row's key there) split by spaces, in the order they
+were pinned, written as a row is pinned (a pin waits for no APPLY). PINNED
+lists them, shown only while one is pinned (goat.pins); while PINNED is the
+tab its rows are held as they were as it was opened, so a row unpinned there
+keeps its place, its mark hollow, until another tab is chosen */
+#define GOAT_PINS 32
+#define GOAT_PIN_LENGTH 192
+
+static struct
+{
+	char pinned[GOAT_PINS][GOAT_PIN_LENGTH];
+	short pinned_count;
+	char held[GOAT_PINS][GOAT_PIN_LENGTH];
+	short held_count;
+	boolean holding;
+	/* (display.menu_pins read as config_changes was this) */
+	boolean known;
+	unsigned long changes;
+} goat_pins;
+
+/* a row's pin id, FALSE for a row that has none (a link of the tab's own,
+with no key) */
+static boolean goat_pin_id(struct goat_row const *listed, char *id, unsigned int size)
+{
+	if (!listed || !listed->page || !listed->page->name || !listed->row->key)
+		return FALSE;
+	return snprintf(id, size, "%s:%s", listed->page->name, listed->row->key) < (int)size;
+}
+
+static boolean goat_pins_has(char const *id)
+{
+	short index;
+
+	for (index = 0; index < goat_pins.pinned_count; index++)
+	{
+		if (!strcmp(goat_pins.pinned[index], id))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* display.menu_pins read again when a setting has been written since */
+static void goat_pins_read(void)
+{
+	char const *text;
+
+	if (goat_pins.known && goat_pins.changes == config_changes())
+		return;
+	goat_pins.known = TRUE;
+	goat_pins.changes = config_changes();
+	goat_pins.pinned_count = 0;
+	for (text = config_string("display.menu_pins"); text && *text && goat_pins.pinned_count < GOAT_PINS; )
+	{
+		size_t length;
+
+		while (*text == ' ')
+			text++;
+		length = strcspn(text, " ");
+		if (length > 0 && length < GOAT_PIN_LENGTH)
+		{
+			char *id = goat_pins.pinned[goat_pins.pinned_count];
+
+			memcpy(id, text, length);
+			id[length] = 0;
+			if (!goat_pins_has(id))
+				goat_pins.pinned_count++;
+		}
+		text += length;
+	}
+}
+
+/* a pin's row: its page's screen and its row there shown on this machine
+(FALSE: none, its page's row not shown, or a profile's with none edited) */
+static boolean goat_pin_row(char const *id, struct goat_row *listed)
+{
+	char page[GOAT_PIN_LENGTH];
+	char const *key = strchr(id, ':');
+
+	if (!key || key == id || (size_t)(key - id) >= sizeof(page))
+		return FALSE;
+	memcpy(page, id, (size_t)(key - id));
+	page[key - id] = 0;
+	listed->page = goat_model_screen(page);
+	listed->row = goat_model_row(listed->page, key + 1);
+	listed->heading = NULL;
+	return listed->row && listed->row->label;
+}
+
+/* PINNED's rows: the pins, held as they were while it is the tab */
+static void goat_pins_list(void)
+{
+	short index;
+
+	goat_pins_read();
+	if (goat.tab == GOAT_TAB_PINNED && goat_pins.holding)
+		return;
+	for (index = 0; index < goat_pins.pinned_count; index++)
+		memcpy(goat_pins.held[index], goat_pins.pinned[index], GOAT_PIN_LENGTH);
+	goat_pins.held_count = goat_pins.pinned_count;
+	goat_pins.holding = goat.tab == GOAT_TAB_PINNED;
+}
+
+/* whether PINNED is shown: a row pinned, or its rows held while it is the
+tab */
+static boolean goat_pins_shown(void)
+{
+	goat_pins_list();
+	return goat_pins.pinned_count > 0 || (goat_pins.holding && goat_pins.held_count > 0);
+}
+
+/* a row pinned, or unpinned (written at once); FALSE if it was not written */
+static boolean goat_pin_switch(char const *id)
+{
+	char text[GOAT_PINS * (GOAT_PIN_LENGTH + 1)];
+	boolean was;
+	short index;
+
+	goat_pins_read();
+	was = goat_pins_has(id);
+	if (!was && goat_pins.pinned_count >= GOAT_PINS)
+		return FALSE;
+	text[0] = 0;
+	for (index = 0; index < goat_pins.pinned_count; index++)
+	{
+		if (strcmp(goat_pins.pinned[index], id))
+			snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s%s", text[0] ? " " : "",
+				goat_pins.pinned[index]);
+	}
+	if (!was)
+		snprintf(text + strlen(text), sizeof(text) - strlen(text), "%s%s", text[0] ? " " : "", id);
+	if (!config_write("display.menu_pins", text))
+	{
+		platform_log("menus: GOAT settings: the pins were not written");
+		return FALSE;
+	}
+	goat_pins_read();
+	return TRUE;
+}
+
 /* the tab's rows, read again: its sections' headings (a section none of
 whose rows is shown, none) and the rows their pages show */
 static void goat_list(void)
@@ -216,6 +358,16 @@ static void goat_list(void)
 	long index;
 
 	goat.count = 0;
+	goat_pins_list();
+	if (goat.tab == GOAT_TAB_PINNED)
+	{
+		for (index = 0; index < goat_pins.held_count && goat.count < GOAT_MAXIMUM_ROWS; index++)
+		{
+			if (goat_pin_row(goat_pins.held[index], &goat.rows[goat.count]))
+				goat.count++;
+		}
+		return;
+	}
 	snprintf(name, sizeof(name), "goat/%s", goat_tab_ids[PIN(goat.tab, 0, GOAT_TAB_COUNT - 1)]);
 	tab = goat_model_screen(name);
 	for (index = 0; model && tab && index < tab->row_count && goat.count < GOAT_MAXIMUM_ROWS - 1; index++)
@@ -382,6 +534,18 @@ static boolean goat_tab_edited(short tab)
 
 	if (!settings_pending.count)
 		return FALSE;
+	if (tab == GOAT_TAB_PINNED)
+	{
+		struct goat_row pinned;
+
+		goat_pins_read();
+		for (index = 0; index < goat_pins.pinned_count; index++)
+		{
+			if (goat_pin_row(goat_pins.pinned[index], &pinned) && goat_row_edited(&pinned))
+				return TRUE;
+		}
+		return FALSE;
+	}
 	snprintf(name, sizeof(name), "goat/%s", goat_tab_ids[PIN(tab, 0, GOAT_TAB_COUNT - 1)]);
 	screen = goat_model_screen(name);
 	for (index = 0; model && screen && index < screen->row_count; index++)
@@ -608,7 +772,7 @@ static int goat_heading(short index, unsigned short *words, short size)
 }
 
 /* a row's cells: its label (its plate's marks: a change waiting, not
-enabled), its value (its control); both dimmed while its page does not
+enabled, pinned), its value (its control); both dimmed while its page does not
 enable it */
 static void goat_cell(short index, char const *column, int focused, struct menu_table_cell *cell)
 {
@@ -621,8 +785,15 @@ static void goat_cell(short index, char const *column, int focused, struct menu_
 		return;
 	if (!strcmp(column, "label"))
 	{
+		char id[GOAT_PIN_LENGTH];
+
 		snprintf(text, sizeof(text), "%s", listed->row->label);
 		cell->edited = (short)goat_row_edited(listed);
+		if (goat_pin_id(listed, id, sizeof(id)))
+		{
+			goat_pins_read();
+			cell->pin = (short)(goat_pins_has(id) ? 2 : 1);
+		}
 	}
 	else if (!strcmp(column, "value"))
 	{
@@ -662,7 +833,8 @@ static void goat_returned(void)
 	goat.kept_count = 0;
 }
 
-/* opened: from Settings, on the first tab's first row; back from a page a
+/* opened: from Settings, on the first tab's first row (PINNED while a row
+is pinned, else DISPLAY); back from a page a
 row opened, where it was, with the changes kept */
 static void goat_opened(void)
 {
@@ -672,7 +844,9 @@ static void goat_opened(void)
 		goat_returned();
 		return;
 	}
-	goat.tab = 0;
+	goat_pins.holding = FALSE;
+	goat_pins_read();
+	goat.tab = (short)(goat_pins.pinned_count > 0 ? GOAT_TAB_PINNED : GOAT_TAB_PINNED + 1);
 	goat.refocus = TRUE;
 	goat_notice_clear();
 	goat_notice_migrated();
@@ -844,7 +1018,8 @@ static struct widget_instance *goat_question_close(struct widget_instance *widge
 /* ---- the goat.* bindings and the goat actions */
 
 /* a binding's value, UTF-8 ("goat.<name>": nonzero if it has one): the
-tab's id, the tabs with a change waiting (their ids), the chosen row's label
+tab's id, the tabs with a change waiting (their ids), whether PINNED is
+shown, the chosen row's label
 and help (its note after it), whether it has a change waiting, whether
 changes wait and how many, and the words for a tab with no rows */
 int pc_menu_goat_value(char const *name, char *value, unsigned long size)
@@ -869,6 +1044,11 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 			if (goat_tab_edited(tab) && at + strlen(goat_tab_ids[tab]) + 2 <= size)
 				snprintf(value + at, size - at, "%s%s", at ? " " : "", goat_tab_ids[tab]);
 		}
+	}
+	else if (!strcmp(name, "goat.pins"))
+	{
+		if (goat_pins_shown())
+			snprintf(value, size, "1");
 	}
 	else if (!strcmp(name, "goat.edited"))
 	{
@@ -1060,6 +1240,17 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 			return FALSE;
 		settings_pending_remove(listed->row->setting);
 		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+	if (!strcmp(name, "goat pin"))
+	{
+		/* (R3, or a click on the plate's pin mark: the row pinned, or
+		unpinned) */
+		char id[GOAT_PIN_LENGTH];
+
+		if (!goat_pin_id(listed, id, sizeof(id)))
+			return FALSE;
+		ui_play_audio_feedback_sound(goat_pin_switch(id) ? SOUND_CURSOR : SOUND_ERROR);
 		return TRUE;
 	}
 	if (!strcmp(name, "goat pick"))

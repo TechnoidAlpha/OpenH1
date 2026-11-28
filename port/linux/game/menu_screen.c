@@ -549,6 +549,7 @@ static struct screen_action const screen_actions[] =
 	/* (GOAT Settings', screens/goat_settings.xml (menu_functions.c's
 	goat_settings.inc): a tab chosen, a row stepped or opened, the changes
 	written or let go of) */
+	{ "goat tab pinned", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat tab display", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat tab graphics", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat tab audio", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
@@ -564,6 +565,8 @@ static struct screen_action const screen_actions[] =
 	value there) */
 	{ "goat reset", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat pick", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	/* (R3, or a click on a plate's pin mark: the row pinned or unpinned) */
+	{ "goat pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	/* (its KEEP or REVERT after a display change, screens/goat_keep.xml) */
 	{ "goat keep", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat keep revert", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
@@ -634,6 +637,7 @@ static char const *const screen_action_names[] =
 	"goat leave save", "goat leave discard",
 	"goat changes", "goat changes row", "goat changes revert", "goat changes save", "goat changes revert ok",
 	"goat changes save ok",
+	"goat tab pinned", "goat pin",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -688,6 +692,7 @@ static char const *const screen_binding_names[] =
 	"checkpoints.play",
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 	"goat.edited", "goat.tab_edited",
+	"goat.pins",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */

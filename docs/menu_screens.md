@@ -896,6 +896,12 @@ that are numbers rising (a word before or after them all, as OFF, passed over), 
 notched at its default; another row's value is its words. A click along a bar sets the value there
 (`goat pick`). X (`goat reset`, a key alone: `key-only`) lets go of the chosen row's change (`{goat.edited}`).
 
+A row may be pinned: R3 (`goat pin`, a key alone) or a click on its plate's pin mark (the table's `pin`) pins it
+or unpins it, written at once to `display.menu_pins` (the rows' ids, `<page>:<key>`, in the order pinned). PINNED,
+the first tab (`if="goat.pins"`), lists the rows pinned and is shown only while one is; Settings opens on it then.
+While it is the tab its rows are held, so a row unpinned there keeps its place, its mark hollow, until another tab
+is chosen. A link of a tab's own (no key) has no pin.
+
 Left and right step a choice or a slider; A steps a choice (a toggle flips) or opens a row's page (a link, or a
 row neither choice nor slider), the changes kept on the way. Changes wait in Settings' pending list, their count
 in the band (`{goat.pending}`): Y (APPLY, `goat apply`) writes them to the profile, B (`goat cancel`) goes back

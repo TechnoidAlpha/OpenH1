@@ -9,12 +9,15 @@ drawn as a bar, notched at its default: kind="control"), a bar at the plate's le
 waiting, dimmed where its page dims it; and in the panel the chosen row's label and help. Left and right step
 a choice or a slider, A steps a choice (a toggle flips) or opens the row's page, the changes kept as they are
 on that page; a click along a bar sets it there; X (RESET, a key alone) lets go of the chosen row's change;
+R3 (a key alone) or a click on the plate's pin mark pins the row or unpins it (display.menu_pins, written at
+once), PINNED, the first tab, listing the rows pinned, shown only while one is;
 Y (APPLY) writes the changes, B goes back and lets go of them (asking first while
 changes wait: screens/goat_leave.xml), View (CHANGES) shows them as rows (screens/goat_changes.xml). The rows and what each key does are
 menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions). -->
 <screen name="goat_settings" background="tall">
 	<header title="SETTINGS" detail="{goat.pending}"/>
 	<tabs current="goat.tab" style="folder" marked="goat.tab_edited">
+		<tab id="pinned" label="PINNED" if="goat.pins" do="goat tab pinned"/>
 		<tab id="display" label="DISPLAY" do="goat tab display"/>
 		<tab id="graphics" label="GRAPHICS" do="goat tab graphics"/>
 		<tab id="audio" label="AUDIO" do="goat tab audio"/>
@@ -22,7 +25,7 @@ menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindi
 		<tab id="gameplay" label="GAMEPLAY" do="goat tab gameplay"/>
 		<tab id="system" label="SYSTEM" do="goat tab system"/>
 	</tabs>
-	<table source="goat.rows" style="plate" do="goat row" left="goat left" right="goat right" empty="{goat.empty}">
+	<table source="goat.rows" style="plate" pin="goat pin" do="goat row" left="goat left" right="goat right" empty="{goat.empty}">
 		<column id="label" label="SETTING" kind="strong" width="236" grow="70" title-width="96" touch="12 7 220 0 70"/>
 		<column id="value" label="VALUE" kind="control" do="goat pick" width="150" grow="74" align="right" touch="236 7 150 70 74"/>
 	</table>
@@ -34,6 +37,7 @@ menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindi
 		<button key="back" label="BACK" do="goat cancel"/>
 		<button key="view" label="CHANGES" if="goat.changed" do="goat changes"/>
 		<button key="x" label="RESET" if="goat.edited" do="goat reset" key-only="true"/>
+		<button key="r3" label="PIN" do="goat pin" key-only="true"/>
 		<button key="y" label="APPLY" side="right" if="goat.changed" do="goat apply"/>
 		<button key="accept" label="SELECT" side="right"/>
 	</buttons>
