@@ -263,6 +263,9 @@ boolean custom_edition_cache_tags_loaded(void);
 boolean custom_edition_cache_stock_tag(long tag_index);
 /* port: whether audio.propagation is "inhouse" (port/linux/game/acoustic_game.c) */
 boolean acoustic_game_inhouse(void);
+/* port: how much farther than its own maximum distance a sound of a class
+is started and kept, audio.inhouse_sound_reach (inhouse alone; else 1) */
+real acoustic_game_sound_reach(short sound_class);
 
 #ifdef HALO_VR
 /* port: the VR mode's listener, the head (port/linux/game/vr_render.c) */
@@ -762,6 +765,40 @@ static short source_audible(
 	real maximum_distance,
 	short cache_kind,
 	long cache_datum_index);
+
+/* port: a sound's maximum distance, as far again as audio.inhouse_sound_reach
+takes its class in "inhouse" (acoustic_game.c); a looping sound's as far as
+the farthest-reaching of its sounds' classes */
+static real sound_reach(
+	long definition_index)
+{
+	return acoustic_game_sound_reach(sound_definition_get(definition_index)->sound_class);
+}
+
+static real looping_sound_reach(
+	struct looping_sound_definition *definition)
+{
+	real reach = 1.f;
+	short index;
+
+	for (index = 0; index < definition->tracks.count; index++)
+	{
+		struct looping_sound_track *track = TAG_BLOCK_GET_ELEMENT(
+			&definition->tracks, index, struct looping_sound_track);
+
+		if (track->loop_sound.index != NONE)
+			reach = MAX(reach, sound_reach(track->loop_sound.index));
+	}
+	for (index = 0; index < definition->details.count; index++)
+	{
+		struct looping_sound_detail *detail = TAG_BLOCK_GET_ELEMENT(
+			&definition->details, index, struct looping_sound_detail);
+
+		if (detail->sound.index != NONE)
+			reach = MAX(reach, sound_reach(detail->sound.index));
+	}
+	return reach;
+}
 static void refresh_sounds(
 	void);
 static void refresh_listener(
@@ -1735,7 +1772,8 @@ static long update_potentially_audible_looping_sound(
 		struct sound_definition *definition =
 			sound_definition_get(definition_index);
 		real maximum_distance =
-			sound_definition_get_maximum_distance(definition_index);
+			sound_definition_get_maximum_distance(definition_index) *
+			sound_reach(definition_index); /* port: inhouse's reach */
 		/* port: the looping sound keeps its obstruction result for the tick */
 		short listener_index = source_audible(
 			&looping_sound->source,
@@ -2793,7 +2831,8 @@ long sound_new_impulse(
 					scale))
 				{
 					real maximum_distance =
-						sound_definition_get_maximum_distance(definition_index);
+						sound_definition_get_maximum_distance(definition_index) *
+						sound_reach(definition_index); /* port: inhouse's reach */
 
 					if (sound_definition_is_playable(definition_index))
 					{
@@ -3220,7 +3259,8 @@ boolean sound_refresh_looping(
 				}
 
 				if (loop->component_sound_count == 0 &&
-					source_audible(source, definition->runtime_maximum_distance,
+					source_audible(source, definition->runtime_maximum_distance *
+						looping_sound_reach(definition), /* port: inhouse's reach */
 						_sound_obstruction_cache_looping_sound, looping_sound_index) == NONE)
 				{
 					datum_delete(looping_sound_data, looping_sound_index);
@@ -3858,7 +3898,8 @@ static void refresh_sounds(
 			short listener_index = source_audible(
 				&sound->source,
 				sound_definition_get_maximum_distance(
-					sound->definition_index),
+					sound->definition_index) *
+					sound_reach(sound->definition_index), /* port: inhouse's reach */
 				_sound_obstruction_cache_sound,
 				sound_index);
 

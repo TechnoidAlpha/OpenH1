@@ -6650,6 +6650,95 @@ static void mix_end(float *output, unsigned long frames)
 
 /* a mix of frames into output: the game's side taken over first, waiting
 for it only without a device (wait) */
+/* inhouse (survey #21, dsound_sdl_set_rain): rain heard where the game's
+rain falls on the listener, a hiss of drops above RAIN_LOW_HZ softened above
+RAIN_HIGH_HZ, the two ears' own (no image in the head), its patter slowly
+coming and going in both alike (RAIN_PATTER_HZ, RAIN_PATTER_DEPTH). At 1, RAIN_RMS of
+full scale after OUTPUT_GAIN (-34 dBFS); audio.inhouse_rain_level's 0.25
+about -46 dBFS. It fades in and out over about RAIN_FADE_SECONDS, and costs
+nothing while it is 0 (every mode but inhouse, and indoors) */
+#define RAIN_LOW_HZ 3000.0f
+#define RAIN_HIGH_HZ 12000.0f
+#define RAIN_PATTER_HZ 3.0f
+#define RAIN_PATTER_DEPTH 0.3f
+#define RAIN_RMS 0.02f
+#define RAIN_FADE_SECONDS 0.5f
+/* (the filtered noise's and the patter's own RMS made 1, the patter's
+swing counted in: 3.6 / sqrt(1 + 0.3 * 0.3)) */
+#define RAIN_NOISE_NORMAL 3.45f
+#define RAIN_PATTER_NORMAL 128.0f
+static float rain_target;
+static struct
+{
+	float amount;
+	unsigned int seed[3];
+	float last[2], high_a[2], high_b[2], low[2], patter[2];
+} rain = { 0.0f, { 0x9E3779B9u, 0x7F4A7C15u, 0x2545F491u } };
+
+static float rain_noise(unsigned int *seed)
+{
+	unsigned int x = *seed;
+
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	*seed = x;
+	return (float)(int)x * (1.0f / 2147483648.0f);
+}
+
+/* (after OUTPUT_GAIN: L and R on the front pair, and crossed on 5.1's back
+pair) */
+static void rain_mix(float *output, unsigned long frames)
+{
+	float const high = 1.0f / (1.0f + 2.0f * 3.14159265f * RAIN_LOW_HZ / OUTPUT_RATE);
+	float const low = 1.0f - expf(-2.0f * 3.14159265f * RAIN_HIGH_HZ / OUTPUT_RATE);
+	float const patter = 1.0f - expf(-2.0f * 3.14159265f * RAIN_PATTER_HZ / OUTPUT_RATE);
+	float const fade = 1.0f / (RAIN_FADE_SECONDS * OUTPUT_RATE);
+	float target = rain_target;
+	unsigned long frame;
+	int ear;
+
+	if (target <= 0.0f && rain.amount <= 0.0f)
+		return;
+	for (frame = 0; frame < frames; frame++)
+	{
+		float heard[2], shared, swing;
+
+		rain.amount += (target - rain.amount) * fade;
+		if (target <= 0.0f && rain.amount < 1e-5f)
+		{
+			rain.amount = 0.0f;
+			memset(rain.last, 0, sizeof(rain.last));
+			memset(rain.high_a, 0, sizeof(rain.high_a));
+			memset(rain.high_b, 0, sizeof(rain.high_b));
+			memset(rain.low, 0, sizeof(rain.low));
+			break;
+		}
+		shared = rain_noise(&rain.seed[2]);
+		for (ear = 0; ear < 2; ear++)
+		{
+			float x = rain_noise(&rain.seed[ear]), a;
+
+			/* (two first-order high-passes, then a first-order low-pass) */
+			a = high * (rain.high_a[ear] + x - rain.last[ear]);
+			rain.last[ear] = x;
+			rain.high_b[ear] = high * (rain.high_b[ear] + a - rain.high_a[ear]);
+			rain.high_a[ear] = a;
+			rain.low[ear] += (rain.high_b[ear] - rain.low[ear]) * low;
+			rain.patter[ear] += (shared - rain.patter[ear]) * patter;
+			swing = 1.0f + RAIN_PATTER_DEPTH * RAIN_PATTER_NORMAL * rain.patter[ear];
+			heard[ear] = rain.low[ear] * RAIN_NOISE_NORMAL * RAIN_RMS * rain.amount * (swing > 0.0f ? swing : 0.0f);
+		}
+		output[frame * output_channels] += heard[0];
+		output[frame * output_channels + 1] += heard[1];
+		if (output_channels == 6)
+		{
+			output[frame * 6 + 4] += heard[1];
+			output[frame * 6 + 5] += heard[0];
+		}
+	}
+}
+
 static void mix(float *output, unsigned long frames, BOOL wait)
 {
 	struct sdl_stream *stream;
@@ -6720,6 +6809,8 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 		for (sample = 0; sample < samples; sample++)
 			output[sample] *= OUTPUT_GAIN;
 	}
+	/* inhouse (survey #21): rain on the listener */
+	rain_mix(output, frames);
 	/* the players' voices (voice_audio.c), dry, under the limiter; on 5.1
 	from the front pair */
 	if (output_channels == 6)
@@ -8019,6 +8110,13 @@ void dsound_sdl_set_arrival_delay(int on)
 {
 	pthread_mutex_lock(&voices_lock);
 	arrival_delay_on = on ? TRUE : FALSE;
+	pthread_mutex_unlock(&voices_lock);
+}
+
+void dsound_sdl_set_rain(float amount)
+{
+	pthread_mutex_lock(&voices_lock);
+	rain_target = amount > 1.0f ? 1.0f : amount > 0.0f ? amount : 0.0f;
 	pthread_mutex_unlock(&voices_lock);
 }
 

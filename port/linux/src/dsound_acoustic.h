@@ -91,4 +91,8 @@ void dsound_sdl_set_elevation_cues(int on);
 arrive past 30 m, at most 0.2 s, held silent when it starts */
 void dsound_sdl_set_arrival_delay(int on);
 
+/* inhouse (survey #21): rain on the listener, 0 none to 1 (its level times
+audio.inhouse_rain_level); faded to over half a second */
+void dsound_sdl_set_rain(float amount);
+
 #endif

@@ -124,7 +124,16 @@ struct acoustic_scene
 	from the triangles, so that the bake key is as it was */
 	unsigned char *ground;
 	int current_ground;
+	/* inhouse (survey #22): the triangles in the tree's order, a field to
+	an array (ACOUSTIC_PACKED_* times packed_stride floats: a, b - a, c - a
+	and the normal, each axis its own), for acoustic_nearest to test a
+	leaf's (at most four) at once; acoustic_scene_build */
+	float *packed;
+	int packed_stride;
 };
+/* (acoustic_nearest four triangles at a time where SSE2 is; 0: one by one,
+for the harness's same-bits check) */
+extern int acoustic_nearest_simd;
 
 /* inhouse (survey #12): the ground's kinds, told apart by how hard air
 goes through them (Delany and Bazley's flow resistivity, kPa s / m^2):
@@ -261,14 +270,23 @@ ACOUSTIC_TURBULENCE_FROM metres, their full depth from
 ACOUSTIC_TURBULENCE_FULL, half that in still air and all of it in a strong
 wind (wind 0 to 1), the LOW / HIGH dB the deepest. The highs more than the
 lows. dB to add to the direct
-path, at seconds (the game's paced clock), for the sound seed. The rain's
-own noise and its masking are left to the game's weather sounds; upwind
+path, at seconds (the game's paced clock), for the sound seed. Upwind
 shadows are not modelled */
 #define ACOUSTIC_TURBULENCE_FROM 30.0f
 #define ACOUSTIC_TURBULENCE_FULL 200.0f
 #define ACOUSTIC_TURBULENCE_LOW 1.0f
 #define ACOUSTIC_TURBULENCE_HIGH 3.0f
 void acoustic_turbulence(float metres, float wind, double seconds, unsigned seed, float *low, float *high);
+/* inhouse (survey #21; the game's leave-out letter G): rain on the listener
+(0 none to 1) masks a far sound's highs: none to ACOUSTIC_RAIN_MASK_FROM
+metres, rising to ACOUSTIC_RAIN_MASK_MB at ACOUSTIC_RAIN_MASK_FULL and past
+it, times loud (the rain's level over its default, at most 2). mB to take
+from the direct path's highs, 0 or more (the mixer's hiss itself is
+dsound_sdl.c's rain_mix) */
+#define ACOUSTIC_RAIN_MASK_FROM 20.0f
+#define ACOUSTIC_RAIN_MASK_FULL 80.0f
+#define ACOUSTIC_RAIN_MASK_MB 600.0f
+long acoustic_rain_mask(float metres, float rain, float loud);
 /* the way a reflection leaves the source (towards its wall's point): its
 image along arrival (from the listener) at the direct way plus delay's,
 the wall the plane halfway between source and image */
@@ -458,6 +476,177 @@ int acoustic_room_bake(const struct acoustic_scene *scene, int cluster, int rays
 int acoustic_room_bake_at(const struct acoustic_scene *scene, const float (*points)[3], int count, int rays,
 	int bounces, struct acoustic_room *room);
 unsigned long long acoustic_bake_key(const struct acoustic_scene *scene);
+/* inhouse (survey #20): listener probes over the walkable floors (walls
+facing up, the ear's height above them, room for a head), one in each cube
+of ACOUSTIC_PROBE_SPACING metres (4 m if 3 m would give more than
+ACOUSTIC_PROBE_MOST), each the room as heard there (acoustic_room_trace,
+ACOUSTIC_PROBE_RAYS rays: T30, EDT, C50, absorption, the wet level as the
+heard absorption area, openness and the way it opens), and at run time the
+room at a point from the probes near it that it sees (acoustic_probes_at).
+Ray-traced room parameters at the listener only: no source positions, no
+wave solver, no impulse responses kept */
+#define ACOUSTIC_PROBE_SPACING 3.0f
+#define ACOUSTIC_PROBE_WIDE 4.0f
+#define ACOUSTIC_PROBE_MOST 65536 /* (b30: about 40000 at 3 m) */
+#define ACOUSTIC_PROBE_RAYS 512
+#define ACOUSTIC_PROBE_BOUNCES 6
+#define ACOUSTIC_PROBE_QUICK_RAYS 128 /* (open sky, no room traced, told from these first) */
+#define ACOUSTIC_PROBE_VERSION 4
+struct acoustic_probe
+{
+	float point[3];
+	long long cell;
+	struct acoustic_room room;
+};
+/* inhouse: an open-sky marker, a place a probe went that traced no room
+(a bare plane, the quick trace or the full one finding none): its point
+alone, so a listener there hears open sky from the probes too (b30: about a
+million, 12 bytes each), not the last room it heard */
+struct acoustic_probe_open
+{
+	float point[3];
+};
+struct acoustic_probes
+{
+	struct acoustic_probe *probes;
+	int count;
+	float spacing; /* world units */
+	struct acoustic_probe_open *open; /* in order of their cubes */
+	int open_count;
+};
+/* the probes placed (at most most; their rooms empty) with spacing metres;
+returns how many */
+int acoustic_probes_place(const struct acoustic_scene *scene, float spacing, int most, struct acoustic_probe *probes);
+/* one probe's room traced (seed turns its rays) */
+void acoustic_probe_bake(const struct acoustic_scene *scene, struct acoustic_probe *probe, unsigned long seed);
+/* the probes made ready to look up: those in a solid (a mean free path
+under 30 cm) dropped, the rest in order of their cubes; returns how many
+are left */
+int acoustic_probes_index(struct acoustic_probes *set);
+/* a place a probe may go (acoustic_probes_spots) */
+struct acoustic_probe_spot
+{
+	float point[3];
+	int index; /* among all the places visited (its seeds) */
+	long long cell;
+};
+/* every place a probe may go, spacing metres apart, floor by floor, but
+those on a bare plane (acoustic_probe_spot_bare) (the spots' own memory:
+free it; *places all visited, bare ones too); returns how many, -1 out of
+memory */
+int acoustic_probes_spots(const struct acoustic_scene *scene, float spacing, struct acoustic_probe_spot **spots,
+	int *places);
+/* the same, the bare ones' points as open-sky markers in *open (their own
+memory: free it), *open_count of them */
+int acoustic_probes_spots_open(const struct acoustic_scene *scene, float spacing, struct acoustic_probe_spot **spots,
+	int *places, struct acoustic_probe_open **open, int *open_count);
+/* inhouse: the reachable-floor filter. With seeds given (the ground where
+players, vehicles and AI start or stand, world units, three floats each;
+copied), acoustic_probes_spots(_open) floods the places from them (the 26
+cubes round a place reached, a step up or down of one; a fall of up to
+ACOUSTIC_PROBE_REACH_DROP cubes) and keeps those reached, and of the rest
+only one a block of ACOUSTIC_PROBE_COARSE cubes a side (so out of bounds
+has a coarse probe or marker near it, not a hole). No seeds (count 0): every
+place kept. FALSE out of memory (the old seeds kept) */
+#define ACOUSTIC_PROBE_REACH_DROP 4
+#define ACOUSTIC_PROBE_COARSE 3
+int acoustic_probes_seeds(const float *points, int count);
+/* the last filtered gathering's counts: places in all, reached from the
+seeds, coarse ones kept of the rest; seeds given and those that found a
+place; the list's bytes at its largest */
+struct acoustic_probes_reach
+{
+	int places, reached, coarse, seeds, seeded;
+	long long bytes;
+};
+extern struct acoustic_probes_reach acoustic_probes_reach_last;
+/* TRUE: nothing within two trace legs of point but one plane below it
+(no room there: acoustic_probe_trace_spot then traces nothing) */
+int acoustic_probe_spot_bare(const struct acoustic_scene *scene, const float point[3]);
+/* the probe at a spot traced (its seeds from the spot's index alone, so
+any worker gives the same): 0 open sky (a bare plane or the quick trace),
+1 no room traced, 2 in a solid, 3 a room to keep */
+int acoustic_probe_trace_spot(const struct acoustic_scene *scene, const struct acoustic_probe_spot *spot,
+	struct acoustic_probe *probe);
+/* the spots shared by workers (next and kept taken atomically; full set
+once most are kept, or a worker ran out of memory) */
+struct acoustic_probes_work
+{
+	const struct acoustic_scene *scene;
+	const struct acoustic_probe_spot *spots;
+	const int *stop;
+	int count, most, next, kept, full;
+};
+struct acoustic_probe_kept_one
+{
+	int index;
+	struct acoustic_probe probe;
+};
+/* one worker's own: the probes it kept (with their spots' indices), how
+many it traced past the quick trace, how many were in solids */
+struct acoustic_probes_kept
+{
+	struct acoustic_probe_kept_one *probes;
+	int count, capacity, traced, solid, failed;
+	/* the open-sky markers it found (the quick trace's, and those the full
+	trace found no room at) */
+	struct acoustic_probe_open *open;
+	int open_count, open_capacity;
+};
+/* a marker added to a worker's list; FALSE out of memory */
+int acoustic_probes_kept_open(struct acoustic_probes_kept *kept, const float point[3]);
+/* a worker: spots taken in turn until none are left, *stop or full */
+void acoustic_probes_work(struct acoustic_probes_work *work, struct acoustic_probes_kept *kept);
+/* the workers' lists made one set: the first most in the spots' order,
+then in order of their cubes, and all their open-sky markers, in order of
+their cubes (the lists' memory freed); returns how many probes, -1 out of
+memory */
+/* the markers put in order of their cubes (a set read back) */
+void acoustic_probes_open_order(struct acoustic_probes *set);
+int acoustic_probes_keep(struct acoustic_probes *set, struct acoustic_probes_kept *lists, int list_count, int most,
+	float spacing);
+/* spots, one worker and keep: every floor, keeping (at most most, in
+order of their cubes) only those that traced a room; a set's own memory
+(free its probes); returns how many places were visited (to the last
+taken when full), -1: stopped (*stop set) or out of memory (the set then
+empty) */
+int acoustic_probes_build(const struct acoustic_scene *scene, float spacing, int most, const int *stop,
+	struct acoustic_probes *set);
+/* inhouse: adaptive refinement (the game's leave-out letter P). Where two
+neighbouring probes that see each other disagree (one's T30 over
+ACOUSTIC_PROBE_REFINE_RATIO times the other's, or their openness either
+side of the gate's middle, an open-sky marker counting as open 1), a spot
+half way between them: dropped to the floor under it, at the ear's height
+with room for a head, seen from both. Those disagreeing most first, at most
+ACOUSTIC_PROBE_REFINE_SHARE of the set's probes, none twice in a cube of
+half a spacing; traced like any spot (their indices from
+ACOUSTIC_PROBE_REFINE_INDEX, so their seeds are their own) and merged into
+the set in its cubes (acoustic_probes_merge), so a room's edge has probes
+1.5 m apart where 3 m would blur it. Returns how many spots (*spots their
+own memory: free it; *pairs the disagreeing pairs found), -1 out of
+memory */
+#define ACOUSTIC_PROBE_REFINE_RATIO 1.5f
+#define ACOUSTIC_PROBE_REFINE_SHARE 0.4f
+#define ACOUSTIC_PROBE_REFINE_INDEX (1 << 28)
+int acoustic_probes_refine_spots(const struct acoustic_scene *scene, const struct acoustic_probes *set,
+	struct acoustic_probe_spot **spots, int *pairs);
+/* extra's probes and markers moved into set, each kept in order of their
+cubes (extra emptied); FALSE out of memory (set as it was) */
+int acoustic_probes_merge(struct acoustic_probes *set, struct acoustic_probes *extra);
+/* the refinement on one thread (spots, trace, keep, merge); returns the
+probes added, -1 stopped or out of memory (set as it was) */
+int acoustic_probes_refine(const struct acoustic_scene *scene, struct acoustic_probes *set, float spacing,
+	const int *stop);
+/* (none it sees there: those within ACOUSTIC_PROBE_COARSE spacings it sees,
+the coarse ones out of bounds) */
+/* the room at point from the probes within 1.5 spacings that it sees, by
+the inverse square of the distance (decays in logs; the decays, clarity
+and absorption from those that traced a room, else 0); an open-sky marker
+it sees there counts as a probe fully open (open 1, no way it opens, no
+room: the room's size, walls and wet level from the probes alone); returns
+how many were used, markers too, 0: none (room left empty) */
+int acoustic_probes_at(const struct acoustic_scene *scene, const struct acoustic_probes *set, const float point[3],
+	struct acoustic_room *room);
 /* inhouse: the room round point as heard at it: rays (at most 1024) of
 bounces each from point, their energy rained back on it into a histogram
 by band and time; decay its T30, edt and c50 from Schroeder's integral of
@@ -551,6 +740,13 @@ void acoustic_propagate(const struct acoustic_scene *scene, const float source[3
 /* the same, the clusters given (the game's own; -1 none) */
 void acoustic_propagate_clusters(const struct acoustic_scene *scene, const float source[3], int source_cluster,
 	float radius, const float listener[3], int listener_cluster, struct acoustic_path *path);
+/* inhouse (survey #22; the game's leave-out letter H): the same, lod 1 for
+a quiet or far voice: half its rays (every second of ACOUSTIC_RAYS, the
+first pass an eighth), no edge's second trace; lod 0 the same bits as
+acoustic_propagate_clusters */
+#define ACOUSTIC_PROPAGATE_LOD 1
+void acoustic_propagate_clusters_lod(const struct acoustic_scene *scene, const float source[3], int source_cluster,
+	float radius, const float listener[3], int listener_cluster, struct acoustic_path *path, int lod);
 /* ("inhouse") the way round's reflected share: the sound of the source's
 room that its walls send through the way round's first doorway (the
 doorway's area lit by the sound straight from the source, and by the
