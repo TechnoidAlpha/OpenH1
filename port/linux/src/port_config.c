@@ -3110,6 +3110,9 @@ static const struct config_setting config_settings[] =
 	{ "debug.demo_seek", _config_string, "\"\"", "HALO_DEMO_SEEK", _environment_value, _platform_all,
 		"\"<at>,<by>\": the demo played seeks by seconds (negative: back) once it\n"
 		"reaches at seconds, for tests; empty none." },
+	{ "debug.demo_stop", _config_real, "0.0", "HALO_DEMO_STOP", _environment_value, _platform_all,
+		"Quit once the demo played reaches this many seconds (a seek's too),\n"
+		"as debug.demo_quit does at its end, for tests and recordings; 0 never." },
 	{ "debug.demo_verify", _config_boolean, "false", "HALO_DEMO_VERIFY", _environment_set_is_true, _platform_all,
 		"The demo played compared with each of its snapshots as it reaches them,\n"
 		"the bytes apart logged, to find where a playback parts." },

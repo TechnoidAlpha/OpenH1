@@ -3199,10 +3199,16 @@ static boolean demo_playback_snapshot(
 	ranges.bytes = bytes + 16;
 	ranges.length = length - 16;
 	ranges.whole_allocations = TRUE;
-	/* (the start's: the map just loaded here as it was there, the game
-	state written over as it is, as nothing outside it differs; else as a
-	saved game, the loading's procedures' changes then written over) */
-	if (TEST_FLAG(flags, _demo_snapshot_start_bit) && demo_player.connection == _game_connection_local && !seek)
+	/* (the start's at the map's first tick: the map just loaded here as it
+	was there, the game state written over as it is, as nothing outside it
+	differs; else as a saved game, the loading's procedures' changes then
+	written over. A recording that began later, after a saved game or a
+	checkpoint was loaded (Continue: a50's from tick 850), starts from a game
+	state the loading's procedures made there: written over as it is, what
+	they keep outside the game state stayed the fresh map's here, and the
+	playback held at its first tick, in the map's opening cutscene) */
+	if (TEST_FLAG(flags, _demo_snapshot_start_bit) && demo_player.connection == _game_connection_local && !seek &&
+		demo_player.last_tick == 0)
 	{
 		if (!game_state_port_demo_load(demo_ranges_write, &ranges, FALSE))
 			return FALSE;
@@ -4093,6 +4099,14 @@ void demo_frame(
 				platform_log("demos: seeking %ld seconds from %ld (debug.demo_seek)", by, demo_player.ticks / TICKS_PER_SECOND);
 				demo_playback_seek(by);
 			}
+		}
+		/* (debug.demo_stop: the game quits at that second of the demo, so a
+		recording made of a playback, HALO_RENDER_RECORD, ends there) */
+		if (config_real("debug.demo_stop") > 0.0 &&
+			demo_player.ticks >= (long)(config_real("debug.demo_stop") * TICKS_PER_SECOND))
+		{
+			platform_log("demos: stopping at %.2f s (debug.demo_stop)", (double)demo_player.ticks / TICKS_PER_SECOND);
+			demo_playback_end(TRUE);
 		}
 	}
 	if (demo_clip_requests)
