@@ -67,7 +67,9 @@
 #define DI_CELL_TEXELS 8
 // (a cell's texels for the level's light sources' groups; the rest, 2, the dynamic lights')
 #define DI_STATIC_TEXELS 6
-#define DI_SLOTS 16
+// (the level's: 2 groups a texel; the dynamic lights' list: 4 group ids a texel)
+#define DI_SLOTS (2 * DI_STATIC_TEXELS)
+#define DI_DYNAMIC_SLOTS (4 * (DI_CELL_TEXELS - DI_STATIC_TEXELS))
 #define DI_CANDIDATES 8
 #define DI_M_CAP 20.0
 #define DI_NEIGHBOURS 3
@@ -278,6 +280,44 @@ float di_group_seen(int group, vec3 low, vec3 high, inout uint h)
     return max(seen / float(DI_GRID_RAYS), DI_GRID_FLOOR);
 }
 
+// the dynamic lights' groups that are not the block's lights (each object's lamps, the flashlight): the first group
+// after the block's (whose groups are the block's rows in order, pass.di_power.w of them: the game's own grid lists
+// those, di_dynamic_read)
+int di_others_first()
+{
+    return pass.di_counts.z + int(pass.di_power.w);
+}
+
+// a cell's list of those (its texel part: 4 of DI_DYNAMIC_SLOTS group ids, -1 none): the groups that light the cell's
+// box most (di_group_weight; no seen share: a dynamic group's id is the frame's, and its occlusion is the pick's
+// own ray's)
+vec4 di_grid_dynamic(int part, vec3 low, vec3 high)
+{
+    int ids[DI_DYNAMIC_SLOTS];
+    float ws[DI_DYNAMIC_SLOTS];
+    for (int k = 0; k < DI_DYNAMIC_SLOTS; k++)
+    {
+        ids[k] = -1;
+        ws[k] = 0.0;
+    }
+    for (int group = di_others_first(); group < pass.di_counts.w; group++)
+    {
+        float w = di_group_weight(group, low, high);
+        if (!(w > ws[DI_DYNAMIC_SLOTS - 1]))
+            continue;
+        int at = DI_DYNAMIC_SLOTS - 1;
+        while (at > 0 && ws[at - 1] < w)
+        {
+            ws[at] = ws[at - 1];
+            ids[at] = ids[at - 1];
+            at--;
+        }
+        ws[at] = w;
+        ids[at] = group;
+    }
+    return vec4(float(ids[4 * part]), float(ids[4 * part + 1]), float(ids[4 * part + 2]), float(ids[4 * part + 3]));
+}
+
 // DI_GRID's texel (x from GRID_COLUMN, y the cell from the parity's first row): the 2 strongest of its groups, each
 // by the share of it the cell sees
 vec4 di_grid_texel(ivec2 at)
@@ -290,13 +330,11 @@ vec4 di_grid_texel(ivec2 at)
     float size = 1.0 / pass.di_grid.w;
     vec3 low = pass.di_grid.xyz + vec3(c) * size, high = low + size;
     vec4 best = vec4(-1.0, 0.0, -1.0, 0.0);
-    // (texels 0 to DI_STATIC_TEXELS - 1 the level's light sources' groups, the rest the dynamic lights': each kind
-    // its own slots, as its own candidates)
-    bool dynamic = t >= DI_STATIC_TEXELS;
-    int first = dynamic ? pass.di_counts.z + t - DI_STATIC_TEXELS : t;
-    int step = dynamic ? DI_CELL_TEXELS - DI_STATIC_TEXELS : DI_STATIC_TEXELS;
-    int last = dynamic ? pass.di_counts.w : pass.di_counts.z;
-    for (int group = first; group < last; group += step)
+    // (texels 0 to DI_STATIC_TEXELS - 1 the level's light sources' groups, 2 a texel; the rest the cell's list of the
+    // dynamic lights' groups the game's grid does not hold, di_grid_dynamic's)
+    if (t >= DI_STATIC_TEXELS)
+        return di_grid_dynamic(t - DI_STATIC_TEXELS, low, high);
+    for (int group = t; group < pass.di_counts.z; group += DI_STATIC_TEXELS)
     {
         float w = di_group_weight(group, low, high);
         if (w > best.y)
@@ -318,12 +356,6 @@ vec4 di_grid_texel(ivec2 at)
         float group = k == 0 ? best.x : best.z, w = k == 0 ? best.y : best.w;
         if (group < 0.0 || w <= 0.0)
             continue;
-        // (a dynamic light's group: its unshadowed weight. Its seen share cannot be averaged over frames (it
-        // moves, its group's id is the frame's), and 2 fresh rays a frame made its chance in a cell jump by up to
-        // 1 / DI_GRID_FLOOR from frame to frame: a lamp that lights the pixel drawn rarely, with a large weight,
-        // which the reuse then kept: the plasma's and the lamps' specks. Its occlusion is the pick's own ray's)
-        if (int(group) >= pass.di_counts.z)
-            continue;
         float seen = di_group_seen(int(group), low, high, h), kept = -1.0;
         if (before.x == group && before.y > 0.0)
             kept = before.y;
@@ -331,7 +363,7 @@ vec4 di_grid_texel(ivec2 at)
             kept = before.w;
         // (the weight before is the same group's unseen weight by its seen share: the share back from it where the
         // group's light is unchanged, the static's)
-        if (kept > 0.0 && group < float(pass.di_counts.z))
+        if (kept > 0.0)
             seen = mix(clamp(kept / w, DI_GRID_FLOOR, 1.0), seen, DI_GRID_BLEND);
         if (k == 0)
             best.y = w * seen;
@@ -341,16 +373,15 @@ vec4 di_grid_texel(ivec2 at)
     return best;
 }
 
-// the pixel's cell's groups and weights
+// the pixel's cell's groups and weights (the level's light sources')
 float di_cell_w[DI_SLOTS];
 int di_cell_g[DI_SLOTS];
-// (each kind's: the level's slots 0 to 2 DI_STATIC_TEXELS - 1, the dynamic lights' the rest)
-float di_cell_totals[2];
+float di_cell_total;
 
 void di_cell_read(vec3 p)
 {
     int cell = di_cell(p);
-    di_cell_totals = float[2](0.0, 0.0);
+    di_cell_total = 0.0;
     if (cell < 0)
     {
         for (int k = 0; k < DI_SLOTS; k++)
@@ -361,57 +392,61 @@ void di_cell_read(vec3 p)
         return;
     }
     int row = pass.di.w + cell;
-    for (int t = 0; t < DI_CELL_TEXELS; t++)
+    for (int t = 0; t < DI_STATIC_TEXELS; t++)
     {
         vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, row), 0);
         di_cell_g[2 * t] = int(e.x);
         di_cell_w[2 * t] = e.x >= 0.0 ? e.y : 0.0;
         di_cell_g[2 * t + 1] = int(e.z);
         di_cell_w[2 * t + 1] = e.z >= 0.0 ? e.w : 0.0;
-        di_cell_totals[t >= DI_STATIC_TEXELS ? 1 : 0] += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
+        di_cell_total += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
     }
 }
 
-// a group's density of being drawn by its kind's candidates (k: 0 the level's light sources, 1 the dynamic lights): the
-// mixture of the kind's importance to the view (DI_GLOBAL of it) and the pixel's cell's weights
-float di_group_chance(int group, int k)
+// a group of kind k (0 the level's light sources, 1 the dynamic lights) by the kind's importance to the view (its
+// global shares) for v in [0, 1)
+int di_global_pick(float v, int k)
 {
-    float global_share = di_cell_totals[k] > 0.0 ? pass.di_power.z : 1.0;
+    int first = k == 0 ? 0 : pass.di_counts.z, count = k == 0 ? pass.di_counts.z : pass.di_counts.w - pass.di_counts.z;
+    int low = 0, high = count - 1;
+    while (low < high)
+    {
+        int middle = (low + high) >> 1;
+        if (di_texel(di_group_row(first + middle), 0).w > v)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    return first + low;
+}
+
+// a level's group's density of being drawn by its candidates: the mixture of the level's importance to the view
+// (DI_GLOBAL of it) and the pixel's cell's weights
+float di_group_chance(int group)
+{
+    float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
     float chance = global_share * di_texel(di_group_row(group), 3).w;
-    if (di_cell_totals[k] > 0.0)
+    if (di_cell_total > 0.0)
     {
         float w = 0.0;
-        for (int slot = k * 2 * DI_STATIC_TEXELS; slot < (k == 0 ? 2 * DI_STATIC_TEXELS : DI_SLOTS); slot++)
+        for (int slot = 0; slot < DI_SLOTS; slot++)
             w += di_cell_g[slot] == group ? di_cell_w[slot] : 0.0;
-        chance += (1.0 - global_share) * w / di_cell_totals[k];
+        chance += (1.0 - global_share) * w / di_cell_total;
     }
     return chance;
 }
 
-// one candidate group of kind k (-1 none) for u in [0, 1)
-int di_group_pick(float u, int k)
+// one candidate level group (-1 none) for u in [0, 1)
+int di_group_pick(float u)
 {
-    int first = k == 0 ? 0 : pass.di_counts.z, count = k == 0 ? pass.di_counts.z : pass.di_counts.w - pass.di_counts.z;
-    float global_share = di_cell_totals[k] > 0.0 ? pass.di_power.z : 1.0;
-    if (count <= 0 || (k == 0 ? pass.di_power.x : pass.di_power.y) <= 0.0)
+    float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
+    if (pass.di_counts.z <= 0 || pass.di_power.x <= 0.0)
         return -1;
     if (u < global_share)
-    {
-        float v = u / global_share;
-        int low = 0, high = count - 1;
-        while (low < high)
-        {
-            int middle = (low + high) >> 1;
-            if (di_texel(di_group_row(first + middle), 0).w > v)
-                high = middle;
-            else
-                low = middle + 1;
-        }
-        return first + low;
-    }
-    float v = (u - global_share) / (1.0 - global_share) * di_cell_totals[k], up_to = 0.0;
-    int from = k * 2 * DI_STATIC_TEXELS, to = k == 0 ? 2 * DI_STATIC_TEXELS : DI_SLOTS, last = -1;
-    for (int slot = from; slot < to; slot++)
+        return di_global_pick(u / global_share, 0);
+    float v = (u - global_share) / (1.0 - global_share) * di_cell_total, up_to = 0.0;
+    int last = -1;
+    for (int slot = 0; slot < DI_SLOTS; slot++)
     {
         up_to += di_cell_w[slot];
         if (di_cell_w[slot] > 0.0)
@@ -472,6 +507,70 @@ DiReservoir di_read(vec4 t)
 vec4 di_write(DiReservoir r)
 {
     return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0 - r.m, 0.0, 0.0, 0.0);
+}
+
+// xi for a point of the unit disk (concentric's inverse)
+vec2 di_concentric_inverse(vec2 d)
+{
+    float rho = length(d);
+    vec2 o;
+    if (rho <= 0.0)
+        o = vec2(0.0);
+    else if (abs(d.x) > abs(d.y))
+    {
+        o.x = sign(d.x) * rho;
+        o.y = o.x * atan(d.y / d.x) * 1.27323954;
+    }
+    else
+    {
+        o.y = sign(d.y) * rho;
+        o.x = o.y * atan(d.x / d.y) * 1.27323954;
+    }
+    return clamp(o * 0.5 + 0.5, vec2(0.0), vec2(0.99999994));
+}
+
+// a spot's or a panel's candidate point for p drawn by the solid angle its disk's sphere fills seen from p (a direction
+// uniform in that cone, onto the disk's plane; none where it passes beside the disk): xi, given as two numbers in
+// [0, 1), made the point's own (the same xi di_light reads: the disk by the concentric map), and its density over
+// xi returned (0: no point; 1: drawn by area, xi as given, where p is within the sphere). A spot's or a panel's light
+// from a point of its disk falls as 1 / d^2, and drawn by area a point beside a receiver right by the disk (a spot
+// held at a Jackal's feet, the ground under it) has a candidate weight many times the others' and is drawn rarely: a
+// grain of white specks in its light however the light is chosen. By solid angle each candidate's estimate is the
+// light's intensity by its profile and the cone's solid angle: bounded however near (di_triangle_draw's, for disks)
+float di_disk_draw(int row, vec3 p, inout vec2 xi)
+{
+    vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t2 = di_texel(row, 2), t3 = di_texel(row, 3);
+    vec3 centre = t0.xyz, f = t1.xyz;
+    float radius = t0.w;
+    vec3 to = centre - p;
+    float dc2 = dot(to, to), r2 = radius * radius;
+    if (!(radius > 0.0) || dc2 <= r2 * 1.0001)
+        return 1.0;
+    float dc = sqrt(dc2);
+    vec3 w = to / dc;
+    // (the cone: cos of its half angle, its solid angle)
+    float cos_max = sqrt(max(1.0 - r2 / dc2, 0.0)), omega = 6.2831853 * (1.0 - cos_max);
+    if (!(omega > 0.0))
+        return 1.0;
+    float cos_t = 1.0 - xi.x * (1.0 - cos_max), sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    float phi = 6.2831853 * xi.y;
+    vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
+    vec3 d = w * cos_t + (a * cos(phi) + cross(w, a) * sin(phi)) * sin_t;
+    // (onto the disk's plane: through its middle, its normal forward)
+    float along = dot(d, f);
+    if (abs(along) < 1.0e-8)
+        return 0.0;
+    float hit = dot(to, f) / along;
+    if (!(hit > 0.0))
+        return 0.0;
+    vec3 q = p + d * hit - centre;
+    vec2 local = vec2(dot(q, t3.xyz), dot(q, t2.xyz)) / radius;
+    if (dot(local, local) >= 1.0)
+        return 0.0;
+    xi = di_concentric_inverse(local);
+    // (the density over xi: 1 / omega over directions as one over the disk's area (|cos| at the disk / d^2), by its
+    // area, the concentric map's Jacobian: the disk's area over xi's unit square)
+    return abs(along) * 3.14159265 * r2 / (omega * hit * hit);
 }
 
 // a triangle's candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
@@ -550,47 +649,218 @@ float di_triangle_draw(int row, vec3 p, inout vec2 xi)
     return t1.w * cos_light / (omega * d2);
 }
 
-// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
-DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout uint h, out float target)
+// one candidate of a group drawn with density chance (the group's; v picks its light, xi its point) into the RIS of
+// count candidates (GRIS's constant weights)
+void di_candidate(int group, float chance, float v, vec2 xi, float count, vec3 p, vec3 n, vec3 shaded, int receiver,
+    inout DiReservoir r, inout float w_sum, inout float target, inout uint h)
+{
+    float share;
+    int row = di_light_pick(group, v, share);
+    chance *= share;
+    int light_kind = int(di_texel(row, 4).w);
+    if (light_kind == DI_KIND_TRIANGLE)
+        chance *= di_triangle_draw(row, p, xi);
+    else if (light_kind == SPOT || light_kind == PANEL)
+        chance *= di_disk_draw(row, p, xi);
+    if (chance <= 0.0)
+        return;
+    float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
+    if (t <= 0.0)
+        return;
+    float w = t / (count * chance);
+    w_sum += w;
+    if (random(h) * w_sum < w)
+    {
+        r.row = row;
+        r.xi = xi;
+        target = t;
+    }
+}
+
+// ---------- the dynamic lights' candidates
+//
+// Drawn by their light at the pixel itself, over every dynamic light that can reach it: the block's lights in the
+// game's own grid's cell about the pixel (cell_lights: each light whose sphere meets the cell, as the old samplers
+// enumerated them), each weighed by its unshadowed light at the pixel's point (light_estimate, from its middle), and
+// the other dynamic groups (each object's lamps, the flashlight: no range) the unified grid lists for the cell
+// (di_grid_dynamic), each by its bound at the point (di_group_weight). The pixel's own weights, not the cell's: a
+// cell is metres across, and among the dozens of lights a firefight brings into one (a50's play-test: 117 dynamic
+// groups, cells 7.5 world units), the cell's ranking (intensity over the distance to the cell's box) kept 4 groups
+// that were not the ones lighting the ground there: a Jackal's shield light at its feet came only from the view's
+// share, a candidate in some frames with a large weight, which the reuse held: the flicker about the shields
+// (#1433); a lamp right by the ground, the specks (#1406).
+//
+// The candidates: DI_DYNAMIC_GLOBAL by the view's importance (the global shares: every dynamic light that lights
+// anything can be drawn), the rest by the pixel's weights, stratified over them; each candidate's density the
+// mixture of the two by their counts (the balance heuristic's: Veach's multi-sample model, unbiased for any counts).
+// Where none of the pixel's lights reach it: all by the view's.
+#define DI_DYNAMIC_GLOBAL 1
+
+// the pixel's lights: their groups and weights (the first DI_LOCAL found: the block's lights in the cell's mask
+// order, then the list's; any past them can be drawn by the view's share alone, the mixture's density exact all the
+// same), the others' sum (the heroes left out) and its heroes
+#define DI_LOCAL 16
+int di_local_g[DI_LOCAL];
+float di_local_w[DI_LOCAL];
+int di_local_count;
+float di_dynamic_total;
+// the pixel's heroes (di_dynamic_read's: its 2 strongest dynamic groups, -1 none)
+ivec2 di_heroes;
+
+// a light of the pixel's, its weight w: kept, and ranked among the heroes
+void di_local_add(int group, float w, inout vec2 best)
+{
+    if (!(w > 0.0))
+        return;
+    if (di_local_count < DI_LOCAL)
+    {
+        di_local_g[di_local_count] = group;
+        di_local_w[di_local_count] = w;
+        di_local_count++;
+    }
+    if (w > best.x)
+    {
+        best.y = best.x;
+        di_heroes.y = di_heroes.x;
+        best.x = w;
+        di_heroes.x = group;
+    }
+    else if (w > best.y)
+    {
+        best.y = w;
+        di_heroes.y = group;
+    }
+}
+
+// the pixel's lights (the block's in the game's grid's cell, the unified grid's list): read, its heroes found (the
+// 2 strongest), and the others' weights' sum (the reservoir's candidates are the others)
+void di_dynamic_read(vec3 p, vec3 n, vec3 shaded)
+{
+    vec3 at = p + n * 0.02;
+    int rows = int(pass.di_power.w);
+    uvec4 mask = rows > 0 ? cell_lights(at) : uvec4(0u);
+    int cell = di_cell(at);
+    di_local_count = 0;
+    di_heroes = ivec2(-1);
+    vec2 best = vec2(0.0);
+    for (int word = 0; word < 4; word++)
+    {
+        uint bits = mask[word];
+        while (bits != 0u)
+        {
+            int bit = findLSB(bits);
+            bits &= bits - 1u;
+            int row = 32 * word + bit;
+            if (row < rows)
+                di_local_add(pass.di_counts.z + row, light_estimate(row, p, shaded), best);
+        }
+    }
+    for (int t = 0; cell >= 0 && t < DI_DYNAMIC_SLOTS / 4; t++)
+    {
+        vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + DI_STATIC_TEXELS + t, pass.di.w + cell), 0);
+        for (int j = 0; j < 4; j++)
+            if (e[j] >= 0.0)
+                di_local_add(int(e[j]), di_group_weight(int(e[j]), at, at), best);
+    }
+    di_dynamic_total = 0.0;
+    for (int k = 0; k < di_local_count; k++)
+        if (di_local_g[k] != di_heroes.x && di_local_g[k] != di_heroes.y)
+            di_dynamic_total += di_local_w[k];
+}
+
+// a dynamic group's weight at the pixel (0: not one of the pixel's kept lights, or a hero)
+float di_dynamic_weight(int group)
+{
+    if (group == di_heroes.x || group == di_heroes.y)
+        return 0.0;
+    for (int k = 0; k < di_local_count; k++)
+        if (di_local_g[k] == group)
+            return di_local_w[k];
+    return 0.0;
+}
+
+// RIS over the dynamic lights' candidates at p
+DiReservoir di_ris_dynamic(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out float target)
 {
     DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
     float w_sum = 0.0;
     target = 0.0;
+    if (pass.di_power.y <= 0.0 || pass.di_counts.w <= pass.di_counts.z)
+        return r;
+    di_dynamic_read(p, n, shaded);
+    float count = float(DI_CANDIDATES);
+    int global_count = di_dynamic_total > 0.0 ? DI_DYNAMIC_GLOBAL : DI_CANDIDATES;
+    float global_share = float(global_count) / count, local_share = 1.0 - global_share;
+    for (int c = 0; c < global_count; c++)
+    {
+        float u = random(h), v = random(h);
+        vec2 xi = vec2(random(h), random(h));
+        int group = di_global_pick(u, 1);
+        // (a hero's light is the heroes' estimate's: its target here 0)
+        if (group == di_heroes.x || group == di_heroes.y)
+            continue;
+        float chance = global_share * di_texel(di_group_row(group), 3).w;
+        if (local_share > 0.0)
+            chance += local_share * di_dynamic_weight(group) / di_dynamic_total;
+        di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
+    }
+    int local_count = DI_CANDIDATES - global_count;
+    if (local_count > 0)
+    {
+        // (the pixel's candidates stratified over its weights: one walk of its lights, candidate j at
+        // (j + u) / local_count of their sum)
+        float step = di_dynamic_total / float(local_count), next = random(h) * step, up_to = 0.0;
+        int drawn = 0, last = -1;
+        for (int k = 0; k < di_local_count; k++)
+            if (di_local_g[k] != di_heroes.x && di_local_g[k] != di_heroes.y)
+                last = k;
+        for (int k = 0; k <= last && drawn < local_count; k++)
+        {
+            int group = di_local_g[k];
+            if (group == di_heroes.x || group == di_heroes.y)
+                continue;
+            float w = di_local_w[k];
+            up_to += w;
+            float chance = global_share * di_texel(di_group_row(group), 3).w + local_share * w / di_dynamic_total;
+            // (the last light takes what the sum's rounding leaves)
+            while (drawn < local_count && (next < up_to || k == last))
+            {
+                float v = random(h);
+                vec2 xi = vec2(random(h), random(h));
+                di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
+                drawn++;
+                next += step;
+            }
+        }
+    }
+    r.w = target > 0.0 ? w_sum / target : 0.0;
+    if (target <= 0.0)
+        r.row = -1;
+    return r;
+}
+
+// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
+DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout uint h, out float target)
+{
+    if (kind == 1)
+        return di_ris_dynamic(p, n, shaded, receiver, h, target);
+    DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
+    float w_sum = 0.0;
+    target = 0.0;
     // (each kind of light its own candidates, a technique of its own: the level's light sources and the dynamic
-    // lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own samplers did not;
-    // DI_CANDIDATES between the kinds there are)
-    if ((kind == 0 ? pass.di_power.x : pass.di_power.y) > 0.0)
+    // lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own samplers did not)
+    if (pass.di_power.x > 0.0)
     {
         di_cell_read(p + n * 0.02);
-        int each = DI_CANDIDATES;
-        for (int k = kind; k == kind; k++)
+        for (int c = 0; c < DI_CANDIDATES; c++)
         {
-            for (int c = 0; c < each; c++)
-            {
-                float u = random(h), v = random(h);
-                vec2 xi = vec2(random(h), random(h));
-                int group = di_group_pick(u, k);
-                if (group < 0)
-                    continue;
-                float share;
-                int row = di_light_pick(group, v, share);
-                float chance = di_group_chance(group, k) * share;
-                if (int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
-                    chance *= di_triangle_draw(row, p, xi);
-                if (chance <= 0.0)
-                    continue;
-                float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
-                if (t <= 0.0)
-                    continue;
-                float w = t / (float(each) * chance);
-                w_sum += w;
-                if (random(h) * w_sum < w)
-                {
-                    r.row = row;
-                    r.xi = xi;
-                    target = t;
-                }
-            }
+            float u = random(h), v = random(h);
+            vec2 xi = vec2(random(h), random(h));
+            int group = di_group_pick(u);
+            if (group < 0)
+                continue;
+            di_candidate(group, di_group_chance(group), v, xi, float(DI_CANDIDATES), p, n, shaded, receiver, r, w_sum,
+                target, h);
         }
     }
     r.w = target > 0.0 ? w_sum / target : 0.0;
@@ -603,6 +873,86 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
 float di_target(int row, vec2 xi, vec3 p, vec3 n, vec3 shaded, int receiver)
 {
     return row >= 0 ? luminance_of(di_light(row, p, n, shaded, xi, receiver)) : 0.0;
+}
+
+// a domain's heroes as their rows (first, count; first -1 none): rows of that domain's frame
+ivec4 di_hero_rows(ivec2 heroes)
+{
+    ivec4 rows = ivec4(-1, 0, -1, 0);
+    for (int k = 0; k < 2; k++)
+        if (heroes[k] >= 0)
+        {
+            vec4 g0 = di_texel(di_group_row(heroes[k]), 0);
+            rows[2 * k] = int(g0.x);
+            rows[2 * k + 1] = int(g0.y);
+        }
+    return rows;
+}
+
+// whether a row is one of a domain's heroes'
+bool di_hero_row(int row, ivec4 heroes)
+{
+    return (row >= heroes.x && row < heroes.x + heroes.y) || (row >= heroes.z && row < heroes.z + heroes.w);
+}
+
+// the dynamic lights' reservoir's target at a domain: the light less the domain's heroes' (the heroes' estimate's)
+float di_target_of(int row, vec2 xi, vec3 p, vec3 n, vec3 shaded, int receiver, ivec4 heroes)
+{
+    return row >= 0 && !di_hero_row(row, heroes) ? di_target(row, xi, p, n, shaded, receiver) : 0.0;
+}
+
+// the heroes kept at a pixel (the reservoirs' third part, xgpu_vulkan_lt.c's: kind 2), of the image's frame
+ivec4 di_heroes_at(ivec2 at)
+{
+    return ivec4(texelFetch(reservoirs, at + ivec2(2 * textureSize(inputs, 0).x, 0), 0));
+}
+
+// a light of a range of rows (a group's) for u, and its share of them (di_light_pick's)
+int di_light_pick_rows(int first, int count, float u, out float share)
+{
+    share = 1.0;
+    if (count <= 1)
+        return first;
+    int low = 0, high = count - 1;
+    while (low < high)
+    {
+        int middle = (low + high) >> 1;
+        if (di_texel(first + middle, 3).w > u)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    share = di_texel(first + low, 4).x;
+    return first + low;
+}
+
+// the heroes' estimate at the pixel: each hero group one point (its light by its share, a point of it as the
+// reservoirs draw one), at the frame's stratified numbers (R2 by the frame: a hero lit by the same points in the
+// re-shade as in the main draw), with its shadow ray
+vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ivec4 heroes)
+{
+    vec3 lit = vec3(0.0);
+    for (int k = 0; k < 2; k++)
+    {
+        if (heroes[2 * k] < 0 || heroes[2 * k + 1] <= 0)
+            continue;
+        vec2 xi = stratified(pixel, 5.0 + float(k)), more = stratified(pixel, 7.0 + float(k));
+        float share;
+        int row = di_light_pick_rows(heroes[2 * k], heroes[2 * k + 1], more.x, share);
+        float density = share;
+        int light_kind = int(di_texel(row, 4).w);
+        if (light_kind == DI_KIND_TRIANGLE)
+            density *= di_triangle_draw(row, p, xi);
+        else if (light_kind == SPOT || light_kind == PANEL)
+            density *= di_disk_draw(row, p, xi);
+        if (!(density > 0.0))
+            continue;
+        vec3 f = di_light(row, p, n, shaded, xi, receiver);
+        if (dot(f, f) <= 0.0)
+            continue;
+        lit += f * ((pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0) / density;
+    }
+    return lit;
 }
 
 // a row's row the frame before (the level's: the same; a dynamic light's by its stable id, texel 7's y; -1 none)
@@ -662,7 +1012,10 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
 {
     uint h = seed(pixel, 11u + uint(kind));
     float target;
+    di_heroes = ivec2(-1);
     DiReservoir r = di_ris(p, n, shaded, receiver, kind, h, target);
+    // (the dynamic lights' heroes: this pixel's, found by its RIS; the frame before's pixel's, kept)
+    ivec4 heroes_now = kind == 1 ? di_hero_rows(di_heroes) : ivec4(-1, 0, -1, 0), heroes_before = ivec4(-1, 0, -1, 0);
     if (r.row >= 0 && r.w > 0.0 && (pass.control.w & VISIBILITY) != 0)
     {
         di_light(r.row, p, n, shaded, r.xi, receiver);
@@ -683,7 +1036,9 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             // frame before's record of its light; unbiased where the light moved (a lamp come nearer is not
             // over-weighted, as the M-weighted merge did))
             vec3 was_n, was_p = di_previous_point(q, was_n);
-            float t_now_before = di_target(row_now, before.xi, p, n, shaded, receiver);
+            if (kind == 1)
+                heroes_before = di_heroes_at(q);
+            float t_now_before = di_target_of(row_now, before.xi, p, n, shaded, receiver, heroes_now);
             // (the history's sample seen from here now: the validation ray. Both samples' targets here then carry
             // this frame's visibility, the fresh pick's (traced above) and the history's: a history kept from when
             // its light was seen, never tested again, outweighed the fresh picks that a wall hides (they weigh 0)
@@ -697,9 +1052,10 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             t_now_before *= seen_before;
             target *= seen_now;
             // (the frame before's targets with the visibility found here: the light seen then as now)
-            float t_was_before = di_target(before.row, before.xi, was_p, was_n, shaded, receiver) * seen_before;
-            float t_was_now = r.row >= 0 ? di_target(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver) *
-                seen_now : 0.0;
+            float t_was_before = di_target_of(before.row, before.xi, was_p, was_n, shaded, receiver, heroes_before) *
+                seen_before;
+            float t_was_now = r.row >= 0 ? di_target_of(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver,
+                heroes_before) * seen_now : 0.0;
             float w_now = r.row >= 0 ? di_balance(r.m, target, m_before, t_was_now) * target * r.w : 0.0;
             float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before.w;
             DiReservoir merged = DiReservoir(-1, vec2(0.0), r.m + m_before, 0.0);
@@ -725,7 +1081,10 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             if (r.row >= 0 && r.w > 0.0)
             {
                 vec3 was_n, was_p = di_previous_point(q, was_n);
-                float t_was_now = di_target(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver);
+                if (kind == 1)
+                    heroes_before = di_heroes_at(q);
+                float t_was_now = di_target_of(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver,
+                    heroes_before);
                 r.w *= di_balance(r.m, target, m_before, t_was_now);
             }
             r.m += m_before;
@@ -751,6 +1110,9 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     vec3 ps[DI_NEIGHBOURS + 1], ns[DI_NEIGHBOURS + 1], ss[DI_NEIGHBOURS + 1];
     int receivers[DI_NEIGHBOURS + 1];
     DiReservoir rs[DI_NEIGHBOURS + 1];
+    // (each domain's heroes, the dynamic lights': a target there is the light less its heroes')
+    ivec4 hs[DI_NEIGHBOURS + 1];
+    hs[0] = k == 1 ? di_heroes_at(pixel) : ivec4(-1, 0, -1, 0);
     ps[0] = p;
     ns[0] = n;
     ss[0] = shaded;
@@ -775,6 +1137,7 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
         ns[count] = there_n;
         ss[count] = there_shaded;
         receivers[count] = int(there.w);
+        hs[count] = k == 1 ? di_heroes_at(at) : ivec4(-1, 0, -1, 0);
         rs[count] = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
         count++;
     }
@@ -784,13 +1147,13 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     {
         if (rs[i].row < 0 || rs[i].w <= 0.0)
             continue;
-        float here = di_target(rs[i].row, rs[i].xi, p, n, shaded, receiver);
+        float here = di_target_of(rs[i].row, rs[i].xi, p, n, shaded, receiver, hs[0]);
         if (here <= 0.0)
             continue;
         float own = 0.0, all = 0.0;
         for (int j = 0; j < count; j++)
         {
-            float t = j == 0 ? here : di_target(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j]);
+            float t = j == 0 ? here : di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j]);
             all += rs[j].m * t;
             if (j == i)
                 own = rs[j].m * t;
@@ -827,8 +1190,8 @@ void main()
     int half_width = textureSize(inputs, 0).x, kind = 0;
     if ((pass.control.w & RESERVOIR) != 0 && pixel.x >= half_width)
     {
-        kind = 1;
-        pixel.x -= half_width;
+        kind = pixel.x >= 2 * half_width ? 2 : 1;
+        pixel.x -= kind * half_width;
     }
     uvec4 words = texelFetch(inputs, pixel, 0);
     vec3 n = unfold(unpackSnorm2x16(words.x));
@@ -850,6 +1213,16 @@ void main()
     ivec2 q;
     if ((pass.control.w & RESERVOIR) != 0)
     {
+        // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
+        // one, each domain's target the light less its own heroes')
+        if (kind == 2)
+        {
+            di_heroes = ivec2(-1);
+            if (present && pass.di_power.y > 0.0 && pass.di_counts.w > pass.di_counts.z)
+                di_dynamic_read(p, n, shaded);
+            result = vec4(di_hero_rows(di_heroes));
+            return;
+        }
         result = present ? di_write(di_sample(pixel, p, n, shaded, receiver, words.w, reuse, kind)) :
             vec4(-1.0, 0.0, 0.0, 0.0);
         return;
@@ -870,6 +1243,10 @@ void main()
     bool spatial = reused && !lt_gradient_pixel(pixel, pass.history.y);
     for (int k = 0; k < 2; k++)
     {
+        // (the dynamic lights' heroes: the pixel's kept ones (the frame before's in the re-shade), each its own
+        // point and ray every frame)
+        if (k == 1 && (reused || kept))
+            lit += di_heroes_light(pixel, p, n, shaded, receiver, di_heroes_at(pixel));
         if (spatial)
         {
             lit += di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
@@ -888,6 +1265,8 @@ void main()
         DiReservoir r = di_sample(pixel, p, n, shaded, receiver, words.w, false, k);
         if (r.row >= 0 && r.w > 0.0)
             lit += di_light(r.row, p, n, shaded, r.xi, receiver) * r.w;
+        if (k == 1)
+            lit += di_heroes_light(pixel, p, n, shaded, receiver, di_hero_rows(di_heroes));
     }
     // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
     // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for

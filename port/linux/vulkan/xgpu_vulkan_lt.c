@@ -109,8 +109,9 @@ struct lt_params
 	/* the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl; lt_di_*):
 	its LT_DI_* flags, the frame's dynamic lights', dynamic groups' and
 	grid's first rows; the suns, dynamic lights, level's groups, dynamic
-	groups; the grid's middle and first cell; the classes' power and the
-	share of candidates drawn by it */
+	groups; the grid's middle and first cell; the classes' power, the
+	share of candidates drawn by it and the block's rows with a dynamic group
+	each (the first) */
 	int32_t di[4];
 	int32_t di_counts[4];
 	float di_grid[4];
@@ -2308,6 +2309,7 @@ _Static_assert(LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS <= LT_TABLE_WIDTH && LT_DI_
 _Static_assert(XGPU_VULKAN_LT_EMITTERS_MAXIMUM <= LT_DI_DYNAMIC_ROW && LT_DI_DYNAMIC_ROW + 2 * LT_DI_DYNAMIC_LIGHTS <=
 	LT_DI_GROUP_ROW && LT_EMITTER_GROUPS_MAXIMUM <= LT_DI_STATIC_GROUPS && LT_DI_GROUP_ROW + 2 * LT_DI_GROUPS <=
 	LT_TABLE_HEIGHT, "lt/di.glsl's rows");
+_Static_assert(LT_DI_GROUP_ROW == 10240 && LT_DI_GROUPS == 1536, "lt/di.glsl's DI_GROUP_ROW and DI_GROUPS");
 
 static struct
 {
@@ -2642,7 +2644,7 @@ params' di fields; 0 where it cannot be drawn this frame */
 static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_world_ao_pass *pass,
 	struct xgpu_vulkan_image *inputs)
 {
-	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most;
+	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most, block_rows = 0;
 	int emitters;
 	uint64_t *keys;
 	float importance, dynamic_importance;
@@ -2665,15 +2667,24 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	most = statics + LT_DI_DYNAMIC_GROUPS;
 	/* (no suns: they keep their own estimator, lt/e1.frag's sun_real, in
 	the main draw; a sun is one known, dominant light, not one of many) */
-	/* (the dynamic lights: the block's rows the pass lights) */
+	/* (the dynamic lights: the block's rows the pass lights, row r's group
+	the dynamic groups' r-th, an empty one where the pass does not light the
+	row, so that lt/di.glsl finds a row of the game's dynamic-lights grid's
+	cell (cell_lights) by its group; block_rows of them) */
 	for (row = 0; row < params->lights[0] && row < XGPU_DYNAMIC_LIGHTS_MAXIMUM && count < LT_DI_DYNAMIC_LIGHTS &&
 		groups < most; row++)
 	{
 		const float (*t)[4] = lt.texels[row];
 		const uint32_t *id = lt.ids[lt.ids_current][row];
 
+		block_rows = row + 1;
 		if (t[4][3] < 0.0f || t[4][3] > 2.5f)
+		{
+			static const float none[3] = { 0.0f, 0.0f, 0.0f };
+
+			lt_di_group(lt_di.groups[groups++], base, 0, 0.0f, none, none, NULL, 0.0f);
 			continue;
+		}
 		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
 		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
 		keys[count] = id[1] ? LT_DI_KEY_LIGHT | ((uint64_t)(id[1] & 0xffffffu) << 32) | id[0] : LT_DI_KEY_ROW |
@@ -2792,7 +2803,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di_dims[2] = lt_di.grid_dims[2];
 	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
 	params->di_before_grid = before * LT_DI_CELLS;
-	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, 0.0f);
+	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, (float)block_rows);
 	/* (the grid: drawn, then copied into the table at the parity's rows) */
 	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);
 	if (!lt.di_grid_image)
@@ -2944,8 +2955,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			struct lt_params reservoir_params = params;
 			struct xgpu_vulkan_image *before;
 
-			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 2 * size->width, size->height);
-			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 2 * size->width, size->height);
+			/* (three windows wide: the unified light's third part each
+			pixel's dynamic heroes, lt/di.glsl's kind 2) */
+			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
+			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
 			if (lt.reservoirs[0] && lt.reservoirs[1])
 			{
 				before = lt.reservoirs[lt.reservoir_current];
@@ -2980,17 +2993,24 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					/* (its one shadow ray here: the frame's VISIBILITY) */
 					reservoir_params.control[3] = LT_RESERVOIR | (params.control[3] & LT_VISIBILITY) |
 						(start || !lt.di_reservoirs_valid || !lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
-					/* (a reservoir a kind: the left half the level's light
-					sources' and suns', the right the dynamic lights') */
-					int32_t right[4];
+					/* (a reservoir a kind: the left part the level's light
+					sources', the middle the dynamic lights', the right each
+					pixel's dynamic heroes) */
+					int32_t right[4], third[4];
 
 					right[0] = rectangle[0] + (int32_t)size->width;
 					right[1] = rectangle[1];
 					right[2] = rectangle[2] + (int32_t)size->width;
 					right[3] = rectangle[3];
+					third[0] = rectangle[0] + 2 * (int32_t)size->width;
+					third[1] = rectangle[1];
+					third[2] = rectangle[2] + 2 * (int32_t)size->width;
+					third[3] = rectangle[3];
 					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_pass, inputs, history,
+						lt.previous, lt.guides, before);
+					lt_pass_draw(reservoirs, third, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					params.di[0] |= LT_DI_REUSE;
 				}
