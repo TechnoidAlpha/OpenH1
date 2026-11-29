@@ -340,6 +340,7 @@ static boolean screen_call_checkpoints(struct widget_instance *widget, struct ev
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
 static short screen_action_row = NONE;
+short menu_table_control_pick = NONE;
 
 static struct screen_action const screen_actions[] =
 {
@@ -2664,6 +2665,9 @@ void menu_screen_widget_drawing(struct widget_instance const *widget, point2d of
 		Layout's) */
 		if (open->widget && tall_screens[index])
 			tall_symbol_draw(tall_screens[index], widget, offset);
+		/* (its table's controls, under their words) */
+		if (open->widget && tall_screens[index])
+			tall_control_draw(tall_screens[index], widget, offset);
 		/* (its table's plates, under their cells) */
 		if (open->widget && tall_screens[index])
 			tall_plate_draw(tall_screens[index], widget, offset);

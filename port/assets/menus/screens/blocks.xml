@@ -215,6 +215,10 @@ picture, the line, the words for no rows) -->
 	<widget name="screens/touch_cell_large" type="text" width="220" height="20" font="ui\large_ui" color="#FFFFFFFF" text_flags="no_focus_test"/>
 	<widget name="screens/touch_cell_large_right" type="text" width="80" height="20" font="ui\large_ui" color="#FFC9DCF7" align="right" text_flags="no_focus_test"/>
 	<widget name="screens/cell_badge" type="text" width="30" height="16" bitmap="main_menu/parts/pill_30" font="ui\small_ui" color="#FFFFFFFF" align="center" text_y="-1" text_flags="no_focus_test"/>
+	<!-- a control cell's words centred in their place (kind="control": a segment's, a bar's value and arrows),
+	placed each frame (menu_screen_tall.inc's tall_control_frame) -->
+	<widget name="screens/cell_centred" type="text" width="40" height="24" font="ui\small_ui" color="#FF2895FF" align="center" text_y="3" text_flags="no_focus_test"/>
+	<widget name="screens/touch_cell_large_centred" type="text" width="40" height="20" font="ui\large_ui" color="#FF2895FF" align="center" text_flags="no_focus_test"/>
 	<widget name="screens/cell_lock" width="16" height="16" bitmap="main_menu/multiplayer_type_select/join_game/locked_icon"/>
 	<widget name="screens/cell_bars" width="24" height="16" bitmap="main_menu/multiplayer_type_select/ping_bars"/>
 	<widget name="screens/cell_star" width="16" height="18" bitmap="main_menu/multiplayer_type_select/join_game/favorite_star"/>
