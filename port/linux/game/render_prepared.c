@@ -373,20 +373,31 @@ void prepared_coverage_label(char const *how)
 	xgpu_manifest_coverage_label(label);
 }
 
-/* the settings, backend and GPU a record's draws are derived under now */
-static uint64_t prepared_derivation(void);
-
-unsigned long long render_prepared_derivation(void)
-{
-	return prepared_derivation();
-}
+/* the settings, backend and GPU a record's draws are derived under now,
+with the screen's shape (screen: its width in the game's units), which the
+menus' and the screen's passes are drawn to: a record made on a display of
+another plays as under other settings (its draws are other draws, not other
+pipelines of the same draws) */
+static uint64_t prepared_derivation_at(int32_t screen);
 
 static uint64_t prepared_derivation(void)
 {
+	return prepared_derivation_at((int32_t)halo_screen_width());
+}
+
+/* the settings', backend's and GPU's alone, without the screen's shape: no
+draw's pipeline is made of the screen's size (its targets are, made again
+at the new size: d3d8_device.c's render_targets_evict), so a map loaded
+before the window's size is taken up (a start straight into a map, before
+fullscreen) is not prepared again in play when it is */
+unsigned long long render_prepared_derivation(void)
+{
+	return prepared_derivation_at(0);
+}
+
+static uint64_t prepared_derivation_at(int32_t screen)
+{
 	uint64_t hash = halo_gpu_journal_derivation(XGPU_MANIFEST_HASH_START);
-	/* (the screen's shape, which the menus' and the screen's passes are drawn
-	to: a record made on a display of another plays as under other settings) */
-	int32_t screen = (int32_t)halo_screen_width();
 	short index;
 
 	hash = xgpu_manifest_hash(&screen, sizeof(screen), hash);
