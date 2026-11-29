@@ -48,6 +48,7 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_gpu.h"
+#include "xgpu_vulkan_galaxy.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_pacing.h"
 #include "xgpu_vulkan_post.h"
@@ -14003,6 +14004,19 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		device.cache = vk.pipeline_cache;
 		vk.capabilities.temporal_fsr = xgpu_vulkan_fsr_create(&device);
 	}
+	{
+		struct xgpu_vulkan_galaxy_device device;
+
+		memset(&device, 0, sizeof(device));
+		device.device = vk.device;
+		device.get_device_proc_addr = vkGetDeviceProcAddr;
+		device.memory = vk.memory_properties;
+		device.cache = vk.pipeline_cache;
+		device.type = vk.properties.deviceType;
+		device.early_commands = xgpu_vulkan_early_commands;
+		device.timestamp_period = vk.properties.limits.timestampPeriod;
+		xgpu_vulkan_galaxy_create(&device);
+	}
 	/* (display.temporal_aa "dlss": NVIDIA DLSS through NGX, where its module
 	is and the GPU is NVIDIA's: xgpu_vulkan_dlss.c) */
 	vk.capabilities.temporal_dlss = 0;
@@ -14105,6 +14119,7 @@ void xgpu_vulkan_initialize_undo(void)
 		xgpu_vulkan_pacing_stop();
 		xgpu_vulkan_rt_destroy();
 		xgpu_vulkan_fsr_destroy();
+		xgpu_vulkan_galaxy_destroy();
 		xgpu_vulkan_dlss_destroy();
 		if (vkDestroyDevice)
 			vkDestroyDevice(vk.device, NULL);

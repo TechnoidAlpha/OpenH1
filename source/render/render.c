@@ -99,6 +99,7 @@ symbols in this file:
 #include "royale_beam.h" /* port: port/linux/game/royale_beam.c */
 #include "royale_fx.h" /* port: port/linux/game/royale_fx.c */
 #include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
+#include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
 
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
@@ -445,6 +446,9 @@ static void render_window(
 	render.local_player_index = local_player_index;
 	render.camera = *camera;
 	render.frustum = *frustum;
+	/* port: the menu galaxy turns with the main view (port/linux/game/galaxy_sky.c) */
+	if (rasterizer_target == _render_target_primary)
+		galaxy_sky_camera(camera);
 	parameters.camera = *rasterizer_camera;
 	parameters.frustum = *rasterizer_frustum;
 	parameters.rasterizer_target = rasterizer_target;

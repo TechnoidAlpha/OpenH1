@@ -13,13 +13,18 @@ XGPU_STREAM_SOURCE_IMAGE). xgpu_images.c.
 #define __HALO_LINUX_XGPU_IMAGES_H
 
 #include "xgpu.h"
+#include "xgpu_galaxy.h"
 
 /* an image's pixels: 4 bytes each, red, green, blue and alpha (the PNGs'
 order) */
 enum
 {
 	XGPU_IMAGE_RGBA,
+	/* A Vulkan-only generated image. pixels names an xgpu_galaxy_block,
+	whose rows stay in guest memory. */
+	XGPU_IMAGE_GALAXY,
 };
+_Static_assert(XGPU_IMAGE_GALAXY == XGPU_GALAXY_IMAGE_FORMAT, "the host's number for it (xgpu_galaxy.h)");
 
 struct xgpu_image
 {

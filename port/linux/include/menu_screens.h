@@ -269,6 +269,14 @@ struct menu_screen_block
 	long line;
 };
 
+/* a <screen>'s sky (its sky attribute) */
+enum
+{
+	MENU_SCREEN_SKY_UNSET,
+	MENU_SCREEN_SKY_STOCK,
+	MENU_SCREEN_SKY_GALAXY
+};
+
 struct menu_screen
 {
 	char const *name;
@@ -285,6 +293,9 @@ struct menu_screen
 	Tab and Shift+Tab its rows' groups, Page Up and Down a page of its rows,
 	Home and End its first row and its last; keys="extended") */
 	int keys_extended;
+	/* (the menus' scene's sky from when the screen opens: MENU_SCREEN_SKY_*,
+	sky="stock|galaxy"; unset leaves it as the screens before set it) */
+	int sky;
 	char const *file;
 	struct menu_screen_block blocks[MENU_SCREEN_MAXIMUM_BLOCKS];
 	int block_count;
