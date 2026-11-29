@@ -285,6 +285,13 @@ static char const *pc_menus_screen(char const *name)
 		name;
 }
 static void console_warning(const char *format, ...) { (void)format; }
+/* (CHECKPOINTS..., the kept checkpoints' screen: checkpoint_menu.inc, not under test) */
+boolean pc_menu_checkpoints_open_in_game(struct widget_instance *widget, boolean *widget_deleted)
+{
+	(void)widget;
+	*widget_deleted = FALSE;
+	return FALSE;
+}
 /* network_host_game.c's: the lobby, its players, the next game */
 static boolean network_host_game_in_lobby(void) { return world.lobby; }
 static short network_host_game_lobby_players(struct host_controls_player *players, short maximum)

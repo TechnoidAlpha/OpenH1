@@ -107,6 +107,18 @@ boolean game_state_port_coop_saved_game(
 	short *difficulty);
 boolean game_state_port_coop_load(
 	void);
+/* port: a kept checkpoint (port/linux/game/checkpoint_history.c: its
+files' base, its label) loaded as its map starts, a network co-op host's
+(coop: network_coop.c makes it the checkpoint) or a solo game's (made the
+checkpoint here); FALSE if it is not taken. And the build's saved games'
+layout, which a kept checkpoint's label names */
+struct checkpoint_label;
+boolean game_state_port_kept_load(
+	char const *base,
+	struct checkpoint_label const *label,
+	boolean coop);
+unsigned int game_state_port_allocation_size_checksum(
+	void);
 void game_state_load_core(
 	const char *name);
 void game_state_initialize(

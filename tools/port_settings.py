@@ -8951,6 +8951,10 @@ CAMPAIGN_HINTS = ["Pick up where you left off: no mission or difficulty to choos
                   "",
                   "",
                   "Play the mission in progress again from its start."]
+# Choose Mission's CONTINUE FROM... (the kept checkpoints: port/assets/menus/screens/checkpoints.xml,
+# checkpoint_menu.inc), beside BACK, shown while the profile has some
+CAMPAIGN_PROMPT_HISTORY = ("prompt_history", "%left-trigger CONTINUE FROM...", 132, 124,
+                           '<on event="a" run="port campaign history" open="screens/checkpoints"/>')
 # Choose Mission's RESTART (on the saved game's mission), beside SELECT
 CAMPAIGN_PROMPT_RESTART = ("prompt_restart", "%y-button RESTART", 260, 124,
                            '<on event="a" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>')
@@ -9418,6 +9422,8 @@ def _missions() -> list:
     select_x = 640 - WIDE_MARGIN - 124 if tall else 388
     back_x = WIDE_MARGIN if tall else 516
     restart_x = select_x - 8 - CAMPAIGN_PROMPT_RESTART[3] if tall else CAMPAIGN_PROMPT_RESTART[2]
+    # (CONTINUE FROM... beside BACK, at the left)
+    history_x = back_x + 96 + 8 if tall else CAMPAIGN_PROMPT_HISTORY[2]
     lines = _widget(f"{base}/mission_screen", [("width", 640), ("height", 480),
                                                ("flags", "pass_unhandled_to_focused_child"),
                                                ("bitmap", TALL_BACKGROUND if tall else "bitmaps/gradient")],
@@ -9432,6 +9438,7 @@ def _missions() -> list:
                      '<on event="white" run="port campaign tab previous"/>',
                      '<on event="black" run="port campaign tab next"/>',
                      f'<on event="y" run="port campaign missions restart" open="{base}/restart_screen"/>',
+                     '<on event="left_trigger" run="port campaign history" open="screens/checkpoints"/>',
                      f'<child widget="{base}/mission_cards"/>',
                      f'<child widget="{base}/header_missions"/>',
                      f'<child widget="{base}/source_prompt_previous"/>',
@@ -9549,7 +9556,8 @@ def _missions() -> list:
                                                  ("flags", "pass_unhandled_to_focused_child left_right_tabs_items")],
                      [f'<child widget="{base}/prompt_select" x="{select_x}" y="1"/>',
                       f'<child widget="{base}/prompt_back" x="{back_x}" y="1"/>',
-                      f'<child widget="{base}/{CAMPAIGN_PROMPT_RESTART[0]}" x="{restart_x}" y="1"/>'])
+                      f'<child widget="{base}/{CAMPAIGN_PROMPT_RESTART[0]}" x="{restart_x}" y="1"/>',
+                      f'<child widget="{base}/{CAMPAIGN_PROMPT_HISTORY[0]}" x="{history_x}" y="1"/>'])
     lines += _widget(f"{base}/prompt_select", [("type", "text"), ("width", 124), ("height", PART_PROMPT_HEIGHT),
                                                ("wide", prompt_wide(select_x, 124)),
                                                ("past", past(PAST_HALF) if tall else None),
@@ -9565,6 +9573,16 @@ def _missions() -> list:
     lines += _widget(f"{base}/{name}", [("type", "text"), ("width", width), ("height", PART_PROMPT_HEIGHT),
                                         ("wide", prompt_wide(restart_x if tall else x, width)),
                                         ("past", past(PAST_HALF) if tall else None),
+                                        ("bitmap", part_highlight(width, PART_PROMPT_HEIGHT)), ("text", words),
+                                        ("font", "ui\\small_ui"), ("color", PART_TEXT), ("text_x", 8),
+                                        ("text_y", caps_text_y(PART_PROMPT_HEIGHT))],
+                     [handler, handler.replace('event="a"', 'event="start"'),
+                      '<on event="left_mouse" run="mouse emit accept event"/>'])
+    # (CONTINUE FROM..., shown while the profile has kept checkpoints: as RESTART is made, at the left)
+    name, words, x, width, handler = _prompt_fitted(CAMPAIGN_PROMPT_HISTORY, 8, False)
+    lines += _widget(f"{base}/{name}", [("type", "text"), ("width", width), ("height", PART_PROMPT_HEIGHT),
+                                        ("wide", prompt_wide(history_x if tall else x, width)),
+                                        ("past", past(-PAST_HALF) if tall else None),
                                         ("bitmap", part_highlight(width, PART_PROMPT_HEIGHT)), ("text", words),
                                         ("font", "ui\\small_ui"), ("color", PART_TEXT), ("text_x", 8),
                                         ("text_y", caps_text_y(PART_PROMPT_HEIGHT))],

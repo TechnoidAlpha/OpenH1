@@ -230,6 +230,8 @@ void main_stop_time(void) {}
 void main_start_time(void) {}
 void network_coop_checkpoint_saved(void) {checkpoint_notifications++;}
 void game_state_coop_saved(void) {}
+void checkpoint_history_checkpoint_saved(void) {}
+void game_state_kept_saved(void) {}
 void campaign_score_checkpoint_saved(void) {}
 void campaign_score_reverted(void) {}
 void game_state_note_event(char const *event) {(void)event;}

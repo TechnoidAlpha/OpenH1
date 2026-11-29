@@ -970,7 +970,7 @@ same: Mute for everyone, Kick, Ban (picked twice), Move to the other team,
 and Host controls..., which opens Host Controls with the player chosen. The
 console's `host_controls` opens it too (`host_controls game`, `host_controls
 bans`, `host_controls bots`, `host_controls rules`, `host_controls players <name>`), and `host_controls end` and
-`host_controls restart` end or restart the round, and `host_controls unban
+`host_controls restart` end or restart the round, `host_controls checkpoints` opens a co-op level's kept checkpoints ("Kept checkpoints"), and `host_controls unban
 <name>` unbans. Clients have none of it, but a dedicated server's admins.
 
 A dedicated server's owner may make players admins, by the key their game
@@ -1809,6 +1809,7 @@ the setting for one start of the game. It has priority over the file.
 | `debug.network_test_cues`, `debug.network_test_cue_players` | none, `1` | `HALO_NETWORK_TEST_CUES`, `HALO_NETWORK_TEST_CUE_PLAYERS` | Console lines a test runs at their seconds, from the first tick that many players are in (`"<second> <line>\|..."`). |
 | `debug.network_test_stop` | `0.0` | `HALO_NETWORK_TEST_STOP` | The game quits that many seconds after the cues' clock starts (`debug.network_test_cues`), at that tick, once its second is logged and between two ticks: every run of a test plays the same ticks, however fast the machine goes (`tools/stagekit`, `tools/scorecard/identity.py`). `0`: never. |
 | `debug.network_test_coop_continue` | off | `HALO_NETWORK_TEST_COOP_CONTINUE` | A test host's co-op game goes on from the host's own co-op saved game (`coopsave.bin` in player 1's profile, which `debug.network_test_profiles` gives it), as co-op HOST's CONTINUE does (`game/network_coop.c`). |
+| `debug.network_test_coop_continue_from` | none | `HALO_NETWORK_TEST_COOP_CONTINUE_FROM` | A test host's co-op game goes on from a kept checkpoint of its level ("Kept checkpoints"), as Choose Mission's CONTINUE FROM... does: `newest`, or a kept checkpoint's name (`a30_20261129_135409_1611`). |
 | `debug.network_test_step_cost` | `0.0` | `HALO_NETWORK_TEST_STEP_COST` | A network game's client spends this many milliseconds more on each step it runs (each sub-step at 60 and 120), busy, as a slower computer's heavier ticks would: a test of how a client bears ticks that cost more than their time (`game/network_test.c`). `0`: none. |
 | `debug.network_test_lobby_cues` | none | `HALO_NETWORK_TEST_LOBBY_CUES` | Console lines a test's host runs in its first lobby, at their seconds of its setup, before `debug.network_test_start` starts the game (`"<second> <line>\|..."`). |
 | `debug.bot_trace` | `0` | `HALO_BOT_TRACE` | Every this many seconds, each bot's state is written to the log: where it is and where it goes, its path, its target and its weapon. `0`: never. |
@@ -4562,6 +4563,44 @@ over it, so that the file is always a whole image, even if the game stops in
 the middle of a write. A revert, and the next checkpoint, wait for the
 write. It had been the game's thread's, in the middle of a frame: 20 MB,
 which an M2 Mac takes 30 to 45 ms to write.
+
+### Kept checkpoints
+
+Every campaign checkpoint a solo game or a network co-op host saves is also
+kept (#1443, `game/checkpoint_history.c`), in player 1's profile's
+`checkpoints` folder: the same image, deflated (`.bin`: written after the
+checkpoint's own file by the same thread, as `coopsave.bin` is), the co-op host's vehicle
+homes (`.homes`, as `coophomes.bin`) or a solo game's BIGGER BATTLES
+(`.battles`, as `bigbattles.bin`), and a label (`.label`: its level,
+chapter title, difficulty, date and time, the players' names, the structure
+BSPs the team had been in, and a 280 by 228 screenshot of the next frame
+drawn, its middle cut to the menus' pictures' shape). A file's name is the
+level's and the moment's: `a30_20261129_135409_1611.bin` (tick 1611). The
+last 20 of each level are kept; a pinned one is kept for good. The 19 MB
+image deflates to about 300 KB (some 50 ms on the writer's thread), and the
+label with its screenshot is 190 KB, so a profile with all ten levels' last
+20 holds about 100 MB. A
+split-screen game, a demo's playback and the menus' pictures keep none.
+
+Choose Mission's CONTINUE FROM... (the left trigger, L on the keyboard;
+solo, and co-op's HOST) lists them by level, newest first, each with its
+screenshot (`port/assets/menus/screens/checkpoints.xml`,
+`game/checkpoint_menu.inc`). One chosen plays its mission at its difficulty
+and loads as the map starts, as CONTINUE loads `savegame.bin` (solo) or
+`coopsave.bin` (the co-op host: `game/network_coop.c`'s
+`network_coop_game_started`, no network message of its own). Any players
+may continue it: a co-op one solo (the saved partners leave), a solo one in
+co-op, and one saved with player B by C and D (NETCODE.md, co-op). A label
+of another build's saved games' layout, or one whose image is missing, is
+listed as unavailable, with the reason, and never loaded.
+
+In a co-op level, the host's Host Controls has CHECKPOINTS... (its GAME
+tab; the console's `host_controls checkpoints`): the same screen, of this
+level's kept checkpoints alone, newest first. REVERT TO THIS, pressed twice,
+takes every machine back to the one chosen, as the pause menu's Restart at
+checkpoint does (`network_coop_restart_at_kept`), with the players now; PIN
+keeps one (the last checkpoint, chosen as it opens) for good. Clients have
+neither.
 
 ## 64-bit ARM
 

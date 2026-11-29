@@ -18,9 +18,13 @@ image of the checkpoint two before. Whatever reads the file (a revert)
 waits for every write handed over (saved_game_writer_wait). If the thread
 cannot be started, the write is made at once on the caller's.
 
-A network co-op host's checkpoint is also its co-op saved game: the same
-image is written to a second file after the first (saved_game_writer_copy),
-in the same way, and its failure is only logged (the checkpoint stands).
+A network co-op host's checkpoint is also its co-op saved game, and a
+campaign's checkpoint is kept in the profile's checkpoints folder too
+(checkpoint_history.c): the same image is written to those files after the
+first (saved_game_writer_copy: SAVED_GAME_WRITER_COPIES at most), in the same
+way, and a copy's failure is only logged (the checkpoint stands). A copy
+may be packed first (saved_game_writer_copy_packed: a kept checkpoint's
+image deflated), on the writer's thread too.
 */
 
 #include "port_config.h"
@@ -31,10 +35,16 @@ in the same way, and its failure is only logged (the checkpoint stands).
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
 void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size);
+
+/* the files an image is also written to (the co-op saved game, the kept
+checkpoint) */
+#define SAVED_GAME_WRITER_COPIES 2
 
 enum
 {
@@ -55,16 +65,22 @@ static struct
 	int error;
 	int tracing;
 	char path[1024];
-	/* the file the image is also written to, after path (empty: none) */
-	char copy[1024];
+	/* the files the image is also written to, after path, in order
+	(copy_count of them) */
+	char copy[SAVED_GAME_WRITER_COPIES][1024];
+	/* each copy's packing (NULL: the image as it is) */
+	saved_game_pack_proc copy_pack[SAVED_GAME_WRITER_COPIES];
+	int copy_count;
 	void const *image;
 	unsigned long size;
 	/* a write handed over while the one before was pending, written next
-	(its image stays as it is until then), and its copy (empty: none) */
+	(its image stays as it is until then), and its copies */
 	int queued;
 	int queued_tracing;
 	char queued_path[1024];
-	char queued_copy[1024];
+	char queued_copy[SAVED_GAME_WRITER_COPIES][1024];
+	saved_game_pack_proc queued_copy_pack[SAVED_GAME_WRITER_COPIES];
+	int queued_copy_count;
 	void const *queued_image;
 	unsigned long queued_size;
 } saved_game_writer = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
@@ -127,9 +143,25 @@ static int saved_game_write_traced(char const *path, void const *image, unsigned
 	return error;
 }
 
-/* a copy's write (saved_game_writer_copy), logged if it failed */
-static void saved_game_copy_written(char const *path, int error)
+/* a copy's write (saved_game_writer_copy), packed first if it is to be,
+logged if it failed */
+static void saved_game_copy_write(char const *path, saved_game_pack_proc pack, void const *image,
+	unsigned long size, int tracing)
 {
+	int error;
+
+	if (pack)
+	{
+		unsigned long packed_size = 0;
+		void *packed = pack(image, size, &packed_size);
+
+		error = packed ? saved_game_write_traced(path, packed, packed_size, tracing) : ENOMEM;
+		free(packed);
+	}
+	else
+	{
+		error = saved_game_write_traced(path, image, size, tracing);
+	}
 	if (error)
 		load_trace_log("SAVED_GAME_COPY failed error=%d path=%s", error, path);
 }
@@ -149,16 +181,24 @@ static void *saved_game_writer_thread(void *unused)
 		error = saved_game_writer.path[0] ? saved_game_write_traced(saved_game_writer.path, saved_game_writer.image,
 			saved_game_writer.size, saved_game_writer.tracing) : saved_game_writer.error;
 		pthread_mutex_lock(&saved_game_writer.lock);
-		/* (a copy asked for while the image was written: written now) */
-		while (saved_game_writer.copy[0])
+		/* (the copies asked for while the image was written: written now,
+		in the order asked) */
+		while (saved_game_writer.copy_count)
 		{
-			char copy[sizeof(saved_game_writer.copy)];
+			char copy[sizeof(saved_game_writer.copy[0])];
+			saved_game_pack_proc pack = saved_game_writer.copy_pack[0];
+			int index;
 
-			snprintf(copy, sizeof(copy), "%s", saved_game_writer.copy);
-			saved_game_writer.copy[0] = 0;
+			snprintf(copy, sizeof(copy), "%s", saved_game_writer.copy[0]);
+			for (index = 1; index < saved_game_writer.copy_count; index++)
+			{
+				memcpy(saved_game_writer.copy[index - 1], saved_game_writer.copy[index], sizeof(copy));
+				saved_game_writer.copy_pack[index - 1] = saved_game_writer.copy_pack[index];
+			}
+			saved_game_writer.copy_count--;
 			pthread_mutex_unlock(&saved_game_writer.lock);
-			saved_game_copy_written(copy, saved_game_write_traced(copy, saved_game_writer.image,
-				saved_game_writer.size, saved_game_writer.tracing));
+			saved_game_copy_write(copy, pack, saved_game_writer.image, saved_game_writer.size,
+				saved_game_writer.tracing);
 			pthread_mutex_lock(&saved_game_writer.lock);
 		}
 		saved_game_writer.error = error;
@@ -169,12 +209,15 @@ static void *saved_game_writer_thread(void *unused)
 			if (error)
 				load_trace_log("SAVED_GAME_WRITE failed error=%d, a later checkpoint follows", error);
 			snprintf(saved_game_writer.path, sizeof(saved_game_writer.path), "%s", saved_game_writer.queued_path);
-			snprintf(saved_game_writer.copy, sizeof(saved_game_writer.copy), "%s", saved_game_writer.queued_copy);
+			memcpy(saved_game_writer.copy, saved_game_writer.queued_copy, sizeof(saved_game_writer.copy));
+			memcpy(saved_game_writer.copy_pack, saved_game_writer.queued_copy_pack,
+				sizeof(saved_game_writer.copy_pack));
+			saved_game_writer.copy_count = saved_game_writer.queued_copy_count;
 			saved_game_writer.image = saved_game_writer.queued_image;
 			saved_game_writer.size = saved_game_writer.queued_size;
 			saved_game_writer.tracing = saved_game_writer.queued_tracing;
 			saved_game_writer.queued = 0;
-			saved_game_writer.queued_copy[0] = 0;
+			saved_game_writer.queued_copy_count = 0;
 		}
 		else
 		{
@@ -200,7 +243,7 @@ void saved_game_writer_begin(char const *xbox_path, void const *image, unsigned 
 	if (saved_game_writer.pending)
 	{
 		snprintf(saved_game_writer.queued_path, sizeof(saved_game_writer.queued_path), "%s", path);
-		saved_game_writer.queued_copy[0] = 0;
+		saved_game_writer.queued_copy_count = 0;
 		saved_game_writer.queued_image = image;
 		saved_game_writer.queued_size = size;
 		saved_game_writer.queued_tracing = tracing;
@@ -228,23 +271,46 @@ void saved_game_writer_begin(char const *xbox_path, void const *image, unsigned 
 		return;
 	}
 	snprintf(saved_game_writer.path, sizeof(saved_game_writer.path), "%s", path);
-	saved_game_writer.copy[0] = 0;
+	saved_game_writer.copy_count = 0;
 	saved_game_writer.error = 0;
 	saved_game_writer.pending = 1;
 	pthread_cond_broadcast(&saved_game_writer.changed);
 	pthread_mutex_unlock(&saved_game_writer.lock);
 }
 
-void saved_game_writer_copy(char const *xbox_path)
+/* a copy's file added to the list (copies, count of them): none past the
+most, nor one already there */
+static void saved_game_copy_add(char (*copies)[1024], saved_game_pack_proc *packs, int *count, char const *path,
+	saved_game_pack_proc pack)
 {
-	char path[sizeof(saved_game_writer.copy)];
+	int index;
+
+	for (index = 0; index < *count; index++)
+	{
+		if (!strcmp(copies[index], path))
+			return;
+	}
+	if (*count >= SAVED_GAME_WRITER_COPIES)
+	{
+		load_trace_log("SAVED_GAME_COPY not written: more than %d copies path=%s", SAVED_GAME_WRITER_COPIES, path);
+		return;
+	}
+	snprintf(copies[*count], sizeof(copies[0]), "%s", path);
+	packs[*count] = pack;
+	(*count)++;
+}
+
+void saved_game_writer_copy_packed(char const *xbox_path, saved_game_pack_proc pack)
+{
+	char path[sizeof(saved_game_writer.copy[0])];
 
 	platform_translate_path(xbox_path, path, sizeof(path));
 	pthread_mutex_lock(&saved_game_writer.lock);
 	/* (the last write's image: the queued one's, written after it) */
 	if (saved_game_writer.queued)
 	{
-		snprintf(saved_game_writer.queued_copy, sizeof(saved_game_writer.queued_copy), "%s", path);
+		saved_game_copy_add(saved_game_writer.queued_copy, saved_game_writer.queued_copy_pack,
+			&saved_game_writer.queued_copy_count, path, pack);
 		pthread_mutex_unlock(&saved_game_writer.lock);
 		return;
 	}
@@ -255,13 +321,13 @@ void saved_game_writer_copy(char const *xbox_path)
 	}
 	if (saved_game_writer.thread_state != _saved_game_writer_running)
 	{
-		saved_game_copy_written(path, saved_game_write_traced(path, saved_game_writer.image, saved_game_writer.size,
-			saved_game_writer.tracing));
+		saved_game_copy_write(path, pack, saved_game_writer.image, saved_game_writer.size, saved_game_writer.tracing);
 		pthread_mutex_unlock(&saved_game_writer.lock);
 		return;
 	}
-	snprintf(saved_game_writer.copy, sizeof(saved_game_writer.copy), "%s", path);
-	/* (the image's own write already over: the copy alone, the last
+	saved_game_copy_add(saved_game_writer.copy, saved_game_writer.copy_pack, &saved_game_writer.copy_count, path,
+		pack);
+	/* (the image's own write already over: the copies alone, the last
 	write's result kept) */
 	if (!saved_game_writer.pending)
 	{
@@ -270,6 +336,11 @@ void saved_game_writer_copy(char const *xbox_path)
 		pthread_cond_broadcast(&saved_game_writer.changed);
 	}
 	pthread_mutex_unlock(&saved_game_writer.lock);
+}
+
+void saved_game_writer_copy(char const *xbox_path)
+{
+	saved_game_writer_copy_packed(xbox_path, NULL);
 }
 
 void saved_game_writer_release(void const *image)

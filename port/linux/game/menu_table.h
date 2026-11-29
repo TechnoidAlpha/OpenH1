@@ -140,6 +140,17 @@ int pc_menu_profile_value(char const *name, char *value, unsigned long size);
 row that makes one */
 int pc_menu_profile_choose(struct widget_instance *widget, struct event_record *event, short row);
 
+/* ---------- CONTINUE FROM...'s (menu_functions.c's checkpoint_menu.inc):
+the kept checkpoints (checkpoint_history.c) */
+
+extern struct menu_table_source const pc_menu_checkpoint_source;
+/* a binding's value, UTF-8 ("checkpoints.<name>": nonzero if it has one) */
+int pc_menu_checkpoint_value(char const *name, char *value, unsigned long size);
+/* "checkpoints play", "checkpoints pin" (row: the table's row it is for,
+NONE the chosen one): FALSE if it did nothing */
+int pc_menu_checkpoint_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted);
+
 /* ---------- Profile Color's (menu_functions.c) */
 
 extern struct menu_table_source const pc_menu_color_source;

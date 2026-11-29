@@ -1502,9 +1502,12 @@ static void tall_build_panel(struct screen_tall *tall, struct screen_open *open,
 				struct screen_box *box = tall_box_of(tall, line->widget);
 
 				line->room = (short)(line_height + PANEL_PICTURE_GAP);
+				/* (a kept checkpoint's screenshot: the menus' bitmap whose
+				texture checkpoint_menu.inc makes it) */
 				if (box)
 					box->picture = tag_loaded(BITMAP_GROUP_TAG, !strcmp(block->picture, "missions") ?
-						"ui\\shell\\bitmaps\\sp_levels" : "ui\\shell\\bitmaps\\mp_map_grafix");
+						"ui\\shell\\bitmaps\\sp_levels" : !strcmp(block->picture, "checkpoint") ?
+						"pc\\screens\\checkpoint_shot" : "ui\\shell\\bitmaps\\mp_map_grafix");
 			}
 			visible_set_safe(line->widget, FALSE);
 			y = (short)(y + line->room);

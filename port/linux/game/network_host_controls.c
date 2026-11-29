@@ -1334,6 +1334,13 @@ boolean network_host_controls_open_command(
 		return network_host_controls_end_game();
 	if (!strncmp(text, "restart", 7) && (!text[7] || text[7] == ' ' || text[7] == ')'))
 		return network_host_controls_restart();
+	/* (co-op's CHECKPOINTS: this level's kept checkpoints, checkpoint_menu.inc) */
+	if (!strncmp(text, "checkpoints", 11) && (!text[11] || text[11] == ' ' || text[11] == ')' || text[11] == '"'))
+	{
+		boolean deleted;
+
+		return pc_menu_checkpoints_open_in_game(NULL, &deleted);
+	}
 	/* (Bans' Unban: the first ban whose players or address begin with the rest) */
 	if (!strncmp(text, "unban ", 6))
 		return host_controls_unban_named(text + 6);

@@ -2333,6 +2333,13 @@ static boolean main_coop_host_revert(
 {
 	long now = game_time_get();
 
+	/* port: Host Controls' CHECKPOINTS: a kept checkpoint of this level in
+	the last one's place, every machine with it (network_coop.c) */
+	if (network_coop_kept_revert(now))
+	{
+		ui_widgets_disable_pause_game(30);
+		return TRUE;
+	}
 	if (!game_state_port_saved_game_valid())
 		return FALSE;
 	game_state_revert();

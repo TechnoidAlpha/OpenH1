@@ -776,6 +776,10 @@
 		<frame png="ce/port/main_menu/parts/item_164x24__0.png" width="164" height="24"/>
 		<frame png="ce/port/main_menu/parts/item_164x24__1.png" width="164" height="24"/>
 	</bitmap>
+	<bitmap name="main_menu/parts/item_165x24">
+		<frame png="ce/port/main_menu/parts/item_165x24__0.png" width="165" height="24"/>
+		<frame png="ce/port/main_menu/parts/item_165x24__1.png" width="165" height="24"/>
+	</bitmap>
 	<bitmap name="main_menu/parts/line_404">
 		<frame png="ce/port/main_menu/parts/line_404__0.png" width="404" height="4"/>
 	</bitmap>

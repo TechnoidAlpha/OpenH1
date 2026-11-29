@@ -10398,6 +10398,9 @@ static BOOL screenshot_this_frame(void)
 /* the frame being drawn's pixels so far (BGRA, rows from the top; malloc's,
 the caller's to free), and its size; NULL if there is none: a menu
 picture's frame (port/linux/game/menu_pictures_render.c) */
+/* (port/linux/game/checkpoint_history.c) */
+void checkpoint_history_frame_drawn(void);
+
 unsigned char *d3d8_back_buffer_read(unsigned long *width, unsigned long *height)
 {
 	struct render_target_entry *back_buffer;
@@ -10477,6 +10480,9 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			if (message[0])
 				console_printf(FALSE, "%s", message);
 		}
+		/* (a kept checkpoint's screenshot, this frame's: port/linux/game/
+		checkpoint_history.c) */
+		checkpoint_history_frame_drawn();
 		/* (a menu picture's frame: kept, and not shown, the preparing
 		screen staying: port/linux/game/menu_pictures_render.c) */
 		if (!menu_pictures_frame_kept())

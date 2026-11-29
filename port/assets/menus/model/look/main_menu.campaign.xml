@@ -396,12 +396,16 @@
 		<at widget="main_menu/campaign/prompt_select" x="492" y="1"/>
 		<at widget="main_menu/campaign/prompt_back" x="24" y="1"/>
 		<at widget="main_menu/campaign/prompt_restart" x="360" y="1"/>
+		<at widget="main_menu/campaign/prompt_history" x="128" y="1"/>
 	</look>
 	<look name="main_menu/campaign/prompt_select" type="text" box="0 0 124 24" wide="106 0" past="143 0" picture="main_menu/parts/item_124x24">
 		<text font="ui\small_ui" color="#FFCFE3FF" at="8 3"/>
 	</look>
 	<look name="main_menu/campaign/prompt_restart" type="text" box="0 0 124 24" wide="106 0" past="143 0" picture="main_menu/parts/item_124x24">
 		<text font="ui\small_ui" color="#FFCFE3FF" at="8 3" text="%y-button RESTART"/>
+	</look>
+	<look name="main_menu/campaign/prompt_history" type="text" box="0 0 165 24" wide="-106 0" past="-143 0" picture="main_menu/parts/item_165x24">
+		<text font="ui\small_ui" color="#FFCFE3FF" at="8 3" text="%left-trigger CONTINUE FROM..."/>
 	</look>
 	<look name="main_menu/campaign/difficulty_screen" picture="main_menu/parts/background_tall">
 		<at widget="main_menu/campaign/difficulty_list" x="0" y="0"/>

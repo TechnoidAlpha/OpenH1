@@ -587,6 +587,31 @@ void cinematic_set_title(
 
 /* ---------- private code */
 
+/* port: a chapter title's words, NULL if the scenario has none for it: a
+kept checkpoint's label names the chapter shown last
+(port/linux/game/checkpoint_history.c) */
+wchar_t const *cinematic_port_chapter_title(
+	short title_index)
+{
+	struct scenario_cutscene_title *title;
+	struct string_list *string_list;
+	long help_text_tag_index;
+
+	if (title_index < 0 || title_index >= global_scenario_get()->cutscene_chapter_titles.count)
+		return NULL;
+	title = TAG_BLOCK_GET_ELEMENT(
+		&global_scenario_get()->cutscene_chapter_titles,
+		title_index,
+		struct scenario_cutscene_title);
+	help_text_tag_index = global_scenario_get()->ingame_help_text.index;
+	if (help_text_tag_index == NONE)
+		return NULL;
+	string_list = unicode_string_list_definition_get(help_text_tag_index);
+	if (title->text_index < 0 || title->text_index >= string_list->strings.count)
+		return NULL;
+	return unicode_string_list_get_string(help_text_tag_index, title->text_index);
+}
+
 /* port: a queued title's tag, if it is drawn (a font, the help text and its
 string): cinematic_render's tests, which cinematic_update keeps time by */
 static struct scenario_cutscene_title *cinematic_title_shown(

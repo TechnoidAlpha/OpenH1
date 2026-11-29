@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Choose Mission's CONTINUE FROM... (docs/menu_screens.md, "Continue from"; #1443), as its X opens it, solo or
+co-op's HOST (its stand-in screens/checkpoints). The tall layout: the kept checkpoints of player 1's profile in the
+table at the left (the row source checkpoints: by level, each a heading, newest first: when, chapter, difficulty,
+players; a PIN pill after the time of one kept for good; one that cannot be loaded dimmed), and in the panel the chosen
+one's screenshot, level, chapter, difficulty and time, its players, and why it cannot be loaded. CONTINUE (A on a
+row, or the panel's button) plays the mission from it, solo, or goes on to WHO CAN JOIN for co-op's HOST; PIN (Y)
+keeps it for good, or no longer. B goes back to Choose Mission. Its words: checkpoint_menu.inc. -->
+<screen name="checkpoints">
+	<header title="{checkpoints.title}" detail="{checkpoints.detail}"/>
+	<table source="checkpoints" do="checkpoints play" empty="{checkpoints.empty}">
+		<column id="when" label="SAVED" kind="strong" width="118" grow="40" title-width="60" touch="12 7 180 0 24"/>
+		<column id="chapter" label="CHAPTER" width="110" grow="40" title-width="76" touch="12 25 200 0 56"/>
+		<column id="difficulty" label="DIFFICULTY" width="70" grow="24" title-width="70" touch="180 7 80 24 16"/>
+		<column id="players" label="PLAYERS" width="70" grow="48" title-width="64" touch="220 25 120 56 48"/>
+	</table>
+	<panel>
+		<picture set="checkpoint" frame="checkpoints.shot" height="120"/>
+		<heading text="{checkpoints.level}" lines="1"/>
+		<text text="{checkpoints.chapter}" lines="1" if="checkpoints.chapter"/>
+		<text text="{checkpoints.difficulty}"/>
+		<text text="Saved {checkpoints.when}"/>
+		<text text="{checkpoints.kind}: {checkpoints.players}" lines="2"/>
+		<text text="{checkpoints.unavailable}" lines="3" if="checkpoints.unavailable"/>
+		<button key="accept" label="{checkpoints.play}" do="checkpoints play" if="checkpoints.available"/>
+	</panel>
+	<buttons>
+		<button key="back" label="BACK"/>
+		<button key="y" label="{checkpoints.pin}" width="104" side="right" if="checkpoints.chosen" do="checkpoints pin"/>
+		<button key="accept" label="{checkpoints.play}" width="200" side="right"/>
+	</buttons>
+</screen>

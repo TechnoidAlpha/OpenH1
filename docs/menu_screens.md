@@ -156,7 +156,7 @@ Profile's, whose generated screen's was its inner screen's).
 | `<search>` | `value` (required), `label`, `if`, `when` | A search: in a `<column>`, its magnifying glass after the column's title, the field typed into in the title's place and its X; at the screen's level, a field of its own at the top's right (a touchscreen's). A, a click or a tap types into it; each letter typed sets the binding `value` (the list filtered at once); Enter, A again or the focus taken off it keeps the words; B and Esc clear them; the X clears them |
 | `<button>` | (in a `<table>`) | A button under the table's words for none (CLEAR SEARCH), shown as its `if` says, the focus on it as it comes |
 | `<panel>` | `if` | The details beside the table: its lines one after another from its top, and its `<button>`s at its foot. A screen may have up to 4, in one place: the first whose `if` has a value (or that has none) is shown, the others hidden with their lines, buttons and Spartans (the lobby's next game, a player's card, the friends to invite). As another than the first is shown, the focus goes to its first choice or button, and back where it was as the first comes again |
-| `<picture>` | `set` (required: `maps`, `missions`), `frame` (required: a binding), `height` (24 to 240, 120 by default), `touch-height`, `if`, `when` | (in a `<panel>`) A picture of the menus' set, a map's (ui.map's `mp_map_grafix`; a Custom Edition map's or a campaign level's by its display index, `custom_edition_maps.c`) or a mission's (`sp_levels`), the frame its binding's value gives (the menus' sharp pictures in the originals' place where they are made: `menu_pictures.h`), its 140 by 114 drawn whole, its corners round, in the middle of the panel. It is as tall as its height, or as the room the panel's other lines and its buttons shown leave it, as wide as its shape; with less than 40 units of room, or no frame, it is gone and the lines after it move up. In a panel with a picture, a text's lines its words do not fill (a one-line status where it has two) are the picture's room, the lines after it moved up |
+| `<picture>` | `set` (required: `maps`, `missions`, `checkpoint`), `frame` (required: a binding), `height` (24 to 240, 120 by default), `touch-height`, `if`, `when` | (in a `<panel>`) A picture of the menus' set, a map's (ui.map's `mp_map_grafix`; a Custom Edition map's or a campaign level's by its display index, `custom_edition_maps.c`) or a mission's (`sp_levels`), or a kept checkpoint's screenshot (`checkpoint`: the menus' bitmap `screens/checkpoint_shot`, whose texture CONTINUE FROM... makes from the chosen one's screenshot, `checkpoint_menu.inc`), the frame its binding's value gives (the menus' sharp pictures in the originals' place where they are made: `menu_pictures.h`), its 140 by 114 drawn whole, its corners round, in the middle of the panel. It is as tall as its height, or as the room the panel's other lines and its buttons shown leave it, as wide as its shape; with less than 40 units of room, or no frame, it is gone and the lines after it move up. In a panel with a picture, a text's lines its words do not fill (a one-line status where it has two) are the picture's room, the lines after it moved up |
 | `<heading>` | `text` (required), `lines`, `touch-lines`, `when`, `if` | The panel's heading, large and white, wrapped to its lines |
 | `<text>` | `text` (required), `lines`, `touch-lines`, `when`, `if` | A line of the panel's, wrapped to its lines (`touch-lines` on a touchscreen). While its `if` has no value it is gone, and the panel's lines after it move up into its room |
 | `<pills>`, `<pill>` | `text` (required), `width` (required), `tone` | A row of pills (as many to a line as fit): each its words, its frame `tone` (a number, or a binding giving one). A line of them none of whose words have a value is gone, the lines after it moved up |
@@ -200,6 +200,7 @@ profile.
 | `profiles` | The player profiles, and the row that makes one (Select Profile, below); its one column `name` |
 | `lobby.players` | The lobby's players (below), in a table of two lanes: red's and blue's (a game without teams' one list down both); its columns `dot`, `name` (a player's speaker beside it in voice chat) and `tag` |
 | `profile.colors` | The profile colors, the PC version's picker's 18 and Random after them (Profile Color, below); its columns `swatch` and `name` (the color's name in its color, black's a grey) |
+| `checkpoints` | CONTINUE FROM...'s kept checkpoints (below, "Continue from"), by level, each level a heading, newest first; its columns `when`, `chapter`, `difficulty` and `players`, a PIN pill after the time of one kept for good, one that cannot be loaded dimmed |
 | `add.players` | Add Player's rows (below): this machine's four controllers, P1 to P4; its columns `color` (a `swatch` of the profile's color), `controller`, `profile` and `state` (IN THE GAME, CHOOSING, READY), its players in the game and those joining framed as its own |
 
 A `<chat>`'s lines come from a chat source (`struct menu_chat_source`,
@@ -239,7 +240,7 @@ a lane's `tone` past 2; a `<choice>` with no label, value, left or right, or
 a left or right the game has not got; a `<table>`'s `left` or `right` the
 game has not got; a second `<tabs>` or `<table>`; a fifth `<panel>`; a second
 `<spartan>` in a panel, or of the screen's own; a `<picture>` whose `set` is
-not `maps` or `missions`, with no `frame`, a frame or `if` the game has not
+not `maps`, `missions` or `checkpoint`, with no `frame`, a frame or `if` the game has not
 got, a height past 24 to 240; a tall screen's own `<spartan>` over a table
 without lanes.
 
@@ -295,6 +296,9 @@ item uses the next of its `<hint>`s. The bindings are listed in
 | `{lobby.details}`, `{lobby.card}`, `{lobby.inviting}`, `{lobby.panel.open}` | (for the panels' `if`s) the panel shown: the next game's, a player's card, the friends to invite; another than the next game's (BACK's) |
 | `{lobby.card.name}`, `{lobby.card.color}`, `{lobby.card.ping}`, `{lobby.card.platform}`, `{lobby.card.party}`, `{lobby.card.facts}`, `{lobby.card.note}` | A card's player: their name, color (the lineup's word), ping (`45 ms`: a client's own to the host, the host's of a client as a game measured it; `Host`, `Bot`, `Not yet`), platform (GOAT H1, OpenCE, Bot; `Unknown` where this machine cannot tell), party (`Your party`, `You`, `None`), the three on one line (a touchscreen's), and what was just done or what they are to this profile (`Friend request sent.`) |
 | `{lobby.card.friend}`, `{lobby.card.mutable}`, `{lobby.card.mute}`, `{lobby.card.kick}` | (for `if`s, and MUTE's words) ADD FRIEND's (a code the host told, of no friend, request or block yet), MUTE's (another machine's player), `MUTE` or `UNMUTE`, KICK's (Host Controls' own, the host's) |
+| `{checkpoints.title}`, `{checkpoints.detail}`, `{checkpoints.empty}`, `{checkpoints.play}` | CONTINUE FROM...'s title (`CONTINUE FROM`; Host Controls' `CHECKPOINTS`), band's detail (`SOLO  ·  3 KEPT`, `CO-OP HOST  ·  3 KEPT`, `THIS LEVEL  ·  3 KEPT`), words for none, and A's words (`CONTINUE`; Host Controls' `REVERT TO THIS`, `PRESS AGAIN`) |
+| `{checkpoints.level}`, `{checkpoints.chapter}`, `{checkpoints.difficulty}`, `{checkpoints.when}`, `{checkpoints.kind}`, `{checkpoints.players}`, `{checkpoints.unavailable}` | The chosen kept checkpoint's level, chapter title, difficulty, time (`13:54` today, else `Nov 29 13:54`), `Solo` or `Co-op`, players, and why it cannot be loaded (none while it can) |
+| `{checkpoints.available}`, `{checkpoints.pinned}`, `{checkpoints.chosen}`, `{checkpoints.pin}`, `{checkpoints.shot}` | (for `if`s) it can be loaded, it is pinned, one is chosen; PIN's words (`PIN`, `UNPIN`); its screenshot's frame (`0`; none without one) |
 | `{lobby.friends}`, `{lobby.friends.count}`, `{lobby.friend}`, `{lobby.friend.where}`, `{lobby.friends.said}` | INVITE FRIENDS: offered (an invite link, Internet play on); how many friends are online (or why none are listed); the friend chosen and where they are (the Friends screen's words); what was done |
 
 ## Actions
@@ -360,6 +364,7 @@ sounds and the fades are the game's.
 | `lobby friends` | INVITE FRIENDS: the panel of the friends to invite and the invite link (again: closed) |
 | `lobby friend left`, `lobby friend right`, `lobby friend invite` | The friend chosen stepped among those online; invited to this machine's party, as the Friends screen's INVITE (`p2p_friends_invite`), which then follows its leader into the game |
 | `lobby close` | A card or the invite closed, the next game's panel shown (BACK, B); nothing while it is shown |
+| `checkpoints play`, `checkpoints pin` | CONTINUE FROM...'s: the row's kept checkpoint (or the chosen one) continued (solo: its mission at its difficulty, going on from it; co-op's HOST: WHO CAN JOIN, then the game hosted going on from it), or pinned (kept for good) or not |
 
 A file is checked against `screen_action_names` as it is read, and
 `tools/harness/tests/test_menu_screens.py` checks that every name there has an
@@ -584,6 +589,31 @@ band, three cards as the Campaign screen's, and the bar:
 
 What it does is menu_functions.c's `coop_menu.inc`. The classic engine
 keeps Multiplayer's co-op page, ONLINE CO-OP's map list and Server Setup.
+
+## Continue from
+
+Choose Mission's CONTINUE FROM... (its footer's left trigger, L on the
+keyboard, beside BACK, shown while player 1's profile has kept checkpoints;
+solo and co-op's HOST, `port campaign history`) opens `screens/checkpoints.xml`
+(#1443): every campaign checkpoint the game kept (port/linux/README.md, "Kept
+checkpoints"), by level and newest first, the mission Choose Mission had
+chosen first. The panel shows the chosen one's screenshot (the picture set
+`checkpoint`), level, chapter, difficulty and time, its players, and why it
+cannot be loaded (another build's saved games' layout, an image missing:
+dimmed in the table, no CONTINUE). CONTINUE (A on a row, or the panel's
+button) plays it: solo, the mission at its difficulty, going on from it as
+the map starts; co-op's HOST, WHO CAN JOIN, the game hosted going on from it
+as CONTINUE goes on from its own saved game. PIN (Y, F on the keyboard)
+keeps it for good, or no longer. B goes back to Choose Mission. What it
+lists and does is `checkpoint_menu.inc`'s (the row source `checkpoints`, the
+`checkpoints.*` bindings and actions).
+
+The co-op host's Host Controls opens the same screen in a level (its GAME
+tab's CHECKPOINTS..., the console's `host_controls checkpoints`), titled
+CHECKPOINTS (`{checkpoints.title}`), of this level's kept checkpoints
+alone: its A is REVERT TO THIS, then PRESS AGAIN (`{checkpoints.play}`),
+which takes every machine back to the one chosen and closes the menus; Y
+pins it.
 
 ## The profile color screen
 
