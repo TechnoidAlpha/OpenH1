@@ -225,6 +225,10 @@ static const struct config_setting config_settings[] =
 		"\"borderless\" is a window over the whole desktop, \"windowed\" a window\n"
 		"(display.window_size). Empty: display.fullscreen's (true: borderless).\n"
 		"F11 switches to the window and back." },
+	{ "display.monitor", _config_string, "\"main\"", "HALO_MONITOR", _environment_value, _platform_desktop,
+		"The display the window opens on, centered, by its name as Frame Rate & Sync's Display\n"
+		"row lists it (a name two displays share followed by \" (2)\"); \"main\" (or\n"
+		"one not connected) the system's main display." },
 	{ "display.resolution", _config_string, "\"native\"", "HALO_RESOLUTION", _environment_value, _platform_desktop,
 		"What fullscreen and borderless draw at: \"native\", the display's own, or\n"
 		"\"<width>x<height>\" (\"1920x1080\"), 640x480 or more. Fullscreen sets the\n"

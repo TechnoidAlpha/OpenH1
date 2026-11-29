@@ -75,6 +75,7 @@ int platform_display_refresh_rates(long *rates, int maximum);
 int platform_window_sizes(long *widths, long *heights, int maximum);
 /* (sdl_platform.c's PLATFORM_AUDIO_DEVICE_NAME_SIZE) */
 int platform_audio_devices(int recording, char (*names)[128], int maximum);
+int platform_display_names(char (*names)[128], int maximum);
 /* (display.gpu's devices, the renderer's: xgpu_backend.h) */
 int xgpu_backend_gpu_count(void);
 int xgpu_backend_gpus(int index, const char **value, const char **name);
@@ -1585,13 +1586,26 @@ static long spinner_expand(char const *setting, boolean values, char const **pie
 		return count;
 	}
 
+	/* (and Frame Rate & Sync's Display: the displays by name, display.monitor's after
+	them where it names one not connected, so it stays chosen) */
 	if (setting && (!strcmp(setting, "audio.output_device") ||
-		!strcmp(setting, "audio.input_device")))
+		!strcmp(setting, "audio.input_device") || !strcmp(setting, "display.monitor")))
 	{
 		static char names[MAXIMUM_STRINGS][128];
 
-		added = platform_audio_devices(!strcmp(setting, "audio.input_device"), names,
-			(int)(MAXIMUM_STRINGS - count));
+		if (!strcmp(setting, "display.monitor"))
+		{
+			char const *saved = config_string("display.monitor");
+
+			added = platform_display_names(names, (int)(MAXIMUM_STRINGS - count));
+			for (index = 0; index < added && strcmp(names[index], saved); index++)
+				;
+			if (saved[0] && strcmp(saved, "main") && index == added && count + added < (long)MAXIMUM_STRINGS)
+				snprintf(names[added++], sizeof(names[0]), "%s", saved);
+		}
+		else
+			added = platform_audio_devices(!strcmp(setting, "audio.input_device"), names,
+				(int)(MAXIMUM_STRINGS - count));
 		for (index = 0; index < added; index++)
 		{
 			char shown[sizeof(names[0])];

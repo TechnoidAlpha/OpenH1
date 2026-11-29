@@ -396,6 +396,46 @@ int host_sdl_get_audio_devices(int recording, uint32_t *ids, int maximum)
 	return count;
 }
 
+/* the displays' ids (count, at most maximum of them kept) */
+int host_sdl_get_displays(uint32_t *ids, int maximum)
+{
+	SDL_DisplayID *displays;
+	int count = 0, index;
+
+	displays = SDL_GetDisplays(&count);
+	if (!displays)
+		return 0;
+	for (index = 0; index < count && index < maximum; index++)
+		ids[index] = (uint32_t)displays[index];
+	SDL_free(displays);
+	return count;
+}
+
+/* a display's name into name (size bytes, cut short); 0 when it has none */
+int host_sdl_get_display_name(uint32_t display, char *name, int size)
+{
+	const char *found = SDL_GetDisplayName((SDL_DisplayID)display);
+
+	if (!found || size < 1)
+		return 0;
+	SDL_strlcpy(name, found, (size_t)size);
+	return 1;
+}
+
+int host_sdl_set_window_position(uint32_t window, int x, int y)
+{
+	SDL_Window *object = window_of(window);
+
+	return object && SDL_SetWindowPosition(object, x, y) ? 1 : 0;
+}
+
+int host_sdl_sync_window(uint32_t window)
+{
+	SDL_Window *object = window_of(window);
+
+	return object && SDL_SyncWindow(object) ? 1 : 0;
+}
+
 /* a device's name into name (size bytes, cut short); 0 when it has none */
 int host_sdl_get_audio_device_name(uint32_t device, char *name, int size)
 {

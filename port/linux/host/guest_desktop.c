@@ -58,6 +58,10 @@ int host_sdl_get_fullscreen_display_modes(unsigned int display, void *result, in
 int host_sdl_get_closest_fullscreen_display_mode(unsigned int display, int width, int height, float refresh_rate,
 	int include_high_density_modes, void *result);
 int host_sdl_get_display_usable_bounds(unsigned int display, void *rectangle);
+int host_sdl_get_displays(unsigned int *ids, int maximum);
+int host_sdl_get_display_name(unsigned int display, char *name, int size);
+int host_sdl_set_window_position(unsigned int window, int x, int y);
+int host_sdl_sync_window(unsigned int window);
 int host_sdl_get_audio_devices(int recording, unsigned int *ids, int maximum);
 int host_sdl_get_audio_device_name(unsigned int device, char *name, int size);
 int host_sdl_get_audio_device_format(unsigned int device, void *spec, int *sample_frames);
@@ -766,6 +770,70 @@ bool SDL_GetClosestFullscreenDisplayMode(SDL_DisplayID display, int w, int h, fl
 bool SDL_GetDisplayUsableBounds(SDL_DisplayID display, SDL_Rect *rect)
 {
 	return host_sdl_get_display_usable_bounds((unsigned int)display, rect) != 0;
+}
+
+/* ---------- the displays (Frame Rate & Sync's Display, sdl_platform.c's display.monitor) */
+
+#define DISPLAYS_MAXIMUM 16
+#define DISPLAY_NAME_SIZE 128
+
+/* an array of the displays' ids ending in 0, which SDL_free frees */
+SDL_DisplayID *SDL_GetDisplays(int *count)
+{
+	SDL_DisplayID *result = malloc((DISPLAYS_MAXIMUM + 1) * sizeof(*result));
+	int found;
+
+	if (count)
+		*count = 0;
+	if (!result)
+		return NULL;
+	found = host_sdl_get_displays((unsigned int *)result, DISPLAYS_MAXIMUM);
+	if (found > DISPLAYS_MAXIMUM)
+		found = DISPLAYS_MAXIMUM;
+	result[found] = 0;
+	if (count)
+		*count = found;
+	return result;
+}
+
+/* a display's name, kept for each id for good (SDL keeps it while the
+display is connected) */
+const char *SDL_GetDisplayName(SDL_DisplayID display)
+{
+	static struct
+	{
+		SDL_DisplayID display;
+		char name[DISPLAY_NAME_SIZE];
+	} names[DISPLAYS_MAXIMUM * 2];
+	static int name_count;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	const char *result = NULL;
+	int index;
+
+	pthread_mutex_lock(&lock);
+	for (index = 0; index < name_count && !result; index++)
+	{
+		if (names[index].display == display)
+			result = names[index].name;
+	}
+	if (!result && name_count < DISPLAYS_MAXIMUM * 2 &&
+		host_sdl_get_display_name((unsigned int)display, names[name_count].name, DISPLAY_NAME_SIZE))
+	{
+		names[name_count].display = display;
+		result = names[name_count++].name;
+	}
+	pthread_mutex_unlock(&lock);
+	return result;
+}
+
+bool SDL_SetWindowPosition(SDL_Window *window, int x, int y)
+{
+	return host_sdl_set_window_position(WINDOW(window), x, y) != 0;
+}
+
+bool SDL_SyncWindow(SDL_Window *window)
+{
+	return host_sdl_sync_window(WINDOW(window)) != 0;
 }
 
 /* ---------- audio devices (Settings > Audio, sdl_platform.c) */
