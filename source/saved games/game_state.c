@@ -103,6 +103,7 @@ symbols in this file:
 #include "coop_vehicles.h" /* port: preserve replacement-vehicle homes across reverts */
 #include "coop_enemies.h" /* port: the extra enemies' waits and riders across reverts */
 #include "network_coop.h" /* port: checkpoint roster restoration and host team-wipe policy */
+#include "checkpoint_history.h" /* port: every campaign checkpoint kept (port/linux/game) */
 #include "game.h"
 #include "tag_files.h"
 #include "cache_files.h"
@@ -178,6 +179,8 @@ static void game_state_set_revert_time(
 static void game_state_coop_saved(
 	void);
 static void game_state_bigger_battles_saved(
+	void);
+static void game_state_kept_saved(
 	void);
 
 /* port: a solo saved game's BIGGER BATTLES file, beside savegame.bin
@@ -255,7 +258,10 @@ static game_state_after_load_proc after_load_procs[] =
 	/* port: and the extra enemies' (coop_enemies.c) */
 	coop_enemies_after_load,
 	/* port: (vehicle_riding.c: also for a revert in the same structure) */
-	bipeds_riding_latch
+	bipeds_riding_latch,
+	/* port: the chapter shown last the checkpoint's again (a kept
+	checkpoint's label names it: checkpoint_history.c) */
+	checkpoint_history_after_load
 };
 
 /* ---------- public code */
@@ -367,6 +373,8 @@ void game_state_initialize_for_new_map(
 	object_bounds_cache_invalidate();
 	game_state_note_event("map start");
 	game_state_data_arrays_new_map();
+	/* port: (no chapter shown yet: checkpoint_history.c) */
+	checkpoint_history_new_map();
 
 	game_state_globals.locked = TRUE;
 	game_state_globals.saved_game_valid = FALSE;
@@ -419,6 +427,9 @@ void game_state_save(
 		campaign_score_checkpoint_saved();
 		/* port: and a co-op host's checkpoint its own saved game */
 		game_state_coop_saved();
+		/* port: and every campaign checkpoint kept (#1443) */
+		checkpoint_history_checkpoint_saved();
+		game_state_kept_saved();
 	}
 	main_start_time();
 	game_state_note_event("checkpoint saved");
@@ -1271,7 +1282,19 @@ void game_state_try_and_load_from_persistent_storage(
 	void)
 {
 	struct game_state_header header;
+	char kept[CHECKPOINT_BASE_LENGTH];
+	struct checkpoint_label label;
 
+	/* port: Choose Mission's CONTINUE FROM...: the kept checkpoint chosen
+	in the saved game's place (checkpoint_history.c, #1443), or, if it is
+	not taken, the mission from its beginning */
+	if (game_connection() == _game_connection_local &&
+		checkpoint_history_take(tag_get_name(global_scenario_index), kept, &label))
+	{
+		if (!game_state_port_kept_load(kept, &label, FALSE))
+			error(_error_silent, "checkpoints: %s is not taken; the mission starts from its beginning", kept);
+		return;
+	}
 	if (game_state_read_header_from_persistent_storage(
 			&header,
 			&header.checksum,
@@ -1454,45 +1477,148 @@ boolean game_state_port_coop_saved_game(
 	return found;
 }
 
-boolean game_state_port_coop_load(
-	void)
+/* a saved game's image of this build's (image_path: coopsave.bin, a kept
+checkpoint's) loaded over the game state as its map starts, before its
+first tick: FALSE if it is none, or not of this map, build or difficulty
+(the map then starts from its beginning). Beside it (extra_path), a co-op
+host's game's vehicle homes (coop), else a solo game's BIGGER BATTLES. A
+kept checkpoint's image is packed (checkpoint_image_pack): inflated first */
+static boolean game_state_port_image_load(
+	char const *image_path,
+	char const *extra_path,
+	boolean coop,
+	boolean packed,
+	char const *what)
 {
-	char path[256];
-	long size = 0, homes_size = 0;
-	void *image, *homes = NULL;
+	long size = 0, extra_size = 0;
+	void *image, *extra = NULL;
 	struct game_state_header *header;
+	short difficulty = coop ? game_difficulty_level_get() : main_get_difficulty();
 	boolean loaded;
 
-	if (!game_state_coop_file(path, COOP_SAVED_GAME_NAME))
-		return FALSE;
-	image = game_state_port_file_read(path, &size);
+	image = game_state_port_file_read(image_path, &size);
+	if (packed && image)
+	{
+		unsigned long image_size = 0;
+		void *unpacked = NULL;
+
+		if (checkpoint_image_packed_size(image, size, &image_size) && image_size <= 0x10000000)
+			unpacked = malloc(image_size);
+		if (unpacked && !checkpoint_image_unpack(image, size, unpacked, image_size))
+		{
+			free(unpacked);
+			unpacked = NULL;
+		}
+		free(image);
+		image = unpacked;
+		size = unpacked ? (long)image_size : 0;
+	}
 	header = game_state_coop_header(image, size, size);
 	if (!header || !game_state_header_valid(header, FALSE))
 	{
-		error(_error_silent, "co-op: the host's saved game is not taken (%s)",
-			image ? "not of this map or build" : "there is none");
+		error(_error_silent, "%s is not taken (%s)", what, image ? "not of this map or build" : "there is none");
 		free(image);
 		return FALSE;
 	}
-	if (header->difficulty != game_difficulty_level_get())
+	if (header->difficulty != difficulty)
 	{
-		error(_error_silent, "co-op: the host's saved game is not taken: it is of difficulty %d, this game of %d",
-			header->difficulty, game_difficulty_level_get());
+		error(_error_silent, "%s is not taken: it is of difficulty %d, this game of %d", what, header->difficulty,
+			difficulty);
 		free(image);
 		return FALSE;
 	}
-	if (game_state_coop_file(path, COOP_SAVED_HOMES_NAME))
-		homes = game_state_port_file_read(path, &homes_size);
-	game_state_note_event("co-op saved game loaded");
+	if (extra_path)
+		extra = game_state_port_file_read(extra_path, &extra_size);
+	game_state_note_event(coop ? "co-op saved game loaded" : "kept checkpoint loaded");
 	game_state_call_before_load_procs();
 	/* (the vehicles' homes, which the load's after_load takes if they are
-	of its tick) */
-	coop_vehicles_saved_homes_load(homes, homes_size, global_scenario_get());
+	of its tick; a solo game's BIGGER BATTLES, as its saved game's) */
+	if (coop)
+		coop_vehicles_saved_homes_load(extra, extra_size, global_scenario_get());
+	else
+		coop_enemies_saved_game_load(extra, extra_size);
 	loaded = game_state_image_accept(image, size);
+	if (!coop)
+		game_difficulty_level_set(difficulty);
 	game_state_call_after_load_procs();
-	free(homes);
+	free(extra);
 	free(image);
 	return loaded;
+}
+
+boolean game_state_port_coop_load(
+	void)
+{
+	char path[256], homes[256];
+
+	if (!game_state_coop_file(path, COOP_SAVED_GAME_NAME))
+		return FALSE;
+	return game_state_port_image_load(path, game_state_coop_file(homes, COOP_SAVED_HOMES_NAME) ? homes : NULL, TRUE, FALSE,
+		"co-op: the host's saved game");
+}
+
+/* port: a kept checkpoint (checkpoint_history.c, #1443) loaded as its map
+starts: a network co-op host's game's (network_coop.c's
+network_coop_game_started, which then makes it the checkpoint, as for
+coopsave.bin), or a solo game's (game_state_try_and_load_from_persistent_storage):
+a co-op game's players not of this machine leave it, and the state loaded is
+the checkpoint (not kept again: it is the one loaded) */
+boolean game_state_port_kept_load(
+	char const *base,
+	struct checkpoint_label const *label,
+	boolean coop)
+{
+	char image[CHECKPOINT_BASE_LENGTH + 16], extra[CHECKPOINT_BASE_LENGTH + 16];
+
+	snprintf(image, sizeof(image), "%s.bin", base);
+	snprintf(extra, sizeof(extra), "%s.%s", base, coop ? "homes" : "battles");
+	if (!game_state_port_image_load(image, extra, coop, TRUE, coop ? "co-op: the kept checkpoint" : "the kept checkpoint"))
+		return FALSE;
+	if (coop)
+		return TRUE;
+	checkpoint_history_solo_players();
+	/* (its chapter and BSPs, as its label has them) */
+	players_coop_visit_structure_bsps(label->visited_structure_bsps);
+	checkpoint_history_loaded(label);
+	checkpoint_history_skip_next();
+	game_state_save();
+	error(_error_silent, "checkpoints: continued %s at tick %ld", base, game_time_get());
+	return TRUE;
+}
+
+/* port: the build's saved games' layout (a kept checkpoint's label's) */
+unsigned int game_state_port_allocation_size_checksum(
+	void)
+{
+	return (unsigned int)game_state_globals.allocation_size_checksum;
+}
+
+/* port: every campaign checkpoint also kept, in player 1's profile's
+checkpoints folder (port/linux/game/checkpoint_history.c, #1443): the same
+image, written after the checkpoint's own file (as coopsave.bin is), the
+co-op host's vehicle homes or a solo game's BIGGER BATTLES beside it, as
+coophomes.bin and bigbattles.bin hold them, and its label */
+static void game_state_kept_saved(
+	void)
+{
+	static byte extra[64 * 1024];
+	struct game_state_header const *header = game_state_globals.header;
+	char base[CHECKPOINT_BASE_LENGTH], path[CHECKPOINT_BASE_LENGTH + 16];
+	boolean coop = FALSE;
+	long size;
+
+	if (!checkpoint_history_wanted(header->map_name, &coop, base))
+		return;
+	size = coop ? coop_vehicles_saved_homes(extra, (long)sizeof(extra), global_scenario_get()) :
+		coop_enemies_saved_game(extra, (long)sizeof(extra));
+	snprintf(path, sizeof(path), "%s.%s", base, coop ? "homes" : "battles");
+	if (size && !game_state_port_file_write(path, extra, size))
+		error(_error_silent, "checkpoints: %s could not be written", path);
+	snprintf(path, sizeof(path), "%s.bin", base);
+	saved_game_writer_copy_packed(path, checkpoint_image_pack);
+	checkpoint_history_saved(base, header->map_name, header->difficulty, coop,
+		(unsigned int)header->allocation_size_checksum, (unsigned int)header->cache_file_checksum,
+		(unsigned int)game_state_image_size());
 }
 
 void game_state_initialize(

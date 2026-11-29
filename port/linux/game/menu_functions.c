@@ -158,11 +158,15 @@ their handlers open opens.
 /* (the lobby's bots: lobby_menu.inc) */
 #include "bots.h"
 #include "basic_training.h"
+#include "checkpoint_history.h" /* port: port/linux/game/checkpoint_history.c */
+#include "bitmaps/bitmaps.h"
+#include "bitmaps/bitmap_group.h"
 #include "bungie_net/network/transport.h"
 
 #include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <xtl.h>
 
@@ -16659,6 +16663,7 @@ boolean pc_menu_edit_leave(short local_player_index, boolean save)
 #include "campaign_menu.inc"
 /* (co-op's screens, the new engine's: HOST, JOIN, the lobby's WHO CAN JOIN) */
 #include "coop_menu.inc"
+#include "checkpoint_menu.inc"
 
 /* Controller Layouts' page and Controller Layout's screen (screens/controller_layout.xml) */
 #include "controller_layout_menu.inc"

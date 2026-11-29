@@ -156,6 +156,16 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   in the saved game's slot takes their player back, a saved partner who is
   absent leaves, anyone else spawns beside a teammate as a late joiner),
   and the loaded state becomes the checkpoint. No network message changes.
+  Every checkpoint is kept too (README.md, "Kept checkpoints"), solo or the
+  host's, and Choose Mission's CONTINUE FROM... loads one in coopsave.bin's
+  place, the same way: a host who saved with player B continues with C and
+  D (C takes B's player, D joins beside a teammate), the BSPs visited and
+  the chapter are the label's, and since the loaded state is saved as a
+  checkpoint of the players now, a team wipe right after it reverts to it
+  (`tools/harness/tests/test_checkpoint_history.py`). In a level, the
+  host's Host Controls CHECKPOINTS... takes every machine back to one of
+  the level's kept checkpoints the same way, as Restart at checkpoint
+  reverts them: to a client it is a revert.
 
   The host's EXTRA ENEMIES (`coop_enemies.c`, `network.coop_enemies_mode`)
   give each squad of enemies a level places more of itself: PER PLAYER, a

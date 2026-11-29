@@ -91,8 +91,10 @@ static struct
 	char map[256];
 	short difficulty;
 	/* whether the game hosted goes on from the host's co-op saved game
-	(CONTINUE) */
+	(CONTINUE), or from a kept checkpoint (CONTINUE FROM...: its files'
+	base, checkpoint_menu.inc; empty, coopsave.bin) */
 	boolean continuing;
+	char kept[CHECKPOINT_BASE_LENGTH];
 	/* when the game was hosted */
 	unsigned long hosted_time;
 } coop_host;
@@ -166,7 +168,9 @@ static boolean coop_host_begin(boolean begin)
 	coop_host.active = begin;
 	coop_host.map[0] = 0;
 	coop_host.continuing = FALSE;
+	coop_host.kept[0] = 0;
 	network_coop_continue_request(FALSE);
+	checkpoint_history_request(NULL, NULL);
 	return TRUE;
 }
 
@@ -204,6 +208,7 @@ static boolean coop_host_saved(struct widget_instance *widget, boolean continuin
 	snprintf(coop_host.map, sizeof(coop_host.map), "%s", map_name);
 	coop_host.difficulty = (short)PIN(difficulty, 0, NUMBER_OF_DIFFICULTIES - 1);
 	coop_host.continuing = continuing;
+	coop_host.kept[0] = 0;
 	ui_play_audio_feedback_sound(SOUND_FORWARD);
 	return ui_widget_port_open(widget, COOP_WHO_NAME, widget_deleted);
 }
@@ -228,6 +233,7 @@ static boolean coop_host_difficulty(struct widget_instance *widget, boolean *wid
 	coop_host.difficulty = difficulty;
 	/* (a mission chosen: started from its beginning) */
 	coop_host.continuing = FALSE;
+	coop_host.kept[0] = 0;
 	if (!coop_host.map[0])
 		return campaign_fail();
 	ui_play_audio_feedback_sound(SOUND_FORWARD);
@@ -268,12 +274,15 @@ static boolean coop_host_start(struct widget_instance *widget, struct event_reco
 	multiplayer.game_password[0] = 0;
 	if (!server_start())
 		return campaign_fail();
-	/* (CONTINUE's game goes on from the saved game as it starts) */
+	/* (CONTINUE's game goes on from the saved game as it starts;
+	CONTINUE FROM...'s from its kept checkpoint) */
 	network_coop_continue_request(coop_host.continuing);
+	checkpoint_history_request(coop_host.continuing && coop_host.kept[0] ? coop_host.kept : NULL, coop_host.map);
 	platform_log("menus: co-op hosted: %s on %s, %s can join%s", coop_host.map,
 		coop_host.difficulty == 3 ? "legendary" : coop_host.difficulty == 2 ? "heroic" :
 		coop_host.difficulty == 1 ? "normal" : "easy", coop_join_words[who],
-		coop_host.continuing ? ", continuing its saved game" : "");
+		!coop_host.continuing ? "" : coop_host.kept[0] ? ", continuing a kept checkpoint" :
+		", continuing its saved game");
 	/* (HOST's choosing goes on: the lobby left comes back to WHO CAN JOIN,
 	and Choose Difficulty's PLAY is still HOST's; co-op's screen ends it) */
 	coop_host.hosted_time = system_milliseconds() | 1;
@@ -803,5 +812,7 @@ void pc_menu_coop_opened(void)
 {
 	coop_host.active = FALSE;
 	coop_host.continuing = FALSE;
+	coop_host.kept[0] = 0;
 	network_coop_continue_request(FALSE);
+	checkpoint_history_request(NULL, NULL);
 }

@@ -333,6 +333,8 @@ static boolean screen_call_game_data(struct widget_instance *widget, struct even
 	boolean *deleted);
 static boolean screen_call_goat(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
 static short screen_action_row = NONE;
@@ -551,6 +553,11 @@ static struct screen_action const screen_actions[] =
 	again; its folder shown on the desktop) */
 	{ "data add", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_game_data },
 	{ "data open folder", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_game_data },
+	/* (Choose Mission's CONTINUE FROM..., screens/checkpoints.xml
+	(menu_functions.c's checkpoint_menu.inc): a kept checkpoint continued,
+	pinned or not) */
+	{ "checkpoints play", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
+	{ "checkpoints pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
 };
 
 static char const *const screen_action_names[] =
@@ -577,7 +584,7 @@ static char const *const screen_action_names[] =
 	"dlss page down", "data add", "data open folder",
 	"goat tab display", "goat tab graphics", "goat tab audio", "goat tab controls", "goat tab gameplay",
 	"goat tab system", "goat row", "goat left", "goat right", "goat apply", "goat cancel",
-	"goat keep", "goat keep revert",
+	"goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -625,6 +632,10 @@ static char const *const screen_binding_names[] =
 	"data.detail", "data.heading", "data.status", "data.from", "data.folder", "data.opened", "data.add",
 	"goat.tab", "goat.title", "goat.help", "goat.changed", "goat.pending", "goat.empty",
 	"goat.keep_text", "goat.keep_revert",
+	"checkpoints.detail", "checkpoints.empty", "checkpoints.level", "checkpoints.chapter", "checkpoints.difficulty",
+	"checkpoints.when", "checkpoints.players", "checkpoints.kind", "checkpoints.unavailable", "checkpoints.available",
+	"checkpoints.pinned", "checkpoints.pin", "checkpoints.chosen", "checkpoints.shot", "checkpoints.title",
+	"checkpoints.play",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -640,6 +651,7 @@ static struct menu_table_source const *const screen_sources[] =
 	&dlss_addon_license_source,
 	&game_data_page_source,
 	&pc_menu_goat_source,
+	&pc_menu_checkpoint_source,
 };
 
 static char const *const screen_source_names[] =
@@ -654,6 +666,7 @@ static char const *const screen_source_names[] =
 	"dlss.license",
 	"data.sources",
 	"goat.rows",
+	"checkpoints",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -710,6 +723,9 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (GOAT Settings': goat_settings.inc) */
 	if (!strncmp(name, "goat.", 5))
 		return pc_menu_goat_value(name, value, size);
+	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
+	if (!strncmp(name, "checkpoints.", 12))
+		return pc_menu_checkpoint_value(name, value, size);
 	/* (Stick Test's: the sticks' readings and drift, stick_test_menu.inc) */
 	if (!strncmp(name, "stick.", 6))
 		return pc_menu_stick_value(name, value, size);
@@ -869,6 +885,9 @@ static struct screen_place const screen_places[] =
 	/* (its KEEP or REVERT, a pop-up over it after an APPLY that changes the
 	display: its countdown run each frame it is drawn, goat_keep_revert.inc) */
 	{ "goat_keep", "screens\\goat_keep", pc_menu_goat_keep_frame, NULL },
+	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints,
+	checkpoint_menu.inc) */
+	{ "checkpoints", "screens\\checkpoints", NULL, NULL },
 	/* (the on-screen keyboard, a pop-up: keyboard.c opens it, reads its
 	input each frame it is drawn and takes every event of its own) */
 	{ "keyboard", "screens\\keyboard", keyboard_frame, NULL, NULL, keyboard_event, keyboard_screen_closed },
@@ -2768,6 +2787,18 @@ static boolean screen_call_goat(struct widget_instance *widget, struct event_rec
 	boolean result = pc_menu_goat_action(widget, event, name, screen_action_row, &goat_deleted) != 0;
 
 	*deleted = goat_deleted != 0;
+	return result;
+}
+
+/* CONTINUE FROM...'s actions (menu_functions.c's checkpoint_menu.inc), the
+row given */
+static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int checkpoint_deleted = FALSE;
+	boolean result = pc_menu_checkpoint_action(widget, event, name, screen_action_row, &checkpoint_deleted) != 0;
+
+	*deleted = checkpoint_deleted != 0;
 	return result;
 }
 

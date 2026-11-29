@@ -170,6 +170,9 @@ static boolean game_state_image_accept(void *image, long size)
 
 static struct xbox_game_state_globals_prefix xbox_game_state_globals;
 
+/* (saved_game_writer.h's) */
+typedef void *(*saved_game_pack_proc)(void const *image, unsigned long size, unsigned long *packed_size);
+
 #include "under_test.inc"
 
 /* ---------- the cases */

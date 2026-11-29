@@ -67,6 +67,7 @@
 		<on event="white" run="port campaign tab previous"/>
 		<on event="black" run="port campaign tab next"/>
 		<on event="y" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>
+		<on event="left_trigger" run="port campaign history" open="screens/checkpoints"/>
 	</behaviour>
 	<behaviour name="main_menu/campaign/mission_resume_row" flags="pass_unhandled_to_focused_child"/>
 	<behaviour name="main_menu/campaign/mission_resume">
@@ -141,6 +142,11 @@
 	<behaviour name="main_menu/campaign/prompt_restart">
 		<on event="a" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>
 		<on event="start" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
+	<behaviour name="main_menu/campaign/prompt_history">
+		<on event="a" run="port campaign history" open="screens/checkpoints"/>
+		<on event="start" run="port campaign history" open="screens/checkpoints"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</behaviour>
 	<behaviour name="main_menu/campaign/difficulty_screen" flags="pass_unhandled_to_focused_child">

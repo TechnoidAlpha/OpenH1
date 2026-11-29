@@ -128,6 +128,7 @@ Called from the main loop every frame (main.c).
 #include "bots.h"
 #include "vehicle_hijack.h"
 #include "network_coop.h"
+#include "checkpoint_history.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -1462,6 +1463,35 @@ static void network_test_deck_frame(
 		network_test_microseconds(), game_time_get(), camera.x, camera.y, camera.z,
 		nodes[0].position.x, nodes[0].position.y, nodes[0].position.z,
 		biped && biped->biped.riding_object_index == network_test.deck_vehicle ? " riding" : "");
+}
+
+/* debug.network_test_coop_continue_from: the host's co-op game goes on from
+the kept checkpoint named (its base's last part), or the level's newest
+("newest"), as Choose Mission's CONTINUE FROM... asks for it */
+static char network_test_continue_map[128];
+
+static void network_test_continue_from(
+	char const *map_name,
+	char const *which)
+{
+	static struct checkpoint_entry entries[CHECKPOINT_HISTORY_MAXIMUM];
+	long count = checkpoint_history_list(entries, CHECKPOINT_HISTORY_MAXIMUM), index;
+
+	for (index = 0; index < count; index++)
+	{
+		char const *name = strrchr(entries[index].base, '\\');
+
+		name = name ? name + 1 : entries[index].base;
+		if (strcmp(entries[index].label.map_name, map_name) || (strcmp(which, "newest") && strcmp(which, name)))
+			continue;
+		platform_log("network test: continuing from the kept checkpoint %s (%s)", name,
+			entries[index].availability == _checkpoint_available ? "available" :
+			checkpoint_history_unavailable_reason(entries[index].availability));
+		checkpoint_history_request(entries[index].base, entries[index].label.map_name);
+		network_coop_continue_request(TRUE);
+		return;
+	}
+	platform_log("network test: no kept checkpoint %s of %s", which, map_name);
 }
 
 /* debug.network_test_profiles: each local player named plays with a profile
@@ -3869,6 +3899,10 @@ void network_test_update(
 						platform_log("network test: %s is not a campaign level, for co-op", path);
 					/* (co-op HOST's CONTINUE: coop_menu.inc) */
 					network_coop_continue_request(config_boolean("debug.network_test_coop_continue") != 0);
+					/* (Choose Mission's CONTINUE FROM...: a kept checkpoint of the level,
+					checkpoint_history.c) */
+					if (config_string("debug.network_test_coop_continue_from")[0])
+						snprintf(network_test_continue_map, sizeof(network_test_continue_map), "%s", path);
 					platform_log("network test: game %d, co-op", network_test.variant_index + 1);
 				}
 				else
@@ -3914,6 +3948,10 @@ void network_test_update(
 			{
 				network_test_profiles();
 				network_test_set_name();
+				/* (once player 1 has its profile, whose the kept checkpoints are) */
+				if (network_test_continue_map[0])
+					network_test_continue_from(network_test_continue_map,
+						config_string("debug.network_test_coop_continue_from"));
 				network_test.player_added = network_game_client_add_player(global_network_game_client_get(), 0);
 				/* (a local game's others: split screen) */
 				if (network_test.local)

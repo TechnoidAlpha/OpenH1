@@ -23,6 +23,10 @@ screen file's, set on each widget as the screen is made. -->
 	<!-- Add Player's (screens/add_player.xml: menu_functions.c), as the lobby's and a game under way's ADD PLAYER
 	and another controller's START open it -->
 	<widget name="screens/add_player" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
+	<!-- Choose Mission's CONTINUE FROM... (screens/checkpoints.xml: menu_functions.c's checkpoint_menu.inc), the
+	kept checkpoints; its panel's picture a kept checkpoint's screenshot, this bitmap's texture made from it -->
+	<widget name="screens/checkpoints" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
+	<bitmap name="screens/checkpoint_shot" frames="ce/port/blank__0.png" width="140" height="114"/>
 	<!-- the built-in benchmark's results (screens/benchmark.xml: port/linux/game/benchmark.c), over the main menu
 	as its match ends -->
 	<widget name="screens/benchmark" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>

@@ -2850,6 +2850,11 @@ static const struct config_setting config_settings[] =
 		"An automated test host's co-op game goes on from the host's own co-op\n"
 		"saved game, as co-op HOST's CONTINUE does (debug.network_test_profiles\n"
 		"gives player 1 the profile it is kept in)." },
+	{ "debug.network_test_coop_continue_from", _config_string, "\"\"", "HALO_NETWORK_TEST_COOP_CONTINUE_FROM",
+		_environment_value, _platform_all,
+		"An automated test host's co-op game goes on from a kept checkpoint of its\n"
+		"level, as Choose Mission's CONTINUE FROM... does: \"newest\", or a kept\n"
+		"checkpoint's name (a30_20261129_133012_4512); empty none." },
 	{ "debug.network_test_cue_players", _config_integer, "1", "HALO_NETWORK_TEST_CUE_PLAYERS", _environment_value,
 		_platform_all,
 		"The players debug.network_test_cues waits for." },

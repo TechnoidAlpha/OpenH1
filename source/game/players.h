@@ -424,6 +424,13 @@ boolean players_checkpoint_places_here(
 /* port: a network co-op host's revert (network_coop_reverted) */
 void players_coop_reverted(
 	void);
+/* port: the structure BSPs the co-op team has been in, by index (a kept
+checkpoint's label keeps them: checkpoint_history.c), and those of a kept
+checkpoint loaded added to them, as its checkpoint's */
+unsigned long players_coop_visited_structure_bsps(
+	void);
+void players_coop_visit_structure_bsps(
+	unsigned long visited);
 void players_reconnect_to_structure_bsp(
 	void);
 

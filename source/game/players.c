@@ -3715,6 +3715,20 @@ void players_coop_reverted(
 	return;
 }
 
+unsigned long players_coop_visited_structure_bsps(
+	void)
+{
+	return players_coop_state.visited_structure_bsps;
+}
+
+void players_coop_visit_structure_bsps(
+	unsigned long visited)
+{
+	players_coop_state.visited_structure_bsps |= visited;
+	players_checkpoint.visited_structure_bsps |= visited;
+	return;
+}
+
 /* Everyone back after all died: each where they were at the last checkpoint
 (players_checkpoint_position), then those with no such spot beside the
 others. Players who come back are spawned first, at the level's start. */

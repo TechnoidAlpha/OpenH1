@@ -643,6 +643,8 @@ static char const *const port_function_names[] =
 	/* (a mission in progress started again: campaign_menu.inc's campaign_restart_*) */
 	"port campaign restart ask", "port campaign missions restart", "port campaign restart",
 	"port campaign restart cancel",
+	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints, checkpoint_menu.inc) */
+	"port campaign history",
 	/* (the main menu's 2V2 browser: doubles_browser.inc) */
 	"port doubles init", "port doubles dispose", "port doubles host", "port doubles find", "port doubles friend",
 	"port doubles join", "port doubles invite", "port doubles x",

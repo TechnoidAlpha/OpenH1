@@ -154,6 +154,7 @@
 		<on event="white" run="port campaign tab previous"/>
 		<on event="black" run="port campaign tab next"/>
 		<on event="y" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>
+		<on event="left_trigger" run="port campaign history" open="screens/checkpoints"/>
 		<child widget="main_menu/campaign/mission_cards"/>
 		<child widget="main_menu/campaign/header_missions"/>
 		<child widget="main_menu/campaign/source_prompt_previous"/>
@@ -565,6 +566,7 @@
 		<child widget="main_menu/campaign/prompt_select" x="388" y="1"/>
 		<child widget="main_menu/campaign/prompt_back" x="516" y="1"/>
 		<child widget="main_menu/campaign/prompt_restart" x="260" y="1"/>
+		<child widget="main_menu/campaign/prompt_history" x="132" y="1"/>
 	</widget>
 	<widget name="main_menu/campaign/prompt_select" type="text" width="124" height="24" wide="106 0" bitmap="main_menu/parts/item_124x24" font="ui\small_ui" color="#FFCFE3FF" text_x="8" text_y="3" source="tools/port_settings.py campaign_files/_missions">
 		<on event="a" run="port campaign choose" open="main_menu/campaign/difficulty_screen"/>
@@ -574,6 +576,11 @@
 	<widget name="main_menu/campaign/prompt_restart" type="text" width="124" height="24" wide="106 0" bitmap="main_menu/parts/item_124x24" text="%y-button RESTART" font="ui\small_ui" color="#FFCFE3FF" text_x="8" text_y="3" source="tools/port_settings.py campaign_files/_missions">
 		<on event="a" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>
 		<on event="start" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<widget name="main_menu/campaign/prompt_history" type="text" width="165" height="24" wide="-106 0" bitmap="main_menu/parts/item_165x24" text="%left-trigger CONTINUE FROM..." font="ui\small_ui" color="#FFCFE3FF" text_x="8" text_y="3" source="tools/port_settings.py campaign_files/_missions">
+		<on event="a" run="port campaign history" open="screens/checkpoints"/>
+		<on event="start" run="port campaign history" open="screens/checkpoints"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
 	<widget name="main_menu/campaign/difficulty_screen" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="bitmaps/gradient" source="tools/port_settings.py campaign_files/_difficulties">
