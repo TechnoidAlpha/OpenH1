@@ -9,7 +9,8 @@ drawn as a bar, notched at its default: kind="control"), a bar at the plate's le
 waiting, dimmed where its page dims it; and in the panel the chosen row's label and help. Left and right step
 a choice or a slider, A steps a choice (a toggle flips) or opens the row's page, the changes kept as they are
 on that page; a click along a bar sets it there; X (RESET, a key alone) lets go of the chosen row's change;
-Y (APPLY) writes the changes, B goes back and lets go of them. The rows and what each key does are
+Y (APPLY) writes the changes, B goes back and lets go of them (asking first while
+changes wait: screens/goat_leave.xml), View (CHANGES) shows them as rows (screens/goat_changes.xml). The rows and what each key does are
 menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions). -->
 <screen name="goat_settings" background="tall">
 	<header title="SETTINGS" detail="{goat.pending}"/>
@@ -31,6 +32,7 @@ menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindi
 	</panel>
 	<buttons>
 		<button key="back" label="BACK" do="goat cancel"/>
+		<button key="view" label="CHANGES" if="goat.changed" do="goat changes"/>
 		<button key="x" label="RESET" if="goat.edited" do="goat reset" key-only="true"/>
 		<button key="y" label="APPLY" side="right" if="goat.changed" do="goat apply"/>
 		<button key="accept" label="SELECT" side="right"/>

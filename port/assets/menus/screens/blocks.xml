@@ -427,6 +427,14 @@ picture, the line, the words for no rows) -->
 	<!-- KEEP or REVERT after GOAT Settings' APPLY changes the display (screens/goat_keep.xml, goat_keep_revert.inc),
 	a pop-up -->
 	<widget name="screens/goat_keep" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<!-- GOAT Settings' changes waiting (screens/goat_changes.xml, as its CHANGES opens it: goat_settings.inc), pausing
+	the game as Settings' pages do -->
+	<widget name="screens/goat_changes" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<!-- the questions over GOAT Settings and its changes (screens/goat_leave.xml as B leaves with changes waiting,
+	screens/goat_save_all.xml and screens/goat_revert_all.xml as SAVE ALL and REVERT ALL ask), pop-ups -->
+	<widget name="screens/goat_leave" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<widget name="screens/goat_save_all" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<widget name="screens/goat_revert_all" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
 	<!-- a <stick>'s (Stick Test's): its label, its circle's anchor (the engine draws the circle there, as large as
 	its radius: menu_screen.c), its reading, its detail and its hint, each about its middle -->
 	<widget name="screens/stick_label" type="text" width="240" height="24" font="ui\large_ui" color="#FF8DB6E6" align="center" text_flags="no_focus_test"/>

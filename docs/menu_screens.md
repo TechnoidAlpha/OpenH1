@@ -899,7 +899,15 @@ notched at its default; another row's value is its words. A click along a bar se
 Left and right step a choice or a slider; A steps a choice (a toggle flips) or opens a row's page (a link, or a
 row neither choice nor slider), the changes kept on the way. Changes wait in Settings' pending list, their count
 in the band (`{goat.pending}`): Y (APPLY, `goat apply`) writes them to the profile, B (`goat cancel`) goes back
-and lets go of them. The panel shows the chosen row's label and help (`{goat.title}`, `{goat.help}`). The code
+and lets go of them. With changes waiting, B asks first, `screens/goat_leave.xml` (SAVE CHANGES?, an alert):
+SAVE (`goat leave save`) writes them as APPLY does and goes back (if the display changed, KEEP or REVERT is asked
+over Settings first, which stays), DISCARD (`goat leave discard`) lets go of them and goes back, CANCEL (focused)
+and B close the question. With none waiting, B goes back at once. View (CHANGES, `goat changes`, while
+`{goat.changed}`) opens `screens/goat_changes.xml`: each change a row (the row source `goat.changes`, in the order
+made), its setting's label and its new value; A on one (`goat changes row`) lets go of it (back to Settings with
+the last), X (REVERT ALL) and Y (SAVE ALL) ask first, `screens/goat_revert_all.xml` and
+`screens/goat_save_all.xml` (`goat changes revert ok`, `goat changes save ok`), then go back to Settings on the
+tab it was on; B goes back with the changes kept. The panel shows the chosen row's label and help (`{goat.title}`, `{goat.help}`). The code
 is `menu_functions.c`'s `goat_settings.inc`.
 
 An APPLY that changes the display (its mode, resolution, window size, refresh rate, orientation, HDR or render

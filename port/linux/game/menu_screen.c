@@ -123,6 +123,7 @@ int pc_menu_layout_action(char const *name, short row);
 /* (menu_functions.c's goat_settings.inc: GOAT Settings' rows, their words,
 its actions (the row given), and whether it takes Settings' place) */
 extern struct menu_table_source const pc_menu_goat_source;
+extern struct menu_table_source const pc_menu_goat_changes_source;
 int pc_menu_goat_value(char const *name, char *value, unsigned long size);
 int pc_menu_goat_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
 	int *deleted);
@@ -567,6 +568,17 @@ static struct screen_action const screen_actions[] =
 	/* (its KEEP or REVERT after a display change, screens/goat_keep.xml) */
 	{ "goat keep", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat keep revert", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	/* (its question as B leaves with changes waiting, screens/goat_leave.xml;
+	its changes as rows, screens/goat_changes.xml, and their questions,
+	screens/goat_save_all.xml and screens/goat_revert_all.xml) */
+	{ "goat leave save", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat leave discard", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes row", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes revert", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes save", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes revert ok", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes save ok", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	/* (the NVIDIA DLSS add-on's, screens/dlss_addon.xml (port/linux/src/
 	dlss_addon.c): NVIDIA's license accepted and the add-on downloaded, the
 	add-on removed, the game restarted for it, the license's lines paged) */
@@ -620,6 +632,9 @@ static char const *const screen_action_names[] =
 	"goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
 	"licenses open", "licenses page up", "licenses page down",
 	"goat reset", "goat pick",
+	"goat leave save", "goat leave discard",
+	"goat changes", "goat changes row", "goat changes revert", "goat changes save", "goat changes revert ok",
+	"goat changes save ok",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -692,6 +707,7 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_checkpoint_source,
 	&licenses_list_source,
 	&licenses_text_source,
+	&pc_menu_goat_changes_source,
 };
 
 static char const *const screen_source_names[] =
@@ -709,6 +725,7 @@ static char const *const screen_source_names[] =
 	"checkpoints",
 	"licenses.list",
 	"licenses.text",
+	"goat.changes",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -938,6 +955,13 @@ static struct screen_place const screen_places[] =
 	A opens it: licenses_page.c) */
 	{ "licenses", "screens\\licenses", NULL, NULL },
 	{ "license_text", "screens\\license_text", NULL, NULL },
+	/* (its question as B leaves it with changes waiting, a pop-up; its
+	changes waiting as rows, as its CHANGES opens them; and their questions,
+	SAVE ALL's and REVERT ALL's, pop-ups: goat_settings.inc) */
+	{ "goat_leave", "screens\\goat_leave", NULL, NULL },
+	{ "goat_changes", "screens\\goat_changes", NULL, NULL },
+	{ "goat_save_all", "screens\\goat_save_all", NULL, NULL },
+	{ "goat_revert_all", "screens\\goat_revert_all", NULL, NULL },
 	/* (the on-screen keyboard, a pop-up: keyboard.c opens it, reads its
 	input each frame it is drawn and takes every event of its own) */
 	{ "keyboard", "screens\\keyboard", keyboard_frame, NULL, NULL, keyboard_event, keyboard_screen_closed },
