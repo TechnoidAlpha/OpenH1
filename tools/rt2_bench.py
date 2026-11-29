@@ -1498,11 +1498,18 @@ def triage(args):
 
 
 def remake_missing(args, missing):
-    """--moment on a game side with no shared recording of it yet: recorded now (rt2_bench_hosts.record: the
-    moment's own staging, to its end; refused there when another helper made it meanwhile), then found as usual"""
+    """--moment on a game side with no shared recording of it yet: refused unless RT2_RECORD_MISSING=<why> asks
+    for it, then recorded (rt2_bench_hosts.record: the moment's own staging, to its end; refused there when
+    another helper made it meanwhile) and found as usual"""
     _, classic, at, _, _, _ = rt2_bench_hosts.parse_id(missing.rid)
+    # (a new recording is never made unasked: recordings are reused, and one is made only when it is wanted,
+    # ~/dev/rt2-recordings.md; RT2_RECORD_MISSING=<reason> says so)
+    if not os.environ.get("RT2_RECORD_MISSING"):
+        raise SystemExit(f"rt2_bench: {args.build}'s game side has no {missing.rid.split('@')[0]} recording. "
+                         f"Reuse an existing recording (--name, a play-test's), or ask for one to be made, then "
+                         f"run again with RT2_RECORD_MISSING=<why> to record it")
     say(f"rt2_bench: {args.build}'s game side has no {missing.rid.split('@')[0]} recording yet: recording it now "
-        f"(the moment's staging, to its end), then the {args.what}")
+        f"(RT2_RECORD_MISSING={os.environ['RT2_RECORD_MISSING']}), then the {args.what}")
     host = args.host if args.host not in (None, "auto") else None
     for off in [classic] + ([True] if args.what == "triage" and args.classic in ("auto", "shared") and not classic
                             else []):
