@@ -41,6 +41,27 @@ their keys' prompts at the screen's margin and after the last */
 #define TALL_TAB_STEP 88
 #define TALL_TAB_WIDTH 86
 #define TALL_TAB_KEY_X 24
+/* tabs drawn as folders (style="folder"): a tab's height; the current
+one's outline, taller than its words' tab and about them, its top corners'
+radius and its edge, open at its foot into a line across the strip that
+reaches past the first and last tabs; its fill while the tabs have the
+focus; the others' words' blue; a marked tab's dot (its radius, its gap
+after the words, its color); each folder as wide as its words and a pad
+each side, wider by the dot's room while marked, at least a gap apart */
+#define TALL_TAB_HEIGHT 22
+#define TALL_FOLDER_HEIGHT 29
+#define TALL_FOLDER_RADIUS 9.0f
+#define TALL_FOLDER_LINE 2.0f
+#define TALL_FOLDER_REACH 8.0f
+#define TALL_FOLDER_RING 0xFF2896FFUL
+#define TALL_FOLDER_FOCUSED 0xFF002244UL
+#define TALL_FOLDER_WORDS 0x2896FFFFUL
+#define TALL_FOLDER_DOT 2.0f
+#define TALL_FOLDER_DOT_GAP 4.0f
+#define TALL_FOLDER_DOT_COLOR 0xFF2996FFUL
+#define TALL_FOLDER_PAD 12
+#define TALL_FOLDER_GAP 2
+#define TALL_FOLDER_DOT_ROOM ((short)(TALL_FOLDER_DOT_GAP + 2.0f * TALL_FOLDER_DOT))
 /* the table: its left and width, its titles' top, the line under them, the
 rows' top, height and step, the bottom they end over (the panel's) */
 #define TALL_TABLE_X 28
@@ -504,6 +525,19 @@ struct screen_tall
 	long tab_count;
 	short tab_shown;
 	struct widget_instance *tab_keys[2];
+	/* (each tab hidden, its if's binding empty: not shown, never stepped
+	to, a folder taking no room; this frame's) */
+	boolean tab_hidden[TALL_MAXIMUM_TABS];
+	/* (drawn as folders, style="folder", not on a touchscreen: each tab
+	marked (its id in the tabs' marked binding), its words' width, its span
+	and its place along the strip from the first's, this frame's; the first
+	shown where they are wider than the room between the keys) */
+	boolean folders;
+	boolean tab_marked[TALL_MAXIMUM_TABS];
+	short tab_words[TALL_MAXIMUM_TABS];
+	short tab_span[TALL_MAXIMUM_TABS];
+	long tab_along[TALL_MAXIMUM_TABS];
+	short tab_first;
 	/* the table */
 	struct menu_screen_block const *table;
 	struct menu_table_source const *source;
@@ -920,7 +954,9 @@ static void tall_build_tabs(struct screen_tall *tall, struct widget_instance *sc
 	short y = touch ? TOUCH_CHIPS_Y : TALL_TABS_Y;
 
 	tall->tabs = &file->blocks[tabs_index];
+	tall->folders = !touch && tall->tabs->style == MENU_SCREEN_STYLE_FOLDER;
 	tall->tab_shown = NONE;
+	tall->tab_first = 0;
 	tall->strip = tall_add(tall, tall->body, tall_tag("tabs"), 0, y, 0, 0, 0, touch ? TOUCH_TAP : 0);
 	for (index = 0; index < file->block_count; index++)
 		count += file->blocks[index].kind == MENU_SCREEN_TAB && file->blocks[index].parent == tabs_index &&
@@ -940,8 +976,8 @@ static void tall_build_tabs(struct screen_tall *tall, struct widget_instance *sc
 		}
 		else
 		{
-			made = tall_add(tall, tall->strip, tall_tag("tab"), (short)(TALL_TABS_X + made_index * TALL_TAB_STEP), y,
-				0, 0, 0, 0);
+			made = tall_add(tall, tall->strip, tall_tag(tall->folders ? "folder_tab" : "tab"),
+				(short)(TALL_TABS_X + made_index * TALL_TAB_STEP), y, 0, 0, 0, 0);
 			/* (each moved by its part of 16:9's room, as Settings' tabs:
 			rounded as the generator rounds them) */
 			if (made)
@@ -971,7 +1007,9 @@ static void tall_build_tabs(struct screen_tall *tall, struct widget_instance *sc
 		tall_centred(tall, key);
 		tall_text_set(key, "%white-button");
 		tall->tab_keys[0] = key;
-		key = tall_add(tall, screen, tall_tag("tab_key"),
+		/* (folders': the last at the room's right, as the first is at its
+		left: tall_folders_layout spreads them between) */
+		key = tall_add(tall, screen, tall_tag("tab_key"), tall->folders ? (short)(SCREEN_WIDTH - TALL_TABS_X + 2) :
 			(short)(TALL_TABS_X + (made_index - 1) * TALL_TAB_STEP + TALL_TAB_WIDTH + 4), y, 106, 0, 0, 0);
 		tall_centred(tall, key);
 		tall_text_set(key, "%black-button");
@@ -2404,8 +2442,115 @@ static void tall_utf16(char const *utf8, unsigned short *text, long size)
 	halo_menus_utf16(utf8, text, size);
 }
 
+/* whether a word is one of words (each after a space, or the first) */
+static boolean tall_word_in(char const *words, char const *word)
+{
+	unsigned long length = word ? strlen(word) : 0;
+	char const *at = words;
+
+	while (length && (at = strstr(at, word)) != NULL)
+	{
+		if ((at == words || at[-1] == ' ') && (at[length] == 0 || at[length] == ' '))
+			return TRUE;
+		at += length;
+	}
+	return FALSE;
+}
+
+/* a folder's width: its words, a pad either side of them, and the dot's
+room after them while it is marked */
+static short tall_folder_width(short words, boolean marked)
+{
+	return (short)(MAX(words, 0) + 2 * TALL_FOLDER_PAD + (marked ? TALL_FOLDER_DOT_ROOM : 0));
+}
+
+/* folders along a room: each one's span (none while hidden) and its place
+from the first's, spread over the room with the gaps alike where they fit,
+else side by side TALL_FOLDER_GAP apart; the last shown one's right */
+static long tall_folders_along(short count, short const *words, boolean const *marked, boolean const *hidden,
+	long room, short *span, long *along)
+{
+	long total = 0, shown = 0;
+	real spread = 0.0f, at = 0.0f;
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		span[index] = hidden[index] ? 0 : tall_folder_width(words[index], marked[index]);
+		if (hidden[index])
+			continue;
+		total += span[index] + (shown ? TALL_FOLDER_GAP : 0);
+		shown++;
+	}
+	if (total <= room && shown > 1)
+		spread = (real)(room - total) / (real)(shown - 1);
+	total = 0;
+	for (index = 0; index < count; index++)
+	{
+		along[index] = (long)(at + 0.5f);
+		if (hidden[index])
+			continue;
+		total = along[index] + span[index];
+		at += (real)(span[index] + TALL_FOLDER_GAP) + spread;
+	}
+	return total;
+}
+
+/* where folders wider than their room are shown from (0 where they fit):
+first moved along to keep the tab keep (NONE: none) and one beside it each
+side in sight, the last's right at the room's right at most */
+static long tall_folders_start(short count, short const *span, long const *along, long total, long room, short keep,
+	short *first)
+{
+	short last_first;
+
+	for (last_first = 0; last_first < count - 1 && total - along[last_first] > room; last_first++)
+		;
+	if (keep != NONE && last_first > 0)
+	{
+		short before = (short)MAX(keep - 1, 0), after = (short)MIN(keep + 1, count - 1);
+
+		if (*first > before)
+			*first = before;
+		while (*first < after && along[after] + span[after] - MIN(along[*first], MAX(total - room, 0)) > room)
+			(*first)++;
+	}
+	*first = (short)MAX(0, MIN(*first, last_first));
+	return MIN(along[*first], MAX(total - room, 0));
+}
+
+/* folders laid out between the keys (tall_folders_along), each a box as
+wide as its span (a click on its dot is on it), those past the room not
+shown */
+static void tall_folders_layout(struct screen_tall *tall, short keep)
+{
+	long room = (long)(SCREEN_WIDTH - 2 * TALL_TABS_X) + tall_wide(106, FALSE, TRUE) - tall_wide(-106, FALSE, TRUE);
+	long total, start;
+	short index, count = (short)tall->tab_count;
+
+	if (count <= 0)
+		return;
+	total = tall_folders_along(count, tall->tab_words, tall->tab_marked, tall->tab_hidden, room, tall->tab_span,
+		tall->tab_along);
+	start = tall_folders_start(count, tall->tab_span, tall->tab_along, total, room, keep, &tall->tab_first);
+	for (index = 0; index < count; index++)
+	{
+		struct screen_box *box = tall_box_of(tall, tall->tab_widgets[index]);
+		long x = tall->tab_along[index] - start;
+
+		tall->tab_widgets[index]->visible = !tall->tab_hidden[index] && x >= 0 && x + tall->tab_span[index] <= room;
+		if (!box)
+			continue;
+		box->x = (short)(TALL_TABS_X + x);
+		box->dx = -106;
+		box->width = tall->tab_span[index];
+	}
+}
+
 /* the tabs: the current one framed and white, the one with the focus
-outlined (a tab chosen by a key takes the strip's focus) */
+outlined (a tab chosen by a key takes the strip's focus); a tab hidden
+while its if has no value; folders laid out, the current one's words and
+the focused one's white, the others blue */
 static void tall_tabs_frame(struct screen_tall *tall)
 {
 	char current[MENU_SCREEN_MAXIMUM_TEXT];
@@ -2421,6 +2566,7 @@ static void tall_tabs_frame(struct screen_tall *tall)
 	tall_binding(tall, tall->tabs->value, current, sizeof(current));
 	for (index = 0; index < tall->tab_count; index++)
 	{
+		tall->tab_hidden[index] = !tall_shown(tall, tall->tab_blocks[index]);
 		if (tall->tab_blocks[index]->id && !strcmp(tall->tab_blocks[index]->id, current))
 			shown = (short)index;
 	}
@@ -2428,9 +2574,36 @@ static void tall_tabs_frame(struct screen_tall *tall)
 		tall_focus(tall->strip, tall->tab_widgets[shown]);
 	tall->tab_shown = shown;
 	strip_focused = tall->body->focused_child == tall->strip;
+	if (tall->folders)
+	{
+		char marked[MENU_SCREEN_MAXIMUM_TEXT];
+		short keep = shown;
+
+		tall_binding(tall, tall->tabs->marked, marked, sizeof(marked));
+		for (index = 0; index < tall->tab_count; index++)
+		{
+			struct widget_instance *tab = tall->tab_widgets[index];
+
+			tall->tab_marked[index] = tall_word_in(marked, tall->tab_blocks[index]->id);
+			tall->tab_words[index] = pc_menu_text_width(tab, tab->parameters.text_box.text ?
+				(unsigned short const *)tab->parameters.text_box.text : NULL);
+			if (strip_focused && tall->tab_widgets[index] == tall->strip->focused_child)
+				keep = (short)index;
+		}
+		tall_folders_layout(tall, keep);
+	}
 	for (index = 0; index < tall->tab_count; index++)
 	{
 		struct widget_instance *tab = tall->tab_widgets[index];
+
+		if (!tall->folders)
+			tab->visible = !tall->tab_hidden[index];
+		if (tall->folders)
+		{
+			tall_color(tall, tab, index == shown || (strip_focused && tab == tall->strip->focused_child &&
+				!ui_widget_port_pointer_focused()) ? 0xFFFFFFFFUL : TALL_FOLDER_WORDS);
+			continue;
+		}
 
 		/* (the tab shown outlined while the tabs have the focus; else, with
 		a controller's prompts, its words white alone, as the column sorted
@@ -4114,6 +4287,72 @@ static void tall_plate_draw(struct screen_tall *tall, struct widget_instance con
 	}
 }
 
+void menu_shape_folder(real x0, real y0, real x1, real y1, real left, real right, real radius, real edge, pixel32 fill,
+	pixel32 color);
+
+/* tabs drawn as folders (style="folder"), under their words: as the strip
+is drawn, a line across it from before the first shown tab to after the
+last, the current tab's outline rising from it, open at its foot, its top
+corners rounded, filled while the tabs have the focus (one shape,
+menu_shape_folder); as a marked tab is, a dot after its words */
+static void tall_tabs_draw(struct screen_tall *tall, struct widget_instance const *widget, point2d offset)
+{
+	short index;
+
+	if (!tall->folders || !tall->strip || !widget->visible)
+		return;
+	if (widget == tall->strip)
+	{
+		real sx = (real)(offset.x + widget->horizontal_offset), sy = (real)(offset.y + widget->vertical_offset);
+		real left = 0.0f, right = 0.0f, foot = 0.0f, from = 0.0f, to = 0.0f;
+		boolean any = FALSE, current = FALSE;
+
+		for (index = 0; index < tall->tab_count; index++)
+		{
+			struct widget_instance const *tab = tall->tab_widgets[index];
+			real x0 = sx + (real)tab->horizontal_offset, x1 = x0 + (real)tall->tab_span[index];
+
+			if (!tab->visible)
+				continue;
+			left = any ? MIN(left, x0) : x0;
+			right = any ? MAX(right, x1) : x1;
+			foot = sy + (real)tab->vertical_offset + (real)(TALL_TAB_HEIGHT + TALL_FOLDER_HEIGHT) * 0.5f;
+			any = TRUE;
+			if (index == tall->tab_shown)
+			{
+				from = x0;
+				to = x1;
+				current = TRUE;
+			}
+		}
+		if (!any)
+			return;
+		left -= TALL_FOLDER_REACH;
+		right += TALL_FOLDER_REACH;
+		if (current)
+		{
+			menu_shape_folder(from, foot - (real)TALL_FOLDER_HEIGHT, to, foot, left, right, TALL_FOLDER_RADIUS,
+				TALL_FOLDER_LINE, (pixel32)(tall->body->focused_child == tall->strip ? TALL_FOLDER_FOCUSED : 0),
+				(pixel32)TALL_FOLDER_RING);
+		}
+		else
+			menu_shape_rounded_box(left, foot - TALL_FOLDER_LINE, right, foot, 0.0f, 0.0f, (pixel32)TALL_FOLDER_RING, 0);
+		return;
+	}
+	for (index = 0; index < tall->tab_count; index++)
+	{
+		real x, y;
+
+		if (tall->tab_widgets[index] != widget || !tall->tab_marked[index])
+			continue;
+		x = (real)(offset.x + widget->horizontal_offset) + (real)(TALL_FOLDER_PAD + tall->tab_words[index]) +
+			TALL_FOLDER_DOT_GAP;
+		y = (real)(offset.y + widget->vertical_offset) + (real)TALL_TAB_HEIGHT * 0.5f;
+		menu_shape_rounded_box(x, y - TALL_FOLDER_DOT, x + 2.0f * TALL_FOLDER_DOT, y + TALL_FOLDER_DOT, TALL_FOLDER_DOT,
+			0.0f, (pixel32)TALL_FOLDER_DOT_COLOR, 0);
+	}
+}
+
 /* a symbol cell's cap (Controller Layout's), drawn as its words' widget is,
 under them: about its legend, as wide as it is tall or wider, round or
 square, filled and edged in its fill */
@@ -4546,9 +4785,15 @@ static boolean tall_key(struct screen_open *open, struct widget_instance *screen
 		(button == _gamepad_analog_button_white || button == _gamepad_analog_button_black))
 	{
 		short step = button == _gamepad_analog_button_black ? 1 : -1;
-		short at = (short)((tall->tab_shown == NONE ? 0 : tall->tab_shown) + step);
+		short at = (short)(tall->tab_shown == NONE ? 0 : tall->tab_shown), tries;
 
-		at = (short)((at + tall->tab_count) % tall->tab_count);
+		/* (past a hidden tab, tab_hidden) */
+		for (tries = 0; tries < tall->tab_count; tries++)
+		{
+			at = (short)((at + step + tall->tab_count) % tall->tab_count);
+			if (!tall->tab_hidden[at])
+				break;
+		}
 		return screen_action_run(screen, event, tall->tab_blocks[at]->action, deleted);
 	}
 	{

@@ -2723,6 +2723,10 @@ void menu_screen_widget_drawing(struct widget_instance const *widget, point2d of
 		/* (its table's plates, under their cells) */
 		if (open->widget && tall_screens[index])
 			tall_plate_draw(tall_screens[index], widget, offset);
+		/* (its folders' line, the current one's outline and their dots,
+		under their words) */
+		if (open->widget && tall_screens[index])
+			tall_tabs_draw(tall_screens[index], widget, offset);
 		/* (its chat's on-screen keyboard, over everything) */
 		if (open->widget && tall_screens[index] && tall_screens[index]->chat_keyboard == widget)
 			tall_chat_keyboard_draw(tall_screens[index], offset);

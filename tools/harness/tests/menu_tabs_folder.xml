@@ -1,0 +1,21 @@
+<!-- A tall screen's tabs drawn as folders (style="folder"): the current one
+and the marked one the focused color's (color.title, the table's focused row's
+name, so they follow the focus), CHANGES hidden while goat.changed has no
+value. -->
+<screen name="menu-tabs-folder" background="tall">
+	<header title="FOLDER TABS"/>
+	<tabs current="color.title" style="folder" marked="color.title">
+		<tab id="White" label="WHITE" do="back"/>
+		<tab id="Red" label="RED" do="back"/>
+		<tab id="Blue" label="BLUE" do="back"/>
+		<tab id="changes" label="CHANGES" do="back" if="goat.changed"/>
+		<tab id="Yellow" label="YELLOW" do="back"/>
+		<tab id="Green" label="GREEN" do="back"/>
+	</tabs>
+	<table source="profile.colors">
+		<column id="name" kind="strong" width="374"/>
+	</table>
+	<buttons>
+		<button key="back" label="BACK"/>
+	</buttons>
+</screen>

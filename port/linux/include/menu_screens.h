@@ -10,7 +10,7 @@ types, for both.
 A screen file holds <screen> (name, back), and in it, from the top of the
 screen down: <title-art/>, <header> (title, picture, detail, a <button>),
 <list> (focus) holding <item>s (id, label, hint or <hint>s, do, when, picture, backdrop),
-<cards> holding <card>s, <tabs> (current) holding <tab>s, <table> (source,
+<cards> holding <card>s, <tabs> (current, style, marked) holding <tab>s (each its if), <table> (source,
 sorted, do, empty, lanes, left, right) holding <lane>s, <column>s (each a <search> in its title) and a
 <button>, <search>, <panel>s (each its if) holding <heading>, <text>, <pills> of <pill>s,
 <pair>, <choice>, <picture>, <spartan> and <button>s, <chat> (source, lines, do, if), <space/>, <box> (x, y, width, align) holding a
@@ -118,12 +118,15 @@ enum menu_screen_block_kind
 #define MENU_SCREEN_MAXIMUM_CHOICES 4
 
 /* how a block is drawn (its style): a <table>'s rows as the stock rows, as
-plates, or as plates in a pop-up's box in the middle of the screen */
+plates, or as plates in a pop-up's box in the middle of the screen; <tabs> as
+the stock tabs, or as folders (the current one's outline open into a line
+across the strip, the others their words, a marked one with a dot after them) */
 enum menu_screen_style
 {
 	MENU_SCREEN_STYLE_STOCK,
 	MENU_SCREEN_STYLE_PLATE,
-	MENU_SCREEN_STYLE_LIST
+	MENU_SCREEN_STYLE_LIST,
+	MENU_SCREEN_STYLE_FOLDER
 };
 
 /* how a <table>'s rows scroll (its scroll): a row at a time, as the stock
@@ -241,12 +244,15 @@ struct menu_screen_block
 	char const *left_action;
 	char const *right_action;
 	char const *dim;
-	/* (a table's style, MENU_SCREEN_STYLE_*, and the action of a click on
-	a row's pin mark, NULL for none) */
+	/* (a block's style, MENU_SCREEN_STYLE_*: a <table>'s or a <tabs>'; and
+	a table's action of a click on a row's pin mark, NULL for none) */
 	short style;
 	char const *pin_action;
 	/* (a table's scroll, MENU_SCREEN_SCROLL_*) */
 	short scroll;
+	/* (a <tabs>' marked: the binding naming its marked tabs, their ids split
+	by spaces; NULL, none) */
+	char const *marked;
 	/* (a <dialog>'s words, under its title; a <stick>'s reading) */
 	char const *text;
 	/* (a <stick>'s line under its reading) */
