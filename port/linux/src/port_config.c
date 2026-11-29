@@ -3885,10 +3885,6 @@ static char *config_read_file(const char *path, size_t *size)
 #endif
 }
 
-/* the whole file goes to "<path>.new", which is renamed over the old one
-once it is complete: a write cut short (a full disk, a crash, a lost power)
-leaves the last good file, not part of one (browser_favorites.c's file_write
-does the same) */
 /* why the last write failed, as errno had it (0: not known): GOAT Settings
 names the cause (goat_notice.inc's goat_notice_not_saved_help) */
 static int config_write_errno;
@@ -3943,6 +3939,10 @@ int config_migration(int index, const char **name, const char **why)
 	return 1;
 }
 
+/* the whole file goes to "<path>.new", which is renamed over the old one
+once it is complete: a write cut short (a full disk, a crash, a lost power)
+leaves the last good file, not part of one (browser_favorites.c's file_write
+does the same) */
 static int config_write_file(const char *path, const char *text)
 {
 	char temporary[1104];
