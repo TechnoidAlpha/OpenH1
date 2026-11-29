@@ -903,6 +903,14 @@ first); the other changes are written on APPLY as ever. A or B
 in the first half second after it shows does nothing, so a press meant for APPLY is not taken as an answer. The
 code is `goat_keep_revert.inc`.
 
+The band and the help also give notices (`goat_notice.inc` words them). When APPLY cannot write a change, the
+change stays waiting, the band says which ("NOT SAVED: MASTER VOLUME AND 1 MORE"), and the help gives the cause
+(read-only, disk full) and the fix first. A choice or slider row's help starts with its default and whether the
+player set it ("Default: ON. Set by you: OFF."), after a line for a value set by hand in `config.toml` that
+the row cannot show. The first opening after an update that carried settings over from an older version's
+`config.toml` says so ("UPDATE CHANGED 2 SETTINGS: SEE HELP"), the help naming each and why. A notice
+stands until a change is made.
+
 ## Leaving an editor with changes not saved
 
 The gametype editor (Edit Gametypes' EDIT, a generated screen) takes B, Back

@@ -41,6 +41,14 @@ static void platform_log(const char *format, ...)
 	strncat(logged, "\n", sizeof(logged) - strlen(logged) - 1);
 }
 
+/* the migration record (port_config.c's, the Settings screen's notice): not
+this test's */
+static void config_note_migration(const char *name, const char *why)
+{
+	(void)name;
+	(void)why;
+}
+
 #include "under_test.inc"
 
 /* the file as this version writes it around the setting */

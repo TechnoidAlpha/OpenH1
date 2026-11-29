@@ -27,6 +27,7 @@ them at their "classic" values while it is on (config_battery_saver_set).
 
 #include <SDL3/SDL.h>
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3888,6 +3889,60 @@ static char *config_read_file(const char *path, size_t *size)
 once it is complete: a write cut short (a full disk, a crash, a lost power)
 leaves the last good file, not part of one (browser_favorites.c's file_write
 does the same) */
+/* why the last write failed, as errno had it (0: not known): GOAT Settings
+names the cause (goat_notice.inc's goat_notice_not_saved_help) */
+static int config_write_errno;
+
+int config_write_error(void)
+{
+	return config_write_errno;
+}
+
+/* the settings this start carried over from an older version's file, as
+config_migrate and its kind log them: GOAT Settings names them and why, once
+(goat_settings.inc's goat_notice_migrated): one entry a setting, the first
+change named; past the most kept, a count */
+#define CONFIG_MAXIMUM_MIGRATIONS 8
+static struct
+{
+	char name[64];
+	char why[80];
+} config_migrations[CONFIG_MAXIMUM_MIGRATIONS];
+static int config_migration_count, config_migrations_more;
+
+static void config_note_migration(const char *name, const char *why)
+{
+	int index;
+
+	for (index = 0; index < config_migration_count; index++)
+	{
+		if (!strcmp(config_migrations[index].name, name))
+			return;
+	}
+	if (config_migration_count >= CONFIG_MAXIMUM_MIGRATIONS)
+	{
+		config_migrations_more++;
+		return;
+	}
+	snprintf(config_migrations[config_migration_count].name, sizeof(config_migrations[0].name), "%s", name);
+	snprintf(config_migrations[config_migration_count].why, sizeof(config_migrations[0].why), "%s", why);
+	config_migration_count++;
+}
+
+int config_migrations_total(void)
+{
+	return config_migration_count + config_migrations_more;
+}
+
+int config_migration(int index, const char **name, const char **why)
+{
+	if (index < 0 || index >= config_migration_count)
+		return 0;
+	*name = config_migrations[index].name;
+	*why = config_migrations[index].why;
+	return 1;
+}
+
 static int config_write_file(const char *path, const char *text)
 {
 	char temporary[1104];
@@ -3896,14 +3951,28 @@ static int config_write_file(const char *path, const char *text)
 	FILE *file;
 #endif
 
+	config_write_errno = 0;
+	errno = 0;
 	if (snprintf(temporary, sizeof(temporary), "%s.new", path) >= (int)sizeof(temporary))
+	{
+		config_write_errno = ENAMETOOLONG;
 		return 0;
+	}
 #ifdef HALO_GUEST
 	file = fopen(temporary, "wb");
 	if (!file)
+	{
+		config_write_errno = errno;
 		return 0;
+	}
 	written = fwrite(text, 1, strlen(text), file) == strlen(text);
-	written = fclose(file) == 0 && written;
+	if (!written)
+		config_write_errno = errno;
+	if (fclose(file) != 0 && written)
+	{
+		config_write_errno = errno;
+		written = 0;
+	}
 #if !defined(HALO_ANDROID) && !defined(HALO_IOS)
 	/* (a dedicated server's holds its passwords: its user's to read alone,
 	before it takes the file's name; the apps have none: server_mode.h's
@@ -3911,19 +3980,27 @@ static int config_write_file(const char *path, const char *text)
 	if (written && config_server_mode)
 		posix_server_private_file(temporary);
 #endif
-	if (written)
-		written = rename(temporary, path) == 0;
+	if (written && rename(temporary, path) != 0)
+	{
+		config_write_errno = errno;
+		written = 0;
+	}
 	if (!written)
 		remove(temporary);
 #else
 	written = SDL_SaveFile(temporary, text, strlen(text));
+	if (!written)
+		config_write_errno = errno;
 #if !defined(HALO_ANDROID)
 	/* (a dedicated server's holds its passwords: its user's to read alone) */
 	if (written && config_server_mode)
 		posix_server_private_file(temporary);
 #endif
-	if (written)
-		written = SDL_RenamePath(temporary, path);
+	if (written && !SDL_RenamePath(temporary, path))
+	{
+		config_write_errno = errno;
+		written = 0;
+	}
 	if (!written)
 		SDL_RemovePath(temporary);
 #endif
@@ -4274,6 +4351,7 @@ static char *config_migrate(const char *text, toml_datum_t table)
 		result = updated;
 		platform_log("settings: %s = %s was an older version's default: now this version's, %s", name, old,
 			config_default_of(&config_settings[setting]));
+		config_note_migration(name, "an older version's default, now this version's");
 	}
 	return result;
 }
@@ -4428,8 +4506,11 @@ static char *config_migrate_mouse(const char *text, toml_datum_t table)
 	config_real_text(old_horizontal * CONFIG_MOUSE_FROM_OLD, value, sizeof(value));
 	result = config_replace_setting(text, &config_settings[horizontal_index], horizontal_set ? value : NULL);
 	if (result && horizontal_set)
+	{
 		platform_log("settings: input.mouse_sensitivity %g is now %s, on CS2's scale (the same turn)", old_horizontal,
 			value);
+		config_note_migration("input.mouse_sensitivity", "now on CS2's scale (the same turn)");
+	}
 	config_real_text(old_vertical / old_horizontal, value, sizeof(value));
 	updated = config_replace_setting(result ? result : text, &config_settings[vertical_index],
 		vertical_set ? value : NULL);
@@ -4438,8 +4519,11 @@ static char *config_migrate_mouse(const char *text, toml_datum_t table)
 		free(result);
 		result = updated;
 		if (vertical_set)
+		{
 			platform_log("settings: input.mouse_vertical_sensitivity %g is now %s, times input.mouse_sensitivity",
 				old_vertical, value);
+			config_note_migration("input.mouse_vertical_sensitivity", "now a share of MOUSE SENSITIVITY (the same turn)");
+		}
 	}
 	return result;
 }
@@ -4493,6 +4577,12 @@ static char *config_migrate_words(const char *text, toml_datum_t table)
 		free(result);
 		result = updated;
 		platform_log("settings: %s = \"%s\" is an older version's: now \"%s\"", name, old, word);
+		{
+			char why[80];
+
+			snprintf(why, sizeof(why), "was \"%s\", now \"%s\"", old, word);
+			config_note_migration(name, why);
+		}
 	}
 	return result;
 }
@@ -4554,8 +4644,11 @@ static char *config_migrate_retired(const char *text)
 			if (!out.buffer)
 				continue;
 			if (!commented)
+			{
 				platform_log("settings: %s is an older version's setting, gone from this one: taken out of the file",
 					name);
+				config_note_migration(name, "gone from this version, taken out");
+			}
 			free(result);
 			result = out.buffer;
 		}
@@ -4603,13 +4696,19 @@ static char *config_migrate_supersampling(const char *text, toml_datum_t table)
 		}
 	}
 	if (result)
+	{
 		platform_log("settings: display.anti_aliasing = \"%s\" is an older version's: now \"off\", with "
 			"display.supersampling = %s", datum.u.s, asked >= 2.0 ? "as it was" : "2.0");
+		config_note_migration("display.anti_aliasing", "its supersampling moved to SUPERSAMPLING");
+	}
 #else
 	result = config_replace_setting(text, &config_settings[anti_aliasing], "\"off\"");
 	if (result)
+	{
 		platform_log("settings: display.anti_aliasing = \"%s\" is an older version's, which drew none here: now "
 			"\"off\"", datum.u.s);
+		config_note_migration("display.anti_aliasing", "an older value that drew nothing here, now OFF");
+	}
 #endif
 	return result;
 }
@@ -4641,8 +4740,17 @@ static char *config_migrate_frame_rate(const char *text, toml_datum_t table)
 	result = config_replace_setting(completed ? completed : text, &config_settings[overlay], "\"simple\"");
 	free(completed);
 	if (result)
+	{
 		platform_log("settings: the frame rate counter's setting is an older version's: now display.perf_overlay = "
 			"\"simple\"");
+		for (index = 0; index < sizeof(old_names) / sizeof(old_names[0]); index++)
+		{
+			toml_datum_t datum = toml_seek(table, old_names[index]);
+
+			if (datum.type == TOML_BOOLEAN && datum.u.boolean)
+				config_note_migration(old_names[index], "now PERFORMANCE OVERLAY, SIMPLE");
+		}
+	}
 	return result;
 }
 
@@ -7294,6 +7402,14 @@ int config_player_has(int local_player, const char *name)
 	config_ensure_loaded();
 	slot = config_player_profiles[local_player];
 	return slot >= 0 && config_profile_find(&config_profiles[slot], index) != NULL;
+}
+
+int config_is_set(const char *name)
+{
+	long index = config_setting_index(name);
+
+	config_ensure_loaded();
+	return index >= 0 && config_set[index];
 }
 
 int config_pinned_by_environment(const char *name)
