@@ -539,8 +539,12 @@ static id<MTLTexture> input_place(struct metalfx_window *entry, int which, id<MT
 	NSUInteger width = (NSUInteger)(source[2] - source[0]), height = (NSUInteger)(source[3] - source[1]);
 
 	/* (the scaler's input's size: the window's, or with dynamic resolution
-	the most it is made for, the window's content at its top left) */
-	if (!source[0] && !source[1] && texture.width == input_width && texture.height == input_height)
+	the most it is made for, the window's content at its top left: a
+	texture as large as the content and no larger than that is read as it
+	is, MetalFX reading the content's region alone) */
+	if (!source[0] && !source[1] && ((texture.width == input_width && texture.height == input_height) ||
+		(entry->fit.dynamic && texture.width >= width && texture.height >= height && texture.width <= input_width &&
+			texture.height <= input_height)))
 		return texture;
 	if (!entry->inputs[which] || entry->inputs[which].pixelFormat != texture.pixelFormat ||
 		entry->inputs[which].width != input_width || entry->inputs[which].height != input_height)
@@ -711,8 +715,11 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 			}
 			/* (the output over the input it is made for, and over this
 			content, within the device's scales) */
-			scale = (float)output_width / (float)width;
-			if (scale >= least && (float)output_width / (float)input_width <= most)
+			/* (the lesser of its two: MetalFX checks each against the
+			least, and the content's each against the most) */
+			scale = fminf((float)output_width / (float)width, (float)output_height / (float)height) * 0.999f;
+			if (scale >= least && (float)output_width / (float)input_width <= most &&
+				(float)output_height / (float)input_height <= most)
 			{
 				fit.dynamic = YES;
 				fit.input_width = width;
