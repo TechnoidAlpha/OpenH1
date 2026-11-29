@@ -1103,6 +1103,11 @@ PAGES = {
             ("RESAMPLER", "audio.resampler", [("XBOX", "xbox"), ("CLEAN", "sinc"), ("CLASSIC", "linear")],
              "How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; "
              "Classic is brighter but harsher. Xbox and Classic cost a little less.", None),
+            # (audio.menu_sounds: source/interface/ui_widget.c's ui_play_audio_feedback_sound; the VOLUME
+            # page has no room left)
+            ("MENU SOUNDS", "audio.menu_sounds", ON_OFF,
+             "The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own "
+             "sounds play as set.", None),
         ],
     },
     VOICE_CHAT[0]: {
@@ -2972,6 +2977,9 @@ SETTINGS_ROW_WHEN = {
     "perf_overlay_corner": "goat_menus",
     "safe_area": "goat_menus",
     "licenses": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "menu_sounds": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",

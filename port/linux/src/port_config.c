@@ -952,6 +952,9 @@ static const struct config_setting config_settings[] =
 		"voices play whatever this is (audio.voice_volume 0 silences them)." },
 	{ "audio.voice_volume", _config_real, "1.0", "HALO_VOICE_VOLUME", _environment_value, _platform_all,
 		"The volume of the other players' voices (0 to 2)." },
+	{ "audio.menu_sounds", _config_boolean, "true", "HALO_MENU_SOUNDS", _environment_value, _platform_all,
+		"The menus' sounds as a choice moves, is made or goes back (the\n"
+		"Xbox's cursor, forward, back and failure): false plays none." },
 	{ "audio.hit_sounds", _config_boolean, "false", "HALO_HIT_SOUNDS", _environment_value, _platform_all,
 		"Multiplayer: a short beep each time you damage another player, as Halo\n"
 		"PC played one: only for damage the host dealt (none for hitting\n"
