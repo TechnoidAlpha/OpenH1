@@ -175,6 +175,12 @@ from: port/ios/README.md).
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 
+#if !TARGET_OS_IPHONE
+/* (host_raw_mouse.m's; not in the Metal tests, which link none) */
+int host_raw_mouse_cursor_invisible(void);
+#pragma weak host_raw_mouse_cursor_invisible
+#endif
+
 static void drawn_size(int *width, int *height);
 /* (vsync off: immediate_present) */
 static void immediate_request(void);
@@ -1555,6 +1561,8 @@ static void present_path_reasons(char *text, size_t size)
 	if (!CGCursorIsVisible())
 		REASON("the cursor is hidden");
 #pragma clang diagnostic pop
+	else if (host_raw_mouse_cursor_invisible && host_raw_mouse_cursor_invisible())
+		REASON("the cursor is an invisible image");
 	/* (the windows over it on its screen, by their apps' names: the menu
 	bar's and the Dock's, a notification, an overlay) */
 	{

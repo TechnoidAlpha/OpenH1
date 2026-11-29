@@ -27,7 +27,11 @@ the game's frames otherwise go to the display directly, a refresh sooner
 window outside a Space, or a visible cursor, kept the direct path). So the
 cursor stays shown there, as one black point, parked in the window's
 bottom right corner, where the relative mode holds it
-(CGAssociateMouseAndMouseCursorPosition).
+(CGAssociateMouseAndMouseCursorPosition). The point is the window's cursor
+itself, its cursor rectangles off meanwhile: through them SDL's relative
+mode shows its invisible image whatever cursor is set, which kept an M1
+Max's play composited while its menus, with their cursor, went direct
+(#1454).
 */
 
 #include <TargetConditionals.h>
@@ -133,16 +137,97 @@ void host_raw_mouse_menu_cursor(SDL_Cursor *cursor)
 		SDL_SetCursor(cursor ? cursor : SDL_GetDefaultCursor());
 }
 
+/* the point the parked cursor is: one opaque black pixel (an invisible
+image hides the cursor too) */
+static NSCursor *raw_point_cursor(void)
+{
+	static NSCursor *point;
+
+	if (!point)
+	{
+		NSBitmapImageRep *pixel = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:1 pixelsHigh:1
+			bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+			bytesPerRow:4 bitsPerPixel:32];
+		NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+
+		if (!pixel)
+			return nil;
+		memset(pixel.bitmapData, 0, 3);
+		pixel.bitmapData[3] = 255;
+		[image addRepresentation:pixel];
+		point = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+	}
+	return point;
+}
+
+/* the cursor parked: the point, or with HALO_MAC_PARKED_CURSOR=sdl (to
+compare, on the Metal HUD) none of ours, SDL's relative mode's invisible
+image */
+static NSCursor *raw_parked_cursor(void)
+{
+	static int sdl = -1;
+
+	if (sdl < 0)
+		sdl = getenv("HALO_MAC_PARKED_CURSOR") && !strcmp(getenv("HALO_MAC_PARKED_CURSOR"), "sdl");
+	return sdl ? nil : raw_point_cursor();
+}
+
+/* whether the cursor the app shows is an image with nothing opaque in it
+(SDL's relative mode's, SDL_HideCursor's): host_metal.m's log of the
+window's presentation, on the main thread */
+int host_raw_mouse_cursor_invisible(void)
+{
+	static NSCursor *seen;
+	static int invisible;
+	NSCursor *cursor = NSCursor.currentCursor;
+
+	if (!cursor)
+		return 0;
+	if (cursor != seen)
+	{
+		NSBitmapImageRep *drawn = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:32 pixelsHigh:32
+			bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+			bytesPerRow:32 * 4 bitsPerPixel:32];
+		NSGraphicsContext *context = drawn ? [NSGraphicsContext graphicsContextWithBitmapImageRep:drawn] : nil;
+		int index;
+
+		seen = cursor;
+		invisible = 0;
+		if (cursor.image && context)
+		{
+			[NSGraphicsContext saveGraphicsState];
+			NSGraphicsContext.currentContext = context;
+			[cursor.image drawInRect:NSMakeRect(0, 0, 32, 32)];
+			[NSGraphicsContext restoreGraphicsState];
+			invisible = 1;
+			for (index = 0; index < 32 * 32 && invisible; index++)
+				if (drawn.bitmapData[index * 4 + 3])
+					invisible = 0;
+		}
+	}
+	return invisible;
+}
+
 /* (the main thread, at each poll of the events) the cursor while the mouse
 is captured in fullscreen: shown, one black point, parked (above); let go,
-the menus' again */
+the menus' again.
+
+SDL's relative mode shows its own invisible image, whatever cursor is set
+(SDL_cocoawindow.m's Cocoa_GetDesiredCursor): the window's cursor
+rectangles give it, and SDL resets them as the mode turns on, as a cursor
+is set, and at each mouse motion while another cursor shows. So while the
+cursor is parked, the window's cursor rectangles are off and the point is
+set as the cursor itself, and set again if another has taken its place
+when it is looked at; let go, the rectangles are on again, the menus'
+cursor theirs */
 void host_raw_mouse_cursor(void)
 {
-	static SDL_Cursor *point;
+	static NSWindow *rects_off;
 	static unsigned long long checked_ns;
 	SDL_Window *focus = SDL_GetKeyboardFocus();
 	int wanted = focus && SDL_GetWindowRelativeMouseMode(focus) &&
 		(SDL_GetWindowFlags(focus) & SDL_WINDOW_FULLSCREEN);
+	NSCursor *cursor = raw_parked_cursor();
 	unsigned long long now;
 	int x = 0, y = 0, width = 0, height = 0, shows = 0;
 	float at_x, at_y;
@@ -152,20 +237,21 @@ void host_raw_mouse_cursor(void)
 		parked = wanted;
 		checked_ns = 0;
 		SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_CURSOR_VISIBLE, wanted ? "1" : "0");
-		if (wanted && !point)
+		if (rects_off)
 		{
-			SDL_Surface *surface = SDL_CreateSurface(1, 1, SDL_PIXELFORMAT_RGBA32);
-
-			if (surface)
-			{
-				/* (opaque: an invisible image hides the cursor too) */
-				memset(surface->pixels, 0, 3);
-				((Uint8 *)surface->pixels)[3] = 255;
-				point = SDL_CreateColorCursor(surface, 0, 0);
-				SDL_DestroySurface(surface);
-			}
+			[rects_off enableCursorRects];
+			[rects_off invalidateCursorRectsForView:rects_off.contentView];
+			rects_off = nil;
 		}
-		SDL_SetCursor(wanted && point ? point : raw_menu_cursor ? raw_menu_cursor : SDL_GetDefaultCursor());
+		if (wanted && cursor)
+		{
+			rects_off = (__bridge NSWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(focus),
+				SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+			[rects_off disableCursorRects];
+			[cursor set];
+		}
+		if (!wanted)
+			SDL_SetCursor(raw_menu_cursor ? raw_menu_cursor : SDL_GetDefaultCursor());
 		/* (let go: back in the window's middle, where SDL's relative mode
 		leaves it, not in the corner) */
 		if (!wanted && focus)
@@ -186,6 +272,8 @@ void host_raw_mouse_cursor(void)
 	while (!CGCursorIsVisible() && shows++ < 8)
 		[NSCursor unhide];
 #pragma clang diagnostic pop
+	if (cursor && NSCursor.currentCursor != cursor)
+		[cursor set];
 	SDL_GetWindowPosition(focus, &x, &y);
 	SDL_GetWindowSize(focus, &width, &height);
 	SDL_GetGlobalMouseState(&at_x, &at_y);
