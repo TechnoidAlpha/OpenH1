@@ -37,14 +37,39 @@ straight inwards, kept a little inside the box */
 void bots_royale_beam_refuge(short side, float fraction, struct bots_royale_box const *box, float margin,
 	float *x, float *y);
 
+/* the land (Glassed's): a box with its corners cut, eight edges whose
+outward ways are east, north-east, north, and on counterclockwise; a point
+is on it where (x, y) along each edge's way (east x, north-east x + y, north
+y, north-west -x + y, ...) is no more than that edge's limit */
+#define BOTS_ROYALE_LAND_EDGES 8
+struct bots_royale_land
+{
+	float limit[BOTS_ROYALE_LAND_EDGES];
+};
+
+/* the land of a box, its corners cut (the most x + y, -x + y, -x - y and
+x - y on it; NULL, or a cut wider than the box's corner: none) */
+void bots_royale_land_from_box(struct bots_royale_box const *box, float const *corners, struct bots_royale_land *land);
+/* the land drawn in by inset (world units) from each edge */
+void bots_royale_land_inset(struct bots_royale_land const *land, float inset, struct bots_royale_land *inner);
+/* its corner between edge index and the next */
+void bots_royale_land_corner(struct bots_royale_land const *land, short index, float *x, float *y);
+int bots_royale_land_contains(struct bots_royale_land const *land, float x, float y);
+/* the land's point nearest (x, y) (itself when on it) */
+void bots_royale_land_nearest(struct bots_royale_land const *land, float *x, float *y);
+/* from a point off it: how far its nearest point is, and its farthest corner */
+void bots_royale_land_reach(struct bots_royale_land const *land, float from_x, float from_y, float *nearest,
+	float *farthest);
+
 /* the same of a ring (Glassed's beam): a fire grown out from a point
 (beam_x, beam_y) to a reach (world units) from it. The margin is how far
 the point is past the reach (positive ahead, safe); the refuge moves (x, y)
-straight away from the beam to the margin, kept a little inside the box, and
-where the box leaves no such point, takes the box's corner farthest from the
-beam, pulled in by the margin */
+straight away from the beam to the margin and onto the land (a little in
+from its edges); where that is not the margin ahead, the land's nearest
+point to (x, y) that is (along its edges, or a corner), and where the land
+has none, its corner farthest from the beam */
 float bots_royale_ring_margin(float beam_x, float beam_y, float reach, float x, float y);
-void bots_royale_ring_refuge(float beam_x, float beam_y, float reach, struct bots_royale_box const *box, float margin,
+void bots_royale_ring_refuge(float beam_x, float beam_y, float reach, struct bots_royale_land const *land, float margin,
 	float *x, float *y);
 
 /* ---- insertion */
@@ -132,11 +157,11 @@ struct bots_royale_view
 #define BOTS_ROYALE_REGROUP_DISTANCE 30.0f
 
 /* a ring's surge outruns a bot: it goes in this long before one, the time to
-run from where it stands (margin_target ahead of where the surge lands, at a
-cyborg's 2.25 world units a second, half again for the paths' turns) and
-some to spare, never less than Royale's */
+run to the refuge it will run to (run world units, at a cyborg's 2.25 a
+second, half again for the paths' turns) and some to spare, never less than
+Royale's */
 #define BOTS_ROYALE_RUN_SPEED 2.25f
-float bots_royale_ring_move_in_seconds(float margin_target);
+float bots_royale_ring_move_in_seconds(float run);
 
 short bots_royale_decide(struct bots_royale_view const *view);
 /* the decision keeps to its way while it fights (bots.c's goal in the fight) */

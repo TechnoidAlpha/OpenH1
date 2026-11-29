@@ -64,12 +64,17 @@ int main(void)
 
 	/* the ring (Glassed's beam), from a point off the box on each side and
 	off a corner: a point's margin is its distance from the beam past the
-	reach; the refuge goes straight away from the beam to the margin, inside
-	the box */
+	reach; the refuge goes straight away from the beam to the margin, on the
+	land (here the box itself) */
 	{
 		static float const beams[5][2] = { { 50, 245 }, { 145, 100 }, { 50, -45 }, { -45, 100 }, { -30, -30 } };
+		static float const cuts[4] = { 250, 150, -20, 80 };
+		struct bots_royale_land land, cut;
+		float reach_near, reach_far;
 		short beam;
 		int moved_away = 1, kept_in = 1, safe = 1, behind = 1;
+
+		bots_royale_land_from_box(&box, 0, &land);
 
 		CHECK("ring_margin_ahead", fabsf(bots_royale_ring_margin(50, -45, 60, 50, 35) - 20) < 0.01f);
 		CHECK("ring_margin_behind", bots_royale_ring_margin(50, -45, 60, 50, 5) < 0);
@@ -85,7 +90,7 @@ int main(void)
 			if (bots_royale_ring_margin(bx, by, reach, px, py) >= 0)
 				behind = 0;
 			x = px; y = py;
-			bots_royale_ring_refuge(bx, by, reach, &box, 20, &x, &y);
+			bots_royale_ring_refuge(bx, by, reach, &land, 20, &x, &y);
 			if (bots_royale_ring_margin(bx, by, reach, x, y) < 20 - 0.01f)
 				safe = 0;
 			if (x < 4 - 0.01f || x > 96 + 0.01f || y < 4 - 0.01f || y > 196 + 0.01f)
@@ -100,18 +105,33 @@ int main(void)
 		CHECK("ring_refuge_in_box", kept_in);
 		CHECK("ring_refuge_away_from_beam", moved_away);
 		x = 50; y = 150;
-		bots_royale_ring_refuge(50, -45, 60, &box, 20, &x, &y);
+		bots_royale_ring_refuge(50, -45, 60, &land, 20, &x, &y);
 		CHECK("ring_refuge_ahead_stays", fabsf(x - 50) < 0.01f && fabsf(y - 150) < 0.01f);
 		/* (no point of the box far enough: the furthest it has, never behind the box's corner) */
 		x = 50; y = 100;
-		bots_royale_ring_refuge(50, -45, 240, &box, 20, &x, &y);
+		bots_royale_ring_refuge(50, -45, 240, &land, 20, &x, &y);
 		CHECK("ring_refuge_box_full", x >= 4 && x <= 96 && y >= 4 && y <= 196 &&
 			bots_royale_ring_margin(50, -45, 240, x, y) >= bots_royale_ring_margin(50, -45, 240, 80, 180));
+		/* (the straight way out leaves the land by its west edge, safe ground
+		a few units up that edge: there, not the far corner) */
+		x = 6; y = 60;
+		bots_royale_ring_refuge(50, -45, 105, &land, 20, &x, &y);
+		CHECK("ring_refuge_slides", x >= 4 - 0.01f && fabsf(x - 4) < 0.5f && fabsf(y - 71.2f) < 0.5f &&
+			bots_royale_ring_margin(50, -45, 105, x, y) >= 20 - 0.01f);
+		/* (a land with its corners cut: the refuge on it, never in the cut) */
+		bots_royale_land_from_box(&box, cuts, &cut);
+		x = 90; y = 190;
+		bots_royale_ring_refuge(50, -45, 150, &cut, 20, &x, &y);
+		CHECK("ring_refuge_on_cut_land", x + y <= 250 - 4 * 1.41421356f + 0.01f && x <= 96 + 0.01f && y <= 196 + 0.01f &&
+			bots_royale_ring_margin(50, -45, 150, x, y) >= 20 - 0.01f);
+		bots_royale_land_reach(&cut, 50, -45, &reach_near, &reach_far);
+		CHECK("land_reach_cut", fabsf(reach_near - 45) < 0.01f && reach_far < (float)sqrt(50.0f * 50.0f + 245.0f * 245.0f) &&
+			reach_far > 200);
 	}
 	/* a surge outruns a bot: far from where it lands, it goes in earlier than
 	Royale's lead; near it, Royale's */
-	CHECK("ring_lead_far", bots_royale_ring_move_in_seconds(-60) > 50);
-	CHECK("ring_lead_near", bots_royale_ring_move_in_seconds(11) == BOTS_ROYALE_MOVE_IN_SECONDS);
+	CHECK("ring_lead_far", bots_royale_ring_move_in_seconds(80) > 50);
+	CHECK("ring_lead_near", bots_royale_ring_move_in_seconds(10) == BOTS_ROYALE_MOVE_IN_SECONDS);
 
 	/* the jump: squads in order along the path, within its middle, each in
 	its own share whatever its random number */
@@ -174,7 +194,7 @@ int main(void)
 	/* a ring's surge: far from where it lands, in well before it; Royale's lead alone, not yet */
 	view = calm(); view.margin_now = 30; view.margin_target = -60; view.seconds_to_move = 45;
 	CHECK("no_move_in_royale_lead", bots_royale_decide(&view) == _bots_royale_decide_default);
-	view.move_in_seconds = bots_royale_ring_move_in_seconds(view.margin_target);
+	view.move_in_seconds = bots_royale_ring_move_in_seconds(72);
 	CHECK("move_in_ring_lead", bots_royale_decide(&view) == _bots_royale_decide_move_in);
 	/* revive: only calm, and not into the beam */
 	view = calm(); view.mate_standing = 0; view.mate_downed = 1; view.mate_distance = 12;
@@ -253,11 +273,20 @@ def test_bots_royale_rules_catch_a_fight_before_the_beam(tmp_path):
 RING_FAULTS = {
     "ring-margin-inward": (("return (float)sqrt(dx * dx + dy * dy) - reach;",
                             "return reach - (float)sqrt(dx * dx + dy * dy);"), "ring_margin_ahead"),
-    "ring-refuge-never-moves": (("\tif (distance < wanted)\n", "\tif (0)\n"), "ring_refuge_away_from_beam"),
-    "ring-refuge-toward-beam": (("\t\t\t*x = beam_x + dx / distance * wanted;", "\t\t\t*x = beam_x - dx / distance * wanted;"),
+    "ring-refuge-never-moves": (("if (distance >= 0.001f)\n\t{\n\t\tbots_royale_refuge_consider",
+                                 "if (0)\n\t{\n\t\tbots_royale_refuge_consider"), "ring_refuge_away_from_beam"),
+    "ring-refuge-toward-beam": (("beam_x + dx / distance * wanted,", "beam_x - dx / distance * wanted,"),
                                 "ring_refuge_away_from_beam"),
-    "ring-lead-royale": (("return run > BOTS_ROYALE_MOVE_IN_SECONDS ? run : BOTS_ROYALE_MOVE_IN_SECONDS;",
-                          "return run * 0.0f + BOTS_ROYALE_MOVE_IN_SECONDS;"), "move_in_ring_lead"),
+    # (the review's fault: the straight way out leaving the land, off to the far corner)
+    "ring-refuge-far-corner": (("*x = best < 1.0e30f ? best_x : far_x;", "*x = far_x;"), "ring_refuge_slides"),
+    # (a refuge in the sea past the land's edge)
+    "ring-refuge-off-land": (("if (distance2 < *best && bots_royale_land_contains(inner, x, y) &&",
+                              "if (distance2 < *best && (bots_royale_land_contains(inner, x, y) || 1) &&"), "ring_refuge_slides"),
+    # (the land's cut corners left uncut)
+    "land-corners-ignored": (("land->limit[index] = corners && corners[index / 2] < corner ? corners[index / 2] : corner;",
+                              "land->limit[index] = corners ? corner : corner;"), "ring_refuge_on_cut_land"),
+    "ring-lead-royale": (("return seconds > BOTS_ROYALE_MOVE_IN_SECONDS ? seconds : BOTS_ROYALE_MOVE_IN_SECONDS;",
+                          "return seconds * 0.0f + BOTS_ROYALE_MOVE_IN_SECONDS;"), "move_in_ring_lead"),
 }
 
 

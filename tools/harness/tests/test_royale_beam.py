@@ -3,7 +3,8 @@ holds, then moves), how far a point is behind it (out of the bounds counts as be
 standing still, and the side drawn from the game's seed; the questions every part asks of it, a line's the bots' old
 answers; and Glassed's ring: its sweep (creeps hold, surges move, the countdown to the next surge, the target where it
 lands), its point off the map from the seed, its questions from each side and a corner, its arc in the bounds, and the
-fire kept off the gulag's players."""
+fire kept off the gulag's players; its reach over the land (a box with its corners cut), the land sweep on b30 (land ahead
+of the fire at each surge, all round), its refuge always on the land and the nearest safe point."""
 
 import re
 import sys
@@ -15,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
-         "ring-questions", "ring-arc", "gulag-no-fire"]
+         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -68,6 +69,20 @@ NEGATIVE_CONTROLS = {
                             "return point->x >= geometry->box.minimum_x - 1000.0f"), "ring-arc"),
     # the span to one side of the box's middle only
     "ring-span-half": (("\t\t*least = MIN(*least, angle);", "\t\t*least = MIN(*least, 0.0f * angle);"), "ring-arc"),
+    # (the land) its cut corners left uncut: the reach to the box's corner
+    "land-corners-uncut": (("land->limit[index] = corners && corners[index / 2] < corner ? corners[index / 2] : corner;",
+                            "land->limit[index] = corners ? corner : corner;"), "land-reach"),
+    # the land's nearest point only ever a corner
+    "land-nearest-corners-only": (("along = length2 > 0.000001f ? bots_royale_clamp(((*x - ax) * dx + (*y - ay) * dy) / length2, "
+                                   "0.0f, 1.0f) : 0.0f;", "along = 0.0f;"), "land-reach"),
+    # the sweep's end short of the land's last corner
+    "sweep-short": (("return geometry->nearest + fraction * (geometry->farthest - geometry->nearest);",
+                     "return geometry->nearest + fraction * 0.9f * (geometry->farthest - geometry->nearest);"), "land-sweep"),
+    # a refuge left off the land
+    "refuge-off-land": (("if (distance2 < *best && bots_royale_land_contains(inner, x, y) &&", "if (distance2 < *best && (bots_royale_land_contains(inner, x, y) || 1) &&"),
+                        "land-refuge"),
+    # the far corner instead of sliding along the edge
+    "refuge-far-corner": (("*x = best < 1.0e30f ? best_x : far_x;", "*x = far_x;"), "land-refuge"),
     # the gulag's players burning
     "gulag-burns": (("return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;",
                      "return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || state == ROYALE_PLAYER_GULAG;"),

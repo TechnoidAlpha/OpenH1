@@ -42,11 +42,10 @@ static struct royale_beam_stage const ring_stages[] =
 };
 #define RING_SURGES ((1L << 1) | (1L << 3) | (1L << 5) | (1L << 7))
 
-/* a ring on the box (-100, -50) .. (100, 150), its point 45 off a side's
-middle or a corner (north, east, south, west, south-west) */
-static struct royale_beam_geometry ring_on(short where)
+/* the share of the way round the box (-100, -50) .. (100, 150) of a point 45
+off a side's middle or a corner (north, east, south, west, south-west) */
+static real ring_share(short where)
 {
-	struct royale_beam_geometry ring = { ROYALE_BEAM_RING, 0, { -100.0f, -50.0f, 100.0f, 150.0f } };
 	/* (the way round from the south side's west end: each side's middle, the
 	south-west corner's quarter circle halfway) */
 	real arc = 0.5f * ROYALE_BEAM_PI * 45.0f;
@@ -54,8 +53,52 @@ static struct royale_beam_geometry ring_on(short where)
 	real along[5] = { 200.0f + 200.0f + 2.0f * arc + 100.0f, 200.0f + arc + 100.0f, 100.0f,
 		2.0f * 200.0f + 200.0f + 3.0f * arc + 100.0f, round - 0.5f * arc };
 
-	royale_beam_ring_place(&ring, 45.0f, along[where] / round);
+	return along[where] / round;
+}
+
+/* a ring on that box, its point there, its land the box itself */
+static struct royale_beam_geometry ring_on(short where)
+{
+	struct royale_beam_geometry ring = { ROYALE_BEAM_RING, 0, { -100.0f, -50.0f, 100.0f, 150.0f } };
+
+	bots_royale_land_from_box(&ring.box, NULL, &ring.land);
+	royale_beam_ring_place(&ring, 45.0f, ring_share(where));
 	return ring;
+}
+
+/* b30 as Glassed has it (port/assets/glassed/b30.toml): the play bounds, and
+the land, a box round the shore with its corners cut; a ring's point at a
+share of the way round */
+static struct royale_beam_geometry b30_ring(real share)
+{
+	static float const corners[4] = { 127.5f, 113.5f, 135.0f, 116.0f };
+	struct royale_beam_geometry ring = { ROYALE_BEAM_RING, 0, { -95.0f, -90.0f, 108.0f, 80.0f } };
+	struct bots_royale_box land = { -80.5f, -80.0f, 102.5f, 76.5f };
+
+	bots_royale_land_from_box(&land, corners, &ring.land);
+	royale_beam_ring_place(&ring, 45.0f, share);
+	return ring;
+}
+
+/* a grid of the land's points, a step apart (count of them) */
+static short land_grid(struct bots_royale_land const *land, real step, real_point2d *points, short most)
+{
+	short count = 0;
+	real x, y;
+
+	for (x = -land->limit[4]; x <= land->limit[0]; x += step)
+	{
+		for (y = -land->limit[6]; y <= land->limit[2]; y += step)
+		{
+			if (count < most && bots_royale_land_contains(land, x, y))
+			{
+				points[count].x = x;
+				points[count].y = y;
+				count++;
+			}
+		}
+	}
+	return count;
 }
 
 /* how far a point is from the box (0 inside) */
@@ -308,6 +351,7 @@ int main(int argc, char **argv)
 
 			CHECK(share >= 0.0f && share < 1.0f && share == royale_beam_ring_share((unsigned long)seed * 7919UL),
 				"seed %ld: the share %f", seed, share);
+			bots_royale_land_from_box(&ring.box, NULL, &ring.land);
 			royale_beam_ring_place(&ring, 45.0f, share);
 			sides[ring.point.y > 150.0f ? 0 : ring.point.x > 100.0f ? 1 : ring.point.y < -50.0f ? 2 : 3]++;
 		}
@@ -410,6 +454,167 @@ int main(int argc, char **argv)
 				inside += in;
 			}
 			CHECK(inside > 20, "place %d: only %d of the arc's points in the box", where, inside);
+		}
+		return 0;
+	}
+	/* a ring's reach over its land, not the box (royale_beam_ring_place,
+	bots_royale_land_*): a land well inside the box, its corners cut; at 0 the
+	fire touches the land's nearest point, at 1 its farthest corner, every
+	other corner behind */
+	CASE("land-reach")
+	{
+		static float const cuts[4] = { 150.0f, 110.0f, 50.0f, 60.0f };
+		struct bots_royale_box land_box = { -60.0f, -20.0f, 70.0f, 120.0f };
+		short where;
+		real x, y;
+
+		for (where = 0; where < 5; where++)
+		{
+			struct royale_beam_geometry ring = ring_on(where);
+			real last = -1.0e9f;
+			short corner;
+
+			bots_royale_land_from_box(&land_box, cuts, &ring.land);
+			royale_beam_ring_place(&ring, 45.0f, ring_share(where));
+			x = ring.point.x;
+			y = ring.point.y;
+			bots_royale_land_nearest(&ring.land, &x, &y);
+			CHECK(bots_royale_land_contains(&ring.land, x, y), "place %d: the land's nearest (%f, %f) off it", where,
+				x, y);
+			CHECK(fabsf(ring.nearest - sqrtf((x - ring.point.x) * (x - ring.point.x) +
+				(y - ring.point.y) * (y - ring.point.y))) < 0.01f && fabsf(royale_beam_margin_at(&ring, 0.0f, x, y)) < 0.01f,
+				"place %d: the reach at 0 (%f) not at the land's nearest point (%f, %f)", where, ring.nearest, x, y);
+			CHECK(ring.nearest > off_box(&ring, ring.point.x, ring.point.y) + 20.0f,
+				"place %d: the reach starts at the box (%f), not the land", where, ring.nearest);
+			/* (no point of the land nearer the beam) */
+			{
+				static real_point2d points[20000];
+				short count = land_grid(&ring.land, 1.0f, points, (short)NUMBEROF(points)), point;
+
+				for (point = 0; point < count; point++)
+				{
+					CHECK(sqrtf((points[point].x - ring.point.x) * (points[point].x - ring.point.x) +
+						(points[point].y - ring.point.y) * (points[point].y - ring.point.y)) >= ring.nearest - 0.01f,
+						"place %d: (%f, %f) of the land nearer the beam than its reach at 0", where, points[point].x,
+						points[point].y);
+				}
+			}
+			for (corner = 0; corner < BOTS_ROYALE_LAND_EDGES; corner++)
+			{
+				real margin;
+
+				bots_royale_land_corner(&ring.land, corner, &x, &y);
+				margin = royale_beam_margin_at(&ring, 1.0f, x, y);
+				CHECK(margin <= 0.01f, "place %d: land corner %d ahead of the whole fire (%f)", where, corner, margin);
+				last = MAX(last, margin);
+			}
+			CHECK(fabsf(last) < 0.01f, "place %d: the land's last corner %f from the fire's edge at 1", where, last);
+		}
+		/* (its corners: the north-east one where x 70 meets x + y 150; one
+		cut wider than the box's corner is the box's) */
+		{
+			struct bots_royale_land land;
+			static float const wide[4] = { 500.0f, 110.0f, 50.0f, 60.0f };
+
+			bots_royale_land_from_box(&land_box, cuts, &land);
+			bots_royale_land_corner(&land, 0, &x, &y);
+			CHECK(near(x, 70.0f) && near(y, 80.0f), "the east and north-east edges meet at (%f, %f)", x, y);
+			bots_royale_land_corner(&land, 1, &x, &y);
+			CHECK(near(x, 30.0f) && near(y, 120.0f), "the north-east and north edges meet at (%f, %f)", x, y);
+			CHECK(!bots_royale_land_contains(&land, 69.0f, 119.0f) && bots_royale_land_contains(&land, 0.0f, 0.0f),
+				"the cut corner on the land");
+			bots_royale_land_from_box(&land_box, wide, &land);
+			bots_royale_land_corner(&land, 0, &x, &y);
+			CHECK(near(x, 70.0f) && near(y, 120.0f), "a cut wider than the corner: (%f, %f)", x, y);
+		}
+		return 0;
+	}
+	/* the land sweep, on b30 as Glassed has it: for ring points all round,
+	nothing of the land burns before the first creep, some is still ahead of
+	the fire when each surge starts and where it lands, up to the last surge's
+	start, and none once the fire's sweep is done */
+	CASE("land-sweep")
+	{
+		static real_point2d points[8000];
+		static real const marks[7] = { 0.20f, 0.50f, 0.56f, 0.68f, 0.74f, 0.855f, 0.90f };
+		short share;
+
+		for (share = 0; share < 200; share++)
+		{
+			struct royale_beam_geometry ring = b30_ring((real)share / 200.0f);
+			short count = land_grid(&ring.land, 2.0f, points, (short)NUMBEROF(points));
+			short mark, point, ahead, behind = 0;
+
+			CHECK(count > 3000, "share %d: %d land points", share, count);
+			for (point = 0; point < count; point++)
+				behind += royale_beam_margin_at(&ring, 0.0f, points[point].x, points[point].y) < -0.01f;
+			CHECK(behind == 0, "share %d: %d land points burning before the creep starts", share, behind);
+			for (mark = 0; mark < 7; mark++)
+			{
+				for (ahead = 0, point = 0; point < count; point++)
+					ahead += royale_beam_margin_at(&ring, marks[mark], points[point].x, points[point].y) > 0.0f;
+				CHECK(ahead > 0, "share %d: no land ahead of the fire at %f", share, marks[mark]);
+			}
+			for (ahead = 0, point = 0; point < count; point++)
+				ahead += royale_beam_margin_at(&ring, 1.0f, points[point].x, points[point].y) > 0.01f;
+			CHECK(ahead == 0, "share %d: %d land points left at the sweep's end", share, ahead);
+		}
+		return 0;
+	}
+	/* a ring's refuge (royale_beam_refuge_at) on b30, from points all over
+	the bounds (the sea's too): always on the land, a little in from its
+	edges; the margin ahead wherever the land has such a point, and the
+	nearest of them (sliding along the edge, not off to the far corner) */
+	CASE("land-refuge")
+	{
+		static real_point2d points[8000];
+		static real_point2d safe[8000];
+		static real const fractions[4] = { 0.3f, 0.6f, 0.85f, 0.95f };
+		short share, fraction;
+
+		for (share = 0; share < 20; share++)
+		{
+			struct royale_beam_geometry ring = b30_ring((real)share / 20.0f + 0.013f);
+			struct bots_royale_land inner;
+			short count;
+
+			bots_royale_land_inset(&ring.land, 4.0f, &inner);
+			count = land_grid(&inner, 2.0f, points, (short)NUMBEROF(points));
+			for (fraction = 0; fraction < 4; fraction++)
+			{
+				short safe_count = 0, point;
+				real sx, sy;
+
+				for (point = 0; point < count; point++)
+				{
+					if (royale_beam_margin_at(&ring, fractions[fraction], points[point].x, points[point].y) >= 20.0f)
+						safe[safe_count++] = points[point];
+				}
+				for (sx = -95.0f; sx <= 108.0f; sx += 20.0f)
+				{
+					for (sy = -90.0f; sy <= 80.0f; sy += 20.0f)
+					{
+						real x = sx, y = sy, nearest = 1.0e9f, moved;
+
+						royale_beam_refuge_at(&ring, fractions[fraction], 20.0f, &x, &y);
+						CHECK(bots_royale_land_contains(&inner, x, y), "share %d, %f, from (%f, %f): the refuge (%f, %f) "
+							"off the land", share, fractions[fraction], sx, sy, x, y);
+						if (!safe_count)
+							continue;
+						for (point = 0; point < safe_count; point++)
+						{
+							nearest = MIN(nearest, sqrtf((safe[point].x - sx) * (safe[point].x - sx) +
+								(safe[point].y - sy) * (safe[point].y - sy)));
+						}
+						moved = sqrtf((x - sx) * (x - sx) + (y - sy) * (y - sy));
+						CHECK(royale_beam_margin_at(&ring, fractions[fraction], x, y) >= 19.99f,
+							"share %d, %f, from (%f, %f): the refuge (%f, %f) only %f ahead", share, fractions[fraction],
+							sx, sy, x, y, royale_beam_margin_at(&ring, fractions[fraction], x, y));
+						CHECK(moved <= nearest + 1.5f, "share %d, %f, from (%f, %f): the refuge (%f, %f) %f away, safe "
+							"ground %f away", share, fractions[fraction], sx, sy, x, y, moved, nearest);
+					}
+				}
+			}
 		}
 		return 0;
 	}

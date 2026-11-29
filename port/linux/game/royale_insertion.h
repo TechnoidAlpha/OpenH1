@@ -72,9 +72,14 @@ and how fast it is reached (world units a second, a second) */
 #define ROYALE_INSERTION_EXIT_CARRY 0.5f
 /* a redeploy's height above the ground's top, and its margin inside the safe area */
 #define ROYALE_INSERTION_REDEPLOY_MARGIN 8.0f
-/* (a ring's redeploy) the draws over the play area for a point ahead of the
-next surge, before the beam's safe point is taken */
+/* (a ring's redeploy) the draws among the loot spots for one ahead of the
+next surge, before the spot farthest ahead is taken */
 #define ROYALE_INSERTION_RING_TRIES 8
+
+/* (a ring's redeploy) of count loot spots, each margins ahead of where the
+next surge lands: the first drawn (draws, each 0 to 1, a spot's share) that
+is ROYALE_INSERTION_REDEPLOY_MARGIN ahead, else the one farthest ahead */
+short royale_insertion_ring_spot(real const *margins, short count, real const *draws, short draw_count);
 
 /* a path across the play area: from a direction drawn from *seed, through a
 point near its middle, beyond its edges by the margin, at height */

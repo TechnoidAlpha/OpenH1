@@ -221,6 +221,28 @@ static void case_safe(void)
 	}
 }
 
+/* (a ring's redeploy, royale_insertion_ring_spot) always one of the island's
+loot spots, land every one: the first drawn far enough ahead of where the
+next surge lands, else the one farthest ahead (never a draw behind it) */
+static void case_ring_spot(void)
+{
+	real margins[10] = { -30.0f, -5.0f, 7.9f, 25.0f, -12.0f, 8.0f, 40.0f, -1.0f, 3.0f, 0.0f };
+	real behind[4] = { -30.0f, -5.0f, -2.0f, -40.0f };
+	real draws[3] = { 0.05f, 0.25f, 0.55f };
+	real misses[3] = { 0.0f, 0.12f, 0.95f };
+	short spot;
+
+	/* (spots 0, 2: short of the margin; 5: just at it) */
+	spot = royale_insertion_ring_spot(margins, 10, draws, 3);
+	CHECK(spot == 5, "the first drawn spot ahead is 5, not %d", spot);
+	spot = royale_insertion_ring_spot(margins, 10, misses, 3);
+	CHECK(spot == 6, "none drawn ahead: the farthest ahead is 6, not %d", spot);
+	spot = royale_insertion_ring_spot(behind, 4, misses, 3);
+	CHECK(spot == 2, "all behind: the least behind is 2, not %d", spot);
+	spot = royale_insertion_ring_spot(margins, 10, draws, 0);
+	CHECK(spot == 6, "no draws: the farthest ahead is 6, not %d", spot);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -232,6 +254,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "air")) case_air();
 	else if (!strcmp(name, "landed")) case_landed();
 	else if (!strcmp(name, "safe")) case_safe();
+	else if (!strcmp(name, "ring-spot")) case_ring_spot();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);

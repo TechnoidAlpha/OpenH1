@@ -353,6 +353,26 @@ void royale_insertion_redeploy_point(struct royale_bounds const *safe, real heig
 	point->z = height;
 }
 
+short royale_insertion_ring_spot(real const *margins, short count, real const *draws, short draw_count)
+{
+	short index;
+	short best = 0;
+
+	for (index = 0; index < draw_count; index++)
+	{
+		short spot = (short)PIN((short)(draws[index] * (real)count), 0, count - 1);
+
+		if (margins[spot] >= ROYALE_INSERTION_REDEPLOY_MARGIN)
+			return spot;
+	}
+	for (index = 1; index < count; index++)
+	{
+		if (margins[index] > margins[best])
+			best = index;
+	}
+	return best;
+}
+
 /* ---------- the game */
 
 static boolean insertion_authority(void)
@@ -1087,18 +1107,30 @@ void royale_insertion_redeploy(long player_index)
 		royale_insertion_start(royale_map_config_get());
 	if (royale_beam_shape() == ROYALE_BEAM_RING)
 	{
-		short tries;
+		struct royale_map_config const *config = royale_map_config_get();
+		real margins[ROYALE_MAXIMUM_LOOT_SPOTS];
+		real draws[ROYALE_INSERTION_RING_TRIES];
+		short index;
 
-		/* (a ring's safe ground is no box: a few draws over the bounds for
-		one ahead of where the next surge lands, else the beam's safe point) */
-		for (tries = 0; tries < ROYALE_INSERTION_RING_TRIES; tries++)
+		/* (a ring's safe ground is no box, and the bounds reach out to sea: a
+		few draws among the island's loot spots, land every one, for one ahead
+		of where the next surge lands, else the spot farthest ahead of it) */
+		point.z = insertion.height;
+		for (index = 0; index < ROYALE_INSERTION_RING_TRIES; index++)
+			draws[index] = real_seed_random_range(&insertion.seed, 0.0f, 1.0f);
+		if (config && config->loot_spot_count > 0)
+		{
+			for (index = 0; index < config->loot_spot_count; index++)
+				margins[index] = royale_beam_margin(&config->loot_spots[index].position, TRUE);
+			index = royale_insertion_ring_spot(margins, config->loot_spot_count, draws, ROYALE_INSERTION_RING_TRIES);
+			point.x = config->loot_spots[index].position.x;
+			point.y = config->loot_spots[index].position.y;
+		}
+		else
 		{
 			royale_insertion_redeploy_point(&insertion.bounds, insertion.height, &insertion.seed, &point);
-			if (royale_beam_margin(&point, TRUE) >= ROYALE_INSERTION_REDEPLOY_MARGIN)
-				break;
-		}
-		if (tries == ROYALE_INSERTION_RING_TRIES)
 			royale_beam_refuge(TRUE, ROYALE_INSERTION_REDEPLOY_MARGIN, &point.x, &point.y);
+		}
 	}
 	else
 	{

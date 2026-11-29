@@ -145,6 +145,8 @@ static real bots_royale_margin(real_point3d const *point, boolean target)
 	return royale_beam_margin(point, target);
 }
 
+static void bots_royale_refuge_point(real_point3d const *position, real_point3d *point);
+
 static struct bots_royale_bot *bots_royale_bot(long bot_index)
 {
 	struct bots_royale_bot *bot;
@@ -340,7 +342,19 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 			landing_x = position.x;
 			landing_y = position.y;
 		}
-		royale_beam_refuge(TRUE, BOTS_ROYALE_REFUGE_MARGIN, &landing_x, &landing_y);
+		if (royale_beam_shape() == ROYALE_BEAM_RING)
+		{
+			/* (a ring's: on the land, a loot spot near if there is one) */
+			real_point3d landing = position, refuge;
+
+			landing.x = landing_x;
+			landing.y = landing_y;
+			bots_royale_refuge_point(&landing, &refuge);
+			landing_x = refuge.x;
+			landing_y = refuge.y;
+		}
+		else
+			royale_beam_refuge(TRUE, BOTS_ROYALE_REFUGE_MARGIN, &landing_x, &landing_y);
 		bots_royale_fall_steer(position.x, position.y, landing_x, landing_y, &yaw, &throttle);
 		control->yaw = yaw;
 		control->pitch = -0.8f;
@@ -422,6 +436,8 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	real_point3d mate_position;
 	boolean mate_found;
 	long ticks_to_move;
+	real_point3d refuge;
+	boolean have_refuge = FALSE;
 
 	csmemset(goal, 0, sizeof(*goal));
 	goal->decision = _bots_royale_decide_default;
@@ -434,9 +450,14 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	ticks_to_move = royale_beam_ticks_to_move();
 	view.beam_moving = royale_beam_side() >= 0 && ticks_to_move <= 0;
 	view.seconds_to_move = bots_royale_seconds(ticks_to_move);
-	/* (a ring's surge outruns a bot: in as early as its run from here takes) */
-	if (royale_beam_shape() == ROYALE_BEAM_RING)
-		view.move_in_seconds = bots_royale_ring_move_in_seconds(view.margin_target);
+	/* (a ring's surge outruns a bot: in as early as its run from here to the
+	refuge it would run to takes) */
+	if (royale_beam_shape() == ROYALE_BEAM_RING && view.margin_target < BOTS_ROYALE_MOVE_IN_MARGIN)
+	{
+		bots_royale_refuge_point(position, &refuge);
+		have_refuge = TRUE;
+		view.move_in_seconds = bots_royale_ring_move_in_seconds(bots_royale_distance2d(position, &refuge));
+	}
 	mate = royale_squadmate_of(player_index);
 	mate_found = mate != NONE && bots_royale_player_position(mate, &mate_position);
 	if (mate_found)
@@ -456,7 +477,10 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	{
 	case _bots_royale_decide_flee_beam:
 	case _bots_royale_decide_move_in:
-		bots_royale_refuge_point(position, &goal->point);
+		if (have_refuge)
+			goal->point = refuge;
+		else
+			bots_royale_refuge_point(position, &goal->point);
 		break;
 	case _bots_royale_decide_revive:
 	{

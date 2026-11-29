@@ -93,51 +93,213 @@ float bots_royale_ring_margin(float beam_x, float beam_y, float reach, float x, 
 	return (float)sqrt(dx * dx + dy * dy) - reach;
 }
 
-void bots_royale_ring_refuge(float beam_x, float beam_y, float reach, struct bots_royale_box const *box, float margin,
+/* (the land's edges' outward ways, east first, counterclockwise: unit
+length or a diagonal's root two) */
+static float const bots_royale_land_way_x[BOTS_ROYALE_LAND_EDGES] = { 1.0f, 1.0f, 0.0f, -1.0f, -1.0f, -1.0f, 0.0f, 1.0f };
+static float const bots_royale_land_way_y[BOTS_ROYALE_LAND_EDGES] = { 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, -1.0f, -1.0f, -1.0f };
+
+void bots_royale_land_from_box(struct bots_royale_box const *box, float const *corners, struct bots_royale_land *land)
+{
+	short index;
+
+	land->limit[0] = box->maximum_x;
+	land->limit[2] = box->maximum_y;
+	land->limit[4] = -box->minimum_x;
+	land->limit[6] = -box->minimum_y;
+	/* (a diagonal edge between two sides: no wider than their corner) */
+	for (index = 1; index < BOTS_ROYALE_LAND_EDGES; index += 2)
+	{
+		float corner = land->limit[index - 1] + land->limit[(index + 1) % BOTS_ROYALE_LAND_EDGES];
+
+		land->limit[index] = corners && corners[index / 2] < corner ? corners[index / 2] : corner;
+	}
+}
+
+void bots_royale_land_inset(struct bots_royale_land const *land, float inset, struct bots_royale_land *inner)
+{
+	short index;
+
+	for (index = 0; index < BOTS_ROYALE_LAND_EDGES; index += 2)
+		inner->limit[index] = land->limit[index] - inset;
+	/* (a diagonal drawn in as far, no wider than the sides' corner) */
+	for (index = 1; index < BOTS_ROYALE_LAND_EDGES; index += 2)
+	{
+		float corner = inner->limit[index - 1] + inner->limit[(index + 1) % BOTS_ROYALE_LAND_EDGES];
+		float limit = land->limit[index] - inset * 1.41421356f;
+
+		inner->limit[index] = limit < corner ? limit : corner;
+	}
+}
+
+void bots_royale_land_corner(struct bots_royale_land const *land, short index, float *x, float *y)
+{
+	short next = (short)((index + 1) % BOTS_ROYALE_LAND_EDGES);
+	float ax = bots_royale_land_way_x[index], ay = bots_royale_land_way_y[index];
+	float bx = bots_royale_land_way_x[next], by = bots_royale_land_way_y[next];
+	float determinant = ax * by - ay * bx;
+
+	/* (where the two edges' lines cross) */
+	*x = (land->limit[index] * by - ay * land->limit[next]) / determinant;
+	*y = (ax * land->limit[next] - land->limit[index] * bx) / determinant;
+}
+
+int bots_royale_land_contains(struct bots_royale_land const *land, float x, float y)
+{
+	short index;
+
+	for (index = 0; index < BOTS_ROYALE_LAND_EDGES; index++)
+	{
+		if (bots_royale_land_way_x[index] * x + bots_royale_land_way_y[index] * y > land->limit[index] + 0.001f)
+			return 0;
+	}
+	return 1;
+}
+
+void bots_royale_land_nearest(struct bots_royale_land const *land, float *x, float *y)
+{
+	float best_x = *x, best_y = *y, best = 1.0e30f;
+	short index;
+
+	if (bots_royale_land_contains(land, *x, *y))
+		return;
+	/* (off it: the nearest point of its edges, each from the corner before
+	it to its own) */
+	for (index = 0; index < BOTS_ROYALE_LAND_EDGES; index++)
+	{
+		float ax, ay, bx, by, dx, dy, length2, along, px, py, distance2;
+
+		bots_royale_land_corner(land, (short)((index + BOTS_ROYALE_LAND_EDGES - 1) % BOTS_ROYALE_LAND_EDGES), &ax, &ay);
+		bots_royale_land_corner(land, index, &bx, &by);
+		dx = bx - ax;
+		dy = by - ay;
+		length2 = dx * dx + dy * dy;
+		along = length2 > 0.000001f ? bots_royale_clamp(((*x - ax) * dx + (*y - ay) * dy) / length2, 0.0f, 1.0f) : 0.0f;
+		px = ax + along * dx;
+		py = ay + along * dy;
+		distance2 = (px - *x) * (px - *x) + (py - *y) * (py - *y);
+		if (distance2 < best)
+		{
+			best = distance2;
+			best_x = px;
+			best_y = py;
+		}
+	}
+	*x = best_x;
+	*y = best_y;
+}
+
+void bots_royale_land_reach(struct bots_royale_land const *land, float from_x, float from_y, float *nearest,
+	float *farthest)
+{
+	float x = from_x, y = from_y;
+	short index;
+
+	bots_royale_land_nearest(land, &x, &y);
+	*nearest = (float)sqrt((x - from_x) * (x - from_x) + (y - from_y) * (y - from_y));
+	*farthest = 0.0f;
+	for (index = 0; index < BOTS_ROYALE_LAND_EDGES; index++)
+	{
+		float distance;
+
+		bots_royale_land_corner(land, index, &x, &y);
+		distance = (float)sqrt((x - from_x) * (x - from_x) + (y - from_y) * (y - from_y));
+		if (distance > *farthest)
+			*farthest = distance;
+	}
+}
+
+/* (a ring's refuge) a candidate point: kept if on the land, the margin ahead
+and nearer where the bot stands than the best so far */
+static void bots_royale_refuge_consider(struct bots_royale_land const *inner, float beam_x, float beam_y, float wanted,
+	float from_x, float from_y, float x, float y, float *best, float *best_x, float *best_y)
+{
+	float distance2 = (x - from_x) * (x - from_x) + (y - from_y) * (y - from_y);
+
+	if (distance2 < *best && bots_royale_land_contains(inner, x, y) &&
+		(x - beam_x) * (x - beam_x) + (y - beam_y) * (y - beam_y) >= (wanted - 0.005f) * (wanted - 0.005f))
+	{
+		*best = distance2;
+		*best_x = x;
+		*best_y = y;
+	}
+}
+
+void bots_royale_ring_refuge(float beam_x, float beam_y, float reach, struct bots_royale_land const *land, float margin,
 	float *x, float *y)
 {
-	float least_x = box->minimum_x + BOTS_ROYALE_EDGE, most_x = box->maximum_x - BOTS_ROYALE_EDGE;
-	float least_y = box->minimum_y + BOTS_ROYALE_EDGE, most_y = box->maximum_y - BOTS_ROYALE_EDGE;
+	struct bots_royale_land inner;
+	float from_x = *x, from_y = *y;
 	float dx = *x - beam_x, dy = *y - beam_y;
 	float distance = (float)sqrt(dx * dx + dy * dy);
 	float wanted = reach + margin;
+	float best = 1.0e30f, best_x = 0.0f, best_y = 0.0f, farthest = -1.0e30f, far_x = 0.0f, far_y = 0.0f;
+	short index;
 
+	bots_royale_land_inset(land, BOTS_ROYALE_EDGE, &inner);
+	/* (where it stands, if on the land and the margin ahead) */
+	bots_royale_refuge_consider(&inner, beam_x, beam_y, wanted, from_x, from_y, from_x, from_y, &best, &best_x, &best_y);
+	if (best < 1.0e30f)
+		return;
 	/* (straight away from the beam, out to the margin; standing on the beam's
-	point, toward the box's middle) */
-	if (distance < wanted)
+	point, toward the land's middle) */
+	if (distance < 0.001f)
 	{
-		if (distance < 0.001f)
-		{
-			dx = 0.5f * (box->minimum_x + box->maximum_x) - beam_x;
-			dy = 0.5f * (box->minimum_y + box->maximum_y) - beam_y;
-			distance = (float)sqrt(dx * dx + dy * dy);
-		}
-		if (distance >= 0.001f)
-		{
-			*x = beam_x + dx / distance * wanted;
-			*y = beam_y + dy / distance * wanted;
-		}
+		dx = 0.5f * (inner.limit[0] - inner.limit[4]) - beam_x;
+		dy = 0.5f * (inner.limit[2] - inner.limit[6]) - beam_y;
+		distance = (float)sqrt(dx * dx + dy * dy);
 	}
-	*x = bots_royale_clamp(*x, least_x, most_x);
-	*y = bots_royale_clamp(*y, least_y, most_y);
-	/* (the box's edge in the way: its far corner from the beam, pulled in,
-	if that is further ahead) */
-	if (bots_royale_ring_margin(beam_x, beam_y, reach, *x, *y) < margin)
+	if (distance >= 0.001f)
 	{
-		float far_x = fabs(box->maximum_x - beam_x) >= fabs(box->minimum_x - beam_x) ?
-			box->maximum_x - margin : box->minimum_x + margin;
-		float far_y = fabs(box->maximum_y - beam_y) >= fabs(box->minimum_y - beam_y) ?
-			box->maximum_y - margin : box->minimum_y + margin;
+		bots_royale_refuge_consider(&inner, beam_x, beam_y, wanted, from_x, from_y, beam_x + dx / distance * wanted,
+			beam_y + dy / distance * wanted, &best, &best_x, &best_y);
+	}
+	/* (the land's edge in the way: sliding along it, the nearest of its
+	points the margin ahead, the edges' own nearest to where it stands, where
+	the ring's circle crosses them, and their corners; with none, the corner
+	farthest from the beam) */
+	for (index = 0; index < BOTS_ROYALE_LAND_EDGES; index++)
+	{
+		float ax, ay, bx, by, ex, ey, fx, fy, a, b, c, root, length2, along;
+		short end;
 
-		far_x = bots_royale_clamp(far_x, least_x, most_x);
-		far_y = bots_royale_clamp(far_y, least_y, most_y);
-		if (bots_royale_ring_margin(beam_x, beam_y, reach, far_x, far_y) >
-			bots_royale_ring_margin(beam_x, beam_y, reach, *x, *y))
+		bots_royale_land_corner(&inner, (short)((index + BOTS_ROYALE_LAND_EDGES - 1) % BOTS_ROYALE_LAND_EDGES), &ax, &ay);
+		bots_royale_land_corner(&inner, index, &bx, &by);
+		if (bots_royale_ring_margin(beam_x, beam_y, reach, bx, by) > farthest)
 		{
-			*x = far_x;
-			*y = far_y;
+			farthest = bots_royale_ring_margin(beam_x, beam_y, reach, bx, by);
+			far_x = bx;
+			far_y = by;
+		}
+		bots_royale_refuge_consider(&inner, beam_x, beam_y, wanted, from_x, from_y, bx, by, &best, &best_x, &best_y);
+		ex = bx - ax;
+		ey = by - ay;
+		length2 = ex * ex + ey * ey;
+		if (length2 < 0.000001f)
+			continue;
+		along = bots_royale_clamp(((from_x - ax) * ex + (from_y - ay) * ey) / length2, 0.0f, 1.0f);
+		bots_royale_refuge_consider(&inner, beam_x, beam_y, wanted, from_x, from_y, ax + along * ex, ay + along * ey,
+			&best, &best_x, &best_y);
+		/* (the circle wanted from the beam across the edge from a to b) */
+		fx = ax - beam_x;
+		fy = ay - beam_y;
+		a = length2;
+		b = 2.0f * (fx * ex + fy * ey);
+		c = fx * fx + fy * fy - wanted * wanted;
+		if (b * b - 4.0f * a * c < 0.0f)
+			continue;
+		root = (float)sqrt(b * b - 4.0f * a * c);
+		for (end = 0; end < 2; end++)
+		{
+			along = (-b + (end ? root : -root)) / (2.0f * a);
+			if (along >= 0.0f && along <= 1.0f)
+			{
+				bots_royale_refuge_consider(&inner, beam_x, beam_y, wanted, from_x, from_y, ax + along * ex,
+					ay + along * ey, &best, &best_x, &best_y);
+			}
 		}
 	}
+	*x = best < 1.0e30f ? best_x : far_x;
+	*y = best < 1.0e30f ? best_y : far_y;
 }
 
 float bots_royale_jump_fraction(short rank, short count, float random)
@@ -251,11 +413,11 @@ void bots_royale_fall_steer(float x, float y, float to_x, float to_y, float *yaw
 	*throttle = bots_royale_clamp(distance / 4.0f, 0.0f, 1.0f);
 }
 
-float bots_royale_ring_move_in_seconds(float margin_target)
+float bots_royale_ring_move_in_seconds(float run)
 {
-	float run = (BOTS_ROYALE_MOVE_IN_MARGIN - margin_target) / BOTS_ROYALE_RUN_SPEED * 1.5f + 10.0f;
+	float seconds = run / BOTS_ROYALE_RUN_SPEED * 1.5f + 10.0f;
 
-	return run > BOTS_ROYALE_MOVE_IN_SECONDS ? run : BOTS_ROYALE_MOVE_IN_SECONDS;
+	return seconds > BOTS_ROYALE_MOVE_IN_SECONDS ? seconds : BOTS_ROYALE_MOVE_IN_SECONDS;
 }
 
 short bots_royale_decide(struct bots_royale_view const *view)

@@ -303,7 +303,7 @@ static short royale_beam_choose_side(
 these of the beam's own) */
 
 /* the fire's shape: a line from a side across the box, or a ring grown out
-from a point off it, its reach (world units from the point) from the box's
+from a point off it, its reach (world units from the point) from the land's
 nearest edge at 0 to its farthest corner at 1 */
 struct royale_beam_geometry
 {
@@ -313,6 +313,7 @@ struct royale_beam_geometry
 	real_point2d point; /* a ring's */
 	real nearest;
 	real farthest;
+	struct bots_royale_land land; /* a ring's: Glassed's land (the box, if none) */
 };
 
 /* a ring's reach at a fraction of its sweep */
@@ -338,7 +339,8 @@ static real royale_beam_ring_share(
 
 /* a ring's point at a share of the way round the box, distance beyond it:
 the box's sides and a quarter circle round each corner, from the south side's
-west end eastward, counterclockwise; its reach's ends worked out */
+west end eastward, counterclockwise; its reach's ends worked out over the
+land */
 static void royale_beam_ring_place(
 	struct royale_beam_geometry *geometry,
 	real distance,
@@ -351,8 +353,6 @@ static void royale_beam_ring_place(
 	real along = PIN(share, 0.0f, 1.0f) * 2.0f * (width + depth + 2.0f * arc);
 	real angle = NONE;
 	real_point2d corner;
-	real dx, dy;
-	short index;
 
 	if (along < width)
 	{
@@ -400,17 +400,9 @@ static void royale_beam_ring_place(
 		geometry->point.x = corner.x + distance * cosf(angle);
 		geometry->point.y = corner.y + distance * sinf(angle);
 	}
-	/* (its reach: 0 the box's nearest edge, 1 its farthest corner) */
-	dx = MAX(MAX(box->minimum_x - geometry->point.x, geometry->point.x - box->maximum_x), 0.0f);
-	dy = MAX(MAX(box->minimum_y - geometry->point.y, geometry->point.y - box->maximum_y), 0.0f);
-	geometry->nearest = sqrtf(dx * dx + dy * dy);
-	geometry->farthest = 0.0f;
-	for (index = 0; index < 4; index++)
-	{
-		dx = (index & 1 ? box->maximum_x : box->minimum_x) - geometry->point.x;
-		dy = (index & 2 ? box->maximum_y : box->minimum_y) - geometry->point.y;
-		geometry->farthest = MAX(geometry->farthest, sqrtf(dx * dx + dy * dy));
-	}
+	/* (its reach: 0 the land's nearest edge, 1 its farthest corner) */
+	bots_royale_land_reach(&geometry->land, geometry->point.x, geometry->point.y, &geometry->nearest,
+		&geometry->farthest);
 }
 
 /* the directions (radians) from a ring's point that cross the box: from the
@@ -479,7 +471,7 @@ static real royale_beam_margin_at(
 }
 
 /* the point nearest (x, y) at least margin ahead of the fire at a fraction,
-inside the box */
+inside the box (a ring's: on the land) */
 static void royale_beam_refuge_at(
 	struct royale_beam_geometry const *geometry,
 	real fraction,
@@ -490,7 +482,7 @@ static void royale_beam_refuge_at(
 	if (geometry->shape == ROYALE_BEAM_RING)
 	{
 		bots_royale_ring_refuge(geometry->point.x, geometry->point.y, royale_beam_ring_reach(geometry, fraction),
-			&geometry->box, margin, x, y);
+			&geometry->land, margin, x, y);
 		return;
 	}
 	bots_royale_beam_refuge(geometry->side, fraction, &geometry->box, margin, x, y);
@@ -802,6 +794,21 @@ void royale_beam_start(
 			middles[ROYALE_SIDE_WEST] = 2.0f * width + depth + 3.0f * arc + 0.5f * depth;
 			share = middles[atoi(side_text) & 3] / round;
 		}
+		/* (the land the reach is measured over: Glassed's, else the bounds) */
+		{
+			struct bots_royale_box land_box = *box;
+			boolean corners = glassed->land_corners[0] != 0.0f || glassed->land_corners[1] != 0.0f ||
+				glassed->land_corners[2] != 0.0f || glassed->land_corners[3] != 0.0f;
+
+			if (glassed->land_maximum[0] > glassed->land_minimum[0])
+			{
+				land_box.minimum_x = glassed->land_minimum[0];
+				land_box.minimum_y = glassed->land_minimum[1];
+				land_box.maximum_x = glassed->land_maximum[0];
+				land_box.maximum_y = glassed->land_maximum[1];
+			}
+			bots_royale_land_from_box(&land_box, corners ? glassed->land_corners : NULL, &royale_beam.geometry.land);
+		}
 		royale_beam_ring_place(&royale_beam.geometry, glassed->ring_distance, share);
 		royale_beam.surges = glassed->surge_stages & ((1L << royale_beam.stage_count) - 1);
 		for (index = 0; index < royale_beam.stage_count; index++)
@@ -846,12 +853,17 @@ void royale_beam_start(
 	royale_beam.running = TRUE;
 	if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
 	{
+		struct bots_royale_land const *land = &royale_beam.geometry.land;
+
 		royale_beam_ring_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.surges,
 			royale_beam.ticks_per_second, 0, &royale_beam.status);
 		platform_log("royale beam: a ring from (%.1f, %.1f), %.0f beyond the bounds, reach %.1f .. %.1f; "
 			"%d stages, %d surges, the gulag closing at surge %d", royale_beam.geometry.point.x,
 			royale_beam.geometry.point.y, glassed->ring_distance, royale_beam.geometry.nearest,
 			royale_beam.geometry.farthest, royale_beam.stage_count, royale_beam.surge_count, royale_beam.gulag_surge);
+		platform_log("royale beam: the land x %.1f .. %.1f, y %.1f .. %.1f, its corners cut at x+y %.1f, -x+y %.1f, "
+			"-x-y %.1f, x-y %.1f", -land->limit[4], land->limit[0], -land->limit[6], land->limit[2], land->limit[1],
+			land->limit[3], land->limit[5], land->limit[7]);
 	}
 	else
 	{
@@ -923,6 +935,10 @@ real royale_beam_depth(
 {
 	if (!royale_beam_sweeping())
 		return -1.0e9f;
+	/* (a ring's sweep done takes everything: the sea past the land's last
+	corner too) */
+	if (royale_beam.geometry.shape == ROYALE_BEAM_RING && royale_beam.status.front >= 1.0f)
+		return BOTS_ROYALE_NO_BEAM;
 	return royale_beam_shape_depth(royale_beam.status.front, point->x, point->y);
 }
 
