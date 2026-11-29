@@ -10857,16 +10857,17 @@ void d3d8_vertex_buffers_registered(const void *first, long count, unsigned long
 
 	if (!first || count <= 0)
 		return;
+	/* (one map's tags and one structure are loaded at a time: a map's tags
+	replace every table, a structure's the structure's before, whether or
+	not they were let go, as a map closed whole is not) */
 	for (index = 0; index < VERTEX_TABLES; index++)
 	{
-		if (vertex_tables[index].first == first ||
-			(vertex_tables[index].first && vertex_tables[index].owner == (uint32_t)owner &&
-				vertex_tables[index].part == (uint32_t)part))
-		{
-			free_slot = index;
-			break;
-		}
-		if (free_slot < 0 && !vertex_tables[index].first)
+		if (vertex_tables[index].first == first || !part || vertex_tables[index].part == (uint32_t)part)
+			memset(&vertex_tables[index], 0, sizeof(vertex_tables[index]));
+	}
+	for (index = 0; index < VERTEX_TABLES && free_slot < 0; index++)
+	{
+		if (!vertex_tables[index].first)
 			free_slot = index;
 	}
 	if (free_slot < 0)
