@@ -384,6 +384,18 @@ short royale_winning_squad(
 		royale.rules.winner : NONE;
 }
 
+short royale_round_drawn(
+	void)
+{
+	return royale_active() ? royale_rules_drawn(&royale.rules) : 0;
+}
+
+boolean royale_squad_drew(
+	short squad)
+{
+	return royale_round_drawn() > 0 && squad != NONE && royale_squad_placement(squad) == 1;
+}
+
 struct royale_map_config const *royale_map_config_get(
 	void)
 {
@@ -468,6 +480,7 @@ static void royale_settings_build(
 	/* (Glassed's rules) */
 	royale.settings.no_downs = royale_glassed();
 	royale.settings.squad_size = royale_glassed() && options->glassed_squad == 1 ? 1 : ROYALE_RULES_SQUAD_SIZE;
+	royale.settings.draws = royale_glassed();
 }
 
 /* the map's name without its folders ("levels\b30\b30": "b30") */
@@ -927,6 +940,35 @@ boolean royale_winners_label(
 	wchar_t names[2][16];
 	short seat;
 
+	/* (a draw: every player of the squads that shared it) */
+	if (royale_active() && royale_round_drawn() && count >= 2)
+	{
+		short length = 0;
+
+		usnprintf(text, count - 1, L"DRAW:");
+		text[count - 1] = 0;
+		for (squad = 0; squad < royale_squad_count(); squad++)
+		{
+			if (!royale_squad_drew(squad))
+				continue;
+			for (seat = 0; seat < 2; seat++)
+			{
+				struct player_datum *player = player_try_and_get(royale_squad_member(squad, seat));
+				short index;
+
+				if (!player)
+					continue;
+				for (index = 0; index < (short)NUMBEROF(player->name) && index < 15 && player->name[index]; index++)
+					names[0][index] = player->name[index];
+				names[0][index] = 0;
+				for (length = 0; length < count - 1 && text[length]; length++)
+					;
+				usnprintf(text + length, count - 1 - length, L"%s%s", length > 5 ? L", " : L" ", names[0]);
+				text[count - 1] = 0;
+			}
+		}
+		return TRUE;
+	}
 	if (!royale_active() || squad == NONE || count < 2)
 		return FALSE;
 	for (seat = 0; seat < 2; seat++)

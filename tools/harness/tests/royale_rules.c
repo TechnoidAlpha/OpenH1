@@ -340,6 +340,115 @@ static void case_solos(void)
 		CHECK(rules.slots[slot].squad == royale_squads[slot], "slot %ld drew another squad of two", slot);
 }
 
+/* a game of count Glassed players (squads of size, its draws on), past the
+lobby */
+static void start_glassed(struct royale_rules_settings *glassed, long count, short size)
+{
+	long slot;
+
+	*glassed = settings;
+	glassed->no_downs = TRUE;
+	glassed->squad_size = size;
+	glassed->draws = TRUE;
+	royale_rules_reset(&rules);
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+		revivers[slot] = NONE;
+	gulag_takes = 0;
+	for (slot = 0; slot < count; slot++)
+		royale_rules_join(&rules, slot);
+	while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		royale_rules_tick(&rules, glassed, revivers, events, 77, gulag);
+	royale_rules_tick(&rules, glassed, revivers, events, 77, gulag);
+}
+
+/* every slot of a squad dies now (no killer: the fire's) */
+static void squad_dies(struct royale_rules_settings const *glassed, short squad)
+{
+	long slot;
+
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		if (rules.slots[slot].squad == squad && !royale_rules_out(rules.slots[slot].state))
+			royale_rules_died(&rules, glassed, slot, NONE, gulag);
+	}
+}
+
+/* Glassed's draw, two squads: the last two out on the same tick share the
+round (results, no winner, both placed first, each told so), the second
+death heard, not ignored; out on two ticks, the later wins as ever. Royale's
+rule, the same deaths, a winner (the first death decides it) */
+static void case_draw_two(void)
+{
+	struct royale_rules_settings glassed;
+	struct royale_rules_settings royale;
+
+	start_glassed(&glassed, 4, 1);
+	squad_dies(&glassed, 0);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	squad_dies(&glassed, 1);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.placement[0] == 4 && rules.placement[1] == 3 && rules.phase == ROYALE_RULES_PHASE_ENDGAME,
+		"two out on their own ticks placed %d and %d, phase %d", rules.placement[0], rules.placement[1], rules.phase);
+	squad_dies(&glassed, 2);
+	squad_dies(&glassed, 3);
+	CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "the round decided before the tick's deaths were all heard");
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE, "the last two out together: phase "
+		"%d, winner %d", rules.phase, rules.winner);
+	CHECK(rules.placement[2] == 1 && rules.placement[3] == 1, "the last two placed %d and %d", rules.placement[2],
+		rules.placement[3]);
+	CHECK(royale_rules_drawn(&rules) == 2, "%d squads drew, not 2", royale_rules_drawn(&rules));
+	/* (out on two ticks: the later wins) */
+	start_glassed(&glassed, 4, 1);
+	squad_dies(&glassed, 0);
+	squad_dies(&glassed, 1);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.placement[0] == 3 && rules.placement[1] == 3, "two out on one tick placed %d and %d",
+		rules.placement[0], rules.placement[1]);
+	squad_dies(&glassed, 2);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	squad_dies(&glassed, 3);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == 3 && royale_rules_drawn(&rules) == 0,
+		"the last out a tick later: phase %d, winner %d, drawn %d", rules.phase, rules.winner, royale_rules_drawn(&rules));
+	/* (Royale's rule: decided at the first of the two deaths, the other the
+	winner, no draw) */
+	start_glassed(&glassed, 4, 1);
+	royale = glassed;
+	royale.draws = FALSE;
+	squad_dies(&royale, 0);
+	squad_dies(&royale, 1);
+	squad_dies(&royale, 2);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == 3 && royale_rules_drawn(&rules) == 0,
+		"Royale's rule: phase %d, winner %d, drawn %d", rules.phase, rules.winner, royale_rules_drawn(&rules));
+	squad_dies(&royale, 3);
+	CHECK(rules.winner == 3 && royale_rules_squad_alive(&rules, 3), "Royale's rule changed: winner %d, alive %d",
+		rules.winner, royale_rules_squad_alive(&rules, 3));
+}
+
+/* three squads of two out on the same tick share the round; the squad out
+before them placed after them */
+static void case_draw_three(void)
+{
+	struct royale_rules_settings glassed;
+	short squad;
+
+	start_glassed(&glassed, 8, 2);
+	CHECK(rules.squad_count == 4, "%d squads of eight in twos", rules.squad_count);
+	squad_dies(&glassed, 1);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	squad_dies(&glassed, 0);
+	squad_dies(&glassed, 2);
+	squad_dies(&glassed, 3);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE && royale_rules_drawn(&rules) == 3,
+		"three out together: phase %d, winner %d, drawn %d", rules.phase, rules.winner, royale_rules_drawn(&rules));
+	for (squad = 0; squad < 4; squad++)
+	{
+		CHECK(rules.placement[squad] == (squad == 1 ? 4 : 1), "squad %d placed %d", squad, rules.placement[squad]);
+	}
+}
+
 /* more solos than squads: the first 64 drawn get one each, the rest are out,
 no squad past the arrays */
 static void case_solos_limit(void)
@@ -577,6 +686,10 @@ int main(int argc, char **argv)
 		case_solos();
 	else if (!strcmp(name, "solos-limit"))
 		case_solos_limit();
+	else if (!strcmp(name, "draw-two"))
+		case_draw_two();
+	else if (!strcmp(name, "draw-three"))
+		case_draw_three();
 	else
 		return 2;
 	return 0;

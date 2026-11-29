@@ -780,6 +780,48 @@ static void cinema_draw_victory(
 	bounds.x1 = window.x1;
 	bounds.y0 = (short)(window.y0 + bar + height / 16);
 	bounds.y1 = (short)(bounds.y0 + cinema_font_height(large) * 4);
+	/* (Glassed's draw: the squads that shared the round, DRAW for them,
+	DEFEAT and the place for the rest; their names at the foot) */
+	if (royale_round_drawn())
+	{
+		short other;
+
+		if (royale_squad_drew(squad))
+			cinema_text(&bounds, large, 2, 3.0f, L"D R A W", 1.0f, 0.85f, 0.35f, fade);
+		else if (squad != NONE)
+			cinema_text(&bounds, large, 2, 3.0f, L"D E F E A T", 0.85f, 0.25f, 0.2f, fade);
+		bounds.y0 = (short)(bounds.y0 + cinema_font_height(large) * 3);
+		bounds.y1 = (short)(bounds.y0 + line * 2);
+		if (royale_squad_drew(squad))
+			cinema_text(&bounds, small, 2, 1.0f, L"THE LAST SQUADS FELL TOGETHER", 0.62f, 0.78f, 1.0f, fade);
+		else if (squad != NONE && royale_squad_placement(squad))
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"YOUR SQUAD PLACED #%d OF %d", royale_squad_placement(squad),
+				royale_squad_count());
+			text[NUMBEROF(text) - 1] = 0;
+			cinema_text(&bounds, small, 2, 1.0f, text, 0.62f, 0.78f, 1.0f, fade);
+		}
+		text[0] = 0;
+		for (other = 0; other < royale_squad_count(); other++)
+		{
+			short length;
+
+			if (!royale_squad_drew(other))
+				continue;
+			cinema_squad_names(other, names, NUMBEROF(names));
+			for (length = 0; length < (short)NUMBEROF(text) - 1 && text[length]; length++)
+				;
+			usnprintf(text + length, NUMBEROF(text) - 1 - length, L"%s%s", length ? L"  /  " : L"", names);
+			text[NUMBEROF(text) - 1] = 0;
+		}
+		bounds.y1 = (short)(window.y1 - bar - height / 18);
+		bounds.y0 = (short)(bounds.y1 - cinema_font_height(large) * 2);
+		cinema_text(&bounds, large, 2, 1.5f, text, 1.0f, 0.85f, 0.35f, fade);
+		bounds.y1 = bounds.y0;
+		bounds.y0 = (short)(bounds.y1 - line * 3 / 2);
+		cinema_text(&bounds, small, 2, 1.0f, L"A DRAW BETWEEN", 0.62f, 0.78f, 1.0f, fade);
+		return;
+	}
 	if (won)
 		cinema_text(&bounds, large, 2, 3.0f, L"V I C T O R Y", 1.0f, 0.85f, 0.35f, fade);
 	else if (squad != NONE)
@@ -1018,11 +1060,13 @@ static void cinema_draw_report(
 		text[NUMBEROF(text) - 1] = 0;
 		report_text(&report, report.left, 72, report.right, 88, text, small, 0, 10.0f, CARNAGE_INFO);
 	}
-	/* the banner: the winners, and this player's place */
-	if (winners != NONE && winners == my_squad)
+	/* the banner: the winners (Glassed's draw: DRAW for the squads that
+	shared it, their names for the rest), and this player's place */
+	if ((winners != NONE && winners == my_squad) || royale_squad_drew(my_squad))
 	{
 		report_box(&report, report.left, 92, report.right, 122, 0xF0332608, 0xFF000000 | CARNAGE_GOLD);
-		report_text(&report, report.left + 12, 92, report.right - 12, 122, L"VICTORY", small, 0, 15.0f, CARNAGE_GOLD);
+		report_text(&report, report.left + 12, 92, report.right - 12, 122, royale_squad_drew(my_squad) ? L"DRAW" :
+			L"VICTORY", small, 0, 15.0f, CARNAGE_GOLD);
 	}
 	else
 	{
@@ -1031,6 +1075,23 @@ static void cinema_draw_report(
 		{
 			cinema_squad_names(winners, name, NUMBEROF(name));
 			usnprintf(text, NUMBEROF(text) - 1, L"%s WIN", name);
+		}
+		else if (royale_round_drawn())
+		{
+			short squad;
+
+			usnprintf(text, NUMBEROF(text) - 1, L"DRAW:");
+			for (squad = 0; squad < squad_count; squad++)
+			{
+				short length;
+
+				if (!royale_squad_drew(squad))
+					continue;
+				cinema_squad_names(squad, name, NUMBEROF(name));
+				for (length = 0; length < (short)NUMBEROF(text) - 1 && text[length]; length++)
+					;
+				usnprintf(text + length, NUMBEROF(text) - 1 - length, L"%s%s", length > 5 ? L"  /  " : L" ", name);
+			}
 		}
 		else
 			usnprintf(text, NUMBEROF(text) - 1, L"NO SQUAD LEFT");
@@ -1108,10 +1169,10 @@ static void cinema_draw_report(
 
 		if (mine)
 			report_box(&report, column_place - 6, top + 1, column_total + 6, top + row_height - 1, CARNAGE_ROW_LIT,
-				squad == winners ? 0xFF000000 | CARNAGE_GOLD : CARNAGE_TABLE_EDGE);
+				squad == winners || royale_squad_drew(squad) ? 0xFF000000 | CARNAGE_GOLD : CARNAGE_TABLE_EDGE);
 		report_place(royale_squad_placement(squad), text, NUMBEROF(text));
 		report_text(&report, column_place, top, column_a, top + row_height, text, small, 0, text_height,
-			squad == winners ? CARNAGE_GOLD : mine ? CARNAGE_TEXT_LIT : CARNAGE_INFO);
+			squad == winners || royale_squad_drew(squad) ? CARNAGE_GOLD : mine ? CARNAGE_TEXT_LIT : CARNAGE_INFO);
 		cinema_name(a, name, 16);
 		report_text(&report, column_a, top, column_a_kills, top + row_height, name, small, 0, text_height, rgb);
 		cinema_reclaimer(&report, a, column_a, top, column_a_kills - 44, top + row_height, small, text_height);

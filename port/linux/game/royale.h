@@ -127,6 +127,10 @@ short royale_squad_placement(short squad);
 short royale_player_kills(long player_index);
 /* the winning squad, NONE until RESULTS */
 short royale_winning_squad(void);
+/* (Glassed's) the round shared: how many squads drew (the last squads out on
+the same tick), 0 when it is no draw; and whether a squad is one of them */
+short royale_round_drawn(void);
+boolean royale_squad_drew(short squad);
 
 /* ---- the map config (port/assets/royale/<map>.toml) */
 

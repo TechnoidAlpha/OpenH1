@@ -142,8 +142,10 @@ static void royale_rules_set_phase(
 		rules->play_start = rules->match_time;
 }
 
-/* a squad out of the fight is placed; one squad left (or none) wins */
-static void royale_rules_count_squads(
+/* a squad out of the fight is placed; one squad left (or none) wins: with
+draws (Glassed's), the squads out together that left none share the round,
+no winner */
+static void royale_rules_place_squads(
 	struct royale_rules *rules,
 	struct royale_rules_settings const *settings)
 {
@@ -180,15 +182,20 @@ static void royale_rules_count_squads(
 		}
 		else
 		{
-			/* (the last out: the squads placed 1, if any) */
+			short placed_first = 0;
+
+			/* (the last out: the squads placed 1, if any; with draws, more
+			than one of them shares it, no winner) */
 			for (squad = 0; squad < rules->squad_count; squad++)
 			{
 				if (rules->placement[squad] == 1)
 				{
-					rules->winner = (byte)squad;
-					break;
+					if (!placed_first++)
+						rules->winner = (byte)squad;
 				}
 			}
+			if (settings->draws && placed_first > 1)
+				rules->winner = SLOT_NONE;
 		}
 		/* (a game of one squad goes on: it has no one to beat) */
 		if (rules->squad_count > 1)
@@ -196,6 +203,44 @@ static void royale_rules_count_squads(
 	}
 	else if (rules->phase == ROYALE_RULES_PHASE_PLAY && alive <= settings->endgame_squads)
 		royale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);
+}
+
+/* the squads counted after an event: placed and the round decided at once;
+with draws (Glassed's), only counted (and the endgame begun), the places and
+the round settled at the next tick (royale_rules_tick), so the squads out on
+the same tick share their place, and those that leave none the round */
+static void royale_rules_count_squads(
+	struct royale_rules *rules,
+	struct royale_rules_settings const *settings)
+{
+	short squad;
+	byte alive = 0;
+
+	if (!settings->draws)
+	{
+		royale_rules_place_squads(rules, settings);
+		return;
+	}
+	if (rules->phase == ROYALE_RULES_PHASE_LOBBY)
+		return;
+	for (squad = 0; squad < rules->squad_count; squad++)
+		alive += royale_rules_squad_alive(rules, squad) ? 1 : 0;
+	rules->squads_alive = alive;
+	if (rules->phase == ROYALE_RULES_PHASE_PLAY && alive > 1 && alive <= settings->endgame_squads)
+		royale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);
+}
+
+short royale_rules_drawn(
+	struct royale_rules const *rules)
+{
+	short squad;
+	short drawn = 0;
+
+	if (rules->phase < ROYALE_RULES_PHASE_RESULTS || rules->winner != SLOT_NONE)
+		return 0;
+	for (squad = 0; squad < rules->squad_count; squad++)
+		drawn += rules->placement[squad] == 1 ? 1 : 0;
+	return drawn > 1 ? drawn : 0;
 }
 
 /* a slot out: watching a squadmate in the fight, else eliminated; and its
@@ -414,6 +459,9 @@ void royale_rules_tick(
 		events[slot] = 0;
 	rules->phase_time++;
 	rules->match_time++;
+	/* (with draws, the last tick's events placed and the round decided) */
+	if (settings->draws)
+		royale_rules_place_squads(rules, settings);
 	switch (rules->phase)
 	{
 	case ROYALE_RULES_PHASE_LOBBY:

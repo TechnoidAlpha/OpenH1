@@ -27,6 +27,7 @@ beam or in a fight (where they were as they went down), and the game's end.
 */
 
 #include <math.h>
+#include <stdio.h>
 
 #include "cseries.h"
 #include "math/real_math.h"
@@ -255,6 +256,23 @@ void bots_royale_report(void)
 	short winner = royale_winning_squad();
 
 	bots_royale.reported = TRUE;
+	/* (Glassed's draw: the squads that shared the round) */
+	if (royale_round_drawn())
+	{
+		char squads[64];
+		short squad, length = 0;
+
+		squads[0] = 0;
+		for (squad = 0; squad < royale_squad_count() && length < (short)sizeof(squads) - 8; squad++)
+		{
+			if (royale_squad_drew(squad))
+				length += (short)snprintf(squads + length, sizeof(squads) - length, length ? " %d" : "%d", (int)squad);
+		}
+		platform_log("royale bots: match over: a draw between squads %s, %.1fs, out by the beam %ld, in combat %ld, "
+			"squads %d", squads, bots_royale_seconds(royale_match_time()), bots_royale.out_by_beam,
+			bots_royale.out_by_combat, (int)royale_squad_count());
+		return;
+	}
 	platform_log("royale bots: match over: squad %d won (players %ld and %ld), %.1fs, out by the beam %ld, "
 		"in combat %ld, squads %d",
 		(int)winner, bots_royale_slot(winner != NONE ? royale_squad_member(winner, 0) : NONE),

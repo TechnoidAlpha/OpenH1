@@ -73,6 +73,10 @@ struct royale_rules_settings
 	/* (Glassed's) a squad's slots at the draw: 1 plays solos; any other
 	value ROYALE_RULES_SQUAD_SIZE */
 	short squad_size;
+	/* (Glassed's) the squads out on the same tick share their place, and
+	those that leave none alive share the round: a draw, no winner (the
+	places and the round settled at the tick after the events) */
+	boolean draws;
 };
 
 struct royale_rules_slot
@@ -147,6 +151,10 @@ long royale_rules_squadmate(struct royale_rules const *rules, long slot);
 boolean royale_rules_squad_alive(struct royale_rules const *rules, short squad);
 /* whether the slot is out of the fight for good */
 boolean royale_rules_out(byte state);
+/* the round shared (a draw: the results, no winner, more than one squad
+placed first, as every machine has it from the synced state): how many
+squads drew, 0 when it is no draw */
+short royale_rules_drawn(struct royale_rules const *rules);
 
 /* ---- the network state (royale.c sends it after Slayer's)
 

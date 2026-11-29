@@ -1,7 +1,8 @@
 """The real Royale rules (port/linux/game/royale_rules.c): squads of two drawn from the seed, a lethal hit downing
 a player with a squadmate standing, a squadmate's held revive (and only theirs, and one let go starting over), a
 bleed-out credited to the downer, the gulag asked of every death, squads placed as they go out, the endgame, the
-last squad's win and the results' end."""
+last squad's win and the results' end; Glassed's draw (the last squads out on the same tick share the round, Royale's
+rule unchanged)."""
 
 import re
 import sys
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
-         "take", "no-downs", "solos", "solos-limit"]
+         "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -61,6 +62,18 @@ NEGATIVE_CONTROLS = {
     # the squads' limit one short: a player who could play is out
     "squad-limit-short": (("index / size < ROYALE_RULES_MAXIMUM_SQUADS;", "index / size < ROYALE_RULES_MAXIMUM_SQUADS - 1;"),
                           "solos-limit"),
+    # (Glassed's draw) a winner named among the squads that drew
+    "draw-winner-kept": (("\t\t\tif (settings->draws && placed_first > 1)\n\t\t\t\trules->winner = SLOT_NONE;\n", ""),
+                         "draw-two"),
+    # the round decided at the first of the tick's deaths, as Royale's
+    "draw-decided-at-once": (("\tif (!settings->draws)\n\t{\n\t\troyale_rules_place_squads(rules, settings);",
+                              "\tif (TRUE)\n\t{\n\t\troyale_rules_place_squads(rules, settings);"), "draw-two"),
+    # the places and the round never settled
+    "draw-never-settled": (("\tif (settings->draws)\n\t\troyale_rules_place_squads(rules, settings);\n", ""), "draw-two"),
+    # a draw of two squads not told
+    "drawn-two-untold": (("return drawn > 1 ? drawn : 0;", "return drawn > 2 ? drawn : 0;"), "draw-two"),
+    # a draw of three told as two
+    "drawn-three-capped": (("return drawn > 1 ? drawn : 0;", "return drawn > 1 ? 2 : 0;"), "draw-three"),
     # the players past the limit left in, with no squad
     "past-limit-in": (("\t\trules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;", "\t\t;"), "solos-limit"),
 }
