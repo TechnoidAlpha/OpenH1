@@ -99,11 +99,6 @@ extern struct data_array *light_data;
 
 /* (the k's, the suns' and the sky's, and the emitters' radii: lt_lights_build.c, where the list is built
 from what this file gathers) */
-/* the share of the BSP's clusters that must see a lit sky for the level to
-be lit live: Bungie's lightmap tool lit only those (a sky light's "affects
-exteriors"; the outdoor ambient radiosity "for exterior clusters"), so the
-tags' lights explain the bake there and nowhere else */
-#define LT_LIGHTS_REAL_SKY_SHARE 0.5f
 /* the sky tag's outdoor ambient radiosity colour and power, a sky light's
 flags (bit 0: it lights exterior clusters) */
 #define LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET 0x48
@@ -294,8 +289,8 @@ static short lt_sky_index(void)
 	return lt.sky_index;
 }
 
-/* whether a sky lights clusters live: an exterior-lighting light with power,
-or an outdoor ambient dome */
+/* whether a sky is lit (a cluster that names it sees a lit sky, the log's
+count): an exterior-lighting light with power, or an outdoor ambient dome */
 static int lt_sky_lit(short sky_index)
 {
 	char const *sky = (char const *)scenario_get_sky(sky_index);
@@ -319,30 +314,20 @@ static int lt_sky_lit(short sky_index)
 	return FALSE;
 }
 
-/* whether the view is in an exterior cluster, one that sees a lit sky (the
-camera's cluster, structure_visibility.c's render.visible_sky_index): an
-outdoor level's interiors (b30's corridors) keep their lightmap while the
-view is in them, their light the emitters' the tags lack until step 2
-(~/dev/rt2-realtime-design.md section 9: the view's cluster now, each
-surface's own cluster next) */
-static int lt_view_exterior(void)
-{
-	return render.visible_sky_index != NONE && lt_sky_lit(render.visible_sky_index);
-}
-
-/* whether the level (its BSP) is lit live, the lightmap dropped: its
-clusters that see a lit sky (exterior clusters, the only ones Bungie's
-lightmap tool lit with the sky's lights and dome) LT_LIGHTS_REAL_SKY_SHARE
-of them or more. Interior clusters' light came from emitters the tags
-mostly lack (a10's cryo deck: none), so a level made mostly of them keeps
-its lightmap until those are solved (~/dev/rt2-realtime-design.md section
-9). A BSP whose light sources are solved (lt_emitters_live) drops its
-lightmap in every cluster: its lamps were fitted to the bake less the sky's
-share, so the sky is then the sky's whole light (the real k, the dome) in an
-interior view too, as the pass's LIGHTS_REAL takes it (xgpu_vulkan_lt.c: set
-by the solved lamps whatever the view), never the lightmap-share k under a
-pass that no longer takes that share off. HALO_LT_REAL_SKY=0 or 1 overrides
-it (checking) */
+/* whether the level (its BSP) is lit live, the lightmap dropped: every BSP,
+whenever the pass is on. The pass is then the whole light: the sky's lights
+and dome traced everywhere (an interior cluster gets the sky's light that
+reaches it through its openings, as in the world, not none and not the
+bake's), the level's glowing surfaces (lt_emitters.c's one rule), the
+fixtures' baked lights as lights (dynamic_lights.c), the objects' lamps,
+the game's dynamic lights and the flashlight, and their bounce. The
+lightmap is the offline answer key only, never a light source
+(~/dev/rt2-unified-design.md). Before, a BSP was lit live only where half
+its clusters saw a lit sky or it had glowing surfaces, and an outdoor
+level's interiors kept their lightmap while the view was in them. The
+clusters that see a lit sky are counted for the log alone.
+HALO_LT_REAL_SKY=0 or 1 overrides it (checking: 0 the lightmap kept, the
+pass the dynamic lights' alone) */
 int lt_lights_real_sky(void)
 {
 	struct structure_bsp *bsp = global_structure_bsp_get();
@@ -355,7 +340,7 @@ int lt_lights_real_sky(void)
 	if (!bsp || !scenario)
 		return FALSE;
 	if (bsp == lt.real_bsp)
-		return lt.live && (lt_emitters_live() || lt_view_exterior());
+		return lt.live;
 	lt.real_bsp = bsp;
 	for (index = 0; bsp->clusters.address && index < bsp->clusters.count; index++)
 	{
@@ -366,19 +351,10 @@ int lt_lights_real_sky(void)
 			lt_sky_lit(cluster->sky_index))
 			exterior++;
 	}
-	lt.live = total > 0 && (float)exterior >= LT_LIGHTS_REAL_SKY_SHARE * (float)total;
-	/* (or its interior's light sources solved from its lightmap: the level's
-	own lamps traced live, lt_emitters.c) */
-	if (!lt.live && lt_emitters_live())
-	{
-		lt.live = TRUE;
-		platform_log("lt lights: %ld of the BSP's %ld clusters see a lit sky; its light sources solved: lit live "
-			"(its lamps, the sky's lights and dome, the lightmap dropped)", exterior, total);
-		return lt.live;
-	}
-	platform_log("lt lights: %ld of the BSP's %ld clusters see a lit sky: %s", exterior, total,
-		lt.live ? "lit live (the sky's lights and dome, the lightmap dropped)" : "the lightmap kept");
-	return lt.live && (lt_emitters_live() || lt_view_exterior());
+	lt.live = TRUE;
+	platform_log("lt lights: %ld of the BSP's %ld clusters see a lit sky, %s: lit live (the lightmap dropped)",
+		exterior, total, lt_emitters_live() ? "glowing surfaces" : "no glowing surfaces");
+	return lt.live;
 }
 
 /* HALO_LT_SUN_ANGLES=<yaw>,<pitch> (degrees; checking): the sky's first

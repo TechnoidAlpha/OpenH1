@@ -175,8 +175,9 @@ decision for the menus' choices before they are kept (menu_functions.c's
 rt_lighting_on, which dims the older ray-traced rows it supersedes) */
 int lt_lights_pass_chosen(int lighting, int enhanced);
 /* whether the level is lit live with the pass on: the lightmap dropped, the
-sky's lights, its dome and their bounce the static light (its BSP's
-clusters mostly exterior; HALO_LT_REAL_SKY overrides) */
+pass's lights (the sky's, the glowing surfaces', the fixtures', the
+objects', the dynamic ones) and their bounce the whole light. Every BSP
+(HALO_LT_REAL_SKY=0 overrides, checking) */
 int lt_lights_real_sky(void);
 /* the level's static light sources (lt_emitters.c): whether the loaded
 BSP has glowing surfaces by the one rule (the level then lit live); whether

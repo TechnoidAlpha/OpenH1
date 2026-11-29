@@ -1821,6 +1821,11 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		lt_set(t[5], 0.0f, -1.0f, 0.0f, light->angular_diameter);
 		suns++;
 	}
+	/* (a level lit live, every level with the pass on (lt_lights.c's
+	lt_lights_real_sky): the list's records marked so, whatever lights it
+	has, a level with no sky lights too; the suns' alone said it before) */
+	for (index = 0; index < listed && !real; index++)
+		real = (list[index].flags & XGPU_LT_LIGHT_REAL_SKY) != 0;
 	/* (HALO_LT_REAL_SKY=1 on a recording made before: the sky's dome,
 	HALO_LT_DOME's colour x power (b30's by default), by the real k) */
 	if (real && lt_real_replay() && suns < LT_SUNS)
@@ -1932,7 +1937,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		lt.emitter_uploaded = 1;
 	}
 	/* (the forward receivers' lamps, where the level is lit live by them) */
-	if (((real && suns > 0) || lt.emitter_solved) && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded &&
+	if ((real || lt.emitter_solved) && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded &&
 		!lt.only)
 		lt_lamp_rows(block->grid[0]);
 	/* (the forward table: this frame's rows, then the frame before's) */
@@ -1973,7 +1978,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 	params->lights[1] = lt.table && !lt.only ? suns : 0;
 	params->lights[2] = (lt.only >= 2 ? 0 : LT_LIGHTS_FLASHLIGHT) | (lt.heroes_on ? LT_LIGHTS_HEROES : 0) |
 		(lt.restir_on && (lt.handled > 2 || !lt.heroes_on) ? LT_LIGHTS_RESTIR : 0) |
-		(real && params->lights[1] > 0 ? LT_LIGHTS_REAL : 0) |
+		(real && lt.table && !lt.only ? LT_LIGHTS_REAL : 0) |
 		(lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded && lt.emitter_solved ? LT_LIGHTS_REAL : 0);
 	/* (the level's light sources, where its table has them and the level is
 	lit live: elsewhere the lightmap holds their light already) */
@@ -1993,7 +1998,7 @@ count, lt/e1.frag's object_lamp_sample) */
 	if (lt.mask & LT_MASK_OBJECTS)
 		params->emitter_bases[3] = 0;
 	lt_object_lamp_halves(params->emitter_bases[3]);
-	lt.live = real && params->lights[1] > 0;
+	lt.live = (params->lights[2] & LT_LIGHTS_REAL) != 0;
 }
 
 /* the view's shadowed flashlight's index in the block (-1 none) */

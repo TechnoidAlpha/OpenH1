@@ -390,11 +390,12 @@ vec3 cache_at(Hit hit)
     return hit.owner > 0 ? vec3(0.0) : cache_lookup(hit.p, hit.n);
 }
 
-// ---------- a level lit live (lt/e1.frag's LIGHTS_REAL; ~/dev/rt2-realtime-design.md section 9)
+// ---------- a level lit live (lt/e1.frag's LIGHTS_REAL; ~/dev/rt2-realtime-design.md section 9): every level with the
+// pass on, the lightmap dropped, a level with no sky lights too (its bounce the level's own lights', its misses dark)
 
 bool real_sky()
 {
-    return (pass.lights.z & LIGHTS_REAL) != 0 && pass.lights.y > 0;
+    return (pass.lights.z & LIGHTS_REAL) != 0;
 }
 
 // the sky's dome: the radiance of a ray that leaves the scene (its rows' power, the light a white surface facing

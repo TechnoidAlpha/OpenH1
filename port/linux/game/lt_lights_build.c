@@ -420,6 +420,11 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		lt_light_colour_drawn(light->color, out->power);
 		for (channel = 0; channel < 3; channel++)
 			out->power[channel] *= out->power_scale;
+		/* (a level lit live, every record says so (xgpu_stream.h's
+		XGPU_LT_LIGHT_REAL_SKY): the backend drops the lightmap by it, a level
+		with no sky lights too) */
+		if (in->live)
+			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
 	}
 	written = lt_suns(in, records, written);
@@ -523,7 +528,8 @@ int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const
 		out->id[0] = (unsigned int)index;
 		out->kind = XGPU_LT_LIGHT_OBJECT_EMITTER;
 		out->flags = (sides && (lamp->sides & 3) == 2 ? XGPU_LT_LAMP_TWO_SIDED : 0) |
-			(sides && (lamp->sides & LT_LAMP_SIDE_ADDITIVE) ? XGPU_LT_LAMP_ADDITIVE : 0);
+			(sides && (lamp->sides & LT_LAMP_SIDE_ADDITIVE) ? XGPU_LT_LAMP_ADDITIVE : 0) |
+			(in->live ? XGPU_LT_LIGHT_REAL_SKY : 0);
 		out->object = (unsigned int)in->lamps_in_world;
 		out->owner = lamp->owner;
 		out->gel_slot = -1;
