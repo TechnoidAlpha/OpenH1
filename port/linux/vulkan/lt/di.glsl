@@ -929,29 +929,34 @@ int di_light_pick_rows(int first, int count, float u, out float share)
 // the heroes' estimate at the pixel: each hero group one point (its light by its share, a point of it as the
 // reservoirs draw one), at the frame's stratified numbers (R2 by the frame: a hero lit by the same points in the
 // re-shade as in the main draw), with its shadow ray
+// one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
+// point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen
+vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen)
+{
+    if (first < 0 || count <= 0)
+        return vec3(0.0);
+    float share;
+    int row = di_light_pick_rows(first, count, u, share);
+    float density = share;
+    int light_kind = int(di_texel(row, 4).w);
+    if (light_kind == DI_KIND_TRIANGLE)
+        density *= di_triangle_draw(row, p, xi);
+    else if (light_kind == SPOT || light_kind == PANEL)
+        density *= di_disk_draw(row, p, xi);
+    if (!(density > 0.0))
+        return vec3(0.0);
+    vec3 f = di_light(row, p, n, shaded, xi, receiver);
+    if (dot(f, f) <= 0.0)
+        return vec3(0.0);
+    return f * (seen ? di_seen() : 1.0) / density;
+}
+
 vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ivec4 heroes)
 {
     vec3 lit = vec3(0.0);
     for (int k = 0; k < 2; k++)
-    {
-        if (heroes[2 * k] < 0 || heroes[2 * k + 1] <= 0)
-            continue;
-        vec2 xi = stratified(pixel, 5.0 + float(k)), more = stratified(pixel, 7.0 + float(k));
-        float share;
-        int row = di_light_pick_rows(heroes[2 * k], heroes[2 * k + 1], more.x, share);
-        float density = share;
-        int light_kind = int(di_texel(row, 4).w);
-        if (light_kind == DI_KIND_TRIANGLE)
-            density *= di_triangle_draw(row, p, xi);
-        else if (light_kind == SPOT || light_kind == PANEL)
-            density *= di_disk_draw(row, p, xi);
-        if (!(density > 0.0))
-            continue;
-        vec3 f = di_light(row, p, n, shaded, xi, receiver);
-        if (dot(f, f) <= 0.0)
-            continue;
-        lit += f * ((pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0) / density;
-    }
+        lit += di_hero_light(heroes[2 * k], heroes[2 * k + 1], stratified(pixel, 5.0 + float(k)),
+            stratified(pixel, 7.0 + float(k)).x, p, n, shaded, receiver, (pass.control.w & VISIBILITY) != 0);
     return lit;
 }
 
@@ -1175,6 +1180,49 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     return f * (seen * w_sum / chosen_target);
 }
 
+// ---------- the lights at a hit (lt/indirect.glsl's: a bounce's or a reflection's; ~/dev/rt2-unified-design.md
+// section 2A, "hit points use the same sampler with RIS only")
+
+// whether the unified light is the pass's (HALO_LT_DI=old: not, the old samplers at the hits as at the pixels)
+bool di_hit_on()
+{
+    return (pass.di.x & DI_ON) != 0;
+}
+
+// the unified list's light at a hit p (n its normal, geometric and shaded: a hit has no bump map), receiver the hit's
+// instance (0 the structure): the same list, grid and candidates a pixel there would draw, each kind of light its
+// own RIS of DI_CANDIDATES (no reuse: a hit is no pixel, it has no history or neighbours), its pick's one shadow ray;
+// and the hit's 2 strongest dynamic lights (its heroes, which the dynamic lights' RIS leaves out) a point each, with
+// its ray. Unbiased: its expectation the light a pixel at p gets from the list. The suns are not in the list (the
+// pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on)
+vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
+{
+    vec3 lit = vec3(0.0);
+    if (!di_hit_on())
+        return lit;
+    // (di_ris's dynamic kind finds the hit's heroes, di_dynamic_read; none where it has no dynamic light to read)
+    di_heroes = ivec2(-1);
+    for (int k = 0; k < 2; k++)
+    {
+        float target;
+        DiReservoir r = di_ris(p, n, n, receiver, k, h, target);
+        if (r.row < 0 || !(r.w > 0.0))
+            continue;
+        vec3 f = di_light(r.row, p, n, n, r.xi, receiver);
+        if (dot(f, f) > 0.0)
+            lit += f * (r.w * di_seen());
+    }
+    ivec4 heroes = di_hero_rows(di_heroes);
+    for (int k = 0; k < 2; k++)
+    {
+        vec2 xi = vec2(random(h), random(h));
+        lit += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, n, receiver, true);
+    }
+    return lit;
+}
+
+// (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
+#ifndef LT_INDIRECT
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -1296,3 +1344,4 @@ void main()
     mean += (lit - mean) / count;
     result = vec4(mean, count);
 }
+#endif

@@ -2903,8 +2903,14 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		lt.di_prepared = 1;
 	}
 	di = lt.di_on && lt.di_fragment && lt_di_frame(&params, light, pass, inputs);
+	/* (without it this frame, its flags off: the indirect light's hits
+	read the unified list only where this frame drew it, lt/di.glsl's
+	di_hit_on) */
 	if (!di)
+	{
 		lt.di_reservoirs_valid = 0;
+		memset(params.di, 0, sizeof(params.di));
+	}
 	/* (the level's light sources: once a set, their cells' visibility;
 	none drawn for the unified light, which has no use for them) */
 	if (!di && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded && !lt.emitter_seen)
