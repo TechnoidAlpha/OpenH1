@@ -43,6 +43,8 @@ Who does what:
 #include <math.h>
 #include <string.h>
 
+void platform_log(char const *format, ...);
+
 /* ---------- constants */
 
 #define PELICAN_TAG_NAME "vehicles\\pelican\\pelican"
@@ -930,6 +932,14 @@ static void insertion_fall(void)
 				error(_error_log, "royale insertion: player %ld landed at %.1f %.1f %.1f after %ld ticks",
 					DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index), biped->object.position.x,
 					biped->object.position.y, biped->object.position.z, state->falling_ticks);
+				/* (Glassed's, in the game's log: where each drop and redeploy came
+				down, for its checks) */
+				if (royale_glassed())
+				{
+					platform_log("royale insertion: slot %ld landed at (%.1f, %.1f, %.1f), match tick %ld",
+						DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index), biped->object.position.x,
+						biped->object.position.y, biped->object.position.z, royale_match_time());
+				}
 			}
 			continue;
 		}

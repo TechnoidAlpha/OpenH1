@@ -379,7 +379,8 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 		}
 		if (royale_beam_shape() == ROYALE_BEAM_RING)
 		{
-			/* (a ring's: on the land, a loot spot near if there is one) */
+			/* (a ring's: on the land, the loot spot nearest it ahead of the
+			fire) */
 			real_point3d landing = position, refuge;
 
 			landing.x = landing_x;
@@ -430,14 +431,52 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 
 /* ---------- play */
 
+/* (a ring's) the loot spot nearest it well ahead of where the next surge
+lands, else the one farthest ahead: always land (the land outline's corners
+are sea); FALSE with no spots */
+static boolean bots_royale_ring_spot(real_point3d const *position, real_point3d *point)
+{
+	struct royale_map_config const *config = bots_royale.config;
+	short index, best = NONE, farthest = NONE;
+	real best_distance = REAL_MAX, farthest_margin = -REAL_MAX;
+
+	for (index = 0; index < config->loot_spot_count; index++)
+	{
+		real_point3d const *spot = &config->loot_spots[index].position;
+		real margin = bots_royale_margin(spot, TRUE);
+		real distance = bots_royale_distance2d(spot, position);
+
+		if (margin > farthest_margin)
+		{
+			farthest_margin = margin;
+			farthest = index;
+		}
+		if (margin >= BOTS_ROYALE_REFUGE_MARGIN && distance < best_distance)
+		{
+			best_distance = distance;
+			best = index;
+		}
+	}
+	if (best == NONE)
+		best = farthest;
+	if (best == NONE)
+		return FALSE;
+	*point = config->loot_spots[best].position;
+	return TRUE;
+}
+
 /* the point the beam's rule sends it to: the loot spot nearest it well
-ahead of where the front stops (a place the paths reach), else straight in */
+ahead of where the front stops (a place the paths reach), else straight in
+(a ring's: always a loot spot, bots_royale_ring_spot) */
 static void bots_royale_refuge_point(real_point3d const *position, real_point3d *point)
 {
 	struct royale_map_config const *config = bots_royale.config;
 	short index, best = NONE;
 	real best_distance = REAL_MAX;
 	real_point3d straight = *position;
+
+	if (royale_beam_shape() == ROYALE_BEAM_RING && bots_royale_ring_spot(position, point))
+		return;
 
 	for (index = 0; index < config->loot_spot_count; index++)
 	{
