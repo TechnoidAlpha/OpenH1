@@ -767,6 +767,35 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
     return spec;
 }
 
+// the light a reflection's hit sends back along its ray (linear): the hit as the eye would see it there, lit as the
+// primary view lights a pixel, so that a reflected room is the room. Its glow (a model's self-illumination), and its
+// albedo times its irradiance: the direct light by the primary's own estimators at the hit (the unified list's
+// lights, lt/di.glsl's di_hit_light: the level's light sources, the objects' lamps, the dynamic lights and the
+// flashlight, each sample with its shadow ray; the suns one ray each, suns_at) and the indirect by the same radiance
+// cache the bounce reads (an object's hit too: the cache keeps no object's own samples, but the light about an object
+// is the world's there), where the cache holds nothing there the sky's dome unblocked by the share of it the normal
+// faces (no ray: a reflection's single sample a pixel shows, a dome ray's hit-or-miss flickered). A level the
+// lightmap lights (not lit live, the primary's light there its lightmap's): the hit's lightmap colour, as the
+// primary shows it, plus the dynamic light and the cache. HALO_LT_DI=old: the old samplers at the hit, as the
+// primary's then are. The cube map is no light here: it is what a ray that leaves the scene shows (the compose's
+// miss, xgpu_spirv.c's lt_reflection_texel)
+vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
+{
+    if ((pass.lights.z & LIGHTS_REAL) == 0)
+        return hit.glow + pow(hit.surface, vec3(2.2)) + hit.albedo * (direct_one(hit.p, hit.n, hit.owner, pixel, salt,
+            h) + cache_at(hit));
+    vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.owner, h) : direct_one(hit.p, hit.n, hit.owner, pixel,
+        salt, h) + emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+    if (pass.lights.y > 0)
+        direct += suns_at(hit.p, hit.n, pixel, salt + 1.0);
+    bool found;
+    vec3 indirect = cache_find(hit.p, hit.n, found);
+    if (!found && real_sky())
+        indirect = dome_radiance() * (0.5 + 0.5 * hit.n.z);
+    vec3 radiance = hit.glow + hit.albedo * (direct + indirect);
+    return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+}
+
 vec4 specular_main(ivec2 pixel)
 {
     vec3 p, n, shaded;
@@ -774,9 +803,10 @@ vec4 specular_main(ivec2 pixel)
     if (!surface_at(pixel, p, n, shaded, owner))
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint material = texelFetch(guides, pixel, 0).z;
-    // (the structure's alone: the surfaces read the pass's reflections there only, xgpu_spirv.c's
-    // lt_reflection_traced; a model traces its own mirror ray)
-    if (((material >> 24) & 255u) == 0u || owner != 0u)
+    // (the structure's and the pre-pass's models' alike: each reads the pass's reflection at its own pixel, as it
+    // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced; a model the pre-pass did not draw (a
+    // forward receiver: the first-person weapon, a blended pass) traces its own mirror ray)
+    if (((material >> 24) & 255u) == 0u)
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint byte = (material >> 16) & 255u;
     vec3 v = normalize(pass.camera[0].xyz - p), normal = dot(shaded, v) > 0.0 ? shaded : n;
@@ -829,13 +859,7 @@ vec4 specular_main(ivec2 pixel)
         Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, MASK_REFLECTIONS);
         if (!hit.attributes)
             continue;
-        // (lit live: the hit's own live light in place of its lightmap)
-        // (lit live by the level's light sources alone, no sky: their light, the lightmap dropped too)
-        vec3 radiance = hit.glow + (real_sky() ? hit.albedo * sky_at(hit, pixel, 11.0 + 17.0 * float(k), false) :
-            (pass.lights.z & LIGHTS_REAL) != 0 ? vec3(0.0) : pow(hit.surface, vec3(2.2))) +
-            hit.albedo * (direct_one(hit.p, hit.n, hit.owner, pixel, 10.0 + 17.0 * float(k), h) +
-            cache_at(hit) + emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner,
-            true));
+        vec3 radiance = reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
         if (any(isnan(radiance)) || any(isinf(radiance)))
             radiance = vec3(0.0);
         sum += radiance * (1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t));
