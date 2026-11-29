@@ -1589,9 +1589,13 @@ OpenCE machine is sent, are as before.
 - **The client's word.** A client's input (its byte that was padding) says
   how many of the host's ticks before `host_time` the latest is whose states
   it took, or 255: none, or a difference came from a state it has not (lost),
-  until a later tick's are all known. The host writes each difference from
-  the latest state of the player it sent that client at a tick no later than
-  that one, within 32 ticks; with none (or 255), whole.
+  until a later tick's are all known and it has taken a state of each player
+  whose difference it passed over (a dead or far player is in few of the
+  host's messages), each for 32 of the host's ticks from their latest passed
+  over at most (one the host sends no more does not keep them whole). The
+  host writes each difference from the latest state of the player it sent
+  that client at a tick no later than that one, within 32 ticks; with none
+  (or 255), whole.
 - **A difference** is the player, the host's ticks since the state it is
   from, and which parts differ (16 bits): the flags, the killer, the unit,
   the vehicle and seat, the position (its steps on the grid, 16 bits a part),
@@ -1605,9 +1609,10 @@ OpenCE machine is sent, are as before.
 - **Read.** A client keeps the states it took of the host's last 32 ticks of
   each player (`distributed_unit_bases`), reads a difference against the one
   it names and takes the result as the whole state would have been (written
-  and read back); a difference from one it has not is passed over, and the
-  next input asks for them whole. The sub-steps' states are written against
-  these states as before ("States at the sub-steps").
+  and read back); a difference from one it has not is passed over, and its
+  inputs ask for them whole until it has a state of that player. The
+  sub-steps' states are written against these states as before ("States at
+  the sub-steps").
 
 A player's tick state was 35 bytes on foot, and its difference is 14 to 18
 from the tick before (5 of its own, the position 6, the velocity, facing and

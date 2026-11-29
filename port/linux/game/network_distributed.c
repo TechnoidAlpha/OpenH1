@@ -1038,6 +1038,10 @@ static long distributed_unit_base_times[MAXIMUM_TRACKED_PLAYERS][UNIT_BASE_TICKS
 static long distributed_unit_taken_time;
 static boolean distributed_unit_bases_missing;
 static long distributed_unit_missing_time;
+/* ... and, of each player whose difference it passed over, the host's tick
+of the latest (NONE: none, or a state of them taken since): it asks on
+until it has taken one of each (distributed_unit_players_missing) */
+static long distributed_unit_missing_times[MAXIMUM_TRACKED_PLAYERS];
 /* the host: the players each machine had when it last told the host that it
 had loaded (a machine new at its index has none of the old one's state) */
 static long distributed_machine_players[HALO_PORT_MAXIMUM_NETWORK_MACHINES][MAXIMUM_LOCAL_PLAYERS];
@@ -6225,6 +6229,34 @@ static void distributed_handle_unit_states(
 	}
 }
 
+/* (a client of an OpenH1 game, of a message of the host's tick time) whether
+a player whose difference it passed over has had no state taken since. A
+player sent seldom (dead, or far off and out of sight) is in few of the
+host's messages, and those between, all of them known, must not end the
+asking before theirs comes whole. Each counts for UNIT_BASE_TICKS of the
+host's ticks from their latest passed over, no more: the host sends every
+player whole while asked, and in that long sends whole any it still sends
+(every sixth tick, or the budget's stretch of it, at the least); one it
+sends no more (gone, out of the game, or a slot reused) does not keep the
+states whole for good, and one passed over again counts again */
+static boolean distributed_unit_players_missing(
+	long time)
+{
+	boolean missing = FALSE;
+	short player_index;
+
+	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
+	{
+		if (distributed_unit_missing_times[player_index] == NONE)
+			continue;
+		if (time - distributed_unit_missing_times[player_index] >= UNIT_BASE_TICKS)
+			distributed_unit_missing_times[player_index] = NONE;
+		else
+			missing = TRUE;
+	}
+	return missing;
+}
+
 /* (a client of an OpenH1 game) the host's word on every player's unit, each
 the difference from a state of it this machine said it took, or whole
 (distributed_unit_difference_read); one from a state it has not passed over,
@@ -6242,6 +6274,7 @@ static void distributed_handle_unit_state_differences(
 	{
 		struct distributed_unit_state state;
 		boolean known;
+		byte const *entry = data;
 		word size = distributed_unit_difference_read(data, end, time, &state, &known);
 
 		if (!size)
@@ -6249,6 +6282,9 @@ static void distributed_handle_unit_state_differences(
 		data += size;
 		if (!known)
 		{
+			/* (whose: a difference's second byte, in either form) */
+			if (entry[1] < MAXIMUM_TRACKED_PLAYERS)
+				distributed_unit_missing_times[entry[1]] = time;
 			missing = TRUE;
 			continue;
 		}
@@ -6256,6 +6292,7 @@ static void distributed_handle_unit_state_differences(
 		{
 			short slot = (short)(time & (UNIT_BASE_TICKS - 1));
 
+			distributed_unit_missing_times[state.player_index] = NONE;
 			distributed_unit_bases[state.player_index][slot] = state;
 			distributed_unit_base_times[state.player_index][slot] = time;
 			distributed_substep_base_from_state(&state, TRUE, time,
@@ -6265,13 +6302,15 @@ static void distributed_handle_unit_state_differences(
 	}
 	if (distributed_unit_taken_time == NONE || time > distributed_unit_taken_time)
 		distributed_unit_taken_time = time;
-	/* (asked for whole until a message of a later tick, all of it known) */
+	/* (asked for whole until a message of a later tick, all of it known, and
+	a state taken of each player passed over) */
 	if (missing)
 	{
 		distributed_unit_bases_missing = TRUE;
 		distributed_unit_missing_time = time;
 	}
-	else if (distributed_unit_bases_missing && time > distributed_unit_missing_time)
+	else if (distributed_unit_bases_missing && time > distributed_unit_missing_time &&
+		!distributed_unit_players_missing(time))
 	{
 		distributed_unit_bases_missing = FALSE;
 	}
@@ -9414,6 +9453,7 @@ static void distributed_reset_checkpoint_state(boolean reset_received_times)
 			distributed_tick_state_times[player_index][type] = NONE;
 			distributed_unit_base_times[player_index][type] = NONE;
 		}
+		distributed_unit_missing_times[player_index] = NONE;
 	}
 	distributed_unit_taken_time = NONE;
 	distributed_unit_bases_missing = FALSE;

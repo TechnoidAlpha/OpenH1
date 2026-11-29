@@ -557,7 +557,7 @@ static struct {long key,unit_index;} distributed_remote_positions[2][REMOTE_POSI
 static struct {long time,substep_index;} distributed_substep_states_taken[2];
 static struct {long time;} distributed_taken_substep_bases[2][SUBSTEP_BASE_TICKS];
 static long distributed_tick_state_times[2][UNIT_BASE_TICKS],distributed_unit_base_times[2][UNIT_BASE_TICKS];
-static long distributed_unit_taken_time,distributed_unit_missing_time;
+static long distributed_unit_taken_time,distributed_unit_missing_time,distributed_unit_missing_times[2];
 static boolean distributed_unit_bases_missing;
 static struct {long time;} distributed_sent_substep_bases[HALO_PORT_MAXIMUM_NETWORK_MACHINES][2];
 static struct {long time;} distributed_substep_sents[HALO_PORT_MAXIMUM_NETWORK_MACHINES][2];
@@ -587,6 +587,7 @@ static void provisional(void){
   distributed_accepted[i].taken_air_unit_index=77;distributed_accepted[i].taken_air_vehicle=88;
   distributed_divergence.input_time[i]=111;distributed_sent_units[i].unit_index=77;
   distributed_substep_states_taken[i].time=111;distributed_unit_base_times[i][0]=111;
+  distributed_unit_missing_times[i]=111;
   for(j=0;j<4;j++){distributed_own_positions[i][j].time=111;distributed_own_positions[i][j].unit_index=77;}
  }
  for(i=0;i<MAXIMUM_SENDERS;i++)distributed_batches[i].size=17;
@@ -610,6 +611,7 @@ int main(void){
   assert(distributed_accepted[i].taken_air_unit_index==NONE && distributed_accepted[i].taken_air_vehicle==NONE);
   assert(distributed_divergence.input_time[i]==NONE && distributed_sent_units[i].unit_index==NONE);
   assert(distributed_substep_states_taken[i].time==NONE && distributed_unit_base_times[i][0]==NONE);
+  assert(distributed_unit_missing_times[i]==NONE);
   for(j=0;j<4;j++)assert(distributed_own_positions[i][j].time==NONE && distributed_own_positions[i][j].unit_index==NONE);
  }
  for(i=0;i<MAXIMUM_SENDERS;i++)assert(!distributed_batches[i].size);
