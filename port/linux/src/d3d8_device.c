@@ -11603,14 +11603,37 @@ static void journal_motion_span(BOOL objects)
 	xgpu_backend_motion(objects ? XGPU_MOTION_OBJECTS_BEGIN : XGPU_MOTION_OBJECTS_END, 0, NULL);
 }
 
+/* a recorded draw's material bits as a model's part with its texture 0's
+bitmap its base map is drawn now (the journal's material_maps: the mods'
+or the MCC import's material maps), where the record's draw has none: 0
+none. The draw is played again with them (journal_play), as a walk now
+draws it (halo_model_material_maps), so that a record made without them,
+a shipped one, makes their pipelines too. (A draw that is no model's with
+the same texture 0 makes one more pipeline, unused.) */
+static DWORD journal_material_twin(const struct journal_state *state)
+{
+	unsigned long maps;
+
+	if (state->inputs.material_modes || state->textures[0].kind != _journal_object_bitmap || !journal.bitmaps ||
+		!journal.bitmaps->material_maps || !device.textures[0] || !device.textures[0]->Data)
+	{
+		return 0;
+	}
+	maps = journal.bitmaps->material_maps(state->textures[0].value);
+	return ((maps & HALO_GPU_JOURNAL_NORMAL_MAP) ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) |
+		((maps & HALO_GPU_JOURNAL_ORM_MAP) ? XGPU_TEXTURE_MODES_ORM_MAP : 0);
+}
+
 static void journal_play(unsigned long op, const struct journal_state *state)
 {
 	static WORD indices[4];
 	const short *bounds = (const short *)state->arguments;
 	float z;
+	DWORD twin;
 
 	journal_restore(state);
 	journal_motion_span(inputs.motion_objects != 0);
+	twin = op == JOURNAL_DRAW || op == JOURNAL_DRAW_INDEXED ? journal_material_twin(state) : 0;
 	switch (op)
 	{
 	/* (a draw whose vertices are not there now: skipped, unknown, #1169) */
@@ -11624,6 +11647,13 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 		}
 		D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
 			journal_vertices(state->primitive, state->count));
+		if (twin)
+		{
+			inputs.material_modes = (uint32_t)twin;
+			D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
+				journal_vertices(state->primitive, state->count));
+			inputs.material_modes = 0;
+		}
 		break;
 	case JOURNAL_DRAW_INDEXED:
 		device.base_vertex_index = state->base_vertex + state->minimum;
@@ -11637,6 +11667,13 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 		}
 		D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
 			journal_vertices(state->primitive, state->count), indices);
+		if (twin)
+		{
+			inputs.material_modes = (uint32_t)twin;
+			D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
+				journal_vertices(state->primitive, state->count), indices);
+			inputs.material_modes = 0;
+		}
 		break;
 	case JOURNAL_DRAW_IMMEDIATE:
 	{
