@@ -146,6 +146,13 @@ symbols in this file:
 #include "mcc_share.h" /* port: port/linux/game/mcc_share.c */
 #include "mods.h" /* port: port/linux/game/mods.c */
 
+/* port: the cache file's vertex buffers' tables, by the tag whose they
+are (NONE the tags') and their part (port/linux/src/d3d8_device.c: a map's
+preparation keeps a vertex stream by its buffer's place in them, wherever
+the platform loads the geometry, #1450) */
+void d3d8_vertex_buffers_registered(void const *first, long count, unsigned long owner, unsigned long part);
+void d3d8_vertex_buffers_deregistered(void const *first);
+
 /* ---------- constants */
 
 enum
@@ -643,6 +650,7 @@ void scenario_tags_unload(
 	else
 	{
 		tags_header_deregister_vertex_and_index_buffers(cache_file_globals.tag_header);
+		d3d8_vertex_buffers_deregistered(cache_file_globals.tag_header->vertex_buffers); /* port: #1450 */
 	}
 	cache_file_globals.tags_loaded = FALSE;
 	global_tag_instances = NULL;
@@ -1471,6 +1479,12 @@ long scenario_tags_load(
 			global_tag_instances = cache_file_globals.tag_header->tag_instances;
 			global_tag_count = cache_file_globals.tag_header->tag_count;
 			tags_header_register_vertex_and_index_buffers(cache_file_globals.tag_header);
+			/* port: each a model's part's (#1450) */
+			d3d8_vertex_buffers_registered(
+				cache_file_globals.tag_header->vertex_buffers,
+				cache_file_globals.tag_header->vertex_buffer_count,
+				(unsigned long)NONE,
+				0);
 			cache_file_globals.tags_loaded = TRUE;
 			/* port: a PAL map played as the NTSC maps are (port/linux/game/pal_tags.c) */
 			{
@@ -1749,6 +1763,19 @@ boolean scenario_structure_bsp_load(
 		0xE0,
 		cache_file_globals.structure_bsp_header->signature==CACHE_FILE_STRUCTURE_BSP_HEADER_SIGNATURE);
 	structure_bsp_header_register_vertex_buffers(cache_file_globals.structure_bsp_header);
+	/* port: the structure's vertices' and its lightmap's (the second table
+	the one cache_files_windows.c registers as lightmap_vertex_buffers), by
+	the structure's tag (#1450) */
+	d3d8_vertex_buffers_registered(
+		cache_file_globals.structure_bsp_header->vertex_buffers,
+		cache_file_globals.structure_bsp_header->vertex_buffer_count,
+		(unsigned long)reference->structure_bsp.index,
+		1);
+	d3d8_vertex_buffers_registered(
+		cache_file_globals.structure_bsp_header->index_buffers,
+		cache_file_globals.structure_bsp_header->index_buffer_count,
+		(unsigned long)reference->structure_bsp.index,
+		2);
 	tag_instance = cache_get_tag_instance(reference->structure_bsp.index);
 	match_assert(
 		"c:\\halo\\SOURCE\\cache\\cache_files.c",
@@ -1780,6 +1807,8 @@ void scenario_structure_bsp_unload(
 	}
 
 	structure_bsp_header_deregister_vertex_buffers(cache_file_globals.structure_bsp_header);
+	d3d8_vertex_buffers_deregistered(cache_file_globals.structure_bsp_header->vertex_buffers); /* port: #1450 */
+	d3d8_vertex_buffers_deregistered(cache_file_globals.structure_bsp_header->index_buffers);
 	/* port: the buffers a Halo Custom Edition bsp was given
 	(port/linux/game/custom_edition_geometry.c) */
 	if (custom_edition_cache_tags_loaded())

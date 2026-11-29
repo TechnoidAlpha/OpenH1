@@ -1680,6 +1680,10 @@ struct d3d8_device
 	{
 		DWORD data;
 		UINT stride;
+		/* the buffer SetStreamSource was given (a map's preparation keeps
+		the stream by it: journal_stream_keep); never read through but
+		where it is one of the buffers the device knows */
+		const D3DVertexBuffer *buffer;
 	} streams[16];
 	/* SetIndices' base vertex: added to every index of an indexed draw (the
 	dynamic vertex buffers keep each buffer's vertices at an offset into one
@@ -8562,6 +8566,7 @@ void WINAPI D3DDevice_SetStreamSource(UINT stream_number, D3DVertexBuffer *strea
 		return;
 	device.streams[stream_number].data = stream_data ? stream_data->Data : 0;
 	device.streams[stream_number].stride = stride;
+	device.streams[stream_number].buffer = stream_data;
 }
 
 void WINAPI D3DDevice_SetIndices(D3DIndexBuffer *index_data, UINT base_vertex_index)
@@ -10638,6 +10643,9 @@ struct journal_object
 	uint32_t format, size;
 };
 
+/* (a stream's words in an entry: JOURNAL_STREAM_KIND and the rest) */
+#define JOURNAL_STREAM_WORDS 6
+
 struct journal_state
 {
 	uint32_t primitive, start, count, base_vertex, minimum, immediate_written;
@@ -10645,10 +10653,10 @@ struct journal_state
 	struct journal_object textures[D3DTSS_MAXSTAGES], palettes[D3DTSS_MAXSTAGES], render_target, depth_stencil;
 	uint32_t viewport[6];
 	uint32_t vertex_shader, program, program_address, shader_constant_mode;
-	/* each vertex stream: its memory by name and offset, or its address
-	where no geometry by name holds it (journal_stream_keep), and its
-	stride */
-	uint32_t streams[16][3];
+	/* each vertex stream: its memory by what holds it (a cache file's
+	buffer, a named geometry, a buffer the game made) and its offset there,
+	or its address, and its stride (journal_stream_keep: JOURNAL_STREAM_*) */
+	uint32_t streams[16][JOURNAL_STREAM_WORDS];
 	/* the front end's own inputs to the draw's pipeline, whole (draw_inputs:
 	a field added there is journaled with it), and the glows' count */
 	struct draw_inputs inputs;
@@ -10677,28 +10685,50 @@ static struct
 	unsigned long unknown;
 	const struct halo_gpu_journal_bitmaps *bitmaps;
 	unsigned char pages[MIRROR_PAGE_SLOTS / 8];
+	/* (recorded) the kept draws' streams, by their kind (_journal_stream_*) */
+	unsigned long kept_streams[5];
 	/* (played) the model draws played again with their material maps
 	(journal_material_twin) */
 	unsigned long material_twins;
-	/* (played) the things not found logged (journal_unknown_note) */
-	unsigned long unknown_logged;
+	/* (played) the things not found logged (journal_unknown_note), and the
+	draws whose streams' buffers were not the record's
+	(journal_unmatched_note) */
+	unsigned long unknown_logged, unmatched;
 	/* (played) display.temporal_aa's motion drawn now, and the backend
 	told the objects' span is open (journal_motion_span) */
 	BOOL motion, motion_objects;
 } journal;
 
-/* ---------- geometry by name (#1169)
+/* ---------- a vertex stream as a record keeps it (#1169, #1450)
 
-A vertex buffer's memory is kept by a record as the geometry that holds it,
-named (d3d8_geometry_named: a Custom Edition map's models' and structure's,
-a mod's model's, all made with XPhysicalAlloc top-down, where what else is
-loaded decides the address), and its offset in it, found again by that
-name as the record plays (journal_stream_place), wherever the geometry is
-now; else (the stock maps' own, at the places their caches load to) by its
-address. Either way a draw played back reads only memory that is there and
-readable now (journal_streams_usable: platform_contiguous_readable): one
-that is not is skipped and counted unknown, the record then passed over and
-the map walked, never a read of a page let go. */
+A vertex buffer's memory is kept by a record as what holds it, never by
+where the platform put it (where a cache file's geometry lands depends on
+the caches' sizes and what else is loaded: on the Mac, the AArch64 guest's
+4 MB sound cache put every stock map's geometry 12 MB from Linux's, and the
+shipped records, made on Linux, never played there):
+- a cache file's own buffer (the tags' table, each a model's part's, and a
+  structure's two, its vertices' and its lightmap's): the tag whose table
+  it is (the structure's, NONE the tags'), the table's part and the
+  buffer's index in it, as the game registers them when the map and each
+  structure load (d3d8_vertex_buffers_registered: cache_files.c), and its
+  first bytes' hash, which playback checks: a buffer at that place that is
+  not the record's refuses the record (journal_unmatched_note), never drawn;
+- a geometry the port made and named (d3d8_geometry_named: a Custom Edition
+  map's models' and structure's, a mod's model's, made with XPhysicalAlloc
+  top-down, where what else is loaded decides the address): its name and
+  the offset in it (#1169);
+- a buffer the game made (CreateVertexBuffer: the dynamic vertices', a
+  menu model's or an MCC model's part): its length and its place among the
+  buffers of that length there now, in the order they were made
+  (d3d8_vertex_buffer_made); one not there now, or shorter than the offset,
+  refuses the record too;
+- else (a buffer of the game's own outside these) its address.
+Each is found again as the record plays (journal_stream_place) wherever it
+is now; a draw played back reads only memory that is there and readable
+(journal_streams_usable: platform_contiguous_readable). A structure's
+buffers are not there while another structure is loaded: its draws, in a
+record's later structure's segment, read their few vertices elsewhere
+(halo_gpu_journal_elsewhere). */
 
 #define GEOMETRY_NAMES 256
 
@@ -10708,9 +10738,73 @@ static struct
 	unsigned long base, size;
 } geometry_names[GEOMETRY_NAMES];
 
-/* the streams of the entry played whose geometry was not found by its name
-(journal_restore), a bit each */
-static uint32_t journal_lost_streams;
+/* the cache files' tables registered: the tags', and the structure's two
+(its vertices' and its lightmap's) */
+#define VERTEX_TABLES 8
+
+static struct
+{
+	const D3DVertexBuffer *first;
+	unsigned long count;
+	uint32_t owner, part;
+} vertex_tables[VERTEX_TABLES];
+
+/* the vertex buffers the game made (CreateVertexBuffer), in the order it
+made them, and how many times one was made or let go (vertex_made_find's
+cache) */
+static struct vertex_made
+{
+	const D3DVertexBuffer *buffer;
+	unsigned long length;
+} *vertex_made;
+static unsigned long vertex_made_count, vertex_made_capacity, vertex_made_generation;
+
+/* a stream's words in an entry (struct journal_state's streams) */
+enum
+{
+	/* (_journal_stream_*) */
+	JOURNAL_STREAM_KIND,
+	/* (a named geometry's name; a table's tag; a made buffer's length) */
+	JOURNAL_STREAM_OWNER,
+	/* (a table's part and its buffer's index in it; a made buffer's place
+	among those of its length) */
+	JOURNAL_STREAM_INDEX,
+	/* (its offset in what holds it, or its address) */
+	JOURNAL_STREAM_OFFSET,
+	JOURNAL_STREAM_STRIDE,
+	/* (a table's buffer's first bytes' hash) */
+	JOURNAL_STREAM_CHECK,
+};
+
+enum
+{
+	_journal_stream_none,
+	_journal_stream_address,
+	_journal_stream_named,
+	_journal_stream_table,
+	_journal_stream_made,
+};
+
+typedef char journal_stream_words[JOURNAL_STREAM_CHECK + 1 == JOURNAL_STREAM_WORDS ? 1 : -1];
+
+/* a table's part and index as one word */
+#define JOURNAL_STREAM_PART_SHIFT 24
+/* the bytes of a table's buffer its check is of */
+#define JOURNAL_STREAM_CHECK_BYTES 16
+
+enum
+{
+	JOURNAL_STREAM_FOUND,
+	/* (what holds it not there now: a structure not loaded, a named
+	geometry not made) */
+	JOURNAL_STREAM_LOST,
+	/* (there, but not the record's) */
+	JOURNAL_STREAM_UNMATCHED,
+};
+
+/* the streams of the entry played whose memory is not there now
+(journal_restore), and whose buffer is not the record's, a bit each */
+static uint32_t journal_lost_streams, journal_unmatched_streams;
 
 static uint32_t geometry_name_hash(const char *name)
 {
@@ -10757,50 +10851,275 @@ void d3d8_geometry_unnamed(const void *base)
 	}
 }
 
-/* a stream's memory (its Data, physical) as a record keeps it: the name of
-the geometry that holds it and its offset there, or 0 and its address */
-static void journal_stream_keep(uint32_t data, uint32_t kept[2])
+void d3d8_vertex_buffers_registered(const void *first, long count, unsigned long owner, unsigned long part)
 {
-	unsigned long address = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(data);
+	int index, free_slot = -1;
+
+	if (!first || count <= 0)
+		return;
+	/* (one map's tags and one structure are loaded at a time: a map's tags
+	replace every table, a structure's the structure's before, whether or
+	not they were let go, as a map closed whole is not) */
+	for (index = 0; index < VERTEX_TABLES; index++)
+	{
+		if (vertex_tables[index].first == first || !part || vertex_tables[index].part == (uint32_t)part)
+			memset(&vertex_tables[index], 0, sizeof(vertex_tables[index]));
+	}
+	for (index = 0; index < VERTEX_TABLES && free_slot < 0; index++)
+	{
+		if (!vertex_tables[index].first)
+			free_slot = index;
+	}
+	if (free_slot < 0)
+	{
+		platform_log("GPU: journal: more than %d vertex buffer tables: one kept by its addresses", VERTEX_TABLES);
+		return;
+	}
+	vertex_tables[free_slot].first = first;
+	vertex_tables[free_slot].count = (unsigned long)count;
+	vertex_tables[free_slot].owner = (uint32_t)owner;
+	vertex_tables[free_slot].part = (uint32_t)part;
+}
+
+void d3d8_vertex_buffers_deregistered(const void *first)
+{
 	int index;
 
-	kept[0] = 0;
-	kept[1] = data;
-	if (!data)
+	for (index = 0; index < VERTEX_TABLES; index++)
+	{
+		if (vertex_tables[index].first == first)
+			memset(&vertex_tables[index], 0, sizeof(vertex_tables[index]));
+	}
+}
+
+void d3d8_vertex_buffer_made(const void *buffer, unsigned long length)
+{
+	if (vertex_made_count == vertex_made_capacity)
+	{
+		unsigned long capacity = vertex_made_capacity ? vertex_made_capacity * 2 : 256;
+		struct vertex_made *larger = realloc(vertex_made, capacity * sizeof(*larger));
+
+		/* (out of memory: a stream of it is kept by its address) */
+		if (!larger)
+			return;
+		vertex_made = larger;
+		vertex_made_capacity = capacity;
+	}
+	vertex_made[vertex_made_count].buffer = buffer;
+	vertex_made[vertex_made_count].length = length;
+	vertex_made_count++;
+	vertex_made_generation++;
+}
+
+void d3d8_vertex_buffer_freed(const void *buffer)
+{
+	unsigned long index;
+
+	for (index = 0; index < vertex_made_count; index++)
+	{
+		if (vertex_made[index].buffer == buffer)
+		{
+			memmove(&vertex_made[index], &vertex_made[index + 1],
+				(vertex_made_count - index - 1) * sizeof(*vertex_made));
+			vertex_made_count--;
+			vertex_made_generation++;
+			return;
+		}
+	}
+}
+
+/* a made buffer's entry (its index in vertex_made), or -1 */
+static long vertex_made_find(const D3DVertexBuffer *buffer)
+{
+	/* (a recording asks of the same few buffers a million times) */
+	static struct
+	{
+		const D3DVertexBuffer *buffer;
+		unsigned long generation;
+		long index;
+	} cache[64];
+	unsigned long slot = ((unsigned long)buffer >> 4) % 64, index;
+
+	if (cache[slot].buffer == buffer && cache[slot].generation == vertex_made_generation)
+		return cache[slot].index;
+	cache[slot].buffer = buffer;
+	cache[slot].generation = vertex_made_generation;
+	cache[slot].index = -1;
+	for (index = 0; index < vertex_made_count; index++)
+	{
+		if (vertex_made[index].buffer == buffer)
+		{
+			cache[slot].index = (long)index;
+			break;
+		}
+	}
+	return cache[slot].index;
+}
+
+/* a table's buffer's check: its first bytes' hash, never 0 (0 where they
+are not readable) */
+static uint32_t journal_buffer_check(const D3DVertexBuffer *buffer)
+{
+	const unsigned char *bytes = (const unsigned char *)PLATFORM_PHYSICAL_TO_VIRTUAL(buffer->Data);
+	uint32_t hash = 2166136261u;
+	unsigned long index;
+
+	if (!buffer->Data || !platform_contiguous_readable(bytes, JOURNAL_STREAM_CHECK_BYTES))
+		return 0;
+	for (index = 0; index < JOURNAL_STREAM_CHECK_BYTES; index++)
+		hash = (hash ^ bytes[index]) * 16777619u;
+	return hash ? hash : 1;
+}
+
+/* whether the declaration now reads a stream (none: every one) */
+static BOOL journal_stream_read(unsigned long stream)
+{
+	const struct vertex_shader_object *declaration = device.vertex_shader;
+	unsigned long index;
+
+	if (!declaration)
+		return TRUE;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		if (declaration->elements[index].stream == stream &&
+			declaration->elements[index].format != XGPU_VERTEX_NONE_FORMAT)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* a stream of the device's as a record keeps it */
+static void journal_stream_keep(unsigned long stream, uint32_t kept[JOURNAL_STREAM_WORDS])
+{
+	uint32_t data = (uint32_t)device.streams[stream].data;
+	const D3DVertexBuffer *buffer = device.streams[stream].buffer;
+	unsigned long address = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(data);
+	long made;
+	int index;
+
+	memset(kept, 0, JOURNAL_STREAM_WORDS * sizeof(*kept));
+	kept[JOURNAL_STREAM_STRIDE] = (uint32_t)device.streams[stream].stride;
+	/* (only a stream the draw's declaration reads: another's memory, left
+	from an earlier draw, may be let go or another map's since, and no
+	pipeline is made of it) */
+	if (!data || !journal_stream_read(stream))
 		return;
 	for (index = 0; index < GEOMETRY_NAMES; index++)
 	{
 		if (geometry_names[index].name && address >= geometry_names[index].base &&
 			address - geometry_names[index].base < geometry_names[index].size)
 		{
-			kept[0] = geometry_names[index].name;
-			kept[1] = (uint32_t)(address - geometry_names[index].base);
+			kept[JOURNAL_STREAM_KIND] = _journal_stream_named;
+			kept[JOURNAL_STREAM_OWNER] = geometry_names[index].name;
+			kept[JOURNAL_STREAM_OFFSET] = (uint32_t)(address - geometry_names[index].base);
 			return;
 		}
 	}
+	for (index = 0; buffer && index < VERTEX_TABLES; index++)
+	{
+		if (vertex_tables[index].first && buffer >= vertex_tables[index].first &&
+			(unsigned long)(buffer - vertex_tables[index].first) < vertex_tables[index].count)
+		{
+			kept[JOURNAL_STREAM_KIND] = _journal_stream_table;
+			kept[JOURNAL_STREAM_OWNER] = vertex_tables[index].owner;
+			kept[JOURNAL_STREAM_INDEX] = vertex_tables[index].part << JOURNAL_STREAM_PART_SHIFT |
+				(uint32_t)(buffer - vertex_tables[index].first);
+			kept[JOURNAL_STREAM_OFFSET] = data - (uint32_t)buffer->Data;
+			kept[JOURNAL_STREAM_CHECK] = journal_buffer_check(buffer);
+			return;
+		}
+	}
+	made = buffer ? vertex_made_find(buffer) : -1;
+	if (made >= 0)
+	{
+		unsigned long length = vertex_made[made].length, earlier = 0, other;
+
+		for (other = 0; other < (unsigned long)made; other++)
+			earlier += vertex_made[other].length == length;
+		kept[JOURNAL_STREAM_KIND] = _journal_stream_made;
+		kept[JOURNAL_STREAM_OWNER] = (uint32_t)length;
+		kept[JOURNAL_STREAM_INDEX] = (uint32_t)earlier;
+		kept[JOURNAL_STREAM_OFFSET] = data - (uint32_t)buffer->Data;
+		return;
+	}
+	kept[JOURNAL_STREAM_KIND] = _journal_stream_address;
+	kept[JOURNAL_STREAM_OFFSET] = data;
 }
 
-/* ...and its Data now: the geometry of that name, where it is now, at the
-offset; 0 and *lost where none has that name (or is smaller) */
-static uint32_t journal_stream_place(const uint32_t kept[2], BOOL *lost)
+/* ...and its Data now (0 where it is not FOUND: *status) */
+static uint32_t journal_stream_place(const uint32_t kept[JOURNAL_STREAM_WORDS], unsigned long *status)
 {
-	int index;
+	unsigned long index;
 
-	*lost = FALSE;
-	if (!kept[0])
-		return kept[1];
-	for (index = 0; index < GEOMETRY_NAMES; index++)
+	*status = JOURNAL_STREAM_FOUND;
+	switch (kept[JOURNAL_STREAM_KIND])
 	{
-		if (geometry_names[index].name == kept[0] && kept[1] < geometry_names[index].size)
-			return (uint32_t)PLATFORM_VIRTUAL_TO_PHYSICAL(geometry_names[index].base + kept[1]);
+	case _journal_stream_none:
+		return 0;
+	case _journal_stream_address:
+		return kept[JOURNAL_STREAM_OFFSET];
+	case _journal_stream_named:
+		for (index = 0; index < GEOMETRY_NAMES; index++)
+		{
+			if (geometry_names[index].name == kept[JOURNAL_STREAM_OWNER] &&
+				kept[JOURNAL_STREAM_OFFSET] < geometry_names[index].size)
+			{
+				return (uint32_t)PLATFORM_VIRTUAL_TO_PHYSICAL(geometry_names[index].base +
+					kept[JOURNAL_STREAM_OFFSET]);
+			}
+		}
+		*status = JOURNAL_STREAM_LOST;
+		return 0;
+	case _journal_stream_table:
+	{
+		uint32_t part = kept[JOURNAL_STREAM_INDEX] >> JOURNAL_STREAM_PART_SHIFT;
+		unsigned long buffer_index = kept[JOURNAL_STREAM_INDEX] & ((1u << JOURNAL_STREAM_PART_SHIFT) - 1);
+
+		for (index = 0; index < VERTEX_TABLES; index++)
+		{
+			const D3DVertexBuffer *buffer;
+
+			if (!vertex_tables[index].first || vertex_tables[index].owner != kept[JOURNAL_STREAM_OWNER] ||
+				vertex_tables[index].part != part)
+			{
+				continue;
+			}
+			buffer = vertex_tables[index].first + buffer_index;
+			if (buffer_index >= vertex_tables[index].count || !kept[JOURNAL_STREAM_CHECK] ||
+				journal_buffer_check(buffer) != kept[JOURNAL_STREAM_CHECK])
+			{
+				*status = JOURNAL_STREAM_UNMATCHED;
+				return 0;
+			}
+			return (uint32_t)buffer->Data + kept[JOURNAL_STREAM_OFFSET];
+		}
+		/* (a structure's, not loaded now; the tags' always are) */
+		*status = kept[JOURNAL_STREAM_OWNER] == 0xffffffffu ? JOURNAL_STREAM_UNMATCHED : JOURNAL_STREAM_LOST;
+		return 0;
 	}
-	*lost = TRUE;
+	case _journal_stream_made:
+	{
+		unsigned long earlier = 0;
+
+		for (index = 0; index < vertex_made_count; index++)
+		{
+			if (vertex_made[index].length != kept[JOURNAL_STREAM_OWNER] || earlier++ != kept[JOURNAL_STREAM_INDEX])
+				continue;
+			if (kept[JOURNAL_STREAM_OFFSET] >= vertex_made[index].length)
+				break;
+			return (uint32_t)vertex_made[index].buffer->Data + kept[JOURNAL_STREAM_OFFSET];
+		}
+		*status = JOURNAL_STREAM_UNMATCHED;
+		return 0;
+	}
+	}
+	*status = JOURNAL_STREAM_UNMATCHED;
 	return 0;
 }
 
 /* whether the vertices a played back draw reads, first and count of them
 (as setup_streams reads them: each stream the declaration takes), are in
-memory that is there and readable now, and their geometry found by name */
+memory that is there and readable now, and their buffers the record's */
 static BOOL journal_streams_usable(unsigned long first, unsigned long count)
 {
 	const struct vertex_shader_object *declaration = device.vertex_shader;
@@ -10815,7 +11134,7 @@ static BOOL journal_streams_usable(unsigned long first, unsigned long count)
 
 		if (stream >= 16 || element->format == XGPU_VERTEX_NONE_FORMAT)
 			continue;
-		if (journal_lost_streams & (1u << stream))
+		if ((journal_lost_streams | journal_unmatched_streams) & (1u << stream))
 			return FALSE;
 		if (!device.streams[stream].data)
 			continue;
@@ -10827,19 +11146,19 @@ static BOOL journal_streams_usable(unsigned long first, unsigned long count)
 	}
 	return TRUE;
 }
+/* (the streams as a record keeps them: up to here) */
 
-/* (render_prepared.c turns it on for every segment of a record: a draw
-of the structure loaded whose vertices are not where the record has them,
-a record made where the caches place the geometry elsewhere, reads them
-so too.) A record's later structure's walk (render_prepared.c's segments) drew
+/* A record's later structure's walk (render_prepared.c's segments) drew
 from its own structure's vertices, which are not loaded as the record plays
-(the stock maps' place holds the structure loaded now; a Custom Edition
+(its table is not registered now, JOURNAL_STREAM_LOST; a Custom Edition
 structure's named geometry, or an MCC one's, is not there at all). Its draws
 make the same pipelines from any vertices (a pipeline is made of the
 declaration and the strides, never the vertices' values: a played draw
 draws nothing), so with halo_gpu_journal_elsewhere on, a draw whose
 vertices are not there reads its few from memory a draw played before read
-(journal_elsewhere_note): always memory that is there and readable now. */
+(journal_elsewhere_note): always memory that is there and readable now.
+A stream whose buffer is there but not the record's is never placed so
+(journal_unmatched_streams): the record is refused. */
 
 static struct
 {
@@ -10848,24 +11167,14 @@ static struct
 	unsigned long address, bytes;
 } journal_elsewhere;
 
-#define JOURNAL_ELSEWHERE_BYTES 4096UL
-/* (the Xbox's tag cache, at its fixed place on every platform: readable
-memory a draw can read its few vertices from before any played draw has
-read its own: halo_gpu_journal_elsewhere) */
-#define JOURNAL_ELSEWHERE_FIRST 0x803A6000UL
-
 void halo_gpu_journal_elsewhere(int on)
 {
 	journal_elsewhere.on = on != 0;
 	if (!on)
 		journal_elsewhere.address = journal_elsewhere.bytes = 0;
-	else if (!journal_elsewhere.bytes &&
-		platform_contiguous_readable((const void *)JOURNAL_ELSEWHERE_FIRST, JOURNAL_ELSEWHERE_BYTES))
-	{
-		journal_elsewhere.address = JOURNAL_ELSEWHERE_FIRST;
-		journal_elsewhere.bytes = JOURNAL_ELSEWHERE_BYTES;
-	}
 }
+
+#define JOURNAL_ELSEWHERE_BYTES 4096UL
 
 /* a played draw's vertices, there and read (first of them): where a draw
 of a structure not loaded can read its own */
@@ -10946,6 +11255,9 @@ void d3d8_resource_created(void *resource)
 void d3d8_resource_freed(void *resource)
 {
 	unsigned long index;
+
+	if ((((const DWORD *)resource)[0] & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_VERTEXBUFFER)
+		d3d8_vertex_buffer_freed(resource);
 
 	for (index = 0; index < resource_count; index++)
 	{
@@ -11033,6 +11345,7 @@ struct journal_saved
 	unsigned long program_address;
 	D3DSHADERCONSTANTMODE shader_constant_mode;
 	DWORD stream_data[16];
+	const D3DVertexBuffer *stream_buffer[16];
 	UINT stream_stride[16], base_vertex_index;
 	float attributes[XGPU_VERTEX_ATTRIBUTE_COUNT][4];
 	struct draw_inputs inputs;
@@ -11264,6 +11577,42 @@ static void journal_unknown_note(const char *what, unsigned long a, unsigned lon
 	journal.unknown++;
 }
 
+/* (played) a draw a stream of which the declaration reads is a buffer
+that is not the record's (journal_stream_place's JOURNAL_STREAM_UNMATCHED:
+a cache file's buffer whose first bytes are another's, a buffer the game
+made not there or too short): TRUE, the draw refused, never drawn, and the
+record with it (counted unknown, render_prepared.c), the first few logged */
+static BOOL journal_unmatched_note(const struct journal_state *state)
+{
+	const struct vertex_shader_object *declaration = device.vertex_shader;
+	unsigned long index;
+
+	if (!journal_unmatched_streams || !declaration)
+		return FALSE;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		unsigned long stream = declaration->elements[index].stream;
+		const uint32_t *kept;
+
+		if (stream >= 16 || declaration->elements[index].format == XGPU_VERTEX_NONE_FORMAT ||
+			!(journal_unmatched_streams & (1u << stream)))
+			continue;
+		kept = state->streams[stream];
+		if (journal.unknown_logged < 12)
+		{
+			journal.unknown_logged++;
+			platform_log("GPU: journal: a vertex stream's buffer is not the record's (kind %u, owner %08lx, part and "
+				"index %08lx, check %08lx): the record refused", (unsigned)kept[JOURNAL_STREAM_KIND],
+				(unsigned long)kept[JOURNAL_STREAM_OWNER], (unsigned long)kept[JOURNAL_STREAM_INDEX],
+				(unsigned long)kept[JOURNAL_STREAM_CHECK]);
+		}
+		journal.unknown++;
+		journal.unmatched++;
+		return TRUE;
+	}
+	return FALSE;
+}
+
 static void *journal_resolve(const struct journal_object *object)
 {
 	unsigned long index;
@@ -11341,10 +11690,7 @@ static void journal_capture(struct journal_state *state)
 	state->program_address = (uint32_t)device.program_address;
 	state->shader_constant_mode = (uint32_t)device.shader_constant_mode;
 	for (index = 0; index < 16; index++)
-	{
-		journal_stream_keep((uint32_t)device.streams[index].data, state->streams[index]);
-		state->streams[index][2] = (uint32_t)device.streams[index].stride;
-	}
+		journal_stream_keep((unsigned long)index, state->streams[index]);
 	/* (the front end's own inputs, whole, whatever the settings: draw_inputs) */
 	state->inputs = inputs;
 	state->halos_count = (uint32_t)dynamic_lights.halos.count;
@@ -11414,6 +11760,7 @@ static void journal_draw(unsigned long op, unsigned long primitive, unsigned lon
 	unsigned long base_vertex, unsigned long minimum)
 {
 	static struct journal_state state;
+	unsigned long before;
 
 	journal_capture(&state);
 	state.primitive = (uint32_t)primitive;
@@ -11422,7 +11769,22 @@ static void journal_draw(unsigned long op, unsigned long primitive, unsigned lon
 	state.base_vertex = (uint32_t)base_vertex;
 	state.minimum = (uint32_t)minimum;
 	state.immediate_written = op == JOURNAL_DRAW_IMMEDIATE ? (uint32_t)device.immediate_written : 0;
+	before = journal.count;
 	journal_append(op, &state);
+	/* (the kept draws' streams counted by what holds them: logged with the
+	record, halo_gpu_journal_take) */
+	if (journal.count != before && op != JOURNAL_DRAW_IMMEDIATE)
+	{
+		unsigned long stream;
+
+		for (stream = 0; stream < 16; stream++)
+		{
+			uint32_t kind = state.streams[stream][JOURNAL_STREAM_KIND];
+
+			if (kind < sizeof(journal.kept_streams) / sizeof(journal.kept_streams[0]))
+				journal.kept_streams[kind]++;
+		}
+	}
 }
 
 static void journal_operation(unsigned long op, const void *arguments, unsigned long bytes)
@@ -11526,6 +11888,10 @@ unsigned int *halo_gpu_journal_take(unsigned int *count, unsigned int *unknown)
 	/* (the pages' runs, last) */
 	journal_runs(journal.pages, MIRROR_PAGE_COUNT, MIRROR_PAGE_SIZE);
 	*unknown = (unsigned int)journal.unknown;
+	platform_log("GPU: journal: the recorded draws' vertex streams: %lu a cache file's buffers, %lu named geometry's, "
+		"%lu buffers the game made, %lu by their address", journal.kept_streams[_journal_stream_table],
+		journal.kept_streams[_journal_stream_named], journal.kept_streams[_journal_stream_made],
+		journal.kept_streams[_journal_stream_address]);
 	if (journal.failed)
 	{
 		free(journal.words);
@@ -11552,8 +11918,10 @@ JOURNAL_VIEW_SCREEN; 12: the front end's inputs whole, struct draw_inputs;
 13: a stream's memory by its geometry's name and offset, #1169; 14: the
 objects' span for display.temporal_aa, draw_inputs' motion_objects; 15: a model's material maps' bits,
 draw_inputs' material_modes; 16: a draw's ray-traced reflection's tag,
-draw_inputs' rt_reflection) */
-#define JOURNAL_FORM 16
+draw_inputs' rt_reflection; 17: a stream by what holds it, a cache file's
+buffer by its tag, part and index, and its check, a buffer the game made by
+its length and place, #1450) */
+#define JOURNAL_FORM 17
 
 unsigned int halo_gpu_journal_form(void)
 {
@@ -11607,15 +11975,18 @@ static void journal_restore(const struct journal_state *state)
 	device.program_address = state->program_address < VERTEX_PROGRAM_SLOTS ? state->program_address : 0;
 	device.program_slots[device.program_address] = program;
 	device.shader_constant_mode = (D3DSHADERCONSTANTMODE)state->shader_constant_mode;
-	journal_lost_streams = 0;
+	journal_lost_streams = journal_unmatched_streams = 0;
 	for (index = 0; index < 16; index++)
 	{
-		BOOL lost;
+		unsigned long status;
 
-		device.streams[index].data = journal_stream_place(state->streams[index], &lost);
-		device.streams[index].stride = state->streams[index][2];
-		if (lost)
+		device.streams[index].data = journal_stream_place(state->streams[index], &status);
+		device.streams[index].stride = state->streams[index][JOURNAL_STREAM_STRIDE];
+		device.streams[index].buffer = NULL;
+		if (status == JOURNAL_STREAM_LOST)
 			journal_lost_streams |= 1u << index;
+		else if (status == JOURNAL_STREAM_UNMATCHED)
+			journal_unmatched_streams |= 1u << index;
 	}
 	inputs = state->inputs;
 	dynamic_lights.reach_count = -1;
@@ -11674,12 +12045,15 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	{
 	/* (a draw whose vertices are not there now: skipped, unknown, #1169) */
 	case JOURNAL_DRAW:
+		if (journal_unmatched_note(state))
+			break;
 		if (journal_streams_usable(state->start, journal_vertices(state->primitive, state->count)))
 			journal_elsewhere_note(state->start);
 		else if (!journal_elsewhere_place(state->start, journal_vertices(state->primitive, state->count)))
 		{
-			journal_unknown_note("a draw's vertices (stream 0's name, offset, start)", state->streams[0][0],
-				state->streams[0][1], state->start);
+			journal_unknown_note("a draw's vertices (stream 0's kind, owner, offset)",
+				state->streams[0][JOURNAL_STREAM_KIND], state->streams[0][JOURNAL_STREAM_OWNER],
+				state->streams[0][JOURNAL_STREAM_OFFSET]);
 			break;
 		}
 		D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
@@ -11694,13 +12068,16 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 		break;
 	case JOURNAL_DRAW_INDEXED:
 		device.base_vertex_index = state->base_vertex + state->minimum;
+		if (journal_unmatched_note(state))
+			break;
 		/* (its indices all 0: the one vertex at its base) */
 		if (journal_streams_usable(device.base_vertex_index, 1))
 			journal_elsewhere_note(device.base_vertex_index);
 		else if (!journal_elsewhere_place(device.base_vertex_index, 1))
 		{
-			journal_unknown_note("a draw's vertices (stream 0's name, offset, start)", state->streams[0][0],
-				state->streams[0][1], state->start);
+			journal_unknown_note("a draw's vertices (stream 0's kind, owner, offset)",
+				state->streams[0][JOURNAL_STREAM_KIND], state->streams[0][JOURNAL_STREAM_OWNER],
+				state->streams[0][JOURNAL_STREAM_OFFSET]);
 			break;
 		}
 		D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
@@ -12033,6 +12410,7 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	{
 		saved.stream_data[index] = device.streams[index].data;
 		saved.stream_stride[index] = device.streams[index].stride;
+		saved.stream_buffer[index] = device.streams[index].buffer;
 	}
 	saved.base_vertex_index = device.base_vertex_index;
 	memcpy(saved.attributes, device.attributes, sizeof(saved.attributes));
@@ -12044,6 +12422,7 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	journal.unknown = 0;
 	journal.material_twins = 0;
 	journal.unknown_logged = 0;
+	journal.unmatched = 0;
 	/* (display.temporal_aa: the objects' motion drawn in play, as
 	halo_motion_window draws it; the technique's own passes then prepared
 	too, as a walk's window's resolve prepares them) */
@@ -12056,6 +12435,9 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 		MIRROR_PAGE_SIZE, &reader);
 	journal_playing = FALSE;
 	journal_prefetch_end();
+	if (journal.unmatched)
+		platform_log("GPU: a record's %lu draws refused: their vertex streams' buffers are not the record's",
+			journal.unmatched);
 	if (journal.material_twins)
 		platform_log("GPU: a record's %lu model draws played again with their material maps (the MCC import's or the "
 			"mods')", journal.material_twins);
@@ -12081,6 +12463,7 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	{
 		device.streams[index].data = saved.stream_data[index];
 		device.streams[index].stride = saved.stream_stride[index];
+		device.streams[index].buffer = saved.stream_buffer[index];
 	}
 	device.base_vertex_index = saved.base_vertex_index;
 	memcpy(device.attributes, saved.attributes, sizeof(saved.attributes));

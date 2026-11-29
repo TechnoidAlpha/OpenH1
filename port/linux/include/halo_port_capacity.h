@@ -99,13 +99,11 @@ campaign map's dialogue and music did, "SOUND CACHE BLOWN" in debug.txt).
 The desktop builds' cache is 16 MB (the x86-64 guest's too, and the Mac's);
 the other AArch64 guests keep the Xbox's, as an Xbox map fills a larger one
 before it lets go of a sound, and its size is the same for every map. The
-Mac's is the desktops' as its texture cache is: the caches are placed first
-and the map's geometry below them, so that with the same sizes a stock
-map's geometry is where it is on Linux, and the shipped records of the
-maps' preparation (made on Linux, render_prepared.c), which keep its
-vertices by their address, play there. With the Xbox's 4 MB every draw of
-them was 12 MB off, not found: each stock map was walked as it loaded, and
-each later structure in play. */
+Mac's is the desktops' as its texture cache is: it plays the same Custom
+Edition maps and mods, whose sounds fill 4 MB, and 12 MB is nothing beside
+its memory. (It no longer bears on the maps' preparation records: they keep
+the geometry by its cache file's buffers, wherever the caches place it,
+d3d8_device.c's journal_stream_keep, #1450.) */
 
 #if defined(HALO_GUEST) && defined(__aarch64__) && !(defined(HALO_MACOS) && !defined(HALO_IOS))
 #define HALO_PORT_SOUND_CACHE_SIZE 0x400000 /* (0x400000) */
