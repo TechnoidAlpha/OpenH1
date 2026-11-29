@@ -87,6 +87,7 @@
 		<row key="dialogue_volume" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<row key="effects_volume" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<row key="background_volume" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
+		<row key="propagation" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<row key="listening_mode" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<section key="section_2" title="SUBTITLES"/>
 		<row key="subtitles" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
@@ -99,6 +100,9 @@
 		<row key="stereo_spread" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
 		<row key="resampler" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
 		<row key="menu_sounds" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="inhouse_prebake" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="speaker_render" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="crossover_hz" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
 	</screen>
 	<screen name="goat/controls" kind="goat" tab="CONTROLS">
 		<section key="section_0" title="MOUSE AND KEYBOARD"/>

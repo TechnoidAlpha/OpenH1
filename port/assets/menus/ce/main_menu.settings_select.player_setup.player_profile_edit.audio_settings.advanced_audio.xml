@@ -19,6 +19,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/section_7" x="28" y="148"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_stereo_spread" x="28" y="168"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_resampler" x="28" y="189"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_inhouse_prebake" x="28" y="210"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/button_bar" y="414"/>
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/button_bar" type="column_list" width="640" height="28" flags="pass_unhandled_to_focused_child left_right_tabs_items" source="tools/port_settings.py settings_files/_settings_page">
@@ -186,6 +187,47 @@
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_inhouse_prebake" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_spinner" x="188"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_seg0" x="188" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_seg1" x="240" y="1"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" string_index="11" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_seg1" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="ON|OFF" setting="audio.inhouse_prebake" values="true|false" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+		<on event="a" run="port setting segment"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_speaker_render" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" platform="desktop" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_spinner" x="188"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_seg0" x="188" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_seg1" x="265" y="1"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" string_index="12" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_seg0" type="text" controller="1" width="73" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="XBOX" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_seg1" type="text" controller="1" width="73" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="PANNED" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="XBOX|PANNED" setting="audio.speaker_render" values="xbox|panned" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+		<on event="a" run="port setting segment"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_crossover_hz" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" platform="desktop" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_spinner" x="188"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" string_index="13" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="OFF|60 HZ|80 HZ|100 HZ|120 HZ" setting="audio.crossover_hz" values="0|60|80|100|120" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+	</widget>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels">
 		<string text="SUBTITLES"/>
 		<string text="SUBTITLES"/>
@@ -198,6 +240,9 @@
 		<string text="STEREO SPREAD"/>
 		<string text="RESAMPLER"/>
 		<string text="MENU SOUNDS"/>
+		<string text="PRE-BAKE BEFORE PLAY"/>
+		<string text="SPEAKER RENDER"/>
+		<string text="CROSSOVER"/>
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/help_strings">
 		<string text=""/>
@@ -212,5 +257,8 @@
 		<string text="How wide stereo sounds from mods and custom maps are heard: left and right from either side, narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox."/>
 		<string text="How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; Classic is brighter but harsher. Xbox and Classic cost a little less."/>
 		<string text="The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own sounds play as set."/>
+		<string text="In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right from the first second.|The load waits for it the first time: seconds on a fast processor, up to two minutes on a slow one. After that it is read from disk."/>
+		<string text="On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. Takes effect when the game restarts."/>
+		<string text="With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for speakers too small for it. 80 Hz suits most. Takes effect when the game restarts."/>
 	</strings>
 </menus>

@@ -157,6 +157,12 @@
 		<row key="background_volume" kind="slider" setting="audio.background_volume" label="BACKGROUND VOLUME" crumb="AUDIO › VOLUME" when="desktop" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it as it is.</help>
 		</row>
+		<row key="propagation" kind="choice" setting="audio.propagation" label="AUDIO MODE" crumb="AUDIO › VOLUME" search_choices="xbox in house" when="goat_menus">
+			<help>How sounds reach you past walls and doors. Xbox as the Xbox did; Enhanced follows the level's shape; In-house adds the air and edges.</help>
+			<choice shown="XBOX" value="xbox"/>
+			<choice shown="ENHANCED" value="enhanced"/>
+			<choice shown="IN-HOUSE" value="inhouse"/>
+		</row>
 		<row key="listening_mode" kind="choice" setting="audio.listening_mode" label="LISTENING MODE" crumb="AUDIO › VOLUME" search_choices="night">
 			<help>Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds come up, explosions and gunfire come down.</help>
 			<choice shown="DEFAULT" value="default"/>
@@ -221,6 +227,25 @@
 			<help>The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own sounds play as set.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="inhouse_prebake" kind="choice" setting="audio.inhouse_prebake" label="PRE-BAKE BEFORE PLAY" crumb="AUDIO › SUBTITLES &amp; MORE" enabled="inhouse_heard+goat_menus">
+			<help>In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right from the first second.</help>
+			<note>The load waits for it the first time: seconds on a fast processor, up to two minutes on a slow one. After that it is read from disk.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="speaker_render" kind="choice" setting="audio.speaker_render" label="SPEAKER RENDER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="xbox panned" when="desktop+goat_menus">
+			<help>On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. Takes effect when the game restarts.</help>
+			<choice shown="XBOX" value="xbox"/>
+			<choice shown="PANNED" value="panned"/>
+		</row>
+		<row key="crossover_hz" kind="choice" setting="audio.crossover_hz" label="CROSSOVER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="hz" when="desktop+goat_menus">
+			<help>With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.</help>
+			<choice shown="OFF" value="0"/>
+			<choice shown="60 HZ" value="60"/>
+			<choice shown="80 HZ" value="80"/>
+			<choice shown="100 HZ" value="100"/>
+			<choice shown="120 HZ" value="120"/>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
