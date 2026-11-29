@@ -448,6 +448,30 @@ static void action_obey_individual_update(
 
 /* ---------- public code */
 
+/* port/linux/game/network_coop.c's */
+boolean network_coop_active(void);
+
+/* port: whether a command list waits for its structure BSP: in network co-op
+the BSP follows the host's crossings, so a script woken by a teammate ahead of
+the host can give a list of the next BSP while the last is still loaded (the
+Monitor's monitor3_1 on The Library). The Xbox game dropped such a list; co-op
+keeps it pending on the actor (actor_action_handle_pending_command_list) and
+starts it once that BSP loads. */
+boolean action_obey_command_list_waits_for_bsp(
+	short command_list_index)
+{
+	struct scenario *scenario = global_scenario_get();
+	struct ai_command_list_definition *command_list;
+
+	if (!network_coop_active() || command_list_index < 0 || command_list_index >= scenario->ai_command_lists.count)
+		return FALSE;
+	command_list = TAG_BLOCK_GET_ELEMENT(&scenario->ai_command_lists, command_list_index,
+		struct ai_command_list_definition);
+
+	return command_list->runtime_structure_bsp_reference_index != NONE &&
+		command_list->runtime_structure_bsp_reference_index != global_structure_bsp_index;
+}
+
 boolean action_obey_command_list_setup(
 	long actor_index,
 	short command_list_index,
@@ -486,6 +510,21 @@ boolean action_obey_command_list_setup(
 				actor->state.command_list_index = command_list_index;
 			}
 		}
+		else if (action_obey_command_list_waits_for_bsp(command_list_index))
+		{
+			/* port: kept for its BSP (action_obey_command_list_waits_for_bsp) */
+			if (actor->state.command_list_index != command_list_index)
+			{
+				error(
+					_error_silent,
+					"co-op: command list %s waits for structure bsp %d (bsp %d is loaded)",
+					command_list->name,
+					command_list->runtime_structure_bsp_reference_index,
+					global_structure_bsp_index);
+			}
+			actor->state.command_list_index = command_list_index;
+			actor->state.command_list_immediate = TRUE;
+		}
 		else if (command_list->runtime_structure_bsp_reference_index != NONE &&
 			command_list->runtime_structure_bsp_reference_index != global_structure_bsp_index)
 		{
@@ -498,6 +537,9 @@ boolean action_obey_command_list_setup(
 		{
 			state_data->command_list_index = command_list_index;
 			success = TRUE;
+			/* port: a newer list replaces one still waiting for its BSP */
+			if (action_obey_command_list_waits_for_bsp(actor->state.command_list_index))
+				actor->state.command_list_index = NONE;
 		}
 	}
 

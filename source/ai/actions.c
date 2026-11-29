@@ -1054,6 +1054,10 @@ boolean actor_action_handle_pending_command_list(
 	struct actor_datum *actor = actor_get(actor_index);
 	boolean entered_obey = FALSE;
 
+	/* port: a list waiting for its structure BSP stays pending until it
+	loads (action_obey_command_list_waits_for_bsp) */
+	if (action_obey_command_list_waits_for_bsp(actor->state.command_list_index))
+		return FALSE;
 	if (actor->state.command_list_index != NONE)
 	{
 		boolean blocked = FALSE;
