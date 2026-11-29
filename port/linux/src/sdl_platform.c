@@ -1878,8 +1878,10 @@ static unsigned int platform_low_latency_flags(void)
 {
 	const char *mode = config_string("display.low_latency");
 
+	/* (VRR with display.low_latency off too: the frames' lead the most of
+	the last, not the last frame's, frame_pacing.h) */
 	if (platform_vrr())
-		return HOST_VULKAN_VRR;
+		return HOST_VULKAN_VRR | (mode && !strcmp(mode, "off") ? HOST_VULKAN_LOW_LATENCY_OFF : 0);
 	if (mode && !strcmp(mode, "on"))
 		return HOST_VULKAN_LOW_LATENCY_ON;
 	if (mode && !strcmp(mode, "off"))

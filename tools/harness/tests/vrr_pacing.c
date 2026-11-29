@@ -39,6 +39,9 @@ struct scene
 static uint64_t start[FRAMES + 2], submitted[FRAMES + 2], handed[FRAMES + 2], gpu_done[FRAMES + 2];
 static uint64_t shown[FRAMES + 2], taken[FRAMES + 2], predicted[FRAMES + 2];
 static uint64_t seed = 88172645463325252ull;
+/* display.low_latency: on (and auto), each frame's lead the last frame's;
+off ("gpu-off"), the most of the last frames' (frame_pacing_lead) */
+static int low_latency = 1;
 
 static uint64_t jitter(uint64_t most)
 {
@@ -112,7 +115,7 @@ static void play(struct scene const *scene, double *period, double *latency, dou
 		predicted[frame + 1] = free;
 		{
 			int64_t lead;
-			uint64_t start_time = frame_pacing_lead(&leads, &lead) ? frame_pacing_variable_start_time(free, lead) : 0;
+			uint64_t start_time = frame_pacing_lead(&leads, low_latency, &lead) ? frame_pacing_variable_start_time(free, lead) : 0;
 
 			if (start_time > now && start_time - now < WAIT_MOST)
 				now = start_time;
@@ -159,12 +162,15 @@ int main(int argc, char **argv)
 		CHECK(period <= (double)CAP / 1e6 * 1.02, "%s: %.2f ms a frame, not the cap's %.2f", prompt.name, period,
 			(double)CAP / 1e6);
 	}
-	else if (!strcmp(which, "gpu"))
+	else if (!strcmp(which, "gpu") || !strcmp(which, "gpu-off"))
 	{
 		/* (the GPU over the cap, 11 ms: frames at the GPU's rate, each
 		reaching the GPU as it is free, not a whole frame early: from its
-		start to the screen its own times, the margin and a little, not the
-		GPU's twice) */
+		start to the screen its own times and a little, not the GPU's
+		twice. Low latency on: each frame's wait on the GPU near nothing,
+		for a few percent of the frames where their times spread; off: the
+		GPU's whole rate, each frame waiting the frames' spread) */
+		int off = !strcmp(which, "gpu-off");
 		struct scene scene = { "the GPU over the cap", 3 * MS, MS, MS / 2, 11 * MS, MS / 5, MS, 7 * MS };
 		/* (and a MacBook's, #1448: the game's and the render thread's 2 to
 		5 ms, the GPU's 8.5 to 10.5, the display's word as it shows) */
@@ -172,14 +178,24 @@ int main(int argc, char **argv)
 			2 * MS, MS / 2, 0 };
 		double own = 3.0 + 1.0 + 0.5 + 11.2 + 1.0;
 
+		low_latency = !off;
 		play(&scene, &period, &latency, &queued);
-		CHECK(period <= 11.1 * 1.02, "%s: %.2f ms a frame, not the GPU's 11.1", scene.name, period);
+		CHECK(period <= 11.1 * (off ? 1.02 : 1.03), "%s: %.2f ms a frame, not the GPU's 11.1", scene.name, period);
 		CHECK(latency <= own + 1.0, "%s: %.2f ms from a frame's start to the screen, more than its own %.2f and 1 ms",
 			scene.name, latency, own);
 		play(&mac, &period, &latency, &queued);
-		CHECK(period <= 9.5 * 1.02, "%s: %.2f ms a frame, not the GPU's 9.5", mac.name, period);
-		CHECK(queued <= 2.5, "%s: each frame %.2f ms on the GPU behind the one before, more than 2.5 ms", mac.name,
-			queued);
+		if (off)
+		{
+			CHECK(period <= 9.5 * 1.02, "%s: %.2f ms a frame, not the GPU's 9.5", mac.name, period);
+			CHECK(queued <= 2.5, "%s: each frame %.2f ms on the GPU behind the one before, more than 2.5 ms",
+				mac.name, queued);
+		}
+		else
+		{
+			CHECK(period <= 9.5 * 1.08, "%s: %.2f ms a frame, more than the GPU's 9.5 and 8%%", mac.name, period);
+			CHECK(queued <= 1.0, "%s: each frame %.2f ms on the GPU behind the one before, more than 1 ms", mac.name,
+				queued);
+		}
 	}
 	else if (!strcmp(which, "game"))
 	{

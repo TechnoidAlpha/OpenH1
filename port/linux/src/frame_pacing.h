@@ -59,11 +59,18 @@ more between the player's hand and the picture.
   moved by its own wait on the GPU, from handed over to the GPU done with
   the frame before; negative where the GPU waited for it), and its lead is
   the GPU's free time as predicted for it less that start
-  (frame_pacing_variable_lead): what the prediction errs by is in it. The
-  lead given is the most the last FRAME_PACING_LEADS frames needed
-  (frame_pacing_lead), so that the GPU is not left waiting for a frame
-  whose own work ran long, and is the frames' one spread: each frame
-  reaches the GPU no sooner than the frames' spread before it is free.
+  (frame_pacing_variable_lead): what the prediction errs by is in it.
+  Which lead the next frame is given is display.low_latency's choice
+  (frame_pacing_lead). On (and auto, which is on): the last frame's, so
+  that each frame's wait on the GPU is driven to nothing, the least
+  latency; a frame whose own work runs long then leaves the GPU a little
+  idle, a few percent of the frame rate where the GPU is the limit and the
+  frames' times spread. Off: the most the last FRAME_PACING_LEADS frames
+  needed, so that the GPU is not left waiting for such a frame, the most
+  frames: each reaches the GPU the frames' spread before it is free
+  (about 2 to 3 ms on a MacBook's M1 Max in b40). Each second the stream's
+  log says the frames' waits on the GPU and its idle times before them
+  (frame_pacing_waits).
   (The lead had been the most of the last 128 frames' starts to handed
   over and a 1.5 ms margin, before a GPU predicted free by the least of
   its last 8 times: early by each of their spreads, stacked. GPU-bound on
@@ -320,14 +327,20 @@ static FRAME_PACING_UNUSED void frame_pacing_lead_add(struct frame_pacing_leads 
 		leads->count++;
 }
 
-/* (VRR) the lead to give the next frame: the most of the last frames'
-measured (0: none yet, *lead not written) */
-static FRAME_PACING_UNUSED int frame_pacing_lead(const struct frame_pacing_leads *leads, int64_t *lead)
+/* (VRR) the lead to give the next frame: last (display.low_latency on), the
+last frame's measured; else the most of the last frames' (0: none yet,
+*lead not written) */
+static FRAME_PACING_UNUSED int frame_pacing_lead(const struct frame_pacing_leads *leads, int last, int64_t *lead)
 {
 	uint32_t index;
 
 	if (!leads->count)
 		return 0;
+	if (last)
+	{
+		*lead = leads->nanoseconds[(leads->next - 1) % FRAME_PACING_LEADS];
+		return 1;
+	}
 	*lead = leads->nanoseconds[0];
 	for (index = 1; index < leads->count; index++)
 	{
@@ -335,6 +348,36 @@ static FRAME_PACING_UNUSED int frame_pacing_lead(const struct frame_pacing_leads
 			*lead = leads->nanoseconds[index];
 	}
 	return 1;
+}
+
+/* (VRR) the frames' waits on the GPU since the last look (the stream's log,
+each second): the frames, the time they waited behind the frame before
+and the most one did, and the GPU's idle time before the frames it waited
+for, in nanoseconds */
+struct frame_pacing_waits
+{
+	uint32_t frames, waited_frames;
+	uint64_t waited, most, idle;
+};
+
+/* (VRR) a frame's wait on the GPU (frame_pacing_variable_lead's wait:
+negative, the GPU's idle time before it) */
+static FRAME_PACING_UNUSED void frame_pacing_wait_add(struct frame_pacing_waits *waits, int64_t wait)
+{
+	if (wait > 1000000000ll || wait < -1000000000ll)
+		return;
+	waits->frames++;
+	if (wait > 0)
+	{
+		waits->waited_frames++;
+		waits->waited += (uint64_t)wait;
+		if ((uint64_t)wait > waits->most)
+			waits->most = (uint64_t)wait;
+	}
+	else
+	{
+		waits->idle += (uint64_t)-wait;
+	}
 }
 
 /* (VRR) when the game should start its next frame: lead

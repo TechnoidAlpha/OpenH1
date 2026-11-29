@@ -3003,6 +3003,10 @@ void host_metal_vsync(int mode)
 		paced = HOST_RENDER_DISPLAY_VARIABLE;
 #endif
 	host_render_stream_frames_ahead(paced == HOST_RENDER_DISPLAY_VARIABLE ? 1 : -1);
+	/* (display.low_latency, auto on: each frame's lead the last frame's,
+	its wait on the GPU driven to nothing; off, with VRR: the most of the
+	last frames', the GPU never left waiting: frame_pacing.h) */
+	host_render_stream_variable_latency(!presentation.low_latency_off);
 	host_render_stream_display_paced(paced);
 	if (vrr != (atomic_load(&presentation.vrr) != 0))
 		host_logf(HOST_LOG_INFO, vrr ? "metal: variable refresh on: each frame presented in sync with the display as "

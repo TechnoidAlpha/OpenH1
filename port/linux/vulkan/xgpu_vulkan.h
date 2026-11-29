@@ -1038,7 +1038,9 @@ IMMEDIATE); the swapchain is made again when that changes. More than 1
 is presented that many times (xgpu_vulkan_frame_end) */
 void xgpu_vulkan_window_interval(int interval);
 /* display.low_latency (any thread): 0 auto, 1 on, 2 off; 3 display.vrr on
-(xgpu_vulkan_pacing.c's HOST_RENDER_DISPLAY_VARIABLE). On, with vsync
+(xgpu_vulkan_pacing.c's HOST_RENDER_DISPLAY_VARIABLE), 4 VRR with
+display.low_latency off (the frames' lead the most of the last, not the last
+frame's: frame_pacing.h). On, with vsync
 (the swap interval 1 or more, FIFO) and a device that says when each
 present reaches the screen, the game starts each frame just in time for
 the refresh it is shown at, with at most one frame waiting for the display
