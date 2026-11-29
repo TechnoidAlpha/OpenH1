@@ -52,6 +52,11 @@ real mouse_zoom_look_scale(short local_player_index, long unit_index, short zoom
 passes: balanced and nestable, the current local render view only */
 void viewmodel_projection_begin(void);
 void viewmodel_projection_end(void);
+/* the first-person weapon's projection this frame, in the current local
+render view, as its screen tangents over the view's (1: the view's own, or
+none applied this frame): the ray-traced lighting's pass finds the weapon's
+pixels' places by it (world_ao.c's world_ao_prepass_end) */
+float viewmodel_projection_tangent_scale(void);
 /* the local player's view as the weapon was drawn in it in the last frames
 (the world's camera, and the vertical angle the weapon is seen at), FALSE
 when it was not (not in the first person, a scripted camera, none drawn):

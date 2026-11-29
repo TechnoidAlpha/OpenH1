@@ -67,28 +67,57 @@ float luminance(vec3 c)
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// a pixel's world point from this frame's camera and its distance
-vec3 world_point(ivec2 pixel, float distance)
+// (the first-person weapon's pixels, their owner world_rt.h's WORLD_RT_OWNER_FIRST_PERSON (the guides keep its low
+// 16 bits): their own projection, the screen tangents scaled by camera[2].w (the frame before's previous[2].w), and
+// they move with the camera, so their history is where they were in the view (lt/e1.frag's pixel_ray, carried))
+#define RECEIVER_FIRST_PERSON 65535u
+
+bool first_person(uint owner)
+{
+    return (owner & 0xFFFFu) == RECEIVER_FIRST_PERSON;
+}
+
+float tangents(uint owner, float given)
+{
+    return first_person(owner) && given > 0.0 ? given : 1.0;
+}
+
+// a pixel's world point from this frame's camera and its distance, its owner's projection
+vec3 world_point(ivec2 pixel, float distance, uint owner)
 {
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
+    float s = tangents(owner, pass.camera[2].w);
+    vec3 ray = normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
     return pass.camera[0].xyz + ray * distance;
 }
 
-// a pixel's world point from the previous frame's camera and its distance then
-vec3 previous_point(ivec2 pixel, float distance)
+// a pixel's world point from the previous frame's camera and its distance then, its owner's projection then
+vec3 previous_point(ivec2 pixel, float distance, uint owner)
 {
     vec2 low = vec2(pass.previous_corners.xy), size = vec2(pass.previous_corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.previous[1].xyz + pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y);
+    float s = tangents(owner, pass.previous[2].w);
+    vec3 ray = normalize(pass.previous[1].xyz + (pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y) *
+        s);
     return pass.previous[0].xyz + ray * distance;
 }
 
-// where p is in this frame's pixels (continuous); false off its view
-bool project(vec3 p, out vec2 at)
+// a point of the weapon the frame before carried into this frame's world: where it is now if it kept its place in
+// the view
+vec3 carried(vec3 was)
 {
-    vec3 w = p - pass.camera[0].xyz, f = pass.camera[1].xyz, r = pass.camera[2].xyz, u = pass.camera[3].xyz;
+    vec3 w = was - pass.previous[0].xyz;
+    vec3 f = pass.previous[1].xyz, r = pass.previous[2].xyz, u = pass.previous[3].xyz;
+    return pass.camera[0].xyz + pass.camera[1].xyz * (dot(w, f) / dot(f, f)) +
+        pass.camera[2].xyz * (dot(w, r) / dot(r, r)) + pass.camera[3].xyz * (dot(w, u) / dot(u, u));
+}
+
+// where p is in this frame's pixels (continuous); false off its view
+bool project(vec3 p, uint owner, out vec2 at)
+{
+    float s = tangents(owner, pass.camera[2].w);
+    vec3 w = p - pass.camera[0].xyz, f = pass.camera[1].xyz, r = pass.camera[2].xyz * s, u = pass.camera[3].xyz * s;
     float along = dot(w, f) / dot(f, f);
     if (along <= 0.0)
         return false;
@@ -100,10 +129,15 @@ bool project(vec3 p, out vec2 at)
 // where p was in the frame before, in its pixels (continuous: a pixel's middle at +0.5): the guides' motion where they
 // carry it (a moving object's, a skinned character's, the camera's), else the cameras' (E1's own reprojection,
 // lt/e1.frag); false off its view
-bool reproject_camera(vec3 p, out vec2 at)
+bool reproject_camera(vec3 p, uint owner, out vec2 at)
 {
-    vec3 w = p - pass.previous[0].xyz, pf = pass.previous[1].xyz, pr = pass.previous[2].xyz;
-    vec3 pu = pass.previous[3].xyz;
+    // (the weapon's: where it is in this frame's view, its own projection, is where it was in the view then)
+    bool weapon = first_person(owner);
+    float s = weapon ? tangents(owner, pass.camera[2].w) : 1.0;
+    vec3 w = p - (weapon ? pass.camera[0].xyz : pass.previous[0].xyz);
+    vec3 pf = weapon ? pass.camera[1].xyz : pass.previous[1].xyz;
+    vec3 pr = (weapon ? pass.camera[2].xyz : pass.previous[2].xyz) * s;
+    vec3 pu = (weapon ? pass.camera[3].xyz : pass.previous[3].xyz) * s;
     float along = dot(w, pf) / dot(pf, pf);
     at = vec2(-1.0);
     if (along <= 0.0)
@@ -125,11 +159,11 @@ vec2 reproject_motion(ivec2 pixel, uint motion)
     return vec2(pixel) + 0.5 - motion_fraction(motion) * vec2(pass.corners.zw - pass.corners.xy);
 }
 
-bool reproject(vec3 p, ivec2 pixel, uint motion, out vec2 at)
+bool reproject(vec3 p, ivec2 pixel, uint motion, uint owner, out vec2 at)
 {
     if (motion != MOTION_NONE && (pass.control.y & CAMERA_ONLY) == 0)
         at = reproject_motion(pixel, motion);
-    else if (!reproject_camera(p, at))
+    else if (!reproject_camera(p, owner, at))
         return false;
     return all(greaterThanEqual(at, vec2(pass.previous_corners.xy))) &&
         all(lessThan(at, vec2(pass.previous_corners.zw)));
@@ -140,7 +174,9 @@ bool reproject(vec3 p, ivec2 pixel, uint motion, out vec2 at)
 // the normal within 25 degrees
 bool same_surface(uvec2 before, vec3 p, vec3 n, uint owner)
 {
-    float was_distance = unpackHalf2x16(before.y).x, now_distance = length(p - pass.previous[0].xyz);
+    // (the weapon's distance from the eye that moves with it)
+    float was_distance = unpackHalf2x16(before.y).x;
+    float now_distance = length(p - (first_person(owner) ? pass.camera[0].xyz : pass.previous[0].xyz));
     return (before.y & 0xFFFFu) != 0u && (before.y >> 16) == (owner & 0xFFFFu) &&
         abs(was_distance - now_distance) <= DEPTH_SHARE * now_distance &&
         dot(unfold(unpackSnorm4x8(before.x).zw), n) >= COS_25;
@@ -151,7 +187,9 @@ bool same_surface(uvec2 before, vec3 p, vec3 n, uint owner)
 // is another of the same surface, at another distance)
 bool same_plane(uvec2 before, ivec2 q, vec3 p, vec3 n, uint owner)
 {
-    vec3 was = previous_point(q, unpackHalf2x16(before.y).x);
+    vec3 was = previous_point(q, unpackHalf2x16(before.y).x, before.y >> 16);
+    if (first_person(owner))
+        was = carried(was);
     return (before.y & 0xFFFFu) != 0u && (before.y >> 16) == (owner & 0xFFFFu) &&
         abs(dot(was - p, n)) <= DEPTH_SHARE * length(p - pass.previous[0].xyz) &&
         dot(unfold(unpackSnorm4x8(before.x).zw), n) >= COS_25;

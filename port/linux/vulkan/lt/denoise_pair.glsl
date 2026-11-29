@@ -104,7 +104,7 @@ void pair(const bool wave_specular)
     vec4 normals = unpackSnorm4x8(g.x);
     vec3 shaded = unfold(normals.xy), n = unfold(normals.zw);
     float distance = unpackHalf2x16(g.y).x;
-    vec3 p = world_point(pixel, distance);
+    vec3 p = world_point(pixel, distance, g.y >> 16);
     float dl = luminance(dcentre.rgb), sl = luminance(scentre.rgb);
     // (a level lit live: a pixel's first frame already many rays (lt/e1.frag's SUN_FIRST, the bounce's
     // BOUNCE_LIVE_FIRST): its own variance, not the spatial guess, which bled a sunlit part's light over a shaded one
@@ -163,7 +163,7 @@ void pair(const bool wave_specular)
             float k = kernel[abs(x)] * kernel[abs(y)], geometry = 0.0;
             if (x != 0 || y != 0)
             {
-                vec3 pq = world_point(q, unpackHalf2x16(other.y).x);
+                vec3 pq = world_point(q, unpackHalf2x16(other.y).x, other.y >> 16);
                 vec4 on = unpackSnorm4x8(other.x);
                 geometry = (1.0 - dot(shaded, unfold(on.xy))) / pass.tuning.w + abs(dot(n, pq - p)) / sigma_z;
             }
@@ -241,7 +241,7 @@ void main()
     vec4 normals = unpackSnorm4x8(g.x);
     vec3 shaded = unfold(normals.xy), n = unfold(normals.zw);
     float distance = unpackHalf2x16(g.y).x;
-    vec3 p = world_point(pixel, distance);
+    vec3 p = world_point(pixel, distance, g.y >> 16);
     float lp = luminance(centre.rgb), v = 0.0, vw = 0.0;
     for (int y = -1; y <= 1; y++)
         for (int x = -1; x <= 1; x++)
@@ -274,7 +274,7 @@ void main()
             float w = kernel[abs(x)] * kernel[abs(y)];
             if (x != 0 || y != 0)
             {
-                vec3 pq = world_point(q, unpackHalf2x16(other.y).x);
+                vec3 pq = world_point(q, unpackHalf2x16(other.y).x, other.y >> 16);
                 vec4 on = unpackSnorm4x8(other.x);
                 w *= exp(-((1.0 - dot(shaded, unfold(on.xy))) / pass.tuning.w + abs(dot(n, pq - p)) / sigma_z +
                     abs(luminance(rgb) - lp) / sigma_l));

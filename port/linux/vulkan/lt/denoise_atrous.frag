@@ -67,7 +67,7 @@ void single_main()
     vec4 normals = unpackSnorm4x8(g.x);
     vec3 shaded = unfold(normals.xy), n = unfold(normals.zw);
     float distance = unpackHalf2x16(g.y).x;
-    vec3 p = world_point(pixel, distance);
+    vec3 p = world_point(pixel, distance, g.y >> 16);
     float lp = luminance(centre.rgb);
     // (the variance prefiltered 3x3, Gaussian, over the same surface; in the first pass, under 4 frames, where the
     // count has too few samples for its own, a spatial guess instead: the least of the luminance's variances over the
@@ -130,7 +130,7 @@ void single_main()
             float w = kernel[abs(x)] * kernel[abs(y)];
             if (x != 0 || y != 0)
             {
-                vec3 pq = world_point(q, unpackHalf2x16(other.y).x);
+                vec3 pq = world_point(q, unpackHalf2x16(other.y).x, other.y >> 16);
                 vec4 on = unpackSnorm4x8(other.x);
                 // (the shaded normal's turn, strictly: the bump map's detail is in the light, and kept; the depth off
                 // this pixel's plane; the luminance)

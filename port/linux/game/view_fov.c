@@ -524,6 +524,10 @@ static struct render_camera saved_render_camera, saved_rasterizer_camera;
 static struct render_frustum saved_render_frustum, saved_rasterizer_frustum;
 /* the stock angle the applied projection widens (the view's own, before it) */
 static real projection_stock_vertical;
+/* the applied projection's screen tangents over the view's, and the frame
+it was applied in (viewmodel_projection_tangent_scale) */
+static real projection_tangent_scale = 1.0f;
+static long projection_tangent_frame = NONE;
 /* how far each local player's weapon is moved along the view's forward this
 frame (display.viewmodel_offset_z and the weapon's own; world units) */
 static real applied_forwards[MAXIMUM_LOCAL_PLAYERS];
@@ -693,7 +697,18 @@ void viewmodel_projection_begin(void)
 	render_camera_build_frustum(&global_window_parameters.camera, &rasterizer_bounds,
 		&global_window_parameters.frustum, TRUE);
 	projection_applied = TRUE;
+	/* (the same eye, axis and crop, the vertical angle alone changed: its
+	rays the view's with their screen tangents scaled by this) */
+	projection_tangent_scale = saved_rasterizer_camera.vertical_field_of_view > 0.0f &&
+		saved_rasterizer_camera.vertical_field_of_view < _pi ?
+		tanf(angle * 0.5f) / tanf(saved_rasterizer_camera.vertical_field_of_view * 0.5f) : 1.0f;
+	projection_tangent_frame = render.frame_index;
 	rasterizer_set_frustum_z(0.0f, 0.0f);
+}
+
+float viewmodel_projection_tangent_scale(void)
+{
+	return projection_tangent_frame == render.frame_index ? projection_tangent_scale : 1.0f;
 }
 
 void viewmodel_projection_end(void)

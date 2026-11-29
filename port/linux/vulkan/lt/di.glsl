@@ -97,6 +97,37 @@ int di_group_row(int group)
 
 // ---------- a light's sample
 
+// (the first-person weapon's pixels, lt/e1.frag's from_eye: how far from the eye its view model reaches at most,
+// d3d8_device.c's MODEL_BOUNDS_FIRST_PERSON_REACH)
+#define FIRST_PERSON_REACH 1.5
+
+// whether a light at q within the weapon's reach of the eye is its holder's own, not the weapon's: the view model
+// stands in for the holder's third-person body and held weapon, so their lights (an ammo counter's glow, a held
+// plasma rifle's lamps) are not where it is drawn; the lights the game placed on the view model itself (a dynamic
+// light's record's texel 7 z, xgpu_vulkan_lt.c's lt_di_frame) light it. Only the frame's dynamic records (the
+// dynamic lights, the objects' lamps): the level's own light sources are no one's. The view's own flashlight is the
+// viewer's, not the holder's (di_centre; di_light leaves it out of this)
+bool di_holders(int row, vec3 q)
+{
+    return from_eye && row >= DI_DYNAMIC_ROW && length(q - pass.camera[0].xyz) < FIRST_PERSON_REACH &&
+        (di_texel(row, 4).w == float(DI_KIND_TRIANGLE) || di_texel(row, 7).z < 0.5);
+}
+
+// a point, spot or panel's middle (texel 0's): at the weapon's pixel, the view's flashlight (a spot whose gel's
+// origin is texel 6, w 1) is the game's own light there, behind the eye on the view's axis
+// (first_person_weapon_center_flashlight), which the original's model lighting lights the view model by; the lamp
+// on the barrel stands in for it in the world only so that the world's shadows fall beside what casts them, and the
+// weapon is behind it (its shadow ray: di_light)
+bool di_viewers_flashlight(int row, int kind)
+{
+    return from_eye && kind == SPOT && di_texel(row, 6).w > 0.5;
+}
+
+vec3 di_centre(int row, vec4 t0, int kind)
+{
+    return di_viewers_flashlight(row, kind) ? di_texel(row, 6).xyz : t0.xyz;
+}
+
 // the shadow ray of the last di_light: where it goes, how far, whose instances it leaves out
 vec3 di_ray_origin, di_ray_d;
 float di_ray_t;
@@ -112,7 +143,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     vec4 t4 = di_texel(row, 4);
     int kind = int(t4.w);
     di_ray_t = 0.0;
-    di_ray_origin = p + n * ray_lift(p);
+    di_ray_origin = ray_origin(p, n);
     di_ray_receiver = receiver;
     di_ray_owner = 0xffffffffu;
     di_ray_mask = MASK_SHADOW;
@@ -130,7 +161,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
         bool world = t2.w < 0.0;
         if (!world && mod(t2.w, 2.0) > 0.5)
             emitting = abs(emitting);
-        if (emitting <= 0.0 || dot(n, l) <= 0.0 || lit <= 0.0)
+        if (emitting <= 0.0 || dot(n, l) <= 0.0 || lit <= 0.0 || di_holders(row, q))
             return vec3(0.0);
         vec3 ray = q - di_ray_origin;
         float length_to = length(ray);
@@ -151,8 +182,10 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t5 = di_texel(row, 5);
     if (receiver != 0 && int(t5.w) == receiver)
         return vec3(0.0);
-    vec3 centre = t0.xyz, f = t1.xyz;
+    vec3 centre = di_centre(row, t0, kind), f = t1.xyz;
     float radius = t0.w;
+    if (!di_viewers_flashlight(row, kind) && di_holders(row, centre))
+        return vec3(0.0);
     vec2 disk = concentric(xi) * radius;
     vec4 t2 = di_texel(row, 2), t3 = di_texel(row, 3);
     vec3 emitter;
@@ -203,6 +236,10 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     vec3 ray = emitter - di_ray_origin;
     float length_to = length(ray);
     di_ray_t = length_to - emitter_body(radius);
+    // (the view's flashlight at the weapon's pixel (di_centre): its source is at the viewer's eye, where the weapon's
+    // rays start, so nothing of the world is between them; a ray back from the eye meets only the viewer's own body)
+    if (di_viewers_flashlight(row, kind))
+        di_ray_t = 0.0;
     di_ray_d = ray / max(length_to, 1.0e-6);
     di_ray_owner = uint(t5.x);
     return t4.rgb * lit;
@@ -540,7 +577,7 @@ vec2 di_concentric_inverse(vec2 d)
 float di_disk_draw(int row, vec3 p, inout vec2 xi)
 {
     vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t2 = di_texel(row, 2), t3 = di_texel(row, 3);
-    vec3 centre = t0.xyz, f = t1.xyz;
+    vec3 centre = di_centre(row, t0, int(di_texel(row, 4).w)), f = t1.xyz;
     float radius = t0.w;
     vec3 to = centre - p;
     float dc2 = dot(to, to), r2 = radius * radius;
@@ -1010,19 +1047,14 @@ vec3 di_previous_point(ivec2 q, out vec3 normal)
 {
     uvec4 before = texelFetch(previous_inputs, q, 0);
     normal = unfold(unpackSnorm2x16(before.x));
-    vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
-    vec2 screen = (vec2(q) + 0.5 - plow) * 2.0 / (phigh - plow) - 1.0;
-    vec3 d = normalize(pass.previous[1].xyz + pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y);
-    return pass.previous[0].xyz + d * uintBitsToFloat(before.z);
+    // (the frame before's world, whose lights the history's targets are taken with: the weapon's own projection then)
+    return previous_pixel_point(q, before);
 }
 
 // this frame's point at a pixel (its inputs' words)
 vec3 di_point(ivec2 pixel, uvec4 words)
 {
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
-    return pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    return pixel_point(pixel, words);
 }
 
 // ---------- the kernel
@@ -1266,12 +1298,11 @@ void main()
     vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
     if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
         shaded = n;
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
-    vec3 p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    vec3 p = pixel_point(pixel, words);
     bool present = (words.y & INPUT_PRESENT) != 0u;
     int receiver = int(words.w);
+    // (the weapon's pixel: its rays from the eye, ray_origin)
+    from_eye = present && first_person(words.w);
     // (the temporal reuse: at every pixel but in the denoiser's re-shade. A gradient pixel's reservoir keeps its
     // history too: the RIS alone that the gradient compares is drawn again by the main draw there, from the same
     // seed. Drawn RIS alone into the reservoir, it restarted the chain of one pixel in 9 each frame (M 1 there, and

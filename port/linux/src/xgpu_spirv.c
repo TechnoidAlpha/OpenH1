@@ -7676,6 +7676,12 @@ static void world_ao_occlusion_main(struct module *m, struct world_ao_pass_state
 	p = world_ao_pass_position(m, pass, pixel, nearest);
 	packed = ext1(m, GLSL_UNPACK_SNORM_2X16, m->t_v2, uextract(m, words, 0));
 	occlusion = world_ao_evaluate(m, state, pass, p, words, pixel);
+	/* (the first-person weapon's pixels, which the ray-traced lighting's
+	pass lights (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON): none, as it was
+	drawn without the occlusion before; their point is not on the view's
+	ray, but on the weapon's own projection's) */
+	occlusion = fselect(m, op2(m, OP_I_EQUAL, m->t_bool, uextract(m, words, 3), constant_uint(m, 0xFFFFu)),
+		constant_float(m, 1.0f), occlusion);
 	store(m, out, construct4(m, occlusion, nearest, extract(m, packed, 0), extract(m, packed, 1)));
 	/* the previous frame's occlusion at the same point, where it is the same
 	surface, blended with this frame's (xgpu_msl.c's xgpu_world_ao_pass) */
@@ -10116,8 +10122,10 @@ model the pre-pass drew, which reads the pass's light at its own pixel
 twin's guides there its own), and so its reflection there too, traced from
 those guides and lit by the pass's live light like the structure's
 (lt/indirect.glsl's reflection_radiance), the cube map only where the rays
-leave the scene. Not a forward receiver (state->lt_forward: the first-person
-weapon, a blended pass), whose pixel can be the surface behind it */
+leave the scene; the first-person weapon's too, which the pass lights as a
+model (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON). Not a forward receiver
+(state->lt_forward: a blended pass), whose pixel can be the surface behind
+it */
 static BOOL lt_reflection_pass_model(const struct pixel_state *state)
 {
 	return lt_e1_on() && state->rt_reflection && state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL &&

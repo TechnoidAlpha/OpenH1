@@ -31,7 +31,7 @@ CONTROLS = [
     # the reference found without the field faded in
     ("instance = world_ao.volume && world_ao.fade > 0.0f && !baked ?", "instance = !baked ?", "window"),
     # the first-person weapon lit by it
-    ("halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, 0);",
+    ("halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, drawing ? WORLD_RT_OWNER_FIRST_PERSON : 0);",
      "halo_world_ao_object(WORLD_AO_OWNER_NONE, 1.0f, 0);", "window"),
     # "ray_traced"'s rays without the backend's ray queries
     ("\tif (world_ao.rays && halo_world_ao_ray_queries())\n", "\tif (world_ao.rays)\n", "rays"),

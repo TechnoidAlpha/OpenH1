@@ -179,6 +179,75 @@ float ray_lift(vec3 p)
     return 0.004 + 1.5 * pixel_width * length(p - pass.camera[0].xyz);
 }
 
+// ---------- the first-person weapon's pixels (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON, their inputs' owner word)
+//
+// The weapon and hands are lit by the pass as any model: their twin writes the inputs and guides. Three things set
+// their pixels apart, each from how the game draws them:
+// - their projection is their own (display.viewmodel_fov, the stock angle): the same eye, axis and crop, the screen
+//   tangents scaled by pass.camera[2].w (the frame before's by pass.previous[2].w; 0 the view's own), so a pixel's
+//   point is found along its own ray (pixel_ray);
+// - they are drawn over the world from the viewer's place, so the world shadows them only where it shadows the eye:
+//   their rays start at the eye (ray_origin; a wall the gun clips into does not darken it, as in the original);
+// - they move with the camera: their history is found where they were in the view the frame before, not in the
+//   world (carried).
+#define RECEIVER_FIRST_PERSON 65535u
+
+bool first_person(uint owner)
+{
+    return (owner & 0xFFFFu) == RECEIVER_FIRST_PERSON;
+}
+
+// a projection's screen tangents over the view's: the weapon's own (given, camera[2].w), else 1
+float tangents(uint owner, float given)
+{
+    return first_person(owner) && given > 0.0 ? given : 1.0;
+}
+
+// the ray through a pixel's middle (this frame's camera and corners), the owner's projection
+vec3 pixel_ray(ivec2 pixel, uint owner)
+{
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    float s = tangents(owner, pass.camera[2].w);
+    return normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
+}
+
+// a pixel's point from its inputs' words (this frame's)
+vec3 pixel_point(ivec2 pixel, uvec4 words)
+{
+    return pass.camera[0].xyz + pixel_ray(pixel, words.w) * uintBitsToFloat(words.z);
+}
+
+// a pixel's point the frame before (its inputs' words then), by the previous camera, corners and projection
+vec3 previous_pixel_point(ivec2 q, uvec4 before)
+{
+    vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
+    vec2 screen = (vec2(q) + 0.5 - plow) * 2.0 / (phigh - plow) - 1.0;
+    float s = tangents(before.w, pass.previous[2].w);
+    vec3 d = normalize(pass.previous[1].xyz + (pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y) * s);
+    return pass.previous[0].xyz + d * uintBitsToFloat(before.z);
+}
+
+// a point of the weapon the frame before carried into this frame's world: where it is now if it kept its place in
+// the view (the previous camera's frame to this one's)
+vec3 carried(vec3 was)
+{
+    vec3 w = was - pass.previous[0].xyz;
+    vec3 f = pass.previous[1].xyz, r = pass.previous[2].xyz, u = pass.previous[3].xyz;
+    return pass.camera[0].xyz + pass.camera[1].xyz * (dot(w, f) / dot(f, f)) +
+        pass.camera[2].xyz * (dot(w, r) / dot(r, r)) + pass.camera[3].xyz * (dot(w, u) / dot(u, u));
+}
+
+// the pixel being shaded is the weapon's (the direct light's mains set it at the pixel; never at a bounce's or a
+// reflection's hit, whose kernel does not set it): its rays from the eye
+bool from_eye = false;
+
+// where a ray toward a light starts from p (normal n): off the surface (ray_lift), or the eye (from_eye)
+vec3 ray_origin(vec3 p, vec3 n)
+{
+    return from_eye ? pass.camera[0].xyz : p + n * ray_lift(p);
+}
+
 layout(set = 0, binding = 3) uniform usampler3D cells;
 layout(set = 1, binding = 0) uniform usampler2D inputs;
 layout(set = 1, binding = 1) uniform sampler2D history_image;
@@ -342,7 +411,7 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     if ((pass.control.w & VISIBILITY) != 0)
     {
         // (off the surface by a little more far away, where the distance's float has less room)
-        vec3 origin = p + n * ray_lift(p);
+        vec3 origin = ray_origin(p, n);
         seen = visible(origin, normalize(emitter - origin), max(length(emitter - origin) - 0.01, 0.0), receiver);
     }
     // (a disk emitter's irradiance: its intensity (the gel's angular profile, linear, by the power's scale) by
@@ -516,7 +585,7 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
         return vec3(0.0);
     if (shadow)
     {
-        vec3 origin = p + n * ray_lift(p);
+        vec3 origin = ray_origin(p, n);
         vec3 ray = emitter - origin;
         float length_to = length(ray);
         // (ending short of the emitter: its own glow, a bolt's body, the weapon it is on: emitter_body's reach)
@@ -614,7 +683,7 @@ vec3 emitter_light(vec3 p, vec3 n, vec3 shaded, int tri, vec2 ab, out vec3 q)
 // whether q (an object lamp's point) is seen from p (normal n), the lamp's own object (owner) left out
 float emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
 {
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     vec3 ray = q - origin;
     float length_to = length(ray);
     float t_max = length_to - 0.02;
@@ -625,7 +694,7 @@ float emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
 // whether q (a light source's point) is seen from p (normal n), the receiver's own object left out
 float emitter_visible(vec3 p, vec3 n, vec3 q, int receiver)
 {
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     vec3 ray = q - origin;
     float length_to = length(ray);
     // (ending short of the lamp's own surface, 0.01 under the light)
@@ -1023,7 +1092,7 @@ vec3 sun_cmax(vec3 n)
 vec3 sun_share(vec3 p, vec3 n, ivec2 pixel, int rays)
 {
     vec3 share = vec3(0.0);
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     for (int s = 0; s < pass.lights.y; s++)
     {
         int row = SUN_ROW + s;
@@ -1055,7 +1124,7 @@ vec3 sun_share(vec3 p, vec3 n, ivec2 pixel, int rays)
 vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
 {
     vec3 light = vec3(0.0);
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     for (int s = 0; s < pass.lights.y; s++)
     {
         int row = SUN_ROW + s;
@@ -1094,8 +1163,14 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
     q = ivec2(0);
     if (pass.history.x == 0.0)
         return false;
-    vec3 w = p - pass.previous[0].xyz, pf = pass.previous[1].xyz, pr = pass.previous[2].xyz;
-    vec3 pu = pass.previous[3].xyz;
+    // (the weapon's: where it is in this frame's view, its own projection, is where it was in the view the frame
+    // before; its distance from the eye then: carried)
+    bool weapon = first_person(owner);
+    vec3 w = p - (weapon ? pass.camera[0].xyz : pass.previous[0].xyz);
+    vec3 pf = weapon ? pass.camera[1].xyz : pass.previous[1].xyz;
+    float s = weapon ? tangents(owner, pass.camera[2].w) : 1.0;
+    vec3 pr = (weapon ? pass.camera[2].xyz : pass.previous[2].xyz) * s;
+    vec3 pu = (weapon ? pass.camera[3].xyz : pass.previous[3].xyz) * s;
     float along = dot(w, pf) / dot(pf, pf);
     vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
     vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
@@ -1194,12 +1269,11 @@ void main()
     vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
     if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
         shaded = n;
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
-    vec3 p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    vec3 p = pixel_point(pixel, words);
     bool present = (words.y & INPUT_PRESENT) != 0u;
     int receiver = int(words.w);
+    // (the weapon's pixel: its rays from the eye, ray_origin)
+    from_eye = present && first_person(words.w);
     if ((pass.control.w & COPY) != 0)
     {
         vec4 mean = texelFetch(history_image, pixel, 0);

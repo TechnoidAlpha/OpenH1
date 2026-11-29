@@ -177,14 +177,14 @@ void main()
     vec4 raw_texel = texelFetch(raw, pixel, 0);
     vec3 sample_rgb = max(raw_texel.rgb, vec3(0.0));
     vec3 n = unfold(unpackSnorm2x16(words.x));
-    vec3 p = world_point(pixel, uintBitsToFloat(words.z));
+    vec3 p = world_point(pixel, uintBitsToFloat(words.z), words.w);
     // (checking: the guides' motion less the cameras' reprojection, pixels; z 1 where the guides carry motion, 2
     // where not)
     if ((pass.control.y & MOTION_VIEW) != 0)
     {
         uint motion = texelFetch(guides, pixel, 0).w;
         vec2 camera;
-        bool seen = reproject_camera(p, camera);
+        bool seen = reproject_camera(p, words.w, camera);
         // (MOTION_RAW: the motion itself, and z the pixel's distance)
         vec3 off = motion == MOTION_NONE || !seen ? vec3(0.0, 0.0, 2.0) : (pass.control.y & MOTION_RAW) != 0 ?
             vec3(motion_fraction(motion) * vec2(pass.corners.zw - pass.corners.xy), -uintBitsToFloat(words.z)) :
@@ -218,7 +218,7 @@ void main()
         probe_flags |= 2u;
 #endif
     if ((pass.control.y & HISTORY) != 0 && pass.history.x != 0.0 &&
-        reproject(reprojected, pixel, specular ? MOTION_NONE : texelFetch(guides, pixel, 0).w, at))
+        reproject(reprojected, pixel, specular ? MOTION_NONE : texelFetch(guides, pixel, 0).w, words.w, at))
     {
 #ifdef PROBE
         probe_flags |= 4u;

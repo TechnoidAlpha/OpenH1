@@ -114,6 +114,11 @@ int rt_reflections_on(void)
 }
 
 /* (display.ray_traced_lighting: lt_lights.c's, off here) */
+float viewmodel_projection_tangent_scale(void)
+{
+	return 1.0f;
+}
+
 int lt_lights_pass_on(void)
 {
 	return 0;
@@ -538,7 +543,7 @@ static void rays_case(void)
 	world_ao_object_begin(-1);
 	CHECK(object_rays_owner == 0, "the structure's owner: %lu", object_rays_owner);
 	world_ao_first_person(1);
-	CHECK(object_rays_owner == 0, "the first-person weapon's owner: %lu", object_rays_owner);
+	CHECK(object_rays_owner == WORLD_RT_OWNER_FIRST_PERSON, "the first-person weapon's owner: %lu", object_rays_owner);
 	world_ao_first_person(0);
 	world_ao_window_end();
 	/* ("world" again: none) */
