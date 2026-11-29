@@ -1559,27 +1559,28 @@ static struct
 	uint32_t frames_ahead;
 	uint64_t latch, period;
 	struct frame_pacing_costs costs;
-	/* (HOST_RENDER_DISPLAY_VARIABLE, VRR's) the frames' leads, their start
-	to handed to the GPU (their costs' kind, which the margin is added to);
-	their times on the GPU; when the GPU finished the last frame it has (0:
-	not known); and when each of the last frames was handed to it, by its
-	number (as frames_submitted counts it) */
-	struct frame_pacing_costs leads;
+	/* (HOST_RENDER_DISPLAY_VARIABLE, VRR's) the leads measured of the last
+	frames the GPU finished (frame_pacing_variable_lead); the GPU's time on
+	the last; when the GPU finished the last frame it has
+	(0: not known); and when each of the last frames was handed to it, and
+	its input read, by its number (as frames_submitted counts it) */
+	struct frame_pacing_leads leads;
 	struct frame_pacing_gpu gpu_times;
 	uint64_t gpu_done;
 	struct
 	{
 		uint32_t frame;
-		uint64_t time;
+		uint64_t time, input;
 	} handed[8];
 	/* the refresh each of the last frames was started for (by its number,
 	as frames_submitted counts it), and whether it waited for its start;
+	(VRR's) the GPU's free time predicted as it was started (0: free);
 	the frames played when the stream opened, and frames_submitted then */
 	struct
 	{
 		uint32_t frame;
 		int waited;
-		uint64_t target, margin;
+		uint64_t target, margin, free;
 	} targets[8];
 	uint32_t played_at_open, submitted_at_open;
 	/* the margin fixed by HALO_FRAME_PACING_MARGIN_MS (milliseconds; for
@@ -1663,13 +1664,23 @@ static void fence_account(const struct fence_entry *entry)
 {
 	/* (VRR's prediction of the GPU: the frame's time on it, from when it
 	was handed to it or the GPU finished the frame before, to now, which
-	the GPU's word on it is told at; the frames of one fence share it) */
+	the GPU's word on it is told at; the frames of one fence share it. And
+	a frame alone in its fence, its lead: its wait on the GPU, from handed
+	over to the GPU done with the frame before, against the free time
+	predicted as it started, frame_pacing_variable_lead) */
 	if (entry->frames)
 	{
 		uint32_t frame = render.retired_frames + entry->frames;
 		uint64_t now = monotonic_nanoseconds(), start = render.gpu_done;
+		int handed = render.handed[frame % 8].frame == frame;
 
-		if (render.handed[frame % 8].frame == frame && render.handed[frame % 8].time > start)
+		if (handed && entry->frames == 1 && render.gpu_done && render.handed[frame % 8].input &&
+			render.targets[frame % 8].frame == frame && render.targets[frame % 8].free)
+		{
+			frame_pacing_lead_add(&render.leads, frame_pacing_variable_lead(render.targets[frame % 8].free,
+				render.handed[frame % 8].input, (int64_t)(render.gpu_done - render.handed[frame % 8].time)));
+		}
+		if (handed && render.handed[frame % 8].time > start)
 			start = render.handed[frame % 8].time;
 		if (start && now > start)
 			frame_pacing_gpu_add(&render.gpu_times, (now - start) / entry->frames);
@@ -1921,7 +1932,7 @@ static void *render_thread(void *argument)
 			if (frame_ended)
 			{
 				uint64_t ready = render.frame_ready ? render.frame_ready : monotonic_nanoseconds();
-				uint64_t submitted, input = render.decoder->frame_input, period, gpu;
+				uint64_t submitted, input = render.decoder->frame_input, period, gpu, read = input;
 
 				/* (a frame's cost is its own work: the game's, and the render
 				thread's once it is free; not its wait for the thread, playing
@@ -1932,13 +1943,14 @@ static void *render_thread(void *argument)
 				if (input && submitted > input && render.frame_started > submitted)
 					input += render.frame_started - submitted;
 				frame_pacing_cost_add(&render.costs, input, ready);
-				/* (VRR's: the frame's lead, and when it was handed to the GPU) */
-				frame_pacing_cost_add(&render.leads, input, ready);
+				/* (VRR's: when the frame was handed to the GPU, and its input
+				read, its start) */
 				{
 					uint32_t frame = render.submitted_at_open + (render.frames_played - render.played_at_open);
 
 					render.handed[frame % 8].frame = frame;
 					render.handed[frame % 8].time = ready;
+					render.handed[frame % 8].input = read;
 				}
 				period = render.period;
 				pthread_mutex_unlock(&render.lock);
@@ -2056,7 +2068,10 @@ int host_render_stream_open(uint32_t ring_address)
 	render.played_at_open = render.frames_played;
 	render.submitted_at_open = ring->frames_submitted;
 	render.gpu_done = 0;
+	memset(&render.leads, 0, sizeof(render.leads));
+	memset(&render.gpu_times, 0, sizeof(render.gpu_times));
 	memset(render.handed, 0, sizeof(render.handed));
+	memset(render.targets, 0, sizeof(render.targets));
 	if (getenv("HALO_FRAME_PACING_MARGIN_MS") && atof(getenv("HALO_FRAME_PACING_MARGIN_MS")) > 0.0)
 	{
 		render.costs.margin = (uint64_t)(atof(getenv("HALO_FRAME_PACING_MARGIN_MS")) * 1e6);
@@ -2352,26 +2367,32 @@ static void display_wait(uint64_t *start)
 
 		render.targets[next % 8].frame = next;
 		render.targets[next % 8].target = 0;
+		render.targets[next % 8].free = 0;
 		return;
 	}
 	/* (and the time the guest says the next frame takes more than its
 	frames do, a load zone's switch: its start so much earlier, within a
 	refresh) */
 	extra = (uint64_t)__atomic_load_n(&render.ring->frame_extra_microseconds, __ATOMIC_RELAXED) * 1000ull;
-	/* (VRR: no refresh the frame is for; started its lead before the GPU
-	is predicted free of the frames it has) */
+	/* (VRR: no refresh the frame is for; started its lead, the last
+	frame's measured, before the GPU is predicted free of the frames it
+	has; at once until a lead is measured) */
 	if (render.display_paced == HOST_RENDER_DISPLAY_VARIABLE)
 	{
 		uint32_t next = render.ring->frames_submitted + 1, first = render.retired_frames + 1;
 		uint32_t pending = render.ring->frames_submitted - render.retired_frames;
 		uint64_t handed = render.handed[first % 8].frame == first ? render.handed[first % 8].time : 0;
+		uint64_t gpu_free;
+		int64_t lead;
 
+		now = monotonic_nanoseconds();
+		gpu_free = frame_pacing_gpu_free(render.gpu_done, handed, (int32_t)pending > 0 ? pending : 0,
+			frame_pacing_gpu_time(&render.gpu_times), now);
 		render.targets[next % 8].frame = next;
 		render.targets[next % 8].target = 0;
-		now = monotonic_nanoseconds();
-		start_time = frame_pacing_variable_start_time(frame_pacing_gpu_free(render.gpu_done, handed,
-			(int32_t)pending > 0 ? pending : 0, frame_pacing_gpu_time(&render.gpu_times), now),
-			frame_pacing_budget(&render.leads, 0) + (extra < FRAME_PACING_WAIT_MAXIMUM_NS ? extra : FRAME_PACING_WAIT_MAXIMUM_NS));
+		render.targets[next % 8].free = gpu_free;
+		start_time = frame_pacing_lead(&render.leads, &lead) ? frame_pacing_variable_start_time(gpu_free, lead +
+			(int64_t)(extra < FRAME_PACING_WAIT_MAXIMUM_NS ? extra : FRAME_PACING_WAIT_MAXIMUM_NS)) : 0;
 		/* (no longer than the longest wait for the display: a GPU that
 		stopped says nothing more) */
 		if (start_time > now && start_time - now < FRAME_PACING_WAIT_MAXIMUM_NS)
@@ -2400,6 +2421,7 @@ static void display_wait(uint64_t *start)
 		render.targets[next % 8].target = start_time ? start_time + budget : 0;
 		render.targets[next % 8].waited = start_time > now && start_time - now < 4 * render.period;
 		render.targets[next % 8].margin = render.costs.margin ? render.costs.margin : FRAME_PACING_MARGIN_NS;
+		render.targets[next % 8].free = 0;
 		if (start_time && !render.targets[next % 8].waited)
 			render.pacing_statistics.late_starts++;
 	}
