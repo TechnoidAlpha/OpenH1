@@ -477,7 +477,15 @@ void subtitles_draw(
 	panel.x1 = (short)(MAX(text_bounds.x1, subtitles.speaker[0] ? speaker_bounds.x1 : text_bounds.x1) + 2 * pad);
 	panel.y0 = (short)(top - pad);
 	panel.y1 = (short)(bottom + pad);
-	draw_quad(&panel, 0x9C000000);
+	/* port: display.subtitles_plate: the plate behind the lines, see-through (as before), opaque or none */
+	{
+		char const *plate = config_string("display.subtitles_plate");
+
+		if (!plate || !strcmp(plate, "standard"))
+			draw_quad(&panel, 0x9C000000);
+		else if (!strcmp(plate, "solid"))
+			draw_quad(&panel, 0xFF000000);
+	}
 
 	rasterizer_text_set_shadow_color(0xFF000000);
 	bounds.y0 = top;

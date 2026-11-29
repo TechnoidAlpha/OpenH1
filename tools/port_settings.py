@@ -1099,6 +1099,10 @@ PAGES = {
             ("FILTER STRENGTH", "display.color_filter_strength", COLOR_FILTER_STRENGTHS,
              "How far the color filter shifts the colors: 100% fully, lower a little. Off shows the game as it is "
              "drawn.|Click the number (or press A) to type any from 0 to 100.", None),
+            # (port/linux/game/subtitles.c's plate)
+            ("SUBTITLE PLATE", "display.subtitles_plate", [("STANDARD", "standard"), ("SOLID", "solid"), ("NONE", "none")],
+             "The dark plate behind a subtitle. Standard is see-through; Solid is opaque for the clearest reading; "
+             "None draws only the text and its outline.", None),
             (SECTION, "ADVANCED AUDIO"),
             # (port/linux/src/dsound_sdl.c's stereo spread)
             ("STEREO SPREAD", "audio.stereo_spread", STEREO_SPREADS,
@@ -3015,6 +3019,9 @@ SETTINGS_ROW_WHEN = {
     "left_stick_dead_zone": "!goat_menus", "left_stick_dead_zone_tested": "goat_menus",
     "right_stick_dead_zone": "!goat_menus", "right_stick_dead_zone_tested": "goat_menus",
     "stick_test": "!goat_menus", "stick_test_tested": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "subtitles_plate": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",

@@ -665,6 +665,10 @@ static const struct config_setting config_settings[] =
 		"\"spanish\", \"latam_spanish\", \"portuguese\", \"japanese\", \"korean\",\n"
 		"\"chinese\" or \"chinese_simplified\". A line with letters the game's\n"
 		"font cannot draw is shown in English." },
+	{ "display.subtitles_plate", _config_string, "\"standard\"", "HALO_SUBTITLES_PLATE", _environment_value,
+		_platform_all,
+		"The dark plate behind each subtitle: \"standard\" (see-through, as\n"
+		"before), \"solid\" (opaque) or \"none\" (the text and its outline only)." },
 	{ "display.perf_overlay", _config_string, "\"off\"", "HALO_PERF_OVERLAY", _environment_value, _platform_all,
 		"The performance overlay, in display.perf_overlay_corner's corner: \"off\";\n"
 		"\"simple\", the frame rate averaged over half a second, green at 30 and\n"
@@ -5682,6 +5686,7 @@ static const struct
 	{ "display.subtitles_language", { "game", "english", "french", "german", "italian", "spanish", "latam_spanish",
 		"portuguese", "japanese", "korean", "chinese", "chinese_simplified", NULL }, "game" },
 	{ "display.color_filter", { "off", "protan", "deutan", "tritan", NULL }, "off" },
+	{ "display.subtitles_plate", { "standard", "solid", "none", NULL }, "standard" },
 	{ "display.shield_glow_intensity", { "default", "light_show", NULL }, NULL },
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
