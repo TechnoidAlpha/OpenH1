@@ -4,9 +4,10 @@
 //
 // BOUNCE (half resolution, a texel a 2x2 block): one cosine ray (the guides' bump-mapped normal) from the block's
 //   pixel of this frame's phase (another of the block where that one has no surface); at its hit, the material
-//   record's albedo (linear) times the hit's dynamic light: one light of the hit's cell chosen by its unshadowed
-//   light (the flashlight among them), one shadow ray to it, plus the radiance cache's indirect light there. Only
-//   dynamic light: the static bounce is the lightmap's, never counted twice. Out: rgb the irradiance's sample (a
+//   record's albedo (linear) times the hit's direct light (hit_direct: every kind of light, one sample each) plus its
+//   indirect light (hit_indirect: the radiance cache's there, else, lit live (every level with the pass on), the
+//   path's next bounce). A level the lightmap lights (HALO_LT_REAL_SKY=0, checking): the dynamic light alone, its
+//   static bounce the lightmap's, never counted twice. Out: rgb the irradiance's sample (a
 //   cosine sample's estimator: albedo x the hit's irradiance), a 1 + the block's light-id hash (block_hash: its four
 //   pixels' lights, whichever it traced) + 1024 x the block's pixel.
 // SPECULAR_RAY (full resolution, the guides' specular mask's pixels): one GGX ray (Heitz's visible normals; the
@@ -390,11 +391,12 @@ vec3 cache_at(Hit hit)
     return hit.owner > 0 ? vec3(0.0) : cache_lookup(hit.p, hit.n);
 }
 
-// ---------- a level lit live (lt/e1.frag's LIGHTS_REAL; ~/dev/rt2-realtime-design.md section 9)
+// ---------- a level lit live (lt/e1.frag's LIGHTS_REAL; ~/dev/rt2-realtime-design.md section 9): every level with the
+// pass on, the lightmap dropped, a level with no sky lights too (its bounce the level's own lights', its misses dark)
 
 bool real_sky()
 {
-    return (pass.lights.z & LIGHTS_REAL) != 0 && pass.lights.y > 0;
+    return (pass.lights.z & LIGHTS_REAL) != 0;
 }
 
 // the sky's dome: the radiance of a ray that leaves the scene (its rows' power, the light a white surface facing
@@ -462,6 +464,50 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
     vec3 cached = cache_find(hit.p, hit.n, found);
     return suns_at(hit.p, hit.n, pixel, salt) + (found ? vec3(0.0) : ray ? dome_at(hit.p, hit.n, pixel, salt) :
         dome_radiance() * (0.5 + 0.5 * hit.n.z));
+}
+
+// a bounce hit's direct light (the pass's units: the irradiance its albedo reflects): every kind of light at the hit,
+// one sample each with its shadow ray. With the unified light (the default): the one list's, each kind's RIS and the
+// hit's two heroes (lt/di.glsl's di_hit_light: the level's light sources, the dynamic lights, the flashlight, the
+// objects' lamps), as the pixels draw them; HALO_LT_DI=old: the old samplers (an object's lamps, the dynamic lights
+// and the flashlight by direct_one, the level's light sources). Lit live, the suns too (one ray a sun: they are not
+// in the list). The one place a bounce hit's lights are sampled (~/dev/rt2-unified-design.md section 2A)
+vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
+{
+    vec3 lit;
+    if (di_hit_on())
+        lit = di_hit_light(hit.p, hit.n, hit.owner, h);
+    else
+    {
+        lit = object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, salt, h);
+        lit += emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+    }
+    if (real_sky())
+        lit += suns_at(hit.p, hit.n, pixel, salt + 1.0);
+    return lit;
+}
+
+// the light reaching a bounce hit from everything but the lights at it (its indirect irradiance, the pass's units):
+// the radiance cache's where it holds the hit's cell (the world's; an object's surface has no cell, cache_at). Lit
+// live, where the cache has nothing for the hit (a cell no pixel of the view is in: the room's walls behind the eye,
+// an interior beyond a door), the path's next bounce: one cosine ray from the hit, its own hit lit by its direct
+// light and the cache there, a ray that leaves the scene the dome's. Before, that ray counted the dome alone, so
+// indoors, where the dome is blocked, a hit on a cell off the view had no indirect light at all: one bounce where
+// the light of a lamp-lit room is several. A level lit by the lightmap: the cache alone (its static bounce is the
+// lightmap's)
+vec3 hit_indirect(Hit hit, ivec2 pixel, float salt, inout uint h)
+{
+    bool found = false;
+    vec3 cached = hit.owner > 0 ? vec3(0.0) : cache_find(hit.p, hit.n, found);
+    if (found || !real_sky())
+        return cached;
+    vec3 d = cosine_direction(hit.n, stratified(pixel, salt));
+    Hit next = trace(hit.p + hit.n * ray_lift(hit.p), d, SUN_REACH, -1, false, MASK_AO);
+    if (!next.hit)
+        return dome_radiance();
+    if (!next.attributes)
+        return vec3(0.0);
+    return next.albedo * (hit_direct(next, pixel, salt + 0.5, h) + cache_at(next));
 }
 
 // where p is in this frame's pixels (continuous); false off its view
@@ -555,9 +601,8 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // rooms' lamps, a10's cryo deck)
         // (an object's lamp the ray meets is not added: its light is the hit's direct light, object_lamp_sample's)
         if (hit.attributes)
-            e += hit.albedo * (object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, 6.0 + 17.0 * float(k), h) +
-                cache_at(hit) + (real ? sky_at(hit, pixel, 7.0 + 17.0 * float(k), true) : vec3(0.0)) +
-                emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true));
+            e += hit.albedo * (hit_direct(hit, pixel, 6.0 + 17.0 * float(k), h) +
+                hit_indirect(hit, pixel, 7.0 + 17.0 * float(k), h));
         else if (real && !hit.hit)
             e += dome_radiance();
     }

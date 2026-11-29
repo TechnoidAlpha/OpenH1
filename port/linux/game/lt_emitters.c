@@ -16,8 +16,9 @@ radiance power x colour of emitted light x LT_TOOL_K (1 / pi: the tool's
 exitance as radiance; the colour linearized keeping its luminance,
 lt_light_colour.h), toward its normal, a transparent shader's card both ways; the
 strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power when there are more,
-grouped by shader and 12 wu cell. A BSP that has them is lit live
-(lt_lights_real_sky): its lightmap dropped in every cluster.
+grouped by shader and 12 wu cell. Every BSP is lit live with the pass on
+(lt_lights_real_sky): its lightmap dropped in every cluster, these its
+level's own light.
 
 The per-BSP solves (port/assets/emitters/<map>_bsp<k>.json, packed by
 tools/lt_emitters_data.py into openh1.assets, lt_emitters_assets.h) are the
