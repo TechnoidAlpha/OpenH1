@@ -1626,7 +1626,7 @@ void network_player_show_pickup(
 		if (tag_index_is_group(definition_index, EQUIPMENT_DEFINITION_TAG))
 		{
 			hud_picked_up_grenade(player->local_player_index, definition_index);
-			equipment_definition_handle_pickup(definition_index);
+			equipment_definition_handle_pickup(definition_index, NONE);
 		}
 		break;
 	case _network_pickup_equipment:
@@ -1644,7 +1644,7 @@ void network_player_show_pickup(
 			case _equipment_powerup_active_camouflage: player_active_camo_screen_effect(player_index); break;
 			}
 			hud_picked_up_powerup(player->local_player_index, definition_index);
-			equipment_definition_handle_pickup(definition_index);
+			equipment_definition_handle_pickup(definition_index, NONE);
 		}
 		break;
 	}
@@ -5074,7 +5074,7 @@ static void player_handle_powerup_equipment(
 		equipment->definition_index);
 	player_network_picked_up(player, player_index, _network_pickup_powerup, equipment->definition_index, 0);
 	if (player->local_player_index != NONE)
-		equipment_handle_pickup(equipment_index);
+		equipment_handle_pickup(equipment_index, player->unit_index);
 	object_delete(equipment_index);
 
 	return;

@@ -60,7 +60,7 @@ struct fake_stream
 	unsigned long rate, frequency, mix_bins, mode;
 	long volume, mix_bin_volume, cone_outside_volume;
 	float position[3], velocity[3], minimum_distance, maximum_distance;
-	int i3dl2_given, stereo_positioned;
+	int i3dl2_given, stereo_positioned, bus;
 	float stereo_position[3];
 	int packets;
 	unsigned long packet_bytes[256];
@@ -147,6 +147,7 @@ void dsound_sdl_stream_set_stereo_position(IDirectSoundStream *stream, BOOL posi
 	fake(stream)->stereo_positioned = positioned;
 	memcpy(fake(stream)->stereo_position, position, sizeof(fake(stream)->stereo_position));
 }
+void dsound_sdl_stream_set_bus(IDirectSoundStream *stream, int bus) { fake(stream)->bus = bus; }
 
 #include "under_test.inc"
 
@@ -262,10 +263,12 @@ int main(int argc, char **argv)
 		dsound_port_formats.stereo_positions[channel_stereo].given = TRUE;
 		dsound_port_formats.stereo_positions[channel_stereo].positioned = TRUE;
 		dsound_port_formats.stereo_positions[channel_stereo].position[0] = -0.5f;
+		dsound_port_formats.buses[channel_stereo] = 1;
 		CHECK(dsound_channel_use_format(channel_stereo, 48000), "no switch");
 		stream = fake(record->stream);
 		CHECK(stream->pcm && stream->channels == 2 && stream->frequency == 48000, "the stereo channel's stream");
 		CHECK(stream->stereo_positioned && stream->stereo_position[0] == -0.5f, "its stereo position was not given");
+		CHECK(stream->bus == 1, "its night bus (dialogue) was not given");
 
 		/* back to Xbox ADPCM: the stream kept, given the frequency of the channel's type again */
 		CHECK(dsound_channel_use_format(channel_stereo, 0), "no switch back");

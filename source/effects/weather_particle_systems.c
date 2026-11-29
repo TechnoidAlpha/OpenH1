@@ -1059,3 +1059,47 @@ void weather_particle_systems_port_enumerate(
 
 	return;
 }
+
+/* port: (inhouse audio, survey #21: rain heard) the share of a weather
+palette entry's particles that fall as streaks along their way (rain)
+rather than as flakes facing the eye (snow), 0 to 1, by its types' most
+particles; 0 for NONE or no particle system. Read only, so nothing seen or
+simulated changes */
+real weather_particle_system_port_streaks(
+	short weather_palette_index)
+{
+	long definition_index;
+	struct weather_particle_system_definition *definition;
+	real streaks = 0.f, all = 0.f;
+	long type_index;
+
+	if (weather_palette_index == NONE)
+	{
+		return 0.f;
+	}
+	definition_index = TAG_BLOCK_GET_ELEMENT(
+		&global_structure_bsp_get()->weather_palette,
+		weather_palette_index,
+		struct structure_weather_palette_entry)->particle_system.index;
+	if (definition_index == NONE)
+	{
+		return 0.f;
+	}
+	definition = weather_particle_system_definition_get(definition_index);
+	for (type_index = 0; type_index < definition->particle_types.count; type_index++)
+	{
+		struct weather_particle_type_definition *type = TAG_BLOCK_GET_ELEMENT(
+			&definition->particle_types,
+			type_index,
+			struct weather_particle_type_definition);
+		real count = type->particle_count_upper_bound > 0.f ? type->particle_count_upper_bound : 0.f;
+
+		all += count;
+		if (type->render_mode == _build_sprite_parallel)
+		{
+			streaks += count;
+		}
+	}
+
+	return all > 0.f ? streaks / all : 0.f;
+}

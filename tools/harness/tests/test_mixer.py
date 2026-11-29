@@ -27,7 +27,7 @@ from harness import skip_without_32_bit_abi  # noqa: E402
 SOURCE = "port/linux/src/dsound_sdl.c"
 CASES = ["reference", "impulse", "sines", "aliases", "silent-voice", "mono", "linear", "cut", "cuts", "adpcm", "doppler", "doppler-step",
          "parameter-ramp", "block-size", "hrtf-simd",
-         "limiter", "record", "night", "obstruction", "room-send", "room-send-images", "quiet-levels", "quiet-levels-3d", "resampler-xbox", "resampler-xbox-images", "channels", "surround", "lfe", "spatial-choice", "hrtf-cues", "hrtf-paths", "hrtf-switch", "stereo-in-world",
+         "limiter", "record", "night", "obstruction", "room-send", "room-send-images", "quiet-levels", "quiet-levels-3d", "resampler-xbox", "resampler-xbox-images", "channels", "surround", "speaker-pan", "surround-71", "crossover", "subwoofer", "lfe-limit", "lfe", "spatial-choice", "hrtf-cues", "hrtf-paths", "hrtf-switch", "transaural", "stereo-in-world",
          "stereo-spread",
          "dry-2d",
          "master-volume", "buffers", "sound-off", "background",
@@ -74,8 +74,12 @@ NEGATIVE_CONTROLS = {
     "doppler-physical": (("ratio = 1.0f + (listener_speed - source_speed) / DOPPLER_SPEED_OF_SOUND;",
                           "ratio = (DOPPLER_SPEED_OF_SOUND + listener_speed) / (DOPPLER_SPEED_OF_SOUND + "
                           "source_speed);"), "doppler"),
-    # night: no compression (its ratio 1: the mix as it is)
-    "night-not-compressing": (("* (1.0f - 1.0f / NIGHT_RATIO)", "* 0.0f"), "night"),
+    # night: the loud not compressed (its cut's ratio 1), the effects not ducked under the dialogue
+    "night-not-compressing": (("* (1.0f - 1.0f / NIGHT_CUT_RATIO)", "* 0.0f"), "night"),
+    "night-not-ducking": (("wanted = rest - (heard - NIGHT_DUCK_DER);", "wanted = 0.0f;"), "night"),
+    "night-chat-not-ducking": (("wanted = game - (talk - NIGHT_CHAT_DER);", "wanted = 0.0f;"), "night"),
+    # the presentations but the Xbox's: no dialogue presence or duck outside night
+    "propagation-dialogue-off": (("BOOL clear = night_enabled || master_trimmed;", "BOOL clear = night_enabled;"), "night"),
     # the limiter's ceiling under full scale, as it was
     "limiter-ceiling": (("#define LIMITER_CEILING 1.0f", "#define LIMITER_CEILING 0.891f"), "limiter"),
     # the mix at full level (twice the Xbox's), as it was; or held to full scale before it is halved
@@ -162,6 +166,21 @@ NEGATIVE_CONTROLS = {
     "surround-pan-front-only": (("gains[0][4] = left * pair[1];", "gains[0][4] = 0.0f * pair[1];"), "surround"),
     "surround-not-mirrored": (("output_channels == 6 ? fabsf(ahead) : ahead, distance", "ahead, distance"), "surround"),
     "surround-center-skipped": (("!ramp_room && !surround_heard)", "!ramp_room && (!surround_heard || TRUE))"), "surround"),
+    # audio.speaker_render "panned": the panner's power not made 1, "7.1" only 5.1, a 2D voice's 5.1 bins on 7.1's
+    # first six channels, a voice nearer than its minimum distance as narrow as a far one
+    "speaker-pan-unnormalised": (("gains[speaker] *= power;", "gains[speaker] *= 1.0f;"), "speaker-pan"),
+    "speaker-seven-one-as-five-one": (("return panned ? 8 : 6;", "return 6;"), "speaker-pan"),
+    "speaker-bed-as-five-one": (("speaker_bed_add(gains[0], bins[0]);",
+                                 "memcpy(gains[0], bins[0], SPEAKER_BED_BINS * sizeof(float));"), "surround-71"),
+    # audio.crossover_hz: the LFE's share at the mains' level (not 10 dB down), a Butterworth's one half alone
+    "crossover-lfe-level": (("#define LFE_IN_BAND 0.31622776601683794", "#define LFE_IN_BAND 1.0"), "crossover"),
+    "crossover-half": (("for (section = 0; section < 2; section++)\n\t\t\t\tx = crossover_biquad(",
+                        "for (section = 0; section < 1; section++)\n\t\t\t\tx = crossover_biquad("), "crossover"),
+    # the LFE's own limiter left out (coherent bass at +7 dBFS on 7.1's LFE); 2.1's bass never sent to the subwoofer
+    "lfe-limit-off": (("\tlfe_limit(output, frames, output_channels, SPEAKER_LFE);\n", ""), "lfe-limit"),
+    "subwoofer-no-split": (("\tif (crossover.hz)\n\t\tbass_redirect(wide, frames, 3, 2);\n", ""), "subwoofer"),
+    "speaker-near-narrow": (("if (spread || stream->minimum_distance <= 0.0f", "if (1 || stream->minimum_distance <= 0.0f"),
+                            "surround-71"),
     # the LFE on 5.1 full range, as it was (an Xbox's AC-3 carried only its bass)
     "lfe-full-range": (("\tlfe_lowpass(output, frames);\n", ""), "lfe"),
     # a change ramped over the whole mix, as it was (8 ms at 512 frames, where an Xbox took 1 to 2 ms)
@@ -172,14 +191,20 @@ NEGATIVE_CONTROLS = {
     "ramp-in-one-mix": (("stream->ramp_frames = PARAMETER_RAMP_FRAMES;",
                          "stream->ramp_frames = frames < PARAMETER_RAMP_FRAMES ? frames : PARAMETER_RAMP_FRAMES;"),
                         "block-size"),
-    "hrtf-ramp-whole-mix": (("hrtf_process(stream, hrtf_direct, output, frame, ramp_frames,",
-                             "hrtf_process(stream, hrtf_direct, output, frame, frames,"), "block-size"),
+    "hrtf-ramp-whole-mix": (("hrtf_process(stream, hrtf_direct, heard, frame, ramp_frames,",
+                             "hrtf_process(stream, hrtf_direct, heard, frame, frames,"), "block-size"),
     "hrtf-fade-per-mix": (("ramp_hrtf_mix = hrtf_mix_end > hrtf_mix ? 1.0f / HRTF_FADE_FRAMES :",
                            "ramp_hrtf_mix = hrtf_mix_end > hrtf_mix ? 512.0f / HRTF_FADE_FRAMES / (float)frames :"),
                           "block-size"),
     # the LFE's low pass at the Dolby Digital LFE's 120 Hz, 8th order, as it was
     "lfe-120-hz": (("#define LFE_CUTOFF 86.0\n#define LFE_SECTIONS 2\n", "#define LFE_CUTOFF 120.0\n#define LFE_SECTIONS 4\n"),
                    "lfe"),
+    # audio.spatial "transaural": the canceller never run on the bus; no regularisation (DC, where the two speakers'
+    # paths are alike, boosted without bound); no modelling delay (its causal half lost)
+    "transaural-not-cancelled": (("\t\ttransaural_cancel(0, transaural_bus[0], output, frames);\n", ""),
+                                 "transaural"),
+    "transaural-unregularised": (("#define TRANSAURAL_BETA 1.0e-5", "#define TRANSAURAL_BETA 0.0"), "transaural"),
+    "transaural-no-delay": (("#define TRANSAURAL_DELAY 32", "#define TRANSAURAL_DELAY 0"), "transaural"),
     # audio.spatial: "auto" panned on stereo; "speakers" through the HRTF; the VR mode by audio.spatial
     "spatial-auto-panned": (('return strcmp(setting, "speakers") != 0;',
                              'return !strcmp(setting, "headphones");'), "spatial-choice"),
@@ -302,8 +327,8 @@ def _render(fault):
     return array.array("f", result.stdout)
 
 
-# the compressor of audio.listening_mode left out, and night forced on (the control: the comparison sees it)
-NIGHT_LEFT_OUT = ("\tnight_compress(output, frames);\n", "")
+# the night stage of audio.listening_mode left out, and night forced on (the control: the comparison sees it)
+NIGHT_LEFT_OUT = ("\tnight_mix(output, night_dialogue_out, night_chat_out, frames);\n", "")
 NIGHT_FORCED_ON = ("static BOOL night_enabled = FALSE;", "static BOOL night_enabled = TRUE;")
 
 
@@ -314,6 +339,36 @@ def test_listening_mode_default_is_the_mix_as_it_was():
     assert len(without) > 0
     assert _render(None).tobytes() == without.tobytes(), "the default mix is not the mix without the compressor"
     assert _render(NIGHT_FORCED_ON).tobytes() != without.tobytes(), "night forced on changes nothing: the test is blind"
+
+
+# the improved master stage (audio.propagation other than "xbox", or night) forced on: the control
+MASTER_FORCED_ON = ("static BOOL master_improved = FALSE;", "static BOOL master_improved = TRUE;")
+
+
+def _render_source(source, fault=None):
+    import array
+    import subprocess
+
+    result = subprocess.run([str(build("mixer", generated(source=source, fault=fault))), "render"],
+                            capture_output=True, timeout=120, check=True)
+    return array.array("f", result.stdout)
+
+
+def test_xbox_presentation_is_the_mix_as_it_was():
+    """audio.propagation "xbox" without night: the voices and a scene's whole mix the same to the bit as the mixer
+    before the improved master stage (MASTER_BASELINE_SOURCE, or the stage's lines taken out of this one is not
+    possible, so the test needs the earlier file); forced on, the mix differs and keeps under its ceiling"""
+    import os
+
+    baseline = os.environ.get("MASTER_BASELINE_SOURCE")
+    if not baseline:
+        pytest.skip("MASTER_BASELINE_SOURCE: the dsound_sdl.c before the improved master stage")
+    before = _render_source(Path(baseline).read_text(encoding="latin-1"))
+    now = _render(None)
+    assert len(before) == len(now) > 0
+    assert now.tobytes() == before.tobytes(), "the Xbox presentation's mix changed"
+    forced = _render(MASTER_FORCED_ON)
+    assert forced.tobytes() != now.tobytes(), "the improved master stage forced on changes nothing: the test is blind"
 
 
 # the stereo spread left out (every placed stereo voice mixed to one, as before audio.stereo_spread)

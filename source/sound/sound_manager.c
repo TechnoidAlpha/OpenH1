@@ -259,8 +259,16 @@ void dsound_port_set_channel_stereo_position(short virtual_channel_index, boolea
 (port/linux/game/mod_sounds.c), and whether a Custom Edition map is loaded
 and a tag of it is one of Halo PC's own (custom_edition_cache.c) */
 boolean mod_sounds_replaced(long tag_index);
+/* port: audio.listening_mode "night"'s bus for a channel's sound
+(sound_dsound_xbox.c): 0 effects, 1 dialogue, 2 music */
+void dsound_port_set_channel_bus(short virtual_channel_index, short bus);
 boolean custom_edition_cache_tags_loaded(void);
 boolean custom_edition_cache_stock_tag(long tag_index);
+/* port: whether audio.propagation is "inhouse" (port/linux/game/acoustic_game.c) */
+boolean acoustic_game_inhouse(void);
+/* port: how much farther than its own maximum distance a sound of a class
+is started and kept, audio.inhouse_sound_reach (inhouse alone; else 1) */
+real acoustic_game_sound_reach(short sound_class);
 
 #ifdef HALO_VR
 /* port: the VR mode's listener, the head (port/linux/game/vr_render.c) */
@@ -724,6 +732,13 @@ static void update_channel_for_looping_sound(
 	real fade);
 static void update_channels(
 	void);
+/* port: audio.propagation "enhanced" (port/linux/game/acoustic_game.c) */
+void acoustic_game_channel(short channel_index, long sound_index, struct sound_location const *location,
+	real_matrix4x3 const *listener);
+/* (HALO_ACOUSTIC_TRACE: each sound as a channel takes it, for the audit of
+which sounds the engine hears) */
+void acoustic_game_voice_started(short channel_index, long sound_index, char const *name, short sound_class,
+	short encoding, short spatialization_mode, unsigned long channel_type_flags, float minimum_distance);
 static void render_debug_sound(
 	long sound_index);
 static void render_debug_looping_sound(
@@ -753,6 +768,40 @@ static short source_audible(
 	real maximum_distance,
 	short cache_kind,
 	long cache_datum_index);
+
+/* port: a sound's maximum distance, as far again as audio.inhouse_sound_reach
+takes its class in "inhouse" (acoustic_game.c); a looping sound's as far as
+the farthest-reaching of its sounds' classes */
+static real sound_reach(
+	long definition_index)
+{
+	return acoustic_game_sound_reach(sound_definition_get(definition_index)->sound_class);
+}
+
+static real looping_sound_reach(
+	struct looping_sound_definition *definition)
+{
+	real reach = 1.f;
+	short index;
+
+	for (index = 0; index < definition->tracks.count; index++)
+	{
+		struct looping_sound_track *track = TAG_BLOCK_GET_ELEMENT(
+			&definition->tracks, index, struct looping_sound_track);
+
+		if (track->loop_sound.index != NONE)
+			reach = MAX(reach, sound_reach(track->loop_sound.index));
+	}
+	for (index = 0; index < definition->details.count; index++)
+	{
+		struct looping_sound_detail *detail = TAG_BLOCK_GET_ELEMENT(
+			&definition->details, index, struct looping_sound_detail);
+
+		if (detail->sound.index != NONE)
+			reach = MAX(reach, sound_reach(detail->sound.index));
+	}
+	return reach;
+}
 static void refresh_sounds(
 	void);
 static void refresh_listener(
@@ -1726,7 +1775,8 @@ static long update_potentially_audible_looping_sound(
 		struct sound_definition *definition =
 			sound_definition_get(definition_index);
 		real maximum_distance =
-			sound_definition_get_maximum_distance(definition_index);
+			sound_definition_get_maximum_distance(definition_index) *
+			sound_reach(definition_index); /* port: inhouse's reach */
 		/* port: the looping sound keeps its obstruction result for the tick */
 		short listener_index = source_audible(
 			&looping_sound->source,
@@ -2343,6 +2393,23 @@ static boolean sound_class_is_music_or_speech(
 	return class_index == _sound_class_music || sound_class_get(class_index)->speech;
 }
 
+/* port: a sound class's bus for audio.listening_mode "night"
+(dsound_port_set_channel_bus): its dialogue, music and effects mixed apart */
+static short sound_manager_port_bus(
+	short class_index)
+{
+	if (class_index == _sound_class_music)
+	{
+		return 2;
+	}
+	/* (the units' chatter: dialogue that ducks nothing, NIGHT_BUS_CHATTER) */
+	if (class_index == _sound_class_unit_dialog)
+	{
+		return 3;
+	}
+	return sound_class_get(class_index)->speech ? 1 : 0;
+}
+
 static boolean sound_preempts_sound(
 	long challenger_sound_index,
 	long champion_sound_index,
@@ -2646,6 +2713,11 @@ static void update_channel_for_impulse_sound(
 		channel_set_properties_hardware(channel_index, &properties, FALSE);
 		channel_queue_sound(channel_index, permutation);
 		sound->playing_channel_index = channel_index;
+		dsound_port_set_channel_bus(channel_index, sound_manager_port_bus(definition->sound_class));
+		acoustic_game_voice_started(channel_index, channel_get(channel_index)->sound_index,
+			tag_get_name(sound->definition_index), definition->sound_class, definition->encoding,
+			sound->source.spatialization_mode, (unsigned long)channel_get(channel_index)->type_flags,
+			sound_definition_get_minimum_distance(sound->definition_index));
 	}
 	else
 	{
@@ -2780,7 +2852,8 @@ long sound_new_impulse(
 					scale))
 				{
 					real maximum_distance =
-						sound_definition_get_maximum_distance(definition_index);
+						sound_definition_get_maximum_distance(definition_index) *
+						sound_reach(definition_index); /* port: inhouse's reach */
 
 					if (sound_definition_is_playable(definition_index))
 					{
@@ -3207,7 +3280,8 @@ boolean sound_refresh_looping(
 				}
 
 				if (loop->component_sound_count == 0 &&
-					source_audible(source, definition->runtime_maximum_distance,
+					source_audible(source, definition->runtime_maximum_distance *
+						looping_sound_reach(definition), /* port: inhouse's reach */
 						_sound_obstruction_cache_looping_sound, looping_sound_index) == NONE)
 				{
 					datum_delete(looping_sound_data, looping_sound_index);
@@ -3306,6 +3380,10 @@ static void update_channel_for_looping_sound(
 			permutation,
 			coop_sound_sync_take_offset(channel->sound_index, permutation));
 		sound->playing_channel_index = channel_index;
+		dsound_port_set_channel_bus(channel_index, sound_manager_port_bus(definition->sound_class));
+		acoustic_game_voice_started(channel_index, channel->sound_index, tag_get_name(sound->definition_index),
+			definition->sound_class, definition->encoding, sound->source.spatialization_mode,
+			(unsigned long)channel->type_flags, sound_definition_get_minimum_distance(sound->definition_index));
 	}
 	else
 	{
@@ -3842,7 +3920,8 @@ static void refresh_sounds(
 			short listener_index = source_audible(
 				&sound->source,
 				sound_definition_get_maximum_distance(
-					sound->definition_index),
+					sound->definition_index) *
+					sound_reach(sound->definition_index), /* port: inhouse's reach */
 				_sound_obstruction_cache_sound,
 				sound_index);
 
@@ -4015,12 +4094,16 @@ distance, and so do a Halo PC tag's on a Custom Edition map. Placed are the
 stereo sounds that are not the game's: a mod's or a loose tag file's in
 place of a map's sound (mod_sounds_replaced), and a Custom Edition map's own
 (not in Halo PC's resource maps: custom_edition_cache_stock_tag), whose
-stereo gunfire would otherwise come from nowhere. */
+stereo gunfire would otherwise come from nowhere. audio.propagation
+"inhouse" places every stereo sound of the world, the game's own too: a
+flyby is the cue to where the fire comes from, and the Xbox played it in
+the middle of the head ("xbox" and "enhanced" as they were) */
 static boolean sound_stereo_placed(
 	long definition_index)
 {
 	return mod_sounds_replaced(definition_index) ||
-		(custom_edition_cache_tags_loaded() && !custom_edition_cache_stock_tag(definition_index));
+		(custom_edition_cache_tags_loaded() && !custom_edition_cache_stock_tag(definition_index)) ||
+		acoustic_game_inhouse();
 }
 
 /* port: a stereo channel's fade with distance: placed (sound_stereo_placed),
@@ -4119,10 +4202,20 @@ static void update_channels(
 							sound->source.obstruction,
 							sound->source.occlusion,
 							listener->underwater);
+						/* port: audio.propagation "enhanced": its path to
+						the listener through the level (nothing in "xbox";
+						port/linux/game/acoustic_game.c) */
+						acoustic_game_channel(
+							channel_index,
+							channel->sound_index,
+							&sound->source.location,
+							&listener->matrix);
 					}
 					break;
 
 				case _sound_spatialization_mode_relative:
+					/* port: (about the listener: heard as it was) */
+					acoustic_game_channel(channel_index, NONE, NULL, NULL);
 #ifdef HALO_VR
 					{
 						struct sound_location location = sound->source.location;

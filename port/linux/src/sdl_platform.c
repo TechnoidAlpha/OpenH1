@@ -4113,6 +4113,20 @@ void platform_pump_events(void)
 				menu_studio_keys |= 1 << (event.key.scancode - SDL_SCANCODE_F3);
 			}
 
+			/* F8 switches audio.propagation for the run, with
+			debug.audio_propagation_key (listening tests: port/linux/game/acoustic_game.c) */
+			if (event.key.down && !event.key.repeat && event.key.scancode == SDL_SCANCODE_F8 &&
+				config_boolean("debug.audio_propagation_key"))
+			{
+				const char *propagation = config_string("audio.propagation");
+				/* (xbox, enhanced, inhouse, and round again) */
+				const char *next = !propagation || !strcmp(propagation, "xbox") ? "enhanced" :
+					!strcmp(propagation, "enhanced") ? "inhouse" : "xbox";
+
+				config_set_for_run("audio.propagation", next);
+				platform_log("audio.propagation: %s (F8)", next);
+			}
+
 			/* F12 releases or recaptures the mouse */
 			if (event.key.down && !event.key.repeat && event.key.scancode == SDL_SCANCODE_F12)
 			{

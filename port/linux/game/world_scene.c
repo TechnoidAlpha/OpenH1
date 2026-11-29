@@ -43,6 +43,8 @@ nothing here is read by the simulation.
 #include "devices/devices.h"
 #include "devices/device_light_fixtures.h"
 #include "structures/structure_vector_tests.h"
+#include "structures/structures.h"
+#include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "world_scene.h"
@@ -80,7 +82,8 @@ static struct
 } world_scene_static;
 
 /* a collision BSP's surfaces fanned into triangles (positions: 9 floats
-each, materials: one each; NULL for the count alone): each surface's ring
+each, materials and flags: one each, the surface's; NULL for the count
+alone or for either left out): each surface's ring
 of edges walked as the game walks it (an edge's right side is the
 surface's when its second surface is), its corners fanned from the first.
 A surface whose ring leaves the BSP's edges or vertices, or doesn't close
@@ -91,7 +94,7 @@ static long world_scene_fan(
 	struct collision_surface const *surfaces, long surface_count,
 	struct collision_edge const *edges, long edge_count,
 	struct collision_vertex const *vertices, long vertex_count,
-	float *positions, short *materials)
+	float *positions, short *materials, unsigned char *flags)
 {
 	long surface_index, count = 0;
 
@@ -143,6 +146,8 @@ static long world_scene_fan(
 				}
 				if (materials)
 					materials[count] = surface->material_index;
+				if (flags)
+					flags[count] = surface->flags;
 			}
 			count++;
 		}
@@ -200,18 +205,19 @@ int world_scene_static_triangles(short bsp_index, struct world_scene_triangles *
 	edges = (struct collision_edge const *)bsp->edges.address;
 	vertices = (struct collision_vertex const *)bsp->vertices.address;
 	count = world_scene_fan(surfaces, bsp->surfaces.count, edges, bsp->edges.count, vertices, bsp->vertices.count,
-		NULL, NULL);
+		NULL, NULL, NULL);
 	if (count > 0)
 	{
 		triangles->positions = malloc((size_t)count * 9 * sizeof(float));
 		triangles->materials = malloc((size_t)count * sizeof(short));
-		if (!triangles->positions || !triangles->materials)
+		triangles->flags = malloc((size_t)count);
+		if (!triangles->positions || !triangles->materials || !triangles->flags)
 		{
 			world_scene_triangles_free(triangles);
 			return FALSE;
 		}
 		world_scene_fan(surfaces, bsp->surfaces.count, edges, bsp->edges.count, vertices, bsp->vertices.count,
-			triangles->positions, triangles->materials);
+			triangles->positions, triangles->materials, triangles->flags);
 	}
 	triangles->count = count;
 	world_scene_bounds(count, triangles->positions, triangles->bounds);
@@ -226,15 +232,17 @@ long world_scene_collision_fan(void const *collision_bsp, float *positions)
 		return 0;
 	return world_scene_fan((struct collision_surface const *)bsp->surfaces.address, bsp->surfaces.count,
 		(struct collision_edge const *)bsp->edges.address, bsp->edges.count,
-		(struct collision_vertex const *)bsp->vertices.address, bsp->vertices.count, positions, NULL);
+		(struct collision_vertex const *)bsp->vertices.address, bsp->vertices.count, positions, NULL, NULL);
 }
 
 void world_scene_triangles_free(struct world_scene_triangles *triangles)
 {
 	free(triangles->positions);
 	free(triangles->materials);
+	free(triangles->flags);
 	triangles->positions = NULL;
 	triangles->materials = NULL;
+	triangles->flags = NULL;
 	triangles->count = 0;
 }
 
@@ -249,6 +257,8 @@ static void world_scene_dump(short bsp_index)
 	FILE *file;
 	long index;
 	short material = -2;
+	int flags = -1;
+	struct structure_bsp *structure;
 
 	if (!config_boolean("debug.world_scene_dump") || bsp_index < 0 || bsp_index >= 32 ||
 		(world_scene_static.dumped & (1UL << bsp_index)) ||
@@ -275,14 +285,30 @@ static void world_scene_dump(short bsp_index)
 		}
 		for (index = 0; index < triangles.count; index++)
 		{
-			if (triangles.materials[index] != material)
+			if (triangles.materials[index] != material || (triangles.flags && triangles.flags[index] != flags))
 			{
 				material = triangles.materials[index];
-				fprintf(file, "g material_%d\n", (int)material);
+				flags = triangles.flags ? triangles.flags[index] : 0;
+				/* (the surface's flags after the material, where set: bit 1
+				invisible) */
+				if (flags)
+					fprintf(file, "g material_%d_flags_%d\n", (int)material, flags);
+				else
+					fprintf(file, "g material_%d\n", (int)material);
 			}
 			fprintf(file, "f %ld %ld %ld\n", index * 3 + 1, index * 3 + 2, index * 3 + 3);
 		}
 		fclose(file);
+	}
+	/* (each collision material's shader, to name the groups) */
+	structure = global_structure_bsp_index == bsp_index ? global_structure_bsp_get() : NULL;
+	for (index = 0; structure && index < structure->collision_materials.count; index++)
+	{
+		struct structure_collision_material const *collision = TAG_BLOCK_GET_ELEMENT(&structure->collision_materials,
+			index, struct structure_collision_material);
+
+		platform_log("world scene: %s bsp %d material %ld type %d shader %s", map_name, (int)bsp_index, index,
+			collision->runtime_physics_material_type, collision->shader.name ? collision->shader.name : "(none)");
 	}
 	platform_log("world scene: %s bsp %d: %ld triangles, bounds %.1f %.1f %.1f to %.1f %.1f %.1f%s%s",
 		map_name, (int)bsp_index, triangles.count, (double)triangles.bounds[0], (double)triangles.bounds[1],
@@ -734,7 +760,7 @@ static void world_scene_bsp_found(short bsp_index)
 		(bounds[4] - bounds[1]) * (bounds[4] - bounds[1]) + (bounds[5] - bounds[2]) * (bounds[5] - bounds[2])));
 	world_scene.bsp_triangles = world_scene_fan((struct collision_surface const *)bsp->surfaces.address,
 		bsp->surfaces.count, (struct collision_edge const *)bsp->edges.address, bsp->edges.count, vertices,
-		bsp->vertices.count, NULL, NULL);
+		bsp->vertices.count, NULL, NULL, NULL);
 	world_scene_dump(bsp_index);
 }
 

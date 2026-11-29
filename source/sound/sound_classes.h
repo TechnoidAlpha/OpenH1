@@ -21,7 +21,9 @@ enum
 
 enum sound_class
 {
+	_sound_class_weapon_fire = 4,
 	_sound_class_unit_dialog = 19,
+	_sound_class_vehicle_engine = 23,
 	_sound_class_music = 32,
 	_sound_class_scripted_dialog_to_player = 44,
 	_sound_class_scripted_other = 45,

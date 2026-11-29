@@ -3268,6 +3268,14 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (the frame drawn in HDR now: display.output_depth's row dimmed) */
 	if (!strcmp(name, "hdr_drawn"))
 		return halo_hdr_drawn() != 0;
+	/* (audio.propagation's "inhouse", the only mode that bakes:
+	audio.inhouse_prebake's row dimmed otherwise) */
+	if (!strcmp(name, "inhouse_heard"))
+	{
+		char const *propagation = config_string("audio.propagation");
+
+		return propagation && !strcmp(propagation, "inhouse");
+	}
 	/* (the renderer draws display.soft_particles: Vulkan's) */
 	if (!strcmp(name, "soft_effects"))
 		return halo_soft_effects_drawn() != 0;

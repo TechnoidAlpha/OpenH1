@@ -65,6 +65,8 @@ CRASH = "main_menu/crash"
 SAFE = "main_menu/safe"
 YES_NO = [("YES", "true"), ("NO", "false")]
 ON_OFF = [("ON", "true"), ("OFF", "false")]
+# audio.propagation's: the audio modes (port/linux/game/acoustic_game.c)
+AUDIO_MODES = [("XBOX", "xbox"), ("ENHANCED", "enhanced"), ("IN-HOUSE", "inhouse")]
 # the multiplayer armor colors, in the profile's order (player_profile.c)
 SHIELD_COLORS = ["white", "black", "red", "blue", "gray", "yellow", "green", "pink", "purple", "cyan", "cobalt",
                  "orange", "teal", "sage", "brown", "tan", "maroon", "salmon"]
@@ -1070,6 +1072,10 @@ PAGES = {
              "The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it "
              "as it is.", "desktop"),
             # (port/linux/src/dsound_sdl.c's night_compress)
+            # (audio.propagation: port/linux/game/acoustic_game.c)
+            ("AUDIO MODE", "audio.propagation", AUDIO_MODES,
+             "How sounds reach you past walls and doors. Xbox as the Xbox did; Enhanced follows the level's "
+             "shape; In-house adds the air and edges.", None),
             ("LISTENING MODE", "audio.listening_mode", [("DEFAULT", "default"), ("NIGHT", "night")],
              "Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds "
              "come up, explosions and gunfire come down.", None),
@@ -1116,6 +1122,23 @@ PAGES = {
             ("MENU SOUNDS", "audio.menu_sounds", ON_OFF,
              "The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own "
              "sounds play as set.", None),
+            # (port/linux/game/acoustic_game.c's prebake; dimmed unless
+            # audio.propagation is "inhouse": settings_condition_term's
+            # inhouse_heard)
+            ("PRE-BAKE BEFORE PLAY", "audio.inhouse_prebake", ON_OFF,
+             "In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right "
+             "from the first second.|The load waits for it the first time: seconds on a fast processor, up to "
+             "two minutes on a slow one. After that it is read from disk.", None),
+            # (port/linux/src/dsound_sdl.c's panned render and bass management;
+            # both read when the game starts)
+            ("SPEAKER RENDER", "audio.speaker_render", [("XBOX", "xbox"), ("PANNED", "panned")],
+             "On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back "
+             "pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. "
+             "Takes effect when the game restarts.", "desktop"),
+            ("CROSSOVER", "audio.crossover_hz",
+             [("OFF", "0"), ("60 HZ", "60"), ("80 HZ", "80"), ("100 HZ", "100"), ("120 HZ", "120")],
+             "With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for "
+             "speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.", "desktop"),
         ],
     },
     VOICE_CHAT[0]: {
@@ -3031,6 +3054,10 @@ SETTINGS_ROW_WHEN = {
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
     "max_fps": "vsync=false",
+    # (the audio mode's row: a GOAT feature on a stock page)
+    "propagation": "goat_menus",
+    # (the panned render's rows: GOAT features on a stock page)
+    "speaker_render": "goat_menus", "crossover_hz": "goat_menus",
     # (the headset's menus have no desktop pointer; the VR build never curves
     # its frames, nor draws through the Panini projection)
     "menu_cursor": "!vr", "gamma": "!vr_build", "color_filter": "!vr_build+goat_menus",
@@ -3119,6 +3146,9 @@ SETTINGS_ROW_ENABLED = {
     # (the headshot indicator's dot is in the high-res reticles: Interface's
     # HIGH-RES HUD, menu_functions.c's high_res_hud_on)
     "headshot_indicator": "high_res_hud_on",
+    # (audio.inhouse_prebake: only "inhouse" bakes: settings_condition_term's inhouse_heard;
+    # a GOAT feature on a stock page)
+    "inhouse_prebake": "inhouse_heard+goat_menus",
 }
 
 

@@ -1475,8 +1475,17 @@ void player_effect_start(
 			scale,
 			1.0f);
 
+		/* port: audio.propagation "inhouse": heard from the way the damage
+		came (against its direction: a projectile's travel, an explosion's
+		from its centre), just outside the helmet; unplaced in the other
+		modes, as the Xbox played it (game_sound.c, body_impulse_sound_new) */
 		if (definition->sound.index != NONE)
-			unspatialized_impulse_sound_new(definition->sound.index, 1.0f);
+		{
+			real_vector3d toward;
+
+			negate_vector3d(direction, &toward);
+			body_impulse_sound_new(definition->sound.index, local_player_index, &toward, 1.0f);
+		}
 
 		if (total_damage > 0.0f && damage->owner_object_index != NONE)
 		{

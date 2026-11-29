@@ -914,9 +914,26 @@ static const struct config_setting config_settings[] =
 		"(512 on Windows), doubled up to 2048 each time the device runs dry,\n"
 		"which the log says." },
 	{ "audio.channels", _config_string, "\"auto\"", "HALO_AUDIO_CHANNELS", _environment_value, _platform_desktop,
-		"\"stereo\", \"5.1\" (surround, as the Xbox's Dolby Digital), or \"auto\"\n"
+		"\"stereo\", \"2.1\" (stereo with a subwoofer: the bass below\n"
+		"audio.crossover_hz, else 80 Hz, on it; never \"auto\"'s choice), \"5.1\"\n"
+		"(surround, as the Xbox's Dolby Digital), \"7.1\"\n"
+		"(with audio.speaker_render \"panned\"; 5.1 with \"xbox\"), or \"auto\"\n"
 		"for 5.1 when the sound device has six or more channels (a 5.1 or 7.1\n"
-		"receiver or headset) and stereo otherwise. Read when the game starts." },
+		"receiver or headset), 7.1 on eight when panned, and stereo otherwise.\n"
+		"Read when the game starts." },
+	{ "audio.speaker_render", _config_string, "\"xbox\"", "HALO_AUDIO_SPEAKER_RENDER", _environment_value,
+		_platform_desktop,
+		"On 5.1 and 7.1: \"xbox\" plays the world's sounds from the front and\n"
+		"back pairs of speakers, as the Xbox's Dolby Digital did (5.1 only);\n"
+		"\"panned\" from each sound's direction over every speaker round you,\n"
+		"the center and the sides too (7.1 as well). Read when the game starts." },
+	{ "audio.crossover_hz", _config_real, "0", "HALO_AUDIO_CROSSOVER_HZ", _environment_value, _platform_desktop,
+		"With audio.speaker_render \"panned\" on 5.1 and 7.1: the bass of every\n"
+		"speaker below this many Hz (40 to 200; 80 suits most small speakers)\n"
+		"played by the subwoofer instead, for speakers too small for it where\n"
+		"the receiver does not do so itself; the subwoofer's own limiter keeps\n"
+		"their summed bass under -3 dBFS. 0: off (on audio.channels \"2.1\": 80).\n"
+		"Read when the game starts." },
 	{ "audio.reverb", _config_boolean, "true", "HALO_REVERB", _environment_value, _platform_all,
 		"Reverberate the world's sounds as the place the player is in does (the\n"
 		"maps' sound environments, as the Xbox's I3DL2 reverb did); false keeps\n"
@@ -937,6 +954,10 @@ static const struct config_setting config_settings[] =
 		"any stereo output, speakers or headphones; \"speakers\" panned left and\n"
 		"right. The menus, music and HUD are not placed. On 5.1 the same, on\n"
 		"the front and back pairs of speakers, as the Xbox's Dolby Digital.\n"
+		"\"transaural\" for two speakers 30 degrees either side of you, with\n"
+		"you seated centred between them: the HRTF with each speaker's sound\n"
+		"to the far ear cancelled, so sounds are heard from beyond and behind\n"
+		"the speakers. Moving off centre loses the effect. Stereo only.\n"
 		"The VR mode keeps vr.hrtf." },
 	{ "audio.hrtf_file", _config_string, "\"\"", "HALO_AUDIO_HRTF_FILE", _environment_value, _platform_all,
 		"A SOFA file of measured head-related impulse responses (AES69,\n"
@@ -950,6 +971,35 @@ static const struct config_setting config_settings[] =
 		"images above a sound's own rate through; \"sinc\" with a band-limited low\n"
 		"pass, which keeps them out; \"linear\" between neighbouring samples,\n"
 		"brighter for the aliasing it lets through." },
+	{ "audio.propagation", _config_string, "\"xbox\"", "HALO_AUDIO_PROPAGATION", _environment_value, _platform_all,
+		"How the world's sounds reach you past walls and doors: \"xbox\" as the\n"
+		"Xbox did, muffled whenever one line from the sound to you is blocked;\n"
+		"\"enhanced\" through the level's shape, heard through a doorway from\n"
+		"the doorway, through a thin wall or glass less muffled than through\n"
+		"rock, and fading smoothly as a corner comes between you; \"inhouse\"\n"
+		"(a test) \"enhanced\" with the in-tree\n"
+		"engine's newer parts: the air's absorption over distance, and what\n"
+		"stands in the way graded by the share of the sound it hides." },
+	{ "audio.inhouse_sound_reach", _config_real, "1.0", "HALO_AUDIO_INHOUSE_SOUND_REACH", _environment_value,
+		_platform_all,
+		"How far the world's loud sounds carry in \"inhouse\" (audio.propagation),\n"
+		"1.0 to 4.0 times their own reach: gunfire, explosions and vehicles\n"
+		"heard that much farther off (voices half as much farther), fading and\n"
+		"dulling with the distance rather than stopping. 1.0 is the Xbox's\n"
+		"reach; other modes always keep it." },
+	{ "audio.inhouse_rain_level", _config_real, "0.25", "HALO_AUDIO_INHOUSE_RAIN_LEVEL", _environment_value,
+		_platform_all,
+		"How loud rain is heard in \"inhouse\" (audio.propagation) where the\n"
+		"game's rain falls on the player, 0.0 (none) to 1.0: a soft hiss, and far\n"
+		"sounds' highs a little masked by it. Not under shelter or indoors, nor in\n"
+		"snow; other modes never hear it." },
+	{ "audio.inhouse_prebake", _config_boolean, "false", "HALO_AUDIO_INHOUSE_PREBAKE", _environment_value,
+		_platform_all,
+		"Whether \"inhouse\" (audio.propagation) works out every room's echoes\n"
+		"and the listening points before play, the level's load and each area\n"
+		"change waiting for it (seconds on many cores, up to two minutes on two;\n"
+		"a few milliseconds once kept on disk), rather than while you play, its\n"
+		"sounds estimated until then. Other modes never bake." },
 	{ "audio.listening_mode", _config_string, "\"default\"", "HALO_AUDIO_LISTENING_MODE", _environment_value,
 		_platform_all,
 		"How wide the sound's range of loudness is: \"default\" plays the mix as\n"
@@ -3628,6 +3678,11 @@ static const struct config_setting config_settings[] =
 	{ "debug.dynamic_lights_log", _config_boolean, "false", "HALO_DYNAMIC_LIGHTS_LOG", _environment_value, _platform_all,
 		"Log where the first projectile's light is drawn each frame (the\n"
 		"enhanced dynamic lights)." },
+	{ "debug.audio_propagation_key", _config_boolean, "false", "HALO_AUDIO_PROPAGATION_KEY", _environment_value,
+		_platform_all,
+		"F8 switches audio.propagation between \"xbox\", \"enhanced\" and\n"
+		"\"inhouse\" for the run (not saved), to compare them while playing; the\n"
+		"switch is logged." },
 	{ "debug.doors_pass_light", _config_boolean, "false", "HALO_DOORS_PASS_LIGHT", _environment_value, _platform_all,
 		"Leave the closed doors' portals open to the dynamic lights, as the game\n"
 		"did: a light behind a closed door lights the near side (for comparing)." },
@@ -5693,7 +5748,9 @@ static const struct
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
-	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
+	{ "audio.propagation", { "xbox", "enhanced", "inhouse", NULL }, NULL },
+	{ "audio.spatial", { "auto", "headphones", "speakers", "transaural", NULL }, "auto" },
+	{ "audio.speaker_render", { "xbox", "panned", NULL }, "xbox" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
 	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },
 	{ "audio.voice_chat", { "push_to_talk", "open_mic", "off", NULL }, NULL },
