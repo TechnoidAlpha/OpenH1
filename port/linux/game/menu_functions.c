@@ -137,6 +137,7 @@ their handlers open opens.
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
 #include "menu_search.h"
 #include "menu_table.h"
+#include "menu_scroll.h"
 /* (internet play's server browser: the platform layer's) */
 #include "../src/p2p.h"
 #include "../src/browser_favorites.h"
@@ -14098,10 +14099,110 @@ static void color_source_opened(void)
 	color_source.opened = TRUE;
 }
 
+/* the table's scroll by the pixel, on a screen whose table is of
+scroll="pixel" (the view's step more than 0; the stock screen's is not, and
+leaves it alone): the rows eased to where the d-pad's step, the wheel or
+the thumb put them, the chosen row the pointer's while it moved last; the
+engine's focus as it was last put on a row (the first row's index plus its
+place on the table: NONE, none yet) */
+static struct menu_scroll color_scroll;
+static short color_scroll_told = NONE;
+
+static void color_source_update_pixel(struct menu_table_view *view)
+{
+	short rows = COLOR_SOURCE_ROWS, shown = view->shown;
+	short first, chosen, focus;
+
+	if (color_source.opened || color_scroll.step != view->step)
+		menu_scroll_init(&color_scroll, rows, view->step, view->window);
+	else
+		menu_scroll_resize(&color_scroll, rows, view->window);
+	/* (as it opens: the profile's color chosen, in the window's middle, at
+	once) */
+	if (color_source.opened)
+	{
+		short saved = color_source_saved();
+
+		color_source.opened = FALSE;
+		color_scroll.chosen = saved != NONE ? saved : 0;
+		menu_scroll_to(&color_scroll, (float)color_scroll.chosen * view->step - (view->window - view->step) / 2.0f);
+		color_scroll.offset = color_scroll.target;
+		color_scroll_told = NONE;
+	}
+	/* (the engine's focus moved onto another row, a click's: that row
+	chosen, in sight) */
+	else if (view->focused != NONE && (short)(color_source.first + view->focused) != color_scroll_told)
+	{
+		color_scroll.chosen = (short)PIN(color_source.first + view->focused, 0, rows - 1);
+		menu_scroll_reveal(&color_scroll, color_scroll.chosen);
+	}
+	menu_scroll_tick(&color_scroll, view->elapsed, FALSE);
+	/* (the pointer over the rows: the row under it chosen, once it has moved
+	past its slop since the d-pad took over, and as the rows scroll under
+	it) */
+	if (view->pointer >= 0.0f)
+	{
+		menu_scroll_pointer(&color_scroll, 0.0f, view->pointer, FALSE);
+		menu_scroll_after_scroll(&color_scroll, NULL, NULL);
+	}
+	first = menu_scroll_first(&color_scroll);
+	chosen = (short)PIN(color_scroll.chosen != MENU_SCROLL_NONE ? color_scroll.chosen : 0, 0, rows - 1);
+	color_scroll.chosen = chosen;
+	/* (the focus on the chosen row's slot, or the nearest end's while it is
+	scrolled out of sight) */
+	focus = (short)PIN(chosen - first, 0, MAX(shown - 1, 0));
+	color_source.first = first;
+	color_source.chosen = chosen;
+	color_scroll_told = (short)(first + focus);
+	view->focus = focus;
+	view->count = rows;
+	view->first = first;
+	view->chosen = chosen;
+	view->shift = menu_scroll_shift(&color_scroll);
+	view->offset = color_scroll.offset;
+	view->content = color_scroll.content;
+}
+
+/* a d-pad step of the chosen row (+1 down), no further than the ends:
+taken where it moves it (at an end, the engine's) */
+static int color_source_step(short vertical)
+{
+	short before = color_scroll.chosen;
+
+	if (color_scroll.step <= 0.0f)
+		return FALSE;
+	menu_scroll_device(&color_scroll);
+	menu_scroll_step(&color_scroll, vertical, NULL, NULL);
+	return color_scroll.chosen != before;
+}
+
+/* the wheel's notches (+ down): the view scrolled a row a notch, alone */
+static void color_source_wheel(float notches)
+{
+	if (color_scroll.step > 0.0f)
+		menu_scroll_wheel(&color_scroll, notches, 1.0f);
+}
+
+/* the view put at offset at once (its thumb dragged) */
+static void color_source_scroll_to(float offset)
+{
+	if (color_scroll.step <= 0.0f)
+		return;
+	menu_scroll_to(&color_scroll, offset);
+	color_scroll.offset = color_scroll.target;
+}
+
 static void color_source_update(struct menu_table_view *view)
 {
 	short shown = view->shown, focused = view->focused;
 	short rows = COLOR_SOURCE_ROWS;
+
+	/* (a table of scroll="pixel"'s: color_source_update_pixel) */
+	if (view->step > 0.0f)
+	{
+		color_source_update_pixel(view);
+		return;
+	}
 
 	/* (as it opens: the profile's color chosen, the table from its top
 where the focus is on it (off its last row, which would scroll), else the
@@ -14176,7 +14277,8 @@ static void color_source_cell(short index, char const *column, int focused, stru
 
 struct menu_table_source const pc_menu_color_source =
 {
-	color_source_update, color_source_heading, color_source_cell, color_source_opened,
+	color_source_update, color_source_heading, color_source_cell, color_source_opened, NULL,
+	color_source_step, color_source_wheel, color_source_scroll_to,
 };
 
 /* a color.* binding's value (UTF-8; nonzero if it has one): the edited

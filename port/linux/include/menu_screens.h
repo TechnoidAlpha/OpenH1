@@ -126,6 +126,15 @@ enum menu_screen_style
 	MENU_SCREEN_STYLE_LIST
 };
 
+/* how a <table>'s rows scroll (its scroll): a row at a time, as the stock
+rows, or by the pixel, eased, a thumb at their right (a table of plates or a
+list whose source steps its rows itself: menu_table.h's step) */
+enum menu_screen_scroll
+{
+	MENU_SCREEN_SCROLL_ROWS,
+	MENU_SCREEN_SCROLL_PIXEL
+};
+
 /* a <spartan>'s color: the focused <colors> item's, the profile's, or a
 binding's (its value, the block's value: a color's number, random, or none
 for no Spartan) */
@@ -236,6 +245,8 @@ struct menu_screen_block
 	a row's pin mark, NULL for none) */
 	short style;
 	char const *pin_action;
+	/* (a table's scroll, MENU_SCREEN_SCROLL_*) */
+	short scroll;
 	/* (a <dialog>'s words, under its title; a <stick>'s reading) */
 	char const *text;
 	/* (a <stick>'s line under its reading) */

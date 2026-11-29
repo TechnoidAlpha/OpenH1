@@ -575,7 +575,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	else if (parent_element == _element_screen && !strcmp(name, "table"))
 	{
 		static char const *const names[] = { "id", "source", "sorted", "do", "empty", "lanes", "left", "right", "style", "pin",
-			NULL };
+			"scroll", NULL };
 
 		*element = _element_table;
 		attributes_read(reader, name, attributes, names, values);
@@ -620,6 +620,12 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				table->style = MENU_SCREEN_STYLE_LIST;
 			if (!reader->failed && table->style != MENU_SCREEN_STYLE_STOCK && table->lanes > 1)
 				reader_problem(reader, "a <table> of plates has no lanes", NULL);
+			if (!reader->failed && values[10] && strcmp(values[10], "rows") && strcmp(values[10], "pixel"))
+				reader_problem(reader, "a <table>'s scroll is rows or pixel", NULL);
+			if (values[10] && !strcmp(values[10], "pixel"))
+				table->scroll = MENU_SCREEN_SCROLL_PIXEL;
+			if (!reader->failed && table->scroll == MENU_SCREEN_SCROLL_PIXEL && table->style == MENU_SCREEN_STYLE_STOCK)
+				reader_problem(reader, "a <table> of scroll=\"pixel\" is of style=\"plate\" or \"list\"", NULL);
 		}
 	}
 	else if (parent_element == _element_table && !strcmp(name, "lane"))

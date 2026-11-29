@@ -39,6 +39,21 @@ struct menu_table_view
 	in turn (the first lane's, then the next's), all of them shown (first
 	0); 1 for none */
 	short lanes;
+	/* (in) a table of scroll="pixel" whose source steps its rows (its
+	step): its row pitch and its rows window's height (0: it scrolls by
+	rows, as above), the milliseconds since the last frame, and the
+	pointer's y in the rows window (-1: not over it, or the pointer is not
+	the device used last) */
+	float step;
+	float window;
+	long elapsed;
+	float pointer;
+	/* (out) a table of scroll="pixel"'s: how far up its rows are drawn (0
+	to step), its view's offset from the top, and its rows' whole height
+	(for its thumb) */
+	float shift;
+	float offset;
+	float content;
 	/* (out) the rows in all; the first on the table; the row chosen (its
 	details the panel's: NONE, none); the row of the table to give the focus
 	(NONE: as it is), or the titles */
@@ -138,6 +153,14 @@ struct menu_table_source
 	/* the row's state (MENU_TABLE_ROW_*): NULL, every row up to the count
 	a row */
 	int (*state)(short index);
+	/* a table of scroll="pixel"'s (NULL: it scrolls by rows): a d-pad step
+	of the chosen row (+1 down), taken by the source, no further than its
+	ends (nonzero: taken); the wheel's notches (+ down), the view scrolled
+	alone; the view put at offset (units from its top) at once, its thumb
+	dragged (NULL: none) */
+	int (*step)(short vertical);
+	void (*wheel)(float notches);
+	void (*scroll_to)(float offset);
 };
 
 /* a chat's line, as its source says it is */
