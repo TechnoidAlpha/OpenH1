@@ -2430,16 +2430,56 @@ boolean network_coop_wipe_reverts(
 	void)
 {
 	char const *mode;
+	boolean respawns;
 
 	if (!coop_host())
 		return FALSE;
 	mode = config_string("network.coop_team_wipe");
-	if (!strcmp(mode, "respawn") || (strcmp(mode, "revert") && network_coop_hosting_public()))
+	respawns = !strcmp(mode, "respawn") || (strcmp(mode, "revert") && network_coop_hosting_public());
+	/* (a respawn needs a place on the loaded BSP for everyone: with the last
+	checkpoint on another BSP and someone not yet on this one's ground, as a
+	team that fell to its death through a loading zone, it would bring them
+	back at the level's start read on this BSP: the team goes back to the
+	checkpoint instead) */
+	if (respawns && players_checkpoint_places_here())
 		return FALSE;
 	if (!checkpoint_players_match())
 	{
 		error(_error_silent, "co-op: team wipe respawns without a revert: no checkpoint with the current players and machines");
 		return FALSE;
+	}
+	if (respawns)
+		error(_error_silent, "co-op: team wipe reverts: the last checkpoint is on another BSP, with no place on this one");
+	return TRUE;
+}
+
+static void coop_tell_local_players(
+	wchar_t const *text)
+{
+	short local_player_index;
+
+	for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
+	{
+		if (local_player_get_player_index(local_player_index) != NONE)
+			hud_print_message(local_player_index, text);
+	}
+}
+
+boolean network_coop_restart_at_checkpoint(
+	void)
+{
+	if (!network_coop_active())
+		return FALSE;
+	if (!coop_host())
+		coop_tell_local_players(L"Only the host can restart at the checkpoint");
+	/* (the checkpoint's players must be the game's: a revert brings back
+	its players, network_coop_wipe_reverts) */
+	else if (!game_state_port_saved_game_valid() || !checkpoint_players_match())
+		coop_tell_local_players(L"No checkpoint with these players yet");
+	else
+	{
+		error(_error_silent, "co-op: the host restarts the team at the last checkpoint");
+		main_revert_map();
 	}
 	return TRUE;
 }
@@ -3529,6 +3569,7 @@ void network_coop_reverted(
 	/* (the extra enemies' waits and the dropships' riders kept are the
 	reverted state's: game_state.c's after_load, coop_enemies.c) */
 	network_distributed_reverted();
+	players_coop_reverted();
 	error(_error_silent, "co-op: reverted %ld ticks, clock kept at %ld", ticks, now);
 	event_new(_coop_event_reverted);
 }

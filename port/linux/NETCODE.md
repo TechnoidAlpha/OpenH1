@@ -94,15 +94,20 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   Until a client has the host's, the host takes none of its players'
   movement and none of its loading zones, and after any switch no loading
   zone switches again until every machine has the new BSP (ten seconds at
-  most). Only the host's crossing of a loading zone switches the BSP, and
-  it brings to the host every player outside the new BSP, however far
-  behind, and anyone standing on one of its loading zones, so no one
-  running ahead or doubling back drags the team through the level (while
-  none of the host's players are alive, anyone's crossing does); a player
-  still inside the new BSP, as at the seam between two areas, stays where
-  they are. The host alone decides who moves: clients take the positions
-  it sends. A client
-  standing on a loading zone is told it waits for the host. Where there is
+  most). The BSP follows the one ahead: anyone's crossing of a loading
+  zone into a BSP the team has not been in switches it, as either split
+  screen player's did on the Xbox, so nobody stands at a section that is
+  not loaded while the host is elsewhere, dead or respawned beside them.
+  Going back to a BSP the team has been in takes the host's crossing
+  (anyone's while none of the host's players are alive), and never while
+  someone stands in a zone that leads on, so no one doubling back drags
+  the team back. A revert brings back the BSPs visited by its checkpoint.
+  A switch brings to whoever crossed every player outside the new BSP,
+  however far behind, and anyone standing on one of its loading zones; a
+  player still inside the new BSP, as at the seam between two areas, stays
+  where they are. The host alone decides who moves: clients take the
+  positions it sends. A client
+  standing on a loading zone back is told it waits for the host. Where there is
   no room beside the host or a teammate who is in, the player is tried in
   the host, the two passing through each other until they are apart. A
   player still outside the loaded BSP after two seconds, falling or
@@ -119,7 +124,12 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   reverting the world. REVERT CHECKPOINT and RESPAWN ONLY override the
   visibility choice, including public games with passwords. Reverting
   requires a saved checkpoint with the same players and machine
-  assignments; otherwise the host logs the fallback and respawns them.
+  assignments; otherwise the host logs the fallback and respawns them. A
+  respawn with the checkpoint on another BSP and someone with no place on
+  the loaded one (a team that fell through a loading zone before the next
+  checkpoint) reverts instead. The host's Restart at checkpoint in the
+  pause menu reverts every machine together; a client's says only the
+  host can.
   A mission the scripts fail
   with players still alive reverts to the last checkpoint on the host, as a
   skipped cutscene does (below); a client never reverts on its own. A level
