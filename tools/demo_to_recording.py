@@ -95,8 +95,9 @@ def display_settings(settings_text):
         match = re.match(r"\s*(display\.[a-z0-9_]+)\s*=\s*(.*?)\s*$", line)
         if match:
             given[match.group(1)] = match.group(2).strip('"')
+    preset = set(graphics_preset_names())
     if "display.graphics" in given:
-        for key in graphics_preset_names():
+        for key in preset:
             if key not in given and key in names:
                 given[key] = names[key][3]
     env, skipped = [], []
@@ -106,7 +107,12 @@ def display_settings(settings_text):
         if key not in names:
             skipped.append(key)
             continue
-        name, kind, style, _ = names[key]
+        name, kind, style, default = names[key]
+        # (a setting at its default left out, the game's own then: a report lists every setting (#1427), more than
+        # the guest's environment holds (128 entries, the rest dropped: the demo's own settings among them). One
+        # display.graphics chooses is kept, its default not the preset's)
+        if key not in preset and key != "display.graphics" and value == default:
+            continue
         truth = value.lower() not in ("false", "0", "off", "no", "")
         if style == "value":
             env.append(f"{name}={value}")
@@ -177,12 +183,13 @@ def main():
     # (a seek lands on the snapshot nearest before its target: at 1 s, by the whole seconds to the target)
     by = int(second - args.before) - 1
     home = ssh(host, "echo $HOME").strip()
-    env = [e for e in env if not e.startswith("HALO_RAY_TRACED_LIGHTING=")]
-    env += [f"HALO_DEMO_PLAY={home}/{folder}/{demo_name}", f"HALO_DEMO_STOP={second + args.after:.2f}",
-            "HALO_RENDER_MARKS=1", f"HALO_FRAME_TIME={1 / FPS:.10f}", rt2_clips.MCC_IMPORT]
+    display = [e for e in env if not e.startswith("HALO_RAY_TRACED_LIGHTING=")]
+    # (the run's own settings first: the guest's environment keeps its first 128 entries)
+    env = [f"HALO_DEMO_PLAY={home}/{folder}/{demo_name}", f"HALO_DEMO_STOP={second + args.after:.2f}",
+           "HALO_RENDER_MARKS=1", f"HALO_FRAME_TIME={1 / FPS:.10f}", rt2_clips.MCC_IMPORT]
     if by > 0:
         env.append(f"HALO_DEMO_SEEK=1,{by}")
-    env += args.set
+    env += args.set + display
     say(f"demo_to_recording: {demo_name} from tick {start}: the moment at tick {tick}, {second:.2f} s into it; "
         f"seeking {by} s at 1 s, stopping at {second + args.after:.2f} s, on {host} at {args.size}")
     sha = ssh(host, f"git -C ~/{tree} rev-parse --short HEAD").strip()
@@ -190,14 +197,14 @@ def main():
               "build": args.build, "sha": sha, "size": args.size}
     sides = [("ray traced", folder, "1")] + ([] if args.no_classic else [("classic", folder + "-classic", "0")])
     for lighting, into, switch in sides:
-        record(args, host, home, into, lighting, env + [f"HALO_RAY_TRACED_LIGHTING={switch}"], tick, common)
+        record(args, host, home, into, lighting, [f"HALO_RAY_TRACED_LIGHTING={switch}"] + env, tick, common)
     return 0
 
 
 def record(args, host, home, folder, lighting, env, tick, common):
     """one side (the menu setting on or off) played and recorded into folder, its frame found, meta.json written"""
     ssh(host, f"mkdir -p ~/{folder} && rm -f ~/{folder}/moment.hrpl")
-    env = env + [f"HALO_RENDER_RECORD={home}/{folder}/moment.hrpl"]
+    env = [f"HALO_RENDER_RECORD={home}/{folder}/moment.hrpl"] + env
     label = f"d2i-{Path(folder).name}"[:80]
     started = time.monotonic()
     result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "run", label, "--build", args.build,
@@ -207,6 +214,13 @@ def record(args, host, home, folder, lighting, env, tick, common):
         f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}", check=False)
     demo_lines = ssh(host, f"grep -E '^demos: |parted from|refused' ~/{folder}/game.log || true").strip()
     say(demo_lines)
+    full = ssh(host, f"grep -o 'environment is full .*' ~/{folder}/game.log || true", check=False).strip()
+    if full:
+        raise SystemExit(f"demo_to_recording: settings dropped, the recording is not the report's:\n{full}")
+    # (a game that died part way, a lost device: its recording stops short of the moment)
+    fatal = ssh(host, f"grep -m1 -E 'fatal:' ~/{folder}/game.log || true", check=False).strip()
+    if fatal:
+        raise SystemExit(f"demo_to_recording: the {lighting} game stopped: {fatal}")
     if not ssh(host, f"test -s ~/{folder}/moment.hrpl && echo yes", check=False).strip():
         raise SystemExit(f"demo_to_recording: no {lighting} recording made:\n" +
                          "\n".join((result.stdout + result.stderr).strip().splitlines()[-12:]))
