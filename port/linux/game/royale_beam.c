@@ -530,6 +530,21 @@ static void royale_beam_safe_way_at(
 	}
 }
 
+/* how far a point's way to safe ground goes (the HUD's metres and arrow),
+from its depth behind the front and behind the target: a line's out of the
+front where it stands in it, else past its target; a ring's past the farther
+of the two (standing in a creep with a surge to come, past where the surge
+lands) */
+static real royale_beam_hud_away(
+	short shape,
+	real depth,
+	real target_depth)
+{
+	if (shape == ROYALE_BEAM_RING && depth > 0.0f)
+		return MAX(depth, target_depth);
+	return depth > 0.0f ? depth : target_depth;
+}
+
 /* ---- the beam's state */
 
 enum
@@ -613,6 +628,8 @@ static struct
 	short surge_count;
 	short gulag_surge;
 	boolean gulag_closed_logged;
+	/* Glassed's: the warning's lead at the test speed (0: the HUD's own) */
+	real warning_seconds;
 	real ticks_per_second;
 	/* the match time the PLAY phase began at (NONE: not yet) */
 	long play_start;
@@ -752,6 +769,8 @@ void royale_beam_start(
 		char const *speed_text = royale_test_setting("HALO_ROYALE_BEAM_SPEED");
 		real speed = speed_text ? (real)atof(speed_text) : 1.0f;
 
+		if (glassed)
+			royale_beam.warning_seconds = glassed->surge_warning_seconds;
 		if (speed > 0.0f && speed != 1.0f)
 		{
 			for (index = 0; index < royale_beam.stage_count; index++)
@@ -759,6 +778,7 @@ void royale_beam_start(
 				royale_beam.stages[index].delay /= speed;
 				royale_beam.stages[index].duration /= speed;
 			}
+			royale_beam.warning_seconds /= speed;
 		}
 	}
 	royale_beam.side = royale_beam_choose_side(royale_match_seed(), config->beam_sides);
@@ -1886,6 +1906,8 @@ boolean royale_beam_hud_state(
 		state->depth = royale_beam_depth(point);
 		state->target_depth = royale_beam_shape_depth(royale_beam.status.target, point->x, point->y);
 	}
+	state->away = royale_beam_hud_away(royale_beam.geometry.shape, state->depth, state->target_depth);
+	state->warning_seconds = royale_beam.warning_seconds;
 	royale_beam_safe_way(point, &state->safe);
 	return TRUE;
 }

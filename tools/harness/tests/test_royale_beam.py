@@ -4,7 +4,8 @@ standing still, and the side drawn from the game's seed; the questions every par
 answers; and Glassed's ring: its sweep (creeps hold, surges move, the countdown to the next surge, the target where it
 lands), its point off the map from the seed, its questions from each side and a corner, its arc in the bounds, and the
 fire kept off the gulag's players; its reach over the land (a box with its corners cut), the land sweep on b30 (land ahead
-of the fire at each surge, all round), its refuge always on the land and the nearest safe point."""
+of the fire at each surge, all round), its refuge always on the land and the nearest safe point, and the HUD's way out
+past the farther of the creep and the surge."""
 
 import re
 import sys
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
-         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge"]
+         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -83,6 +84,8 @@ NEGATIVE_CONTROLS = {
                         "land-refuge"),
     # the far corner instead of sliding along the edge
     "refuge-far-corner": (("*x = best < 1.0e30f ? best_x : far_x;", "*x = far_x;"), "land-refuge"),
+    # (the HUD) a ring's way out of the creep only, short of where the surge lands
+    "hud-away-creep": (("return MAX(depth, target_depth);", "return depth + 0.0f * target_depth;"), "hud-away"),
     # the gulag's players burning
     "gulag-burns": (("return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;",
                      "return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || state == ROYALE_PLAYER_GULAG;"),
@@ -122,6 +125,7 @@ def generated(fault=None):
         function(source, "royale_beam_refuge_at"),
         function(source, "royale_beam_safe_way_at"),
         function(source, "royale_beam_state_burns"),
+        function(source, "royale_beam_hud_away"),
     ])
     if fault:
         code = mutated(code, *fault)

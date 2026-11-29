@@ -618,6 +618,20 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	/* the HUD's way to safe ground (royale_beam_hud_away): a line's out of
+	the front where it stands in it, else past its target; a ring's, standing
+	in a creep with a surge to come, past where the surge lands */
+	CASE("hud-away")
+	{
+		CHECK(royale_beam_hud_away(ROYALE_BEAM_LINE, 5.0f, 40.0f) == 5.0f, "a line's, in the fire: out of it");
+		CHECK(royale_beam_hud_away(ROYALE_BEAM_LINE, -5.0f, 40.0f) == 40.0f, "a line's, ahead: past its target");
+		CHECK(royale_beam_hud_away(ROYALE_BEAM_RING, 5.0f, 40.0f) == 40.0f,
+			"a ring's, in the creep: %f, not past where the surge lands", royale_beam_hud_away(ROYALE_BEAM_RING, 5.0f,
+			40.0f));
+		CHECK(royale_beam_hud_away(ROYALE_BEAM_RING, 12.0f, -3.0f) == 12.0f, "a ring's, deeper than the target");
+		CHECK(royale_beam_hud_away(ROYALE_BEAM_RING, -5.0f, 40.0f) == 40.0f, "a ring's, ahead: past its target");
+		return 0;
+	}
 	/* who the fire reaches (royale_beam_state_burns): a player standing on
 	the island, alive or downed; not one in the gulag or its line, in a
 	Pelican, falling or out */

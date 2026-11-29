@@ -747,6 +747,7 @@ static void royale_hud_draw_beam(
 	boolean have_unit = FALSE;
 	boolean inside;
 	boolean warning;
+	boolean closed;
 	long font_index;
 	short line;
 	short digit_width, digit_height;
@@ -771,7 +772,12 @@ static void royale_hud_draw_beam(
 	royale_hud_digit_size(&digit_width, &digit_height);
 	inside = have_unit && beam.depth > 0.0f;
 	warning = have_unit && (inside || (beam.target_depth > 0.0f && (beam.moving ||
-		beam.ticks_to_move < (long)(ROYALE_HUD_BEAM_WARNING_SECONDS * beam.ticks_per_second))));
+		beam.ticks_to_move < (long)((beam.warning_seconds > 0.0f ? beam.warning_seconds :
+			ROYALE_HUD_BEAM_WARNING_SECONDS) * beam.ticks_per_second))));
+	/* (a ring's) the gulag shut by its surge: said for a few seconds from the
+	surge's start, in place of the countdown's digits */
+	closed = beam.gulag_closed_ticks != NONE &&
+		beam.gulag_closed_ticks < (long)(ROYALE_HUD_GULAG_CLOSED_SECONDS * beam.ticks_per_second);
 	if (warning && royale_hud.warning_since[local_player_index] == NONE)
 		royale_hud.warning_since[local_player_index] = game_time_get();
 	else if (!warning)
@@ -808,16 +814,19 @@ static void royale_hud_draw_beam(
 		else
 			royale_hud_text(&bounds, 2, L"BEAM MOVES IN", &label);
 		/* (M:SS centered: the minute left of the colon, the seconds right) */
-		royale_hud_number_at(local_player_index, (short)(center_x + digit / 2), top_y, (short)MIN(left / 60, 9), 1,
-			ROYALE_HUD_NUMBER_LEADING_ZEROS, colors, flash, 0, ROYALE_HUD_TIMER_SCALE);
-		royale_hud_number_at(local_player_index, (short)(center_x + digit / 2 + 2 * digit), top_y, (short)(left % 60),
-			2, ROYALE_HUD_NUMBER_LEADING_ZEROS, colors, flash, 0, ROYALE_HUD_TIMER_SCALE);
-		colon_color = royale_hud_flash_color(colors, flash, 0);
-		colon.x0 = (short)(center_x - 20);
-		colon.x1 = (short)(center_x + 20);
-		colon.y0 = (short)(top_y + (digit_height * ROYALE_HUD_TIMER_SCALE - line) / 2);
-		colon.y1 = (short)(colon.y0 + line);
-		royale_hud_text(&colon, 2, colon_text, &colon_color);
+		if (!closed)
+		{
+			royale_hud_number_at(local_player_index, (short)(center_x + digit / 2), top_y, (short)MIN(left / 60, 9),
+				1, ROYALE_HUD_NUMBER_LEADING_ZEROS, colors, flash, 0, ROYALE_HUD_TIMER_SCALE);
+			royale_hud_number_at(local_player_index, (short)(center_x + digit / 2 + 2 * digit), top_y,
+				(short)(left % 60), 2, ROYALE_HUD_NUMBER_LEADING_ZEROS, colors, flash, 0, ROYALE_HUD_TIMER_SCALE);
+			colon_color = royale_hud_flash_color(colors, flash, 0);
+			colon.x0 = (short)(center_x - 20);
+			colon.x1 = (short)(center_x + 20);
+			colon.y0 = (short)(top_y + (digit_height * ROYALE_HUD_TIMER_SCALE - line) / 2);
+			colon.y1 = (short)(colon.y0 + line);
+			royale_hud_text(&colon, 2, colon_text, &colon_color);
+		}
 	}
 	else if (beam.moving)
 	{
@@ -833,10 +842,7 @@ static void royale_hud_draw_beam(
 		else
 			royale_hud_text(&bounds, 2, L"BEAM MOVING", &label);
 	}
-	/* (a ring's) the gulag shut by its surge: said for a few seconds, where
-	the countdown's digits would be */
-	if (beam.gulag_closed_ticks != NONE && !beam.holding &&
-		beam.gulag_closed_ticks < (long)(ROYALE_HUD_GULAG_CLOSED_SECONDS * beam.ticks_per_second))
+	if (closed)
 	{
 		rectangle2d closed = bounds;
 
@@ -853,7 +859,7 @@ static void royale_hud_draw_beam(
 		long since = royale_hud.warning_since[local_player_index];
 		real_argb_color alarm = royale_hud_flash_color(royale_hud_timer_colors(TRUE), TRUE, since);
 		rectangle2d warning_bounds = bounds;
-		real away = (inside ? beam.depth : beam.target_depth) + 3.0f;
+		real away = beam.away + 3.0f;
 		real_point3d safe;
 		real_rgb_color arrow;
 		real_point2d drawn;

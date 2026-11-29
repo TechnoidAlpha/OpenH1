@@ -38,6 +38,13 @@ struct royale_beam_hud_state
 	short surge;
 	short surges;
 	long gulag_closed_ticks;
+	/* the point's way to safe ground (world units: a line's, out of the
+	front where it stands, else past its target; a ring's, past the farther
+	of the two) */
+	real away;
+	/* how long before a move the warning starts (Glassed's island file's,
+	at the beam's test speed; 0: the HUD's own) */
+	real warning_seconds;
 };
 boolean royale_beam_hud_state(real_point3d const *point, struct royale_beam_hud_state *state);
 
