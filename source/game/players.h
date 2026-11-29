@@ -417,6 +417,13 @@ void *players_coop_port_demo_state(
 	long *size);
 void players_respawn_at_checkpoint(
 	void);
+/* port: whether every player has a place on the loaded BSP to come back to
+after a team wipe (network_coop_wipe_reverts) */
+boolean players_checkpoint_places_here(
+	void);
+/* port: a network co-op host's revert (network_coop_reverted) */
+void players_coop_reverted(
+	void);
 void players_reconnect_to_structure_bsp(
 	void);
 
