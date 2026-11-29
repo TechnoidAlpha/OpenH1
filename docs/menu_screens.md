@@ -914,7 +914,9 @@ made), its setting's label and its new value; A on one (`goat changes row`) lets
 the last), X (REVERT ALL) and Y (SAVE ALL) ask first, `screens/goat_revert_all.xml` and
 `screens/goat_save_all.xml` (`goat changes revert ok`, `goat changes save ok`), then go back to Settings on the
 tab it was on; B goes back with the changes kept. The panel shows the chosen row's label and help (`{goat.title}`, `{goat.help}`). The code
-is `menu_functions.c`'s `goat_settings.inc`.
+is `menu_functions.c`'s `goat_settings.inc`. The screen is `keys="extended"`: the keyboard's tab, heading,
+page and Home/End keys (above) move among its tabs and rows, and a row they ask for past the table's rows
+(`want`) is scrolled to and focused.
 
 An APPLY that changes the display (its mode, resolution, window size, refresh rate, orientation, HDR or render
 resolution) sets those settings for this run alone and then asks over the screen, `screens/goat_keep.xml`: KEEP

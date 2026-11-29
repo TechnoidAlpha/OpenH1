@@ -13,8 +13,11 @@ R3 (a key alone) or a click on the plate's pin mark pins the row or unpins it (d
 once), PINNED, the first tab, listing the rows pinned, shown only while one is;
 Y (APPLY) writes the changes, B goes back and lets go of them (asking first while
 changes wait: screens/goat_leave.xml), View (CHANGES) shows them as rows (screens/goat_changes.xml). The rows and what each key does are
-menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions). -->
-<screen name="goat_settings" background="tall">
+menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions).
+The keyboard (keys="extended"): Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Up and Down and Ctrl+1 to 9 pick the
+tabs (9 the last); Tab and Shift+Tab move to the next or previous heading's rows; Page Up and Down move a
+page of rows; Home and End go to the first and last rows. -->
+<screen name="goat_settings" background="tall" keys="extended">
 	<header title="SETTINGS" detail="{goat.pending}"/>
 	<tabs current="goat.tab" style="folder" marked="goat.tab_edited">
 		<tab id="pinned" label="PINNED" if="goat.pins" do="goat tab pinned"/>
