@@ -60,7 +60,7 @@ centred, and the bar's wide layout reaches the screen's edges up to 16:9.
 
 | Element | Attributes | Meaning |
 | --- | --- | --- |
-| `<screen>` | `name` (required), `back`, `start`, `background` | The screen. `back` is the action for B and Back; without it, B goes back to the screen before. `start` is the action for Start anywhere on the screen (the lobby's start, as the generated lobby's every control's Start: a controller not yet in the game joins, on Add Player's screen, and only a player's starts the game); where it does nothing (a player not the host), Start is the screen's widgets' and its own handlers'. `background` (a tall screen's): `own` (the default), the generated screen's own background, the tall layout's where it has none; `tall`, the tall layout's in place of the generated screen's own (Profile Color's, whose generated screen's is the PC version's gradient, its band's line lower) |
+| `<screen>` | `name` (required), `back`, `start`, `background`, `keys` | The screen. `back` is the action for B and Back; without it, B goes back to the screen before. `start` is the action for Start anywhere on the screen (the lobby's start, as the generated lobby's every control's Start: a controller not yet in the game joins, on Add Player's screen, and only a player's starts the game); where it does nothing (a player not the host), Start is the screen's widgets' and its own handlers'. `background` (a tall screen's): `own` (the default), the generated screen's own background, the tall layout's where it has none; `tall`, the tall layout's in place of the generated screen's own (Profile Color's, whose generated screen's is the PC version's gradient, its band's line lower). `keys` (a tall screen's): `standard` (the default), the controller's keys alone; `extended`, the keyboard's own keys too (the tall layout's, below) |
 | `<title-art/>` | | Halo's title art, where the main menu has it. If the screen's blocks need more height than the canvas has, this block gives up some of its room |
 | `<list>` | `id`, `focus` | A list of items. The d-pad, the stick and the mouse wheel move through it, wrapping from the last item to the first, as the classic lists do. `focus` is the id of the item focused when the screen first opens. After that the screen remembers the last focused item |
 | `<item>` | `label` (required), `do` (required), `id`, `hint`, `when`, `if`, `picture`, `backdrop` | One item. A, Start, a click or a tap runs `do`. `picture` is a bitmap of the menu files drawn in place of its words (its second frame while focused); `backdrop` one drawn behind them, 256 by 34, as a button's frame (a bitmap of vector elements: ce_menus.py's `VECTOR_PORT_BITMAPS`). `hint` is the line shown under the item while it is focused. Write `<hint>` children instead to give alternatives: the first whose bindings all have values is shown. `when` lists platforms (`desktop android vr hdr touch pointer computer`, as for `platform=` in the menu files) and the item is made only on one of them; `if` names a binding that must have a value for it to be made |
@@ -145,6 +145,25 @@ background is the tall layout's (`main_menu/parts/background_tall`: the
 blue, the band's line and the footer's), the generated screen's own where it
 has one (the browser's), else made for it (`screens/background`: Select
 Profile's, whose generated screen's was its inner screen's).
+
+A tall screen of `keys="extended"` takes the keyboard's own keys besides the
+controller's, while it is the top screen and nothing is typed (a text field,
+a search, the chat's line):
+
+| Key | Does |
+| --- | --- |
+| Ctrl+Tab, Ctrl+Page Down | The next tab (the last's next the first), as RB |
+| Ctrl+Shift+Tab, Ctrl+Page Up | The tab before (the first's the last), as LB |
+| Ctrl+1 to Ctrl+8 | That tab (none past the last); Ctrl+9 the last |
+| Tab, Shift+Tab | The focus to the first row of the next heading's rows, or back to the first of its own (from its first, the one before's); a heading with no row the focus takes is passed over |
+| Page Down, Page Up | The focus a table's rows on or back (as many as it shows), stopping at the last or the first |
+| Home, End | The focus to the first row, or the last |
+
+The focus moves among the rows the focus takes: a heading or a row the source
+says is not there (`MENU_TABLE_ROW_NONE`) is passed over, and a table of
+lanes takes only the tabs' keys. Alt with any of them does nothing (Alt+Tab
+is the system's), and on such a screen Tab is not Y. Without
+`keys="extended"` these keys are the controller's as before.
 
 | Element | Attributes | Meaning |
 | --- | --- | --- |
@@ -270,7 +289,12 @@ its words, their colour, a picture's frame (a ping's bars, a star) and a pill
 or a lock after the words. The table cuts words too long for their column
 short with "...", puts the pill and the lock after them, and leaves a ping's
 bars out where they would meet its number. The actions a row runs get the row
-(0 up, on the table). A source may also be told when its screen opens (not
+(0 up, on the table). On a screen of `keys="extended"`, the view's `want`
+is a row (of all, 0 up) a key moved the focus to past the table's rows: a
+source that scrolls there and gives it the focus (`focus`) has the key's
+row; one that does not has the row at the table's end that way focused,
+which its own scroll at the ends moves one row on. A row on the table the
+table focuses itself. A source may also be told when its screen opens (not
 when a hot reload makes it again): Select Profile's then chooses player 1's
 profile.
 

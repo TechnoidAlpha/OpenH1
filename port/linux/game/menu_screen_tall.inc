@@ -315,6 +315,7 @@ and the gap between two places' names) */
 #define PANEL_SPARTAN_FEET 25
 
 /* (the menus' sounds: menu_functions.c's) */
+#define TALL_SOUND_CURSOR 1
 #define TALL_SOUND_FORWARD 2
 #define TALL_SOUND_BACK 3
 
@@ -615,6 +616,12 @@ struct screen_tall
 	long prompt_count;
 	/* (the bar's prompts shown as it was last laid out, a bit of each) */
 	unsigned long bar_shown;
+	/* the keyboard's own keys (keys="extended"): whether it takes them, the
+	tab a key chose (NONE: none; run as RB's, tall_key) and the move of the
+	focus among the rows a key asked for (_tall_keys_*: tall_rows_frame) */
+	boolean keys;
+	short keys_tab;
+	short keys_move;
 };
 
 /* the tall screens open, by their screen_open's place */
@@ -2203,6 +2210,8 @@ static boolean tall_build(struct screen_open *open, struct menu_screen const *sc
 	memset(tall, 0, sizeof(*tall));
 	tall->values.local_player_index = widget->local_player_index;
 	tall->search_editing = NONE;
+	tall->keys = screen->keys_extended != 0;
+	tall->keys_tab = NONE;
 	tall_screens[open_index] = tall;
 	widget->focused_child = NULL;
 	while (widget->child)
@@ -2833,6 +2842,133 @@ static void tall_list_frame(struct screen_tall *tall)
 	tall->rows_y = top;
 }
 
+/* ---------- the keyboard's own keys (a screen's keys="extended") */
+
+/* (a key stroke's modifiers, as input_xbox.c has them: shift, control, alt) */
+#define TALL_KEY_SHIFT_BIT 0
+#define TALL_KEY_CONTROL_BIT 1
+#define TALL_KEY_ALT_BIT 2
+/* (the rows read for a key's move at most: a source's past them passed over) */
+#define TALL_KEYS_MAXIMUM_ROWS 512
+
+/* (a key's move of the focus among the rows) */
+enum
+{
+	_tall_keys_none,
+	_tall_keys_group_on,
+	_tall_keys_group_back,
+	_tall_keys_page_on,
+	_tall_keys_page_back,
+	_tall_keys_first,
+	_tall_keys_last
+};
+
+/* (a key's code as menu_nav.c names it) */
+static int tall_nav_key(short key_code)
+{
+	if (key_code == _key_tab)
+		return MENU_NAV_KEY_TAB;
+	if (key_code == _key_page_up)
+		return MENU_NAV_KEY_PAGE_UP;
+	if (key_code == _key_page_down)
+		return MENU_NAV_KEY_PAGE_DOWN;
+	if (key_code >= _key_1 && key_code <= _key_9)
+		return MENU_NAV_KEY_DIGIT_1 + (key_code - _key_1);
+	return MENU_NAV_KEY_OTHER;
+}
+
+/* each frame of a screen of the keyboard's own keys while it is the top
+screen and nothing is typed into (the console, a chat's line, the on-screen
+keyboard, a text field, a search, the screen's chat; its keys passed to it
+then: halo_keyboard_menu_keys): Ctrl+Tab and Ctrl+Shift+Tab, Ctrl+Page Down and
+Ctrl+Page Up, and Ctrl+1 to 9 (9 the last) its tabs, the tab's do run as
+RB's (tall_key); Tab and Shift+Tab the next heading's group of its rows or
+back, Page Down and Page Up a page of them, Home and End its first row and
+its last (tall_rows_frame moves the focus) */
+static void tall_keys_poll(struct screen_tall *tall, struct widget_instance *screen)
+{
+	struct key_stroke key;
+	int keyboard = FALSE;
+
+	if (!tall->keys || console_is_active() || network_chat_typing() || keyboard_active() ||
+		ui_widget_port_active_screen(screen->local_player_index) != screen ||
+		pc_menu_text_field_editing(NULL) || tall_search_editing(tall) ||
+		(tall->chat_source && tall->chat_source->typed(&keyboard)))
+	{
+		return;
+	}
+	halo_keyboard_menu_keys();
+	while (input_get_key(&key))
+	{
+		int modifiers = (TEST_FLAG(key.modifier_flags, TALL_KEY_SHIFT_BIT) ? MENU_NAV_SHIFT : 0) |
+			(TEST_FLAG(key.modifier_flags, TALL_KEY_CONTROL_BIT) ? MENU_NAV_CTRL : 0) |
+			(TEST_FLAG(key.modifier_flags, TALL_KEY_ALT_BIT) ? MENU_NAV_ALT : 0);
+		int nav = tall_nav_key(key.key_code);
+		boolean tabs = tall->strip && tall->strip->visible && tall->tab_count > 0;
+		int tab = tabs ? menu_nav_tab_key(nav, modifiers, tall->tab_shown, (int)tall->tab_count) : MENU_NAV_NONE;
+
+		if (modifiers & MENU_NAV_ALT)
+			continue;
+		if (tab != MENU_NAV_NONE)
+		{
+			/* (the keyboard's RB: the first controller's, as its keys'
+			buttons are) */
+			if (tab != tall->tab_shown)
+			{
+				tall->keys_tab = (short)tab;
+				event_manager_post_button(0, _gamepad_analog_button_black);
+			}
+			continue;
+		}
+		if ((modifiers & MENU_NAV_CTRL) || !tall->table)
+			continue;
+		if (nav == MENU_NAV_KEY_TAB)
+			tall->keys_move = (short)(modifiers & MENU_NAV_SHIFT ? _tall_keys_group_back : _tall_keys_group_on);
+		else if (nav == MENU_NAV_KEY_PAGE_UP || nav == MENU_NAV_KEY_PAGE_DOWN)
+			tall->keys_move = (short)(nav == MENU_NAV_KEY_PAGE_UP ? _tall_keys_page_back : _tall_keys_page_on);
+		else if (key.key_code == _key_home || key.key_code == _key_end)
+			tall->keys_move = (short)(key.key_code == _key_home ? _tall_keys_first : _tall_keys_last);
+	}
+}
+
+/* the row (of all, 0 up) a key's move takes the focus to from a row (NONE:
+the focus not on the rows), of count the source had: a heading passed over
+(each one begins a group), and a row not shown; NONE for none, or in a table
+of lanes (its rows' places are the lanes', not a list's) */
+static short tall_keys_target(struct screen_tall *tall, short move, short from, short count)
+{
+	static struct menu_nav_row rows[TALL_KEYS_MAXIMUM_ROWS];
+	unsigned short words[MENU_TABLE_TEXT_LENGTH];
+	int page = MAX(1, tall->row_count);
+	short index, group = 0;
+
+	if (!tall->source || tall->lanes > 1 || count <= 0)
+		return NONE;
+	count = (short)MIN(count, TALL_KEYS_MAXIMUM_ROWS);
+	for (index = 0; index < count; index++)
+	{
+		boolean heading = tall->source->heading(index, words, MENU_TABLE_TEXT_LENGTH) != 0;
+		int state = tall->source->state ? tall->source->state(index) : MENU_TABLE_ROW_PLAIN;
+
+		if (heading && index)
+			group++;
+		rows[index].kind = heading ? MENU_NAV_HEADING : state == MENU_TABLE_ROW_NONE ? MENU_NAV_HIDDEN : MENU_NAV_ROW;
+		rows[index].group = group;
+	}
+	if (from >= count)
+		from = NONE;
+	switch (move)
+	{
+	case _tall_keys_group_on: return (short)menu_nav_group(rows, count, from, 1, FALSE);
+	case _tall_keys_group_back: return (short)menu_nav_group(rows, count, from, -1, FALSE);
+	case _tall_keys_page_on: return (short)menu_nav_page(rows, count, from, 1, page);
+	case _tall_keys_page_back: return (short)menu_nav_page(rows, count, from, -1, page);
+	case _tall_keys_first: return (short)menu_nav_first(rows, count);
+	case _tall_keys_last: return (short)menu_nav_last(rows, count);
+	}
+	return NONE;
+}
+
 /* the rows: the source's, from its first, each its cells or a heading;
 each row's picture normal, focused or chosen */
 /* a control cell's place (kind="control") as it is on the screen now
@@ -3166,10 +3302,21 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 	long index, column_index;
 	short focused = NONE;
 
+	short want = NONE, first_was = view->first, listed_was = 0;
+
 	for (index = 0; index < tall->row_count; index++)
 	{
 		if (tall->rows[index].row && tall->body->focused_child == tall->rows[index].row)
 			focused = (short)index;
+	}
+	/* (a key's move, from the row focused last frame among the rows the
+	source had then: tall_keys_poll) */
+	if (tall->keys_move != _tall_keys_none)
+	{
+		listed_was = (short)MIN(tall->row_count, MAX(0, view->count - first_was));
+		want = tall_keys_target(tall, tall->keys_move, focused == NONE ? NONE : (short)(first_was + focused),
+			view->count);
+		tall->keys_move = _tall_keys_none;
 	}
 	memset(view, 0, sizeof(*view));
 	view->screen = screen;
@@ -3198,6 +3345,27 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			!tall->thumb_held && tall_rows_over(tall, pointer_x, pointer_y))
 		{
 			view->pointer = (float)(pointer_y - tall->rows_y);
+		}
+	}
+	view->want = NONE;
+	/* (the row a key moved to: focused, on the table; else asked of the
+	source, the row at the table's end that way focused for one that does
+	not scroll to it) */
+	if (want != NONE && listed_was > 0)
+	{
+		if (want < first_was || want >= first_was + listed_was)
+		{
+			view->want = want;
+			focused = want < first_was ? 0 : (short)(listed_was - 1);
+		}
+		else
+			focused = (short)(want - first_was);
+		if (tall->rows[focused].row)
+		{
+			if (focused != view->focused)
+				ui_play_audio_feedback_sound(TALL_SOUND_CURSOR);
+			view->focused = focused;
+			tall_focus(tall->body, tall->rows[focused].row);
 		}
 	}
 	if (tall->source)
@@ -4100,6 +4268,7 @@ static void tall_frame(struct screen_open *open)
 		tall_text_set(open->header, text);
 		open->header->horizontal_offset = (short)(screen->horizontal_offset - ui_widget_port_past_move() / 2);
 	}
+	tall_keys_poll(tall, screen);
 	tall_tabs_frame(tall);
 	tall_searches_frame(tall);
 	if (tall->table)
@@ -4768,13 +4937,17 @@ static boolean tall_key(struct screen_open *open, struct widget_instance *screen
 	boolean *deleted)
 {
 	struct screen_tall *tall = tall_of(open);
-	short button;
+	short button, keys_tab;
 	long index;
 
 	*deleted = FALSE;
 	if (!tall || event->type != SCREEN_EVENT_BUTTON || event->data.button.value != 1)
 		return FALSE;
 	button = event->data.button.index;
+	/* (the tab a key chose, its RB's: tall_keys_poll) */
+	keys_tab = button == _gamepad_analog_button_black ? tall->keys_tab : NONE;
+	if (button == _gamepad_analog_button_black)
+		tall->keys_tab = NONE;
 	if (tall_search_editing(tall) && (button == _gamepad_analog_button_b || button == _gamepad_binary_button_back))
 	{
 		tall_search_clear(tall, tall->search_editing);
@@ -4787,12 +4960,18 @@ static boolean tall_key(struct screen_open *open, struct widget_instance *screen
 		short step = button == _gamepad_analog_button_black ? 1 : -1;
 		short at = (short)(tall->tab_shown == NONE ? 0 : tall->tab_shown), tries;
 
-		/* (past a hidden tab, tab_hidden) */
-		for (tries = 0; tries < tall->tab_count; tries++)
+		/* (RB a key posted: the tab it chose, tall_keys_poll; else the next tab
+		that way, past a hidden tab, tab_hidden) */
+		if (keys_tab != NONE && step > 0)
+			at = (short)((keys_tab + tall->tab_count) % tall->tab_count);
+		else
 		{
-			at = (short)((at + step + tall->tab_count) % tall->tab_count);
-			if (!tall->tab_hidden[at])
-				break;
+			for (tries = 0; tries < tall->tab_count; tries++)
+			{
+				at = (short)((at + step + tall->tab_count) % tall->tab_count);
+				if (!tall->tab_hidden[at])
+					break;
+			}
 		}
 		return screen_action_run(screen, event, tall->tab_blocks[at]->action, deleted);
 	}

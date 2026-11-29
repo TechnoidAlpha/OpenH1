@@ -1,0 +1,8 @@
+<!-- a fixture, not a screen of the game's: a screen of the keyboard's own keys
+besides the controller's (keys="extended"; standard, or none, the controller's
+alone), for a local run -->
+<screen name="s" keys="extended">
+	<list>
+		<item label="A" do="quit"/>
+	</list>
+</screen>
