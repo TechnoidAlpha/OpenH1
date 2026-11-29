@@ -467,13 +467,21 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
 }
 
 // a bounce hit's direct light (the pass's units: the irradiance its albedo reflects): every kind of light at the hit,
-// one sample each with its shadow ray: an object's lamps, the dynamic lights and the flashlight (direct_one), the
-// level's light sources and, lit live, the suns (one ray a sun). The one place a bounce hit's lights are sampled: the
-// unified light's hit function takes their place here once it lands (~/dev/rt2-unified-design.md section 2A)
+// one sample each with its shadow ray. With the unified light (the default): the one list's, each kind's RIS and the
+// hit's two heroes (lt/di.glsl's di_hit_light: the level's light sources, the dynamic lights, the flashlight, the
+// objects' lamps), as the pixels draw them; HALO_LT_DI=old: the old samplers (an object's lamps, the dynamic lights
+// and the flashlight by direct_one, the level's light sources). Lit live, the suns too (one ray a sun: they are not
+// in the list). The one place a bounce hit's lights are sampled (~/dev/rt2-unified-design.md section 2A)
 vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    vec3 lit = object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, salt, h);
-    lit += emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+    vec3 lit;
+    if (di_hit_on())
+        lit = di_hit_light(hit.p, hit.n, hit.owner, h);
+    else
+    {
+        lit = object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, salt, h);
+        lit += emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+    }
     if (real_sky())
         lit += suns_at(hit.p, hit.n, pixel, salt + 1.0);
     return lit;
