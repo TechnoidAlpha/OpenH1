@@ -6,7 +6,7 @@
 map = "b30"
 structure_bsp = 0
 # the play area: outside it (or below its bottom: wading out into the sea) a player is put back where
-# they last stood inside; the fire's reach is measured over it
+# they last stood inside
 drop_height = 60.0
 bounds_min = [-95.00, -90.00, -1.00]
 bounds_max = [108.00, 80.00, 120.00]
@@ -18,6 +18,15 @@ beam_ring_distance = 45.0
 # the fire's surges (its stages, below, counted from 0), and the surge whose start closes the gulag
 surge_stages = [1, 3, 5, 7]
 gulag_closes_at_surge = 3
+# the land: a box round the island's shore (sea level z 0, from the exterior BSP's collision geometry:
+# glassed/map) with its corners cut along the shore, the most x + y, -x + y, -x - y and x - y on the land.
+# The fire's reach is measured over it (0 its nearest edge to the beam, 1 its farthest corner), and the safe
+# points the fire's questions give are kept on it
+land_min = [-80.5, -80.0]
+land_max = [102.5, 76.5]
+land_corners = [127.5, 113.5, 135.0, 116.0]
+# the MOVE warning starts this long before a surge (Royale's 20 is too little for a surge's run)
+surge_warning_seconds = 45
 
 # Pelican flights across the island at drop_height, in from the sea and out the far side
 [[flight_path]]
@@ -61,7 +70,7 @@ end = [55.00, 120.00, 60.00]
 speed = 9.0
 
 # the fire's stages, one after another with no wait (delay 0): the fire's reach goes from start to end over
-# duration seconds, as fractions of its way from the beam (0 the play area's nearest edge, 1 its farthest
+# duration seconds, as fractions of its way from the beam (0 the land's nearest edge, 1 its farthest
 # corner); damage_per_second behind it. It creeps, then jumps forward in four surges a player cannot outrun,
 # and takes everything at 7:30 after play begins (surge_stages, above, are the surges)
 # creep

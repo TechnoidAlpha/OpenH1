@@ -62,6 +62,11 @@ are):
 	beam_ring_distance = 45.0     # the beam's point this far beyond the bounds
 	surge_stages = [1, 3, 5, 7]   # the beam stages (from 0) that are surges
 	gulag_closes_at_surge = 3     # the gulag takes no one once this surge starts
+	land_min = [-80.5, -80.0]     # the land's box (x, y): the ring's reach runs from
+	land_max = [102.5, 76.5]      #   its nearest edge to its farthest corner
+	land_corners = [127.5, 113.5, 135.0, 116.0]  # its corners cut: the most x + y,
+	                              #   -x + y, -x - y and x - y on the land
+	surge_warning_seconds = 45    # the MOVE warning this long before a surge
 */
 
 #include "cseries.h"
@@ -369,7 +374,23 @@ static boolean royale_config_glassed_key(
 	char const *key)
 {
 	return !strcmp(key, "beam_shape") || !strcmp(key, "beam_ring_distance") || !strcmp(key, "surge_stages") ||
-		!strcmp(key, "gulag_closes_at_surge");
+		!strcmp(key, "gulag_closes_at_surge") || !strcmp(key, "land_min") || !strcmp(key, "land_max") ||
+		!strcmp(key, "land_corners") || !strcmp(key, "surge_warning_seconds");
+}
+
+/* count numbers into values: FALSE if it is not that many */
+static boolean royale_config_numbers(
+	struct royale_config_value const *value,
+	short count,
+	real *values)
+{
+	short index;
+
+	if (value->is_string || value->count != count)
+		return FALSE;
+	for (index = 0; index < count; index++)
+		values[index] = value->numbers[index];
+	return TRUE;
 }
 
 /* a Glassed key's value: FALSE if it is the wrong kind */
@@ -421,20 +442,43 @@ static boolean royale_config_set_glassed(
 		glassed->gulag_closes_at_surge = (short)number;
 		return TRUE;
 	}
+	if (!strcmp(key, "land_min"))
+		return royale_config_numbers(value, 2, glassed->land_minimum);
+	if (!strcmp(key, "land_max"))
+		return royale_config_numbers(value, 2, glassed->land_maximum);
+	if (!strcmp(key, "land_corners"))
+		return royale_config_numbers(value, 4, glassed->land_corners);
+	if (!strcmp(key, "surge_warning_seconds"))
+		return royale_config_number(value, &glassed->surge_warning_seconds) && glassed->surge_warning_seconds > 0.0f;
 	return TRUE;
 }
 
 /* Glassed's keys as a whole, with the stages read: a ring has its distance,
-each surge is a stage the file has, the gulag closes at a surge it has */
+the land's box is the right way up and its cut corners each leave its middle
+on it, each surge is a stage the file has, the gulag closes at a surge it has */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed)
 {
+	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
+	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
+	boolean land = glassed->land_minimum[0] != 0.0f || glassed->land_minimum[1] != 0.0f ||
+		glassed->land_maximum[0] != 0.0f || glassed->land_maximum[1] != 0.0f;
+	boolean corners = glassed->land_corners[0] != 0.0f || glassed->land_corners[1] != 0.0f ||
+		glassed->land_corners[2] != 0.0f || glassed->land_corners[3] != 0.0f;
 	short index;
 	short surges = 0;
 
 	if (glassed->beam_shape == ROYALE_BEAM_RING && !(glassed->ring_distance > 0.0f))
 		return FALSE;
+	if (land && !(glassed->land_minimum[0] < glassed->land_maximum[0] && glassed->land_minimum[1] < glassed->land_maximum[1]))
+		return FALSE;
+	if (corners && (!land || !(glassed->land_corners[0] > middle_x + middle_y) ||
+		!(glassed->land_corners[1] > middle_y - middle_x) || !(glassed->land_corners[2] > -middle_x - middle_y) ||
+		!(glassed->land_corners[3] > middle_x - middle_y)))
+	{
+		return FALSE;
+	}
 	for (index = 0; index < ROYALE_MAXIMUM_BEAM_STAGES; index++)
 	{
 		if (glassed->surge_stages & FLAG(index))

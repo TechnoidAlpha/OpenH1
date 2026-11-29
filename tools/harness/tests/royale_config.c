@@ -225,6 +225,22 @@ int main(int argc, char **argv)
 			"a surge on a stage it has refused");
 		CHECK(!glassed_reads_with(good, "map = \"b30\"", "surge_stages = [1]\nmap = \"b30\""),
 			"a surge on a stage the file has not read");
+		/* (the land: its box, its cut corners, and the surge's warning) */
+		CHECK(keys.land_minimum[0] == -80.5f && keys.land_minimum[1] == -80.0f && keys.land_maximum[0] == 102.5f &&
+			keys.land_maximum[1] == 76.5f, "the land's box read as (%f, %f) .. (%f, %f)", keys.land_minimum[0],
+			keys.land_minimum[1], keys.land_maximum[0], keys.land_maximum[1]);
+		CHECK(keys.land_corners[0] == 127.5f && keys.land_corners[1] == 113.5f && keys.land_corners[2] == 135.0f &&
+			keys.land_corners[3] == 116.0f && keys.surge_warning_seconds == 45.0f,
+			"the land's corners or the warning read otherwise");
+		CHECK(!glassed_reads_with(text, "land_max = [102.5, 76.5]", "land_max = [-90.0, 76.5]"),
+			"a land box upside down read");
+		CHECK(!glassed_reads_with(text, "land_max = [102.5, 76.5]", "land_max = [102.5]"), "a land box of one number read");
+		CHECK(!glassed_reads_with(text, "land_corners = [127.5, 113.5, 135.0, 116.0]",
+			"land_corners = [127.5, 113.5, -50.0, 116.0]"), "a corner cut past the land's middle read");
+		CHECK(!glassed_reads_with(good, "map = \"b30\"", "land_corners = [10, 10, 10, 10]\nmap = \"b30\""),
+			"cut corners with no land box read");
+		CHECK(!glassed_reads_with(text, "surge_warning_seconds = 45", "surge_warning_seconds = 0"),
+			"a warning of no time read");
 		return 0;
 	}
 	/* Royale's b30: its config and hash what master's are (Glassed's work
@@ -244,7 +260,8 @@ int main(int argc, char **argv)
 			(unsigned long)ROYALE_B30_HASH);
 		CHECK(royale_map_config_parse_glassed(royale_text, &glassed_read, &keys) &&
 			!memcmp(&glassed_read, &config, sizeof(config)) && keys.beam_shape == ROYALE_BEAM_LINE &&
-			keys.surge_stages == 0 && keys.gulag_closes_at_surge == 0 && keys.ring_distance == 0.0f,
+			keys.surge_stages == 0 && keys.gulag_closes_at_surge == 0 && keys.ring_distance == 0.0f &&
+			keys.land_maximum[0] == 0.0f && keys.land_corners[0] == 0.0f && keys.surge_warning_seconds == 0.0f,
 			"Royale's b30 read otherwise with Glassed's keys looked for");
 		CHECK(glassed_text && royale_map_config_parse_glassed(glassed_text, &config, &keys), "Glassed's b30 refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&config), &keys) != royale_map_config_hash(&config),

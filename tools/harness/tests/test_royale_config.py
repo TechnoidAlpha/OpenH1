@@ -31,6 +31,11 @@ NEGATIVE_CONTROLS = {
                               "if (FALSE)"), "glassed-keys"),
     # a surge on a stage the file has not
     "surge-past-stages": (("\t\t\tif (index >= config->beam_stage_count)\n\t\t\t\treturn FALSE;\n", ""), "glassed-keys"),
+    # (the land) its box never read
+    "land-box-skipped": (("return royale_config_numbers(value, 2, glassed->land_maximum);", "return TRUE;"),
+                         "glassed-keys"),
+    # a corner cut through the land's middle let through
+    "corner-past-middle": (("!(glassed->land_corners[2] > -middle_x - middle_y)", "FALSE"), "glassed-keys"),
     # Royale's hash taken over less of its config (as a changed struct would hash otherwise)
     "royale-hash-otherwise": (("for (index = 0; index < (unsigned long)sizeof(*config); index++)",
                                "for (index = 4; index < (unsigned long)sizeof(*config); index++)"), "royale-hash"),

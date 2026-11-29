@@ -240,13 +240,23 @@ struct royale_map_config
 apart from struct royale_map_config so that Royale's config, its parse and
 its hash stay as they are: the beam's shape, a ring's point this far beyond
 the play bounds (drawn round the island from the match's seed), the beam
-stages that are surges, and the surge whose start closes the gulag */
+stages that are surges, the surge whose start closes the gulag, the land
+(a box round the island's shore with its corners cut: the ring's reach is
+measured over it, and its safe points kept on it), and how long before a
+surge its warning starts */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
 	real ring_distance; /* world units */
 	long surge_stages; /* flag per beam stage (from 0) */
 	short gulag_closes_at_surge; /* 1 for the first surge; 0 never */
+	real land_minimum[2]; /* x, y; the box all zero: none (the play bounds) */
+	real land_maximum[2];
+	/* the cut corners: the most x + y (north-east), -x + y (north-west),
+	-x - y (south-west) and x - y (south-east) reach on the land; all zero:
+	none cut */
+	real land_corners[4];
+	real surge_warning_seconds; /* 0: Royale's */
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
