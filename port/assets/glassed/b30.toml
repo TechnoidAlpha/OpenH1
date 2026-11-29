@@ -6,14 +6,18 @@
 map = "b30"
 structure_bsp = 0
 # the play area: outside it (or below its bottom: wading out into the sea) a player is put back where
-# they last stood inside; the beam's sweep runs over its x (east, west) or y (north, south)
+# they last stood inside; the fire's reach is measured over it
 drop_height = 60.0
 bounds_min = [-95.00, -90.00, -1.00]
 bounds_max = [108.00, 80.00, 120.00]
-# the glassing beam starts from one of these sides (drawn at random) and sweeps toward the far one:
-# from the east it ends on the west beach's pier and towers, from the south on the north cove, outcrop and
-# the north tower, the final areas with the most cover
-beam_sides = ["east", "south"]
+# Glassed's beam: a ring. The beam stands on a point beam_ring_distance beyond the play area, drawn from the
+# match's seed anywhere round the island, and the fire grows out from it across the island (Glassed's keys:
+# Royale's reader skips them)
+beam_shape = "ring"
+beam_ring_distance = 45.0
+# the fire's surges (its stages, below, counted from 0), and the surge whose start closes the gulag
+surge_stages = [1, 3, 5, 7]
+gulag_closes_at_surge = 3
 
 # Pelican flights across the island at drop_height, in from the sea and out the far side
 [[flight_path]]
@@ -56,48 +60,72 @@ start = [55.00, -130.00, 60.00]
 end = [55.00, 120.00, 60.00]
 speed = 9.0
 
-# the beam's stages: wait delay seconds, then move the front from start to end (fractions of the map's
-# length from its side) over duration seconds; damage_per_second behind it
+# the fire's stages, one after another with no wait (delay 0): the fire's reach goes from start to end over
+# duration seconds, as fractions of its way from the beam (0 the play area's nearest edge, 1 its farthest
+# corner); damage_per_second behind it. It creeps, then jumps forward in four surges a player cannot outrun,
+# and takes everything at 7:30 after play begins (surge_stages, above, are the surges)
+# creep
 [[beam_stage]]
-delay = 90.0
+delay = 0.0
 start = 0.00
-end = 0.25
-duration = 60.0
+end = 0.20
+duration = 150.0
 damage_per_second = 0.03
 
+# surge 1 (2:30)
 [[beam_stage]]
-delay = 60.0
-start = 0.25
-end = 0.45
-duration = 50.0
+delay = 0.0
+start = 0.20
+end = 0.50
+duration = 10.0
 damage_per_second = 0.05
 
+# creep
 [[beam_stage]]
-delay = 50.0
-start = 0.45
-end = 0.60
-duration = 40.0
+delay = 0.0
+start = 0.50
+end = 0.56
+duration = 80.0
+damage_per_second = 0.05
+
+# surge 2 (4:00)
+[[beam_stage]]
+delay = 0.0
+start = 0.56
+end = 0.68
+duration = 10.0
 damage_per_second = 0.08
 
+# creep
 [[beam_stage]]
-delay = 40.0
-start = 0.60
-end = 0.72
-duration = 30.0
+delay = 0.0
+start = 0.68
+end = 0.74
+duration = 80.0
+damage_per_second = 0.08
+
+# surge 3 (5:30): the gulag closes
+[[beam_stage]]
+delay = 0.0
+start = 0.74
+end = 0.855
+duration = 10.0
 damage_per_second = 0.12
 
+# creep
 [[beam_stage]]
-delay = 30.0
-start = 0.72
-end = 0.80
-duration = 25.0
-damage_per_second = 0.18
+delay = 0.0
+start = 0.855
+end = 0.90
+duration = 65.0
+damage_per_second = 0.12
 
+# surge 4 (6:45)
 [[beam_stage]]
-delay = 45.0
-start = 0.80
+delay = 0.0
+start = 0.90
 end = 1.00
-duration = 60.0
+duration = 45.0
 damage_per_second = 0.30
 
 # the gulag: the cove behind the crashed Pelican, north of the north tower, between the tower and the

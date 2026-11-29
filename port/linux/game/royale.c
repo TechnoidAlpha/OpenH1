@@ -99,6 +99,8 @@ static struct
 	struct royale_rules rules;
 	struct royale_rules_settings settings;
 	struct royale_map_config config;
+	/* a Glassed game's own keys of its map file (zero in a Royale game) */
+	struct royale_glassed_config glassed;
 	boolean config_loaded;
 	/* the lanes started (the game's first update) */
 	boolean started;
@@ -388,6 +390,12 @@ struct royale_map_config const *royale_map_config_get(
 	return royale_active() ? &royale.config : NULL;
 }
 
+struct royale_glassed_config const *royale_glassed_config_get(
+	void)
+{
+	return royale_glassed() ? &royale.glassed : NULL;
+}
+
 long royale_seconds_to_ticks(
 	real seconds)
 {
@@ -502,8 +510,20 @@ static boolean royale_initialize_for_new_map(
 	royale.logged_phase = ROYALE_RULES_PHASE_LOBBY;
 	royale.states_taken = 0;
 	royale.clock_corrections = 0;
-	royale.config_loaded = royale_map_config_load(royale_map_short_name(), &royale.config);
-	royale.config_hash = royale_map_config_hash(&royale.config);
+	csmemset(&royale.glassed, 0, sizeof(royale.glassed));
+	if (royale_glassed())
+	{
+		/* (Glassed's keys too, hashed on from the map config's: a Royale
+		game's config and hash are Royale's alone) */
+		royale.config_loaded = royale_map_config_load_glassed(royale_map_short_name(), &royale.config,
+			&royale.glassed);
+		royale.config_hash = royale_glassed_config_hash(royale_map_config_hash(&royale.config), &royale.glassed);
+	}
+	else
+	{
+		royale.config_loaded = royale_map_config_load(royale_map_short_name(), &royale.config);
+		royale.config_hash = royale_map_config_hash(&royale.config);
+	}
 	platform_log("royale: map %s, config %s, insertion %s", royale_map_short_name(),
 		royale.config_loaded ? "loaded" : "none", royale.settings.skip_insertion ? "skipped" : "on");
 	/* (Royale ends by its own rules, never at Slayer's score) */
@@ -538,6 +558,7 @@ void royale_reset(
 
 	royale_rules_reset(&royale.rules);
 	csmemset(&royale.config, 0, sizeof(royale.config));
+	csmemset(&royale.glassed, 0, sizeof(royale.glassed));
 	royale.config_loaded = FALSE;
 	royale.config_hash = 0;
 	royale.config_mismatch_told = FALSE;

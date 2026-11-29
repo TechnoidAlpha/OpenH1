@@ -52,6 +52,16 @@ array of numbers or strings ([1.5, 2, -3], ["north", "east"]). A point is
 
 An unknown key or table is skipped (a newer file read by an older build); a
 line that does not parse fails the whole file.
+
+Glassed's file has keys of its own at its root (royale.h's struct
+royale_glassed_config, read beside the map config only for a Glassed game:
+Royale's reader skips them, so Royale's config and its hash stay as they
+are):
+
+	beam_shape = "ring"           # "line" (Royale's) or "ring"
+	beam_ring_distance = 45.0     # the beam's point this far beyond the bounds
+	surge_stages = [1, 3, 5, 7]   # the beam stages (from 0) that are surges
+	gulag_closes_at_surge = 3     # the gulag takes no one once this surge starts
 */
 
 #include "cseries.h"
@@ -354,6 +364,89 @@ static boolean royale_config_set(
 	return TRUE;
 }
 
+/* Glassed's keys (the root's): Royale's reader skips them */
+static boolean royale_config_glassed_key(
+	char const *key)
+{
+	return !strcmp(key, "beam_shape") || !strcmp(key, "beam_ring_distance") || !strcmp(key, "surge_stages") ||
+		!strcmp(key, "gulag_closes_at_surge");
+}
+
+/* a Glassed key's value: FALSE if it is the wrong kind */
+static boolean royale_config_set_glassed(
+	struct royale_glassed_config *glassed,
+	char const *key,
+	struct royale_config_value const *value)
+{
+	real number;
+	short index;
+
+	if (!strcmp(key, "beam_shape"))
+	{
+		if (!value->is_string || value->count != 1)
+			return FALSE;
+		if (!strcmp(value->strings[0], "line"))
+			glassed->beam_shape = ROYALE_BEAM_LINE;
+		else if (!strcmp(value->strings[0], "ring"))
+			glassed->beam_shape = ROYALE_BEAM_RING;
+		else
+			return FALSE;
+		return TRUE;
+	}
+	if (!strcmp(key, "beam_ring_distance"))
+		return royale_config_number(value, &glassed->ring_distance) && glassed->ring_distance > 0.0f;
+	if (!strcmp(key, "surge_stages"))
+	{
+		/* (whole stage numbers the stages can have) */
+		if (value->is_string)
+			return FALSE;
+		glassed->surge_stages = 0;
+		for (index = 0; index < value->count; index++)
+		{
+			number = value->numbers[index];
+			if (number < 0.0f || number >= ROYALE_MAXIMUM_BEAM_STAGES || number != (real)(short)number)
+				return FALSE;
+			glassed->surge_stages |= FLAG((short)number);
+		}
+		return TRUE;
+	}
+	if (!strcmp(key, "gulag_closes_at_surge"))
+	{
+		/* (a whole surge number, 0 for never) */
+		if (!royale_config_number(value, &number) || number < 0.0f || number > ROYALE_MAXIMUM_BEAM_STAGES ||
+			number != (real)(short)number)
+		{
+			return FALSE;
+		}
+		glassed->gulag_closes_at_surge = (short)number;
+		return TRUE;
+	}
+	return TRUE;
+}
+
+/* Glassed's keys as a whole, with the stages read: a ring has its distance,
+each surge is a stage the file has, the gulag closes at a surge it has */
+static boolean royale_config_glassed_valid(
+	struct royale_map_config const *config,
+	struct royale_glassed_config const *glassed)
+{
+	short index;
+	short surges = 0;
+
+	if (glassed->beam_shape == ROYALE_BEAM_RING && !(glassed->ring_distance > 0.0f))
+		return FALSE;
+	for (index = 0; index < ROYALE_MAXIMUM_BEAM_STAGES; index++)
+	{
+		if (glassed->surge_stages & FLAG(index))
+		{
+			if (index >= config->beam_stage_count)
+				return FALSE;
+			surges++;
+		}
+	}
+	return glassed->gulag_closes_at_surge <= surges;
+}
+
 /* a [table] or [[array of tables]] header: its section (a new element of
 an array), _section_unknown for one skipped, NONE if full */
 static short royale_config_section(
@@ -416,14 +509,19 @@ static boolean royale_config_valid(
 	return TRUE;
 }
 
-boolean royale_map_config_parse(
+/* the text into config, and Glassed's keys into glassed if given (NULL:
+skipped, as Royale reads its file) */
+static boolean royale_config_parse_text(
 	char const *text,
-	struct royale_map_config *config)
+	struct royale_map_config *config,
+	struct royale_glassed_config *glassed)
 {
 	short section = _section_root;
 	long line_number = 0;
 
 	csmemset(config, 0, sizeof(*config));
+	if (glassed)
+		csmemset(glassed, 0, sizeof(*glassed));
 	while (text && *text)
 	{
 		char const *line = royale_config_skip_space(text);
@@ -471,14 +569,21 @@ boolean royale_map_config_parse(
 			cursor = royale_config_skip_space(cursor);
 			if (*cursor && *cursor != '\n' && *cursor != '#')
 				goto fail;
-			if (section != _section_unknown && !royale_config_set(config, section, key, &value))
+			if (section == _section_root && glassed && royale_config_glassed_key(key))
+			{
+				if (!royale_config_set_glassed(glassed, key, &value))
+					goto fail;
+			}
+			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
 				goto fail;
 		}
 	}
-	if (!royale_config_valid(config))
+	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
+		if (glassed)
+			csmemset(glassed, 0, sizeof(*glassed));
 		return FALSE;
 	}
 	return TRUE;
@@ -486,7 +591,24 @@ boolean royale_map_config_parse(
 fail:
 	platform_log("royale: map config: line %ld does not parse", line_number);
 	csmemset(config, 0, sizeof(*config));
+	if (glassed)
+		csmemset(glassed, 0, sizeof(*glassed));
 	return FALSE;
+}
+
+boolean royale_map_config_parse(
+	char const *text,
+	struct royale_map_config *config)
+{
+	return royale_config_parse_text(text, config, NULL);
+}
+
+boolean royale_map_config_parse_glassed(
+	char const *text,
+	struct royale_map_config *config,
+	struct royale_glassed_config *glassed)
+{
+	return royale_config_parse_text(text, config, glassed);
 }
 
 /* a map's built-in config, the current mode's (Glassed's own files in a
@@ -513,15 +635,18 @@ static char const *royale_map_config_builtin(
 	return NULL;
 }
 
-boolean royale_map_config_load(
+boolean royale_map_config_load_glassed(
 	char const *map_name,
-	struct royale_map_config *config)
+	struct royale_map_config *config,
+	struct royale_glassed_config *glassed)
 {
 	/* (a test's file: royale_test_setting) */
 	char const *path = royale_test_setting("HALO_ROYALE_MAP_CONFIG");
 	char const *text;
 
 	csmemset(config, 0, sizeof(*config));
+	if (glassed)
+		csmemset(glassed, 0, sizeof(*glassed));
 	if (path && *path)
 	{
 		FILE *file = fopen(path, "rb");
@@ -548,7 +673,7 @@ boolean royale_map_config_load(
 			if (text && fread(text, 1, (size_t)size, file) == (size_t)size)
 			{
 				text[size] = 0;
-				parsed = royale_map_config_parse(text, config);
+				parsed = royale_config_parse_text(text, config, glassed);
 			}
 			free(text);
 			fclose(file);
@@ -560,7 +685,14 @@ boolean royale_map_config_load(
 			platform_log("royale: map config %s not found", path);
 	}
 	text = royale_map_config_builtin(map_name);
-	return text ? royale_map_config_parse(text, config) : FALSE;
+	return text ? royale_config_parse_text(text, config, glassed) : FALSE;
+}
+
+boolean royale_map_config_load(
+	char const *map_name,
+	struct royale_map_config *config)
+{
+	return royale_map_config_load_glassed(map_name, config, NULL);
 }
 
 unsigned long royale_map_config_hash(
@@ -572,6 +704,19 @@ unsigned long royale_map_config_hash(
 
 	/* (FNV-1a) */
 	for (index = 0; index < (unsigned long)sizeof(*config); index++)
+		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
+	return hash;
+}
+
+unsigned long royale_glassed_config_hash(
+	unsigned long hash,
+	struct royale_glassed_config const *glassed)
+{
+	byte const *bytes = (byte const *)glassed;
+	unsigned long index;
+
+	/* (FNV-1a, on from the map config's) */
+	for (index = 0; index < (unsigned long)sizeof(*glassed); index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	return hash;
 }

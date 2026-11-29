@@ -236,17 +236,40 @@ struct royale_map_config
 	struct royale_blocked_entrance blocked_entrances[ROYALE_MAXIMUM_BLOCKED_ENTRANCES];
 };
 
+/* Glassed's own keys in its map file (port/assets/glassed/<map>.toml), kept
+apart from struct royale_map_config so that Royale's config, its parse and
+its hash stay as they are: the beam's shape, a ring's point this far beyond
+the play bounds (drawn round the island from the match's seed), the beam
+stages that are surges, and the surge whose start closes the gulag */
+struct royale_glassed_config
+{
+	short beam_shape; /* enum royale_beam_shape */
+	real ring_distance; /* world units */
+	long surge_stages; /* flag per beam stage (from 0) */
+	short gulag_closes_at_surge; /* 1 for the first surge; 0 never */
+};
+
 /* the config of the map being played (NULL when not a Royale game) */
 struct royale_map_config const *royale_map_config_get(void);
+/* Glassed's keys of the map being played (NULL when not a Glassed game) */
+struct royale_glassed_config const *royale_glassed_config_get(void);
 /* reads port/assets/royale/<map_name>.toml into config: FALSE (config at its
 defaults) if there is none or it does not parse */
 boolean royale_map_config_load(char const *map_name, struct royale_map_config *config);
+/* the same, with Glassed's keys into glassed (a Glassed game's) */
+boolean royale_map_config_load_glassed(char const *map_name, struct royale_map_config *config,
+	struct royale_glassed_config *glassed);
 /* the same from text (tests) */
 boolean royale_map_config_parse(char const *text, struct royale_map_config *config);
+boolean royale_map_config_parse_glassed(char const *text, struct royale_map_config *config,
+	struct royale_glassed_config *glassed);
 /* a hash of a config (as loaded: zeroed first, so its padding counts the
 same on every machine): the host's goes in Royale's state, and a client
-whose own differs knows its map config is not the host's */
+whose own differs knows its map config is not the host's. A Glassed game's
+goes on through Glassed's keys (royale_glassed_config_hash, from the map
+config's hash) */
 unsigned long royale_map_config_hash(struct royale_map_config const *config);
+unsigned long royale_glassed_config_hash(unsigned long hash, struct royale_glassed_config const *glassed);
 
 /* ---- rules' timing (game ticks are at game.sim_rate: use these) */
 

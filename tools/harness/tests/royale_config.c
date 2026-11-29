@@ -67,6 +67,45 @@ static boolean reads_with(char const *before, char const *after)
 	return royale_map_config_parse(text, &config);
 }
 
+/* Royale's b30 config hashed (royale_map_config_hash) on master, 7552d9e5e:
+Glassed's keys must leave it so */
+#define ROYALE_B30_HASH 0x95C61240UL
+
+/* the built-in b30, Glassed's or Royale's */
+static char const *b30_text(boolean of_glassed)
+{
+	short index;
+
+	if (of_glassed)
+	{
+		for (index = 0; index < (short)NUMBEROF(glassed_maps); index++)
+		{
+			if (glassed_maps[index].name && !strcmp(glassed_maps[index].name, "b30"))
+				return glassed_maps[index].text;
+		}
+		return NULL;
+	}
+	for (index = 0; index < (short)NUMBEROF(royale_maps); index++)
+	{
+		if (royale_maps[index].name && !strcmp(royale_maps[index].name, "b30"))
+			return royale_maps[index].text;
+	}
+	return NULL;
+}
+
+/* a text with one line changed: whether it reads with Glassed's keys */
+static boolean glassed_reads_with(char const *text, char const *before, char const *after)
+{
+	static char changed[64 * 1024];
+	static struct royale_map_config read_config;
+	struct royale_glassed_config keys;
+	char const *at = strstr(text, before);
+
+	CHECK(at && strlen(text) + strlen(after) < sizeof(changed), "no line %s", before);
+	snprintf(changed, sizeof(changed), "%.*s%s%s", (int)(at - text), text, after, at + strlen(before));
+	return royale_map_config_parse_glassed(changed, &read_config, &keys);
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -147,6 +186,69 @@ int main(int argc, char **argv)
 		glassed = FALSE;
 		CHECK(royale_map_config_builtin("b30") == royale_text, "a Royale game given another file");
 		CHECK(royale_map_config_load("b30", &config), "Royale's b30 refused");
+		return 0;
+	}
+	/* Glassed's own keys (a ring from 45 beyond the bounds, its surges, the
+	gulag's closing surge) read from its file beside the map config, which
+	they leave as Royale's reader has it; a wrong one refuses the file */
+	CASE("glassed-keys")
+	{
+		static struct royale_map_config royale_read;
+		struct royale_glassed_config keys;
+		char const *text = b30_text(TRUE);
+		short index;
+
+		CHECK(text && royale_map_config_parse_glassed(text, &config, &keys), "Glassed's b30 refused");
+		CHECK(keys.beam_shape == ROYALE_BEAM_RING && keys.ring_distance == 45.0f &&
+			keys.surge_stages == ((1L << 1) | (1L << 3) | (1L << 5) | (1L << 7)) && keys.gulag_closes_at_surge == 3,
+			"Glassed's keys read as shape %d, distance %f, surges %lx, gulag at %d", keys.beam_shape,
+			keys.ring_distance, keys.surge_stages, keys.gulag_closes_at_surge);
+		CHECK(config.beam_stage_count == 8, "%d stages, not eight", config.beam_stage_count);
+		for (index = 0; index < config.beam_stage_count; index++)
+			CHECK(config.beam_stages[index].delay == 0.0f, "stage %d waits %f", index, config.beam_stages[index].delay);
+		CHECK(config.beam_stages[5].start == 0.74f && config.beam_stages[5].end == 0.855f &&
+			config.beam_stages[7].end == 1.0f, "the surges' reach read otherwise");
+		/* (Royale's reader skips them: the same map config, byte for byte) */
+		CHECK(royale_map_config_parse(text, &royale_read) && !memcmp(&royale_read, &config, sizeof(config)),
+			"Glassed's keys changed the map config Royale's reader makes");
+		CHECK(!glassed_reads_with(text, "beam_shape = \"ring\"", "beam_shape = \"square\""), "a shape of none read");
+		CHECK(!glassed_reads_with(text, "beam_ring_distance = 45.0", "beam_ring_distance = 0"),
+			"a ring with no distance read");
+		CHECK(!glassed_reads_with(text, "surge_stages = [1, 3, 5, 7]", "surge_stages = [1, 3, 5, 9]"),
+			"a surge past the stages' limit read");
+		CHECK(!glassed_reads_with(text, "surge_stages = [1, 3, 5, 7]", "surge_stages = [1.5]"),
+			"a surge of no whole stage read");
+		CHECK(!glassed_reads_with(text, "gulag_closes_at_surge = 3", "gulag_closes_at_surge = 5"),
+			"the gulag closing at a surge there is not read");
+		/* (a surge on a stage the file does not have) */
+		CHECK(glassed_reads_with(text, "surge_stages = [1, 3, 5, 7]", "surge_stages = [1, 3, 5, 7, 6]"),
+			"a surge on a stage it has refused");
+		CHECK(!glassed_reads_with(good, "map = \"b30\"", "surge_stages = [1]\nmap = \"b30\""),
+			"a surge on a stage the file has not read");
+		return 0;
+	}
+	/* Royale's b30: its config and hash what master's are (Glassed's work
+	changed neither: the hash is compared between host and client), and
+	Glassed's keys none; a Glassed game's hash goes on through its keys */
+	CASE("royale-hash")
+	{
+		static struct royale_map_config glassed_read;
+		struct royale_glassed_config keys;
+		char const *royale_text = b30_text(FALSE);
+		char const *glassed_text = b30_text(TRUE);
+		unsigned long hash;
+
+		CHECK(royale_text && royale_map_config_parse(royale_text, &config), "Royale's b30 refused");
+		hash = royale_map_config_hash(&config);
+		CHECK(hash == ROYALE_B30_HASH, "Royale's b30 hashes to %08lx, not master's %08lx", hash,
+			(unsigned long)ROYALE_B30_HASH);
+		CHECK(royale_map_config_parse_glassed(royale_text, &glassed_read, &keys) &&
+			!memcmp(&glassed_read, &config, sizeof(config)) && keys.beam_shape == ROYALE_BEAM_LINE &&
+			keys.surge_stages == 0 && keys.gulag_closes_at_surge == 0 && keys.ring_distance == 0.0f,
+			"Royale's b30 read otherwise with Glassed's keys looked for");
+		CHECK(glassed_text && royale_map_config_parse_glassed(glassed_text, &config, &keys), "Glassed's b30 refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&config), &keys) != royale_map_config_hash(&config),
+			"Glassed's keys left out of a Glassed game's hash");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
