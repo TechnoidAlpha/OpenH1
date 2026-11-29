@@ -2215,11 +2215,19 @@ static float platform_refresh_rate(void)
 #endif
 }
 
+static float platform_vrr_margin(void);
+
+/* the frames a second the game is paced to (display.dynamic_resolution's
+target): the display's refresh rate, or display.max_fps where that is lower;
+with VRR on, VRR's own cap under the refresh rate (frame_interval_ns), which
+the frames come at, not the refresh rate they never reach */
 float platform_frame_rate_target(void)
 {
 	float refresh = platform_refresh_rate() > 0.0f ? platform_refresh_rate() : 60.0f;
 	long maximum = config_integer("display.max_fps");
 
+	if (platform_vrr() && refresh > platform_vrr_margin())
+		refresh -= platform_vrr_margin();
 	return maximum > 0 && (float)maximum < refresh ? (float)maximum : refresh;
 }
 
