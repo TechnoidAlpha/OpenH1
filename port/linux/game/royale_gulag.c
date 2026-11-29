@@ -364,8 +364,9 @@ static boolean royale_gulag_host(
 
 /* the gulag takes new players (royale_gulag.h): Royale's in insertion and
 play, closing for the endgame; Glassed's from the drop until its closing
-surge starts (royale_beam_gulag_closed), whatever the squads left. The line
-still plays out */
+surge starts (royale_beam_gulag_closed), whatever the squads left (glassed:
+a Glassed game whose fire is a ring with surges; a file with none plays
+Royale's rule, or the gulag would never close). The line still plays out */
 boolean royale_gulag_open_rule(
 	boolean have_arena,
 	enum royale_phase phase,
@@ -383,8 +384,10 @@ boolean royale_gulag_open_rule(
 static boolean royale_gulag_open(
 	void)
 {
-	return royale_gulag_open_rule(royale_gulag.have_arena, royale_phase(), royale_glassed(),
-		royale_beam_gulag_closed());
+	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+
+	return royale_gulag_open_rule(royale_gulag.have_arena, royale_phase(),
+		glassed && glassed->beam_shape == ROYALE_BEAM_RING && glassed->surge_stages != 0, royale_beam_gulag_closed());
 }
 
 static long royale_gulag_living_unit(
