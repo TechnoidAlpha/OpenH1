@@ -636,7 +636,32 @@ enum
 {
 	XGPU_DYNAMIC_LIGHTS_ENVIRONMENT = 1,
 	XGPU_DYNAMIC_LIGHTS_MODEL,
+	/* the ray-traced lighting's light grid (XGPU_LT_GRID_*): a transparent
+	draw of the 3D view that reflects light (alpha blended, no emitter's or
+	reflection's tag: xgpu_manifest.c's xgpu_draw_lt_grid), its colour the
+	light there times its own, in place of the light its texture assumes
+	(none of the enhanced dynamic lights' own: not "lit by the dynamic
+	lights" anywhere else) */
+	XGPU_DYNAMIC_LIGHTS_GRID,
 };
+
+/* the ray-traced lighting's light grid (xgpu_vulkan_lt_indirect.c,
+lt/indirect.glsl's GRID; read by xgpu_spirv.c's lt_grid_light): the light
+at points of the view's frustum, cells ("froxels") WIDTH x HEIGHT across
+the view's window and DEPTH slices of its view distance (the distance along
+its axis, 1 / gl_FragCoord.w), spaced evenly in its logarithm from the
+camera's near clip to its far one. A cell holds the irradiance a plane there
+has, over its normal n, as E(n) ~ e0 + e1 . n (e1 of the luminance, the
+colour e0's): e0 the mean over every n (a particle's light, a medium's
+in-scattering), e1 its first moment. An RGBA32F image twice WIDTH wide, the
+slices one above the other (HEIGHT rows each): a cell's (e0, 1: a grid's
+cell, the stand-in's 0) at x, its (e1, the frames counted) at x + WIDTH;
+then one row of the view: texel 0 its window's corners in its target's
+pixels, texel 1 the near and far clip */
+#define XGPU_LT_GRID_WIDTH 160
+#define XGPU_LT_GRID_HEIGHT 90
+#define XGPU_LT_GRID_DEPTH 64
+#define XGPU_LT_GRID_ROWS (XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH + 1)
 
 /* the uniform block, as std140 lays it out: [0] the grid's middle (the
 camera) and the light count, [1] each axis's cells a doubling of the offset

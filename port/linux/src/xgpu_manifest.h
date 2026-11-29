@@ -206,6 +206,9 @@ struct xgpu_draw_facts
 	(PSTextureModes' PROJECT2D of a 2D texture: the lightmap pass's
 	lightmap), filtered linearly where the front end knows its filter */
 	int smooth_lightmaps, lightmap_stage;
+	/* the ray-traced lighting's light grid lights it (xgpu_draw_lt_grid,
+	with the pass on) */
+	int lt_grid;
 };
 
 /* what the facts make of the pipeline (xgpu_backend.h's XGPU_LIGHTING_*,
@@ -222,8 +225,25 @@ struct xgpu_draw_derived
 
 /* the pipeline the facts give a draw, lit as the settings light it, or
 (unlit: where the backend could not make that) lit by none of the shaders'
-lighting; returns whether it is lit (a lighting not XGPU_LIGHTING_NONE) */
+lighting; returns whether it is lit (a lighting not XGPU_LIGHTING_NONE, or the
+ray-traced lighting's light grid: XGPU_DYNAMIC_LIGHTS_GRID) */
 int xgpu_draw_derive(const struct xgpu_draw_facts *facts, int unlit, struct xgpu_draw_derived *derived);
+/* the game renderer's draw categories (source/rasterizer/rasterizer.h's
+_rasterizer_profile_*, halo_hdr_category: port/linux/game/render_enumerate.c
+checks they are these) that hold the 3D view's transparents */
+#define XGPU_DRAW_CATEGORY_DECALS_PRIMARY 9
+#define XGPU_DRAW_CATEGORY_DECALS_SECONDARY 10
+#define XGPU_DRAW_CATEGORY_TRANSPARENTS 16
+#define XGPU_DRAW_CATEGORY_WATER 19
+#define XGPU_DRAW_CATEGORY_DECALS_WATER 20
+#define XGPU_DRAW_CATEGORY_QUEUED_TRANSPARENTS 22
+/* whether a draw of the 3D view (view; its category, its tag's kind:
+xgpu_hdr.h's HALO_HDR_KIND_*) is lit by the ray-traced lighting's light grid
+(xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID) where the pass is on: a transparent
+that reflects light (alpha blended over what is behind it: its blend
+enabled, its factors xgpu_backend.h's), not an emitter, a filter, a
+reflection or the first-person weapon's */
+int xgpu_draw_lt_grid(int blend, int source, int destination, int operation, int category, int view, int kind);
 
 /* the settings a manifest's draw is derived under: the targets' samples (1,
 or display.anti_aliasing's multisampling's), display.hdr on, each pixel lit

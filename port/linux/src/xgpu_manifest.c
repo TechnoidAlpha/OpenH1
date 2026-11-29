@@ -747,6 +747,28 @@ const struct xgpu_manifest_vertex_program *xgpu_manifest_vertex_program(const st
 
 /* ---------- a draw's pipeline under the settings */
 
+int xgpu_draw_lt_grid(int blend, int source, int destination, int operation, int category, int view, int kind)
+{
+	/* (no light of its own, nor a reflection's, nor the HUD's, nor the
+	first-person weapon's parts: its glows, numbers and meters) */
+	const int unlit_kinds = HALO_HDR_KIND_FIRST_PERSON | HALO_HDR_KIND_NUMERIC | HALO_HDR_KIND_METER |
+		HALO_HDR_KIND_SPECULAR | HALO_HDR_KIND_HUD_GLOW | HALO_HDR_KIND_LIGHT | HALO_HDR_KIND_SELF_ILLUMINATION |
+		HALO_HDR_KIND_EMITTER | HALO_HDR_KIND_EMITTER_FIRST_PERSON;
+
+	if (!view || (kind & unlit_kinds))
+		return 0;
+	if (category != XGPU_DRAW_CATEGORY_DECALS_PRIMARY && category != XGPU_DRAW_CATEGORY_DECALS_SECONDARY &&
+		category != XGPU_DRAW_CATEGORY_TRANSPARENTS && category != XGPU_DRAW_CATEGORY_WATER &&
+		category != XGPU_DRAW_CATEGORY_DECALS_WATER && category != XGPU_DRAW_CATEGORY_QUEUED_TRANSPARENTS)
+		return 0;
+	/* (a surface that reflects the light falling on it, over what is behind
+	it: Halo's alpha blend. Not an added light (add, alpha-multiply-add: an
+	emitter), nor a filter of what is behind (multiply, double multiply, the
+	component min and max), nor a subtraction) */
+	return blend && source == XGPU_BLEND_SOURCE_ALPHA && destination == XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA &&
+		operation == XGPU_BLEND_ADD;
+}
+
 int xgpu_draw_derive(const struct xgpu_draw_facts *facts, int unlit, struct xgpu_draw_derived *derived)
 {
 	memset(derived, 0, sizeof(*derived));
@@ -763,6 +785,15 @@ int xgpu_draw_derive(const struct xgpu_draw_facts *facts, int unlit, struct xgpu
 	derived->lightmap_cubic = (uint8_t)(facts->smooth_lightmaps && facts->lightmap_stage && facts->environment &&
 		!facts->immediate);
 	derived->lighting = XGPU_LIGHTING_NONE;
+	/* (the ray-traced lighting's light grid: a transparent draw that
+	reflects light and has no lighting of its own, xgpu_draw_lt_grid) */
+	if (!unlit && facts->lt_grid && !facts->lights && !facts->environment)
+	{
+		/* (lit: by the grid, whose pipeline the backend makes, else drawn
+		unlit as before, d3d8_device.c's pipeline_bind) */
+		derived->dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
+		return 1;
+	}
 	/* (lit for each pixel where display.per_pixel_lighting says, or the
 	enhanced lights reach it; a model they do not reach, without the
 	setting, lit for each vertex as the game lights it) */
@@ -918,6 +949,9 @@ int xgpu_manifest_derive(const struct xgpu_manifest_draw *draw, const struct xgp
 	facts.smooth_lightmaps = settings->smooth_lightmaps;
 	facts.lightmap_stage = ((key->pixel.texture_modes >> 10) & 0x1f) == 1 /* PROJECT2D */ &&
 		key->pixel.sampler_type[2] == _xgpu_sampler_2d;
+	/* (d3d8_device.c's: the ray-traced lighting's light grid) */
+	facts.lt_grid = settings->light_model && xgpu_draw_lt_grid(key->blend, key->blend_source, key->blend_destination,
+		key->blend_operation, context->hdr_category, context->hdr_view, context->hdr_kind);
 	lit = xgpu_draw_derive(&facts, unlit, &parts);
 	/* (its bytes, padding too: a draw's hash is of them) */
 	memcpy(derived, draw, sizeof(*derived));

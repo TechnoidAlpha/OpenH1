@@ -311,6 +311,10 @@ static struct
 	struct xgpu_vulkan_image *low_inputs, *low_guides, *full, *bound;
 	struct xgpu_vulkan_pipeline_description scale_down, scale_up;
 	int scale, scale_said;
+	/* the output's window corners (its pixels), the pass's own where it lights
+	at the output's resolution: the light grid's view row (the surfaces read
+	it by their gl_FragCoord, xgpu_vulkan_lt_indirect.c) */
+	int32_t output_corners[4];
 	/* (the forward table: this frame's rows, the flashlight's among them,
 	then the frame before's: the one light model's forward receivers' and
 	the denoiser's deterministic gradients', xgpu_vulkan_lt_table_halves) */
@@ -3051,6 +3055,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.params_size = sizeof(params);
 	indirect_frame.control_offset = offsetof(struct lt_params, control);
 	indirect_frame.rectangle = rectangle;
+	indirect_frame.output_corners = lt.output_corners;
 	indirect_frame.mode = mode;
 	indirect_frame.cap = params.control[0];
 	indirect_frame.start = start;
@@ -3386,6 +3391,8 @@ int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_worl
 		xgpu_vulkan_image_description(inputs)->height) : 1;
 
 	lt.scale = scale;
+	if (pass)
+		memcpy(lt.output_corners, pass->corners, sizeof(lt.output_corners));
 	if (scale > 1 && pass && cells && block && lt_scaled(inputs, pass, cells, block, scale))
 		return 1;
 	return lt_draw_at(inputs, pass, cells, block);

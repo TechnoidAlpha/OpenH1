@@ -601,6 +601,22 @@ static void hdr_programs(void)
 		emit(name, "display.hdr's self-illumination past white", xgpu_spirv_pixel_shader(&program, &options, &module),
 			&module);
 	}
+	/* (the ray-traced lighting's light grid: a transparent it lights,
+	xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID, xgpu_spirv.c's lt_grid_apply; alpha
+	tested too) */
+	for (tag = 0; tag < 2; tag++)
+	{
+		synthetic_base(&program);
+		synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+		program.dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
+		program.alpha_test = tag ? D3DCMP_GREATER : 0;
+		memset(&options, 0, sizeof(options));
+		options.input_samples = 1;
+		options.light_transport = TRUE;
+		snprintf(name, sizeof(name), "lt-grid%u", tag);
+		emit(name, "the ray-traced lighting's light grid's transparent", xgpu_spirv_pixel_shader(&program, &options,
+			&module), &module);
+	}
 }
 
 static void post_programs(void)

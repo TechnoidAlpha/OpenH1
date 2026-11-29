@@ -2849,6 +2849,22 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	draw.uniforms = stream.uniforms_range;
 	draw.dynamic = &stream.dynamic;
 	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0;
+	/* (the light grid's transparents: how many pipelines, said as they come
+	to the first few, checking: HALO_LT_GRID_LOG=1) */
+	if (stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && getenv("HALO_LT_GRID_LOG"))
+	{
+		static uint8_t *said;
+		static int count;
+
+		if ((said || (said = calloc(XGPU_STREAM_PIPELINES, 1))) && stream.pipeline_id < XGPU_STREAM_PIPELINES &&
+			!said[stream.pipeline_id])
+		{
+			said[stream.pipeline_id] = 1;
+			host_logf(HOST_LOG_WARN, "vulkan: light grid: pipeline %u lit by it (%d so far; blend %u, hdr %x)",
+				(unsigned)stream.pipeline_id, ++count, (unsigned)stream.definition->key.blend,
+				(unsigned)stream.definition->pixel_program.hdr);
+		}
+	}
 	draw.ambient_occlusion = stream.definition->pixel_program.ambient_occlusion != 0;
 	/* (display.rt_reflections: the ray-traced scene, built for the frame
 	before its first draw that traces it, and its hit set: the occlusion's
