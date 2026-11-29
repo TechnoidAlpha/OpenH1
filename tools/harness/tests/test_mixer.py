@@ -345,30 +345,40 @@ def test_listening_mode_default_is_the_mix_as_it_was():
 MASTER_FORCED_ON = ("static BOOL master_improved = FALSE;", "static BOOL master_improved = TRUE;")
 
 
-def _render_source(source, fault=None):
-    import array
+# mixer.c's "render" (the voices at each rate, then a scene's whole mix) as the mixer before the improved master
+# stage made it (master 3eef65ef8's dsound_sdl.c through its own mixer.c, given the same "render [channels] [hrtf]"),
+# a SHA-256 of its floats in the game's 32-bit x86 ABI: stereo and 5.1, the 3D voices panned and through the HRTF
+XBOX_MIX_BEFORE = {
+    "stereo": "24d5fe4a7ce500b133128f2aedf6f796e12796f3b5fc0d1fbbd554c605deee38",
+    "stereo-hrtf": "b449a89b983b27b5e5d8f064b8a0a6c9388e00518eb78723b5e2a6406f191d2e",
+    "5.1": "9e98a009b89e3b04e527c8b5c62f369d3cc036455c5b15edc905c40d63337b36",
+    "5.1-hrtf": "c3a6d059216e38b1cc4f4fc156e2b73675c321ca10556cd99dcec5e9cde07986",
+}
+XBOX_MIX_ARGUMENTS = {"stereo": [], "stereo-hrtf": ["2", "hrtf"], "5.1": ["6"], "5.1-hrtf": ["6", "hrtf"]}
+
+
+def _render_digest(layout, fault=None):
+    import hashlib
     import subprocess
 
-    result = subprocess.run([str(build("mixer", generated(source=source, fault=fault))), "render"],
+    result = subprocess.run([str(build("mixer", generated(fault=fault))), "render", *XBOX_MIX_ARGUMENTS[layout]],
                             capture_output=True, timeout=120, check=True)
-    return array.array("f", result.stdout)
+    assert result.stdout, "render wrote nothing"
+    return hashlib.sha256(result.stdout).hexdigest()
 
 
-def test_xbox_presentation_is_the_mix_as_it_was():
+@pytest.mark.parametrize("layout", sorted(XBOX_MIX_BEFORE))
+def test_xbox_presentation_is_the_mix_as_it_was(layout):
     """audio.propagation "xbox" without night: the voices and a scene's whole mix the same to the bit as the mixer
-    before the improved master stage (MASTER_BASELINE_SOURCE, or the stage's lines taken out of this one is not
-    possible, so the test needs the earlier file); forced on, the mix differs and keeps under its ceiling"""
-    import os
+    before the improved master stage (XBOX_MIX_BEFORE); forced on, the mix differs (the control: the digest sees
+    it). The digests are the 32-bit x86 ABI's (another ABI's floats round otherwise)"""
+    import harness
 
-    baseline = os.environ.get("MASTER_BASELINE_SOURCE")
-    if not baseline:
-        pytest.skip("MASTER_BASELINE_SOURCE: the dsound_sdl.c before the improved master stage")
-    before = _render_source(Path(baseline).read_text(encoding="latin-1"))
-    now = _render(None)
-    assert len(before) == len(now) > 0
-    assert now.tobytes() == before.tobytes(), "the Xbox presentation's mix changed"
-    forced = _render(MASTER_FORCED_ON)
-    assert forced.tobytes() != now.tobytes(), "the improved master stage forced on changes nothing: the test is blind"
+    if harness.NATIVE_64_BIT:
+        pytest.skip(harness.NEEDS_32_BIT_ABI + ": the earlier mix's digests are its")
+    assert _render_digest(layout) == XBOX_MIX_BEFORE[layout], "the Xbox presentation's mix changed"
+    assert _render_digest(layout, MASTER_FORCED_ON) != XBOX_MIX_BEFORE[layout], \
+        "the improved master stage forced on changes nothing: the test is blind"
 
 
 # the stereo spread left out (every placed stereo voice mixed to one, as before audio.stereo_spread)

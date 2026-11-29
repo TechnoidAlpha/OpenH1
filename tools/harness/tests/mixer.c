@@ -54,7 +54,8 @@ signals:
 	- a voice's changes (its volume, pitch, low passes, room send, place
 	  through the pan, the HRTF and 5.1, Doppler shift and the HRTF's
 	  crossfade) the same whatever frames each mix has.
-"render" writes voices at each rate and a scene's whole mix as raw floats,
+"render [channels] [hrtf]" writes voices at each rate and a scene's whole mix (on 2
+or 6 channels, its 3D voices panned or through the HRTF) as raw floats,
 "render-stereo <spread>" placed and unplaced stereo voices at that spread
 (test_mixer.py compares the resampler adding four taps at a time with it
 adding tap by tap), "metrics" prints the figures, "bench" times a game's
@@ -4526,15 +4527,26 @@ limiter left nothing to do on the LFE */
 			}
 		}
 		/* and a scene's whole mix, reverb and limiter, its voices out of
-		earshot coming into it halfway */
+		earshot coming into it halfway ("render [channels] [hrtf]": on 2 or
+		6 output channels, its 3D voices through the HRTF or panned) */
+		if (argc > 2)
+			output_channels = strtoul(argv[2], NULL, 0) == 6 ? 6 : 2;
+		if (argc > 3 && !strcmp(argv[3], "hrtf"))
+		{
+			hrtf_initialize();
+			hrtf_enabled = TRUE;
+		}
 		scene(24, 8, TRUE, 3.0);
 		for (index = 0; index < 2 * OUTPUT_RATE / CHUNK; index++)
 		{
+			static float wide[CHUNK * 6];
+
 			if (index == OUTPUT_RATE / CHUNK)
 				scene_approach();
-			mix(mixed, CHUNK, TRUE);
-			fwrite(mixed, sizeof(float), CHUNK * 2, stdout);
+			mix(wide, CHUNK, TRUE);
+			fwrite(wide, sizeof(float), CHUNK * output_channels, stdout);
 		}
+		(void)mixed;
 		return 0;
 	}
 	/* the hand-off: while a game thread holds the voices' lock (set aside by
