@@ -96,11 +96,18 @@ the Xbox. Halo Custom Edition maps' sounds, converted when they load
 (port/linux/game/custom_edition_sounds.c), and those of sound tags loaded
 over a map's by mods (mod_sounds.c), are longer than the Xbox maps' and fill it (a
 campaign map's dialogue and music did, "SOUND CACHE BLOWN" in debug.txt).
-The desktop builds' cache is 16 MB (the x86-64 guest's too); the AArch64
-guests keep the Xbox's, as an Xbox map fills a larger one before it lets
-go of a sound, and its size is the same for every map. */
+The desktop builds' cache is 16 MB (the x86-64 guest's too, and the Mac's);
+the other AArch64 guests keep the Xbox's, as an Xbox map fills a larger one
+before it lets go of a sound, and its size is the same for every map. The
+Mac's is the desktops' as its texture cache is: the caches are placed first
+and the map's geometry below them, so that with the same sizes a stock
+map's geometry is where it is on Linux, and the shipped records of the
+maps' preparation (made on Linux, render_prepared.c), which keep its
+vertices by their address, play there. With the Xbox's 4 MB every draw of
+them was 12 MB off, not found: each stock map was walked as it loaded, and
+each later structure in play. */
 
-#if defined(HALO_GUEST) && defined(__aarch64__)
+#if defined(HALO_GUEST) && defined(__aarch64__) && !(defined(HALO_MACOS) && !defined(HALO_IOS))
 #define HALO_PORT_SOUND_CACHE_SIZE 0x400000 /* (0x400000) */
 #else
 #define HALO_PORT_SOUND_CACHE_SIZE 0x1000000 /* (0x400000) */
