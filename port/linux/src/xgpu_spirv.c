@@ -2220,6 +2220,7 @@ static unsigned int lt_e1_add(struct module *m, struct pixel_state *state, unsig
 	unsigned int p, unsigned int n);
 static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *state, unsigned int cube);
 static BOOL lt_reflection_traced(const struct pixel_state *state);
+static BOOL lt_reflection_pass_model(const struct pixel_state *state);
 static BOOL lt_reflection_inline(const struct pixel_state *state);
 static void lt_table_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_forward_skips(struct module *m, struct pixel_state *state, unsigned int light);
@@ -6400,7 +6401,9 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		{
 			/* (the shine, lt_ggx: a model with a reflection, by its roughness
 			map's roughness, else LT_MODEL_ROUGHNESS) */
-			if (state.lt_table && shine_variable)
+			/* (a model reading the pass's reflection: its shine is the
+			pass's, in that reflection, lt/indirect.glsl's direct_specular) */
+			if (state.lt_table && shine_variable && !lt_reflection_pass_model(&state))
 			{
 				unsigned int to_eye = fsub(&m, 3, xyz(&m, dynamic_light(&m, 0, constant_int(&m, 0))), p);
 				unsigned int roughness = state.roughness ? fmax_scalar(&m, 1, state.roughness, LT_MODEL_ROUGHEST_SMOOTH) :
@@ -7229,28 +7232,6 @@ static unsigned int rt_hit_texel(struct module *m, unsigned int slot_word, unsig
 	operands[2] = IMAGE_OPERANDS_LOD;
 	operands[3] = constant_float(m, level);
 	return op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
-}
-
-/* the one light model's reflection colour (~/dev/rt2-realtime-design.md
-section 10, "Reflection colour"): a traced reflection is the scene's light,
-and Halo's cube map carries, besides its fake scene, the material's own hue
-(an Elite's armour's blue-violet, the Covenant's metals): its chroma, the
-whole map's mean (its smallest level) over that mean's luminance, tints the
-traced light as a metal's F0 colour would, the luminance left to the scene.
-A grey cube map tints nothing. As GLSL:
-vec3 mean = textureLod(cube, vec3(0, 0, 1), 16.0).rgb;
-return clamp(mean / max(dot(mean, vec3(0.2126, 0.7152, 0.0722)), 1e-3), 0.0, 4.0) */
-static unsigned int lt_reflection_chroma(struct module *m, struct pixel_state *state)
-{
-	unsigned int operands[4], mean;
-
-	operands[0] = texture_load(m, state, 3);
-	operands[1] = constant_vector(m, 3, (const float[]){ 0.0f, 0.0f, 1.0f });
-	operands[2] = IMAGE_OPERANDS_LOD;
-	operands[3] = constant_float(m, 16.0f);
-	mean = xyz(m, op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands));
-	return fclamp(m, 3, fdiv(m, 3, mean, splat(m, 3, fmax_scalar(m, 1, fdot(m, mean,
-		constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f })), 1.0e-3f))), 0.0f, 4.0f);
 }
 
 /* a model's traced reflection with the one light model (~/dev/rt2-realtime-
@@ -10125,7 +10106,22 @@ RT_REFLECTION_ROUGHEST keeps its cube map) and takes the lights' shine
 (lt_ggx) on top; the glass and water keep their cube maps */
 static BOOL lt_reflection_traced(const struct pixel_state *state)
 {
-	return state->rt_reflection && state->program->rt_reflection == XGPU_RT_REFLECTION_STRUCTURE;
+	return state->rt_reflection && (state->program->rt_reflection == XGPU_RT_REFLECTION_STRUCTURE ||
+		lt_reflection_pass_model(state));
+}
+
+/* whether a model's reflection is the pass's (lt_reflection_traced): a
+model the pre-pass drew, which reads the pass's light at its own pixel
+(display.rt_bounce's binding, lt_e1_add: its pixel its own surface, the
+twin's guides there its own), and so its reflection there too, traced from
+those guides and lit by the pass's live light like the structure's
+(lt/indirect.glsl's reflection_radiance), the cube map only where the rays
+leave the scene. Not a forward receiver (state->lt_forward: the first-person
+weapon, a blended pass), whose pixel can be the surface behind it */
+static BOOL lt_reflection_pass_model(const struct pixel_state *state)
+{
+	return lt_e1_on() && state->rt_reflection && state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL &&
+		!state->lt_forward && state->rt_bounce && state->frag_coord;
 }
 
 /* whether a reflection's texel is display.rt_reflections' own mirror ray
@@ -10141,7 +10137,7 @@ static BOOL lt_reflection_inline(const struct pixel_state *state)
 		return FALSE;
 	if (!lt_e1_on())
 		return TRUE;
-	return state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL;
+	return state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state);
 }
 
 /* HALO_LT_E1's reflections (~/dev/rt2-realtime-design.md section 1.4;
@@ -10182,9 +10178,11 @@ static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *st
 	operands[3] = constant_int(m, 0);
 	s = op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
 	linear = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, cube), 0.0f), constant_splat(m, 3, 2.2f));
-	/* (the traced light by the cube map's hue: lt_reflection_chroma) */
-	rgb = fadd(m, 3, fmul(m, 3, xyz(m, s), ext2(m, GLSL_POW, m->t_v3, lt_reflection_chroma(m, state),
-		constant_splat(m, 3, 2.2f))), fscale(m, 3, linear, fsub(m, 1, constant_float(m, 1.0f), extract(m, s, 3))));
+	/* (the traced light as it is: the cube map is not the scene's light,
+	only what a ray that leaves the scene shows; the material's own colour
+	and strength are the combiners' after, as the game masks, tints and
+	fresnels the cube map's texel) */
+	rgb = fadd(m, 3, xyz(m, s), fscale(m, 3, linear, fsub(m, 1, constant_float(m, 1.0f), extract(m, s, 3))));
 	rgb = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, rgb, 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
 	/* (HALO_RT_REFLECTIONS_VIEW=1: green by the hits' share, red the rest) */
 	if (rt_reflections_view() == 1)
