@@ -3847,34 +3847,50 @@ static char *config_read_file(const char *path, size_t *size)
 #endif
 }
 
+/* the whole file goes to "<path>.new", which is renamed over the old one
+once it is complete: a write cut short (a full disk, a crash, a lost power)
+leaves the last good file, not part of one (browser_favorites.c's file_write
+does the same) */
 static int config_write_file(const char *path, const char *text)
 {
-#ifdef HALO_GUEST
-	FILE *file = fopen(path, "wb");
+	char temporary[1104];
 	int written;
+#ifdef HALO_GUEST
+	FILE *file;
+#endif
 
+	if (snprintf(temporary, sizeof(temporary), "%s.new", path) >= (int)sizeof(temporary))
+		return 0;
+#ifdef HALO_GUEST
+	file = fopen(temporary, "wb");
 	if (!file)
 		return 0;
 	written = fwrite(text, 1, strlen(text), file) == strlen(text);
-	if (fclose(file) != 0 || !written)
-		return 0;
+	written = fclose(file) == 0 && written;
 #if !defined(HALO_ANDROID) && !defined(HALO_IOS)
-	/* (a dedicated server's holds its passwords: its user's to read alone;
-	the apps have none: server_mode.h's HALO_SERVER_BUILD) */
-	if (config_server_mode)
-		posix_server_private_file(path);
+	/* (a dedicated server's holds its passwords: its user's to read alone,
+	before it takes the file's name; the apps have none: server_mode.h's
+	HALO_SERVER_BUILD) */
+	if (written && config_server_mode)
+		posix_server_private_file(temporary);
 #endif
-	return 1;
-#elif !defined(HALO_ANDROID)
-	/* (a dedicated server's holds its passwords: its user's to read alone) */
-	if (!SDL_SaveFile(path, text, strlen(text)))
-		return 0;
-	if (config_server_mode)
-		posix_server_private_file(path);
-	return 1;
+	if (written)
+		written = rename(temporary, path) == 0;
+	if (!written)
+		remove(temporary);
 #else
-	return SDL_SaveFile(path, text, strlen(text));
+	written = SDL_SaveFile(temporary, text, strlen(text));
+#if !defined(HALO_ANDROID)
+	/* (a dedicated server's holds its passwords: its user's to read alone) */
+	if (written && config_server_mode)
+		posix_server_private_file(temporary);
 #endif
+	if (written)
+		written = SDL_RenamePath(temporary, path);
+	if (!written)
+		SDL_RemovePath(temporary);
+#endif
+	return written;
 }
 
 /* in the file's head: a setting the player has not set is written
