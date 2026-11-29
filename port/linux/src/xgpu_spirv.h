@@ -501,6 +501,11 @@ light) or XGPU_SPIRV_LT_KIND_FLASHLIGHT (the block's row of the view's
 flashlight, lit from its own row). Texel 6's w is 1 where texel 6's xyz is
 a gel's origin apart from the emitter (the flashlight's). */
 #define XGPU_SPIRV_BINDING_LT_TABLE 11
+/* the ray-traced lighting's light grid (xgpu.h's XGPU_LT_GRID_*: an
+RGBA32F image, a 1x1 of zeros where there is none: no light, nothing lit
+live), read by the draws XGPU_DYNAMIC_LIGHTS_GRID lights and the forward
+receivers (xgpu_spirv.c's lt_grid_light) */
+#define XGPU_SPIRV_BINDING_LT_GRID 12
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8
 #define XGPU_SPIRV_LT_SUN_ROW 128
 #define XGPU_SPIRV_LT_SUNS 8

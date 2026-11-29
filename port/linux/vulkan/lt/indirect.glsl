@@ -25,6 +25,26 @@
 //   the view, hidden).
 // SPEC_FINAL: the light the surfaces read's right half (xgpu_spirv.c's lt_reflection_texel): the specular
 //   radiance and the hits' share.
+// GRID (over the light grid's cells: xgpu.h's XGPU_LT_GRID_*, a texel a cell, the slices one above the other): the
+//   light at a point of the cell (jittered in it each frame) as the irradiance E(n) and E(-n) of the two faces of a
+//   plane there, n spread evenly over the sphere frame by frame: each face's direct light (hit_direct: the unified
+//   list, the suns), and one face's (the two in turn, frame by frame) indirect light: one cosine ray, as the bounce
+//   takes it (grid_indirect: the hit's albedo times its direct light and the live cache's light there; the dome where
+//   it leaves the scene; never the lightmap). E's moments over n are what the cell keeps: e0 = mean E (a particle's light, a
+//   medium's in-scattering: the pair's mean), e1 = 3 mean(lum(E) n) (E(n) ~ e0 + e1 . n, its first-order fit: 3/2
+//   the pair's difference along n). Counted like the bounce's
+//   history (1/n up to indirect[3].w frames) where the cell's point was in the grid the frame before (the previous
+//   camera's cell). A point behind the surface the pre-pass drew at its pixel is moved onto it (in front, by the
+//   ray's lift): what is drawn there lies on that surface or before it, never inside the wall. A cell wholly behind
+//   the farthest surface the pre-pass drew over its part of the window and its neighbours' (a pixel at each of the
+//   3x3 cells' middles: the cells a seen point's trilinear read can take), past the slice that holds it, is never lit: nothing drawn there is seen (the depth test hides it), and fog's in-scattering ends at
+//   the surface; it holds no light and no count. Every level with the pass on, the whole view (its slices from the
+//   near clip to the far one). Out: rgb e0 and a 1 (a grid's cell: the stand-in's 0); the second output e1 and the
+//   count.
+// GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image twice the cells' width): the left half
+//   GRID's first output (history_image), the right its second (reservoirs), and a last row of the view: texel 0 the
+//   output's window corners (indirect[3]: its pixels, which the surfaces' gl_FragCoord counts, where the pass lights
+//   at a reduced resolution too), texel 1 its near and far clip.
 
 #include "indirect_cache.glsl"
 
@@ -46,6 +66,12 @@
 // (with CACHE_RESOLVE: the slots' means this pass's samples alone: the warm-up, xgpu_vulkan_lt_indirect.c's
 // INDIRECT_WARM)
 #define CACHE_REPLACE 33554432
+#define GRID 67108864
+#define GRID_COPY 134217728
+// (xgpu.h's XGPU_LT_GRID_*)
+#define GRID_WIDTH 160
+#define GRID_HEIGHT 90
+#define GRID_DEPTH 64
 
 // the shader types (shaders.c's; xgpu_spirv.c's RT_REFLECTION_KIND_*)
 #define KIND_ENVIRONMENT 3u
@@ -900,10 +926,166 @@ vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
     return weights > 0.0 ? sum / weights : vec3(0.0);
 }
 
+// ---------- the light grid (GRID, GRID_COPY)
+
+// a cell's slice's view distance (along the eye's axis) at s slices from the near clip: near (far / near)^(s / D)
+float grid_distance(float s, float near, float far)
+{
+    return near * pow(far / near, s / float(GRID_DEPTH));
+}
+
+// a direction uniform over the sphere
+vec3 sphere_direction(vec2 xi)
+{
+    float z = 1.0 - 2.0 * xi.x, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * xi.y;
+    return vec3(r * cos(phi), r * sin(phi), z);
+}
+
+// the indirect light reaching a point in the open (a grid cell's) on a face of normal n, one cosine ray's sample,
+// as the bounce takes it: what the ray meets, its albedo times its direct light (hit_direct) and its indirect light
+// (hit_indirect: the live radiance cache's, the one place it is read), the dome where it leaves the scene. The
+// lightmap is no light here (an offline reference only)
+vec3 grid_indirect(vec3 p, vec3 n, ivec2 texel, inout uint h)
+{
+    vec3 d = cosine_direction(n, vec2(random(h), random(h)));
+    Hit hit = trace(p, d, SUN_REACH, -1, false, MASK_AO);
+    if (hit.attributes)
+        return hit.albedo * (hit_direct(hit, texel, 33.0, h) + hit_indirect(hit, texel, 34.0, h));
+    return !hit.hit && real_sky() ? dome_radiance() : vec3(0.0);
+}
+
+// GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
+vec4 grid_main(ivec2 texel, out vec4 moments)
+{
+    moments = vec4(0.0);
+    int column = texel.x, slice = texel.y / GRID_HEIGHT, row = texel.y - slice * GRID_HEIGHT;
+    uint h = seed(texel, 23u);
+    vec3 jitter = vec3(random(h), random(h), random(h));
+    float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+    vec2 screen = (vec2(column, row) + jitter.xy) / vec2(GRID_WIDTH, GRID_HEIGHT) * 2.0 - 1.0;
+    // (camera[1] one unit along the eye's axis: the ray's point at view distance z is the eye's plus it by z)
+    vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
+    // (behind every surface drawn over the cell's part of the window and its neighbours' (the cells a seen point's
+    // trilinear read about it can take) by more than its slice: hidden, not lit)
+    {
+        vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+        float farthest = 0.0;
+        for (int k = 0; k < 9 && farthest < far; k++)
+        {
+            vec2 at_screen = (vec2(column, row) + vec2(float(k % 3), float(k / 3)) - 0.5) /
+                vec2(GRID_WIDTH, GRID_HEIGHT) * 2.0 - 1.0;
+            ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+            uvec4 words = texelFetch(inputs, at, 0);
+            vec3 r = pass.camera[1].xyz + pass.camera[2].xyz * at_screen.x + pass.camera[3].xyz * at_screen.y;
+            // (no surface: the sky, as far as the far clip; else the surface's view distance)
+            farthest = max(farthest, (words.y & INPUT_PRESENT) != 0u ? uintBitsToFloat(words.z) / length(r) : far);
+        }
+        if (grid_distance(float(slice) - 1.0, near, far) > farthest)
+            return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    float z = grid_distance(float(slice) + jitter.z, near, far);
+    vec3 eye = pass.camera[0].xyz, p = eye + ray * z;
+    // (behind the surface the pre-pass drew at its pixel: onto it, in front)
+    {
+        vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+        ivec2 at = clamp(ivec2(low + (screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+        uvec4 words = texelFetch(inputs, at, 0);
+        float reach = length(ray) * z, drawn = uintBitsToFloat(words.z);
+        if ((words.y & INPUT_PRESENT) != 0u && reach > drawn)
+            p = eye + ray / length(ray) * max(drawn - ray_lift(eye + ray / length(ray) * drawn), 0.0);
+    }
+    // (the two faces of a plane there, n and -n, n spread evenly over the sphere frame by frame (a Fibonacci
+    // sphere's point by the frame, turned by the cell's own offset): each face's direct light and its indirect light
+    // as a bounce's hit has it (the radiance cache's there, else one cosine ray's path). The pair's mean is the
+    // light of either side alike (e0's estimate: half the sphere each, never a face turned from all the light), their
+    // difference along n e1's; one strong light gives every pair its light, where one face alone missed it half the
+    // time)
+    float index = mod(pass.history.y, 64.0) + 0.5, turn = random(h);
+    float cz = 1.0 - 2.0 * fract(index / 64.0 + turn), phi = 2.3999632 * index + 6.2831853 * random(h);
+    vec3 n = vec3(sqrt(max(1.0 - cz * cz, 0.0)) * vec2(cos(phi), sin(phi)), cz);
+    Hit here;
+    here.hit = true;
+    here.attributes = true;
+    here.t = 0.0;
+    here.p = p;
+    here.albedo = here.surface = here.glow = vec3(0.0);
+    here.owner = -1;
+    here.n = n;
+    vec3 front = hit_direct(here, texel, 31.0, h);
+    here.n = -n;
+    vec3 back = hit_direct(here, texel, 33.0, h);
+    // (the indirect light, smooth over the sphere, one face's a frame, the faces in turn: its mean over every
+    // normal the same, half the paths)
+    vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
+    here.n = side;
+    vec3 indirect = grid_indirect(p, side, texel, h);
+    if (any(isnan(front)) || any(isinf(front)))
+        front = vec3(0.0);
+    if (any(isnan(back)) || any(isinf(back)))
+        back = vec3(0.0);
+    if (any(isnan(indirect)) || any(isinf(indirect)))
+        indirect = vec3(0.0);
+    vec3 e = 0.5 * (front + back) + indirect;
+    vec3 e1 = 1.5 * (luminance_of(front) - luminance_of(back)) * n + 3.0 * luminance_of(indirect) * side;
+    // (the frame before's cell of this point: the previous camera's)
+    vec3 mean0 = vec3(0.0), mean1 = vec3(0.0);
+    float count = 0.0;
+    if ((pass.control.w & RESET) == 0 && pass.history.x != 0.0)
+    {
+        vec3 w = p - pass.previous[0].xyz, pf = pass.previous[1].xyz, pr = pass.previous[2].xyz, pu = pass.previous[3].xyz;
+        float along = dot(w, pf) / dot(pf, pf);
+        float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
+        if (along > pnear)
+        {
+            vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
+            vec3 cell = vec3((was + 1.0) * 0.5 * vec2(GRID_WIDTH, GRID_HEIGHT),
+                log(along / pnear) / log(pfar / pnear) * float(GRID_DEPTH));
+            if (all(greaterThanEqual(cell, vec3(0.0))) &&
+                all(lessThan(cell, vec3(GRID_WIDTH, GRID_HEIGHT, GRID_DEPTH))))
+            {
+                ivec2 q = ivec2(int(cell.x), int(cell.z) * GRID_HEIGHT + int(cell.y));
+                vec4 a = texelFetch(reservoirs, q, 0), b = texelFetch(reservoirs, q + ivec2(GRID_WIDTH, 0), 0);
+                if (a.w > 0.5)
+                {
+                    mean0 = a.rgb;
+                    mean1 = b.rgb;
+                    count = b.w;
+                }
+            }
+        }
+    }
+    count = min(count + 1.0, max(pass.indirect[3].w, 1.0));
+    mean0 += (e - mean0) / count;
+    mean1 += (e1 - mean1) / count;
+    moments = vec4(mean1, count);
+    return vec4(max(mean0, vec3(0.0)), 1.0);
+}
+
+// GRID_COPY's texel
+vec4 grid_copy(ivec2 texel)
+{
+    if (texel.y >= GRID_HEIGHT * GRID_DEPTH)
+        return texel.x == 0 ? pass.indirect[3] : texel.x == 1 ?
+            vec4(max(pass.camera[0].w, 1.0e-4), max(pass.camera[1].w, 2.0 * max(pass.camera[0].w, 1.0e-4)), 0.0, 0.0) :
+            vec4(0.0);
+    return texel.x < GRID_WIDTH ? texelFetch(history_image, texel, 0) :
+        texelFetch(reservoirs, texel - ivec2(GRID_WIDTH, 0), 0);
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     int flags = pass.control.w;
+    if ((flags & GRID) != 0)
+    {
+        result = grid_main(pixel, bounce_history);
+        return;
+    }
+    if ((flags & GRID_COPY) != 0)
+    {
+        result = grid_copy(pixel);
+        return;
+    }
     if ((flags & BOUNCE) != 0)
     {
         vec3 p, n;

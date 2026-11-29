@@ -36,6 +36,9 @@ struct xgpu_vulkan_lt_indirect_frame
 	const void *params;
 	size_t params_size, control_offset;
 	const int32_t *rectangle;
+	/* the output's window corners (its pixels: the pass's own unless it
+	lights at a reduced resolution): the light grid's view row */
+	const int32_t *output_corners;
 	/* XGPU_VULKAN_LT_* (xgpu_vulkan_lt.h); the count's cap; the count
 	started again; the last frame's inputs had */
 	int mode, cap, start, previous_valid;

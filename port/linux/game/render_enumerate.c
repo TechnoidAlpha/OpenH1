@@ -86,6 +86,14 @@ each structure's first sight, every model and effect).
 #include "structures/structure_visibility.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
+
+/* the 3D view's transparents' categories as port/linux/src/xgpu_manifest.h
+numbers them (XGPU_DRAW_CATEGORY_*: the ray-traced lighting's light grid
+lights them, xgpu_draw_lt_grid) */
+_Static_assert(_rasterizer_profile_environment_decals_primary == 9 &&
+	_rasterizer_profile_environment_decals_secondary == 10 && _rasterizer_profile_environment_transparents == 16 &&
+	_rasterizer_profile_water == 19 && _rasterizer_profile_environment_decals_water == 20 &&
+	_rasterizer_profile_queued_transparents == 22, "xgpu_manifest.h's XGPU_DRAW_CATEGORY_*");
 #include "cseries/cseries_windows.h"
 #include "cache/texture_cache.h"
 #include "menu_pictures.h"

@@ -7893,6 +7893,11 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	opaque, by the occlusion */
 	memset(&facts, 0, sizeof(facts));
 	facts.blend = pipeline_key.blend;
+	/* (the ray-traced lighting's light grid: a transparent of the 3D view
+	that reflects light, xgpu_draw_lt_grid; the manifest's derive alike) */
+	facts.lt_grid = lt_lights_pass_on() && xgpu_draw_lt_grid(pipeline_key.blend, pipeline_key.blend_source,
+		pipeline_key.blend_destination, pipeline_key.blend_operation, inputs.hdr_category, inputs.hdr_view,
+		inputs.hdr_kind);
 	facts.color = target_has_color;
 	facts.immediate = immediate != 0;
 	facts.packed_attributes = (uint32_t)pipeline_key.packed_attributes;

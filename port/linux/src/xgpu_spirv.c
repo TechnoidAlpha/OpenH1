@@ -573,6 +573,25 @@ static unsigned int construct4(struct module *m, unsigned int x, unsigned int y,
 	return construct(m, 4, components);
 }
 
+static unsigned int construct2(struct module *m, unsigned int x, unsigned int y)
+{
+	unsigned int components[2];
+
+	components[0] = x;
+	components[1] = y;
+	return construct(m, 2, components);
+}
+
+static unsigned int construct3(struct module *m, unsigned int x, unsigned int y, unsigned int z)
+{
+	unsigned int components[3];
+
+	components[0] = x;
+	components[1] = y;
+	components[2] = z;
+	return construct(m, 3, components);
+}
+
 /* a scalar smeared over count components, as GLSL's vecN(x) */
 static unsigned int splat(struct module *m, int count, unsigned int scalar)
 {
@@ -2200,6 +2219,8 @@ struct pixel_state
 	variable, 0 none made yet; and whether the sky is open straight above
 	the receiver there (a float variable, 1 or 0) */
 	unsigned int lt_live, lt_open;
+	/* the ray-traced lighting's light grid (lt_grid_declare: 0 none) */
+	unsigned int lt_grid;
 };
 
 /* display.rt_bounce (below) */
@@ -2226,6 +2247,11 @@ static void lt_table_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_forward_skips(struct module *m, struct pixel_state *state, unsigned int light);
 static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
 	unsigned int p, unsigned int n, unsigned int shaded);
+static void lt_grid_declare(struct module *m, struct pixel_state *state);
+static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live);
+static unsigned int lt_grid_apply(struct module *m, struct pixel_state *state, unsigned int result);
+static int lt_grid_view(void);
+static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
 static unsigned int lt_forward_light(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n,
 	unsigned int shaded, BOOL environment);
 
@@ -6149,7 +6175,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	/* (the one light model's forward receiver: lit by the dynamic lights,
 	with no pass light of its own, nor a twin or an effect: xgpu_spirv.h's
 	XGPU_SPIRV_BINDING_LT_TABLE) */
-	lt_forward = lt_shader_on && program->dynamic_lights && !world_sampled && !world_inputs && !occluder && !effect;
+	lt_forward = lt_shader_on && program->dynamic_lights && program->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID &&
+		!world_sampled && !world_inputs && !occluder && !effect;
 
 	memset(&state, 0, sizeof(state));
 	state.program = program;
@@ -6221,7 +6248,11 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	{
 		state.lt_forward = TRUE;
 		lt_table_declare(&m, &state);
+		lt_grid_declare(&m, &state);
 	}
+	/* (a transparent the light grid lights: lt_grid_apply) */
+	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && !world_inputs && !occluder)
+		lt_grid_declare(&m, &state);
 	/* (the one light model's shine on a model with a reflection, lt_ggx: the
 	pass's light table read by the pre-pass's models too) */
 	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_MODEL && program->per_pixel_lighting &&
@@ -6704,6 +6735,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		result = select_n(&m, 4, compare(&m, OP_F_ORD_GREATER_THAN, extract(&m, d0, 3), constant_float(&m, 0.0f)),
 			vec4_of(&m, xyz(&m, d0), constant_float(&m, 1.0f)), constant_v4(&m, 1.0f, 0.0f, 1.0f, 1.0f));
 	}
+	/* (the ray-traced lighting's light grid: a transparent that reflects
+	light, lit by the light there, lt_grid_apply) */
+	if (state.lt_grid && !state.lt_forward)
+		result = lt_grid_apply(&m, &state, result);
 	/* (debug.world_ao_view: the occlusion found in the world, in grey) */
 	if (world && (program->ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD_VIEW))
 		result = vec4_of(&m, splat(&m, 3, state.occlusion), constant_float(&m, 1.0f));
@@ -10077,29 +10112,191 @@ static unsigned int lt_forward_skips(struct module *m, struct pixel_state *state
 		compare(m, OP_F_ORD_LESS_THAN_EQUAL, kind, constant_float(m, -1.5f))));
 }
 
-/* the forward receiver's light (lt_forward_light) added to lit (the game's
-lights' result, gamma) as lt_e1_add adds the pass's, by tint (linear; 0: by
-1, a model's), as GLSL:
-pow(max(pow(max(lit, 0.0), vec3(2.2)) + light * tint, 0.0), vec3(1.0 / 2.2)) */
+/* the forward receiver's light added to lit (the game's lights' result,
+gamma) as lt_e1_add adds the pass's: the light grid's at its point by its
+shaded normal (lt_grid_light: the pass's direct light and its bounce, the
+one light model's every light), by tint (linear; 0: by 1, a model's), the
+game's own light left out as the pass's whole light leaves it out (where
+there is no grid yet, a 1x1 of zeros: the game's as it is). The shine of the
+pass's lights (lt_forward_light's spec) is summed there where the draw has
+one. As GLSL:
+pow(max(pow(max(lit, 0.0), vec3(2.2)) * (grid ? 0.0 : 1.0) + light * tint, 0.0), vec3(1.0 / 2.2)) */
 static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
 	unsigned int p, unsigned int n, unsigned int shaded)
 {
-	unsigned int light;
+	unsigned int light, grid;
 
 	if (!state->lt_forward)
 		return lit;
+	if (state->lt_spec)
+		(void)lt_forward_light(m, state, p, n, shaded, tint != 0);
+	light = lt_grid_light(m, state, shaded, &grid);
+	if (lt_grid_view())
+		return lt_grid_view_colour(m, light, grid);
+	/* (the camera's light curve, as lt_e1_add's where the pass's light is
+	the whole light) */
+	light = lt_light_curve(m, light, grid);
 	/* (tint: the structure's; none, a model's) */
-	light = lt_forward_light(m, state, p, n, shaded, tint != 0);
-	/* (the camera's light curve lit live, as lt_e1_add's) */
-	light = lt_light_curve(m, light, load(m, m->t_bool, state->lt_live));
 	if (tint)
 		light = fmul(m, 3, light, tint);
-	/* (a level lit live: the game's own light here, the lightmap's or a
-	model's lighting from it, left out; the sky's in light: lt_forward_sky) */
-	lit = select_n(m, 3, load(m, m->t_bool, state->lt_live), fscale(m, 3, lit,
-		fsub(m, 1, constant_float(m, 1.0f), load(m, m->t_float, state->lt_open))), lit);
+	lit = select_n(m, 3, grid, constant_splat(m, 3, 0.0f), lit);
 	return ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, fadd(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, lit, 0.0f),
 		constant_splat(m, 3, 2.2f)), light), 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
+}
+
+/* ---------- the ray-traced lighting's light grid (xgpu.h's XGPU_LT_GRID_*;
+filled by xgpu_vulkan_lt_indirect.c, lt/indirect.glsl's GRID)
+
+A draw reads the cell its pixel is in: across, its place in the view's
+window (gl_FragCoord.xy, the grid's view row's corners); in depth, its
+view distance 1 / gl_FragCoord.w (any perspective projection's w is the
+distance along the eye's axis: the first-person weapon's too, which shares
+the view's eye and axis) on the slices' logarithmic scale between the near
+and far clip. Trilinear between the 8 cells about it (two texel fetches
+each: e0 and live, e1). As GLSL:
+
+vec4 view = texelFetch(grid, ivec2(0, ROWS - 1), 0), clip = texelFetch(grid, ivec2(1, ROWS - 1), 0);
+vec3 cell = vec3((gl_FragCoord.xy - view.xy) / max(view.zw - view.xy, 1) * vec2(W, H),
+    log2(max(1 / gl_FragCoord.w, near) / near) / log2(far / near) * D) - 0.5;
+cell = clamp(cell, 0, (W, H, D) - 1); i = floor(cell), f = cell - i;
+for each corner c: a = texelFetch(grid, ivec2(c.x, c.z * H + c.y)), b at c.x + W: e0 a.rgb, live a.a, e1 b.rgb
+  summed by weight;
+E = e0 * max(1 + dot(e1, n) / max(lum(e0), 1e-6), 0) (n: none, e0 alone); live: the sum's over 0.5 */
+static void lt_grid_declare(struct module *m, struct pixel_state *state)
+{
+	if (state->lt_grid)
+		return;
+	state->lt_grid = variable(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), STORAGE_UNIFORM_CONSTANT, "lt_grid");
+	decorate1(m, state->lt_grid, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_OCCLUSION);
+	decorate1(m, state->lt_grid, DECORATION_BINDING, XGPU_SPIRV_BINDING_LT_GRID);
+	if (!state->frag_coord)
+	{
+		state->frag_coord = variable(m, m->t_v4, STORAGE_INPUT, "gl_FragCoord");
+		decorate1(m, state->frag_coord, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD);
+	}
+}
+
+/* a texel of the grid (raw: its image), x and y ints clamped to its size
+(the 1x1 stand-in's zeros: no light, not live) */
+static unsigned int lt_grid_fetch(struct module *m, unsigned int raw, unsigned int size, unsigned int x, unsigned int y)
+{
+	unsigned int operands[4], last = op2(m, OP_I_SUB, m->t_iv2, size, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+		(unsigned int[]){ constant_int(m, 1), constant_int(m, 1) }));
+
+	operands[0] = raw;
+	operands[1] = ext2(m, GLSL_S_MIN, m->t_iv2, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ x, y }), last);
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_int(m, 0);
+	return op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
+}
+
+/* HALO_LT_GRID_VIEW=1 (checking): the draws the grid lights show what they
+read of it, as gamma colour: red where they find no grid, else green e0's
+luminance (the pass's units, 1 white) and blue the cell's slice (0 to 1, near
+to far) */
+static int lt_grid_view(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("HALO_LT_GRID_VIEW") && atoi(getenv("HALO_LT_GRID_VIEW")) == 1;
+	return on;
+}
+
+static unsigned int lt_grid_view_slice;
+
+static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live)
+{
+	static const int cells[3] = { XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH };
+	unsigned int image, raw, size, frag, view, clip, low, span, across, near, far, depth, cell, base, f, e0, e1, alive;
+	unsigned int corner[2][3], weight[2][3];
+	int axis, k;
+
+	lt_grid_declare(m, state);
+	image = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->lt_grid);
+	raw = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &image);
+	size = image_size(m, raw, m->t_iv2);
+	frag = load(m, m->t_v4, state->frag_coord);
+	view = lt_grid_fetch(m, raw, size, constant_int(m, 0), constant_int(m, XGPU_LT_GRID_ROWS - 1));
+	clip = lt_grid_fetch(m, raw, size, constant_int(m, 1), constant_int(m, XGPU_LT_GRID_ROWS - 1));
+	low = construct2(m, extract(m, view, 0), extract(m, view, 1));
+	span = fmax_scalar(m, 2, fsub(m, 2, construct2(m, extract(m, view, 2), extract(m, view, 3)), low), 1.0f);
+	across = fmul(m, 2, fdiv(m, 2, fsub(m, 2, xy(m, frag), low), span),
+		constant_vector(m, 2, (const float[]){ (float)XGPU_LT_GRID_WIDTH, (float)XGPU_LT_GRID_HEIGHT }));
+	near = fmax_scalar(m, 1, extract(m, clip, 0), 1.0e-4f);
+	far = ext2(m, GLSL_F_MAX, m->t_float, extract(m, clip, 1), fmul(m, 1, near, constant_float(m, 2.0f)));
+	depth = fdiv(m, 1, constant_float(m, 1.0f), fmax_scalar(m, 1, extract(m, frag, 3), 1.0e-12f));
+	depth = fmul(m, 1, fdiv(m, 1, ext1(m, GLSL_LOG2, m->t_float, fdiv(m, 1, ext2(m, GLSL_F_MAX, m->t_float, depth, near),
+		near)), ext1(m, GLSL_LOG2, m->t_float, fdiv(m, 1, far, near))), constant_float(m, (float)XGPU_LT_GRID_DEPTH));
+	cell = fsub(m, 3, construct3(m, extract(m, across, 0), extract(m, across, 1), depth), constant_splat(m, 3, 0.5f));
+	cell = ext3(m, GLSL_F_CLAMP, m->t_v3, cell, constant_splat(m, 3, 0.0f), constant_vector(m, 3, (const float[]){
+		(float)(XGPU_LT_GRID_WIDTH - 1), (float)(XGPU_LT_GRID_HEIGHT - 1), (float)(XGPU_LT_GRID_DEPTH - 1) }));
+	base = ext1(m, GLSL_FLOOR, m->t_v3, cell);
+	lt_grid_view_slice = fdiv(m, 1, extract(m, cell, 2), constant_float(m, (float)(XGPU_LT_GRID_DEPTH - 1)));
+	f = fsub(m, 3, cell, base);
+	for (axis = 0; axis < 3; axis++)
+	{
+		unsigned int at = op1(m, OP_CONVERT_F_TO_S, m->t_int, extract(m, base, axis));
+
+		corner[0][axis] = at;
+		corner[1][axis] = ext2(m, GLSL_S_MIN, m->t_int, op2(m, OP_I_ADD, m->t_int, at, constant_int(m, 1)),
+			constant_int(m, cells[axis] - 1));
+		weight[1][axis] = extract(m, f, axis);
+		weight[0][axis] = fsub(m, 1, constant_float(m, 1.0f), weight[1][axis]);
+	}
+	e0 = constant_splat(m, 3, 0.0f);
+	e1 = constant_splat(m, 3, 0.0f);
+	alive = constant_float(m, 0.0f);
+	for (k = 0; k < 8; k++)
+	{
+		int i = k & 1, j = (k >> 1) & 1, d = (k >> 2) & 1;
+		unsigned int w = fmul(m, 1, fmul(m, 1, weight[i][0], weight[j][1]), weight[d][2]);
+		unsigned int row = op2(m, OP_I_ADD, m->t_int, op2(m, OP_I_MUL, m->t_int, corner[d][2],
+			constant_int(m, XGPU_LT_GRID_HEIGHT)), corner[j][1]);
+		unsigned int a = lt_grid_fetch(m, raw, size, corner[i][0], row);
+		unsigned int b = lt_grid_fetch(m, raw, size, op2(m, OP_I_ADD, m->t_int, corner[i][0],
+			constant_int(m, XGPU_LT_GRID_WIDTH)), row);
+
+		e0 = fadd(m, 3, e0, fscale(m, 3, xyz(m, a), w));
+		e1 = fadd(m, 3, e1, fscale(m, 3, xyz(m, b), w));
+		alive = fadd(m, 1, alive, fmul(m, 1, extract(m, a, 3), w));
+	}
+	*live = compare(m, OP_F_ORD_GREATER_THAN, alive, constant_float(m, 0.5f));
+	e0 = fmax_scalar(m, 3, e0, 0.0f);
+	if (!normal)
+		return e0;
+	return fscale(m, 3, e0, fmax_scalar(m, 1, fadd(m, 1, constant_float(m, 1.0f), fdiv(m, 1, fdot(m, e1, normal),
+		fmax_scalar(m, 1, fdot(m, e0, constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f })), 1.0e-6f))),
+		0.0f));
+}
+
+/* a draw the light grid lights (XGPU_DYNAMIC_LIGHTS_GRID: a transparent that
+reflects light): its colour the grid's light there (e0: a particle's or a
+thin card's, in any direction; the camera's light curve, as the pass's light
+has it) times its own colour, which is what its texture shows at the light
+the game assumes for it, none of its own: 1 (where there is no grid yet, a
+1x1 of zeros: its colour as it is). Its alpha as it is. As GLSL:
+result.rgb = grid ? pow(pow(max(result.rgb, 0.0), vec3(2.2)) * curve(e0), vec3(1.0 / 2.2)) : result.rgb */
+static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live)
+{
+	unsigned int lum = fdot(m, light, constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f }));
+
+	return select_n(m, 3, live, construct3(m, constant_float(m, 0.0f), saturate(m, 1, ext2(m, GLSL_POW, m->t_float,
+		fmax_scalar(m, 1, lum, 0.0f), constant_float(m, 1.0f / 2.2f))), lt_grid_view_slice),
+		constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 0.0f }));
+}
+
+static unsigned int lt_grid_apply(struct module *m, struct pixel_state *state, unsigned int result)
+{
+	unsigned int live, light = lt_grid_light(m, state, 0, &live), rgb = xyz(m, result), lit;
+
+	if (lt_grid_view())
+		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, result, 3));
+
+	light = lt_light_curve(m, light, live);
+	lit = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, rgb, 0.0f),
+		constant_splat(m, 3, 2.2f)), light), constant_splat(m, 3, 1.0f / 2.2f));
+	return vec4_of(m, select_n(m, 3, live, lit, rgb), extract(m, result, 3));
 }
 
 /* whether a reflection's texel is HALO_LT_E1's pass's: the structure's
