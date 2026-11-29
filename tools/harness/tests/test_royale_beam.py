@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, function, mutated, read, run, structure  # noqa: E402
+from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["hold", "move", "end", "depth", "damage", "side"]
+CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -31,6 +31,12 @@ NEGATIVE_CONTROLS = {
     "default-damage-only": (("stage->damage_per_second > 0.0f ?", "FALSE ?"), "damage"),
     # the seed ignored: always the first side
     "side-unseeded": (("return allowed[hash % (unsigned long)count];", "return allowed[0];"), "side"),
+    # a line's questions asked of the wrong side
+    "line-wrong-side": (("return bots_royale_beam_margin(geometry->side, fraction",
+                         "return bots_royale_beam_margin((short)((geometry->side + 1) & 3), fraction"), "line-questions"),
+    # a line's way to safety toward its side
+    "line-way-reversed": (("case ROYALE_SIDE_NORTH: way->j = -1.0f; break;", "case ROYALE_SIDE_NORTH: way->j = 1.0f; break;"),
+                          "line-questions"),
 }
 
 
@@ -39,8 +45,13 @@ def generated(fault=None):
     source = read("port/linux/game/royale_beam.c")
     side_enum = header[header.index("enum royale_side"):header.index("};", header.index("enum royale_side")) + 2]
     defaults = re.search(r"static real const royale_beam_default_damage\[[^;]*;", source).group(0)
+    # (the bots' pure rules, whose arithmetic the questions use)
+    rules = read("port/linux/game/bots_royale_rules.h") + \
+        re.sub(r'^#include [<"].*[>"]$', "", read("port/linux/game/bots_royale_rules.c"), flags=re.M)
     code = "\n".join([
+        rules,
         side_enum,
+        enum_with(header, "ROYALE_BEAM_LINE = 0"),
         structure(header, "royale_bounds"),
         structure(header, "royale_beam_stage"),
         structure(source, "royale_beam_status"),
@@ -48,6 +59,10 @@ def generated(fault=None):
         function(source, "royale_beam_status_at"),
         function(source, "royale_beam_depth_at"),
         function(source, "royale_beam_choose_side"),
+        structure(source, "royale_beam_geometry"),
+        function(source, "royale_beam_margin_at"),
+        function(source, "royale_beam_refuge_at"),
+        function(source, "royale_beam_safe_way_at"),
     ])
     if fault:
         code = mutated(code, *fault)

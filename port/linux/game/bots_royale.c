@@ -134,15 +134,13 @@ static real bots_royale_distance2d(real_point3d const *a, real_point3d const *b)
 	return (real)sqrt(dx * dx + dy * dy);
 }
 
-/* the beam's margins of a point: now, and where the front stops */
+/* the beam's margins of a point: now, and at its target (the beam's
+questions, whatever its shape) */
 static real bots_royale_margin(real_point3d const *point, boolean target)
 {
-	short side = royale_beam_side();
-
-	if (!bots_royale.config || side < 0)
+	if (!bots_royale.config)
 		return BOTS_ROYALE_NO_BEAM;
-	return bots_royale_beam_margin(side, target ? royale_beam_target() : royale_beam_front(), &bots_royale.box,
-		point->x, point->y);
+	return royale_beam_margin(point, target);
 }
 
 static struct bots_royale_bot *bots_royale_bot(long bot_index)
@@ -340,11 +338,7 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 			landing_x = position.x;
 			landing_y = position.y;
 		}
-		if (royale_beam_side() >= 0)
-		{
-			bots_royale_beam_refuge(royale_beam_side(), royale_beam_target(), &bots_royale.box,
-				BOTS_ROYALE_REFUGE_MARGIN, &landing_x, &landing_y);
-		}
+		royale_beam_refuge(TRUE, BOTS_ROYALE_REFUGE_MARGIN, &landing_x, &landing_y);
 		bots_royale_fall_steer(position.x, position.y, landing_x, landing_y, &yaw, &throttle);
 		control->yaw = yaw;
 		control->pitch = -0.8f;
@@ -364,10 +358,7 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 		goal = position;
 		/* (out of the beam first, then to its squadmate) */
 		if (bots_royale_margin(&position, FALSE) < BOTS_ROYALE_FLEE_MARGIN)
-		{
-			bots_royale_beam_refuge(royale_beam_side(), royale_beam_front(), &bots_royale.box,
-				BOTS_ROYALE_REFUGE_MARGIN, &goal.x, &goal.y);
-		}
+			royale_beam_refuge(FALSE, BOTS_ROYALE_REFUGE_MARGIN, &goal.x, &goal.y);
 		else if (mate != NONE && royale_player_state(mate) == ROYALE_PLAYER_ALIVE)
 			bots_royale_player_position(mate, &goal);
 		if (bots_royale_distance2d(&goal, &position) > 0.4f)
@@ -411,8 +402,7 @@ static void bots_royale_refuge_point(real_point3d const *position, real_point3d 
 			best = index;
 		}
 	}
-	bots_royale_beam_refuge(royale_beam_side(), royale_beam_target(), &bots_royale.box, BOTS_ROYALE_REFUGE_MARGIN,
-		&straight.x, &straight.y);
+	royale_beam_refuge(TRUE, BOTS_ROYALE_REFUGE_MARGIN, &straight.x, &straight.y);
 	/* (a spot no further than half again the straight way in) */
 	if (best != NONE && best_distance < 1.5f * bots_royale_distance2d(position, &straight) + 10.0f)
 	{

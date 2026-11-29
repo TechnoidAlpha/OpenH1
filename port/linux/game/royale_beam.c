@@ -65,6 +65,7 @@ What is seen and heard (each machine's own, nothing simulated):
 #include "units/units.h"
 #include "royale.h"
 #include "royale_beam.h"
+#include "bots_royale_rules.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -226,6 +227,62 @@ static short royale_beam_choose_side(
 	return allowed[hash % (unsigned long)count];
 }
 
+/* ---- the questions' geometry (pure: royale_beam_margin and the rest ask
+these of the beam's own) */
+
+/* the fire's shape: a line from a side across the box */
+struct royale_beam_geometry
+{
+	short shape; /* enum royale_beam_shape */
+	short side; /* a line's */
+	struct bots_royale_box box; /* the config's bounds on the ground */
+};
+
+/* how far (x, y) is ahead of the fire at a fraction of its sweep (negative:
+behind it) */
+static real royale_beam_margin_at(
+	struct royale_beam_geometry const *geometry,
+	real fraction,
+	real x,
+	real y)
+{
+	/* (a line: the bots' own arithmetic) */
+	return bots_royale_beam_margin(geometry->side, fraction, &geometry->box, x, y);
+}
+
+/* the point nearest (x, y) at least margin ahead of the fire at a fraction,
+inside the box */
+static void royale_beam_refuge_at(
+	struct royale_beam_geometry const *geometry,
+	real fraction,
+	real margin,
+	real *x,
+	real *y)
+{
+	bots_royale_beam_refuge(geometry->side, fraction, &geometry->box, margin, x, y);
+}
+
+/* the way toward safety from (x, y): a line's, straight across it away from
+its side */
+static void royale_beam_safe_way_at(
+	struct royale_beam_geometry const *geometry,
+	real x,
+	real y,
+	real_vector2d *way)
+{
+	(void)x;
+	(void)y;
+	way->i = 0.0f;
+	way->j = 0.0f;
+	switch (geometry->side)
+	{
+	case ROYALE_SIDE_NORTH: way->j = -1.0f; break;
+	case ROYALE_SIDE_EAST: way->i = -1.0f; break;
+	case ROYALE_SIDE_SOUTH: way->j = 1.0f; break;
+	default: way->i = 1.0f; break;
+	}
+}
+
 /* ---- the beam's state */
 
 enum
@@ -296,6 +353,8 @@ static struct
 {
 	boolean running;
 	struct royale_bounds bounds;
+	/* the shape the questions ask of (its side is the line's) */
+	struct royale_beam_geometry geometry;
 	short side;
 	short stage_count;
 	struct royale_beam_stage stages[ROYALE_MAXIMUM_BEAM_STAGES];
@@ -399,6 +458,10 @@ void royale_beam_start(
 	if (!config)
 		return;
 	royale_beam.bounds = config->bounds;
+	royale_beam.geometry.box.minimum_x = config->bounds.minimum.x;
+	royale_beam.geometry.box.minimum_y = config->bounds.minimum.y;
+	royale_beam.geometry.box.maximum_x = config->bounds.maximum.x;
+	royale_beam.geometry.box.maximum_y = config->bounds.maximum.y;
 	if (royale_beam.bounds.maximum.x <= royale_beam.bounds.minimum.x ||
 		royale_beam.bounds.maximum.y <= royale_beam.bounds.minimum.y)
 	{
@@ -445,6 +508,8 @@ void royale_beam_start(
 	royale_beam.side = royale_beam_choose_side(royale_match_seed(), config->beam_sides);
 	if (royale_test_setting("HALO_ROYALE_BEAM_SIDE"))
 		royale_beam.side = (short)(atoi(royale_test_setting("HALO_ROYALE_BEAM_SIDE")) & 3);
+	royale_beam.geometry.shape = ROYALE_BEAM_LINE;
+	royale_beam.geometry.side = royale_beam.side;
 	royale_beam.ticks_per_second = (real)royale_seconds_to_ticks(100.0f) / 100.0f;
 	if (royale_beam.ticks_per_second <= 0.0f)
 		royale_beam.ticks_per_second = 30.0f;
@@ -567,6 +632,41 @@ static void royale_beam_front_line(
 		safe->i = 1.0f; safe->j = 0.0f;
 		break;
 	}
+}
+
+/* ---- the questions, whatever the beam's shape (royale.h's: the bots, the
+insertion's redeploy, the effects and the HUD ask these, never the side) */
+
+real royale_beam_margin(
+	real_point3d const *point,
+	boolean target)
+{
+	if (!royale_beam.running)
+		return BOTS_ROYALE_NO_BEAM;
+	return royale_beam_margin_at(&royale_beam.geometry, target ? royale_beam_target() : royale_beam_front(),
+		point->x, point->y);
+}
+
+boolean royale_beam_refuge(
+	boolean target,
+	real margin,
+	real *x,
+	real *y)
+{
+	if (!royale_beam.running)
+		return FALSE;
+	royale_beam_refuge_at(&royale_beam.geometry, target ? royale_beam_target() : royale_beam_front(), margin, x, y);
+	return TRUE;
+}
+
+boolean royale_beam_safe_way(
+	real_point3d const *point,
+	real_vector2d *way)
+{
+	if (!royale_beam.running)
+		return FALSE;
+	royale_beam_safe_way_at(&royale_beam.geometry, point ? point->x : 0.0f, point ? point->y : 0.0f, way);
+	return TRUE;
 }
 
 /* the ground under a point (the structure's, from high above), or the
@@ -1198,8 +1298,6 @@ boolean royale_beam_hud_state(
 	real_point3d const *point,
 	struct royale_beam_hud_state *state)
 {
-	real_point2d a, b;
-
 	csmemset(state, 0, sizeof(*state));
 	if (!royale_beam_sweeping())
 		return FALSE;
@@ -1215,7 +1313,7 @@ boolean royale_beam_hud_state(
 		state->target_depth = royale_beam_depth_at(&royale_beam.bounds, royale_beam.side, royale_beam.status.target,
 			point->x, point->y);
 	}
-	royale_beam_front_line(royale_beam.status.front, &a, &b, &state->safe);
+	royale_beam_safe_way(point, &state->safe);
 	return TRUE;
 }
 

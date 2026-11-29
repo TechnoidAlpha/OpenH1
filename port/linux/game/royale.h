@@ -145,6 +145,15 @@ enum royale_side
 	NUMBER_OF_ROYALE_SIDES
 };
 
+/* the beam's shape: Royale's straight front from a side; Glassed's ring,
+growing from a point off the map */
+enum royale_beam_shape
+{
+	ROYALE_BEAM_LINE = 0,
+	ROYALE_BEAM_RING,
+	NUMBER_OF_ROYALE_BEAM_SHAPES
+};
+
 struct royale_bounds
 {
 	real_point3d minimum;
@@ -341,6 +350,16 @@ short royale_beam_side(void);
 real royale_beam_front(void);
 real royale_beam_target(void);
 long royale_beam_ticks_to_move(void);
+/* (bots, insertion, fx, HUD) the beam's questions, whatever its shape: ask
+these, not the side. On the ground, in world units: how far a point is ahead
+of the fire (negative: behind it), now or at its target (where the current
+stage ends), a very large number while no beam runs (bots_royale_rules.h's
+BOTS_ROYALE_NO_BEAM); the point nearest (x, y) at least margin ahead of the
+fire (now or its target), kept inside the play bounds (FALSE, unchanged, while
+no beam runs); the way toward safety from a point (FALSE while none) */
+real royale_beam_margin(real_point3d const *point, boolean target);
+boolean royale_beam_refuge(boolean target, real margin, real *x, real *y);
+boolean royale_beam_safe_way(real_point3d const *point, real_vector2d *way);
 
 /* (bots) insertion lane: an IN_PELICAN player's Pelican, FALSE if none */
 boolean royale_insertion_pelican_position(long player_index, real_point3d *position, real_vector3d *velocity);

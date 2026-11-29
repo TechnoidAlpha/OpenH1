@@ -19,6 +19,9 @@ config's. test_royale_beam.py takes the code (under_test.inc).
 #define NUMBEROF(array) ((long)(sizeof(array) / sizeof((array)[0])))
 #define ROYALE_MAXIMUM_BEAM_STAGES 8
 
+typedef struct { real x, y; } real_point2d;
+typedef struct { real i, j; } real_vector2d;
+
 #include "under_test.inc"
 
 /* two stages at 30 ticks a second: hold 10 s, 0 -> 0.5 over 20 s; hold 5 s,
@@ -146,6 +149,42 @@ int main(int argc, char **argv)
 		}
 		CHECK(counts[0] > 40 && counts[1] > 40 && counts[2] > 40 && counts[3] > 40,
 			"the seeds favor a side: %d %d %d %d", counts[0], counts[1], counts[2], counts[3]);
+		return 0;
+	}
+	/* the questions every part asks (royale_beam_margin_at, _refuge_at,
+	_safe_way_at) give a line exactly the bots' old answers, from every side */
+	CASE("line-questions")
+	{
+		struct royale_beam_geometry line = { ROYALE_BEAM_LINE, 0, { -100.0f, -50.0f, 100.0f, 150.0f } };
+		short side;
+
+		for (side = 0; side < 4; side++)
+		{
+			real x, y, old_x, old_y;
+			real_vector2d way;
+			short point;
+
+			line.side = side;
+			for (point = 0; point < 25; point++)
+			{
+				real px = -110.0f + 9.0f * point, py = -60.0f + 8.5f * point;
+
+				CHECK(royale_beam_margin_at(&line, 0.37f, px, py) ==
+					bots_royale_beam_margin(side, 0.37f, &line.box, px, py),
+					"side %d, (%f, %f): the margin is not the bots' old one", side, px, py);
+				x = old_x = px;
+				y = old_y = py;
+				royale_beam_refuge_at(&line, 0.6f, 20.0f, &x, &y);
+				bots_royale_beam_refuge(side, 0.6f, &line.box, 20.0f, &old_x, &old_y);
+				CHECK(x == old_x && y == old_y, "side %d: the refuge (%f, %f), not the old (%f, %f)", side, x, y,
+					old_x, old_y);
+			}
+			royale_beam_safe_way_at(&line, 0.0f, 0.0f, &way);
+			/* (away from its side: north's way is -y, east's -x, south's +y, west's +x) */
+			CHECK(way.i == (side == 1 ? -1.0f : side == 3 ? 1.0f : 0.0f) &&
+				way.j == (side == 0 ? -1.0f : side == 2 ? 1.0f : 0.0f), "side %d: the way to safety (%f, %f)",
+				side, way.i, way.j);
+		}
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
