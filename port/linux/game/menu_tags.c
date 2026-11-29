@@ -603,7 +603,7 @@ static char const *const port_function_names[] =
 	/* (Settings' tabs and pages: menu_functions.c's settings_*) */
 	"port settings begin", "port settings tab", "port settings tab next", "port settings tab previous",
 	"port settings ok", "port settings cancel", "port settings keep", "port settings page cancel",
-	"port settings new profile", "port settings profiles", "port settings report", "port settings weapon reset",
+	"port settings new profile", "port settings profiles", "port settings report", "port settings about", "port settings weapon reset",
 	"port settings gyro calibrate", "port settings layout export", "port settings clear caches",
 	"port settings mcc import", "port settings mcc import remove",
 	"port settings benchmark", "port settings stress test",
