@@ -263,8 +263,12 @@ const char xgpu_hdr_functions_source[] =
 	"vec3 hdr_tone_map(vec3 value, float mode, float peak, float full)\n"
 	"{\n"
 	"\tvec3 v = max(value, vec3(0.0));\n"
-	"\tvec3 sdr = hdr_linear(min(v, vec3(1.0)));\n"
 	"\tvec3 light = hdr_linear(v);\n"
+	/* (the SDR frame's light: sRGB's curve rises everywhere and is 1 at 1,
+	so the curve of the value clamped is the light clamped, without three
+	more powers a pixel, the frame's last full-size pass: on an M1 Max a
+	third of the GPU's frame was the tone map) */
+	"\tvec3 sdr = min(light, vec3(1.0));\n"
 	"\tfloat sdr_luminance = dot(sdr, HDR_LUMA);\n"
 	"\tfloat luminance = dot(light, HDR_LUMA);\n"
 	"\tfloat gain = 1.0, knee = 1.0;\n"
