@@ -3248,6 +3248,11 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	indicator's, which draws its dot in the high-res reticles) */
 	if (!strcmp(name, "high_res_hud_on"))
 		return config_boolean("display.high_res_hud") != 0;
+	/* (display.goat_menus on: a row a GOAT feature adds to a stock page is
+	shown there, and on GOAT Settings, only while the GOAT menus are, so that
+	the stock pages stay as they are at the defaults) */
+	if (!strcmp(name, "goat_menus"))
+		return config_boolean("display.goat_menus") != 0;
 	/* (... NVIDIA DLSS too: where its module and an NVIDIA GPU are) */
 	if (!strcmp(name, "temporal_dlss"))
 		return halo_temporal_dlss_drawn() != 0;

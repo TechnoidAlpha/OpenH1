@@ -50,6 +50,10 @@ def _rows_bottom(page, platforms, profile, layout=port_settings.SETTINGS_CLASSIC
             section, previous_shown = True, False
             continue
         shown = entry[4] is None or bool(set(entry[4].split()) & platforms)
+        # (a row shown only with the GOAT menus: not on the stock page at the
+        # defaults, nor on the classic engine's)
+        if port_settings.goat_only(_key(entry) or ""):
+            shown = False
         if _key(entry) == "create_profile":
             shown = shown and not profile
         elif not profile and _profile_row(entry):
