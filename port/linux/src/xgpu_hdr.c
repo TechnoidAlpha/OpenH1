@@ -447,7 +447,9 @@ their light (#1224): each texel's value made linear, the mean encoded
 again, as a pixel showing half white and half black shows half the light
 (about 74% of its code), not half the code (about 22% of the light), so
 that a thin bright detail keeps its brightness (2's too, whose linear tap
-would be the mean of the codes); at 1 the one linear tap as before. window: the SDR curve (XGPU_HDR_SDR_CURVE_*), the levels
+would be the mean of the codes); at 1 the one linear tap as before; then
+display.color_filter's matrix over its light, where there is one (filter0
+to filter2: its rows; filter0.w 1), negative light none. window: the SDR curve (XGPU_HDR_SDR_CURVE_*), the levels
 a channel is dithered to (255, 1023; 0 none), the power (1 none), the
 display's black (xgpu_hdr_frame.black: 0 none); gamut: display.hdr_gamut
 "expanded" (x: 1) and its target (y: xgpu_hdr_frame.gamut_target) */
@@ -464,6 +466,11 @@ static const char encode_source[] =
 	"uniform vec4 window;\n"
 	"/* display.hdr_gamut: expanded (1), its target */\n"
 	"uniform vec4 gamut;\n"
+	"/* display.color_filter: its matrix's rows over the frame's light (w of\n"
+	"the first 1 where there is one) */\n"
+	"uniform vec4 filter0;\n"
+	"uniform vec4 filter1;\n"
+	"uniform vec4 filter2;\n"
 	"out vec4 result;\n"
 	"\n"
 	"/* the texture coordinates of a point of the viewport (its pixels from\n"
@@ -515,6 +522,11 @@ static const char encode_source[] =
 	"\tvec2 ratio = bounds.xy * metrics.zw;\n"
 	"\tbvec2 tap = lessThan(ratio, vec2(1.0001));\n"
 	"\tvec3 frame = all(tap) ? textureLod(color_texture, present_position(at), 0.0).rgb : present_area(at, max(ratio, 1.0));\n"
+	"\tif (filter0.w > 0.5)\n"
+	"\t{\n"
+	"\t\tvec3 light = hdr_linear(frame);\n"
+	"\t\tframe = hdr_encoded(vec3(dot(filter0.xyz, light), dot(filter1.xyz, light), dot(filter2.xyz, light)));\n"
+	"\t}\n"
 	"\tvec3 code = hdr_encode(frame, hdr, window.x, window.w, gamut);\n"
 	"\tif (hdr.z < 0.5 && window.z > 0.0 && window.z != 1.0)\n"
 	"\t\tcode = pow(code, vec3(window.z));\n"

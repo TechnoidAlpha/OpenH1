@@ -90,6 +90,9 @@ struct xgpu_vulkan_post_uniforms
 	y), the depth reversed, the window's frame before (z, w) */
 	float reproject[4][4];
 	float motion[4];
+	/* display.color_filter's (the encoding's): its matrix's rows over the
+	frame's light, the first's w 1 where there is one (0 none) */
+	float filter[3][4];
 };
 
 struct xgpu_vulkan_post_module

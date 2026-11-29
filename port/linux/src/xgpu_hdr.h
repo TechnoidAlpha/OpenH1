@@ -1065,6 +1065,87 @@ enum
 text of a kind (XGPU_HDR_DISPLAY_*) */
 void xgpu_hdr_display_text(const struct xgpu_hdr_display *display, int kind, char *text, unsigned int size);
 
+/* ---------- display.color_filter: the colour-blind correction over
+the frame as it is presented (xgpu_hdr.c) */
+
+/* its modes, display.color_filter's values in order */
+enum
+{
+	XGPU_HDR_COLOR_FILTER_OFF,
+	XGPU_HDR_COLOR_FILTER_PROTAN,
+	XGPU_HDR_COLOR_FILTER_DEUTAN,
+	XGPU_HDR_COLOR_FILTER_TRITAN,
+};
+
+/* the setting as the backends are sent it: the mode in the low byte, the
+strength (percent, 0 to 100) in the next; 0 (none) while the mode is off,
+unknown or the strength 0; and its matrix (over linear sRGB, rows) as the
+encoding's uniforms take it: each row's x, y, z, the first's w 1; 0 and all
+zero for none (both inline: the backends' hosts, which have no xgpu_hdr.c,
+take them too). The matrix is a correction (daltonisation), not a
+simulation: M = I + strength * E * (I - S), over linear sRGB. S simulates the
+dichromat (IEC 61966-2-1's sRGB to XYZ, Hunt-Pointer-Estevez LMS normalised
+to D65, the lost cone's response from the other two in the plane through
+white and CIE 1931's 575 nm (protan, deutan) or 485 nm (tritan): Vienot,
+Brettel and Mollon 1999's one-plane form of Brettel 1997); E moves the error
+the viewer loses into the channels they still tell apart (protan: green and
+blue, deutan: red and blue, tritan: red and green), the lost one offsetting
+it so that Rec.709 Y, and every grey, keep. tools/color_filter_matrices.py
+makes S's literals. */
+static float const xgpu_hdr_color_filter_simulations[3][9] =
+{
+	{ 0.223660999f, 1.09122438f, -0.314885139f, 0.157961693f, 0.777968759f, 0.0640696328f,
+		-0.00401778235f, 0.00564734854f, 0.998370412f },
+	{ 0.415646186f, 0.82136938f, -0.237015412f, 0.288688878f, 0.594218208f, 0.117092944f,
+		-0.0243201908f, 0.0341844791f, 0.990135699f },
+	{ 0.923035626f, 0.231007706f, -0.154043369f, 0.0643558803f, 0.806836548f, 0.128807675f,
+		-0.364663648f, 1.09453621f, 0.270127687f },
+};
+static float const xgpu_hdr_color_filter_corrections[3][9] =
+{
+	{ -1.85183443f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f },
+	{ 0.0f, 0.5f, 0.0f, 0.0f, -0.199105145f, 0.0f, 0.0f, 0.5f, 0.0f },
+	{ 0.0f, 0.0f, 0.25f, 0.0f, 0.0f, 0.25f, 0.0f, 0.0f, -3.21191136f },
+};
+
+static inline unsigned int xgpu_hdr_color_filter_value(int mode, int percent)
+{
+	if (mode <= XGPU_HDR_COLOR_FILTER_OFF || mode > XGPU_HDR_COLOR_FILTER_TRITAN || percent <= 0)
+		return 0;
+	if (percent > 100)
+		percent = 100;
+	return (unsigned int)mode | ((unsigned int)percent << 8);
+}
+
+static inline int xgpu_hdr_color_filter_rows(unsigned int value, float rows[3][4])
+{
+	int mode = (int)(value & 0xffu), r, c, k;
+	float strength = (float)((value >> 8) & 0xffu) / 100.0f;
+
+	for (r = 0; r < 3; r++)
+		for (c = 0; c < 4; c++)
+			rows[r][c] = 0.0f;
+	if (mode <= XGPU_HDR_COLOR_FILTER_OFF || mode > XGPU_HDR_COLOR_FILTER_TRITAN || strength <= 0.0f)
+		return 0;
+	if (strength > 1.0f)
+		strength = 1.0f;
+	for (r = 0; r < 3; r++)
+	{
+		for (c = 0; c < 3; c++)
+		{
+			float error = 0.0f;
+
+			for (k = 0; k < 3; k++)
+				error += xgpu_hdr_color_filter_corrections[mode - 1][r * 3 + k] *
+					((k == c ? 1.0f : 0.0f) - xgpu_hdr_color_filter_simulations[mode - 1][k * 3 + c]);
+			rows[r][c] = (r == c ? 1.0f : 0.0f) + strength * error;
+		}
+	}
+	rows[0][3] = 1.0f;
+	return 1;
+}
+
+
 /* the tag (nv2a_pixel_shader_key.hdr) of a draw into the HDR back buffer */
 unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw);
 

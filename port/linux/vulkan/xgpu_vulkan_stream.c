@@ -5344,6 +5344,13 @@ static void stream_gamma(void *context, uint32_t gamma)
 	xgpu_vulkan_gamma(value);
 }
 
+/* display.color_filter: the core's present shifts the frame's colours by it */
+static void stream_color_filter(void *context, uint32_t value)
+{
+	(void)context;
+	xgpu_vulkan_color_filter(value);
+}
+
 /* display.render_scale: the core's present scales a smaller frame up
 sharply */
 static void stream_sharp_upscale(void *context, uint32_t sharp)
@@ -5801,6 +5808,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.tone_map = stream_tone_map;
 		backend.picture_top = stream_picture_top;
 		backend.gamma = stream_gamma;
+		backend.color_filter = stream_color_filter;
 		backend.sharp_upscale = stream_sharp_upscale;
 		backend.hdr_sdr_curve = stream_hdr_sdr_curve;
 		backend.hdr_peak_nits = stream_hdr_peak_nits;

@@ -81,13 +81,14 @@ picture's rectangle in the swapchain (which the core then copies 1:1); the
 sharp upscale's whole factors across and down (present_sharp's, in the
 pass: 1, 1 linear alone); display.gamma's power over an SDR output (1:
 none); the levels a channel is dithered to (255, 1023: the output's; 0:
-none) */
+none); display.color_filter's matrix rows (filter[0][3] 1; all 0: none) */
 struct xgpu_vulkan_output
 {
 	uint32_t width, height;
 	uint32_t factors[2];
 	float power;
 	float levels;
+	float filter[3][4];
 };
 
 /* an adapter as Windows' DXGI describes it (xgpu_vulkan_options.adapters) */
@@ -1101,6 +1102,10 @@ int xgpu_vulkan_device_luid(unsigned char luid[8]);
 none, from the next present on; an SDR frame is curved by one over it
 (present), an HDR swapchain's never */
 void xgpu_vulkan_gamma(float gamma);
+/* display.color_filter (the stream's record, render thread): the setting
+(xgpu_hdr_color_filter_value's, 0 none), from the next present on: the
+frame's last pass shifts its colours by the filter's matrix */
+void xgpu_vulkan_color_filter(uint32_t value);
 /* the tone map's and the encoding's parameters now (xgpu_hdr.h): the
 swapchain's output, paper white in its units, the peak in paper whites, the
 UI's white over paper white (1 and SDR where the swapchain is SDR) */

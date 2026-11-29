@@ -1739,6 +1739,13 @@ static void stream_hdr_sdr_curve(void *context, uint32_t curve)
 	host_metal_hdr_sdr_curve((int)curve);
 }
 
+/* display.color_filter: the presentation shifts the frame's colours by it */
+static void stream_color_filter(void *context, uint32_t value)
+{
+	(void)context;
+	host_metal_color_filter(value);
+}
+
 /* display.gamma: the presentation curves an SDR frame by it */
 static void stream_gamma(void *context, uint32_t gamma)
 {
@@ -2553,6 +2560,7 @@ const struct host_render_backend *xgpu_metal_stream_backend(void)
 		backend.hdr = stream_hdr;
 		backend.tone_map = stream_tone_map;
 		backend.gamma = stream_gamma;
+		backend.color_filter = stream_color_filter;
 		backend.hdr_sdr_curve = stream_hdr_sdr_curve;
 		backend.hdr_peak_nits = stream_hdr_peak_nits;
 		backend.hdr_gamut = stream_hdr_gamut;

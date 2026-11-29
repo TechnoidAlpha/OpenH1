@@ -988,6 +988,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *imag
 	uniforms->window[3] = frame->black;
 	uniforms->gamut[0] = frame->gamut ? 1.0f : 0.0f;
 	uniforms->gamut[1] = frame->gamut_target;
+	/* (display.color_filter's rows) */
+	memcpy(uniforms->filter, output->filter, sizeof(uniforms->filter));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)output->width;

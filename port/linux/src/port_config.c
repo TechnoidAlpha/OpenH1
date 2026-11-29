@@ -816,6 +816,16 @@ static const struct config_setting config_settings[] =
 		"raised to one over it as the frame is shown. 1.0 changes nothing and\n"
 		"costs nothing. Not with HDR on an HDR display (paper white is its\n"
 		"brightness), nor in the VR build." },
+	{ "display.color_filter", _config_string, "\"off\"", "HALO_COLOR_FILTER", _environment_value, _platform_all,
+		"A color-blind correction over the whole picture, the HUD and the menus\n"
+		"with it: \"protan\", \"deutan\" (reds and greens told apart) or \"tritan\"\n"
+		"(blues and yellows), one 3x3 matrix over each pixel's light as the frame\n"
+		"is shown; whites and greys stay. \"off\" changes nothing. Not in the VR\n"
+		"build." },
+	{ "display.color_filter_strength", _config_integer, "100", "HALO_COLOR_FILTER_STRENGTH", _environment_value,
+		_platform_all,
+		"How far display.color_filter shifts the colors, in percent: 0 (none) to\n"
+		"100 (fully)." },
 	{ "display.astc_textures", _config_string, ASTC_TEXTURES_DEFAULT, "HALO_ASTC_TEXTURES", _environment_value,
 		_platform_android | _platform_guest,
 		"The maps' DXT textures on a GPU that cannot sample them (iPhones, most\n"
@@ -5536,6 +5546,7 @@ static const struct
 	{ "display.chat_style", { "colors", "white", NULL }, NULL },
 	{ "display.subtitles_language", { "game", "english", "french", "german", "italian", "spanish", "latam_spanish",
 		"portuguese", "japanese", "korean", "chinese", "chinese_simplified", NULL }, "game" },
+	{ "display.color_filter", { "off", "protan", "deutan", "tritan", NULL }, "off" },
 	{ "display.shield_glow_intensity", { "default", "light_show", NULL }, NULL },
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },

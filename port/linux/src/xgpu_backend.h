@@ -212,6 +212,10 @@ void xgpu_backend_pass_times(int frames);
 (each channel raised to that power: past 1 brighter), from the next present
 on; 1 none, which costs nothing. An HDR swapchain's frame never is. */
 void xgpu_backend_gamma(float gamma);
+/* display.color_filter: the frame shifted by the colour-blind
+correction's matrix as it is presented, from the next present on (value:
+xgpu_hdr.h's xgpu_hdr_color_filter_value; 0 none, which costs nothing) */
+void xgpu_backend_color_filter(unsigned int value);
 /* the game's renderer's category of the draws from now on (rasterizer.h's
 _rasterizer_profile_*, -1 none): what the backends' GPU timing sums by
 (HALO_METAL_PASS_TIMES) */

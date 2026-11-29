@@ -71,6 +71,13 @@ struct xgpu_metal_post_uniforms
 	/* display.hdr_gamut's (#1124): the encoding's expansion (1, 0 none)
 	and its target (xgpu_hdr_frame.gamut_target) */
 	float gamut[4];
+	/* (the Vulkan backend's temporal passes' room, which the encoding's
+	block spans to reach the filter's) */
+	float reproject[4][4];
+	float motion[4];
+	/* display.color_filter's (the encoding's): its matrix's rows over the
+	frame's light, the first's w 1 where there is one (0 none) */
+	float filter[3][4];
 };
 
 /* a function's source (each its own: SPIRV-Cross names the structures

@@ -2899,6 +2899,37 @@ static void gamma_send(void)
 #endif
 }
 
+/* (between frames: halo_screen_commit) display.color_filter and
+display.color_filter_strength, to the backend's present, when they change:
+the mode and the strength in one value (xgpu_hdr_color_filter_value), 0
+none. Not the VR build's, as display.gamma's. */
+static void color_filter_send(void)
+{
+#ifndef HALO_VR
+	static const char *const modes[] = { "off", "protan", "deutan", "tritan" };
+	static unsigned int sent;
+	static unsigned long read_at = (unsigned long)-1;
+	const char *setting;
+	unsigned int value;
+	int mode, percent;
+
+	if (!device.gl_ready || read_at == config_changes())
+		return;
+	read_at = config_changes();
+	setting = config_string("display.color_filter");
+	for (mode = (int)(sizeof(modes) / sizeof(modes[0])) - 1; mode > 0 && strcmp(setting, modes[mode]); mode--)
+		;
+	percent = (int)config_integer("display.color_filter_strength");
+	value = xgpu_hdr_color_filter_value(mode, percent);
+	if (value != sent)
+	{
+		platform_log("color filter: %s at %d%%", modes[value & 0xffu], (int)(value >> 8));
+		xgpu_backend_color_filter(value);
+		sent = value;
+	}
+#endif
+}
+
 /* display.render_scale: the backend told to scale a smaller frame up
 sharply while the render scale draws below the display's pixels, and
 smoothly otherwise ("original" resolution scaling's 640x480 as it always
@@ -3317,6 +3348,8 @@ long halo_screen_commit(void)
 	picture_position_send();
 	/* (display.gamma) */
 	gamma_send();
+	/* (display.color_filter) */
+	color_filter_send();
 	/* (display.hdr_sdr_curve) */
 	hdr_sdr_curve_send();
 	/* (display.hdr_peak_nits) */
