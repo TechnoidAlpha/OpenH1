@@ -8,7 +8,8 @@ screen_places): one screen whose tabs gather Settings' own rows. Each tab is a
 screen of the model's of kind "goat" (model/goat_settings.xml, written by
 tools/port_settings.py's GOAT_TABS): its sections' titles, and its rows each a
 page's screen (open) and a row's key there (kind "ref"), or a link of its own
-(kind "link": its label and the screen it opens). A ref row is the page's own
+(kind "link": its label and the screen it opens), or a page's every action
+(kind "bind": goat_bind.inc's rows, beside the row that opens that page). A ref row is the page's own
 row: its label, help, choices or slider, and the conditions that show and
 enable it, read from its page's screen as that page reads them
 (settings_condition with settings_search.condition_screen). A row its page
@@ -72,6 +73,9 @@ struct goat_row
 	struct halo_menu_model_screen const *page;
 	struct halo_menu_model_row const *row;
 	char const *heading;
+	/* (a bind row's: what it is, GOAT_BIND_NONE for another row, and its
+	action, 1 on: goat_bind.inc) */
+	short bind_kind, bind;
 };
 
 static struct
@@ -347,6 +351,8 @@ static boolean goat_pin_switch(char const *id)
 	return TRUE;
 }
 
+#include "goat_bind.inc"
+
 /* the tab's rows, read again: its sections' headings (a section none of
 whose rows is shown, none) and the rows their pages show */
 static void goat_list(void)
@@ -388,20 +394,25 @@ static void goat_list(void)
 			page = goat_model_screen(row->open);
 			shown = goat_model_row(page, row->key);
 		}
+		else if (!strcmp(row->kind, "bind"))
+		{
+			/* (a page's actions, each a row, under headings of their own) */
+			goat_bind_list(tab, row);
+			continue;
+		}
 		else if (strcmp(row->kind, "link"))
 			continue;
 		if (!shown || !shown->label)
 			continue;
 		if (heading)
 		{
-			goat.rows[goat.count].page = NULL;
-			goat.rows[goat.count].row = NULL;
+			memset(&goat.rows[goat.count], 0, sizeof(goat.rows[goat.count]));
 			goat.rows[goat.count++].heading = heading;
 			heading = NULL;
 		}
+		memset(&goat.rows[goat.count], 0, sizeof(goat.rows[goat.count]));
 		goat.rows[goat.count].page = page;
-		goat.rows[goat.count].row = shown;
-		goat.rows[goat.count++].heading = NULL;
+		goat.rows[goat.count++].row = shown;
 	}
 }
 
@@ -520,6 +531,8 @@ static boolean goat_slider_step(struct goat_row const *listed, short step)
 /* whether a row has a change waiting (its plate's bar, its RESET) */
 static boolean goat_row_edited(struct goat_row const *listed)
 {
+	if (listed && listed->bind_kind != GOAT_BIND_NONE)
+		return goat_bind_edited(listed);
 	return listed && listed->row->setting && settings_pending_find(listed->row->setting) != NONE;
 }
 
@@ -553,6 +566,8 @@ static boolean goat_tab_edited(short tab)
 		struct halo_menu_model_row const *row = &model->rows[screen->first_row + index];
 		struct halo_menu_model_row const *shown;
 
+		if (goat_bind_row_kind(row) != GOAT_BIND_NONE && goat_bind_kind_pending(goat_bind_row_kind(row)))
+			return TRUE;
 		if (!row->kind || strcmp(row->kind, "ref"))
 			continue;
 		shown = goat_model_row(goat_model_screen(row->open), row->key);
@@ -731,6 +746,7 @@ static void goat_update(struct menu_table_view *view)
 	short focused = view->focused;
 
 	goat_list();
+	goat_bind_frame();
 	if (goat.refocus && shown > 0 && goat.count > 0)
 	{
 		goat.refocus = FALSE;
@@ -791,6 +807,11 @@ static void goat_cell(short index, char const *column, int focused, struct menu_
 	cell->frame = NONE;
 	if (!listed)
 		return;
+	if (listed->bind_kind != GOAT_BIND_NONE)
+	{
+		goat_bind_cell(listed, column, focused, cell);
+		return;
+	}
 	if (!strcmp(column, "label"))
 	{
 		char id[GOAT_PIN_LENGTH];
@@ -858,6 +879,7 @@ static void goat_opened(void)
 	goat.refocus = TRUE;
 	goat_notice_clear();
 	goat_notice_migrated();
+	goat_bind_reset();
 }
 
 struct menu_table_source const pc_menu_goat_source =
@@ -944,17 +966,27 @@ static int goat_changes_heading(short index, unsigned short *words, short size)
 }
 
 /* a change's cells: its setting's label and its new value, as GOAT
-Settings' rows show them (else its setting's name and value as kept) */
+Settings' rows show them (a key or button binding's as CONTROLS' bind rows
+show it; else its setting's name and value as kept) */
 static void goat_changes_cell(short index, char const *column, int focused, struct menu_table_cell *cell)
 {
 	struct goat_row listed;
 	boolean found;
-	char text[96];
+	char text[96], bind_label[96], bind_value[96];
 
 	(void)focused;
 	cell->frame = NONE;
 	if (index < 0 || index >= settings_pending.count)
 		return;
+	if (goat_bind_pending_text(settings_pending.entries[index].name, bind_label, sizeof(bind_label),
+		bind_value, sizeof(bind_value)))
+	{
+		if (!strcmp(column, "label"))
+			halo_menus_utf16(bind_label, cell->text, MENU_TABLE_TEXT_LENGTH);
+		else if (!strcmp(column, "value"))
+			halo_menus_utf16(bind_value, cell->text, MENU_TABLE_TEXT_LENGTH);
+		return;
+	}
 	found = goat_pending_row(index, &listed);
 	if (!strcmp(column, "label"))
 		snprintf(text, sizeof(text), "%s", found ? listed.row->label : settings_pending.entries[index].name);
@@ -1039,6 +1071,8 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 		return goat_keep_value(name, value, size);
 	if (goat_notice_value(name, value, size))
 		return value[0] != 0;
+	if (goat_bind_value(listed, name, value, size))
+		return value[0] != 0;
 	if (!strcmp(name, "goat.tab"))
 		snprintf(value, size, "%s", goat_tab_ids[PIN(goat.tab, 0, GOAT_TAB_COUNT - 1)]);
 	else if (!strcmp(name, "goat.tab_edited"))
@@ -1103,6 +1137,9 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 	short index;
 
 	*deleted = FALSE;
+	/* (a key or a button being taken, or just taken, takes the actions) */
+	if (goat_bind_busy(name))
+		return TRUE;
 	if (!strcmp(name, "goat keep") || !strcmp(name, "goat keep revert"))
 		return goat_keep_action(widget, event, name, deleted);
 	if (!strncmp(name, "goat tab ", 9))
@@ -1241,6 +1278,8 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 	listed = goat_row_at(row != NONE ? row : goat.chosen);
 	if (!listed)
 		return FALSE;
+	if (listed->bind_kind != GOAT_BIND_NONE)
+		return goat_bind_action(listed, name);
 	if (!strcmp(name, "goat reset"))
 	{
 		/* (X: the row's change waiting let go of) */
