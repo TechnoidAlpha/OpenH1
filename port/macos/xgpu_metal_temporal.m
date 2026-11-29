@@ -20,6 +20,10 @@ motion, xgpu_vulkan_fsr.c):
   display.temporal_aa_sharpness is above 0 (xgpu_metal_pipeline.m's
   xgpu_temporal_rcas, ported to MSL from the SDK's FsrRcasF as the Vulkan
   FSR runs it: the same constant, before the tone map; 0 the plain copy).
+  RCAS is drawn with the depth the destination was last drawn with (the
+  HUD's) attached, untouched, and the stream sets its own targets again only
+  as it draws next (xgpu_metal_stream.m), so RCAS, the tone map and the HUD
+  are one render pass, the destination not stored and loaded between them.
   The exposure is fixed at 1 (a 1x1 R16Float of 1), as FSR's. Each
   window (split screen's four) has a scaler and history of its own, made
   again as its sizes or formats change: off the render thread (a scaler
@@ -167,6 +171,9 @@ static int functions_make(void)
 	return 1;
 }
 
+#define WRITE_ALL (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE | XGPU_WRITE_ALPHA)
+#define WRITE_COLOR (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE)
+
 static void pipeline_describe(int function, uint8_t format, uint8_t mask, struct xgpu_metal_pipeline *pipeline)
 {
 	memset(pipeline, 0, sizeof(*pipeline));
@@ -177,8 +184,13 @@ static void pipeline_describe(int function, uint8_t format, uint8_t mask, struct
 	pipeline->samples = 1;
 }
 
-#define WRITE_ALL (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE | XGPU_WRITE_ALPHA)
-#define WRITE_COLOR (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE)
+/* (RCAS's pipeline in a pass with a depth attached, which it neither tests
+nor writes: the pass the HUD goes on drawing in) */
+static void rcas_describe(uint8_t format, uint8_t depth_format, struct xgpu_metal_pipeline *pipeline)
+{
+	pipeline_describe(FUNCTION_RCAS, format, WRITE_ALL, pipeline);
+	pipeline->depth_format = depth_format;
+}
 
 int xgpu_metal_motion_prepare(uint8_t view_format)
 {
@@ -208,25 +220,26 @@ int xgpu_metal_motion_prepare(uint8_t view_format)
 			xgpu_metal_prepare(&pipeline);
 			pipeline_describe(FUNCTION_RCAS, formats[index], WRITE_ALL, &pipeline);
 			xgpu_metal_prepare(&pipeline);
+			/* (with the HUD's depth attached: xgpu_metal_metalfx_frame's) */
+			rcas_describe(formats[index], XGPU_METAL_FORMAT_D24S8, &pipeline);
+			xgpu_metal_prepare(&pipeline);
 		}
 	}
 	return 1;
 }
 
-/* a function's triangle over the rectangle into a texture, reading two */
-static void pass_draw(int function, uint32_t into, uint8_t format, uint8_t mask, const int32_t rectangle[4],
-	uint32_t texture0, uint32_t texture1, const struct xgpu_metal_motion_uniforms *uniforms)
+/* a function's triangle over the rectangle into a texture (with a depth
+attached, untouched: 0 none), reading two */
+static void pass_draw_with(const struct xgpu_metal_pipeline *described, uint32_t into, uint32_t depth,
+	const int32_t rectangle[4], uint32_t texture0, uint32_t texture1, const struct xgpu_metal_motion_uniforms *uniforms)
 {
-	struct xgpu_metal_pipeline pipeline;
+	struct xgpu_metal_pipeline pipeline = *described;
 	struct xgpu_metal_dynamic_state dynamic;
 	struct xgpu_metal_sampler sampler;
 	uint32_t stage, kind;
 
-	if (!functions_make())
-		return;
 	kind = xgpu_metal_pass_kind(XGPU_METAL_PASS_TEMPORAL);
-	xgpu_metal_set_targets(into, 0, 0, 0, 0);
-	pipeline_describe(function, format, mask, &pipeline);
+	xgpu_metal_set_targets(into, 0, 0, depth, 0);
 	xgpu_metal_set_pipeline(&pipeline);
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -246,6 +259,22 @@ static void pass_draw(int function, uint32_t into, uint8_t format, uint8_t mask,
 	xgpu_metal_draw(XGPU_METAL_PRIMITIVE_TRIANGLES, 3, 0, 0, (struct xgpu_metal_source){ XGPU_METAL_SOURCE_NONE, 0, 0, 0 });
 	xgpu_metal_pass_kind(kind);
 }
+
+static void pass_draw(int function, uint32_t into, uint8_t format, uint8_t mask, const int32_t rectangle[4],
+	uint32_t texture0, uint32_t texture1, const struct xgpu_metal_motion_uniforms *uniforms)
+{
+	struct xgpu_metal_pipeline pipeline;
+
+	if (!functions_make())
+		return;
+	pipeline_describe(function, format, mask, &pipeline);
+	pass_draw_with(&pipeline, into, 0, rectangle, texture0, texture1, uniforms);
+}
+
+#ifdef XGPU_METAL_METALFX
+static void place_into(uint32_t output, uint32_t destination, uint32_t depth, const int32_t rectangle[4],
+	float sharpness);
+#endif
 
 void xgpu_metal_motion_resolve(uint32_t into, uint32_t objects, uint32_t depth, const int32_t rectangle[4],
 	const struct xgpu_metal_motion_uniforms *uniforms)
@@ -638,7 +667,7 @@ static int upscale_spatial(struct metalfx_window *entry, const struct xgpu_metal
 	entry->spatial.inputContentHeight = fit.input_height;
 	[entry->spatial encodeToCommandBuffer:buffer];
 	xgpu_metal_pass_kind(kind);
-	xgpu_metal_metalfx_place(entry->output, frame->destination, place, frame->sharpness);
+	place_into(entry->output, frame->destination, frame->destination_depth, place, frame->sharpness);
 	return 1;
 }
 
@@ -822,7 +851,7 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 	}
 	xgpu_metal_pass_kind(kind);
 	/* (the output into the destination's window) */
-	xgpu_metal_metalfx_place(entry->output, frame->destination, place, frame->sharpness);
+	place_into(entry->output, frame->destination, frame->destination_depth, place, frame->sharpness);
 	return 1;
 }
 #endif
@@ -830,6 +859,21 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 void xgpu_metal_metalfx_place(uint32_t output, uint32_t destination, const int32_t rectangle[4], float sharpness)
 {
 #ifdef XGPU_METAL_METALFX
+	place_into(output, destination, 0, rectangle, sharpness);
+#else
+	(void)output;
+	(void)destination;
+	(void)rectangle;
+	(void)sharpness;
+#endif
+}
+
+#ifdef XGPU_METAL_METALFX
+/* (xgpu_metal_metalfx_place's, RCAS drawn with depth attached where its
+pipeline for it is made: 0 none) */
+static void place_into(uint32_t output, uint32_t destination, uint32_t depth, const int32_t rectangle[4],
+	float sharpness)
+{
 	id<MTLTexture> from = xgpu_metal_texture(output), into = xgpu_metal_texture(destination);
 	id<MTLBlitCommandEncoder> blit;
 	uint32_t kind;
@@ -841,13 +885,26 @@ void xgpu_metal_metalfx_place(uint32_t output, uint32_t destination, const int32
 	if (sharpness > 0.0f)
 	{
 		struct xgpu_metal_motion_uniforms uniforms;
+		struct xgpu_metal_pipeline pipeline;
 
+		if (!functions_make())
+			return;
 		memset(&uniforms, 0, sizeof(uniforms));
 		uniforms.metrics[0] = exp2f(-(2.0f - 2.0f * (sharpness < 1.0f ? sharpness : 1.0f)));
 		uniforms.window[0] = (float)rectangle[0];
 		uniforms.window[1] = (float)rectangle[1];
-		pass_draw(FUNCTION_RCAS, destination, backend_format(into.pixelFormat), WRITE_ALL, rectangle, output, 0,
-			&uniforms);
+		/* (the HUD's depth attached, the pass going on into the tone map
+		and the HUD, not stored and loaded again between: where its
+		pipeline is not made yet, without it, the pipeline asked for) */
+		rcas_describe(backend_format(into.pixelFormat), depth ? XGPU_METAL_FORMAT_D24S8 : XGPU_METAL_FORMAT_NONE,
+			&pipeline);
+		if (depth && !xgpu_metal_pipeline_made(&pipeline))
+		{
+			xgpu_metal_prepare(&pipeline);
+			depth = 0;
+			pipeline.depth_format = XGPU_METAL_FORMAT_NONE;
+		}
+		pass_draw_with(&pipeline, destination, depth, rectangle, output, 0, &uniforms);
 		return;
 	}
 	kind = xgpu_metal_pass_kind(XGPU_METAL_PASS_TEMPORAL);
@@ -860,13 +917,8 @@ void xgpu_metal_metalfx_place(uint32_t output, uint32_t destination, const int32
 		destinationOrigin:MTLOriginMake((NSUInteger)rectangle[0], (NSUInteger)rectangle[1], 0)];
 	[blit endEncoding];
 	xgpu_metal_pass_kind(kind);
-#else
-	(void)output;
-	(void)destination;
-	(void)rectangle;
-	(void)sharpness;
-#endif
 }
+#endif
 
 int xgpu_metal_metalfx_upscale(const struct xgpu_metal_metalfx_frame *frame)
 {
