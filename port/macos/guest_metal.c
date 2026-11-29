@@ -9,7 +9,7 @@ translate its arguments with the base register.
 
 int host_metal_window_open(unsigned int window);
 void host_metal_battery_saver(int on);
-void host_metal_vsync(int on);
+void host_metal_vsync(int mode);
 unsigned long long host_metal_frame_phase(void);
 unsigned int host_metal_frame_period(void);
 unsigned int host_metal_frame_budget(void);

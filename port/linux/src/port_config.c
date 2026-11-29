@@ -276,8 +276,9 @@ static const struct config_setting config_settings[] =
 		"each frame just in time for the refresh it is shown at, its input read\n"
 		"then, with no frames queued ahead: \"on\" or \"auto\". \"off\" starts each\n"
 		"frame as soon as at most one waits for the display. Either way the game\n"
-		"is never more than a frame ahead of the display. The Mac's frames are\n"
-		"paced by its display already." },
+		"is never more than a frame ahead of the display. On the Mac \"on\" and\n"
+		"\"auto\" also start each frame with vsync off just in time for the GPU,\n"
+		"with at most one frame before it still on the GPU." },
 	{ "display.vrr", _config_string, "\"auto\"", "HALO_VRR", _environment_value, _platform_desktop,
 		"For a display of variable refresh (G-SYNC, FreeSync): \"on\" presents\n"
 		"with vsync and holds the frames display.vrr_cap_margin a second under\n"

@@ -44,7 +44,11 @@ vsync off elsewhere, a frame's time is its own, not rounded up to the
 refreshes' (at 120 Hz, frames of 17 ms had been shown for 25), and
 fullscreen it may tear; in a window the window server shows the newest
 frame at its next composite, without tearing. The link still draws the
-loading screen and the black before the game's first frame.
+loading screen and the black before the game's first frame. With
+display.low_latency (auto: on), each frame then starts just in time for
+the GPU, at most one before it unfinished there (host_metal_vsync), so that
+a GPU-bound game queues no frames ahead of it; each second the log says the
+frames in flight and the drawables pending (latency_log).
 
 HALO_METAL_UNPACED (with vsync on: the replay's measure of the GPU's and
 the render thread's full speed) has the link show the newest frame queued
@@ -265,6 +269,10 @@ static struct
 	the screen's headroom was read for them */
 	_Atomic int immediate, immediate_pending;
 	BOOL link_paused;
+	/* display.low_latency (host_metal_vsync): its "off", and the pacing the
+	stream was last told, for the log */
+	BOOL low_latency_off;
+	int pacing_told;
 	/* the link's delegate (HaloDisplayLinkTarget), for a link made again */
 	id link_target;
 	double immediate_edr_read;
@@ -344,6 +352,13 @@ static struct
 	double last_callback_seconds, callback_most_seconds;
 	BOOL last_gap;
 	_Atomic int drawables_pending;
+	/* (the latency line, each second: latency_log) the frames queued for
+	the display since the last; at each, the game's frames handed over and
+	not done on the GPU (the ring's submitted less retired), summed and the
+	most; the most drawables waiting to reach the screen; the line's last
+	time (the link's thread's) */
+	_Atomic uint32_t second_frames, second_ahead_sum, second_ahead_most, second_drawables_most;
+	double second_since;
 	/* each queued image's frame's input time (host_render_stream_frame_input) */
 	uint64_t frame_input[PRESENT_IMAGES];
 	uint64_t frame_ready[PRESENT_IMAGES];
@@ -1287,6 +1302,18 @@ void host_metal_present_queue(id<MTLTexture> image, uint64_t frame)
 			}
 			presentation.frame_ready[index] = frame;
 			queued = YES;
+			{
+				const struct xgpu_stream_ring *ring = host_render_stream_ring();
+				uint32_t ahead = ring ? __atomic_load_n(&ring->frames_submitted, __ATOMIC_ACQUIRE) -
+					__atomic_load_n(&ring->frames_retired, __ATOMIC_ACQUIRE) : 0;
+
+				if (ahead > 64)
+					ahead = 0;
+				atomic_fetch_add(&presentation.second_frames, 1);
+				atomic_fetch_add(&presentation.second_ahead_sum, ahead);
+				if (ahead > atomic_load(&presentation.second_ahead_most))
+					atomic_store(&presentation.second_ahead_most, ahead);
+			}
 			if (presentation.stats_interval > 0.0)
 				xgpu_metal_compile_totals(&presentation.compiled[index]);
 			presentation.frames_seen = YES;
@@ -1428,6 +1455,50 @@ static const char *thermal_state(void)
 	default:
 		return "unknown";
 	}
+}
+
+/* the pacing the stream is told, in words (host_metal_vsync) */
+static const char *pacing_words(int paced)
+{
+	return paced == HOST_RENDER_DISPLAY_VARIABLE ? "on: each frame started just in time for the GPU, at most one "
+		"before it unfinished there (vsync off)" : paced == HOST_RENDER_DISPLAY_PACED ? "on: each frame started just in "
+		"time for its refresh (vsync on)" : paced == HOST_RENDER_DISPLAY_BOUNDED ? "off: each frame started as soon as "
+		"at most one waits for the display (vsync on)" : "off: frames started as the GPU's two in flight allow";
+}
+
+/* (the link's thread, each second while the game's frames come, whatever
+HALO_METAL_STATS says: a problem report's log has it) the frames queued
+for the display, the game's frames handed over and not yet done on the
+GPU as each was (its mean and most: 1 is none queued ahead of the GPU), the
+most drawables waiting to reach the screen, and the input to screen times
+(left to pacing_log's line where HALO_METAL_STATS logs them) */
+static void latency_log(double now)
+{
+	uint32_t frames, sum, most, drawables;
+	float median = 0.0f, high = 0.0f;
+	uint32_t shown = 0;
+
+	if (presentation.second_since <= 0.0)
+		presentation.second_since = now;
+	if (now - presentation.second_since < 1.0)
+		return;
+	frames = atomic_exchange(&presentation.second_frames, 0);
+	sum = atomic_exchange(&presentation.second_ahead_sum, 0);
+	most = atomic_exchange(&presentation.second_ahead_most, 0);
+	drawables = atomic_exchange(&presentation.second_drawables_most, 0);
+	if (frames && presentation.stats_interval <= 0.0)
+		shown = host_render_stream_latency(&median, &high);
+	if (frames)
+	{
+		char latency[96] = "";
+
+		if (shown)
+			snprintf(latency, sizeof(latency), "; input to screen %.1f ms median, %.1f ms 95th percentile", median, high);
+		host_logf(HOST_LOG_INFO, "metal: %.1f s: %u frames; frames in flight %.2f mean, %u most; drawables "
+			"pending %u most (of %u)%s; low latency %s", now - presentation.second_since, frames, (double)sum / frames,
+			most, drawables, (unsigned)presentation.layer.maximumDrawableCount, latency, pacing_words(presentation.pacing_told));
+	}
+	presentation.second_since = now;
 }
 
 static void pacing_log(double now)
@@ -2061,7 +2132,12 @@ static void present_taken(id<CAMetalDrawable> drawable, double target, const str
 		[encoder endEncoding];
 		if (loading_image)
 			loading_screen_capture(buffer, drawable.texture, &loading_frame);
-		atomic_fetch_add(&presentation.drawables_pending, 1);
+		{
+			uint32_t pending = (uint32_t)atomic_fetch_add(&presentation.drawables_pending, 1) + 1;
+
+			if (pending > atomic_load(&presentation.second_drawables_most))
+				atomic_store(&presentation.second_drawables_most, pending);
+		}
 #if TARGET_OS_SIMULATOR
 		/* (the iOS simulator's drawables say nothing of their presentation:
 		taken as shown once drawn, at no known time) */
@@ -2225,12 +2301,16 @@ static void immediate_present(void)
 		layer_hdr_choose();
 		if (presentation.stats_interval > 0.0 && now - presentation.stats_since >= presentation.stats_interval)
 			pacing_log(now);
+		latency_log(now);
 		drawable_size_apply();
+		/* (the drawable first, then the frame: a wait for a drawable, all
+		of them on their way to the screen, then shows the newest frame
+		queued by its end, not the one queued before it) */
+		drawable = presentation.link ? nil : [presentation.layer nextDrawable];
 		take_frame(&taken, 0, 0, NO);
 		if (!taken.image)
 			return;
 		presentation.ticks++;
-		drawable = presentation.link ? nil : [presentation.layer nextDrawable];
 		if (!drawable)
 		{
 			image_release(taken.index);
@@ -2339,6 +2419,7 @@ static void immediate_present(void)
 		link_grid(update);
 		if (presentation.stats_interval > 0.0 && now - presentation.stats_since >= presentation.stats_interval)
 			pacing_log(now);
+		latency_log(now);
 		/* the frame is latched now (the link calls about two refreshes before
 		the frame is on screen; one taken later, nearer the link's deadline,
 		misses its refresh): the game starts each frame to be ready by the
@@ -2653,20 +2734,50 @@ void host_metal_battery_saver(int on)
 }
 
 /* (a host import: the guest's sdl_platform.c, as the window opens and as
-display.vsync changes) on, the game is paced by the link's refreshes; off,
-it draws as fast as its own clock lets it (display.max_fps, sdl_platform.c's
-platform_video_swap) and (macOS) each frame is presented as it comes,
-unsynced (immediate_present); iOS's refreshes show the newest frame, those
-queued before it dropped (as HALO_METAL_UNPACED) */
-void host_metal_vsync(int on)
+display.vsync or display.low_latency changes; mode: 1 vsync on, 2
+display.low_latency "off") vsync on, the game is paced by the link's
+refreshes; off, it draws as fast as its own clock lets it (display.max_fps,
+sdl_platform.c's platform_video_swap) and (macOS) each frame is presented as
+it comes, unsynced (immediate_present); iOS's refreshes show the newest
+frame, those queued before it dropped (as HALO_METAL_UNPACED).
+
+display.low_latency ("auto" and "on"; frame_pacing.h): with vsync on, each
+frame is started just in time for the refresh it is for (as before). With
+vsync off (macOS) each frame is started just in time for the GPU
+(HOST_RENDER_DISPLAY_VARIABLE, as VRR's on Vulkan): at most one frame
+before it still unfinished on the GPU (host_render_stream_frames_ahead(1)),
+its start its lead before the GPU is predicted free of that one
+(xgpu_metal.m tells the stream each command buffer's completion:
+host_render_stream_gpu_passed). The game writes a frame while the GPU draws
+the one before, so the frame rate is the longer of the two, as before; but
+a GPU-bound game no longer runs two frames ahead of it. Before (the
+stream's frames_in_flight, 2), a frame's input was read once the frame
+three before it was done: GPU-bound at 120 Hz (an M1 Max at its full
+8.3 ms), each picture was about three of the GPU's frames, 25 ms, old when
+shown, where now it is one and the game's lead. "off": vsync on, the
+frames bounded by the display alone (HOST_RENDER_DISPLAY_BOUNDED); vsync
+off, the stream's frames in flight, as before. */
+void host_metal_vsync(int mode)
 {
+	BOOL on = (mode & 1) != 0;
 	BOOL unpaced = !on || presentation.unpaced_forced;
+	int paced;
 
 	pthread_mutex_lock(&presentation.lock);
 	presentation.unpaced = unpaced;
+	presentation.low_latency_off = (mode & 2) != 0;
 	pthread_cond_broadcast(&presentation.freed);
 	pthread_mutex_unlock(&presentation.lock);
-	host_render_stream_display_paced(!unpaced);
+	paced = !unpaced ? (presentation.low_latency_off ? HOST_RENDER_DISPLAY_BOUNDED : HOST_RENDER_DISPLAY_PACED) : 0;
+#if !TARGET_OS_IPHONE
+	if (!on && !presentation.unpaced_forced && !presentation.low_latency_off)
+		paced = HOST_RENDER_DISPLAY_VARIABLE;
+#endif
+	host_render_stream_frames_ahead(paced == HOST_RENDER_DISPLAY_VARIABLE ? 1 : -1);
+	host_render_stream_display_paced(paced);
+	if (paced != presentation.pacing_told)
+		host_logf(HOST_LOG_INFO, "metal: low latency %s", pacing_words(paced));
+	presentation.pacing_told = paced;
 #if !TARGET_OS_IPHONE
 	/* (each frame presented as it comes, the layer out of sync with the
 	display: immediate_present; the link and the layer as before, with
@@ -2969,6 +3080,7 @@ int host_metal_window_open(uint32_t window)
 		getenv("HALO_METAL_UNPACED") && atoi(getenv("HALO_METAL_UNPACED"));
 	/* (the game starts each frame as the display takes the last: frame_pacing.h) */
 	host_render_stream_display_paced(!presentation.unpaced);
+	presentation.pacing_told = presentation.unpaced ? 0 : HOST_RENDER_DISPLAY_PACED;
 	presentation.stats_since = presentation.started = seconds_now();
 	atomic_store(&presentation.present_slack_least_us, 1000000);
 	atomic_store(&presentation.active, 1);

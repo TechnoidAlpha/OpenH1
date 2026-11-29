@@ -1788,9 +1788,14 @@ int host_metal_window_open(unsigned int window);
 /* port/macos/host_metal.m: battery saver on or off (battery_saver.c), the
 display link at a whole fraction of the display's rate (frame_pacing.h) */
 void host_metal_battery_saver(int on);
-/* port/macos/host_metal.m: display.vsync, the game paced by the display or
-drawn as fast as display.max_fps lets it (frame_interval_ns) */
-void host_metal_vsync(int on);
+/* port/macos/host_metal.m: display.vsync (HOST_METAL_VSYNC), the game paced
+by the display or drawn as fast as display.max_fps lets it
+(frame_interval_ns); and display.low_latency "off" (HOST_METAL_LOW_LATENCY_OFF;
+"on" and "auto": each frame started just in time for the refresh with vsync,
+for the GPU without it) */
+void host_metal_vsync(int mode);
+#define HOST_METAL_VSYNC 1
+#define HOST_METAL_LOW_LATENCY_OFF 2
 /* port/macos/host_metal.m: with vsync off, a start time for the game's
 frames on CLOCK_MONOTONIC (0: none), and the display's refreshes' period
 in nanoseconds (platform_frame_slot) */
@@ -2421,7 +2426,12 @@ void platform_frame_rate_apply(void)
 	interval = platform_interval_take();
 	platform_vrr_applied = platform_vrr();
 #if defined(HALO_METAL)
-	host_metal_vsync(platform_vsync());
+	{
+		const char *low_latency = config_string("display.low_latency");
+
+		host_metal_vsync((platform_vsync() ? HOST_METAL_VSYNC : 0) |
+			(low_latency && !strcmp(low_latency, "off") ? HOST_METAL_LOW_LATENCY_OFF : 0));
+	}
 	host_metal_battery_saver(saving);
 #elif defined(HALO_VULKAN)
 	/* (the window open already: only its swap interval and
