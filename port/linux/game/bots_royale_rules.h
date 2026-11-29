@@ -37,6 +37,16 @@ straight inwards, kept a little inside the box */
 void bots_royale_beam_refuge(short side, float fraction, struct bots_royale_box const *box, float margin,
 	float *x, float *y);
 
+/* the same of a ring (Glassed's beam): a fire grown out from a point
+(beam_x, beam_y) to a reach (world units) from it. The margin is how far
+the point is past the reach (positive ahead, safe); the refuge moves (x, y)
+straight away from the beam to the margin, kept a little inside the box, and
+where the box leaves no such point, takes the box's corner farthest from the
+beam, pulled in by the margin */
+float bots_royale_ring_margin(float beam_x, float beam_y, float reach, float x, float y);
+void bots_royale_ring_refuge(float beam_x, float beam_y, float reach, struct bots_royale_box const *box, float margin,
+	float *x, float *y);
+
 /* ---- insertion */
 
 /* the fraction of its Pelican's path at which a squad jumps: the squads
@@ -98,6 +108,9 @@ struct bots_royale_view
 	/* the front moving now, or seconds until it next moves */
 	int beam_moving;
 	float seconds_to_move;
+	/* how long before it moves a bot goes in (0: BOTS_ROYALE_MOVE_IN_SECONDS,
+	Royale's; a ring's surge, bots_royale_ring_move_in_seconds) */
+	float move_in_seconds;
 	/* its squadmate: in the game and standing, downed (and how far, and
 	how far ahead of the beam they are) */
 	int mate_standing;
@@ -117,6 +130,13 @@ struct bots_royale_view
 #define BOTS_ROYALE_REFUGE_MARGIN 20.0f
 #define BOTS_ROYALE_REVIVE_CALM_SECONDS 3.0f
 #define BOTS_ROYALE_REGROUP_DISTANCE 30.0f
+
+/* a ring's surge outruns a bot: it goes in this long before one, the time to
+run from where it stands (margin_target ahead of where the surge lands, at a
+cyborg's 2.25 world units a second, half again for the paths' turns) and
+some to spare, never less than Royale's */
+#define BOTS_ROYALE_RUN_SPEED 2.25f
+float bots_royale_ring_move_in_seconds(float margin_target);
 
 short bots_royale_decide(struct bots_royale_view const *view);
 /* the decision keeps to its way while it fights (bots.c's goal in the fight) */

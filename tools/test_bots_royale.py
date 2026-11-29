@@ -62,6 +62,57 @@ int main(void)
 	bots_royale_beam_refuge(_bots_royale_side_west, 0.95f, &box, 20, &x, &y);
 	CHECK("refuge_kept_in_box", x <= 100 && x >= 0);
 
+	/* the ring (Glassed's beam), from a point off the box on each side and
+	off a corner: a point's margin is its distance from the beam past the
+	reach; the refuge goes straight away from the beam to the margin, inside
+	the box */
+	{
+		static float const beams[5][2] = { { 50, 245 }, { 145, 100 }, { 50, -45 }, { -45, 100 }, { -30, -30 } };
+		short beam;
+		int moved_away = 1, kept_in = 1, safe = 1, behind = 1;
+
+		CHECK("ring_margin_ahead", fabsf(bots_royale_ring_margin(50, -45, 60, 50, 35) - 20) < 0.01f);
+		CHECK("ring_margin_behind", bots_royale_ring_margin(50, -45, 60, 50, 5) < 0);
+		CHECK("ring_margin_corner", fabsf(bots_royale_ring_margin(-30, -30, 50, 10, 0) - 0) < 0.01f);
+		for (beam = 0; beam < 5; beam++)
+		{
+			float bx = beams[beam][0], by = beams[beam][1];
+			/* (a point 40 in from the box's edge nearest the beam, the reach past it) */
+			float px = bx < 0 ? 40 : bx > 100 ? 60 : 50, py = by < 0 ? 40 : by > 200 ? 160 : 100;
+			float reach = (float)sqrt((px - bx) * (px - bx) + (py - by) * (py - by)) + 10;
+			float cross;
+
+			if (bots_royale_ring_margin(bx, by, reach, px, py) >= 0)
+				behind = 0;
+			x = px; y = py;
+			bots_royale_ring_refuge(bx, by, reach, &box, 20, &x, &y);
+			if (bots_royale_ring_margin(bx, by, reach, x, y) < 20 - 0.01f)
+				safe = 0;
+			if (x < 4 - 0.01f || x > 96 + 0.01f || y < 4 - 0.01f || y > 196 + 0.01f)
+				kept_in = 0;
+			/* (on the line from the beam through the point, beyond it) */
+			cross = (px - bx) * (y - by) - (py - by) * (x - bx);
+			if (fabsf(cross) > 0.05f * reach || (x - px) * (px - bx) + (y - py) * (py - by) < 0)
+				moved_away = 0;
+		}
+		CHECK("ring_point_behind", behind);
+		CHECK("ring_refuge_safe", safe);
+		CHECK("ring_refuge_in_box", kept_in);
+		CHECK("ring_refuge_away_from_beam", moved_away);
+		x = 50; y = 150;
+		bots_royale_ring_refuge(50, -45, 60, &box, 20, &x, &y);
+		CHECK("ring_refuge_ahead_stays", fabsf(x - 50) < 0.01f && fabsf(y - 150) < 0.01f);
+		/* (no point of the box far enough: the furthest it has, never behind the box's corner) */
+		x = 50; y = 100;
+		bots_royale_ring_refuge(50, -45, 240, &box, 20, &x, &y);
+		CHECK("ring_refuge_box_full", x >= 4 && x <= 96 && y >= 4 && y <= 196 &&
+			bots_royale_ring_margin(50, -45, 240, x, y) >= bots_royale_ring_margin(50, -45, 240, 80, 180));
+	}
+	/* a surge outruns a bot: far from where it lands, it goes in earlier than
+	Royale's lead; near it, Royale's */
+	CHECK("ring_lead_far", bots_royale_ring_move_in_seconds(-60) > 50);
+	CHECK("ring_lead_near", bots_royale_ring_move_in_seconds(11) == BOTS_ROYALE_MOVE_IN_SECONDS);
+
 	/* the jump: squads in order along the path, within its middle, each in
 	its own share whatever its random number */
 	last = 0;
@@ -120,6 +171,11 @@ int main(void)
 	CHECK("move_in_while_moving", bots_royale_decide(&view) == _bots_royale_decide_move_in);
 	view = calm(); view.margin_now = 30; view.margin_target = 4; view.seconds_to_move = 10; view.fighting = 1;
 	CHECK("move_in_while_fighting", bots_royale_decide(&view) == _bots_royale_decide_move_in);
+	/* a ring's surge: far from where it lands, in well before it; Royale's lead alone, not yet */
+	view = calm(); view.margin_now = 30; view.margin_target = -60; view.seconds_to_move = 45;
+	CHECK("no_move_in_royale_lead", bots_royale_decide(&view) == _bots_royale_decide_default);
+	view.move_in_seconds = bots_royale_ring_move_in_seconds(view.margin_target);
+	CHECK("move_in_ring_lead", bots_royale_decide(&view) == _bots_royale_decide_move_in);
 	/* revive: only calm, and not into the beam */
 	view = calm(); view.mate_standing = 0; view.mate_downed = 1; view.mate_distance = 12;
 	CHECK("revive_when_calm", bots_royale_decide(&view) == _bots_royale_decide_revive);
@@ -161,15 +217,19 @@ int main(void)
 '''
 
 
-def _run(tmp_path, mutation):
-    work = tmp_path / ("mutant" if mutation else "rules")
+def _run(tmp_path, mutation, fault=None):
+    work = tmp_path / ("mutant" if mutation or fault else "rules")
     work.mkdir()
     driver = work / "driver.c"
     driver.write_text(DRIVER)
     rules = RULES
-    if mutation:
+    if mutation or fault:
+        text = RULES.read_text()
+        if fault:
+            assert fault[0] in text, f"the fault's text is not in the rules: {fault[0]}"
+            text = text.replace(fault[0], fault[1], 1)
         rules = work / "bots_royale_rules.c"
-        rules.write_text("#define BOTS_ROYALE_RULES_MUTATION 1\n" + RULES.read_text())
+        rules.write_text(("#define BOTS_ROYALE_RULES_MUTATION 1\n" if mutation else "") + text)
     exe = compile_tool(work, [driver, rules])
     result = subprocess.run([str(exe)], capture_output=True, text=True)
     return result.returncode, result.stdout
@@ -187,3 +247,23 @@ def test_bots_royale_rules_catch_a_fight_before_the_beam(tmp_path):
     assert code != 0
     assert "FAIL flee_beam_while_fighting" in output
     assert "FAIL move_in_while_fighting" in output
+
+
+# (Glassed's ring) a fault planted in the rules' text, and the check that must catch it
+RING_FAULTS = {
+    "ring-margin-inward": (("return (float)sqrt(dx * dx + dy * dy) - reach;",
+                            "return reach - (float)sqrt(dx * dx + dy * dy);"), "ring_margin_ahead"),
+    "ring-refuge-never-moves": (("\tif (distance < wanted)\n", "\tif (0)\n"), "ring_refuge_away_from_beam"),
+    "ring-refuge-toward-beam": (("\t\t\t*x = beam_x + dx / distance * wanted;", "\t\t\t*x = beam_x - dx / distance * wanted;"),
+                                "ring_refuge_away_from_beam"),
+    "ring-lead-royale": (("return run > BOTS_ROYALE_MOVE_IN_SECONDS ? run : BOTS_ROYALE_MOVE_IN_SECONDS;",
+                          "return run * 0.0f + BOTS_ROYALE_MOVE_IN_SECONDS;"), "move_in_ring_lead"),
+}
+
+
+def test_bots_royale_rules_catch_ring_faults(tmp_path):
+    """negative controls: each fault planted in the ring's rules fails its check"""
+    for name, (fault, check) in RING_FAULTS.items():
+        (tmp_path / name).mkdir()
+        code, output = _run(tmp_path / name, False, fault)
+        assert code != 0 and f"FAIL {check}" in output, f"the ring's fault {name} went unseen:\n{output}"

@@ -1,6 +1,9 @@
 """The real sweep of Royale's glassing beam (port/linux/game/royale_beam.c): where the front is at a tick (each stage
 holds, then moves), how far a point is behind it (out of the bounds counts as behind), the damage a player takes
-standing still, and the side drawn from the game's seed."""
+standing still, and the side drawn from the game's seed; the questions every part asks of it, a line's the bots' old
+answers; and Glassed's ring: its sweep (creeps hold, surges move, the countdown to the next surge, the target where it
+lands), its point off the map from the seed, its questions from each side and a corner, its arc in the bounds, and the
+fire kept off the gulag's players."""
 
 import re
 import sys
@@ -11,7 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions"]
+CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
+         "ring-questions", "ring-arc", "gulag-no-fire"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -37,6 +41,37 @@ NEGATIVE_CONTROLS = {
     # a line's way to safety toward its side
     "line-way-reversed": (("case ROYALE_SIDE_NORTH: way->j = -1.0f; break;", "case ROYALE_SIDE_NORTH: way->j = 1.0f; break;"),
                           "line-questions"),
+    # (the ring) a creep counted as moving, as Royale's stages would
+    "ring-creep-moving": (("\t\tstatus->moving = FALSE;\n\t\tstatus->ticks_to_move = royale_beam_stage_move_start",
+                           "\t\tstatus->ticks_to_move = royale_beam_stage_move_start"), "ring-status"),
+    # the countdown left at Royale's (none while a creep moves)
+    "ring-no-countdown": (("\t\tstatus->ticks_to_move = royale_beam_stage_move_start(stages, stage_count, ticks_per_second, "
+                           "index) - ticks;", ""), "ring-status"),
+    # the target where the creep ends, not where the next surge lands
+    "ring-target-creep": (("\t\tstatus->target = stages[index].end;\n", ""), "ring-status"),
+    # the reach measured from the beam's point, not from the box's nearest edge
+    "ring-reach-from-point": (("return geometry->nearest + fraction * (geometry->farthest - geometry->nearest);",
+                               "return fraction * geometry->farthest;"), "ring-questions"),
+    # the seed ignored: always the same point
+    "ring-unseeded": (("return (real)(hash & 0xFFFFFF) / 16777216.0f;", "return 0.5f;"), "ring-point"),
+    # the corners' quarter circles left out: the point off a corner too far
+    "ring-square-corners": (("\t\tgeometry->point.x = corner.x + distance * cosf(angle);\n"
+                             "\t\tgeometry->point.y = corner.y + distance * sinf(angle);",
+                             "\t\tgeometry->point.x = corner.x + distance * (cosf(angle) < 0 ? -1 : 1);\n"
+                             "\t\tgeometry->point.y = corner.y + distance * (sinf(angle) < 0 ? -1 : 1);"), "ring-point"),
+    # safety toward the beam
+    "ring-way-toward-beam": (("\t\tway->i = x - geometry->point.x;\n\t\tway->j = y - geometry->point.y;",
+                              "\t\tway->i = geometry->point.x - x;\n\t\tway->j = geometry->point.y - y;"),
+                             "ring-questions"),
+    # the arc drawn off the bounds too
+    "ring-arc-unclipped": (("return point->x >= geometry->box.minimum_x",
+                            "return point->x >= geometry->box.minimum_x - 1000.0f"), "ring-arc"),
+    # the span to one side of the box's middle only
+    "ring-span-half": (("\t\t*least = MIN(*least, angle);", "\t\t*least = MIN(*least, 0.0f * angle);"), "ring-arc"),
+    # the gulag's players burning
+    "gulag-burns": (("return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;",
+                     "return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || state == ROYALE_PLAYER_GULAG;"),
+                    "gulag-no-fire"),
 }
 
 
@@ -52,17 +87,26 @@ def generated(fault=None):
         rules,
         side_enum,
         enum_with(header, "ROYALE_BEAM_LINE = 0"),
+        enum_with(header, "ROYALE_PLAYER_NONE = -1"),
         structure(header, "royale_bounds"),
         structure(header, "royale_beam_stage"),
         structure(source, "royale_beam_status"),
         defaults,
         function(source, "royale_beam_status_at"),
+        function(source, "royale_beam_stage_move_start"),
+        function(source, "royale_beam_ring_status_at"),
         function(source, "royale_beam_depth_at"),
         function(source, "royale_beam_choose_side"),
         structure(source, "royale_beam_geometry"),
+        function(source, "royale_beam_ring_reach"),
+        function(source, "royale_beam_ring_share"),
+        function(source, "royale_beam_ring_place"),
+        function(source, "royale_beam_ring_span"),
+        function(source, "royale_beam_ring_front_point"),
         function(source, "royale_beam_margin_at"),
         function(source, "royale_beam_refuge_at"),
         function(source, "royale_beam_safe_way_at"),
+        function(source, "royale_beam_state_burns"),
     ])
     if fault:
         code = mutated(code, *fault)

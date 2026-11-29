@@ -375,14 +375,23 @@ real royale_beam_target(void);
 long royale_beam_ticks_to_move(void);
 /* (bots, insertion, fx, HUD) the beam's questions, whatever its shape: ask
 these, not the side. On the ground, in world units: how far a point is ahead
-of the fire (negative: behind it), now or at its target (where the current
-stage ends), a very large number while no beam runs (bots_royale_rules.h's
-BOTS_ROYALE_NO_BEAM); the point nearest (x, y) at least margin ahead of the
-fire (now or its target), kept inside the play bounds (FALSE, unchanged, while
-no beam runs); the way toward safety from a point (FALSE while none) */
+of the fire (negative: behind it), now or at its target (a line's: where the
+current stage ends; a ring's: where the next surge lands, the end of the one
+running while one runs, the whole map after the last), a very large number
+while no beam runs (bots_royale_rules.h's BOTS_ROYALE_NO_BEAM); the point
+nearest (x, y) at least margin ahead of the fire (now or its target), kept
+inside the play bounds (FALSE, unchanged, while no beam runs); the way toward
+safety from a point (FALSE while none) */
 real royale_beam_margin(real_point3d const *point, boolean target);
 boolean royale_beam_refuge(boolean target, real margin, real *x, real *y);
 boolean royale_beam_safe_way(real_point3d const *point, real_vector2d *way);
+/* the beam's shape (enum royale_beam_shape: a line unless a Glassed game's
+ring runs); a ring's point off the map, FALSE for a line */
+short royale_beam_shape(void);
+boolean royale_beam_ring_point(real_point2d *point);
+/* (gulag) a ring's surge that closes the gulag (Glassed's
+gulag_closes_at_surge) has started: FALSE for a line, or before it */
+boolean royale_beam_gulag_closed(void);
 
 /* (bots) insertion lane: an IN_PELICAN player's Pelican, FALSE if none */
 boolean royale_insertion_pelican_position(long player_index, real_point3d *position, real_vector3d *velocity);

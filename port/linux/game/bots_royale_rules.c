@@ -86,6 +86,60 @@ void bots_royale_beam_refuge(short side, float fraction, struct bots_royale_box 
 	*y = bots_royale_clamp(*y, least_y, most_y);
 }
 
+float bots_royale_ring_margin(float beam_x, float beam_y, float reach, float x, float y)
+{
+	float dx = x - beam_x, dy = y - beam_y;
+
+	return (float)sqrt(dx * dx + dy * dy) - reach;
+}
+
+void bots_royale_ring_refuge(float beam_x, float beam_y, float reach, struct bots_royale_box const *box, float margin,
+	float *x, float *y)
+{
+	float least_x = box->minimum_x + BOTS_ROYALE_EDGE, most_x = box->maximum_x - BOTS_ROYALE_EDGE;
+	float least_y = box->minimum_y + BOTS_ROYALE_EDGE, most_y = box->maximum_y - BOTS_ROYALE_EDGE;
+	float dx = *x - beam_x, dy = *y - beam_y;
+	float distance = (float)sqrt(dx * dx + dy * dy);
+	float wanted = reach + margin;
+
+	/* (straight away from the beam, out to the margin; standing on the beam's
+	point, toward the box's middle) */
+	if (distance < wanted)
+	{
+		if (distance < 0.001f)
+		{
+			dx = 0.5f * (box->minimum_x + box->maximum_x) - beam_x;
+			dy = 0.5f * (box->minimum_y + box->maximum_y) - beam_y;
+			distance = (float)sqrt(dx * dx + dy * dy);
+		}
+		if (distance >= 0.001f)
+		{
+			*x = beam_x + dx / distance * wanted;
+			*y = beam_y + dy / distance * wanted;
+		}
+	}
+	*x = bots_royale_clamp(*x, least_x, most_x);
+	*y = bots_royale_clamp(*y, least_y, most_y);
+	/* (the box's edge in the way: its far corner from the beam, pulled in,
+	if that is further ahead) */
+	if (bots_royale_ring_margin(beam_x, beam_y, reach, *x, *y) < margin)
+	{
+		float far_x = fabs(box->maximum_x - beam_x) >= fabs(box->minimum_x - beam_x) ?
+			box->maximum_x - margin : box->minimum_x + margin;
+		float far_y = fabs(box->maximum_y - beam_y) >= fabs(box->minimum_y - beam_y) ?
+			box->maximum_y - margin : box->minimum_y + margin;
+
+		far_x = bots_royale_clamp(far_x, least_x, most_x);
+		far_y = bots_royale_clamp(far_y, least_y, most_y);
+		if (bots_royale_ring_margin(beam_x, beam_y, reach, far_x, far_y) >
+			bots_royale_ring_margin(beam_x, beam_y, reach, *x, *y))
+		{
+			*x = far_x;
+			*y = far_y;
+		}
+	}
+}
+
 float bots_royale_jump_fraction(short rank, short count, float random)
 {
 	float share;
@@ -197,6 +251,13 @@ void bots_royale_fall_steer(float x, float y, float to_x, float to_y, float *yaw
 	*throttle = bots_royale_clamp(distance / 4.0f, 0.0f, 1.0f);
 }
 
+float bots_royale_ring_move_in_seconds(float margin_target)
+{
+	float run = (BOTS_ROYALE_MOVE_IN_MARGIN - margin_target) / BOTS_ROYALE_RUN_SPEED * 1.5f + 10.0f;
+
+	return run > BOTS_ROYALE_MOVE_IN_SECONDS ? run : BOTS_ROYALE_MOVE_IN_SECONDS;
+}
+
 short bots_royale_decide(struct bots_royale_view const *view)
 {
 #ifdef BOTS_ROYALE_RULES_MUTATION
@@ -213,7 +274,8 @@ short bots_royale_decide(struct bots_royale_view const *view)
 		return _bots_royale_decide_flee_beam;
 	/* the front moving on to it, or about to: inwards in time */
 	if (view->margin_target < BOTS_ROYALE_MOVE_IN_MARGIN &&
-		(view->beam_moving || view->seconds_to_move < BOTS_ROYALE_MOVE_IN_SECONDS))
+		(view->beam_moving || view->seconds_to_move <
+			(view->move_in_seconds > 0.0f ? view->move_in_seconds : BOTS_ROYALE_MOVE_IN_SECONDS)))
 	{
 		return _bots_royale_decide_move_in;
 	}

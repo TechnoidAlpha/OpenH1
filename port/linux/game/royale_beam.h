@@ -22,15 +22,22 @@ real royale_beam_depth(real_point3d const *point);
 the synced match clock); FALSE while no beam sweeps */
 struct royale_beam_hud_state
 {
-	boolean moving; /* the front moving now */
-	boolean holding; /* waiting, a stage still to come */
-	long ticks_to_move; /* while holding */
+	boolean moving; /* the front moving now (a ring's: a surge) */
+	boolean holding; /* waiting, a stage still to come (a ring's: creeping, a surge to come) */
+	long ticks_to_move; /* while holding (a ring's: to the next surge's start) */
 	real ticks_per_second;
-	/* the point's (if given): behind the front now, behind where this
-	stage's move ends (world units; negative ahead of it, safe) */
+	/* the point's (if given): behind the front now, behind its target
+	(where this stage's move ends; a ring's, where the next surge lands)
+	(world units; negative ahead of it, safe) */
 	real depth;
 	real target_depth;
-	real_vector2d safe; /* toward safety, across the front */
+	real_vector2d safe; /* toward safety (across a line, away from a ring's point) */
+	/* a ring's: the surge coming or running (1 the first; 0 none to come),
+	how many (0: a line), the ticks since its surge closed the gulag (NONE
+	before) */
+	short surge;
+	short surges;
+	long gulag_closed_ticks;
 };
 boolean royale_beam_hud_state(real_point3d const *point, struct royale_beam_hud_state *state);
 

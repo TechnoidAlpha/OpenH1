@@ -12,9 +12,11 @@ in Slayer; here is what Royale changes, by the rules of bots_royale_rules.c:
   as it does (not one aboard, falling or in the gulag); it goes for better
   weapons, a higher loot tier worth more; it keeps ahead of the beam's front
   (out from behind it before all else, fighting or not, and inwards in time
-  when the front is about to move on to it); it revives its squadmate when
-  no enemy has been about for a while; it goes back to a squadmate it has
-  strayed from; and with nothing to do it roams the loot ahead of the beam.
+  when the front is about to move on to it: a Glassed ring's, past where its
+  next surge lands, as early as its run there takes); it revives its
+  squadmate when no enemy has been about for a while; it goes back to a
+  squadmate it has strayed from; and with nothing to do it roams the loot
+  ahead of the beam.
 - Gulag: its opponent is its one enemy, and its goal.
 - Downed: it crawls to its squadmate (out of the beam first).
 
@@ -432,6 +434,9 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	ticks_to_move = royale_beam_ticks_to_move();
 	view.beam_moving = royale_beam_side() >= 0 && ticks_to_move <= 0;
 	view.seconds_to_move = bots_royale_seconds(ticks_to_move);
+	/* (a ring's surge outruns a bot: in as early as its run from here takes) */
+	if (royale_beam_shape() == ROYALE_BEAM_RING)
+		view.move_in_seconds = bots_royale_ring_move_in_seconds(view.margin_target);
 	mate = royale_squadmate_of(player_index);
 	mate_found = mate != NONE && bots_royale_player_position(mate, &mate_position);
 	if (mate_found)

@@ -77,6 +77,8 @@ void draw_quad(rectangle2d const *bounds, pixel32 color);
 
 /* ---- the sweep (simulation) */
 
+#define ROYALE_BEAM_PI 3.14159265f
+
 /* where the beam is, at a tick of its sweep */
 struct royale_beam_status
 {
@@ -86,6 +88,7 @@ struct royale_beam_status
 	real target; /* where this stage's move ends */
 	long ticks_to_move; /* while holding; 0 moving or done */
 	real damage_per_second; /* behind the front */
+	short surge; /* a ring's: the surge running or next (1 the first), 0 none to come (a line's: 0) */
 };
 
 /* the stages' default damage, by stage, where the config gives none (as
@@ -159,6 +162,75 @@ static void royale_beam_status_at(
 	}
 }
 
+/* the tick (0: the PLAY phase's first) a stage's move starts at, as
+royale_beam_status_at counts its holds and moves */
+static long royale_beam_stage_move_start(
+	struct royale_beam_stage const *stages,
+	short stage_count,
+	real ticks_per_second,
+	short stage_index)
+{
+	long ticks = 0;
+	short index;
+
+	for (index = 0; index < stage_count && index <= stage_index; index++)
+	{
+		long hold = (long)(stages[index].delay * ticks_per_second + 0.5f);
+		long move = (long)(stages[index].duration * ticks_per_second + 0.5f);
+
+		if (move < 1)
+			move = 1;
+		ticks += hold;
+		if (index == stage_index)
+			break;
+		ticks += move;
+	}
+	return ticks;
+}
+
+/* a ring's sweep at a tick (Glassed's): royale_beam_status_at's stages and
+front, but its creeps (stages that are not surges, waiting no time) count as
+holding and only a surge as moving; the countdown is to the next surge's
+start, the target where it lands (the one running's end while one runs; the
+whole map once none is to come), and the surge its number */
+static void royale_beam_ring_status_at(
+	struct royale_beam_stage const *stages,
+	short stage_count,
+	long surges,
+	real ticks_per_second,
+	long ticks,
+	struct royale_beam_status *status)
+{
+	short index;
+	short number = 0;
+
+	royale_beam_status_at(stages, stage_count, ticks_per_second, ticks, status);
+	status->surge = 0;
+	if (ticks < 0)
+		ticks = 0;
+	for (index = 0; index < stage_count; index++)
+	{
+		if (!(surges & FLAG(index)))
+			continue;
+		number++;
+		if (index < status->stage)
+			continue;
+		status->surge = number;
+		status->target = stages[index].end;
+		if (index == status->stage && status->moving)
+		{
+			status->ticks_to_move = 0;
+			return;
+		}
+		status->moving = FALSE;
+		status->ticks_to_move = royale_beam_stage_move_start(stages, stage_count, ticks_per_second, index) - ticks;
+		return;
+	}
+	status->moving = FALSE;
+	status->ticks_to_move = 0;
+	status->target = 1.0f;
+}
+
 /* how far a point is behind the front (world units; negative ahead of it):
 along the axis from the beam's side, past the front's line, or out of the
 bounds, whichever is deeper */
@@ -230,13 +302,165 @@ static short royale_beam_choose_side(
 /* ---- the questions' geometry (pure: royale_beam_margin and the rest ask
 these of the beam's own) */
 
-/* the fire's shape: a line from a side across the box */
+/* the fire's shape: a line from a side across the box, or a ring grown out
+from a point off it, its reach (world units from the point) from the box's
+nearest edge at 0 to its farthest corner at 1 */
 struct royale_beam_geometry
 {
 	short shape; /* enum royale_beam_shape */
 	short side; /* a line's */
 	struct bots_royale_box box; /* the config's bounds on the ground */
+	real_point2d point; /* a ring's */
+	real nearest;
+	real farthest;
 };
+
+/* a ring's reach at a fraction of its sweep */
+static real royale_beam_ring_reach(
+	struct royale_beam_geometry const *geometry,
+	real fraction)
+{
+	return geometry->nearest + fraction * (geometry->farthest - geometry->nearest);
+}
+
+/* a share (0 to 1) of the way round the island, from the game's seed (as
+the side is: a hash, the game's random left alone) */
+static real royale_beam_ring_share(
+	unsigned long seed)
+{
+	unsigned long hash = ((seed ^ 0x52494E47UL) * 2654435761UL) & 0xFFFFFFFFUL;
+
+	hash ^= hash >> 15;
+	hash = (hash * 2246822519UL) & 0xFFFFFFFFUL;
+	hash ^= hash >> 13;
+	return (real)(hash & 0xFFFFFF) / 16777216.0f;
+}
+
+/* a ring's point at a share of the way round the box, distance beyond it:
+the box's sides and a quarter circle round each corner, from the south side's
+west end eastward, counterclockwise; its reach's ends worked out */
+static void royale_beam_ring_place(
+	struct royale_beam_geometry *geometry,
+	real distance,
+	real share)
+{
+	struct bots_royale_box const *box = &geometry->box;
+	real width = box->maximum_x - box->minimum_x;
+	real depth = box->maximum_y - box->minimum_y;
+	real arc = 0.5f * ROYALE_BEAM_PI * distance;
+	real along = PIN(share, 0.0f, 1.0f) * 2.0f * (width + depth + 2.0f * arc);
+	real angle = NONE;
+	real_point2d corner;
+	real dx, dy;
+	short index;
+
+	if (along < width)
+	{
+		geometry->point.x = box->minimum_x + along;
+		geometry->point.y = box->minimum_y - distance;
+	}
+	else if ((along -= width) < arc)
+	{
+		corner.x = box->maximum_x; corner.y = box->minimum_y;
+		angle = -0.5f * ROYALE_BEAM_PI + along / distance;
+	}
+	else if ((along -= arc) < depth)
+	{
+		geometry->point.x = box->maximum_x + distance;
+		geometry->point.y = box->minimum_y + along;
+	}
+	else if ((along -= depth) < arc)
+	{
+		corner.x = box->maximum_x; corner.y = box->maximum_y;
+		angle = along / distance;
+	}
+	else if ((along -= arc) < width)
+	{
+		geometry->point.x = box->maximum_x - along;
+		geometry->point.y = box->maximum_y + distance;
+	}
+	else if ((along -= width) < arc)
+	{
+		corner.x = box->minimum_x; corner.y = box->maximum_y;
+		angle = 0.5f * ROYALE_BEAM_PI + along / distance;
+	}
+	else if ((along -= arc) < depth)
+	{
+		geometry->point.x = box->minimum_x - distance;
+		geometry->point.y = box->maximum_y - along;
+	}
+	else
+	{
+		along -= depth;
+		corner.x = box->minimum_x; corner.y = box->minimum_y;
+		angle = ROYALE_BEAM_PI + (distance > 0.0f ? MIN(along, arc) / distance : 0.0f);
+	}
+	if (angle != NONE)
+	{
+		geometry->point.x = corner.x + distance * cosf(angle);
+		geometry->point.y = corner.y + distance * sinf(angle);
+	}
+	/* (its reach: 0 the box's nearest edge, 1 its farthest corner) */
+	dx = MAX(MAX(box->minimum_x - geometry->point.x, geometry->point.x - box->maximum_x), 0.0f);
+	dy = MAX(MAX(box->minimum_y - geometry->point.y, geometry->point.y - box->maximum_y), 0.0f);
+	geometry->nearest = sqrtf(dx * dx + dy * dy);
+	geometry->farthest = 0.0f;
+	for (index = 0; index < 4; index++)
+	{
+		dx = (index & 1 ? box->maximum_x : box->minimum_x) - geometry->point.x;
+		dy = (index & 2 ? box->maximum_y : box->minimum_y) - geometry->point.y;
+		geometry->farthest = MAX(geometry->farthest, sqrtf(dx * dx + dy * dy));
+	}
+}
+
+/* the directions (radians) from a ring's point that cross the box: from the
+least to the most of its corners', about the way to its middle (the point is
+off the box: less than half a turn) */
+static void royale_beam_ring_span(
+	struct royale_beam_geometry const *geometry,
+	real *least,
+	real *most)
+{
+	struct bots_royale_box const *box = &geometry->box;
+	real middle = atan2f(0.5f * (box->minimum_y + box->maximum_y) - geometry->point.y,
+		0.5f * (box->minimum_x + box->maximum_x) - geometry->point.x);
+	short index;
+
+	*least = 0.0f;
+	*most = 0.0f;
+	for (index = 0; index < 4; index++)
+	{
+		real angle = atan2f((index & 2 ? box->maximum_y : box->minimum_y) - geometry->point.y,
+			(index & 1 ? box->maximum_x : box->minimum_x) - geometry->point.x) - middle;
+
+		if (angle > ROYALE_BEAM_PI)
+			angle -= 2.0f * ROYALE_BEAM_PI;
+		if (angle < -ROYALE_BEAM_PI)
+			angle += 2.0f * ROYALE_BEAM_PI;
+		*least = MIN(*least, angle);
+		*most = MAX(*most, angle);
+	}
+	*least += middle;
+	*most += middle;
+}
+
+/* the point of a ring's front (at a reach) a share (0..1) of the way across
+its span, and whether it is in the box: the part of the arc to draw */
+static boolean royale_beam_ring_front_point(
+	struct royale_beam_geometry const *geometry,
+	real reach,
+	real share,
+	real_point2d *point)
+{
+	real least, most, angle;
+
+	royale_beam_ring_span(geometry, &least, &most);
+	angle = least + (most - least) * share;
+	point->x = geometry->point.x + reach * cosf(angle);
+	point->y = geometry->point.y + reach * sinf(angle);
+	return point->x >= geometry->box.minimum_x && point->x <= geometry->box.maximum_x &&
+		point->y >= geometry->box.minimum_y && point->y <= geometry->box.maximum_y;
+}
 
 /* how far (x, y) is ahead of the fire at a fraction of its sweep (negative:
 behind it) */
@@ -246,6 +470,10 @@ static real royale_beam_margin_at(
 	real x,
 	real y)
 {
+	/* (a ring: nearer the beam than its reach is behind) */
+	if (geometry->shape == ROYALE_BEAM_RING)
+		return bots_royale_ring_margin(geometry->point.x, geometry->point.y, royale_beam_ring_reach(geometry, fraction),
+			x, y);
 	/* (a line: the bots' own arithmetic) */
 	return bots_royale_beam_margin(geometry->side, fraction, &geometry->box, x, y);
 }
@@ -259,17 +487,44 @@ static void royale_beam_refuge_at(
 	real *x,
 	real *y)
 {
+	if (geometry->shape == ROYALE_BEAM_RING)
+	{
+		bots_royale_ring_refuge(geometry->point.x, geometry->point.y, royale_beam_ring_reach(geometry, fraction),
+			&geometry->box, margin, x, y);
+		return;
+	}
 	bots_royale_beam_refuge(geometry->side, fraction, &geometry->box, margin, x, y);
 }
 
-/* the way toward safety from (x, y): a line's, straight across it away from
-its side */
+/* the way toward safety from (x, y): a ring's, straight away from its point
+(on it, toward the box's middle); a line's, straight across it away from its
+side */
 static void royale_beam_safe_way_at(
 	struct royale_beam_geometry const *geometry,
 	real x,
 	real y,
 	real_vector2d *way)
 {
+	if (geometry->shape == ROYALE_BEAM_RING)
+	{
+		real length;
+
+		way->i = x - geometry->point.x;
+		way->j = y - geometry->point.y;
+		length = sqrtf(way->i * way->i + way->j * way->j);
+		if (length < 0.001f)
+		{
+			way->i = 0.5f * (geometry->box.minimum_x + geometry->box.maximum_x) - geometry->point.x;
+			way->j = 0.5f * (geometry->box.minimum_y + geometry->box.maximum_y) - geometry->point.y;
+			length = sqrtf(way->i * way->i + way->j * way->j);
+		}
+		if (length >= 0.001f)
+		{
+			way->i /= length;
+			way->j /= length;
+		}
+		return;
+	}
 	(void)x;
 	(void)y;
 	way->i = 0.0f;
@@ -298,6 +553,8 @@ amount is the multiplier's) */
 #define ROYALE_BEAM_DAMAGE_SCALE 0.08f
 /* how far past the HUD's bounds the screen's edge is, a share of its size */
 #define ROYALE_BEAM_HUD_EDGE 0.087f
+/* a ring's beam: one column this many times a front column's size */
+#define ROYALE_BEAM_PILLAR_SCALE 3.0f
 
 /* the beam's tags, the first of each list the map has (b30's first) */
 static char const *const royale_beam_contrail_names[] =
@@ -358,6 +615,12 @@ static struct
 	short side;
 	short stage_count;
 	struct royale_beam_stage stages[ROYALE_MAXIMUM_BEAM_STAGES];
+	/* a ring's: its surges (flag per stage), how many, and the one whose
+	start closes the gulag (0 none) */
+	long surges;
+	short surge_count;
+	short gulag_surge;
+	boolean gulag_closed_logged;
 	real ticks_per_second;
 	/* the match time the PLAY phase began at (NONE: not yet) */
 	long play_start;
@@ -450,6 +713,7 @@ void royale_beam_start(
 	struct royale_map_config const *config)
 {
 	static char const *const side_names[] = { "north", "east", "south", "west" };
+	struct royale_glassed_config const *glassed = royale_glassed_config_get();
 	short index;
 
 	csmemset(&royale_beam, 0, sizeof(royale_beam));
@@ -510,6 +774,43 @@ void royale_beam_start(
 		royale_beam.side = (short)(atoi(royale_test_setting("HALO_ROYALE_BEAM_SIDE")) & 3);
 	royale_beam.geometry.shape = ROYALE_BEAM_LINE;
 	royale_beam.geometry.side = royale_beam.side;
+	if (glassed && glassed->beam_shape == ROYALE_BEAM_RING)
+	{
+		/* (Glassed's ring: its point drawn round the island from the seed, as
+		the side is; HALO_ROYALE_BEAM_SIDE puts it off that side's middle) */
+		struct bots_royale_box const *box = &royale_beam.geometry.box;
+		char const *side_text = royale_test_setting("HALO_ROYALE_BEAM_SIDE");
+		real share = royale_beam_ring_share(royale_match_seed());
+
+		royale_beam.geometry.shape = ROYALE_BEAM_RING;
+		royale_beam.geometry.box.minimum_x = royale_beam.bounds.minimum.x;
+		royale_beam.geometry.box.minimum_y = royale_beam.bounds.minimum.y;
+		royale_beam.geometry.box.maximum_x = royale_beam.bounds.maximum.x;
+		royale_beam.geometry.box.maximum_y = royale_beam.bounds.maximum.y;
+		if (side_text)
+		{
+			/* (the way round from the south side's west end: each side's middle) */
+			real width = box->maximum_x - box->minimum_x;
+			real depth = box->maximum_y - box->minimum_y;
+			real arc = 0.5f * ROYALE_BEAM_PI * glassed->ring_distance;
+			real round = 2.0f * (width + depth + 2.0f * arc);
+			real middles[NUMBER_OF_ROYALE_SIDES];
+
+			middles[ROYALE_SIDE_SOUTH] = 0.5f * width;
+			middles[ROYALE_SIDE_EAST] = width + arc + 0.5f * depth;
+			middles[ROYALE_SIDE_NORTH] = width + depth + 2.0f * arc + 0.5f * width;
+			middles[ROYALE_SIDE_WEST] = 2.0f * width + depth + 3.0f * arc + 0.5f * depth;
+			share = middles[atoi(side_text) & 3] / round;
+		}
+		royale_beam_ring_place(&royale_beam.geometry, glassed->ring_distance, share);
+		royale_beam.surges = glassed->surge_stages & ((1L << royale_beam.stage_count) - 1);
+		for (index = 0; index < royale_beam.stage_count; index++)
+		{
+			if (royale_beam.surges & FLAG(index))
+				royale_beam.surge_count++;
+		}
+		royale_beam.gulag_surge = glassed->gulag_closes_at_surge;
+	}
 	royale_beam.ticks_per_second = (real)royale_seconds_to_ticks(100.0f) / 100.0f;
 	if (royale_beam.ticks_per_second <= 0.0f)
 		royale_beam.ticks_per_second = 30.0f;
@@ -543,10 +844,23 @@ void royale_beam_start(
 	for (index = 0; index < ROYALE_BEAM_COLUMNS; index++)
 		royale_beam.column_ground[index] = 0.0f;
 	royale_beam.running = TRUE;
-	royale_beam_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.ticks_per_second, 0,
-		&royale_beam.status);
+	if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+	{
+		royale_beam_ring_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.surges,
+			royale_beam.ticks_per_second, 0, &royale_beam.status);
+		platform_log("royale beam: a ring from (%.1f, %.1f), %.0f beyond the bounds, reach %.1f .. %.1f; "
+			"%d stages, %d surges, the gulag closing at surge %d", royale_beam.geometry.point.x,
+			royale_beam.geometry.point.y, glassed->ring_distance, royale_beam.geometry.nearest,
+			royale_beam.geometry.farthest, royale_beam.stage_count, royale_beam.surge_count, royale_beam.gulag_surge);
+	}
+	else
+	{
+		royale_beam_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.ticks_per_second, 0,
+			&royale_beam.status);
+	}
 	platform_log("royale beam: from the %s, %d stages, bounds %.0f %.0f .. %.0f %.0f; contrail %s, fire %s, blast %s, hum %s",
-		side_names[royale_beam.side], royale_beam.stage_count,
+		royale_beam.geometry.shape == ROYALE_BEAM_RING ? "ring's point" : side_names[royale_beam.side],
+		royale_beam.stage_count,
 		royale_beam.bounds.minimum.x, royale_beam.bounds.minimum.y,
 		royale_beam.bounds.maximum.x, royale_beam.bounds.maximum.y,
 		royale_beam.contrail != NONE ? tag_get_name(royale_beam.contrail) : "none",
@@ -584,12 +898,74 @@ long royale_beam_ticks_to_move(void)
 	return royale_beam_sweeping() ? royale_beam.status.ticks_to_move : 0;
 }
 
+/* how far a point is behind the fire at a fraction of its sweep: a line's
+(royale_beam_depth_at), or a ring's, nearer its point than its reach (or out
+of the bounds, whichever is deeper) */
+static real royale_beam_shape_depth(
+	real fraction,
+	real x,
+	real y)
+{
+	struct royale_bounds const *bounds = &royale_beam.bounds;
+
+	if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+	{
+		real outside = MAX(MAX(bounds->minimum.x - x, x - bounds->maximum.x),
+			MAX(bounds->minimum.y - y, y - bounds->maximum.y));
+
+		return MAX(-royale_beam_margin_at(&royale_beam.geometry, fraction, x, y), outside);
+	}
+	return royale_beam_depth_at(bounds, royale_beam.side, fraction, x, y);
+}
+
 real royale_beam_depth(
 	real_point3d const *point)
 {
 	if (!royale_beam_sweeping())
 		return -1.0e9f;
-	return royale_beam_depth_at(&royale_beam.bounds, royale_beam.side, royale_beam.status.front, point->x, point->y);
+	return royale_beam_shape_depth(royale_beam.status.front, point->x, point->y);
+}
+
+short royale_beam_shape(void)
+{
+	return royale_beam.running ? royale_beam.geometry.shape : ROYALE_BEAM_LINE;
+}
+
+boolean royale_beam_ring_point(
+	real_point2d *point)
+{
+	if (!royale_beam.running || royale_beam.geometry.shape != ROYALE_BEAM_RING)
+		return FALSE;
+	*point = royale_beam.geometry.point;
+	return TRUE;
+}
+
+/* (a ring's) the ticks since its closing surge started, NONE before it (or
+with none) */
+static long royale_beam_gulag_closed_ticks(
+	void)
+{
+	short index;
+	short number = 0;
+
+	if (!royale_beam_sweeping() || royale_beam.geometry.shape != ROYALE_BEAM_RING || royale_beam.gulag_surge <= 0)
+		return NONE;
+	for (index = 0; index < royale_beam.stage_count; index++)
+	{
+		if ((royale_beam.surges & FLAG(index)) && ++number == royale_beam.gulag_surge)
+		{
+			long start = royale_beam_stage_move_start(royale_beam.stages, royale_beam.stage_count,
+				royale_beam.ticks_per_second, index);
+
+			return royale_beam.ticks >= start ? royale_beam.ticks - start : NONE;
+		}
+	}
+	return NONE;
+}
+
+boolean royale_beam_gulag_closed(void)
+{
+	return royale_beam_gulag_closed_ticks() != NONE;
 }
 
 /* ---- the front's geometry */
@@ -637,14 +1013,23 @@ static void royale_beam_front_line(
 /* ---- the questions, whatever the beam's shape (royale.h's: the bots, the
 insertion's redeploy, the effects and the HUD ask these, never the side) */
 
+/* the fraction a question asks of: the front, or the target (a ring's
+before PLAY too: where its first surge will land, for the drop) */
+static real royale_beam_question_fraction(
+	boolean target)
+{
+	if (target && royale_beam.geometry.shape == ROYALE_BEAM_RING)
+		return royale_beam.status.target;
+	return target ? royale_beam_target() : royale_beam_front();
+}
+
 real royale_beam_margin(
 	real_point3d const *point,
 	boolean target)
 {
 	if (!royale_beam.running)
 		return BOTS_ROYALE_NO_BEAM;
-	return royale_beam_margin_at(&royale_beam.geometry, target ? royale_beam_target() : royale_beam_front(),
-		point->x, point->y);
+	return royale_beam_margin_at(&royale_beam.geometry, royale_beam_question_fraction(target), point->x, point->y);
 }
 
 boolean royale_beam_refuge(
@@ -655,7 +1040,7 @@ boolean royale_beam_refuge(
 {
 	if (!royale_beam.running)
 		return FALSE;
-	royale_beam_refuge_at(&royale_beam.geometry, target ? royale_beam_target() : royale_beam_front(), margin, x, y);
+	royale_beam_refuge_at(&royale_beam.geometry, royale_beam_question_fraction(target), margin, x, y);
 	return TRUE;
 }
 
@@ -734,6 +1119,16 @@ static void royale_beam_spawn_effect(
 		1.0f, 0.0f, NULL, NULL, FALSE);
 }
 
+/* a player the fire reaches, by their state: one standing on the island,
+alive or downed; never one in a Pelican, falling, out, nor in the gulag or
+its line (a Glassed beam can burn the gulag's cove while the gulag is open:
+its players feel nothing of it, until stage 3 moves the gulag indoors) */
+static boolean royale_beam_state_burns(
+	enum royale_player_state state)
+{
+	return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;
+}
+
 /* the host's: the damage behind the front, a tick's share of the stage's */
 static void royale_beam_damage_tick(
 	void)
@@ -757,7 +1152,7 @@ static void royale_beam_damage_tick(
 
 		if (player->unit_index == NONE || !unit_try_and_get(player->unit_index))
 			continue;
-		if (state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED)
+		if (!royale_beam_state_burns(state))
 			continue;
 		object_get_origin(player->unit_index, &position);
 		if (royale_beam_depth(&position) <= 0.0f)
@@ -792,6 +1187,9 @@ static boolean royale_beam_local_listener(
 	player_index = local_player_get_player_index(local_player_index);
 	player = player_index != NONE ? player_try_and_get(player_index) : NULL;
 	if (!player || player->unit_index == NONE || !object_header_try_and_get(player->unit_index))
+		return FALSE;
+	/* (Glassed's gulag: its cove's fire not played about its fighters) */
+	if (royale_glassed() && royale_player_state(player_index) == ROYALE_PLAYER_GULAG)
 		return FALSE;
 	object_get_origin(player->unit_index, position);
 	return TRUE;
@@ -832,7 +1230,17 @@ static void royale_beam_local_tick(
 		real_point3d point;
 		real offset = ((real)(royale_beam_next_random() % 1000) / 1000.0f - 0.5f) * 160.0f;
 
-		if (a.x == b.x)
+		if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+		{
+			/* (a ring's: along its arc from the player's side of it) */
+			real reach = royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.front);
+			real angle = atan2f(listener.y - royale_beam.geometry.point.y, listener.x - royale_beam.geometry.point.x) +
+				offset / MAX(reach, 1.0f);
+
+			point.x = royale_beam.geometry.point.x + (reach - 2.0f) * cosf(angle);
+			point.y = royale_beam.geometry.point.y + (reach - 2.0f) * sinf(angle);
+		}
+		else if (a.x == b.x)
 		{
 			point.x = a.x + safe.i * -2.0f;
 			point.y = PIN(listener.y + offset, MIN(a.y, b.y), MAX(a.y, b.y));
@@ -855,6 +1263,19 @@ static void royale_beam_local_tick(
 
 		point.x = a.x + (b.x - a.x) * across;
 		point.y = a.y + (b.y - a.y) * across;
+		if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+		{
+			/* (a ring's columns stand on its arc, where it crosses the bounds) */
+			real_point2d foot;
+
+			if (!royale_beam_ring_front_point(&royale_beam.geometry,
+				royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.front), across, &foot))
+			{
+				return;
+			}
+			point.x = foot.x;
+			point.y = foot.y;
+		}
 		point.z = royale_beam_ground(point.x, point.y, listener.z) + 0.5f;
 		if (royale_beam.blast_effect != NONE)
 		{
@@ -906,13 +1327,34 @@ void royale_beam_tick(
 		short stage = royale_beam.status.stage;
 		boolean moving = royale_beam.status.moving;
 
-		royale_beam_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.ticks_per_second,
-			royale_beam.ticks, &royale_beam.status);
+		if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+		{
+			royale_beam_ring_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.surges,
+				royale_beam.ticks_per_second, royale_beam.ticks, &royale_beam.status);
+		}
+		else
+		{
+			royale_beam_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.ticks_per_second,
+				royale_beam.ticks, &royale_beam.status);
+		}
 		/* (every machine's, alike: a host and client's logs compare) */
 		if (stage != royale_beam.status.stage || moving != royale_beam.status.moving)
 		{
 			platform_log("royale beam: stage %d %s at match tick %ld (front %.3f)", royale_beam.status.stage,
 				royale_beam.status.moving ? "moving" : "holding", royale_match_time(), royale_beam.status.front);
+			/* (a ring's surges numbered) */
+			if (royale_beam.geometry.shape == ROYALE_BEAM_RING && royale_beam.status.moving && !moving)
+			{
+				platform_log("royale beam: surge %d of %d at match tick %ld (reach %.3f to %.3f)",
+					royale_beam.status.surge, royale_beam.surge_count, royale_match_time(), royale_beam.status.front,
+					royale_beam.status.target);
+			}
+		}
+		if (!royale_beam.gulag_closed_logged && royale_beam_gulag_closed())
+		{
+			royale_beam.gulag_closed_logged = TRUE;
+			platform_log("royale beam: the gulag is closed (surge %d) at match tick %ld", royale_beam.gulag_surge,
+				royale_match_time());
 		}
 	}
 	royale_beam_damage_tick();
@@ -1041,20 +1483,22 @@ static void royale_beam_strip_draw(
 
 /* a column of light from the ground to the sky at a point, facing the
 camera, as several strips: a wide, dim orange glow and a narrow white-hot
-core, the material's texture flowing down */
+core, the material's texture flowing down (its size times scale: a ring's
+beam is one huge column) */
 static void royale_beam_draw_column(
 	real x,
 	real y,
 	real ground,
 	real seconds,
-	real intensity)
+	real intensity,
+	real scale)
 {
 	static struct royale_beam_strip strip;
 	real_vector2d to_camera;
 	real_vector2d across;
 	real length;
 	short layer;
-	real const top = ground + 900.0f;
+	real const top = ground + 900.0f * scale;
 
 	to_camera.i = render.camera.position.x - x;
 	to_camera.j = render.camera.position.y - y;
@@ -1083,7 +1527,7 @@ static void royale_beam_draw_column(
 			real height = t * t;
 			real z = ground - 2.0f + (top - ground) * height;
 			/* flared at the foot, a little narrower up high */
-			real width = widths[layer] * (1.0f + 1.6f * expf(-t * 14.0f)) * (1.0f - 0.35f * t);
+			real width = widths[layer] * scale * (1.0f + 1.6f * expf(-t * 14.0f)) * (1.0f - 0.35f * t);
 			real alpha = alphas[layer] * intensity * flicker * (1.0f - t * t * 0.85f);
 			real_point3d p0, p1;
 			pixel32 color = royale_beam_pixel(reds[layer], greens[layer], blues[layer], alpha);
@@ -1100,6 +1544,106 @@ static void royale_beam_draw_column(
 	}
 }
 
+/* a ring's drawing (Glassed's): the beam itself, one huge column on its
+point off the map from the drop on; and once the fire reaches the island, the
+columns, the haze, the seam and the wall along its arc where it crosses the
+bounds (a strip broken where the arc leaves them) */
+static void royale_beam_render_ring(
+	void)
+{
+	static struct royale_beam_strip strip;
+	struct royale_beam_geometry const *geometry = &royale_beam.geometry;
+	real seconds = (real)royale_beam.ticks / royale_beam.ticks_per_second;
+	real camera_fallback = render.camera.position.z - 20.0f;
+	real_point2d feet[ROYALE_BEAM_SEAM_POINTS];
+	real grounds[ROYALE_BEAM_SEAM_POINTS];
+	boolean inside[ROYALE_BEAM_SEAM_POINTS];
+	short const points = ROYALE_BEAM_SEAM_POINTS;
+	real reach;
+	short column;
+	short point;
+	short layer;
+
+	if (!royale_active() || royale_beam.contrail == NONE ||
+		(royale_phase() != ROYALE_PHASE_INSERTION && !royale_beam_sweeping()))
+	{
+		return;
+	}
+	royale_beam_draw_column(geometry->point.x, geometry->point.y,
+		royale_beam_ground(geometry->point.x, geometry->point.y, 0.0f), seconds, 1.0f, ROYALE_BEAM_PILLAR_SCALE);
+	if (!royale_beam_sweeping() || royale_beam.status.front <= 0.0f)
+		return;
+	reach = royale_beam_ring_reach(geometry, royale_beam.status.front);
+	for (column = 0; column < ROYALE_BEAM_COLUMNS; column++)
+	{
+		real_point2d foot;
+
+		if (royale_beam_ring_front_point(geometry, reach, royale_beam_column_across(column, seconds), &foot))
+		{
+			royale_beam_draw_column(foot.x, foot.y, royale_beam_ground(foot.x, foot.y, camera_fallback), seconds,
+				royale_beam.status.moving ? 1.0f : 0.8f, 1.0f);
+		}
+	}
+	for (point = 0; point < points; point++)
+	{
+		inside[point] = royale_beam_ring_front_point(geometry, reach, (real)point / (real)(points - 1), &feet[point]);
+		grounds[point] = inside[point] ? royale_beam_ground(feet[point].x, feet[point].y, camera_fallback) : 0.0f;
+	}
+	/* (the curtain over the glassed side, the seam on the ground, the wall
+	standing on it: Royale's, along the arc; safe is away from the beam) */
+	for (layer = 0; layer < 3; layer++)
+	{
+		csmemset(&strip, 0, sizeof(strip));
+		for (point = 0; point <= points; point++)
+		{
+			real t = (real)point / (real)(points - 1);
+			real_vector2d safe;
+			real_point3d p0, p1;
+
+			if (point == points || !inside[point])
+			{
+				royale_beam_strip_draw(&strip);
+				csmemset(&strip, 0, sizeof(strip));
+				continue;
+			}
+			royale_beam_safe_way_at(geometry, feet[point].x, feet[point].y, &safe);
+			if (layer == 0)
+			{
+				real pulse = 0.8f + 0.2f * sinf(seconds * 2.0f + t * 19.0f);
+
+				p0.x = p1.x = feet[point].x - safe.i * 1.0f;
+				p0.y = p1.y = feet[point].y - safe.j * 1.0f;
+				p0.z = grounds[point] - 1.0f;
+				p1.z = grounds[point] + 140.0f;
+				royale_beam_strip_add(&strip, &p0, &p1, t * 8.0f + seconds * 0.4f,
+					royale_beam_pixel(1.0f, 0.38f, 0.08f, 0.55f * pulse), royale_beam_pixel(1.0f, 0.2f, 0.05f, 0.0f));
+			}
+			else if (layer == 1)
+			{
+				real pulse = 0.75f + 0.25f * sinf(seconds * 5.0f + t * 41.0f);
+				pixel32 color = royale_beam_pixel(1.0f, 0.75f, 0.35f, pulse);
+
+				p0.x = feet[point].x - safe.i * 3.0f;
+				p0.y = feet[point].y - safe.j * 3.0f;
+				p0.z = grounds[point] + 0.4f;
+				p1.x = feet[point].x + safe.i * 3.0f;
+				p1.y = feet[point].y + safe.j * 3.0f;
+				p1.z = grounds[point] + 0.4f;
+				royale_beam_strip_add(&strip, &p0, &p1, t * 30.0f - seconds * 2.0f, color, color);
+			}
+			else
+			{
+				p0.x = p1.x = feet[point].x;
+				p0.y = p1.y = feet[point].y;
+				p0.z = grounds[point] - 0.5f;
+				p1.z = grounds[point] + 9.0f;
+				royale_beam_strip_add(&strip, &p0, &p1, t * 20.0f + seconds * 3.0f,
+					royale_beam_pixel(1.0f, 0.85f, 0.5f, 1.0f), royale_beam_pixel(1.0f, 0.35f, 0.05f, 0.0f));
+			}
+		}
+	}
+}
+
 void royale_beam_render(
 	void)
 {
@@ -1112,6 +1656,12 @@ void royale_beam_render(
 	short column;
 	short point;
 
+	/* (a ring's: its own, gated as this is) */
+	if (royale_beam.running && royale_beam.geometry.shape == ROYALE_BEAM_RING)
+	{
+		royale_beam_render_ring();
+		return;
+	}
 	/* (Royale's alone: the render calls it in every game) */
 	if (!royale_active() || !royale_beam_sweeping() || royale_beam.contrail == NONE ||
 		royale_beam.status.front <= 0.0f)
@@ -1132,7 +1682,7 @@ void royale_beam_render(
 		real y = a.y + (b.y - a.y) * across;
 		real ground = royale_beam_ground(x, y, camera_fallback);
 
-		royale_beam_draw_column(x, y, ground, seconds, royale_beam.status.moving ? 1.0f : 0.8f);
+		royale_beam_draw_column(x, y, ground, seconds, royale_beam.status.moving ? 1.0f : 0.8f, 1.0f);
 	}
 
 	/* the seam and the haze: the front's line on the ground, a bright glow
@@ -1307,11 +1857,18 @@ boolean royale_beam_hud_state(
 	state->ticks_per_second = royale_beam.ticks_per_second;
 	state->depth = -1.0e9f;
 	state->target_depth = -1.0e9f;
+	state->gulag_closed_ticks = NONE;
+	if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+	{
+		state->holding = !royale_beam.status.moving && royale_beam.status.surge > 0;
+		state->surge = royale_beam.status.surge;
+		state->surges = royale_beam.surge_count;
+		state->gulag_closed_ticks = royale_beam_gulag_closed_ticks();
+	}
 	if (point)
 	{
 		state->depth = royale_beam_depth(point);
-		state->target_depth = royale_beam_depth_at(&royale_beam.bounds, royale_beam.side, royale_beam.status.target,
-			point->x, point->y);
+		state->target_depth = royale_beam_shape_depth(royale_beam.status.target, point->x, point->y);
 	}
 	royale_beam_safe_way(point, &state->safe);
 	return TRUE;

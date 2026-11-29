@@ -72,6 +72,9 @@ and how fast it is reached (world units a second, a second) */
 #define ROYALE_INSERTION_EXIT_CARRY 0.5f
 /* a redeploy's height above the ground's top, and its margin inside the safe area */
 #define ROYALE_INSERTION_REDEPLOY_MARGIN 8.0f
+/* (a ring's redeploy) the draws over the play area for a point ahead of the
+next surge, before the beam's safe point is taken */
+#define ROYALE_INSERTION_RING_TRIES 8
 
 /* a path across the play area: from a direction drawn from *seed, through a
 point near its middle, beyond its edges by the margin, at height */

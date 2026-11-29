@@ -1085,8 +1085,26 @@ void royale_insertion_redeploy(long player_index)
 		return;
 	if (!insertion.started)
 		royale_insertion_start(royale_map_config_get());
-	royale_insertion_safe_area(&insertion.bounds, royale_beam_side(), royale_beam_target(), &safe);
-	royale_insertion_redeploy_point(&safe, insertion.height, &insertion.seed, &point);
+	if (royale_beam_shape() == ROYALE_BEAM_RING)
+	{
+		short tries;
+
+		/* (a ring's safe ground is no box: a few draws over the bounds for
+		one ahead of where the next surge lands, else the beam's safe point) */
+		for (tries = 0; tries < ROYALE_INSERTION_RING_TRIES; tries++)
+		{
+			royale_insertion_redeploy_point(&insertion.bounds, insertion.height, &insertion.seed, &point);
+			if (royale_beam_margin(&point, TRUE) >= ROYALE_INSERTION_REDEPLOY_MARGIN)
+				break;
+		}
+		if (tries == ROYALE_INSERTION_RING_TRIES)
+			royale_beam_refuge(TRUE, ROYALE_INSERTION_REDEPLOY_MARGIN, &point.x, &point.y);
+	}
+	else
+	{
+		royale_insertion_safe_area(&insertion.bounds, royale_beam_side(), royale_beam_target(), &safe);
+		royale_insertion_redeploy_point(&safe, insertion.height, &insertion.seed, &point);
+	}
 	if (!player_teleport(player_index, NONE, &point))
 	{
 		if (object_get(unit_index)->object.parent_object_index != NONE)
