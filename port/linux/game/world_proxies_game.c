@@ -23,6 +23,7 @@ object's node matrices, read inside the frame's render_interpolation pose
 #include "physics/collision_model_definitions.h"
 #include "render/render.h"
 #include "render/render_debug.h"
+#include "scenario/scenario.h"
 #include "tag_files/tag_groups.h"
 
 #include "object_mesh.h"
@@ -107,10 +108,9 @@ static boolean object_occludes(long object_index)
 	return object->object.type != _object_type_projectile && object->object.type != _object_type_sound_scenery;
 }
 
-/* a static scenery placement that the drawn field and its pages hold
-(or, awaited, that the field on its way will hold): scenery or a device on
-no other object, standing where one baked stands */
-static int object_static(long object_index, long definition, int awaited)
+/* a static scenery placement found among found's placements: scenery or
+a device on no other object, standing where one of them stands */
+static int object_placed(long object_index, long definition, int (*found)(long, float const[3]))
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
 	float position[3];
@@ -124,7 +124,14 @@ static int object_static(long object_index, long definition, int awaited)
 	position[0] = object->object.position.x;
 	position[1] = object->object.position.y;
 	position[2] = object->object.position.z;
-	return awaited ? world_sdf_scenery_awaited(definition, position) : world_sdf_scenery_baked(definition, position);
+	return found(definition, position);
+}
+
+/* one that the drawn field and its pages hold (or, awaited, that the
+field on its way will hold) */
+static int object_static(long object_index, long definition, int awaited)
+{
+	return object_placed(object_index, definition, awaited ? world_sdf_scenery_awaited : world_sdf_scenery_baked);
 }
 
 static int object_baked(long object_index, long definition)
@@ -134,11 +141,38 @@ static int object_baked(long object_index, long definition)
 
 /* ---------- public code */
 
+/* the sky in view's outdoor ambient radiosity power (the sky tag's, at
+0x54, after its indoor ambient radiosity's colour and power at 0x38 and
+0x44 and its outdoor colour at 0x48; its indoor fog screen at 0x98, which
+tag_schema_render.c checks); 0 where none is in view: what lights an
+outdoor bake besides its sun (Blood Gulch's, b30's), none in an interior's
+(a10's ship: docs/rt-plan/4-path-tracing.md "Measured") */
+float world_proxies_source_sky_outdoor(void)
+{
+	unsigned char const *sky;
+	real power;
+
+	if (!render.visible_sky_model || render.visible_sky_index == NONE)
+		return 0.0f;
+	sky = (unsigned char const *)scenario_get_sky(render.visible_sky_index);
+	if (!sky)
+		return 0.0f;
+	memcpy(&power, sky + 0x54, sizeof(power));
+	return power > 0.0f && power < 1.0e6f ? (float)power : 0.0f;
+}
+
 int world_proxies_source_baked(long id)
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
 
 	return object && object_baked(id, object->definition_index);
+}
+
+int world_proxies_source_lightmapped(long id)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
+
+	return object && object_placed(id, object->definition_index, world_sdf_scenery_lightmapped);
 }
 
 int world_proxies_source_solid(long id)
@@ -264,6 +298,9 @@ int world_proxies_source_definition(long definition, struct world_proxies_source
 		node->vertex_count = 0;
 		node->vertex_stride = sizeof(struct collision_vertex);
 		node->vertices = NULL;
+		node->permutation_count = 0;
+		memset(node->other_vertex_counts, 0, sizeof(node->other_vertex_counts));
+		memset(node->other_vertices, 0, sizeof(node->other_vertices));
 		/* (a collision node is the model's node of its index, as the collision
 		tests take them: collision_models.c) */
 		if (collision_model && collision_model->nodes.address && node_index < collision_model->nodes.count)
@@ -275,11 +312,25 @@ int world_proxies_source_definition(long definition, struct world_proxies_source
 			{
 				struct collision_bsp const *bsp = TAG_BLOCK_GET_ELEMENT(&collision_node->bsps, 0, struct collision_bsp);
 
+				short permutation;
+
 				if (bsp->vertices.address && bsp->vertices.count > 0)
 				{
 					node->vertex_count = bsp->vertices.count;
 					node->vertices = &TAG_BLOCK_GET_ELEMENT(&bsp->vertices, 0, struct collision_vertex)->point.x;
 					collision_any = TRUE;
+				}
+				/* (its other permutations: a region's other pieces, which the
+				object may have instead, world_proxies_source_permutations) */
+				node->permutation_count = (short)MIN(collision_node->bsps.count, WORLD_PROXIES_SOURCE_PERMUTATIONS);
+				for (permutation = 1; permutation < node->permutation_count; permutation++)
+				{
+					bsp = TAG_BLOCK_GET_ELEMENT(&collision_node->bsps, permutation, struct collision_bsp);
+					if (!bsp->vertices.address || bsp->vertices.count <= 0)
+						continue;
+					node->other_vertex_counts[permutation - 1] = bsp->vertices.count;
+					node->other_vertices[permutation - 1] =
+						&TAG_BLOCK_GET_ELEMENT(&bsp->vertices, 0, struct collision_vertex)->point.x;
 				}
 			}
 		}
@@ -290,6 +341,16 @@ int world_proxies_source_definition(long definition, struct world_proxies_source
 	if (source->shape_class == _world_proxies_source_box && !collision_any)
 		source->drawn = (short)model_drawn_bounds(object_definition->object.model.index, source->drawn_bounds);
 	return TRUE;
+}
+
+/* an object that casts no shadow (its definition's "does not cast
+shadow", or its kind's: a device, a projectile; render_objects.c draws it
+none) */
+static int object_shadowless(long object_index)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
+
+	return object && TEST_FLAG(object->object.flags, _object_shadowless_bit);
 }
 
 /* the unit a local player sees from in first person (director.c's
@@ -328,6 +389,7 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 		instances[count].baked = object_baked(scene[index].id, scene[index].definition);
 		instances[count].field_awaited = world_sdf_object_awaited(scene[index].definition);
 		instances[count].first_person = object_first_person(scene[index].id);
+		instances[count].shadowless = object_shadowless(scene[index].id);
 		count++;
 	}
 	return count;
@@ -348,6 +410,41 @@ short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, sh
 	count = MIN(count, maximum);
 	for (node_index = 0; node_index < count; node_index++)
 		frame_from_matrix(&matrices[node_index], &frames[node_index]);
+	return count;
+}
+
+short world_proxies_source_permutations(long id, signed char *permutations, short maximum)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
+	struct object_definition const *definition;
+	struct collision_model const *collision_model;
+	short count, node_index;
+
+	if (!object)
+		return 0;
+	definition = object_definition_get(object->definition_index);
+	if (!definition || definition->object.collision_model.index == NONE)
+		return 0;
+	collision_model = collision_model_definition_get(definition->object.collision_model.index);
+	if (!collision_model || !collision_model->nodes.address)
+		return 0;
+	count = (short)MIN(collision_model->nodes.count, maximum);
+	for (node_index = 0; node_index < count; node_index++)
+	{
+		struct collision_node const *collision_node =
+			TAG_BLOCK_GET_ELEMENT(&collision_model->nodes, node_index, struct collision_node);
+		short permutation = 0;
+
+		/* (as collision_models.c takes it: the region's permutation, pinned
+		to the node's BSPs; a node of no region keeps its first) */
+		if (collision_node->region_index >= 0 && collision_node->region_index < MAXIMUM_REGIONS_PER_OBJECT)
+		{
+			permutation = collision_node->bsps.count > 0 ?
+				(short)PIN(object->object.region_permutations[collision_node->region_index], 0, collision_node->bsps.count - 1) :
+				-1;
+		}
+		permutations[node_index] = (signed char)MIN(permutation, 127);
+	}
 	return count;
 }
 

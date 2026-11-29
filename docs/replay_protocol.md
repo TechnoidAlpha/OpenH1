@@ -33,12 +33,14 @@ on your own machines.
 ## Versions
 
 `info`'s `"protocol"` is the protocol's version, `HOST_RENDER_REPLAY_PROTOCOL`
-in `host_render_replay.h`: **2**. `"protocols"` lists every version the
-service serves: a version 2 service serves version 1's clients unchanged
-(version 2 added `cost` and `info`'s `protocols`, `capabilities` and
-`cost_methods`; nothing of version 1 changed). `cost`'s `"cpu"` and `info`'s
+in `host_render_replay.h`: **3**. `"protocols"` lists every version the
+service serves: a version 3 service serves version 1's and 2's clients
+unchanged (version 2 added `cost` and `info`'s `protocols`, `capabilities`
+and `cost_methods`; version 3 added `hold` and the `hold` and `linear`
+capabilities; nothing earlier changed). `cost`'s `"cpu"` and `info`'s
 `call_kinds` were added to version 2 later: a service has them if its
-`capabilities` has `"cpu_cost"`. The version is raised when a
+`capabilities` has `"cpu_cost"`, and `reload` to version 3 later: a service
+has it if its `capabilities` has `"reload"`. The version is raised when a
 request or a reply changes so that a client of the old version would misread
 it; added fields do not raise it, and a client ignores fields it does not
 know. A service without `"protocol"` speaks version 1, and one without
@@ -52,9 +54,9 @@ otherwise refuses it and says so.
 
 ```json
 {"cmd": "info"}
-{"ok": true, "protocol": 2, "protocols": [1, 2], "frames": 1676, "width": 2560, "height": 1440,
+{"ok": true, "protocol": 3, "protocols": [1, 2, 3], "frames": 1676, "width": 2560, "height": 1440,
  "backend": "metal", "build": "85ccc010a", "marks": true, "records": 4196312,
- "capabilities": ["frame", "draws", "thumbs", "ids", "pick", "cost", "cpu_cost"], "cost_methods": ["subtract"]}
+ "capabilities": ["frame", "draws", "thumbs", "hold", "linear", "ids", "pick", "cost", "cpu_cost"], "cost_methods": ["subtract"]}
 ```
 
 `frames`: the recording's frames, numbered from 0. `width`, `height`: the
@@ -62,11 +64,13 @@ last frame's back buffer (a frame's own size is in its `frame` reply).
 `backend`: `"metal"` or `"vulkan"`. `build`: the replay's git commit, which a
 client can key a cache of pictures on (with `backend`). `marks`: the
 recording has MARK records (`debug.render_marks`, below). `records`: the
-stream's records. `capabilities`: what this service does (`ids` and `pick`
+stream's records. `capabilities`: what this service does (`hold` and
+`linear`: the hold below and its EXR pictures; `ids` and `pick`
 need the backend's ID buffer, `cost` its GPU timing; `cpu_cost`: `cost`
 takes `"cpu"`). `cost_methods`: the methods `cost` can measure draws with
 (below), the default last. `call_kinds` (where the backend counts its calls
 of the driver, Vulkan's): the kinds `cost`'s `"cpu"` counts them by.
+`lt_unit` (a service started with `HALO_LT_UNIT`, below): the light-list unit's counts so far.
 
 ### frame
 
@@ -142,6 +146,205 @@ Written to `dir` as `thumb_<n>.png` (`thumb_<n>.qoi` and `"qoi"` with `"image":
 "qoi"`); with `"inline": true` or no `dir`, each is `{"n", "png_base64"}` (or
 `"qoi_base64"`), deflated with `"compress": true`. A frame that cannot be
 played is left out.
+
+### hold
+
+```json
+{"cmd": "hold", "n": 2210, "frames": 120, "shots": [1, 30, 120], "dir": "/abs/hold", "linear": true}
+{"ok": true, "n": 2210, "frames": 120, "reset": false, "reprojection": "identity", "linear_source": "display",
+ "shots": [{"k": 1, "png": "/abs/hold/hold_2210_1.png", "exr": "/abs/hold/hold_2210_1.exr"}, ...],
+ "width": 1920, "height": 1080, "ms": 4120.3}
+```
+
+Frame `n` held: the world frozen at it while the temporal passes run on, the
+still camera to measure their noise and convergence with (shimmer,
+swelling). Play 1 is the frame played exactly, as `frame` plays it; plays 2
+to `frames` (default 120) are the frame played again where it is, after
+itself, each record as recorded but:
+
+- the reprojection is the identity: MOTION's RESOLVE matrix the identity (a
+  pixel was where it is), the pre-pass's previous camera and corners its
+  own, and the previous frame's constants (CONSTANTS past register 192) left
+  out, so that the current ones stand for them;
+- the frame's number advances by one a play: the pre-pass's `history[1]`,
+  which every ray-traced pass turns its noise by (the occlusion's rays, the
+  lights' shadows, the bounce's pixel a tile). No pass seeds its noise from
+  a clock;
+- the jitter stays the frame's (it is in its projection).
+
+With `"reset": true` play 1 is held too, its histories begun again (the
+pre-pass's `history[0]` 0, MOTION's frame-before flag 0, the temporal
+technique's reset): frame 1 against 120 is then convergence from nothing.
+
+- `"shots"`: the plays whose pictures are kept (default 1, 30 and 120), as
+  `dir/hold_<n>_<k>.png` (`.qoi` with `"image": "qoi"`); with `"inline":
+  true` or no `dir`, each is `{"k", "png_base64"}` (or `"qoi_base64"`).
+- `"linear": true`: each shot also as an OpenEXR file (`.exr`, or
+  `"exr_base64"` inline): scanline, uncompressed, half-float B, G and R,
+  linear light. `linear_source` says what it is the linear light of:
+  `"display"`, the presented picture's sRGB decoded (the back buffer is an
+  SDR picture; a backend that reads its linear target before the tone map
+  would say `"scene"`).
+
+A frame asked for after a hold is played from the start again, exactly.
+
+### reload
+
+A debug request, for trying a kernel's change on a held frame without
+building the game again or recording it again:
+
+```json
+{"cmd": "reload", "dir": "/abs/spv-b"}
+{"ok": true, "dir": "/abs/spv-b"}
+```
+
+From the next frame played, the backend's own kernels are read again from
+the folder's SPIR-V files, `<source>.spv` (Vulkan's light-transport pass:
+`e1.vert.spv`, `e1.frag.spv`, from `port/linux/vulkan/lt/`), the built-in
+ones where a file is not there; that pass's history begins again. Without
+`"dir"`, the folder already read (or `HALO_LT_SHADER_DIR`, which also turns
+the files on from the start) is read again. A change is seen with a `hold`
+after it (`"reset": true`, and a shot after the first, which is the frame
+as recorded). Flipping between two versions is a reload of each folder: a
+kernel already made is not compiled again. `tools/rt2_scorecard.py shader`
+compiles the GLSL, copies it and asks for this. Only where `capabilities`
+has `"reload"`.
+
+### rt_set, rt_reload, rt_frames: the lighting workbench
+
+Debug requests for the ray-traced lighting's workbench (`tools/rt2_bench.py`), where `capabilities` has
+`"rt_set"` and `"rt_frames"`: a recording's frames drawn again with the light pass's kernels or settings
+changed, without the game, and measured.
+
+```json
+{"cmd": "rt_set", "env": "HALO_LT_SUN=0 HALO_LT_KIND_SCALE=sun=0.5 -HALO_LT_DROP"}
+{"ok": true, "set": ["HALO_LT_SUN=0", "HALO_LT_KIND_SCALE=sun=0.5", "-HALO_LT_DROP"], "dir": null}
+{"cmd": "rt_reload", "dir": "/abs/spv", "env": "HALO_LT_RESTIR=0"}
+{"ok": true, "set": ["HALO_LT_RESTIR=0"], "dir": "/abs/spv"}
+```
+
+`rt_set` sets the service's own environment (`VAR=value`; `-VAR` unsets it; separated by spaces), and the light
+pass, its bounce and its denoiser read their `HALO_LT_*` settings again (`xgpu_vulkan_lt_settings_generation`:
+those they read once and keep; a setting read only when the backend starts is not reached). `rt_reload` is that and
+`reload` at once: the kernels read again from `dir`'s SPIR-V. Either begins the pass's histories again and lets go
+of every picture kept, so the next frame is played from the recording's start. (`reload` itself now lets go of the
+pictures kept too.)
+
+A play from the recording's start begins all of the light pass's frame-to-frame state again, as at the stream's
+start (a reload's `xgpu_vulkan_lt_settings_generation`): the game's light lists (the pass is off until the first
+comes), the stream's dynamic lights' cells, block and world (the pass draws nothing until the first cells come, as
+in the game), the pre-pass's guides, the ray-traced scene's texture slots, the pass's images, tables and turns, the
+bounce's and the denoiser's. A fresh service's first play of a frame, every frame before played whole, is the
+game's frame bit for bit (a50_shields, 1280x720, `tools/rt2_bench.py verify`), and a later play from the start in
+the same service draws every frame of the level as the first did. (The menu's frames before the level still differ
+after a play of the level, with the pass off too: not the light pass's.)
+
+### rt_checkpoint: the light pass's state kept at a frame
+
+```json
+{"cmd": "rt_checkpoint", "n": 1299}
+{"ok": true, "n": 1299, "ms": 33012.4}
+{"cmd": "rt_frames", "n": 1360, "count": 1, "checkpoint": true, "last": 1, "inline": true}
+{"cmd": "rt_checkpoint", "drop": true}
+```
+
+`rt_checkpoint` plays the recording from its start to frame `n`, every frame whole, and keeps the light pass's
+whole state at its end (done at frame n + 1's pre-pass): every image the pass reads across frames
+(`xgpu_vulkan_lt_images`: the pass's means, inputs before, guides, light table and forward table, reservoirs and
+light; the bounce's, its cache's and its histories'; the denoiser's channels'; the pre-pass's occlusion's history),
+copied on the GPU, and the CPU histories (the pass's table rows and ids before, its turns, the light sources' tables
+and visibility; the bounce's turns and count; the denoiser's turns and frame before). `rt_frames` with
+`"checkpoint": true` then plays the recording from its start without the GPU work of the frames up to `n`, puts
+the state back at frame n + 1's pre-pass, and plays the frames from n + 1 whole (`warm` is ignored; `n` must be
+after the checkpoint's). With the kernels and settings unchanged its frames are the full play's bit for bit; after
+an `rt_reload` they are the new code's from the checkpoint on (the workbench's tries: `tools/rt2_bench.py run`).
+`"drop": true` lets the kept state go.
+
+```json
+{"cmd": "rt_frames", "n": 1331, "count": 30, "warm": 60, "last": 20, "regions": [600, 300, 64, 64], "inline": true}
+{"ok": true, "n": 1331, "mode": "frames", "plays": 30, "warm": 60,
+ "pictures": [{"k": 30, "frame": 1360, "png_base64": "..."}],
+ "stats": {"plays": [11, 30], "measured": 20, "mean": 0.0412, "rgb": [0.05, 0.04, 0.06],
+           "regions": [{"box": [600, 300, 64, 64], "pixels": 4096, "mean": 0.12, "std": 0.004, "relative_std": 0.033}],
+           "temporal_std": {"p50": 0.0003, "p99": 0.004, "relative_p50": 0.01, "relative_p99": 0.09}},
+ "width": 1280, "height": 720, "ms": 2210.4}
+```
+
+Frames `n` to `n + count - 1` played exactly as recorded (the camera, the objects and the lights moving as they
+did), always from the recording's start: the `warm` frames before `n` played whole (default 8; `-1`: every frame,
+the game's sequence exactly, so the temporal passes' histories are the game's) and the rest without their GPU work,
+as `frame`'s seek. With `"hold": H` instead, frame `n` played exactly and then held (as `hold` holds it, without its
+reset unless `"reset": true`) for H plays in all. The last play's picture is kept (and every `"every"`th), as
+`dir/rt_<n>_<k>.png` (`.qoi` with `"image": "qoi"`) or inline (`"compress"`).
+
+`stats` measures the last `last` plays (default 20), as `tools/rt2_stability.py` does: the presented picture's
+sRGB decoded to linear light, Rec. 709 luminance. `mean`: the plays' and pixels' mean luminance; `rgb`: the linear
+colour's means; `temporal_std`: each pixel's standard deviation over the plays, its p50 and p99, absolute and
+relative to the pixel's mean (where that is above 0.002), and its percentile is that tool's (the sorted values' at
+p/100 x count); `regions` (`[x, y, w, h, ...]` in pixels from the top-left): each one's mean, its pixels' deviation's
+mean (`std`) and that over its mean. Over a run of moving frames the deviation is the motion's as well as the
+noise's; a hold's is the noise's. No pixels are masked (the bench's moments hide the HUD).
+
+### rt_view: the light pass's internals (the workbench's views)
+
+Where `capabilities` has `"rt_view"`: `rt_frames`'s play and reply, then what the light pass's shortcuts did at the
+last play's frame, or the pass's light summed over the plays.
+
+```json
+{"cmd": "rt_view", "view": "denoise", "show": "cut_share,history", "n": 1360, "count": 1, "warm": -1,
+ "regions": [560, 400, 200, 80], "inline": true}
+{"ok": true, ...rt_frames's..., "exact": true,
+ "view": {"name": "denoise", "show": "cut_share,history", "fields": ["found", "cut", ...],
+          "whole": {"box": [0, 0, 1280, 720], "pixels": 921600, "drawn": 921600,
+                    "mean": {"found": 2.6, "cut": 0.60, ..., "cut_share": 0.63, "disocclusion": 0.001},
+                    "share": {"found": 0.999, "disoccluded": 0.001, "gradient_cut": 0.968, "sample_cut": 0.079,
+                              "bounce_hold": 0.009, "moving": 0.999, "relit": 0.94}},
+          "regions": [{...as whole...}],
+          "pictures": [{"show": "cut_share", "scale": 1, "png_base64": "..."}, ...]}}
+{"cmd": "rt_view", "accumulate": "sample,light", "save": "/abs/folder", "n": 1360, "hold": 2200, "last": 2000}
+{"ok": true, ...rt_frames's..., "exact": true,
+ "accumulated": [{"view": "sample", "plays": 2000, "width": 1280, "height": 720, "batches": [250, ...],
+                  "f32": "/abs/folder/sample.f32"}, ...]}
+```
+
+The backend's views (Vulkan's, `HALO_LT_DENOISE_PROBE=1`: drawn only with it, and the service sets it, a reload,
+where it is not already set, `"exact": false` then, as after `rt_set`; a service started with it is exact):
+
+- `denoise`: the denoiser's diffuse temporal stage drawn again from the same inputs (lt/denoise_temporal.frag built
+  with `PROBE`; the game's kernel is built without it and is unchanged), 16 fields a pixel: `found` (the history's
+  count found where it is the same surface), `cut` (the gradients' share cut, `changed()`), `kept` (the count after
+  both cuts), `count` (the count used this frame), `z_factor` and `z_score` (the pixel's own sample's cut, beyond 3
+  deviations), `bounce_hold` (the bounce's count the history was held to; -1 none), `footprint` (the bilinear
+  weights found), `flags`, `grad_before`/`grad_now` (the stochastic gradient's luminance about the pixel, weighted as
+  `changed()` weights them), `lit_before`/`lit_now` (the deterministic half's), `relit`, `cap`, `mean_luminance`.
+  `show` takes any field or `cut_share` (1 - kept / found), `disocclusion`, `history` (count), `grad_change`,
+  `lit_change` (relative), a comma between; each picture grey = value / `scale` (or the 99th percentile), dark
+  purple where there is no value. `share` is the drawn pixels' share with each flag.
+- `sample`: the diffuse sample the temporal stage took (the bounce folded in; a, the bounce's count). `light`: the
+  denoised diffuse irradiance (the a-trous passes' last).
+
+`"accumulate"` (views, a comma between, at most 4): each one's rgb summed over the measured plays (the last `last`)
+and saved as `save/<view>.f32`, 13 float32 a pixel, rows from the top: the mean rgb, the mean luminance (Rec. 709),
+the luminance's deviation over the plays, and the mean luminance of each of 8 batches of the plays in turn (the
+mean's error, where the plays are correlated, is the batches' spread / sqrt(8)). No `show` with it: no view picture.
+
+### The light-list unit: HALO_LT_UNIT
+
+A recording made by a build with the light list's inputs (`xgpu_stream.h`'s `LT_INPUTS`, sent before each
+`LT_LIGHTS` while `HALO_RENDER_RECORD` is set: what `port/linux/game/lt_lights_build.c` reads of the game) can have
+its light lists built again by that code, changed, without recording again: a service started with
+`HALO_LT_UNIT=<lt_lights_unit.so>` (`ninja linux_lt_unit`, or `tools/rt2_bench.py ... --unit`, which compiles the
+working tree's) builds each list from the inputs before it and hands the backend that list in place of the
+recorded one. The level's light sources' triangles (`lt_emitters.c`'s share each frame) are taken from the
+recorded list. A list with no inputs before it (an older recording) plays as recorded. `info`'s `lt_unit`:
+
+```json
+"lt_unit": {"path": "/home/me/goat-rig/rt2-bench/unit/0123/lt_lights_unit.so", "loaded": true, "rebuilt": 1361,
+            "same": 1361, "differ": 0, "first_differ": 0, "as_recorded": 0}
+```
+
+`same`: lists byte for byte the recorded one (unchanged code: every one); `first_differ`: the game's list count of
+the first other. A play from the recording's start forgets the inputs kept from the play before; `rt_set` or `rt_reload` naming another `HALO_LT_UNIT` loads that one (its counts begun again).
 
 ### cost
 

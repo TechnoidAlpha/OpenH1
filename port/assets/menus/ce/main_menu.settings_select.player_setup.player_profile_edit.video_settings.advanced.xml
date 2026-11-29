@@ -299,7 +299,7 @@
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>
 		<string text="The graphics card that draws the game, from the next start. Auto prefers a separate graphics card over built-in graphics.|Not on Mac or in VR."/>
 		<string text="Keeps floors and walls sharp into the distance, at a small cost. Off looks as the Xbox did: surfaces blur a few steps away."/>
-		<string text="Draws the Assault Rifle's muzzle flash sharper, redrawn from your own maps. Off draws the game's own."/>
+		<string text="Draws the Assault Rifle's muzzle flash and the blood sharper, redrawn from your own maps. Off draws the game's own."/>
 		<string text="How detailed characters and vehicles stay in the distance. Xbox simplifies them as on a TV; Full keeps their detail for your screen; Highest always draws the most. Auto is Full."/>
 		<string text="Draws movement smoothly between the game's 30 updates a second, so that it looks fluid at any frame rate. Off shows each update as it is."/>
 		<string text=""/>
@@ -307,7 +307,7 @@
 		<string text="Adds fine shadows where characters and vehicles touch the ground and walls. Does nothing where Ray Traced Shadows are on, which already trace them."/>
 		<string text="Lights characters and weapons smoothly, without the flat facets of the Xbox's lighting, at a small cost."/>
 		<string text="Enhanced: plasma bolts, muzzle flashes and blasts light their surroundings smoothly, with a glow. Classic lights them as the Xbox did.|Classic for everyone in a Pro 2v2 game; yours again after it."/>
-		<string text="World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting. Ray Traced: the shade of characters and vehicles traced by the graphics card, where it can (else World)."/>
+		<string text="World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting. Ray Traced: the shade of characters and vehicles traced by the graphics card, where it can (else World).|Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion."/>
 		<string text="Shields light their surroundings as they flare, in the shield's own color. Online: the host's choice.|Off in Pro 2v2 games, for everyone."/>
 		<string text="Light Show: the shields' glow reaches three times as far, and is brighter. Online: the host's choice.|Default in Pro 2v2 games, for everyone."/>
 	</strings>

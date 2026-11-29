@@ -61,13 +61,7 @@
 		<row key="first_person" kind="link" label="FIRST PERSON ›" crumb="VIDEO › DISPLAY" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/first_person_screen">
 			<help>The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a passenger's view, and your weapon, body and shields.</help>
 		</row>
-		<row key="movies" kind="choice" setting="display.movies" label="STARTUP MOVIES" crumb="VIDEO › DISPLAY" search="intro">
-			<help>Plays the Xbox's intro movie as the game starts, and its attract movies on an idle main menu. Any button skips the intro.</help>
-			<note>They are the bink folder of your Xbox disc image, copied with the maps. Without them, put the disc's bink folder beside your maps folder.</note>
-			<choice shown="ON" value="true"/>
-			<choice shown="OFF" value="false"/>
-		</row>
-		<section key="section_11" title="GRAPHICS"/>
+		<section key="section_10" title="GRAPHICS"/>
 		<row key="graphics" kind="choice" setting="display.graphics" label="QUALITY" crumb="VIDEO › GRAPHICS" search="preset" search_choices="custom">
 			<help>Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the Xbox did.</help>
 			<note>Changing one shows CUSTOM.</note>
@@ -91,6 +85,9 @@
 		</row>
 		<row key="advanced_graphics" kind="link" label="ADVANCED GRAPHICS ›" crumb="VIDEO › GRAPHICS" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen">
 			<help>Render resolution, anti-aliasing, texture filtering, model detail, shadows, the lighting and the shields' glow, and smooth motion.</help>
+		</row>
+		<row key="experimental" kind="link" label="EXPERIMENTAL ›" crumb="VIDEO › GRAPHICS" when="desktop+ray_queries android+ray_queries" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/experimental/experimental_screen">
+			<help>Features still in progress, off by default: expect visual bugs and a lower frame rate.</help>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
@@ -576,7 +573,7 @@
 			<choice shown="16X" value="16"/>
 		</row>
 		<row key="hd_effects" kind="choice" setting="display.hd_effects" label="HD EFFECTS" crumb="VIDEO › ADVANCED GRAPHICS">
-			<help>Draws the Assault Rifle's muzzle flash sharper, redrawn from your own maps. Off draws the game's own.</help>
+			<help>Draws the Assault Rifle's muzzle flash and the blood sharper, redrawn from your own maps. Off draws the game's own.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
@@ -616,8 +613,9 @@
 			<choice shown="CLASSIC" value="classic"/>
 			<choice shown="ENHANCED" value="enhanced"/>
 		</row>
-		<row key="ambient_occlusion" kind="choice" setting="display.ambient_occlusion" label="AMBIENT OCCLUSION" crumb="VIDEO › ADVANCED GRAPHICS" search="ao ssao" search_choices="world ray traced" when="desktop android">
+		<row key="ambient_occlusion" kind="choice" setting="display.ambient_occlusion" label="AMBIENT OCCLUSION" crumb="VIDEO › ADVANCED GRAPHICS" search="ao ssao" search_choices="world ray traced" when="desktop android" enabled="!rt_lighting_on">
 			<help>World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting. Ray Traced: the shade of characters and vehicles traced by the graphics card, where it can (else World).</help>
+			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>
 			<choice shown="OFF" value="off"/>
 			<choice shown="WORLD" value="world"/>
 			<choice shown="RAY TRACED" value="ray_traced"/>
@@ -875,11 +873,29 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_14" title="RAY TRACING" when="desktop android"/>
-		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries">
+		<section key="section_14" title="RAY TRACING"/>
+		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries" enabled="!rt_lighting_on">
 			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
+			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>
 			<choice shown="OFF" value="classic"/>
 			<choice shown="ON" value="ray_traced"/>
+		</row>
+		<row key="movies" kind="choice" setting="display.movies" label="STARTUP MOVIES" crumb="VIDEO › FRAME RATE &amp; SYNC" search="intro">
+			<help>Plays the Xbox's intro movie as the game starts, and its attract movies on an idle main menu. Any button skips the intro.</help>
+			<note>They are the bink folder of your Xbox disc image, copied with the maps. Without them, put the disc's bink folder beside your maps folder.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
+		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
+		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
+	</screen>
+	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/experimental/experimental_screen" kind="settings" layout="page" geometry="tall" title="EXPERIMENTAL">
+		<section key="section_0" title="STILL IN PROGRESS" when="desktop android"/>
+		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="RAY-TRACED LIGHTING" crumb="VIDEO › EXPERIMENTAL" when="desktop+ray_queries android+ray_queries">
+			<help>Experimental: lighting traced from the level's own lights, the flashlight and the sun. Still in progress: expect visual bugs and a lower frame rate.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
@@ -1668,6 +1684,17 @@
 			<choice shown="2X" value="2x"/>
 			<choice shown="3X" value="3x"/>
 		</row>
+		<section key="section_2" title="SCORING"/>
+		<row key="scoring" kind="choice" setting="campaign.scoring" label="SCORING" crumb="INTERFACE › CAMPAIGN">
+			<help>Points for your kills in the campaign, solo, split screen and co-op you host: Tab shows each player's score and the team's, and each level ends with a summary and your best. Online: the host's choice.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="score_popups" kind="choice" setting="display.score_popups" label="SCORE POP-UPS" crumb="INTERFACE › CAMPAIGN">
+			<help>The small points that come up at the right of the screen as you score, such as +150 Triple Kill. Off hides them; Tab still shows the scores.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
@@ -1905,12 +1932,12 @@
 		</row>
 		<section key="section_6" title="IMPORT FROM MCC" when="desktop"/>
 		<row key="mcc_import" kind="choice" setting="display.mcc_import" label="MCC IMPORT" crumb="MODS › MCC PACKAGES" search="mcc" when="desktop">
-			<help>Draws and plays what was imported from your MCC install: sharper weapon and vehicle textures and MCC's clearer dialogue. A mod of the same thing wins. Off uses the game's own.</help>
+			<help>Draws and plays what was imported from your MCC install: sharper weapon, vehicle and Spartan textures and MCC's clearer dialogue. A mod of the same thing wins. Off uses the game's own.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
 		<row key="mcc_import_now" kind="status" label="IMPORT FROM MCC" crumb="MODS › MCC PACKAGES" search="mcc textures voices dialogue" when="desktop" run="port settings mcc import">
-			<help>If you own Halo MCC, builds sharper weapon and vehicle textures and clearer English dialogue from your own install. Nothing is downloaded or shared.</help>
+			<help>If you own Halo MCC, builds sharper weapon, vehicle and Spartan textures and clearer English dialogue from your own install. Nothing is downloaded or shared.</help>
 		</row>
 		<row key="mcc_import_remove" kind="status" label="REMOVE MCC IMPORT" crumb="MODS › MCC PACKAGES" search="mcc" when="desktop" run="port settings mcc import remove">
 			<help>Deletes what was imported from MCC.</help>

@@ -66,6 +66,9 @@ goat-rig run clip --seconds 25 --video 60 -- HALO_NETWORK_TEST=local:bloodgulch:
   HALO_SCREENSHOT_FROM=8 HALO_SCREENSHOT_UNTIL=12 "HALO_TEST_INPUT=script:6-14 move=0,1; 8-12 look=0.3,0"
 ```
 
+`video.framemd5` beside it holds each frame's MD5 as the game drew it (before the lossy encoding), so two runs'
+frames compare exactly; `tools/rt2_clips.py --repeat` does that for the ray tracing's standard moments.
+
 **7. OpenCE 359 as one side** (omarchy only; the build must have cross-play):
 ```sh
 goat-rig run xplay --pair host:opence client:my-branch --seconds 75 --shots every:1500 -- \
@@ -100,6 +103,125 @@ goat-rig run stress-pair --pair host:my-branch client:my-branch --size 3840x2160
 The host's `halo.log` has `the partner brought beside the host`, `stress test:` lines with `2 players` and the feeds
 drawn so far, and the `benchmark:` line with the fps and the game thread's time. Without the partner flag (one
 instance, `HALO_STRESS_TEST=uncapped`) it is the solo stress test.
+
+## bosgame: Windows and the RTX 3090
+
+**bosgame** is the Windows test machine: a Windows 11 VM (`halo-win`) with an RTX 3090 passed through, so NVIDIA's
+Windows driver and ray queries (`display.shadows ray_traced`, `display.ambient_occlusion ray_traced`) get tested
+there. `goat-rig @bosgame build <branch>` cross-compiles the Windows build on omarchy (`goat-rig build --windows`:
+clang and lld against the MSVC toolchain in `~/goat-rig/xwin`, the shared ccache, its own worktree
+`builds/<branch>.win`; about 20 s from nothing, seconds when cached). `goat-rig @bosgame run <label> --build <branch>
+[--seconds S] [--shots at:12+1] [--map M] [--bots N] [--menu] [--release] -- VAR=value ...` builds it, copies it to
+bosgame and puts it in the VM (only when it differs from the one there), plays one local Slayer game through
+`winvm run` (muted, loopback, port 25150, broadcast 127.255.255.255, no updates or services; the window shows on the
+VM's own screen only), then keeps `halo.log`, `debug.txt`, the pictures (PNG), `result.json` and `summary.txt`
+(frame and GPU times, stalls, the `vulkan: GPU` and ray-tracing lines) in omarchy's `~/goat-rig/runs/<label>/bosgame`;
+`goat-rig fetch bosgame:<label> <dest>` brings them to the Mac. One run at a time (`~/goat-rig/bosgame.lock` on
+bosgame, around winvm's own lock). A VM that is off is started by winvm and left running afterwards: `winvm stop`
+would hand the 3090 to the host, and giving it back to the VM takes a reboot. `goat-rig @bosgame status` shows the VM.
+Setup: `tools/rig/install.sh omarchy --windows` (once; omarchy reaches `bosgame.fabric` directly).
+```sh
+tools/rig/goat-rig @bosgame run rt --build my-branch --seconds 30 --shots at:12+1 -- \
+  HALO_SHADOWS=ray_traced HALO_AMBIENT_OCCLUSION=ray_traced
+```
+
+**11. The ray tracing's standard clips** (omarchy; `tools/rt2_clips.py`, run from a Mac checkout): the same staged
+moments played live in each build, side by side, with the menu setting only and the MCC import linked.
+```sh
+python3 tools/rt2_clips.py --list                                   # the moments
+python3 tools/rt2_clips.py --build my-branch --out ~/Desktop/clips  # classic | my-branch with the setting on
+python3 tools/rt2_clips.py --build my-branch --base master --moments c20_flashlight --out DIR   # master | my-branch
+python3 tools/rt2_clips.py --build my-branch --repeat               # played twice, the raw frames compared
+```
+Each moment is a campaign start with cues and a scripted controller on the scenario's clock, the fixed seed and a
+fixed frame time, so no recording goes stale. Staging notes: `debug_camera_set "<x y z yaw pitch roll fov> <seconds>"`
+moves the script's camera over the seconds; the flashlight goes on with
+`unit_set_desired_flashlight_state (unit (list_get (players) 0)) 1` (the script's `flashlight` button toggles it
+every tick it is held); a skipped cutscene (b30's Pelican ride, to about 29 s) is played fast and undrawn, so cues
+in it land late and no frame is drawn there; console paths are relative to the run's data folder; `debug_scenario_places "<file>"` lists each actor's `<encounter>/<squad>` for `ai_place`. With `debug.frame_time` the game waits for each pipeline and times its score popups and particles' randomness by the frames, so a classic run plays the same frames every time.
+
+**12. The lighting workbench** (`tools/rt2_bench.py`, ray-traced lighting): a `tools/rt2_clips.py` moment
+recorded once (`HALO_RENDER_RECORD`, the menu setting, the MCC import, 1/60 s frames), then the light pass's GLSL
+and `HALO_LT_*` settings tried on it by the replay, no game, with lossless pictures and numbers:
+```sh
+python3 tools/rt2_bench.py record --moment a50_shields --build local/my-branch --at 46   # refused if one exists (see below)
+python3 tools/rt2_bench.py verify --moment a50_shields --build local/my-branch           # must PASS: the game's frames, bit for bit
+python3 tools/rt2_bench.py run --moment a50_shields --build local/my-branch --watch \
+  --region 600,300,80,80 --settings my.env                                              # edit lt/*.frag or my.env, save: numbers
+python3 tools/rt2_bench.py run ... --hold 60          # the moment's frame held: noise (temporal std over the last 20)
+python3 tools/rt2_bench.py run ... --checkpoint 120   # the new code's reach before the measured frames (default 60)
+python3 tools/rt2_bench.py run ... --exact            # each try a fresh replay, every frame whole (~35 s)
+```
+One replay serves every try, across separate `run` commands: the first `run` of a recording and replay build on a
+rig starts a kept replay there (`tools/rt2_bench_keep.py`, detached; ended by 20 idle minutes, the owner playing, a
+rebuild, or to keep at most 3), which plays the moment once exactly and keeps the light pass's whole state a
+checkpoint (`--checkpoint` frames) before the measured frames; each try (this run's or a later one's) reloads the
+changed kernels (compiled on the Mac, sent to the rig) and settings, puts that state back and plays the rest whole,
+the last picture to `build/rt2_bench/v<N>.png`. Each run says `warm: from the kept checkpoint` or `cold (why)`
+(a50 on omarchy: cold 56 s, warm 6-10 s, the 90 frames drawn; the kept replay holds the GPU lock only during a run). Unchanged code gives the full replay's frames bit for bit (`verify` checks it);
+`verify --change VAR=value` shows how far a try strays by the frames since the checkpoint. How the light list is built
+(`port/linux/game/lt_lights_build.c`: the kinds, the k's, the spot conversion, the suns' and the sky's constants,
+the object lamps' choice) is tried with `--unit` on a recording made by a build with the list's inputs
+(`LT_INPUTS`): the working tree's file compiled on the rig in about a second and loaded by the replay, the list
+built again from the recorded inputs (`verify --unit`: every list the recorded one with unchanged code; a50, an
+edit to numbers 2.6 s). What feeds the inputs (`lt_lights.c`'s gather, `lt_emitters.c`, `world_rt.c`'s lamps,
+`dynamic_lights.c`) needs a new recording; the backend's C (`xgpu_vulkan_lt*.c`) a replay rebuilt
+(`goat-rig build <ref> linux_replay`). The
+replay's own requests are `rt_set`, `rt_reload`, `rt_frames` and `rt_view` (docs/replay_protocol.md).
+
+Triage first: before changing anything, ask the bench which kind of problem it is.
+```sh
+python3 tools/rt2_bench.py record --moment a50_shields --build local/my-branch --at 46 --setting-off  # refused if one exists
+python3 tools/rt2_bench.py triage --moment a50_shields --build local/my-branch --classic auto \
+  --region 560,400,200,80          # per region: ESTIMATOR (realtime vs reference: bias, motion, noise), the terms,
+                                   # the DENOISER's history cut, DATA/LOOK (reference vs classic), FIRST LOOK AT
+python3 tools/rt2_bench.py view cut_share,history,cut,grad_change --region ...   # the denoiser's decisions (9 s)
+python3 tools/rt2_bench.py reference --region ...  # the converged picture, error/bias pictures and numbers
+python3 tools/rt2_bench.py terms --region ...      # sun, sky, lights, flashlight, solved lamps, object lamps, bounce
+```
+An ESTIMATOR answer (realtime off the reference by more than its noise) is the shortcuts': `view` says what the
+denoiser cut, `run --set HALO_LT_REUSE=0` / `HALO_LT_INDIRECT=nocache` which shortcut moves it. A DATA/LOOK answer
+(the reference itself off the classic look) is the lights' data: `terms` says whose light it is (a lamp too dim, a
+light missing). The reference is the same kernels on the same held frame with the shortcuts off (no ReSTIR reuse,
+the bounce traced, no denoiser: its input sample accumulated, 2000 plays after 200, converged when the mean's error
+from 8 batches is under 1%); what stays is the data and the models (the sky, the materials, the lamps' power, one
+bounce from the hits' direct light, the bounce at half resolution, the first-person and forward receivers' paths).
+Everything stays on the rig; the 5900X (after the owner check) accumulates fastest.
+Each result (every accumulation, the denoiser's numbers, the presented pictures' numbers) is kept beside the
+recording (`<recording>/cache/<key>`) under a key of everything it depends on: the recording's bytes, the replay's
+binary (the backend's C and the built-in kernels' SPIR-V; only the commit label and the linker's build id left
+out), the files a setting points to (`HALO_LT_SHADER_DIR`'s kernels, `HALO_LT_UNIT`), the GPU and its driver, the
+settings and the request. So a triage again with nothing changed draws nothing, and a changed kernel, setting,
+rebuild or recording draws only what it changes; `--no-cache` draws everything. The whole rig's cache stays under
+20 GB (`RT2_BENCH_CACHE_GB`), the least recently used dropped first, and nothing is kept with under 60 GB free.
+`--kernels` gives view, reference, terms and triage the working tree's kernels, as `run` has them.
+
+**Shared recordings, one per moment and game side** (`tools/rt2_bench_hosts.py`): a recording holds what the game
+sent the renderer, so it stays valid for every build whose game side is the same. Recordings live in
+`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's tree without
+the replay's side (port/linux/vulkan: the backend, the light pass's C and GLSL; xgpu_spirv.c; port/tools/replay;
+lt_lights_build.c, the light-list unit, once recordings carry LT_INPUTS), the docs and the workbench's Python, plus
+the moment's staging. Stale (a new key) when the game's C changes (lt_lights.c's gather, lt_emitters.c,
+dynamic_lights.c, xgpu_stream.h, lt_lights.h / lt_lights_inputs.h, the recorder), its assets or the staging.
+`record` REFUSES when a valid recording of the moment exists on any rig and says which (`--force-new REASON` records
+a new generation anyway, the reason logged on the rig and a row added to `~/dev/rt2-recordings.md`); `--name NAME`
+becomes a link to the shared one. `run`, `view`, `reference`, `terms`, `triage` and `verify` find it by `--moment`
+(`--at S` picks one to another second), never record, and copy it from another Linux rig when that beats waiting.
+Each record collects its rig's old shared recordings to a budget (least recently used first, none used within the
+hour; 60 GB free kept on the 5900X and omarchy).
+
+**`--host auto`**, the default but for `record` (omarchy): every rig probed at once (its `halo_replay`s, its GPU's
+load, a measuring run's lock, its owner's game: the 5900X only when its owner is not playing, checked again before
+every replay; the VM with no game in it) and the try sent to the least busy below its cap (`CAPS`), a rig with the
+recording first. `--host 5900x|omarchy|bosgame` still picks one.
+
+`--host bosgame` runs the same commands on the Windows VM's RTX 3090: the Windows build and `windows_replay`
+cross-compiled on omarchy, the recording made by `goat-rig @bosgame run` (its own data folder in the VM, the maps and
+the MCC import linked; the import copied from omarchy's once), the replay (`halo_replay.exe`) run in the VM, its
+recordings in the VM's `~/goat-rig/rt2-bench`. The VM is reached through omarchy and bosgame's host
+(`RT2_BOSGAME_ROUTE` changes the hops), where the replay holds bosgame's and winvm's locks shared; its scripts run
+in Git Bash there. Nothing starts while a game runs in the VM. `reference`, `terms` and `triage` work out their
+numbers with the VM's Python 3.12 and numpy, their pictures brought back as a tar stream through the hops.
 
 ## What it does for you
 

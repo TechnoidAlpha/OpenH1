@@ -24,9 +24,22 @@ void platform_log(const char *format, ...)
 /* debug.rt_render_geometry */
 static int render_on;
 
-int config_boolean(const char *name)
+const char *config_string(const char *name)
 {
-	return !strcmp(name, "debug.rt_render_geometry") && render_on;
+	return !strcmp(name, "debug.rt_render_geometry") && render_on ? "auto" : "off";
+}
+
+/* (the backend's budget: room for all of the fake world's) */
+/* (display.ray_traced_lighting, lt_lights.c's: on, so debug.rt_render_geometry
+"auto" traces the scene as drawn, as these tests have it) */
+int lt_lights_pass_on(void)
+{
+	return 1;
+}
+
+unsigned long halo_world_rt_budget(void)
+{
+	return 64;
 }
 
 unsigned long long platform_shared_clock_microseconds(void)
@@ -40,7 +53,14 @@ The loaded BSP (2 triangles); definition 7: two nodes, the first with a
 tetrahedron wound inward, the second with none; definition 9: one node and
 none (its box); objects 0x10003 (of 7, its nodes at x 10 and 20), 0x20005
 (of 9, an item, at y 5, scaled 2), 0x30006 (of 7, static scenery baked)
-and 0x40008 (of 11, neither an item nor any collision geometry: none). */
+and 0x40008 (of 11, neither an item nor any collision geometry: none).
+With permuted_world, object 0x50010 alone (of 13: one node of two
+collision permutations, a tetrahedron, a Jackal's shield up, and one
+triangle, its frame with the shield off), its node's permutation
+fake_permutation. */
+
+static int permuted_world;
+static signed char fake_permutation;
 
 static short bsp_index = 0;
 static int structure_asked, definitions_asked;
@@ -175,6 +195,56 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 	return 3;
 }
 
+/* (no model has additive parts: no object lamps here) */
+long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh)
+{
+	(void)definition;
+	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	return 0;
+}
+
+/* (no texture's texels are read here) */
+unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,
+	unsigned long *width, unsigned long *height)
+{
+	(void)map;
+	(void)largest;
+	*width = *height = 0;
+	return NULL;
+}
+
+/* (no objects' shading, and no generic shader's stages, here) */
+int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
+{
+	(void)id;
+	memset(shading, 0, sizeof(*shading));
+	return 0;
+}
+
+/* (no energy-class shaders here: every lamp at its plain emission) */
+int world_rt_source_energy(long shader)
+{
+	(void)shader;
+	return 0;
+}
+
+int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
+{
+	(void)shader;
+	(void)maps;
+	(void)transforms;
+	return 0;
+}
+
+void world_rt_source_glow(long shader, unsigned long const texels[4], struct world_rt_source_shading const *shading,
+	float rgb[3])
+{
+	(void)shader;
+	(void)texels;
+	(void)shading;
+	rgb[0] = rgb[1] = rgb[2] = 0.0f;
+}
+
 /* (bitmap 200 loaded, 201 once bump_loaded) */
 static int bump_loaded;
 static const unsigned long base_header[5], bump_header[5];
@@ -183,6 +253,11 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 {
 	return map->bitmap == 200 ? (void const *)base_header : map->bitmap == 201 && bump_loaded ? (void const *)bump_header :
 		NULL;
+}
+
+unsigned long world_rt_source_image(unsigned int image)
+{
+	return image;
 }
 
 short world_rt_source_definition(long definition, float sphere[4], int *item)
@@ -194,10 +269,22 @@ short world_rt_source_definition(long definition, float sphere[4], int *item)
 	sphere[1] = 0.0f;
 	sphere[2] = 0.5f;
 	sphere[3] = 1.0f;
-	return definition == 7 ? 2 : definition == 9 || definition == 11 ? 1 : 0;
+	return definition == 7 ? 2 : definition == 9 || definition == 11 || definition == 13 ? 1 : 0;
 }
 
-long world_rt_source_node(long definition, short node_index, float *triangles, long maximum)
+short world_rt_source_node_permutations(long definition, short node_index)
+{
+	return definition == 13 && node_index == 0 ? 2 : definition == 7 && node_index == 0 ? 1 : 0;
+}
+
+short world_proxies_source_permutations(long id, signed char *permutations, short maximum)
+{
+	CHECK(id == 0x50010 && maximum >= 1, "the permutations of %lx asked", (unsigned long)id);
+	permutations[0] = fake_permutation;
+	return 1;
+}
+
+long world_rt_source_node(long definition, short node_index, short permutation, float *triangles, long maximum)
 {
 	/* (a tetrahedron, each face wound inward) */
 	static const float inward[4][9] =
@@ -208,7 +295,17 @@ long world_rt_source_node(long definition, short node_index, float *triangles, l
 		{ 1, 0, 0, 0, 0, 1, 0, 1, 0 },
 	};
 
-	if (definition != 7 || node_index != 0)
+	/* (13's: its second permutation one triangle, wound inward too) */
+	if (definition == 13 && node_index == 0 && permutation == 1)
+	{
+		if (triangles)
+		{
+			CHECK(maximum >= 1, "room for %ld", maximum);
+			memcpy(triangles, inward[0], sizeof(inward[0]));
+		}
+		return 1;
+	}
+	if ((definition != 7 && definition != 13) || node_index != 0 || permutation != 0)
 		return 0;
 	if (triangles)
 	{
@@ -229,6 +326,13 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 	static const long ids[4] = { 0x10003, 0x20005, 0x30006, 0x40008 }, definitions[4] = { 7, 9, 7, 11 };
 	long index;
 
+	if (permuted_world)
+	{
+		memset(&instances[0], 0, sizeof(instances[0]));
+		instances[0].id = 0x50010;
+		instances[0].definition = 13;
+		return 1;
+	}
 	for (index = 0; index < 4 && index < maximum; index++)
 	{
 		memset(&instances[index], 0, sizeof(instances[index]));
@@ -239,9 +343,24 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 	return index;
 }
 
+/* (world_proxies_game.c's: the fake world's static placement is the one
+already baked) */
+int world_proxies_source_lightmapped(long id)
+{
+	(void)id;
+	return 0;
+}
+
+/* (dynamic_lights.c's: no light fixture is lit live in the fake world) */
+int dynamic_lights_fixture_lit(long id)
+{
+	(void)id;
+	return 0;
+}
+
 short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, short maximum)
 {
-	short node, count = id == 0x20005 ? 1 : 2;
+	short node, count = id == 0x20005 || id == 0x50010 ? 1 : 2;
 
 	CHECK(maximum >= count, "room for %d", maximum);
 	for (node = 0; node < count; node++)
@@ -358,6 +477,10 @@ short world_rt_source_first_person(int which, long *model, long *unit, struct wo
 }
 
 void world_rt_source_first_person_next(void)
+{
+}
+
+void world_rt_source_first_person_forget(void)
 {
 }
 
@@ -685,6 +808,32 @@ static void skin_case(void)
 	}
 }
 
+/* a node's collision mesh of the permutation its object has now (a dead
+Jackal's shield off: no shadow or occlusion of it, #1311), each made once */
+static void permutation_case(void)
+{
+	permuted_world = 1;
+	fake_permutation = 0;
+	world_rt_frame(1);
+	/* the structure's, 13's node's two permutations' */
+	CHECK(mesh_count == 3 && meshes[1].count == 4 && meshes[2].count == 1, "%d meshes: %lu %lu", mesh_count,
+		meshes[1].count, meshes[2].count);
+	CHECK(instance_count == 2 && instances[1].mesh == meshes[1].id, "the first permutation's: %lu %u", instance_count,
+		instances[1].mesh);
+	/* its shield off: the other permutation's mesh, nothing made again */
+	fake_permutation = 1;
+	world_rt_frame(2);
+	CHECK(mesh_count == 3 && instance_count == 2 && instances[1].mesh == meshes[2].id, "the second permutation's: %d %u",
+		mesh_count, instances[1].mesh);
+	/* a permutation with no geometry (or none): no instance */
+	fake_permutation = -1;
+	world_rt_frame(3);
+	CHECK(instance_count == 1, "none: %lu instances", instance_count);
+	fake_permutation = 0;
+	world_rt_frame(4);
+	CHECK(instance_count == 2 && instances[1].mesh == meshes[1].id, "back up: %u", instances[1].mesh);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -699,6 +848,8 @@ int main(int argc, char **argv)
 		model_case();
 	else if (!strcmp(name, "skin"))
 		skin_case();
+	else if (!strcmp(name, "permutation"))
+		permutation_case();
 	else
 		return 2;
 	return 0;

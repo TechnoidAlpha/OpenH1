@@ -94,6 +94,7 @@ symbols in this file:
 #include "panini.h" /* port: port/linux/game/panini.c */
 #include "near_clip.h" /* port: port/linux/game/near_clip.c */
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
+#include "rt_reflections.h" /* port: port/linux/game/rt_reflections.c */
 #include "motion_vectors.h" /* port: port/linux/game/motion_vectors.c */
 #include "royale_beam.h" /* port: port/linux/game/royale_beam.c */
 #include "royale_fx.h" /* port: port/linux/game/royale_fx.c */
@@ -148,6 +149,10 @@ static void render_window(
 static void render_player_frame(
 	struct render_window *window,
 	const point2d *screenshot_combined_index);
+static void render_frame_player_viewed( /* port */
+	struct render_camera *camera,
+	struct render_frustum *frustum,
+	boolean *viewed);
 
 void render_sky(
 	void);
@@ -221,6 +226,10 @@ window's HUD draws the feeds' images */
 boolean spartan_link_feed_begin(short local_player_index, struct render_camera *camera);
 void spartan_link_feed_end(void);
 void spartan_link_draw(short local_player_index);
+/* port/linux/game/campaign_score_hud.c's */
+void campaign_score_hud_draw(short local_player_index);
+/* port: port/linux/game/network_markers.c */
+void network_markers_render_outlines(short local_player_index);
 static boolean render_link_pass;
 
 /* ---------- public code */
@@ -504,6 +513,10 @@ static void render_window(
 		lightmap pass, which the later passes never read */
 		if (!render_link_pass) /* port: (spartan_link.c) */
 			world_ao_window_begin(local_player_index, rasterizer_target, &render.camera.position.x);
+		/* port: display.rt_reflections: the frame's ray-traced scene, which
+		the shiny surfaces' reflections trace (port/linux/game/rt_reflections.c) */
+		rt_reflections_window(rasterizer_target == _render_target_primary && !rasterizer_camera->mirrored &&
+			!render_link_pass);
 		/* port: ... found once a pixel: the opaque surfaces' inputs to it
 		drawn first, alone (the pre-pass: the same draws as below, their
 		transparent parts, widgets and fog left for below:
@@ -780,6 +793,10 @@ static void render_window(
 		else
 #endif
 		{
+		/* port: the pinged units' and vehicles' outlines, over the view's
+		world (port/linux/game/network_markers.c) */
+		if (rasterizer_target == _render_target_primary && !rasterizer_camera->mirrored)
+			network_markers_render_outlines(local_player_index);
 		/* port: (port/linux/game/render_enumerate.c) */
 		render_enumerate_lens_flares();
 		rasterizer_lens_flares_draw();
@@ -820,6 +837,10 @@ static void render_window(
 		(port/linux/game/spartan_link.c) */
 		if (rasterizer_target == _render_target_primary)
 			spartan_link_draw(local_player_index);
+		/* port: campaign scoring's pop-ups and level summary
+		(port/linux/game/campaign_score_hud.c) */
+		if (rasterizer_target == _render_target_primary)
+			campaign_score_hud_draw(local_player_index);
 		/* port: and every HUD's (port/linux/game/render_enumerate.c) */
 		render_enumerate_interface();
 		render_enumerate_screen_flashes();
@@ -935,9 +956,21 @@ static void render_player_frame(
 	if (!render_vr_eye_pass && !render_vr_scope_pass)
 #endif
 	{
+		/* port: and the player's own body drawn in the first person, nearer
+		still, so that it cuts nothing of the body (port/linux/game/first_
+		person_legs.c) */
+		extern real first_person_legs_near_reach(short local_player_index);
+		real body = first_person_legs_near_reach(window->local_player_index);
+
 		camera->z_near = render_near_clip_distance(camera, &frustum_bounds);
 		window->rasterizer_camera.z_near =
 			render_near_clip_distance(&window->rasterizer_camera, &frustum_bounds);
+		if (body > 0.0f)
+		{
+			camera->z_near = render_near_clip_distance_reaching(camera, &frustum_bounds, body);
+			window->rasterizer_camera.z_near =
+				render_near_clip_distance_reaching(&window->rasterizer_camera, &frustum_bounds, body);
+		}
 	}
 
 	if (screenshot_combined_index != NULL)
@@ -1196,6 +1229,11 @@ void render_frame(
 	short window_index;
 	struct render_window *window;
 	point2d screenshot_combined_index;
+	/* port: the first player window's view, as its window left it
+	(below) */
+	struct render_camera player_camera;
+	struct render_frustum player_frustum;
+	boolean player_viewed = FALSE;
 
 	render.frame_index++;
 	render.time_delta_since_tick_sec = time_delta_since_tick_sec;
@@ -1242,6 +1280,7 @@ void render_frame(
 			if (halo_vr_frame_active())
 			{
 				render_vr_player_frame(window);
+				render_frame_player_viewed(&player_camera, &player_frustum, &player_viewed);
 				continue;
 			}
 #endif
@@ -1265,6 +1304,7 @@ void render_frame(
 			render_player_frame(
 				window,
 				screenshot_index != NULL ? &screenshot_combined_index : NULL);
+			render_frame_player_viewed(&player_camera, &player_frustum, &player_viewed);
 			continue;
 		}
 		else
@@ -1284,8 +1324,31 @@ void render_frame(
 	rasterizer_windows_end();
 	rasterizer_frame_end();
 	projectile_muzzle_views(FALSE);
+	/* port: between frames, render.camera and render.frustum are the first
+	player window's view, not the last window's drawn (the frame's console
+	window after the players', at the origin, or a teammate's Spartan link
+	feed): what reads them outside a window then reads the player's view */
+	if (player_viewed)
+	{
+		render.camera = player_camera;
+		render.frustum = player_frustum;
+	}
 
 	return;
+}
+
+/* port: (render_frame) a player window drawn: its view, as its window left
+render.camera and render.frustum, kept where it is the frame's first */
+static void render_frame_player_viewed(
+	struct render_camera *camera,
+	struct render_frustum *frustum,
+	boolean *viewed)
+{
+	if (*viewed)
+		return;
+	*camera = render.camera;
+	*frustum = render.frustum;
+	*viewed = TRUE;
 }
 
 /* ---------- private code */

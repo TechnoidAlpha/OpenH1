@@ -707,6 +707,8 @@ typedef char screenshot_and_framerate_globals_size_assert[
 	sizeof(struct _screenshot_and_framerate_globals) == 0x38B ? 1 : -1];
 
 void network_test_update(boolean main_menu_loaded, real seconds);
+/* port: debug.rt_export's moment written (port/linux/game/rt_export.c) */
+void rt_export_frame(int main_menu_loaded, void const *first_window_camera);
 /* port: the host's control connection to its bots (port/linux/src/bot_control.c) */
 void bot_control_frame(void);
 #include "demo.h" /* port: port/linux/game/demo.c */
@@ -758,6 +760,7 @@ void vr_death_test_update(void);
 #include "speedrun_state.h" /* port: port/linux/game/speedrun_state.c */
 #include "stream_state.h" /* port: port/linux/game/stream_state.c */
 #include "practice.h" /* port: port/linux/game/practice.c */
+#include "campaign_score.h" /* port: port/linux/game/campaign_score.c */
 #include "network_latency_trace.h" /* port: port/linux/game/network_latency_trace.c */
 
 /* ---------- prototypes */
@@ -1966,6 +1969,18 @@ void main_save_map_no_timeout(
 	return;
 }
 
+/* port: whether the ticks running are a script's skipped ones
+(game_skip_ticks: main_skip_private), which run with no frame between them:
+the scripted camera's time left (camera_scripting.c), which the frames
+counted down, is not counted down by them */
+static boolean main_skipping;
+
+boolean main_skipping_ticks(
+	void)
+{
+	return main_skipping;
+}
+
 void main_skip(
 	short ticks)
 {
@@ -2433,8 +2448,10 @@ static void main_skip_private(
 		real saved_speed = game_time_get_speed();
 
 		game_time_set_speed(1.0f);
+		main_skipping = TRUE;
 		while (main_globals.skip_ticks-- > 0)
 			game_time_update(1.0f / TICKS_PER_SECOND);
+		main_skipping = FALSE;
 		game_time_set_speed(saved_speed);
 	}
 	else
@@ -2794,6 +2811,8 @@ static void main_won_map_private(
 
 	/* port: (port/linux/game/speedrun_state.c) */
 	speedrun_state_level_won();
+	/* port: campaign scoring's level bonus and summary (campaign_score.c) */
+	campaign_score_level_won();
 	csstrncpy(next, main_script_next_level, sizeof(next) - 1);
 	next[sizeof(next) - 1] = 0;
 	main_script_next_level[0] = 0;
@@ -4426,6 +4445,8 @@ void main_loop(
 			player_settings_update();
 			/* automated system link tests (port/linux/game/network_test.c) */
 			network_test_update(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
+			/* port: debug.rt_export, a moment as a scene folder (port/linux/game/rt_export.c) */
+			rt_export_frame(main_globals.main_menu_scenario_loaded, &global_screenshot_count.windows[0].rasterizer_camera);
 			/* port: a demo asked for played, and the end of one
 			(port/linux/game/demo.c) */
 			demo_frame(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);

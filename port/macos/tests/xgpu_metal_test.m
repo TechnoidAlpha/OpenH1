@@ -126,6 +126,16 @@ void host_render_stream_gpu_completed(void)
 {
 }
 
+void host_render_stream_gpu_passed(uint64_t fence)
+{
+	(void)fence;
+}
+
+void host_render_stream_frames_ahead(int frames)
+{
+	(void)frames;
+}
+
 void host_render_stream_set_backend(const struct host_render_backend *backend)
 {
 	(void)backend;

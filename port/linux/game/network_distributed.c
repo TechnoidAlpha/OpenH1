@@ -94,6 +94,8 @@ machine (their datum identifiers need not be).
 #include "network_host_controls.h"
 #include "network_host_rules.h"
 #include "network_hijack.h"
+#include "campaign_score.h"
+#include "network_campaign_score.h"
 #include "network_markers.h"
 #include "network_shield_effects.h"
 #include "network_substeps.h"
@@ -504,6 +506,10 @@ enum
 	UNIT_PACKED_FORM_BIT = 7,
 	UNIT_PACKED_DECK_BIT = 6,
 	UNIT_PACKED_AGE_MASK = 0x1F,
+	/* the fewest bytes of a tick state's entry: a packed difference's form,
+	player and parts with no part (distributed_unit_packed_read), as a dead
+	player's or one standing still is; a whole state's entry has a byte more */
+	UNIT_DIFFERENCE_MINIMUM_SIZE = 3,
 };
 enum
 {
@@ -10775,6 +10781,7 @@ static boolean distributed_world_side_kind(
 	case _distributed_message_host_team:
 	case _distributed_message_host_teleport:
 	case _distributed_message_vehicle_hijack:
+	case _distributed_message_campaign_score:
 	case _distributed_message_clock_phase:
 	case _distributed_message_marker_up:
 	case _distributed_message_marker_down:
@@ -11151,7 +11158,9 @@ void network_distributed_handle_message(
 	{
 	case _distributed_message_player_prediction:
 	case _distributed_message_unit_states: entry_size = DISTRIBUTED_UNIT_STATE_MINIMUM_SIZE; break;
-	case _distributed_message_unit_state_differences: entry_size = 1 + DISTRIBUTED_UNIT_STATE_MINIMUM_SIZE; break;
+	/* (a packed difference is shorter than a whole state: a message of them
+	is not cut off by the whole state's least, UNIT_DIFFERENCE_MINIMUM_SIZE) */
+	case _distributed_message_unit_state_differences: entry_size = UNIT_DIFFERENCE_MINIMUM_SIZE; break;
 	case _distributed_message_substep_states: entry_size = 1 + DISTRIBUTED_UNIT_STATE_MINIMUM_SIZE; break;
 	case _distributed_message_substep_state_requests: entry_size = sizeof(struct distributed_substep_request); break;
 	case _distributed_message_player_statistics: entry_size = sizeof(struct distributed_player_statistics); break;
@@ -11278,7 +11287,7 @@ void network_distributed_handle_message(
 	{
 	/* (OpenH1's own, read whole: network_substeps.c, network_standard.c,
 	network_host_controls.c, network_hijack.c, network_clock.c,
-	network_markers.c) */
+	network_markers.c, network_campaign_score.c) */
 	case _distributed_message_player_substeps:
 	case _distributed_message_relayed_substeps:
 	case _distributed_message_player_live_controls:
@@ -11296,6 +11305,9 @@ void network_distributed_handle_message(
 		break;
 	case _distributed_message_vehicle_hijack:
 		network_hijack_handle_message(machine_index, message, size, from_stream);
+		break;
+	case _distributed_message_campaign_score:
+		network_campaign_score_handle_message(machine_index, message, size, from_stream);
 		break;
 	case _distributed_message_clock_phase:
 		network_clock_handle_message(machine_index, message, size, from_stream);

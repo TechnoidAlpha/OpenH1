@@ -698,6 +698,8 @@ static void dynamic_lights_test(void)
 	vk.slot->early = (VkCommandBuffer)(uintptr_t)2;
 	vk.early_recording = 1;
 	vk.ring_mapped = ring;
+	/* (a buffer made as buffer_create makes one: CPU-written, in the host's memory) */
+	block.host = BUFFER_HOST;
 	block.size = sizeof(data);
 	block.buffer = (VkBuffer)(uintptr_t)3;
 	cells.description.type = XGPU_VULKAN_IMAGE_3D;
@@ -3011,7 +3013,7 @@ static void hdr_post_test(void)
 	xgpu_vulkan_set_target_views(&target, &depth, 0, 1);
 	hdr_triangle(0);
 	memset(hdr_events, 0, sizeof(hdr_events));
-	xgpu_vulkan_post_tone_map(&target, &depth, corners, tone);
+	xgpu_vulkan_post_tone_map(&target, &depth, corners, tone, NULL);
 	assert(strspn(hdr_events, "URISD") == strlen(hdr_events) && strstr(hdr_events, "URI") && strchr(hdr_events, 'D'));
 	assert(vk.color == &target && vk.depth == &depth && vk.pass_active);
 	assert(!hdr_blend_attachment.blendEnable && hdr_blend_attachment.colorWriteMask == 7);
@@ -3024,7 +3026,7 @@ static void hdr_post_test(void)
 	/* (an 8-bit target is no HDR frame: nothing) */
 	post_image(&frame, 6, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	memset(hdr_events, 0, sizeof(hdr_events));
-	xgpu_vulkan_post_tone_map(&frame, NULL, corners, tone);
+	xgpu_vulkan_post_tone_map(&frame, NULL, corners, tone, NULL);
 	assert(!hdr_events[0]);
 
 	/* the encoding into an image of its own, of the swapchain's format
@@ -4204,6 +4206,7 @@ static void aside_test(void)
 		vkGetSemaphoreCounterValue = aside_counter;
 		aside_hold = 1;
 		memset(&buffer, 0, sizeof(buffer));
+		buffer.host = BUFFER_HOST;
 		buffer.size = 256;
 		buffer.buffer = first = (VkBuffer)(uintptr_t)600;
 		buffer.mapped = aside_memory[3];
@@ -4285,6 +4288,7 @@ static void aside_test(void)
 		vkCmdDraw = plain_draw;
 		aside_buffers_made = aside_buffer_copies = aside_cells_copies = 0;
 		memset(&block, 0, sizeof(block));
+		block.host = BUFFER_HOST;
 		block.size = sizeof(data);
 		block.buffer = bound;
 		block.mapped = aside_memory[3];

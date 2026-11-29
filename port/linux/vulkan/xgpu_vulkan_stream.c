@@ -52,6 +52,7 @@ its swapchain.
 #include "xgpu.h"
 #include "xgpu_backend.h"
 #include "xgpu_dynamic_lights_world.h"
+#include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_hdr.h"
 #include "xgpu_shader.h"
 #include "xgpu_spirv.h"
@@ -59,6 +60,7 @@ its swapchain.
 #include "xgpu_vulkan_contact_shadows.h"
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_loading.h"
+#include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
 #include "xgpu_vulkan_fsr.h"
@@ -189,6 +191,12 @@ struct stream_target
 	uint8_t format;
 	/* counts the draws and clears into it */
 	uint32_t written;
+	/* (a depth target) a copy of its depth for the draws that sample it
+	while it is their attachment (target_depth_sampled), copied from
+	image when depth_writes was depth_copied; counts its depth's writes
+	(draws, clears, copies into it) */
+	struct xgpu_vulkan_image *depth_copy, *depth_copied_from;
+	uint32_t depth_writes, depth_copied;
 };
 
 /* what a pipeline's shaders are made for besides its key */
@@ -196,13 +204,19 @@ struct variant
 {
 	uint16_t integer_attributes;
 	uint8_t border[4];
-	uint8_t foveated, pad;
+	/* (light_transport: the light-transport pass on, xgpu_vulkan_lt_mode:
+	the shaders made again as it is turned on or off) */
+	uint8_t foveated, light_transport;
 };
 
 /* the most world pipelines waiting for their shaders, and the most made a
 frame (after the load: never in it) */
 #define WORLD_WAITING_MOST 1024
 #define WORLD_MADE_A_FRAME 2
+/* the longest a map's preparation waits for the effects' thicknesses its
+draws asked for (a slow machine's many large bitmaps: the rest come back
+in play, between frames) */
+#define THICKNESS_SETTLE_SECONDS 3.0
 
 struct stream_pipeline
 {
@@ -221,6 +235,9 @@ struct stream_pipeline
 	/* display.hdr: its pixel shader blends in the shader, interlocked
 	(interlocked): it writes its target as a storage image */
 	uint8_t interlocked;
+	/* display.rt_reflections: its pixel shader traces its reflection's
+	texel (xgpu.h's XGPU_RT_REFLECTION_*: rt_reflection_of), 0 none */
+	uint8_t rt_reflection;
 	/* the vertex constants its vertex shader reads (xgpu_spirv_module's),
 	and the run of registers from the first of them to the last */
 	uint64_t constants_read[3], constants_run[3];
@@ -384,6 +401,12 @@ static struct
 	double trace_seconds[4];
 	uint64_t trace_counts[4];
 	uint32_t pipeline_misses;
+	/* (HALO_LT_E1: a world pipeline's or a twin's draw made and waited for
+	now, not drawn apart: draw_input, prepass_draw) */
+	int world_now, wait_world;
+	/* the depth targets' copies made for the draws that sample them
+	(target_depth_sampled), for the statistics */
+	uint32_t depth_copies;
 	/* display.ambient_occlusion "world": each pipeline's definition as last
 	bound, and its stand-in (0 none: PIPELINE_STAND_IN), which draws until
 	its own is made (prepared only where its own cannot be); the pipelines whose
@@ -416,7 +439,7 @@ static struct
 {
 	int active, failed, twins;
 	uint32_t width, height, twins_made;
-	struct xgpu_vulkan_image *inputs, *depth, *pixels;
+	struct xgpu_vulkan_image *inputs, *depth, *pixels, *guides;
 	/* the previous pass's occlusion (the history the next reprojects:
 	the two in turn), and the cascades' linear sampler */
 	struct xgpu_vulkan_image *history;
@@ -426,6 +449,10 @@ static struct
 	/* (draw_pipeline: the twin's entry drawn with, in place of the
 	pipeline's own) */
 	struct stream_pipeline *drawing;
+	/* (HALO_LT_E1: the twin made, or drawn, writes its motion into the
+	guides, xgpu_spirv.h's C1: its vertex shader run on the frame before's
+	registers too, the 384 uploaded for it) */
+	int motion_making, motion_drawing;
 	VkShaderModule shaders[2];
 	VkSampler sampler;
 	struct xgpu_vulkan_pipeline_description pass;
@@ -541,6 +568,52 @@ static void target_resolve(struct stream_target *target)
 	xgpu_vulkan_image_resolve(target->multisampled, target->image);
 }
 
+static struct xgpu_vulkan_image *target_image_make(const struct stream_target *target, int samples);
+
+/* The depth a draw samples of the single-sampled depth target it is drawn
+against (the soft effects', the glows', the ray-traced and contact
+shadows': the target stays their attachment, for their depth or stencil
+test): a copy of it, made again only where the depth was written since
+(depth_writes), outside a pass, so that no pass samples the image it has
+as its attachment. Vulkan allows that read where the pass writes none of
+it, but a driver may then read the attachment's compressed depth as it is
+(AMD's on Windows: blocks of an effect drawn wrong, #1247), and it split
+the passes at each effect after a draw that wrote depth. NULL where the
+copy cannot be made (the caller samples the attachment then, as before) */
+static struct xgpu_vulkan_image *target_depth_sampled(struct stream_target *target)
+{
+	const struct xgpu_vulkan_image_description *have;
+
+	if (!target || !target->depth || !target->image)
+		return NULL;
+	have = target->depth_copy ? xgpu_vulkan_image_description(target->depth_copy) : NULL;
+	if (have && (have->width != target->width || have->height != target->height ||
+		have->depth_or_layers != (target->layers > 1 ? target->layers : 1)))
+	{
+		xgpu_vulkan_image_destroy(target->depth_copy);
+		target->depth_copy = NULL;
+	}
+	if (!target->depth_copy)
+	{
+		target->depth_copy = target_image_make(target, 0);
+		target->depth_copied_from = NULL;
+		if (!target->depth_copy)
+			return NULL;
+	}
+	/* (preparation draws nothing: the copy is bound, not made) */
+	if (stream.preparing)
+		return target->depth_copy;
+	if (target->depth_copied_from != target->image || target->depth_copied != target->depth_writes)
+	{
+		if (!xgpu_vulkan_image_copy_depth(target->image, target->depth_copy))
+			return NULL;
+		target->depth_copied_from = target->image;
+		target->depth_copied = target->depth_writes;
+		stream.depth_copies++;
+	}
+	return target->depth_copy;
+}
+
 static void composites_forget(uint32_t number)
 {
 	struct composite *composite;
@@ -568,6 +641,7 @@ static void target_forget(uint32_t number)
 	if (!target->borrowed)
 		xgpu_vulkan_image_destroy(target->image);
 	xgpu_vulkan_image_destroy(target->multisampled);
+	xgpu_vulkan_image_destroy(target->depth_copy);
 	free(target);
 	stream.targets[number] = NULL;
 	composites_forget(number);
@@ -892,6 +966,8 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 		stream.first_person_depth = 0;
 	if (target_get(stream.color))
 		target_get(stream.color)->written++;
+	if ((parts & XGPU_VULKAN_CLEAR_DEPTH) && target_get(stream.depth))
+		target_get(stream.depth)->depth_writes++;
 	targets_bind();
 	/* Preparation clears nothing: the enumeration's frame is not seen, and
 	its draws are not drawn, so its clears were its only GPU work, each a
@@ -944,6 +1020,22 @@ static int stream_read_target(void *context, const struct xgpu_stream_read_targe
 	(void)context;
 	if (!target || target->depth || !record->pixels || (uint64_t)target->width * target->height * 4 > record->size)
 		return 0;
+	/* (debug.screenshot_halves: the half floats as they are) */
+	if (record->tone_map == XGPU_STREAM_READ_HALVES)
+	{
+		uint16_t *halves = NULL;
+		size_t size = (size_t)target->width * target->height * 8;
+		int read;
+
+		if (size > record->size)
+			return 0;
+		target_resolve(target);
+		read = xgpu_vulkan_read_halves(target->image, 0, &halves) > 0;
+		if (read)
+			memcpy(host_pointer(record->pixels), halves, size);
+		free(halves);
+		return read;
+	}
 	target_resolve(target);
 	return xgpu_vulkan_read_pixels(target->image, record->layer > 0 ? (uint32_t)record->layer : 0,
 		host_pointer(record->pixels), target->width * 4, record->tone_map != 0);
@@ -962,6 +1054,53 @@ static int stream_read_target_halves(void *context, uint32_t number, uint32_t wi
 		return 0;
 	target_resolve(target);
 	return xgpu_vulkan_read_halves(target->image, 0, halves);
+}
+
+/* the screenshot key's target read back without a wait
+(xgpu_vulkan_readback_begin): BGRA8, display.hdr's half floats or
+display.output_depth's 16-bit channels */
+struct later_pixels
+{
+	struct host_render_later_pixels pixels;
+	struct xgpu_vulkan_readback *readback;
+};
+
+static const void *later_pixels_wait(struct host_render_later_pixels *pixels)
+{
+	return xgpu_vulkan_readback_wait(((struct later_pixels *)pixels)->readback);
+}
+
+static void later_pixels_release(struct host_render_later_pixels *pixels)
+{
+	xgpu_vulkan_readback_release(((struct later_pixels *)pixels)->readback);
+	free(pixels);
+}
+
+static struct host_render_later_pixels *stream_read_target_later(void *context, uint32_t number, uint32_t width,
+	uint32_t height)
+{
+	struct stream_target *target = target_get(number);
+	struct later_pixels *later;
+	int format;
+
+	(void)context;
+	if (!target || target->depth || target->width != width || target->height != height ||
+		!(later = calloc(1, sizeof(*later))))
+	{
+		return NULL;
+	}
+	target_resolve(target);
+	later->readback = xgpu_vulkan_readback_begin(target->image, 0, &format);
+	if (!later->readback)
+	{
+		free(later);
+		return NULL;
+	}
+	later->pixels.format = format == XGPU_VULKAN_FORMAT_RGBA16F ? HOST_RENDER_LATER_HALVES :
+		format == XGPU_VULKAN_FORMAT_RGBA16 ? HOST_RENDER_LATER_DEEP : HOST_RENDER_LATER_BGRA8;
+	later->pixels.wait = later_pixels_wait;
+	later->pixels.release = later_pixels_release;
+	return &later->pixels;
 }
 
 /* ---------- textures */
@@ -1545,6 +1684,32 @@ static int interlocked(const struct xgpu_stream_pipeline_define *definition)
 	return !xgpu_pixel_program_depth_stage(&pixel);
 }
 
+/* display.rt_reflections (docs/rt-plan/2-reflections.md, xgpu.h's
+XGPU_TEXTURE_MODES_RT_REFLECTION): the class a pipeline's pixel shader
+traces its reflection's texel as, where the device has ray queries, its
+texture 3 is the game's reflection lookup (CUBEMAP, DOT_REFLECT_SPECULAR or
+its constant's), one view, and its vertex shader can hand the pixel its
+world position: its lighting's, or (the level's surfaces, their vertices in
+the world) its position as it is (world_position_input); else 0, the cube
+map */
+static uint8_t rt_reflection_of(const struct xgpu_stream_pipeline_key *key,
+	const struct nv2a_vertex_lighting *lighting, BOOL *world_position_input)
+{
+	unsigned long reflection = XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
+	unsigned long stage3 = (key->pixel.texture_modes >> 15) & 0x1f;
+
+	*world_position_input = FALSE;
+	if (!reflection || !stream.capabilities.ray_queries || key->immediate || key->views != XGPU_MULTIVIEW_NONE ||
+		(stage3 != 0x03 && stage3 != 0x0c && stage3 != 0x12))
+		return 0;
+	if (xgpu_spirv_vertex_world_position(lighting))
+		return (uint8_t)reflection;
+	if (!XGPU_RT_REFLECTION_WORLD_VERTICES(reflection))
+		return 0;
+	*world_position_input = TRUE;
+	return (uint8_t)reflection;
+}
+
 /* a pipeline's shaders for a variant: made if the pipeline has none for it;
 0 if they cannot be */
 static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_stream_pipeline_define *definition,
@@ -1604,7 +1769,11 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	options.reversed_depth = XGPU_VULKAN_REVERSED_DEPTH;
 	options.subgroups = stream.capabilities.subgroups;
 	/* (display.temporal_aa: a window's objects' variant, its motion too) */
-	options.motion = motion.making != 0;
+	options.motion = motion.making != 0 || prepass.motion_making;
+	/* (the light-transport pass: its surfaces and twins, its light model) */
+	options.light_transport = variant->light_transport;
+	/* (display.rt_reflections: rt_reflection_of) */
+	entry->rt_reflection = rt_reflection_of(key, lighting, &options.world_position_input);
 	program = malloc(sizeof(*program));
 	if (!program)
 		return 0;
@@ -1613,7 +1782,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	if (xgpu_spirv_vertex_shader(program, packed, integers, lighting, &options, &module))
 	{
 		snprintf(name, sizeof(name), "vs%08x%08x_%lx_%lx_%u_view%u_fovea%u%s", (unsigned)(hash >> 32), (unsigned)hash,
-			packed, integers, key->lighting, key->views, variant->foveated, motion.making ? "_motion" : "");
+			packed, integers, key->lighting, key->views, variant->foveated, options.motion ? "_motion" : "");
 		shader_dump(name, &module);
 		entry->vertex_shader = xgpu_vulkan_shader(module.words, module.count);
 		free(module.words);
@@ -1622,6 +1791,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	free(program);
 	pixel_program_convert(&definition->pixel_program, &pixel);
 	pixel.material_maps = xgpu_pixel_program_material_maps(&pixel, definition->key.pixel.texture_modes);
+	pixel.rt_reflection = entry->rt_reflection;
 	/* (a VR effect's, where its program leaves the effects' textures free) */
 	entry->effect = entry->effect_tests_depth = 0;
 	if (key->pixel.vr_effect && key->pixel.vr_effect <= XGPU_SPIRV_EFFECT_THICK && xgpu_spirv_effect_possible(&pixel))
@@ -1636,7 +1806,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	{
 		snprintf(name, sizeof(name), "ps_%08x_%02x%02x%02x%02x_fovea%u_effect%u%u%s", bytes_hash(&definition->pixel_program,
 			sizeof(definition->pixel_program)), options.border[0], options.border[1], options.border[2], options.border[3],
-			variant->foveated, (unsigned)options.effect, (unsigned)options.effect_fade, motion.making ? "_motion" : "");
+			variant->foveated, (unsigned)options.effect, (unsigned)options.effect_fade, options.motion ? "_motion" : "");
 		shader_dump(name, &module);
 		entry->pixel_shader = xgpu_vulkan_shader(module.words, module.count);
 		free(module.words);
@@ -1668,6 +1838,7 @@ static void variant_current(const struct xgpu_stream_pipeline_key *key, struct v
 	variant->foveated = host_vulkan_vr_foveated() != 0;
 #endif
 	variant->integer_attributes = key->immediate ? 0 : stream.integer_attributes;
+	variant->light_transport = xgpu_vulkan_lt_mode() != 0;
 	memcpy(variant->border, stream.border, sizeof(variant->border));
 }
 
@@ -1926,14 +2097,17 @@ static int uniforms_update(const struct stream_pipeline *entry)
 		to->world_ao[1] = from->world_ao[1];
 		to->world_ao[2] = from->world_ao[2];
 		to->world_ao[3] = from->world_ao[3];
-		/* (the enhanced dynamic lights' tint, in linear light: worked out
-		again where the colour changed) */
-		if (!stream.tint_valid || memcmp(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from)))
+		/* (the enhanced dynamic lights' tint: in linear light, or, with the
+		ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
+		the gel pass multiplies it; worked out again where the colour or the
+		model changed) */
+		if (!stream.tint_valid || stream.tint_valid != 1 + (xgpu_vulkan_lt_mode() != 0) ||
+			memcmp(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from)))
 		{
 			for (stage = 0; stage < 3; stage++)
-				stream.tint[stage] = powf(from->ps_final_c0[stage], 2.2f);
+				stream.tint[stage] = xgpu_vulkan_lt_mode() ? from->ps_final_c0[stage] : powf(from->ps_final_c0[stage], 2.2f);
 			memcpy(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from));
-			stream.tint_valid = 1;
+			stream.tint_valid = 1 + (xgpu_vulkan_lt_mode() != 0);
 		}
 		memcpy(to->dynamic_light_tint, stream.tint, 3 * sizeof(to->dynamic_light_tint[0]));
 		to->dynamic_light_tint[3] = 1.0f;
@@ -1996,7 +2170,7 @@ static struct xgpu_vulkan_buffer *segment_buffer(int32_t segment)
 	if (segment < 0 || segment >= MIRROR_SEGMENT_MAXIMUM)
 		return NULL;
 	if (!stream.segments[segment])
-		stream.segments[segment] = xgpu_vulkan_buffer_create(MIRROR_SEGMENT_SIZE);
+		stream.segments[segment] = xgpu_vulkan_buffer_create_mirror(MIRROR_SEGMENT_SIZE);
 	return stream.segments[segment];
 }
 
@@ -2254,11 +2428,13 @@ static void pipeline_description_trace(const struct xgpu_vulkan_pipeline_descrip
 }
 
 /* a VR effect's textures (xgpu_spirv.h): the stages' and past them the
-scene's depth, the views' layers of the depth target drawn into (in a pass
-that writes none of it: returns 1, the draw's reads_depth; or a multisampled
-target's, resolved), and its bitmap's thickness (the texture cache's, baked
-the first time: xgpu_vulkan_effects.h). Before the draw's uploads: the
-resolve and the bake are ordered among the stream's work. */
+scene's depth, the views' layers of the depth target drawn into (a copy of
+them, target_depth_sampled; a multisampled target's, resolved; or, where
+no copy can be made, the target's own in a pass that writes none of it:
+returns 1 then, the draw's reads_depth), and its bitmap's thickness (the
+texture cache's, baked on the effects' workers: xgpu_vulkan_effects.h, none
+until it is back). Before the draw's uploads: the copy and the resolve are
+ordered among the stream's work. */
 static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
 {
 	struct stream_target *depth = target_get(stream.depth);
@@ -2279,11 +2455,13 @@ static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTU
 	textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image = NULL;
 	if (depth && depth->depth)
 	{
+		struct xgpu_vulkan_image *copy = NULL;
+
 		if (depth->multisampled && stream.samples)
 			target_resolve(depth);
-		else
+		else if (!(copy = target_depth_sampled(depth)))
 			reads_depth = 1;
-		textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image = depth->image;
+		textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image = copy ? copy : depth->image;
 	}
 	sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_LINEAR;
 	textures[XGPU_SPIRV_EFFECT_THICKNESS_BINDING].kind = XGPU_VULKAN_IMAGE_2D;
@@ -2403,6 +2581,32 @@ static int draw_writes_motion(void)
 	return draw_motion_drawn() && motion_writer(stream.definition) && motion_tables();
 }
 
+/* debug.frame_time (HALO_FRAME_TIME: each frame a fixed game time, for runs
+that must draw the same pictures every time: the determinism check,
+tools/rt2_clips.py): every pipeline the map's preparation did not make is
+made and waited for as it is first drawn, whatever the mode, as the replay's
+world pipelines are (wait_world), not drawn apart on the compilers, its draw
+skipped (or its stand-in drawn) for as many frames as that takes */
+static int frames_fixed(void)
+{
+	static int fixed = -1;
+
+	if (fixed < 0)
+	{
+		const char *seconds = getenv("HALO_FRAME_TIME");
+
+		fixed = seconds && atof(seconds) > 0.0;
+	}
+	return fixed;
+}
+
+/* the world's pipelines and twins made now and waited for (the replay in
+the light-transport mode, or debug.frame_time) */
+static int world_waited(void)
+{
+	return (stream.wait_world && xgpu_vulkan_lt_mode()) || frames_fixed();
+}
+
 static int draw_pipeline(const struct draw_input *input, int apart)
 {
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
@@ -2413,7 +2617,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	struct variant variant;
 	struct xgpu_vulkan_dynamic_state split_dynamic;
 	uint32_t index, attempt;
-	int motion_drawn, motion_writes, made, split, first_person;
+	int motion_drawn, motion_writes, previous_constants, made, split, first_person;
 	double traced;
 
 	if (!stream.pipeline_id || !stream.definition || !input->count)
@@ -2447,6 +2651,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	motion.making = 0;
 	if (!made)
 		return 1;
+	/* (a writer's, or a twin's writing its motion into the guides: the
+	frame before's registers too) */
+	previous_constants = motion_writes || (prepass.drawing && prepass.motion_drawing);
 	pipeline.vertex_shader = entry->vertex_shader;
 	pipeline.pixel_shader = entry->pixel_shader;
 	pipeline.primitive_class = primitive_class(input->primitive);
@@ -2499,8 +2706,15 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.view_mask = 0;
 		pipeline.depth_format = XGPU_VULKAN_FORMAT_D24S8;
 	}
+	/* (HALO_LT_E1: a twin's guides, its second attachment, xgpu_spirv.h's
+	C1; an occluder's attachment unwritten) */
+	if (prepass.drawing && xgpu_vulkan_lt_mode() && prepass.guides)
+	{
+		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+		pipeline.motion_mask = (stream.definition->pixel_program.ambient_occlusion & 0x10u) ? 15 : 0;
+	}
 	/* (display.temporal_aa: the motion's attachment, written or not) */
-	if (motion_drawn)
+	else if (motion_drawn)
 	{
 		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA32F;
 		pipeline.motion_mask = motion_writes ? 15 : 0;
@@ -2530,6 +2744,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 
 		if (stream.preparing)
 			(void)xgpu_vulkan_pipeline_prepare(&pipeline);
+		else if (stream.world_now || frames_fixed())
+			draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 		else if (apart)
 			draw.pipeline = xgpu_vulkan_pipeline_ready(&pipeline);
 		else if (stream.prepared)
@@ -2552,8 +2768,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		the enumeration does not make either resource more ready. */
 		traced = preparation_start();
 		textures_bind();
-		/* (a VR effect's bitmap's thickness baked now, as the map is
-		prepared, not as it is first drawn in play) */
+		/* (an effect's bitmap's thickness asked for now, as the map is
+		prepared, not as it is first drawn in play: stream_prepared waits
+		for it) */
 		if (entry->effect)
 			(void)xgpu_vulkan_textures_thickness(&stream.stages[0].stage);
 		preparation_end(0, traced);
@@ -2610,7 +2827,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		}
 		/* (display.temporal_aa: a writer's registers, this frame's and the
 		frame before's, 384: its own upload, never the others') */
-		if (motion_writes)
+		if (previous_constants)
 		{
 			void *to = xgpu_vulkan_upload((uint32_t)sizeof(stream.constants), 256, &previous_range);
 
@@ -2628,11 +2845,31 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	if (attempt == 3)
 		return 1;
 	memcpy(draw.textures, stream.textures, sizeof(draw.textures));
-	draw.constants = motion_writes ? previous_range : stream.constants_range;
+	draw.constants = previous_constants ? previous_range : stream.constants_range;
 	draw.uniforms = stream.uniforms_range;
 	draw.dynamic = &stream.dynamic;
 	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0;
 	draw.ambient_occlusion = stream.definition->pixel_program.ambient_occlusion != 0;
+	/* (display.rt_reflections: the ray-traced scene, built for the frame
+	before its first draw that traces it, and its hit set: the occlusion's
+	sets) */
+	if (entry->rt_reflection)
+	{
+		/* (with the light-transport pass on, the scene its pass built this
+		frame, not built again: below) */
+		if (!xgpu_vulkan_lt_mode())
+			(void)xgpu_vulkan_rt_build();
+		draw.ambient_occlusion = 1;
+	}
+	/* (the light-transport pass on: a draw lit by the dynamic lights reads
+	the pass's light table and traces its visibility (the one light model's
+	forward receivers, xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_TABLE): the
+	occlusion's sets and the hit set, the scene as the pass built it this
+	frame (not built again here: a build between the pass and the surfaces
+	finds the hits' textures again, which moved the reflections' hits
+	between a held frame's plays)) */
+	if (draw.dynamic_lights && xgpu_vulkan_lt_mode())
+		draw.ambient_occlusion = 1;
 	draw.reads_color = pipeline.color_read;
 	draw.stores_color = pipeline.color_store;
 	{
@@ -2656,6 +2893,10 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	if (!prepass.drawing && draw.writes_depth && stream.samples && target_get(stream.depth) &&
 		target_get(stream.depth)->multisampled)
 		target_get(stream.depth)->unresolved = 1;
+	/* (its depth written: copied again for the draws that sample it) */
+	if (!prepass.drawing && target_get(stream.depth) && stream.definition->key.depth_test &&
+		stream.definition->key.depth_write && !entry->effect_tests_depth)
+		target_get(stream.depth)->depth_writes++;
 	if (!prepass.drawing && target_get(stream.color))
 		target_get(stream.color)->written++;
 	/* (the weapon's pixels' projection, where they are marked) */
@@ -2803,6 +3044,21 @@ static void draw_input(const struct draw_input *input)
 	else if (draw_pipeline(input, 1))
 	{
 		return;
+	}
+	/* (the replay, HALO_LT_E1: the world's made now and waited for, not its
+	stand-in drawn: a stand-in has the game's own lights, not the
+	light-transport pass's, and a replay played from the start has no map
+	preparation's pipelines, so its first frames would show the classic
+	lights; deterministic for its checks. The game draws the stand-in, a
+	frame or two, never waiting: its map's preparation makes this mode's
+	pipelines (render_prepared.c's derivation counts the mode)) */
+	else if (world_waited() && stream.pipelines[id].state != XGPU_STREAM_PIPELINE_FAILED)
+	{
+		stream.world_now = 1;
+		draw_pipeline(input, 0);
+		stream.world_now = 0;
+		if (stream.pipelines[id].state != XGPU_STREAM_PIPELINE_FAILED)
+			return;
 	}
 	{
 		struct variant variant;
@@ -2970,6 +3226,23 @@ cells as the GPU has them: the stream's changes applied, with the lights
 the world is walked for (made each frame) */
 static struct xgpu_dynamic_lights_world lights_world;
 static unsigned char *lights_cells;
+/* (and the frame's block, for HALO_LT_E1's pass: xgpu_vulkan_lt.c) */
+static struct xgpu_dynamic_lights_block lights_block;
+
+/* when the world last came (seconds of the monotonic clock) */
+static double lights_world_given;
+
+/* the world's boxes and groups, once their thread has made them
+(stream_dynamic_lights_world's convert_later): until then every light is
+walked */
+static void lights_world_take(void)
+{
+	if (xgpu_dynamic_lights_world_take(&lights_world) && lights_world.bounded)
+		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u boxes in %u groups (%u bytes), taken %.3f ms "
+			"after it came (made on a thread of their own)", lights_world.first[XGPU_DYNAMIC_LIGHTS_CLUSTERS],
+			lights_world.group_count, lights_world.group_bytes,
+			(host_load_trace_clock(CLOCK_MONOTONIC) - lights_world_given) * 1000.0);
+}
 
 /* HALO_LIGHTS_WORLD_VERIFY: each frame's walk mask found again by testing
 each cluster's boxes in turn (without their groups), and a difference
@@ -3029,6 +3302,7 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 	uint32_t first = DYNAMIC_LIGHTS_CELLS_SIZE, end = 0, part;
 	uint32_t walk[8];
 
+	memcpy(&lights_block, block, sizeof(lights_block));
 	if (!lights_cells)
 		lights_cells = calloc(1, DYNAMIC_LIGHTS_CELLS_SIZE);
 	if (!lights_cells)
@@ -3056,6 +3330,7 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 				end = high;
 		}
 	}
+	lights_world_take();
 	xgpu_dynamic_lights_world_walked(&lights_world, (const float (*)[4])block, count, lights_cells, walk);
 	if (host_load_trace_switch("HALO_LIGHTS_WORLD_VERIFY", &lights_verify))
 	{
@@ -3080,7 +3355,76 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 		if (WALK_END > end)
 			end = WALK_END;
 	}
-	xgpu_vulkan_dynamic_lights_upload(block, sizeof(*block), lights_cells, first < end ? first : 0, first < end ? end : 0);
+	/* (HALO_LT_DROP, the light transport's calibration: lights of a kind
+	left out of both the game's lights and the pass's, its "off") */
+	xgpu_vulkan_lt_block_filter(&lights_block, count);
+	xgpu_vulkan_dynamic_lights_upload(&lights_block, sizeof(lights_block), lights_cells, first < end ? first : 0,
+		first < end ? end : 0);
+}
+
+/* the enhanced flashlight's shadow map, as the frame's lights name a
+shadowed slot (xgpu_vulkan_light_shadows.c), the stream's targets bound
+again after it; not while a map is prepared */
+static void dynamic_lights_flashlight(void)
+{
+	/* (HALO_LT_E1: its traced pass casts the flashlight's shadow) */
+	if (stream.preparing || !stream.capabilities.ray_queries || !lights_cells || xgpu_vulkan_lt_mode())
+		return;
+	if (xgpu_vulkan_flashlight_draw(lights_cells))
+		targets_bind();
+}
+
+/* the light pass's settings generation the stream's lights were kept in
+(xgpu_vulkan_lt_settings_generation: 0 not yet) */
+static unsigned lights_generation;
+
+/* a reload (a replay played from its start again: the generation raised)
+lets go of every light kept, as at the stream's start, so that the frames
+are drawn as the game drew them: the cells and the block (none until the
+first that comes: the light pass draws nothing before it), the GPU's cells
+and block zero again, the world and its boxes; the pre-pass's guides made
+again (they keep the sky's pixels of the frames before); the ray-traced
+scene's textures' slots given again. Never in the game (no reload). Called by
+each record the light pass's state is made from (the lights, the pre-pass,
+the ray-traced scene's), so that it comes before the first of them */
+static void lights_restart(void)
+{
+	unsigned generation = xgpu_vulkan_lt_settings_generation();
+
+	if (lights_generation == generation)
+		return;
+	if (lights_generation)
+	{
+		unsigned char *zero = calloc(1, DYNAMIC_LIGHTS_CELLS_SIZE);
+
+		free(lights_cells);
+		lights_cells = NULL;
+		memset(&lights_block, 0, sizeof(lights_block));
+		if (zero)
+			xgpu_vulkan_dynamic_lights_upload(&lights_block, sizeof(lights_block), zero, 0, DYNAMIC_LIGHTS_CELLS_SIZE);
+		free(zero);
+		xgpu_dynamic_lights_world_free(&lights_world);
+		lights_world_given = 0.0;
+		if (prepass.guides)
+		{
+			xgpu_vulkan_lt_guides(NULL);
+			xgpu_vulkan_image_destroy(prepass.guides);
+			prepass.guides = NULL;
+		}
+		xgpu_vulkan_rt_textures_again();
+	}
+	lights_generation = generation;
+}
+
+int xgpu_vulkan_stream_lt_images(struct xgpu_vulkan_lt_image *out, int most)
+{
+	struct xgpu_vulkan_lt_image mine[] = { { "prepass.history", &prepass.history },
+		{ "prepass.pixels", &prepass.pixels } };
+	int count = 0, index;
+
+	for (index = 0; index < (int)(sizeof(mine) / sizeof(mine[0])) && count < most; index++)
+		out[count++] = mine[index];
+	return count;
 }
 
 static void stream_dynamic_lights_upload(void *context, const struct xgpu_stream_dynamic_lights_upload *record)
@@ -3088,9 +3432,11 @@ static void stream_dynamic_lights_upload(void *context, const struct xgpu_stream
 	const void *cells = host_pointer(record->cells);
 
 	(void)context;
+	lights_restart();
 	if (!cells || record->size != DYNAMIC_LIGHTS_CELLS_SIZE)
 		return;
 	dynamic_lights_cells(&record->block, record->count, 0, DYNAMIC_LIGHTS_CELLS_SIZE, cells);
+	dynamic_lights_flashlight();
 }
 
 static void stream_dynamic_lights_change(void *context, const struct xgpu_stream_dynamic_lights_change *record)
@@ -3098,37 +3444,34 @@ static void stream_dynamic_lights_change(void *context, const struct xgpu_stream
 	const void *cells = record->size ? host_pointer(record->cells) : NULL;
 
 	(void)context;
+	lights_restart();
 	if (record->size && !cells)
 		return;
 	dynamic_lights_cells(&record->block, record->count, record->offset, record->size, cells);
+	dynamic_lights_flashlight();
 }
 
 static void stream_dynamic_lights_world(void *context, const struct xgpu_stream_dynamic_lights_world *record)
 {
 	const void *texels = host_pointer(record->texels);
-	double started, grouped;
 
 	(void)context;
+	lights_restart();
 	if (!texels || !record->count || record->count > XGPU_STREAM_DYNAMIC_LIGHTS_WORLD_TEXELS)
 		return;
 	if (host_load_trace_switch("HALO_LIGHTS_WORLD_VERIFY", &lights_verify))
 		host_logf(HOST_LOG_INFO, "vulkan: lights world verify: %llu updates compared, %llu differ (a new world)",
 			lights_verified, lights_verify_differences);
-	if (!xgpu_dynamic_lights_world_convert(&lights_world, (const uint32_t (*)[4])texels, record->count))
+	/* (its clusters' boxes, in groups that a light's test of them walks,
+	made on a thread of their own: a large world's held the frame for 80 ms
+	as a structure was switched to; lights_world_take) */
+	lights_world_given = host_load_trace_clock(CLOCK_MONOTONIC);
+	if (!xgpu_dynamic_lights_world_convert_later(&lights_world, (const uint32_t (*)[4])texels, record->count))
 		host_logf(HOST_LOG_WARN, "vulkan: the dynamic lights' world (%u texels) could not be made: its lights reach "
 			"every cluster", record->count);
 	else if (lights_world.game_nodes)
 		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u nodes, %u deep (the game's %u, %u deep)",
 			lights_world.nodes, lights_world.depth, lights_world.game_nodes, lights_world.game_depth);
-	/* (its clusters' boxes in groups, which a light's test of them walks) */
-	started = host_load_trace_clock(CLOCK_MONOTONIC);
-	if (xgpu_dynamic_lights_world_group(&lights_world))
-	{
-		grouped = host_load_trace_clock(CLOCK_MONOTONIC);
-		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u boxes in %u groups (%u bytes), in %.3f ms",
-			lights_world.first[XGPU_DYNAMIC_LIGHTS_CLUSTERS], lights_world.group_count, lights_world.group_bytes,
-			(grouped - started) * 1000.0);
-	}
 	if (lights_world.count)
 		xgpu_vulkan_dynamic_lights_world(lights_world.texels, lights_world.count);
 }
@@ -3281,7 +3624,8 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
 	uint32_t layers = record->layers > 1 ? (uint32_t)record->layers : 1, attempt;
-	int slot = layers == 1 ? 0 : layers == 2 ? 1 : 2, halo, corner, merged, split, first_person;
+	int slot = layers == 1 ? 0 : layers == 2 ? 1 : 2, halo, corner, merged, split, first_person, reads_depth;
+	struct xgpu_vulkan_image *copy;
 	struct xgpu_vulkan_range first_person_constants;
 	uint64_t before;
 
@@ -3355,6 +3699,13 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
 	sampler.anisotropy = 1;
 	draw.textures[0].image = depth->image;
+	/* (where the depth is their attachment too: its copy, target_depth_sampled) */
+	reads_depth = merged || (split && !depth->multisampled);
+	if (reads_depth && (copy = target_depth_sampled(depth)) != NULL)
+	{
+		draw.textures[0].image = copy;
+		reads_depth = 0;
+	}
 	draw.textures[0].kind = layers > 1 ? XGPU_VULKAN_IMAGE_2D_ARRAY : XGPU_VULKAN_IMAGE_2D;
 	draw.textures[0].sampler = xgpu_vulkan_sampler(&sampler);
 	/* (the viewport and depth range the 3D view was drawn with, and no
@@ -3425,7 +3776,7 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	color->written++;
 	xgpu_vulkan_set_target_views(color->multisampled ? color->multisampled : color->image, merged ? depth->image :
 		split ? (depth->multisampled ? depth->multisampled : depth->image) : NULL, 0, layers);
-	draw.reads_depth = (uint8_t)(merged || (split && !depth->multisampled));
+	draw.reads_depth = (uint8_t)reads_depth;
 	dynamic.stencil_reference = 0;
 	xgpu_vulkan_draw(&draw);
 	if (first_person)
@@ -3524,7 +3875,7 @@ static int rt_shadows_pipeline(const struct stream_target *color, const struct s
 	pipeline->blend_destination = XGPU_BLEND_SOURCE_COLOR;
 	pipeline->blend_operation = XGPU_BLEND_ADD;
 	pipeline->color_mask = 7;
-	/* (the level's pixels alone: the models' have the stencil's first bit) */
+	/* (not the first-person weapon's pixels: they have the stencil's first bit) */
 	pipeline->stencil_test = 1;
 	pipeline->stencil_function = XGPU_COMPARE_EQUAL;
 	pipeline->stencil_fail = pipeline->stencil_depth_fail = pipeline->stencil_pass = XGPU_STENCIL_KEEP;
@@ -3653,6 +4004,15 @@ int xgpu_vulkan_shadows_window(const struct xgpu_stream_rt_shadows *record,
 	return 1;
 }
 
+/* display.rt_bounce: a window's lights that bounce (xgpu_vulkan_gi.c) */
+static void stream_rt_bounce(void *context, const struct xgpu_stream_rt_bounce *record)
+{
+	(void)context;
+	if (stream.preparing || !stream.capabilities.ray_queries)
+		return;
+	xgpu_vulkan_rt_bounce_lights(record);
+}
+
 static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows *record)
 {
 	struct stream_target *color, *depth;
@@ -3661,7 +4021,8 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	struct xgpu_vulkan_draw draw;
 	float (*header)[4], (*casters)[4];
 	uint64_t before, serial;
-	int multisampled, attempt;
+	int multisampled, attempt, reads_depth;
+	struct xgpu_vulkan_image *copy;
 
 	(void)context;
 	if (!stream.capabilities.ray_queries)
@@ -3706,6 +4067,13 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	if (multisampled)
 		target_resolve(depth);
 	draw.textures[0].image = depth->image;
+	/* (the depth their attachment too: its copy, target_depth_sampled) */
+	reads_depth = !multisampled;
+	if (reads_depth && (copy = target_depth_sampled(depth)) != NULL)
+	{
+		draw.textures[0].image = copy;
+		reads_depth = 0;
+	}
 	draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
 	draw.textures[0].sampler = rt_shadows.sampler;
 	draw.dynamic = &dynamic;
@@ -3744,7 +4112,7 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	color->written++;
 	xgpu_vulkan_set_target_views(multisampled ? color->multisampled : color->image,
 		multisampled ? depth->multisampled : depth->image, 0, 1);
-	draw.reads_depth = (uint8_t)!multisampled;
+	draw.reads_depth = (uint8_t)reads_depth;
 	xgpu_vulkan_draw(&draw);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
@@ -3843,7 +4211,8 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	struct xgpu_vulkan_draw draw;
 	void *block;
 	uint64_t before, serial;
-	int multisampled, attempt;
+	int multisampled, attempt, reads_depth;
+	struct xgpu_vulkan_image *copy;
 
 	(void)context;
 	if (stream.preparing)
@@ -3889,6 +4258,13 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	if (multisampled)
 		target_resolve(depth);
 	draw.textures[0].image = depth->image;
+	/* (the depth their attachment too: its copy, target_depth_sampled) */
+	reads_depth = !multisampled;
+	if (reads_depth && (copy = target_depth_sampled(depth)) != NULL)
+	{
+		draw.textures[0].image = copy;
+		reads_depth = 0;
+	}
 	draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
 	draw.textures[0].sampler = xgpu_vulkan_contact_shadows_sampler();
 	draw.textures[1].image = contact_shadows.light;
@@ -3915,7 +4291,7 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	color->written++;
 	xgpu_vulkan_set_target_views(multisampled ? color->multisampled : color->image,
 		multisampled ? depth->multisampled : depth->image, 0, 1);
-	draw.reads_depth = (uint8_t)!multisampled;
+	draw.reads_depth = (uint8_t)reads_depth;
 	xgpu_vulkan_draw(&draw);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
@@ -4046,6 +4422,7 @@ static void stream_world_ao_window(void *context, const struct xgpu_stream_world
 static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_ao_mesh *record)
 {
 	(void)context;
+	lights_restart();
 	if (record->kind == XGPU_WORLD_AO_MESH_RELEASE)
 		xgpu_vulkan_rt_mesh_release(record->id);
 	else if (record->kind == XGPU_WORLD_AO_MESH_INDEXED || record->kind == XGPU_WORLD_AO_MESH_SKINNED)
@@ -4062,6 +4439,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 static void stream_world_ao_instances(void *context, const struct xgpu_stream_world_ao_instances *record)
 {
 	(void)context;
+	lights_restart();
 	xgpu_vulkan_rt_instances(record->size ? host_pointer(record->data) : NULL, record->count);
 }
 
@@ -4552,6 +4930,49 @@ static int prepass_tables(void)
 	return 0;
 }
 
+/* an occluder's twin (xgpu_stream_world_ao_twin) of a lit model, not the
+first-person weapon's (first_person_latch's stencil mark), made one that
+writes its pixel's inputs as a model with the world's light would (its
+light the model's, or the vertices' where it is lit for each), its depth
+test the draw's own; nonzero where it was */
+static int lt_model_twin(struct xgpu_stream_pipeline_define *twin, const struct xgpu_stream_pipeline_define *definition)
+{
+	const struct xgpu_stream_pipeline_key *key = &definition->key;
+	uint8_t light;
+
+	if (twin->pixel_program.ambient_occlusion != XGPU_STREAM_WORLD_AO_OCCLUDER ||
+		(key->lighting != _lighting_model && key->lighting != _lighting_model_point &&
+		key->lighting != _lighting_model_split) ||
+		(key->stencil_test && (key->stencil_write_mask & 1) && key->stencil_pass == XGPU_STENCIL_REPLACE &&
+		(stream.dynamic.stencil_reference & 1)))
+		return 0;
+	light = key->lighting == _lighting_model_split ? XGPU_AMBIENT_OCCLUSION_LIGHT_VERTEX :
+		XGPU_AMBIENT_OCCLUSION_LIGHT_MODEL;
+	twin->key.pixel.ambient_occlusion = twin->pixel_program.ambient_occlusion =
+		(uint8_t)(XGPU_STREAM_WORLD_AO_INPUTS | light);
+	twin->key.depth_function = key->depth_function;
+	return 1;
+}
+
+/* HALO_LT_TWINS_LOG=1 (checking): each pipeline the pre-pass draws, once,
+what its twin is (inputs, an occluder, none) and why */
+static void prepass_twin_log(uint32_t id, const struct xgpu_stream_pipeline_define *definition, uint8_t twin)
+{
+	static int on = -1;
+	static uint8_t *said;
+	const struct xgpu_stream_pipeline_key *key = &definition->key;
+
+	if (on < 0)
+		on = getenv("HALO_LT_TWINS_LOG") && atoi(getenv("HALO_LT_TWINS_LOG")) > 0;
+	if (!on || (!said && !(said = calloc(XGPU_STREAM_PIPELINES, 1))) || said[id])
+		return;
+	said[id] = 1;
+	host_logf(HOST_LOG_WARN, "vulkan: twin: pipeline %u: %s (occlusion %02x, lighting %u, depth test %u write %u "
+		"function %u, blend %u source %u, colour mask %x)", id, !twin ? "none" : (twin & 0x10u) ?
+		"inputs" : "occluder", definition->pixel_program.ambient_occlusion, key->lighting, key->depth_test,
+		key->depth_write, key->depth_function, key->blend, key->pixel.source_blend, key->color_mask);
+}
+
 /* a draw of the pre-pass: its pipeline's twin's (xgpu_stream_world_ao_twin:
 where it has the world's light read from its pixels, or is an occluder; its
 shaders made now, a few a frame); else none */
@@ -4563,12 +4984,32 @@ static void prepass_draw(const struct draw_input *input)
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
 	struct stream_pipeline *entry;
 	struct variant variant;
+	int made, motion;
 
 	if (!id || id >= XGPU_STREAM_PIPELINES || !definition || !prepass_tables())
 		return;
 	twin = *definition;
-	if (!xgpu_stream_world_ao_twin(&twin))
+	made = xgpu_stream_world_ao_twin(&twin);
+	/* (HALO_LT_E1: a lit model drawn as an occluder, a character or a
+	moving object without the world's light (the Flood), its inputs and
+	guides written all the same, so that the pass and its denoiser see it:
+	its normal, owner, distance and motion. The first-person weapon, which
+	marks its pixels in the stencil, stays an occluder) */
+	if (made && xgpu_vulkan_lt_mode())
+		(void)lt_model_twin(&twin, definition);
+	prepass_twin_log(id, definition, made ? twin.pixel_program.ambient_occlusion : 0);
+	if (!made)
 		return;
+	/* (HALO_LT_E1: a twin with the world's light is drawn with the dynamic
+	lights' shading, so it shades its bump or normal map's normal for the
+	guides: the structure's as the structure's, the rest as a model's,
+	whether or not lights reach the draw now, so that one twin serves both
+	and the map's preparation makes it) */
+	if (xgpu_vulkan_lt_mode() && (twin.pixel_program.ambient_occlusion & 0x10u))
+		twin.key.pixel.dynamic_lights = twin.pixel_program.dynamic_lights = twin.key.lighting ==
+			XGPU_LIGHTING_ENVIRONMENT ? XGPU_DYNAMIC_LIGHTS_ENVIRONMENT : XGPU_DYNAMIC_LIGHTS_MODEL;
+	/* (HALO_LT_E1: a twin with inputs writes its motion into the guides) */
+	motion = xgpu_vulkan_lt_mode() && (twin.pixel_program.ambient_occlusion & 0x10u);
 	entry = &prepass.entries[id];
 	if (memcmp(&twin, &prepass.definitions[id], sizeof(twin)))
 	{
@@ -4579,8 +5020,12 @@ static void prepass_draw(const struct draw_input *input)
 	variant.integer_attributes = twin.key.immediate ? 0 : input->integers;
 	if (entry->state != XGPU_STREAM_PIPELINE_MADE || memcmp(&entry->variant, &variant, sizeof(variant)))
 	{
+		/* (the replay, HALO_LT_E1: every twin made as it is first drawn,
+		its pipeline waited for: a pixel without its inputs has none of the
+		pass's light) */
 		if (entry->state == XGPU_STREAM_PIPELINE_FAILED ||
-			(!stream.preparing && prepass.twins_made >= WORLD_AO_TWINS_A_FRAME))
+			(!stream.preparing && prepass.twins_made >= WORLD_AO_TWINS_A_FRAME &&
+			!world_waited()))
 			return;
 		/* (not made as the map was prepared: a miss, as a pipeline's; none
 		limited while it is) */
@@ -4592,15 +5037,22 @@ static void prepass_draw(const struct draw_input *input)
 		}
 		if (entry->state == XGPU_STREAM_PIPELINE_MADE)
 			entry->state = XGPU_STREAM_PIPELINE_UNKNOWN;
-		if (!pipeline_shaders(entry, &prepass.definitions[id], &variant))
+		prepass.motion_making = motion;
+		made = pipeline_shaders(entry, &prepass.definitions[id], &variant);
+		prepass.motion_making = 0;
+		if (!made)
 			return;
 	}
+	prepass.motion_drawing = motion;
 	stream.definition = &prepass.definitions[id];
 	/* (an occluder's: strictly nearer) */
 	stream.pipeline.depth_function = twin.key.depth_function;
 	prepass.drawing = entry;
+	stream.world_now = world_waited() && !stream.preparing;
 	(void)draw_pipeline(input, 1);
+	stream.world_now = 0;
 	prepass.drawing = NULL;
+	prepass.motion_drawing = 0;
 	stream.definition = definition;
 	stream.pipeline = pipeline;
 	stream.pipeline_id = id;
@@ -4695,6 +5147,7 @@ static void prepass_prime_end(uint32_t replay)
 		xgpu_vulkan_image_copy_depth(prepass.depth, depth->image))
 	{
 		depth->written++;
+		depth->depth_writes++;
 		if (!prepass.primed_logged)
 		{
 			prepass.primed_logged = 1;
@@ -4710,6 +5163,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	struct stream_target *target = target_get(record->target);
 
 	(void)context;
+	lights_restart();
 	/* (a map prepared: whether its draws are the pre-pass's in play, their
 	twins made with them, prepass_twin_prepare) */
 	if (stream.preparing)
@@ -4724,15 +5178,27 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		static const float zero[4];
 		int32_t whole[1][4];
 
+		/* (the replay's checkpoint, between the frame before and this) */
+		xgpu_vulkan_lt_checkpoint_service();
+
 		/* (what the surfaces read: 1, until the pass finds it) */
 		xgpu_vulkan_world_ao_set_pixels(NULL);
 		xgpu_vulkan_light_shadows_end();
+		xgpu_vulkan_rt_bounce_end();
 		if (!target || !prepass_shaders() || !prepass_tables())
 			return;
 		/* (debug.pass_times: the pre-pass's draws and its pass, to the END) */
 		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
 		prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height);
 		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height);
+		/* (HALO_LT_E1: the twins' guides beside their inputs, the second
+		colour attachment: xgpu_spirv.h's C1) */
+		if (xgpu_vulkan_lt_mode())
+		{
+			prepass.guides = prepass_image(prepass.guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
+				target->height);
+			xgpu_vulkan_lt_guides(prepass.guides);
+		}
 		if (!prepass.inputs || !prepass.depth)
 			return;
 		prepass.width = target->width;
@@ -4741,6 +5207,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END) */
 		prepass.primed_depth = record->replay ? prepass_prime_begin() : 0;
+		if (xgpu_vulkan_lt_mode() && prepass.guides)
+			xgpu_vulkan_set_motion_target(prepass.guides, prepass.inputs);
 		xgpu_vulkan_set_target_views(prepass.inputs, prepass.depth, 0, 1);
 		whole[0][0] = whole[0][1] = 0;
 		whole[0][2] = (int32_t)target->width;
@@ -4751,6 +5219,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
 	{
+		/* (HALO_LT_E1: the guides' attachment let go of) */
+		if (xgpu_vulkan_lt_mode())
+			xgpu_vulkan_set_motion_target(NULL, NULL);
 		const int32_t *corners = record->pass.corners;
 		/* (found at a quarter of the pixels: each 2x2 block's) */
 		int32_t scale = record->pass.camera[3][3] >= 2.0f ? 2 : 1;
@@ -4803,7 +5274,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 						prepass.rays_drawn ? "traced by ray queries" : "stepped through the distance-field scene");
 				}
 			}
-			if (prepass.pixels && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1] &&
+			/* (HALO_LT_E1: no occlusion pass, its traced rays and history
+			left out of the light-transport experiment: the surfaces read
+			the stand-in, none) */
+			if (xgpu_vulkan_lt_mode())
+				xgpu_vulkan_world_ao_set_pixels(NULL);
+			else if (prepass.pixels && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1] &&
 				xgpu_vulkan_pipeline_ready(pass))
 			{
 				prepass_pass_draw(prepass.pixels, rectangle, &uniforms, pass);
@@ -4813,9 +5289,18 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		/* (display.shadows "ray_traced": the dynamic lights' shadows, from
 		the pre-pass's inputs, for the lights the cells name:
 		xgpu_vulkan_light_shadows.c) */
-		xgpu_vulkan_light_shadows_draw(prepass.inputs, &record->pass, lights_cells ? (const uint32_t (*)[4])(lights_cells +
-			(XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y * XGPU_DYNAMIC_LIGHTS_GRID_Z +
-			XGPU_DYNAMIC_LIGHTS_SHADOWED) * 16) : NULL);
+		/* (HALO_LT_E1: none, the experiment's own flashlight alone traced) */
+		if (xgpu_vulkan_lt_mode())
+			xgpu_vulkan_light_shadows_end();
+		else
+			xgpu_vulkan_light_shadows_draw(prepass.inputs, &record->pass, lights_cells ? (const uint32_t (*)[4])(lights_cells +
+				(XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y * XGPU_DYNAMIC_LIGHTS_GRID_Z +
+				XGPU_DYNAMIC_LIGHTS_SHADOWED) * 16) : NULL);
+		/* (display.rt_bounce: the dynamic lights' bounced light, from the
+		pre-pass's inputs: xgpu_vulkan_gi.c; HALO_LT_E1, the flashlight's
+		traced direct light in its place: xgpu_vulkan_lt.c) */
+		if (!xgpu_vulkan_lt_draw(prepass.inputs, &record->pass, lights_cells, &lights_block))
+			xgpu_vulkan_rt_bounce_draw(prepass.inputs, &record->pass);
 		/* (the surfaces' walk, played next, from the pre-pass's depth) */
 		if (prepass.primed_depth)
 			prepass_prime_end(record->replay);
@@ -4826,6 +5311,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	/* (_NONE: the surfaces read 1) */
 	prepass.primed_depth = 0;
 	xgpu_vulkan_light_shadows_end();
+	xgpu_vulkan_rt_bounce_end();
 	if (prepass.active)
 	{
 		prepass.active = 0;
@@ -4919,7 +5405,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	struct stream_target *depth = stream.color == record->target ? target_get(stream.depth) : NULL;
 	struct xgpu_vulkan_image *color_image, *depth_image;
 	struct xgpu_hdr_frame frame;
-	float hdr[4];
+	float hdr[4], camera[4] = { 1.0f, XGPU_HDR_CAMERA_EXPOSURE, 0.0f, 0.0f };
 
 	(void)context;
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F || target->layers > 1)
@@ -4947,7 +5433,9 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
-	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr);
+	/* (the camera's contrast is on the light, at the compose: xgpu_hdr.h's
+	XGPU_HDR_MODE_CAMERA; the frame's stays 1) */
+	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr, camera);
 	/* (the stream's targets again: the same, so that the pass goes on) */
 	targets_bind();
 }
@@ -5047,7 +5535,7 @@ static void stream_frame_end(void *context)
 				"%u attachment loads, %u attachment clears, %u texture sets written, %u reused, %u pipelines made "
 				"(%.1f ms), %u uploads ordered, %u early, %llu ring bytes; %u stores discarded (%u at frames' ends), "
 				"%u resolves in passes, %u skipped, %u in light; %u passes continued, %u put aside, %u buffers renamed; "
-				"textures %u made, %u remade, %u images, %u effects' thicknesses baked (%.1f ms); "
+				"textures %u made, %u remade, %u images, %u effects' thicknesses baked (%.1f ms apart, %.1f ms making them); "
 				"GPU %.3f ms a frame, %.3f ms between frames",
 				statistics.frames, statistics.submissions, statistics.passes, statistics.draws, statistics.clears,
 				statistics.clears_as_draws, statistics.attachment_loads, statistics.attachment_clears,
@@ -5058,8 +5546,12 @@ static void stream_frame_end(void *context)
 				statistics.frame_end_discards, statistics.resolves_in_pass, statistics.resolves_skipped,
 				statistics.resolves_in_light, statistics.passes_continued, statistics.passes_aside, statistics.buffers_renamed, textures.made, textures.remade,
 				textures.images, textures.thickness, textures.thickness_seconds * 1000.0,
+				textures.thickness_landing_seconds * 1000.0,
 				statistics.gpu_frames ? statistics.gpu_milliseconds / statistics.gpu_frames : 0.0,
 				statistics.frames_timed ? statistics.frame_seconds * 1000.0 / statistics.frames_timed : 0.0);
+			host_logf(HOST_LOG_INFO, "vulkan: %u frames: %u depth copies for the draws that sample it", 600u,
+				stream.depth_copies);
+			stream.depth_copies = 0;
 		}
 	}
 	/* (each stage's texture looked for at least once a frame, so that the
@@ -5139,6 +5631,7 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	capabilities->temporal_dlss = stream.capabilities.temporal_dlss != 0;
 	/* (the DLSS add-on's download offered: an NVIDIA GPU, dlss_addon.c) */
 	capabilities->dlss_gpu = stream.capabilities.dlss_gpu != 0;
+	capabilities->rt_budget = (uint8_t)(stream.capabilities.rt_budget / 8 > 255 ? 255 : stream.capabilities.rt_budget / 8);
 	snprintf(capabilities->device, sizeof(capabilities->device), "%s", stream.capabilities.device);
 }
 
@@ -5173,6 +5666,18 @@ static uint32_t stream_prepared(void *context)
 
 	(void)context;
 	xgpu_vulkan_preparation_service(NULL);
+	/* the effects' thicknesses its draws asked for (baked meanwhile, beside
+	the pipelines), made before play: none of its first frames draws an
+	effect without one. Not past THICKNESS_SETTLE_SECONDS: those still on
+	their way come back in play, between frames */
+	{
+		double waited = host_load_trace_clock(CLOCK_MONOTONIC);
+		uint32_t made = xgpu_vulkan_textures_thickness_settle(THICKNESS_SETTLE_SECONDS);
+
+		if (made)
+			host_logf(HOST_LOG_INFO, "vulkan: map preparation's effects' thicknesses: %u made, %.0f ms waited for",
+				made, (host_load_trace_clock(CLOCK_MONOTONIC) - waited) * 1000.0);
+	}
 	finished = host_load_trace_clock(CLOCK_MONOTONIC);
 	if (stream.trace_preparing)
 	{
@@ -5219,6 +5724,11 @@ static uint32_t stream_prepared(void *context)
 	return started >= 0.0 && finished >= started ? (uint32_t)((finished - started) * 1000.0) : 0;
 }
 
+void xgpu_vulkan_stream_wait_world(int wait)
+{
+	stream.wait_world = wait;
+}
+
 void xgpu_vulkan_stream_debug(int statistics, const char *shader_folder)
 {
 	stream.statistics = statistics != 0;
@@ -5251,6 +5761,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.clear_target = stream_clear_target;
 		backend.read_target = stream_read_target;
 		backend.read_target_halves = stream_read_target_halves;
+		backend.read_target_later = stream_read_target_later;
 		backend.set_textures = stream_set_textures;
 		backend.set_constants = stream_set_constants;
 		backend.vertex_program = stream_vertex_program;
@@ -5307,6 +5818,8 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		/* display.temporal_aa's motion */
 		backend.motion = stream_motion;
 		backend.rt_shadows = stream_rt_shadows;
+		backend.rt_bounce = stream_rt_bounce;
+		backend.lt_lights = xgpu_vulkan_lt_lights_receive;
 		backend.contact_shadows = stream_contact_shadows;
 		/* ... "ray_traced"'s scene (xgpu_vulkan_rt.c), where the device has
 		ray queries */

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""A play-test report's moment as a render recording: the session's demo played on a rig, seeked to a few seconds
+before the report's tick, recorded (HALO_RENDER_RECORD, with marks) and stopped just after it, so the Inspector and
+tools/rt2_bench.py replay what the player saw, frame by frame.
+
+    python3 tools/demo_to_recording.py --host 5900x --demo 5900x:<install>/demos/<session>.demo \\
+        --report <the report's folder> --name playtest-a50-1756 [--build master] [--before 4] [--after 1]
+
+The report (F8: report.md and settings.txt) gives the tick (its "Time: N ticks" line) and the player's display
+settings (settings.txt's display.* lines, the ones a recording draws by; the window's, the frame cap's and the
+overlay's left out), passed as their HALO_* settings. --tick or --second instead name the moment by hand; --set
+VAR=value adds a setting. The demo is copied into the recording's folder (a rig path is copied there, a local file
+sent), never played where it lies, so nothing of the player's own install is read but the file.
+
+The game (--build, goat-rig build --release: a play-tester's install is a release, and a demo plays only on a build
+of its layout; a refused demo's reason is printed: build the commit the report names then) plays the demo
+(demo.play) at the rig's goat-rig run (hidden, muted, loopback), debug.demo_seek to the seek snapshot before the
+moment less --before, debug.demo_stop at the moment plus --after, a fixed frame time of 1/60 s
+(debug.frame_time), the MCC import linked, --size (default 3840x2160) the window. The recording, the demo, the
+game's log, the run's summary and meta.json (with the report's frame: the first recorded frame at or past the
+tick, found by the replay's marks) go to ~/goat-rig/rt2-bench/<name>/ on the rig; the run's own folder is removed.
+Then the same again with ray-traced lighting off (the menu setting alone changed) into <name>-classic: the classic
+look, the art direction's reference to compare the ray-traced one against (--no-classic: none). Recordings hold
+the game's art: they stay on the rig. Then name both as Inspector sources ("recording": those paths), classic as B.
+
+Whether the playback was exact: the game's log says so ("parted from the recording" if not), quoted at the end.
+"""
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rt2_clips  # noqa: E402
+import rt2_scorecard  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+REMOTE = "goat-rig/rt2-bench"
+TICKS_PER_SECOND = 30
+FPS = 60
+# (display settings a recording does not draw by: the window, the pacing, the overlay, the menus' fade)
+NOT_DRAWN = {"display.mode", "display.resolution", "display.window_size", "display.window_scale",
+             "display.resolution_scaling", "display.vsync", "display.max_fps", "display.vrr", "display.low_latency",
+             "display.refresh_rate", "display.perf_overlay", "display.menu_fade", "display.fullscreen"}
+
+
+def say(*words):
+    print(*words, file=sys.stderr, flush=True)
+
+
+def ssh(host, script, check=True):
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", rt2_clips.rig_target(host), "bash", "-s"],
+                            input=script, text=True, capture_output=True)
+    if check and result.returncode:
+        raise SystemExit(f"demo_to_recording: {host}: {(result.stderr or result.stdout).strip()[-800:]}")
+    return result.stdout
+
+
+def environment_names():
+    """each setting's HALO_* name, how it is read and its default (a GRAPHICS_* macro resolved to the desktop's:
+    its last #define), from port_config.c's table"""
+    table = (ROOT / "port/linux/src/port_config.c").read_text()
+    macros = dict(re.findall(r'#define (GRAPHICS_\w+) "((?:[^"\\]|\\.)*)"', table))
+    found = {}
+    for key, kind, default, env, style in re.findall(
+            r'\{\s*"([a-z_]+\.[a-z0-9_]+)",\s*_config_(\w+),\s*("(?:[^"\\]|\\.)*"|\w+),\s*"(HALO_\w+)",'
+            r'\s*_environment_(\w+)', table):
+        default = macros.get(default, default.strip('"'))
+        found[key] = (env, kind, style, default.replace('\\"', '').strip('"'))
+    return found
+
+
+def graphics_preset_names():
+    """the settings display.graphics chooses where the player set none (port_config.c's config_graphics)"""
+    table = (ROOT / "port/linux/src/port_config.c").read_text()
+    block = table[table.index("} config_graphics[] ="):]
+    block = block[:block.index("};")]
+    return re.findall(r'\{\s*"(display\.[a-z0-9_]+)"', block)
+
+
+def display_settings(settings_text):
+    """a report's settings.txt display.* lines as HALO_* settings. The report lists the settings that differ from
+    their defaults; one display.graphics chooses that it does not list was at its default, set (display.graphics
+    "classic" would otherwise choose its classic value: a tester's display.dynamic_lights "enhanced", which the
+    ray-traced lighting needs, beside the classic preset)"""
+    names = environment_names()
+    given = {}
+    for line in settings_text.splitlines():
+        match = re.match(r"\s*(display\.[a-z0-9_]+)\s*=\s*(.*?)\s*$", line)
+        if match:
+            given[match.group(1)] = match.group(2).strip('"')
+    if "display.graphics" in given:
+        for key in graphics_preset_names():
+            if key not in given and key in names:
+                given[key] = names[key][3]
+    env, skipped = [], []
+    for key, value in given.items():
+        if key in NOT_DRAWN:
+            continue
+        if key not in names:
+            skipped.append(key)
+            continue
+        name, kind, style, _ = names[key]
+        truth = value.lower() not in ("false", "0", "off", "no", "")
+        if style == "value":
+            env.append(f"{name}={value}")
+        elif style == "set_is_true" and truth or style == "set_is_false" and not truth:
+            env.append(f"{name}=1")
+        elif style.startswith("set_is"):
+            env.append(f"-{name}")
+    if skipped:
+        say(f"demo_to_recording: no setting for {', '.join(skipped)}; left out")
+    return env
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--host", default="5900x", choices=("5900x", "omarchy"))
+    parser.add_argument("--demo", required=True, help="<host>:<path> of a demo on the rig, or a local file")
+    parser.add_argument("--report", help="the report's folder (report.md, settings.txt)")
+    parser.add_argument("--tick", type=int, help="the moment's game tick (default: the report's Time line)")
+    parser.add_argument("--second", type=float, help="the moment as the demo's second instead")
+    parser.add_argument("--before", type=float, default=4, help="seconds recorded before the moment, at least")
+    parser.add_argument("--after", type=float, default=1, help="seconds recorded after it")
+    parser.add_argument("--name", required=True, help="the folder ~/goat-rig/rt2-bench/<name> on the rig")
+    parser.add_argument("--build", default="master", help="the game's build (goat-rig build --release)")
+    parser.add_argument("--replay", default="master", help="the replay's build that finds the frame")
+    parser.add_argument("--size", default="3840x2160")
+    parser.add_argument("--seconds", type=float, default=115, help="the run's limit in real seconds")
+    parser.add_argument("--no-classic", action="store_true",
+                        help="no classic pair (<name>-classic: the menu setting off, the art direction's reference)")
+    parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
+    args = parser.parse_args()
+
+    host, folder = args.host, f"{REMOTE}/{args.name}"
+    report = Path(args.report) if args.report else None
+    env = display_settings((report / "settings.txt").read_text()) if report else []
+    tick = args.tick
+    if tick is None and args.second is None:
+        if not report:
+            raise SystemExit("demo_to_recording: --report, --tick or --second")
+        found = re.search(r"Time: (\d+) ticks", (report / "report.md").read_text())
+        if not found:
+            raise SystemExit("demo_to_recording: the report has no Time line; give --tick")
+        tick = int(found.group(1))
+
+    who = rt2_clips.owner_playing(host)
+    if who:
+        raise SystemExit(f"demo_to_recording: {host}'s owner is playing ({who}); not starting")
+    ssh(host, f"rm -rf ~/{folder} ~/{folder}-classic && mkdir -p ~/{folder}")
+    demo_name = Path(args.demo.split(":", 1)[-1]).name
+    if ":" in args.demo and not Path(args.demo).exists():
+        where, path = args.demo.split(":", 1)
+        if where != host:
+            raise SystemExit("demo_to_recording: the demo must be on --host, or local")
+        ssh(host, f"cp {path} ~/{folder}/{shlex.quote(demo_name)}")
+    else:
+        subprocess.run(["scp", "-q", args.demo, f"{rt2_clips.rig_target(host)}:{folder}/{demo_name}"], check=True)
+
+    for ref, extra in ((args.build, ["--release"]), (args.replay, ["linux_replay"])):
+        result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", ref, *extra],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise SystemExit(f"demo_to_recording: building {ref} failed:\n{(result.stdout + result.stderr)[-2000:]}")
+    tree = f"goat-rig/builds/{rt2_scorecard.build_folder(args.build)}"
+    info = ssh(host, f"python3 ~/{tree}/tools/demo_info.py ~/{folder}/{shlex.quote(demo_name)}")
+    start = int(re.search(r"from tick (\d+)", info).group(1))
+    second = args.second if args.second is not None else (tick - start) / TICKS_PER_SECOND
+    if tick is None:
+        tick = start + round(second * TICKS_PER_SECOND)
+    # (a seek lands on the snapshot nearest before its target: at 1 s, by the whole seconds to the target)
+    by = int(second - args.before) - 1
+    home = ssh(host, "echo $HOME").strip()
+    env = [e for e in env if not e.startswith("HALO_RAY_TRACED_LIGHTING=")]
+    env += [f"HALO_DEMO_PLAY={home}/{folder}/{demo_name}", f"HALO_DEMO_STOP={second + args.after:.2f}",
+            "HALO_RENDER_MARKS=1", f"HALO_FRAME_TIME={1 / FPS:.10f}", rt2_clips.MCC_IMPORT]
+    if by > 0:
+        env.append(f"HALO_DEMO_SEEK=1,{by}")
+    env += args.set
+    say(f"demo_to_recording: {demo_name} from tick {start}: the moment at tick {tick}, {second:.2f} s into it; "
+        f"seeking {by} s at 1 s, stopping at {second + args.after:.2f} s, on {host} at {args.size}")
+    sha = ssh(host, f"git -C ~/{tree} rev-parse --short HEAD").strip()
+    common = {"demo": demo_name, "demo_start_tick": start, "tick": tick, "second": round(second, 2),
+              "build": args.build, "sha": sha, "size": args.size}
+    sides = [("ray traced", folder, "1")] + ([] if args.no_classic else [("classic", folder + "-classic", "0")])
+    for lighting, into, switch in sides:
+        record(args, host, home, into, lighting, env + [f"HALO_RAY_TRACED_LIGHTING={switch}"], tick, common)
+    return 0
+
+
+def record(args, host, home, folder, lighting, env, tick, common):
+    """one side (the menu setting on or off) played and recorded into folder, its frame found, meta.json written"""
+    ssh(host, f"mkdir -p ~/{folder} && rm -f ~/{folder}/moment.hrpl")
+    env = env + [f"HALO_RENDER_RECORD={home}/{folder}/moment.hrpl"]
+    label = f"d2i-{Path(folder).name}"[:80]
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "run", label, "--build", args.build,
+                             "--shared", "--size", args.size, "--seconds", str(args.seconds), "--",
+                             *env], capture_output=True, text=True)
+    ssh(host, f"cp ~/goat-rig/runs/{label}/game/halo.log ~/{folder}/game.log 2>/dev/null; "
+        f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}", check=False)
+    demo_lines = ssh(host, f"grep -E '^demos: |parted from|refused' ~/{folder}/game.log || true").strip()
+    say(demo_lines)
+    if not ssh(host, f"test -s ~/{folder}/moment.hrpl && echo yes", check=False).strip():
+        raise SystemExit(f"demo_to_recording: no {lighting} recording made:\n" +
+                         "\n".join((result.stdout + result.stderr).strip().splitlines()[-12:]))
+
+    # (the report's frame: the first frame whose marks' tick reaches the moment's)
+    service = rt2_scorecard.Service(host, rt2_scorecard.replay_path(args.replay), f"{folder}/moment.hrpl", [],
+                                    "shared")
+    try:
+        frames = service.ask({"cmd": "info"})["frames"]
+
+        def tick_of(n):
+            return (service.ask({"cmd": "draws", "n": n}).get("frame") or {}).get("tick") or -1
+
+        low, high = 0, frames - 1
+        while low < high:
+            middle = (low + high) // 2
+            if tick_of(middle) >= tick:
+                high = middle
+            else:
+                low = middle + 1
+        frame = low
+    finally:
+        service.close()
+    meta = dict(common, lighting=lighting, frame=frame, frames=frames, settings=env,
+                parted="parted from" in demo_lines, recorded=time.strftime("%Y-%m-%d %H:%M"))
+    size = ssh(host, f"cat > ~/{folder}/meta.json <<'EOF'\n{json.dumps(meta, indent=1)}\nEOF\n"
+               f"du -sh ~/{folder}/moment.hrpl | cut -f1").strip()
+    say(f"demo_to_recording: {lighting}: {frames} frames ({size}) in {time.monotonic() - started:.0f} s; the "
+        f"moment's frame {frame} (tick {tick}); {'PARTED from the demo' if meta['parted'] else 'the demo played exactly'}"
+        f": {host}:~/{folder}/moment.hrpl")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

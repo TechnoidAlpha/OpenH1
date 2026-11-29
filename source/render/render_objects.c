@@ -117,6 +117,7 @@ symbols in this file:
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "rt_shadows.h" /* port: port/linux/game/rt_shadows.c */
 #include "contact_shadows.h" /* port: port/linux/game/contact_shadows.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
 
 /* ---------- constants */
@@ -451,6 +452,8 @@ void render_objects(
 	return;
 }
 
+/* port: the object render_object_outline draws alone (NONE: none) */
+static long render_outline_root = NONE;
 /* port: port/linux/game/menu_spartan.c */
 boolean menu_spartan_object(long object_index);
 real_matrix4x3 const *menu_spartan_node_matrices(long object_index, real_matrix4x3 const *nodes);
@@ -956,10 +959,32 @@ static void render_object_list(
 			}
 		}
 
+		/* port: (render_object_outline: the object alone, not those after it) */
+		if (object_index == render_outline_root)
+			break;
 		object_index = object->object.next_object_index;
 	}
 
 	return;
+}
+
+/* port: a pinged object and what it carries drawn as its shadow's casters
+are, in the view the rasterizer has now: its outline's passes (port/linux/
+game/network_markers.c, rasterizer_xbox_shadows.c's rasterizer_ping_outline_*) */
+void render_object_outline(
+	long object_index)
+{
+	static struct render_lighting lighting;
+	struct object_render_data data;
+
+	csmemset(&data, 0, sizeof(data));
+	data.object_index = object_index;
+	data.lighting = &lighting;
+	data.shadow = TRUE;
+	data.no_planar_fog = TRUE;
+	render_outline_root = object_index;
+	render_object_list(&data, NULL, object_index);
+	render_outline_root = NONE;
 }
 
 static void interpolate_real_rgb_color(
@@ -1049,6 +1074,11 @@ static boolean render_object_shadow_begin(
 	struct object_datum *object;
 	real shadow_intensity = level_of_detail;
 
+	/* port: the light-transport pass's sun shadow drawn for it in place of
+	this one (port/linux/game/lt_lights.c) */
+	if (lt_lights_sun_shadow(data->object_index))
+		return FALSE;
+
 	object_get_bounding_sphere(data->object_index, &center, &radius);
 
 	perpendicular3d(&data->lighting->shadow_vector, &shadow_right);
@@ -1078,6 +1108,13 @@ static boolean render_object_shadow_begin(
 	shadow_color.green = shadow_color.green * shadow_intensity + (1.f - shadow_intensity);
 	shadow_color.blue = shadow_color.blue * shadow_intensity + (1.f - shadow_intensity);
 
+	/* port: the shadow volume's radius as the rasterizer gives it, the
+	object's own, also where it sets nothing up (a mirror's window, not the
+	primary target): its receivers are walked all the same
+	(render_object_shadow_end), and the value left from the frame before, or
+	the stack's, could be no radius at all (c40's mirror: structures.c's
+	radius>=0 assert) */
+	data->shadow_bounding_radius = radius;
 	return rasterizer_environment_shadow_begin(
 		data->object_index,
 		&data->shadow_matrix,
@@ -1594,6 +1631,11 @@ static void render_object_rt_shadows(
 		long object_index = render_object_globals.rendered_object_indices[rendered_object_index];
 		struct object_datum *object = object_get(object_index);
 
+		/* port: an object whose sun shadow the light-transport pass casts
+		(port/linux/game/lt_lights.c) is no caster here, as in
+		render_object_shadow_begin: its shadow is not drawn twice */
+		if (!contact && lt_lights_sun_shadow(object_index))
+			continue;
 		if ((!object_is_first_person_camera(object_index) ||
 				(first_person_legs_wanted(object_index) && first_person_legs_shadow_node_matrices(
 					object_index, object_get_node_matrices(object_index)))) &&

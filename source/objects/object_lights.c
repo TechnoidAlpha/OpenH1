@@ -158,6 +158,8 @@ symbols in this file:
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "interface/first_person_weapons.h"
+#include "items/weapon_definitions.h"
+#include "items/weapon_export_function_mode.h"
 #include "math/periodic_functions.h"
 #include "memory/data.h"
 #include "objects/light_definitions.h"
@@ -191,6 +193,7 @@ void dynamic_lights_note(long rasterizer_light_index, long flags, real cone_scal
 	real_point3d const *tick_position);
 boolean dynamic_lights_first_person(long weapon_index, real_point3d *position);
 void dynamic_lights_submit(void);
+void rt_lights_materials_debug_frame(void); /* port: port/linux/game/rt_lights_materials.c */
 void dynamic_lights_brighten(long rasterizer_light_index, real scale);
 void dynamic_lights_owner(long rasterizer_light_index, long object_index);
 void dynamic_lights_identify(long rasterizer_light_index, long light_handle);
@@ -199,7 +202,11 @@ void dynamic_lights_rank(long *lights, short count,
 void dynamic_lights_drawn(long light, real_point3d const *position, real radius, real_rgb_color const *color);
 void dynamic_lights_clusters(long rasterizer_light_index, short count, short const *clusters);
 real dynamic_lights_share(short count);
-void dynamic_lights_copy(long rasterizer_light_index, real_point3d const *position, real_vector3d const *axis);
+void dynamic_lights_copy(long rasterizer_light_index, short number, real_point3d const *position,
+	real_vector3d const *axis);
+boolean dynamic_lights_flashlight_gel(long gel_bitmap_group_index);
+void lt_lights_update(void);
+int lt_lights_pass_on(void);
 /* port: port/linux/game/door_portals.c (closed doors shut their portals to
 the lights) */
 void door_portals_update(void);
@@ -1127,6 +1134,47 @@ static boolean light_port_flare_lights(
 		object->object.type == _object_type_weapon || object->object.type == _object_type_equipment;
 }
 
+/* port: how much of a weapon's glow its rounds leave (light_port_weapon_glow):
+the share of its magazine loaded, where the light's function is scaled by
+the weapon's ammunition (the needler's "needle glow" by the needles
+loaded), else 1. Its flare is as bright at every scale, and its color at
+the function's 0 is its lower bound, not black: an empty needler glowed as
+a full one, with no needles drawn (#1309) */
+static real light_port_weapon_glow_rounds(
+	struct light_datum const *light,
+	struct object_datum const *object)
+{
+	struct object_definition *definition = object_definition_get(object->definition_index);
+	struct weapon_definition const *weapon_definition = (struct weapon_definition const *)definition;
+	struct object_function_definition const *function;
+	short scales[2];
+	short scale_index;
+	real share = 1.0f;
+
+	if (!VALID_INDEX(light->function_index, NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS) ||
+		light->function_index >= definition->object.functions.count)
+	{
+		return 1.0f;
+	}
+	function = TAG_BLOCK_GET_ELEMENT(&definition->object.functions, light->function_index,
+		struct object_function_definition);
+	scales[0] = function->scale_function_by_function_index;
+	scales[1] = function->scale_result_by_function_index;
+	for (scale_index = 0; scale_index < NUMBEROF(scales); scale_index++)
+	{
+		/* (1 to 4: the weapon's A to D in, as objects.c reads them) */
+		short incoming = (short)(scales[scale_index] - 1);
+		short mode;
+
+		if (incoming < 0 || incoming >= NUMBER_OF_INCOMING_OBJECT_FUNCTIONS)
+			continue;
+		mode = weapon_definition->weapon.function_modes[incoming];
+		if (mode == _weapon_function_primary_ammunition || mode == _weapon_function_secondary_ammunition)
+			share *= PIN(object->object.incoming_function_values[incoming], 0.0f, 1.0f);
+	}
+	return share;
+}
+
 /* port: how strong a weapon's glow lights (light_port_flare_lights), one
 rule for every weapon's, as play tests set it: in a local player's hands in
 first person, a small bright light about the hands and the gun (a color of
@@ -1137,8 +1185,10 @@ the floor only under a short carrier's (a Grunt's) low hands, and then
 faintly, and no floor or wall past a body's width (0.6 in all, reaching
 0.3: the pool it was lit the floor under an Elite's feet, and through the
 floors and walls near it); on the ground, a pool about it (0.85 in all,
-reaching 0.85). The tag's color, made by the weapon's own function (the
-charge, the heat, the needles loaded), is scaled by what this gives (the
+reaching 0.85); times the share of its rounds loaded where its function
+is scaled by them (light_port_weapon_glow_rounds: an empty needler's is
+out). The tag's color, made by the weapon's own function (the charge, the
+heat, the needles loaded), is scaled by what this gives (the
 rasterizer's to 1 at most, the rest the enhanced lights': dynamic_lights.c's
 dynamic_lights_brighten); "in all" is over the weapon's copies of that light
 (the plasma pistol's two triggers) */
@@ -1183,7 +1233,7 @@ static real light_port_weapon_glow(
 		scale = LIGHT_PORT_WEAPON_GLOW_WORLD;
 		*radius = LIGHT_PORT_WEAPON_GLOW_WORLD_RADIUS;
 	}
-	return scale / (real)MAX(copies, 1);
+	return scale * light_port_weapon_glow_rounds(light, object) / (real)MAX(copies, 1);
 }
 
 /* port: how far a light let go of is through its transition, so many ticks
@@ -1675,9 +1725,8 @@ void lights_preprocess_scene(
 						}
 						if (!light_port_lights_structure(definition))
 							flags |= HALO_DYNAMIC_LIGHT_MODELS_ONLY;
-						/* (the flashlight: its shadow always cast, on the models
-						it lights here; the structure's is its gel's, the game's
-						pass) */
+						/* (the flashlight: lit through its gel, with its shadow
+						map, port/linux/game/dynamic_lights.c) */
 						if (TEST_FLAG(definition->flags, _light_definition_is_first_person_flashlight_bit))
 							flags |= HALO_DYNAMIC_LIGHT_FLASHLIGHT;
 						/* (a plasma bolt's: a projectile with no model; a
@@ -1700,7 +1749,7 @@ void lights_preprocess_scene(
 
 							for (marker_index = 1; marker_index < flare_marker_count; marker_index++)
 							{
-								dynamic_lights_copy(light->rasterizer_light_index,
+								dynamic_lights_copy(light->rasterizer_light_index, marker_index,
 									&flare_markers[marker_index].matrix.position,
 									&flare_markers[marker_index].matrix.forward);
 							}
@@ -1839,6 +1888,10 @@ void lights_preprocess_scene(
 	/* port: the frame's lights to the renderer (display.dynamic_lights) */
 	if (halo_dynamic_lights_enhanced())
 		dynamic_lights_submit();
+	else
+		lt_lights_update(); /* port: port/linux/game/lt_lights.c */
+	/* port: the rt2 truth scene's lights test (HALO_RT2_LIGHTS_TEST) */
+	rt_lights_materials_debug_frame();
 	profile_exit(lights_section);
 
 	return;
@@ -2376,12 +2429,18 @@ static void light_port_drawn_center(
 
 /* port: whether the enhanced dynamic lights light the structure with this
 light (display.dynamic_lights, port/linux/game/dynamic_lights.c): all but a
-spotlight's (a flashlight's, a lamp's) and one with a gel (a headlight's, the
-Pillar of Autumn's turning alarm lights', whose cube map lights the room only
-where it points as their marker turns), whose shape the game's own pass draws */
+spotlight's (a lamp's) and one with a gel (a headlight's, the Pillar of
+Autumn's turning alarm lights', whose cube map lights the room only where it
+points as their marker turns), whose shape the game's own pass draws. The
+flashlight is theirs where its gel could be made the renderer's
+(dynamic_lights_flashlight_gel): lit through that gel as the game's pass
+projects it, on the structure, the models and the first-person view alike,
+with its shadow */
 static boolean light_port_lights_structure(
 	struct point_light_definition const *definition)
 {
+	if (TEST_FLAG(definition->flags, _light_definition_is_first_person_flashlight_bit) && lt_lights_pass_on())
+		return dynamic_lights_flashlight_gel(definition->gel_map.index);
 	return definition->cutoff_angle >= _pi / 2
 		&& definition->gel_map.index == NONE
 		&& definition->gel_secondary_map.index == NONE;

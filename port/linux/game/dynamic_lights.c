@@ -68,6 +68,14 @@ structure's 3D BSP, from which a pixel finds its cluster
 #include "light_sources.h"
 #include "rt_shadows.h"
 #include "world_rt.h"
+#include "world_ao.h"
+#include "rasterizer/rasterizer_environment.h"
+#include "lt_lights.h"
+#include "render_enumerate.h"
+#include "memory/data.h"
+#include "tag_files/tag_files.h"
+#include "objects/object_definitions.h"
+#include "lt_light_colour.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -117,10 +125,12 @@ static struct
 	boolean clusters_noted[MAXIMUM_LIGHTS_PER_WINDOW];
 	unsigned int cluster_masks[HALO_DYNAMIC_LIGHTS_CLUSTERS][4];
 	/* the frame's copies of the game's lights on their other markers
-	(dynamic_lights_copy): whose copy (its rasterizer light), where */
+	(dynamic_lights_copy): whose copy (its rasterizer light), which of its
+	light's copies (its marker's number), where */
 	struct
 	{
 		long rasterizer_light_index;
+		short number;
 		real_point3d position;
 		real_vector3d axis;
 	} copies[MAXIMUM_LIGHTS_PER_WINDOW];
@@ -133,12 +143,19 @@ static struct
 } dynamic_lights;
 
 /* a light's key (dynamic_lights.keys): the game's (its light's handle), a
-copy of one on another marker, or one of the port's own (light_sources.c's
-key, which has its kind in its top byte, 1 to 3) */
+copy of one on another marker (its light's handle and the copy's number
+among that light's own copies, from 1: DYNAMIC_LIGHTS_COPY_KEY), or one of
+the port's own (light_sources.c's key, which has its kind in its top byte,
+1 to 3) */
 #define DYNAMIC_LIGHTS_KEY_GAME (4ull << 56)
 #define DYNAMIC_LIGHTS_KEY_COPY (5ull << 56)
-/* the flashlight on the models: how much farther it reaches than its
-radius, and how much brighter (its color, the game's 0 to 1) */
+
+int dynamic_lights_flashlight_shadows_on(void);
+#define DYNAMIC_LIGHTS_COPY_KEY(light_key, number) \
+	(DYNAMIC_LIGHTS_KEY_COPY | ((unsigned long long)(unsigned short)(number) << 32) | ((light_key) & 0xffffffffull))
+/* the flashlight on the models (classic: without the ray-traced lighting's
+light model): how much farther it reaches than its radius, and how much
+brighter (its color, the game's 0 to 1) */
 #define DYNAMIC_LIGHTS_FLASHLIGHT_REACH 2.0f
 #define DYNAMIC_LIGHTS_FLASHLIGHT_BRIGHTNESS 1.8f
 
@@ -165,7 +182,10 @@ void dynamic_lights_note(
 }
 
 /* a rasterizer light just submitted: the object it is on (NONE none),
-whose collision meshes do not shadow it (display.shadows "ray_traced") */
+whose collision meshes do not shadow it, and whose surfaces it does not
+light (the ray-traced pass's: lt_lights.h). Recorded in every mode
+(world_rt_owner is the handle's arithmetic alone): a light's owner does
+not depend on which rays happen to be on */
 void dynamic_lights_owner(
 	long rasterizer_light_index,
 	long object_index)
@@ -175,7 +195,7 @@ void dynamic_lights_owner(
 	/* (an object freed before its light: no owner, none climbed to) */
 	if (object_index != NONE && !object_try_and_get(object_index))
 		object_index = NONE;
-	dynamic_lights.owners[rasterizer_light_index] = object_index != NONE && rt_shadows_on() ?
+	dynamic_lights.owners[rasterizer_light_index] = object_index != NONE ?
 		world_rt_owner(object_get_ultimate_parent(object_index)) : 0;
 	dynamic_lights.objects[rasterizer_light_index] = object_index;
 }
@@ -216,10 +236,14 @@ real dynamic_lights_share(
 /* a rasterizer light just submitted: drawn again at another of its
 markers (a lens-flare-only light's, object_lights.c: its flare is drawn on
 each, a Banshee's two wings, a Ghost's three running lights), with its
-color, reach and flags, the marker's forward its axis; each copy reaches
-the clusters its sphere floods into from where it is */
+color, reach and flags, the marker's forward its axis; number its
+marker's among the light's markers (from 1: the light itself is on the
+first), which keys it from frame to frame whatever other lights' copies
+come and go; each copy reaches the clusters its sphere floods into from
+where it is */
 void dynamic_lights_copy(
 	long rasterizer_light_index,
+	short number,
 	real_point3d const *position,
 	real_vector3d const *axis)
 {
@@ -229,6 +253,7 @@ void dynamic_lights_copy(
 		return;
 	}
 	dynamic_lights.copies[dynamic_lights.copy_count].rasterizer_light_index = rasterizer_light_index;
+	dynamic_lights.copies[dynamic_lights.copy_count].number = number;
 	dynamic_lights.copies[dynamic_lights.copy_count].position = *position;
 	dynamic_lights.copies[dynamic_lights.copy_count].axis = *axis;
 	dynamic_lights.copy_count++;
@@ -258,9 +283,12 @@ static long dynamic_lights_copies(
 		*out = dynamic_lights.lights[dynamic_lights.copies[copy_index].rasterizer_light_index];
 		dynamic_lights.owners[count] = dynamic_lights.owners[dynamic_lights.copies[copy_index].rasterizer_light_index];
 		dynamic_lights.objects[count] = dynamic_lights.objects[dynamic_lights.copies[copy_index].rasterizer_light_index];
+		/* (its light's key and its own number among that light's copies,
+		not among the frame's: another light's copies coming or going leave
+		it as it was) */
 		dynamic_lights.keys[count] = dynamic_lights.keys[dynamic_lights.copies[copy_index].rasterizer_light_index] ?
-			DYNAMIC_LIGHTS_KEY_COPY | ((unsigned long long)(copy_index + 1) << 32) |
-			(dynamic_lights.keys[dynamic_lights.copies[copy_index].rasterizer_light_index] & 0xffffffffull) : 0;
+			DYNAMIC_LIGHTS_COPY_KEY(dynamic_lights.keys[dynamic_lights.copies[copy_index].rasterizer_light_index],
+			dynamic_lights.copies[copy_index].number) : 0;
 		out->position[0] = position->x;
 		out->position[1] = position->y;
 		out->position[2] = position->z;
@@ -438,11 +466,24 @@ static long dynamic_lights_sources(
 		out->axis[0] = source->facing.i;
 		out->axis[1] = source->facing.j;
 		out->axis[2] = source->facing.k;
-		/* (a display's: by the cosine off its face, none behind it, as a
-		lit panel shines; another's every way) */
-		out->cone_scale = source->facing.i != 0.0f || source->facing.j != 0.0f || source->facing.k != 0.0f ? 1.0f : 0.0f;
-		out->cone_offset = out->cone_scale != 0.0f ? 0.0f : 1.0f;
+		/* (a display's: a panel of the light model, xgpu.h, a disk of its
+		area, its radius squared in cone_offset; another's every way) */
+		out->cone_scale = 0.0f;
+		out->cone_offset = 1.0f;
 		out->flags = source->halo ? HALO_DYNAMIC_LIGHT_HALO | HALO_DYNAMIC_LIGHT_PROJECTILE : 0;
+		/* (classic: a display's by the cosine off its face, none behind it,
+		as a lit panel shines; another's every way) */
+		if (!lt_lights_pass_on())
+		{
+			out->cone_scale = source->facing.i != 0.0f || source->facing.j != 0.0f || source->facing.k != 0.0f ? 1.0f : 0.0f;
+			out->cone_offset = out->cone_scale != 0.0f ? 0.0f : 1.0f;
+		}
+		else if ((source->facing.i != 0.0f || source->facing.j != 0.0f || source->facing.k != 0.0f) && source->area > 0.0f)
+		{
+			out->cone_scale = 1.0f;
+			out->cone_offset = source->area / _pi;
+			out->flags |= HALO_DYNAMIC_LIGHT_PANEL;
+		}
 		dynamic_lights.owners[count] = 0;
 		dynamic_lights.objects[count] = NONE;
 		dynamic_lights.keys[count] = source->key;
@@ -470,7 +511,346 @@ static long dynamic_lights_sources(
 	return count;
 }
 
+/* ---------- the lights the lightmap baked, lit live
+
+A light tag has a radiosity intensity and colour (0xD4, 0xD8) that the game
+never reads: the lightmap tool's. The lights placed with the level's objects
+(a50's floodlights on their stands, the light fixtures' and scenery's lights
+at their markers) that have them were baked into the lightmap as spot or
+point lights, cone as the tag's (its runtime cosines); in play most are a
+lens flare alone (their datum not flagged dynamic: no light drawn). A level
+the ray-traced lighting lights live (lt_lights_real_sky: its lightmap
+dropped) would lose them; so there each becomes a light of the frame (after
+the game's and the own lights, in the room they leave): at the light's
+place along its forward, its cone the tag's (the pass's cone_ramp between
+the falloff and cutoff cosines), its power the radiosity colour
+(linearized keeping its luminance, lt_light_colour.h) x intensity (the
+lightmap tool's irradiance a unit away on its axis) x LT_TOOL_K, the tool's
+unit as every radiosity source's (lt_lights.c takes the colour to linear,
+color^2.2 x its kind's k, so the colour is sent as that power's root). Its
+reach: where its light on axis falls to DYNAMIC_LIGHTS_BAKED_LEAST. A light
+the game draws (flagged dynamic) is the game's already. Lit with the
+lightmap (the setting off, or a level that keeps its lightmap), none: the
+bake has them. The object a light is on gives no object lamps then
+(world_rt.c: its lens's glow is that light, seen). The same rule takes
+every light the bake had (tools/rt2_lightdata_audit.py lists them for each
+level): a point (no cone) as a spot whose cone is the whole sphere; one the
+game makes no datum for (neither dynamic nor with a lens flare) from its
+object's attachment; none in a BSP whose lamps are the per-BSP solve from the bake
+(lt_emitters_fitted, the check), which holds their light already. */
+
+/* (the k is the tool's unit, lt_light_colour.h's LT_TOOL_K: checked, not
+fitted, on a50's floodlights (levels\a50\devices\light_ground's "light
+ground spot": radiosity 1.8 white), whose pools on the back walls the old
+fit against the classic's lightmap (0.446 with the colour taken linear
+after it) gave 0.617 of power, the tool's unit 0.573) */
+/* the light on axis (linear irradiance) where a light's reach ends, and the
+reach's bounds (world units) */
+#define DYNAMIC_LIGHTS_BAKED_LEAST 0.0005f
+#define DYNAMIC_LIGHTS_BAKED_REACH_LEAST 2.0f
+#define DYNAMIC_LIGHTS_BAKED_REACH_MOST 60.0f
+/* drawn while its reach comes this near the camera */
+#define DYNAMIC_LIGHTS_BAKED_RANGE 40.0f
+/* (lt_lights.c's k for a spot, and for a point, which it multiplies the
+colour's linear by: a point's from its reach, so the baked lights are
+spots, a point one a spot with no cone) */
+#define DYNAMIC_LIGHTS_BAKED_SPOT_K 1.009f
+#define DYNAMIC_LIGHTS_BAKED_OBJECTS MAXIMUM_LIGHTS_PER_WINDOW
+
+/* (object_lights.c's light_datum, as far as its intensity scale) */
+struct dynamic_lights_light_datum
+{
+	struct datum_header header;
+	word flags;
+	long definition_index;
+	long rasterizer_light_index;
+	long marker;
+	long cluster_reference;
+	real_rgb_color color;
+	byte reserved20[0xC];
+	long object_index;
+	real_point3d position;
+	real_vector3d forward;
+	real_vector3d up;
+	real radius;
+	long parent_light_index;
+};
+/* (the light tag's, rt_lights_materials.c's rtlm_light_definition) */
+#define DYNAMIC_LIGHTS_TAG_COSINE_FALLOFF 0x1C
+#define DYNAMIC_LIGHTS_TAG_COSINE_CUTOFF 0x20
+#define DYNAMIC_LIGHTS_TAG_RADIOSITY_INTENSITY 0xD4
+#define DYNAMIC_LIGHTS_TAG_RADIOSITY_COLOR 0xD8
+#define DYNAMIC_LIGHTS_LIGHT_TAG 0x6C696768 /* 'ligh' */
+extern struct data_array *light_data;
+
+/* the objects the frame's baked lights are on */
+static long dynamic_lights_baked_objects[DYNAMIC_LIGHTS_BAKED_OBJECTS];
+static int dynamic_lights_baked_object_count;
+
+/* whether the baked lights are lit live this frame (lt_lights_real_sky):
+not where the BSP's lamps are the per-BSP solve (lt_emitters_fitted, the
+check HALO_LT_EMITTERS=solved: c10's, d20's), whose lamps were fitted to the bake with
+these lights in it, until a solve takes them as sources it knows */
+static boolean dynamic_lights_baked_live(void)
+{
+	return lt_lights_pass_on() && lt_lights_real_sky() && !lt_emitters_fitted();
+}
+
+/* whether an object carries a light the lightmap baked, lit live (world_rt.c:
+its lamps, its lens's glow, are then none: the light is its light) */
+int dynamic_lights_fixture_lit(long id)
+{
+	int index;
+
+	if (id == NONE || !dynamic_lights_baked_live())
+		return FALSE;
+	for (index = 0; index < dynamic_lights_baked_object_count; index++)
+	{
+		if (dynamic_lights_baked_objects[index] == id)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* (the light tag's flags, bit 0 dynamic, and its lens flare's tag index:
+light_new makes a light datum only for a tag with either) */
+#define DYNAMIC_LIGHTS_TAG_FLAGS 0x0
+#define DYNAMIC_LIGHTS_TAG_LENS_FLARE_INDEX 0xB8
+/* a light with no cone (a point: its cutoff cosine -1) is a spot whose
+cone is the whole sphere, so every baked light takes the one rule, the
+spot's k: its cutoff cosine this, its falloff a hair inside */
+#define DYNAMIC_LIGHTS_BAKED_POINT_CUTOFF -1.0f
+/* the objects whose attachments may hold a baked light with no light
+datum: the static placements the lightmap tool baked (scenery, light
+fixtures, machines, controls) */
+#define DYNAMIC_LIGHTS_BAKED_OBJECT_MASK (_object_mask_scenery | _object_mask_device)
+
+/* a light tag's radiosity, the lightmap tool's: FALSE for one it did not
+bake (no radiosity intensity); its cone's cosines as the pass takes them
+(a point's the whole sphere) */
+static boolean dynamic_lights_baked_definition(char const *definition, float *intensity, real_rgb_color *color,
+	float *inner, float *outer)
+{
+	memcpy(intensity, definition + DYNAMIC_LIGHTS_TAG_RADIOSITY_INTENSITY, sizeof(*intensity));
+	memcpy(color, definition + DYNAMIC_LIGHTS_TAG_RADIOSITY_COLOR, sizeof(*color));
+	memcpy(inner, definition + DYNAMIC_LIGHTS_TAG_COSINE_FALLOFF, sizeof(*inner));
+	memcpy(outer, definition + DYNAMIC_LIGHTS_TAG_COSINE_CUTOFF, sizeof(*outer));
+	if (!(*intensity > 0.0f) || !(*intensity < 1.0e6f))
+		return FALSE;
+	if (!(*outer > -1.0f && *outer < 1.0f))
+		*outer = DYNAMIC_LIGHTS_BAKED_POINT_CUTOFF;
+	if (!(*inner > *outer + 0.001f) || *inner > 1.0f)
+		*inner = MIN(*outer + 0.001f, 1.0f);
+	return TRUE;
+}
+
+/* one baked light as a light of the frame (the a50 rule: colour x
+intensity x LT_TOOL_K, the colour linearized keeping its luminance, a
+spot of the tag's cone); the count
+after it */
+static long dynamic_lights_baked_add(long count, real_point3d const *position, real_vector3d const *forward,
+	float intensity, real_rgb_color const *color, float inner, float outer, long object_index,
+	unsigned long long key)
+{
+	struct halo_dynamic_light *out;
+	short clusters[MAXIMUM_CLUSTERS_PER_STRUCTURE];
+	short cluster_count;
+	struct location location;
+	real_vector3d to;
+	float colour[3], power[3], strongest, reach;
+	int channel;
+
+	if (count >= MAXIMUM_LIGHTS_PER_WINDOW)
+		return count;
+	colour[0] = color->red;
+	colour[1] = color->green;
+	colour[2] = color->blue;
+	lt_light_colour_tool(colour, power);
+	for (channel = 0; channel < 3; channel++)
+		power[channel] *= intensity * LT_TOOL_K;
+	strongest = MAX(power[0], MAX(power[1], power[2]));
+	if (!(strongest > 0.0f))
+		return count;
+	reach = sqrtf(strongest / DYNAMIC_LIGHTS_BAKED_LEAST);
+	reach = reach < DYNAMIC_LIGHTS_BAKED_REACH_LEAST ? DYNAMIC_LIGHTS_BAKED_REACH_LEAST :
+		reach > DYNAMIC_LIGHTS_BAKED_REACH_MOST ? DYNAMIC_LIGHTS_BAKED_REACH_MOST : reach;
+	vector_from_points3d(&render.camera.position, position, &to);
+	if (magnitude3d(&to) - reach > DYNAMIC_LIGHTS_BAKED_RANGE)
+		return count;
+	scenario_location_from_point(&location, (real_point3d *)position);
+	if (location.cluster_index == NONE)
+		return count;
+	cluster_count = door_portals_clusters_in_sphere(location.cluster_index, (real_point3d *)position, reach,
+		MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
+	out = &dynamic_lights.lights[count];
+	out->position[0] = position->x;
+	out->position[1] = position->y;
+	out->position[2] = position->z;
+	out->radius = reach;
+	/* (lt_lights.c takes the colour to linear and by the spot's k) */
+	for (channel = 0; channel < 3; channel++)
+		out->color[channel] = lt_image_encoded(power[channel] / DYNAMIC_LIGHTS_BAKED_SPOT_K);
+	out->axis[0] = forward->i;
+	out->axis[1] = forward->j;
+	out->axis[2] = forward->k;
+	/* (its cone as an own light's: scale (cos - outer), offset -scale
+	outer; a point's the whole sphere, so the pass takes it as a spot, the
+	spot's k, not a point's k from its reach) */
+	out->cone_scale = 1.0f / (inner - outer);
+	out->cone_offset = -out->cone_scale * outer;
+	out->flags = 0;
+	dynamic_lights.owners[count] = 0;
+	dynamic_lights.objects[count] = object_index;
+	dynamic_lights.keys[count] = key;
+	dynamic_lights.baked[count] = FALSE;
+	dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+	/* (the object it is on: its lamps, its lens's glow, are this light now;
+	one out of range keeps its lamps) */
+	if (object_index != NONE && dynamic_lights_baked_object_count < DYNAMIC_LIGHTS_BAKED_OBJECTS)
+		dynamic_lights_baked_objects[dynamic_lights_baked_object_count++] = object_index;
+	return count + 1;
+}
+
+/* the baked lights the game makes no light datum for (light_new: a tag
+neither dynamic nor with a lens flare; b30's and c10's "generic light"
+fixtures, the consoles' holo lights), from the placed objects' attachments,
+at the attachment's first marker as light_new's would be */
+static unsigned char dynamic_lights_datumless_known[0x10000]; /* 0 unknown, 1 none, 2 some */
+static void const *dynamic_lights_datumless_scenario;
+
+static boolean dynamic_lights_datumless_attachment(struct object_attachment_definition const *attachment)
+{
+	char const *definition;
+	long lens_flare;
+	unsigned long flags;
+
+	if (attachment->type.index == NONE || attachment->type.group_tag != DYNAMIC_LIGHTS_LIGHT_TAG)
+		return FALSE;
+	definition = (char const *)tag_get(DYNAMIC_LIGHTS_LIGHT_TAG, attachment->type.index);
+	if (!definition)
+		return FALSE;
+	memcpy(&flags, definition + DYNAMIC_LIGHTS_TAG_FLAGS, sizeof(flags));
+	memcpy(&lens_flare, definition + DYNAMIC_LIGHTS_TAG_LENS_FLARE_INDEX, sizeof(lens_flare));
+	return !TEST_FLAG(flags, 0) && lens_flare == NONE;
+}
+
+static long dynamic_lights_datumless(long count)
+{
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	if (dynamic_lights_datumless_scenario != (void const *)global_scenario_try_and_get())
+	{
+		dynamic_lights_datumless_scenario = (void const *)global_scenario_try_and_get();
+		memset(dynamic_lights_datumless_known, 0, sizeof(dynamic_lights_datumless_known));
+	}
+	object_iterator_new(&iterator, DYNAMIC_LIGHTS_BAKED_OBJECT_MASK, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		long definition_index = object->definition_index;
+		unsigned char *known = &dynamic_lights_datumless_known[definition_index & 0xFFFF];
+		struct object_definition const *definition;
+		long attachment_index;
+
+		if (*known == 1)
+			continue;
+		definition = (struct object_definition const *)tag_get(OBJECT_DEFINITION_TAG, definition_index);
+		if (!definition)
+			continue;
+		if (*known == 0)
+		{
+			*known = 1;
+			for (attachment_index = 0; attachment_index < definition->object.attachments.count &&
+				attachment_index < MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT; attachment_index++)
+			{
+				struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+					&definition->object.attachments, attachment_index, struct object_attachment_definition);
+				char const *light;
+				float intensity, inner, outer;
+				real_rgb_color color;
+
+				if (!dynamic_lights_datumless_attachment(attachment))
+					continue;
+				light = (char const *)tag_get(DYNAMIC_LIGHTS_LIGHT_TAG, attachment->type.index);
+				if (dynamic_lights_baked_definition(light, &intensity, &color, &inner, &outer))
+					*known = 2;
+			}
+			if (*known == 1)
+				continue;
+		}
+		for (attachment_index = 0; attachment_index < definition->object.attachments.count &&
+			attachment_index < MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT; attachment_index++)
+		{
+			struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+				&definition->object.attachments, attachment_index, struct object_attachment_definition);
+			struct object_marker marker;
+			float intensity, inner, outer;
+			real_rgb_color color;
+			long object_index = iterator.index;
+
+			if (!dynamic_lights_datumless_attachment(attachment) ||
+				!dynamic_lights_baked_definition((char const *)tag_get(DYNAMIC_LIGHTS_LIGHT_TAG, attachment->type.index),
+					&intensity, &color, &inner, &outer))
+				continue;
+			object_get_marker_by_name(object_index, attachment->marker_name, &marker, 1);
+			count = dynamic_lights_baked_add(count, &marker.matrix.position, &marker.matrix.forward, intensity, &color,
+				inner, outer, object_index, ((unsigned long long)XGPU_LT_LIGHT_SOURCE_FIXTURE << 56) |
+				((unsigned long long)(attachment_index + 1) << 40) | ((unsigned long long)(unsigned long)object_index & 0xffffffffull));
+		}
+	}
+	return count;
+}
+
+static long dynamic_lights_fixtures(
+	long count)
+{
+	static void const *logged_scenario;
+	struct data_iterator iterator;
+	struct dynamic_lights_light_datum const *light;
+	boolean logging = FALSE;
+
+	dynamic_lights_baked_object_count = 0;
+	if (!dynamic_lights_baked_live() || !light_data)
+		return count;
+	/* (debug.dynamic_lights_log: each one, once a map) */
+	if (logged_scenario != (void const *)global_scenario_try_and_get())
+	{
+		logged_scenario = global_scenario_try_and_get();
+		logging = config_boolean("debug.dynamic_lights_log") != 0;
+	}
+	data_iterator_new(&iterator, light_data);
+	while ((light = (struct dynamic_lights_light_datum const *)data_iterator_next(&iterator)) != NULL)
+	{
+		char const *definition = (char const *)tag_get(DYNAMIC_LIGHTS_LIGHT_TAG, light->definition_index);
+		real_rgb_color color;
+		float intensity, inner, outer;
+
+		if (!definition)
+			continue;
+		if (!dynamic_lights_baked_definition(definition, &intensity, &color, &inner, &outer))
+			continue;
+		if (logging)
+			platform_log("dynamic lights: baked light %s (%08lx, flags %x, object %08lx type %d) at %.2f %.2f %.2f "
+				"forward %.2f %.2f %.2f: radiosity %.3f x %.3f %.3f %.3f, cone %.3f %.3f, radius %.2f",
+				tag_get_name(light->definition_index), (unsigned long)iterator.datum_index, (unsigned)light->flags,
+				(unsigned long)light->object_index, light->object_index != NONE && object_try_and_get(light->object_index) ?
+				(int)((struct object_datum *)object_try_and_get(light->object_index))->object.type : -1,
+				(double)light->position.x, (double)light->position.y, (double)light->position.z,
+				(double)light->forward.i, (double)light->forward.j, (double)light->forward.k, (double)intensity,
+				(double)color.red, (double)color.green, (double)color.blue, (double)inner, (double)outer,
+				(double)light->radius);
+		/* (one the game draws: the game's light already) */
+		if (TEST_FLAG(light->flags, 0) || light->parent_light_index != NONE)
+			continue;
+		count = dynamic_lights_baked_add(count, &light->position, &light->forward, intensity, &color, inner, outer,
+			light->object_index, ((unsigned long long)XGPU_LT_LIGHT_SOURCE_FIXTURE << 56) |
+			((unsigned long long)(unsigned long)iterator.datum_index & 0xffffffffull));
+	}
+	return dynamic_lights_datumless(count);
+}
+
 static void dynamic_lights_shadowed(long count);
+static void dynamic_lights_flashlights(long count);
 long dynamic_lights_bounce(struct halo_dynamic_light *lights, long count);
 
 /* the frame's lights (rasterizer_lights, as lights_preprocess_scene
@@ -484,6 +864,7 @@ void dynamic_lights_submit(
 	real_vector3d right;
 	float camera[3], right_axis[3], up_axis[3];
 	long logged = 0;
+	boolean unlit;
 
 	dynamic_lights.frame++;
 	for (light_index = 0; light_index < count; light_index++)
@@ -510,11 +891,13 @@ void dynamic_lights_submit(
 		out->cone_scale = dynamic_lights.cone_scale[light_index];
 		out->cone_offset = dynamic_lights.cone_offset[light_index];
 		out->flags = dynamic_lights.flags[light_index];
-		/* (the flashlight on the models it lights, as bright as the game's
-		model lighting has it: the enhanced lights' falloff fades out
+		/* (classic: the flashlight on the models it lights, as bright as the
+		game's model lighting has it: the enhanced lights' falloff fades out
 		toward the radius, where the game's spotlight is near its full
-		strength; its gel lights the structure in the game's own pass) */
-		if ((out->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && (out->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+		strength; its gel lights the structure in the game's own pass. The
+		ray-traced lighting's light model lights it through its gel instead) */
+		if ((out->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && (out->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY) &&
+			!lt_lights_pass_on())
 		{
 			out->radius *= DYNAMIC_LIGHTS_FLASHLIGHT_REACH;
 			out->color[0] *= DYNAMIC_LIGHTS_FLASHLIGHT_BRIGHTNESS;
@@ -567,11 +950,33 @@ void dynamic_lights_submit(
 			dynamic_lights.cluster_masks[cluster][light_index >> 5] |= 1u << (light_index & 31);
 	}
 	dynamic_lights_world();
-	total = dynamic_lights_sources(dynamic_lights_copies(count));
+	/* (a map's preparation's pass lit by none of the renderer's lights: none
+	of the port's own lights or the bounce's either, so that its draws are
+	those of play no light reaches, the models' and the structure's drawn
+	without the lights' loop: render_enumerate_unlit) */
+	unlit = render_enumerate_unlit();
+	total = dynamic_lights_copies(count);
+	if (!unlit)
+		total = dynamic_lights_fixtures(dynamic_lights_sources(total));
 	dynamic_lights_shadowed(total);
+	if (lt_lights_pass_on())
+		dynamic_lights_flashlights(count);
+	/* (the light-transport pass's list: every light as drawn, by its key, lt_lights.c) */
+	lt_lights_frame(dynamic_lights.lights, dynamic_lights.keys, dynamic_lights.objects, dynamic_lights.owners,
+		dynamic_lights.baked, count, total);
 	memset(dynamic_lights.keys, 0, sizeof(dynamic_lights.keys));
 	memset(dynamic_lights.baked, 0, sizeof(dynamic_lights.baked));
-	total = dynamic_lights_bounce(dynamic_lights.lights, total); /* (dynamic_lights_bounce.c) */
+	if (!unlit)
+		total = dynamic_lights_bounce(dynamic_lights.lights, total); /* (dynamic_lights_bounce.c) */
+	/* (every light's falloff on the structure: the game's distance
+	attenuation, as its gel pass samples it, xgpu.h) */
+	if (lt_lights_pass_on())
+	{
+		void const *attenuation = NULL;
+
+		rasterizer_environment_port_gel_textures(NONE, NULL, &attenuation);
+		halo_dynamic_lights_attenuation(attenuation);
+	}
 	halo_dynamic_lights_set(dynamic_lights.lights, (int)total, camera, right_axis, up_axis,
 		(unsigned int const (*)[4])dynamic_lights.cluster_masks);
 	memset(dynamic_lights.cluster_masks, 0, sizeof(dynamic_lights.cluster_masks));
@@ -727,13 +1132,9 @@ docs/dynamic-shadows-plan.md, stage 1: of the frame's lights as they go to
 the renderer (the game's, their copies and the port's own), at most
 HALO_DYNAMIC_LIGHTS_SHADOWED cast shadows, those whose shadows show:
 
-- a flashlight that is on, always (the first slot: a unit's own light, its
-  cone on what it points at), once the structure's light from it, its
-  gel's in the game's own pass, reads the shadows; until then it lights
-  only the models here, and casts none (its trace, out to its reach on
-  every pixel, cost 2 ms a frame at 1080p on a Radeon 8060S for a shadow
-  seen on the models alone);
-- else a light that reaches SHADOWED_LEAST_RADIUS or more and has lasted
+- not a flashlight: it casts its own, by its own map, on every surface
+  (dynamic_lights_flashlights, below);
+- a light that reaches SHADOWED_LEAST_RADIUS or more and has lasted
   SHADOWED_LEAST_AGE (an explosion, a fire, a lamp, a large charged shot,
   the port's own larger lights). A plasma bolt, a needle or a muzzle flash
   reaches 1.5 to 2 world units for a few frames: its shadow is a speck on
@@ -749,23 +1150,20 @@ HALO_DYNAMIC_LIGHTS_SHADOWED cast shadows, those whose shadows show:
   alike).
 
 None qualifying, none is chosen and the renderer draws no pass. Each with
-its disk's radius, the size of what glows (a projectile's small, a
-flashlight's a point at the weapon; an explosion's or a fire's larger, by
-its reach), and its owner, whose collision meshes the rays leave out (a
-flashlight's unit). The renderer traces them by ray queries where it has
+its disk's radius, the size of what glows (a projectile's small; an
+explosion's or a fire's larger, by its reach), and its owner, whose
+collision meshes the rays leave out. The renderer traces them by ray queries where it has
 them (xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED); none where the setting is off
 (and with HALO_LIGHT_SHADOWS_OFF=1, for measuring). */
 #define SHADOWED_DISK_PROJECTILE 0.05f
-#define SHADOWED_DISK_FLASHLIGHT 0.03f
 #define SHADOWED_DISK_SCALE 0.05f
 #define SHADOWED_DISK_LEAST 0.1f
 #define SHADOWED_DISK_MOST 0.5f
 /* (world units; seconds of game time; how much more a light chosen last
-frame counts; a flashlight's score past any other's) */
+frame counts) */
 #define SHADOWED_LEAST_RADIUS 3.0f
 #define SHADOWED_LEAST_AGE 0.1f
 #define SHADOWED_KEEP 1.5f
-#define SHADOWED_FLASHLIGHT_SCORE 1000.0f
 
 /* the lights that qualified last frame, by key, and since when (seconds);
 those chosen */
@@ -798,14 +1196,14 @@ static int dynamic_lights_shadow_pick(struct halo_dynamic_light const *lights, u
 	{
 		struct halo_dynamic_light const *light = &lights[light_index];
 		real intensity = MAX(light->color[0], MAX(light->color[1], light->color[2]));
-		boolean flashlight = (light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) != 0;
 		unsigned long long key = keys[light_index];
 		real_point3d position;
 		real score, since = now;
 
-		if (!(light->radius > 0.0f) || !(intensity > 0.0f) || (light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+		if (!(light->radius > 0.0f) || !(intensity > 0.0f) ||
+			(light->flags & (HALO_DYNAMIC_LIGHT_MODELS_ONLY | HALO_DYNAMIC_LIGHT_FLASHLIGHT)))
 			continue;
-		if (!flashlight && (light->radius < SHADOWED_LEAST_RADIUS || baked[light_index]))
+		if (light->radius < SHADOWED_LEAST_RADIUS || baked[light_index])
 			continue;
 		/* (how long it has lasted: since it first qualified) */
 		if (key)
@@ -824,7 +1222,7 @@ static int dynamic_lights_shadow_pick(struct halo_dynamic_light const *lights, u
 				shadowed_history.seen[next][shadowed_history.seen_count[next]++].since = since;
 			}
 		}
-		if (!flashlight && now - since < SHADOWED_LEAST_AGE)
+		if (now - since < SHADOWED_LEAST_AGE)
 			continue;
 		position.x = light->position[0];
 		position.y = light->position[1];
@@ -838,8 +1236,6 @@ static int dynamic_lights_shadow_pick(struct halo_dynamic_light const *lights, u
 				break;
 			}
 		}
-		if (flashlight)
-			score += SHADOWED_FLASHLIGHT_SCORE;
 		/* (kept the highest first; the earlier among equals) */
 		for (slot = chosen; slot > 0 && scores[slot - 1] < score; slot--)
 		{
@@ -891,8 +1287,7 @@ static void dynamic_lights_shadowed(long count)
 		struct halo_dynamic_light const *light = &dynamic_lights.lights[indices[slot]];
 		real disk = light->radius * SHADOWED_DISK_SCALE;
 
-		disks[slot] = (light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) ? SHADOWED_DISK_FLASHLIGHT :
-			(light->flags & HALO_DYNAMIC_LIGHT_PROJECTILE) ? SHADOWED_DISK_PROJECTILE :
+		disks[slot] = (light->flags & HALO_DYNAMIC_LIGHT_PROJECTILE) ? SHADOWED_DISK_PROJECTILE :
 			disk < SHADOWED_DISK_LEAST ? SHADOWED_DISK_LEAST : disk > SHADOWED_DISK_MOST ? SHADOWED_DISK_MOST : disk;
 		owners[slot] = dynamic_lights.owners[indices[slot]];
 	}
@@ -952,4 +1347,157 @@ static void dynamic_lights_shadowed(long count)
 			dynamic_lights.frame, chosen, indices[0], (double)disks[0], owners[0]);
 	}
 	halo_dynamic_lights_shadowed(indices, disks, owners, chosen);
+}
+
+/* ---------- the enhanced flashlight (xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT)
+
+A unit's flashlight lights the structure, the models and the first-person
+view in the renderer's one loop of the lights, through its own gel as the
+game's gel pass projects it (rasterizer_environment_port_gel: its beam, up
+and left as the pass has them, its functions turned), with the game's own
+distance falloff, and the flashlight of the view, the one nearest its
+camera, casts its shadow: one shadow map in the gel's frame, a ray a texel
+from the light through the ray-traced scene where the GPU has ray queries,
+its wearer, its own first-person weapon and hands, and its own body left
+out. The game puts its light on the view's own axis, behind the eye
+(first_person_weapon_center_flashlight): its gel is projected from there,
+as the game's pass projects it, but a shadow cast from there is always
+hidden behind what casts it, so its shadows are cast from its lamp on the
+weapon in hand, at its barrel (first_person_weapon_flashlight_lamp), below
+and beside the eye, where a shadow shows beside what casts it. With
+HALO_FLASHLIGHT_SHADOWS_OFF=1 (measuring) it casts none. */
+
+/* (frames: a flashlight seen this recently keeps the ray-traced scene
+made each frame, world_ao.c) */
+#define FLASHLIGHT_SCENE_KEEP 60
+
+static struct
+{
+	unsigned long seen_frame;
+	boolean seen;
+	long gel_index;
+	unsigned long gel_frame;
+	boolean gel_result;
+} flashlight;
+
+/* object_lights.c's light_port_lights_structure: the flashlight's gel (a
+bitmap group) could be made the renderer's, so the enhanced lights light
+the structure with it (the game's gel pass leaves it out) */
+boolean dynamic_lights_flashlight_gel(long gel_bitmap_group_index)
+{
+	void const *gel = NULL, *attenuation = NULL;
+
+	if (gel_bitmap_group_index == NONE)
+		return FALSE;
+	if (flashlight.gel_index == gel_bitmap_group_index && flashlight.gel_frame == dynamic_lights.frame &&
+		flashlight.gel_frame)
+		return flashlight.gel_result;
+	rasterizer_environment_port_gel_textures(gel_bitmap_group_index, &gel, &attenuation);
+	flashlight.gel_index = gel_bitmap_group_index;
+	flashlight.gel_frame = dynamic_lights.frame;
+	flashlight.gel_result = gel && halo_dynamic_lights_gel(gel, attenuation);
+	return flashlight.gel_result;
+}
+
+/* whether the flashlight casts its shadow: enhanced, with ray queries, a
+flashlight seen lately; world_ao.c makes the ray-traced scene each frame
+then */
+int dynamic_lights_flashlight_shadows_on(void)
+{
+	static int off = -1;
+
+	if (off < 0)
+		off = getenv("HALO_FLASHLIGHT_SHADOWS_OFF") && strcmp(getenv("HALO_FLASHLIGHT_SHADOWS_OFF"), "0") ? 1 : 0;
+	return !off && lt_lights_pass_on() && flashlight.seen && dynamic_lights.frame - flashlight.seen_frame <= FLASHLIGHT_SCENE_KEEP &&
+		halo_dynamic_lights_enhanced() && halo_world_ao_ray_queries();
+}
+
+static void dynamic_lights_flashlights(long count)
+{
+	struct halo_flashlight flashlights[HALO_DYNAMIC_LIGHTS_FLASHLIGHTS];
+	real nearest = 0.0f;
+	int used = 0, slot, shadowed = -1;
+	long light_index;
+
+	for (light_index = 0; light_index < count && used < HALO_DYNAMIC_LIGHTS_FLASHLIGHTS; light_index++)
+	{
+		struct halo_dynamic_light const *light = &dynamic_lights.lights[light_index];
+		struct halo_flashlight *out = &flashlights[used];
+		real_vector3d forward, up, left;
+		real dx, dy, dz, distance;
+
+		if (!(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) || (light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY) ||
+			!rasterizer_environment_port_gel(light_index, &forward, &up, &left, NULL, NULL))
+			continue;
+		out->light = (int)light_index;
+		out->forward[0] = forward.i;
+		out->forward[1] = forward.j;
+		out->forward[2] = forward.k;
+		out->up[0] = up.i;
+		out->up[1] = up.j;
+		out->up[2] = up.k;
+		out->left[0] = left.i;
+		out->left[1] = left.j;
+		out->left[2] = left.k;
+		out->shadowed = 0;
+		out->owner = dynamic_lights.owners[light_index];
+		out->lamp[0] = light->position[0];
+		out->lamp[1] = light->position[1];
+		out->lamp[2] = light->position[2];
+		/* (its shadows from its lamp on the weapon in hand) */
+		{
+			real_point3d lamp;
+
+			if (dynamic_lights.objects[light_index] != NONE &&
+				first_person_weapon_flashlight_lamp(dynamic_lights.objects[light_index], &lamp))
+			{
+				out->lamp[0] = lamp.x;
+				out->lamp[1] = lamp.y;
+				out->lamp[2] = lamp.z;
+			}
+		}
+		dx = light->position[0] - render.camera.position.x;
+		dy = light->position[1] - render.camera.position.y;
+		dz = light->position[2] - render.camera.position.z;
+		distance = dx * dx + dy * dy + dz * dz;
+		if (shadowed < 0 || distance < nearest)
+		{
+			shadowed = used;
+			nearest = distance;
+		}
+		used++;
+	}
+	if (used)
+	{
+		flashlight.seen = TRUE;
+		flashlight.seen_frame = dynamic_lights.frame;
+	}
+	/* (the view's own casts its shadow, the frame's ray-traced scene made
+	for it first) */
+	if (shadowed >= 0 && dynamic_lights_flashlight_shadows_on() && world_ao_rt_scene_ready())
+	{
+		world_ao_rt_frame();
+		flashlights[shadowed].shadowed = 1;
+	}
+	for (slot = 0; slot < used && !(dynamic_lights.frame % 72) && config_boolean("debug.dynamic_lights_log"); slot++)
+	{
+		real lamp_x = flashlights[slot].lamp[0] - render.camera.position.x;
+		real lamp_y = flashlights[slot].lamp[1] - render.camera.position.y;
+		real lamp_z = flashlights[slot].lamp[2] - render.camera.position.z;
+
+		platform_log("dynamic lights: frame %lu: flashlight %d (light %d) at %.3f %.3f %.3f (camera %.3f %.3f %.3f) "
+			"lamp %.3f from the eye, %.3f along the view, forward %.2f %.2f %.2f up %.2f %.2f %.2f%s owner %lu",
+			dynamic_lights.frame, slot, flashlights[slot].light,
+			(double)dynamic_lights.lights[flashlights[slot].light].position[0],
+			(double)dynamic_lights.lights[flashlights[slot].light].position[1],
+			(double)dynamic_lights.lights[flashlights[slot].light].position[2], (double)render.camera.position.x,
+			(double)render.camera.position.y, (double)render.camera.position.z,
+			(double)square_root(lamp_x * lamp_x + lamp_y * lamp_y + lamp_z * lamp_z),
+			(double)(lamp_x * render.camera.forward.i + lamp_y * render.camera.forward.j + lamp_z * render.camera.forward.k),
+			(double)flashlights[slot].forward[0],
+			(double)flashlights[slot].forward[1], (double)flashlights[slot].forward[2], (double)flashlights[slot].up[0],
+			(double)flashlights[slot].up[1], (double)flashlights[slot].up[2], flashlights[slot].shadowed ? " shadowed" : "",
+			flashlights[slot].owner);
+	}
+	halo_dynamic_lights_flashlights(flashlights, used);
 }

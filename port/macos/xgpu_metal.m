@@ -537,7 +537,11 @@ static void completed_update(uint64_t serial)
 		metal.completed = serial;
 	pthread_cond_broadcast(&metal.completed_condition);
 	pthread_mutex_unlock(&metal.completed_lock);
-	host_render_stream_gpu_completed();
+	/* (the stream's fences are these serials, xgpu_metal_fence: the frames
+	up to it retired now, from this thread, so that the game's next frame
+	waits for the GPU alone, and display.low_latency's start in time for the
+	GPU knows when it finished each, host_metal.m's host_metal_vsync) */
+	host_render_stream_gpu_passed(serial);
 }
 
 uint64_t xgpu_metal_frame_completed(void)

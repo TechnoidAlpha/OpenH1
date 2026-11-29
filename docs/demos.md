@@ -24,7 +24,9 @@ it is never deleted, nor counted.
 `halo --demo <file>` (or `demo.play`) plays one: its map loads at its
 difficulty and its game plays as it was recorded. Nothing of the player's
 own saved games is read or written meanwhile (their checkpoint, their last
-level). With `debug.demo_quit` the game quits when the demo ends, for tests.
+level). With `debug.demo_quit` the game quits when the demo ends, for tests;
+with `debug.demo_stop` at that second of it (`tools/demo_to_recording.py`: a play-test
+report's moment as a render recording, from its session's demo).
 
 ## What a demo holds, and why
 
@@ -253,6 +255,12 @@ G records' network game), so that Host Controls' change of it during the
 game plays back too. Nothing a machine's drawing settings
 choose (the graphics preset's drawing, the first-person legs, the field of
 view) reaches the game state.
+
+A demo that began after its map's first tick (a saved game or checkpoint
+loaded: Continue) starts as a saved game is loaded, its loading's procedures
+run; written over as it was, without them, what they keep outside the game
+state stayed the freshly loaded map's, and the playback held at its first
+tick in the map's opening cutscene.
 
 A demo of an earlier format is refused with its format's number ("a demo
 of format 2, which this build does not play"). A block cut short (the game

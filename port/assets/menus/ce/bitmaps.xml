@@ -425,6 +425,9 @@
 	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/weapon_position/header_weapon_position">
 		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/weapon_position/header_weapon_position.png" width="512" height="64"/>
 	</bitmap>
+	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/experimental/header_experimental">
+		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/experimental/header_experimental.png" width="512" height="64"/>
+	</bitmap>
 	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/header_frame_rate">
 		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/header_frame_rate.png" width="512" height="64"/>
 	</bitmap>

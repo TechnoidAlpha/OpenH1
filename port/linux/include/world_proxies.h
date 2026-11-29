@@ -49,6 +49,10 @@ struct world_proxy_shape
 {
 	short kind; /* world_proxy_kind */
 	short node_index; /* the node it rides on (-1: the object's root) */
+	/* the node's collision permutation it is of: the object has it while
+	that node's is this one (world_proxies_source_permutations; a Jackal's
+	shield up, 0, or off, 1) */
+	short permutation;
 	/* sphere: a (centre), radius; capsule: a, b (its segment's ends),
 	radius; box: a (centre), axes[0..2] (its half extents along each, in
 	the node's space), radius unused */
@@ -105,6 +109,13 @@ and its pages hold (world_sdf.h's world_sdf_scenery_baked): its draws take
 none of the field, which holds its own geometry
 (port/linux/game/world_proxies_game.c, which reads the object) */
 int world_proxies_source_baked(long id);
+/* whether an object is a static scenery placement of the level, field or
+no field (world_sdf.h's world_sdf_scenery_lightmapped): the level's
+lightmaps hold its shadows */
+int world_proxies_source_lightmapped(long id);
+/* the sky in view's outdoor ambient radiosity power (0 none: an interior's
+bake, lit by its emitters and their bounce alone) */
+float world_proxies_source_sky_outdoor(void);
 /* whether a static scenery placement's own geometry is in the field: its
 definition has collision geometry, which the bake folds in (world_sdf.c's
 sdf_scenery_copy). A shrub's or a fern's has none: the field does not hold

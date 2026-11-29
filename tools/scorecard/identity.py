@@ -71,7 +71,7 @@ REPEAT_DUMP = "1"
 
 def play(name, folder, game, map_path, slot, trace=None):
     """the scenario played at 30 Hz in folder, its determinism log written there: for its seconds of the slice,
-    then stopped"""
+    where it stops itself (runner.stopped)"""
     map_name, input, cues, seconds = SCENARIOS[name]
     if folder.exists():
         shutil.rmtree(folder)
@@ -80,9 +80,10 @@ def play(name, folder, game, map_path, slot, trace=None):
     runner.prepare(folder)
     process = runner.launch(folder, input, *runner.addresses(slot), "log", init="map_name custom_maps\\void\n",
                             game=game, HALO_FIXED_STEP="1", HALO_SIM_RATE="30", HALO_DETERMINISM_LOG=LOG,
-                            **runner.cue_settings(cues, 1), **(trace or {}))
+                            **runner.cue_settings(cues, 1, seconds), **(trace or {}))
     try:
         start = runner.play_slice(folder / "game.log", seconds, [process])
+        runner.stopped(process)
     finally:
         process.kill()
         process.wait()

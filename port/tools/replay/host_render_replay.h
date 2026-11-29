@@ -42,6 +42,11 @@ each on standard output (the log on standard error):
 		"inline":true)
 	{"cmd":"cost","n":N,"repeats":R,"draws":[..]}  (or "all":true, "top":K;
 		"cpu":true: the CPU's time too)
+	{"cmd":"hold","n":N,"frames":F,"shots":[1,30,120],"dir":"<folder>",
+		"linear":true}  (or "inline":true, "reset":true, "image":"qoi")
+	{"cmd":"reload","dir":"<folder>"}  (debug: the backend's kernels
+		from the folder's SPIR-V files from the next play; "dir" left
+		out, the folder already read again)
 
 cost: frame N's GPU time, the frame's and its passes' (the backend's
 timestamps at their boundaries) and its draws' (the frame played again with
@@ -55,6 +60,13 @@ records of a draw: those after the draw before it, to it), the backend's
 calls of its driver among it (their time and count, by kind), each draw's,
 pass's and record type's, the median of R plays without the GPU's
 timestamps (and R more with the driver's calls watched).
+
+hold: frame N played exactly, then again where it is F - 1 times more as
+though the world stood still: the reprojection the identity (the previous
+camera and constants the frame's own), the frame's number (the noise of
+the ray-traced passes) advancing a play; the shots' pictures (1 the frame
+as recorded), and with "linear" each as an OpenEXR file of half floats
+(the presented picture's linear light).
 
 A frame is played exactly: the frames before it are played first (from the
 recording's start again for one before the frame last played; those more
@@ -87,7 +99,7 @@ its record's kind and primitive.
 /* the service's protocol, in info's "protocol": raised when a request or a
 reply changes so that a client reading the old one would misread it (an
 added field does not raise it); docs/replay_protocol.md */
-#define HOST_RENDER_REPLAY_PROTOCOL 2
+#define HOST_RENDER_REPLAY_PROTOCOL 3
 
 /* the draws an ID buffer keeps for each pixel (pick's stack) */
 #define HOST_RENDER_REPLAY_ID_DEPTH 8
@@ -134,6 +146,18 @@ struct host_render_replay_cost
 	/* the backend's words on the measure's limits (or NULL) */
 	const char *note;
 };
+
+/* a backend's view of the last frame played (rt_view): fields floats a
+pixel, interleaved, rows from the top (values malloc'd, the caller's to
+free); names each field's */
+struct host_render_replay_view
+{
+	uint32_t width, height, fields;
+	const char *const *names;
+	float *values;
+};
+
+struct xgpu_stream_lt_light;
 
 struct host_render_replay_platform
 {
@@ -190,6 +214,29 @@ struct host_render_replay_platform
 	uint32_t call_kinds;
 	const char *const *call_kind_names;
 	void (*calls_watch)(uint64_t *ticks, uint64_t *counts);
+	/* Debug (NULL: none): the backend's own kernels read again from a
+	folder's files before the next frame it plays (the service's "reload":
+	Vulkan's light-transport pass, HALO_LT_SHADER_DIR); folder NULL: the
+	one it reads from already */
+	void (*shaders_reload)(const char *folder);
+	/* Debug (NULL: none): the backend's named view of the last frame it
+	played (the service's "rt_view": Vulkan's "denoise", the denoiser's
+	temporal stage, HALO_LT_DENOISE_PROBE); 1 on success. view_setting:
+	the VAR=value that turns that view on (it is drawn only then); NULL if
+	the backend has no such view */
+	int (*view_read)(const char *name, struct host_render_replay_view *view);
+	const char *(*view_setting)(const char *name);
+	/* Debug (NULL: none): the light pass's checkpoint (the service's
+	rt_checkpoint): what 1 keeps its state, 2 puts it back, 3 lets it go, at
+	the next frame's pre-pass; 0 asks nothing. Returns whether one is still
+	asked (2) and whether one is kept (1) */
+	int (*lt_checkpoint)(int what);
+	/* Debug (NULL: none): a light list (xgpu_stream.h's LT_LIGHTS records,
+	count of them, for window, the game's count of lists sent) handed to the
+	backend as though the stream had it: the light-list unit's
+	(HALO_LT_UNIT=<lt_lights_unit.so>: the list built again from the
+	recorded LT_INPUTS by the unit's code, port/linux/game/lt_lights_build.c) */
+	void (*lt_lights_take)(const struct xgpu_stream_lt_light *lights, uint32_t count, int window, uint32_t frame);
 };
 
 int host_render_replay_main(int argc, char *argv[], const struct host_render_replay_platform *platform);

@@ -6,7 +6,7 @@ the game (world_rt.h's world_rt_source_*): the loaded structure BSP's
 collision geometry, as world_scene.c fans it, and a definition's nodes'
 collision geometry (the first permutation's BSP of each collision node, the
 model's node of the same index, as the collision tests take them:
-collision_models.c) and its bounding sphere. With debug.rt_render_geometry,
+collision_models.c) and its bounding sphere. As drawn (debug.rt_render_geometry, by default),
 the render meshes too (docs/rt-plan/1-geometry.md): the structure's, its
 lightmaps' materials' surfaces over their compressed environment vertices,
 sorted by the material's shader into opaque, alpha-tested and transparent
@@ -29,6 +29,9 @@ nodes. Read only; render-only.
 #include "shaders/shaders.h"
 #include "scenario/scenario.h"
 #include "shaders/shader_definitions.h"
+#include "objects/objects.h"
+#include "game/game.h"
+#include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "bitmaps/bitmap_group.h"
@@ -38,15 +41,21 @@ nodes. Read only; render-only.
 #include "world_proxies_source.h"
 #include "world_rt.h"
 #include "world_scene.h"
+#include "../src/xgpu_coverage.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <xtl.h>
+
+void platform_log(const char *format, ...);
 
 /* (cache_files.c) */
 boolean tag_index_is_group(long tag_index, long group_tag);
 /* (mod_materials.c) a bitmap's mods' material maps (0 none) */
 void mod_materials_maps(long base_map_tag_index, unsigned int *normal_map, unsigned int *orm_map);
+/* (port/linux/src/xgpu_images.c) */
+unsigned long xgpu_image_serial(unsigned int image);
 
 /* ---------- constants */
 
@@ -55,6 +64,14 @@ enum
 	/* a shader's type (shaders.c's _shader_type_*) */
 	_world_rt_shader_type_environment = 3,
 	_world_rt_shader_type_model = 4,
+	_world_rt_shader_type_transparent_generic = 5,
+	_world_rt_shader_type_transparent_chicago = 6,
+	/* a transparent shader's flags and blend (rasterizer_xbox_transparent_
+	geometry.c's): alpha-tested, a decal, two-sided; alpha-blended */
+	_world_rt_shader_transparent_alpha_tested_bit = 0,
+	_world_rt_shader_transparent_decal_bit = 1,
+	_world_rt_shader_transparent_two_sided_bit = 2,
+	_world_rt_framebuffer_blend_alpha_blend = 0,
 	/* shader_environment's flags (rasterizer_xbox_environment.c's) */
 	_world_rt_shader_environment_alpha_tested_bit = 0,
 	_world_rt_shader_environment_bump_map_is_specular_mask_bit = 1,
@@ -89,7 +106,14 @@ struct world_rt_shader_model
 	struct shader shader;
 	word flags;
 	short type;
-	byte reserved2C[0x9C - 0x2C];
+	byte reserved2C[0x70 - 0x2C];
+	/* (its self-illumination: rasterizer_xbox_models.c's colour, its
+	animation's bounds) */
+	short self_illumination_color_source;
+	short self_illumination_animation_function;
+	real self_illumination_animation_period;
+	real_rgb_color self_illumination_lower, self_illumination_upper;
+	byte reserved90[0x9C - 0x90];
 	real map_u_scale, map_v_scale;
 	struct tag_reference base_map;
 	byte reservedB4[0xBC - 0xB4];
@@ -98,6 +122,80 @@ struct world_rt_shader_model
 	real detail_map_scale;
 	struct tag_reference detail_map;
 };
+
+/* (rasterizer_xbox_transparent_geometry.c's shader_transparent_generic and
+_chicago, the same to their maps; and each one's map: its scales and
+bitmap) */
+struct world_rt_shader_transparent
+{
+	struct shader shader;
+	byte numeric_counter_limit;
+	byte flags;
+	short type;
+	short framebuffer_blend_function;
+	byte reserved2E[0x54 - 0x2E];
+	struct tag_block maps;
+};
+
+struct world_rt_transparent_generic_map
+{
+	word flags;
+	word pad;
+	real map_u_scale, map_v_scale;
+	real map_u_offset, map_v_offset;
+	real map_rotation;
+	real mipmap_bias;
+	struct tag_reference map;
+	byte reserved2C[0x64 - 0x2C];
+};
+
+/* (a generic shader's stage, shader_transparent_generic_preprocessor.c's:
+its constant colours and its combiner's inputs and outputs, each one an
+index into the tag's lists, below) */
+struct world_rt_transparent_generic_stage
+{
+	word flags;
+	short pad02;
+	short constant_color0_animation_source;
+	short constant_color0_animation_function;
+	real constant_color0_animation_period;
+	real_argb_color constant_color0_lower, constant_color0_upper;
+	real_argb_color color1;
+	short color_inputs[4][2];
+	short color_output_AB, color_output_AB_function;
+	short color_output_CD, color_output_CD_function;
+	short color_output_AB_CD_mux_sum, color_output_mapping;
+	short alpha_inputs[4][2];
+	short alpha_output_A, alpha_output_B, alpha_output_C, alpha_output_mapping;
+};
+
+struct world_rt_shader_transparent_generic
+{
+	struct world_rt_shader_transparent transparent;
+	struct tag_block stages;
+};
+
+struct world_rt_transparent_chicago_map
+{
+	byte reserved00[0x54];
+	real map_u_scale, map_v_scale;
+	byte reserved5C[0x6C - 0x5C];
+	struct tag_reference map;
+	byte reserved7C[0xDC - 0x7C];
+};
+
+typedef char verify_world_rt_shader_transparent_maps[offsetof(struct world_rt_shader_transparent, maps) == 0x54 ? 1 : -1];
+typedef char verify_world_rt_shader_transparent_blend[
+	offsetof(struct world_rt_shader_transparent, framebuffer_blend_function) == 0x2C ? 1 : -1];
+typedef char verify_world_rt_transparent_generic_map[sizeof(struct world_rt_transparent_generic_map) == 0x64 ? 1 : -1];
+typedef char verify_world_rt_transparent_generic_map_map[
+	offsetof(struct world_rt_transparent_generic_map, map) == 0x1C ? 1 : -1];
+typedef char verify_world_rt_transparent_generic_stage[sizeof(struct world_rt_transparent_generic_stage) == 0x70 ? 1 : -1];
+typedef char verify_world_rt_transparent_generic_stage_inputs[
+	offsetof(struct world_rt_transparent_generic_stage, color_inputs) == 0x3C ? 1 : -1];
+typedef char verify_world_rt_shader_transparent_generic_stages[
+	offsetof(struct world_rt_shader_transparent_generic, stages) == 0x60 ? 1 : -1];
+typedef char verify_world_rt_transparent_chicago_map[sizeof(struct world_rt_transparent_chicago_map) == 0xDC ? 1 : -1];
 
 /* (rasterizer_geometry.c's environment_vertex_compressed) */
 struct environment_vertex_compressed_layout
@@ -113,6 +211,8 @@ typedef char verify_world_rt_shader_environment_detail_map[
 	offsetof(struct world_rt_shader_environment, primary_detail_map) == 0xB8 ? 1 : -1];
 typedef char verify_world_rt_shader_environment_bump_map[
 	offsetof(struct world_rt_shader_environment, bump_map) == 0x128 ? 1 : -1];
+typedef char verify_world_rt_shader_model_self_illumination[
+	offsetof(struct world_rt_shader_model, self_illumination_lower) == 0x78 ? 1 : -1];
 typedef char verify_world_rt_shader_model_base_map[offsetof(struct world_rt_shader_model, base_map) == 0xA4 ? 1 : -1];
 typedef char verify_world_rt_shader_model_multipurpose_map[
 	offsetof(struct world_rt_shader_model, multipurpose_map) == 0xBC ? 1 : -1];
@@ -186,6 +286,234 @@ static void map_of(struct tag_reference const *reference, struct world_rt_source
 	map->index = 0;
 }
 
+/* a transparent shader drawn as a cutout (a tree's leaves, a fence's
+card): shader_transparent_generic or _chicago, alpha-tested and blended
+by alpha, not a decal, with a first map; its first map's bitmap and
+scales into material (NULL: not one) */
+static boolean shader_cutout(struct shader const *shader, struct world_rt_source_material *material)
+{
+	struct world_rt_shader_transparent const *transparent = (void const *)shader;
+	struct tag_reference const *map;
+	real u_scale, v_scale;
+
+	if (!shader || (shader->base.type != _world_rt_shader_type_transparent_generic &&
+		shader->base.type != _world_rt_shader_type_transparent_chicago) ||
+		!TEST_FLAG(transparent->flags, _world_rt_shader_transparent_alpha_tested_bit) ||
+		TEST_FLAG(transparent->flags, _world_rt_shader_transparent_decal_bit) ||
+		transparent->framebuffer_blend_function != _world_rt_framebuffer_blend_alpha_blend ||
+		transparent->maps.count <= 0 || !transparent->maps.address)
+	{
+		return FALSE;
+	}
+	if (shader->base.type == _world_rt_shader_type_transparent_generic)
+	{
+		struct world_rt_transparent_generic_map const *first = transparent->maps.address;
+
+		map = &first->map;
+		u_scale = first->map_u_scale;
+		v_scale = first->map_v_scale;
+	}
+	else
+	{
+		struct world_rt_transparent_chicago_map const *first = transparent->maps.address;
+
+		map = &first->map;
+		u_scale = first->map_u_scale;
+		v_scale = first->map_v_scale;
+	}
+	if (map->index == NONE)
+		return FALSE;
+	if (material)
+	{
+		map_of(map, &material->maps[WORLD_RT_MAP_BASE]);
+		material->flags |= WORLD_RT_MATERIAL_ALPHA_TESTED;
+		if (TEST_FLAG(transparent->flags, _world_rt_shader_transparent_two_sided_bit))
+			material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		material->alpha_map = WORLD_RT_MAP_BASE;
+		material->alpha_scale[0] = u_scale != 0.0f ? u_scale : 1.0f;
+		material->alpha_scale[1] = v_scale != 0.0f ? v_scale : 1.0f;
+	}
+	return TRUE;
+}
+
+/* whether a transparent shader is drawn adding to the frame (blend 3,
+rasterizer_xbox_transparent_geometry.c's add) with a first map; with
+material, that map as its base, at its scale, white self-illumination,
+transparent: an object lamp (world_rt.c's world_rt_lamps_made reads it so) */
+#define WORLD_RT_FRAMEBUFFER_BLEND_ADD 3
+
+static boolean additive_map(struct shader const *shader, struct world_rt_source_material *material)
+{
+	struct world_rt_shader_transparent const *transparent = (void const *)shader;
+	struct tag_reference const *map;
+	real u_scale, v_scale;
+
+	if (!shader || (shader->base.type != _world_rt_shader_type_transparent_generic &&
+		shader->base.type != _world_rt_shader_type_transparent_chicago) ||
+		transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ADD ||
+		transparent->maps.count <= 0 || !transparent->maps.address)
+	{
+		return FALSE;
+	}
+	if (shader->base.type == _world_rt_shader_type_transparent_generic)
+	{
+		struct world_rt_transparent_generic_map const *first = transparent->maps.address;
+
+		map = &first->map;
+		u_scale = first->map_u_scale;
+		v_scale = first->map_v_scale;
+	}
+	else
+	{
+		struct world_rt_transparent_chicago_map const *first = transparent->maps.address;
+
+		map = &first->map;
+		u_scale = first->map_u_scale;
+		v_scale = first->map_v_scale;
+	}
+	if (map->index == NONE)
+		return FALSE;
+	if (material)
+	{
+		map_of(map, &material->maps[WORLD_RT_MAP_BASE]);
+		material->flags |= WORLD_RT_MATERIAL_TRANSPARENT;
+		/* (drawn from both sides: it adds its glow seen from either, so it
+		emits toward both) */
+		if (TEST_FLAG(transparent->flags, _world_rt_shader_transparent_two_sided_bit))
+			material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		material->alpha_scale[0] = u_scale != 0.0f ? u_scale : 1.0f;
+		material->alpha_scale[1] = v_scale != 0.0f ? v_scale : 1.0f;
+		material->self_illumination = 0xFFFFFFFFu;
+	}
+	return TRUE;
+}
+
+/* ---------- its reflection (the light transport's: where a reflection
+ray is worth its cost, lt/indirect.glsl): shader_environment's specular and
+reflection blocks (rt_lights_materials.c's rtlm_environment_specular,
+_reflection: the specular brightness at 0x290, its tint head-on and at
+grazing view at 0x2A8, 0x2B4; the reflection's brightness head-on and at
+grazing view at 0x2F4, 0x2F8), shader_model's (its brightness and tint
+head-on and at grazing view at 0x144 to 0x160) */
+#define WORLD_RT_ENVIRONMENT_SPECULAR_BRIGHTNESS 0x290
+#define WORLD_RT_ENVIRONMENT_SPECULAR_PERPENDICULAR 0x2A8
+#define WORLD_RT_ENVIRONMENT_SPECULAR_PARALLEL 0x2B4
+#define WORLD_RT_ENVIRONMENT_REFLECTION_PERPENDICULAR 0x2F4
+#define WORLD_RT_ENVIRONMENT_REFLECTION_PARALLEL 0x2F8
+#define WORLD_RT_MODEL_REFLECTION_PERPENDICULAR 0x144
+#define WORLD_RT_MODEL_REFLECTION_PARALLEL 0x154
+
+static float shader_real(void const *shader, int offset)
+{
+	float value;
+
+	memcpy(&value, (char const *)shader + offset, sizeof(value));
+	return value == value ? value : 0.0f;
+}
+
+static float shader_luminance(void const *shader, int offset)
+{
+	return 0.2126f * shader_real(shader, offset) + 0.7152f * shader_real(shader, offset + 4) +
+		0.0722f * shader_real(shader, offset + 8);
+}
+
+/* a strength as the flags carry it (x 128, 0 to 255) */
+static unsigned long reflection_byte(float strength)
+{
+	float scaled = strength * 128.0f + 0.5f;
+
+	return scaled <= 0.0f ? 0ul : scaled >= 255.0f ? 255ul : (unsigned long)scaled;
+}
+
+/* its roughness (the light transport's GGX: ~/dev/rt2-realtime-design.md
+section 10), derived from the shader's own data where it reflects, as Halo
+has no roughness: the stronger the reflection, the smoother (a strength of
+1 or more is a polished floor, a faint one a dull coat); an environment's
+"extra shiny" specular smoother still, its flat cube map (an unbumped
+mirror floor) smoother, its bumped radiosity rougher, a dynamic mirror a
+mirror; a model's (Halo's model cube maps are a soft environment) between
+0.2 and 0.5. The code in the flags' bits (XGPU_WORLD_RT_MATERIAL_ROUGHNESS_*,
+k x 0.02) */
+#define WORLD_RT_ENVIRONMENT_SPECULAR_FLAGS 0x27C
+#define WORLD_RT_ENVIRONMENT_SPECULAR_EXTRA_SHINY 0x2
+#define WORLD_RT_ENVIRONMENT_REFLECTION_FLAGS 0x2D0
+#define WORLD_RT_ENVIRONMENT_REFLECTION_TYPE 0x2D2
+#define WORLD_RT_ENVIRONMENT_REFLECTION_DYNAMIC_MIRROR 0x1
+#define WORLD_RT_ENVIRONMENT_REFLECTION_FLAT 1
+#define WORLD_RT_ENVIRONMENT_REFLECTION_BUMPED_RADIOSITY 2
+#define WORLD_RT_ROUGHNESS_STEP 0.02f
+
+static short shader_short(void const *shader, int offset)
+{
+	short value;
+
+	memcpy(&value, (char const *)shader + offset, sizeof(value));
+	return value;
+}
+
+static unsigned long material_roughness(struct shader const *shader, float strength)
+{
+	float s = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength, roughness;
+	long code;
+
+	if (shader->base.type == _world_rt_shader_type_environment)
+	{
+		unsigned short specular_flags = (unsigned short)shader_short(shader, WORLD_RT_ENVIRONMENT_SPECULAR_FLAGS);
+		unsigned short reflection_flags = (unsigned short)shader_short(shader, WORLD_RT_ENVIRONMENT_REFLECTION_FLAGS);
+		short type = shader_short(shader, WORLD_RT_ENVIRONMENT_REFLECTION_TYPE);
+
+		roughness = 0.45f - 0.35f * s;
+		if (specular_flags & WORLD_RT_ENVIRONMENT_SPECULAR_EXTRA_SHINY)
+			roughness -= 0.08f;
+		if (type == WORLD_RT_ENVIRONMENT_REFLECTION_FLAT)
+			roughness -= 0.05f;
+		else if (type == WORLD_RT_ENVIRONMENT_REFLECTION_BUMPED_RADIOSITY)
+			roughness += 0.1f;
+		if (reflection_flags & WORLD_RT_ENVIRONMENT_REFLECTION_DYNAMIC_MIRROR)
+			roughness = 0.02f;
+		roughness = roughness < 0.02f ? 0.02f : roughness > 0.6f ? 0.6f : roughness;
+	}
+	else
+	{
+		roughness = 0.5f - 0.3f * s;
+	}
+	code = (long)(roughness / WORLD_RT_ROUGHNESS_STEP + 0.5f);
+	code = code < 1 ? 1 : code > WORLD_RT_MATERIAL_ROUGHNESS_MASK ? WORLD_RT_MATERIAL_ROUGHNESS_MASK : code;
+	return (unsigned long)code << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
+}
+
+static void material_reflection(struct shader const *shader, struct world_rt_source_material *material)
+{
+	float perpendicular, parallel;
+
+	if (shader->base.type == _world_rt_shader_type_environment)
+	{
+		float brightness = shader_real(shader, WORLD_RT_ENVIRONMENT_SPECULAR_BRIGHTNESS);
+
+		perpendicular = brightness * shader_luminance(shader, WORLD_RT_ENVIRONMENT_SPECULAR_PERPENDICULAR) *
+			shader_real(shader, WORLD_RT_ENVIRONMENT_REFLECTION_PERPENDICULAR);
+		parallel = brightness * shader_luminance(shader, WORLD_RT_ENVIRONMENT_SPECULAR_PARALLEL) *
+			shader_real(shader, WORLD_RT_ENVIRONMENT_REFLECTION_PARALLEL);
+		if (TEST_FLAG(((struct world_rt_shader_environment const *)shader)->flags,
+			_world_rt_shader_environment_bump_map_is_specular_mask_bit))
+			material->flags |= WORLD_RT_MATERIAL_MASK_BUMP;
+	}
+	else if (shader->base.type == _world_rt_shader_type_model)
+	{
+		perpendicular = shader_real(shader, WORLD_RT_MODEL_REFLECTION_PERPENDICULAR) *
+			shader_luminance(shader, WORLD_RT_MODEL_REFLECTION_PERPENDICULAR + 4);
+		parallel = shader_real(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL) *
+			shader_luminance(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL + 4);
+		material->flags |= WORLD_RT_MATERIAL_MASK_MULTIPURPOSE;
+	}
+	else
+		return;
+	material->flags |= reflection_byte(perpendicular) << WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT |
+		reflection_byte(parallel) << WORLD_RT_MATERIAL_REFLECTION_PARALLEL_SHIFT;
+	if (perpendicular > 0.0f || parallel > 0.0f)
+		material->flags |= material_roughness(shader, perpendicular > parallel ? perpendicular : parallel);
+}
+
 /* a shader as a render mesh's material: its type and flags, its maps, and
 what its alpha test tests (rasterizer_xbox_environment.c: an alpha-tested
 environment's bump map's alpha; rasterizer_xbox_models.c: a model's base
@@ -198,6 +526,7 @@ static void material_describe(long shader_index, struct world_rt_source_material
 
 	memset(material, 0, sizeof(*material));
 	material->shader = shader_index;
+	material->region = -1;
 	material->alpha_map = -1;
 	material->alpha_cutoff = 127.0f / 255.0f;
 	material->alpha_scale[0] = material->alpha_scale[1] = material->detail_scale = 1.0f;
@@ -239,14 +568,38 @@ static void material_describe(long shader_index, struct world_rt_source_material
 		material->alpha_scale[1] = model->map_v_scale != 0.0f ? model->map_v_scale : 1.0f;
 		if (TEST_FLAG(model->flags, _world_rt_shader_model_two_sided_bit))
 			material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		/* (its self-illumination's colour, the middle of its animation's
+		bounds, RGBA8 with alpha 255 where it glows: masked by the
+		multipurpose map's green, lt/indirect.glsl's glow) */
+		{
+			real_rgb_color const *lower = &model->self_illumination_lower, *upper = &model->self_illumination_upper;
+			float rgb[3];
+			int channel;
+
+			rgb[0] = 0.5f * (lower->red + upper->red);
+			rgb[1] = 0.5f * (lower->green + upper->green);
+			rgb[2] = 0.5f * (lower->blue + upper->blue);
+			if (model->multipurpose_map.index != NONE && rgb[0] + rgb[1] + rgb[2] > 1.0f / 255.0f)
+			{
+				material->self_illumination = 0xFF000000u;
+				for (channel = 0; channel < 3; channel++)
+				{
+					float c = rgb[channel] < 0.0f ? 0.0f : rgb[channel] > 1.0f ? 1.0f : rgb[channel];
+
+					material->self_illumination |= (unsigned int)(c * 255.0f + 0.5f) << (8 * channel);
+				}
+			}
+		}
 		if (!TEST_FLAG(model->flags, _world_rt_shader_model_not_alpha_tested_bit))
 		{
 			material->flags |= WORLD_RT_MATERIAL_ALPHA_TESTED;
 			material->alpha_map = WORLD_RT_MAP_BASE;
 		}
 	}
-	else
+	/* (a transparent one drawn as a cutout: its first map's alpha tested) */
+	else if (!shader_cutout(shader, material))
 		material->flags |= WORLD_RT_MATERIAL_TRANSPARENT;
+	material_reflection(shader, material);
 	/* (the mods' material maps of its base map: docs/mods.md) */
 	if (material->maps[WORLD_RT_MAP_BASE].bitmap != NONE)
 		mod_materials_maps(material->maps[WORLD_RT_MAP_BASE].bitmap, &material->normal_image, &material->orm_image);
@@ -265,7 +618,7 @@ static int material_surfaces(struct structure_material const *material)
 	if (!shader)
 		return -1;
 	if (shader->base.type != _world_rt_shader_type_environment)
-		return WORLD_RT_SURFACES_TRANSPARENT;
+		return shader_cutout(shader, NULL) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_TRANSPARENT;
 	return TEST_FLAG(((struct world_rt_shader_environment const *)shader)->flags,
 		_world_rt_shader_environment_alpha_tested_bit) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_OPAQUE;
 }
@@ -277,21 +630,49 @@ static boolean definition_is_model(long definition)
 	return tag_index_is_group(definition, MODELS_GROUP_TAG) || tag_index_is_group(definition, 'mod2');
 }
 
-/* a definition's collision model (NULL none) */
-static struct collision_model const *definition_collision_model(long definition)
+/* a definition's object definition (NULL none: a model itself, or an index
+that is not a loaded object's tag, which tag_get would halt on) */
+static struct object_definition const *definition_object(long definition)
+{
+	if (definition == NONE || !tag_index_is_group(definition, OBJECT_DEFINITION_TAG))
+		return NULL;
+	return object_definition_get(definition);
+}
+
+/* a definition's model: a model itself (the first-person weapon's and
+hands') or an object's (NULL none, or not a loaded model's tag) */
+static struct model const *definition_model(long definition)
 {
 	struct object_definition const *object_definition;
 
 	if (definition == NONE)
 		return NULL;
-	object_definition = object_definition_get(definition);
-	if (!object_definition || object_definition->object.collision_model.index == NONE)
+	if (definition_is_model(definition))
+		return model_definition_get(definition);
+	object_definition = definition_object(definition);
+	if (!object_definition || !definition_is_model(object_definition->object.model.index))
+		return NULL;
+	return model_definition_get(object_definition->object.model.index);
+}
+
+/* a definition's collision model (NULL none: a model itself, the
+first-person weapon's or hands', has none) */
+static struct collision_model const *definition_collision_model(long definition)
+{
+	struct object_definition const *object_definition;
+
+	if (definition == NONE || definition_is_model(definition))
+		return NULL;
+	object_definition = definition_object(definition);
+	if (!object_definition || !tag_index_is_group(object_definition->object.collision_model.index,
+			'coll'))
 		return NULL;
 	return collision_model_definition_get(object_definition->object.collision_model.index);
 }
 
-/* a collision model's node's first BSP (NULL none) */
-static struct collision_bsp const *node_collision_bsp(struct collision_model const *collision_model, short node_index)
+/* a collision model's node's BSP of a permutation (NULL none) */
+static struct collision_bsp const *node_collision_bsp(struct collision_model const *collision_model, short node_index,
+	short permutation)
 {
 	struct collision_node const *collision_node;
 
@@ -301,9 +682,9 @@ static struct collision_bsp const *node_collision_bsp(struct collision_model con
 		return NULL;
 	}
 	collision_node = TAG_BLOCK_GET_ELEMENT(&collision_model->nodes, node_index, struct collision_node);
-	if (!collision_node->bsps.address || collision_node->bsps.count <= 0)
+	if (!collision_node->bsps.address || permutation < 0 || permutation >= collision_node->bsps.count)
 		return NULL;
-	return TAG_BLOCK_GET_ELEMENT(&collision_node->bsps, 0, struct collision_bsp);
+	return TAG_BLOCK_GET_ELEMENT(&collision_node->bsps, permutation, struct collision_bsp);
 }
 
 /* ---------- public code */
@@ -331,7 +712,21 @@ long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 	return count;
 }
 
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int last_surfaces);
+
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh)
+{
+	return structure_mesh(bsp_index, mesh, WORLD_RT_SURFACES_ALPHA_TESTED);
+}
+
+long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh)
+{
+	return structure_mesh(bsp_index, mesh, WORLD_RT_SURFACES_TRANSPARENT);
+}
+
+/* (the structure's render surfaces up to that kind: the opaque, then the
+alpha-tested, then the transparent: lt_emitters.c's glowing surfaces) */
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int last_surfaces)
 {
 	struct structure_bsp const *structure_bsp;
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
@@ -348,7 +743,7 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 	if (!structure_bsp || !structure_bsp->lightmaps.address || !structure_bsp->surfaces.address)
 		return 0;
 	/* (the opaque materials, then the alpha-tested) */
-	for (surfaces = WORLD_RT_SURFACES_OPAQUE; surfaces <= WORLD_RT_SURFACES_ALPHA_TESTED; surfaces++)
+	for (surfaces = WORLD_RT_SURFACES_OPAQUE; surfaces <= last_surfaces; surfaces++)
 	{
 		for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
 		{
@@ -451,7 +846,7 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 /* a model part's vertices and triangles onto the mesh (or counted), its
 material the mesh's next (FALSE: it cannot be read, the mesh not used) */
 static int model_part_add(struct world_rt_source_mesh *mesh, struct model const *model,
-	struct world_rt_model_part const *part, int surfaces, short node_count, int filled, long vertex_room,
+	struct world_rt_model_part const *part, short region, int surfaces, short node_count, int filled, long vertex_room,
 	long triangle_room, long material_room)
 {
 	struct vertex_buffer const *vertex_buffer = &part->vertex_buffer;
@@ -471,13 +866,25 @@ static int model_part_add(struct world_rt_source_mesh *mesh, struct model const 
 		shader_definition_get(reference->shader.index) : NULL;
 	if (!shader || !shader_type_is_valid_for_model(shader->base.type))
 		return TRUE;
-	/* (its kind: a shader_model alpha-tested unless it says not, any other a
-	transparent one, left out) */
-	if (shader_type_is_transparent(shader->base.type) || shader->base.type != _world_rt_shader_type_model)
+	/* (its kind: a shader_model alpha-tested unless it says not, a
+	transparent one drawn as a cutout alpha-tested, any other transparent
+	one left out) */
+	if (shader_cutout(shader, NULL))
+		kind = WORLD_RT_SURFACES_ALPHA_TESTED;
+	/* (an environment shader on a model, a b30 device's metal strips and
+	panels: opaque, or alpha-tested as its flag says, as on the structure) */
+	else if (shader->base.type == _world_rt_shader_type_environment)
+		kind = TEST_FLAG(((struct world_rt_shader_environment const *)shader)->flags,
+			_world_rt_shader_environment_alpha_tested_bit) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_OPAQUE;
+	else if (shader_type_is_transparent(shader->base.type) || shader->base.type != _world_rt_shader_type_model)
 		kind = WORLD_RT_SURFACES_TRANSPARENT;
 	else
 		kind = TEST_FLAG(((struct world_rt_shader_model const *)shader)->flags, _world_rt_shader_model_not_alpha_tested_bit) ?
 			WORLD_RT_SURFACES_OPAQUE : WORLD_RT_SURFACES_ALPHA_TESTED;
+	/* (an object's lamps: a transparent shader drawn adding, its first map
+what it adds) */
+	if (surfaces == WORLD_RT_SURFACES_ADDITIVE)
+		kind = kind == WORLD_RT_SURFACES_TRANSPARENT && additive_map(shader, NULL) ? WORLD_RT_SURFACES_ADDITIVE : -1;
 	if (kind != surfaces)
 		return TRUE;
 	if (!vertex_buffer->hardware_format || vertex_buffer->count <= 0 || !triangle_buffer->hardware_format ||
@@ -516,6 +923,9 @@ static int model_part_add(struct world_rt_source_mesh *mesh, struct model const 
 	if (filled)
 	{
 		material_describe(reference->shader.index, &mesh->materials[mesh->material_count]);
+		mesh->materials[mesh->material_count].region = region;
+		if (surfaces == WORLD_RT_SURFACES_ADDITIVE)
+			additive_map(shader, &mesh->materials[mesh->material_count]);
 		for (index = 0; index < vertex_buffer->count; index++)
 		{
 			struct world_rt_source_vertex *out = &mesh->vertices[first_vertex + index];
@@ -615,9 +1025,8 @@ static int model_part_add(struct world_rt_source_mesh *mesh, struct model const 
 	return TRUE;
 }
 
-long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4])
+static long model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4], int lamps)
 {
-	struct object_definition const *object_definition;
 	struct model const *model;
 	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
 	long vertex_room = mesh->vertex_count, triangle_room = mesh->triangle_count, material_room = mesh->material_count;
@@ -628,15 +1037,7 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 	if (definition == NONE)
 		return 0;
 	/* (a model itself: the first-person weapon's and hands') */
-	if (definition_is_model(definition))
-		model = model_definition_get(definition);
-	else
-	{
-		object_definition = object_definition_get(definition);
-		if (!object_definition || object_definition->object.model.index == NONE)
-			return 0;
-		model = model_definition_get(object_definition->object.model.index);
-	}
+	model = definition_model(definition);
 	if (!model || !model->nodes.address || model->nodes.count <= 0 || !model->regions.address ||
 		!model->geometries.address || model->geometries.count <= 0)
 		return 0;
@@ -660,7 +1061,8 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 			}
 		}
 	}
-	for (surfaces = WORLD_RT_SURFACES_OPAQUE; surfaces <= WORLD_RT_SURFACES_TRANSPARENT; surfaces++)
+	for (surfaces = lamps ? WORLD_RT_SURFACES_ADDITIVE : WORLD_RT_SURFACES_OPAQUE;
+		surfaces <= (lamps ? WORLD_RT_SURFACES_ADDITIVE : WORLD_RT_SURFACES_TRANSPARENT); surfaces++)
 	{
 		long before = mesh->triangle_count;
 
@@ -702,21 +1104,36 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 						struct world_rt_source_mesh counted;
 
 						memset(&counted, 0, sizeof(counted));
-						model_part_add(&counted, model, part, surfaces, node_count, FALSE, 0, 0, 0);
+						model_part_add(&counted, model, part, region_index, surfaces, node_count, FALSE, 0, 0, 0);
 						mesh->left_out += counted.triangle_count;
 						continue;
 					}
-					if (!model_part_add(mesh, model, part, surfaces, node_count, filled, vertex_room, triangle_room,
-						material_room))
+					if (!model_part_add(mesh, model, part, region_index, surfaces, node_count, filled, vertex_room,
+						triangle_room, material_room))
 						return 0;
 				}
 			}
 		}
-		if (surfaces == WORLD_RT_SURFACES_OPAQUE)
+		if (surfaces == WORLD_RT_SURFACES_OPAQUE || surfaces == WORLD_RT_SURFACES_ADDITIVE)
 			mesh->opaque_count = mesh->triangle_count;
 		(void)before;
 	}
 	return mesh->triangle_count;
+}
+
+long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4])
+{
+	return model_mesh(definition, mesh, inverses, FALSE);
+}
+
+long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh)
+{
+	return model_mesh(definition, mesh, NULL, TRUE);
+}
+
+unsigned long world_rt_source_image(unsigned int image)
+{
+	return xgpu_image_serial(image);
 }
 
 void const *world_rt_source_texture(struct world_rt_source_map const *map)
@@ -732,6 +1149,27 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 	return _texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE);
 }
 
+unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,
+	unsigned long *width, unsigned long *height)
+{
+	struct bitmap_group *group;
+	struct bitmap_data const *bitmap;
+	DWORD const *header;
+
+	*width = *height = 0;
+	if (map->bitmap == NONE || map->index < 0 || !tag_index_is_group(map->bitmap, BITMAP_GROUP_TAG) ||
+		!(group = bitmap_group_get(map->bitmap)) || !group->bitmaps.address || map->index >= group->bitmaps.count)
+		return NULL;
+	/* (loaded as a draw loads it, and waited for: dynamic_lights_bounce.c's
+	read of a base map) */
+	header = texture_cache_port_load((unsigned long)map->bitmap, (unsigned long)map->index);
+	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, map->index, struct bitmap_data);
+	if (!header || !bitmap || !bitmap->base_address || bitmap->type != _world_rt_bitmap_type_2d)
+		return NULL;
+	return xgpu_texture_texels((unsigned int)header[3], (unsigned int)header[4],
+		(unsigned char const *)bitmap->base_address, largest, width, height);
+}
+
 short world_rt_source_definition(long definition, float sphere[4], int *item)
 {
 	struct object_definition const *object_definition;
@@ -741,16 +1179,11 @@ short world_rt_source_definition(long definition, float sphere[4], int *item)
 	*item = FALSE;
 	if (definition == NONE)
 		return 0;
+	model = definition_model(definition);
 	if (definition_is_model(definition))
-	{
-		model = model_definition_get(definition);
 		return model && model->nodes.address ? (short)MIN(model->nodes.count, WORLD_RT_NODES) : 0;
-	}
-	object_definition = object_definition_get(definition);
-	if (!object_definition || object_definition->object.model.index == NONE)
-		return 0;
-	model = model_definition_get(object_definition->object.model.index);
-	if (!model || !model->nodes.address || model->nodes.count <= 0)
+	object_definition = definition_object(definition);
+	if (!object_definition || !model || !model->nodes.address || model->nodes.count <= 0)
 		return 0;
 	sphere[0] = object_definition->object.bounding_offset.x;
 	sphere[1] = object_definition->object.bounding_offset.y;
@@ -826,9 +1259,30 @@ void world_rt_source_first_person_next(void)
 	first_person_frame++;
 }
 
-long world_rt_source_node(long definition, short node_index, float *triangles, long maximum)
+void world_rt_source_first_person_forget(void)
 {
-	struct collision_bsp const *bsp = node_collision_bsp(definition_collision_model(definition), node_index);
+	memset(first_person_drawn, 0, sizeof(first_person_drawn));
+	first_person_frame++;
+}
+
+short world_rt_source_node_permutations(long definition, short node_index)
+{
+	struct collision_model const *collision_model = definition_collision_model(definition);
+	struct collision_node const *collision_node;
+
+	if (!collision_model || !collision_model->nodes.address || node_index < 0 ||
+		node_index >= collision_model->nodes.count)
+	{
+		return 0;
+	}
+	collision_node = TAG_BLOCK_GET_ELEMENT(&collision_model->nodes, node_index, struct collision_node);
+	return collision_node->bsps.address ? (short)collision_node->bsps.count : 0;
+}
+
+long world_rt_source_node(long definition, short node_index, short permutation, float *triangles, long maximum)
+{
+	struct collision_bsp const *bsp = node_collision_bsp(definition_collision_model(definition), node_index,
+		permutation);
 	long count = bsp ? world_scene_collision_fan(bsp, NULL) : 0;
 
 	if (!triangles || count <= 0)
@@ -842,4 +1296,254 @@ long world_rt_source_node(long definition, short node_index, float *triangles, l
 char const *world_rt_source_name(long definition)
 {
 	return definition == NONE ? "none" : tag_get_name(definition);
+}
+
+/* ---------- an object lamp's glow, a transparent generic shader's stages
+run on the CPU (world_rt.c's object lamps) */
+
+/* (render_interpolation.c: an object's shading as it is drawn) */
+float const *render_interpolation_object_function_values(long object_index);
+union real_rgb_color const *render_interpolation_object_change_colors(long object_index);
+float render_interpolation_game_time_sec(long ticks);
+
+int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
+{
+	struct object_datum *object = object_try_and_get(id);
+	float const *values;
+	union real_rgb_color const *colours;
+	int index;
+
+	memset(shading, 0, sizeof(*shading));
+	if (!object)
+		return FALSE;
+	values = render_interpolation_object_function_values(id);
+	colours = render_interpolation_object_change_colors(id);
+	for (index = 0; index < 4; index++)
+	{
+		union real_rgb_color const *colour = colours ? &colours[index] : &object->object.outgoing_change_colors[index];
+
+		shading->values[index] = values ? values[index] : object->object.outgoing_function_values[index];
+		shading->colours[index][0] = colour->red;
+		shading->colours[index][1] = colour->green;
+		shading->colours[index][2] = colour->blue;
+	}
+	shading->time = render_interpolation_game_time_sec(game_time_get());
+	for (index = 0; index < MAXIMUM_REGIONS_PER_OBJECT && index < 8; index++)
+		shading->permutations[index] = object->object.region_permutations[index];
+	shading->destroyed = object->object.regions_destroyed_flags;
+	return TRUE;
+}
+
+static struct world_rt_shader_transparent_generic const *glow_shader(long shader_index)
+{
+	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		shader_definition_get(shader_index) : NULL;
+	struct world_rt_shader_transparent_generic const *generic = (void const *)shader;
+
+	/* (a 2D first map: a cube one is a reflection, not something on the
+	surface) */
+	if (!shader || shader->base.type != _world_rt_shader_type_transparent_generic ||
+		generic->transparent.type != 0 || generic->transparent.maps.count <= 0 || !generic->transparent.maps.address ||
+		generic->stages.count <= 0 || !generic->stages.address)
+		return NULL;
+	return generic;
+}
+
+int world_rt_source_energy(long shader_index)
+{
+	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		shader_definition_get(shader_index) : NULL;
+
+	return shader && additive_map(shader, NULL) && !(shader->base.radiosity.power > 0.0f);
+}
+
+int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
+{
+	struct world_rt_shader_transparent_generic const *generic = glow_shader(shader);
+	int index, count;
+
+	if (!generic)
+		return 0;
+	count = (int)MIN(generic->transparent.maps.count, 4);
+	for (index = 0; index < 4; index++)
+	{
+		maps[index].bitmap = NONE;
+		maps[index].index = 0;
+		transforms[index][0] = transforms[index][1] = 1.0f;
+		transforms[index][2] = transforms[index][3] = 0.0f;
+	}
+	for (index = 0; index < count; index++)
+	{
+		struct world_rt_transparent_generic_map const *map =
+			&((struct world_rt_transparent_generic_map const *)generic->transparent.maps.address)[index];
+
+		map_of(&map->map, &maps[index]);
+		transforms[index][0] = map->map_u_scale != 0.0f ? map->map_u_scale : 1.0f;
+		transforms[index][1] = map->map_v_scale != 0.0f ? map->map_v_scale : 1.0f;
+		transforms[index][2] = map->map_u_offset;
+		transforms[index][3] = map->map_v_offset;
+	}
+	return count;
+}
+
+/* (shader_transparent_generic_preprocessor.c's tables: an input's register,
+its alpha bit 0x10 and its mapping 0xE0; a constant one, the zero register
+mapped) */
+static const long glow_color_inputs[25] = { -1, -1, -1, -1, -1, 8, 9, 10, 11, 4, 5, 12, 13, 1, 2, 24, 25, 26, 27, 20, 21,
+	28, 29, 17, 18 };
+static const long glow_alpha_inputs[25] = { -1, -1, -1, -1, -1, 24, 25, 26, 27, 20, 21, 28, 29, 17, 18, 8, 9, 10, 11, 4, 5,
+	12, 13, 1, 2 };
+static const long glow_constant_inputs[5][8] = {
+	{ 0x00, 0x20, 0x40, 0x20, 0x80, 0xa0, 0x00, 0x00 },
+	{ 0x20, 0x00, 0x20, 0x40, 0xa0, 0x80, 0x20, 0x40 },
+	{ 0xa0, 0xa0, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x80 },
+	{ 0x00, 0x20, 0x40, 0x20, 0x80, 0xa0, 0x40, 0x20 },
+	{ 0x00, 0x20, 0x40, 0x20, 0x80, 0xa0, 0x80, 0xa0 } };
+static const int glow_outputs[9] = { 0, 12, 13, 4, 5, 8, 9, 10, 11 };
+
+static long glow_input_code(long const table[25], short input, short mapping)
+{
+	if (input < 0 || input >= 25 || mapping < 0 || mapping >= 8)
+		return 0;
+	return table[input] < 0 ? glow_constant_inputs[input][mapping] : table[input] | (long)mapping << 5;
+}
+
+/* (the NV2A's input mappings) */
+static float glow_mapped(float x, long code)
+{
+	float clamped = x < 0.0f ? 0.0f : x;
+
+	switch ((code >> 5) & 7)
+	{
+	case 0: return clamped;
+	case 1: return 1.0f - (clamped > 1.0f ? 1.0f : clamped);
+	case 2: return 2.0f * clamped - 1.0f;
+	case 3: return 1.0f - 2.0f * clamped;
+	case 4: return clamped - 0.5f;
+	case 5: return 0.5f - clamped;
+	case 6: return x;
+	default: return -x;
+	}
+}
+
+/* (its output mapping, the tag's index: identity, half, two, four, bias,
+bias then two; clamped as the combiner's registers are) */
+static float glow_output(float x, short mapping)
+{
+	switch (mapping)
+	{
+	case 1: x *= 0.5f; break;
+	case 2: x *= 2.0f; break;
+	case 3: x *= 4.0f; break;
+	case 4: x -= 0.5f; break;
+	case 5: x = 2.0f * (x - 0.5f); break;
+	default: break;
+	}
+	return x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x;
+}
+
+void world_rt_source_glow(long shader, unsigned long const texels[4], struct world_rt_source_shading const *shading,
+	float rgb[3])
+{
+	struct world_rt_shader_transparent_generic const *generic = glow_shader(shader);
+	float registers[16][4], written[16][4];
+	short stage_index, stage_count;
+	int index, channel;
+
+	rgb[0] = rgb[1] = rgb[2] = 0.0f;
+	if (!generic)
+		return;
+	memset(registers, 0, sizeof(registers));
+	for (index = 0; index < 4; index++)
+	{
+		registers[8 + index][0] = (float)((texels[index] >> 16) & 0xFF) / 255.0f;
+		registers[8 + index][1] = (float)((texels[index] >> 8) & 0xFF) / 255.0f;
+		registers[8 + index][2] = (float)(texels[index] & 0xFF) / 255.0f;
+		registers[8 + index][3] = (float)((texels[index] >> 24) & 0xFF) / 255.0f;
+	}
+	/* (the vertex colours, the diffuse light and the perpendicular fade:
+	full, a glow as seen face on; r0's alpha starts as the first map's) */
+	for (channel = 0; channel < 4; channel++)
+		registers[4][channel] = registers[5][channel] = 1.0f;
+	registers[12][3] = registers[8][3];
+	stage_count = (short)MIN(generic->stages.count, 7);
+	for (stage_index = 0; stage_index < stage_count; stage_index++)
+	{
+		struct world_rt_transparent_generic_stage const *stage =
+			&((struct world_rt_transparent_generic_stage const *)generic->stages.address)[stage_index];
+		float in[4][3], ab[4], cd[4], sum[4], f;
+		int mux = (stage->flags & 1) != 0, alpha_mux = (stage->flags & 2) != 0;
+		long code;
+
+		/* (its constant colours as rasterizer_xbox_transparent_geometry.c
+		sets them: colour 0 between its bounds by its function, times an
+		object's change colour) */
+		if (shading && (stage->flags & 4))
+			f = shading->values[0];
+		else
+			f = periodic_function_evaluate(stage->constant_color0_animation_function,
+				stage->constant_color0_animation_period != 0.0f && shading ?
+					shading->time / stage->constant_color0_animation_period : 0.0f);
+		for (channel = 0; channel < 4; channel++)
+		{
+			float value = stage->constant_color0_lower.n[channel] +
+				f * (stage->constant_color0_upper.n[channel] - stage->constant_color0_lower.n[channel]);
+
+			value = PIN(value, 0.0f, 1.0f);
+			/* (argb: alpha first) */
+			registers[1][channel == 0 ? 3 : channel - 1] = value;
+			registers[2][channel == 0 ? 3 : channel - 1] = PIN(stage->color1.n[channel], 0.0f, 1.0f);
+		}
+		if (stage->constant_color0_animation_source > 0 && stage->constant_color0_animation_source <= 4 && shading)
+		{
+			for (channel = 0; channel < 3; channel++)
+				registers[1][channel] *= PIN(shading->colours[stage->constant_color0_animation_source - 1][channel], 0.0f, 1.0f);
+		}
+		memcpy(written, registers, sizeof(written));
+		/* (the colour part) */
+		for (index = 0; index < 4; index++)
+		{
+			code = glow_input_code(glow_color_inputs, stage->color_inputs[index][0], stage->color_inputs[index][1]);
+			for (channel = 0; channel < 3; channel++)
+				in[index][channel] = glow_mapped(registers[code & 0x0F][code & 0x10 ? 3 : channel], code);
+		}
+		for (channel = 0; channel < 3; channel++)
+		{
+			ab[channel] = stage->color_output_AB_function == 1 ?
+				in[0][0] * in[1][0] + in[0][1] * in[1][1] + in[0][2] * in[1][2] : in[0][channel] * in[1][channel];
+			cd[channel] = stage->color_output_CD_function == 1 ?
+				in[2][0] * in[3][0] + in[2][1] * in[3][1] + in[2][2] * in[3][2] : in[2][channel] * in[3][channel];
+			sum[channel] = mux ? (registers[12][3] >= 0.5f ? cd[channel] : ab[channel]) : ab[channel] + cd[channel];
+		}
+		for (channel = 0; channel < 3; channel++)
+		{
+			if (stage->color_output_AB > 0 && stage->color_output_AB < 9)
+				written[glow_outputs[stage->color_output_AB]][channel] = glow_output(ab[channel], stage->color_output_mapping);
+			if (stage->color_output_CD > 0 && stage->color_output_CD < 9)
+				written[glow_outputs[stage->color_output_CD]][channel] = glow_output(cd[channel], stage->color_output_mapping);
+			if (stage->color_output_AB_CD_mux_sum > 0 && stage->color_output_AB_CD_mux_sum < 9)
+				written[glow_outputs[stage->color_output_AB_CD_mux_sum]][channel] =
+					glow_output(sum[channel], stage->color_output_mapping);
+		}
+		/* (the alpha part: an input's alpha, or its blue) */
+		for (index = 0; index < 4; index++)
+		{
+			code = glow_input_code(glow_alpha_inputs, stage->alpha_inputs[index][0], stage->alpha_inputs[index][1]);
+			in[index][0] = glow_mapped(registers[code & 0x0F][code & 0x10 ? 3 : 2], code);
+		}
+		ab[3] = in[0][0] * in[1][0];
+		cd[3] = in[2][0] * in[3][0];
+		sum[3] = alpha_mux ? (registers[12][3] >= 0.5f ? cd[3] : ab[3]) : ab[3] + cd[3];
+		if (stage->alpha_output_A > 0 && stage->alpha_output_A < 9)
+			written[glow_outputs[stage->alpha_output_A]][3] = glow_output(ab[3], stage->alpha_output_mapping);
+		if (stage->alpha_output_B > 0 && stage->alpha_output_B < 9)
+			written[glow_outputs[stage->alpha_output_B]][3] = glow_output(cd[3], stage->alpha_output_mapping);
+		if (stage->alpha_output_C > 0 && stage->alpha_output_C < 9)
+			written[glow_outputs[stage->alpha_output_C]][3] = glow_output(sum[3], stage->alpha_output_mapping);
+		memcpy(registers, written, sizeof(registers));
+	}
+	/* (the final combiner: r0, rasterizer_xbox_transparent_geometry.c's,
+	every generic shader's) */
+	for (channel = 0; channel < 3; channel++)
+		rgb[channel] = PIN(registers[12][channel], 0.0f, 1.0f);
 }

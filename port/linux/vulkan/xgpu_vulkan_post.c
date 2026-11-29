@@ -17,8 +17,9 @@ the other, never copied. Over part of a target (a split screen's window),
 the target's pixels in the rectangle are copied first and the last pass
 draws them back into the target: drawn whole into another image, the view
 would cost more than the copy of the rectangle. FXAA and SMAA's blend write
-each pixel's own alpha (the game keeps values of its own in destination
-alpha), so the spare holds all of the target's pixels.
+every pixel, with its own alpha (the game keeps values of its own in
+destination alpha), so the spare holds all of the target's pixels: none
+discards one (FXAA's pixel with no edge writes its own texel back).
 
 Each pass is a pass of the core's (xgpu_vulkan.c) of its own: the barrier
 that ends one makes what it drew visible to the next one's samples, and
@@ -818,7 +819,7 @@ int xgpu_vulkan_post_prepare_hdr(uint8_t depth_format, uint32_t samples, int pre
 }
 
 void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image *depth,
-	const int32_t corners[4], const float hdr[4])
+	const int32_t corners[4], const float hdr[4], const float camera[4])
 {
 	const struct xgpu_vulkan_image_description *description;
 	struct xgpu_vulkan_pipeline_description pipeline;
@@ -860,6 +861,9 @@ void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vul
 	uniforms->metrics[2] = (float)description->width;
 	uniforms->metrics[3] = (float)description->height;
 	memcpy(uniforms->hdr, hdr, sizeof(uniforms->hdr));
+	/* (the camera's, XGPU_HDR_MODE_CAMERA: its contrast, its exposure) */
+	if (camera)
+		memcpy(uniforms->window, camera, sizeof(uniforms->window));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];

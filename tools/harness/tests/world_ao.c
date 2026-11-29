@@ -56,6 +56,18 @@ int config_boolean(const char *name)
 	return 0;
 }
 
+/* (debug.frame_time: none, the noise seeded by the frames drawn) */
+double config_real(const char *name)
+{
+	(void)name;
+	return 0.0;
+}
+
+double sim_trace_scenario_seconds(void)
+{
+	return -1.0;
+}
+
 /* (found once a pixel: the front end's pre-pass, none here) */
 static int prepass_found;
 
@@ -87,6 +99,24 @@ static int shadows_on, scene_loads;
 int rt_shadows_on(void)
 {
 	return shadows_on;
+}
+
+/* (the enhanced flashlight's shadow, dynamic_lights.c's: tested apart) */
+int dynamic_lights_flashlight_shadows_on(void)
+{
+	return 0;
+}
+
+/* (display.rt_reflections: rt_reflections.c's, off here) */
+int rt_reflections_on(void)
+{
+	return 0;
+}
+
+/* (display.ray_traced_lighting: lt_lights.c's, off here) */
+int lt_lights_pass_on(void)
+{
+	return 0;
 }
 
 /* the parts (their stubs' behaviour: the real ones are tested apart) */
@@ -125,6 +155,12 @@ int world_proxies_source_baked(long id)
 int world_proxies_source_solid(long id)
 {
 	return id == 400;
+}
+
+/* (no sky in view: an interior's bake, all of its light occluded) */
+float world_proxies_source_sky_outdoor(void)
+{
+	return 0.0f;
 }
 
 /* (no static scenery's pages) */

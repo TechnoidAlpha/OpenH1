@@ -142,6 +142,7 @@ symbols in this file:
 #include "units/bipeds.h"
 #include "units/units.h"
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
+#include "campaign_score.h" /* port: port/linux/game/campaign_score.c */
 /* port: port/linux/game/overshield_effect.c */
 boolean overshield_effect_active(long object_index);
 boolean overshield_effect_hit_effect_allowed(long effect_index);
@@ -1083,6 +1084,12 @@ static boolean projectile_step(
 	boolean whole_tick = opens_tick && closes_tick;
 	/* port: where in its tick the line it travels on starts (a sub-step's) */
 	real segment_start = 0.0f;
+	/* port: the length of the update this one runs inside, given back at its
+	end: a grenade let go of in a projectile's update (a unit it struck lets
+	go) steps at once in a sub-step (projectile_substep_launch_on_tick), and
+	the update it interrupted goes on with its own length. Outside one, a
+	tick's (a detonation outside an update spans a tick) */
+	real enclosing_update_seconds = projectile_update_seconds;
 
 	projectile = projectile_get(projectile_index);
 	definition = projectile_definition_get(projectile->definition_index);
@@ -1601,8 +1608,7 @@ static boolean projectile_step(
 		&projectile->object.forward,
 		&projectile->object.up);
 
-	/* port: (a detonation outside an update spans a tick) */
-	projectile_update_seconds = seconds_per_tick;
+	projectile_update_seconds = enclosing_update_seconds;
 	profile_exit(projectile_update_section);
 
 	return TRUE;
@@ -2364,7 +2370,11 @@ static void projectile_collision(
 		SET_FLAG(projectile->object.flags, _object_at_rest_bit, TRUE);
 		object_translate(projectile_index, new_position, &collision->location);
 		if (collision->type == _collision_result_object)
+		{
 			object_attach_to_node(collision->object_index, projectile_index, collision->node_index);
+			/* port: a grenade stuck, scored (campaign_score.c: it changes nothing) */
+			campaign_score_projectile_stuck(projectile_index, collision->object_index);
+		}
 
 		if (TEST_FLAG(definition->projectile.flags, _projectile_detonation_max_time_if_attached_bit))
 		{

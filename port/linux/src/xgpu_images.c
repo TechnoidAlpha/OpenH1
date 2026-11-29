@@ -64,6 +64,13 @@ void xgpu_image_changed(unsigned int image)
 		images[image - 1].image.serial = ++image_serial;
 }
 
+unsigned long xgpu_image_serial(unsigned int image)
+{
+	const struct xgpu_image *got = xgpu_image_get(image);
+
+	return got ? got->serial : 0;
+}
+
 unsigned long xgpu_images_serial(void)
 {
 	return image_serial;

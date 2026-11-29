@@ -70,6 +70,9 @@ level ("world" is the strong preset); the reference's weight */
 #define WORLD_AO_FLOOR 0.2f
 #define WORLD_AO_STRENGTH_OBJECTS 1.0f
 #define WORLD_AO_STRENGTH_LEVEL 0.8f
+/* the lightmap's indirect light (linear) the occlusion takes outdoors
+(port/linux/src/xgpu.h's XGPU_AMBIENT_OCCLUSION_INDIRECT) */
+#define WORLD_AO_INDIRECT 0.19f
 #define WORLD_AO_REFERENCE_WEIGHT 1.0f
 /* a model draw's reference for a static scenery placement's own draws:
 the field holds its own geometry, so its taps are taken from the pixel's
@@ -100,6 +103,13 @@ on (WORLD_AO_RAYS where "ray_traced" is and the backend has ray queries);
 0 off (any other value, the VR mode's eye passes until they are done, the
 Classic preset) */
 int world_ao_mode(void);
+
+/* a window's block and pre-pass are given in play: display.ambient_occlusion
+on (world_ao_mode), or the ray-traced lighting, which reads the pre-pass's
+surfaces whatever that setting. A map's preparation makes the keys and
+twins of the window's draws by this, as play draws them (d3d8_device.c's
+world_ao_preparing) */
+int world_ao_window_on(void);
 
 /* the map loaded (scenario_load: its scene found, its fields looked for in
 the cache; a missing one baked in the background, never here), a BSP
@@ -135,6 +145,12 @@ it; -1 none, the structure); the first-person weapon drawn (TRUE) and done
 (FALSE: none drawn now), which the occlusion leaves as it is */
 void world_ao_object_begin(long object_index);
 void world_ao_first_person(int drawing);
+/* the window's transparent geometry drawn now (TRUE) and done (FALSE): a
+window draws it after its span ends (render_window), and a map's
+preparation draws its queue as it fills, among the opaque draws
+(rasterizer_transparent_geometry_flush), so it is drawn outside the span
+there too, as play draws it (render_enumerate.c) */
+void world_ao_transparents(int drawing);
 /* the model shader drawn next is a two-sided one's cards (TRUE: its
 _shader_model_two_sided_bit, a plant's leaves; FALSE after its draws):
 their occlusion is taken about their most open direction, the sky's or
@@ -145,6 +161,9 @@ void world_ao_cards(int cards);
 frame), for display.shadows "ray_traced" (rt_shadows.c) whatever this
 setting */
 void world_ao_rt_frame(void);
+/* the frame's objects were found for the ray-traced scene, which
+world_ao_rt_frame can then make (port/linux/game/dynamic_lights.c) */
+int world_ao_rt_scene_ready(void);
 /* the structure's lightmap pass draws with this page of its lightmaps
 next (rasterizer_environment_lightmap_begin; NULL none): its static
 scenery's layer, or the static scenery's shapes walked where it has none */

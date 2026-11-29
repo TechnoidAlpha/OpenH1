@@ -124,6 +124,7 @@ float host_app_render_scale(void);
 	F(vkCmdPipelineBarrier) F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdBindPipeline) F(vkCmdSetViewport) \
 	F(vkCmdSetScissor) F(vkCmdSetDepthBias) F(vkCmdSetBlendConstants) F(vkCmdSetStencilReference) \
 	F(vkCmdSetPrimitiveTopology) F(vkCmdBindVertexBuffers) F(vkCmdBindIndexBuffer) F(vkCmdBindDescriptorSets) \
+	F(vkCmdPushDescriptorSetKHR) \
 	F(vkCmdDraw) F(vkCmdDrawIndexed) F(vkCmdClearAttachments) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) \
 	F(vkCmdCopyImageToBuffer) F(vkCmdCopyImage) F(vkCmdBlitImage) F(vkCmdResolveImage) F(vkCmdClearColorImage) \
 	F(vkCmdClearDepthStencilImage) F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkCmdWriteTimestamp) \
@@ -205,6 +206,8 @@ WATCHED_VOID(BIND_PIPELINE, vkCmdBindPipeline, (VkCommandBuffer a, VkPipelineBin
 	(a, b, c))
 WATCHED_VOID(BIND_DESCRIPTORS, vkCmdBindDescriptorSets, (VkCommandBuffer a, VkPipelineBindPoint b, VkPipelineLayout c, uint32_t d, uint32_t e, const VkDescriptorSet *f, uint32_t g, const uint32_t *h),
 	(a, b, c, d, e, f, g, h))
+WATCHED_VOID(BIND_DESCRIPTORS, vkCmdPushDescriptorSetKHR, (VkCommandBuffer a, VkPipelineBindPoint b, VkPipelineLayout c, uint32_t d, uint32_t e, const VkWriteDescriptorSet *f),
+	(a, b, c, d, e, f))
 WATCHED_VOID(UPDATE_DESCRIPTORS, vkUpdateDescriptorSets, (VkDevice a, uint32_t b, const VkWriteDescriptorSet *c, uint32_t d, const VkCopyDescriptorSet *e),
 	(a, b, c, d, e))
 WATCHED_RESULT(ALLOCATE_DESCRIPTORS, vkAllocateDescriptorSets, (VkDevice a, const VkDescriptorSetAllocateInfo *b, VkDescriptorSet *c),
@@ -303,7 +306,7 @@ WATCHED_RESULT(CREATE, vkCreateGraphicsPipelines, (VkDevice a, VkPipelineCache b
 #undef WATCHED_RESULT
 
 #define WATCHED_FUNCTIONS(F) \
-	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkUpdateDescriptorSets) F(vkAllocateDescriptorSets) \
+	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushDescriptorSetKHR) F(vkUpdateDescriptorSets) F(vkAllocateDescriptorSets) \
 	F(vkResetDescriptorPool) F(vkCmdPushConstants) F(vkCmdBindVertexBuffers) F(vkCmdBindIndexBuffer) \
 	F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdSetDepthBias) F(vkCmdSetBlendConstants) \
 	F(vkCmdSetStencilReference) F(vkCmdSetPrimitiveTopology) F(vkCmdDraw) F(vkCmdDrawIndexed) \
@@ -372,6 +375,7 @@ enum
 	SOFT_VERTEX_BUFFERS,
 	SOFT_INDEX_BUFFER,
 	SOFT_DESCRIPTOR_SETS,
+	SOFT_PUSH_DESCRIPTOR_SET,
 	SOFT_PUSH_CONSTANTS,
 	SOFT_DRAW,
 	SOFT_DRAW_INDEXED,
@@ -447,6 +451,7 @@ struct soft_stencil_reference { VkStencilFaceFlags faces; uint32_t reference; };
 struct soft_topology { VkPrimitiveTopology topology; };
 struct soft_index_buffer { VkBuffer buffer; VkDeviceSize offset; VkIndexType type; };
 struct soft_descriptor_sets { VkPipelineLayout layout; VkPipelineBindPoint point; uint32_t first, count, offsets; };
+struct soft_push_descriptor_set { VkPipelineLayout layout; VkPipelineBindPoint point; VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES]; };
 struct soft_push_constants { VkPipelineLayout layout; VkShaderStageFlags stages; uint32_t offset, size; };
 struct soft_draw { uint32_t vertices, instances, first_vertex, first_instance; };
 struct soft_draw_indexed { uint32_t indices, instances, first_index; int32_t vertex_offset; uint32_t first_instance; };
@@ -615,6 +620,28 @@ static void soft_vkCmdBindDescriptorSets(VkCommandBuffer commands, VkPipelineBin
 	memcpy(record + 1, sets, count * sizeof(*sets));
 	if (offset_count)
 		memcpy((unsigned char *)(record + 1) + count * sizeof(*sets), offsets, offset_count * sizeof(*offsets));
+}
+
+/* (the four images of the textures' push set) */
+static void soft_vkCmdPushDescriptorSetKHR(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout,
+	uint32_t set, uint32_t write_count, const VkWriteDescriptorSet *writes)
+{
+	struct soft_commands *soft = soft_of(commands);
+	struct soft_push_descriptor_set *record;
+	uint32_t index;
+
+	if (!soft)
+	{
+		vkCmdPushDescriptorSetKHR(commands, point, layout, set, write_count, writes);
+		return;
+	}
+	if (set != 1 || write_count != XGPU_VULKAN_TEXTURES)
+		host_fatal("vulkan: a push descriptor set other than the textures");
+	record = soft_put(soft, SOFT_PUSH_DESCRIPTOR_SET, sizeof(*record));
+	record->layout = layout;
+	record->point = point;
+	for (index = 0; index < XGPU_VULKAN_TEXTURES; index++)
+		record->images[index] = *writes[index].pImageInfo;
 }
 
 static void soft_vkCmdPushConstants(VkCommandBuffer commands, VkPipelineLayout layout, VkShaderStageFlags stages,
@@ -850,6 +877,24 @@ static void soft_play(VkCommandBuffer commands, const struct soft_commands *soft
 				record->offsets, record->offsets ? (const uint32_t *)(sets + record->count) : NULL);
 			break;
 		}
+		case SOFT_PUSH_DESCRIPTOR_SET:
+		{
+			const struct soft_push_descriptor_set *record = body;
+			VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
+			uint32_t index;
+
+			memset(writes, 0, sizeof(writes));
+			for (index = 0; index < XGPU_VULKAN_TEXTURES; index++)
+			{
+				writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				writes[index].dstBinding = index;
+				writes[index].descriptorCount = 1;
+				writes[index].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				writes[index].pImageInfo = &record->images[index];
+			}
+			vkCmdPushDescriptorSetKHR(commands, record->point, record->layout, 1, XGPU_VULKAN_TEXTURES, writes);
+			break;
+		}
 		case SOFT_PUSH_CONSTANTS:
 		{
 			const struct soft_push_constants *record = body;
@@ -927,6 +972,7 @@ by these) */
 #define vkCmdBindVertexBuffers(...) soft_vkCmdBindVertexBuffers(__VA_ARGS__)
 #define vkCmdBindIndexBuffer(...) soft_vkCmdBindIndexBuffer(__VA_ARGS__)
 #define vkCmdBindDescriptorSets(...) soft_vkCmdBindDescriptorSets(__VA_ARGS__)
+#define vkCmdPushDescriptorSetKHR(...) soft_vkCmdPushDescriptorSetKHR(__VA_ARGS__)
 #define vkCmdPushConstants(...) soft_vkCmdPushConstants(__VA_ARGS__)
 #define vkCmdDraw(...) soft_vkCmdDraw(__VA_ARGS__)
 #define vkCmdDrawIndexed(...) soft_vkCmdDrawIndexed(__VA_ARGS__)
@@ -1074,6 +1120,9 @@ struct xgpu_vulkan_buffer
 	would leave the set naming the buffer it took the place of, a spare
 	that is reused or let go of while draws still read it */
 	uint8_t named_by_set;
+	/* the memory it is made in, buffer_make's host: BUFFER_HOST, or
+	BUFFER_MIRROR for the mirror's segments */
+	uint8_t host;
 };
 
 /* things let go of, freed once the GPU has passed their submission */
@@ -1310,6 +1359,15 @@ static struct
 	/* the targets' and the copied textures' memory their own ("memory of its
 	own"; HALO_VULKAN_OWN_MEMORY=0: in the blocks, as any image's) */
 	int own_memory;
+	/* the ring's and the mirror's memory in the device's memory the CPU
+	writes through a large window (resizable BAR, "bar memory"): its type,
+	-1 if none or if the host's memory is the device's already; which of
+	the two it takes (BAR_RING, BAR_MIRROR; HALO_VULKAN_BAR_UPLOADS) */
+	int bar_type;
+	int bar_uploads;
+	/* (the push descriptor extension: the four per-draw textures are pushed rather
+	than kept as descriptor sets (HALO_VULKAN_PUSH_TEXTURES=0: kept sets) */
+	int push_textures;
 	/* what the next submission's first barrier must still be for, as it was
 	without the numbers: a barrier for the vertex stages that no pass of its
 	submission came after (a buffer's upload; the early commands' end, in a
@@ -1458,6 +1516,9 @@ static struct
 		VkDeviceSize index_offset;
 	} bound;
 	VkDescriptorSet bound_textures;
+	/* (the texture descriptors pushed in this command buffer) */
+	struct xgpu_vulkan_texture pushed_textures[XGPU_VULKAN_TEXTURES];
+	int pushed_textures_valid;
 	struct xgpu_vulkan_texture last_textures[XGPU_VULKAN_TEXTURES];
 	VkDescriptorSet last_texture_set;
 	int last_texture_valid;
@@ -1543,7 +1604,7 @@ static struct
 	each frame is shown for (FIFO; the swapchain's present mode is made for
 	0 or more) */
 	int interval;
-	/* display.low_latency (any thread, atomic: 0 auto, 1 on, 2 off), and
+	/* display.low_latency (any thread, atomic: 0 auto, 1 on, 2 off, 3 VRR), and
 	whether the game is paced by the display now (xgpu_vulkan_pacing.c);
 	the device has VK_KHR_present_id and VK_KHR_present_wait, and
 	VK_GOOGLE_display_timing */
@@ -1572,6 +1633,15 @@ static struct
 	occlusion's sets name (NULL: the stand-in, a 1x1 of every light seen:
 	xgpu_vulkan_light_shadows_set) */
 	struct xgpu_vulkan_image *light_shadows, *light_shadows_stand_in;
+	/* the enhanced flashlight's shadow map (flashlight_shadow_make) */
+	struct xgpu_vulkan_image *flashlight_shadow;
+	/* display.rt_bounce: the bounced light the occlusion's sets name (NULL:
+	the stand-in, a 1x1 of none: xgpu_vulkan_rt_bounce_set) */
+	struct xgpu_vulkan_image *rt_bounce, *rt_bounce_stand_in;
+	/* the light-transport pass's light table the occlusion's sets name
+	(NULL: the bounced light's image stands in, never read: the forward
+	receivers are made only with the pass on, xgpu_vulkan_lt_table_set) */
+	struct xgpu_vulkan_image *lt_table;
 	uint64_t occlusion_serial, occlusion_world_number;
 	/* the window's display (any thread, atomic: HDR on, its SDR white's
 	and its headroom's bits, and whether they changed since the render
@@ -1896,14 +1966,38 @@ enum
 	BUFFER_DEVICE,
 	BUFFER_HOST,
 	BUFFER_READBACK,
+	/* (written by the CPU and read by the GPU as BUFFER_HOST, in bar
+	memory where there is some and it's asked for: the ring, the mirror's
+	segments and their spares) */
+	BUFFER_RING,
+	BUFFER_MIRROR,
 };
+
+#define BAR_RING 1
+#define BAR_MIRROR 2
+/* (a heap no larger than 2 GB is not used: the old 256 MB window, which
+the driver keeps for its own use, or a small card's, where the ring and the
+mirror at their largest, 128 + 256 MB and the rename spares' 64 MB, would
+take a share the textures need) */
+#define BAR_HEAP_LEAST ((VkDeviceSize)2048 * 1024 * 1024)
+
+/* the bar memory's type for a buffer of these memory type bits made for
+host, or -1 */
+static int bar_type_for(uint32_t bits, int host)
+{
+	int wanted = host == BUFFER_RING ? BAR_RING : host == BUFFER_MIRROR ? BAR_MIRROR : 0;
+
+	if (!wanted || !(vk.bar_uploads & wanted) || vk.bar_type < 0 || !(bits & (1u << vk.bar_type)))
+		return -1;
+	return vk.bar_type;
+}
 
 static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, VkBuffer *buffer,
 	struct allocation *memory, void **mapped)
 {
 	VkBufferCreateInfo info;
 	VkMemoryRequirements requirements;
-	int type;
+	int type, bar_mapped = 0;
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1920,18 +2014,42 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 	type = host == BUFFER_READBACK ? memory_type(requirements.memoryTypeBits,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
 		0) : -1;
-	if (type < 0)
+	/* (the ring and the mirror in bar memory, read by the GPU from its own
+	memory rather than across the bus; where it cannot be mapped, in the
+	host's memory as before) */
+	memset(memory, 0, sizeof(*memory));
+	if (type < 0 && (type = bar_type_for(requirements.memoryTypeBits, host)) >= 0)
+	{
+		VkMemoryAllocateInfo allocate;
+
+		memset(&allocate, 0, sizeof(allocate));
+		allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		allocate.allocationSize = requirements.size;
+		allocate.memoryTypeIndex = (uint32_t)type;
+		if (vkAllocateMemory(vk.device, &allocate, NULL, &memory->memory) == VK_SUCCESS)
+		{
+			memory->size = requirements.size;
+			if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) == VK_SUCCESS)
+				bar_mapped = 1;
+			else
+				memory_release(memory);
+		}
+		else
+			memory->memory = VK_NULL_HANDLE;
+		type = -1;
+	}
+	if (!memory->memory && type < 0)
 		type = host ? memory_type(requirements.memoryTypeBits,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0) :
 			memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-	if (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory))
+	if (!memory->memory && (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory)))
 	{
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		*buffer = VK_NULL_HANDLE;
 		return 0;
 	}
 	if (!check(vkBindBufferMemory(vk.device, *buffer, memory->memory, 0), "vkBindBufferMemory") ||
-		(host && !check(vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped), "vkMapMemory")))
+		(host && !bar_mapped && !check(vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped), "vkMapMemory")))
 	{
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		memory_release(memory);
@@ -2360,6 +2478,7 @@ static void recording_begin(void)
 	vk.segment_open = 0;
 	vk.bound_pipeline = VK_NULL_HANDLE;
 	memset(&vk.bound, 0, sizeof(vk.bound));
+	vk.pushed_textures_valid = 0;
 	vk.last_texture_valid = 0;
 	/* (without discards the main command buffer is recorded as drawn: its
 	timestamps written as it is, segments_play's otherwise) */
@@ -3782,7 +3901,9 @@ static void timing_mark(VkCommandBuffer main, const struct segment *segment, int
 	else
 	{
 		image = segment->color.image ? segment->color.image : segment->depth.image;
-		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%ux%u%s%s%s", aside ? "aside " : "pass ",
+		/* (a setting's pass named by its owner first, where the passes' owners are kept: HALO_PASS_TIMES) */
+		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%s%s%ux%u%s%s%s",
+			segment->owner ? segment->owner : "", segment->owner ? " " : "", aside ? "aside " : "pass ",
 			segment->area.extent.width, segment->area.extent.height, segment->color.image ? " colour" : "",
 			segment->depth.image ? " depth" : "", image && image->description.samples > 1 ? " msaa" : "");
 		timing.passes[timing.pass_count].width = segment->area.extent.width;
@@ -4633,6 +4754,9 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 				vk.last_texture_valid = 0;
 		}
 	}
+	/* (a command buffer that had pushed this view cannot keep it after the
+	image has been let go of) */
+	vk.pushed_textures_valid = 0;
 	memset(&item, 0, sizeof(item));
 	/* (after the submission being recorded, which may use it) */
 	item.serial = vk.serial;
@@ -4853,15 +4977,24 @@ void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_le
 
 int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
 {
+	uint32_t layer;
+
 	if (!source || !destination || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
 		source->aspect != destination->aspect || source->description.format != destination->description.format ||
 		source->description.samples > 1 || destination->description.samples > 1 ||
 		source->description.width != destination->description.width ||
-		source->description.height != destination->description.height)
+		source->description.height != destination->description.height ||
+		source->description.depth_or_layers != destination->description.depth_or_layers)
 	{
 		return 0;
 	}
-	return image_copy(source, 0, 0, destination, 0, 0, 1);
+	/* (each layer: the VR mode's eyes) */
+	for (layer = 0; layer < (source->description.depth_or_layers ? source->description.depth_or_layers : 1); layer++)
+	{
+		if (!image_copy(source, 0, layer, destination, 0, layer, 1))
+			return 0;
+	}
+	return 1;
 }
 
 static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
@@ -4983,6 +5116,7 @@ void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 	took the bind point's descriptor sets' place in the command buffer) */
 	vk.bound_pipeline = VK_NULL_HANDLE;
 	memset(&vk.bound, 0, sizeof(vk.bound));
+	vk.pushed_textures_valid = 0;
 }
 
 VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image)
@@ -5320,6 +5454,45 @@ static int readback(struct xgpu_vulkan_image *image, uint32_t layer, VkDeviceSiz
 	return 1;
 }
 
+/* a 2D colour image's first level's bytes' digest (64-bit FNV-1a), after
+the work recorded so far (waits for the GPU): the replay's checks that two
+plays leave the same state (rt_state); 0 where it cannot be read */
+uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image)
+{
+	uint64_t digest = 0xcbf29ce484222325ull;
+	size_t size, index;
+	uint32_t texel;
+
+	if (!image)
+		return 0;
+	switch (image->description.format)
+	{
+	case XGPU_VULKAN_FORMAT_RGBA32F:
+	case XGPU_VULKAN_FORMAT_RGBA32_UINT:
+		texel = 16;
+		break;
+	case XGPU_VULKAN_FORMAT_RGBA16F:
+	case XGPU_VULKAN_FORMAT_RG32_UINT:
+	case XGPU_VULKAN_FORMAT_RGBA16:
+		texel = 8;
+		break;
+	case XGPU_VULKAN_FORMAT_RGBA8:
+		texel = 4;
+		break;
+	default:
+		return 0;
+	}
+	size = (size_t)image->description.width * image->description.height * texel;
+	if (image->description.type != XGPU_VULKAN_IMAGE_2D || !readback(image, 0, (VkDeviceSize)size))
+		return 0;
+	for (index = 0; index < size; index++)
+	{
+		digest ^= vk.readback_mapped[index];
+		digest *= 0x100000001b3ull;
+	}
+	return digest ? digest : 1;
+}
+
 int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uint16_t **halves)
 {
 	size_t size = (size_t)image->description.width * image->description.height * 8;
@@ -5398,26 +5571,209 @@ int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, voi
 	return 1;
 }
 
+/* ---------- readbacks without a wait (xgpu_vulkan_readback_begin)
+
+The copy is recorded after the frame's work so far and submitted with it,
+not waited for; the thread that writes the picture waits for it on the
+timeline, as the timeline's watcher does, and reads the buffer where the
+GPU left it. A
+buffer let go of is used again once the GPU is past its copy, kept at the
+largest size asked for. */
+
+#define LATER_READBACKS 2
+
+struct xgpu_vulkan_readback
+{
+	VkBuffer buffer;
+	struct allocation memory;
+	unsigned char *mapped;
+	VkDeviceSize size;
+	/* the submission that copies into it (the render thread's) */
+	uint64_t serial;
+	/* handed out and not yet let go of (with the lock) */
+	int held;
+};
+
+static struct
+{
+	pthread_mutex_t lock;
+	pthread_cond_t released;
+	struct xgpu_vulkan_readback buffers[LATER_READBACKS];
+	/* (the renderer shutting down: none handed out) */
+	int stopping;
+} readbacks = { .lock = PTHREAD_MUTEX_INITIALIZER, .released = PTHREAD_COND_INITIALIZER };
+
+struct xgpu_vulkan_readback *xgpu_vulkan_readback_begin(struct xgpu_vulkan_image *image, uint32_t layer, int *format)
+{
+	struct xgpu_vulkan_readback *readback = NULL;
+	VkCommandBuffer commands;
+	VkBufferImageCopy copy;
+	VkDeviceSize size;
+	uint64_t done;
+	uint32_t index;
+
+	if (!image || image->description.samples > 1 || (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+		(image->description.format != XGPU_VULKAN_FORMAT_RGBA16F && image->description.format != XGPU_VULKAN_FORMAT_RGBA16 &&
+		image->description.format != XGPU_VULKAN_FORMAT_BGRA8))
+	{
+		return NULL;
+	}
+	*format = image->description.format;
+	size = (VkDeviceSize)image->description.width * image->description.height *
+		(image->description.format == XGPU_VULKAN_FORMAT_BGRA8 ? 4 : 8);
+	done = completed_serial();
+	pthread_mutex_lock(&readbacks.lock);
+	for (index = 0; index < LATER_READBACKS && !readbacks.stopping && !readback; index++)
+	{
+		if (!readbacks.buffers[index].held && readbacks.buffers[index].serial <= done)
+			readback = &readbacks.buffers[index];
+	}
+	if (readback)
+		readback->held = 1;
+	pthread_mutex_unlock(&readbacks.lock);
+	if (!readback)
+		return NULL;
+	if (size > readback->size)
+	{
+		if (readback->buffer)
+		{
+			vkDestroyBuffer(vk.device, readback->buffer, NULL);
+			memory_release(&readback->memory);
+			readback->buffer = VK_NULL_HANDLE;
+			readback->size = 0;
+		}
+		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &readback->buffer, &readback->memory,
+			(void **)&readback->mapped))
+		{
+			readback->buffer = VK_NULL_HANDLE;
+			xgpu_vulkan_readback_release(readback);
+			return NULL;
+		}
+		readback->size = size;
+	}
+	commands = main_commands();
+	image_use(image);
+	memset(&copy, 0, sizeof(copy));
+	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copy.imageSubresource.baseArrayLayer = layer;
+	copy.imageSubresource.layerCount = 1;
+	copy.imageExtent.width = image->description.width;
+	copy.imageExtent.height = image->description.height;
+	copy.imageExtent.depth = 1;
+	vkCmdCopyImageToBuffer(commands, image->image, VK_IMAGE_LAYOUT_GENERAL, readback->buffer, 1, &copy);
+	/* (what draws or copies into the image again in this submission comes
+	after the copy, which no wait for the GPU now ends) */
+	image_read_done(commands, image);
+	barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+		VK_ACCESS_HOST_READ_BIT);
+	/* (submitted now, not waited for, as read_pixels submits it: the copy
+	is on its way whatever the render thread does next, quitting too, so
+	that its waiter, which the game's exit waits for, never waits on work
+	not submitted) */
+	readback->serial = xgpu_vulkan_fence();
+	return readback;
+}
+
+const void *xgpu_vulkan_readback_wait(struct xgpu_vulkan_readback *readback)
+{
+	VkSemaphoreWaitInfo info;
+	uint64_t serial = readback->serial;
+
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+	info.semaphoreCount = 1;
+	info.pSemaphores = &vk.timeline;
+	info.pValues = &serial;
+	for (;;)
+	{
+		/* (waits that end by themselves, not through the calls' watch, which
+		counts the render thread's: the timeline's watcher's) */
+		VkResult result = (calls_installed ? vkWaitSemaphores_unwatched : vkWaitSemaphores)(vk.device, &info,
+			50000000ULL);
+		int stopping;
+
+		if (result == VK_SUCCESS)
+			return readback->mapped;
+		if (result != VK_TIMEOUT)
+			return NULL;
+		/* (shutting down, the GPU idle: a copy not done by now never is) */
+		pthread_mutex_lock(&readbacks.lock);
+		stopping = readbacks.stopping;
+		pthread_mutex_unlock(&readbacks.lock);
+		if (stopping)
+			return NULL;
+	}
+}
+
+void xgpu_vulkan_readback_release(struct xgpu_vulkan_readback *readback)
+{
+	if (!readback)
+		return;
+	pthread_mutex_lock(&readbacks.lock);
+	readback->held = 0;
+	pthread_cond_broadcast(&readbacks.released);
+	pthread_mutex_unlock(&readbacks.lock);
+}
+
+/* (the device idle) every buffer handed out let go of, and freed */
+static void readbacks_stop(void)
+{
+	uint32_t index;
+
+	pthread_mutex_lock(&readbacks.lock);
+	readbacks.stopping = 1;
+	for (index = 0; index < LATER_READBACKS; index++)
+	{
+		while (readbacks.buffers[index].held)
+			pthread_cond_wait(&readbacks.released, &readbacks.lock);
+	}
+	pthread_mutex_unlock(&readbacks.lock);
+	for (index = 0; index < LATER_READBACKS; index++)
+	{
+		struct xgpu_vulkan_readback *readback = &readbacks.buffers[index];
+
+		if (readback->buffer)
+		{
+			vkDestroyBuffer(vk.device, readback->buffer, NULL);
+			memory_release(&readback->memory);
+		}
+		memset(readback, 0, sizeof(*readback));
+	}
+}
+
 /* ---------- buffers */
 
 #define BUFFER_USAGE (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | \
 	VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | \
 	VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
 
-struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
+static struct xgpu_vulkan_buffer *buffer_create(uint32_t size, int host)
 {
 	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
 
 	if (!buffer)
 		return NULL;
-	if (!buffer_make(size, BUFFER_USAGE, 1, &buffer->buffer, &buffer->memory, &buffer->mapped))
+	if (!buffer_make(size, BUFFER_USAGE, host, &buffer->buffer, &buffer->memory, &buffer->mapped))
 	{
 		free(buffer);
 		return NULL;
 	}
+	buffer->host = (uint8_t)host;
 	buffer->size = size;
 	memset(buffer->mapped, 0, size);
 	return buffer;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
+{
+	return buffer_create(size, BUFFER_HOST);
+}
+
+/* (the mirror's segments, in bar memory where there is some: what the CPU
+reads back of them, xgpu_vulkan_buffer_contents, it reads slowly there) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size)
+{
+	return buffer_create(size, BUFFER_MIRROR);
 }
 
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer)
@@ -5458,6 +5814,7 @@ struct buffer_spare
 	struct allocation memory;
 	void *mapped;
 	uint32_t size;
+	uint8_t host;
 	/* the last submission that may read it */
 	uint64_t serial;
 };
@@ -5473,14 +5830,15 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	memset(&fresh, 0, sizeof(fresh));
 	for (index = 0; index < vk.spare_count; index++)
 	{
-		if (vk.spares[index].size == buffer->size && vk.spares[index].serial <= done)
+		if (vk.spares[index].size == buffer->size && vk.spares[index].host == buffer->host &&
+			vk.spares[index].serial <= done)
 		{
 			fresh = vk.spares[index];
 			vk.spares[index] = vk.spares[--vk.spare_count];
 			break;
 		}
 	}
-	if (!fresh.buffer && !buffer_make(buffer->size, BUFFER_USAGE, 1, &fresh.buffer, &fresh.memory, &fresh.mapped))
+	if (!fresh.buffer && !buffer_make(buffer->size, BUFFER_USAGE, buffer->host, &fresh.buffer, &fresh.memory, &fresh.mapped))
 		return 0;
 	if (vk.spare_count == vk.spare_capacity)
 	{
@@ -5506,6 +5864,7 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	old.memory = buffer->memory;
 	old.mapped = buffer->mapped;
 	old.size = buffer->size;
+	old.host = buffer->host;
 	old.serial = vk.serial;
 	commands = early_commands();
 	memset(&copy, 0, sizeof(copy));
@@ -6338,9 +6697,30 @@ VkPipeline xgpu_vulkan_pipeline(const struct xgpu_vulkan_pipeline_description *d
 	return entry->pipeline;
 }
 
+/* debug.frame_time (HALO_FRAME_TIME: each frame a fixed game time, for runs
+that must draw the same pictures every time: the determinism check,
+tools/rt2_clips.py): a pipeline asked for is made and waited for, never
+skipped for as many frames as its compiler takes */
+static int pipeline_frames_fixed(void)
+{
+	static int fixed = -1;
+
+	if (fixed < 0)
+	{
+		const char *seconds = getenv("HALO_FRAME_TIME");
+
+		fixed = seconds && atof(seconds) > 0.0;
+	}
+	return fixed;
+}
+
 VkPipeline xgpu_vulkan_pipeline_ready(const struct xgpu_vulkan_pipeline_description *description)
 {
-	struct pipeline_entry *entry = pipeline_find_apart(description, 1);
+	struct pipeline_entry *entry;
+
+	if (pipeline_frames_fixed())
+		return xgpu_vulkan_pipeline(description);
+	entry = pipeline_find_apart(description, 1);
 
 	if (!entry)
 		return VK_NULL_HANDLE;
@@ -6464,6 +6844,7 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 	played after other passes' commands) */
 	vk.bound_pipeline = VK_NULL_HANDLE;
 	memset(&vk.bound, 0, sizeof(vk.bound));
+	vk.pushed_textures_valid = 0;
 }
 
 /* ---------- a pass kept to the part of its target it covers
@@ -7287,9 +7668,10 @@ occlusion binds it: the last one, where it is of the same field and
 submission, else one written now */
 static VkDescriptorSet occlusion_set(void)
 {
-	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image;
+	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
+	VkDescriptorImageInfo lt_table_image;
 	VkDescriptorBufferInfo block;
-	VkWriteDescriptorSet writes[8];
+	VkWriteDescriptorSet writes[10];
 	VkWriteDescriptorSetAccelerationStructureKHR scene_write;
 	VkAccelerationStructureKHR scene = VK_NULL_HANDLE;
 	struct xgpu_vulkan_image *field = xgpu_vulkan_world_ao_field_image();
@@ -7298,12 +7680,14 @@ static VkDescriptorSet occlusion_set(void)
 	struct xgpu_vulkan_image *objects = xgpu_vulkan_world_ao_objects_image();
 	struct xgpu_vulkan_image *pixels = xgpu_vulkan_world_ao_pixels_image();
 	struct xgpu_vulkan_image *shadows = vk.light_shadows ? vk.light_shadows : vk.light_shadows_stand_in;
+	struct xgpu_vulkan_image *bounce = vk.rt_bounce ? vk.rt_bounce : vk.rt_bounce_stand_in;
+	struct xgpu_vulkan_image *lt_table = vk.lt_table && vk.lt_table->sampled ? vk.lt_table : bounce;
 	uint64_t serial = vk.serial;
 	int index;
 
 	if (!field || !field->sampled || !table || !table->sampled || !scenery || !scenery->sampled ||
 		!objects || !objects->sampled || !pixels || !pixels->sampled || !shadows || !shadows->sampled ||
-		!vk.occlusion_layout)
+		!bounce || !bounce->sampled || !vk.occlusion_layout)
 		return VK_NULL_HANDLE;
 	/* (display.ambient_occlusion "world"'s block in this submission's ring) */
 	if (!xgpu_vulkan_world_ao_block(serial, &block))
@@ -7322,6 +7706,8 @@ static VkDescriptorSet occlusion_set(void)
 	objects->used = vk.serial;
 	pixels->used = vk.serial;
 	shadows->used = vk.serial;
+	bounce->used = vk.serial;
+	lt_table->used = vk.serial;
 	if (vk.occlusion_set && vk.occlusion_serial == vk.serial && vk.occlusion_world_number == xgpu_vulkan_world_ao_number())
 		return vk.occlusion_set;
 	vk.occlusion_set = set_allocate(vk.occlusion_layout);
@@ -7343,8 +7729,12 @@ static VkDescriptorSet occlusion_set(void)
 	pixels_image.imageView = pixels->sampled;
 	shadows_image = field_image;
 	shadows_image.imageView = shadows->sampled;
+	bounce_image = field_image;
+	bounce_image.imageView = bounce->sampled;
+	lt_table_image = field_image;
+	lt_table_image.imageView = lt_table->sampled;
 	memset(writes, 0, sizeof(writes));
-	for (index = 0; index < 7; index++)
+	for (index = 0; index < 9; index++)
 	{
 		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[index].dstSet = vk.occlusion_set;
@@ -7366,20 +7756,24 @@ static VkDescriptorSet occlusion_set(void)
 	writes[5].pImageInfo = &pixels_image;
 	writes[6].dstBinding = XGPU_VULKAN_BINDING_LIGHT_SHADOWS;
 	writes[6].pImageInfo = &shadows_image;
+	writes[7].dstBinding = XGPU_VULKAN_BINDING_RT_BOUNCE;
+	writes[7].pImageInfo = &bounce_image;
+	writes[8].dstBinding = XGPU_VULKAN_BINDING_LT_TABLE;
+	writes[8].pImageInfo = &lt_table_image;
 	if (scene)
 	{
 		memset(&scene_write, 0, sizeof(scene_write));
 		scene_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
 		scene_write.accelerationStructureCount = 1;
 		scene_write.pAccelerationStructures = &scene;
-		writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[7].pNext = &scene_write;
-		writes[7].dstSet = vk.occlusion_set;
-		writes[7].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		writes[7].descriptorCount = 1;
-		writes[7].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[9].pNext = &scene_write;
+		writes[9].dstSet = vk.occlusion_set;
+		writes[9].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		writes[9].descriptorCount = 1;
+		writes[9].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 	}
-	vkUpdateDescriptorSets(vk.device, scene ? 8 : 7, writes, 0, NULL);
+	vkUpdateDescriptorSets(vk.device, scene ? 10 : 9, writes, 0, NULL);
 	return vk.occlusion_set;
 }
 
@@ -7397,6 +7791,48 @@ void xgpu_vulkan_light_shadows_set(struct xgpu_vulkan_image *image)
 int xgpu_vulkan_light_shadows_bound(const struct xgpu_vulkan_image *image)
 {
 	return image && vk.light_shadows == image;
+}
+
+/* display.rt_bounce: the bounced light the occlusion's sets name from now
+on (xgpu_vulkan_gi.c; NULL: the stand-in, none) */
+void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image)
+{
+	if (vk.rt_bounce == image)
+		return;
+	vk.rt_bounce = image;
+	xgpu_vulkan_world_ao_touch();
+}
+
+int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image)
+{
+	return image && vk.rt_bounce == image;
+}
+
+/* the light-transport pass's light table the occlusion's sets name from
+now on (xgpu_vulkan_lt.c; NULL: none) */
+void xgpu_vulkan_lt_table_set(struct xgpu_vulkan_image *image)
+{
+	if (vk.lt_table == image)
+		return;
+	vk.lt_table = image;
+	xgpu_vulkan_world_ao_touch();
+}
+
+static int rt_bounce_stand_in_make(void)
+{
+	static const unsigned char none[4] = { 0, 0, 0, 0 };
+	struct xgpu_vulkan_image_description description;
+
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA8;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED;
+	description.width = description.height = description.depth_or_layers = description.levels = 1;
+	vk.rt_bounce_stand_in = xgpu_vulkan_image_create(&description);
+	if (!vk.rt_bounce_stand_in)
+		return 0;
+	xgpu_vulkan_image_upload(vk.rt_bounce_stand_in, 0, 0, 0, 0, 0, 1, 1, 1, none, 4, 4);
+	return 1;
 }
 
 static int light_shadows_stand_in_make(void)
@@ -7520,23 +7956,14 @@ static struct texture_set_entry *texture_set_take(const struct texture_set_key *
 	return entry;
 }
 
-/* the descriptor set of the stages' textures: the last draw's, one kept
-with the same views and samplers (the game's draws come back to the same
-few, frame after frame), or one written now */
-static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+/* (the stages' images: their views and samplers, and what this submission
+uses for a descriptor set or a pushed set) */
+static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES],
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES])
 {
-	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
-	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
 	struct xgpu_vulkan_image *sampled[XGPU_VULKAN_TEXTURES];
-	VkDescriptorSet set = VK_NULL_HANDLE;
-	struct texture_set_key key;
-	struct texture_set_entry *entry;
-	uint32_t bucket;
 	int stage;
 
-	if (vk.last_texture_valid && !memcmp(vk.last_textures, textures, sizeof(vk.last_textures)))
-		return vk.last_texture_set;
-	memset(&key, 0, sizeof(key));
 	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
 	{
 		const struct xgpu_vulkan_texture *texture = &textures[stage];
@@ -7550,18 +7977,43 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 			if (!image->sampled_2d)
 				image->sampled_2d = view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 1);
 			if (!image->sampled_2d)
-				return VK_NULL_HANDLE;
+				return 0;
 			images[stage].imageView = image->sampled_2d;
 		}
 		images[stage].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		sampled[stage] = image;
-		key.views[stage] = images[stage].imageView;
-		key.samplers[stage] = images[stage].sampler;
-		key.numbers[stage] = image->number;
 	}
 	/* (its images used by this submission: destroyed after it) */
 	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
 		sampled[stage]->used = vk.serial;
+	return 1;
+}
+
+/* the descriptor set of the stages' textures: the last draw's, one kept
+with the same views and samplers (the game's draws come back to the same
+few, frame after frame), or one written now */
+static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+{
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
+	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	struct texture_set_key key;
+	struct texture_set_entry *entry;
+	uint32_t bucket;
+	int stage;
+
+	if (vk.last_texture_valid && !memcmp(vk.last_textures, textures, sizeof(vk.last_textures)))
+		return vk.last_texture_set;
+	if (!texture_images(textures, images))
+		return VK_NULL_HANDLE;
+	memset(&key, 0, sizeof(key));
+	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
+	{
+		key.views[stage] = images[stage].imageView;
+		key.samplers[stage] = images[stage].sampler;
+		key.numbers[stage] = (textures[stage].image && textures[stage].image->sampled ? textures[stage].image :
+			vk.stand_ins[textures[stage].kind & 3])->number;
+	}
 	bucket = (uint32_t)(bytes_hash64(&key, sizeof(key)) % TEXTURE_SET_BUCKETS);
 	entry = texture_set_find(&key, bucket);
 	if (entry)
@@ -7605,6 +8057,35 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 	vk.last_texture_valid = 1;
 	vk.statistics.texture_sets_written++;
 	return set;
+}
+
+/* (the stages' textures pushed into this command buffer, unless its previous
+draw pushed the same ones) */
+static int texture_push(VkCommandBuffer commands, const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+{
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
+	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
+	int stage;
+
+	if (vk.pushed_textures_valid && !memcmp(vk.pushed_textures, textures, sizeof(vk.pushed_textures)))
+		return 1;
+	if (!texture_images(textures, images))
+		return 0;
+	memset(writes, 0, sizeof(writes));
+	/* (one write per binding: PowerVR does not reliably advance over a
+	multi-binding write, as texture_set) */
+	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
+	{
+		writes[stage].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[stage].dstBinding = (uint32_t)stage;
+		writes[stage].descriptorCount = 1;
+		writes[stage].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[stage].pImageInfo = &images[stage];
+	}
+	vkCmdPushDescriptorSetKHR(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 1, XGPU_VULKAN_TEXTURES, writes);
+	memcpy(vk.pushed_textures, textures, sizeof(vk.pushed_textures));
+	vk.pushed_textures_valid = 1;
+	return 1;
 }
 
 static VkPrimitiveTopology topology_of(uint8_t topology)
@@ -8133,9 +8614,12 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		return;
 	/* (the texture set first: it may begin the recording) */
 	recording_begin();
-	sets[1] = texture_set(draw->textures);
-	if (!sets[1])
-		return;
+	if (!vk.push_textures)
+	{
+		sets[1] = texture_set(draw->textures);
+		if (!sets[1])
+			return;
+	}
 	/* A draw that samples the depth attachment it is tested against (the
 	VR mode's effects) is drawn in a pass of its own that writes no depth
 	or stencil, which draws that read none of them may share; one that
@@ -8160,7 +8644,10 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		/* (and the enhanced dynamic lights' cells, which the draws' set
 		names: no upload of them put aside before this pass) */
 		if (draw->dynamic_lights)
+		{
 			image_use(vk.lights_cells);
+			image_use(vk.flashlight_shadow);
+		}
 		/* (and display.ambient_occlusion "world"'s) */
 		if (draw->ambient_occlusion)
 		{
@@ -8176,6 +8663,8 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw->pipeline);
 		vk.bound_pipeline = draw->pipeline;
 	}
+	if (vk.push_textures && !texture_push(commands, draw->textures))
+		return;
 	viewport.x = (float)dynamic->viewport[0];
 	viewport.y = (float)dynamic->viewport[1];
 	viewport.width = (float)dynamic->viewport[2];
@@ -8319,11 +8808,24 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	}
 	/* (the lights written after this are written after it: in order) */
 	if (draw->dynamic_lights)
+	{
 		vk.lights_block->used = vk.lights_cells->used = vk.serial;
+		if (vk.flashlight_shadow)
+			vk.flashlight_shadow->used = vk.serial;
+	}
 	sets[0] = vk.draw_set;
 	offsets[0] = (uint32_t)draw->constants.offset;
 	offsets[1] = (uint32_t)draw->uniforms.offset;
-	if (memcmp(vk.bound.sets, sets, sizeof(sets)) || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+	if (vk.push_textures)
+	{
+		if (vk.bound.sets[0] != sets[0] || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+		{
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 1, sets, 2, offsets);
+			vk.bound.sets[0] = sets[0];
+			memcpy(vk.bound.offsets, offsets, sizeof(offsets));
+		}
+	}
+	else if (memcmp(vk.bound.sets, sets, sizeof(sets)) || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
 	{
 		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 2, sets, 2, offsets);
 		memcpy(vk.bound.sets, sets, sizeof(sets));
@@ -8885,7 +9387,7 @@ static void hdr_metadata_set(int made);
 void xgpu_vulkan_hdr_state(int active, int mode, int paper_white_nits, int paper_white, int ui_nits)
 {
 	vk.hdr_active = active != 0;
-	vk.hdr_mode = mode == XGPU_HDR_MODE_PUNCHY ? XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
+	vk.hdr_mode = mode == XGPU_HDR_MODE_PUNCHY || mode == XGPU_HDR_MODE_CAMERA ? mode : XGPU_HDR_MODE_FAITHFUL;
 	vk.hdr_paper_white_nits = paper_white_nits > 0 ? paper_white_nits : 0;
 	vk.hdr_paper_white = paper_white > 0 ? paper_white : 100;
 	vk.hdr_ui_nits = ui_nits > 0 ? ui_nits : 0;
@@ -9211,10 +9713,15 @@ static int swapchain_make(void)
 	presents): the least, two at least, so that the swapchain itself bounds
 	the frames queued ahead of the display, beside the GPU's bound
 	(xgpu_vulkan_pacing_frames_ahead). Else one more than the least, for
-	the frames queued ahead) */
+	the frames queued ahead. VRR: two may wait for it, so four, the render
+	thread never held for an image while the display is slow to let one go) */
 	info.minImageCount = capabilities.minImageCount + 1;
 	if (vk.paced && vk.interval <= 1)
-		info.minImageCount = capabilities.minImageCount > 3 ? capabilities.minImageCount : 3;
+	{
+		uint32_t least = vk.paced == XGPU_VULKAN_PACING_VARIABLE ? 4 : 3;
+
+		info.minImageCount = capabilities.minImageCount > least ? capabilities.minImageCount : least;
+	}
 	else if (!vk.paced && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR)
 		info.minImageCount = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
@@ -9304,7 +9811,7 @@ void xgpu_vulkan_window_hidden(int hidden)
 
 void xgpu_vulkan_window_low_latency(int mode)
 {
-	__atomic_store_n(&vk.low_latency, (uint32_t)(mode >= 0 && mode <= 2 ? mode : 0), __ATOMIC_RELEASE);
+	__atomic_store_n(&vk.low_latency, (uint32_t)(mode >= 0 && mode <= 3 ? mode : 0), __ATOMIC_RELEASE);
 }
 
 void xgpu_vulkan_window_interval(int interval)
@@ -10533,7 +11040,8 @@ static void frame_pacing_update(void)
 	fifo = vk.swapchain ? vk.present_mode == VK_PRESENT_MODE_FIFO_KHR : vk.interval > 0;
 	paced = xgpu_vulkan_pacing_mode((int)__atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE), vk.interval, fifo,
 		vk.frame % 120 ? 0 : host_vulkan_display_period());
-	if (!paced != !vk.paced && vk.swapchain && vk.interval <= 1)
+	if ((!paced != !vk.paced || (paced == XGPU_VULKAN_PACING_VARIABLE) != (vk.paced == XGPU_VULKAN_PACING_VARIABLE)) &&
+		vk.swapchain && vk.interval <= 1)
 		vk.swapchain_stale = 1;
 	vk.paced = paced;
 }
@@ -12223,6 +12731,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int present_ids = device_has_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
 		device_has_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
 	int display_timing = device_has_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+	/* (debug.vulkan_push_textures: the per-draw texture set pushed into the
+	command buffer, where the device offers it: its images need no descriptor
+	set or descriptor-pool space) */
+	int push_descriptors = options->push_textures && device_has_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 	VkPhysicalDevicePresentIdFeaturesKHR available_id, present_id;
 	VkPhysicalDevicePresentWaitFeaturesKHR available_wait, present_wait;
 	/* (display.ambient_occlusion "ray_traced": ray queries through
@@ -12360,6 +12872,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	where the device has it) */
 	if (vk.surface || (vk.surface_create && device_has_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME)))
 		extensions[extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+	if (push_descriptors)
+		extensions[extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
 	chain = &rendering.pNext;
 	if (custom_border && available_border.customBorderColors && available_border.customBorderColorWithoutFormat)
 	{
@@ -12533,6 +13047,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	if (vk.hdr_metadata)
 		LOAD(vkSetHdrMetadataEXT)
 #undef LOAD
+	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
 	if (vk.capabilities.ray_queries)
 	{
@@ -12553,6 +13068,29 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device.scratch_alignment = structure_properties.minAccelerationStructureScratchOffsetAlignment;
 		device.timestamp_period = vk.capabilities.gpu_timestamps ? vk.properties.limits.timestampPeriod : 0.0f;
 		vk.capabilities.ray_queries = xgpu_vulkan_rt_create(&device);
+		/* (the render geometry's budget by the GPU's class: a discrete
+		card's by its memory, an integrated one's, which shares the
+		system's, smaller; the Steam Deck's class the least) */
+		if (vk.capabilities.ray_queries)
+		{
+			VkDeviceSize local = 0;
+			uint32_t heap;
+			int discrete = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+
+			for (heap = 0; heap < vk.memory_properties.memoryHeapCount; heap++)
+			{
+				if (vk.memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+					local += vk.memory_properties.memoryHeaps[heap].size;
+			}
+			if (discrete)
+				vk.capabilities.rt_budget = local >= ((VkDeviceSize)12 << 30) ? 512 : local >= ((VkDeviceSize)6 << 30) ?
+					256 : 128;
+			else
+				vk.capabilities.rt_budget = local >= ((VkDeviceSize)8 << 30) ? 256 : local >= ((VkDeviceSize)2 << 30) ?
+					128 : 64;
+			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's budget %d MB (%s, %.1f GB device-local)",
+				vk.capabilities.rt_budget, discrete ? "discrete" : "integrated", (double)local / 1073741824.0);
+		}
 	}
 
 	vk.capabilities.largest_target = vk.properties.limits.maxImageDimension2D;
@@ -12651,6 +13189,51 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.own_memory = own_memory && *own_memory ? atoi(own_memory) != 0 : v3d;
 		vk.capabilities.completion_told = !(fence_wait && *fence_wait) || atoi(fence_wait) == 0;
 	}
+	/* (bar memory: the ring and the mirror's segments, which the CPU writes
+and the GPU reads every frame, in the device's own memory where the CPU can
+write all of it, a heap larger than the old 256 MB window, and where the
+host's memory isn't the device's already (not an integrated GPU).
+debug.vulkan_bar_uploads, on by default; off, neither) */
+	vk.bar_type = -1;
+	if (options->bar_uploads)
+	{
+		int host = memory_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+		uint32_t index;
+
+		/* (not on an integrated GPU, whose "device" memory is the host's own:
+		omarchy's Radeon 8060S measured no faster with it, a little slower
+		(1% low 122 against 131 fps), and the Steam Deck's is a small carve-out
+		the textures need; RADV lists the host's GTT type first, so the test
+		below on the first host type does not catch it) */
+		int integrated = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+
+		vk.bar_uploads = integrated ? 0 : BAR_RING | BAR_MIRROR;
+		for (index = 0; vk.bar_uploads && host >= 0 && index < vk.memory_properties.memoryTypeCount; index++)
+		{
+			const VkMemoryType *type = &vk.memory_properties.memoryTypes[index];
+			VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+				VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+			if (vk.memory_properties.memoryTypes[host].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+				break;
+			if ((type->propertyFlags & wanted) == wanted &&
+				vk.memory_properties.memoryHeaps[type->heapIndex].size > BAR_HEAP_LEAST)
+			{
+				vk.bar_type = (int)index;
+				break;
+			}
+		}
+		if (vk.bar_type >= 0)
+			host_logf(HOST_LOG_INFO, "vulkan: bar memory (type %d, heap of %llu MB) for the%s%s%s",
+				vk.bar_type, (unsigned long long)(vk.memory_properties.memoryHeaps[
+				vk.memory_properties.memoryTypes[vk.bar_type].heapIndex].size >> 20),
+				vk.bar_uploads & BAR_RING ? " ring" : "", vk.bar_uploads == (BAR_RING | BAR_MIRROR) ? " and the" : "",
+				vk.bar_uploads & BAR_MIRROR ? " mirror" : "");
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: no bar memory used (%s)", integrated ? "an integrated GPU" :
+				host >= 0 && (vk.memory_properties.memoryTypes[host].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ?
+				"the host's memory is the device's" : "none larger than 2 GB");
+	}
 	vk.capabilities.scaled_shorts = format_has(VK_FORMAT_R16G16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16A16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
@@ -12704,7 +13287,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 
 static int layouts_make(void)
 {
-	VkDescriptorSetLayoutBinding draw[5], textures[8];
+	VkDescriptorSetLayoutBinding draw[6], textures[10];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkPipelineLayoutCreateInfo layout;
 	VkDescriptorSetLayout sets[5];
@@ -12734,9 +13317,14 @@ static int layouts_make(void)
 	draw[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	draw[4].descriptorCount = 1;
 	draw[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	/* (the enhanced flashlight's shadow map: xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT) */
+	draw[5].binding = XGPU_VULKAN_BINDING_FLASHLIGHT_SHADOW;
+	draw[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	draw[5].descriptorCount = 1;
+	draw[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	info.bindingCount = 5;
+	info.bindingCount = 6;
 	info.pBindings = draw;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.draw_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
@@ -12750,6 +13338,7 @@ static int layouts_make(void)
 	}
 	info.bindingCount = XGPU_VULKAN_TEXTURES;
 	info.pBindings = textures;
+	info.flags = vk.push_textures ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.texture_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
 	sets[0] = vk.draw_layout;
@@ -12762,6 +13351,7 @@ static int layouts_make(void)
 	the device can: XGPU_SPIRV_SET_INPUT) */
 	if (vk.capabilities.color_read)
 	{
+		info.flags = 0;
 		textures[0].binding = 0;
 		textures[0].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 		textures[0].descriptorCount = 1;
@@ -12777,6 +13367,7 @@ static int layouts_make(void)
 	}
 	else
 	{
+		info.flags = 0;
 		info.bindingCount = 0;
 		info.pBindings = NULL;
 		if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.empty_layout), "vkCreateDescriptorSetLayout"))
@@ -12812,17 +13403,25 @@ static int layouts_make(void)
 	/* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask) */
 	textures[6] = textures[5];
 	textures[6].binding = XGPU_VULKAN_BINDING_LIGHT_SHADOWS;
-	info.bindingCount = 7;
+	/* (and display.rt_bounce's bounced light) */
+	textures[7] = textures[5];
+	textures[7].binding = XGPU_VULKAN_BINDING_RT_BOUNCE;
+	/* (and the light-transport pass's light table, for the one light
+	model's forward receivers) */
+	textures[8] = textures[5];
+	textures[8].binding = XGPU_VULKAN_BINDING_LT_TABLE;
+	info.flags = 0;
+	info.bindingCount = 9;
 	/* (and display.ambient_occlusion "ray_traced"'s scene, where the device
 	has ray queries) */
 	if (vk.capabilities.ray_queries)
 	{
-		textures[7].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		textures[7].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		textures[7].descriptorCount = 1;
-		textures[7].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-		textures[7].pImmutableSamplers = NULL;
-		info.bindingCount = 8;
+		textures[9].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		textures[9].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		textures[9].descriptorCount = 1;
+		textures[9].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		textures[9].pImmutableSamplers = NULL;
+		info.bindingCount = 10;
 	}
 	info.pBindings = textures;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.occlusion_layout), "vkCreateDescriptorSetLayout"))
@@ -12839,6 +13438,37 @@ static int layouts_make(void)
 	return check(vkCreatePipelineLayout(vk.device, &layout, NULL, &vk.pipeline_layout), "vkCreatePipelineLayout");
 }
 
+/* the enhanced flashlight's shadow map (xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT,
+xgpu_vulkan_light_shadows.c draws it), which the draw set names: made once,
+every texel as far as a half float goes (nothing shadowed until drawn); 1 by
+1 without ray queries, where it is never drawn nor read */
+static int flashlight_shadow_make(void)
+{
+	struct xgpu_vulkan_image_description description;
+	uint32_t size = vk.capabilities.ray_queries ? XGPU_VULKAN_FLASHLIGHT_SHADOW_SIZE : 1, index;
+	/* (not "far": Windows' headers define it away) */
+	uint16_t *texels;
+
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | (vk.capabilities.ray_queries ? XGPU_VULKAN_USAGE_TARGET : 0);
+	description.width = description.height = size;
+	description.depth_or_layers = description.levels = 1;
+	vk.flashlight_shadow = xgpu_vulkan_image_create(&description);
+	texels = malloc((size_t)size * size * 8);
+	if (!vk.flashlight_shadow || !texels)
+	{
+		free(texels);
+		return 0;
+	}
+	for (index = 0; index < size * size * 4; index++)
+		texels[index] = 0x7bffu;
+	xgpu_vulkan_image_upload(vk.flashlight_shadow, 0, 0, 0, 0, 0, size, size, 1, texels, size * 8, size * size * 8);
+	free(texels);
+	return 1;
+}
+
 /* the draw set: the ring's ranges (dynamic offsets) of the constants and
 uniforms, the lights' block and cells, the visibility counters */
 static int draw_set_make(void)
@@ -12847,8 +13477,8 @@ static int draw_set_make(void)
 	VkDescriptorPoolCreateInfo pool;
 	VkDescriptorSetAllocateInfo allocate;
 	VkDescriptorBufferInfo buffers[4];
-	VkDescriptorImageInfo cells;
-	VkWriteDescriptorSet writes[5];
+	VkDescriptorImageInfo cells, flashlight;
+	VkWriteDescriptorSet writes[6];
 	struct xgpu_vulkan_image_description description;
 	int index;
 
@@ -12857,7 +13487,7 @@ static int draw_set_make(void)
 	sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	sizes[1].descriptorCount = 1;
 	sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[2].descriptorCount = 1;
+	sizes[2].descriptorCount = 2;
 	sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[3].descriptorCount = 1;
 	memset(&pool, 0, sizeof(pool));
@@ -12887,7 +13517,7 @@ static int draw_set_make(void)
 	description.levels = 1;
 	vk.lights_cells = xgpu_vulkan_image_create(&description);
 	vk.lights_cells_uploaded = 0;
-	if (!vk.lights_block || !vk.samples || !vk.lights_cells)
+	if (!vk.lights_block || !vk.samples || !vk.lights_cells || !flashlight_shadow_make())
 		return 0;
 	/* (no world yet: its header's node count 0) */
 	{
@@ -12914,8 +13544,11 @@ static int draw_set_make(void)
 	cells.sampler = vk.stand_in_sampler;
 	cells.imageView = vk.lights_cells->sampled;
 	cells.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	flashlight.sampler = vk.stand_in_sampler;
+	flashlight.imageView = vk.flashlight_shadow->sampled;
+	flashlight.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	memset(writes, 0, sizeof(writes));
-	for (index = 0; index < 5; index++)
+	for (index = 0; index < 6; index++)
 	{
 		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[index].dstSet = vk.draw_set;
@@ -12931,8 +13564,16 @@ static int draw_set_make(void)
 	writes[3].pImageInfo = &cells;
 	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[4].pBufferInfo = &buffers[3];
-	vkUpdateDescriptorSets(vk.device, 5, writes, 0, NULL);
+	writes[5].dstBinding = XGPU_VULKAN_BINDING_FLASHLIGHT_SHADOW;
+	writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[5].pImageInfo = &flashlight;
+	vkUpdateDescriptorSets(vk.device, 6, writes, 0, NULL);
 	return 1;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_flashlight_shadow_image(void)
+{
+	return vk.flashlight_shadow;
 }
 
 void xgpu_vulkan_dynamic_lights_upload(const void *block, uint32_t size, const void *cells, uint32_t first,
@@ -13023,6 +13664,9 @@ static int stand_ins_make(void)
 		return 0;
 	/* (display.shadows "ray_traced"'s mask of every light seen) */
 	if (!light_shadows_stand_in_make())
+		return 0;
+	/* (display.rt_bounce's none) */
+	if (!rt_bounce_stand_in_make())
 		return 0;
 	(void)sampler;
 	return 1;
@@ -13271,7 +13915,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	if (!check(vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.timeline), "vkCreateSemaphore"))
 		return 0;
 	semaphore.pNext = NULL;
-	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 2 ? options->low_latency : 0);
+	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 3 ? options->low_latency : 0);
 	if (vk.present_wait || vk.display_timing)
 	{
 		struct xgpu_vulkan_pacing_device pacing;
@@ -13317,7 +13961,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	/* (past its end, the constants' range's tail: a range of 192 registers
 	at the ring's end is read through the descriptor's 384: draw_set_make) */
 	if (!buffer_make(RING_SIZE + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1, &vk.ring, &vk.ring_memory,
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
 		(void **)&vk.ring_mapped))
 		return 0;
 	memset(&queries, 0, sizeof(queries));
@@ -13428,6 +14072,8 @@ void xgpu_vulkan_shutdown(void)
 	if (vk.recording)
 		xgpu_vulkan_fence();
 	vkDeviceWaitIdle(vk.device);
+	/* (the pictures' threads done with what they read back) */
+	readbacks_stop();
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
 	if (vk.validation)

@@ -23,6 +23,7 @@ other value (and the Classic preset's "off") draws exactly as before.
 
 #include "rt_shadows.h"
 #include "world_ao.h"
+#include "rt_reflections.h"
 #include "world_cascades.h"
 #include "world_proxies.h"
 #include "world_rt.h"
@@ -36,7 +37,10 @@ other value (and the Classic preset's "off") draws exactly as before.
 
 const char *config_string(const char *name);
 int config_boolean(const char *name);
+double config_real(const char *name);
 unsigned long halo_gpu_settings_taken(void);
+/* (the ray-traced lighting on: lt_lights.c) */
+int lt_lights_pass_on(void);
 unsigned long long SDL_GetTicksNS(void);
 void platform_log(const char *format, ...);
 /* (render_enumerate.c's: the window drawn is a map's first frame's, unseen,
@@ -58,6 +62,8 @@ static struct
 	/* the window's span (WORLD_AO_SPAN_OPEN, _FOUND, or _NONE outside one),
 	whatever the setting: the first-person weapon's drawn in it */
 	int span;
+	/* (the first-person weapon drawn now: world_ao_first_person) */
+	int first_person;
 	struct world_proxy proxies[WORLD_PROXY_MAXIMUM_PER_WINDOW];
 	long owners[WORLD_PROXY_MAXIMUM_PER_WINDOW];
 	/* (the dynamic objects' first, dynamic_count of them; the static
@@ -91,6 +97,12 @@ int world_ao_mode(void)
 		world_ao.rays = setting && !strcmp(setting, "ray_traced");
 		world_ao.mode = setting && (!strcmp(setting, "world") || world_ao.rays) ? WORLD_AO_PROXIES | WORLD_AO_FIELD : 0;
 	}
+	/* (the ray-traced lighting on traces the occlusion itself, in its
+	light: neither "world" nor "ray_traced" drawn, the setting kept for when
+	it is off again; its window and pre-pass are still made for it, as with
+	the setting "off": world_ao_window_begin) */
+	if (lt_lights_pass_on())
+		return 0;
 	/* (the backend's ray queries, once it has said: until then, and
 	without them, "world") */
 	if (world_ao.rays && halo_world_ao_ray_queries())
@@ -104,17 +116,41 @@ int world_ao_mode(void)
 	return world_ao.mode;
 }
 
+int world_ao_window_on(void)
+{
+	return world_ao_mode() != 0 || lt_lights_pass_on();
+}
+
 /* (display.shadows "ray_traced" where this setting is not: the scene of the
 frame's objects, which the ray-traced scene is made of, alone; found at the
 next frame where the setting came on in play) */
 static int world_ao_scene_found;
+
+/* (port/linux/game/dynamic_lights.c: the enhanced flashlight's shadow,
+traced through the same scene) */
+int dynamic_lights_flashlight_shadows_on(void);
+/* (display.rt_reflections: rt_reflections.c) */
+int rt_reflections_on(void);
+
+/* whether the frame's ray-traced scene is made where this setting is not:
+for display.shadows "ray_traced", the enhanced flashlight's shadow,
+display.rt_reflections, or the ray-traced lighting (its lights' shadows from
+every object) */
+static int world_ao_rt_wanted(void)
+{
+	return rt_shadows_on() || dynamic_lights_flashlight_shadows_on() || rt_reflections_on() || lt_lights_pass_on();
+}
+
+/* the frame's objects were found for it (world_ao_frame_begin), so
+world_ao_rt_frame can make it */
+static unsigned long world_ao_rt_begun_frame;
 
 void world_ao_map_loaded(void)
 {
 	world_ao_scene_found = 0;
 	if (!world_ao_mode())
 	{
-		if (rt_shadows_on())
+		if (world_ao_rt_wanted())
 		{
 			world_scene_map_loaded();
 			world_ao_scene_found = 1;
@@ -130,7 +166,7 @@ void world_ao_bsp_switched(short bsp_index)
 {
 	if (!world_ao_mode())
 	{
-		if (rt_shadows_on())
+		if (world_ao_rt_wanted())
 			world_scene_bsp_switched(bsp_index);
 		return;
 	}
@@ -321,16 +357,18 @@ void world_ao_frame_begin(void)
 	{
 		/* (display.shadows "ray_traced": the frame's objects, for the
 		ray-traced scene) */
-		if (rt_shadows_on())
+		if (world_ao_rt_wanted())
 		{
 			if (!world_ao_scene_found)
 				world_scene_map_loaded();
 			world_ao_scene_found = 1;
 			world_scene_frame_begin();
+			world_ao_rt_begun_frame = world_ao_scene.frame;
 		}
 		return;
 	}
 	world_scene_frame_begin();
+	world_ao_rt_begun_frame = world_ao_scene.frame;
 	/* (not with debug.world_ao_test's made-up field, which the level's
 	would overwrite in the backend's one texture) */
 	test = config_string("debug.world_ao_test");
@@ -581,7 +619,9 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	the front end gives its draws the keys they have in play from their span
 	alone, and makes the pre-pass's twins of them, d3d8_device.c's
 	world_ao_key) */
-	if (!mode)
+	/* (the ray-traced lighting reads the pre-pass's surfaces whatever this
+	setting: its window, without the occlusion's shapes or field) */
+	if (!world_ao_window_on())
 		return;
 	if (render_enumerating)
 	{
@@ -619,7 +659,7 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 		/* (display.shadows "ray_traced": the frame's ray-traced scene before
 		the pre-pass's end, where the dynamic lights' shadows are traced:
 		dynamic_lights.c, xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED) */
-		if (!(mode & WORLD_AO_RAYS) && rt_shadows_on())
+		if (!(mode & WORLD_AO_RAYS) && world_ao_rt_wanted())
 			world_rt_frame(world_ao_scene.frame);
 		if (world_ao_scene.windows_frame != world_ao_scene.frame)
 		{
@@ -650,6 +690,11 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	if (!world_ao.cells)
 		return;
 	world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
+	/* (and, in its first vector's unused w, the lightmap's indirect light
+	the occlusion takes: under a sky with an outdoor ambient, where the
+	bake holds the sun's direct light too, up to WORLD_AO_INDIRECT; 0, an
+	interior's bake, all of it: xgpu.h's XGPU_AMBIENT_OCCLUSION_INDIRECT) */
+	world_ao.grid[0][3] = lt_lights_pass_on() && world_proxies_source_sky_outdoor() > 0.0f ? WORLD_AO_INDIRECT : 0.0f;
 	halo_world_ao_window((float const (*)[4])field, (float const (*)[4])parameters,
 		(float const (*)[3][4])world_ao.proxies, (int)world_ao.count, (float const (*)[4])world_ao.grid,
 		(unsigned int const (*)[4])world_ao.cells);
@@ -673,12 +718,31 @@ int world_ao_prepass_begin(void)
 	return halo_world_ao_prepass_begin();
 }
 
+double sim_trace_scenario_seconds(void);
+
+/* the frame the passes' noise is seeded by (the pre-pass's history[1]: the
+light-transport pass, its denoiser and the bounce): the frames drawn so far;
+with debug.frame_time (each frame a fixed game time, for runs that must draw
+the same pictures every time: the determinism check, tools/rt2_clips.py) the
+frame of the scenario's clock instead (its seconds over the frame time),
+which falls alike every run, where the count of frames drawn does not (a
+map's load, or a cutscene skipped, draws as many frames as it takes) */
+static unsigned long world_ao_seed_frame(void)
+{
+	double frame_time = config_real("debug.frame_time");
+	double seconds;
+
+	if (frame_time <= 0.0 || (seconds = sim_trace_scenario_seconds()) < 0.0)
+		return world_ao_scene.frame;
+	return (unsigned long)(seconds / frame_time + 0.5);
+}
+
 void world_ao_prepass_end(short x0, short y0, short x1, short y1, float const camera[4][4])
 {
 	/* (the previous frame's occlusion reprojected only where one window
 	draws a frame, this one and the last: split screen's share the
 	backend's texture) */
-	halo_world_ao_prepass_end(x0, y0, x1, y1, camera, (float const (*)[4])world_ao.cascades, world_ao_scene.frame,
+	halo_world_ao_prepass_end(x0, y0, x1, y1, camera, (float const (*)[4])world_ao.cascades, world_ao_seed_frame(),
 		world_ao_scene.windows == 1 && world_ao_scene.last_windows == 1 &&
 		world_ao_scene.windows_frame == world_ao_scene.last_frame + 1);
 }
@@ -735,7 +799,7 @@ void world_ao_object_begin(long object_index)
 		if (baked)
 			reference = WORLD_AO_REFERENCE_NO_FIELD;
 		/* (its own instances, which its pixels' rays leave out) */
-		if ((world_ao_mode() & WORLD_AO_RAYS) || rt_shadows_on())
+		if ((world_ao_mode() & WORLD_AO_RAYS) || world_ao_rt_wanted())
 			rays_owner = world_rt_owner(object_index);
 	}
 	halo_world_ao_object(owner, reference, rays_owner);
@@ -744,6 +808,11 @@ void world_ao_object_begin(long object_index)
 void world_ao_rt_frame(void)
 {
 	world_rt_frame(world_ao_scene.frame);
+}
+
+int world_ao_rt_scene_ready(void)
+{
+	return world_ao_scene_found && world_ao_rt_begun_frame == world_ao_scene.frame;
 }
 
 void world_ao_cards(int cards)
@@ -769,12 +838,27 @@ void world_ao_lightmap_begin(void const *lightmap_bitmap)
 	halo_world_ao_object(WORLD_AO_OWNER_NONE, (float)layer, 0);
 }
 
+/* (the span world_ao_first_person leaves now) */
+static int world_ao_span_now(void)
+{
+	return !world_ao.first_person ? world_ao.span : world_ao.span == WORLD_AO_SPAN_FOUND ?
+		WORLD_AO_SPAN_FOUND_FIRST_PERSON : WORLD_AO_SPAN_FIRST_PERSON;
+}
+
 void world_ao_first_person(int drawing)
 {
 	/* (the window's own span again after it) */
+	world_ao.first_person = drawing;
 	halo_world_ao_span(!drawing ? world_ao.span : world_ao.span == WORLD_AO_SPAN_FOUND ?
 		WORLD_AO_SPAN_FOUND_FIRST_PERSON : WORLD_AO_SPAN_FIRST_PERSON);
 	if (!world_ao.window)
 		return;
 	halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, 0);
+}
+
+void world_ao_transparents(int drawing)
+{
+	/* (outside the span while they draw, as render_window draws them after
+	world_ao_window_end; the span as it was after) */
+	halo_world_ao_span(drawing ? WORLD_AO_SPAN_NONE : world_ao_span_now());
 }

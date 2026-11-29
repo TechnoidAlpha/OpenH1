@@ -80,6 +80,7 @@ loaded) and the walk made.
 
 /* the platform layer's (port/linux/src/port_config.c, xbox_files.c) */
 int config_text(char const *name, char *text, size_t size);
+int lt_lights_pass_on(void);
 void platform_log(char const *format, ...);
 /* (port/linux/src/d3d8_device.c's) */
 unsigned long long halo_gpu_journal_derivation(unsigned long long hash);
@@ -97,7 +98,7 @@ and the game's code it draws through) or to this file's form must make it 2,
 build, so that an update keeps them; the journal's own form is in the key
 too (halo_gpu_journal_form), and a record whose replay does not make its
 draws is made again all the same. */
-#define PREPARED_VERSION 8
+#define PREPARED_VERSION 9
 /* a record's words are its segments, each a structure's own walk: the
 first the map's (its first structure's, with its models, effects and the
 rest), each after it a later structure's (its first frame's world passes:
@@ -157,12 +158,18 @@ records, what every value of it would:
   (panini.c), played back where it is on now (panini_replay_projection);
 - per_pixel_lighting: the model lighting's pipelines, made as the record
   plays;
+- rt_reflections: each draw's reflection's tag is journaled whatever the
+  setting (d3d8_device.c, draw_inputs' rt_reflection), traced as the
+  setting is now;
 - shadow_resolution: the shadow maps' size, which the journal does not hold;
 - smooth_lightmaps: the lightmap pass's pipelines, made as the record
   plays (d3d8_device.c, smooth_lightmaps_on);
 - soft_particles: the effect's group that can be soft is journaled whatever
   the setting (d3d8_device.c, soft_effect_key), each draw of it soft as the
   setting is now;
+- temporal_aa: the objects' span is journaled whatever the setting
+  (draw_inputs' motion_objects), their motion's variants made as the record
+  plays;
 - structure_culling: none in the walk (structure_culling.c), the game's own
   visibility's frame;
 - first_person_legs, viewmodel_visible: the walk draws every first-person and
@@ -177,11 +184,9 @@ static char const *const prepared_settings[] =
 	"display.battery_saver", "display.dynamic_lights", "display.graphics", "display.hdr", "display.hdr_highlight_boost",
 	"display.hdr_mode", "display.high_res_hud", "display.high_res_text", "display.model_detail",
 	"display.output_depth", "display.overshield_effect", "display.panini", "display.panini_vertical",
-	"display.per_pixel_lighting", "display.shadow_resolution", "display.shield_glow", "display.smooth_lightmaps",
-	"display.soft_particles",
-	"display.structure_culling", "display.first_person_legs", "display.viewmodel_shield", "display.viewmodel_visible",
+	"display.per_pixel_lighting", "display.rt_reflections", "display.shadow_resolution", "display.shield_glow",
+	"display.smooth_lightmaps", "display.soft_particles", "display.structure_culling", "display.temporal_aa", "display.first_person_legs", "display.viewmodel_shield", "display.viewmodel_visible",
 };
-
 static struct
 {
 	boolean recording;
@@ -386,6 +391,16 @@ static uint64_t prepared_derivation(void)
 			snprintf(value, sizeof(value), "classic");
 		hash = prepared_hash_string(prepared_settings[index], hash);
 		hash = prepared_hash_string(value, hash);
+	}
+	/* (and the light-transport pass, display.ray_traced_lighting or
+	HALO_LT_E1, whose surfaces and pre-pass twins differ: counted only where
+	it is on, so a record made under the defaults keeps its derivation) */
+	if (lt_lights_pass_on())
+	{
+		char const *mode = getenv("HALO_LT_E1");
+
+		hash = prepared_hash_string("HALO_LT_E1", hash);
+		hash = prepared_hash_string(mode && *mode ? mode : "denoise", hash);
 	}
 	return hash;
 }
