@@ -100,6 +100,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import rt2_bench_cache  # noqa: E402
 import rt2_bench_hosts  # noqa: E402
+import rt2_bench_remake  # noqa: E402
 import rt2_clips  # noqa: E402
 import rt2_scorecard  # noqa: E402
 import vulkan_lt_shaders  # noqa: E402
@@ -239,6 +240,8 @@ def record(args):
                                               ssh(args.host, f"ls ~/{folder}/game")))
     meta = {"moment": args.moment, "build": args.build, "sha": sha.strip(), "at": at, "size": SIZE,
             "lighting": "classic" if args.setting_off else "ray traced",
+            # (the source, for a remake when a newer replay refuses it: tools/rt2_bench_remake.py)
+            "setting_off": bool(args.setting_off), "set": list(args.set), "at_given": args.at,
             "shots": shots, "shot_every": SHOT_EVERY, "recorded": time.strftime("%Y-%m-%d %H:%M")}
     service = open_service(args.host, args.build, folder)
     try:
@@ -1494,6 +1497,25 @@ def triage(args):
     return 0
 
 
+def remake_missing(args, missing):
+    """--moment on a game side with no shared recording of it yet: recorded now (rt2_bench_hosts.record: the
+    moment's own staging, to its end; refused there when another helper made it meanwhile), then found as usual"""
+    _, classic, at, _, _, _ = rt2_bench_hosts.parse_id(missing.rid)
+    say(f"rt2_bench: {args.build}'s game side has no {missing.rid.split('@')[0]} recording yet: recording it now "
+        f"(the moment's staging, to its end), then the {args.what}")
+    host = args.host if args.host not in (None, "auto") else None
+    for off in [classic] + ([True] if args.what == "triage" and args.classic in ("auto", "shared") and not classic
+                            else []):
+        record_args = argparse.Namespace(**{**vars(args), "what": "record", "name": None, "force_new": None,
+                                            "setting_off": off, "set": [], "seconds": 420, "host": host,
+                                            "at": None if at in (None, rt2_bench_hosts.ANY_AT) else float(at)})
+        code = rt2_bench_hosts.record(record_args, record, build)
+        if code:
+            raise SystemExit(code)
+        host = record_args.host
+    args.host = host
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["record", "verify", "run", "view", "reference", "terms", "triage"])
@@ -1564,7 +1586,13 @@ def main():
     args = parser.parse_args()
     if args.what == "record":
         return rt2_bench_hosts.record(args, record, build)
-    rt2_bench_hosts.resolve(args, build)
+    try:
+        rt2_bench_hosts.resolve(args, build)
+    except rt2_bench_hosts.NoRecording as missing:
+        remake_missing(args, missing)
+        rt2_bench_hosts.resolve(args, build)
+    # (a recording the replay refuses as another version: remade from its demo or moment, then used)
+    rt2_bench_remake.ensure(args)
     if args.what in ("view", "reference", "terms", "triage"):
         args.set = [*args.set, *edited_kernels(args)]
     if args.what in ("verify", "run", "view", "reference", "terms", "triage"):
