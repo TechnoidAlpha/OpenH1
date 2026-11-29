@@ -2215,6 +2215,7 @@ static float platform_refresh_rate(void)
 #endif
 }
 
+static BOOL platform_vrr(void);
 static float platform_vrr_margin(void);
 
 /* the frames a second the game is paced to (display.dynamic_resolution's
