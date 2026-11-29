@@ -746,13 +746,18 @@ void scripted_sound_new(
 				&position,
 				&forward,
 				scale);
-			if (impulse_sound_index != NONE)
-			{
-				object_type_notify_impulse_sound(
-					source_object_index,
-					definition_index,
-					impulse_sound_index);
-			}
+			/* port: its speaker speaks it (unit_notify_impulse_sound: its
+			speech, which the AI's conversations and the scripts wait on)
+			whether or not the sound manager plays it: it plays it if it can
+			be heard from the listeners, which the frames drawn place at the
+			cameras (sound_render_listeners), and has a channel, by the clock;
+			the game state is the same in every run, drawn or not (a demo's
+			playback with debug.null_renderer, --fast, parted at the first
+			line a script gave a unit) */
+			object_type_notify_impulse_sound(
+				source_object_index,
+				definition_index,
+				impulse_sound_index);
 		}
 		else
 		{
