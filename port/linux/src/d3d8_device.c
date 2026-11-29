@@ -10970,6 +10970,23 @@ static uint32_t journal_buffer_check(const D3DVertexBuffer *buffer)
 	return hash ? hash : 1;
 }
 
+/* whether the declaration now reads a stream (none: every one) */
+static BOOL journal_stream_read(unsigned long stream)
+{
+	const struct vertex_shader_object *declaration = device.vertex_shader;
+	unsigned long index;
+
+	if (!declaration)
+		return TRUE;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		if (declaration->elements[index].stream == stream &&
+			declaration->elements[index].format != XGPU_VERTEX_NONE_FORMAT)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* a stream of the device's as a record keeps it */
 static void journal_stream_keep(unsigned long stream, uint32_t kept[JOURNAL_STREAM_WORDS])
 {
@@ -10981,7 +10998,10 @@ static void journal_stream_keep(unsigned long stream, uint32_t kept[JOURNAL_STRE
 
 	memset(kept, 0, JOURNAL_STREAM_WORDS * sizeof(*kept));
 	kept[JOURNAL_STREAM_STRIDE] = (uint32_t)device.streams[stream].stride;
-	if (!data)
+	/* (only a stream the draw's declaration reads: another's memory, left
+	from an earlier draw, may be let go or another map's since, and no
+	pipeline is made of it) */
+	if (!data || !journal_stream_read(stream))
 		return;
 	for (index = 0; index < GEOMETRY_NAMES; index++)
 	{

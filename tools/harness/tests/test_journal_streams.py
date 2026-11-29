@@ -24,7 +24,7 @@ def generated(fault=None):
     code += names + '\n'.join(function(device, name) for name in (
         'geometry_name_hash', 'd3d8_geometry_named', 'd3d8_geometry_unnamed', 'd3d8_vertex_buffers_registered',
         'd3d8_vertex_buffers_deregistered', 'd3d8_vertex_buffer_made', 'd3d8_vertex_buffer_freed', 'vertex_made_find',
-        'journal_buffer_check', 'journal_stream_keep', 'journal_stream_place', 'journal_streams_usable'))
+        'journal_buffer_check', 'journal_stream_read', 'journal_stream_keep', 'journal_stream_place', 'journal_streams_usable'))
     if fault == 'unchecked':
         # (the playback before #1169: the stream's memory read whatever it is now)
         code = mutated(code, '\t\tif (!platform_contiguous_readable(', '\t\tif (0 && !platform_contiguous_readable(')
