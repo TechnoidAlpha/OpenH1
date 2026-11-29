@@ -1613,8 +1613,10 @@ static void present_path_note(double after_ms, uint32_t counted)
 {
 	BOOL synced = presentation.layer.displaySyncEnabled;
 	double period_ms = presentation.refresh_rate > 0.0f ? 1000.0 / presentation.refresh_rate : 16.7;
-	/* (in sync: the take's margin before the latch and half a refresh) */
-	double direct_ms = synced ? TAKE_MARGIN_MS + period_ms / 2.0 : 2.0;
+	/* (in sync: within a refresh and a millisecond, the display's next
+	refresh; composited, a refresh more. At 117 frames a second with VRR,
+	direct frames measured 5 to 7.5 ms, composited ones 11) */
+	double direct_ms = synced ? period_ms + 1.0 : 2.0;
 	int path;
 
 	if (counted < 10 || after_ms < 0.0)

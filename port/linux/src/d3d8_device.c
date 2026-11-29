@@ -10822,7 +10822,10 @@ static BOOL journal_streams_usable(unsigned long first, unsigned long count)
 	return TRUE;
 }
 
-/* A record's later structure's walk (render_prepared.c's segments) drew
+/* (render_prepared.c turns it on for every segment of a record: a draw
+of the structure loaded whose vertices are not where the record has them,
+a record made where the caches place the geometry elsewhere, reads them
+so too.) A record's later structure's walk (render_prepared.c's segments) drew
 from its own structure's vertices, which are not loaded as the record plays
 (the stock maps' place holds the structure loaded now; a Custom Edition
 structure's named geometry, or an MCC one's, is not there at all). Its draws
@@ -10839,14 +10842,24 @@ static struct
 	unsigned long address, bytes;
 } journal_elsewhere;
 
+#define JOURNAL_ELSEWHERE_BYTES 4096UL
+/* (the Xbox's tag cache, at its fixed place on every platform: readable
+memory a draw can read its few vertices from before any played draw has
+read its own: halo_gpu_journal_elsewhere) */
+#define JOURNAL_ELSEWHERE_FIRST 0x803A6000UL
+
 void halo_gpu_journal_elsewhere(int on)
 {
 	journal_elsewhere.on = on != 0;
 	if (!on)
 		journal_elsewhere.address = journal_elsewhere.bytes = 0;
+	else if (!journal_elsewhere.bytes &&
+		platform_contiguous_readable((const void *)JOURNAL_ELSEWHERE_FIRST, JOURNAL_ELSEWHERE_BYTES))
+	{
+		journal_elsewhere.address = JOURNAL_ELSEWHERE_FIRST;
+		journal_elsewhere.bytes = JOURNAL_ELSEWHERE_BYTES;
+	}
 }
-
-#define JOURNAL_ELSEWHERE_BYTES 4096UL
 
 /* a played draw's vertices, there and read (first of them): where a draw
 of a structure not loaded can read its own */

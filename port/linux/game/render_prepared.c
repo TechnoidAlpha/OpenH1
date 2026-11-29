@@ -610,7 +610,16 @@ static int prepared_segments_play(unsigned int const *words, unsigned long count
 			if (words[at + 1] & PREPARED_SEGMENT_MIRRORS)
 				SET_FLAG(prepared.mirrored, structure, TRUE);
 		}
-		halo_gpu_journal_elsewhere(structure != global_structure_bsp_index_get());
+		/* (every segment's: a draw whose vertices are not where the record
+		has them reads its few from memory that is there; its pipeline is
+		the same, and the map's enumeration, made of the draws as played,
+		must still be the record's: render_prepared_draws_missing, which a
+		record whose draws now make other pipelines fails. The stock maps'
+		geometry is kept by its address, which a platform whose caches are
+		of other sizes places elsewhere: on the Mac, with its 4 MB sound
+		cache, the shipped records' draws were not found and every map was
+		walked; iOS's, Android's and ARM Linux's caches are so still) */
+		halo_gpu_journal_elsewhere(1);
 		formed = halo_gpu_journal_replay(words + at + PREPARED_SEGMENT_WORDS, (unsigned int)length, &prepared_bitmaps,
 			&found);
 		*unknown += found;
