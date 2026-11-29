@@ -259,6 +259,22 @@
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/about_label" type="text" controller="1" width="332" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" string_index="13" color="#FF2896FF" text_x="10" text_y="1" wide="0 244" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_about_copy" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="a" run="port settings about"/>
+		<on event="start" run="port settings about"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/about_copy_label"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/about_copy_label" type="text" controller="1" width="332" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" string_index="14" color="#FF2896FF" text_x="10" text_y="1" wide="0 244" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_licenses" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="a" open="screens/licenses"/>
+		<on event="start" open="screens/licenses"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/licenses_label"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/licenses_label" type="text" controller="1" width="332" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels" string_index="15" color="#FF2896FF" text_x="10" text_y="1" wide="0 244" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/labels">
 		<string text="PLAYER"/>
 		<string text="NAME ›"/>
@@ -274,6 +290,8 @@
 		<string text="SAFE GRAPHICS"/>
 		<string text="ABOUT"/>
 		<string text="GOAT H1"/>
+		<string text="GOAT H1"/>
+		<string text="LICENSES ›"/>
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/help_strings">
 		<string text="Your player profiles, your name and color, and the disk space the maps and caches take."/>
@@ -291,5 +309,7 @@
 		<string text="After a graphics driver crash, the next session plays windowed at native resolution, with HDR, upscaling and anti-aliasing off at 60 FPS; the start after it asks whether to keep them.|Off never changes your graphics."/>
 		<string text=""/>
 		<string text="Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project."/>
+		<string text="Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.|Select it to copy this build's and your computer's details in one line, to paste into a problem report."/>
+		<string text="GOAT H1's license and those of the software and fonts this build carries, each to read in full."/>
 	</strings>
 </menus>

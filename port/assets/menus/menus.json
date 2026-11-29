@@ -349,6 +349,8 @@
   "screens/goat_settings.xml",
   "screens/keyboard.xml",
   "screens/layout_bindings.xml",
+  "screens/license_text.xml",
+  "screens/licenses.xml",
   "screens/lobby.xml",
   "screens/main.xml",
   "screens/pause.xml",
