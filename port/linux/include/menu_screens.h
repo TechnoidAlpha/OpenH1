@@ -236,6 +236,9 @@ struct menu_screen_block
 	short title_width;
 	int right;
 	short touch_x, touch_y, touch_width, touch_move, touch_grow;
+	/* (a <button>'s key-only="true": its key works while its if holds, but
+	it is never drawn) */
+	int key_only;
 	/* (a panel's text: the lines it wraps to, and on a touchscreen) */
 	short lines, touch_lines;
 	/* (a pill's frame, a number, or a binding's name giving one; a lane's) */

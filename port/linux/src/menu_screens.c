@@ -381,8 +381,9 @@ static void touch_read(struct reader *reader, struct menu_screen_block *column, 
 label, and what it does (do: an action; none, its key pressed) */
 static int button_read(struct reader *reader, XML_Char const **attributes, int parent_block)
 {
-	static char const *const names[] = { "key", "label", "side", "do", "width", "if", "when", "touch-width", NULL };
-	char const *values[9];
+	static char const *const names[] = { "key", "label", "side", "do", "width", "if", "when", "touch-width", "key-only",
+		NULL };
+	char const *values[10];
 	struct menu_screen *screen = reader->screen;
 	int block;
 
@@ -404,6 +405,9 @@ static int button_read(struct reader *reader, XML_Char const **attributes, int p
 			reader_problem(reader, "<button> has no label", NULL);
 		else if (button->side && strcmp(button->side, "left") && strcmp(button->side, "right"))
 			reader_problem(reader, "<button>'s side is left or right", NULL);
+		else if (values[8] && strcmp(values[8], "true"))
+			reader_problem(reader, "<button>'s key-only is true", NULL);
+		button->key_only = values[8] != NULL;
 		text_attribute_check(reader, button->label);
 		if (!reader->failed && button->action)
 			action_check(reader, button->action);
