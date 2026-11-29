@@ -4113,9 +4113,9 @@ void platform_pump_events(void)
 				menu_studio_keys |= 1 << (event.key.scancode - SDL_SCANCODE_F3);
 			}
 
-			/* F8 switches audio.propagation for the run, with
+			/* Scroll Lock switches audio.propagation for the run, with
 			debug.audio_propagation_key (listening tests: port/linux/game/acoustic_game.c) */
-			if (event.key.down && !event.key.repeat && event.key.scancode == SDL_SCANCODE_F8 &&
+			if (event.key.down && !event.key.repeat && event.key.scancode == SDL_SCANCODE_SCROLLLOCK &&
 				config_boolean("debug.audio_propagation_key"))
 			{
 				const char *propagation = config_string("audio.propagation");
@@ -4124,7 +4124,7 @@ void platform_pump_events(void)
 					!strcmp(propagation, "enhanced") ? "inhouse" : "xbox";
 
 				config_set_for_run("audio.propagation", next);
-				platform_log("audio.propagation: %s (F8)", next);
+				platform_log("audio.propagation: %s (Scroll Lock)", next);
 			}
 
 			/* F12 releases or recaptures the mouse */

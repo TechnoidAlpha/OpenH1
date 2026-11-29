@@ -3680,7 +3680,7 @@ static const struct config_setting config_settings[] =
 		"enhanced dynamic lights)." },
 	{ "debug.audio_propagation_key", _config_boolean, "false", "HALO_AUDIO_PROPAGATION_KEY", _environment_value,
 		_platform_all,
-		"F8 switches audio.propagation between \"xbox\", \"enhanced\" and\n"
+		"Scroll Lock switches audio.propagation between \"xbox\", \"enhanced\" and\n"
 		"\"inhouse\" for the run (not saved), to compare them while playing; the\n"
 		"switch is logged." },
 	{ "debug.doors_pass_light", _config_boolean, "false", "HALO_DOORS_PASS_LIGHT", _environment_value, _platform_all,

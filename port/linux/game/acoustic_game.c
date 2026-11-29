@@ -19,7 +19,7 @@ the game simulates is untouched (its own obstruction, game_sound.c, is
 still worked out and still drives the "xbox" mix and anything else that
 reads it); nothing is saved or goes between machines.
 
-debug.audio_propagation_key: F8 switches audio.propagation for the run
+debug.audio_propagation_key: Scroll Lock switches audio.propagation for the run
 (sdl_platform.c), for listening tests.
 */
 
@@ -380,7 +380,7 @@ static boolean acoustic_game_enhanced(void)
 		boolean inhouse = value && !strcmp(value, "inhouse");
 		boolean enhanced = inhouse || (value && !strcmp(value, "enhanced"));
 
-		/* (switched while playing, F8: said on the screen) */
+		/* (switched while playing, Scroll Lock: said on the screen) */
 		if (acoustic_game.read && (enhanced != acoustic_game.enhanced ||
 			inhouse != (acoustic_inhouse != 0)))
 		{
@@ -1805,7 +1805,7 @@ static void *acoustic_game_bake_thread(void *argument)
 	return NULL;
 }
 
-/* the bake started for the scene just built, whatever the mode (F8 may
+/* the bake started for the scene just built, whatever the mode (Scroll Lock may
 turn to inhouse; only inhouse hears it). Leave-out b: none, each cluster's
 room from where it is first heard (S5) */
 static void acoustic_game_bake_start(void)
