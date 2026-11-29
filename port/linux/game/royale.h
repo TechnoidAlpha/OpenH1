@@ -402,6 +402,9 @@ boolean royale_beam_ring_point(real_point2d *point);
 /* (gulag) a ring's surge that closes the gulag (Glassed's
 gulag_closes_at_surge) has started: FALSE for a line, or before it */
 boolean royale_beam_gulag_closed(void);
+/* (bots, Glassed's) the match tick of a player's last death by fire, NONE if
+none (the host's: its damage is dealt there) */
+long royale_beam_fire_death_tick(long player_index);
 
 /* (bots) insertion lane: an IN_PELICAN player's Pelican, FALSE if none */
 boolean royale_insertion_pelican_position(long player_index, real_point3d *position, real_vector3d *velocity);

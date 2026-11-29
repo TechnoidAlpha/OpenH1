@@ -79,6 +79,10 @@ static struct
 	whether they went down in the beam */
 	signed char last_state[ROYALE_MAXIMUM_PLAYERS * 2];
 	boolean down_in_beam[ROYALE_MAXIMUM_PLAYERS * 2];
+	/* (Glassed's) the match tick each stood up on the island last, its
+	tally of who is out by fire taken from the fire's own deaths
+	(royale_beam_fire_death_tick): a death by fire leaves no unit to see */
+	long alive_since[ROYALE_MAXIMUM_PLAYERS * 2];
 	long out_by_beam, out_by_combat;
 	boolean reported;
 	/* each loot kind's tier, as the ground's items told it (the loot lane
@@ -208,6 +212,19 @@ void royale_bots_tick(void)
 				may be gone) */
 				bots_royale.down_in_beam[slot] = bots_royale_player_position(iterator.datum_index, &position) &&
 					bots_royale_margin(&position, FALSE) < 0.0f;
+			}
+			if (royale_glassed())
+			{
+				long fire = royale_beam_fire_death_tick(iterator.datum_index);
+
+				if (state == ROYALE_PLAYER_ALIVE)
+					bots_royale.alive_since[slot] = royale_match_time();
+				/* (out straight from the island: by fire if its last death
+				there was the fire's) */
+				if (last == ROYALE_PLAYER_ALIVE || last == ROYALE_PLAYER_DOWNED)
+					bots_royale.down_in_beam[slot] = fire != NONE && fire >= bots_royale.alive_since[slot];
+				else if (last == ROYALE_PLAYER_GULAG)
+					bots_royale.down_in_beam[slot] = FALSE;
 			}
 			if ((state == ROYALE_PLAYER_SPECTATING || state == ROYALE_PLAYER_ELIMINATED) &&
 				last != ROYALE_PLAYER_SPECTATING && last != ROYALE_PLAYER_ELIMINATED)

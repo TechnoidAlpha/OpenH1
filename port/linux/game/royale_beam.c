@@ -630,6 +630,9 @@ static struct
 	boolean gulag_closed_logged;
 	/* Glassed's: the warning's lead at the test speed (0: the HUD's own) */
 	real warning_seconds;
+	/* Glassed's (the host's): each player's last death by fire, a match
+	tick (NONE: none) */
+	long fire_death_ticks[ROYALE_MAXIMUM_PLAYERS];
 	real ticks_per_second;
 	/* the match time the PLAY phase began at (NONE: not yet) */
 	long play_start;
@@ -728,6 +731,8 @@ void royale_beam_start(
 	csmemset(&royale_beam, 0, sizeof(royale_beam));
 	royale_beam.play_start = NONE;
 	royale_beam.hum = NONE;
+	for (index = 0; index < ROYALE_MAXIMUM_PLAYERS; index++)
+		royale_beam.fire_death_ticks[index] = NONE;
 	if (!config)
 		return;
 	royale_beam.bounds = config->bounds;
@@ -1185,6 +1190,8 @@ static void royale_beam_damage_tick(
 		enum royale_player_state state = royale_player_state(iterator.datum_index);
 		real_point3d position;
 		struct damage_data damage;
+		long unit_index;
+		boolean was_dead;
 
 		if (player->unit_index == NONE || !unit_try_and_get(player->unit_index))
 			continue;
@@ -1205,8 +1212,34 @@ static void royale_beam_damage_tick(
 				object_get_maximum_shield_vitality(player->unit_index, TRUE)) / royale_beam.damage_per_point :
 			0.0f;
 		scenario_location_from_point(&damage.location, &damage.epicenter);
-		object_cause_damage(&damage, player->unit_index, NONE, NONE, NONE, NULL);
+		unit_index = player->unit_index;
+		was_dead = TEST_FLAG(((struct unit_datum *)unit_get(unit_index))->object.damage_flags, _object_dead_bit);
+		object_cause_damage(&damage, unit_index, NONE, NONE, NONE, NULL);
+		/* (Glassed's: a death by fire said where it is dealt, for the bots'
+		tally; the unit alive before it, then gone, dead, or not the player's
+		any more) */
+		if (royale_glassed() && !was_dead)
+		{
+			struct unit_datum *after = (struct unit_datum *)unit_try_and_get(unit_index);
+			long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
+
+			if ((!after || TEST_FLAG(after->object.damage_flags, _object_dead_bit) || player->unit_index != unit_index) &&
+				VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
+			{
+				royale_beam.fire_death_ticks[slot] = royale_match_time();
+				platform_log("royale beam: the fire took slot %ld at (%.1f, %.1f), match tick %ld, reach %.3f",
+					slot, position.x, position.y, royale_match_time(), royale_beam.status.front);
+			}
+		}
 	}
+}
+
+long royale_beam_fire_death_tick(
+	long player_index)
+{
+	long slot = player_index == NONE ? NONE : DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+
+	return royale_beam.running && VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) ? royale_beam.fire_death_ticks[slot] : NONE;
 }
 
 /* the nearest a local player's camera (their unit) is to the front, in
