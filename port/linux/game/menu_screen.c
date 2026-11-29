@@ -130,6 +130,8 @@ the most items a screen's list makes */
 #define SCREEN_ID_LENGTH 32
 #define SCREEN_ACTION_LENGTH 48
 #define SCREEN_MAXIMUM_BUTTONS 4
+/* the most <art>s a screen draws */
+#define SCREEN_MAXIMUM_ART 32
 
 /* the layout, in the menus' 640 by 480 units: the title art's room at the
 top (its picture TITLE_ART_TOP down in it, as the main menu has it), an
@@ -991,6 +993,12 @@ struct screen_open
 	long stick_count;
 	/* (its <keyboard>'s anchor, where keyboard.c draws it) */
 	struct widget_instance *keyboard_area;
+	/* (its <art>s: each one's widget, block and picture, shown each frame as
+	its if and when say) */
+	struct widget_instance *art[SCREEN_MAXIMUM_ART];
+	struct menu_screen_block const *art_blocks[SCREEN_MAXIMUM_ART];
+	long art_pictures[SCREEN_MAXIMUM_ART];
+	long art_count;
 };
 
 static struct
@@ -1015,6 +1023,8 @@ static struct
 	long stick_tag, stick_label_tag, stick_value_tag, stick_note_tag, stick_hint_tag;
 	/* (a <keyboard>'s) */
 	long keyboard_area_tag;
+	/* (an <art>'s: NONE, its art not drawn, if the blocks have not got it) */
+	long art_tag;
 } screens = { FALSE };
 
 static void screens_names_give(void)
@@ -1105,6 +1115,7 @@ static boolean screen_blocks_found(void)
 	screens.stick_note_tag = screen_block_tag("pc\\screens\\stick_note");
 	screens.stick_hint_tag = screen_block_tag("pc\\screens\\stick_hint");
 	screens.keyboard_area_tag = screen_block_tag("pc\\screens\\keyboard_area");
+	screens.art_tag = tag_loaded(UI_WIDGET_DEFINITION_TAG, "pc\\screens\\art");
 	if (screens.title_art_tag == NONE || screens.list_tag == NONE || screens.item_tag == NONE ||
 		screens.hint_tag == NONE || screens.prompt_left_tag == NONE || screens.button_tag == NONE ||
 		screens.cards_tag == NONE || screens.card_tag == NONE || screens.card_title_tag == NONE ||
@@ -1230,6 +1241,98 @@ static boolean screen_item_shown(struct menu_screen_block const *item, struct sc
 		(!item->condition || screen_value(values, item->condition, shown, sizeof(shown)));
 }
 
+/* the <art>s of the screen in the parent (its own, parent NONE; a panel's,
+the panel's block's index), made in the widget at their places, before its
+other blocks so that they are drawn behind them; each one's bitmap is the
+menus' build's (menu_tags.c), as its SVG at its size: one new since the
+menus were built is not drawn until they are built again */
+static void screen_art_add(struct screen_open *open, struct widget_instance *widget, struct menu_screen const *screen,
+	long parent)
+{
+	long index;
+
+	for (index = 0; screens.art_tag != NONE && index < screen->block_count; index++)
+	{
+		struct menu_screen_block const *block = &screen->blocks[index];
+		struct widget_instance *made;
+		char tag_name[200];
+		size_t length;
+		long picture, character;
+
+		if (block->kind != MENU_SCREEN_ART || block->parent != parent || !block->art)
+			continue;
+		if (open->art_count >= SCREEN_MAXIMUM_ART)
+		{
+			platform_log("menus: %s has more than %d <art>s; %s is not drawn", screen->name, SCREEN_MAXIMUM_ART,
+				block->art);
+			return;
+		}
+		length = strlen(block->art);
+		snprintf(tag_name, sizeof(tag_name), "pc\\art\\%.*s@%dx%d", (int)(length > 4 ? length - 4 : length),
+			block->art, block->box_width, block->box_height);
+		for (character = 0; tag_name[character]; character++)
+		{
+			if (tag_name[character] == '/')
+				tag_name[character] = '\\';
+		}
+		picture = tag_loaded(BITMAP_GROUP_TAG, tag_name);
+		if (picture == NONE)
+		{
+			platform_log("menus: %s at %dx%d is drawn after the menus are built again", block->art, block->box_width,
+				block->box_height);
+			continue;
+		}
+		made = ui_widget_port_add_child(widget, screens.art_tag, NULL);
+		if (!made)
+			continue;
+		made->horizontal_offset = block->box_x;
+		made->vertical_offset = block->box_y;
+		open->art[open->art_count] = made;
+		open->art_blocks[open->art_count] = block;
+		open->art_pictures[open->art_count] = picture;
+		open->art_count++;
+	}
+}
+
+/* each <art> shown while its when holds and its if has a value */
+static void screen_art_frame(struct screen_open *open)
+{
+	struct screen_values values;
+	long index;
+
+	screen_values_clear(&values, open);
+	for (index = 0; index < open->art_count; index++)
+	{
+		struct menu_screen_block const *block = open->art_blocks[index];
+		char value[MENU_SCREEN_MAXIMUM_TEXT];
+
+		open->art[index]->visible = menu_screen_when(block->when) &&
+			(!block->condition || screen_value(&values, block->condition, value, sizeof(value)));
+	}
+}
+
+/* an <art>'s widget's picture, at its size */
+static boolean screen_art_picture_of(struct widget_instance const *widget, long *bitmap_tag, rectangle2d *bounds)
+{
+	long open_index, index;
+
+	for (open_index = 0; open_index < SCREEN_MAXIMUM_OPEN; open_index++)
+	{
+		struct screen_open const *open = &screens.open[open_index];
+
+		for (index = 0; open->widget && index < open->art_count; index++)
+		{
+			if (open->art[index] != widget)
+				continue;
+			*bitmap_tag = open->art_pictures[index];
+			bounds->x1 = (short)(bounds->x0 + open->art_blocks[index]->box_width);
+			bounds->y1 = (short)(bounds->y0 + open->art_blocks[index]->box_height);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* a button's side of the bar: back's the left, the rest's the right (or as
 its side says) */
 static boolean screen_button_right(struct menu_screen_block const *button)
@@ -1316,6 +1419,7 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 
 	if (!screen_blocks_found())
 		return FALSE;
+	open->art_count = 0;
 	/* (a screen with a table: the tall layout's, menu_screen_tall.inc) */
 	for (index = 0; index < screen->block_count; index++)
 	{
@@ -1390,6 +1494,7 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 	open->stick_count = 0;
 	open->keyboard_area = NULL;
 	focus_id = screens.focused[place_index][0] ? screens.focused[place_index] : NULL;
+	screen_art_add(open, widget, screen, NONE);
 	top = 0;
 	spaces_left = spaces;
 	for (index = 0; index < screen->block_count; index++)
@@ -1795,6 +1900,7 @@ static boolean box_build(struct screen_open *open, struct menu_screen const *scr
 	widget->focused_child = NULL;
 	while (widget->child)
 		ui_widget_delete(widget->child);
+	screen_art_add(open, widget, screen, NONE);
 	open->list = NULL;
 	open->item_count = 0;
 	open->colors = FALSE;
@@ -2060,6 +2166,7 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 	open->box = FALSE;
 	/* (the screen under it dimmed) */
 	screen_widget_add(widget, screens.dialog_dim_tag, 0, 0);
+	screen_art_add(open, widget, screen, NONE);
 	for (index = 0; index < NUMBEROF(open->dialog_under); index++)
 	{
 		open->dialog_under[index] = screen_widget_add(widget, index % 2 ? screens.dialog_foot_tag : screens.dialog_tag,
@@ -2607,6 +2714,8 @@ void menu_screen_frame(struct widget_instance *widget)
 		else
 			open->generation = menu_screens_generation(open->place->screen);
 	}
+	/* (its <art>s: shown as their ifs and whens say) */
+	screen_art_frame(open);
 	/* (a box's: its rows' labels, its legend's room) */
 	if (open->box)
 		box_frame(open);
@@ -3171,6 +3280,9 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 {
 	long open_index, index;
 
+	/* (an <art>: its SVG at its size) */
+	if (screens.blocks_found && screen_art_picture_of(widget, bitmap_tag, bounds))
+		return TRUE;
 	/* (a tall screen's blocks: their places' widths and pictures) */
 	if (screens.blocks_found && tall_picture_of(widget, bitmap_tag, bounds))
 		return TRUE;

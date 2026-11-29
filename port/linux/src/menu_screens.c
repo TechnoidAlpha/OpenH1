@@ -78,7 +78,8 @@ enum reader_element
 	_element_picture,
 	_element_dialog,
 	_element_stick,
-	_element_keyboard
+	_element_keyboard,
+	_element_art
 };
 
 struct reader
@@ -221,6 +222,20 @@ static short number_read(struct reader *reader, char const *text, char const *wh
 		return 0;
 	}
 	return (short)number;
+}
+
+/* the SVG an <art> names: in the menus' folder, its own path (no drive,
+no .., not from its root, / between its folders, no space: menu_files.c
+reads a space as between an SVG's layers) */
+static void art_check(struct reader *reader, char const *src)
+{
+	size_t length = src ? strlen(src) : 0;
+
+	if (!length)
+		reader_problem(reader, "<art> has no src", NULL);
+	else if (length < 5 || strcmp(src + length - 4, ".svg") || src[0] == '/' ||
+		strchr(src, '\\') || strchr(src, ':') || strchr(src, ' ') || strstr(src, ".."))
+		reader_problem(reader, "an <art>'s src is an .svg in the menus' folder: \"%s\"", src);
 }
 
 /* whether a key is one a <button> may name */
@@ -713,6 +728,34 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			screen->blocks[block].id = values[0];
 			screen->blocks[block].condition = values[1];
 			shown_check(reader, values[1], NULL);
+		}
+	}
+	else if ((parent_element == _element_screen || parent_element == _element_panel) && !strcmp(name, "art"))
+	{
+		static char const *const names[] = { "src", "x", "y", "width", "height", "if", "when", NULL };
+
+		*element = _element_art;
+		attributes_read(reader, name, attributes, names, values);
+		block = block_add(reader, MENU_SCREEN_ART, parent_element == _element_screen ? -1 : parent_block);
+		if (block >= 0 && !reader->failed)
+		{
+			struct menu_screen_block *art = &screen->blocks[block];
+
+			art->art = values[0];
+			art->condition = values[5];
+			art->when = values[6];
+			art_check(reader, art->art);
+			if (!reader->failed && values[1])
+				art->box_x = number_read(reader, values[1], "an <art>'s x", -640, 640);
+			if (!reader->failed && values[2])
+				art->box_y = number_read(reader, values[2], "an <art>'s y", -640, 640);
+			if (!reader->failed && (!values[3] || !values[4]))
+				reader_problem(reader, "<art> has no width or no height", NULL);
+			if (!reader->failed)
+				art->box_width = number_read(reader, values[3], "an <art>'s width", 1, 640);
+			if (!reader->failed)
+				art->box_height = number_read(reader, values[4], "an <art>'s height", 1, 640);
+			shown_check(reader, art->condition, art->when);
 		}
 	}
 	else if (parent_element == _element_panel && (!strcmp(name, "heading") || !strcmp(name, "text")))
@@ -1657,6 +1700,19 @@ char const *menu_screens_folder(void)
 			snprintf(screens.folder, sizeof(screens.folder), "%s/screens", files);
 	}
 	return screens.folder;
+}
+
+struct menu_screen const *menu_screens_at(int index)
+{
+	int found = 0, slot;
+
+	screens_load();
+	for (slot = 0; index >= 0 && slot < MENU_SCREEN_MAXIMUM_SCREENS; slot++)
+	{
+		if (screens.screens[slot].name && found++ == index)
+			return &screens.screens[slot];
+	}
+	return NULL;
 }
 
 struct menu_screen const *menu_screens_find(char const *name)
