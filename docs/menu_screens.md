@@ -151,7 +151,7 @@ Profile's, whose generated screen's was its inner screen's).
 | `<header>` | `title`, `picture`, `detail`, `fallback` | (in a tall screen) its title's words in the band, `detail` at the band's right (on a touchscreen, under the title), and a `<button>` in the band. `fallback` gives shorter forms of the detail, each on a line of its own (a binding's value may hold several): where the detail does not fit its place, the first of them that fits is shown, else the last cut short with "..." (the lobby's drops the bots, then where the game is, then the players' word, then the game's name) |
 | `<tabs>` | `current`, `if`, `when` | A strip of tabs: `current` names the binding whose value is the current tab's id (framed, its words white). LB and RB (Q and E) run the `do` of the tab either side, the keys' prompts beside the strip; the d-pad steps the strip, A or a click runs a tab's `do` |
 | `<tab>` | `id` (required), `label` (required), `do` (required), `when` | One tab |
-| `<table>` | `source` (required), `sorted`, `do`, `empty`, `lanes`, `left`, `right` | A live table: its rows come from the row source C names `source` (below), as many as fit over the panel's foot, scrolling at their ends. `do` is the action A, a click or a double click on a row runs (the row given to it); `sorted` names the binding whose value is the column sorted by and its way (`players down`); `empty` the words in the rows' place while there are none. `left` and `right` are the actions left and right on a row run (the row given). `lanes` (1 to 4, 1 by default) lays its rows out in that many lanes side by side, as the generated lobby's teams' columns: each lane a panel from the titles' place to the rows' foot, its `<lane>`'s title and detail at its top, its rows (18 tall, 20 apart, 8 in from its sides, the computer's on a touchscreen too) under them; it has no columns' titles nor headings, and no row scrolls: the source's rows are each lane's places in turn (the first lane's, then the next's), every place a row, shown while the source says one is there (its `state`). A row's picture is framed while the source marks it as its own, the brighter with the focus. Its columns' places are from a row's left, their `width` and `grow` a lane's |
+| `<table>` | `source` (required), `sorted`, `do`, `empty`, `lanes`, `left`, `right`, `style`, `pin` | A live table: its rows come from the row source C names `source` (below), as many as fit over the panel's foot, scrolling at their ends. `do` is the action A, a click or a double click on a row runs (the row given to it); `sorted` names the binding whose value is the column sorted by and its way (`players down`); `empty` the words in the rows' place while there are none. `left` and `right` are the actions left and right on a row run (the row given). `lanes` (1 to 4, 1 by default) lays its rows out in that many lanes side by side, as the generated lobby's teams' columns: each lane a panel from the titles' place to the rows' foot, its `<lane>`'s title and detail at its top, its rows (18 tall, 20 apart, 8 in from its sides, the computer's on a touchscreen too) under them; it has no columns' titles nor headings, and no row scrolls: the source's rows are each lane's places in turn (the first lane's, then the next's), every place a row, shown while the source says one is there (its `state`). A row's picture is framed while the source marks it as its own, the brighter with the focus. Its columns' places are from a row's left, their `width` and `grow` a lane's. `style` (`stock`, `plate` or `list`; below) is how its rows are drawn, and `pin` the action a click on a row's pin mark runs (the row given) |
 | `<lane>` | `label` (required), `detail`, `tone` | (in a `<table lanes="N">`, one for each lane, in order) A lane's title at its top's left, large, in its tone's colour, and its `detail` at its top's right. `tone` (a number, or a binding giving one): 0 red's (the panel's edge and the title red), 1 blue's, 2 neither (the panel across all the lanes, the title its own blue). A lane whose label has no value is gone, and the panel across them all is drawn: the lobby's PLAYERS, one list down both lanes, its count at the second lane's right |
 | `<column>` | `id` (required), `width` (required), `label`, `kind`, `grow`, `gap`, `align`, `sort`, `do`, `title-width`, `touch`, `when` | One column, from the left: `kind` its cells, `text` (the default), `strong` (white words), `ping` (the ping's bars and its number), `star` (a favorite's star), `dot` (a dot of a team's colour: red's, blue's or no team's, by the source's frame) `swatch` (a profile color's 16-unit swatch: the 18 colors' by the source's frame, then random's, 18) or `symbol` (a controller layout's symbol: the cell's words, its legend, in a cap of the source's `fill`, round or square by its frame, drawn under them: `menu_screen_tall.inc`'s `tall_symbol_draw`). `width` and `gap` (the room before it, 4) in the menus' units; `grow`, how much wider it is at 16:9; `align` its words at its `right`. Its title (`label`) runs `sort` when chosen, its arrow after the words when `sorted` names it; `title-width` its title's width, if not its words'. `do`: a click on a cell of it runs that, not the table's. `touch`: its place in a touchscreen's row, `x y width move grow` |
 | `<search>` | `value` (required), `label`, `if`, `when` | A search: in a `<column>`, its magnifying glass after the column's title, the field typed into in the title's place and its X; at the screen's level, a field of its own at the top's right (a touchscreen's). A, a click or a tap types into it; each letter typed sets the binding `value` (the list filtered at once); Enter, A again or the focus taken off it keeps the words; B and Esc clear them; the X clears them |
@@ -175,6 +175,31 @@ search are words alone: the focus passes over them. Each text of a tall screen (
 the panel's lines, the buttons' labels, the words for none) is filled again
 every frame, and the `if`s read, so a binding's value can change while the
 screen is open.
+
+### Table styles
+
+A `<table>`'s `style` is how its rows are drawn on the computer (a touchscreen
+draws every style as `stock`):
+
+- `stock` (the default): the rows' pictures, under the columns' titles.
+- `plate`: each row a rounded plate (radius 10, navy at 0.6) in the place of
+  its picture, 24 tall and 29 apart, from where the titles would be (there are
+  none), its cells 14 in from its left. The focused plate is darker, with a
+  2 ring of the menus' blue. A heading has no plate.
+- `list`: a pop-up's table. Its rows are plates, in a box in the middle of the
+  screen (corners 8.75, shaded navy, ringed blue), as wide as its columns or
+  200 at least, as many rows as the source lists up to 10 (more scroll by
+  rows); the screen's `<bar>` buttons side by side in the middle under them.
+
+A row source marks a table of plates' rows by its first cell
+(`struct menu_table_cell` in `menu_table.h`): `edited`, a change waiting (a
+blue bar at its plate's left); `disabled`, not enabled (its words taken two
+thirds of the way to the plate's color; it still takes the focus and its
+`do`); `pin`, its pin mark in a table with a `pin` (0 none, 1 unpinned: a
+hollow dot while its row is focused, 2 pinned: a white dot), its cells moved
+right by 14 for it. A click from the plate's left to its cells runs the
+table's `pin` while the row has a mark (a touchscreen's stock rows have none). A source that sets none of them draws
+its rows as they were.
 
 ## Vector art
 
@@ -263,8 +288,9 @@ with no value; a binding named alone (`current`, `sorted`, `value`, `if`,
 `tone`, `dim`) that the game has not got; a `<lane>` in a table of fewer
 than 2 lanes, a table of lanes with some `<lane>`s but not one for each lane,
 a lane's `tone` past 2; a `<choice>` with no label, value, left or right, or
-a left or right the game has not got; a `<table>`'s `left` or `right` the
-game has not got; a second `<tabs>` or `<table>`; a fifth `<panel>`; a second
+a left or right the game has not got; a `<table>`'s `left`, `right` or `pin`
+the game has not got, a `style` not `stock`, `plate` or `list`, a table of
+plates (`plate` or `list`) with lanes; a second `<tabs>` or `<table>`; a fifth `<panel>`; a second
 `<spartan>` in a panel, or of the screen's own; a `<picture>` whose `set` is
 not `maps`, `missions` or `checkpoint`, with no `frame`, a frame or `if` the game has not
 got, a height past 24 to 240; a tall screen's own `<spartan>` over a table

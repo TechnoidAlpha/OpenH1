@@ -1,0 +1,12 @@
+<!-- A tall screen with a <table style="list"> (test_menu_table_plate.py), for a
+local run: the profiles as a list, its buttons under it. -->
+<screen name="menu-table-list">
+	<table source="profiles" style="list" do="profile select">
+		<column id="profile" label="PROFILE" width="180"/>
+		<column id="detail" label="DETAIL" width="120"/>
+	</table>
+	<buttons>
+		<button key="accept" label="SELECT" do="profile select"/>
+		<button key="back" label="BACK" do="back"/>
+	</buttons>
+</screen>

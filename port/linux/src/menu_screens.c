@@ -574,7 +574,8 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "table"))
 	{
-		static char const *const names[] = { "id", "source", "sorted", "do", "empty", "lanes", "left", "right", NULL };
+		static char const *const names[] = { "id", "source", "sorted", "do", "empty", "lanes", "left", "right", "style", "pin",
+			NULL };
 
 		*element = _element_table;
 		attributes_read(reader, name, attributes, names, values);
@@ -592,6 +593,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			table->lanes = 1;
 			table->left_action = values[6];
 			table->right_action = values[7];
+			table->pin_action = values[9];
 			if (!table->source || !table->source[0])
 				reader_problem(reader, "<table> has no source", NULL);
 			else
@@ -607,6 +609,17 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				action_check(reader, table->left_action);
 			if (!reader->failed && table->right_action)
 				action_check(reader, table->right_action);
+			if (!reader->failed && table->pin_action)
+				action_check(reader, table->pin_action);
+			if (!reader->failed && values[8] && strcmp(values[8], "stock") && strcmp(values[8], "plate") &&
+				strcmp(values[8], "list"))
+				reader_problem(reader, "a <table>'s style is stock, plate or list", NULL);
+			if (values[8] && !strcmp(values[8], "plate"))
+				table->style = MENU_SCREEN_STYLE_PLATE;
+			else if (values[8] && !strcmp(values[8], "list"))
+				table->style = MENU_SCREEN_STYLE_LIST;
+			if (!reader->failed && table->style != MENU_SCREEN_STYLE_STOCK && table->lanes > 1)
+				reader_problem(reader, "a <table> of plates has no lanes", NULL);
 		}
 	}
 	else if (parent_element == _element_table && !strcmp(name, "lane"))

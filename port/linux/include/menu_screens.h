@@ -117,6 +117,15 @@ enum menu_screen_block_kind
 /* a <dialog>'s choices, at most */
 #define MENU_SCREEN_MAXIMUM_CHOICES 4
 
+/* how a block is drawn (its style): a <table>'s rows as the stock rows, as
+plates, or as plates in a pop-up's box in the middle of the screen */
+enum menu_screen_style
+{
+	MENU_SCREEN_STYLE_STOCK,
+	MENU_SCREEN_STYLE_PLATE,
+	MENU_SCREEN_STYLE_LIST
+};
+
 /* a <spartan>'s color: the focused <colors> item's, the profile's, or a
 binding's (its value, the block's value: a color's number, random, or none
 for no Spartan) */
@@ -220,6 +229,10 @@ struct menu_screen_block
 	char const *left_action;
 	char const *right_action;
 	char const *dim;
+	/* (a table's style, MENU_SCREEN_STYLE_*, and the action of a click on
+	a row's pin mark, NULL for none) */
+	short style;
+	char const *pin_action;
 	/* (a <dialog>'s words, under its title; a <stick>'s reading) */
 	char const *text;
 	/* (a <stick>'s line under its reading) */
