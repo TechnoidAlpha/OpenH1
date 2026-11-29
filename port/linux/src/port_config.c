@@ -223,6 +223,8 @@ static const struct config_setting config_settings[] =
 		"\"fullscreen\" takes the display (at display.resolution's mode),\n"
 		"\"borderless\" is a window over the whole desktop, \"windowed\" a window\n"
 		"(display.window_size). Empty: display.fullscreen's (true: borderless).\n"
+		"On a Mac with a camera housing, borderless covers the whole screen, the\n"
+		"strip beside the housing too (not a fullscreen Space, which sits below it).\n"
 		"F11 switches to the window and back." },
 	{ "display.resolution", _config_string, "\"native\"", "HALO_RESOLUTION", _environment_value, _platform_desktop,
 		"What fullscreen and borderless draw at: \"native\", the display's own, or\n"

@@ -1317,12 +1317,29 @@ static float platform_refresh_rate_setting(void)
 the whole desktop (SDL's fullscreen without a mode), or fullscreen, the
 display taken at display.resolution's mode (the one nearest it), else at its
 desktop one, at display.refresh_rate's rate (the nearest the display has at
-that size), else at the desktop's. F11 switches to the kind set. */
+that size), else at the desktop's. F11 switches to the kind set.
+
+On a Mac whose screen has a camera housing (host_metal_screen_housing),
+borderless is SDL's fullscreen at the desktop's mode too (no mode switch),
+not a fullscreen Space: macOS puts a Space's window below the housing, the
+strip each side of it left black (3456x2168 of a 3456x2234 panel), where a
+window over the screen's whole frame is drawn on all of it and still goes to
+the display directly (the Metal HUD said so on an M1 Max). The HUD keeps to
+the title-safe frame (rasterizer_xbox.c's 7.5% of the height from the top),
+lower than the strip (3% on the MacBook Pros), so the housing hides none of
+it. The window is then not in a Space of its own: it is minimized when
+another app is switched to (SDL's minimize on focus loss) and shown again
+fullscreen from the Dock or Command-Tab. */
+#ifdef HALO_METAL
+int host_metal_screen_housing(unsigned int window);
+#endif
+
 static void platform_fullscreen_kind_apply(void)
 {
 	static int applied = -1;
 	static long applied_width, applied_height;
 	static float applied_rate;
+	/* (2: borderless, at the desktop's mode, under a camera housing) */
 	int exclusive = platform_display_mode() == _display_mode_fullscreen ? 1 : 0;
 	long width = 0, height = 0;
 	float rate = 0.0f;
@@ -1332,13 +1349,20 @@ static void platform_fullscreen_kind_apply(void)
 
 	if (!platform_window)
 		return;
-	if (exclusive)
+#ifdef HALO_METAL
+	if (!exclusive && host_metal_screen_housing((unsigned int)(uintptr_t)platform_window))
+		exclusive = 2;
+#endif
+	if (exclusive == 1)
 	{
 		platform_resolution_setting(&width, &height);
 		rate = platform_refresh_rate_setting();
 	}
 	if (exclusive == applied && width == applied_width && height == applied_height && rate == applied_rate)
 		return;
+	if (exclusive == 2)
+		platform_log("display: borderless over the whole screen, the camera housing's strip too (a window, not a "
+			"fullscreen Space, which macOS puts below the housing)");
 	applied = exclusive;
 	applied_width = width;
 	applied_height = height;
