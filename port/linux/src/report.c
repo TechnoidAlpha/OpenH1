@@ -87,6 +87,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include "port_config.h"
 #include "posix.h"
 #include "report.h"
+#include "safe_graphics.h"
 #include "input_trace.h"
 #include "xgpu_backend.h"
 #include "frame_gpu.h"
@@ -105,6 +106,8 @@ void write_to_error_file(char *string, unsigned char date);
 /* menu_functions.c's: the crash question opened over the main menu, if it
 was drawn last; 1 when it was opened, or cannot be */
 int pc_menu_crash_question_open(void);
+/* menu_functions.c's: the safe graphics question, as the crash question */
+int pc_menu_safe_question_open(void);
 #ifdef HALO_GUEST
 /* port/android/guest/runtime/guest_host.h: the host's last lines, and its
 record of a crash */
@@ -191,6 +194,18 @@ static long long report_last_ns;
 
 static int report_open_issue(const char *url, const char *folder);
 static int report_unattended(void);
+static void report_safe_graphics_question(void);
+
+/* (safe_graphics_count's, at most; each value short: display settings') */
+#define REPORT_SAFE_MOST 16
+
+static struct
+{
+	/* (1: this start asks; 1 once asked; the player's own values, kept
+	for RESTORE) */
+	int ask, asked;
+	char own[REPORT_SAFE_MOST][256];
+} report_safe;
 
 /* the crash of the last run, found as this one started (report_session_start):
 its session's file and the host's record of it (NULL if it wrote none),
@@ -620,6 +635,10 @@ void report_frame_presented(void)
 	/* (the last run's crash, asked of at the main menu) */
 	if (report_crash.found && !report_crash.asked)
 		report_crash_question();
+	/* (after a lost graphics device, the safe graphics kept or not: asked
+	once the crash question is) */
+	else if (report_safe.ask && !report_safe.asked)
+		report_safe_graphics_question();
 
 	if (report_frames.last_ns)
 	{
@@ -2144,11 +2163,112 @@ void report_session_handover(int leaving)
 	report_session_left = 0;
 }
 
+/* ---------- safe graphics (safe_graphics.c decides, this keeps its
+file, reports/.safe_graphics, and asks)
+
+After a run that lost the graphics device (a GPU driver crash: the record's
+"vulkan: the device was lost"), the next one plays with safe graphics, for
+itself alone (config_set_for_run: windowed at the default size on the main
+display, native resolution, HDR, the upscaler and anti-aliasing off, 60
+FPS); the clean start after it, safe too, asks at the main menu KEEP SAFE
+(saved as the player's settings) or RESTORE (the player's own given back for
+this run, and the file's are theirs still). display.safe_graphics_offer
+"off" does none of it. */
+static void report_safe_graphics_start(int crashed, const char *record)
+{
+	char path[1200], text[64];
+	char *state = NULL;
+	struct safe_graphics_start start;
+	struct safe_graphics_plan plan;
+	FILE *file;
+	int index;
+
+	report_crash_path(".safe_graphics", path, sizeof(path));
+	state = report_file_text(path, 256);
+	start.crashed = crashed;
+	start.record = record;
+	start.state = safe_graphics_state_read(state);
+	start.offer = safe_graphics_offer(config_string("display.safe_graphics_offer"));
+	free(state);
+	safe_graphics_decide(&start, &plan);
+	if (plan.reason != SAFE_GRAPHICS_NOTHING || start.state != SAFE_GRAPHICS_NONE)
+		platform_log("report: safe graphics: %s", safe_graphics_reason_text(plan.reason));
+	if (!safe_graphics_state_text(plan.state, text, sizeof(text)))
+		remove(path);
+	else if ((file = fopen(path, "wb")) != NULL)
+	{
+		fputs(text, file);
+		fclose(file);
+	}
+	if (!plan.apply)
+		return;
+	for (index = 0; index < safe_graphics_count() && index < REPORT_SAFE_MOST; index++)
+	{
+		const struct safe_graphics_setting *setting = safe_graphics_setting(index);
+
+		if (!config_text(setting->name, report_safe.own[index], sizeof(report_safe.own[index])))
+			report_safe.own[index][0] = 0;
+		if (!config_set_for_run(setting->name, setting->value))
+			platform_log("report: safe graphics: %s not set", setting->name);
+	}
+	report_safe.ask = plan.ask;
+}
+
+void report_safe_graphics_answer(int keep)
+{
+	char path[1200];
+	int index;
+
+	if (!report_safe.ask)
+		return;
+	report_safe.ask = 0;
+	report_safe.asked = 1;
+	for (index = 0; index < safe_graphics_count() && index < REPORT_SAFE_MOST; index++)
+	{
+		const struct safe_graphics_setting *setting = safe_graphics_setting(index);
+
+		if (safe_graphics_answer_saves(keep))
+			config_write(setting->name, setting->value);
+		else
+			config_set_for_run(setting->name, report_safe.own[index]);
+	}
+	report_crash_path(".safe_graphics", path, sizeof(path));
+	remove(path);
+	platform_log("report: safe graphics %s", safe_graphics_answer_saves(keep) ? "kept (saved as your settings)" :
+		"restored (your own settings)");
+}
+
+/* (each frame, until it is asked, after the crash question) the safe
+graphics question at the main menu; a run nobody watches leaves it to the
+next start, and a test answers it with debug.safe_graphics_answer */
+static void report_safe_graphics_question(void)
+{
+	int answer = safe_graphics_test_answer(config_string("debug.safe_graphics_answer"));
+
+	if (answer != SAFE_GRAPHICS_ASK_ANYWAY && (report_unattended() || answer >= 0))
+	{
+		report_safe.asked = 1;
+		if (answer >= 0)
+		{
+			platform_log("report: answering the safe graphics question (debug.safe_graphics_answer)");
+			report_safe_graphics_answer(answer);
+		}
+		else
+			platform_log("report: not asking the safe graphics question (nobody is watching): asked at the next start");
+		return;
+	}
+	if (!pc_menu_safe_question_open())
+		return;
+	report_safe.asked = 1;
+	platform_log("report: asking the safe graphics question at the main menu");
+}
+
 void report_session_start(void)
 {
 	static int started;
 	char folder[1024], running[1200], record[1200], crashed[1200], crashed_record[1200];
 	FILE *file;
+	int fresh = 0;
 
 	if (started)
 		return;
@@ -2168,6 +2288,7 @@ void report_session_start(void)
 		remove(crashed_record);
 		rename(record, crashed_record);
 		rename(running, crashed);
+		fresh = 1;
 	}
 	else
 		remove(record);
@@ -2178,6 +2299,13 @@ void report_session_start(void)
 	the host wrote at a crash is one) */
 	if (report_crash.session && !report_crash.record)
 		report_crash_forget();
+#endif
+	/* (a lost graphics device's: the next session's safe graphics, before
+	the window opens) */
+#if !defined(HALO_ANDROID) && !defined(HALO_IOS)
+	report_safe_graphics_start(fresh, fresh ? report_crash.record : NULL);
+#else
+	(void)fresh;
 #endif
 	report_crash.found = report_crash.session != NULL;
 	if (report_crash.found)

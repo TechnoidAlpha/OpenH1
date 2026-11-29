@@ -80,6 +80,12 @@ unexpectedly), opened over the main menu as the update question is
 (pc_menu_crash_question_open, main_menu/crash/crash_screen): REPORT runs
 "port crash report", SKIP (and B) "port crash dismiss".
 
+The safe graphics question (port/linux/src/safe_graphics.c, report.c: the
+run before the last lost the graphics device and the last one played with
+safe graphics), opened the same way (pc_menu_safe_question_open,
+main_menu/safe/safe_screen): KEEP SAFE (and B) runs "port safe keep",
+RESTORE "port safe restore".
+
 The rest are the PC version's, which its menus (port/assets/menus/ce)
 name and the Xbox's has not: they do nothing yet, and succeed, so that what
 their handlers open opens.
@@ -6745,6 +6751,13 @@ REPORT runs "port crash report" and SKIP "port crash dismiss" */
 int pc_menu_crash_question_open(void)
 {
 	return main_menu_question_open("pc\\main_menu\\crash\\crash_screen");
+}
+
+/* report.c's: the safe graphics question (KEEP SAFE runs "port safe keep",
+RESTORE "port safe restore": safe_graphics.c) */
+int pc_menu_safe_question_open(void)
+{
+	return main_menu_question_open("pc\\main_menu\\safe\\safe_screen");
 }
 
 /* benchmark.c's: the benchmark's results, the new menus' screens/benchmark.xml
@@ -17298,6 +17311,11 @@ boolean pc_menu_event_function_invoke(
 		{
 			/* (the crash question's: report.c) */
 			report_crash_answer(!strcmp(name, "port crash report"));
+		}
+		else if (!strcmp(name, "port safe keep") || !strcmp(name, "port safe restore"))
+		{
+			/* (the safe graphics question's: report.c, safe_graphics.c) */
+			report_safe_graphics_answer(!strcmp(name, "port safe keep"));
 		}
 		else if (!strcmp(name, "port multiplayer status end"))
 		{

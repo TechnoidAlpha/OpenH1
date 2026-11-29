@@ -57,6 +57,10 @@ void report_session_handover(int leaving);
 and "port crash dismiss", 0): its report saved at the next frame, its issue
 opened, or the crash let go; neither asked of again */
 void report_crash_answer(int report);
+/* the safe graphics question's answer (menu_functions.c's "port safe keep",
+1, and "port safe restore", 0; safe_graphics.c): the safe graphics saved as
+the player's settings, or the player's own given back; not asked again */
+void report_safe_graphics_answer(int keep);
 
 /* ---------- report.c's parts (tools/harness/tests/test_report.py) */
 
