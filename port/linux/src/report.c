@@ -88,6 +88,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include "posix.h"
 #include "report.h"
 #include "safe_graphics.h"
+#include "benchmark_read.h"
 #include "input_trace.h"
 #include "xgpu_backend.h"
 #include "frame_gpu.h"
@@ -130,6 +131,8 @@ void p2p_discord_game(int *hosting, int *playing, char *description, int size, i
 /* (a stall: debug.stall_ms's default, whose samples the host logs:
 port/android/host/host_stall.c) */
 #define REPORT_STALL_MS 100
+/* the most of a benchmarks/ file read for the last run (one is under 4 KB) */
+#define REPORT_BENCHMARK_FILE_MOST 16384
 /* the longest frames listed */
 #define REPORT_LONGEST 8
 /* a frame's GPU time not measured (the backend gives none) */
@@ -1012,8 +1015,9 @@ void report_gpu_summary(const uint32_t *micros, const struct report_frame_work *
 
 The frames of a benchmark's measured minute, summed as the report and the
 performance overlay sum theirs: the average, the 1% and 0.1% lows (the
-slowest frames' mean, report_low_fps), the frame time's percentiles
-(nearest rank), and the work in a frame: the GPU's (over the frames it was
+slowest frames' mean by their count, report_low_fps), the frame time's
+percentiles (nearest rank; P1 and P99 the smoothness' spread), and the
+work in a frame: the GPU's (over the frames it was
 measured on), the game's (a frame's time less its waits), the renderer's
 thread's, and the waits for vsync or the frame cap as a share of the
 time. */
@@ -1052,6 +1056,7 @@ void report_measure_frames(const uint32_t *micros, const struct report_frame_wor
 	measure->average_fps = total > 0 ? 1000000.0 * (double)count / total : 0;
 	measure->low_1_fps = report_low_fps(scratch, count, 10);
 	measure->low_01_fps = report_low_fps(scratch, count, 1);
+	measure->p1_ms = scratch[(count - 1) * 1 / 100] / 1000.0;
 	measure->p50_ms = scratch[(count - 1) * 50 / 100] / 1000.0;
 	measure->p95_ms = scratch[(count - 1) * 95 / 100] / 1000.0;
 	measure->p99_ms = scratch[(count - 1) * 99 / 100] / 1000.0;
@@ -1060,6 +1065,63 @@ void report_measure_frames(const uint32_t *micros, const struct report_frame_wor
 	measure->render_ms = render_total / 1000.0 / (double)count;
 	measure->waited_ms = waited_total / 1000.0 / (double)count;
 	measure->paced_percent = total > 0 ? 100.0 * paced_total / total : 0;
+}
+
+/* ---------- the benchmark's last run (the results' LAST RUN column)
+
+The files' names start with their date and time, so the newest before the
+run just written is the greatest name less than its own. Only a file of
+the same scenario and pacing (benchmark_read_scenario's key: the map, the
+bots, the seed and the player) is compared; another's settings may differ,
+which is what a player compares. */
+int report_benchmark_last(const char *about, const char *written, struct report_measure *last, char *name,
+	size_t name_size)
+{
+	char key[512], other[512], folder[1024], entry[256], best[256], path[1300];
+	const char *mine = written ? strrchr(written, '/') : NULL;
+	struct report_measure candidate;
+	void *directory;
+	char *text;
+	FILE *file;
+	size_t length;
+	int found = 0;
+
+	if (name_size)
+		name[0] = 0;
+	best[0] = 0;
+	mine = mine ? mine + 1 : (written ? written : "");
+	if (!benchmark_read_scenario(about, key, sizeof(key)))
+		return 0;
+	snprintf(folder, sizeof(folder), "%s/benchmarks", platform_data_root());
+	directory = posix_directory_open(folder);
+	if (!directory)
+		return 0;
+	text = malloc(REPORT_BENCHMARK_FILE_MOST + 1);
+	while (text && posix_directory_next(directory, entry, sizeof(entry)))
+	{
+		length = strlen(entry);
+		if (length < 5 || strcmp(entry + length - 4, ".txt") || (mine[0] && strcmp(entry, mine) >= 0) ||
+			(best[0] && strcmp(entry, best) <= 0))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", folder, entry);
+		file = fopen(path, "rb");
+		if (!file)
+			continue;
+		length = fread(text, 1, REPORT_BENCHMARK_FILE_MOST, file);
+		fclose(file);
+		text[length] = 0;
+		if (!benchmark_read_scenario(text, other, sizeof(other)) || strcmp(key, other) ||
+			!benchmark_read_measure(text, &candidate))
+			continue;
+		*last = candidate;
+		snprintf(best, sizeof(best), "%s", entry);
+		found = 1;
+	}
+	posix_directory_close(directory);
+	free(text);
+	if (found && name_size)
+		snprintf(name, name_size, "benchmarks/%s", best);
+	return found;
 }
 
 /* ---------- the zip (stored, not compressed: the PNG is already) */
@@ -3173,17 +3235,21 @@ int report_benchmark_write(unsigned long first, unsigned long last, const char *
 	fprintf(file, "Frames: %lu in %.1f seconds\n", measure->frames, measure->seconds);
 	fprintf(file, "Average: %.1f fps (%.2f ms a frame)\n", measure->average_fps, measure->average_ms);
 	fprintf(file, "1%% low: %.1f fps\n0.1%% low: %.1f fps\n", measure->low_1_fps, measure->low_01_fps);
-	fprintf(file, "Frame time: p50 %.2f ms, p95 %.2f ms, p99 %.2f ms\n", measure->p50_ms, measure->p95_ms,
-		measure->p99_ms);
+	fprintf(file, "Lows: by frame count, the mean of the slowest 1%% and 0.1%% of the frames (those of %d ms or "
+		"more left out), not weighted by time\n", REPORT_STALL_MS);
+	fprintf(file, "Frame time (PresentMon's FrameTime): p1 %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
+		measure->p1_ms, measure->p50_ms, measure->p95_ms, measure->p99_ms);
+	fprintf(file, "Spread, p1 to p99: %.2f ms (the smaller, the smoother)\n", measure->p99_ms - measure->p1_ms);
 	fprintf(file, "Frames of %d ms or more: %lu\n\n", REPORT_HITCH_MS, measure->hitches);
 	fprintf(file, "## CPU and GPU\n\n");
 	if (measure->gpu_ms >= 0.0)
-		fprintf(file, "GPU: %.2f ms a frame\n", measure->gpu_ms);
+		fprintf(file, "GPU (as PresentMon's GPUBusy): %.2f ms a frame\n", measure->gpu_ms);
 	else
 		fprintf(file, "GPU: not measured\n");
-	fprintf(file, "Game thread (CPU): %.2f ms a frame\nRender thread (CPU): %.2f ms a frame\n", measure->game_ms,
-		measure->render_ms);
-	fprintf(file, "Waiting for the renderer or the display: %.2f ms a frame\n", measure->waited_ms);
+	fprintf(file, "Game thread (CPU, as PresentMon's CPUBusy): %.2f ms a frame\nRender thread (CPU): %.2f ms a "
+		"frame\n", measure->game_ms, measure->render_ms);
+	fprintf(file, "Waiting for the renderer or the display (as PresentMon's CPUWait): %.2f ms a frame\n",
+		measure->waited_ms);
 	fprintf(file, "%s\n", gpu_text);
 	fprintf(file, "## Settings\n\n");
 	{

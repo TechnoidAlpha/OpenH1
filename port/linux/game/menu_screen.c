@@ -644,6 +644,7 @@ static char const *const screen_binding_names[] =
 	"pause.chapters", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
 	"benchmark.failure", "benchmark.verdict", "benchmark.held", "benchmark.pacing",
 	"benchmark.settings", "benchmark.gpu", "benchmark.cpu", "benchmark.file", "benchmark.scenario", "benchmark.player",
+	"benchmark.goat", "benchmark.stock",
 	"layout.controller", "layout.title", "layout.state", "layout.shape", "layout.color", "layout.about",
 	"layout.set", "layout.unset", "layout.bindings",
 	"dlss.detail", "dlss.heading", "dlss.status", "dlss.credit", "dlss.license.empty", "dlss.can_accept",

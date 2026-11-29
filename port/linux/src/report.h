@@ -101,7 +101,7 @@ waited for vsync or the frame cap */
 struct report_measure
 {
 	unsigned long frames, hitches;
-	double seconds, average_ms, average_fps, low_1_fps, low_01_fps, p50_ms, p95_ms, p99_ms;
+	double seconds, average_ms, average_fps, low_1_fps, low_01_fps, p1_ms, p50_ms, p95_ms, p99_ms;
 	double gpu_ms, game_ms, render_ms, waited_ms, paced_percent;
 };
 /* ... of count frames (micros, each frame's time; work, the work in it),
@@ -120,6 +120,11 @@ relative), and verdict, what held the frames back (report_gpu_summary's);
 1 if it was written */
 int report_benchmark_write(unsigned long first, unsigned long last, const char *map, const char *about,
 	struct report_measure *measure, char *verdict, size_t verdict_size, char *name, size_t name_size);
+/* the benchmark's last run: the newest file in benchmarks/ before written
+(that run's, benchmarks/<name>) of about's scenario and pacing, its measure
+into last and its path (relative) into name; 1 if there is one */
+int report_benchmark_last(const char *about, const char *written, struct report_measure *last, char *name,
+	size_t name_size);
 
 /* a new GitHub issue's address on OpenH1's repository, its title and body
 filled in (percent-encoded; the body cut at a line to keep the address

@@ -2,15 +2,20 @@
 <!-- The built-in benchmark's results (docs/menu_screens.md, "The benchmark's results"), opened over the main menu
 as the benchmark's match ends (port/linux/game/benchmark.c; its stand-in screens/benchmark). The tall layout: the
 scenario (its map and bots) at the band's right, the measures in the table at the left (the row source
-benchmark.results: the average, the lows, the frame time's percentiles, the GPU's and the CPU's time a frame), or
+benchmark.results: the average, the lows, the frame time's percentiles, the GPU's and the CPU's time a frame; LAST RUN the newest earlier benchmarks/ file
+of the same scenario and pacing, a dash with none: report_benchmark_last), or
 why the run stopped in their place, and in the panel what held the frames back, the player measured, the pacing,
 the settings, the computer and the file the results were saved in (benchmarks/, beside reports/). CLOSE (and B)
 goes back to the main menu. -->
 <screen name="benchmark">
 	<header title="BENCHMARK RESULTS" detail="{benchmark.scenario}"/>
 	<table source="benchmark.results" empty="{benchmark.failure}">
-		<column id="measure" label="MEASURE" kind="strong" width="232" grow="80" touch="12 7 220 0 80"/>
-		<column id="value" label="RESULT" width="156" grow="64" align="right" touch="232 7 120 80 64"/>
+		<column id="measure" label="MEASURE" kind="strong" width="232" grow="80" touch="12 7 220 0 80" if="benchmark.stock"/>
+		<column id="value" label="RESULT" width="156" grow="64" align="right" touch="232 7 120 80 64" if="benchmark.stock"/>
+		<!-- (with the GOAT menus (display.goat_menus), narrower, and LAST RUN beside them) -->
+		<column id="measure" label="MEASURE" kind="strong" width="152" grow="84" touch="12 7 220 0 80" if="benchmark.goat"/>
+		<column id="value" label="RESULT" width="116" grow="36" align="right" touch="232 7 120 80 64" if="benchmark.goat"/>
+		<column id="last" label="LAST RUN" width="116" grow="36" align="right" if="benchmark.goat"/>
 	</table>
 	<panel>
 		<heading text="{benchmark.verdict}" lines="2"/>

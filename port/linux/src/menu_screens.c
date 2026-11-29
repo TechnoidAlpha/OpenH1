@@ -670,7 +670,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	else if (parent_element == _element_table && !strcmp(name, "column"))
 	{
 		static char const *const names[] = { "id", "label", "kind", "width", "grow", "align", "sort", "do", "touch",
-			"when", "gap", "title-width", NULL };
+			"when", "gap", "title-width", "if", NULL };
 		static char const *const kinds[] = { "text", "strong", "ping", "star", "dot", "swatch", "symbol", "control" };
 
 		*element = _element_column;
@@ -686,6 +686,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			column->sort = values[6];
 			column->action = values[7];
 			column->when = values[9];
+			column->condition = values[12];
 			column->cell = -1;
 			for (kind = 0; kind < 8 && values[2]; kind++)
 			{
@@ -720,7 +721,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				action_check(reader, column->action);
 			if (!reader->failed && values[8])
 				touch_read(reader, column, values[8]);
-			shown_check(reader, NULL, column->when);
+			shown_check(reader, column->condition, column->when);
 		}
 	}
 	else if ((parent_element == _element_column || parent_element == _element_screen) && !strcmp(name, "search"))
