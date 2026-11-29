@@ -206,7 +206,17 @@ dynamic_lights.c, xgpu_stream.h, lt_lights.h / lt_lights_inputs.h, the recorder)
 `record` REFUSES when a valid recording of the moment exists on any rig and says which (`--force-new REASON` records
 a new generation anyway, the reason logged on the rig and a row added to `~/dev/rt2-recordings.md`); `--name NAME`
 becomes a link to the shared one. `run`, `view`, `reference`, `terms`, `triage` and `verify` find it by `--moment`
-(`--at S` picks one to another second), never record, and copy it from another Linux rig when that beats waiting.
+(`--at S` picks one to another second) and copy it from another Linux rig when that beats waiting; when this game
+side has none yet they record it first (the moment's own staging, to its end).
+
+**Recordings never go stale** (`tools/rt2_bench_remake.py`): when the replay build refuses a recording as another
+stream version (a change like #1451's), these commands remake it from its source on that rig and go on: a play-test's
+from its demo and span (`demo_to_recording.py`'s meta.json: the demo, the tick, the seek and stop, the player's
+config.toml) into `<name>-s<stream>` (and `-classic`), the old one kept for replays of its version; a moment's as
+this game side's shared recording. A demo the game itself refuses (another build's or platform's) cannot be
+remade: that moment needs a fresh F8. Anything that starts `halo_replay` on a rig recording by hand (the Inspector)
+asks first: `python3 tools/rt2_bench_remake.py --host 5900x --build master --recording <its path>` prints the path
+to use.
 Each record collects its rig's old shared recordings to a budget (least recently used first, none used within the
 hour; 60 GB free kept on the 5900X and omarchy).
 

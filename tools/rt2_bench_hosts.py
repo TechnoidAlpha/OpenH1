@@ -699,6 +699,14 @@ def provide(args, host, state, states, needs_of, build_fn):
                              "(record without --name for a shared one)")
 
 
+class NoRecording(SystemExit):
+    """bring()'s refusal: no shared recording rid on any Linux rig (rt2_bench.py then records it: remade)"""
+
+    def __init__(self, rid, message):
+        super().__init__(message)
+        self.rid = rid
+
+
 def bring(host, rid, others):
     """the newest generation of rid copied to host from a Linux rig with it; its name. None anywhere: refused,
     with the record command (a run never records)"""
@@ -712,7 +720,7 @@ def bring(host, rid, others):
             copy(source, host, name)
             say(f"rt2_bench: copied in {time.monotonic() - started:.0f} s")
             return name
-    raise SystemExit(f"rt2_bench: no shared recording {rid} on {host}" +
+    raise NoRecording(rid, f"rt2_bench: no shared recording {rid} on {host}" +
                      ("" if rt2_clips.windows(host) else " or another Linux rig") +
                      ": this game side has none yet. Record it once: rt2_bench.py record --moment ... --build ... "
                      f"--host {host}" + (" --setting-off" if "-classic" in rid else ""))

@@ -31,6 +31,11 @@ A recording is refused (no meta.json: not a recording to use) when the game's lo
 its environment, or, with ray-traced lighting on, the log has no line of the light pass (the backend's "vulkan:
 light transport" lines): a play-test recording without the pass the player saw. The settings written are kept as
 the recording's config.toml beside it, and meta.json's "config".
+
+The recording's meta.json names its source (the demo, kept beside it, the tick, the span played: "span", the seek's
+and the stop's seconds, and every setting), so tools/rt2_bench_remake.py makes it again from them when a replay of
+a newer stream version refuses it (<name>-s<stream>). A game build that refuses the demo itself (another build's
+layout) is said so plainly: that moment needs a fresh F8 on a current build.
 """
 
 import argparse
@@ -49,6 +54,9 @@ import rt2_scorecard  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "goat-rig/rt2-bench"
 TICKS_PER_SECOND = 30
+SECONDS = 115  # (a run's limit in real seconds)
+# (the game's log lines saying it will not play a demo: demo.c's demo_open)
+DEMO_REFUSED = r"does not play|recorded by another build|is not a demo|damaged header|cannot open"
 FPS = 60
 # (display settings a recording does not draw by: the window, the pacing, the overlay, the menus' fade)
 # (the backend's lines when the light pass runs: xgpu_vulkan_lt.c's)
@@ -132,6 +140,28 @@ def display_config(settings_text):
     return ["[display]", *lines] if lines else []
 
 
+def config_from_env(env):
+    """a recording's settings as an older demo_to_recording passed them (the player's display settings as HALO_*
+    variables): (their config.toml lines, the run's own left); for a remake"""
+    by_env = {name: (key, kind, style) for key, (name, kind, style, _) in environment_names().items()
+              if key.startswith("display.")}
+    lines, rest = [], []
+    for item in env:
+        unset = item.startswith("-") and "=" not in item
+        name, _, value = item[1:].partition("=") if unset else item.partition("=")
+        if name not in by_env or name == "HALO_RAY_TRACED_LIGHTING":
+            rest.append(item)
+            continue
+        key, kind, style = by_env[name]
+        if style == "value":
+            text = toml_value(kind, value.strip('"'))
+        else:
+            # (a switch: set is true for set_is_true, false for set_is_false; unset the other)
+            text = "true" if (style == "set_is_true") != unset else "false"
+        lines.append(f"{key.split('.', 1)[1]} = {text}")
+    return (["[display]", *lines] if lines else []), rest
+
+
 def ray_traced_on(settings_text):
     """whether the report's game had ray-traced lighting on (settings.txt's display.ray_traced_lighting)"""
     match = re.search(r"^\s*display\.ray_traced_lighting\s*=\s*(\S+)", settings_text, re.M)
@@ -160,7 +190,7 @@ def main():
     parser.add_argument("--build", default="master", help="the game's build (goat-rig build --release)")
     parser.add_argument("--replay", default="master", help="the replay's build that finds the frame")
     parser.add_argument("--size", default="3840x2160")
-    parser.add_argument("--seconds", type=float, default=115, help="the run's limit in real seconds")
+    parser.add_argument("--seconds", type=float, default=SECONDS, help="the run's limit in real seconds")
     parser.add_argument("--no-classic", action="store_true",
                         help="no classic pair (<name>-classic: the menu setting off, the art direction's reference)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
@@ -215,6 +245,7 @@ def main():
         f"seeking {by} s at 1 s, stopping at {second + args.after:.2f} s, on {host} at {args.size}")
     sha = ssh(host, f"git -C ~/{tree} rev-parse --short HEAD").strip()
     common = {"demo": demo_name, "demo_start_tick": start, "tick": tick, "second": round(second, 2),
+              "span": {"seek_seconds": max(by, 0), "stop_second": round(second + args.after, 2)},
               "build": args.build, "sha": sha, "size": args.size, "config": config}
     sides = [("ray traced", folder, "1")] + ([] if args.no_classic else [("classic", folder + "-classic", "0")])
     # (the light pass checked for on the ray-traced side when the player had it on, or no report said)
@@ -241,7 +272,14 @@ def record(args, host, home, folder, lighting, env, tick, common, config=(), exp
         f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}", check=False)
     demo_lines = ssh(host, f"grep -E '^demos: |parted from|refused' ~/{folder}/game.log || true").strip()
     say(demo_lines)
-    full = ssh(host, f"grep -o 'environment is full .*' ~/{folder}/game.log || true", check=False).strip()
+    refused = [line for line in demo_lines.splitlines() if re.search(DEMO_REFUSED, line)]
+    if refused:
+        raise SystemExit(f"demo_to_recording: the game ({args.build}) REFUSES the demo: {refused[0]}\n"
+                         "No build of today can play it again: this moment needs a fresh F8 from the player on a "
+                         "current build (or the commit the report names built: --build <sha>)")
+    # (a setting the guest's environment had no room for: host_common.c's "... is left out")
+    full = ssh(host, "grep -E -o \"environment is full .*|guest's environment.* is left out\" "
+                     f"~/{folder}/game.log || true", check=False).strip()
     if full:
         raise SystemExit(f"demo_to_recording: settings dropped, the recording is not the report's:\n{full}")
     # (a game that died part way, a lost device: its recording stops short of the moment)
