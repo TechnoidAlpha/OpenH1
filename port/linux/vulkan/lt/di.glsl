@@ -454,17 +454,100 @@ struct DiReservoir
     float m, w;
 };
 
+// (a reservoir without a sample keeps its count: x -1 - M. Its candidates found no light here, but they are
+// candidates all the same, and the merges' MIS weighs each technique by its count whatever it drew: a count that
+// fell to 0 whenever a pixel's RIS came up empty (at the reach of a lamp's range, beside its shadow, where few of
+// its candidates light the pixel) gave the merges' other samples the weight that pixel's candidates should have
+// had, so lamp-lit ground was lit brighter where it was reused (a Jackal's shield glow 44% over the reference),
+// and brighter than the denoiser's gradient pixels, which show their own reservoir: a new 1 pixel in 9 each frame,
+// the sparkle about a shield's light on a still world)
 DiReservoir di_read(vec4 t)
 {
     if (t.x < 0.0)
-        return DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+        return DiReservoir(-1, vec2(0.0), max(-1.0 - t.x, 0.0), 0.0);
     int packed = int(t.x + 0.5);
     return DiReservoir(packed >> 5, t.yz, float(packed & 31), max(t.w, 0.0));
 }
 
 vec4 di_write(DiReservoir r)
 {
-    return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0, 0.0, 0.0, 0.0);
+    return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0 - r.m, 0.0, 0.0, 0.0);
+}
+
+// a triangle's candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
+// sampling) where it fills one (DI_SOLID_ANGLE_MIN sr): xi, given as two numbers in [0, 1), made the point's own
+// (the same xi di_light reads, uniform over the triangle's area), and its density over xi returned (1: drawn by
+// area, xi as given). Drawn by area, a point of a lamp right beside the receiver (a Covenant shield's base, an
+// Elite's armour lamps at its feet) has light about 1 / d^2, a candidate weight thousands of times the others' and
+// drawn rarely: its pixel and the neighbours that reuse it flash for as long as the reservoirs keep it, and the
+// denoiser, whose history the moving lamp's own light keeps short, never averages it away. By solid angle each
+// candidate's weight is at most the light's radiance times the solid angle: bounded however near. The sample a
+// reservoir keeps is still the light's point (xi as area coordinates), so the reuse's shifts are unchanged
+#define DI_SOLID_ANGLE_MIN 1.0e-3
+float di_triangle_draw(int row, vec3 p, inout vec2 xi)
+{
+    vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t2 = di_texel(row, 2);
+    vec3 a = t0.xyz - p, b = a + t1.xyz, c = a + t2.xyz;
+    float la = length(a), lb = length(b), lc = length(c);
+    if (la < 1.0e-5 || lb < 1.0e-5 || lc < 1.0e-5)
+        return 1.0;
+    a /= la;
+    b /= lb;
+    c /= lc;
+    // (the solid angle, Van Oosterom and Strackee's)
+    float triple = dot(a, cross(b, c));
+    float omega = 2.0 * atan(abs(triple), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
+    if (!(omega >= DI_SOLID_ANGLE_MIN))
+        return 1.0;
+    // (the spherical triangle's angles at a and b; c's from the area)
+    vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
+    if (dot(n_ab, n_ab) < 1.0e-12 || dot(n_ac, n_ac) < 1.0e-12 || dot(n_bc, n_bc) < 1.0e-12)
+        return 1.0;
+    n_ab = normalize(n_ab);
+    n_ac = normalize(n_ac);
+    n_bc = normalize(n_bc);
+    float alpha = acos(clamp(dot(n_ab, n_ac), -1.0, 1.0));
+    float cos_c = dot(a, b), sin_alpha = sin(alpha);
+    // (Arvo: the sub-triangle of area xi.x x omega, its third corner c2 on the arc a-c, then a point on the arc b-c2)
+    float part = xi.x * omega;
+    float s = sin(part - alpha), t = cos(part - alpha);
+    float u = t - cos(alpha), v = s + sin_alpha * cos_c;
+    float q = clamp(((v * t - u * s) * cos(alpha) - v) / max((v * s + u * t) * sin_alpha, 1.0e-12), -1.0, 1.0);
+    vec3 c_ortho = c - dot(c, a) * a;
+    if (dot(c_ortho, c_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 c2 = q * a + sqrt(max(1.0 - q * q, 0.0)) * normalize(c_ortho);
+    float z = 1.0 - xi.y * (1.0 - dot(c2, b));
+    vec3 c2_ortho = c2 - dot(c2, b) * b;
+    if (dot(c2_ortho, c2_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 d = z * b + sqrt(max(1.0 - z * z, 0.0)) * normalize(c2_ortho);
+    // (the direction onto the triangle's plane: its point, as area coordinates)
+    vec3 normal = cross(t1.xyz, t2.xyz);
+    float along = dot(d, normal);
+    if (abs(along) < 1.0e-12)
+        return 1.0;
+    float hit = dot(t0.xyz - p, normal) / along;
+    if (!(hit > 0.0))
+        return 1.0;
+    vec3 rel = p + d * hit - t0.xyz;
+    float area2 = dot(normal, normal);
+    float b1 = clamp(dot(cross(rel, t2.xyz), normal) / area2, 0.0, 1.0);
+    float b2 = clamp(dot(cross(t1.xyz, rel), normal) / area2, 0.0, 1.0);
+    float sum = b1 + b2;
+    if (sum > 1.0)
+    {
+        b1 /= sum;
+        b2 /= sum;
+        sum = 1.0;
+    }
+    xi = vec2(sum * sum, sum > 0.0 ? b2 / sum : 0.0);
+    // (the density over xi: the solid angle's 1 / omega as one over area (cos at the light / d^2), by the area,
+    // the area-coordinates' Jacobian: the triangle's area over xi's unit square)
+    vec3 point = t0.xyz + t1.xyz * b1 + t2.xyz * b2, to = point - p;
+    float d2 = max(dot(to, to), 1.0e-12);
+    float cos_light = abs(dot(normalize(normal), to)) * inversesqrt(d2);
+    return t1.w * cos_light / (omega * d2);
 }
 
 // RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
@@ -492,6 +575,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
                 float share;
                 int row = di_light_pick(group, v, share);
                 float chance = di_group_chance(group, k) * share;
+                if (int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
+                    chance *= di_triangle_draw(row, p, xi);
                 if (chance <= 0.0)
                     continue;
                 float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
@@ -632,6 +717,18 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
                 merged.xi = r.row >= 0 ? r.xi : before.xi;
             }
             r = merged;
+        }
+        // (a history without a sample: its count merged all the same, this frame's sample weighed against it by
+        // the balance heuristic, as above with the history's weight 0)
+        else if (before.row < 0 && m_before > 0.0)
+        {
+            if (r.row >= 0 && r.w > 0.0)
+            {
+                vec3 was_n, was_p = di_previous_point(q, was_n);
+                float t_was_now = di_target(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver);
+                r.w *= di_balance(r.m, target, m_before, t_was_now);
+            }
+            r.m += m_before;
         }
     }
     return r;

@@ -955,7 +955,7 @@ def view(args):
     last = reply["pictures"][-1]["frame"]
     (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
     say(f"rt2_bench: the denoiser at frame {last} ({'held ' + str(args.hold) if args.hold else 'as recorded'}; "
-        f"{'exact' if args.warm < 0 and reply.get('exact') else 'warm ' + str(args.warm)}) in {seconds:.1f} s")
+        f"{'exact' if (args.warm is None or args.warm < 0) and reply.get('exact') else 'warm ' + str(args.warm)}) in {seconds:.1f} s")
     for picture in reply["view"]["pictures"]:
         path = out / f"view_{picture['show']}.png"
         path.write_bytes(base64.b64decode(picture["png_base64"]))
