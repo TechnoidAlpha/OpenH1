@@ -3095,6 +3095,28 @@ int host_metal_display_variable(void)
 #endif
 }
 
+/* (a host import: the guest's sdl_platform.c, on the main thread) whether
+the window's screen has a camera housing (its safe area short of the top):
+a fullscreen Space is put below it, so the game's fullscreen is a window over
+the screen's whole frame there (platform_fullscreen_kind_apply). 0 on iOS,
+whose layer fills the screen already */
+int host_metal_screen_housing(uint32_t window)
+{
+#if TARGET_OS_IPHONE
+	(void)window;
+	return 0;
+#else
+	SDL_Window *object = host_sdl_handle_get(window, _handle_window);
+	NSWindow *native = object ? (__bridge NSWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(object),
+		SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : nil;
+	NSScreen *screen = native.screen ? native.screen : NSScreen.mainScreen;
+
+	if (@available(macOS 12.0, *))
+		return screen && screen.safeAreaInsets.top > 0.0 ? 1 : 0;
+	return 0;
+#endif
+}
+
 /* (host imports: the guest's sdl_platform.c, before each frame with vsync
 off) the game starts its frames at fixed phases of the display's
 refreshes, so that the newest frame each refresh takes is always as old:
