@@ -1501,6 +1501,13 @@ static char *report_settings_text(size_t *size)
 	{
 		if (!info.name || report_setting_private(info.name) || !config_text(info.name, value, sizeof(value)))
 			continue;
+		/* (nor any other a file's or folder's whole path is the value of,
+		whatever its name: debug.menu_files, demo.play; the account's name
+		is a part of it) */
+		if (value[0] == '/' || value[0] == '~' || value[0] == '\\' ||
+			((value[0] | 0x20) >= 'a' && (value[0] | 0x20) <= 'z' && value[1] == ':' &&
+				(value[2] == '\\' || value[2] == '/')))
+			continue;
 		line = strlen(info.name) + strlen(value) + 5;
 		if (used + line >= room)
 		{
