@@ -40,6 +40,9 @@ static size_t test_fwrite(const void *buffer, size_t size, size_t count, FILE *f
 
 /* ---------- the platform */
 
+#include <errno.h>
+/* (why the last write failed: #1468's, which GOAT Settings names) */
+static int config_write_errno;
 static int config_server_mode;
 static int private_files;
 

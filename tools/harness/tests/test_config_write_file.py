@@ -17,7 +17,7 @@ NEGATIVE_CONTROLS = {
     "written-in-place": (('"%s.new", path', '"%s", path'), "failed"),
     "part-file-kept": (("\tif (!written)\n\t\tremove(temporary);\n", ""), "failed"),
     "failure-unreported": (("\treturn written;\n", "\treturn 1;\n"), "failed"),
-    "not-renamed": (("\t\twritten = rename(temporary, path) == 0;\n", ""), "whole"),
+    "not-renamed": (("if (written && rename(temporary, path) != 0)", "if (0)"), "whole"),
 }
 
 
