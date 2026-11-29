@@ -630,6 +630,10 @@ static const struct config_setting config_settings[] =
 		_platform_all,
 		"With display.menu_galaxy: the menu planet's surface relief, from its\n"
 		"own texture's fine detail, 0.0 (none, as the original) to 2.0." },
+	{ "display.menu_pins", _config_string, "\"\"", "HALO_MENU_PINS", _environment_value, _platform_all,
+		"The rows pinned in GOAT Settings (display.goat_menus), its PINNED tab's:\n"
+		"their ids (\"<page>:<key>\") split by spaces, in the order pinned. R3,\n"
+		"or a click on a row's pin mark, pins it or unpins it." },
 	{ "display.menu_language", _config_string, "\"maps\"", "HALO_MENU_LANGUAGE", _environment_value, _platform_all,
 		"The PC menus' language: \"maps\" for the language of the Custom Edition\n"
 		"whose loc.map is in custom_maps (as that edition shows them; English\n"

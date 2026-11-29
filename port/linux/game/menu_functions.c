@@ -208,6 +208,7 @@ int player_settings_profile_folder(long profile_index, char *folder, unsigned lo
 long pc_menu_widget_string_list(long definition_index);
 boolean ui_widget_port_switch(struct widget_instance *widget, char const *name, boolean *widget_deleted);
 char const *config_string(char const *name);
+unsigned long config_changes(void);
 void platform_display_apply(void);
 void platform_binding_capture_begin(void);
 void platform_binding_capture_cancel(void);
