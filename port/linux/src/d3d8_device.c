@@ -10671,6 +10671,9 @@ static struct
 	unsigned long unknown;
 	const struct halo_gpu_journal_bitmaps *bitmaps;
 	unsigned char pages[MIRROR_PAGE_SLOTS / 8];
+	/* (played) the model draws played again with their material maps
+	(journal_material_twin) */
+	unsigned long material_twins;
 	/* (played) display.temporal_aa's motion drawn now, and the backend
 	told the objects' span is open (journal_motion_span) */
 	BOOL motion, motion_objects;
@@ -11634,6 +11637,8 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	journal_restore(state);
 	journal_motion_span(inputs.motion_objects != 0);
 	twin = op == JOURNAL_DRAW || op == JOURNAL_DRAW_INDEXED ? journal_material_twin(state) : 0;
+	if (twin)
+		journal.material_twins++;
 	switch (op)
 	{
 	/* (a draw whose vertices are not there now: skipped, unknown, #1169) */
@@ -12004,6 +12009,7 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	journal_recording = FALSE;
 	journal.bitmaps = bitmaps;
 	journal.unknown = 0;
+	journal.material_twins = 0;
 	/* (display.temporal_aa: the objects' motion drawn in play, as
 	halo_motion_window draws it; the technique's own passes then prepared
 	too, as a walk's window's resolve prepares them) */
@@ -12016,6 +12022,9 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 		MIRROR_PAGE_SIZE, &reader);
 	journal_playing = FALSE;
 	journal_prefetch_end();
+	if (journal.material_twins)
+		platform_log("GPU: a record's %lu model draws played again with their material maps (the MCC import's or the "
+			"mods')", journal.material_twins);
 	journal_motion_span(FALSE);
 	if (journal.motion)
 		xgpu_backend_motion(XGPU_MOTION_RESOLVE, 0, NULL);
