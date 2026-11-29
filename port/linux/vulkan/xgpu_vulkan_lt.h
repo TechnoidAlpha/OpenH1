@@ -20,6 +20,7 @@ takes over).
 
 #include "xgpu.h"
 #include <stddef.h>
+#include <stdint.h>
 #include "xgpu_stream.h"
 
 struct xgpu_vulkan_image;
@@ -109,6 +110,81 @@ int xgpu_vulkan_lt_checkpoint_pending(void);
 int xgpu_vulkan_lt_checkpoint_valid(void);
 /* (the stream's, at each frame's pre-pass: what was asked done) */
 void xgpu_vulkan_lt_checkpoint_service(void);
+/* ---------- the denoisers' guides (HALO_LT_GUIDES=1, or a guide view)
+
+One set of buffers that any denoiser reads (DLSS Ray Reconstruction, the
+MetalFX denoised scaler, our own; ~/dev/rt2-denoiser-research.md section 5),
+each written where its quantity is known: as extra outputs of the pass's own
+draws (xgpu_vulkan_set_extra_targets), this frame's, at the lighting's
+resolution (the pass's inputs': the output's, or 1/scale of it, lt_scaled),
+no jitter. Off (the default: no consumer yet), none is drawn or made and the
+pass is as it was; on, the pass's own outputs are unchanged (the guides are
+extra attachments only).
+
+Units: the pass's. Its diffuse light is irradiance over pi, the light a
+white Lambertian surface sends to the eye: demodulated (radiance / albedo);
+the surfaces multiply it by their albedo (xgpu_spirv.c's lt_e1_add). The
+specular light is radiance before the surface's reflection strength
+multiplies it (its Fresnel and specular mask, xgpu_spirv.c's
+lt_reflection_texel): demodulated by specular albedo. Linear, not
+pre-exposed (the camera's light curve comes after). Distances in world units
+(a Halo world unit is about 3 m).
+
+- direct_diffuse (RGBA16F, RR's "diffuse" part of pInColor): this frame's
+  1-spp direct diffuse light (every light kind and the suns), before any
+  history; a 1 where the pixel has a surface, 0 none.
+- direct_specular (RGBA16F): the lights' shine (the GGX lobe of every light
+  at the pixel, lt/indirect.glsl's direct_specular); a 1 where the pixel has
+  a specular lobe, 0 none.
+- indirect_diffuse (RGBA16F, HALF the lighting's resolution, a texel a 2x2
+  block, its traced pixel this frame's phase's (lt/indirect.glsl's
+  block_pixel; the pass's own bounce is this): the bounce's sample (cosine
+  rays, the cache's light at the hits); a the mean hit distance of its rays
+  that met the scene (primary point to hit), 65504 none did (the sky, or
+  nothing within the ray's reach), 0 no
+  surface. Upsample as the pass does (lt/indirect.glsl's upsampled).
+- indirect_specular (RGBA16F): the reflection rays' mean radiance (faded
+  out at their reach); a the hit distance (primary point to the hit: RR's
+  pInSpecularHitDistance, NRD's, FSR's), 65504 where the reflection is the
+  environment's (a miss, or a lobe too rough to trace: the cube map, the
+  surfaces' own), 0 no specular lobe.
+- normal_roughness, depth, motion, diffuse_albedo, specular_albedo, emission
+  (NULL here): the surfaces' own, for the engine's material pass (its
+  G-buffer, one evaluation a surface) to provide, not the light pass: the
+  shaded normal and linear roughness (RR's pInNormals, roughness in alpha),
+  the linear view depth, the motion (RR's pInMotionVectors, pixels, no
+  jitter), the albedos (diffuse; specular with its Fresnel, the
+  denominators of the light above) and the surfaces' own light; and color
+  (NULL), the combined noisy colour, diffuse_albedo x (direct_diffuse +
+  indirect_diffuse) + specular_albedo x (direct_specular +
+  indirect_specular) + emission, which needs them.
+
+valid: each is this frame's (bit XGPU_VULKAN_LT_GUIDE_*). */
+enum
+{
+	XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE, XGPU_VULKAN_LT_GUIDE_DIRECT_SPECULAR, XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE,
+	XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR, XGPU_VULKAN_LT_GUIDE_NORMAL_ROUGHNESS, XGPU_VULKAN_LT_GUIDE_DEPTH,
+	XGPU_VULKAN_LT_GUIDE_MOTION, XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO, XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO,
+	XGPU_VULKAN_LT_GUIDE_EMISSION, XGPU_VULKAN_LT_GUIDE_COLOR, XGPU_VULKAN_LT_GUIDES
+};
+struct xgpu_vulkan_lt_guides
+{
+	struct xgpu_vulkan_image *images[XGPU_VULKAN_LT_GUIDES];
+	uint32_t valid;
+	/* the lighting's window (its pixels) */
+	int32_t corners[4];
+};
+/* the guides' names (HALO_LT_GUIDE_VIEW's, the replay's "guide_<name>"
+views) */
+extern const char *const xgpu_vulkan_lt_guide_names[XGPU_VULKAN_LT_GUIDES];
+/* this frame's guides (none valid where they are off) */
+void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out);
+/* whether the pass draws them (HALO_LT_GUIDES=1 or HALO_LT_GUIDE_VIEW) */
+int xgpu_vulkan_lt_guides_on(void);
+/* debug (HALO_LT_GUIDE_VIEW=<name>): that guide's last frame's texels, RGBA
+float rows from the first (malloc'd, the caller's to free); 0 none */
+int xgpu_vulkan_lt_guide_view_read(float **values, uint32_t *width, uint32_t *height);
+
 /* debug (HALO_LT_DROP=point|spot|panel|flashlight|all|id:<hex>, the
 per-kind calibration's "off", in any mode): the frame's block of lights (count of them) as it
 goes to the GPU, those of the kind given their colour 0; otherwise

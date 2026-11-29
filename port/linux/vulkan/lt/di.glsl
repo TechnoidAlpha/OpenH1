@@ -1327,6 +1327,7 @@ void main()
         return;
     }
     result = vec4(0.0);
+    guides_write();
     if (!present)
         return;
     vec3 lit = vec3(0.0);
@@ -1394,5 +1395,8 @@ void main()
     count = min(count + 1.0, float(pass.control.x));
     mean += (lit - mean) / count;
     result = vec4(mean, count);
+    // (the guide: this frame's sample, before the count's mean)
+    if ((pass.control.w & GUIDES) != 0)
+        guide_direct = vec4(lit, 1.0);
 }
 #endif

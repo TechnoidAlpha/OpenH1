@@ -585,6 +585,10 @@ uint block_hash(ivec2 block)
     return lights_hash(mask);
 }
 
+// (GUIDES: the bounce's mean hit distance over its rays that met the scene, GUIDE_FAR where none did, 0 no surface;
+// bounce_main's)
+float bounce_hit_distance = 0.0;
+
 vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool found)
 {
     int phase = int(pass.indirect[1].y);
@@ -609,6 +613,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     // (the weapon's bounce from the eye: lt/e1.frag's ray_origin)
     vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : p + n * ray_lift(p);
     uint h = seed(pixel, 11u);
+    float hit_sum = 0.0, hit_count = 0.0;
     for (int k = 0; k < rays; k++)
     {
         vec3 d = cosine_direction(shaded, stratified(pixel, 5.0 + 17.0 * float(k)));
@@ -617,6 +622,11 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // (lit live: as far as the sky, a ray that leaves the scene the dome's)
         bool real = real_sky();
         Hit hit = trace(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner), false, MASK_AO);
+        if (hit.hit)
+        {
+            hit_sum += hit.t;
+            hit_count += 1.0;
+        }
         // (the hit lit by the level's light sources too, one point and ray: their light bounces, and the cache, which
         // gathers these samples, carries it on to the next bounce: a room lit only through its doors by the next
         // rooms' lamps, a10's cryo deck)
@@ -630,6 +640,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     e /= float(rays);
     if (any(isnan(e)) || any(isinf(e)))
         e = vec3(0.0);
+    bounce_hit_distance = hit_count > 0.0 ? hit_sum / hit_count : GUIDE_FAR;
     return vec4(e, 1.0 + float(block_hash(block)) + 1024.0 * float(which));
 }
 
@@ -817,6 +828,11 @@ vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
+// (GUIDES: specular_main's direct specular (rgb, a 1 where the pixel has a specular lobe), indirect specular (rgb, a
+// its hit distance: GUIDE_FAR where the reflection is the environment's, a miss or a lobe too rough to trace; 0 no
+// lobe))
+vec4 guide_specular_direct = vec4(0.0), guide_specular_indirect = vec4(0.0);
+
 vec4 specular_main(ivec2 pixel)
 {
     vec3 p, n, shaded;
@@ -853,6 +869,8 @@ vec4 specular_main(ivec2 pixel)
     }
     float alpha = max(sqrt(alpha2), 1.0e-3);
     vec3 shine = direct_specular(p, n, normal, v, alpha, int(owner), pixel, hs);
+    guide_specular_direct = vec4(shine, 1.0);
+    guide_specular_indirect = vec4(0.0, 0.0, 0.0, GUIDE_FAR);
     // (a rough lobe: no ray, the cube map for the scene (a miss) and the lights' shine)
     if (roughness > ROUGH_TRACED || (pass.control.w & SHINE_ONLY) != 0)
         return vec4(shine, 0.0);
@@ -890,6 +908,8 @@ vec4 specular_main(ivec2 pixel)
     }
     // (the hits' radiance and distance their means: the coverage's count, SPEC_HISTORY, keeps the misses' share; a 0
     // where none met the scene)
+    if (hits > 0)
+        guide_specular_indirect = vec4(sum / float(hits), max(distance / float(hits), 1.0e-3));
     return hits > 0 ? vec4(sum / float(hits) + shine, max(distance / float(hits), 1.0e-3)) : vec4(shine, 0.0);
 }
 
@@ -1121,11 +1141,27 @@ void main()
             mean += (result.rgb - mean) / count;
             bounce_history = vec4(mean, result.a + 8192.0 * count);
         }
+        // (the guide, the indirect diffuse at half resolution: this frame's sample and its hit distance, after the
+        // history where the pass has one, else in its place)
+        if ((flags & GUIDES) != 0)
+        {
+            vec4 guide = found ? vec4(result.rgb, bounce_hit_distance) : vec4(0.0);
+            if ((flags & BOUNCE_HISTORY) != 0)
+                guide_2 = guide;
+            else
+                bounce_history = guide;
+        }
         return;
     }
     if ((flags & SPECULAR_RAY) != 0)
     {
         result = specular_main(pixel);
+        // (the guides: the direct specular, the indirect and its hit distance)
+        if ((flags & GUIDES) != 0)
+        {
+            bounce_history = guide_specular_direct;
+            guide_2 = guide_specular_indirect;
+        }
         return;
     }
     if ((flags & SPEC_FINAL) != 0)

@@ -143,7 +143,19 @@ enum
 	LT_EMITTER_VISIBILITY = 4096,
 	/* (the unified direct light's grid, lt/di.glsl's DI_GRID) */
 	LT_DI_GRID = 8192,
+	/* (the denoisers' guides, the main draw's extra outputs; with FINAL,
+	a guide shown in place of the light: lt/e1.frag's GUIDES, GUIDE_VIEW) */
+	LT_GUIDES = 268435456,
+	LT_GUIDE_VIEW = 536870912,
 };
+/* GUIDE_VIEW's control.z: how the guide is shown (lt/e1.frag's
+guide_shown), its texel at half the pixel's coordinates (the bounce's) */
+enum
+{
+	LT_SHOW_LIGHT, LT_SHOW_DISTANCE, LT_SHOW_RAW = 15, LT_SHOW_HALF = 16
+};
+/* the main draw's guides (xgpu_vulkan_lt.h): direct_diffuse */
+#define LT_MAIN_GUIDES 1
 /* lights[2]'s (lt/e1.frag's LIGHTS_*) */
 enum
 {
@@ -367,7 +379,21 @@ static struct
 	VkShaderModule di_fragment;
 	struct xgpu_vulkan_pipeline_description di_pass;
 	struct xgpu_vulkan_image *di_grid_image;
+	/* the denoisers' guides (HALO_LT_GUIDES, xgpu_vulkan_lt.h): on, the one
+	HALO_LT_GUIDE_VIEW shows (-1 none) and how; the main draw's (the direct
+	diffuse light), its pipelines with it, the ones this frame
+	drew (XGPU_VULKAN_LT_GUIDE_* bits), the lighting's corners; the view's
+	raw copy (RGBA16F, the replay's "guide_<name>" view) */
+	int guides_on, guide_view, guide_show;
+	struct xgpu_vulkan_image *guide_images[LT_MAIN_GUIDES], *guide_raw;
+	struct xgpu_vulkan_pipeline_description pass_guides, di_guides;
+	uint32_t guides_valid;
+	int32_t guide_corners[4];
 } lt = { -1 };
+
+const char *const xgpu_vulkan_lt_guide_names[XGPU_VULKAN_LT_GUIDES] = { "direct_diffuse", "direct_specular",
+	"indirect_diffuse", "indirect_specular", "normal_roughness", "depth", "motion", "diffuse_albedo", "specular_albedo",
+	"emission", "color" };
 
 void xgpu_vulkan_lt_guides(struct xgpu_vulkan_image *guides)
 {
@@ -699,6 +725,13 @@ static int lt_shaders(void)
 	lt.di_pass = lt.pass;
 	lt.di_pass.pixel_shader = lt.di_fragment;
 	lt.di_prepared = 0;
+	/* (the main draws with the guide's extra output: the direct diffuse
+	light, xgpu_vulkan_lt.h's format) */
+	lt.pass_guides = lt.pass;
+	lt.pass_guides.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.pass_guides.motion_mask = 15;
+	lt.di_guides = lt.pass_guides;
+	lt.di_guides.pixel_shader = lt.di_fragment;
 	/* (the lighting at a reduced resolution, lt_scaled: the inputs and
 	guides shrunk, two outputs; the light upsampled) */
 	memset(&lt.scale_down, 0, sizeof(lt.scale_down));
@@ -828,6 +861,28 @@ static void lt_settings(void)
 		return;
 	lt.settings_read = (int)xgpu_vulkan_lt_settings_generation();
 	lt.only_ids = 0;
+	/* (the denoisers' guides: HALO_LT_GUIDES=1, or a guide shown,
+	HALO_LT_GUIDE_VIEW=<name>[.a]: .a its alpha, the indirect ones' hit
+	distance) */
+	lt.guide_view = -1;
+	given = getenv("HALO_LT_GUIDE_VIEW");
+	if (given && *given)
+	{
+		size_t length = strcspn(given, ".");
+		int alpha = given[length] == '.';
+
+		for (kind = 0; kind < XGPU_VULKAN_LT_GUIDES; kind++)
+			if (strlen(xgpu_vulkan_lt_guide_names[kind]) == length &&
+				!strncmp(given, xgpu_vulkan_lt_guide_names[kind], length))
+				lt.guide_view = kind;
+		lt.guide_show = alpha ? LT_SHOW_DISTANCE : LT_SHOW_LIGHT;
+		if (lt.guide_view == XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE)
+			lt.guide_show |= LT_SHOW_HALF;
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: %s guide view "
+			"\"%s\" (checking)", lt.guide_view >= 0 ? "the" : "no such", given);
+	}
+	given = getenv("HALO_LT_GUIDES");
+	lt.guides_on = (given && strcmp(given, "0")) || lt.guide_view >= 0;
 	given = getenv("HALO_LT_ONLY");
 	lt.only = given && !strcmp(given, "flashlight") ? 1 : given && !strcmp(given, "others") ? 2 : 0;
 	/* (ids:<hex>,<hex>: those lights alone, by their id's low word, the
@@ -2843,6 +2898,92 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	return 1;
 }
 
+/* ---------- the denoisers' guides (xgpu_vulkan_lt.h) */
+
+int xgpu_vulkan_lt_guides_on(void)
+{
+	lt_settings();
+	return lt.guides_on && xgpu_vulkan_lt_mode();
+}
+
+void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
+{
+	struct xgpu_vulkan_image *indirect[XGPU_VULKAN_LT_INDIRECT_GUIDES];
+	uint32_t indirect_valid = 0;
+	static const int indirect_kinds[XGPU_VULKAN_LT_INDIRECT_GUIDES] = { XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE,
+		XGPU_VULKAN_LT_GUIDE_DIRECT_SPECULAR, XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR };
+	int index;
+
+	memset(out, 0, sizeof(*out));
+	if (!lt.guides_on)
+		return;
+	out->images[XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE] = lt.guide_images[0];
+	out->valid = lt.guides_valid;
+	xgpu_vulkan_lt_indirect_guides(indirect, &indirect_valid);
+	for (index = 0; index < XGPU_VULKAN_LT_INDIRECT_GUIDES; index++)
+	{
+		out->images[indirect_kinds[index]] = indirect[index];
+		if (indirect_valid & (1u << index))
+			out->valid |= 1u << indirect_kinds[index];
+	}
+	memcpy(out->corners, lt.guide_corners, sizeof(out->corners));
+}
+
+/* HALO_LT_GUIDE_VIEW: the guide's raw texels (RGBA16F, the replay's view),
+then shown in the left half of the light the surfaces read (lt/e1.frag's
+GUIDE_VIEW), the whole light: the surfaces show it by their albedo, the
+lightmap left out */
+static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao_pass *pass,
+	const struct lt_params *params, struct xgpu_vulkan_image *inputs)
+{
+	struct xgpu_vulkan_lt_guides guides;
+	struct xgpu_vulkan_image *guide;
+	const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(inputs);
+	struct lt_params view = *params;
+
+	xgpu_vulkan_lt_guides_get(&guides);
+	guide = guides.images[lt.guide_view];
+	if (!guide || !(guides.valid & (1u << lt.guide_view)))
+		return;
+	view.control[3] = LT_FINAL | LT_GUIDE_VIEW;
+	view.control[2] = LT_SHOW_RAW | (lt.guide_show & LT_SHOW_HALF);
+	lt.guide_raw = lt_image(lt.guide_raw, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
+	if (lt.guide_raw)
+		lt_pass_draw(lt.guide_raw, rectangle, pass, &view, &lt.copy, inputs, guide, lt.previous, lt.guides, NULL);
+	view.control[2] = lt.guide_show;
+	lt_pass_draw(lt.final, rectangle, pass, &view, &lt.pass, inputs, guide, lt.previous, lt.guides, NULL);
+}
+
+/* a half float's value, signed (lt_half's are shares, 0 to 1) */
+static float lt_half_signed(uint16_t h)
+{
+	int exponent = (h >> 10) & 31;
+	float mantissa = (float)(h & 1023), value;
+
+	value = !exponent ? mantissa * (1.0f / 16777216.0f) : exponent == 31 ? (mantissa ? NAN : INFINITY) :
+		ldexpf(1.0f + mantissa / 1024.0f, exponent - 15);
+	return (h & 0x8000) ? -value : value;
+}
+
+int xgpu_vulkan_lt_guide_view_read(float **values, uint32_t *width, uint32_t *height)
+{
+	uint16_t *halves = NULL;
+	size_t count, index;
+
+	*values = NULL;
+	if (lt.guide_view < 0 || !lt.guide_raw || xgpu_vulkan_read_halves(lt.guide_raw, 0, &halves) != 1 || !halves)
+		return 0;
+	*width = xgpu_vulkan_image_description(lt.guide_raw)->width;
+	*height = xgpu_vulkan_image_description(lt.guide_raw)->height;
+	count = (size_t)*width * *height * 4;
+	*values = malloc(count * sizeof(float));
+	if (*values)
+		for (index = 0; index < count; index++)
+			(*values)[index] = lt_half_signed(halves[index]);
+	free(halves);
+	return *values != NULL;
+}
+
 static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -3048,8 +3189,40 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		lt.emitter_reservoirs_valid = emitters;
 		lt.di_reservoirs_valid = unified;
 	}
-	lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
-		lt.previous, lt.guides, reservoirs);
+	/* (the main draw; with the guides, its extra output too: the direct
+	diffuse sample) */
+	lt.guides_valid = 0;
+	memcpy(lt.guide_corners, rectangle, sizeof(lt.guide_corners));
+	if (lt.guides_on)
+	{
+		static const uint8_t formats[LT_MAIN_GUIDES] = { XGPU_VULKAN_FORMAT_RGBA16F };
+		int made = 1, index;
+
+		for (index = 0; index < LT_MAIN_GUIDES; index++)
+		{
+			lt.guide_images[index] = lt_image(lt.guide_images[index], formats[index], size->width, size->height);
+			made = made && lt.guide_images[index];
+		}
+		/* (the pipeline with them made, else the draw as it was: the main
+		draw is never left out for its guides) */
+		if (made && xgpu_vulkan_pipeline_ready(di ? &lt.di_guides : &lt.pass_guides))
+		{
+			struct lt_params main_params = params;
+
+			main_params.control[3] |= LT_GUIDES;
+			xgpu_vulkan_set_extra_targets(lt.guide_images, LT_MAIN_GUIDES, lt.means[lt.current]);
+			lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, di ? &lt.di_guides : &lt.pass_guides,
+				inputs, history, lt.previous, lt.guides, reservoirs);
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			lt.guides_valid = 1u << XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE;
+		}
+		else
+			lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
+				lt.previous, lt.guides, reservoirs);
+	}
+	else
+		lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
+			lt.previous, lt.guides, reservoirs);
 	/* (the dynamic lights' indirect light and reflections,
 	xgpu_vulkan_lt_indirect.c: the direct light and the bounce one diffuse
 	signal from here) */
@@ -3171,6 +3344,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		if (xgpu_vulkan_lt_indirect_on())
 			xgpu_vulkan_lt_indirect_final(&indirect_frame, lt.final);
 	}
+	/* (HALO_LT_GUIDE_VIEW: the guide in place of the light the surfaces
+	read, and its raw texels for the replay's view) */
+	if (lt.guide_view >= 0 && lt.final)
+		lt_guide_view(rectangle, pass, &params, inputs);
 	/* (this frame's inputs kept for the next's reprojection) */
 	xgpu_vulkan_image_copy(inputs, 0, 0, lt.previous, 0, 0);
 	lt.previous_valid = 1;

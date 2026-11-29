@@ -516,6 +516,11 @@ VkShaderModule xgpu_vulkan_shader_constant(const uint32_t *words, size_t count);
 no stream feeds (a vec4 each, every vertex the same) */
 #define XGPU_VULKAN_BINDING_CONSTANT 16
 #define XGPU_VULKAN_BINDINGS 17
+/* the colour attachments a pass may have past its first (the motion's the
+first of them: xgpu_vulkan_set_extra_targets); more than the device's
+maxColorAttachments allows (Vulkan's least 4; desktop GPUs, RADV and
+MoltenVK 8) are never bound */
+#define XGPU_VULKAN_EXTRA_TARGETS 4
 
 struct xgpu_vulkan_attribute
 {
@@ -566,6 +571,10 @@ struct xgpu_vulkan_pipeline_description
 	/* display.temporal_aa: the motion's attachment, the second (its format,
 	XGPU_VULKAN_FORMAT_*, 0 none), and the channels written into it */
 	uint8_t motion_format, motion_mask;
+	/* the extra targets past the second (xgpu_vulkan_set_extra_targets):
+	the third attachment's format on (0 none: no more), each written whole,
+	never blended */
+	uint8_t extra_formats[XGPU_VULKAN_EXTRA_TARGETS - 1];
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
@@ -626,6 +635,13 @@ colour attachment of the passes into color (the 3D view's target, while a
 window's objects draw); whether the targets bound now draw it */
 void xgpu_vulkan_set_motion_target(struct xgpu_vulkan_image *motion, struct xgpu_vulkan_image *color);
 int xgpu_vulkan_motion_bound(void);
+/* the colour attachments past the first, as the motion's is (the motion's
+call is this one with one): count images (at most XGPU_VULKAN_EXTRA_TARGETS,
+each of color's size) drawn as attachments 2 on of the passes into color
+(NULL none), loaded and stored; a draw's pipeline names their formats
+(motion_format, then extra_formats) */
+void xgpu_vulkan_set_extra_targets(struct xgpu_vulkan_image *const *extras, uint32_t count,
+	struct xgpu_vulkan_image *color);
 /* Copy to a runtime image of the matching channel order or exact depth
 format. It enters and leaves in COLOR_ATTACHMENT_OPTIMAL (colour) or
 DEPTH_STENCIL_ATTACHMENT_OPTIMAL (depth); OpenXR owns its lifetime. */

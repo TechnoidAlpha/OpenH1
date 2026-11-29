@@ -64,6 +64,12 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 phase its blocks were traced at, whether the direct light is to be left out
 (HALO_LT_INDIRECT=only); NULL where none was drawn */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_bounce(int *phase, int *only);
+/* the denoisers' guides this pass draws (xgpu_vulkan_lt.h): the bounce's
+(half resolution), the reflections' direct specular and indirect specular,
+into images (XGPU_VULKAN_LT_INDIRECT_GUIDES of them, NULL none); valid's bit
+k: images[k] is this frame's */
+#define XGPU_VULKAN_LT_INDIRECT_GUIDES 3
+void xgpu_vulkan_lt_indirect_guides(struct xgpu_vulkan_image **images, uint32_t *valid);
 /* this frame's reflections' noisy radiance (their rays: rgb, a the hit's
 distance, less than 0 none) and their hits' share (counted), for the
 denoiser; NULL where they are not drawn */
