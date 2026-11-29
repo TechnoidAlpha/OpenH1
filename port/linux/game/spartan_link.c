@@ -333,6 +333,11 @@ struct spartan_link_window
 	boolean hint_checked;
 	/* (every frame: the next of its feeds to draw in this frame) */
 	short next_feed;
+	/* the teammate whose feed the scoreboard's pointer is over
+	(spartan_link_feed_point), and the frame it said so in (frame_serial:
+	lit in that frame only) */
+	long pointed_player;
+	unsigned long pointed_frame;
 };
 
 /* the motion tracker as the HUD last drew it in a window (hud_unit.c): its
@@ -2917,6 +2922,78 @@ static void spartan_link_draw_scores_line(
 	}
 }
 
+/* the window's feeds' rectangles as they are drawn this frame (render.c:
+after the HUD, in the same window's camera), each with the row of its name
+and meters under it; their count (0: the link not shown) */
+static short spartan_link_feed_rectangles(
+	short local_player_index,
+	real_rectangle2d *rectangles)
+{
+	real scale;
+	short count;
+	short index;
+
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS || spartan_link.drawing ||
+		!spartan_link_shown(local_player_index))
+	{
+		return 0;
+	}
+	count = spartan_link_layout(local_player_index, &render.camera, rectangles, &scale);
+	for (index = 0; index < count && spartan_link.stats; index++)
+		rectangles[index].y1 += SPARTAN_LINK_ROW * scale;
+	return count;
+}
+
+long spartan_link_feed_player_at(
+	short local_player_index,
+	short x,
+	short y)
+{
+	real_rectangle2d rectangles[SPARTAN_LINK_FEEDS];
+	short count = spartan_link_feed_rectangles(local_player_index, rectangles);
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (x >= rectangles[index].x0 && x < rectangles[index].x1 && y >= rectangles[index].y0 &&
+			y < rectangles[index].y1)
+		{
+			return spartan_link.windows[local_player_index].feeds[index].player_index;
+		}
+	}
+	return NONE;
+}
+
+boolean spartan_link_feed_rectangle(
+	short local_player_index,
+	long player_index,
+	real_rectangle2d *rectangle)
+{
+	real_rectangle2d rectangles[SPARTAN_LINK_FEEDS];
+	short count = spartan_link_feed_rectangles(local_player_index, rectangles);
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (spartan_link.windows[local_player_index].feeds[index].player_index == player_index)
+		{
+			*rectangle = rectangles[index];
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+void spartan_link_feed_point(
+	short local_player_index,
+	long player_index)
+{
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS)
+		return;
+	spartan_link.windows[local_player_index].pointed_player = player_index;
+	spartan_link.windows[local_player_index].pointed_frame = spartan_link.frame_serial;
+}
+
 void spartan_link_draw(
 	short local_player_index)
 {
@@ -3012,6 +3089,14 @@ void spartan_link_draw(
 					halo_screenshot_named("spartan_link_red");
 				}
 			}
+		}
+		/* (under the scoreboard's pointer: lit as a name on the scoreboard
+		is, over the picture and the row under it) */
+		if (spartan_link.frame_serial && window->pointed_frame == spartan_link.frame_serial &&
+			window->pointed_player == window->feeds[index].player_index)
+		{
+			spartan_link_rectangle(white, rectangles[index].x0, rectangles[index].y0, rectangles[index].x1,
+				rectangles[index].y1 + (spartan_link.stats ? SPARTAN_LINK_ROW * scale : 0.0f), 0x50FFFFFFUL);
 		}
 	}
 }

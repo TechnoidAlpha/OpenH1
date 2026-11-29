@@ -3458,6 +3458,28 @@ BOOL platform_scoreboard_pointer(BOOL offered, struct platform_ui_pointer *point
 	scoreboard_pointer.right_clicks = 0;
 	scoreboard_pointer.wheel_steps = 0;
 	pthread_mutex_unlock(&input_lock);
+	/* (a scripted run, debug.test_input = "menu:...": its "point:<x>:<y>"
+	and "click:<x>:<y>" move and click the freed pointer, as the menus'
+	(platform_ui_pointer_read)) */
+	if (active && test_menu_run())
+	{
+		float x, y;
+		int width, height;
+		int clicked = platform_test_menu_click(&x, &y);
+
+		if (clicked)
+		{
+			SDL_GetWindowSize(platform_window, &width, &height);
+			pointer->x = pointer->click_x = x * width;
+			pointer->y = pointer->click_y = y * height;
+			pointer->moved = TRUE;
+			pointer->left_clicks = clicked == 1;
+			pthread_mutex_lock(&input_lock);
+			scoreboard_pointer.x = pointer->x;
+			scoreboard_pointer.y = pointer->y;
+			pthread_mutex_unlock(&input_lock);
+		}
+	}
 	return active;
 }
 #endif

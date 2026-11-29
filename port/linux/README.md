@@ -3554,6 +3554,11 @@ you are dead it hides (spectating fills the screen) and comes back as you
 respawn. The first time you are in a game that has it, its key is shown
 beside the tracker, once a profile.
 
+With the scoreboard open in a network game, the pointer a right click brings
+up works on the feeds as on the names: a feed under it (its picture and the
+row under it) lights, and a click opens that teammate's player menu, the one
+their name on the scoreboard opens, beside the feed.
+
 The link is for co-op (network and split screen; each window has its own,
 of its player's teammates) and games with teams, and shows only teammates.
 In a free-for-all game, in Pro 2V2 (Classic and Crispy), and in a team game

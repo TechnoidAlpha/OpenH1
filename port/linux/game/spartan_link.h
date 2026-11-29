@@ -48,6 +48,16 @@ left and its blips' middle, in the view's units), which the link's row
 goes beside */
 void spartan_link_note_motion_sensor(short local_player_index, short left, short center_x, short center_y);
 
+/* the scoreboard's pointer on the window's feeds (game_engine.c), in the
+view's units (the HUD's), where the feeds are drawn this frame (each with
+the row of its name and meters under it): the teammate whose feed is at x,
+y (NONE: none, or the link not shown); a teammate's feed's rectangle (FALSE:
+none shows); and the teammate whose feed it is over this frame, which is lit
+as their name is (NONE: none) */
+long spartan_link_feed_player_at(short local_player_index, short x, short y);
+boolean spartan_link_feed_rectangle(short local_player_index, long player_index, real_rectangle2d *rectangle);
+void spartan_link_feed_point(short local_player_index, long player_index);
+
 /* the window's link drawn in its HUD (render.c, after the rest of the HUD) */
 void spartan_link_draw(short local_player_index);
 
