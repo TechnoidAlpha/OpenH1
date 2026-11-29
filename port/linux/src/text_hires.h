@@ -55,6 +55,9 @@ struct text_hires_glyph
 
 /* The committed setting; checked before looking up cached font choices. */
 int text_hires_enabled(void);
+/* display.high_res_text_fit: a run the font sets much wider than its tag
+narrows its widest gaps to fit (rasterizer_text.c) */
+int text_hires_fit_enabled(void);
 
 /* the font standing for a font tag, sized so that its capitals are
 cap_height units tall and narrowed where its letters are wider than the

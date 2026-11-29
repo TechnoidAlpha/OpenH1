@@ -536,6 +536,14 @@ static const struct config_setting config_settings[] =
 		"port/assets/fonts (Cyborg Interface Gothic, Hack) at the resolution\n"
 		"the game draws at, and the menus' titles from port/assets/titles;\n"
 		"false draws the maps' bitmap fonts and titles." },
+	{ "display.high_res_text_fit", _config_boolean, "false", "HALO_HIGH_RES_TEXT_FIT", _environment_value,
+		_platform_all,
+		"With the high-res text, a run of text the font sets much wider than the\n"
+		"map's font tag (more than a tenth of the font's ascent closer each\n"
+		"character would take) has its characters that much closer, then its\n"
+		"widest gaps between letters narrowed, down to its narrowest, until it\n"
+		"fits the room the game gives it; false (the default) lays such a run\n"
+		"with the font's own spacing, centered, over the space either side." },
 	{ "display.shadow_resolution", _config_integer, GRAPHICS_SHADOW_RESOLUTION, "HALO_SHADOW_RESOLUTION",
 		_environment_value, _platform_all,
 		"The size the objects' shadows are drawn at, in pixels each way: 128 as\n"

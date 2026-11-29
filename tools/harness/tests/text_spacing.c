@@ -154,6 +154,14 @@ static word get_next_character(byte *string, short *index)
 	return string[(*index)++];
 }
 
+/* the high-res fit to the tag's widths (port/linux/src/text_hires.c): off */
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+static int fit_enabled;
+static int text_hires_fit_enabled(void)
+{
+	return fit_enabled;
+}
+
 #include "under_test.inc"
 
 /* a line drawn as draw_unicode_string_partial (or draw_string_partial) draws
