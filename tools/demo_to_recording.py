@@ -54,7 +54,8 @@ import rt2_scorecard  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "goat-rig/rt2-bench"
 TICKS_PER_SECOND = 30
-SECONDS = 115  # (a run's limit in real seconds)
+SECONDS = 360  # (a run's limit in real seconds: a safety cap only, debug.demo_stop ends the game; a 4K
+# ray-traced side with the bounce takes over 115 s)
 # (the game's log lines saying it will not play a demo: demo.c's demo_open)
 DEMO_REFUSED = r"does not play|recorded by another build|is not a demo|damaged header|cannot open"
 FPS = 60
@@ -212,7 +213,8 @@ def main():
     who = rt2_clips.owner_playing(host)
     if who:
         raise SystemExit(f"demo_to_recording: {host}'s owner is playing ({who}); not starting")
-    ssh(host, f"rm -rf ~/{folder} ~/{folder}-classic && mkdir -p ~/{folder}")
+    # (only the sides made now begun again: --no-classic keeps a classic pair there)
+    ssh(host, f"rm -rf ~/{folder}" + ("" if args.no_classic else f" ~/{folder}-classic") + f" && mkdir -p ~/{folder}")
     demo_name = Path(args.demo.split(":", 1)[-1]).name
     if ":" in args.demo and not Path(args.demo).exists():
         where, path = args.demo.split(":", 1)
@@ -312,8 +314,13 @@ def record(args, host, home, folder, lighting, env, tick, common, config=(), exp
             else:
                 low = middle + 1
         frame = low
+        last_tick = tick_of(frames - 1)
     finally:
         service.close()
+    # (a run that ended before the moment, its limit reached or the game stopped: the recording is short of it)
+    if last_tick < tick:
+        raise SystemExit(f"demo_to_recording: the {lighting} recording stops at tick {last_tick}, before the moment's "
+                         f"{tick} (the run's limit, --seconds {args.seconds:g}, reached?): not the report's moment")
     meta = dict(common, lighting=lighting, frame=frame, frames=frames, settings=env, config=list(config),
                 parted="parted from" in demo_lines, recorded=time.strftime("%Y-%m-%d %H:%M"))
     size = ssh(host, f"cat > ~/{folder}/meta.json <<'EOF'\n{json.dumps(meta, indent=1)}\nEOF\n"
