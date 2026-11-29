@@ -30,6 +30,23 @@ static long distributed_unit_acked_times[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
 static struct distributed_unit_state distributed_unit_bases[MAXIMUM_TRACKED_PLAYERS][UNIT_BASE_TICKS];
 static long distributed_unit_base_times[MAXIMUM_TRACKED_PLAYERS][UNIT_BASE_TICKS];
 static boolean distributed_tick_states_unpacked;
+static long distributed_unit_taken_time;
+static boolean distributed_unit_bases_missing;
+static long distributed_unit_missing_time;
+static long distributed_unit_missing_times[MAXIMUM_TRACKED_PLAYERS];
+/* (the client's handler's: the sub-steps' bases, none here, and the states
+it hands on, counted by player) */
+enum { SUBSTEP_BASE_TICKS = 8 };
+struct distributed_substep_base { long time; };
+static struct distributed_substep_base distributed_taken_substep_bases[MAXIMUM_TRACKED_PLAYERS][SUBSTEP_BASE_TICKS];
+static long handled[MAXIMUM_TRACKED_PLAYERS];
+static void distributed_substep_base_from_state(struct distributed_unit_state const *state, boolean predicted,
+	long time, struct distributed_substep_base *base) { (void)state; (void)predicted; base->time = time; }
+static void distributed_handle_unit_state(struct distributed_unit_state const *state, long time) {
+	(void)time;
+	if (state->player_index < MAXIMUM_TRACKED_PLAYERS)
+		handled[state->player_index]++;
+}
 
 static long now_time;
 /* the first byte of the last entry tick() wrote */
@@ -82,9 +99,13 @@ static void reset(void)
 			for (tick = 0; tick < UNIT_SENT_TICKS; tick++)
 				distributed_unit_sent_times[machine][player][tick] = NONE;
 		}
+		distributed_unit_missing_times[player] = NONE;
 	}
 	for (machine = 0; machine < HALO_PORT_MAXIMUM_NETWORK_MACHINES; machine++)
 		distributed_unit_acked_times[machine] = NONE;
+	distributed_unit_taken_time = NONE;
+	distributed_unit_bases_missing = FALSE;
+	distributed_unit_missing_time = NONE;
 }
 
 /* a player on foot of a client (predicted) */
@@ -187,6 +208,61 @@ static word tick(struct distributed_unit_state const *host_state, long time, boo
 	CHECK(expected_size == got_size && !memcmp(expected, got, expected_size),
 		"tick %ld: the state read is the whole state's (%u bytes against %u)", time, got_size, expected_size);
 	return size;
+}
+
+/* the host's tick: the players' states in one message to machine 1, each
+kept on the grid and written as the host's send does (each entry's first
+byte in forms); delivered, the client's handler takes it, and its next
+input's word on them is the host's (its byte: the tick it took, or none
+while it asks for them whole) */
+static void message(struct distributed_unit_state const *states, short count, long time, boolean delivered,
+	byte *forms)
+{
+	byte buffer[MAXIMUM_TRACKED_PLAYERS * (1 + DISTRIBUTED_UNIT_STATE_MAXIMUM_SIZE)];
+	short slot = (short)(time & (UNIT_BASE_TICKS - 1));
+	word used = 0;
+	short index;
+
+	now_time = time;
+	for (index = 0; index < count; index++)
+	{
+		byte player = states[index].player_index;
+		long *sent = distributed_unit_sent_times[1][player];
+		short tick, oldest = 0;
+
+		distributed_tick_states[player][slot] = states[index];
+		distributed_unit_state_snap(&distributed_tick_states[player][slot]);
+		distributed_tick_state_times[player][slot] = time;
+		used = (word)(used + distributed_unit_difference_write(1, player, &distributed_tick_states[player][slot], TRUE,
+			buffer + used));
+		for (tick = 1; tick < UNIT_SENT_TICKS; tick++)
+		{
+			if (sent[tick] == NONE || (sent[oldest] != NONE && sent[tick] < sent[oldest]))
+				oldest = tick;
+		}
+		sent[oldest] = time;
+	}
+	/* (each entry's first byte, read back through the entries) */
+	{
+		word at = 0;
+
+		for (index = 0; index < count; index++)
+		{
+			struct distributed_unit_state read;
+			boolean known;
+			word size;
+
+			forms[index] = buffer[at];
+			size = distributed_unit_difference_read(buffer + at, buffer + used, time, &read, &known);
+			CHECK(size, "tick %ld: entry %d read", time, index);
+			at = (word)(at + size);
+		}
+	}
+	if (!delivered)
+		return;
+	distributed_handle_unit_state_differences(time, buffer, buffer + used, count);
+	distributed_unit_acked_times[1] = distributed_unit_bases_missing || distributed_unit_taken_time == NONE ? NONE :
+		distributed_unit_taken_time;
 }
 
 int main(int argc, char **argv)
@@ -641,6 +717,68 @@ int main(int argc, char **argv)
 		CHECK(buffer[0] == _unit_difference_form_whole, "off the grid: whole (form %u)", buffer[0]);
 		CHECK(distributed_unit_difference_read(buffer, buffer + size, 527, &read, &known) == size && known &&
 			read.position.x == off.position.x, "off the grid: read as it is");
+		return 0;
+	}
+	if (!strcmp(which, "whole-until-taken"))
+	{
+		/* (players 0 and 1 taken whole; player 0 sent every tick, player 1,
+		far off and out of sight, every sixth. Tick 106's message, with player
+		1's difference, lost; 107's of player 0 alone, all known; 112's of
+		player 1's difference from 106's, passed over: the client asks for
+		them whole. 113's, player 0 alone and all known, does not end the
+		asking: player 1's next, at 118, comes whole and is taken, and the
+		asking ends with it. Then player 1 passed over and never sent again:
+		the asking ends UNIT_BASE_TICKS of the host's ticks on, no sooner and
+		no later) */
+		struct distributed_unit_state players[2];
+		byte forms[2];
+		long passed = NONE;
+
+		players[0] = on_foot(0, 10.0f, 20.0f, 1.0f, 100);
+		players[1] = on_foot(1, -60.0f, 80.0f, 1.0f, 100);
+		for (time = 100; time <= 130 + UNIT_BASE_TICKS; time++)
+		{
+			/* (player 1 left after tick 130) */
+			boolean both = time % 6 == 4 && time <= 130;
+			boolean delivered = time != 106 && time != 124;
+			long handled_before = handled[1];
+
+			players[0].position.x += 0.125f;
+			players[0].predicted_time = (short)(players[0].predicted_time + 1);
+			if (both)
+			{
+				players[1].position.y += 0.25f;
+				players[1].predicted_time = (short)(players[1].predicted_time + 6);
+			}
+			message(players, (short)(both ? 2 : 1), time, delivered, forms);
+			if (time == 100)
+				CHECK(!distributed_unit_bases_missing && handled[1] == 1, "tick 100: both taken whole");
+			if (time == 112 || time == 130)
+			{
+				CHECK(forms[1] != _unit_difference_form_whole && handled[1] == handled_before &&
+					distributed_unit_bases_missing, "tick %ld: player 1's difference from the lost state passed over, "
+					"and the client asks for them whole", time);
+				passed = time;
+			}
+			if (time > 112 && time < 118)
+				CHECK(distributed_unit_bases_missing, "tick %ld: player 0's message alone, all known, and the client "
+					"still asks for them whole, player 1's state not taken since tick %ld", time, passed);
+			if (time == 118)
+			{
+				CHECK(forms[1] == _unit_difference_form_whole && handled[1] == handled_before + 1,
+					"tick 118: player 1's next state whole (form %u) and taken", forms[1]);
+				CHECK(!distributed_unit_bases_missing && distributed_unit_acked_times[1] == 118,
+					"tick 118: every player's state taken, and the asking ended");
+			}
+			if (time == 119)
+				CHECK(forms[0] != _unit_difference_form_whole, "tick 119: differences again");
+			if (time > 130)
+			{
+				CHECK(distributed_unit_bases_missing == (time - 130 < UNIT_BASE_TICKS),
+					"tick %ld: player 1 sent no more since it was passed over at 130: asking %d", time,
+					distributed_unit_bases_missing);
+			}
+		}
 		return 0;
 	}
 	fprintf(stderr, "no such case: %s\n", which);
