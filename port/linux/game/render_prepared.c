@@ -277,6 +277,17 @@ static long prepared_stable_tags(void)
 	return count - models;
 }
 
+/* (a model's base map's material maps now: journal_play's) */
+static unsigned long prepared_material_maps(unsigned long tag_index)
+{
+	unsigned int normal_map = 0, orm_map = 0;
+
+	if ((tag_index & 0xffff0000UL) == PREPARED_MODELS_TAG)
+		return 0;
+	mod_materials_maps((long)tag_index, &normal_map, &orm_map);
+	return (normal_map ? HALO_GPU_JOURNAL_NORMAL_MAP : 0) | (orm_map ? HALO_GPU_JOURNAL_ORM_MAP : 0);
+}
+
 static struct halo_gpu_journal_bitmaps const prepared_bitmaps =
 {
 	texture_cache_port_identify,
@@ -284,6 +295,7 @@ static struct halo_gpu_journal_bitmaps const prepared_bitmaps =
 	prepared_panini,
 	prepared_keep,
 	prepared_prefetch,
+	prepared_material_maps,
 };
 
 static boolean prepared_enabled(void)
@@ -339,15 +351,15 @@ static uint64_t prepared_key_models(uint64_t hash)
 	return identity ? xgpu_manifest_hash(&identity, sizeof(identity), hash) : hash;
 }
 
-/* ...and the bitmaps drawn with material maps now (mod_materials_identity:
-none, or which): their models' draws are others, which a record made without
-them (a shipped one) does not hold, so a map with them records its own */
-static uint64_t prepared_key_materials(uint64_t hash)
-{
-	uint32_t identity = (uint32_t)mod_materials_identity();
-
-	return identity ? xgpu_manifest_hash(&identity, sizeof(identity), hash) : hash;
-}
+/* (Not the bitmaps drawn with material maps now, mod_materials_identity:
+the models' draws with them are others, but a record of the map without
+them makes them too, each model draw whose base map has them played again
+with them (the journal's material_maps, journal_play), so that the shipped
+records serve a player with the MCC import's or a mod's material maps.
+Keyed by them, as they once were, every map of such a player was walked as
+it loaded, and each later structure in play, its first switch to it a
+freeze of up to two seconds: its record was its own, which held only the
+structures it had reached.) */
 
 /* the enumeration's label for HALO_RENDER_COVERAGE (xgpu_manifest.h): the
 map, how it is prepared (walked, played back from its record), the
@@ -427,8 +439,8 @@ static boolean prepared_choose(boolean mirrors)
 	if (!prepared_enabled())
 		return FALSE;
 	/* (the structure the map starts in: a saved game's may be another) */
-	hash = prepared_key_materials(prepared_key_models(prepared_key(prepared_key_settings(scenario), mirrors,
-		global_structure_bsp_index_get())));
+	hash = prepared_key_models(prepared_key(prepared_key_settings(scenario), mirrors,
+		global_structure_bsp_index_get()));
 	prepared.checksum = cache_files_get_checksum();
 	/* (prepared again in play: from its record, whatever structure it is in) */
 	prepared.again = prepared.played.known && prepared.played.checksum == prepared.checksum &&
@@ -598,7 +610,16 @@ static int prepared_segments_play(unsigned int const *words, unsigned long count
 			if (words[at + 1] & PREPARED_SEGMENT_MIRRORS)
 				SET_FLAG(prepared.mirrored, structure, TRUE);
 		}
-		halo_gpu_journal_elsewhere(structure != global_structure_bsp_index_get());
+		/* (every segment's: a draw whose vertices are not where the record
+		has them reads its few from memory that is there; its pipeline is
+		the same, and the map's enumeration, made of the draws as played,
+		must still be the record's: render_prepared_draws_missing, which a
+		record whose draws now make other pipelines fails. The stock maps'
+		geometry is kept by its address, which a platform whose caches are
+		of other sizes places elsewhere: on the Mac, with its 4 MB sound
+		cache, the shipped records' draws were not found and every map was
+		walked; iOS's, Android's and ARM Linux's caches are so still) */
+		halo_gpu_journal_elsewhere(1);
 		formed = halo_gpu_journal_replay(words + at + PREPARED_SEGMENT_WORDS, (unsigned int)length, &prepared_bitmaps,
 			&found);
 		*unknown += found;

@@ -10671,6 +10671,11 @@ static struct
 	unsigned long unknown;
 	const struct halo_gpu_journal_bitmaps *bitmaps;
 	unsigned char pages[MIRROR_PAGE_SLOTS / 8];
+	/* (played) the model draws played again with their material maps
+	(journal_material_twin) */
+	unsigned long material_twins;
+	/* (played) the things not found logged (journal_unknown_note) */
+	unsigned long unknown_logged;
 	/* (played) display.temporal_aa's motion drawn now, and the backend
 	told the objects' span is open (journal_motion_span) */
 	BOOL motion, motion_objects;
@@ -10817,7 +10822,10 @@ static BOOL journal_streams_usable(unsigned long first, unsigned long count)
 	return TRUE;
 }
 
-/* A record's later structure's walk (render_prepared.c's segments) drew
+/* (render_prepared.c turns it on for every segment of a record: a draw
+of the structure loaded whose vertices are not where the record has them,
+a record made where the caches place the geometry elsewhere, reads them
+so too.) A record's later structure's walk (render_prepared.c's segments) drew
 from its own structure's vertices, which are not loaded as the record plays
 (the stock maps' place holds the structure loaded now; a Custom Edition
 structure's named geometry, or an MCC one's, is not there at all). Its draws
@@ -10834,14 +10842,24 @@ static struct
 	unsigned long address, bytes;
 } journal_elsewhere;
 
+#define JOURNAL_ELSEWHERE_BYTES 4096UL
+/* (the Xbox's tag cache, at its fixed place on every platform: readable
+memory a draw can read its few vertices from before any played draw has
+read its own: halo_gpu_journal_elsewhere) */
+#define JOURNAL_ELSEWHERE_FIRST 0x803A6000UL
+
 void halo_gpu_journal_elsewhere(int on)
 {
 	journal_elsewhere.on = on != 0;
 	if (!on)
 		journal_elsewhere.address = journal_elsewhere.bytes = 0;
+	else if (!journal_elsewhere.bytes &&
+		platform_contiguous_readable((const void *)JOURNAL_ELSEWHERE_FIRST, JOURNAL_ELSEWHERE_BYTES))
+	{
+		journal_elsewhere.address = JOURNAL_ELSEWHERE_FIRST;
+		journal_elsewhere.bytes = JOURNAL_ELSEWHERE_BYTES;
+	}
 }
-
-#define JOURNAL_ELSEWHERE_BYTES 4096UL
 
 /* a played draw's vertices, there and read (first of them): where a draw
 of a structure not loaded can read its own */
@@ -11227,6 +11245,19 @@ static void journal_identify(const void *object, struct journal_object *to)
 	journal.unknown++;
 }
 
+/* (played) a thing of the record not found now, counted, and the first
+few of each replay logged with what it was, so that a problem report says
+why a record did not play */
+static void journal_unknown_note(const char *what, unsigned long a, unsigned long b, unsigned long c)
+{
+	if (journal.unknown_logged < 12)
+	{
+		journal.unknown_logged++;
+		platform_log("GPU: journal: %s not found: %08lx %08lx %08lx", what, a, b, c);
+	}
+	journal.unknown++;
+}
+
 static void *journal_resolve(const struct journal_object *object)
 {
 	unsigned long index;
@@ -11268,12 +11299,8 @@ static void *journal_resolve(const struct journal_object *object)
 		break;
 	}
 	if (!found)
-	{
-		if (journal.unknown < 12)
-			platform_log("GPU: journal: object not found: kind %lu value %08lx check %08lx",
-				(unsigned long)object->kind, (unsigned long)object->value, (unsigned long)object->check);
-		journal.unknown++;
-	}
+		journal_unknown_note("an object (kind, value, check)", (unsigned long)object->kind,
+			(unsigned long)object->value, (unsigned long)object->check);
 	return found;
 }
 
@@ -11569,7 +11596,8 @@ static void journal_restore(const struct journal_state *state)
 	viewport_update_constants();
 	device.vertex_shader = journal_vertex_shader_get(state->vertex_shader);
 	if ((state->vertex_shader && !device.vertex_shader) || (state->program && !program))
-		journal.unknown++;
+		journal_unknown_note("a vertex shader (shader, program)", (unsigned long)state->vertex_shader,
+			(unsigned long)state->program, 0);
 	device.program_address = state->program_address < VERTEX_PROGRAM_SLOTS ? state->program_address : 0;
 	device.program_slots[device.program_address] = program;
 	device.shader_constant_mode = (D3DSHADERCONSTANTMODE)state->shader_constant_mode;
@@ -11603,14 +11631,39 @@ static void journal_motion_span(BOOL objects)
 	xgpu_backend_motion(objects ? XGPU_MOTION_OBJECTS_BEGIN : XGPU_MOTION_OBJECTS_END, 0, NULL);
 }
 
+/* a recorded draw's material bits as a model's part with its texture 0's
+bitmap its base map is drawn now (the journal's material_maps: the mods'
+or the MCC import's material maps), where the record's draw has none: 0
+none. The draw is played again with them (journal_play), as a walk now
+draws it (halo_model_material_maps), so that a record made without them,
+a shipped one, makes their pipelines too. (A draw that is no model's with
+the same texture 0 makes one more pipeline, unused.) */
+static DWORD journal_material_twin(const struct journal_state *state)
+{
+	unsigned long maps;
+
+	if (state->inputs.material_modes || state->textures[0].kind != _journal_object_bitmap || !journal.bitmaps ||
+		!journal.bitmaps->material_maps || !device.textures[0] || !device.textures[0]->Data)
+	{
+		return 0;
+	}
+	maps = journal.bitmaps->material_maps(state->textures[0].value);
+	return ((maps & HALO_GPU_JOURNAL_NORMAL_MAP) ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) |
+		((maps & HALO_GPU_JOURNAL_ORM_MAP) ? XGPU_TEXTURE_MODES_ORM_MAP : 0);
+}
+
 static void journal_play(unsigned long op, const struct journal_state *state)
 {
 	static WORD indices[4];
 	const short *bounds = (const short *)state->arguments;
 	float z;
+	DWORD twin;
 
 	journal_restore(state);
 	journal_motion_span(inputs.motion_objects != 0);
+	twin = op == JOURNAL_DRAW || op == JOURNAL_DRAW_INDEXED ? journal_material_twin(state) : 0;
+	if (twin)
+		journal.material_twins++;
 	switch (op)
 	{
 	/* (a draw whose vertices are not there now: skipped, unknown, #1169) */
@@ -11619,11 +11672,19 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 			journal_elsewhere_note(state->start);
 		else if (!journal_elsewhere_place(state->start, journal_vertices(state->primitive, state->count)))
 		{
-			journal.unknown++;
+			journal_unknown_note("a draw's vertices (stream 0's name, offset, start)", state->streams[0][0],
+				state->streams[0][1], state->start);
 			break;
 		}
 		D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
 			journal_vertices(state->primitive, state->count));
+		if (twin)
+		{
+			inputs.material_modes = (uint32_t)twin;
+			D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
+				journal_vertices(state->primitive, state->count));
+			inputs.material_modes = 0;
+		}
 		break;
 	case JOURNAL_DRAW_INDEXED:
 		device.base_vertex_index = state->base_vertex + state->minimum;
@@ -11632,11 +11693,19 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 			journal_elsewhere_note(device.base_vertex_index);
 		else if (!journal_elsewhere_place(device.base_vertex_index, 1))
 		{
-			journal.unknown++;
+			journal_unknown_note("a draw's vertices (stream 0's name, offset, start)", state->streams[0][0],
+				state->streams[0][1], state->start);
 			break;
 		}
 		D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
 			journal_vertices(state->primitive, state->count), indices);
+		if (twin)
+		{
+			inputs.material_modes = (uint32_t)twin;
+			D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
+				journal_vertices(state->primitive, state->count), indices);
+			inputs.material_modes = 0;
+		}
 		break;
 	case JOURNAL_DRAW_IMMEDIATE:
 	{
@@ -11897,7 +11966,7 @@ static void journal_replay_texture(uint32_t tag_index, uint32_t bitmap_index)
 {
 	journal_prefetch_reached();
 	if (journal.bitmaps && !journal.bitmaps->load(tag_index, bitmap_index))
-		journal.unknown++;
+		journal_unknown_note("a bitmap (tag, index)", tag_index, bitmap_index, 0);
 }
 
 /* a run a segment at a time, as mirror_range uploads them */
@@ -11967,6 +12036,8 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	journal_recording = FALSE;
 	journal.bitmaps = bitmaps;
 	journal.unknown = 0;
+	journal.material_twins = 0;
+	journal.unknown_logged = 0;
 	/* (display.temporal_aa: the objects' motion drawn in play, as
 	halo_motion_window draws it; the technique's own passes then prepared
 	too, as a walk's window's resolve prepares them) */
@@ -11979,6 +12050,9 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 		MIRROR_PAGE_SIZE, &reader);
 	journal_playing = FALSE;
 	journal_prefetch_end();
+	if (journal.material_twins)
+		platform_log("GPU: a record's %lu model draws played again with their material maps (the MCC import's or the "
+			"mods')", journal.material_twins);
 	journal_motion_span(FALSE);
 	if (journal.motion)
 		xgpu_backend_motion(XGPU_MOTION_RESOLVE, 0, NULL);

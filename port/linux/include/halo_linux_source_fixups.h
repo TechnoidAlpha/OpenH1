@@ -46,7 +46,15 @@ struct halo_gpu_journal_bitmaps
 	bytes a read was begun for, 0 if it holds it already (kept for the
 	draws now) or none was begun; NULL: none read ahead */
 	unsigned long (*prefetch)(unsigned long tag_index, unsigned long bitmap_index);
+	/* the material maps a model's part with this bitmap its base map is
+	drawn with now (HALO_GPU_JOURNAL_NORMAL_MAP, _ORM_MAP: the mods' or the
+	MCC import's, mod_materials.c), whatever the record was made with: a
+	record's model draw is played again with them (journal_play), as a
+	walk would draw it now; NULL: none */
+	unsigned long (*material_maps)(unsigned long tag_index);
 };
+#define HALO_GPU_JOURNAL_NORMAL_MAP 1ul
+#define HALO_GPU_JOURNAL_ORM_MAP 2ul
 /* recorded from now on (the preparation begun) */
 void halo_gpu_journal_record(struct halo_gpu_journal_bitmaps const *bitmaps);
 /* (the texture cache's: a bitmap it began loading) */

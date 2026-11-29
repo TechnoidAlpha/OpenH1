@@ -66,6 +66,16 @@ on Vulkan). No presentDrawable:afterMinimumDuration: there: with the game's
 clock at the same rate, each late frame would hold back every one after it,
 the frames queued for the display growing to the slowest frame's lateness.
 
+The path to the display (present_path_note): fullscreen, macOS can show
+the layer's drawables directly, without the window server's composite,
+which costs a refresh. No API says whether it does, and a frame's time
+from drawn to on screen does not tell it (the Metal HUD, which shows the
+system's answer, said "Composited" while that time was 6 ms with VRR): the
+log says, as they change, the window's conditions that bear on it (not in a
+fullscreen Space, an EDR layer, a hidden cursor, another window over it,
+the drawable's and the screen's sizes), and the latency line each second
+the frames' median time from drawn to on screen.
+
 HALO_METAL_UNPACED (with vsync on: the replay's measure of the GPU's and
 the render thread's full speed) has the link show the newest frame queued
 at each refresh, the older one dropped: nothing tears. The newest frame is
@@ -187,6 +197,10 @@ to 36 to 43 ms. */
 changes (host_metal_frame_phase): the budget, the most of the last frames'
 costs, moved by up to 8 ms at once as a long frame came or left */
 #define UNPACED_PHASE_SLEW_NS 500000ull
+/* (present_path_note) the steps of a frame's time from its presentation's
+GPU work done to on screen, counted each second */
+#define SHOWN_AFTER_STEP_MS 0.25
+#define SHOWN_AFTER_STEPS 128
 
 enum
 {
@@ -380,6 +394,12 @@ static struct
 	time (the link's thread's) */
 	_Atomic uint32_t second_frames, second_ahead_sum, second_ahead_most, second_drawables_most;
 	double second_since;
+	/* (the path to the display: present_path_note) the game's frames since
+	the last line by their time from the presentation's GPU work done to on
+	screen (SHOWN_AFTER_STEP_MS each, the last all later ones), and the
+	seconds counted since the window's conditions were last looked at */
+	_Atomic uint32_t shown_after[SHOWN_AFTER_STEPS];
+	int path_seen_seconds;
 	/* each queued image's frame's input time (host_render_stream_frame_input) */
 	uint64_t frame_input[PRESENT_IMAGES];
 	uint64_t frame_ready[PRESENT_IMAGES];
@@ -1487,22 +1507,158 @@ static const char *pacing_words(int paced)
 		"at most one waits for the display (vsync on)" : "off: frames started as the GPU's two in flight allow";
 }
 
+/* (a drawable's presented handler) a game's frame's time from its
+presentation's GPU work done to on screen */
+static void shown_after_note(double seconds)
+{
+	double step = seconds * 1000.0 / SHOWN_AFTER_STEP_MS;
+	uint32_t index = step <= 0.0 ? 0 : step >= SHOWN_AFTER_STEPS - 1 ? SHOWN_AFTER_STEPS - 1 : (uint32_t)step;
+
+	atomic_fetch_add(&presentation.shown_after[index], 1);
+}
+
+#if !TARGET_OS_IPHONE
+/* (the main thread) what Apple's direct path to the display needs
+(fullscreen in a Space of its own, an opaque layer of RGB content, on Apple
+silicon: "Managing your game window for Metal in macOS") that the window
+lacks now, and what else is known to have the window server composite it
+(a hidden cursor: host_raw_mouse.m; another window over it), in words */
+static void present_path_reasons(char *text, size_t size)
+{
+	NSWindow *native = presentation.window ? (__bridge NSWindow *)SDL_GetPointerProperty(
+		SDL_GetWindowProperties(presentation.window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : nil;
+	NSScreen *screen = native.screen ? native.screen : NSScreen.mainScreen;
+	CGSize native_size = screen ? [screen convertRectToBacking:screen.frame].size : CGSizeZero;
+	size_t at = 0;
+
+#define REASON(...) \
+	do \
+	{ \
+		if (at < size) \
+			at += (size_t)snprintf(text + at, size - at, "%s", at ? "; " : ""); \
+		if (at < size) \
+			at += (size_t)snprintf(text + at, size - at, __VA_ARGS__); \
+	} while (0)
+	text[0] = 0;
+	if (!native)
+		return;
+	if (!(native.styleMask & NSWindowStyleMaskFullScreen))
+		REASON(SDL_GetWindowFlags(presentation.window) & SDL_WINDOW_FULLSCREEN ? "fullscreen outside a Space of its "
+			"own (display.mode \"fullscreen\")" : "in a window, not fullscreen");
+	if (!presentation.layer.opaque)
+		REASON("the layer is not opaque");
+	if (presentation.layer.wantsExtendedDynamicRangeContent)
+		REASON("the layer is EDR's (display.hdr)");
+	/* (host_raw_mouse.m's way to see it) */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	if (!CGCursorIsVisible())
+		REASON("the cursor is hidden");
+#pragma clang diagnostic pop
+	/* (the windows over it on its screen, by their apps' names: the menu
+	bar's and the Dock's, a notification, an overlay) */
+	{
+		CFArrayRef above = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow |
+			kCGWindowListExcludeDesktopElements, (CGWindowID)native.windowNumber);
+		CGRect screen_bounds;
+		CFIndex index, count = above ? CFArrayGetCount(above) : 0;
+		int listed = 0;
+
+		/* (CGWindowList's bounds are the screens' in points, the main
+		screen's top left the origin) */
+		screen_bounds = NSRectToCGRect(screen.frame);
+		screen_bounds.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(screen.frame);
+		for (index = 0; index < count && listed < 4; index++)
+		{
+			NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(above, index);
+			CGRect bounds;
+			NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+			NSString *owner = info[(__bridge NSString *)kCGWindowOwnerName];
+
+			if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds],
+				&bounds) || (alpha && alpha.doubleValue <= 0.0) || CGRectIsEmpty(CGRectIntersection(bounds, screen_bounds)) ||
+				[info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == getpid())
+				continue;
+			REASON("a window of %s over it (%.0fx%.0f)", owner.length ? owner.UTF8String : "the system",
+				bounds.size.width, bounds.size.height);
+			listed++;
+		}
+		if (above)
+			CFRelease(above);
+	}
+	if (at < size)
+		snprintf(text + at, size - at, "%sdrawn at %ux%u, the screen %.0fx%.0f", at ? "; " : "",
+			presentation.drawable_width, presentation.drawable_height, native_size.width, native_size.height);
+#undef REASON
+}
+#endif
+
+/* (the link's thread, with the latency line, every few seconds) what the
+window has, as the frames are presented, that bears on whether macOS shows
+them directly or composites them first (present_path_reasons), logged as it
+changes. Whether it does, no API says, and a frame's time from drawn to on
+screen does not tell (with VRR on an M1 Max the Metal HUD said
+"Composited" while frames were on screen 6 ms after drawn): the Metal HUD
+(MTL_HUD_ENABLED=1) shows the system's answer. */
+static void present_path_note(double after_ms, uint32_t counted)
+{
+	(void)after_ms;
+	if (counted < 10 || ++presentation.path_seen_seconds % 4)
+		return;
+#if !TARGET_OS_IPHONE
+	dispatch_async(dispatch_get_main_queue(), ^{
+		static char said[512];
+		char reasons[512];
+
+		present_path_reasons(reasons, sizeof(reasons));
+		if (!strcmp(reasons, said))
+			return;
+		memcpy(said, reasons, sizeof(said));
+		host_logf(HOST_LOG_INFO, "metal: the window's presentation (the Metal HUD, MTL_HUD_ENABLED=1, says whether "
+			"macOS shows it directly or composites it): %s", reasons);
+	});
+#endif
+}
+
 /* (the link's thread, each second while the game's frames come, whatever
 HALO_METAL_STATS says: a problem report's log has it) the frames queued
 for the display, the game's frames handed over and not yet done on the
 GPU as each was (its mean and most: 1 is none queued ahead of the GPU), the
 most drawables waiting to reach the screen, and the input to screen times
 (left to pacing_log's line where HALO_METAL_STATS logs them) */
+static void present_path_note(double after_ms, uint32_t counted);
+
 static void latency_log(double now)
 {
 	uint32_t frames, sum, most, drawables;
 	float median = 0.0f, high = 0.0f;
-	uint32_t shown = 0;
+	uint32_t shown = 0, counted = 0, index, below = 0;
+	double after_ms = -1.0;
 
 	if (presentation.second_since <= 0.0)
 		presentation.second_since = now;
 	if (now - presentation.second_since < 1.0)
 		return;
+	/* (the frames' median time from drawn to on screen) */
+	{
+		uint32_t steps[SHOWN_AFTER_STEPS];
+
+		for (index = 0; index < SHOWN_AFTER_STEPS; index++)
+		{
+			steps[index] = atomic_exchange(&presentation.shown_after[index], 0);
+			counted += steps[index];
+		}
+		for (index = 0; counted && index < SHOWN_AFTER_STEPS; index++)
+		{
+			below += steps[index];
+			if (below * 2 >= counted)
+			{
+				after_ms = (index + 0.5) * SHOWN_AFTER_STEP_MS;
+				break;
+			}
+		}
+	}
+	present_path_note(after_ms, counted);
 	frames = atomic_exchange(&presentation.second_frames, 0);
 	sum = atomic_exchange(&presentation.second_ahead_sum, 0);
 	most = atomic_exchange(&presentation.second_ahead_most, 0);
@@ -1511,10 +1667,13 @@ static void latency_log(double now)
 		shown = host_render_stream_latency(&median, &high);
 	if (frames)
 	{
-		char latency[96] = "";
+		char latency[160] = "";
 
 		if (shown)
 			snprintf(latency, sizeof(latency), "; input to screen %.1f ms median, %.1f ms 95th percentile", median, high);
+		if (after_ms >= 0.0)
+			snprintf(latency + strlen(latency), sizeof(latency) - strlen(latency), "; on screen %.1f ms after drawn",
+				after_ms);
 		host_logf(HOST_LOG_INFO, "metal: %.1f s: %u frames; frames in flight %.2f mean, %u most; drawables "
 			"pending %u most (of %u)%s; low latency %s", now - presentation.second_since, frames, (double)sum / frames,
 			most, drawables, (unsigned)presentation.layer.maximumDrawableCount, latency, pacing_words(presentation.pacing_told));
@@ -2186,6 +2345,10 @@ static void present_taken(id<CAMetalDrawable> drawable, double target, const str
 				clock_gettime(CLOCK_MONOTONIC, &monotonic);
 				offset = (double)monotonic.tv_sec + monotonic.tv_nsec / 1e9 - CACurrentMediaTime();
 				host_render_stream_frame_shown(input, (uint64_t)((shown.presentedTime + offset) * 1e9));
+				/* (the path to the display: its time from the drawing
+				into the drawable done to on screen) */
+				if (buffer.GPUEndTime > 0.0)
+					shown_after_note(shown.presentedTime - buffer.GPUEndTime);
 			}
 		}];
 #endif

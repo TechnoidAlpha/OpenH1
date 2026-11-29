@@ -75,7 +75,7 @@ def generated(fault=None):
         types += f"#define {name} {constant(definitions, name)}\n"
     types += "#define SOUND_DEFINITION_TAG 0x736E6421\n"
     # the ARM64 guests' sound cache (halo_port_capacity.h), the smallest: a quarter of it, 1 MB, the cap
-    arm64 = re.search(r"#if defined\(HALO_GUEST\) && defined\(__aarch64__\)\n#define HALO_PORT_SOUND_CACHE_SIZE (\w+)",
+    arm64 = re.search(r"#if defined\(HALO_GUEST\) && defined\(__aarch64__\)[^\n]*\n#define HALO_PORT_SOUND_CACHE_SIZE (\w+)",
                       capacity).group(1)
     types += f"#define HALO_PORT_SOUND_CACHE_SIZE {arm64}\n"
     types += "".join(line + "\n" for line in mods_header.splitlines()

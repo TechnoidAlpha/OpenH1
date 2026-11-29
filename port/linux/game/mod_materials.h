@@ -15,10 +15,10 @@ remove_all, none: mods.c's mods_update): how many */
 long mod_materials_update(boolean remove_all, boolean at_load);
 void mod_materials_tags_unloaded(void);
 /* which of the map's bitmaps have material maps now (the mods' or the MCC
-import's), and which of the two each has, as one number: 0 for none. A
-map's prepared record is keyed by it (render_prepared.c): a model drawn with
-material maps is another draw (its material bits), which a record made
-without them, a shipped one, does not hold */
+import's), and which of the two each has, as one number: 0 for none (a
+model drawn with material maps is another draw, its material bits, which a
+record played back makes from the record's draw without them:
+render_prepared.c) */
 unsigned long mod_materials_identity(void);
 /* (rasterizer_xbox_models.c) a shader_model's part is drawn next with this
 base map (its texture 0 set): the renderer told its maps, or none */
