@@ -2,7 +2,8 @@
 ROYALE_GULAG.C
 
 Royale's gulag (royale_gulag.h): a player's first death for good, while the
-phase has the gulag open (insertion and play; it closes for the endgame),
+phase has the gulag open (insertion and play; it closes for the endgame, a
+Glassed game's at its third surge instead),
 sends them to a 1v1 arena inside the map's own structure BSP (the engine
 holds one BSP at a time, so the arena is a walled spot of the exterior, given
 by the map config's gulag block). Gulag players fight in pairs in the order
@@ -361,14 +362,29 @@ static boolean royale_gulag_host(
 	return !network_game_distributed_client();
 }
 
-/* the gulag takes new players in insertion and play; it closes for the
-endgame (the line still plays out) */
+/* the gulag takes new players (royale_gulag.h): Royale's in insertion and
+play, closing for the endgame; Glassed's from the drop until its closing
+surge starts (royale_beam_gulag_closed), whatever the squads left. The line
+still plays out */
+boolean royale_gulag_open_rule(
+	boolean have_arena,
+	enum royale_phase phase,
+	boolean glassed,
+	boolean surge_closed)
+{
+	if (glassed)
+	{
+		return have_arena && !surge_closed &&
+			(phase == ROYALE_PHASE_INSERTION || phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME);
+	}
+	return have_arena && (phase == ROYALE_PHASE_INSERTION || phase == ROYALE_PHASE_PLAY);
+}
+
 static boolean royale_gulag_open(
 	void)
 {
-	enum royale_phase phase = royale_phase();
-
-	return royale_gulag.have_arena && (phase == ROYALE_PHASE_INSERTION || phase == ROYALE_PHASE_PLAY);
+	return royale_gulag_open_rule(royale_gulag.have_arena, royale_phase(), royale_glassed(),
+		royale_beam_gulag_closed());
 }
 
 static long royale_gulag_living_unit(

@@ -79,4 +79,10 @@ long royale_gulag_queue_opponent(struct royale_gulag_queue const *queue, long pl
 short royale_gulag_queue_side(struct royale_gulag_queue const *queue, long player_index);
 short royale_gulag_queue_place(struct royale_gulag_queue const *queue, long player_index);
 
+/* the gulag takes new players: the map has an arena, and Royale's in
+insertion and play (it closes for the endgame); Glassed's (glassed) in
+insertion, play and the endgame alike until its closing surge has started
+(surge_closed) */
+boolean royale_gulag_open_rule(boolean have_arena, enum royale_phase phase, boolean glassed, boolean surge_closed);
+
 #endif

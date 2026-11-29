@@ -11,12 +11,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["arrival-order", "once-per-match", "win-by-default", "time-up", "leave", "every-player", "network",
-         "squadmates", "squadmates-alone"]
+         "squadmates", "squadmates-alone", "open-rule"]
 
 FUNCTIONS = ["royale_gulag_queue_reset", "royale_gulag_queue_enter", "royale_gulag_queue_pop",
              "royale_gulag_queue_take", "royale_gulag_queue_opponent_place", "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
              "royale_gulag_queue_place", "royale_gulag_queue_fighter_died", "royale_gulag_queue_leave",
-             "royale_gulag_queue_slot_byte", "royale_gulag_queue_write", "royale_gulag_queue_read"]
+             "royale_gulag_queue_slot_byte", "royale_gulag_queue_write", "royale_gulag_queue_read",
+             "royale_gulag_open_rule"]
 
 # the rules taken apart, and the case that must catch each
 NEGATIVE_CONTROLS = {
@@ -42,6 +43,15 @@ NEGATIVE_CONTROLS = {
     # (Glassed) a player with only their squadmate in line never alone: they wait for ever
     "squadmates-never-alone": (("else if (queue->waiting_count >= 1)", "else if (queue->waiting_count == 1)"),
                                "squadmates-alone"),
+    # (Glassed) the gulag shut for the endgame as Royale's is
+    "glassed-endgame-shut": (("phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME);",
+                              "phase == ROYALE_PHASE_PLAY);"), "open-rule"),
+    # (Glassed) the closing surge not looked at: the gulag open to the end
+    "surge-ignored": (("return have_arena && !surge_closed &&", "return have_arena &&"), "open-rule"),
+    # Royale's gulag left open for the endgame
+    "royale-endgame-open": (("return have_arena && (phase == ROYALE_PHASE_INSERTION || phase == ROYALE_PHASE_PLAY);",
+                             "return have_arena && phase != ROYALE_PHASE_LOBBY && phase != ROYALE_PHASE_RESULTS;"),
+                            "open-rule"),
 }
 
 
@@ -53,6 +63,7 @@ def generated(fault=None):
     players = constant(read("port/linux/game/royale.h") + read("port/linux/include/halo_port_limits.h"),
                        "ROYALE_MAXIMUM_PLAYERS")
     return (("under_test.inc", f"#define ROYALE_MAXIMUM_PLAYERS {players}\n"
+             + enum_with(read("port/linux/game/royale.h"), "ROYALE_PHASE_NONE = -1") + "\n"
              + enum_with(header, "ROYALE_GULAG_EVENT_FIGHT") + "\n"
              + structure(header, "royale_gulag_event") + "\n"
              + structure(header, "royale_gulag_queue") + "\n" + code),)

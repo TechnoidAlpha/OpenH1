@@ -264,6 +264,34 @@ int main(int argc, char **argv)
 			"the enemy come in time not fought (%d)", event.type);
 		return 0;
 	}
+	/* who the gulag takes in (royale_gulag_open_rule): Royale's in insertion
+	and play, never the endgame, whatever a surge; Glassed's in insertion, play
+	and the endgame until its closing surge starts, then never; neither without
+	an arena, nor in the lobby or the results */
+	CASE("open-rule")
+	{
+		short phase;
+
+		for (phase = ROYALE_PHASE_LOBBY; phase < NUMBER_OF_ROYALE_PHASES; phase++)
+		{
+			boolean royale_open = phase == ROYALE_PHASE_INSERTION || phase == ROYALE_PHASE_PLAY;
+			boolean glassed_open = royale_open || phase == ROYALE_PHASE_ENDGAME;
+			short closed;
+
+			for (closed = 0; closed < 2; closed++)
+			{
+				CHECK(royale_gulag_open_rule(TRUE, (enum royale_phase)phase, FALSE, closed) == royale_open,
+					"Royale's gulag in phase %d (surge closed %d): %s", phase, closed, royale_open ? "shut" : "open");
+				CHECK(royale_gulag_open_rule(TRUE, (enum royale_phase)phase, TRUE, closed) == (glassed_open && !closed),
+					"Glassed's gulag in phase %d (surge closed %d): %s", phase, closed,
+					glassed_open && !closed ? "shut" : "open");
+				CHECK(!royale_gulag_open_rule(FALSE, (enum royale_phase)phase, FALSE, closed) &&
+					!royale_gulag_open_rule(FALSE, (enum royale_phase)phase, TRUE, closed),
+					"a gulag open with no arena in phase %d", phase);
+			}
+		}
+		return 0;
+	}
 	fprintf(stderr, "no case %s\n", case_name);
 	return 2;
 }
