@@ -489,6 +489,13 @@ void unseen_frame_wait(void);
 void unseen_frame_wait_receiving(int (*receive)(long milliseconds));
 /* network.client_timeout_seconds, in milliseconds (port/linux/src/port_config.c) */
 unsigned long network_client_timeout_milliseconds(void);
+/* with GOAT H1's menus (display.goat_menus), a held stick's repeats in the
+menus and a held D-pad's on the screens ui_widget.c draws: the first after
+input.menu_repeat_delay (150 to 2000 ms), the rest input.menu_repeat_speed
+a second apart (2 to 30), each kept in its range, and 1; without them 0
+and both 0, the stock repeats being the caller's own
+(port/linux/src/port_config.c) */
+int menu_repeat_milliseconds(unsigned long *first, unsigned long *every);
 /* a co-op level won: the level the host asked for after it (Host Controls),
 at its difficulty, else campaign_next, at the game's (difficulty NONE)
 (port/linux/game/network_host_game.c) */

@@ -587,6 +587,16 @@ static const struct config_setting config_settings[] =
 		"Settings in the GOAT layout (with display.menu_engine \"new\"): one\n"
 		"screen of tabs, each its rows of Settings' pages, changed in place and\n"
 		"kept with APPLY. Off: Settings' own tabs and pages." },
+	{ "input.menu_repeat_delay", _config_integer, "500", "HALO_MENU_REPEAT_DELAY", _environment_value,
+		_platform_all,
+		"With GOAT H1's menus (display.goat_menus): how long a held stick, or\n"
+		"a held D-pad on the stock-drawn screens, waits, in milliseconds (150\n"
+		"to 2000), before it repeats in the menus. Off, the stock repeats." },
+	{ "input.menu_repeat_speed", _config_integer, "10", "HALO_MENU_REPEAT_SPEED", _environment_value,
+		_platform_all,
+		"With GOAT H1's menus (display.goat_menus): how many times a second a\n"
+		"held stick, or a held D-pad on the stock-drawn screens, repeats after\n"
+		"input.menu_repeat_delay (2 to 30). Off, the stock repeats." },
 	{ "display.menu_language", _config_string, "\"maps\"", "HALO_MENU_LANGUAGE", _environment_value, _platform_all,
 		"The PC menus' language: \"maps\" for the language of the Custom Edition\n"
 		"whose loc.map is in custom_maps (as that edition shows them; English\n"
@@ -7496,6 +7506,30 @@ int halo_fresh_memory_fill(void)
 long config_integer(const char *name)
 {
 	return config_read(name, _config_integer)->integer;
+}
+
+int menu_repeat_milliseconds(unsigned long *first, unsigned long *every)
+{
+	long delay = config_integer("input.menu_repeat_delay");
+	long speed = config_integer("input.menu_repeat_speed");
+
+	/* (GOAT H1's menus off: the stock repeats, the caller's own) */
+	if (!config_boolean("display.goat_menus"))
+	{
+		*first = *every = 0;
+		return 0;
+	}
+	if (delay < 150)
+		delay = 150;
+	if (delay > 2000)
+		delay = 2000;
+	if (speed < 2)
+		speed = 2;
+	if (speed > 30)
+		speed = 30;
+	*first = (unsigned long)delay;
+	*every = (unsigned long)(1000 / speed);
+	return 1;
 }
 
 unsigned long network_client_timeout_milliseconds(void)
