@@ -286,9 +286,10 @@ static const struct config_setting config_settings[] =
 		"the display refreshes as each frame is ready, without tearing or vsync's\n"
 		"lag.\n"
 		"\"auto\": on where the system says VRR is active (gamescope: the Steam\n"
-		"Deck, the Steam Frame; a Linux desktop whose display has it on), else\n"
-		"off (Windows says nothing of it: turn it on here). \"off\": never. Not\n"
-		"with battery saver on. Vulkan only (Linux, Windows)." },
+		"Deck, the Steam Frame; a Linux desktop whose display has it on; a Mac\n"
+		"screen with ProMotion or a variable Adaptive-Sync rate), else off\n"
+		"(Windows says nothing of it: turn it on here). \"off\": never. Not\n"
+		"with battery saver on." },
 	{ "display.vrr_cap_margin", _config_integer, "3", "HALO_VRR_CAP_MARGIN", _environment_value, _platform_desktop,
 		"With display.vrr on, how many frames a second under the refresh rate\n"
 		"the game holds its frames (1 to 10), so that they stay inside the\n"

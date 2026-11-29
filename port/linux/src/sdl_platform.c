@@ -1790,12 +1790,19 @@ display link at a whole fraction of the display's rate (frame_pacing.h) */
 void host_metal_battery_saver(int on);
 /* port/macos/host_metal.m: display.vsync (HOST_METAL_VSYNC), the game paced
 by the display or drawn as fast as display.max_fps lets it
-(frame_interval_ns); and display.low_latency "off" (HOST_METAL_LOW_LATENCY_OFF;
+(frame_interval_ns); display.low_latency "off" (HOST_METAL_LOW_LATENCY_OFF;
 "on" and "auto": each frame started just in time for the refresh with vsync,
-for the GPU without it) */
+for the GPU without it); and display.vrr's VRR on (HOST_METAL_VRR,
+platform_vrr: each frame presented in sync as soon as it is ready, the
+display refreshing for it, started just in time for the GPU) */
 void host_metal_vsync(int mode);
 #define HOST_METAL_VSYNC 1
 #define HOST_METAL_LOW_LATENCY_OFF 2
+#define HOST_METAL_VRR 4
+/* port/macos/host_metal.m: whether the window's screen has a variable
+refresh (ProMotion, an Adaptive-Sync display set to a variable rate):
+display.vrr's auto (0 on iOS) */
+int host_metal_display_variable(void);
 /* port/macos/host_metal.m: with vsync off, a start time for the game's
 frames on CLOCK_MONOTONIC (0: none), and the display's refreshes' period
 in nanoseconds (platform_frame_slot) */
@@ -2237,7 +2244,15 @@ turns VRR on once the game is fullscreen is followed. Windows says nothing
 reliable of it: there auto is off, and the player turns it on in Settings >
 Video. Not while battery saver is on, whose frames are a whole number of
 refreshes each (battery_saver.c). The choice and its reason are logged as
-they change. The Mac (Metal) and Android have none of it. */
+they change. Android has none of it.
+
+On the Mac (Metal), VRR on presents each frame in sync with the display
+(the layer's displaySyncEnabled) as soon as it is ready, not at the display
+link's refreshes: a ProMotion or Adaptive-Sync display then refreshes when
+the frame comes, inside its range (host_metal.m's host_metal_vsync). "auto"
+turns it on where the window's screen says its refresh is variable (its
+least refresh interval under its most: host_metal_display_variable), asked
+again every VRR_ASK_MS as the window moves between screens. */
 
 #define VRR_ASK_MS 2000u
 
@@ -2255,7 +2270,7 @@ static int platform_vrr_applied = -1;
 
 static BOOL platform_vrr(void)
 {
-#if defined(HALO_VULKAN) && !defined(HALO_ANDROID)
+#if (defined(HALO_VULKAN) && !defined(HALO_ANDROID)) || (defined(HALO_METAL) && !defined(HALO_IOS))
 	static unsigned long read_at = (unsigned long)-1;
 	static Uint64 asked_at;
 	static int on = -1;
@@ -2286,6 +2301,12 @@ static BOOL platform_vrr(void)
 	}
 	else
 	{
+#ifdef HALO_METAL
+		detected = host_metal_display_variable();
+		now_on = detected != 0;
+		snprintf(why, sizeof(why), "auto: %s", now_on ? "the window's screen has a variable refresh" :
+			"the window's screen has a fixed refresh");
+#else
 		detected = host_vulkan_vrr();
 		now_on = detected == HOST_VULKAN_VRR_GAMESCOPE || detected == HOST_VULKAN_VRR_DRM;
 		snprintf(why, sizeof(why), "auto: %s", detected == HOST_VULKAN_VRR_GAMESCOPE ? "gamescope says VRR is active" :
@@ -2293,6 +2314,7 @@ static BOOL platform_vrr(void)
 			detected == HOST_VULKAN_VRR_GAMESCOPE_OFF ? "gamescope says VRR is not active" :
 			detected == HOST_VULKAN_VRR_DRM_OFF ? "no display's DRM output has VRR enabled" :
 			"the system says nothing of VRR (display.vrr = \"on\" for a G-SYNC or FreeSync display)");
+#endif
 	}
 	if (now_on && battery_saver_active())
 	{
@@ -2323,9 +2345,9 @@ static BOOL platform_vrr(void)
 
 int platform_vrr_detected(void)
 {
-#if defined(HALO_METAL)
-	return PLATFORM_VRR_SYSTEM;
-#elif defined(HALO_ANDROID) || !defined(HALO_VULKAN)
+#if defined(HALO_METAL) && !defined(HALO_IOS)
+	return host_metal_display_variable() ? PLATFORM_VRR_FOUND : PLATFORM_VRR_NONE;
+#elif defined(HALO_ANDROID) || defined(HALO_IOS) || !defined(HALO_VULKAN)
 	return PLATFORM_VRR_NOT_HERE;
 #elif defined(HALO_WINDOWS)
 	return PLATFORM_VRR_UNKNOWN;
@@ -2430,7 +2452,8 @@ void platform_frame_rate_apply(void)
 		const char *low_latency = config_string("display.low_latency");
 
 		host_metal_vsync((platform_vsync() ? HOST_METAL_VSYNC : 0) |
-			(low_latency && !strcmp(low_latency, "off") ? HOST_METAL_LOW_LATENCY_OFF : 0));
+			(low_latency && !strcmp(low_latency, "off") ? HOST_METAL_LOW_LATENCY_OFF : 0) |
+			(platform_vrr_applied ? HOST_METAL_VRR : 0));
 	}
 	host_metal_battery_saver(saving);
 #elif defined(HALO_VULKAN)
