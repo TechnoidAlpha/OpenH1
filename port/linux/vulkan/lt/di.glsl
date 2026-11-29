@@ -929,14 +929,31 @@ int di_light_pick_rows(int first, int count, float u, out float share)
 // the heroes' estimate at the pixel: each hero group one point (its light by its share, a point of it as the
 // reservoirs draw one), at the frame's stratified numbers (R2 by the frame: a hero lit by the same points in the
 // re-shade as in the main draw), with its shadow ray
+// whether p is within a punctual light's body (lt/e1.frag's emitter_body: the reach its shadow rays stop short of),
+// where its shadow ray is none and its light would be counted on its own emitter at its whole exitance: a hit there
+// is the emitter itself (a needle stuck in a rock's glow, a plasma bolt), whose light the ray's origin's own direct
+// light already counts (lt/indirect.glsl's direct_one leaves it out the same way). A triangle's never: its light is
+// 0 on its own plane
+bool di_within_body(int row, vec3 p)
+{
+    if (row < 0 || int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
+        return false;
+    vec4 t0 = di_texel(row, 0);
+    return distance(p, t0.xyz) < emitter_body(t0.w);
+}
+
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
-// point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen
-vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen)
+// point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen; at a hit
+// (body: di_hit_light's), 0 where p is within the light's body (di_within_body)
+vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen,
+    bool body)
 {
     if (first < 0 || count <= 0)
         return vec3(0.0);
     float share;
     int row = di_light_pick_rows(first, count, u, share);
+    if (body && di_within_body(row, p))
+        return vec3(0.0);
     float density = share;
     int light_kind = int(di_texel(row, 4).w);
     if (light_kind == DI_KIND_TRIANGLE)
@@ -956,7 +973,8 @@ vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ive
     vec3 lit = vec3(0.0);
     for (int k = 0; k < 2; k++)
         lit += di_hero_light(heroes[2 * k], heroes[2 * k + 1], stratified(pixel, 5.0 + float(k)),
-            stratified(pixel, 7.0 + float(k)).x, p, n, shaded, receiver, (pass.control.w & VISIBILITY) != 0);
+            stratified(pixel, 7.0 + float(k)).x, p, n, shaded, receiver, (pass.control.w & VISIBILITY) != 0,
+            false);
     return lit;
 }
 
@@ -1193,7 +1211,8 @@ bool di_hit_on()
 // instance (0 the structure): the same list, grid and candidates a pixel there would draw, each kind of light its
 // own RIS of DI_CANDIDATES (no reuse: a hit is no pixel, it has no history or neighbours), its pick's one shadow ray;
 // and the hit's 2 strongest dynamic lights (its heroes, which the dynamic lights' RIS leaves out) a point each, with
-// its ray. Unbiased: its expectation the light a pixel at p gets from the list. The suns are not in the list (the
+// its ray; none from a light whose body holds the hit (di_within_body). Otherwise unbiased: its expectation the
+// light a pixel at p gets from the list. The suns are not in the list (the
 // pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on)
 vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
 {
@@ -1206,7 +1225,8 @@ vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
     {
         float target;
         DiReservoir r = di_ris(p, n, n, receiver, k, h, target);
-        if (r.row < 0 || !(r.w > 0.0))
+        // (a pick whose body holds the hit: the emitter itself, di_within_body)
+        if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
             continue;
         vec3 f = di_light(r.row, p, n, n, r.xi, receiver);
         if (dot(f, f) > 0.0)
@@ -1216,7 +1236,7 @@ vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
     for (int k = 0; k < 2; k++)
     {
         vec2 xi = vec2(random(h), random(h));
-        lit += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, n, receiver, true);
+        lit += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, n, receiver, true, true);
     }
     return lit;
 }
