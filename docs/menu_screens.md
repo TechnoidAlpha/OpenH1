@@ -889,6 +889,13 @@ row of `model/settings.xml`, so its label, help, choices, slider and conditions 
 its page hides (`when`) is not shown. A dimmed row (`enabled`) is shown grey and takes no change. The network
 pages are not among them; SYSTEM's ONLINE opens Settings' own network tab.
 
+Its tabs are folders (`style="folder"`), a dot after each tab with a change waiting (`marked="goat.tab_edited"`),
+and its rows plates (`style="plate"`): a row with a change waiting has the plate's bar at its left, and a row its
+page dims is drawn `disabled`. The value column is `kind="control"`: a slider, and a choice of five values or more
+that are numbers rising (a word before or after them all, as OFF, passed over), are a bar filled to the value,
+notched at its default; another row's value is its words. A click along a bar sets the value there
+(`goat pick`). X (`goat reset`, a key alone: `key-only`) lets go of the chosen row's change (`{goat.edited}`).
+
 Left and right step a choice or a slider; A steps a choice (a toggle flips) or opens a row's page (a link, or a
 row neither choice nor slider), the changes kept on the way. Changes wait in Settings' pending list, their count
 in the band (`{goat.pending}`): Y (APPLY, `goat apply`) writes them to the profile, B (`goat cancel`) goes back

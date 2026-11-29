@@ -560,6 +560,10 @@ static struct screen_action const screen_actions[] =
 	{ "goat right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat apply", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat cancel", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	/* (X: the chosen row's change let go of; a click along a row's bar: the
+	value there) */
+	{ "goat reset", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat pick", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	/* (its KEEP or REVERT after a display change, screens/goat_keep.xml) */
 	{ "goat keep", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat keep revert", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
@@ -615,6 +619,7 @@ static char const *const screen_action_names[] =
 	"goat tab system", "goat row", "goat left", "goat right", "goat apply", "goat cancel",
 	"goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
 	"licenses open", "licenses page up", "licenses page down",
+	"goat reset", "goat pick",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -668,6 +673,7 @@ static char const *const screen_binding_names[] =
 	"checkpoints.pinned", "checkpoints.pin", "checkpoints.chosen", "checkpoints.shot", "checkpoints.title",
 	"checkpoints.play",
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
+	"goat.edited", "goat.tab_edited",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
