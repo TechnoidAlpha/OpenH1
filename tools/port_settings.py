@@ -1636,6 +1636,14 @@ PAGES = {
              "under 30. Detailed adds the frame time, the 1% low, and the milliseconds spent on the GPU, the render "
              "thread, the game and waiting for the display.",
              None),
+            # (display.perf_overlay_corner: perf_overlay.c's
+            # perf_overlay_place_corner)
+            ("OVERLAY CORNER", "display.perf_overlay_corner",
+             [("BOTTOM RIGHT", "bottom_right"), ("BOTTOM LEFT", "bottom_left"), ("TOP RIGHT", "top_right"),
+              ("TOP LEFT", "top_left")],
+             "The corner the performance overlay sits in: the frame rate in the corner, the Detailed times "
+             "beside it. Bottom right is where the console drew it.",
+             None),
             # (debug.timings: profile.c's sections, perf_overlay.c's lines,
             # the Vulkan passes' owners)
             ("DEVELOPER TIMINGS", "debug.timings", ON_OFF,
@@ -2939,6 +2947,7 @@ SETTINGS_ROW_WHEN = {
     # (a row a GOAT feature adds to a stock page: shown only with the GOAT
     # menus, settings_condition_term's goat_menus)
     "safe_graphics_offer": "goat_menus",
+    "perf_overlay_corner": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
