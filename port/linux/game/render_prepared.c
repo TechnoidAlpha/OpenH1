@@ -98,7 +98,7 @@ and the game's code it draws through) or to this file's form must make it 2,
 build, so that an update keeps them; the journal's own form is in the key
 too (halo_gpu_journal_form), and a record whose replay does not make its
 draws is made again all the same. */
-#define PREPARED_VERSION 9
+#define PREPARED_VERSION 10
 /* a record's words are its segments, each a structure's own walk: the
 first the map's (its first structure's, with its models, effects and the
 rest), each after it a later structure's (its first frame's world passes:
@@ -610,16 +610,12 @@ static int prepared_segments_play(unsigned int const *words, unsigned long count
 			if (words[at + 1] & PREPARED_SEGMENT_MIRRORS)
 				SET_FLAG(prepared.mirrored, structure, TRUE);
 		}
-		/* (every segment's: a draw whose vertices are not where the record
-		has them reads its few from memory that is there; its pipeline is
-		the same, and the map's enumeration, made of the draws as played,
-		must still be the record's: render_prepared_draws_missing, which a
-		record whose draws now make other pipelines fails. The stock maps'
-		geometry is kept by its address, which a platform whose caches are
-		of other sizes places elsewhere: on the Mac, with its 4 MB sound
-		cache, the shipped records' draws were not found and every map was
-		walked; iOS's, Android's and ARM Linux's caches are so still) */
-		halo_gpu_journal_elsewhere(1);
+		/* (a later structure's, not loaded now: its buffers' draws read
+		their few vertices elsewhere. The structure loaded's draws, and the
+		models', find their buffers by what holds them, wherever the
+		platform's caches put the geometry, and a buffer there that is not
+		the record's refuses it: d3d8_device.c's journal_stream_place) */
+		halo_gpu_journal_elsewhere(structure != global_structure_bsp_index_get());
 		formed = halo_gpu_journal_replay(words + at + PREPARED_SEGMENT_WORDS, (unsigned int)length, &prepared_bitmaps,
 			&found);
 		*unknown += found;

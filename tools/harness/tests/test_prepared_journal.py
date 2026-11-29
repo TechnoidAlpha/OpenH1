@@ -13,7 +13,8 @@ PREPARED = 'port/linux/game/render_prepared.c'
 
 def generated(fault=None):
     device, prepared = read(DEVICE), read(PREPARED)
-    types = '\n'.join((enum_with(device, 'JOURNAL_DRAW = 1'), structure(device, 'journal_object'),
+    types = '#define JOURNAL_STREAM_WORDS %d\n' % constant(device, 'JOURNAL_STREAM_WORDS')
+    types += '\n'.join((enum_with(device, 'JOURNAL_DRAW = 1'), structure(device, 'journal_object'),
                        structure(device, 'draw_inputs'), structure(device, 'journal_state'), structure(device, 'journal_reader')))
     types += '\n#define JOURNAL_STATE_WORDS (sizeof(struct journal_state) / sizeof(uint32_t))\n'
     types += '#define JOURNAL_SEEN_SLOTS %d\n' % constant(device, 'JOURNAL_SEEN_SLOTS')
@@ -175,6 +176,8 @@ KEPT_ELSEWHERE = {
     'halo_vr_effect_depth': "the VR mode's", 'halo_vr_hud_group': "the VR mode's", 'halo_vr_hud_anchor': "the VR mode's",
     'd3d8_resource_created': "the resources' table, the journal's objects' numbers",
     'd3d8_resource_freed': "the resources' table",
+    'd3d8_vertex_buffer_made': "the vertex buffers made, a record's streams' identities (journal_stream_keep)",
+    'd3d8_vertex_buffer_freed': "the vertex buffers made, a record's streams' identities (journal_stream_keep)",
     'halo_gpu_journal_record': "the journal's own", 'halo_gpu_journal_texture': "the journal's own",
     'halo_gpu_journal_take': "the journal's own", 'halo_gpu_journal_replay': "the journal's own",
     'halo_gpu_journal_elsewhere': "the journal's own: where a played draw of a structure not loaded reads its vertices",
