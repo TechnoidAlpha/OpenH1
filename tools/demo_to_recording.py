@@ -84,8 +84,9 @@ def graphics_preset_names():
 
 
 def display_settings(settings_text):
-    """a report's settings.txt display.* lines as HALO_* settings. The report lists the settings that differ from
-    their defaults; one display.graphics chooses that it does not list was at its default, set (display.graphics
+    """a report's settings.txt display.* lines as HALO_* settings. A report lists every setting at its value (#1427);
+    an older one listed only those that differed from their defaults, so one display.graphics chooses that it
+    does not list was at its default, set (display.graphics
     "classic" would otherwise choose its classic value: a tester's display.dynamic_lights "enhanced", which the
     ray-traced lighting needs, beside the classic preset)"""
     names = environment_names()

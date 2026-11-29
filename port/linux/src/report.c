@@ -46,8 +46,9 @@ The zip holds:
                  device, validation errors, the swapchain's problems), kept
                  by the host (host_log_recent, port/android/host/host_common.c)
   debug.txt      the game's own log, in the data folder
-  settings.txt   the settings changed from their defaults (not config.toml:
-                 never the passwords, this machine's addresses, keys)
+  settings.txt   every setting at the value the run had, a preset's too
+                 (not config.toml: never the passwords, this machine's
+                 addresses, keys)
   input.txt      the input trace (input_trace.c): the keyboard's, mouse's
                  and gamepads' events, the window's focus, and what the game
                  read of them, over the last INPUT_TRACE_SECONDS
@@ -1477,32 +1478,40 @@ static void report_zip_add_text(struct report_zip *zip, const char *name, const 
 	}
 }
 
-/* settings.txt: each setting changed from its default, as config.toml has
-it, but those report_setting_private names (never written); free() it */
+/* settings.txt: every setting at the value the game runs with, wherever it
+came from (config.toml, a preset: display.graphics or display.ray_tracing
+choosing one the player has not set, the environment), as config.toml
+writes it, but those report_setting_private names (never written); so that
+the settings alone set up the player's game again, the ones a preset gives
+included (a value at the table's default may be one the player chose over
+the preset's); free() it */
 static char *report_settings_text(size_t *size)
 {
 	struct config_setting_info info;
-	size_t room = 64 * 1024, used = 0;
-	char *text = malloc(room), value[300];
+	size_t room = 64 * 1024, used = 0, line;
+	char *text = malloc(room), *grown, value[300];
 	int index;
 
 	*size = 0;
 	if (!text)
 		return NULL;
-	used = (size_t)snprintf(text, room, "# The settings changed from their defaults (config.toml), but the passwords, "
-		"this machine's addresses, keys, names and paths, which a report leaves out\n");
-	for (index = 0; config_setting_info(index, &info) && used < room; index++)
+	used = (size_t)snprintf(text, room, "# Every setting at the value this run had (config.toml's, a preset's, the "
+		"environment's), but the passwords, this machine's addresses, keys, names and paths, which a report leaves out\n");
+	for (index = 0; config_setting_info(index, &info); index++)
 	{
-		if (!info.name || report_setting_private(info.name) || !config_text(info.name, value, sizeof(value)) ||
-			!strcmp(value, info.default_text))
+		if (!info.name || report_setting_private(info.name) || !config_text(info.name, value, sizeof(value)))
 			continue;
-		/* (a number as its default, written another way: "0" for "0.0") */
-		if (info.type && (!strcmp(info.type, "real") || !strcmp(info.type, "integer")) &&
-			strtod(value, NULL) == strtod(info.default_text, NULL))
-			continue;
+		line = strlen(info.name) + strlen(value) + 5;
+		if (used + line >= room)
+		{
+			if (!(grown = realloc(text, room * 2 + line)))
+				break;
+			text = grown;
+			room = room * 2 + line;
+		}
 		used += (size_t)snprintf(text + used, room - used, "%s = %s\n", info.name, value);
 	}
-	*size = used < room ? used : room - 1;
+	*size = used;
 	return text;
 }
 
@@ -1841,7 +1850,7 @@ static char *report_text(const char *name, int crash)
 		custom = report_maps_in(folder);
 		REPORT_PRINT("- Maps: %ld in maps/, %ld in custom_maps/\n", stock > 0 ? stock : 0, custom > 0 ? custom : 0);
 	}
-	REPORT_PRINT("\n## Settings\n\nThe display's (the others changed: settings.txt in the zip)\n\n```\n");
+	REPORT_PRINT("\n## Settings\n\nThe display's (every setting: settings.txt in the zip)\n\n```\n");
 	for (index = 0; index < sizeof(settings) / sizeof(settings[0]); index++)
 	{
 		if (config_text(settings[index], line, sizeof(line)))
