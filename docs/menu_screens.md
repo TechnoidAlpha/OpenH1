@@ -120,7 +120,7 @@ at every aspect ratio (in the menus' middle 640) and on a phone.
 
 | Element | Attributes | Meaning |
 | --- | --- | --- |
-| `<dialog>` | `title` (required), `text` | The box: its title and its words (wrapped to the box, bindings filled, and filled again each frame, its size as it opened; its choices' labels too). A screen with one has nothing else but its `<list>` |
+| `<dialog>` | `title` (required), `text`, `style`, `bar` | The box: its title and its words (wrapped to the box, bindings filled, and filled again each frame, its size as it opened; its choices' labels too). `style="alert"` draws the stock alert's box: 159 tall at least, its words at its top from the left in the title's blue, growing only for more words; `stock` (the default) is Quit's. `bar` names a binding whose value (0 to 1000) is the length, in thousandths of the box's width inside its picture's margins, of a bar 2 pixels tall in the title's blue over its foot (none at 0), read each frame: a countdown's. A screen with one has nothing else but its `<list>` |
 | `<list>` | `focus` | (in a `<dialog>`) Its choices: 1 to 4 `<item>`s, `focus` the one focused as it opens (each opening asks anew) |
 
 `screens/quit.xml` (in place of the PC version's Quit question) and
@@ -872,7 +872,8 @@ is `menu_functions.c`'s `goat_settings.inc`.
 An APPLY that changes the display (its mode, resolution, window size, refresh rate, orientation, HDR or render
 resolution) sets those settings for this run alone and then asks over the screen, `screens/goat_keep.xml`: KEEP
 (`goat keep`) or REVERT (`goat keep revert`, focused; B too), its label counting down from 20 seconds
-(`{goat.keep_revert}`, `{goat.keep_text}`). At 0 REVERT is taken. KEEP writes them into config.toml; REVERT sets
+(`{goat.keep_revert}`, `{goat.keep_text}`; `{goat.keep_left}` is the countdown left in thousandths, for a
+`<dialog bar>`, which no stock screen uses). At 0 REVERT is taken. KEEP writes them into config.toml; REVERT sets
 them back as they were before the APPLY, and the file never had the new values (nor does it if the game closes
 first); the other changes are written on APPLY as ever. A or B
 in the first half second after it shows does nothing, so a press meant for APPLY is not taken as an answer. The

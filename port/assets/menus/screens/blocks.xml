@@ -390,6 +390,9 @@ picture, the line, the words for no rows) -->
 	<widget name="screens/dialog_foot" width="280" height="32" flags="keep_ends" bitmap="dialog/dialog_foot"/>
 	<widget name="screens/dialog_title" type="text" width="245" height="20" font="ui\large_ui" color="#FF2896FF" text_flags="no_focus_test"/>
 	<widget name="screens/dialog_text" type="text" width="245" height="94" font="ui\large_ui" color="#FFCCCCCC" align="center" text_flags="no_focus_test wrap"/>
+	<!-- an alert's words (<dialog style="alert">): the stock alert's, as they are written, in the title's blue,
+	from the left -->
+	<widget name="screens/dialog_alert_text" type="text" width="245" height="94" font="ui\large_ui" color="#FF2896FF" text_flags="no_focus_test wrap"/>
 	<!-- its choices: left and right step them, the pointer over one gives it the focus; A, Start, a click or a
 	tap does its do -->
 	<widget name="screens/dialog_list" type="column_list" width="640" height="24" flags="pass_unhandled_to_focused_child left_right_tabs_items"/>
