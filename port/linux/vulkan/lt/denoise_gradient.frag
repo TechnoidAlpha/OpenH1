@@ -171,9 +171,12 @@ void main()
     if ((!deterministic && now.a <= 0.0) || (before.y & 0xFFFFu) == 0u)
         return;
     // (its point, from the previous camera, carried into this frame's pixels)
-    vec3 p = previous_point(q, unpackHalf2x16(before.y).x);
+    // (the weapon's carried with the view: lt/denoise_common.glsl's carried)
+    vec3 p = previous_point(q, unpackHalf2x16(before.y).x, before.y >> 16);
+    if (first_person(before.y >> 16))
+        p = carried(p);
     vec2 at;
-    if (!project(p, at))
+    if (!project(p, before.y >> 16, at))
         return;
     ivec2 c = ivec2(floor(at));
     uvec2 here = texelFetch(guide, c, 0).xy;

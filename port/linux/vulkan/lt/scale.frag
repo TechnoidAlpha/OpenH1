@@ -59,9 +59,14 @@ vec2 from_screen(vec2 screen, ivec4 c)
     return vec2(c.xy) + (screen + 1.0) * 0.5 * vec2(c.zw - c.xy);
 }
 
-vec3 ray(vec2 screen)
+// (the first-person weapon's pixels, their owner word world_rt.h's WORLD_RT_OWNER_FIRST_PERSON: their own
+// projection, the screen tangents scaled by camera[2].w (lt/e1.frag's pixel_ray))
+#define RECEIVER_FIRST_PERSON 65535u
+
+vec3 ray(vec2 screen, uint owner)
 {
-    return normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
+    float s = (owner & 0xFFFFu) == RECEIVER_FIRST_PERSON && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+    return normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
 }
 
 #ifndef UP
@@ -79,7 +84,7 @@ void main()
     // (the output pixel's point, on its own ray; then where this pixel's ray meets its plane, where that is near)
     float distance = uintBitsToFloat(words.z);
     vec3 n = unfold(unpackSnorm2x16(words.x));
-    vec3 p = ray(to_screen(vec2(at) + 0.5, full)) * distance, r = ray(screen);
+    vec3 p = ray(to_screen(vec2(at) + 0.5, full), words.w) * distance, r = ray(screen, words.w);
     float facing = dot(r, n);
     if (abs(facing) > 1.0e-4)
     {
@@ -121,7 +126,7 @@ void tap(ivec2 base, ivec2 o, vec2 f, bool all, inout vec4 sum, inout float weig
     if (dot(ls, ls) < 0.5 || dot(ls, ln) < 0.0)
         ls = ln;
     float cn = dot(g_n, ln), cs = dot(g_s, ls);
-    vec3 lp = ray(to_screen(vec2(texel) + 0.5, g_low)) * uintBitsToFloat(w.z);
+    vec3 lp = ray(to_screen(vec2(texel) + 0.5, g_low), w.w) * uintBitsToFloat(w.z);
     float plane = abs(dot(lp - g_p, g_n)) / (0.01 * g_distance + 1.0e-4);
     // (the most alike of the owner's: normals first, then the plane)
     float alike = cn + cs - 0.1 * min(plane, 10.0);
@@ -167,7 +172,7 @@ void main()
     g_s = unfold(unpackSnorm2x16(guide.x));
     if (dot(g_s, g_s) < 0.5 || dot(g_s, g_n) < 0.0)
         g_s = g_n;
-    g_p = ray(screen) * g_distance;
+    g_p = ray(screen, g_owner) * g_distance;
     // (the lighting's continuous position of this pixel)
     vec2 at = from_screen(screen, g_low) - 0.5;
     ivec2 base = ivec2(floor(at));

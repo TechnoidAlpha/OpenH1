@@ -531,10 +531,7 @@ bool surface_at(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint o
     shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
     if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
         shaded = n;
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
-    p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    p = pixel_point(pixel, words);
     owner = words.w;
     return (words.y & INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
@@ -545,10 +542,7 @@ bool point_at(ivec2 pixel, out vec3 p, out vec3 n)
 {
     uvec4 words = texelFetch(inputs, pixel, 0);
     n = unfold(unpackSnorm2x16(words.x));
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
-    p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    p = pixel_point(pixel, words);
     return (words.y & INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
 }
@@ -586,7 +580,8 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     // the history starts again, so its first frame is near its converged one)
     bool live = real_sky();
     int rays = (pass.control.w & RESET) != 0 ? (live ? BOUNCE_LIVE_FIRST : BOUNCE_FIRST) : (live ? BOUNCE_LIVE : 1);
-    vec3 e = vec3(0.0), origin = p + n * ray_lift(p);
+    // (the weapon's bounce from the eye: lt/e1.frag's ray_origin)
+    vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : p + n * ray_lift(p);
     uint h = seed(pixel, 11u);
     for (int k = 0; k < rays; k++)
     {
@@ -747,7 +742,7 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
             spec += e * ggx_lobe(normal, v, to / max(d, 1.0e-6), ggx_widened(alpha, t0.w, d)) * (total / chosen_weight);
         }
     }
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     for (int s = 0; s < pass.lights.y; s++)
     {
         int row = SUN_ROW + s;
@@ -804,8 +799,8 @@ vec4 specular_main(ivec2 pixel)
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint material = texelFetch(guides, pixel, 0).z;
     // (the structure's and the pre-pass's models' alike: each reads the pass's reflection at its own pixel, as it
-    // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced; a model the pre-pass did not draw (a
-    // forward receiver: the first-person weapon, a blended pass) traces its own mirror ray)
+    // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced, the first-person weapon among them; a model
+    // the pre-pass did not draw (a forward receiver: a blended pass) traces its own mirror ray)
     if (((material >> 24) & 255u) == 0u)
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint byte = (material >> 16) & 255u;
@@ -855,8 +850,9 @@ vec4 specular_main(ivec2 pixel)
             l = reflect(-v, normal);
         if (dot(l, n) <= 0.0)
             l = reflect(-v, n);
-        // (every owner's: a surface sees itself, the player too)
-        Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, MASK_REFLECTIONS);
+        // (every owner's: a surface sees itself, the player too; but not from the first-person weapon, which stands
+        // in for the player's own third-person body and held weapon, drawn where they are: MASK_AO)
+        Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, first_person(owner) ? MASK_AO : MASK_REFLECTIONS);
         if (!hit.attributes)
             continue;
         vec3 radiance = reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
@@ -893,9 +889,7 @@ vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
         uvec4 words = texelFetch(inputs, at, 0);
         if ((words.y & INPUT_PRESENT) == 0u || words.w != owner || dot(unfold(unpackSnorm2x16(words.x)), n) < 0.906)
             continue;
-        vec2 screen = (vec2(at) + 0.5 - vec2(pass.corners.xy)) * 2.0 / vec2(pass.corners.zw - pass.corners.xy) - 1.0;
-        vec3 q = pass.camera[0].xyz + normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x +
-            pass.camera[3].xyz * screen.y) * uintBitsToFloat(words.z);
+        vec3 q = pixel_point(at, words);
         if (abs(dot(q - p, n)) > 0.02 * distance)
             continue;
         vec2 off = vec2(at - pixel);

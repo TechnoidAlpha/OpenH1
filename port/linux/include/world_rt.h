@@ -238,6 +238,13 @@ unsigned char const *world_rt_lamp_sides(void);
 /* an object's owner among the instances (its datum index plus one; 0 none,
 -1 an object index), which a pixel of its own leaves out */
 unsigned long world_rt_owner(long object_index);
+/* the first-person weapon's and hands' owner, as a ray-traced lighting
+pixel's receiver: none of the instances' (an object's datum index is far
+below 0xFFFE, the game's object pool's), nor the structure's 0, and the
+same in the low 16 bits the denoiser's guides keep (lt/e1.frag's
+RECEIVER_FIRST_PERSON: its pixels are found by the weapon's own projection
+and lit from the eye) */
+#define WORLD_RT_OWNER_FIRST_PERSON 0xFFFFul
 /* a mesh's triangles (nine floats each) turned to face out: each wound
 counterclockwise seen from outside, by the sign of the volume they hold
 (none flipped where it is under least, an open or flat mesh's); returns

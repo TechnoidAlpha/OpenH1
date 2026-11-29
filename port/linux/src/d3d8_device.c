@@ -642,7 +642,8 @@ XGPU_AMBIENT_OCCLUSION_WORLD): a model's lit for each pixel or each vertex
 (where its lighting has its world position), and the structure's lightmap
 pass (lit as XGPU_LIGHTING_ENVIRONMENT for its position and normal, the
 enhanced dynamic lights or not); never a self-illuminated pass, a blended
-one, or the first-person weapon (WORLD_AO_OWNER_UNLIT). Each draw's
+one, or the first-person weapon (WORLD_AO_OWNER_UNLIT) but with the
+ray-traced lighting (world_ao_applies). Each draw's
 uniforms carry its object (halo_world_ao_object: its owner slot and
 reference). With the setting off nothing here is called, no key has the
 world's bit and the uniforms' world_ao stay as they are: the shaders and
@@ -745,12 +746,16 @@ static float temporal_lod_bias(void)
 }
 
 /* the draw takes the world's light where its window is given: one of the
-window's opaque surfaces, not the first-person weapon, not lighting itself
-(the window's span alone, so that the renderer's manifest notes it with
-the setting off and in a map's preparation: manifest_note_basis) */
+window's opaque surfaces, not lighting itself; the first-person weapon
+only with the ray-traced lighting, whose pass lights its pixels as any
+model's (its twin's inputs; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON),
+where the pre-pass finds them (the window's span alone, so that the
+renderer's manifest notes it with the setting off and in a map's
+preparation: manifest_note_basis) */
 static BOOL world_ao_applies(void)
 {
-	return (inputs.world_span == WORLD_AO_SPAN_OPEN || inputs.world_span == WORLD_AO_SPAN_FOUND) &&
+	return (inputs.world_span == WORLD_AO_SPAN_OPEN || inputs.world_span == WORLD_AO_SPAN_FOUND ||
+		(inputs.world_span == WORLD_AO_SPAN_FOUND_FIRST_PERSON && lt_lights_pass_on())) &&
 		!(inputs.hdr_kind & HALO_HDR_KIND_SELF_ILLUMINATION);
 }
 

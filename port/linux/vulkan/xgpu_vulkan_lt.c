@@ -2691,7 +2691,9 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 			continue;
 		}
 		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
-		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
+		/* (texel 7's z: 1 where the game placed the light on the
+		first-person weapon, lt/di.glsl's di_holders) */
+		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, lt.first_person[row] ? 1.0f : 0.0f, 0.0f);
 		keys[count] = id[1] ? LT_DI_KEY_LIGHT | ((uint64_t)(id[1] & 0xffffffu) << 32) | id[0] : LT_DI_KEY_ROW |
 			(uint64_t)row;
 		lt_di_disk_group(lt_di.groups[groups++], base + count, t);

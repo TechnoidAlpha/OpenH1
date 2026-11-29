@@ -41,6 +41,7 @@ double config_real(const char *name);
 unsigned long halo_gpu_settings_taken(void);
 /* (the ray-traced lighting on: lt_lights.c) */
 int lt_lights_pass_on(void);
+float viewmodel_projection_tangent_scale(void); /* port/linux/game/view_fov.h */
 unsigned long long SDL_GetTicksNS(void);
 void platform_log(const char *format, ...);
 /* (render_enumerate.c's: the window drawn is a map's first frame's, unseen,
@@ -739,10 +740,18 @@ static unsigned long world_ao_seed_frame(void)
 
 void world_ao_prepass_end(short x0, short y0, short x1, short y1, float const camera[4][4])
 {
+	float given[4][4];
+
+	/* (the first-person weapon's projection, drawn in the walk by now, as
+	camera[2].w: its screen tangents over the view's, by which the pass
+	finds its pixels' places (lt/e1.frag's pixel_point); 1 the view's) */
+	memcpy(given, camera, sizeof(given));
+	given[2][3] = viewmodel_projection_tangent_scale();
 	/* (the previous frame's occlusion reprojected only where one window
 	draws a frame, this one and the last: split screen's share the
 	backend's texture) */
-	halo_world_ao_prepass_end(x0, y0, x1, y1, camera, (float const (*)[4])world_ao.cascades, world_ao_seed_frame(),
+	halo_world_ao_prepass_end(x0, y0, x1, y1, (float const (*)[4])given, (float const (*)[4])world_ao.cascades,
+		world_ao_seed_frame(),
 		world_ao_scene.windows == 1 && world_ao_scene.last_windows == 1 &&
 		world_ao_scene.windows_frame == world_ao_scene.last_frame + 1);
 }
@@ -853,7 +862,7 @@ void world_ao_first_person(int drawing)
 		WORLD_AO_SPAN_FOUND_FIRST_PERSON : WORLD_AO_SPAN_FIRST_PERSON);
 	if (!world_ao.window)
 		return;
-	halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, 0);
+	halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, drawing ? WORLD_RT_OWNER_FIRST_PERSON : 0);
 }
 
 void world_ao_transparents(int drawing)
