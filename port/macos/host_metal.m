@@ -68,12 +68,13 @@ the frames queued for the display growing to the slowest frame's lateness.
 
 The path to the display (present_path_note): fullscreen, macOS can show
 the layer's drawables directly, without the window server's composite,
-which costs a refresh. No API says whether it does: the presentation
-measures each game frame's time from its drawing into the drawable done to
-on screen, and the log says the path as it changes, "directly" or
-"composited", with what the window has that may keep it from the direct
-path (not in a fullscreen Space, an EDR layer, a hidden cursor, another
-window over it); the latency line each second has the median.
+which costs a refresh. No API says whether it does, and a frame's time
+from drawn to on screen does not tell it (the Metal HUD, which shows the
+system's answer, said "Composited" while that time was 6 ms with VRR): the
+log says, as they change, the window's conditions that bear on it (not in a
+fullscreen Space, an EDR layer, a hidden cursor, another window over it,
+the drawable's and the screen's sizes), and the latency line each second
+the frames' median time from drawn to on screen.
 
 HALO_METAL_UNPACED (with vsync on: the replay's measure of the GPU's and
 the render thread's full speed) has the link show the newest frame queued
@@ -200,13 +201,6 @@ costs, moved by up to 8 ms at once as a long frame came or left */
 GPU work done to on screen, counted each second */
 #define SHOWN_AFTER_STEP_MS 0.25
 #define SHOWN_AFTER_STEPS 128
-/* the paths the game's frames take to the display, as measured */
-enum
-{
-	PATH_UNKNOWN,
-	PATH_DIRECT,
-	PATH_COMPOSITED,
-};
 
 enum
 {
@@ -402,10 +396,10 @@ static struct
 	double second_since;
 	/* (the path to the display: present_path_note) the game's frames since
 	the last line by their time from the presentation's GPU work done to on
-	screen (SHOWN_AFTER_STEP_MS each, the last all later ones); the path the
-	log last said (PATH_*), and the seconds the measure has said another */
+	screen (SHOWN_AFTER_STEP_MS each, the last all later ones), and the
+	seconds counted since the window's conditions were last looked at */
 	_Atomic uint32_t shown_after[SHOWN_AFTER_STEPS];
-	int path_said, path_seen, path_seen_seconds;
+	int path_seen_seconds;
 	/* each queued image's frame's input time (host_render_stream_frame_input) */
 	uint64_t frame_input[PRESENT_IMAGES];
 	uint64_t frame_ready[PRESENT_IMAGES];
@@ -1599,49 +1593,29 @@ static void present_path_reasons(char *text, size_t size)
 }
 #endif
 
-/* (the link's thread, with the latency line) whether the game's frames go
-to the display directly or are composited by the window server first (a
-refresh later, at the window server's next frame), as measured: from the
-presentation's GPU work done to on screen, a frame presented out of sync
-with the display (vsync off, displaySyncEnabled NO) is shown at once (well
-under a millisecond) when it goes directly, at the window server's next
-composite otherwise; one in sync (vsync or display.vrr on) at the
-display's next refresh, which with VRR follows it. No API says which. The
-path is logged as it changes (two seconds alike), with what may keep it
-from the direct path, so that a problem report's log has it. */
+/* (the link's thread, with the latency line, every few seconds) what the
+window has, as the frames are presented, that bears on whether macOS shows
+them directly or composites them first (present_path_reasons), logged as it
+changes. Whether it does, no API says, and a frame's time from drawn to on
+screen does not tell (with VRR on an M1 Max the Metal HUD said
+"Composited" while frames were on screen 6 ms after drawn): the Metal HUD
+(MTL_HUD_ENABLED=1) shows the system's answer. */
 static void present_path_note(double after_ms, uint32_t counted)
 {
-	BOOL synced = presentation.layer.displaySyncEnabled;
-	double period_ms = presentation.refresh_rate > 0.0f ? 1000.0 / presentation.refresh_rate : 16.7;
-	/* (in sync: within a refresh and a millisecond, the display's next
-	refresh; composited, a refresh more. At 117 frames a second with VRR,
-	direct frames measured 5 to 7.5 ms, composited ones 11) */
-	double direct_ms = synced ? period_ms + 1.0 : 2.0;
-	int path;
-
-	if (counted < 10 || after_ms < 0.0)
+	(void)after_ms;
+	if (counted < 10 || ++presentation.path_seen_seconds % 4)
 		return;
-	path = after_ms <= direct_ms ? PATH_DIRECT : PATH_COMPOSITED;
-	if (path != presentation.path_seen)
-	{
-		presentation.path_seen = path;
-		presentation.path_seen_seconds = 0;
-	}
-	if (++presentation.path_seen_seconds < 2 || path == presentation.path_said)
-		return;
-	presentation.path_said = path;
-#if TARGET_OS_IPHONE
-	host_logf(HOST_LOG_INFO, "metal: the frames %s (on screen %.1f ms after drawn, the median of %u)",
-		path == PATH_DIRECT ? "go to the display directly" : "are composited", after_ms, counted);
-#else
+#if !TARGET_OS_IPHONE
 	dispatch_async(dispatch_get_main_queue(), ^{
+		static char said[512];
 		char reasons[512];
 
 		present_path_reasons(reasons, sizeof(reasons));
-		host_logf(path == PATH_DIRECT ? HOST_LOG_INFO : HOST_LOG_WARN, "metal: the frames %s (on screen %.1f ms after "
-			"drawn, the median of %u, %s): %s", path == PATH_DIRECT ? "go to the display directly" :
-			"are composited by the window server, a refresh later", after_ms, counted, synced ?
-			"in sync with the display" : "out of sync", reasons);
+		if (!strcmp(reasons, said))
+			return;
+		memcpy(said, reasons, sizeof(said));
+		host_logf(HOST_LOG_INFO, "metal: the window's presentation (the Metal HUD, MTL_HUD_ENABLED=1, says whether "
+			"macOS shows it directly or composites it): %s", reasons);
 	});
 #endif
 }
