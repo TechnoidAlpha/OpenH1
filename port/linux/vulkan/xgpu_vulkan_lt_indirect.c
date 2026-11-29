@@ -508,7 +508,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	indirect_parameters(frame, parameters);
 	indirect.phase = (int)(indirect.frames & 3);
 	xgpu_vulkan_pass_owner("LIGHT TRANSPORT");
-	/* 0: a live level's cache warmed where it starts again */
+	/* 0: a live level's cache warmed where it starts again. Each pass is a
+	submission of its own (the frame's work before it the one before): the
+	warm-up is INDIRECT_WARM whole bounces at the reset's rays, several
+	times a frame's work, and in one submission it outlasted the kernel's
+	job timeout on a slower GPU (amdgpu's 2 s: 7 x 280-390 ms at 720p on
+	an integrated Radeon), which reports it as the device lost. Split, no
+	job carries more than one bounce and its resolve */
 	if (frame->live && indirect.cache && (reset || !indirect.cache_valid))
 	{
 		int pass;
@@ -520,6 +526,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			struct xgpu_vulkan_image *resolve[6] = { frame->inputs, indirect.caches[indirect.cache_current], NULL,
 				frame->guides, NULL, indirect.bounce };
 
+			xgpu_vulkan_fence();
 			indirect_pass(indirect.bounce, half, frame, INDIRECT_BOUNCE | INDIRECT_RESET, frame->cap, bounce,
 				&indirect.wide, parameters);
 			resolve[1] = indirect.caches[indirect.cache_current];
@@ -528,6 +535,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			indirect.cache_current ^= 1;
 			indirect.cache_valid = 1;
 		}
+		xgpu_vulkan_fence();
 	}
 	/* 1, 2: the bounce and the reflections' rays (the last frame's cache) */
 	{
