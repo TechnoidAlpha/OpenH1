@@ -1468,11 +1468,20 @@ static const struct config_setting config_settings[] =
 	{ "input.left_stick_dead_zone", _config_integer, "-1", "HALO_LEFT_STICK_DEAD_ZONE", _environment_value, _platform_all,
 		"How far the controller's left stick moves before it moves the player,\n"
 		"in percent of its travel (0 to 50): lower for finer control, higher for\n"
-		"a worn stick that drifts; -1 for the game's own (27%). On Android, the\n"
-		"touch controls' stick too.", _scope_player },
+		"a worn stick that drifts; -1 for the game's own (27%); -2, STICK TEST,\n"
+		"the stick's tested dead zone (input.left_stick_tested_dead_zone), 24%\n"
+		"before the Stick Test has measured it. On Android, the touch controls'\n"
+		"stick too.", _scope_player },
 	{ "input.right_stick_dead_zone", _config_integer, "-1", "HALO_RIGHT_STICK_DEAD_ZONE", _environment_value, _platform_all,
 		"How far the controller's right stick moves before it turns the view, in\n"
-		"percent of its travel (0 to 50); -1 for the game's own (27%).", _scope_player },
+		"percent of its travel (0 to 50); -1 for the game's own (27%); -2, STICK\n"
+		"TEST, the stick's tested dead zone (27% untested).", _scope_player },
+	{ "input.left_stick_tested_dead_zone", _config_integer, "-1", NULL, _environment_value, _platform_all,
+		"The left stick's own dead zone, in percent (0 to 50), which the Stick\n"
+		"Test keeps from its drift at rest: input.left_stick_dead_zone's -2,\n"
+		"STICK TEST; -1 not tested yet.", _scope_player },
+	{ "input.right_stick_tested_dead_zone", _config_integer, "-1", NULL, _environment_value, _platform_all,
+		"The same for the right stick (input.right_stick_dead_zone's -2).", _scope_player },
 	{ "input.left_stick_outer_dead_zone", _config_integer, "0", "HALO_LEFT_STICK_OUTER_DEAD_ZONE", _environment_value,
 		_platform_all,
 		"How much of the controller's left stick's travel at its rim reads as a\n"

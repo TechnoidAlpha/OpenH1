@@ -586,6 +586,13 @@ percentages (input.left_stick_dead_zone and input.left_stick_outer_dead_zone,
 or the right's): halo_stick_dead_range's and halo_stick_live_range's
 (port/linux/src/xinput_sdl.c) */
 void halo_stick_ranges(long percent, long outer, short *dead_range, short *live_range);
+/* a local player's (0 to 3; -1 config.toml's) stick's dead zone setting as
+the game takes it, in percent (below 0: the game's own): -2, STICK TEST, the
+stick's tested dead zone; and the dead zone the Stick Test suggests for a
+stick's drift at rest, of 32767 (port/linux/src/stick_dead_zone.inc,
+xinput_sdl.c) */
+long halo_stick_dead_zone_percent(int local_player, short stick, long setting);
+long halo_stick_dead_zone_suggestion(long drift);
 /* a port's controller's own stick (0 the left, 1 the right) as last read, as
 XInput has it (up positive): never the keyboard's, the touch controls' or the
 scripted player's, which its reading merges in; none without a controller

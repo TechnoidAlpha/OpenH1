@@ -696,6 +696,9 @@ KEYBOARD_LAYOUTS = [("AUTO", "auto"), ("QWERTY", "qwerty"), ("AZERTY", "azerty")
 # input.rumble_strength's: the motors' strength, in percent
 RUMBLE_STRENGTHS = [(f"{percent}%", str(percent)) for percent in range(0, 101, 10)]
 STICK_DEAD_ZONES = [("DEFAULT (27%)", "-1")] + [(f"{percent}%", str(percent)) for percent in range(0, 51, 5)]
+# (with the GOAT menus, STICK TEST, -2: the stick's own, kept by the Stick Test
+# from its drift at rest; port/linux/src/stick_dead_zone.inc)
+STICK_DEAD_ZONES_TESTED = STICK_DEAD_ZONES[:1] + [("STICK TEST", "-2")] + STICK_DEAD_ZONES[1:]
 # input.left_stick_outer_dead_zone's and right's: the part of the travel at
 # the rim read as full (none, the game's own: full only at the rim)
 STICK_OUTER_DEAD_ZONES = [("NONE", "0")] + [(f"{percent}%", str(percent)) for percent in range(5, 31, 5)]
@@ -2035,12 +2038,25 @@ PAGES = {
             ("LEFT STICK", "input.left_stick_dead_zone", STICK_DEAD_ZONES,
              "How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start "
              "walking sooner. Default is the game's own, 27%.|The touch controls' stick too.", None),
+            # (with the GOAT menus, in its place: STICK TEST among the choices)
+            ("LEFT STICK", "input.left_stick_dead_zone", STICK_DEAD_ZONES_TESTED,
+             "How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start "
+             "walking sooner. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from "
+             "the stick's drift (24% before it has).|The touch controls' stick too.", None, "left_stick_dead_zone_tested"),
             ("RIGHT STICK", "input.right_stick_dead_zone", STICK_DEAD_ZONES,
              "How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for "
              "finer aim. Default is the game's own, 27%.", None),
+            ("RIGHT STICK", "input.right_stick_dead_zone", STICK_DEAD_ZONES_TESTED,
+             "How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for "
+             "finer aim. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from the "
+             "stick's drift (27% before it has).", None, "right_stick_dead_zone_tested"),
             ("STICK TEST ›", None, STICK_TEST,
              "See what each stick reads, and what the game takes from it with the dead zones and shape set here: "
-             "find a stick's drift, then set its dead zone just past it.", None),
+             "find a stick's drift, then set its dead zone just past it.", None, "stick_test"),
+            ("STICK TEST ›", None, STICK_TEST,
+             "See what each stick reads, and what the game takes from it with the dead zones and shape set here: "
+             "find a stick's drift, then set its dead zone just past it, or to STICK TEST, which keeps it. Turn a stick "
+             "round its edge to see how far its middle is off.", None, "stick_test_tested"),
             (SECTION, "OUTER DEAD ZONES"),
             ("LEFT STICK", "input.left_stick_outer_dead_zone", STICK_OUTER_DEAD_ZONES,
              "How much of the left stick's travel at its edge counts as a full push. Raise it for a worn stick "
@@ -2460,9 +2476,11 @@ SETTINGS_SEARCH_WORDS = {
             "look_dead_zone_shape"],
     "acceleration": ["look_acceleration_strength", "look_acceleration_time", "aim_style",
                      "modern_aim_acceleration_angle", "modern_aim_acceleration_threshold"],
-    "deadzone": ["stick_settings", "left_stick_dead_zone", "right_stick_dead_zone", "left_stick_outer_dead_zone",
-                 "right_stick_outer_dead_zone", "look_dead_zone_shape", "stick_test"],
-    "drift": ["stick_test", "left_stick_dead_zone", "right_stick_dead_zone"],
+    "deadzone": ["stick_settings", "left_stick_dead_zone", "right_stick_dead_zone", "left_stick_dead_zone_tested",
+                 "right_stick_dead_zone_tested", "left_stick_outer_dead_zone",
+                 "right_stick_outer_dead_zone", "look_dead_zone_shape", "stick_test", "stick_test_tested"],
+    "drift": ["stick_test", "left_stick_dead_zone", "right_stick_dead_zone", "stick_test_tested",
+              "left_stick_dead_zone_tested", "right_stick_dead_zone_tested"],
     "rumble": ["vibration", "rumble_strength"], "haptics": ["rumble_strength", "trigger_resistance"],
     "dualsense": ["trigger_resistance"], "adaptive": ["trigger_resistance"],
     "keybinds": ["key_bindings"], "keys": ["key_bindings"],
@@ -2958,7 +2976,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "about_copy", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -2991,6 +3009,12 @@ SETTINGS_ROW_WHEN = {
     # (a row a GOAT feature adds to a stock page: shown only with the GOAT
     # menus, settings_condition_term's goat_menus)
     "monitor": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus; the stock row, in the same
+    # place, without them)
+    "left_stick_dead_zone": "!goat_menus", "left_stick_dead_zone_tested": "goat_menus",
+    "right_stick_dead_zone": "!goat_menus", "right_stick_dead_zone_tested": "goat_menus",
+    "stick_test": "!goat_menus", "stick_test_tested": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
