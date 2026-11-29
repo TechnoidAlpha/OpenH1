@@ -129,7 +129,21 @@ def notices(platform: str) -> List[Tuple[Path, str]]:
         # master servers' lists and a dedicated server's API, in every
         # build, whose MIT license asks copies to carry its notice
         (ROOT / "port/third_party/jsmn/LICENSE", "jsmn-LICENSE.txt"),
+        # the post-processing's SMAA (port/third_party/smaa: Vulkan's and
+        # Metal's anti-aliasing passes, compiled into every build), and the
+        # settings file's TOML parser (port/third_party/tomlc17), in every
+        # build, whose MIT licenses ask copies to carry their notices
+        (ROOT / "port/third_party/smaa/LICENSE", "smaa-LICENSE.txt"),
+        (ROOT / "port/third_party/tomlc17/LICENSE", "tomlc17-LICENSE.txt"),
     ]
+    if platform in ("windows", "android") or platform.startswith("linux"):
+        # display.temporal_aa "fsr"'s passes (port/third_party/fidelityfx-fsr3,
+        # in the Vulkan builds) and musl's C library (the Windows and Linux
+        # guests link the release configure downloads, Android its maths,
+        # port/third_party/musl-math, whose COPYRIGHT is the same), whose MIT
+        # licenses ask copies to carry their notices
+        pairs.append((ROOT / "port/third_party/fidelityfx-fsr3/LICENSE.txt", "fidelityfx-fsr3-LICENSE.txt"))
+        pairs.append((ROOT / "port/third_party/musl-math/COPYRIGHT", "musl-COPYRIGHT.txt"))
     if platform.startswith("linux") or platform in ("macos", "ios", "android"):
         # the self-updater's and the master servers' TLS
         # (port/third_party/mbedtls: posix_update.c, in the Linux, Apple and

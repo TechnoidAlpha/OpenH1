@@ -417,6 +417,10 @@ picture, the line, the words for no rows) -->
 	<!-- Settings' GAME DATA (screens/game_data.xml, as Mods' GAME DATA › opens it: port/linux/src/game_data_page.c),
 	pausing the game as Settings' pages do -->
 	<widget name="screens/game_data" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<!-- Settings' LICENSES (screens/licenses.xml, as PROFILES' ABOUT's LICENSES › opens it, and a license's text,
+	screens/license_text.xml, as its READ opens it: port/linux/src/licenses_page.c), pausing the game as Settings' pages do -->
+	<widget name="screens/licenses" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<widget name="screens/license_text" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
 	<!-- the question of a controller layout's bindings (screens/layout_bindings.xml, as Controller Layouts' ITS
 	BINDINGS opens it), a pop-up -->
 	<widget name="screens/layout_bindings" width="640" height="480" flags="pass_unhandled_to_focused_child"/>

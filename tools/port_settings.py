@@ -827,6 +827,9 @@ DLSS_ADDON = "screens/dlss_addon"
 # screens/game_data.xml): the maps' sources, each its state, ADD and OPEN
 # FOLDER, the copies run in the game
 GAME_DATA = "screens/game_data"
+# Settings' LICENSES (port/linux/src/licenses_page.c, port/assets/menus/
+# screens/licenses.xml)
+LICENSES = "screens/licenses"
 # input.gyro_sensitivity's: the view's degrees for each degree the controller turns
 GYRO_SENSITIVITY = Slider(0.25, 8.0, 0.05, 0.05, 20.0)
 # input.gyro_smoothing's strengths (gyro_aim.c's gyro_aim_smoothing)
@@ -1334,6 +1337,10 @@ PAGES = {
             ("GOAT H1", None, None,
              "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 "
              "is a free fan project.", None, "about"),
+            # (port/linux/src/licenses_page.c: this build's)
+            ("LICENSES ›", None, LICENSES,
+             "GOAT H1's license and those of the software and fonts this build carries, each to read in full.",
+             None, "licenses"),
         ],
     },
     # (port/linux/game/mods.c: this machine's, every profile's; MANAGE MODS
@@ -2956,6 +2963,7 @@ SETTINGS_ROW_WHEN = {
     "safe_graphics_offer": "goat_menus",
     "perf_overlay_corner": "goat_menus",
     "safe_area": "goat_menus",
+    "licenses": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",

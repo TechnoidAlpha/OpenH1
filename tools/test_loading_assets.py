@@ -36,7 +36,7 @@ def test_loading_embedding(tmp_path, monkeypatch, present):
     # Use the generated declarations after preprocessing; a source-text
     # search alone misses guard mistakes.
     for name in ("hud_hires.h", "text_hires.h", "menu_files.h", "menu_pictures.h", "embedded_assets.h",
-                 "lt_emitters_assets.h", "hd_effects.h", "mcc_import_bake.h"):
+                 "lt_emitters_assets.h", "hd_effects.h", "mcc_import_bake.h", "licenses_page.h"):
         (tmp_path / name).write_text("")
     result = subprocess.run([compiler, "-E", "-P", "-I", str(tmp_path), str(output)],
                             check=True, capture_output=True, text=True).stdout
