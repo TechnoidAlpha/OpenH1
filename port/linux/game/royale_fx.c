@@ -292,6 +292,25 @@ static boolean royale_fx_local_unit_position(
 	return TRUE;
 }
 
+/* (Glassed's) a local player in the gulag or its line: its cove may be
+burning, but they hear nothing of the fire (until stage 3 moves the gulag
+indoors) */
+static boolean royale_fx_glassed_gulag(
+	void)
+{
+	short local_player_index;
+
+	if (!royale_glassed())
+		return FALSE;
+	for (local_player_index = local_player_get_next(NONE); local_player_index != NONE;
+		local_player_index = local_player_get_next(local_player_index))
+	{
+		if (royale_player_state(local_player_get_player_index(local_player_index)) == ROYALE_PLAYER_GULAG)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* a shake on a local player's screen (the damage effect's camera shake and
 rumble, without its flash) */
 static void royale_fx_shake(
@@ -504,7 +523,7 @@ static void royale_fx_rumble_tick(
 		if (royale_fx_local_unit_position(local_player_index, &position))
 			nearest = MIN(nearest, royale_fx_distance_ahead(&position));
 	}
-	if (nearest >= 1.0e8f)
+	if (nearest >= 1.0e8f && !royale_fx_glassed_gulag())
 	{
 		/* (no one standing: from the camera, if the beam runs) */
 		nearest = royale_beam_front() > 0.0f ? royale_fx_distance_ahead(&render.camera.position) : 1.0e9f;
@@ -763,21 +782,45 @@ static void royale_fx_render_ship(
 	real line_length, scale;
 	short node_index, function_index;
 
-	if (royale_fx.ship_model == NONE || !royale_fx_front_line(&a, &b, &safe))
+	if (royale_fx.ship_model == NONE)
 		return;
+	if (royale_beam_ring_point(&a))
+	{
+		/* (a ring's: over the beam's point, broadside to the island, as long
+		as a line's across the play area's narrow way) */
+		real_vector2d in;
+		real length;
+
+		in.i = 0.5f * (royale_fx.bounds.minimum.x + royale_fx.bounds.maximum.x) - a.x;
+		in.j = 0.5f * (royale_fx.bounds.minimum.y + royale_fx.bounds.maximum.y) - a.y;
+		length = sqrtf(in.i * in.i + in.j * in.j);
+		if (length < 1.0f)
+			return;
+		line_length = MIN(royale_fx.bounds.maximum.x - royale_fx.bounds.minimum.x,
+			royale_fx.bounds.maximum.y - royale_fx.bounds.minimum.y);
+		position.x = a.x;
+		position.y = a.y;
+		forward.i = -in.j / length;
+		forward.j = in.i / length;
+	}
+	else
+	{
+		if (!royale_fx_front_line(&a, &b, &safe))
+			return;
+		line_length = sqrtf((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+		/* (over the middle of the front, a little over the glassed side) */
+		position.x = 0.5f * (a.x + b.x) - safe.i * ROYALE_FX_SHIP_BEHIND;
+		position.y = 0.5f * (a.y + b.y) - safe.j * ROYALE_FX_SHIP_BEHIND;
+		forward.i = line_length >= 1.0f ? (b.x - a.x) / line_length : 0.0f;
+		forward.j = line_length >= 1.0f ? (b.y - a.y) / line_length : 0.0f;
+	}
 	model = model_definition_get(royale_fx.ship_model);
 	if (model->nodes.count <= 0 || model->nodes.count > MAXIMUM_NODES_PER_MODEL)
 		return;
-	line_length = sqrtf((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
 	if (line_length < 1.0f)
 		return;
-	/* (over the middle of the front, a little over the glassed side, slowly
-	swaying) */
-	position.x = 0.5f * (a.x + b.x) - safe.i * ROYALE_FX_SHIP_BEHIND;
-	position.y = 0.5f * (a.y + b.y) - safe.j * ROYALE_FX_SHIP_BEHIND;
+	/* (slowly swaying) */
 	position.z = royale_fx.bounds.maximum.z + ROYALE_FX_SHIP_HEIGHT + 4.0f * sinf(seconds * 0.35f);
-	forward.i = (b.x - a.x) / line_length;
-	forward.j = (b.y - a.y) / line_length;
 	forward.k = 0.0f;
 	up = *global_up3d;
 	scale = ROYALE_FX_SHIP_LENGTH_SHARE * 0.5f * line_length / MAX(royale_fx.ship_radius, 1.0f);

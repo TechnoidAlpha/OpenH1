@@ -95,6 +95,8 @@ enum
 #define ROYALE_HUD_TIMER_SCALE 2.0f
 /* the countdown flashes under this */
 #define ROYALE_HUD_BEAM_FLASH_SECONDS 10
+/* (a ring's) THE GULAG IS CLOSED shows this long once its surge starts */
+#define ROYALE_HUD_GULAG_CLOSED_SECONDS 5.0f
 
 static struct
 {
@@ -794,7 +796,17 @@ static void royale_hud_draw_beam(
 		rectangle2d colon;
 
 		label = royale_hud_text_color(0.9f);
-		royale_hud_text(&bounds, 2, L"BEAM MOVES IN", &label);
+		if (beam.surges)
+		{
+			/* (a ring's: the countdown is to its next surge) */
+			wchar_t text[32];
+
+			usnprintf(text, NUMBEROF(text) - 1, L"SURGE %d IN", beam.surge);
+			text[NUMBEROF(text) - 1] = 0;
+			royale_hud_text(&bounds, 2, text, &label);
+		}
+		else
+			royale_hud_text(&bounds, 2, L"BEAM MOVES IN", &label);
 		/* (M:SS centered: the minute left of the colon, the seconds right) */
 		royale_hud_number_at(local_player_index, (short)(center_x + digit / 2), top_y, (short)MIN(left / 60, 9), 1,
 			ROYALE_HUD_NUMBER_LEADING_ZEROS, colors, flash, 0, ROYALE_HUD_TIMER_SCALE);
@@ -810,7 +822,28 @@ static void royale_hud_draw_beam(
 	else if (beam.moving)
 	{
 		label = royale_hud_flash_color(royale_hud_timer_colors(TRUE), TRUE, 0);
-		royale_hud_text(&bounds, 2, L"BEAM MOVING", &label);
+		if (beam.surges)
+		{
+			wchar_t text[32];
+
+			usnprintf(text, NUMBEROF(text) - 1, L"SURGE %d OF %d", beam.surge, beam.surges);
+			text[NUMBEROF(text) - 1] = 0;
+			royale_hud_text(&bounds, 2, text, &label);
+		}
+		else
+			royale_hud_text(&bounds, 2, L"BEAM MOVING", &label);
+	}
+	/* (a ring's) the gulag shut by its surge: said for a few seconds, where
+	the countdown's digits would be */
+	if (beam.gulag_closed_ticks != NONE && !beam.holding &&
+		beam.gulag_closed_ticks < (long)(ROYALE_HUD_GULAG_CLOSED_SECONDS * beam.ticks_per_second))
+	{
+		rectangle2d closed = bounds;
+
+		closed.y0 = top_y;
+		closed.y1 = (short)(top_y + line);
+		label = royale_hud_flash_color(royale_hud_timer_colors(TRUE), TRUE, 0);
+		royale_hud_text(&closed, 2, L"THE GULAG IS CLOSED", &label);
 	}
 
 	/* the warning: flashing as the HUD's alarms do, the way to safety as a
