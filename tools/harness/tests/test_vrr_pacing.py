@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run
 
 SOURCE = "port/linux/src/frame_pacing.h"
-CASES = ["cap", "gpu", "game"]
+CASES = ["cap", "gpu", "gpu-off", "game"]
 
 # a fault in the code under test and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -24,6 +24,10 @@ NEGATIVE_CONTROLS = {
     "at-once": (("return free > (uint64_t)lead ? free - (uint64_t)lead : 0;", "return 0;"), "gpu"),
     # the lead not corrected by the frame's own wait on the GPU: the prediction's error is the frames' wait there
     "unmeasured": (("return (int64_t)(free - start) - wait;", "return (int64_t)(free - start);"), "gpu"),
+    # low latency on given the most of the last frames' leads: each frame still waits the frames' spread on the GPU
+    "on-the-most": (("	if (last)\n", "	if (0)\n"), "gpu"),
+    # low latency off given the last frame's: the GPU left idle, frames lost
+    "off-the-last": (("	if (last)\n", "	if (1)\n"), "gpu-off"),
 }
 
 

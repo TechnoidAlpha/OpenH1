@@ -125,6 +125,11 @@ void xgpu_vulkan_dlss_destroy(void)
 {
 }
 
+void host_render_stream_variable_latency(int least)
+{
+	(void)least;
+}
+
 void host_render_stream_frames_ahead(int frames)
 {
 	(void)frames;

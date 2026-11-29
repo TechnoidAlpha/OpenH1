@@ -1565,6 +1565,15 @@ static struct
 	(0: not known); and when each of the last frames was handed to it, and
 	its input read, by its number (as frames_submitted counts it) */
 	struct frame_pacing_leads leads;
+	/* (VRR's) the lead given: the last frame's (display.low_latency on and
+	auto, 1: the least latency) or the most of the last (off, 0: the most
+	frames), host_render_stream_variable_latency; the frames' waits on the
+	GPU since the last line of the log, its start (0: none yet), and the
+	line ready for the game's thread to write (waits_told) */
+	int variable_last;
+	struct frame_pacing_waits waits, waits_told;
+	uint64_t waits_since;
+	int waits_ready;
 	struct frame_pacing_gpu gpu_times;
 	uint64_t gpu_done;
 	struct
@@ -1602,6 +1611,7 @@ static struct
 	uint64_t calls_run;
 } render =
 {
+	.variable_last = 1,
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.blocked_lock = PTHREAD_MUTEX_INITIALIZER,
 	.work = PTHREAD_COND_INITIALIZER,
@@ -1677,8 +1687,21 @@ static void fence_account(const struct fence_entry *entry)
 		if (handed && entry->frames == 1 && render.gpu_done && render.handed[frame % 8].input &&
 			render.targets[frame % 8].frame == frame && render.targets[frame % 8].free)
 		{
+			int64_t wait = (int64_t)(render.gpu_done - render.handed[frame % 8].time);
+
 			frame_pacing_lead_add(&render.leads, frame_pacing_variable_lead(render.targets[frame % 8].free,
-				render.handed[frame % 8].input, (int64_t)(render.gpu_done - render.handed[frame % 8].time)));
+				render.handed[frame % 8].input, wait));
+			/* (the log's line each second: host_render_stream_submit writes it) */
+			frame_pacing_wait_add(&render.waits, wait);
+			if (!render.waits_since)
+				render.waits_since = now;
+			else if (now - render.waits_since >= 1000000000ull && !render.waits_ready)
+			{
+				render.waits_told = render.waits;
+				render.waits_ready = 1;
+				memset(&render.waits, 0, sizeof(render.waits));
+				render.waits_since = now;
+			}
 		}
 		if (handed && render.handed[frame % 8].time > start)
 			start = render.handed[frame % 8].time;
@@ -2069,6 +2092,9 @@ int host_render_stream_open(uint32_t ring_address)
 	render.submitted_at_open = ring->frames_submitted;
 	render.gpu_done = 0;
 	memset(&render.leads, 0, sizeof(render.leads));
+	memset(&render.waits, 0, sizeof(render.waits));
+	render.waits_since = 0;
+	render.waits_ready = 0;
 	memset(&render.gpu_times, 0, sizeof(render.gpu_times));
 	memset(render.handed, 0, sizeof(render.handed));
 	memset(render.targets, 0, sizeof(render.targets));
@@ -2143,6 +2169,13 @@ void host_render_stream_display_paced(int paced)
 uint64_t host_render_stream_frame_input(void)
 {
 	return render.decoder ? render.decoder->frame_input : 0;
+}
+
+void host_render_stream_variable_latency(int least)
+{
+	pthread_mutex_lock(&render.lock);
+	render.variable_last = least ? 1 : 0;
+	pthread_mutex_unlock(&render.lock);
 }
 
 void host_render_stream_frames_ahead(int frames)
@@ -2391,7 +2424,8 @@ static void display_wait(uint64_t *start)
 		render.targets[next % 8].frame = next;
 		render.targets[next % 8].target = 0;
 		render.targets[next % 8].free = gpu_free;
-		start_time = frame_pacing_lead(&render.leads, &lead) ? frame_pacing_variable_start_time(gpu_free, lead +
+		start_time = frame_pacing_lead(&render.leads, render.variable_last, &lead) ?
+			frame_pacing_variable_start_time(gpu_free, lead +
 			(int64_t)(extra < FRAME_PACING_WAIT_MAXIMUM_NS ? extra : FRAME_PACING_WAIT_MAXIMUM_NS)) : 0;
 		/* (no longer than the longest wait for the display: a GPU that
 		stopped says nothing more) */
@@ -2534,6 +2568,23 @@ void host_render_stream_submit(uint32_t flags)
 		}
 	}
 	guest_waited(start);
+	/* (VRR's: the frames' waits on the GPU in the last second, written
+	here, on the game's thread, outside the lock) */
+	if (render.waits_ready)
+	{
+		struct frame_pacing_waits waits = render.waits_told;
+		int last = render.variable_last;
+
+		render.waits_ready = 0;
+		pthread_mutex_unlock(&render.lock);
+		if (waits.frames)
+			host_logf(HOST_LOG_INFO, "render stream: VRR pacing: %u frames; %u waited on the GPU behind the frame "
+				"before, %.2f ms a frame on average, %.2f ms the most; the GPU idle %.2f ms a frame before the others; "
+				"lead %s", waits.frames, waits.waited_frames, (double)waits.waited / waits.frames / 1e6,
+				(double)waits.most / 1e6, (double)waits.idle / waits.frames / 1e6,
+				last ? "the last frame's (low latency on)" : "the most of the last frames' (low latency off)");
+		return;
+	}
 	pthread_mutex_unlock(&render.lock);
 }
 

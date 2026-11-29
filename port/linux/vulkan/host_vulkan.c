@@ -457,7 +457,8 @@ static void vulkan_exiting(void *context)
 debug.gpu_validation (or debug.gl_debug) */
 #define DEBUG_STATISTICS 1
 #define DEBUG_VALIDATION 2
-/* and display.low_latency's: on, off (neither: auto); display.vrr's VRR on */
+/* and display.low_latency's: on, off (neither: auto); display.vrr's VRR on
+(with LOW_LATENCY_OFF too where display.low_latency is off) */
 #define LOW_LATENCY_ON 4
 #define LOW_LATENCY_OFF 8
 #define VRR_ON 16
@@ -731,7 +732,8 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 		if (object != vulkan_window)
 			return 0;
 		xgpu_vulkan_window_interval(interval);
-		xgpu_vulkan_window_low_latency(debug & VRR_ON ? 3 : debug & LOW_LATENCY_ON ? 1 : debug & LOW_LATENCY_OFF ? 2 : 0);
+		xgpu_vulkan_window_low_latency(debug & VRR_ON ? (debug & LOW_LATENCY_OFF ? 4 : 3) : debug & LOW_LATENCY_ON ? 1 :
+			debug & LOW_LATENCY_OFF ? 2 : 0);
 		return 1;
 	}
 	if (getenv("HALO_VULKAN_STATS"))
@@ -791,7 +793,8 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 		host_logf(HOST_LOG_INFO, "vulkan: the window is not one SDL draws with Vulkan: its frames are not shown");
 	}
 	options.interval = interval;
-	options.low_latency = debug & VRR_ON ? 3 : debug & LOW_LATENCY_ON ? 1 : debug & LOW_LATENCY_OFF ? 2 : 0;
+	options.low_latency = debug & VRR_ON ? (debug & LOW_LATENCY_OFF ? 4 : 3) : debug & LOW_LATENCY_ON ? 1 :
+		debug & LOW_LATENCY_OFF ? 2 : 0;
 	{
 		static const VkPresentModeKHR modes[] = { VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
 			VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR };

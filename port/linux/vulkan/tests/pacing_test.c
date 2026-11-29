@@ -47,6 +47,11 @@ void host_render_stream_display_paced(int paced)
 	paced_calls++;
 }
 
+void host_render_stream_variable_latency(int least)
+{
+	(void)least;
+}
+
 void host_render_stream_frames_ahead(int frames)
 {
 	(void)frames;
