@@ -606,6 +606,11 @@ static const struct config_setting config_settings[] =
 		"With GOAT H1's menus (display.goat_menus): how many times a second a\n"
 		"held stick, or a held D-pad on the stock-drawn screens, repeats after\n"
 		"input.menu_repeat_delay (2 to 30). Off, the stock repeats." },
+	{ "display.safe_area", _config_integer, "100", "HALO_SAFE_AREA", _environment_value, _platform_all,
+		"The part of the screen, in percent of its width and height (85 to 100), that the menus and\n"
+		"the HUD keep inside, for a TV that cuts off its picture's edges\n"
+		"(overscan). 100 (the default) is the whole screen; 90 a TV's usual\n"
+		"safe area." },
 	{ "display.menu_language", _config_string, "\"maps\"", "HALO_MENU_LANGUAGE", _environment_value, _platform_all,
 		"The PC menus' language: \"maps\" for the language of the Custom Edition\n"
 		"whose loc.map is in custom_maps (as that edition shows them; English\n"

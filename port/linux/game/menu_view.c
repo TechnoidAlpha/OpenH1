@@ -30,6 +30,13 @@ which the pointer's position is read back through), its top the screen's
 offset down. The pointer's targets, noted as the first player's screen is
 drawn, are in the canvas's units, and the pointer is read back through the
 same view (halo_screen_ui_pointer_view).
+
+A view's screens keep inside its safe rectangle
+(display.safe_area, safe_area.inc: the view cut down to the screen inset 5%
+each side at 90%, a TV's safe area): they are fitted into it as a split
+screen's into its view, their canvas still the whole view, so a fill that
+covers the screen still reaches its edges (menu_view_safe_area). At 100%,
+the default, the whole screen's view is drawn as it always has been.
 */
 
 #include "cseries.h"
@@ -45,6 +52,8 @@ same view (halo_screen_ui_pointer_view).
 #include <math.h>
 #include <string.h>
 
+#include "safe_area.inc"
+
 /* tag_groups.c's */
 char *tag_get_name(long tag_index);
 /* port/linux/src/d3d8_device.c's */
@@ -53,6 +62,8 @@ void halo_screen_ui_offset_to(long offset);
 void halo_screen_ui_pointer_view(int set, float x0, float y0, float scale, float left);
 /* menu_tags.c's */
 void ui_widget_port_wide_layout(long width);
+/* port_config.c's */
+long config_integer(char const *name);
 short ui_widget_port_wide_extra(void);
 short ui_widget_port_past_extra(void);
 short ui_widget_port_anchor_extra(void);
@@ -94,11 +105,71 @@ static void menu_view_design(struct widget_instance const *screen, rectangle2d c
 		*height = (short)(design->y1 - design->y0);
 }
 
+boolean menu_view_safe_area(rectangle2d const *window, rectangle2d *safe)
+{
+	long percent = safe_area_percent_of(config_integer("display.safe_area"));
+	long view[4], bounds[4];
+	boolean smaller;
+
+	*safe = *window;
+	if (percent >= SAFE_AREA_MAXIMUM)
+		return FALSE;
+	view[0] = window->x0;
+	view[1] = window->y0;
+	view[2] = window->x1;
+	view[3] = window->y1;
+	smaller = safe_area_bounds_of(halo_screen_width(), MENU_VIEW_HEIGHT, view, percent, bounds) != 0;
+	safe->x0 = (short)bounds[0];
+	safe->y0 = (short)bounds[1];
+	safe->x1 = (short)bounds[2];
+	safe->y1 = (short)bounds[3];
+	return smaller;
+}
+
+boolean menu_view_screen(rectangle2d *screen, rectangle2d *safe)
+{
+	rectangle2d window, bounds;
+	long view[4], safe_bounds[4];
+	struct safe_area_fit fit;
+
+	window.x0 = 0;
+	window.y0 = 0;
+	window.x1 = (short)halo_screen_width();
+	window.y1 = MENU_VIEW_HEIGHT;
+	if (!menu_view_safe_area(&window, &bounds))
+		return FALSE;
+	view[0] = window.x0;
+	view[1] = window.y0;
+	view[2] = window.x1;
+	view[3] = window.y1;
+	safe_bounds[0] = bounds.x0;
+	safe_bounds[1] = bounds.y0;
+	safe_bounds[2] = bounds.x1;
+	safe_bounds[3] = bounds.y1;
+	safe_area_fit_of(view, safe_bounds, MENU_VIEW_WIDTH, MENU_VIEW_HEIGHT, &fit);
+	/* (across in the design's units, its 0 the menus' (the centring moves
+	it, halo_screen_ui_offset_to); down from the canvas's top, where the
+	screen's offset puts what it draws) */
+	screen->x0 = (short)-fit.left;
+	screen->y0 = 0;
+	screen->x1 = (short)(fit.width - fit.left);
+	screen->y1 = (short)fit.height;
+	/* (the safe rectangle in those units, at the scale) */
+	safe->x0 = (short)(screen->x0 + safe_area_round(bounds.x0 / fit.scale));
+	safe->y0 = (short)safe_area_round(bounds.y0 / fit.scale);
+	safe->x1 = (short)(screen->x0 + safe_area_round(bounds.x1 / fit.scale));
+	safe->y1 = (short)safe_area_round(bounds.y1 / fit.scale);
+	return TRUE;
+}
+
 void menu_view_begin(struct widget_instance const *screen, rectangle2d const *design, rectangle2d const *window,
 	rectangle2d *clip, point2d *offset)
 {
 	long view_width = window->x1 - window->x0, view_height = window->y1 - window->y0;
-	real scale;
+	rectangle2d safe;
+	boolean safe_smaller = menu_view_safe_area(window, &safe);
+	long view[4], safe_bounds[4];
+	struct safe_area_fit fit;
 
 	offset->x = 0;
 	offset->y = 0;
@@ -108,7 +179,7 @@ void menu_view_begin(struct widget_instance const *screen, rectangle2d const *de
 	(ui_widget_port_anchor_extra), or the wide layout's
 	(ui_widget_port_wide_extra, and past 16:9 the menu engine's:
 	ui_widget_port_past_extra), not the menus' 0 */
-	if (view_width >= halo_screen_width() && view_height >= MENU_VIEW_HEIGHT)
+	if (view_width >= halo_screen_width() && view_height >= MENU_VIEW_HEIGHT && !safe_smaller)
 	{
 		clip->x0 = (short)-MAX(ui_widget_port_anchor_extra(),
 			(ui_widget_port_wide_extra() + ui_widget_port_past_extra() + 1) / 2);
@@ -119,19 +190,27 @@ void menu_view_begin(struct widget_instance const *screen, rectangle2d const *de
 			halo_screen_ui_pointer_view(FALSE, 0.0f, 0.0f, 1.0f, 0.0f);
 		return;
 	}
-	/* a split screen's: the screen scaled to fit it (no larger than it was
-	made), its canvas the view at that scale */
+	/* a split screen's, or one with a safe rectangle smaller than it: the
+	screen scaled to fit the safe rectangle (no larger than it was made),
+	centred in it, its canvas the view at that scale (safe_area.inc) */
 	menu_view_design(screen, design, &menu_view.design_width, &menu_view.design_height);
-	scale = MIN((real)view_width / menu_view.design_width, (real)view_height / menu_view.design_height);
-	scale = MIN(scale, 1.0f);
+	view[0] = window->x0;
+	view[1] = window->y0;
+	view[2] = window->x1;
+	view[3] = window->y1;
+	safe_bounds[0] = safe.x0;
+	safe_bounds[1] = safe.y0;
+	safe_bounds[2] = safe.x1;
+	safe_bounds[3] = safe.y1;
+	safe_area_fit_of(view, safe_bounds, menu_view.design_width, menu_view.design_height, &fit);
 	menu_view.fitted = TRUE;
-	menu_view.scale = scale;
-	menu_view.width = (short)floorf(view_width / scale + 0.5f);
-	menu_view.height = (short)floorf(view_height / scale + 0.5f);
-	menu_view.left = (short)((menu_view.width - menu_view.design_width) / 2);
-	menu_view.top = (short)((menu_view.height - menu_view.design_height) / 2);
-	/* (the port's screens laid out for the canvas's width) */
-	ui_widget_port_wide_layout(menu_view.width);
+	menu_view.scale = fit.scale;
+	menu_view.width = (short)fit.width;
+	menu_view.height = (short)fit.height;
+	menu_view.left = (short)fit.left;
+	menu_view.top = (short)fit.top;
+	/* (the port's screens laid out for the safe rectangle's width) */
+	ui_widget_port_wide_layout(fit.layout);
 	clip->x0 = (short)-menu_view.left;
 	clip->y0 = (short)-menu_view.top;
 	clip->x1 = (short)(menu_view.width - menu_view.left);
@@ -150,9 +229,9 @@ void menu_view_begin(struct widget_instance const *screen, rectangle2d const *de
 	global_window_parameters.camera.viewport_bounds = render.camera.viewport_bounds;
 	global_window_parameters.camera.window_bounds = render.camera.viewport_bounds;
 	/* (the design's 0 moved right by the canvas's left, at the scale) */
-	halo_screen_ui_offset_to((long)floorf(menu_view.left * scale + 0.5f));
+	halo_screen_ui_offset_to((long)floorf(menu_view.left * fit.scale + 0.5f));
 	if (screen && (screen->local_player_index == NONE || screen->local_player_index == 0))
-		halo_screen_ui_pointer_view(TRUE, window->x0, window->y0, scale, menu_view.left);
+		halo_screen_ui_pointer_view(TRUE, window->x0, window->y0, fit.scale, menu_view.left);
 }
 
 void menu_view_end(void)

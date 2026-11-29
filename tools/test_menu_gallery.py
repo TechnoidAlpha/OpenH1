@@ -154,6 +154,38 @@ def test_the_phones_safe_area_and_touch_targets():
         {"kind": "target", "widget": 2, "target": 0, "box": [0, 200, 400, 220]}, screen=screen), CONTROLLER)) == []
 
 
+def test_the_safe_areas_margins():
+    # PC (100%): the CE edge margin, 24 units in from each side and the title band's top at 17
+    pc = menu_gallery.VARIANTS["safe-16x9"]
+    found = menu_gallery.check_layout(layout(
+        text(1, "AT THE EDGE", (-104, 100, 0, 120), (-100, 100, -40, 118)),
+        text(2, "OVER THE TITLE BAND", (0, 8, 200, 28), (0, 10, 120, 26)),
+        text(3, "INSIDE", (0, 200, 200, 220), (0, 200, 60, 218)),
+        text(4, "THE FOOTER", (0, 455, 200, 475), (0, 458, 80, 474)),
+        {"kind": "glyph", "widget": 5, "key": True, "name": "Esc", "box": [-102, 455, -88, 470]}), pc)
+    assert checks(found) == ["edge-margin"] * 3
+    # the same on the default variant: none
+    assert checks(menu_gallery.check_layout(layout(
+        text(1, "AT THE EDGE", (-104, 100, 0, 120), (-100, 100, -40, 118))), KEYBOARD)) == []
+    # the TV preset (90%): the screen the menus are fitted into at 0.9 (852 wide: menu_view_screen's, across in
+    # the design's units, down from the canvas's top, the design's 0 at 27), 5% in from each edge (47.4 across,
+    # 26.65 down: -106.6 to 746.6, 26.65 to 506.35)
+    tv = menu_gallery.VARIANTS["safe-tv-16x9"]
+    fitted = (-154, 0, 794, 533)
+    found = menu_gallery.check_layout(layout(
+        text(1, "PAST THE SIDE", (-120, 100, 0, 120), (-118, 100, -40, 118), clip=fitted),
+        text(2, "THE DESIGN'S TOP", (0, 27, 200, 45), (0, 27, 60, 45), clip=fitted),
+        text(3, "THE DESIGN'S FOOT", (0, 489, 200, 507), (0, 489, 60, 506), clip=fitted),
+        text(4, "BELOW IT", (300, 497, 500, 517), (300, 497, 360, 511), clip=fitted),
+        {"kind": "glyph", "widget": 5, "key": False, "name": "a-button", "box": [740, 482, 752, 497]},
+        screen=fitted), tv)
+    assert checks(found) == ["tv-area"] * 3
+    assert all("the TV's safe area" in problem["message"] for problem in found)
+    # a screen at 100% on the TV preset's check: its wide layout's sides are past the TV's 5%
+    assert "tv-area" in checks(menu_gallery.check_layout(layout(
+        text(1, "WIDE", (-104, 100, 0, 120), (-100, 100, -40, 118))), tv))
+
+
 def test_the_page(tmp_path):
     screens = [menu_gallery.Screen("main_menu/a_screen", "main_menu.xml", "tools/ce_menus.py"),
                menu_gallery.Screen("main_menu/b_screen", "main_menu.xml", "tools/port_settings.py")]
