@@ -73,6 +73,10 @@ struct xgpu_metal_metalfx_frame
 	float jitter[2];
 	int reset, window;
 	float sharpness;
+	/* (the depth (D24S8) the destination's next pass has, the HUD's: RCAS
+	drawn with it attached, which it does not touch, so that pass goes on
+	from RCAS through the tone map into the HUD; 0 none) */
+	uint32_t destination_depth;
 };
 /* nonzero if it was drawn; the backend's state is the passes' afterwards */
 int xgpu_metal_metalfx_upscale(const struct xgpu_metal_metalfx_frame *frame);
