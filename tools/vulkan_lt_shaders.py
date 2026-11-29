@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Build the light-transport kernels for Vulkan (port/linux/vulkan/xgpu_vulkan_lt.c).
 
-Run with glslangValidator and spirv-val on PATH:
-    python3 tools/vulkan_lt_shaders.py
-It writes port/linux/vulkan/lt/xgpu_vulkan_lt_shaders.inc, the SPIR-V of the GLSL in port/linux/vulkan/lt/, which
-xgpu_vulkan_lt.c includes: the game needs no shader compiler. --check verifies that the checked-in file still matches.
+The build makes port/linux/vulkan/lt's SPIR-V (tools/vulkan_build.py: build/<build>/host/shared/lt/
+xgpu_vulkan_lt_shaders.inc, which xgpu_vulkan_lt.c includes: the game needs no shader compiler), so the file is not
+kept in the tree and parallel changes to the GLSL never clash on it:
+    python3 tools/vulkan_lt_shaders.py --out <file> [--depfile <file>] [--glslang <glslangValidator>]
+    python3 tools/vulkan_lt_shaders.py --check      # every kernel compiles (and passes spirv-val, when it is here)
+glslangValidator is the PATH's unless --glslang (configure.py's: the PATH's, else a pinned release it downloads,
+tools/vulkan_build.py's glslang_validator); spirv-val checks each kernel when it is on the PATH.
 
 The lighting at a reduced resolution (xgpu_vulkan_lt.c's lt_scaled): lt/scale.frag's DOWN and UP.
 E1/E2 (the flashlight's direct light, accumulated by count): lt/e1.vert, a triangle over the window, and lt/e1.frag.
@@ -19,7 +22,10 @@ The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again wit
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -27,7 +33,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "port/linux/vulkan/lt"
-OUTPUT = FOLDER / "xgpu_vulkan_lt_shaders.inc"
+# (the build's output, which the tree no longer keeps: a copy left beside the GLSL would be the one
+# xgpu_vulkan_lt.c's quoted include finds first)
+STALE = FOLDER / "xgpu_vulkan_lt_shaders.inc"
+DEFAULT_OUTPUT = ROOT / "build/lt/xgpu_vulkan_lt_shaders.inc"
+# (the compiler: --glslang, else GLSLANG_VALIDATOR, else the PATH's)
+GLSLANG = os.environ.get("GLSLANG_VALIDATOR") or "glslangValidator"
 # (the array's name, the source, its defines)
 KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", []),
            ("lt_denoise_gradient_spirv", "denoise_gradient.frag", []),
@@ -58,28 +69,35 @@ def kernel_name(source: str, defines=()) -> str:
     return source
 
 
-def spirv(source: Path, defines=()) -> bytes:
+def spirv(source: Path, defines=(), glslang=None) -> bytes:
+    """the kernel's SPIR-V; a GLSL error prints glslang's lines and raises CalledProcessError"""
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
-        subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines], "-o",
-                        str(output), str(source)], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(output)], check=True)
+        made = subprocess.run([glslang or GLSLANG, "-V", "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
+                               "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+        if made.returncode:
+            sys.stderr.write(made.stdout)
+            raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
+        if shutil.which("spirv-val"):
+            subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(output)], check=True)
         return output.read_bytes()
 
 
-def text() -> str:
+def text(glslang=None) -> str:
     lines = [
         "/*",
         "XGPU_VULKAN_LT_SHADERS.INC",
         "",
-        "Written by tools/vulkan_lt_shaders.py: the SPIR-V of the light-transport",
-        "kernels (xgpu_vulkan_lt.c) from the GLSL beside it. Change the GLSL, then run it.",
+        "Made by the build (tools/vulkan_lt_shaders.py): the SPIR-V of the light-transport",
+        "kernels (xgpu_vulkan_lt.c) from the GLSL in port/linux/vulkan/lt. Not kept in the tree.",
         "*/",
         "",
     ]
-    for name, source, defines in KERNELS:
-        words = spirv(FOLDER / source, defines)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), KERNELS))
+    for (name, _, _), words in zip(KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
@@ -88,18 +106,56 @@ def text() -> str:
     return "\n".join(lines)
 
 
+def depfile_text(output: str) -> str:
+    """the output's sources, for ninja: every GLSL file of the kernels' folder (the includes among them) and this
+    script (read when the build runs, so a new include is in the next build's list)"""
+    def escaped(path):
+        return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
+    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".glsl"))
+    # (the output as the build named it; the sources relative to where it runs, the checkout)
+    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, Path(__file__)]) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="fail if the checked-in file differs")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT,
+                        help=f"the file to write (default {DEFAULT_OUTPUT.relative_to(ROOT)})")
+    parser.add_argument("--depfile", type=Path, help="also write the output's sources there, for ninja")
+    parser.add_argument("--glslang", help="the glslangValidator to compile with (default: the PATH's)")
+    parser.add_argument("--check", action="store_true", help="only compile every kernel: fail on an error")
+    parser.add_argument("--missing", action="store_true",
+                        help="(the build's rule when configure.py had no glslangValidator) say so and fail")
     args = parser.parse_args()
-    made = text()
+    if args.missing:
+        print("tools/vulkan_lt_shaders.py: no glslangValidator for the light-transport kernels: install glslang "
+              "(apt glslang-tools, brew glslang), or let configure.py download its pinned release (it needs to be "
+              "online once), then run configure.py again", file=sys.stderr)
+        return 1
+    if STALE.exists():
+        print(f"tools/vulkan_lt_shaders.py: {STALE.relative_to(ROOT)} is made by the build now and not kept in the "
+              "tree (xgpu_vulkan_lt.c would include it instead of the build's): delete it (git rm, when a merge "
+              "brought it back)", file=sys.stderr)
+        return 1
+    glslang = args.glslang or GLSLANG
+    if not shutil.which(glslang):
+        print(f"tools/vulkan_lt_shaders.py: {glslang} not found", file=sys.stderr)
+        return 1
+    try:
+        made = text(glslang)
+    except subprocess.CalledProcessError:
+        return 1
     if args.check:
-        if OUTPUT.read_text() != made:
-            print(f"{OUTPUT} is not what tools/vulkan_lt_shaders.py makes", file=sys.stderr)
-            return 1
+        print(f"{len(KERNELS)} light-transport kernels compile")
         return 0
-    OUTPUT.write_text(made)
-    print(f"{OUTPUT.relative_to(ROOT)} written")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds
+    # nothing that includes it)
+    if not args.out.exists() or args.out.read_text() != made:
+        partial = args.out.with_name(args.out.name + ".tmp")
+        partial.write_text(made)
+        partial.replace(args.out)
+    if args.depfile:
+        args.depfile.write_text(depfile_text(str(args.out)))
     return 0
 
 
