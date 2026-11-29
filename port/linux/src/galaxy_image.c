@@ -57,6 +57,66 @@ static struct
 } galaxy;
 
 #ifdef HALO_VULKAN
+/* a particle at most this wide, in pixels of the 1x strip, is a point
+star: display.menu_stars_brightness brightens those */
+#define GALAXY_POINT_PIXELS 1.0f
+
+static float galaxy_half_float(uint16_t half)
+{
+	int exponent = (half >> 10) & 0x1f;
+	float value = exponent ? ldexpf((float)((half & 0x3ff) | 0x400), exponent - 25) :
+		ldexpf((float)(half & 0x3ff), -24);
+
+	return half & 0x8000 ? -value : value;
+}
+
+static uint16_t galaxy_float_half(float value)
+{
+	uint16_t sign = value < 0.0f ? 0x8000 : 0;
+	int exponent;
+	float mantissa;
+
+	value = fabsf(value);
+	if (value >= 65504.0f)
+		return (uint16_t)(sign | 0x7bff);
+	if (value < ldexpf(1.0f, -14))
+		return (uint16_t)(sign | (uint16_t)(value * 16777216.0f + 0.5f));
+	mantissa = frexpf(value, &exponent);
+	/* (mantissa in [0.5, 1): the half's 1.m times 2^(exponent - 1)) */
+	{
+		unsigned long bits = (unsigned long)(mantissa * 2048.0f + 0.5f);
+
+		if (bits >= 2048)
+		{
+			bits >>= 1;
+			exponent++;
+		}
+		return (uint16_t)(sign | (uint16_t)((exponent + 14) << 10) | (uint16_t)(bits & 0x3ff));
+	}
+}
+
+/* the point stars' light times gain */
+static void galaxy_points_brighten(unsigned char *rows, unsigned long count, float gain)
+{
+	unsigned long index, brightened = 0;
+
+	for (index = 0; index < count; index++)
+	{
+		uint16_t half[8];
+		int c;
+
+		memcpy(half, rows + index * 16, sizeof(half));
+		if (galaxy_half_float(half[3]) * galaxy_cam0[2] > GALAXY_POINT_PIXELS)
+			continue;
+		for (c = 4; c < 7; c++)
+			half[c] = galaxy_float_half(galaxy_half_float(half[c]) * gain);
+		memcpy(rows + index * 16, half, sizeof(half));
+		brightened++;
+	}
+	platform_log("galaxy: %lu point stars %.2f times as bright (display.menu_stars_brightness)", brightened,
+		(double)gain);
+}
+
 static unsigned long galaxy_read32(unsigned char const *at)
 {
 	return (unsigned long)at[0] | (unsigned long)at[1] << 8 |
@@ -87,6 +147,12 @@ static int galaxy_rows_read(void)
 	{
 		free(rows);
 		return 0;
+	}
+	{
+		float gain = (float)config_real("display.menu_stars_brightness");
+
+		if (gain > 1.0f)
+			galaxy_points_brighten(rows + 16, count, gain < 4.0f ? gain : 4.0f);
 	}
 	/* (the rows alone kept: the room for the largest file let go) */
 	galaxy.rows = realloc(rows, size);

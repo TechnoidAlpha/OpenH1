@@ -54,6 +54,7 @@ Conventions carried over from the Xbox:
 #include "world_sdf.h"
 #include "text_hires.h"
 #include "galaxy_image.h"
+#include "sky_layers.h"
 #include "main/console.h"
 
 #include <SDL3/SDL.h>
@@ -1004,12 +1005,16 @@ void halo_world_ao_cascades(unsigned long x, unsigned long y, unsigned long z, u
 }
 
 static int galaxy_bound(void);
+static int stars_bound(void);
 
 /* a draw's tag (nv2a_pixel_shader_key.hdr): 0 but into the HDR back
 buffer */
 static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 {
+	static int stars_said;
 	struct xgpu_hdr_draw draw;
+	unsigned short tag;
+	int stars;
 
 	if (!hdr.target)
 		return 0;
@@ -1023,13 +1028,22 @@ static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 	draw.interface = !inputs.hdr_view;
 	draw.kind = inputs.hdr_kind;
 	/* (ui.map's particle galaxy, galaxy_sky.c: its stars and bright core a
-	sky's light past white, brightened as the light of the world is; the
-	bitmap it stands for is left as the sky's other layers are) */
-	if (galaxy_bound())
+	sky's light past white, brightened as the light of the world is, and so
+	are our baked stars under it, sky_layers.c; the bitmaps they stand for,
+	and the sky's other layers, are left as they were) */
+	stars = stars_bound();
+	if (galaxy_bound() || stars)
 		draw.kind |= HALO_HDR_KIND_LIGHT;
 	draw.mode = hdr.mode;
 	draw.boost = hdr.boost;
-	return xgpu_hdr_classify(&draw);
+	tag = xgpu_hdr_classify(&draw);
+	if (stars && !stars_said)
+	{
+		platform_log("HDR: the menu's baked stars %s", XGPU_HDR_CEILING_OF(tag) == XGPU_HDR_CEILING_LIGHT ?
+			"are a light past white" : "are not drawn as added light: left at white");
+		stars_said = 1;
+	}
+	return tag;
 }
 
 #ifdef HALO_VR
@@ -1725,6 +1739,12 @@ static struct d3d8_device device;
 static int galaxy_bound(void)
 {
 	return galaxy_sky_bound((void *const *)device.textures, D3DTSS_MAXSTAGES);
+}
+
+/* whether they hold the stars' bitmap our baked stars are drawn for (hdr_tag) */
+static int stars_bound(void)
+{
+	return sky_layers_stars_bound((void *const *)device.textures, D3DTSS_MAXSTAGES);
 }
 
 /* the draw's share of it: the window's 3D view's draws into the screen's

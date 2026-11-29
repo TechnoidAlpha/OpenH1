@@ -1009,7 +1009,7 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	}
 	if (!strcmp(name, "screen") && parent_element == -1)
 	{
-		static char const *const names[] = { "name", "back", "start", "background", "keys", "sky", NULL };
+		static char const *const names[] = { "name", "back", "start", "background", "keys", "sky", "sky-layers", NULL };
 
 		element = _element_screen;
 		attributes_read(reader, name, attributes, names, values);
@@ -1032,6 +1032,10 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 			reader_problem(reader, "a <screen>'s sky is stock or galaxy: \"%s\"", values[5]);
 		screen->sky = !values[5] ? MENU_SCREEN_SKY_UNSET : !strcmp(values[5], "galaxy") ? MENU_SCREEN_SKY_GALAXY :
 			MENU_SCREEN_SKY_STOCK;
+		if (!reader->failed && values[6] && strcmp(values[6], "stock") && strcmp(values[6], "baked"))
+			reader_problem(reader, "a <screen>'s sky-layers are stock or baked: \"%s\"", values[6]);
+		screen->sky_layers = !values[6] ? MENU_SCREEN_SKY_UNSET : !strcmp(values[6], "baked") ?
+			MENU_SCREEN_SKY_GALAXY : MENU_SCREEN_SKY_STOCK;
 	}
 	else if (parent_element == _element_screen && (!strcmp(name, "title-art") || !strcmp(name, "space")))
 	{

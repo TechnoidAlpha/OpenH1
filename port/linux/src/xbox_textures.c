@@ -26,6 +26,7 @@ Edition channel orders, which the command stream hands the host.
 #include "menu_files.h"
 #include "../game/galaxy_sky.h"
 #include "galaxy_image.h"
+#include "sky_layers.h"
 #include "menu_pictures.h"
 #include "text_hires.h"
 #include "../game/cache_file_formats.h"
@@ -561,6 +562,13 @@ static unsigned int replacement_choose(DWORD resource, struct xgpu_texture_descr
 	}
 	/* (ui.map's Vulkan particle sky: galaxy_sky.c) */
 	if ((image = galaxy_sky_texture(header[1], &levels)) != 0)
+	{
+		description->levels = levels;
+		description->hires = TRUE;
+		return image;
+	}
+	/* (the sky layers under it: sky_layers.c) */
+	if ((image = sky_layers_texture(header[1], description, &levels)) != 0)
 	{
 		description->levels = levels;
 		description->hires = TRUE;
