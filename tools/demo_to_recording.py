@@ -34,7 +34,7 @@ the recording's config.toml beside it, and meta.json's "config".
 
 The recording's meta.json names its source (the demo, kept beside it, the tick, the span played: "span", the seek's
 and the stop's seconds, and every setting), so tools/rt2_bench_remake.py makes it again from them when a replay of
-a newer stream version refuses it (<name>-s<stream>). A game build that refuses the demo itself (another build's
+a newer stream version refuses it (<stem>-r<game-side key>). A game build that refuses the demo itself (another build's
 layout) is said so plainly: that moment needs a fresh F8 on a current build.
 """
 
