@@ -241,5 +241,53 @@ class ReplayFreshness(unittest.TestCase):
         self.assertFalse(hosts.replay_fresh(*self.line()))
 
 
+class RecordingUsedMatchesBuild(unittest.TestCase):
+    """a recording reached by --name through a link (an alias, a link made by hand to an old shared folder) is
+    checked by the key stored with the folder it really is, against the build's: refused when they differ, used
+    when they match. The real rig script run over a made-up rig home"""
+
+    def test_mismatched_link_refused_matching_used(self):
+        import argparse
+        recipe = hosts.recipe_hash("a50_shields")
+        old, new = "0123456789ab" + recipe, "ba9876543210" + recipe
+        with tempfile.TemporaryDirectory() as home:
+            bench = Path(home) / "goat-rig" / "rt2-bench"
+            for key in (old, new):
+                folder = bench / "shared" / f"a50_shields@{key}"
+                folder.mkdir(parents=True)
+                (folder / "manifest.json").write_text(f'{{"key": "{key}", "moment": "a50_shields"}}')
+                (folder / "meta.json").write_text('{"moment": "a50_shields", "sha": "abc"}')
+            (bench / "hm-a50").symlink_to(f"shared/a50_shields@{old}")
+            (bench / "hm-a50-new").symlink_to(f"shared/a50_shields@{new}")
+            # (a link wearing the build's key in its name, to the old folder)
+            (bench / "shared" / f"a50_shields@{new}~2").symlink_to(f"a50_shields@{old}")
+            fake = types.ModuleType("rt2_bench")
+            fake.ssh = lambda host, script, check=True: subprocess.run(
+                ["bash", "-s"], input=script, text=True, capture_output=True, check=True,
+                env={**os.environ, "HOME": home}).stdout
+            saved, key_of = sys.modules.get("rt2_bench"), hosts.key_of
+            sys.modules["rt2_bench"] = fake
+            hosts.key_of = lambda host, ref, recipe: ("sha", new[:12])
+            os.environ.pop("RT2_DIAGNOSE", None)
+            try:
+                def check(name):
+                    hosts.refuse_mismatch(argparse.Namespace(what="run", name=name, classic=None, host="omarchy",
+                                                             build="master", moment="a50_shields"))
+                for name in ("hm-a50", f"shared/a50_shields@{new}~2"):
+                    with self.assertRaises(SystemExit) as refused:
+                        check(name)
+                    self.assertIn("REFUSED", str(refused.exception))
+                    self.assertIn(old, str(refused.exception))
+                # (the negative control: the build's own recording, by its link and by its folder)
+                check("hm-a50-new")
+                check(f"shared/a50_shields@{new}")
+            finally:
+                hosts.key_of = key_of
+                if saved is None:
+                    del sys.modules["rt2_bench"]
+                else:
+                    sys.modules["rt2_bench"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()

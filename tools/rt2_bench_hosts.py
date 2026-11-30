@@ -47,6 +47,7 @@ import concurrent.futures
 import hashlib
 import inspect
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -771,6 +772,151 @@ def provide(args, host, state, states, needs_of, build_fn):
         if missing:
             raise SystemExit(f"rt2_bench: {host} has no recording {', '.join(n[1] for n in missing)} "
                              "(record without --name for a shared one)")
+
+
+# ---------- the recordings used: their stored key against the build's, however they were named
+
+# (on the rig: each named folder under ~/goat-rig/rt2-bench with every link on the way resolved (an alias, a link
+# made by hand, a shared folder that is itself a link), its manifest.json and meta.json)
+RECORDING_SCRIPT = r"""
+b=$(cd -P ~/goat-rig/rt2-bench 2>/dev/null && pwd -P)
+for n in "$@"; do
+  echo "@@name $n"
+  p=$(cd -P ~/goat-rig/rt2-bench/"$n" 2>/dev/null && pwd -P) || p=
+  echo "@@real ${p#$b/}"
+  [ -n "$p" ] || continue
+  echo "@@manifest"; cat "$p/manifest.json" 2>/dev/null; echo
+  echo "@@meta"; cat "$p/meta.json" 2>/dev/null; echo
+done
+"""
+
+
+def recording_command(names):
+    return f"set -- {' '.join(shlex.quote(n) for n in names)}\n{RECORDING_SCRIPT}"
+
+
+def parse_recordings(text):
+    """RECORDING_SCRIPT's output: {name: {"real": folder under rt2-bench or "", "manifest": {} | None, "meta": ...}}"""
+    found, entry, part, lines = {}, None, None, []
+
+    def close():
+        if entry is not None and part:
+            body = "\n".join(lines).strip()
+            try:
+                entry[part] = json.loads(body) if body else None
+            except json.JSONDecodeError:
+                entry[part] = None
+
+    for line in text.splitlines():
+        if line.startswith("@@name "):
+            close()
+            entry, part, lines = {"real": "", "manifest": None, "meta": None}, None, []
+            found[line[len("@@name "):]] = entry
+        elif line.startswith("@@real ") and entry is not None:
+            entry["real"] = line[len("@@real "):].strip()
+        elif line.strip() in ("@@manifest", "@@meta") and entry is not None:
+            close()
+            part, lines = line.strip()[2:], []
+        else:
+            lines.append(line)
+    close()
+    return found
+
+
+def stored_keys(entry):
+    """the keys stored with a recording: [(where, key)] from its manifest and its real folder's shared name"""
+    keys = []
+    manifest = entry.get("manifest") or {}
+    if manifest.get("key"):
+        keys.append(("manifest.json", str(manifest["key"])))
+    real = entry.get("real", "")
+    if real.startswith("shared/"):
+        parsed = parse_id(real.split("/", 1)[1])
+        if parsed:
+            keys.append((f"folder {real}", parsed[4]))
+    return keys
+
+
+def mismatch(name, entry, tree_key, recipe_of, key_at=None):
+    """why the recording named name may not be replayed by a build whose game side's key is tree_key, or None.
+    recipe_of(moment): the moment's staging hash; key_at(sha): a commit's game-side key (12 hex digits, or None),
+    asked only for a recording that stores no key (a play-test's or a private one: its meta.json's commit)"""
+    if not entry or not entry.get("real"):
+        return f"{name}: no such recording"
+    shown = name if entry["real"] == name else f"{name} (really {entry['real']})"
+    meta = entry.get("meta") or {}
+    manifest = entry.get("manifest") or {}
+    moment = manifest.get("moment") or meta.get("moment")
+    keys = stored_keys(entry)
+    if not keys and meta.get("sha") and key_at:
+        tree = key_at(meta["sha"])
+        if tree:
+            recipe = recipe_of(moment, meta["sha"]) if moment else ""
+            keys.append((f"meta.json's commit {meta['sha']}", tree + recipe))
+    if not keys:
+        return f"{shown}: no key stored with it (no manifest.json key, shared folder name or known commit)"
+    # (a moment's key is the tree's and the staging's; a play-test's the tree's alone)
+    wanted = tree_key + (recipe_of(moment, None) if moment else "")
+    wrong = [(where, key) for where, key in keys if key != wanted]
+    if wrong:
+        return (f"{shown}: recorded for game side {wrong[0][1]} ({wrong[0][0]}), the build's is {wanted}: a "
+                "recording from another game side draws false pictures")
+    return None
+
+
+def let_through(args, what):
+    """False without RT2_DIAGNOSE=<why>; else what (a refusal overridden) said loudly now, again when the command
+    ends and in a file beside its pictures (args.out): nothing it prints is a valid measure of the build"""
+    why = os.environ.get("RT2_DIAGNOSE", "").strip()
+    if not why:
+        return False
+    banner = (f"rt2_bench: !!!!! RT2_DIAGNOSE={why}: {what} let through. NOT A VALID MEASURE of {args.build}: "
+              "never report these numbers or pictures as the build's !!!!!")
+    import atexit
+    say(banner)
+    atexit.register(say, banner)
+    try:
+        out = Path(getattr(args, "out", None) or ".").expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / "RT2_DIAGNOSE-NOT-A-MEASURE.txt").open("a") as f:
+            f.write(banner + "\n")
+    except OSError:
+        pass
+    return True
+
+
+def refuse_mismatch(args):
+    """args.name (and triage's args.classic) checked on args.host after every link is resolved: the key stored
+    with each recording must be the build's game side's, or the command is refused. RT2_DIAGNOSE=<why> lets a
+    mismatch through for a deliberate cross-build check, said loudly"""
+    from rt2_bench import ssh
+    names = [n for n in (args.name, getattr(args, "classic", None) if args.what == "triage" else None)
+             if isinstance(n, str) and n not in ("auto", "shared")]
+    if not names:
+        return
+    found = parse_recordings(ssh(args.host, recording_command(names)))
+    _, tree_key = key_of(args.host, args.build, "")
+    builder = builder_of(args.host)
+    script = KEY_SCRIPT.format(source=inspect.getsource(game_key), platform=platform_of(args.host),
+                               excluded=NOT_RENDER_SIDE, kept=RENDER_SIDE_KEPT)
+
+    def key_at(sha):
+        key = ssh(builder, f"git -C ~/goat-rig/repo.git ls-tree -r {shlex.quote(sha)} 2>/dev/null | "
+                           f"python3 -c {shlex.quote(script)}", check=False).strip()
+        return key if re.fullmatch(r"[0-9a-f]{12}", key) and key != game_key("", platform_of(args.host), (), ()) \
+            else None
+
+    def recipe_of(moment, sha):
+        return recipe_at(builder, sha, moment) if sha else recipe_hash(moment)
+
+    problems = [p for p in (mismatch(n, found.get(n), tree_key, recipe_of, key_at) for n in names) if p]
+    if not problems:
+        return
+    if let_through(args, "a recording from another game side (" + "; ".join(problems) + ")"):
+        return
+    raise SystemExit("rt2_bench: REFUSED: " + "; ".join(problems) + f". Use the shared recording for {args.build}"
+                     f" (--moment {args.moment} without --name), or remake it from its source for this build; "
+                     "RT2_DIAGNOSE=<why> only for a deliberate cross-build check")
 
 
 class NoRecording(SystemExit):

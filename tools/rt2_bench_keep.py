@@ -16,7 +16,8 @@ of its 3 picture slots) only while a run is joined, so an idle one blocks no mea
 time (the next waits), and ends, writing why in keep/<key>.ended, after IDLE seconds unjoined, when the machine's
 owner starts playing, when its replay or recording file changes (a rebuild: another build, another service), or to
 make room (at most MOST kept per rig, the least recently used idle one ends). Its socket, state and log are in
-~/goat-rig/rt2-bench/keep/<key>.*, key = the recording's and the replay's paths hashed.
+~/goat-rig/rt2-bench/keep/<key>.*, key = the recording's and the replay's paths and the replay's script (its
+environment) hashed.
 """
 
 import base64
@@ -281,7 +282,9 @@ def spawn(key, recording, replay, build, script):
 def connect(recording, replay, build, script):
     os.makedirs(KEEP, exist_ok=True)
     os.chdir(KEEP)
-    key = hashlib.sha256(f"{recording}\0{replay}".encode()).hexdigest()[:16]
+    # (the replay's script in the key too: its environment (the HDR view, read once at its start) is the replay's,
+    # so a replay kept with another one is never joined)
+    key = hashlib.sha256(f"{recording}\0{replay}\0{script}".encode()).hexdigest()[:16]
     p = paths(key)
     ids = [identity(recording), identity(replay)]
     why = None
