@@ -80,11 +80,24 @@ and how fast it is reached (world units a second, a second) */
 /* (a ring's redeploy) the draws among the loot spots for one ahead of the
 next surge, before the spot farthest ahead is taken */
 #define ROYALE_INSERTION_RING_TRIES 8
+/* (Glassed's redeploy) a spot is steady with no ground lower than its own by
+more than the drop within the reach of it (world units) */
+#define ROYALE_INSERTION_STEADY_DROP 3.0f
+#define ROYALE_INSERTION_STEADY_REACH 4.0f
 
 /* (a ring's redeploy) of count loot spots, each margins ahead of where the
 next surge lands: the first drawn (draws, each 0 to 1, a spot's share) that
 is ROYALE_INSERTION_REDEPLOY_MARGIN ahead, else the one farthest ahead */
 short royale_insertion_ring_spot(real const *margins, short count, real const *draws, short draw_count);
+/* (Glassed's) the same among the steady spots only: the first drawn steady
+spot ahead, else the steady spot farthest ahead if it is ahead; NONE when no
+steady spot is ahead (the caller then takes royale_insertion_ring_spot's) */
+short royale_insertion_ring_spot_steady(real const *margins, boolean const *steady, short count,
+	real const *draws, short draw_count);
+/* (Glassed's) whether a spot whose ground is at height ground is steady: none
+of the ground found around it (count heights, -REAL_MAX where none) lower
+than its own by more than ROYALE_INSERTION_STEADY_DROP */
+boolean royale_insertion_spot_steady(real ground, real const *around, short count);
 
 /* a path across the play area: from a direction drawn from *seed, through a
 point near its middle, beyond its edges by the margin, at height */

@@ -9,11 +9,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run
 
-CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'safe', 'ring-spot']
+CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'safe', 'ring-spot',
+         'ring-spot-steady', 'spot-steady']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
              'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_safe_area',
-             'royale_insertion_redeploy_point', 'royale_insertion_ring_spot']
+             'royale_insertion_redeploy_point', 'royale_insertion_ring_spot', 'royale_insertion_ring_spot_steady',
+             'royale_insertion_spot_steady']
 CONTROLS = [
     # (no margin: the Pelicans start over the island)
     ('line_box2d(cx, cy, dx, dy, bounds, ROYALE_INSERTION_PATH_MARGIN, &t0, &t1)',
@@ -37,6 +39,18 @@ CONTROLS = [
     ('if (margins[spot] >= ROYALE_INSERTION_REDEPLOY_MARGIN)', 'if (spot >= 0)', 'ring-spot'),
     # (none drawn ahead: the spot nearest the fire taken, not the farthest ahead)
     ('if (margins[index] > margins[best])', 'if (margins[index] < margins[best])', 'ring-spot'),
+    # (Glassed's redeploy: a drawn spot beside a drop taken)
+    ('if (steady[spot] && margins[spot] >= ROYALE_INSERTION_REDEPLOY_MARGIN)',
+     'if (margins[spot] >= ROYALE_INSERTION_REDEPLOY_MARGIN)', 'ring-spot-steady'),
+    # (Glassed's redeploy: with none drawn, a steady spot behind the fire taken over the old choice)
+    ('if (steady[index] && margins[index] >= ROYALE_INSERTION_REDEPLOY_MARGIN &&',
+     'if (steady[index] &&', 'ring-spot-steady'),
+    # (Glassed's redeploy: the drop measured the wrong way, a rise taken for a ledge)
+    ('if (!(around[index] >= ground - ROYALE_INSERTION_STEADY_DROP))',
+     'if (!(around[index] <= ground + ROYALE_INSERTION_STEADY_DROP))', 'spot-steady'),
+    # (Glassed's redeploy: no ground beside a spot taken for flat ground)
+    ('if (!(around[index] >= ground - ROYALE_INSERTION_STEADY_DROP))',
+     'if (around[index] > -REAL_MAX && around[index] < ground - ROYALE_INSERTION_STEADY_DROP)', 'spot-steady'),
     # (the jump window past the island's edge)
     ('*leave_ticks = (long)floorf(t1 / per_tick);', '*leave_ticks = (long)floorf(t1 / per_tick) + 10;', 'window'),
 ]

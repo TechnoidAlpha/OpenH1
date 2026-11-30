@@ -66,6 +66,11 @@ damage) and dust (the biped's jump-land material effect, about the feet) */
 for from this far above their origin to this far below it */
 #define INSERTION_GROUND_ABOVE 0.4f
 #define INSERTION_GROUND_BELOW 0.6f
+/* (Glassed's redeploy) the ground looked for down from the drop height this
+far, and round each loot spot in this many directions, at half the steady
+reach and at all of it */
+#define INSERTION_GROUND_SEARCH 200.0f
+#define INSERTION_STEADY_DIRECTIONS 8
 
 /* the head of game globals' falling damage block (bipeds.c's
 struct game_globals_falling_damage) */
@@ -119,6 +124,11 @@ static struct
 	short pelican_count;
 	struct insertion_pelican pelicans[ROYALE_INSERTION_MAXIMUM_PELICANS];
 	struct insertion_player players[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	/* (Glassed's redeploy, the host's) the loot spots with no deadly drop
+	beside them, found from the level's ground at the first redeploy */
+	boolean steady_known;
+	short steady_count;
+	boolean steady[ROYALE_MAXIMUM_LOOT_SPOTS];
 } insertion;
 
 static void insertion_log_area(char const *from);
@@ -386,6 +396,42 @@ short royale_insertion_ring_spot(real const *margins, short count, real const *d
 			best = index;
 	}
 	return best;
+}
+
+short royale_insertion_ring_spot_steady(real const *margins, boolean const *steady, short count,
+	real const *draws, short draw_count)
+{
+	short index;
+	short best = NONE;
+
+	for (index = 0; index < draw_count; index++)
+	{
+		short spot = (short)PIN((short)(draws[index] * (real)count), 0, count - 1);
+
+		if (steady[spot] && margins[spot] >= ROYALE_INSERTION_REDEPLOY_MARGIN)
+			return spot;
+	}
+	for (index = 0; index < count; index++)
+	{
+		if (steady[index] && margins[index] >= ROYALE_INSERTION_REDEPLOY_MARGIN &&
+			(best == NONE || margins[index] > margins[best]))
+		{
+			best = index;
+		}
+	}
+	return best;
+}
+
+boolean royale_insertion_spot_steady(real ground, real const *around, short count)
+{
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (!(around[index] >= ground - ROYALE_INSERTION_STEADY_DROP))
+			return FALSE;
+	}
+	return TRUE;
 }
 
 /* ---------- the game */
@@ -1002,6 +1048,63 @@ static void insertion_fall(void)
 	}
 }
 
+/* (Glassed's redeploy) the top of the level's ground at x, y, where a player
+let go at the drop height comes down; -REAL_MAX over none */
+static real insertion_ground_top(real x, real y)
+{
+	struct collision_result collision;
+	real_point3d start;
+	real_vector3d down;
+
+	start.x = x;
+	start.y = y;
+	start.z = insertion.height;
+	down.i = 0.0f;
+	down.j = 0.0f;
+	down.k = -INSERTION_GROUND_SEARCH;
+	if (collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+		&start, &down, NONE, &collision) && collision.type == _collision_result_structure)
+	{
+		return collision.point.z;
+	}
+	return -REAL_MAX;
+}
+
+/* (Glassed's redeploy) which loot spots are steady, once a match: the level's
+ground does not change, so every run of a seed finds the same */
+static void insertion_steady_spots(struct royale_map_config const *config)
+{
+	short index;
+
+	if (insertion.steady_known)
+		return;
+	insertion.steady_known = TRUE;
+	insertion.steady_count = 0;
+	for (index = 0; index < config->loot_spot_count; index++)
+	{
+		real_point3d const *spot = &config->loot_spots[index].position;
+		real ground = insertion_ground_top(spot->x, spot->y);
+		real around[2 * INSERTION_STEADY_DIRECTIONS];
+		short direction;
+
+		for (direction = 0; direction < INSERTION_STEADY_DIRECTIONS; direction++)
+		{
+			real angle = (real)direction * (2.0f * _pi / INSERTION_STEADY_DIRECTIONS);
+			real dx = cosf(angle) * ROYALE_INSERTION_STEADY_REACH;
+			real dy = sinf(angle) * ROYALE_INSERTION_STEADY_REACH;
+
+			around[2 * direction] = insertion_ground_top(spot->x + 0.5f * dx, spot->y + 0.5f * dy);
+			around[2 * direction + 1] = insertion_ground_top(spot->x + dx, spot->y + dy);
+		}
+		insertion.steady[index] = ground > -REAL_MAX &&
+			royale_insertion_spot_steady(ground, around, (short)NUMBEROF(around));
+		if (insertion.steady[index])
+			insertion.steady_count++;
+	}
+	platform_log("royale insertion: %d of %d loot spots steady for a redeploy (no drop over %.1f within %.1f)",
+		insertion.steady_count, config->loot_spot_count, ROYALE_INSERTION_STEADY_DROP, ROYALE_INSERTION_STEADY_REACH);
+}
+
 /* ---------- public code */
 
 void royale_insertion_start(struct royale_map_config const *config)
@@ -1183,9 +1286,25 @@ void royale_insertion_redeploy(long player_index)
 		{
 			for (index = 0; index < config->loot_spot_count; index++)
 				margins[index] = royale_beam_margin(&config->loot_spots[index].position, TRUE);
-			index = royale_insertion_ring_spot(margins, config->loot_spot_count, draws, ROYALE_INSERTION_RING_TRIES);
+			index = NONE;
+			/* (Glassed's: a steady spot, not one beside a deadly drop; with
+			none ahead, the spot as before) */
+			if (royale_glassed())
+			{
+				insertion_steady_spots(config);
+				index = royale_insertion_ring_spot_steady(margins, insertion.steady, config->loot_spot_count, draws,
+					ROYALE_INSERTION_RING_TRIES);
+			}
+			if (index == NONE)
+				index = royale_insertion_ring_spot(margins, config->loot_spot_count, draws, ROYALE_INSERTION_RING_TRIES);
 			point.x = config->loot_spots[index].position.x;
 			point.y = config->loot_spots[index].position.y;
+			if (royale_glassed())
+			{
+				platform_log("royale insertion: slot %ld redeploys over loot spot %d (%.1f, %.1f), %s, match tick %ld",
+					DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, point.x, point.y,
+					insertion.steady[index] ? "steady" : "not steady (none steady ahead)", royale_match_time());
+			}
 		}
 		else
 		{

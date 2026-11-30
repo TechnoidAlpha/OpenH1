@@ -6,6 +6,7 @@
 #define MIN(a,b) ((a)>(b)?(b):(a))
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define PIN(n,floor,ceiling) ((n)<(floor) ? (floor) : MIN((n),(ceiling)))
+#define REAL_MAX 3.4028235e38f
 #include "config.inc"
 
 /* the game's seeded random's shape: a sequence of its own from the seed */
@@ -265,6 +266,50 @@ static void case_ring_spot(void)
 	CHECK(spot == 6, "no draws: the farthest ahead is 6, not %d", spot);
 }
 
+/* (Glassed's redeploy, royale_insertion_ring_spot_steady) as the ring's
+spot, among the steady spots only: never one beside a drop; none steady
+ahead, NONE (the caller then takes the ring's spot as before) */
+static void case_ring_spot_steady(void)
+{
+	real margins[10] = { -30.0f, -5.0f, 7.9f, 25.0f, -12.0f, 8.0f, 40.0f, -1.0f, 3.0f, 0.0f };
+	boolean all[10] = { TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE };
+	/* (5, the first drawn ahead, and 6, the farthest ahead, beside drops) */
+	boolean some[10] = { TRUE, TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, TRUE, TRUE, TRUE };
+	/* (only spots behind the fire steady) */
+	boolean behind[10] = { TRUE, TRUE, TRUE, FALSE, TRUE, FALSE, FALSE, TRUE, TRUE, TRUE };
+	real draws[3] = { 0.05f, 0.25f, 0.55f };
+	real misses[3] = { 0.0f, 0.12f, 0.95f };
+	/* (a draw on 3, ahead and steady) */
+	real later[4] = { 0.05f, 0.55f, 0.35f, 0.65f };
+	short spot;
+
+	spot = royale_insertion_ring_spot_steady(margins, all, 10, draws, 3);
+	CHECK(spot == 5, "all steady: the first drawn spot ahead is 5, not %d", spot);
+	spot = royale_insertion_ring_spot_steady(margins, all, 10, misses, 3);
+	CHECK(spot == 6, "all steady, none drawn ahead: the farthest ahead is 6, not %d", spot);
+	spot = royale_insertion_ring_spot_steady(margins, some, 10, later, 4);
+	CHECK(spot == 3, "the drawn spot ahead beside a drop taken: %d, not 3", spot);
+	spot = royale_insertion_ring_spot_steady(margins, some, 10, misses, 3);
+	CHECK(spot == 3, "none drawn: the farthest ahead and steady is 3, not %d", spot);
+	spot = royale_insertion_ring_spot_steady(margins, behind, 10, draws, 3);
+	CHECK(spot == NONE, "none steady ahead: %d, not NONE", spot);
+}
+
+/* (Glassed's redeploy, royale_insertion_spot_steady) no ground round a spot
+more than the drop below its own, and none found counts as a drop */
+static void case_spot_steady(void)
+{
+	real flat[4] = { 10.0f, 10.2f, 9.8f, 12.0f };
+	real step[4] = { 10.0f, 10.0f, 10.0f - ROYALE_INSERTION_STEADY_DROP + 0.1f, 10.0f };
+	real ledge[4] = { 10.0f, 10.0f, 10.0f - ROYALE_INSERTION_STEADY_DROP - 0.1f, 10.0f };
+	real sea[4] = { 10.0f, 10.0f, 10.0f, -REAL_MAX };
+
+	CHECK(royale_insertion_spot_steady(10.0f, flat, 4), "%s", "flat ground and a rise not steady");
+	CHECK(royale_insertion_spot_steady(10.0f, step, 4), "%s", "a step under the drop not steady");
+	CHECK(!royale_insertion_spot_steady(10.0f, ledge, 4), "%s", "a drop over the limit steady");
+	CHECK(!royale_insertion_spot_steady(10.0f, sea, 4), "%s", "no ground beside it steady");
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -278,6 +323,8 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "landed-ground")) case_landed_ground();
 	else if (!strcmp(name, "safe")) case_safe();
 	else if (!strcmp(name, "ring-spot")) case_ring_spot();
+	else if (!strcmp(name, "ring-spot-steady")) case_ring_spot_steady();
+	else if (!strcmp(name, "spot-steady")) case_spot_steady();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);
