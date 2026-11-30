@@ -959,7 +959,6 @@ that emitter's shader's intensity, the rule's radiance (its radiosity power
 x colour of emitted light / pi), which the tree's leaf takes as its
 material's self-illumination pattern's mean */
 int xgpu_vulkan_rt_emitter_owned(const float lifted[9], float lift);
-void xgpu_vulkan_rt_emitter_intensity(int emitter, const float radiance[3]);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
