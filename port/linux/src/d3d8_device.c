@@ -200,6 +200,7 @@ static int anti_aliasing_value = -1;
 static int anti_aliasing_samples;
 
 static void anti_aliasing_prepare(void);
+int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
 
 /* display.anti_aliasing's value (none of them: the first, off) */
 static void anti_aliasing_read(void)
@@ -208,15 +209,25 @@ static void anti_aliasing_read(void)
 	static unsigned long read_at = (unsigned long)-1;
 	/* (and as display.temporal_aa's FSR comes and goes) */
 	static int read_temporal = -1;
+	/* (and as display.ray_traced_lighting comes and goes) */
+	static int read_traced = -1;
+	int multisampled = 0;
 	unsigned long changes = config_changes();
 	int temporal = temporal_upscaling() != 0;
+	/* (display.ray_traced_lighting: the light applied once a pixel, from
+	the material pass's one-sample targets (M3's compose, xgpu_vulkan_lt.c):
+	a window of several samples a pixel is not one it composes, so "msaa2x"
+	and "msaa4x" are off with it; display.temporal_aa antialiases its
+	frames) */
+	int traced = lt_lights_pass_on() != 0;
 	const char *setting;
 	int value;
 
-	if (anti_aliasing_value >= 0 && read_at == changes && read_temporal == temporal)
+	if (anti_aliasing_value >= 0 && read_at == changes && read_temporal == temporal && read_traced == traced)
 		return;
 	read_at = changes;
 	read_temporal = temporal;
+	read_traced = traced;
 	setting = config_string("display.anti_aliasing");
 	for (value = NUMBER_OF_ANTI_ALIASING_VALUES - 1;
 		value > 0 && strcmp(setting, anti_aliasing_values[value].name);
@@ -227,12 +238,19 @@ static void anti_aliasing_read(void)
 	supersampling of this setting's) */
 	if (temporal)
 		value = 0;
+	if (traced && anti_aliasing_values[value].mode == _anti_aliasing_msaa)
+	{
+		multisampled = 1;
+		value = 0;
+	}
 	if (value == anti_aliasing_value)
 		return;
 	anti_aliasing_value = value;
 	if (temporal)
 		platform_log("anti-aliasing: off (display.temporal_aa \"%s\" antialiases)",
 			motion_vectors_technique() == 2 ? "dlss" : motion_vectors_technique() == 3 ? "metalfx" : "fsr");
+	else if (multisampled)
+		platform_log("anti-aliasing: off (display.ray_traced_lighting lights one sample a pixel, not \"%s\"'s)", setting);
 	else if (strcmp(setting, anti_aliasing_values[value].name))
 		platform_log("anti-aliasing: \"%s\" is unknown, so off", setting);
 	else
