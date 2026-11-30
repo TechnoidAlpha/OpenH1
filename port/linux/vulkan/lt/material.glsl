@@ -334,6 +334,72 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     return m;
 }
 
+// ---------- a model material away from its draw (a ray's hit, a light tree's leaf): the eval record's own maps
+// (slots 0-2: base, detail, multipurpose, or an environment shader on a model's bump map), its scales and its
+// reflection's constants (xgpu_stream.h's model class), the object's colours the hit table's instance colours
+// (instance_colours). Its light-dependent inputs are the light transport's: v0 (the model lighting) none, the cube's
+// texel none (the reflected light is traced), the fog none (not the material's). v1, the reflection's tint and
+// strength, as the model's vertex program makes it from the same constants: lerp(parallel, perpendicular, f), f the
+// view's cosine to the fourth as the environment's reflection takes it (to be checked against the draws' own v1 by the
+// material check); the camera-distance fade of the cube (reflection_falloff/cutoff) is a level of detail of the
+// cube's, not the material's, and is left out.
+
+// (the hit table's instance colours, xgpu_spirv.h's XGPU_SPIRV_RT_HIT_INSTANCES: at instances_at (the current
+// scene's copy, xgpu_vulkan_rt_instances_at), by the built instance's id its entries' first and count, then from
+// HIT_INSTANCE_ENTRIES the entries (material, self-illumination colour, change colour))
+#define HIT_INSTANCE_ENTRIES (2u * 4096u)
+
+// the self-illumination and change colours an instance's object's draw of the material takes now (D3DCOLOR's rgb,
+// as the combiners read them); false where it has none (si 0, cc white: an object with no such shader, or none given)
+bool instance_colours(uint instances_at, uint instance, uint material, out vec3 si, out vec3 cc)
+{
+    si = vec3(0.0);
+    cc = vec3(1.0);
+    if (instances_at == 0u || instance >= 4096u)
+        return false;
+    uint first = table.words[instances_at + 2u * instance], count = table.words[instances_at + 2u * instance + 1u];
+    for (uint k = 0u; k < count; k++)
+    {
+        uint entry = instances_at + HIT_INSTANCE_ENTRIES + 3u * (first + k);
+        if (table.words[entry] == material)
+        {
+            si = eval_color(table.words[entry + 1u]).rgb;
+            cc = eval_color(table.words[entry + 2u]).rgb;
+            return true;
+        }
+    }
+    return false;
+}
+
+// a model material at base map coordinates st (the mesh's, as the draw's vertex program takes them) with their
+// derivatives across the footprint; tbn the surface's frame; view_axis the view's (a ray's direction); si, cc the
+// object's colours (instance_colours). Unknown where the material is not a model's
+Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc)
+{
+    Material m;
+    m.known = false;
+    uint at = HIT_EVALS + material * 32u;
+    uint bits = table.words[at + 1u];
+    if ((bits & 15u) != EVAL_CLASS_MODEL)
+        return m;
+    vec2 base_scale = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
+    vec2 detail_scale = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
+    vec4 t0 = eval_texel(table.words[at + 2u], st * base_scale, dx * base_scale, dy * base_scale, false);
+    vec4 t1 = eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
+    vec4 t2 = eval_texel(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
+    float f = reg(dot(normalize(tbn[2]), -view_axis));
+    f = reg(f * f);
+    f = reg(f * f);
+    vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
+    vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
+    vec4 v1 = clamp(mix(parallel, perpendicular, f), 0.0, 1.0);
+    vec4 classic;
+    m = material_model_at(bits, t0, t1, t2, vec4(0.0), vec4(0.0), v1, si, cc, vec3(0.0), vec3(0.0), vec4(0.0, 0.0,
+        0.0, 1.0), vec4(0.0), classic);
+    m.normal = normalize(tbn[2]);
+    return m;
+}
+
 // ... at base map coordinates uv (the vertex's, unscaled) and their derivatives (environment_coords)
 Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, uint frame_at)
 {
@@ -463,6 +529,29 @@ Material material_hit_cone(rayQueryEXT q, vec3 d, float wide, vec3 view_axis, ui
     // (lt/e1.frag's cone_footprint, as its alpha test reads the same hit)
     vec2 dx, dy;
     cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
+}
+
+// ... any class: the structure's (material_environment) or a model's (material_model, with its instance's object's
+// colours from the hit table's instance colours at instances_at); M4's hit shading
+Material material_hit_cone_any(rayQueryEXT q, vec3 d, float wide, vec3 view_axis, uint frame_at, uint instances_at)
+{
+    Material m;
+    m.known = false;
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(q, material, st, uv, position, tbn))
+        return m;
+    vec2 dx, dy;
+    cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+    {
+        vec3 si, cc;
+        instance_colours(instances_at, uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), material, si, cc);
+        return material_model(material, st, dx, dy, tbn, d, si, cc);
+    }
     return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
 }
 #endif
