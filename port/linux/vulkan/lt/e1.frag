@@ -475,8 +475,13 @@ void surface_exact(ivec2 pixel, uvec4 words, inout vec3 p)
     while (rayQueryProceedEXT(q))
         if (alpha_passes(q, dir, cone))
             rayQueryConfirmIntersectionEXT(q);
+    // (the receiver's own surface: its instance, and at the drawn sample's distance as the reprojection finds a
+    // surface the same (within 3%): a nearer surface of the same instance that the pre-pass did not draw there (a
+    // level's glass, its sky's shell) is not the receiver)
+    float drawn = uintBitsToFloat(words.z);
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
-        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != int(words.w))
+        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != int(words.w) ||
+        abs(rayQueryGetIntersectionTEXT(q, true) - drawn) > 0.03 * drawn)
         return;
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
     uint record = mesh << 2;
