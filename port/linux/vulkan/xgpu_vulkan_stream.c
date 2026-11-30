@@ -6914,6 +6914,24 @@ static void stream_gpus(void *context, struct xgpu_stream_gpus *gpus)
 	xgpu_vulkan_gpus(gpus);
 }
 
+/* after a map's preparation, a pipeline of the light pass's own kernels (its
+draws, its guides', its denoiser's, the compose's, the scale's) asked for in
+play: one preparation missed (the game's draws' are said where they are
+drawn) */
+static void stream_pipeline_watched(const struct xgpu_vulkan_pipeline_description *description)
+{
+	const char *vertex = xgpu_vulkan_lt_kernel_name(description->vertex_shader);
+	const char *pixel = xgpu_vulkan_lt_kernel_name(description->pixel_shader);
+
+	if (!vertex || !pixel || stream.preparing || !stream.prepared)
+		return;
+	stream.pipeline_misses++;
+	host_logf(HOST_LOG_WARN, "vulkan: pipeline missed map preparation: the light pass's %s, colour %u, motion %u, "
+		"extras %u %u %u, total %u", pixel, (unsigned)description->color_format, (unsigned)description->motion_format,
+		(unsigned)description->extra_formats[0], (unsigned)description->extra_formats[1],
+		(unsigned)description->extra_formats[2], stream.pipeline_misses);
+}
+
 static void stream_prepare(void *context)
 {
 	const char *detail = getenv("HALO_LOAD_TRACE_DETAIL");
@@ -6987,6 +7005,7 @@ static uint32_t stream_prepared(void *context)
 		(unsigned long long)xgpu_vulkan_pipeline_count());
 	stream.preparing = 0;
 	stream.prepared = 1;
+	xgpu_vulkan_pipeline_watch(stream_pipeline_watched);
 	prepass.twins = 0;
 	motion.preparing = 0;
 	/* (the pipelines just made kept, where they are new: Android seldom

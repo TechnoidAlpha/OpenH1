@@ -492,6 +492,16 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
 }
 
+/* the kernels made and their sources' names (string constants), for
+xgpu_vulkan_lt_kernel_name; a reload's too (the same words, the same
+module) */
+#define LT_NAMED 64
+static struct
+{
+	VkShaderModule module;
+	const char *source;
+} lt_named[LT_NAMED];
+
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count)
 {
 	VkShaderModule module;
@@ -499,6 +509,7 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 	char path[1100];
 	FILE *file;
 	long size;
+	size_t named;
 
 	if (!lt_shader_folder_read)
 	{
@@ -522,6 +533,14 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 		fclose(file);
 	module = xgpu_vulkan_shader(words, count);
 	free(read);
+	/* (its name kept: xgpu_vulkan_lt_kernel_name) */
+	for (named = 0; module && named < LT_NAMED; named++)
+		if (!lt_named[named].module || lt_named[named].module == module)
+		{
+			lt_named[named].module = module;
+			lt_named[named].source = source;
+			break;
+		}
 	return module;
 }
 
@@ -580,8 +599,18 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 
 	for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
 		if (!strcmp(kernels[index].source, source))
-			return lt_shader(source, kernels[index].words, kernels[index].count);
+			return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
 	return VK_NULL_HANDLE;
+}
+
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
+{
+	size_t named;
+
+	for (named = 0; module && named < LT_NAMED && lt_named[named].module; named++)
+		if (lt_named[named].module == module)
+			return lt_named[named].source;
+	return NULL;
 }
 
 static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image);
