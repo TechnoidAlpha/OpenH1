@@ -134,7 +134,7 @@ history (a light that comes or goes starts it again by the light-id hash
 all the same, lt/indirect.glsl) */
 #define INDIRECT_BOUNCE_CAP_LIVE 128
 
-_Static_assert(INDIRECT_PARAMS_OFFSET + 64 <= 192 * 16, "the parameters within the uniforms");
+_Static_assert(INDIRECT_PARAMS_OFFSET + 80 <= 192 * 16, "the parameters within the uniforms");
 
 /* the kernel's parts (lt/indirect.glsl's LT_PART_*, tools/vulkan_lt_shaders.py's
 e1_indirect_<part>.frag): each mode that light hits its own kernel, the rest
@@ -196,6 +196,9 @@ static struct
 	the stream sends it) */
 	float fog_recorded[3][4];
 	int fog_record;
+	/* (the open-air e0 of the sky's own lights, the fog colour's reference
+	light: xgpu_vulkan_lt_fog_sky) */
+	float fog_sky[4];
 	/* the denoisers' guides (xgpu_vulkan_lt.h; xgpu_vulkan_lt_indirect.h's
 	order: the bounce's, the reflections' direct and indirect), the ones
 	this frame drew */
@@ -724,6 +727,8 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 		INDIRECT_CACHE_ON : 0);
 	memcpy(bytes + 1024 + frame->control_offset, control, sizeof(control));
 	memcpy(bytes + INDIRECT_PARAMS_OFFSET, parameters, sizeof(float) * 16);
+	/* (lt/e1.frag's fog_sky: the fog colour's reference light, lt/fog.glsl's fog_step_colour) */
+	memcpy(bytes + INDIRECT_PARAMS_OFFSET + 64, indirect.fog_sky, sizeof(indirect.fog_sky));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -927,6 +932,12 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 void xgpu_vulkan_lt_fog_given(const float constants[4][4])
 {
 	memcpy(indirect.fog_constants, constants, sizeof(indirect.fog_constants));
+}
+
+void xgpu_vulkan_lt_fog_sky(const float e0[3])
+{
+	memcpy(indirect.fog_sky, e0, sizeof(float) * 3);
+	indirect.fog_sky[3] = 0.0f;
 }
 
 void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar)

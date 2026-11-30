@@ -14,13 +14,23 @@
 // - read as a medium: (1 - f_a)(1 - f_p) is the transmittance T from the eye to the point, so the optical depth is
 //   tau = -ln(1 - f_a) - ln(1 - f_p) (the two media's depths add) and the extinction sigma_t = d tau / dz, per world
 //   unit (a world unit is 10 feet). Each fog's colour (linear: its 8 bits decoded by 2.2, as the material pass decodes
-//   a surface's albedo) is its single-scattering albedo, sigma_s = colour x sigma_t. With D = 1 tau reaches infinity
+//   a surface's albedo) is what open air in the sky's light shows (below). With D = 1 tau reaches infinity
 //   at Halo's own opaque distance, where it ends the view (render.c's z_far). The medium is camera-relative, as Halo's
 //   is (its start distance and the planar fog's eye share are the camera's), so it is defined along view rays only.
 // - the phase function is isotropic (1 / 4 pi): neither fog tag has an anisotropy. Isotropic in-scattered radiance is
-//   sigma_s times the fluence over 4 pi, and the light grid's e0 (the mean over every normal of a plane's irradiance,
-//   in the pass's units: radiance of a white Lambertian surface, E / pi) is fluence / (4 pi), so a step's in-scattered
-//   light is colour x e0 x (T before - T after): under a uniform white light of 1 exactly Halo's fog colour blend.
+//   the scattering coefficient times the fluence over 4 pi, and the light grid's e0 (the mean over every normal of a plane's irradiance,
+//   in the pass's units: radiance of a white Lambertian surface, E / pi) is fluence / (4 pi).
+// - the colour is a LIT colour, not an albedo: Halo blends to it whatever the light, and the sky tags' fog colours
+//   track their own maps' light (a50's night 0.09 luminance, the day maps' 0.64-0.94; c40's 0.2 x its cyan sun's
+//   hue). It is the colour of open air in the sky's light. So a step's in-scattered light is the colour x (e0 there /
+//   e0_sky) x (T before - T after), e0_sky the open-air, unshadowed e0 the sky tag's own lights give (xgpu_vulkan_lt.c's
+//   lt_fog_sky: the suns' and fills' rows' power / 4, the dome's / 2): relative light. Open sunlit air at full
+//   coverage shows exactly the tag's colour, shadowed air and interiors less, lamps add. colour / e0_sky is no
+//   albedo: it tops 1 on several maps (b30's blue 1.5, b40 2.1, blood gulch 2.0), as the air is also lit by the
+//   visible sky (a blue sky makes blue haze), which the tag's lights leave out; so nothing is clamped. Where the
+//   level is not lit live (no e0_sky) e0_sky is 1, the old reading.
+// - the blend is linear (the medium's light adds in linear), where Halo lerps in gamma: at partial coverage the haze
+//   is somewhat brighter than Halo's (at T = 0.5 of a mid grey, the linear mix shows lighter); kept, not tuned.
 // - not modelled, as Halo's medium is camera-relative: the medium's own shadow toward the lights, and light scattered
 //   more than once within it (the light it scatters is the scene's light: the suns', the lamps', the bounce's).
 
@@ -52,7 +62,7 @@ float fog_planar_ramp(float u)
     return mix(FOG_PLANAR_RAMP[i], FOG_PLANAR_RAMP[j], x - float(i)) / 255.0;
 }
 
-// a fog's colour as an albedo (linear)
+// a fog's colour (linear: its 8 bits decoded by 2.2)
 vec3 fog_colour(float packed)
 {
     uint v = uint(max(packed, 0.0) + 0.5);
@@ -84,9 +94,9 @@ float fog_transmittance(Fog fog, vec3 eye, vec3 p, float z)
     return (1.0 - f.x) * (1.0 - f.y);
 }
 
-// the scattering albedo of the medium between two points along a ray, the coverages at each (each fog's colour by its
-// share of the step's optical depth; where a fog's transmittance reaches 0 in the step, that fog's)
-vec3 fog_step_albedo(Fog fog, vec2 before, vec2 after)
+// (the fogs' colours mixed by each one's share of the step's optical depth; where a fog's transmittance reaches 0 in
+// the step, that fog's)
+vec3 fog_step_mix(Fog fog, vec2 before, vec2 after)
 {
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
     bool a_ends = after.x >= 1.0, p_ends = after.y >= 1.0;
@@ -96,4 +106,13 @@ vec3 fog_step_albedo(Fog fog, vec2 before, vec2 after)
     float tp = log(max(1.0 - before.y, 1.0e-30)) - log(1.0 - after.y);
     float total = ta + tp;
     return abs(total) > 1.0e-12 ? (atmospheric * ta + planar * tp) / total : 0.5 * (atmospheric + planar);
+}
+
+// the fog's colour (linear) of the medium between two points along a ray, the coverages at each (each fog's colour by
+// its share of the step's optical depth; where a fog's transmittance reaches 0 in the step, that fog's), over the
+// light it is lit by, sky (e0_sky, above; 0: 1): a step's in-scattered light is this x its e0 x (T before - T after)
+vec3 fog_step_colour(Fog fog, vec2 before, vec2 after, vec3 sky)
+{
+    vec3 reference = max(sky.r, max(sky.g, sky.b)) > 0.0 ? max(sky, vec3(1.0e-6)) : vec3(1.0);
+    return fog_step_mix(fog, before, after) / reference;
 }

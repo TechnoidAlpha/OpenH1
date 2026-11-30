@@ -42,7 +42,7 @@
 // GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image three times the cells' width): the left
 //   third GRID's first output (history_image), the middle its second (reservoirs), the right the fog's in-scattered
 //   light to each cell's middle (grid_fog, lt/fog.glsl), and a last row of the view: texels 2-4 the fog's (pass.indirect
-//   [0..2]), texel 0 the
+//   [0..2]), texel 5 its colour's reference light (pass.fog_sky, lt/fog.glsl's fog_step_colour), texel 0 the
 //   output's window corners (indirect[3]: its pixels, which the surfaces' gl_FragCoord counts, where the pass lights
 //   at a reduced resolution too), texel 1 its near and far clip.
 // TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
@@ -1636,7 +1636,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
 // the fog's in-scattered light from the eye to the middle of a cell (lt/fog.glsl: the medium Halo's fog data
 // describes, lit by the cells' light): along the ray through the cell's column and row, a step from one slice's
 // middle to the next (the first from the eye), each step's light the mean of the two cells' e0 it joins (the first
-// the cell's own) times the step's albedo times the light it takes out of the view (T before - T after: energy kept
+// the cell's own) times the step's colour over its reference light (fog_step_colour) times the light it takes out of the view (T before - T after: energy kept
 // exactly, whatever the step's length). rgb the in-scattered radiance (the pass's units), a the transmittance from the
 // eye to the cell's middle
 vec4 grid_fog(int column, int row, int slice)
@@ -1658,7 +1658,7 @@ vec4 grid_fog(int column, int row, int slice)
         vec3 light = max(texelFetch(history_image, ivec2(column, s * GRID_HEIGHT + row), 0).rgb, vec3(0.0));
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         float t_before = (1.0 - before.x) * (1.0 - before.y), t_after = (1.0 - after.x) * (1.0 - after.y);
-        scattered += fog_step_albedo(fog, before, after) * step_light * (t_before - t_after);
+        scattered += fog_step_colour(fog, before, after, pass.fog_sky.rgb) * step_light * (t_before - t_after);
         before = after;
         light_before = light;
         transmittance = t_after;
@@ -1673,6 +1673,7 @@ vec4 grid_copy(ivec2 texel)
         return texel.x == 0 ? pass.indirect[3] : texel.x == 1 ?
             vec4(max(pass.camera[0].w, 1.0e-4), max(pass.camera[1].w, 2.0 * max(pass.camera[0].w, 1.0e-4)), 0.0, 0.0) :
             texel.x >= GRID_FOG_TEXEL && texel.x < GRID_FOG_TEXEL + 3 ? pass.indirect[texel.x - GRID_FOG_TEXEL] :
+            texel.x == GRID_FOG_TEXEL + 3 ? pass.fog_sky :
             vec4(0.0);
     if (texel.x >= 2 * GRID_WIDTH)
     {
