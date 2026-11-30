@@ -800,16 +800,18 @@ static struct
 
 /* display.temporal_aa: the upscaler's texture LOD bias at the render
 scale (its fraction of the display's pixels each way), each vendor's: AMD
-FSR's log2 of it less 1 (-1 at the native scale, -1.58 at 0.67), NVIDIA
-DLSS's and Apple MetalFX's log2 of it (0 at the native scale); 0 where the
-window is not upscaled */
+FSR's and NVIDIA DLSS's log2 of it less 1 (-1 at the native scale, -1.58 at
+0.67, -2 at DLSS's Performance 0.5: the DLSS Programming Guide 310.6.0, 3.5,
+its epsilon 0), Apple MetalFX's log2 of it (0 at the native scale); 0 where
+the window is not upscaled */
 static float temporal_lod_bias(void)
 {
 	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
+	int technique = motion_vectors_technique();
 
 	if (!temporal_upscaling() || !(fraction > 0.0f))
 		return 0.0f;
-	return log2f(fraction) - (motion_vectors_technique() == 1 ? 1.0f : 0.0f);
+	return log2f(fraction) - (technique == 1 || technique == 2 ? 1.0f : 0.0f);
 }
 
 /* the draw takes the world's light where its window is given: one of the
