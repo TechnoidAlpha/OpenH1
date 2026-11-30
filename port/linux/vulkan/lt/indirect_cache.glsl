@@ -18,6 +18,16 @@
 // less than 0 (light is never negative): evaluated with each hit's own normal, so a floor and a wall in one cell, or a
 // bump's tilt, each see their own light.
 //
+// The lit layers: the direct irradiance over pi its surfaces receive from the lights themselves, every source but
+// the narrow suns (indirect.glsl's SUNS_NARROW: their sharp shadows are each reader's own ray), static (the level's
+// light sources, the wide suns and fills) and dynamic (the dynamic lights, the flashlight, the objects' lamps) apart
+// as the indirect's. Kept per face as a mean (no direction: the hit's direct sample sums several lights), from the
+// next-event samples the update already takes at each path's first hit (v1). So with the hit's own albedo and
+// emission an entry gives a point's whole outgoing light, emission + albedo x (narrow suns + lit + indirect), as
+// SHaRC's and Lumen's surface caches do, the texture's detail left to the reader's own material. The lit layers and
+// the indirect ones never hold the same light: the indirect samples are what a ray meets (a surface's reflected
+// light, the dome), never a light's own emission or a sun's disk.
+//
 // Updates (UPDATE, xgpu_vulkan_lt.c's frame, one draw of CACHE_PATHS texels): a path from a pixel of a stratum of
 // the view; at each of its vertices one ray (uniform over the vertex's hemisphere: each sample's moments are 2 pi L
 // and 2 pi L w, unbiased) and, at the hit, its direct light (next-event estimation, the unified light's) and the cache
@@ -33,6 +43,9 @@
 //   than the direct light's own history), started again where the dynamic lights about the entry change (a light
 //   came or went: its light-id hash), and let go of where no sample came for as long (its light is of the past);
 // - an entry is let go of only where its bucket overflowed this frame (no room for a new cell): the one longest unwritten.
+//
+// The lit layers are merged as the indirect ones, by the same rules (STATIC_COUNT, DYNAMIC_FRAMES, the same keys
+// and the movable objects' mark), with their own sample counts (only v1 carries a direct sample).
 //
 // Lookups (cache_query): the 8 cells about the point at its level and at the next (blended by the level's fraction),
 // trilinear over the cells' middles, each face by the share of the normal along its axis (n_a^2: they sum to 1), each
@@ -53,7 +66,7 @@
 // the buffer's words: the buckets' overflow marks, the entries' keys, then the entries
 #define CACHE_KEYS CACHE_BUCKETS
 #define CACHE_DATA (CACHE_KEYS + CACHE_ENTRIES)
-#define CACHE_ENTRY_WORDS 52u
+#define CACHE_ENTRY_WORDS 65u
 // (the cache's words; the buffer is twice that: the second half the workbench's checkpoint's copy)
 #define CACHE_WORDS (CACHE_DATA + CACHE_ENTRIES * CACHE_ENTRY_WORDS)
 // an entry's words: the resolved layers (each channel's m0, m1 as 4 halves in 2 words), the centroid, the counts,
@@ -73,6 +86,14 @@
 #define E_MIDDLE 47u
 #define E_SUM_COUNT 50u
 #define E_SUM_MOVED 51u
+// the lit layers: each channel's mean as halves (r g, b), counts, this frame's sums (floats) and samples
+#define E_LIT_STATIC 52u
+#define E_LIT_DYNAMIC 54u
+#define E_LIT_STATIC_COUNT 56u
+#define E_LIT_DYNAMIC_COUNT 57u
+#define E_SUM_LIT_STATIC 58u
+#define E_SUM_LIT_DYNAMIC 61u
+#define E_SUM_LIT_COUNT 64u
 // the static layer's count: the resolved half's significand (11 bits) tells no more samples apart
 #define STATIC_COUNT 2048.0
 
@@ -152,17 +173,30 @@ vec3 cache_layer(int entry, uint layer, vec3 n)
     return max(e, vec3(0.0));
 }
 
+// a lit layer's irradiance over pi (its mean)
+vec3 cache_lit_layer(int entry, uint layer)
+{
+    uint at = cache_word(entry, layer);
+    return max(vec3(unpackHalf2x16(rcache.words[at]), unpackHalf2x16(rcache.words[at + 1u]).x), vec3(0.0));
+}
+
 // THE lookup (every consumer's: a bounce's hit, a reflection's, the light grid's): the indirect irradiance over pi
 // at p for normal n, interpolated over the entries about p: the static layer returned, the dynamic in dynamic;
 // coverage the share of it that is known: the levels' weights whose cell holding p itself (its dominant face) has
 // samples. (Not the share of the interpolation's weight found: a corner cell in the air beside a surface holds no
 // entry because no surface is in it, which is no unknown light; counted as missing, a flat floor read about half
 // known)
-vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out bool held)
+//
+// lit: the lit layers' (static + dynamic), interpolated alike over the entries that hold them; lit_coverage their
+// share known (the cell holding p has lit samples), lit_held any found
+vec3 cache_query_all(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out bool held, out vec3 lit,
+    out float lit_coverage, out bool lit_held)
 {
-    coverage = 0.0;
-    held = false;
-    dynamic = vec3(0.0);
+    coverage = lit_coverage = 0.0;
+    held = lit_held = false;
+    dynamic = lit = vec3(0.0);
+    vec3 sum_lit = vec3(0.0);
+    float lit_weights = 0.0;
     float s = cache_level(p), whole = floor(s), f = s - whole;
     vec3 sum = vec3(0.0), sum_dynamic = vec3(0.0);
     float weights = 0.0;
@@ -178,6 +212,8 @@ vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, ou
             int own = cache_entry(ivec3(floor(p / size)), level, cache_face_of(n));
             if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_STATIC_COUNT)]) > 0.0)
                 coverage += wl;
+            if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_LIT_STATIC_COUNT)]) > 0.0)
+                lit_coverage += wl;
         }
         for (int corner = 0; corner < 8; corner++)
         {
@@ -206,9 +242,21 @@ vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, ou
                 sum += w * cache_layer(entry, E_STATIC, n);
                 sum_dynamic += w * cache_layer(entry, E_DYNAMIC, n);
                 weights += w;
+                if (uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0)
+                {
+                    sum_lit += w * (cache_lit_layer(entry, E_LIT_STATIC) + cache_lit_layer(entry, E_LIT_DYNAMIC));
+                    lit_weights += w;
+                }
             }
         }
     }
+    if (lit_weights > 0.0)
+    {
+        lit_held = true;
+        lit = sum_lit / lit_weights;
+    }
+    else
+        lit_coverage = 0.0;
     if (weights <= 0.0)
     {
         coverage = 0.0;
@@ -217,6 +265,14 @@ vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, ou
     held = true;
     dynamic = sum_dynamic / weights;
     return sum / weights;
+}
+
+vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out bool held)
+{
+    vec3 lit;
+    float lit_coverage;
+    bool lit_held;
+    return cache_query_all(p, n, coverage, dynamic, held, lit, lit_coverage, lit_held);
 }
 
 vec3 cache_query(vec3 p, vec3 n, out float coverage, out bool held)
@@ -260,11 +316,15 @@ int cache_claim(ivec3 c, int level, uint face)
 }
 
 // one sample of the radiance arriving at p (geometric normal n) from direction w (uniform over n's hemisphere), its
-// static and dynamic parts; moved: its path met a movable object. Into p's entries at its level and the next
-void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved)
+// static and dynamic parts; moved: its path met a movable object; lit: with it one sample of p's direct irradiance
+// over pi (the lit layers', static and dynamic: lit_static, lit_dynamic). Into p's entries at its level and the next
+void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved, bool lit, vec3 lit_static,
+    vec3 lit_dynamic)
 {
     if (any(isnan(static_light)) || any(isinf(static_light)) || any(isnan(dynamic_light)) || any(isinf(dynamic_light)))
         return;
+    lit = lit && !any(isnan(lit_static)) && !any(isinf(lit_static)) && !any(isnan(lit_dynamic)) &&
+        !any(isinf(lit_dynamic));
     int whole = int(floor(cache_level(p)));
     uint face = cache_face_of(n);
     for (int l = 0; l < 2; l++)
@@ -295,6 +355,15 @@ void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, 
             }
         }
         cache_add(cache_word(entry, E_SUM_COUNT), 1.0);
+        if (lit)
+        {
+            for (int ch = 0; ch < 3; ch++)
+            {
+                cache_add(cache_word(entry, E_SUM_LIT_STATIC + uint(ch)), lit_static[ch]);
+                cache_add(cache_word(entry, E_SUM_LIT_DYNAMIC + uint(ch)), lit_dynamic[ch]);
+            }
+            cache_add(cache_word(entry, E_SUM_LIT_COUNT), 1.0);
+        }
         if (moved)
             atomicAdd(rcache.words[cache_word(entry, E_SUM_MOVED)], 1u);
     }
