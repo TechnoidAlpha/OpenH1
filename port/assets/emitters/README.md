@@ -27,9 +27,9 @@ glowing shaders, the sky's lights and its outdoor ambient dome, and light tags' 
   - a50's floodlights: the old per-light fit gave 0.617 of power for their 1.8, the unit gives 0.573.
   - the per-BSP solves below: 0.27 (median) to 0.43 (power-weighted), 1/pi in the middle.
   - b30's sun: fitted 0.596, about 1.9x the unit. That is the bake's extra contrast (sunlit / shade 5.88 against the
-    traced 3.78), which the camera's light curve now carries (xgpu_hdr.h `XGPU_HDR_CAMERA_LIGHT_CONTRAST`, 1.33 =
-    ln 5.88 / ln 3.78, pivot 0.18, per channel on the light at compose where the pass is the whole light), not the
-    sun's power.
+    traced 3.78). The camera carried it once as a contrast curve (1.33); it is gone: the camera's exposure is the
+    reference viewing's (xgpu_hdr.h XGPU_HDR_MODE_CAMERA), and a remaining sun/shade gap is the light transport's
+    to find, not a curve's.
 - **Removed:** the per-channel sky k's (sun 0.558/0.592/0.722, sky 0.324/0.338/0.506), the baked lights' 0.446, the
   object lamps' 5.36, the bounce's glow k 0.48, and the frame's luminance contrast 1.22 where the sky lit the view.
 - **Not the tool's data:**

@@ -9425,20 +9425,12 @@ static unsigned int lt_e1_guides(struct module *m, struct pixel_state *state, un
 		lt_octahedral(m, normal), material, motion });
 }
 
-/* the camera's light curve (xgpu_hdr.h's XGPU_HDR_MODE_CAMERA): the light's
-luminance Y, before the albedo multiplies, to PIVOT (Y / PIVOT)^CONTRAST,
-its chroma kept (the light times (Y / PIVOT)^(CONTRAST - 1)), so a light's
-colour stays its designer's and the curve does not saturate; where the
-pass's light is the whole light (live), else as it is */
-static unsigned int lt_light_curve(struct module *m, unsigned int light, unsigned int live)
+/* the pass's light where it is the whole light (live): never less than 0
+(light is never negative), else as it is. No curve on it: the camera's
+exposure is the reference viewing's (xgpu_hdr.h's XGPU_HDR_MODE_CAMERA) */
+static unsigned int lt_light_live(struct module *m, unsigned int light, unsigned int live)
 {
-	unsigned int positive = fmax_scalar(m, 3, light, 0.0f);
-	unsigned int luminance = fmax_scalar(m, 1, fdot(m, positive,
-		constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f })), 1.0e-12f);
-	unsigned int gain = ext2(m, GLSL_POW, m->t_float, fmul(m, 1, luminance,
-		constant_float(m, 1.0f / XGPU_HDR_CAMERA_LIGHT_PIVOT)), constant_float(m, XGPU_HDR_CAMERA_LIGHT_CONTRAST - 1.0f));
-
-	return select_n(m, 3, live, fscale(m, 3, positive, gain), light);
+	return select_n(m, 3, live, fmax_scalar(m, 3, light, 0.0f), light);
 }
 
 /* ... the traced lights' light (linear, at display.rt_bounce's binding:
@@ -9467,9 +9459,8 @@ static unsigned int lt_e1_add(struct module *m, struct pixel_state *state, unsig
 	structure's, whose pixel a model the pre-pass did not draw reads) */
 	if (!tint)
 		light = fmax_scalar(m, 3, light, 0.0f);
-	/* (the camera's light curve where the pass's light is the whole light:
-	the alpha below) */
-	light = lt_light_curve(m, light, compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 3), constant_float(m, 0.5f)));
+	/* (where the pass's light is the whole light: the alpha below) */
+	light = lt_light_live(m, light, compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 3), constant_float(m, 0.5f)));
 	if (tint)
 		light = fmul(m, 3, light, tint);
 	/* (the light's alpha: 1 where the level is lit live (lt/e1.frag's
@@ -10133,9 +10124,8 @@ static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, 
 	light = lt_grid_light(m, state, shaded, &grid);
 	if (lt_grid_view())
 		return lt_grid_view_colour(m, light, grid);
-	/* (the camera's light curve, as lt_e1_add's where the pass's light is
-	the whole light) */
-	light = lt_light_curve(m, light, grid);
+	/* (as lt_e1_add's where the pass's light is the whole light) */
+	light = lt_light_live(m, light, grid);
 	/* (tint: the structure's; none, a model's) */
 	if (tint)
 		light = fmul(m, 3, light, tint);
@@ -10293,7 +10283,7 @@ static unsigned int lt_grid_apply(struct module *m, struct pixel_state *state, u
 	if (lt_grid_view())
 		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, result, 3));
 
-	light = lt_light_curve(m, light, live);
+	light = lt_light_live(m, light, live);
 	lit = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, rgb, 0.0f),
 		constant_splat(m, 3, 2.2f)), light), constant_splat(m, 3, 1.0f / 2.2f));
 	return vec4_of(m, select_n(m, 3, live, lit, rgb), extract(m, result, 3));

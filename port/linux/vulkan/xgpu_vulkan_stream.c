@@ -5778,7 +5778,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	struct stream_target *depth = stream.color == record->target ? target_get(stream.depth) : NULL;
 	struct xgpu_vulkan_image *color_image, *depth_image;
 	struct xgpu_hdr_frame frame;
-	float hdr[4], camera[4] = { 1.0f, XGPU_HDR_CAMERA_EXPOSURE, 0.0f, 0.0f };
+	float hdr[4];
 
 	(void)context;
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F || target->layers > 1)
@@ -5806,9 +5806,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
-	/* (the camera's contrast is on the light, at the compose: xgpu_hdr.h's
-	XGPU_HDR_MODE_CAMERA; the frame's stays 1) */
-	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr, camera);
+	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr);
 	/* (the stream's targets again: the same, so that the pass goes on) */
 	targets_bind();
 }
