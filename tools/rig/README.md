@@ -153,12 +153,12 @@ python3 tools/rt2_bench.py run ... --checkpoint 120   # the new code's reach bef
 python3 tools/rt2_bench.py run ... --exact            # each try a fresh replay, every frame whole (~35 s)
 ```
 One replay serves every try, across separate `run` commands: the first `run` of a recording and replay build on a
-rig starts a kept replay there (`tools/rt2_bench_keep.py`, detached; ended by 20 idle minutes, the owner playing, a
+rig starts a kept replay there (`tools/rt2_bench_keep.py`, detached; ended by 5 idle minutes, a run waiting for the GPU, the owner playing, a
 rebuild, or to keep at most 3), which plays the moment once exactly and keeps the light pass's whole state a
 checkpoint (`--checkpoint` frames) before the measured frames; each try (this run's or a later one's) reloads the
 changed kernels (compiled on the Mac, sent to the rig) and settings, puts that state back and plays the rest whole,
 the last picture to `build/rt2_bench/v<N>.png`. Each run says `warm: from the kept checkpoint` or `cold (why)`
-(a50 on omarchy: cold 56 s, warm 6-10 s, the 90 frames drawn; the kept replay holds the GPU lock only during a run). Unchanged code gives the full replay's frames bit for bit (`verify` checks it);
+(a50 on omarchy: cold 56 s, warm 6-10 s, the 90 frames drawn; a kept replay holds the GPU lock shared and one of its 3 picture slots for as long as its replay lives, idle too, since its memory stays on the GPU; idle, it gives them up at once to a measuring run or a picture run waiting for a slot). Unchanged code gives the full replay's frames bit for bit (`verify` checks it);
 `verify --change VAR=value` shows how far a try strays by the frames since the checkpoint. How the light list is built
 (`port/linux/game/lt_lights_build.c`: the kinds, the k's, the spot conversion, the suns' and the sky's constants,
 the object lamps' choice) is tried with `--unit` on a recording made by a build with the list's inputs
@@ -186,7 +186,7 @@ light missing). The reference is the same kernels on the same held frame with th
 the bounce traced, no denoiser: its input sample accumulated, 2000 plays after 200, converged when the mean's error
 from 8 batches is under 1%); what stays is the data and the models (the sky, the materials, the lamps' power, one
 bounce from the hits' direct light, the bounce at half resolution, the first-person and forward receivers' paths).
-Everything stays on the rig; the 5900X (after the owner check) accumulates fastest.
+Everything stays on the rig; the 5900X (after the owner check) accumulates fastest. view, reference, terms and triage ask the recording's kept replay too (the one `run` keeps, started cold where there is none): each job from its checkpoint (`CHECKPOINT_FRAMES` or up to 240 more before the frame, played whole), one job after another, the job's settings given by `rt_reload`; no replay of a job's own but on bosgame or a classic recording (no light pass to keep), said loudly. Each summary names the denoiser.
 Each result (every accumulation, the denoiser's numbers, the presented pictures' numbers) is kept beside the
 recording (`<recording>/cache/<key>`) under a key of everything it depends on: the recording's bytes, the replay's
 binary (the backend's C and the built-in kernels' SPIR-V; only the commit label and the linker's build id left

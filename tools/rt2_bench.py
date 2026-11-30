@@ -53,8 +53,9 @@ verify --converge measures its error). --hold instead holds the moment's
 frame (played exactly first) as though the world stood still while time goes on: the noise and the convergence.
 
 Checkpoints (the default): one replay serves every try, across runs: on omarchy and the 5900X the replay is kept on
-the rig for (recording, replay build) by the first run (tools/rt2_bench_keep.py: ended after 20 idle minutes, when the
-owner plays, when the replay is rebuilt), and later runs join it, so only the first plays the recording through; each
+the rig for (recording, replay build) by the first run (tools/rt2_bench_keep.py: ended after 5 idle minutes, when a
+run waits for the GPU, when the owner plays, when the replay is rebuilt), and later runs join it, so only the first
+plays the recording through (view, reference, terms and triage join it too: kept_job); each
 run says "warm: from the kept checkpoint" or "cold (why)". It plays the recording once, exactly, to --checkpoint
 frames before the first measured frame and keeps the light pass's whole state there (rt_checkpoint: its images and
 histories, the bounce's, the denoiser's, the pre-pass's occlusion's). Each try then reloads the kernels and settings
@@ -1619,11 +1620,16 @@ def triage(args):
         request = {"cmd": "rt_frames", "n": frame if n is None else n, "count": 1, "warm": -1, "last": 1, "inline": True,
                    "compress": True, "regions": sum(regions, [])}
 
+        # (the classic recording: no light pass to keep a checkpoint of, so a replay of its own, exact)
+        classic = where == classic_folder
+
         def draw():
+            if classic:
+                return {"stats": draw_once(args.host, args.build, where, request, env)["stats"]}
             reply, _ = job_reply(args.host, args.build, where, env, request)
             return {"stats": reply["stats"]}
 
-        return kept(where, env, as_drawn(args.host, request), draw)["stats"]["regions"]
+        return kept(where, env, request if classic else as_drawn(args.host, request), draw)["stats"]["regions"]
 
     def side():
         """the exact frames beside the accumulations: the denoiser's view, the classic and the game's pictures"""
