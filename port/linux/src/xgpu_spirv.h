@@ -638,6 +638,12 @@ glass draw's layer's mirror rays at each pixel (lt/indirect.glsl's GLASS:
 RGBA16F, rgb the radiance, a the hits' share), traced just before the
 draw; a 1x1 of zeros where none is (nothing reflected) */
 #define XGPU_SPIRV_BINDING_LT_GLASS 13
+/* the sky map, the visible sky's light (port/linux/vulkan/lt/sky.glsl's
+layout: RGBA32F, its harmonics' nine at row XGPU_SPIRV_LT_SKY_SH_ROW from
+x XGPU_SPIRV_LT_SKY_SH_X); a 1x1 of zeros where none is (no sky light) */
+#define XGPU_SPIRV_BINDING_LT_SKY 14
+#define XGPU_SPIRV_LT_SKY_SH_X 512
+#define XGPU_SPIRV_LT_SKY_SH_ROW 511
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8
 #define XGPU_SPIRV_LT_SUN_ROW 128
 #define XGPU_SPIRV_LT_SUNS 8

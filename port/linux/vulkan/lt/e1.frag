@@ -74,6 +74,8 @@
 #define SUN_WIDE_RAYS 8
 // ... and a narrow one's (the sun's penumbra: a crown's edge, a structure's)
 #define SUN_NARROW_RAYS 2
+// the visible sky's samples a frame (sky_direct), as a wide fill's rays were
+#define SKY_RAYS SUN_WIDE_RAYS
 // how far the suns' rays go (world units): past any BSP (a Halo BSP is well under 1 km across), so a dynamic object
 // at any height between a surface and the sun shadows it (a Pelican high overhead)
 #define SUN_REACH 4096.0
@@ -323,7 +325,7 @@ layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
 // a light table row's texel 6's z its entry plus 1); a white cube where none)
 #define GELS 8
 layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
-// (the sky map: the sky the game draws, what a reflection's ray that leaves the scene sees, xgpu_vulkan_lt_sky.c)
+// (the sky map: the sky the game draws, the scene's sky light, what a ray that leaves the scene sees: lt/sky.glsl)
 #define SKY_MAP
 #include "sky.glsl"
 
@@ -1305,6 +1307,33 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
     return light;
 }
 
+// lit live: the visible sky's direct light at p (the pass's units: the irradiance over pi a white surface shows), the
+// sky map's (lt/sky.glsl: the sky the game draws, its radiance along every direction): rays samples drawn by its
+// luminance (sky_sample), each with its visibility to SUN_REACH through what the bounce's rays meet (MASK_AO: the
+// same occluders as the bounce's cosine rays, its other technique), weighed against them by the balance heuristic
+// (sky_cosine_share: a bounce ray that leaves the scene takes the rest). f = L V max(shaded.d, 0) / pi where the
+// geometric normal faces d. The sun is not in the map's light (the game's sky draws it as a disk of at most 1, no
+// more than its glow): the sun's is sun_real's, the tag's
+vec3 sky_direct(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
+{
+    vec3 light = vec3(0.0);
+    if (!sky_lit())
+        return light;
+    vec3 origin = ray_origin(p, n);
+    for (int k = 0; k < rays; k++)
+    {
+        float pdf;
+        vec3 d = sky_sample(stratified(pixel, 41.0 + float(k)), pdf);
+        float facing = dot(n, d), lit = max(dot(shaded, d), 0.0);
+        if (!(pdf > 0.0) || facing <= 0.0 || lit <= 0.0)
+            continue;
+        float cosine = facing / SKY_PI;
+        vec3 f = sky_radiance(d) * (lit / SKY_PI);
+        light += f / (pdf + cosine) * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_AO);
+    }
+    return light / float(rays);
+}
+
 // where p (normal n, owner word) was the frame before, on the same surface (the previous frame's guides within 3%
 // in distance, 25 degrees in normal, the same owner): its pixel there; else false (a disocclusion)
 bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
@@ -1696,6 +1725,12 @@ void main()
     {
         bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
         lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
+    }
+    // (lit live: the visible sky's direct light, sky_direct)
+    if ((pass.lights.z & LIGHTS_REAL) != 0)
+    {
+        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
+        lit += sky_direct(p, n, shaded, pixel, fresh ? max(SUN_FIRST, SKY_RAYS) : SKY_RAYS);
     }
     // (lit live: the objects' own lamps, a Pelican's bay lit by its strips)
     if ((pass.lights.z & LIGHTS_REAL) != 0 && pass.emitter_bases.w > 0)
