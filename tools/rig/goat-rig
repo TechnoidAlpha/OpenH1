@@ -62,6 +62,10 @@ def hosts():
 DEFAULT_TARGETS = ["build/linux_x86_64/halo", "build/linux_x86_64/openh1.assets",
                    "build/linux_x86_64/prepared.records"]
 BUILD_SLOTS = 2
+# the replays' ninja targets and binaries: each binary's commit stamped beside it (<binary>.built-from) by the build
+# that made it, so rt2_bench.py can tell a replay built from another commit (goat-rig build <ref> alone builds the
+# game, not the replay) and rebuild it
+REPLAYS = {"linux_replay": "build/linux_x86_64/halo_replay", "windows_replay": "build/windows/halo_replay.exe"}
 # the multiplayer maps' scenario names (--map bloodgulch)
 STOCK_MAPS = {name: f"levels\\test\\{name}\\{name}" for name in (
     "beavercreek", "bloodgulch", "boardingaction", "carousel", "chillout", "damnation", "dangercanyon",
@@ -259,6 +263,9 @@ def cmd_build(argv):
             text = (tree / "build.log").read_text(errors="replace").splitlines()
             print("\n".join([line for line in text if "error:" in line or "FAILED" in line][:40] or text[-30:]))
             die(f"build of {args.ref} ({sha[:10]}) failed after {seconds:.0f} s: {tree / 'build.log'}", status=1)
+        for target, binary in REPLAYS.items():
+            if target in targets or binary in targets:
+                (tree / (binary + ".built-from")).write_text(sha + "\n")
     say(f"built {args.ref} ({sha[:10]}) in {seconds:.0f} s")
     print(tree / "build" / ("windows/halo.exe" if args.windows else "linux_x86_64/halo"))
     return tree, sha, seconds
