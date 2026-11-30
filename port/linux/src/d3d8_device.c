@@ -502,6 +502,11 @@ struct draw_inputs
 	/* the sky being drawn (halo_gpu_preparation_sky), and a visibility test
 	(an occlusion query) around the draws */
 	uint32_t sky, visibility;
+	/* (display.ray_traced_lighting) the sky's draws are for the light
+	pass's sky map alone (halo_sky_light_only): sent as
+	HALO_TIMING_SKY_LIGHT, which the backend captures and never draws to
+	the screen (category_send), so the draw's output depends on it */
+	int32_t sky_light_only;
 	/* display.ambient_occlusion "world": the window's span as the game draws
 	it (WORLD_AO_SPAN_*: halo_world_ao_span), whatever the setting */
 	int32_t world_span;
@@ -690,11 +695,20 @@ static DWORD rt_reflection_modes(DWORD texture_modes)
 	return ((DWORD)tag << XGPU_TEXTURE_MODES_RT_REFLECTION_SHIFT) & XGPU_TEXTURE_MODES_RT_REFLECTION;
 }
 
+/* (halo_sky_light_only) the sky's draws for the light pass's sky map
+alone (draw_inputs' sky_light_only) */
+void halo_sky_light_only(int on)
+{
+	inputs.sky_light_only = on != 0;
+}
+
 /* the game's renderer's category, for the backend's timing
-(xgpu_backend_category) */
+(xgpu_backend_category); the sky's (rasterizer.h's
+_rasterizer_profile_model_sky, 1) HALO_TIMING_SKY_LIGHT while it is drawn
+for the light alone */
 static void category_send(int category)
 {
-	xgpu_backend_category(category);
+	xgpu_backend_category(inputs.sky_light_only && category == 1 ? HALO_TIMING_SKY_LIGHT : category);
 }
 
 /* ---------- display.ambient_occlusion "world" (port/linux/game/world_ao.c,
@@ -10754,6 +10768,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	inputs.hdr_view = FALSE;
 	inputs.hdr_category = -1;
 	inputs.hdr_kind = 0;
+	inputs.sky_light_only = FALSE;
 	/* (display.soft_particles: a group cut short leaves the next frame hard) */
 	inputs.soft_group = FALSE;
 	inputs.rt_reflection = 0;
