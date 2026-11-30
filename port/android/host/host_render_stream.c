@@ -937,10 +937,18 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 	{
 		const struct xgpu_stream_world_ao_mesh *mesh = (const void *)start;
 
+		/* (id 0's own kinds: the textures' slots, the poses, and the
+		materials' evaluations and animated values) */
+		int whole_map = mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES ||
+			mesh->kind == XGPU_WORLD_AO_MESH_MATERIALS || mesh->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME;
+
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
-			(!mesh->id && mesh->kind != XGPU_WORLD_AO_MESH_TEXTURES && mesh->kind != XGPU_WORLD_AO_MESH_POSES &&
-				(mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
-			(mesh->id && (mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES)) ||
+			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
+			(mesh->id && whole_map) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_MATERIALS && (mesh->count > XGPU_WORLD_RT_MATERIALS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_material_eval) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME && (mesh->count > XGPU_WORLD_RT_MATERIALS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_material_frame) != mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_TRIANGLES && (uint64_t)mesh->count * 36u != mesh->size) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_RELEASE && (mesh->count || mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES &&
@@ -950,7 +958,7 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				mesh->size < sizeof(struct xgpu_world_rt_mesh)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_POSES &&
 				(mesh->count > XGPU_WORLD_RT_POSES || (uint64_t)mesh->count * sizeof(struct xgpu_world_rt_pose) != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_POSES ||
+			mesh->kind > XGPU_WORLD_AO_MESH_MATERIAL_FRAME ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);
