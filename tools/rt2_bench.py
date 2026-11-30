@@ -79,11 +79,10 @@ stamp goat-rig build leaves beside it) against the ref's in the mirror and, when
 (goat-rig build <ref> linux_replay, about 30 s warm; the kept replay then ends and a new one starts), printing the
 commit it runs. Recordings hold the game's art: they stay on the rig.
 
-A shared recording is keyed by the build's RENDER SIDE alone (rt2_bench_hosts.RENDER_SIDE): the stream's format and
-its ends (xgpu_stream*, xgpu_backend.h, d3d8_device.c, the recorder and decoder) and the code that writes its records
-(render_prepared.c, world_rt*, lt_lights.c, lt_emitters.c, dynamic_lights*, the materials, the game's rasterizer),
-plus port_config.c (it mixes render defaults in) and the moment's staging. A change anywhere else (gameplay, AI,
-menus, audio, networking, tools) keeps every recording valid; one of these re-keys them (recorded again).
+A shared recording is keyed by the build's whole game side less the areas known not to touch the render stream
+(rt2_bench_hosts.NOT_RENDER_SIDE: the replay side, bots and AI, menus, audio, networking, saves, tools, docs), plus
+the moment's staging. A change in a listed area keeps every recording valid; any other change, an unlisted new file
+included, re-keys them (recorded again), so a stale recording never replays.
 
 --host bosgame: the same on the Windows VM's RTX 3090 (rt2_clips.py's bosgame hosts: the hops through omarchy, Git
 Bash in the VM), the Windows build and its replay (windows_replay) cross-compiled on omarchy, the replay copied

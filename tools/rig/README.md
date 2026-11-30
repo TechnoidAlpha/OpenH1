@@ -198,13 +198,11 @@ rebuild or recording draws only what it changes; `--no-cache` draws everything. 
 
 **Shared recordings, one per moment and game side** (`tools/rt2_bench_hosts.py`): a recording holds what the game
 sent the renderer, so it stays valid for every build whose render side is the same. Recordings live in
-`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's render side
-alone (`RENDER_SIDE`: the stream's format and its ends, xgpu_stream*, xgpu_backend.h, d3d8_device.c, the recorder and
-decoder; the code that writes its records, render_prepared.c, world_rt*, lt_lights.c, lt_emitters.c,
-dynamic_lights*, the materials, the game's rasterizer; port_config.c, which mixes render defaults in), plus the
-moment's staging. Gameplay, AI, menus, audio, networking, tools, docs and the replay side (port/linux/vulkan,
-xgpu_spirv.c, port/tools/replay, lt_lights_build.c) never re-key. A new render-side file must match a `RENDER_SIDE`
-pattern.
+`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's whole
+game side less the areas known not to touch the render stream (`NOT_RENDER_SIDE`: the replay side, port/linux/vulkan,
+xgpu_spirv.c, port/tools/replay, lt_lights_build.c; bots and AI, menus and their assets, audio, networking, saves,
+tools, docs), plus the moment's staging. A change there keeps every recording valid; anything else re-keys, an
+unlisted new file included (port_config.c too: it mixes render defaults in).
 `record` REFUSES when a valid recording of the moment exists on any rig and says which (`--force-new REASON` records
 a new generation anyway, the reason logged on the rig and a row added to `~/dev/rt2-recordings.md`); `--name NAME`
 becomes a link to the shared one. `run`, `view`, `reference`, `terms`, `triage` and `verify` find it by `--moment`

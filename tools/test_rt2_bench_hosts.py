@@ -44,11 +44,11 @@ def tree(**changed):
 
 
 def gk(text, platform):
-    return hosts.game_key(text, platform, hosts.RENDER_SIDE, hosts.RENDER_SIDE_EXCLUDED)
+    return hosts.game_key(text, platform, hosts.NOT_RENDER_SIDE, hosts.RENDER_SIDE_KEPT)
 
 
 def key(**changed):
-    return hosts.game_key(tree(**changed), "linux", hosts.RENDER_SIDE, hosts.RENDER_SIDE_EXCLUDED)
+    return hosts.game_key(tree(**changed), "linux", hosts.NOT_RENDER_SIDE, hosts.RENDER_SIDE_KEPT)
 
 
 def changed(path):
@@ -82,8 +82,8 @@ class RecordingKey(unittest.TestCase):
                      "port/linux/game/lt_lights_build.c", "docs/replay_protocol.md", "tools/rt2_bench.py"):
             self.assertEqual(changed(path), base, path)
 
-    def test_a_new_render_file_is_stale(self):
-        self.assertNotEqual(gk(tree() + "\n100644 blob c1\tport/linux/game/world_new.c", "linux"), key())
+    def test_a_new_unlisted_file_is_stale(self):
+        self.assertNotEqual(gk(tree() + "\n100644 blob c1\tport/linux/game/new.c", "linux"), key())
         self.assertEqual(gk(tree() + "\n100644 blob c1\tport/linux/game/bots_new.c", "linux"), key())
 
     def test_platform_and_order(self):
@@ -95,7 +95,7 @@ class RecordingKey(unittest.TestCase):
         # (the rig runs game_key's own source: KEY_SCRIPT)
         import subprocess
         script = hosts.KEY_SCRIPT.format(source=__import__("inspect").getsource(hosts.game_key), platform="linux",
-                                         included=hosts.RENDER_SIDE, excluded=hosts.RENDER_SIDE_EXCLUDED)
+                                         excluded=hosts.NOT_RENDER_SIDE, kept=hosts.RENDER_SIDE_KEPT)
         out = subprocess.run([sys.executable, "-c", script], input=tree(), text=True, capture_output=True,
                              check=True).stdout.strip()
         self.assertEqual(out, key())
