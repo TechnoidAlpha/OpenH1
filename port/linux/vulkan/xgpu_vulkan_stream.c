@@ -5129,8 +5129,13 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		frame.hdr = pass.hdr != 0;
 		frame.sharpness = pass.sharpness > 0.0f ? pass.sharpness : 0.0f;
 		destination->written++;
-		/* (the technique: 2 NVIDIA DLSS, else AMD FSR) */
-		if (pass.technique == 2)
+		/* (the technique: the ray-traced lighting's DLSS Ray Reconstruction
+		on RTX, which takes Super Resolution's and FSR's place; else 2
+		NVIDIA DLSS, else AMD FSR) */
+		if (xgpu_vulkan_dlss_lt_pending() && xgpu_vulkan_dlss_lt_reconstruct((int)pass.window, frame.color,
+			frame.source, frame.destination, frame.destination_rectangle, frame.jitter, frame.reset))
+			;
+		else if (pass.technique == 2)
 			(void)xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
 		else
 			(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
@@ -6206,6 +6211,25 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		(void)xgpu_vulkan_post_prepare_hdr(depth_image ? XGPU_VULKAN_FORMAT_D24S8 : XGPU_VULKAN_FORMAT_NONE,
 			xgpu_vulkan_image_description(color_image)->samples, 1);
 		return;
+	}
+	/* (the ray-traced lighting's DLSS Ray Reconstruction on RTX, where no
+	temporal technique took the window's picture: here, before the tone
+	map, the window's lit picture at its own size) */
+	if (xgpu_vulkan_dlss_lt_pending())
+	{
+		int32_t window[4];
+		int axis;
+
+		for (axis = 0; axis < 2; axis++)
+		{
+			int32_t extent = (int32_t)(axis ? target->height : target->width);
+
+			window[axis] = record->corners[axis] < 0 ? 0 : record->corners[axis] > extent ? extent :
+				record->corners[axis];
+			window[axis + 2] = record->corners[axis + 2] < window[axis] ? window[axis] :
+				record->corners[axis + 2] > extent ? extent : record->corners[axis + 2];
+		}
+		(void)xgpu_vulkan_dlss_lt_reconstruct(-1, color_image, window, color_image, window, NULL, 0);
 	}
 	xgpu_vulkan_hdr_frame(&frame);
 	hdr[0] = (float)frame.mode;

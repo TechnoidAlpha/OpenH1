@@ -903,7 +903,8 @@ static void lt_settings(void)
 			"\"%s\" (checking)", lt.guide_view >= 0 ? "the" : "no such", given);
 	}
 	given = getenv("HALO_LT_GUIDES");
-	lt.guides_on = (given && strcmp(given, "0")) || lt.guide_view >= 0;
+	/* (and always for DLSS Ray Reconstruction, which reads them) */
+	lt.guides_on = (given && strcmp(given, "0")) || lt.guide_view >= 0 || xgpu_vulkan_dlss_lt_selected();
 	/* (HALO_LT_MATERIAL_RAYS=1, checking: the guides' materials the main
 	draw's primary rays', not the material pass's: xgpu_vulkan_lt_guides_get) */
 	given = getenv("HALO_LT_MATERIAL_RAYS");
@@ -3016,7 +3017,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	struct xgpu_vulkan_denoise_final shared;
 	struct lt_params params;
 	int32_t rectangle[4];
-	int axis, light, start, di;
+	int axis, light, start, cut, di;
 	/* (the mode in effect: HALO_LT_E1's, or, not given, the game's light
 	lists' (display.ray_traced_lighting's shipping configuration: the
 	denoised pass), never the setting's unread -2: tested as lt.mode, that
@@ -3027,6 +3028,12 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 
 	if (!mode)
 		return 0;
+	/* (on RTX the shipping pass's denoiser is DLSS Ray Reconstruction, after
+	the surfaces: the pass then draws its 1-spp samples as they are, no
+	history of its own (the bounce's and the reflections' included) and no
+	denoiser of ours, and hands its frame over below) */
+	if (mode == XGPU_VULKAN_LT_DENOISE && xgpu_vulkan_dlss_lt_selected())
+		mode = XGPU_VULKAN_LT_RAW;
 	/* (what the pass reads is not what it draws into) */
 	xgpu_vulkan_rt_bounce_set(NULL);
 	if (!inputs || !pass || !cells || !block || !lt_shaders())
@@ -3103,6 +3110,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	last frame's inputs are not had, or the pre-pass has no history: a cut,
 	a replay's hold begun again) */
 	start = light != lt.had_light || !lt.previous_valid || pass->history[0] == 0.0f;
+	/* (a cut: DLSS Ray Reconstruction's history begun again) */
+	cut = !lt.previous_valid || pass->history[0] == 0.0f;
 	if (light && lt.had_light)
 	{
 		float dx = params.lamp[0] - lt.last_lamp[0], dy = params.lamp[1] - lt.last_lamp[1];
@@ -3276,7 +3285,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.previous_valid = lt.previous_valid;
 	indirect_frame.live = (params.lights[2] & LT_LIGHTS_REAL) != 0;
 	/* (ours the denoiser: the bounce counted in its one temporal stage) */
-	indirect_frame.fold = mode == XGPU_VULKAN_LT_DENOISE && !xgpu_vulkan_dlss_lt_selected();
+	indirect_frame.fold = mode == XGPU_VULKAN_LT_DENOISE;
 	diffuse = xgpu_vulkan_lt_indirect_draw(&indirect_frame);
 	if (!diffuse)
 		diffuse = lt.means[lt.current];
@@ -3315,19 +3324,6 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		frame before's reservoirs: lt/di.glsl's main) */
 		if (lt.di_reshade_reservoir >= 0 && (lt.reshade_params.di[0] & LT_DI_ON))
 			lt.reshade_params.di[0] |= LT_DI_KEPT;
-		/* (HALO_LT_DENOISER=rr on RTX: DLSS Ray Reconstruction instead,
-		xgpu_vulkan_dlss.c; ours then not run at all) */
-		if (xgpu_vulkan_dlss_lt_selected())
-		{
-			struct xgpu_vulkan_dlss_lt_cameras cameras;
-
-			memcpy(cameras.camera, pass->camera, sizeof(cameras.camera));
-			memcpy(cameras.previous, pass->previous, sizeof(cameras.previous));
-			memcpy(cameras.previous_corners, pass->previous_corners, sizeof(cameras.previous_corners));
-			denoised = xgpu_vulkan_dlss_lt_denoise(diffuse, inputs, lt.guides, &cameras, rectangle,
-				!had || pass->history[0] == 0.0f);
-		}
-		else
 		{
 			/* (its gradients the direct light's alone: the re-shade's,
 			against the last frame's direct sample; the bounce folded in by
@@ -3397,6 +3393,32 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	}
 	xgpu_vulkan_rt_bounce_set(light_image);
 	lt.bound = light_image;
+	/* (DLSS Ray Reconstruction: this frame's G-buffer, for the lit picture
+	the surfaces make of this light, xgpu_vulkan_dlss_lt_reconstruct) */
+	if (xgpu_vulkan_dlss_lt_selected())
+	{
+		struct xgpu_vulkan_dlss_lt_frame handed;
+		struct xgpu_vulkan_lt_guides guides;
+		uint32_t albedos = (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO);
+
+		xgpu_vulkan_lt_guides_get(&guides);
+		memset(&handed, 0, sizeof(handed));
+		handed.inputs = inputs;
+		handed.guides = lt.guides;
+		if ((guides.valid & albedos) == albedos)
+		{
+			handed.diffuse_albedo = guides.images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO];
+			handed.specular_albedo = guides.images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO];
+		}
+		if (guides.valid & (1u << XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR))
+			handed.specular = guides.images[XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR];
+		memcpy(handed.camera, pass->camera, sizeof(handed.camera));
+		memcpy(handed.previous, pass->previous, sizeof(handed.previous));
+		memcpy(handed.previous_corners, pass->previous_corners, sizeof(handed.previous_corners));
+		memcpy(handed.rectangle, rectangle, sizeof(handed.rectangle));
+		handed.reset = cut;
+		xgpu_vulkan_dlss_lt_frame(&handed);
+	}
 	lt_state_log("after", inputs);
 	if (!lt.said)
 	{

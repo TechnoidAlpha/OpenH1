@@ -2056,6 +2056,7 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 			memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
 	if (!memory->memory && (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory)))
 	{
+		xgpu_vulkan_fail("no memory for a buffer of %llu bytes", (unsigned long long)requirements.size);
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		*buffer = VK_NULL_HANDLE;
 		return 0;
@@ -2545,6 +2546,33 @@ VkCommandBuffer xgpu_vulkan_early_commands(void)
 uint64_t xgpu_vulkan_completed(void)
 {
 	return completed_serial();
+}
+
+/* (the first reason the backend could no longer draw what it is asked) */
+static char failed_why[256];
+static int failed_said;
+
+void xgpu_vulkan_fail(const char *what, ...)
+{
+	va_list arguments;
+
+	if (__atomic_load_n(&failed_said, __ATOMIC_ACQUIRE))
+		return;
+	va_start(arguments, what);
+	vsnprintf(failed_why, sizeof(failed_why), what, arguments);
+	va_end(arguments);
+	__atomic_store_n(&failed_said, 1, __ATOMIC_RELEASE);
+	host_logf(HOST_LOG_ERROR, "vulkan: %s: the pictures from here on are wrong (what it is missing left out)",
+		failed_why);
+}
+
+int xgpu_vulkan_failed(char *why, uint32_t why_size)
+{
+	if (!__atomic_load_n(&failed_said, __ATOMIC_ACQUIRE))
+		return 0;
+	if (why && why_size)
+		snprintf(why, why_size, "%s", failed_why);
+	return 1;
 }
 
 /* ---------- HALO_VULKAN_DISCARDS: the main command buffer in segments
@@ -4672,6 +4700,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	{
 		host_logf(HOST_LOG_ERROR, "vulkan: cannot make a %ux%u image of format %u", description->width, description->height,
 			(unsigned)description->format);
+		if (image->format != VK_FORMAT_UNDEFINED)
+			xgpu_vulkan_fail("a %ux%u image of format %u not made", description->width, description->height,
+				(unsigned)description->format);
 		free(image);
 		return NULL;
 	}
@@ -4681,6 +4712,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		memory_for(&requirements, &image->memory)) ||
 		!check(vkBindImageMemory(vk.device, image->image, image->memory.memory, image->memory.offset), "vkBindImageMemory"))
 	{
+		xgpu_vulkan_fail("no memory for a %ux%u image of format %u (%llu bytes)", description->width,
+			description->height, (unsigned)description->format, (unsigned long long)requirements.size);
 		vkDestroyImage(vk.device, image->image, NULL);
 		memory_release(&image->memory);
 		free(image);
@@ -14159,6 +14192,8 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	HALO_VULKAN_NO_DLSS) */
 	vk.capabilities.dlss_gpu = vk.properties.vendorID == 0x10de && !getenv("HALO_VULKAN_NO_DLSS");
 #endif
+	/* (the ray-traced lighting's denoiser follows the GPU's vendor) */
+	xgpu_vulkan_dlss_gpu(vk.properties.vendorID);
 	if (vk.properties.vendorID == 0x10de && xgpu_vulkan_dlss_load())
 	{
 		struct xgpu_vulkan_dlss_device device;

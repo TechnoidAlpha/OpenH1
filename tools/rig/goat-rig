@@ -770,8 +770,10 @@ def collect(spec, keep):
 def failed_signs(log):
     """the lines of a game's log that fail its run whatever it exited with: the render stream refused a record
     (host_render_stream.c's "render stream: record ... error"; it decodes no more, so nothing is drawn from
-    there on while the game plays on)"""
-    return re.findall(r"^.*error: render stream:.*$", log, re.M)
+    there on while the game plays on); the Vulkan backend could no longer make an image or a buffer
+    (xgpu_vulkan_fail: the device's memory exhausted, what is missing left out of every picture after)"""
+    return re.findall(r"^.*error: render stream:.*$|^.*error: vulkan: .*the pictures from here on are wrong.*$", log,
+                      re.M)
 
 
 def failure_signs(log, menu=False):

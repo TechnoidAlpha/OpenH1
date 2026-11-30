@@ -31,22 +31,24 @@ the executable, which alone holds NVIDIA's NGX library.
   HALO_DLSS_RR_SMOKE=1 (with display.temporal_aa "dlss") runs it once on a
   synthetic noisy frame and logs whether it was made, recorded and wrote a
   finite picture.
-- The light-transport pass's denoiser on RTX (xgpu_vulkan_dlss_lt_denoise,
-  HALO_LT_E1=denoise with HALO_LT_DENOISER=rr; ~/dev/rt2-realtime-design.md
-  section 2): Ray Reconstruction in the pass's one temporal stage's place,
-  ours (xgpu_vulkan_denoise.c) then not run at all. A compute pass
-  (tools/vulkan_dlss_shaders.py's LT_GATHER) makes its inputs from the pass's
-  1-spp irradiance (demodulated: the albedos given are 1 and 0, so that what
-  it denoises is the light alone, which the surfaces then take times their
-  own albedo, C3), the pre-pass's inputs and the guides (C1: the shaded
-  normal, the roughness, the motion where they carry it, else the cameras'
-  reprojection); its depth and matrices are the pass's camera's own. It runs
-  at the pass's size (its output the render's: the surfaces read the light
-  at their texels; the picture's upscaling stays the temporal technique's),
-  before any transparent is drawn (none is in its inputs: its bias mask has
-  nothing to flag). The result, an RGBA16F image of the pass's size, is what
-  the pass's sun share and the surfaces read. "DENOISE (DLSS RR)" in
-  debug.pass_times.
+- The ray-traced lighting's denoiser and upscaler on every RTX GPU
+  (xgpu_vulkan_dlss_lt_*, chosen by the GPU's vendor: every other GPU keeps
+  our denoiser, xgpu_vulkan_denoise.c, and says so once), as NVIDIA's DLSS-RR
+  Integration Guide places it: at the start of post-processing, before the
+  tone map, in Super Resolution's (and FSR's) place where the window has a
+  temporal technique (its jitter and its upscale), else at the tone map, the
+  window's whole lit picture at its own size. The light pass then runs at 1
+  spp with no history and no denoiser of ours (xgpu_vulkan_lt.c), and hands
+  its frame over (xgpu_vulkan_dlss_lt_frame). Ray Reconstruction reads the lit
+  picture as it is (linear light: the noisy colour, every term in it), and
+  the guides a compute pass (tools/vulkan_dlss_shaders.py's LT_PACK) packs at
+  its pixels: the material pass's diffuse and specular albedo (the specular
+  Halo's own reflectance at the pixel's view, Fresnel included), the world's
+  shaded normals with the roughness in w and the motion (the pre-pass's C1
+  guides), the depth of the camera's matrices (reversed, infinite far
+  plane: those given with it), the reflection rays' hit distance (the
+  reflections' guide), the sky's and a pixel without a material's the
+  guide's defaults. "DLSS RR" in debug.pass_times.
 
 Render thread alone, as the core.
 */
@@ -100,20 +102,18 @@ struct dlss_context
 	struct dlss_output output_image;
 };
 
-/* the light-transport pass's Ray Reconstruction (xgpu_vulkan_dlss_lt_denoise):
-its feature, the render's size (the pass's rectangle) and the images' (the
-pass's inputs'), its inputs as the gather writes them, the albedos (1, 0),
-its output, and the result the pass is given (the inputs' size); the
-submission that made the feature (its frames only once it is done: NGX's),
-and whether its first frame is still to come */
+/* a window's Ray Reconstruction of the ray-traced lighting
+(xgpu_vulkan_dlss_lt_reconstruct): its feature, the render's size (the
+window's rectangle), the output's and the light pass's images' (the lit
+picture's); the window's corners; the guides as the pack writes them, the
+output; and whether its first frame is still to come */
 struct dlss_lt_context
 {
 	void *feature;
-	uint64_t made_serial;
 	int fresh;
-	uint32_t render[2], size[2];
-	struct dlss_output color, normal_roughness, depth, motion, diffuse_albedo, specular_albedo, output_image;
-	struct xgpu_vulkan_image *result;
+	uint32_t render[2], output[2], size[2];
+	int32_t corners[4];
+	struct dlss_output normal_roughness, depth, motion, diffuse_albedo, specular_albedo, hit_distance, output_image;
 };
 
 static struct
@@ -132,13 +132,17 @@ static struct
 	VkDescriptorSetLayout set_layout;
 	VkPipelineLayout pipeline_layout;
 	VkPipeline compose;
-	/* the light-transport pass's: its gather's set layout, pipeline layout
-	and pipeline; its context; HALO_LT_DENOISER read (-1 not yet) */
+	/* the ray-traced lighting's: its guide pack's set layout, pipeline
+	layout and pipeline; each window's context; the light pass's frame, and
+	whether it is still to be reconstructed; chosen (1 Ray Reconstruction,
+	-1 ours, 0 not yet) */
 	VkDescriptorSetLayout lt_set_layout;
 	VkPipelineLayout lt_pipeline_layout;
-	VkPipeline lt_gather;
-	struct dlss_lt_context lt;
-	int lt_selected, lt_failed_said, lt_said;
+	VkPipeline lt_pack;
+	struct dlss_lt_context lt[XGPU_VULKAN_FSR_WINDOWS];
+	struct xgpu_vulkan_dlss_lt_frame lt_frame;
+	int lt_pending;
+	int lt_selected, lt_failed_said, lt_said, lt_missing_said;
 	struct
 	{
 		VkDescriptorPool pool;
@@ -171,6 +175,10 @@ static struct
 	DLSS_FUNCTIONS(DECLARE)
 #undef DECLARE
 } dlss;
+
+/* the GPU's PCI vendor (xgpu_vulkan_dlss_gpu: kept apart, as
+xgpu_vulkan_dlss_create clears the rest) */
+static uint32_t rr_gpu_vendor;
 
 #include "xgpu_vulkan_dlss_shaders.inc"
 
@@ -768,13 +776,13 @@ static void rr_teardown(void)
 	for (index = 0; index <= XGPU_VULKAN_FSR_WINDOWS; index++)
 		rr_context_release(&dlss.rr_contexts[index]);
 	lt_release();
-	if (dlss.lt_gather)
-		dlss.vkDestroyPipeline(dlss.device, dlss.lt_gather, NULL);
+	if (dlss.lt_pack)
+		dlss.vkDestroyPipeline(dlss.device, dlss.lt_pack, NULL);
 	if (dlss.lt_pipeline_layout)
 		dlss.vkDestroyPipelineLayout(dlss.device, dlss.lt_pipeline_layout, NULL);
 	if (dlss.lt_set_layout)
 		dlss.vkDestroyDescriptorSetLayout(dlss.device, dlss.lt_set_layout, NULL);
-	dlss.lt_gather = VK_NULL_HANDLE;
+	dlss.lt_pack = VK_NULL_HANDLE;
 	dlss.lt_pipeline_layout = VK_NULL_HANDLE;
 	dlss.lt_set_layout = VK_NULL_HANDLE;
 	smoke_resources_free();
@@ -820,9 +828,9 @@ static VkDescriptorSet rr_set(VkDescriptorSetLayout layout)
 			VkDescriptorPoolCreateInfo info;
 
 			sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-			sizes[0].descriptorCount = RR_POOL_SETS * 4;
+			sizes[0].descriptorCount = RR_POOL_SETS * 6;
 			sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-			sizes[1].descriptorCount = RR_POOL_SETS * 4;
+			sizes[1].descriptorCount = RR_POOL_SETS * 6;
 			memset(&info, 0, sizeof(info));
 			info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 			info.maxSets = RR_POOL_SETS;
@@ -841,8 +849,24 @@ static VkDescriptorSet rr_set(VkDescriptorSetLayout layout)
 		dlss.pools[index].serial = serial;
 		dlss.pool = found = index;
 	}
+	/* (every pool still in the GPU's work: the oldest waited for, never a
+	frame left out, which would make the picture depend on how far behind
+	the GPU is) */
 	if (found < 0)
-		return VK_NULL_HANDLE;
+	{
+		int oldest = -1, index;
+
+		for (index = 0; index < RR_POOLS; index++)
+			if (dlss.pools[index].pool && dlss.pools[index].serial < serial &&
+				(oldest < 0 || dlss.pools[index].serial < dlss.pools[oldest].serial))
+				oldest = index;
+		if (oldest < 0)
+			return VK_NULL_HANDLE;
+		xgpu_vulkan_wait(dlss.pools[oldest].serial);
+		dlss.vkResetDescriptorPool(dlss.device, dlss.pools[oldest].pool, 0);
+		dlss.pools[oldest].serial = serial;
+		dlss.pool = found = oldest;
+	}
 	memset(&allocate, 0, sizeof(allocate));
 	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	allocate.descriptorPool = dlss.pools[found].pool;
@@ -1083,25 +1107,28 @@ int xgpu_vulkan_dlss_reconstruct(int window, const struct xgpu_vulkan_dlss_rr_fr
 	return ok;
 }
 
-/* ---------- the light-transport pass's denoiser (HALO_LT_DENOISER=rr) */
+/* ---------- the ray-traced lighting's denoiser and upscaler on RTX
+(xgpu_vulkan_dlss_lt_*: the DLSS-RR Integration Guide's integration) */
 
-/* the gather's push constants (tools/vulkan_dlss_shaders.py's LT_GATHER) */
-struct lt_gather_push
+/* the pack's push constants (tools/vulkan_dlss_shaders.py's LT_PACK) */
+struct lt_pack_push
 {
 	float camera[4][4], previous[4][4];
 	int32_t corners[4], previous_corners[4];
 	float control[4];
 };
-_Static_assert(sizeof(struct lt_gather_push) == 176, "LT_GATHER's push constants");
+_Static_assert(sizeof(struct lt_pack_push) == 176, "LT_PACK's push constants");
 /* the depth's near plane (world units: about 3 mm), of the matrices given */
 #define LT_NEAR 0.001f
-#define LT_GATHER_BINDINGS 7
+/* the pack's samplers (inputs, guides, diffuse albedo, specular albedo, the
+reflections' guide), then its storage images */
+#define LT_PACK_SAMPLED 5
+#define LT_PACK_BINDINGS 11
 
-/* (its pipeline, once Ray Reconstruction is there; without it the pass
-keeps ours) */
+/* (its pipeline, once Ray Reconstruction is there) */
 static void lt_setup(void)
 {
-	VkDescriptorSetLayoutBinding bindings[LT_GATHER_BINDINGS];
+	VkDescriptorSetLayoutBinding bindings[LT_PACK_BINDINGS];
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkPushConstantRange push;
 	VkPipelineLayoutCreateInfo layout_info;
@@ -1112,18 +1139,18 @@ static void lt_setup(void)
 	uint32_t index;
 
 	memset(bindings, 0, sizeof(bindings));
-	for (index = 0; index < LT_GATHER_BINDINGS; index++)
+	for (index = 0; index < LT_PACK_BINDINGS; index++)
 	{
 		bindings[index].binding = index;
-		bindings[index].descriptorType = index < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+		bindings[index].descriptorType = index < LT_PACK_SAMPLED ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
 			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 		bindings[index].descriptorCount = 1;
 		bindings[index].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-		bindings[index].pImmutableSamplers = index < 3 ? &dlss.point : NULL;
+		bindings[index].pImmutableSamplers = index < LT_PACK_SAMPLED ? &dlss.point : NULL;
 	}
 	memset(&set_info, 0, sizeof(set_info));
 	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	set_info.bindingCount = LT_GATHER_BINDINGS;
+	set_info.bindingCount = LT_PACK_BINDINGS;
 	set_info.pBindings = bindings;
 	if (dlss.vkCreateDescriptorSetLayout(dlss.device, &set_info, NULL, &dlss.lt_set_layout) != VK_SUCCESS)
 	{
@@ -1132,7 +1159,7 @@ static void lt_setup(void)
 	}
 	push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	push.offset = 0;
-	push.size = sizeof(struct lt_gather_push);
+	push.size = sizeof(struct lt_pack_push);
 	memset(&layout_info, 0, sizeof(layout_info));
 	layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	layout_info.setLayoutCount = 1;
@@ -1146,8 +1173,8 @@ static void lt_setup(void)
 	}
 	memset(&module_info, 0, sizeof(module_info));
 	module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	module_info.codeSize = sizeof(dlss_lt_gather_spirv);
-	module_info.pCode = dlss_lt_gather_spirv;
+	module_info.codeSize = sizeof(dlss_lt_pack_spirv);
+	module_info.pCode = dlss_lt_pack_spirv;
 	if (dlss.vkCreateShaderModule(dlss.device, &module_info, NULL, &shader) != VK_SUCCESS)
 		goto failed;
 	memset(&info, 0, sizeof(info));
@@ -1157,47 +1184,84 @@ static void lt_setup(void)
 	info.stage.module = shader;
 	info.stage.pName = "main";
 	info.layout = dlss.lt_pipeline_layout;
-	result = dlss.vkCreateComputePipelines(dlss.device, VK_NULL_HANDLE, 1, &info, NULL, &dlss.lt_gather);
+	result = dlss.vkCreateComputePipelines(dlss.device, VK_NULL_HANDLE, 1, &info, NULL, &dlss.lt_pack);
 	dlss.vkDestroyShaderModule(dlss.device, shader, NULL);
 	if (result == VK_SUCCESS)
 		return;
-	dlss.lt_gather = VK_NULL_HANDLE;
+	dlss.lt_pack = VK_NULL_HANDLE;
 failed:
-	host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: the light-transport pass's gather could not be made");
+	host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: the ray-traced lighting's guide pack could not be made");
 }
 
-/* (the context's feature and images let go of, once the work that used
-them is done; its result kept for the pass's sets to let go of first) */
-static void lt_release(void)
+/* (a window's feature and images let go of, once the work that used them is
+done) */
+static void lt_context_release(struct dlss_lt_context *context)
 {
-	struct dlss_lt_context *context = &dlss.lt;
-	struct xgpu_vulkan_image *result = context->result;
-
-	garbage_add(context->feature, &context->color, &context->normal_roughness, &context->depth);
-	garbage_add(NULL, &context->motion, &context->diffuse_albedo, &context->specular_albedo);
+	garbage_add(context->feature, &context->normal_roughness, &context->depth, &context->motion);
+	garbage_add(NULL, &context->diffuse_albedo, &context->specular_albedo, &context->hit_distance);
 	garbage_add(NULL, &context->output_image, NULL, NULL);
 	memset(context, 0, sizeof(*context));
-	context->result = result;
+}
+
+static void lt_release(void)
+{
+	int index;
+
+	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
+		lt_context_release(&dlss.lt[index]);
+	dlss.lt_pending = 0;
+}
+
+void xgpu_vulkan_dlss_gpu(uint32_t vendor)
+{
+	rr_gpu_vendor = vendor;
 }
 
 int xgpu_vulkan_dlss_lt_selected(void)
 {
 	if (!dlss.lt_selected)
 	{
-		const char *given = getenv("HALO_LT_DENOISER");
-
-		dlss.lt_selected = -1;
-		if (given && !strcmp(given, "rr"))
-		{
-			if (dlss.ready && dlss.rr_ready && dlss.lt_gather)
-				dlss.lt_selected = 1;
-			host_logf(dlss.lt_selected > 0 ? HOST_LOG_INFO : HOST_LOG_WARN,
-				"vulkan: light transport: HALO_LT_DENOISER=rr: %s", dlss.lt_selected > 0 ?
-				"DLSS Ray Reconstruction denoises the pass (our denoiser not run)" :
-				"DLSS Ray Reconstruction is not available here: our denoiser");
-		}
+		/* (by the GPU's vendor alone: NVIDIA's RTX GPUs Ray Reconstruction;
+		every other GPU our own denoiser. An NVIDIA GPU without it says why,
+		once) */
+		dlss.lt_selected = dlss.ready && dlss.rr_ready && dlss.lt_pack ? 1 : -1;
+		if (dlss.lt_selected > 0)
+			host_logf(HOST_LOG_INFO, "vulkan: ray-traced lighting: denoised and upscaled by NVIDIA DLSS Ray "
+				"Reconstruction (runtime %s); our denoiser not run", dlss.rr_version);
+		else if (rr_gpu_vendor == 0x10de)
+			host_logf(HOST_LOG_WARN, "vulkan: ray-traced lighting: this NVIDIA GPU has no DLSS Ray Reconstruction "
+				"(%s): our denoiser", !dlss.calls ? "the DLSS add-on is not installed" : !dlss.ready ?
+				"NGX did not start: the GPU or its driver" : dlss.calls->abi < 2 ? "the DLSS add-on is older" :
+				!dlss.rr_ready ? "the GPU (RTX 20 series or newer), its driver (580 or newer) or the add-on's runtime" :
+				"its guide pack could not be made");
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: ray-traced lighting: GPU vendor 0x%04x has no vendor ray denoiser "
+				"here: our denoiser", (unsigned)rr_gpu_vendor);
 	}
 	return dlss.lt_selected > 0;
+}
+
+void xgpu_vulkan_dlss_lt_frame(const struct xgpu_vulkan_dlss_lt_frame *frame)
+{
+	dlss.lt_pending = 0;
+	if (!xgpu_vulkan_dlss_lt_selected())
+		return;
+	if (!frame->inputs || !frame->guides || !frame->diffuse_albedo || !frame->specular_albedo)
+	{
+		if (!dlss.lt_missing_said)
+			host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: the light pass's frame has no %s: not "
+				"reconstructed", !frame->inputs || !frame->guides ? "pre-pass inputs and guides" :
+				"material pass G-buffer (diffuse and specular albedo)");
+		dlss.lt_missing_said = 1;
+		return;
+	}
+	dlss.lt_frame = *frame;
+	dlss.lt_pending = 1;
+}
+
+int xgpu_vulkan_dlss_lt_pending(void)
+{
+	return dlss.lt_pending;
 }
 
 /* (a camera's basis: right, down, forward, unit, and the screen's half
@@ -1219,160 +1283,183 @@ static void lt_basis(const float camera[4][4], float axes[3][3], float half[2])
 	half[1] = length[2] > 0.0f ? length[1] / length[2] : 1.0f;
 }
 
-struct xgpu_vulkan_image *xgpu_vulkan_dlss_lt_denoise(struct xgpu_vulkan_image *light,
-	struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *guides, const struct xgpu_vulkan_dlss_lt_cameras *pass,
-	const int32_t rectangle[4], int reset)
+/* (a window's context: the stream's window where it is known, else the one
+last given these corners, else a free one) */
+static struct dlss_lt_context *lt_context_for(int window, const int32_t corners[4])
 {
-	struct dlss_lt_context *context = &dlss.lt;
-	const struct xgpu_vulkan_image_description *size;
-	struct xgpu_vulkan_image *read[3], *written[1];
-	VkDescriptorImageInfo images[LT_GATHER_BINDINGS];
-	VkWriteDescriptorSet writes[LT_GATHER_BINDINGS];
+	int index;
+
+	if (window >= 0 && window < XGPU_VULKAN_FSR_WINDOWS)
+		return &dlss.lt[window];
+	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
+		if (dlss.lt[index].feature && !memcmp(dlss.lt[index].corners, corners, sizeof(dlss.lt[index].corners)))
+			return &dlss.lt[index];
+	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
+		if (!dlss.lt[index].feature)
+			return &dlss.lt[index];
+	return &dlss.lt[0];
+}
+
+/* (an image of the context's as the module's) */
+static struct openh1_dlss_image lt_image_of(const struct dlss_output *image)
+{
+	struct openh1_dlss_image made;
+
+	made.image = image->image;
+	made.view = image->view;
+	made.format = image->format;
+	made.width = image->width;
+	made.height = image->height;
+	made.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	return made;
+}
+
+int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color, const int32_t source[4],
+	struct xgpu_vulkan_image *destination, const int32_t destination_rectangle[4], const float jitter[2], int reset)
+{
+	const struct xgpu_vulkan_dlss_lt_frame *pass = &dlss.lt_frame;
+	const struct xgpu_vulkan_image_description *size, *target;
+	struct dlss_lt_context *context;
+	struct xgpu_vulkan_image *read[6], *written[1];
+	VkDescriptorImageInfo images[LT_PACK_BINDINGS];
+	VkWriteDescriptorSet writes[LT_PACK_BINDINGS];
 	struct openh1_dlss_rr_frame frame;
-	struct lt_gather_push push;
+	struct lt_pack_push push;
 	VkCommandBuffer commands;
 	VkDescriptorSet set = VK_NULL_HANDLE;
-	float axes[3][3], half[2], world_to_view[16], view_to_clip[16];
-	uint32_t render[2], index;
+	float axes[3][3], half[2];
+	uint32_t render[2], output[2], index;
 	int32_t whole[4];
-	int ok = 1, remake;
+	int ok = 1, remake, reads = 0;
 
-	if (!xgpu_vulkan_dlss_lt_selected() || !light || !inputs || !pass)
-		return NULL;
-	size = xgpu_vulkan_image_description(inputs);
-	if (rectangle[2] - rectangle[0] < 8 || rectangle[3] - rectangle[1] < 8 || rectangle[0] < 0 || rectangle[1] < 0 ||
-		rectangle[2] > (int32_t)size->width || rectangle[3] > (int32_t)size->height ||
-		xgpu_vulkan_image_description(light)->width != size->width ||
-		xgpu_vulkan_image_description(light)->height != size->height ||
-		(guides && (xgpu_vulkan_image_description(guides)->width != size->width ||
-		xgpu_vulkan_image_description(guides)->height != size->height)))
-		return NULL;
-	render[0] = (uint32_t)(rectangle[2] - rectangle[0]);
-	render[1] = (uint32_t)(rectangle[3] - rectangle[1]);
-	garbage_collect(0);
-	remake = !context->feature || context->render[0] != render[0] || context->render[1] != render[1] ||
-		context->size[0] != size->width || context->size[1] != size->height;
-	/* (a feature just made: its submission not done yet, the light as it is) */
-	if (!remake && xgpu_vulkan_completed() < context->made_serial)
-		return NULL;
-	/* (the result the pass is given, the inputs' size: made again with them,
-	never while the pass's sets still name it) */
-	if (!context->result || xgpu_vulkan_image_description(context->result)->width != size->width ||
-		xgpu_vulkan_image_description(context->result)->height != size->height)
+	if (!dlss.lt_pending || !color || !destination)
+		return 0;
+	dlss.lt_pending = 0;
+	size = xgpu_vulkan_image_description(pass->inputs);
+	target = xgpu_vulkan_image_description(color);
+	/* (the lit picture's pixels are the light pass's: the same size and
+	window, one sample a pixel, linear light in half floats) */
+	if (target->width != size->width || target->height != size->height || target->samples > 1 ||
+		xgpu_vulkan_image_format(color) != VK_FORMAT_R16G16B16A16_SFLOAT ||
+		memcmp(source, pass->rectangle, sizeof(pass->rectangle)) ||
+		xgpu_vulkan_image_description(pass->guides)->width != size->width ||
+		xgpu_vulkan_image_description(pass->diffuse_albedo)->width != size->width ||
+		xgpu_vulkan_image_description(pass->diffuse_albedo)->height != size->height ||
+		(pass->specular && (xgpu_vulkan_image_description(pass->specular)->width != size->width ||
+		xgpu_vulkan_image_description(pass->specular)->height != size->height)) ||
+		source[2] - source[0] < 8 || source[3] - source[1] < 8 ||
+		destination_rectangle[2] - destination_rectangle[0] < 8 ||
+		destination_rectangle[3] - destination_rectangle[1] < 8)
 	{
-		struct xgpu_vulkan_image_description description;
-
-		if (context->result && xgpu_vulkan_rt_bounce_bound(context->result))
-			xgpu_vulkan_rt_bounce_set(NULL);
-		xgpu_vulkan_image_destroy(context->result);
-		memset(&description, 0, sizeof(description));
-		description.type = XGPU_VULKAN_IMAGE_2D;
-		description.format = XGPU_VULKAN_FORMAT_RGBA16F;
-		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
-		description.width = size->width;
-		description.height = size->height;
-		description.depth_or_layers = 1;
-		description.levels = 1;
-		context->result = xgpu_vulkan_image_create(&description);
-		if (!context->result)
-			return NULL;
+		if (!dlss.lt_failed_said)
+			host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: the lit picture (%ux%u, %u samples, window "
+				"%d,%d-%d,%d) is not the light pass's (%ux%u, window %d,%d-%d,%d): not reconstructed",
+				target->width, target->height, (unsigned)target->samples, source[0], source[1], source[2], source[3],
+				size->width, size->height, pass->rectangle[0], pass->rectangle[1], pass->rectangle[2],
+				pass->rectangle[3]);
+		dlss.lt_failed_said = 1;
+		return 0;
 	}
-	read[0] = light;
-	read[1] = inputs;
-	read[2] = guides ? guides : inputs;
-	written[0] = context->result;
-	xgpu_vulkan_pass_owner("DENOISE (DLSS RR)");
-	commands = xgpu_vulkan_outside_begin(read, 3, written, 1);
-	/* (the feature and its images, made again for new sizes; its frames
-	from the next whose submission is after this one's) */
+	render[0] = (uint32_t)(source[2] - source[0]);
+	render[1] = (uint32_t)(source[3] - source[1]);
+	output[0] = (uint32_t)(destination_rectangle[2] - destination_rectangle[0]);
+	output[1] = (uint32_t)(destination_rectangle[3] - destination_rectangle[1]);
+	garbage_collect(0);
+	context = lt_context_for(window, source);
+	remake = !context->feature || context->render[0] != render[0] || context->render[1] != render[1] ||
+		context->output[0] != output[0] || context->output[1] != output[1] || context->size[0] != size->width ||
+		context->size[1] != size->height;
+	read[reads++] = color;
+	read[reads++] = pass->inputs;
+	read[reads++] = pass->guides;
+	read[reads++] = pass->diffuse_albedo;
+	read[reads++] = pass->specular_albedo;
+	if (pass->specular)
+		read[reads++] = pass->specular;
+	written[0] = destination;
+	xgpu_vulkan_pass_owner("DLSS RR");
+	commands = xgpu_vulkan_outside_begin(read, (uint32_t)reads, written, 1);
 	if (remake)
 	{
 		struct openh1_dlss_rr_create create;
-		VkClearColorValue value;
-		VkImageSubresourceRange range;
 
-		lt_release();
+		lt_context_release(context);
 		memset(&create, 0, sizeof(create));
 		memcpy(create.render, render, sizeof(render));
-		memcpy(create.output, render, sizeof(render));
-		ok = image_make(commands, &context->color, size->width, size->height, VK_FORMAT_R16G16B16A16_SFLOAT) &&
-			image_make(commands, &context->normal_roughness, size->width, size->height,
+		memcpy(create.output, output, sizeof(output));
+		ok = image_make(commands, &context->normal_roughness, size->width, size->height,
 				VK_FORMAT_R16G16B16A16_SFLOAT) &&
 			image_make(commands, &context->depth, size->width, size->height, VK_FORMAT_R32_SFLOAT) &&
 			image_make(commands, &context->motion, size->width, size->height, VK_FORMAT_R16G16_SFLOAT) &&
-			image_make(commands, &context->diffuse_albedo, size->width, size->height, VK_FORMAT_R8G8B8A8_UNORM) &&
-			image_make(commands, &context->specular_albedo, size->width, size->height, VK_FORMAT_R8G8B8A8_UNORM) &&
-			image_make(commands, &context->output_image, render[0], render[1], VK_FORMAT_R16G16B16A16_SFLOAT) &&
+			image_make(commands, &context->diffuse_albedo, size->width, size->height, VK_FORMAT_R16G16B16A16_SFLOAT) &&
+			image_make(commands, &context->specular_albedo, size->width, size->height,
+				VK_FORMAT_R16G16B16A16_SFLOAT) &&
+			image_make(commands, &context->hit_distance, size->width, size->height, VK_FORMAT_R32_SFLOAT) &&
+			image_make(commands, &context->output_image, output[0], output[1], VK_FORMAT_R16G16B16A16_SFLOAT) &&
 			(context->feature = dlss.calls->rr_create(commands, &create)) != NULL;
 		if (ok)
 		{
-			/* (the albedos: the light alone is denoised, diffuse, white) */
-			memset(&range, 0, sizeof(range));
-			range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			range.levelCount = 1;
-			range.layerCount = 1;
-			value.float32[0] = value.float32[1] = value.float32[2] = value.float32[3] = 1.0f;
-			dlss.vkCmdClearColorImage(commands, context->diffuse_albedo.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1,
-				&range);
-			value.float32[0] = value.float32[1] = value.float32[2] = value.float32[3] = 0.0f;
-			dlss.vkCmdClearColorImage(commands, context->specular_albedo.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1,
-				&range);
 			memcpy(context->render, render, sizeof(render));
+			memcpy(context->output, output, sizeof(output));
+			memcpy(context->corners, source, sizeof(context->corners));
 			context->size[0] = size->width;
 			context->size[1] = size->height;
-			context->made_serial = xgpu_vulkan_serial();
 			context->fresh = 1;
-			ok = 0;
+			/* (its frame in the same commands, after the feature's own
+			setup and the images' layouts: never a frame left out until the
+			GPU has caught up, which would make the picture depend on what
+			else the GPU is doing) */
+			rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		}
 		else
 		{
-			/* (not tried again: our denoiser from the next frame) */
-			lt_release();
-			host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: the light-transport pass's feature cannot be "
-				"made (%ux%u): our denoiser", render[0], render[1]);
-			dlss.lt_selected = -1;
+			lt_context_release(context);
+			/* (the picture would be the 1-spp samples, undenoised: the device's
+			memory, most likely, exhausted) */
+			xgpu_vulkan_fail("DLSS Ray Reconstruction: a feature or its images (%ux%u to %ux%u) not made",
+				render[0], render[1], output[0], output[1]);
 		}
 	}
 	if (ok && !(set = rr_set(dlss.lt_set_layout)))
 		ok = 0;
 	if (ok)
 	{
-		/* 1: the gather */
+		/* 1: the guides, at the lit picture's own pixels */
+		struct xgpu_vulkan_image *sampled[LT_PACK_SAMPLED] = { pass->inputs, pass->guides, pass->diffuse_albedo,
+			pass->specular_albedo, pass->specular ? pass->specular : pass->diffuse_albedo };
+		const struct dlss_output *stored[LT_PACK_BINDINGS - LT_PACK_SAMPLED] = { &context->normal_roughness,
+			&context->depth, &context->motion, &context->diffuse_albedo, &context->specular_albedo,
+			&context->hit_distance };
+
 		memset(images, 0, sizeof(images));
 		memset(writes, 0, sizeof(writes));
-		images[0].imageView = xgpu_vulkan_image_view(light);
-		images[1].imageView = xgpu_vulkan_image_view(inputs);
-		images[2].imageView = xgpu_vulkan_image_view(guides ? guides : inputs);
-		images[3].imageView = context->color.view;
-		images[4].imageView = context->normal_roughness.view;
-		images[5].imageView = context->depth.view;
-		images[6].imageView = context->motion.view;
-		for (index = 0; index < LT_GATHER_BINDINGS; index++)
+		for (index = 0; index < LT_PACK_BINDINGS; index++)
 		{
+			images[index].imageView = index < LT_PACK_SAMPLED ? xgpu_vulkan_image_view(sampled[index]) :
+				stored[index - LT_PACK_SAMPLED]->view;
 			images[index].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 			writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writes[index].dstSet = set;
 			writes[index].dstBinding = index;
 			writes[index].descriptorCount = 1;
-			writes[index].descriptorType = index < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+			writes[index].descriptorType = index < LT_PACK_SAMPLED ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
 				VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 			writes[index].pImageInfo = &images[index];
 		}
-		dlss.vkUpdateDescriptorSets(dlss.device, LT_GATHER_BINDINGS, writes, 0, NULL);
+		dlss.vkUpdateDescriptorSets(dlss.device, LT_PACK_BINDINGS, writes, 0, NULL);
 		memset(&push, 0, sizeof(push));
 		memcpy(push.camera, pass->camera, sizeof(push.camera));
 		memcpy(push.previous, pass->previous, sizeof(push.previous));
-		memcpy(push.corners, rectangle, sizeof(push.corners));
+		memcpy(push.corners, source, sizeof(push.corners));
 		memcpy(push.previous_corners, pass->previous_corners, sizeof(push.previous_corners));
 		push.control[0] = LT_NEAR;
-		push.control[1] = guides ? 1.0f : 0.0f;
-		push.control[2] = getenv("HALO_LT_DENOISE_CAMERA") && strcmp(getenv("HALO_LT_DENOISE_CAMERA"), "0") ? 1.0f :
-			0.0f;
-		/* (the feature's last frame done reading the gathered images) */
+		push.control[1] = pass->specular ? 1.0f : 0.0f;
+		/* (the feature's last frame done reading the packed guides) */
 		rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_ACCESS_SHADER_WRITE_BIT);
-		dlss.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.lt_gather);
+		dlss.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.lt_pack);
 		dlss.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.lt_pipeline_layout, 0, 1, &set, 0,
 			NULL);
 		dlss.vkCmdPushConstants(commands, dlss.lt_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
@@ -1380,66 +1467,43 @@ struct xgpu_vulkan_image *xgpu_vulkan_dlss_lt_denoise(struct xgpu_vulkan_image *
 		dlss.vkCmdDispatch(commands, (render[0] + 7) / 8, (render[1] + 7) / 8, 1);
 		rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
-		/* 2: the camera's matrices (NGX's: column-major, the translation in
-		12 to 14): view x right, y down, z forward; the clip reversed with
-		an infinite far plane (depth = near / z, the gather's) */
+		/* 2: the feature's frame: the lit picture as it is (the noisy colour,
+		linear, before the tone map) and the packed guides; the camera's
+		matrices (the guide's: row-major for row vectors, the translation in
+		elements 12 to 14): view x right, y down, z forward; the clip
+		reversed with an infinite far plane (depth = near / z, the pack's),
+		no jitter */
 		lt_basis(pass->camera, axes, half);
-		memset(world_to_view, 0, sizeof(world_to_view));
+		memset(&frame, 0, sizeof(frame));
 		for (index = 0; index < 3; index++)
 		{
-			world_to_view[0 * 4 + index] = axes[index][0];
-			world_to_view[1 * 4 + index] = axes[index][1];
-			world_to_view[2 * 4 + index] = axes[index][2];
-			world_to_view[12 + index] = -(axes[index][0] * pass->camera[0][0] + axes[index][1] * pass->camera[0][1] +
-				axes[index][2] * pass->camera[0][2]);
+			frame.world_to_view[0 * 4 + index] = axes[index][0];
+			frame.world_to_view[1 * 4 + index] = axes[index][1];
+			frame.world_to_view[2 * 4 + index] = axes[index][2];
+			frame.world_to_view[12 + index] = -(axes[index][0] * pass->camera[0][0] +
+				axes[index][1] * pass->camera[0][1] + axes[index][2] * pass->camera[0][2]);
 		}
-		world_to_view[15] = 1.0f;
-		memset(view_to_clip, 0, sizeof(view_to_clip));
-		view_to_clip[0] = 1.0f / half[0];
-		view_to_clip[5] = 1.0f / half[1];
-		view_to_clip[11] = 1.0f;
-		view_to_clip[14] = LT_NEAR;
-		/* 3: the feature's frame, its output into the result at the pass's
-		rectangle */
-		memset(&frame, 0, sizeof(frame));
-		frame.color.image = context->color.image;
-		frame.color.view = context->color.view;
-		frame.color.format = context->color.format;
-		frame.color.width = size->width;
-		frame.color.height = size->height;
-		frame.color.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-		frame.normal_roughness = frame.depth = frame.motion = frame.diffuse_albedo = frame.specular_albedo =
-			frame.color;
-		frame.normal_roughness.image = context->normal_roughness.image;
-		frame.normal_roughness.view = context->normal_roughness.view;
-		frame.normal_roughness.format = context->normal_roughness.format;
-		frame.depth.image = context->depth.image;
-		frame.depth.view = context->depth.view;
-		frame.depth.format = context->depth.format;
-		frame.motion.image = context->motion.image;
-		frame.motion.view = context->motion.view;
-		frame.motion.format = context->motion.format;
-		frame.diffuse_albedo.image = context->diffuse_albedo.image;
-		frame.diffuse_albedo.view = context->diffuse_albedo.view;
-		frame.diffuse_albedo.format = context->diffuse_albedo.format;
-		frame.specular_albedo.image = context->specular_albedo.image;
-		frame.specular_albedo.view = context->specular_albedo.view;
-		frame.specular_albedo.format = context->specular_albedo.format;
-		/* (no specular yet: no hit distance) */
-		frame.output.image = context->output_image.image;
-		frame.output.view = context->output_image.view;
-		frame.output.format = context->output_image.format;
-		frame.output.width = render[0];
-		frame.output.height = render[1];
-		frame.output.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-		frame.corner[0] = (uint32_t)rectangle[0];
-		frame.corner[1] = (uint32_t)rectangle[1];
+		frame.world_to_view[15] = 1.0f;
+		frame.view_to_clip[0] = 1.0f / half[0];
+		frame.view_to_clip[5] = 1.0f / half[1];
+		frame.view_to_clip[11] = 1.0f;
+		frame.view_to_clip[14] = LT_NEAR;
+		frame.color = image_of(color, VK_IMAGE_ASPECT_COLOR_BIT);
+		frame.normal_roughness = lt_image_of(&context->normal_roughness);
+		frame.depth = lt_image_of(&context->depth);
+		frame.motion = lt_image_of(&context->motion);
+		frame.diffuse_albedo = lt_image_of(&context->diffuse_albedo);
+		frame.specular_albedo = lt_image_of(&context->specular_albedo);
+		frame.specular_hit_distance = lt_image_of(&context->hit_distance);
+		frame.output = lt_image_of(&context->output_image);
+		frame.corner[0] = (uint32_t)source[0];
+		frame.corner[1] = (uint32_t)source[1];
 		memcpy(frame.render, render, sizeof(render));
+		frame.jitter[0] = jitter ? jitter[0] : 0.0f;
+		frame.jitter[1] = jitter ? jitter[1] : 0.0f;
 		/* (the motion in the render's pixels already) */
 		frame.motion_scale[0] = frame.motion_scale[1] = 1.0f;
-		memcpy(frame.world_to_view, world_to_view, sizeof(world_to_view));
-		memcpy(frame.view_to_clip, view_to_clip, sizeof(view_to_clip));
-		frame.reset = reset || context->fresh;
+		frame.reset = reset || pass->reset || context->fresh;
 		ok = dlss.calls->rr_evaluate(commands, context->feature, &frame);
 		context->fresh = 0;
 		if (ok)
@@ -1447,26 +1511,25 @@ struct xgpu_vulkan_image *xgpu_vulkan_dlss_lt_denoise(struct xgpu_vulkan_image *
 			rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 			whole[0] = whole[1] = 0;
-			whole[2] = (int32_t)render[0];
-			whole[3] = (int32_t)render[1];
-			blit(commands, context->output_image.image, whole, xgpu_vulkan_image_handle(context->result), rectangle,
-				VK_FILTER_NEAREST);
+			whole[2] = (int32_t)output[0];
+			whole[3] = (int32_t)output[1];
+			blit(commands, context->output_image.image, whole, xgpu_vulkan_image_handle(destination),
+				destination_rectangle, VK_FILTER_NEAREST);
 		}
-		else if (!dlss.lt_failed_said)
-		{
-			host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: a light-transport frame cannot be recorded");
-			dlss.lt_failed_said = 1;
-		}
+		else
+			xgpu_vulkan_fail("DLSS Ray Reconstruction: a frame not recorded");
 	}
 	xgpu_vulkan_outside_end(commands);
 	xgpu_vulkan_pass_owner(NULL);
 	if (ok && !dlss.lt_said)
 	{
-		host_logf(HOST_LOG_INFO, "vulkan: DLSS Ray Reconstruction: the light-transport pass's light denoised "
-			"(%ux%u, runtime %s)", render[0], render[1], dlss.rr_version);
+		host_logf(HOST_LOG_INFO, "vulkan: DLSS Ray Reconstruction: the ray-traced lighting's picture reconstructed "
+			"(%ux%u to %ux%u; the material pass's albedos, C1's normals and roughness, the reflections' hit "
+			"distance %s)", render[0], render[1], output[0], output[1], pass->specular ? "traced" :
+			"none: the environment's");
 		dlss.lt_said = 1;
 	}
-	return ok ? context->result : NULL;
+	return ok;
 }
 
 /* ---------- HALO_DLSS_RR_SMOKE: Ray Reconstruction on a synthetic noisy

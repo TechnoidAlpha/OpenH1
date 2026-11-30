@@ -3,7 +3,7 @@
 
 Run with glslangValidator and spirv-val on PATH:
     python3 tools/vulkan_dlss_shaders.py
-It writes port/linux/vulkan/xgpu_vulkan_dlss_shaders.inc, the SPIR-V of COMPOSE and LT_GATHER below, which
+It writes port/linux/vulkan/xgpu_vulkan_dlss_shaders.inc, the SPIR-V of COMPOSE and LT_PACK below, which
 xgpu_vulkan_dlss.c includes: the game needs no shader compiler. --check verifies that the checked-in file still
 matches.
 
@@ -11,11 +11,12 @@ COMPOSE turns the shared denoiser's inputs (xgpu_vulkan_denoise.h: diffuse and s
 specular's alpha its hit distance) into what Ray Reconstruction reads: one noisy colour (the radiance times its
 albedo where it was demodulated, else their sum) and the hit distance alone, at the same texels as the inputs.
 
-LT_GATHER does the same for the light-transport pass (xgpu_vulkan_lt.c, HALO_LT_DENOISER=rr): from its 1-spp
-demodulated irradiance, the pre-pass's inputs (distance, geometric normal, owner) and the guides (xgpu_spirv.h's
-C1: the shaded normal, the roughness, the motion), Ray Reconstruction's colour (the irradiance: its albedo is 1),
-the world's normals with the roughness in w, the depth (reversed, of the camera xgpu_vulkan_dlss.c gives it) and
-the motion (pixels to where the point was the frame before: the guides' where they carry it, else the cameras').
+LT_PACK makes Ray Reconstruction's guides for the ray-traced lighting (xgpu_vulkan_lt.c, every RTX GPU: the
+DLSS-RR Integration Guide, section 3.4) from the light pass's G-buffer, at the lit picture's own pixels: the world's
+shaded normals with the linear roughness in w (the pre-pass's C1 guides), the depth of the camera's matrices
+xgpu_vulkan_dlss.c gives (reversed, infinite far plane), the motion (pixels to where the point was the frame before:
+C1's where it carries it, else the cameras'), the material pass's diffuse and specular albedo, and the reflection
+rays' hit distance; the sky's (and a pixel without a material's) the guide's defaults.
 """
 
 from __future__ import annotations
@@ -67,34 +68,42 @@ void main()
 """
 
 
-# set 0: the light, the pre-pass's inputs and its guides (texelFetch, the sampler immutable); the outputs. The push
-# constants: the pass's cameras (xgpu_stream.h's struct xgpu_world_ao_pass: position, forward, right, up; this
-# frame's and the last's) and corners, and x the depth's near plane, y whether there are guides, z the cameras'
-# motion alone (checking)
-LT_GATHER = """#version 450
+# set 0: the pre-pass's inputs and guides (xgpu_spirv.h's C1), the material pass's diffuse and specular albedo and
+# the reflections' guide (texelFetch, the sampler immutable); the guides Ray Reconstruction reads. The push constants:
+# the pass's cameras (xgpu_stream.h's struct xgpu_world_ao_pass: position, forward, right, up; this frame's and the
+# last's) and corners, and x the depth's near plane, y 1 where the reflections' guide is given
+LT_PACK = """#version 450
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0) uniform sampler2D light;
-layout(set = 0, binding = 1) uniform usampler2D inputs;
-layout(set = 0, binding = 2) uniform usampler2D guides;
-layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D color;
-layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D normal_roughness;
-layout(set = 0, binding = 5, r32f) uniform writeonly image2D depth;
-layout(set = 0, binding = 6, rg16f) uniform writeonly image2D motion;
-layout(push_constant) uniform Gather
+layout(set = 0, binding = 0) uniform usampler2D inputs;
+layout(set = 0, binding = 1) uniform usampler2D guides;
+layout(set = 0, binding = 2) uniform sampler2D diffuse_albedo;
+layout(set = 0, binding = 3) uniform sampler2D specular_albedo;
+layout(set = 0, binding = 4) uniform sampler2D specular;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D normal_roughness;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D depth;
+layout(set = 0, binding = 7, rg16f) uniform writeonly image2D motion;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D diffuse_out;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D specular_out;
+layout(set = 0, binding = 10, r32f) uniform writeonly image2D hit_distance;
+layout(push_constant) uniform Pack
 {
     vec4 camera[4];
     vec4 previous[4];
     ivec4 corners;
     ivec4 previous_corners;
     vec4 control;
-} gather;
+} pack;
 
-// (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; xgpu_spirv.h's XGPU_SPIRV_GUIDES_ROUGHNESS_*)
+// (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; xgpu_spirv.h's XGPU_SPIRV_GUIDES_*)
 const uint PRESENT = 0x400u;
 const uint ROUGHNESS_SHIFT = 16u;
 const uint ROUGHNESS_NONE = 255u;
-// (the sky's distance: its motion the cameras' turn alone)
-const float FAR = 1.0e5;
+const uint MOTION_NONE = 0u;
+const uint MOTION_FLIP = 0x80008000u;
+const float MOTION_RANGE = 0.25;
+// (the DLSS-RR Integration Guide's section 3.4: the sky's diffuse albedo, and its hit distance, FP16's largest)
+const float SKY_ALBEDO = 0.5;
+const float SKY_HIT = 65504.0;
 
 vec3 unfold(vec2 e)
 {
@@ -107,66 +116,81 @@ vec3 unfold(vec2 e)
 
 void main()
 {
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy) + gather.corners.xy;
-    vec2 low, size, screen, was;
-    vec3 f, r, u, ray, p, w, n, lit;
-    float distance, along, roughness, depth_value;
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy) + pack.corners.xy;
+    vec2 low, size, screen, moved;
+    vec3 ray, p, n;
+    vec4 diffuse, spec;
+    float distance, along, roughness, hit;
     uvec4 words, guide;
-    bool present;
+    uint rough;
 
-    if (any(greaterThanEqual(at, gather.corners.zw)))
+    if (any(greaterThanEqual(at, pack.corners.zw)))
         return;
     words = texelFetch(inputs, at, 0);
-    present = (words.y & PRESENT) != 0u;
-    low = vec2(gather.corners.xy);
-    size = vec2(gather.corners.zw) - low;
-    screen = (vec2(at) + 0.5 - low) * 2.0 / size - 1.0;
-    f = gather.camera[1].xyz;
-    r = gather.camera[2].xyz;
-    u = gather.camera[3].xyz;
-    ray = normalize(f + r * screen.x + u * screen.y);
-    distance = present ? max(uintBitsToFloat(words.z), 1.0e-3) : FAR;
-    p = gather.camera[0].xyz + ray * distance;
-    along = dot(p - gather.camera[0].xyz, f) / length(f);
-    lit = present ? max(texelFetch(light, at, 0).rgb, vec3(0.0)) : vec3(0.0);
-    n = vec3(0.0, 0.0, 1.0);
-    roughness = 1.0;
-    guide = uvec4(0u);
-    if (present)
+    low = vec2(pack.corners.xy);
+    size = vec2(pack.corners.zw) - low;
+    // (the sky, or no surface: the guide's defaults; its motion the cameras' turn alone, with the depth 0 of the
+    // reversed infinite projection)
+    if ((words.y & PRESENT) == 0u)
     {
-        n = unfold(unpackSnorm2x16(words.x));
-        if (gather.control.y != 0.0)
-        {
-            vec3 s;
-            uint rough;
+        vec3 pf = pack.previous[1].xyz, pr = pack.previous[2].xyz, pu = pack.previous[3].xyz;
+        vec2 was;
 
-            guide = texelFetch(guides, at, 0);
-            s = unfold(unpackSnorm2x16(guide.x));
-            if (guide.x != 0u && dot(s, n) >= 0.0)
-                n = s;
-            rough = (guide.z >> ROUGHNESS_SHIFT) & 0xFFu;
-            roughness = rough == ROUGHNESS_NONE ? 1.0 : float(rough) / 254.0;
-        }
+        screen = (vec2(at) + 0.5 - low) * 2.0 / size - 1.0;
+        ray = pack.camera[1].xyz + pack.camera[2].xyz * screen.x + pack.camera[3].xyz * screen.y;
+        was = vec2(dot(ray, pr) / dot(pr, pr), dot(ray, pu) / dot(pu, pu)) / max(dot(ray, pf) / dot(pf, pf), 1.0e-6);
+        was = vec2(pack.previous_corners.xy) + (was + 1.0) * 0.5 *
+            vec2(pack.previous_corners.zw - pack.previous_corners.xy);
+        imageStore(normal_roughness, at, vec4(0.0));
+        imageStore(depth, at, vec4(0.0));
+        imageStore(motion, at, vec4(was - (vec2(at) + 0.5), 0.0, 0.0));
+        imageStore(diffuse_out, at, vec4(vec3(SKY_ALBEDO), 1.0));
+        imageStore(specular_out, at, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(hit_distance, at, vec4(SKY_HIT, 0.0, 0.0, 0.0));
+        return;
     }
-    // (where the point was the frame before, in its pixels)
-    if (guide.w != 0u && gather.control.z == 0.0)
-        was = vec2(at) + 0.5 - unpackHalf2x16(guide.w);
+    guide = texelFetch(guides, at, 0);
+    // (the shaded normal, world space; the interpolated one where it has none)
+    n = unfold(unpackSnorm2x16(guide.x != 0u ? guide.x : words.x));
+    rough = (guide.z >> ROUGHNESS_SHIFT) & 0xFFu;
+    roughness = rough == ROUGHNESS_NONE ? 1.0 : float(rough) / 255.0;
+    // (the depth of the camera's projection given with it: reversed, an infinite far plane, near / z)
+    screen = (vec2(at) + 0.5 - low) * 2.0 / size - 1.0;
+    ray = normalize(pack.camera[1].xyz + pack.camera[2].xyz * screen.x + pack.camera[3].xyz * screen.y);
+    distance = max(uintBitsToFloat(words.z), 1.0e-3);
+    p = ray * distance;
+    along = dot(p, pack.camera[1].xyz) / length(pack.camera[1].xyz);
+    // (C1's motion: where the point is less where it was, a fraction of the window; Ray Reconstruction's: where
+    // it was less where it is, in pixels)
+    if (guide.w != MOTION_NONE)
+        moved = -unpackSnorm2x16(guide.w ^ MOTION_FLIP) * MOTION_RANGE * size;
     else
     {
-        vec3 pf = gather.previous[1].xyz, pr = gather.previous[2].xyz, pu = gather.previous[3].xyz;
-        float before;
+        vec3 pf = pack.previous[1].xyz, pr = pack.previous[2].xyz, pu = pack.previous[3].xyz;
+        vec3 w = pack.camera[0].xyz + p - pack.previous[0].xyz;
+        vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / max(dot(w, pf) / dot(pf, pf), 1.0e-6);
 
-        w = p - gather.previous[0].xyz;
-        before = max(dot(w, pf) / dot(pf, pf), 1.0e-6);
-        was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / before;
-        was = vec2(gather.previous_corners.xy) + (was + 1.0) * 0.5 *
-            vec2(gather.previous_corners.zw - gather.previous_corners.xy);
+        was = vec2(pack.previous_corners.xy) + (was + 1.0) * 0.5 *
+            vec2(pack.previous_corners.zw - pack.previous_corners.xy);
+        moved = was - (vec2(at) + 0.5);
     }
-    depth_value = present && along > 0.0 ? min(gather.control.x / along, 1.0) : 0.0;
-    imageStore(color, at, vec4(lit, 1.0));
+    diffuse = texelFetch(diffuse_albedo, at, 0);
+    spec = texelFetch(specular_albedo, at, 0);
+    // (a surface the material pass did not draw (no coverage): the guide's default albedo, no specular)
+    if (diffuse.a <= 0.0)
+    {
+        diffuse = vec4(SKY_ALBEDO);
+        spec = vec4(0.0);
+    }
+    // (the reflection ray's hit distance, primary point to hit; FP16's largest where the reflection is the
+    // environment's or there is no reflections' guide)
+    hit = pack.control.y != 0.0 ? texelFetch(specular, at, 0).a : SKY_HIT;
     imageStore(normal_roughness, at, vec4(n, clamp(roughness, 0.0, 1.0)));
-    imageStore(depth, at, vec4(depth_value, 0.0, 0.0, 0.0));
-    imageStore(motion, at, vec4(was - (vec2(at) + 0.5), 0.0, 0.0));
+    imageStore(depth, at, vec4(along > 0.0 ? min(pack.control.x / along, 1.0) : 0.0, 0.0, 0.0, 0.0));
+    imageStore(motion, at, vec4(moved, 0.0, 0.0));
+    imageStore(diffuse_out, at, vec4(max(diffuse.rgb, vec3(0.0)), 1.0));
+    imageStore(specular_out, at, vec4(max(spec.rgb, vec3(0.0)), 1.0));
+    imageStore(hit_distance, at, vec4(max(hit, 0.0), 0.0, 0.0, 0.0));
 }
 """
 
@@ -196,13 +220,13 @@ def text() -> str:
         "XGPU_VULKAN_DLSS_SHADERS.INC",
         "",
         "Written by tools/vulkan_dlss_shaders.py: the SPIR-V of Ray Reconstruction's",
-        "composition pass and the light-transport pass's gather (xgpu_vulkan_dlss.c).",
+        "composition pass and the light-transport pass's guide pack (xgpu_vulkan_dlss.c).",
         "Change the GLSL there, then run it.",
         "*/",
         "",
     ]
     lines += array("dlss_compose_spirv", spirv(COMPOSE, "compose"))
-    lines += array("dlss_lt_gather_spirv", spirv(LT_GATHER, "lt_gather"))
+    lines += array("dlss_lt_pack_spirv", spirv(LT_PACK, "lt_pack"))
     return "\n".join(lines)
 
 
