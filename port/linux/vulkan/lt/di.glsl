@@ -138,6 +138,10 @@ uint di_ray_owner, di_ray_mask;
 // its estimate where the point has density 1 over xi (a triangle's area-measure light by its area; a disk's light
 // from that point). The shadow ray
 // in di_ray_*; 0 where it lights nothing here
+// (di_light's last lit point of its emitter and its cos / d^2 there: di_footprint's)
+float di_light_geometry = 0.0;
+vec3 di_light_point = vec3(0.0);
+
 vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
 {
     vec4 t4 = di_texel(row, 4);
@@ -233,6 +237,9 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     float lit = profile * max(dot(shaded, l), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
+    // (the point of the emitter it lit p from and its cos / d^2 there, max(d^2, r^2) as profile has it: di_footprint)
+    di_light_point = emitter;
+    di_light_geometry = max(dot(shaded, l), 0.0) / max(d2, r2);
     vec3 ray = emitter - di_ray_origin;
     float length_to = length(ray);
     di_ray_t = length_to - emitter_body(radius);
@@ -983,35 +990,31 @@ bool di_within_body(int row, vec3 p)
 // punctual lights at a hit (di_hit_layers sets it)
 float di_hit_wide = 0.0;
 
-// a punctual light's (a point's, a spot's) light at a hit as the hit's footprint receives it, over the light at its
-// one point: what a ray's hit stands for is its footprint, not a point (the cache's cells and the ray cone's
-// filtering, path-space filtering, Keller et al. 2016), and a point light near a surface lights a point of it by
-// I cos / d^2 without bound (a single point's sample of a surface's light of unbounded variance: one cell of the
-// cache lit as though the whole of it were that point). The light over the footprint S (a square of side wide in the
-// plane of n about p) is exact: the average of cos / d^2 over S is the solid angle S subtends at the light over its
-// area, Omega_S / |S| (dOmega = cos dA / d^2), Omega_S by Van Oosterom and Strackee (1983) on S's two triangles. So
-// the light at the hit is its light at p times Omega_S d^2 / (|S| cos), cos the one di_light lit p by (its shaded
-// normal's: so the product is the light's over the footprint, Omega_S / |S|, its bump's tilt below the footprint's
-// size not counted twice): the same far off (Omega_S -> |S| cos / d^2), bounded near (Omega_S <= 2 pi), never
-// floored. 1 with no footprint, a light below the plane or behind the shaded normal (no light then), another kind
-float di_footprint(int row, vec3 p, vec3 n, vec3 shaded, float wide)
+// a punctual light's (a point's, a spot's) light at a hit as the hit's footprint receives it, over its light at the
+// one point (di_light's last: lit from its emitter's point di_light_point, cos / d^2 there di_light_geometry). What
+// a ray's hit stands for is its footprint, not a point (the cache's cells, the ray cone's filtering: path-space
+// filtering, Keller et al. 2016), and a point light near a surface lights a point of it by I cos / d^2 without bound
+// (one point's sample of a surface's light, of unbounded variance: a cache cell lit as though the whole of it were
+// that point). Its light over the footprint S (a square of side wide in the plane of n about p) is exact: the mean of
+// cos / d^2 over S is the solid angle S subtends at the emitter's point over S's area, Omega_S / |S|
+// (dOmega = cos dA / d^2), Omega_S by Van Oosterom and Strackee (1983) on S's two triangles. So the light at the hit
+// is di_light's times Omega_S / (|S| di_light_geometry): the same far off (Omega_S -> |S| cos / d^2), bounded near
+// (Omega_S <= 2 pi), never floored; the bump's tilt within the footprint not counted (below its size). 1 with no
+// footprint, no light from di_light, or another kind
+float di_footprint(int row, vec3 p, vec3 n, float wide)
 {
-    vec4 t0 = di_texel(row, 0);
     int kind = int(di_texel(row, 4).w);
-    if (!(wide > 0.0) || (kind != POINT && kind != SPOT))
-        return 1.0;
-    vec3 light = di_centre(row, t0, kind), to = light - p;
-    float d2 = dot(to, to), facing = dot(n, to), lit = dot(shaded, to);
-    if (!(facing > 0.0) || !(lit > 0.0) || !(d2 > 0.0))
+    if (!(wide > 0.0) || (kind != POINT && kind != SPOT) || !(di_light_geometry > 0.0) ||
+        !(dot(n, di_light_point - p) > 0.0))
         return 1.0;
     vec3 a = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
     vec3 b = cross(n, a);
     float half_side = 0.5 * wide;
     vec3 r[4];
-    r[0] = p + (-a - b) * half_side - light;
-    r[1] = p + (a - b) * half_side - light;
-    r[2] = p + (a + b) * half_side - light;
-    r[3] = p + (-a + b) * half_side - light;
+    r[0] = p + (-a - b) * half_side - di_light_point;
+    r[1] = p + (a - b) * half_side - di_light_point;
+    r[2] = p + (a + b) * half_side - di_light_point;
+    r[3] = p + (-a + b) * half_side - di_light_point;
     float omega = 0.0;
     for (int t = 0; t < 2; t++)
     {
@@ -1021,8 +1024,7 @@ float di_footprint(int row, vec3 p, vec3 n, vec3 shaded, float wide)
         float below = lu * lv * lw + dot(u, v) * lw + dot(u, w) * lv + dot(v, w) * lu;
         omega += 2.0 * atan(triple, below);
     }
-    // (cos / d^2 at p, by the shaded normal: lit / d^3)
-    return omega * d2 * sqrt(d2) / (wide * wide * lit);
+    return omega / (wide * wide * di_light_geometry);
 }
 
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
@@ -1050,7 +1052,7 @@ vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 
         return vec3(0.0);
     // (at a hit, a punctual light over the hit's footprint: di_footprint)
     if (body)
-        f *= di_footprint(row, p, n, shaded, di_hit_wide);
+        f *= di_footprint(row, p, n, di_hit_wide);
     return f * (seen ? di_seen() : 1.0) / density;
 }
 
@@ -1315,7 +1317,7 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
         // (a pick whose body holds the hit: the emitter itself, di_within_body)
         if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
             continue;
-        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver) * di_footprint(r.row, p, n, shaded, wide);
+        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver) * di_footprint(r.row, p, n, wide);
         if (dot(f, f) > 0.0)
         {
             if (k == 0)
