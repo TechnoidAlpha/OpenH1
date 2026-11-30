@@ -575,6 +575,13 @@ static struct
 	passes whose light it applied (compose_skips); said once where it could
 	not be */
 	int composed, compose_said;
+	/* (M7) the view's structure is the material pass's (the light pass
+	on, not checking: the pre-pass's end tried the compose), whether or not
+	it was composed: the walk leaves out the passes the compose lights and
+	draws the models it lights without their colour all the same, so that
+	it draws no pipeline the map's preparation left out (a view not
+	composed, no light yet, an error said once) */
+	int owned;
 	/* (M3) a surface the compose cannot light, in a composed view: one
 	that reads the world's light but has no material (compose_unlit),
 	said as an error once per material, or per pipeline where untagged */
@@ -1058,7 +1065,7 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 	(void)context;
 	/* (M3: another window's colour, not the composed one's view) */
 	if (record->color != stream.color)
-		material.composed = 0;
+		material.composed = material.owned = 0;
 	stream.color = record->color;
 	stream.depth = record->depth;
 	stream.samples = record->samples;
@@ -3373,23 +3380,61 @@ is made, else the stand-in's (and the world's made after the load); every
 other with its own */
 static void prepass_draw(const struct draw_input *input);
 
+static int material_preparing(void);
+
 /* (a map prepared, where its draws are the pre-pass's in play: the draw's
 twin made too) */
 static void prepass_twin_prepare(const struct draw_input *input)
 {
+	/* (M7: none where the material draw is drawn in its place: a model's,
+	its material draw compose_prepare's; draw_input) */
+	if (material_preparing() && MATERIAL_TAGGED() && (MATERIAL_KIND() == MATERIAL_KIND_MODEL ||
+		MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON || MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP))
+		return;
 	if (stream.preparing && prepass.twins)
 		prepass_draw(input);
 }
 
-/* (M3) a draw of the structure's passes whose light the compose applied
+/* (M3) a draw of the structure's passes whose light the compose applies
 (the game's XGPU_WORLD_RT_PASS_*, its uniforms' material[1]: the lightmaps,
  the diffuse textures, the dynamic lights, the specular lightmaps, the
-reflections' masks and the reflections), in a view composed */
-static int compose_skips(void)
+reflections' masks and the reflections) */
+static int compose_pass(void)
 {
 	int pass = (int)(stream.uniforms.material[1] + 0.5f);
 
-	return material.composed && pass >= (int)XGPU_WORLD_RT_PASS_LIGHTMAP && pass <= (int)XGPU_WORLD_RT_PASS_REFLECTION;
+	return pass >= (int)XGPU_WORLD_RT_PASS_LIGHTMAP && pass <= (int)XGPU_WORLD_RT_PASS_REFLECTION;
+}
+
+/* ... in a view the material pass owns (composed, or its compose failed:
+never the classic passes in its place, M7) */
+static int compose_skips(void)
+{
+	return material.owned && compose_pass();
+}
+
+/* (M7) the light pass's material draws in their twins' place: the light
+pass on and not checking (HALO_LT_MATERIAL_CHECK=1), read again with the
+pass's settings (a replay's setting applies); the pre-pass's, and a map's
+preparation's, which makes the pipelines of that pass alone */
+static int material_replacing(void)
+{
+	if (!xgpu_vulkan_lt_mode())
+		return 0;
+	if (material.check < 0 || material.check_generation != xgpu_vulkan_lt_settings_generation())
+	{
+		material.check_generation = xgpu_vulkan_lt_settings_generation();
+		material.check = getenv("HALO_LT_MATERIAL_CHECK") && atoi(getenv("HALO_LT_MATERIAL_CHECK")) == 1;
+	}
+	return material.check <= 0;
+}
+
+/* (M7) a map prepared with the material pass in the twins' place: a draw
+of the view the pre-pass finds (prepass.twins: the primary view's span,
+whose structure the compose lights in play) */
+static int material_preparing(void)
+{
+	return stream.preparing && prepass.twins && material_replacing();
 }
 
 /* a model's draw whose surface the material pass draws as one opaque
@@ -3421,7 +3466,7 @@ static int material_model_drawn(const struct xgpu_stream_pipeline_define *defini
 its colour (masking) */
 static int compose_model(void)
 {
-	return material.composed && material.replaces && material_model_drawn(stream.definition);
+	return material.owned && material.replaces && material_model_drawn(stream.definition);
 }
 
 /* (M3) a surface the compose did not light, in a composed view: one that
@@ -3493,8 +3538,9 @@ static void draw_input(const struct draw_input *input)
 			material_illumination_check(input);
 		return;
 	}
-	/* (M3: a structure pass the compose lit, left out) */
-	if (compose_skips())
+	/* (M3: a structure pass the compose lit, left out; M7: and not
+	prepared, its pipeline nor its twin) */
+	if (compose_skips() || (material_preparing() && compose_pass()))
 		return;
 	/* (M3: a model's draw the compose lit, drawn without its colour, made
 	now and waited for where it is not yet: never its forward colour in
@@ -3518,8 +3564,10 @@ a frame (a hitch; a replay without the preparation compiled them then, for
 minutes on b30's firefight): its material draw's (material_draw, its
 evaluation in the pre-pass) and its colourless one (compose_model). Every
 opaque model draw with a twin, whatever its material's class is yet: one
-pipeline too many costs less than one made at a frame */
-static void compose_prepare(const struct draw_input *input)
+pipeline too many costs less than one made at a frame. Whether the compose
+lights it in play (M7: its own colour's pipeline not made then, the view's
+the pre-pass finds and its material's class a model's, compose_model) */
+static int compose_prepare(const struct draw_input *input)
 {
 	const struct xgpu_stream_pipeline_define *definition = stream.definition;
 	struct xgpu_stream_pipeline_define twin;
@@ -3527,14 +3575,15 @@ static void compose_prepare(const struct draw_input *input)
 	if (!stream.preparing || !xgpu_vulkan_lt_mode() || !definition || !MATERIAL_TAGGED() ||
 		(MATERIAL_KIND() != MATERIAL_KIND_MODEL && MATERIAL_KIND() != MATERIAL_KIND_FIRST_PERSON) ||
 		material_blended(definition))
-		return;
+		return 0;
 	twin = *definition;
 	if (!xgpu_stream_world_ao_twin(&twin))
-		return;
+		return 0;
 	(void)material_draw(input);
 	material.masking = 1;
 	(void)draw_pipeline(input, 0);
 	material.masking = 0;
+	return material_preparing() && material_model_drawn(definition);
 }
 
 /* a draw of the surfaces' walk, or another outside the pre-pass */
@@ -3555,8 +3604,8 @@ static void draw_walk(const struct draw_input *input)
 	}
 	if (!stand_in || !definition || !world_definition(definition) || !stream.definitions[stand_in])
 	{
-		compose_prepare(input);
-		draw_pipeline(input, 0);
+		if (!compose_prepare(input))
+			draw_pipeline(input, 0);
 		prepass_twin_prepare(input);
 		return;
 	}
@@ -3565,7 +3614,11 @@ static void draw_walk(const struct draw_input *input)
 	pass, a model's material and colourless ones too: compose_prepare) */
 	if (stream.preparing)
 	{
-		compose_prepare(input);
+		if (compose_prepare(input))
+		{
+			prepass_twin_prepare(input);
+			return;
+		}
 		draw_pipeline(input, 0);
 		if (stream.pipelines[id].state != XGPU_STREAM_PIPELINE_FAILED)
 		{
@@ -6286,13 +6339,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			for (k = 0; k < 2; k++)
 				material.words[k] = prepass_image(material.words[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
 					target->height);
-			/* (read again with the pass's settings: a replay's setting applies) */
-			if (material.check < 0 || material.check_generation != xgpu_vulkan_lt_settings_generation())
-			{
-				material.check_generation = xgpu_vulkan_lt_settings_generation();
-				material.check = getenv("HALO_LT_MATERIAL_CHECK") && atoi(getenv("HALO_LT_MATERIAL_CHECK")) == 1;
-			}
-			material.replaces = material.check <= 0;
+			material.replaces = material_replacing();
 			if (material.untagged)
 				memset(material.untagged, 0, XGPU_STREAM_PIPELINES * sizeof(uint32_t));
 			if (material.counted)
@@ -6307,7 +6354,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		prepass.width = target->width;
 		prepass.height = target->height;
 		prepass.active = 1;
-		material.composed = 0;
+		material.composed = material.owned = 0;
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END) */
 		prepass.primed_depth = record->replay ? prepass_prime_begin() : 0;
@@ -6421,7 +6468,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		into the window from the material pass's targets and the light,
 		whose passes the walk then leaves out: compose_skips) */
 		material.composed = 0;
-		if (xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0))
+		material.owned = xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0);
+		if (material.owned)
 		{
 			struct stream_target *color = target_get(stream.color);
 			int32_t full[4];
