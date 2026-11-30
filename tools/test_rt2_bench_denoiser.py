@@ -40,7 +40,8 @@ def test_picture_jobs_keep_rr_and_cannot_opt_out():
         assert hosts.job_denoiser_refusal(wanted, {"ok": True, "denoiser": OURS})
     for what in ("terms", "reference", "triage"):
         wanted, env = hosts.job_denoiser(what, "rr")
-        assert wanted == "ours" and env == [hosts.NO_DLSS], what
+        # (and the replay told so on purpose: it refuses ours on an RR recording by itself otherwise)
+        assert wanted == "ours" and env == [hosts.NO_DLSS, "HALO_REPLAY_DENOISER=ours"], what
         assert hosts.job_denoiser_refusal(wanted, {"ok": True, "denoiser": OURS}) is None
         # (and RR refused for it: its views are ours)
         assert hosts.job_denoiser_refusal(wanted, {"ok": True, "denoiser": "rr"})

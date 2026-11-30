@@ -236,7 +236,9 @@ def build_windows(host, ref, game):
     if result.returncode:
         raise SystemExit(f"rt2_bench: building {ref} failed:\n{(result.stdout + result.stderr)[-2000:]}")
     built = f"goat-rig/builds/{rt2_scorecard.build_folder(ref)}.win/build/windows"
-    files = "halo_replay.exe SDL3.dll halo_replay.exe.built-from"  # (its commit's stamp too: the probe reads it)
+    # (its commit's stamp too: the probe reads it; and the DLSS add-on every goat-rig Windows build has: a recording
+    # made with Ray Reconstruction is drawn with it, the replay refusing ours)
+    files = "halo_replay.exe SDL3.dll halo_replay.exe.built-from openh1_dlss.dll nvngx_dlss.dll nvngx_dlssd.dll"
     builder = ["ssh", "-o", "BatchMode=yes", rt2_clips.rig_target(rt2_clips.WINDOWS_BUILDER)]
     there = os.path.dirname(replay_path(host, ref))
     digest = subprocess.run(builder + [f"cd ~/{built} && sha256sum {files} | cut -c1-64"], capture_output=True,
@@ -391,7 +393,10 @@ _what = "run"
 
 def denoiser_env(host, folder):
     """the replay's own settings for the recording: on one made with Ray Reconstruction, HALO_REPLAY_DENOISER=rr for
-    a command that judges the denoised picture, HALO_VULKAN_NO_DLSS=1 (ours) for one that measures the sample"""
+    a command that judges the denoised picture, HALO_VULKAN_NO_DLSS=1 and HALO_REPLAY_DENOISER=ours for one that
+    measures the sample; on a classic one HALO_REPLAY_DENOISER=any (no light pass, whatever its game.log says)"""
+    if classic_recording(host, folder):
+        return [rt2_bench_hosts.ANY]
     return rt2_bench_hosts.job_denoiser(_what, recorded_denoiser(host, folder))[1]
 
 

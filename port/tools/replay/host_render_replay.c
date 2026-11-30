@@ -5795,6 +5795,54 @@ static int serve(void)
 
 /* ---------- main */
 
+/* the denoiser the recording's game drew with, by the game's log beside it
+(game.log, as tools/rt2_bench.py and tools/demo_to_recording.py keep it, or
+a run folder's halo.log): "rr" where it says DLSS Ray Reconstruction
+denoised the ray-traced lighting (xgpu_vulkan_dlss.c), "" where the log
+says nothing of it, NULL where there is no log beside the recording */
+static const char *recorded_denoiser(const char *path)
+{
+	static const char said[] = "denoised and upscaled by NVIDIA DLSS Ray Reconstruction";
+	static const char *const names[] = {"game.log", "halo.log"};
+	const size_t length = sizeof(said) - 1;
+	char log_path[4096], buffer[65536];
+	size_t folder = 0, index, name;
+
+	for (index = 0; path[index]; index++)
+	{
+		if (path[index] == '/' || path[index] == '\\')
+			folder = index + 1;
+	}
+	if (folder + 16 > sizeof(log_path))
+		return NULL;
+	for (name = 0; name < sizeof(names) / sizeof(*names); name++)
+	{
+		size_t kept = 0, got, at;
+		FILE *file;
+		int found = 0;
+
+		memcpy(log_path, path, folder);
+		strcpy(log_path + folder, names[name]);
+		if (!(file = fopen(log_path, "rb")))
+			continue;
+		/* (read in pieces, each piece's last bytes kept for a line across two) */
+		while (!found && (got = fread(buffer + kept, 1, sizeof(buffer) - kept, file)) > 0)
+		{
+			kept += got;
+			for (at = 0; at + length <= kept && !found; at++)
+				found = buffer[at] == said[0] && !memcmp(buffer + at, said, length);
+			if (kept >= length)
+			{
+				memmove(buffer, buffer + kept - (length - 1), length - 1);
+				kept = length - 1;
+			}
+		}
+		fclose(file);
+		return found ? "rr" : "";
+	}
+	return NULL;
+}
+
 static void usage(void)
 {
 	fprintf(stderr, "usage: halo_replay <file> [--frames a-b] [--window] [--unpaced] [--shots dir] [--shot-frames list]\n"
@@ -5906,17 +5954,29 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 			fprintf(stderr, "halo_replay: no %s device\n", platform->backend);
 			return 2;
 		}
-		/* (the light pass's denoiser said, and refused where the caller
-		asks for another: HALO_REPLAY_DENOISER) */
+		/* (the light pass's denoiser said, and refused where it is not the
+		recording's: a recording whose game drew with Ray Reconstruction (its
+		log beside it says so) is never drawn with ours. HALO_REPLAY_DENOISER
+		asks for one instead: "rr", "ours" (the workbench's jobs that
+		measure the undenoised sample, tools/rt2_bench_hosts.py's
+		JOB_MEASURES) or "any") */
 		if (platform->denoiser)
 		{
 			const char *denoiser = platform->denoiser(), *wanted = getenv("HALO_REPLAY_DENOISER");
+			const char *recorded = recorded_denoiser(path);
+			int asked = wanted && *wanted;
 
 			fprintf(stderr, "halo_replay: denoiser: %s\n", denoiser);
-			if (wanted && *wanted && strncmp(denoiser, wanted, strlen(wanted)))
+			fprintf(stderr, "halo_replay: the recording's denoiser: %s%s\n",
+				!recorded ? "unknown (no game log beside it)" : *recorded ? "rr (its game log)" :
+				"ours or none (its game log)", asked ? "; HALO_REPLAY_DENOISER asks instead" : "");
+			if (!asked)
+				wanted = recorded;
+			if (wanted && *wanted && strcmp(wanted, "any") && strncmp(denoiser, wanted, strlen(wanted)))
 			{
-				fprintf(stderr, "halo_replay: error: the recording asks for the %s denoiser (HALO_REPLAY_DENOISER), "
-					"this replay has %s\n", wanted, denoiser);
+				fprintf(stderr, "halo_replay: error: the recording asks for the %s denoiser (%s), this replay has %s"
+					"%s\n", wanted, asked ? "HALO_REPLAY_DENOISER" : "its game log", denoiser,
+					asked ? "" : "; HALO_REPLAY_DENOISER=ours draws it with ours on purpose");
 				return 6;
 			}
 		}
