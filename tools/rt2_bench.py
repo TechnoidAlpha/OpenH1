@@ -89,6 +89,15 @@ it is reached (--name, an alias, a link made by hand), is checked by the key sto
 A replay always shows a Punchy recording Faithful (HALO_HDR_MODE_SHOWN=faithful: the classic answer key as the light
 is under white). Only RT2_DIAGNOSE=<why> lets either through, for a deliberate check, said loudly in its output.
 
+The size drawn: a play-test recording above 1080p (the players' 4K) has a 1080p sibling, <name>-r1080, the same
+demo and span played by the game in a 1920x1080 window (tools/rt2_bench_remake.py's siblings), and the picture jobs
+(run, verify, view) draw it by default: a quarter of a 4K replay's GPU time and memory, three at once on the 4090.
+--full draws the recording itself, for final looks and clips (run --every is full by default). --region stays in
+the recording's own pixels at either size. The sample jobs (reference, terms, triage) draw the recording itself (our
+denoiser runs the light at a fraction of 4K already). Each command says its size first; the kept replay's key holds
+the size, the default --out is build/rt2_bench/<size>, and an --out holding another size's pictures is refused. A
+missing or stale sibling is refused with the command that makes it, never made silently.
+
 --host bosgame: the same on the Windows VM's RTX 3090 (rt2_clips.py's bosgame hosts: the hops through omarchy, Git
 Bash in the VM), the Windows build and its replay (windows_replay) cross-compiled on omarchy, the replay copied
 into the VM, the recordings in the VM's ~/goat-rig/rt2-bench.
@@ -166,6 +175,35 @@ def owner_check(host):
 
 def name_of(args):
     return args.name or f"{args.moment}-{args.build.replace('/', '-')}"
+
+
+# ---------- the size drawn (rt2_bench_remake.py's 1080p siblings): routine picture checks at 1920x1080, a quarter
+# of a 4K replay's GPU time and memory (three at once fit the 4090); --full, and clips (run --every), at 4K
+
+PICTURE_JOBS = ("run", "verify", "view")
+OUT_BASE = ROOT / "build" / "rt2_bench"
+_size_line = ""
+
+
+def choose_size(args):
+    """args.name pointed at what the job draws (rt2_bench_remake.sized), the size said once, and args.out made
+    the size's own folder where none was given (build/rt2_bench/<size>)"""
+    global _size_line
+    picture = args.what in PICTURE_JOBS
+    if picture and args.what == "run" and args.every and not args.full:
+        args.full = True
+        say("rt2_bench: run --every keeps a clip's frames: drawn full size (--full)")
+    name, _size_line = rt2_bench_remake.sized(args.host, args.build, name_of(args), args.full, picture)
+    if name != name_of(args):
+        args.name = name
+    say(f"rt2_bench: {_size_line}")
+    if args.out is None:
+        size = re.search(r"\d+x\d+", _size_line)
+        args.out = str(OUT_BASE / (size.group(0) if size else "unsized"))
+
+
+out_size = rt2_bench_remake.out_size
+regions_scaled = rt2_bench_remake.regions_scaled
 
 
 def replay_path(host, ref):
@@ -934,8 +972,8 @@ def run(args):
     if args.count and not args.hold and args.frame is None:
         frame = max(0, meta["frame"] - args.count + 1)
     out = Path(args.out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
-    regions = [float(v) for r in args.region for v in r.split(",")]
+    out_size(out, meta.get("size", "?"), folder)
+    regions = regions_scaled([float(v) for r in args.region for v in r.split(",")], meta)
     if len(regions) % 4:
         raise SystemExit("rt2_bench: --region x,y,w,h")
     remote = f"{REMOTE}/spv/{os.getpid()}"
@@ -960,7 +998,7 @@ def run(args):
            "every frame before played whole (exact, a replay a try)" if warm < 0 else
            f"the {warm} before played whole (a replay a try)")
     say(f"rt2_bench: {args.moment} ({meta['build']} {meta['sha']}): {what}; {how}; the last {args.last} measured; "
-        f"replay {args.build}")
+        f"replay {args.build}; {meta.get('size', '?')}")
     scratch = tempfile.TemporaryDirectory()
     kernels = Kernels(scratch.name)
     base = None
@@ -1099,6 +1137,7 @@ def run(args):
                     with open(out / "versions.jsonl", "a") as log:
                         log.write(json.dumps({"version": version, "changed": changed, "settings": settings,
                                               "stats": stats, "picture": str(picture), "sha": digest,
+                                              "size": meta.get("size"), "recording": folder,
                                               "seconds": {"compile": t_compile, "replay": t_render}}) + "\n")
             if not args.watch and len(pictures) >= args.repeat:
                 if args.repeat > 1:
@@ -1162,8 +1201,8 @@ def view(args):
     if args.count and not args.hold and args.frame is None:
         frame = max(0, meta["frame"] - args.count + 1)
     out = Path(args.out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
-    regions = [float(v) for r in args.region for v in r.split(",")]
+    out_size(out, meta.get("size", "?"), folder)
+    regions = regions_scaled([float(v) for r in args.region for v in r.split(",")], meta)
     shows = args.show or "cut_share,history,disocclusion,cut"
     guides = [s for s in shows.split(",") if s.startswith("guide_")]
     if guides:
@@ -1834,7 +1873,11 @@ def main():
     parser.add_argument("--classic", help="triage: the classic recording: auto (the moment's shared --setting-off recording for this "
                              "game side) or a name")
     parser.add_argument("--scale", type=float, default=0, help="view: white's value (0: the 99th percentile)")
-    parser.add_argument("--out", default=str(ROOT / "build" / "rt2_bench"), help="run: the pictures' folder")
+    parser.add_argument("--full", action="store_true",
+                        help="run/verify/view: a play-test recording at its own size (4K), for final looks and "
+                             "clips, not its 1080p sibling (the default; run --every is full by default)")
+    parser.add_argument("--out", default=None, help="run: the pictures' folder (default build/rt2_bench/<size>; "
+                                                    "one size a folder)")
     parser.add_argument("--kernels", action="store_true",
                         help="view/reference/terms/triage: the working tree's kernels (as run sends them), not the "
                              "build's own")
@@ -1862,6 +1905,8 @@ def main():
         rt2_bench_hosts.resolve(args, build)
     # (a recording the replay refuses as another version: remade from its demo or moment, then used)
     rt2_bench_remake.ensure(args)
+    # (the size drawn: a picture job's 1080p sibling of a 4K play-test recording unless --full; said once)
+    choose_size(args)
     # (the recordings as used, every link resolved: their stored key against the build's, else refused)
     rt2_bench_hosts.refuse_mismatch(args)
     if args.what in ("view", "reference", "terms", "triage"):
