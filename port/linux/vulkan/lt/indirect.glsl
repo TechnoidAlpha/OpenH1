@@ -500,7 +500,7 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
 {
     vec3 lit;
     if (di_hit_on())
-        lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, h, dynamic);
+        lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
     else
     {
         dynamic = object_lamp_sample(hit.p, hit.n, hit.shaded, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel,
@@ -825,7 +825,7 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
 // miss, xgpu_spirv.c's lt_reflection_texel)
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.shaded, hit.owner, h) : direct_one(hit.p, hit.n,
+    vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h) : direct_one(hit.p, hit.n,
         hit.owner, pixel, salt, h) + emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner,
         true);
     if (pass.lights.y > 0)
