@@ -14159,6 +14159,8 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	HALO_VULKAN_NO_DLSS) */
 	vk.capabilities.dlss_gpu = vk.properties.vendorID == 0x10de && !getenv("HALO_VULKAN_NO_DLSS");
 #endif
+	/* (the ray-traced lighting's denoiser follows the GPU's vendor) */
+	xgpu_vulkan_dlss_gpu(vk.properties.vendorID);
 	if (vk.properties.vendorID == 0x10de && xgpu_vulkan_dlss_load())
 	{
 		struct xgpu_vulkan_dlss_device device;
