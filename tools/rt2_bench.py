@@ -328,6 +328,7 @@ class WindowsService(rt2_scorecard.Service):
 DENOISER_ENV = rt2_bench_hosts.DENOISER_ENV
 _recorded = {}
 _said = set()
+_denoisers = {}  # ((host, folder): the denoiser its replay said, for each job's summary)
 
 
 def recorded_denoiser(host, folder):
@@ -357,6 +358,7 @@ def denoiser_checked(service, host, folder):
         service.close()
         raise SystemExit(f"rt2_bench: REFUSED: {why}. Every goat-rig build on an NVIDIA rig has the DLSS add-on "
                          "since this check: build the replay again (goat-rig build REF linux_replay)")
+    _denoisers[(host, folder)] = info.get("denoiser", "unknown (a replay that does not say it)")
     if (host, folder) not in _said:
         _said.add((host, folder))
         say(f"rt2_bench: denoiser: {info.get('denoiser', 'unknown (a replay that does not say it)')}"
@@ -422,6 +424,98 @@ def open_kept(host, ref, folder, env=()):
         return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"no kept replay ({why})",
                                                         "state": {}}
     return denoiser_checked(service, host, folder), service.status
+
+
+def denoiser_said(host, folders):
+    """the denoisers the jobs' replays said, for a summary line"""
+    named = [_denoisers[(host, f)] for f in folders if (host, f) in _denoisers]
+    return "denoiser " + (" / ".join(dict.fromkeys(named)) if named else "not asked (every result cached)")
+
+
+# ---------- the jobs' replays: the recording's kept replay, its checkpoint, a request each (view, reference, terms,
+# triage); a cold replay of the job's own only where no replay is kept (bosgame) or none can be
+
+def kept_wanted(host, request):
+    """a job's frames from the kept replay's checkpoint: a Linux rig, an exact play asked (warm -1 or none), and a
+    frame far enough in for the checkpoint"""
+    warm = request.get("warm")
+    return (not rt2_clips.windows(host) and (warm is None or warm < 0) and
+            request["n"] - CHECKPOINT_FRAMES - 1 >= 0)
+
+
+def kept_request(request):
+    """the request as the kept replay is asked it (and as the cache keys it): from the checkpoint, not the start"""
+    request = {k: v for k, v in request.items() if k != "warm"}
+    request["checkpoint"] = True
+    return request
+
+
+# a checkpoint kept up to this many frames before a job's own is used as it is (the frames after it played whole:
+# with unchanged code the full play's bit for bit), so run (--count 30: its checkpoint 29 frames earlier) and the
+# jobs share one
+CHECKPOINT_SLACK = 240
+_kept_said = {}
+
+
+def kept_job(host, ref, folder, env, request):
+    """a job's reply from the kept replay of (recording, replay build) on the rig: started (cold, then kept) where
+    there is none, its checkpoint kept CHECKPOINT_FRAMES before the job's frame unless the one it holds will do, the
+    job's settings given by rt_reload (the previous run's taken back), its frames played from the checkpoint;
+    (reply, how). None where no replay can be kept (said loudly: the caller draws in a replay of its own)"""
+    env = [e for e in env if not e.startswith(DENOISER_ENV + "=")]
+    at = request["n"] - CHECKPOINT_FRAMES - 1
+    service, keep = open_kept(host, ref, folder, env)
+    if not isinstance(service, KeptService):
+        service.close()
+        say(f"rt2_bench: NO KEPT REPLAY ({keep.get('why')}): this job draws in a replay of its own (cold)")
+        return None
+    started = time.monotonic()
+    try:
+        state = keep.get("state") or {}
+        applied = dict(state.get("applied") or {})
+        kept_at = state.get("checkpoint")
+        if kept_at is not None and at - CHECKPOINT_SLACK <= kept_at <= at:
+            how = f"kept replay, warm (its checkpoint at frame {kept_at})"
+        else:
+            why = keep.get("why") or (f"its checkpoint at frame {kept_at}, this job's at {at}" if kept_at is not None
+                                      else "it holds no checkpoint")
+            if applied:
+                # (the checkpoint kept with the build's own kernels and settings, as a fresh replay's)
+                service.ask({"cmd": "rt_reload", "env": " ".join(f"-{k}" for k in applied), "dir": ""})
+                applied = {}
+            try:
+                service.ask({"cmd": "rt_checkpoint", "n": at})
+            except RuntimeError as error:
+                # (a classic recording: no light pass to keep a checkpoint at)
+                say(f"rt2_bench: NO CHECKPOINT in the kept replay ({error}): this job draws in a replay of its own")
+                return None
+            how = f"kept replay, cold ({why}): its checkpoint kept at frame {at} in {time.monotonic() - started:.0f} s"
+        given = dict(e.partition("=")[::2] for e in env if not e.startswith(HDR_SHOWN + "="))
+        words = [f"{k}={v}" for k, v in given.items()] + [f"-{k}" for k in applied if k not in given]
+        if words:
+            service.ask({"cmd": "rt_reload", "env": " ".join(words), "dir": given.get("HALO_LT_SHADER_DIR", "")})
+        reply = service.ask(kept_request(request))
+        if "HALO_LT_UNIT" in given:
+            reply["lt_unit"] = service.ask({"cmd": "info"}).get("lt_unit")
+    finally:
+        service.close()
+    if _kept_said.get((host, folder)) != how.split(" (")[0]:
+        _kept_said[(host, folder)] = how.split(" (")[0]
+        say(f"rt2_bench: {how}")
+    return reply, how
+
+
+def job_reply(host, ref, folder, env, request):
+    """a job's reply: from the kept replay (kept_job) where kept_wanted, else a replay of its own; (reply, kept)"""
+    if kept_wanted(host, request):
+        got = kept_job(host, ref, folder, env, request)
+        if got:
+            return got[0], True
+    service = open_service(host, ref, folder, env)
+    try:
+        return service.ask(request), False
+    finally:
+        service.close()
 
 
 # ---------- verify
@@ -1013,24 +1107,18 @@ def view_guides(args, guides, folder, frame, out):
     HALO_LT_GUIDE_VIEW), a picture of each channel"""
     env = [f"{k}={v}" for k, v in settings_from(args.settings, args.set).items()]
     started = time.monotonic()
-    service = open_service(args.host, args.build, folder, env)
-    try:
-        for guide in guides:
-            request = {"cmd": "rt_view", "view": guide, "show": "r,g,b,a", "n": frame, "warm": args.warm, "last": 1,
-                       "inline": True, "compress": True, "scale": args.scale}
-            request.update({"hold": args.hold} if args.hold else {"count": args.count or 1})
-            reply = service.ask(request)
-            if not reply.get("ok"):
-                raise SystemExit(f"rt2_bench: {guide}: {reply.get('error', reply)}")
-            (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
-            for picture in reply["view"]["pictures"]:
-                path = out / f"view_{guide}_{picture['show']}.png"
-                path.write_bytes(base64.b64decode(picture["png_base64"]))
-                say(f"    {guide} {picture['show']}: {path} (white = {picture['scale']:.4g})")
-    finally:
-        service.close()
-    say(f"rt2_bench: the guides at frame {frame} in {time.monotonic() - started:.1f} s; the frame itself: "
-        f"{out / 'view_frame.png'}")
+    for guide in guides:
+        request = {"cmd": "rt_view", "view": guide, "show": "r,g,b,a", "n": frame, "warm": args.warm, "last": 1,
+                   "inline": True, "compress": True, "scale": args.scale}
+        request.update({"hold": args.hold} if args.hold else {"count": args.count or 1})
+        reply, _ = job_reply(args.host, args.build, folder, env, request)
+        (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
+        for picture in reply["view"]["pictures"]:
+            path = out / f"view_{guide}_{picture['show']}.png"
+            path.write_bytes(base64.b64decode(picture["png_base64"]))
+            say(f"    {guide} {picture['show']}: {path} (white = {picture['scale']:.4g})")
+    say(f"rt2_bench: the guides at frame {frame} in {time.monotonic() - started:.1f} s ("
+        f"{denoiser_said(args.host, [folder])}); the frame itself: {out / 'view_frame.png'}")
     return 0
 
 
@@ -1056,20 +1144,14 @@ def view(args):
         request["regions"] = regions
     env = [f"{k}={v}" for k, v in settings_from(args.settings, args.set).items()] + ["HALO_LT_DENOISE_PROBE=1"]
     started = time.monotonic()
-    service = open_service(args.host, args.build, folder, env)
-    try:
-        if "rt_view" not in service.ask({"cmd": "info"}).get("capabilities", []):
-            raise SystemExit("rt2_bench: this replay has no rt_view (build it from a branch with the views)")
-        reply = service.ask(request)
-    finally:
-        service.close()
-    if not reply.get("ok"):
-        raise SystemExit(f"rt2_bench: {reply.get('error', reply)}")
+    reply, kept = job_reply(args.host, args.build, folder, env, request)
     seconds = time.monotonic() - started
     last = reply["pictures"][-1]["frame"]
     (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
+    how = (f"from the kept replay's checkpoint ({CHECKPOINT_FRAMES}+ frames before, played whole)" if kept else
+           "exact" if (args.warm is None or args.warm < 0) and reply.get("exact") else f"warm {args.warm}")
     say(f"rt2_bench: the denoiser at frame {last} ({'held ' + str(args.hold) if args.hold else 'as recorded'}; "
-        f"{'exact' if (args.warm is None or args.warm < 0) and reply.get('exact') else 'warm ' + str(args.warm)}) in {seconds:.1f} s")
+        f"{how}; {denoiser_said(args.host, [folder])}) in {seconds:.1f} s")
     for picture in reply["view"]["pictures"]:
         path = out / f"view_{picture['show']}.png"
         path.write_bytes(base64.b64decode(picture["png_base64"]))
@@ -1306,13 +1388,16 @@ def accumulate(args, folder, env, request, save):
     """one replay of its own: rt_view's accumulation of the views into the rig's save folder; the reply"""
     home = service_home(args.host)
     ssh(args.host, f"mkdir -p ~/{save}")
-    service = open_service(args.host, args.build, folder, list(env) + [PROBE])
-    try:
-        if "rt_view" not in service.ask({"cmd": "info"}).get("capabilities", []):
-            raise SystemExit("rt2_bench: this replay has no rt_view (build it from a branch with the views)")
-        return service.ask({**request, "cmd": "rt_view", "save": f"{home}/{save}", "inline": True, "compress": True})
-    finally:
-        service.close()
+    reply, kept = job_reply(args.host, args.build, folder, list(env) + [PROBE],
+                            {**request, "cmd": "rt_view", "save": f"{home}/{save}", "inline": True, "compress": True})
+    return {**reply, "kept": kept}
+
+
+def as_drawn(host, request, kept=None):
+    """the request as its replay plays it, which the cache keys: from the kept replay's checkpoint (kept_request),
+    or from the recording's start in a replay of its own"""
+    kept = kept_wanted(host, request) if kept is None else kept
+    return kept_request(request) if kept else request
 
 
 def analyse(args, files, regions, pictures, save, out):
@@ -1366,7 +1451,7 @@ def realtime_and_reference(args, folder, meta, save, terms=(), cache=None):
                                      "last": args.term_plays, "accumulate": "sample"})
     files, seconds = {}, {}
     cache = cache or Cache(args, [folder], args.set)
-    keys = {name: cache.key(folder, [*env, PROBE], request) for name, (env, request) in jobs.items()}
+    keys = {name: cache.key(folder, [*env, PROBE], as_drawn(args.host, request)) for name, (env, request) in jobs.items()}
     cache.look([(folder, key) for key in keys.values()])
     for name, key in keys.items():
         path = cache.get(folder, key, "f32")
@@ -1382,15 +1467,19 @@ def realtime_and_reference(args, folder, meta, save, terms=(), cache=None):
         if not reply.get("ok"):
             raise SystemExit(f"rt2_bench: {name}: {reply.get('error')}")
         view = reply["accumulated"][0]
-        path = cache.put(folder, keys[name], f"{save}/{name}", {k: v for k, v in reply.items() if k != "accumulated"},
-                         f32=view["f32"], inputs={"env": sorted([*env, PROBE]), "request": request})
+        drawn = as_drawn(args.host, request, reply["kept"])
+        key = keys[name] if drawn == as_drawn(args.host, request) else cache.key(folder, [*env, PROBE], drawn)
+        path = cache.put(folder, key, f"{save}/{name}", {k: v for k, v in reply.items() if k != "accumulated"},
+                         f32=view["f32"], inputs={"env": sorted([*env, PROBE]), "request": drawn})
         return name, path, time.monotonic() - started
 
     if wanted:
         owner_check(args.host)
-    # (three replays at once share the GPU: goat-rig run --shared's limit; the longest first)
+    # (the kept replay answers one job at a time, each from its checkpoint: one after another; replays of their own
+    # (bosgame) three at once, goat-rig run --shared's limit; the longest first)
     order = sorted(wanted.items(), key=lambda item: -item[1][1].get("hold", 1))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    kept = any(kept_wanted(args.host, request) for _, request in wanted.values())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1 if kept else 3) as pool:
         for name, path, took in pool.map(one, order):
             files[name] = path
             seconds[name] = took
@@ -1422,7 +1511,7 @@ def reference(args):
     say(f"rt2_bench: reference at frame {frame}: {args.plays} plays (after {args.skip}) with "
         f"{' '.join(REFERENCE_ENV)}, the denoiser bypassed (its input sample accumulated); total "
         f"{time.monotonic() - started:.0f} s ({', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; "
-        f"{cache.summary()})")
+        f"{cache.summary()}; {denoiser_said(args.host, [folder])})")
     for name in pictures:
         say(f"    {name}: {out / (name + '.png')}")
     for i, r in enumerate(result["regions"]):
@@ -1461,7 +1550,7 @@ def terms(args):
         ssh(args.host, f"rm -rf ~/{save}", check=False)
     say(f"rt2_bench: light by term at frame {frame} (each the reference's, {args.term_plays} plays, the others "
         f"masked, less the run with every source masked; bounce = all less direct, the sky's dome through the bounce included; unmasked = what no mask reaches); "
-        f"{time.monotonic() - started:.0f} s; {cache.summary()}")
+        f"{time.monotonic() - started:.0f} s; {cache.summary()}; {denoiser_said(args.host, [folder])}")
     for i, r in enumerate(result["regions"]):
         say(terms_line(r, "whole picture" if i == 0 else f"region {i} {','.join(f'{v:g}' for v in r['box'])}"))
     for name in pictures:
@@ -1520,25 +1609,21 @@ def triage(args):
                    "last": 1, "regions": sum(regions, []), "inline": True, "compress": True}
 
         def draw():
-            service = open_service(args.host, args.build, folder, env)
-            try:
-                reply = service.ask(request)
-            finally:
-                service.close()
+            reply, _ = job_reply(args.host, args.build, folder, env, request)
             # (the numbers kept, not the pictures)
             return {"view": {k: v for k, v in reply["view"].items() if k != "pictures"}}
 
-        view_reply["denoiser"] = kept(folder, env, request, draw)
+        view_reply["denoiser"] = kept(folder, env, as_drawn(args.host, request), draw)
 
     def presented(where, env, n=None):
         request = {"cmd": "rt_frames", "n": frame if n is None else n, "count": 1, "warm": -1, "last": 1, "inline": True,
                    "compress": True, "regions": sum(regions, [])}
 
         def draw():
-            reply = draw_once(args.host, args.build, where, request, env)
+            reply, _ = job_reply(args.host, args.build, where, env, request)
             return {"stats": reply["stats"]}
 
-        return kept(where, env, request, draw)["stats"]["regions"]
+        return kept(where, env, as_drawn(args.host, request), draw)["stats"]["regions"]
 
     def side():
         """the exact frames beside the accumulations: the denoiser's view, the classic and the game's pictures"""
@@ -1570,7 +1655,7 @@ def triage(args):
     finally:
         ssh(args.host, f"rm -rf ~/{save}", check=False)
     say(f"rt2_bench: TRIAGE at frame {frame} ({time.monotonic() - started:.0f} s: "
-        f"{', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; {cache.summary()})")
+        f"{', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; {cache.summary()}; {denoiser_said(args.host, [folder] + ([classic_folder] if classic_folder else []))})")
     report = []
     for i, r in enumerate(result["regions"][1:]):
         ref, rt = r["reference"]["mean"] or 1e-12, r["realtime"]["mean"]

@@ -12,10 +12,13 @@ installed):
         what the kept replay holds (the frame its checkpoint was kept at, the settings it was last given).
 
 The kept replay (serve, the forked daemon) takes the GPU lock as goat-rig's picture runs do (gpu.lock shared and one
-of its 3 picture slots) only while a run is joined, so an idle one blocks no measuring run; it serves one run at a
-time (the next waits), and ends, writing why in keep/<key>.ended, after IDLE seconds unjoined, when the machine's
-owner starts playing, when its replay or recording file changes (a rebuild: another build, another service), or to
-make room (at most MOST kept per rig, the least recently used idle one ends). Its socket, state and log are in
+of its 3 picture slots) before its replay starts and holds it for as long as the replay lives, as its memory on the
+GPU (about 5 GB on the 4090) is held that long: a kept replay is one of the 3 picture slots, busy or idle. It serves
+one run at a time (the next waits), and ends, its replay and the GPU let go, writing why in keep/<key>.ended: after
+IDLE seconds unjoined; at once when idle and a run waits for the GPU (a measuring run blocked on gpu.lock, seen in
+/proc/locks, or a picture run waiting for a slot, which touches locks/gpu-wanted: the least recently used idle kept
+replay gives way); when the machine's owner starts playing; when its replay or recording file changes (a rebuild:
+another build, another service); or to make room (at most MOST kept per rig, the least recently used idle one ends). Its socket, state and log are in
 ~/goat-rig/rt2-bench/keep/<key>.*, key = the recording's and the replay's paths and the replay's script (its
 environment) hashed.
 """
@@ -34,8 +37,13 @@ import time
 HOME = os.path.expanduser("~")
 KEEP = os.path.join(HOME, "goat-rig", "rt2-bench", "keep")
 LOCKS = os.path.join(HOME, "goat-rig", "locks")
-IDLE = 20 * 60
+# (5 minutes: the workbench's requests come seconds to a couple of minutes apart (a run's tries, a terms after a
+# view); past that the checkpoint is not worth holding 5 GB of the GPU and a picture slot for, against one exact play
+# to keep it again (1814 on the 5900X: about 2 minutes). A run that wants the GPU meanwhile takes it at once anyway)
+IDLE = 5 * 60
 MOST = 3
+WANTED = "gpu-wanted"  # (locks/<it>: touched every half second by a picture run waiting for a slot)
+WANTED_SECONDS = 3
 OWNER_GAME = f"^{HOME}/Applications/OpenH1[^/ ]*/bin/openh1"
 
 
@@ -53,6 +61,51 @@ def paths(key):
 
 def owner_playing():
     return subprocess.run(["pgrep", "-f", OWNER_GAME], capture_output=True).returncode == 0
+
+
+def wanted_now():
+    """a picture run waiting for a slot (locks/gpu-wanted touched within WANTED_SECONDS)"""
+    try:
+        return time.time() - os.stat(os.path.join(LOCKS, WANTED)).st_mtime < WANTED_SECONDS
+    except OSError:
+        return False
+
+
+def measuring_waits():
+    """a measuring run blocked on gpu.lock (exclusive): a waiter on its inode in /proc/locks ("->")"""
+    try:
+        inode = str(os.stat(os.path.join(LOCKS, "gpu.lock")).st_ino)
+        with open("/proc/locks") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        words = line.split()
+        if len(words) > 6 and words[1] == "->" and words[2] == "FLOCK" and words[4] == "WRITE" and \
+                words[6].rsplit(":", 1)[-1] == inode:
+            return True
+    return False
+
+
+def least_recent_idle(key):
+    """this kept replay the least recently used of the idle ones alive (the one to give way)"""
+    mine, others = None, []
+    for name in os.listdir(KEEP):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(KEEP, name)) as f:
+                info = json.load(f)
+            os.kill(info["pid"], 0)
+        except (OSError, ValueError, KeyError):
+            continue
+        if os.path.exists(os.path.join(KEEP, name[:-5] + ".busy")) or not info.get("gpu"):
+            continue
+        if name[:-5] == key:
+            mine = info.get("used", 0)
+        else:
+            others.append(info.get("used", 0))
+    return mine is not None and all(mine <= u for u in others)
 
 
 def write_json(path, value):
@@ -79,7 +132,10 @@ class Kept:
         write_json(self.p["json"], self.info)
 
     def lock(self):
-        """goat-rig's picture-run lock: gpu.lock shared, then one of its 3 picture slots"""
+        """goat-rig's picture-run lock: gpu.lock shared, then one of its 3 picture slots (held while the replay
+        lives); waiting for a slot, locks/gpu-wanted touched (an idle kept replay gives way)"""
+        if self.locks:
+            return
         os.makedirs(LOCKS, exist_ok=True)
         gpu = open(os.path.join(LOCKS, "gpu.lock"), "a")
         fcntl.flock(gpu, fcntl.LOCK_SH)
@@ -88,18 +144,27 @@ class Kept:
                 slot = open(os.path.join(LOCKS, f"gpu-shared-{s}.lock"), "a")
                 try:
                     fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    slot.truncate(0)
+                    slot.write(f"kept replay {self.key} pid {os.getpid()} since {time.strftime('%H:%M:%S')}\n")
+                    slot.flush()
                     self.locks = [gpu, slot]
+                    self.info["gpu"] = True
+                    self.save()
                     return
                 except OSError:
                     slot.close()
+            with open(os.path.join(LOCKS, WANTED), "a"):
+                os.utime(os.path.join(LOCKS, WANTED))
             time.sleep(0.5)
 
     def unlock(self):
         for f in self.locks:
             f.close()
         self.locks = []
+        self.info["gpu"] = False
 
     def start_replay(self):
+        self.lock()
         log = open(self.p["log"], "ab")
         self.process = subprocess.Popen(["bash", "-c", self.script], cwd=HOME, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
@@ -137,8 +202,9 @@ class Kept:
         self.ending = why
 
     def session(self, conn):
-        self.lock()
+        # (busy first: a kept replay waiting here for a slot is not one to give way)
         open(self.p["busy"], "w").close()
+        self.lock()
         try:
             stream = conn.makefile("rw", buffering=1, encoding="utf-8", newline="\n")
             for line in stream:
@@ -177,14 +243,16 @@ class Kept:
                 os.unlink(self.p["busy"])
             except OSError:
                 pass
-            self.unlock()
+            # (the GPU lock kept with the replay: its memory is on the GPU until it ends)
+            if self.process is None:
+                self.unlock()
             self.info["used"] = time.time()
             self.save()
 
     def serve(self, listener):
         signal.signal(signal.SIGTERM,
                       lambda *_: self.stop("asked to end (to make room for another kept replay, or by hand)"))
-        listener.settimeout(5)
+        listener.settimeout(1)
         self.save()
         try:
             while self.ending is None:
@@ -192,7 +260,11 @@ class Kept:
                     conn, _ = listener.accept()
                 except socket.timeout:
                     if time.time() - self.info["used"] > IDLE:
-                        self.stop(f"{IDLE // 60} idle minutes ran out")
+                        self.stop(f"{IDLE // 60} idle minutes ran out (its GPU let go)")
+                    elif self.locks and measuring_waits():
+                        self.stop("gave the GPU to a measuring run waiting for it")
+                    elif self.locks and wanted_now() and least_recent_idle(self.key):
+                        self.stop("gave its picture slot to a run waiting for one")
                     elif owner_playing():
                         self.stop("the machine's owner started playing")
                     else:
@@ -223,6 +295,8 @@ class Kept:
                     self.process.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     self.process.kill()
+                    self.process.wait()
+            self.unlock()
 
 
 def make_room(keep_key):
