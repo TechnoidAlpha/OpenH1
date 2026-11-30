@@ -197,12 +197,14 @@ rebuild or recording draws only what it changes; `--no-cache` draws everything. 
 `--kernels` gives view, reference, terms and triage the working tree's kernels, as `run` has them.
 
 **Shared recordings, one per moment and game side** (`tools/rt2_bench_hosts.py`): a recording holds what the game
-sent the renderer, so it stays valid for every build whose game side is the same. Recordings live in
-`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's tree without
-the replay's side (port/linux/vulkan: the backend, the light pass's C and GLSL; xgpu_spirv.c; port/tools/replay;
-lt_lights_build.c, the light-list unit, once recordings carry LT_INPUTS), the docs and the workbench's Python, plus
-the moment's staging. Stale (a new key) when the game's C changes (lt_lights.c's gather, lt_emitters.c,
-dynamic_lights.c, xgpu_stream.h, lt_lights.h / lt_lights_inputs.h, the recorder), its assets or the staging.
+sent the renderer, so it stays valid for every build whose render side is the same. Recordings live in
+`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's render side
+alone (`RENDER_SIDE`: the stream's format and its ends, xgpu_stream*, xgpu_backend.h, d3d8_device.c, the recorder and
+decoder; the code that writes its records, render_prepared.c, world_rt*, lt_lights.c, lt_emitters.c,
+dynamic_lights*, the materials, the game's rasterizer; port_config.c, which mixes render defaults in), plus the
+moment's staging. Gameplay, AI, menus, audio, networking, tools, docs and the replay side (port/linux/vulkan,
+xgpu_spirv.c, port/tools/replay, lt_lights_build.c) never re-key. A new render-side file must match a `RENDER_SIDE`
+pattern.
 `record` REFUSES when a valid recording of the moment exists on any rig and says which (`--force-new REASON` records
 a new generation anyway, the reason logged on the rig and a row added to `~/dev/rt2-recordings.md`); `--name NAME`
 becomes a link to the shared one. `run`, `view`, `reference`, `terms`, `triage` and `verify` find it by `--moment`

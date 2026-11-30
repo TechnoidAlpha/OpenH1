@@ -5,21 +5,27 @@ render thread's decoder played it (port/android/host/host_render_record.h). Ever
 the replay's: the Vulkan backend and the light pass's C (port/linux/vulkan, xgpu_spirv.c), its shaders (lt/*.glsl:
 sent by run, or the build's own), the replay itself (port/tools/replay), and, once a recording carries LT_INPUTS,
 the light list (lt_lights_build.c, rebuilt in the replay by --unit). So a recording is valid for every build whose
-game side is the same, and one recording serves every helper:
+render side is the same, and one recording serves every helper:
 
     ~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>][-s<settings>]@<key>/   (meta.json, manifest.json, used)
 
-<key> is game_key(): a hash of the build's commit tree, every file but GAME_SIDE_EXCLUDED's (the replay side above,
-docs, the workbench's own tools), and the platform (linux, windows). The id's other parts are the recipe: the
-moment, --setting-off, --at and record's --set (the moment's own staging, tools/rt2_clips.py's MOMENTS entry and
-settings, is hashed into the key too, since rt2_clips.py itself is excluded from the tree's part).
+<key> is game_key(): a hash of the build's RENDER SIDE alone (RENDER_SIDE less RENDER_SIDE_EXCLUDED, the files'
+blobs in the commit tree) and the platform (linux, windows). The id's other parts are the recipe: the moment,
+--setting-off, --at and record's --set (the moment's own staging, tools/rt2_clips.py's MOMENTS entry and settings,
+is hashed into the key too).
 
-A recording is STALE (a new key, recorded again) when any of these change: the game's C (the guest, the host up to
-the decoder: lt_lights.c's gather, lt_emitters.c, world_rt.c, dynamic_lights.c, the stream's format xgpu_stream.h,
-the recorder, lt_lights.h / lt_lights_inputs.h's record layouts), the game's assets and their tools, the moment's
-staging, the recipe. NOT stale: the shaders, the backend's C, the replay, lt_lights_build.c (a recording with
-LT_INPUTS: replayed with --unit, else the light list plays as recorded), the docs and the workbench's Python. Not in
-the key (each host's own, so recordings stay per host): the maps and the MCC import's data on the host.
+The rule: a recording is refused only when it can no longer drive the replay faithfully, so only what decides the
+render stream's format or content keys it. STALE (a new key, recorded again) when any of these change: the stream's
+format and its ends (xgpu_stream*.h/.c, xgpu_backend.h, d3d8_device.c's recorded draw state, the recorder and the
+decoder host_render_*, the guest/host crossing, the textures' write tracking), the code that writes its records
+(render_prepared.c, world_rt*.c, lt_lights.c's gather and its record layouts, lt_emitters.c, dynamic_lights*.c,
+rt_lights_materials.c, mod_materials.c, the game's rasterizer and render code), the emitters' assets, the moment's
+staging, the recipe. port_config.c mixes render settings' defaults with everything else's, so it keys too
+(correctness first). NOT stale: gameplay, AI, bots, menus, the HUD, audio, networking, saves, the tools, the docs,
+and the replay side (the shaders, the backend's C, xgpu_spirv.c, the replay, lt_lights_build.c: a recording with
+LT_INPUTS is replayed with --unit, else the light list plays as recorded). A new render-side file must match a
+RENDER_SIDE pattern (or be added to it). Not in the key (each host's own, so recordings stay per host): the maps and
+the MCC import's data on the host.
 
 One limit of the rule: the backend names the guest memory it reads (host_render_record_note), so a backend change
 that reads guest memory it did not read before needs a new recording (the replay then fails to find it). Pass
@@ -62,17 +68,43 @@ MIN_FREE_GB = {"5900x": 60, "omarchy": 60, "bosgame": 15}
 MAX_SHARED_GB = {"5900x": 40, "omarchy": 40, "bosgame": 12}
 RECENT_SECONDS = 3600  # (a recording used within this is never collected)
 
-# the files whose change leaves a recording valid: downstream of the recorder (the replay side), or no code
-GAME_SIDE_EXCLUDED = (
-    "port/linux/vulkan/*",  # the backend, the light pass's C and GLSL, the denoiser, DLSS (but see the next)
-    "port/tools/replay/*",
-    "port/linux/src/xgpu_spirv.c", "port/linux/src/xgpu_spirv.h",  # (the backend's shader translation)
-    "port/linux/game/lt_lights_build.c",  # (the light-list unit: rebuilt by the replay from LT_INPUTS)
-    "docs/*", "*.md", ".github/*",
-    "tools/rt2_*", "tools/test_rt2_*", "tools/rig/*", "tools/scorecard/*", "tools/rt_truth/*",
-)
-GAME_SIDE_KEPT = (  # (in port/linux/vulkan, yet the game's: the window's guest and host halves, the imports)
+# the render side: the files that decide what a recording holds and how it reads (the stream's format and its two
+# ends, the code that writes its records). Only these (and the platform, the moment's staging) key a recording;
+# everything else (gameplay, AI, menus, the HUD, audio, networking, tools, docs, the replay side) leaves it valid.
+RENDER_SIDE = (
+    # the stream's format and its ends: the records' definitions, the encoder, the recorder, the decoder, the
+    # guest/host crossing, the textures' write tracking (what the recording copies from guest memory)
+    "port/linux/src/xgpu*", "port/linux/src/d3d8_*", "port/linux/src/nv2a_*", "port/linux/src/memory_watch.c",
+    "port/android/host/host_render_*", "port/android/host/host_memory_watch.c", "port/android/host/host_watch_hash.*",
+    "port/android/guest/runtime/guest_host.h", "port/android/guest/runtime/guest_memory_watch.c",
+    "port/windows/host/host_memory_watch_win.c", "port/windows/host/host_imports.list",
+    "port/linux/host/host_imports.list", "port/linux/host/host_vr_stream.*",
     "port/linux/vulkan/guest_vulkan.c", "port/linux/vulkan/host_vulkan.c", "port/linux/vulkan/host_imports.list",
+    # what the game draws and the lighting data it records (the world's and the lights' records, the materials)
+    "source/rasterizer/*", "source/render/*", "source/shaders/*", "source/structures/structure_render*",
+    "source/objects/object_lights.*",
+    "port/linux/game/render_*", "port/linux/game/world_*", "port/linux/game/lt_*", "port/linux/game/dynamic_lights*",
+    "port/linux/game/rt_*", "port/linux/game/mod_materials.*", "port/linux/game/mod_lightmaps.c",
+    "port/linux/game/light_sources.*", "port/linux/game/contact_shadows.c", "port/linux/game/motion_vectors.*",
+    "port/linux/game/galaxy_sky.*", "port/linux/game/structure_culling.*", "port/linux/game/structure_bsp_cache.*",
+    "port/linux/game/draw_bounds.*", "port/linux/game/object_mesh.*", "port/linux/game/far_clip.*",
+    "port/linux/game/near_clip.*", "port/linux/game/shield_glow.c", "port/linux/game/overshield_effect.c",
+    "port/linux/game/unseen_frames.c",
+    "port/linux/include/world_*", "port/linux/include/rt_*", "port/linux/include/contact_shadows.h",
+    "port/linux/include/render_marks.h", "port/linux/include/halo_dynamic_lights.h",
+    "port/linux/include/lt_emitters_assets.h",
+    "port/linux/src/lt_emitters_assets.c", "port/linux/src/hd_effects.*", "port/linux/src/sky_*",
+    "port/linux/src/galaxy_image.*", "port/linux/src/draw_bounds_state.h", "port/linux/src/frame_gpu.h",
+    "port/linux/src/dynamic_resolution.h", "port/linux/src/xbox_textures.c", "port/linux/src/xbox_texture_decode.c",
+    "port/assets/emitters/*",
+    # MIXED (keyed for correctness): the settings' table, whose render settings' defaults change what is recorded,
+    # though most of its changes are menus' and audio's
+    "port/linux/src/port_config.c",
+)
+RENDER_SIDE_EXCLUDED = (  # (matched above, yet the replay's: rebuilt or re-run by it from the recording)
+    "port/linux/src/xgpu_spirv.*", "port/linux/src/xgpu_msl.*",  # (the backends' shader translation)
+    "port/linux/game/lt_lights_build.c",  # (the light-list unit: rebuilt by the replay from LT_INPUTS)
+    "*.md",
 )
 
 
@@ -82,15 +114,16 @@ def say(*words):
 
 # ---------- the recording's key
 
-def game_key(tree, platform, excluded, kept):
-    """the game side's hash: `git ls-tree -r` lines ("<mode> <type> <object>\\t<path>"), those whose path is
-    excluded (and not kept) left out, and the platform; 12 hex digits (its source runs on the rigs: KEY_SCRIPT)"""
+def game_key(tree, platform, included, excluded):
+    """the render side's hash: `git ls-tree -r` lines ("<mode> <type> <object>\\t<path>"), only those whose path
+    is included (and not excluded), and the platform; 12 hex digits (its source runs on the rigs: KEY_SCRIPT)"""
     import fnmatch as _fnmatch
     import hashlib as _hashlib
     digest = _hashlib.sha256(f"platform {platform}\n".encode())
     for line in sorted(line for line in tree.splitlines() if "\t" in line):
         path = line.split("\t", 1)[1]
-        if any(_fnmatch.fnmatchcase(path, p) for p in excluded) and path not in kept:
+        if not any(_fnmatch.fnmatchcase(path, p) for p in included) or \
+                any(_fnmatch.fnmatchcase(path, p) for p in excluded):
             continue
         digest.update(line.encode() + b"\n")
     return digest.hexdigest()[:12]
@@ -139,7 +172,7 @@ KEY_SCRIPT = """
 import json, sys
 tree = sys.stdin.read()
 {source}
-print(game_key(tree, {platform!r}, {excluded!r}, {kept!r}))
+print(game_key(tree, {platform!r}, {included!r}, {excluded!r}))
 """
 
 
@@ -148,8 +181,8 @@ def key_command(host, ref, mirror=False):
     the ref's commit in the host's mirror instead (a guess for a ref not built there: goat-rig build fetches
     first)"""
     source = inspect.getsource(game_key)
-    script = KEY_SCRIPT.format(source=source, platform=platform_of(host), excluded=GAME_SIDE_EXCLUDED,
-                               kept=GAME_SIDE_KEPT)
+    script = KEY_SCRIPT.format(source=source, platform=platform_of(host), included=RENDER_SIDE,
+                               excluded=RENDER_SIDE_EXCLUDED)
     if mirror:
         git = "git -C ~/goat-rig/repo.git"
         names = " ".join(shlex.quote(n) for n in (f"refs/heads/{ref}", f"refs/remotes/origin/{ref}", ref))
@@ -819,7 +852,7 @@ def migrate(host, name, dry=False):
     builder = builder_of(host)
     platform = platform_of(host)
     source = inspect.getsource(game_key)
-    script = KEY_SCRIPT.format(source=source, platform=platform, excluded=GAME_SIDE_EXCLUDED, kept=GAME_SIDE_KEPT)
+    script = KEY_SCRIPT.format(source=source, platform=platform, included=RENDER_SIDE, excluded=RENDER_SIDE_EXCLUDED)
     key = ssh(builder, f"git -C {mirror} ls-tree -r {shlex.quote(meta['sha'])} | python3 -c {shlex.quote(script)}"
               ).strip()
     if not re.fullmatch(r"[0-9a-f]{12}", key):
