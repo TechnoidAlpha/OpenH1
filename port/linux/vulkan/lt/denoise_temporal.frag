@@ -201,7 +201,8 @@ void main()
 #endif
     // (the specular channel: nothing where the pixel has no specular; the history from where the reflection's virtual
     // point (behind the mirror by the hit's distance) was, by the cameras; the cap from 16 frames (smooth) to 32
-    // (rough: its noise is wider), the guides' roughness, or 0.1 where they have none)
+    // (rough: its noise is wider), the guides' roughness (lt/material.glsl's), or 1 where they have none, as Ray
+    // Reconstruction's guide takes it)
     bool specular = (pass.control.y & SPECULAR) != 0;
     vec3 reprojected = p;
     if (specular)
@@ -209,7 +210,7 @@ void main()
         if (raw_texel.a < 0.0)
             return;
         uint byte = (texelFetch(guides, pixel, 0).z >> 16) & 255u;
-        cap = mix(16.0, 32.0, clamp((byte == 255u ? 0.1 : float(byte) / 255.0) * 2.0, 0.0, 1.0));
+        cap = mix(16.0, 32.0, clamp((byte == 255u ? 1.0 : float(byte) / 255.0) * 2.0, 0.0, 1.0));
         if (raw_texel.a > 0.0)
             reprojected = p + normalize(p - pass.camera[0].xyz) * raw_texel.a;
     }
