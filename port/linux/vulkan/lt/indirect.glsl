@@ -459,8 +459,19 @@ vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 // and the cache; a reflection's by the denoiser's specular history), so a 2 + 8 ray estimate of each hit's share
 // (about 40% of the pass's rays, ~/dev/rt2-unified-design.md section 1; 1.3 ms of a30's reflections on the iGPU)
 // bought noise the averaging already removes. The dome's light is not here: it is the cache's (sky_at). n the hit's
-// geometric normal (its ray's lift, the side a sun's ray leaves from), shaded its material's (the cosine)
-vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
+// geometric normal (its ray's lift, the side a sun's ray leaves from), shaded its material's (the cosine). rows: which
+// suns (SUNS_ALL; SUNS_NARROW those narrower than SUN_SPEC_WIDEST, the shine's, whose sharp shadows each reader
+// traces itself; SUNS_WIDE the rest, the wide suns and fills, which the radiance cache's lit layers hold)
+#define SUNS_ALL 0
+#define SUNS_NARROW 1
+#define SUNS_WIDE 2
+
+bool sun_rows(int rows, float diameter)
+{
+    return rows == SUNS_ALL || (rows == SUNS_NARROW) == (diameter < SUN_SPEC_WIDEST);
+}
+
+vec3 suns_rows(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows)
 {
     vec3 light = vec3(0.0);
     vec3 origin = p + n * ray_lift(p);
@@ -468,7 +479,7 @@ vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
     {
         int row = SUN_ROW + s;
         vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
-        if (t4.w < 0.0 || t5.w > DOME_DIAMETER)
+        if (t4.w < 0.0 || t5.w > DOME_DIAMETER || !sun_rows(rows, t5.w))
             continue;
         vec3 f = t1.xyz, up = row_texel(row, 2).xyz, left = row_texel(row, 3).xyz;
         float half_cos = cos(0.5 * t5.w), axis = max(dot(shaded, f), 0.0);
@@ -482,6 +493,11 @@ vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
             light += t4.rgb * (axis * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN));
     }
     return light;
+}
+
+vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
+{
+    return suns_rows(p, n, shaded, pixel, salt, SUNS_ALL);
 }
 
 // a hit's light lit live: the suns' direct (one ray a sun, suns_at) and the sky's dome and bounce (the cache's,
@@ -502,9 +518,10 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
 // objects' lamps), as the pixels draw them; HALO_LT_DI=old: the old samplers (an object's lamps, the dynamic lights
 // and the flashlight by direct_one, the level's light sources). Lit live, the suns too (one ray a sun: they are not
 // in the list). The one place a hit's lights are sampled (~/dev/rt2-unified-design.md section 2A). Split by the
-// radiance cache's layers (lt/indirect_cache.glsl): the level's own light (its light sources, the suns) returned, the
-// dynamic lights' (the dynamic lights, the flashlight, the objects' lamps) in dynamic
-vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic)
+// radiance cache's layers (lt/indirect_cache.glsl): the level's own light (its light sources, the wide suns)
+// returned, the dynamic lights' (the dynamic lights, the flashlight, the objects' lamps) in dynamic, the narrow suns'
+// (SUNS_NARROW, which the cache's lit layers leave to each reader's own ray) in narrow
+vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic, out vec3 narrow)
 {
     vec3 lit;
     if (di_hit_on())
@@ -515,15 +532,31 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
             hit.wide, pixel, salt, h);
         lit = emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
     }
-    lit += suns_at(hit.p, hit.n, hit.shaded, pixel, salt + 1.0);
+    lit += suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_WIDE);
+    narrow = suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
     return lit;
 }
 
 vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
+    vec3 dynamic, narrow;
+    vec3 lit = hit_layers(hit, pixel, salt, h, dynamic, narrow);
+    return lit + dynamic + narrow;
+}
+
+// the cache's light at a traced hit, all of it (lt/indirect_cache.glsl's cache_query_all): its indirect irradiance
+// over pi returned (coverage its share known, held any found), its direct irradiance over pi from every light but the narrow suns in
+// lit (lit_coverage its share known, lit_held any found)
+vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out float lit_coverage, out bool lit_held)
+{
+    coverage = lit_coverage = 0.0;
+    lit = vec3(0.0);
+    held = lit_held = false;
+    if ((pass.control.w & CACHE_ON) == 0 || !hit.hit || !hit.attributes)
+        return vec3(0.0);
     vec3 dynamic;
-    vec3 lit = hit_layers(hit, pixel, salt, h, dynamic);
-    return lit + dynamic;
+    vec3 e = cache_query_all(hit.p, hit.n, coverage, dynamic, held, lit, lit_coverage, lit_held);
+    return e + dynamic;
 }
 
 // the light reaching a bounce hit from everything but the lights at it (its indirect irradiance, the pass's units):
@@ -533,9 +566,18 @@ vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 // light and the cache there, a ray that leaves a level lit live the dome's. So the cache's edge is no edge in the
 // light: the mixture's expectation is the interpolated cache where it is whole and the traced bounce where it is empty.
 //
+// A traced vertex on the structure takes its direct light from the cache too (its lit layers: every light but the
+// narrow suns, whose sharp shadows it still traces, one ray a sun), the share of it known by the same rule: where the
+// cell holding the hit has lit samples, else by chance the sampled direct light (hit_direct). The path ends at the
+// cache as SHaRC's do; the receiver's own direct light stays the pixel's sampled one, and the hit's emission stays
+// out (the receiver's direct light samples the emitters), so no light is counted twice. An object's hit (the cache
+// holds none of its own: it moves, its shadows its own) and a given vertex (the light grid's point in the air) keep
+// the sampled direct light.
+//
 // hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max and
-// cone the trace's), its albedo x (its direct light (hit_direct at salt) + its indirect light (the above, the next
-// bounce's direction and its own direct light at salt_next)); a ray that leaves a level lit live the dome's, one
+// cone the trace's), its albedo x (its direct light (the above, or hit_direct at salt) + its indirect light (the
+// above, the next bounce's direction and its own direct light at salt_next)); a ray that leaves a level lit live the
+// dome's, one
 // that meets no surface's attributes 0. given: the first vertex is given (first, not traced), and onward false its
 // direct light alone (not by its albedo). Its vertices are one loop's, each one trace and one hit_direct: the hit's
 // direct light (every list's RIS and the light tree within it) is the light pass's heaviest code, and each call of it
@@ -561,14 +603,21 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given,
             return first.albedo * (direct0 + dome_radiance());
         else if (!hit.attributes)
             return first.albedo * (direct0 + vec3(0.0));
-        vec3 direct = hit_direct(hit, pixel, depth == 0 ? salt : salt_next + 0.5, h);
+        bool traced = depth == 1 || !given;
+        float coverage = 0.0, lit_coverage = 0.0, at_salt = depth == 0 ? salt : salt_next + 0.5;
+        vec3 lit = vec3(0.0);
+        bool held = false, lit_held = false;
+        vec3 cached = traced ? cache_whole(hit, coverage, held, lit, lit_coverage, lit_held) : vec3(0.0);
+        vec3 direct;
+        if (traced && hit.owner == 0 && lit_held && (lit_coverage >= 1.0 || random(h) < lit_coverage))
+            direct = lit + suns_rows(hit.p, hit.n, hit.shaded, pixel, at_salt + 1.0, SUNS_NARROW);
+        else
+            direct = hit_direct(hit, pixel, at_salt, h);
         if (depth == 1)
-            return first.albedo * (direct0 + hit.albedo * (direct + cache_at(hit)));
+            return first.albedo * (direct0 + hit.albedo * (direct + cached));
         if (!onward)
             return direct;
         direct0 = direct;
-        float coverage;
-        vec3 cached = cache_covered(hit.p, hit.n, coverage);
         if (coverage >= 1.0 || random(h) < coverage)
             return hit.albedo * (direct + cached);
         d = cosine_direction(hit.n, stratified(pixel, salt_next));
@@ -922,26 +971,29 @@ vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
 // the light a glass's mirror ray's hit sends back, from the noise-free terms alone: the glass is drawn after the
 // denoiser, in the window's forward pass, so its one ray a pixel reaches the screen as it is; a mirror's hit is
 // lit as a surface cache lights it (UE5 Lumen's reflections on translucency, its surface cache): the hit's own
-// emission and glow (exact), its albedo times the suns' direct light along each sun's axis (one ray each, the same
-// every frame: a narrow sun's light exactly, a wide fill's by its middle) and the radiance cache's light there (its
-// interpolated, temporally accumulated estimate; where it holds nothing, the dome's unblocked light by the share of
-// the sky the normal faces, as reflection_radiance). Left out: the sampled direct light of the lamps and dynamic
-// lights (RIS, a different sample each frame), which a glass reflection would show raw
+// emission and glow (exact), its albedo times the narrow suns' direct light along each sun's axis (one ray each, the
+// same every frame: a narrow sun's light exactly, its shadow sharp) and the radiance cache's whole light there (its
+// lit layers: the lamps, the dynamic lights, the level's light sources, the wide suns and fills; its indirect; both
+// interpolated and temporally accumulated). Where the cache holds no direct light about the hit yet, the wide suns
+// along their axes as the narrow (the lamps then left out: a sampled one would show raw); where it holds no indirect,
+// the dome's unblocked light by the share of the sky the normal faces, as reflection_radiance
 vec3 glass_hit_radiance(Hit hit)
 {
-    vec3 direct = vec3(0.0);
+    float coverage, lit_coverage;
+    vec3 lit;
+    bool lit_held, found;
+    vec3 indirect = cache_whole(hit, coverage, found, lit, lit_coverage, lit_held), direct = lit;
     vec3 origin = hit.p + hit.n * ray_lift(hit.p);
     for (int s = 0; s < pass.lights.y; s++)
     {
         int row = SUN_ROW + s;
         vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
         float axis = max(dot(hit.shaded, t1.xyz), 0.0);
-        if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0)
+        if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0 ||
+            !sun_rows(lit_held ? SUNS_NARROW : SUNS_ALL, t5.w))
             continue;
         direct += t4.rgb * (axis * visible_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN));
     }
-    bool found;
-    vec3 indirect = cache_find(hit.p, hit.n, found);
     if (!found && real_sky())
         indirect = dome_radiance() * (0.5 + 0.5 * hit.shaded.z);
     vec3 radiance = hit.emission + hit.glow + hit.albedo * (direct + indirect);
@@ -1112,12 +1164,14 @@ vec3 hemisphere_direction(vec3 n, vec2 xi)
 }
 
 // a path's vertex: what a ray from origin along w meets (hit), and what it sends back along the ray, its layers:
-// its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene. The ray's cone
-// starts wide (the footprint it leaves from), one uniform sample's share of the hemisphere (lt/material.glsl)
+// its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene; and the hit's
+// direct irradiance itself, its lit layers' sample (every light but the narrow suns: lit_static, lit_dynamic). The
+// ray's cone starts wide (the footprint it leaves from), one uniform sample's share of the hemisphere
+// (lt/material.glsl)
 void cache_vertex(vec3 origin, vec3 w, float wide, ivec2 pixel, float salt, inout uint h, out Hit hit, out vec3 direct,
-    out vec3 direct_dynamic)
+    out vec3 direct_dynamic, out vec3 lit_static, out vec3 lit_dynamic)
 {
-    direct = direct_dynamic = vec3(0.0);
+    direct = direct_dynamic = lit_static = lit_dynamic = vec3(0.0);
     hit = trace(origin, w, SUN_REACH, -1, false, MASK_AO, vec2(wide, lobe_spread(1.0 / 6.2831853, 1.0)));
     if (!hit.hit)
     {
@@ -1126,8 +1180,11 @@ void cache_vertex(vec3 origin, vec3 w, float wide, ivec2 pixel, float salt, inou
     }
     if (!hit.attributes)
         return;
-    vec3 lit = hit_layers(hit, pixel, salt, h, direct_dynamic);
-    direct = hit.albedo * lit;
+    vec3 narrow;
+    vec3 lit = hit_layers(hit, pixel, salt, h, direct_dynamic, narrow);
+    lit_static = lit;
+    lit_dynamic = direct_dynamic;
+    direct = hit.albedo * (lit + narrow);
     direct_dynamic *= hit.albedo;
 }
 
@@ -1146,7 +1203,8 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
 // on a side, a pixel of each at random each frame) on the structure; one ray from it (uniform over its hemisphere) to
 // v1; from v1 (on the structure) one more to v2. v1's sample, what v2 sends back (its direct light and the cache's
 // light there), into v1's entries; v0's, what v1 sends back (its direct light and its indirect: the cache's where it
-// holds it, by chance the rest v1's own traced sample from v2), into v0's. A sample is marked moved where its path
+// holds it, by chance the rest v1's own traced sample from v2), into v0's; v1's direct irradiance (its next-event
+// samples, already taken for v0's sample) into v1's lit layers with its own. A sample is marked moved where its path
 // met an object (it may move). v1 and v2 are one loop's vertices, one cache_vertex call (its hit's direct light the
 // pass's heaviest code: one copy of it for the shader compiler, ~/dev/rt2-compile-fix.md)
 void cache_update_main(ivec2 texel)
@@ -1160,7 +1218,7 @@ void cache_update_main(ivec2 texel)
         return;
     vec3 w0 = hemisphere_direction(n0, vec2(random(h), random(h)));
     Hit hit1;
-    vec3 s1, d1;
+    vec3 s1, d1, lit1_static, lit1_dynamic;
     bool moved = false;
     float coverage = 0.0;
     vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
@@ -1169,17 +1227,19 @@ void cache_update_main(ivec2 texel)
     for (int vertex = 1; vertex <= 2; vertex++)
     {
         Hit hit;
-        vec3 s, d;
-        cache_vertex(origin, w, wide, pixel, salt, h, hit, s, d);
+        vec3 s, d, ls, ld;
+        cache_vertex(origin, w, wide, pixel, salt, h, hit, s, d, ls, ld);
         if (vertex == 1)
         {
             hit1 = hit;
             s1 = s;
             d1 = d;
+            lit1_static = ls;
+            lit1_dynamic = ld;
             moved = hit1.hit && hit1.owner > 0;
             if (!hit1.hit || !hit1.attributes)
             {
-                cache_write(p0, n0, w0, s1, d1, moved);
+                cache_write(p0, n0, w0, s1, d1, moved, false, vec3(0.0), vec3(0.0));
                 return;
             }
             vec3 cached_dynamic;
@@ -1206,7 +1266,7 @@ void cache_update_main(ivec2 texel)
         vec3 cached2 = cache_layers_at(hit2, coverage2, cached2_dynamic);
         vec3 l2 = s2 + hit2.albedo * cached2, l2_dynamic = d2 + hit2.albedo * cached2_dynamic;
         bool moved2 = hit2.hit && hit2.owner > 0;
-        cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2);
+        cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2, true, lit1_static, lit1_dynamic);
         // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction 2 cos L)
         if (coverage < 1.0 && random(h) >= coverage)
         {
@@ -1217,7 +1277,15 @@ void cache_update_main(ivec2 texel)
         }
     }
     // (an object's v1: no entry of its own to write, the cache's estimate there alone)
-    cache_write(p0, n0, w0, s1 + hit1.albedo * indirect, d1 + hit1.albedo * indirect_dynamic, moved);
+    cache_write(p0, n0, w0, s1 + hit1.albedo * indirect, d1 + hit1.albedo * indirect_dynamic, moved, false, vec3(0.0),
+        vec3(0.0));
+}
+
+vec3 cache_vec3(int entry, uint word)
+{
+    return vec3(uintBitsToFloat(rcache.words[cache_word(entry, word)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, word + 1u)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, word + 2u)]));
 }
 
 // one layer's merge: its moments (halves) and count, this frame's sums of n samples, at most cap samples kept; the
@@ -1243,19 +1311,28 @@ float cache_merge(int entry, uint layer, uint count_word, uint sums, float n, fl
     return kept / total;
 }
 
-// a layer let go of (its moments and count)
-void cache_layer_clear(int entry, uint layer, uint count_word)
+// one lit layer's merge (lt/indirect_cache.glsl's lit layers: a mean a channel), as cache_merge's
+void cache_merge_lit(int entry, uint layer, uint count_word, uint sums, float n, float cap)
 {
-    for (uint k = 0u; k < 6u; k++)
-        rcache.words[cache_word(entry, layer + k)] = 0u;
-    rcache.words[cache_word(entry, count_word)] = 0u;
+    uint count_at = cache_word(entry, count_word), at = cache_word(entry, layer);
+    float count = uintBitsToFloat(rcache.words[count_at]);
+    float total = max(min(count + n, cap), n), kept = total - n;
+    vec3 m = vec3(unpackHalf2x16(rcache.words[at]), unpackHalf2x16(rcache.words[at + 1u]).x);
+    vec3 sum = cache_vec3(entry, sums);
+    m = (m * kept + sum) / total;
+    rcache.words[at] = packHalf2x16(m.xy);
+    rcache.words[at + 1u] = packHalf2x16(vec2(m.z, 0.0));
+    for (uint k = 0u; k < 3u; k++)
+        rcache.words[cache_word(entry, sums + k)] = 0u;
+    rcache.words[count_at] = floatBitsToUint(total);
 }
 
-vec3 cache_vec3(int entry, uint word)
+// a layer let go of (its moments and count)
+void cache_layer_clear(int entry, uint layer, uint count_word, uint words)
 {
-    return vec3(uintBitsToFloat(rcache.words[cache_word(entry, word)]),
-        uintBitsToFloat(rcache.words[cache_word(entry, word + 1u)]),
-        uintBitsToFloat(rcache.words[cache_word(entry, word + 2u)]));
+    for (uint k = 0u; k < words; k++)
+        rcache.words[cache_word(entry, layer + k)] = 0u;
+    rcache.words[cache_word(entry, count_word)] = 0u;
 }
 
 // CACHE_RESOLVE's texel: a bucket's entries, each its frame's samples merged into its layers (lt/indirect_cache.glsl's
@@ -1284,11 +1361,17 @@ void cache_resolve_main(ivec2 texel)
         uint static_key = (static_lights_hash() & 0xFFFFu) | 1u;
         uint dynamic_key = (lights_hash(cell_lights(held ? middle_of_samples : middle)) & 0xFFFFu) | 1u;
         if ((hashes & 0xFFFFu) != static_key)
-            cache_layer_clear(entry, E_STATIC, E_STATIC_COUNT);
+        {
+            cache_layer_clear(entry, E_STATIC, E_STATIC_COUNT, 6u);
+            cache_layer_clear(entry, E_LIT_STATIC, E_LIT_STATIC_COUNT, 2u);
+        }
         // (the dynamic layer let go of where its lights changed, or no sample came for as long as its history: its
         // light is of the past)
         if ((hashes >> 16) != dynamic_key || (n <= 0.0 && frame - stamp > uint(DYNAMIC_FRAMES)))
-            cache_layer_clear(entry, E_DYNAMIC, E_DYNAMIC_COUNT);
+        {
+            cache_layer_clear(entry, E_DYNAMIC, E_DYNAMIC_COUNT, 6u);
+            cache_layer_clear(entry, E_LIT_DYNAMIC, E_LIT_DYNAMIC_COUNT, 2u);
+        }
         rcache.words[cache_word(entry, E_HASHES)] = static_key | (dynamic_key << 16);
         if (n <= 0.0)
         {
@@ -1311,6 +1394,15 @@ void cache_resolve_main(ivec2 texel)
         float keep = cache_merge(entry, E_STATIC, E_STATIC_COUNT, E_SUM_STATIC, n,
             movable ? DYNAMIC_FRAMES * n : STATIC_COUNT);
         cache_merge(entry, E_DYNAMIC, E_DYNAMIC_COUNT, E_SUM_DYNAMIC, n, DYNAMIC_FRAMES * n);
+        // (the lit layers: their own samples, the same caps by their count)
+        float lit_n = uintBitsToFloat(rcache.words[cache_word(entry, E_SUM_LIT_COUNT)]);
+        if (lit_n > 0.0)
+        {
+            cache_merge_lit(entry, E_LIT_STATIC, E_LIT_STATIC_COUNT, E_SUM_LIT_STATIC, lit_n,
+                movable ? DYNAMIC_FRAMES * lit_n : STATIC_COUNT);
+            cache_merge_lit(entry, E_LIT_DYNAMIC, E_LIT_DYNAMIC_COUNT, E_SUM_LIT_DYNAMIC, lit_n, DYNAMIC_FRAMES * lit_n);
+        }
+        rcache.words[cache_word(entry, E_SUM_LIT_COUNT)] = 0u;
         // (the centroid by the static layer's counts: where its samples were)
         vec3 fresh = middle + offset / n;
         middle_of_samples = held ? mix(fresh, middle_of_samples, keep) : fresh;

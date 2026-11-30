@@ -148,7 +148,10 @@ def gpu_locked(label, shared):
                     handle.truncate()
                     handle.close()
                 return
-            time.sleep(2)
+            # (every slot taken: said to an idle kept workbench replay holding one, which then gives it up,
+            # tools/rt2_bench_keep.py)
+            (LOCKS / "gpu-wanted").touch()
+            time.sleep(1)
 
 
 def git(*arguments, check=True, capture=True, cwd=None):

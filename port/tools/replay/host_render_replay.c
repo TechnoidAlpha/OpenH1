@@ -3011,16 +3011,17 @@ static int inspected_take(uint32_t n)
 
 /* nonzero once the backend can no longer draw what the records ask
 (platform->failed): said once on stderr as a replay error */
+static char backend_why[256];
+
 static int backend_failed(void)
 {
 	static int said;
-	char why[256];
 
-	if (!platform->failed || !platform->failed(why, sizeof(why)))
+	if (!platform->failed || !platform->failed(backend_why, sizeof(backend_why)))
 		return 0;
 	if (!said)
 		fprintf(stderr, "halo_replay: error: the backend cannot draw what the recording asks (%s): every picture "
-			"from here on is wrong\n", why);
+			"from here on is wrong\n", backend_why);
 	said = 1;
 	return 1;
 }
@@ -5773,7 +5774,12 @@ static int serve(void)
 		}
 		else if (backend_failed())
 		{
-			reply_error(&reply, "the backend failed (out of the device's memory?): its pictures are wrong");
+			char said[384];
+
+			/* (its own reason: an image or buffer not made for want of
+			memory, a pipeline not made, a pass that could not draw) */
+			snprintf(said, sizeof(said), "the backend failed (%s): its pictures are wrong", backend_why);
+			reply_error(&reply, said);
 		}
 		text_add(&reply, "\n", 1);
 		fwrite(reply.data, 1, reply.used, stdout);
