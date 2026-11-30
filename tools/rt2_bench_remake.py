@@ -161,6 +161,18 @@ def remake(host, ref, name, header, replay):
                      "record it again by hand")
 
 
+def player_config(meta, read_source, source):
+    """the player's settings for a remake, as config.toml's lines: the recording's own, whole (its meta.json's
+    "config", else the config.toml demo_to_recording wrote beside it: read_source()), never rebuilt from the
+    HALO_* variables of its settings, which hold only the settings the environment names (the rest of the player's
+    config.toml lost). A recording with neither cannot be remade as the player had it"""
+    lines = list(meta["config"]) if meta.get("config") else (read_source() or "").splitlines()
+    if not any(line.strip() and not line.lstrip().startswith(("#", "[")) for line in lines):
+        raise SystemExit(f"rt2_bench: {source} keeps no config.toml of the player's settings: it cannot be remade "
+                         "as the player had it; this moment needs a fresh F8")
+    return lines
+
+
 def remake_demo(host, ref, name, meta, replay):
     """a play-test's recording made again from its demo and span (both sides when it had a classic pair), into
     <base>-s<stream>[-classic]; the side asked for's folder"""
@@ -218,10 +230,9 @@ def remake_demo(host, ref, name, meta, replay):
             given = [e for e in m.get("settings", []) if not e.startswith(
                 ("HALO_RENDER_RECORD=", "HALO_RAY_TRACED_LIGHTING=", "HALO_DEMO_PLAY=", "HALO_CONFIG_FILE=",
                  "@data/report-settings"))]
-            # (the player's settings as the run's config.toml, as demo_to_recording writes them: a recording made
-            # before kept them as HALO_* settings, turned back into config.toml's lines; the environment only the
-            # run's own)
-            config, given = (list(m["config"]), given) if "config" in m else demo_to_recording.config_from_env(given)
+            # (the player's settings: the source's config.toml whole, the environment only the run's own)
+            config = player_config(m, lambda: ssh(host, f"cat ~/{REMOTE}/{source}/config.toml 2>/dev/null || true"),
+                                   source)
             env = [f"HALO_RAY_TRACED_LIGHTING={'0' if side == 'classic' else '1'}",
                    f"HALO_DEMO_PLAY={home}/{REMOTE}/{into}/{demo}", *given]
             options = argparse.Namespace(build=ref, replay=ref, size=m.get("size", "3840x2160"),
