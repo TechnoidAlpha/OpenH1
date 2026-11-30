@@ -241,6 +241,51 @@ class ReplayFreshness(unittest.TestCase):
         self.assertFalse(hosts.replay_fresh(*self.line()))
 
 
+class ReplayLaunchStamp(unittest.TestCase):
+    """every replay launched on a rig (rt2_scorecard.remote_script's rt2_stability.replay_check: the workbench,
+    demo_to_recording, rt2_bench_remake, the kept replay) is refused when its tree moved on without it (a game-only
+    build), and starts when its stamp names the tree's commit. The real launch lines over a made-up rig home"""
+
+    def setUp(self):
+        import rt2_stability  # (rt2_scorecard's launch lines; rt2_scorecard itself needs numpy)
+        self.stability = rt2_stability
+        self.home = tempfile.TemporaryDirectory()
+        self.tree = Path(self.home.name) / "goat-rig" / "builds" / "master"
+        git = ["git", "-C", str(self.tree), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(self.tree)], check=True)
+        self.commits = []
+        for n in range(2):
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", str(n)], check=True)
+            self.commits.append(subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True,
+                                               check=True).stdout.strip())
+        self.replay = "goat-rig/builds/master/build/linux_x86_64/halo_replay"
+        binary = Path(self.home.name) / self.replay
+        binary.parent.mkdir(parents=True)
+        binary.write_text("binary")
+        os.utime(binary, (1000, 1000))
+        self.stamp_file = Path(str(binary) + ".built-from")
+
+    def tearDown(self):
+        self.home.cleanup()
+
+    def launch(self, commit):
+        self.stamp_file.write_text(commit + "\n")
+        os.utime(self.stamp_file, (2000, 2000))
+        script = "\n".join(["set -e", *self.stability.replay_check(self.replay), "echo started"])
+        return subprocess.run(["bash", "-c", script], env={**os.environ, "HOME": self.home.name},
+                              capture_output=True, text=True)
+
+    def test_stale_replay_refused(self):
+        result = self.launch(self.commits[0])  # (the tree at the newer commit, the replay the older one's)
+        self.assertEqual(result.returncode, self.stability.REPLAY_STALE)
+        self.assertNotIn("started", result.stdout)
+        self.assertIn(self.commits[0], result.stderr)
+
+    def test_fresh_replay_started(self):
+        result = self.launch(self.commits[1])  # (the negative control: the stamp names the tree's commit)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "started"))
+
+
 class RecordingUsedMatchesBuild(unittest.TestCase):
     """a recording reached by --name through a link (an alias, a link made by hand to an old shared folder) is
     checked by the key stored with the folder it really is, against the build's: refused when they differ, used
