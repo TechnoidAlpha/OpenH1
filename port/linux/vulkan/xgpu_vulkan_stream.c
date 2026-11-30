@@ -494,7 +494,17 @@ static struct
 	struct stream_pipeline *drawing;
 	VkShaderModule fragment;
 	int bound, drawn, failed, logged;
-} material;
+	/* HALO_LT_MATERIAL_CHECK=1 (checking; ~/dev/rt2-material-pass.md, M1's
+	gate): each material draw drawn again as the game's own texture pass
+	(its definition and pixel shader, the combiners Halo set: classic's
+	operands T and M), unblended into check[1], beside the evaluation's T
+	and M (lt/material_draw.frag's fourth output) in check[0]; each draw's
+	entry of the classic's, and the one being drawn (draw_pipeline); -1 the
+	setting not read yet */
+	int check;
+	struct xgpu_vulkan_image *check_images[2];
+	struct stream_pipeline *check_entries, *check_drawing;
+} material = { .check = -1 };
 
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
 has come (the previous registers kept from then on); a window's objects
@@ -2666,7 +2676,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	that write it with their variant's shaders, the rest through it) */
 	motion_drawn = draw_motion_drawn();
 	motion_writes = motion_drawn && motion_writer(stream.definition) && motion_tables();
-	entry = material.drawing ? material.drawing : prepass.drawing ? prepass.drawing :
+	entry = material.check_drawing ? material.check_drawing : material.drawing ? material.drawing :
+		prepass.drawing ? prepass.drawing :
 		motion_writes ? &motion.entries[stream.pipeline_id] : &stream.pipelines[stream.pipeline_id];
 	variant_current(&stream.definition->key, &variant);
 	variant.integer_attributes = stream.definition->key.immediate ? 0 : input->integers;
@@ -2759,6 +2770,27 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
 		pipeline.motion_mask = 15;
 		pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+		/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too) */
+		if (material.check > 0)
+			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA16F;
+	}
+	/* (HALO_LT_MATERIAL_CHECK: the game's own texture pass, its pixel
+	shader's colour and alpha, unblended, over the same depth, equal) */
+	else if (material.check_drawing)
+	{
+		pipeline.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+		pipeline.color_read = pipeline.color_store = 0;
+		pipeline.blend = 0;
+		pipeline.color_mask = 15;
+		pipeline.samples = 1;
+		pipeline.view_mask = 0;
+		pipeline.depth_format = XGPU_VULKAN_FORMAT_D24S8;
+		pipeline.depth_test = 1;
+		pipeline.depth_function = XGPU_COMPARE_EQUAL;
+		pipeline.depth_write = 0;
+		pipeline.stencil_test = 0;
+		pipeline.motion_format = 0;
+		pipeline.motion_mask = 0;
 	}
 	/* (HALO_LT_E1: a twin's guides, its second attachment, xgpu_spirv.h's
 	C1; an occluder's attachment unwritten) */
@@ -5079,9 +5111,9 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.drawn)
 	{
-		for (k = 0; k < 3; k++)
+		for (k = 0; k < 3 + (material.check > 0 ? 2 : 0); k++)
 		{
-			xgpu_vulkan_set_target_views(material.targets[k], NULL, 0, 1);
+			xgpu_vulkan_set_target_views(k < 3 ? material.targets[k] : material.check_images[k - 3], NULL, 0, 1);
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
 				1.0f, 0);
 		}
@@ -5090,7 +5122,9 @@ static void material_bind(int into)
 	material.bound = into;
 	if (into)
 	{
-		xgpu_vulkan_set_extra_targets(&material.targets[1], 2, material.targets[0]);
+		struct xgpu_vulkan_image *extras[3] = { material.targets[1], material.targets[2], material.check_images[0] };
+
+		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 3 : 2, material.targets[0]);
 		xgpu_vulkan_set_target_views(material.targets[0], prepass.depth, 0, 1);
 	}
 	else
@@ -5120,8 +5154,9 @@ static int material_draw(const struct draw_input *input)
 	{
 		material.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.definitions));
 		material.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.entries));
+		material.check_entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_entries));
 		material.fragment = xgpu_vulkan_lt_kernel("material_draw.frag");
-		if (!material.definitions || !material.entries || !material.fragment)
+		if (!material.definitions || !material.entries || !material.check_entries || !material.fragment)
 		{
 			material.failed = 1;
 			return 1;
@@ -5138,6 +5173,7 @@ static int material_draw(const struct draw_input *input)
 	{
 		material.definitions[id] = lit;
 		memset(entry, 0, sizeof(*entry));
+		memset(&material.check_entries[id], 0, sizeof(material.check_entries[id]));
 	}
 	if (!stream.preparing)
 		material_bind(1);
@@ -5154,11 +5190,36 @@ static int material_draw(const struct draw_input *input)
 	guides; the map's preparation makes them first, as the rest) */
 	stream.world_now = !stream.preparing;
 	(void)draw_pipeline(input, 0);
-	stream.world_now = 0;
 	material.drawing = NULL;
 	stream.definition = definition;
 	stream.pipeline = pipeline;
 	stream.pipeline_id = id;
+	/* (HALO_LT_MATERIAL_CHECK: the game's own texture pass of it, into the
+	check's classic image, then the material's targets again) */
+	if (material.check > 0 && !stream.preparing && material.check_images[1])
+	{
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+		xgpu_vulkan_set_target_views(material.check_images[1], prepass.depth, 0, 1);
+		material.check_drawing = &material.check_entries[id];
+		(void)draw_pipeline(input, 0);
+		material.check_drawing = NULL;
+		stream.pipeline = pipeline;
+		stream.pipeline_id = id;
+		material.bound = 0;
+		material_bind(1);
+	}
+	stream.world_now = 0;
+	return 1;
+}
+
+/* HALO_LT_MATERIAL_CHECK's images this frame: the evaluation's T and M,
+classic's; 0 none drawn */
+int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[2])
+{
+	if (material.check <= 0 || !material.drawn || !material.check_images[0] || !material.check_images[1])
+		return 0;
+	out[0] = material.check_images[0];
+	out[1] = material.check_images[1];
 	return 1;
 }
 
@@ -5404,10 +5465,15 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.guides = prepass_image(prepass.guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
 				target->height);
 			xgpu_vulkan_lt_guides(prepass.guides);
-			/* (the material pass's targets: material_draw) */
+			/* (the material pass's targets: material_draw; and the check's) */
 			for (k = 0; k < 3; k++)
 				material.targets[k] = prepass_image(material.targets[k], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
 					target->height);
+			if (material.check < 0)
+				material.check = getenv("HALO_LT_MATERIAL_CHECK") && atoi(getenv("HALO_LT_MATERIAL_CHECK")) == 1;
+			for (k = 0; material.check > 0 && k < 2; k++)
+				material.check_images[k] = prepass_image(material.check_images[k], XGPU_VULKAN_FORMAT_RGBA16F,
+					target->width, target->height);
 		}
 		material.drawn = material.bound = 0;
 		if (!prepass.inputs || !prepass.depth)

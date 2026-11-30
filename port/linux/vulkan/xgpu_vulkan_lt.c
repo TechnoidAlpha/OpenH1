@@ -902,6 +902,11 @@ static void lt_settings(void)
 			if (strlen(xgpu_vulkan_lt_guide_names[kind]) == length &&
 				!strncmp(given, xgpu_vulkan_lt_guide_names[kind], length))
 				lt.guide_view = kind;
+		/* (HALO_LT_MATERIAL_CHECK's images: past the guides) */
+		if (!strncmp(given, "material_fused", length) && length == 14)
+			lt.guide_view = XGPU_VULKAN_LT_GUIDES;
+		if (!strncmp(given, "material_classic", length) && length == 16)
+			lt.guide_view = XGPU_VULKAN_LT_GUIDES + 1;
 		lt.guide_show = alpha ? LT_SHOW_DISTANCE : LT_SHOW_LIGHT;
 		if (lt.guide_view == XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE)
 			lt.guide_show |= LT_SHOW_HALF;
@@ -3010,8 +3015,17 @@ static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao
 	struct lt_params view = *params;
 
 	xgpu_vulkan_lt_guides_get(&guides);
-	guide = guides.images[lt.guide_view];
-	if (!guide || !(guides.valid & (1u << lt.guide_view)))
+	if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
+	{
+		struct xgpu_vulkan_image *check[2];
+
+		if (!xgpu_vulkan_stream_material_check(check))
+			return;
+		guide = check[lt.guide_view - XGPU_VULKAN_LT_GUIDES];
+	}
+	else
+		guide = guides.images[lt.guide_view];
+	if (!guide || (lt.guide_view < XGPU_VULKAN_LT_GUIDES && !(guides.valid & (1u << lt.guide_view))))
 		return;
 	view.control[3] = LT_FINAL | LT_GUIDE_VIEW;
 	view.control[2] = LT_SHOW_RAW | (lt.guide_show & LT_SHOW_HALF);

@@ -41,6 +41,9 @@ layout(location = 10) in vec3 world_tangent;
 layout(location = 0) out vec4 diffuse_albedo;
 layout(location = 1) out vec4 specular_albedo;
 layout(location = 2) out vec4 emission;
+// (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
+// pass's, xgpu_vulkan_stream.c's check)
+layout(location = 3) out vec4 check;
 
 #include "material.glsl"
 
@@ -49,6 +52,7 @@ void main()
     diffuse_albedo = vec4(0.0);
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
+    check = vec4(0.0);
     uint index = uint(draw.material.x + 0.5);
     if (index == 0u)
         return;
@@ -78,4 +82,5 @@ void main()
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
+    check = vec4(m.texture_result, m.mask);
 }
