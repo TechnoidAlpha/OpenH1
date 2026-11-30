@@ -310,6 +310,8 @@ int xgpu_vulkan_lt_indirect_on(void)
 	return indirect.indirect;
 }
 
+static int indirect_shaders(void);
+
 void xgpu_vulkan_lt_indirect_prepare(void)
 {
 	if (xgpu_vulkan_lt_indirect_on())
