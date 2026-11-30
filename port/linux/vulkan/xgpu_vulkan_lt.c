@@ -64,19 +64,6 @@ HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray. Render thread alone.
 #define LT_ACCUMULATE_CAP (1 << 20)
 /* the disk's radius (world units: a lamp's lens, about 3 cm) */
 #define LT_DISK_RADIUS 0.01f
-/* the flashlight's linear power over the tag's decoding taken to linear, set once so that the beam's centre on the
-c20 corner's wall at about 3 m shows as bright as the original's gamma add, falling off physically from there
-(~/dev/rt2-calibration.json's flashlight_power_scale and its derivation, with the physical falloff of lt/e1.frag; the truth renderer uses the same) */
-#define LT_POWER_SCALE 1.009f
-/* a point light's k (lt_lights.c's lt_point_power_scale, the same rule:
-~/dev/rt2-calibration.json's dynamic_power_scales): the classic light
-model's own light (BRIGHTNESS x color^2.2 x W(d / r) / (1 + core d^2),
-core = max(CORE / r^2, 1 / CORE_MOST^2)) over the pass's at k = 1, at half
-the reach, so each light adds what the classic adds about it, whatever its
-reach (a muzzle flash, an explosion, a bolt, the port's own lights) */
-#define LT_CLASSIC_BRIGHTNESS 1.7f
-#define LT_CLASSIC_CORE 12.0f
-#define LT_CLASSIC_CORE_MOST 0.6f
 /* the lamp moved this far in a frame (world units): a jump, the count started again */
 #define LT_JUMP 0.25f
 /* where the parameters start in the draw set's uniforms (lt/e1.frag's) */
@@ -255,14 +242,7 @@ _Static_assert(LT_TABLE_TEXELS == XGPU_SPIRV_LT_TABLE_TEXELS && LT_SUN_ROW == XG
 	LT_LAMP_ROW == XGPU_SPIRV_LT_LAMP_ROW && LT_LAMPS == XGPU_SPIRV_LT_LAMPS &&
 	LT_TABLE_ROWS == XGPU_SPIRV_LT_TABLE_ROWS, "the light table as the forward receivers read it (xgpu_spirv.h)");
 #define LT_ONLY_IDS 8
-/* the suns' direct share of the lightmap, a k for a sun (a narrow sky
-light) and one for a fill (a wide one, LT_FILL_DIAMETER across or more:
-b30's 50 degree sky light): ~/dev/rt2-calibration.json's sun_power_scale and
-fill_power_scale: the sun's from the lightmap's own sun shadows (its
-sunlit less its shadowed, b30), the fill's from the truth renderer's static
-fit with sun and fill apart (b30, the lightmap ^2.2)) */
-#define LT_SUN_POWER_SCALE 0.417f
-#define LT_FILL_POWER_SCALE 0.187f
+/* a fill's angular diameter (a sky light this wide or wider: HALO_LT_KIND_SCALE's fill, checking) */
 #define LT_FILL_DIAMETER 0.17453293f
 /* a level lit live: the radiosity tool's unit (lt_light_colour.h's
 LT_TOOL_K, 1 / pi; its records carry it; these for HALO_LT_REAL_SKY=1 on a
@@ -846,7 +826,9 @@ static int lt_light(const unsigned char *cells, const struct xgpu_dynamic_lights
 	memcpy(params->left, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 4 + 3 * slot), sizeof(float) * 3);
 	params->forward[3] = LT_DISK_RADIUS;
 	memcpy(params->lamp, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 23), sizeof(float) * 3);
-	params->lamp[3] = LT_POWER_SCALE;
+	/* (lamp.w, its power over its colour taken to linear: the list's record's,
+	lt_table) */
+	params->lamp[3] = 0.0f;
 	params->owners[0] = lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 14)[3];
 	for (index = 0; index < XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF / 4; index++)
 		memcpy(&params->falloff[index * 4], lt_texel(cells, XGPU_DYNAMIC_LIGHTS_ATTENUATION + index), 16);
@@ -966,10 +948,6 @@ static void lt_settings(void)
 		lt.kind_scale[kind] = -1.0f;
 		lt.kind_given[kind] = 0;
 	}
-	/* (the suns' k: the lightmap's direct share's, ~/dev/rt2-calibration.json's
-	sun_power_scale and fill_power_scale, whatever k the record was given) */
-	lt.kind_scale[3] = LT_SUN_POWER_SCALE;
-	lt.kind_scale[4] = LT_FILL_POWER_SCALE;
 	given = getenv("HALO_LT_KIND_SCALE");
 	while (given && *given)
 	{
@@ -1035,48 +1013,16 @@ static const struct xgpu_stream_lt_light *lt_record(const struct xgpu_stream_lt_
 	return NULL;
 }
 
-/* a point light's k: the classic's light at half its reach over the
-pass's there at k = 1, BRIGHTNESS max(d^2, emitter^2) / (1 + core d^2) at
-d = r / 2 (both have the same range window): so it adds what the classic
-adds where most of what it lights is seen; tools/rt2_effect_k.py measured
-the light each kind adds over its held frames' pixels against the classic's
-(~/dev/rt2-calibration.json's dynamic_power_scales: the need over this k
-0.57 to 1.2, about 1 on average; the classic's whole flux over the reach
-was 0.8 to 1.6); lt_lights.c's lt_point_power_scale, operation for operation */
-static float lt_point_k(float range, float emitter_radius)
-{
-	float core = LT_CLASSIC_CORE / (range * range);
-	float least = 1.0f / (LT_CLASSIC_CORE_MOST * LT_CLASSIC_CORE_MOST);
-	float d2 = 0.25f * range * range, r2 = emitter_radius * emitter_radius;
-
-	if (!(range > 0.0f))
-		return 0.0f;
-	core = core > least ? core : least;
-	return LT_CLASSIC_BRIGHTNESS * (d2 > r2 ? d2 : r2) / (1.0f + core * d2);
-}
-
-/* a light's k by its kind (lt_lights.c's lt_power_scale, the same rule): a
-point's from its reach (a recording made before carries its kind's old k,
-taken off by the record's power_scale), the rest the flashlight's */
-static float lt_kind_k(const struct xgpu_stream_lt_light *light)
-{
-	if ((light->flags & XGPU_LT_LIGHT_FLASHLIGHT) || light->kind != XGPU_LT_LIGHT_POINT)
-		return LT_POWER_SCALE;
-	return lt_point_k(light->range, light->emitter_radius);
-}
-
-/* a record's power as the pass uses it: its kind's k (a recording made
-before the kinds were measured carries the flashlight's), or
-HALO_LT_KIND_SCALE's where given */
+/* a record's power as the pass uses it: the record's own, its flux from the
+game's light worked out once by the list (lt_lights_build.c); times
+HALO_LT_KIND_SCALE's for its kind where given (checking) */
 static void lt_power(const struct xgpu_stream_lt_light *light, int kind, float power[3])
 {
 	int channel;
-	/* (a sun's: its kind's scale, the lightmap's direct share's) */
-	float k = lt.kind_scale[kind] >= 0.0f ? lt.kind_scale[kind] : lt_kind_k(light);
-	float scale = light->power_scale > 0.0f ? k / light->power_scale : 1.0f;
+	float k = lt.kind_given[kind] ? lt.kind_scale[kind] : 1.0f;
 
 	for (channel = 0; channel < 3; channel++)
-		power[channel] = light->power[channel] * scale;
+		power[channel] = light->power[channel] * k;
 }
 
 static void lt_set(float texel[4], float x, float y, float z, float w)
@@ -1951,18 +1897,22 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 	in its own row for the one light model's forward receivers, the pass's
 	formula as a spot: the disk at the lamp, the gel from the game's light
 	(its origin in texel 6), the range window by the light's radius, the
-	linear power pow(colour, 2.2) by the flashlight's k; its block row marked
-	so the forward receivers' classic sum leaves it out) */
+	linear power pow(colour, 2.2) by its record's power over that (the list's
+	flux, lt_lights_build.c; none without a record), lamp.w the same; its
+	block row marked so the forward receivers' classic sum leaves it out) */
 	if (skip >= 0 && skip < rows)
 	{
 		float (*t)[4] = lt.texels[LT_FLASHLIGHT_ROW];
+		const struct xgpu_stream_lt_light *record = lt_record(list, listed, block->position[skip]);
+
+		params->lamp[3] = record ? record->power_scale : 0.0f;
 
 		lt_set(t[0], params->lamp[0], params->lamp[1], params->lamp[2], LT_DISK_RADIUS);
 		lt_set(t[1], params->forward[0], params->forward[1], params->forward[2], fabsf(params->light[3]));
 		lt_set(t[2], params->up[0], params->up[1], params->up[2], -1.0f);
 		lt_set(t[3], params->left[0], params->left[1], params->left[2], -1.0f);
 		for (index = 0; index < 3; index++)
-			t[4][index] = powf(params->color[index] > 0.0f ? params->color[index] : 0.0f, 2.2f) * LT_POWER_SCALE;
+			t[4][index] = powf(params->color[index] > 0.0f ? params->color[index] : 0.0f, 2.2f) * params->lamp[3];
 		t[4][3] = (float)LT_KIND_SPOT;
 		lt_set(t[5], (float)params->owners[0], 0.0f, params->color[3], 0.0f);
 		lt_set(t[6], params->light[0], params->light[1], params->light[2], 1.0f);

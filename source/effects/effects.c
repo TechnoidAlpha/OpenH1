@@ -163,6 +163,7 @@ symbols in this file:
 #include "objects/light_definitions.h"
 #include "objects/object_definitions.h"
 #include "objects/object_lights.h"
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the effects' lights' emitters */
 #include "objects/objects.h"
 #include "saved games/game_state.h"
 #include "scenario/scenario.h"
@@ -511,6 +512,12 @@ static void effect_generate_particles(
 	struct effect_datum *effect);
 
 static void effect_update(
+	long effect_index,
+	real dt);
+
+/* port: (effect_update's body, the effect it makes parts for told
+port/linux/game/lt_lights.c around it) */
+static void effect_update_body(
 	long effect_index,
 	real dt);
 
@@ -2087,13 +2094,14 @@ static void effect_generate_part(
 			if (node_index != NONE)
 				node_index &= (short)(FLAG(_effect_location_first_person_bit) - 1);
 
-			light_new_unattached(
+			/* port: the light's effect noted (lt_lights.c) */
+			lt_lights_effect_light(light_new_unattached(
 				part_definition->reference.index,
 				effect->object_index,
 				node_index,
 				&instance->matrix.position,
 				&instance->matrix.forward,
-				scale);
+				scale));
 			break;
 		}
 
@@ -2527,7 +2535,21 @@ static void effect_generate_particles(
 	return;
 }
 
+/* port: the effect whose parts are being made told the ray-traced
+lighting's light list (port/linux/game/lt_lights.c): its lights' emitter
+is what the effect is seen as (its particles), render-only */
 static void effect_update(
+	long effect_index,
+	real dt)
+{
+	long making = lt_lights_effect_making(effect_index);
+
+	effect_update_body(effect_index, dt);
+	lt_lights_effect_making(making);
+	return;
+}
+
+static void effect_update_body(
 	long effect_index,
 	real dt)
 {

@@ -135,7 +135,7 @@ layout(set = 0, binding = 1, std140) uniform Pass
     vec4 forward;
     vec4 up;
     vec4 left;
-    // the disk's middle (the lamp on the weapon in hand); w the power's scale (xgpu_vulkan_lt.c's LT_POWER_SCALE)
+    // the disk's middle (the lamp on the weapon in hand); w its power over its colour taken to linear (its list record's, lt_lights_build.c)
     vec4 lamp;
     // x the count's cap (1: none kept), y a light this frame, z the cookie's first texel, w the flags
     ivec4 control;

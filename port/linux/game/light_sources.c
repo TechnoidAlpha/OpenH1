@@ -375,10 +375,12 @@ brightness (a Lambertian emitter of radiance L lights what touches it by pi
 L, which reflects albedo times L), so the light's peak, at its middle, is
 the display's color: its color^2.2 times BRIGHTNESS there is the color^2.2.
 As its color, in gamma (the game's lights' 0 to 1, which the renderer takes
-to the power 2.2) */
+to the power 2.2). With the ray-traced lighting the panel is a Lambertian
+disk whose radiance is the display's color as drawn (lt_lights_build.c):
+its strength 1 */
 static real light_sources_display_strength(void)
 {
-	return powf(1.0f / LIGHT_SOURCES_RENDER_BRIGHTNESS, 1.0f / 2.2f);
+	return lt_lights_pass_on() ? 1.0f : powf(1.0f / LIGHT_SOURCES_RENDER_BRIGHTNESS, 1.0f / 2.2f);
 }
 
 /* an object light's radius: the classic light model's where it has one of

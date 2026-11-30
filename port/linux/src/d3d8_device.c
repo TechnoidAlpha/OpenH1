@@ -5546,7 +5546,7 @@ static struct
 	int flashlight_count;
 	unsigned char cookie[XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE * XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE];
 	float gel_width, gel_tint[3], falloff[XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF];
-	BOOL gel_ready, attenuation_ready;
+	BOOL gel_ready, attenuation_ready, attenuation_read;
 	/* the frame's lights lit through it (their colour its tint, as bright
 	as the game's gel pass has them) */
 	unsigned char flashlight_lit[XGPU_DYNAMIC_LIGHTS_MAXIMUM];
@@ -6042,8 +6042,17 @@ void halo_dynamic_lights_attenuation(const void *attenuation_texture)
 		(double)dynamic_lights.falloff[XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF / 2],
 		(double)dynamic_lights.falloff[3 * XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF / 4],
 		(double)dynamic_lights.falloff[7 * XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF / 8]);
+	dynamic_lights.attenuation_read = attenuation != NULL;
 	free(attenuation);
 	dynamic_lights.attenuation_ready = TRUE;
+}
+
+int halo_dynamic_lights_falloff(float *out, int count)
+{
+	if (!dynamic_lights.attenuation_ready || !dynamic_lights.attenuation_read || count != XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF)
+		return 0;
+	memcpy(out, dynamic_lights.falloff, sizeof(dynamic_lights.falloff));
+	return 1;
 }
 
 int halo_dynamic_lights_gel(const void *gel_texture, const void *attenuation_texture)

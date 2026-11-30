@@ -99,6 +99,9 @@ int halo_dynamic_lights_gel(const void *gel, const void *attenuation);
 /* the game's distance attenuation texture (its header; NULL none), every
 light's falloff on the structure (xgpu.h's XGPU_DYNAMIC_LIGHTS_ATTENUATION) */
 void halo_dynamic_lights_attenuation(const void *attenuation);
+/* that falloff as read (count samples, 0 to the radius, gamma): 1 if it
+has been read from the game's texture, else 0 (out untouched) */
+int halo_dynamic_lights_falloff(float *out, int count);
 /* the structure's 3D BSP, from which a pixel finds its cluster (xgpu.h's
 world: count texels of four words, count at most
 HALO_DYNAMIC_LIGHTS_WORLD_TEXELS), when it changes; copied */
