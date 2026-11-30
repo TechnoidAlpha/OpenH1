@@ -289,5 +289,38 @@ class RecordingUsedMatchesBuild(unittest.TestCase):
                     sys.modules["rt2_bench"] = saved
 
 
+class SharedRecordingNamed(unittest.TestCase):
+    """a shared recording asked for by its name (--name <id> or shared/<id>: a moment's -classic one), and run
+    --setting-off, find that recording, not the moment's ray-traced one (after #1536 the classic reference fell back
+    to the game's own shot)"""
+
+    def needs(self, have, **given):
+        import argparse
+        args = argparse.Namespace(what="run", build="b", name=None, moment="a10_cryo", classic=None, at=None,
+                                  setting_off=False)
+        for k, v in given.items():
+            setattr(args, k, v)
+        s = state("omarchy", have=have)
+        return hosts.needs_for(args)(s)
+
+    def test_a_classic_recording_by_name(self):
+        rid = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), setting_off=True)
+        for name in (rid, "shared/" + rid):
+            needs, ready = self.needs([rid], name=name)
+            self.assertIn(("shared-named", rid), needs)
+            self.assertIn(("shared-named", rid), ready)
+        # (negative control: a private name is still a private folder, missing here)
+        needs, ready = self.needs([rid], name="playtest-b30-1747-r1538-classic")
+        self.assertIn(("named", "playtest-b30-1747-r1538-classic"), needs)
+        self.assertNotIn(("named", "playtest-b30-1747-r1538-classic"), ready)
+
+    def test_setting_off_asks_for_the_classic_recording(self):
+        on = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), at=hosts.ANY_AT)
+        off = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), setting_off=True, at=hosts.ANY_AT)
+        needs, _ = self.needs([], setting_off=True)
+        self.assertIn(("shared", off), needs)
+        self.assertNotIn(("shared", on), needs)
+
+
 if __name__ == "__main__":
     unittest.main()

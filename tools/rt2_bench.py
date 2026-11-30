@@ -1609,8 +1609,10 @@ def main():
                         help="the rig (bosgame: the Windows VM with the RTX 3090, through omarchy); auto, the "
                              "default but for record: the least-busy eligible one, the recording copied there "
                              "(tools/rt2_bench_hosts.py); record: omarchy by default")
-    parser.add_argument("--name", help="a private recording's folder ~/goat-rig/rt2-bench/<name> (default: the "
-                                       "shared recording of the moment for the build's game side, found by --moment)")
+    parser.add_argument("--name", help="a private recording's folder ~/goat-rig/rt2-bench/<name>, or a shared one by "
+                                       "its id (<moment>[-classic]@<key>, or shared/<id>) (default: the shared "
+                                       "recording of the moment for the build's game side, found by --moment, the "
+                                       "classic one with --setting-off)")
     parser.add_argument("--force-new", metavar="REASON",
                         help="record: a new recording although a valid one exists (the reason logged)")
     parser.add_argument("--at", type=float, help="record: the moment's second the recording ends at; the others: "
