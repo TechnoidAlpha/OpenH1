@@ -264,8 +264,9 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     return hit;
 }
 
-// the flashlight's light at p from its lamp's middle, unshadowed (luminance: the choice's weight)
-float flashlight_estimate(vec3 p, vec3 n)
+// the flashlight's light at p from its lamp's middle, unshadowed (luminance: the choice's weight), its cos / d^2
+// over the receiver's footprint wide (area_geometry: no floor)
+float flashlight_estimate(vec3 p, vec3 n, float wide)
 {
     vec3 f = pass.forward.xyz, v = p - pass.light.xyz;
     float z = dot(v, f), width = max(pass.color.w, 1.0e-4);
@@ -277,12 +278,14 @@ float flashlight_estimate(vec3 p, vec3 n)
     float gel = cookie(a, b);
     vec3 to = pass.lamp.xyz - p;
     float d = length(to);
-    vec3 l = to / max(d, 1.0e-6);
+    if (!(d > 0.0))
+        return 0.0;
+    vec3 l = to / d;
     float facing = dot(n, l), emitting = dot(normalize(f), -l), window = range_window(d, abs(pass.light.w));
     if (gel <= 0.0 || facing <= 0.0 || emitting <= 0.0 || window <= 0.0)
         return 0.0;
     return luminance_of(pow(max(pass.color.rgb * gel, vec3(0.0)), vec3(2.2))) *
-        pass.lamp.w * facing * emitting * window / max(d * d, 1.0e-4);
+        pass.lamp.w * emitting * window * area_geometry(p, n, pass.lamp.xyz, l, d * d, wide);
 }
 
 // the dynamic direct light at a hit: one of its cell's lights (and the flashlight) chosen by its unshadowed light,
@@ -295,14 +298,14 @@ float flashlight_estimate(vec3 p, vec3 n)
 // is the light counted twice, at the emitter's whole exitance (hundreds of times the scene's light, met by one ray
 // in thousands: the held frames' fireflies). Every other light lights the hit, a carrier's model too: an Elite's
 // weapon glow its arm, a vehicle's lamp its body, a needle the ground and whoever it is stuck in.
-vec3 direct_one(vec3 p, vec3 n, int owner, ivec2 pixel, float salt, inout uint h)
+vec3 direct_one(vec3 p, vec3 n, int owner, float wide, ivec2 pixel, float salt, inout uint h)
 {
     float total = 0.0, chosen_weight = 0.0;
     int chosen = -2;
     if (pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0 &&
         distance(p, pass.lamp.xyz) >= pass.forward.w)
     {
-        float e = flashlight_estimate(p, n);
+        float e = flashlight_estimate(p, n, wide);
         if (e > 0.0)
         {
             total = e;
@@ -505,8 +508,8 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
         lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
     else
     {
-        dynamic = object_lamp_sample(hit.p, hit.n, hit.shaded, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel,
-            salt, h);
+        dynamic = object_lamp_sample(hit.p, hit.n, hit.shaded, 1, h, true) + direct_one(hit.p, hit.n, hit.owner,
+            hit.wide, pixel, salt, h);
         lit = emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
     }
     lit += suns_at(hit.p, hit.n, hit.shaded, pixel, salt + 1.0);
@@ -828,7 +831,7 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
     vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h) : direct_one(hit.p, hit.n,
-        hit.owner, pixel, salt, h) + emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner,
+        hit.owner, hit.wide, pixel, salt, h) + emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner,
         true);
     if (pass.lights.y > 0)
         direct += suns_at(hit.p, hit.n, hit.shaded, pixel, salt + 1.0);

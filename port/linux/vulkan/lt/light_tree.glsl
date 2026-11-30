@@ -68,6 +68,44 @@ bool di_dynamic_row(int row)
     return row >= DI_DYNAMIC_ROW && row < DI_TREE_ROW;
 }
 
+// ---------- a receiver's footprint (lt/di.glsl's di_footprint, the triangles' light, the flashlight's)
+
+// the mean over a footprint S of cos / d^2 toward a point q: S the square of side wide in the plane of n about p (a
+// pixel's footprint, a ray's hit's: its cone's width), Omega_S / |S| with Omega_S the solid angle S subtends at q
+// (dOmega = cos dA / d^2; Van Oosterom and Strackee, 1983, on S's two triangles): exact, bounded (Omega_S <= 2 pi), the
+// point's cos / d^2 far off. -1 where it does not apply (no footprint, q behind the plane)
+float footprint_geometry(vec3 p, vec3 n, vec3 q, float wide)
+{
+    if (!(wide > 0.0) || !(dot(n, q - p) > 0.0))
+        return -1.0;
+    vec3 a = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+    vec3 b = cross(n, a);
+    float half_side = 0.5 * wide;
+    vec3 r[4];
+    r[0] = p + (-a - b) * half_side - q;
+    r[1] = p + (a - b) * half_side - q;
+    r[2] = p + (a + b) * half_side - q;
+    r[3] = p + (-a + b) * half_side - q;
+    float omega = 0.0;
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 u = r[0], v = r[1 + k], w = r[2 + k];
+        float lu = length(u), lv = length(v), lw = length(w);
+        float triple = abs(dot(u, cross(v, w)));
+        float below = lu * lv * lw + dot(u, v) * lw + dot(u, w) * lv + dot(v, w) * lu;
+        omega += 2.0 * atan(triple, below);
+    }
+    return omega / (wide * wide);
+}
+
+// an area light's point q's geometry at a receiver p (n its geometric normal, l toward q, d2 the distance squared):
+// cos / d^2 over the receiver's footprint wide (footprint_geometry), the point's where none applies
+float area_geometry(vec3 p, vec3 n, vec3 q, vec3 l, float d2, float wide)
+{
+    float g = footprint_geometry(p, n, q, wide);
+    return g >= 0.0 ? g : dot(n, l) / d2;
+}
+
 // ---------- the tree as the pass reads it (its header's)
 
 uint tree_built_count()
@@ -181,7 +219,9 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     float s = sqrt(xi.x), b1 = s * (1.0 - xi.y), b2 = s * xi.y;
     vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0], q = corner[0] + e1 * b1 + e2 * b2;
     vec3 to = q - p;
-    float d2 = max(dot(to, to), 1.0e-8);
+    float d2 = dot(to, to);
+    if (!(d2 > 0.0))
+        return vec3(0.0);
     vec3 l = to * inversesqrt(d2), normal = tree_word_vec3(at + 8u);
     float emitting = dot(normal, -l), lit = dot(shaded, l);
     if (emitting <= 0.0 || lit <= 0.0 || dot(n, l) <= 0.0)
@@ -212,7 +252,10 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     // (ending short of the emitter's own surface: the rule's triangles' reach)
     t = length_to - 0.02;
     d = ray / max(length_to, 1.0e-6);
-    return m.emission * (intensity * lit * emitting * 0.5 * length(cross(e1, e2)) / (d2 * TREE_PI));
+    // (the receiver's cosine and 1 / d^2 over its footprint, the bump's shading by its cosine's share: no floor)
+    float wide = di_hit_wide > 0.0 ? di_hit_wide : pixel_wide(p);
+    float geometry = area_geometry(p, n, q, l, d2, wide) * lit / dot(n, l);
+    return m.emission * (intensity * emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
 }
 
 // how many of count candidates the tree's leaves take beside the rule's groups (their total groups_power, the

@@ -84,6 +84,10 @@
 // control.w's: the grid drawn
 #define DI_GRID 8192
 
+// the hit's footprint (world units across: its ray cone's width there, Hit.wide; 0 a point: a pixel's, pixel_wide),
+// for the lights at a hit (di_hit_layers sets it): di_footprint's punctual lights, the area lights' area_geometry
+float di_hit_wide = 0.0;
+
 // the light tree (the level's emissive surfaces by their materials' emission: its sampling, tree_pick and tree_light)
 #include "light_tree.glsl"
 
@@ -170,7 +174,9 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
         float s = sqrt(xi.x);
         vec3 q = t0.xyz + t1.xyz * (s * (1.0 - xi.y)) + t2.xyz * (s * xi.y);
         vec3 to = q - p;
-        float d2 = max(dot(to, to), 1.0e-6);
+        float d2 = dot(to, to);
+        if (!(d2 > 0.0))
+            return vec3(0.0);
         vec3 l = to * inversesqrt(d2);
         float emitting = dot(normalize(cross(t1.xyz, t2.xyz)), -l), lit = max(dot(shaded, l), 0.0);
         bool world = t2.w < 0.0;
@@ -191,7 +197,11 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
             if (mod(t2.w, 4.0) >= 2.0)
                 di_ray_owner = uint(floor(t2.w * 0.25));
         }
-        return di_texel(row, 3).rgb * (lit * emitting * t1.w / (max(d2, 0.01) * 3.14159265));
+        // (the receiver's cosine and 1 / d^2 over its footprint, a hit's or the pixel's, the bump's shading by its
+        // cosine's share: bounded near the emitter, no floor)
+        float wide = di_hit_wide > 0.0 ? di_hit_wide : pixel_wide(p);
+        return di_texel(row, 3).rgb * (emitting * t1.w * area_geometry(p, n, q, l, d2, wide) * lit / dot(n, l) /
+            3.14159265);
     }
     // (a point, a spot, a panel: light_sample's, from the record's row, its gel's origin texel 6's where it has one)
     vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t5 = di_texel(row, 5);
@@ -1020,9 +1030,6 @@ bool di_within_body(int row, vec3 p)
     return distance(p, t0.xyz) < emitter_body(t0.w);
 }
 
-// the hit's footprint (world units across: its ray cone's width there, Hit.wide; 0 a point), for di_hero_light's
-// punctual lights at a hit (di_hit_layers sets it)
-float di_hit_wide = 0.0;
 
 // a punctual light's (a point's, a spot's) light at a hit as the hit's footprint receives it, over its light at the
 // one point (di_light's last: lit from its emitter's point di_light_point, cos / d^2 there di_light_geometry). What
@@ -1041,24 +1048,8 @@ float di_footprint(int row, vec3 p, vec3 n, float wide)
     if (!(wide > 0.0) || (kind != POINT && kind != SPOT) || !(di_light_geometry > 0.0) ||
         !(dot(n, di_light_point - p) > 0.0))
         return 1.0;
-    vec3 a = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
-    vec3 b = cross(n, a);
-    float half_side = 0.5 * wide;
-    vec3 r[4];
-    r[0] = p + (-a - b) * half_side - di_light_point;
-    r[1] = p + (a - b) * half_side - di_light_point;
-    r[2] = p + (a + b) * half_side - di_light_point;
-    r[3] = p + (-a + b) * half_side - di_light_point;
-    float omega = 0.0;
-    for (int t = 0; t < 2; t++)
-    {
-        vec3 u = r[0], v = r[1 + t], w = r[2 + t];
-        float lu = length(u), lv = length(v), lw = length(w);
-        float triple = abs(dot(u, cross(v, w)));
-        float below = lu * lv * lw + dot(u, v) * lw + dot(u, w) * lv + dot(v, w) * lu;
-        omega += 2.0 * atan(triple, below);
-    }
-    return omega / (wide * wide * di_light_geometry);
+    // (Omega_S / |S|: lt/light_tree.glsl's footprint_geometry)
+    return footprint_geometry(p, n, di_light_point, wide) / di_light_geometry;
 }
 
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
