@@ -1232,9 +1232,11 @@ struct segment
 	/* the targets' first layer and views */
 	uint32_t layer, views;
 	struct pass_attachment color, depth;
-	/* display.temporal_aa's motion (xgpu_vulkan_set_motion_target): the
-	second colour attachment, while the objects of a window draw */
-	struct pass_attachment motion;
+	/* the colour attachments past the first (xgpu_vulkan_set_extra_targets:
+	display.temporal_aa's motion the first of them, while the objects of a
+	window draw), extra_count of them */
+	struct pass_attachment extras[XGPU_VULKAN_EXTRA_TARGETS];
+	uint32_t extra_count;
 };
 
 /* a frame's visibility tests: its queries, and the slot and area of each */
@@ -1465,11 +1467,13 @@ static struct
 	/* the targets bound, and the pass drawing into them */
 	struct xgpu_vulkan_image *color, *depth;
 	uint32_t layer, views;
-	/* display.temporal_aa: the motion's image, the second colour attachment
-	of a pass into motion_of (xgpu_vulkan_set_motion_target; NULL none) */
-	struct xgpu_vulkan_image *motion, *motion_of;
+	/* the colour attachments past the first of a pass into extras_of
+	(xgpu_vulkan_set_extra_targets; display.temporal_aa's motion the first),
+	extra_count of them (0 none) */
+	struct xgpu_vulkan_image *extras[XGPU_VULKAN_EXTRA_TARGETS], *extras_of;
+	uint32_t extra_count;
 	int pass_active;
-	/* (the pass has the motion attachment: draws' pipelines with it) */
+	/* (the pass has the extra attachments: draws' pipelines with them) */
 	int pass_motion;
 	uint32_t pass_width, pass_height;
 	/* the pass began by a clear of XGPU_VULKAN_CLEAR_ALONE, its colour all
@@ -2704,7 +2708,8 @@ static void image_first_use(struct xgpu_vulkan_image *image, int cleared, const 
 
 static struct pass_attachment *segment_attachment(uint32_t segment, int slot)
 {
-	return slot == 2 ? &vk.segments[segment].motion : slot ? &vk.segments[segment].depth : &vk.segments[segment].color;
+	return slot >= 2 ? &vk.segments[segment].extras[slot - 2] : slot ? &vk.segments[segment].depth :
+		&vk.segments[segment].color;
 }
 
 static void aside_image_read(struct xgpu_vulkan_image *image);
@@ -2869,7 +2874,7 @@ static int aside_continues(const struct segment *segment)
 {
 	const struct segment *last = &vk.segments[vk.chain_last - 1];
 
-	if (segment->motion.image || last->motion.image ||
+	if (segment->extra_count || last->extra_count ||
 		segment->color.image != vk.chain_color || segment->depth.image != vk.chain_depth ||
 		segment->color.info.imageView != last->color.info.imageView ||
 		segment->depth.info.imageView != last->depth.info.imageView ||
@@ -2929,7 +2934,7 @@ and resolves, the pieces between executed in it */
 static void pass_play(VkCommandBuffer main, uint32_t first, uint32_t last)
 {
 	struct segment *segment = &vk.segments[first], *end = &vk.segments[last];
-	VkRenderingAttachmentInfo colors[2], depth, stencil;
+	VkRenderingAttachmentInfo colors[1 + XGPU_VULKAN_EXTRA_TARGETS], depth, stencil;
 	VkRenderingInfo rendering;
 	uint32_t index;
 
@@ -2952,11 +2957,12 @@ static void pass_play(VkCommandBuffer main, uint32_t first, uint32_t last)
 		}
 		rendering.colorAttachmentCount = 1;
 		rendering.pColorAttachments = colors;
-		/* (display.temporal_aa's motion, stored: the resolve reads it) */
-		if (segment->motion.info.imageView)
+		/* (the extra attachments, display.temporal_aa's motion first, stored:
+		the resolve reads it) */
+		for (index = 0; index < segment->extra_count && segment->extras[index].info.imageView; index++)
 		{
-			colors[1] = segment->motion.info;
-			rendering.colorAttachmentCount = 2;
+			colors[1 + index] = segment->extras[index].info;
+			rendering.colorAttachmentCount = 2 + index;
 		}
 	}
 	if (segment->depth.info.imageView)
@@ -4731,15 +4737,21 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 
 	if (!image)
 		return;
-	if (vk.color == image || vk.depth == image || vk.motion == image || vk.motion_of == image)
+	for (index = 0; index < vk.extra_count && vk.extras[index] != image; index++)
+		;
+	if (vk.color == image || vk.depth == image || index < vk.extra_count || vk.extras_of == image)
 	{
 		pass_end();
 		if (vk.color == image)
 			vk.color = NULL;
 		if (vk.depth == image)
 			vk.depth = NULL;
-		if (vk.motion == image || vk.motion_of == image)
-			vk.motion = vk.motion_of = NULL;
+		if (index < vk.extra_count || vk.extras_of == image)
+		{
+			memset(vk.extras, 0, sizeof(vk.extras));
+			vk.extra_count = 0;
+			vk.extras_of = NULL;
+		}
 	}
 	if (image == vk.chain_color || image == vk.chain_depth)
 		aside_break();
@@ -6470,12 +6482,13 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	VkPipelineRasterizationStateCreateInfo raster;
 	VkPipelineMultisampleStateCreateInfo multisample;
 	VkPipelineDepthStencilStateCreateInfo depth_stencil;
-	VkPipelineColorBlendAttachmentState blend_attachments[2];
+	VkPipelineColorBlendAttachmentState blend_attachments[1 + XGPU_VULKAN_EXTRA_TARGETS];
 	VkPipelineColorBlendStateCreateInfo blend;
 	VkPipelineDynamicStateCreateInfo dynamic;
 	VkPipelineRenderingCreateInfo rendering;
 	VkGraphicsPipelineCreateInfo info;
-	VkFormat color_formats[2] = { vulkan_format(description->color_format), vulkan_format(description->motion_format) };
+	VkFormat color_formats[1 + XGPU_VULKAN_EXTRA_TARGETS] = { vulkan_format(description->color_format),
+		vulkan_format(description->motion_format) };
 	VkFormat depth_format = description->depth_format ? vulkan_format(description->depth_format) : VK_FORMAT_UNDEFINED;
 	static const VkDynamicState dynamic_states[] =
 	{
@@ -6592,9 +6605,19 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	blended) */
 	if (color_formats[0] != VK_FORMAT_UNDEFINED && description->motion_format)
 	{
+		uint32_t extra;
+
 		memset(&blend_attachments[1], 0, sizeof(blend_attachments[1]));
 		blend_attachments[1].colorWriteMask = description->motion_mask & 15;
 		blend.attachmentCount = 2;
+		/* (the extra attachments past it: written whole, never blended) */
+		for (extra = 0; extra + 1 < XGPU_VULKAN_EXTRA_TARGETS && description->extra_formats[extra]; extra++)
+		{
+			color_formats[2 + extra] = vulkan_format(description->extra_formats[extra]);
+			memset(&blend_attachments[2 + extra], 0, sizeof(blend_attachments[2 + extra]));
+			blend_attachments[2 + extra].colorWriteMask = 15;
+			blend.attachmentCount = 3 + extra;
+		}
 	}
 	if (description->color_read && vk.capabilities.raster_order)
 		blend.flags = VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
@@ -6797,8 +6820,9 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 	struct segment *segment = segment_add();
 	uint32_t index = vk.segment_count - 1;
 	VkCommandBufferInheritanceRenderingInfo inheritance;
-	VkFormat color_formats[2] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
+	VkFormat color_formats[1 + XGPU_VULKAN_EXTRA_TARGETS];
 	struct xgpu_vulkan_image *sized = vk.color ? vk.color : vk.depth;
+	uint32_t extra;
 
 	segment->pass = 1;
 	segment->owner = vk.pass_owner;
@@ -6823,15 +6847,17 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 		inheritance.pColorAttachmentFormats = color_formats;
 		attachment_use(index, 0, vk.color, 1,
 			color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && attachment_whole(vk.color, &rendering->renderArea));
-		/* (display.temporal_aa's motion, loaded and stored) */
-		if (rendering->colorAttachmentCount > 1)
+		/* (the extra attachments, display.temporal_aa's motion first, loaded
+		and stored) */
+		for (extra = 0; extra + 1 < rendering->colorAttachmentCount; extra++)
 		{
-			segment->motion.image = vk.motion;
-			segment->motion.info = rendering->pColorAttachments[1];
-			color_formats[1] = vk.motion->format;
-			inheritance.colorAttachmentCount = 2;
-			attachment_use(index, 2, vk.motion, 1, 0);
+			segment->extras[extra].image = vk.extras[extra];
+			segment->extras[extra].info = rendering->pColorAttachments[1 + extra];
+			color_formats[1 + extra] = vk.extras[extra]->format;
+			attachment_use(index, 2 + (int)extra, vk.extras[extra], 1, 0);
 		}
+		segment->extra_count = extra;
+		inheritance.colorAttachmentCount = 1 + extra;
 	}
 	if (rendering->pDepthAttachment)
 	{
@@ -6983,7 +7009,7 @@ static void pass_clear_end(void)
 /* the pass drawing into the bound targets, begun */
 static int pass_begin(uint32_t clear_parts, const float clear_color[4], float clear_depth, uint32_t clear_stencil)
 {
-	VkRenderingAttachmentInfo colors[2], depth, stencil;
+	VkRenderingAttachmentInfo colors[1 + XGPU_VULKAN_EXTRA_TARGETS], depth, stencil;
 	VkRenderingInfo rendering;
 	struct xgpu_vulkan_image *size_of = vk.color ? vk.color : vk.depth;
 
@@ -7013,21 +7039,29 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		rendering.colorAttachmentCount = 1;
 		rendering.pColorAttachments = colors;
 		vk.color->used = vk.serial;
-		/* (display.temporal_aa: the motion, the second attachment, where the
-		colour is the image it was set with: xgpu_vulkan_set_motion_target) */
+		/* (the extra attachments, display.temporal_aa's motion first, where
+		the colour is the image they were set with:
+		xgpu_vulkan_set_extra_targets) */
 		if (xgpu_vulkan_motion_bound())
 		{
-			memset(&colors[1], 0, sizeof(colors[1]));
-			colors[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-			colors[1].imageView = attachment_view(vk.motion, 0, 1);
-			colors[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-			colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-			colors[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-			if (colors[1].imageView)
+			uint32_t extra;
+
+			for (extra = 0; extra < vk.extra_count; extra++)
 			{
-				rendering.colorAttachmentCount = 2;
-				vk.motion->used = vk.serial;
+				VkRenderingAttachmentInfo *info = &colors[1 + extra];
+
+				memset(info, 0, sizeof(*info));
+				info->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				info->imageView = attachment_view(vk.extras[extra], 0, 1);
+				info->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+				info->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+				info->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				if (!info->imageView)
+					break;
+				vk.extras[extra]->used = vk.serial;
 			}
+			/* (all of them or none: the draws' pipelines name them all) */
+			rendering.colorAttachmentCount = extra == vk.extra_count ? 1 + extra : 1;
 		}
 		if (vk.depth && (vk.depth->description.width < rendering.renderArea.extent.width ||
 			vk.depth->description.height < rendering.renderArea.extent.height))
@@ -7172,22 +7206,65 @@ void xgpu_vulkan_set_target_views(struct xgpu_vulkan_image *color, struct xgpu_v
 	vk.views = views;
 }
 
-void xgpu_vulkan_set_motion_target(struct xgpu_vulkan_image *motion, struct xgpu_vulkan_image *color)
+void xgpu_vulkan_set_extra_targets(struct xgpu_vulkan_image *const *extras, uint32_t count,
+	struct xgpu_vulkan_image *color)
 {
-	if (motion == vk.motion && color == vk.motion_of)
+	uint32_t index;
+
+	if (!extras || !color)
+		count = 0;
+	if (count > XGPU_VULKAN_EXTRA_TARGETS)
+		count = XGPU_VULKAN_EXTRA_TARGETS;
+	for (index = 0; index < count && extras[index]; index++)
+		;
+	count = index;
+	if (count == vk.extra_count && (count ? color : NULL) == vk.extras_of &&
+		(!count || !memcmp(vk.extras, extras, count * sizeof(*extras))))
 		return;
-	if (vk.pass_active && (vk.pass_motion || (motion && vk.color == color)))
+	if (vk.pass_active && (vk.pass_motion || (count && vk.color == color)))
 		pass_end();
-	vk.motion = motion;
-	vk.motion_of = motion ? color : NULL;
+	memset(vk.extras, 0, sizeof(vk.extras));
+	if (count)
+		memcpy(vk.extras, extras, count * sizeof(*extras));
+	vk.extra_count = count;
+	vk.extras_of = count ? color : NULL;
 }
 
-/* the targets bound now draw the motion too (pass_begin's test) */
+void xgpu_vulkan_set_motion_target(struct xgpu_vulkan_image *motion, struct xgpu_vulkan_image *color)
+{
+	xgpu_vulkan_set_extra_targets(&motion, motion ? 1 : 0, color);
+}
+
+/* the targets bound now draw the extra attachments too, the motion first
+(pass_begin's test): each of the colour's size, within the device's
+attachments */
 int xgpu_vulkan_motion_bound(void)
 {
-	return vk.motion && vk.color && vk.color == vk.motion_of && vk.views == 1 && !vk.layer &&
-		vk.motion->description.width == vk.color->description.width &&
-		vk.motion->description.height == vk.color->description.height;
+	uint32_t index;
+
+	if (!vk.extra_count || !vk.color || vk.color != vk.extras_of || vk.views != 1 || vk.layer ||
+		1 + vk.extra_count > vk.properties.limits.maxColorAttachments)
+		return 0;
+	for (index = 0; index < vk.extra_count; index++)
+		if (vk.extras[index]->description.width != vk.color->description.width ||
+			vk.extras[index]->description.height != vk.color->description.height)
+			return 0;
+	return 1;
+}
+
+/* a pipeline's formats of the extra attachments bound now (none where they
+are not: xgpu_vulkan_motion_bound) */
+static void extra_formats_bound(struct xgpu_vulkan_pipeline_description *description)
+{
+	uint32_t index;
+
+	description->motion_format = 0;
+	memset(description->extra_formats, 0, sizeof(description->extra_formats));
+	if (!xgpu_vulkan_motion_bound())
+		return;
+	description->motion_format = vk.extras[0]->description.format;
+	for (index = 1; index < vk.extra_count; index++)
+		description->extra_formats[index - 1] = vk.extras[index]->description.format;
 }
 
 void xgpu_vulkan_set_targets(struct xgpu_vulkan_image *color, struct xgpu_vulkan_image *depth, uint32_t layer)
@@ -7225,9 +7302,9 @@ static int clear_description(uint32_t channels, struct xgpu_vulkan_pipeline_desc
 	description->depth_format = vk.depth ? vk.depth->description.format : XGPU_VULKAN_FORMAT_NONE;
 	description->samples = vk.color->description.samples > 1 ? vk.color->description.samples : 1;
 	description->view_mask = vk.views > 1 ? (uint8_t)((1u << vk.views) - 1) : 0;
-	/* (display.temporal_aa: in a pass with the motion, which it leaves) */
-	if (xgpu_vulkan_motion_bound())
-		description->motion_format = vk.motion->description.format;
+	/* (display.temporal_aa: in a pass with the motion, or the extra
+	attachments, which it leaves) */
+	extra_formats_bound(description);
 	return 1;
 }
 
@@ -7506,9 +7583,12 @@ static int resolve_in_light(struct xgpu_vulkan_image *multisampled)
 	float *uniforms;
 	int counting, index;
 
-	if (!resolve_light_description(multisampled, bound && vk.depth,
-		bound && xgpu_vulkan_motion_bound() ? vk.motion->description.format : 0, &description))
+	if (!resolve_light_description(multisampled, bound && vk.depth, 0, &description))
 		return 0;
+	/* (in the pass drawing into it: its extra attachments, the motion
+	first) */
+	if (bound)
+		extra_formats_bound(&description);
 	/* (the pipeline and its uniforms first, as uploading may submit the
 	recording, and end a pass) */
 	memset(&draw, 0, sizeof(draw));

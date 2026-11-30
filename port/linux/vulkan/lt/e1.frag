@@ -56,6 +56,14 @@
 // (xgpu_vulkan_lt.c's lt_emitter_visibility, once a set)
 #define EMITTER_VISIBILITY 4096
 #define EMITTER_VISIBILITY_RAYS 16
+// the denoisers' guides (xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_guides: what each is, its format and conventions),
+// the extra outputs of the main draws (this kernel's and lt/di.glsl's: the direct diffuse light; lt/indirect.glsl's:
+// the bounce's, the reflections'), written only with this flag; GUIDE_VIEW (with FINAL): the light the surfaces read
+// is the guide bound at history_image instead, shown (control.z how)
+#define GUIDES 268435456
+#define GUIDE_VIEW 536870912
+// (a guide's "nothing there" distance: a miss's hit distance; the largest half float, as DLSS RR asks for the sky's)
+#define GUIDE_FAR 65504.0
 // the suns' rays a sun where the pixel has no history (a reset, a cut, a disocclusion), so that the first frame's
 // shadow is as good as the later ones' average
 #define SUN_FIRST 12
@@ -266,8 +274,14 @@ layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
 
 layout(location = 0) out vec4 result;
 #ifdef LT_INDIRECT
-// (BOUNCE with BOUNCE_HISTORY: the bounce's half-resolution history, its second output; lt/indirect.glsl)
+// (BOUNCE with BOUNCE_HISTORY: the bounce's half-resolution history, its second output; lt/indirect.glsl. With
+// GUIDES: SPECULAR_RAY's direct specular, BOUNCE's guide where it has no history)
 layout(location = 1) out vec4 bounce_history;
+// (GUIDES: BOUNCE's guide after its history; SPECULAR_RAY's indirect specular)
+layout(location = 2) out vec4 guide_2;
+#else
+// (GUIDES, the main draw's: the direct diffuse light this frame)
+layout(location = 1) out vec4 guide_direct;
 #endif
 
 vec3 unfold(vec2 e)
@@ -1240,6 +1254,26 @@ vec4 emitter_visibility(ivec2 at)
     return shares;
 }
 
+// ---------- the denoisers' guides (GUIDES; xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_guides)
+
+// GUIDE_VIEW: a guide's texel as light the surfaces show (control.z: 0 its light as it is; 1 its alpha's hit
+// distance, d / 32 world units grey, a miss's and none black)
+vec3 guide_shown(vec4 t, int how)
+{
+    if (how == 1)
+        return vec3(t.a >= GUIDE_FAR || t.a <= 0.0 ? 0.0 : t.a / 32.0);
+    return max(t.rgb, vec3(0.0));
+}
+
+#ifndef LT_INDIRECT
+// the main draw's guide before its light is known: 0 (a pixel with no surface keeps it)
+void guides_write()
+{
+    if ((pass.control.w & GUIDES) != 0)
+        guide_direct = vec4(0.0);
+}
+#endif
+
 // (LT_INDIRECT: the indirect light's and reflections' kernel instead, its own main: lt/indirect.glsl; the unified
 // direct light's list, grid and samplers with it, its main left out, for the hits' light: di.glsl's di_hit_light)
 #ifdef LT_INDIRECT
@@ -1293,6 +1327,15 @@ void main()
     }
     if ((pass.control.w & FINAL) != 0)
     {
+        // (GUIDE_VIEW: the guide bound there, the whole light, the lightmap's left out)
+        if ((pass.control.w & GUIDE_VIEW) != 0)
+        {
+            // (control.z's 16: the guide at half resolution, the bounce's; 15 its texel as it is)
+            vec4 t = texelFetch(history_image, (pass.control.z & 16) != 0 ? pixel / 2 : pixel, 0);
+            int how = pass.control.z & 15;
+            result = how == 15 ? t : vec4(guide_shown(t, how), 1.0);
+            return;
+        }
         result = vec4(texelFetch(history_image, pixel, 0).rgb - (present && receiver == 0 ? sun_cmax(n) : vec3(0.0)),
             (pass.lights.z & LIGHTS_REAL) != 0 ? 1.0 : 0.0);
         return;
@@ -1355,6 +1398,7 @@ void main()
         return;
     }
     result = vec4(0.0);
+    guides_write();
     if (!present)
         return;
     vec3 lit = pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0 ?
@@ -1482,5 +1526,8 @@ void main()
     count = min(count + 1.0, float(pass.control.x));
     mean += (lit - mean) / count;
     result = vec4(mean, count);
+    // (the guide: this frame's sample, before the count's mean)
+    if ((pass.control.w & GUIDES) != 0)
+        guide_direct = vec4(lit, 1.0);
 }
 #endif

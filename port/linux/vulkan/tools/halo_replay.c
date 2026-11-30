@@ -158,8 +158,16 @@ static float vulkan_half(uint16_t half)
 /* the "sample" and "light" views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
+/* "guide_<name>[.a]": a guide of the light pass's (xgpu_vulkan_lt.h), shown by HALO_LT_GUIDE_VIEW, its raw texels */
 static const char *vulkan_view_setting(const char *name)
 {
+	static char guide[96];
+
+	if (name && !strncmp(name, "guide_", 6) && name[6] && strlen(name) < sizeof(guide) - 20)
+	{
+		snprintf(guide, sizeof(guide), "HALO_LT_GUIDE_VIEW=%s", name + 6);
+		return guide;
+	}
 	return name && (!strcmp(name, "denoise") || !strcmp(name, "sample") || !strcmp(name, "light")) ?
 		"HALO_LT_DENOISE_PROBE=1" : NULL;
 }
@@ -175,6 +183,17 @@ static int vulkan_view_read(const char *name, struct host_render_replay_view *vi
 	uint16_t *halves;
 
 	memset(view, 0, sizeof(*view));
+	/* (a guide: its texels as the pass drew them, r g b a) */
+	if (name && !strncmp(name, "guide_", 6))
+	{
+		if (!xgpu_vulkan_lt_guide_view_read(&view->values, &width, &height))
+			return 0;
+		view->width = width;
+		view->height = height;
+		view->fields = 4;
+		view->names = vulkan_light_view_names;
+		return 1;
+	}
 	if (which < 0 || !xgpu_vulkan_denoise_probe_read(which, &halves, &width, &height))
 		return 0;
 	view->values = malloc((size_t)width * height * fields * sizeof(float));
