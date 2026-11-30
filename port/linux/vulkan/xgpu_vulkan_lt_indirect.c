@@ -545,9 +545,10 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		return;
 	while (padded < count)
 		padded *= 2;
-	/* (the header, the codes' halves, the nodes, the material table) */
+	/* (the header, the codes' halves, the nodes, the material table, the
+	map from the list's emitters to their leaves) */
 	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count +
-		XGPU_WORLD_RT_MATERIALS) * 4u;
+		XGPU_WORLD_RT_MATERIALS + count) * 4u;
 	if (!xgpu_vulkan_rt_light_tree(bytes))
 		return;
 	for (index = 0; index < 2; index++)

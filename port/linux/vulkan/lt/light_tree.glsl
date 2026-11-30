@@ -279,6 +279,148 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     return m.emission * (intensity * emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
 }
 
+// ---------- the cosine ray's candidate (lt/di.glsl's di_ris: one technique more beside the tree's and the groups')
+//
+// A block of 2 x 2 pixels traces one cosine-distributed ray a frame from one of its pixels (the bounce's budget), and
+// an emitter the ray meets first is a candidate of that pixel's RIS, combined with the tree's and the groups' by
+// Talbot's multi-sample MIS with the balance heuristic (Talbot, Cline and Egbert, "Importance Resampling for Global
+// Illumination", 2005; as RTXDI takes its BRDF rays' hits): each candidate y's weight is its target over
+// sum_j M_j p_j(y), every technique's density at y by its count, in one measure (a leaf and its point xi: the tree's
+// chance of the leaf by 1, the ray's density cos_x / pi x cos_y x area / d^2). The ray's density at y holds its
+// visibility from the ray's origin; the shadow ray of the pixel's sample starts at that origin too
+// (ray_origin) and sees the scene as the ray does (visible_by's exclusions and alpha tests), so wherever a sample
+// lights the pixel the unshadowed density is the exact one: the weights sum to 1 over the techniques that can draw
+// it, and the estimate is unbiased. The ray is the tracing pixel's alone (M = 1 there, 0 at the block's other three):
+// at another pixel of the block its density would need its origin's visibility of every other candidate.
+
+// (xgpu_stream.h's XGPU_WORLD_RT_MATERIALS: the tree's material table's length)
+#define TREE_MATERIAL_TABLE 4096u
+
+// an emitter's word in the tree's map from the list's emitters to their leaves (after the material table: tree_leaf
+// writes it)
+uint tree_leaf_slot(uint padded, uint count, uint emitter)
+{
+    return TREE_HEADER + 4u * padded + 2u * count * TREE_NODE_WORDS + TREE_MATERIAL_TABLE + emitter;
+}
+
+// the list's emitter of a structure triangle (its mesh, its triangle, its material: the list's order, a material's
+// together, then by triangle and mesh, xgpu_vulkan_rt.c's rt_emitters_by_material), -1 none
+int tree_emitter_of(uint mesh, uint triangle, uint material)
+{
+    uint list = ltree.words[4], count = table.words[list], ranges = list + 8u + count * TREE_EMITTER_WORDS;
+    uint number = table.words[list + 7u];
+    for (uint r = 0u; r < number; r++)
+    {
+        if (table.words[ranges + 3u * r] != material)
+            continue;
+        uint first = table.words[ranges + 3u * r + 1u], end = first + table.words[ranges + 3u * r + 2u];
+        uint low = first, high = end;
+        while (low < high)
+        {
+            uint middle = (low + high) >> 1, e = list + 8u + middle * TREE_EMITTER_WORDS;
+            uint t = table.words[e + 10u], m = table.words[e + 9u];
+            if (t < triangle || (t == triangle && m < mesh))
+                low = middle + 1u;
+            else
+                high = middle;
+        }
+        uint e = list + 8u + low * TREE_EMITTER_WORDS;
+        return low < end && table.words[e + 10u] == triangle && table.words[e + 9u] == mesh ? int(low) : -1;
+    }
+    return -1;
+}
+
+// a leaf's chance of being drawn at p by tree_pick (the product of its ancestors' choices, the same importances)
+float tree_leaf_chance(uint leaf, vec3 p, vec3 shaded)
+{
+    if (leaf >= tree_built_count())
+        return 0.0;
+    float product = 1.0;
+    uint node = leaf;
+    for (int depth = 0; depth < 64; depth++)
+    {
+        uint parent = ltree.words[tree_at(node) + 14u];
+        if (parent == TREE_NONE)
+            return product;
+        uint at = tree_at(parent), left = ltree.words[at + 12u];
+        float a = tree_importance(left, p, shaded), b = tree_importance(ltree.words[at + 13u], p, shaded);
+        if (!(a + b > 0.0))
+            return 0.0;
+        product *= (node == left ? a : b) / (a + b);
+        node = parent;
+    }
+    return 0.0;
+}
+
+// a leaf's point for xi (tree_light's) and its triangle's area
+vec3 tree_leaf_point(uint leaf, vec2 xi, out float area)
+{
+    uint entry = ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS;
+    vec3 corner[3];
+    for (int k = 0; k < 3; k++)
+        corner[k] = vec3(uintBitsToFloat(table.words[entry + uint(k) * 3u]),
+            uintBitsToFloat(table.words[entry + uint(k) * 3u + 1u]), uintBitsToFloat(table.words[entry + uint(k) * 3u + 2u]));
+    vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0];
+    area = 0.5 * length(cross(e1, e2));
+    float s = sqrt(xi.x);
+    return corner[0] + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+}
+
+// the cosine ray's density (from origin o about the geometric normal n) of a leaf's point at xi, in the candidates'
+// measure (a leaf and its xi): cos_x / pi by the solid angle's change, cos_y x area / d^2; 0 where it cannot meet it
+float tree_cosine_density(uint leaf, vec2 xi, vec3 o, vec3 n)
+{
+    if (leaf >= tree_built_count())
+        return 0.0;
+    float area;
+    vec3 to = tree_leaf_point(leaf, xi, area) - o;
+    float d2 = dot(to, to);
+    if (!(d2 > 0.0))
+        return 0.0;
+    vec3 l = to * inversesqrt(d2);
+    float c = dot(n, l), e = dot(tree_word_vec3(tree_at(leaf) + 8u), -l);
+    return c > 0.0 && e > 0.0 ? c / TREE_PI * e * area / d2 : 0.0;
+}
+
+// the cosine ray from o about n for u: the leaf its first hit is (-1 none: no emitter, or nothing met) and the hit's
+// point as the leaf's xi (the inverse of tree_light's map: s = b1 + b2, xi = (s^2, b2 / s)), the scene as a shadow
+// ray sees it (visible_by's mask, exclusions and alpha tests)
+int tree_cosine_candidate(vec3 o, vec3 n, vec2 u, int receiver, out vec2 xi)
+{
+    xi = vec2(0.0);
+    if (tree_built_count() == 0u)
+        return -1;
+    vec2 disk = concentric(u);
+    float sz = n.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + n.z), fc = n.x * n.y * fa;
+    vec3 t = vec3(1.0 + sz * n.x * n.x * fa, sz * fc, -sz * n.x), b = vec3(fc, sz + n.y * n.y * fa, -n.y);
+    vec3 d = normalize(t * disk.x + b * disk.y + n * sqrt(max(1.0 - dot(disk, disk), 0.0)));
+    vec2 cone = vec2(pixel_wide(o), 0.0);
+    rayQueryEXT q;
+    // (unbounded: the float's largest)
+    rayQueryInitializeEXT(q, scene, 0u, MASK_SHADOW, o, 0.0, d, uintBitsToFloat(0x7f7fffffu));
+    while (rayQueryProceedEXT(q))
+    {
+        int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+        if ((candidate == 0 || candidate != receiver) && alpha_passes(q, d, cone))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != 0)
+        return -1;
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    uint material_word = table.words[table.words[record + 2u] + (triangle >> 1)];
+    int emitter = tree_emitter_of(mesh, triangle, (material_word >> ((triangle & 1u) << 4)) & 0xFFFFu);
+    if (emitter < 0)
+        return -1;
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    float s = bary.x + bary.y;
+    xi = vec2(s * s, s > 0.0 ? bary.y / s : 0.0);
+    return int(ltree.words[tree_leaf_slot(ltree.words[3], tree_built_count(), uint(emitter))]);
+}
+
 // how many of count candidates the tree's leaves take beside the rule's groups (their total groups_power, the
 // candidates' groups' L A / pi): by their powers (the tree's root's, pi L A, as L A / pi), at least one each where
 // both have light; the rest the groups'
@@ -549,6 +691,8 @@ void tree_leaf(uint i)
     if (i >= n)
         return;
     uint emitter = ltree.words[tree_code_word(ltree.words[2], i) + 1u];
+    // (the map from the list's emitters to their leaves: the cosine ray's candidates, tree_cosine_candidate)
+    ltree.words[tree_leaf_slot(tree_padded(), n, emitter)] = i;
     uint material = table.words[tree_list() + 8u + emitter * TREE_EMITTER_WORDS + 11u];
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
     float twice;
