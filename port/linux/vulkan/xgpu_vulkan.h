@@ -913,6 +913,11 @@ layout holds where the device has ray queries, and the set the draws that
 trace bind beside the occlusion's (its hit table and textures as they are
 now), read by the work recorded now */
 VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void);
+/* the radiance cache's storage buffer (xgpu_vulkan_lt_indirect.c's), the
+hit set's binding 2: made of bytes (its contents undefined until the
+cache's first clear), the same one kept where it is that size; 0 lets it
+go. Whether it is had */
+int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */

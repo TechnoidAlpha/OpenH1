@@ -1245,10 +1245,14 @@ bool di_hit_on()
 // and the hit's 2 strongest dynamic lights (its heroes, which the dynamic lights' RIS leaves out) a point each, with
 // its ray; none from a light whose body holds the hit (di_within_body). Otherwise unbiased: its expectation the
 // light a pixel at p gets from the list. The suns are not in the list (the
-// pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on)
-vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
+// pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on).
+// Split by the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources (the list's kind 0) the
+// static light, returned; the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes) the
+// dynamic, in dynamic. di_hit_light is their sum: the same samples in the same order
+vec3 di_hit_layers(vec3 p, vec3 n, int receiver, inout uint h, out vec3 dynamic)
 {
     vec3 lit = vec3(0.0);
+    dynamic = vec3(0.0);
     if (!di_hit_on())
         return lit;
     // (di_ris's dynamic kind finds the hit's heroes, di_dynamic_read; none where it has no dynamic light to read)
@@ -1262,15 +1266,27 @@ vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
             continue;
         vec3 f = di_light(r.row, p, n, n, r.xi, receiver);
         if (dot(f, f) > 0.0)
-            lit += f * (r.w * di_seen());
+        {
+            if (k == 0)
+                lit += f * (r.w * di_seen());
+            else
+                dynamic += f * (r.w * di_seen());
+        }
     }
     ivec4 heroes = di_hero_rows(di_heroes);
     for (int k = 0; k < 2; k++)
     {
         vec2 xi = vec2(random(h), random(h));
-        lit += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, n, receiver, true, true);
+        dynamic += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, n, receiver, true, true);
     }
     return lit;
+}
+
+vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
+{
+    vec3 dynamic;
+    vec3 lit = di_hit_layers(p, n, receiver, h, dynamic);
+    return lit + dynamic;
 }
 
 // (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
