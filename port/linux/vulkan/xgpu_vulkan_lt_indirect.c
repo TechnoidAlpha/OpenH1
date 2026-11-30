@@ -1031,9 +1031,11 @@ static void indirect_fog(const float eye[3], float fog[3][4])
 
 /* the light grid (INDIRECT_GRID, INDIRECT_GRID_COPY) drawn, and named in the
 occlusion's sets; reset: the counts start again. Its layout (xgpu.h's
-XGPU_LT_GRID_*) is three times WIDTH wide here: beside each cell's e0 and
+XGPU_LT_GRID_*) is four times WIDTH wide here: beside each cell's e0 and
 e1, at x + 2 WIDTH, the fog's in-scattered light from the eye to the cell's
-middle and the transmittance there (lt/indirect.glsl's grid_fog); and the
+middle and the transmittance there (lt/indirect.glsl's grid_fog), at x + 3
+WIDTH the luminance of e0's share from the lights and the dome alone (the
+fog's light, no bounce: its history); and the
 view row's texels INDIRECT_GRID_FOG to + 2 the window's fog (lt/fog.glsl's
 struct Fog), which the compose reads */
 static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
@@ -1041,7 +1043,7 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 {
 	const uint32_t cells_high = XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH;
 	int32_t cells[4] = { 0, 0, XGPU_LT_GRID_WIDTH, (int32_t)cells_high };
-	int32_t laid[4] = { 0, 0, 3 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS };
+	int32_t laid[4] = { 0, 0, 4 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS };
 	float counted[4][4];
 	int index;
 
@@ -1052,7 +1054,7 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 		if (!indirect.grids[index])
 			indirect.grid_valid = 0;
 		indirect.grids[index] = indirect_image(indirect.grids[index], XGPU_VULKAN_FORMAT_RGBA32F,
-			3 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
+			4 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
 	}
 	if (!indirect.grid_e0 || !indirect.grid_e1 || !indirect.grids[0] || !indirect.grids[1])
 	{

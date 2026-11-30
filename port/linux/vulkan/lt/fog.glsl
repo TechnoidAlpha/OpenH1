@@ -23,7 +23,8 @@
 // - the colour is a LIT colour, not an albedo: Halo blends to it whatever the light, and the sky tags' fog colours
 //   track their own maps' light (a50's night 0.09 luminance, the day maps' 0.64-0.94; c40's 0.2 x its cyan sun's
 //   hue). It is the colour of open air in the sky's light. So a step's in-scattered light is the colour x (e0 there /
-//   e0_sky) x (T before - T after), e0_sky the open-air, unshadowed e0 the sky tag's own lights give (xgpu_vulkan_lt.c's
+//   e0_sky) x (T before - T after), e0 there with the bounce left out (fog_cell_light: the same quantity as e0_sky; the
+//   tag's lit colour already holds all that open air receives), e0_sky the open-air, unshadowed e0 the sky tag's own lights give (xgpu_vulkan_lt.c's
 //   lt_fog_sky: the suns' and fills' rows' power / 4, the dome's / 2): relative light. Open sunlit air at full
 //   coverage shows exactly the tag's colour, shadowed air and interiors less, lamps add. colour / e0_sky is no
 //   albedo: it tops 1 on several maps (b30's blue 1.5, b40 2.1, blood gulch 2.0), as the air is also lit by the
@@ -106,6 +107,15 @@ vec3 fog_step_mix(Fog fog, vec2 before, vec2 after)
     float tp = log(max(1.0 - before.y, 1.0e-30)) - log(1.0 - after.y);
     float total = ta + tp;
     return abs(total) > 1.0e-12 ? (atmospheric * ta + planar * tp) / total : 0.5 * (atmospheric + planar);
+}
+
+// a cell's light as the fog's colour is relative to it (fog_step_colour): its e0 less the bounce, the same quantity
+// as e0_sky (the lights' direct light by their visibility there, the lamps, the dome where it is open). The cell keeps
+// that share's luminance, sky (lt/indirect.glsl's grid_main); its colour is taken as e0's
+vec3 fog_cell_light(vec3 e0, float sky)
+{
+    float whole = dot(e0, vec3(0.2126, 0.7152, 0.0722));
+    return whole > 0.0 ? e0 * clamp(sky / whole, 0.0, 1.0) : vec3(0.0);
 }
 
 // the fog's colour (linear) of the medium between two points along a ray, the coverages at each (each fog's colour by
