@@ -3,7 +3,8 @@ docs/world-ao.md "Hardware ray queries"): a mesh's triangles turned to face out,
 and owners; a fake world's frames: the meshes made once a map as they are first needed, the instances on the objects'
 nodes, the static scenery as the structure is, everything let go of at the map's end; debug.rt_render_geometry's render mesh
 in the collision mesh's place from the frame after (its opaque triangles, then its alpha-tested ones, with their
-materials and textures' slots), the collision mesh let go of then; each BSP's meshes kept by index."""
+materials and textures' slots), the collision mesh let go of then; each BSP's meshes kept by index; the material
+pass's evaluations (and their textures' slots) in the stream before the draws naming them, from the first frame."""
 import sys
 from pathlib import Path
 
@@ -12,9 +13,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation"]
+CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order"]
 GAME = "port/linux/game/world_rt.c"
 CONTROLS = [
+    # a material a draw makes sent with the next frame's, after the draw naming it (a stream's first frame composed
+    # with surfaces the renderer has no material for)
+    ("\tif (material)\n\t\tworld_rt_material_evals_send();\n", "", "order"),
+    # ... or its textures' slots after it
+    ("\tworld_rt_textures_frame();\n\thalo_world_rt_material_evals(", "\thalo_world_rt_material_evals(", "order"),
     # every node's collision mesh its first permutation's, whatever the object has (a dead Jackal's shield, #1311)
     ("\t\t\tint permutation = node_index < permutation_count ? world_rt.permutations[node_index] : 0;\n",
      "\t\t\tint permutation = 0;\n", "permutation"),
