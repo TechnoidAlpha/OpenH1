@@ -59,6 +59,11 @@ float reg(float x)
     return clamp(x, -1.0, 1.0);
 }
 
+vec4 reg(vec4 x)
+{
+    return clamp(x, -1.0, 1.0);
+}
+
 // a map's texel at st with the footprint's derivatives (the raster's: textureGrad); a point-sampled map's
 // (D3DTEXF_POINT for magnification, minification and mipmaps) its nearest texel of the nearest level
 vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
