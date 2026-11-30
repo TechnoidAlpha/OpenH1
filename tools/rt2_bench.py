@@ -434,7 +434,7 @@ def denoiser_said(host, folders):
 
 
 # ---------- the jobs' replays: the recording's kept replay, its checkpoint, a request each (view, reference, terms,
-# triage); a cold replay of the job's own only where no replay is kept (bosgame) or none can be
+# triage); a replay of the job's own only on bosgame (no replay kept there) or for a classic recording
 
 def kept_wanted(host, request):
     """a job's frames from the kept replay's checkpoint: a Linux rig, an exact play asked (warm -1 or none), and a
@@ -462,15 +462,32 @@ def kept_job(host, ref, folder, env, request):
     """a job's reply from the kept replay of (recording, replay build) on the rig: started (cold, then kept) where
     there is none, its checkpoint kept CHECKPOINT_FRAMES before the job's frame unless the one it holds will do, the
     job's settings given by rt_reload (the previous run's taken back), its frames played from the checkpoint;
-    (reply, how). None where no replay can be kept (said loudly: the caller draws in a replay of its own)"""
+    (reply, how). None only for a recording with no light pass to keep (classic: the caller draws it in a replay of
+    its own). Refused loudly, never drawn cold instead, where no replay can be kept or the kept one fails: a replay
+    of the job's own would take as much of the GPU again (three at once ran the 4090 out of memory); a kept replay
+    whose backend failed is ended (its pictures wrong from then on)"""
     env = [e for e in env if not e.startswith(DENOISER_ENV + "=")]
     at = request["n"] - CHECKPOINT_FRAMES - 1
-    service, keep = open_kept(host, ref, folder, env)
-    if not isinstance(service, KeptService):
+    owner_check(host)
+    shown = [e for e in env if e.startswith(HDR_SHOWN + "=")]
+    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl",
+                          shown + denoiser_env(host, folder))
+    keep = service.status
+    if keep.get("keep") not in ("warm", "cold"):
         service.close()
-        say(f"rt2_bench: NO KEPT REPLAY ({keep.get('why')}): this job draws in a replay of its own (cold)")
-        return None
+        raise SystemExit(f"rt2_bench: REFUSED: no kept replay of {folder} ({keep.get('why')}); not drawn in a "
+                         "replay of its own (as much of the GPU again)")
+    denoiser_checked(service, host, folder)
     started = time.monotonic()
+
+    def failed(error, what):
+        try:
+            service.ask({"cmd": "keep_end", "why": f"{what} failed: {error}"})
+        except (RuntimeError, OSError, ValueError):
+            pass
+        raise SystemExit(f"rt2_bench: REFUSED: the kept replay's {what} failed ({error}); the kept replay is ended "
+                         f"(its pictures wrong from then on). Its log: ~/goat-rig/rt2-bench/keep/ on {host}")
+
     try:
         state = keep.get("state") or {}
         applied = dict(state.get("applied") or {})
@@ -480,24 +497,29 @@ def kept_job(host, ref, folder, env, request):
         else:
             why = keep.get("why") or (f"its checkpoint at frame {kept_at}, this job's at {at}" if kept_at is not None
                                       else "it holds no checkpoint")
-            if applied:
-                # (the checkpoint kept with the build's own kernels and settings, as a fresh replay's)
-                service.ask({"cmd": "rt_reload", "env": " ".join(f"-{k}" for k in applied), "dir": ""})
-                applied = {}
             try:
+                if applied:
+                    # (the checkpoint kept with the build's own kernels and settings, as a fresh replay's)
+                    service.ask({"cmd": "rt_reload", "env": " ".join(f"-{k}" for k in applied), "dir": ""})
+                    applied = {}
                 service.ask({"cmd": "rt_checkpoint", "n": at})
             except RuntimeError as error:
-                # (a classic recording: no light pass to keep a checkpoint at)
-                say(f"rt2_bench: NO CHECKPOINT in the kept replay ({error}): this job draws in a replay of its own")
-                return None
+                if "no light pass" in str(error):
+                    # (a classic recording: nothing to keep a checkpoint of)
+                    say(f"rt2_bench: no checkpoint in the kept replay ({error}): drawn in a replay of its own")
+                    return None
+                failed(error, "checkpoint")
             how = f"kept replay, cold ({why}): its checkpoint kept at frame {at} in {time.monotonic() - started:.0f} s"
         given = dict(e.partition("=")[::2] for e in env if not e.startswith(HDR_SHOWN + "="))
         words = [f"{k}={v}" for k, v in given.items()] + [f"-{k}" for k in applied if k not in given]
-        if words:
-            service.ask({"cmd": "rt_reload", "env": " ".join(words), "dir": given.get("HALO_LT_SHADER_DIR", "")})
-        reply = service.ask(kept_request(request))
-        if "HALO_LT_UNIT" in given:
-            reply["lt_unit"] = service.ask({"cmd": "info"}).get("lt_unit")
+        try:
+            if words:
+                service.ask({"cmd": "rt_reload", "env": " ".join(words), "dir": given.get("HALO_LT_SHADER_DIR", "")})
+            reply = service.ask(kept_request(request))
+            if "HALO_LT_UNIT" in given:
+                reply["lt_unit"] = service.ask({"cmd": "info"}).get("lt_unit")
+        except RuntimeError as error:
+            failed(error, request.get("cmd", "request"))
     finally:
         service.close()
     if _kept_said.get((host, folder)) != how.split(" (")[0]:

@@ -45,6 +45,12 @@ IDLE = 5 * 60
 MOST = 3
 WANTED = "gpu-wanted"  # (locks/<it>: touched every half second by a picture run waiting for a slot)
 WANTED_SECONDS = 3
+# a replay's memory on the GPU by its recording's size (5900X's 4090, 2026-11-30: a 1280x720 recording's replay
+# 2.1 GB, a 3840x2160 one's 6.8-9.1 GB): about 1 GB a million pixels and 1.2 GB besides. A replay starts only with
+# that much free (nvidia-smi; other GPUs unchecked): three 4K replays at once ran the 24 GB card out of memory
+ROOM_MB_PER_MPIXEL = 1000
+ROOM_MB_BASE = 1200
+ROOM_WAIT = 10 * 60
 OWNER_GAME = f"^{HOME}/Applications/OpenH1[^/ ]*/bin/openh1"
 
 
@@ -109,6 +115,26 @@ def least_recent_idle(key):
     return mine is not None and all(mine <= u for u in others)
 
 
+def room_needed(recording):
+    """the MB a replay of the recording needs on the GPU (its meta.json's size; 4K where unknown)"""
+    try:
+        with open(os.path.join(HOME, os.path.dirname(recording), "meta.json")) as f:
+            w, h = (int(v) for v in json.load(f).get("size", "3840x2160").split("x"))
+    except (OSError, ValueError):
+        w, h = 3840, 2160
+    return int(ROOM_MB_BASE + ROOM_MB_PER_MPIXEL * w * h / 1e6)
+
+
+def gpu_free_mb():
+    """the GPU's free memory in MB (nvidia-smi), None where it cannot be asked"""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout.split()
+        return int(out[0]) if out else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def write_json(path, value):
     with open(path + ".part", "w") as f:
         json.dump(value, f)
@@ -128,6 +154,7 @@ class Kept:
                      "started": time.time(), "used": time.time(), "runs": 0}
         self.locks = []
         self.ending = None
+        self.no_room = None
 
     def save(self):
         write_json(self.p["json"], self.info)
@@ -165,15 +192,29 @@ class Kept:
         self.info["gpu"] = False
 
     def start_replay(self):
+        """the replay started under the GPU lock, once the GPU has room for it (idle kept replays asked to give
+        way meanwhile); False where it has none after ROOM_WAIT"""
         self.lock()
+        need, waited = room_needed(self.recording), time.time()
+        while True:
+            free = gpu_free_mb()
+            if free is None or free >= need:
+                break
+            if time.time() - waited > ROOM_WAIT:
+                self.no_room = f"no room on the GPU for {ROOM_WAIT // 60} minutes ({free} MB free, {need} MB needed)"
+                return False
+            with open(os.path.join(LOCKS, WANTED), "a"):
+                os.utime(os.path.join(LOCKS, WANTED))
+            time.sleep(1)
         log = open(self.p["log"], "ab")
         self.process = subprocess.Popen(["bash", "-c", self.script], cwd=HOME, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+        return True
 
     def forward(self, line):
         """a request to the replay: its reply (the state noted from it); None if the replay stopped"""
-        if self.process is None:
-            self.start_replay()
+        if self.process is None and not self.start_replay():
+            return None
         try:
             self.process.stdin.write(line if line.endswith("\n") else line + "\n")
             self.process.stdin.flush()
@@ -225,11 +266,18 @@ class Kept:
                     continue
                 if cmd == "quit":
                     return
+                if cmd == "keep_end":
+                    # (the run that joined it found it broken: a backend failure, its pictures wrong from then on)
+                    stream.write(json.dumps({"ok": True}) + "\n")
+                    stream.flush()
+                    self.stop(request.get("why") or "asked to end by the run that joined it")
+                    return
                 reply = self.forward(line)
                 if reply is None:
-                    stream.write(json.dumps({"ok": False, "error": "the kept replay stopped"}) + "\n")
+                    why = self.no_room or "its replay stopped (see keep/" + self.key + ".log)"
+                    stream.write(json.dumps({"ok": False, "error": "the kept replay stopped: " + why}) + "\n")
                     stream.flush()
-                    self.stop("its replay stopped (see keep/" + self.key + ".log)")
+                    self.stop(why)
                     return
                 stream.write(reply if reply.endswith("\n") else reply + "\n")
                 stream.flush()
