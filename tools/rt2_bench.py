@@ -82,7 +82,11 @@ commit it runs. Recordings hold the game's art: they stay on the rig.
 A shared recording is keyed by the build's whole game side less the areas known not to touch the render stream
 (rt2_bench_hosts.NOT_RENDER_SIDE: the replay side, bots and AI, menus, audio, networking, saves, tools, docs), plus
 the moment's staging. A change in a listed area keeps every recording valid; any other change, an unlisted new file
-included, re-keys them (recorded again), so a stale recording never replays.
+included, re-keys them (recorded again), so a stale recording never replays. Every recording a command uses, however
+it is reached (--name, an alias, a link made by hand), is checked by the key stored with the folder it really is
+(its manifest.json, its shared name, else its meta.json's commit) against the build's, and refused when they differ.
+A replay always shows a Punchy recording Faithful (HALO_HDR_MODE_SHOWN=faithful: the classic answer key as the light
+is under white). Only RT2_DIAGNOSE=<why> lets either through, for a deliberate check, said loudly in its output.
 
 --host bosgame: the same on the Windows VM's RTX 3090 (rt2_clips.py's bosgame hosts: the hops through omarchy, Git
 Bash in the VM), the Windows build and its replay (windows_replay) cross-compiled on omarchy, the replay copied
@@ -123,6 +127,17 @@ WINDOWS_BUILDS = "goat-rig/builds"  # (bosgame: the replays in the VM, under its
 # HALO_LT_DENOISE_CAP=16 (a50_shields, 5900X): 8.6% of pixels off at 20, 1.7% (at most 4 of 255) at 60, then about
 # 0.8% (at most 3) from 100 on, the reservoirs' noise; warm 120's cold start strays 16% (at most 11)
 CHECKPOINT_FRAMES = 60
+# (#1530: a classic recording is the answer key, so every replay shows a Punchy recording Faithful, the light as it
+# is under white; the ray-traced side's camera is untouched. Another value only with RT2_DIAGNOSE)
+HDR_SHOWN = "HALO_HDR_MODE_SHOWN"
+HDR_SHOWN_FAITHFUL = f"{HDR_SHOWN}=faithful"
+
+
+def shown_env(env=()):
+    """env with HALO_HDR_MODE_SHOWN=faithful, unless it gives the setting itself (main allows that only under
+    RT2_DIAGNOSE)"""
+    env = list(env)
+    return env if any(e.startswith(HDR_SHOWN + "=") for e in env) else env + [HDR_SHOWN_FAITHFUL]
 
 
 def say(*words):
@@ -310,6 +325,7 @@ class WindowsService(rt2_scorecard.Service):
 
 def open_service(host, ref, folder, env=()):
     owner_check(host)
+    env = shown_env(env)
     if rt2_clips.windows(host):
         return WindowsService(host, replay_path(host, ref), f"{folder}/moment.hrpl", list(env))
     return rt2_scorecard.Service(host, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", list(env), "shared")
@@ -319,9 +335,13 @@ class KeptService(rt2_scorecard.Service):
     """run's replay on a Linux rig: the one kept for (rig, recording, replay build) (tools/rt2_bench_keep.py, sent
     inline), started detached if there is none; its checkpoint outlives this run. status: what it holds"""
 
-    def __init__(self, host, ref, replay, recording):
+    def __init__(self, host, ref, replay, recording, env=()):
+        # (the HDR view is read once, at the replay's start: so it is in the kept replay's own environment, and in
+        # its key, rt2_bench_keep.connect's: a replay kept with another view is never joined)
+        shown = [e for e in shown_env(env) if e.startswith(HDR_SHOWN + "=")]
         replay_script = rt2_scorecard.remote_script(
-            " ".join(["env", shlex.quote(replay), shlex.quote(recording), "--serve"]), "kept")
+            " ".join(["env", *[shlex.quote(e) for e in shown], shlex.quote(replay), shlex.quote(recording),
+                      "--serve"]), "kept")
         # (the program and the replay's script as base64: nothing in them quoted through the rig's login shell)
         packed = [base64.b64encode(t.encode()).decode() for t in (KEEP_SOURCE.read_text(), replay_script)]
         command = " ".join(["exec python3 -c", shlex.quote(KEEP_BOOT), packed[0], "connect", shlex.quote(recording),
@@ -342,17 +362,20 @@ KEEP_SOURCE = ROOT / "tools" / "rt2_bench_keep.py"
 KEEP_BOOT = "import base64, sys; exec(base64.b64decode(sys.argv.pop(1)))"
 
 
-def open_kept(host, ref, folder):
-    """run's replay: the kept one (Linux rigs), else one of this run's own; (service, its status)"""
+def open_kept(host, ref, folder, env=()):
+    """run's replay: the kept one (Linux rigs), else one of this run's own; (service, its status). env: only its
+    HALO_HDR_MODE_SHOWN is the replay's own (the rest goes with each try)"""
     owner_check(host)
+    shown = [e for e in env if e.startswith(HDR_SHOWN + "=")]
     if rt2_clips.windows(host):
-        return open_service(host, ref, folder), {"keep": "cold", "why": f"{host} keeps no replay between runs",
-                                                 "state": {}}
-    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl")
+        return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"{host} keeps no replay between "
+                                                        "runs", "state": {}}
+    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", shown)
     if service.status.get("keep") not in ("warm", "cold"):
         why = service.status.get("why")
         service.close()
-        return open_service(host, ref, folder), {"keep": "cold", "why": f"no kept replay ({why})", "state": {}}
+        return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"no kept replay ({why})",
+                                                        "state": {}}
     return service, service.status
 
 
@@ -790,7 +813,7 @@ def run(args):
             checkpoint_at = frame - args.checkpoint - 1
             if checkpoint_at < 0:
                 raise SystemExit("rt2_bench: --checkpoint reaches before the recording's start")
-            service, keep = open_kept(args.host, args.build, folder)
+            service, keep = open_kept(args.host, args.build, folder, args.set)
             if "rt_checkpoint" not in service.ask({"cmd": "info"}).get("capabilities", []):
                 raise SystemExit("rt2_bench: this replay has no rt_checkpoint (build it from a branch with it), "
                                  "or run with --exact")
@@ -1075,7 +1098,8 @@ class Cache:
                                          "code": found["code"], "files": found["files"], "gpu": found["gpu"]}
 
     def key(self, folder, env, request):
-        return job_key(self.fingerprints[folder], env, request)
+        # (the replay's whole environment, the HDR view included: a result shown another way is another result)
+        return job_key(self.fingerprints[folder], shown_env(env), request)
 
     def place(self, folder, key):
         return f"{folder}/{CACHE}/{key}"
@@ -1643,6 +1667,10 @@ def main():
                              "rt2-bench/<name>/cache, keyed by the recording, the replay's code, the kernels, the "
                              "GPU, the settings and the request)")
     args = parser.parse_args()
+    shown = [e for e in args.set if e.startswith(HDR_SHOWN + "=") and e != HDR_SHOWN_FAITHFUL]
+    if shown and args.what != "record" and not rt2_bench_hosts.let_through(args, f"{shown[0]} (not Faithful)"):
+        raise SystemExit(f"rt2_bench: REFUSED: {shown[0]}: a classic answer key is shown Faithful (#1530); "
+                         "another view only with RT2_DIAGNOSE=<why>")
     if args.what == "record":
         return rt2_bench_hosts.record(args, record, build)
     try:
@@ -1652,6 +1680,8 @@ def main():
         rt2_bench_hosts.resolve(args, build)
     # (a recording the replay refuses as another version: remade from its demo or moment, then used)
     rt2_bench_remake.ensure(args)
+    # (the recordings as used, every link resolved: their stored key against the build's, else refused)
+    rt2_bench_hosts.refuse_mismatch(args)
     if args.what in ("view", "reference", "terms", "triage"):
         args.set = [*args.set, *edited_kernels(args)]
     if args.what in ("verify", "run", "view", "reference", "terms", "triage"):
