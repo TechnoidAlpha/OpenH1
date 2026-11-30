@@ -122,6 +122,10 @@ int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 _Static_assert(sizeof(struct xgpu_spirv_uniforms) <= UNIFORMS_RANGE, "the uniforms' range");
 _Static_assert(offsetof(struct xgpu_spirv_uniforms, texture_scale) == 496,
 	"the stages' scales as lt/material_draw.frag reads them");
+_Static_assert(offsetof(struct xgpu_spirv_uniforms, ps_c0) == 48 &&
+	offsetof(struct xgpu_spirv_uniforms, fog_color) == 48 + 18 * 16 &&
+	offsetof(struct xgpu_spirv_uniforms, fog_parameters) == 48 + 19 * 16,
+	"the combiners' constants and the fog's as lt/material_draw.frag reads them");
 _Static_assert(offsetof(struct xgpu_spirv_uniforms, material) == XGPU_SPIRV_UNIFORMS_MATERIAL,
 	"the material's uniforms as lt/material_draw.frag reads them");
 _Static_assert(XGPU_VULKAN_ADDRESS_REGION == XGPU_ADDRESS_REGION, "XGPU_ADDRESS_REGION's number");
@@ -306,6 +310,8 @@ static struct
 	int uniforms_set, uniforms_dirty;
 	/* (the constant depth bias the uniforms were made with) */
 	float depth_bias;
+	/* (the draw's fog register's function: material_fog) */
+	float material_fog;
 	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
 	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
@@ -505,8 +511,14 @@ static struct
 	setting not read yet */
 	int check;
 	unsigned check_generation;
-	struct xgpu_vulkan_image *check_images[2];
+	/* (and each pixel's class, check_images[2]: 0.25 the structure's, 0.5 a
+	model's, 0.75 the first-person weapon's; 0 none: the check's coverage) */
+	struct xgpu_vulkan_image *check_images[3];
 	struct stream_pipeline *check_entries, *check_drawing;
+	struct xgpu_stream_pipeline_define *check_definitions;
+	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; the
+	one the draw being made takes) */
+	VkShaderModule fragment_model, fragment_drawn;
 } material = { .check = -1 };
 
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
@@ -2084,6 +2096,20 @@ static int constants_update(const struct stream_pipeline *entry, uint64_t serial
 
 /* the uniforms both stages read and the vertex constants, in the ring for
 this submission (with the VR effects' views, for a VR effect's draw) */
+/* the draw's fog register's factor as its pixel program finds it
+(xgpu_spirv.c's fog_register), for lt/material_draw.frag's MODEL: 0 none
+(a factor of 1), D3DFOG_EXP, _EXP2 or _LINEAR's 1-3 of the program's fog
+parameters, 4 the vertex's fog itself */
+static float material_fog(void)
+{
+	const struct xgpu_stream_pixel_program *program = stream.definition ? &stream.definition->pixel_program : NULL;
+
+	if (!program || !program->fog)
+		return 0.0f;
+	return program->fog_mode == D3DFOG_EXP || program->fog_mode == D3DFOG_EXP2 ||
+		program->fog_mode == D3DFOG_LINEAR ? (float)program->fog_mode : 4.0f;
+}
+
 static int uniforms_update(const struct stream_pipeline *entry)
 {
 	uint64_t serial = xgpu_vulkan_serial();
@@ -2100,6 +2126,11 @@ static int uniforms_update(const struct stream_pipeline *entry)
 	if (depth_bias != stream.depth_bias)
 	{
 		stream.depth_bias = depth_bias;
+		stream.uniforms_dirty = 1;
+	}
+	if (material_fog() != stream.material_fog)
+	{
+		stream.material_fog = material_fog();
 		stream.uniforms_dirty = 1;
 	}
 	if (stream.uniforms_dirty || stream.uniforms_uploaded != serial)
@@ -2142,6 +2173,7 @@ static int uniforms_update(const struct stream_pipeline *entry)
 		animated values start: lt/material_draw.frag) */
 		memcpy(to->material, from->material, sizeof(to->material));
 		to->material[1] = (float)xgpu_vulkan_rt_eval_frame_at();
+		to->material[3] = stream.material_fog;
 		/* (the enhanced dynamic lights' tint: in linear light, or, with the
 		ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
 		the gel pass multiplies it; worked out again where the colour or the
@@ -2684,6 +2716,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		motion_writes ? &motion.entries[stream.pipeline_id] : &stream.pipelines[stream.pipeline_id];
 	variant_current(&stream.definition->key, &variant);
 	variant.integer_attributes = stream.definition->key.immediate ? 0 : input->integers;
+	/* (the material check's classic: the classic renderer's shaders) */
+	if (material.check_drawing)
+		variant.light_transport = 0;
 	if (apart && (entry->state != XGPU_STREAM_PIPELINE_MADE || memcmp(&entry->variant, &variant, sizeof(variant)) ||
 		(motion_writes && memcmp(&motion.definitions[stream.pipeline_id], stream.definition, sizeof(*stream.definition)))))
 		return 0;
@@ -2702,7 +2737,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	previous_constants = motion_writes || (prepass.drawing && prepass.motion_drawing);
 	/* (the material pass's: lt/material_draw.frag for its pixels) */
 	if (material.drawing)
-		entry->pixel_shader = material.fragment;
+		entry->pixel_shader = material.fragment_drawn;
 	pipeline.vertex_shader = entry->vertex_shader;
 	pipeline.pixel_shader = entry->pixel_shader;
 	pipeline.primitive_class = primitive_class(input->primitive);
@@ -2773,9 +2808,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
 		pipeline.motion_mask = 15;
 		pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
-		/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too) */
+		/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
+		pixel's class) */
 		if (material.check > 0)
+		{
 			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA16F;
+			pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA16F;
+		}
 	}
 	/* (HALO_LT_MATERIAL_CHECK: the game's own texture pass, its pixel
 	shader's colour and alpha, unblended, over the same depth, equal) */
@@ -3132,11 +3171,15 @@ static void draw_input(const struct draw_input *input)
 	if (prepass.active)
 	{
 		prepass_draw(input);
+		/* (a model's draw: its material's evaluation too, after its twin) */
+		if (stream.uniforms.material[0] >= 0.5f && stream.uniforms.material[2] >= 0.5f)
+			(void)material_draw(input);
 		return;
 	}
-	/* (the material pass's draws are the pre-pass's alone: a walk played
-	as the surfaces' too leaves them out; prepared as the pre-pass's) */
-	if (stream.uniforms.material[0] >= 0.5f)
+	/* (the structure's material draws are the pre-pass's alone: a walk
+	played as the surfaces' too leaves them out; prepared as the pre-pass's.
+	A model's draw is its own surface too, drawn as ever) */
+	if (stream.uniforms.material[0] >= 0.5f && stream.uniforms.material[2] < 0.5f)
 	{
 		if (stream.preparing)
 			(void)material_draw(input);
@@ -5114,7 +5157,7 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.drawn)
 	{
-		for (k = 0; k < 3 + (material.check > 0 ? 2 : 0); k++)
+		for (k = 0; k < 3 + (material.check > 0 ? 3 : 0); k++)
 		{
 			xgpu_vulkan_set_target_views(k < 3 ? material.targets[k] : material.check_images[k - 3], NULL, 0, 1);
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
@@ -5125,9 +5168,10 @@ static void material_bind(int into)
 	material.bound = into;
 	if (into)
 	{
-		struct xgpu_vulkan_image *extras[3] = { material.targets[1], material.targets[2], material.check_images[0] };
+		struct xgpu_vulkan_image *extras[4] = { material.targets[1], material.targets[2], material.check_images[0],
+			material.check_images[2] };
 
-		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 3 : 2, material.targets[0]);
+		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 4 : 2, material.targets[0]);
 		xgpu_vulkan_set_target_views(material.targets[0], prepass.depth, 0, 1);
 	}
 	else
@@ -5148,6 +5192,7 @@ static int material_draw(const struct draw_input *input)
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
 	struct xgpu_stream_pipeline_define lit;
 	struct stream_pipeline *entry;
+	int model;
 
 	if (stream.uniforms.material[0] < 0.5f)
 		return 0;
@@ -5158,8 +5203,11 @@ static int material_draw(const struct draw_input *input)
 		material.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.definitions));
 		material.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.entries));
 		material.check_entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_entries));
+		material.check_definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_definitions));
 		material.fragment = xgpu_vulkan_lt_kernel("material_draw.frag");
-		if (!material.definitions || !material.entries || !material.check_entries || !material.fragment)
+		material.fragment_model = xgpu_vulkan_lt_kernel("material_draw_model.frag");
+		if (!material.definitions || !material.entries || !material.check_entries || !material.check_definitions ||
+			!material.fragment || !material.fragment_model)
 		{
 			material.failed = 1;
 			return 1;
@@ -5167,17 +5215,41 @@ static int material_draw(const struct draw_input *input)
 	}
 	if (!stream.preparing && (!material.targets[0] || !material.targets[1] || !material.targets[2]))
 		return 1;
-	/* (lit as the structure's: its vertex shader hands on the world's
-	normal, binormal, tangent and position) */
+	/* (the structure's lit as the structure's: its vertex shader hands on
+	the world's normal, binormal, tangent and position; a model's lit as
+	it is, its light and reflection's tint its vertex colours) */
+	model = stream.uniforms.material[2] >= 0.5f;
 	lit = *definition;
-	lit.key.lighting = XGPU_LIGHTING_ENVIRONMENT;
+	if (!model)
+		lit.key.lighting = XGPU_LIGHTING_ENVIRONMENT;
+	/* (its vertex colours the whole vertex light, as the check's classic
+	takes it: no light left to its pixels; the evaluation reads none of it
+	but the check's reproduction) */
+	lit.key.pixel.per_pixel_lighting = lit.pixel_program.per_pixel_lighting = 0;
 	entry = &material.entries[id];
 	if (memcmp(&lit, &material.definitions[id], sizeof(lit)))
 	{
 		material.definitions[id] = lit;
 		memset(entry, 0, sizeof(*entry));
 		memset(&material.check_entries[id], 0, sizeof(material.check_entries[id]));
+		/* (the check's classic: the game's own pixel shader as the
+		classic renderer makes it, without the enhanced dynamic lights,
+		display.hdr's tags or a traced reflection; its variant without the
+		light transport: draw_pipeline) */
+		material.check_definitions[id] = *definition;
+		material.check_definitions[id].key.pixel.dynamic_lights = 0;
+		material.check_definitions[id].pixel_program.dynamic_lights = 0;
+		/* (the program's too, which the translation reads: a key's alone
+		left display.hdr's self-illumination past white in the classic) */
+		material.check_definitions[id].key.pixel.hdr = 0;
+		material.check_definitions[id].pixel_program.hdr = 0;
+		/* (and its light the vertices', as the evaluation's v0: no light
+		found again at each pixel) */
+		material.check_definitions[id].key.pixel.per_pixel_lighting = 0;
+		material.check_definitions[id].pixel_program.per_pixel_lighting = 0;
+		material.check_definitions[id].key.pixel.texture_modes &= ~XGPU_TEXTURE_MODES_RT_REFLECTION;
 	}
+	material.fragment_drawn = model ? material.fragment_model : material.fragment;
 	if (!stream.preparing)
 		material_bind(1);
 	if (!material.logged && !stream.preparing)
@@ -5204,8 +5276,10 @@ static int material_draw(const struct draw_input *input)
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		xgpu_vulkan_set_target_views(material.check_images[1], prepass.depth, 0, 1);
 		material.check_drawing = &material.check_entries[id];
+		stream.definition = &material.check_definitions[id];
 		(void)draw_pipeline(input, 0);
 		material.check_drawing = NULL;
+		stream.definition = definition;
 		stream.pipeline = pipeline;
 		stream.pipeline_id = id;
 		material.bound = 0;
@@ -5217,12 +5291,14 @@ static int material_draw(const struct draw_input *input)
 
 /* HALO_LT_MATERIAL_CHECK's images this frame: the evaluation's T and M,
 classic's; 0 none drawn */
-int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[2])
+int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[3])
 {
-	if (material.check <= 0 || !material.drawn || !material.check_images[0] || !material.check_images[1])
+	if (material.check <= 0 || !material.drawn || !material.check_images[0] || !material.check_images[1] ||
+		!material.check_images[2])
 		return 0;
 	out[0] = material.check_images[0];
 	out[1] = material.check_images[1];
+	out[2] = material.check_images[2];
 	return 1;
 }
 
@@ -5248,9 +5324,9 @@ static void prepass_draw(const struct draw_input *input)
 	struct variant variant;
 	int made, motion;
 
-	/* (the material pass's draws its own; a twin after them into the
-	pre-pass's targets again) */
-	if (material_draw(input))
+	/* (the structure's material draws its own; a twin after them into the
+	pre-pass's targets again; a model's draw its twin first, draw_input) */
+	if (stream.uniforms.material[2] < 0.5f && material_draw(input))
 		return;
 	if (material.bound)
 		material_bind(0);
@@ -5478,7 +5554,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				material.check_generation = xgpu_vulkan_lt_settings_generation();
 				material.check = getenv("HALO_LT_MATERIAL_CHECK") && atoi(getenv("HALO_LT_MATERIAL_CHECK")) == 1;
 			}
-			for (k = 0; material.check > 0 && k < 2; k++)
+			for (k = 0; material.check > 0 && k < 3; k++)
 				material.check_images[k] = prepass_image(material.check_images[k], XGPU_VULKAN_FORMAT_RGBA16F,
 					target->width, target->height);
 		}

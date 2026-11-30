@@ -1989,6 +1989,13 @@ values, so the evaluation does. Environment (class 1):
 - specular_perpendicular/_parallel: the specular colours alone. */
 #define XGPU_WORLD_RT_EVAL_CLASS_NONE 0u
 #define XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT 1u
+/* (shader_model, M2: the detail function at SHIFT_DETAIL_FUNCTION, its mask
+(0 to 8) at SHIFT_DETAIL_MASK, BIT_DETAIL_AFTER_REFLECTION and
+BIT_TRUE_ATMOSPHERIC_FOG; its maps and the object's colours the draw's) */
+#define XGPU_WORLD_RT_EVAL_CLASS_MODEL 2u
+#define XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_MASK 8
+#define XGPU_WORLD_RT_EVAL_BIT_DETAIL_AFTER_REFLECTION (1u << 12)
+#define XGPU_WORLD_RT_EVAL_BIT_TRUE_ATMOSPHERIC_FOG (1u << 13)
 #define XGPU_WORLD_RT_EVAL_CLASS_MASK 0xFu
 /* (environment: its type, shader_environment's _normal 0, _blended 1,
 _blended_base_specular 2; its detail and micro detail functions,

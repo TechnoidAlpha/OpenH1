@@ -126,6 +126,9 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
+/* port: the material pass (structure_render.h; port/linux/game/world_rt.c) */
+int world_rt_material_pass_on(void);
+unsigned long world_rt_material_of(struct shader const *shader, short permutation);
 
 /* (GOAT H1: rt_export.c's, when it is linked) */
 extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
@@ -2425,6 +2428,15 @@ void _rasterizer_model_draw(
 					TEST_FLAG(
 						shader_model->model.flags,
 						_shader_model_two_sided_bit));
+				/* port: the material pass (structure_render.h): the
+				model's draw its material's evaluation too, beside its twin,
+				where the backend draws it as the pre-pass's (a walk's draws
+				are the pre-pass's and the surfaces' at once: not only those
+				drawn under render_world_ao_prepass; ~/dev/rt2-material-
+				pass.md, M2) */
+				if (world_rt_material_pass_on())
+					halo_world_rt_material_draw(world_rt_material_of(shader, 0), NULL,
+						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
 
 				rasterizer_draw(
 					triangle_buffer,
@@ -2512,6 +2524,7 @@ void _rasterizer_model_draw(
 				halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
 				world_ao_cards(FALSE); /* port: (drawn) */
 				halo_rt_reflection(HALO_RT_REFLECTION_NONE); /* port: (drawn) */
+				halo_world_rt_material_draw(0, NULL, 0); /* port: (drawn) */
 			}
 
 			if (local_environment_fog_screen_flag)

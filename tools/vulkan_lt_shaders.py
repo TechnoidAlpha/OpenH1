@@ -57,7 +57,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the material pass's targets at the lighting's pixels: lt_scaled)
            ("lt_scale_down_material_spirv", "scale.frag", ["DOWN", "MATERIAL"]),
            # (the engine's material pass: xgpu_vulkan_stream.c's material_draw, ~/dev/rt2-material-pass.md M1b)
-           ("lt_material_draw_spirv", "material_draw.frag", [])]
+           ("lt_material_draw_spirv", "material_draw.frag", []),
+           ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"])]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -67,6 +68,8 @@ def kernel_name(source: str, defines=()) -> str:
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         return source.replace(".frag", "_di.frag")
+    if "MODEL" in defines:
+        return source.replace(".frag", "_model.frag")
     if "MATERIAL" in defines:
         return source.replace(".frag", "_down_material.frag")
     for define in ("FOLD", "PAIR", "FINAL", "PROBE", "DOWN", "UP"):

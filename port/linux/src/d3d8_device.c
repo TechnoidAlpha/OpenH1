@@ -5309,9 +5309,10 @@ draws' material among the ray-traced scene's plus one (0 none) and the
 view's axis, their uniforms' material[0] and [4] to [6] */
 static float draw_material[8];
 
-void halo_world_rt_material_draw(unsigned long material, float const *view_axis)
+void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin)
 {
 	draw_material[0] = (float)material;
+	draw_material[2] = (float)twin;
 	if (view_axis)
 		memcpy(&draw_material[4], view_axis, 3 * sizeof(float));
 }

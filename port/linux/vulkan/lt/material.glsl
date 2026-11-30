@@ -230,6 +230,102 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     return m;
 }
 
+// ---------- shader_model (M2): rasterizer_xbox_models.c's set_environment_shader_pixel_shader, its 8 combiners
+//
+// t0 the base map, t1 the detail map, t2 the multipurpose map (red the reflection's mask, green the
+// self-illumination's, blue the change colour's), the cube map's texel (t3 before its stage); v0 the vertex's light
+// (the model lighting) with the fog's share in its alpha, v1 the reflection's tint and strength (the vertex
+// program's, by N.V); si the self-illumination's colour (c0 of stage 1), cc the change colour (c0 of stage 2); the
+// fog's constants (stage 5's c0 and c1, the final combiner's c0). The light enters at v0 (stage 1 adds the
+// self-illumination to it, stage 4 tints it); the cube's texel is the reflection's light. So, as the structure's:
+// diffuse albedo D(t0) lerp(1, cc, b), emission D(t0) clamp(g si) lerp(1, cc, b), the reflection's strength v1 r
+// v1.a (the detail after the reflection: D over the sum, its biased add a signed emission). classic: the pass's own
+// output from the same terms with the draw's v0 and cube (the check against the game's own pixel shader).
+
+#define EVAL_CLASS_MODEL 2u
+#define EVAL_DETAIL_AFTER_REFLECTION (1u << 12)
+#define EVAL_TRUE_ATMOSPHERIC_FOG (1u << 13)
+
+// the detail function (models.c's detail_function_rgb_inputs) of x by the masked detail d
+vec3 model_detail(uint function, vec3 x, vec3 d)
+{
+    if (function == 0u)
+        return reg(x * d + x * d);
+    if (function == 1u)
+        return reg(x * d);
+    return reg(x * 1.0 + (2.0 * d - 1.0) * 1.0);
+}
+
+Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4 v0, vec4 v1, vec3 si, vec3 cc,
+    vec3 fog_error, vec3 fog_atmospheric, vec4 fog_color, vec4 fog_register, out vec4 classic)
+{
+    Material m;
+    m.known = true;
+    uint function = (bits >> 6) & 3u, mask_kind = (bits >> 8) & 15u;
+    // (stage 0: r0 the multipurpose map's green, r1 its red, by dot products with the constants; r0.a its blue)
+    vec3 r0 = vec3(t2.g), r1 = vec3(t2.r);
+    float r0a = t2.b;
+    // (stage 1: t1.a its blue; v0 the light plus the green's self-illumination)
+    float t1a = r0a;
+    vec3 lit = reg(v0.rgb + r0 * si);
+    vec3 glow = reg(r0 * si);
+    // (stage 2: r0.a its green, r1.a its red by v1.a; r0 lerp(1, cc, blue))
+    float r1a = reg(t2.r * v1.a);
+    vec3 tint = reg((1.0 - r0a) * vec3(1.0) + r0a * cc);
+    r0a = t2.g;
+    // (stage 3: the detail masked toward its function's neutral: half, one, half)
+    float mask = mask_kind == 0u ? 1.0 : mask_kind == 1u ? 1.0 - t2.r : mask_kind == 2u ? t2.r :
+        mask_kind == 3u ? 1.0 - r0a : mask_kind == 4u ? r0a : mask_kind == 5u ? 1.0 - t1a : mask_kind == 6u ? t1a :
+        mask_kind == 7u ? 1.0 - t2.a : t2.a;
+    float neutral = function == 1u ? 1.0 : 0.5;
+    vec3 detail = reg((1.0 - mask) * vec3(neutral) + mask * t1.rgb);
+    // (stage 4: the cube's texel by v1; the light by the tint)
+    vec3 reflected = reg(cube.rgb * v1.rgb);
+    lit = reg(lit * tint);
+    glow = reg(glow * tint);
+    // (stage 5: the fog's correction, r1)
+    vec3 fog_r1 = reg(fog_atmospheric * 1.0 + v0.a * -fog_error);
+    // (stages 6 and 7: the detail, before the light and reflection or after)
+    vec3 sum;
+    vec3 base = t0.rgb, factor = vec3(1.0), offset = vec3(0.0);
+    if ((bits & EVAL_DETAIL_AFTER_REFLECTION) == 0u)
+    {
+        base = model_detail(function, t0.rgb, detail);
+        sum = reg(base * lit + reflected * r1a);
+    }
+    else
+    {
+        sum = model_detail(function, reg(t0.rgb * lit + reflected * r1a), detail);
+        if (function == 0u)
+            factor = 2.0 * detail;
+        else if (function == 1u)
+            factor = detail;
+        else
+            offset = 2.0 * detail - 1.0;
+    }
+    // (the final combiner, its inputs unsigned (clamped to [0, 1]), alpha the base's: with true atmospheric fog
+    // the fog register's, lerp(r0, fog, fog.a); else the planar fog, v0.a its share,
+    // E r0 by F c0.a, and r1 the correction added)
+    vec3 r0_final = clamp(sum, 0.0, 1.0);
+    if ((bits & EVAL_TRUE_ATMOSPHERIC_FOG) != 0u)
+        classic = vec4(clamp((1.0 - fog_register.a) * r0_final + fog_register.a * fog_register.rgb, 0.0, 1.0),
+            t0.a);
+    else
+        classic = vec4(clamp((1.0 - v0.a) * clamp(r0_final * clamp(fog_color.a, 0.0, 1.0), 0.0, 1.0) +
+            v0.a * clamp(fog_color.rgb, 0.0, 1.0) + clamp(fog_r1, 0.0, 1.0), 0.0, 1.0), t0.a);
+    // (the light-free terms, linear: each a product of the gamma framebuffer's)
+    vec3 albedo = clamp(base * tint * factor, 0.0, 1.0);
+    vec3 emission_gamma = base * glow * factor + offset;
+    m.diffuse = pow(albedo, vec3(2.2));
+    m.emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
+    m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
+    m.texture_result = albedo;
+    m.mask = t2.r;
+    m.illumination = glow;
+    m.normal = vec3(0.0);
+    return m;
+}
+
 // ... at base map coordinates uv (the vertex's, unscaled) and their derivatives (environment_coords)
 Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, uint frame_at)
 {

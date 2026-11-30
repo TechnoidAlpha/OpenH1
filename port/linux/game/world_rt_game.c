@@ -1656,6 +1656,12 @@ struct world_rt_eval_environment
 
 /* (its layout the hit's mirror's, world_rt_shader_environment, where that
 has the same maps) */
+/* (shader_model's: its flags, detail function and mask where M2 reads them,
+rasterizer_xbox_models.c's shader_model_properties, beside the hit's
+mirror's maps) */
+typedef char verify_world_rt_eval_model_maps[offsetof(struct world_rt_shader_model, multipurpose_map) == 0xBC &&
+	offsetof(struct world_rt_shader_model, detail_map_scale) == 0xD8 && offsetof(struct world_rt_shader_model, flags) == 0x28 ?
+	1 : -1];
 typedef char verify_world_rt_eval_environment_base_map[
 	offsetof(struct world_rt_eval_environment, diffuse.base_map) == 0x88 ? 1 : -1];
 typedef char verify_world_rt_eval_environment_primary_detail_map[
@@ -1769,6 +1775,23 @@ int world_rt_source_material_eval(long shader_index, short permutation, struct w
 	memset(eval, 0, sizeof(*eval));
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
 		eval->maps[map].bitmap = NONE;
+	if (shader && shader->base.type == _world_rt_shader_type_model)
+	{
+		/* (shader_model, M2: what its pass's combiners take of the tag
+		alone, its detail function and mask, whether the detail is after
+		the reflection, its true atmospheric fog (rasterizer_xbox_models.c's
+		set_environment_shader_pixel_shader); its maps, scales and the
+		object's colours are the draw's own: lt/material_draw.frag's MODEL) */
+		byte const *tag = (byte const *)shader;
+		word flags = *(word const *)(tag + 0x28);
+		short function = *(short const *)(tag + 0xD4), mask = *(short const *)(tag + 0xD6);
+
+		if (function < 0 || function > 2 || mask < 0 || mask > 8)
+			return 0;
+		record->class_bits = 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ | ((unsigned int)function << 6) |
+			((unsigned int)mask << 8) | (TEST_FLAG(flags, 0) ? 1u << 12 : 0u) | (TEST_FLAG(flags, 4) ? 1u << 13 : 0u);
+		return 1;
+	}
 	if (!shader || shader->base.type != _world_rt_shader_type_environment || permutation < 0)
 		return 0;
 	environment = (void const *)shader;

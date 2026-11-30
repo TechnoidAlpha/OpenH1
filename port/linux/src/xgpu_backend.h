@@ -525,8 +525,11 @@ struct xgpu_draw_uniforms
 	M1b): [0] the draw's material among the ray-traced scene's plus one
 	(world_rt.c's index; 0 none: halo_world_rt_material_draw), a per-draw
 	value, never the pipeline's key; [1] the backend's (where the frame's
-	animated values start in its hit table); [4] to [6] the view's axis
-	(the camera's forward, the reflection pass's); the rest spare */
+	animated values start in its hit table); [2] 1 where the draw is the
+	pre-pass's twin too (a model's: M2; 2 the first-person weapon's), 0 the
+	material pass's alone; [4] to
+	[6] the view's axis (the camera's forward, the reflection pass's); the
+	rest spare */
 	float material[8];
 };
 
