@@ -1,0 +1,248 @@
+// The engine's one material evaluation (~/dev/rt2-material-pass.md): what the original passes combine at a surface,
+// computed once from its shader tag's evaluation record (xgpu_stream.h's struct xgpu_world_rt_material_eval, in the
+// hit table at HIT_EVALS + material * 32; its animated values, struct xgpu_world_rt_material_frame, at the frame's
+// copy pass.material.x + material * 8), not from the passes. Environment shaders (the structure) so far, the
+// design's section 1.1, each combiner's arithmetic and clamp as rasterizer_xbox_environment.c sets it:
+// - the diffuse texture pass (_diffuse_texture_draw): T, the texture result the framebuffer's DESTCOLOR blend
+//   multiplies the light by, and M, the specular mask it writes into the framebuffer's alpha;
+// - the lightmap pass (_lightmap_draw), its light-independent parts: the material colour, which multiplies the light
+//   (its final combiner's constant), and S, the self-illumination its combiners 0-5 add after the light, which the
+//   texture pass then multiplies by T;
+// - the reflection pass (_reflection_draw): its strength at the view, the tint (1 - f) parallel + f perpendicular,
+//   f = dot(N, -the view's axis)^4, by its brightness and M (linear in the reflected light: the design's R2).
+// The light-dependent parts (the lightmap, its incident direction's bump shading, the specular lightmap's highlight,
+// the reflection mask's lightmap darkening) are the light transport's, not here. Everything in Halo's gamma, as the
+// combiners compute it; the outputs linear (each product's ^2.2: the gamma framebuffer's products are the linear
+// light's products), what the denoisers' guides hold (xgpu_vulkan_lt.h).
+//
+// The includer defines HIT_TEXTURES, table (the hit table's words) and hit_textures, as lt/e1.frag does.
+
+#define HIT_EVALS (4096u * 4u + 4096u * 16u)
+// (xgpu_stream.h's XGPU_WORLD_RT_EVAL_*)
+#define EVAL_CLASS_ENVIRONMENT 1u
+#define EVAL_ALPHA_TESTED (1u << 10)
+#define EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
+#define EVAL_SELF_ILLUMINATION (1u << 12)
+#define EVAL_SELF_ILLUMINATION_UNFILTERED (1u << 13)
+#define EVAL_REFLECTION (1u << 19)
+
+struct Material
+{
+    bool known;
+    // (linear) the diffuse albedo, the specular albedo at the view (Halo's reflection strength, its Fresnel in), the
+    // light the surface gives of itself
+    vec3 diffuse;
+    vec3 specular;
+    vec3 emission;
+    // (gamma, as the combiners have them: the checks' and views') T, M, S
+    vec3 texture_result;
+    float mask;
+    vec3 illumination;
+    // the shaded normal (the bump map's), world space
+    vec3 normal;
+};
+
+// a D3DCOLOR word's colour (A R G B from the top) as the combiners read it
+vec4 eval_color(uint word)
+{
+    return unpackUnorm4x8(word).zyxw;
+}
+
+// a combiner register's range
+vec3 reg(vec3 x)
+{
+    return clamp(x, -1.0, 1.0);
+}
+
+float reg(float x)
+{
+    return clamp(x, -1.0, 1.0);
+}
+
+// a map's texel at st with the footprint's derivatives (the raster's: textureGrad); a point-sampled map's
+// (D3DTEXF_POINT for magnification, minification and mipmaps) its nearest texel of the nearest level
+vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    slot = min(slot, HIT_TEXTURES - 1u);
+    if (!point)
+        return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx, dy);
+    vec2 size = vec2(textureSize(hit_textures[nonuniformEXT(slot)], 0));
+    float rho = max(length(dx * size), length(dy * size));
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    int level = clamp(int(floor(log2(max(rho, 1.0e-8)) + 0.5)), 0, levels - 1);
+    ivec2 at = ivec2(floor(fract(st) * vec2(textureSize(hit_textures[nonuniformEXT(slot)], level))));
+    return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
+}
+
+// the detail functions (shader_environment's: double-biased multiply, multiply, double-biased add), one combiner
+vec3 detail_function(uint function, vec3 x, vec3 detail)
+{
+    if (function == 0u)
+        return reg(2.0 * x * detail);
+    if (function == 1u)
+        return reg(x * detail);
+    return reg(x + 2.0 * detail - 1.0);
+}
+
+// an environment material at base map coordinates uv (the vertex's, unscaled) and their derivatives across the
+// pixel; tbn the surface's frame (tangent, binormal, normal: world space), view_axis the view's axis (the camera's
+// forward: the reflection pass's mirror_color; a ray's direction at a hit)
+Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, uint frame_at)
+{
+    Material m;
+    m.known = false;
+    uint at = HIT_EVALS + material * 32u;
+    uint bits = table.words[at + 1u];
+    if ((bits & 15u) != EVAL_CLASS_ENVIRONMENT)
+        return m;
+    m.known = true;
+    uint frame = frame_at + material * 8u;
+    // (every pass's base coordinates offset by the texture animation, c-84's [1].w and [2].w)
+    vec2 offset = vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+    vec2 base = uv + offset;
+    vec2 primary_scale = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
+    vec2 secondary_scale = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
+    vec2 micro_scale = vec2(uintBitsToFloat(table.words[at + 14u]), uintBitsToFloat(table.words[at + 15u]));
+    vec2 bump_scale = vec2(uintBitsToFloat(table.words[at + 16u]), uintBitsToFloat(table.words[at + 17u]));
+    float illumination_scale = uintBitsToFloat(table.words[at + 18u]);
+
+    // the diffuse texture pass (t0 base, t1 primary detail, t2 secondary detail, t3 micro detail)
+    vec4 t0 = eval_texel(table.words[at + 2u], base, dx, dy, false);
+    vec4 t1 = eval_texel(table.words[at + 3u], base * primary_scale, dx * primary_scale, dy * primary_scale, false);
+    vec4 t2 = eval_texel(table.words[at + 4u], base * secondary_scale, dx * secondary_scale, dy * secondary_scale,
+        false);
+    vec4 t3 = eval_texel(table.words[at + 5u], base * micro_scale, dx * micro_scale, dy * micro_scale, false);
+    uint type = (bits >> 4) & 3u;
+    vec3 r0;
+    float r0a;
+    // (combiner 0: the detail maps blended, by the secondary's alpha (normal) or the base's (the blended types))
+    if (type == 0u)
+    {
+        r0 = reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb);
+        r0a = reg((1.0 - t2.a) * t2.a + t2.a * t1.a);
+        // (combiner 1's alpha: by the base's)
+        r0a = reg(t0.a * r0a);
+    }
+    else
+    {
+        r0 = reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb);
+        r0a = type == 1u ? reg((1.0 - t0.a) * t2.a + t0.a * t1.a) : reg(t0.a);
+    }
+    // (combiner 1: the detail function with the base; combiner 2: the micro detail's)
+    r0 = detail_function((bits >> 6) & 3u, t0.rgb, r0);
+    r0 = detail_function((bits >> 8) & 3u, r0, t3.rgb);
+    r0a = reg(r0a * t3.a);
+    m.texture_result = clamp(r0, 0.0, 1.0);
+    m.mask = clamp(r0a, 0.0, 1.0);
+
+    // the lightmap pass's own parts: t0 the bump map (at the runtime bump scale), t1 the self-illumination map
+    vec4 bump = eval_texel(table.words[at + 6u], base * bump_scale, dx * bump_scale, dy * bump_scale, false);
+    vec3 n = 2.0 * bump.rgb - 1.0;
+    m.normal = normalize(tbn * n);
+    vec3 s = vec3(0.0);
+    if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
+    {
+        vec4 i1 = eval_texel(table.words[at + 7u], base * illumination_scale, dx * illumination_scale,
+            dy * illumination_scale, (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
+        vec3 primary = eval_color(table.words[frame + 3u]).rgb;
+        vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
+        float plasma = eval_color(table.words[frame + 5u]).a;
+        vec3 plasma_on = eval_color(table.words[at + 20u]).rgb, plasma_off = eval_color(table.words[at + 21u]).rgb;
+        // (combiner 0: the plasma's band about the map's alpha, both ways)
+        float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);
+        // (combiner 1: squared, the side by the mux (spare0's alpha at least a half), times 4)
+        float a1 = reg(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0));
+        // (combiner 2: squared again; t1's alpha its blue; the map's red and green apart)
+        float a2 = reg(a1 * a1);
+        float blue = i1.b;
+        // (combiner 3: the band, past a half, (2x - 1)^2; the primary and secondary colours by red and green)
+        float band = a2 >= 0.5 ? reg((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0)) : 0.0;
+        vec3 r1 = reg(i1.r * primary + i1.g * secondary);
+        // (combiner 4: the plasma's colour; combiner 5: by the map's blue, plus the colours)
+        vec3 plasma_color = reg(plasma_on * band + plasma_off);
+        s = reg(plasma_color * blue + r1);
+    }
+    m.illumination = clamp(s, 0.0, 1.0);
+
+    // the reflection pass's strength at the view (its stage 3), by the mask (and the bump map's colour where the
+    // bump map is the specular mask: its final combiner's F)
+    m.specular = vec3(0.0);
+    if ((bits & EVAL_REFLECTION) != 0u)
+    {
+        vec4 perpendicular = eval_color(table.words[at + 22u]), parallel = eval_color(table.words[at + 23u]);
+        float f = reg(dot(m.normal, -view_axis));
+        f = reg(f * f);
+        f = reg(f * f);
+        vec4 tint = reg((1.0 - f) * parallel + f * perpendicular);
+        vec3 strength = clamp(tint.rgb * tint.a, 0.0, 1.0);
+        if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
+            strength *= bump.rgb;
+        m.specular = pow(clamp(strength * m.mask, 0.0, 1.0), vec3(2.2));
+    }
+    vec3 material_color = eval_color(table.words[at + 19u]).rgb;
+    m.diffuse = pow(clamp(material_color * m.texture_result, 0.0, 1.0), vec3(2.2));
+    m.emission = pow(m.illumination * m.texture_result, vec3(2.2));
+    return m;
+}
+
+// the material a ray's committed hit meets (q after its proceed loop), its texture footprint from the pixel's
+// neighbouring rays (origin, their directions dx_dir, dy_dir: the raster's derivatives, exactly, on the hit's plane);
+// view_axis as material_environment's. Unknown where the hit has no attributes or its shader no evaluation yet.
+Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_dir, vec3 view_axis, uint frame_at)
+{
+    Material m;
+    m.known = false;
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2, attributes = table.words[record + 1u];
+    if (attributes == 0u)
+        return m;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    uint corners = table.words[record] + primitive * 3u;
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+    uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    vec3 position[3], normal[3], tangent[3];
+    vec2 uv[3];
+    float flip = 1.0;
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)];
+        uint first = attributes + index * 6u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        normal[corner] = unfold(unpackSnorm2x16(table.words[first + 2u]));
+        tangent[corner] = unfold(unpackSnorm2x16(table.words[first + 3u]));
+        if ((table.words[first + 5u] & 1u) != 0u)
+            flip = -1.0;
+    }
+    vec3 triangle[3];
+    rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, triangle);
+    for (int corner = 0; corner < 3; corner++)
+        position[corner] = to_world * vec4(triangle[corner], 1.0);
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
+    vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
+    // (the neighbouring rays on the triangle's plane: their barycentrics, so their coordinates)
+    vec3 e1 = position[1] - position[0], e2 = position[2] - position[0];
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane);
+    vec2 duv[2] = vec2[2](vec2(0.0), vec2(0.0));
+    vec3 dirs[2] = vec3[2](dx_dir, dy_dir);
+    for (int k = 0; k < 2; k++)
+    {
+        float facing = dot(dirs[k], plane);
+        if (abs(facing) < 1.0e-12 || area < 1.0e-24)
+            continue;
+        vec3 at_plane = origin + dirs[k] * (dot(position[0] - origin, plane) / facing) - position[0];
+        float wy = dot(cross(at_plane, e2), plane) / area, wz = dot(cross(e1, at_plane), plane) / area;
+        duv[k] = (1.0 - wy - wz) * uv[0] + wy * uv[1] + wz * uv[2] - st;
+    }
+    mat3 normal_to_world = mat3(to_world);
+    vec3 nn = normalize(normal_to_world * (w.x * normal[0] + w.y * normal[1] + w.z * normal[2]));
+    vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
+    tt = normalize(tt - nn * dot(nn, tt));
+    // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
+    // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
+    vec3 bb = cross(nn, tt) * flip;
+    return material_environment(material, st, duv[0], duv[1], mat3(tt, bb, nn), view_axis, frame_at);
+}

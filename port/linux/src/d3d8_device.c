@@ -978,6 +978,22 @@ void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned lo
 		xgpu_backend_world_rt_textures((struct xgpu_backend_rt_texture const *)textures, count);
 }
 
+_Static_assert(sizeof(struct world_rt_material_eval) == sizeof(struct xgpu_world_rt_material_eval) &&
+	sizeof(struct world_rt_material_frame) == sizeof(struct xgpu_world_rt_material_frame) &&
+	WORLD_RT_EVAL_MAPS == XGPU_WORLD_RT_EVAL_MAPS, "the materials' evaluations");
+
+void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_material_evals((struct xgpu_world_rt_material_eval const *)evals, count);
+}
+
+void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_material_frame((struct xgpu_world_rt_material_frame const *)frames, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)

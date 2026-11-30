@@ -1275,6 +1275,37 @@ void xgpu_backend_world_ao_mesh(unsigned long id, unsigned long count, const flo
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+/* (WORLD_AO_MESH, id 0) count records of size bytes each of a kind */
+static void world_rt_records(const void *records, unsigned long count, uint32_t each, uint32_t kind)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !records || !count)
+		return;
+	if (count > XGPU_WORLD_RT_MATERIALS)
+		count = XGPU_WORLD_RT_MATERIALS;
+	size = (uint32_t)count * each;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
+	record_body->id = 0;
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, records, size);
+	record_body->kind = kind;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count)
+{
+	world_rt_records(evals, count, (uint32_t)sizeof(*evals), XGPU_WORLD_AO_MESH_MATERIALS);
+}
+
+void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count)
+{
+	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME);
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)
