@@ -6459,8 +6459,25 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		/* (display.rt_bounce: the dynamic lights' bounced light, from the
 		pre-pass's inputs: xgpu_vulkan_gi.c; HALO_LT_E1, the flashlight's
 		traced direct light in its place: xgpu_vulkan_lt.c) */
-		if (!xgpu_vulkan_lt_draw(prepass.inputs, &record->pass, lights_cells, &lights_block))
-			xgpu_vulkan_rt_bounce_draw(prepass.inputs, &record->pass);
+		{
+			/* (M7: no lights' cells yet (a stream's first frames, before the
+			game's lights first came): the frame has no dynamic lights, its
+			cells as at the stream's start (zero, as lights_restart uploads
+			them), so that the pass still draws this frame's light (the suns,
+			the sky, the level's emitters, the bounce) and the compose has it,
+			never a frame without its structure) */
+			static unsigned char *no_lights;
+			const unsigned char *cells = lights_cells;
+
+			if (!cells && xgpu_vulkan_lt_mode())
+			{
+				if (!no_lights)
+					no_lights = calloc(1, DYNAMIC_LIGHTS_CELLS_SIZE);
+				cells = no_lights;
+			}
+			if (!xgpu_vulkan_lt_draw(prepass.inputs, &record->pass, cells, &lights_block))
+				xgpu_vulkan_rt_bounce_draw(prepass.inputs, &record->pass);
+		}
 		/* (the surfaces' walk, played next, from the pre-pass's depth) */
 		if (prepass.primed_depth)
 			prepass_prime_end(record->replay);
