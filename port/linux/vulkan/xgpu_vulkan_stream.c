@@ -5806,7 +5806,11 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
-	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr);
+	/* (paper white's nits: the encoding's units' (scRGB's 1.0 80 cd/m^2, PQ's
+	1.0 10000); an SDR frame's, BT.1886's reference white) */
+	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr,
+		frame.output == XGPU_HDR_OUTPUT_SDR ? XGPU_HDR_CAMERA_WHITE_NITS :
+		frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f));
 	/* (the stream's targets again: the same, so that the pass goes on) */
 	targets_bind();
 }
