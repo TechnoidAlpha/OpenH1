@@ -9,11 +9,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run
 
-CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'safe', 'ring-spot']
+CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'safe', 'ring-spot']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
-             'royale_insertion_landed', 'royale_insertion_safe_area', 'royale_insertion_redeploy_point',
-             'royale_insertion_ring_spot']
+             'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_safe_area',
+             'royale_insertion_redeploy_point', 'royale_insertion_ring_spot']
 CONTROLS = [
     # (no margin: the Pelicans start over the island)
     ('line_box2d(cx, cy, dx, dy, bounds, ROYALE_INSERTION_PATH_MARGIN, &t0, &t1)',
@@ -25,6 +25,11 @@ CONTROLS = [
     # (no settling: a brush of a ledge on the way down ends the fall and its immunity)
     ('return ticks_falling > ROYALE_INSERTION_LANDING_GRACE_TICKS && ground_ticks >= ROYALE_INSERTION_SETTLE_TICKS;',
      'return ticks_falling > ROYALE_INSERTION_LANDING_GRACE_TICKS && ground_ticks > 0;', 'landed'),
+    # (Glassed's: a settled stand on a canopy taken for the ground)
+    ('(on_structure || ground_ticks >= ROYALE_INSERTION_PERCHED_TICKS ||', '(TRUE ||', 'landed-ground'),
+    # (Glassed's: no way off a canopy that is never left: falling, and immune, for good)
+    ('(on_structure || ground_ticks >= ROYALE_INSERTION_PERCHED_TICKS ||\n\t\tticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS)',
+     '(on_structure)', 'landed-ground'),
     # (the beam's side read backwards: redeploys into the glass)
     ('case ROYALE_SIDE_NORTH: safe->maximum.y = bounds->maximum.y - size_y * fraction;',
      'case ROYALE_SIDE_NORTH: safe->minimum.y = bounds->minimum.y + size_y * fraction;', 'safe'),

@@ -27,6 +27,7 @@ Who does what:
 #include "objects/damage.h"
 #include "objects/damage_effect_definitions.h"
 #include "objects/objects.h"
+#include "physics/collisions.h"
 #include "scenario/scenario.h"
 #include "cache/cache_files.h"
 #include "tag_files/tag_files.h"
@@ -61,6 +62,10 @@ damage) and dust (the biped's jump-land material effect, about the feet) */
 /* (bipeds.c's _material_effect_biped_jump_land) */
 #define MATERIAL_EFFECT_BIPED_JUMP_LAND 5
 #define INSERTION_SEED_SALT 0x52594C45UL
+/* (Glassed's) the level's own ground under a falling player's feet: looked
+for from this far above their origin to this far below it */
+#define INSERTION_GROUND_ABOVE 0.4f
+#define INSERTION_GROUND_BELOW 0.6f
 
 /* the head of game globals' falling damage block (bipeds.c's
 struct game_globals_falling_damage) */
@@ -92,6 +97,7 @@ struct insertion_player
 	boolean falling;
 	long falling_ticks;
 	long ground_ticks; /* on the ground without a break */
+	boolean perched; /* (Glassed's) settled on an object, not the level's ground, logged once a fall */
 	boolean impact_shown;
 	long unit_index; /* the unit falling */
 	/* the unit this machine saw land, until the host's state says it is
@@ -326,6 +332,13 @@ boolean royale_insertion_landed(long ticks_falling, long ground_ticks)
 	return ticks_falling > ROYALE_INSERTION_LANDING_GRACE_TICKS && ground_ticks >= ROYALE_INSERTION_SETTLE_TICKS;
 }
 
+boolean royale_insertion_landed_on_ground(long ticks_falling, long ground_ticks, boolean on_structure)
+{
+	return royale_insertion_landed(ticks_falling, ground_ticks) &&
+		(on_structure || ground_ticks >= ROYALE_INSERTION_PERCHED_TICKS ||
+		ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS);
+}
+
 void royale_insertion_safe_area(struct royale_bounds const *bounds, short side, real target_fraction,
 	struct royale_bounds *safe)
 {
@@ -472,6 +485,7 @@ static void insertion_fall_begin(long player_index, long unit_index)
 	state->falling = TRUE;
 	state->falling_ticks = 0;
 	state->ground_ticks = 0;
+	state->perched = FALSE;
 	state->impact_shown = FALSE;
 	state->unit_index = unit_index;
 	state->jump_requested = FALSE;
@@ -867,6 +881,24 @@ static void insertion_landing_impact(long player_index, long unit_index)
 	}
 }
 
+/* (Glassed's) whether a unit stands on the level's own ground (its
+structure), not on an object: a tree's canopy holds a player long enough to
+settle, and they walk or slide off it to a fall that kills */
+static boolean insertion_on_structure(long unit_index)
+{
+	struct collision_result collision;
+	real_point3d start;
+	real_vector3d down;
+
+	object_get_origin(unit_index, &start);
+	start.z += INSERTION_GROUND_ABOVE;
+	down.i = 0.0f;
+	down.j = 0.0f;
+	down.k = -(INSERTION_GROUND_ABOVE + INSERTION_GROUND_BELOW);
+	return collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+		&start, &down, NONE, &collision) && collision.type == _collision_result_structure;
+}
+
 /* every machine's falling players: steering, the immunity, the landing */
 static void insertion_fall(void)
 {
@@ -879,6 +911,7 @@ static void insertion_fall(void)
 		struct insertion_player *state = insertion_player_get(iterator.datum_index);
 		struct biped_datum *biped;
 		boolean airborne;
+		boolean landed;
 
 		if (!state)
 			continue;
@@ -892,6 +925,7 @@ static void insertion_fall(void)
 			state->falling = TRUE;
 			state->falling_ticks = 0;
 			state->ground_ticks = 0;
+			state->perched = FALSE;
 			state->impact_shown = FALSE;
 			state->unit_index = player->unit_index;
 		}
@@ -919,7 +953,24 @@ static void insertion_fall(void)
 			state->impact_shown = TRUE;
 			insertion_landing_impact(iterator.datum_index, state->unit_index);
 		}
-		if (royale_insertion_landed(state->falling_ticks, state->ground_ticks))
+		landed = royale_insertion_landed(state->falling_ticks, state->ground_ticks);
+		/* (Glassed's: only on the level's own ground; settled on an object
+		they stay falling, and immune, until they come off it, stand there
+		too long or the fall passes its limit) */
+		if (landed && royale_glassed())
+		{
+			boolean on_structure = insertion_on_structure(state->unit_index);
+
+			landed = royale_insertion_landed_on_ground(state->falling_ticks, state->ground_ticks, on_structure);
+			if (!on_structure && !state->perched && insertion_authority())
+			{
+				state->perched = TRUE;
+				platform_log("royale insertion: slot %ld stands on an object at (%.1f, %.1f, %.1f), still falling, "
+					"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index), biped->object.position.x,
+					biped->object.position.y, biped->object.position.z, royale_match_time());
+			}
+		}
+		if (landed)
 		{
 			insertion_set_falling_immunity(state->unit_index, FALSE);
 			state->falling = FALSE;

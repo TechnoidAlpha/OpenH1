@@ -50,6 +50,11 @@ enum
 	/* ticks on the ground without a break that end a fall (a ledge or a tree
 	brushed on the way down does not) */
 	ROYALE_INSERTION_SETTLE_TICKS = 10,
+	/* (Glassed's) ticks standing on an object (a tree's canopy, a rock)
+	without a break that end a fall anyway, and ticks of a fall after which
+	any settled stand ends it: no one is kept falling and immune for good */
+	ROYALE_INSERTION_PERCHED_TICKS = 300,
+	ROYALE_INSERTION_FALL_LIMIT_TICKS = 900,
 };
 
 /* the Pelican's speed (world units a second) when the path gives none, and
@@ -104,6 +109,10 @@ void royale_insertion_air_control(real_vector3d *velocity, real throttle_forward
 /* whether a falling player has landed: the ticks since the jump past
 the grace, and on the ground for the settle ticks without a break */
 boolean royale_insertion_landed(long ticks_falling, long ground_ticks);
+/* (Glassed's) the same, standing on the level's own ground (its structure);
+on an object only after the perched ticks, or once the fall is past its
+limit */
+boolean royale_insertion_landed_on_ground(long ticks_falling, long ground_ticks, boolean on_structure);
 /* the safe area: the play area less the part the beam has glassed or will by
 the current stage's end (side NONE: all of it) */
 void royale_insertion_safe_area(struct royale_bounds const *bounds, short side, real target_fraction,

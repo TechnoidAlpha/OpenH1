@@ -183,6 +183,28 @@ static void case_landed(void)
 	CHECK(royale_insertion_landed(200, ROYALE_INSERTION_SETTLE_TICKS), "not landed on the ground");
 }
 
+/* (Glassed's landing) only on the level's own ground: settled on a tree's
+canopy still falling, and immune; on it too long, or a fall past its limit,
+landed anyway */
+static void case_landed_ground(void)
+{
+	CHECK(royale_insertion_landed_on_ground(200, ROYALE_INSERTION_SETTLE_TICKS, TRUE), "not landed on the ground");
+	CHECK(!royale_insertion_landed_on_ground(200, ROYALE_INSERTION_SETTLE_TICKS, FALSE), "landed on a canopy");
+	CHECK(!royale_insertion_landed_on_ground(200, ROYALE_INSERTION_PERCHED_TICKS - 1, FALSE),
+		"landed on a canopy before the perched ticks");
+	CHECK(royale_insertion_landed_on_ground(200, ROYALE_INSERTION_PERCHED_TICKS, FALSE),
+		"kept falling on a canopy for good");
+	CHECK(!royale_insertion_landed_on_ground(ROYALE_INSERTION_FALL_LIMIT_TICKS - 1, ROYALE_INSERTION_SETTLE_TICKS, FALSE),
+		"landed on a canopy before the fall's limit");
+	CHECK(royale_insertion_landed_on_ground(ROYALE_INSERTION_FALL_LIMIT_TICKS, ROYALE_INSERTION_SETTLE_TICKS, FALSE),
+		"kept falling past the fall's limit");
+	/* (the ground's own rule still: not in the air, nor brushing it) */
+	CHECK(!royale_insertion_landed_on_ground(200, 0, TRUE), "landed in the air");
+	CHECK(!royale_insertion_landed_on_ground(200, 1, TRUE), "landed brushing the ground");
+	CHECK(!royale_insertion_landed_on_ground(ROYALE_INSERTION_FALL_LIMIT_TICKS, 0, FALSE),
+		"landed in the air past the fall's limit");
+}
+
 /* the safe area: what the beam has not reached, and redeploys inside it */
 static void case_safe(void)
 {
@@ -253,6 +275,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "window")) case_window();
 	else if (!strcmp(name, "air")) case_air();
 	else if (!strcmp(name, "landed")) case_landed();
+	else if (!strcmp(name, "landed-ground")) case_landed_ground();
 	else if (!strcmp(name, "safe")) case_safe();
 	else if (!strcmp(name, "ring-spot")) case_ring_spot();
 	else
