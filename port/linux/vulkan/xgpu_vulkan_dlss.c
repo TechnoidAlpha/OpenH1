@@ -1217,6 +1217,16 @@ void xgpu_vulkan_dlss_gpu(uint32_t vendor)
 	rr_gpu_vendor = vendor;
 }
 
+/* why an NVIDIA GPU has no Ray Reconstruction (xgpu_vulkan_dlss_lt_selected's
+warning, xgpu_vulkan_dlss_lt_denoiser's) */
+static const char *lt_why_not(void)
+{
+	return !dlss.calls ? "the DLSS add-on is not installed" : !dlss.ready ? "NGX did not start: the GPU or its driver" :
+		dlss.calls->abi < 2 ? "the DLSS add-on is older" : !dlss.rr_ready ?
+		"the GPU (RTX 20 series or newer), its driver (580 or newer) or the add-on's runtime" :
+		"its guide pack could not be made";
+}
+
 int xgpu_vulkan_dlss_lt_selected(void)
 {
 	if (!dlss.lt_selected)
@@ -1230,15 +1240,25 @@ int xgpu_vulkan_dlss_lt_selected(void)
 				"Reconstruction (runtime %s); our denoiser not run", dlss.rr_version);
 		else if (rr_gpu_vendor == 0x10de)
 			host_logf(HOST_LOG_WARN, "vulkan: ray-traced lighting: this NVIDIA GPU has no DLSS Ray Reconstruction "
-				"(%s): our denoiser", !dlss.calls ? "the DLSS add-on is not installed" : !dlss.ready ?
-				"NGX did not start: the GPU or its driver" : dlss.calls->abi < 2 ? "the DLSS add-on is older" :
-				!dlss.rr_ready ? "the GPU (RTX 20 series or newer), its driver (580 or newer) or the add-on's runtime" :
-				"its guide pack could not be made");
+				"(%s): our denoiser", lt_why_not());
 		else
 			host_logf(HOST_LOG_INFO, "vulkan: ray-traced lighting: GPU vendor 0x%04x has no vendor ray denoiser "
 				"here: our denoiser", (unsigned)rr_gpu_vendor);
 	}
 	return dlss.lt_selected > 0;
+}
+
+const char *xgpu_vulkan_dlss_lt_denoiser(void)
+{
+	static char said[256];
+
+	if (xgpu_vulkan_dlss_lt_selected())
+		snprintf(said, sizeof(said), "rr");
+	else if (rr_gpu_vendor == 0x10de)
+		snprintf(said, sizeof(said), "ours: this NVIDIA GPU has no DLSS Ray Reconstruction (%s)", lt_why_not());
+	else
+		snprintf(said, sizeof(said), "ours: GPU vendor 0x%04x has no vendor ray denoiser here", (unsigned)rr_gpu_vendor);
+	return said;
 }
 
 void xgpu_vulkan_dlss_lt_frame(const struct xgpu_vulkan_dlss_lt_frame *frame)

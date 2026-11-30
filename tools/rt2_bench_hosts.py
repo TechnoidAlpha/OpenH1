@@ -66,6 +66,30 @@ MIN_FREE_GB = {"5900x": 60, "omarchy": 60, "bosgame": 15}
 MAX_SHARED_GB = {"5900x": 40, "omarchy": 40, "bosgame": 12}
 RECENT_SECONDS = 3600  # (a recording used within this is never collected)
 
+# the denoiser: a recording made with DLSS Ray Reconstruction is replayed with it, never with ours (rt2_bench.py's
+# denoiser_checked; a replay of a build without the DLSS add-on fell back to ours silently and was watched as RR)
+RR_SAID = "denoised and upscaled by NVIDIA DLSS Ray Reconstruction"  # (the game's log: xgpu_vulkan_dlss.c)
+DENOISER_ENV = "HALO_REPLAY_DENOISER"  # (the replay refuses to start on another: host_render_replay.c)
+
+
+def denoiser_env(recorded):
+    """the replay's own setting for a recording whose game drew with the recorded denoiser ("rr" or None)"""
+    return [f"{DENOISER_ENV}=rr"] if recorded == "rr" else []
+
+
+def denoiser_refusal(wanted, info):
+    """why a replay (its info reply) may not draw a recording whose game drew with the wanted denoiser (None: it
+    may): a recording made with Ray Reconstruction needs a replay with it, never a silent fallback to ours"""
+    if wanted != "rr":
+        return None
+    have = info.get("denoiser")
+    if have is None:
+        return ("the recording was made with DLSS Ray Reconstruction; this replay does not say its denoiser "
+                f"(built before it did, or it did not start: {info.get('error', 'no denoiser in its info')})")
+    if have != "rr":
+        return f"the recording was made with DLSS Ray Reconstruction; this replay has {have}"
+    return None
+
 # what leaves a recording valid: the replay side (downstream of the recorder) and the game's known non-render areas.
 # Every other file keys a recording, so a file nobody listed (a new render file among them) re-keys by default.
 NOT_RENDER_SIDE = (

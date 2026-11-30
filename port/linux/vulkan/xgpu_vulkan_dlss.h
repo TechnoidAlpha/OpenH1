@@ -207,6 +207,10 @@ Chosen by the GPU, said once (on NVIDIA without it, why): every other GPU
 keeps our denoiser. Then the light pass draws its 1 spp with no history and
 no denoiser of ours, and hands its frame to xgpu_vulkan_dlss_lt_frame */
 int xgpu_vulkan_dlss_lt_selected(void);
+/* the ray-traced lighting's denoiser by name: "rr" (Ray Reconstruction), or
+"ours: <why not Ray Reconstruction>" (the replay's info and its first line,
+tools/rt2_bench.py's check against a recording made with it) */
+const char *xgpu_vulkan_dlss_lt_denoiser(void);
 /* the light pass's frame, its G-buffer at the lit picture's pixels: the
 pre-pass's inputs and C1 guides (xgpu_spirv.h: the shaded normal, the
 roughness, the motion), the material pass's diffuse and specular albedo

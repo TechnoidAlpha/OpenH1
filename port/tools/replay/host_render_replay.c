@@ -3353,6 +3353,12 @@ static void serve_info(struct text *text)
 			"\"as_recorded\":%u}", unit.build ? "true" : "false", unit.rebuilt, unit.same, unit.differ, unit.first_differ,
 			unit.as_recorded);
 	}
+	/* (the light pass's denoiser: "rr" or "ours: <why>") */
+	if (platform->denoiser)
+	{
+		TEXT(text, ",\"denoiser\":");
+		text_string(text, platform->denoiser());
+	}
 	/* (what this service does: the requests beyond version 1's, and what a
 	backend may lack) */
 	TEXT(text, ",\"capabilities\":[\"frame\",\"draws\",\"thumbs\"");
@@ -5893,6 +5899,20 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 		{
 			fprintf(stderr, "halo_replay: no %s device\n", platform->backend);
 			return 2;
+		}
+		/* (the light pass's denoiser said, and refused where the caller
+		asks for another: HALO_REPLAY_DENOISER) */
+		if (platform->denoiser)
+		{
+			const char *denoiser = platform->denoiser(), *wanted = getenv("HALO_REPLAY_DENOISER");
+
+			fprintf(stderr, "halo_replay: denoiser: %s\n", denoiser);
+			if (wanted && *wanted && strncmp(denoiser, wanted, strlen(wanted)))
+			{
+				fprintf(stderr, "halo_replay: error: the recording asks for the %s denoiser (HALO_REPLAY_DENOISER), "
+					"this replay has %s\n", wanted, denoiser);
+				return 6;
+			}
 		}
 	}
 	outer_install();
