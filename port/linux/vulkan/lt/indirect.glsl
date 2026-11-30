@@ -916,15 +916,15 @@ vec4 specular_main(ivec2 pixel)
     {
         uint material = texelFetch(guides, pixel, 0).z;
         // (the structure's and the pre-pass's models' alike: each reads the pass's reflection at its own pixel, as it
-        // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced, the first-person weapon among them; a model
-        // the pre-pass did not draw (a forward receiver: a blended pass) traces its own mirror ray)
+        // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced, the first-person weapon among them; a
+        // model the pre-pass did not draw (a forward receiver: a blended pass) traces its own mirror ray)
         if (((material >> 24) & 255u) == 0u)
             return vec4(0.0, 0.0, 0.0, -1.0);
         uint byte = (material >> 16) & 255u;
         normal = dot(shaded, v) > 0.0 ? shaded : n;
-        // (only where the surface has a specular lobe. The first-person weapon is not in the scene, so the eye's ray finds
-        // the world behind it, not the weapon: its lobe is its guides' (the cube flag above), its strength the material
-        // pass's specular albedo, which the compose applies, M3)
+        // (only where the surface has a specular lobe. The first-person weapon is not in the scene, so the eye's ray
+        // finds the world behind it, not the weapon: its lobe is its guides' (the cube flag above), its strength the
+        // material pass's specular albedo, which the compose applies, M3)
         float derived = -1.0;
         if (!first_person(owner) && !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
             return vec4(0.0, 0.0, 0.0, -1.0);
@@ -932,9 +932,10 @@ vec4 specular_main(ivec2 pixel)
         // in), else its shader's data's at the hit (the same functions), else none known: no lobe, 1)
         roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
         uint hs = seed(pixel, 17u);
-        // (the lobe widened by how much the shaded normal turns within the pixel (its neighbours' in the guides): a bump
-        // map finer than a far pixel, grazing sand, gave a sun's highlight pixel by pixel that crawled as the eye moved, a
-        // hatch; the normal's variance there added to alpha^2, Kaplanyan et al.'s specular antialiasing, at most 0.18)
+        // (the lobe widened by how much the shaded normal turns within the pixel (its neighbours' in the guides): a
+        // bump map finer than a far pixel, grazing sand, gave a sun's highlight pixel by pixel that crawled as the eye
+        // moved, a hatch; the normal's variance there added to alpha^2, Kaplanyan et al.'s specular antialiasing, at
+        // most 0.18)
         float alpha2 = roughness * roughness * roughness * roughness;
         {
             vec3 nx = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(1, 0), pass.corners.zw - 1), 0).x));
