@@ -67,7 +67,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_material_draw_spirv", "material_draw.frag", []),
            ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"]),
            # (the light applied once, M3: xgpu_vulkan_lt.c's xgpu_vulkan_lt_compose)
-           ("lt_compose_spirv", "compose.frag", [])]
+           ("lt_compose_spirv", "compose.frag", []),
+           # (the sky map: xgpu_vulkan_lt_sky.c)
+           ("lt_sky_spirv", "sky.frag", [])]
 
 
 def kernel_name(source: str, defines=()) -> str:

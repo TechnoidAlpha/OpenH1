@@ -318,6 +318,9 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
     uint words[];
 } table;
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+// (the sky map: the sky the game draws, what a reflection's ray that leaves the scene sees, xgpu_vulkan_lt_sky.c)
+#define SKY_MAP
+#include "sky.glsl"
 
 layout(location = 0) out vec4 result;
 #ifdef LT_INDIRECT

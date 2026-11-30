@@ -597,6 +597,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
 		/* (the light applied once: xgpu_vulkan_lt_compose) */
 		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
+		/* (the sky map: xgpu_vulkan_lt_sky.c) */
+		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
@@ -3166,6 +3168,7 @@ static void lt_prepare(int mode)
 	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
 	(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 0));
 	lt.di_prepared = di;
+	xgpu_vulkan_lt_sky_prepare();
 	/* (with the guides: DLSS Ray Reconstruction's, the guide views') */
 	if (lt.guides_on)
 		(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 1));
@@ -3251,6 +3254,9 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			"no ray tracing";
 		return 1;
 	}
+	/* (the visible sky's map, from its draws this frame: before every
+	kernel that reads it) */
+	xgpu_vulkan_lt_sky_frame();
 	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)
