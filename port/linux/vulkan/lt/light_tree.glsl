@@ -11,6 +11,9 @@
 // - TREE_BUILD: the tree's shape from the sorted codes (Karras, "Maximizing Parallelism in the Construction of BVHs,
 //   Octrees, and k-d Trees", 2012): internal node i (node N + i) splits its range where the codes' common prefix
 //   ends; each node's children and its children's parent; the header;
+// - TREE_MATERIALS (every frame, before the leaves): each emitting shader's normalization (its list's triangles of
+//   one material together, xgpu_vulkan_rt_emitters' ranges): sum A lum(I) over sum A lum(E) of its triangles that
+//   have an intensity, kept in the tree's material table (TREE_MATERIAL_TABLE + material);
 // - TREE_LEAVES (every frame): each leaf's triangle's power from its material's emission (lt/material.glsl's
 //   evaluation at the triangle's middle, over the triangle's own footprint: the map's level whose texel covers it, so
 //   its mean), pi x area x the emission's luminance (one-sided: a Lambertian emitter's exitance), its box, and its
@@ -23,8 +26,9 @@
 // its triangle, its material, its shader's intensity: rgb, the radiance of its self-illumination pattern's mean).
 //
 // An emitter's radiance (the one unit, as every light's): its material's evaluated emission there, the
-// self-illumination map's pattern and colour, normalized over the map (its mean: the evaluation at every map's last
-// level), by its shader's intensity: L(x) = E(x) x lum(I) / lum(mean E). A self-illumination map is display-referred
+// self-illumination map's pattern and colour, normalized over the shader's surface (the area-weighted mean of its
+// triangles' emission), by its shader's intensity: L(x) = E(x) x lum(I) / lum(mean E), so the shader's surface
+// sends exactly the light its intensity gives it (sum A lum(L) = sum A lum(I)), the pattern deciding where. A self-illumination map is display-referred
 // (capped at white: a lamp's pattern and colour, not its intensity); the shader's radiosity power and colour of
 // emitted light are the designer's physical intensity for it, what the lightmap was baked with (an emissive texture
 // times an emissive intensity, as physically based engines author emitters). The intensity is the rule's radiance
@@ -53,6 +57,7 @@ layout(set = 4, binding = 3, std430) coherent buffer LightTree
 #define TREE_BUILD 2
 #define TREE_LEAVES 3
 #define TREE_REFIT 4
+#define TREE_MATERIALS 5
 #define TREE_HEADER 64u
 #define TREE_NONE 0xFFFFFFFFu
 #define TREE_NODE_WORDS 16u
@@ -306,6 +311,12 @@ uint tree_code_word(uint half_index, uint i)
     return TREE_HEADER + half_index * 2u * tree_padded() + 2u * i;
 }
 
+// the tree's material table: a float a material, after the nodes (2N of them)
+uint tree_material_slot(uint material)
+{
+    return TREE_HEADER + 4u * tree_padded() + 2u * tree_count() * TREE_NODE_WORDS + material;
+}
+
 uint tree_node(uint node)
 {
     return TREE_HEADER + 4u * tree_padded() + node * TREE_NODE_WORDS;
@@ -454,12 +465,10 @@ void tree_build(uint index)
         ltree.words[at + 14u] = TREE_NONE;
 }
 
-void tree_leaf(uint i)
+// an emitter's triangle: its area (twice it in twice), its lit side's normal, its material's emission over the
+// triangle (the maps' level whose texel covers it, the triangle's own coordinates' extent: the mean over it)
+Material tree_emitter_emission(uint emitter, out float twice, out vec3 normal)
 {
-    uint n = tree_count();
-    if (i >= n)
-        return;
-    uint emitter = ltree.words[tree_code_word(ltree.words[2], i) + 1u];
     uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
     uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u], material = table.words[entry + 11u];
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
@@ -474,8 +483,8 @@ void tree_leaf(uint i)
         vertex_normal += unfold(unpackSnorm2x16(table.words[first + 2u]));
     }
     vec3 cross_ab = cross(b - a, c - a);
-    float twice = length(cross_ab);
-    vec3 normal = twice > 0.0 ? cross_ab / twice : vec3(0.0, 0.0, 1.0);
+    twice = length(cross_ab);
+    normal = twice > 0.0 ? cross_ab / twice : vec3(0.0, 0.0, 1.0);
     // (the side it lights: its vertices' normals', the side its shader draws)
     if (dot(normal, vertex_normal) < 0.0)
         normal = -normal;
@@ -483,17 +492,54 @@ void tree_leaf(uint i)
     float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
     t = vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x);
     bt = vec3(fc, sz + normal.y * normal.y * fa, -normal.y);
-    // (its emission over the triangle: the maps' level whose texel covers it, the triangle's own coordinates' extent)
-    Material m = material_environment(material, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0],
+    return material_environment(material, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0],
         mat3(t, bt, normal), -normal, pass.owners.y);
-    // (the pattern's mean over its map: every map at the level whose texel is its whole texture, a footprint of one
-    // repeat of the coordinates each way: its average)
-    Material whole = material_environment(material, (uv[0] + uv[1] + uv[2]) / 3.0, vec2(1.0, 0.0), vec2(0.0, 1.0),
-        mat3(t, bt, normal), -normal, pass.owners.y);
-    vec3 given = vec3(uintBitsToFloat(table.words[entry + 12u]), uintBitsToFloat(table.words[entry + 13u]),
+}
+
+// an emitter's shader's intensity, the list's (rgb)
+vec3 tree_given(uint emitter)
+{
+    uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
+    return vec3(uintBitsToFloat(table.words[entry + 12u]), uintBitsToFloat(table.words[entry + 13u]),
         uintBitsToFloat(table.words[entry + 14u]));
-    float mean = whole.known ? luminance_of(whole.emission) : 0.0;
-    float intensity = mean > 0.0 ? luminance_of(given) / mean : 0.0;
+}
+
+// TREE_MATERIALS' item: the list's material range r (after the entries: material, first, count)
+void tree_material(uint r)
+{
+    uint list = tree_list(), ranges = list + 8u + tree_count() * TREE_EMITTER_WORDS;
+    if (r >= table.words[list + 7u])
+        return;
+    uint material = table.words[ranges + r * 3u], first = table.words[ranges + r * 3u + 1u],
+        count = table.words[ranges + r * 3u + 2u];
+    float given = 0.0, emitted = 0.0;
+    for (uint k = 0u; k < count; k++)
+    {
+        float intensity = luminance_of(tree_given(first + k));
+        if (!(intensity > 0.0))
+            continue;
+        float twice;
+        vec3 normal;
+        Material m = tree_emitter_emission(first + k, twice, normal);
+        given += twice * intensity;
+        emitted += m.known ? twice * luminance_of(m.emission) : 0.0;
+    }
+    tree_set(tree_material_slot(material), emitted > 0.0 ? given / emitted : 0.0);
+}
+
+void tree_leaf(uint i)
+{
+    uint n = tree_count();
+    if (i >= n)
+        return;
+    uint emitter = ltree.words[tree_code_word(ltree.words[2], i) + 1u];
+    uint material = table.words[tree_list() + 8u + emitter * TREE_EMITTER_WORDS + 11u];
+    vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
+    float twice;
+    vec3 normal;
+    Material m = tree_emitter_emission(emitter, twice, normal);
+    // (its shader's: sum A lum(I) / sum A lum(E) over its surface, TREE_MATERIALS')
+    float intensity = tree_float(tree_material_slot(material));
     // (its power: pi x area x its radiance's mean over the triangle, never 0 for a triangle that can emit: the
     // evaluation's combiners are not linear, so a point can glow where the triangle's mean is dark, and a leaf the
     // tree never draws would lose that light; the floor keeps its chance above 0, the estimator unbiased)
@@ -508,7 +554,7 @@ void tree_leaf(uint i)
     tree_set(at + 11u, 0.5 * TREE_PI);
     ltree.words[at + 12u] = emitter;
     ltree.words[at + 13u] = TREE_NONE;
-    // (a leaf's word 15, which only an internal node's refit uses: its intensity over its pattern's mean)
+    // (a leaf's word 15, which only an internal node's refit uses: its shader's intensity over its pattern's mean)
     tree_set(at + 15u, intensity);
 }
 
@@ -607,5 +653,7 @@ void tree_main(ivec2 pixel)
         tree_leaf(i);
     else if (mode == TREE_REFIT)
         tree_refit(i);
+    else if (mode == TREE_MATERIALS)
+        tree_material(i);
 }
 #endif

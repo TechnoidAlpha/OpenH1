@@ -1258,6 +1258,20 @@ void xgpu_vulkan_rt_emitter_intensity(int emitter, const float radiance[3])
 	rt_hit_write(rt.emitters_at + 8u + (uint32_t)emitter * RT_EMITTER_WORDS + 12u, radiance, 3);
 }
 
+/* the list's entries by their material, then their mesh and triangle (the same order every time) */
+static int rt_emitters_by_material(const void *a, const void *b)
+{
+	const uint32_t *x = a, *y = b;
+	int field;
+
+	for (field = 11; field >= 9; field--)
+	{
+		if (x[field] != y[field])
+			return x[field] < y[field] ? -1 : 1;
+	}
+	return 0;
+}
+
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 {
 	uint64_t signature = 0xcbf29ce484222325ull;
@@ -1288,7 +1302,8 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		*count = rt.emitters_count;
 		return rt.emitters_generation;
 	}
-	/* (counted, then written: 8 words, then RT_EMITTER_WORDS an emitter, lt/light_tree.glsl's
+	/* (counted, then written, a material's together: 8 words, then RT_EMITTER_WORDS an emitter, then each
+	material's range (material, first, count; header word 7 their number), lt/light_tree.glsl's
 	form: every triangle of the structure whose material's evaluation can
 	emit, an environment shader's with its self-illumination) */
 	for (pass = 0; pass < 2; pass++)
@@ -1345,12 +1360,34 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		}
 		if (!pass)
 		{
-			list = rt_hit_room(8u + total * RT_EMITTER_WORDS);
+			list = rt_hit_room(8u + total * RT_EMITTER_WORDS + 3u * total);
 			if (!list)
 				return 0;
 		}
 	}
 	written = written < total ? written : total;
+	/* (a material's emitters together, and each material's range after
+	them: the shader's normalization, lt/light_tree.glsl's TREE_MATERIALS) */
+	{
+		uint32_t *entries = rt.hit_words + list + 8u, ranges = 0, first;
+
+		qsort(entries, written, RT_EMITTER_WORDS * 4u, rt_emitters_by_material);
+		memcpy((uint32_t *)rt.hit_buffer.mapped + list + 8u, entries, (size_t)written * RT_EMITTER_WORDS * 4u);
+		for (first = 0; first < written;)
+		{
+			uint32_t end = first, range[3];
+
+			while (end < written && entries[end * RT_EMITTER_WORDS + 11u] == entries[first * RT_EMITTER_WORDS + 11u])
+				end++;
+			range[0] = entries[first * RT_EMITTER_WORDS + 11u];
+			range[1] = first;
+			range[2] = end - first;
+			rt_hit_write(list + 8u + written * RT_EMITTER_WORDS + ranges * 3u, range, 3);
+			ranges++;
+			first = end;
+		}
+		header[7] = ranges;
+	}
 	for (axis = 0; axis < 3; axis++)
 	{
 		size[axis] = written ? high[axis] - low[axis] : 0.0f;
@@ -1360,7 +1397,6 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	header[0] = written;
 	memcpy(header + 1, low, sizeof(low));
 	memcpy(header + 4, size, sizeof(size));
-	header[7] = 0;
 	rt_hit_write(list, header, 8);
 	/* (the list's emitters by their middles' x) */
 	free(rt.emitters_by_x);

@@ -95,6 +95,7 @@ GRID, GRID_COPY) */
 #define INDIRECT_TREE_BUILD 2u
 #define INDIRECT_TREE_LEAVES 3u
 #define INDIRECT_TREE_REFIT 4u
+#define INDIRECT_TREE_MATERIALS 5u
 /* (the tree's header's words, a node's, the draws' texels a row:
 lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 #define INDIRECT_TREE_HEADER 64u
@@ -544,7 +545,9 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		return;
 	while (padded < count)
 		padded *= 2;
-	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count) * 4u;
+	/* (the header, the codes' halves, the nodes, the material table) */
+	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count +
+		XGPU_WORLD_RT_MATERIALS) * 4u;
 	if (!xgpu_vulkan_rt_light_tree(bytes))
 		return;
 	for (index = 0; index < 2; index++)
@@ -573,6 +576,9 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		indirect.tree_bytes = bytes > indirect.tree_bytes ? bytes : indirect.tree_bytes;
 		host_logf(HOST_LOG_INFO, "vulkan: light transport: the light tree built over %u emitters", count);
 	}
+	/* (each shader's normalization, then the leaves by it: at most a range a material) */
+	indirect_tree_pass(frame, parameters, INDIRECT_TREE_MATERIALS, 0, list, padded, 0,
+		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
 	indirect_tree_pass(frame, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
 	indirect_tree_pass(frame, parameters, INDIRECT_TREE_REFIT, 0, list, padded, 0, count);
 }
