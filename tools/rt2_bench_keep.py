@@ -28,6 +28,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -251,7 +252,7 @@ class Kept:
 
     def serve(self, listener):
         signal.signal(signal.SIGTERM,
-                      lambda *_: self.stop("asked to end (to make room for another kept replay, or by hand)"))
+                      lambda *_: self.stop("asked to end (to make room for another kept replay, or by hand: rt2_bench_keep.py release)"))
         listener.settimeout(1)
         self.save()
         try:
@@ -416,10 +417,77 @@ def connect(recording, replay, build, script):
     return 0
 
 
+# ---------- ending kept replays by hand (stop, on the rig; release, from the Mac)
+
+def stop(build="", recording="", wait=60):
+    """the kept replays of build and recording ("": any) asked to end (SIGTERM: an idle one ends at once, its replay
+    quit and the GPU let go; a busy one after the run it serves), waited for; a line each, and 0"""
+    os.makedirs(KEEP, exist_ok=True)
+    asked = []
+    for name in sorted(os.listdir(KEEP)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(KEEP, name)) as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if build and info.get("build") != build or recording and recording not in info.get("recording", ""):
+            continue
+        busy = os.path.exists(os.path.join(KEEP, name[:-5] + ".busy"))
+        try:
+            os.kill(info["pid"], signal.SIGTERM)
+        except (OSError, KeyError):
+            continue
+        asked.append(info)
+        print(f"ending the kept replay {info['key']} ({info.get('build')}, {info.get('recording')})"
+              + (": busy, it ends after the run it serves" if busy else ""), flush=True)
+    deadline = time.time() + wait
+    for info in asked:
+        while time.time() < deadline:
+            try:
+                os.kill(info["pid"], 0)
+            except OSError:
+                print(f"ended {info['key']}", flush=True)
+                break
+            time.sleep(0.5)
+        else:
+            print(f"{info['key']} still running after {wait} s (busy)", flush=True)
+    if not asked:
+        print("no kept replay matched", flush=True)
+    return 0
+
+
+def release(argv):
+    """from the Mac: rt2_bench_keep.py release --host 5900x [--build REF] [--name RECORDING]: stop on the rig"""
+    import argparse
+    import subprocess as sp
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import rt2_clips
+    parser = argparse.ArgumentParser(prog="rt2_bench_keep.py release",
+                                     description="end kept workbench replays on a rig, their GPU memory let go")
+    parser.add_argument("--host", required=True, choices=("omarchy", "5900x"))
+    parser.add_argument("--build", default="", help="only this build's (goat-rig's ref)")
+    parser.add_argument("--name", default="", help="only those of recordings whose path holds this")
+    args = parser.parse_args(argv)
+    with open(os.path.abspath(__file__)) as f:
+        source = base64.b64encode(f.read().encode()).decode()
+    command = " ".join(["python3 -c", shlex.quote("import base64, sys; exec(base64.b64decode(sys.argv.pop(1)))"),
+                        source, "stop", shlex.quote(args.build or "-"), shlex.quote(args.name or "-")])
+    return sp.run(["ssh", "-o", "BatchMode=yes", rt2_clips.rig_target(args.host), "bash -c " + shlex.quote(command)]
+                  ).returncode
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 6 and sys.argv[1] == "connect":
         recording, replay, build, script = sys.argv[2:6]
         if not script.startswith(("set ", "#")):
             script = base64.b64decode(script).decode()  # (rt2_bench.py sends it as base64)
         sys.exit(connect(recording, replay, build, script))
-    sys.exit("usage: rt2_bench_keep.py connect <recording> <replay> <build> <replay script>")
+    if len(sys.argv) == 4 and sys.argv[1] == "stop":
+        sys.exit(stop(*[a if a != "-" else "" for a in sys.argv[2:4]]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "release":
+        sys.exit(release(sys.argv[2:]))
+    sys.exit("usage: rt2_bench_keep.py connect <recording> <replay> <build> <replay script>\n"
+             "       rt2_bench_keep.py release --host 5900x [--build REF] [--name RECORDING]  (from the Mac)\n"
+             "       rt2_bench_keep.py stop <build|-> <recording|->  (on the rig)")

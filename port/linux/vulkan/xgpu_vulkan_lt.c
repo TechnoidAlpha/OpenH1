@@ -4102,6 +4102,13 @@ static void lt_checkpoint_restore(void)
 	(void)lt_shaders();
 	xgpu_vulkan_lt_indirect_settle();
 	xgpu_vulkan_denoise_settle();
+	/* (what those let go of, the pass's whole set after a reload, is only
+	queued to be freed after the submission being recorded; the frames
+	played since without their GPU work submitted nothing, so it is still on
+	the GPU. Freed now, before the set is made again below: otherwise the
+	old set, the kept one and the new one at once, more than 12 GB at 4K,
+	and the device ran out of memory) */
+	xgpu_vulkan_wait(xgpu_vulkan_fence());
 #define X(field) memcpy(&lt.field, &lt_checkpoint.history.field, sizeof(lt.field));
 	LT_HISTORY_FIELDS(X)
 #undef X

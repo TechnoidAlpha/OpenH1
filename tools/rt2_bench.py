@@ -1227,6 +1227,8 @@ class Cache:
 
     def key(self, folder, env, request):
         # (the replay's whole environment, the HDR view included: a result shown another way is another result)
+        if not self.on:
+            return None  # (--no-cache: nothing looked up or kept, no fingerprints)
         return job_key(self.fingerprints[folder], shown_env(env), request)
 
     def place(self, folder, key):

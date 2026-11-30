@@ -9,16 +9,16 @@ Negative control: another replay setting (the HDR view, part of the kept replay'
 
 import json
 import os
-import signal
+import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rt2_bench  # noqa: E402
 import rt2_scorecard  # noqa: E402
 
+KEEP = Path(__file__).resolve().parent / "rt2_bench_keep.py"
 REPLAY = rt2_scorecard.replay_path("master")
 FOLDER = "goat-rig/rt2-bench/rec"
 
@@ -72,12 +72,10 @@ def terms_job(env=(), n=500):
 
 
 def ended(home):
-    for info in (home / "goat-rig/rt2-bench/keep").glob("*.json"):
-        try:
-            os.kill(json.loads(info.read_text())["pid"], signal.SIGTERM)
-        except (OSError, ValueError):
-            pass
-    time.sleep(1.5)
+    """every kept replay ended by hand (rt2_bench_keep.py stop, as release runs it on the rig): its replay quit"""
+    result = subprocess.run([sys.executable, str(KEEP), "stop", "-", "-"], env={**os.environ, "HOME": str(home)},
+                            capture_output=True, text=True, timeout=90)
+    return result.stdout
 
 
 def test_terms_jobs_join_the_kept_replay_and_start_none(tmp_path, monkeypatch):
@@ -100,6 +98,11 @@ def test_terms_jobs_join_the_kept_replay_and_start_none(tmp_path, monkeypatch):
         # (the GPU lock held by the kept replay while its replay lives: a picture slot taken)
         info = json.loads(next((home / "goat-rig/rt2-bench/keep").glob("*.json")).read_text())
         assert info.get("gpu") is True
+        # (and it can be let go of by hand: ended, its replay quit, its GPU slot free)
+        said = ended(home)
+        assert "ended " + info["key"] in said, said
+        assert "rt2_bench_keep.py release" in (home / f"goat-rig/rt2-bench/keep/{info['key']}.ended").read_text()
+        assert json.loads((home / "requests").read_text().splitlines()[-1])["cmd"] == "quit"
     finally:
         ended(home)
 
