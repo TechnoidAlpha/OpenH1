@@ -434,11 +434,11 @@ bool alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
         uintBitsToFloat(table.words[at + 3u]);
 }
 
-// whether the segment from origin along d for t_max is clear (the light's wearer and the receiver's own object left
-// out; the structure never). Its alpha tests at the cone of the receiver's footprint carried toward the light, the
-// pixel's width at its origin (a beam: a point light's rays from a pixel's footprint converge on it no faster than
-// the footprint is wide)
-float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
+// whether the segment from origin along d for t_max is clear (the light's wearer, the object it is on and the
+// receiver's own object left out; the structure never). Its alpha tests at the cone of the receiver's footprint
+// carried toward the light, the pixel's width at its origin (a beam: a point light's rays from a pixel's footprint
+// converge on it no faster than the footprint is wide)
+float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
 {
     vec3 unit = normalize(d);
     vec2 cone = vec2(pixel_wide(origin), 0.0);
@@ -447,11 +447,16 @@ float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uin
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        bool taken = candidate == 0 || (uint(candidate) != owner && candidate != receiver);
+        bool taken = candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
         if (taken && alpha_passes(q, unit, cone))
             rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+
+float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
+{
+    return visible_from(origin, d, t_max, receiver, owner, owner, mask);
 }
 
 float visible(vec3 origin, vec3 d, float t_max, int receiver)
@@ -625,6 +630,15 @@ float emitter_body(float radius)
     return radius;
 }
 
+// the instance of the object a row's light is on (texel 7's w; 0 none): its own body does not shadow it, as its top
+// parent's (texel 5's x) does not. A light on a part of a vehicle (a burning wreck's flames on their own attached
+// object) sits inside that part's hull, so every ray from it would start blocked. Engines leave a light's owner out
+// of its shadow rays for the same reason
+uint light_carrier(int row)
+{
+    return uint(row_texel(row, 7).w);
+}
+
 // a row's light at p with one point of its emitter (xi) and, with shadow, one ray to it: point a sphere (its disk
 // facing p), spot a disk facing forward in its cone (its gel the angular profile), panel a one-sided Lambertian disk
 vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, bool shadow)
@@ -695,7 +709,7 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
         // (ending short of the emitter: its own glow, a bolt's body, the weapon it is on: emitter_body's reach)
         float t_max = length_to - emitter_body(radius);
         if (t_max > 0.0)
-            lit *= visible_by(origin, ray / length_to, t_max, receiver, uint(t5.x), MASK_SHADOW);
+            lit *= visible_from(origin, ray / length_to, t_max, receiver, uint(t5.x), light_carrier(row), MASK_SHADOW);
     }
     return power * lit;
 }
