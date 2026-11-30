@@ -85,6 +85,10 @@ alone, no ray: lt/indirect.glsl's SHINE_ONLY) */
 /* (with SPECULAR_RAY: the glass layer's mirror rays, at a forward glass
 draw: lt/indirect.glsl's GLASS, xgpu_vulkan_lt_indirect_glass) */
 #define INDIRECT_GLASS 256
+/* (with SPECULAR_RAY: every lobe GGX-sampled, one ray a pixel, at every
+roughness: the raw mode's, DLSS Ray Reconstruction's, which keeps no
+history of ours; lt/indirect.glsl's SAMPLED) */
+#define INDIRECT_SAMPLED 1024
 /* forward glass's draw (xgpu_vulkan_lt_indirect_glass): its flags, and its
 target's format (xgpu_vulkan_stream.c's glass.light) */
 #define INDIRECT_GLASS_FLAGS (INDIRECT_SPECULAR_RAY | INDIRECT_GLASS)
@@ -443,7 +447,7 @@ enum
 whether the guides are drawn, and the settings and device's parts */
 struct indirect_shape
 {
-	int fold, accumulate, counted, guides, reflections, grid, cache, tree, restir;
+	int fold, accumulate, counted, guides, reflections, grid, cache, tree, restir, sampled;
 };
 
 static struct indirect_shape indirect_shape_of(int mode, int fold, int guides)
@@ -463,6 +467,9 @@ static struct indirect_shape indirect_shape_of(int mode, int fold, int guides)
 	shape.tree = capabilities.fragment_stores;
 	/* (ReSTIR GI: the raw mode's bounce, DLSS Ray Reconstruction's) */
 	shape.restir = !fold && !shape.counted && indirect.restir;
+	/* (the raw mode's reflections, DLSS Ray Reconstruction's: each pixel's
+	lobe sampled, no history of ours) */
+	shape.sampled = !fold && !shape.counted;
 	return shape;
 }
 
@@ -503,7 +510,7 @@ static int indirect_draw_flags(int draw, const struct indirect_shape *shape, uin
 		wide = 1;
 		break;
 	case INDIRECT_DRAW_SPECULAR:
-		flags = INDIRECT_SPECULAR_RAY | (shape->guides ? INDIRECT_GUIDES : 0);
+		flags = INDIRECT_SPECULAR_RAY | (shape->guides ? INDIRECT_GUIDES : 0) | (shape->sampled ? INDIRECT_SAMPLED : 0);
 		on = shape->reflections;
 		break;
 	case INDIRECT_DRAW_GRID:
