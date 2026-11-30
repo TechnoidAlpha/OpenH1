@@ -203,6 +203,9 @@ struct xgpu_spirv_uniforms
 	2.2), which the backend works out; declared (past world_ao) in those
 	pixel shaders alone */
 	float dynamic_light_tint[4];
+	/* (past the tint: the draw's material, xgpu_backend.h's; read by the
+	material pass's fragment shader alone, lt/material_draw.frag) */
+	float material[4];
 };
 
 /* what the SPIR-V is written for (xgpu_spirv.c):

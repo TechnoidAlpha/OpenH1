@@ -713,6 +713,30 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 	world_rt.eval_shaders[index] = source->shader;
 }
 
+/* the material pass (~/dev/rt2-material-pass.md, M1b): on with the
+ray-traced lighting's pass where the scene has evaluated materials */
+int world_rt_material_pass_on(void)
+{
+	return world_rt.eval_shaders && lt_lights_pass_on();
+}
+
+/* a draw's material for the material pass: the first evaluated material of
+its shader (its definition's address) and permutation, plus one; 0 none */
+unsigned long world_rt_material_of(void const *shader, short permutation)
+{
+	long index;
+
+	if (!world_rt.eval_shaders || !shader)
+		return 0;
+	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	{
+		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
+			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
+			return (unsigned long)index + 1;
+	}
+	return 0;
+}
+
 /* the evaluations made since last sent, and every evaluated material's
 animated values at the frame's game time (the draws' own:
 world_rt_source_game_time) */

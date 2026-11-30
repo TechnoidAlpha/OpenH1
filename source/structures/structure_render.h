@@ -27,6 +27,14 @@ void structure_render_preprocess(
 	void);
 void structure_render_lightmaps(
 	void);
+/* port: the engine's material pass (~/dev/rt2-material-pass.md, M1b): in
+the pre-pass, with the ray-traced lighting, the structure's texture pass
+drawn again, each draw with its material (structure_render_material_pass
+while it is), which the backend draws as the material's evaluation into
+the pass's material targets; nothing without the lighting */
+extern boolean structure_render_material_pass;
+void structure_render_materials(
+	void);
 void structure_render_diffuse_texture(
 	void);
 void structure_render_specular_lightmaps(

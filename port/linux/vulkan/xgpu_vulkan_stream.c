@@ -2099,6 +2099,8 @@ static int uniforms_update(const struct stream_pipeline *entry)
 		to->world_ao[1] = from->world_ao[1];
 		to->world_ao[2] = from->world_ao[2];
 		to->world_ao[3] = from->world_ao[3];
+		/* (the material pass's: the draw's material) */
+		memcpy(to->material, from->material, sizeof(to->material));
 		/* (the enhanced dynamic lights' tint: in linear light, or, with the
 		ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
 		the gel pass multiplies it; worked out again where the colour or the

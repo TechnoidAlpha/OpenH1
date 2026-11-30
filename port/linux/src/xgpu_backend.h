@@ -521,6 +521,11 @@ struct xgpu_draw_uniforms
 	cards (halo_world_ao_cards: their occlusion about their most open
 	direction) */
 	float world_ao[4];
+	/* the engine's one material evaluation (~/dev/rt2-material-pass.md,
+	M1b): [0] the draw's material among the ray-traced scene's plus one
+	(world_rt.c's index; 0 none: halo_world_rt_material_draw), a per-draw
+	value, never the pipeline's key; the rest spare */
+	float material[4];
 };
 
 /* ---------- the pipeline key's values */

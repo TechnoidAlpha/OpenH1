@@ -1864,6 +1864,12 @@ int world_rt_source_material_eval(long shader_index, short permutation, struct w
 	return 1;
 }
 
+void const *world_rt_source_shader_address(long shader_index)
+{
+	return shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		(void const *)shader_definition_get(shader_index) : NULL;
+}
+
 double world_rt_source_game_time(void)
 {
 	return global_frame_parameters.game_time_sec;
