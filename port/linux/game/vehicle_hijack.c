@@ -625,10 +625,12 @@ static boolean vehicle_hijack_floor(
 	return TRUE;
 }
 
-/* whether a body standing at a point (its origin), on a floor, is clear of
-the vehicle: points round it at a body's half width and in it, from the
-floor to a body's height, none inside the vehicle's physics (which
-physics.c keeps a biped out of) or its model */
+/* whether a body standing at a point (its origin), on a floor, has room:
+points round it at a body's half width and in it, from the floor to a
+body's height, none inside what the game keeps a living biped out of
+(biped_fix_position's test: the level, its scenery, units and vehicles'
+models) nor inside a vehicle's physics (which physics.c keeps a biped out
+of) */
 static boolean vehicle_hijack_body_clear(
 	real_point3d const *origin,
 	real floor,
@@ -641,7 +643,7 @@ static boolean vehicle_hijack_body_clear(
 		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.7071068f, 0.7071068f }, { 0.0f, 1.0f }, { -0.7071068f, 0.7071068f },
 		{ -1.0f, 0.0f }, { -0.7071068f, -0.7071068f }, { 0.0f, -1.0f }, { 0.7071068f, -0.7071068f },
 	};
-	unsigned long const flags = FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_vehicles_bit);
+	unsigned long const flags = _collision_test_for_bipeds_living_flags;
 	real bottom = MIN(floor, origin->z) + 0.1f;
 	short way, level;
 
