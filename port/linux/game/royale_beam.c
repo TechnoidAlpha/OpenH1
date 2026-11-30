@@ -1162,8 +1162,8 @@ static void royale_beam_spawn_effect(
 
 /* a player the fire reaches, by their state: one standing on the island,
 alive or downed; never one in a Pelican, falling, out, nor in the gulag or
-its line (a Glassed beam can burn the gulag's cove while the gulag is open:
-its players feel nothing of it, until stage 3 moves the gulag indoors) */
+its line (a Glassed beam burns the land over the gulag's tunnels while the
+gulag is open: its players feel nothing of it) */
 static boolean royale_beam_state_burns(
 	enum royale_player_state state)
 {
@@ -1257,7 +1257,7 @@ static boolean royale_beam_local_listener(
 	player = player_index != NONE ? player_try_and_get(player_index) : NULL;
 	if (!player || player->unit_index == NONE || !object_header_try_and_get(player->unit_index))
 		return FALSE;
-	/* (Glassed's gulag: its cove's fire not played about its fighters) */
+	/* (Glassed's gulag: the fire over its tunnels not played about its fighters) */
 	if (royale_glassed() && royale_player_state(player_index) == ROYALE_PLAYER_GULAG)
 		return FALSE;
 	object_get_origin(player->unit_index, position);

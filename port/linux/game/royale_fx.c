@@ -292,9 +292,8 @@ static boolean royale_fx_local_unit_position(
 	return TRUE;
 }
 
-/* (Glassed's) a local player in the gulag or its line: its cove may be
-burning, but they hear nothing of the fire (until stage 3 moves the gulag
-indoors) */
+/* (Glassed's) a local player in the gulag or its line: the land over its
+tunnels may be burning, but they hear nothing of the fire */
 static boolean royale_fx_glassed_gulag(
 	void)
 {
