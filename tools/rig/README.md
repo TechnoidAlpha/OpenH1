@@ -154,7 +154,8 @@ python3 tools/rt2_bench.py run ... --exact            # each try a fresh replay,
 ```
 One replay serves every try, across separate `run` commands: the first `run` of a recording and replay build on a
 rig starts a kept replay there (`tools/rt2_bench_keep.py`, detached; ended by 5 idle minutes, a run waiting for the GPU, the owner playing, a
-rebuild, or to keep at most 3), which plays the moment once exactly and keeps the light pass's whole state a
+rebuild, to keep at most 3, or by hand: `python3 tools/rt2_bench_keep.py release --host 5900x [--build REF]
+[--name REC]`; it starts only with room on the GPU, about 1 GB a million pixels and 1.2 GB besides), which plays the moment once exactly and keeps the light pass's whole state a
 checkpoint (`--checkpoint` frames) before the measured frames; each try (this run's or a later one's) reloads the
 changed kernels (compiled on the Mac, sent to the rig) and settings, puts that state back and plays the rest whole,
 the last picture to `build/rt2_bench/v<N>.png`. Each run says `warm: from the kept checkpoint` or `cold (why)`
