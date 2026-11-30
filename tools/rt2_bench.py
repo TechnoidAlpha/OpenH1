@@ -1176,7 +1176,14 @@ ANALYSE = r"""
 import json, sys, zlib, struct
 import numpy as np
 job = json.loads(sys.argv[1])
-W, H = job["width"], job["height"]
+# (the views are at the light pass's resolution, the recording's size or a fraction of it (a 4K play-test's at
+# 1920x1080): their size found from the first file, the recording's aspect kept; the regions, in the recording's
+# pixels, scaled to them)
+first = np.fromfile(next(iter(job["files"].values())), dtype=np.float32)
+pixels = first.size // 13
+scale = (pixels / float(job["width"] * job["height"])) ** 0.5
+W = int(round(job["width"] * scale))
+H = pixels // W
 def load(path):
     a = np.fromfile(path, dtype=np.float32).reshape(H, W, 13)
     return a
@@ -1189,7 +1196,7 @@ def png(path, grey):
     open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 0, 0, 0, 0)) +
                           chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 images = {k: load(v) for k, v in job["files"].items()}
-boxes = [[0, 0, W, H]] + job["regions"]
+boxes = [[0, 0, W, H]] + [[v * scale for v in box] for box in job["regions"]]
 out = {"regions": []}
 for box in boxes:
     x, y, w, h = [int(v) for v in box]
@@ -1238,7 +1245,9 @@ def analyse(args, files, regions, pictures, save, out):
     """the saved views' numbers on the rig (whole picture first, then each region), their pictures copied to out"""
     job = {"width": 1280, "height": 720, "files": files, "regions": regions, "pictures": pictures,
            "dir": f"{service_home(args.host)}/{save}"}
-    w, h = (int(v) for v in SIZE.split("x"))
+    # (the recording's size: its meta's, else the moments' own)
+    size = meta_of(args.host, f"{REMOTE}/{name_of(args)}").get("size", SIZE)
+    w, h = (int(v) for v in size.split("x"))
     job["width"], job["height"] = w, h
     # (MSYS2_ARG_CONV_EXCL: Git Bash in bosgame's VM hands the job to Windows' Python unconverted)
     text = ssh(args.host, f"mkdir -p ~/{save} && MSYS2_ARG_CONV_EXCL='*' python3 - {shlex.quote(json.dumps(job))} "
