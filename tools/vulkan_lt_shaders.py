@@ -15,7 +15,8 @@ W3, the denoiser (xgpu_vulkan_denoise.c): lt/denoise_gradient.frag, denoise_temp
 its FOLD) and denoise_atrous.frag (and its PAIR and FINAL, lt/denoise_pair.glsl),
 with lt/denoise_common.glsl and lt/gradient_pixel.glsl included.
 The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again with LT_INDIRECT (its lights' functions,
-lt/indirect.glsl's main, lt/indirect_cache.glsl's cells).
+lt/indirect.glsl's main, lt/indirect_cache.glsl's cells), and with LT_PART_GRID, _BOUNCE, _SPECULAR, _CACHE each of
+its modes that light hits alone (e1_indirect_<part>.frag).
 The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
 """
 
@@ -50,6 +51,12 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_denoise_atrous_final_spirv", "denoise_atrous.frag", ["FINAL"]), ("lt_denoise_guide_spirv", "denoise_guide.frag", []),
            ("lt_denoise_guide_fold_spirv", "denoise_guide.frag", ["FOLD"]),
            ("lt_indirect_spirv", "e1.frag", ["LT_INDIRECT"]),
+           # (its parts that light hits, a kernel each: lt/indirect.glsl's LT_PART_*, xgpu_vulkan_lt_indirect.c's
+           # indirect_kernel)
+           ("lt_indirect_grid_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID"]),
+           ("lt_indirect_bounce_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE"]),
+           ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
+           ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
@@ -67,6 +74,9 @@ def kernel_name(source: str, defines=()) -> str:
     """the kernel's name in the backend (xgpu_vulkan_lt_kernel's; a reload's <name>.spv): its source's, a variant's
     with its define (e1.frag's LT_INDIRECT: e1_indirect.frag)"""
     if "LT_INDIRECT" in defines:
+        for define in defines:
+            if define.startswith("LT_PART_"):
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}.frag")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         return source.replace(".frag", "_di.frag")

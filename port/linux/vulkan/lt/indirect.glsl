@@ -6,7 +6,7 @@
 //   pixel of this frame's phase (another of the block where that one has no surface); at its hit, its material's
 //   albedo (linear: the material table's, lt/material.glsl, at the ray cone's footprint) times the hit's direct
 //   light (hit_direct: every kind of light, one sample each, at its bump-mapped normal) plus its indirect light
-//   (hit_indirect: the radiance cache's there, by its coverage, else the path's next bounce). Out: rgb the
+//   (hit_path: the radiance cache's there, by its coverage, else the path's next bounce). Out: rgb the
 //   irradiance's sample (a cosine sample's estimator: albedo x the hit's irradiance), a 1 + the block's light-id hash (block_hash: its four
 //   pixels' lights, whichever it traced) + 1024 x the block's pixel.
 // SPECULAR_RAY (full resolution, the guides' specular mask's pixels): one GGX ray (Heitz's visible normals; the
@@ -27,7 +27,7 @@
 //   light at a point of the cell (jittered in it each frame) as the irradiance E(n) and E(-n) of the two faces of a
 //   plane there, n spread evenly over the sphere frame by frame: each face's direct light (hit_direct: the unified
 //   list, the suns), and one face's (the two in turn, frame by frame) indirect light: one cosine ray, as the bounce
-//   takes it (grid_indirect: the hit's albedo times its direct light and the live cache's light there; the dome where
+//   takes it (hit_path: the hit's albedo times its direct light and the live cache's light there; the dome where
 //   it leaves the scene; never the lightmap). E's moments over n are what the cell keeps: e0 = mean E (a particle's light, a
 //   medium's in-scattering: the pair's mean), e1 = 3 mean(lum(E) n) (E(n) ~ e0 + e1 . n, its first-order fit: 3/2
 //   the pair's difference along n). Counted like the bounce's
@@ -69,8 +69,10 @@
 #define CACHE_KEEP 1073741824
 #define GRID 67108864
 #define GRID_COPY 134217728
-// the light tree's draws (lt/light_tree.glsl: indirect[3].x says which)
-#define TREE 268435456
+// the light tree's draws (lt/light_tree.glsl: indirect[3].x says which). Bit 6, free in control.w beside lt/e1.frag's
+// flags (its GUIDES, bit 28, a bounce's and a reflection's draws carry: TREE was bit 28 too, and those draws ran
+// tree_main; tools/test_rt2_cache_layout.py checks the kernel's flags apart)
+#define TREE 64
 // (xgpu.h's XGPU_LT_GRID_*)
 #define GRID_WIDTH 160
 #define GRID_HEIGHT 90
@@ -528,22 +530,54 @@ vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 // the light about the hit (coverage: its own cell not yet written by a path, off every path), that share is the
 // cache's and the rest, by chance, the path's next bounce: one cosine ray from the hit, its own hit lit by its direct
 // light and the cache there, a ray that leaves a level lit live the dome's. So the cache's edge is no edge in the
-// light: the mixture's expectation is the interpolated cache where it is whole and the traced bounce where it is empty
-vec3 hit_indirect(Hit hit, ivec2 pixel, float salt, inout uint h)
+// light: the mixture's expectation is the interpolated cache where it is whole and the traced bounce where it is empty.
+//
+// hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max and
+// cone the trace's), its albedo x (its direct light (hit_direct at salt) + its indirect light (the above, the next
+// bounce's direction and its own direct light at salt_next)); a ray that leaves a level lit live the dome's, one
+// that meets no surface's attributes 0. given: the first vertex is given (first, not traced), and onward false its
+// direct light alone (not by its albedo). Its vertices are one loop's, each one trace and one hit_direct: the hit's
+// direct light (every list's RIS and the light tree within it) is the light pass's heaviest code, and each call of it
+// one more copy of it for the shader compiler (~/dev/rt2-compile-fix.md)
+vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given, bool onward, ivec2 pixel, float salt,
+    float salt_next, inout uint h, inout Hit first)
 {
-    float coverage;
-    vec3 cached = cache_covered(hit.p, hit.n, coverage);
-    if (coverage >= 1.0 || random(h) < coverage)
-        return cached;
-    vec3 d = cosine_direction(hit.n, stratified(pixel, salt));
-    // (its cone from the hit's footprint, one cosine sample's share of the hemisphere)
-    Hit next = trace(hit.p + hit.n * ray_lift(hit.p), d, SUN_REACH, -1, false, MASK_AO,
-        vec2(hit.wide, lobe_spread(max(dot(d, hit.n), 0.0) / 3.14159265, 1.0)));
-    if (!next.hit)
-        return dome_radiance();
-    if (!next.attributes)
-        return vec3(0.0);
-    return next.albedo * (hit_direct(next, pixel, salt + 0.5, h) + cache_at(next));
+    vec3 direct0 = vec3(0.0);
+    for (int depth = 0; depth < 2; depth++)
+    {
+        Hit hit;
+        if (depth == 0 && given)
+            hit = first;
+        else
+            hit = trace(origin, d, t_max, skip, false, MASK_AO, cone);
+        if (depth == 0)
+        {
+            first = hit;
+            if (!hit.attributes)
+                return !hit.hit && real_sky() ? dome_radiance() : vec3(0.0);
+        }
+        else if (!hit.hit)
+            return first.albedo * (direct0 + dome_radiance());
+        else if (!hit.attributes)
+            return first.albedo * (direct0 + vec3(0.0));
+        vec3 direct = hit_direct(hit, pixel, depth == 0 ? salt : salt_next + 0.5, h);
+        if (depth == 1)
+            return first.albedo * (direct0 + hit.albedo * (direct + cache_at(hit)));
+        if (!onward)
+            return direct;
+        direct0 = direct;
+        float coverage;
+        vec3 cached = cache_covered(hit.p, hit.n, coverage);
+        if (coverage >= 1.0 || random(h) < coverage)
+            return hit.albedo * (direct + cached);
+        d = cosine_direction(hit.n, stratified(pixel, salt_next));
+        // (its cone from the hit's footprint, one cosine sample's share of the hemisphere)
+        origin = hit.p + hit.n * ray_lift(hit.p);
+        t_max = SUN_REACH;
+        skip = -1;
+        cone = vec2(hit.wide, lobe_spread(max(dot(d, hit.n), 0.0) / 3.14159265, 1.0));
+    }
+    return vec3(0.0);
 }
 
 // where p is in this frame's pixels (continuous); false off its view
@@ -632,24 +666,22 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // (lit live: as far as the sky, a ray that leaves the scene the dome's)
         bool real = real_sky();
         // (its cone: the block's footprint (2 x 2 pixels), one of the frame's rays' share of the cosine lobe)
-        Hit hit = trace(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner), false, MASK_AO,
-            vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))));
-        if (hit.hit)
-        {
-            hit_sum += hit.t;
-            hit_count += 1.0;
-        }
         // (the hit lit by the level's light sources too, one point and ray: their light bounces, and the cache, which
         // gathers these samples, carries it on to the next bounce: a room lit only through its doors by the next
         // rooms' lamps, a10's cryo deck)
         // (an object's lamp the ray meets is not added: its light is the hit's direct light, object_lamp_sample's; nor
         // the structure's emission: the level's emitters are the origin's direct light (the unified list's), until
         // M5 makes them the materials' emission, ~/dev/rt2-material-pass.md section 5)
-        if (hit.attributes)
-            e += hit.albedo * (hit_direct(hit, pixel, 6.0 + 17.0 * float(k), h) +
-                hit_indirect(hit, pixel, 7.0 + 17.0 * float(k), h));
-        else if (real && !hit.hit)
-            e += dome_radiance();
+        // (a miss: the dome's where the level is lit live (real), hit_path's)
+        Hit hit;
+        e += hit_path(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner),
+            vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))), false, true, pixel,
+            6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
+        if (hit.hit)
+        {
+            hit_sum += hit.t;
+            hit_count += 1.0;
+        }
     }
     e /= float(rays);
     if (any(isnan(e)) || any(isinf(e)))
@@ -992,7 +1024,8 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
 // v1; from v1 (on the structure) one more to v2. v1's sample, what v2 sends back (its direct light and the cache's
 // light there), into v1's entries; v0's, what v1 sends back (its direct light and its indirect: the cache's where it
 // holds it, by chance the rest v1's own traced sample from v2), into v0's. A sample is marked moved where its path
-// met an object (it may move)
+// met an object (it may move). v1 and v2 are one loop's vertices, one cache_vertex call (its hit's direct light the
+// pass's heaviest code: one copy of it for the shader compiler, ~/dev/rt2-compile-fix.md)
 void cache_update_main(ivec2 texel)
 {
     uint h = seed(texel, 29u);
@@ -1005,24 +1038,44 @@ void cache_update_main(ivec2 texel)
     vec3 w0 = hemisphere_direction(n0, vec2(random(h), random(h)));
     Hit hit1;
     vec3 s1, d1;
-    cache_vertex(p0 + n0 * ray_lift(p0), w0, pixel_wide(p0), pixel, 41.0, h, hit1, s1, d1);
-    bool moved = hit1.hit && hit1.owner > 0;
-    if (!hit1.hit || !hit1.attributes)
+    bool moved = false;
+    float coverage = 0.0;
+    vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
+    vec3 origin = p0 + n0 * ray_lift(p0), w = w0;
+    float wide = pixel_wide(p0), salt = 41.0;
+    for (int vertex = 1; vertex <= 2; vertex++)
     {
-        cache_write(p0, n0, w0, s1, d1, moved);
-        return;
-    }
-    float coverage;
-    vec3 cached_dynamic;
-    vec3 cached = cache_layers_at(hit1, coverage, cached_dynamic);
-    // (v1's indirect irradiance over pi: the cache's where it holds it)
-    vec3 indirect = cached, indirect_dynamic = cached_dynamic;
-    if (hit1.owner == 0)
-    {
-        vec3 w1 = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
-        Hit hit2;
-        vec3 s2, d2;
-        cache_vertex(hit1.p + hit1.n * ray_lift(hit1.p), w1, hit1.wide, pixel, 43.0, h, hit2, s2, d2);
+        Hit hit;
+        vec3 s, d;
+        cache_vertex(origin, w, wide, pixel, salt, h, hit, s, d);
+        if (vertex == 1)
+        {
+            hit1 = hit;
+            s1 = s;
+            d1 = d;
+            moved = hit1.hit && hit1.owner > 0;
+            if (!hit1.hit || !hit1.attributes)
+            {
+                cache_write(p0, n0, w0, s1, d1, moved);
+                return;
+            }
+            vec3 cached_dynamic;
+            vec3 cached = cache_layers_at(hit1, coverage, cached_dynamic);
+            // (v1's indirect irradiance over pi: the cache's where it holds it)
+            indirect = cached;
+            indirect_dynamic = cached_dynamic;
+            if (hit1.owner != 0)
+                break;
+            // (v2: from v1 on the structure)
+            w = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
+            origin = hit1.p + hit1.n * ray_lift(hit1.p);
+            wide = hit1.wide;
+            salt = 43.0;
+            continue;
+        }
+        vec3 w1 = w;
+        Hit hit2 = hit;
+        vec3 s2 = s, d2 = d;
         // (the path ends at v2: the cache's estimate there, whatever share of it is known: an entry not yet known is
         // unknown, not dark; scaled by that share, each bounce lost it again and the cache held one bounce)
         float coverage2;
@@ -1235,21 +1288,6 @@ vec3 sphere_direction(vec2 xi)
     return vec3(r * cos(phi), r * sin(phi), z);
 }
 
-// the indirect light reaching a point in the open (a grid cell's) on a face of normal n, one cosine ray's sample,
-// as the bounce takes it: what the ray meets, its albedo times its direct light (hit_direct) and its indirect light
-// (hit_indirect: the live radiance cache's, the one place it is read), the dome where it leaves the scene. The
-// lightmap is no light here (an offline reference only)
-vec3 grid_indirect(vec3 p, vec3 n, ivec2 texel, inout uint h)
-{
-    vec3 d = cosine_direction(n, vec2(random(h), random(h)));
-    // (a point's cone: no width where it leaves, one cosine sample's share of the hemisphere)
-    Hit hit = trace(p, d, SUN_REACH, -1, false, MASK_AO,
-        vec2(0.0, lobe_spread(max(dot(d, n), 0.0) / 3.14159265, 1.0)));
-    if (hit.attributes)
-        return hit.albedo * (hit_direct(hit, texel, 33.0, h) + hit_indirect(hit, texel, 34.0, h));
-    return !hit.hit && real_sky() ? dome_radiance() : vec3(0.0);
-}
-
 // GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
 vec4 grid_main(ivec2 texel, out vec4 moments)
 {
@@ -1308,14 +1346,36 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     here.albedo = here.emission = here.glow = vec3(0.0);
     here.owner = -1;
     here.n = here.shaded = n;
-    vec3 front = hit_direct(here, texel, 31.0, h);
-    here.n = here.shaded = -n;
-    vec3 back = hit_direct(here, texel, 33.0, h);
     // (the indirect light, smooth over the sphere, one face's a frame, the faces in turn: its mean over every
     // normal the same, half the paths)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
-    here.n = here.shaded = side;
-    vec3 indirect = grid_indirect(p, side, texel, h);
+    // (the front's direct light, the back's, then the side's indirect light: the light reaching the point on that
+    // face, one cosine ray's sample, as the bounce takes it: what the ray meets, its albedo times its direct light and
+    // its indirect light (the live radiance cache's, the one place it is read), the dome where it leaves the scene;
+    // the lightmap is no light here (an offline reference only). The three through hit_path's one loop: given the
+    // point's face for the first two, traced from it (a point's cone: no width where it leaves, one cosine sample's
+    // share of the hemisphere) for the third)
+    vec3 front, back, indirect;
+    for (int face = 0; face < 3; face++)
+    {
+        here.n = here.shaded = face == 1 ? -n : face == 0 ? n : side;
+        vec3 d = vec3(0.0);
+        vec2 cone = vec2(0.0);
+        if (face == 2)
+        {
+            d = cosine_direction(side, vec2(random(h), random(h)));
+            cone = vec2(0.0, lobe_spread(max(dot(d, side), 0.0) / 3.14159265, 1.0));
+        }
+        Hit at = here;
+        vec3 got = hit_path(p, d, SUN_REACH, -1, cone, face < 2, face == 2, texel, face == 0 ? 31.0 : 33.0, 34.0, h,
+            at);
+        if (face == 0)
+            front = got;
+        else if (face == 1)
+            back = got;
+        else
+            indirect = got;
+    }
     if (any(isnan(front)) || any(isinf(front)))
         front = vec3(0.0);
     if (any(isnan(back)) || any(isinf(back)))
@@ -1369,19 +1429,34 @@ vec4 grid_copy(ivec2 texel)
         texelFetch(reservoirs, texel - ivec2(GRID_WIDTH, 0), 0);
 }
 
+// The kernel's parts: the modes that light hits (GRID, BOUNCE, SPECULAR_RAY, CACHE_UPDATE) a kernel each,
+// e1_indirect_<part>.frag (LT_PART_GRID, LT_PART_BOUNCE, LT_PART_SPECULAR, LT_PART_CACHE), the rest e1_indirect.frag
+// (tools/vulkan_lt_shaders.py; xgpu_vulkan_lt_indirect.c's indirect_kernel picks a draw's by its flags, in main's
+// order). A hit's light (every list's RIS, the light tree, the materials) is the pass's heaviest code: one kernel
+// that held every mode was every mode's copy of it at once for the shader compiler, compiled again for each of its
+// pipelines (~/dev/rt2-compile-fix.md). A part's kernel is its mode alone; the others' bodies are not in it
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_CACHE)
+#define LT_PART
+#endif
+
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     int flags = pass.control.w;
+    result = vec4(0.0);
     if ((flags & TREE) != 0)
     {
+#ifndef LT_PART
         tree_main(pixel);
+#endif
         result = vec4(0.0);
         return;
     }
     if ((flags & GRID) != 0)
     {
+#ifdef LT_PART_GRID
         result = grid_main(pixel, bounce_history);
+#endif
         return;
     }
     if ((flags & GRID_COPY) != 0)
@@ -1391,6 +1466,7 @@ void main()
     }
     if ((flags & BOUNCE) != 0)
     {
+#ifdef LT_PART_BOUNCE
         vec3 p, n;
         uint owner;
         bool found;
@@ -1434,10 +1510,12 @@ void main()
             else
                 bounce_history = guide;
         }
+#endif
         return;
     }
     if ((flags & SPECULAR_RAY) != 0)
     {
+#ifdef LT_PART_SPECULAR
         result = specular_main(pixel);
         // (the guides: the direct specular, the indirect and its hit distance)
         if ((flags & GUIDES) != 0)
@@ -1445,6 +1523,7 @@ void main()
             bounce_history = guide_specular_direct;
             guide_2 = guide_specular_indirect;
         }
+#endif
         return;
     }
     if ((flags & SPEC_FINAL) != 0)
@@ -1465,7 +1544,11 @@ void main()
     {
         result = vec4(0.0);
         if ((flags & CACHE_UPDATE) != 0)
+        {
+#ifdef LT_PART_CACHE
             cache_update_main(pixel);
+#endif
+        }
         else if ((flags & CACHE_RESOLVE) != 0)
             cache_resolve_main(pixel);
         else if ((flags & CACHE_CLEAR) != 0)

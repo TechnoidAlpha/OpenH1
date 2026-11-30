@@ -40,6 +40,11 @@ enum
 DENOISE while it sends its light lists (display.ray_traced_lighting:
 xgpu_vulkan_lt_lights_on), OFF until it does and once it says it is off */
 int xgpu_vulkan_lt_mode(void);
+/* the pass's pipelines (its kernels', the unified direct light's, the
+denoiser's, the indirect light's) asked for as the map's are made, so that
+the compilers make them while it loads, not at its first lit frame; nothing
+with the pass off */
+void xgpu_vulkan_lt_prepare(void);
 /* the pass on and its last frame's level lit live by the sky (lt/e1.frag's
 LIGHTS_REAL from the sky's records: its lights the whole static light, no
 lightmap, the view where it sees the sky), for the camera's contrast

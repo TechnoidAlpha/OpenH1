@@ -294,6 +294,7 @@ static const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description
 { return &image->description; }
 static void targets_bind(void) { binds++; }
 static void prepass_prepare(void) { }
+static void xgpu_vulkan_lt_prepare(void) { }
 static void rt_shadows_prepare(void) { }
 static void contact_shadows_prepare(void) { }
 #define XGPU_VULKAN_CLEAR_COLOR 1

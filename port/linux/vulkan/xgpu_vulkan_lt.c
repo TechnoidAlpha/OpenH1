@@ -556,6 +556,12 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "denoise_guide_fold.frag", lt_denoise_guide_fold_spirv, sizeof(lt_denoise_guide_fold_spirv) / sizeof(uint32_t) },
 		/* (the indirect light and reflections: xgpu_vulkan_lt_indirect.c) */
 		{ "e1_indirect.frag", lt_indirect_spirv, sizeof(lt_indirect_spirv) / sizeof(uint32_t) },
+		/* (its modes that light hits, a kernel each: lt/indirect.glsl's LT_PART_*) */
+		{ "e1_indirect_grid.frag", lt_indirect_grid_spirv, sizeof(lt_indirect_grid_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_bounce.frag", lt_indirect_bounce_spirv, sizeof(lt_indirect_bounce_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_specular.frag", lt_indirect_specular_spirv,
+			sizeof(lt_indirect_specular_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_cache.frag", lt_indirect_cache_spirv, sizeof(lt_indirect_cache_spirv) / sizeof(uint32_t) },
 		/* (the unified direct light: lt/di.glsl) */
 		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
 		/* (the lighting at a reduced resolution: lt_scaled) */
@@ -3012,6 +3018,40 @@ int xgpu_vulkan_lt_guide_view_read(float **values, uint32_t *width, uint32_t *he
 	return *values != NULL;
 }
 
+/* the pass's pipelines asked for (made by the compilers beside the game), once:
+mode the pass's (lt_draw_at's, the denoiser's with it where it is ours) */
+static void lt_prepare(int mode)
+{
+	if (lt.prepared)
+		return;
+	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
+	/* (the unified direct light's with it, so that the pass has it from its
+	first frames) */
+	lt_settings();
+	if (lt.di_on && lt.di_fragment)
+	{
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
+		lt.di_prepared = 1;
+	}
+	/* (the denoiser's made with it, so that both are there together) */
+	if (mode == XGPU_VULKAN_LT_DENOISE)
+		xgpu_vulkan_denoise_prepare();
+	/* (the indirect light's and the reflections' kernels') */
+	xgpu_vulkan_lt_indirect_prepare();
+	lt.prepared = 1;
+}
+
+void xgpu_vulkan_lt_prepare(void)
+{
+	int mode = xgpu_vulkan_lt_mode();
+
+	/* (lt_draw_at's mode: DLSS Ray Reconstruction in our denoiser's place) */
+	if (mode == XGPU_VULKAN_LT_DENOISE && xgpu_vulkan_dlss_lt_selected())
+		mode = XGPU_VULKAN_LT_RAW;
+	if (mode && lt_shaders())
+		lt_prepare(mode);
+}
+
 static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -3042,22 +3082,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	xgpu_vulkan_rt_bounce_set(NULL);
 	if (!inputs || !pass || !cells || !block || !lt_shaders())
 		return 1;
-	if (!lt.prepared)
-	{
-		(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
-		/* (the unified direct light's with it, so that the pass has it from
-		its first frames) */
-		lt_settings();
-		if (lt.di_on && lt.di_fragment)
-		{
-			(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
-			lt.di_prepared = 1;
-		}
-		/* (the denoiser's made with it, so that both are there together) */
-		if (mode == XGPU_VULKAN_LT_DENOISE)
-			xgpu_vulkan_denoise_prepare();
-		lt.prepared = 1;
-	}
+	lt_prepare(mode);
 	if (!lt.dumps_read)
 		lt_dumps_read();
 	lt_state_frame = pass->history[1];

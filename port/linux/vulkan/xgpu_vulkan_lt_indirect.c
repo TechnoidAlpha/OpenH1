@@ -89,7 +89,7 @@ GRID, GRID_COPY) */
 #define INDIRECT_GRID 67108864
 #define INDIRECT_GRID_COPY 134217728
 /* the light tree's draws (lt/light_tree.glsl's TREE_*: indirect[3].x) */
-#define INDIRECT_TREE 268435456
+#define INDIRECT_TREE 64
 #define INDIRECT_TREE_CODES 0u
 #define INDIRECT_TREE_SORT 1u
 #define INDIRECT_TREE_BUILD 2u
@@ -128,11 +128,26 @@ all the same, lt/indirect.glsl) */
 
 _Static_assert(INDIRECT_PARAMS_OFFSET + 64 <= 192 * 16, "the parameters within the uniforms");
 
+/* the kernel's parts (lt/indirect.glsl's LT_PART_*, tools/vulkan_lt_shaders.py's
+e1_indirect_<part>.frag): each mode that light hits its own kernel, the rest
+e1_indirect.frag */
+enum
+{
+	INDIRECT_PART_GRID,
+	INDIRECT_PART_BOUNCE,
+	INDIRECT_PART_SPECULAR,
+	INDIRECT_PART_CACHE,
+	INDIRECT_PARTS
+};
+
 static struct
 {
 	int settings_read, indirect, reflections, cache, only, made, failed, said, shine_only, grid;
 	unsigned generation;
 	VkShaderModule vertex, fragment;
+	/* the modes that light hits, a kernel each (lt/indirect.glsl's LT_PART_*:
+	indirect_kernel's) */
+	VkShaderModule parts[INDIRECT_PARTS];
 	VkSampler sampler;
 	struct xgpu_vulkan_pipeline_description wide, half, bounce_pass;
 	/* the bounce (half resolution), the diffuse signal (the direct and the
@@ -295,6 +310,55 @@ int xgpu_vulkan_lt_indirect_on(void)
 	return indirect.indirect;
 }
 
+static int indirect_shaders(void);
+
+void xgpu_vulkan_lt_indirect_prepare(void)
+{
+	if (xgpu_vulkan_lt_indirect_on())
+		(void)indirect_shaders();
+}
+
+/* the kernel a draw's flags' mode draws with: lt/indirect.glsl's main tests
+the modes in this order, and each that light hits is its own part's kernel
+(LT_PART_*), the rest e1_indirect.frag's */
+static VkShaderModule indirect_kernel(int flags)
+{
+	if (flags & INDIRECT_TREE)
+		return indirect.fragment;
+	if (flags & INDIRECT_GRID)
+		return indirect.parts[INDIRECT_PART_GRID];
+	if (flags & INDIRECT_GRID_COPY)
+		return indirect.fragment;
+	if (flags & INDIRECT_BOUNCE)
+		return indirect.parts[INDIRECT_PART_BOUNCE];
+	if (flags & INDIRECT_SPECULAR_RAY)
+		return indirect.parts[INDIRECT_PART_SPECULAR];
+	if (flags & (INDIRECT_SPEC_FINAL | INDIRECT_SUM))
+		return indirect.fragment;
+	if (flags & INDIRECT_CACHE_UPDATE)
+		return indirect.parts[INDIRECT_PART_CACHE];
+	return indirect.fragment;
+}
+
+/* a pipeline's description with the kernel of a draw's flags */
+static struct xgpu_vulkan_pipeline_description indirect_described(
+	const struct xgpu_vulkan_pipeline_description *pipeline, int flags)
+{
+	struct xgpu_vulkan_pipeline_description described = *pipeline;
+
+	described.pixel_shader = indirect_kernel(flags);
+	return described;
+}
+
+/* whether a draw's pipeline (pipeline with its flags' kernel) is made (and
+asked for where it is not) */
+static int indirect_ready(const struct xgpu_vulkan_pipeline_description *pipeline, int flags)
+{
+	struct xgpu_vulkan_pipeline_description described = indirect_described(pipeline, flags);
+
+	return xgpu_vulkan_pipeline_ready(&described) != VK_NULL_HANDLE;
+}
+
 static int indirect_shaders(void)
 {
 	struct xgpu_vulkan_sampler_description sampler;
@@ -340,6 +404,10 @@ its start again draws the game's frames, not what the last play left) */
 		return 0;
 	indirect.vertex = xgpu_vulkan_lt_kernel("e1.vert");
 	indirect.fragment = xgpu_vulkan_lt_kernel("e1_indirect.frag");
+	indirect.parts[INDIRECT_PART_GRID] = xgpu_vulkan_lt_kernel("e1_indirect_grid.frag");
+	indirect.parts[INDIRECT_PART_BOUNCE] = xgpu_vulkan_lt_kernel("e1_indirect_bounce.frag");
+	indirect.parts[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular.frag");
+	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel("e1_indirect_cache.frag");
 	if (!indirect.sampler)
 	{
 		memset(&sampler, 0, sizeof(sampler));
@@ -349,7 +417,9 @@ its start again draws the game's frames, not what the last play left) */
 		sampler.anisotropy = 1;
 		indirect.sampler = xgpu_vulkan_sampler(&sampler);
 	}
-	if (!indirect.vertex || !indirect.fragment || !indirect.sampler)
+	if (!indirect.vertex || !indirect.fragment || !indirect.parts[INDIRECT_PART_GRID] ||
+		!indirect.parts[INDIRECT_PART_BOUNCE] || !indirect.parts[INDIRECT_PART_SPECULAR] ||
+		!indirect.parts[INDIRECT_PART_CACHE] || !indirect.sampler)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: the indirect light's passes cannot be made");
 		indirect.failed = 1;
@@ -371,6 +441,20 @@ its start again draws the game's frames, not what the last play left) */
 	(void)xgpu_vulkan_pipeline_prepare(&indirect.bounce_pass);
 	(void)xgpu_vulkan_pipeline_prepare(&indirect.wide);
 	(void)xgpu_vulkan_pipeline_prepare(&indirect.half);
+	/* (the parts' pipelines the frame draws without the guides, all asked
+	for at once, so that they compile side by side) */
+	{
+		struct xgpu_vulkan_pipeline_description parts[5];
+		size_t part;
+
+		parts[0] = indirect_described(&indirect.bounce_pass, INDIRECT_GRID);
+		parts[1] = indirect_described(&indirect.bounce_pass, INDIRECT_BOUNCE);
+		parts[2] = indirect_described(&indirect.wide, INDIRECT_BOUNCE);
+		parts[3] = indirect_described(&indirect.half, INDIRECT_SPECULAR_RAY);
+		parts[4] = indirect_described(&indirect.half, INDIRECT_CACHE_UPDATE);
+		for (part = 0; part < sizeof(parts) / sizeof(parts[0]); part++)
+			(void)xgpu_vulkan_pipeline_prepare(&parts[part]);
+	}
 	/* (with the guides: the bounce's one more output (after its history,
 	or in its place), the reflections' two) */
 	indirect.bounce_guides = indirect.wide;
@@ -418,6 +502,7 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap, struct xgpu_vulkan_image *const textures[6],
 	const struct xgpu_vulkan_pipeline_description *pipeline, const float parameters[4][4])
 {
+	struct xgpu_vulkan_pipeline_description described;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
 	unsigned char *bytes;
@@ -425,7 +510,8 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	int stage;
 
 	memset(&draw, 0, sizeof(draw));
-	draw.pipeline = xgpu_vulkan_pipeline_ready(pipeline);
+	described = indirect_described(pipeline, flags);
+	draw.pipeline = xgpu_vulkan_pipeline_ready(&described);
 	if (!draw.pipeline)
 		return;
 	for (stage = 0; stage < 6; stage++)
@@ -730,9 +816,20 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	if (!xgpu_vulkan_lt_indirect_on() || !frame->inputs || !frame->direct || !frame->table || !frame->guides ||
 		!indirect_shaders())
 		return NULL;
-	if (!xgpu_vulkan_pipeline_ready(&indirect.wide) || !xgpu_vulkan_pipeline_ready(&indirect.half) ||
-		(frame->fold && !xgpu_vulkan_pipeline_ready(&indirect.bounce_pass)))
-		return NULL;
+	/* (every pipeline the frame draws without the guides made, the parts'
+	too, before any of its draws) */
+	{
+		int ready = xgpu_vulkan_pipeline_ready(&indirect.wide) != VK_NULL_HANDLE;
+
+		ready &= xgpu_vulkan_pipeline_ready(&indirect.half) != VK_NULL_HANDLE;
+		ready &= !frame->fold || xgpu_vulkan_pipeline_ready(&indirect.bounce_pass) != VK_NULL_HANDLE;
+		ready &= indirect_ready(frame->fold ? &indirect.bounce_pass : &indirect.wide, INDIRECT_BOUNCE);
+		ready &= !indirect.reflections || indirect_ready(&indirect.half, INDIRECT_SPECULAR_RAY);
+		ready &= !indirect.grid || indirect_ready(&indirect.bounce_pass, INDIRECT_GRID);
+		ready &= !indirect.cache || indirect_ready(&indirect.half, INDIRECT_CACHE_UPDATE);
+		if (!ready)
+			return NULL;
+	}
 	size = xgpu_vulkan_image_description(frame->inputs);
 	width = size->width;
 	height = size->height;
@@ -800,8 +897,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			indirect.guides[index] = indirect_image(indirect.guides[index], XGPU_VULKAN_FORMAT_RGBA16F, width, height);
 		/* (each pipeline with them made, else the draw as it was: a draw is
 		never left out for its guides) */
-		guides = indirect.guides[0] != NULL && xgpu_vulkan_pipeline_ready(frame->fold ?
-			&indirect.bounce_history_guides : &indirect.bounce_guides) != VK_NULL_HANDLE;
+		guides = indirect.guides[0] != NULL && indirect_ready(frame->fold ?
+			&indirect.bounce_history_guides : &indirect.bounce_guides, INDIRECT_BOUNCE);
 	}
 	if (!indirect.bounce || (!frame->fold && !indirect.total) || (counted && (!indirect.histories[0] || !indirect.histories[1])) ||
 		(indirect.reflections && (!indirect.specular_raw || !indirect.coverage[0] || !indirect.coverage[1] ||
@@ -869,7 +966,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		specular lobe is traced, lt/indirect.glsl's reflection_strength) */
 		textures[5] = NULL;
 		if (indirect.reflections && guides && indirect.guides[1] && indirect.guides[2] &&
-			xgpu_vulkan_pipeline_ready(&indirect.specular_guides))
+			indirect_ready(&indirect.specular_guides, INDIRECT_SPECULAR_RAY))
 		{
 			xgpu_vulkan_set_extra_targets(indirect.guides + 1, 2, indirect.specular_raw);
 			indirect_pass(indirect.specular_raw, frame->rectangle, frame, INDIRECT_SPECULAR_RAY |
