@@ -262,10 +262,34 @@ vec3 carried(vec3 was)
 // reflection's hit, whose kernel does not set it): its rays from the eye
 bool from_eye = false;
 
-// where a ray toward a light starts from p (normal n): off the surface (ray_lift), or the eye (from_eye)
+// a point of a surface moved off it along its geometric normal n by the floating-point error of its position, so a
+// ray ending (or starting) there does not meet the surface itself (Waechter and Binder, "A Fast and Robust Method
+// for Avoiding Self-Intersection", Ray Tracing Gems, 2019, chapter 6: the offset in units in the last place of each
+// coordinate, a fixed one near the origin, where ulps vanish; the paper's constants)
+vec3 offset_ray(vec3 p, vec3 n)
+{
+    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
+    ivec3 of_i = ivec3(int_scale * n);
+    vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
+    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
+        abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+}
+
+// the pixel's receiver where its point is exact (surface_exact: the point where the pixel's own ray meets the
+// receiver's triangle, from that triangle's corners): the point and the triangle's normal on the pixel's side
+bool receiver_exact = false;
+vec3 receiver_point = vec3(0.0), receiver_normal = vec3(0.0, 0.0, 1.0);
+
+// where a ray toward a light starts from p (normal n): the eye (from_eye); off the pixel's exact point by its
+// position's floating-point error alone (offset_ray, along its triangle's normal); else off the surface by ray_lift,
+// a point found from the inputs' distance alone, which may lie off its surface
 vec3 ray_origin(vec3 p, vec3 n)
 {
-    return from_eye ? pass.camera[0].xyz : p + n * ray_lift(p);
+    if (from_eye)
+        return pass.camera[0].xyz;
+    if (receiver_exact && all(equal(p, receiver_point)))
+        return offset_ray(p, receiver_normal);
+    return p + n * ray_lift(p);
 }
 
 layout(set = 0, binding = 3) uniform usampler3D cells;
@@ -425,6 +449,58 @@ float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uin
 float visible(vec3 origin, vec3 d, float t_max, int receiver)
 {
     return visible_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
+}
+
+// the pixel's receiver point made exact (receiver_exact, ray_origin's): where the pixel's own ray (pixel_ray, from
+// the eye) first meets the scene as the shadow rays see it (their mask and alpha tests), where that is the receiver's
+// own surface (its instance, the inputs' owner word: the structure's 0), the point from the hit triangle's corners
+// and its barycentrics (Waechter and Binder's exact hit point), its normal the triangle's, turned to the eye. The
+// inputs' distance alone puts the point on the pixel's ray at the distance of the drawn sample, which lies elsewhere
+// in the pixel and is drawn with the frame's jitter: at a grazing floor that point lies below the floor by up to a
+// couple of the lighting's pixels, and every ray from it meets the floor itself (b30's bunker: its floor dark but
+// for single bright pixels on some frames of the jitter, lit on others). The surface's own point needs no lift. p is
+// left as it was where the ray meets another surface first (an edge, a surface not in the scene) or the weapon's
+// pixel (its rays from the eye)
+void surface_exact(ivec2 pixel, uvec4 words, inout vec3 p)
+{
+    receiver_exact = false;
+    if ((words.y & INPUT_PRESENT) == 0u || first_person(words.w))
+        return;
+    vec3 eye = pass.camera[0].xyz, dir = pixel_ray(pixel, words.w);
+    vec2 cone = vec2(0.0, pixel_angle());
+    rayQueryEXT q;
+    // (unbounded: the first surface the pixel's ray meets, whatever the inputs' distance)
+    rayQueryInitializeEXT(q, scene, 0u, MASK_SHADOW, eye, 0.0, dir, uintBitsToFloat(0x7f7fffffu));
+    while (rayQueryProceedEXT(q))
+        if (alpha_passes(q, dir, cone))
+            rayQueryConfirmIntersectionEXT(q);
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != int(words.w))
+        return;
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    // (its positions after its triangles' materials: alpha_passes's)
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    vec3 corner[3];
+    for (int k = 0; k < 3; k++)
+    {
+        uint where = positions + table.words[corners + uint(k)] * 3u;
+        corner[k] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
+    }
+    vec3 g = cross(corner[1] - corner[0], corner[2] - corner[0]);
+    if (!(dot(g, g) > 0.0))
+        return;
+    g = normalize(g);
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    receiver_point = corner[0] + (corner[1] - corner[0]) * b.x + (corner[2] - corner[0]) * b.y;
+    receiver_normal = dot(g, dir) > 0.0 ? -g : g;
+    receiver_exact = true;
+    p = receiver_point;
 }
 
 // a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map: strata stay strata)

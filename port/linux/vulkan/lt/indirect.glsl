@@ -596,6 +596,8 @@ bool surface_at(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint o
         shaded = n;
     p = pixel_point(pixel, words);
     owner = words.w;
+    // (the pixel's own surface: its exact point, its rays started off it by ray_origin)
+    surface_exact(pixel, words, p);
     return (words.y & INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
 }
@@ -648,7 +650,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     bool live = real_sky();
     int rays = (pass.control.w & RESET) != 0 ? (live ? BOUNCE_LIVE_FIRST : BOUNCE_FIRST) : (live ? BOUNCE_LIVE : 1);
     // (the weapon's bounce from the eye: lt/e1.frag's ray_origin)
-    vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : p + n * ray_lift(p);
+    vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : ray_origin(p, n);
     uint h = seed(pixel, 11u);
     float hit_sum = 0.0, hit_count = 0.0;
     for (int k = 0; k < rays; k++)
@@ -930,7 +932,7 @@ vec4 specular_main(ivec2 pixel)
     // against shade, flickered past the denoiser (Blood Gulch's metal walls: 2.4% temporal against 0.7% mirrored))
     bool mirror = roughness <= MIRROR_ROUGHNESS || real_sky();
     int rays = !mirror && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0;
-    vec3 origin = p + n * ray_lift(p), sum = vec3(0.0);
+    vec3 origin = ray_origin(p, n), sum = vec3(0.0);
     float distance = 0.0;
     uint h = seed(pixel, 13u);
     // (the rays' cone: the pixel's footprint, widening as the pixel's own cone (a flat mirror's reflection of it) and
@@ -1039,7 +1041,7 @@ void cache_update_main(ivec2 texel)
     bool moved = false;
     float coverage = 0.0;
     vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
-    vec3 origin = p0 + n0 * ray_lift(p0), w = w0;
+    vec3 origin = ray_origin(p0, n0), w = w0;
     float wide = pixel_wide(p0), salt = 41.0;
     for (int vertex = 1; vertex <= 2; vertex++)
     {

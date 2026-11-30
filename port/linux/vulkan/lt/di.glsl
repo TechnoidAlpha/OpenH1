@@ -1525,6 +1525,9 @@ void main()
     int receiver = int(words.w);
     // (the weapon's pixel: its rays from the eye, ray_origin)
     from_eye = present && first_person(words.w);
+    // (the receiver's own point, where the pixel's ray meets it: its rays start off it by its float error alone)
+    if (present && (pass.control.w & DI_GRID) == 0)
+        surface_exact(pixel, words, p);
     // (the temporal reuse: at every pixel but in the denoiser's re-shade. A gradient pixel's reservoir keeps its
     // history too: the RIS alone that the gradient compares is drawn again by the main draw there, from the same
     // seed. Drawn RIS alone into the reservoir, it restarted the chain of one pixel in 9 each frame (M 1 there, and

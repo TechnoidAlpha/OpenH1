@@ -208,19 +208,6 @@ int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
     return -1;
 }
 
-// a point of a surface moved off it along its geometric normal n by the floating-point error of its position, so a
-// ray ending (or starting) there does not meet the surface itself (Waechter and Binder, "A Fast and Robust Method
-// for Avoiding Self-Intersection", Ray Tracing Gems, 2019, chapter 6: the offset in units in the last place of each
-// coordinate, a fixed one near the origin, where ulps vanish; the paper's constants)
-vec3 tree_offset_ray(vec3 p, vec3 n)
-{
-    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
-    ivec3 of_i = ivec3(int_scale * n);
-    vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
-    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
-        abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
-}
-
 // ---------- an emitter's entry in the list (the structure's corners in the world; a model's in its mesh's space,
 // placed by its slot's instance this frame: pass.owners.w, xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitter_slots_at, 16
 // words a slot, its transform (row-major 3x4) and its built instance's id at word 12)
@@ -343,10 +330,10 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     if (!m.known || !(intensity > 0.0))
         return vec3(0.0);
     // (ending at the sampled point itself, moved off the emitter's surface by its position's floating-point error
-    // only (tree_offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
+    // only (offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
     // a fixture's lip, its other faces, a surface laid over it. A fixed cut short of the point let light through
     // whatever lay within it: on a10 the deck's lamps' fixtures)
-    vec3 end = tree_offset_ray(q, normal), ray = end - origin;
+    vec3 end = offset_ray(q, normal), ray = end - origin;
     float length_to = length(ray);
     t = length_to;
     d = ray / max(length_to, 1.0e-6);
