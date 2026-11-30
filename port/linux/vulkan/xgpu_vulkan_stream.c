@@ -1085,6 +1085,9 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 		prepass_prepare();
 		rt_shadows_prepare();
 		contact_shadows_prepare();
+		/* (the ray-traced lighting's: its kernels compiled as the map loads,
+		never at its first lit frame) */
+		xgpu_vulkan_lt_prepare();
 	}
 	/* The game's clears of some of the colour's channels are of alpha alone
 	(a fog screen's, and a split screen's window's end, which the map's

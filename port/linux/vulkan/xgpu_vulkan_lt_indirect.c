@@ -310,6 +310,12 @@ int xgpu_vulkan_lt_indirect_on(void)
 	return indirect.indirect;
 }
 
+void xgpu_vulkan_lt_indirect_prepare(void)
+{
+	if (xgpu_vulkan_lt_indirect_on())
+		(void)indirect_shaders();
+}
+
 /* the kernel a draw's flags' mode draws with: lt/indirect.glsl's main tests
 the modes in this order, and each that light hits is its own part's kernel
 (LT_PART_*), the rest e1_indirect.frag's */
