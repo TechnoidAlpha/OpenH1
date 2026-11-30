@@ -461,7 +461,7 @@ def probe_script(host, refs):
                   "for j in ~/goat-rig/rt2-bench/keep/*.json; do [ -S \"${j%.json}.sock\" ] || continue; b=idle; "
                   "[ -e \"${j%.json}.busy\" ] && b=busy; echo \"kept $b $(cat \"$j\")\"; done"]
         for ref in refs:
-            lines.append(f"echo \"from {ref} $({replay_from_command(host, ref)})\"")
+            lines.append(f"echo \"from {ref} $( {replay_from_command(host, ref)})\"")
             lines.append(f"if test -x ~/{rt2_clips_replay(host, ref)}; then echo \"built {ref}\"; "
                          f"echo \"key {ref} $({key_command(host, ref)})\"; "
                          f"else echo \"key {ref} $({key_command(host, ref, mirror=True)})\"; fi")
@@ -486,7 +486,7 @@ def probe(host, refs):
         if rt2_clips.windows(host):
             # (the Windows builds' keys: their worktrees are on the builder)
             keys = ssh(builder_of(host), "\n".join(f"echo \"key {ref} $({key_command(host, ref)})\"\n"
-                                                    f"echo \"from {ref} $({replay_from_command(host, ref)})\""
+                                                    f"echo \"from {ref} $( {replay_from_command(host, ref)})\""
                                                     for ref in refs))
             text += "\n" + keys
     except (SystemExit, OSError) as error:
