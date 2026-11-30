@@ -1304,8 +1304,25 @@ struct xgpu_stream_draw_uniforms
 	float screen_offset;
 	float texture_lod_bias[4];
 	float world_ao[4];
+	/* (the material pass's, d3d8_device.c's halo_world_rt_material_draw:
+	the draw's material plus one, the structure's pass being drawn
+	(XGPU_WORLD_RT_PASS_*), the draw's kind, unused, the view's axis) */
 	float material[8];
 };
+/* (the structure's passes, material[1], named while the material pass is
+on: rasterizer_xbox_environment.c's environment_pass) */
+#define XGPU_WORLD_RT_PASS_NONE 0u
+#define XGPU_WORLD_RT_PASS_LIGHTMAP 1u
+#define XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE 2u
+#define XGPU_WORLD_RT_PASS_DIFFUSE_LIGHT 3u
+#define XGPU_WORLD_RT_PASS_SPECULAR_LIGHT 4u
+#define XGPU_WORLD_RT_PASS_SPECULAR_LIGHTMAP 5u
+#define XGPU_WORLD_RT_PASS_REFLECTION_MASK 6u
+#define XGPU_WORLD_RT_PASS_REFLECTION 7u
+/* (an eval record's model class: an environment shader drawn on a model,
+rasterizer_xbox_models.c's one pass, the reflection's mask its base and
+detail maps' alphas, its cutout the bump map's alpha in stage 2) */
+#define XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL (1u << 14)
 
 /* xgpu_backend_draw_state: what changed since the last follows, the
 dynamic state (XGPU_STREAM_DRAW_DYNAMIC), then the uniforms' pieces that
@@ -1892,6 +1909,19 @@ those that animate (struct xgpu_world_rt_material_frame, count of them):
 ~/dev/rt2-material-pass.md, the engine's one material evaluation */
 #define XGPU_WORLD_AO_MESH_MATERIALS 6u
 #define XGPU_WORLD_AO_MESH_MATERIAL_FRAME 7u
+/* (_INSTANCE_COLOURS, id 0) the frame's instances' colours, uint32_t
+words (count of them), sent before the frame's instances: a pair per
+instance in WORLD_AO_INSTANCES' order (its entries' first word, counted
+from the first entry, and their count), then the entries, three words each:
+a material's index (struct xgpu_world_rt_material's), the self-illumination
+colour and the change colour a model's draw of its shader takes for that
+instance's object this frame (D3DCOLOR, rasterizer_xbox_models.c's stage 1
+and 2 c0), at most XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (four for each
+of the most instances: the hit table's room). The hit table's
+XGPU_SPIRV_RT_HIT_INSTANCES block holds them by the built instance's id, so a
+ray's model hit evaluates its material with its own object's colours */
+#define XGPU_WORLD_AO_MESH_INSTANCE_COLOURS 8u
+#define XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096u * 4u)
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,
@@ -1986,12 +2016,29 @@ values, so the evaluation does. Environment (class 1):
 - reflection_perpendicular/_parallel: the reflection pass's constants
   (brightness in alpha, the specular colour in rgb);
 - specular_brightness, lightmap_brightness_scale (floats);
-- specular_perpendicular/_parallel: the specular colours alone. */
+- specular_perpendicular/_parallel: the specular colours alone.
+Every class (words 28-31): intensity, the shader's emitted radiance as the
+lightmap tool baked it, linear, in the one unit (its radiosity power x its
+colour of emitted light linearized keeping the tool's luminance x
+LT_TOOL_K: lt_emitters.c's rule, lt_light_colour.h), and radiosity_power,
+the tag's power itself (0: the shader casts no light). An emitter's
+radiance is its evaluated emission's pattern at this intensity
+(~/dev/rt2-material-pass.md, R4). */
 #define XGPU_WORLD_RT_EVAL_CLASS_NONE 0u
 #define XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT 1u
 /* (shader_model, M2: the detail function at SHIFT_DETAIL_FUNCTION, its mask
 (0 to 8) at SHIFT_DETAIL_MASK, BIT_DETAIL_AFTER_REFLECTION and
-BIT_TRUE_ATMOSPHERIC_FOG; its maps and the object's colours the draw's) */
+BIT_TRUE_ATMOSPHERIC_FOG; a draw's maps and the object's colours the
+draw's own. For a ray's hit, which has no draw: slots 0-2 the base, detail
+and multipurpose maps as the draw binds them; detail_scale the base map's
+u, v scales then the detail map's (its v scale in); bump_scale the
+reflection's falloff and cutoff distances; specular_brightness and
+lightmap_brightness_scale its perpendicular and parallel brightnesses (the
+tag's floats), reflection_perpendicular/_parallel their tints (rgb); the
+object's colours the hit table's instance colours. An environment shader
+drawn on a model (BIT_ENVIRONMENT_ON_MODEL): slot 2 the bump map where
+alpha-tested, the base scale 1, the detail scale the primary's, the
+reflection's brightnesses and the specular colours, no distance fade) */
 #define XGPU_WORLD_RT_EVAL_CLASS_MODEL 2u
 #define XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_MASK 8
 #define XGPU_WORLD_RT_EVAL_BIT_DETAIL_AFTER_REFLECTION (1u << 12)
@@ -2033,7 +2080,7 @@ struct xgpu_world_rt_material_eval
 	uint32_t reflection_perpendicular, reflection_parallel;
 	float specular_brightness, lightmap_brightness_scale;
 	uint32_t specular_perpendicular, specular_parallel;
-	uint32_t pad[4];
+	float intensity[3], radiosity_power;
 };
 /* a material's animated values this frame (32 bytes, eight words, at
 XGPU_SPIRV_RT_HIT_EVAL_FRAMES + index * 8): its base map's texture

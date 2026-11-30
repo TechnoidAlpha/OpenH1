@@ -153,7 +153,10 @@ KEPT_ELSEWHERE = {
     'halo_world_rt_material_draw': "the material pass's material and view axis: uniforms (draw_material), no key; "
                                    "its draws' pipelines are made as they are first drawn, a record's playback "
                                    "carrying no material draw (preparing them with the map: the design's M7)",
-    'halo_shadow_map_scale': "display.shadow_resolution's scale: the shadow maps' size, made as a record plays",
+    'halo_world_rt_pass': "the structure's pass being drawn, named for the material pass: a uniform (draw_material), "
+                          "no key; the backend reads it to leave out passes the compose lights, never to make a "
+                          "pipeline, so a record's playback without it prepares the same pipelines",
+    'halo_shadow_map_scale':"display.shadow_resolution's scale: the shadow maps' size, made as a record plays",
     'halo_screen_ui_offset': "the menus' centring: the viewport, dynamic state",
     'halo_screen_ui_offset_to': "the menus' centring: the viewport, dynamic state",
     'halo_screen_ui_pointer_view': "the pointer's mapping, no draw's",

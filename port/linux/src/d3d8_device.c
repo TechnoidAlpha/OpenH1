@@ -996,6 +996,14 @@ void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, 
 		xgpu_backend_world_rt_material_frame((struct xgpu_world_rt_material_frame const *)frames, count);
 }
 
+_Static_assert(WORLD_RT_INSTANCE_COLOUR_ENTRIES == XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES, "the instances' colours");
+
+void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_instance_colours(words, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)
@@ -5319,6 +5327,14 @@ static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
 draws' material among the ray-traced scene's plus one (0 none) and the
 view's axis, their uniforms' material[0] and [4] to [6] */
 static float draw_material[8];
+
+/* the structure's pass being drawn (xgpu_stream.h's XGPU_WORLD_RT_PASS_*,
+the draw uniforms' material[1]; 0 none: rasterizer_xbox_environment.c's
+environment_pass) */
+void halo_world_rt_pass(int pass)
+{
+	draw_material[1] = (float)pass;
+}
 
 void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin)
 {

@@ -90,6 +90,14 @@ words: xgpu_stream.h's struct xgpu_world_rt_material_eval and _frame,
 lt/material.glsl's) */
 #define XGPU_SPIRV_RT_HIT_EVALS (XGPU_SPIRV_RT_HIT_MATERIALS + 4096u * 16u)
 #define XGPU_SPIRV_RT_HIT_EVAL_FRAMES (XGPU_SPIRV_RT_HIT_EVALS + 4096u * 32u)
+/* (then, after the animated values' three copies, the instances' colours, a copy for each of
+the three scenes: by a hit's instance id (rayQueryGetIntersectionInstanceIdEXT, the scene's built
+order) its entries' first and count, then from XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES the entries,
+three words each (material, self-illumination colour, change colour): xgpu_stream.h's
+XGPU_WORLD_AO_MESH_INSTANCE_COLOURS; the current copy's start is a pass's uniform) */
+#define XGPU_SPIRV_RT_HIT_INSTANCES (XGPU_SPIRV_RT_HIT_EVAL_FRAMES + 3u * 4096u * 8u)
+#define XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES (2u * 4096u)
+#define XGPU_SPIRV_RT_HIT_INSTANCE_COPY (2u * 4096u + 3u * 4096u * 4u)
 #define XGPU_SPIRV_RT_HIT_LEVEL 1.0f
 #define XGPU_SPIRV_BINDING_WORLD_SDF 1
 #define XGPU_SPIRV_BINDING_WORLD_AO 2

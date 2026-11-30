@@ -286,7 +286,12 @@ void main()
     // (its alpha test, as its twin's: the base map's alpha, the final combiner's, by the draw's function and
     // reference)
     uint alpha_function = (flags >> MATERIAL_ALPHA_SHIFT) & 15u;
-    float base_alpha = texture(stage0, uv).a;
+    // (an environment shader drawn on a model: its final combiner's G the bump map's alpha, stage 2)
+    bool environment_on_model = index != 0u &&
+        (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & (15u | EVAL_ENVIRONMENT_ON_MODEL)) ==
+        (EVAL_CLASS_MODEL | EVAL_ENVIRONMENT_ON_MODEL);
+    float base_alpha = environment_on_model ? texture(stage2, projected(t2) * draw.texture_scale[2].xy).a :
+        texture(stage0, uv).a;
     if (alpha_function != 0u && !alpha_passes(alpha_function, base_alpha, draw.alpha_reference))
         discard;
     // (its inputs and guides as its twin's: an occluder's none, the first-person weapon's)
