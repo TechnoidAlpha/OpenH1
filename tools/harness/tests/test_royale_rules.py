@@ -2,7 +2,7 @@
 a player with a squadmate standing, a squadmate's held revive (and only theirs, and one let go starting over), a
 bleed-out credited to the downer, the gulag asked of every death, squads placed as they go out, the endgame, the
 last squad's win and the results' end; Glassed's draw (the last squads out on the same tick share the round, Royale's
-rule unchanged)."""
+rule unchanged; a leave, a gulag death and a lane's word in the settlement's window; the endgame from the event)."""
 
 import re
 import sys
@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
-         "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three"]
+         "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three",
+         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -69,11 +70,32 @@ NEGATIVE_CONTROLS = {
     "draw-decided-at-once": (("\tif (!settings->draws)\n\t{\n\t\troyale_rules_place_squads(rules, settings);",
                               "\tif (TRUE)\n\t{\n\t\troyale_rules_place_squads(rules, settings);"), "draw-two"),
     # the places and the round never settled
-    "draw-never-settled": (("\tif (settings->draws)\n\t\troyale_rules_place_squads(rules, settings);\n", ""), "draw-two"),
+    "draw-never-settled": (("\t/* (with draws, the last tick's events placed and the round decided) */\n"
+                            "\troyale_rules_settle(rules, settings);\n", ""), "draw-two"),
     # a draw of two squads not told
     "drawn-two-untold": (("return drawn > 1 ? drawn : 0;", "return drawn > 2 ? drawn : 0;"), "draw-two"),
     # a draw of three told as two
     "drawn-three-capped": (("return drawn > 1 ? drawn : 0;", "return drawn > 1 ? 2 : 0;"), "draw-three"),
+    # a settlement asked for that settles nothing: a leave after the last deaths shares the round
+    "settle-skipped": (("void royale_rules_settle(\n\tstruct royale_rules *rules,\n\tstruct royale_rules_settings const *settings)\n{\n\tif (settings->draws)",
+                        "void royale_rules_settle(\n\tstruct royale_rules *rules,\n\tstruct royale_rules_settings const *settings)\n{\n\tif (settings->draws && rules->phase == 0xEE)"),
+                       "draw-leave"),
+    # a leave deciding the round at once: two who leave together do not share it
+    "leave-decided-at-once": (("\trules->slots[slot].state = ROYALE_RULES_ELIMINATED;\n\troyale_rules_count_squads(rules, settings);",
+                               "\trules->slots[slot].state = ROYALE_RULES_ELIMINATED;\n\troyale_rules_place_squads(rules, settings);"),
+                              "draw-leave"),
+    # a death in the gulag deciding the round at once
+    "gulag-death-at-once": (("\troyale_rules_count_squads(rules, settings);\n}\n\nvoid royale_rules_leave(",
+                             "\tif (in_gulag)\n\t\troyale_rules_place_squads(rules, settings);\n\telse\n\t\troyale_rules_count_squads(rules, settings);\n}\n\nvoid royale_rules_leave("),
+                            "draw-gulag"),
+    # a lane's word deciding the round at once
+    "set-state-at-once": (("\troyale_rules_count_squads(rules, settings);\n}\n\n/* the squads drawn",
+                           "\troyale_rules_place_squads(rules, settings);\n}\n\n/* the squads drawn"),
+                          "draw-set-state"),
+    # the endgame left to the settlement, a tick late
+    "endgame-at-settlement": (("\trules->squads_alive = alive;\n\tif (rules->phase == ROYALE_RULES_PHASE_PLAY && alive > 1 && alive <= settings->endgame_squads)\n\t\troyale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);\n}",
+                               "\trules->squads_alive = alive;\n}"),
+                              "draw-endgame"),
     # the players past the limit left in, with no squad
     "past-limit-in": (("\t\trules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;", "\t\t;"), "solos-limit"),
 }

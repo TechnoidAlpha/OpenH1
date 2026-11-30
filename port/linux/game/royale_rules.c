@@ -230,6 +230,14 @@ static void royale_rules_count_squads(
 		royale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);
 }
 
+void royale_rules_settle(
+	struct royale_rules *rules,
+	struct royale_rules_settings const *settings)
+{
+	if (settings->draws)
+		royale_rules_place_squads(rules, settings);
+}
+
 short royale_rules_drawn(
 	struct royale_rules const *rules)
 {
@@ -460,8 +468,7 @@ void royale_rules_tick(
 	rules->phase_time++;
 	rules->match_time++;
 	/* (with draws, the last tick's events placed and the round decided) */
-	if (settings->draws)
-		royale_rules_place_squads(rules, settings);
+	royale_rules_settle(rules, settings);
 	switch (rules->phase)
 	{
 	case ROYALE_RULES_PHASE_LOBBY:

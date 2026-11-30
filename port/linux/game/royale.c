@@ -660,6 +660,9 @@ static void royale_host_tick(
 	long slot;
 	byte phase = royale.rules.phase;
 
+	/* (Glassed's draws: the last tick's deaths settled before anyone's
+	leave, so one who quits after a round is decided does not share it) */
+	royale_rules_settle(&royale.rules, &royale.settings);
 	/* (the lobby's players in; any who left out) */
 	data_iterator_new(&iterator, player_data);
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)

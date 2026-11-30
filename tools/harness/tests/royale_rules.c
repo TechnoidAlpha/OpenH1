@@ -449,6 +449,138 @@ static void case_draw_three(void)
 	}
 }
 
+/* a squad's first slot, NONE for none */
+static long slot_of_squad(short squad)
+{
+	long slot;
+
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		if (rules.slots[slot].squad == squad)
+			return slot;
+	}
+	return NONE;
+}
+
+/* four Glassed solos down to the last two, squads 2 and 3, out on their own
+ticks (the endgame) */
+static void last_two(struct royale_rules_settings *glassed)
+{
+	start_glassed(glassed, 4, 1);
+	squad_dies(glassed, 0);
+	royale_rules_tick(&rules, glassed, revivers, events, 77, gulag);
+	squad_dies(glassed, 1);
+	royale_rules_tick(&rules, glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_ENDGAME, "the last two in phase %d", rules.phase);
+}
+
+/* a leave in a draws game: one who quits after the last deaths, at the next
+tick (royale.c's order: the settlement, then the leaves, then the tick), does
+not turn the lone survivor's win into a draw (heard before the settlement,
+it would); two who leave in the same tick share the round */
+static void case_draw_leave(void)
+{
+	struct royale_rules_settings glassed;
+
+	last_two(&glassed);
+	squad_dies(&glassed, 2);
+	royale_rules_settle(&rules, &glassed);
+	royale_rules_leave(&rules, &glassed, slot_of_squad(3), gulag);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == 3 && royale_rules_drawn(&rules) == 0,
+		"a leave after the last deaths: phase %d, winner %d, drawn %d", rules.phase, rules.winner,
+		royale_rules_drawn(&rules));
+	CHECK(rules.placement[3] == 1 && rules.placement[2] == 2, "placed %d and %d", rules.placement[2],
+		rules.placement[3]);
+	/* (the leave heard before the settlement: the draw royale.c's order
+	keeps out) */
+	last_two(&glassed);
+	squad_dies(&glassed, 2);
+	royale_rules_leave(&rules, &glassed, slot_of_squad(3), gulag);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(royale_rules_drawn(&rules) == 2, "a leave before the settlement: drawn %d", royale_rules_drawn(&rules));
+	/* (both leave in one tick: a draw) */
+	last_two(&glassed);
+	royale_rules_settle(&rules, &glassed);
+	royale_rules_leave(&rules, &glassed, slot_of_squad(2), gulag);
+	royale_rules_leave(&rules, &glassed, slot_of_squad(3), gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_ENDGAME, "decided at the first leave: phase %d", rules.phase);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE && royale_rules_drawn(&rules) == 2,
+		"two leaves in one tick: phase %d, winner %d, drawn %d", rules.phase, rules.winner, royale_rules_drawn(&rules));
+}
+
+/* a death in the gulag in the settlement's window: the gulag's player's
+squad out with the island's last, the three share the round */
+static void case_draw_gulag(void)
+{
+	struct royale_rules_settings glassed;
+	short squad;
+
+	start_glassed(&glassed, 4, 1);
+	squad_dies(&glassed, 0);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	gulag_takes = 1;
+	squad_dies(&glassed, 1);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.slots[slot_of_squad(1)].state == ROYALE_RULES_GULAG && rules.phase == ROYALE_RULES_PHASE_PLAY,
+		"squad 1 in the gulag: state %d, phase %d", rules.slots[slot_of_squad(1)].state, rules.phase);
+	squad_dies(&glassed, 1);
+	squad_dies(&glassed, 2);
+	squad_dies(&glassed, 3);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE && royale_rules_drawn(&rules) == 3,
+		"a gulag death with the last: phase %d, winner %d, drawn %d", rules.phase, rules.winner,
+		royale_rules_drawn(&rules));
+	for (squad = 1; squad < 4; squad++)
+		CHECK(rules.placement[squad] == 1, "squad %d placed %d", squad, rules.placement[squad]);
+	CHECK(rules.slots[slot_of_squad(1)].reclaimer == ROYALE_RULES_RECLAIMER_LOST, "the gulag's loss not kept");
+}
+
+/* a lane's word (set_state: out) in the settlement's window counts with the
+tick's deaths */
+static void case_draw_set_state(void)
+{
+	struct royale_rules_settings glassed;
+
+	last_two(&glassed);
+	royale_rules_set_state(&rules, &glassed, slot_of_squad(2), ROYALE_RULES_ELIMINATED);
+	squad_dies(&glassed, 3);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE && royale_rules_drawn(&rules) == 2,
+		"set_state with a death: phase %d, winner %d, drawn %d", rules.phase, rules.winner, royale_rules_drawn(&rules));
+}
+
+/* with draws the endgame starts at the event that leaves its squads, not a
+tick later at the settlement; the event that ends the round starts none */
+static void case_draw_endgame(void)
+{
+	struct royale_rules_settings glassed;
+	long at;
+
+	start_glassed(&glassed, 4, 1);
+	squad_dies(&glassed, 0);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_PLAY, "three left in phase %d", rules.phase);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	at = rules.match_time;
+	squad_dies(&glassed, 1);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_ENDGAME && rules.phase_start == at,
+		"two left: phase %d from %ld, the event at %ld", rules.phase, rules.phase_start, at);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_ENDGAME && rules.phase_start == at, "settled: phase %d from %ld",
+		rules.phase, rules.phase_start);
+	/* (two of three out on one tick: the round the survivor's at the
+	settlement) */
+	start_glassed(&glassed, 4, 1);
+	squad_dies(&glassed, 0);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	squad_dies(&glassed, 1);
+	squad_dies(&glassed, 2);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == 3, "two of three out: phase %d, winner %d",
+		rules.phase, rules.winner);
+}
+
 /* more solos than squads: the first 64 drawn get one each, the rest are out,
 no squad past the arrays */
 static void case_solos_limit(void)
@@ -690,6 +822,14 @@ int main(int argc, char **argv)
 		case_draw_two();
 	else if (!strcmp(name, "draw-three"))
 		case_draw_three();
+	else if (!strcmp(name, "draw-leave"))
+		case_draw_leave();
+	else if (!strcmp(name, "draw-gulag"))
+		case_draw_gulag();
+	else if (!strcmp(name, "draw-set-state"))
+		case_draw_set_state();
+	else if (!strcmp(name, "draw-endgame"))
+		case_draw_endgame();
 	else
 		return 2;
 	return 0;

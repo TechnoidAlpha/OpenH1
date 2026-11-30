@@ -130,6 +130,11 @@ none); events[slot] gets each slot's ROYALE_RULES_EVENT_* (zeroed first).
 seed draws the squads at LOBBY's end. */
 void royale_rules_tick(struct royale_rules *rules, struct royale_rules_settings const *settings,
 	long const *reviver, byte *events, unsigned long seed, royale_rules_gulag_proc gulag);
+/* with draws (Glassed's), the events since the last settlement placed and
+the round decided now (royale_rules_tick does so first): royale.c's before a
+tick's leaves, so one who quits after the last deaths of a round already
+decided does not share it; without draws nothing (placed at each event) */
+void royale_rules_settle(struct royale_rules *rules, struct royale_rules_settings const *settings);
 /* a lethal hit on a slot's unit: TRUE if it is absorbed (the slot is
 downed now), FALSE if the unit dies */
 boolean royale_rules_lethal(struct royale_rules *rules, struct royale_rules_settings const *settings, long slot,
