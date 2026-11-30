@@ -13,12 +13,15 @@
 
 #define HIT_TEXTURES 512u
 #define MATERIAL_NO_HITS
+#define MATERIAL_DRAW_STAGES
 
 // the draw's uniforms (xgpu_spirv.h's struct xgpu_spirv_uniforms): its material, x its index plus one, y where this
 // frame's animated values start in the hit table; then the view's axis, the camera's forward (xgpu_vulkan_stream.c
 // checks the offset)
 layout(set = 0, binding = 1, std140) uniform Draw
 {
+    // (each stage's coordinates' scale, as the draws' pixel shaders take it: xgpu_spirv.c's U_TEXTURE_SCALE)
+    layout(offset = 496) vec4 texture_scale[4];
     layout(offset = 1520) vec4 material;
     vec4 material_view;
 } draw;
@@ -27,6 +30,29 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
     uint words[];
 } table;
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+// (the texture pass's own textures, as the draw binds them: xgpu_spirv.h's XGPU_SPIRV_SET_TEXTURES, a binding a stage)
+layout(set = 1, binding = 0) uniform sampler2D stage0;
+layout(set = 1, binding = 1) uniform sampler2D stage1;
+layout(set = 1, binding = 2) uniform sampler2D stage2;
+layout(set = 1, binding = 3) uniform sampler2D stage3;
+
+// a stage's texel at its coordinates (the draw's own sampling: implicit derivatives, the stage's sampler)
+vec4 draw_stage_texel(int stage, vec2 st)
+{
+    if (stage == 0)
+        return texture(stage0, st);
+    if (stage == 1)
+        return texture(stage1, st);
+    if (stage == 2)
+        return texture(stage2, st);
+    return texture(stage3, st);
+}
+
+// a projective stage's coordinates as the draws' pixel shaders make them (xT.xy / (xT.w != 0 ? xT.w : 1))
+vec2 projected(vec4 t)
+{
+    return t.xy / (t.w != 0.0 ? t.w : 1.0);
+}
 
 // (the vertex program's: xgpu_spirv.h's XGPU_SPIRV_LOCATION_*)
 layout(location = 2) in vec4 t0;
@@ -59,13 +85,13 @@ void main()
     uint material = index - 1u, frame_at = uint(draw.material.y + 0.5);
     uint at = HIT_EVALS + material * 32u;
     Coords c;
-    vec2 base = t0.xy;
+    vec2 base = projected(t0);
     vec2 bump_scale = vec2(uintBitsToFloat(table.words[at + 16u]), uintBitsToFloat(table.words[at + 17u]));
     float illumination_scale = uintBitsToFloat(table.words[at + 18u]);
-    c.st[COORD_BASE] = base;
-    c.st[COORD_PRIMARY] = t1.xy;
-    c.st[COORD_SECONDARY] = t2.xy;
-    c.st[COORD_MICRO] = t3.xy;
+    c.st[COORD_BASE] = base * draw.texture_scale[0].xy;
+    c.st[COORD_PRIMARY] = projected(t1) * draw.texture_scale[1].xy;
+    c.st[COORD_SECONDARY] = projected(t2) * draw.texture_scale[2].xy;
+    c.st[COORD_MICRO] = projected(t3) * draw.texture_scale[3].xy;
     c.st[COORD_BUMP] = base * bump_scale;
     c.st[COORD_ILLUMINATION] = base * illumination_scale;
     for (int k = 0; k < 6; k++)

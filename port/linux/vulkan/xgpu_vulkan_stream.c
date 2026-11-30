@@ -120,6 +120,8 @@ int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 #define CONSTANTS_RANGE (192 * 16)
 
 _Static_assert(sizeof(struct xgpu_spirv_uniforms) <= UNIFORMS_RANGE, "the uniforms' range");
+_Static_assert(offsetof(struct xgpu_spirv_uniforms, texture_scale) == 496,
+	"the stages' scales as lt/material_draw.frag reads them");
 _Static_assert(offsetof(struct xgpu_spirv_uniforms, material) == XGPU_SPIRV_UNIFORMS_MATERIAL,
 	"the material's uniforms as lt/material_draw.frag reads them");
 _Static_assert(XGPU_VULKAN_ADDRESS_REGION == XGPU_ADDRESS_REGION, "XGPU_ADDRESS_REGION's number");

@@ -143,11 +143,20 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     uint frame = frame_at + material * 8u;
 
     // the diffuse texture pass (t0 base, t1 primary detail, t2 secondary detail, t3 micro detail)
+#ifdef MATERIAL_DRAW_STAGES
+    // (the raster draw's: the texture pass's own four textures as it binds them, their samplers' filtering,
+    // anisotropy and LOD bias the draw's own: material_draw.frag's draw_stage_texel)
+    vec4 t0 = draw_stage_texel(0, c.st[COORD_BASE]);
+    vec4 t1 = draw_stage_texel(1, c.st[COORD_PRIMARY]);
+    vec4 t2 = draw_stage_texel(2, c.st[COORD_SECONDARY]);
+    vec4 t3 = draw_stage_texel(3, c.st[COORD_MICRO]);
+#else
     vec4 t0 = eval_texel(table.words[at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false);
     vec4 t1 = eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
     vec4 t2 = eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY],
         false);
     vec4 t3 = eval_texel(table.words[at + 5u], c.st[COORD_MICRO], c.dx[COORD_MICRO], c.dy[COORD_MICRO], false);
+#endif
     uint type = (bits >> 4) & 3u;
     vec3 r0;
     float r0a;
