@@ -212,6 +212,21 @@ void royale_bots_tick(void)
 
 	if (!royale_active() || !bots_royale.config)
 		return;
+	/* (Glassed's, on the host, which runs the bots: the island's blocked
+	boxes, which put a player out of their nearest side, closed to the bots'
+	searches, so no path leads through one) */
+	if (royale_glassed() && !network_game_distributed_client() && bots_royale.config->blocked_entrance_count > 0)
+	{
+		real_point3d minimums[ROYALE_MAXIMUM_BLOCKED_ENTRANCES], maximums[ROYALE_MAXIMUM_BLOCKED_ENTRANCES];
+		short index;
+
+		for (index = 0; index < bots_royale.config->blocked_entrance_count; index++)
+		{
+			minimums[index] = bots_royale.config->blocked_entrances[index].bounds.minimum;
+			maximums[index] = bots_royale.config->blocked_entrances[index].bounds.maximum;
+		}
+		bots_paths_close_boxes(minimums, maximums, bots_royale.config->blocked_entrance_count);
+	}
 	/* the tally: who went down where, and who is out */
 	data_iterator_new(&iterator, player_data);
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)

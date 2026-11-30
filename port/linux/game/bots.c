@@ -830,6 +830,8 @@ static struct
 	long learned[32];
 	long learned_count;
 	long closed_count;
+	/* (a Glassed island's) its blocked boxes' surfaces closed */
+	boolean boxes_closed;
 	/* the surfaces looked at for room above them, and those closed */
 	long scan_index;
 	boolean scan_done;
@@ -1840,6 +1842,43 @@ static void bots_paths_close_object(long object_index, char const *why)
 	platform_log("bots: %s %s at (%.1f %.1f %.1f): %ld walkable surfaces closed", why,
 		tag_get_name(object->definition_index), object->object.bounding_sphere_center.x,
 		object->object.bounding_sphere_center.y, object->object.bounding_sphere_center.z, closed);
+}
+
+boolean bots_paths_close_boxes(real_point3d const *minimums, real_point3d const *maximums, long count)
+{
+	struct collision_bsp const *bsp;
+	long box;
+
+	if (bots_paths.boxes_closed)
+		return TRUE;
+	if (!bots_paths_copy())
+		return FALSE;
+	bots_paths.boxes_closed = TRUE;
+	bsp = TAG_BLOCK_GET_ELEMENT(&bots_paths.structure.collision_bsp, 0, struct collision_bsp);
+	for (box = 0; box < count; box++)
+	{
+		real_point3d const *minimum = &minimums[box], *maximum = &maximums[box];
+		long surface_index, closed = 0;
+
+		for (surface_index = 0; surface_index < bsp->surfaces.count; surface_index++)
+		{
+			real_point3d corners[BOTS_SURFACE_CORNERS], middle;
+			real reach;
+			long corner_count;
+
+			if (bots_paths_walkable_surface(bsp, surface_index, corners, &corner_count, &middle, &reach) &&
+				middle.x > minimum->x && middle.x < maximum->x && middle.y > minimum->y && middle.y < maximum->y &&
+				middle.z > minimum->z && middle.z < maximum->z)
+			{
+				bots_paths.walkable[surface_index] &= (byte)~FLAG(BOTS_PATHFINDING_WALKABLE_BIT);
+				closed++;
+			}
+		}
+		bots_paths.closed_count += closed;
+		platform_log("bots: blocked box %ld (%.1f %.1f %.1f .. %.1f %.1f %.1f): %ld walkable surfaces closed", box,
+			minimum->x, minimum->y, minimum->z, maximum->x, maximum->y, maximum->z, closed);
+	}
+	return TRUE;
 }
 
 /* the walkable surfaces with no room above them closed, a few a tick from

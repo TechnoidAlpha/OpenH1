@@ -92,6 +92,11 @@ struct bots_bot_view
 boolean bots_bot_view(long bot_index, struct bots_bot_view *view);
 /* the bots' paths reach ground at the point (or near it) */
 boolean bots_point_on_ground(real_point3d const *point);
+/* (a Glassed island's blocked boxes, bots_royale.c) the walkable surfaces
+whose middle lies in one of the boxes (count, each a minimum and a maximum
+corner) closed to the searches, once a copy of the surfaces is made, and
+again after a new one; FALSE while there is none to close them in */
+boolean bots_paths_close_boxes(real_point3d const *minimums, real_point3d const *maximums, long count);
 
 /* a map's start and end (players.c) */
 void bots_initialize_for_new_map(void);
