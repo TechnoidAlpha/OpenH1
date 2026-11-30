@@ -82,9 +82,8 @@
 #define BOUNCE_REACH 32.0
 #define SPECULAR_REACH 25.0
 #define SPECULAR_FADE 0.8
-// (reflection_seen's guess of a model's light, it has no lightmap; and the approximate hit reading's texture level,
-// hit_material_approximate's: the M2 handoff's)
-#define OBJECT_LIGHT 0.6
+// the approximate hit reading's texture level (hit_material_approximate's, reflection_strength's for a model: the M2
+// handoff's)
 #define ALBEDO_LEVEL 2.0
 // the roughness where the guides have none (no MCC/mod .orm.png): the structure's, an object's
 #define ROUGH_STRUCTURE 0.08
@@ -121,19 +120,6 @@ struct Hit
     vec3 p, n, shaded, albedo, emission, glow;
     int owner;
 };
-
-// the angle a pixel spans at the view's middle (lt/e1.frag's ray_lift's pixel width): the primary rays' cone
-float pixel_angle()
-{
-    return 2.0 * length(pass.camera[2].xyz) /
-        (length(pass.camera[1].xyz) * max(float(pass.corners.z - pass.corners.x), 1.0));
-}
-
-// a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
-float pixel_wide(vec3 p)
-{
-    return pixel_angle() * length(p - pass.camera[0].xyz);
-}
 
 void frame_about(vec3 n, out vec3 t, out vec3 b)
 {
@@ -225,7 +211,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        if ((skip < 0 || candidate == 0 || candidate != skip) && alpha_passes(q))
+        if ((skip < 0 || candidate == 0 || candidate != skip) && alpha_passes(q, d, cone))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
@@ -667,14 +653,17 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     return vec4(e, 1.0 + float(block_hash(block)) + 1024.0 * float(which));
 }
 
-// how much of the reflection a pixel shows (its own surface's: the eye's ray to its point, the material record there):
-// the shader's strength head-on to grazing (the record's flags, Schlick's fresnel at this view's cosine c) times its
-// specular mask (the base, bump or multipurpose map's alpha); and the light it would reflect, guessed from the light
-// there: Halo's lightmap's (linear) and the pass's direct light this frame (the reservoirs' binding), as on a
-// half-bright surface. 0 where the eye's ray finds no surface at the pixel's point. (Only the segment of the eye's ray
-// about the point is traced, within the tolerance either side: the pixel's own surface is what is looked for, and the
-// pre-pass already found it nearest; a whole ray from the eye cost as much as the reflections' own rays.)
-float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
+// the strength of a pixel's specular lobe (its own surface's: the eye's ray to its point), the luminance of the share
+// of the reflected light it shows: the material's specular albedo at this view (lt/material.glsl: the reflection pass's
+// tint head-on to grazing, its brightness, the specular mask; linear), evaluated at the pixel's own footprint (its
+// neighbours' rays). A model (no evaluation in the table yet: the M2 handoff) its record's strength at Schlick's
+// fresnel for this view's cosine c, by its specular mask (the base, bump or multipurpose map's alpha). Only light
+// decides what a reflection shows, never a guess of it: a lobe of any strength is traced (the ray budget is the
+// sampler's); 0 none, or where the eye's ray finds no surface at the pixel's point. derived the roughness its
+// shader's data gives (world_rt_game.c's material_roughness: -1 none). (Only the segment of the eye's ray about the
+// point is traced, within the tolerance either side: the pixel's own surface is what is looked for, and the pre-pass
+// already found it nearest; a whole ray from the eye cost as much as the reflections' own rays.)
+float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float derived)
 {
     derived = -1.0;
     vec3 eye = pass.camera[0].xyz, d = p - eye;
@@ -685,7 +674,7 @@ float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
     float start = max(distance - tolerance, 0.0);
     rayQueryInitializeEXT(q, scene, 0u, MASK_REFLECTIONS, eye + d * start, 0.0, d, distance + tolerance - start);
     while (rayQueryProceedEXT(q))
-        if (alpha_passes(q))
+        if (alpha_passes(q, d, vec2(pixel_angle() * start, pixel_angle())))
             rayQueryConfirmIntersectionEXT(q);
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
         return 0.0;
@@ -699,20 +688,22 @@ float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
     uint flags = table.words[at + 2u];
-    // (the roughness its shader's data gives, world_rt_game.c's material_roughness: -1 none)
     uint code = (flags >> ROUGHNESS_SHIFT) & ROUGHNESS_MASK;
     derived = code != 0u ? float(code) * ROUGHNESS_STEP : -1.0;
+    Material m = material_hit(q, eye, d, pixel_ray(pixel + ivec2(1, 0), owner), pixel_ray(pixel + ivec2(0, 1), owner),
+        normalize(pass.camera[1].xyz), pass.owners.y);
+    if (m.known)
+        return luminance_of(m.specular);
     float perpendicular = float((flags >> 16) & 255u) / 128.0, parallel = float(flags >> 24) / 128.0;
     if (max(perpendicular, parallel) <= 0.0)
         return 0.0;
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
-    vec2 st = vec2(0.0), lst = vec2(0.0);
+    vec2 st = vec2(0.0);
     for (int corner = 0; corner < 3; corner++)
     {
         uint first = attributes + table.words[corners + uint(corner)] * 6u;
         st += w[corner] * vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        lst += w[corner] * unpackSnorm2x16(table.words[first + 4u]);
     }
     uint kind = table.words[at + 1u];
     vec2 scale = kind == KIND_MODEL ? vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u])) :
@@ -722,10 +713,7 @@ float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
     float mask = mask_map != 0u ?
         textureLod(hit_textures[nonuniformEXT(min(mask_map, HIT_TEXTURES - 1u))], st * scale, ALBEDO_LEVEL).a : 1.0;
     float f = pow(clamp(1.0 - c, 0.0, 1.0), 5.0);
-    uint page = table.words[at + 14u];
-    float light = page != 0u ? luminance_of(pow(hit_texel(page, lst, 0.0), vec3(2.2))) : pow(OBJECT_LIGHT, 2.2);
-    light += 0.5 * max(luminance_of(texelFetch(reservoirs, pixel, 0).rgb), 0.0);
-    return mix(perpendicular, parallel, f) * mask * light;
+    return mix(perpendicular, parallel, f) * mask;
 }
 
 // GGX's lobe (~/dev/rt2-realtime-design.md section 10) toward l, pi D Vis (Smith's height-correlated visibility): the
@@ -869,9 +857,9 @@ vec4 specular_main(ivec2 pixel)
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint byte = (material >> 16) & 255u;
     vec3 v = normalize(pass.camera[0].xyz - p), normal = dot(shaded, v) > 0.0 ? shaded : n;
-    // (only where the reflection can be seen: elsewhere the cube map, as the game drew it)
+    // (only where the surface has a specular lobe)
     float derived;
-    if (reflection_seen(pixel, p, max(dot(normal, v), 0.0), derived) < pass.indirect[2].z)
+    if (!(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
         return vec4(0.0, 0.0, 0.0, -1.0);
     // (the roughness: the material map's (the guides'), else its shader's data's (the record's), else by owner)
     float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived :

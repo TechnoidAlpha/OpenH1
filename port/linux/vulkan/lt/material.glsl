@@ -356,22 +356,9 @@ Material material_hit_cone(rayQueryEXT q, vec3 d, float wide, vec3 view_axis, ui
     mat3 tbn;
     if (!hit_surface(q, material, st, uv, position, tbn))
         return m;
-    vec3 e1 = position[1] - position[0], e2 = position[2] - position[0], plane = cross(e1, e2);
-    float area = dot(plane, plane), facing = dot(d, plane);
-    vec2 duv[2] = vec2[2](vec2(0.0), vec2(0.0));
-    if (area >= 1.0e-24 && abs(facing) >= 1.0e-20)
-    {
-        // (two diameters across the ray, Duff et al.'s frame about d, along d onto the plane)
-        float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
-        vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
-        for (int k = 0; k < 2; k++)
-        {
-            vec3 v = across[k] * wide;
-            v -= d * (dot(v, plane) / facing);
-            float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
-            duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
-        }
-    }
-    return material_environment(material, st, duv[0], duv[1], tbn, view_axis, frame_at);
+    // (lt/e1.frag's cone_footprint, as its alpha test reads the same hit)
+    vec2 dx, dy;
+    cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
 }
 #endif
