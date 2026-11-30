@@ -541,8 +541,12 @@ static struct
 	int check;
 	unsigned check_generation;
 	/* (and each pixel's class, check_images[2]: 0.25 the structure's, 0.5 a
-	model's, 0.75 the first-person weapon's; 0 none: the check's coverage) */
-	struct xgpu_vulkan_image *check_images[3];
+	model's, 0.75 the first-person weapon's; 0 none: the check's coverage;
+	its gba the evaluation's self-illumination S, the structure's. And
+	classic's S, check_images[3]: the lightmap pass as the game's own, its
+	lightmap black, material_illumination_check, from black: a 1x1 of 0) */
+	struct xgpu_vulkan_image *check_images[4], *black;
+	int check_black;
 	struct stream_pipeline *check_entries, *check_drawing;
 	struct xgpu_stream_pipeline_define *check_definitions;
 	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; the
@@ -3155,6 +3159,10 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	memcpy(draw.textures, stream.textures, sizeof(draw.textures));
 	/* (a structure's material draw: its bump map at the normal map's
 	binding, by its base map's sampler) */
+	/* (HALO_LT_MATERIAL_CHECK's classic S: the lightmap pass's lightmap, its
+	stage 2, black: material_illumination_check) */
+	if (material.check_drawing && material.check_black && material.black)
+		draw.textures[2].image = material.black;
 	if (material.drawing && material.bump)
 	{
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].image = material.bump;
@@ -3390,6 +3398,7 @@ static int compose_model(void)
 }
 
 static int material_draw(const struct draw_input *input);
+static void material_illumination_check(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
 
 static void draw_input(const struct draw_input *input)
@@ -3416,9 +3425,11 @@ static void draw_input(const struct draw_input *input)
 		}
 		prepass_draw(input);
 		/* (checking: a model's draw its material's evaluation too, after its
-		twin) */
+		twin; a structure's lightmap pass its classic self-illumination) */
 		if (model)
 			(void)material_draw(input);
+		else if (material.check > 0 && MATERIAL_TAGGED() && MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP)
+			material_illumination_check(input);
 		return;
 	}
 	/* (M3: a structure pass the compose lit, left out) */
@@ -5441,7 +5452,7 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.drawn)
 	{
-		for (k = 0; k < 6 + (material.check > 0 ? 3 : 0); k++)
+		for (k = 0; k < 6 + (material.check > 0 ? 4 : 0); k++)
 		{
 			/* (the pre-pass's own inputs and guides as they are: cleared with
 			it) */
@@ -5646,6 +5657,68 @@ static int material_draw(const struct draw_input *input)
 	}
 	stream.world_now = 0;
 	return 1;
+}
+
+/* HALO_LT_MATERIAL_CHECK (M3's classic reproduction of S): a structure's
+lightmap pass drawn as the game's own (its pixel shader as the classic
+renderer makes it: no enhanced dynamic lights, occlusion or display.hdr
+tags), unblended into check_images[3] over the twins' depth, equal, with its
+lightmap (stage 2) black: its final combiner, L b material_color + r0
+(rasterizer_xbox_environment.c's lightmap pass), is then r0 alone, the
+self-illumination S, beside the evaluation's (lt/material_draw.frag's
+class image's gba: Material's illumination); compared in
+material_words_check */
+static void material_illumination_check(const struct draw_input *input)
+{
+	static const float zero[4];
+	uint32_t id = stream.pipeline_id;
+	const struct xgpu_stream_pipeline_define *definition = stream.definition;
+	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
+	struct xgpu_stream_pipeline_define classic;
+
+	if (stream.preparing || !id || id >= XGPU_STREAM_PIPELINES || !definition || !material.check_images[3] ||
+		!material.check_entries || !material.check_definitions)
+		return;
+	if (!material.black)
+	{
+		int32_t one[1][4] = { { 0, 0, 1, 1 } };
+
+		material.black = prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA16F, 1, 1);
+		if (!material.black)
+			return;
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+		xgpu_vulkan_set_target_views(material.black, NULL, 0, 1);
+		xgpu_vulkan_clear((const int32_t (*)[4])one, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
+			1.0f, 0);
+	}
+	classic = *definition;
+	classic.key.pixel.dynamic_lights = classic.pixel_program.dynamic_lights = 0;
+	classic.key.pixel.hdr = classic.pixel_program.hdr = 0;
+	classic.key.pixel.per_pixel_lighting = classic.pixel_program.per_pixel_lighting = 0;
+	classic.key.pixel.ambient_occlusion = classic.pixel_program.ambient_occlusion = 0;
+	classic.key.pixel.texture_modes &= ~XGPU_TEXTURE_MODES_RT_REFLECTION;
+	if (memcmp(&classic, &material.check_definitions[id], sizeof(classic)))
+	{
+		material.check_definitions[id] = classic;
+		memset(&material.check_entries[id], 0, sizeof(material.check_entries[id]));
+	}
+	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+	xgpu_vulkan_set_target_views(material.check_images[3], prepass.depth, 0, 1);
+	material.check_drawing = &material.check_entries[id];
+	material.check_black = 1;
+	stream.definition = &material.check_definitions[id];
+	stream.world_now = 1;
+	(void)draw_pipeline(input, 0);
+	stream.world_now = 0;
+	material.check_black = 0;
+	material.check_drawing = NULL;
+	stream.definition = definition;
+	stream.pipeline = pipeline;
+	stream.pipeline_id = id;
+	/* (the pre-pass's own targets again: material_bind's) */
+	if (xgpu_vulkan_lt_mode() && prepass.guides)
+		xgpu_vulkan_set_motion_target(prepass.guides, prepass.inputs);
+	xgpu_vulkan_set_target_views(prepass.inputs, prepass.depth, 0, 1);
 }
 
 /* HALO_LT_MATERIAL_CHECK's images this frame: the evaluation's T and M,
@@ -5890,6 +5963,17 @@ pixels with inputs (PRESENT) and the material draws', the mismatches of
 each word (the guides where the twin's inputs are PRESENT alone: an
 occluder writes none), their largest difference (the normals' in snorm
 steps, the distance's relative), and the first mismatches' words */
+/* a half float's value (the check's images: read as halves) */
+static double check_half(uint16_t h)
+{
+	int exponent = (h >> 10) & 31;
+	double mantissa = (double)(h & 1023), value;
+
+	value = !exponent ? ldexp(mantissa, -24) : exponent == 31 ? (mantissa ? NAN : INFINITY) :
+		ldexp(1.0 + mantissa / 1024.0, exponent - 15);
+	return (h & 0x8000) ? -value : value;
+}
+
 static void material_words_check(void)
 {
 	static const char *const class_names[4] = { "none", "structure", "model", "first-person weapon" };
@@ -5897,8 +5981,17 @@ static void material_words_check(void)
 		"guides.shaded", "guides.normal", "guides.material", "guides.motion" };
 	const char *path = getenv("HALO_LT_MATERIAL_CHECK_REPORT");
 	uint32_t *twin_inputs = NULL, *twin_guides = NULL, *mine_inputs = NULL, *mine_guides = NULL;
-	uint16_t *classes = NULL;
+	uint16_t *classes = NULL, *illumination = NULL;
 	unsigned long pixels[4] = { 0 }, present[4] = { 0 }, mine_present[4] = { 0 }, wrong[4][8] = { { 0 } };
+	/* (the structure's S: its pixels with classic's, those whose 8-bit
+	operand differs, the most it differs by, in steps) */
+	unsigned long lit_pixels = 0, lit_wrong = 0;
+	int lit_largest = 0, lit_shown = 0;
+	/* (a model's reflection tint v1, a ray's hit's from the record against
+	the draw's own: the pixels, those apart by an 8-bit step or more, the
+	most, in steps; the class's green, lt/material_draw.frag) */
+	unsigned long tint_pixels = 0, tint_wrong = 0;
+	int tint_largest = 0;
 	double largest[4][8] = { { 0 } };
 	uint32_t width = prepass.width, height = prepass.height, x, y;
 	int shown[4][8] = { { 0 } }, c, w;
@@ -5912,6 +6005,12 @@ static void material_words_check(void)
 		xgpu_vulkan_read_words(material.words[1], 0, &mine_guides) != 1 ||
 		xgpu_vulkan_read_halves(material.check_images[2], 0, &classes) != 1 || !(out = fopen(path, "w")))
 		goto done;
+	/* (classic's S, where it was drawn this frame) */
+	if (material.check_images[3] && xgpu_vulkan_read_halves(material.check_images[3], 0, &illumination) != 1)
+	{
+		free(illumination);
+		illumination = NULL;
+	}
 	for (y = 0; y < height; y++)
 	{
 		for (x = 0; x < width; x++)
@@ -5924,6 +6023,45 @@ static void material_words_check(void)
 
 			pixels[is]++;
 			present[is] += twin_present;
+			if (is == 2 || is == 3)
+			{
+				int steps = (int)floor(check_half(classes[at + 1]) * 255.0 + 0.5);
+
+				tint_pixels++;
+				tint_wrong += steps > 0;
+				if (steps > tint_largest)
+					tint_largest = steps;
+			}
+			/* (the structure's S, the evaluation's (the class's gba) against
+			classic's: each channel the 8-bit operand the combiners hold) */
+			if (is == 1 && illumination)
+			{
+				int k, most = 0;
+
+				lit_pixels++;
+				for (k = 0; k < 3; k++)
+				{
+					int a = (int)floor(check_half(classes[at + 1 + k]) * 255.0 + 0.5);
+					int b = (int)floor(check_half(illumination[at + k]) * 255.0 + 0.5);
+
+					if (abs(a - b) > most)
+						most = abs(a - b);
+				}
+				if (most)
+				{
+					lit_wrong++;
+					if (most > lit_largest)
+						lit_largest = most;
+					if (lit_shown < 3)
+					{
+						lit_shown++;
+						fprintf(out, "mismatch illumination at %u,%u: material %.4f %.4f %.4f, classic %.4f %.4f "
+							"%.4f\n", x, y, check_half(classes[at + 1]), check_half(classes[at + 2]),
+							check_half(classes[at + 3]), check_half(illumination[at]),
+							check_half(illumination[at + 1]), check_half(illumination[at + 2]));
+					}
+				}
+			}
 			mine_present[is] += (mine_inputs[at + 1] & XGPU_WORLD_AO_INPUT_PRESENT) != 0;
 			for (w = 0; w < 8; w++)
 			{
@@ -5989,6 +6127,11 @@ static void material_words_check(void)
 		for (w = 0; w < 8; w++)
 			fprintf(out, "    %s: %lu wrong (largest %.6g)\n", word_names[w], wrong[c][w], largest[c][w]);
 	}
+	fprintf(out, "model reflection tint (a hit's v1, f = (N.V)^4, against the draw's): %lu px, %lu apart (largest %d "
+		"steps of 255)\n", tint_pixels, tint_wrong, tint_largest);
+	if (illumination)
+		fprintf(out, "structure illumination: %lu px, %lu wrong (largest %d steps of 255)\n", lit_pixels, lit_wrong,
+			lit_largest);
 done:
 	if (out)
 		fclose(out);
@@ -5997,6 +6140,7 @@ done:
 	free(mine_inputs);
 	free(mine_guides);
 	free(classes);
+	free(illumination);
 }
 
 static void stream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_prepass *record)
@@ -6059,7 +6203,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				memset(material.untagged, 0, XGPU_STREAM_PIPELINES * sizeof(uint32_t));
 			if (material.counted)
 				memset(material.counted, 0, XGPU_WORLD_RT_MATERIALS * sizeof(*material.counted));
-			for (k = 0; material.check > 0 && k < 3; k++)
+			for (k = 0; material.check > 0 && k < 4; k++)
 				material.check_images[k] = prepass_image(material.check_images[k], XGPU_VULKAN_FORMAT_RGBA16F,
 					target->width, target->height);
 		}

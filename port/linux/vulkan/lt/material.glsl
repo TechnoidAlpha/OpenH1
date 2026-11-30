@@ -25,6 +25,12 @@
 #define EVAL_SELF_ILLUMINATION (1u << 12)
 #define EVAL_SELF_ILLUMINATION_UNFILTERED (1u << 13)
 #define EVAL_REFLECTION (1u << 19)
+// (R3: the shader's reflection a dynamic mirror (its reflection flags' dynamic mirror bit, with a brightness): a
+// perfect specular surface, roughness 0, its reflection the traced one in the place of classic's second view, its
+// strength the reflection pass's as for any reflection (the mirror pass's mirror_color from the same constants, by the
+// same mask). The game's record sets it (world_rt_game.c, with xgpu_stream.h's _BIT_DYNAMIC_MIRROR: the next game
+// side); a record without it has none)
+#define EVAL_DYNAMIC_MIRROR (1u << 21)
 
 struct Material
 {
@@ -217,7 +223,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     // the reflection pass's strength at the view (its stage 3), by the mask (and the bump map's colour where the
     // bump map is the specular mask: its final combiner's F)
     m.specular = vec3(0.0);
-    if ((bits & EVAL_REFLECTION) != 0u)
+    if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
     {
         vec4 perpendicular = eval_color(table.words[at + 22u]), parallel = eval_color(table.words[at + 23u]);
         float f = reg(dot(m.normal, -view_axis));

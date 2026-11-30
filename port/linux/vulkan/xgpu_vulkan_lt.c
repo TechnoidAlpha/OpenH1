@@ -25,9 +25,9 @@ The pass is a triangle over the window drawn as the light-shadow passes
 are (xgpu_vulkan_light_shadows.c: the backend's draw sets, the occlusion's
 with the ray-traced scene, the hit set), its kernels GLSL compiled offline
 (lt/e1.vert, lt/e1.frag; tools/vulkan_lt_shaders.py). Its image is then
-the one the surfaces read at display.rt_bounce's binding, which they add,
-in this mode, after the game's own lights, linearly (xgpu_spirv.c's
-lt_e1_add).
+the one the surfaces read at display.rt_bounce's binding, which the
+engine's compose applies once to the material pass's albedos (M3:
+lt/compose.frag, xgpu_vulkan_lt_compose).
 
 HALO_LT_E1_DUMP ("1-5,30,100-120": frames counted from the count's last
 start) writes the mean at those frames as half floats into HALO_LT_E1_DUMP_DIR

@@ -128,7 +128,7 @@ layout(location = 5) out vec4 fog;
 // pass's, xgpu_vulkan_stream.c's check)
 layout(location = 6) out vec4 check;
 // (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
-// first-person weapon's; 0 none)
+// first-person weapon's; 0 none; gba the structure's self-illumination S, gamma)
 layout(location = 7) out vec4 klass;
 
 #include "material.glsl"
@@ -329,6 +329,20 @@ void main()
     emission = vec4(m.emission, 1.0);
     fog = fogged;
     check = classic;
+    // (HALO_LT_MATERIAL_CHECK: the reflection's tint and strength a ray's hit derives from the record, material_model's
+    // v1, lerp(parallel, perpendicular, f) with f = (N.V)^4 by the eye's direction, against the draw's own v1 (its
+    // vertex program's): their largest channel's difference in the class's green, xgpu_vulkan_stream.c's report)
+    if ((flags & MATERIAL_FLAG_CUBE) != 0u)
+    {
+        uint at = HIT_EVALS + (index - 1u) * 32u;
+        float f = reg(dot(interpolated_normal(), normalize(world_block.grid0.xyz - world_position)));
+        f = reg(f * f);
+        f = reg(f * f);
+        vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
+        vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
+        vec4 apart = abs(clamp(mix(parallel, perpendicular, f), 0.0, 1.0) - clamp(d1, 0.0, 1.0));
+        klass.g = max(max(apart.r, apart.g), max(apart.b, apart.a));
+    }
 }
 #else
 void main()
@@ -366,7 +380,7 @@ void main()
     // mean's length: L = 0, normals spread every way, is an infinite variance, the guide's byte its most)
     vec4 bump_texel;
     inputs = input_words(true);
-    klass = vec4(0.25, 0.0, 0.0, 1.0);
+    klass = vec4(0.25, 0.0, 0.0, 0.0);
     {
         bump_texel = texture(bump_map, c.st[COORD_BUMP]);
         vec3 bump = 2.0 * bump_texel.rgb - vec3(1.0);
@@ -379,7 +393,9 @@ void main()
         vec3 mean = world_tangent * bump.x + world_binormal * bump.y + surface * bump.z;
         vec3 shaded = dot(mean, mean) > 0.0 ? normalize(mean) : surface;
         float spread = min(length(bump), 1.0);
-        guides = guide_words(shaded, true, -1.0, (1.0 - spread) / spread);
+        // (a dynamic mirror a perfect specular surface: roughness 0, R3; else the shader's own, the record's)
+        guides = guide_words(shaded, true, (table.words[at + 1u] & EVAL_DYNAMIC_MIRROR) != 0u ? 0.0 : -1.0,
+            (1.0 - spread) / spread);
     }
     vec3 n = normalize(world_normal.xyz);
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), n);
@@ -391,5 +407,8 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = vec4(m.texture_result, m.mask);
+    // (HALO_LT_MATERIAL_CHECK: the self-illumination S too, against classic's lightmap pass's r0,
+    // xgpu_vulkan_stream.c's material_illumination_check)
+    klass.gba = m.illumination;
 }
 #endif
