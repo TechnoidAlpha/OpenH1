@@ -238,25 +238,25 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
 }
 
 #ifndef MATERIAL_NO_HITS
-// the material a ray's committed hit meets (q after its proceed loop), its texture footprint from the pixel's
-// neighbouring rays (origin, their directions dx_dir, dy_dir: the raster's derivatives, exactly, on the hit's plane);
-// view_axis as material_environment's. Unknown where the hit has no attributes or its shader no evaluation yet.
-Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_dir, vec3 view_axis, uint frame_at)
+// a committed hit's triangle (q after its proceed loop): its material, base coordinates st and its corners' (uv), its
+// corners' world positions, its frame (tangent, binormal, normal: world space, the vertices' interpolated). False
+// where its mesh has no attributes
+bool hit_surface(rayQueryEXT q, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
 {
-    Material m;
-    m.known = false;
+    material = 0u;
+    st = vec2(0.0);
+    tbn = mat3(1.0);
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
     uint record = mesh << 2, attributes = table.words[record + 1u];
     if (attributes == 0u)
-        return m;
+        return false;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
         (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
     uint corners = table.words[record] + primitive * 3u;
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
-    uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
+    material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
     mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
-    vec3 position[3], normal[3], tangent[3];
-    vec2 uv[3];
+    vec3 normal[3], tangent[3];
     float flip = 1.0;
     for (int corner = 0; corner < 3; corner++)
     {
@@ -280,7 +280,30 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
     }
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
-    vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
+    st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
+    mat3 normal_to_world = mat3(to_world);
+    vec3 nn = normalize(normal_to_world * (w.x * normal[0] + w.y * normal[1] + w.z * normal[2]));
+    vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
+    tt = normalize(tt - nn * dot(nn, tt));
+    // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
+    // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
+    tbn = mat3(tt, cross(nn, tt) * flip, nn);
+    return true;
+}
+
+// the material a ray's committed hit meets (q after its proceed loop), its texture footprint from the pixel's
+// neighbouring rays (origin, their directions dx_dir, dy_dir: the raster's derivatives, exactly, on the hit's plane);
+// view_axis as material_environment's. Unknown where the hit has no attributes or its shader no evaluation yet.
+Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_dir, vec3 view_axis, uint frame_at)
+{
+    Material m;
+    m.known = false;
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(q, material, st, uv, position, tbn))
+        return m;
     // (the neighbouring rays on the triangle's plane: their barycentrics, so their coordinates)
     vec3 e1 = position[1] - position[0], e2 = position[2] - position[0];
     vec3 plane = cross(e1, e2);
@@ -296,13 +319,46 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
         float wy = dot(cross(at_plane, e2), plane) / area, wz = dot(cross(e1, at_plane), plane) / area;
         duv[k] = (1.0 - wy - wz) * uv[0] + wy * uv[1] + wz * uv[2] - st;
     }
-    mat3 normal_to_world = mat3(to_world);
-    vec3 nn = normalize(normal_to_world * (w.x * normal[0] + w.y * normal[1] + w.z * normal[2]));
-    vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
-    tt = normalize(tt - nn * dot(nn, tt));
-    // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
-    // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
-    vec3 bb = cross(nn, tt) * flip;
-    return material_environment(material, st, duv[0], duv[1], mat3(tt, bb, nn), view_axis, frame_at);
+    return material_environment(material, st, duv[0], duv[1], tbn, view_axis, frame_at);
+}
+
+// ---------- the secondary rays' hits (lt/indirect.glsl's trace: the bounce, reflections, radiance cache, light grid)
+//
+// Their footprint is their ray cone's (Akenine-Moller et al., "Texture Level of Detail Strategies for Real-Time Ray
+// Tracing", 2019, and "Improved Shader and Texture Level of Detail Using Ray Cones", 2021): the cone's width at the
+// hit (its width where it left plus its apex angle times the distance), a disk across the ray laid along the ray onto
+// the triangle's plane (so a grazing hit's footprint stretches, as the raster's does), its two diameters the texture
+// derivatives: the raster's analogue. A ray's apex angle is the solid angle its sample stands for: one of n drawn with
+// density pdf (per steradian) stands for 1 / (n pdf) steradians (lobe_spread); a mirror ray that stands for a whole
+// lobe (the reflections lit live: the texture's level prefilters the hit) takes the lobe's (cone_spread)
+
+// the apex angle of a cone of solid angle omega (steradians; a narrow cone's, pi (angle / 2)^2)
+float cone_spread(float omega)
+{
+    return 2.0 * sqrt(max(omega, 0.0) / 3.14159265);
+}
+
+// a sampled ray's apex angle: one of n drawn with density pdf
+float lobe_spread(float pdf, float n)
+{
+    return cone_spread(1.0 / max(n * pdf, 1.0e-6));
+}
+
+// the material at a committed hit along d (unit), its ray cone wide across the ray there (world units); view_axis as
+// material_environment's. Unknown as material_hit's
+Material material_hit_cone(rayQueryEXT q, vec3 d, float wide, vec3 view_axis, uint frame_at)
+{
+    Material m;
+    m.known = false;
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(q, material, st, uv, position, tbn))
+        return m;
+    // (lt/e1.frag's cone_footprint, as its alpha test reads the same hit)
+    vec2 dx, dy;
+    cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
 }
 #endif

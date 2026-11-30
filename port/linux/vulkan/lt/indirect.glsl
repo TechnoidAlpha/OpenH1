@@ -3,15 +3,15 @@
 // left out; drawn by xgpu_vulkan_lt_indirect.c. Every mode is a triangle over its target; control.w says which:
 //
 // BOUNCE (half resolution, a texel a 2x2 block): one cosine ray (the guides' bump-mapped normal) from the block's
-//   pixel of this frame's phase (another of the block where that one has no surface); at its hit, the material
-//   record's albedo (linear) times the hit's direct light (hit_direct: every kind of light, one sample each) plus its
-//   indirect light (hit_indirect: the radiance cache's there, by its coverage, else the path's next bounce). Out:
-//   rgb the irradiance's sample (a
-//   cosine sample's estimator: albedo x the hit's irradiance), a 1 + the block's light-id hash (block_hash: its four
+//   pixel of this frame's phase (another of the block where that one has no surface); at its hit, its material's
+//   albedo (linear: the material table's, lt/material.glsl, at the ray cone's footprint) times the hit's direct
+//   light (hit_direct: every kind of light, one sample each, at its bump-mapped normal) plus its indirect light
+//   (hit_indirect: the radiance cache's there, by its coverage, else the path's next bounce). Out: rgb the
+//   irradiance's sample (a cosine sample's estimator: albedo x the hit's irradiance), a 1 + the block's light-id hash (block_hash: its four
 //   pixels' lights, whichever it traced) + 1024 x the block's pixel.
 // SPECULAR_RAY (full resolution, the guides' specular mask's pixels): one GGX ray (Heitz's visible normals; the
-//   guides' roughness, else a fallback by owner); its hit shaded as Halo's lightmap x albedo (the record's lightmap
-//   page; a model 0.6 of its albedo, as display.rt_reflections had it) plus the dynamic direct and the cache, faded
+//   guides' roughness, else a fallback by owner); its hit lit live, as the primary view lights a pixel
+//   (reflection_radiance: its material's emission plus its albedo times its direct light and the cache's), faded
 //   to nothing at the reach. Out: rgb the radiance (linear), a the hit's distance (0 a miss, -1 no specular).
 // COMBINE: the bounce's blocks about each pixel on its surface, weighted (the half resolution's upsampling), added
 //   to the direct light's 1-spp sample (the denoiser's input: one diffuse signal) or, ACCUMULATE, counted in their
@@ -45,6 +45,7 @@
 //   at a reduced resolution too), texel 1 its near and far clip.
 
 #include "indirect_cache.glsl"
+#include "material.glsl"
 
 #define BOUNCE 4096
 #define SPECULAR_RAY 8192
@@ -81,8 +82,8 @@
 #define BOUNCE_REACH 32.0
 #define SPECULAR_REACH 25.0
 #define SPECULAR_FADE 0.8
-// a model's light in a reflection (it has no lightmap) and the albedo's texture level
-#define OBJECT_LIGHT 0.6
+// the approximate hit reading's texture level (hit_material_approximate's, reflection_strength's for a model: the M2
+// handoff's)
 #define ALBEDO_LEVEL 2.0
 // the roughness where the guides have none (no MCC/mod .orm.png): the structure's, an object's
 #define ROUGH_STRUCTURE 0.08
@@ -108,11 +109,15 @@
 // whose light the rays' misses already show as the sky)
 #define SUN_SPEC_WIDEST 0.2
 
+// a ray's hit (trace): where, its geometric normal n and its material's shaded (bump-mapped) normal, both toward the
+// ray; its albedo (linear), the light its material gives of itself (emission: the structure's, lt/material.glsl) and
+// a model's self-illumination (glow, the M2 handoff's); wide its ray cone's width there (world units, across the
+// ray: the next ray's cone starts at it)
 struct Hit
 {
     bool hit, attributes;
-    float t;
-    vec3 p, n, albedo, surface, glow;
+    float t, wide;
+    vec3 p, n, shaded, albedo, emission, glow;
     int owner;
 };
 
@@ -153,57 +158,60 @@ vec3 hit_texel(uint slot, vec2 st, float level)
     return textureLod(hit_textures[nonuniformEXT(min(slot, HIT_TEXTURES - 1u))], st, level).rgb;
 }
 
-// the level's static light where an object stands, for an object a reflection meets (it has no lightmap): the
-// lightmap of the structure straight below the hit, as Halo lights its models from the lightmap under them
-// (render_objects.c's model lighting samples it there), gamma; OBJECT_LIGHT where no structure is within reach below
-// (~/dev/rt2-realtime-design.md section 10, "Reflection hits")
-#define BELOW_REACH 8.0
-vec3 light_below(vec3 p)
+// the hit table's approximate material at a hit whose shader has no evaluation in the material table yet: today's
+// reading, the base map at a fixed level (the detail map's biased multiply for an environment shader), a model's
+// self-illumination by its multipurpose map. THE M2 HANDOFF (~/dev/rt2-material-pass.md section 5): the models'
+// hits (shader_model) go to material_hit_cone when M2 puts their evaluation in the table, and this goes with them;
+// until then it is their one path (and a structure shader of a class not yet evaluated: M6's transparents)
+void hit_material_approximate(inout Hit hit, uint at, vec2 st, bool reflection)
 {
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, RT_MASK_STRUCTURE, p + vec3(0.0, 0.0, 0.05), 0.0,
-        vec3(0.0, 0.0, -1.0), BELOW_REACH);
-    while (rayQueryProceedEXT(q))
-        rayQueryConfirmIntersectionEXT(q);
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec3(OBJECT_LIGHT);
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
-    uint record = mesh << 2, attributes = table.words[record + 1u];
-    if (attributes == 0u)
-        return vec3(OBJECT_LIGHT);
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
-    uint corners = table.words[record] + primitive * 3u;
-    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
-    uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
-    uint page = table.words[at + 14u];
-    if (page == 0u)
-        return vec3(OBJECT_LIGHT);
-    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
-    vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
-    vec2 lst = vec2(0.0);
-    for (int corner = 0; corner < 3; corner++)
-        lst += w[corner] * unpackSnorm2x16(table.words[attributes + table.words[corners + uint(corner)] * 6u + 4u]);
-    return hit_texel(page, lst, 0.0);
+    uint kind = table.words[at + 1u];
+    vec2 scale = kind == KIND_MODEL ? vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u])) :
+        vec2(1.0);
+    float level = reflection ? HIT_LEVEL : ALBEDO_LEVEL;
+    vec3 base = hit_texel(table.words[at + 7u], st * scale, level);
+    uint detail = table.words[at + 8u];
+    if (detail != 0u && kind == KIND_ENVIRONMENT)
+        base *= 2.0 * hit_texel(detail, st * uintBitsToFloat(table.words[at + 9u]), level);
+    base = clamp(base, 0.0, 1.0);
+    hit.albedo = pow(base, vec3(2.2));
+    // (a model's self-illumination, lit live: an object's own lamps, the light it gives what it meets; as the model
+    // pass draws it, the colour masked by the multipurpose map's green added to the light before the albedo
+    // multiplies, so its radiance is albedo x (mask x colour)^2.2 (tools/rt_truth's HaloSelfIllum), by 1: it emits
+    // what it shows, the same radiance its lamps give (world_rt.c, lt_light_colour.h's colour as drawn))
+    uint glow = table.words[at + 15u];
+    if (kind == KIND_MODEL && glow != 0u && (pass.lights.z & LIGHTS_REAL) != 0)
+    {
+        float mask = hit_texel(table.words[at + 10u], st * scale, level).g;
+        hit.glow = hit.albedo * pow(clamp(unpackUnorm4x8(glow).rgb * mask, 0.0, 1.0), vec3(2.2));
+    }
 }
 
-// the first surface along d of the instances mask takes (alpha-tested; skip's object left out, -1 none, the
-// structure never): where, its normal (toward the ray), its albedo (linear) and, with lightmap, Halo's colour there
-// (base x detail x lightmap, gamma), from the hit table (xgpu_spirv.c's rt_reflection_texel's reading).
+// the first surface along d (unit) of the instances mask takes (alpha-tested; skip's object left out, -1 none, the
+// structure never), its ray cone cone (x its width at origin, y its apex angle: lt/material.glsl's ray cones): where,
+// its normals (toward the ray), and its material: the material table's evaluation (lt/material.glsl's
+// material_hit_cone: the shader's every map at the cone's footprint, its detail functions, micro detail, material
+// colour, animation and bump map; albedo, emission and the bump-mapped normal), else hit_material_approximate (the M2
+// handoff). reflection: a reflection's ray (only the approximate reading's level differs). The lightmap is no part of
+// a hit: its light is the pass's, at the hit.
 // The viewer's own body (the third-person model a local player sees from in first person, the instances'
 // XGPU_WORLD_AO_INSTANCE_PLAYER), by ~/dev/rt2-realtime-design.md section 1.3's rule: the eye never sees it (it sees
 // the first-person weapon and hands, drawn where the body is not), so the rays that carry light to what the eye sees
 // leave it out, as the direct light's shadow rays do (MASK_AO: the bounce's); a reflection shows it, as a mirror
 // shows the player (MASK_REFLECTIONS)
-Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool lightmap, uint mask)
+Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask, vec2 cone)
 {
-    Hit hit = Hit(false, false, 0.0, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0);
+    Hit hit;
+    hit.hit = hit.attributes = false;
+    hit.t = hit.wide = 0.0;
+    hit.p = hit.n = hit.shaded = hit.albedo = hit.emission = hit.glow = vec3(0.0);
+    hit.owner = 0;
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        if ((skip < 0 || candidate == 0 || candidate != skip) && alpha_passes(q))
+        if ((skip < 0 || candidate == 0 || candidate != skip) && alpha_passes(q, d, cone))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
@@ -211,6 +219,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool lightmap, uint mask)
     hit.hit = true;
     hit.t = rayQueryGetIntersectionTEXT(q, true);
     hit.p = origin + d * hit.t;
+    hit.wide = cone.x + cone.y * hit.t;
     hit.owner = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
     uint record = mesh << 2, attributes = table.words[record + 1u];
@@ -224,44 +233,32 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool lightmap, uint mask)
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
-    vec2 st = vec2(0.0), lst = vec2(0.0);
+    vec2 st = vec2(0.0);
     vec3 normal = vec3(0.0);
     for (int corner = 0; corner < 3; corner++)
     {
         uint first = attributes + table.words[corners + uint(corner)] * 6u;
         st += w[corner] * vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
         normal += w[corner] * unfold(unpackSnorm2x16(table.words[first + 2u]));
-        lst += w[corner] * unpackSnorm2x16(table.words[first + 4u]);
     }
     hit.n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * normal);
-    if (dot(hit.n, d) > 0.0)
-        hit.n = -hit.n;
-    uint kind = table.words[at + 1u];
-    vec2 scale = kind == KIND_MODEL ? vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u])) :
-        vec2(1.0);
-    float level = lightmap ? HIT_LEVEL : ALBEDO_LEVEL;
-    vec3 base = hit_texel(table.words[at + 7u], st * scale, level);
-    uint detail = table.words[at + 8u];
-    if (detail != 0u && kind == KIND_ENVIRONMENT)
-        base *= 2.0 * hit_texel(detail, st * uintBitsToFloat(table.words[at + 9u]), level);
-    base = clamp(base, 0.0, 1.0);
-    hit.albedo = pow(base, vec3(2.2));
-    // (a model's self-illumination, lit live: an object's own lamps, the light it gives what it meets; as the model
-    // pass draws it, the colour masked by the multipurpose map's green added to the light before the albedo
-    // multiplies, so its radiance is albedo x (mask x colour)^2.2 (tools/rt_truth's HaloSelfIllum), by 1: it emits
-    // what it shows, the same radiance its lamps give (world_rt.c, lt_light_colour.h's colour as drawn). The level's
-    // own glowing surfaces are its emitters, sampled apart (emitter_sample))
-    uint glow = table.words[at + 15u];
-    if (kind == KIND_MODEL && glow != 0u && (pass.lights.z & LIGHTS_REAL) != 0)
+    float side = dot(hit.n, d) > 0.0 ? -1.0 : 1.0;
+    hit.n *= side;
+    hit.shaded = hit.n;
+    // (the view's axis at the hit, for the reflection strength's Fresnel: the ray's direction)
+    Material m = material_hit_cone(q, d, hit.wide, d, pass.owners.y);
+    if (!m.known)
     {
-        float mask = hit_texel(table.words[at + 10u], st * scale, level).g;
-        hit.glow = hit.albedo * pow(clamp(unpackUnorm4x8(glow).rgb * mask, 0.0, 1.0), vec3(2.2));
+        hit_material_approximate(hit, at, st, reflection);
+        return hit;
     }
-    if (lightmap)
-    {
-        uint page = table.words[at + 14u];
-        hit.surface = clamp(base * (page != 0u ? hit_texel(page, lst, 0.0) : light_below(hit.p)), 0.0, 1.0);
-    }
+    hit.albedo = m.diffuse;
+    hit.emission = m.emission;
+    // (the bump-mapped normal on the ray's side, as the vertex normal is turned; one that dips below the triangle's
+    // plane the plane's, as lt/e1.frag takes a pixel's)
+    vec3 shaded = m.normal * side;
+    if (dot(shaded, hit.n) > 0.0)
+        hit.shaded = shaded;
     return hit;
 }
 
@@ -453,8 +450,9 @@ vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 // whose one sample is a pixel's; a hit's light is averaged after it (the bounce's several rays a block, its history
 // and the cache; a reflection's by the denoiser's specular history), so a 2 + 8 ray estimate of each hit's share
 // (about 40% of the pass's rays, ~/dev/rt2-unified-design.md section 1; 1.3 ms of a30's reflections on the iGPU)
-// bought noise the averaging already removes. The dome's light is not here: it is the cache's (sky_at)
-vec3 suns_at(vec3 p, vec3 n, ivec2 pixel, float salt)
+// bought noise the averaging already removes. The dome's light is not here: it is the cache's (sky_at). n the hit's
+// geometric normal (its ray's lift, the side a sun's ray leaves from), shaded its material's (the cosine)
+vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
 {
     vec3 light = vec3(0.0);
     vec3 origin = p + n * ray_lift(p);
@@ -465,7 +463,7 @@ vec3 suns_at(vec3 p, vec3 n, ivec2 pixel, float salt)
         if (t4.w < 0.0 || t5.w > DOME_DIAMETER)
             continue;
         vec3 f = t1.xyz, up = row_texel(row, 2).xyz, left = row_texel(row, 3).xyz;
-        float half_cos = cos(0.5 * t5.w), axis = max(dot(n, f), 0.0);
+        float half_cos = cos(0.5 * t5.w), axis = max(dot(shaded, f), 0.0);
         if (axis <= 0.0)
             continue;
         vec2 disk = concentric(stratified(pixel, salt + 0.5 + 0.37 * float(s)));
@@ -486,8 +484,8 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
 {
     bool found;
     vec3 cached = cache_find(hit.p, hit.n, found);
-    return suns_at(hit.p, hit.n, pixel, salt) + (found ? vec3(0.0) : ray ? dome_at(hit.p, hit.n, pixel, salt) :
-        dome_radiance() * (0.5 + 0.5 * hit.n.z));
+    return suns_at(hit.p, hit.n, hit.shaded, pixel, salt) + (found ? vec3(0.0) : ray ? dome_at(hit.p, hit.n, pixel,
+        salt) : dome_radiance() * (0.5 + 0.5 * hit.shaded.z));
 }
 
 // a bounce hit's direct light (the pass's units: the irradiance its albedo reflects): every kind of light at the hit,
@@ -502,14 +500,14 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
 {
     vec3 lit;
     if (di_hit_on())
-        lit = di_hit_layers(hit.p, hit.n, hit.owner, h, dynamic);
+        lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, h, dynamic);
     else
     {
-        dynamic = object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, salt,
-            h);
-        lit = emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+        dynamic = object_lamp_sample(hit.p, hit.n, hit.shaded, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel,
+            salt, h);
+        lit = emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
     }
-    lit += suns_at(hit.p, hit.n, pixel, salt + 1.0);
+    lit += suns_at(hit.p, hit.n, hit.shaded, pixel, salt + 1.0);
     return lit;
 }
 
@@ -527,12 +525,15 @@ vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 // light and the cache there, a ray that leaves a level lit live the dome's. So the cache's edge is no edge in the
 // light: the mixture's expectation is the interpolated cache where it is whole and the traced bounce where it is empty
 vec3 hit_indirect(Hit hit, ivec2 pixel, float salt, inout uint h)
-{    float coverage;
+{
+    float coverage;
     vec3 cached = cache_covered(hit.p, hit.n, coverage);
     if (coverage >= 1.0 || random(h) < coverage)
         return cached;
     vec3 d = cosine_direction(hit.n, stratified(pixel, salt));
-    Hit next = trace(hit.p + hit.n * ray_lift(hit.p), d, SUN_REACH, -1, false, MASK_AO);
+    // (its cone from the hit's footprint, one cosine sample's share of the hemisphere)
+    Hit next = trace(hit.p + hit.n * ray_lift(hit.p), d, SUN_REACH, -1, false, MASK_AO,
+        vec2(hit.wide, lobe_spread(max(dot(d, hit.n), 0.0) / 3.14159265, 1.0)));
     if (!next.hit)
         return dome_radiance();
     if (!next.attributes)
@@ -625,7 +626,9 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
             continue;
         // (lit live: as far as the sky, a ray that leaves the scene the dome's)
         bool real = real_sky();
-        Hit hit = trace(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner), false, MASK_AO);
+        // (its cone: the block's footprint (2 x 2 pixels), one of the frame's rays' share of the cosine lobe)
+        Hit hit = trace(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner), false, MASK_AO,
+            vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))));
         if (hit.hit)
         {
             hit_sum += hit.t;
@@ -634,7 +637,9 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // (the hit lit by the level's light sources too, one point and ray: their light bounces, and the cache, which
         // gathers these samples, carries it on to the next bounce: a room lit only through its doors by the next
         // rooms' lamps, a10's cryo deck)
-        // (an object's lamp the ray meets is not added: its light is the hit's direct light, object_lamp_sample's)
+        // (an object's lamp the ray meets is not added: its light is the hit's direct light, object_lamp_sample's; nor
+        // the structure's emission: the level's emitters are the origin's direct light (the unified list's), until
+        // M5 makes them the materials' emission, ~/dev/rt2-material-pass.md section 5)
         if (hit.attributes)
             e += hit.albedo * (hit_direct(hit, pixel, 6.0 + 17.0 * float(k), h) +
                 hit_indirect(hit, pixel, 7.0 + 17.0 * float(k), h));
@@ -648,14 +653,17 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     return vec4(e, 1.0 + float(block_hash(block)) + 1024.0 * float(which));
 }
 
-// how much of the reflection a pixel shows (its own surface's: the eye's ray to its point, the material record there):
-// the shader's strength head-on to grazing (the record's flags, Schlick's fresnel at this view's cosine c) times its
-// specular mask (the base, bump or multipurpose map's alpha); and the light it would reflect, guessed from the light
-// there: Halo's lightmap's (linear) and the pass's direct light this frame (the reservoirs' binding), as on a
-// half-bright surface. 0 where the eye's ray finds no surface at the pixel's point. (Only the segment of the eye's ray
-// about the point is traced, within the tolerance either side: the pixel's own surface is what is looked for, and the
-// pre-pass already found it nearest; a whole ray from the eye cost as much as the reflections' own rays.)
-float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
+// the strength of a pixel's specular lobe (its own surface's: the eye's ray to its point), the luminance of the share
+// of the reflected light it shows: the material's specular albedo at this view (lt/material.glsl: the reflection pass's
+// tint head-on to grazing, its brightness, the specular mask; linear), evaluated at the pixel's own footprint (its
+// neighbours' rays). A model (no evaluation in the table yet: the M2 handoff) its record's strength at Schlick's
+// fresnel for this view's cosine c, by its specular mask (the base, bump or multipurpose map's alpha). Only light
+// decides what a reflection shows, never a guess of it: a lobe of any strength is traced (the ray budget is the
+// sampler's); 0 none, or where the eye's ray finds no surface at the pixel's point. derived the roughness its
+// shader's data gives (world_rt_game.c's material_roughness: -1 none). (Only the segment of the eye's ray about the
+// point is traced, within the tolerance either side: the pixel's own surface is what is looked for, and the pre-pass
+// already found it nearest; a whole ray from the eye cost as much as the reflections' own rays.)
+float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float derived)
 {
     derived = -1.0;
     vec3 eye = pass.camera[0].xyz, d = p - eye;
@@ -666,7 +674,7 @@ float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
     float start = max(distance - tolerance, 0.0);
     rayQueryInitializeEXT(q, scene, 0u, MASK_REFLECTIONS, eye + d * start, 0.0, d, distance + tolerance - start);
     while (rayQueryProceedEXT(q))
-        if (alpha_passes(q))
+        if (alpha_passes(q, d, vec2(pixel_angle() * start, pixel_angle())))
             rayQueryConfirmIntersectionEXT(q);
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
         return 0.0;
@@ -680,20 +688,22 @@ float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
     uint flags = table.words[at + 2u];
-    // (the roughness its shader's data gives, world_rt_game.c's material_roughness: -1 none)
     uint code = (flags >> ROUGHNESS_SHIFT) & ROUGHNESS_MASK;
     derived = code != 0u ? float(code) * ROUGHNESS_STEP : -1.0;
+    Material m = material_hit(q, eye, d, pixel_ray(pixel + ivec2(1, 0), owner), pixel_ray(pixel + ivec2(0, 1), owner),
+        normalize(pass.camera[1].xyz), pass.owners.y);
+    if (m.known)
+        return luminance_of(m.specular);
     float perpendicular = float((flags >> 16) & 255u) / 128.0, parallel = float(flags >> 24) / 128.0;
     if (max(perpendicular, parallel) <= 0.0)
         return 0.0;
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
-    vec2 st = vec2(0.0), lst = vec2(0.0);
+    vec2 st = vec2(0.0);
     for (int corner = 0; corner < 3; corner++)
     {
         uint first = attributes + table.words[corners + uint(corner)] * 6u;
         st += w[corner] * vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        lst += w[corner] * unpackSnorm2x16(table.words[first + 4u]);
     }
     uint kind = table.words[at + 1u];
     vec2 scale = kind == KIND_MODEL ? vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u])) :
@@ -703,10 +713,7 @@ float reflection_seen(ivec2 pixel, vec3 p, float c, out float derived)
     float mask = mask_map != 0u ?
         textureLod(hit_textures[nonuniformEXT(min(mask_map, HIT_TEXTURES - 1u))], st * scale, ALBEDO_LEVEL).a : 1.0;
     float f = pow(clamp(1.0 - c, 0.0, 1.0), 5.0);
-    uint page = table.words[at + 14u];
-    float light = page != 0u ? luminance_of(pow(hit_texel(page, lst, 0.0), vec3(2.2))) : pow(OBJECT_LIGHT, 2.2);
-    light += 0.5 * max(luminance_of(texelFetch(reservoirs, pixel, 0).rgb), 0.0);
-    return mix(perpendicular, parallel, f) * mask * light;
+    return mix(perpendicular, parallel, f) * mask;
 }
 
 // GGX's lobe (~/dev/rt2-realtime-design.md section 10) toward l, pi D Vis (Smith's height-correlated visibility): the
@@ -804,31 +811,30 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
 }
 
 // the light a reflection's hit sends back along its ray (linear): the hit as the eye would see it there, lit as the
-// primary view lights a pixel, so that a reflected room is the room. Its glow (a model's self-illumination), and its
-// albedo times its irradiance: the direct light by the primary's own estimators at the hit (the unified list's
+// primary view lights a pixel, so that a reflected room is the room. Its material's emission (the structure's: a
+// lamp's panel seen in a mirror is the panel as the eye sees it; the level's emitters' light reaches the pixel's lobe
+// only by its rays, direct_specular takes the dynamic lights' and suns' shine alone), a model's glow (its
+// self-illumination, the M2 handoff's), and its albedo times its irradiance at its bump-mapped normal: the direct light by the primary's own estimators at the hit (the unified list's
 // lights, lt/di.glsl's di_hit_light: the level's light sources, the objects' lamps, the dynamic lights and the
 // flashlight, each sample with its shadow ray; the suns one ray each, suns_at) and the indirect by the same radiance
 // cache the bounce reads (an object's hit too: the cache keeps no object's own samples, but the light about an object
 // is the world's there), where the cache holds nothing there the sky's dome unblocked by the share of it the normal
-// faces (no ray: a reflection's single sample a pixel shows, a dome ray's hit-or-miss flickered). A level the
-// lightmap lights (not lit live, the primary's light there its lightmap's): the hit's lightmap colour, as the
-// primary shows it, plus the dynamic light and the cache. HALO_LT_DI=old: the old samplers at the hit, as the
-// primary's then are. The cube map is no light here: it is what a ray that leaves the scene shows (the compose's
+// faces (no ray: a reflection's single sample a pixel shows, a dome ray's hit-or-miss flickered). The lightmap is
+// never the hit's light, a level not lit live (a check's one light alone) too. HALO_LT_DI=old: the old samplers at
+// the hit, as the primary's then are. The cube map is no light here: it is what a ray that leaves the scene shows (the compose's
 // miss, xgpu_spirv.c's lt_reflection_texel)
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    if ((pass.lights.z & LIGHTS_REAL) == 0)
-        return hit.glow + pow(hit.surface, vec3(2.2)) + hit.albedo * (direct_one(hit.p, hit.n, hit.owner, pixel, salt,
-            h) + cache_at(hit));
-    vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.owner, h) : direct_one(hit.p, hit.n, hit.owner, pixel,
-        salt, h) + emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+    vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.shaded, hit.owner, h) : direct_one(hit.p, hit.n,
+        hit.owner, pixel, salt, h) + emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner,
+        true);
     if (pass.lights.y > 0)
-        direct += suns_at(hit.p, hit.n, pixel, salt + 1.0);
+        direct += suns_at(hit.p, hit.n, hit.shaded, pixel, salt + 1.0);
     bool found;
     vec3 indirect = cache_find(hit.p, hit.n, found);
     if (!found && real_sky())
-        indirect = dome_radiance() * (0.5 + 0.5 * hit.n.z);
-    vec3 radiance = hit.glow + hit.albedo * (direct + indirect);
+        indirect = dome_radiance() * (0.5 + 0.5 * hit.shaded.z);
+    vec3 radiance = hit.emission + hit.glow + hit.albedo * (direct + indirect);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
@@ -851,9 +857,9 @@ vec4 specular_main(ivec2 pixel)
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint byte = (material >> 16) & 255u;
     vec3 v = normalize(pass.camera[0].xyz - p), normal = dot(shaded, v) > 0.0 ? shaded : n;
-    // (only where the reflection can be seen: elsewhere the cube map, as the game drew it)
+    // (only where the surface has a specular lobe)
     float derived;
-    if (reflection_seen(pixel, p, max(dot(normal, v), 0.0), derived) < pass.indirect[2].z)
+    if (!(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
         return vec4(0.0, 0.0, 0.0, -1.0);
     // (the roughness: the material map's (the guides'), else its shader's data's (the record's), else by owner)
     float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived :
@@ -890,6 +896,11 @@ vec4 specular_main(ivec2 pixel)
     vec3 origin = p + n * ray_lift(p), sum = vec3(0.0);
     float distance = 0.0;
     uint h = seed(pixel, 13u);
+    // (the rays' cone: the pixel's footprint, widening as the pixel's own cone (a flat mirror's reflection of it) and
+    // by the lobe each ray stands for: GGX's reflected directions spread about 2 alpha either side of the mirror's
+    // (its half-vectors' tangent alpha, doubled by the reflection), a cone of pi (2 alpha)^2 steradians, each of the
+    // rays a share; a mirror ray the whole lobe, prefiltered by its texture's level)
+    vec2 cone = vec2(pixel_wide(p), pixel_angle() + cone_spread(3.14159265 * 4.0 * alpha * alpha / float(rays)));
     for (int k = 0; k < rays; k++)
     {
         vec3 l = mirror ? reflect(-v, normal) : reflect(-v, ggx_visible_normal(v, normal,
@@ -900,7 +911,7 @@ vec4 specular_main(ivec2 pixel)
             l = reflect(-v, n);
         // (every owner's: a surface sees itself, the player too; but not from the first-person weapon, which stands
         // in for the player's own third-person body and held weapon, drawn where they are: MASK_AO)
-        Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, first_person(owner) ? MASK_AO : MASK_REFLECTIONS);
+        Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, first_person(owner) ? MASK_AO : MASK_REFLECTIONS, cone);
         if (!hit.attributes)
             continue;
         vec3 radiance = reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
@@ -939,12 +950,13 @@ vec3 hemisphere_direction(vec3 n, vec2 xi)
 }
 
 // a path's vertex: what a ray from origin along w meets (hit), and what it sends back along the ray, its layers:
-// its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene
-void cache_vertex(vec3 origin, vec3 w, ivec2 pixel, float salt, inout uint h, out Hit hit, out vec3 direct,
+// its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene. The ray's cone
+// starts wide (the footprint it leaves from), one uniform sample's share of the hemisphere (lt/material.glsl)
+void cache_vertex(vec3 origin, vec3 w, float wide, ivec2 pixel, float salt, inout uint h, out Hit hit, out vec3 direct,
     out vec3 direct_dynamic)
 {
     direct = direct_dynamic = vec3(0.0);
-    hit = trace(origin, w, SUN_REACH, -1, false, MASK_AO);
+    hit = trace(origin, w, SUN_REACH, -1, false, MASK_AO, vec2(wide, lobe_spread(1.0 / 6.2831853, 1.0)));
     if (!hit.hit)
     {
         direct = dome_radiance();
@@ -986,7 +998,7 @@ void cache_update_main(ivec2 texel)
     vec3 w0 = hemisphere_direction(n0, vec2(random(h), random(h)));
     Hit hit1;
     vec3 s1, d1;
-    cache_vertex(p0 + n0 * ray_lift(p0), w0, pixel, 41.0, h, hit1, s1, d1);
+    cache_vertex(p0 + n0 * ray_lift(p0), w0, pixel_wide(p0), pixel, 41.0, h, hit1, s1, d1);
     bool moved = hit1.hit && hit1.owner > 0;
     if (!hit1.hit || !hit1.attributes)
     {
@@ -1003,7 +1015,7 @@ void cache_update_main(ivec2 texel)
         vec3 w1 = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
         Hit hit2;
         vec3 s2, d2;
-        cache_vertex(hit1.p + hit1.n * ray_lift(hit1.p), w1, pixel, 43.0, h, hit2, s2, d2);
+        cache_vertex(hit1.p + hit1.n * ray_lift(hit1.p), w1, hit1.wide, pixel, 43.0, h, hit2, s2, d2);
         // (the path ends at v2: the cache's estimate there, whatever share of it is known: an entry not yet known is
         // unknown, not dark; scaled by that share, each bounce lost it again and the cache held one bounce)
         float coverage2;
@@ -1223,7 +1235,9 @@ vec3 sphere_direction(vec2 xi)
 vec3 grid_indirect(vec3 p, vec3 n, ivec2 texel, inout uint h)
 {
     vec3 d = cosine_direction(n, vec2(random(h), random(h)));
-    Hit hit = trace(p, d, SUN_REACH, -1, false, MASK_AO);
+    // (a point's cone: no width where it leaves, one cosine sample's share of the hemisphere)
+    Hit hit = trace(p, d, SUN_REACH, -1, false, MASK_AO,
+        vec2(0.0, lobe_spread(max(dot(d, n), 0.0) / 3.14159265, 1.0)));
     if (hit.attributes)
         return hit.albedo * (hit_direct(hit, texel, 33.0, h) + hit_indirect(hit, texel, 34.0, h));
     return !hit.hit && real_sky() ? dome_radiance() : vec3(0.0);
@@ -1283,16 +1297,17 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     here.attributes = true;
     here.t = 0.0;
     here.p = p;
-    here.albedo = here.surface = here.glow = vec3(0.0);
+    here.wide = 0.0;
+    here.albedo = here.emission = here.glow = vec3(0.0);
     here.owner = -1;
-    here.n = n;
+    here.n = here.shaded = n;
     vec3 front = hit_direct(here, texel, 31.0, h);
-    here.n = -n;
+    here.n = here.shaded = -n;
     vec3 back = hit_direct(here, texel, 33.0, h);
     // (the indirect light, smooth over the sphere, one face's a frame, the faces in turn: its mean over every
     // normal the same, half the paths)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
-    here.n = side;
+    here.n = here.shaded = side;
     vec3 indirect = grid_indirect(p, side, texel, h);
     if (any(isnan(front)) || any(isinf(front)))
         front = vec3(0.0);

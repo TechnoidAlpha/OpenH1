@@ -175,6 +175,19 @@ layout(set = 0, binding = 1, std140) uniform Pass
 #endif
 } pass;
 
+// the angle a pixel spans at the view's middle: the primary rays' cone (lt/material.glsl's ray cones)
+float pixel_angle()
+{
+    return 2.0 * length(pass.camera[2].xyz) /
+        (length(pass.camera[1].xyz) * max(float(pass.corners.z - pass.corners.x), 1.0));
+}
+
+// a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
+float pixel_wide(vec3 p)
+{
+    return pixel_angle() * length(p - pass.camera[0].xyz);
+}
+
 // how far a ray starts off its receiver: the receiver's point is found on
 // the pixel's middle ray, at the drawn point's distance, and the drawn point
 // lies anywhere in the pixel (the camera's jitter, the pass's own scale), so
@@ -183,9 +196,7 @@ layout(set = 0, binding = 1, std140) uniform Pass
 // whole triangles shadowed by themselves)
 float ray_lift(vec3 p)
 {
-    float pixel_width = 2.0 * length(pass.camera[2].xyz) /
-        (length(pass.camera[1].xyz) * max(float(pass.corners.z - pass.corners.x), 1.0));
-    return 0.004 + 1.5 * pixel_width * length(p - pass.camera[0].xyz);
+    return 0.004 + 1.5 * pixel_wide(p);
 }
 
 // ---------- the first-person weapon's pixels (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON, their inputs' owner word)
@@ -328,8 +339,36 @@ float falloff_at(float x)
     return mix(pass.falloff[low >> 2][low & 3], pass.falloff[high >> 2][high & 3], t - f);
 }
 
-// an alpha-tested candidate taken where its alpha map passes (xgpu_spirv.c's rt_candidate_commits)
-bool alpha_passes(rayQueryEXT q)
+// a ray cone's footprint on a triangle (lt/material.glsl's ray cones): the disk wide across the unit ray d, laid along
+// d onto the triangle's plane (edges e1 = p1 - p0, e2 = p2 - p0), its two diameters' changes of the coordinates
+// (corners' uv), the texture derivatives; 0 where the triangle has no area or d runs within its plane
+void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+{
+    dx = dy = vec2(0.0);
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane), facing = dot(d, plane);
+    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+        return;
+    // (two diameters across the ray, Duff et al.'s frame about d)
+    float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
+    vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
+    vec2 duv[2];
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 v = across[k] * wide;
+        v -= d * (dot(v, plane) / facing);
+        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
+        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+    }
+    dx = duv[0];
+    dy = duv[1];
+}
+
+// an alpha-tested candidate taken where its alpha map passes (xgpu_spirv.c's rt_candidate_commits), the map read at
+// the footprint of the ray's cone there (d the ray's unit direction, cone its width where it left and its apex angle:
+// lt/material.glsl's ray cones), as its material is (material_hit_cone): a grate or a leaf cuts out as the raster's
+// alpha test at the same footprint
+bool alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
 {
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
@@ -340,30 +379,44 @@ bool alpha_passes(rayQueryEXT q)
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
     uint at = HIT_MATERIALS + (material << 4);
+    // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data, lt/material.glsl's hit_surface)
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
     vec2 uv[3];
+    vec3 position[3];
     for (int corner = 0; corner < 3; corner++)
     {
-        uint first = attributes + table.words[corners + uint(corner)] * 6u;
+        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
     }
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
-    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) *
-        vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 dx, dy;
+    cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
+        position[2] - position[0], uv, dx, dy);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-    return textureLod(hit_textures[nonuniformEXT(slot)], st, HIT_LEVEL).a > uintBitsToFloat(table.words[at + 3u]);
+    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale).a >
+        uintBitsToFloat(table.words[at + 3u]);
 }
 
 // whether the segment from origin along d for t_max is clear (the light's wearer and the receiver's own object left
-// out; the structure never)
+// out; the structure never). Its alpha tests at the cone of the receiver's footprint carried toward the light, the
+// pixel's width at its origin (a beam: a point light's rays from a pixel's footprint converge on it no faster than
+// the footprint is wide)
 float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
 {
+    vec3 unit = normalize(d);
+    vec2 cone = vec2(pixel_wide(origin), 0.0);
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
         bool taken = candidate == 0 || (uint(candidate) != owner && candidate != receiver);
-        if (taken && alpha_passes(q))
+        if (taken && alpha_passes(q, unit, cone))
             rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
@@ -1293,7 +1346,7 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05);
     while (rayQueryProceedEXT(q))
     {
-        if (alpha_passes(q))
+        if (alpha_passes(q, d, vec2(0.0, pixel_angle())))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||

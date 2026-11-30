@@ -103,10 +103,6 @@ bucket, INDIRECT_CACHE_PATH_SIDE wide) */
 	(1u + INDIRECT_CACHE_ENTRY_WORDS))
 /* (twice: the second half the workbench's checkpoint's copy, 111 MB in all) */
 #define INDIRECT_CACHE_BYTES ((uint64_t)INDIRECT_CACHE_WORDS * 4u * 2u)
-/* the least reflection a pixel must show for its ray (lt/indirect.glsl's
-reflection_seen: linear light, about 1/255 of the display's white at its
-darkest code; HALO_LT_REFLECTION_THRESHOLD another, checking) */
-#define INDIRECT_REFLECTION_THRESHOLD 0.004f
 /* the hits' share's history (frames); the bounce's own ahead of the
 denoiser ("denoise": its noise counted down before it joins the direct
 light's sample, which the denoiser's gradients then follow) */
@@ -467,14 +463,6 @@ static void indirect_parameters(const struct xgpu_vulkan_lt_indirect_frame *fram
 	parameters[1][0] = (float)size->width;
 	parameters[1][1] = (float)(indirect.frames & 3);
 	parameters[1][3] = (float)INDIRECT_COVERAGE_CAP;
-	{
-		static float threshold = -1.0f;
-
-		if (threshold < 0.0f)
-			threshold = getenv("HALO_LT_REFLECTION_THRESHOLD") ? (float)atof(getenv("HALO_LT_REFLECTION_THRESHOLD")) :
-				INDIRECT_REFLECTION_THRESHOLD;
-		parameters[2][2] = threshold;
-	}
 	/* (the frame's number from 1, its bits: the cache's stamps) */
 	{
 		uint32_t number = (uint32_t)(indirect.frames + 1u);
@@ -773,9 +761,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		if (guides)
 			indirect.guides_valid |= 1u;
 		indirect.bounced = 1;
-		/* (the reflections: the direct light this frame for the guess of
-		what they would show, reflection_seen) */
-		textures[5] = frame->direct;
+		/* (the reflections read no light to decide where they trace: every
+		specular lobe is traced, lt/indirect.glsl's reflection_strength) */
+		textures[5] = NULL;
 		if (indirect.reflections && guides && indirect.guides[1] && indirect.guides[2] &&
 			xgpu_vulkan_pipeline_ready(&indirect.specular_guides))
 		{
