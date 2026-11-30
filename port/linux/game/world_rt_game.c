@@ -1768,6 +1768,7 @@ enum
 	_world_rt_eval_specular_overbright_bit = 0,
 	_world_rt_eval_specular_extra_shiny_bit = 1,
 	_world_rt_eval_specular_lightmap_bit = 2,
+	_world_rt_eval_reflection_dynamic_mirror_bit = 0,
 	/* (a bitmap's type, and the default textures' usages: rasterizer_
 	set_texture's, as the environment's passes ask) */
 	_world_rt_eval_bitmap_2d = 0,
@@ -2005,6 +2006,13 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 		environment->reflection.view_parallel_brightness > 0.0f) && environment->reflection.cube_map.index != NONE &&
 		environment->reflection.type >= 0 && environment->reflection.type <= 2)
 		record->class_bits |= (1u << 19) | ((unsigned int)environment->reflection.type << 14);
+	/* (the mirror pass, where it draws: rasterizer_xbox_environment.c's
+	_reflection_mirror_draw, by the flag and a brightness, its cube map
+	none of its) */
+	if (TEST_FLAG(environment->reflection.flags, _world_rt_eval_reflection_dynamic_mirror_bit) &&
+		(environment->reflection.view_perpendicular_brightness > 0.0f ||
+		environment->reflection.view_parallel_brightness > 0.0f))
+		record->class_bits |= 1u << 21;
 	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_overbright_bit))
 		record->class_bits |= 1u << 16;
 	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_extra_shiny_bit))
@@ -2038,8 +2046,9 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 	record->material_color = world_rt_eval_rgb(&environment->diffuse.material_color);
 	record->plasma_on = world_rt_eval_rgb(&environment->self_illumination.plasma_on_color);
 	record->plasma_off = world_rt_eval_rgb(&environment->self_illumination.plasma_off_color);
-	/* (the reflection pass's constants: _reflection_draw) */
-	if (record->class_bits & (1u << 19))
+	/* (the reflection pass's constants: _reflection_draw; the mirror pass's
+	the same, its stage 3's) */
+	if (record->class_bits & ((1u << 19) | (1u << 21)))
 	{
 		record->reflection_perpendicular = world_rt_eval_argb(
 			PIN(environment->reflection.view_perpendicular_brightness, 0.0f, 1.0f),

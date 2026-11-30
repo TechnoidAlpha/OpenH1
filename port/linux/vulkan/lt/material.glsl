@@ -28,8 +28,8 @@
 // (R3: the shader's reflection a dynamic mirror (its reflection flags' dynamic mirror bit, with a brightness): a
 // perfect specular surface, roughness 0, its reflection the traced one in the place of classic's second view, its
 // strength the reflection pass's as for any reflection (the mirror pass's mirror_color from the same constants, by the
-// same mask). The game's record sets it (world_rt_game.c, with xgpu_stream.h's _BIT_DYNAMIC_MIRROR: the next game
-// side); a record without it has none)
+// same mask). The game's record sets it (world_rt_game.c, xgpu_stream.h's XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR), and
+// the game then draws no mirror's view (render.c))
 #define EVAL_DYNAMIC_MIRROR (1u << 21)
 
 struct Material

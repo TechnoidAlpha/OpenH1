@@ -100,6 +100,7 @@ symbols in this file:
 #include "royale_fx.h" /* port: port/linux/game/royale_fx.c */
 #include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
 #include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
 
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
@@ -1027,6 +1028,7 @@ static void render_player_frame(
 	frame draws one, below (not the VR mode's eyes'). The scope's mono
 	pipelines have an enumeration of their own. */
 	if (render_enumerate_begin(main_get_window_count() == 1 && !render_link_pass /* port: (spartan_link.c) */
+			&& !lt_lights_pass_on() /* port: (no mirror's window: below) */
 #ifdef HALO_VR
 			&& !render_vr_eye_pass && !render_vr_scope_pass, render_vr_scope_pass
 #else
@@ -1057,6 +1059,10 @@ static void render_player_frame(
 		halo_loading_ready();
 
 	if (main_get_window_count() == 1 && !render_link_pass /* port: (spartan_link.c) */
+		/* port: with the ray-traced lighting a dynamic mirror is a perfect
+		specular surface whose reflection is traced (the material record's
+		dynamic mirror bit, world_rt_game.c), so no mirror's window is drawn */
+		&& !lt_lights_pass_on()
 #ifdef HALO_VR
 		/* (a mirror's view would need the eyes' mirrored too; the scope's
 		has none) */

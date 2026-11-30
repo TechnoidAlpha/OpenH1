@@ -529,7 +529,12 @@ struct xgpu_stream_capabilities
 	/* the ray-traced scene's render geometry's budget for this GPU, in 8 MB
 	(xgpu_backend_capabilities' rt_budget; a pad byte before, 0 from an
 	older host: the game's default then) */
-	uint8_t rt_budget, pad;
+	uint8_t rt_budget;
+	/* the ray-traced lighting reconstructed by NVIDIA DLSS Ray
+	Reconstruction (xgpu_backend_capabilities' ray_reconstruction: the
+	game's jitter then the one its guide asks; the pad byte it was, 0 from
+	an older host) */
+	uint8_t ray_reconstruction;
 	/* the GPU, its API and driver, in a few words (a report's:
 	port/linux/src/report.c), NUL terminated */
 	char device[96];
@@ -2061,6 +2066,12 @@ reflection's type) */
 #define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_LIGHTMAP (1u << 18)
 #define XGPU_WORLD_RT_EVAL_BIT_REFLECTION (1u << 19)
 #define XGPU_WORLD_RT_EVAL_BIT_ANIMATED (1u << 20)
+/* (environment: its reflection a dynamic mirror, drawn by classic's mirror
+pass (its reflection flags' dynamic mirror bit, with a brightness): with
+the ray-traced lighting a perfect specular surface whose reflection is the
+traced one, in the place of the mirror's second view, which the game then
+does not draw (render.c); its strength the reflection pass's constants) */
+#define XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR (1u << 21)
 #define XGPU_WORLD_RT_EVAL_MAP_BASE 0u
 #define XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL 1u
 #define XGPU_WORLD_RT_EVAL_MAP_SECONDARY_DETAIL 2u
