@@ -876,6 +876,43 @@ vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
+// the sky a reflection's ray sees where it leaves the scene (linear radiance along -l): the light pass's own sky, the
+// rows as the pass models them. The dome (a row wider than DOME_DIAMETER: the whole sky) is dome_radiance(), what a
+// bounce's ray that leaves the scene returns (cache_vertex). A sun or fill row is a uniform disk of its angular
+// diameter (texel 5 w) whose irradiance at its axis is texel 4 (suns_at samples it uniformly over that cone): its
+// radiance inside the disk E / omega, omega = 2 pi (1 - cos(diameter / 2)). Each weighed by multiple importance
+// sampling against the reflection estimator's own light sampling of it (the balance heuristic, Veach 1997): the
+// lobe's ray (BSDF sampling, pdf p_b) and the lights' shine (direct_specular, pdf p_l). The shine takes the rows
+// narrower than SUN_SPEC_WIDEST over the whole lobe (its analytic convolution, widened by the sun's width: p_l is all
+// of the row's light), so the ray's weight there is 0, a mirror's too; it never samples the dome or a wider row
+// (p_l = 0), so the ray's weight there is p_b / (p_b + 0) = 1 at every roughness. Open: the ray from origin along l
+// meets nothing to SUN_REACH (the sky is past any BSP)
+vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
+{
+    vec3 sky = vec3(0.0);
+    for (int s = 0; s < pass.lights.y; s++)
+    {
+        int row = SUN_ROW + s;
+        vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
+        if (t4.w < 0.0)
+            continue;
+        // (the dome: the whole sky)
+        if (t5.w > DOME_DIAMETER)
+        {
+            sky += t4.rgb;
+            continue;
+        }
+        // (the shine's rows: their light the shine's alone, the ray's weight 0)
+        float half_cos = cos(0.5 * t5.w);
+        if (t5.w < SUN_SPEC_WIDEST || dot(l, t1.xyz) < half_cos)
+            continue;
+        sky += t4.rgb / (6.2831853 * max(1.0 - half_cos, 1.0e-6));
+    }
+    if (dot(sky, sky) <= 0.0)
+        return vec3(0.0);
+    return sky * visible_by(origin, l, SUN_REACH, -1, 0xffffffffu, mask);
+}
+
 // (GUIDES: specular_main's direct specular (rgb, a 1 where the pixel has a specular lobe), indirect specular (rgb, a
 // its hit distance: GUIDE_FAR where the reflection is the environment's, a miss or a lobe too rough to trace; 0 no
 // lobe))
@@ -961,7 +998,7 @@ vec4 specular_main(ivec2 pixel)
     // are a mirror lookup of a prefiltered map: a lobe sampled a ray a frame over the live sun's and sky's hits, light
     // against shade, flickered past the denoiser (Blood Gulch's metal walls: 2.4% temporal against 0.7% mirrored))
     bool mirror = glass || roughness <= MIRROR_ROUGHNESS || real_sky();
-    int rays = !mirror && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0;
+    int rays = !mirror && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0, escaped = 0;
     vec3 origin = ray_origin(p, n), sum = vec3(0.0);
     float distance = 0.0, share = 0.0;
     uint h = seed(pixel, 13u);
@@ -980,7 +1017,20 @@ vec4 specular_main(ivec2 pixel)
             l = reflect(-v, n);
         // (every owner's: a surface sees itself, the player too; but not from the first-person weapon, which stands
         // in for the player's own third-person body and held weapon, drawn where they are: MASK_AO)
-        Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, first_person(owner) ? MASK_AO : MASK_REFLECTIONS, cone);
+        uint mask = first_person(owner) ? MASK_AO : MASK_REFLECTIONS;
+        Hit hit = trace(origin, l, SPECULAR_REACH, -1, true, mask, cone);
+        // (a ray that meets nothing within the reach: the sky where it leaves the scene, sky_escaped)
+        if (!hit.hit)
+        {
+            vec3 sky = sky_escaped(origin, l, mask);
+            if (dot(sky, sky) > 0.0 && !(any(isnan(sky)) || any(isinf(sky))))
+            {
+                sum += sky;
+                share += 1.0;
+                escaped++;
+            }
+            continue;
+        }
         if (!hit.attributes)
             continue;
         vec3 radiance = reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
@@ -994,11 +1044,14 @@ vec4 specular_main(ivec2 pixel)
     }
     if (glass)
         return vec4(sum, share);
-    // (the hits' radiance and distance their means: the coverage's count, SPEC_HISTORY, keeps the misses' share; a 0
-    // where none met the scene)
-    if (hits > 0)
-        guide_specular_indirect = vec4(sum / float(hits), max(distance / float(hits), 1.0e-3));
-    return hits > 0 ? vec4(sum / float(hits) + shine, max(distance / float(hits), 1.0e-3)) : vec4(shine, 0.0);
+    // (the radiance the mean of the rays that met the scene or the sky; the distance the scene's hits' mean, GUIDE_FAR
+    // where only the sky was met (DLSS RR's sky): the coverage's count, SPEC_HISTORY, keeps the share of the rays
+    // that met neither (a ray that met nothing within the reach, the sky closed past it); a 0 where none met either)
+    int met = hits + escaped;
+    float far = hits > 0 ? max(distance / float(hits), 1.0e-3) : GUIDE_FAR;
+    if (met > 0)
+        guide_specular_indirect = vec4(sum / float(met), far);
+    return met > 0 ? vec4(sum / float(met) + shine, far) : vec4(shine, 0.0);
 }
 
 // ---------- the radiance cache's modes (lt/indirect_cache.glsl)
