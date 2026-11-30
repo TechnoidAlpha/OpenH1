@@ -44,7 +44,30 @@ void lt_musl_qsort(void *base, size_t count, size_t width, int (*compare)(void c
 
 /* (the suns' and the sky's power: the radiosity tool's units, lt_light_colour.h's
 LT_TOOL_K, a level lit live or not (HALO_LT_REAL_SKY=0, checking): the sky
-tag's, never a share fitted to the lightmap) */
+tag's, never a share fitted to the lightmap; the narrow sun's by LT_SKY_SUN_K
+below) */
+
+/* LT_SKY_SUN_K: the narrow sun's power in the pass's unit, 1, not
+LT_TOOL_K's 1 / pi. Measured per texel on b30's bake (BSP0, 235k texels, the
+tag's sun traced): the lightmap pages are display-encoded, so the bake's light
+is page^2.2. The sun's k by cosine bin, (lit median - blocked median) /
+(luminance x power x cos), below the clip (at most 16% of texels clipped):
+read as page^2.2, 0.88 / 0.88 / 1.00 at cos 0.10 / 0.20 / 0.30, a line
+through the origin with slope about 1; read as page^1, 2.17 / 1.42 / 1.37, no
+line. Above cos 0.45, 66-87% of the sunlit texels clip, which is why the older
+whole-map fits came out near 0.6. So a white surface facing the sun shows
+1 x the tag's power x colour x cos: the tool's sun power is already the light
+it shows, and 1 / pi left the sun about 3x too dark (1747's sunlit sand 0.41x
+the bake). Per-texel R^2 below the clip is weak (the bounce varies under each
+texel); the bin medians carry the decision. The wide fill and the dome keep
+LT_TOOL_K: their reading is not settled (the fill's shade fits power x
+sin^2(half angle), low confidence) and is not changed here.
+Narrow is lt/indirect.glsl's SUN_SPEC_WIDEST, the one narrow/wide split (the
+reflections' shine takes the same suns): b30's 0.2 degree sun below it, its
+50 degree fill above. (Here, not in lt_light_colour.h: this file is the
+replay's light-list unit, so the recordings keep their key.) */
+#define LT_SKY_SUN_K 1.0f
+#define LT_SKY_SUN_WIDEST 0.2f
 /* the steps of each piece of the integrals below (Simpson's rule, even):
 the integrands are smooth on each piece, so this is exact to the float */
 #define LT_INTEGRAL_STEPS 64
@@ -147,9 +170,11 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		lt_left(out);
 		out->cone_inner = out->cone_outer = -1.0f;
 		/* (the colour linearized keeping the tool's luminance: lt_light_colour.h;
-		the tool's irradiance, colour x power, in the pass's unit, LT_TOOL_K) */
+		the tool's irradiance, colour x power, in the pass's unit: the narrow
+		sun's by LT_SKY_SUN_K (1: the bake's pages, display-encoded, show it
+		so), a wide fill's by LT_TOOL_K, lt_light_colour.h; above) */
 		lt_light_colour_tool(light->color, colour);
-		out->power_scale = LT_TOOL_K;
+		out->power_scale = light->diameter < LT_SKY_SUN_WIDEST ? LT_SKY_SUN_K : LT_TOOL_K;
 		if (live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		lt_copy3(out->color, light->color[0], light->color[1], light->color[2]);

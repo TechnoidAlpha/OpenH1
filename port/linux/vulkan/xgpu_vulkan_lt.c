@@ -243,9 +243,9 @@ _Static_assert(LT_TABLE_TEXELS == XGPU_SPIRV_LT_TABLE_TEXELS && LT_SUN_ROW == XG
 /* a fill's angular diameter (a sky light this wide or wider: HALO_LT_KIND_OFF's fill, checking) */
 #define LT_FILL_DIAMETER 0.17453293f
 /* a level lit live: the radiosity tool's unit (lt_light_colour.h's
-LT_TOOL_K, 1 / pi; its records carry it; these for HALO_LT_REAL_SKY=1 on a
-recording made before) */
-#define LT_REAL_SUN_POWER_SCALE 0.31830989f
+LT_TOOL_K, 1 / pi, the narrow sun's lt_lights_build.c's LT_SKY_SUN_K, 1; its records carry it;
+these for HALO_LT_REAL_SKY=1 on a recording made before) */
+#define LT_REAL_SUN_POWER_SCALE 1.0f
 #define LT_REAL_FILL_POWER_SCALE 0.31830989f
 #define LT_REAL_AMBIENT_POWER_SCALE 0.31830989f
 
