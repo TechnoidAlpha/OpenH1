@@ -618,7 +618,7 @@ uint block_hash(ivec2 block)
     for (int k = 0; k < 4; k++)
     {
         vec3 p, n;
-        if (point_at(block * 2 + block_pixel(k), p, n))
+        if (point_at(block * 2 + block_pixel(block, k), p, n))
             mask |= cell_lights(p + n * 0.02);
     }
     return lights_hash(mask);
@@ -637,7 +637,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     found = false;
     for (; which < 4 && !found; which++)
     {
-        pixel = block * 2 + block_pixel(phase + which);
+        pixel = block * 2 + block_pixel(block, phase + which);
         found = surface_at(pixel, p, n, shaded, owner);
     }
     if (!found)
@@ -1257,7 +1257,7 @@ vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
         if (s.a < 0.5)
             continue;
         int which = int(floor((s.a - 1.0) / 1024.0));
-        ivec2 at = block * 2 + block_pixel(phase + which);
+        ivec2 at = block * 2 + block_pixel(block, phase + which);
         // (its inputs alone: the guides' shaded normal is not tested)
         uvec4 words = texelFetch(inputs, at, 0);
         if ((words.y & INPUT_PRESENT) == 0u || words.w != owner || dot(unfold(unpackSnorm2x16(words.x)), n) < 0.906)

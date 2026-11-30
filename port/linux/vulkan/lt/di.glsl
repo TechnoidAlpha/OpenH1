@@ -410,8 +410,7 @@ vec4 di_grid_texel(ivec2 at)
         else if (w > best.w)
             best.zw = vec2(float(group), w);
     }
-    uint h = uint(cell) * 9277u + uint(t) * 1973u + uint(pass.history.y) * 26699u + 0x2545u;
-    hash_next(h);
+    uint h = pcg4d(uvec4(uint(cell), uint(t), uint(pass.history.y), 0x2545u)).x;
     // (each group's seen share averaged over the frames where the frame before's texel had it: the grid's cells
     // fixed in the world, the weights steady from frame to frame; begun again where the grid is new)
     vec4 before = (pass.di.x & DI_GRID_FRESH) != 0 ? vec4(-1.0, 0.0, -1.0, 0.0) :
@@ -638,80 +637,12 @@ float di_disk_draw(int row, vec3 p, inout vec2 xi)
     return abs(along) * 3.14159265 * r2 / (omega * hit * hit);
 }
 
-// a triangle's candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
-// sampling) where it fills one (DI_SOLID_ANGLE_MIN sr): xi, given as two numbers in [0, 1), made the point's own
-// (the same xi di_light reads, uniform over the triangle's area), and its density over xi returned (1: drawn by
-// area, xi as given). Drawn by area, a point of a lamp right beside the receiver (a Covenant shield's base, an
-// Elite's armour lamps at its feet) has light about 1 / d^2, a candidate weight thousands of times the others' and
-// drawn rarely: its pixel and the neighbours that reuse it flash for as long as the reservoirs keep it, and the
-// denoiser, whose history the moving lamp's own light keeps short, never averages it away. By solid angle each
-// candidate's weight is at most the light's radiance times the solid angle: bounded however near. The sample a
-// reservoir keeps is still the light's point (xi as area coordinates), so the reuse's shifts are unchanged
-#define DI_SOLID_ANGLE_MIN 1.0e-3
+// a light table triangle's candidate point for p by its solid angle (lt/light_tree.glsl's triangle_draw, its row's
+// corner, edges and area): xi made the point's own, its density over xi returned
 float di_triangle_draw(int row, vec3 p, inout vec2 xi)
 {
     vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t2 = di_texel(row, 2);
-    vec3 a = t0.xyz - p, b = a + t1.xyz, c = a + t2.xyz;
-    float la = length(a), lb = length(b), lc = length(c);
-    if (la < 1.0e-5 || lb < 1.0e-5 || lc < 1.0e-5)
-        return 1.0;
-    a /= la;
-    b /= lb;
-    c /= lc;
-    // (the solid angle, Van Oosterom and Strackee's)
-    float triple = dot(a, cross(b, c));
-    float omega = 2.0 * atan(abs(triple), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
-    if (!(omega >= DI_SOLID_ANGLE_MIN))
-        return 1.0;
-    // (the spherical triangle's angles at a and b; c's from the area)
-    vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
-    if (dot(n_ab, n_ab) < 1.0e-12 || dot(n_ac, n_ac) < 1.0e-12 || dot(n_bc, n_bc) < 1.0e-12)
-        return 1.0;
-    n_ab = normalize(n_ab);
-    n_ac = normalize(n_ac);
-    n_bc = normalize(n_bc);
-    float alpha = acos(clamp(dot(n_ab, n_ac), -1.0, 1.0));
-    float cos_c = dot(a, b), sin_alpha = sin(alpha);
-    // (Arvo: the sub-triangle of area xi.x x omega, its third corner c2 on the arc a-c, then a point on the arc b-c2)
-    float part = xi.x * omega;
-    float s = sin(part - alpha), t = cos(part - alpha);
-    float u = t - cos(alpha), v = s + sin_alpha * cos_c;
-    float q = clamp(((v * t - u * s) * cos(alpha) - v) / max((v * s + u * t) * sin_alpha, 1.0e-12), -1.0, 1.0);
-    vec3 c_ortho = c - dot(c, a) * a;
-    if (dot(c_ortho, c_ortho) < 1.0e-12)
-        return 1.0;
-    vec3 c2 = q * a + sqrt(max(1.0 - q * q, 0.0)) * normalize(c_ortho);
-    float z = 1.0 - xi.y * (1.0 - dot(c2, b));
-    vec3 c2_ortho = c2 - dot(c2, b) * b;
-    if (dot(c2_ortho, c2_ortho) < 1.0e-12)
-        return 1.0;
-    vec3 d = z * b + sqrt(max(1.0 - z * z, 0.0)) * normalize(c2_ortho);
-    // (the direction onto the triangle's plane: its point, as area coordinates)
-    vec3 normal = cross(t1.xyz, t2.xyz);
-    float along = dot(d, normal);
-    if (abs(along) < 1.0e-12)
-        return 1.0;
-    float hit = dot(t0.xyz - p, normal) / along;
-    if (!(hit > 0.0))
-        return 1.0;
-    vec3 rel = p + d * hit - t0.xyz;
-    float area2 = dot(normal, normal);
-    float b1 = clamp(dot(cross(rel, t2.xyz), normal) / area2, 0.0, 1.0);
-    float b2 = clamp(dot(cross(t1.xyz, rel), normal) / area2, 0.0, 1.0);
-    float sum = b1 + b2;
-    if (sum > 1.0)
-    {
-        b1 /= sum;
-        b2 /= sum;
-        sum = 1.0;
-    }
-    xi = vec2(sum * sum, sum > 0.0 ? b2 / sum : 0.0);
-    // (the density over xi: the solid angle's 1 / omega as one over area (cos at the light / d^2), by the area,
-    // the area-coordinates' Jacobian: the triangle's area over xi's unit square)
-    vec3 point = t0.xyz + t1.xyz * b1 + t2.xyz * b2, to = point - p;
-    float d2 = max(dot(to, to), 1.0e-12);
-    float cos_light = abs(dot(normalize(normal), to)) * inversesqrt(d2);
-    return t1.w * cos_light / (omega * d2);
+    return triangle_draw(t0.xyz, t1.xyz, t2.xyz, t1.w, p, xi);
 }
 
 // one candidate of a group drawn with density chance (the group's; v picks its light, xi its point, drawn by the
@@ -832,11 +763,11 @@ float di_dynamic_weight(int group)
     return 0.0;
 }
 
-// whether this RIS takes the block's cosine ray's candidate (di_sample sets it at the block's tracing pixel)
+// whether this RIS takes the pixel's cosine ray's candidate (di_sample sets it for the level's light sources)
 bool di_cosine_here = false;
 
 // (di_ris's candidates' techniques: the light tree's leaves, a group's light (the rule's groups, the dynamic lights'),
-// the block's cosine ray)
+// the pixel's cosine ray)
 #define DI_FROM_TREE 0
 #define DI_FROM_GROUP 1
 #define DI_FROM_COSINE 2
@@ -859,7 +790,7 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
     // samplers did not)
     // (the light tree's leaves take a share of the candidates, the rule's groups the rest: each candidate's chance
     // its own technique's by its share of the count, the two drawing apart lights)
-    // (the block's cosine ray at its tracing pixel, a technique of one candidate beside the tree's: each leaf
+    // (the pixel's cosine ray, a technique of one candidate beside the tree's: each leaf
     // candidate's weight its target over count x its chance + the ray's density there, the balance heuristic over
     // the techniques that can draw it; lt/light_tree.glsl's tree_cosine_candidate. The groups' lights the ray never
     // draws: theirs stay as they were)
@@ -902,8 +833,11 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
         {
             int leaf = tree_pick(p, shaded, random(h), chance);
             xi = vec2(random(h), random(h));
-            chance *= float(from_tree) / count;
-            if (leaf < 0 || !(chance > 0.0))
+            if (leaf < 0)
+                continue;
+            // (its point by the solid angle its triangle fills: the leaf's chance by the point's density)
+            chance *= tree_leaf_draw(uint(leaf), p, xi) * float(from_tree) / count;
+            if (!(chance > 0.0))
                 continue;
             from = DI_FROM_TREE;
             row = DI_TREE_ROW + leaf;
@@ -995,7 +929,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
         else
         {
             uint leaf = uint(row - DI_TREE_ROW);
-            float tree = from_tree > 0 ? float(from_tree) * tree_leaf_chance(leaf, p, shaded) : 0.0;
+            float tree = from_tree > 0 ? float(from_tree) * tree_leaf_chance(leaf, p, shaded) *
+                tree_leaf_density(leaf, p, xi) : 0.0;
             float density = tree + tree_cosine_density(leaf, xi, cosine_origin, n);
             w = t > 0.0 && density > 0.0 ? t / density : 0.0;
         }
@@ -1216,10 +1151,10 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     uint h = seed(pixel, 11u + uint(kind));
     float target;
     di_heroes = ivec2(-1);
-    // (the level's light sources at the block's tracing pixel: the cosine ray's candidate too, a pixel of each 2 x 2
-    // block a frame, in turn over four frames)
-    uint turn = (uint(pass.history.y) + uint(pixel.x >> 1) * 1973u + uint(pixel.y >> 1) * 9277u) & 3u;
-    di_cosine_here = kind == 0 && !from_eye && ivec2(pixel & 1) == ivec2(turn & 1u, turn >> 1);
+    // (the level's light sources: the cosine ray's candidate too, at every pixel: each pixel's samples drawn alike
+    // and on their own, as DLSS Ray Reconstruction takes them (one pixel of each 2 x 2 block a frame, in turn, gave
+    // a quarter of the pixels another estimator each frame: a pattern across the screen))
+    di_cosine_here = kind == 0 && !from_eye;
     DiReservoir r = di_ris(p, n, shaded, receiver, kind, h, target);
     di_cosine_here = false;
     // (the dynamic lights' heroes: this pixel's, found by its RIS; the frame before's pixel's, kept)
@@ -1227,6 +1162,9 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     // (the history: the frame before's reservoir where the surface was)
     ivec2 q;
     bool history = reuse && (pass.control.w & RESET) == 0 && reproject(p, n, owner_word, q);
+    // (its history from a pixel about where it was, permuted each frame: the temporal reuse randomized)
+    if (history)
+        q = permuted_before(q, p, n, owner_word, 31u + uint(kind));
     DiReservoir before = DiReservoir(-1, vec2(0.0), 0.0, 0.0);
     int row_now = -1;
     float m_before = 0.0;

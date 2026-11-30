@@ -17,6 +17,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "gradient_pixel.glsl"
+#include "hash.glsl"
 
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
@@ -526,6 +527,7 @@ vec2 concentric(vec2 xi)
 // the flashlight's irradiance at p (normal n: the geometric one; shaded: the guides' bump-mapped one): the gel and falloff as the game's decoding has them (gamma, so
 // raised to 2.2 here), the cosine at the receiver and one shadow ray to a point of the disk, stratified over the
 // frames by the R2 sequence from a per-pixel start
+vec2 stratified(ivec2 pixel, float salt);
 vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
 {
     vec3 f = pass.forward.xyz, u = pass.up.xyz, s = pass.left.xyz;
@@ -540,10 +542,7 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     if (gel <= 0.0)
         return vec3(0.0);
     // (the disk's point for this pixel and frame)
-    const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
-    vec2 start = vec2(fract(0.5 + float(pixel.x) * r2.x + float(pixel.y) * r2.y),
-        fract(52.9829189 * fract(0.06711056 * float(pixel.x) + 0.00583715 * float(pixel.y))));
-    vec2 xi = fract(start + pass.history.y * r2);
+    vec2 xi = stratified(pixel, 0.0);
     vec2 disk = concentric(xi) * pass.forward.w;
     vec3 emitter = pass.lamp.xyz + normalize(s) * disk.x + normalize(u) * disk.y;
     vec3 to = emitter - p;
@@ -600,12 +599,13 @@ float random(inout uint h)
     return float(hash_next(h) >> 8) * (1.0 / 16777216.0);
 }
 
-// the pixel's point and frame's R2 point, shifted by salt (each light its own strata)
+// the pixel's point and frame's R2 point, shifted by salt (each light its own strata): over the frames each pixel
+// walks the R2 sequence from a start of its own, its start the hash of the pixel (white noise across the screen: no
+// screen-space dither or pattern shared between pixels, which Ray Reconstruction would read as signal)
 vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
-    vec2 start = vec2(fract(0.5 + float(pixel.x) * r2.x + float(pixel.y) * r2.y),
-        fract(52.9829189 * fract(0.06711056 * float(pixel.x) + 0.00583715 * float(pixel.y))));
+    vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
 }
 
@@ -1333,11 +1333,31 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
         dot(unfold(unpackSnorm2x16(before.x)), n) >= 0.906 && before.w == owner;
 }
 
+// the frame before's pixel q permuted (Wyman and Panteleev's permutation sampling, as RTXDI's temporal resampling
+// has it: q + o, its low two bits of x and y flipped, less o; o a 4x4 offset drawn once a frame, the same for every
+// pixel, so the map is one-to-one): a pixel's history taken from a pixel near where it was, a different one each
+// frame, where that pixel was on the same surface (the owner, the normal within 25 degrees, the distance within
+// 3%: reproject's test); else q. DLSS Ray Reconstruction's guide asks for the temporal reuse randomized: each pixel
+// reusing its own history alone keeps the same sample in it for many frames, which the denoiser takes for signal
+ivec2 permuted_before(ivec2 q, vec3 p, vec3 n, uint owner, uint salt)
+{
+    if (first_person(owner))
+        return q;
+    uint r = pcg4d(uvec4(uint(pass.history.y), salt, 0x5045524du, 0u)).x;
+    ivec2 o = ivec2(int(r & 3u), int((r >> 2) & 3u));
+    ivec2 at = ((q + o) ^ ivec2(3)) - o;
+    if (any(lessThan(at, pass.previous_corners.xy)) || any(greaterThanEqual(at, pass.previous_corners.zw)))
+        return q;
+    uvec4 before = texelFetch(previous_inputs, at, 0);
+    float was_distance = uintBitsToFloat(before.z), now_distance = length(p - pass.previous[0].xyz);
+    bool same = (before.y & INPUT_PRESENT) != 0u && abs(was_distance - now_distance) <= 0.03 * now_distance &&
+        dot(unfold(unpackSnorm2x16(before.x)), n) >= 0.906 && before.w == owner;
+    return same ? at : q;
+}
+
 uint seed(ivec2 pixel, uint salt)
 {
-    uint h = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(pass.history.y) * 26699u + salt * 0x9e3779b9u;
-    hash_next(h);
-    return h;
+    return pcg4d(uvec4(uvec2(pixel), uint(pass.history.y), salt)).x;
 }
 
 // EMITTER_VISIBILITY's texel
@@ -1348,8 +1368,7 @@ vec4 emitter_visibility(ivec2 at)
     float size = 1.0 / pass.emitter_grid.w;
     vec3 low = pass.emitter_grid.xyz + c * size;
     emitter_cell_read(pass.emitter_bases.y + (EMITTER_CELL_GROUPS / 2) * cell);
-    uint h = uint(cell) * 9277u + uint(at.x) * 1973u + 0x2545u;
-    hash_next(h);
+    uint h = pcg4d(uvec4(uint(cell), uint(at.x), 0u, 0x2545u)).x;
     vec4 shares = vec4(0.0);
     for (int k = 0; k < 4; k++)
     {

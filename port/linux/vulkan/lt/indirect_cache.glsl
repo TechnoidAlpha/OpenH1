@@ -91,12 +91,6 @@ uint cache_hash(uint x)
     return x;
 }
 
-// the bounce's 2x2 block's pixels in turn: the one traced at a frame's phase (0 to 3)
-ivec2 block_pixel(int phase)
-{
-    const ivec2 order[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
-    return order[phase & 3];
-}
 
 // a point's level, continuous (the log2 of its cell's side)
 float cache_level(vec3 p)

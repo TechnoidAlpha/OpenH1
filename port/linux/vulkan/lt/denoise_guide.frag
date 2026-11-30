@@ -12,6 +12,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "denoise_common.glsl"
+#include "hash.glsl"
 
 layout(set = 1, binding = 0) uniform usampler2D inputs;
 layout(set = 1, binding = 1) uniform usampler2D guides;
@@ -24,12 +25,6 @@ layout(location = 0) out uvec2 result;
 #ifdef FOLD
 layout(location = 1) out vec4 combined;
 
-// (lt/indirect_cache.glsl's block_pixel: the 2x2 block's pixel traced at a phase)
-ivec2 block_pixel(int phase)
-{
-    const ivec2 order[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
-    return order[phase & 3];
-}
 
 // one block's sample, weighted, where its traced pixel is on this pixel's surface
 void tap(ivec2 block, ivec2 pixel, vec3 p, vec3 n, uint owner, float distance, inout vec3 sum, inout float weights,
@@ -43,7 +38,7 @@ void tap(ivec2 block, ivec2 pixel, vec3 p, vec3 n, uint owner, float distance, i
     // (the history's alpha: the sample's code + 8192 x its count)
     float count = floor(s.a / 8192.0), code = s.a - 8192.0 * count;
     int which = int(floor((code - 1.0) / 1024.0));
-    ivec2 at = block * 2 + block_pixel(int(pass.bounce.z) + which);
+    ivec2 at = block * 2 + block_pixel(block, int(pass.bounce.z) + which);
     uvec4 words = texelFetch(inputs, at, 0);
     if ((words.y & INPUT_PRESENT) == 0u || words.w != owner || dot(unfold(unpackSnorm2x16(words.x)), n) < COS_25)
         return;
