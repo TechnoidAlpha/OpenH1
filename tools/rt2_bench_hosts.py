@@ -77,6 +77,38 @@ def denoiser_env(recorded):
     return [f"{DENOISER_ENV}=rr"] if recorded == "rr" else []
 
 
+# what each command measures, which decides its denoiser on a recording the game drew with Ray Reconstruction:
+# "picture", the denoised picture (it must be RR's, as the game showed it: the replay refuses another); "sample", the
+# light upstream of any denoiser (the reference's and the terms' sample, triage's probes: our denoiser's views, which
+# RR has none of), drawn with ours by design and said so. Any command not listed is a picture command; nothing a
+# command is given changes its row
+JOB_MEASURES = {"record": "picture", "verify": "picture", "run": "picture", "view": "picture",
+                "reference": "sample", "terms": "sample", "triage": "sample"}
+NO_DLSS = "HALO_VULKAN_NO_DLSS=1"  # (the replay's DLSS add-on not loaded: ours denoises)
+OURS_BY_DESIGN = "ours (by design: this job measures the undenoised sample)"
+
+
+def job_denoiser(what, recorded):
+    """the denoiser a command's replay must draw a recording with ("rr", "ours", or None: any) and the replay's own
+    settings for it (JOB_MEASURES)"""
+    if recorded != "rr":
+        return None, []
+    if JOB_MEASURES.get(what, "picture") == "sample":
+        return "ours", [NO_DLSS]
+    return "rr", denoiser_env("rr")
+
+
+def job_denoiser_refusal(wanted, info):
+    """why a replay may not serve a command that wants the denoiser wanted (job_denoiser's); None: it may"""
+    if wanted == "ours":
+        have = info.get("denoiser")
+        if not have or not have.startswith("ours"):
+            return (f"this job measures the undenoised sample, drawn with our denoiser's views; this replay has "
+                    f"{have or 'no denoiser said'}")
+        return None
+    return denoiser_refusal(wanted, info)
+
+
 def denoiser_refusal(wanted, info):
     """why a replay (its info reply) may not draw a recording whose game drew with the wanted denoiser (None: it
     may): a recording made with Ray Reconstruction needs a replay with it, never a silent fallback to ours"""
@@ -718,10 +750,11 @@ def needs_for(args):
                     ready.add(need)
         elif args.name is None:
             needs.append(("shared", "?"))  # (not built there: its key unknown until it is)
-        # (run from a checkpoint: a replay kept there for this build and the recording it would use)
+        # (run from a checkpoint, and view, reference, terms and triage from the same one: a replay kept there for
+        # this build and the recording it would use)
         # (only where a replay is kept: rt2_scorecard's import may re-run python under its numpy venv)
-        if args.what == "run" and not getattr(args, "exact", False) and getattr(args, "warm", None) is None \
-                and state.get("kept"):
+        if args.what in ("run", "view", "reference", "terms", "triage") and not getattr(args, "exact", False) \
+                and getattr(args, "warm", None) is None and state.get("kept"):
             from rt2_scorecard import replay_path
             recordings = {f"goat-rig/rt2-bench/{n}/moment.hrpl" for n in names}
             if args.name is None and key:

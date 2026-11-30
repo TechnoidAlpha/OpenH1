@@ -3787,7 +3787,14 @@ static void glass_trace(const struct draw_input *input)
 		rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
 			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
 	}
-	if (!xgpu_vulkan_lt_indirect_glass_ready())
+	/* (HALO_LT_INDIRECT=0, checking: the direct light alone, the
+	workbench's terms; a mirror ray's light is indirect light, so the
+	reflection has none: its light cleared below, as asked, not a failure.
+	The bounce's pass is not drawn then, so the rays have no pass to trace
+	with) */
+	if (!xgpu_vulkan_lt_indirect_on())
+		why = "";
+	else if (!xgpu_vulkan_lt_indirect_glass_ready())
 		why = "no light pass drawn this frame";
 	else if (!depth || !depth->image || depth->multisampled || stream.samples > 1 || stream.views > 1)
 		why = "no single-sampled window depth";
@@ -3805,8 +3812,9 @@ static void glass_trace(const struct draw_input *input)
 	}
 	if (why)
 	{
-		xgpu_vulkan_fail("forward glass: its own reflection not traced (pipeline %u): %s",
-			(unsigned)stream.pipeline_id, why);
+		if (*why)
+			xgpu_vulkan_fail("forward glass: its own reflection not traced (pipeline %u): %s",
+				(unsigned)stream.pipeline_id, why);
 		xgpu_vulkan_set_target_views(glass.light, NULL, 0, 1);
 		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
 			1.0f, 0);

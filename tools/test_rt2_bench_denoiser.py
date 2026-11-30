@@ -28,3 +28,26 @@ def test_negative_control_rr_replay_and_other_recordings_pass():
     assert hosts.denoiser_refusal(None, {"ok": True, "denoiser": OURS}) is None
     assert hosts.denoiser_refusal(None, {"ok": True}) is None
     assert hosts.denoiser_env(None) == []
+
+
+def test_picture_jobs_keep_rr_and_cannot_opt_out():
+    """a command that judges the denoised picture draws an RR recording with RR only; a sample command with ours, by
+    design. The row is the command's: nothing else in the call moves a picture command to ours"""
+    for what in ("run", "verify", "view", "record", "clips", "anything-new"):
+        wanted, env = hosts.job_denoiser(what, "rr")
+        assert wanted == "rr" and env == ["HALO_REPLAY_DENOISER=rr"] and hosts.NO_DLSS not in env, what
+        # (ours refused for it, loudly)
+        assert hosts.job_denoiser_refusal(wanted, {"ok": True, "denoiser": OURS})
+    for what in ("terms", "reference", "triage"):
+        wanted, env = hosts.job_denoiser(what, "rr")
+        assert wanted == "ours" and env == [hosts.NO_DLSS], what
+        assert hosts.job_denoiser_refusal(wanted, {"ok": True, "denoiser": OURS}) is None
+        # (and RR refused for it: its views are ours)
+        assert hosts.job_denoiser_refusal(wanted, {"ok": True, "denoiser": "rr"})
+    assert set(hosts.JOB_MEASURES.values()) == {"picture", "sample"}
+
+
+def test_negative_control_other_recordings_any_denoiser():
+    for what in ("run", "terms"):
+        assert hosts.job_denoiser(what, None) == (None, [])
+        assert hosts.job_denoiser_refusal(None, {"ok": True, "denoiser": OURS}) is None

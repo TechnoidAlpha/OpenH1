@@ -164,7 +164,7 @@ def remote_script(command, lock, replay=None):
     if lock == "shared":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock', 'flock -s 9',
                   'while :; do for s in 0 1 2; do exec 8>>~/goat-rig/locks/gpu-shared-$s.lock; '
-                  'if flock -n 8; then break 2; fi; done; sleep 0.5; done']
+                  'if flock -n 8; then break 2; fi; done; touch ~/goat-rig/locks/gpu-wanted; sleep 0.5; done']
     elif lock == "alone":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock',
                   'flock -w 120 9 || { echo "the GPU lock is busy (2 minutes)" >&2; exit 4; }']
