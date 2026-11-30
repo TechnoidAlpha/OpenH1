@@ -901,6 +901,10 @@ void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *eva
 		for (field = 0; field < 9; field++)
 			good = good && isfinite(numbers[field]);
 		good = good && isfinite(eval->specular_brightness) && isfinite(eval->lightmap_brightness_scale);
+		/* (the shader's intensity and radiosity power, four floats) */
+		for (field = 0; field < 3; field++)
+			good = good && isfinite(eval->intensity[field]);
+		good = good && isfinite(eval->radiosity_power);
 		if (good)
 		{
 			rt_hit_write(RT_HIT_EVAL + eval->index * 32u, eval, 32);

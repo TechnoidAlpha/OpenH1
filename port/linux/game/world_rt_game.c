@@ -46,6 +46,7 @@ nodes. Read only; render-only.
 #include "world_proxies_source.h"
 #include "world_rt.h"
 #include "world_scene.h"
+#include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
 
 #include <stddef.h>
@@ -1304,6 +1305,12 @@ char const *world_rt_source_name(long definition)
 	return definition == NONE ? "none" : tag_get_name(definition);
 }
 
+int world_rt_source_shader_type(long shader_index)
+{
+	return shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		(int)shader_definition_get(shader_index)->base.type : -1;
+}
+
 /* ---------- an object lamp's glow, a transparent generic shader's stages
 run on the CPU (world_rt.c's object lamps) */
 
@@ -1776,6 +1783,22 @@ int world_rt_source_material_eval(long shader_index, short permutation, struct w
 	memset(eval, 0, sizeof(*eval));
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
 		eval->maps[map].bitmap = NONE;
+	/* (every class: the shader's intensity as the lightmap tool baked it,
+	its radiosity power x colour of emitted light, linearized keeping the
+	tool's luminance, in the one unit: lt_emitters.c's rule, its energy
+	class's factor left out; xgpu_stream.h's intensity) */
+	if (shader && shader->base.radiosity.power > 0.0f && isfinite(shader->base.radiosity.power))
+	{
+		float colour[3];
+
+		colour[0] = shader->base.radiosity.color_of_emitted_light.red;
+		colour[1] = shader->base.radiosity.color_of_emitted_light.green;
+		colour[2] = shader->base.radiosity.color_of_emitted_light.blue;
+		lt_light_colour_tool(colour, record->intensity);
+		for (map = 0; map < 3; map++)
+			record->intensity[map] *= shader->base.radiosity.power * LT_TOOL_K;
+		record->radiosity_power = shader->base.radiosity.power;
+	}
 	if (shader && shader->base.type == _world_rt_shader_type_model)
 	{
 		/* (shader_model, M2: what its pass's combiners take of the tag

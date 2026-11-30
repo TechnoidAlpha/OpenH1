@@ -129,6 +129,7 @@ symbols in this file:
 /* port: the material pass (structure_render.h; port/linux/game/world_rt.c) */
 int world_rt_material_pass_on(void);
 unsigned long world_rt_material_of(struct shader const *shader, short permutation);
+void world_rt_material_untagged(void const *shader, short permutation, char const *what);
 
 /* (GOAT H1: rt_export.c's, when it is linked) */
 extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
@@ -1772,6 +1773,12 @@ void _rasterizer_model_draw(
 		{
 			if (shader->base.type == _shader_type_environment)
 			{
+				/* port: the material pass (~/dev/rt2-material-pass.md):
+				an environment shader drawn on a model has no material yet
+				(its own one-pass combiners): named in the log */
+				if (world_rt_material_pass_on())
+					world_rt_material_untagged(shader, shader_permutation_index,
+						"an environment shader on a model");
 				rasterizer_model_draw_environment_shader(
 					shader,
 					shader_permutation_index,

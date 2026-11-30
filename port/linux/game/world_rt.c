@@ -227,6 +227,9 @@ static struct
 this map, world_rt_material_of) */
 	struct { void const *shader; short permutation; } unevaluated[WORLD_RT_UNEVALUATED];
 	int unevaluated_count;
+	/* (and those a draw named with no material: world_rt_material_untagged) */
+	struct { void const *shader; short permutation; } untagged[WORLD_RT_UNEVALUATED];
+	int untagged_count;
 	long *eval_shaders;
 	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
@@ -771,11 +774,43 @@ unsigned long world_rt_material_of(void const *shader, short permutation)
 		return (unsigned long)index + 1;
 	if (world_rt.unevaluated_count < WORLD_RT_UNEVALUATED)
 	{
+		/* (named once a map: the draws the material pass leaves to their
+		twins) */
+		platform_log("material pass: no material for shader %s (type %d), permutation %d: its draws keep their twins",
+			shader_index != -1 ? world_rt_source_name(shader_index) : "(not a loaded shader)",
+			shader_index != -1 ? world_rt_source_shader_type(shader_index) : -1, (int)permutation);
 		world_rt.unevaluated[world_rt.unevaluated_count].shader = shader;
 		world_rt.unevaluated[world_rt.unevaluated_count].permutation = permutation;
 		world_rt.unevaluated_count++;
 	}
 	return 0;
+}
+
+/* a draw the material pass has no material for that its caller names
+(models.c's environment shader drawn on a model: its own one-pass
+combiners, not a structure's passes nor a model shader's), logged once a
+map for each shader and permutation */
+void world_rt_material_untagged(void const *shader, short permutation, char const *what)
+{
+	long shader_index;
+	int tried;
+
+	if (!world_rt.eval_shaders || !shader)
+		return;
+	for (tried = 0; tried < world_rt.untagged_count; tried++)
+	{
+		if (world_rt.untagged[tried].shader == shader && world_rt.untagged[tried].permutation == permutation)
+			return;
+	}
+	if (world_rt.untagged_count >= WORLD_RT_UNEVALUATED)
+		return;
+	shader_index = world_rt_source_shader_index(shader);
+	platform_log("material pass: no material for shader %s (type %d), permutation %d, %s: its draws keep their twins",
+		shader_index != -1 ? world_rt_source_name(shader_index) : "(not a loaded shader)",
+		shader_index != -1 ? world_rt_source_shader_type(shader_index) : -1, (int)permutation, what);
+	world_rt.untagged[world_rt.untagged_count].shader = shader;
+	world_rt.untagged[world_rt.untagged_count].permutation = permutation;
+	world_rt.untagged_count++;
 }
 
 /* the evaluations made since last sent, and every evaluated material's
@@ -2069,6 +2104,7 @@ void world_rt_map_unloaded(void)
 	world_rt.eval_frames = NULL;
 	world_rt.eval_count = 0;
 	world_rt.unevaluated_count = 0;
+	world_rt.untagged_count = 0;
 	free(world_rt.slots);
 	world_rt.slots = NULL;
 	world_rt.slot_count = 0;

@@ -214,7 +214,8 @@ struct world_rt_material_eval
 	unsigned int reflection_perpendicular, reflection_parallel;
 	float specular_brightness, lightmap_brightness_scale;
 	unsigned int specular_perpendicular, specular_parallel;
-	unsigned int pad[4];
+	/* (xgpu_stream.h's: the shader's intensity, its radiosity) */
+	float intensity[3], radiosity_power;
 };
 struct world_rt_material_frame
 {
@@ -418,5 +419,7 @@ read them before its own first-person view is drawn) */
 void world_rt_source_first_person_forget(void);
 /* a definition's tag's name (HALO_WORLD_AO_COUNTS' log) */
 char const *world_rt_source_name(long definition);
+/* a shader's type (shaders.c's _shader_type_*; -1 not a shader's tag) */
+int world_rt_source_shader_type(long shader);
 
 #endif

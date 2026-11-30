@@ -1986,7 +1986,14 @@ values, so the evaluation does. Environment (class 1):
 - reflection_perpendicular/_parallel: the reflection pass's constants
   (brightness in alpha, the specular colour in rgb);
 - specular_brightness, lightmap_brightness_scale (floats);
-- specular_perpendicular/_parallel: the specular colours alone. */
+- specular_perpendicular/_parallel: the specular colours alone.
+Every class (words 28-31): intensity, the shader's emitted radiance as the
+lightmap tool baked it, linear, in the one unit (its radiosity power x its
+colour of emitted light linearized keeping the tool's luminance x
+LT_TOOL_K: lt_emitters.c's rule, lt_light_colour.h), and radiosity_power,
+the tag's power itself (0: the shader casts no light). An emitter's
+radiance is its evaluated emission's pattern at this intensity
+(~/dev/rt2-material-pass.md, R4). */
 #define XGPU_WORLD_RT_EVAL_CLASS_NONE 0u
 #define XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT 1u
 /* (shader_model, M2: the detail function at SHIFT_DETAIL_FUNCTION, its mask
@@ -2033,7 +2040,7 @@ struct xgpu_world_rt_material_eval
 	uint32_t reflection_perpendicular, reflection_parallel;
 	float specular_brightness, lightmap_brightness_scale;
 	uint32_t specular_perpendicular, specular_parallel;
-	uint32_t pad[4];
+	float intensity[3], radiosity_power;
 };
 /* a material's animated values this frame (32 bytes, eight words, at
 XGPU_SPIRV_RT_HIT_EVAL_FRAMES + index * 8): its base map's texture

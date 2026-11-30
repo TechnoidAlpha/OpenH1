@@ -321,6 +321,12 @@ char const *world_rt_source_name(long definition)
 	return "a definition";
 }
 
+int world_rt_source_shader_type(long shader)
+{
+	(void)shader;
+	return -1;
+}
+
 long world_proxies_source_instances(struct world_proxies_source_instance *instances, long maximum)
 {
 	static const long ids[4] = { 0x10003, 0x20005, 0x30006, 0x40008 }, definitions[4] = { 7, 9, 7, 11 };
