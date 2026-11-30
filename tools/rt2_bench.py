@@ -132,6 +132,8 @@ import vulkan_lt_shaders  # noqa: E402
 
 REMOTE = "goat-rig/rt2-bench"  # (under the rig's $HOME)
 SIZE = rt2_clips.SIZE
+# (a moment recorded at 1080p instead: the close-up stills for the players)
+SIZES = {"a50_gravlift": "1920x1080"}
 SHOT_EVERY = 20
 VERIFY = f"verify-{os.getpid()}"  # (verify's folder in the recording's: its own, as recordings are shared)
 WINDOWS_BUILDS = "goat-rig/builds"  # (bosgame: the replays in the VM, under its home)
@@ -220,7 +222,9 @@ def build(host, ref, game=True):
     if rt2_clips.windows(host):
         return build_windows(host, ref, game)
     for extra in ([[]] if game else []) + [["linux_replay"]]:
-        result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", ref, *extra],
+        # (master on a rig is the --release build the play-tests' recordings are made by: kept so, not reconfigured)
+        release = ["--release"] if ref in ("master", "origin/master") else []
+        result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", ref, *release, *extra],
                                 capture_output=True, text=True)
         if result.returncode:
             raise SystemExit(f"rt2_bench: building {ref} failed:\n{(result.stdout + result.stderr)[-2000:]}")
@@ -287,7 +291,7 @@ def record(args):
     started = time.monotonic()
     # (bosgame's run: one game in the VM through winvm, muted and on loopback, under bosgame's lock; its window
     # 1280x720, the run's own size there)
-    options = ["--seconds", str(args.seconds)] if on_windows else ["--shared", "--size", SIZE, "--seconds",
+    options = ["--seconds", str(args.seconds)] if on_windows else ["--shared", "--size", SIZES.get(args.moment, SIZE), "--seconds",
                                                                    str(args.seconds)]
     result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{args.host}", "run", label, "--build",
                              args.build, *options, "--", *env], capture_output=True, text=True)
@@ -308,7 +312,7 @@ def record(args):
               f"git -C ~/goat-rig/builds/{tree} rev-parse --short HEAD")
     shots = sorted(int(m) for m in re.findall(r"frame_(\d+)\.png",
                                               ssh(args.host, f"ls ~/{folder}/game")))
-    meta = {"moment": args.moment, "build": args.build, "sha": sha.strip(), "at": at, "size": SIZE,
+    meta = {"moment": args.moment, "build": args.build, "sha": sha.strip(), "at": at, "size": SIZES.get(args.moment, SIZE),
             "lighting": "classic" if args.setting_off else "ray traced",
             # (the source, for a remake when a newer replay refuses it: tools/rt2_bench_remake.py)
             "setting_off": bool(args.setting_off), "set": list(args.set), "at_given": args.at,

@@ -139,6 +139,16 @@ MOMENTS = {
          (34, cam(-340.98, 43.52, 44.32, 285, -9, 6))],
         "",
         "a30's BSP 1: a lamp-lit room (the emitter screen's spot 1), a slow pan"),
+    # (a50's Covenant ship's gravity lift (levels\\a50\\shaders\\grav lift energy, a glowing tube from the pad to the
+    # hull) and the two big light cards about its middle (c10light inv2bluish, flat at z 115.7, facing up at the hull:
+    # the ground 16 wu below is their back side), a held camera from the south (early, at the level's first checkpoint: a 1080p ray-traced recording must end inside
+    # a run's 120 s), the pad, the cards and the hull in view)
+    "a50_gravlift": (
+        "levels\\a50\\a50", 27, 30.5,
+        [(26, "ai_erase_all"), (26.5, 'debug_camera_set "24.5 -8 119 90 -12 0 80"'),
+         (27.5, 'debug_camera_set "24.5 -8 119 90 -12 0 80"')],
+        "",
+        "a50's gravity lift and its light cards, the ground below them and the hull above, a held camera"),
     "a10_cryo": (
         "levels\\a10\\a10", 12, 24,
         [(11.5, cam(-52.0, 0.0, 0.6, 180, -12)),
