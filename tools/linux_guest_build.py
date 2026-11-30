@@ -401,13 +401,16 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
     # window (host_vulkan.c) or the guest; not the VR build's (its renderer is OpenXR's host's too)
     if not vr:
         _generate_replay(n, target, build, host_obj_dir, host_cc, host_cflags, host_objects, sdl_build, libsdl,
-                         staged_sdl)
+                         staged_sdl, dlss_outputs)
     n.newline()
 
 
 def _generate_replay(n: Writer, target: LinuxGuest, build: Path, host_obj_dir: Path, host_cc: str, host_cflags: str,
-                     host_objects: List[Path], sdl_build: Path, libsdl: Path, staged_sdl: Path) -> None:
-    """build/<name>/halo_replay (ninja <name>_replay, linux_replay)"""
+                     host_objects: List[Path], sdl_build: Path, libsdl: Path, staged_sdl: Path,
+                     dlss_outputs: List[Path]) -> None:
+    """build/<name>/halo_replay (ninja <name>_replay, linux_replay), with the DLSS module beside it where the build
+    has it (configure.py --dlss): a replay of a recording made with Ray Reconstruction draws with it, and a replay
+    built alone never lacks it"""
     prefix, label = target.name, target.label
     replay_cflags = f"{host_cflags} -I{REPLAY_DIR} -DHALO_REPLAY_BUILD=\\\"{replay_build_label()}\\\""
     replay_objects: List[Path] = []
@@ -425,7 +428,7 @@ def _generate_replay(n: Writer, target: LinuxGuest, build: Path, host_obj_dir: P
                     + " ".join(SDL_RPATH_LDFLAGS) + " -Wl,--no-undefined"),
            description=f"{label} LINK $out")
     n.build(outputs=replay, rule=f"{prefix}_replay_link", inputs=replay_objects, implicit=[libsdl])
-    n.build(outputs=f"{target.name}_replay", rule="phony", inputs=[replay, staged_sdl])
+    n.build(outputs=f"{target.name}_replay", rule="phony", inputs=[replay, staged_sdl, *dlss_outputs])
     n.build(outputs="linux_replay", rule="phony", inputs=[f"{target.name}_replay"])
     if target.arch is X32:
         _generate_lt_unit(n, target, build, third_party_folder(target))

@@ -323,12 +323,56 @@ class WindowsService(rt2_scorecard.Service):
                                         bufsize=1)
 
 
+# ---------- the denoiser: a recording made with DLSS Ray Reconstruction is replayed with it, never with ours
+
+DENOISER_ENV = rt2_bench_hosts.DENOISER_ENV
+_recorded = {}
+_said = set()
+
+
+def recorded_denoiser(host, folder):
+    """the denoiser the recording's game drew with: "rr" where its game.log says Ray Reconstruction denoised it,
+    else None (ours, or classic: any replay draws it)"""
+    if (host, folder) not in _recorded:
+        said = ssh(host, f"grep -qF {shlex.quote(rt2_bench_hosts.RR_SAID)} ~/{folder}/game.log 2>/dev/null && "
+                         "echo rr || true", check=False).strip()
+        _recorded[(host, folder)] = "rr" if said == "rr" else None
+    return _recorded[(host, folder)]
+
+
+def denoiser_env(host, folder):
+    """the replay's own setting for the recording: HALO_REPLAY_DENOISER=rr for one made with Ray Reconstruction"""
+    return rt2_bench_hosts.denoiser_env(recorded_denoiser(host, folder))
+
+
+def denoiser_checked(service, host, folder):
+    """the service, refused (closed, the reason raised) where its denoiser is not the recording's; the denoiser
+    said once a recording"""
+    try:
+        info = service.ask({"cmd": "info"})
+    except (OSError, ValueError, SystemExit) as error:
+        info = {"error": str(error)}
+    why = rt2_bench_hosts.denoiser_refusal(recorded_denoiser(host, folder), info)
+    if why:
+        service.close()
+        raise SystemExit(f"rt2_bench: REFUSED: {why}. Every goat-rig build on an NVIDIA rig has the DLSS add-on "
+                         "since this check: build the replay again (goat-rig build REF linux_replay)")
+    if (host, folder) not in _said:
+        _said.add((host, folder))
+        say(f"rt2_bench: denoiser: {info.get('denoiser', 'unknown (a replay that does not say it)')}"
+            + (" (the recording's)" if recorded_denoiser(host, folder) else ""))
+    return service
+
+
 def open_service(host, ref, folder, env=()):
     owner_check(host)
-    env = shown_env(env)
+    env = shown_env(list(env) + denoiser_env(host, folder))
     if rt2_clips.windows(host):
-        return WindowsService(host, replay_path(host, ref), f"{folder}/moment.hrpl", list(env))
-    return rt2_scorecard.Service(host, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", list(env), "shared")
+        service = WindowsService(host, replay_path(host, ref), f"{folder}/moment.hrpl", list(env))
+    else:
+        service = rt2_scorecard.Service(host, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", list(env),
+                                        "shared")
+    return denoiser_checked(service, host, folder)
 
 
 class KeptService(rt2_scorecard.Service):
@@ -338,7 +382,7 @@ class KeptService(rt2_scorecard.Service):
     def __init__(self, host, ref, replay, recording, env=()):
         # (the HDR view is read once, at the replay's start: so it is in the kept replay's own environment, and in
         # its key, rt2_bench_keep.connect's: a replay kept with another view is never joined)
-        shown = [e for e in shown_env(env) if e.startswith(HDR_SHOWN + "=")]
+        shown = [e for e in shown_env(env) if e.startswith((HDR_SHOWN + "=", DENOISER_ENV + "="))]
         replay_script = rt2_scorecard.remote_script(
             " ".join(["env", *[shlex.quote(e) for e in shown], shlex.quote(replay), shlex.quote(recording),
                       "--serve"]), "kept", replay)
@@ -370,13 +414,14 @@ def open_kept(host, ref, folder, env=()):
     if rt2_clips.windows(host):
         return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"{host} keeps no replay between "
                                                         "runs", "state": {}}
-    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", shown)
+    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl",
+                          shown + denoiser_env(host, folder))
     if service.status.get("keep") not in ("warm", "cold"):
         why = service.status.get("why")
         service.close()
         return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"no kept replay ({why})",
                                                         "state": {}}
-    return service, service.status
+    return denoiser_checked(service, host, folder), service.status
 
 
 # ---------- verify

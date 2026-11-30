@@ -208,6 +208,11 @@ def build_env():
     return env
 
 
+def nvidia_rig():
+    """whether this machine's GPU is NVIDIA's (its kernel driver loaded): its builds carry the DLSS add-on"""
+    return Path("/proc/driver/nvidia/version").exists()
+
+
 def cmd_build(argv):
     parser = argparse.ArgumentParser(prog="goat-rig build")
     parser.add_argument("ref", help="a branch, a branch pushed to the mirror, pr/N or a sha")
@@ -239,6 +244,10 @@ def cmd_build(argv):
         if args.windows:
             options += windows_cross_options()
         options += shlex.split(args.configure)
+        # (an NVIDIA rig's Linux builds always with the DLSS add-on: a recording made with Ray Reconstruction is
+        # replayed with it, and a build without it would replay it with our denoiser, unlike the player's picture)
+        if not args.windows and nvidia_rig() and "--dlss" not in options:
+            options.append("--dlss")
         configured = tree / "build.ninja"
         stamp = tree / "build" / ".rig-configure"
         if not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options):

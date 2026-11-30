@@ -22,6 +22,7 @@ again at each "reload" request.
 #include "host_render_replay.h"
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt_lights.h"
@@ -251,6 +252,7 @@ static const struct host_render_replay_platform vulkan_platform =
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,
 	.lt_checkpoint = vulkan_lt_checkpoint,
+	.denoiser = xgpu_vulkan_dlss_lt_denoiser,
 	/* (debug: the light list built again by the light-list unit) */
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
 	/* (an image or buffer the device had no memory for: the replay fails) */

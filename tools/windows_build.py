@@ -422,5 +422,7 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
     replay = BUILD / "halo_replay.exe"
     n.build(outputs=replay, rule="windows_link", inputs=replay_objects,
             variables={"ldflags": " ".join(replay_ldflags), "libs": libs})
-    n.build(outputs="windows_replay", rule="phony", inputs=[replay, sdl_dll])
+    # (the DLSS module beside the replay too, where the build has it: a recording made with Ray Reconstruction
+    # draws with it)
+    n.build(outputs="windows_replay", rule="phony", inputs=[replay, sdl_dll, *dlss_outputs])
     n.newline()
