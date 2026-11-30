@@ -115,13 +115,19 @@ def least_recent_idle(key):
     return mine is not None and all(mine <= u for u in others)
 
 
-def room_needed(recording):
-    """the MB a replay of the recording needs on the GPU (its meta.json's size; 4K where unknown)"""
+def recording_size(recording):
+    """(width, height) of the recording (its meta.json's size; 4K where unknown)"""
     try:
         with open(os.path.join(HOME, os.path.dirname(recording), "meta.json")) as f:
             w, h = (int(v) for v in json.load(f).get("size", "3840x2160").split("x"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         w, h = 3840, 2160
+    return w, h
+
+
+def room_needed(recording):
+    """the MB a replay of the recording needs on the GPU (by its size: a 1080p sibling's about a quarter of 4K's)"""
+    w, h = recording_size(recording)
     return int(ROOM_MB_BASE + ROOM_MB_PER_MPIXEL * w * h / 1e6)
 
 
@@ -411,12 +417,18 @@ def spawn(key, recording, replay, build, script):
 
 # ---------- a run joining it (the bridge)
 
+def keep_key(recording, replay, script):
+    """the kept replay's key: the recording's and the replay's paths, the replay's script (its environment: the HDR
+    view, read once at its start, so a replay kept with another one is never joined) and the recording's size (its
+    meta.json's: a 1080p sibling's replay and a 4K one's are never one, whatever their folders are called)"""
+    w, h = recording_size(recording)
+    return hashlib.sha256(f"{recording}\0{replay}\0{script}\0{w}x{h}".encode()).hexdigest()[:16]
+
+
 def connect(recording, replay, build, script):
     os.makedirs(KEEP, exist_ok=True)
     os.chdir(KEEP)
-    # (the replay's script in the key too: its environment (the HDR view, read once at its start) is the replay's,
-    # so a replay kept with another one is never joined)
-    key = hashlib.sha256(f"{recording}\0{replay}\0{script}".encode()).hexdigest()[:16]
+    key = keep_key(recording, replay, script)
     p = paths(key)
     ids = [identity(recording), identity(replay)]
     why = None
