@@ -908,6 +908,8 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 /* the materials' evaluations and the frame's animated values
 (xgpu_stream.h's WORLD_AO_MESH _MATERIALS, _MATERIAL_FRAME), and where this
 frame's animated values start in the hit table (words) */
+struct xgpu_world_rt_material_eval;
+struct xgpu_world_rt_material_frame;
 void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, uint32_t count);
 void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, uint32_t count);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
