@@ -256,6 +256,9 @@ struct stream_pipeline
 	/* M6: its pixel shader lights it by the light grid in its light
 	input's place (xgpu_spirv_vertex_light): the grid's sets bound */
 	uint8_t lt_light;
+	/* the volumetric fog: its pixel shader's fog register the light grid's
+	medium (xgpu_spirv.h's lt_fog): the grid's sets bound */
+	uint8_t lt_fog;
 	/* the vertex constants its vertex shader reads (xgpu_spirv_module's),
 	and the run of registers from the first of them to the last */
 	uint64_t constants_read[3], constants_run[3];
@@ -2051,6 +2054,10 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	input is light whatever the draw's blend) */
 	entry->lt_light = 0;
 	pixel_program_convert(&definition->pixel_program, &pixel);
+	/* (the light-transport pass on: a draw that fogs reads the volumetric
+	fog in its fog register's place, lt/fog.glsl) */
+	entry->lt_fog = variant->light_transport && pixel.fog;
+	options.lt_fog = entry->lt_fog;
 	if (variant->light_transport && !lighting && (!pixel.dynamic_lights ||
 		pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID) && xgpu_spirv_vertex_light(program, &light_normal) &&
 		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0)
@@ -3322,6 +3329,10 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	finds the hits' textures again, which moved the reflections' hits
 	between a held frame's plays)) */
 	if (draw.dynamic_lights && xgpu_vulkan_lt_mode())
+		draw.ambient_occlusion = 1;
+	/* (the volumetric fog in its fog register's place: the light grid, the
+	occlusion's sets) */
+	if (entry->lt_fog)
 		draw.ambient_occlusion = 1;
 	/* (the material pass's: the hit set, its materials' records and maps) */
 	if (material.drawing)
