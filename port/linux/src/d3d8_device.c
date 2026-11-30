@@ -120,6 +120,8 @@ static long ui_offset;
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
 off, 1 "fsr", 2 "dlss", 3 "metalfx") */
 int motion_vectors_technique(void);
+/* (motion_vectors.h's: DLSS Ray Reconstruction reconstructs the view) */
+int halo_motion_ray_reconstructed(void);
 
 /* whether a window's 3D view is upscaled by the backend: AMD FSR
 (display.temporal_aa "fsr"), NVIDIA DLSS ("dlss") or MetalFX ("metalfx"),
@@ -9631,6 +9633,11 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 	return TRUE;
 }
 
+int halo_motion_ray_reconstructed(void)
+{
+	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
+}
+
 int halo_motion_jitter_phases(void)
 {
 	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
@@ -12589,7 +12596,8 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	/* (display.temporal_aa: the objects' motion drawn in play, as
 	halo_motion_window draws it; the technique's own passes then prepared
 	too, as a walk's window's resolve prepares them) */
-	journal.motion = motion_vectors_technique() != 0 && anti_aliasing() != _anti_aliasing_msaa;
+	journal.motion = (motion_vectors_technique() != 0 || halo_motion_ray_reconstructed()) &&
+		anti_aliasing() != _anti_aliasing_msaa;
 	journal.motion_objects = FALSE;
 	memset(&journal.last, 0, sizeof(journal.last));
 	journal_prefetch_begin((const uint32_t *)words, count);

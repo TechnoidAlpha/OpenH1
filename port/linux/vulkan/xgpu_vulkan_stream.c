@@ -616,6 +616,9 @@ with the rest, preparing; the variant made now, prepare_variant) */
 static struct
 {
 	int on, objects, making, failed, reset, preparing, prepare_variant;
+	/* (the last resolve's jitter, in the target's pixels: DLSS Ray
+	Reconstruction's at the tone map, where no technique took the view) */
+	float jitter[2];
 	struct xgpu_vulkan_image *drawn, *motion;
 	struct stream_pipeline *entries;
 	struct xgpu_stream_pipeline_define *definitions;
@@ -5230,6 +5233,8 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		xgpu_vulkan_set_motion_target(NULL, NULL);
 		/* (the technique's history begun again: milestone 2's) */
 		motion.reset = record->pass.motion[3] == 0.0f;
+		motion.jitter[0] = record->pass.jitter[0];
+		motion.jitter[1] = record->pass.jitter[1];
 		if (!target || target->depth || target->samples > 1 || !depth || !depth->depth || depth->samples > 1 ||
 			!motion.drawn || xgpu_vulkan_image_description(motion.drawn)->width != target->width ||
 			xgpu_vulkan_image_description(motion.drawn)->height != target->height || !motion_passes())
@@ -6601,8 +6606,13 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 			window[axis + 2] = record->corners[axis + 2] < window[axis] ? window[axis] :
 				record->corners[axis + 2] > extent ? extent : record->corners[axis + 2];
 		}
-		(void)xgpu_vulkan_dlss_lt_reconstruct(-1, color_image, window, color_image, window, NULL, 0);
+		/* (the window's jitter and its history's reset, its motion
+		resolve's: the game jitters it for Ray Reconstruction,
+		motion_vectors.c) */
+		(void)xgpu_vulkan_dlss_lt_reconstruct(-1, color_image, window, color_image, window, motion.jitter,
+			motion.reset);
 	}
+	motion.jitter[0] = motion.jitter[1] = 0.0f;
 	xgpu_vulkan_hdr_frame(&frame);
 	hdr[0] = (float)frame.mode;
 	hdr[1] = frame.peak;
@@ -6813,6 +6823,9 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	capabilities->temporal_dlss = stream.capabilities.temporal_dlss != 0;
 	/* (the DLSS add-on's download offered: an NVIDIA GPU, dlss_addon.c) */
 	capabilities->dlss_gpu = stream.capabilities.dlss_gpu != 0;
+	/* (the ray-traced lighting's Ray Reconstruction: the game's jitter
+	its guide's) */
+	capabilities->ray_reconstruction = stream.capabilities.ray_reconstruction != 0;
 	capabilities->rt_budget = (uint8_t)(stream.capabilities.rt_budget / 8 > 255 ? 255 : stream.capabilities.rt_budget / 8);
 	snprintf(capabilities->device, sizeof(capabilities->device), "%s", stream.capabilities.device);
 }

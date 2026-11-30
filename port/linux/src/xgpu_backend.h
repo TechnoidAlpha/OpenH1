@@ -118,6 +118,12 @@ struct xgpu_backend_capabilities
 	/* the GPU an NVIDIA one on Vulkan where NVIDIA DLSS's add-on could run:
 	the game offers to download it (port/linux/src/dlss_addon.c) */
 	BOOL dlss_gpu;
+	/* display.ray_traced_lighting's light denoised and upscaled by NVIDIA
+	DLSS Ray Reconstruction (Vulkan, an RTX GPU with its runtime): a
+	window's view jittered whenever the pass lights it, with or without a
+	display.temporal_aa technique, by a sequence of its guide's length
+	(port/linux/game/motion_vectors.c) */
+	BOOL ray_reconstruction;
 };
 
 extern struct xgpu_backend_capabilities xgpu_backend_capabilities;

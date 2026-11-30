@@ -282,6 +282,9 @@ struct xgpu_vulkan_capabilities
 	/* ... and the GPU an NVIDIA one where DLSS's add-on could run (Linux,
 	Windows): the game offers the add-on's download there (dlss_addon.c) */
 	int dlss_gpu;
+	/* ... and the ray-traced lighting's denoiser and upscaler NVIDIA DLSS
+	Ray Reconstruction (xgpu_vulkan_dlss_lt_selected, as DLSS is made) */
+	int ray_reconstruction;
 	/* the ray-traced scene's render geometry's budget (MB) by the GPU's
 	class: its type and device-local memory (0 without ray queries) */
 	int rt_budget;
