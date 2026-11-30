@@ -257,18 +257,17 @@ headroom over paper white; 1 on an SDR display):
   lighting's tone map. While `display.ray_traced_lighting`'s pass is on, the
   frame is drawn in HDR even with `display.hdr` off or on an SDR display, so
   that the pass's physical light past white is kept, and the view takes this
-  mode in place of Faithful or Punchy. *L* is multiplied by a fixed exposure
-  (1: the lights are calibrated against the bake at it, and Halo has no eye
-  adaptation). Its luminance *Y* then goes to 0.18 (*Y* / 0.18)^*c*, with its
-  hue kept, where *c* is the contrast: 1.22 where the level is lit live (no
-  lightmap) and 1 where it keeps its lightmap, which already carries the
-  bake's look. Each channel then goes under Punchy's shoulder (knee
+  mode in place of Faithful or Punchy. *L* is shown at the reference
+  viewing's exposure, 1: Halo's light is display-referred, and its player is
+  adapted to the TV in a dim surround (ITU-R BT.1886 / BT.2035), so the
+  pass's 1 is the display's reference white, with no scene metering, eye
+  adaptation or contrast curve. Each channel then goes under Punchy's shoulder (knee
   min(1, 0.75 *P*)). On SDR, white from 0.75 up rolls off (white itself ends
   at 0.875), so the flashlight's pool, an explosion and the sun on the sand
   keep their detail. On HDR, everything under paper white stays as it is,
   and the highlights reach toward the peak. The HUD is drawn after it, so
-  only the view is tone mapped. Why it is fixed, and how *c* was fitted, are
-  in `xgpu_hdr.h` (`XGPU_HDR_CAMERA_*`).
+  only the view is tone mapped. Why the exposure is the standard's is in
+  `xgpu_hdr.h` (`XGPU_HDR_MODE_CAMERA`).
 
 The encoding, as the frame is presented (after the HUD), makes it linear,
 at most *P*, times paper white, in the display's encoding:
