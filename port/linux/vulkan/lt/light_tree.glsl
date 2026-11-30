@@ -118,15 +118,22 @@ float area_geometry(vec3 p, vec3 n, vec3 q, vec3 l, float d2, float wide)
 // ---------- a triangle's point drawn by its solid angle (lt/di.glsl's triangles, the tree's leaves)
 
 // a triangle's (its corner c0, its edges e1, e2, its area) candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
-// sampling) where it fills one (DI_SOLID_ANGLE_MIN sr): xi, given as two numbers in [0, 1), made the point's own
+// sampling) where it fills one the sampler draws in floats as it says it does (DI_SOLID_ANGLE_MIN to _MAX sr): xi, given as two numbers in [0, 1), made the point's own
 // (the same xi di_light reads, uniform over the triangle's area), and its density over xi returned (1: drawn by
 // area, xi as given). Drawn by area, a point of a lamp right beside the receiver (a Covenant shield's base, an
 // Elite's armour lamps at its feet) has light about 1 / d^2, a candidate weight thousands of times the others' and
 // drawn rarely: its pixel and the neighbours that reuse it flash for as long as the reservoirs keep it, and the
 // denoiser, whose history the moving lamp's own light keeps short, never averages it away. By solid angle each
 // candidate's weight is at most the light's radiance times the solid angle: bounded however near. The sample a
-// reservoir keeps is still the light's point (xi as area coordinates), so the reuse's shifts are unchanged
+// reservoir keeps is still the light's point (xi as area coordinates), so the reuse's shifts are unchanged.
+// Near a whole hemisphere (a receiver within a hair of the emitter's plane over it: a bounce's hit where a fixture's
+// lip meets its lamp) the sampler in floats no longer draws by the solid angle: its points' true density there was
+// up to 10^5 times the one returned (E[1 / density] over its draws, 1 where they agree: 1076 at 10 um over a 1 m
+// lamp), each such candidate a weight that many times too large, the single bright dots on a10's deck. Above
+// DI_SOLID_ANGLE_MAX, pbrt-v4's limit for its spherical triangle sampler (MaxSphericalSampleArea, Pharr, Jakob and
+// Humphreys 2023, section 6.5.4), the triangle is drawn by area: the density returned is the density drawn
 #define DI_SOLID_ANGLE_MIN 1.0e-3
+#define DI_SOLID_ANGLE_MAX 6.22
 float triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi)
 {
     vec3 a = c0 - p, b = a + e1, c = a + e2;
@@ -139,7 +146,7 @@ float triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi
     // (the solid angle, Van Oosterom and Strackee's)
     float triple = dot(a, cross(b, c));
     float omega = 2.0 * atan(abs(triple), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
-    if (!(omega >= DI_SOLID_ANGLE_MIN))
+    if (!(omega >= DI_SOLID_ANGLE_MIN && omega <= DI_SOLID_ANGLE_MAX))
         return 1.0;
     // (the spherical triangle's angles at a and b; c's from the area)
     vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
@@ -194,7 +201,7 @@ float triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi
 
 
 // the density over xi (in triangle_draw's measure) of the triangle's point at xi drawn for p by triangle_draw: by
-// the solid angle where it fills DI_SOLID_ANGLE_MIN or more seen from p, else 1 (by area), as triangle_draw draws it
+// the solid angle where it fills DI_SOLID_ANGLE_MIN to _MAX seen from p, else 1 (by area), as triangle_draw draws it
 float triangle_density(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, vec2 xi)
 {
     vec3 a = c0 - p, b = a + e1, c = a + e2;
@@ -205,7 +212,7 @@ float triangle_density(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, vec2 xi)
     b /= lb;
     c /= lc;
     float omega = 2.0 * atan(abs(dot(a, cross(b, c))), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
-    if (!(omega >= DI_SOLID_ANGLE_MIN))
+    if (!(omega >= DI_SOLID_ANGLE_MIN && omega <= DI_SOLID_ANGLE_MAX))
         return 1.0;
     vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
     vec3 c_ortho = c - dot(c, a) * a;
