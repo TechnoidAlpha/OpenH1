@@ -233,9 +233,10 @@ struct host_render_replay_platform
 	int (*lt_checkpoint)(int what);
 	/* NULL: none. The light pass's denoiser, as the device was made: "rr"
 	(NVIDIA DLSS Ray Reconstruction) or "ours: <why>". Said at the start;
-	with HALO_REPLAY_DENOISER=rr the replay refuses to start on another
-	(a recording made with Ray Reconstruction replayed without it is not
-	the player's picture: tools/rt2_bench.py sets it) */
+	the replay refuses to start (exit 6) on another than the recording's:
+	one whose game log beside it says Ray Reconstruction needs "rr" (not
+	the player's picture otherwise). HALO_REPLAY_DENOISER=rr|ours|any asks
+	instead (ours: tools/rt2_bench.py's jobs that measure the sample) */
 	const char *(*denoiser)(void);
 	/* Debug (NULL: none): a light list (xgpu_stream.h's LT_LIGHTS records,
 	count of them, for window, the game's count of lists sent) handed to the

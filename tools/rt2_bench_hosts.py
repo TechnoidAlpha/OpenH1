@@ -85,6 +85,8 @@ def denoiser_env(recorded):
 JOB_MEASURES = {"record": "picture", "verify": "picture", "run": "picture", "view": "picture",
                 "reference": "sample", "terms": "sample", "triage": "sample"}
 NO_DLSS = "HALO_VULKAN_NO_DLSS=1"  # (the replay's DLSS add-on not loaded: ours denoises)
+OPT_OUT = f"{DENOISER_ENV}=ours"  # (ours on purpose, though the recording's game log says RR: host_render_replay.c)
+ANY = f"{DENOISER_ENV}=any"  # (whatever the replay has: a classic recording, no light pass to denoise)
 OURS_BY_DESIGN = "ours (by design: this job measures the undenoised sample)"
 
 
@@ -94,7 +96,8 @@ def job_denoiser(what, recorded):
     if recorded != "rr":
         return None, []
     if JOB_MEASURES.get(what, "picture") == "sample":
-        return "ours", [NO_DLSS]
+        # (the replay itself refuses ours on a recording its game log says was RR's unless told: OPT_OUT)
+        return "ours", [NO_DLSS, OPT_OUT]
     return "rr", denoiser_env("rr")
 
 

@@ -247,9 +247,10 @@ def cmd_build(argv):
         if args.windows:
             options += windows_cross_options()
         options += shlex.split(args.configure)
-        # (an NVIDIA rig's Linux builds always with the DLSS add-on: a recording made with Ray Reconstruction is
-        # replayed with it, and a build without it would replay it with our denoiser, unlike the player's picture)
-        if not args.windows and nvidia_rig() and "--dlss" not in options:
+        # (an NVIDIA rig's Linux builds, and every Windows build (bosgame's GPU is NVIDIA's), always with the DLSS
+        # add-on: a recording made with Ray Reconstruction is replayed with it, and a build without it would replay
+        # it with our denoiser, unlike the player's picture)
+        if (args.windows or nvidia_rig()) and "--dlss" not in options:
             options.append("--dlss")
         configured = tree / "build.ninja"
         stamp = tree / "build" / ".rig-configure"
@@ -263,6 +264,11 @@ def cmd_build(argv):
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(" ".join(options))
         targets = args.targets or (["windows"] if args.windows else DEFAULT_TARGETS)
+        # (configured --dlss: the DLSS module, its runtimes and license staged beside the binaries whatever the
+        # targets, so a game or a replay built alone never lacks them)
+        if "--dlss" in options:
+            targets = targets + [t for t in dlss_targets(tree, "windows" if args.windows else "linux_x86_64")
+                                 if t not in targets]
         start = time.monotonic()
         with build_slot():
             with open(tree / "build.log", "w") as log:
@@ -281,6 +287,24 @@ def cmd_build(argv):
     say(f"built {args.ref} ({sha[:10]}) in {seconds:.0f} s")
     print(tree / "build" / ("windows/halo.exe" if args.windows else "linux_x86_64/halo"))
     return tree, sha, seconds
+
+
+# the DLSS add-on's files beside a build's binaries (tools/vulkan_build.py's dlss_module and dlss_module_windows)
+DLSS_FILES = re.compile(r"^build (build/(?:linux_x86_64|windows)/(?:libopenh1_dlss\.so|openh1_dlss\.dll|"
+                        r"libnvidia-ngx-dlssd?\.so\.[0-9.]+|nvngx_dlssd?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
+                        re.MULTILINE)
+# (... a Windows build's, which go into bosgame's VM beside halo.exe and halo_replay.exe: every Windows build has them)
+WINDOWS_DLSS_FILES = ["openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll"]
+
+
+def dlss_targets(tree, folder):
+    """the ninja targets of the DLSS module, its runtimes and license beside build/<folder>'s binaries, read from
+    the tree's build.ninja (any commit's); refused where a tree configured --dlss builds no module there"""
+    files = [f for f in DLSS_FILES.findall((tree / "build.ninja").read_text()) if f.startswith(f"build/{folder}/")]
+    if not any(Path(f).name in ("libopenh1_dlss.so", "openh1_dlss.dll") for f in files):
+        die(f"{tree.name} was configured --dlss but builds no DLSS module in build/{folder} ({tree / 'configure.log'}):"
+            " its replay would draw a Ray Reconstruction recording with our denoiser", status=1)
+    return files
 
 
 def windows_cross_options():
@@ -862,7 +886,7 @@ BOSGAME = os.environ.get("GOAT_RIG_BOSGAME", "bosgame.fabric")
 BOSGAME_BUILDER = "omarchy"
 # what the Windows build's folder in the VM needs (ci_build.py's package, less the licences)
 WINDOWS_FILES = ["halo.exe", "SDL3.dll", "openh1.assets", "prepared.records", "brokers.txt", "masters.txt",
-                 "relays.txt"]
+                 "relays.txt", *WINDOWS_DLSS_FILES]
 # the run's settings in the VM (winvm's run.ps1 adds HALO_DATA_ROOT, HALO_NET_ADDRESS=127.0.0.1, the dummy audio
 # driver, a 1280x720 window, HALO_GPU_STATS and no vsync): muted, loopback only, port 25150, no updates or services
 BOSGAME_ENV = {

@@ -14,6 +14,11 @@ tools/rig/goat-rig @omarchy run look --build my-branch --shots at:12 -- HALO_NET
 tools/rig/goat-rig fetch omarchy:look ~/Desktop/look  # pictures, video, logs back to the Mac
 ```
 
+Linux builds on an NVIDIA rig (the 5900X) and every Windows build are configured `--dlss`, and whatever targets a
+build asks for, the DLSS module and its runtimes are built beside the binaries (and copied into bosgame's VM). A
+`halo_replay` draws a recording with its own denoiser: one whose `game.log` beside it says Ray Reconstruction refuses
+to start without it (exit 6); `HALO_REPLAY_DENOISER=ours` draws it with ours on purpose (`any`: whatever it has).
+
 ## Recipes
 
 **1. One game, one picture** (12 s into the game; `at:12+4` keeps 5 frames):
