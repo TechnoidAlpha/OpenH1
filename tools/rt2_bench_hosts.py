@@ -312,6 +312,15 @@ def parse_id(name):
     return moment, classic, at, sets, key, gen
 
 
+def shared_name(name):
+    """the shared recording a --name (or triage --classic) names, "<id>" or "shared/<id>" (its folder under
+    SHARED: a moment's own, a -classic one), else None (a private recording's folder)"""
+    if not name:
+        return None
+    rid = name[len("shared/"):] if name.startswith("shared/") else name
+    return rid if "/" not in rid and parse_id(rid) else None
+
+
 def generation(name, rid):
     """name's generation when it is a recording rid asks for (rid's at "*": any end second), else 0"""
     a, b = parse_id(name), parse_id(rid)
@@ -588,7 +597,7 @@ def score(state, needs, work=1):
             continue
         if need[0] == "built":
             s += BUILD_SECONDS
-        elif need[0] == "shared" and need[1] != "?" and state["copyable"].get(need):
+        elif need[0] in ("shared", "shared-named") and need[1] != "?" and state["copyable"].get(need):
             s += COPY_SECONDS
         else:
             return None  # (a recording it cannot be given, or no guess of its key: not sent there on spec)
@@ -629,10 +638,11 @@ def choose(hosts, needs_of, describe=True, work=1):
         state["needs"], state["ready"] = needs_of(state)
     scored = []
     for state in states:
-        state["copyable"] = {need: True for need in state["needs"] if need[0] == "shared" and not
+        state["copyable"] = {need: True for need in state["needs"] if need[0] in ("shared", "shared-named") and not
                              rt2_clips.windows(state["host"]) and
                              any(o["host"] != state["host"] and not rt2_clips.windows(o["host"]) and
-                                 newest(o["have"], need[1]) for o in states)}
+                                 (need[1] in o["have"] if need[0] == "shared-named" else newest(o["have"], need[1]))
+                                 for o in states)}
         state["score"] = score(state, state["needs"], work)
         if state["score"] is not None:
             scored.append(state)
@@ -656,7 +666,8 @@ def choose(hosts, needs_of, describe=True, work=1):
 
 def needs_for(args):
     """the function choose() asks: the refs to probe (state None), else (needs, ready) for the host's state. A need
-    is ("built", ref), ("named", name) or ("shared", base id: any generation)"""
+    is ("built", ref), ("named", name), ("shared", base id: any generation) or ("shared-named", id: a shared
+    recording --name or triage --classic names, that very folder)"""
 
     def needs_of(state):
         if state is None:
@@ -668,9 +679,11 @@ def needs_for(args):
         if args.what == "triage" and args.classic and args.classic not in ("auto", "shared"):
             names.append(args.classic)
         for name in names:
-            need = ("named", name)
+            # (a shared recording named: found among the host's shared ones, that very folder)
+            rid = shared_name(name)
+            need = ("shared-named", rid) if rid else ("named", name)
             needs.append(need)
-            if name in state["named"]:
+            if (rid in state["have"]) if rid else (name in state["named"]):
                 ready.add(need)
         key = state["keys"].get(args.build)
         if args.name is None and key:
@@ -702,7 +715,8 @@ def wanted_ids(args, tree_key):
     auto's classic one"""
     recipe = recipe_hash(args.moment)
     at = ANY_AT if args.at is None else args.at
-    ids = [shared_id(args.moment, tree_key + recipe, at=at)]
+    # (run --setting-off and the rest: the moment's classic recording, the setting off, not its ray-traced one)
+    ids = [shared_id(args.moment, tree_key + recipe, setting_off=bool(getattr(args, "setting_off", False)), at=at)]
     if args.what == "triage" and args.classic in ("auto", "shared"):
         ids.append(shared_id(args.moment, tree_key + recipe, setting_off=True, at=at))
     return ids
@@ -768,6 +782,15 @@ def provide(args, host, state, states, needs_of, build_fn):
         say(f"rt2_bench: {args.what} on {host}, the recording {args.name}"
             + (f", classic {args.classic}" if args.what == "triage" and args.classic else ""))
     else:
+        # (a shared recording named: its folder under shared/, copied from another rig where this one has none)
+        for attr in ("name", "classic"):
+            rid = shared_name(getattr(args, attr, None)) if attr == "name" or args.what == "triage" else None
+            if not rid:
+                continue
+            if rid not in state["have"]:
+                bring_exact(host, rid, [s for s in states if s["host"] != host])
+            touch(host, f"{SHARED}/{rid}")
+            setattr(args, attr, f"shared/{rid}")
         missing = [n for n in state["needs"] if n[0] == "named" and n not in state["ready"]]
         if missing:
             raise SystemExit(f"rt2_bench: {host} has no recording {', '.join(n[1] for n in missing)} "
@@ -944,6 +967,17 @@ def bring(host, rid, others):
                      ("" if rt2_clips.windows(host) else " or another Linux rig") +
                      ": this game side has none yet. Record it once: rt2_bench.py record --moment ... --build ... "
                      f"--host {host}" + (" --setting-off" if "-classic" in rid else ""))
+
+
+def bring_exact(host, rid, others):
+    """the shared recording rid itself (that generation) copied to host from a Linux rig with it; refused where
+    none has it"""
+    sources = [s["host"] for s in others if not rt2_clips.windows(host) and not rt2_clips.windows(s["host"]) and
+               rid in s["have"]]
+    if not sources:
+        raise SystemExit(f"rt2_bench: no shared recording {rid} on {host} or another Linux rig")
+    say(f"rt2_bench: copying the shared recording {rid} from {sources[0]} to {host}")
+    copy(sources[0], host, rid)
 
 
 # ---------- files back to the Mac (bosgame: through the hops; no scp in the VM's path)
