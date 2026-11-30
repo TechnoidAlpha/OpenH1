@@ -1819,9 +1819,11 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		float (*t)[4] = lt.texels[row];
 		int kind;
 
-		/* (models only: the structure lit by the game's own gel pass, the
-		models by the game's lights; a light of no colour) */
-		if (row == skip || !(position[3] > 0.0f) || !(block->color[row][0] > 0.0f || block->color[row][1] > 0.0f ||
+		/* (a light of no colour. A models-only light (w below 0: a spot's
+		or a gel's, whose structure light the classic game draws in its gel
+		pass) is lit here as every other: with the pass on, the compose
+		leaves that gel pass out and lights the models itself) */
+		if (row == skip || !(fabsf(position[3]) > 0.0f) || !(block->color[row][0] > 0.0f || block->color[row][1] > 0.0f ||
 			block->color[row][2] > 0.0f))
 			continue;
 		light = lt_record(list, listed, position);
@@ -1839,8 +1841,6 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		}
 		if (light)
 		{
-			if (light->flags & XGPU_LT_LIGHT_MODELS_ONLY)
-				continue;
 			kind = light->kind == XGPU_LT_LIGHT_SPOT ? LT_KIND_SPOT : light->kind == XGPU_LT_LIGHT_PANEL ?
 				LT_KIND_PANEL : LT_KIND_POINT;
 			lt_set(t[0], light->emitter[0], light->emitter[1], light->emitter[2], light->emitter_radius);
@@ -1879,14 +1879,14 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		{
 			/* (the block alone: its cone (scale, offset: cos's ramp), its
 			colour, lt_lights.c's disk) */
-			float reach = 1.0f / position[3], disk = reach * LT_DISK_SCALE, scale = block->cone[row][3];
+			float reach = 1.0f / fabsf(position[3]), disk = reach * LT_DISK_SCALE, scale = block->cone[row][3];
 			const float *axis = block->cone[row];
 
 			disk = disk < LT_DISK_LEAST ? LT_DISK_LEAST : disk > LT_DISK_MOST ? LT_DISK_MOST : disk;
 			kind = panels[row >> 5] & (1u << (row & 31)) ? LT_KIND_PANEL : scale > 0.0f ? LT_KIND_SPOT : LT_KIND_POINT;
 			lt_set(t[0], position[0], position[1], position[2], kind == LT_KIND_PANEL && block->color[row][3] > 0.0f ?
 				sqrtf(block->color[row][3]) : disk);
-			lt_set(t[1], axis[0], axis[1], axis[2], position[3]);
+			lt_set(t[1], axis[0], axis[1], axis[2], fabsf(position[3]));
 			{
 				/* (an up and a left about the axis) */
 				float ux = fabsf(axis[2]) < 0.9f ? 0.0f : 1.0f, uz = 1.0f - ux;
