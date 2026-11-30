@@ -2435,7 +2435,8 @@ void _rasterizer_model_draw(
 				drawn under render_world_ao_prepass; ~/dev/rt2-material-
 				pass.md, M2) */
 				if (world_rt_material_pass_on())
-					halo_world_rt_material_draw(world_rt_material_of(shader, 0), NULL, 1);
+					halo_world_rt_material_draw(world_rt_material_of(shader, 0), NULL,
+						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
 
 				rasterizer_draw(
 					triangle_buffer,

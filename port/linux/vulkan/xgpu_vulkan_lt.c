@@ -892,6 +892,8 @@ static void lt_settings(void)
 			lt.guide_view = XGPU_VULKAN_LT_GUIDES;
 		if (!strncmp(given, "material_classic", length) && length == 16)
 			lt.guide_view = XGPU_VULKAN_LT_GUIDES + 1;
+		if (!strncmp(given, "material_class", length) && length == 14)
+			lt.guide_view = XGPU_VULKAN_LT_GUIDES + 2;
 		lt.guide_show = alpha ? LT_SHOW_DISTANCE : LT_SHOW_LIGHT;
 		if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
 			lt.guide_show = alpha ? LT_SHOW_ALPHA_GREY : LT_SHOW_ALPHA_ONE;
@@ -2956,7 +2958,7 @@ static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao
 	xgpu_vulkan_lt_guides_get(&guides);
 	if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
 	{
-		struct xgpu_vulkan_image *check[2];
+		struct xgpu_vulkan_image *check[3];
 
 		if (!xgpu_vulkan_stream_material_check(check))
 			return;

@@ -90,6 +90,9 @@ layout(location = 2) out vec4 emission;
 // (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
 // pass's, xgpu_vulkan_stream.c's check)
 layout(location = 3) out vec4 check;
+// (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
+// first-person weapon's; 0 none)
+layout(location = 4) out vec4 klass;
 
 #include "material.glsl"
 
@@ -101,6 +104,7 @@ void main()
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
     check = vec4(0.0);
+    klass = vec4(0.0);
     uint index = uint(draw.material.x + 0.5);
     if (index == 0u)
         return;
@@ -118,6 +122,7 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = classic;
+    klass = vec4(draw.material.z >= 1.5 ? 0.75 : 0.5, 0.0, 0.0, 1.0);
 }
 #else
 void main()
@@ -126,6 +131,7 @@ void main()
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
     check = vec4(0.0);
+    klass = vec4(0.0);
     uint index = uint(draw.material.x + 0.5);
     if (index == 0u)
         return;
@@ -156,5 +162,6 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = vec4(m.texture_result, m.mask);
+    klass = vec4(0.25, 0.0, 0.0, 1.0);
 }
 #endif

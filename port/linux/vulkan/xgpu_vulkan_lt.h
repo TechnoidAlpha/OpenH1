@@ -178,10 +178,12 @@ struct xgpu_vulkan_lt_guides
 the window's size: the diffuse albedo, the specular albedo, the emission
 (~/dev/rt2-material-pass.md, M1b); 0 none drawn */
 int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3]);
-/* (xgpu_vulkan_stream.c, HALO_LT_MATERIAL_CHECK=1) the evaluation's T and M and
-classic's own texture pass's, the window's size; 0 none (HALO_LT_GUIDE_VIEW's
-"material_fused" and "material_classic") */
-int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[2]);
+/* (xgpu_vulkan_stream.c, HALO_LT_MATERIAL_CHECK=1) the evaluation's and
+classic's own (the structure's T and M; a model's whole output), and each
+pixel's class (0.25 structure, 0.5 a model, 0.75 the first-person weapon),
+the window's size; 0 none (HALO_LT_GUIDE_VIEW's "material_fused",
+"material_classic", "material_class") */
+int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[3]);
 /* the guides' names (HALO_LT_GUIDE_VIEW's, the replay's "guide_<name>"
 views) */
 extern const char *const xgpu_vulkan_lt_guide_names[XGPU_VULKAN_LT_GUIDES];

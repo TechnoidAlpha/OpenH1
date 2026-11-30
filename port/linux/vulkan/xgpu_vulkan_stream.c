@@ -505,7 +505,9 @@ static struct
 	setting not read yet */
 	int check;
 	unsigned check_generation;
-	struct xgpu_vulkan_image *check_images[2];
+	/* (and each pixel's class, check_images[2]: 0.25 the structure's, 0.5 a
+	model's, 0.75 the first-person weapon's; 0 none: the check's coverage) */
+	struct xgpu_vulkan_image *check_images[3];
 	struct stream_pipeline *check_entries, *check_drawing;
 	struct xgpu_stream_pipeline_define *check_definitions;
 	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; the
@@ -2780,9 +2782,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
 		pipeline.motion_mask = 15;
 		pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
-		/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too) */
+		/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
+		pixel's class) */
 		if (material.check > 0)
+		{
 			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA16F;
+			pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA16F;
+		}
 	}
 	/* (HALO_LT_MATERIAL_CHECK: the game's own texture pass, its pixel
 	shader's colour and alpha, unblended, over the same depth, equal) */
@@ -5125,7 +5131,7 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.drawn)
 	{
-		for (k = 0; k < 3 + (material.check > 0 ? 2 : 0); k++)
+		for (k = 0; k < 3 + (material.check > 0 ? 3 : 0); k++)
 		{
 			xgpu_vulkan_set_target_views(k < 3 ? material.targets[k] : material.check_images[k - 3], NULL, 0, 1);
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
@@ -5136,9 +5142,10 @@ static void material_bind(int into)
 	material.bound = into;
 	if (into)
 	{
-		struct xgpu_vulkan_image *extras[3] = { material.targets[1], material.targets[2], material.check_images[0] };
+		struct xgpu_vulkan_image *extras[4] = { material.targets[1], material.targets[2], material.check_images[0],
+			material.check_images[2] };
 
-		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 3 : 2, material.targets[0]);
+		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 4 : 2, material.targets[0]);
 		xgpu_vulkan_set_target_views(material.targets[0], prepass.depth, 0, 1);
 	}
 	else
@@ -5247,12 +5254,14 @@ static int material_draw(const struct draw_input *input)
 
 /* HALO_LT_MATERIAL_CHECK's images this frame: the evaluation's T and M,
 classic's; 0 none drawn */
-int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[2])
+int xgpu_vulkan_stream_material_check(struct xgpu_vulkan_image *out[3])
 {
-	if (material.check <= 0 || !material.drawn || !material.check_images[0] || !material.check_images[1])
+	if (material.check <= 0 || !material.drawn || !material.check_images[0] || !material.check_images[1] ||
+		!material.check_images[2])
 		return 0;
 	out[0] = material.check_images[0];
 	out[1] = material.check_images[1];
+	out[2] = material.check_images[2];
 	return 1;
 }
 
@@ -5508,7 +5517,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				material.check_generation = xgpu_vulkan_lt_settings_generation();
 				material.check = getenv("HALO_LT_MATERIAL_CHECK") && atoi(getenv("HALO_LT_MATERIAL_CHECK")) == 1;
 			}
-			for (k = 0; material.check > 0 && k < 2; k++)
+			for (k = 0; material.check > 0 && k < 3; k++)
 				material.check_images[k] = prepass_image(material.check_images[k], XGPU_VULKAN_FORMAT_RGBA16F,
 					target->width, target->height);
 		}
