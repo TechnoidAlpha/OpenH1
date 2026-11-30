@@ -98,6 +98,8 @@ powerups; an object's transparent generic or chicago part drawn adding,
 with no radiosity power) emit this many times what the glow shows. Every
 other glow emits what it shows, by 1. One factor for the class, not a
 fit (lt_emitters.c's LT_EMITTERS_ENERGY_FACTOR is the level's, still 1) */
+/* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
+#define WORLD_RT_UNEVALUATED 256
 #define WORLD_RT_LAMP_ENERGY_FACTOR 3.0f
 /* (a material's kind: its shader's type, shader_transparent_generic's) */
 #define WORLD_RT_SHADER_TRANSPARENT_GENERIC 5
@@ -221,6 +223,10 @@ static struct
 	shader (NONE: none), whose animated values are sent each frame */
 	struct world_rt_material_eval *evals;
 	long eval_count;
+	/* (the shaders drawn whose material has no evaluation: not tried again
+this map, world_rt_material_of) */
+	struct { void const *shader; short permutation; } unevaluated[WORLD_RT_UNEVALUATED];
+	int unevaluated_count;
 	long *eval_shaders;
 	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
@@ -720,11 +726,23 @@ int world_rt_material_pass_on(void)
 	return world_rt.eval_shaders && lt_lights_pass_on();
 }
 
+static long world_rt_material(struct world_rt_source_material const *source, struct world_rt_source_map const *lightmap,
+	struct world_rt_material *made, int *new_one);
+
 /* a draw's material for the material pass: the first evaluated material of
-its shader (its definition's address) and permutation, plus one; 0 none */
+its shader (its definition's address) and permutation, plus one; made now
+where there is none (a shader drawn that none of the scene's meshes has:
+another region permutation's or level of detail's, its evaluation sent with
+the frame's, its record never a hit's); 0 where the shader has no
+evaluation (its class not one the evaluation has: none tried again this
+map, world_rt.unevaluated) */
 unsigned long world_rt_material_of(void const *shader, short permutation)
 {
-	long index;
+	struct world_rt_source_material source;
+	struct world_rt_source_map none;
+	struct world_rt_material made;
+	long index, shader_index;
+	int new_one, tried;
 
 	if (!world_rt.eval_shaders || !shader)
 		return 0;
@@ -733,6 +751,29 @@ unsigned long world_rt_material_of(void const *shader, short permutation)
 		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
 			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
 			return (unsigned long)index + 1;
+	}
+	for (tried = 0; tried < world_rt.unevaluated_count; tried++)
+	{
+		if (world_rt.unevaluated[tried].shader == shader && world_rt.unevaluated[tried].permutation == permutation)
+			return 0;
+	}
+	shader_index = world_rt_source_shader_index(shader);
+	index = -1;
+	if (shader_index != -1)
+	{
+		world_rt_source_material_of_shader(shader_index, &source);
+		source.permutation = permutation;
+		memset(&none, 0, sizeof(none));
+		none.bitmap = -1;
+		index = world_rt_material(&source, &none, &made, &new_one);
+	}
+	if (index >= 0 && index < WORLD_RT_MATERIALS && world_rt.eval_shaders[index] != -1)
+		return (unsigned long)index + 1;
+	if (world_rt.unevaluated_count < WORLD_RT_UNEVALUATED)
+	{
+		world_rt.unevaluated[world_rt.unevaluated_count].shader = shader;
+		world_rt.unevaluated[world_rt.unevaluated_count].permutation = permutation;
+		world_rt.unevaluated_count++;
 	}
 	return 0;
 }
@@ -2027,6 +2068,7 @@ void world_rt_map_unloaded(void)
 	world_rt.eval_shaders = NULL;
 	world_rt.eval_frames = NULL;
 	world_rt.eval_count = 0;
+	world_rt.unevaluated_count = 0;
 	free(world_rt.slots);
 	world_rt.slots = NULL;
 	world_rt.slot_count = 0;

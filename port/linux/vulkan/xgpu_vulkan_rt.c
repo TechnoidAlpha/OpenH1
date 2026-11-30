@@ -276,6 +276,9 @@ static struct
 	/* (the animated values' copy this frame's: xgpu_vulkan_rt_material_frame) */
 	uint32_t eval_frame;
 	struct xgpu_stream_texture_stage textures[XGPU_WORLD_RT_TEXTURES];
+	/* (each evaluated material's maps' slots, as its record holds them:
+	xgpu_vulkan_rt_material_map) */
+	uint16_t eval_slots[XGPU_WORLD_RT_MATERIALS][XGPU_WORLD_RT_EVAL_MAPS];
 	VkImageView texture_views[XGPU_WORLD_RT_TEXTURES];
 	struct xgpu_vulkan_image *stand_in;
 	VkSampler sampler;
@@ -899,7 +902,11 @@ void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *eva
 			good = good && isfinite(numbers[field]);
 		good = good && isfinite(eval->specular_brightness) && isfinite(eval->lightmap_brightness_scale);
 		if (good)
+		{
 			rt_hit_write(RT_HIT_EVAL + eval->index * 32u, eval, 32);
+			for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
+				rt.eval_slots[eval->index][map] = (uint16_t)eval->slots[map];
+		}
 	}
 }
 
@@ -924,6 +931,18 @@ void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *fr
 			rt_hit_write(at + frame->index * 8u, isfinite(frame->offset[0]) && isfinite(frame->offset[1]) ? (const void *)frame :
 				(const void *)zeros, 8);
 	}
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_t map)
+{
+	uint32_t slot;
+
+	if (!rt.ready || material >= XGPU_WORLD_RT_MATERIALS || map >= XGPU_WORLD_RT_EVAL_MAPS)
+		return NULL;
+	slot = rt.eval_slots[material][map];
+	if (!slot || slot >= XGPU_WORLD_RT_TEXTURES || rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
+		return NULL;
+	return xgpu_vulkan_textures_get(&rt.textures[slot]);
 }
 
 /* where this frame's animated values start in the hit table (words) */
@@ -1016,9 +1035,9 @@ static void rt_textures_find(void)
 				continue;
 			found++;
 		}
-		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
-			image = xgpu_vulkan_textures_header(stage->resource);
-		else if (stage->source == XGPU_STREAM_SOURCE_IMAGE)
+		/* (as a draw's stage: an Xbox texture with its palette, a P8 bump
+		map's vector palette, not its indices as grey) */
+		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
 			image = xgpu_vulkan_textures_get(stage);
 		/* (a 2D one alone: the array is of 2D images) */
 		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?

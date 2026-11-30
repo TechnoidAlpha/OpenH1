@@ -4604,7 +4604,11 @@ static unsigned int world_ao_inputs(struct module *m, struct pixel_state *state,
 	unsigned int object = uniform(m, U_WORLD_AO, -1);
 	unsigned int value = extract(m, object, 1), flags, folded, flipped, negative, positive, words[4];
 	unsigned int absolute = ext1(m, GLSL_F_ABS, m->t_v3, n);
-	int paged = light == XGPU_AMBIENT_OCCLUSION_LIGHT_LIGHTMAP && state->in_t[2] &&
+	/* (with the light-transport pass, no page read: the pass reads the
+	normal, PRESENT, the distance and the owner alone, and the lightmap is
+	no part of its light; the structure's the unpaged form, as the material
+	pass writes it: lt/material_draw.frag's input_words) */
+	int paged = light == XGPU_AMBIENT_OCCLUSION_LIGHT_LIGHTMAP && state->in_t[2] && !lt_e1_on() &&
 		state->program->stages[2].mode == XGPU_TEXTURE_PROJECT2D && state->program->stages[2].sampler == _xgpu_sampler_2d;
 
 	/* flags = (uint(int(owner) + 2) & 0xFF) | present */

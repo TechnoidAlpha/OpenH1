@@ -439,6 +439,10 @@ tone mapping to the caller (the screenshot key's, on the PNG's thread:
 host_screenshot.c). 1 on success, 0 if it cannot be read, -1 if the image
 is not RGBA16F */
 int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uint16_t **halves);
+/* an RGBA32Uint image's layer as it is (four words a pixel, rows from the
+first) into *words (malloc'd, the caller's to free), as read_halves; -1 if
+the image is not RGBA32Uint (HALO_LT_MATERIAL_CHECK's words) */
+int xgpu_vulkan_read_words(struct xgpu_vulkan_image *image, uint32_t layer, uint32_t **words);
 /* a 2D colour image's bytes' digest (0: none), waiting for the GPU */
 uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image);
 /* a layer's first level copied, after the work recorded so far, into a
@@ -520,7 +524,7 @@ no stream feeds (a vec4 each, every vertex the same) */
 first of them: xgpu_vulkan_set_extra_targets); more than the device's
 maxColorAttachments allows (Vulkan's least 4; desktop GPUs, RADV and
 MoltenVK 8) are never bound */
-#define XGPU_VULKAN_EXTRA_TARGETS 4
+#define XGPU_VULKAN_EXTRA_TARGETS 6
 
 struct xgpu_vulkan_attribute
 {
@@ -575,6 +579,9 @@ struct xgpu_vulkan_pipeline_description
 	the third attachment's format on (0 none: no more), each written whole,
 	never blended */
 	uint8_t extra_formats[XGPU_VULKAN_EXTRA_TARGETS - 1];
+	/* (each bit an extra target past the second its draws leave as it is:
+	bit 0 the third attachment's) */
+	uint8_t extra_unwritten;
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
@@ -913,6 +920,10 @@ struct xgpu_world_rt_material_frame;
 void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, uint32_t count);
 void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, uint32_t count);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
+/* an evaluated material's map's image (its record's slots: xgpu_stream.h's
+struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage
+reads it; NULL none (the material pass's draws: xgpu_vulkan_stream.c) */
+struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_t map);
 /* the textures' slots' images found again from the next frame, as at the
 stream's start (a replay played from its start again) */
 void xgpu_vulkan_rt_textures_again(void);

@@ -514,6 +514,7 @@ port/linux/src/d3d8_device.c) */
 extern boolean structure_render_material_pass;
 unsigned long world_rt_material_of(struct shader const *shader, short permutation);
 void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin);
+int world_rt_material_pass_on(void); /* port: port/linux/game/world_rt.c */
 
 /* ---------- globals */
 
@@ -1035,6 +1036,12 @@ void _rasterizer_environment_lightmap_draw(
 			rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal ?
 				HALO_HDR_KIND_SELF_ILLUMINATION | HALO_HDR_KIND_SELF_ILLUMINATION_STAGES((1<<3) | (1<<4)) :
 				HALO_HDR_KIND_NONE);
+		/* port: the material pass (structure_render.h): a surface whose
+		material the pass evaluates has its lightmap pass's draw named as
+		that material's (kind 3), so that the backend's pre-pass takes the
+		material draw's inputs for it, not this draw's twin */
+		if (world_rt_material_pass_on())
+			halo_world_rt_material_draw(world_rt_material_of(shader, bitmap_index), NULL, 3);
 
 		rasterizer_draw_dynamic_triangles_static_vertices2(
 			dynamic_triangle_buffer_index,
@@ -1043,6 +1050,8 @@ void _rasterizer_environment_lightmap_draw(
 			vertex_buffer,
 			vertex_buffer + !rasterizer_environment_globals.lightmap_missing);
 		halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
+		if (world_rt_material_pass_on())
+			halo_world_rt_material_draw(0, NULL, 0); /* port: (drawn) */
 		if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_enabled)
 		{
 			rasterizer_frame_statistics.lightmap_dynamic_draw_count++;

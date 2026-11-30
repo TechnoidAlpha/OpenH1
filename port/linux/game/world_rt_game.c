@@ -34,6 +34,7 @@ nodes. Read only; render-only.
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
+#include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
 #include "cache/texture_cache.h"
@@ -1891,6 +1892,28 @@ void const *world_rt_source_shader_address(long shader_index)
 {
 	return shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		(void const *)shader_definition_get(shader_index) : NULL;
+}
+
+long world_rt_source_shader_index(void const *address)
+{
+	struct tag_iterator iterator;
+	long tag_index;
+
+	if (!address)
+		return NONE;
+	tag_iterator_new(&iterator, NONE);
+	while ((tag_index = tag_iterator_next(&iterator)) != NONE)
+	{
+		if (tag_index_is_group(tag_index, SHADER_DEFINITION_TAG) &&
+			(void const *)shader_definition_get(tag_index) == address)
+			return tag_index;
+	}
+	return NONE;
+}
+
+void world_rt_source_material_of_shader(long shader_index, struct world_rt_source_material *material)
+{
+	material_describe(shader_index, material);
 }
 
 double world_rt_source_game_time(void)

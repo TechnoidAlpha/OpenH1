@@ -1356,7 +1356,8 @@ static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
-void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count)
+void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count,
+	const void *palette)
 {
 	struct xgpu_world_rt_texture described[64];
 	struct xgpu_stream_world_ao_mesh *record_body;
@@ -1368,8 +1369,8 @@ void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textur
 	/* (a record of at most 64 at a time) */
 	if (count > 64)
 	{
-		xgpu_backend_world_rt_textures(textures, 64);
-		xgpu_backend_world_rt_textures(textures + 64, count - 64);
+		xgpu_backend_world_rt_textures(textures, 64, palette);
+		xgpu_backend_world_rt_textures(textures + 64, count - 64, palette);
 		return;
 	}
 	memset(described, 0, sizeof(described));
@@ -1391,6 +1392,9 @@ void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textur
 			stage->resource = STREAM_ADDRESS(textures[index].header);
 			stage->resource_format = words[3];
 			stage->resource_size = words[4];
+			/* (a palettized one's texels the palette's indices: the
+			device's, as a draw's stage has it) */
+			stage->palette = palette ? STREAM_ADDRESS(palette) : 0;
 		}
 		else if (textures[index].image)
 		{

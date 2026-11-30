@@ -353,8 +353,13 @@ int world_rt_source_material_frame(long shader, double game_time, struct world_r
 /* the frame's game time in seconds, as the rasterizer draws it (its frame
 parameters') */
 double world_rt_source_game_time(void);
-/* a shader's definition's address (its tag index; NULL none) */
+/* a shader's definition's address (its tag index; NULL none); and the
+tag index of a shader definition's address (NONE: not a loaded shader's),
+and a shader's description as a material (its tag index: as a mesh's
+materials are described) */
 void const *world_rt_source_shader_address(long shader);
+long world_rt_source_shader_index(void const *address);
+void world_rt_source_material_of_shader(long shader, struct world_rt_source_material *material);
 /* an image's serial (xgpu_images.h's: it changes as its pixels do), 0 once
 it is deleted */
 unsigned long world_rt_source_image(unsigned int image);
