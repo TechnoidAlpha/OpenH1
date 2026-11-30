@@ -44,7 +44,66 @@ void lt_musl_qsort(void *base, size_t count, size_t width, int (*compare)(void c
 
 /* (the suns' and the sky's power: the radiosity tool's units, lt_light_colour.h's
 LT_TOOL_K, a level lit live or not (HALO_LT_REAL_SKY=0, checking): the sky
-tag's, never a share fitted to the lightmap) */
+tag's, never a share fitted to the lightmap; the sky's own lights (the narrow
+sun, a wide fill, the dome) by their own readings below) */
+
+/* LT_SKY_SUN_K: the narrow sun's power in the pass's unit, 1, not
+LT_TOOL_K's 1 / pi. Measured per texel on b30's bake (BSP0, 235k texels, the
+tag's sun traced): the lightmap pages are display-encoded, so the bake's light
+is page^2.2. The sun's k by cosine bin, (lit median - blocked median) /
+(luminance x power x cos), below the clip (at most 16% of texels clipped):
+read as page^2.2, 0.88 / 0.88 / 1.00 at cos 0.10 / 0.20 / 0.30, a line
+through the origin with slope about 1; read as page^1, 2.17 / 1.42 / 1.37, no
+line. Above cos 0.45, 66-87% of the sunlit texels clip, which is why the older
+whole-map fits came out near 0.6. So a white surface facing the sun shows
+1 x the tag's power x colour x cos: the tool's sun power is already the light
+it shows, and 1 / pi left the sun about 3x too dark (1747's sunlit sand 0.41x
+the bake). Per-texel R^2 below the clip is weak (the bounce varies under each
+texel); the bin medians carry the decision.
+The wide fill and the dome: their tool powers are RADIANCES, measured on two
+maps' bakes (b30 and a30, the same per-texel method). A fill's power is the
+radiance of its disk, so a white surface facing it shows power x
+sin^2(diameter / 2) (the irradiance of a uniform disk of that half angle,
+over pi): its scale is sin^2(diameter / 2), 0.179 at b30's 50 degrees (b30's
+shade texels fit 0.195 x the fill's power), where 1 / pi was 1.78x too
+bright. The dome's power is the uniform sky's radiance, which lt/indirect.glsl's
+dome_radiance takes as it is: scale 1, where 1 / pi was about 3.1x too dark.
+The split between the two readings is measured, not tuned: on the bakes, a
+sky light 20 degrees wide or wider reads as its cone's radiance (c10's 20
+degrees, b30's and a30's 50), a narrower one as an irradiance like the sun
+(d20's 10 and 15 degree lights, k about 1; the 0.2-0.4 degree suns). So the
+bound is 20 degrees (LT_SKY_FILL_NARROWEST), less 0.1 degree so that a tag's
+20 degrees stored a float's hair under it still counts as a fill; anywhere
+between 15 and 20 degrees fits every bake measured. (Not lt/indirect.glsl's
+SUN_SPEC_WIDEST, 11.5 degrees, the reflections' split: it would read d20's
+15 degree lights as radiances, about 25x too dark.) (Here, not in
+lt_light_colour.h: this file is the replay's light-list unit, so the
+recordings keep their key.) */
+#define LT_SKY_SUN_K 1.0f
+/* (19.9 degrees in radians: 20 degrees, above) */
+#define LT_SKY_FILL_NARROWEST 0.34732052f
+#define LT_SKY_DOME_K 1.0f
+
+/* a sky light's power in the pass's unit: the narrow sun's an irradiance
+(LT_SKY_SUN_K), a wide fill's its disk's radiance (sin^2 of its half angle:
+above) */
+static float lt_sky_light_scale(float diameter)
+{
+	double half = 0.5 * diameter, square, sine;
+
+	if (diameter < LT_SKY_FILL_NARROWEST)
+		return LT_SKY_SUN_K;
+	/* (sin by its series to x^17 on [0, pi / 2], exact to the float: plain
+	arithmetic, so the game and the replay's unit agree bit for bit without
+	a C library's sin) */
+	if (half > 1.57079632679489662)
+		half = 1.57079632679489662;
+	square = half * half;
+	sine = half * (1.0 - square / 6.0 * (1.0 - square / 20.0 * (1.0 - square / 42.0 * (1.0 - square / 72.0 *
+		(1.0 - square / 110.0 * (1.0 - square / 156.0 * (1.0 - square / 210.0 * (1.0 - square / 272.0))))))));
+	return (float)(sine * sine);
+}
+
 /* the steps of each piece of the integrals below (Simpson's rule, even):
 the integrands are smooth on each piece, so this is exact to the float */
 #define LT_INTEGRAL_STEPS 64
@@ -147,9 +206,11 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		lt_left(out);
 		out->cone_inner = out->cone_outer = -1.0f;
 		/* (the colour linearized keeping the tool's luminance: lt_light_colour.h;
-		the tool's irradiance, colour x power, in the pass's unit, LT_TOOL_K) */
+		the tool's irradiance, colour x power, in the pass's unit: the narrow
+		sun's by LT_SKY_SUN_K (1: the bake's pages, display-encoded, show it
+		so), a wide fill's by sin^2 of its half angle (a radiance); above) */
 		lt_light_colour_tool(light->color, colour);
-		out->power_scale = LT_TOOL_K;
+		out->power_scale = lt_sky_light_scale(light->diameter);
 		if (live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		lt_copy3(out->color, light->color[0], light->color[1], light->color[2]);
@@ -182,11 +243,12 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 			lt_copy3(out->up, 1.0f, 0.0f, 0.0f);
 			lt_left(out);
 			out->cone_inner = out->cone_outer = -1.0f;
-			out->power_scale = LT_TOOL_K;
+			/* (the sky's radiance as it is: LT_SKY_DOME_K, above) */
+			out->power_scale = LT_SKY_DOME_K;
 			lt_copy3(out->color, color[0], color[1], color[2]);
 			lt_light_colour_tool(color, colour);
-			lt_copy3(out->power, colour[0] * power * LT_TOOL_K, colour[1] * power * LT_TOOL_K,
-				colour[2] * power * LT_TOOL_K);
+			lt_copy3(out->power, colour[0] * power * LT_SKY_DOME_K, colour[1] * power * LT_SKY_DOME_K,
+				colour[2] * power * LT_SKY_DOME_K);
 			out->angular_diameter = 3.14159265358979323846f * 2.0f;
 			count++;
 		}
