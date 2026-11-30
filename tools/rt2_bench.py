@@ -342,9 +342,14 @@ def recorded_denoiser(host, folder):
     return _recorded[(host, folder)]
 
 
+# the command run (main sets it): what it measures decides its denoiser (rt2_bench_hosts.JOB_MEASURES)
+_what = "run"
+
+
 def denoiser_env(host, folder):
-    """the replay's own setting for the recording: HALO_REPLAY_DENOISER=rr for one made with Ray Reconstruction"""
-    return rt2_bench_hosts.denoiser_env(recorded_denoiser(host, folder))
+    """the replay's own settings for the recording: on one made with Ray Reconstruction, HALO_REPLAY_DENOISER=rr for
+    a command that judges the denoised picture, HALO_VULKAN_NO_DLSS=1 (ours) for one that measures the sample"""
+    return rt2_bench_hosts.job_denoiser(_what, recorded_denoiser(host, folder))[1]
 
 
 def denoiser_checked(service, host, folder):
@@ -354,16 +359,19 @@ def denoiser_checked(service, host, folder):
         info = service.ask({"cmd": "info"})
     except (OSError, ValueError, SystemExit) as error:
         info = {"error": str(error)}
-    why = rt2_bench_hosts.denoiser_refusal(recorded_denoiser(host, folder), info)
+    wanted = rt2_bench_hosts.job_denoiser(_what, recorded_denoiser(host, folder))[0]
+    why = rt2_bench_hosts.job_denoiser_refusal(wanted, info)
     if why:
         service.close()
         raise SystemExit(f"rt2_bench: REFUSED: {why}. Every goat-rig build on an NVIDIA rig has the DLSS add-on "
                          "since this check: build the replay again (goat-rig build REF linux_replay)")
-    _denoisers[(host, folder)] = info.get("denoiser", "unknown (a replay that does not say it)")
+    said = (rt2_bench_hosts.OURS_BY_DESIGN if wanted == "ours" else
+            info.get("denoiser", "unknown (a replay that does not say it)"))
+    _denoisers[(host, folder)] = said
     if (host, folder) not in _said:
         _said.add((host, folder))
-        say(f"rt2_bench: denoiser: {info.get('denoiser', 'unknown (a replay that does not say it)')}"
-            + (" (the recording's)" if recorded_denoiser(host, folder) else ""))
+        say(f"rt2_bench: denoiser: {said}" + (" (the recording's)" if wanted == "rr" else
+                                               "; the recording's was Ray Reconstruction" if wanted == "ours" else ""))
     return service
 
 
@@ -385,7 +393,8 @@ class KeptService(rt2_scorecard.Service):
     def __init__(self, host, ref, replay, recording, env=()):
         # (the HDR view is read once, at the replay's start: so it is in the kept replay's own environment, and in
         # its key, rt2_bench_keep.connect's: a replay kept with another view is never joined)
-        shown = [e for e in shown_env(env) if e.startswith((HDR_SHOWN + "=", DENOISER_ENV + "="))]
+        shown = [e for e in shown_env(env) if e.startswith((HDR_SHOWN + "=", DENOISER_ENV + "=",
+                                                             rt2_bench_hosts.NO_DLSS))]
         replay_script = rt2_scorecard.remote_script(
             " ".join(["env", *[shlex.quote(e) for e in shown], shlex.quote(replay), shlex.quote(recording),
                       "--serve"]), "kept", replay)
@@ -466,7 +475,7 @@ def kept_job(host, ref, folder, env, request):
     its own). Refused loudly, never drawn cold instead, where no replay can be kept or the kept one fails: a replay
     of the job's own would take as much of the GPU again (three at once ran the 4090 out of memory); a kept replay
     whose backend failed is ended (its pictures wrong from then on)"""
-    env = [e for e in env if not e.startswith(DENOISER_ENV + "=")]
+    env = [e for e in env if not e.startswith((DENOISER_ENV + "=", rt2_bench_hosts.NO_DLSS))]
     at = request["n"] - CHECKPOINT_FRAMES - 1
     owner_check(host)
     shown = [e for e in env if e.startswith(HDR_SHOWN + "=")]
@@ -1841,6 +1850,8 @@ def main():
     if shown and args.what != "record" and not rt2_bench_hosts.let_through(args, f"{shown[0]} (not Faithful)"):
         raise SystemExit(f"rt2_bench: REFUSED: {shown[0]}: a classic answer key is shown Faithful (#1530); "
                          "another view only with RT2_DIAGNOSE=<why>")
+    global _what
+    _what = args.what
     if args.what == "record":
         return rt2_bench_hosts.record(args, record, build)
     try:
