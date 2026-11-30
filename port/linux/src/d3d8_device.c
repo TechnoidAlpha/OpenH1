@@ -972,10 +972,12 @@ void halo_world_rt_poses(struct world_rt_pose const *poses, unsigned long count)
 		xgpu_backend_world_rt_poses((struct xgpu_world_rt_pose const *)poses, count);
 }
 
+static const void *device_palette(void);
+
 void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned long count)
 {
 	if (xgpu_backend_capabilities.ray_queries)
-		xgpu_backend_world_rt_textures((struct xgpu_backend_rt_texture const *)textures, count);
+		xgpu_backend_world_rt_textures((struct xgpu_backend_rt_texture const *)textures, count, device_palette());
 }
 
 _Static_assert(sizeof(struct world_rt_material_eval) == sizeof(struct xgpu_world_rt_material_eval) &&
@@ -1755,6 +1757,15 @@ struct d3d8_device
 };
 
 static struct d3d8_device device;
+
+/* the palette a palettized texture's texels index, as a draw's stage takes
+it (the game's one: rasterizer_xbox.c sets the P8 bump maps' vector
+palette on every stage); NULL none (halo_world_rt_textures) */
+static const void *device_palette(void)
+{
+	return device.palettes[0] && device.palettes[0]->Data ?
+		(const void *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.palettes[0]->Data) : NULL;
+}
 
 /* whether the draw's stages hold the menu galaxy's bitmap (hdr_tag) */
 static int galaxy_bound(void)

@@ -22,6 +22,8 @@ layout(set = 0, binding = 1, std140) uniform Draw
 {
     // (the combiners' constants, each stage's c0 and c1, and the final combiner's: a model's self-illumination,
     // change colour and fog, MODEL)
+    // (the alpha test's reference, 0 to 255: a model's draw's own)
+    layout(offset = 40) float alpha_reference;
     layout(offset = 48) vec4 ps_c0[8];
     vec4 ps_c1[8];
     vec4 ps_final_c0;
@@ -31,9 +33,26 @@ layout(set = 0, binding = 1, std140) uniform Draw
     vec4 fog_parameters;
     // (each stage's coordinates' scale, as the draws' pixel shaders take it: xgpu_spirv.c's U_TEXTURE_SCALE)
     layout(offset = 496) vec4 texture_scale[4];
+    // (the draw's object: its owner slot, its reference, its instance among the ray-traced scene's, its cards:
+    // xgpu_spirv.h's world_ao)
+    layout(offset = 1488) vec4 world_ao;
     layout(offset = 1520) vec4 material;
+    // (xyz the view's axis; w the draw's twin words' flags, MATERIAL_FLAG_*: xgpu_vulkan_stream.c's material_flags)
     vec4 material_view;
 } draw;
+// (the occlusion's window block: its grid's middle, the eye, at XGPU_WORLD_AO_BLOCK_GRID)
+layout(set = 3, binding = 2, std140) uniform WorldBlock
+{
+    layout(offset = 3136) vec4 grid0;
+} world_block;
+#ifdef MODEL
+// (a model's material maps, where its program reads them: xgpu_spirv.h's XGPU_SPIRV_BINDING_NORMAL_MAP, _ORM_MAP)
+layout(set = 1, binding = 4) uniform sampler2D normal_map;
+layout(set = 1, binding = 5) uniform sampler2D orm_map;
+#else
+// (a structure's: its bump map, as its lightmap pass's stage 0 samples it: xgpu_vulkan_stream.c's material.bump)
+layout(set = 1, binding = 4) uniform sampler2D bump_map;
+#endif
 layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
@@ -62,7 +81,9 @@ vec4 draw_stage_texel(int stage, vec2 st)
 #ifdef MODEL
     return vec4(0.0);
 #else
-    return texture(stage3, st);
+    if (stage == 3)
+        return texture(stage3, st);
+    return texture(bump_map, st);
 #endif
 }
 
@@ -88,18 +109,134 @@ layout(location = 7) in vec4 world_normal;
 layout(location = 8) in vec3 world_position;
 layout(location = 9) in vec3 world_binormal;
 layout(location = 10) in vec3 world_tangent;
+// (the position this frame and the frame before, x, y and w as the screen's conversion has them)
+layout(location = 13) in vec3 motion_current;
+layout(location = 14) in vec3 motion_previous;
 
 layout(location = 0) out vec4 diffuse_albedo;
 layout(location = 1) out vec4 specular_albedo;
 layout(location = 2) out vec4 emission;
+// the light pass's inputs and guides (xgpu.h's XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS, xgpu_spirv.h's C1), the words the
+// pre-pass's twin wrote (xgpu_spirv.c's world_ao_inputs, lt_e1_guides): material_words
+layout(location = 3) out uvec4 inputs;
+layout(location = 4) out uvec4 guides;
 // (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
 // pass's, xgpu_vulkan_stream.c's check)
-layout(location = 3) out vec4 check;
+layout(location = 5) out vec4 check;
 // (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
 // first-person weapon's; 0 none)
-layout(location = 4) out vec4 klass;
+layout(location = 6) out vec4 klass;
 
 #include "material.glsl"
+
+// ---------- the inputs' and guides' words (xgpu_spirv.c's world_ao_inputs, lt_octahedral, lt_e1_guides,
+// lt_guides_motion), each operation as the twin's
+
+// (xgpu_stream.c's material_flags)
+#define MATERIAL_FLAG_NORMAL_MAP 1u
+#define MATERIAL_FLAG_ORM_MAP 2u
+#define MATERIAL_FLAG_PER_PIXEL 4u
+#define MATERIAL_FLAG_CUBE 8u
+#define MATERIAL_FLAG_INPUTS 16u
+#define MATERIAL_FLAG_OCCLUDER 32u
+#define MATERIAL_ALPHA_SHIFT 8u
+// (xgpu.h's XGPU_WORLD_AO_INPUT_*, xgpu_spirv.h's XGPU_SPIRV_GUIDES_*)
+#define INPUT_LIGHTMAP 0x100u
+#define INPUT_ALL_SHAPES 0x200u
+#define INPUT_PRESENT 0x400u
+#define INPUT_CARDS 0x800u
+#define GUIDES_ROUGHNESS_NONE 255u
+#define GUIDES_MOTION_FLIP 0x80008000u
+#define GUIDES_MOTION_RANGE 0.25
+
+uint material_flags()
+{
+    return uint(draw.material_view.w + 0.5);
+}
+
+// the alpha test as the translation's (xgpu_spirv.c: floor(sat(a) 255 + 0.5) by the function, 1 to 8 for D3DCMP_NEVER
+// to _ALWAYS, against the reference): false where the pixel is cut
+bool alpha_passes(uint function, float alpha, float reference)
+{
+    float value = floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);
+    if (function == 1u)
+        return false;
+    if (function == 2u)
+        return value < reference;
+    if (function == 3u)
+        return value == reference;
+    if (function == 4u)
+        return value <= reference;
+    if (function == 5u)
+        return value > reference;
+    if (function == 6u)
+        return value != reference;
+    if (function == 7u)
+        return value >= reference;
+    return true;
+}
+
+// octahedral, packSnorm2x16, of n as it is (world_ao_inputs' folding)
+uint octahedral(vec3 n)
+{
+    vec3 a = abs(n);
+    vec2 folded = n.xy / max(a.x + a.y + a.z, 1.0e-24);
+    vec2 flipped = (vec2(1.0) - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
+    return packSnorm2x16(n.z < 0.0 ? flipped : folded);
+}
+
+// the interpolated normal by its inverse length (world_ao_inputs' n)
+vec3 interpolated_normal()
+{
+    vec3 normal = world_normal.xyz;
+    return normal * inversesqrt(max(dot(normal, normal), 1.0e-24));
+}
+
+// the inputs (world_ao_inputs): value the occlusion's (the structure's 1, no page read: the pass reads none of it)
+uvec4 input_words(bool structure)
+{
+    uint flags = (uint(int(draw.world_ao.x) + 2) & 0xFFu) | INPUT_PRESENT;
+    float value = draw.world_ao.y;
+    if (structure)
+    {
+        value = 1.0;
+        flags |= INPUT_LIGHTMAP | INPUT_ALL_SHAPES;
+    }
+    if (draw.world_ao.w != 0.0)
+        flags |= INPUT_CARDS;
+    return uvec4(octahedral(interpolated_normal()), flags | (packHalf2x16(vec2(value, 0.0)) << 16),
+        floatBitsToUint(length(world_position - world_block.grid0.xyz)), uint(int(draw.world_ao.z)));
+}
+
+// the motion (lt_guides_motion)
+uint motion_word()
+{
+    vec2 now = motion_current.xy / motion_current.z, before = motion_previous.xy / motion_previous.z;
+    vec2 moved = (now - before) * vec2(0.5 / GUIDES_MOTION_RANGE, -0.5 / GUIDES_MOTION_RANGE);
+    uint packed = packSnorm2x16(moved) ^ GUIDES_MOTION_FLIP;
+    vec2 size = abs(moved);
+    bool kept = motion_current.z > 0.0 && motion_previous.z > 0.0 && max(size.x, size.y) <= 1.0;
+    return kept ? packed : 0u;
+}
+
+// a 0-1 share's byte (lt_e1_guides': floor(sat(x) 255 + 0.5))
+uint share_byte(float x)
+{
+    return uint(int(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5)));
+}
+
+// the guides (lt_e1_guides): shaded the shaded normal, or none (the interpolated one's), roughness < 0 none,
+// variance < 0 none
+uvec4 guide_words(vec3 shaded, bool has_shaded, float roughness, float variance)
+{
+    uint material = ((roughness >= 0.0 ? share_byte(roughness) : GUIDES_ROUGHNESS_NONE) << 16) |
+        ((material_flags() & MATERIAL_FLAG_CUBE) != 0u ? 255u << 24 : 0u);
+    if (variance >= 0.0)
+        material |= share_byte(variance);
+    vec3 normal = world_normal.xyz;
+    return uvec4(octahedral(normalize(has_shaded ? shaded : normal)), octahedral(normalize(normal)), material,
+        motion_word());
+}
 
 #ifdef MODEL
 // the fog register (xgpu_spirv.c's fog_register): its colour, and its factor by the draw's pixel program's function
@@ -119,21 +256,57 @@ vec4 model_fog()
     return vec4(draw.fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
 
+// a model's shaded normal from its normal map (xgpu_spirv.c's material_read): the map's tangent frame from the
+// position's and coordinates' derivatives
+vec3 model_mapped_normal(vec3 n, vec2 uv)
+{
+    vec3 t = (texture(normal_map, uv).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+    vec3 dp1 = dFdx(world_position), dp2 = dFdy(world_position);
+    vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
+    vec3 tangent = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 binormal = dp2perp * duv1.y + dp1perp * duv2.y;
+    float scale = inversesqrt(max(max(dot(tangent, tangent), dot(binormal, binormal)), 1.0e-30));
+    return normalize(tangent * (scale * t.x) - binormal * (scale * t.y) + n * max(t.z, 0.001));
+}
+
 // a model's draw (M2): its own textures at its own coordinates, its colours its uniforms' (models.c's constants)
 void main()
 {
     diffuse_albedo = vec4(0.0);
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
+    inputs = uvec4(0u);
+    guides = uvec4(0u);
     check = vec4(0.0);
     klass = vec4(0.0);
-    uint index = uint(draw.material.x + 0.5);
+    uint index = uint(draw.material.x + 0.5), flags = material_flags();
+    klass = vec4(draw.material.z >= 1.5 ? 0.75 : 0.5, 0.0, 0.0, 1.0);
+    vec2 uv = projected(t0) * draw.texture_scale[0].xy;
+    // (its alpha test, as its twin's: the base map's alpha, the final combiner's, by the draw's function and
+    // reference)
+    uint alpha_function = (flags >> MATERIAL_ALPHA_SHIFT) & 15u;
+    float base_alpha = texture(stage0, uv).a;
+    if (alpha_function != 0u && !alpha_passes(alpha_function, base_alpha, draw.alpha_reference))
+        discard;
+    // (its inputs and guides as its twin's: an occluder's none, the first-person weapon's)
+    if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
+    {
+        inputs = input_words(false);
+        vec3 shaded = interpolated_normal();
+        float roughness = -1.0;
+        if ((flags & MATERIAL_FLAG_NORMAL_MAP) != 0u)
+            shaded = model_mapped_normal(shaded, uv);
+        if ((flags & MATERIAL_FLAG_ORM_MAP) != 0u)
+            roughness = texture(orm_map, uv).g;
+        guides = guide_words(shaded, (flags & MATERIAL_FLAG_PER_PIXEL) != 0u, roughness, -1.0);
+    }
     if (index == 0u)
         return;
     uint bits = table.words[HIT_EVALS + (index - 1u) * 32u + 1u];
     if ((bits & 15u) != EVAL_CLASS_MODEL)
         return;
-    vec4 b0 = texture(stage0, projected(t0) * draw.texture_scale[0].xy);
+    vec4 b0 = texture(stage0, uv);
     vec4 b1 = texture(stage1, projected(t1) * draw.texture_scale[1].xy);
     vec4 b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
     vec4 cube = texture(stage3, t3.xyz);
@@ -145,7 +318,6 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = classic;
-    klass = vec4(draw.material.z >= 1.5 ? 0.75 : 0.5, 0.0, 0.0, 1.0);
 }
 #else
 void main()
@@ -153,6 +325,8 @@ void main()
     diffuse_albedo = vec4(0.0);
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
+    inputs = uvec4(0u);
+    guides = uvec4(0u);
     check = vec4(0.0);
     klass = vec4(0.0);
     uint index = uint(draw.material.x + 0.5);
@@ -175,6 +349,24 @@ void main()
         c.dx[k] = dFdx(c.st[k]);
         c.dy[k] = dFdy(c.st[k]);
     }
+    // the inputs and guides as the lightmap pass's twin's: its shaded normal the bump map's, its z floored at
+    // 0.05 (the twin's constant, reproduced: an invented floor), the bump's spread within the pixel (Toksvig's
+    // (1 - L) / L, L its mean's length, floored as the twin's)
+    vec4 bump_texel;
+    inputs = input_words(true);
+    klass = vec4(0.25, 0.0, 0.0, 1.0);
+    {
+        bump_texel = texture(bump_map, c.st[COORD_BUMP]);
+        vec3 bump = 2.0 * bump_texel.rgb - vec3(1.0);
+        // (the lightmap pass's alpha test, as its twin's: the bump map's alpha, its final combiner's G, greater
+        // than its reference 0x7F: rasterizer_xbox_environment.c)
+        if ((table.words[at + 1u] & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
+            discard;
+        vec3 surface = normalize(world_normal.xyz);
+        vec3 shaded = normalize(world_tangent * bump.x + world_binormal * bump.y + surface * max(bump.z, 0.05));
+        float spread = min(length(bump), 1.0);
+        guides = guide_words(shaded, true, -1.0, (1.0 - spread) / max(spread, 0.05));
+    }
     vec3 n = normalize(world_normal.xyz);
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), n);
     // (the view's axis: the reflection pass's, the camera's forward)
@@ -185,6 +377,5 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = vec4(m.texture_result, m.mask);
-    klass = vec4(0.25, 0.0, 0.0, 1.0);
 }
 #endif

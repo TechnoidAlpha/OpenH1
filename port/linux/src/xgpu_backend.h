@@ -294,7 +294,11 @@ struct xgpu_world_rt_material_frame;
 WORLD_AO_MESH _MATERIALS, _MATERIAL_FRAME) */
 void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count);
 void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count);
-void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count);
+/* (palette: the device's palette, which a palettized texture's texels
+index (the game's one, the vector palette of its P8 bump maps:
+rasterizer_xbox.c sets it on every stage); NULL none) */
+void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count,
+	const void *palette);
 void xgpu_backend_world_ao_instances(const struct xgpu_world_ao_instance *instances, unsigned long count);
 BOOL xgpu_backend_display_hdr(float *headroom);
 BOOL xgpu_backend_display_white(float *nits);

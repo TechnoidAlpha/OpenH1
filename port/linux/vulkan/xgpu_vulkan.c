@@ -5540,6 +5540,19 @@ int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uin
 	return 1;
 }
 
+int xgpu_vulkan_read_words(struct xgpu_vulkan_image *image, uint32_t layer, uint32_t **words)
+{
+	size_t size = (size_t)image->description.width * image->description.height * 16;
+
+	*words = NULL;
+	if (image->description.format != XGPU_VULKAN_FORMAT_RGBA32_UINT)
+		return -1;
+	if (!readback(image, layer, (VkDeviceSize)size) || !(*words = malloc(size)))
+		return 0;
+	memcpy(*words, vk.readback_mapped, size);
+	return 1;
+}
+
 int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, void *pixels, uint32_t bytes_per_row,
 	int tone_map)
 {
@@ -6629,7 +6642,7 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 		{
 			color_formats[2 + extra] = vulkan_format(description->extra_formats[extra]);
 			memset(&blend_attachments[2 + extra], 0, sizeof(blend_attachments[2 + extra]));
-			blend_attachments[2 + extra].colorWriteMask = 15;
+			blend_attachments[2 + extra].colorWriteMask = (description->extra_unwritten & (1u << extra)) ? 0 : 15;
 			blend.attachmentCount = 3 + extra;
 		}
 	}

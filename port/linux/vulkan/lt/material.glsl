@@ -181,7 +181,12 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     m.mask = clamp(r0a, 0.0, 1.0);
 
     // the lightmap pass's own parts: t0 the bump map (at the runtime bump scale), t1 the self-illumination map
+#ifdef MATERIAL_DRAW_STAGES
+    // (the raster draw's: the bump map as the lightmap pass's stage 0 samples it, material_draw.frag's stage 4)
+    vec4 bump = draw_stage_texel(4, c.st[COORD_BUMP]);
+#else
     vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+#endif
     vec3 n = 2.0 * bump.rgb - 1.0;
     m.normal = normalize(tbn * n);
     vec3 s = vec3(0.0);

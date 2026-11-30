@@ -521,6 +521,18 @@ void const *world_rt_source_shader_address(long shader)
 	return NULL;
 }
 
+long world_rt_source_shader_index(void const *address)
+{
+	(void)address;
+	return -1;
+}
+
+void world_rt_source_material_of_shader(long shader, struct world_rt_source_material *material)
+{
+	memset(material, 0, sizeof(*material));
+	material->shader = shader;
+}
+
 void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
 {
 	(void)evals;
