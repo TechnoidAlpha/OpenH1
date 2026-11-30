@@ -186,6 +186,12 @@ class Kept:
             time.sleep(0.5)
 
     def unlock(self):
+        for f in self.locks[1:]:
+            # (the slot's label cleared, as goat-rig's runs leave theirs)
+            try:
+                f.truncate(0)
+            except OSError:
+                pass
         for f in self.locks:
             f.close()
         self.locks = []
@@ -200,6 +206,9 @@ class Kept:
             free = gpu_free_mb()
             if free is None or free >= need:
                 break
+            if self.ending is not None:
+                self.no_room = self.ending
+                return False
             if time.time() - waited > ROOM_WAIT:
                 self.no_room = f"no room on the GPU for {ROOM_WAIT // 60} minutes ({free} MB free, {need} MB needed)"
                 return False

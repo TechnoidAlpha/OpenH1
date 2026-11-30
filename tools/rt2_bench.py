@@ -1504,10 +1504,18 @@ def realtime_and_reference(args, folder, meta, save, terms=(), cache=None):
     # (bosgame) three at once, goat-rig run --shared's limit; the longest first)
     order = sorted(wanted.items(), key=lambda item: -item[1][1].get("hold", 1))
     kept = any(kept_wanted(args.host, request) for _, request in wanted.values())
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1 if kept else 3) as pool:
-        for name, path, took in pool.map(one, order):
+    if kept:
+        # (here, one at a time: a refusal ends the command at once, no job after it started)
+        for item in order:
+            name, path, took = one(item)
             files[name] = path
             seconds[name] = took
+            say(f"rt2_bench: {name} in {took:.0f} s")
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            for name, path, took in pool.map(one, order):
+                files[name] = path
+                seconds[name] = took
     cache.trim()
     return files, seconds, frame
 
