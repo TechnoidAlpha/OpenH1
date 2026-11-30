@@ -493,7 +493,7 @@ static struct
 	struct xgpu_stream_pipeline_define *definitions;
 	struct stream_pipeline *drawing;
 	VkShaderModule fragment;
-	int bound, drawn, failed;
+	int bound, drawn, failed, logged;
 } material;
 
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
@@ -3084,6 +3084,8 @@ static void prepass_twin_prepare(const struct draw_input *input)
 		prepass_draw(input);
 }
 
+static int material_draw(const struct draw_input *input);
+
 static void draw_input(const struct draw_input *input)
 {
 	uint32_t id = stream.pipeline_id, stand_in = id ? stream.stand_ins[id] : 0;
@@ -3095,6 +3097,14 @@ static void draw_input(const struct draw_input *input)
 	if (prepass.active)
 	{
 		prepass_draw(input);
+		return;
+	}
+	/* (the material pass's draws are the pre-pass's alone: a walk played
+	as the surfaces' too leaves them out; prepared as the pre-pass's) */
+	if (stream.uniforms.material[0] >= 0.5f)
+	{
+		if (stream.preparing)
+			(void)material_draw(input);
 		return;
 	}
 	if (!stand_in || !definition || !world_definition(definition) || !stream.definitions[stand_in])
@@ -5131,6 +5141,12 @@ static int material_draw(const struct draw_input *input)
 	}
 	if (!stream.preparing)
 		material_bind(1);
+	if (!material.logged && !stream.preparing)
+	{
+		material.logged = 1;
+		host_logf(HOST_LOG_WARN, "vulkan: material pass: its first draw (material %u)",
+			(unsigned)(stream.uniforms.material[0] + 0.5f) - 1u);
+	}
 	material.drawing = entry;
 	stream.definition = &material.definitions[id];
 	stream.world_now = world_waited() && !stream.preparing;

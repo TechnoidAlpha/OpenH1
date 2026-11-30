@@ -600,6 +600,11 @@ static void render_window(
 			structure_render_preprocess();
 		}
 		structure_render_lightmaps();
+		/* port: the material pass (structure_render.h) where the walk is
+		the pre-pass's too (the backend draws its draws in the pre-pass
+		alone, never as the surfaces') */
+		if (world_ao_walked)
+			structure_render_materials();
 		/* port: (the walk drawn as the pre-pass's, then again as the
 		surfaces': above) */
 		if (world_ao_walked)
