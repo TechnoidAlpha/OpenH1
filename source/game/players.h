@@ -410,6 +410,18 @@ boolean player_position_switches_bsp(
 	real_point3d const *position);
 void players_note_checkpoint(
 	void);
+/* port: the scripts found this object in this trigger volume (a network
+co-op host's measure of how far along each player is: players.c's
+players_coop_progress) */
+void players_coop_note_volume(
+	short trigger_volume_index,
+	long object_index);
+/* port: ... forgotten: a game loaded from a saved game keeps none */
+void players_coop_progress_forget(
+	void);
+/* port: ... for the demos (port/linux/game/demo.c's later parts) */
+void *players_coop_progress_port_demo_state(
+	long *size);
 /* port: network co-op's state above, which the ticks read, by part, for the
 demos (port/linux/game/demo.c's G records); NULL past the last */
 void *players_coop_port_demo_state(

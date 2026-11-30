@@ -520,6 +520,118 @@ static struct
 	unsigned long visited_structure_bsps;
 } players_checkpoint;
 
+/* port: how far along the level each network co-op player is, as the level
+itself tells it: its scripts test the players against its trigger volumes to
+move it on (encounters, saves, BSP switches: hs_trigger_volume_test_objects),
+so the volume they last found a player in, and when the scripts first found
+anyone in that volume, say who is ahead: the one last found in the volume
+the team came to last. The structure BSP the scripts last found them on
+comes first, by when the team first came to it (a level that goes back
+through a BSP: its volumes there were found long before). Kept now and as
+it was at the last checkpoint (a revert takes it back), outside the game
+state, so saved games keep their layout: a game loaded from a saved game
+has none until the scripts find the players again, and a team wipe there
+comes back at the host's player (players_coop_furthest_player). Each tick
+plus one, 0 never. */
+#define COOP_PROGRESS_BSPS 32
+struct players_coop_progress
+{
+	long volume_found[MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO];
+	long structure_bsp_found[COOP_PROGRESS_BSPS];
+	short last_volume[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
+	short last_structure_bsp[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
+};
+
+static struct
+{
+	struct players_coop_progress now;
+	struct players_coop_progress checkpoint;
+} players_coop_progress;
+
+static void players_coop_progress_reset(
+	struct players_coop_progress *progress)
+{
+	csmemset(progress, 0, sizeof(*progress));
+	csmemset(progress->last_volume, NONE, sizeof(progress->last_volume));
+	csmemset(progress->last_structure_bsp, NONE, sizeof(progress->last_structure_bsp));
+	return;
+}
+
+/* port: the scripts found this object in this trigger volume: a network co-op
+host's player is noted there (players_coop_progress) */
+void players_coop_note_volume(
+	short trigger_volume_index,
+	long object_index)
+{
+	struct players_coop_progress *progress = &players_coop_progress.now;
+	struct object_datum *object = object_try_and_get_and_verify_type(object_index, _object_mask_unit);
+	short structure_bsp_index = global_structure_bsp_index_get();
+	long player_index;
+	long now = game_time_get() + 1;
+	short index;
+
+	if (!object || !network_coop_active() || game_connection() != _game_connection_network_server ||
+		!VALID_INDEX(trigger_volume_index, MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO) ||
+		!VALID_INDEX(structure_bsp_index, COOP_PROGRESS_BSPS))
+	{
+		return;
+	}
+	player_index = unit_get(object_index)->unit.player_index;
+	if (player_index == NONE)
+		return;
+	index = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	if (!VALID_INDEX(index, NETWORK_GAME_MAXIMUM_PLAYER_COUNT))
+		return;
+	if (!progress->volume_found[trigger_volume_index])
+		progress->volume_found[trigger_volume_index] = now;
+	if (!progress->structure_bsp_found[structure_bsp_index])
+		progress->structure_bsp_found[structure_bsp_index] = now;
+	progress->last_volume[index] = trigger_volume_index;
+	progress->last_structure_bsp[index] = structure_bsp_index;
+	return;
+}
+
+/* port: whether the player of absolute index a is further along than b's
+(players_coop_progress): by the BSP, then the volume, the scripts last found
+them in; FALSE where a was found nowhere or they are even */
+static boolean players_coop_progress_ahead(
+	struct players_coop_progress const *progress,
+	short a,
+	short b)
+{
+	short volume_a = progress->last_volume[a], volume_b = progress->last_volume[b];
+	short bsp_a = progress->last_structure_bsp[a], bsp_b = progress->last_structure_bsp[b];
+	long bsp_found_a, bsp_found_b;
+
+	if (volume_a == NONE || bsp_a == NONE)
+		return FALSE;
+	if (volume_b == NONE || bsp_b == NONE)
+		return TRUE;
+	bsp_found_a = progress->structure_bsp_found[bsp_a];
+	bsp_found_b = progress->structure_bsp_found[bsp_b];
+	if (bsp_found_a != bsp_found_b)
+		return bsp_found_a > bsp_found_b;
+	return progress->volume_found[volume_a] > progress->volume_found[volume_b];
+}
+
+/* port: a game loaded from a saved game, which keeps none of it
+(players_coop_progress): forgotten, as at the map's start */
+void players_coop_progress_forget(
+	void)
+{
+	players_coop_progress_reset(&players_coop_progress.now);
+	players_coop_progress_reset(&players_coop_progress.checkpoint);
+	return;
+}
+
+/* port: (the demos': players.h) */
+void *players_coop_progress_port_demo_state(
+	long *size)
+{
+	*size = sizeof(players_coop_progress);
+	return &players_coop_progress;
+}
+
 struct players_globals *players_globals;
 struct data_array *team_data;
 struct data_array *player_data;
@@ -619,6 +731,8 @@ void players_initialize_for_new_map(
 	/* port: a new map has no network co-op checkpoint yet */
 	csmemset(&players_checkpoint, 0, sizeof(players_checkpoint));
 	csmemset(&players_coop_state, 0, sizeof(players_coop_state));
+	players_coop_progress_reset(&players_coop_progress.now);
+	players_coop_progress_reset(&players_coop_progress.checkpoint);
 	data_make_valid(player_data);
 	data_make_valid(team_data);
 	csmemset(
@@ -3666,6 +3780,7 @@ void players_note_checkpoint(
 	csmemset(&players_checkpoint, 0, sizeof(players_checkpoint));
 	players_checkpoint.structure_bsp_index = global_structure_bsp_index_get();
 	players_checkpoint.visited_structure_bsps = players_coop_state.visited_structure_bsps;
+	players_coop_progress.checkpoint = players_coop_progress.now;
 	data_iterator_new(&iterator, player_data);
 	while ((player = data_iterator_next(&iterator)) != NULL)
 	{
@@ -3711,7 +3826,10 @@ void players_coop_reverted(
 	void)
 {
 	if (players_checkpoint.valid)
+	{
 		players_coop_state.visited_structure_bsps = players_checkpoint.visited_structure_bsps;
+		players_coop_progress.now = players_coop_progress.checkpoint;
+	}
 	return;
 }
 
@@ -3729,12 +3847,34 @@ void players_coop_visit_structure_bsps(
 	return;
 }
 
+/* port: whether a player should be the team's anchor before the one
+chosen so far (NONE: none yet): further along (players_coop_progress), or
+even with them and the host's (players_coop_unit_where's order: the team
+follows the host where nothing tells them apart) */
+static boolean players_coop_ahead_of(
+	long player_index,
+	long chosen_player_index)
+{
+	short index = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	short chosen_index;
+
+	if (chosen_player_index == NONE)
+		return TRUE;
+	chosen_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(chosen_player_index);
+	if (players_coop_progress_ahead(&players_coop_progress.now, index, chosen_index))
+		return TRUE;
+	return !players_coop_progress_ahead(&players_coop_progress.now, chosen_index, index) &&
+		player_get(player_index)->local_player_index != NONE &&
+		player_get(chosen_player_index)->local_player_index == NONE;
+}
+
 /* Everyone back after all died (or a scripted failure's revert that became
 a respawn): together, as a co-op respawn always is (beside a living
-teammate: players_respawn_network_coop). The team comes back where the
-host's player was at the last checkpoint (players_checkpoint_position; the
-first other player with such a spot where the host's has none), and the
-others beside them; anyone still alive is the one the dead come back beside.
+teammate: players_respawn_network_coop), at the player furthest along the
+level (players_coop_progress; the host's where nothing tells them apart):
+where they were at the last checkpoint (players_checkpoint_position), and
+the others beside them; where someone is still alive, the dead come back
+beside the living one furthest along.
 Each one apart was where they stood at that checkpoint, which in a spread-out
 fight is far from the rest. A player with no room beside the others comes
 back at their own checkpoint spot, else beside any teammate. Players who come
@@ -3745,8 +3885,22 @@ void players_respawn_at_checkpoint(
 	struct data_iterator iterator;
 	struct player_datum *player;
 	boolean spawned[NETWORK_GAME_MAXIMUM_PLAYER_COUNT] = { FALSE };
-	long anchor_unit_index = players_coop_unit_where(players_coop_unit_spawnable);
+	long anchor_unit_index = NONE;
 	long anchor_player_index = NONE;
+
+	/* (anyone alive whom others can stand beside: the one furthest along) */
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->unit_index != NONE && players_coop_unit_spawnable(player->unit_index) &&
+			players_coop_ahead_of(iterator.datum_index, anchor_player_index))
+		{
+			anchor_player_index = iterator.datum_index;
+		}
+	}
+	if (anchor_player_index != NONE)
+		anchor_unit_index = player_get(anchor_player_index)->unit_index;
+	anchor_player_index = NONE;
 
 	data_iterator_new(&iterator, player_data);
 	while ((player = data_iterator_next(&iterator)) != NULL)
@@ -3756,8 +3910,9 @@ void players_respawn_at_checkpoint(
 		player_spawn(iterator.datum_index);
 		spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] = player->unit_index != NONE;
 	}
-	/* (nobody alive: the host's player at their checkpoint spot, else the
-	first who has one) */
+	/* (nobody alive: the one furthest along, at their checkpoint spot;
+	the host's player where none is ahead of them, as where the scripts
+	have found nobody yet: a game loaded from a saved game) */
 	if (anchor_unit_index == NONE)
 	{
 		data_iterator_new(&iterator, player_data);
@@ -3768,11 +3923,8 @@ void players_respawn_at_checkpoint(
 			{
 				continue;
 			}
-			if (anchor_player_index == NONE ||
-				(player->local_player_index != NONE && player_get(anchor_player_index)->local_player_index == NONE))
-			{
+			if (players_coop_ahead_of(iterator.datum_index, anchor_player_index))
 				anchor_player_index = iterator.datum_index;
-			}
 		}
 		/* (where they find no room there, everyone comes back as they
 		would without them: below) */
