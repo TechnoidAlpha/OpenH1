@@ -139,7 +139,8 @@ layout(set = 0, binding = 1, std140) uniform Pass
     vec4 lamp;
     // x the count's cap (1: none kept), y a light this frame, z the cookie's first texel, w the flags
     ivec4 control;
-    // x the light's owner (its wearer: the rays leave it out)
+    // x the light's owner (its wearer: the rays leave it out); y where this frame's materials' animated values start in
+    // the hit table (lt/material.glsl's frame_at)
     uvec4 owners;
     // the falloff (the game's distance attenuation, gamma, 0 to the radius)
     vec4 falloff[FALLOFF / 4];
@@ -280,8 +281,12 @@ layout(location = 1) out vec4 bounce_history;
 // (GUIDES: BOUNCE's guide after its history; SPECULAR_RAY's indirect specular)
 layout(location = 2) out vec4 guide_2;
 #else
-// (GUIDES, the main draw's: the direct diffuse light this frame)
+// (GUIDES, the main draw's: the direct diffuse light this frame; the surface's material at the pixel, lt/material.glsl's:
+// its diffuse albedo, its specular albedo at the view, its emission, each linear, a 1 where the pixel has one)
 layout(location = 1) out vec4 guide_direct;
+layout(location = 2) out vec4 guide_diffuse_albedo;
+layout(location = 3) out vec4 guide_specular_albedo;
+layout(location = 4) out vec4 guide_emission;
 #endif
 
 vec3 unfold(vec2 e)
@@ -1266,11 +1271,41 @@ vec3 guide_shown(vec4 t, int how)
 }
 
 #ifndef LT_INDIRECT
-// the main draw's guide before its light is known: 0 (a pixel with no surface keeps it)
-void guides_write()
+#include "material.glsl"
+
+// the main draw's guides before its light is known: the light 0 (a pixel with no surface keeps it); the surface's
+// material, evaluated once (lt/material.glsl) where the pixel's primary ray meets the structure at the pixel's own
+// distance (its inputs'), its footprint the neighbouring pixels' rays'; 0 elsewhere (an object's, the sky's, a
+// shader with no evaluation yet)
+void guides_write(ivec2 pixel, uvec4 words, bool present)
 {
-    if ((pass.control.w & GUIDES) != 0)
-        guide_direct = vec4(0.0);
+    if ((pass.control.w & GUIDES) == 0)
+        return;
+    guide_direct = vec4(0.0);
+    guide_diffuse_albedo = vec4(0.0);
+    guide_specular_albedo = vec4(0.0);
+    guide_emission = vec4(0.0);
+    if (!present || words.w != 0u)
+        return;
+    vec3 origin = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
+    float distance = uintBitsToFloat(words.z);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05);
+    while (rayQueryProceedEXT(q))
+    {
+        if (alpha_passes(q))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        abs(rayQueryGetIntersectionTEXT(q, true) - distance) > distance * 0.01 + 0.02)
+        return;
+    Material m = material_hit(q, origin, d, pixel_ray(pixel + ivec2(1, 0), words.w),
+        pixel_ray(pixel + ivec2(0, 1), words.w), normalize(pass.camera[1].xyz), pass.owners.y);
+    if (!m.known)
+        return;
+    guide_diffuse_albedo = vec4(m.diffuse, 1.0);
+    guide_specular_albedo = vec4(m.specular, m.mask);
+    guide_emission = vec4(m.emission, 1.0);
 }
 #endif
 
@@ -1398,7 +1433,7 @@ void main()
         return;
     }
     result = vec4(0.0);
-    guides_write();
+    guides_write(pixel, words, present);
     if (!present)
         return;
     vec3 lit = pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0 ?

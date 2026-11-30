@@ -215,10 +215,16 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
         if ((table.words[first + 5u] & 1u) != 0u)
             flip = -1.0;
     }
-    vec3 triangle[3];
-    rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, triangle);
+    // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data; its triangles' count from its
+    // corners' and attributes' words)
+    uint triangles = (attributes - table.words[record]) / 3u;
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
     for (int corner = 0; corner < 3; corner++)
-        position[corner] = to_world * vec4(triangle[corner], 1.0);
+    {
+        uint first = positions + table.words[corners + uint(corner)] * 3u;
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]),
+            uintBitsToFloat(table.words[first + 2u]), 1.0);
+    }
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
     vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
