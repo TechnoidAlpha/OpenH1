@@ -104,6 +104,12 @@ no jitter (`motion_vectors_technique`).
   window of the back buffer, where the tone map, Panini and the HUD follow. No reactive mask (DLSS has none).
 - **Quality.** Any render scale: the quality mode is the one whose range of render sizes (NGX's optimal settings)
   holds the render scale's, the nearest optimal; 1.0 is DLAA. The render preset is NGX's default.
+  With the ray-traced lighting's Ray Reconstruction, `display.render_scale` 0 (a computer's default) is NVIDIA's DLSS
+  Auto mode: the default mode for the output's resolution (RTX UI Developer Guidelines, "Default DLSS Mode"; DLSS
+  Programming Guide 310.6.0, 3.2.1): none below 1920x1080 (DLAA here), Quality (2/3) up to 2560x1440, Performance
+  (1/2) up to 3840x2160, Ultra Performance (1/3) above. The light pass, its guides and the jitter then run at that
+  render size, and RR denoises and upscales to the output (`d3d8_device.c`'s `render_scale_dlss_auto`). Render
+  Resolution's DLSS row offers Auto and NVIDIA's modes by name.
 - **License.** The NVIDIA RTX SDKs license: the runtime may be shipped inside an application, the SDK must not be
   made subject to an open-source license, NVIDIA's attribution is required (splash, credits) and NVIDIA is to be
   told before a commercial release. The repository holds none of the SDK.

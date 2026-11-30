@@ -590,7 +590,7 @@
 		<button key="button_cancel" kind="cancel" run="port settings cancel" help="Leaves Settings without keeping any change."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen" kind="settings" layout="page" geometry="tall" title="ADVANCED GRAPHICS">
-		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx">
+		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx+!temporal_dlss">
 			<help>Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up sharply: a steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. Xbox draws 640x480.</help>
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
@@ -608,6 +608,22 @@
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
 			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="FULL" value="1"/>
+			<choice shown="125%" value="1.25"/>
+			<choice shown="150%" value="1.5"/>
+			<choice shown="175%" value="1.75"/>
+			<choice shown="200%" value="2"/>
+		</row>
+		<row key="render_resolution_dlss" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 ultra perf balanced quality full" when="computer+temporal_dlss+!temporal_metalfx" same_place="true">
+			<help>Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.</help>
+			<choice shown="AUTO" value="0"/>
+			<choice shown="XBOX 640X480" value="original"/>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="ULTRA PERF 33%" value="0.333"/>
+			<choice shown="PERF 50%" value="0.5"/>
+			<choice shown="BALANCED 58%" value="0.58"/>
+			<choice shown="QUALITY 67%" value="0.667"/>
 			<choice shown="75%" value="0.75"/>
 			<choice shown="FULL" value="1"/>
 			<choice shown="125%" value="1.25"/>
@@ -669,7 +685,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_10" title="LIGHTING"/>
+		<section key="section_11" title="LIGHTING"/>
 		<row key="shadow_resolution" kind="choice" setting="display.shadow_resolution" label="SHADOW QUALITY" crumb="VIDEO › ADVANCED GRAPHICS" search="shadows" search_choices="xbox medium high ultra">
 			<help>How sharp the shadows of characters, vehicles and weapons are. Xbox is the original's soft, blocky shadow; each step up is crisper, and costs a little more of the graphics card.</help>
 			<choice shown="XBOX" value="128"/>

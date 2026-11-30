@@ -347,6 +347,34 @@ MetalFX (off, or a GPU without it) 0 is 1, all the display's pixels */
 the setting's: 1 while it is off */
 static float render_scale_dynamic = 1.0f;
 #endif
+/* the upscaler's output, in pixels (the display's times its supersampling:
+screen_mode_choose), for render_scale_dlss_auto */
+static double render_scale_output_pixels;
+#ifdef SUPERSAMPLING
+
+/* display.render_scale's 0 (a computer's default) while NVIDIA DLSS
+upscales the ray-traced lighting (display.temporal_aa "dlss", its Ray
+Reconstruction reconstructing the view: halo_motion_ray_reconstructed):
+NVIDIA's DLSS Auto mode, the default mode for the output's resolution
+(NVIDIA RTX UI Developer Guidelines, "Default DLSS Mode"; the DLSS
+Programming Guide 310.6.0, 3.2.1): below 1920x1080 none (1, DLAA here),
+up to 2560x1440 Quality (2/3 each way), up to 3840x2160 Performance (1/2),
+above it Ultra Performance (1/3). The quality mode NGX then runs is the one
+whose range holds the ratio (openh1_dlss.c's mode_choose). 0 where it does
+not apply */
+static float render_scale_dlss_auto(void)
+{
+	double pixels = render_scale_output_pixels;
+
+	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !halo_motion_ray_reconstructed() ||
+		!(pixels > 0.0))
+	{
+		return 0.0f;
+	}
+	return pixels < 1920.0 * 1080.0 ? 1.0f : pixels <= 2560.0 * 1440.0 ? 2.0f / 3.0f :
+		pixels <= 3840.0 * 2160.0 ? 0.5f : 1.0f / 3.0f;
+}
+#endif
 
 /* display.render_scale's fraction, the setting's alone */
 static float render_scale_configured(void)
@@ -370,6 +398,25 @@ static float render_scale_configured(void)
 			else
 				platform_log("render scale: %g", factor);
 		}
+	}
+	/* (0, a computer's default: NVIDIA's DLSS Auto mode while DLSS
+	upscales the ray-traced lighting, as it comes and goes with the
+	settings and the output's size) */
+	if (setting == 0.0f)
+	{
+		static float said = -1.0f;
+		float automatic = render_scale_dlss_auto();
+
+		if (automatic != said)
+		{
+			said = automatic;
+			if (automatic > 0.0f)
+				platform_log("render scale: %.2f (NVIDIA DLSS's Auto mode: %s at %.0f pixels)", automatic,
+					automatic >= 1.0f ? "DLAA" : automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
+					"Ultra Performance", render_scale_output_pixels);
+		}
+		if (automatic > 0.0f)
+			return automatic;
 	}
 #ifdef HALO_MACOS
 	/* (0, the Mac's default: the lower scale while MetalFX upscales, as it
@@ -1252,6 +1299,8 @@ static void screen_mode_choose(long *width, float scale[2])
 
 			if (factor < panini)
 				factor = panini;
+			/* (the upscaler's output: render_scale_dlss_auto's) */
+			render_scale_output_pixels = (double)display_width * display_height * factor * factor;
 			temporal.factor = render_scale_wanted();
 			screen_supersampling_asked = factor;
 			if (*width * scale[0] * factor > (float)xgpu_backend_capabilities.largest_target)
