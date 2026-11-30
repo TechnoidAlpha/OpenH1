@@ -249,6 +249,9 @@ struct stream_pipeline
 	/* display.rt_reflections: its pixel shader traces its reflection's
 	texel (xgpu.h's XGPU_RT_REFLECTION_*: rt_reflection_of), 0 none */
 	uint8_t rt_reflection;
+	/* M6: its pixel shader lights it by the light grid in its light
+	input's place (xgpu_spirv_vertex_light): the grid's sets bound */
+	uint8_t lt_light;
 	/* the vertex constants its vertex shader reads (xgpu_spirv_module's),
 	and the run of registers from the first of them to the last */
 	uint64_t constants_read[3], constants_run[3];
@@ -1763,15 +1766,13 @@ static uint8_t rt_reflection_of(const struct xgpu_stream_pipeline_key *key,
 	return (uint8_t)reflection;
 }
 
-/* M6: a pixel program whose v0 is the game's model lighting
-(xgpu_spirv_vertex_light) said where the light grid cannot light it as the
-material it is: not affine in its light (xgpu_spirv_pixel_light: drawn with
-the grid's light as its light input), or not a draw the grid lights
-(xgpu_manifest.c's xgpu_draw_lt_grid: its classic light kept); with its
-combiners' words, each stage's rgb and alpha inputs (register.mapping, a
-for the alpha) and the final combiner's */
-static void lt_light_report(const struct xgpu_stream_pipeline_define *definition,
-	const struct xgpu_pixel_program *pixel, uint64_t hash)
+/* M6: a pipeline lit by the light grid in its light input's place said
+where its program is not affine in that light (xgpu_spirv_pixel_light:
+drawn with the grid's light substituted for it), and, checking
+(HALO_LT_GRID_LOG=1), every one; with its combiners' words: each stage's
+rgb (c) and alpha (a) inputs as register.mapping (a: its alpha), > the
+registers written (AB, CD, sum), then the final combiner's A to G */
+static void lt_light_report(const struct xgpu_pixel_program *pixel, uint64_t hash)
 {
 	char words[640];
 	const char *why = NULL;
@@ -1779,7 +1780,7 @@ static void lt_light_report(const struct xgpu_stream_pipeline_define *definition
 	unsigned long stage;
 	int portion, input;
 
-	if (!affine || (affine > 0 && pixel->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID))
+	if (affine > 0 && !getenv("HALO_LT_GRID_LOG"))
 		return;
 	for (stage = 0; stage < pixel->combiner_count && stage < 8 && length < (int)sizeof(words) - 64; stage++)
 	{
@@ -1804,11 +1805,10 @@ static void lt_light_report(const struct xgpu_stream_pipeline_define *definition
 			pixel->final.inputs[input].alpha ? "a" : "");
 	if (pixel->final.present && length < (int)sizeof(words) - 2)
 		snprintf(words + length, sizeof(words) - (size_t)length, "]");
-	host_logf(HOST_LOG_WARN, "vulkan: light grid: vertex program %08x%08x's light (blend %u, hdr %x) %s%s: %s",
-		(unsigned)(hash >> 32), (unsigned)hash, (unsigned)definition->key.blend, (unsigned)pixel->hdr,
-		pixel->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID ? "kept classic (not a draw the light grid lights)" :
-		"not affine in the program, drawn with the grid's light substituted: ",
-		pixel->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && why ? why : "", words);
+	host_logf(HOST_LOG_WARN, "vulkan: light grid: vertex program %08x%08x's light input %s%s (lightmap stage %d, "
+		"hdr %x): %s", (unsigned)(hash >> 32), (unsigned)hash, affine > 0 ? "lit, affine" :
+		"NOT AFFINE, drawn with the grid's light substituted: ", affine > 0 ? "" : why, stage_light,
+		(unsigned)pixel->hdr, words);
 }
 
 /* a pipeline's shaders for a variant: made if the pipeline has none for it;
@@ -1825,7 +1825,8 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	struct xgpu_pixel_program pixel;
 	struct nv2a_vertex_lighting model, light_normal;
 	const struct nv2a_vertex_lighting *lighting;
-	BOOL lt_vertex_light;
+	const char *light_why;
+	int light_stage;
 	struct xgpu_spirv_options options;
 	struct xgpu_spirv_module module;
 	unsigned long packed = key->immediate ? 0 : key->packed_attributes;
@@ -1880,12 +1881,21 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	if (!program)
 		return 0;
 	vertex_program_convert(program_record->record, program);
-	/* (M6: a transparent the light grid lights, whose vertex program lights
-	its diffuse colour by the game's model lighting: the grid's light its
-	light input, by the normal that lighting lit by, handed on) */
-	lt_vertex_light = variant->light_transport && !lighting && xgpu_spirv_vertex_light(program, &light_normal);
-	if (lt_vertex_light && definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID)
+	/* (M6, the light-transport pass on: a draw whose vertex program lights
+	its diffuse colour by the game's model lighting, with no lighting of
+	its own (a transparent: generic lit, glass's diffuse pass), whose pixel
+	program's colour that light reaches: lit by the light grid in its light
+	input's place, by the normal that lighting lit by, handed on; whatever
+	the game's grid choice (xgpu_draw_lt_grid leaves glass out, its group
+	being a specular kind, and the blends other than alpha), as the light
+	input is light whatever the draw's blend) */
+	entry->lt_light = 0;
+	pixel_program_convert(&definition->pixel_program, &pixel);
+	if (variant->light_transport && !lighting && (!pixel.dynamic_lights ||
+		pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID) && xgpu_spirv_vertex_light(program, &light_normal) &&
+		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0)
 	{
+		entry->lt_light = 1;
 		options.lt_vertex_light = TRUE;
 		if (light_normal.lights)
 		{
@@ -1907,8 +1917,11 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	pixel_program_convert(&definition->pixel_program, &pixel);
 	pixel.material_maps = xgpu_pixel_program_material_maps(&pixel, definition->key.pixel.texture_modes);
 	pixel.rt_reflection = entry->rt_reflection;
-	if (lt_vertex_light)
-		lt_light_report(definition, &pixel, hash);
+	if (entry->lt_light)
+	{
+		pixel.dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
+		lt_light_report(&pixel, hash);
+	}
 	/* (a VR effect's, where its program leaves the effects' textures free) */
 	entry->effect = entry->effect_tests_depth = 0;
 	if (key->pixel.vr_effect && key->pixel.vr_effect <= XGPU_SPIRV_EFFECT_THICK && xgpu_spirv_effect_possible(&pixel))
@@ -3040,7 +3053,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	draw.constants = previous_constants ? previous_range : stream.constants_range;
 	draw.uniforms = stream.uniforms_range;
 	draw.dynamic = &stream.dynamic;
-	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0;
+	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0 || entry->lt_light;
 	/* (the light grid's transparents: how many pipelines, said as they come
 	to the first few, checking: HALO_LT_GRID_LOG=1) */
 	if (stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && getenv("HALO_LT_GRID_LOG"))
