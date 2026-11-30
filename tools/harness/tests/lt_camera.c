@@ -106,14 +106,14 @@ static void view_case(struct view const *view, char const *name)
 	right[1] = forward[2] * up[0] - forward[0] * up[2];
 	right[2] = forward[0] * up[1] - forward[1] * up[0];
 	/* the light pass's camera, as render.c hands it on: the view vector at the screen's middle, and its change a unit
-	of the screen's x and y (render_camera_screen_to_view through the view's axes) */
+	of the screen's x and y (render_light_pass_view through the view's axes) */
 	{
 		real_point2d screen;
 		real_vector3d middle, step;
 
 		screen.x = 0.0f;
 		screen.y = 0.0f;
-		render_camera_screen_to_view(&camera, &frustum, &screen, &middle);
+		render_light_pass_view(&frustum, &screen, &middle);
 		for (axis = 0; axis < 3; axis++)
 		{
 			pass_camera[0][axis] = (float)eye[axis];
@@ -123,7 +123,7 @@ static void view_case(struct view const *view, char const *name)
 		{
 			screen.x = k == 0 ? 1.0f : 0.0f;
 			screen.y = k == 1 ? 1.0f : 0.0f;
-			render_camera_screen_to_view(&camera, &frustum, &screen, &step);
+			render_light_pass_view(&frustum, &screen, &step);
 			for (axis = 0; axis < 3; axis++)
 				pass_camera[2 + k][axis] = (float)((step.i - middle.i) * right[axis] + (step.j - middle.j) * up[axis] -
 					(step.k - middle.k) * forward[axis]);
@@ -240,6 +240,10 @@ int main(int argc, char **argv)
 	static struct view const offset = { { 0, 240, 852, 480 }, { 0, 240, 852, 480 }, { 3840.0f / 852.0f, 4.5f },
 		{ -0.21875f, 0.46875f } };
 	/* 1920x1080 at display.render_scale 2/3 (a scale that rounds the corners) */
+	/* a split screen's upper window within its safe frame (main.c's compute_window_bounds: the viewport to the
+	screen's edge, the window inset 4 at the split): an off-centre frustum */
+	static struct view const split = { { 0, 0, 852, 240 }, { 0, 0, 852, 236 }, { 3840.0f / 852.0f, 4.5f },
+		{ 0.1875f, -0.3125f } };
 	static struct view const rounded = { { 0, 0, 852, 480 }, { 0, 0, 852, 480 }, { 1280.0f / 852.0f, 1.5f },
 		{ 0.125f, 0.25f } };
 
@@ -251,5 +255,7 @@ int main(int argc, char **argv)
 		view_case(&offset, "offset");
 	CASE("rounded")
 		view_case(&rounded, "rounded");
+	CASE("split")
+		view_case(&split, "split");
 	return 0;
 }

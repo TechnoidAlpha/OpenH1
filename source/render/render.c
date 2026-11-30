@@ -425,6 +425,24 @@ struct rendered_cluster *rendered_cluster_get(
 	return &render.rendered_clusters[rendered_cluster_index];
 }
 
+/* port: the view vector (one unit along the view's axis) through a point
+of the screen (-1 to 1, x right, y down) as the raster's projection draws
+it: Direct3D's clip position from projection_matrix (x by [0][0] plus z by
+[2][0], y alike, w -z) inverted, which render_camera_view_to_screen agrees
+with. render_camera_screen_to_view takes the projection's offsets ([2][0],
+[2][1]: an off-centre frustum, a split screen's window within its safe
+frame) with the other sign, so the world pre-pass's camera (the ray-traced
+lighting's) is made here */
+static void render_light_pass_view(
+	struct render_frustum const *frustum,
+	real_point2d const *screen_point,
+	real_vector3d *view_vector)
+{
+	view_vector->n[0] = (screen_point->n[0] + frustum->projection_matrix[2][0]) / frustum->projection_matrix[0][0];
+	view_vector->n[1] = (frustum->projection_matrix[2][1] - screen_point->n[1]) / frustum->projection_matrix[1][1];
+	view_vector->n[2] = -1.0f;
+}
+
 static void render_window(
 	short local_player_index,
 	const struct render_camera *camera,
@@ -556,7 +574,7 @@ static void render_window(
 			and its change a unit of the screen's x and y */
 			screen_point.x = 0.0f;
 			screen_point.y = 0.0f;
-			render_camera_screen_to_view(&parameters.camera, &parameters.frustum, &screen_point, &view_vector);
+			render_light_pass_view(&parameters.frustum, &screen_point, &view_vector);
 			matrix4x3_transform_vector(&parameters.frustum.view_to_world, &view_vector, &middle);
 			pass_camera[1][0] = middle.i;
 			pass_camera[1][1] = middle.j;
@@ -566,7 +584,7 @@ static void render_window(
 			{
 				screen_point.x = axis == 0 ? 1.0f : 0.0f;
 				screen_point.y = axis == 1 ? 1.0f : 0.0f;
-				render_camera_screen_to_view(&parameters.camera, &parameters.frustum, &screen_point, &view_vector);
+				render_light_pass_view(&parameters.frustum, &screen_point, &view_vector);
 				matrix4x3_transform_vector(&parameters.frustum.view_to_world, &view_vector, &step);
 				pass_camera[2 + axis][0] = step.i - middle.i;
 				pass_camera[2 + axis][1] = step.j - middle.j;
