@@ -56,8 +56,9 @@ struct xgpu_vulkan_lt_indirect_frame
 read once); the light the surfaces read is then twice as wide, its right
 half the reflections' (xgpu_vulkan_lt_indirect_final) */
 int xgpu_vulkan_lt_indirect_on(void);
-/* its kernels' pipelines asked for (xgpu_vulkan_lt_prepare's), where it is on */
-void xgpu_vulkan_lt_indirect_prepare(void);
+/* every pipeline a frame of mode (folded or not) draws asked for, the
+guides' where they are on (xgpu_vulkan_lt_prepare's), where it is on */
+void xgpu_vulkan_lt_indirect_prepare(int mode, int fold);
 /* the frame's indirect light and reflections: the diffuse light the
 denoiser (or, accumulated, the surfaces) then takes (the direct and the
 indirect, one signal), or NULL where there is none (the direct as it is) */

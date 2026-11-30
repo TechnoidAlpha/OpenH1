@@ -492,6 +492,16 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
 }
 
+/* the kernels made and their sources' names (string constants), for
+xgpu_vulkan_lt_kernel_name; a reload's too (the same words, the same
+module) */
+#define LT_NAMED 64
+static struct
+{
+	VkShaderModule module;
+	const char *source;
+} lt_named[LT_NAMED];
+
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count)
 {
 	VkShaderModule module;
@@ -499,6 +509,7 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 	char path[1100];
 	FILE *file;
 	long size;
+	size_t named;
 
 	if (!lt_shader_folder_read)
 	{
@@ -522,6 +533,14 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 		fclose(file);
 	module = xgpu_vulkan_shader(words, count);
 	free(read);
+	/* (its name kept: xgpu_vulkan_lt_kernel_name) */
+	for (named = 0; module && named < LT_NAMED; named++)
+		if (!lt_named[named].module || lt_named[named].module == module)
+		{
+			lt_named[named].module = module;
+			lt_named[named].source = source;
+			break;
+		}
 	return module;
 }
 
@@ -580,8 +599,18 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 
 	for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
 		if (!strcmp(kernels[index].source, source))
-			return lt_shader(source, kernels[index].words, kernels[index].count);
+			return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
 	return VK_NULL_HANDLE;
+}
+
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
+{
+	size_t named;
+
+	for (named = 0; module && named < LT_NAMED && lt_named[named].module; named++)
+		if (lt_named[named].module == module)
+			return lt_named[named].source;
+	return NULL;
 }
 
 static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image);
@@ -3022,36 +3051,86 @@ int xgpu_vulkan_lt_guide_view_read(float **values, uint32_t *width, uint32_t *he
 	return *values != NULL;
 }
 
-/* the pass's pipelines asked for (made by the compilers beside the game), once:
-mode the pass's (lt_draw_at's, the denoiser's with it where it is ours) */
+/* the mode the pass draws in (HALO_LT_E1's, or the game's light lists'
+shipping one): on RTX the shipping pass's denoiser is DLSS Ray
+Reconstruction, after the surfaces, so the pass draws its 1-spp samples as
+they are (RAW), no history of its own and no denoiser of ours. lt_draw_at's
+and the map's preparation's */
+static int lt_mode_drawn(void)
+{
+	int mode = xgpu_vulkan_lt_mode();
+
+	if (mode == XGPU_VULKAN_LT_DENOISE && xgpu_vulkan_dlss_lt_selected())
+		mode = XGPU_VULKAN_LT_RAW;
+	return mode;
+}
+
+/* whether the unified direct light draws (the default; HALO_LT_DI=old off) */
+static int lt_di_drawn(void)
+{
+	return lt.di_on && lt.di_fragment;
+}
+
+/* the indirect light's fold (ours the denoiser: the bounce counted in its
+one temporal stage) */
+static int lt_indirect_fold(int mode)
+{
+	return mode == XGPU_VULKAN_LT_DENOISE;
+}
+
+/* the main draw's pipeline: the unified direct light's or the old one's,
+with the guides' outputs or without */
+static const struct xgpu_vulkan_pipeline_description *lt_main_pipeline(int di, int guides)
+{
+	return guides ? (di ? &lt.di_guides : &lt.pass_guides) : (di ? &lt.di_pass : &lt.pass);
+}
+
+static int lt_scales(void);
+
+/* every pipeline a frame of mode draws asked for (made by the compilers
+beside the game), once, each from what its draw chooses it by: the map's
+preparation's (xgpu_vulkan_lt_prepare), so that its first lit frame makes
+none */
 static void lt_prepare(int mode)
 {
+	int di;
+
 	if (lt.prepared)
 		return;
-	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
-	/* (the unified direct light's with it, so that the pass has it from its
-	first frames) */
 	lt_settings();
-	if (lt.di_on && lt.di_fragment)
+	di = lt_di_drawn();
+	/* (the main draw's, and its reservoirs' and its re-shade's: the old
+	pass's is the re-shade's too) */
+	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
+	(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 0));
+	lt.di_prepared = di;
+	/* (with the guides: DLSS Ray Reconstruction's, the guide views') */
+	if (lt.guides_on)
+		(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 1));
+	/* (without the unified light: the level's light sources' visibility,
+	lt_emitter_visibility's) */
+	if (!di)
+		(void)xgpu_vulkan_pipeline_prepare(&lt.copy);
+	/* (the lighting at a reduced resolution, where the mode may draw it so:
+	lt_scaled's) */
+	if (lt_scales())
 	{
-		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
-		lt.di_prepared = 1;
+		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_up);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down_material);
 	}
 	/* (the denoiser's made with it, so that both are there together) */
 	if (mode == XGPU_VULKAN_LT_DENOISE)
 		xgpu_vulkan_denoise_prepare();
-	/* (the indirect light's and the reflections' kernels') */
-	xgpu_vulkan_lt_indirect_prepare();
+	/* (the indirect light's and the reflections') */
+	xgpu_vulkan_lt_indirect_prepare(mode, lt_indirect_fold(mode));
 	lt.prepared = 1;
 }
 
 void xgpu_vulkan_lt_prepare(void)
 {
-	int mode = xgpu_vulkan_lt_mode();
+	int mode = lt_mode_drawn();
 
-	/* (lt_draw_at's mode: DLSS Ray Reconstruction in our denoiser's place) */
-	if (mode == XGPU_VULKAN_LT_DENOISE && xgpu_vulkan_dlss_lt_selected())
-		mode = XGPU_VULKAN_LT_RAW;
 	if (mode && lt_shaders())
 		lt_prepare(mode);
 }
@@ -3080,16 +3159,12 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	ran the shipping pass as "accumulate", its history counted up to 2^20
 	frames and no denoiser, so a light that went stayed in it for hundreds of
 	frames) */
-	int mode = xgpu_vulkan_lt_mode();
+	/* (on RTX DLSS Ray Reconstruction in our denoiser's place, the pass's
+	frame handed over below: lt_mode_drawn) */
+	int mode = lt_mode_drawn();
 
 	if (!mode)
 		return 0;
-	/* (on RTX the shipping pass's denoiser is DLSS Ray Reconstruction, after
-	the surfaces: the pass then draws its 1-spp samples as they are, no
-	history of its own (the bounce's and the reflections' included) and no
-	denoiser of ours, and hands its frame over below) */
-	if (mode == XGPU_VULKAN_LT_DENOISE && xgpu_vulkan_dlss_lt_selected())
-		mode = XGPU_VULKAN_LT_RAW;
 	/* (what the pass reads is not what it draws into) */
 	xgpu_vulkan_rt_bounce_set(NULL);
 	lt_none_why = !inputs || !pass ? "no pre-pass inputs" : !cells || !block ? "no lights' cells" :
@@ -3144,12 +3219,12 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	lt_table(cells, block, light ? lt_flashlight_index(cells, block) : -1, &params);
 	/* (the unified direct light, the default; HALO_LT_DI=old off: its kernel made the
 	first time it is asked for; its list, groups and grid each frame) */
-	if (lt.di_on && !lt.di_prepared && lt.di_fragment)
+	if (lt_di_drawn() && !lt.di_prepared)
 	{
 		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
 		lt.di_prepared = 1;
 	}
-	di = lt.di_on && lt.di_fragment && lt_di_frame(&params, light, pass, inputs);
+	di = lt_di_drawn() && lt_di_frame(&params, light, pass, inputs);
 	/* (without it this frame, its flags off: the indirect light's hits
 	read the unified list only where this frame drew it, lt/di.glsl's
 	di_hit_on) */
@@ -3307,24 +3382,24 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		/* (the pipeline with them made now and waited for where it is not
 		yet; else, where it cannot be made, the draw as it was: the main
 		draw is never left out for its guides) */
-		if (made && xgpu_vulkan_pipeline(di ? &lt.di_guides : &lt.pass_guides))
+		if (made && xgpu_vulkan_pipeline(lt_main_pipeline(di, 1)))
 		{
 			struct lt_params main_params = params;
 
 			main_params.control[3] |= LT_GUIDES;
 			xgpu_vulkan_set_extra_targets(lt.guide_images, LT_MAIN_GUIDES, lt.means[lt.current]);
-			lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, di ? &lt.di_guides : &lt.pass_guides,
-				inputs, history, lt.previous, lt.guides, reservoirs);
+			lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, lt_main_pipeline(di, 1), inputs,
+				history, lt.previous, lt.guides, reservoirs);
 			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 			lt.guides_valid = (1u << XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE) | (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) |
 				(1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
 		}
 		else
-			lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
+			lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, lt_main_pipeline(di, 0), inputs, history,
 				lt.previous, lt.guides, reservoirs);
 	}
 	else
-		lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
+		lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, lt_main_pipeline(di, 0), inputs, history,
 			lt.previous, lt.guides, reservoirs);
 	/* (the dynamic lights' indirect light and reflections,
 	xgpu_vulkan_lt_indirect.c: the direct light and the bounce one diffuse
@@ -3346,8 +3421,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.start = start;
 	indirect_frame.previous_valid = lt.previous_valid;
 	indirect_frame.live = (params.lights[2] & LT_LIGHTS_REAL) != 0;
-	/* (ours the denoiser: the bounce counted in its one temporal stage) */
-	indirect_frame.fold = mode == XGPU_VULKAN_LT_DENOISE;
+	indirect_frame.fold = lt_indirect_fold(mode);
 	diffuse = xgpu_vulkan_lt_indirect_draw(&indirect_frame);
 	if (!diffuse)
 		diffuse = lt.means[lt.current];
@@ -3514,12 +3588,19 @@ struct lt_scale_params
 	int32_t sizes[4];
 };
 
+/* whether the pass may be drawn at a reduced resolution: our denoiser's
+(DLSS Ray Reconstruction upscales its own) */
+static int lt_scales(void)
+{
+	return lt_mode_drawn() == XGPU_VULKAN_LT_DENOISE;
+}
+
 static int lt_scale_for(uint32_t width, uint32_t height)
 {
 	const char *given = getenv("HALO_LT_SCALE");
 	int scale = 1;
 
-	if (xgpu_vulkan_lt_mode() != XGPU_VULKAN_LT_DENOISE || xgpu_vulkan_dlss_lt_selected())
+	if (!lt_scales())
 		return 1;
 	if (given && *given)
 	{
@@ -3584,6 +3665,30 @@ models' and the first-person weapon's), into the window's colour (into, its
 XGPU_VULKAN_FORMAT_* format) over rectangle; FALSE where it was not drawn
 (no light bound, no material targets this frame, or its pipeline not made),
 the caller then drawing the surfaces' passes as before */
+/* the compose's pipeline into a window of format (lt.compose) */
+static void lt_compose_described(uint8_t format)
+{
+	if (lt.compose.pixel_shader && lt.compose.color_format == format)
+		return;
+	memset(&lt.compose, 0, sizeof(lt.compose));
+	lt.compose.vertex_shader = lt.vertex;
+	lt.compose.pixel_shader = xgpu_vulkan_lt_kernel("compose.frag");
+	lt.compose.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	/* (the colour alone: the window's alpha as the passes left it) */
+	lt.compose.color_mask = 7;
+	lt.compose.color_format = format;
+	lt.compose.samples = 1;
+}
+
+void xgpu_vulkan_lt_compose_prepare(uint8_t format)
+{
+	if (!lt_mode_drawn() || !lt_shaders())
+		return;
+	lt_compose_described(format);
+	if (lt.compose.pixel_shader)
+		(void)xgpu_vulkan_pipeline_prepare(&lt.compose);
+}
+
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs)
 {
@@ -3595,19 +3700,10 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 
 	if (!lt.made || !light || !into || !inputs || !fog || !xgpu_vulkan_stream_material_targets(materials))
 		return 0;
-	if (!lt.compose.pixel_shader || lt.compose.color_format != format)
-	{
-		memset(&lt.compose, 0, sizeof(lt.compose));
-		lt.compose.vertex_shader = lt.vertex;
-		lt.compose.pixel_shader = xgpu_vulkan_lt_kernel("compose.frag");
-		lt.compose.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
-		/* (the colour alone: the window's alpha as the passes left it) */
-		lt.compose.color_mask = 7;
-		lt.compose.color_format = format;
-		lt.compose.samples = 1;
-	}
+	lt_compose_described(format);
 	/* (its pipeline made now and waited for where it is not yet: never a
-	frame without it) */
+	frame without it; made at the map's preparation,
+	xgpu_vulkan_lt_compose_prepare) */
 	if (!lt.compose.pixel_shader || !xgpu_vulkan_pipeline(&lt.compose))
 		return 0;
 	textures[0] = light;

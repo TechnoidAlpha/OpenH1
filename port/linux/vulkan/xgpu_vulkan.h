@@ -599,6 +599,9 @@ request was accepted or already ready; PREPARED drains every accepted job. */
 int xgpu_vulkan_pipeline_prepare(const struct xgpu_vulkan_pipeline_description *description);
 /* cumulative distinct native pipeline requests, including failed ones */
 uint64_t xgpu_vulkan_pipeline_count(void);
+/* watch told of each pipeline asked for the first time, as it is asked for
+(NULL: none); the stream's, after a map's preparation: what it missed */
+void xgpu_vulkan_pipeline_watch(void (*watch)(const struct xgpu_vulkan_pipeline_description *description));
 /* Render-owner callback while waiting for preparation queue space or results.
 It must not request another pipeline or access the pipeline cache. */
 void xgpu_vulkan_preparation_service(void (*service)(void));

@@ -1446,6 +1446,9 @@ static struct
 	never a pipeline of a device let go of */
 	struct pipeline_entry *pipelines_recent[PIPELINES_RECENT];
 	uint32_t pipelines_recent_next;
+	/* (told of each pipeline asked for the first time:
+	xgpu_vulkan_pipeline_watch) */
+	void (*pipeline_watch)(const struct xgpu_vulkan_pipeline_description *description);
 	struct shader_entry *shaders[SHADER_BUCKETS];
 	struct
 	{
@@ -6762,7 +6765,14 @@ static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipel
 		/* (counted as pipeline_request counts it: a miss in play, the
 		stream's pipeline_missed) */
 		vk.pipeline_count++;
+	if (vk.pipeline_watch)
+		vk.pipeline_watch(description);
 	return entry;
+}
+
+void xgpu_vulkan_pipeline_watch(void (*watch)(const struct xgpu_vulkan_pipeline_description *description))
+{
+	vk.pipeline_watch = watch;
 }
 
 static struct pipeline_entry *pipeline_find(const struct xgpu_vulkan_pipeline_description *description)

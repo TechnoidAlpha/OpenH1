@@ -410,6 +410,7 @@ static struct {
     struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
     struct pipeline_entry *pipelines_recent[PIPELINES_RECENT];
     uint32_t pipelines_recent_next;
+    void (*pipeline_watch)(const struct xgpu_vulkan_pipeline_description *description);
     uint64_t pipeline_count, pipelines_made;
     struct { unsigned pipelines_made; double pipeline_seconds; } statistics;
 } vk;
