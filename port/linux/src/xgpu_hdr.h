@@ -316,7 +316,9 @@ shows) is
 - tone mapped by a published operator, none of its numbers ours
   (xgpu_hdr.c's hdr_camera): on an SDR frame Khronos PBR Neutral (Khronos
   3D Formats Working Group, 2024: made for reference white 1.0, base colours
-  exact below its start, its shoulder keeping hue); on an HDR one Gran
+  exact below its start, its shoulder keeping hue; its toe and start derived
+  from PBR's Fresnel floor of 0.04, which our materials do not have, so with
+  their floor, 0: no toe, compression from 0.8); on an HDR one Gran
   Turismo 7's (Polyphony Digital, SIGGRAPH 2025's Physically Based Shading
   course; port/third_party/gt7_tone_mapping), ICtCp, toward the display's
   peak in nits with paper white's nits as the light's 1 (its framebuffer
