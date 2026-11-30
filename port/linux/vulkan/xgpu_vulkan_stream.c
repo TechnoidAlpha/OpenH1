@@ -575,6 +575,10 @@ static struct
 	passes whose light it applied (compose_skips); said once where it could
 	not be */
 	int composed, compose_said;
+	/* (M3) a surface the compose cannot light, in a composed view: one
+	that reads the world's light but has no material (compose_unlit),
+	said as an error once per material, or per pipeline where untagged */
+	uint8_t *unlit_said;
 	/* (M3) a model's draw in a composed view drawn without its colour
 	(compose_model): its depth, stencil (the first-person weapon's mark) and
 	motion as ever, its colour the compose's */
@@ -3414,6 +3418,40 @@ static int compose_model(void)
 	return material.composed && material.replaces && material_model_drawn(stream.definition);
 }
 
+/* (M3) a surface the compose did not light, in a composed view: one that
+reads the world's light (its twin XGPU_STREAM_WORLD_AO_SAMPLED's), opaque,
+neither a structure pass the compose lit nor a model it composed: a
+shader the game sent no material for (its log names it, #1537), or one
+whose material's class is not its draw's. It has no light then, as there
+is no other: an error, said once per material (or per pipeline untagged),
+never a fallback to the classic light */
+static void compose_unlit(void)
+{
+	const struct xgpu_stream_pipeline_define *definition = stream.definition;
+	uint32_t index = (uint32_t)(stream.uniforms.material[0] + 0.5f), id = stream.pipeline_id;
+	uint32_t said = MATERIAL_TAGGED() ? index - 1u : id;
+
+	if (!material.composed || !definition || material_blended(definition) ||
+		(definition->pixel_program.ambient_occlusion & 0x80u) ||
+		(definition->pixel_program.ambient_occlusion & XGPU_STREAM_WORLD_AO_SAMPLED) != XGPU_STREAM_WORLD_AO_SAMPLED)
+		return;
+	if (!material.unlit_said)
+		material.unlit_said = calloc(XGPU_STREAM_PIPELINES + XGPU_WORLD_RT_MATERIALS, 1);
+	if (MATERIAL_TAGGED())
+		said += XGPU_STREAM_PIPELINES;
+	if (!material.unlit_said || said >= XGPU_STREAM_PIPELINES + XGPU_WORLD_RT_MATERIALS || material.unlit_said[said])
+		return;
+	material.unlit_said[said] = 1;
+	if (MATERIAL_TAGGED())
+		host_logf(HOST_LOG_ERROR, "vulkan: material pass: a surface with no light (material %u, kind %d, class %u, "
+			"pass %d, pipeline %u): its material is not its draw's, so the compose cannot light it", index - 1u,
+			MATERIAL_KIND(), (unsigned)(xgpu_vulkan_rt_material_class(index - 1u) & XGPU_WORLD_RT_EVAL_CLASS_MASK),
+			(int)(stream.uniforms.material[1] + 0.5f), (unsigned)id);
+	else
+		host_logf(HOST_LOG_ERROR, "vulkan: material pass: a surface with no light (pipeline %u, no material): the "
+			"game sent no material for its shader (its log names it), so the compose cannot light it", (unsigned)id);
+}
+
 static int material_draw(const struct draw_input *input);
 static void material_illumination_check(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
@@ -3464,6 +3502,7 @@ static void draw_input(const struct draw_input *input)
 		material.masking = 0;
 		return;
 	}
+	compose_unlit();
 	draw_walk(input);
 }
 
@@ -6367,8 +6406,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				full[axis + 2] = corners[axis + 2] < full[axis] ? full[axis] : corners[axis + 2] > size ? size :
 					corners[axis + 2];
 			}
-			/* (a multisampled window's colour is its attachment's: not composed
-			yet, the passes drawn as before, said once) */
+			/* (a multisampled window: never one with the ray-traced lighting,
+			whose setting turns multisampling off (d3d8_device.c's
+			anti_aliasing_read); an error if one came, not composed) */
 			if (color && color->image && !(stream.samples > 1 && color->multisampled) && full[2] > full[0] &&
 				full[3] > full[1])
 				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &record->pass,
@@ -6376,8 +6416,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			if (!material.composed && !material.compose_said)
 			{
 				material.compose_said = 1;
-				host_logf(HOST_LOG_WARN, "vulkan: material pass: the light not composed (%s): the surfaces' passes "
-					"drawn", stream.samples > 1 ? "a multisampled window" : "no light or targets yet");
+				host_logf(stream.samples > 1 ? HOST_LOG_ERROR : HOST_LOG_WARN, "vulkan: material pass: the light not "
+					"composed (%s)", stream.samples > 1 ? "a multisampled window, which the ray-traced lighting turns off" :
+					"no light or targets yet");
 			}
 		}
 		xgpu_vulkan_pass_owner(NULL);
