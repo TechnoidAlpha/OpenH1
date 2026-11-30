@@ -1239,8 +1239,8 @@ bool di_hit_on()
     return (pass.di.x & DI_ON) != 0;
 }
 
-// the unified list's light at a hit p (n its normal, geometric and shaded: a hit has no bump map), receiver the hit's
-// instance (0 the structure): the same list, grid and candidates a pixel there would draw, each kind of light its
+// the unified list's light at a hit p (n its geometric normal, toward the ray; shaded its material's bump-mapped
+// one), receiver the hit's instance (0 the structure): the same list, grid and candidates a pixel there would draw, each kind of light its
 // own RIS of DI_CANDIDATES (no reuse: a hit is no pixel, it has no history or neighbours), its pick's one shadow ray;
 // and the hit's 2 strongest dynamic lights (its heroes, which the dynamic lights' RIS leaves out) a point each, with
 // its ray; none from a light whose body holds the hit (di_within_body). Otherwise unbiased: its expectation the
@@ -1249,7 +1249,7 @@ bool di_hit_on()
 // Split by the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources (the list's kind 0) the
 // static light, returned; the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes) the
 // dynamic, in dynamic. di_hit_light is their sum: the same samples in the same order
-vec3 di_hit_layers(vec3 p, vec3 n, int receiver, inout uint h, out vec3 dynamic)
+vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out vec3 dynamic)
 {
     vec3 lit = vec3(0.0);
     dynamic = vec3(0.0);
@@ -1260,11 +1260,11 @@ vec3 di_hit_layers(vec3 p, vec3 n, int receiver, inout uint h, out vec3 dynamic)
     for (int k = 0; k < 2; k++)
     {
         float target;
-        DiReservoir r = di_ris(p, n, n, receiver, k, h, target);
+        DiReservoir r = di_ris(p, n, shaded, receiver, k, h, target);
         // (a pick whose body holds the hit: the emitter itself, di_within_body)
         if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
             continue;
-        vec3 f = di_light(r.row, p, n, n, r.xi, receiver);
+        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
         if (dot(f, f) > 0.0)
         {
             if (k == 0)
@@ -1277,15 +1277,15 @@ vec3 di_hit_layers(vec3 p, vec3 n, int receiver, inout uint h, out vec3 dynamic)
     for (int k = 0; k < 2; k++)
     {
         vec2 xi = vec2(random(h), random(h));
-        dynamic += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, n, receiver, true, true);
+        dynamic += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, shaded, receiver, true, true);
     }
     return lit;
 }
 
-vec3 di_hit_light(vec3 p, vec3 n, int receiver, inout uint h)
+vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h)
 {
     vec3 dynamic;
-    vec3 lit = di_hit_layers(p, n, receiver, h, dynamic);
+    vec3 lit = di_hit_layers(p, n, shaded, receiver, h, dynamic);
     return lit + dynamic;
 }
 
