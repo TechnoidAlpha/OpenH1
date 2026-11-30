@@ -10626,10 +10626,13 @@ pre-pass, nor every model (characters: their pixels' guides can be the
 surfaces behind them): a model traces its own mirror ray as
 display.rt_reflections does (lt_reflection_inline; its roughness map past
 RT_REFLECTION_ROUGHEST keeps its cube map) and takes the lights' shine
-(lt_ggx) on top; the glass and water keep their cube maps */
+(lt_ggx) on top; the glass and water keep their cube maps, but for the
+level's dynamic mirror glass, drawn in the mirror's window's place, whose
+texel is the pass's reflection at its pixel */
 static BOOL lt_reflection_traced(const struct pixel_state *state)
 {
 	return state->rt_reflection && (state->program->rt_reflection == XGPU_RT_REFLECTION_STRUCTURE ||
+		(lt_e1_on() && state->program->rt_reflection == XGPU_RT_REFLECTION_DYNAMIC_MIRROR) ||
 		lt_reflection_pass_model(state));
 }
 
@@ -10661,7 +10664,7 @@ static BOOL lt_reflection_inline(const struct pixel_state *state)
 	if (!state->rt_reflection)
 		return FALSE;
 	if (!lt_e1_on())
-		return TRUE;
+		return state->program->rt_reflection != XGPU_RT_REFLECTION_DYNAMIC_MIRROR;
 	return state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state);
 }
 
