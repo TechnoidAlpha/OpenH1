@@ -30,6 +30,9 @@ again at each "reload" request.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* ---------- what the host gives the backend, here */
 
@@ -261,6 +264,27 @@ int main(int argc, char *argv[])
 	every so many frames; port/tools/replay's host_pass_times) */
 	if (getenv("HALO_PASS_TIMES") && atoi(getenv("HALO_PASS_TIMES")) > 0)
 		host_pass_times = atoi(getenv("HALO_PASS_TIMES"));
+#ifndef _WIN32
+	/* (DLSS: the replay's own build's module beside it (configure.py
+	--dlss), never the machine's player's add-on, which may be of another
+	build: the add-ons' folder the replay's own, where no add-on is) */
+	{
+		char self[4096];
+		ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+		char *slash;
+
+		if (length > 0)
+		{
+			self[length] = 0;
+			slash = strrchr(self, '/');
+			if (slash)
+			{
+				*slash = 0;
+				setenv("HALO_DLSS_ADDON_FOLDER", self, 0);
+			}
+		}
+	}
+#endif
 	/* (the pipeline cache beside the recording, as Metal's archive is) */
 	for (index = 1; index < argc; index++)
 	{
