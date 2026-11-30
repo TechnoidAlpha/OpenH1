@@ -157,6 +157,10 @@ struct world_rt_source_material
 	/* (a model's part) the region of the model it is in, its first
 	permutation's (-1: none, the structure's) */
 	short region;
+	/* (an environment shader on a model: drawn by its own one-pass
+	combiners, rasterizer_xbox_models.c's, so evaluated as a model's draw
+	is) */
+	short as_model;
 };
 
 /* a render mesh as the game has it: its counts (the first opaque_count
@@ -349,7 +353,7 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map);
 shader's (its tag index) evaluation as drawn with the permutation, from its
 tag (0: not a class the evaluation has yet, eval's class NONE); and its
 animated values at the game's time in seconds (0: none animate) */
-int world_rt_source_material_eval(long shader, short permutation, struct world_rt_source_eval *eval);
+int world_rt_source_material_eval(long shader, short permutation, int as_model, struct world_rt_source_eval *eval);
 int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame);
 /* the frame's game time in seconds, as the rasterizer draws it (its frame
 parameters') */
@@ -380,6 +384,23 @@ struct world_rt_source_shading
 };
 /* (FALSE: no such object) */
 int world_rt_source_shading(long id, struct world_rt_source_shading *shading);
+/* a definition's model's shaders (their tag indices, at most maximum; 0
+none); and the colours a model's draw of the shader takes for the object
+at the frame's game time, as rasterizer_xbox_models.c's draw sets its
+combiners' constants: the self-illumination's (stage 1's c0) and the
+change colour (stage 2's c0), D3DCOLOR words quantized as uploaded (FALSE:
+not a shader a model's draw evaluates, or no such object) */
+long world_rt_source_definition_shaders(long definition, long *shaders, long maximum);
+int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc);
+/* the frame's instances' colours (halo_world_rt_instance_colours; as
+xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS): a word pair per
+instance, in the instances' order (its entries' first word past the pairs,
+their count), then the entries, three words each (a material's index
+among the map's, its self-illumination colour and change colour), at most
+xgpu_stream.h's XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES of them (the hit
+table's room: those past it are left out and logged) */
+#define WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096 * 4)
+void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count);
 /* whether a shader is an energy glow (the Covenant turret's energy, a
 portable shield, a plasma weapon's or powerup's glow, an energy field): a
 transparent generic or chicago shader drawn adding, with no radiosity power

@@ -919,6 +919,10 @@ struct xgpu_world_rt_material_eval;
 struct xgpu_world_rt_material_frame;
 void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, uint32_t count);
 void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, uint32_t count);
+/* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_COLOURS), and where
+the current scene's copy of them starts in the hit table (words, XGPU_SPIRV_RT_HIT_INSTANCES's; 0 none) */
+void xgpu_vulkan_rt_instance_colours(const uint32_t *words, uint32_t count);
+uint32_t xgpu_vulkan_rt_instances_at(void);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
 /* an evaluated material's map's image (its record's slots: xgpu_stream.h's
 struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage

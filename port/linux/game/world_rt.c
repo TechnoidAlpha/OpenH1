@@ -123,6 +123,8 @@ struct world_rt_material_key
 	/* (its structure material's permutation: the bitmaps its maps take,
 	the evaluation's) */
 	long permutation;
+	/* (an environment shader drawn on a model: its own material) */
+	long as_model;
 };
 
 /* a texture's slot: its map (bitmap NONE: an image's), and the header the
@@ -225,11 +227,20 @@ static struct
 	long eval_count;
 	/* (the shaders drawn whose material has no evaluation: not tried again
 this map, world_rt_material_of) */
-	struct { void const *shader; short permutation; } unevaluated[WORLD_RT_UNEVALUATED];
+	struct { void const *shader; short permutation; int as_model; } unevaluated[WORLD_RT_UNEVALUATED];
 	int unevaluated_count;
-	/* (and those a draw named with no material: world_rt_material_untagged) */
-	struct { void const *shader; short permutation; } untagged[WORLD_RT_UNEVALUATED];
-	int untagged_count;
+	/* each evaluated material's class as a draw evaluates it (a model's:
+	the record's XGPU_WORLD_RT_EVAL_CLASS_MODEL, 1; else 0), by index; the
+	frame's instances' objects and definitions (-1 none: the structure,
+	the first-person view's) as they are added (adding_*: the object
+	being added), and the frame's instances' colours
+	(world_rt_instance_colours: words) */
+	unsigned char *eval_model;
+	long adding_object, adding_definition;
+	long (*instance_objects)[2];
+	unsigned int *colour_words;
+	int colours_full_logged;
+	long *model_materials, model_material_count;
 	long *eval_shaders;
 	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
@@ -713,13 +724,17 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		world_rt.eval_count = 0;
 	}
 	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
-		!world_rt_source_material_eval(source->shader, source->permutation, &eval))
+		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
 		return;
 	eval.record.index = (unsigned int)index;
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
 		eval.record.slots[map] = eval.maps[map].bitmap != -1 ? world_rt_slot(&eval.maps[map], 0) : 0;
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
+	if (!world_rt.eval_model)
+		world_rt.eval_model = calloc(WORLD_RT_MATERIALS, 1);
+	if (world_rt.eval_model)
+		world_rt.eval_model[index] = (eval.record.class_bits & 15u) == 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */;
 }
 
 /* the material pass (~/dev/rt2-material-pass.md, M1b): on with the
@@ -738,8 +753,9 @@ where there is none (a shader drawn that none of the scene's meshes has:
 another region permutation's or level of detail's, its evaluation sent with
 the frame's, its record never a hit's); 0 where the shader has no
 evaluation (its class not one the evaluation has: none tried again this
-map, world_rt.unevaluated) */
-unsigned long world_rt_material_of(void const *shader, short permutation)
+map, world_rt.unevaluated). as_model: an environment shader drawn on a
+model (rasterizer_xbox_models.c's one-pass draw), its own material */
+static unsigned long world_rt_material_find(void const *shader, short permutation, int as_model)
 {
 	struct world_rt_source_material source;
 	struct world_rt_source_map none;
@@ -752,12 +768,14 @@ unsigned long world_rt_material_of(void const *shader, short permutation)
 	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
 	{
 		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
+			world_rt.materials[index].as_model == as_model &&
 			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
 			return (unsigned long)index + 1;
 	}
 	for (tried = 0; tried < world_rt.unevaluated_count; tried++)
 	{
-		if (world_rt.unevaluated[tried].shader == shader && world_rt.unevaluated[tried].permutation == permutation)
+		if (world_rt.unevaluated[tried].shader == shader && world_rt.unevaluated[tried].permutation == permutation &&
+			world_rt.unevaluated[tried].as_model == as_model)
 			return 0;
 	}
 	shader_index = world_rt_source_shader_index(shader);
@@ -766,6 +784,7 @@ unsigned long world_rt_material_of(void const *shader, short permutation)
 	{
 		world_rt_source_material_of_shader(shader_index, &source);
 		source.permutation = permutation;
+		source.as_model = (short)as_model;
 		memset(&none, 0, sizeof(none));
 		none.bitmap = -1;
 		index = world_rt_material(&source, &none, &made, &new_one);
@@ -776,41 +795,26 @@ unsigned long world_rt_material_of(void const *shader, short permutation)
 	{
 		/* (named once a map: the draws the material pass leaves to their
 		twins) */
-		platform_log("material pass: no material for shader %s (type %d), permutation %d: its draws keep their twins",
-			shader_index != -1 ? world_rt_source_name(shader_index) : "(not a loaded shader)",
-			shader_index != -1 ? world_rt_source_shader_type(shader_index) : -1, (int)permutation);
+		platform_log("material pass: no material for shader %s (type %d), permutation %d%s: its draws keep their "
+			"twins", shader_index != -1 ? world_rt_source_name(shader_index) : "(not a loaded shader)",
+			shader_index != -1 ? world_rt_source_shader_type(shader_index) : -1, (int)permutation,
+			as_model ? ", drawn on a model" : "");
 		world_rt.unevaluated[world_rt.unevaluated_count].shader = shader;
 		world_rt.unevaluated[world_rt.unevaluated_count].permutation = permutation;
+		world_rt.unevaluated[world_rt.unevaluated_count].as_model = as_model;
 		world_rt.unevaluated_count++;
 	}
 	return 0;
 }
 
-/* a draw the material pass has no material for that its caller names
-(models.c's environment shader drawn on a model: its own one-pass
-combiners, not a structure's passes nor a model shader's), logged once a
-map for each shader and permutation */
-void world_rt_material_untagged(void const *shader, short permutation, char const *what)
+unsigned long world_rt_material_of(void const *shader, short permutation)
 {
-	long shader_index;
-	int tried;
+	return world_rt_material_find(shader, permutation, 0);
+}
 
-	if (!world_rt.eval_shaders || !shader)
-		return;
-	for (tried = 0; tried < world_rt.untagged_count; tried++)
-	{
-		if (world_rt.untagged[tried].shader == shader && world_rt.untagged[tried].permutation == permutation)
-			return;
-	}
-	if (world_rt.untagged_count >= WORLD_RT_UNEVALUATED)
-		return;
-	shader_index = world_rt_source_shader_index(shader);
-	platform_log("material pass: no material for shader %s (type %d), permutation %d, %s: its draws keep their twins",
-		shader_index != -1 ? world_rt_source_name(shader_index) : "(not a loaded shader)",
-		shader_index != -1 ? world_rt_source_shader_type(shader_index) : -1, (int)permutation, what);
-	world_rt.untagged[world_rt.untagged_count].shader = shader;
-	world_rt.untagged[world_rt.untagged_count].permutation = permutation;
-	world_rt.untagged_count++;
+unsigned long world_rt_material_of_model(void const *shader, short permutation)
+{
+	return world_rt_material_find(shader, permutation, 1);
 }
 
 /* the evaluations made since last sent, and every evaluated material's
@@ -852,6 +856,7 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	key.alpha_scale[0] = source->alpha_scale[0];
 	key.alpha_scale[1] = source->alpha_scale[1];
 	key.permutation = source->permutation;
+	key.as_model = source->as_model;
 	if (!world_rt.materials)
 	{
 		world_rt.materials = malloc(sizeof(*world_rt.materials) * WORLD_RT_MATERIALS);
@@ -1756,6 +1761,11 @@ static struct world_ao_instance *world_rt_instance_add(long *count, unsigned lon
 
 	if (*count >= WORLD_RT_INSTANCES)
 		return NULL;
+	if (world_rt.instance_objects)
+	{
+		world_rt.instance_objects[*count][0] = world_rt.adding_object;
+		world_rt.instance_objects[*count][1] = world_rt.adding_definition;
+	}
 	instance = &world_rt.instances[(*count)++];
 	memset(instance, 0, sizeof(*instance));
 	instance->mesh = (unsigned int)mesh;
@@ -1809,6 +1819,79 @@ static void world_rt_pose(struct world_rt_definition const *definition, unsigned
 	}
 }
 
+/* the frame's instances' colours (world_rt.h's halo_world_rt_instance_
+colours): for each instance of an object drawn as its own meshes, each
+model material of its model's shaders with the colours a draw of it takes
+for that object now, so that a ray's hit on it evaluates it as drawn */
+static void world_rt_instance_colours(long count)
+{
+	unsigned int *words;
+	long index, entries = 0, room = WORLD_RT_INSTANCE_COLOUR_ENTRIES, shaders[64], material, listed;
+	double game_time = world_rt_source_game_time();
+
+	if (!world_rt.eval_model || !world_rt.instance_objects || !world_rt.eval_shaders)
+		return;
+	if (!world_rt.colour_words)
+		world_rt.colour_words = malloc(sizeof(unsigned int) * (size_t)(2 * WORLD_RT_INSTANCES + 3 * room));
+	words = world_rt.colour_words;
+	if (!words)
+		return;
+	/* (the map's model materials this frame: their indices) */
+	if (!world_rt.model_materials)
+		world_rt.model_materials = malloc(sizeof(*world_rt.model_materials) * WORLD_RT_MATERIALS);
+	if (!world_rt.model_materials)
+		return;
+	world_rt.model_material_count = 0;
+	for (material = 0; material < world_rt.material_count && material < WORLD_RT_MATERIALS; material++)
+	{
+		if (world_rt.eval_model[material] && world_rt.eval_shaders[material] != -1)
+			world_rt.model_materials[world_rt.model_material_count++] = material;
+	}
+	for (index = 0; index < count; index++)
+	{
+		long object = world_rt.instance_objects[index][0], definition = world_rt.instance_objects[index][1];
+		long shader_count, shader, first = entries;
+
+		/* (an object's later node's instance: its first's entries) */
+		if (index > 0 && object != -1 && object == world_rt.instance_objects[index - 1][0])
+		{
+			words[2 * index] = words[2 * index - 2];
+			words[2 * index + 1] = words[2 * index - 1];
+			continue;
+		}
+		shader_count = object != -1 && definition != -1 ?
+			world_rt_source_definition_shaders(definition, shaders, (long)(sizeof(shaders) / sizeof(shaders[0]))) : 0;
+		for (shader = 0; shader < shader_count; shader++)
+		{
+			unsigned int si, cc;
+
+			if (!world_rt_source_model_colours(object, shaders[shader], game_time, &si, &cc))
+				continue;
+			for (listed = 0; listed < world_rt.model_material_count; listed++)
+			{
+				material = world_rt.model_materials[listed];
+				if (world_rt.eval_shaders[material] != shaders[shader])
+					continue;
+				if (entries >= room)
+				{
+					if (!world_rt.colours_full_logged)
+						platform_log("world ao: the ray-traced scene's instances' colours fill their %ld entries: "
+							"the rest of the frame's left out", room);
+					world_rt.colours_full_logged = 1;
+					break;
+				}
+				words[2 * count + 3 * entries] = (unsigned int)material;
+				words[2 * count + 3 * entries + 1] = si;
+				words[2 * count + 3 * entries + 2] = cc;
+				entries++;
+			}
+		}
+		words[2 * index] = (unsigned int)first;
+		words[2 * index + 1] = (unsigned int)(entries - first);
+	}
+	halo_world_rt_instance_colours(words, (unsigned long)(2 * count + 3 * entries));
+}
+
 void world_rt_frame(unsigned long frame)
 {
 	long object_count, object_index, count = 0, pose_count = 0;
@@ -1827,8 +1910,11 @@ void world_rt_frame(unsigned long frame)
 		world_rt.poses = malloc(sizeof(*world_rt.poses) * WORLD_RT_POSES);
 	if (!world_rt.objects)
 		world_rt.objects = malloc(sizeof(*world_rt.objects) * WORLD_RT_OBJECTS);
+	if (!world_rt.instance_objects)
+		world_rt.instance_objects = malloc(sizeof(*world_rt.instance_objects) * WORLD_RT_INSTANCES);
 	if (!world_rt.instances || !world_rt.objects || !world_rt.poses)
 		return;
+	world_rt.adding_object = world_rt.adding_definition = -1;
 	world_rt.lamp_count = 0;
 	world_rt_structure();
 	world_rt_textures_frame();
@@ -1875,6 +1961,8 @@ void world_rt_frame(unsigned long frame)
 		definition = world_rt_definition(object->definition);
 		if (!definition || definition->node_count <= 0)
 			continue;
+		world_rt.adding_object = object->id;
+		world_rt.adding_definition = definition->drawn ? object->definition : -1;
 		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
 		if (node_count <= 0)
 			continue;
@@ -1989,6 +2077,7 @@ void world_rt_frame(unsigned long frame)
 			}
 		}
 	}
+	world_rt.adding_object = world_rt.adding_definition = -1;
 	/* (as drawn) the first-person weapon and hands as last drawn, their own
 	mask's, on their nodes */
 	if (world_rt.render_geometry)
@@ -2035,6 +2124,7 @@ void world_rt_frame(unsigned long frame)
 	if (pose_count)
 		halo_world_rt_poses(world_rt.poses, (unsigned long)pose_count);
 	world_rt_material_evals_frame();
+	world_rt_instance_colours(count);
 	halo_world_ao_instances(world_rt.instances, (unsigned long)count);
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -2103,8 +2193,9 @@ void world_rt_map_unloaded(void)
 	world_rt.eval_shaders = NULL;
 	world_rt.eval_frames = NULL;
 	world_rt.eval_count = 0;
+	free(world_rt.eval_model);
+	world_rt.eval_model = NULL;
 	world_rt.unevaluated_count = 0;
-	world_rt.untagged_count = 0;
 	free(world_rt.slots);
 	world_rt.slots = NULL;
 	world_rt.slot_count = 0;

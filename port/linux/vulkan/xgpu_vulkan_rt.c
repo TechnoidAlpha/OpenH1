@@ -98,7 +98,12 @@ the meshes' data; and the hit sets in turn */
 /* (the animated values in turn, one copy a frame of RT_EVAL_FRAMES, as the
 scenes are: the GPU may still read a frame before's) */
 #define RT_EVAL_FRAMES 3u
-#define RT_HIT_DATA (RT_HIT_EVAL_FRAME + RT_EVAL_FRAMES * XGPU_WORLD_RT_MATERIALS * 8u)
+/* (the instances' colours, a copy for each scene, RT_SCENES: by the
+scene's built instance, its entries' first word and count, then the
+entries: xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS, rt_scene_colours) */
+#define RT_HIT_INSTANCES (RT_HIT_EVAL_FRAME + RT_EVAL_FRAMES * XGPU_WORLD_RT_MATERIALS * 8u)
+#define RT_INSTANCE_WORDS (2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
+#define RT_HIT_DATA (RT_HIT_INSTANCES + RT_SCENES * RT_INSTANCE_WORDS)
 #define RT_HIT_SETS 8u
 /* (as the shaders read it: xgpu_spirv.h's XGPU_SPIRV_RT_HIT_*, which
 xgpu_vulkan_stream.c checks against these) */
@@ -336,6 +341,11 @@ static struct
 	struct xgpu_world_ao_instance *given;
 	uint32_t given_count, given_capacity;
 	int given_new;
+	/* the frame's instances' colours as given (words; their count), in
+	the given instances' order; and where the current scene's copy starts */
+	uint32_t *colours;
+	uint32_t colour_count;
+	uint32_t instances_at;
 	/* the scenes in turn (current: the latest built, -1 none) and the empty
 	one */
 	struct rt_scene scenes[RT_SCENES], empty;
@@ -2360,13 +2370,64 @@ static int rt_empty_scene(void)
 	return 1;
 }
 
+/* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH
+_INSTANCE_COLOURS), kept until the scene is built (their pairs counted by
+the instances given after them: rt_scene_colours_begin checks them) */
+void xgpu_vulkan_rt_instance_colours(const uint32_t *words, uint32_t count)
+{
+	rt.colour_count = 0;
+	if (!words || count > RT_INSTANCE_WORDS)
+		return;
+	if (!rt.colours && !(rt.colours = malloc((size_t)RT_INSTANCE_WORDS * 4u)))
+		return;
+	memcpy(rt.colours, words, (size_t)count * 4u);
+	rt.colour_count = count;
+}
+
+/* where the current scene's instances' colours start in the hit table
+(words: XGPU_SPIRV_RT_HIT_INSTANCES's copy; 0 none) */
+uint32_t xgpu_vulkan_rt_instances_at(void)
+{
+	return rt.current >= 0 ? rt.instances_at : 0u;
+}
+
+/* (the scene's copy: its entries the given's, checked whole (a pair for
+each instance given, the rest whole entries, each material in range: else
+none of them), then its pairs written as its instances are kept, by the
+built instance's id: rt_scene_colour) */
+static uint32_t rt_scene_colours_begin(uint32_t which)
+{
+	uint32_t at = RT_HIT_INSTANCES + which * RT_INSTANCE_WORDS, pairs = rt.given_count * 2u, entries, index;
+	int good = rt.hit_words && rt.colour_count >= pairs && (rt.colour_count - pairs) % 3u == 0u;
+
+	entries = good ? (rt.colour_count - pairs) / 3u : 0u;
+	for (index = 0; good && index < rt.given_count; index++)
+		good = rt.colours[2u * index] <= entries && rt.colours[2u * index + 1u] <= entries - rt.colours[2u * index];
+	for (index = 0; good && index < entries; index++)
+		good = rt.colours[pairs + 3u * index] < XGPU_WORLD_RT_MATERIALS;
+	if (!good)
+		rt.colour_count = 0;
+	else if (entries)
+		rt_hit_write(at + 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM, rt.colours + pairs, 3u * entries);
+	return at;
+}
+
+static void rt_scene_colour(uint32_t at, uint32_t given, uint32_t built)
+{
+	static const uint32_t none[2];
+
+	if (!rt.hit_words || built >= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+		return;
+	rt_hit_write(at + 2u * built, rt.colour_count ? rt.colours + 2u * given : none, 2);
+}
+
 int xgpu_vulkan_rt_build(void)
 {
 	uint64_t serial = xgpu_vulkan_serial(), done;
 	VkCommandBuffer commands;
 	struct rt_scene *scene = NULL;
 	VkAccelerationStructureInstanceKHR *written;
-	uint32_t index, count = 0;
+	uint32_t index, count = 0, colours;
 	int which;
 
 	if (!rt.ready)
@@ -2423,11 +2484,18 @@ int xgpu_vulkan_rt_build(void)
 		return 0;
 	}
 	written = scene->instances.mapped;
+	colours = rt_scene_colours_begin((uint32_t)(scene - rt.scenes));
 	for (index = 0; index < rt.given_count; index++)
-		count += (uint32_t)rt_instance_of(&rt.given[index], &written[count]);
+	{
+		if (!rt_instance_of(&rt.given[index], &written[count]))
+			continue;
+		rt_scene_colour(colours, index, count);
+		count++;
+	}
 	rt_scene_build(commands, scene, count);
 	scene->used = serial;
 	rt.current = (int)(scene - rt.scenes);
+	rt.instances_at = RT_HIT_INSTANCES + (uint32_t)rt.current * RT_INSTANCE_WORDS;
 	return 1;
 }
 

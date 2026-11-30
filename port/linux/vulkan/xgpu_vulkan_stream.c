@@ -95,7 +95,10 @@ four words each, then the materials') */
 _Static_assert(XGPU_SPIRV_RT_HIT_MATERIALS == XGPU_STREAM_WORLD_AO_MESHES * 4u &&
 	XGPU_STREAM_WORLD_AO_MESHES == XGPU_SPIRV_RT_HIT_MESHES && XGPU_WORLD_RT_TEXTURES == XGPU_SPIRV_RT_HIT_TEXTURES &&
 	XGPU_SPIRV_RT_HIT_EVALS == XGPU_SPIRV_RT_HIT_MATERIALS + XGPU_WORLD_RT_MATERIALS * 16u &&
-	XGPU_SPIRV_RT_HIT_EVAL_FRAMES == XGPU_SPIRV_RT_HIT_EVALS + XGPU_WORLD_RT_MATERIALS * 32u,
+	XGPU_SPIRV_RT_HIT_EVAL_FRAMES == XGPU_SPIRV_RT_HIT_EVALS + XGPU_WORLD_RT_MATERIALS * 32u &&
+	XGPU_SPIRV_RT_HIT_INSTANCES == XGPU_SPIRV_RT_HIT_EVAL_FRAMES + 3u * XGPU_WORLD_RT_MATERIALS * 8u &&
+	XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES == 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM &&
+	XGPU_SPIRV_RT_HIT_INSTANCE_COPY == 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES,
 	"the hit table as the shaders read it");
 _Static_assert(XGPU_SPIRV_RT_SKIN_GROUP == XGPU_VULKAN_RT_SKIN_GROUP, "the skinning's groups");
 
@@ -4771,6 +4774,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_rt_material_evals(record->size ? host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME)
 		xgpu_vulkan_rt_material_frame(record->size ? host_pointer(record->data) : NULL, record->count);
+	else if (record->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS)
+		xgpu_vulkan_rt_instance_colours(record->size ? host_pointer(record->data) : NULL, record->count);
 	else
 		xgpu_vulkan_rt_mesh(record->id, record->count, record->size ? host_pointer(record->data) : NULL);
 }

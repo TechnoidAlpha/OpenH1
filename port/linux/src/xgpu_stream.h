@@ -1304,8 +1304,25 @@ struct xgpu_stream_draw_uniforms
 	float screen_offset;
 	float texture_lod_bias[4];
 	float world_ao[4];
+	/* (the material pass's, d3d8_device.c's halo_world_rt_material_draw:
+	the draw's material plus one, the structure's pass being drawn
+	(XGPU_WORLD_RT_PASS_*), the draw's kind, unused, the view's axis) */
 	float material[8];
 };
+/* (the structure's passes, material[1], named while the material pass is
+on: rasterizer_xbox_environment.c's environment_pass) */
+#define XGPU_WORLD_RT_PASS_NONE 0u
+#define XGPU_WORLD_RT_PASS_LIGHTMAP 1u
+#define XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE 2u
+#define XGPU_WORLD_RT_PASS_DIFFUSE_LIGHT 3u
+#define XGPU_WORLD_RT_PASS_SPECULAR_LIGHT 4u
+#define XGPU_WORLD_RT_PASS_SPECULAR_LIGHTMAP 5u
+#define XGPU_WORLD_RT_PASS_REFLECTION_MASK 6u
+#define XGPU_WORLD_RT_PASS_REFLECTION 7u
+/* (an eval record's model class: an environment shader drawn on a model,
+rasterizer_xbox_models.c's one pass, the reflection's mask its base and
+detail maps' alphas, its cutout the bump map's alpha in stage 2) */
+#define XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL (1u << 14)
 
 /* xgpu_backend_draw_state: what changed since the last follows, the
 dynamic state (XGPU_STREAM_DRAW_DYNAMIC), then the uniforms' pieces that
@@ -1892,6 +1909,19 @@ those that animate (struct xgpu_world_rt_material_frame, count of them):
 ~/dev/rt2-material-pass.md, the engine's one material evaluation */
 #define XGPU_WORLD_AO_MESH_MATERIALS 6u
 #define XGPU_WORLD_AO_MESH_MATERIAL_FRAME 7u
+/* (_INSTANCE_COLOURS, id 0) the frame's instances' colours, uint32_t
+words (count of them), sent before the frame's instances: a pair per
+instance in WORLD_AO_INSTANCES' order (its entries' first word, counted
+from the first entry, and their count), then the entries, three words each:
+a material's index (struct xgpu_world_rt_material's), the self-illumination
+colour and the change colour a model's draw of its shader takes for that
+instance's object this frame (D3DCOLOR, rasterizer_xbox_models.c's stage 1
+and 2 c0), at most XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (four a most
+instances' worth: the hit table's room). The hit table's
+XGPU_SPIRV_RT_HIT_INSTANCES block holds them by the built instance's id, so a
+ray's model hit evaluates its material with its own object's colours */
+#define XGPU_WORLD_AO_MESH_INSTANCE_COLOURS 8u
+#define XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096u * 4u)
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,

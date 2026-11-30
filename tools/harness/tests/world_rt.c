@@ -327,6 +327,31 @@ int world_rt_source_shader_type(long shader)
 	return -1;
 }
 
+/* (no model materials: no instance colours) */
+long world_rt_source_definition_shaders(long definition, long *shaders, long maximum)
+{
+	(void)definition;
+	(void)shaders;
+	(void)maximum;
+	return 0;
+}
+
+int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc)
+{
+	(void)id;
+	(void)shader;
+	(void)game_time;
+	*si = 0;
+	*cc = 0x00FFFFFFu;
+	return 0;
+}
+
+void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
+{
+	(void)words;
+	(void)count;
+}
+
 long world_proxies_source_instances(struct world_proxies_source_instance *instances, long maximum)
 {
 	static const long ids[4] = { 0x10003, 0x20005, 0x30006, 0x40008 }, definitions[4] = { 7, 9, 7, 11 };
@@ -500,10 +525,11 @@ void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned lo
 
 /* (the engine's material evaluation, ~/dev/rt2-material-pass.md: no shader
 of these meshes' has one; nothing sent) */
-int world_rt_source_material_eval(long shader, short permutation, struct world_rt_source_eval *eval)
+int world_rt_source_material_eval(long shader, short permutation, int as_model, struct world_rt_source_eval *eval)
 {
 	(void)shader;
 	(void)permutation;
+	(void)as_model;
 	memset(eval, 0, sizeof(*eval));
 	return 0;
 }

@@ -250,6 +250,9 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 #define EVAL_CLASS_MODEL 2u
 #define EVAL_DETAIL_AFTER_REFLECTION (1u << 12)
 #define EVAL_TRUE_ATMOSPHERIC_FOG (1u << 13)
+// (an environment shader drawn on a model, xgpu_stream.h's XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL: its stage 0
+// rgb r1 = t0.a t1.a, the reflection's mask the base and detail maps' alphas; its cutout t2.a, the bump map's)
+#define EVAL_ENVIRONMENT_ON_MODEL (1u << 14)
 
 // the detail function (models.c's detail_function_rgb_inputs) of x by the masked detail d
 vec3 model_detail(uint function, vec3 x, vec3 d)
@@ -268,14 +271,14 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     m.known = true;
     uint function = (bits >> 6) & 3u, mask_kind = (bits >> 8) & 15u;
     // (stage 0: r0 the multipurpose map's green, r1 its red, by dot products with the constants; r0.a its blue)
-    vec3 r0 = vec3(t2.g), r1 = vec3(t2.r);
+    vec3 r0 = vec3(t2.g), r1 = vec3((bits & EVAL_ENVIRONMENT_ON_MODEL) != 0u ? t0.a * t1.a : t2.r);
     float r0a = t2.b;
     // (stage 1: t1.a its blue; v0 the light plus the green's self-illumination)
     float t1a = r0a;
     vec3 lit = reg(v0.rgb + r0 * si);
     vec3 glow = reg(r0 * si);
     // (stage 2: r0.a its green, r1.a its red by v1.a; r0 lerp(1, cc, blue))
-    float r1a = reg(t2.r * v1.a);
+    float r1a = reg(r1.b * v1.a);
     vec3 tint = reg((1.0 - r0a) * vec3(1.0) + r0a * cc);
     r0a = t2.g;
     // (stage 3: the detail masked toward its function's neutral: half, one, half)
@@ -325,7 +328,7 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     m.emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
     m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
     m.texture_result = albedo;
-    m.mask = t2.r;
+    m.mask = r1.b;
     m.illumination = glow;
     m.normal = vec3(0.0);
     return m;

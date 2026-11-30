@@ -1306,6 +1306,11 @@ void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_fr
 	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME);
 }
 
+void xgpu_backend_world_rt_instance_colours(const uint32_t *words, unsigned long count)
+{
+	world_rt_records(words, count, (uint32_t)sizeof(*words), XGPU_WORLD_AO_MESH_INSTANCE_COLOURS);
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)

@@ -515,6 +515,20 @@ extern boolean structure_render_material_pass;
 unsigned long world_rt_material_of(struct shader const *shader, short permutation);
 void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin);
 int world_rt_material_pass_on(void); /* port: port/linux/game/world_rt.c */
+void halo_world_rt_pass(int pass); /* port: port/linux/src/d3d8_device.c */
+
+/* port: the material pass (~/dev/rt2-material-pass.md, M3): each of the
+structure's passes names itself to the backend while the pass is on
+(xgpu_stream.h's XGPU_WORLD_RT_PASS_*: 1 the lightmaps, 2 the diffuse
+textures, 3 the diffuse lights, 4 the specular lights, 5 the specular
+lightmaps, 6 the reflections' lightmap masks, 7 the reflections; 0 none),
+so that with the light applied once (the compose) the backend leaves out
+the passes whose light it applies; classic draws as ever */
+static void environment_pass(int pass)
+{
+	if (!pass || world_rt_material_pass_on())
+		halo_world_rt_pass(pass);
+}
 
 /* ---------- globals */
 
@@ -1076,6 +1090,7 @@ void _rasterizer_environment_lightmaps_end(
 	void)
 {
 	halo_dynamic_lights_environment(0); /* port: port/linux/src/d3d8_device.c */
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_lightmaps);
 	return;
 }
@@ -1089,6 +1104,7 @@ void _rasterizer_environment_lightmaps_begin(
 		global_d3d_device);
 
 	rasterizer_profile_begin(_rasterizer_profile_environment_lightmaps);
+	environment_pass(1); /* port: (environment_pass) */
 	halo_dynamic_lights_environment(1); /* port: port/linux/src/d3d8_device.c (display.dynamic_lights) */
 	if ((rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal ||
 		rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_bump_color ||
@@ -1457,6 +1473,7 @@ void _rasterizer_environment_diffuse_lights_begin(
 		global_d3d_device);
 
 	rasterizer_profile_begin(_rasterizer_profile_environment_diffuse_lights);
+	environment_pass(3); /* port: (environment_pass) */
 	if (rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
 		rasterizer_debug_options.draw_environment_diffuse_lights)
 	{
@@ -1516,6 +1533,7 @@ void _rasterizer_environment_diffuse_lights_begin(
 void _rasterizer_environment_diffuse_lights_end(
 	void)
 {
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_diffuse_lights);
 	return;
 }
@@ -1524,6 +1542,7 @@ void _rasterizer_environment_diffuse_textures_end(
 	void)
 {
 	rasterizer_set_stencil_mode(2);
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_textures);
 	return;
 }
@@ -1537,6 +1556,7 @@ void _rasterizer_environment_diffuse_textures_begin(
 		global_d3d_device);
 
 	rasterizer_profile_begin(_rasterizer_profile_environment_textures);
+	environment_pass(2); /* port: (environment_pass) */
 	if ((rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal ||
 		rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_overdraw ||
 		rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_specular_mask ||
@@ -1887,6 +1907,7 @@ void _rasterizer_environment_specular_lights_begin(
 		global_d3d_device);
 
 	rasterizer_profile_begin(_rasterizer_profile_environment_specular_lights);
+	environment_pass(4); /* port: (environment_pass) */
 	if (rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
 		rasterizer_debug_options.draw_environment_specular_lights)
 	{
@@ -2187,6 +2208,7 @@ void _rasterizer_environment_specular_light_draw(
 void _rasterizer_environment_specular_lights_end(
 	void)
 {
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_specular_lights);
 	return;
 }
@@ -2200,6 +2222,7 @@ void _rasterizer_environment_specular_lightmap_end(
 void _rasterizer_environment_specular_lightmaps_end(
 	void)
 {
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_specular_lightmaps);
 	return;
 }
@@ -2213,6 +2236,7 @@ void _rasterizer_environment_specular_lightmaps_begin(
 		global_d3d_device);
 
 	rasterizer_profile_begin(_rasterizer_profile_environment_specular_lightmaps);
+	environment_pass(5); /* port: (environment_pass) */
 	if (rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
 		rasterizer_debug_options.draw_environment_specular_lightmaps &&
 		rasterizer_globals.lightmap_mode == _rasterizer_lightmap_mode_normal)
@@ -2461,6 +2485,7 @@ void _rasterizer_environment_reflection_lightmap_mask_end(
 void _rasterizer_environment_reflection_lightmap_masks_end(
 	void)
 {
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_reflection_lightmap_masks);
 	return;
 }
@@ -2474,6 +2499,7 @@ void _rasterizer_environment_reflection_lightmap_masks_begin(
 		global_d3d_device);
 
 	rasterizer_profile_begin(_rasterizer_profile_environment_reflection_lightmap_masks);
+	environment_pass(6); /* port: (environment_pass) */
 	if (rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
 		rasterizer_debug_options.draw_environment_reflection_lightmap_masks &&
 		rasterizer_debug_options.draw_environment_reflections &&
@@ -2878,6 +2904,7 @@ void _rasterizer_environment_reflections_begin(
 	void)
 {
 	rasterizer_profile_begin(_rasterizer_profile_environment_reflections);
+	environment_pass(7); /* port: (environment_pass) */
 	return;
 }
 
@@ -3188,6 +3215,7 @@ void _rasterizer_environment_reflection_draw(
 void _rasterizer_environment_reflections_end(
 	void)
 {
+	environment_pass(0); /* port: (drawn) */
 	rasterizer_profile_end(_rasterizer_profile_environment_reflections);
 	return;
 }
