@@ -5239,7 +5239,10 @@ static int material_draw(const struct draw_input *input)
 		material.check_definitions[id] = *definition;
 		material.check_definitions[id].key.pixel.dynamic_lights = 0;
 		material.check_definitions[id].pixel_program.dynamic_lights = 0;
+		/* (the program's too, which the translation reads: a key's alone
+		left display.hdr's self-illumination past white in the classic) */
 		material.check_definitions[id].key.pixel.hdr = 0;
+		material.check_definitions[id].pixel_program.hdr = 0;
 		/* (and its light the vertices', as the evaluation's v0: no light
 		found again at each pixel) */
 		material.check_definitions[id].key.pixel.per_pixel_lighting = 0;
