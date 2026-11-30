@@ -786,8 +786,10 @@ static void frame_case(void)
 		CHECK(instances[index].owner != 7 && instances[index].owner != 9, "the baked scenery's or 11's");
 	/* the same frame again: nothing more; the next, the same meshes, and
 	nothing handed where nothing moved */
+	nine_moved = 3.0f;
 	world_rt_frame(1);
-	CHECK(instance_handings == 1, "handed twice in a frame");
+	CHECK(instance_handings == 1 && move_handings == 0, "handed twice in a frame");
+	nine_moved = 0.0f;
 	world_rt_frame(2);
 	CHECK(instance_handings == 1 && move_handings == 0 && instance_count == 4 && mesh_count == 3,
 		"the next frame: %lu %lu %d", instance_handings, move_handings, mesh_count);
