@@ -1757,6 +1757,13 @@ static void hold_patch(unsigned char *bytes, const struct record *record)
 
 /* the records written to (not including) last; those before skip that
 draw or clear left out (a SKIP in their place, which restore knows) */
+/* within a map's preparation (its PREPARE to its PREPARED): its draws and
+clears are its pipelines' requests, never skipped, so that a play that
+skips its way to a frame has the map's pipelines made as the game had them
+(a skipped preparation left every pipeline to its first frame drawn whole,
+each said as one the preparation missed) */
+static int play_preparing;
+
 static void play_to_skipping(uint32_t last, uint32_t skip)
 {
 	uint32_t mask = ring->size - 1;
@@ -1766,7 +1773,11 @@ static void play_to_skipping(uint32_t last, uint32_t skip)
 		const struct record *record = &recording.records[next_record];
 		uint32_t at = record->position + play.offset;
 
-		if (next_record < skip && left_out(record->type))
+		if (record->type == XGPU_STREAM_PREPARE)
+			play_preparing = 1;
+		else if (record->type == XGPU_STREAM_PREPARED)
+			play_preparing = 0;
+		if (next_record < skip && !play_preparing && left_out(record->type))
 		{
 			skip_write(at, record->size);
 			continue;
@@ -1775,7 +1786,7 @@ static void play_to_skipping(uint32_t last, uint32_t skip)
 		memcpy((unsigned char *)host_pointer(ring->buffer) + (at & mask), record->data, record->bytes);
 		if (hold.active)
 			hold_patch((unsigned char *)host_pointer(ring->buffer) + (at & mask), record);
-		if (next_record < skip && record->type == XGPU_STREAM_DRAW_IMMEDIATE &&
+		if (next_record < skip && !play_preparing && record->type == XGPU_STREAM_DRAW_IMMEDIATE &&
 			record->bytes >= sizeof(struct xgpu_stream_draw_immediate))
 		{
 			struct xgpu_stream_draw_immediate *draw = (void *)((unsigned char *)host_pointer(ring->buffer) + (at & mask));
@@ -1834,6 +1845,7 @@ static void play_again(void)
 	play.offset = start - recording.records[0].position;
 	play.index = 0;
 	next_record = 0;
+	play_preparing = 0;
 	/* (the backend's temporal passes begun again, as at the stream's start:
 	their histories are the frames played since, as the game's were; the
 	light-list unit's inputs with them) */
