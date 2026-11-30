@@ -913,6 +913,35 @@ vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
     return sky * visible_by(origin, l, SUN_REACH, -1, 0xffffffffu, mask);
 }
 
+// the light a glass's mirror ray's hit sends back, from the noise-free terms alone: the glass is drawn after the
+// denoiser, in the window's forward pass, so its one ray a pixel reaches the screen as it is; a mirror's hit is
+// lit as a surface cache lights it (UE5 Lumen's reflections on translucency, its surface cache): the hit's own
+// emission and glow (exact), its albedo times the suns' direct light along each sun's axis (one ray each, the same
+// every frame: a narrow sun's light exactly, a wide fill's by its middle) and the radiance cache's light there (its
+// interpolated, temporally accumulated estimate; where it holds nothing, the dome's unblocked light by the share of
+// the sky the normal faces, as reflection_radiance). Left out: the sampled direct light of the lamps and dynamic
+// lights (RIS, a different sample each frame), which a glass reflection would show raw
+vec3 glass_hit_radiance(Hit hit)
+{
+    vec3 direct = vec3(0.0);
+    vec3 origin = hit.p + hit.n * ray_lift(hit.p);
+    for (int s = 0; s < pass.lights.y; s++)
+    {
+        int row = SUN_ROW + s;
+        vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
+        float axis = max(dot(hit.shaded, t1.xyz), 0.0);
+        if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0)
+            continue;
+        direct += t4.rgb * (axis * visible_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN));
+    }
+    bool found;
+    vec3 indirect = cache_find(hit.p, hit.n, found);
+    if (!found && real_sky())
+        indirect = dome_radiance() * (0.5 + 0.5 * hit.shaded.z);
+    vec3 radiance = hit.emission + hit.glow + hit.albedo * (direct + indirect);
+    return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+}
+
 // (GUIDES: specular_main's direct specular (rgb, a 1 where the pixel has a specular lobe), indirect specular (rgb, a
 // its hit distance: GUIDE_FAR where the reflection is the environment's, a miss or a lobe too rough to trace; 0 no
 // lobe))
@@ -1033,7 +1062,8 @@ vec4 specular_main(ivec2 pixel)
         }
         if (!hit.attributes)
             continue;
-        vec3 radiance = reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
+        // (the glass's: its noise-free terms, glass_hit_radiance; the opaque reflections', denoised after)
+        vec3 radiance = glass ? glass_hit_radiance(hit) : reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
         if (any(isnan(radiance)) || any(isinf(radiance)))
             radiance = vec3(0.0);
         float fade = 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t);
