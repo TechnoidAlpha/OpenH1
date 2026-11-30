@@ -936,8 +936,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
         if (leaf < 0 || !(chance > 0.0))
             continue;
         float t = luminance_of(di_light(DI_TREE_ROW + leaf, p, n, shaded, xi, receiver));
-        float w = t > 0.0 ? t / (count * chance + cosine_count * tree_cosine_density(uint(leaf), xi, cosine_origin,
-            n)) : 0.0;
+        float cosine = di_cosine_here ? tree_cosine_density(uint(leaf), xi, cosine_origin, n) : 0.0;
+        float w = t > 0.0 ? t / (count * chance + cosine_count * cosine) : 0.0;
         w_sum += w;
         if (w > 0.0 && random(h) * w_sum < w)
         {
