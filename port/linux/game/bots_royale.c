@@ -13,7 +13,8 @@ in Slayer; here is what Royale changes, by the rules of bots_royale_rules.c:
   weapons, a higher loot tier worth more; it keeps ahead of the beam's front
   (out from behind it before all else, fighting or not, and inwards in time
   when the front is about to move on to it: a Glassed ring's, past where its
-  next surge lands, as early as its run there takes); it revives its
+  next surge lands, as early as its run there takes, a loot spot it gets
+  no nearer to given up for another); it revives its
   squadmate when no enemy has been about for a while; it goes back to a
   squadmate it has strayed from; and with nothing to do it roams the loot
   ahead of the beam.
@@ -57,6 +58,15 @@ void platform_log(char const *format, ...);
 #define BOTS_ROYALE_PICKUP_DISTANCE 25.0f
 /* (a roam spot reached within this) */
 #define BOTS_ROYALE_ROAM_REACHED 3.0f
+/* (a Glassed ring's: a bot running to a loot spot gives it up when it has
+not got this much nearer in this many seconds, or stands in the sea this
+long after taking it) */
+#define BOTS_ROYALE_RING_PROGRESS 2.0f
+#define BOTS_ROYALE_RING_PROGRESS_SECONDS 3.0f
+#define BOTS_ROYALE_RING_WATER_SECONDS 1.0f
+/* (the spots farthest ahead the bots with none past the next surge share
+out, by bot) */
+#define BOTS_ROYALE_RING_SHARE 3
 
 struct bots_royale_bot
 {
@@ -68,6 +78,16 @@ struct bots_royale_bot
 	real landing_x, landing_y;
 	/* the loot spot it roams to (NONE: none yet) */
 	short roam_spot;
+	/* (a Glassed ring's) the loot spot it runs to from the fire (NONE: none
+	yet), the match tick it took it or last got nearer and how far it was
+	then, the match tick it last ran; the spots it gave up, kept until the
+	fire has reached where the surge then next landed */
+	short refuge_spot;
+	long refuge_tick, refuge_seen;
+	real refuge_distance;
+	short dropped_count;
+	real dropped_target;
+	unsigned char dropped[(ROYALE_MAXIMUM_LOOT_SPOTS + 7) / 8];
 };
 
 static struct
@@ -164,6 +184,7 @@ static struct bots_royale_bot *bots_royale_bot(long bot_index)
 		bot->random = bots_royale_mix(0x51ED270BUL * (unsigned long)(bot_index + 1) ^
 			(unsigned long)network_game_get_random_seed());
 		bot->roam_spot = NONE;
+		bot->refuge_spot = NONE;
 	}
 	return bot;
 }
@@ -502,6 +523,150 @@ static void bots_royale_refuge_point(real_point3d const *position, real_point3d 
 	*point = straight;
 }
 
+/* (a Glassed ring's) the loot spot a bot runs to, of those it has not given
+up: the nearest well past where the next surge lands, else one of the few
+farthest ahead of the front, shared out by bot, else the one farthest ahead;
+every spot ahead of the front given up, all are taken back. NONE with no
+spots */
+static short bots_royale_ring_pick(struct bots_royale_bot *bot, long bot_index, real_point3d const *position)
+{
+	struct royale_map_config const *config = bots_royale.config;
+	short index, best, farthest, ahead[BOTS_ROYALE_RING_SHARE];
+	real best_distance, farthest_margin, ahead_margin[BOTS_ROYALE_RING_SHARE];
+	short ahead_count, candidates;
+	short pass;
+
+	for (pass = 0; pass < 2; pass++)
+	{
+		best = NONE;
+		farthest = NONE;
+		best_distance = REAL_MAX;
+		farthest_margin = -REAL_MAX;
+		ahead_count = 0;
+		candidates = 0;
+		for (index = 0; index < config->loot_spot_count; index++)
+		{
+			real_point3d const *spot = &config->loot_spots[index].position;
+			real margin = bots_royale_margin(spot, TRUE);
+			boolean candidate = margin >= BOTS_ROYALE_REFUGE_MARGIN || bots_royale_margin(spot, FALSE) > 0.0f;
+			short place;
+
+			if (candidate)
+				candidates++;
+			if (bot->dropped[index >> 3] & (1 << (index & 7)))
+				continue;
+			if (margin > farthest_margin)
+			{
+				farthest_margin = margin;
+				farthest = index;
+			}
+			if (margin >= BOTS_ROYALE_REFUGE_MARGIN)
+			{
+				real distance = bots_royale_distance2d(spot, position);
+
+				if (distance < best_distance)
+				{
+					best_distance = distance;
+					best = index;
+				}
+			}
+			if (!candidate)
+				continue;
+			/* (the few farthest ahead, in order) */
+			for (place = ahead_count; place > 0 && ahead_margin[place - 1] < margin; place--)
+			{
+				if (place < BOTS_ROYALE_RING_SHARE)
+				{
+					ahead[place] = ahead[place - 1];
+					ahead_margin[place] = ahead_margin[place - 1];
+				}
+			}
+			if (place < BOTS_ROYALE_RING_SHARE)
+			{
+				ahead[place] = index;
+				ahead_margin[place] = margin;
+				if (ahead_count < BOTS_ROYALE_RING_SHARE)
+					ahead_count++;
+			}
+		}
+		if (best != NONE)
+			return best;
+		if (ahead_count > 0)
+			return ahead[bot_index % ahead_count];
+		if (!candidates || !bot->dropped_count)
+			return farthest;
+		/* (every candidate given up: all taken back) */
+		csmemset(bot->dropped, 0, sizeof(bot->dropped));
+		bot->dropped_count = 0;
+	}
+	return farthest;
+}
+
+/* (a Glassed ring's) the loot spot a bot running from the fire runs to: the
+one it runs to already, given up for the next (bots_royale_ring_pick) when
+it has not got nearer to it in a while, or it stands in the sea, short of it */
+static boolean bots_royale_ring_flee(struct bots_royale_bot *bot, long bot_index, long player_index,
+	real_point3d const *position, real_point3d *point)
+{
+	struct royale_map_config const *config = bots_royale.config;
+	long now = royale_match_time();
+	long second = royale_seconds_to_ticks(1.0f);
+	short spot;
+
+	/* (the spots given up taken back once the fire has reached where the
+	surge then next landed) */
+	if (bot->dropped_count && royale_beam_front() >= bot->dropped_target)
+	{
+		csmemset(bot->dropped, 0, sizeof(bot->dropped));
+		bot->dropped_count = 0;
+	}
+	spot = bots_royale_ring_pick(bot, bot_index, position);
+	if (spot == NONE)
+		return FALSE;
+	if (spot == bot->refuge_spot && now - bot->refuge_seen <= second)
+	{
+		real distance = bots_royale_distance2d(&config->loot_spots[spot].position, position);
+		long held = now - bot->refuge_tick;
+		boolean water = position->z < 0.0f && held >= royale_seconds_to_ticks(BOTS_ROYALE_RING_WATER_SECONDS);
+		boolean slow = held >= royale_seconds_to_ticks(BOTS_ROYALE_RING_PROGRESS_SECONDS) &&
+			bot->refuge_distance - distance < BOTS_ROYALE_RING_PROGRESS;
+
+		if (distance <= BOTS_ROYALE_ROAM_REACHED)
+		{
+			/* (there) */
+			bot->refuge_tick = now;
+			bot->refuge_distance = distance;
+		}
+		else if (water || slow)
+		{
+			platform_log("royale bots: player %ld gives up loot spot %d at (%.1f, %.1f, %.1f), %s, %.1f from it, "
+				"match tick %ld", bots_royale_slot(player_index), (int)spot, position->x, position->y, position->z,
+				water ? "in the sea" : "no nearer", distance, now);
+			bot->dropped[spot >> 3] |= (unsigned char)(1 << (spot & 7));
+			bot->dropped_count++;
+			bot->dropped_target = royale_beam_target();
+			spot = bots_royale_ring_pick(bot, bot_index, position);
+			if (spot == NONE)
+				return FALSE;
+			bot->refuge_spot = NONE;
+		}
+		else if (held >= royale_seconds_to_ticks(BOTS_ROYALE_RING_PROGRESS_SECONDS))
+		{
+			bot->refuge_tick = now;
+			bot->refuge_distance = distance;
+		}
+	}
+	if (spot != bot->refuge_spot || now - bot->refuge_seen > second)
+	{
+		bot->refuge_spot = spot;
+		bot->refuge_tick = now;
+		bot->refuge_distance = bots_royale_distance2d(&config->loot_spots[spot].position, position);
+	}
+	bot->refuge_seen = now;
+	*point = config->loot_spots[spot].position;
+	return TRUE;
+}
+
 void bots_royale_goal(long bot_index, long player_index, real_point3d const *position, boolean fighting,
 	long ticks_since_enemy, struct bots_royale_goal *goal)
 {
@@ -512,10 +677,11 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	long ticks_to_move;
 	real_point3d refuge;
 	boolean have_refuge = FALSE;
+	struct bots_royale_bot *bot = bots_royale_bot(bot_index);
 
 	csmemset(goal, 0, sizeof(*goal));
 	goal->decision = _bots_royale_decide_default;
-	if (!royale_active() || !bots_royale.config || !bots_royale_bot(bot_index))
+	if (!royale_active() || !bots_royale.config || !bot)
 		return;
 	csmemset(&view, 0, sizeof(view));
 	view.in_gulag = royale_player_state(player_index) == ROYALE_PLAYER_GULAG;
@@ -528,7 +694,12 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	refuge it would run to takes) */
 	if (royale_beam_shape() == ROYALE_BEAM_RING && view.margin_target < BOTS_ROYALE_MOVE_IN_MARGIN)
 	{
-		bots_royale_refuge_point(position, &refuge);
+		short spot = bots_royale_ring_pick(bot, bot_index, position);
+
+		if (spot != NONE)
+			refuge = bots_royale.config->loot_spots[spot].position;
+		else
+			bots_royale_refuge_point(position, &refuge);
 		have_refuge = TRUE;
 		view.move_in_seconds = bots_royale_ring_move_in_seconds(bots_royale_distance2d(position, &refuge));
 	}
@@ -551,6 +722,12 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	{
 	case _bots_royale_decide_flee_beam:
 	case _bots_royale_decide_move_in:
+		/* (a ring's: a spot it cannot reach given up for another) */
+		if (royale_beam_shape() == ROYALE_BEAM_RING &&
+			bots_royale_ring_flee(bot, bot_index, player_index, position, &goal->point))
+		{
+			break;
+		}
 		if (have_refuge)
 			goal->point = refuge;
 		else
