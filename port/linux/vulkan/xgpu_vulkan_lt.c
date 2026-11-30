@@ -62,8 +62,6 @@ HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray. Render thread alone.
 /* the counts' caps: E2's (the design's diffuse history), the accumulation's */
 #define LT_E2_CAP 64
 #define LT_ACCUMULATE_CAP (1 << 20)
-/* the disk's radius (world units: a lamp's lens, about 3 cm) */
-#define LT_DISK_RADIUS 0.01f
 /* the lamp moved this far in a frame (world units): a jump, the count started again */
 #define LT_JUMP 0.25f
 /* where the parameters start in the draw set's uniforms (lt/e1.frag's) */
@@ -822,7 +820,8 @@ static int lt_light(const unsigned char *cells, const struct xgpu_dynamic_lights
 	memcpy(params->forward, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 2 + 3 * slot), sizeof(float) * 3);
 	memcpy(params->up, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 3 + 3 * slot), sizeof(float) * 3);
 	memcpy(params->left, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 4 + 3 * slot), sizeof(float) * 3);
-	params->forward[3] = LT_DISK_RADIUS;
+	/* (forward.w, its emitter's radius: the list's record's, lt_table) */
+	params->forward[3] = 0.0f;
 	memcpy(params->lamp, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 23), sizeof(float) * 3);
 	/* (lamp.w, its power over its colour taken to linear: the list's record's,
 	lt_table) */
@@ -1888,8 +1887,9 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		const struct xgpu_stream_lt_light *record = lt_record(list, listed, block->position[skip]);
 
 		params->lamp[3] = record ? record->power_scale : 0.0f;
+		params->forward[3] = record ? record->emitter_radius : 0.0f;
 
-		lt_set(t[0], params->lamp[0], params->lamp[1], params->lamp[2], LT_DISK_RADIUS);
+		lt_set(t[0], params->lamp[0], params->lamp[1], params->lamp[2], params->forward[3]);
 		lt_set(t[1], params->forward[0], params->forward[1], params->forward[2], fabsf(params->light[3]));
 		lt_set(t[2], params->up[0], params->up[1], params->up[2], -1.0f);
 		lt_set(t[3], params->left[0], params->left[1], params->left[2], -1.0f);

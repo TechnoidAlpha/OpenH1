@@ -208,7 +208,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, 1.0e-4);
+        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, r2);
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
             vec4 t6 = di_texel(row, 6);

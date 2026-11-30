@@ -208,11 +208,17 @@ energy in a volume is the integral of its energy density, the irradiance
 over the speed of light, u = E / c0, for a point source (its light one way
 at each place). The game's: U = (4 pi / c0) c^2.2 integral_0^r d^2
 A(d / r)^2.2 dd = (4 pi r^3 / c0) c^2.2 J, J = integral_0^1 x^2 A(x)^2.2
-dx. A point source of intensity I (irradiance I / d^2): U = (4 pi / c0) I
-r. So I = r^2 c^2.2 J, its flux 4 pi I, in the pass's unit (the light a
+dx. The pass lights a point source of intensity I as I / d^2 times its
+range window W(d / r) = (1 - (d / r)^4)^2 (lt/e1.frag's range_window: the
+light ends at the game's reach, smoothly), so the energy it holds inside the
+reach is U = (4 pi / c0) I integral_0^r W(d / r) dd = (4 pi / c0) I r w,
+w = integral_0^1 W(x) dx = 1 - 2/5 + 1/9 = 32/45 = 0.711. So I = r^2 c^2.2 J / w: the
+light as the pass draws it holds the game's light's energy, none lost to the
+window. Its flux is 4 pi I, in the pass's unit (the light a
 white surface shows, as the game's: nothing converts). J is the texture's
-own (about 0.02 for the retail one), from the samples d3d8_device.c reads
-of it (lt_lights_inputs.h's falloff), A linear between them.
+own (about 0.024 for the retail one), from the samples d3d8_device.c reads
+of it (lt_lights_inputs.h's falloff), A linear between them; w the
+window's own, integrated here as the pass has it.
 
 A spot: the game's cone ramps its light by the cosine e at the light,
 ramp(e) between its tag's cutoff and falloff cosines (the pass's
@@ -253,6 +259,23 @@ static float lt_reach_energy(struct lt_inputs const *in)
 		sum += part * span / (3.0f * (float)LT_INTEGRAL_STEPS);
 	}
 	return sum;
+}
+
+/* w = integral_0^1 W(x) dx, W the pass's range window (lt/e1.frag's
+range_window, (1 - x^4)^2), Simpson's rule (above) */
+static float lt_window_energy(void)
+{
+	float sum = 0.0f;
+	int step;
+
+	for (step = 0; step <= LT_INTEGRAL_STEPS; step++)
+	{
+		float weight = step == 0 || step == LT_INTEGRAL_STEPS ? 1.0f : (step & 1) ? 4.0f : 2.0f;
+		float x = (float)step / (float)LT_INTEGRAL_STEPS, w = 1.0f - x * x * x * x;
+
+		sum += weight * w * w;
+	}
+	return sum / (3.0f * (float)LT_INTEGRAL_STEPS);
 }
 
 /* the pass's cone ramp (lt/e1.frag's cone_ramp) */
@@ -305,8 +328,9 @@ static float lt_cone_ratio(float inner, float outer)
 }
 
 /* a light's power over its colour taken to linear (c^2.2), once its kind
-is known (above): a panel's 1, a fixture's its cone's R, else r^2 J (a
-spot's times R) */
+is known (above): a panel's 1, a fixture's its cone's R (both physical
+already: their light is their own, the window only where it ends), else
+r^2 J / w (a spot's times R); reach_energy J / w */
 static float lt_power_scale(struct xgpu_stream_lt_light const *light, unsigned int source, float reach_energy)
 {
 	float cone = light->kind == XGPU_LT_LIGHT_SPOT ? lt_cone_ratio(light->cone_inner, light->cone_outer) : 1.0f;
@@ -344,7 +368,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 {
 	long index, game_count = in->game_count, count = in->light_count;
 	int written = 0, flashlights = 0;
-	float reach_energy = lt_reach_energy(in);
+	float reach_energy = lt_reach_energy(in) / lt_window_energy();
 
 	for (index = 0; index < count && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
 	{

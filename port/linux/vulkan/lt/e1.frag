@@ -491,7 +491,8 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     // (the receiver's cosine by its shaded, bump-mapped normal, the guides'; the geometric one decides which side is
     // lit and where the shadow rays start)
     return pow(max(pass.color.rgb * gel, vec3(0.0)), vec3(2.2)) *
-        (pass.lamp.w * max(dot(shaded, l), 0.0) * emitting * window * seen / max(d * d, 1.0e-4));
+        (pass.lamp.w * max(dot(shaded, l), 0.0) * emitting * window * seen /
+        max(d * d, max(pass.forward.w * pass.forward.w, 1.0e-8)));
 }
 
 // ---------- W2: every light
@@ -590,7 +591,7 @@ float light_estimate(int row, vec3 p, vec3 shaded)
 // (lt/indirect.glsl's direct_one)
 float emitter_body(float radius)
 {
-    return max(1.5 * radius, 0.1);
+    return radius;
 }
 
 // a row's light at p with one point of its emitter (xi) and, with shadow, one ray to it: point a sphere (its disk
@@ -630,7 +631,7 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, 1.0e-4);
+        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, r2);
         // (a gel: the cells' cookie, linear, in the light's frame at its half width)
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
