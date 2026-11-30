@@ -3729,32 +3729,73 @@ void players_coop_visit_structure_bsps(
 	return;
 }
 
-/* Everyone back after all died: each where they were at the last checkpoint
-(players_checkpoint_position), then those with no such spot beside the
-others. Players who come back are spawned first, at the level's start. */
+/* Everyone back after all died (or a scripted failure's revert that became
+a respawn): together, as a co-op respawn always is (beside a living
+teammate: players_respawn_network_coop). The team comes back where the
+host's player was at the last checkpoint (players_checkpoint_position; the
+first other player with such a spot where the host's has none), and the
+others beside them; anyone still alive is the one the dead come back beside.
+Each one apart was where they stood at that checkpoint, which in a spread-out
+fight is far from the rest. A player with no room beside the others comes
+back at their own checkpoint spot, else beside any teammate. Players who come
+back are spawned first, at the level's start. */
 void players_respawn_at_checkpoint(
 	void)
 {
 	struct data_iterator iterator;
 	struct player_datum *player;
-	boolean unplaced[NETWORK_GAME_MAXIMUM_PLAYER_COUNT] = { FALSE };
+	boolean spawned[NETWORK_GAME_MAXIMUM_PLAYER_COUNT] = { FALSE };
+	long anchor_unit_index = players_coop_unit_where(players_coop_unit_spawnable);
+	long anchor_player_index = NONE;
 
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->unit_index != NONE || player->quit_out_of_game)
+			continue;
+		player_spawn(iterator.datum_index);
+		spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] = player->unit_index != NONE;
+	}
+	/* (nobody alive: the host's player at their checkpoint spot, else the
+	first who has one) */
+	if (anchor_unit_index == NONE)
+	{
+		data_iterator_new(&iterator, player_data);
+		while ((player = data_iterator_next(&iterator)) != NULL)
+		{
+			if (!spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] ||
+				!players_checkpoint_position(iterator.datum_index))
+			{
+				continue;
+			}
+			if (anchor_player_index == NONE ||
+				(player->local_player_index != NONE && player_get(anchor_player_index)->local_player_index == NONE))
+			{
+				anchor_player_index = iterator.datum_index;
+			}
+		}
+		/* (where they find no room there, everyone comes back as they
+		would without them: below) */
+		if (anchor_player_index != NONE &&
+			player_teleport(anchor_player_index, NONE, players_checkpoint_position(anchor_player_index)))
+		{
+			anchor_unit_index = player_get(anchor_player_index)->unit_index;
+		}
+		else
+			anchor_player_index = NONE;
+	}
 	data_iterator_new(&iterator, player_data);
 	while ((player = data_iterator_next(&iterator)) != NULL)
 	{
 		real_point3d const *position;
 
-		if (player->unit_index != NONE || player->quit_out_of_game)
+		if (!spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] || iterator.datum_index == anchor_player_index ||
+			(anchor_unit_index != NONE && players_coop_respawn_beside(iterator.datum_index, anchor_unit_index)))
+		{
 			continue;
-		player_spawn(iterator.datum_index);
+		}
 		position = players_checkpoint_position(iterator.datum_index);
-		unplaced[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] = player->unit_index != NONE &&
-			!(position && player_teleport(iterator.datum_index, NONE, position));
-	}
-	data_iterator_new(&iterator, player_data);
-	while ((player = data_iterator_next(&iterator)) != NULL)
-	{
-		if (unplaced[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)])
+		if (!(position && player_teleport(iterator.datum_index, NONE, position)))
 			player_place_beside_teammate(iterator.datum_index);
 	}
 	/* port: a revert brings back the saved all_dead, FALSE; this brings no state
