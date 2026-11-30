@@ -232,7 +232,10 @@ def record(args):
             f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}",
             check=False)
     if result.returncode:
-        raise SystemExit("rt2_bench: the recording's run failed:\n" + "\n".join(tail[-12:]))
+        # (goat-rig run's FAIL lines quoted first: a render stream's error, which fails the run though the game
+        # exited 0; the shared recording's part folder is then removed, rt2_bench_hosts.record)
+        failures = [line.strip() for line in tail if line.strip().startswith("FAIL ")]
+        raise SystemExit("rt2_bench: the recording's run failed:\n" + "\n".join(failures + tail[-12:]))
     tree = rt2_scorecard.build_folder(args.build) + (".win" if on_windows else "")
     sha = ssh(rt2_clips.WINDOWS_BUILDER if on_windows else args.host,
               f"git -C ~/goat-rig/builds/{tree} rev-parse --short HEAD")

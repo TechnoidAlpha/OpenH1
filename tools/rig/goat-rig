@@ -519,11 +519,12 @@ def cmd_run(argv):
             if who:
                 die("the machine's owner is playing; not starting:", who, status=3)
             status = play(folder)
-    summary = collect(spec, args.keep)
-    summary.append(f"run {args.label}: {time.monotonic() - started:.0f} s, in {folder}")
+    summary, failed = collect(spec, args.keep)
+    summary.append(f"run {args.label}: {time.monotonic() - started:.0f} s, in {folder}" +
+                   (": FAILED (the render stream's error above)" if failed else ""))
     (folder / "summary.txt").write_text("\n".join(summary) + "\n")
     print("\n".join(summary))
-    sys.exit(status)
+    sys.exit(status or (1 if failed else 0))
 
 
 def free_port():
@@ -709,9 +710,10 @@ def to_png(path):
 
 
 def collect(spec, keep):
-    """logs, pictures (PNG) and video kept per instance; the rest of its folders removed; the summary"""
+    """logs, pictures (PNG) and video kept per instance; the rest of its folders removed; the summary, and whether
+    an instance's log shows a failure that fails the run (failed_signs)"""
     from concurrent.futures import ProcessPoolExecutor
-    lines = []
+    lines, failed = [], False
     for instance in spec["instances"]:
         run = Path(spec["folder"]) / instance["name"]
         result = json.loads((run / "result.json").read_text()) if (run / "result.json").exists() else {}
@@ -753,15 +755,23 @@ def collect(spec, keep):
             lines.append(f"    fatal assert: {line}")
         log = (run / "halo.log").read_text(errors="replace") if (run / "halo.log").exists() else ""
         lines += ["    " + line for line in failure_signs(log, spec.get("menu"))]
+        failed = failed or bool(failed_signs(log))
         lines.append(f"    {run}")
-    return lines
+    return lines, failed
+
+
+def failed_signs(log):
+    """the lines of a game's log that fail its run whatever it exited with: the render stream refused a record
+    (host_render_stream.c's "render stream: record ... error"; it decodes no more, so nothing is drawn from
+    there on while the game plays on)"""
+    return re.findall(r"^.*error: render stream:.*$", log, re.M)
 
 
 def failure_signs(log, menu=False):
     """the known failure signs in a game's halo.log, a few lines: the port's menus refused, pipelines the map's
     preparation missed, each map's preparation (from its shipped or own record, or walked), stalls that are not
     loads; with --menu, whether it stayed on the main menu's scene (the ui map) and nothing else loaded"""
-    lines = []
+    lines = [f"FAIL {line.strip()[:200]}" for line in failed_signs(log)[:3]]
     if "menus: not added" in log:
         lines.append("FAIL menus: not added (the port's menus refused; the game's own are up)")
     elif "bitmaps added to the map's" in log:
@@ -984,7 +994,7 @@ def cmd_bosgame(argv):
         "pictures": pictures, "build_seconds": round(build_seconds), "run_seconds": round(run_seconds),
         "vm_run": found.group(1)}, indent=1))
     print("\n".join(lines), flush=True)
-    sys.exit(0 if exit_text == "0" else 1)
+    sys.exit(0 if exit_text == "0" and not failed_signs(log) else 1)
 
 
 # ---------- fetch, clean, status, remote
