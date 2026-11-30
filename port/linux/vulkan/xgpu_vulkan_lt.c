@@ -242,7 +242,7 @@ _Static_assert(LT_TABLE_TEXELS == XGPU_SPIRV_LT_TABLE_TEXELS && LT_SUN_ROW == XG
 	LT_LAMP_ROW == XGPU_SPIRV_LT_LAMP_ROW && LT_LAMPS == XGPU_SPIRV_LT_LAMPS &&
 	LT_TABLE_ROWS == XGPU_SPIRV_LT_TABLE_ROWS, "the light table as the forward receivers read it (xgpu_spirv.h)");
 #define LT_ONLY_IDS 8
-/* a fill's angular diameter (a sky light this wide or wider: HALO_LT_KIND_SCALE's fill, checking) */
+/* a fill's angular diameter (a sky light this wide or wider: HALO_LT_KIND_OFF's fill, checking) */
 #define LT_FILL_DIAMETER 0.17453293f
 /* a level lit live: the radiosity tool's unit (lt_light_colour.h's
 LT_TOOL_K, 1 / pi; its records carry it; these for HALO_LT_REAL_SKY=1 on a
@@ -337,15 +337,13 @@ static struct
 	/* (the stream's frame, the pre-pass's history[1]: HALO_LT_TABLE_LOG's) */
 	unsigned long ids_frame;
 	/* the settings (read once): HALO_LT_ONLY, _HEROES, _RESTIR, _SUN,
-	_KIND_SCALE, _DROP */
+	_KIND_OFF, _DROP */
 	int settings_read, only, heroes_on, restir_on, sun_on, reuse_on, only_ids, emitter_reservoirs_valid;
 	/* (HALO_LT_MASK's, the workbench's light by term: LT_MASK_*) */
 	int mask;
 	uint32_t only_id[LT_ONLY_IDS];
-	float kind_scale[6];
-	/* (HALO_LT_KIND_SCALE gave the kind's: a level lit live's sky rows
-	(their own real k) scaled only then) */
-	int kind_given[6];
+	/* (HALO_LT_KIND_OFF: the kinds left out, their lights' power none) */
+	int kind_off[6];
 	int drop_kind;
 	uint32_t drop_id;
 	/* the last pass lit its level live by the sky's traced lights, the
@@ -849,7 +847,7 @@ skipped). The suns are the list's directional lights. */
 /* HALO_LT_MASK ("emitters,objects", checking: the workbench's light by term,
 tools/rt2_bench.py terms): the level's light sources (the solved lamps) and
 the objects' own lamps left out of the pass and its bounce, by their counts
-in the pass's uniforms; the table's lights are HALO_LT_KIND_SCALE's, the
+in the pass's uniforms; the table's lights are HALO_LT_KIND_OFF's, the
 flashlight HALO_LT_DROP's */
 enum
 {
@@ -857,9 +855,10 @@ enum
 	LT_MASK_OBJECTS = 2,
 };
 
-/* HALO_LT_KIND_SCALE's kinds (a sun's "sun", a wide sky light's "fill", a
-level lit live's outdoor ambient dome "dome"; a level lit live's sky rows
-carry their own real k, scaled by the kind's only where it is given) */
+/* HALO_LT_KIND_OFF's kinds (checking, the workbench's terms: the kinds named,
+by commas, left out of the pass; a sun's "sun", a wide sky light's "fill", a
+level lit live's outdoor ambient dome "dome"). It isolates a kind's light;
+it scales nothing: every light's power is its record's */
 #define LT_KINDS_SCALED 6
 #define LT_KIND_SCALE_DOME 5
 static const char *const lt_kind_names[LT_KINDS_SCALED] = { "point", "spot", "panel", "sun", "fill", "dome" };
@@ -943,28 +942,13 @@ static void lt_settings(void)
 				on ? "on" : "off (HALO_LT_DI=old, comparing)");
 		lt.di_on = on;
 	}
+	given = getenv("HALO_LT_KIND_OFF");
 	for (kind = 0; kind < LT_KINDS_SCALED; kind++)
 	{
-		lt.kind_scale[kind] = -1.0f;
-		lt.kind_given[kind] = 0;
-	}
-	given = getenv("HALO_LT_KIND_SCALE");
-	while (given && *given)
-	{
-		for (kind = 0; kind < LT_KINDS_SCALED; kind++)
-		{
-			size_t length = strlen(lt_kind_names[kind]);
+		const char *at = given ? strstr(given, lt_kind_names[kind]) : NULL;
+		size_t length = strlen(lt_kind_names[kind]);
 
-			if (!strncmp(given, lt_kind_names[kind], length) && given[length] == '=')
-			{
-				lt.kind_scale[kind] = (float)atof(given + length + 1);
-				lt.kind_given[kind] = 1;
-				break;
-			}
-		}
-		given = strchr(given, ',');
-		if (given)
-			given++;
+		lt.kind_off[kind] = at && (at == given || at[-1] == ',') && (at[length] == ',' || !at[length]);
 	}
 	given = getenv("HALO_LT_MASK");
 	lt.mask = (given && strstr(given, "emitters") ? LT_MASK_EMITTERS : 0) |
@@ -982,11 +966,10 @@ static void lt_settings(void)
 	for (kind = 0; kind < 3; kind++)
 		if (given && !strcmp(given, lt_kind_names[kind]))
 			lt.drop_kind = kind;
-	if (lt.only || !lt.heroes_on || !lt.restir_on || !lt.sun_on || getenv("HALO_LT_KIND_SCALE") || lt.drop_kind != -2)
-		host_logf(HOST_LOG_WARN, "vulkan: light transport: only %d, heroes %d, ReSTIR %d, sun %d, kind scales %g %g %g "
-			"%g %g %g, drop %d (checking)", lt.only, lt.heroes_on, lt.restir_on, lt.sun_on, (double)lt.kind_scale[0],
-			(double)lt.kind_scale[1], (double)lt.kind_scale[2], (double)lt.kind_scale[3], (double)lt.kind_scale[4],
-			(double)lt.kind_scale[5], lt.drop_kind);
+	if (lt.only || !lt.heroes_on || !lt.restir_on || !lt.sun_on || getenv("HALO_LT_KIND_OFF") || lt.drop_kind != -2)
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: only %d, heroes %d, ReSTIR %d, sun %d, kinds off %d %d %d "
+			"%d %d %d, drop %d (checking)", lt.only, lt.heroes_on, lt.restir_on, lt.sun_on, lt.kind_off[0],
+			lt.kind_off[1], lt.kind_off[2], lt.kind_off[3], lt.kind_off[4], lt.kind_off[5], lt.drop_kind);
 }
 
 /* (HALO_LT_TABLE_LOG: each row's record's flags this frame, its object's
@@ -1014,15 +997,14 @@ static const struct xgpu_stream_lt_light *lt_record(const struct xgpu_stream_lt_
 }
 
 /* a record's power as the pass uses it: the record's own, its flux from the
-game's light worked out once by the list (lt_lights_build.c); times
-HALO_LT_KIND_SCALE's for its kind where given (checking) */
+game's light worked out once by the list (lt_lights_build.c); none where
+HALO_LT_KIND_OFF leaves its kind out (checking) */
 static void lt_power(const struct xgpu_stream_lt_light *light, int kind, float power[3])
 {
 	int channel;
-	float k = lt.kind_given[kind] ? lt.kind_scale[kind] : 1.0f;
 
 	for (channel = 0; channel < 3; channel++)
-		power[channel] = light->power[channel] * k;
+		power[channel] = lt.kind_off[kind] ? 0.0f : light->power[channel];
 }
 
 static void lt_set(float texel[4], float x, float y, float z, float w)
@@ -1821,9 +1803,9 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			lt_set(t[4], block->color[row][0], block->color[row][1], block->color[row][2], 0.0f);
 			/* (no id: its row's, for the cache's light-id hash) */
 			t[7][0] = (float)(0x80000u | (unsigned)row);
-			if (lt.kind_scale[kind] >= 0.0f)
+			if (lt.kind_off[kind])
 				for (index = 0; index < 3; index++)
-					t[4][index] *= lt.kind_scale[kind];
+					t[4][index] = 0.0f;
 			lt_set(t[5], 0.0f, -1.0f, 0.0f, 0.0f);
 		}
 		t[4][3] = (float)kind;
@@ -1842,11 +1824,11 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		light, lt_lights.c's real k), the dome among them) */
 		if (light->flags & XGPU_LT_LIGHT_REAL_SKY)
 		{
-			/* (HALO_LT_KIND_SCALE's sun, fill or dome where given, checking:
-			the workbench's terms) */
+			/* (HALO_LT_KIND_OFF's sun, fill or dome, checking: the
+			workbench's terms) */
 			int kind = light->flags & XGPU_LT_LIGHT_SKY_DOME ? LT_KIND_SCALE_DOME :
 				light->angular_diameter >= LT_FILL_DIAMETER ? 4 : 3;
-			float k = lt.kind_given[kind] ? lt.kind_scale[kind] : 1.0f;
+			float k = lt.kind_off[kind] ? 0.0f : 1.0f;
 
 			lt_set(t[4], light->power[0] * k, light->power[1] * k, light->power[2] * k, 0.0f);
 			real = 1;
@@ -1882,9 +1864,9 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 
 		if (given)
 			sscanf(given, "%f,%f,%f", &dome[0], &dome[1], &dome[2]);
-		if (lt.kind_given[LT_KIND_SCALE_DOME])
+		if (lt.kind_off[LT_KIND_SCALE_DOME])
 			for (index = 0; index < 3; index++)
-				dome[index] *= lt.kind_scale[LT_KIND_SCALE_DOME];
+				dome[index] = 0.0f;
 		lt_set(t[1], 0.0f, 0.0f, 1.0f, 0.0f);
 		lt_set(t[2], 1.0f, 0.0f, 0.0f, -1.0f);
 		lt_set(t[3], 0.0f, 1.0f, 0.0f, -1.0f);
