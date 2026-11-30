@@ -1657,6 +1657,8 @@ static struct
 	struct xgpu_vulkan_image *lt_grid;
 	/* forward glass's own reflections (xgpu_vulkan_lt_glass_set) */
 	struct xgpu_vulkan_image *lt_glass;
+	/* the sky map (xgpu_vulkan_lt_sky_set) */
+	struct xgpu_vulkan_image *lt_sky;
 	uint64_t occlusion_serial, occlusion_world_number;
 	/* the window's display (any thread, atomic: HDR on, its SDR white's
 	and its headroom's bits, and whether they changed since the render
@@ -7829,9 +7831,9 @@ submission, else one written now */
 static VkDescriptorSet occlusion_set(void)
 {
 	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
-	VkDescriptorImageInfo lt_table_image, lt_grid_image, lt_glass_image;
+	VkDescriptorImageInfo lt_table_image, lt_grid_image, lt_glass_image, lt_sky_image;
 	VkDescriptorBufferInfo block;
-	VkWriteDescriptorSet writes[12];
+	VkWriteDescriptorSet writes[13];
 	VkWriteDescriptorSetAccelerationStructureKHR scene_write;
 	VkAccelerationStructureKHR scene = VK_NULL_HANDLE;
 	struct xgpu_vulkan_image *field = xgpu_vulkan_world_ao_field_image();
@@ -7844,13 +7846,14 @@ static VkDescriptorSet occlusion_set(void)
 	struct xgpu_vulkan_image *lt_table = vk.lt_table && vk.lt_table->sampled ? vk.lt_table : bounce;
 	struct xgpu_vulkan_image *lt_grid = vk.lt_grid && vk.lt_grid->sampled ? vk.lt_grid : vk.rt_bounce_stand_in;
 	struct xgpu_vulkan_image *lt_glass = vk.lt_glass && vk.lt_glass->sampled ? vk.lt_glass : vk.rt_bounce_stand_in;
+	struct xgpu_vulkan_image *lt_sky = vk.lt_sky && vk.lt_sky->sampled ? vk.lt_sky : vk.rt_bounce_stand_in;
 	uint64_t serial = vk.serial;
 	int index;
 
 	if (!field || !field->sampled || !table || !table->sampled || !scenery || !scenery->sampled ||
 		!objects || !objects->sampled || !pixels || !pixels->sampled || !shadows || !shadows->sampled ||
 		!bounce || !bounce->sampled || !lt_grid || !lt_grid->sampled || !lt_glass || !lt_glass->sampled ||
-		!vk.occlusion_layout)
+		!lt_sky || !lt_sky->sampled || !vk.occlusion_layout)
 		return VK_NULL_HANDLE;
 	/* (display.ambient_occlusion "world"'s block in this submission's ring) */
 	if (!xgpu_vulkan_world_ao_block(serial, &block))
@@ -7873,6 +7876,7 @@ static VkDescriptorSet occlusion_set(void)
 	lt_table->used = vk.serial;
 	lt_grid->used = vk.serial;
 	lt_glass->used = vk.serial;
+	lt_sky->used = vk.serial;
 	if (vk.occlusion_set && vk.occlusion_serial == vk.serial && vk.occlusion_world_number == xgpu_vulkan_world_ao_number())
 		return vk.occlusion_set;
 	vk.occlusion_set = set_allocate(vk.occlusion_layout);
@@ -7902,8 +7906,10 @@ static VkDescriptorSet occlusion_set(void)
 	lt_grid_image.imageView = lt_grid->sampled;
 	lt_glass_image = field_image;
 	lt_glass_image.imageView = lt_glass->sampled;
+	lt_sky_image = field_image;
+	lt_sky_image.imageView = lt_sky->sampled;
 	memset(writes, 0, sizeof(writes));
-	for (index = 0; index < 11; index++)
+	for (index = 0; index < 12; index++)
 	{
 		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[index].dstSet = vk.occlusion_set;
@@ -7933,20 +7939,22 @@ static VkDescriptorSet occlusion_set(void)
 	writes[9].pImageInfo = &lt_grid_image;
 	writes[10].dstBinding = XGPU_VULKAN_BINDING_LT_GLASS;
 	writes[10].pImageInfo = &lt_glass_image;
+	writes[11].dstBinding = XGPU_VULKAN_BINDING_LT_SKY;
+	writes[11].pImageInfo = &lt_sky_image;
 	if (scene)
 	{
 		memset(&scene_write, 0, sizeof(scene_write));
 		scene_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
 		scene_write.accelerationStructureCount = 1;
 		scene_write.pAccelerationStructures = &scene;
-		writes[11].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[11].pNext = &scene_write;
-		writes[11].dstSet = vk.occlusion_set;
-		writes[11].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		writes[11].descriptorCount = 1;
-		writes[11].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		writes[12].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[12].pNext = &scene_write;
+		writes[12].dstSet = vk.occlusion_set;
+		writes[12].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		writes[12].descriptorCount = 1;
+		writes[12].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 	}
-	vkUpdateDescriptorSets(vk.device, scene ? 12 : 11, writes, 0, NULL);
+	vkUpdateDescriptorSets(vk.device, scene ? 13 : 12, writes, 0, NULL);
 	return vk.occlusion_set;
 }
 
@@ -8010,6 +8018,14 @@ void xgpu_vulkan_lt_glass_set(struct xgpu_vulkan_image *image)
 	if (vk.lt_glass == image)
 		return;
 	vk.lt_glass = image;
+	xgpu_vulkan_world_ao_touch();
+}
+
+void xgpu_vulkan_lt_sky_set(struct xgpu_vulkan_image *image)
+{
+	if (vk.lt_sky == image)
+		return;
+	vk.lt_sky = image;
 	xgpu_vulkan_world_ao_touch();
 }
 
@@ -13497,7 +13513,7 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 
 static int layouts_make(void)
 {
-	VkDescriptorSetLayoutBinding draw[6], textures[12];
+	VkDescriptorSetLayoutBinding draw[6], textures[13];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkPipelineLayoutCreateInfo layout;
 	VkDescriptorSetLayout sets[5];
@@ -13626,18 +13642,21 @@ static int layouts_make(void)
 	/* (and forward glass's own reflections) */
 	textures[10] = textures[5];
 	textures[10].binding = XGPU_VULKAN_BINDING_LT_GLASS;
+	/* (and the sky map, the visible sky's light) */
+	textures[11] = textures[5];
+	textures[11].binding = XGPU_VULKAN_BINDING_LT_SKY;
 	info.flags = 0;
-	info.bindingCount = 11;
+	info.bindingCount = 12;
 	/* (and display.ambient_occlusion "ray_traced"'s scene, where the device
 	has ray queries) */
 	if (vk.capabilities.ray_queries)
 	{
-		textures[11].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		textures[11].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		textures[11].descriptorCount = 1;
-		textures[11].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-		textures[11].pImmutableSamplers = NULL;
-		info.bindingCount = 12;
+		textures[12].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		textures[12].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		textures[12].descriptorCount = 1;
+		textures[12].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		textures[12].pImmutableSamplers = NULL;
+		info.bindingCount = 13;
 	}
 	info.pBindings = textures;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.occlusion_layout), "vkCreateDescriptorSetLayout"))

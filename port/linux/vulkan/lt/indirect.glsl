@@ -934,38 +934,19 @@ vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
-// the sky a reflection's ray sees where it leaves the scene (linear radiance along -l): the light pass's own sky, the
-// rows as the pass models them. The dome (a row wider than DOME_DIAMETER: the whole sky) is dome_radiance(), what a
-// bounce's ray that leaves the scene returns (cache_vertex). A sun or fill row is a uniform disk of its angular
-// diameter (texel 5 w) whose irradiance at its axis is texel 4 (suns_at samples it uniformly over that cone): its
-// radiance inside the disk E / omega, omega = 2 pi (1 - cos(diameter / 2)). Each weighed by multiple importance
-// sampling against the reflection estimator's own light sampling of it (the balance heuristic, Veach 1997): the
-// lobe's ray (BSDF sampling, pdf p_b) and the lights' shine (direct_specular, pdf p_l). The shine takes the rows
-// narrower than SUN_SPEC_WIDEST over the whole lobe (its analytic convolution, widened by the sun's width: p_l is all
-// of the row's light), so the ray's weight there is 0, a mirror's too; it never samples the dome or a wider row
-// (p_l = 0), so the ray's weight there is p_b / (p_b + 0) = 1 at every roughness. Open: the ray from origin along l
-// meets nothing to SUN_REACH (the sky is past any BSP)
+// the sky a reflection's ray sees where it leaves the scene (linear radiance along -l): the sky the game draws, the
+// sky map's radiance along l (lt/sky.glsl's sky_radiance: the sky model's draws captured about the camera,
+// xgpu_vulkan_lt_sky.c), as a mirror shows it: its clouds, the ring, the moon. Not the sky tag's dome and fills,
+// which stay the scene's sky LIGHT (the lightmap tool's, which the bake measures: the drawn sky is not the light it
+// lit by), only what the eye sees along the ray. Weighed by multiple importance sampling against the reflection
+// estimator's own light sampling (the balance heuristic, Veach 1997: the lobe's ray, BSDF sampling, and the lights'
+// shine, direct_specular): the shine samples only the sun rows narrower than SUN_SPEC_WIDEST, never the map, so the
+// ray's weight on the map is p_b / (p_b + 0) = 1 at every roughness, a mirror's too. (The sun the sky draws is a
+// disk of at most 1, not the sun's light, which is the shine's.) Open: the ray from origin along l meets nothing to
+// SUN_REACH (the sky is past any BSP)
 vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
 {
-    vec3 sky = vec3(0.0);
-    for (int s = 0; s < pass.lights.y; s++)
-    {
-        int row = SUN_ROW + s;
-        vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
-        if (t4.w < 0.0)
-            continue;
-        // (the dome: the whole sky)
-        if (t5.w > DOME_DIAMETER)
-        {
-            sky += t4.rgb;
-            continue;
-        }
-        // (the shine's rows: their light the shine's alone, the ray's weight 0)
-        float half_cos = cos(0.5 * t5.w);
-        if (t5.w < SUN_SPEC_WIDEST || dot(l, t1.xyz) < half_cos)
-            continue;
-        sky += t4.rgb / (6.2831853 * max(1.0 - half_cos, 1.0e-6));
-    }
+    vec3 sky = sky_radiance(l);
     if (dot(sky, sky) <= 0.0)
         return vec3(0.0);
     return sky * visible_by(origin, l, SUN_REACH, -1, 0xffffffffu, mask);

@@ -647,6 +647,29 @@ static struct
 	int32_t corners[4];
 } glass;
 
+/* The visible sky as a reflection sees it, with the light pass (lt/sky.frag,
+xgpu_vulkan_lt_sky.c): each draw of the sky (the game's category
+_rasterizer_profile_model_sky: render_sky.c's model, about the camera) is
+drawn again into the six faces of a cube about the camera, side by side in
+atlas (3 x 2 faces of SKY_FACE texels, the window's colour format, over
+its own depth). Each face is the draw's own pipeline, textures and
+uniforms; only its view (c[-96] to c[-93]) is the face's: the game's view
+turned to the face's axes, its clip depth row the game's (sky_face_views).
+Cleared at a frame's first sky draw (frame counts the frames, cleared_frame
+the last one cleared). basis: each face's right, up and forward in the world (the kernel
+looks a direction up by them) */
+#define SKY_FACE 512
+/* (rasterizer.h's _rasterizer_profile_model_sky: CATEGORY's value) */
+#define SKY_CATEGORY 1u
+static struct
+{
+	struct xgpu_vulkan_image *atlas, *depth;
+	int capturing, said;
+	uint32_t category;
+	unsigned long frame, cleared_frame;
+	float basis[6][3][3];
+} sky = { .category = XGPU_STREAM_CATEGORY_NONE };
+
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
 has come (the previous registers kept from then on); a window's objects
 drawing their motion (objects) into the objects' image (RGBA32F: the
@@ -1070,6 +1093,12 @@ static void targets_bind(void)
 	if (glass.drawing && glass.layer && !stream.preparing)
 	{
 		xgpu_vulkan_set_target_views(glass.layer, depth_image, 0, 1);
+		return;
+	}
+	/* (the sky's faces: sky_capture) */
+	if (sky.capturing)
+	{
+		xgpu_vulkan_set_target_views(sky.atlas, sky.depth, 0, 1);
 		return;
 	}
 
@@ -2900,7 +2929,7 @@ static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
 and, the bound pipeline's, with its variant that writes it (motion.entries') */
 static int draw_motion_drawn(void)
 {
-	return (motion.objects && !prepass.drawing && !stream.preparing && xgpu_vulkan_motion_bound()) ||
+	return (motion.objects && !prepass.drawing && !stream.preparing && !sky.capturing && xgpu_vulkan_motion_bound()) ||
 		motion.prepare_variant;
 }
 
@@ -3027,6 +3056,12 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	pipeline.view_mask = stream.views > 1 ? (uint8_t)((1u << stream.views) - 1) : 0;
 	if (target_image(stream.color))
 		pipeline.color_format = xgpu_vulkan_image_description(target_image(stream.color))->format;
+	/* (the sky's faces: one view, one sample, the window's format) */
+	if (sky.capturing)
+	{
+		pipeline.view_mask = 0;
+		pipeline.samples = 1;
+	}
 	/* (display.hdr: the target's half floats read where it is drawn) */
 	pipeline.color_read = pipeline.color_format == XGPU_VULKAN_FORMAT_RGBA16F && stream.capabilities.color_read &&
 		XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr);
@@ -3648,6 +3683,7 @@ static void compose_unlit(void)
 static int material_draw(const struct draw_input *input);
 static void material_illumination_check(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
+static void sky_capture(const struct draw_input *input);
 
 static void draw_input(const struct draw_input *input)
 {
@@ -3711,6 +3747,7 @@ static void draw_input(const struct draw_input *input)
 	}
 	compose_unlit();
 	draw_walk(input);
+	sky_capture(input);
 }
 
 /* (M3) a map's preparation, with the light pass: a model's draw the
@@ -3893,6 +3930,201 @@ static void glass_trace(const struct draw_input *input)
 			"(pipeline %u first)", (unsigned)stream.pipeline_id);
 	}
 	targets_bind();
+}
+
+/* a face's view (sky_capture): the game's (c[-96] to c[-93], rows x, y, z
+and w of its world to clip) taken apart into its camera, its axes and its
+clip depth's row, and put together again about the face's axes. The face's
+x and y rows are its right and up at the game's w scale, so that x / w and
+y / w are the face's tangents; its z row the game's as a function of w, so
+the depth test and range are the game's. Each face's axes have the game's
+handedness (its triangles' winding, so its culling, the game's). 0 where
+the view has no camera (no perspective) */
+static int sky_face_views(const float game[4][4], float faces[6][4][4], float basis[6][3][3])
+{
+	static const float forwards[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 },
+		{ 0, 0, -1 } };
+	double w[3], x[3], y[3], camera[3], scale, determinant, alpha, beta, handed, length, along;
+	int axis, face;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		w[axis] = game[3][axis];
+		x[axis] = game[0][axis];
+		y[axis] = game[1][axis];
+	}
+	scale = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+	if (!(scale > 0.0))
+		return 0;
+	/* (the camera: where clip x, y and w are 0) */
+	determinant = x[0] * (y[1] * w[2] - y[2] * w[1]) - x[1] * (y[0] * w[2] - y[2] * w[0]) +
+		x[2] * (y[0] * w[1] - y[1] * w[0]);
+	if (fabs(determinant) < 1.0e-12)
+		return 0;
+	{
+		double b[3] = { -game[0][3], -game[1][3], -game[3][3] };
+
+		camera[0] = (b[0] * (y[1] * w[2] - y[2] * w[1]) - x[1] * (b[1] * w[2] - y[2] * b[2]) +
+			x[2] * (b[1] * w[1] - y[1] * b[2])) / determinant;
+		camera[1] = (x[0] * (b[1] * w[2] - y[2] * b[2]) - b[0] * (y[0] * w[2] - y[2] * w[0]) +
+			x[2] * (y[0] * b[2] - b[1] * w[0])) / determinant;
+		camera[2] = (x[0] * (y[1] * b[2] - b[1] * w[1]) - x[1] * (y[0] * b[2] - b[1] * w[0]) +
+			b[0] * (y[0] * w[1] - y[1] * w[0])) / determinant;
+	}
+	/* (the axes: forward w's, right x's less its forward share, up y's less
+	both: a jittered or off-centre projection's forward shares dropped) */
+	for (axis = 0; axis < 3; axis++)
+		w[axis] /= scale;
+	along = x[0] * w[0] + x[1] * w[1] + x[2] * w[2];
+	for (axis = 0; axis < 3; axis++)
+		x[axis] -= along * w[axis];
+	length = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+	if (!(length > 0.0))
+		return 0;
+	for (axis = 0; axis < 3; axis++)
+		x[axis] /= length;
+	along = y[0] * w[0] + y[1] * w[1] + y[2] * w[2];
+	for (axis = 0; axis < 3; axis++)
+		y[axis] -= along * w[axis];
+	along = y[0] * x[0] + y[1] * x[1] + y[2] * x[2];
+	for (axis = 0; axis < 3; axis++)
+		y[axis] -= along * x[axis];
+	length = sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+	if (!(length > 0.0))
+		return 0;
+	for (axis = 0; axis < 3; axis++)
+		y[axis] /= length;
+	/* (right . (up x forward): the game's handedness) */
+	handed = x[0] * (y[1] * w[2] - y[2] * w[1]) + x[1] * (y[2] * w[0] - y[0] * w[2]) + x[2] * (y[0] * w[1] - y[1] * w[0]);
+	handed = handed < 0.0 ? -1.0 : 1.0;
+	/* (clip z = alpha w + beta) */
+	alpha = (game[2][0] * game[3][0] + game[2][1] * game[3][1] + game[2][2] * game[3][2]) / (scale * scale);
+	beta = game[2][3] - alpha * game[3][3];
+	for (face = 0; face < 6; face++)
+	{
+		const float *f = forwards[face];
+		float u[3], r[3];
+		float const *rows[3];
+		int row;
+
+		/* (up: +z, or +x for the faces along z) */
+		u[0] = face >= 4 ? 1.0f : 0.0f;
+		u[1] = 0.0f;
+		u[2] = face >= 4 ? 0.0f : 1.0f;
+		r[0] = (float)(handed * (u[1] * f[2] - u[2] * f[1]));
+		r[1] = (float)(handed * (u[2] * f[0] - u[0] * f[2]));
+		r[2] = (float)(handed * (u[0] * f[1] - u[1] * f[0]));
+		rows[0] = r;
+		rows[1] = u;
+		rows[2] = f;
+		for (row = 0; row < 3; row++)
+		{
+			const float *v = rows[row];
+			int to = row == 2 ? 3 : row;
+
+			faces[face][to][0] = (float)(scale * v[0]);
+			faces[face][to][1] = (float)(scale * v[1]);
+			faces[face][to][2] = (float)(scale * v[2]);
+			faces[face][to][3] = (float)(-scale * (v[0] * camera[0] + v[1] * camera[1] + v[2] * camera[2]));
+			memcpy(basis[face][row], v, sizeof(basis[face][row]));
+		}
+		for (axis = 0; axis < 4; axis++)
+			faces[face][2][axis] = (float)(alpha * faces[face][3][axis]);
+		faces[face][2][3] += (float)beta;
+	}
+	return 1;
+}
+
+/* a draw of the sky, with the light pass: drawn again into the six faces
+of the sky's atlas (the struct sky above). The game's view restored after,
+as its registers were */
+static void sky_capture(const struct draw_input *input)
+{
+	struct xgpu_vulkan_dynamic_state dynamic = stream.dynamic;
+	struct stream_target *color = target_get(stream.color), *depth = target_get(stream.depth);
+	float game[4][4], faces[6][4][4], basis[6][3][3];
+	uint8_t format, depth_format;
+	int face;
+
+	if (sky.category != SKY_CATEGORY || !xgpu_vulkan_lt_mode() || prepass.active ||
+		!stream.pipeline_id || !stream.definition || !color || !color->image || !depth || !depth->image)
+		return;
+	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)
+	{
+		if (!sky.said)
+			host_logf(HOST_LOG_ERROR, "vulkan: the sky map: a multisampled or multiview window, not drawn");
+		sky.said = 1;
+		return;
+	}
+	memcpy(game, stream.constants[0], sizeof(game));
+	if (!sky_face_views((const float (*)[4])game, faces, basis))
+		return;
+	format = xgpu_vulkan_image_description(color->image)->format;
+	depth_format = xgpu_vulkan_image_description(depth->image)->format;
+	if (!sky.atlas || xgpu_vulkan_image_description(sky.atlas)->format != format ||
+		xgpu_vulkan_image_description(sky.depth)->format != depth_format)
+	{
+		struct xgpu_vulkan_image_description description;
+
+		xgpu_vulkan_lt_sky_atlas(NULL, NULL);
+		xgpu_vulkan_image_destroy(sky.atlas);
+		xgpu_vulkan_image_destroy(sky.depth);
+		memset(&description, 0, sizeof(description));
+		description.type = XGPU_VULKAN_IMAGE_2D;
+		description.format = format;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+		if (description.format == XGPU_VULKAN_FORMAT_RGBA16F)
+			description.usage |= XGPU_VULKAN_USAGE_INPUT;
+		description.width = 3 * SKY_FACE;
+		description.height = 2 * SKY_FACE;
+		description.depth_or_layers = 1;
+		description.levels = 1;
+		sky.atlas = xgpu_vulkan_image_create(&description);
+		description.format = depth_format;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+		sky.depth = xgpu_vulkan_image_create(&description);
+		sky.cleared_frame = 0;
+		if (!sky.atlas || !sky.depth)
+		{
+			xgpu_vulkan_fail("the sky map: its faces' images cannot be made");
+			return;
+		}
+	}
+	sky.capturing = 1;
+	if (!stream.preparing)
+	{
+		targets_bind();
+		if (sky.cleared_frame != sky.frame + 1)
+		{
+			static const float black[4];
+			int32_t whole[1][4] = { { 0, 0, 3 * SKY_FACE, 2 * SKY_FACE } };
+
+			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+				XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL, black, 1.0f, 0);
+			sky.cleared_frame = sky.frame + 1;
+		}
+	}
+	stream.world_now = !stream.preparing;
+	for (face = 0; face < (stream.preparing ? 1 : 6); face++)
+	{
+		memcpy(stream.constants[0], faces[face], sizeof(faces[face]));
+		stream.constants_changed[0] |= 15u;
+		stream.dynamic.viewport[0] = stream.dynamic.scissor[0] = (face % 3) * SKY_FACE;
+		stream.dynamic.viewport[1] = stream.dynamic.scissor[1] = (face / 3) * SKY_FACE;
+		stream.dynamic.viewport[2] = stream.dynamic.scissor[2] = SKY_FACE;
+		stream.dynamic.viewport[3] = stream.dynamic.scissor[3] = SKY_FACE;
+		(void)draw_pipeline(input, 0);
+	}
+	stream.world_now = 0;
+	memcpy(stream.constants[0], game, sizeof(game));
+	stream.constants_changed[0] |= 15u;
+	stream.dynamic = dynamic;
+	sky.capturing = 0;
+	if (stream.preparing)
+		return;
+	targets_bind();
+	memcpy(sky.basis, basis, sizeof(sky.basis));
+	xgpu_vulkan_lt_sky_atlas(sky.atlas, (const float (*)[3][3])sky.basis);
 }
 
 /* a draw of the surfaces' walk, or another outside the pre-pass */
@@ -6927,6 +7159,7 @@ static void stream_pass_times(void *context, uint32_t frames)
 static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
+	sky.category = category;
 	xgpu_vulkan_pass_category(category);
 }
 
@@ -7086,6 +7319,7 @@ static void stream_frame_end(void *context)
 	(void)context;
 	world_make_some();
 	prepass.twins_made = 0;
+	sky.frame++;
 	xgpu_vulkan_pass_owner(PASS_OWNER_MSAA_RESOLVE);
 	target_resolve(back_buffer);
 	/* (debug.pass_times: the frame's composition, encoding and present) */
