@@ -1745,6 +1745,45 @@ static void lt_object_lamp_halves(int count)
 /* the frame's light table into lt.texels (and the GPU's), its rows' and
 suns' counts into params; skip: the view's shadowed flashlight's index in
 the block (-1 none), E1's own */
+/* the fog's reference light (lt/fog.glsl's fog_step_colour): the
+open-air, unshadowed e0 the sky's own lights give, in the pass's units,
+from the list's records as the pass's sun rows take them
+(lt_lights_build.c's powers, the k of each kind there: one definition).
+Halo's fog colour is a lit colour (the sky tags' fog colours track their
+own maps' light): the colour of open air in that light. So a step scatters
+the colour x (its own e0 / this): relative light, not an albedo. The
+ratio colour / this tops 1 on several maps (b30's blue 1.5, b40 2.1): the
+air is also lit by the visible sky (a blue sky makes blue haze), which the
+tag's lights here leave out, so it is not clamped. A sun's or a fill's row lights a
+plane by its power x the cosine at its axis (lt/indirect.glsl's
+suns_rows), so over every normal its e0 is power / 4; the dome is a
+radiance, over the open sky's hemisphere above a point in the air e0 =
+power / 2 (the mean over normals of (1 + n.z) / 2). Taken before the
+workbench's kinds are turned off, so the medium stays the same. The rows'
+first LT_SUNS only, as the pass has them; zero where the level is not lit
+live (the shader then reads the colour as lit by e0 = 1, as before) */
+static void lt_fog_sky(const struct xgpu_stream_lt_light *list, int listed)
+{
+	float e0[3] = { 0.0f, 0.0f, 0.0f };
+	int index, suns = 0, channel;
+
+	for (index = 0; index < listed && suns < LT_SUNS; index++)
+	{
+		const struct xgpu_stream_lt_light *light = &list[index];
+		float share;
+
+		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT))
+			continue;
+		suns++;
+		if (!(light->flags & XGPU_LT_LIGHT_REAL_SKY))
+			continue;
+		share = light->flags & XGPU_LT_LIGHT_SKY_DOME ? 0.5f : 0.25f;
+		for (channel = 0; channel < 3; channel++)
+			e0[channel] += light->power[channel] * share;
+	}
+	xgpu_vulkan_lt_fog_sky(e0);
+}
+
 static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_lights_block *block, int skip,
 	struct lt_params *params)
 {
@@ -1871,6 +1910,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		}
 		t[4][3] = (float)kind;
 	}
+	lt_fog_sky(list, listed);
 	for (index = 0; index < listed && suns < LT_SUNS && lt.sun_on && lt.only != 3; index++)
 	{
 		const struct xgpu_stream_lt_light *light = &list[index];

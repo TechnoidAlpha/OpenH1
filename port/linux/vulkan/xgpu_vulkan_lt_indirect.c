@@ -138,7 +138,7 @@ history (a light that comes or goes starts it again by the light-id hash
 all the same, lt/indirect.glsl) */
 #define INDIRECT_BOUNCE_CAP_LIVE 128
 
-_Static_assert(INDIRECT_PARAMS_OFFSET + 64 <= 192 * 16, "the parameters within the uniforms");
+_Static_assert(INDIRECT_PARAMS_OFFSET + 80 <= 192 * 16, "the parameters within the uniforms");
 
 /* the kernel's parts (lt/indirect.glsl's LT_PART_*, tools/vulkan_lt_shaders.py's
 e1_indirect_<part>.frag): each mode that light hits its own kernel, the rest
@@ -205,6 +205,9 @@ static struct
 	the stream sends it) */
 	float fog_recorded[3][4];
 	int fog_record;
+	/* (the open-air e0 of the sky's own lights, the fog colour's reference
+	light: xgpu_vulkan_lt_fog_sky) */
+	float fog_sky[4];
 	/* the denoisers' guides (xgpu_vulkan_lt.h; xgpu_vulkan_lt_indirect.h's
 	order: the bounce's, the reflections' direct and indirect), the ones
 	this frame drew */
@@ -747,6 +750,8 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 		INDIRECT_CACHE_ON : 0);
 	memcpy(bytes + 1024 + frame->control_offset, control, sizeof(control));
 	memcpy(bytes + INDIRECT_PARAMS_OFFSET, parameters, sizeof(float) * 16);
+	/* (lt/e1.frag's fog_sky: the fog colour's reference light, lt/fog.glsl's fog_step_colour) */
+	memcpy(bytes + INDIRECT_PARAMS_OFFSET + 64, indirect.fog_sky, sizeof(indirect.fog_sky));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -952,6 +957,12 @@ void xgpu_vulkan_lt_fog_given(const float constants[4][4])
 	memcpy(indirect.fog_constants, constants, sizeof(indirect.fog_constants));
 }
 
+void xgpu_vulkan_lt_fog_sky(const float e0[3])
+{
+	memcpy(indirect.fog_sky, e0, sizeof(float) * 3);
+	indirect.fog_sky[3] = 0.0f;
+}
+
 void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar)
 {
 	indirect.fog_colours[0] = atmospheric & 0xffffffu;
@@ -1043,9 +1054,11 @@ static void indirect_fog(const float eye[3], float fog[3][4])
 
 /* the light grid (INDIRECT_GRID, INDIRECT_GRID_COPY) drawn, and named in the
 occlusion's sets; reset: the counts start again. Its layout (xgpu.h's
-XGPU_LT_GRID_*) is three times WIDTH wide here: beside each cell's e0 and
+XGPU_LT_GRID_*) is four times WIDTH wide here: beside each cell's e0 and
 e1, at x + 2 WIDTH, the fog's in-scattered light from the eye to the cell's
-middle and the transmittance there (lt/indirect.glsl's grid_fog); and the
+middle and the transmittance there (lt/indirect.glsl's grid_fog), at x + 3
+WIDTH the luminance of e0's share from the lights and the dome alone (the
+fog's light, no bounce: its history); and the
 view row's texels INDIRECT_GRID_FOG to + 2 the window's fog (lt/fog.glsl's
 struct Fog), which the compose reads */
 static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
@@ -1053,7 +1066,7 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 {
 	const uint32_t cells_high = XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH;
 	int32_t cells[4] = { 0, 0, XGPU_LT_GRID_WIDTH, (int32_t)cells_high };
-	int32_t laid[4] = { 0, 0, 3 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS };
+	int32_t laid[4] = { 0, 0, 4 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS };
 	float counted[4][4];
 	int index;
 
@@ -1064,7 +1077,7 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 		if (!indirect.grids[index])
 			indirect.grid_valid = 0;
 		indirect.grids[index] = indirect_image(indirect.grids[index], XGPU_VULKAN_FORMAT_RGBA32F,
-			3 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
+			4 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
 	}
 	if (!indirect.grid_e0 || !indirect.grid_e1 || !indirect.grids[0] || !indirect.grids[1])
 	{

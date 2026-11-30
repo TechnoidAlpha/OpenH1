@@ -64,6 +64,10 @@ then stands in for both from that window's frame on */
 void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4], const float planar[4],
 	const float colours[2][4]);
 
+/* the open-air e0 the sky's own lights give (xgpu_vulkan_lt.c's
+lt_fog_sky), each frame: the light the fog's colour is lit by */
+void xgpu_vulkan_lt_fog_sky(const float e0[3]);
+
 /* whether the indirect light and the reflections are drawn (the settings,
 read once); the light the surfaces read is then twice as wide, its right
 half the reflections' (xgpu_vulkan_lt_indirect_final) */

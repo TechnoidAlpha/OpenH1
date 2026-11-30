@@ -39,12 +39,13 @@
 //   the farthest surface the pre-pass drew over its part of the window and its neighbours' (a pixel at each of the
 //   3x3 cells' middles: the cells a seen point's trilinear read can take), past the slice that holds it, is never lit: nothing drawn there is seen (the depth test hides it), and fog's in-scattering ends at
 //   the surface; it holds no light and no count. Every level with the pass on, the whole view (its slices from the
-//   near clip to the far one). Out: rgb e0 and a 1 (a grid's cell: the stand-in's 0); the second output e1 and the
-//   count.
-// GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image three times the cells' width): the left
-//   third GRID's first output (history_image), the middle its second (reservoirs), the right the fog's in-scattered
-//   light to each cell's middle (grid_fog, lt/fog.glsl), and a last row of the view: texels 2-4 the fog's (pass.indirect
-//   [0..2]), texel 0 the
+//   near clip to the far one). Out: rgb e0 and a the luminance of its share from the lights and the dome alone (no bounce:
+//   the fog's, grid_fog; 0 where not lit); the second output e1 and the count.
+// GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image four times the cells' width): the first
+//   quarter GRID's first output's e0 and a 1 (a grid's cell: the stand-in's 0), the second its second (reservoirs),
+//   the third the fog's in-scattered light to each cell's middle (grid_fog, lt/fog.glsl), the fourth the first
+//   output's a (the lights' and dome's share, the next frame's history of it), and a last row of the view: texels 2-4 the fog's (pass.indirect
+//   [0..2]), texel 5 its colour's reference light (pass.fog_sky, lt/fog.glsl's fog_step_colour), texel 0 the
 //   output's window corners (indirect[3]: its pixels, which the surfaces' gl_FragCoord counts, where the pass lights
 //   at a reduced resolution too), texel 1 its near and far clip.
 // TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
@@ -1887,7 +1888,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             farthest = max(farthest, (words.y & INPUT_PRESENT) != 0u ? uintBitsToFloat(words.z) / length(r) : far);
         }
         if (grid_distance(float(slice) - 1.0, near, far) > farthest)
-            return vec4(0.0, 0.0, 0.0, 1.0);
+            return vec4(0.0);
     }
     float z = grid_distance(float(slice) + jitter.z, near, far);
     vec3 eye = pass.camera[0].xyz, p = eye + ray * z;
@@ -1928,6 +1929,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     // point's face for the first two, traced from it (a point's cone: no width where it leaves, one cosine sample's
     // share of the hemisphere) for the third)
     vec3 front, back, indirect;
+    bool escaped = false;
     for (int face = 0; face < 3; face++)
     {
         here.n = here.shaded = face == 1 ? -n : face == 0 ? n : side;
@@ -1946,7 +1948,10 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
         else if (face == 1)
             back = got;
         else
+        {
             indirect = got;
+            escaped = !at.hit;
+        }
     }
     if (any(isnan(front)) || any(isinf(front)))
         front = vec3(0.0);
@@ -1956,9 +1961,14 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
         indirect = vec3(0.0);
     vec3 e = 0.5 * (front + back) + indirect;
     vec3 e1 = 1.5 * (luminance_of(front) - luminance_of(back)) * n + 3.0 * luminance_of(indirect) * side;
+    // (the light the fog's colour is relative to, lt/fog.glsl's fog_step_colour: the same quantity as its reference
+    // e0_sky, the lights' own (the direct light: the suns and the fill, each by its visibility here, and the lamps)
+    // and the dome's where the indirect ray leaves the scene, never the bounce (the tag's lit colour already holds all
+    // that open air receives); its luminance)
+    float sky = luminance_of(0.5 * (front + back) + (escaped ? indirect : vec3(0.0)));
     // (the frame before's cell of this point: the previous camera's)
     vec3 mean0 = vec3(0.0), mean1 = vec3(0.0);
-    float count = 0.0;
+    float count = 0.0, mean_sky = 0.0;
     if ((pass.control.w & RESET) == 0 && pass.history.x != 0.0)
     {
         float along;
@@ -1979,6 +1989,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
                     mean0 = a.rgb;
                     mean1 = b.rgb;
                     count = b.w;
+                    mean_sky = texelFetch(reservoirs, q + ivec2(3 * GRID_WIDTH, 0), 0).x;
                 }
             }
         }
@@ -1986,14 +1997,15 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     count = min(count + 1.0, max(pass.indirect[3].w, 1.0));
     mean0 += (e - mean0) / count;
     mean1 += (e1 - mean1) / count;
+    mean_sky += (sky - mean_sky) / count;
     moments = vec4(mean1, count);
-    return vec4(max(mean0, vec3(0.0)), 1.0);
+    return vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0));
 }
 
 // the fog's in-scattered light from the eye to the middle of a cell (lt/fog.glsl: the medium Halo's fog data
 // describes, lit by the cells' light): along the ray through the cell's column and row, a step from one slice's
-// middle to the next (the first from the eye), each step's light the mean of the two cells' e0 it joins (the first
-// the cell's own) times the step's albedo times the light it takes out of the view (T before - T after: energy kept
+// middle to the next (the first from the eye), each step's light the mean of the two cells' (fog_cell_light: e0 less
+// the bounce) it joins (the first the cell's own) times the step's colour over its reference light (fog_step_colour) times the light it takes out of the view (T before - T after: energy kept
 // exactly, whatever the step's length). rgb the in-scattered radiance (the pass's units), a the transmittance from the
 // eye to the cell's middle
 vec4 grid_fog(int column, int row, int slice)
@@ -2012,10 +2024,11 @@ vec4 grid_fog(int column, int row, int slice)
     {
         float z = grid_distance(float(s) + 0.5, near, far);
         vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
-        vec3 light = max(texelFetch(history_image, ivec2(column, s * GRID_HEIGHT + row), 0).rgb, vec3(0.0));
+        vec4 held = texelFetch(history_image, ivec2(column, s * GRID_HEIGHT + row), 0);
+        vec3 light = fog_cell_light(max(held.rgb, vec3(0.0)), held.a);
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         float t_before = (1.0 - before.x) * (1.0 - before.y), t_after = (1.0 - after.x) * (1.0 - after.y);
-        scattered += fog_step_albedo(fog, before, after) * step_light * (t_before - t_after);
+        scattered += fog_step_colour(fog, before, after, pass.fog_sky.rgb) * step_light * (t_before - t_after);
         before = after;
         light_before = light;
         transmittance = t_after;
@@ -2030,13 +2043,16 @@ vec4 grid_copy(ivec2 texel)
         return texel.x == 0 ? pass.indirect[3] : texel.x == 1 ?
             vec4(max(pass.camera[0].w, 1.0e-4), max(pass.camera[1].w, 2.0 * max(pass.camera[0].w, 1.0e-4)), 0.0, 0.0) :
             texel.x >= GRID_FOG_TEXEL && texel.x < GRID_FOG_TEXEL + 3 ? pass.indirect[texel.x - GRID_FOG_TEXEL] :
+            texel.x == GRID_FOG_TEXEL + 3 ? pass.fog_sky :
             vec4(0.0);
+    if (texel.x >= 3 * GRID_WIDTH)
+        return vec4(texelFetch(history_image, texel - ivec2(3 * GRID_WIDTH, 0), 0).a, 0.0, 0.0, 1.0);
     if (texel.x >= 2 * GRID_WIDTH)
     {
         int column = texel.x - 2 * GRID_WIDTH, slice = texel.y / GRID_HEIGHT;
         return grid_fog(column, texel.y - slice * GRID_HEIGHT, slice);
     }
-    return texel.x < GRID_WIDTH ? texelFetch(history_image, texel, 0) :
+    return texel.x < GRID_WIDTH ? vec4(texelFetch(history_image, texel, 0).rgb, 1.0) :
         texelFetch(reservoirs, texel - ivec2(GRID_WIDTH, 0), 0);
 }
 
