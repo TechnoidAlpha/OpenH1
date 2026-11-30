@@ -3127,6 +3127,12 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	history = lt.means[lt.current];
 	lt.current ^= 1;
 	xgpu_vulkan_pass_owner(LT_OWNER);
+	/* (this frame's animated material values, which every draw of the pass
+	reads where it evaluates a material: the reservoirs' too, whose light
+	tree's emitters shade by their materials, lt/light_tree.glsl's tree_light;
+	set only for the main draw, the reservoirs read another frame's copy or
+	none, and the level's emitters came out dark) */
+	params.owners[1] = xgpu_vulkan_rt_eval_frame_at();
 	/* (W2's reservoirs: RIS and the temporal reuse, from the last frame's,
 	which the main draw then reuses spatially; the left half the dynamic
 	lights', the right half the level's light sources' (lt/e1.frag's
@@ -3214,8 +3220,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	}
 	/* (the main draw; with the guides, its extra outputs too: the direct
 	diffuse sample, and the surfaces' materials, which read this frame's
-	animated values: owners' y, lt/e1.frag's) */
-	params.owners[1] = xgpu_vulkan_rt_eval_frame_at();
+	animated values: owners' y, set above) */
 	lt.guides_valid = 0;
 	memcpy(lt.guide_corners, rectangle, sizeof(lt.guide_corners));
 	if (lt.guides_on)
