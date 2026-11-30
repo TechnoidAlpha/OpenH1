@@ -628,7 +628,7 @@ def edited_kernels(args):
 
 
 UNIT_SOURCES = [ROOT / "port/linux/game/lt_lights_build.c", ROOT / "port/linux/game/lt_lights.h",
-                ROOT / "port/linux/game/lt_lights_inputs.h"]
+                ROOT / "port/linux/game/lt_lights_inputs.h", ROOT / "port/linux/game/lt_light_colour.h"]
 
 # on the rig: the working tree's lt_lights_build.c compiled as the build's linux_lt_unit compiles it (its commands,
 # ninja -t commands), linked with the build's musl objects, into the folder the sources came to
