@@ -2428,10 +2428,13 @@ void _rasterizer_model_draw(
 					TEST_FLAG(
 						shader_model->model.flags,
 						_shader_model_two_sided_bit));
-				/* port: the material pass (structure_render.h): in the
-				pre-pass, the model's draw its material's evaluation too,
-				beside its twin (~/dev/rt2-material-pass.md, M2) */
-				if (render_world_ao_prepass && world_rt_material_pass_on())
+				/* port: the material pass (structure_render.h): the
+				model's draw its material's evaluation too, beside its twin,
+				where the backend draws it as the pre-pass's (a walk's draws
+				are the pre-pass's and the surfaces' at once: not only those
+				drawn under render_world_ao_prepass; ~/dev/rt2-material-
+				pass.md, M2) */
+				if (world_rt_material_pass_on())
 					halo_world_rt_material_draw(world_rt_material_of(shader, 0), NULL, 1);
 
 				rasterizer_draw(
