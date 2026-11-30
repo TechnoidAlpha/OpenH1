@@ -14,7 +14,9 @@ panels are transparent cards) whose shader has radiosity power (the
 lightmap tool's emitter, the designers' light for the bake) glows with
 radiance power x colour of emitted light x LT_TOOL_K (1 / pi: the tool's
 exitance as radiance; the colour linearized keeping its luminance,
-lt_light_colour.h), toward its normal, a transparent shader's card both ways; the
+lt_light_colour.h), toward its vertex normal only, as the bake lights (a
+transparent shader's two-sided flag is a draw flag, not an emission rule:
+a50's and b30's bakes show no light behind a glowing card); the
 strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power when there are more,
 grouped by shader and 12 wu cell. A surface whose material's evaluation
 emits (an environment shader with a self-illumination map) is the
@@ -75,9 +77,6 @@ emitted exitance M, and a Lambertian emitter of exitance M has radiance
 M / pi in the pass's units. Checked against the per-BSP solves
 (port/assets/emitters/*.json, 2429 lamp groups' solved radiance over power
 x colour): median 0.27, power-weighted 0.43, each BSP's 0.15 to 0.6) */
-/* (shader_definitions.h's environment type: glows toward its normal; any
-other, a transparent card, both ways) */
-#define LT_EMITTERS_SHADER_ENVIRONMENT 3
 /* the tags' groups' cell (world units) and how far a triangle is lifted off
 its surface toward its normal (the solve's) */
 #define LT_EMITTERS_CELL 12.0f
@@ -206,7 +205,7 @@ static int lt_emitters_solved(char const *scenario, short bsp_index)
 }
 
 /* a glowing triangle: its material, cell and order (grouping), its power
-(the cap's choice: luminance x area x sides) and its corners */
+(the cap's choice: luminance x area) and its corners */
 struct lt_emitters_found
 {
 	long material, cell, order;
@@ -253,9 +252,8 @@ static long lt_emitters_cell_of(float const *corners)
 
 /* a material's emitted radiance by the one rule (LT_TOOL_K): its shader's
 radiosity power x colour of emitted light (linearized keeping its
-luminance, lt_light_colour_tool), the lightmap tool's emitter, over pi; and
-whether it glows both ways (a transparent shader's card) */
-static void lt_emitters_rule(long shader_index, float radiance[3], int *two_sided)
+luminance, lt_light_colour_tool), the lightmap tool's emitter, over pi */
+static void lt_emitters_rule(long shader_index, float radiance[3])
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
@@ -275,12 +273,11 @@ static void lt_emitters_rule(long shader_index, float radiance[3], int *two_side
 		for (channel = 0; channel < 3; channel++)
 			radiance[channel] *= power * LT_TOOL_K;
 	}
-	*two_sided = shader && shader->base.type != LT_EMITTERS_SHADER_ENVIRONMENT;
 }
 
 /* the BSP's glowing surfaces by the rule: every structure surface, opaque,
 alpha-tested or transparent, whose shader emits (lt_emitters_rule), lifted
-off its surface toward its normal (a two-sided one's other face too), the
+off its surface toward its vertex normal (one-sided, as the bake), the
 strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power, grouped by shader and
 cell */
 static void lt_emitters_tags(short bsp_index)
@@ -288,7 +285,6 @@ static void lt_emitters_tags(short bsp_index)
 	struct world_rt_source_mesh mesh;
 	struct lt_emitters_found *found = NULL;
 	float (*radiance)[3] = NULL;
-	int *two_sided = NULL;
 	long triangle, count = 0, room = 0, index, kept, tree = 0;
 	double total = 0.0, total_kept = 0.0;
 
@@ -300,8 +296,7 @@ static void lt_emitters_tags(short bsp_index)
 	mesh.triangle_materials = malloc(sizeof(*mesh.triangle_materials) * (size_t)mesh.triangle_count);
 	mesh.materials = malloc(sizeof(*mesh.materials) * (size_t)mesh.material_count);
 	radiance = malloc(sizeof(*radiance) * (size_t)mesh.material_count);
-	two_sided = malloc(sizeof(*two_sided) * (size_t)mesh.material_count);
-	if (!mesh.vertices || !mesh.triangles || !mesh.triangle_materials || !mesh.materials || !radiance || !two_sided ||
+	if (!mesh.vertices || !mesh.triangles || !mesh.triangle_materials || !mesh.materials || !radiance ||
 		world_rt_source_structure_mesh_all(bsp_index, &mesh) <= 0)
 	{
 		goto done;
@@ -311,7 +306,7 @@ static void lt_emitters_tags(short bsp_index)
 		struct world_rt_source_material const *material = &mesh.materials[index];
 		struct world_rt_source_eval eval;
 
-		lt_emitters_rule(material->shader, radiance[index], &two_sided[index]);
+		lt_emitters_rule(material->shader, radiance[index]);
 		/* (a surface whose material's evaluation emits, an environment
 		shader's with a self-illumination map: the backend's light tree's,
 		at its material record's intensity (xgpu_vulkan_rt_emitters), not
@@ -329,7 +324,7 @@ static void lt_emitters_tags(short bsp_index)
 		long material = mesh.triangle_materials[triangle];
 
 		if (radiance[material][0] + radiance[material][1] + radiance[material][2] > 0.0f)
-			room += two_sided[material] ? 2 : 1;
+			room++;
 	}
 	found = room ? malloc(sizeof(*found) * (size_t)room) : NULL;
 	if (!found)
@@ -338,7 +333,7 @@ static void lt_emitters_tags(short bsp_index)
 	{
 		long material = mesh.triangle_materials[triangle];
 		float corners[9], e1[3], e2[3], normal[3], length, luminance;
-		int corner, axis, side;
+		int corner, axis;
 
 		if (radiance[material][0] + radiance[material][1] + radiance[material][2] <= 0.0f)
 			continue;
@@ -370,21 +365,13 @@ static void lt_emitters_tags(short bsp_index)
 			}
 		}
 		luminance = 0.2126f * radiance[material][0] + 0.7152f * radiance[material][1] + 0.0722f * radiance[material][2];
-		for (side = 0; side < (two_sided[material] ? 2 : 1); side++)
 		{
 			float *out = found[count].corners;
-			float lift = side ? -LT_EMITTERS_LIFT : LT_EMITTERS_LIFT;
 
 			memcpy(out, corners, sizeof(corners));
-			/* (the other face: the winding turned, lifted the other way) */
-			if (side)
-			{
-				memcpy(out + 3, corners + 6, sizeof(float) * 3);
-				memcpy(out + 6, corners + 3, sizeof(float) * 3);
-			}
 			for (corner = 0; corner < 3; corner++)
 				for (axis = 0; axis < 3; axis++)
-					out[3 * corner + axis] += normal[axis] / length * lift;
+					out[3 * corner + axis] += normal[axis] / length * LT_EMITTERS_LIFT;
 			found[count].material = material;
 			found[count].cell = lt_emitters_cell_of(out);
 			found[count].order = count;
@@ -467,7 +454,6 @@ static void lt_emitters_tags(short bsp_index)
 done:
 	free(found);
 	free(radiance);
-	free(two_sided);
 	free(mesh.vertices);
 	free(mesh.triangles);
 	free(mesh.triangle_materials);
