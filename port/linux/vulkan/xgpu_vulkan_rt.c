@@ -259,6 +259,9 @@ static struct
 	uint32_t *hit_words;
 	uint32_t hit_used, hit_capacity;
 	struct rt_buffer hit_buffer;
+	/* the radiance cache's storage (xgpu_vulkan_lt_indirect.c's; the hit
+	set's binding 2: the hit table in its place where it has none) */
+	struct rt_buffer radiance_cache;
 	unsigned char hit_materials[XGPU_WORLD_RT_MATERIALS];
 	struct xgpu_stream_texture_stage textures[XGPU_WORLD_RT_TEXTURES];
 	VkImageView texture_views[XGPU_WORLD_RT_TEXTURES];
@@ -970,6 +973,28 @@ void xgpu_vulkan_rt_textures_again(void)
 	rt.hit_version++;
 }
 
+int xgpu_vulkan_rt_radiance_cache(uint64_t bytes)
+{
+	struct rt_buffer buffer;
+
+	if (!rt.ready)
+		return 0;
+	if (bytes && rt.radiance_cache.buffer && rt.radiance_cache.size == bytes)
+		return 1;
+	/* (the old let go of once the GPU is done with it; the sets named
+	again) */
+	if (rt.radiance_cache.buffer)
+		rt_garbage_add(&rt.radiance_cache, VK_NULL_HANDLE);
+	memset(&rt.radiance_cache, 0, sizeof(rt.radiance_cache));
+	rt.hit_version++;
+	if (!bytes)
+		return 0;
+	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
+		return 0;
+	rt.radiance_cache = buffer;
+	return 1;
+}
+
 VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 {
 	return rt.ready ? rt.hit_layout : VK_NULL_HANDLE;
@@ -977,9 +1002,9 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
-	VkDescriptorBufferInfo table;
+	VkDescriptorBufferInfo table, cache;
 	VkDescriptorImageInfo images[XGPU_WORLD_RT_TEXTURES];
-	VkWriteDescriptorSet writes[2];
+	VkWriteDescriptorSet writes[3];
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
 	uint32_t which, slot;
 	VkImageView stand_in;
@@ -1056,7 +1081,14 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[1].pBufferInfo = NULL;
 	writes[1].pImageInfo = images;
-	rt.update_sets(rt.device, 2, writes, 0, NULL);
+	/* (the radiance cache, else the table: a binding no draw then writes) */
+	memset(&cache, 0, sizeof(cache));
+	cache.buffer = rt.radiance_cache.buffer ? rt.radiance_cache.buffer : rt.hit_buffer.buffer;
+	cache.range = VK_WHOLE_SIZE;
+	writes[2] = writes[0];
+	writes[2].dstBinding = 2;
+	writes[2].pBufferInfo = &cache;
+	rt.update_sets(rt.device, 3, writes, 0, NULL);
 	rt.hit_set_versions[which] = rt.hit_version;
 	rt.hit_set_used[which] = serial;
 	rt.hit_current = (int)which;
@@ -1066,7 +1098,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[2];
+	VkDescriptorSetLayoutBinding bindings[3];
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool;
@@ -1086,9 +1118,12 @@ static int rt_hit_sets_make(void)
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	bindings[1].descriptorCount = XGPU_WORLD_RT_TEXTURES;
 	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	/* (the radiance cache: lt/indirect_cache.glsl's) */
+	bindings[2] = bindings[0];
+	bindings[2].binding = 2;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 2;
+	layout.bindingCount = 3;
 	layout.pBindings = bindings;
 	if (rt.create_layout(rt.device, &layout, NULL, &rt.hit_layout) != VK_SUCCESS)
 	{
@@ -1096,7 +1131,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = RT_HIT_SETS;
+	sizes[0].descriptorCount = 2 * RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[1].descriptorCount = RT_HIT_SETS * XGPU_WORLD_RT_TEXTURES;
 	memset(&pool, 0, sizeof(pool));
@@ -2467,6 +2502,7 @@ void xgpu_vulkan_rt_destroy(void)
 		rt.destroy_layout(rt.device, rt.skin_layout, NULL);
 	if (rt.stand_in)
 		xgpu_vulkan_image_destroy(rt.stand_in);
+	rt_buffer_free(&rt.radiance_cache);
 	if (rt.hit_pool)
 		rt.destroy_pool(rt.device, rt.hit_pool, NULL);
 	if (rt.hit_layout)

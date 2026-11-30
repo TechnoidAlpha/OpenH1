@@ -2923,6 +2923,20 @@ static void aside_pass(uint32_t index, struct segment *segment)
 after it */
 static void pass_barrier(VkCommandBuffer commands)
 {
+	/* (with fragment stores, its shaders' writes too: a storage buffer a
+	pass's fragments write, the light transport's radiance cache
+	(xgpu_vulkan_lt_indirect.c), read and written by the passes after it.
+	The stages are as before: the fragment stage is earlier than the
+	attachments' output, so only what is made visible grows) */
+	if (vk.capabilities.fragment_stores)
+	{
+		barrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+			vk.narrow_barriers ? AFTER_IMAGE_STAGES : AFTER_STAGES,
+			(vk.narrow_barriers ? AFTER_IMAGE_ACCESS : AFTER_ACCESS) | VK_ACCESS_SHADER_WRITE_BIT);
+		return;
+	}
 	written_barrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
 		VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
 		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0);

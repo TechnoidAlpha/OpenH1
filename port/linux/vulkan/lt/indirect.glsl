@@ -5,9 +5,8 @@
 // BOUNCE (half resolution, a texel a 2x2 block): one cosine ray (the guides' bump-mapped normal) from the block's
 //   pixel of this frame's phase (another of the block where that one has no surface); at its hit, the material
 //   record's albedo (linear) times the hit's direct light (hit_direct: every kind of light, one sample each) plus its
-//   indirect light (hit_indirect: the radiance cache's there, else, lit live (every level with the pass on), the
-//   path's next bounce). A level the lightmap lights (HALO_LT_REAL_SKY=0, checking): the dynamic light alone, its
-//   static bounce the lightmap's, never counted twice. Out: rgb the irradiance's sample (a
+//   indirect light (hit_indirect: the radiance cache's there, by its coverage, else the path's next bounce). Out:
+//   rgb the irradiance's sample (a
 //   cosine sample's estimator: albedo x the hit's irradiance), a 1 + the block's light-id hash (block_hash: its four
 //   pixels' lights, whichever it traced) + 1024 x the block's pixel.
 // SPECULAR_RAY (full resolution, the guides' specular mask's pixels): one GGX ray (Heitz's visible normals; the
@@ -18,11 +17,10 @@
 //   to the direct light's 1-spp sample (the denoiser's input: one diffuse signal) or, ACCUMULATE, counted in their
 //   own history (E2, accumulate). SUM: the direct mean and the indirect's.
 // SPEC_HISTORY: the specular's count-based history (the hits' share, COVERAGE, or the radiance), reprojected.
-// CACHE_RESOLVE (over the cache's slots, lt/indirect_cache.glsl): each slot's cell's bounce samples this frame,
-//   gathered where the cell is seen (16 taps over its footprint, each kept where its traced pixel is in that cell),
-//   merged by count (1/n up to 256: never an exponential average); a slot starts again when its cell or its
-//   light-id hash (cell_hash: the lights at its cell's middle) changes, and keeps its mean where no sample came (off
-//   the view, hidden).
+// The radiance cache (lt/indirect_cache.glsl, its design there): CACHE_UPDATE (a texel a path, CACHE_PATHS of them:
+//   one pixel of a stratum of the view, a path of two vertices, each sample added into its entries); CACHE_RESOLVE
+//   (a texel a bucket: the frame's samples merged into the entries' layers, room made where a bucket overflowed);
+//   CACHE_CLEAR (a texel a bucket: everything let go of, the cache started again).
 // SPEC_FINAL: the light the surfaces read's right half (xgpu_spirv.c's lt_reflection_texel): the specular
 //   radiance and the hits' share.
 // GRID (over the light grid's cells: xgpu.h's XGPU_LT_GRID_*, a texel a cell, the slices one above the other): the
@@ -63,9 +61,11 @@
 #define SHINE_ONLY 16777216
 // (with BOUNCE: its history too, the second output)
 #define BOUNCE_HISTORY 8388608
-// (with CACHE_RESOLVE: the slots' means this pass's samples alone: the warm-up, xgpu_vulkan_lt_indirect.c's
-// INDIRECT_WARM)
-#define CACHE_REPLACE 33554432
+// the radiance cache's update paths and its clearing (lt/indirect_cache.glsl)
+#define CACHE_UPDATE 33554432
+#define CACHE_CLEAR 536870912
+// (the workbench's checkpoint: the cache copied into the buffer's kept half; with RESET, back from it)
+#define CACHE_KEEP 1073741824
 #define GRID 67108864
 #define GRID_COPY 134217728
 // (xgpu.h's XGPU_LT_GRID_*)
@@ -87,7 +87,6 @@
 // the roughness where the guides have none (no MCC/mod .orm.png): the structure's, an object's
 #define ROUGH_STRUCTURE 0.08
 #define ROUGH_OBJECT 0.2
-#define CACHE_CAP 256.0
 // the record's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_MASK_*)
 #define MASK_BUMP 0x100u
 #define MASK_MULTIPURPOSE 0x200u
@@ -108,9 +107,6 @@
 // the suns whose shine a reflection takes (narrower than this, radians: b30's 0.2 degree sun, not its 50 degree fill,
 // whose light the rays' misses already show as the sky)
 #define SUN_SPEC_WIDEST 0.2
-
-// (the bindings as the modes use them)
-#define cache_image history_image
 
 struct Hit
 {
@@ -351,11 +347,17 @@ vec3 direct_one(vec3 p, vec3 n, int owner, ivec2 pixel, float salt, inout uint h
 
 // the light-id hash of a set of the light grid's cells' lights (their rows' union, by their stable ids: the light
 // table's texel 7; the flashlight's being on; the level's light sources' groups), 10 bits
+// the level's light sources' part of it (their set's groups, so the cache starts again when they come): the radiance
+// cache's static layer's key (its dynamic layer's the whole hash)
+uint static_lights_hash()
+{
+    return uint(pass.emitter_counts.w) * 0x9e37u;
+}
+
 uint lights_hash(uvec4 mask)
 {
     uint h = pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0 ? 0x2545u : 0u;
-    // (the level's light sources: their set's groups, so the cache starts again when they come)
-    h += uint(pass.emitter_counts.w) * 0x9e37u;
+    h += static_lights_hash();
     if (pass.lights.x > 0)
         for (int word = 0; word < 4; word++)
         {
@@ -373,48 +375,44 @@ uint lights_hash(uvec4 mask)
     return h & 1023u;
 }
 
-// the light-id hash a history is started again by: a function of what the history is of, never of which of its
-// points this frame's sample happened to come from (~/dev/rt2-realtime-design.md section 10, "Bounce noise, final
-// round"). A bounce block's: its four pixels' cells' lights together (the block traces one pixel a frame, in turn:
-// keyed by the traced pixel's cell, a block across two of the light grid's cells read a new hash every frame and its
-// history started again every frame, a still frame's light never settling). A cache cell's: the lights of the light
-// grid's cell at its middle (keyed by whichever sample it took first, a cell across two of them changed with the
-// phase, so its slot started again and its hits fell back to a ray of the dome every other frame)
-uint cell_hash(ivec3 c, int k)
-{
-    return lights_hash(cell_lights((vec3(c) + 0.5) * cascade_size(k)));
-}
-
-// the cache's indirect light at a hit: its cell's mean where the slot holds that cell (its check) for the same lights;
-// found false where it holds none
+// the cache's indirect light at a hit (THE lookup: every consumer's, lt/indirect_cache.glsl's cache_query): its
+// entries' irradiance over pi at p for the normal n, interpolated; found false where it holds nothing there. An
+// object's surface reads the world's entries about it (its own samples are never written: it moves), where their
+// samples lie on its plane
 vec3 cache_find(vec3 p, vec3 n, out bool found)
 {
     found = false;
     if ((pass.control.w & CACHE_ON) == 0)
         return vec3(0.0);
-    int k = cascade_of(p);
-    if (k < 0)
-        return vec3(0.0);
-    ivec3 c = ivec3(floor(p / cascade_size(k)));
-    vec4 slot = texelFetch(cache_image, slot_texel(c, octant_of(n), k), 0);
-    uint packed = uint(max(slot.a, 0.0)), count = packed & 511u;
-    if (count == 0u || ((packed >> 9) & 15u) != cell_check(c, k) || (packed >> 13) != cell_hash(c, k))
-        return vec3(0.0);
-    found = true;
-    return max(slot.rgb, vec3(0.0));
+    float coverage;
+    return cache_query(p, n, coverage, found);
 }
 
-vec3 cache_lookup(vec3 p, vec3 n)
+// ... with the share of it known (0 to 1: 1 where the cell holding p has samples)
+vec3 cache_covered(vec3 p, vec3 n, out float coverage)
 {
-    bool found;
-    return cache_find(p, n, found);
+    coverage = 0.0;
+    if ((pass.control.w & CACHE_ON) == 0)
+        return vec3(0.0);
+    bool held;
+    return cache_query(p, n, coverage, held);
 }
 
-// the cache's light at a hit: none on a dynamic object (owner > 0), whose cells the cache does not keep (its
-// resolve leaves an object's samples out: a moving object's light is not where it was)
+// ... its layers apart: the static returned, the dynamic in dynamic
+vec3 cache_covered_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic)
+{
+    coverage = 0.0;
+    dynamic = vec3(0.0);
+    if ((pass.control.w & CACHE_ON) == 0)
+        return vec3(0.0);
+    bool held;
+    return cache_query_layers(p, n, coverage, dynamic, held);
+}
+
 vec3 cache_at(Hit hit)
 {
-    return hit.owner > 0 ? vec3(0.0) : cache_lookup(hit.p, hit.n);
+    bool found;
+    return cache_find(hit.p, hit.n, found);
 }
 
 // ---------- a level lit live (lt/e1.frag's LIGHTS_REAL; ~/dev/rt2-realtime-design.md section 9): every level with the
@@ -497,35 +495,41 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
 // hit's two heroes (lt/di.glsl's di_hit_light: the level's light sources, the dynamic lights, the flashlight, the
 // objects' lamps), as the pixels draw them; HALO_LT_DI=old: the old samplers (an object's lamps, the dynamic lights
 // and the flashlight by direct_one, the level's light sources). Lit live, the suns too (one ray a sun: they are not
-// in the list). The one place a bounce hit's lights are sampled (~/dev/rt2-unified-design.md section 2A)
-vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
+// in the list). The one place a hit's lights are sampled (~/dev/rt2-unified-design.md section 2A). Split by the
+// radiance cache's layers (lt/indirect_cache.glsl): the level's own light (its light sources, the suns) returned, the
+// dynamic lights' (the dynamic lights, the flashlight, the objects' lamps) in dynamic
+vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic)
 {
     vec3 lit;
     if (di_hit_on())
-        lit = di_hit_light(hit.p, hit.n, hit.owner, h);
+        lit = di_hit_layers(hit.p, hit.n, hit.owner, h, dynamic);
     else
     {
-        lit = object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, salt, h);
-        lit += emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+        dynamic = object_lamp_sample(hit.p, hit.n, hit.n, 1, h, true) + direct_one(hit.p, hit.n, hit.owner, pixel, salt,
+            h);
+        lit = emitter_sample(hit.p, hit.n, hit.n, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
     }
-    if (real_sky())
-        lit += suns_at(hit.p, hit.n, pixel, salt + 1.0);
+    lit += suns_at(hit.p, hit.n, pixel, salt + 1.0);
     return lit;
 }
 
-// the light reaching a bounce hit from everything but the lights at it (its indirect irradiance, the pass's units):
-// the radiance cache's where it holds the hit's cell (the world's; an object's surface has no cell, cache_at). Lit
-// live, where the cache has nothing for the hit (a cell no pixel of the view is in: the room's walls behind the eye,
-// an interior beyond a door), the path's next bounce: one cosine ray from the hit, its own hit lit by its direct
-// light and the cache there, a ray that leaves the scene the dome's. Before, that ray counted the dome alone, so
-// indoors, where the dome is blocked, a hit on a cell off the view had no indirect light at all: one bounce where
-// the light of a lamp-lit room is several. A level lit by the lightmap: the cache alone (its static bounce is the
-// lightmap's)
-vec3 hit_indirect(Hit hit, ivec2 pixel, float salt, inout uint h)
+vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    bool found = false;
-    vec3 cached = hit.owner > 0 ? vec3(0.0) : cache_find(hit.p, hit.n, found);
-    if (found || !real_sky())
+    vec3 dynamic;
+    vec3 lit = hit_layers(hit, pixel, salt, h, dynamic);
+    return lit + dynamic;
+}
+
+// the light reaching a bounce hit from everything but the lights at it (its indirect irradiance, the pass's units):
+// the radiance cache's (lt/indirect_cache.glsl: every bounce after this one). Where the cache holds only a share of
+// the light about the hit (coverage: its own cell not yet written by a path, off every path), that share is the
+// cache's and the rest, by chance, the path's next bounce: one cosine ray from the hit, its own hit lit by its direct
+// light and the cache there, a ray that leaves a level lit live the dome's. So the cache's edge is no edge in the
+// light: the mixture's expectation is the interpolated cache where it is whole and the traced bounce where it is empty
+vec3 hit_indirect(Hit hit, ivec2 pixel, float salt, inout uint h)
+{    float coverage;
+    vec3 cached = cache_covered(hit.p, hit.n, coverage);
+    if (coverage >= 1.0 || random(h) < coverage)
         return cached;
     vec3 d = cosine_direction(hit.n, stratified(pixel, salt));
     Hit next = trace(hit.p + hit.n * ray_lift(hit.p), d, SUN_REACH, -1, false, MASK_AO);
@@ -913,6 +917,257 @@ vec4 specular_main(ivec2 pixel)
     return hits > 0 ? vec4(sum / float(hits) + shine, max(distance / float(hits), 1.0e-3)) : vec4(shine, 0.0);
 }
 
+// ---------- the radiance cache's modes (lt/indirect_cache.glsl)
+
+// the frame's number (xgpu_vulkan_lt_indirect.c's, from 1)
+uint cache_frame()
+{
+    return floatBitsToUint(pass.indirect[2].x);
+}
+
+// the dynamic layer's history (frames): the direct light's own (lt/di.glsl's DI_M_CAP), so a moving light's bounce
+// trails its direct light by no more than the direct light trails itself
+#define DYNAMIC_FRAMES DI_M_CAP
+
+// a direction uniform over n's hemisphere
+vec3 hemisphere_direction(vec3 n, vec2 xi)
+{
+    float z = xi.x, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * xi.y;
+    vec3 t, b;
+    frame_about(n, t, b);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z);
+}
+
+// a path's vertex: what a ray from origin along w meets (hit), and what it sends back along the ray, its layers:
+// its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene
+void cache_vertex(vec3 origin, vec3 w, ivec2 pixel, float salt, inout uint h, out Hit hit, out vec3 direct,
+    out vec3 direct_dynamic)
+{
+    direct = direct_dynamic = vec3(0.0);
+    hit = trace(origin, w, SUN_REACH, -1, false, MASK_AO);
+    if (!hit.hit)
+    {
+        direct = dome_radiance();
+        return;
+    }
+    if (!hit.attributes)
+        return;
+    vec3 lit = hit_layers(hit, pixel, salt, h, direct_dynamic);
+    direct = hit.albedo * lit;
+    direct_dynamic *= hit.albedo;
+}
+
+// a hit's indirect light, its layers, from the cache: its interpolated estimate (0 where it holds nothing about the
+// hit) and the share of it known (coverage: the hit's own cell's)
+vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
+{
+    dynamic = vec3(0.0);
+    coverage = 0.0;
+    if (!hit.hit || !hit.attributes)
+        return vec3(0.0);
+    return cache_covered_layers(hit.p, hit.n, coverage, dynamic);
+}
+
+// CACHE_UPDATE's texel: one path. Its first vertex v0 a pixel of its stratum of the view (the strata CACHE_PATH_SIDE
+// on a side, a pixel of each at random each frame) on the structure; one ray from it (uniform over its hemisphere) to
+// v1; from v1 (on the structure) one more to v2. v1's sample, what v2 sends back (its direct light and the cache's
+// light there), into v1's entries; v0's, what v1 sends back (its direct light and its indirect: the cache's where it
+// holds it, by chance the rest v1's own traced sample from v2), into v0's. A sample is marked moved where its path
+// met an object (it may move)
+void cache_update_main(ivec2 texel)
+{
+    uint h = seed(texel, 29u);
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    ivec2 pixel = ivec2(low + (vec2(texel) + vec2(random(h), random(h))) * size / float(CACHE_PATH_SIDE));
+    vec3 p0, n0, shaded;
+    uint owner;
+    if (!surface_at(pixel, p0, n0, shaded, owner) || owner != 0u)
+        return;
+    vec3 w0 = hemisphere_direction(n0, vec2(random(h), random(h)));
+    Hit hit1;
+    vec3 s1, d1;
+    cache_vertex(p0 + n0 * ray_lift(p0), w0, pixel, 41.0, h, hit1, s1, d1);
+    bool moved = hit1.hit && hit1.owner > 0;
+    if (!hit1.hit || !hit1.attributes)
+    {
+        cache_write(p0, n0, w0, s1, d1, moved);
+        return;
+    }
+    float coverage;
+    vec3 cached_dynamic;
+    vec3 cached = cache_layers_at(hit1, coverage, cached_dynamic);
+    // (v1's indirect irradiance over pi: the cache's where it holds it)
+    vec3 indirect = cached, indirect_dynamic = cached_dynamic;
+    if (hit1.owner == 0)
+    {
+        vec3 w1 = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
+        Hit hit2;
+        vec3 s2, d2;
+        cache_vertex(hit1.p + hit1.n * ray_lift(hit1.p), w1, pixel, 43.0, h, hit2, s2, d2);
+        // (the path ends at v2: the cache's estimate there, whatever share of it is known: an entry not yet known is
+        // unknown, not dark; scaled by that share, each bounce lost it again and the cache held one bounce)
+        float coverage2;
+        vec3 cached2_dynamic;
+        vec3 cached2 = cache_layers_at(hit2, coverage2, cached2_dynamic);
+        vec3 l2 = s2 + hit2.albedo * cached2, l2_dynamic = d2 + hit2.albedo * cached2_dynamic;
+        bool moved2 = hit2.hit && hit2.owner > 0;
+        cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2);
+        // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction 2 cos L)
+        if (coverage < 1.0 && random(h) >= coverage)
+        {
+            float c = 2.0 * max(dot(w1, hit1.n), 0.0);
+            indirect = l2 * c;
+            indirect_dynamic = l2_dynamic * c;
+            moved = moved || moved2;
+        }
+    }
+    // (an object's v1: no entry of its own to write, the cache's estimate there alone)
+    cache_write(p0, n0, w0, s1 + hit1.albedo * indirect, d1 + hit1.albedo * indirect_dynamic, moved);
+}
+
+// one layer's merge: its moments (halves) and count, this frame's sums of n samples, at most cap samples kept; the
+// share of the merge the old mean kept
+float cache_merge(int entry, uint layer, uint count_word, uint sums, float n, float cap)
+{
+    uint count_at = cache_word(entry, count_word);
+    float count = uintBitsToFloat(rcache.words[count_at]);
+    float total = max(min(count + n, cap), n), kept = total - n;
+    for (int c = 0; c < 3; c++)
+    {
+        uint at = cache_word(entry, layer + 2u * uint(c)), s = cache_word(entry, sums + 4u * uint(c));
+        vec2 a = unpackHalf2x16(rcache.words[at]), b = unpackHalf2x16(rcache.words[at + 1u]);
+        vec4 m = vec4(a, b), sum = vec4(uintBitsToFloat(rcache.words[s]), uintBitsToFloat(rcache.words[s + 1u]),
+            uintBitsToFloat(rcache.words[s + 2u]), uintBitsToFloat(rcache.words[s + 3u]));
+        m = (m * kept + sum) / total;
+        rcache.words[at] = packHalf2x16(m.xy);
+        rcache.words[at + 1u] = packHalf2x16(m.zw);
+        for (uint k = 0u; k < 4u; k++)
+            rcache.words[s + k] = 0u;
+    }
+    rcache.words[count_at] = floatBitsToUint(total);
+    return kept / total;
+}
+
+// a layer let go of (its moments and count)
+void cache_layer_clear(int entry, uint layer, uint count_word)
+{
+    for (uint k = 0u; k < 6u; k++)
+        rcache.words[cache_word(entry, layer + k)] = 0u;
+    rcache.words[cache_word(entry, count_word)] = 0u;
+}
+
+vec3 cache_vec3(int entry, uint word)
+{
+    return vec3(uintBitsToFloat(rcache.words[cache_word(entry, word)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, word + 1u)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, word + 2u)]));
+}
+
+// CACHE_RESOLVE's texel: a bucket's entries, each its frame's samples merged into its layers (lt/indirect_cache.glsl's
+// rules); room made where the bucket overflowed: its entry longest unwritten (none written this frame) let go of
+void cache_resolve_main(ivec2 texel)
+{
+    uint bucket = uint(texel.x) + uint(texel.y) * uint(CACHE_PATH_SIDE);
+    if (bucket >= CACHE_BUCKETS)
+        return;
+    uint frame = cache_frame(), overflow = rcache.words[bucket];
+    rcache.words[bucket] = 0u;
+    int oldest = -1;
+    uint oldest_age = 0u;
+    for (uint i = 0u; i < CACHE_BUCKET; i++)
+    {
+        int entry = int(bucket * CACHE_BUCKET + i);
+        if (rcache.words[CACHE_KEYS + uint(entry)] == 0u)
+            continue;
+        float n = uintBitsToFloat(rcache.words[cache_word(entry, E_SUM_COUNT)]);
+        uint stamp = rcache.words[cache_word(entry, E_STAMP)];
+        vec3 middle = cache_vec3(entry, E_MIDDLE), middle_of_samples = cache_vec3(entry, E_CENTROID);
+        bool held = uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) > 0.0;
+        // (the keys: the level's light sources' for the static layer; the lights about the entry for the dynamic, at
+        // its samples' centroid (its middle before it has one): a function of the entry, not of this frame's samples)
+        uint hashes = rcache.words[cache_word(entry, E_HASHES)];
+        uint static_key = (static_lights_hash() & 0xFFFFu) | 1u;
+        uint dynamic_key = (lights_hash(cell_lights(held ? middle_of_samples : middle)) & 0xFFFFu) | 1u;
+        if ((hashes & 0xFFFFu) != static_key)
+            cache_layer_clear(entry, E_STATIC, E_STATIC_COUNT);
+        // (the dynamic layer let go of where its lights changed, or no sample came for as long as its history: its
+        // light is of the past)
+        if ((hashes >> 16) != dynamic_key || (n <= 0.0 && frame - stamp > uint(DYNAMIC_FRAMES)))
+            cache_layer_clear(entry, E_DYNAMIC, E_DYNAMIC_COUNT);
+        rcache.words[cache_word(entry, E_HASHES)] = static_key | (dynamic_key << 16);
+        if (n <= 0.0)
+        {
+            uint age = frame - stamp;
+            if (oldest < 0 || age > oldest_age)
+            {
+                oldest = entry;
+                oldest_age = age;
+            }
+            continue;
+        }
+        // (a sample met a movable object: the static layer's history the dynamic's while that lasts, so a door that
+        // opens or a vehicle that drives off is let through as fast as a dynamic light's change)
+        if (rcache.words[cache_word(entry, E_SUM_MOVED)] != 0u)
+            rcache.words[cache_word(entry, E_MOVED)] = frame;
+        rcache.words[cache_word(entry, E_SUM_MOVED)] = 0u;
+        uint moved = rcache.words[cache_word(entry, E_MOVED)];
+        bool movable = moved != 0u && frame - moved < uint(DYNAMIC_FRAMES);
+        vec3 offset = cache_vec3(entry, E_SUM_OFFSET);
+        float keep = cache_merge(entry, E_STATIC, E_STATIC_COUNT, E_SUM_STATIC, n,
+            movable ? DYNAMIC_FRAMES * n : STATIC_COUNT);
+        cache_merge(entry, E_DYNAMIC, E_DYNAMIC_COUNT, E_SUM_DYNAMIC, n, DYNAMIC_FRAMES * n);
+        // (the centroid by the static layer's counts: where its samples were)
+        vec3 fresh = middle + offset / n;
+        middle_of_samples = held ? mix(fresh, middle_of_samples, keep) : fresh;
+        for (uint k = 0u; k < 3u; k++)
+        {
+            rcache.words[cache_word(entry, E_CENTROID + k)] = floatBitsToUint(middle_of_samples[k]);
+            rcache.words[cache_word(entry, E_SUM_OFFSET + k)] = 0u;
+        }
+        rcache.words[cache_word(entry, E_SUM_COUNT)] = 0u;
+        rcache.words[cache_word(entry, E_STAMP)] = frame;
+    }
+    if (overflow != 0u && oldest >= 0)
+    {
+        for (uint k = 0u; k < CACHE_ENTRY_WORDS; k++)
+            rcache.words[cache_word(oldest, k)] = 0u;
+        rcache.words[CACHE_KEYS + uint(oldest)] = 0u;
+    }
+}
+
+// CACHE_KEEP's texel: a bucket copied into the buffer's kept half, or (with RESET) back from it (the workbench's
+// checkpoint, xgpu_vulkan_lt.c's: the cache is the pass's frame-to-frame state too)
+void cache_copy_main(ivec2 texel, bool keep)
+{
+    uint bucket = uint(texel.x) + uint(texel.y) * uint(CACHE_PATH_SIDE);
+    if (bucket >= CACHE_BUCKETS)
+        return;
+    uint from = keep ? 0u : CACHE_WORDS, to = keep ? CACHE_WORDS : 0u;
+    rcache.words[to + bucket] = rcache.words[from + bucket];
+    for (uint i = 0u; i < CACHE_BUCKET; i++)
+    {
+        uint entry = bucket * CACHE_BUCKET + i, first = CACHE_DATA + entry * CACHE_ENTRY_WORDS;
+        rcache.words[to + CACHE_KEYS + entry] = rcache.words[from + CACHE_KEYS + entry];
+        for (uint k = 0u; k < CACHE_ENTRY_WORDS; k++)
+            rcache.words[to + first + k] = rcache.words[from + first + k];
+    }
+}
+
+// CACHE_CLEAR's texel: a bucket let go of (the cache started again: a new level, a cut, a replay from its start)
+void cache_clear_main(ivec2 texel)
+{
+    uint bucket = uint(texel.x) + uint(texel.y) * uint(CACHE_PATH_SIDE);
+    if (bucket >= CACHE_BUCKETS)
+        return;
+    rcache.words[bucket] = 0u;
+    for (uint i = 0u; i < CACHE_BUCKET; i++)
+    {
+        int entry = int(bucket * CACHE_BUCKET + i);
+        rcache.words[CACHE_KEYS + uint(entry)] = 0u;
+        for (uint k = 0u; k < CACHE_ENTRY_WORDS; k++)
+            rcache.words[cache_word(entry, k)] = 0u;
+    }
+}
 // the bounce's samples about pixel on its surface (the 5x5 blocks about its own, Gaussian, 3 pixels; each block's traced pixel within a
 // few pixels, the same owner, its normal within 25 degrees and its point on this pixel's plane)
 vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
@@ -1178,74 +1433,17 @@ void main()
             direct.a);
         return;
     }
-    if ((flags & CACHE_RESOLVE) != 0)
+    if ((flags & (CACHE_UPDATE | CACHE_RESOLVE | CACHE_CLEAR | CACHE_KEEP)) != 0)
     {
-        // (the slot's mean and packed count, check, light hash: count + 512 (check + 16 hash))
-        vec4 before = texelFetch(cache_image, pixel, 0);
-        result = (flags & RESET) != 0 ? vec4(0.0) : before;
-        if ((flags & RESET) != 0)
-            return;
-        // (the slot's cell: its cascade, octant and wrapped index; the window's cell there about the eye)
-        int k = pixel.y / (CELLS * 8);
-        uint octant = uint((pixel.y / CELLS) % 8);
-        ivec3 wrapped = ivec3(pixel.x % CELLS, pixel.x / CELLS, pixel.y % CELLS);
-        float size = cascade_size(k);
-        ivec3 origin = ivec3(floor(pass.camera[0].xyz / size)) - CELLS / 2;
-        ivec3 c = origin + ((wrapped - origin) & (CELLS - 1));
-        vec3 centre = (vec3(c) + 0.5) * size;
-        vec2 at;
-        float along;
-        if (!project_now(centre, at, along))
-            return;
-        // (the cell's half width in pixels; 4x4 taps over it, each a bounce block's sample taken where its traced
-        // pixel's point is of this cell (its cascade, place and octant); the slot keyed by its own cell's lights,
-        // cell_hash)
-        float reach = clamp(0.5 * size / (length(pass.camera[2].xyz) * along) * 0.5 *
-            float(pass.corners.z - pass.corners.x), 1.0, 64.0);
-        ivec2 blocks = ivec2(pass.indirect[0].xy);
-        int phase = int(pass.indirect[1].y);
-        vec3 sum = vec3(0.0);
-        float samples = 0.0;
-        uint light = cell_hash(c, k);
-        for (int t = 0; t < 16; t++)
-        {
-            vec2 q = at + (vec2(float(t & 3), float(t >> 2)) - 1.5) / 1.5 * reach;
-            ivec2 block = ivec2(floor(q * 0.5));
-            if (any(lessThan(block, ivec2(0))) || any(greaterThanEqual(block, blocks)))
-                continue;
-            // (the block's pixel of this frame's phase first, from the inputs alone: where it has a surface it is the
-            // one traced (bounce_main takes the first in turn that has one), so a point of another cell or octant is
-            // left out before its sample is read; else the sample says which was)
-            vec3 sp, sn;
-            bool known = point_at(block * 2 + block_pixel(phase), sp, sn);
-            if (known && (cascade_of(sp) != k || octant_of(sn) != octant || ivec3(floor(sp / size)) != c))
-                continue;
-            vec4 s = texelFetch(reservoirs, block, 0);
-            if (s.a < 0.5)
-                continue;
-            int which = int(floor((s.a - 1.0) / 1024.0));
-            if (!known && (!point_at(block * 2 + block_pixel(phase + which), sp, sn) || cascade_of(sp) != k ||
-                octant_of(sn) != octant || ivec3(floor(sp / size)) != c))
-                continue;
-            // (a dynamic object's surface, its owner's instance, is no cell's: the cache is the world's, still, and an
-            // object moves through its cells (a Pelican in flight); its light is the object's own, cache_at's)
-            if (texelFetch(inputs, block * 2 + block_pixel(phase + which), 0).w != 0u)
-                continue;
-            sum += s.rgb;
-            samples += 1.0;
-        }
-        if (samples < 0.5)
-            return;
-        uint packed = uint(max(before.a, 0.0)), count = packed & 511u, check = cell_check(c, k);
-        vec3 mean = before.rgb;
-        if (count == 0u || ((packed >> 9) & 15u) != check || (packed >> 13) != light || (flags & CACHE_REPLACE) != 0)
-        {
-            count = 0u;
-            mean = vec3(0.0);
-        }
-        float total = min(float(count) + samples, CACHE_CAP), kept = max(total - samples, 0.0);
-        mean = (mean * kept + sum * (total - kept) / samples) / total;
-        result = vec4(mean, float(uint(total) + 512u * (check + 16u * light)));
+        result = vec4(0.0);
+        if ((flags & CACHE_UPDATE) != 0)
+            cache_update_main(pixel);
+        else if ((flags & CACHE_RESOLVE) != 0)
+            cache_resolve_main(pixel);
+        else if ((flags & CACHE_CLEAR) != 0)
+            cache_clear_main(pixel);
+        else
+            cache_copy_main(pixel, (flags & RESET) == 0);
         return;
     }
     vec3 p, n, shaded;
