@@ -941,6 +941,25 @@ hit set's binding 2: made of bytes (its contents undefined until the
 cache's first clear), the same one kept where it is that size; 0 lets it
 go. Whether it is had */
 int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
+/* the light tree's storage buffer (xgpu_vulkan_lt_indirect.c's,
+lt/light_tree.glsl), the hit set's binding 3: made of at least bytes (its
+contents undefined until the tree's build), kept where it is so large; 0
+lets it go. Whether it is had */
+int xgpu_vulkan_rt_light_tree(uint64_t bytes);
+/* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
+made again where the structure's instances or the materials' evaluations
+changed: its word and its count; its generation (a new list a new one; 0
+none) */
+uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
+/* (TRANSITIONAL, until the shaders' radiosity power comes with their
+materials) the list's emitter a triangle of the level's light sources' rule
+is (lt_emitters.c's: lifted lift world units along its winding's normal),
+whose light the light tree has (-1 none), so the rule's is left out; and
+that emitter's shader's intensity, the rule's radiance (its radiosity power
+x colour of emitted light / pi), which the tree's leaf takes as its
+material's self-illumination pattern's mean */
+int xgpu_vulkan_rt_emitter_owned(const float lifted[9], float lift);
+void xgpu_vulkan_rt_emitter_intensity(int emitter, const float radiance[3]);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
