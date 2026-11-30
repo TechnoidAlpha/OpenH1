@@ -1916,8 +1916,8 @@ from the first entry, and their count), then the entries, three words each:
 a material's index (struct xgpu_world_rt_material's), the self-illumination
 colour and the change colour a model's draw of its shader takes for that
 instance's object this frame (D3DCOLOR, rasterizer_xbox_models.c's stage 1
-and 2 c0), at most XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (four a most
-instances' worth: the hit table's room). The hit table's
+and 2 c0), at most XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (four for each
+of the most instances: the hit table's room). The hit table's
 XGPU_SPIRV_RT_HIT_INSTANCES block holds them by the built instance's id, so a
 ray's model hit evaluates its material with its own object's colours */
 #define XGPU_WORLD_AO_MESH_INSTANCE_COLOURS 8u
