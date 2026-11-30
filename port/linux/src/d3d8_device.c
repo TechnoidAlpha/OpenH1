@@ -120,6 +120,8 @@ static long ui_offset;
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
 off, 1 "fsr", 2 "dlss", 3 "metalfx") */
 int motion_vectors_technique(void);
+/* (motion_vectors.h's: DLSS Ray Reconstruction reconstructs the view) */
+int halo_motion_ray_reconstructed(void);
 
 /* whether a window's 3D view is upscaled by the backend: AMD FSR
 (display.temporal_aa "fsr"), NVIDIA DLSS ("dlss") or MetalFX ("metalfx"),
@@ -200,6 +202,7 @@ static int anti_aliasing_value = -1;
 static int anti_aliasing_samples;
 
 static void anti_aliasing_prepare(void);
+int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
 
 /* display.anti_aliasing's value (none of them: the first, off) */
 static void anti_aliasing_read(void)
@@ -208,15 +211,25 @@ static void anti_aliasing_read(void)
 	static unsigned long read_at = (unsigned long)-1;
 	/* (and as display.temporal_aa's FSR comes and goes) */
 	static int read_temporal = -1;
+	/* (and as display.ray_traced_lighting comes and goes) */
+	static int read_traced = -1;
+	int multisampled = 0;
 	unsigned long changes = config_changes();
 	int temporal = temporal_upscaling() != 0;
+	/* (display.ray_traced_lighting: the light applied once a pixel, from
+	the material pass's one-sample targets (M3's compose, xgpu_vulkan_lt.c):
+	a window of several samples a pixel is not one it composes, so "msaa2x"
+	and "msaa4x" are off with it; display.temporal_aa antialiases its
+	frames) */
+	int traced = lt_lights_pass_on() != 0;
 	const char *setting;
 	int value;
 
-	if (anti_aliasing_value >= 0 && read_at == changes && read_temporal == temporal)
+	if (anti_aliasing_value >= 0 && read_at == changes && read_temporal == temporal && read_traced == traced)
 		return;
 	read_at = changes;
 	read_temporal = temporal;
+	read_traced = traced;
 	setting = config_string("display.anti_aliasing");
 	for (value = NUMBER_OF_ANTI_ALIASING_VALUES - 1;
 		value > 0 && strcmp(setting, anti_aliasing_values[value].name);
@@ -227,12 +240,19 @@ static void anti_aliasing_read(void)
 	supersampling of this setting's) */
 	if (temporal)
 		value = 0;
+	if (traced && anti_aliasing_values[value].mode == _anti_aliasing_msaa)
+	{
+		multisampled = 1;
+		value = 0;
+	}
 	if (value == anti_aliasing_value)
 		return;
 	anti_aliasing_value = value;
 	if (temporal)
 		platform_log("anti-aliasing: off (display.temporal_aa \"%s\" antialiases)",
 			motion_vectors_technique() == 2 ? "dlss" : motion_vectors_technique() == 3 ? "metalfx" : "fsr");
+	else if (multisampled)
+		platform_log("anti-aliasing: off (display.ray_traced_lighting lights one sample a pixel, not \"%s\"'s)", setting);
 	else if (strcmp(setting, anti_aliasing_values[value].name))
 		platform_log("anti-aliasing: \"%s\" is unknown, so off", setting);
 	else
@@ -599,7 +619,7 @@ static int rt_reflections_wanted(void)
 void halo_rt_reflection(int reflection)
 {
 	/* (the draw's input whatever the setting: draw_inputs' rt_reflection) */
-	inputs.rt_reflection = reflection > 0 && reflection <= HALO_RT_REFLECTION_WATER ? (uint32_t)reflection : 0;
+	inputs.rt_reflection = reflection > 0 && reflection <= HALO_RT_REFLECTION_DYNAMIC_MIRROR ? (uint32_t)reflection : 0;
 }
 
 /* the class the draw traces its reflection as (xgpu.h's
@@ -9613,6 +9633,11 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 	return TRUE;
 }
 
+int halo_motion_ray_reconstructed(void)
+{
+	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
+}
+
 int halo_motion_jitter_phases(void)
 {
 	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
@@ -12571,7 +12596,8 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	/* (display.temporal_aa: the objects' motion drawn in play, as
 	halo_motion_window draws it; the technique's own passes then prepared
 	too, as a walk's window's resolve prepares them) */
-	journal.motion = motion_vectors_technique() != 0 && anti_aliasing() != _anti_aliasing_msaa;
+	journal.motion = (motion_vectors_technique() != 0 || halo_motion_ray_reconstructed()) &&
+		anti_aliasing() != _anti_aliasing_msaa;
 	journal.motion_objects = FALSE;
 	memset(&journal.last, 0, sizeof(journal.last));
 	journal_prefetch_begin((const uint32_t *)words, count);

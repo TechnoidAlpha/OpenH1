@@ -20,6 +20,9 @@ enum
 	/* the frames of the jitter's Halton (2, 3) sequence before it repeats
 	at the native scale; more below it (halo_motion_jitter_phases) */
 	MOTION_JITTER_BASE_PHASES = 8,
+	/* ... and the fewest with DLSS Ray Reconstruction (NVIDIA's DLSS-RR
+	integration guide: its jitter sequence at least 32 frames long) */
+	MOTION_JITTER_RAY_RECONSTRUCTION_PHASES = 32,
 	/* the objects whose nodes are kept (a power of two) */
 	MOTION_OBJECTS = 1024,
 	/* the most nodes an object's motion is kept for (MAXIMUM_NODES_PER_MODEL) */
@@ -101,8 +104,15 @@ int halo_motion_window(int on, float jitter_x, float jitter_y);
 /* the previous frame's registers beside c[reg] .. c[reg + count) */
 /* the frames of the jitter's sequence before it repeats: the upscaler's
 at the render scale, 8 times the display's pixels per the render's,
-squared (17 at 0.67), MOTION_JITTER_BASE_PHASES at the native scale */
+squared (17 at 0.67), MOTION_JITTER_BASE_PHASES at the native scale (with
+DLSS Ray Reconstruction motion_vectors_jitter's sequence at least
+MOTION_JITTER_RAY_RECONSTRUCTION_PHASES) */
 int halo_motion_jitter_phases(void);
+/* whether DLSS Ray Reconstruction reconstructs the window's view: the
+ray-traced lighting on (display.ray_traced_lighting) where the backend has
+it (xgpu_backend_capabilities' ray_reconstruction); the view then jittered
+and its objects' motion drawn, with or without display.temporal_aa */
+int halo_motion_ray_reconstructed(void);
 void halo_motion_previous_constants(int reg, float const (*values)[4], unsigned long count);
 /* the window's objects' span begun or ended, whatever the setting (the
 draws' input, journaled); their motion drawn while the window's is */

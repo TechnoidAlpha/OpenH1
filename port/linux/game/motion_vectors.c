@@ -24,8 +24,9 @@ own (it appeared, respawned, was teleported, changed its nodes): the frame
 before's registers are this frame's, so it moves with the camera.
 
 The jitter: a Halton (2, 3) offset of the window's pixels each frame (its
-sequence the upscaler's length: halo_motion_jitter_phases), while
-a technique is on, given to the front end, which moves the draws' pixels
+sequence the upscaler's length, or DLSS Ray Reconstruction's:
+halo_motion_jitter_phases), while a technique is on or Ray Reconstruction
+reconstructs the ray-traced lighting (halo_motion_ray_reconstructed), given to the front end, which moves the draws' pixels
 by it (the viewport's offset in the draws' uniforms, not the game's
 projection): the motion leaves it out, the HUD and menus never have it.
 
@@ -148,7 +149,15 @@ static real halton(unsigned long index, unsigned long base)
 void motion_vectors_jitter(unsigned long frame, real *x, real *y)
 {
 	int phases = halo_motion_jitter_phases();
-	unsigned long index = frame % (unsigned long)(phases > 0 ? phases : MOTION_JITTER_BASE_PHASES) + 1;
+	unsigned long index;
+
+	if (phases <= 0)
+		phases = MOTION_JITTER_BASE_PHASES;
+	/* (NVIDIA's DLSS-RR guide: Ray Reconstruction's sequence at least so
+	long, whatever the upscaler's) */
+	if (halo_motion_ray_reconstructed() && phases < MOTION_JITTER_RAY_RECONSTRUCTION_PHASES)
+		phases = MOTION_JITTER_RAY_RECONSTRUCTION_PHASES;
+	index = frame % (unsigned long)phases + 1;
 
 	*x = halton(index, 2) - 0.5f;
 	*y = halton(index, 3) - 0.5f;
@@ -274,20 +283,25 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 	struct motion_window *slot;
 	real jitter_x = 0.0f, jitter_y = 0.0f;
 	int technique = motion_vectors_technique();
+	/* (the ray-traced lighting reconstructed by DLSS Ray Reconstruction:
+	a temporal reconstruction of the window's view with or without a
+	technique, at the technique's place or else the tone map's, so its
+	draws jittered and its objects' motion drawn as a technique's) */
+	int reconstructed = halo_motion_ray_reconstructed();
 
 	motion_vectors.active = FALSE;
 	motion_vectors.drawing = NULL;
 	motion_vectors.drawing_nodes = motion_vectors.named_nodes = NULL;
 	/* (no technique, the light-transport pass on: the frame before's
 	registers alone, for the pre-pass's twins' motion, not jittered) */
-	if ((!technique && !lt_lights_sent()) || !eligible || local_player_index < 0 || local_player_index >= 4 ||
+	if ((!technique && !reconstructed && !lt_lights_sent()) || !eligible || local_player_index < 0 || local_player_index >= 4 ||
 		!frustum->projection_valid || !objects_made())
 	{
 		return FALSE;
 	}
-	if (technique)
+	if (technique || reconstructed)
 		motion_vectors_jitter(motion_vectors.frame, &jitter_x, &jitter_y);
-	if (!halo_motion_window(technique ? TRUE : HALO_MOTION_PREVIOUS, jitter_x, jitter_y))
+	if (!halo_motion_window(technique || reconstructed ? TRUE : HALO_MOTION_PREVIOUS, jitter_x, jitter_y))
 		return FALSE;
 	slot = &motion_vectors.windows[local_player_index];
 	window_camera(&motion_vectors.now, camera, frustum);

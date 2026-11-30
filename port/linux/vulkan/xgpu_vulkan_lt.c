@@ -3146,6 +3146,11 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	set only for the main draw, the reservoirs read another frame's copy or
 	none, and the level's emitters came out dark) */
 	params.owners[1] = xgpu_vulkan_rt_eval_frame_at();
+	/* (the scene's instances' colours and the light tree's model emitters'
+	instances, where its emitters on objects are: lt/light_tree.glsl's
+	tree_corner, tree_emitter_material) */
+	params.owners[2] = xgpu_vulkan_rt_instances_at();
+	params.owners[3] = xgpu_vulkan_rt_emitter_slots_at();
 	/* (W2's reservoirs: RIS and the temporal reuse, from the last frame's,
 	which the main draw then reuses spatially; the left half the dynamic
 	lights', the right half the level's light sources' (lt/e1.frag's

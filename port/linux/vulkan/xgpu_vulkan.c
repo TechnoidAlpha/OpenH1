@@ -14192,7 +14192,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	}
 	/* (display.temporal_aa "dlss": NVIDIA DLSS through NGX, where its module
 	is and the GPU is NVIDIA's: xgpu_vulkan_dlss.c) */
-	vk.capabilities.temporal_dlss = 0;
+	vk.capabilities.temporal_dlss = vk.capabilities.ray_reconstruction = 0;
 #if !defined(__ANDROID__) && !defined(__APPLE__)
 	/* (where the DLSS add-on could run, the game offers it: none with
 	HALO_VULKAN_NO_DLSS) */
@@ -14221,6 +14221,9 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		vk.capabilities.temporal_dlss = xgpu_vulkan_dlss_create(&device);
 		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": NVIDIA DLSS %s",
 			vk.capabilities.temporal_dlss ? "available" : "not available");
+		/* (the ray-traced lighting's denoiser chosen now that DLSS is
+		made: the game jitters its windows for Ray Reconstruction) */
+		vk.capabilities.ray_reconstruction = xgpu_vulkan_dlss_lt_selected();
 	}
 	/* (the frame's last pass's pipelines made now, as the loading screen's
 	presentation may draw it while a map is prepared) */

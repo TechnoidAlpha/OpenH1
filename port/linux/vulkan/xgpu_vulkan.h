@@ -282,6 +282,9 @@ struct xgpu_vulkan_capabilities
 	/* ... and the GPU an NVIDIA one where DLSS's add-on could run (Linux,
 	Windows): the game offers the add-on's download there (dlss_addon.c) */
 	int dlss_gpu;
+	/* ... and the ray-traced lighting's denoiser and upscaler NVIDIA DLSS
+	Ray Reconstruction (xgpu_vulkan_dlss_lt_selected, as DLSS is made) */
+	int ray_reconstruction;
 	/* the ray-traced scene's render geometry's budget (MB) by the GPU's
 	class: its type and device-local memory (0 without ray queries) */
 	int rt_budget;
@@ -955,14 +958,11 @@ made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0
 none) */
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
-/* (TRANSITIONAL, until the shaders' radiosity power comes with their
-materials) the list's emitter a triangle of the level's light sources' rule
-is (lt_emitters.c's: lifted lift world units along its winding's normal),
-whose light the light tree has (-1 none), so the rule's is left out; and
-that emitter's shader's intensity, the rule's radiance (its radiosity power
-x colour of emitted light / pi), which the tree's leaf takes as its
-material's self-illumination pattern's mean */
-int xgpu_vulkan_rt_emitter_owned(const float lifted[9], float lift);
+/* the light tree's model emitters' instances this frame (the current
+scene's copy in the hit table: each slot of the emitters' list its
+instance's transform, row-major 3x4, and its built id at word 12), made
+here; its word (0 none) */
+uint32_t xgpu_vulkan_rt_emitter_slots_at(void);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */

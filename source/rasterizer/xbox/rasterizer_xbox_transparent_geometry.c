@@ -171,6 +171,7 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_water.h"
 #include "rasterizer/xbox/shader_transparent_chicago_preprocessor.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
+int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
 
 /* ---------- constants */
 
@@ -3112,8 +3113,23 @@ void rasterizer_transparent_geometry_group_draw(
 										_shader_type_transparent_glass);
 							short reflection_type = glass->reflection_type;
 							long result;
+							/* port: with the ray-traced lighting no mirror's
+							window is drawn (render.c): the level's dynamic
+							mirror glass is drawn as other glass, its
+							reflection a cube map lookup whose texel is the
+							pass's traced reflection at the pixel
+							(HALO_RT_REFLECTION_DYNAMIC_MIRROR), the glass's
+							cube map where the rays leave the scene */
+							boolean traced_mirror = reflection_type ==
+								_shader_transparent_glass_reflection_type_dynamic_mirror &&
+								!group->node_matrices && lt_lights_pass_on();
 
-							if (reflection_type ==
+							if (traced_mirror)
+							{
+								reflection_type =
+									_shader_transparent_glass_reflection_type_flat_cube_map;
+							}
+							else if (reflection_type ==
 								_shader_transparent_glass_reflection_type_dynamic_mirror)
 							{
 								if (!global_window_parameters.has_mirror ||
@@ -3222,7 +3238,7 @@ void rasterizer_transparent_geometry_group_draw(
 
 							if ((glass->reflection_view_perpendicular_color.alpha > 0.0f ||
 									glass->reflection_view_parallel_color.alpha > 0.0f) &&
-								(glass->reflection_map.index != NONE ||
+								(glass->reflection_map.index != NONE || traced_mirror || /* port: (traced) */
 									reflection_type ==
 										_shader_transparent_glass_reflection_type_dynamic_mirror))
 							{
@@ -3424,7 +3440,8 @@ void rasterizer_transparent_geometry_group_draw(
 								map (texture 3) traced, the level's glass (its vertices
 								in the world; not a dynamic mirror's target:
 								port/linux/src/d3d8_device.c) */
-								halo_rt_reflection(!group->node_matrices &&
+								halo_rt_reflection(traced_mirror ? HALO_RT_REFLECTION_DYNAMIC_MIRROR :
+									!group->node_matrices &&
 									reflection_type != _shader_transparent_glass_reflection_type_dynamic_mirror ?
 									HALO_RT_REFLECTION_MIRROR : HALO_RT_REFLECTION_NONE);
 								rasterizer_transparent_geometry_group_draw__internal(group, FALSE);

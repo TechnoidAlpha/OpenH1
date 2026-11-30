@@ -22,8 +22,12 @@
 //   children to arrive (a stamp a frame exchanged at the node: the first to arrive stops), its box the children's,
 //   its power their sum, its cone their cones' union (Conty Estevez and Kulla's appendix).
 // The emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, in the hit table at the list's word): 8 words (the
-// count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners in the world, its mesh,
-// its triangle, its material, 4 spare words; its shader's intensity is its material record's, tree_given).
+// count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners, its mesh, its triangle,
+// its material, its instance's owner, its slot, 2 spare words; its shader's intensity is its material record's,
+// tree_given). The structure's emitters (owner 0, slot TREE_NONE) have their corners in the world; a rigid object's
+// (each triangle of its node's mesh whose model material glows on it: its self-illumination colour not black) in its
+// mesh's space, placed each frame by its slot's instance (tree_entry_corner), its radiance its material's emission
+// as drawn (tree_entry_material). The shape is built again when the set of emitters changes, refit every frame.
 //
 // An emitter's radiance (the one unit, as every light's): its material's evaluated emission there, the
 // self-illumination map's pattern and colour, normalized over the shader's surface (the area-weighted mean of its
@@ -217,6 +221,78 @@ vec3 tree_offset_ray(vec3 p, vec3 n)
         abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
 }
 
+// ---------- an emitter's entry in the list (the structure's corners in the world; a model's in its mesh's space,
+// placed by its slot's instance this frame: pass.owners.w, xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitter_slots_at, 16
+// words a slot, its transform (row-major 3x4) and its built instance's id at word 12)
+
+// an entry's slot (TREE_NONE: the structure's)
+uint tree_entry_slot(uint entry)
+{
+    return table.words[entry + 13u];
+}
+
+// a model entry's built instance this frame (TREE_NONE: not in the scene, no light)
+uint tree_entry_instance(uint entry)
+{
+    uint slot = tree_entry_slot(entry);
+    return slot == TREE_NONE || pass.owners.w == 0u ? TREE_NONE : table.words[pass.owners.w + slot * 16u + 12u];
+}
+
+// whether an entry's emitter is in the scene this frame
+bool tree_entry_here(uint entry)
+{
+    return tree_entry_slot(entry) == TREE_NONE || tree_entry_instance(entry) != TREE_NONE;
+}
+
+// a point (w 1) or direction (w 0) of an entry's mesh in the world
+vec3 tree_entry_world(uint entry, vec3 v, float w)
+{
+    uint slot = tree_entry_slot(entry);
+    if (slot == TREE_NONE || pass.owners.w == 0u)
+        return v;
+    uint at = pass.owners.w + slot * 16u;
+    vec4 x = vec4(v, w);
+    return vec3(dot(uintBitsToFloat(uvec4(table.words[at], table.words[at + 1u], table.words[at + 2u],
+        table.words[at + 3u])), x), dot(uintBitsToFloat(uvec4(table.words[at + 4u], table.words[at + 5u],
+        table.words[at + 6u], table.words[at + 7u])), x), dot(uintBitsToFloat(uvec4(table.words[at + 8u],
+        table.words[at + 9u], table.words[at + 10u], table.words[at + 11u])), x));
+}
+
+// an entry's corner k in the world this frame
+vec3 tree_entry_corner(uint entry, int k)
+{
+    uint at = entry + uint(k) * 3u;
+    return tree_entry_world(entry, vec3(uintBitsToFloat(table.words[at]), uintBitsToFloat(table.words[at + 1u]),
+        uintBitsToFloat(table.words[at + 2u])), 1.0);
+}
+
+// an entry's material at base coordinates st (the mesh's) over the footprint dx, dy: an environment shader's (the
+// structure's), or a model's with its object's colours this frame (lt/material.glsl's instance_colours at
+// pass.owners.z, the scene's copy; material_model). A model's glow has no radiosity power: its radiance is what it
+// shows, its emission as drawn (the content is display-referred and the pass's unit 1 is display white, so what the
+// camera sees of the glow is its radiance: its intensity 1, tree_material's)
+Material tree_entry_material(uint entry, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis)
+{
+    uint material = table.words[entry + 11u];
+    if (tree_entry_slot(entry) == TREE_NONE)
+        return material_environment(material, st, dx, dy, tbn, view_axis, pass.owners.y);
+    vec3 si, cc;
+    instance_colours(pass.owners.z, tree_entry_instance(entry), material, si, cc);
+    return material_model(material, st, dx, dy, tbn, view_axis, si, cc);
+}
+
+// a leaf's lit side's normal now: its triangle's (e1 x e2) on the side its leaf's cone faces (tree_leaf's: its
+// vertices' normals'), which a moving model's corners keep
+vec3 tree_leaf_normal(uint at, vec3 e1, vec3 e2)
+{
+    vec3 g = cross(e1, e2);
+    float length_g = length(g);
+    if (!(length_g > 0.0))
+        return tree_word_vec3(at + 8u);
+    g /= length_g;
+    return dot(g, tree_word_vec3(at + 8u)) < 0.0 ? -g : g;
+}
+
 // a leaf's light at p (n the geometric normal, shaded the bump-mapped one) for its point xi in [0, 1)^2 (uniform
 // over its triangle by area: density 1 over xi), unshadowed, in the pass's units (the irradiance over pi: emission x
 // cos x cos x area / (pi d^2), as lt/di.glsl's triangles); its shadow ray in origin, d, t
@@ -229,18 +305,19 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
         return vec3(0.0);
     uint at = tree_at(position), emitter = ltree.words[at + 12u];
     uint entry = ltree.words[4] + 8u + emitter * TREE_EMITTER_WORDS;
+    if (!tree_entry_here(entry))
+        return vec3(0.0);
     vec3 corner[3];
     for (int k = 0; k < 3; k++)
-        corner[k] = vec3(uintBitsToFloat(table.words[entry + uint(k) * 3u]),
-            uintBitsToFloat(table.words[entry + uint(k) * 3u + 1u]), uintBitsToFloat(table.words[entry + uint(k) * 3u + 2u]));
-    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u], material = table.words[entry + 11u];
+        corner[k] = tree_entry_corner(entry, k);
+    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u];
     float s = sqrt(xi.x), b1 = s * (1.0 - xi.y), b2 = s * xi.y;
     vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0], q = corner[0] + e1 * b1 + e2 * b2;
     vec3 to = q - p;
     float d2 = dot(to, to);
     if (!(d2 > 0.0))
         return vec3(0.0);
-    vec3 l = to * inversesqrt(d2), normal = tree_word_vec3(at + 8u);
+    vec3 l = to * inversesqrt(d2), normal = tree_leaf_normal(at, e1, e2);
     float emitting = dot(normal, -l), lit = dot(shaded, l);
     if (emitting <= 0.0 || lit <= 0.0 || dot(n, l) <= 0.0)
         return vec3(0.0);
@@ -260,7 +337,7 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
     mat3 frame = mat3(vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x),
         vec3(fc, sz + normal.y * normal.y * fa, -normal.y), normal);
-    Material m = material_environment(material, st, dx, dy, frame, l, pass.owners.y);
+    Material m = tree_entry_material(entry, st, dx, dy, frame, l);
     // (its pattern by its shader's intensity over the pattern's mean: the leaf's word 15, tree_leaf's)
     float intensity = tree_word_float(at + 15u);
     if (!m.known || !(intensity > 0.0))
@@ -303,9 +380,10 @@ uint tree_leaf_slot(uint padded, uint count, uint emitter)
     return TREE_HEADER + 4u * padded + 2u * count * TREE_NODE_WORDS + TREE_MATERIAL_TABLE + emitter;
 }
 
-// the list's emitter of a structure triangle (its mesh, its triangle, its material: the list's order, a material's
-// together, then by triangle and mesh, xgpu_vulkan_rt.c's rt_emitters_by_material), -1 none
-int tree_emitter_of(uint mesh, uint triangle, uint material)
+// the list's emitter of a triangle (its mesh, its triangle, its material, its instance's owner, 0 the structure: the
+// list's order, a material's together, then by triangle, mesh and owner, xgpu_vulkan_rt.c's rt_emitters_by_material),
+// -1 none
+int tree_emitter_of(uint mesh, uint triangle, uint material, uint owner)
 {
     uint list = ltree.words[4], count = table.words[list], ranges = list + 8u + count * TREE_EMITTER_WORDS;
     uint number = table.words[list + 7u];
@@ -318,14 +396,15 @@ int tree_emitter_of(uint mesh, uint triangle, uint material)
         while (low < high)
         {
             uint middle = (low + high) >> 1, e = list + 8u + middle * TREE_EMITTER_WORDS;
-            uint t = table.words[e + 10u], m = table.words[e + 9u];
-            if (t < triangle || (t == triangle && m < mesh))
+            uint t = table.words[e + 10u], m = table.words[e + 9u], o = table.words[e + 12u];
+            if (t < triangle || (t == triangle && (m < mesh || (m == mesh && o < owner))))
                 low = middle + 1u;
             else
                 high = middle;
         }
         uint e = list + 8u + low * TREE_EMITTER_WORDS;
-        return low < end && table.words[e + 10u] == triangle && table.words[e + 9u] == mesh ? int(low) : -1;
+        return low < end && table.words[e + 10u] == triangle && table.words[e + 9u] == mesh &&
+            table.words[e + 12u] == owner ? int(low) : -1;
     }
     return -1;
 }
@@ -352,16 +431,17 @@ float tree_leaf_chance(uint leaf, vec3 p, vec3 shaded)
     return 0.0;
 }
 
-// a leaf's point for xi (tree_light's) and its triangle's area
-vec3 tree_leaf_point(uint leaf, vec2 xi, out float area)
+// a leaf's point for xi (tree_light's), its triangle's area (0 where its model is not in the scene) and its lit
+// side's normal (tree_light's)
+vec3 tree_leaf_point(uint leaf, vec2 xi, out float area, out vec3 normal)
 {
     uint entry = ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS;
     vec3 corner[3];
     for (int k = 0; k < 3; k++)
-        corner[k] = vec3(uintBitsToFloat(table.words[entry + uint(k) * 3u]),
-            uintBitsToFloat(table.words[entry + uint(k) * 3u + 1u]), uintBitsToFloat(table.words[entry + uint(k) * 3u + 2u]));
+        corner[k] = tree_entry_corner(entry, k);
     vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0];
-    area = 0.5 * length(cross(e1, e2));
+    area = tree_entry_here(entry) ? 0.5 * length(cross(e1, e2)) : 0.0;
+    normal = tree_leaf_normal(tree_at(leaf), e1, e2);
     float s = sqrt(xi.x);
     return corner[0] + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
 }
@@ -373,12 +453,13 @@ float tree_cosine_density(uint leaf, vec2 xi, vec3 o, vec3 n)
     if (leaf >= tree_built_count())
         return 0.0;
     float area;
-    vec3 to = tree_leaf_point(leaf, xi, area) - o;
+    vec3 normal;
+    vec3 to = tree_leaf_point(leaf, xi, area, normal) - o;
     float d2 = dot(to, to);
     if (!(d2 > 0.0))
         return 0.0;
     vec3 l = to * inversesqrt(d2);
-    float c = dot(n, l), e = dot(tree_word_vec3(tree_at(leaf) + 8u), -l);
+    float c = dot(n, l), e = dot(normal, -l);
     return c > 0.0 && e > 0.0 ? c / TREE_PI * e * area / d2 : 0.0;
 }
 
@@ -404,15 +485,16 @@ int tree_cosine_candidate(vec3 o, vec3 n, vec2 u, int receiver, out vec2 xi)
         if ((candidate == 0 || candidate != receiver) && alpha_passes(q, d, cone))
             rayQueryConfirmIntersectionEXT(q);
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
-        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != 0)
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
         return -1;
+    // (the structure's triangle, or an object's: its owner the instance's custom index)
+    uint owner = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
     uint record = mesh << 2;
     uint triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
         (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
     uint material_word = table.words[table.words[record + 2u] + (triangle >> 1)];
-    int emitter = tree_emitter_of(mesh, triangle, (material_word >> ((triangle & 1u) << 4)) & 0xFFFFu);
+    int emitter = tree_emitter_of(mesh, triangle, (material_word >> ((triangle & 1u) << 4)) & 0xFFFFu, owner);
     if (emitter < 0)
         return -1;
     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
@@ -505,9 +587,7 @@ void tree_set3(uint at, vec3 value)
 // an emitter's corner k in the world (the list's)
 vec3 tree_corner(uint emitter, int k)
 {
-    uint at = tree_list() + 8u + emitter * TREE_EMITTER_WORDS + uint(k) * 3u;
-    return vec3(uintBitsToFloat(table.words[at]), uintBitsToFloat(table.words[at + 1u]),
-        uintBitsToFloat(table.words[at + 2u]));
+    return tree_entry_corner(tree_list() + 8u + emitter * TREE_EMITTER_WORDS, k);
 }
 
 // a 10-bit value's bits spread three apart
@@ -628,9 +708,9 @@ void tree_build(uint index)
 Material tree_emitter_emission(uint emitter, out float twice, out vec3 normal)
 {
     uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
-    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u], material = table.words[entry + 11u];
+    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u];
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
-    // (its corners' coordinates and normals, the mesh's attributes)
+    // (its corners' coordinates and normals, the mesh's attributes; a model's normals turned into the world)
     uint record = mesh << 2, attributes = table.words[record + 1u], corners = table.words[record] + primitive * 3u;
     vec2 uv[3];
     vec3 vertex_normal = vec3(0.0);
@@ -644,14 +724,20 @@ Material tree_emitter_emission(uint emitter, out float twice, out vec3 normal)
     twice = length(cross_ab);
     normal = twice > 0.0 ? cross_ab / twice : vec3(0.0, 0.0, 1.0);
     // (the side it lights: its vertices' normals', the side its shader draws)
-    if (dot(normal, vertex_normal) < 0.0)
+    if (dot(normal, tree_entry_world(entry, vertex_normal, 0.0)) < 0.0)
         normal = -normal;
     vec3 t, bt;
     float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
     t = vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x);
     bt = vec3(fc, sz + normal.y * normal.y * fa, -normal.y);
-    return material_environment(material, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0],
-        mat3(t, bt, normal), -normal, pass.owners.y);
+    if (!tree_entry_here(entry))
+    {
+        Material none;
+        none.known = false;
+        return none;
+    }
+    return tree_entry_material(entry, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0],
+        mat3(t, bt, normal), -normal);
 }
 
 // an emitter's shader's intensity (rgb): its material record's (xgpu_stream.h's xgpu_world_rt_material_eval: words
@@ -674,6 +760,12 @@ void tree_material(uint r)
         return;
     uint material = table.words[ranges + r * 3u], first = table.words[ranges + r * 3u + 1u],
         count = table.words[ranges + r * 3u + 2u];
+    // (a model's glow: its radiance what it shows, by 1, tree_entry_material's)
+    if (tree_entry_slot(list + 8u + first * TREE_EMITTER_WORDS) != TREE_NONE)
+    {
+        tree_set(tree_material_slot(material), 1.0);
+        return;
+    }
     float given = 0.0, emitted = 0.0;
     for (uint k = 0u; k < count; k++)
     {
