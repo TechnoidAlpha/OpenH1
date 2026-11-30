@@ -925,8 +925,13 @@ boolean bots_royale_item_allowed(long player_index, real_point3d const *point)
 	if (royale_player_state(player_index) != ROYALE_PLAYER_GULAG)
 		return bots_royale_point_safe(point);
 	arena = &bots_royale.config->gulag.bounds;
-	return point->x >= arena->minimum.x && point->x <= arena->maximum.x && point->y >= arena->minimum.y &&
-		point->y <= arena->maximum.y;
+	if (!(point->x >= arena->minimum.x && point->x <= arena->maximum.x && point->y >= arena->minimum.y &&
+		point->y <= arena->maximum.y))
+	{
+		return FALSE;
+	}
+	/* (Glassed's gulag is indoors: the roof's loot over it is not its floor's) */
+	return !royale_glassed() || (point->z >= arena->minimum.z && point->z <= arena->maximum.z);
 }
 
 boolean bots_royale_point_safe(real_point3d const *point)
