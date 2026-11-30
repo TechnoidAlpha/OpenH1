@@ -37,7 +37,10 @@ rate, VEHICLE_HIJACK_*_TICKS), and nothing new is drawn:
    animation begins), moved out along the seat's way in until a body
    standing there is clear of the vehicle (its physics, which keeps a
    biped out, and its model), on the floor; over the vehicle's side, low,
-   where the line crosses it. The jacker is set on the arc at each tick's end,
+   where the line crosses it. Where no body fits there (another vehicle
+   parked against that side, a wall), no hijack is offered: the jacker set
+   inside a vehicle is crushed by it (physics.c's vehicle collision damage),
+   so it is never begun. The jacker is set on the arc at each tick's end,
    moving along it between, airborne (the biped's own airborne pose), with
    its controls held, and lands there.
 2. The blow, as they come down: the melee's action (the third person's
@@ -233,6 +236,18 @@ struct vehicle_hijack_test_hold
 	real speed;
 };
 
+/* a vault's landing (vehicle_hijack_vault_landing) */
+struct vehicle_hijack_vault
+{
+	real_point3d entrance;
+	real_point3d landing;
+	real_vector3d out;
+	real reach;
+	real standing;
+	boolean mirrored;
+	boolean on_top;
+};
+
 /* ---------- globals */
 
 static struct
@@ -250,6 +265,8 @@ static struct
 /* ---------- prototypes */
 
 static void vehicle_hijack_ready(void);
+static boolean vehicle_hijack_vault_landing(long jacker_unit_index, long vehicle_index, short seat_index,
+	boolean boarding, struct vehicle_hijack_vault *vault);
 
 /* ---------- the decision */
 
@@ -512,6 +529,7 @@ short vehicle_hijack_seat_offered(
 		short seat_index;
 		real_point3d entrance;
 		real distance;
+		struct vehicle_hijack_vault vault;
 
 		if (!TEST_FLAG(_object_mask_unit, object_get(child_index)->object.type))
 			continue;
@@ -525,7 +543,10 @@ short vehicle_hijack_seat_offered(
 		{
 			continue;
 		}
-		if (distance < best_distance)
+		/* (room for the jacker's body where the leap would land them, as the
+		leap finds it; the dearest test, last) */
+		if (distance < best_distance && vehicle_hijack_vault_landing(player->unit_index, vehicle_index, seat_index,
+			vehicle_hijack_vehicle_kind(vehicle_index) == _vehicle_hijack_kind_tank, &vault))
 		{
 			best_distance = distance;
 			best_seat_index = seat_index;
@@ -604,10 +625,12 @@ static boolean vehicle_hijack_floor(
 	return TRUE;
 }
 
-/* whether a body standing at a point (its origin), on a floor, is clear of
-the vehicle: points round it at a body's half width and in it, from the
-floor to a body's height, none inside the vehicle's physics (which
-physics.c keeps a biped out of) or its model */
+/* whether a body standing at a point (its origin), on a floor, has room:
+points round it at a body's half width and in it, from the floor to a
+body's height, none inside what the game keeps a living biped out of
+(biped_fix_position's test: the level, its scenery, units and vehicles'
+models) nor inside a vehicle's physics (which physics.c keeps a biped out
+of) */
 static boolean vehicle_hijack_body_clear(
 	real_point3d const *origin,
 	real floor,
@@ -620,7 +643,7 @@ static boolean vehicle_hijack_body_clear(
 		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.7071068f, 0.7071068f }, { 0.0f, 1.0f }, { -0.7071068f, 0.7071068f },
 		{ -1.0f, 0.0f }, { -0.7071068f, -0.7071068f }, { 0.0f, -1.0f }, { 0.7071068f, -0.7071068f },
 	};
-	unsigned long const flags = FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_vehicles_bit);
+	unsigned long const flags = _collision_test_for_bipeds_living_flags;
 	real bottom = MIN(floor, origin->z) + 0.1f;
 	short way, level;
 
@@ -716,9 +739,10 @@ static void vehicle_hijack_vault_place(
 /* the Scorpion's top over its driver's seat, where a body stands on it: down
 from above the seat onto the vehicle (its model), then up a little at a
 time until the body is clear of it (its physics and its model); FALSE if
-no top is found there */
+no top is found there, or no room on it */
 static boolean vehicle_hijack_tank_top(
-	struct vehicle_hijack_sequence const *sequence,
+	long jacker_unit_index,
+	long vehicle_index,
 	real_point3d const *seat,
 	real standing,
 	real_point3d *top)
@@ -730,8 +754,8 @@ static boolean vehicle_hijack_tank_top(
 
 	from.z += VEHICLE_HIJACK_TANK_PROBE;
 	if (!collision_test_vector(FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_vehicles_bit) |
-		FLAG(_collision_test_front_facing_surfaces_bit), &from, &down, sequence->jacker_unit_index, &collision) ||
-		collision.object_index != sequence->vehicle_index)
+		FLAG(_collision_test_front_facing_surfaces_bit), &from, &down, jacker_unit_index, &collision) ||
+		collision.object_index != vehicle_index)
 	{
 		return FALSE;
 	}
@@ -739,58 +763,57 @@ static boolean vehicle_hijack_tank_top(
 	{
 		*top = collision.point;
 		top->z += standing + raise;
-		if (vehicle_hijack_body_clear(top, collision.point.z + raise, sequence->vehicle_index,
-			sequence->jacker_unit_index))
-		{
-			break;
-		}
+		if (vehicle_hijack_body_clear(top, collision.point.z + raise, vehicle_index, jacker_unit_index))
+			return TRUE;
 	}
-	return TRUE;
+	return FALSE;
 }
 
-static void vehicle_hijack_launch(
-	struct vehicle_hijack_sequence *sequence)
+/* where a vault lands: beside the seat, or on the Scorpion's top (boarding),
+where the jacker's body fits; FALSE where nothing does (another vehicle
+parked against the seat's side, a wall), as the vault sets the jacker on its
+arc whatever is in the way, and a vehicle that finds a body inside it crushes
+it (physics.c's physics_compute_biped_collision) */
+static boolean vehicle_hijack_vault_landing(
+	long jacker_unit_index,
+	long vehicle_index,
+	short seat_index,
+	boolean boarding,
+	struct vehicle_hijack_vault *vault)
 {
-	struct biped_datum *biped = biped_try_and_get(sequence->jacker_unit_index);
-	struct object_datum *vehicle = object_get(sequence->vehicle_index);
-	real_point3d entrance, landing, seat;
-	real_vector3d out;
+	struct biped_datum *biped = biped_try_and_get(jacker_unit_index);
+	struct object_datum *vehicle = object_get(vehicle_index);
+	real_point3d seat;
 	real_matrix4x3 matrix;
 	real distance;
-	real standing;
 	real floor;
-	real reach;
-	boolean mirrored = FALSE;
-	boolean on_top = FALSE;
+	short step;
+	short steps = (short)(VEHICLE_HIJACK_LANDING_FARTHEST / VEHICLE_HIJACK_LANDING_STEP + 0.5f);
 
-	sequence->vaulting = FALSE;
-	if (!biped || !vehicle_hijack_reach(sequence->jacker_unit_index, sequence->vehicle_index, sequence->seat_index,
-		&entrance, &distance))
-	{
-		return;
-	}
-	sequence->vault_start = biped->object.position;
+	csmemset(vault, 0, sizeof(*vault));
+	if (!biped || !vehicle_hijack_reach(jacker_unit_index, vehicle_index, seat_index, &vault->entrance, &distance))
+		return FALSE;
 	/* (how high the jacker's origin stands over its floor, where it can be
 	found: the landing is at that height over the floor there) */
 	/* (the jacker's, standing on the floor; else a biped's) */
-	standing = VEHICLE_HIJACK_STANDING;
+	vault->standing = VEHICLE_HIJACK_STANDING;
 	if (!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) &&
-		vehicle_hijack_floor(&sequence->vault_start, sequence->vehicle_index, &floor) &&
-		sequence->vault_start.z - floor > 0.2f && sequence->vault_start.z - floor < 0.6f)
+		vehicle_hijack_floor(&biped->object.position, vehicle_index, &floor) &&
+		biped->object.position.z - floor > 0.2f && biped->object.position.z - floor < 0.6f)
 	{
-		standing = sequence->vault_start.z - floor;
+		vault->standing = biped->object.position.z - floor;
 	}
 	/* (the seat (its marker)) */
 	{
 		struct unit_seat *seat_definition = TAG_BLOCK_GET_ELEMENT(
-			&unit_definition_get(vehicle->definition_index)->unit.seats, sequence->seat_index, struct unit_seat);
+			&unit_definition_get(vehicle->definition_index)->unit.seats, seat_index, struct unit_seat);
 		struct object_marker marker;
 
 		seat = vehicle->object.bounding_sphere_center;
-		if (object_get_marker_by_name(sequence->vehicle_index, seat_definition->marker_name, &marker, 1))
+		if (object_get_marker_by_name(vehicle_index, seat_definition->marker_name, &marker, 1))
 			seat = marker.matrix.position;
 	}
-	object_get_world_matrix(sequence->vehicle_index, &matrix);
+	object_get_world_matrix(vehicle_index, &matrix);
 	/* (the side the jacker comes from, as Halo 2's: a seat entered from a
 	side (a Ghost's, a Warthog driver's) boarded from the other side too,
 	its entrance mirrored across the seat in the vehicle's frame) */
@@ -798,59 +821,84 @@ static void vehicle_hijack_launch(
 		real_point3d seat_local, entrance_local, jacker_local;
 
 		matrix4x3_inverse_transform_point(&matrix, &seat, &seat_local);
-		matrix4x3_inverse_transform_point(&matrix, &entrance, &entrance_local);
+		matrix4x3_inverse_transform_point(&matrix, &vault->entrance, &entrance_local);
 		matrix4x3_inverse_transform_point(&matrix, &biped->object.bounding_sphere_center, &jacker_local);
 		if (fabsf(entrance_local.y - seat_local.y) > VEHICLE_HIJACK_SIDE_ENTRANCE &&
 			(entrance_local.y - seat_local.y) * (jacker_local.y - seat_local.y) < 0.0f)
 		{
 			entrance_local.y = 2.0f * seat_local.y - entrance_local.y;
-			matrix4x3_transform_point(&matrix, &entrance_local, &entrance);
-			mirrored = TRUE;
+			matrix4x3_transform_point(&matrix, &entrance_local, &vault->entrance);
+			vault->mirrored = TRUE;
 		}
 	}
 	/* the Scorpion: its top, over the driver's hatch */
-	if (sequence->boarding)
-		on_top = vehicle_hijack_tank_top(sequence, &seat, standing, &landing);
-	if (!on_top)
+	if (boarding)
+		vault->on_top = vehicle_hijack_tank_top(jacker_unit_index, vehicle_index, &seat, vault->standing, &vault->landing);
+	if (vault->on_top)
 	{
-		/* the landing: the seat's entrance (where its enter animation
-		begins), moved out along the seat's way in until a body there is
-		clear of the vehicle, on the floor */
-		/* (the way out: from the seat (its marker) to its entrance, the way
-		the enter animation comes in: a Ghost's or a Warthog driver's side,
-		a Warthog gunner's back) */
-		vector_from_points3d(&seat, &entrance, &out);
-		out.k = 0.0f;
-		if (normalize3d(&out) == 0.0f)
-		{
-			vector_from_points3d(&vehicle->object.bounding_sphere_center, &entrance, &out);
-			out.k = 0.0f;
-			if (normalize3d(&out) == 0.0f)
-				out = *global_forward3d;
-		}
-		/* (out along the way in, a step at a time, to where the jacker's
-		body (points about it, from the feet to the head) is clear of the
-		vehicle: its physics, which physics.c keeps a biped out of, and its
-		model) */
-		for (reach = 0.0f; reach <= VEHICLE_HIJACK_LANDING_FARTHEST; reach += VEHICLE_HIJACK_LANDING_STEP)
-		{
-			landing.x = entrance.x + out.i * reach;
-			landing.y = entrance.y + out.j * reach;
-			landing.z = entrance.z;
-			if (vehicle_hijack_floor(&landing, sequence->vehicle_index, &floor) && fabsf(floor - entrance.z) < 2.0f)
-				landing.z = floor + standing;
-			if (vehicle_hijack_body_clear(&landing, floor, sequence->vehicle_index, sequence->jacker_unit_index))
-				break;
-		}
+		vector_from_points3d(&seat, &vault->landing, &vault->out);
+		return TRUE;
 	}
-	else
+	/* the landing: the seat's entrance (where its enter animation
+	begins), moved out along the seat's way in until a body there is
+	clear of the vehicle, on the floor */
+	/* (the way out: from the seat (its marker) to its entrance, the way
+	the enter animation comes in: a Ghost's or a Warthog driver's side,
+	a Warthog gunner's back) */
+	vector_from_points3d(&seat, &vault->entrance, &vault->out);
+	vault->out.k = 0.0f;
+	if (normalize3d(&vault->out) == 0.0f)
 	{
-		vector_from_points3d(&seat, &landing, &out);
-		reach = 0.0f;
+		vector_from_points3d(&vehicle->object.bounding_sphere_center, &vault->entrance, &vault->out);
+		vault->out.k = 0.0f;
+		if (normalize3d(&vault->out) == 0.0f)
+			vault->out = *global_forward3d;
 	}
+	/* (out along the way in, a step at a time (counted, so that the
+	farthest is tried too), to where the jacker's body (points about it,
+	from the feet to the head) is clear of the vehicle and anything else in
+	the way: their physics, which physics.c keeps a biped out of, and their
+	models) */
+	for (step = 0; step <= steps; step++)
+	{
+		vault->reach = VEHICLE_HIJACK_LANDING_STEP * (real)step;
+		vault->landing.x = vault->entrance.x + vault->out.i * vault->reach;
+		vault->landing.y = vault->entrance.y + vault->out.j * vault->reach;
+		vault->landing.z = vault->entrance.z;
+		floor = vault->entrance.z;
+		if (vehicle_hijack_floor(&vault->landing, vehicle_index, &floor) && fabsf(floor - vault->entrance.z) < 2.0f)
+			vault->landing.z = floor + vault->standing;
+		if (vehicle_hijack_body_clear(&vault->landing, floor, vehicle_index, jacker_unit_index))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static void vehicle_hijack_launch(
+	struct vehicle_hijack_sequence *sequence)
+{
+	struct biped_datum *biped = biped_try_and_get(sequence->jacker_unit_index);
+	struct object_datum *vehicle = object_get(sequence->vehicle_index);
+	struct vehicle_hijack_vault vault;
+	real_matrix4x3 matrix;
+
+	sequence->vaulting = FALSE;
+	if (!biped)
+		return;
+	/* (no room to land: no leap, the jacker left where they stand, which
+	the offer already makes sure of: vehicle_hijack_seat_offered) */
+	if (!vehicle_hijack_vault_landing(sequence->jacker_unit_index, sequence->vehicle_index, sequence->seat_index,
+		sequence->boarding, &vault))
+	{
+		error(_error_log, "hijack: no room for unit %lx to land by seat %d of vehicle %lx: no leap",
+			sequence->jacker_unit_index, sequence->seat_index, sequence->vehicle_index);
+		return;
+	}
+	sequence->vault_start = biped->object.position;
+	object_get_world_matrix(sequence->vehicle_index, &matrix);
 	/* (kept in the vehicle's frame: where the seat is as the vault comes
 	down, a moving vehicle's) */
-	matrix4x3_inverse_transform_point(&matrix, &landing, &sequence->vault_landing);
+	matrix4x3_inverse_transform_point(&matrix, &vault.landing, &sequence->vault_landing);
 	/* (low: a hop over the line; where the line at the waist crosses the
 	vehicle (its physics, which a biped is kept out of: from its front round
 	to the side), or the landing is on its top, raised to clear it at the
@@ -860,8 +908,8 @@ static void vehicle_hijack_launch(
 		struct collision_result collision;
 		real_vector3d across;
 
-		vector_from_points3d(&sequence->vault_start, &landing, &across);
-		if (on_top || (collision_test_vector(FLAG(_collision_test_objects_bit) |
+		vector_from_points3d(&sequence->vault_start, &vault.landing, &across);
+		if (vault.on_top || (collision_test_vector(FLAG(_collision_test_objects_bit) |
 			FLAG(_collision_test_objects_vehicles_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
 			FLAG(_collision_test_back_facing_surfaces_bit) | FLAG(_collision_test_use_vehicle_physics_bit),
 			&sequence->vault_start, &across, sequence->jacker_unit_index, &collision) &&
@@ -876,9 +924,10 @@ static void vehicle_hijack_launch(
 	error(_error_log, "hijack: vault of unit %lx from %.2f %.2f %.2f to %.2f %.2f %.2f (entrance %.2f %.2f %.2f%s, "
 		"out %.2f %.2f, the vehicle's side %.2f out, standing %.2f; the vehicle at %.3f a tick%s)",
 		sequence->jacker_unit_index, sequence->vault_start.x, sequence->vault_start.y, sequence->vault_start.z,
-		landing.x, landing.y, landing.z, entrance.x, entrance.y, entrance.z, mirrored ? ", the other side" : "",
-		out.i, out.j, reach, standing, magnitude3d(&vehicle->object.translational_velocity),
-		on_top ? ", onto its top" : sequence->boarding ? ", no top found: beside it" : "");
+		vault.landing.x, vault.landing.y, vault.landing.z, vault.entrance.x, vault.entrance.y, vault.entrance.z,
+		vault.mirrored ? ", the other side" : "", vault.out.i, vault.out.j, vault.reach, vault.standing,
+		magnitude3d(&vehicle->object.translational_velocity),
+		vault.on_top ? ", onto its top" : sequence->boarding ? ", no top found: beside it" : "");
 }
 
 static void vehicle_hijack_strike(
