@@ -37,6 +37,8 @@ void lt_musl_qsort(void *base, size_t count, size_t width, int (*compare)(void c
 
 /* (the one colour rule and the tool's unit, with the unit's powf) */
 #include "lt_light_colour.h"
+/* (a sky light's sun or fill bound, the pass's too) */
+#include "lt_sky_fill.h"
 
 #ifndef NONE
 #define NONE -1
@@ -72,16 +74,15 @@ The split between the two readings is measured, not tuned: on the bakes, a
 sky light 20 degrees wide or wider reads as its cone's radiance (c10's 20
 degrees, b30's and a30's 50), a narrower one as an irradiance like the sun
 (d20's 10 and 15 degree lights, k about 1; the 0.2-0.4 degree suns). So the
-bound is 20 degrees (LT_SKY_FILL_NARROWEST), less 0.1 degree so that a tag's
+bound is 20 degrees (lt_sky_fill.h's LT_SKY_FILL_NARROWEST, which the pass's
+kinds share), less 0.1 degree so that a tag's
 20 degrees stored a float's hair under it still counts as a fill; anywhere
 between 15 and 20 degrees fits every bake measured. (Not lt/indirect.glsl's
 SUN_SPEC_WIDEST, 11.5 degrees, the reflections' split: it would read d20's
-15 degree lights as radiances, about 25x too dark.) (Here, not in
-lt_light_colour.h: this file is the replay's light-list unit, so the
+15 degree lights as radiances, about 25x too dark.) (In lt_sky_fill.h, not
+lt_light_colour.h: both its readers are the replay's side, so the
 recordings keep their key.) */
 #define LT_SKY_SUN_K 1.0f
-/* (19.9 degrees in radians: 20 degrees, above) */
-#define LT_SKY_FILL_NARROWEST 0.34732052f
 #define LT_SKY_DOME_K 1.0f
 
 /* a sky light's power in the pass's unit: the narrow sun's an irradiance
