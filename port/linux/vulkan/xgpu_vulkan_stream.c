@@ -502,6 +502,7 @@ static struct
 	entry of the classic's, and the one being drawn (draw_pipeline); -1 the
 	setting not read yet */
 	int check;
+	unsigned check_generation;
 	struct xgpu_vulkan_image *check_images[2];
 	struct stream_pipeline *check_entries, *check_drawing;
 } material = { .check = -1 };
@@ -5469,8 +5470,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			for (k = 0; k < 3; k++)
 				material.targets[k] = prepass_image(material.targets[k], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
 					target->height);
-			if (material.check < 0)
+			/* (read again with the pass's settings: a replay's setting applies) */
+			if (material.check < 0 || material.check_generation != xgpu_vulkan_lt_settings_generation())
+			{
+				material.check_generation = xgpu_vulkan_lt_settings_generation();
 				material.check = getenv("HALO_LT_MATERIAL_CHECK") && atoi(getenv("HALO_LT_MATERIAL_CHECK")) == 1;
+			}
 			for (k = 0; material.check > 0 && k < 2; k++)
 				material.check_images[k] = prepass_image(material.check_images[k], XGPU_VULKAN_FORMAT_RGBA16F,
 					target->width, target->height);
