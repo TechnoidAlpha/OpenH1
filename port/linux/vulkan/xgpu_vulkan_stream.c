@@ -5196,6 +5196,10 @@ static int material_draw(const struct draw_input *input)
 	lit = *definition;
 	if (!model)
 		lit.key.lighting = XGPU_LIGHTING_ENVIRONMENT;
+	/* (its vertex colours the whole vertex light, as the check's classic
+	takes it: no light left to its pixels; the evaluation reads none of it
+	but the check's reproduction) */
+	lit.key.pixel.per_pixel_lighting = lit.pixel_program.per_pixel_lighting = 0;
 	entry = &material.entries[id];
 	if (memcmp(&lit, &material.definitions[id], sizeof(lit)))
 	{
@@ -5210,6 +5214,10 @@ static int material_draw(const struct draw_input *input)
 		material.check_definitions[id].key.pixel.dynamic_lights = 0;
 		material.check_definitions[id].pixel_program.dynamic_lights = 0;
 		material.check_definitions[id].key.pixel.hdr = 0;
+		/* (and its light the vertices', as the evaluation's v0: no light
+		found again at each pixel) */
+		material.check_definitions[id].key.pixel.per_pixel_lighting = 0;
+		material.check_definitions[id].pixel_program.per_pixel_lighting = 0;
 		material.check_definitions[id].key.pixel.texture_modes &= ~XGPU_TEXTURE_MODES_RT_REFLECTION;
 	}
 	material.fragment_drawn = model ? material.fragment_model : material.fragment;
