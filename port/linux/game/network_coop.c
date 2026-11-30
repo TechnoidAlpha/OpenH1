@@ -3617,6 +3617,7 @@ boolean network_coop_kept_revert(
 		return TRUE;
 	}
 	network_coop_reverted(now);
+	players_coop_progress_forget();
 	players_coop_visit_structure_bsps(label.visited_structure_bsps);
 	checkpoint_history_loaded(&label);
 	players_note_checkpoint();
@@ -3679,6 +3680,7 @@ void network_coop_game_started(
 		return;
 	}
 	network_coop_reverted(now);
+	players_coop_progress_forget();
 	if (from_kept)
 	{
 		players_coop_visit_structure_bsps(label.visited_structure_bsps);

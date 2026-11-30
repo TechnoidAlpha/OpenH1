@@ -105,6 +105,7 @@ static long game_time_get(void) { return 1611; }
 static void network_coop_reverted(long now) { (void)now; }
 static void players_note_checkpoint(void) {}
 static void players_coop_visit_structure_bsps(unsigned long visited) { (void)visited; }
+static void players_coop_progress_forget(void) {}
 void checkpoint_history_loaded(struct checkpoint_label const *label) { (void)label; }
 void checkpoint_history_skip_next(void) {}
 static char const *tag_get_name(long index) { (void)index; return "levels\\a30\\a30"; }
