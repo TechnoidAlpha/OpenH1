@@ -714,10 +714,10 @@ float di_triangle_draw(int row, vec3 p, inout vec2 xi)
     return t1.w * cos_light / (omega * d2);
 }
 
-// one candidate of a group drawn with density chance (the group's; v picks its light, xi its point) into the RIS of
-// count candidates (GRIS's constant weights)
-void di_candidate(int group, float chance, float v, vec2 xi, float count, vec3 p, vec3 n, vec3 shaded, int receiver,
-    inout DiReservoir r, inout float w_sum, inout float target, inout uint h)
+// one candidate of a group drawn with density chance (the group's; v picks its light, xi its point, drawn by the
+// light's own density): its row, chance by the light's share and the point's density; -1 none (chance 0). di_ris
+// weighs it into its RIS of count candidates (GRIS's constant weights)
+int di_candidate_draw(int group, inout float chance, float v, inout vec2 xi, vec3 p)
 {
     float share;
     int row = di_light_pick(group, v, share);
@@ -727,19 +727,7 @@ void di_candidate(int group, float chance, float v, vec2 xi, float count, vec3 p
         chance *= di_triangle_draw(row, p, xi);
     else if (light_kind == SPOT || light_kind == PANEL)
         chance *= di_disk_draw(row, p, xi);
-    if (chance <= 0.0)
-        return;
-    float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
-    if (t <= 0.0)
-        return;
-    float w = t / (count * chance);
-    w_sum += w;
-    if (random(h) * w_sum < w)
-    {
-        r.row = row;
-        r.xi = xi;
-        target = t;
-    }
+    return chance <= 0.0 ? -1 : row;
 }
 
 // ---------- the dynamic lights' candidates
@@ -844,140 +832,179 @@ float di_dynamic_weight(int group)
     return 0.0;
 }
 
-// RIS over the dynamic lights' candidates at p
-DiReservoir di_ris_dynamic(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out float target)
-{
-    DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
-    float w_sum = 0.0;
-    target = 0.0;
-    if (pass.di_power.y <= 0.0 || pass.di_counts.w <= pass.di_counts.z)
-        return r;
-    di_dynamic_read(p, n, shaded);
-    float count = float(DI_CANDIDATES);
-    int global_count = di_dynamic_total > 0.0 ? DI_DYNAMIC_GLOBAL : DI_CANDIDATES;
-    float global_share = float(global_count) / count, local_share = 1.0 - global_share;
-    for (int c = 0; c < global_count; c++)
-    {
-        float u = random(h), v = random(h);
-        vec2 xi = vec2(random(h), random(h));
-        int group = di_global_pick(u, 1);
-        // (a hero's light is the heroes' estimate's: its target here 0)
-        if (group == di_heroes.x || group == di_heroes.y)
-            continue;
-        float chance = global_share * di_texel(di_group_row(group), 3).w;
-        if (local_share > 0.0)
-            chance += local_share * di_dynamic_weight(group) / di_dynamic_total;
-        di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
-    }
-    int local_count = DI_CANDIDATES - global_count;
-    if (local_count > 0)
-    {
-        // (the pixel's candidates stratified over its weights: one walk of its lights, candidate j at
-        // (j + u) / local_count of their sum)
-        float step = di_dynamic_total / float(local_count), next = random(h) * step, up_to = 0.0;
-        int drawn = 0, last = -1;
-        for (int k = 0; k < di_local_count; k++)
-            if (di_local_g[k] != di_heroes.x && di_local_g[k] != di_heroes.y)
-                last = k;
-        for (int k = 0; k <= last && drawn < local_count; k++)
-        {
-            int group = di_local_g[k];
-            if (group == di_heroes.x || group == di_heroes.y)
-                continue;
-            float w = di_local_w[k];
-            up_to += w;
-            float chance = global_share * di_texel(di_group_row(group), 3).w + local_share * w / di_dynamic_total;
-            // (the last light takes what the sum's rounding leaves)
-            while (drawn < local_count && (next < up_to || k == last))
-            {
-                float v = random(h);
-                vec2 xi = vec2(random(h), random(h));
-                di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
-                drawn++;
-                next += step;
-            }
-        }
-    }
-    r.w = target > 0.0 ? w_sum / target : 0.0;
-    if (target <= 0.0)
-        r.row = -1;
-    return r;
-}
-
 // whether this RIS takes the block's cosine ray's candidate (di_sample sets it at the block's tracing pixel)
 bool di_cosine_here = false;
 
-// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
+// (di_ris's candidates' techniques: the light tree's leaves, a group's light (the rule's groups, the dynamic lights'),
+// the block's cosine ray)
+#define DI_FROM_TREE 0
+#define DI_FROM_GROUP 1
+#define DI_FROM_COSINE 2
+
+// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance. kind 0 the level's
+// light sources, 1 the dynamic lights.
+// Every candidate of either kind is drawn in turn by its own technique, then weighed by its light here through the
+// one di_light below: the light (with the light tree's material evaluation within it) is the RIS's heavy part, and
+// one call of it in one loop is one copy of it for the shader compiler (as each candidate's own call was one copy
+// each: eight of di_light, ~/dev/rt2-compile-fix.md). The candidates, their numbers and their order are the ones
+// each technique's own loop drew
 DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout uint h, out float target)
 {
-    if (kind == 1)
-        return di_ris_dynamic(p, n, shaded, receiver, h, target);
     DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
     float w_sum = 0.0;
     target = 0.0;
-    // (each kind of light its own candidates, a technique of its own: the level's light sources and the dynamic
-    // lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own samplers did not)
+    float count = float(DI_CANDIDATES);
+    // the level's light sources: (each kind of light its own candidates, a technique of its own: the level's light
+    // sources and the dynamic lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own
+    // samplers did not)
     // (the light tree's leaves take a share of the candidates, the rule's groups the rest: each candidate's chance
     // its own technique's by its share of the count, the two drawing apart lights)
-    int from_tree = tree_candidates(DI_CANDIDATES, pass.di_power.x);
-    float count = float(DI_CANDIDATES);
     // (the block's cosine ray at its tracing pixel, a technique of one candidate beside the tree's: each leaf
     // candidate's weight its target over count x its chance + the ray's density there, the balance heuristic over
     // the techniques that can draw it; lt/light_tree.glsl's tree_cosine_candidate. The groups' lights the ray never
     // draws: theirs stay as they were)
-    float cosine_count = di_cosine_here ? 1.0 : 0.0;
-    vec3 cosine_origin = ray_origin(p, n);
-    for (int c = 0; c < from_tree; c++)
+    int from_tree = 0;
+    float cosine_count = 0.0, groups_share = 0.0;
+    vec3 cosine_origin = vec3(0.0);
+    // the dynamic lights: DI_DYNAMIC_GLOBAL candidates by the view's importance, the rest the pixel's own (stratified
+    // over its lights' weights: one walk of them, candidate j at (j + u) / local_count of their sum; the last light
+    // takes what the sum's rounding leaves)
+    int global_count = 0, local_count = 0, last = -1, at = -1;
+    float global_share = 0.0, local_share = 0.0, step = 0.0, next = 0.0, up_to = 0.0, at_chance = 0.0;
+    int slots;
+    if (kind == 1)
     {
-        float chance;
-        int leaf = tree_pick(p, shaded, random(h), chance);
-        vec2 xi = vec2(random(h), random(h));
-        chance *= float(from_tree) / count;
-        if (leaf < 0 || !(chance > 0.0))
-            continue;
-        float t = luminance_of(di_light(DI_TREE_ROW + leaf, p, n, shaded, xi, receiver));
-        float cosine = di_cosine_here ? tree_cosine_density(uint(leaf), xi, cosine_origin, n) : 0.0;
-        float w = t > 0.0 ? t / (count * chance + cosine_count * cosine) : 0.0;
-        w_sum += w;
-        if (w > 0.0 && random(h) * w_sum < w)
-        {
-            r.row = DI_TREE_ROW + leaf;
-            r.xi = xi;
-            target = t;
-        }
+        if (pass.di_power.y <= 0.0 || pass.di_counts.w <= pass.di_counts.z)
+            return r;
+        di_dynamic_read(p, n, shaded);
+        global_count = di_dynamic_total > 0.0 ? DI_DYNAMIC_GLOBAL : DI_CANDIDATES;
+        global_share = float(global_count) / count;
+        local_share = 1.0 - global_share;
+        local_count = DI_CANDIDATES - global_count;
+        slots = DI_CANDIDATES;
     }
-    if (pass.di_power.x > 0.0 && from_tree < DI_CANDIDATES)
+    else
     {
-        di_cell_read(p + n * 0.02);
-        float groups_share = float(DI_CANDIDATES - from_tree) / count;
-        for (int c = from_tree; c < DI_CANDIDATES; c++)
+        from_tree = tree_candidates(DI_CANDIDATES, pass.di_power.x);
+        cosine_count = di_cosine_here ? 1.0 : 0.0;
+        cosine_origin = ray_origin(p, n);
+        groups_share = float(DI_CANDIDATES - from_tree) / count;
+        slots = DI_CANDIDATES + 1;
+    }
+    for (int c = 0; c < slots; c++)
+    {
+        // (the candidate: its technique, its light's row, its point xi; a group's light drawn from group with
+        // chance by v)
+        int from = DI_FROM_GROUP, row = -1, group = -1;
+        vec2 xi;
+        float chance = 0.0, v = 0.0;
+        if (kind == 0 && c < from_tree)
         {
-            float u = random(h), v = random(h);
-            vec2 xi = vec2(random(h), random(h));
-            int group = di_group_pick(u);
+            int leaf = tree_pick(p, shaded, random(h), chance);
+            xi = vec2(random(h), random(h));
+            chance *= float(from_tree) / count;
+            if (leaf < 0 || !(chance > 0.0))
+                continue;
+            from = DI_FROM_TREE;
+            row = DI_TREE_ROW + leaf;
+        }
+        else if (kind == 0 && c < DI_CANDIDATES)
+        {
+            if (!(pass.di_power.x > 0.0))
+                continue;
+            if (c == from_tree)
+                di_cell_read(p + n * 0.02);
+            float u = random(h);
+            v = random(h);
+            xi = vec2(random(h), random(h));
+            group = di_group_pick(u);
             if (group < 0)
                 continue;
-            di_candidate(group, di_group_chance(group) * groups_share, v, xi, count, p, n, shaded, receiver, r, w_sum,
-                target, h);
+            chance = di_group_chance(group) * groups_share;
         }
-    }
-    if (di_cosine_here)
-    {
-        vec2 xi;
-        int leaf = tree_cosine_candidate(cosine_origin, n, vec2(random(h), random(h)), receiver, xi);
-        if (leaf >= 0)
+        else if (kind == 0)
         {
-            float t = luminance_of(di_light(DI_TREE_ROW + leaf, p, n, shaded, xi, receiver));
-            float tree = from_tree > 0 ? float(from_tree) * tree_leaf_chance(uint(leaf), p, shaded) : 0.0;
-            float density = tree + tree_cosine_density(uint(leaf), xi, cosine_origin, n);
-            float w = t > 0.0 && density > 0.0 ? t / density : 0.0;
-            w_sum += w;
-            if (w > 0.0 && random(h) * w_sum < w)
+            if (!di_cosine_here)
+                continue;
+            int leaf = tree_cosine_candidate(cosine_origin, n, vec2(random(h), random(h)), receiver, xi);
+            if (leaf < 0)
+                continue;
+            from = DI_FROM_COSINE;
+            row = DI_TREE_ROW + leaf;
+        }
+        else if (c < global_count)
+        {
+            float u = random(h);
+            v = random(h);
+            xi = vec2(random(h), random(h));
+            group = di_global_pick(u, 1);
+            // (a hero's light is the heroes' estimate's: its target here 0)
+            if (group == di_heroes.x || group == di_heroes.y)
+                continue;
+            chance = global_share * di_texel(di_group_row(group), 3).w;
+            if (local_share > 0.0)
+                chance += local_share * di_dynamic_weight(group) / di_dynamic_total;
+        }
+        else
+        {
+            if (c == global_count)
             {
-                r.row = DI_TREE_ROW + leaf;
-                r.xi = xi;
-                target = t;
+                step = di_dynamic_total / float(local_count);
+                next = random(h) * step;
+                for (int k = 0; k < di_local_count; k++)
+                    if (di_local_g[k] != di_heroes.x && di_local_g[k] != di_heroes.y)
+                        last = k;
             }
+            // (on to the light the candidate's place in the walk falls in, the heroes passed over)
+            while (at < 0 || !(next < up_to || at == last))
+            {
+                at++;
+                int g = di_local_g[at];
+                if (g == di_heroes.x || g == di_heroes.y)
+                    continue;
+                float w = di_local_w[at];
+                up_to += w;
+                at_chance = global_share * di_texel(di_group_row(g), 3).w + local_share * w / di_dynamic_total;
+            }
+            group = di_local_g[at];
+            chance = at_chance;
+            v = random(h);
+            xi = vec2(random(h), random(h));
+            next += step;
+        }
+        if (from == DI_FROM_GROUP)
+        {
+            row = di_candidate_draw(group, chance, v, xi, p);
+            if (row < 0)
+                continue;
+        }
+        // (the candidate's light here: the one call)
+        float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
+        float w;
+        if (from == DI_FROM_GROUP)
+        {
+            if (t <= 0.0)
+                continue;
+            w = t / (count * chance);
+        }
+        else if (from == DI_FROM_TREE)
+        {
+            float cosine = di_cosine_here ? tree_cosine_density(uint(row - DI_TREE_ROW), xi, cosine_origin, n) : 0.0;
+            w = t > 0.0 ? t / (count * chance + cosine_count * cosine) : 0.0;
+        }
+        else
+        {
+            uint leaf = uint(row - DI_TREE_ROW);
+            float tree = from_tree > 0 ? float(from_tree) * tree_leaf_chance(leaf, p, shaded) : 0.0;
+            float density = tree + tree_cosine_density(leaf, xi, cosine_origin, n);
+            w = t > 0.0 && density > 0.0 ? t / density : 0.0;
+        }
+        w_sum += w;
+        if ((from == DI_FROM_GROUP || w > 0.0) && random(h) * w_sum < w)
+        {
+            r.row = row;
+            r.xi = xi;
+            target = t;
         }
     }
     r.w = target > 0.0 ? w_sum / target : 0.0;
@@ -1083,31 +1110,47 @@ float di_footprint(int row, vec3 p, vec3 n, float wide)
 
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
 // point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen; at a hit
-// (body: di_hit_light's), 0 where p is within the light's body (di_within_body)
-vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen,
-    bool body)
+// (body: di_hit_light's), 0 where p is within the light's body (di_within_body).
+// Drawn (di_hero_draw: the light's row, -1 none, xi moved to its point, its density) apart from its light there (one
+// di_light, the caller's), then shaded (di_hero_shade): a caller that weighs other lights too takes all of them
+// through its one di_light (di_hit_layers)
+int di_hero_draw(int first, int count, inout vec2 xi, float u, vec3 p, bool body, out float density)
 {
+    density = 0.0;
     if (first < 0 || count <= 0)
-        return vec3(0.0);
+        return -1;
     float share;
     int row = di_light_pick_rows(first, count, u, share);
     if (body && di_within_body(row, p))
-        return vec3(0.0);
-    float density = share;
+        return -1;
+    density = share;
     int light_kind = int(di_texel(row, 4).w);
     if (light_kind == DI_KIND_TRIANGLE)
         density *= di_triangle_draw(row, p, xi);
     else if (light_kind == SPOT || light_kind == PANEL)
         density *= di_disk_draw(row, p, xi);
-    if (!(density > 0.0))
-        return vec3(0.0);
-    vec3 f = di_light(row, p, n, shaded, xi, receiver);
+    return density > 0.0 ? row : -1;
+}
+
+// (f the drawn light's di_light, its last)
+vec3 di_hero_shade(vec3 f, int row, float density, vec3 p, vec3 n, bool seen, bool body)
+{
     if (dot(f, f) <= 0.0)
         return vec3(0.0);
     // (at a hit, a punctual light over the hit's footprint: di_footprint)
     if (body)
         f *= di_footprint(row, p, n, di_hit_wide);
     return f * (seen ? di_seen() : 1.0) / density;
+}
+
+vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen,
+    bool body)
+{
+    float density;
+    int row = di_hero_draw(first, count, xi, u, p, body, density);
+    if (row < 0)
+        return vec3(0.0);
+    return di_hero_shade(di_light(row, p, n, shaded, xi, receiver), row, density, p, n, seen, body);
 }
 
 vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ivec4 heroes)
@@ -1181,79 +1224,102 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     di_cosine_here = false;
     // (the dynamic lights' heroes: this pixel's, found by its RIS; the frame before's pixel's, kept)
     ivec4 heroes_now = kind == 1 ? di_hero_rows(di_heroes) : ivec4(-1, 0, -1, 0), heroes_before = ivec4(-1, 0, -1, 0);
-    if (r.row >= 0 && r.w > 0.0 && (pass.control.w & VISIBILITY) != 0)
-    {
-        di_light(r.row, p, n, shaded, r.xi, receiver);
-        if (di_seen() <= 0.0)
-            r.w = 0.0;
-    }
+    // (the history: the frame before's reservoir where the surface was)
     ivec2 q;
-    if (reuse && (pass.control.w & RESET) == 0 && reproject(p, n, owner_word, q))
+    bool history = reuse && (pass.control.w & RESET) == 0 && reproject(p, n, owner_word, q);
+    DiReservoir before = DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+    int row_now = -1;
+    float m_before = 0.0;
+    if (history)
     {
-        DiReservoir before = di_read(texelFetch(reservoirs, q + ivec2(kind * textureSize(inputs, 0).x, 0), 0));
+        before = di_read(texelFetch(reservoirs, q + ivec2(kind * textureSize(inputs, 0).x, 0), 0));
         // (the light's row now, by its stable id: none, the history dropped, not merged as dark)
-        int row_now = di_dynamic_row(before.row) ? int(di_texel(before.row, 7).x) : before.row;
-        float m_before = min(before.m, max(DI_M_CAP - r.m, 0.0));
-        if (row_now >= 0 && m_before > 0.0)
+        row_now = di_dynamic_row(before.row) ? int(di_texel(before.row, 7).x) : before.row;
+        m_before = min(before.m, max(DI_M_CAP - r.m, 0.0));
+    }
+    // (merge: the history's sample merged with this frame's; counted: a history without a sample, its count merged)
+    bool merge = history && row_now >= 0 && m_before > 0.0;
+    bool counted = history && !merge && before.row < 0 && m_before > 0.0;
+    vec3 was_n = vec3(0.0), was_p = vec3(0.0);
+    if (merge || counted)
+    {
+        was_p = di_previous_point(q, was_n);
+        if (kind == 1)
+            heroes_before = di_heroes_at(q);
+    }
+    // (the lights the reservoir weighs, in turn, through one di_light (its one copy for the shader compiler,
+    // ~/dev/rt2-compile-fix.md): e 0 this frame's pick, its shadow ray (an unseen pick keeps its count and weighs 0);
+    // the merge's targets (the balance heuristic's, below): e 1 the history's sample here now, its ray the validation
+    // ray, e 2 the history's on the frame before's surface by the frame before's record of its light, e 3 this
+    // frame's there (a history without a sample: e 3 alone). A target is the light less the domain's heroes')
+    float t_now_before = 0.0, seen_before = 1.0, t_was_before = 0.0, t_was_now = 0.0;
+    for (int e = 0; e < 4; e++)
+    {
+        bool fresh = r.row >= 0 && r.w > 0.0;
+        if (e == 0 ? !(fresh && (pass.control.w & VISIBILITY) != 0) : e < 3 ? !merge : !(merge || (counted && fresh)))
+            continue;
+        int row = e == 0 ? r.row : e == 1 ? row_now : e == 2 ? before.row : r.row >= 0 ? di_row_before(r.row) : -1;
+        vec2 xi = e == 0 || e == 3 ? r.xi : before.xi;
+        vec3 at = e < 2 ? p : was_p, at_n = e < 2 ? n : was_n;
+        float t = row >= 0 && (e == 0 || !di_hero_row(row, e == 1 ? heroes_now : heroes_before)) ?
+            luminance_of(di_light(row, at, at_n, shaded, xi, receiver)) : 0.0;
+        if (e == 0)
         {
-            // (the merge's MIS, the balance heuristic over the two techniques, this frame's RIS (count r.m) and the
-            // history (m_before): each sample's target at both, the history's on the frame before's surface by the
-            // frame before's record of its light; unbiased where the light moved (a lamp come nearer is not
-            // over-weighted, as the M-weighted merge did))
-            vec3 was_n, was_p = di_previous_point(q, was_n);
-            if (kind == 1)
-                heroes_before = di_heroes_at(q);
-            float t_now_before = di_target_of(row_now, before.xi, p, n, shaded, receiver, heroes_now);
-            // (the history's sample seen from here now: the validation ray. Both samples' targets here then carry
-            // this frame's visibility, the fresh pick's (traced above) and the history's: a history kept from when
-            // its light was seen, never tested again, outweighed the fresh picks that a wall hides (they weigh 0)
-            // and brightened the room by a fifth)
-            float seen_before = 1.0, seen_now = r.w > 0.0 ? 1.0 : 0.0;
+            if (di_seen() <= 0.0)
+                r.w = 0.0;
+        }
+        else if (e == 1)
+        {
+            // (the history's sample seen from here now: the validation ray, the ray of the di_light just taken.
+            // Both samples' targets here then carry this frame's visibility, the fresh pick's (traced above) and the
+            // history's: a history kept from when its light was seen, never tested again, outweighed the fresh picks
+            // that a wall hides (they weigh 0) and brightened the room by a fifth)
+            t_now_before = t;
             if (t_now_before > 0.0 && (pass.control.w & VISIBILITY) != 0)
-            {
-                di_light(row_now, p, n, shaded, before.xi, receiver);
                 seen_before = di_seen();
-            }
-            t_now_before *= seen_before;
-            target *= seen_now;
-            // (the frame before's targets with the visibility found here: the light seen then as now)
-            float t_was_before = di_target_of(before.row, before.xi, was_p, was_n, shaded, receiver, heroes_before) *
-                seen_before;
-            float t_was_now = r.row >= 0 ? di_target_of(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver,
-                heroes_before) * seen_now : 0.0;
-            float w_now = r.row >= 0 ? di_balance(r.m, target, m_before, t_was_now) * target * r.w : 0.0;
-            float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before.w;
-            DiReservoir merged = DiReservoir(-1, vec2(0.0), r.m + m_before, 0.0);
-            float w_sum = 0.0, chosen = 0.0;
-            di_take(merged, w_sum, chosen, r.row, r.xi, target, w_now, random(h));
-            di_take(merged, w_sum, chosen, row_now, before.xi, t_now_before, w_before, random(h));
-            merged.w = merged.row >= 0 && chosen > 0.0 ? w_sum / chosen : 0.0;
-            // (neither seen: a sample of weight 0 kept with the count, never the count dropped. A count that falls
-            // back to 1 whenever both samples are hidden depends on the visibility the weights depend on, and the
-            // M-weighted merge is unbiased only for counts that do not: a hidden sun's picks, frequent indoors, made
-            // a30's lamp-lit room 18% too bright)
-            if (merged.row < 0)
-            {
-                merged.row = r.row >= 0 ? r.row : row_now;
-                merged.xi = r.row >= 0 ? r.xi : before.xi;
-            }
-            r = merged;
         }
-        // (a history without a sample: its count merged all the same, this frame's sample weighed against it by
-        // the balance heuristic, as above with the history's weight 0)
-        else if (before.row < 0 && m_before > 0.0)
+        else if (e == 2)
+            t_was_before = t;
+        else
+            t_was_now = t;
+    }
+    if (merge)
+    {
+        // (the merge's MIS, the balance heuristic over the two techniques, this frame's RIS (count r.m) and the
+        // history (m_before): each sample's target at both, the history's on the frame before's surface by the
+        // frame before's record of its light; unbiased where the light moved (a lamp come nearer is not
+        // over-weighted, as the M-weighted merge did))
+        float seen_now = r.w > 0.0 ? 1.0 : 0.0;
+        t_now_before *= seen_before;
+        target *= seen_now;
+        // (the frame before's targets with the visibility found here: the light seen then as now)
+        t_was_before = t_was_before * seen_before;
+        t_was_now = r.row >= 0 ? t_was_now * seen_now : 0.0;
+        float w_now = r.row >= 0 ? di_balance(r.m, target, m_before, t_was_now) * target * r.w : 0.0;
+        float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before.w;
+        DiReservoir merged = DiReservoir(-1, vec2(0.0), r.m + m_before, 0.0);
+        float w_sum = 0.0, chosen = 0.0;
+        di_take(merged, w_sum, chosen, r.row, r.xi, target, w_now, random(h));
+        di_take(merged, w_sum, chosen, row_now, before.xi, t_now_before, w_before, random(h));
+        merged.w = merged.row >= 0 && chosen > 0.0 ? w_sum / chosen : 0.0;
+        // (neither seen: a sample of weight 0 kept with the count, never the count dropped. A count that falls
+        // back to 1 whenever both samples are hidden depends on the visibility the weights depend on, and the
+        // M-weighted merge is unbiased only for counts that do not: a hidden sun's picks, frequent indoors, made
+        // a30's lamp-lit room 18% too bright)
+        if (merged.row < 0)
         {
-            if (r.row >= 0 && r.w > 0.0)
-            {
-                vec3 was_n, was_p = di_previous_point(q, was_n);
-                if (kind == 1)
-                    heroes_before = di_heroes_at(q);
-                float t_was_now = di_target_of(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver,
-                    heroes_before);
-                r.w *= di_balance(r.m, target, m_before, t_was_now);
-            }
-            r.m += m_before;
+            merged.row = r.row >= 0 ? r.row : row_now;
+            merged.xi = r.row >= 0 ? r.xi : before.xi;
         }
+        r = merged;
+    }
+    // (a history without a sample: its count merged all the same, this frame's sample weighed against it by
+    // the balance heuristic, as above with the history's weight 0)
+    else if (counted)
+    {
+        if (r.row >= 0 && r.w > 0.0)
+            r.w *= di_balance(r.m, target, m_before, t_was_now);
+        r.m += m_before;
     }
     return r;
 }
@@ -1312,17 +1378,24 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     {
         if (rs[i].row < 0 || rs[i].w <= 0.0)
             continue;
-        float here = di_target_of(rs[i].row, rs[i].xi, p, n, shaded, receiver, hs[0]);
-        if (here <= 0.0)
-            continue;
-        float own = 0.0, all = 0.0;
+        // (its target at each reservoir's surface, the pixel's own first (j 0: here; none there, the pick skipped):
+        // one di_target_of)
+        float here = 0.0, own = 0.0, all = 0.0;
         for (int j = 0; j < count; j++)
         {
-            float t = j == 0 ? here : di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j]);
+            float t = di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j]);
+            if (j == 0)
+            {
+                here = t;
+                if (here <= 0.0)
+                    break;
+            }
             all += rs[j].m * t;
             if (j == i)
                 own = rs[j].m * t;
         }
+        if (here <= 0.0)
+            continue;
         float w = all > 0.0 ? own / all * here * rs[i].w : 0.0;
         if (w <= 0.0)
             continue;
@@ -1369,27 +1442,48 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
         return lit;
     // (di_ris's dynamic kind finds the hit's heroes, di_dynamic_read; none where it has no dynamic light to read)
     di_heroes = ivec2(-1);
-    for (int k = 0; k < 2; k++)
+    // (each kind's RIS pick (k 0, 1), then the 2 heroes' points (k 2, 3), in that order: each one's light at the hit
+    // through the one di_light here, as di_ris's candidates through its one)
+    ivec4 heroes = ivec4(-1, 0, -1, 0);
+    for (int k = 0; k < 4; k++)
     {
-        float target;
-        DiReservoir r = di_ris(p, n, shaded, receiver, k, h, target);
-        // (a pick whose body holds the hit: the emitter itself, di_within_body)
-        if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
-            continue;
-        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver) * di_footprint(r.row, p, n, wide);
-        if (dot(f, f) > 0.0)
+        int row;
+        vec2 xi;
+        float w = 0.0, density = 0.0;
+        if (k < 2)
         {
-            if (k == 0)
-                lit += f * (r.w * di_seen());
-            else
-                dynamic += f * (r.w * di_seen());
+            float target;
+            DiReservoir r = di_ris(p, n, shaded, receiver, k, h, target);
+            // (a pick whose body holds the hit: the emitter itself, di_within_body)
+            if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
+                continue;
+            row = r.row;
+            xi = r.xi;
+            w = r.w;
         }
-    }
-    ivec4 heroes = di_hero_rows(di_heroes);
-    for (int k = 0; k < 2; k++)
-    {
-        vec2 xi = vec2(random(h), random(h));
-        dynamic += di_hero_light(heroes[2 * k], heroes[2 * k + 1], xi, random(h), p, n, shaded, receiver, true, true);
+        else
+        {
+            if (k == 2)
+                heroes = di_hero_rows(di_heroes);
+            int first = heroes[2 * (k - 2)], count = heroes[2 * (k - 2) + 1];
+            xi = vec2(random(h), random(h));
+            row = di_hero_draw(first, count, xi, random(h), p, true, density);
+            if (row < 0)
+                continue;
+        }
+        // (a punctual light over the hit's footprint, di_footprint; a hero's as di_hero_shade has it)
+        vec3 f = di_light(row, p, n, shaded, xi, receiver);
+        if (k >= 2 && dot(f, f) <= 0.0)
+            continue;
+        f *= di_footprint(row, p, n, wide);
+        if (k < 2 && !(dot(f, f) > 0.0))
+            continue;
+        float seen = di_seen();
+        vec3 add = k >= 2 ? f * seen / density : f * (w * seen);
+        if (k == 0)
+            lit += add;
+        else
+            dynamic += add;
     }
     return lit;
 }
@@ -1438,7 +1532,8 @@ void main()
     // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
     bool reuse = (pass.control.w & GRADIENT) == 0;
     ivec2 q;
-    if ((pass.control.w & RESERVOIR) != 0)
+    bool reservoir = (pass.control.w & RESERVOIR) != 0;
+    if (reservoir)
     {
         // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
         // one, each domain's target the light less its own heroes')
@@ -1450,14 +1545,20 @@ void main()
             result = vec4(di_hero_rows(di_heroes));
             return;
         }
-        result = present ? di_write(di_sample(pixel, p, n, shaded, receiver, words.w, reuse, kind)) :
-            vec4(-1.0, 0.0, 0.0, 0.0);
-        return;
+        // (the pixel's reservoir of its kind: di_sample's, in the loop below)
+        if (!present)
+        {
+            result = vec4(-1.0, 0.0, 0.0, 0.0);
+            return;
+        }
     }
-    result = vec4(0.0);
-    guides_write(pixel, words, present);
-    if (!present)
-        return;
+    else
+    {
+        result = vec4(0.0);
+        guides_write(pixel, words, present);
+        if (!present)
+            return;
+    }
     vec3 lit = vec3(0.0);
     // (each kind's reservoir drawn this frame, its sample's visibility found there (traced for a fresh pick,
     // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface. At
@@ -1468,33 +1569,50 @@ void main()
     // swapped a pixel's colour between them for as long as its history kept it))
     bool reshade = (pass.control.w & GRADIENT) != 0;
     bool reused = (pass.di.x & DI_REUSE) != 0 && !reshade, kept = reshade && (pass.di.x & DI_KEPT) != 0;
-    bool spatial = reused && !lt_gradient_pixel(pixel, pass.history.y);
-    for (int k = 0; k < 2; k++)
+    bool spatial = !reservoir && reused && !lt_gradient_pixel(pixel, pass.history.y);
+    bool own = !reservoir && (reused || kept);
+    // (the reservoirs' draw: its one kind, written; the main draw: both kinds, shaded. Each kind's pick through one
+    // di_sample, one di_light and the heroes' one call: one copy each for the shader compiler, ~/dev/rt2-compile-fix.md)
+    for (int k = reservoir ? kind : 0; k < (reservoir ? kind + 1 : 2); k++)
     {
-        // (the dynamic lights' heroes: the pixel's kept ones (the frame before's in the re-shade), each its own
-        // point and ray every frame)
-        if (k == 1 && (reused || kept))
-            lit += di_heroes_light(pixel, p, n, shaded, receiver, di_heroes_at(pixel));
+        vec3 picked = vec3(0.0);
         if (spatial)
+            picked = di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
+        else
         {
-            lit += di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
-            continue;
-        }
-        if (reused || kept)
-        {
-            DiReservoir own = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
-            if (own.row >= 0 && own.w > 0.0)
+            // (the pixel's own reservoir where it was drawn already (reuse, or the re-shade's kept one); else RIS
+            // alone (and in the reservoirs' draw, the temporal reuse), drawn here)
+            DiReservoir r = own ? di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0)) :
+                di_sample(pixel, p, n, shaded, receiver, words.w, reservoir && reuse, k);
+            if (reservoir)
             {
-                vec3 f = di_light(own.row, p, n, shaded, own.xi, receiver);
-                lit += f * (own.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0));
+                result = di_write(r);
+                return;
             }
+            if (r.row >= 0 && r.w > 0.0)
+            {
+                vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
+                picked = own ? f * (r.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0)) : f * r.w;
+            }
+        }
+        if (k == 0)
+        {
+            lit += picked;
             continue;
         }
-        DiReservoir r = di_sample(pixel, p, n, shaded, receiver, words.w, false, k);
-        if (r.row >= 0 && r.w > 0.0)
-            lit += di_light(r.row, p, n, shaded, r.xi, receiver) * r.w;
-        if (k == 1)
-            lit += di_heroes_light(pixel, p, n, shaded, receiver, di_hero_rows(di_heroes));
+        // (the dynamic lights' heroes, each its own point and ray every frame: the pixel's kept ones (the frame
+        // before's in the re-shade), added before the reservoir's pick; else the ones its RIS just found, after it)
+        vec3 heroes = di_heroes_light(pixel, p, n, shaded, receiver, own ? di_heroes_at(pixel) : di_hero_rows(di_heroes));
+        if (own)
+        {
+            lit += heroes;
+            lit += picked;
+        }
+        else
+        {
+            lit += picked;
+            lit += heroes;
+        }
     }
     // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
     // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for
