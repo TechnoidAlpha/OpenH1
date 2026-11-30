@@ -2076,7 +2076,11 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	int stage;
 
 	memset(&draw, 0, sizeof(draw));
-	draw.pipeline = xgpu_vulkan_pipeline_ready(pass);
+	/* (made now and waited for where it is not yet, as the compose's: the
+	frame's light is never left out for a pipeline still compiling, which
+	left the compose without it; prepared as the map loads,
+	xgpu_vulkan_lt_prepare) */
+	draw.pipeline = xgpu_vulkan_pipeline(pass);
 	if (!draw.pipeline)
 		return;
 	for (stage = 0; stage < 4; stage++)
@@ -3086,7 +3090,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	if (!lt.dumps_read)
 		lt_dumps_read();
 	lt_state_frame = pass->history[1];
-	if (!xgpu_vulkan_pipeline_ready(&lt.pass) || !xgpu_vulkan_rt_build())
+	/* (its pipeline made now and waited for where it is not yet: the light
+	is this frame's, which the compose applies at the frame's first, never
+	a frame without it; lt_pass_draw) */
+	if (!xgpu_vulkan_pipeline(&lt.pass) || !xgpu_vulkan_rt_build())
 		return 1;
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)
@@ -3277,9 +3284,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			lt.guide_images[index] = lt_image(lt.guide_images[index], formats[index], size->width, size->height);
 			made = made && lt.guide_images[index];
 		}
-		/* (the pipeline with them made, else the draw as it was: the main
+		/* (the pipeline with them made now and waited for where it is not
+		yet; else, where it cannot be made, the draw as it was: the main
 		draw is never left out for its guides) */
-		if (made && xgpu_vulkan_pipeline_ready(di ? &lt.di_guides : &lt.pass_guides))
+		if (made && xgpu_vulkan_pipeline(di ? &lt.di_guides : &lt.pass_guides))
 		{
 			struct lt_params main_params = params;
 
@@ -3623,12 +3631,11 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 
 	if (!lt_shaders() || !full_guides || !lt.scale_down.pixel_shader || !lt.scale_up.pixel_shader)
 		return 0;
-	if (!xgpu_vulkan_pipeline_ready(&lt.scale_down) || !xgpu_vulkan_pipeline_ready(&lt.scale_up))
-	{
-		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down);
-		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_up);
+	/* (made now and waited for where they are not yet: the light at the
+	scale it is lit at from the first frame, never a frame of it at the
+	output's for a pipeline still compiling) */
+	if (!xgpu_vulkan_pipeline(&lt.scale_down) || !xgpu_vulkan_pipeline(&lt.scale_up))
 		return 0;
-	}
 	lt.low_inputs = lt_image(lt.low_inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
 	lt.low_guides = lt_image(lt.low_guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
 	if (!lt.low_inputs || !lt.low_guides)

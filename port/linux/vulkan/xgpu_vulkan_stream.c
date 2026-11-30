@@ -572,15 +572,15 @@ static struct
 	uint8_t depth_function, depth_write;
 	/* (M3) the view's structure composed (the light applied once: the
 	pre-pass's end, xgpu_vulkan_lt_compose), so that the walk leaves out the
-	passes whose light it applied (compose_skips); said once where it could
-	not be */
-	int composed, compose_said;
+	passes whose light it applied (compose_skips); where it could not be,
+	an error that fails the run (xgpu_vulkan_fail) */
+	int composed;
 	/* (M7) the view's structure is the material pass's (the light pass
 	on, not checking: the pre-pass's end tried the compose), whether or not
 	it was composed: the walk leaves out the passes the compose lights and
 	draws the models it lights without their colour all the same, so that
 	it draws no pipeline the map's preparation left out (a view not
-	composed, no light yet, an error said once) */
+	composed: an error that fails the run, never the classic passes) */
 	int owned;
 	/* (M3) a surface the compose cannot light, in a composed view: one
 	that reads the world's light but has no material (compose_unlit),
@@ -6482,20 +6482,28 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				full[axis + 2] = corners[axis + 2] < full[axis] ? full[axis] : corners[axis + 2] > size ? size :
 					corners[axis + 2];
 			}
+			/* (no material draw this pre-pass, or an empty window: nothing
+			for it to light, so nothing it leaves out) */
+			if (!material.drawn || full[2] <= full[0] || full[3] <= full[1])
+				material.composed = 1;
 			/* (a multisampled window: never one with the ray-traced lighting,
 			whose setting turns multisampling off (d3d8_device.c's
-			anti_aliasing_read); an error if one came, not composed) */
-			if (color && color->image && !(stream.samples > 1 && color->multisampled) && full[2] > full[0] &&
-				full[3] > full[1])
+			anti_aliasing_read)) */
+			else if (color && color->image && !(stream.samples > 1 && color->multisampled))
 				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &record->pass,
 					prepass.inputs);
-			if (!material.composed && !material.compose_said)
-			{
-				material.compose_said = 1;
-				host_logf(stream.samples > 1 ? HOST_LOG_ERROR : HOST_LOG_WARN, "vulkan: material pass: the light not "
-					"composed (%s)", stream.samples > 1 ? "a multisampled window, which the ray-traced lighting turns off" :
-					"no light or targets yet");
-			}
+			/* (M7: the light is this frame's, drawn above with its pipelines
+			waited for (xgpu_vulkan_lt_draw), so the compose has it from the
+			first frame; one not composed still is a failure, the structure
+			left out of the picture: an error that fails the run (goat-rig's
+			failed_signs), never the classic passes in its place, whose
+			pipelines the map's preparation no longer makes) */
+			if (!material.composed)
+				xgpu_vulkan_fail("material pass: the light not composed (%s): the structure left out",
+					stream.samples > 1 ? "a multisampled window, which the ray-traced lighting turns off" :
+					!color || !color->image ? "no window colour" : !xgpu_vulkan_rt_bounce_image() ?
+					"no light: the light pass drew none (its kernels, the scene or the lights' cells)" :
+					"the compose's targets or pipeline");
 		}
 		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
