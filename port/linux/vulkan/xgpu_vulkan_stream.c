@@ -1060,6 +1060,19 @@ static void prepass_prepare(void);
 static void rt_shadows_prepare(void);
 static void contact_shadows_prepare(void);
 
+/* (a map's preparation, as it sets the targets) the ray-traced lighting's
+pipelines asked for: its passes', and its compose's into the colour the
+map's draws go to (the window's among them; a multisampled one's never),
+whose pre-pass END preparation does not see */
+static void stream_lt_prepare(void)
+{
+	struct stream_target *color = target_get(stream.color);
+
+	xgpu_vulkan_lt_prepare();
+	if (color && color->image && !(stream.samples > 1 && color->multisampled))
+		xgpu_vulkan_lt_compose_prepare(color->format);
+}
+
 static void stream_set_targets(void *context, const struct xgpu_stream_set_targets *record)
 {
 	(void)context;
@@ -1094,7 +1107,7 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 		contact_shadows_prepare();
 		/* (the ray-traced lighting's: its kernels compiled as the map loads,
 		never at its first lit frame) */
-		xgpu_vulkan_lt_prepare();
+		stream_lt_prepare();
 	}
 	/* The game's clears of some of the colour's channels are of alpha alone
 	(a fog screen's, and a split screen's window's end, which the map's

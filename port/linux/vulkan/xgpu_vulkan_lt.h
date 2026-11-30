@@ -68,6 +68,9 @@ then not drawn) */
 /* the light applied once into the window's colour (M3: lt/compose.frag); FALSE not drawn */
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs);
+/* its pipeline into a window of format asked for (a map's preparation's:
+each colour its draws go to), where the pass is on */
+void xgpu_vulkan_lt_compose_prepare(uint8_t format);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
 /* why the last xgpu_vulkan_lt_draw bound no light (NULL: it bound one) */
