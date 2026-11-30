@@ -75,14 +75,6 @@ emitted exitance M, and a Lambertian emitter of exitance M has radiance
 M / pi in the pass's units. Checked against the per-BSP solves
 (port/assets/emitters/*.json, 2429 lamp groups' solved radiance over power
 x colour): median 0.27, power-weighted 0.43, each BSP's 0.15 to 0.6) */
-/* the shared emission model's class hook (2026-11-28 art decision): ENERGY glows
-(additive and plasma-style transparent shaders: plasma, shields, energy
-fields) take one class factor on both their drawn value and their cast
-light, so they glow like hot plasma; rt2-glow-power sets its value (1: the
-physical rule, as for every other glowing surface, until then). World
-lamps and panels stay physical (factor 1) */
-#define LT_EMITTERS_ENERGY_FACTOR 1.0f
-#define LT_EMITTERS_SHADER_TRANSPARENT_PLASMA 10
 /* (shader_definitions.h's environment type: glows toward its normal; any
 other, a transparent card, both ways) */
 #define LT_EMITTERS_SHADER_ENVIRONMENT 3
@@ -284,13 +276,6 @@ static void lt_emitters_rule(long shader_index, float radiance[3], int *two_side
 			radiance[channel] *= power * LT_TOOL_K;
 	}
 	*two_sided = shader && shader->base.type != LT_EMITTERS_SHADER_ENVIRONMENT;
-	/* (the energy class's factor) */
-	if (shader && shader->base.type == LT_EMITTERS_SHADER_TRANSPARENT_PLASMA)
-	{
-		radiance[0] *= LT_EMITTERS_ENERGY_FACTOR;
-		radiance[1] *= LT_EMITTERS_ENERGY_FACTOR;
-		radiance[2] *= LT_EMITTERS_ENERGY_FACTOR;
-	}
 }
 
 /* the BSP's glowing surfaces by the rule: every structure surface, opaque,
