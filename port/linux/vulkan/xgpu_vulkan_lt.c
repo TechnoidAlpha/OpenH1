@@ -56,6 +56,8 @@ read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 #include <string.h>
 
 #include "lt/xgpu_vulkan_lt_shaders.inc"
+/* (a sky light's sun or fill bound, the light list's) */
+#include "../game/lt_sky_fill.h"
 
 /* (debug.pass_times' name of the pass; HALO_VULKAN_DRAW_TIMES' kind) */
 #define LT_OWNER "LIGHT TRANSPORT"
@@ -241,8 +243,6 @@ _Static_assert(LT_TABLE_TEXELS == XGPU_SPIRV_LT_TABLE_TEXELS && LT_SUN_ROW == XG
 	LT_LAMP_ROW == XGPU_SPIRV_LT_LAMP_ROW && LT_LAMPS == XGPU_SPIRV_LT_LAMPS &&
 	LT_TABLE_ROWS == XGPU_SPIRV_LT_TABLE_ROWS, "the light table as the forward receivers read it (xgpu_spirv.h)");
 #define LT_ONLY_IDS 8
-/* a fill's angular diameter (a sky light this wide or wider: HALO_LT_KIND_OFF's fill, checking) */
-#define LT_FILL_DIAMETER 0.17453293f
 /* a level lit live: the radiosity tool's unit (lt_light_colour.h's
 LT_TOOL_K, 1 / pi; its records carry it; these for HALO_LT_REAL_SKY=1 on a
 recording made before) */
@@ -1888,7 +1888,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			/* (HALO_LT_KIND_OFF's sun, fill or dome, checking: the
 			workbench's terms) */
 			int kind = light->flags & XGPU_LT_LIGHT_SKY_DOME ? LT_KIND_SCALE_DOME :
-				light->angular_diameter >= LT_FILL_DIAMETER ? 4 : 3;
+				light->angular_diameter >= LT_SKY_FILL_NARROWEST ? 4 : 3;
 			float k = lt.kind_off[kind] ? 0.0f : 1.0f;
 
 			lt_set(t[4], light->power[0] * k, light->power[1] * k, light->power[2] * k, 0.0f);
@@ -1898,14 +1898,14 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		{
 			/* (HALO_LT_REAL_SKY=1, checking a recording made before: its
 			suns lit live by lt_lights.c's real k) */
-			float k = (light->angular_diameter >= LT_FILL_DIAMETER ? LT_REAL_FILL_POWER_SCALE :
+			float k = (light->angular_diameter >= LT_SKY_FILL_NARROWEST ? LT_REAL_FILL_POWER_SCALE :
 				LT_REAL_SUN_POWER_SCALE) / light->power_scale;
 
 			lt_set(t[4], light->power[0] * k, light->power[1] * k, light->power[2] * k, 0.0f);
 			real = 1;
 		}
 		else
-			lt_power(light, light->angular_diameter >= LT_FILL_DIAMETER ? 4 : 3, t[4]);
+			lt_power(light, light->angular_diameter >= LT_SKY_FILL_NARROWEST ? 4 : 3, t[4]);
 		t[4][3] = (float)LT_KIND_DIRECTIONAL;
 		lt_set(t[5], 0.0f, -1.0f, 0.0f, light->angular_diameter);
 		suns++;

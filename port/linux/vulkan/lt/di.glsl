@@ -1036,10 +1036,11 @@ bool di_within_body(int row, vec3 p)
 // (dOmega = cos dA / d^2), Omega_S by Van Oosterom and Strackee (1983) on S's two triangles. So the light at the hit
 // is di_light's times Omega_S / (|S| di_light_geometry): the same far off (Omega_S -> |S| cos / d^2), bounded near
 // (Omega_S <= 2 pi), never floored; the bump's tilt within the footprint not counted (below its size). 1 with no
-// footprint, no light from di_light, or another kind
+// footprint, no light from di_light, or another kind (a light tree leaf's row, past the table's: a triangle, its kind
+// never read from the table, which has no row there)
 float di_footprint(int row, vec3 p, vec3 n, float wide)
 {
-    int kind = int(di_texel(row, 4).w);
+    int kind = row >= DI_TREE_ROW ? DI_KIND_TRIANGLE : int(di_texel(row, 4).w);
     if (!(wide > 0.0) || (kind != POINT && kind != SPOT) || !(di_light_geometry > 0.0) ||
         !(dot(n, di_light_point - p) > 0.0))
         return 1.0;
