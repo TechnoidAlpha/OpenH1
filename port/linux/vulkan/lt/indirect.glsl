@@ -69,8 +69,10 @@
 #define CACHE_KEEP 1073741824
 #define GRID 67108864
 #define GRID_COPY 134217728
-// the light tree's draws (lt/light_tree.glsl: indirect[3].x says which)
-#define TREE 268435456
+// the light tree's draws (lt/light_tree.glsl: indirect[3].x says which). Bit 6, free in control.w beside lt/e1.frag's
+// flags (its GUIDES, bit 28, a bounce's and a reflection's draws carry: TREE was bit 28 too, and those draws ran
+// tree_main; tools/test_rt2_cache_layout.py checks the kernel's flags apart)
+#define TREE 64
 // (xgpu.h's XGPU_LT_GRID_*)
 #define GRID_WIDTH 160
 #define GRID_HEIGHT 90

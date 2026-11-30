@@ -89,7 +89,7 @@ GRID, GRID_COPY) */
 #define INDIRECT_GRID 67108864
 #define INDIRECT_GRID_COPY 134217728
 /* the light tree's draws (lt/light_tree.glsl's TREE_*: indirect[3].x) */
-#define INDIRECT_TREE 268435456
+#define INDIRECT_TREE 64
 #define INDIRECT_TREE_CODES 0u
 #define INDIRECT_TREE_SORT 1u
 #define INDIRECT_TREE_BUILD 2u

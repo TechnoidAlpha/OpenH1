@@ -20,9 +20,11 @@ FIELDS = {"E_STATIC": 6, "E_DYNAMIC": 6, "E_CENTROID": 3, "E_STATIC_COUNT": 1, "
 CACHE_MODES = {"CACHE_UPDATE": "INDIRECT_CACHE_UPDATE", "CACHE_RESOLVE": "INDIRECT_CACHE_RESOLVE",
                "CACHE_CLEAR": "INDIRECT_CACHE_CLEAR", "CACHE_KEEP": "INDIRECT_CACHE_KEEP",
                "CACHE_ON": "INDIRECT_CACHE_ON"}
-# lt/e1.frag's flags that the indirect kernel's draws carry beside its modes (GUIDES: the denoisers' guides)
-KERNEL = LT / "e1.frag"
-KERNEL_FLAGS = ("GUIDES",)
+# the indirect kernel's sources (lt/e1.frag with LT_INDIRECT and what it includes), the ones whose main() is another
+# kernel's
+INDIRECT_SOURCES = [LT / name for name in ("e1.frag", "gradient_pixel.glsl", "material.glsl", "di.glsl",
+                                           "light_tree.glsl", "indirect.glsl", "indirect_cache.glsl")]
+WITHOUT_MAIN = {LT / "e1.frag", LT / "di.glsl"}
 
 
 def defines(path):
@@ -79,24 +81,70 @@ def failures():
     for mine, theirs in CACHE_MODES.items():
         if modes.get(mine) is None or modes.get(mine) != c.get(theirs):
             problems.append(f"{mine} {modes.get(mine)} (indirect.glsl) != {theirs} {c.get(theirs)} (backend)")
-    flags = {name: value for name, value in modes.items() if value >= 4096 and not name.startswith(("GRID_W", "GRID_H",
-                                                                                                   "GRID_D"))}
-    kernel = defines(KERNEL)
-    flags.update({"e1.frag " + name: kernel[name] for name in KERNEL_FLAGS if kernel.get(name, 0) >= 4096})
+    problems += flag_failures({path: path.read_text() for path in INDIRECT_SOURCES + [BACKEND]})
+    return problems
+
+
+def without_main(text):
+    """a source without its main()'s body (lt/e1.frag's and lt/di.glsl's: drawn by their own kernels, not the
+    indirect one)"""
+    start = text.find("\nvoid main()")
+    if start < 0:
+        return text
+    end = text.find("\n}\n", start)
+    return text[:start] + (text[end + 2:] if end >= 0 else "")
+
+
+def flag_failures(texts):
+    """the indirect kernel's control.w flags (texts: each source's text by its path, the backend's too): every flag
+    its code tests (`flags & X`, `pass.control.w & X`, `& (X | Y)`), in any source it is made of, a bit of its own
+    that no other flag it tests takes, below bit 31 (control.w is a signed int); the backend's INDIRECT_X the
+    same bit. Two meanings on one bit send a draw to the wrong mode (the light tree's TREE on lt/e1.frag's GUIDES
+    sent every bounce and reflection drawn with the guides to tree_main)"""
+    problems, values, origin = [], {}, {}
+    tested = set()
+    for path in INDIRECT_SOURCES:
+        text = without_main(texts[path]) if path in WITHOUT_MAIN else texts[path]
+        for name, value in re.findall(r"^#define (\w+) +([0-9]+)u?\b\s*$", text, flags=re.M):
+            values.setdefault(name, int(value))
+            origin.setdefault(name, path.name)
+        # (control.w itself, and where a function names it flags (`int flags = pass.control.w`), from there on in it)
+        scanned = re.findall(r"control\.w *& *(\(?[A-Z_][A-Z_0-9 |]*\)?)", text)
+        for body in re.findall(r"int flags = pass\.control\.w;(.*?)\n}\n", text, flags=re.S):
+            scanned += re.findall(r"\bflags *& *(\(?[A-Z_][A-Z_0-9 |]*\)?)", body)
+        for group in scanned:
+            tested.update(name for name in re.findall(r"[A-Z_][A-Z_0-9]*", group))
     seen = {}
-    for name, value in flags.items():
-        if value & (value - 1):
-            problems.append(f"mode {name} {value} is not one bit")
+    for name in sorted(tested):
+        value = values.get(name)
+        if value is None:
+            problems.append(f"flag {name} has no number")
+            continue
+        if value <= 0 or value & (value - 1):
+            problems.append(f"flag {name} {value} ({origin[name]}) is not one bit")
+        elif value >= 1 << 31:
+            problems.append(f"flag {name} past bit 30 (control.w is a signed int)")
         if value in seen:
-            problems.append(f"modes {seen[value]} and {name} share bit {value}")
-        seen[value] = name
-    if any(value >= 1 << 31 for value in flags.values()):
-        problems.append("a mode past bit 30 (control.w is a signed int)")
+            problems.append(f"flags {seen[value]} and {name} ({origin[seen[value]]}, {origin[name]}) share bit {value}")
+        seen.setdefault(value, name)
+    backend = {name: int(value) for name, value in
+               re.findall(r"^#define (INDIRECT_\w+) +([0-9]+)u?\b\s*$", texts[BACKEND], flags=re.M)}
+    for name in sorted(tested):
+        theirs = backend.get("INDIRECT_" + name, backend.get(name))
+        if theirs is not None and theirs != values.get(name):
+            problems.append(f"{name} {values.get(name)} ({origin.get(name)}) != the backend's {theirs}")
     return problems
 
 
 def test_cache_layout():
     assert failures() == []
+
+
+def test_flags_collision_caught():
+    """the negative control: the light tree's TREE put back on GUIDES' bit is caught"""
+    texts = {path: path.read_text() for path in INDIRECT_SOURCES + [BACKEND]}
+    texts[MODES] = re.sub(r"^#define TREE \d+$", "#define TREE 268435456", texts[MODES], flags=re.M)
+    assert any("TREE" in problem and "GUIDES" in problem for problem in flag_failures(texts))
 
 
 if __name__ == "__main__":
