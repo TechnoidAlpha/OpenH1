@@ -370,8 +370,10 @@ void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, un
 void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count);
 /* the next draws' material for the material pass, its index among the
 ray-traced scene's plus one (0: none; ~/dev/rt2-material-pass.md, M1b),
-and the view's axis (the camera's forward, three floats; NULL as it was) */
-void halo_world_rt_material_draw(unsigned long material, float const *view_axis);
+the view's axis (the camera's forward, three floats; NULL as it was), and
+whether the draw is the pre-pass's twin too (a model's own draw, nonzero) or
+the material pass's alone (the structure's texture pass drawn again) */
+void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin);
 void halo_world_ao_instances(struct world_ao_instance const *instances, unsigned long count);
 /* where the window's opaque surfaces are drawn (WORLD_AO_SPAN_*), whatever
 the setting and while a map's pipelines are prepared: the draws that take

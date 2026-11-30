@@ -20,6 +20,12 @@
 // checks the offset)
 layout(set = 0, binding = 1, std140) uniform Draw
 {
+    // (the combiners' constants, each stage's c0 and c1, and the final combiner's: a model's self-illumination,
+    // change colour and fog, MODEL)
+    layout(offset = 48) vec4 ps_c0[8];
+    vec4 ps_c1[8];
+    vec4 ps_final_c0;
+    vec4 ps_final_c1;
     // (each stage's coordinates' scale, as the draws' pixel shaders take it: xgpu_spirv.c's U_TEXTURE_SCALE)
     layout(offset = 496) vec4 texture_scale[4];
     layout(offset = 1520) vec4 material;
@@ -34,7 +40,12 @@ layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
 layout(set = 1, binding = 0) uniform sampler2D stage0;
 layout(set = 1, binding = 1) uniform sampler2D stage1;
 layout(set = 1, binding = 2) uniform sampler2D stage2;
+#ifdef MODEL
+// (a model's: texture 3 its reflection's cube map)
+layout(set = 1, binding = 3) uniform samplerCube stage3;
+#else
 layout(set = 1, binding = 3) uniform sampler2D stage3;
+#endif
 
 // a stage's texel at its coordinates (the draw's own sampling: implicit derivatives, the stage's sampler)
 vec4 draw_stage_texel(int stage, vec2 st)
@@ -45,7 +56,11 @@ vec4 draw_stage_texel(int stage, vec2 st)
         return texture(stage1, st);
     if (stage == 2)
         return texture(stage2, st);
+#ifdef MODEL
+    return vec4(0.0);
+#else
     return texture(stage3, st);
+#endif
 }
 
 // a projective stage's coordinates as the draws' pixel shaders make them (xT.xy / (xT.w != 0 ? xT.w : 1))
@@ -55,6 +70,11 @@ vec2 projected(vec4 t)
 }
 
 // (the vertex program's: xgpu_spirv.h's XGPU_SPIRV_LOCATION_*)
+#ifdef MODEL
+// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength)
+layout(location = 0) in vec4 d0;
+layout(location = 1) in vec4 d1;
+#endif
 layout(location = 2) in vec4 t0;
 layout(location = 3) in vec4 t1;
 layout(location = 4) in vec4 t2;
@@ -73,6 +93,33 @@ layout(location = 3) out vec4 check;
 
 #include "material.glsl"
 
+#ifdef MODEL
+// a model's draw (M2): its own textures at its own coordinates, its colours its uniforms' (models.c's constants)
+void main()
+{
+    diffuse_albedo = vec4(0.0);
+    specular_albedo = vec4(0.0);
+    emission = vec4(0.0);
+    check = vec4(0.0);
+    uint index = uint(draw.material.x + 0.5);
+    if (index == 0u)
+        return;
+    uint bits = table.words[HIT_EVALS + (index - 1u) * 32u + 1u];
+    if ((bits & 15u) != EVAL_CLASS_MODEL)
+        return;
+    vec4 b0 = texture(stage0, projected(t0) * draw.texture_scale[0].xy);
+    vec4 b1 = texture(stage1, projected(t1) * draw.texture_scale[1].xy);
+    vec4 b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
+    vec4 cube = texture(stage3, t3.xyz);
+    vec4 classic;
+    Material m = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0), clamp(d1, 0.0, 1.0),
+        draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, classic);
+    diffuse_albedo = vec4(m.diffuse, 1.0);
+    specular_albedo = vec4(m.specular, m.mask);
+    emission = vec4(m.emission, 1.0);
+    check = classic;
+}
+#else
 void main()
 {
     diffuse_albedo = vec4(0.0);
@@ -110,3 +157,4 @@ void main()
     emission = vec4(m.emission, 1.0);
     check = vec4(m.texture_result, m.mask);
 }
+#endif

@@ -563,6 +563,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 			sizeof(lt_scale_down_material_spirv) / sizeof(uint32_t) },
 		/* (the engine's material pass: xgpu_vulkan_stream.c's material_draw) */
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
+		{ "material_draw_model.frag", lt_material_draw_model_spirv,
+			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
