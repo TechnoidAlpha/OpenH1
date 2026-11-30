@@ -27,6 +27,12 @@ TREE = {
     "docs/replay_protocol.md": "b3",
     "tools/rt2_bench.py": "b4",
     "tools/port_settings.py": "b5",
+    "port/linux/src/xgpu_stream_encode.c": "b6",
+    "port/linux/game/render_prepared.c": "b7",
+    "port/linux/src/d3d8_device.c": "b8",
+    "port/linux/game/bots.c": "b9",
+    "port/linux/game/menu_screen.c": "c2",
+    "port/linux/src/dsound_sdl.c": "c3",
 }
 
 
@@ -38,11 +44,11 @@ def tree(**changed):
 
 
 def gk(text, platform):
-    return hosts.game_key(text, platform, hosts.GAME_SIDE_EXCLUDED, hosts.GAME_SIDE_KEPT)
+    return hosts.game_key(text, platform, hosts.NOT_RENDER_SIDE, hosts.RENDER_SIDE_KEPT)
 
 
 def key(**changed):
-    return hosts.game_key(tree(**changed), "linux", hosts.GAME_SIDE_EXCLUDED, hosts.GAME_SIDE_KEPT)
+    return hosts.game_key(tree(**changed), "linux", hosts.NOT_RENDER_SIDE, hosts.RENDER_SIDE_KEPT)
 
 
 def changed(path):
@@ -52,13 +58,22 @@ def changed(path):
 
 
 class RecordingKey(unittest.TestCase):
-    def test_stale_when_the_game_side_changes(self):
+    def test_stale_when_the_render_side_changes(self):
         base = key()
         for path in ("port/linux/game/lt_lights.c", "port/linux/game/lt_lights.h",
                      "port/linux/game/lt_lights_inputs.h", "port/linux/src/xgpu_stream.h",
-                     "port/android/host/host_render_record.c", "port/linux/vulkan/guest_vulkan.c",
-                     "tools/port_settings.py"):
+                     "port/linux/src/xgpu_stream_encode.c", "port/linux/game/render_prepared.c",
+                     "port/linux/src/d3d8_device.c", "port/android/host/host_render_record.c",
+                     "port/linux/vulkan/guest_vulkan.c"):
             self.assertNotEqual(changed(path), base, path)
+
+    def test_valid_when_only_gameplay_changes(self):
+        # (the negative control: gameplay, menus, audio and tools never re-key; the encoder does)
+        base = key()
+        for path in ("port/linux/game/bots.c", "port/linux/game/menu_screen.c", "port/linux/src/dsound_sdl.c",
+                     "tools/port_settings.py"):
+            self.assertEqual(changed(path), base, path)
+        self.assertNotEqual(changed("port/linux/src/xgpu_stream_encode.c"), base)
 
     def test_valid_when_only_the_replay_side_changes(self):
         base = key()
@@ -67,8 +82,9 @@ class RecordingKey(unittest.TestCase):
                      "port/linux/game/lt_lights_build.c", "docs/replay_protocol.md", "tools/rt2_bench.py"):
             self.assertEqual(changed(path), base, path)
 
-    def test_a_new_game_file_is_stale(self):
+    def test_a_new_unlisted_file_is_stale(self):
         self.assertNotEqual(gk(tree() + "\n100644 blob c1\tport/linux/game/new.c", "linux"), key())
+        self.assertEqual(gk(tree() + "\n100644 blob c1\tport/linux/game/bots_new.c", "linux"), key())
 
     def test_platform_and_order(self):
         self.assertNotEqual(gk(tree(), "windows"), key())
@@ -79,7 +95,7 @@ class RecordingKey(unittest.TestCase):
         # (the rig runs game_key's own source: KEY_SCRIPT)
         import subprocess
         script = hosts.KEY_SCRIPT.format(source=__import__("inspect").getsource(hosts.game_key), platform="linux",
-                                         excluded=hosts.GAME_SIDE_EXCLUDED, kept=hosts.GAME_SIDE_KEPT)
+                                         excluded=hosts.NOT_RENDER_SIDE, kept=hosts.RENDER_SIDE_KEPT)
         out = subprocess.run([sys.executable, "-c", script], input=tree(), text=True, capture_output=True,
                              check=True).stdout.strip()
         self.assertEqual(out, key())
