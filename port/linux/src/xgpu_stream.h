@@ -2028,7 +2028,17 @@ radiance is its evaluated emission's pattern at this intensity
 #define XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT 1u
 /* (shader_model, M2: the detail function at SHIFT_DETAIL_FUNCTION, its mask
 (0 to 8) at SHIFT_DETAIL_MASK, BIT_DETAIL_AFTER_REFLECTION and
-BIT_TRUE_ATMOSPHERIC_FOG; its maps and the object's colours the draw's) */
+BIT_TRUE_ATMOSPHERIC_FOG; a draw's maps and the object's colours the
+draw's own. For a ray's hit, which has no draw: slots 0-2 the base, detail
+and multipurpose maps as the draw binds them; detail_scale the base map's
+u, v scales then the detail map's (its v scale in); bump_scale the
+reflection's falloff and cutoff distances; specular_brightness and
+lightmap_brightness_scale its perpendicular and parallel brightnesses (the
+tag's floats), reflection_perpendicular/_parallel their tints (rgb); the
+object's colours the hit table's instance colours. An environment shader
+drawn on a model (BIT_ENVIRONMENT_ON_MODEL): slot 2 the bump map where
+alpha-tested, the base scale 1, the detail scale the primary's, the
+reflection's brightnesses and the specular colours, no distance fade) */
 #define XGPU_WORLD_RT_EVAL_CLASS_MODEL 2u
 #define XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_MASK 8
 #define XGPU_WORLD_RT_EVAL_BIT_DETAIL_AFTER_REFLECTION (1u << 12)

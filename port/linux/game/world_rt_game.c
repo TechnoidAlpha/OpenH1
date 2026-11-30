@@ -1895,6 +1895,32 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 			return 0;
 		record->class_bits = 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ | ((unsigned int)function << 6) |
 			((unsigned int)mask << 8) | (TEST_FLAG(flags, 0) ? 1u << 12 : 0u) | (TEST_FLAG(flags, 4) ? 1u << 13 : 0u);
+		/* (and for a ray's hit, which has no draw: the maps as the draw
+		binds them, the scales and the reflection's constants of the tag,
+		xgpu_stream.h's model class) */
+		{
+			struct world_rt_shader_model const *model = (void const *)shader;
+			real_rgb_color const *perpendicular_tint = (real_rgb_color const *)(tag + 0x148);
+			real_rgb_color const *parallel_tint = (real_rgb_color const *)(tag + 0x158);
+			short unused[2];
+
+			world_rt_eval_map(model->base_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_multiplicative,
+				permutation, &eval->maps[0], unused);
+			world_rt_eval_map(model->detail_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_detail,
+				permutation, &eval->maps[1], unused);
+			world_rt_eval_map(model->multipurpose_map.index, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_multiplicative, permutation, &eval->maps[2], unused);
+			record->detail_scale[0] = model->map_u_scale;
+			record->detail_scale[1] = model->map_v_scale;
+			record->detail_scale[2] = model->detail_map_scale;
+			record->detail_scale[3] = model->detail_map_scale * *(real const *)(tag + 0xEC);
+			record->bump_scale[0] = *(real const *)(tag + 0x13C);
+			record->bump_scale[1] = *(real const *)(tag + 0x140);
+			record->specular_brightness = *(real const *)(tag + 0x144);
+			record->lightmap_brightness_scale = *(real const *)(tag + 0x154);
+			record->reflection_perpendicular = world_rt_eval_rgb(perpendicular_tint);
+			record->reflection_parallel = world_rt_eval_rgb(parallel_tint);
+		}
 		return 1;
 	}
 	if (!shader || shader->base.type != _world_rt_shader_type_environment || permutation < 0)
@@ -1913,6 +1939,27 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 			((unsigned int)environment->diffuse.detail_map_function << 6) |
 			(TEST_FLAG(environment->flags, _world_rt_eval_environment_true_atmospheric_fog_bit) ? 1u << 13 : 0u) |
 			(1u << 14) /* XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL */;
+		/* (for a ray's hit, as the model class's: the draw's maps, base,
+		primary detail, the bump map where alpha-tested (its stage 2), its
+		scales and its reflection's constants, the reflection pass's
+		brightnesses and the specular colours) */
+		{
+			short unused[2];
+
+			world_rt_eval_map(environment->diffuse.base_map.index, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_multiplicative, permutation, &eval->maps[0], unused);
+			world_rt_eval_map(environment->diffuse.primary_detail_map.index, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_detail, permutation, &eval->maps[1], unused);
+			world_rt_eval_map(TEST_FLAG(environment->flags, _world_rt_eval_environment_alpha_tested_bit) ?
+				environment->diffuse.bump_map.index : NONE, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_multiplicative, permutation, &eval->maps[2], unused);
+			record->detail_scale[0] = record->detail_scale[1] = 1.0f;
+			record->detail_scale[2] = record->detail_scale[3] = environment->diffuse.primary_detail_map_scale;
+			record->specular_brightness = environment->reflection.view_perpendicular_brightness;
+			record->lightmap_brightness_scale = environment->reflection.view_parallel_brightness;
+			record->reflection_perpendicular = world_rt_eval_rgb(&environment->specular.view_perpendicular_color);
+			record->reflection_parallel = world_rt_eval_rgb(&environment->specular.view_parallel_color);
+		}
 		return 1;
 	}
 	/* (the passes assert these: rasterizer_xbox_environment.c) */
