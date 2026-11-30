@@ -61,6 +61,7 @@ its swapchain.
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_denoise.h" /* (xgpu_vulkan_lt_kernel: the material pass) */
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
 #include "xgpu_vulkan_fsr.h"
