@@ -8,7 +8,9 @@ fonts and the director's cameras, as a campaign cutscene would be:
   past the island's edge (no one can jump yet), a slow letterboxed sweep of
   the island with the match's title and this player's squad.
 - The victory: the first seconds of the results, the camera orbiting the
-  winning squad, VICTORY for them and DEFEAT with the place for the rest.
+  winning squad, VICTORY for them and DEFEAT with the place for the rest
+  (Glassed's draw: about where the last of the drawn squads fell, DRAW for
+  them and their names).
 - The carnage report: the rest of the results, every squad by its place
   with its players and kills, in the look of Halo's postgame carnage report.
 - The Pelicans' bay lit while it carries its squads, so the riders read.
@@ -41,7 +43,10 @@ every machine shows the same moment from its own copy of the game.
 #include "royale_cinema.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
+
+void platform_log(char const *format, ...);
 
 /* ---------- constants */
 
@@ -101,6 +106,12 @@ static struct
 {
 	struct royale_map_config const *config;
 	long pelican_definition; /* NONE, or not looked up (-2) */
+	/* (Glassed's, for a draw's orbit) where each player's unit stood alive
+	last, by its slot, and the match tick then (0: never seen); the victory
+	screen's log line written */
+	real_point3d last_alive[ROYALE_MAXIMUM_PLAYERS * 2];
+	long last_alive_tick[ROYALE_MAXIMUM_PLAYERS * 2];
+	boolean victory_logged;
 } cinema = { NULL, -2 };
 
 /* ---------- private code */
@@ -169,6 +180,43 @@ static boolean cinema_winners_focus(
 	return TRUE;
 }
 
+/* (Glassed's draw) where the last of the first drawn squad fell: the place
+its player seen alive last stood then, as this machine saw it (the units'
+own places, kept each tick by royale_cinema_tick), FALSE if none was seen */
+static boolean cinema_draw_focus(
+	real_point3d *focus)
+{
+	short squad;
+	short seat;
+	long latest = 0;
+
+	for (squad = 0; squad < royale_squad_count() && !royale_squad_drew(squad); squad++)
+		;
+	if (squad >= royale_squad_count())
+		return FALSE;
+	for (seat = 0; seat < ROYALE_SQUAD_SIZE; seat++)
+	{
+		long player_index = royale_squad_member(squad, seat);
+		long slot = player_index != NONE ? (long)DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index) : NONE;
+
+		if (slot < 0 || slot >= (long)NUMBEROF(cinema.last_alive_tick) || cinema.last_alive_tick[slot] <= latest)
+			continue;
+		latest = cinema.last_alive_tick[slot];
+		*focus = cinema.last_alive[slot];
+	}
+	return latest > 0;
+}
+
+/* the victory orbit's focus: the winning squad's (cinema_winners_focus), or
+in Glassed's draw where the last drawn player fell (cinema_draw_focus) */
+static boolean cinema_victory_focus(
+	real_point3d *focus)
+{
+	if (cinema_winners_focus(focus))
+		return TRUE;
+	return royale_glassed() && royale_round_drawn() && cinema_draw_focus(focus);
+}
+
 static boolean cinema_bounds_valid(
 	void)
 {
@@ -202,7 +250,7 @@ static enum cinema_mode cinema_mode_of(
 
 		/* (and once over, until the postgame: the report, in place of the
 		game's own scoreboard, game_engine.c) */
-		if (!royale_game_over() && cinema_phase_seconds() < CINEMA_ORBIT_SECONDS && cinema_winners_focus(&focus))
+		if (!royale_game_over() && cinema_phase_seconds() < CINEMA_ORBIT_SECONDS && cinema_victory_focus(&focus))
 			return CINEMA_ORBIT;
 		return CINEMA_REPORT;
 	}
@@ -462,7 +510,7 @@ void royale_cinema_camera_update(
 		real_point3d focus;
 		real seconds = controls ? controls->seconds_elapsed : 0.0f;
 
-		if (!cinema_winners_focus(&focus))
+		if (!cinema_victory_focus(&focus))
 			return;
 		if (!camera->focus_valid)
 		{
@@ -1205,6 +1253,8 @@ void royale_cinema_start(
 {
 	cinema.config = config;
 	cinema.pelican_definition = -2;
+	csmemset(cinema.last_alive_tick, 0, sizeof(cinema.last_alive_tick));
+	cinema.victory_logged = FALSE;
 }
 
 void royale_cinema_reset(
@@ -1212,11 +1262,65 @@ void royale_cinema_reset(
 {
 	cinema.config = NULL;
 	cinema.pelican_definition = -2;
+	csmemset(cinema.last_alive_tick, 0, sizeof(cinema.last_alive_tick));
+	cinema.victory_logged = FALSE;
 }
 
+/* (Glassed's) where each player stands alive, for a draw's orbit, and a
+line in the log as the victory screen starts (a headless game draws none) */
 void royale_cinema_tick(
 	void)
 {
+	struct data_iterator iterator;
+	struct player_datum *player;
+	real_point3d focus;
+
+	if (!royale_active() || !royale_glassed())
+		return;
+	if (royale_phase() != ROYALE_PHASE_RESULTS)
+	{
+		data_iterator_new(&iterator, player_data);
+		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		{
+			long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
+			long unit_index = cinema_living_unit(iterator.datum_index);
+
+			if (slot < 0 || slot >= (long)NUMBEROF(cinema.last_alive_tick) || unit_index == NONE)
+				continue;
+			cinema.last_alive[slot] = object_get(unit_index)->object.bounding_sphere_center;
+			cinema.last_alive_tick[slot] = royale_match_time() + 1;
+		}
+		return;
+	}
+	if (cinema.victory_logged || royale_game_over() || cinema_phase_seconds() >= CINEMA_ORBIT_SECONDS ||
+		!cinema_victory_focus(&focus))
+	{
+		return;
+	}
+	cinema.victory_logged = TRUE;
+	if (royale_round_drawn())
+	{
+		char squads[64];
+		short squad;
+		short first = NONE;
+		short length = 0;
+
+		squads[0] = 0;
+		for (squad = 0; squad < royale_squad_count() && length < (short)sizeof(squads) - 8; squad++)
+		{
+			if (!royale_squad_drew(squad))
+				continue;
+			if (first == NONE)
+				first = squad;
+			length += (short)snprintf(squads + length, sizeof(squads) - length, length ? " %d" : "%d", (int)squad);
+		}
+		platform_log("royale cinema: the victory screen, a draw between squads %s, the orbit about (%.1f, %.1f, %.1f) "
+			"where the last of squad %d fell, %.1f seconds", squads, focus.x, focus.y, focus.z, (int)first,
+			CINEMA_ORBIT_SECONDS);
+		return;
+	}
+	platform_log("royale cinema: the victory screen, squad %d won, the orbit about (%.1f, %.1f, %.1f), %.1f seconds",
+		(int)royale_winning_squad(), focus.x, focus.y, focus.z, CINEMA_ORBIT_SECONDS);
 }
 
 short royale_cinema_hud_perspective(
