@@ -313,6 +313,10 @@ struct xgpu_spirv_options
 	its light input; and it hands on the normal that lighting lit by
 	(XGPU_SPIRV_LOCATION_WORLD_NORMAL) */
 	BOOL lt_vertex_light, lt_vertex_normal;
+	/* the ray-traced lighting's volumetric fog (port/linux/vulkan/lt/fog.glsl):
+	the draw's fog register is the light grid's medium (xgpu_spirv.c's
+	lt_fog_register), the grid's sets bound (the occlusion's) */
+	BOOL lt_fog;
 };
 
 /* ---------- the VR mode's effects

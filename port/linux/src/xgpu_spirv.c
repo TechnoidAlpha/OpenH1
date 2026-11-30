@@ -56,7 +56,7 @@ enum
 	OP_F_ORD_LESS_THAN_EQUAL = 188, OP_F_ORD_GREATER_THAN_EQUAL = 190,
 	OP_SHIFT_RIGHT_ARITHMETIC = 195, OP_SHIFT_LEFT_LOGICAL = 196, OP_BITWISE_OR = 197, OP_BITWISE_XOR = 198, OP_BITWISE_AND = 199,
 	OP_CONVERT_U_TO_F = 112,
-	OP_ANY = 154, OP_U_GREATER_THAN_EQUAL = 174, OP_U_LESS_THAN = 176, OP_SHIFT_RIGHT_LOGICAL = 194,
+	OP_ANY = 154, OP_ALL = 155, OP_U_GREATER_THAN_EQUAL = 174, OP_U_LESS_THAN = 176, OP_SHIFT_RIGHT_LOGICAL = 194,
 	OP_GROUP_NON_UNIFORM_BITWISE_OR = 359,
 	OP_DPDX = 207, OP_DPDY = 208, OP_FWIDTH = 209, OP_ATOMIC_I_ADD = 234,
 	OP_LOOP_MERGE = 246, OP_SELECTION_MERGE = 247, OP_LABEL = 248, OP_BRANCH = 249, OP_BRANCH_CONDITIONAL = 250,
@@ -2580,7 +2580,8 @@ static unsigned int lt_forward_skips(struct module *m, struct pixel_state *state
 static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
 	unsigned int p, unsigned int n, unsigned int shaded);
 static void lt_grid_declare(struct module *m, struct pixel_state *state);
-static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live);
+static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live,
+	unsigned int *fog);
 static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine);
 static int lt_grid_view(void);
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
@@ -3190,6 +3191,8 @@ static void texture_stage(struct module *m, struct pixel_state *state, int stage
 
 /* ---------- pixel programs: the combiners */
 
+static unsigned int lt_fog_register(struct module *m, struct pixel_state *state, unsigned int classic);
+
 /* the fog register: rgb the fog color, alpha the fog factor (made the
 first time it is read) */
 static unsigned int fog_register(struct module *m, struct pixel_state *state)
@@ -3231,6 +3234,10 @@ static unsigned int fog_register(struct module *m, struct pixel_state *state)
 		factor = fog;
 	}
 	state->fog = vec4_of(m, xyz(m, uniform(m, U_FOG_COLOR, -1)), saturate(m, 1, factor));
+	/* (the ray-traced lighting: the light pass's medium in the classic
+	fog's place, lt_fog_register) */
+	if (program->fog && lt_shader_on && state->options->lt_fog)
+		state->fog = lt_fog_register(m, state, state->fog);
 	return state->fog;
 }
 
@@ -6604,6 +6611,9 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	}
 	/* (a transparent the light grid lights: lt_light_combiners) */
 	else if (lt_light)
+		lt_grid_declare(&m, &state);
+	/* (the volumetric fog in its fog register's place: lt_fog_register) */
+	if (lt_shader_on && options->lt_fog && program->fog)
 		lt_grid_declare(&m, &state);
 	/* (the one light model's shine on a model with a reflection, lt_ggx: the
 	pass's light table read by the pre-pass's models too) */
@@ -10414,7 +10424,7 @@ static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, 
 		return lit;
 	if (state->lt_spec)
 		(void)lt_forward_light(m, state, p, n, shaded, tint != 0);
-	light = lt_grid_light(m, state, shaded, &grid);
+	light = lt_grid_light(m, state, shaded, &grid, NULL);
 	if (lt_grid_view())
 		return lt_grid_view_colour(m, light, grid);
 	/* (where the pass's light is the whole light) */
@@ -10500,7 +10510,8 @@ static int lt_light_view(void)
 	return on;
 }
 
-static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live)
+static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live,
+	unsigned int *fog)
 {
 	static const int cells[3] = { XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH };
 	unsigned int image, raw, size, frag, view, clip, low, span, across, near, far, depth, cell, base, f, e0, e1, alive;
@@ -10542,6 +10553,8 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 	e0 = constant_splat(m, 3, 0.0f);
 	e1 = constant_splat(m, 3, 0.0f);
 	alive = constant_float(m, 0.0f);
+	if (fog)
+		*fog = constant_splat(m, 4, 0.0f);
 	for (k = 0; k < 8; k++)
 	{
 		int i = k & 1, j = (k >> 1) & 1, d = (k >> 2) & 1;
@@ -10555,6 +10568,11 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 		e0 = fadd(m, 3, e0, fscale(m, 3, xyz(m, a), w));
 		e1 = fadd(m, 3, e1, fscale(m, 3, xyz(m, b), w));
 		alive = fadd(m, 1, alive, fmul(m, 1, extract(m, a, 3), w));
+		/* (the fog's layout, at x + 2 WIDTH: xgpu_vulkan_lt_indirect.c's
+		indirect_grid) */
+		if (fog)
+			*fog = fadd(m, 4, *fog, fscale(m, 4, lt_grid_fetch(m, raw, size, op2(m, OP_I_ADD, m->t_int, corner[i][0],
+				constant_int(m, 2 * XGPU_LT_GRID_WIDTH)), row), w));
 	}
 	*live = compare(m, OP_F_ORD_GREATER_THAN, alive, constant_float(m, 0.5f));
 	e0 = fmax_scalar(m, 3, e0, 0.0f);
@@ -10563,6 +10581,41 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 	return fscale(m, 3, e0, fmax_scalar(m, 1, fadd(m, 1, constant_float(m, 1.0f), fdiv(m, 1, fdot(m, e1, normal),
 		fmax_scalar(m, 1, fdot(m, e0, constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f })), 1.0e-6f))),
 		0.0f));
+}
+
+/* The volumetric fog (port/linux/vulkan/lt/fog.glsl: Halo's fog read as a
+medium lit by the light pass) for a blended draw with the ray-traced
+lighting, in its fog register's place (classic: the fog's colour and the
+factor its vertex program found, 1 none): the medium's transmittance T from
+the eye to the fragment and its in-scattered light S there, the light
+grid's fog layout read trilinear at the fragment's place and view distance
+(lt_grid_light's cells). The draw blends in Halo's gamma as it always has
+(~/dev/rt2-material-pass.md R5), so the register keeps the classic lerp's
+form, lerp(colour, fog.rgb, 1 - fog.a): its factor is T, its colour the
+medium's own toward the eye, S / (1 - T), in that gamma. Where the draw's
+classic fog colour is a blend's neutral (black: an additive draw's; white:
+a multiplying draw's), the fog only fades it to that neutral by T, as
+classic does, the medium's light added once by what is behind. Where the
+grid is not made yet (its 1x1 stand-in: not live), the classic register.
+As GLSL:
+
+g = grid_fog(); T = g.a; neutral = all(fog_color <= 0) || all(fog_color >= 1);
+fog = live ? vec4(neutral ? fog_color : pow(max(g.rgb, 0) / max(1 - T, 1e-6), 1 / 2.2), T) : classic */
+static unsigned int lt_fog_register(struct module *m, struct pixel_state *state, unsigned int classic)
+{
+	unsigned int live, fog, transmittance, colour, medium, black, white, neutral;
+
+	(void)lt_grid_light(m, state, 0, &live, &fog);
+	transmittance = saturate(m, 1, extract(m, fog, 3));
+	colour = xyz(m, uniform(m, U_FOG_COLOR, -1));
+	medium = ext2(m, GLSL_POW, m->t_v3, fdiv(m, 3, fmax_scalar(m, 3, xyz(m, fog), 0.0f),
+		splat(m, 3, fmax_scalar(m, 1, fsub(m, 1, constant_float(m, 1.0f), transmittance), 1.0e-6f))),
+		constant_splat(m, 3, 1.0f / 2.2f));
+	black = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, colour, constant_splat(m, 3, 0.0f)));
+	white = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour,
+		constant_splat(m, 3, 1.0f)));
+	neutral = op2(m, OP_LOGICAL_OR, m->t_bool, black, white);
+	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), transmittance), classic);
 }
 
 /* HALO_LT_GRID_VIEW: what a draw the grid lights reads of it (lt_grid_view) */
@@ -10610,7 +10663,7 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 		normal = fscale(m, 3, n, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
 			fmax_scalar(m, 1, fdot(m, n, n), (float)1.0e-24)));
 	}
-	light = lt_grid_light(m, state, normal, &live);
+	light = lt_grid_light(m, state, normal, &live, NULL);
 	memcpy(t, state->t, sizeof(t));
 	if (!affine)
 	{

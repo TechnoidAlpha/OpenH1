@@ -52,6 +52,14 @@ struct xgpu_vulkan_lt_indirect_frame
 	int live;
 };
 
+/* the window's fog (lt/fog.glsl, the volumetric fog the light grid's
+layout integrates): its fog constants as the game set them
+(rasterizer_xbox.c's _rasterizer_window_fog: the vertex constants -88 to
+-85), given before each frame's light; and its atmospheric and planar
+fogs' colours (8-bit r << 16 | g << 8 | b) as its fog pass last gave them */
+void xgpu_vulkan_lt_fog_given(const float constants[4][4]);
+void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar);
+
 /* whether the indirect light and the reflections are drawn (the settings,
 read once); the light the surfaces read is then twice as wide, its right
 half the reflections' (xgpu_vulkan_lt_indirect_final) */

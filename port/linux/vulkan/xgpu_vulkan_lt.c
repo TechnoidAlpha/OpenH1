@@ -3659,8 +3659,9 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 
 /* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
 the bound light (the pass's light the surfaces read, at the output's
-pixels) times the material pass's albedos plus its emission, a model's fog
-then applied, at the pixels the material pass drew (the structure's, the
+pixels) times the material pass's albedos plus its emission, then the fog
+(lt/fog.glsl: the light grid's medium, which replaces a model's own fog
+and the structure's fog pass), at the pixels the material pass drew (the structure's, the
 models' and the first-person weapon's), into the window's colour (into, its
 XGPU_VULKAN_FORMAT_* format) over rectangle; FALSE where it was not drawn
 (no light bound, no material targets this frame, or its pipeline not made),

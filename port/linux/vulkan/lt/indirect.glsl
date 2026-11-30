@@ -39,8 +39,10 @@
 //   the surface; it holds no light and no count. Every level with the pass on, the whole view (its slices from the
 //   near clip to the far one). Out: rgb e0 and a 1 (a grid's cell: the stand-in's 0); the second output e1 and the
 //   count.
-// GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image twice the cells' width): the left half
-//   GRID's first output (history_image), the right its second (reservoirs), and a last row of the view: texel 0 the
+// GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image three times the cells' width): the left
+//   third GRID's first output (history_image), the middle its second (reservoirs), the right the fog's in-scattered
+//   light to each cell's middle (grid_fog, lt/fog.glsl), and a last row of the view: texels 2-4 the fog's (pass.indirect
+//   [0..2]), texel 0 the
 //   output's window corners (indirect[3]: its pixels, which the surfaces' gl_FragCoord counts, where the pass lights
 //   at a reduced resolution too), texel 1 its near and far clip.
 // TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
@@ -78,7 +80,11 @@
 // (xgpu.h's XGPU_LT_GRID_*)
 #define GRID_WIDTH 160
 #define GRID_HEIGHT 90
+// (xgpu_vulkan_lt_indirect.c's grid layout: the fog's three texels in the view row)
+#define GRID_FOG_TEXEL 2
 #define GRID_DEPTH 64
+
+#include "fog.glsl"
 
 // the shader types (shaders.c's; xgpu_spirv.c's RT_REFLECTION_KIND_*)
 #define KIND_ENVIRONMENT 3u
@@ -1627,13 +1633,52 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     return vec4(max(mean0, vec3(0.0)), 1.0);
 }
 
+// the fog's in-scattered light from the eye to the middle of a cell (lt/fog.glsl: the medium Halo's fog data
+// describes, lit by the cells' light): along the ray through the cell's column and row, a step from one slice's
+// middle to the next (the first from the eye), each step's light the mean of the two cells' e0 it joins (the first
+// the cell's own) times the step's albedo times the light it takes out of the view (T before - T after: energy kept
+// exactly, whatever the step's length). rgb the in-scattered radiance (the pass's units), a the transmittance from the
+// eye to the cell's middle
+vec4 grid_fog(int column, int row, int slice)
+{
+    Fog fog = Fog(pass.indirect[0], pass.indirect[1], pass.indirect[2]);
+    if (!fog_present(fog))
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+    vec2 screen = (vec2(column, row) + 0.5) / vec2(GRID_WIDTH, GRID_HEIGHT) * 2.0 - 1.0;
+    // (one unit along the eye's axis a unit of z: the point at view distance z is the eye's plus it by z)
+    vec3 eye = pass.camera[0].xyz, ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
+    vec3 scattered = vec3(0.0), light_before = vec3(0.0);
+    vec2 before = vec2(0.0);
+    float transmittance = 1.0;
+    for (int s = 0; s <= slice; s++)
+    {
+        float z = grid_distance(float(s) + 0.5, near, far);
+        vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
+        vec3 light = max(texelFetch(history_image, ivec2(column, s * GRID_HEIGHT + row), 0).rgb, vec3(0.0));
+        vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
+        float t_before = (1.0 - before.x) * (1.0 - before.y), t_after = (1.0 - after.x) * (1.0 - after.y);
+        scattered += fog_step_albedo(fog, before, after) * step_light * (t_before - t_after);
+        before = after;
+        light_before = light;
+        transmittance = t_after;
+    }
+    return vec4(scattered, transmittance);
+}
+
 // GRID_COPY's texel
 vec4 grid_copy(ivec2 texel)
 {
     if (texel.y >= GRID_HEIGHT * GRID_DEPTH)
         return texel.x == 0 ? pass.indirect[3] : texel.x == 1 ?
             vec4(max(pass.camera[0].w, 1.0e-4), max(pass.camera[1].w, 2.0 * max(pass.camera[0].w, 1.0e-4)), 0.0, 0.0) :
+            texel.x >= GRID_FOG_TEXEL && texel.x < GRID_FOG_TEXEL + 3 ? pass.indirect[texel.x - GRID_FOG_TEXEL] :
             vec4(0.0);
+    if (texel.x >= 2 * GRID_WIDTH)
+    {
+        int column = texel.x - 2 * GRID_WIDTH, slice = texel.y / GRID_HEIGHT;
+        return grid_fog(column, texel.y - slice * GRID_HEIGHT, slice);
+    }
     return texel.x < GRID_WIDTH ? texelFetch(history_image, texel, 0) :
         texelFetch(reservoirs, texel - ivec2(GRID_WIDTH, 0), 0);
 }

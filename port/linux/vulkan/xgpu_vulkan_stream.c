@@ -256,6 +256,9 @@ struct stream_pipeline
 	/* M6: its pixel shader lights it by the light grid in its light
 	input's place (xgpu_spirv_vertex_light): the grid's sets bound */
 	uint8_t lt_light;
+	/* the volumetric fog: its pixel shader's fog register the light grid's
+	medium (xgpu_spirv.h's lt_fog): the grid's sets bound */
+	uint8_t lt_fog;
 	/* the vertex constants its vertex shader reads (xgpu_spirv_module's),
 	and the run of registers from the first of them to the last */
 	uint64_t constants_read[3], constants_run[3];
@@ -2051,6 +2054,10 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	input is light whatever the draw's blend) */
 	entry->lt_light = 0;
 	pixel_program_convert(&definition->pixel_program, &pixel);
+	/* (the light-transport pass on: a draw that fogs reads the volumetric
+	fog in its fog register's place, lt/fog.glsl) */
+	entry->lt_fog = variant->light_transport && pixel.fog;
+	options.lt_fog = entry->lt_fog;
 	if (variant->light_transport && !lighting && (!pixel.dynamic_lights ||
 		pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID) && xgpu_spirv_vertex_light(program, &light_normal) &&
 		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0)
@@ -3323,6 +3330,10 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	between a held frame's plays)) */
 	if (draw.dynamic_lights && xgpu_vulkan_lt_mode())
 		draw.ambient_occlusion = 1;
+	/* (the volumetric fog in its fog register's place: the light grid, the
+	occlusion's sets) */
+	if (entry->lt_fog)
+		draw.ambient_occlusion = 1;
 	/* (the material pass's: the hit set, its materials' records and maps) */
 	if (material.drawing)
 		draw.ambient_occlusion = 1;
@@ -3492,6 +3503,49 @@ static int compose_skips(void)
 	return material.owned && compose_pass();
 }
 
+/* the game's structure fog pass (rasterizer_xbox_environment_fog.c's
+_rasterizer_environment_fog_begin: its combiners, which no other draw's
+pixel shader has; the combiner states by xdk_pdb.h's D3DRS_PS* order:
+PSALPHAINPUTS0 0, PSFINALCOMBINERINPUTSABCD 8, EFG 9, PSRGBINPUTS0 34).
+With the ray-traced lighting the fog is the light pass's medium
+(lt/fog.glsl, applied by the compose and integrated over the light grid),
+so in a view the material pass owns this pass is left out (fog_pass_take),
+and never prepared then */
+static int fog_pass(const struct xgpu_stream_pipeline_define *definition)
+{
+	const uint32_t *state = definition ? definition->key.pixel.combiner_state : NULL;
+
+	return state && state[34] == 0x11180118u && state[0] == 0x02191209u && state[8] == 0x0C3D000Fu &&
+		state[9] == 0x0D243C00u;
+}
+
+/* ... its fogs' colours (its stage 1's constants: c0 the atmospheric fog's,
+c1 the planar fog's, 8 bits each as the game made them) handed to the
+light pass's medium for the next frame's light (the pass comes after this
+frame's compose); TRUE where the draw is the fog pass, then left out */
+static int fog_pass_take(void)
+{
+	uint32_t colours[2];
+	int which, axis;
+
+	if (!fog_pass(stream.definition))
+		return 0;
+	for (which = 0; which < 2; which++)
+	{
+		const float *c = which ? stream.uniforms.ps_c1[1] : stream.uniforms.ps_c0[1];
+
+		colours[which] = 0;
+		for (axis = 0; axis < 3; axis++)
+		{
+			float v = c[axis] < 0.0f ? 0.0f : c[axis] > 1.0f ? 1.0f : c[axis];
+
+			colours[which] = colours[which] << 8 | (uint32_t)(v * 255.0f + 0.5f);
+		}
+	}
+	xgpu_vulkan_lt_fog_colours(colours[0], colours[1]);
+	return 1;
+}
+
 /* (M7) the light pass's material draws in their twins' place: the light
 pass on and not checking (HALO_LT_MATERIAL_CHECK=1), read again with the
 pass's settings (a replay's setting applies); the pre-pass's, and a map's
@@ -3629,6 +3683,10 @@ static void draw_input(const struct draw_input *input)
 	/* (M3: a structure pass the compose lit, left out; M7: and not
 	prepared, its pipeline nor its twin) */
 	if (compose_skips() || (material_preparing() && compose_pass()))
+		return;
+	/* (the fog pass, in a view the material pass owns: the light pass's
+	medium in its place, fog_pass_take; nor prepared) */
+	if ((material.owned && fog_pass_take()) || (material_preparing() && fog_pass(stream.definition)))
 		return;
 	/* (M3: a model's draw the compose lit, drawn without its colour, made
 	now and waited for where it is not yet: never its forward colour in
@@ -6739,6 +6797,10 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					no_lights = calloc(1, DYNAMIC_LIGHTS_CELLS_SIZE);
 				cells = no_lights;
 			}
+			/* (the window's fog, the light pass's medium: its fog
+			constants as the game set them for the window, the vertex
+			constants -88 to -85, rasterizer_xbox.c's _rasterizer_window_fog) */
+			xgpu_vulkan_lt_fog_given((const float (*)[4])stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 88]);
 			if (!xgpu_vulkan_lt_draw(prepass.inputs, xgpu_vulkan_lt_mode() ? &lt_pass : &record->pass, cells,
 				&lights_block))
 				xgpu_vulkan_rt_bounce_draw(prepass.inputs, &record->pass);
