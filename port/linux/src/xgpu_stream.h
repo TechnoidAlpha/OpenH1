@@ -1895,10 +1895,13 @@ an indexed one's data in its model's default pose with each vertex's
 skinning after it (count vertex_count of two words: its nodes, the first
 in the low byte, the second in the next, each below
 XGPU_WORLD_RT_POSE_NODES; its first node's weight, a float of 0 to 1),
+then its nodes' count (a word, 1 to XGPU_WORLD_RT_POSE_NODES) and each
+node's default inverse (row-major 3x4: the model's space into the node's),
 which has no structure of its own: each object of it traces its own,
-skinned by its pose and refit; or (_POSES, id 0) the frame's poses (struct
-xgpu_world_rt_pose, count of them), which its instances name (their pad:
-a pose's index plus one). */
+skinned by its pose and refit; or (_POSES, id 0) the poses that changed
+this frame (struct xgpu_world_rt_pose, count of them: an object's sent
+again only as its nodes move), each kept by its key until an instances
+record no longer names it; its instances name it (their pad: its key). */
 #define XGPU_STREAM_WORLD_AO_MESHES 4096u
 #define XGPU_STREAM_WORLD_AO_MESH_TRIANGLES (1u << 20)
 #define XGPU_WORLD_AO_MESH_TRIANGLES 0u
@@ -1926,6 +1929,13 @@ of the most instances: the hit table's room). The hit table's
 XGPU_SPIRV_RT_HIT_INSTANCES block holds them by the built instance's id, so a
 ray's model hit evaluates its material with its own object's colours */
 #define XGPU_WORLD_AO_MESH_INSTANCE_COLOURS 8u
+/* (_INSTANCE_MOVES, id 0) the instances that moved since the last
+WORLD_AO_INSTANCES or moves (struct xgpu_world_ao_instance_move, count of
+them, at most XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM): each its index in
+that list and its new transform, the list otherwise as it was (the game
+sends the whole list only when it changes otherwise, and nothing on a frame
+where nothing moved: the scene is built again only then) */
+#define XGPU_WORLD_AO_MESH_INSTANCE_MOVES 9u
 #define XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096u * 4u)
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
@@ -2116,10 +2126,12 @@ struct xgpu_world_rt_texture
 	struct xgpu_stream_texture_stage stage;
 };
 /* a skinned object's pose: its skinned mesh, its owner, its nodes, its
-key (the object's: the structure the backend keeps skinned for it), each
-node's
-skinning transform (row-major 3x4: the model's space into the instance's,
-the game's skinned vertex programs' blend of two of them) */
+key (the object's: the structure the backend keeps skinned for it, never
+0), each node's frame as the game has it (row-major 3x4, the node's space
+into the world; the first the instance's transform). The backend makes the
+skinning transforms from them (the first's inverse, the node, its default
+inverse: the model's space into the instance's, the game's skinned vertex
+programs' blend of two of them) */
 #define XGPU_WORLD_RT_POSES 512u
 #define XGPU_WORLD_RT_POSE_NODES 64u
 struct xgpu_world_rt_pose
@@ -2161,7 +2173,7 @@ sun only where an object casting a shadow the lightmap lacks blocks it */
 #define XGPU_WORLD_AO_INSTANCE_SHADOWLESS 16u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
 /* (pad, a rigid object's instance: a skinned one's pad is its pose's
-number) an object whose glow's light is a light of its own, a light
+key) an object whose glow's light is a light of its own, a light
 fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
 is its spot, its lens's glow that light seen): the light tree leaves its
 glow out, as the object lamps did */
@@ -2170,6 +2182,11 @@ struct xgpu_world_ao_instance
 {
 	float transform[3][4];
 	uint32_t mesh, owner, kind, pad;
+};
+struct xgpu_world_ao_instance_move
+{
+	float transform[3][4];
+	uint32_t index, pad[3];
 };
 struct xgpu_stream_world_ao_instances
 {
@@ -2206,6 +2223,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_stand_in, 12);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_set_targets, 16);

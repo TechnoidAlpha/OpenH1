@@ -1277,7 +1277,8 @@ void xgpu_backend_world_ao_mesh(unsigned long id, unsigned long count, const flo
 }
 
 /* (WORLD_AO_MESH, id 0) count records of size bytes each of a kind */
-static void world_rt_records(const void *records, unsigned long count, uint32_t each, uint32_t kind)
+static void world_rt_records(const void *records, unsigned long count, uint32_t each, uint32_t kind,
+	unsigned long most)
 {
 	struct xgpu_stream_world_ao_mesh *record_body;
 	unsigned char *place;
@@ -1285,8 +1286,8 @@ static void world_rt_records(const void *records, unsigned long count, uint32_t 
 
 	if (!stream.open || !records || !count)
 		return;
-	if (count > XGPU_WORLD_RT_MATERIALS)
-		count = XGPU_WORLD_RT_MATERIALS;
+	if (count > most)
+		count = most;
 	size = (uint32_t)count * each;
 	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
 	record_body->id = 0;
@@ -1299,17 +1300,25 @@ static void world_rt_records(const void *records, unsigned long count, uint32_t 
 
 void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count)
 {
-	world_rt_records(evals, count, (uint32_t)sizeof(*evals), XGPU_WORLD_AO_MESH_MATERIALS);
+	world_rt_records(evals, count, (uint32_t)sizeof(*evals), XGPU_WORLD_AO_MESH_MATERIALS, XGPU_WORLD_RT_MATERIALS);
 }
 
 void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count)
 {
-	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME);
+	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME,
+		XGPU_WORLD_RT_MATERIALS);
 }
 
 void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count)
 {
-	world_rt_records(words, count, (uint32_t)sizeof(*words), XGPU_WORLD_AO_MESH_INSTANCE_COLOURS);
+	world_rt_records(words, count, (uint32_t)sizeof(*words), XGPU_WORLD_AO_MESH_INSTANCE_COLOURS,
+		2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES);
+}
+
+void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count)
+{
+	world_rt_records(moves, count, (uint32_t)sizeof(*moves), XGPU_WORLD_AO_MESH_INSTANCE_MOVES,
+		XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM);
 }
 
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);

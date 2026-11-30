@@ -289,8 +289,9 @@ struct xgpu_backend_rt_texture
 	unsigned int image;
 };
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size);
-/* ... a skinned mesh (the same, its vertices' skinning after it), and the
-frame's poses (xgpu_stream.h's struct xgpu_world_rt_pose) */
+/* ... a skinned mesh (the same, its vertices' skinning and its nodes'
+default inverses after it), and the poses that changed this frame
+(xgpu_stream.h's struct xgpu_world_rt_pose) */
 struct xgpu_world_rt_pose;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
@@ -302,6 +303,10 @@ void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_ev
 void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count);
 /* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_COLOURS: words) */
 void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count);
+/* the instances that moved since the last instances or moves sent
+(xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
+struct xgpu_world_ao_instance_move;
+void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */

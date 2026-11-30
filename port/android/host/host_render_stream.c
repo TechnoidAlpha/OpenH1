@@ -937,11 +937,12 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 	{
 		const struct xgpu_stream_world_ao_mesh *mesh = (const void *)start;
 
-		/* (id 0's own kinds: the textures' slots, the poses, and the
-		materials' evaluations and animated values) */
+		/* (id 0's own kinds: the textures' slots, the poses, the
+		materials' evaluations and animated values, the instances' colours
+		and moves) */
 		int whole_map = mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_MATERIALS || mesh->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME ||
-			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS;
+			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
 			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
@@ -961,7 +962,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				mesh->size < sizeof(struct xgpu_world_rt_mesh)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_POSES &&
 				(mesh->count > XGPU_WORLD_RT_POSES || (uint64_t)mesh->count * sizeof(struct xgpu_world_rt_pose) != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_INSTANCE_COLOURS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES && (mesh->count > XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_ao_instance_move) != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_INSTANCE_MOVES ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);

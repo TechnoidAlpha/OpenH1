@@ -30,8 +30,16 @@ indexed, its opaque triangles then its alpha-tested ones (whose rays test
 their alpha maps), with what a ray's hit reads (halo_world_rt_mesh): each
 vertex's coordinates, normal and tangent, each triangle's material, and the
 map's materials, each sent once, whose maps are named by the map's
-textures' slots (each found again every frame: its texture's header, sent
-as it changes, halo_world_rt_textures).
+textures' slots (each found until it is loaded, then again only after the
+texture cache lets a texture go: its texture's header, sent as it changes,
+halo_world_rt_textures).
+
+Each frame only what changed is handed to the renderer
+(~/dev/rt2-material-pass.md, M9): the whole instance list where its set
+changed, else the moved instances' transforms alone, else nothing (the
+renderer builds its scene again only then); a skinned object's pose (its
+nodes' frames as drawn, the renderer composing its skinning) only as its
+nodes move; the instances' colours only as they change.
 */
 
 #include "world_ao.h"
@@ -135,6 +143,8 @@ struct world_rt_slot
 	unsigned long serial;
 	int sent, gone;
 };
+/* (a map's slot whose texture was found loaded is found again only after
+the texture cache lets a texture go: world_rt_textures_frame) */
 
 /* a definition's meshes: one for each node with collision geometry (0
 none), or the box where none has */
@@ -144,10 +154,9 @@ struct world_rt_definition
 	short node_count;
 	short boxed;
 	/* (as drawn) its meshes are its model's as drawn; or
-	skinned, its one skinned mesh (meshes[0]) posed by its nodes' default
-	inverses (heap, node_count of them) */
+	skinned, its one skinned mesh (meshes[0]), whose nodes' default
+	inverses the renderer has with it */
 	short drawn, skinned;
-	float (*inverses)[3][4];
 	float sphere[4];
 	unsigned short meshes[WORLD_RT_NODES];
 	/* (as drawn) its triangles; and (skinned, past the budget) its
@@ -289,6 +298,22 @@ this map, world_rt_material_of) */
 	/* (measuring: HALO_WORLD_AO_COUNTS) */
 	int counts_wanted;
 	long count_frames, count_instances, count_triangles;
+	/* what the renderer was last handed (M9: only what changed is sent):
+	the instances (and whether any were), the moves of this frame, the
+	poses (by key: the last frame's, which this frame's swap with) and
+	those changed this frame, the instances' colours' words (and whether
+	any were); and the texture cache's evictions when the slots were last
+	found (each map slot found once loaded, again only after one) */
+	struct world_ao_instance *sent_instances;
+	long sent_count;
+	int instances_sent;
+	struct world_ao_instance_move *moves;
+	struct world_rt_pose *sent_poses, *pose_changes;
+	long sent_pose_count;
+	unsigned int *sent_colours;
+	unsigned long sent_colour_count;
+	int colours_sent;
+	unsigned long texture_evictions;
 } world_rt = { 1, 0, 0, 0, -1 };
 
 /* ---------- the arithmetic (world_rt.h) */
@@ -654,24 +679,30 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 
 /* the textures' slots whose headers changed (or were never sent) sent, each
 frame: a map's texture as the renderer has it now (loaded once asked for:
-world_rt_source_texture), an image's as its serial changes, and an image's
-slot emptied as the image is deleted (its pixels are freed a few frames
-later: the renderer reads a slot's texture every frame, so it must be told
-before then) */
+world_rt_source_texture; once found loaded, its header holds until the
+texture cache lets a texture go, world_rt_source_texture_evictions, and it
+is found again only then), an image's as its serial changes, and an
+image's slot emptied as the image is deleted (its pixels are freed a few
+frames later: the renderer reads a slot's texture every frame, so it must
+be told before then) */
 static void world_rt_textures_frame(void)
 {
 	struct world_rt_texture changed[WORLD_RT_TEXTURES];
-	unsigned long count = 0;
+	unsigned long count = 0, evictions = world_rt_source_texture_evictions();
+	int evicted = evictions != world_rt.texture_evictions;
 	long index;
 
+	world_rt.texture_evictions = evictions;
 	for (index = 1; world_rt.slots && index < world_rt.slot_count; index++)
 	{
 		struct world_rt_slot *slot = &world_rt.slots[index];
-		void const *header = slot->image ? NULL : world_rt_source_texture(&slot->map);
-		unsigned long serial = slot->image && !slot->gone ? world_rt_source_image(slot->image) : 0;
+		void const *header;
+		unsigned long serial;
 
-		if (slot->gone)
+		if (slot->gone || (!slot->image && slot->sent && slot->header && !evicted))
 			continue;
+		header = slot->image ? NULL : world_rt_source_texture(&slot->map);
+		serial = slot->image ? world_rt_source_image(slot->image) : 0;
 		if (slot->sent && header == slot->header && serial == slot->serial)
 			continue;
 		slot->sent = 1;
@@ -1135,12 +1166,15 @@ void world_rt_face_out(struct world_rt_source_vertex const *vertices, unsigned l
 
 /* (as drawn) a skinned definition's mesh: its model's
 whole, in its model's space, turned to face as its normals do, with each
-vertex's nodes and weight after it (halo_world_rt_skinned_mesh); its nodes'
-default inverses kept to pose its objects. Its triangles (0 none) */
+vertex's nodes and weight after it, then its nodes' count and default
+inverses, with which the renderer poses its objects from their nodes'
+frames (halo_world_rt_skinned_mesh). Its triangles (0 none) */
 static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
 	struct world_rt_definition *entry)
 {
-	unsigned long size, id, skin_size = (unsigned long)mesh->vertex_count * 8;
+	unsigned long size, id, skin_size = (unsigned long)mesh->vertex_count * 8 + 4 +
+		(unsigned long)entry->node_count * sizeof(*inverses);
+	unsigned int node_count = (unsigned int)entry->node_count;
 	unsigned char *grown;
 	long index;
 
@@ -1166,11 +1200,12 @@ static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float
 		memcpy(world_rt.blob + size + index * 8, &nodes, 4);
 		memcpy(world_rt.blob + size + index * 8 + 4, &vertex->weight, 4);
 	}
-	entry->inverses = malloc(sizeof(*entry->inverses) * (size_t)entry->node_count);
-	id = entry->inverses ? world_rt_id_take() : 0;
+	memcpy(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8, &node_count, 4);
+	memcpy(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8 + 4, inverses,
+		(size_t)node_count * sizeof(*inverses));
+	id = node_count > 0 && node_count <= WORLD_RT_NODES ? world_rt_id_take() : 0;
 	if (!id)
 		return 0;
-	memcpy(entry->inverses, inverses, sizeof(*entry->inverses) * (size_t)entry->node_count);
 	halo_world_rt_skinned_mesh(id, world_rt.blob, size + skin_size);
 	world_rt.count_triangles += mesh->triangle_count;
 	entry->meshes[0] = (unsigned short)id;
@@ -1810,14 +1845,11 @@ static void world_rt_player_posed(struct world_rt_pose const *pose)
 	}
 }
 
-/* a skinned object's pose: each node's skinning transform (its frame as
-drawn after its default inverse: the model's space into the world, as the
-game's skinned vertex programs take its node matrices) into its first
-node's space (first, the instance's transform) */
+/* a skinned object's pose: its nodes' frames as drawn (the renderer makes
+the skinning transforms from them and its mesh's default inverses) */
 static void world_rt_pose(struct world_rt_definition const *definition, unsigned long owner, unsigned long key,
-	float const first[3][4], struct world_rt_pose *pose)
+	struct world_rt_pose *pose)
 {
-	float inverse[3][4], node[3][4];
 	short node_index;
 
 	memset(pose, 0, 16);
@@ -1825,14 +1857,8 @@ static void world_rt_pose(struct world_rt_definition const *definition, unsigned
 	pose->owner = (unsigned int)owner;
 	pose->node_count = (unsigned int)definition->node_count;
 	pose->key = (unsigned int)key;
-	if (!world_rt_inverse(first, inverse))
-		memset(inverse, 0, sizeof(inverse));
 	for (node_index = 0; node_index < definition->node_count; node_index++)
-	{
-		world_rt_transform(&world_rt.frames[node_index], node);
-		world_rt_compose(node, definition->inverses[node_index], node);
-		world_rt_compose(inverse, node, pose->transforms[node_index]);
-	}
+		world_rt_transform(&world_rt.frames[node_index], pose->transforms[node_index]);
 }
 
 /* the frame's instances' colours (world_rt.h's halo_world_rt_instance_
@@ -1842,6 +1868,7 @@ for that object now, so that a ray's hit on it evaluates it as drawn */
 static void world_rt_instance_colours(long count)
 {
 	unsigned int *words;
+	unsigned long total;
 	long index, entries = 0, room = WORLD_RT_INSTANCE_COLOUR_ENTRIES, shaders[64], material, listed;
 	double game_time = world_rt_source_game_time();
 
@@ -1905,7 +1932,109 @@ static void world_rt_instance_colours(long count)
 		words[2 * index] = (unsigned int)first;
 		words[2 * index + 1] = (unsigned int)(entries - first);
 	}
-	halo_world_rt_instance_colours(words, (unsigned long)(2 * count + 3 * entries));
+	/* (handed only as they change: the renderer keeps the last) */
+	total = (unsigned long)(2 * count + 3 * entries);
+	if (!world_rt.sent_colours)
+		world_rt.sent_colours = malloc(sizeof(unsigned int) * (size_t)(2 * WORLD_RT_INSTANCES + 3 * room));
+	if (world_rt.sent_colours && world_rt.colours_sent && total == world_rt.sent_colour_count &&
+		!memcmp(words, world_rt.sent_colours, total * sizeof(*words)))
+		return;
+	halo_world_rt_instance_colours(words, total);
+	world_rt.colours_sent = world_rt.sent_colours != NULL;
+	if (world_rt.sent_colours)
+		memcpy(world_rt.sent_colours, words, total * sizeof(*words));
+	world_rt.sent_colour_count = total;
+}
+
+/* the frame's poses handed to the renderer: those whose nodes moved since
+they were last handed (or new), by key; the last frame's then this one's */
+static void world_rt_poses_send(long pose_count)
+{
+	struct world_rt_pose *swap;
+	long index, last, other, changes = 0;
+
+	if (!world_rt.sent_poses)
+		world_rt.sent_poses = malloc(sizeof(*world_rt.sent_poses) * WORLD_RT_POSES);
+	if (!world_rt.pose_changes)
+		world_rt.pose_changes = malloc(sizeof(*world_rt.pose_changes) * WORLD_RT_POSES);
+	if (!world_rt.sent_poses || !world_rt.pose_changes)
+		return;
+	for (index = 0; index < pose_count; index++)
+	{
+		struct world_rt_pose const *pose = &world_rt.poses[index];
+
+		/* (its last: at the same place, as a frame's objects mostly are, else
+		found) */
+		last = -1;
+		if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key)
+			last = index;
+		for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+		{
+			if (world_rt.sent_poses[other].key == pose->key)
+				last = other;
+		}
+		if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh && world_rt.sent_poses[last].owner == pose->owner &&
+			world_rt.sent_poses[last].node_count == pose->node_count &&
+			!memcmp(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count * sizeof(pose->transforms[0])))
+			continue;
+		memcpy(&world_rt.pose_changes[changes], pose, 16 + pose->node_count * sizeof(pose->transforms[0]));
+		memset(world_rt.pose_changes[changes].transforms[pose->node_count], 0,
+			(WORLD_RT_NODES - pose->node_count) * sizeof(pose->transforms[0]));
+		changes++;
+	}
+	if (changes)
+		halo_world_rt_poses(world_rt.pose_changes, (unsigned long)changes);
+	swap = world_rt.sent_poses;
+	world_rt.sent_poses = world_rt.poses;
+	world_rt.poses = swap;
+	world_rt.sent_pose_count = pose_count;
+}
+
+/* the frame's instances handed to the renderer: the whole list where its
+set changed (an instance's mesh, owner, kind or pad, or their count), else
+the moved ones' transforms alone, else nothing (the renderer's scene stands) */
+static void world_rt_instances_send(long count)
+{
+	long index, moves = 0;
+	int whole = !world_rt.instances_sent || count != world_rt.sent_count;
+
+	if (!world_rt.sent_instances)
+		world_rt.sent_instances = malloc(sizeof(*world_rt.sent_instances) * WORLD_RT_INSTANCES);
+	if (!world_rt.moves)
+		world_rt.moves = malloc(sizeof(*world_rt.moves) * WORLD_RT_INSTANCES);
+	if (!world_rt.sent_instances || !world_rt.moves)
+	{
+		halo_world_ao_instances(world_rt.instances, (unsigned long)count);
+		world_rt.instances_sent = 0;
+		return;
+	}
+	for (index = 0; index < count && !whole; index++)
+	{
+		struct world_ao_instance const *now = &world_rt.instances[index], *was = &world_rt.sent_instances[index];
+
+		whole = now->mesh != was->mesh || now->owner != was->owner || now->kind != was->kind || now->pad != was->pad;
+	}
+	if (whole)
+		halo_world_ao_instances(world_rt.instances, (unsigned long)count);
+	else
+	{
+		for (index = 0; index < count; index++)
+		{
+			if (!memcmp(world_rt.instances[index].transform, world_rt.sent_instances[index].transform,
+				sizeof(world_rt.instances[index].transform)))
+				continue;
+			memcpy(world_rt.moves[moves].transform, world_rt.instances[index].transform,
+				sizeof(world_rt.moves[moves].transform));
+			world_rt.moves[moves].index = (unsigned int)index;
+			memset(world_rt.moves[moves].pad, 0, sizeof(world_rt.moves[moves].pad));
+			moves++;
+		}
+		if (moves)
+			halo_world_rt_instance_moves(world_rt.moves, (unsigned long)moves);
+	}
+	memcpy(world_rt.sent_instances, world_rt.instances, sizeof(*world_rt.instances) * (size_t)count);
+	world_rt.sent_count = count;
+	world_rt.instances_sent = 1;
 }
 
 void world_rt_frame(unsigned long frame)
@@ -2038,8 +2167,8 @@ void world_rt_frame(unsigned long frame)
 			if (!instance)
 				continue;
 			world_rt_transform(&world_rt.frames[0], instance->transform);
-			world_rt_pose(definition, owner, (unsigned long)object->id, instance->transform, &world_rt.poses[pose_count]);
-			instance->pad = (unsigned int)++pose_count;
+			world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
+			instance->pad = (unsigned int)object->id;
 			/* (its lamps, on their nodes as posed; none of a light fixture
 			lit live: its light is its spot, its lens's glow that light seen) */
 			if (definition->lamp_count > 0 && kind == WORLD_RT_OBJECT && !dynamic_lights_fixture_lit(object->id))
@@ -2128,8 +2257,8 @@ void world_rt_frame(unsigned long frame)
 				if (!instance)
 					continue;
 				world_rt_transform(&world_rt.frames[0], instance->transform);
-				world_rt_pose(definition, owner, owner, instance->transform, &world_rt.poses[pose_count]);
-				instance->pad = (unsigned int)++pose_count;
+				world_rt_pose(definition, owner, owner, &world_rt.poses[pose_count++]);
+				instance->pad = (unsigned int)owner;
 				continue;
 			}
 			for (node_index = 0; node_index < definition->node_count; node_index++)
@@ -2145,11 +2274,10 @@ void world_rt_frame(unsigned long frame)
 		}
 		world_rt_source_first_person_next();
 	}
-	if (pose_count)
-		halo_world_rt_poses(world_rt.poses, (unsigned long)pose_count);
+	world_rt_poses_send(pose_count);
 	world_rt_material_evals_frame();
 	world_rt_instance_colours(count);
-	halo_world_ao_instances(world_rt.instances, (unsigned long)count);
+	world_rt_instances_send(count);
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
 	{
@@ -2227,6 +2355,9 @@ void world_rt_map_unloaded(void)
 	world_rt.blob = NULL;
 	world_rt.blob_capacity = 0;
 	world_rt.framed = 0;
+	world_rt.instances_sent = world_rt.colours_sent = 0;
+	world_rt.sent_count = world_rt.sent_pose_count = 0;
+	world_rt.sent_colour_count = 0;
 	world_rt.full_logged = 0;
 	world_rt.count_triangles = 0;
 	world_rt.render_bytes = world_rt.skinned_bytes = 0;
@@ -2241,7 +2372,6 @@ void world_rt_map_unloaded(void)
 			{
 				long lamp;
 
-				free(world_rt.definitions[index].inverses);
 				for (lamp = 0; lamp < world_rt.definitions[index].lamp_count; lamp++)
 					free(world_rt.definitions[index].lamps[lamp].samples);
 				free(world_rt.definitions[index].lamps);

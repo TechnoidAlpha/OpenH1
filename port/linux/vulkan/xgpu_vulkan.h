@@ -922,8 +922,9 @@ struct xgpu_world_rt_mesh: size bytes at data, checked whole), and the
 textures' slots its materials name */
 struct xgpu_world_rt_texture;
 void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, int skinned);
-/* ... and the frame's poses of skinned objects (xgpu_stream.h's struct
-xgpu_world_rt_pose), which its instances name */
+/* ... and the poses of skinned objects that changed this frame
+(xgpu_stream.h's struct xgpu_world_rt_pose: the game's node frames), each
+kept by its key, which its instances name */
 struct xgpu_world_rt_pose;
 void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count);
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count);
@@ -981,6 +982,9 @@ frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count);
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
 void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, uint32_t count);
+/* the instances that moved since (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
+struct xgpu_world_ao_instance_move;
+void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, uint32_t count);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
 int xgpu_vulkan_rt_ready(void);
