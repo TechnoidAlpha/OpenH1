@@ -14,6 +14,9 @@
 // same output pixel DOWN takes, so the guides' albedos are of the very surface point the light terms are (never
 // filtered across an edge: ~/dev/rt2-material-pass.md section 2).
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "camera.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -80,7 +83,7 @@ vec2 from_screen(vec2 screen, ivec4 c)
 vec3 ray(vec2 screen, uint owner)
 {
     float s = (owner & 0xFFFFu) == RECEIVER_FIRST_PERSON && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
-    return normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, s));
 }
 
 #if defined(MATERIAL)

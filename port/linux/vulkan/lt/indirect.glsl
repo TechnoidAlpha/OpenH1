@@ -576,12 +576,11 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given,
 // where p is in this frame's pixels (continuous); false off its view
 bool project_now(vec3 p, out vec2 at, out float along)
 {
-    vec3 w = p - pass.camera[0].xyz, f = pass.camera[1].xyz, r = pass.camera[2].xyz, u = pass.camera[3].xyz;
-    along = dot(w, f) / dot(f, f);
+    vec2 screen = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - pass.camera[0].xyz,
+        1.0, along);
     at = vec2(0.0);
     if (along <= 0.0)
         return false;
-    vec2 screen = vec2(dot(w, r) / dot(r, r), dot(w, u) / dot(u, u)) / along;
     at = vec2(pass.corners.xy) + (screen + 1.0) * 0.5 * vec2(pass.corners.zw - pass.corners.xy);
     return all(greaterThanEqual(at, vec2(pass.corners.xy))) && all(lessThan(at, vec2(pass.corners.zw)));
 }
@@ -596,6 +595,8 @@ bool surface_at(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint o
         shaded = n;
     p = pixel_point(pixel, words);
     owner = words.w;
+    // (the pixel's own receiver point, its rays started off it by ray_origin)
+    receiver_here(p);
     return (words.y & INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
 }
@@ -616,7 +617,7 @@ uint block_hash(ivec2 block)
     for (int k = 0; k < 4; k++)
     {
         vec3 p, n;
-        if (point_at(block * 2 + block_pixel(k), p, n))
+        if (point_at(block * 2 + block_pixel(block, k), p, n))
             mask |= cell_lights(p + n * 0.02);
     }
     return lights_hash(mask);
@@ -635,7 +636,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     found = false;
     for (; which < 4 && !found; which++)
     {
-        pixel = block * 2 + block_pixel(phase + which);
+        pixel = block * 2 + block_pixel(block, phase + which);
         found = surface_at(pixel, p, n, shaded, owner);
     }
     if (!found)
@@ -648,7 +649,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     bool live = real_sky();
     int rays = (pass.control.w & RESET) != 0 ? (live ? BOUNCE_LIVE_FIRST : BOUNCE_FIRST) : (live ? BOUNCE_LIVE : 1);
     // (the weapon's bounce from the eye: lt/e1.frag's ray_origin)
-    vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : p + n * ray_lift(p);
+    vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : ray_origin(p, n);
     uint h = seed(pixel, 11u);
     float hit_sum = 0.0, hit_count = 0.0;
     for (int k = 0; k < rays; k++)
@@ -721,7 +722,7 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float de
     uint at = HIT_MATERIALS + (material << 4);
     uint flags = table.words[at + 2u];
     Material m = material_hit(q, eye, d, pixel_ray(pixel + ivec2(1, 0), owner), pixel_ray(pixel + ivec2(0, 1), owner),
-        normalize(pass.camera[1].xyz), pass.owners.y);
+        normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), pass.owners.y);
     if (m.known)
     {
         derived = m.roughness;
@@ -930,7 +931,7 @@ vec4 specular_main(ivec2 pixel)
     // against shade, flickered past the denoiser (Blood Gulch's metal walls: 2.4% temporal against 0.7% mirrored))
     bool mirror = roughness <= MIRROR_ROUGHNESS || real_sky();
     int rays = !mirror && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0;
-    vec3 origin = p + n * ray_lift(p), sum = vec3(0.0);
+    vec3 origin = ray_origin(p, n), sum = vec3(0.0);
     float distance = 0.0;
     uint h = seed(pixel, 13u);
     // (the rays' cone: the pixel's footprint, widening as the pixel's own cone (a flat mirror's reflection of it) and
@@ -1039,7 +1040,7 @@ void cache_update_main(ivec2 texel)
     bool moved = false;
     float coverage = 0.0;
     vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
-    vec3 origin = p0 + n0 * ray_lift(p0), w = w0;
+    vec3 origin = ray_origin(p0, n0), w = w0;
     float wide = pixel_wide(p0), salt = 41.0;
     for (int vertex = 1; vertex <= 2; vertex++)
     {
@@ -1255,7 +1256,7 @@ vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
         if (s.a < 0.5)
             continue;
         int which = int(floor((s.a - 1.0) / 1024.0));
-        ivec2 at = block * 2 + block_pixel(phase + which);
+        ivec2 at = block * 2 + block_pixel(block, phase + which);
         // (its inputs alone: the guides' shaded normal is not tested)
         uvec4 words = texelFetch(inputs, at, 0);
         if ((words.y & INPUT_PRESENT) == 0u || words.w != owner || dot(unfold(unpackSnorm2x16(words.x)), n) < 0.906)
@@ -1387,12 +1388,12 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     float count = 0.0;
     if ((pass.control.w & RESET) == 0 && pass.history.x != 0.0)
     {
-        vec3 w = p - pass.previous[0].xyz, pf = pass.previous[1].xyz, pr = pass.previous[2].xyz, pu = pass.previous[3].xyz;
-        float along = dot(w, pf) / dot(pf, pf);
+        float along;
+        vec2 was = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
+            p - pass.previous[0].xyz, 1.0, along);
         float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
         if (along > pnear)
         {
-            vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
             vec3 cell = vec3((was + 1.0) * 0.5 * vec2(GRID_WIDTH, GRID_HEIGHT),
                 log(along / pnear) / log(pfar / pnear) * float(GRID_DEPTH));
             if (all(greaterThanEqual(cell, vec3(0.0))) &&

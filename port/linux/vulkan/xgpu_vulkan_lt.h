@@ -65,6 +65,25 @@ inputs (the window's target's size), its uniforms and the frame's lights
 (the cells as the GPU has them, the block), its light bound where the
 surfaces read display.rt_bounce's; nonzero where the mode is on (the bounce
 then not drawn) */
+/* the light pass's camera made the raster's (lt/camera.glsl). The pass's
+camera (render.c's: the game's projection, its screen -1 to 1 over the
+window's corners) is not where the draws put the picture: their screen
+conversion (xgpu_spirv.c's: the clip position by c[-38] and c[-37], the
+half pixel and screen_offset, less the draw's viewport_offset, which has the
+jitter, over viewport_scale, y turned down) into the draws' viewport (in
+the target's pixels) moves and scales it. drawn: the map from the game's
+screen point g to the light pass's s (-1 to 1 over corners), s = A g + B,
+as { A.x, A.y, B.x, B.y }: from the draw's conversion (c[-38], c[-37]), its
+uniforms' viewport_scale, viewport_offset and screen_offset, and its
+viewport (x, y, width, height). */
+void xgpu_vulkan_lt_drawn(const int32_t corners[4], const float conversion[2][4], const float viewport_scale[4],
+	const float viewport_offset[4], float screen_offset, const int32_t viewport[4], float drawn[4]);
+/* ... a camera taken through drawn: its rays the same through each pixel
+as the draws' (the middle ray off the view's axis where B is not 0) */
+void xgpu_vulkan_lt_drawn_camera(float camera[4][4], const float drawn[4]);
+/* ... a pass's: its camera by drawn, its previous camera by the frame
+before's drawn (kept here, with the pass's checkpointed state) */
+void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float drawn[4]);
 /* the light applied once into the window's colour (M3: lt/compose.frag); FALSE not drawn */
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs);

@@ -16,7 +16,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 
+#include "camera.glsl"
 #include "gradient_pixel.glsl"
+#include "hash.glsl"
 
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
@@ -179,7 +181,8 @@ layout(set = 0, binding = 1, std140) uniform Pass
 float pixel_angle()
 {
     return 2.0 * length(pass.camera[2].xyz) /
-        (length(pass.camera[1].xyz) * max(float(pass.corners.z - pass.corners.x), 1.0));
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) *
+        max(float(pass.corners.z - pass.corners.x), 1.0));
 }
 
 // a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
@@ -188,12 +191,9 @@ float pixel_wide(vec3 p)
     return pixel_angle() * length(p - pass.camera[0].xyz);
 }
 
-// how far a ray starts off its receiver: the receiver's point is found on
-// the pixel's middle ray, at the drawn point's distance, and the drawn point
-// lies anywhere in the pixel (the camera's jitter, the pass's own scale), so
-// up to a pixel's width off its surface: 1.5 pixels' width at its distance,
-// over a floor (a fixed fraction of the distance fell short on b30's beach,
-// whole triangles shadowed by themselves)
+// how far a ray starts off a traced hit's point (the bounce's and the cache's paths' vertices): 1.5 pixels' width at
+// its distance, over a floor (a fixed fraction of the distance fell short on b30's beach, whole triangles shadowed by
+// themselves). A pixel's own receiver needs none: ray_origin
 float ray_lift(vec3 p)
 {
     return 0.004 + 1.5 * pixel_wide(p);
@@ -228,8 +228,8 @@ vec3 pixel_ray(ivec2 pixel, uint owner)
 {
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    float s = tangents(owner, pass.camera[2].w);
-    return normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen,
+        tangents(owner, pass.camera[2].w)));
 }
 
 // a pixel's point from its inputs' words (this frame's)
@@ -243,8 +243,8 @@ vec3 previous_pixel_point(ivec2 q, uvec4 before)
 {
     vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
     vec2 screen = (vec2(q) + 0.5 - plow) * 2.0 / (phigh - plow) - 1.0;
-    float s = tangents(before.w, pass.previous[2].w);
-    vec3 d = normalize(pass.previous[1].xyz + (pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y) * s);
+    vec3 d = normalize(camera_ray(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, screen,
+        tangents(before.w, pass.previous[2].w)));
     return pass.previous[0].xyz + d * uintBitsToFloat(before.z);
 }
 
@@ -253,19 +253,51 @@ vec3 previous_pixel_point(ivec2 q, uvec4 before)
 vec3 carried(vec3 was)
 {
     vec3 w = was - pass.previous[0].xyz;
-    vec3 f = pass.previous[1].xyz, r = pass.previous[2].xyz, u = pass.previous[3].xyz;
-    return pass.camera[0].xyz + pass.camera[1].xyz * (dot(w, f) / dot(f, f)) +
-        pass.camera[2].xyz * (dot(w, r) / dot(r, r)) + pass.camera[3].xyz * (dot(w, u) / dot(u, u));
+    vec3 f = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    vec3 r = pass.previous[2].xyz, u = pass.previous[3].xyz;
+    return pass.camera[0].xyz + camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz) *
+        (dot(w, f) / dot(f, f)) + pass.camera[2].xyz * (dot(w, r) / dot(r, r)) +
+        pass.camera[3].xyz * (dot(w, u) / dot(u, u));
 }
 
 // the pixel being shaded is the weapon's (the direct light's mains set it at the pixel; never at a bounce's or a
 // reflection's hit, whose kernel does not set it): its rays from the eye
 bool from_eye = false;
 
-// where a ray toward a light starts from p (normal n): off the surface (ray_lift), or the eye (from_eye)
+// a point of a surface moved off it along its geometric normal n by the floating-point error of its position, so a
+// ray ending (or starting) there does not meet the surface itself (Waechter and Binder, "A Fast and Robust Method
+// for Avoiding Self-Intersection", Ray Tracing Gems, 2019, chapter 6: the offset in units in the last place of each
+// coordinate, a fixed one near the origin, where ulps vanish; the paper's constants)
+vec3 offset_ray(vec3 p, vec3 n)
+{
+    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
+    ivec3 of_i = ivec3(int_scale * n);
+    vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
+    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
+        abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+}
+
+// the pixel's own receiver point (receiver_here): found along the pixel's own ray, the raster's (camera.glsl), at its
+// drawn sample's distance, so it lies on its surface
+bool receiver_set = false;
+vec3 receiver_point = vec3(0.0);
+
+void receiver_here(vec3 p)
+{
+    receiver_set = true;
+    receiver_point = p;
+}
+
+// where a ray toward a light starts from p (normal n: the geometric one): the eye (from_eye); off the pixel's own
+// receiver point by its position's floating-point error alone (offset_ray, on the side the eye sees); off a traced
+// hit's point by ray_lift
 vec3 ray_origin(vec3 p, vec3 n)
 {
-    return from_eye ? pass.camera[0].xyz : p + n * ray_lift(p);
+    if (from_eye)
+        return pass.camera[0].xyz;
+    if (receiver_set && all(equal(p, receiver_point)))
+        return offset_ray(p, dot(n, pass.camera[0].xyz - p) < 0.0 ? -n : n);
+    return p + n * ray_lift(p);
 }
 
 layout(set = 0, binding = 3) uniform usampler3D cells;
@@ -450,6 +482,7 @@ vec2 concentric(vec2 xi)
 // the flashlight's irradiance at p (normal n: the geometric one; shaded: the guides' bump-mapped one): the gel and falloff as the game's decoding has them (gamma, so
 // raised to 2.2 here), the cosine at the receiver and one shadow ray to a point of the disk, stratified over the
 // frames by the R2 sequence from a per-pixel start
+vec2 stratified(ivec2 pixel, float salt);
 vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
 {
     vec3 f = pass.forward.xyz, u = pass.up.xyz, s = pass.left.xyz;
@@ -464,10 +497,7 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     if (gel <= 0.0)
         return vec3(0.0);
     // (the disk's point for this pixel and frame)
-    const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
-    vec2 start = vec2(fract(0.5 + float(pixel.x) * r2.x + float(pixel.y) * r2.y),
-        fract(52.9829189 * fract(0.06711056 * float(pixel.x) + 0.00583715 * float(pixel.y))));
-    vec2 xi = fract(start + pass.history.y * r2);
+    vec2 xi = stratified(pixel, 0.0);
     vec2 disk = concentric(xi) * pass.forward.w;
     vec3 emitter = pass.lamp.xyz + normalize(s) * disk.x + normalize(u) * disk.y;
     vec3 to = emitter - p;
@@ -524,12 +554,13 @@ float random(inout uint h)
     return float(hash_next(h) >> 8) * (1.0 / 16777216.0);
 }
 
-// the pixel's point and frame's R2 point, shifted by salt (each light its own strata)
+// the pixel's point and frame's R2 point, shifted by salt (each light its own strata): over the frames each pixel
+// walks the R2 sequence from a start of its own, its start the hash of the pixel (white noise across the screen: no
+// screen-space dither or pattern shared between pixels, which Ray Reconstruction would read as signal)
 vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
-    vec2 start = vec2(fract(0.5 + float(pixel.x) * r2.x + float(pixel.y) * r2.y),
-        fract(52.9829189 * fract(0.06711056 * float(pixel.x) + 0.00583715 * float(pixel.y))));
+    vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
 }
 
@@ -1240,12 +1271,10 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
     // before; its distance from the eye then: carried)
     bool weapon = first_person(owner);
     vec3 w = p - (weapon ? pass.camera[0].xyz : pass.previous[0].xyz);
-    vec3 pf = weapon ? pass.camera[1].xyz : pass.previous[1].xyz;
-    float s = weapon ? tangents(owner, pass.camera[2].w) : 1.0;
-    vec3 pr = (weapon ? pass.camera[2].xyz : pass.previous[2].xyz) * s;
-    vec3 pu = (weapon ? pass.camera[3].xyz : pass.previous[3].xyz) * s;
-    float along = dot(w, pf) / dot(pf, pf);
-    vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
+    float along;
+    vec2 was = weapon ? camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, w,
+        tangents(owner, pass.camera[2].w), along) :
+        camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, w, 1.0, along);
     vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
     vec2 at = plow + (was + 1.0) * 0.5 * (phigh - plow);
     if (!(along > 0.0 && all(greaterThanEqual(at, plow)) && all(lessThan(at, phigh))))
@@ -1257,11 +1286,31 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
         dot(unfold(unpackSnorm2x16(before.x)), n) >= 0.906 && before.w == owner;
 }
 
+// the frame before's pixel q permuted (Wyman and Panteleev's permutation sampling, as RTXDI's temporal resampling
+// has it: q + o, its low two bits of x and y flipped, less o; o a 4x4 offset drawn once a frame, the same for every
+// pixel, so the map is one-to-one): a pixel's history taken from a pixel near where it was, a different one each
+// frame, where that pixel was on the same surface (the owner, the normal within 25 degrees, the distance within
+// 3%: reproject's test); else q. DLSS Ray Reconstruction's guide asks for the temporal reuse randomized: each pixel
+// reusing its own history alone keeps the same sample in it for many frames, which the denoiser takes for signal
+ivec2 permuted_before(ivec2 q, vec3 p, vec3 n, uint owner, uint salt)
+{
+    if (first_person(owner))
+        return q;
+    uint r = pcg4d(uvec4(uint(pass.history.y), salt, 0x5045524du, 0u)).x;
+    ivec2 o = ivec2(int(r & 3u), int((r >> 2) & 3u));
+    ivec2 at = ((q + o) ^ ivec2(3)) - o;
+    if (any(lessThan(at, pass.previous_corners.xy)) || any(greaterThanEqual(at, pass.previous_corners.zw)))
+        return q;
+    uvec4 before = texelFetch(previous_inputs, at, 0);
+    float was_distance = uintBitsToFloat(before.z), now_distance = length(p - pass.previous[0].xyz);
+    bool same = (before.y & INPUT_PRESENT) != 0u && abs(was_distance - now_distance) <= 0.03 * now_distance &&
+        dot(unfold(unpackSnorm2x16(before.x)), n) >= 0.906 && before.w == owner;
+    return same ? at : q;
+}
+
 uint seed(ivec2 pixel, uint salt)
 {
-    uint h = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(pass.history.y) * 26699u + salt * 0x9e3779b9u;
-    hash_next(h);
-    return h;
+    return pcg4d(uvec4(uvec2(pixel), uint(pass.history.y), salt)).x;
 }
 
 // EMITTER_VISIBILITY's texel
@@ -1272,8 +1321,7 @@ vec4 emitter_visibility(ivec2 at)
     float size = 1.0 / pass.emitter_grid.w;
     vec3 low = pass.emitter_grid.xyz + c * size;
     emitter_cell_read(pass.emitter_bases.y + (EMITTER_CELL_GROUPS / 2) * cell);
-    uint h = uint(cell) * 9277u + uint(at.x) * 1973u + 0x2545u;
-    hash_next(h);
+    uint h = pcg4d(uvec4(uint(cell), uint(at.x), 0u, 0x2545u)).x;
     vec4 shares = vec4(0.0);
     for (int k = 0; k < 4; k++)
     {
@@ -1354,7 +1402,8 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
         abs(rayQueryGetIntersectionTEXT(q, true) - distance) > distance * 0.01 + 0.02)
         return;
     Material m = material_hit(q, origin, d, pixel_ray(pixel + ivec2(1, 0), words.w),
-        pixel_ray(pixel + ivec2(0, 1), words.w), normalize(pass.camera[1].xyz), pass.owners.y);
+        pixel_ray(pixel + ivec2(0, 1), words.w),
+        normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), pass.owners.y);
     if (!m.known)
         return;
     guide_diffuse_albedo = vec4(m.diffuse, 1.0);

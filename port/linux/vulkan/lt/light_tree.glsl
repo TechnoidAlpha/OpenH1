@@ -45,8 +45,8 @@
 //
 // Sampling (tree_pick, lt/di.glsl's level light sources' candidates): from the root, a child by its importance at the
 // shading point (its power by the cosine bounds its cone and box allow at both ends over the squared distance:
-// Conty Estevez and Kulla's), down to a leaf, the product of the choices its chance; a point of its triangle uniform
-// by area; its light (tree_light) its material's emission there, evaluated at the shadow ray's footprint. A leaf is
+// Conty Estevez and Kulla's), down to a leaf, the product of the choices its chance; a point of its triangle by the
+// solid angle it fills (tree_leaf_draw); its light (tree_light) its material's emission there, evaluated at the shadow ray's footprint. A leaf is
 // the candidate set's row DI_TREE_ROW + its place in the tree (the same until the tree is built again). The pass's
 // draws read the tree its last draw built and refit (the indirect kernel's, after the direct light's): a buffer
 // not yet built is the hit table's stand-in, whose word 0 (mesh 0's record, never a mesh) says no emitter.
@@ -113,6 +113,119 @@ float area_geometry(vec3 p, vec3 n, vec3 q, vec3 l, float d2, float wide)
 {
     float g = footprint_geometry(p, n, q, wide);
     return g >= 0.0 ? g : dot(n, l) / d2;
+}
+
+// ---------- a triangle's point drawn by its solid angle (lt/di.glsl's triangles, the tree's leaves)
+
+// a triangle's (its corner c0, its edges e1, e2, its area) candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
+// sampling) where it fills one the sampler draws in floats as it says it does (DI_SOLID_ANGLE_MIN to _MAX sr): xi, given as two numbers in [0, 1), made the point's own
+// (the same xi di_light reads, uniform over the triangle's area), and its density over xi returned (1: drawn by
+// area, xi as given). Drawn by area, a point of a lamp right beside the receiver (a Covenant shield's base, an
+// Elite's armour lamps at its feet) has light about 1 / d^2, a candidate weight thousands of times the others' and
+// drawn rarely: its pixel and the neighbours that reuse it flash for as long as the reservoirs keep it, and the
+// denoiser, whose history the moving lamp's own light keeps short, never averages it away. By solid angle each
+// candidate's weight is at most the light's radiance times the solid angle: bounded however near. The sample a
+// reservoir keeps is still the light's point (xi as area coordinates), so the reuse's shifts are unchanged.
+// Near a whole hemisphere (a receiver within a hair of the emitter's plane over it: a bounce's hit where a fixture's
+// lip meets its lamp) the sampler in floats no longer draws by the solid angle: its points' true density there was
+// up to 10^5 times the one returned (E[1 / density] over its draws, 1 where they agree: 1076 at 10 um over a 1 m
+// lamp), each such candidate a weight that many times too large, the single bright dots on a10's deck. Above
+// DI_SOLID_ANGLE_MAX, pbrt-v4's limit for its spherical triangle sampler (MaxSphericalSampleArea, Pharr, Jakob and
+// Humphreys 2023, section 6.5.4), the triangle is drawn by area: the density returned is the density drawn
+#define DI_SOLID_ANGLE_MIN 1.0e-3
+#define DI_SOLID_ANGLE_MAX 6.22
+float triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi)
+{
+    vec3 a = c0 - p, b = a + e1, c = a + e2;
+    float la = length(a), lb = length(b), lc = length(c);
+    if (la < 1.0e-5 || lb < 1.0e-5 || lc < 1.0e-5)
+        return 1.0;
+    a /= la;
+    b /= lb;
+    c /= lc;
+    // (the solid angle, Van Oosterom and Strackee's)
+    float triple = dot(a, cross(b, c));
+    float omega = 2.0 * atan(abs(triple), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
+    if (!(omega >= DI_SOLID_ANGLE_MIN && omega <= DI_SOLID_ANGLE_MAX))
+        return 1.0;
+    // (the spherical triangle's angles at a and b; c's from the area)
+    vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
+    if (dot(n_ab, n_ab) < 1.0e-12 || dot(n_ac, n_ac) < 1.0e-12 || dot(n_bc, n_bc) < 1.0e-12)
+        return 1.0;
+    n_ab = normalize(n_ab);
+    n_ac = normalize(n_ac);
+    n_bc = normalize(n_bc);
+    float alpha = acos(clamp(dot(n_ab, n_ac), -1.0, 1.0));
+    float cos_c = dot(a, b), sin_alpha = sin(alpha);
+    // (Arvo: the sub-triangle of area xi.x x omega, its third corner c2 on the arc a-c, then a point on the arc b-c2)
+    float part = xi.x * omega;
+    float s = sin(part - alpha), t = cos(part - alpha);
+    float u = t - cos(alpha), v = s + sin_alpha * cos_c;
+    float q = clamp(((v * t - u * s) * cos(alpha) - v) / max((v * s + u * t) * sin_alpha, 1.0e-12), -1.0, 1.0);
+    vec3 c_ortho = c - dot(c, a) * a;
+    if (dot(c_ortho, c_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 c2 = q * a + sqrt(max(1.0 - q * q, 0.0)) * normalize(c_ortho);
+    float z = 1.0 - xi.y * (1.0 - dot(c2, b));
+    vec3 c2_ortho = c2 - dot(c2, b) * b;
+    if (dot(c2_ortho, c2_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 d = z * b + sqrt(max(1.0 - z * z, 0.0)) * normalize(c2_ortho);
+    // (the direction onto the triangle's plane: its point, as area coordinates)
+    vec3 normal = cross(e1, e2);
+    float along = dot(d, normal);
+    if (abs(along) < 1.0e-12)
+        return 1.0;
+    float hit = dot(c0 - p, normal) / along;
+    if (!(hit > 0.0))
+        return 1.0;
+    vec3 rel = p + d * hit - c0;
+    float area2 = dot(normal, normal);
+    float b1 = clamp(dot(cross(rel, e2), normal) / area2, 0.0, 1.0);
+    float b2 = clamp(dot(cross(e1, rel), normal) / area2, 0.0, 1.0);
+    float sum = b1 + b2;
+    if (sum > 1.0)
+    {
+        b1 /= sum;
+        b2 /= sum;
+        sum = 1.0;
+    }
+    xi = vec2(sum * sum, sum > 0.0 ? b2 / sum : 0.0);
+    // (the density over xi: the solid angle's 1 / omega as one over area (cos at the light / d^2), by the area,
+    // the area-coordinates' Jacobian: the triangle's area over xi's unit square)
+    vec3 point = c0 + e1 * b1 + e2 * b2, to = point - p;
+    float d2 = max(dot(to, to), 1.0e-12);
+    float cos_light = abs(dot(normalize(normal), to)) * inversesqrt(d2);
+    return area * cos_light / (omega * d2);
+}
+
+
+// the density over xi (in triangle_draw's measure) of the triangle's point at xi drawn for p by triangle_draw: by
+// the solid angle where it fills DI_SOLID_ANGLE_MIN to _MAX seen from p, else 1 (by area), as triangle_draw draws it
+float triangle_density(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, vec2 xi)
+{
+    vec3 a = c0 - p, b = a + e1, c = a + e2;
+    float la = length(a), lb = length(b), lc = length(c);
+    if (la < 1.0e-5 || lb < 1.0e-5 || lc < 1.0e-5)
+        return 1.0;
+    a /= la;
+    b /= lb;
+    c /= lc;
+    float omega = 2.0 * atan(abs(dot(a, cross(b, c))), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
+    if (!(omega >= DI_SOLID_ANGLE_MIN && omega <= DI_SOLID_ANGLE_MAX))
+        return 1.0;
+    vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
+    vec3 c_ortho = c - dot(c, a) * a;
+    vec3 normal = cross(e1, e2);
+    // (triangle_draw's fallbacks to the area's draw, where its spherical triangle is degenerate)
+    if (dot(n_ab, n_ab) < 1.0e-12 || dot(n_ac, n_ac) < 1.0e-12 || dot(n_bc, n_bc) < 1.0e-12 ||
+        dot(c_ortho, c_ortho) < 1.0e-12)
+        return 1.0;
+    float s = sqrt(xi.x);
+    vec3 to = c0 + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y) - p;
+    float d2 = max(dot(to, to), 1.0e-12);
+    float cos_light = abs(dot(normalize(normal), to)) * inversesqrt(d2);
+    return area * cos_light / (omega * d2);
 }
 
 // ---------- the tree as the pass reads it (its header's)
@@ -206,19 +319,6 @@ int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
         u = min(u, 0.99999994);
     }
     return -1;
-}
-
-// a point of a surface moved off it along its geometric normal n by the floating-point error of its position, so a
-// ray ending (or starting) there does not meet the surface itself (Waechter and Binder, "A Fast and Robust Method
-// for Avoiding Self-Intersection", Ray Tracing Gems, 2019, chapter 6: the offset in units in the last place of each
-// coordinate, a fixed one near the origin, where ulps vanish; the paper's constants)
-vec3 tree_offset_ray(vec3 p, vec3 n)
-{
-    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
-    ivec3 of_i = ivec3(int_scale * n);
-    vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
-    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
-        abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
 }
 
 // ---------- an emitter's entry in the list (the structure's corners in the world; a model's in its mesh's space,
@@ -343,10 +443,10 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     if (!m.known || !(intensity > 0.0))
         return vec3(0.0);
     // (ending at the sampled point itself, moved off the emitter's surface by its position's floating-point error
-    // only (tree_offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
+    // only (offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
     // a fixture's lip, its other faces, a surface laid over it. A fixed cut short of the point let light through
     // whatever lay within it: on a10 the deck's lamps' fixtures)
-    vec3 end = tree_offset_ray(q, normal), ray = end - origin;
+    vec3 end = offset_ray(q, normal), ray = end - origin;
     float length_to = length(ray);
     t = length_to;
     d = ray / max(length_to, 1.0e-6);
@@ -358,8 +458,8 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
 
 // ---------- the cosine ray's candidate (lt/di.glsl's di_ris: one technique more beside the tree's and the groups')
 //
-// A block of 2 x 2 pixels traces one cosine-distributed ray a frame from one of its pixels (the bounce's budget), and
-// an emitter the ray meets first is a candidate of that pixel's RIS, combined with the tree's and the groups' by
+// Each pixel traces one cosine-distributed ray a frame, and an emitter the ray meets first is a candidate of the
+// pixel's RIS, combined with the tree's and the groups' by
 // Talbot's multi-sample MIS with the balance heuristic (Talbot, Cline and Egbert, "Importance Resampling for Global
 // Illumination", 2005; as RTXDI takes its BRDF rays' hits): each candidate y's weight is its target over
 // sum_j M_j p_j(y), every technique's density at y by its count, in one measure (a leaf and its point xi: the tree's
@@ -367,8 +467,8 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
 // visibility from the ray's origin; the shadow ray of the pixel's sample starts at that origin too
 // (ray_origin) and sees the scene as the ray does (visible_by's exclusions and alpha tests), so wherever a sample
 // lights the pixel the unshadowed density is the exact one: the weights sum to 1 over the techniques that can draw
-// it, and the estimate is unbiased. The ray is the tracing pixel's alone (M = 1 there, 0 at the block's other three):
-// at another pixel of the block its density would need its origin's visibility of every other candidate.
+// it, and the estimate is unbiased. The ray is its pixel's alone (M = 1): at another pixel its density would need
+// its origin's visibility of every other candidate.
 
 // (xgpu_stream.h's XGPU_WORLD_RT_MATERIALS: the tree's material table's length)
 #define TREE_MATERIAL_TABLE 4096u
@@ -444,6 +544,36 @@ vec3 tree_leaf_point(uint leaf, vec2 xi, out float area, out vec3 normal)
     normal = tree_leaf_normal(tree_at(leaf), e1, e2);
     float s = sqrt(xi.x);
     return corner[0] + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+}
+
+// a leaf's triangle now (its corner, edges and area; area 0 where its model is not in the scene)
+float tree_leaf_triangle(uint leaf, out vec3 c0, out vec3 e1, out vec3 e2)
+{
+    uint entry = ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS;
+    c0 = tree_entry_corner(entry, 0);
+    e1 = tree_entry_corner(entry, 1) - c0;
+    e2 = tree_entry_corner(entry, 2) - c0;
+    return tree_entry_here(entry) ? 0.5 * length(cross(e1, e2)) : 0.0;
+}
+
+// a leaf's candidate point for p drawn by the solid angle its triangle fills seen from p (triangle_draw, as the light
+// table's triangles are drawn): xi made the point's own, its density over xi returned (1: by area). Drawn by area, a
+// lamp beside the surface it lights (a fixture's panel over a wall, a deck light by the floor) has light about
+// 1 / d^2 at its nearest points: their candidates' weights many times the others', drawn rarely, single bright pixels
+// that the reuse holds for frames; by solid angle each candidate's weight is at most the radiance by the solid angle
+float tree_leaf_draw(uint leaf, vec3 p, inout vec2 xi)
+{
+    vec3 c0, e1, e2;
+    float area = tree_leaf_triangle(leaf, c0, e1, e2);
+    return area > 0.0 ? triangle_draw(c0, e1, e2, area, p, xi) : 1.0;
+}
+
+// the density over xi of a leaf's point at xi as tree_leaf_draw draws it for p
+float tree_leaf_density(uint leaf, vec3 p, vec2 xi)
+{
+    vec3 c0, e1, e2;
+    float area = tree_leaf_triangle(leaf, c0, e1, e2);
+    return area > 0.0 ? triangle_density(c0, e1, e2, area, p, xi) : 1.0;
 }
 
 // the cosine ray's density (from origin o about the geometric normal n) of a leaf's point at xi, in the candidates'

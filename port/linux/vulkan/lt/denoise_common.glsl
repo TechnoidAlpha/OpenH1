@@ -1,6 +1,8 @@
 // W3, the denoiser's shared GLSL (xgpu_vulkan_denoise.c; ~/dev/rt2-realtime-design.md section 1.5): its uniforms, the
 // pre-pass's inputs and guides read (xgpu_spirv.h's C1), and the reprojection to the frame before.
 
+#include "camera.glsl"
+
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
 #define MOTION_NONE 0u
@@ -87,8 +89,8 @@ vec3 world_point(ivec2 pixel, float distance, uint owner)
 {
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    float s = tangents(owner, pass.camera[2].w);
-    vec3 ray = normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
+    vec3 ray = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen,
+        tangents(owner, pass.camera[2].w)));
     return pass.camera[0].xyz + ray * distance;
 }
 
@@ -97,9 +99,8 @@ vec3 previous_point(ivec2 pixel, float distance, uint owner)
 {
     vec2 low = vec2(pass.previous_corners.xy), size = vec2(pass.previous_corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    float s = tangents(owner, pass.previous[2].w);
-    vec3 ray = normalize(pass.previous[1].xyz + (pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y) *
-        s);
+    vec3 ray = normalize(camera_ray(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, screen,
+        tangents(owner, pass.previous[2].w)));
     return pass.previous[0].xyz + ray * distance;
 }
 
@@ -108,20 +109,21 @@ vec3 previous_point(ivec2 pixel, float distance, uint owner)
 vec3 carried(vec3 was)
 {
     vec3 w = was - pass.previous[0].xyz;
-    vec3 f = pass.previous[1].xyz, r = pass.previous[2].xyz, u = pass.previous[3].xyz;
-    return pass.camera[0].xyz + pass.camera[1].xyz * (dot(w, f) / dot(f, f)) +
-        pass.camera[2].xyz * (dot(w, r) / dot(r, r)) + pass.camera[3].xyz * (dot(w, u) / dot(u, u));
+    vec3 f = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    vec3 r = pass.previous[2].xyz, u = pass.previous[3].xyz;
+    return pass.camera[0].xyz + camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz) *
+        (dot(w, f) / dot(f, f)) + pass.camera[2].xyz * (dot(w, r) / dot(r, r)) +
+        pass.camera[3].xyz * (dot(w, u) / dot(u, u));
 }
 
 // where p is in this frame's pixels (continuous); false off its view
 bool project(vec3 p, uint owner, out vec2 at)
 {
-    float s = tangents(owner, pass.camera[2].w);
-    vec3 w = p - pass.camera[0].xyz, f = pass.camera[1].xyz, r = pass.camera[2].xyz * s, u = pass.camera[3].xyz * s;
-    float along = dot(w, f) / dot(f, f);
+    float along;
+    vec2 screen = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - pass.camera[0].xyz,
+        tangents(owner, pass.camera[2].w), along);
     if (along <= 0.0)
         return false;
-    vec2 screen = vec2(dot(w, r) / dot(r, r), dot(w, u) / dot(u, u)) / along;
     at = vec2(pass.corners.xy) + (screen + 1.0) * 0.5 * vec2(pass.corners.zw - pass.corners.xy);
     return all(greaterThanEqual(at, vec2(pass.corners.xy))) && all(lessThan(at, vec2(pass.corners.zw)));
 }
@@ -133,22 +135,20 @@ bool reproject_camera(vec3 p, uint owner, out vec2 at)
 {
     // (the weapon's: where it is in this frame's view, its own projection, is where it was in the view then)
     bool weapon = first_person(owner);
-    float s = weapon ? tangents(owner, pass.camera[2].w) : 1.0;
     vec3 w = p - (weapon ? pass.camera[0].xyz : pass.previous[0].xyz);
-    vec3 pf = weapon ? pass.camera[1].xyz : pass.previous[1].xyz;
-    vec3 pr = (weapon ? pass.camera[2].xyz : pass.previous[2].xyz) * s;
-    vec3 pu = (weapon ? pass.camera[3].xyz : pass.previous[3].xyz) * s;
-    float along = dot(w, pf) / dot(pf, pf);
+    float along;
+    vec2 was = weapon ? camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, w,
+        tangents(owner, pass.camera[2].w), along) :
+        camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, w, 1.0, along);
     at = vec2(-1.0);
     if (along <= 0.0)
         return false;
-    vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
     at = vec2(pass.previous_corners.xy) + (was + 1.0) * 0.5 * vec2(pass.previous_corners.zw - pass.previous_corners.xy);
     return true;
 }
 
 // (C1's motion: where the point is less where it was the frame before, a fraction of the window, x right and y
-// down, in fixed point; the jitter left out, as the cameras' reprojection leaves it out)
+// down, in fixed point; the jitter left out, which the cameras have: camera_drawn)
 vec2 motion_fraction(uint motion)
 {
     return unpackSnorm2x16(motion ^ MOTION_FLIP) * MOTION_RANGE;
@@ -156,7 +156,10 @@ vec2 motion_fraction(uint motion)
 
 vec2 reproject_motion(ivec2 pixel, uint motion)
 {
-    return vec2(pixel) + 0.5 - motion_fraction(motion) * vec2(pass.corners.zw - pass.corners.xy);
+    // (the drawn pictures' middles: the frame before's less this one's, the jitter's change)
+    vec2 jittered = camera_drawn(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
+        pass.previous_corners) - camera_drawn(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, pass.corners);
+    return vec2(pixel) + 0.5 - motion_fraction(motion) * vec2(pass.corners.zw - pass.corners.xy) + jittered;
 }
 
 bool reproject(vec3 p, ivec2 pixel, uint motion, uint owner, out vec2 at)

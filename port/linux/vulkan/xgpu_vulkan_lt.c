@@ -3852,6 +3852,61 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 	return 1;
 }
 
+void xgpu_vulkan_lt_drawn(const int32_t corners[4], const float conversion[2][4], const float viewport_scale[4],
+	const float viewport_offset[4], float screen_offset, const int32_t viewport[4], float drawn[4])
+{
+	int axis;
+
+	for (axis = 0; axis < 2; axis++)
+	{
+		/* (the conversion: v = sign (c[-38] clip / w + c[-37] + shift -
+		viewport_offset) / viewport_scale, a scale of 0 taken as 1 as the
+		shaders take it; y turned down, and g's y is the screen's down, the
+		clip's up turned, so its sign cancels in the scale) */
+		double scale = viewport_scale[axis] != 0.0f ? (double)viewport_scale[axis] : 1.0;
+		double sign = axis ? -1.0 : 1.0;
+		double shift = axis ? 0.5 : 0.5 + (double)screen_offset;
+		double gain = (double)conversion[0][axis] / scale;
+		double offset = sign * ((double)conversion[1][axis] + shift - (double)viewport_offset[axis]) / scale;
+		/* (v -1 to 1 over the viewport's pixels, s over the corners') */
+		double low = (double)viewport[axis], size = (double)viewport[axis + 2];
+		double window_low = (double)corners[axis], window_size = (double)(corners[axis + 2] - corners[axis]);
+
+		drawn[axis] = (float)(gain * size / window_size);
+		drawn[axis + 2] = (float)((2.0 * (low - window_low) + size * (offset + 1.0)) / window_size - 1.0);
+	}
+}
+
+void xgpu_vulkan_lt_drawn_camera(float camera[4][4], const float drawn[4])
+{
+	float middle[3];
+	int k;
+
+	/* (g = (s - B) / A: the ray at s is camera[1] + camera[2] g.x +
+	camera[3] g.y) */
+	for (k = 0; k < 3; k++)
+		middle[k] = camera[1][k] - camera[2][k] * drawn[2] / drawn[0] - camera[3][k] * drawn[3] / drawn[1];
+	for (k = 0; k < 3; k++)
+	{
+		camera[1][k] = middle[k];
+		camera[2][k] /= drawn[0];
+		camera[3][k] /= drawn[1];
+	}
+}
+
+/* (the frame before's drawn map, its previous camera's; 0 none yet) */
+static float lt_drawn_before[4];
+static int lt_drawn_before_set;
+
+void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float drawn[4])
+{
+	xgpu_vulkan_lt_drawn_camera(pass->camera, drawn);
+	if (lt_drawn_before_set)
+		xgpu_vulkan_lt_drawn_camera(pass->previous, lt_drawn_before);
+	memcpy(lt_drawn_before, drawn, sizeof(lt_drawn_before));
+	lt_drawn_before_set = 1;
+}
+
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -3907,7 +3962,8 @@ the unified light's reservoirs and grid restarted cold beside the
 denoiser's warm history, which a held frame then took 30 plays to settle */
 #define LT_STATIC_FIELDS(X) X(lt_di) X(lt_di_hash_rows) X(lt_di_hash_keys) X(lt_di_before) X(lt_di_before_valid) \
 	X(lt_lamp_keys) X(lt_lamp_key_count) X(lt_lamp_was) X(lt_lamp_was_count) X(lt_lamp_next_key) \
-	X(lt_object_lamp_was) X(lt_object_lamp_was_keys) X(lt_object_lamp_was_count)
+	X(lt_object_lamp_was) X(lt_object_lamp_was_keys) X(lt_object_lamp_was_count) X(lt_drawn_before) \
+	X(lt_drawn_before_set)
 
 struct lt_statics
 {

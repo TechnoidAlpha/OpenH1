@@ -1264,16 +1264,28 @@ int xgpu_vulkan_dlss_lt_pending(void)
 	return dlss.lt_pending;
 }
 
-/* (a camera's basis: right, down, forward, unit, and the screen's half
-extents over the forward's length) */
-static void lt_basis(const float camera[4][4], float axes[3][3], float half[2])
+/* (a camera's basis: right, down, forward, unit, the screen's half extents
+over the forward's length, and its middle ray's offset from the forward axis
+in units of the screen (x right, y down): the camera is the raster's, its
+middle ray off the axis by the drawn picture's offset, lt/camera.glsl) */
+static void lt_basis(const float camera[4][4], float axes[3][3], float half[2], float off[2])
 {
-	float length[3];
+	float length[3], forward[3];
 	int axis, k;
 
+	for (axis = 0; axis < 2; axis++)
+	{
+		const float *v = camera[2 + axis];
+		float squared = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+
+		off[axis] = squared > 0.0f ? (camera[1][0] * v[0] + camera[1][1] * v[1] + camera[1][2] * v[2]) / squared :
+			0.0f;
+	}
+	for (k = 0; k < 3; k++)
+		forward[k] = camera[1][k] - off[0] * camera[2][k] - off[1] * camera[3][k];
 	for (axis = 0; axis < 3; axis++)
 	{
-		const float *v = camera[axis == 2 ? 1 : axis == 0 ? 2 : 3];
+		const float *v = axis == 2 ? forward : camera[axis == 0 ? 2 : 3];
 
 		length[axis] = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 		for (k = 0; k < 3; k++)
@@ -1327,7 +1339,7 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 	struct lt_pack_push push;
 	VkCommandBuffer commands;
 	VkDescriptorSet set = VK_NULL_HANDLE;
-	float axes[3][3], half[2];
+	float axes[3][3], half[2], off[2];
 	uint32_t render[2], output[2], index;
 	int32_t whole[4];
 	int ok = 1, remake, reads = 0;
@@ -1472,8 +1484,9 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 		matrices (the guide's: row-major for row vectors, the translation in
 		elements 12 to 14): view x right, y down, z forward; the clip
 		reversed with an infinite far plane (depth = near / z, the pack's),
-		no jitter */
-		lt_basis(pass->camera, axes, half);
+		no jitter: the drawn picture's middle (the conversion's half pixel)
+		less the jitter, which is given apart */
+		lt_basis(pass->camera, axes, half, off);
 		memset(&frame, 0, sizeof(frame));
 		for (index = 0; index < 3; index++)
 		{
@@ -1486,6 +1499,8 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 		frame.world_to_view[15] = 1.0f;
 		frame.view_to_clip[0] = 1.0f / half[0];
 		frame.view_to_clip[5] = 1.0f / half[1];
+		frame.view_to_clip[8] = -off[0] - (jitter ? jitter[0] * 2.0f / (float)(source[2] - source[0]) : 0.0f);
+		frame.view_to_clip[9] = -off[1] - (jitter ? jitter[1] * 2.0f / (float)(source[3] - source[1]) : 0.0f);
 		frame.view_to_clip[11] = 1.0f;
 		frame.view_to_clip[14] = LT_NEAR;
 		frame.color = image_of(color, VK_IMAGE_ASPECT_COLOR_BIT);
