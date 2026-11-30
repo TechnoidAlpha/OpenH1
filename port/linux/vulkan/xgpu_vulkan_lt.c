@@ -33,7 +33,8 @@ HALO_LT_E1_DUMP ("1-5,30,100-120": frames counted from the count's last
 start) writes the mean at those frames as half floats into HALO_LT_E1_DUMP_DIR
 (the current folder by default) as lt_e1_<frame>.rgba16f: a 16-byte header
 ("LTE1", width, height, frame as uint32) and RGBA rows from the first.
-HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray. Render thread alone.
+HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray; it and HALO_LT_TABLE_LOG are
+read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 */
 
 #include "host.h"
@@ -336,9 +337,11 @@ static struct
 	int rows[2], ids_current, reservoir_current, reservoirs_valid;
 	/* (the stream's frame, the pre-pass's history[1]: HALO_LT_TABLE_LOG's) */
 	unsigned long ids_frame;
-	/* the settings (read once): HALO_LT_ONLY, _HEROES, _RESTIR, _SUN,
-	_KIND_OFF, _DROP */
+	/* the settings (read again on each reload: a kept replay's request,
+	lt_settings): HALO_LT_ONLY, _HEROES, _RESTIR, _SUN, _KIND_OFF, _DROP,
+	_TABLE_LOG, _E1_UNSHADOWED */
 	int settings_read, only, heroes_on, restir_on, sun_on, reuse_on, only_ids, emitter_reservoirs_valid;
+	int table_log, unshadowed;
 	/* (HALO_LT_MASK's, the workbench's light by term: LT_MASK_*) */
 	int mask;
 	uint32_t only_id[LT_ONLY_IDS];
@@ -998,6 +1001,10 @@ static void lt_settings(void)
 		(given && strstr(given, "objects") ? LT_MASK_OBJECTS : 0);
 	if (lt.mask)
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: mask %d (checking)", lt.mask);
+	/* (checking: HALO_LT_TABLE_LOG=1 each frame's lights as the pass has
+	them, HALO_LT_E1_UNSHADOWED=1 no shadow rays) */
+	lt.table_log = getenv("HALO_LT_TABLE_LOG") && strcmp(getenv("HALO_LT_TABLE_LOG"), "0");
+	lt.unshadowed = getenv("HALO_LT_E1_UNSHADOWED") && strcmp(getenv("HALO_LT_E1_UNSHADOWED"), "0");
 	given = getenv("HALO_LT_DROP");
 	lt.drop_kind = !given || !*given ? -2 : !strcmp(given, "all") ? 9 : !strcmp(given, "flashlight") ? 8 : -2;
 	/* (id:<hex>: that light alone, by its id's low word) */
@@ -1016,8 +1023,10 @@ static void lt_settings(void)
 }
 
 /* (HALO_LT_TABLE_LOG: each row's record's flags this frame, its object's
-absence in the top bit; 0 a row from the block alone) */
-static uint32_t lt_row_flags[XGPU_DYNAMIC_LIGHTS_MAXIMUM];
+absence in the top bit; 0 a row from the block alone; and its record's
+object (0xffffffff none) and owner) */
+static uint32_t lt_row_flags[XGPU_DYNAMIC_LIGHTS_MAXIMUM], lt_row_object[XGPU_DYNAMIC_LIGHTS_MAXIMUM],
+	lt_row_owner[XGPU_DYNAMIC_LIGHTS_MAXIMUM];
 
 /* the list's record of the block's light at position (its 1 / radius in
 w): the same place (within a millimetre) and reach; NULL none */
@@ -1776,6 +1785,8 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			continue;
 		light = lt_record(list, listed, position);
 		lt_row_flags[row] = light ? light->flags | (light->object == 0xffffffffu ? 0x80000000u : 0u) : 0u;
+		lt_row_object[row] = light ? light->object : 0xffffffffu;
+		lt_row_owner[row] = light ? light->owner : 0u;
 		if (lt.only == 3)
 		{
 			int kept = 0;
@@ -1965,19 +1976,17 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 	/* (HALO_LT_TABLE_LOG=1, checking: each frame's lights as the pass has
 	them, for a light's id to drop or measure) */
 	{
-		static int table_log = -1;
-
-		if (table_log < 0)
-			table_log = getenv("HALO_LT_TABLE_LOG") && strcmp(getenv("HALO_LT_TABLE_LOG"), "0");
-		for (row = 0; table_log && row < rows; row++)
+		for (row = 0; lt.table_log && row < rows; row++)
 			if (lt.texels[row][4][3] >= 0.0f)
 				host_logf(HOST_LOG_WARN, "vulkan: light transport: table frame %.0f row %d id %08x %08x kind %.0f at "
-					"%.2f %.2f %.2f emitter %.3f range %.2f power %.4f %.4f %.4f flags %08x", (double)lt.ids_frame, row,
+					"%.2f %.2f %.2f emitter %.3f range %.2f power %.4f %.4f %.4f flags %08x object %08x owner %u "
+					"shadow owner %.0f", (double)lt.ids_frame, row,
 					lt.ids[now][row][0], lt.ids[now][row][1], (double)lt.texels[row][4][3],
 					(double)lt.texels[row][0][0], (double)lt.texels[row][0][1], (double)lt.texels[row][0][2],
 					(double)lt.texels[row][0][3], lt.texels[row][1][3] > 0.0f ? 1.0 / (double)lt.texels[row][1][3] : 0.0,
 					(double)lt.texels[row][4][0], (double)lt.texels[row][4][1], (double)lt.texels[row][4][2],
-					(unsigned)lt_row_flags[row]);
+					(unsigned)lt_row_flags[row], (unsigned)lt_row_object[row], (unsigned)lt_row_owner[row],
+					(double)lt.texels[row][5][0]);
 	}
 	/* (the lights the pass lights: with no more than the 2 heroes, no
 	reservoirs are drawn) */
@@ -3254,15 +3263,11 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	memcpy(lt.last_lamp, params.lamp, sizeof(lt.last_lamp));
 	lt.since_start = start ? 1 : lt.since_start + 1;
 	{
-		static int unshadowed = -1;
-
-		if (unshadowed < 0)
-			unshadowed = getenv("HALO_LT_E1_UNSHADOWED") && strcmp(getenv("HALO_LT_E1_UNSHADOWED"), "0");
 		params.control[0] = mode == XGPU_VULKAN_LT_RAW || mode == XGPU_VULKAN_LT_DENOISE ? 1 :
 			mode == XGPU_VULKAN_LT_E2 ? LT_E2_CAP : LT_ACCUMULATE_CAP;
 		params.control[1] = light;
 		params.control[2] = XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE;
-		params.control[3] = (unshadowed ? 0 : LT_VISIBILITY) | (start ? LT_RESET : 0);
+		params.control[3] = (lt.unshadowed ? 0 : LT_VISIBILITY) | (start ? LT_RESET : 0);
 	}
 	history = lt.means[lt.current];
 	lt.current ^= 1;
