@@ -60,6 +60,9 @@ inputs (the window's target's size), its uniforms and the frame's lights
 (the cells as the GPU has them, the block), its light bound where the
 surfaces read display.rt_bounce's; nonzero where the mode is on (the bounce
 then not drawn) */
+/* the light applied once into the window's colour (M3: lt/compose.frag); FALSE not drawn */
+int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
+	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
 /* HALO_LT_E1=denoise, for the denoiser's A-SVGF gradients: the pass drawn
@@ -178,6 +181,10 @@ struct xgpu_vulkan_lt_guides
 the window's size: the diffuse albedo, the specular albedo, the emission
 (~/dev/rt2-material-pass.md, M1b); 0 none drawn */
 int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3]);
+/* (xgpu_vulkan_stream.c) a model's fog the material pass wrote this frame (M3:
+lt/material_draw.frag's fog, (1 - a) colour + rgb in Halo's gamma, which the
+compose applies; 0 none, the structure's); NULL none drawn */
+struct xgpu_vulkan_image *xgpu_vulkan_stream_material_fog(void);
 /* (xgpu_vulkan_stream.c, HALO_LT_MATERIAL_CHECK=1) the evaluation's and
 classic's own (the structure's T and M; a model's whole output), and each
 pixel's class (0.25 structure, 0.5 a model, 0.75 the first-person weapon),

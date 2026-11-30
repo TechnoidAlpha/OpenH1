@@ -7962,6 +7962,12 @@ int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image)
 	return image && vk.rt_bounce == image;
 }
 
+/* the light the surfaces read now (NULL none: xgpu_vulkan_rt_bounce_set's) */
+struct xgpu_vulkan_image *xgpu_vulkan_rt_bounce_image(void)
+{
+	return vk.rt_bounce;
+}
+
 /* the light-transport pass's light table the occlusion's sets name from
 now on (xgpu_vulkan_lt.c; NULL: none) */
 void xgpu_vulkan_lt_table_set(struct xgpu_vulkan_image *image)

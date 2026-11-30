@@ -2558,8 +2558,6 @@ static int lt_shader_on;
 static unsigned int lt_e1_guides(struct module *m, struct pixel_state *state, unsigned int shaded, BOOL specular,
 	unsigned int motion);
 static unsigned int lt_guides_motion(struct module *m, unsigned int current_in, unsigned int previous_in);
-static unsigned int lt_e1_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
-	unsigned int p, unsigned int n);
 static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *state, unsigned int cube);
 static BOOL lt_reflection_traced(const struct pixel_state *state);
 static BOOL lt_reflection_pass_model(const struct pixel_state *state);
@@ -5712,7 +5710,7 @@ static unsigned int dynamic_light_sum(struct module *m, struct pixel_state *stat
 	w = extract(m, position, 3);
 	/* (HALO_LT_E1: every light that lights the structure (position.w > 0;
 	not a models-only light, whose structure the game's own gel pass lights)
-	is the traced pass's, added after the sum, lt_e1_add: if (position.w >
+	is the traced pass's, applied by the engine's compose (M3): if (position.w >
 	0.0) continue;) */
 	if (lt_e1_on() && state->rt_bounce)
 	{
@@ -6794,8 +6792,11 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			if (!lt_e1_on())
 				store(&m, linear_variable, rt_bounce_add(&m, &state, load(&m, m.t_v3, linear_variable)));
 			added = dynamic_light_add(&m, &state, lit, sum, load(&m, m.t_v3, linear_variable), FALSE);
-			added = lt_e1_add(&m, &state, added, 0, p, shaded);
-			/* (a forward receiver: the pass's light found here) */
+			/* (a model the pre-pass drew: none of the pass's light here, which
+			the engine's compose applies once to its material (M3,
+			port/linux/vulkan/lt/compose.frag), the backend drawing the draw
+			without its colour; a forward receiver (a blended draw, over the
+			surface behind it): the pass's light found here) */
 			added = lt_forward_add(&m, &state, added, 0, p, n, shaded);
 		}
 		/* (a metal's diffuse light darkened: material_read; by half with the
@@ -6855,7 +6856,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			fscale(&m, 3, load(&m, m.t_v3, shine_variable), highlight_scale), FALSE), rgb);
 	}
 	/* (the one light model's shine, lt_ggx, added to the reflection's texel
-	linearly, as lt_e1_add adds light) */
+	linearly) */
 	if (state.lt_spec)
 	{
 		static const unsigned int rgb[4] = { 4, 5, 6, 3 };
@@ -6966,7 +6967,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	{
 		/* the lightmap pass's light, before the textures multiply it */
 		unsigned int surface_normal = ext1(&m, GLSL_NORMALIZE, m.t_v3, xyz(&m, pixel_input(&m, &state, state.in_world_normal, m.t_v4)));
-		unsigned int bump, n, sum, lit, linear_variable;
+		unsigned int bump, n, sum, lit;
 		static const unsigned int rgb[4] = { 4, 5, 6, 3 };
 
 		if (program->stages[0].sampler == _xgpu_sampler_2d)
@@ -6976,7 +6977,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		n = ext1(&m, GLSL_NORMALIZE, m.t_v3, fadd(&m, 3, fadd(&m, 3,
 			fscale(&m, 3, pixel_input(&m, &state, state.in_world_tangent, m.t_v3), extract(&m, bump, 0)),
 			fscale(&m, 3, pixel_input(&m, &state, state.in_world_binormal, m.t_v3), extract(&m, bump, 1))),
-			fscale(&m, 3, surface_normal, fmax_scalar(&m, 1, extract(&m, bump, 2), 0.05f))));
+			fscale(&m, 3, surface_normal, lt_light_model() ? extract(&m, bump, 2) :
+				fmax_scalar(&m, 1, extract(&m, bump, 2), 0.05f))));
 		lt_shaded_normal = n;
 		/* (the bump's normals the mip level averages: the shorter their mean,
 		the more they spread, Toksvig's (1 - L) / L, the shine's lobe widened
@@ -6985,8 +6987,12 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		{
 			unsigned int length = ext2(&m, GLSL_F_MIN, m.t_float, flength(&m, bump), constant_float(&m, 1.0f));
 
+			/* (with the ray-traced lighting, the bump as it is: a mean of
+			length 0, normals every way, is an infinite variance (the guide's byte its most);
+			without it, the enhanced dynamic lights' shading as it was, its
+			floors kept so classic draws as before) */
 			state.bump_variance = fdiv(&m, 1, fsub(&m, 1, constant_float(&m, 1.0f), length),
-				fmax_scalar(&m, 1, length, 0.05f));
+				lt_light_model() ? length : fmax_scalar(&m, 1, length, 0.05f));
 		}
 		/* (the classic light model without the ray-traced lighting: lt_light_model) */
 		if (!lt_light_model())
@@ -6996,27 +7002,15 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			lit = dynamic_light_add_classic(&m, &state, xyz(&m, result), fmul(&m, 3, sum,
 				xyz(&m, uniform(&m, U_DYNAMIC_LIGHT_TINT, -1))), (program->hdr & XGPU_HDR_LIGHTS) != 0);
 		}
+		/* (with the ray-traced lighting none: the light is applied once, by
+		the engine's compose, to the material pass's albedos (M3,
+		port/linux/vulkan/lt/compose.frag), and the backend draws no
+		structure pass whose light it applied; the light as it is, the
+		normal and its spread above the twin's guides) */
 		else
 		{
-		linear_variable = local(&m, &state.locals, m.t_v3);
-		/* (linear_variable as the models': the linear light past the sum) */
-		sum = dynamic_light_sum(&m, &state, pixel_input(&m, &state, state.in_world_position, m.t_v3), n, surface_normal, TRUE,
-			0, 0, 0, linear_variable);
-		/* display.rt_bounce: the bounced light, linear, into the linear sum
-		(HALO_LT_E1: the traced flashlight there, added after, linearly) */
-		if (!lt_e1_on())
-			store(&m, linear_variable, rt_bounce_add(&m, &state, load(&m, m.t_v3, linear_variable)));
-		/* (by the shader's material colour, as the gel pass multiplies it) */
-		sum = fmul(&m, 3, sum, xyz(&m, uniform(&m, U_DYNAMIC_LIGHT_TINT, -1)));
-		lit = dynamic_light_add(&m, &state, xyz(&m, result), sum, fmul(&m, 3, load(&m, m.t_v3, linear_variable),
-			xyz(&m, uniform(&m, U_DYNAMIC_LIGHT_TINT, -1))), (program->hdr & XGPU_HDR_LIGHTS) != 0);
-		lit = lt_e1_add(&m, &state, lit, ext2(&m, GLSL_POW, m.t_v3, fmax_scalar(&m, 3,
-			xyz(&m, uniform(&m, U_DYNAMIC_LIGHT_TINT, -1)), 0.0f), constant_splat(&m, 3, 2.2f)),
-			pixel_input(&m, &state, state.in_world_position, m.t_v3), n);
-		/* (a forward receiver: the pass's light found here) */
-		lit = lt_forward_add(&m, &state, lit, ext2(&m, GLSL_POW, m.t_v3, fmax_scalar(&m, 3,
-			xyz(&m, uniform(&m, U_DYNAMIC_LIGHT_TINT, -1)), 0.0f), constant_splat(&m, 3, 2.2f)),
-			pixel_input(&m, &state, state.in_world_position, m.t_v3), surface_normal, n);
+			lit = xyz(&m, result);
+			sum = constant_splat(&m, 3, 0.0f);
 		}
 		/* (HALO_LIGHT_SHADOWS_VIEW: the lights over the surface darkened,
 		not under the shoulder, so a lit wall shows them too) */
@@ -9673,16 +9667,6 @@ static int lt_shine_view(void)
 	return on;
 }
 
-/* HALO_LT_SUN_CLAMP_VIEW (lt_e1_add), read once */
-static int lt_sun_clamp_view(void)
-{
-	static int on = -1;
-
-	if (on < 0)
-		on = getenv("HALO_LT_SUN_CLAMP_VIEW") && atoi(getenv("HALO_LT_SUN_CLAMP_VIEW")) == 1;
-	return on;
-}
-
 static int lt_e1_on(void)
 {
 	return lt_shader_on;
@@ -9771,58 +9755,6 @@ static unsigned int lt_light_live(struct module *m, unsigned int light, unsigned
 	return select_n(m, 3, live, fmax_scalar(m, 3, light, 0.0f), light);
 }
 
-/* ... the traced lights' light (linear, at display.rt_bounce's binding:
-their irradiance, its cosine by the shaded normal of the twins' guides,
-lt_e1_guides) added to lit (the game's lights' result, gamma) linearly, by
-tint (linear; 0: by 1, a model's), after the game's own lights' shoulder;
-the light less than 0 on the structure where a dynamic object shadows the
-sun (the suns' share taken off: lt/e1.frag), as GLSL:
-pow(max(pow(max(lit, 0.0), vec3(2.2)) + light * tint, 0.0), vec3(1.0 / 2.2)); lit as it
-is without the mode or the binding */
-static unsigned int lt_e1_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
-	unsigned int p, unsigned int n)
-{
-	unsigned int light, to_lamp, texel, base;
-
-	if (!lt_e1_on() || !state->rt_bounce || !state->frag_coord)
-		return lit;
-	texel = rt_bounce_texel(m, state);
-	light = xyz(m, texel);
-	/* (the pass's light has the receiver's cosine, by the guides' shaded
-	normal: lt_e1_guides) */
-	(void)p;
-	(void)n;
-	(void)to_lamp;
-	/* (a model's (no tint) never less than 0: the suns' share is the
-	structure's, whose pixel a model the pre-pass did not draw reads) */
-	if (!tint)
-		light = fmax_scalar(m, 3, light, 0.0f);
-	/* (where the pass's light is the whole light: the alpha below) */
-	light = lt_light_live(m, light, compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 3), constant_float(m, 0.5f)));
-	if (tint)
-		light = fmul(m, 3, light, tint);
-	/* (the light's alpha: 1 where the level is lit live (lt/e1.frag's
-	LIGHTS_REAL), whose static light the pass's light is: the game's own
-	light here (the lightmap's, a model's lighting from the lightmap under
-	it) left out; 0 otherwise, and the binding's stand-in's: added to it) */
-	base = fadd(m, 3, fscale(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, lit, 0.0f), constant_splat(m, 3, 2.2f)),
-		fsub(m, 1, constant_float(m, 1.0f), saturate(m, 1, extract(m, texel, 3)))), light);
-	/* (HALO_LT_SUN_CLAMP_VIEW=1, checking: magenta where the sum is less
-	than 0 in a channel, the suns' share taken off more than the lightmap's
-	light has) */
-	if (lt_sun_clamp_view())
-	{
-		unsigned int below = op1(m, OP_ANY, m->t_bool, op2(m, OP_F_ORD_LESS_THAN, m->t_bv3, base,
-			constant_splat(m, 3, 0.0f)));
-
-		return select_n(m, 3, below, constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 1.0f }),
-			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, base, 0.0f), constant_splat(m, 3, 1.0f / 2.2f)));
-	}
-	/* (less than 0 where the suns' share a dynamic object shadows is more
-	than the lightmap's light: kept at 0) */
-	return ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, base, 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
-}
-
 /* ---------- the one light model's forward receivers (xgpu_spirv.h's
 XGPU_SPIRV_BINDING_LT_TABLE; ~/dev/rt2-realtime-design.md, "One light model
 for every receiver")
@@ -9868,8 +9800,7 @@ The pass's lights the table's rows carry (t4.w >= 0) and the view's
 flashlight (its block row XGPU_SPIRV_LT_KIND_FLASHLIGHT) are then left out
 of the draw's classic sum (dynamic_light_sum's forward), which keeps the
 models-only lights (XGPU_SPIRV_LT_KIND_CLASSIC) as the pass's receivers keep
-them. Linear irradiance, the pass's units: lt_forward_add adds it as
-lt_e1_add adds the pass's. */
+them. Linear irradiance, the pass's units: lt_forward_add adds it. */
 
 #define LT_FORWARD_OWNER_FIRST_PERSON (-2.0f)
 /* how far from the eye a first-person model reaches at most (world units:
@@ -10442,7 +10373,7 @@ static unsigned int lt_forward_skips(struct module *m, struct pixel_state *state
 }
 
 /* the forward receiver's light added to lit (the game's lights' result,
-gamma) as lt_e1_add adds the pass's: the light grid's at its point by its
+gamma) linearly: the light grid's at its point by its
 shaded normal (lt_grid_light: the pass's direct light and its bounce, the
 one light model's every light), by tint (linear; 0: by 1, a model's), the
 game's own light left out as the pass's whole light leaves it out (where
@@ -10462,7 +10393,7 @@ static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, 
 	light = lt_grid_light(m, state, shaded, &grid);
 	if (lt_grid_view())
 		return lt_grid_view_colour(m, light, grid);
-	/* (as lt_e1_add's where the pass's light is the whole light) */
+	/* (where the pass's light is the whole light) */
 	light = lt_light_live(m, light, grid);
 	/* (tint: the structure's; none, a model's) */
 	if (tint)
@@ -10704,7 +10635,7 @@ static BOOL lt_reflection_traced(const struct pixel_state *state)
 
 /* whether a model's reflection is the pass's (lt_reflection_traced): a
 model the pre-pass drew, which reads the pass's light at its own pixel
-(display.rt_bounce's binding, lt_e1_add: its pixel its own surface, the
+(display.rt_bounce's binding: its pixel its own surface, the
 twin's guides there its own), and so its reflection there too, traced from
 those guides and lit by the pass's live light like the structure's
 (lt/indirect.glsl's reflection_radiance), the cube map only where the rays

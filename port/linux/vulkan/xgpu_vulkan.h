@@ -524,7 +524,7 @@ no stream feeds (a vec4 each, every vertex the same) */
 first of them: xgpu_vulkan_set_extra_targets); more than the device's
 maxColorAttachments allows (Vulkan's least 4; desktop GPUs, RADV and
 MoltenVK 8) are never bound */
-#define XGPU_VULKAN_EXTRA_TARGETS 6
+#define XGPU_VULKAN_EXTRA_TARGETS 7
 
 struct xgpu_vulkan_attribute
 {
@@ -814,6 +814,7 @@ xgpu_vulkan_lt_grid_set) */
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
+struct xgpu_vulkan_image *xgpu_vulkan_rt_bounce_image(void);
 int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image);
 /* the light-transport pass's light table the occlusion's sets name from now
 on (XGPU_VULKAN_BINDING_LT_TABLE; NULL: none) */
@@ -928,6 +929,9 @@ uint32_t xgpu_vulkan_rt_eval_frame_at(void);
 struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage
 reads it; NULL none (the material pass's draws: xgpu_vulkan_stream.c) */
 struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_t map);
+/* an evaluated material's record's class and switches (its class_bits:
+XGPU_WORLD_RT_EVAL_CLASS_* in the low 4 bits); 0 none given */
+uint32_t xgpu_vulkan_rt_material_class(uint32_t material);
 /* the textures' slots' images found again from the next frame, as at the
 stream's start (a replay played from its start again) */
 void xgpu_vulkan_rt_textures_again(void);

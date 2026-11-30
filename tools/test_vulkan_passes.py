@@ -270,6 +270,8 @@ static struct
     uint8_t sampler_axes[XGPU_STREAM_TEXTURE_STAGES], sampler_valid[XGPU_STREAM_TEXTURE_STAGES];
     VkSampler sampler_made[XGPU_STREAM_TEXTURE_STAGES];
 } stream;
+/* (M3: the composed view's state, which another window's targets end) */
+static struct { int composed; } material;
 static struct xgpu_vulkan_image images[4];
 static unsigned looked_up[4], samplers, binds;
 static uint32_t serial = 1;

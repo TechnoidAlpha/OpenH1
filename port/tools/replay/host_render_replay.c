@@ -4236,11 +4236,19 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 
 /* ---------- rt_view: the light pass's internals of the last frame played (tools/rt2_bench.py view) */
 
+/* a pixel's flags: the denoiser's view's eighth field (1 drawn, 16 disoccluded, ...); a view of four fields (a
+guide's texel, the sample, the light: r g b a) has none, every pixel drawn (its alpha is its own value, never read
+as the flags: its next pixel's alpha was, which hid every pixel beside one whose alpha is not odd) */
+static int rt_view_flags(const struct host_render_replay_view *view, const float *at)
+{
+	return view->fields > 7 ? (int)at[7] : 1;
+}
+
 /* a view's field's or derived quantity's value at a pixel (fields: the backend's names; NAN where it has none) */
 static float rt_view_value(const struct host_render_replay_view *view, const float *at, const char *what)
 {
 	uint32_t field;
-	int flags = (int)at[7];
+	int flags = rt_view_flags(view, at);
 
 	if (!strcmp(what, "cut_share"))
 		return at[0] > 0.0f ? 1.0f - (at[2] < at[0] ? at[2] : at[0]) / at[0] : NAN;
@@ -4248,13 +4256,13 @@ static float rt_view_value(const struct host_render_replay_view *view, const flo
 		return flags & 16 ? 1.0f : 0.0f;
 	if (!strcmp(what, "history"))
 		return at[3];
-	if (!strcmp(what, "grad_change"))
+	if (!strcmp(what, "grad_change") && view->fields > 11)
 	{
 		float a = at[8], b = at[9], larger = a > b ? a : b;
 
 		return a >= 0.0f && larger > 1.0e-8f ? fabsf(b - a) / larger : NAN;
 	}
-	if (!strcmp(what, "lit_change"))
+	if (!strcmp(what, "lit_change") && view->fields > 11)
 	{
 		float a = at[10], b = at[11], larger = a > b ? a : b;
 
@@ -4298,7 +4306,7 @@ static void rt_view_box_json(struct text *text, const struct host_render_replay_
 		for (x = x0; x < x1; x++)
 		{
 			const float *at = &view->values[((size_t)y * view->width + x) * view->fields];
-			int flags = (int)at[7];
+			int flags = rt_view_flags(view, at);
 
 			inside++;
 			if (!(flags & 1))
@@ -4614,7 +4622,7 @@ static void serve_rt_view(struct text *text, const struct request *request)
 			{
 				const float *at = &view.values[pixel * view.fields];
 
-				values[pixel] = ((int)at[7] & 1) ? rt_view_value(&view, at, what) : NAN;
+				values[pixel] = (rt_view_flags(&view, at) & 1) ? rt_view_value(&view, at, what) : NAN;
 				if (!isfinite(values[pixel]))
 					values[pixel] = NAN;
 				else
