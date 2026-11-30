@@ -19,7 +19,7 @@ light_count struct lt_input_light, then lamp_count struct lt_input_lamp.
 
 /* the layout's version: raised when a member changes (an older recording's
 inputs are then not taken) */
-#define LT_INPUTS_VERSION 1
+#define LT_INPUTS_VERSION 2
 /* the sky's lights taken (the sky tag's block) */
 #define LT_INPUTS_SKY_LIGHTS 64
 /* the frame's lights taken (dynamic_lights_submit's count; more, and the
@@ -28,6 +28,9 @@ frame's inputs are not built from) */
 /* the object lamps taken: every one up to the most lt_lights_build.c's
 choice ranks (4096), else the first it sends (its LT_OBJECT_LAMPS_SENT) */
 #define LT_INPUTS_LAMPS_MOST 4096
+/* the game's distance attenuation's samples, 0 to the radius
+(xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF) */
+#define LT_INPUTS_FALLOFF 32
 
 /* one of the frame's lights (dynamic_lights_submit's: halo_dynamic_light and
 its key, object, owner and baked), and what the game says of it */
@@ -65,6 +68,12 @@ struct lt_input_light
 	light's, a firer's flames'): there (object_try_and_get), a projectile,
 	and its top parent's ray-traced owner (world_rt_owner) */
 	unsigned int carrier_exists, carrier_projectile, carrier_owner;
+	/* the radius of what is seen to glow where it is (world units; 0
+	nothing seen: a point): a projectile's, its object's bounding sphere;
+	an effect's light (the game's from the effect's light part, an own
+	light of an effect), the effect's live particles' as one disk of their
+	whole area, sqrt(sum of their radii squared) */
+	float visible_radius;
 };
 
 /* one of the sky's lights, as the tag has it, its direction worked out (the
@@ -99,6 +108,12 @@ struct lt_inputs
 	in the world, those taken, whether the sides are known */
 	float camera[3];
 	int lamps_in_world, lamp_count, has_sides;
+	/* the game's distance attenuation (globals' rasterizer data: the
+	volume every light's diffuse pass samples at d / radius), as stored
+	(gamma), at d / radius = i / (LT_INPUTS_FALLOFF - 1): d3d8_device.c's
+	reading of it; has_falloff 0 not read */
+	int has_falloff;
+	float falloff[LT_INPUTS_FALLOFF];
 };
 
 /* (lt_lights_build.c) the lights' records and the suns' after them, every

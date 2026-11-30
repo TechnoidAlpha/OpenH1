@@ -630,7 +630,7 @@ def edited_kernels(args):
 
 
 UNIT_SOURCES = [ROOT / "port/linux/game/lt_lights_build.c", ROOT / "port/linux/game/lt_lights.h",
-                ROOT / "port/linux/game/lt_lights_inputs.h"]
+                ROOT / "port/linux/game/lt_lights_inputs.h", ROOT / "port/linux/game/lt_light_colour.h"]
 
 # on the rig: the working tree's lt_lights_build.c compiled as the build's linux_lt_unit compiles it (its commands,
 # ninja -t commands), linked with the build's musl objects, into the folder the sources came to
@@ -1146,21 +1146,21 @@ class Cache:
 REFERENCE_ENV = ["HALO_LT_REUSE=0",           # no ReSTIR reuse: RIS alone each frame, no reservoirs kept (the lights,
                                               # the level's lamps)
                  "HALO_LT_INDIRECT=nocache"]  # the bounce traced: no radiance-cache lookups at its hits
-# what each term keeps (the rest masked: HALO_LT_KIND_SCALE's table kinds, HALO_LT_MASK's lamps, HALO_LT_DROP's
+# what each term keeps (the rest masked: HALO_LT_KIND_OFF's table kinds, HALO_LT_MASK's lamps, HALO_LT_DROP's
 # flashlight); every direct term with the bounce off, the bounce the whole less the direct
-_NONE = "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,sun=0,fill=0,dome=0"
+_NONE = "HALO_LT_KIND_OFF=point,spot,panel,sun,fill,dome"
 TERMS = {
     "all": [],
     "direct": ["HALO_LT_INDIRECT=0"],
     # (a level lit live: its sky rows' own real k scaled by the kind's where given; the sun a narrow sky light, the
     # sky the wide ones, the dome the outdoor ambient dome)
-    "sun": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,fill=0,dome=0",
+    "sun": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,fill,dome",
             "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "sky": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,sun=0,dome=0",
+    "sky": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,sun,dome",
             "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "dome": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,sun=0,fill=0",
+    "dome": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,sun,fill",
              "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "lights": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=sun=0,fill=0,dome=0", "HALO_LT_MASK=emitters,objects",
+    "lights": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=sun,fill,dome", "HALO_LT_MASK=emitters,objects",
                "HALO_LT_DROP=flashlight"],
     "flashlight": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=emitters,objects"],
     "solved_lamps": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=objects", "HALO_LT_DROP=flashlight"],

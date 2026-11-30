@@ -526,8 +526,8 @@ place along its forward, its cone the tag's (the pass's cone_ramp between
 the falloff and cutoff cosines), its power the radiosity colour
 (linearized keeping its luminance, lt_light_colour.h) x intensity (the
 lightmap tool's irradiance a unit away on its axis) x LT_TOOL_K, the tool's
-unit as every radiosity source's (lt_lights.c takes the colour to linear,
-color^2.2 x its kind's k, so the colour is sent as that power's root). Its
+unit as every radiosity source's (lt_lights_build.c takes a fixture's
+colour to linear as its intensity, so the colour is sent as its root). Its
 reach: where its light on axis falls to DYNAMIC_LIGHTS_BAKED_LEAST. A light
 the game draws (flagged dynamic) is the game's already. Lit with the
 lightmap (the setting off, or a level that keeps its lightmap), none: the
@@ -551,10 +551,6 @@ reach's bounds (world units) */
 #define DYNAMIC_LIGHTS_BAKED_REACH_MOST 60.0f
 /* drawn while its reach comes this near the camera */
 #define DYNAMIC_LIGHTS_BAKED_RANGE 40.0f
-/* (lt_lights.c's k for a spot, and for a point, which it multiplies the
-colour's linear by: a point's from its reach, so the baked lights are
-spots, a point one a spot with no cone) */
-#define DYNAMIC_LIGHTS_BAKED_SPOT_K 1.009f
 #define DYNAMIC_LIGHTS_BAKED_OBJECTS MAXIMUM_LIGHTS_PER_WINDOW
 
 /* (object_lights.c's light_datum, as far as its intensity scale) */
@@ -616,9 +612,8 @@ int dynamic_lights_fixture_lit(long id)
 light_new makes a light datum only for a tag with either) */
 #define DYNAMIC_LIGHTS_TAG_FLAGS 0x0
 #define DYNAMIC_LIGHTS_TAG_LENS_FLARE_INDEX 0xB8
-/* a light with no cone (a point: its cutoff cosine -1) is a spot whose
-cone is the whole sphere, so every baked light takes the one rule, the
-spot's k: its cutoff cosine this, its falloff a hair inside */
+/* a light with no cone (a point: its cutoff cosine -1): its cone the
+whole sphere (lt_lights_build.c takes a cone of every way as a point) */
 #define DYNAMIC_LIGHTS_BAKED_POINT_CUTOFF -1.0f
 /* the objects whose attachments may hold a baked light with no light
 datum: the static placements the lightmap tool baked (scenery, light
@@ -687,15 +682,15 @@ static long dynamic_lights_baked_add(long count, real_point3d const *position, r
 	out->position[1] = position->y;
 	out->position[2] = position->z;
 	out->radius = reach;
-	/* (lt_lights.c takes the colour to linear and by the spot's k) */
+	/* (its intensity as its colour: lt_lights_build.c takes a fixture's
+	colour to linear as its intensity, nothing more) */
 	for (channel = 0; channel < 3; channel++)
-		out->color[channel] = lt_image_encoded(power[channel] / DYNAMIC_LIGHTS_BAKED_SPOT_K);
+		out->color[channel] = lt_image_encoded(power[channel]);
 	out->axis[0] = forward->i;
 	out->axis[1] = forward->j;
 	out->axis[2] = forward->k;
 	/* (its cone as an own light's: scale (cos - outer), offset -scale
-	outer; a point's the whole sphere, so the pass takes it as a spot, the
-	spot's k, not a point's k from its reach) */
+	outer; a point's the whole sphere, a spot whose cone is every way) */
 	out->cone_scale = 1.0f / (inner - outer);
 	out->cone_offset = -out->cone_scale * outer;
 	out->flags = 0;
@@ -961,15 +956,9 @@ void dynamic_lights_submit(
 	dynamic_lights_shadowed(total);
 	if (lt_lights_pass_on())
 		dynamic_lights_flashlights(count);
-	/* (the light-transport pass's list: every light as drawn, by its key, lt_lights.c) */
-	lt_lights_frame(dynamic_lights.lights, dynamic_lights.keys, dynamic_lights.objects, dynamic_lights.owners,
-		dynamic_lights.baked, count, total);
-	memset(dynamic_lights.keys, 0, sizeof(dynamic_lights.keys));
-	memset(dynamic_lights.baked, 0, sizeof(dynamic_lights.baked));
-	if (!unlit)
-		total = dynamic_lights_bounce(dynamic_lights.lights, total); /* (dynamic_lights_bounce.c) */
 	/* (every light's falloff on the structure: the game's distance
-	attenuation, as its gel pass samples it, xgpu.h) */
+	attenuation, as its gel pass samples it, xgpu.h; read before the list,
+	whose lights' power is the light that falloff holds, lt_lights_build.c) */
 	if (lt_lights_pass_on())
 	{
 		void const *attenuation = NULL;
@@ -977,6 +966,13 @@ void dynamic_lights_submit(
 		rasterizer_environment_port_gel_textures(NONE, NULL, &attenuation);
 		halo_dynamic_lights_attenuation(attenuation);
 	}
+	/* (the light-transport pass's list: every light as drawn, by its key, lt_lights.c) */
+	lt_lights_frame(dynamic_lights.lights, dynamic_lights.keys, dynamic_lights.objects, dynamic_lights.owners,
+		dynamic_lights.baked, count, total);
+	memset(dynamic_lights.keys, 0, sizeof(dynamic_lights.keys));
+	memset(dynamic_lights.baked, 0, sizeof(dynamic_lights.baked));
+	if (!unlit)
+		total = dynamic_lights_bounce(dynamic_lights.lights, total); /* (dynamic_lights_bounce.c) */
 	halo_dynamic_lights_set(dynamic_lights.lights, (int)total, camera, right_axis, up_axis,
 		(unsigned int const (*)[4])dynamic_lights.cluster_masks);
 	memset(dynamic_lights.cluster_masks, 0, sizeof(dynamic_lights.cluster_masks));

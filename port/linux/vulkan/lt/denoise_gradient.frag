@@ -89,7 +89,7 @@ vec3 row_light(int row, vec3 p, vec3 n, vec3 shaded)
         float inner = t2.w, outer = t3.w;
         float ramp = outer <= -1.0 ? 1.0 : inner <= outer ? (e > outer ? 1.0 : 0.0) :
             clamp((e - outer) / (inner - outer), 0.0, 1.0);
-        profile = ramp * e / max(d2, 1.0e-4);
+        profile = ramp * e / max(d2, r2);
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
             vec3 v = p - (t6.w > 0.5 ? t6.xyz : t0.xyz);

@@ -138,6 +138,10 @@ uint di_ray_owner, di_ray_mask;
 // its estimate where the point has density 1 over xi (a triangle's area-measure light by its area; a disk's light
 // from that point). The shadow ray
 // in di_ray_*; 0 where it lights nothing here
+// (di_light's last lit point of its emitter and its cos / d^2 there: di_footprint's)
+float di_light_geometry = 0.0;
+vec3 di_light_point = vec3(0.0);
+
 vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
 {
     vec4 t4 = di_texel(row, 4);
@@ -208,7 +212,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, 1.0e-4);
+        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, r2);
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
             vec4 t6 = di_texel(row, 6);
@@ -233,6 +237,9 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     float lit = profile * max(dot(shaded, l), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
+    // (the point of the emitter it lit p from and its cos / d^2 there, max(d^2, r^2) as profile has it: di_footprint)
+    di_light_point = emitter;
+    di_light_geometry = max(dot(shaded, l), 0.0) / max(d2, r2);
     vec3 ray = emitter - di_ray_origin;
     float length_to = length(ray);
     di_ray_t = length_to - emitter_body(radius);
@@ -979,6 +986,47 @@ bool di_within_body(int row, vec3 p)
     return distance(p, t0.xyz) < emitter_body(t0.w);
 }
 
+// the hit's footprint (world units across: its ray cone's width there, Hit.wide; 0 a point), for di_hero_light's
+// punctual lights at a hit (di_hit_layers sets it)
+float di_hit_wide = 0.0;
+
+// a punctual light's (a point's, a spot's) light at a hit as the hit's footprint receives it, over its light at the
+// one point (di_light's last: lit from its emitter's point di_light_point, cos / d^2 there di_light_geometry). What
+// a ray's hit stands for is its footprint, not a point (the cache's cells, the ray cone's filtering: path-space
+// filtering, Keller et al. 2016), and a point light near a surface lights a point of it by I cos / d^2 without bound
+// (one point's sample of a surface's light, of unbounded variance: a cache cell lit as though the whole of it were
+// that point). Its light over the footprint S (a square of side wide in the plane of n about p) is exact: the mean of
+// cos / d^2 over S is the solid angle S subtends at the emitter's point over S's area, Omega_S / |S|
+// (dOmega = cos dA / d^2), Omega_S by Van Oosterom and Strackee (1983) on S's two triangles. So the light at the hit
+// is di_light's times Omega_S / (|S| di_light_geometry): the same far off (Omega_S -> |S| cos / d^2), bounded near
+// (Omega_S <= 2 pi), never floored; the bump's tilt within the footprint not counted (below its size). 1 with no
+// footprint, no light from di_light, or another kind
+float di_footprint(int row, vec3 p, vec3 n, float wide)
+{
+    int kind = int(di_texel(row, 4).w);
+    if (!(wide > 0.0) || (kind != POINT && kind != SPOT) || !(di_light_geometry > 0.0) ||
+        !(dot(n, di_light_point - p) > 0.0))
+        return 1.0;
+    vec3 a = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+    vec3 b = cross(n, a);
+    float half_side = 0.5 * wide;
+    vec3 r[4];
+    r[0] = p + (-a - b) * half_side - di_light_point;
+    r[1] = p + (a - b) * half_side - di_light_point;
+    r[2] = p + (a + b) * half_side - di_light_point;
+    r[3] = p + (-a + b) * half_side - di_light_point;
+    float omega = 0.0;
+    for (int t = 0; t < 2; t++)
+    {
+        vec3 u = r[0], v = r[1 + t], w = r[2 + t];
+        float lu = length(u), lv = length(v), lw = length(w);
+        float triple = abs(dot(u, cross(v, w)));
+        float below = lu * lv * lw + dot(u, v) * lw + dot(u, w) * lv + dot(v, w) * lu;
+        omega += 2.0 * atan(triple, below);
+    }
+    return omega / (wide * wide * di_light_geometry);
+}
+
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
 // point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen; at a hit
 // (body: di_hit_light's), 0 where p is within the light's body (di_within_body)
@@ -1002,6 +1050,9 @@ vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 
     vec3 f = di_light(row, p, n, shaded, xi, receiver);
     if (dot(f, f) <= 0.0)
         return vec3(0.0);
+    // (at a hit, a punctual light over the hit's footprint: di_footprint)
+    if (body)
+        f *= di_footprint(row, p, n, di_hit_wide);
     return f * (seen ? di_seen() : 1.0) / density;
 }
 
@@ -1243,16 +1294,18 @@ bool di_hit_on()
 // one), receiver the hit's instance (0 the structure): the same list, grid and candidates a pixel there would draw, each kind of light its
 // own RIS of DI_CANDIDATES (no reuse: a hit is no pixel, it has no history or neighbours), its pick's one shadow ray;
 // and the hit's 2 strongest dynamic lights (its heroes, which the dynamic lights' RIS leaves out) a point each, with
-// its ray; none from a light whose body holds the hit (di_within_body). Otherwise unbiased: its expectation the
-// light a pixel at p gets from the list. The suns are not in the list (the
+// its ray; none from a light whose body holds the hit (di_within_body). A punctual light's over the hit's footprint
+// (wide, Hit.wide: di_footprint), its RIS's target as a pixel's (any target leaves the estimate unbiased for the light
+// it weighs). Otherwise unbiased: its expectation the light a pixel at p gets from the list, over the footprint. The suns are not in the list (the
 // pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on).
 // Split by the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources (the list's kind 0) the
 // static light, returned; the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes) the
 // dynamic, in dynamic. di_hit_light is their sum: the same samples in the same order
-vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out vec3 dynamic)
+vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h, out vec3 dynamic)
 {
     vec3 lit = vec3(0.0);
     dynamic = vec3(0.0);
+    di_hit_wide = wide;
     if (!di_hit_on())
         return lit;
     // (di_ris's dynamic kind finds the hit's heroes, di_dynamic_read; none where it has no dynamic light to read)
@@ -1264,7 +1317,7 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out 
         // (a pick whose body holds the hit: the emitter itself, di_within_body)
         if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
             continue;
-        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
+        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver) * di_footprint(r.row, p, n, wide);
         if (dot(f, f) > 0.0)
         {
             if (k == 0)
@@ -1282,10 +1335,10 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out 
     return lit;
 }
 
-vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h)
+vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h)
 {
     vec3 dynamic;
-    vec3 lit = di_hit_layers(p, n, shaded, receiver, h, dynamic);
+    vec3 lit = di_hit_layers(p, n, shaded, receiver, wide, h, dynamic);
     return lit + dynamic;
 }
 
