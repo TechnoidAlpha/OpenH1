@@ -40,6 +40,7 @@ nodes. Read only; render-only.
 #include "game/game_globals.h"
 #include "rasterizer/common/rasterizer_common.h"
 #include "mods.h"
+#include "rasterizer/rasterizer.h"
 
 #include "world_proxies_source.h"
 #include "world_rt.h"
@@ -1864,6 +1865,11 @@ int world_rt_source_material_eval(long shader_index, short permutation, struct w
 	record->specular_perpendicular = world_rt_eval_rgb(&environment->specular.view_perpendicular_color);
 	record->specular_parallel = world_rt_eval_rgb(&environment->specular.view_parallel_color);
 	return 1;
+}
+
+double world_rt_source_game_time(void)
+{
+	return global_frame_parameters.game_time_sec;
 }
 
 int world_rt_source_material_frame(long shader_index, double game_time, struct world_rt_material_frame *frame)

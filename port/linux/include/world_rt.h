@@ -350,6 +350,9 @@ tag (0: not a class the evaluation has yet, eval's class NONE); and its
 animated values at the game's time in seconds (0: none animate) */
 int world_rt_source_material_eval(long shader, short permutation, struct world_rt_source_eval *eval);
 int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame);
+/* the frame's game time in seconds, as the rasterizer draws it (its frame
+parameters') */
+double world_rt_source_game_time(void);
 /* an image's serial (xgpu_images.h's: it changes as its pixels do), 0 once
 it is deleted */
 unsigned long world_rt_source_image(unsigned int image);

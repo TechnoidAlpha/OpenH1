@@ -38,7 +38,6 @@ as it changes, halo_world_rt_textures).
 #include "world_proxies_source.h"
 #include "world_rt.h"
 #include "lt_light_colour.h"
-#include "rasterizer/rasterizer.h"
 
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
@@ -716,7 +715,7 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 
 /* the evaluations made since last sent, and every evaluated material's
 animated values at the frame's game time (the draws' own:
-global_frame_parameters') */
+world_rt_source_game_time) */
 static void world_rt_material_evals_frame(void)
 {
 	long index, count = 0;
@@ -731,7 +730,7 @@ static void world_rt_material_evals_frame(void)
 		if (world_rt.eval_shaders[index] == NONE)
 			continue;
 		world_rt.eval_frames[count].index = (unsigned int)index;
-		if (world_rt_source_material_frame(world_rt.eval_shaders[index], global_frame_parameters.game_time_sec,
+		if (world_rt_source_material_frame(world_rt.eval_shaders[index], world_rt_source_game_time(),
 			&world_rt.eval_frames[count]))
 			count++;
 	}
