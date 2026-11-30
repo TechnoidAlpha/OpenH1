@@ -5300,18 +5300,20 @@ scale, screen offset, world object and LOD bias), read for every draw, then
 the render and texture states' (state_hash.uniform), read again only once
 one of them is set (state_hash.uniform_moved): until then they are the ones
 kept, the tables unchanged since */
-#define DRAW_UNIFORM_OWN_COUNT (4 + 4 + 16 + 1 + 4 + 1 + 4)
+#define DRAW_UNIFORM_OWN_COUNT (4 + 4 + 16 + 1 + 4 + 1 + 8)
 #define DRAW_UNIFORM_INPUT_COUNT (DRAW_UNIFORM_OWN_COUNT + 1 + 16 + 2 + 4 + 1 + 7 * D3DTSS_MAXSTAGES)
 
 static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
 /* the engine's material pass (~/dev/rt2-material-pass.md, M1b): the next
-draws' material among the ray-traced scene's plus one (0 none), their
-uniforms' material[0] */
-static float draw_material[4];
+draws' material among the ray-traced scene's plus one (0 none) and the
+view's axis, their uniforms' material[0] and [4] to [6] */
+static float draw_material[8];
 
-void halo_world_rt_material_draw(unsigned long material)
+void halo_world_rt_material_draw(unsigned long material, float const *view_axis)
 {
 	draw_material[0] = (float)material;
+	if (view_axis)
+		memcpy(&draw_material[4], view_axis, 3 * sizeof(float));
 }
 static struct xgpu_draw_uniforms draw_uniforms;
 static unsigned long draw_uniforms_serial;
@@ -5411,7 +5413,7 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 	count++;
 	/* (the material pass's: the draw's material, halo_world_rt_material_draw) */
 	memcpy(&inputs[count], draw_material, sizeof(draw_material));
-	count += 4;
+	count += 8;
 	same = draw_uniforms_serial && words_equal(inputs, draw_uniform_inputs, DRAW_UNIFORM_OWN_COUNT * sizeof(DWORD));
 	/* (the states': as kept while none is set; read and compared once one is) */
 	if (!draw_uniforms_serial || draw_uniform_states_read != state_hash.uniform_moved || draw_uniform_states_verify)

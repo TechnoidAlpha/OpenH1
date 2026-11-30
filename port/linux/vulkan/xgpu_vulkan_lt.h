@@ -174,6 +174,10 @@ struct xgpu_vulkan_lt_guides
 	/* the lighting's window (its pixels) */
 	int32_t corners[4];
 };
+/* (xgpu_vulkan_stream.c) the engine's material pass's targets this frame,
+the window's size: the diffuse albedo, the specular albedo, the emission
+(~/dev/rt2-material-pass.md, M1b); 0 none drawn */
+int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3]);
 /* the guides' names (HALO_LT_GUIDE_VIEW's, the replay's "guide_<name>"
 views) */
 extern const char *const xgpu_vulkan_lt_guide_names[XGPU_VULKAN_LT_GUIDES];

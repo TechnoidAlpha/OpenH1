@@ -89,10 +89,49 @@ vec3 detail_function(uint function, vec3 x, vec3 detail)
     return reg(x + 2.0 * detail - 1.0);
 }
 
-// an environment material at base map coordinates uv (the vertex's, unscaled) and their derivatives across the
-// pixel; tbn the surface's frame (tangent, binormal, normal: world space), view_axis the view's axis (the camera's
-// forward: the reflection pass's mirror_color; a ray's direction at a hit)
-Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, uint frame_at)
+// a surface's coordinates for each of an environment material's maps, and their derivatives across the pixel:
+// COORD_BASE, the detail maps', the bump map's, the self-illumination map's
+#define COORD_BASE 0
+#define COORD_PRIMARY 1
+#define COORD_SECONDARY 2
+#define COORD_MICRO 3
+#define COORD_BUMP 4
+#define COORD_ILLUMINATION 5
+struct Coords
+{
+    vec2 st[6];
+    vec2 dx[6];
+    vec2 dy[6];
+};
+
+// the coordinates of each map from the base map's (the vertex's, unscaled) and their derivatives, as the passes'
+// vertex programs make them: the base offset by the texture animation (c-84's [1].w and [2].w), the others the
+// base's times their scales (an assumption the vertex programs' microcode does not let us read: checked by the
+// raster draw, whose coordinates are the programs' own: material_draw.frag)
+Coords environment_coords(uint material, vec2 uv, vec2 dx, vec2 dy, uint frame_at)
+{
+    Coords c;
+    uint at = HIT_EVALS + material * 32u, frame = frame_at + material * 8u;
+    vec2 base = uv + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+    vec2 scales[6] = vec2[6](vec2(1.0),
+        vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u])),
+        vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u])),
+        vec2(uintBitsToFloat(table.words[at + 14u]), uintBitsToFloat(table.words[at + 15u])),
+        vec2(uintBitsToFloat(table.words[at + 16u]), uintBitsToFloat(table.words[at + 17u])),
+        vec2(uintBitsToFloat(table.words[at + 18u])));
+    for (int k = 0; k < 6; k++)
+    {
+        c.st[k] = base * scales[k];
+        c.dx[k] = dx * scales[k];
+        c.dy[k] = dy * scales[k];
+    }
+    return c;
+}
+
+// an environment material at its maps' coordinates c (environment_coords', or a raster draw's own); tbn the
+// surface's frame (tangent, binormal, normal: world space), view_axis the view's axis (the camera's forward: the
+// reflection pass's mirror_color; a ray's direction at a hit)
+Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_axis, uint frame_at)
 {
     Material m;
     m.known = false;
@@ -102,21 +141,13 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
         return m;
     m.known = true;
     uint frame = frame_at + material * 8u;
-    // (every pass's base coordinates offset by the texture animation, c-84's [1].w and [2].w)
-    vec2 offset = vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
-    vec2 base = uv + offset;
-    vec2 primary_scale = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
-    vec2 secondary_scale = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
-    vec2 micro_scale = vec2(uintBitsToFloat(table.words[at + 14u]), uintBitsToFloat(table.words[at + 15u]));
-    vec2 bump_scale = vec2(uintBitsToFloat(table.words[at + 16u]), uintBitsToFloat(table.words[at + 17u]));
-    float illumination_scale = uintBitsToFloat(table.words[at + 18u]);
 
     // the diffuse texture pass (t0 base, t1 primary detail, t2 secondary detail, t3 micro detail)
-    vec4 t0 = eval_texel(table.words[at + 2u], base, dx, dy, false);
-    vec4 t1 = eval_texel(table.words[at + 3u], base * primary_scale, dx * primary_scale, dy * primary_scale, false);
-    vec4 t2 = eval_texel(table.words[at + 4u], base * secondary_scale, dx * secondary_scale, dy * secondary_scale,
+    vec4 t0 = eval_texel(table.words[at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false);
+    vec4 t1 = eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
+    vec4 t2 = eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY],
         false);
-    vec4 t3 = eval_texel(table.words[at + 5u], base * micro_scale, dx * micro_scale, dy * micro_scale, false);
+    vec4 t3 = eval_texel(table.words[at + 5u], c.st[COORD_MICRO], c.dx[COORD_MICRO], c.dy[COORD_MICRO], false);
     uint type = (bits >> 4) & 3u;
     vec3 r0;
     float r0a;
@@ -141,14 +172,14 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
     m.mask = clamp(r0a, 0.0, 1.0);
 
     // the lightmap pass's own parts: t0 the bump map (at the runtime bump scale), t1 the self-illumination map
-    vec4 bump = eval_texel(table.words[at + 6u], base * bump_scale, dx * bump_scale, dy * bump_scale, false);
+    vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
     vec3 n = 2.0 * bump.rgb - 1.0;
     m.normal = normalize(tbn * n);
     vec3 s = vec3(0.0);
     if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
     {
-        vec4 i1 = eval_texel(table.words[at + 7u], base * illumination_scale, dx * illumination_scale,
-            dy * illumination_scale, (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
+        vec4 i1 = eval_texel(table.words[at + 7u], c.st[COORD_ILLUMINATION], c.dx[COORD_ILLUMINATION],
+            c.dy[COORD_ILLUMINATION], (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
         vec3 primary = eval_color(table.words[frame + 3u]).rgb;
         vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
         float plasma = eval_color(table.words[frame + 5u]).a;
@@ -190,6 +221,14 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
     return m;
 }
 
+// ... at base map coordinates uv (the vertex's, unscaled) and their derivatives (environment_coords)
+Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, uint frame_at)
+{
+    return material_environment_at(material, environment_coords(material, uv, dx, dy, frame_at), tbn, view_axis,
+        frame_at);
+}
+
+#ifndef MATERIAL_NO_HITS
 // the material a ray's committed hit meets (q after its proceed loop), its texture footprint from the pixel's
 // neighbouring rays (origin, their directions dx_dir, dy_dir: the raster's derivatives, exactly, on the hit's plane);
 // view_axis as material_environment's. Unknown where the hit has no attributes or its shader no evaluation yet.
@@ -257,3 +296,4 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
     vec3 bb = cross(nn, tt) * flip;
     return material_environment(material, st, duv[0], duv[1], mat3(tt, bb, nn), view_axis, frame_at);
 }
+#endif

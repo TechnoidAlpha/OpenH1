@@ -575,6 +575,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
+		/* (the engine's material pass: xgpu_vulkan_stream.c's material_draw) */
+		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
@@ -2929,6 +2931,28 @@ void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
 	out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = lt.guide_images[2];
 	out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = lt.guide_images[3];
 	out->valid = lt.guides_valid;
+	/* (the surfaces' materials as the material pass drew them, where it did
+	at the guides' size (the lighting at full resolution): the raster's,
+	exact at edges and in its texture footprints; the main draw's primary
+	rays' otherwise, or with HALO_LT_MATERIAL_RAYS=1 (checking): the
+	design's M1a and M1b, ~/dev/rt2-material-pass.md) */
+	{
+		static int rays = -1;
+		struct xgpu_vulkan_image *raster[3];
+
+		if (rays < 0)
+			rays = getenv("HALO_LT_MATERIAL_RAYS") && atoi(getenv("HALO_LT_MATERIAL_RAYS")) == 1;
+		if (!rays && lt.guide_images[1] && xgpu_vulkan_stream_material_targets(raster) &&
+			xgpu_vulkan_image_description(raster[0])->width == xgpu_vulkan_image_description(lt.guide_images[1])->width &&
+			xgpu_vulkan_image_description(raster[0])->height == xgpu_vulkan_image_description(lt.guide_images[1])->height)
+		{
+			out->images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO] = raster[0];
+			out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = raster[1];
+			out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = raster[2];
+			out->valid |= (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) |
+				(1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
+		}
+	}
 	xgpu_vulkan_lt_indirect_guides(indirect, &indirect_valid);
 	for (index = 0; index < XGPU_VULKAN_LT_INDIRECT_GUIDES; index++)
 	{

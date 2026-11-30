@@ -204,9 +204,12 @@ struct xgpu_spirv_uniforms
 	pixel shaders alone */
 	float dynamic_light_tint[4];
 	/* (past the tint: the draw's material, xgpu_backend.h's; read by the
-	material pass's fragment shader alone, lt/material_draw.frag) */
-	float material[4];
+	material pass's fragment shader alone, lt/material_draw.frag, at
+	XGPU_SPIRV_UNIFORMS_MATERIAL) */
+	float material[8];
 };
+
+#define XGPU_SPIRV_UNIFORMS_MATERIAL 1520
 
 /* what the SPIR-V is written for (xgpu_spirv.c):
 - count_samples: the pixel shaders of a visibility test count their samples
