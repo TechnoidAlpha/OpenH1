@@ -2326,6 +2326,9 @@ static struct
 	/* each parity's dynamic rows' keys and count (the frame before's: the
 	other parity's) */
 	uint64_t keys[2][LT_DI_DYNAMIC_LIGHTS];
+	/* (and their texel 7's z: placed on the first-person weapon, kept for
+	the frame before's rows' texel 7, written again with their row now) */
+	float view_model[2][LT_DI_DYNAMIC_LIGHTS];
 	int counts[2], parity, had;
 	/* the level's set in the table (lt.emitter_version's; 0 none), its
 	groups and power; whether it changed this frame */
@@ -2766,6 +2769,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		int found = lt_di_find(keys[index]);
 
 		lt_di.rows[index][7][1] = found >= 0 ? (float)(LT_DI_DYNAMIC_ROW + before * LT_DI_DYNAMIC_LIGHTS + found) : -1.0f;
+		lt_di.view_model[parity][index] = lt_di.rows[index][7][2];
 	}
 	lt_di.counts[parity] = count;
 	if (count > 0)
@@ -2774,7 +2778,11 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	if (groups > 0)
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)group_base, 0, LT_TABLE_TEXELS,
 			(uint32_t)groups, 1, lt_di.groups, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)groups * 16);
-	/* (the frame before's rows told their row now, by their keys) */
+	/* (the frame before's rows told their row now, by their keys; their
+	texel 7's z kept, which the denoiser's re-shade reads on them: a light
+	the game placed on the first-person weapon lights it there too,
+	lt/di.glsl's di_holders. Written 0, the re-shade left the weapon's own
+	lights out of its pixels and saw their light go every frame) */
 	if (lt_di.had && lt_di.counts[before] > 0)
 	{
 		static float now[LT_DI_DYNAMIC_LIGHTS][4];
@@ -2785,7 +2793,8 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		{
 			int found = lt_di_find(lt_di.keys[before][index]);
 
-			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, -1.0f, 0.0f, 0.0f);
+			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, -1.0f, lt_di.view_model[before][index],
+				0.0f);
 		}
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN + 7, (uint32_t)(LT_DI_DYNAMIC_ROW + before *
 			LT_DI_DYNAMIC_LIGHTS), 0, 1, (uint32_t)before_count, 1, now, 16, 16 * (uint32_t)before_count);
