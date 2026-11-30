@@ -324,7 +324,11 @@ static struct
 	inputs and guides at the lighting's pixels, the light the surfaces read
 	at the output's; the light the pass bound last; the kernels) */
 	struct xgpu_vulkan_image *low_inputs, *low_guides, *full, *bound;
-	struct xgpu_vulkan_pipeline_description scale_down, scale_up;
+	struct xgpu_vulkan_pipeline_description scale_down, scale_up, scale_down_material;
+	/* (the material pass's targets at the lighting's pixels, and whether
+	this frame's: lt_scaled) */
+	struct xgpu_vulkan_image *low_materials[3];
+	int low_materials_valid;
 	int scale, scale_said;
 	/* the output's window corners (its pixels), the pass's own where it lights
 	at the output's resolution: the light grid's view row (the surfaces read
@@ -575,6 +579,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
+		{ "scale_down_material.frag", lt_scale_down_material_spirv,
+			sizeof(lt_scale_down_material_spirv) / sizeof(uint32_t) },
 		/* (the engine's material pass: xgpu_vulkan_stream.c's material_draw) */
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 	};
@@ -752,6 +758,17 @@ static int lt_shaders(void)
 	lt.scale_down.motion_format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
 	lt.scale_down.motion_mask = 15;
 	lt.scale_down.samples = 1;
+	/* (the material pass's targets at them: three RGBA16F) */
+	memset(&lt.scale_down_material, 0, sizeof(lt.scale_down_material));
+	lt.scale_down_material.vertex_shader = lt.vertex;
+	lt.scale_down_material.pixel_shader = xgpu_vulkan_lt_kernel("scale_down_material.frag");
+	lt.scale_down_material.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	lt.scale_down_material.color_mask = 15;
+	lt.scale_down_material.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.scale_down_material.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.scale_down_material.motion_mask = 15;
+	lt.scale_down_material.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.scale_down_material.samples = 1;
 	lt.scale_up = lt.pass;
 	lt.scale_up.pixel_shader = xgpu_vulkan_lt_kernel("scale_up.frag");
 	/* (half floats: the output's light is written and read once a frame, its
@@ -2938,13 +2955,27 @@ void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
 	design's M1a and M1b, ~/dev/rt2-material-pass.md) */
 	{
 		static int rays = -1;
-		struct xgpu_vulkan_image *raster[3];
+		struct xgpu_vulkan_image *raster[3] = { NULL, NULL, NULL };
 
 		if (rays < 0)
 			rays = getenv("HALO_LT_MATERIAL_RAYS") && atoi(getenv("HALO_LT_MATERIAL_RAYS")) == 1;
-		if (!rays && lt.guide_images[1] && xgpu_vulkan_stream_material_targets(raster) &&
-			xgpu_vulkan_image_description(raster[0])->width == xgpu_vulkan_image_description(lt.guide_images[1])->width &&
-			xgpu_vulkan_image_description(raster[0])->height == xgpu_vulkan_image_description(lt.guide_images[1])->height)
+		/* (at a reduced lighting resolution, their point copies at its
+		pixels: lt_scaled) */
+		if (!rays && lt.guide_images[1] && lt.low_materials_valid && lt.low_materials[0] &&
+			xgpu_vulkan_image_description(lt.low_materials[0])->width ==
+			xgpu_vulkan_image_description(lt.guide_images[1])->width &&
+			xgpu_vulkan_image_description(lt.low_materials[0])->height ==
+			xgpu_vulkan_image_description(lt.guide_images[1])->height)
+		{
+			raster[0] = lt.low_materials[0];
+			raster[1] = lt.low_materials[1];
+			raster[2] = lt.low_materials[2];
+		}
+		else if (rays || !lt.guide_images[1] || !xgpu_vulkan_stream_material_targets(raster) ||
+			xgpu_vulkan_image_description(raster[0])->width != xgpu_vulkan_image_description(lt.guide_images[1])->width ||
+			xgpu_vulkan_image_description(raster[0])->height != xgpu_vulkan_image_description(lt.guide_images[1])->height)
+			raster[0] = NULL;
+		if (raster[0])
 		{
 			out->images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO] = raster[0];
 			out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = raster[1];
@@ -3556,6 +3587,32 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 		xgpu_vulkan_set_motion_target(lt.low_guides, lt.low_inputs);
 		lt_scale_draw(lt.low_inputs, rectangle, &low_pass, &params, &lt.scale_down, textures, 2, 'D');
 		xgpu_vulkan_set_motion_target(NULL, NULL);
+	}
+	/* (the material pass's targets, the same pixels' point copies: the
+	guides' albedos and emission, xgpu_vulkan_lt_guides_get) */
+	lt.low_materials_valid = 0;
+	{
+		struct xgpu_vulkan_image *materials[3];
+		int k, made = xgpu_vulkan_stream_material_targets(materials) && lt.scale_down_material.pixel_shader;
+
+		for (k = 0; made && k < 3; k++)
+		{
+			lt.low_materials[k] = lt_image(lt.low_materials[k], XGPU_VULKAN_FORMAT_RGBA16F, width, height);
+			made = lt.low_materials[k] != NULL;
+		}
+		if (made && !xgpu_vulkan_pipeline_ready(&lt.scale_down_material))
+		{
+			(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down_material);
+			made = 0;
+		}
+		if (made)
+		{
+			xgpu_vulkan_set_extra_targets(&lt.low_materials[1], 2, lt.low_materials[0]);
+			lt_scale_draw(lt.low_materials[0], rectangle, &low_pass, &params, &lt.scale_down_material, materials, 3,
+				'M');
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			lt.low_materials_valid = 1;
+		}
 	}
 	xgpu_vulkan_pass_owner(NULL);
 	/* (the pass as it is, at them) */

@@ -9,6 +9,10 @@
 // bilinear tent (then a wider Gaussian where the tent's texels are of other surfaces), kept only where the texel is
 // of the pixel's owner, its point on the pixel's plane and its normals (geometric and shaded) alike; none found, the
 // most alike texel of the pixel's owner about it; none, the nearest drawn.
+// MATERIAL (with DOWN: lt_scale_down_material.frag): the material pass's targets (xgpu_vulkan_stream.c's
+// material_draw: the diffuse albedo, the specular albedo, the emission) at the lighting's pixels, a point copy of the
+// same output pixel DOWN takes, so the guides' albedos are of the very surface point the light terms are (never
+// filtered across an edge: ~/dev/rt2-material-pass.md section 2).
 #version 460
 
 layout(set = 0, binding = 1, std140) uniform Pass
@@ -27,9 +31,19 @@ layout(set = 0, binding = 1, std140) uniform Pass
 
 #define INPUT_PRESENT 0x400u
 
+#ifdef MATERIAL
+layout(set = 1, binding = 0) uniform sampler2D material_diffuse;
+layout(set = 1, binding = 1) uniform sampler2D material_specular;
+layout(set = 1, binding = 2) uniform sampler2D material_emission;
+layout(location = 0) out vec4 result;
+layout(location = 1) out vec4 result_specular;
+layout(location = 2) out vec4 result_emission;
+#else
 layout(set = 1, binding = 0) uniform usampler2D inputs;
 layout(set = 1, binding = 1) uniform usampler2D guides;
-#ifdef UP
+#endif
+#if defined(MATERIAL)
+#elif defined(UP)
 layout(set = 1, binding = 2) uniform usampler2D low_inputs;
 layout(set = 1, binding = 3) uniform usampler2D low_guides;
 layout(set = 1, binding = 4) uniform sampler2D low_light;
@@ -69,7 +83,18 @@ vec3 ray(vec2 screen, uint owner)
     return normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
 }
 
-#ifndef UP
+#if defined(MATERIAL)
+void main()
+{
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    vec2 screen = to_screen(vec2(pixel) + 0.5, pass.corners);
+    ivec4 full = pass.other_corners;
+    ivec2 at = clamp(ivec2(floor(from_screen(screen, full))), full.xy, full.zw - 1);
+    result = texelFetch(material_diffuse, at, 0);
+    result_specular = texelFetch(material_specular, at, 0);
+    result_emission = texelFetch(material_emission, at, 0);
+}
+#elif !defined(UP)
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
