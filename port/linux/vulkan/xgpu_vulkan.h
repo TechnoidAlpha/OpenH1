@@ -941,6 +941,16 @@ hit set's binding 2: made of bytes (its contents undefined until the
 cache's first clear), the same one kept where it is that size; 0 lets it
 go. Whether it is had */
 int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
+/* the light tree's storage buffer (xgpu_vulkan_lt_indirect.c's,
+lt/light_tree.glsl), the hit set's binding 3: made of at least bytes (its
+contents undefined until the tree's build), kept where it is so large; 0
+lets it go. Whether it is had */
+int xgpu_vulkan_rt_light_tree(uint64_t bytes);
+/* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
+made again where the structure's instances or the materials' evaluations
+changed: its word and its count; its generation (a new list a new one; 0
+none) */
+uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */

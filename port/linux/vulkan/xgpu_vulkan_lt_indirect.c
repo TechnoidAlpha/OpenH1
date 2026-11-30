@@ -88,6 +88,18 @@ lt/e1.frag's GUIDES, xgpu_vulkan_lt.h) */
 GRID, GRID_COPY) */
 #define INDIRECT_GRID 67108864
 #define INDIRECT_GRID_COPY 134217728
+/* the light tree's draws (lt/light_tree.glsl's TREE_*: indirect[3].x) */
+#define INDIRECT_TREE 268435456
+#define INDIRECT_TREE_CODES 0u
+#define INDIRECT_TREE_SORT 1u
+#define INDIRECT_TREE_BUILD 2u
+#define INDIRECT_TREE_LEAVES 3u
+#define INDIRECT_TREE_REFIT 4u
+/* (the tree's header's words, a node's, the draws' texels a row:
+lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
+#define INDIRECT_TREE_HEADER 64u
+#define INDIRECT_TREE_NODE_WORDS 16u
+#define INDIRECT_TREE_WIDTH 1024u
 /* where its parameters are in the uniforms (lt/e1.frag's indirect[4]) */
 #define INDIRECT_PARAMS_OFFSET 1536
 /* the radiance cache (lt/indirect_cache.glsl's layout, which the harness
@@ -160,6 +172,13 @@ static struct
 	inputs, previous_inputs and guides, where a mode binds none: a float
 	image there is an unsigned sampler's undefined read) */
 	struct xgpu_vulkan_image *uint_stand_in;
+	/* the light tree (indirect_light_tree): its draws' targets in turn, the
+	emitters' list it was built from (its generation; 0 none), the kernels'
+	generation and the buffer's bytes it was built in */
+	struct xgpu_vulkan_image *tree_targets[2];
+	int tree_turn;
+	uint32_t tree_generation, tree_kernels;
+	uint64_t tree_bytes;
 } indirect;
 
 /* the stand-in for an unsigned slot left empty (NULL if it cannot be made) */
@@ -482,6 +501,82 @@ static struct xgpu_vulkan_image *indirect_cache_target(void)
 	return indirect.cache_targets[turn];
 }
 
+/* one of the light tree's draws (lt/light_tree.glsl): mode, the codes'
+half it reads, a sort's step, over items texels (TREE_WIDTH a row) */
+static void indirect_tree_pass(const struct xgpu_vulkan_lt_indirect_frame *frame, const float parameters[4][4],
+	uint32_t mode, uint32_t half, uint32_t list, uint32_t padded, uint32_t step, uint32_t items)
+{
+	struct xgpu_vulkan_image *textures[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+	float given[4][4];
+	uint32_t words[4];
+	int32_t rectangle[4];
+
+	if (!items)
+		return;
+	memcpy(given, parameters, sizeof(given));
+	words[0] = mode | half << 4;
+	words[1] = list;
+	words[2] = padded;
+	words[3] = step;
+	memcpy(given[3], words, sizeof(words));
+	rectangle[0] = rectangle[1] = 0;
+	rectangle[2] = (int32_t)(items < INDIRECT_TREE_WIDTH ? items : INDIRECT_TREE_WIDTH);
+	rectangle[3] = (int32_t)((items + INDIRECT_TREE_WIDTH - 1u) / INDIRECT_TREE_WIDTH);
+	indirect.tree_turn ^= 1;
+	indirect_pass(indirect.tree_targets[indirect.tree_turn], rectangle, frame, INDIRECT_TREE, frame->cap, textures,
+		&indirect.half, given);
+}
+
+/* the light tree's frame (lt/light_tree.glsl): built again where the
+level's emitters' list is new (its codes, their bitonic sort, the shape),
+then its leaves' power from their materials' emission and its refit, every
+frame (the materials' animation). Nothing where the device cannot store
+from its draws or the level has no emitter */
+static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *frame, const float parameters[4][4])
+{
+	struct xgpu_vulkan_capabilities capabilities;
+	uint32_t list, count, generation, padded = 1, half = 0, k, j, index;
+	uint64_t bytes;
+
+	xgpu_vulkan_capabilities(&capabilities);
+	generation = xgpu_vulkan_rt_emitters(&list, &count);
+	if (!capabilities.fragment_stores || !generation || !count)
+		return;
+	while (padded < count)
+		padded *= 2;
+	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count) * 4u;
+	if (!xgpu_vulkan_rt_light_tree(bytes))
+		return;
+	for (index = 0; index < 2; index++)
+	{
+		indirect.tree_targets[index] = indirect_image(indirect.tree_targets[index], XGPU_VULKAN_FORMAT_RGBA16F,
+			INDIRECT_TREE_WIDTH, (padded + INDIRECT_TREE_WIDTH - 1u) / INDIRECT_TREE_WIDTH);
+		if (!indirect.tree_targets[index])
+			return;
+	}
+	/* (a new list, kernels or buffer: built again) */
+	if (generation != indirect.tree_generation || indirect.tree_kernels != xgpu_vulkan_lt_kernels_generation() ||
+		bytes > indirect.tree_bytes)
+	{
+		indirect_tree_pass(frame, parameters, INDIRECT_TREE_CODES, 0, list, padded, 0, padded);
+		for (k = 1; (1u << k) <= padded; k++)
+		{
+			for (j = k; j-- > 0;)
+			{
+				indirect_tree_pass(frame, parameters, INDIRECT_TREE_SORT, half, list, padded, j | k << 8, padded);
+				half ^= 1u;
+			}
+		}
+		indirect_tree_pass(frame, parameters, INDIRECT_TREE_BUILD, half, list, padded, 0, count > 1 ? count - 1 : 1);
+		indirect.tree_generation = generation;
+		indirect.tree_kernels = xgpu_vulkan_lt_kernels_generation();
+		indirect.tree_bytes = bytes > indirect.tree_bytes ? bytes : indirect.tree_bytes;
+		host_logf(HOST_LOG_INFO, "vulkan: light transport: the light tree built over %u emitters", count);
+	}
+	indirect_tree_pass(frame, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
+	indirect_tree_pass(frame, parameters, INDIRECT_TREE_REFIT, 0, list, padded, 0, count);
+}
+
 /* the radiance cache's frame (lt/indirect_cache.glsl), before the bounce
 reads it: the kept half copied (a checkpoint) or put back, the cache
 cleared where it starts again, then the update's paths and the resolve.
@@ -717,6 +812,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	/* 0: the radiance cache's frame (this frame's, which the hits read) */
 	if (indirect.cache && !indirect_cache_frame(frame, reset, parameters))
 		indirect.cache_valid = 0;
+	/* (the light tree's: built and refit) */
+	indirect_light_tree(frame, parameters);
 	/* 1, 2: the bounce and the reflections' rays */
 	{
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, NULL,

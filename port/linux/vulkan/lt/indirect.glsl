@@ -43,9 +43,11 @@
 //   GRID's first output (history_image), the right its second (reservoirs), and a last row of the view: texel 0 the
 //   output's window corners (indirect[3]: its pixels, which the surfaces' gl_FragCoord counts, where the pass lights
 //   at a reduced resolution too), texel 1 its near and far clip.
+// TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
 
 #include "indirect_cache.glsl"
 #include "material.glsl"
+#include "light_tree.glsl"
 
 #define BOUNCE 4096
 #define SPECULAR_RAY 8192
@@ -69,6 +71,8 @@
 #define CACHE_KEEP 1073741824
 #define GRID 67108864
 #define GRID_COPY 134217728
+// the light tree's draws (lt/light_tree.glsl: indirect[3].x says which)
+#define TREE 268435456
 // (xgpu.h's XGPU_LT_GRID_*)
 #define GRID_WIDTH 160
 #define GRID_HEIGHT 90
@@ -1366,6 +1370,12 @@ void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     int flags = pass.control.w;
+    if ((flags & TREE) != 0)
+    {
+        tree_main(pixel);
+        result = vec4(0.0);
+        return;
+    }
     if ((flags & GRID) != 0)
     {
         result = grid_main(pixel, bounce_history);

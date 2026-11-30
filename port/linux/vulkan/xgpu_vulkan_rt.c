@@ -277,6 +277,13 @@ static struct
 	/* the radiance cache's storage (xgpu_vulkan_lt_indirect.c's; the hit
 	set's binding 2: the hit table in its place where it has none) */
 	struct rt_buffer radiance_cache;
+	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
+	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
+	word, its count, its generation, its structure's signature; the
+	materials' evaluations' changes */
+	struct rt_buffer light_tree;
+	uint32_t emitters_at, emitters_count, emitters_generation;
+	uint64_t emitters_signature, evals_serial;
 	unsigned char hit_materials[XGPU_WORLD_RT_MATERIALS];
 	/* (the animated values' copy this frame's: xgpu_vulkan_rt_material_frame) */
 	uint32_t eval_frame;
@@ -584,6 +591,10 @@ static void rt_meshes_release(void)
 	rt.hit_used = rt.hit_capacity = 0;
 	memset(rt.hit_materials, 0, sizeof(rt.hit_materials));
 	rt.hit_version++;
+	/* (the emitters' list was in it: made again, a new generation, from the
+	next map's) */
+	rt.emitters_at = rt.emitters_count = 0;
+	rt.emitters_signature = 0;
 	for (id = 0; id < rt.chunk_count; id++)
 		rt_garbage_add(&rt.chunks[id], VK_NULL_HANDLE);
 	memset(rt.chunks, 0, sizeof(rt.chunks));
@@ -920,6 +931,7 @@ void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *eva
 			rt_hit_write(RT_HIT_EVAL + eval->index * 32u, eval, 32);
 			for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
 				rt.eval_slots[eval->index][map] = (uint16_t)eval->slots[map];
+			rt.evals_serial++;
 		}
 	}
 }
@@ -1099,6 +1111,159 @@ int xgpu_vulkan_rt_radiance_cache(uint64_t bytes)
 	return 1;
 }
 
+int xgpu_vulkan_rt_light_tree(uint64_t bytes)
+{
+	struct rt_buffer buffer;
+
+	if (!rt.ready)
+		return 0;
+	if (bytes && rt.light_tree.buffer && rt.light_tree.size >= bytes)
+		return 1;
+	if (rt.light_tree.buffer)
+		rt_garbage_add(&rt.light_tree, VK_NULL_HANDLE);
+	memset(&rt.light_tree, 0, sizeof(rt.light_tree));
+	rt.hit_version++;
+	if (!bytes)
+		return 0;
+	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
+		return 0;
+	rt.light_tree = buffer;
+	return 1;
+}
+
+/* a 64-bit FNV-1a over count bytes, continued from hash */
+static uint64_t rt_hash(uint64_t hash, const void *bytes, size_t count)
+{
+	const unsigned char *at = bytes;
+	size_t index;
+
+	for (index = 0; index < count; index++)
+		hash = (hash ^ at[index]) * 0x100000001b3ull;
+	return hash;
+}
+
+/* a structure instance's mesh, where the list can read it (NULL: not) */
+static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instance *given)
+{
+	const struct rt_mesh *mesh;
+
+	if (given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->mesh >= XGPU_STREAM_WORLD_AO_MESHES)
+		return NULL;
+	mesh = rt.meshes[given->mesh];
+	return mesh && mesh->indexed && !mesh->skinned ? mesh : NULL;
+}
+
+uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
+{
+	uint64_t signature = 0xcbf29ce484222325ull;
+	uint32_t index, total = 0, list = 0, written = 0, header[8];
+	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, size[3];
+	int pass, axis;
+
+	*at = *count = 0;
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	/* (the structure's instances, their meshes had or not, and the
+	materials' evaluations: what the list is made from) */
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		int had = rt_emitters_mesh(given) != NULL;
+
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE)
+			continue;
+		signature = rt_hash(signature, given->transform, sizeof(given->transform));
+		signature = rt_hash(signature, &given->mesh, sizeof(given->mesh));
+		signature = rt_hash(signature, &had, sizeof(had));
+	}
+	signature = rt_hash(signature, &rt.evals_serial, sizeof(rt.evals_serial));
+	if (rt.emitters_generation && signature == rt.emitters_signature)
+	{
+		*at = rt.emitters_at;
+		*count = rt.emitters_count;
+		return rt.emitters_generation;
+	}
+	/* (counted, then written: 8 words, then 12 an emitter, lt/light_tree.glsl's
+	form: every triangle of the structure whose material's evaluation can
+	emit, an environment shader's with its self-illumination) */
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (index = 0; index < rt.given_count; index++)
+		{
+			const struct xgpu_world_ao_instance *given = &rt.given[index];
+			const struct rt_mesh *mesh = rt_emitters_mesh(given);
+			const uint32_t *record;
+			uint32_t triangle, positions;
+
+			if (!mesh)
+				continue;
+			record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
+			positions = record[2] + (mesh->count + 1u) / 2u;
+			for (triangle = 0; triangle < mesh->count; triangle++)
+			{
+				uint32_t material = (rt.hit_words[record[2] + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
+				uint32_t bits = rt.hit_words[RT_HIT_EVAL + material * 32u + 1u], words[12], corner;
+
+				if ((bits & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT ||
+					!(bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION))
+					continue;
+				if (!pass)
+				{
+					total++;
+					continue;
+				}
+				for (corner = 0; corner < 3; corner++)
+				{
+					float local[3], world[3];
+					uint32_t vertex = rt.hit_words[record[0] + triangle * 3u + corner];
+
+					memcpy(local, rt.hit_words + positions + vertex * 3u, sizeof(local));
+					for (axis = 0; axis < 3; axis++)
+					{
+						world[axis] = given->transform[axis][0] * local[0] + given->transform[axis][1] * local[1] +
+							given->transform[axis][2] * local[2] + given->transform[axis][3];
+						low[axis] = world[axis] < low[axis] ? world[axis] : low[axis];
+						high[axis] = world[axis] > high[axis] ? world[axis] : high[axis];
+					}
+					memcpy(words + corner * 3u, world, sizeof(world));
+				}
+				words[9] = given->mesh;
+				words[10] = triangle;
+				words[11] = material;
+				if (written < total)
+					rt_hit_write(list + 8u + written * 12u, words, 12);
+				written++;
+			}
+		}
+		if (!pass)
+		{
+			list = rt_hit_room(8u + total * 12u);
+			if (!list)
+				return 0;
+		}
+	}
+	written = written < total ? written : total;
+	for (axis = 0; axis < 3; axis++)
+	{
+		size[axis] = written ? high[axis] - low[axis] : 0.0f;
+		if (!written)
+			low[axis] = 0.0f;
+	}
+	header[0] = written;
+	memcpy(header + 1, low, sizeof(low));
+	memcpy(header + 4, size, sizeof(size));
+	header[7] = 0;
+	rt_hit_write(list, header, 8);
+	rt.emitters_at = list;
+	rt.emitters_count = written;
+	rt.emitters_signature = signature;
+	if (!++rt.emitters_generation)
+		rt.emitters_generation = 1;
+	*at = list;
+	*count = written;
+	return rt.emitters_generation;
+}
+
 VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 {
 	return rt.ready ? rt.hit_layout : VK_NULL_HANDLE;
@@ -1106,9 +1271,9 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
-	VkDescriptorBufferInfo table, cache;
+	VkDescriptorBufferInfo table, cache, tree;
 	VkDescriptorImageInfo images[XGPU_WORLD_RT_TEXTURES];
-	VkWriteDescriptorSet writes[3];
+	VkWriteDescriptorSet writes[4];
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
 	uint32_t which, slot;
 	VkImageView stand_in;
@@ -1192,7 +1357,14 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[2] = writes[0];
 	writes[2].dstBinding = 2;
 	writes[2].pBufferInfo = &cache;
-	rt.update_sets(rt.device, 3, writes, 0, NULL);
+	/* (the light tree, else the table: a binding no draw then writes) */
+	memset(&tree, 0, sizeof(tree));
+	tree.buffer = rt.light_tree.buffer ? rt.light_tree.buffer : rt.hit_buffer.buffer;
+	tree.range = VK_WHOLE_SIZE;
+	writes[3] = writes[0];
+	writes[3].dstBinding = 3;
+	writes[3].pBufferInfo = &tree;
+	rt.update_sets(rt.device, 4, writes, 0, NULL);
 	rt.hit_set_versions[which] = rt.hit_version;
 	rt.hit_set_used[which] = serial;
 	rt.hit_current = (int)which;
@@ -1202,7 +1374,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[3];
+	VkDescriptorSetLayoutBinding bindings[4];
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool;
@@ -1225,9 +1397,12 @@ static int rt_hit_sets_make(void)
 	/* (the radiance cache: lt/indirect_cache.glsl's) */
 	bindings[2] = bindings[0];
 	bindings[2].binding = 2;
+	/* (the light tree: lt/light_tree.glsl's) */
+	bindings[3] = bindings[0];
+	bindings[3].binding = 3;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 3;
+	layout.bindingCount = 4;
 	layout.pBindings = bindings;
 	if (rt.create_layout(rt.device, &layout, NULL, &rt.hit_layout) != VK_SUCCESS)
 	{
@@ -1235,7 +1410,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = 2 * RT_HIT_SETS;
+	sizes[0].descriptorCount = 3 * RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[1].descriptorCount = RT_HIT_SETS * XGPU_WORLD_RT_TEXTURES;
 	memset(&pool, 0, sizeof(pool));
@@ -2665,6 +2840,7 @@ void xgpu_vulkan_rt_destroy(void)
 	if (rt.stand_in)
 		xgpu_vulkan_image_destroy(rt.stand_in);
 	rt_buffer_free(&rt.radiance_cache);
+	rt_buffer_free(&rt.light_tree);
 	if (rt.hit_pool)
 		rt.destroy_pool(rt.device, rt.hit_pool, NULL);
 	if (rt.hit_layout)
