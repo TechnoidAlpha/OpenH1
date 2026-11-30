@@ -10529,6 +10529,18 @@ static int lt_grid_view(void)
 
 static unsigned int lt_grid_view_slice;
 
+/* HALO_LT_GRID_VIEW=2 (checking): the transparents lit by the grid in their
+light input's place (lt_light_combiners) magenta, at their own alpha: where
+they are on screen */
+static int lt_light_view(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("HALO_LT_GRID_VIEW") && atoi(getenv("HALO_LT_GRID_VIEW")) == 2;
+	return on;
+}
+
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live)
 {
 	static const int cells[3] = { XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH };
@@ -10662,6 +10674,8 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	state->v0 = v0;
 	if (lt_grid_view())
 		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, f1, 3));
+	if (lt_light_view())
+		return vec4_of(m, constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 1.0f }), extract(m, f1, 3));
 	reflectance = fsub(m, 3, xyz(m, f1), xyz(m, f0));
 	lit = ext2(m, GLSL_POW, m->t_v3, fadd(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, f0), 0.0f),
 		constant_splat(m, 3, 2.2f)), fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, reflectance, 0.0f),
