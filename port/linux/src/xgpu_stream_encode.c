@@ -2994,6 +2994,21 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 	record_body->lights = bytes ? carry_one(&place, lights, bytes) : 0;
 }
 
+void xgpu_backend_fog(const float values[5][4])
+{
+	struct xgpu_stream_fog *record_body;
+
+	if (!stream.open)
+		return;
+	record_body = record(XGPU_STREAM_FOG, sizeof(*record_body));
+	memset(record_body->pad, 0, sizeof(record_body->pad));
+	memcpy(record_body->plane, values[0], sizeof(record_body->plane));
+	memcpy(record_body->atmospheric, values[1], sizeof(record_body->atmospheric));
+	memcpy(record_body->planar, values[2], sizeof(record_body->planar));
+	memcpy(record_body->colours, values[3], sizeof(record_body->colours));
+	stream_finite(record_body->plane, 20, "fog value", 0);
+}
+
 void xgpu_backend_lt_inputs(const void *inputs, unsigned int bytes, int window, unsigned int frame)
 {
 	struct xgpu_stream_lt_inputs *record_body;

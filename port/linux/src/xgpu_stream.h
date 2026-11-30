@@ -380,6 +380,9 @@ enum
 	frame as it is presented (value: xgpu_hdr.h's xgpu_hdr_color_filter_value,
 	0 none) */
 	XGPU_STREAM_COLOR_FILTER,
+	/* the light-transport pass's fog: a window's fog as its draws have it,
+	before them (xgpu_backend_fog) */
+	XGPU_STREAM_FOG,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -1664,6 +1667,24 @@ struct xgpu_stream_lt_lights
 	uint32_t count, lights;
 	int32_t window;
 	uint32_t frame;
+};
+
+/* FOG: a window's fog as the game made it for the window's draws
+(rasterizer_xbox.c's _rasterizer_window_fog, its adjustments made), sent
+with the ray-traced lighting on before the window's draws, for the light
+pass's medium (port/linux/vulkan/lt/fog.glsl): the planar fog's plane (n,
+d: n . x = d on it); the atmospheric fog's start and opaque distance, its
+maximum density (clamped to [0, 1], 0 none) and the planar fog's maximum
+depth; the planar fog's maximum distance and maximum density (clamped, 0
+none); the atmospheric and planar fogs' colours (the tags', 0 to 1) */
+struct xgpu_stream_fog
+{
+	uint32_t header;
+	uint32_t pad[3];
+	float plane[4];
+	float atmospheric[4];
+	float planar[4];
+	float colours[2][4];
 };
 
 /* LT_INPUTS: bytes of the inputs (lt_lights_inputs.h's struct lt_inputs,

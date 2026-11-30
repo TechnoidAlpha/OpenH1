@@ -59,6 +59,10 @@ layout integrates): its fog constants as the game set them
 fogs' colours (8-bit r << 16 | g << 8 | b) as its fog pass last gave them */
 void xgpu_vulkan_lt_fog_given(const float constants[4][4]);
 void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar);
+/* ... or the window's fog as the game sent it (xgpu_stream.h's FOG), which
+then stands in for both from that window's frame on */
+void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4], const float planar[4],
+	const float colours[2][4]);
 
 /* whether the indirect light and the reflections are drawn (the settings,
 read once); the light the surfaces read is then twice as wide, its right

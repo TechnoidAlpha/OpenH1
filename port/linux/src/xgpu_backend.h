@@ -978,6 +978,9 @@ void xgpu_backend_rt_bounce(const struct xgpu_rt_bounce *bounce);
 lights, xgpu_stream.h's struct xgpu_stream_lt_light each (at most
 XGPU_STREAM_LT_LIGHTS_MAXIMUM), and the game's count of lists sent; copied */
 void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned int frame);
+/* a window's fog for the light pass's medium (xgpu_stream.h's FOG: its
+plane, atmospheric, planar and colours rows), before the window's draws */
+void xgpu_backend_fog(const float values[5][4]);
 /* the list's inputs (port/linux/game/lt_lights_inputs.h: bytes of them),
 sent before window's list of frame while the frames are recorded, for the
 replay to build the list again; copied */

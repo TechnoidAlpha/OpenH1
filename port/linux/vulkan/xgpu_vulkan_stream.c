@@ -3503,6 +3503,15 @@ static int compose_skips(void)
 	return material.owned && compose_pass();
 }
 
+/* a window's fog as the game made it (xgpu_stream.h's FOG): the light
+pass's medium, exact and this frame's (a recording without it: the window's
+fog constants and the fog pass's colours, fog_pass_take) */
+static void stream_fog(void *context, const struct xgpu_stream_fog *record)
+{
+	(void)context;
+	xgpu_vulkan_lt_fog_record(record->plane, record->atmospheric, record->planar, record->colours);
+}
+
 /* the game's structure fog pass (rasterizer_xbox_environment_fog.c's
 _rasterizer_environment_fog_begin: its combiners, which no other draw's
 pixel shader has; the combiner states by xdk_pdb.h's D3DRS_PS* order:
@@ -7441,6 +7450,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.rt_shadows = stream_rt_shadows;
 		backend.rt_bounce = stream_rt_bounce;
 		backend.lt_lights = xgpu_vulkan_lt_lights_receive;
+		backend.fog = stream_fog;
 		backend.contact_shadows = stream_contact_shadows;
 		/* ... "ray_traced"'s scene (xgpu_vulkan_rt.c), where the device has
 		ray queries */

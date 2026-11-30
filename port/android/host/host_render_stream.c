@@ -289,6 +289,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_RT_BOUNCE] = sizeof(struct xgpu_stream_rt_bounce),
 	[XGPU_STREAM_LT_LIGHTS] = sizeof(struct xgpu_stream_lt_lights),
 	[XGPU_STREAM_LT_INPUTS] = sizeof(struct xgpu_stream_lt_inputs),
+	[XGPU_STREAM_FOG] = sizeof(struct xgpu_stream_fog),
 	[XGPU_STREAM_PANINI] = sizeof(struct xgpu_stream_panini),
 	[XGPU_STREAM_WORLD_AO_WINDOW] = sizeof(struct xgpu_stream_world_ao_window),
 	[XGPU_STREAM_WORLD_AO_FIELD] = sizeof(struct xgpu_stream_world_ao_field),
@@ -884,6 +885,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		CALL(lt_lights, list);
 		break;
 	}
+	case XGPU_STREAM_FOG:
+		CALL(fog, (const void *)start);
+		break;
 	case XGPU_STREAM_LT_INPUTS:
 	{
 		const struct xgpu_stream_lt_inputs *inputs = (const void *)start;
