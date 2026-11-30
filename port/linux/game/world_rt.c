@@ -700,7 +700,7 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 			return;
 		}
 		for (map = 0; map < WORLD_RT_MATERIALS; map++)
-			world_rt.eval_shaders[map] = NONE;
+			world_rt.eval_shaders[map] = -1;
 		world_rt.eval_count = 0;
 	}
 	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
@@ -708,7 +708,7 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		return;
 	eval.record.index = (unsigned int)index;
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
-		eval.record.slots[map] = eval.maps[map].bitmap != NONE ? world_rt_slot(&eval.maps[map], 0) : 0;
+		eval.record.slots[map] = eval.maps[map].bitmap != -1 ? world_rt_slot(&eval.maps[map], 0) : 0;
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
 }
@@ -727,7 +727,7 @@ static void world_rt_material_evals_frame(void)
 	world_rt.eval_count = 0;
 	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
 	{
-		if (world_rt.eval_shaders[index] == NONE)
+		if (world_rt.eval_shaders[index] == -1)
 			continue;
 		world_rt.eval_frames[count].index = (unsigned int)index;
 		if (world_rt_source_material_frame(world_rt.eval_shaders[index], world_rt_source_game_time(),
