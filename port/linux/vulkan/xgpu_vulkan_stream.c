@@ -563,6 +563,11 @@ static struct
 	the material draws' words beside them (material.words) */
 	int replaces;
 	uint8_t depth_function, depth_write;
+	/* (M3) the view's structure composed (the light applied once: the
+	pre-pass's end, xgpu_vulkan_lt_compose), so that the walk leaves out the
+	passes whose light it applied (compose_skips); said once where it could
+	not be */
+	int composed, compose_said;
 	/* (a structure's material draw: its bump map, read as its lightmap
 	pass's stage 0 reads it (the texture pass's stage 0 sampler, the same
 	states: rasterizer_xbox_environment.c), at lt/material_draw.frag's
@@ -1027,6 +1032,9 @@ static void contact_shadows_prepare(void);
 static void stream_set_targets(void *context, const struct xgpu_stream_set_targets *record)
 {
 	(void)context;
+	/* (M3: another window's colour, not the composed one's view) */
+	if (record->color != stream.color)
+		material.composed = 0;
 	stream.color = record->color;
 	stream.depth = record->depth;
 	stream.samples = record->samples;
@@ -3322,6 +3330,17 @@ static void prepass_twin_prepare(const struct draw_input *input)
 		prepass_draw(input);
 }
 
+/* (M3) a draw of the structure's passes whose light the compose applied
+(the game's XGPU_WORLD_RT_PASS_*, its uniforms' material[1]: the lightmaps,
+ the diffuse textures, the dynamic lights, the specular lightmaps, the
+reflections' masks and the reflections), in a view composed */
+static int compose_skips(void)
+{
+	int pass = (int)(stream.uniforms.material[1] + 0.5f);
+
+	return material.composed && pass >= (int)XGPU_WORLD_RT_PASS_LIGHTMAP && pass <= (int)XGPU_WORLD_RT_PASS_REFLECTION;
+}
+
 static int material_draw(const struct draw_input *input);
 
 static void draw_input(const struct draw_input *input)
@@ -3353,6 +3372,9 @@ static void draw_input(const struct draw_input *input)
 			(void)material_draw(input);
 		return;
 	}
+	/* (M3: a structure pass the compose lit, left out) */
+	if (compose_skips())
+		return;
 	/* (the structure's material draws are the pre-pass's alone: a walk
 	played as the surfaces' too leaves them out; prepared as the pre-pass's.
 	A model's draw is its own surface too, drawn as ever) */
@@ -5960,6 +5982,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		prepass.width = target->width;
 		prepass.height = target->height;
 		prepass.active = 1;
+		material.composed = 0;
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END) */
 		prepass.primed_depth = record->replay ? prepass_prime_begin() : 0;
@@ -6069,6 +6092,36 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		/* (the surfaces' walk, played next, from the pre-pass's depth) */
 		if (prepass.primed_depth)
 			prepass_prime_end(record->replay);
+		/* (the light applied once, M3: the structure's lit colour composed
+		into the window from the material pass's targets and the light,
+		whose passes the walk then leaves out: compose_skips) */
+		material.composed = 0;
+		if (xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0))
+		{
+			struct stream_target *color = target_get(stream.color);
+			int32_t full[4];
+
+			for (axis = 0; axis < 2; axis++)
+			{
+				int32_t size = (int32_t)(axis ? prepass.height : prepass.width);
+
+				full[axis] = corners[axis] < 0 ? 0 : corners[axis] > size ? size : corners[axis];
+				full[axis + 2] = corners[axis + 2] < full[axis] ? full[axis] : corners[axis + 2] > size ? size :
+					corners[axis + 2];
+			}
+			/* (a multisampled window's colour is its attachment's: not composed
+			yet, the passes drawn as before, said once) */
+			if (color && color->image && !(stream.samples > 1 && color->multisampled) && full[2] > full[0] &&
+				full[3] > full[1])
+				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &record->pass,
+					prepass.inputs);
+			if (!material.composed && !material.compose_said)
+			{
+				material.compose_said = 1;
+				host_logf(HOST_LOG_WARN, "vulkan: material pass: the light not composed (%s): the surfaces' passes "
+					"drawn", stream.samples > 1 ? "a multisampled window" : "no light or targets yet");
+			}
+		}
 		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
 		return;

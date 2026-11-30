@@ -60,6 +60,9 @@ inputs (the window's target's size), its uniforms and the frame's lights
 (the cells as the GPU has them, the block), its light bound where the
 surfaces read display.rt_bounce's; nonzero where the mode is on (the bounce
 then not drawn) */
+/* the light applied once into the window's colour (M3: lt/compose.frag); FALSE not drawn */
+int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
+	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
 /* HALO_LT_E1=denoise, for the denoiser's A-SVGF gradients: the pass drawn

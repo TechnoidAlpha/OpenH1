@@ -306,6 +306,8 @@ static struct
 	at the output's; the light the pass bound last; the kernels) */
 	struct xgpu_vulkan_image *low_inputs, *low_guides, *full, *bound;
 	struct xgpu_vulkan_pipeline_description scale_down, scale_up, scale_down_material;
+	/* (the compose, M3: its pipeline for the window's colour format last drawn) */
+	struct xgpu_vulkan_pipeline_description compose;
 	/* (the material pass's targets at the lighting's pixels, and whether
 	this frame's: lt_scaled) */
 	struct xgpu_vulkan_image *low_materials[3];
@@ -565,6 +567,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model.frag", lt_material_draw_model_spirv,
 			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
+		/* (the light applied once: xgpu_vulkan_lt_compose) */
+		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
@@ -3511,6 +3515,48 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.kind[1] = label;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+}
+
+/* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
+the bound light (the pass's light the surfaces read, at the output's
+pixels) times the material pass's albedos plus its emission, at the
+structure's pixels, into the window's colour (into, its XGPU_VULKAN_FORMAT_*
+format) over rectangle; FALSE where it was not drawn (no light bound, no
+material targets this frame, or its pipeline not made), the caller then
+drawing the surfaces' passes as before */
+int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
+	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs)
+{
+	struct xgpu_vulkan_image *materials[3], *textures[5];
+	struct lt_scale_params params;
+
+	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
+
+	if (!lt.made || !light || !into || !inputs || !xgpu_vulkan_stream_material_targets(materials))
+		return 0;
+	if (!lt.compose.pixel_shader || lt.compose.color_format != format)
+	{
+		memset(&lt.compose, 0, sizeof(lt.compose));
+		lt.compose.vertex_shader = lt.vertex;
+		lt.compose.pixel_shader = xgpu_vulkan_lt_kernel("compose.frag");
+		lt.compose.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+		/* (the colour alone: the window's alpha as the passes left it) */
+		lt.compose.color_mask = 7;
+		lt.compose.color_format = format;
+		lt.compose.samples = 1;
+	}
+	/* (its pipeline made now and waited for where it is not yet: never a
+	frame without it) */
+	if (!lt.compose.pixel_shader || !xgpu_vulkan_pipeline(&lt.compose))
+		return 0;
+	textures[0] = light;
+	textures[1] = materials[0];
+	textures[2] = materials[1];
+	textures[3] = materials[2];
+	textures[4] = inputs;
+	memset(&params, 0, sizeof(params));
+	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 5, 'C');
+	return 1;
 }
 
 /* a window's corners (or a rectangle) at 1/scale, clamped to extent */

@@ -814,6 +814,7 @@ xgpu_vulkan_lt_grid_set) */
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
+struct xgpu_vulkan_image *xgpu_vulkan_rt_bounce_image(void);
 int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image);
 /* the light-transport pass's light table the occlusion's sets name from now
 on (XGPU_VULKAN_BINDING_LT_TABLE; NULL: none) */
