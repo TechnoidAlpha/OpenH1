@@ -1011,6 +1011,16 @@ the latest submission the GPU is done with */
 VkCommandBuffer xgpu_vulkan_early_commands(void);
 uint64_t xgpu_vulkan_completed(void);
 
+/* the backend can no longer draw what it is asked (an image's or a
+buffer's memory not had: the device's memory exhausted), what failed in
+what (printf's): said once as an error ("the pictures from here on are
+wrong", which fails a goat-rig run), the first reason kept; the replay
+fails then too (xgpu_vulkan_failed: its platform's failed) rather than
+serve wrong pictures with what is missing left out */
+void xgpu_vulkan_fail(const char *what, ...);
+/* nonzero once it has failed, its first reason into why (why_size bytes) */
+int xgpu_vulkan_failed(char *why, uint32_t why_size);
+
 /* the enhanced dynamic lights' block (struct xgpu_dynamic_lights_block,
 size bytes) and their grid's cells (32 x 32 x 16, four uints each: xgpu.h)
 with the clusters' masks past them (a slice more), which the draw set holds

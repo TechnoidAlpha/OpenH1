@@ -27,6 +27,13 @@ class StreamErrorFails(unittest.TestCase):
         self.assertEqual(rig.failed_signs(log), [ERROR])
         self.assertIn(f"FAIL {ERROR}", rig.failure_signs(log))
 
+    def test_backend_out_of_memory_fails(self):
+        # (an image the device had no memory for: textures and the HUD left out of every picture after, silently)
+        error = ("halo-host: error: vulkan: no memory for a 1024x1024 image of format 3 (4194304 bytes): the pictures "
+                 "from here on are wrong (what it is missing left out)")
+        log = LOG.replace("halo-linux: bitmaps", error + "\nhalo-linux: bitmaps")
+        self.assertEqual(rig.failed_signs(log), [error])
+
     def test_negative_control_clean_log(self):
         self.assertEqual(rig.failed_signs(LOG), [])
         self.assertFalse(any(line.startswith("FAIL") for line in rig.failure_signs(LOG)))

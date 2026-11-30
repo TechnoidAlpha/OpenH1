@@ -253,6 +253,8 @@ static const struct host_render_replay_platform vulkan_platform =
 	.lt_checkpoint = vulkan_lt_checkpoint,
 	/* (debug: the light list built again by the light-list unit) */
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
+	/* (an image or buffer the device had no memory for: the replay fails) */
+	.failed = xgpu_vulkan_failed,
 };
 
 int main(int argc, char *argv[])

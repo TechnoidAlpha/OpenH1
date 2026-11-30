@@ -106,12 +106,10 @@ struct dlss_context
 (xgpu_vulkan_dlss_lt_reconstruct): its feature, the render's size (the
 window's rectangle), the output's and the light pass's images' (the lit
 picture's); the window's corners; the guides as the pack writes them, the
-output; the submission that made the feature (its frames only once it is
-done: NGX's), and whether its first frame is still to come */
+output; and whether its first frame is still to come */
 struct dlss_lt_context
 {
 	void *feature;
-	uint64_t made_serial;
 	int fresh;
 	uint32_t render[2], output[2], size[2];
 	int32_t corners[4];
@@ -851,8 +849,24 @@ static VkDescriptorSet rr_set(VkDescriptorSetLayout layout)
 		dlss.pools[index].serial = serial;
 		dlss.pool = found = index;
 	}
+	/* (every pool still in the GPU's work: the oldest waited for, never a
+	frame left out, which would make the picture depend on how far behind
+	the GPU is) */
 	if (found < 0)
-		return VK_NULL_HANDLE;
+	{
+		int oldest = -1, index;
+
+		for (index = 0; index < RR_POOLS; index++)
+			if (dlss.pools[index].pool && dlss.pools[index].serial < serial &&
+				(oldest < 0 || dlss.pools[index].serial < dlss.pools[oldest].serial))
+				oldest = index;
+		if (oldest < 0)
+			return VK_NULL_HANDLE;
+		xgpu_vulkan_wait(dlss.pools[oldest].serial);
+		dlss.vkResetDescriptorPool(dlss.device, dlss.pools[oldest].pool, 0);
+		dlss.pools[oldest].serial = serial;
+		dlss.pool = found = oldest;
+	}
 	memset(&allocate, 0, sizeof(allocate));
 	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	allocate.descriptorPool = dlss.pools[found].pool;
@@ -1355,9 +1369,6 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 	remake = !context->feature || context->render[0] != render[0] || context->render[1] != render[1] ||
 		context->output[0] != output[0] || context->output[1] != output[1] || context->size[0] != size->width ||
 		context->size[1] != size->height;
-	/* (a feature just made: its frames once its submission is done, NGX's) */
-	if (!remake && xgpu_vulkan_completed() < context->made_serial)
-		return 0;
 	read[reads++] = color;
 	read[reads++] = pass->inputs;
 	read[reads++] = pass->guides;
@@ -1393,17 +1404,22 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 			memcpy(context->corners, source, sizeof(context->corners));
 			context->size[0] = size->width;
 			context->size[1] = size->height;
-			context->made_serial = xgpu_vulkan_serial();
 			context->fresh = 1;
+			/* (its frame in the same commands, after the feature's own
+			setup and the images' layouts: never a frame left out until the
+			GPU has caught up, which would make the picture depend on what
+			else the GPU is doing) */
+			rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		}
 		else
 		{
 			lt_context_release(context);
-			host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: a feature cannot be made (%ux%u to %ux%u)",
+			/* (the picture would be the 1-spp samples, undenoised: the device's
+			memory, most likely, exhausted) */
+			xgpu_vulkan_fail("DLSS Ray Reconstruction: a feature or its images (%ux%u to %ux%u) not made",
 				render[0], render[1], output[0], output[1]);
 		}
-		/* (its first frame from the next submission's) */
-		ok = 0;
 	}
 	if (ok && !(set = rr_set(dlss.lt_set_layout)))
 		ok = 0;
@@ -1500,11 +1516,8 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 			blit(commands, context->output_image.image, whole, xgpu_vulkan_image_handle(destination),
 				destination_rectangle, VK_FILTER_NEAREST);
 		}
-		else if (!dlss.lt_failed_said)
-		{
-			host_logf(HOST_LOG_WARN, "vulkan: DLSS Ray Reconstruction: a frame cannot be recorded");
-			dlss.lt_failed_said = 1;
-		}
+		else
+			xgpu_vulkan_fail("DLSS Ray Reconstruction: a frame not recorded");
 	}
 	xgpu_vulkan_outside_end(commands);
 	xgpu_vulkan_pass_owner(NULL);

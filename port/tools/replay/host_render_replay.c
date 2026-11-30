@@ -2997,6 +2997,22 @@ static int inspected_take(uint32_t n)
 	return 0;
 }
 
+/* nonzero once the backend can no longer draw what the records ask
+(platform->failed): said once on stderr as a replay error */
+static int backend_failed(void)
+{
+	static int said;
+	char why[256];
+
+	if (!platform->failed || !platform->failed(why, sizeof(why)))
+		return 0;
+	if (!said)
+		fprintf(stderr, "halo_replay: error: the backend cannot draw what the recording asks (%s): every picture "
+			"from here on is wrong\n", why);
+	said = 1;
+	return 1;
+}
+
 /* (HALO_REPLAY_SEEK_SKIPS=0: every frame on the way played whole) */
 static int seek_skips = 1;
 /* the frames played whole before the one asked for (SEEK_WHOLE_FRAMES; an
@@ -3082,6 +3098,8 @@ static const char *frame_play_as(uint32_t n, int ids, int draws, int played)
 	inspect.draws = NULL;
 	inspect.draw_count = inspect.draw_capacity = 0;
 	kept.ms = (seconds_now() - started) * 1000.0;
+	if (backend_failed())
+		return "the backend failed: its picture is wrong (the backend's error above)";
 	if (!kept.pixels)
 		return "the frame's picture was not read";
 	if (ids && !kept.ids)
@@ -5727,10 +5745,14 @@ static int serve(void)
 			fprintf(stderr, "halo_replay: the stream stopped (error %u)\n", ring->error);
 			reply_error(&reply, "the stream stopped");
 		}
+		else if (backend_failed())
+		{
+			reply_error(&reply, "the backend failed (out of the device's memory?): its pictures are wrong");
+		}
 		text_add(&reply, "\n", 1);
 		fwrite(reply.data, 1, reply.used, stdout);
 		fflush(stdout);
-		if (ring->error)
+		if (ring->error || backend_failed())
 			break;
 	}
 	free(line);
