@@ -332,6 +332,21 @@ void main()
     Material m = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0), clamp(d1, 0.0, 1.0),
         draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(),
         classic, fogged);
+    // (the specular albedo the record's v1, as a ray's hit has it (material_model), not the draw's: the draw's v1 is
+    // the record's by the object's reflection tint (object_lights.c: from the lightmap under the object and its
+    // ambient, a stand-in for the light the cube map would show), light the traced reflection already carries)
+    {
+        uint at = HIT_EVALS + (index - 1u) * 32u;
+        float f = reg(dot(interpolated_normal(), normalize(world_block.grid0.xyz - world_position)));
+        f = reg(f * f);
+        f = reg(f * f);
+        vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
+        vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
+        vec4 unlit, unused_fog;
+        m.specular = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
+            clamp(mix(parallel, perpendicular, f), 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb,
+            draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(), unlit, unused_fog).specular;
+    }
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
