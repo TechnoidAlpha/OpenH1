@@ -309,7 +309,10 @@ void main()
     {
         inputs = input_words(false);
         vec3 shaded = interpolated_normal();
-        float roughness = -1.0;
+        // (its roughness: its .orm.png's, authored, else its shader's data's, lt/material.glsl's model_roughness;
+        // none where the draw has no material)
+        float roughness = index != 0u && (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL ?
+            model_roughness(HIT_EVALS + (index - 1u) * 32u) : -1.0;
         if ((flags & MATERIAL_FLAG_NORMAL_MAP) != 0u)
             shaded = model_mapped_normal(shaded, uv);
         if ((flags & MATERIAL_FLAG_ORM_MAP) != 0u)
@@ -381,8 +384,7 @@ void main()
         c.dy[k] = dFdy(c.st[k]);
     }
     // the inputs and guides as the lightmap pass's twin's: its shaded normal the bump map's filtered mean in the
-    // surface's frame, as it is, and the bump's spread within the pixel (Toksvig's (1 - L) / L, L the filtered
-    // mean's length: L = 0, normals spread every way, is an infinite variance, the guide's byte its most)
+    // surface's frame, as it is, and its roughness with the bump's spread within the pixel (Toksvig's) in
     vec4 bump_texel;
     inputs = input_words(true);
     klass = vec4(0.25, 0.0, 0.0, 0.0);
@@ -397,10 +399,9 @@ void main()
         // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
         vec3 mean = world_tangent * bump.x + world_binormal * bump.y + surface * bump.z;
         vec3 shaded = dot(mean, mean) > 0.0 ? normalize(mean) : surface;
-        float spread = min(length(bump), 1.0);
-        // (a dynamic mirror a perfect specular surface: roughness 0, R3; else the shader's own, the record's)
-        guides = guide_words(shaded, true, (table.words[at + 1u] & EVAL_DYNAMIC_MIRROR) != 0u ? 0.0 : -1.0,
-            (1.0 - spread) / spread);
+        // (its roughness from its shader's own data, the bump's spread in: lt/material.glsl's environment_roughness,
+        // the value a ray's hit of it takes too)
+        guides = guide_words(shaded, true, environment_roughness(at, table.words[at + 1u], bump_texel), -1.0);
     }
     vec3 n = normalize(world_normal.xyz);
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), n);

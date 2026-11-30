@@ -89,9 +89,6 @@
 // the approximate hit reading's texture level (hit_material_approximate's, reflection_strength's for a model: the M2
 // handoff's)
 #define ALBEDO_LEVEL 2.0
-// the roughness where the guides have none (no MCC/mod .orm.png): the structure's, an object's
-#define ROUGH_STRUCTURE 0.08
-#define ROUGH_OBJECT 0.2
 // the record's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_MASK_*)
 #define MASK_BUMP 0x100u
 #define MASK_MULTIPURPOSE 0x200u
@@ -102,10 +99,6 @@
 #define BOUNCE_LIVE_FIRST 32
 // the roughness up to which a reflection is its mirror ray alone
 #define MIRROR_ROUGHNESS 0.1
-// the record's roughness code (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_ROUGHNESS_*)
-#define ROUGHNESS_SHIFT 10u
-#define ROUGHNESS_MASK 0x1Fu
-#define ROUGHNESS_STEP 0.02
 // past this roughness no ray is traced: the lobe is wide enough that the cube map (Halo's own soft environment)
 // stands for the scene's reflection, the lights' shine on top (direct_specular)
 #define ROUGH_TRACED 0.5
@@ -697,7 +690,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
 // fresnel for this view's cosine c, by its specular mask (the base, bump or multipurpose map's alpha). Only light
 // decides what a reflection shows, never a guess of it: a lobe of any strength is traced (the ray budget is the
 // sampler's); 0 none, or where the eye's ray finds no surface at the pixel's point. derived the roughness its
-// shader's data gives (world_rt_game.c's material_roughness: -1 none). (Only the segment of the eye's ray about the
+// shader's data gives at the hit (lt/material.glsl's environment_roughness, model_roughness: -1 none). (Only the segment of the eye's ray about the
 // point is traced, within the tolerance either side: the pixel's own surface is what is looked for, and the pre-pass
 // already found it nearest; a whole ray from the eye cost as much as the reflections' own rays.)
 float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float derived)
@@ -723,14 +716,18 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float de
         (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
     uint corners = table.words[record] + primitive * 3u;
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
-    uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+    uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
+    uint at = HIT_MATERIALS + (material << 4);
     uint flags = table.words[at + 2u];
-    uint code = (flags >> ROUGHNESS_SHIFT) & ROUGHNESS_MASK;
-    derived = code != 0u ? float(code) * ROUGHNESS_STEP : -1.0;
     Material m = material_hit(q, eye, d, pixel_ray(pixel + ivec2(1, 0), owner), pixel_ray(pixel + ivec2(0, 1), owner),
         normalize(pass.camera[1].xyz), pass.owners.y);
     if (m.known)
+    {
+        derived = m.roughness;
         return luminance_of(m.specular);
+    }
+    if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+        derived = model_roughness(HIT_EVALS + material * 32u);
     float perpendicular = float((flags >> 16) & 255u) / 128.0, parallel = float(flags >> 24) / 128.0;
     if (max(perpendicular, parallel) <= 0.0)
         return 0.0;
@@ -900,9 +897,9 @@ vec4 specular_main(ivec2 pixel)
     float derived = -1.0;
     if (!first_person(owner) && !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
         return vec4(0.0, 0.0, 0.0, -1.0);
-    // (the roughness: the material map's (the guides'), else its shader's data's (the record's), else by owner)
-    float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived :
-        (owner == 0u ? ROUGH_STRUCTURE : ROUGH_OBJECT);
+    // (the roughness: the guides' (the material pass's: its .orm.png's, else its shader's data's, the bump's spread
+    // in), else its shader's data's at the hit (the same functions), else none known: no lobe, 1)
+    float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
     uint hs = seed(pixel, 17u);
     // (the lobe widened by how much the shaded normal turns within the pixel (its neighbours' in the guides): a bump
     // map finer than a far pixel, grazing sand, gave a sun's highlight pixel by pixel that crawled as the eye moved, a
@@ -912,9 +909,9 @@ vec4 specular_main(ivec2 pixel)
         vec3 nx = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(1, 0), pass.corners.zw - 1), 0).x));
         vec3 ny = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(0, 1), pass.corners.zw - 1), 0).x));
         vec3 dx = dot(nx, nx) > 0.5 ? nx - normal : vec3(0.0), dy = dot(ny, ny) > 0.5 ? ny - normal : vec3(0.0);
-        // (... and the bump map's own spread within the pixel: Toksvig's variance from its mip level's averaged
-        // normal, the guides' low byte (xgpu_spirv.c's lt_e1_guides); together no more than 0.5)
-        alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)) + float(material & 255u) / 255.0, 0.5);
+        // (the bump map's own spread within the pixel, Toksvig's, is in the roughness already: lt/material.glsl's
+        // environment_roughness; no more than 0.5)
+        alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
     }
     float alpha = max(sqrt(alpha2), 1.0e-3);
     vec3 shine = direct_specular(p, n, normal, v, alpha, int(owner), pixel, hs);

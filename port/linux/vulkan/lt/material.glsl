@@ -24,6 +24,7 @@
 #define EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
 #define EVAL_SELF_ILLUMINATION (1u << 12)
 #define EVAL_SELF_ILLUMINATION_UNFILTERED (1u << 13)
+#define EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define EVAL_REFLECTION (1u << 19)
 // (R3: the shader's reflection a dynamic mirror (its reflection flags' dynamic mirror bit, with a brightness): a
 // perfect specular surface, roughness 0, its reflection the traced one in the place of classic's second view, its
@@ -46,7 +47,73 @@ struct Material
     vec3 illumination;
     // the shaded normal (the bump map's), world space
     vec3 normal;
+    // the linear roughness of its specular lobe (GGX alpha = roughness^2), its bump map's spread within the footprint
+    // in (material_roughness): the one value the guides carry (Ray Reconstruction's, our denoiser's) and the
+    // reflections' lobe takes (lt/indirect.glsl)
+    float roughness;
 };
+
+// ---------- roughness, from each shader's own data (no tuned numbers)
+//
+// Halo has no roughness field, but its shaders say how wide their specular lobe is in three ways:
+// - an environment shader's highlight: the specular light and specular lightmap passes (rasterizer_xbox_environment.c's
+//   _specular_light_draw, _specular_lightmap_draw: drawn where specular.brightness > 0) raise R.V (combiners 1-2: the
+//   light's direction reflected about the bump normal, dotted with the other vector) by squaring it in combiners 3-5,
+//   and 6-7 with "extra shiny": a Phong lobe (R.V)^n, n = 8 or 32. Phong's n is Blinn-Phong's 4n about the peak (the
+//   angle between R and V is twice that between N and H: Fisher and Woo, "R.E versus N.H Specular Highlights",
+//   Graphics Gems IV, 1994), and Blinn-Phong's m is Beckmann's alpha = sqrt(2 / (m + 2)) (Walter et al., "Microfacet
+//   Models for Refraction through Rough Surfaces", EGSR 2007, section 5.2), which GGX shares about the peak;
+// - a reflection with no highlight (an environment's cube map with specular.brightness 0, a model's): the reflection
+//   pass fetches the cube map along the mirror direction at the footprint's level of a box-filtered mip chain, with
+//   no prefiltering by a lobe (unlike a GGX-prefiltered environment map, Karis, "Real Shading in Unreal Engine 4",
+//   2013): a mirror (alpha 0) of whatever the cube holds; its blur is the picture's, not the surface's;
+// - a dynamic mirror: a perfect mirror (R3), 0 exactly, as classic's second view of the scene.
+// A shader with neither a reflection nor a highlight has no specular lobe: 1. An MCC/mod .orm.png's roughness (the
+// model draw's) is authored and wins over all of these.
+// Within a pixel the bump map's normals spread: the filtered mean's length L at the footprint's level gives the
+// normals' variance per axis (1 - L) / L (Toksvig, "Mipmapping Normal Maps", journal of graphics tools 10(3), 2005),
+// and a Beckmann lobe's slope variance per axis is alpha^2 / 2, so alpha^2 grows by 2 (1 - L) / L (as in Kaplanyan et
+// al., "Filtering Distributions of Normals for Shading Antialiasing", HPG 2016).
+
+// a Phong exponent's GGX alpha (above)
+float phong_alpha(float n)
+{
+    return sqrt(2.0 / (4.0 * n + 2.0));
+}
+
+// alpha and the bump's per-axis variance as a linear roughness
+float roughness_of(float alpha, float variance)
+{
+    return clamp(sqrt(sqrt(alpha * alpha + 2.0 * max(variance, 0.0))), 0.0, 1.0);
+}
+
+// Toksvig's per-axis variance of a bump texel (unsigned, as sampled: its filtered mean at the footprint's level)
+float bump_variance(vec4 bump)
+{
+    float spread = min(length(2.0 * bump.rgb - 1.0), 1.0);
+    return spread > 0.0 ? (1.0 - spread) / spread : 1.0e6;
+}
+
+// an environment material's roughness (its record at the hit table's word at, its class bits) with its bump texel
+float environment_roughness(uint at, uint bits, vec4 bump)
+{
+    if ((bits & EVAL_DYNAMIC_MIRROR) != 0u)
+        return 0.0;
+    // (its bump map, unless the bump map is its specular mask, which bends no normal)
+    float variance = (bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : bump_variance(bump);
+    if (uintBitsToFloat(table.words[at + 24u]) > 0.0)
+        return roughness_of(phong_alpha((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0), variance);
+    if ((bits & EVAL_REFLECTION) != 0u)
+        return roughness_of(0.0, variance);
+    return 1.0;
+}
+
+// a model material's (shader_model, or an environment shader on a model: no bump map, no highlight): a mirror where
+// it reflects (its reflection's perpendicular or parallel brightness, words 24 and 25), else none
+float model_roughness(uint at)
+{
+    return max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0 ? 0.0 : 1.0;
+}
 
 // a D3DCOLOR word's colour (A R G B from the top) as the combiners read it
 vec4 eval_color(uint word)
@@ -195,6 +262,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 #endif
     vec3 n = 2.0 * bump.rgb - 1.0;
     m.normal = normalize(tbn * n);
+    m.roughness = environment_roughness(at, bits, bump);
     vec3 s = vec3(0.0);
     if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
     {
@@ -354,6 +422,8 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     m.mask = r1.b;
     m.illumination = glow;
     m.normal = vec3(0.0);
+    // (the caller's: model_roughness, by its record)
+    m.roughness = 1.0;
     return m;
 }
 
@@ -420,6 +490,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     m = material_model_at(bits, t0, t1, t2, vec4(0.0), vec4(0.0), v1, si, cc, vec3(0.0), vec3(0.0), vec4(0.0, 0.0,
         0.0, 1.0), vec4(0.0), classic, fog);
     m.normal = normalize(tbn[2]);
+    m.roughness = model_roughness(at);
     return m;
 }
 
