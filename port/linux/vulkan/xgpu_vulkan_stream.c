@@ -5760,11 +5760,28 @@ static void stream_hdr_sdr_curve(void *context, uint32_t curve)
 	xgpu_vulkan_hdr_sdr_curve((int)curve);
 }
 
+/* HALO_HDR_MODE_SHOWN=faithful (checking: the workbench's answer key): a
+recording's Punchy view shown Faithful, the light as it is under white, so
+a classic recording made with display.hdr_mode "punchy" compares with the
+light pass's without Punchy's lift; else the recording's mode */
+static int hdr_mode_shown(int mode)
+{
+	static int faithful = -1;
+
+	if (faithful < 0)
+	{
+		const char *given = getenv("HALO_HDR_MODE_SHOWN");
+
+		faithful = given && !strcmp(given, "faithful");
+	}
+	return faithful && mode == XGPU_HDR_MODE_PUNCHY ? XGPU_HDR_MODE_FAITHFUL : mode;
+}
+
 static void stream_hdr(void *context, const struct xgpu_stream_hdr *record)
 {
 	(void)context;
 	stream.hdr_active = record->active != 0 && stream.capabilities.color_read;
-	xgpu_vulkan_hdr_state(stream.hdr_active, (int)record->mode, (int)record->paper_white_nits,
+	xgpu_vulkan_hdr_state(stream.hdr_active, hdr_mode_shown((int)record->mode), (int)record->paper_white_nits,
 		(int)record->paper_white, (int)record->ui_nits);
 	/* (the tone map's pipeline for the back buffer's pass, made as HDR is
 	chosen, not in the middle of a frame) */
