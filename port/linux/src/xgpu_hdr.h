@@ -313,18 +313,24 @@ shows) is
   that standard's, 1 (XGPU_HDR_CAMERA_EXPOSURE): no scene metering, no eye
   adaptation, no contrast curve. The light's power is the tags'
   (lt_light_colour.h), and nothing here changes it.
-- rolled off: each channel under Punchy's shoulder (identity to
-  XGPU_HDR_PUNCHY_KNEE of the peak, at most paper white; rising toward the
-  peak, never reaching it), so that the flashlight's pool, an explosion's
-  core and the sun on the sand keep their detail on an SDR display (a peak
-  of 1: white from 0.75 up rolled off, white itself at 0.875) and reach for
-  the peak on an HDR one, each channel apart, so that a core of light goes
-  white-hot as the original's clip has it.
+- tone mapped by a published operator, none of its numbers ours
+  (xgpu_hdr.c's hdr_camera): on an SDR frame Khronos PBR Neutral (Khronos
+  3D Formats Working Group, 2024: made for reference white 1.0, base colours
+  exact below its start, its shoulder keeping hue; its toe and start derived
+  from PBR's Fresnel floor of 0.04, which our materials do not have, so with
+  their floor, 0: no toe, compression from 0.8); on an HDR one Gran
+  Turismo 7's (Polyphony Digital, SIGGRAPH 2025's Physically Based Shading
+  course; port/third_party/gt7_tone_mapping), ICtCp, toward the display's
+  peak in nits with paper white's nits as the light's 1 (its framebuffer
+  1.0 100 cd/m^2), and below its published range (a target under 250
+  cd/m^2) the SDR one.
 The HUD is drawn after it, over the tone mapped view, and the encoding
 then shows the frame for the display as it shows every frame. The
 upscalers are told the same exposure, 1 (DLSS's no exposure texture and
 pre-exposure 1, openh1_dlss.c; FSR's default exposure, xgpu_vulkan_fsr.c). */
 #define XGPU_HDR_CAMERA_EXPOSURE 1.0f
+/* (an SDR frame's paper white: BT.1886's reference white, cd/m^2) */
+#define XGPU_HDR_CAMERA_WHITE_NITS 100.0f
 
 /* the display's encodings (xgpu_hdr_frame.output) */
 enum
@@ -662,19 +668,6 @@ static inline void xgpu_hdr_tone_map_full(float rgb[3], int mode, float peak, fl
 static inline void xgpu_hdr_tone_map(float rgb[3], int mode, float peak)
 {
 	xgpu_hdr_tone_map_full(rgb, mode, peak, 0.0f);
-}
-
-/* the camera's tone map of one pixel's colour (XGPU_HDR_MODE_CAMERA,
-above), in place: the standard's exposure, then the shoulder; the peak and
-the full-frame peak as the tone map's */
-static inline void xgpu_hdr_camera(float rgb[3], float peak, float full_frame)
-{
-	float knee = fminf(1.0f, XGPU_HDR_PUNCHY_KNEE * peak);
-	int channel;
-
-	for (channel = 0; channel < 3; channel++)
-		rgb[channel] = xgpu_hdr_encoded(xgpu_hdr_highlight(xgpu_hdr_linear(rgb[channel] < 0.0f ? 0.0f : rgb[channel]) *
-			XGPU_HDR_CAMERA_EXPOSURE, knee, peak, full_frame));
 }
 
 /* the display's black (#1122; xgpu_hdr_frame.black, the output's units):
