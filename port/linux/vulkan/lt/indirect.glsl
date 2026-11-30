@@ -1429,19 +1429,34 @@ vec4 grid_copy(ivec2 texel)
         texelFetch(reservoirs, texel - ivec2(GRID_WIDTH, 0), 0);
 }
 
+// The kernel's parts: the modes that light hits (GRID, BOUNCE, SPECULAR_RAY, CACHE_UPDATE) a kernel each,
+// e1_indirect_<part>.frag (LT_PART_GRID, LT_PART_BOUNCE, LT_PART_SPECULAR, LT_PART_CACHE), the rest e1_indirect.frag
+// (tools/vulkan_lt_shaders.py; xgpu_vulkan_lt_indirect.c's indirect_kernel picks a draw's by its flags, in main's
+// order). A hit's light (every list's RIS, the light tree, the materials) is the pass's heaviest code: one kernel
+// that held every mode was every mode's copy of it at once for the shader compiler, compiled again for each of its
+// pipelines (~/dev/rt2-compile-fix.md). A part's kernel is its mode alone; the others' bodies are not in it
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_CACHE)
+#define LT_PART
+#endif
+
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     int flags = pass.control.w;
+    result = vec4(0.0);
     if ((flags & TREE) != 0)
     {
+#ifndef LT_PART
         tree_main(pixel);
+#endif
         result = vec4(0.0);
         return;
     }
     if ((flags & GRID) != 0)
     {
+#ifdef LT_PART_GRID
         result = grid_main(pixel, bounce_history);
+#endif
         return;
     }
     if ((flags & GRID_COPY) != 0)
@@ -1451,6 +1466,7 @@ void main()
     }
     if ((flags & BOUNCE) != 0)
     {
+#ifdef LT_PART_BOUNCE
         vec3 p, n;
         uint owner;
         bool found;
@@ -1494,10 +1510,12 @@ void main()
             else
                 bounce_history = guide;
         }
+#endif
         return;
     }
     if ((flags & SPECULAR_RAY) != 0)
     {
+#ifdef LT_PART_SPECULAR
         result = specular_main(pixel);
         // (the guides: the direct specular, the indirect and its hit distance)
         if ((flags & GUIDES) != 0)
@@ -1505,6 +1523,7 @@ void main()
             bounce_history = guide_specular_direct;
             guide_2 = guide_specular_indirect;
         }
+#endif
         return;
     }
     if ((flags & SPEC_FINAL) != 0)
@@ -1525,7 +1544,11 @@ void main()
     {
         result = vec4(0.0);
         if ((flags & CACHE_UPDATE) != 0)
+        {
+#ifdef LT_PART_CACHE
             cache_update_main(pixel);
+#endif
+        }
         else if ((flags & CACHE_RESOLVE) != 0)
             cache_resolve_main(pixel);
         else if ((flags & CACHE_CLEAR) != 0)
