@@ -3015,6 +3015,7 @@ static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao
 	struct xgpu_vulkan_image *guide;
 	const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(inputs);
 	struct lt_params view = *params;
+	int show = lt.guide_show;
 
 	xgpu_vulkan_lt_guides_get(&guides);
 	if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
@@ -3029,12 +3030,16 @@ static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao
 		guide = guides.images[lt.guide_view];
 	if (!guide || (lt.guide_view < XGPU_VULKAN_LT_GUIDES && !(guides.valid & (1u << lt.guide_view))))
 		return;
+	/* (the bounce's guide at the lighting's resolution where ReSTIR GI
+	draws it, xgpu_vulkan_lt_indirect.c: its texels as they are) */
+	if (xgpu_vulkan_image_description(guide)->width >= size->width)
+		show &= ~LT_SHOW_HALF;
 	view.control[3] = LT_FINAL | LT_GUIDE_VIEW;
-	view.control[2] = LT_SHOW_RAW | (lt.guide_show & (LT_SHOW_HALF | LT_SHOW_ALPHA_GREY | LT_SHOW_ALPHA_ONE));
+	view.control[2] = LT_SHOW_RAW | (show & (LT_SHOW_HALF | LT_SHOW_ALPHA_GREY | LT_SHOW_ALPHA_ONE));
 	lt.guide_raw = lt_image(lt.guide_raw, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
 	if (lt.guide_raw)
 		lt_pass_draw(lt.guide_raw, rectangle, pass, &view, &lt.copy, inputs, guide, lt.previous, lt.guides, NULL);
-	view.control[2] = lt.guide_show;
+	view.control[2] = show;
 	lt_pass_draw(lt.final, rectangle, pass, &view, &lt.pass, inputs, guide, lt.previous, lt.guides, NULL);
 }
 

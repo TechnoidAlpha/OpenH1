@@ -9,6 +9,8 @@
 //   (hit_path: the radiance cache's there, by its coverage, else the path's next bounce). Out: rgb the
 //   irradiance's sample (a cosine sample's estimator: albedo x the hit's irradiance), a 1 + the block's light-id hash (block_hash: its four
 //   pixels' lights, whichever it traced) + 1024 x the block's pixel.
+// BOUNCE | RESTIR and COMBINE | RESTIR (the raw mode's, DLSS Ray Reconstruction's): ReSTIR GI at every pixel in place
+//   of the blocks and their upsampling (its section below).
 // SPECULAR_RAY (full resolution, the guides' specular mask's pixels): one GGX ray (Heitz's visible normals; the
 //   guides' roughness, else a fallback by owner); its hit lit live, as the primary view lights a pixel
 //   (reflection_radiance: its material's emission plus its albedo times its direct light and the cache's), faded
@@ -1488,6 +1490,361 @@ vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
     return weights > 0.0 ? sum / weights : vec3(0.0);
 }
 
+// ---------- ReSTIR GI (RESTIR: the bounce for DLSS Ray Reconstruction, at every pixel)
+//
+// Ouyang et al. 2021, "ReSTIR GI", and NVIDIA's RTXDI GI. A pixel's reservoir holds one bounce sample: the point x
+// a cosine ray from the pixel's surface met (its geometric normal toward the ray, its outgoing radiance L: hit_path's
+// whole path, which ends in the radiance cache's full radiance), or, lit live, a direction that left the scene (the
+// dome's L). Its unbiased contribution weight W, its confidence M, the light-id hash of its receiver.
+//
+// The integrand (the pass's units, irradiance over pi) at a receiver p (geometric normal n, shaded normal s) is
+// f(x) = L max(s.w, 0) [n.w > 0] cos_x / (pi d^2) in AREA measure on the sample points (w toward x, d its distance,
+// cos_x its normal's cosine toward p; a direction's: cos_x / d^2 = 1, solid angle). Reusing a sample at another
+// receiver keeps its point (the reconnection shift), the identity in area measure: the shift's Jacobian (Ouyang's
+// eq. 11, cos ratio x distance^2 ratio) is in the targets themselves. The target is p^(x) = lum(L) max(n.w, 0)
+// cos_x / (pi d^2) V(p, x): the geometric normal's cosine, so the samples a receiver can make (cosine rays about n)
+// and its target's support are the same set, and a target can be evaluated at a receiver of another pixel or frame
+// from its inputs alone; the bump map's cosine is in f.
+//
+// The bounce pass (BOUNCE | RESTIR, the whole window): the pixel's new sample (RIS over the candidates master's
+// reset rule gives a pixel: BOUNCE_LIVE_FIRST / 4 and BOUNCE_FIRST / 4 where the history starts again, else 1;
+// each candidate's weight lum(L) / candidates, its target over its density), then the temporal reuse: the reservoir
+// the frame before kept where this surface was (lt/e1.frag's reproject, permuted as the direct light's is:
+// permuted_before), its confidence at most M_CAP less the new one's, merged by pairwise MIS. Out: the reservoir
+// (result and the second output); the temporal one is the next frame's history, the spatial reuse never is.
+// The spatial pass (COMBINE | RESTIR): the pixel's reservoir and DI_NEIGHBOURS neighbours' within DI_REACH pixels
+// on a like surface (the unified direct light's rule), merged by pairwise MIS; f W added to the direct light's sample.
+//
+// Pairwise MIS (Bitterli 2022, with confidence weights): the canonical reservoir c (the pixel's own) against each
+// other reservoir i (k of them) as a pair, c's confidence split among the pairs (M_c / k), the pairs weighted by
+// lambda_i = (M_i + M_c / k) / (M_c + sum M_j). For i's sample, m_i = lambda_i M_i p^_i / (M_i p^_i + M_c / k p^_c),
+// for c's, m_c = sum_i lambda_i (M_c / k) p^_c / (M_i p^_i + M_c / k p^_c): they sum to 1 at every sample, and the
+// targets carry visibility both ways (a ray from each receiver to the other's sample), so a domain that cannot see
+// a sample never takes a share of it (the bias the unshadowed weights give: light lost in shade). A reservoir's own
+// sample is seen from its own receiver (it was traced from there, or chosen with its visibility), so p^ there takes
+// no ray. A history whose receiver's light-id hash differs (a light came or went: master's bounce-history rule, the
+// receiver's, never the sample's) is not taken. The weapon's pixels (their rays from the eye) take their own sample
+// alone, in solid angle.
+
+#define RESTIR 32
+#define RESTIR_PI 3.14159265
+
+struct GiReservoir
+{
+    vec3 x, normal, light;
+    float w, m;
+    bool sky;
+    uint hash;
+};
+
+// an octahedral unit vector's coordinates (unfold's inverse)
+vec2 gi_fold(vec3 v)
+{
+    v /= abs(v.x) + abs(v.y) + abs(v.z);
+    vec2 e = v.xy;
+    if (v.z < 0.0)
+        e = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return e;
+}
+
+// two halves in one float's bits: high a finite half in [1, 2^15) (so the float is finite and normal: its exponent
+// bits are high's), low any half's bits
+float gi_pack(float high, float low)
+{
+    return uintBitsToFloat(packHalf2x16(vec2(low, high)));
+}
+
+vec2 gi_unpack(float f)
+{
+    return unpackHalf2x16(floatBitsToUint(f)).yx;
+}
+
+// its two texels: a (x, W) and b (the normal's octahedral coordinates + 2 with L's r and g, M + 1 with L's b, the
+// receiver's hash + 1024 for a direction)
+vec4 gi_write_a(GiReservoir r)
+{
+    return vec4(r.x, r.w);
+}
+
+vec4 gi_write_b(GiReservoir r)
+{
+    vec2 o = r.sky ? vec2(0.0) : gi_fold(r.normal);
+    return vec4(gi_pack(o.x + 2.0, r.light.r), gi_pack(o.y + 2.0, r.light.g), gi_pack(r.m + 1.0, r.light.b),
+        float(r.hash) + (r.sky ? 1024.0 : 0.0));
+}
+
+GiReservoir gi_read(vec4 a, vec4 b)
+{
+    GiReservoir r;
+    vec2 u = gi_unpack(b.x), v = gi_unpack(b.y), m = gi_unpack(b.z);
+    r.x = a.xyz;
+    r.w = a.w;
+    r.light = vec3(u.y, v.y, m.y);
+    r.m = m.x - 1.0;
+    r.sky = b.w >= 1024.0;
+    r.hash = uint(b.w) & 1023u;
+    r.normal = r.sky ? vec3(0.0) : unfold(vec2(u.x, v.x) - 2.0);
+    if (!(r.m > 0.0) || any(isnan(r.light)) || isnan(r.w))
+    {
+        r.m = 0.0;
+        r.w = 0.0;
+    }
+    return r;
+}
+
+GiReservoir gi_none(uint hash)
+{
+    return GiReservoir(vec3(0.0), vec3(0.0, 0.0, 1.0), vec3(0.0), 0.0, 0.0, false, hash);
+}
+
+// the sample seen from p: its direction w, distance d, and the area measure's factor cos_x / d^2 (1 for a
+// direction); false where its surface faces away from p
+bool gi_geometry(GiReservoir r, vec3 p, out vec3 w, out float d, out float g)
+{
+    if (r.sky)
+    {
+        w = r.x;
+        d = GUIDE_FAR;
+        g = 1.0;
+        return true;
+    }
+    vec3 v = r.x - p;
+    float d2 = dot(v, v);
+    d = sqrt(d2);
+    w = v / max(d, 1.0e-20);
+    float c = -dot(r.normal, w);
+    g = c > 0.0 && d2 > 0.0 ? c / d2 : 0.0;
+    return g > 0.0;
+}
+
+// the target at a receiver (p, geometric normal n), unshadowed
+float gi_target(GiReservoir r, vec3 p, vec3 n)
+{
+    vec3 w;
+    float d, g;
+    if (!gi_geometry(r, p, w, d, g))
+        return 0.0;
+    return luminance_of(r.light) * max(dot(n, w), 0.0) * g * (1.0 / RESTIR_PI);
+}
+
+// whether the sample is seen from the receiver (p, n, its owner's instance left out): a ray to a point lifted off
+// its surface toward p, or along a direction out of the scene (SUN_REACH, as the bounce's rays that find the dome)
+float gi_visible(GiReservoir r, vec3 p, vec3 n, uint owner)
+{
+    vec3 origin = ray_origin(p, n);
+    if (r.sky)
+        return visible_from(origin, r.x, SUN_REACH, int(owner), owner, owner, MASK_AO);
+    vec3 end = r.x + r.normal * ray_lift(r.x), v = end - origin;
+    float t = length(v);
+    return t > 0.0 ? visible_from(origin, v / t, t, int(owner), owner, owner, MASK_AO) : 0.0;
+}
+
+// the target with its visibility (the ray only where the rest is not 0)
+float gi_target_seen(GiReservoir r, vec3 p, vec3 n, uint owner)
+{
+    float t = gi_target(r, p, n);
+    return t > 0.0 ? t * gi_visible(r, p, n, owner) : 0.0;
+}
+
+// pairwise MIS's streaming state: the reservoir being drawn, its weights' sum, its pick's target at the canonical
+// receiver, the canonical sample's weight's sum (m_c), the confidences
+struct GiMerge
+{
+    GiReservoir pick;
+    float w_sum, pick_target, m_c, m_total, m_share;
+};
+
+void gi_stream(inout GiMerge s, GiReservoir r, float w, float target, inout uint h)
+{
+    if (!(w > 0.0))
+        return;
+    s.w_sum += w;
+    if (random(h) * s.w_sum < w)
+    {
+        s.pick = r;
+        s.pick_target = target;
+    }
+}
+
+// one pair: the canonical reservoir c (its receiver p, n, owner; its own target c_own) against r_i at its receiver
+// (pi, ni, oi)
+void gi_pair(inout GiMerge s, GiReservoir c, float c_own, vec3 p, vec3 n, uint owner, GiReservoir r_i, vec3 pi,
+    vec3 ni, uint oi, inout uint h)
+{
+    float lambda = (r_i.m + s.m_share) / s.m_total;
+    if (c_own > 0.0)
+    {
+        float there = gi_target_seen(c, pi, ni, oi), whole = r_i.m * there + s.m_share * c_own;
+        s.m_c += whole > 0.0 ? lambda * s.m_share * c_own / whole : 0.0;
+    }
+    if (!(r_i.w > 0.0))
+        return;
+    float own = gi_target(r_i, pi, ni), here = gi_target_seen(r_i, p, n, owner);
+    float whole = r_i.m * own + s.m_share * here;
+    float m_i = whole > 0.0 ? lambda * r_i.m * own / whole : 0.0;
+    gi_stream(s, r_i, m_i * here * r_i.w, here, h);
+}
+
+// the merge's reservoir: the canonical sample streamed last (its share m_c, all of it where no pair was taken)
+GiReservoir gi_merged(inout GiMerge s, GiReservoir c, float c_own, int pairs, inout uint h)
+{
+    gi_stream(s, c, (pairs > 0 ? s.m_c : 1.0) * c_own * c.w, c_own, h);
+    GiReservoir r = s.pick;
+    r.m = s.m_total;
+    r.w = s.pick_target > 0.0 ? s.w_sum / s.pick_target : 0.0;
+    r.hash = c.hash;
+    return r;
+}
+
+GiMerge gi_merge_begin(GiReservoir c, float others, int pairs)
+{
+    GiMerge s;
+    s.pick = gi_none(c.hash);
+    s.pick.m = 0.0;
+    s.w_sum = s.pick_target = s.m_c = 0.0;
+    s.m_total = c.m + others;
+    s.m_share = pairs > 0 ? c.m / float(pairs) : c.m;
+    return s;
+}
+
+// f W at a receiver (p, n, shaded s): the reservoir's estimate of its irradiance over pi
+vec3 gi_estimate(GiReservoir r, vec3 p, vec3 n, vec3 shaded, out float distance)
+{
+    vec3 w;
+    float g;
+    distance = 0.0;
+    if (!(r.w > 0.0) || !gi_geometry(r, p, w, distance, g) || dot(n, w) <= 0.0)
+        return vec3(0.0);
+    vec3 e = r.light * (max(dot(shaded, w), 0.0) * g * (1.0 / RESTIR_PI) * r.w);
+    return any(isnan(e)) || any(isinf(e)) ? vec3(0.0) : e;
+}
+
+// the receiver's light-id hash (block_hash's, a pixel's)
+uint gi_hash(vec3 p, vec3 n)
+{
+    return lights_hash(cell_lights(p + n * 0.02));
+}
+
+// BOUNCE | RESTIR: the pixel's new sample, merged with its history. Out: the reservoir's a and b (b in the second
+// output); found false where the pixel has no surface
+vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
+{
+    vec3 p, n, shaded;
+    uint owner;
+    b = vec4(0.0);
+    if (!surface_at(pixel, p, n, shaded, owner))
+        return vec4(0.0);
+    bool live = real_sky(), weapon = first_person(owner);
+    int candidates = (pass.control.w & RESET) != 0 ? (live ? BOUNCE_LIVE_FIRST : BOUNCE_FIRST) / 4 : 1;
+    vec3 origin = weapon ? pass.camera[0].xyz : ray_origin(p, n);
+    uint h = seed(pixel, 11u), hash = gi_hash(p, n);
+    GiReservoir c = gi_none(hash);
+    c.m = float(candidates);
+    float w_sum = 0.0, c_target = 0.0;
+    for (int k = 0; k < candidates; k++)
+    {
+        // (a cosine ray about the geometric normal: the target's own cosine)
+        vec3 d = cosine_direction(n, stratified(pixel, 5.0 + 17.0 * float(k)));
+        Hit hit;
+        vec3 light = hit_path(origin, d, live ? SUN_REACH : BOUNCE_REACH, int(owner),
+            vec2(pixel_wide(p), lobe_spread(max(dot(d, n), 0.0) / RESTIR_PI, float(candidates))), false, true, pixel,
+            6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
+        GiReservoir s = gi_none(hash);
+        s.light = light;
+        if (hit.hit && hit.attributes && !weapon)
+        {
+            s.x = hit.p;
+            s.normal = hit.n;
+        }
+        else if (!hit.hit || weapon)
+        {
+            // (a direction: a ray that left the scene, or the weapon's, whose samples are its own alone)
+            s.x = d;
+            s.sky = true;
+        }
+        else
+            continue;
+        // (its weight, its target over its density (cosine about n, in the target's measure): lum(L))
+        float w = luminance_of(light) / float(candidates);
+        if (!(w > 0.0) || isinf(w))
+            continue;
+        w_sum += w;
+        if (random(h) * w_sum < w)
+        {
+            c = s;
+            c_target = weapon ? luminance_of(light) * max(dot(n, d), 0.0) / RESTIR_PI : gi_target(s, p, n);
+        }
+    }
+    c.m = float(candidates);
+    c.hash = hash;
+    c.w = c_target > 0.0 ? w_sum / c_target : 0.0;
+    // (the history: the reservoir the frame before kept where this surface was, the weapon's never)
+    ivec2 q;
+    if ((pass.control.w & RESET) == 0 && !weapon && reproject(p, n, owner, q))
+    {
+        q = permuted_before(q, p, n, owner, 12u);
+        GiReservoir before = gi_read(texelFetch(history_image, q, 0), texelFetch(reservoirs, q, 0));
+        if (before.m > 0.0 && before.hash == hash)
+        {
+            uvec4 words = texelFetch(previous_inputs, q, 0);
+            vec3 pq = previous_pixel_point(q, words), nq = unfold(unpackSnorm2x16(words.x));
+            before.m = min(before.m, max(M_CAP - c.m, 0.0));
+            if (before.m > 0.0)
+            {
+                GiMerge s = gi_merge_begin(c, before.m, 1);
+                gi_pair(s, c, c_target, p, n, owner, before, pq, nq, owner, h);
+                c = gi_merged(s, c, c_target, 1, h);
+            }
+        }
+    }
+    b = gi_write_b(c);
+    return gi_write_a(c);
+}
+
+// COMBINE | RESTIR: the pixel's reservoir merged with its neighbours', its estimate (rgb) and its sample's distance
+vec4 restir_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner)
+{
+    GiReservoir c = gi_read(texelFetch(reservoirs, pixel, 0), texelFetch(light_table, pixel, 0));
+    float distance;
+    if (first_person(owner) || c.m <= 0.0)
+    {
+        if (first_person(owner) && c.w > 0.0 && dot(n, c.x) > 0.0)
+            return vec4(c.light * (max(dot(shaded, c.x), 0.0) / RESTIR_PI * c.w), GUIDE_FAR);
+        return vec4(0.0, 0.0, 0.0, GUIDE_FAR);
+    }
+    uint h = seed(pixel, 13u);
+    float c_own = c.w > 0.0 ? gi_target(c, p, n) : 0.0, others = 0.0, depth = length(p - pass.camera[0].xyz);
+    GiReservoir rs[DI_NEIGHBOURS];
+    vec3 ps[DI_NEIGHBOURS], ns[DI_NEIGHBOURS];
+    int pairs = 0;
+    for (int j = 0; j < DI_NEIGHBOURS; j++)
+    {
+        float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * (DI_REACH - 2.0);
+        ivec2 at = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
+        if (any(lessThan(at, pass.corners.xy)) || any(greaterThanEqual(at, pass.corners.zw)))
+            continue;
+        uvec4 there = texelFetch(inputs, at, 0);
+        vec3 there_n = unfold(unpackSnorm2x16(there.x));
+        if ((there.y & INPUT_PRESENT) == 0u || there.w != owner || dot(there_n, n) < 0.9 ||
+            abs(uintBitsToFloat(there.z) - depth) > 0.1 * depth)
+            continue;
+        GiReservoir r = gi_read(texelFetch(reservoirs, at, 0), texelFetch(light_table, at, 0));
+        if (r.m <= 0.0)
+            continue;
+        rs[pairs] = r;
+        ps[pairs] = pixel_point(at, there);
+        ns[pairs] = there_n;
+        others += r.m;
+        pairs++;
+    }
+    GiMerge s = gi_merge_begin(c, others, pairs);
+    for (int j = 0; j < pairs; j++)
+        gi_pair(s, c, c_own, p, n, owner, rs[j], ps[j], ns[j], owner, h);
+    GiReservoir r = gi_merged(s, c, c_own, pairs, h);
+    vec3 e = gi_estimate(r, p, n, shaded, distance);
+    return vec4(e, r.w > 0.0 ? distance : GUIDE_FAR);
+}
+
 // ---------- the light grid (GRID, GRID_COPY)
 
 // a cell's slice's view distance (along the eye's axis) at s slices from the near clip: near (far / near)^(s / D)
@@ -1721,6 +2078,12 @@ void main()
     if ((flags & BOUNCE) != 0)
     {
 #ifdef LT_PART_BOUNCE
+        // (ReSTIR GI's: the pixel's reservoir, its second texel the second output)
+        if ((flags & RESTIR) != 0)
+        {
+            result = restir_bounce_main(pixel, bounce_history);
+            return;
+        }
         vec3 p, n;
         uint owner;
         bool found;
@@ -1816,6 +2179,17 @@ void main()
     bool present = surface_at(pixel, p, n, shaded, owner);
     if ((flags & COMBINE) != 0)
     {
+        if ((flags & RESTIR) != 0)
+        {
+            // (ReSTIR GI's spatial reuse: the pixel's own estimate added to the direct light's sample; the guide its
+            // estimate and its sample's distance)
+            vec4 direct = texelFetch(history_image, pixel, 0);
+            vec4 e = present ? restir_spatial(pixel, p, n, shaded, owner) : vec4(0.0);
+            result = vec4(((flags & INDIRECT_ONLY) != 0 ? vec3(0.0) : direct.rgb) + e.rgb, direct.a);
+            if ((flags & GUIDES) != 0)
+                bounce_history = e;
+            return;
+        }
         if ((flags & ACCUMULATE) == 0)
         {
             vec4 direct = texelFetch(history_image, pixel, 0);
