@@ -3113,16 +3113,17 @@ void rasterizer_transparent_geometry_group_draw(
 										_shader_type_transparent_glass);
 							short reflection_type = glass->reflection_type;
 							long result;
-							/* port: with the ray-traced lighting no mirror's
-							window is drawn (render.c): the level's dynamic
-							mirror glass is drawn as other glass, its
-							reflection a cube map lookup whose texel is the
-							pass's traced reflection at the pixel
-							(HALO_RT_REFLECTION_DYNAMIC_MIRROR), the glass's
-							cube map where the rays leave the scene */
+							/* port: with the ray-traced lighting every glass's
+							reflection is its own mirror ray, traced from its
+							surface (HALO_RT_REFLECTION_GLASS), the level's
+							and an object's alike, a miss's as the opaque
+							reflections' misses; no mirror's window is drawn
+							(render.c), so a dynamic mirror's glass is drawn
+							as other glass, its reflection a cube map lookup
+							whose texel is that ray's */
+							boolean traced = lt_lights_pass_on();
 							boolean traced_mirror = reflection_type ==
-								_shader_transparent_glass_reflection_type_dynamic_mirror &&
-								!group->node_matrices && lt_lights_pass_on();
+								_shader_transparent_glass_reflection_type_dynamic_mirror && traced;
 
 							if (traced_mirror)
 							{
@@ -3439,8 +3440,9 @@ void rasterizer_transparent_geometry_group_draw(
 								/* port: display.rt_reflections: the reflection's cube
 								map (texture 3) traced, the level's glass (its vertices
 								in the world; not a dynamic mirror's target:
-								port/linux/src/d3d8_device.c) */
-								halo_rt_reflection(traced_mirror ? HALO_RT_REFLECTION_DYNAMIC_MIRROR :
+								port/linux/src/d3d8_device.c); with the ray-traced
+								lighting, every glass's own mirror ray */
+								halo_rt_reflection(traced ? HALO_RT_REFLECTION_GLASS :
 									!group->node_matrices &&
 									reflection_type != _shader_transparent_glass_reflection_type_dynamic_mirror ?
 									HALO_RT_REFLECTION_MIRROR : HALO_RT_REFLECTION_NONE);

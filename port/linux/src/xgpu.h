@@ -220,16 +220,19 @@ lighting's world position). Without the bits the draw is as it was */
 /* (water: level, so a ray its waves turn below the horizon would meet the
 water itself, and keeps the cube map's lower half, as the game drew it) */
 #define XGPU_RT_REFLECTION_WATER 4u
-/* (the level's dynamic mirror glass with the ray-traced lighting, drawn in
-the place of the mirror's window: its texel the pass's traced reflection
-at the pixel, xgpu_spirv.c's lt_reflection_traced) */
-#define XGPU_RT_REFLECTION_DYNAMIC_MIRROR 5u
+/* (glass with the ray-traced lighting, the level's and an object's, a
+dynamic mirror's among them (no mirror's window is drawn): its texel its
+own mirror ray's, traced from its own surface just before it is drawn,
+xgpu_spirv.c's glass_layer_words, lt/indirect.glsl's GLASS; the level's
+glass of a recording made before this class, MIRROR, the same with the
+pass on) */
+#define XGPU_RT_REFLECTION_GLASS 5u
 #define XGPU_RT_REFLECTION_OF(texture_modes) \
 	(((unsigned long)(texture_modes) & XGPU_TEXTURE_MODES_RT_REFLECTION) >> XGPU_TEXTURE_MODES_RT_REFLECTION_SHIFT)
 /* (its class's vertices are in the world) */
 #define XGPU_RT_REFLECTION_WORLD_VERTICES(reflection) \
 	((reflection) == XGPU_RT_REFLECTION_STRUCTURE || (reflection) == XGPU_RT_REFLECTION_MIRROR || \
-	(reflection) == XGPU_RT_REFLECTION_WATER || (reflection) == XGPU_RT_REFLECTION_DYNAMIC_MIRROR)
+	(reflection) == XGPU_RT_REFLECTION_WATER)
 /* (the stages' own bits) */
 #define XGPU_TEXTURE_MODES_STAGES 0x000fffffu
 /* display.soft_particles: a first-person weapon's effect drawn over the

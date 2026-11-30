@@ -61,6 +61,7 @@ its swapchain.
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt_indirect.h"
 #include "xgpu_vulkan_denoise.h" /* (xgpu_vulkan_lt_kernel: the material pass) */
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
@@ -618,6 +619,31 @@ static struct
 	uint32_t (*counted)[4];
 } material = { .check = -1 };
 
+/* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS), with
+the light pass: a glass draw's reflection is its own mirror ray's, traced
+from its own surface, not the pass's reflection of the opaque surface
+behind it. Just before each such draw (glass_trace): its layer's variant
+(xgpu_spirv_options' glass_layer: the same draw, its vertex program, depth
+test and coverage, into layer, RGBA32Uint, cleared first: its world point
+and the vector texture 3 is looked up by) over the window's depth; the
+pass's kernel's mirror rays from it (xgpu_vulkan_lt_indirect_glass,
+lt/indirect.glsl's GLASS) into light (RGBA16F, the window's size), which the
+occlusion sets name (xgpu_vulkan_lt_glass_set); then the draw, whose
+reflection stage reads light at its pixel (xgpu_spirv.c's
+lt_reflection_texel). The layer's variant's entries and definitions (each
+pipeline's, made with the map's preparation), the one being drawn
+(draw_pipeline) and made (pipeline_shaders); the pre-pass's window corners
+(the kernel's) */
+static struct
+{
+	struct stream_pipeline *entries;
+	struct xgpu_stream_pipeline_define *definitions;
+	struct stream_pipeline *drawing;
+	int making, said;
+	struct xgpu_vulkan_image *layer, *light;
+	int32_t corners[4];
+} glass;
+
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
 has come (the previous registers kept from then on); a window's objects
 drawing their motion (objects) into the objects' image (RGBA32F: the
@@ -1035,6 +1061,12 @@ static void targets_bind(void)
 	if (prepass.active)
 	{
 		xgpu_vulkan_set_target_views(material.bound ? material.targets[0] : prepass.inputs, prepass.depth, 0, 1);
+		return;
+	}
+	/* (forward glass's layer, its variant drawn: glass_trace) */
+	if (glass.drawing && glass.layer && !stream.preparing)
+	{
+		xgpu_vulkan_set_target_views(glass.layer, depth_image, 0, 1);
 		return;
 	}
 
@@ -1865,21 +1897,30 @@ world position: its lighting's, or (the level's surfaces, their vertices in
 the world) its position as it is (world_position_input); else 0, the cube
 map */
 static uint8_t rt_reflection_of(const struct xgpu_stream_pipeline_key *key,
-	const struct nv2a_vertex_lighting *lighting, BOOL *world_position_input)
+	const struct nv2a_vertex_lighting *lighting, BOOL *world_position_input, BOOL *world_position_projected)
 {
 	unsigned long reflection = XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
 	unsigned long stage3 = (key->pixel.texture_modes >> 15) & 0x1f;
 
-	*world_position_input = FALSE;
+	*world_position_input = *world_position_projected = FALSE;
 	if (!reflection || !stream.capabilities.ray_queries || key->immediate || key->views != XGPU_MULTIVIEW_NONE ||
 		(stage3 != 0x03 && stage3 != 0x0c && stage3 != 0x12))
 		return 0;
 	if (xgpu_spirv_vertex_world_position(lighting))
 		return (uint8_t)reflection;
-	if (!XGPU_RT_REFLECTION_WORLD_VERTICES(reflection))
-		return 0;
-	*world_position_input = TRUE;
-	return (uint8_t)reflection;
+	if (XGPU_RT_REFLECTION_WORLD_VERTICES(reflection))
+	{
+		*world_position_input = TRUE;
+		return (uint8_t)reflection;
+	}
+	/* (glass, the level's or an object's: the point its program projects,
+	the world's) */
+	if (reflection == XGPU_RT_REFLECTION_GLASS)
+	{
+		*world_position_projected = TRUE;
+		return (uint8_t)reflection;
+	}
+	return 0;
 }
 
 /* M6: a pipeline lit by the light grid in its light input's place said
@@ -1976,7 +2017,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	/* (and, where the device's reads are not in rasterization order, its
 	own triangles over the same pixel ordered by the interlock: interlocked) */
 	entry->interlocked = 0;
-	if (interlocked(definition))
+	if (interlocked(definition) && !glass.making)
 	{
 		options.interlock = options.input_samples > 1 && stream.capabilities.sample_interlock ?
 			XGPU_SPIRV_INTERLOCK_SAMPLE : XGPU_SPIRV_INTERLOCK_PIXEL;
@@ -1992,7 +2033,10 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	/* (the light-transport pass: its surfaces and twins, its light model) */
 	options.light_transport = variant->light_transport;
 	/* (display.rt_reflections: rt_reflection_of) */
-	entry->rt_reflection = rt_reflection_of(key, lighting, &options.world_position_input);
+	entry->rt_reflection = rt_reflection_of(key, lighting, &options.world_position_input,
+		&options.world_position_projected);
+	/* (forward glass's layer's variant: glass_trace) */
+	options.glass_layer = glass.making != 0;
 	program = malloc(sizeof(*program));
 	if (!program)
 		return 0;
@@ -2052,7 +2096,8 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	{
 		snprintf(name, sizeof(name), "ps_%08x_%02x%02x%02x%02x_fovea%u_effect%u%u%s", bytes_hash(&definition->pixel_program,
 			sizeof(definition->pixel_program)), options.border[0], options.border[1], options.border[2], options.border[3],
-			variant->foveated, (unsigned)options.effect, (unsigned)options.effect_fade, options.motion ? "_motion" : "");
+			variant->foveated, (unsigned)options.effect, (unsigned)options.effect_fade, options.motion ? "_motion" :
+			options.glass_layer ? "_glass" : "");
 		shader_dump(name, &module);
 		entry->pixel_shader = xgpu_vulkan_shader(module.words, module.count);
 		free(module.words);
@@ -2910,7 +2955,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	that write it with their variant's shaders, the rest through it) */
 	motion_drawn = draw_motion_drawn();
 	motion_writes = motion_drawn && motion_writer(stream.definition) && motion_tables();
-	entry = material.check_drawing ? material.check_drawing : material.drawing ? material.drawing :
+	entry = glass.drawing ? glass.drawing : material.check_drawing ? material.check_drawing :
+		material.drawing ? material.drawing :
 		prepass.drawing ? prepass.drawing :
 		motion_writes ? &motion.entries[stream.pipeline_id] : &stream.pipelines[stream.pipeline_id];
 	variant_current(&stream.definition->key, &variant);
@@ -3051,6 +3097,19 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.depth_function = XGPU_COMPARE_EQUAL;
 		pipeline.depth_write = 0;
 		pipeline.stencil_test = 0;
+		pipeline.motion_format = 0;
+		pipeline.motion_mask = 0;
+	}
+	/* (forward glass's layer: its words, unblended, over the window's depth
+	as the draw tests it, nothing written but the layer: glass_trace) */
+	else if (glass.drawing)
+	{
+		pipeline.color_format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+		pipeline.color_read = pipeline.color_store = 0;
+		pipeline.blend = 0;
+		pipeline.color_mask = 15;
+		pipeline.depth_write = 0;
+		pipeline.stencil_write_mask = 0;
 		pipeline.motion_format = 0;
 		pipeline.motion_mask = 0;
 	}
@@ -3615,6 +3674,152 @@ static int compose_prepare(const struct draw_input *input)
 	return material_preparing() && material_model_drawn(definition);
 }
 
+static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+	uint32_t height);
+
+/* forward glass (the struct glass above): whether the draw being drawn is
+glass whose reflection is its own (its key's class: GLASS, or MIRROR, the
+level's glass of a recording made before that class), with the light pass
+on */
+static int glass_draw(void)
+{
+	unsigned long reflection;
+
+	if (!xgpu_vulkan_lt_mode() || !stream.definition || !stream.capabilities.ray_queries ||
+		stream.definition->key.views != XGPU_MULTIVIEW_NONE)
+		return 0;
+	reflection = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
+	return reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR;
+}
+
+/* a glass draw's layer's variant drawn (or, a map prepared, made) with
+the draw's own state, its entry the layer's (made again where its pipeline
+id's definition changed) */
+static int glass_layer_draw(const struct draw_input *input)
+{
+	uint32_t id = stream.pipeline_id;
+
+	if (!glass.entries)
+	{
+		glass.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*glass.entries));
+		glass.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*glass.definitions));
+		if (!glass.entries || !glass.definitions)
+		{
+			free(glass.entries);
+			free(glass.definitions);
+			glass.entries = NULL;
+			glass.definitions = NULL;
+			return 0;
+		}
+	}
+	if (!id || id >= XGPU_STREAM_PIPELINES)
+		return 0;
+	if (memcmp(&glass.definitions[id], stream.definition, sizeof(*stream.definition)))
+	{
+		glass.definitions[id] = *stream.definition;
+		memset(&glass.entries[id], 0, sizeof(glass.entries[id]));
+	}
+	glass.drawing = &glass.entries[id];
+	glass.making = 1;
+	/* (made now and waited for where the preparation left it out: never a
+	glass whose layer is missing) */
+	stream.world_now = !stream.preparing;
+	(void)draw_pipeline(input, 0);
+	stream.world_now = 0;
+	glass.making = 0;
+	glass.drawing = NULL;
+	return glass.entries[id].state == XGPU_STREAM_PIPELINE_MADE;
+}
+
+/* Just before a glass draw (the struct glass above): its layer drawn, its
+mirror rays traced into the light its reflection reads, by this frame's
+pass (xgpu_vulkan_lt_indirect_glass_ready: drawn since the frame's pre-pass
+began). A map prepared: its layer's variant made with the rest. Where the
+rays cannot be traced (no pass this frame, no single-sampled window depth,
+the layer's variant or the kernel not made), an error that fails the run
+(xgpu_vulkan_fail), the light cleared: never another draw's rays, never a
+cube map in the rays' place */
+static void glass_trace(const struct draw_input *input)
+{
+	struct stream_target *depth;
+	struct xgpu_vulkan_image *color;
+	const struct xgpu_vulkan_image_description *size;
+	static const float zero[4];
+	int32_t whole[1][4], rectangle[4];
+	const char *why = NULL;
+	int axis;
+
+	if (!glass_draw())
+		return;
+	if (stream.preparing)
+	{
+		(void)glass_layer_draw(input);
+		return;
+	}
+	color = target_image(stream.color);
+	depth = target_get(stream.depth);
+	if (!color)
+		return;
+	size = xgpu_vulkan_image_description(color);
+	whole[0][0] = whole[0][1] = 0;
+	whole[0][2] = (int32_t)size->width;
+	whole[0][3] = (int32_t)size->height;
+	if (!glass.light || xgpu_vulkan_image_description(glass.light)->width != size->width ||
+		xgpu_vulkan_image_description(glass.light)->height != size->height)
+	{
+		/* (never one the sets still name) */
+		xgpu_vulkan_lt_glass_set(NULL);
+		glass.layer = prepass_image(glass.layer, XGPU_VULKAN_FORMAT_RGBA32_UINT, size->width, size->height);
+		glass.light = prepass_image(glass.light, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
+	}
+	if (!glass.layer || !glass.light)
+	{
+		xgpu_vulkan_fail("forward glass: its layer's or light's image cannot be made");
+		return;
+	}
+	xgpu_vulkan_lt_glass_set(glass.light);
+	/* (the pass's window corners, within the window) */
+	for (axis = 0; axis < 2; axis++)
+	{
+		int32_t extent = whole[0][axis + 2];
+
+		rectangle[axis] = glass.corners[axis] < 0 ? 0 : glass.corners[axis] > extent ? extent : glass.corners[axis];
+		rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
+			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
+	}
+	if (!xgpu_vulkan_lt_indirect_glass_ready())
+		why = "no light pass drawn this frame";
+	else if (!depth || !depth->image || depth->multisampled || stream.samples > 1 || stream.views > 1)
+		why = "no single-sampled window depth";
+	else if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		why = "an empty window";
+	if (!why)
+	{
+		xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
+			1.0f, 0);
+		if (!glass_layer_draw(input))
+			why = "its layer's variant could not be made";
+		else if (!xgpu_vulkan_lt_indirect_glass(glass.layer, glass.light, rectangle))
+			why = "the kernel's pipeline is not made";
+	}
+	if (why)
+	{
+		xgpu_vulkan_fail("forward glass: its own reflection not traced (pipeline %u): %s",
+			(unsigned)stream.pipeline_id, why);
+		xgpu_vulkan_set_target_views(glass.light, NULL, 0, 1);
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
+			1.0f, 0);
+	}
+	else if (!glass.said)
+	{
+		glass.said = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: forward glass: its reflection its own mirror ray, traced from its surface "
+			"(pipeline %u first)", (unsigned)stream.pipeline_id);
+	}
+	targets_bind();
+}
+
 /* a draw of the surfaces' walk, or another outside the pre-pass */
 static void draw_walk(const struct draw_input *input)
 {
@@ -3634,7 +3839,10 @@ static void draw_walk(const struct draw_input *input)
 	if (!stand_in || !definition || !world_definition(definition) || !stream.definitions[stand_in])
 	{
 		if (!compose_prepare(input))
+		{
+			glass_trace(input);
 			draw_pipeline(input, 0);
+		}
 		prepass_twin_prepare(input);
 		return;
 	}
@@ -6341,6 +6549,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 
 		/* (the replay's checkpoint, between the frame before and this) */
 		xgpu_vulkan_lt_checkpoint_service();
+		/* (forward glass: this frame's pass, not the last's: glass_trace) */
+		xgpu_vulkan_lt_indirect_glass_forget();
 
 		/* (what the surfaces read: 1, until the pass finds it) */
 		xgpu_vulkan_world_ao_set_pixels(NULL);
@@ -6413,6 +6623,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		the twins') */
 		material_words_check();
 		const int32_t *corners = record->pass.corners;
+		/* (the window's corners, forward glass's rays': glass_trace) */
+		memcpy(glass.corners, corners, sizeof(glass.corners));
 		/* (found at a quarter of the pixels: each 2x2 block's) */
 		int32_t scale = record->pass.camera[3][3] >= 2.0f ? 2 : 1;
 		int32_t rectangle[4];

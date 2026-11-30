@@ -81,6 +81,13 @@ Render thread alone.
 /* (with SPECULAR_RAY, HALO_LT_SHINE_VIEW=1, checking: the lights' shine
 alone, no ray: lt/indirect.glsl's SHINE_ONLY) */
 #define INDIRECT_SHINE_ONLY 16777216
+/* (with SPECULAR_RAY: the glass layer's mirror rays, at a forward glass
+draw: lt/indirect.glsl's GLASS, xgpu_vulkan_lt_indirect_glass) */
+#define INDIRECT_GLASS 256
+/* forward glass's draw (xgpu_vulkan_lt_indirect_glass): its flags, and its
+target's format (xgpu_vulkan_stream.c's glass.light) */
+#define INDIRECT_GLASS_FLAGS (INDIRECT_SPECULAR_RAY | INDIRECT_GLASS)
+#define INDIRECT_GLASS_FORMAT XGPU_VULKAN_FORMAT_RGBA16F
 /* (the denoisers' guides, the bounce's and the reflections' extra outputs:
 lt/e1.frag's GUIDES, xgpu_vulkan_lt.h) */
 #define INDIRECT_GUIDES 268435456
@@ -194,6 +201,14 @@ static struct
 	int tree_turn;
 	uint32_t tree_generation, tree_kernels;
 	uint64_t tree_bytes;
+	/* this frame's light transport as the glass draws after it read it
+	(xgpu_vulkan_lt_indirect_glass): its frame, its pass and parameters
+	kept (the pass's own are gone by the walk), and whether it is this
+	frame's (the reflections drawn: cleared as the next frame's begins) */
+	struct xgpu_vulkan_lt_indirect_frame kept;
+	struct xgpu_world_ao_pass kept_pass;
+	unsigned char kept_params[1536 - 1024];
+	int kept_valid;
 } indirect;
 
 /* the stand-in for an unsigned slot left empty (NULL if it cannot be made) */
@@ -542,6 +557,14 @@ void xgpu_vulkan_lt_indirect_prepare(int mode, int fold)
 				(void)xgpu_vulkan_pipeline_prepare(&described);
 			}
 		}
+	}
+	/* (forward glass's mirror rays, xgpu_vulkan_lt_indirect_glass: any
+	frame may draw glass) */
+	{
+		struct xgpu_vulkan_pipeline_description described = indirect_pipeline(INDIRECT_GLASS_FLAGS,
+			INDIRECT_GLASS_FORMAT);
+
+		(void)xgpu_vulkan_pipeline_prepare(&described);
 	}
 }
 
@@ -972,6 +995,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	indirect.specular_light = NULL;
 	indirect.bounced = 0;
 	indirect.guides_valid = 0;
+	indirect.kept_valid = 0;
 	if (!xgpu_vulkan_lt_indirect_on() || !frame->inputs || !frame->direct || !frame->table || !frame->guides ||
 		!indirect_shaders())
 		return NULL;
@@ -1198,6 +1222,18 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			indirect.specular_light = indirect.specular_histories[indirect.current ^ 1];
 		}
 	}
+	/* (kept for the frame's glass, drawn after it: xgpu_vulkan_lt_indirect_glass) */
+	if (frame->params_size <= sizeof(indirect.kept_params))
+	{
+		indirect.kept = *frame;
+		indirect.kept_pass = *frame->pass;
+		memcpy(indirect.kept_params, frame->params, frame->params_size);
+		indirect.kept.pass = &indirect.kept_pass;
+		indirect.kept.params = indirect.kept_params;
+		indirect.kept.rectangle = NULL;
+		indirect.kept.output_corners = NULL;
+		indirect.kept_valid = 1;
+	}
 	indirect.current ^= 1;
 	xgpu_vulkan_pass_owner(NULL);
 	indirect.frames++;
@@ -1208,6 +1244,51 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			"cache %s) and reflections %s", indirect.cache ? "on" : "off", indirect.reflections ? "on" : "off");
 	}
 	return frame->fold ? frame->direct : indirect.total;
+}
+
+void xgpu_vulkan_lt_indirect_glass_forget(void)
+{
+	indirect.kept_valid = 0;
+}
+
+int xgpu_vulkan_lt_indirect_glass_ready(void)
+{
+	return indirect.kept_valid && indirect.made && indirect_ready(INDIRECT_GLASS_FLAGS, INDIRECT_GLASS_FORMAT);
+}
+
+/* the mirror rays of a glass draw's layer (lt/indirect.glsl's GLASS): the
+specular kernel's pipeline, this frame's pass kept (the last indirect
+draw's), its window corners the layer's whole window (the pass may light at
+a reduced resolution; the layer is the window's), the layer at the guides'
+slot */
+int xgpu_vulkan_lt_indirect_glass(struct xgpu_vulkan_image *layer, struct xgpu_vulkan_image *into,
+	const int32_t rectangle[4])
+{
+	struct xgpu_vulkan_image *textures[6];
+	float parameters[4][4];
+
+	if (!layer || !into || !xgpu_vulkan_lt_indirect_glass_ready())
+		return 0;
+	memcpy(indirect.kept_pass.corners, rectangle, sizeof(indirect.kept_pass.corners));
+	textures[0] = indirect.kept.inputs;
+	textures[1] = NULL;
+	textures[2] = indirect.kept.previous_inputs;
+	textures[3] = layer;
+	textures[4] = indirect.kept.table;
+	textures[5] = NULL;
+	indirect_parameters(&indirect.kept, parameters);
+	/* (the frame's number as the pass drew it: indirect_parameters counts
+	the next one by now) */
+	{
+		uint32_t number = (uint32_t)indirect.frames;
+
+		memcpy(&parameters[2][0], &number, sizeof(number));
+		parameters[1][1] = (float)((indirect.frames - 1u) & 3);
+	}
+	xgpu_vulkan_pass_owner("LIGHT TRANSPORT");
+	indirect_pass(into, rectangle, &indirect.kept, INDIRECT_GLASS_FLAGS, indirect.kept.cap, textures, parameters);
+	xgpu_vulkan_pass_owner(NULL);
+	return 1;
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_specular(struct xgpu_vulkan_image **coverage)
