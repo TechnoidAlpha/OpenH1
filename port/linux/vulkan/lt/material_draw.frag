@@ -354,9 +354,9 @@ void main()
         c.dx[k] = dFdx(c.st[k]);
         c.dy[k] = dFdy(c.st[k]);
     }
-    // the inputs and guides as the lightmap pass's twin's: its shaded normal the bump map's, its z floored at
-    // 0.05 (the twin's constant, reproduced: an invented floor), the bump's spread within the pixel (Toksvig's
-    // (1 - L) / L, L its mean's length, floored as the twin's)
+    // the inputs and guides as the lightmap pass's twin's: its shaded normal the bump map's filtered mean in the
+    // surface's frame, as it is, and the bump's spread within the pixel (Toksvig's (1 - L) / L, L the filtered
+    // mean's length: L = 0, normals spread every way, is an infinite variance, the guide's byte its most)
     vec4 bump_texel;
     inputs = input_words(true);
     klass = vec4(0.25, 0.0, 0.0, 1.0);
@@ -368,9 +368,11 @@ void main()
         if ((table.words[at + 1u] & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
             discard;
         vec3 surface = normalize(world_normal.xyz);
-        vec3 shaded = normalize(world_tangent * bump.x + world_binormal * bump.y + surface * max(bump.z, 0.05));
+        // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
+        vec3 mean = world_tangent * bump.x + world_binormal * bump.y + surface * bump.z;
+        vec3 shaded = dot(mean, mean) > 0.0 ? normalize(mean) : surface;
         float spread = min(length(bump), 1.0);
-        guides = guide_words(shaded, true, -1.0, (1.0 - spread) / max(spread, 0.05));
+        guides = guide_words(shaded, true, -1.0, (1.0 - spread) / spread);
     }
     vec3 n = normalize(world_normal.xyz);
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), n);

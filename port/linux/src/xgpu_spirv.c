@@ -6976,7 +6976,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		n = ext1(&m, GLSL_NORMALIZE, m.t_v3, fadd(&m, 3, fadd(&m, 3,
 			fscale(&m, 3, pixel_input(&m, &state, state.in_world_tangent, m.t_v3), extract(&m, bump, 0)),
 			fscale(&m, 3, pixel_input(&m, &state, state.in_world_binormal, m.t_v3), extract(&m, bump, 1))),
-			fscale(&m, 3, surface_normal, fmax_scalar(&m, 1, extract(&m, bump, 2), 0.05f))));
+			fscale(&m, 3, surface_normal, lt_light_model() ? extract(&m, bump, 2) :
+				fmax_scalar(&m, 1, extract(&m, bump, 2), 0.05f))));
 		lt_shaded_normal = n;
 		/* (the bump's normals the mip level averages: the shorter their mean,
 		the more they spread, Toksvig's (1 - L) / L, the shine's lobe widened
@@ -6985,8 +6986,12 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		{
 			unsigned int length = ext2(&m, GLSL_F_MIN, m.t_float, flength(&m, bump), constant_float(&m, 1.0f));
 
+			/* (with the ray-traced lighting, the bump as it is: a mean of
+			length 0, normals every way, is an infinite variance (the guide's byte its most);
+			without it, the enhanced dynamic lights' shading as it was, its
+			floors kept so classic draws as before) */
 			state.bump_variance = fdiv(&m, 1, fsub(&m, 1, constant_float(&m, 1.0f), length),
-				fmax_scalar(&m, 1, length, 0.05f));
+				lt_light_model() ? length : fmax_scalar(&m, 1, length, 0.05f));
 		}
 		/* (the classic light model without the ray-traced lighting: lt_light_model) */
 		if (!lt_light_model())
