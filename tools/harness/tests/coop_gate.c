@@ -54,6 +54,7 @@ empty list; provenance must preserve that behavior for AI lists. */
 #define MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO 256
 #define VALID_INDEX(i,n) ((unsigned)(i)<(n))
 #define BIT_VECTOR_SET_FLAG(bits,i,value) ((void)0)
+#define players_coop_volume_tested(volume,list) ((void)0)
 #define _error_silent 0
 #define error(...) ((void)0)
 #include "volume.inc"

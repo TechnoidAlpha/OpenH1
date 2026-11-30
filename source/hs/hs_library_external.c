@@ -242,25 +242,9 @@ boolean hs_trigger_volume_test_objects(
 			&reference_index);
 	}
 
-	/* port: each player the scripts test against the volume who is in it,
-	the co-op host's measure of who is furthest along (players.c's
-	players_coop_progress): all of them, not only those the test above
-	looked at before it had its answer */
-	if (network_coop_active() && game_connection() == _game_connection_network_server)
-	{
-		for (object_index = object_list_get_first(object_list_index, &reference_index); object_index != NONE;
-			object_index = object_list_get_next(object_list_index, &reference_index))
-		{
-			struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(object_index,
-				_object_mask_unit);
-
-			if (unit && unit->unit.player_index != NONE &&
-				scenario_trigger_volume_test_object(trigger_volume_index, object_index))
-			{
-				players_coop_note_volume(trigger_volume_index, object_index);
-			}
-		}
-	}
+	/* port: the players the scripts test against the volume, the co-op
+	host's measure of who is furthest along (players.c) */
+	players_coop_volume_tested(trigger_volume_index, object_list_index);
 	/* port: only the volumes hs_debug_data has bits for (a script's index,
 	map data; released maps have at most 158 volumes) */
 	if (VALID_INDEX(trigger_volume_index, MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO))

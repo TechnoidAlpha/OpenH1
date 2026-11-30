@@ -239,6 +239,7 @@ symbols in this file:
 #include "data.h"
 #include "devices/devices.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "hs/object_lists.h"
 #include "bots.h" /* port: port/linux/game/bots.c */
 #include "demo.h" /* port: port/linux/game/demo.c */
 #include "input_display.h" /* port: port/linux/game/input_display.c */
@@ -559,7 +560,7 @@ static void players_coop_progress_reset(
 
 /* port: the scripts found this object in this trigger volume: a network co-op
 host's player is noted there (players_coop_progress) */
-void players_coop_note_volume(
+static void players_coop_note_volume(
 	short trigger_volume_index,
 	long object_index)
 {
@@ -588,6 +589,34 @@ void players_coop_note_volume(
 		progress->structure_bsp_found[structure_bsp_index] = now;
 	progress->last_volume[index] = trigger_volume_index;
 	progress->last_structure_bsp[index] = structure_bsp_index;
+	return;
+}
+
+/* port: the scripts tested this list against this trigger volume
+(hs_trigger_volume_test_objects): each player in the list who is in it is
+noted, all of them, not only those the test looked at before it had its
+answer; a network co-op host's only */
+void players_coop_volume_tested(
+	short trigger_volume_index,
+	long object_list_index)
+{
+	long reference_index;
+	long object_index;
+
+	if (!network_coop_active() || game_connection() != _game_connection_network_server)
+		return;
+	for (object_index = object_list_get_first(object_list_index, &reference_index); object_index != NONE;
+		object_index = object_list_get_next(object_list_index, &reference_index))
+	{
+		struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(object_index,
+			_object_mask_unit);
+
+		if (unit && unit->unit.player_index != NONE &&
+			scenario_trigger_volume_test_object(trigger_volume_index, object_index))
+		{
+			players_coop_note_volume(trigger_volume_index, object_index);
+		}
+	}
 	return;
 }
 
