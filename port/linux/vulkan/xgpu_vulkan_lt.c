@@ -329,6 +329,7 @@ static struct
 	this frame's: lt_scaled) */
 	struct xgpu_vulkan_image *low_materials[3];
 	int low_materials_valid;
+	int material_rays;
 	int scale, scale_said;
 	/* the output's window corners (its pixels), the pass's own where it lights
 	at the output's resolution: the light grid's view row (the surfaces read
@@ -909,6 +910,10 @@ static void lt_settings(void)
 	}
 	given = getenv("HALO_LT_GUIDES");
 	lt.guides_on = (given && strcmp(given, "0")) || lt.guide_view >= 0;
+	/* (HALO_LT_MATERIAL_RAYS=1, checking: the guides' materials the main
+	draw's primary rays', not the material pass's: xgpu_vulkan_lt_guides_get) */
+	given = getenv("HALO_LT_MATERIAL_RAYS");
+	lt.material_rays = given && atoi(given) == 1;
 	given = getenv("HALO_LT_ONLY");
 	lt.only = given && !strcmp(given, "flashlight") ? 1 : given && !strcmp(given, "others") ? 2 : 0;
 	/* (ids:<hex>,<hex>: those lights alone, by their id's low word, the
@@ -2954,11 +2959,9 @@ void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
 	rays' otherwise, or with HALO_LT_MATERIAL_RAYS=1 (checking): the
 	design's M1a and M1b, ~/dev/rt2-material-pass.md) */
 	{
-		static int rays = -1;
+		int rays = lt.material_rays;
 		struct xgpu_vulkan_image *raster[3] = { NULL, NULL, NULL };
 
-		if (rays < 0)
-			rays = getenv("HALO_LT_MATERIAL_RAYS") && atoi(getenv("HALO_LT_MATERIAL_RAYS")) == 1;
 		/* (at a reduced lighting resolution, their point copies at its
 		pixels: lt_scaled) */
 		if (!rays && lt.guide_images[1] && lt.low_materials_valid && lt.low_materials[0] &&
