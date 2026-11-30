@@ -2149,6 +2149,12 @@ object to every ray but the pass's sun's, which takes off the lightmap's
 sun only where an object casting a shadow the lightmap lacks blocks it */
 #define XGPU_WORLD_AO_INSTANCE_SHADOWLESS 16u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
+/* (pad, a rigid object's instance: a skinned one's pad is its pose's
+number) an object whose glow's light is a light of its own, a light
+fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
+is its spot, its lens's glow that light seen): the light tree leaves its
+glow out, as the object lamps did */
+#define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
 struct xgpu_world_ao_instance
 {
 	float transform[3][4];

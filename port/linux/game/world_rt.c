@@ -96,6 +96,8 @@ node's mesh's emitting triangles, lt/light_tree.glsl), not lamps here: the
 lamps are a skinned model's and the additive parts' */
 /* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
 #define WORLD_RT_UNEVALUATED 256
+/* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a rigid instance's pad) */
+#define WORLD_RT_INSTANCE_OWN_LIGHT (1u << 31)
 /* (a material's kind: its shader's type, shader_transparent_generic's) */
 #define WORLD_RT_SHADER_TRANSPARENT_GENERIC 5
 #define WORLD_RT_LAMP_SAMPLES 6
@@ -1944,6 +1946,7 @@ void world_rt_frame(unsigned long frame)
 		if (kind == WORLD_RT_OBJECT && object->shadowless && lt_lights_pass_on())
 			kind = WORLD_RT_SHADOWLESS;
 		short node_count, node_index, permutation_count;
+		int fixture_lit;
 
 		definition = world_rt_definition(object->definition);
 		if (!definition || definition->node_count <= 0)
@@ -2032,6 +2035,7 @@ void world_rt_frame(unsigned long frame)
 		}
 		/* (each node's collision mesh of the permutation the object has now:
 		a dead Jackal's shield is off, its frame alone left, #1311) */
+		fixture_lit = dynamic_lights_fixture_lit(object->id);
 		permutation_count = definition->any_permuted ?
 			world_proxies_source_permutations(object->id, world_rt.permutations, WORLD_RT_NODES) : 0;
 		for (node_index = 0; node_index < node_count && node_index < definition->node_count; node_index++)
@@ -2046,11 +2050,17 @@ void world_rt_frame(unsigned long frame)
 				continue;
 			instance = world_rt_instance_add(&count, mesh, owner, kind);
 			if (instance)
+			{
 				world_rt_transform(&world_rt.frames[node_index], instance->transform);
+				/* (a light fixture lit live: its glow's light is its spot,
+				not the light tree's) */
+				if (fixture_lit)
+					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
+			}
 		}
 		/* (its lamps, on their nodes, moved with it; as above, none of a
 		light fixture lit live) */
-		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !dynamic_lights_fixture_lit(object->id))
+		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit)
 		{
 			float transform[3][4];
 			struct world_rt_source_shading shading;

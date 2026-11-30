@@ -955,6 +955,11 @@ made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0
 none) */
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
+/* the light tree's model emitters' instances this frame (the current
+scene's copy in the hit table: each slot of the emitters' list its
+instance's transform, row-major 3x4, and its built id at word 12), made
+here; its word (0 none) */
+uint32_t xgpu_vulkan_rt_emitter_slots_at(void);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
