@@ -615,6 +615,8 @@ int texture_cache_port_identify(
 	return texture_cache_bitmap_index(cached->bitmap, bitmap_index);
 }
 
+unsigned long texture_cache_port_evictions;
+
 void *texture_cache_port_load(
 	unsigned long tag_index,
 	unsigned long bitmap_index)
@@ -897,6 +899,8 @@ static void texture_cache_delete_block_proc(
 	datum_delete(
 		xbox_texture_cache_globals.textures,
 		block_index);
+	/* port: counted (texture_cache_port_evictions) */
+	texture_cache_port_evictions++;
 
 	return;
 }

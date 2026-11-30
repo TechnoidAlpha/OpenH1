@@ -1030,6 +1030,16 @@ void halo_world_ao_mesh_release(unsigned long id)
 		xgpu_backend_world_ao_mesh_release(id);
 }
 
+_Static_assert(sizeof(struct world_ao_instance_move) == sizeof(struct xgpu_world_ao_instance_move) &&
+	offsetof(struct world_ao_instance_move, index) == offsetof(struct xgpu_world_ao_instance_move, index),
+	"the instances' moves");
+
+void halo_world_rt_instance_moves(struct world_ao_instance_move const *moves, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_instance_moves((struct xgpu_world_ao_instance_move const *)moves, count);
+}
+
 void halo_world_ao_instances(struct world_ao_instance const *instances, unsigned long count)
 {
 	if (xgpu_backend_capabilities.ray_queries)

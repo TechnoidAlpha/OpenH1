@@ -1147,6 +1147,11 @@ unsigned long world_rt_source_image(unsigned int image)
 	return xgpu_image_serial(image);
 }
 
+unsigned long world_rt_source_texture_evictions(void)
+{
+	return texture_cache_port_evictions;
+}
+
 void const *world_rt_source_texture(struct world_rt_source_map const *map)
 {
 	struct bitmap_data *bitmap;

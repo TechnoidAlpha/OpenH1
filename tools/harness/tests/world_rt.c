@@ -253,6 +253,11 @@ unsigned long world_rt_source_image(unsigned int image)
 	return image;
 }
 
+unsigned long world_rt_source_texture_evictions(void)
+{
+	return 0;
+}
+
 short world_rt_source_definition(long definition, float sphere[4], int *item)
 {
 	definitions_asked++;
@@ -382,6 +387,9 @@ int dynamic_lights_fixture_lit(long id)
 	return 0;
 }
 
+/* (9's box moved along x by so much) */
+static float nine_moved;
+
 short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, short maximum)
 {
 	short node, count = id == 0x20005 || id == 0x50010 ? 1 : 2;
@@ -393,7 +401,7 @@ short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, sh
 
 		memset(&frames[node], 0, sizeof(frames[node]));
 		frames[node].axes[0][0] = frames[node].axes[1][1] = frames[node].axes[2][2] = scale;
-		frames[node].position[0] = id == 0x20005 ? 0.0f : 10.0f * (float)(node + 1);
+		frames[node].position[0] = id == 0x20005 ? nine_moved : 10.0f * (float)(node + 1);
 		frames[node].position[1] = id == 0x20005 ? 5.0f : 0.0f;
 	}
 	return count;
@@ -418,7 +426,7 @@ static int textures_sendings;
 static unsigned long released[16];
 static int released_count;
 static struct world_ao_instance instances[16];
-static unsigned long instance_count, instance_handings;
+static unsigned long instance_count, instance_handings, move_handings;
 
 void halo_world_ao_mesh(unsigned long id, unsigned long count, float const *triangles)
 {
@@ -468,16 +476,22 @@ void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
 static int skinned_count;
 static unsigned long skinned_id, skinned_size;
 static struct world_rt_pose poses_sent[4];
-static unsigned long poses_count;
+static unsigned long poses_count, pose_handings;
 
 void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size)
 {
 	struct world_rt_mesh_header const *header = data;
+	unsigned int node_count;
 
 	skinned_count++;
 	skinned_id = id;
 	skinned_size = size;
 	CHECK(header->vertex_count == 9 && header->triangle_count == 3, "the skinned mesh's counts");
+	/* (its nodes' count and default inverses last: 2, node 1's at -5) */
+	CHECK(size > 4 + 2 * 48, "its size %lu", size);
+	memcpy(&node_count, (unsigned char const *)data + size - 4 - 2 * 48, 4);
+	CHECK(node_count == 2 && ((float const *)((unsigned char const *)data + size - 48))[3] == -5.0f,
+		"its nodes' inverses: %u", node_count);
 	meshes[mesh_count].id = id;
 	meshes[mesh_count].count = header->triangle_count;
 	mesh_count++;
@@ -488,6 +502,7 @@ void halo_world_rt_poses(struct world_rt_pose const *poses, unsigned long count)
 	CHECK(count <= 4, "%lu poses", count);
 	memcpy(poses_sent, poses, count * sizeof(*poses));
 	poses_count = count;
+	pose_handings++;
 }
 
 short world_rt_source_first_person(int which, long *model, long *unit, struct world_proxies_frame *frames, short maximum)
@@ -633,6 +648,19 @@ void halo_world_ao_instances(struct world_ao_instance const *given, unsigned lon
 	instance_handings++;
 }
 
+void halo_world_rt_instance_moves(struct world_ao_instance_move const *moves, unsigned long count)
+{
+	unsigned long index;
+
+	CHECK(count && count <= instance_count, "%lu moves", count);
+	for (index = 0; index < count; index++)
+	{
+		CHECK(moves[index].index < instance_count, "a move's index %u", moves[index].index);
+		memcpy(instances[moves[index].index].transform, moves[index].transform, sizeof(moves[index].transform));
+	}
+	move_handings++;
+}
+
 #include "under_test.inc"
 
 /* ---------- the cases */
@@ -756,13 +784,21 @@ static void frame_case(void)
 		nine->transform[1][3] == 5.0f && nine->transform[2][3] == 1.0f, "9's box");
 	for (index = 0; index < instance_count; index++)
 		CHECK(instances[index].owner != 7 && instances[index].owner != 9, "the baked scenery's or 11's");
-	/* the same frame again: nothing more; the next, the same meshes */
+	/* the same frame again: nothing more; the next, the same meshes, and
+	nothing handed where nothing moved */
 	world_rt_frame(1);
 	CHECK(instance_handings == 1, "handed twice in a frame");
 	world_rt_frame(2);
-	CHECK(instance_handings == 2 && instance_count == 4 && mesh_count == 3, "the next frame: %lu %d", instance_count,
-		mesh_count);
+	CHECK(instance_handings == 1 && move_handings == 0 && instance_count == 4 && mesh_count == 3,
+		"the next frame: %lu %lu %d", instance_handings, move_handings, mesh_count);
 	CHECK(structure_asked == 2 && definitions_asked == 3, "asked again: %d %d", structure_asked, definitions_asked);
+	/* 9 moved: its move alone, the list kept */
+	nine_moved = 3.0f;
+	world_rt_frame(20);
+	nine = instance_of(6, WORLD_RT_OBJECT);
+	CHECK(instance_handings == 1 && move_handings == 1 && nine && nine->transform[0][3] == 3.0f, "9's move: %lu %lu",
+		instance_handings, move_handings);
+	nine_moved = 0.0f;
 	/* another BSP: its structure's mesh */
 	bsp_index = 1;
 	world_rt_frame(3);
@@ -910,17 +946,17 @@ static void skin_case(void)
 		if (instances[index].owner == 4 && instances[index].kind == WORLD_RT_OBJECT)
 			seven = &instances[index];
 	}
-	CHECK(seven && seven->mesh == 2 && seven->pad == 1 && seven->transform[0][3] == 10.0f, "7's instance: %u %u",
+	CHECK(seven && seven->mesh == 2 && seven->pad == 0x10003 && seven->transform[0][3] == 10.0f, "7's instance: %u %u",
 		seven ? seven->mesh : 0, seven ? seven->pad : 0);
-	/* its pose: each node's frame after its default inverse, into the first
-	node's space (node 1 at 20 after -5, from node 0 at 10: 5) */
+	/* its pose: its nodes' frames as drawn, its key the object's (node 0
+	at 10, node 1 at 20; the renderer composes them with the inverses) */
 	CHECK(poses_sent[0].mesh == 2 && poses_sent[0].owner == 4 && poses_sent[0].node_count == 2 &&
-		poses_sent[0].transforms[0][0][3] == 0.0f && poses_sent[0].transforms[1][0][3] == 5.0f &&
-		poses_sent[0].transforms[1][0][0] == 1.0f, "its pose: %g %g", poses_sent[0].transforms[0][0][3],
-		poses_sent[0].transforms[1][0][3]);
-	/* the next frame: posed again, nothing made again */
+		poses_sent[0].key == 0x10003 && poses_sent[0].transforms[0][0][3] == 10.0f &&
+		poses_sent[0].transforms[1][0][3] == 20.0f && poses_sent[0].transforms[1][0][0] == 1.0f, "its pose: %g %g",
+		poses_sent[0].transforms[0][0][3], poses_sent[0].transforms[1][0][3]);
+	/* the next frame: still, so neither posed nor made again */
 	world_rt_frame(2);
-	CHECK(skinned_count == 1 && poses_count == 2, "the next frame: %d %lu", skinned_count, poses_count);
+	CHECK(skinned_count == 1 && pose_handings == 1, "the next frame: %d %lu", skinned_count, pose_handings);
 	{
 		float a[3][4] = { { 0, -2, 0, 1 }, { 2, 0, 0, 2 }, { 0, 0, 2, 3 } }, inverse[3][4], back[3][4];
 		int row, column;

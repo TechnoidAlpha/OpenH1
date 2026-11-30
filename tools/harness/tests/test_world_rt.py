@@ -66,14 +66,20 @@ CONTROLS = [
     # its collision meshes made beside them
     ("\tif (!any)\n\t\ttriangles = world_rt_collision_meshes(",
      "\tif (1)\n\t\ttriangles += world_rt_collision_meshes(", "model"),
-    # a skinned model split by node (its joints torn), or its pose without its nodes' default inverses, or not
-    # into its first node's space, or its instance not naming its pose (the backend refits nothing)
+    # a skinned model split by node (its joints torn), or its mesh without its nodes' default inverses, or its pose
+    # not its nodes' own frames, or its instance not naming its pose (the backend refits nothing), or a still pose
+    # handed again
     ("\tif (world_rt_blended(mesh.vertices, mesh.vertex_count))", "\tif (0)", "skin"),
-    ("\t\tworld_rt_compose(node, definition->inverses[node_index], node);\n", "", "skin"),
-    ("\t\tworld_rt_compose(inverse, node, pose->transforms[node_index]);",
-     "\t\tmemcpy(pose->transforms[node_index], node, sizeof(node));", "skin"),
-    ("\t\t\tinstance->pad = (unsigned int)++pose_count;\n\t\t\t/* (its lamps",
-     "\t\t\t++pose_count;\n\t\t\t/* (its lamps", "skin"),
+    ("\tmemcpy(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8 + 4, inverses,",
+     "\tmemset(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8 + 4, 0,", "skin"),
+    ("\t\tworld_rt_transform(&world_rt.frames[node_index], pose->transforms[node_index]);",
+     "\t\tworld_rt_transform(&world_rt.frames[0], pose->transforms[node_index]);", "skin"),
+    ("\t\t\tinstance->pad = (unsigned int)object->id;\n", "", "skin"),
+    ("\t\t\tcontinue;\n\t\tmemcpy(&world_rt.pose_changes[changes]", "\t\t\t;\n\t\tmemcpy(&world_rt.pose_changes[changes]",
+     "skin"),
+    # the whole list handed again where nothing changed but a move, or a move left out
+    ("\t\twhole = now->mesh != was->mesh", "\t\twhole = 1 || now->mesh != was->mesh", "frame"),
+    ("\t\t\tworld_rt.moves[moves].index = (unsigned int)index;\n", "\t\t\tworld_rt.moves[moves].index = 0;\n", "frame"),
     # the octahedral map's lower half not folded
     ("\tif (vector[2] < 0.0f)\n", "\tif (0)\n", "arithmetic"),
     # ... or not made again for another BSP

@@ -368,6 +368,9 @@ void world_rt_source_material_of_shader(long shader, struct world_rt_source_mate
 /* an image's serial (xgpu_images.h's: it changes as its pixels do), 0 once
 it is deleted */
 unsigned long world_rt_source_image(unsigned int image);
+/* the textures the texture cache has let go of so far (a count that only
+grows): a map's texture found loaded holds its header until it changes */
+unsigned long world_rt_source_texture_evictions(void);
 /* a map's 2D texture's texels (ARGB words) at its first level no larger
 than largest each way, and that level's size: the caller frees them; NULL
 where it cannot be read (world_rt.c's object lamps) */
