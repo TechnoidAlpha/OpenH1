@@ -146,6 +146,8 @@ struct host_render_backend
 	the stream checked); none in the backends (the replay's light-list unit
 	takes them) */
 	void (*lt_inputs)(void *context, const struct xgpu_stream_lt_inputs *record);
+	/* the light pass's fog (xgpu_stream.h's FOG); none: not kept */
+	void (*fog)(void *context, const struct xgpu_stream_fog *record);
 	void (*world_ao_cascades)(void *context, const struct xgpu_stream_world_ao_cascades *record);
 	/* display.ambient_occlusion "ray_traced" (xgpu_stream.h's WORLD_AO_MESH,
 	_INSTANCES: the decoder has checked their sizes, not the instances'

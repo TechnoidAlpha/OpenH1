@@ -192,6 +192,10 @@ static struct
 	float fog_constants[4][4];
 	uint32_t fog_colours[2];
 	int fog_colours_known, fog_said;
+	/* (the game's FOG record: the fog as lt/fog.glsl holds it, and whether
+	the stream sends it) */
+	float fog_recorded[3][4];
+	int fog_record;
 	/* the denoisers' guides (xgpu_vulkan_lt.h; xgpu_vulkan_lt_indirect.h's
 	order: the bounce's, the reflections' direct and indirect), the ones
 	this frame drew */
@@ -932,6 +936,34 @@ void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar)
 	indirect.fog_colours_known = 1;
 }
 
+/* a fog colour (the tag's, 0 to 1) as 8-bit r, g, b, as the game's own
+fog draws had it */
+static uint32_t indirect_fog_colour(const float colour[4])
+{
+	uint32_t packed = 0;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		float v = colour[axis] < 0.0f ? 0.0f : colour[axis] > 1.0f ? 1.0f : colour[axis];
+
+		packed = packed << 8 | (uint32_t)(v * 255.0f + 0.5f);
+	}
+	return packed;
+}
+
+void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4], const float planar[4],
+	const float colours[2][4])
+{
+	memcpy(indirect.fog_recorded[0], plane, sizeof(indirect.fog_recorded[0]));
+	memcpy(indirect.fog_recorded[1], atmospheric, sizeof(indirect.fog_recorded[1]));
+	indirect.fog_recorded[2][0] = planar[0];
+	indirect.fog_recorded[2][1] = planar[1];
+	indirect.fog_recorded[2][2] = (float)indirect_fog_colour(colours[0]);
+	indirect.fog_recorded[2][3] = (float)indirect_fog_colour(colours[1]);
+	indirect.fog_record = 1;
+}
+
 /* the fog's twelve numbers as lt/fog.glsl's struct Fog holds them, from
 the window's fog constants (rasterizer_xbox.c's _rasterizer_window_fog:
 c0 the view's axis over the atmospheric range and -(start + the eye's
@@ -950,6 +982,15 @@ static void indirect_fog(const float eye[3], float fog[3][4])
 	int axis;
 
 	memset(fog, 0, sizeof(float) * 12);
+	/* (the game's own record, where the stream sends it: exact, this
+	frame's colours) */
+	if (indirect.fog_record)
+	{
+		memcpy(fog, indirect.fog_recorded, sizeof(indirect.fog_recorded));
+		if (fog[1][2] <= 0.0f && fog[2][1] <= 0.0f)
+			memset(fog, 0, sizeof(float) * 12);
+		return;
+	}
 	if (!(atmospheric > 0.0f) || !(planar > 0.0f) || !(distance > 0.0f) || (c[3][0] <= 0.0f && c[3][2] <= 0.0f))
 		return;
 	range = 1.0f / atmospheric;
