@@ -68,14 +68,20 @@ over pi): its scale is sin^2(diameter / 2), 0.179 at b30's 50 degrees (b30's
 shade texels fit 0.195 x the fill's power), where 1 / pi was 1.78x too
 bright. The dome's power is the uniform sky's radiance, which lt/indirect.glsl's
 dome_radiance takes as it is: scale 1, where 1 / pi was about 3.1x too dark.
-(The split below is not yet checked against the tool between 10 and 15
-degrees: a sky light there takes the fill's reading.)
-Narrow is lt/indirect.glsl's SUN_SPEC_WIDEST, the one narrow/wide split (the
-reflections' shine takes the same suns): b30's 0.2 degree sun below it, its
-50 degree fill above. (Here, not in lt_light_colour.h: this file is the
-replay's light-list unit, so the recordings keep their key.) */
+The split between the two readings is measured, not tuned: on the bakes, a
+sky light 20 degrees wide or wider reads as its cone's radiance (c10's 20
+degrees, b30's and a30's 50), a narrower one as an irradiance like the sun
+(d20's 10 and 15 degree lights, k about 1; the 0.2-0.4 degree suns). So the
+bound is 20 degrees (LT_SKY_FILL_NARROWEST), less 0.1 degree so that a tag's
+20 degrees stored a float's hair under it still counts as a fill; anywhere
+between 15 and 20 degrees fits every bake measured. (Not lt/indirect.glsl's
+SUN_SPEC_WIDEST, 11.5 degrees, the reflections' split: it would read d20's
+15 degree lights as radiances, about 25x too dark.) (Here, not in
+lt_light_colour.h: this file is the replay's light-list unit, so the
+recordings keep their key.) */
 #define LT_SKY_SUN_K 1.0f
-#define LT_SKY_SUN_WIDEST 0.2f
+/* (19.9 degrees in radians: 20 degrees, above) */
+#define LT_SKY_FILL_NARROWEST 0.34732052f
 #define LT_SKY_DOME_K 1.0f
 
 /* a sky light's power in the pass's unit: the narrow sun's an irradiance
@@ -85,7 +91,7 @@ static float lt_sky_light_scale(float diameter)
 {
 	double half = 0.5 * diameter, square, sine;
 
-	if (diameter < LT_SKY_SUN_WIDEST)
+	if (diameter < LT_SKY_FILL_NARROWEST)
 		return LT_SKY_SUN_K;
 	/* (sin by its series to x^17 on [0, pi / 2], exact to the float: plain
 	arithmetic, so the game and the replay's unit agree bit for bit without
