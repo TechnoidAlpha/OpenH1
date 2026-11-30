@@ -16,7 +16,6 @@ generation into one set, whole once every triangle has come
 
 #include "host.h"
 #include "xgpu_stream.h"
-#include "xgpu_vulkan.h"
 #include "xgpu_vulkan_lt_lights.h"
 
 #include <stdio.h>
@@ -39,12 +38,6 @@ static struct
 	uint32_t emitter_generation;
 	int emitter_count, emitter_groups, emitter_solved, emitter_had_count, emitter_version, emitter_whole;
 	struct xgpu_vulkan_lt_emitter emitters[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
-	/* the set as the pass takes it (xgpu_vulkan_lt_emitters): the light
-	tree's triangles left out; the set's number and the tree's list's
-	generation it was made from, and its own number */
-	struct xgpu_vulkan_lt_emitter kept[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
-	int kept_from, kept_version;
-	uint32_t kept_tree;
 	/* each window's last list's object lamps (its own frame's whole) */
 	struct xgpu_vulkan_lt_object_lamp lamps[4][XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
 	int lamp_counts[4];
@@ -225,56 +218,19 @@ int xgpu_vulkan_lt_lights_on(void)
 	return lt_lights.on;
 }
 
-/* (port/linux/game/lt_emitters.c's LT_EMITTERS_LIFT) */
-#define LT_LIGHTS_EMITTERS_LIFT 0.01f
-
 const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *groups, int *solved, int *version)
 {
-	struct xgpu_vulkan_lt_emitter *kept = lt_lights.kept;
-	uint32_t list, listed, tree;
-	int index;
-
 	if (!lt_lights.on || !lt_lights.emitter_whole)
 	{
 		*count = *groups = *solved = 0;
 		*version = 0;
 		return NULL;
 	}
-	/* (TRANSITIONAL, until the game stops sending the rule's triangles of
-	the surfaces the light tree takes (one game-side change, with a remake):
-	the light tree's emitters, a surface's whose material emits
-	(xgpu_vulkan_rt_emitters), are its light, at its material record's
-	intensity: the rule's triangle of the same surface left out, its radiance
-	0, where the tree has it; the rule keeps the transparents' and the
-	shaders' with no self-illumination) */
-	tree = xgpu_vulkan_rt_emitters(&list, &listed);
-	if (lt_lights.kept_from != lt_lights.emitter_version || lt_lights.kept_tree != tree)
-	{
-		int left_out = 0;
-
-		for (index = 0; index < lt_lights.emitter_count; index++)
-		{
-			kept[index] = lt_lights.emitters[index];
-			int emitter = tree && listed ?
-				xgpu_vulkan_rt_emitter_owned(kept[index].corners, LT_LIGHTS_EMITTERS_LIFT) : -1;
-
-			if (emitter >= 0)
-			{
-				kept[index].radiance[0] = kept[index].radiance[1] = kept[index].radiance[2] = 0.0f;
-				left_out++;
-			}
-		}
-		lt_lights.kept_from = lt_lights.emitter_version;
-		lt_lights.kept_tree = tree;
-		lt_lights.kept_version++;
-		host_logf(HOST_LOG_INFO, "vulkan: light transport: %d of the rule's %d emitter triangles the light tree's",
-			left_out, lt_lights.emitter_count);
-	}
 	*count = lt_lights.emitter_count;
 	*groups = lt_lights.emitter_groups;
 	*solved = lt_lights.emitter_solved;
-	*version = lt_lights.kept_version;
-	return kept;
+	*version = lt_lights.emitter_version;
+	return lt_lights.emitters;
 }
 
 const struct xgpu_vulkan_lt_object_lamp *xgpu_vulkan_lt_object_lamps(int window, int *count)

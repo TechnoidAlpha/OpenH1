@@ -16,7 +16,12 @@ radiance power x colour of emitted light x LT_TOOL_K (1 / pi: the tool's
 exitance as radiance; the colour linearized keeping its luminance,
 lt_light_colour.h), toward its normal, a transparent shader's card both ways; the
 strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power when there are more,
-grouped by shader and 12 wu cell. Every BSP is lit live with the pass on
+grouped by shader and 12 wu cell. A surface whose material's evaluation
+emits (an environment shader with a self-illumination map) is the
+backend's light tree's instead (lt/light_tree.glsl: its self-illumination
+pattern at its material record's intensity), so the rule leaves it out:
+the rule keeps the transparents' and the shaders' with no
+self-illumination map. Every BSP is lit live with the pass on
 (lt_lights_real_sky): its lightmap dropped in every cluster, these its
 level's own light.
 
@@ -85,6 +90,11 @@ other, a transparent card, both ways) */
 its surface toward its normal (the solve's) */
 #define LT_EMITTERS_CELL 12.0f
 #define LT_EMITTERS_LIFT 0.01f
+/* (xgpu_stream.h's XGPU_WORLD_RT_EVAL_CLASS_MASK, _CLASS_ENVIRONMENT and
+_BIT_SELF_ILLUMINATION: the evaluation's class and its self-illumination) */
+#define LT_EMITTERS_EVAL_CLASS_MASK 0xFu
+#define LT_EMITTERS_EVAL_CLASS_ENVIRONMENT 1u
+#define LT_EMITTERS_EVAL_SELF_ILLUMINATION (1u << 12)
 
 
 static struct
@@ -294,7 +304,7 @@ static void lt_emitters_tags(short bsp_index)
 	struct lt_emitters_found *found = NULL;
 	float (*radiance)[3] = NULL;
 	int *two_sided = NULL;
-	long triangle, count = 0, room = 0, index, kept;
+	long triangle, count = 0, room = 0, index, kept, tree = 0;
 	double total = 0.0, total_kept = 0.0;
 
 	memset(&mesh, 0, sizeof(mesh));
@@ -312,7 +322,23 @@ static void lt_emitters_tags(short bsp_index)
 		goto done;
 	}
 	for (index = 0; index < mesh.material_count; index++)
-		lt_emitters_rule(mesh.materials[index].shader, radiance[index], &two_sided[index]);
+	{
+		struct world_rt_source_material const *material = &mesh.materials[index];
+		struct world_rt_source_eval eval;
+
+		lt_emitters_rule(material->shader, radiance[index], &two_sided[index]);
+		/* (a surface whose material's evaluation emits, an environment
+		shader's with a self-illumination map: the backend's light tree's,
+		at its material record's intensity (xgpu_vulkan_rt_emitters), not
+		the rule's) */
+		if (world_rt_source_material_eval(material->shader, material->permutation, material->as_model, &eval) &&
+			(eval.record.class_bits & LT_EMITTERS_EVAL_CLASS_MASK) == LT_EMITTERS_EVAL_CLASS_ENVIRONMENT &&
+			(eval.record.class_bits & LT_EMITTERS_EVAL_SELF_ILLUMINATION))
+		{
+			radiance[index][0] = radiance[index][1] = radiance[index][2] = 0.0f;
+			tree++;
+		}
+	}
 	for (triangle = 0; triangle < mesh.triangle_count; triangle++)
 	{
 		long material = mesh.triangle_materials[triangle];
@@ -450,9 +476,9 @@ static void lt_emitters_tags(short bsp_index)
 			}
 		}
 	}
-	platform_log("lt emitters: the rule's glowing surfaces: %ld triangles (%ld materials), %ld kept, %.1f%% of their "
-		"power; total power %.3g", count, mesh.material_count, kept, total > 0.0 ? 100.0 * total_kept / total : 0.0,
-		total);
+	platform_log("lt emitters: the rule's glowing surfaces: %ld triangles (%ld materials, %ld the light tree's), %ld "
+		"kept, %.1f%% of their power; total power %.3g", count, mesh.material_count, tree, kept,
+		total > 0.0 ? 100.0 * total_kept / total : 0.0, total);
 done:
 	free(found);
 	free(radiance);
