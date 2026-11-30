@@ -690,9 +690,10 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
 // fresnel for this view's cosine c, by its specular mask (the base, bump or multipurpose map's alpha). Only light
 // decides what a reflection shows, never a guess of it: a lobe of any strength is traced (the ray budget is the
 // sampler's); 0 none, or where the eye's ray finds no surface at the pixel's point. derived the roughness its
-// shader's data gives at the hit (lt/material.glsl's environment_roughness, model_roughness: -1 none). (Only the segment of the eye's ray about the
-// point is traced, within the tolerance either side: the pixel's own surface is what is looked for, and the pre-pass
-// already found it nearest; a whole ray from the eye cost as much as the reflections' own rays.)
+// shader's data gives at the hit (lt/material.glsl's environment_roughness, model_roughness: -1 none). (Only the
+// segment of the eye's ray about the point is traced, within the tolerance either side: the pixel's own surface is
+// what is looked for, and the pre-pass already found it nearest; a whole ray from the eye cost as much as the
+// reflections' own rays.)
 float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float derived)
 {
     derived = -1.0;
