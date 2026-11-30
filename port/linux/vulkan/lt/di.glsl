@@ -84,6 +84,9 @@
 // control.w's: the grid drawn
 #define DI_GRID 8192
 
+// the light tree (the level's emissive surfaces by their materials' emission: its sampling, tree_pick and tree_light)
+#include "light_tree.glsl"
+
 // (the grid: pass.di_grid's low corner and 1 / its cell's size, pass.di_dims its cells along each axis)
 vec4 di_texel(int row, int t)
 {
@@ -109,7 +112,7 @@ int di_group_row(int group)
 // viewer's, not the holder's (di_centre; di_light leaves it out of this)
 bool di_holders(int row, vec3 q)
 {
-    return from_eye && row >= DI_DYNAMIC_ROW && length(q - pass.camera[0].xyz) < FIRST_PERSON_REACH &&
+    return from_eye && di_dynamic_row(row) && length(q - pass.camera[0].xyz) < FIRST_PERSON_REACH &&
         (di_texel(row, 4).w == float(DI_KIND_TRIANGLE) || di_texel(row, 7).z < 0.5);
 }
 
@@ -144,6 +147,14 @@ vec3 di_light_point = vec3(0.0);
 
 vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
 {
+    // (a leaf of the light tree: a triangle of a world emitter, its material's emission)
+    if (row >= DI_TREE_ROW)
+    {
+        di_ray_receiver = receiver;
+        di_ray_owner = 0xffffffffu;
+        di_ray_mask = MASK_SHADOW;
+        return tree_light(uint(row - DI_TREE_ROW), p, n, shaded, xi, di_ray_origin, di_ray_d, di_ray_t);
+    }
     vec4 t4 = di_texel(row, 4);
     int kind = int(t4.w);
     di_ray_t = 0.0;
@@ -893,17 +904,40 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
     target = 0.0;
     // (each kind of light its own candidates, a technique of its own: the level's light sources and the dynamic
     // lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own samplers did not)
-    if (pass.di_power.x > 0.0)
+    // (the light tree's leaves take a share of the candidates, the rule's groups the rest: each candidate's chance
+    // its own technique's by its share of the count, the two drawing apart lights)
+    int from_tree = tree_candidates(DI_CANDIDATES, pass.di_power.x);
+    float count = float(DI_CANDIDATES);
+    for (int c = 0; c < from_tree; c++)
+    {
+        float chance;
+        int leaf = tree_pick(p, shaded, random(h), chance);
+        vec2 xi = vec2(random(h), random(h));
+        chance *= float(from_tree) / count;
+        if (leaf < 0 || !(chance > 0.0))
+            continue;
+        float t = luminance_of(di_light(DI_TREE_ROW + leaf, p, n, shaded, xi, receiver));
+        float w = t > 0.0 ? t / (count * chance) : 0.0;
+        w_sum += w;
+        if (w > 0.0 && random(h) * w_sum < w)
+        {
+            r.row = DI_TREE_ROW + leaf;
+            r.xi = xi;
+            target = t;
+        }
+    }
+    if (pass.di_power.x > 0.0 && from_tree < DI_CANDIDATES)
     {
         di_cell_read(p + n * 0.02);
-        for (int c = 0; c < DI_CANDIDATES; c++)
+        float groups_share = float(DI_CANDIDATES - from_tree) / count;
+        for (int c = from_tree; c < DI_CANDIDATES; c++)
         {
             float u = random(h), v = random(h);
             vec2 xi = vec2(random(h), random(h));
             int group = di_group_pick(u);
             if (group < 0)
                 continue;
-            di_candidate(group, di_group_chance(group), v, xi, float(DI_CANDIDATES), p, n, shaded, receiver, r, w_sum,
+            di_candidate(group, di_group_chance(group) * groups_share, v, xi, count, p, n, shaded, receiver, r, w_sum,
                 target, h);
         }
     }
@@ -980,7 +1014,7 @@ int di_light_pick_rows(int first, int count, float u, out float share)
 // 0 on its own plane
 bool di_within_body(int row, vec3 p)
 {
-    if (row < 0 || int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
+    if (row < 0 || row >= DI_TREE_ROW || int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
         return false;
     vec4 t0 = di_texel(row, 0);
     return distance(p, t0.xyz) < emitter_body(t0.w);
@@ -1069,7 +1103,7 @@ vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ive
 // a row's row the frame before (the level's: the same; a dynamic light's by its stable id, texel 7's y; -1 none)
 int di_row_before(int row)
 {
-    return row < DI_DYNAMIC_ROW ? row : int(di_texel(row, 7).y);
+    return !di_dynamic_row(row) ? row : int(di_texel(row, 7).y);
 }
 
 // the balance heuristic's share of a technique with count m and target t against another's (m_other, t_other)
@@ -1133,7 +1167,7 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     {
         DiReservoir before = di_read(texelFetch(reservoirs, q + ivec2(kind * textureSize(inputs, 0).x, 0), 0));
         // (the light's row now, by its stable id: none, the history dropped, not merged as dark)
-        int row_now = before.row >= DI_DYNAMIC_ROW ? int(di_texel(before.row, 7).x) : before.row;
+        int row_now = di_dynamic_row(before.row) ? int(di_texel(before.row, 7).x) : before.row;
         float m_before = min(before.m, max(DI_M_CAP - r.m, 0.0));
         if (row_now >= 0 && m_before > 0.0)
         {

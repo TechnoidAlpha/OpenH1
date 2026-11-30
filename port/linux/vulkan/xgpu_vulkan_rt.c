@@ -284,6 +284,9 @@ static struct
 	struct rt_buffer light_tree;
 	uint32_t emitters_at, emitters_count, emitters_generation;
 	uint64_t emitters_signature, evals_serial;
+	/* (the list's emitters by their middles' x, for
+	xgpu_vulkan_rt_emitter_owned) */
+	uint32_t *emitters_by_x;
 	unsigned char hit_materials[XGPU_WORLD_RT_MATERIALS];
 	/* (the animated values' copy this frame's: xgpu_vulkan_rt_material_frame) */
 	uint32_t eval_frame;
@@ -595,6 +598,8 @@ static void rt_meshes_release(void)
 	next map's) */
 	rt.emitters_at = rt.emitters_count = 0;
 	rt.emitters_signature = 0;
+	free(rt.emitters_by_x);
+	rt.emitters_by_x = NULL;
 	for (id = 0; id < rt.chunk_count; id++)
 		rt_garbage_add(&rt.chunks[id], VK_NULL_HANDLE);
 	memset(rt.chunks, 0, sizeof(rt.chunks));
@@ -926,7 +931,8 @@ void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *eva
 		for (field = 0; field < 3; field++)
 			good = good && isfinite(eval->intensity[field]);
 		good = good && isfinite(eval->radiosity_power);
-		if (good)
+		/* (a change counted: the emitters' list is made from them) */
+		if (good && memcmp(rt.hit_words + RT_HIT_EVAL + eval->index * 32u, eval, 128))
 		{
 			rt_hit_write(RT_HIT_EVAL + eval->index * 32u, eval, 32);
 			for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
@@ -1153,6 +1159,105 @@ static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instanc
 	return mesh && mesh->indexed && !mesh->skinned ? mesh : NULL;
 }
 
+/* an emitter's words in the list (lt/light_tree.glsl's TREE_EMITTER_WORDS):
+its corners, mesh, triangle, material, its intensity (rgb), one spare */
+#define RT_EMITTER_WORDS 16u
+
+/* an emitter of the list's middle's x (the list at rt.emitters_at) */
+static float rt_emitter_middle(uint32_t emitter, int axis)
+{
+	const float *corners = (const float *)(rt.hit_words + rt.emitters_at + 8u + emitter * RT_EMITTER_WORDS);
+
+	return (corners[axis] + corners[3 + axis] + corners[6 + axis]) / 3.0f;
+}
+
+static int rt_emitters_order(const void *a, const void *b)
+{
+	float x = rt_emitter_middle(*(const uint32_t *)a, 0), y = rt_emitter_middle(*(const uint32_t *)b, 0);
+
+	return x < y ? -1 : x > y;
+}
+
+/* (TRANSITIONAL, until M5 step 5 deletes the rule for the structure:
+xgpu_vulkan_rt_emitter_owned matches the rule's triangles to the tree's)
+how near two points must be to be one (world units): the rule's lift is
+exact to the float, the game's and the meshes' positions alike */
+#define RT_EMITTER_SAME 0.002f
+
+int xgpu_vulkan_rt_emitter_owned(const float lifted[9], float lift)
+{
+	float e1[3], e2[3], normal[3], length, corners[9], middle[3];
+	uint32_t low, high, index;
+	int axis, corner;
+
+	if (!rt.emitters_by_x || !rt.emitters_count || !rt.hit_words)
+		return -1;
+	for (axis = 0; axis < 3; axis++)
+	{
+		e1[axis] = lifted[3 + axis] - lifted[axis];
+		e2[axis] = lifted[6 + axis] - lifted[axis];
+	}
+	normal[0] = e1[1] * e2[2] - e1[2] * e2[1];
+	normal[1] = e1[2] * e2[0] - e1[0] * e2[2];
+	normal[2] = e1[0] * e2[1] - e1[1] * e2[0];
+	length = sqrtf(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+	if (!(length > 0.0f))
+		return -1;
+	/* (its surface's corners: lifted back down its winding's normal) */
+	for (axis = 0; axis < 3; axis++)
+	{
+		middle[axis] = 0.0f;
+		for (corner = 0; corner < 3; corner++)
+		{
+			corners[3 * corner + axis] = lifted[3 * corner + axis] - normal[axis] / length * lift;
+			middle[axis] += corners[3 * corner + axis] / 3.0f;
+		}
+	}
+	/* (the first of the list's with its middle's x not below this one's less
+	the tolerance, then each up to it plus the tolerance) */
+	low = 0;
+	high = rt.emitters_count;
+	while (low < high)
+	{
+		uint32_t half = (low + high) / 2u;
+
+		if (rt_emitter_middle(rt.emitters_by_x[half], 0) < middle[0] - RT_EMITTER_SAME)
+			low = half + 1u;
+		else
+			high = half;
+	}
+	for (index = low; index < rt.emitters_count; index++)
+	{
+		uint32_t emitter = rt.emitters_by_x[index];
+		const float *theirs = (const float *)(rt.hit_words + rt.emitters_at + 8u + emitter * RT_EMITTER_WORDS);
+		int matched = 1;
+
+		if (rt_emitter_middle(emitter, 0) > middle[0] + RT_EMITTER_SAME)
+			break;
+		/* (every corner one of theirs: the rule may turn the winding) */
+		for (corner = 0; corner < 3 && matched; corner++)
+		{
+			int other, found = 0;
+
+			for (other = 0; other < 3 && !found; other++)
+				found = fabsf(corners[3 * corner] - theirs[3 * other]) < RT_EMITTER_SAME &&
+					fabsf(corners[3 * corner + 1] - theirs[3 * other + 1]) < RT_EMITTER_SAME &&
+					fabsf(corners[3 * corner + 2] - theirs[3 * other + 2]) < RT_EMITTER_SAME;
+			matched = found;
+		}
+		if (matched)
+			return (int)emitter;
+	}
+	return -1;
+}
+
+void xgpu_vulkan_rt_emitter_intensity(int emitter, const float radiance[3])
+{
+	if (!rt.hit_words || emitter < 0 || (uint32_t)emitter >= rt.emitters_count)
+		return;
+	rt_hit_write(rt.emitters_at + 8u + (uint32_t)emitter * RT_EMITTER_WORDS + 12u, radiance, 3);
+}
+
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 {
 	uint64_t signature = 0xcbf29ce484222325ull;
@@ -1183,7 +1288,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		*count = rt.emitters_count;
 		return rt.emitters_generation;
 	}
-	/* (counted, then written: 8 words, then 12 an emitter, lt/light_tree.glsl's
+	/* (counted, then written: 8 words, then RT_EMITTER_WORDS an emitter, lt/light_tree.glsl's
 	form: every triangle of the structure whose material's evaluation can
 	emit, an environment shader's with its self-illumination) */
 	for (pass = 0; pass < 2; pass++)
@@ -1202,7 +1307,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 			for (triangle = 0; triangle < mesh->count; triangle++)
 			{
 				uint32_t material = (rt.hit_words[record[2] + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
-				uint32_t bits = rt.hit_words[RT_HIT_EVAL + material * 32u + 1u], words[12], corner;
+				uint32_t bits = rt.hit_words[RT_HIT_EVAL + material * 32u + 1u], words[RT_EMITTER_WORDS], corner;
 
 				if ((bits & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT ||
 					!(bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION))
@@ -1230,14 +1335,17 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 				words[9] = given->mesh;
 				words[10] = triangle;
 				words[11] = material;
+				/* (its shader's emitter intensity: none until the rule's set
+				gives it, xgpu_vulkan_rt_emitter_intensity) */
+				words[12] = words[13] = words[14] = words[15] = 0;
 				if (written < total)
-					rt_hit_write(list + 8u + written * 12u, words, 12);
+					rt_hit_write(list + 8u + written * RT_EMITTER_WORDS, words, RT_EMITTER_WORDS);
 				written++;
 			}
 		}
 		if (!pass)
 		{
-			list = rt_hit_room(8u + total * 12u);
+			list = rt_hit_room(8u + total * RT_EMITTER_WORDS);
 			if (!list)
 				return 0;
 		}
@@ -1254,9 +1362,16 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	memcpy(header + 4, size, sizeof(size));
 	header[7] = 0;
 	rt_hit_write(list, header, 8);
+	/* (the list's emitters by their middles' x) */
+	free(rt.emitters_by_x);
+	rt.emitters_by_x = written ? malloc(sizeof(uint32_t) * written) : NULL;
+	for (index = 0; rt.emitters_by_x && index < written; index++)
+		rt.emitters_by_x[index] = index;
 	rt.emitters_at = list;
 	rt.emitters_count = written;
 	rt.emitters_signature = signature;
+	if (rt.emitters_by_x)
+		qsort(rt.emitters_by_x, written, sizeof(uint32_t), rt_emitters_order);
 	if (!++rt.emitters_generation)
 		rt.emitters_generation = 1;
 	*at = list;

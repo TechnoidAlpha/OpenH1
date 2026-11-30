@@ -46,8 +46,6 @@
 // TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
 
 #include "indirect_cache.glsl"
-#include "material.glsl"
-#include "light_tree.glsl"
 
 #define BOUNCE 4096
 #define SPECULAR_RAY 8192

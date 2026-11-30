@@ -19,12 +19,29 @@
 //   children to arrive (a stamp a frame exchanged at the node: the first to arrive stops), its box the children's,
 //   its power their sum, its cone their cones' union (Conty Estevez and Kulla's appendix).
 // The emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, in the hit table at the list's word): 8 words (the
-// count, the box's low corner and its size), then 12 words an emitter (its corners in the world, its mesh, its
-// triangle, its material). The tree's words: TREE_HEADER (the count N, the root, the codes' sorted half, the padded
-// count P), the codes' two halves (P pairs: code, emitter), then 2N - 1 nodes of 16 words (0-2 the box's low corner,
+// count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners in the world, its mesh,
+// its triangle, its material, its shader's intensity: rgb, the radiance of its self-illumination pattern's mean).
+//
+// An emitter's radiance (the one unit, as every light's): its material's evaluated emission there, the
+// self-illumination map's pattern and colour, normalized over the map (its mean: the evaluation at every map's last
+// level), by its shader's intensity: L(x) = E(x) x lum(I) / lum(mean E). A self-illumination map is display-referred
+// (capped at white: a lamp's pattern and colour, not its intensity); the shader's radiosity power and colour of
+// emitted light are the designer's physical intensity for it, what the lightmap was baked with (an emissive texture
+// times an emissive intensity, as physically based engines author emitters). The intensity is the rule's radiance
+// for now (xgpu_vulkan_rt_emitter_intensity, matched by the rule's triangles); a shader with no radiosity power
+// lights nothing (its intensity 0). The tree's words: TREE_HEADER (the count N, the root, the codes' sorted half, the padded
+// count P, the list's word), the codes' two halves (P pairs: code, emitter), then 2N - 1 nodes of 16 words (0-2 the box's low corner,
 // 3 the power, 4-6 its high corner, 7 theta_o, 8-10 the cone's axis, 11 theta_e, 12 the left child (a leaf: its
 // emitter), 13 the right (a leaf: TREE_NONE), 14 the parent (the root: TREE_NONE), 15 the refit's stamp): the leaves
 // 0 to N - 1 in the codes' order, the internal nodes N to 2N - 2, the root N (a single leaf: 0).
+//
+// Sampling (tree_pick, lt/di.glsl's level light sources' candidates): from the root, a child by its importance at the
+// shading point (its power by the cosine bounds its cone and box allow at both ends over the squared distance:
+// Conty Estevez and Kulla's), down to a leaf, the product of the choices its chance; a point of its triangle uniform
+// by area; its light (tree_light) its material's emission there, evaluated at the shadow ray's footprint. A leaf is
+// the candidate set's row DI_TREE_ROW + its place in the tree (the same until the tree is built again). The pass's
+// draws read the tree its last draw built and refit (the indirect kernel's, after the direct light's): a buffer
+// not yet built is the hit table's stand-in, whose word 0 (mesh 0's record, never a mesh) says no emitter.
 
 layout(set = 4, binding = 3, std430) coherent buffer LightTree
 {
@@ -40,6 +57,179 @@ layout(set = 4, binding = 3, std430) coherent buffer LightTree
 #define TREE_NONE 0xFFFFFFFFu
 #define TREE_NODE_WORDS 16u
 #define TREE_PI 3.14159265
+#define TREE_EMITTER_WORDS 16u
+// (the candidate rows of the tree's leaves: above every light table row; a reservoir keeps its row x 32 exactly in a
+// float below 2^24, so up to 2^19 - DI_TREE_ROW leaves)
+#define DI_TREE_ROW 65536
+
+// whether a candidate row is the frame's dynamic lights' (its stable id in texel 7), not the level's or the tree's
+bool di_dynamic_row(int row)
+{
+    return row >= DI_DYNAMIC_ROW && row < DI_TREE_ROW;
+}
+
+// ---------- the tree as the pass reads it (its header's)
+
+uint tree_built_count()
+{
+    return ltree.words[0];
+}
+
+uint tree_at(uint node)
+{
+    return TREE_HEADER + 4u * ltree.words[3] + node * TREE_NODE_WORDS;
+}
+
+float tree_word_float(uint at)
+{
+    return uintBitsToFloat(ltree.words[at]);
+}
+
+vec3 tree_word_vec3(uint at)
+{
+    return vec3(tree_word_float(at), tree_word_float(at + 1u), tree_word_float(at + 2u));
+}
+
+// the root's power (0 no tree)
+float tree_power()
+{
+    return tree_built_count() > 0u ? tree_word_float(tree_at(ltree.words[1]) + 3u) : 0.0;
+}
+
+// a node's importance at p (shaded its receiving normal): power x cos(theta') x cos(theta_i') / d^2, theta' the
+// angle from the cone's axis to the point less the cone's and the box's spreads (0 past theta_e: no light this
+// way), theta_i' the receiver's angle to the box less the box's spread; within the box's sphere no bound
+float tree_importance(uint node, vec3 p, vec3 shaded)
+{
+    uint at = tree_at(node);
+    float power = tree_word_float(at + 3u);
+    if (!(power > 0.0))
+        return 0.0;
+    vec3 low = tree_word_vec3(at), high = tree_word_vec3(at + 4u), middle = 0.5 * (low + high);
+    float radius = 0.5 * length(high - low);
+    vec3 to = middle - p;
+    float d2 = dot(to, to), d = sqrt(d2);
+    if (d <= radius)
+        return power / max(d2, radius * radius);
+    vec3 l = to / d;
+    float spread = asin(clamp(radius / d, 0.0, 1.0));
+    float theta = acos(clamp(dot(tree_word_vec3(at + 8u), -l), -1.0, 1.0));
+    float emitting = max(theta - tree_word_float(at + 7u) - spread, 0.0);
+    if (emitting >= tree_word_float(at + 11u))
+        return 0.0;
+    float receiving = max(acos(clamp(dot(shaded, l), -1.0, 1.0)) - spread, 0.0);
+    if (receiving >= 0.5 * TREE_PI)
+        return 0.0;
+    return power * cos(emitting) * cos(receiving) / d2;
+}
+
+// a leaf drawn at p by u: its place in the tree (-1 none), its chance
+int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
+{
+    chance = 0.0;
+    if (tree_built_count() == 0u)
+        return -1;
+    uint node = ltree.words[1];
+    float product = 1.0;
+    for (int depth = 0; depth < 64; depth++)
+    {
+        uint at = tree_at(node);
+        if (ltree.words[at + 13u] == TREE_NONE)
+        {
+            chance = product;
+            return int(node);
+        }
+        uint left = ltree.words[at + 12u], right = ltree.words[at + 13u];
+        float a = tree_importance(left, p, shaded), b = tree_importance(right, p, shaded), sum = a + b;
+        if (!(sum > 0.0))
+            return -1;
+        float share = a / sum;
+        if (u < share)
+        {
+            node = left;
+            u = u / share;
+            product *= share;
+        }
+        else
+        {
+            node = right;
+            u = (u - share) / max(1.0 - share, 1.0e-12);
+            product *= 1.0 - share;
+        }
+        u = min(u, 0.99999994);
+    }
+    return -1;
+}
+
+// a leaf's light at p (n the geometric normal, shaded the bump-mapped one) for its point xi in [0, 1)^2 (uniform
+// over its triangle by area: density 1 over xi), unshadowed, in the pass's units (the irradiance over pi: emission x
+// cos x cos x area / (pi d^2), as lt/di.glsl's triangles); its shadow ray in origin, d, t
+vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 origin, out vec3 d, out float t)
+{
+    origin = ray_origin(p, n);
+    d = vec3(0.0, 0.0, 1.0);
+    t = 0.0;
+    if (position >= tree_built_count())
+        return vec3(0.0);
+    uint at = tree_at(position), emitter = ltree.words[at + 12u];
+    uint entry = ltree.words[4] + 8u + emitter * TREE_EMITTER_WORDS;
+    vec3 corner[3];
+    for (int k = 0; k < 3; k++)
+        corner[k] = vec3(uintBitsToFloat(table.words[entry + uint(k) * 3u]),
+            uintBitsToFloat(table.words[entry + uint(k) * 3u + 1u]), uintBitsToFloat(table.words[entry + uint(k) * 3u + 2u]));
+    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u], material = table.words[entry + 11u];
+    float s = sqrt(xi.x), b1 = s * (1.0 - xi.y), b2 = s * xi.y;
+    vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0], q = corner[0] + e1 * b1 + e2 * b2;
+    vec3 to = q - p;
+    float d2 = max(dot(to, to), 1.0e-8);
+    vec3 l = to * inversesqrt(d2), normal = tree_word_vec3(at + 8u);
+    float emitting = dot(normal, -l), lit = dot(shaded, l);
+    if (emitting <= 0.0 || lit <= 0.0 || dot(n, l) <= 0.0)
+        return vec3(0.0);
+    uint record = mesh << 2, attributes = table.words[record + 1u], corners = table.words[record] + primitive * 3u;
+    vec2 uv[3];
+    for (int k = 0; k < 3; k++)
+    {
+        uint first = attributes + table.words[corners + uint(k)] * 6u;
+        uv[k] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+    }
+    vec2 st = (uv[0] + uv[1] + uv[2]) / 3.0;
+    // (the emitter's maps at the footprint the sample stands for: a point of a leaf drawn by the tree stands for its
+    // whole triangle (its chance is the leaf's), so its radiance is the maps' at the triangle's own footprint, their
+    // mean over it: the same rule as a ray's cone (lt/material.glsl), the energy the triangle sends kept exactly (a
+    // map's levels keep its mean), without the variance of a pattern's bright texels met by one point in many)
+    vec2 dx = uv[1] - uv[0], dy = uv[2] - uv[0];
+    float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
+    mat3 frame = mat3(vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x),
+        vec3(fc, sz + normal.y * normal.y * fa, -normal.y), normal);
+    Material m = material_environment(material, st, dx, dy, frame, l, pass.owners.y);
+    // (its pattern by its shader's intensity over the pattern's mean: the leaf's word 15, tree_leaf's)
+    float intensity = tree_word_float(at + 15u);
+    if (!m.known || !(intensity > 0.0))
+        return vec3(0.0);
+    vec3 ray = q - origin;
+    float length_to = length(ray);
+    // (ending short of the emitter's own surface: the rule's triangles' reach)
+    t = length_to - 0.02;
+    d = ray / max(length_to, 1.0e-6);
+    return m.emission * (intensity * lit * emitting * 0.5 * length(cross(e1, e2)) / (d2 * TREE_PI));
+}
+
+// how many of count candidates the tree's leaves take beside the rule's groups (their total groups_power, the
+// candidates' groups' L A / pi): by their powers (the tree's root's, pi L A, as L A / pi), at least one each where
+// both have light; the rest the groups'
+int tree_candidates(int count, float groups_power)
+{
+    float power = tree_power() / (TREE_PI * TREE_PI);
+    if (!(power > 0.0))
+        return 0;
+    if (!(groups_power > 0.0))
+        return count;
+    return clamp(int(floor(float(count) * power / (power + groups_power) + 0.5)), 1, count - 1);
+}
+
+#ifdef LT_INDIRECT
+// ---------- the tree's build and refit (the indirect kernel's TREE draws)
 
 // (the draw's: indirect[3] x the sub-mode | the codes' half read << 4, y the list's word in the hit table, z P, w a
 // sort step's log2 j | log2 k << 8; the frame's number, indirect[2].x, the refit's stamp)
@@ -103,7 +293,7 @@ void tree_set3(uint at, vec3 value)
 // an emitter's corner k in the world (the list's)
 vec3 tree_corner(uint emitter, int k)
 {
-    uint at = tree_list() + 8u + emitter * 12u + uint(k) * 3u;
+    uint at = tree_list() + 8u + emitter * TREE_EMITTER_WORDS + uint(k) * 3u;
     return vec3(uintBitsToFloat(table.words[at]), uintBitsToFloat(table.words[at + 1u]),
         uintBitsToFloat(table.words[at + 2u]));
 }
@@ -176,6 +366,7 @@ void tree_build(uint index)
         ltree.words[1] = n > 1 ? uint(n) : 0u;
         ltree.words[2] = sorted;
         ltree.words[3] = tree_padded();
+        ltree.words[4] = tree_list();
     }
     if (n <= 1)
     {
@@ -226,7 +417,7 @@ void tree_leaf(uint i)
     if (i >= n)
         return;
     uint emitter = ltree.words[tree_code_word(ltree.words[2], i) + 1u];
-    uint entry = tree_list() + 8u + emitter * 12u;
+    uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
     uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u], material = table.words[entry + 11u];
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
     // (its corners' coordinates and normals, the mesh's attributes)
@@ -252,7 +443,19 @@ void tree_leaf(uint i)
     // (its emission over the triangle: the maps' level whose texel covers it, the triangle's own coordinates' extent)
     Material m = material_environment(material, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0],
         mat3(t, bt, normal), -normal, pass.owners.y);
-    float power = m.known ? TREE_PI * 0.5 * twice * luminance_of(m.emission) : 0.0;
+    // (the pattern's mean over its map: every map at the level whose texel is its whole texture, a footprint of one
+    // repeat of the coordinates each way: its average)
+    Material whole = material_environment(material, (uv[0] + uv[1] + uv[2]) / 3.0, vec2(1.0, 0.0), vec2(0.0, 1.0),
+        mat3(t, bt, normal), -normal, pass.owners.y);
+    vec3 given = vec3(uintBitsToFloat(table.words[entry + 12u]), uintBitsToFloat(table.words[entry + 13u]),
+        uintBitsToFloat(table.words[entry + 14u]));
+    float mean = whole.known ? luminance_of(whole.emission) : 0.0;
+    float intensity = mean > 0.0 ? luminance_of(given) / mean : 0.0;
+    // (its power: pi x area x its radiance's mean over the triangle, never 0 for a triangle that can emit: the
+    // evaluation's combiners are not linear, so a point can glow where the triangle's mean is dark, and a leaf the
+    // tree never draws would lose that light; the floor keeps its chance above 0, the estimator unbiased)
+    float power = m.known && intensity > 0.0 ?
+        max(TREE_PI * 0.5 * twice * luminance_of(m.emission) * intensity, 1.0e-6 * twice) : 0.0;
     uint at = tree_node(i);
     tree_set3(at, min(a, min(b, c)));
     tree_set(at + 3u, power);
@@ -262,6 +465,8 @@ void tree_leaf(uint i)
     tree_set(at + 11u, 0.5 * TREE_PI);
     ltree.words[at + 12u] = emitter;
     ltree.words[at + 13u] = TREE_NONE;
+    // (a leaf's word 15, which only an internal node's refit uses: its intensity over its pattern's mean)
+    tree_set(at + 15u, intensity);
 }
 
 // the union of two orientation cones (axis, theta_o, theta_e): Conty Estevez and Kulla 2018's appendix
@@ -360,3 +565,4 @@ void tree_main(ivec2 pixel)
     else if (mode == TREE_REFIT)
         tree_refit(i);
 }
+#endif

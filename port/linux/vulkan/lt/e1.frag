@@ -1366,6 +1366,7 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
 // (LT_INDIRECT: the indirect light's and reflections' kernel instead, its own main: lt/indirect.glsl; the unified
 // direct light's list, grid and samplers with it, its main left out, for the hits' light: di.glsl's di_hit_light)
 #ifdef LT_INDIRECT
+#include "material.glsl"
 #include "di.glsl"
 #include "indirect.glsl"
 #elif defined(LT_DI)
