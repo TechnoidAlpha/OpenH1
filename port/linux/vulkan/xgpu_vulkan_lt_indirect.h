@@ -36,6 +36,9 @@ struct xgpu_vulkan_lt_indirect_frame
 	const void *params;
 	size_t params_size, control_offset;
 	const int32_t *rectangle;
+	/* the output's window corners (its pixels: the pass's own unless it
+	lights at a reduced resolution): the light grid's view row */
+	const int32_t *output_corners;
 	/* XGPU_VULKAN_LT_* (xgpu_vulkan_lt.h); the count's cap; the count
 	started again; the last frame's inputs had */
 	int mode, cap, start, previous_valid;
@@ -53,6 +56,8 @@ struct xgpu_vulkan_lt_indirect_frame
 read once); the light the surfaces read is then twice as wide, its right
 half the reflections' (xgpu_vulkan_lt_indirect_final) */
 int xgpu_vulkan_lt_indirect_on(void);
+/* its kernels' pipelines asked for (xgpu_vulkan_lt_prepare's), where it is on */
+void xgpu_vulkan_lt_indirect_prepare(void);
 /* the frame's indirect light and reflections: the diffuse light the
 denoiser (or, accumulated, the surfaces) then takes (the direct and the
 indirect, one signal), or NULL where there is none (the direct as it is) */
@@ -61,6 +66,12 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 phase its blocks were traced at, whether the direct light is to be left out
 (HALO_LT_INDIRECT=only); NULL where none was drawn */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_bounce(int *phase, int *only);
+/* the denoisers' guides this pass draws (xgpu_vulkan_lt.h): the bounce's
+(half resolution), the reflections' direct specular and indirect specular,
+into images (XGPU_VULKAN_LT_INDIRECT_GUIDES of them, NULL none); valid's bit
+k: images[k] is this frame's */
+#define XGPU_VULKAN_LT_INDIRECT_GUIDES 3
+void xgpu_vulkan_lt_indirect_guides(struct xgpu_vulkan_image **images, uint32_t *valid);
 /* this frame's reflections' noisy radiance (their rays: rgb, a the hit's
 distance, less than 0 none) and their hits' share (counted), for the
 denoiser; NULL where they are not drawn */

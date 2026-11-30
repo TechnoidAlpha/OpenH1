@@ -94,6 +94,9 @@ struct host_render_backend
 	void (*picture_top)(void *context, uint32_t top);
 	/* display.gamma: the setting (a float's bits), from the next present on */
 	void (*gamma)(void *context, uint32_t gamma);
+	/* display.color_filter: the setting (xgpu_hdr_color_filter_value's;
+	0 none), from the next present on; NULL where the backend has none */
+	void (*color_filter)(void *context, uint32_t value);
 	/* display.render_scale: a smaller frame scaled up sharply (1) or
 	smoothly (0), from the next present on */
 	void (*sharp_upscale)(void *context, uint32_t sharp);
@@ -420,6 +423,13 @@ host_render_stream_latency: nanoseconds of CLOCK_MONOTONIC, the game's. */
 #define HOST_RENDER_DISPLAY_BOUNDED 2
 #define HOST_RENDER_DISPLAY_VARIABLE 3
 void host_render_stream_display_paced(int paced);
+/* (any thread; HOST_RENDER_DISPLAY_VARIABLE's) display.low_latency: least
+(on, and auto, which is on: the default) gives each frame the lead the last
+frame measured, so that its wait on the GPU behind the frame before is
+driven to nothing; 0 (off) the most of the last frames', so that the GPU is
+never left waiting for a frame whose work ran long (frame_pacing.h's
+frame_pacing_lead) */
+void host_render_stream_variable_latency(int least);
 /* (any thread) the most frames whose work (the GPU's included) may be
 unfinished, besides the one the game has just given, when it starts the
 next: 0 for a display that queues the frames presented (vsync's FIFO), so

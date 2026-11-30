@@ -175,6 +175,10 @@ static struct
 	uint32_t frames, repeated, unknown;
 	float input_to_screen[STATISTICS_FRAMES];
 	uint32_t input_to_screen_count;
+	/* (the render thread's) display.low_latency's lead as last told the
+	stream, host_render_stream_variable_latency: 2 the last frame's, 1 the
+	most of the last frames' (0: not told) */
+	int variable_least;
 } pacing =
 {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
@@ -644,11 +648,18 @@ int xgpu_vulkan_pacing_mode(int mode, int interval, int fifo, uint64_t period)
 	present, Windows' too since issue #274 measured it unpaced: five
 	refreshes queued. Off: bounded, never more frames queued than one. VRR:
 	each frame started just in time for the GPU, frame_pacing.h) */
-	int level = mode == 3 ? HOST_RENDER_DISPLAY_VARIABLE : mode == 2 ? HOST_RENDER_DISPLAY_BOUNDED :
+	int level = mode == 3 || mode == 4 ? HOST_RENDER_DISPLAY_VARIABLE : mode == 2 ? HOST_RENDER_DISPLAY_BOUNDED :
 		HOST_RENDER_DISPLAY_PACED;
 	int wanted = pacing.available && fifo && thread_start() ? level : 0;
 	int ready;
 
+	/* (VRR: display.low_latency on and auto, each frame's lead the last
+	frame's; off, 4, the most of the last frames') */
+	if (pacing.variable_least != (mode != 4 ? 1 : 0) + 1)
+	{
+		pacing.variable_least = (mode != 4 ? 1 : 0) + 1;
+		host_render_stream_variable_latency(mode != 4);
+	}
 	pthread_mutex_lock(&pacing.lock);
 	pacing.interval = interval;
 	if (period)

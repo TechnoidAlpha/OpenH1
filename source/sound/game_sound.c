@@ -694,6 +694,79 @@ long unspatialized_impulse_sound_new(
 		0);
 }
 
+/* port: audio.propagation "inhouse": a sound of the player's own body (a
+hit on the shields: player_effects.c) heard from the way it came, toward
+(the world's direction from the head), just outside the helmet in the
+listener's space (forward, left, up: the relative mode, as a 3D channel
+plays it; sound_manager.c); in the other modes, or with no direction or
+camera, unplaced as the Xbox played it */
+#define BODY_SOUND_DISTANCE 0.5f
+
+long body_impulse_sound_new(
+	long definition_index,
+	short local_player_index,
+	real_vector3d const *toward,
+	real scale)
+{
+	boolean acoustic_game_inhouse(void);
+	struct observer_result const *camera = NULL;
+
+	if (toward && local_player_index != NONE && acoustic_game_inhouse())
+		camera = observer_get_camera(local_player_index);
+	if (camera)
+	{
+		real_vector3d left, relative;
+
+		cross_product3d(&camera->up, &camera->forward, &left);
+		set_real_vector3d(&relative,
+			dot_product3d(toward, &camera->forward),
+			dot_product3d(toward, &left),
+			dot_product3d(toward, &camera->up));
+		if (normalize3d(&relative) > 0.f)
+		{
+			struct sound_source source;
+
+			csmemset(&source, 0, sizeof(source));
+			source.spatialization_mode = _sound_spatialization_mode_relative;
+			source.scale = scale;
+			source.gain = 1.f;
+			source.location.position.x = relative.i * BODY_SOUND_DISTANCE;
+			source.location.position.y = relative.j * BODY_SOUND_DISTANCE;
+			source.location.position.z = relative.k * BODY_SOUND_DISTANCE;
+			set_real_vector3d(&source.location.forward, -relative.i, -relative.j, -relative.k);
+			source.location.game_location.cluster_index = NONE;
+			game_sound_speech_begin(definition_index, NONE);
+
+			return sound_new_impulse(definition_index, &source, NONE, NULL, NULL, 0);
+		}
+	}
+
+	return unspatialized_impulse_sound_new(definition_index, scale);
+}
+
+/* port: audio.propagation "inhouse": a pickup heard at the hand that took
+it (the unit's right hand's marker, or its left's), as a sound of the world
+(object_impulse_sound_new); in the other modes, or with no unit or hand,
+unplaced as the Xbox played it */
+long hand_impulse_sound_new(
+	long definition_index,
+	long unit_index,
+	real scale)
+{
+	boolean acoustic_game_inhouse(void);
+	struct object_marker marker;
+
+	if (unit_index != NONE && acoustic_game_inhouse() &&
+		(object_get_marker_by_name(unit_index, "right hand", &marker, 1) ||
+		object_get_marker_by_name(unit_index, "left hand", &marker, 1)))
+	{
+		return object_impulse_sound_new(unit_index, definition_index, marker.node_index,
+			&marker.node_matrix.position, &marker.node_matrix.forward, scale);
+	}
+
+	return unspatialized_impulse_sound_new(definition_index, scale);
+}
+
 /* port: a co-op host sends its scripts' sounds to its clients
 (port/linux/game/network_coop.c; the kinds are in network_distributed.h) */
 enum
@@ -746,13 +819,18 @@ void scripted_sound_new(
 				&position,
 				&forward,
 				scale);
-			if (impulse_sound_index != NONE)
-			{
-				object_type_notify_impulse_sound(
-					source_object_index,
-					definition_index,
-					impulse_sound_index);
-			}
+			/* port: its speaker speaks it (unit_notify_impulse_sound: its
+			speech, which the AI's conversations and the scripts wait on)
+			whether or not the sound manager plays it: it plays it if it can
+			be heard from the listeners, which the frames drawn place at the
+			cameras (sound_render_listeners), and has a channel, by the clock;
+			the game state is the same in every run, drawn or not (a demo's
+			playback with debug.null_renderer, --fast, parted at the first
+			line a script gave a unit) */
+			object_type_notify_impulse_sound(
+				source_object_index,
+				definition_index,
+				impulse_sound_index);
 		}
 		else
 		{

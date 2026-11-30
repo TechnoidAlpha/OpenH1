@@ -34,13 +34,19 @@ nodes. Read only; render-only.
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
+#include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
 #include "cache/texture_cache.h"
+#include "game/game_globals.h"
+#include "rasterizer/common/rasterizer_common.h"
+#include "mods.h"
+#include "rasterizer/rasterizer.h"
 
 #include "world_proxies_source.h"
 #include "world_rt.h"
 #include "world_scene.h"
+#include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
 
 #include <stddef.h>
@@ -783,6 +789,7 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 					if (mesh->vertex_count + vertex_count > vertex_room || mesh->material_count >= material_room)
 						return 0;
 					material_describe(material->shader.index, &mesh->materials[mesh->material_count]);
+					mesh->materials[mesh->material_count].permutation = material->permutation_index;
 					mesh->materials[mesh->material_count].maps[WORLD_RT_MAP_LIGHTMAP].bitmap =
 						lightmap->bitmap_index != NONE ? structure_bsp->lightmap_group.index : NONE;
 					mesh->materials[mesh->material_count].maps[WORLD_RT_MAP_LIGHTMAP].index = lightmap->bitmap_index;
@@ -924,6 +931,10 @@ what it adds) */
 	{
 		material_describe(reference->shader.index, &mesh->materials[mesh->material_count]);
 		mesh->materials[mesh->material_count].region = region;
+		/* (an environment shader on a model: drawn as a model's, its own
+		material: world_rt_material_of_model) */
+		mesh->materials[mesh->material_count].as_model =
+			shader && shader->base.type == _world_rt_shader_type_environment;
 		if (surfaces == WORLD_RT_SURFACES_ADDITIVE)
 			additive_map(shader, &mesh->materials[mesh->material_count]);
 		for (index = 0; index < vertex_buffer->count; index++)
@@ -1298,6 +1309,12 @@ char const *world_rt_source_name(long definition)
 	return definition == NONE ? "none" : tag_get_name(definition);
 }
 
+int world_rt_source_shader_type(long shader_index)
+{
+	return shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		(int)shader_definition_get(shader_index)->base.type : -1;
+}
+
 /* ---------- an object lamp's glow, a transparent generic shader's stages
 run on the CPU (world_rt.c's object lamps) */
 
@@ -1334,6 +1351,82 @@ int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
 	return TRUE;
 }
 
+static unsigned int world_rt_eval_rgb(real_rgb_color const *color);
+
+long world_rt_source_definition_shaders(long definition, long *shaders, long maximum)
+{
+	struct model const *model = definition_model(definition);
+	long index, count = 0;
+
+	if (!model || !model->shaders.address)
+		return 0;
+	for (index = 0; index < model->shaders.count && count < maximum; index++)
+	{
+		struct world_rt_model_shader_reference const *reference =
+			TAG_BLOCK_GET_ELEMENT(&model->shaders, index, struct world_rt_model_shader_reference);
+
+		if (reference->shader.index != NONE)
+			shaders[count++] = reference->shader.index;
+	}
+	return count;
+}
+
+int world_rt_source_model_colours(long id, long shader_index, double game_time, unsigned int *si, unsigned int *cc)
+{
+	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		shader_definition_get(shader_index) : NULL;
+	struct world_rt_shader_model const *model = (void const *)shader;
+	byte const *tag = (byte const *)shader;
+	struct world_rt_source_shading shading;
+	real_rgb_color colour, change;
+	unsigned long seed = (unsigned long)id;
+	real phase, fraction;
+	short change_source, source;
+
+	*si = 0;
+	*cc = 0x00FFFFFFu;
+	if (!shader)
+		return FALSE;
+	/* (an environment shader drawn on a model: rasterizer_xbox_models.c's
+	rasterizer_model_draw_environment_shader, no self-illumination, a white
+	change colour) */
+	if (shader->base.type == _world_rt_shader_type_environment)
+		return TRUE;
+	if (shader->base.type != _world_rt_shader_type_model || !world_rt_source_shading(id, &shading))
+		return FALSE;
+	/* (rasterizer_xbox_models.c's _rasterizer_model_draw: the
+	self-illumination's phase, random by the object unless the shader says
+	not, its animation's lerp at the frame's time, by its colour source;
+	the change colour its source's, else white) */
+	phase = TEST_FLAG(*(word const *)(tag + 0x6C), 0) ? 0.0f : real_seed_random(&seed);
+	fraction = model->self_illumination_animation_period != 0.0f ?
+		periodic_function_evaluate(model->self_illumination_animation_function,
+			game_time / model->self_illumination_animation_period + phase) : 0.0f;
+	colour.red = model->self_illumination_lower.red + (model->self_illumination_upper.red -
+		model->self_illumination_lower.red) * fraction;
+	colour.green = model->self_illumination_lower.green + (model->self_illumination_upper.green -
+		model->self_illumination_lower.green) * fraction;
+	colour.blue = model->self_illumination_lower.blue + (model->self_illumination_upper.blue -
+		model->self_illumination_lower.blue) * fraction;
+	source = model->self_illumination_color_source;
+	if (source > 0 && source < 5)
+	{
+		colour.red *= shading.colours[source - 1][0];
+		colour.green *= shading.colours[source - 1][1];
+		colour.blue *= shading.colours[source - 1][2];
+	}
+	change_source = *(short const *)(tag + 0x4C);
+	if (change_source > 0 && change_source < 5)
+	{
+		change.red = shading.colours[change_source - 1][0];
+		change.green = shading.colours[change_source - 1][1];
+		change.blue = shading.colours[change_source - 1][2];
+		*cc = world_rt_eval_rgb(&change);
+	}
+	*si = world_rt_eval_rgb(&colour);
+	return TRUE;
+}
+
 static struct world_rt_shader_transparent_generic const *glow_shader(long shader_index)
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
@@ -1347,14 +1440,6 @@ static struct world_rt_shader_transparent_generic const *glow_shader(long shader
 		generic->stages.count <= 0 || !generic->stages.address)
 		return NULL;
 	return generic;
-}
-
-int world_rt_source_energy(long shader_index)
-{
-	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
-		shader_definition_get(shader_index) : NULL;
-
-	return shader && additive_map(shader, NULL) && !(shader->base.radiosity.power > 0.0f);
 }
 
 int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
@@ -1546,4 +1631,501 @@ void world_rt_source_glow(long shader, unsigned long const texels[4], struct wor
 	every generic shader's) */
 	for (channel = 0; channel < 3; channel++)
 		rgb[channel] = PIN(registers[12][channel], 0.0f, 1.0f);
+}
+
+/* ---------- the engine's one material evaluation (~/dev/rt2-material-pass.md)
+
+What lt/material.glsl reads of a shader's tag to compute what the original
+passes combine (rasterizer_xbox_environment.c's lightmap and diffuse
+texture passes' combiners, the design's section 1.1), with nothing of the
+passes: the same tag fields, the same maps as the draws bind them (each a
+group's bitmap of the draw's permutation, or the game's default texture of
+the usage where there is none: rasterizer_set_texture's), the same scales,
+and the constants quantized to the 8-bit values the combiners read. */
+
+/* (rasterizer_xbox_environment.c's shader_environment_definition, whole) */
+struct world_rt_eval_environment_diffuse
+{
+	word flags;
+	short pad02;
+	byte reserved04[0x18];
+	struct tag_reference base_map;
+	byte reserved2C[0x18];
+	short detail_map_function;
+	short pad46;
+	real primary_detail_map_scale;
+	struct tag_reference primary_detail_map;
+	real secondary_detail_map_scale;
+	struct tag_reference secondary_detail_map;
+	byte reserved70[0x18];
+	short micro_detail_map_function;
+	short pad8A;
+	real micro_detail_map_scale;
+	struct tag_reference micro_detail_map;
+	real_rgb_color material_color;
+	byte reservedAC[0xC];
+	real bump_map_scale;
+	struct tag_reference bump_map;
+	real_vector2d runtime_bump_map_scale;
+	byte reservedD4[0x40];
+};
+
+struct world_rt_eval_environment_self_illumination
+{
+	word flags;
+	short pad02;
+	byte reserved04[0x18];
+	real_rgb_color primary_on_color, primary_off_color;
+	short primary_animation_function;
+	short pad36;
+	real primary_animation_period, primary_animation_phase;
+	byte reserved40[0x18];
+	real_rgb_color secondary_on_color, secondary_off_color;
+	short secondary_animation_function;
+	short pad72;
+	real secondary_animation_period, secondary_animation_phase;
+	byte reserved7C[0x18];
+	real_rgb_color plasma_on_color, plasma_off_color;
+	short plasma_animation_function;
+	short padAE;
+	real plasma_animation_period, plasma_animation_phase;
+	byte reservedB8[0x18];
+	real map_scale;
+	struct tag_reference map;
+};
+
+struct world_rt_eval_environment_specular
+{
+	word flags;
+	short type;
+	long unused04[4];
+	real brightness;
+	long unused18[5];
+	real_rgb_color view_perpendicular_color, view_parallel_color;
+	long unused44[4];
+};
+
+struct world_rt_eval_environment_reflection
+{
+	word flags;
+	short type;
+	real lightmap_brightness_scale;
+	long unused1[7];
+	real view_perpendicular_brightness, view_parallel_brightness;
+	long unused2[4];
+	real mirror_index_of_refraction, mirror_depth;
+	long unused3[4];
+	struct tag_reference cube_map;
+	long unused4[4];
+};
+
+struct world_rt_eval_environment
+{
+	struct shader shader;
+	word flags;
+	short type;
+	real lens_flare_spacing;
+	struct tag_reference lens_flare;
+	long unused[11];
+	struct world_rt_eval_environment_diffuse diffuse;
+	struct world_rt_eval_environment_self_illumination self_illumination;
+	byte reserved23C[0x18];
+	struct world_rt_eval_environment_specular specular;
+	struct world_rt_eval_environment_reflection reflection;
+};
+
+/* (its layout the hit's mirror's, world_rt_shader_environment, where that
+has the same maps) */
+/* (shader_model's: its flags, detail function and mask where M2 reads them,
+rasterizer_xbox_models.c's shader_model_properties, beside the hit's
+mirror's maps) */
+typedef char verify_world_rt_eval_model_maps[offsetof(struct world_rt_shader_model, multipurpose_map) == 0xBC &&
+	offsetof(struct world_rt_shader_model, detail_map_scale) == 0xD8 && offsetof(struct world_rt_shader_model, flags) == 0x28 ?
+	1 : -1];
+typedef char verify_world_rt_eval_environment_base_map[
+	offsetof(struct world_rt_eval_environment, diffuse.base_map) == 0x88 ? 1 : -1];
+typedef char verify_world_rt_eval_environment_primary_detail_map[
+	offsetof(struct world_rt_eval_environment, diffuse.primary_detail_map) == 0xB8 ? 1 : -1];
+typedef char verify_world_rt_eval_environment_bump_map[
+	offsetof(struct world_rt_eval_environment, diffuse.bump_map) == 0x128 ? 1 : -1];
+
+enum
+{
+	/* (rasterizer_xbox_environment.c's flags) */
+	_world_rt_eval_environment_alpha_tested_bit = 0,
+	_world_rt_eval_environment_bump_map_is_specular_mask_bit = 1,
+	_world_rt_eval_environment_true_atmospheric_fog_bit = 2,
+	_world_rt_eval_rescale_detail_maps_bit = 0,
+	_world_rt_eval_self_illumination_unfiltered_bit = 0,
+	_world_rt_eval_specular_overbright_bit = 0,
+	_world_rt_eval_specular_extra_shiny_bit = 1,
+	_world_rt_eval_specular_lightmap_bit = 2,
+	_world_rt_eval_reflection_dynamic_mirror_bit = 0,
+	/* (a bitmap's type, and the default textures' usages: rasterizer_
+	set_texture's, as the environment's passes ask) */
+	_world_rt_eval_bitmap_2d = 0,
+	_world_rt_eval_bitmap_cube = 2,
+	_world_rt_eval_usage_additive = 0,
+	_world_rt_eval_usage_multiplicative = 1,
+	_world_rt_eval_usage_detail = 2,
+	_world_rt_eval_usage_bump = 3,
+};
+
+/* (bitmaps_inlines.h's real_rgb_color_to_pixel32, and decals.c's
+real_a_rgb_color_to_pixel32, real_alpha_to_pixel32: the same rounding, so
+the evaluation reads the combiners' own 8-bit constants) */
+static unsigned int world_rt_eval_byte(real value)
+{
+	return (unsigned int)((long)__builtin_rint((double)value * 255.0) & 0xff);
+}
+
+static unsigned int world_rt_eval_rgb(real_rgb_color const *color)
+{
+	return world_rt_eval_byte(color->blue) | (world_rt_eval_byte(color->green) << 8) |
+		(world_rt_eval_byte(color->red) << 16);
+}
+
+static unsigned int world_rt_eval_argb(real alpha, real_rgb_color const *color)
+{
+	return world_rt_eval_rgb(color) | ((unsigned int)((long)__builtin_rint((double)alpha * 255.0)) << 24);
+}
+
+/* a map as a draw binds it (rasterizer_set_texture): the tag's bitmap of
+the permutation, where it has one of the type; else the default texture's
+bitmap of the usage (bitmap NONE: none at all); its size (the mods'
+scale in: rasterizer_bitmap_map_dimensions') */
+static void world_rt_eval_map(long bitmap_group, short type, short usage, short permutation,
+	struct world_rt_source_map *map, short size[2])
+{
+	struct bitmap_data *bitmap = NULL;
+
+	map->bitmap = NONE;
+	map->index = 0;
+	size[0] = size[1] = 0;
+	if (bitmap_group != NONE)
+	{
+		long count = bitmap_group_get(bitmap_group)->bitmaps.count;
+
+		if (count > 0)
+		{
+			bitmap = bitmap_group_try_and_get_bitmap(bitmap_group, (short)(permutation % count));
+			if (bitmap && bitmap->type == type)
+			{
+				map->bitmap = bitmap_group;
+				map->index = (short)(permutation % count);
+			}
+			else
+				bitmap = NULL;
+		}
+	}
+	if (!bitmap)
+	{
+		long default_group = global_rasterizer_data->default_textures[type].index;
+
+		if (default_group != NONE)
+			bitmap = bitmap_group_try_and_get_bitmap(default_group, usage);
+		if (bitmap)
+		{
+			map->bitmap = default_group;
+			map->index = usage;
+		}
+	}
+	if (bitmap)
+	{
+		real scale = mod_bitmaps_size_scale(bitmap);
+
+		size[0] = bitmap->width;
+		size[1] = bitmap->height;
+		if (scale != 1.f)
+		{
+			size[0] = (short)((real)bitmap->width * scale + 0.5f);
+			size[1] = (short)((real)bitmap->height * scale + 0.5f);
+		}
+	}
+}
+
+int world_rt_source_material_eval(long shader_index, short permutation, int as_model, struct world_rt_source_eval *eval)
+{
+	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		shader_definition_get(shader_index) : NULL;
+	struct world_rt_eval_environment const *environment;
+	struct world_rt_material_eval *record = &eval->record;
+	short base[2], primary[2], secondary[2], micro[2], unused[2];
+	real rescale[6];
+	int map;
+
+	memset(eval, 0, sizeof(*eval));
+	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+		eval->maps[map].bitmap = NONE;
+	/* (every class: the shader's intensity as the lightmap tool baked it,
+	its radiosity power x colour of emitted light, linearized keeping the
+	tool's luminance, in the one unit: lt_emitters.c's rule, its energy
+	class's factor left out; xgpu_stream.h's intensity) */
+	if (shader && shader->base.radiosity.power > 0.0f && isfinite(shader->base.radiosity.power))
+	{
+		float colour[3];
+
+		colour[0] = shader->base.radiosity.color_of_emitted_light.red;
+		colour[1] = shader->base.radiosity.color_of_emitted_light.green;
+		colour[2] = shader->base.radiosity.color_of_emitted_light.blue;
+		lt_light_colour_tool(colour, record->intensity);
+		for (map = 0; map < 3; map++)
+			record->intensity[map] *= shader->base.radiosity.power * LT_TOOL_K;
+		record->radiosity_power = shader->base.radiosity.power;
+	}
+	if (shader && shader->base.type == _world_rt_shader_type_model)
+	{
+		/* (shader_model, M2: what its pass's combiners take of the tag
+		alone, its detail function and mask, whether the detail is after
+		the reflection, its true atmospheric fog (rasterizer_xbox_models.c's
+		set_environment_shader_pixel_shader); its maps, scales and the
+		object's colours are the draw's own: lt/material_draw.frag's MODEL) */
+		byte const *tag = (byte const *)shader;
+		word flags = *(word const *)(tag + 0x28);
+		short function = *(short const *)(tag + 0xD4), mask = *(short const *)(tag + 0xD6);
+
+		if (function < 0 || function > 2 || mask < 0 || mask > 8)
+			return 0;
+		record->class_bits = 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ | ((unsigned int)function << 6) |
+			((unsigned int)mask << 8) | (TEST_FLAG(flags, 0) ? 1u << 12 : 0u) | (TEST_FLAG(flags, 4) ? 1u << 13 : 0u);
+		/* (and for a ray's hit, which has no draw: the maps as the draw
+		binds them, the scales and the reflection's constants of the tag,
+		xgpu_stream.h's model class) */
+		{
+			struct world_rt_shader_model const *model = (void const *)shader;
+			real_rgb_color const *perpendicular_tint = (real_rgb_color const *)(tag + 0x148);
+			real_rgb_color const *parallel_tint = (real_rgb_color const *)(tag + 0x158);
+			short unused[2];
+
+			world_rt_eval_map(model->base_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_multiplicative,
+				permutation, &eval->maps[0], unused);
+			world_rt_eval_map(model->detail_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_detail,
+				permutation, &eval->maps[1], unused);
+			world_rt_eval_map(model->multipurpose_map.index, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_multiplicative, permutation, &eval->maps[2], unused);
+			record->detail_scale[0] = model->map_u_scale;
+			record->detail_scale[1] = model->map_v_scale;
+			record->detail_scale[2] = model->detail_map_scale;
+			record->detail_scale[3] = model->detail_map_scale * *(real const *)(tag + 0xEC);
+			record->bump_scale[0] = *(real const *)(tag + 0x13C);
+			record->bump_scale[1] = *(real const *)(tag + 0x140);
+			record->specular_brightness = *(real const *)(tag + 0x144);
+			record->lightmap_brightness_scale = *(real const *)(tag + 0x154);
+			record->reflection_perpendicular = world_rt_eval_rgb(perpendicular_tint);
+			record->reflection_parallel = world_rt_eval_rgb(parallel_tint);
+		}
+		return 1;
+	}
+	if (!shader || shader->base.type != _world_rt_shader_type_environment || permutation < 0)
+		return 0;
+	environment = (void const *)shader;
+	/* (drawn on a model: rasterizer_xbox_models.c's
+	rasterizer_model_draw_environment_shader, a model's combiners with the
+	environment's detail function, no detail mask, no self-illumination, a
+	white change colour, the reflection's mask the base and detail maps'
+	alphas, the cutout the bump map's alpha; its maps the draw's own) */
+	if (as_model)
+	{
+		if (environment->diffuse.detail_map_function < 0 || environment->diffuse.detail_map_function > 2)
+			return 0;
+		record->class_bits = 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ |
+			((unsigned int)environment->diffuse.detail_map_function << 6) |
+			(TEST_FLAG(environment->flags, _world_rt_eval_environment_true_atmospheric_fog_bit) ? 1u << 13 : 0u) |
+			(1u << 14) /* XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL */;
+		/* (for a ray's hit, as the model class's: the draw's maps, base,
+		primary detail, the bump map where alpha-tested (its stage 2), its
+		scales and its reflection's constants, the reflection pass's
+		brightnesses and the specular colours) */
+		{
+			short unused[2];
+
+			world_rt_eval_map(environment->diffuse.base_map.index, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_multiplicative, permutation, &eval->maps[0], unused);
+			world_rt_eval_map(environment->diffuse.primary_detail_map.index, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_detail, permutation, &eval->maps[1], unused);
+			world_rt_eval_map(TEST_FLAG(environment->flags, _world_rt_eval_environment_alpha_tested_bit) ?
+				environment->diffuse.bump_map.index : NONE, _world_rt_eval_bitmap_2d,
+				_world_rt_eval_usage_multiplicative, permutation, &eval->maps[2], unused);
+			record->detail_scale[0] = record->detail_scale[1] = 1.0f;
+			record->detail_scale[2] = record->detail_scale[3] = environment->diffuse.primary_detail_map_scale;
+			record->specular_brightness = environment->reflection.view_perpendicular_brightness;
+			record->lightmap_brightness_scale = environment->reflection.view_parallel_brightness;
+			record->reflection_perpendicular = world_rt_eval_rgb(&environment->specular.view_perpendicular_color);
+			record->reflection_parallel = world_rt_eval_rgb(&environment->specular.view_parallel_color);
+		}
+		return 1;
+	}
+	/* (the passes assert these: rasterizer_xbox_environment.c) */
+	if (environment->type < 0 || environment->type > 2 || environment->diffuse.detail_map_function < 0 ||
+		environment->diffuse.detail_map_function > 2 || environment->diffuse.micro_detail_map_function < 0 ||
+		environment->diffuse.micro_detail_map_function > 2)
+		return 0;
+	/* (xgpu_stream.h's XGPU_WORLD_RT_EVAL_*: the environment class, its
+	type and functions, animated: its values sent every frame) */
+	record->class_bits = 1u | ((unsigned int)environment->type << 4) |
+		((unsigned int)environment->diffuse.detail_map_function << 6) |
+		((unsigned int)environment->diffuse.micro_detail_map_function << 8) | (1u << 20);
+	if (TEST_FLAG(environment->flags, _world_rt_eval_environment_alpha_tested_bit))
+		record->class_bits |= 1u << 10;
+	if (TEST_FLAG(environment->flags, _world_rt_eval_environment_bump_map_is_specular_mask_bit))
+		record->class_bits |= 1u << 11;
+	/* (the texture pass's maps: stage 0 multiplicative, 1-3 detail) */
+	world_rt_eval_map(environment->diffuse.base_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_multiplicative,
+		permutation, &eval->maps[0], base);
+	world_rt_eval_map(environment->diffuse.primary_detail_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_detail,
+		permutation, &eval->maps[1], primary);
+	world_rt_eval_map(environment->diffuse.secondary_detail_map.index, _world_rt_eval_bitmap_2d,
+		_world_rt_eval_usage_detail, permutation, &eval->maps[2], secondary);
+	world_rt_eval_map(environment->diffuse.micro_detail_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_detail,
+		permutation, &eval->maps[3], micro);
+	/* (the lightmap pass's: the bump map, none where it is the specular
+	mask; the self-illumination map, additive) */
+	world_rt_eval_map(TEST_FLAG(environment->flags, _world_rt_eval_environment_bump_map_is_specular_mask_bit) ? NONE :
+		environment->diffuse.bump_map.index, _world_rt_eval_bitmap_2d, _world_rt_eval_usage_bump, permutation,
+		&eval->maps[4], unused);
+	if (environment->self_illumination.map.index != NONE)
+	{
+		record->class_bits |= 1u << 12;
+		if (TEST_FLAG(environment->self_illumination.flags, _world_rt_eval_self_illumination_unfiltered_bit))
+			record->class_bits |= 1u << 13;
+		world_rt_eval_map(environment->self_illumination.map.index, _world_rt_eval_bitmap_2d,
+			_world_rt_eval_usage_additive, permutation, &eval->maps[5], unused);
+	}
+	/* (the reflection pass, where it draws: its brightnesses and type; its
+	cube map no slot: the hit's slots are 2D textures only, and the
+	reflected light is the traced one, the design's R2) */
+	if ((environment->reflection.view_perpendicular_brightness > 0.0f ||
+		environment->reflection.view_parallel_brightness > 0.0f) && environment->reflection.cube_map.index != NONE &&
+		environment->reflection.type >= 0 && environment->reflection.type <= 2)
+		record->class_bits |= (1u << 19) | ((unsigned int)environment->reflection.type << 14);
+	/* (the mirror pass, where it draws: rasterizer_xbox_environment.c's
+	_reflection_mirror_draw, by the flag and a brightness, its cube map
+	none of its) */
+	if (TEST_FLAG(environment->reflection.flags, _world_rt_eval_reflection_dynamic_mirror_bit) &&
+		(environment->reflection.view_perpendicular_brightness > 0.0f ||
+		environment->reflection.view_parallel_brightness > 0.0f))
+		record->class_bits |= 1u << 21;
+	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_overbright_bit))
+		record->class_bits |= 1u << 16;
+	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_extra_shiny_bit))
+		record->class_bits |= 1u << 17;
+	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_lightmap_bit))
+		record->class_bits |= 1u << 18;
+	/* (the texture pass's scales: rasterizer_xbox_environment.c's
+	_diffuse_texture_draw) */
+	if (TEST_FLAG(environment->diffuse.flags, _world_rt_eval_rescale_detail_maps_bit) && primary[0] && primary[1] &&
+		secondary[0] && secondary[1] && micro[0] && micro[1])
+	{
+		rescale[0] = (real)base[0] / (real)primary[0];
+		rescale[1] = (real)base[1] / (real)primary[1];
+		rescale[2] = (real)base[0] / (real)secondary[0];
+		rescale[3] = (real)base[1] / (real)secondary[1];
+		rescale[4] = (real)base[0] / (real)micro[0];
+		rescale[5] = (real)base[1] / (real)micro[1];
+	}
+	else
+		rescale[0] = rescale[1] = rescale[2] = rescale[3] = rescale[4] = rescale[5] = 1.0f;
+	record->detail_scale[0] = rescale[0] * environment->diffuse.primary_detail_map_scale;
+	record->detail_scale[1] = rescale[1] * environment->diffuse.primary_detail_map_scale;
+	record->detail_scale[2] = rescale[2] * environment->diffuse.secondary_detail_map_scale;
+	record->detail_scale[3] = rescale[3] * environment->diffuse.secondary_detail_map_scale;
+	record->detail_scale[4] = rescale[4] * environment->diffuse.micro_detail_map_scale;
+	record->detail_scale[5] = rescale[5] * environment->diffuse.micro_detail_map_scale;
+	/* (the lightmap pass's: _lightmap_draw) */
+	record->bump_scale[0] = environment->diffuse.runtime_bump_map_scale.i;
+	record->bump_scale[1] = environment->diffuse.runtime_bump_map_scale.j;
+	record->illumination_scale = environment->self_illumination.map_scale;
+	record->material_color = world_rt_eval_rgb(&environment->diffuse.material_color);
+	record->plasma_on = world_rt_eval_rgb(&environment->self_illumination.plasma_on_color);
+	record->plasma_off = world_rt_eval_rgb(&environment->self_illumination.plasma_off_color);
+	/* (the reflection pass's constants: _reflection_draw; the mirror pass's
+	the same, its stage 3's) */
+	if (record->class_bits & ((1u << 19) | (1u << 21)))
+	{
+		record->reflection_perpendicular = world_rt_eval_argb(
+			PIN(environment->reflection.view_perpendicular_brightness, 0.0f, 1.0f),
+			&environment->specular.view_perpendicular_color);
+		record->reflection_parallel = world_rt_eval_argb(PIN(environment->reflection.view_parallel_brightness, 0.0f, 1.0f),
+			&environment->specular.view_parallel_color);
+	}
+	record->specular_brightness = environment->specular.brightness;
+	record->lightmap_brightness_scale = environment->reflection.lightmap_brightness_scale;
+	record->specular_perpendicular = world_rt_eval_rgb(&environment->specular.view_perpendicular_color);
+	record->specular_parallel = world_rt_eval_rgb(&environment->specular.view_parallel_color);
+	return 1;
+}
+
+void const *world_rt_source_shader_address(long shader_index)
+{
+	return shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		(void const *)shader_definition_get(shader_index) : NULL;
+}
+
+long world_rt_source_shader_index(void const *address)
+{
+	struct tag_iterator iterator;
+	long tag_index;
+
+	if (!address)
+		return NONE;
+	tag_iterator_new(&iterator, NONE);
+	while ((tag_index = tag_iterator_next(&iterator)) != NONE)
+	{
+		if (tag_index_is_group(tag_index, SHADER_DEFINITION_TAG) &&
+			(void const *)shader_definition_get(tag_index) == address)
+			return tag_index;
+	}
+	return NONE;
+}
+
+void world_rt_source_material_of_shader(long shader_index, struct world_rt_source_material *material)
+{
+	material_describe(shader_index, material);
+}
+
+double world_rt_source_game_time(void)
+{
+	return global_frame_parameters.game_time_sec;
+}
+
+int world_rt_source_material_frame(long shader_index, double game_time, struct world_rt_material_frame *frame)
+{
+	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		shader_definition_get(shader_index) : NULL;
+	struct world_rt_eval_environment_self_illumination const *illumination;
+	real time = (real)game_time, primary_value, secondary_value, plasma_value;
+	real_rgb_color primary, secondary;
+	unsigned int index = frame->index;
+
+	memset(frame, 0, sizeof(*frame));
+	frame->index = index;
+	if (!shader || shader->base.type != _world_rt_shader_type_environment)
+		return 0;
+	/* (the base map's offset, as every environment pass has it) */
+	shader_environment_texture_animation_evaluate(shader, time, &frame->offset[0], &frame->offset[1]);
+	/* (the self-illumination's colours and plasma value, as the lightmap
+	pass makes them: _lightmap_draw, where it has a map) */
+	illumination = &((struct world_rt_eval_environment const *)shader)->self_illumination;
+	if (illumination->map.index != NONE && illumination->primary_animation_period != 0.0f &&
+		illumination->secondary_animation_period != 0.0f && illumination->plasma_animation_period != 0.0f)
+	{
+		primary_value = periodic_function_evaluate(illumination->primary_animation_function,
+			(time + illumination->primary_animation_phase) / illumination->primary_animation_period);
+		secondary_value = periodic_function_evaluate(illumination->secondary_animation_function,
+			(time + illumination->secondary_animation_phase) / illumination->secondary_animation_period);
+		plasma_value = periodic_function_evaluate(illumination->plasma_animation_function,
+			(time + illumination->plasma_animation_phase) / illumination->plasma_animation_period);
+		scale_vector3d((real_vector3d const *)&illumination->primary_off_color, 1.0f - primary_value,
+			(real_vector3d *)&primary);
+		scale_vector3d((real_vector3d const *)&illumination->secondary_off_color, 1.0f - secondary_value,
+			(real_vector3d *)&secondary);
+		point_from_line3d((real_point3d const *)&primary, (real_vector3d const *)&illumination->primary_on_color,
+			primary_value, (real_point3d *)&primary);
+		point_from_line3d((real_point3d const *)&secondary, (real_vector3d const *)&illumination->secondary_on_color,
+			secondary_value, (real_point3d *)&secondary);
+		frame->primary = world_rt_eval_rgb(&primary);
+		frame->secondary = world_rt_eval_rgb(&secondary);
+		frame->plasma = (unsigned int)((long)__builtin_rint((double)plasma_value * 255.0)) << 24;
+	}
+	return 1;
 }

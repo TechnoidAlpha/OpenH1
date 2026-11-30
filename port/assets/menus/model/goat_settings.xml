@@ -9,6 +9,7 @@
 		<row key="refresh_rate" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<row key="fov" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<row key="orientation" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
+		<row key="safe_area" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<row key="hdr_display" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/brightness/brightness_screen"/>
 		<section key="section_1" title="PICTURE"/>
 		<row key="gamma" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/brightness/brightness_screen"/>
@@ -54,6 +55,7 @@
 		<row key="shield_glow" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<row key="shield_glow_intensity" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<section key="section_3" title="FRAME RATE &amp; SYNC"/>
+		<row key="monitor" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="vsync" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="vrr" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="vrr_cap_margin" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
@@ -85,13 +87,22 @@
 		<row key="dialogue_volume" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<row key="effects_volume" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<row key="background_volume" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
+		<row key="propagation" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<row key="listening_mode" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/audio_settings_screen"/>
 		<section key="section_2" title="SUBTITLES"/>
 		<row key="subtitles" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
 		<row key="subtitles_language" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
-		<section key="section_3" title="ADVANCED AUDIO"/>
+		<section key="section_3" title="COLOR FILTER"/>
+		<row key="color_filter" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="color_filter_strength" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="subtitles_plate" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<section key="section_4" title="ADVANCED AUDIO"/>
 		<row key="stereo_spread" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
 		<row key="resampler" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="menu_sounds" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="inhouse_prebake" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="speaker_render" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
+		<row key="crossover_hz" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen"/>
 	</screen>
 	<screen name="goat/controls" kind="goat" tab="CONTROLS">
 		<section key="section_0" title="MOUSE AND KEYBOARD"/>
@@ -104,6 +115,7 @@
 		<row key="menu_cursor" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/mouse_settings_screen"/>
 		<row key="key_bindings" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/mouse_settings_screen"/>
 		<row key="button_prompts" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/mouse_settings_screen"/>
+		<row key="keys" kind="bind" label="KEY BINDINGS" open="main_menu/settings_select/player_setup/player_profile_edit/controls_setup/controls_settings_screen"/>
 		<section key="section_1" title="CONTROLLER"/>
 		<row key="vr_setup" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/mouse_settings_screen"/>
 		<row key="crouch" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/mouse_settings_screen"/>
@@ -124,6 +136,7 @@
 		<row key="vibration" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/gamepad_setup_screen"/>
 		<row key="rumble_strength" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/gamepad_setup_screen"/>
 		<row key="ingame_help" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/gamepad_setup_screen"/>
+		<row key="buttons" kind="bind" label="BUTTON REMAPPING" open="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/button_remapping/button_remapping_screen"/>
 		<section key="section_4" title="PROFILE"/>
 		<row key="create_profile" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/gamepad_setup_screen"/>
 	</screen>
@@ -170,8 +183,11 @@
 		<row key="clear_caches" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
 		<section key="section_2" title="HELP"/>
 		<row key="report" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
+		<row key="safe_graphics_offer" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
 		<section key="section_3" title="ABOUT"/>
 		<row key="about" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
+		<row key="about_copy" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
+		<row key="licenses" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/profile_settings_screen"/>
 		<section key="section_4" title="MODS"/>
 		<row key="mods" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mods_settings/mods_settings_screen"/>
 		<row key="mods_folder" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mods_settings/mods_settings_screen"/>

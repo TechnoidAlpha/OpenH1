@@ -12,10 +12,11 @@ own, are placed (spread by the mixer) and fade as a 3D sound does.
 
 /* the tags: replaced by a mod or loose tag file, and a Custom Edition map
 loaded with its Halo PC tags */
-static boolean replaced[8], stock[8], custom_edition_loaded;
+static boolean replaced[8], stock[8], custom_edition_loaded, inhouse;
 
 static boolean mod_sounds_replaced(long tag_index) { return replaced[DATUM_INDEX_TO_ABSOLUTE_INDEX(tag_index)]; }
 static boolean custom_edition_cache_tags_loaded(void) { return custom_edition_loaded; }
+static boolean acoustic_game_inhouse(void) { return inhouse; }
 static boolean custom_edition_cache_stock_tag(long tag_index)
 {
 	return custom_edition_loaded && stock[DATUM_INDEX_TO_ABSOLUTE_INDEX(tag_index)];
@@ -64,6 +65,20 @@ int main(int argc, char **argv)
 		CHECK(sound_stereo_placed(TAG(CUSTOM_GUNFIRE)), "a Custom Edition map's own stereo sound is not placed");
 		CHECK(!sound_stereo_placed(TAG(HALO_PC_FLYBY)), "a Halo PC stereo flyby on a Custom Edition map is placed");
 		CHECK(sound_stereo_placed(TAG(REPLACED_GUNFIRE)), "a replacement on a Custom Edition map is not placed");
+		return 0;
+	}
+	CASE("inhouse")
+	{
+		/* audio.propagation "inhouse": the Xbox map's flyby placed too, and
+		faded as a 3D sound */
+		boolean placed;
+
+		inhouse = TRUE;
+		placed = sound_stereo_placed(TAG(FLYBY));
+		CHECK(placed, "an Xbox map's stereo flyby is not placed in inhouse");
+		CHECK(sound_stereo_fade(placed, linear, distance, minimum) == 0.25f, "a flyby placed in inhouse fades %f, "
+			"not as a 3D sound (0.25)", sound_stereo_fade(placed, linear, distance, minimum));
+		CHECK(sound_stereo_placed(TAG(HALO_PC_FLYBY)), "a Halo PC flyby is not placed in inhouse");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

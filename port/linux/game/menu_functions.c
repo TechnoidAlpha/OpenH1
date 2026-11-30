@@ -80,6 +80,12 @@ unexpectedly), opened over the main menu as the update question is
 (pc_menu_crash_question_open, main_menu/crash/crash_screen): REPORT runs
 "port crash report", SKIP (and B) "port crash dismiss".
 
+The safe graphics question (port/linux/src/safe_graphics.c, report.c: the
+run before the last lost the graphics device and the last one played with
+safe graphics), opened the same way (pc_menu_safe_question_open,
+main_menu/safe/safe_screen): KEEP SAFE (and B) runs "port safe keep",
+RESTORE "port safe restore".
+
 The rest are the PC version's, which its menus (port/assets/menus/ce)
 name and the Xbox's has not: they do nothing yet, and succeed, so that what
 their handlers open opens.
@@ -137,6 +143,7 @@ their handlers open opens.
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
 #include "menu_search.h"
 #include "menu_table.h"
+#include "menu_scroll.h"
 /* (internet play's server browser: the platform layer's) */
 #include "../src/p2p.h"
 #include "../src/browser_favorites.h"
@@ -158,11 +165,15 @@ their handlers open opens.
 /* (the lobby's bots: lobby_menu.inc) */
 #include "bots.h"
 #include "basic_training.h"
+#include "checkpoint_history.h" /* port: port/linux/game/checkpoint_history.c */
+#include "bitmaps/bitmaps.h"
+#include "bitmaps/bitmap_group.h"
 #include "bungie_net/network/transport.h"
 
 #include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <xtl.h>
 
@@ -197,6 +208,7 @@ int player_settings_profile_folder(long profile_index, char *folder, unsigned lo
 long pc_menu_widget_string_list(long definition_index);
 boolean ui_widget_port_switch(struct widget_instance *widget, char const *name, boolean *widget_deleted);
 char const *config_string(char const *name);
+unsigned long config_changes(void);
 void platform_display_apply(void);
 void platform_binding_capture_begin(void);
 void platform_binding_capture_cancel(void);
@@ -269,6 +281,8 @@ int xgpu_backend_gpu_count(void);
 int xgpu_backend_gpus(int index, const char **value, const char **name);
 /* sdl_platform.c's: whether fullscreen can set the display's refresh rate */
 int platform_refresh_rates_settable(void);
+/* (sdl_platform.c's: how many displays are connected) */
+int platform_display_count(void);
 /* the menus' pointer, their latest click on an item and the latest place
 the pointer chose one at (ui_widget.c) */
 boolean ui_widget_port_pointer(short *x);
@@ -746,6 +760,11 @@ static boolean settings_setting_folder(char const *name, char *folder, unsigned 
 	return TRUE;
 }
 
+/* a GOAT Settings' pad action's change waiting ("pad.p1.7": goat_bind.inc):
+its button kept, and its player's layout written */
+static boolean goat_pad_text(char const *name, char *text, unsigned int size, boolean default_value);
+static boolean goat_pad_write(char const *name, char const *value);
+
 /* a setting's value as text, or (default_value) its default: config.toml's,
 or the profile's: its controller's, or its own of a setting that is each
 player's */
@@ -754,6 +773,8 @@ static boolean setting_text(char const *name, char *text, unsigned int size, boo
 	char folder[1024];
 	short index;
 
+	if (!strncmp(name, "pad.p", 5))
+		return goat_pad_text(name, text, size, default_value);
 	if (!default_value && config_per_player(name) && settings_setting_folder(name, folder, sizeof(folder), NULL) &&
 		config_profile_text(folder, name, text, size))
 	{
@@ -820,6 +841,8 @@ static boolean setting_write(char const *name, char const *value)
 	char folder[1024];
 	short index;
 
+	if (!strncmp(name, "pad.p", 5))
+		return goat_pad_write(name, value);
 	if (config_per_player(name) && settings_setting_folder(name, folder, sizeof(folder), NULL))
 		return config_profile_write(folder, name, value);
 	if (settings_weapon_value(name) != NONE)
@@ -2912,6 +2935,14 @@ static boolean setting_stash(struct widget_instance *spinner, struct pc_menu_set
 	return TRUE;
 }
 
+/* the changes the last settings_pending_write could not write (GOAT
+Settings keeps them waiting and says so: goat_settings.inc's notices) */
+static struct
+{
+	struct settings_pending entries[SETTINGS_PENDING_COUNT];
+	short count;
+} settings_write_failed;
+
 /* Settings' OK, and a page's: every change kept written (display.graphics
 first, which leaves those it chooses to it: those after it, at its values,
 stay so), the window's applied, and the profile's saved; a page's goes on
@@ -2922,6 +2953,7 @@ static void settings_pending_write(boolean finish)
 
 	short pass, index;
 
+	settings_write_failed.count = 0;
 	for (pass = 0; pass < 2; pass++)
 	{
 		for (index = 0; index < settings_pending.count; index++)
@@ -2933,7 +2965,11 @@ static void settings_pending_write(boolean finish)
 			if (setting_write(entry->name, entry->value))
 				platform_log("menus: %s = %s", entry->name, entry->value);
 			else
+			{
 				platform_log("menus: could not set %s", entry->name);
+				if (settings_write_failed.count < SETTINGS_PENDING_COUNT)
+					settings_write_failed.entries[settings_write_failed.count++] = *entry;
+			}
 		}
 	}
 	settings_pending_clear();
@@ -2991,6 +3027,7 @@ static boolean settings_profile_new(struct widget_instance *widget, struct event
 
 static void settings_weapon_reset(struct widget_instance *screen);
 static void clear_caches_press(void);
+static void about_press(void);
 static void mcc_import_press(void);
 static void mcc_import_remove_press(void);
 /* Settings' search, the menu engine's (settings_search_menu.inc) */
@@ -3149,6 +3186,12 @@ static boolean settings_function(char const *name, struct widget_instance *widge
 		report_request(FALSE);
 		ui_play_audio_feedback_sound(SOUND_FORWARD);
 	}
+	else if (!strcmp(name, "about"))
+	{
+		/* (ABOUT: this build's and the computer's details copied, one line;
+		nothing is sent) */
+		about_press();
+	}
 	else if (!strcmp(name, "profiles"))
 	{
 		/* (MANAGE PROFILES: the profile manager may change player 1's
@@ -3225,6 +3268,9 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	}
 	if (!strcmp(name, "refresh_rates"))
 		return platform_refresh_rates_settable() != 0;
+	/* (more displays than one: Frame Rate & Sync's Display row, display.monitor's) */
+	if (!strcmp(name, "displays"))
+		return platform_display_count() > 1;
 	if (!strcmp(name, "vrr_found"))
 		return platform_vrr_detected() == 1 /* PLATFORM_VRR_FOUND */;
 	if (!strcmp(name, "vrr_system"))
@@ -3232,6 +3278,14 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (the frame drawn in HDR now: display.output_depth's row dimmed) */
 	if (!strcmp(name, "hdr_drawn"))
 		return halo_hdr_drawn() != 0;
+	/* (audio.propagation's "inhouse", the only mode that bakes:
+	audio.inhouse_prebake's row dimmed otherwise) */
+	if (!strcmp(name, "inhouse_heard"))
+	{
+		char const *propagation = config_string("audio.propagation");
+
+		return propagation && !strcmp(propagation, "inhouse");
+	}
 	/* (the renderer draws display.soft_particles: Vulkan's) */
 	if (!strcmp(name, "soft_effects"))
 		return halo_soft_effects_drawn() != 0;
@@ -3243,6 +3297,11 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	indicator's, which draws its dot in the high-res reticles) */
 	if (!strcmp(name, "high_res_hud_on"))
 		return config_boolean("display.high_res_hud") != 0;
+	/* (display.goat_menus on: a row a GOAT feature adds to a stock page is
+	shown there, and on GOAT Settings, only while the GOAT menus are, so that
+	the stock pages stay as they are at the defaults) */
+	if (!strcmp(name, "goat_menus"))
+		return config_boolean("display.goat_menus") != 0;
 	/* (... NVIDIA DLSS too: where its module and an NVIDIA GPU are) */
 	if (!strcmp(name, "temporal_dlss"))
 		return halo_temporal_dlss_drawn() != 0;
@@ -4100,9 +4159,33 @@ static boolean hdr_display_panel(struct widget_instance *row, wchar_t *value, wc
 	return TRUE;
 }
 
-/* Profile's ABOUT row's panel: this build (its number, or a local build's),
-and in the note its label and the Xbox build the game's sources were
-decompiled from, which the main menu used to show (the others': FALSE) */
+/* how long ABOUT's value says COPIED after a press */
+#define ABOUT_COPIED_MILLISECONDS 3000
+
+/* ABOUT's last press, 0: none */
+static unsigned long about_copied;
+
+void platform_clipboard_set(char const *text);
+
+/* "port settings about": this build's and the computer's details copied in
+one line, for a problem report written by hand (report.c's
+report_about_text; nothing is sent, and a test run leaves the clipboard
+alone: sdl_platform.c's platform_clipboard_left_alone) */
+static void about_press(void)
+{
+	char text[640];
+
+	report_about_text(text, sizeof(text));
+	platform_clipboard_set(text);
+	platform_log("menus: Settings ABOUT: build and system details copied");
+	about_copied = system_milliseconds() | 1;
+	ui_play_audio_feedback_sound(SOUND_CURSOR);
+}
+
+/* Profile's ABOUT row's panel: this build (its number, or a local build's;
+COPIED for a moment after a press), and in the note its label and the Xbox
+build the game's sources were decompiled from, which the main menu used to
+show (the others': FALSE) */
 static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t const **help)
 {
 	static wchar_t words[SETTINGS_PANEL_TEXT_LENGTH];
@@ -4111,7 +4194,7 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 	long number;
 	short length;
 
-	if (!settings_row_is(row, "about"))
+	if (!settings_row_is(row, "about") && !settings_row_is(row, "about_copy"))
 		return FALSE;
 	main_build_identity(&number, flavor, sizeof(flavor), repository, sizeof(repository), version, sizeof(version));
 	/* (the label's " | ", a comma) */
@@ -4120,7 +4203,9 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 		bar[0] = ',';
 		memmove(bar + 1, bar + 2, strlen(bar + 2) + 1);
 	}
-	if (number > 0)
+	if (about_copied && system_milliseconds() - about_copied < ABOUT_COPIED_MILLISECONDS)
+		snprintf(text, sizeof(text), "COPIED");
+	else if (number > 0)
 		snprintf(text, sizeof(text), "BUILD %ld", number);
 	else
 		snprintf(text, sizeof(text), "LOCAL BUILD");
@@ -4131,6 +4216,28 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 	}
 	snprintf(text, sizeof(text), "|%s. Made from the Xbox game's build 01.01.14.2342.%s%s", version,
 		dlss_addon_attribution() ? " " : "", dlss_addon_attribution() ? dlss_addon_attribution() : "");
+	discord_widen(text, words + length, (short)(SETTINGS_PANEL_TEXT_LENGTH - length));
+	*help = words;
+	return TRUE;
+}
+
+/* Profile's REPORT A PROBLEM row's panel, with the GOAT menus: its help,
+then which build and which OS its report names (report.c's
+report_version_os_text; the others', and the stock menus': FALSE) */
+static boolean report_panel(struct widget_instance *row, wchar_t const **help)
+{
+	static wchar_t words[SETTINGS_PANEL_TEXT_LENGTH];
+	char text[320];
+	short length;
+
+	if (!settings_row_is(row, "report") || !config_boolean("display.goat_menus"))
+		return FALSE;
+	settings_wide_copy(words, *help, SETTINGS_PANEL_TEXT_LENGTH);
+	for (length = 0; words[length]; length++)
+	{
+	}
+	text[0] = '|';
+	report_version_os_text(text + 1, sizeof(text) - 1);
 	discord_widen(text, words + length, (short)(SETTINGS_PANEL_TEXT_LENGTH - length));
 	*help = words;
 	return TRUE;
@@ -4954,6 +5061,8 @@ static void settings_panel_show(struct widget_instance *list, short tab)
 		vrr_panel(row, &help);
 		/* (Profile's ABOUT: this build) */
 		about_panel(row, value, &help);
+		/* (Profile's REPORT A PROBLEM: the build and OS its report names) */
+		report_panel(row, &help);
 		/* (Profile's CLEAR CACHES: their size, and what a press does) */
 		clear_caches_panel(row, value, &help);
 		/* (MCC Packages' IMPORT FROM MCC: where it stands, what a press does) */
@@ -6735,6 +6844,13 @@ REPORT runs "port crash report" and SKIP "port crash dismiss" */
 int pc_menu_crash_question_open(void)
 {
 	return main_menu_question_open("pc\\main_menu\\crash\\crash_screen");
+}
+
+/* report.c's: the safe graphics question (KEEP SAFE runs "port safe keep",
+RESTORE "port safe restore": safe_graphics.c) */
+int pc_menu_safe_question_open(void)
+{
+	return main_menu_question_open("pc\\main_menu\\safe\\safe_screen");
 }
 
 /* benchmark.c's: the benchmark's results, the new menus' screens/benchmark.xml
@@ -14100,10 +14216,110 @@ static void color_source_opened(void)
 	color_source.opened = TRUE;
 }
 
+/* the table's scroll by the pixel, on a screen whose table is of
+scroll="pixel" (the view's step more than 0; the stock screen's is not, and
+leaves it alone): the rows eased to where the d-pad's step, the wheel or
+the thumb put them, the chosen row the pointer's while it moved last; the
+engine's focus as it was last put on a row (the first row's index plus its
+place on the table: NONE, none yet) */
+static struct menu_scroll color_scroll;
+static short color_scroll_told = NONE;
+
+static void color_source_update_pixel(struct menu_table_view *view)
+{
+	short rows = COLOR_SOURCE_ROWS, shown = view->shown;
+	short first, chosen, focus;
+
+	if (color_source.opened || color_scroll.step != view->step)
+		menu_scroll_init(&color_scroll, rows, view->step, view->window);
+	else
+		menu_scroll_resize(&color_scroll, rows, view->window);
+	/* (as it opens: the profile's color chosen, in the window's middle, at
+	once) */
+	if (color_source.opened)
+	{
+		short saved = color_source_saved();
+
+		color_source.opened = FALSE;
+		color_scroll.chosen = saved != NONE ? saved : 0;
+		menu_scroll_to(&color_scroll, (float)color_scroll.chosen * view->step - (view->window - view->step) / 2.0f);
+		color_scroll.offset = color_scroll.target;
+		color_scroll_told = NONE;
+	}
+	/* (the engine's focus moved onto another row, a click's: that row
+	chosen, in sight) */
+	else if (view->focused != NONE && (short)(color_source.first + view->focused) != color_scroll_told)
+	{
+		color_scroll.chosen = (short)PIN(color_source.first + view->focused, 0, rows - 1);
+		menu_scroll_reveal(&color_scroll, color_scroll.chosen);
+	}
+	menu_scroll_tick(&color_scroll, view->elapsed, FALSE);
+	/* (the pointer over the rows: the row under it chosen, once it has moved
+	past its slop since the d-pad took over, and as the rows scroll under
+	it) */
+	if (view->pointer >= 0.0f)
+	{
+		menu_scroll_pointer(&color_scroll, 0.0f, view->pointer, FALSE);
+		menu_scroll_after_scroll(&color_scroll, NULL, NULL);
+	}
+	first = menu_scroll_first(&color_scroll);
+	chosen = (short)PIN(color_scroll.chosen != MENU_SCROLL_NONE ? color_scroll.chosen : 0, 0, rows - 1);
+	color_scroll.chosen = chosen;
+	/* (the focus on the chosen row's slot, or the nearest end's while it is
+	scrolled out of sight) */
+	focus = (short)PIN(chosen - first, 0, MAX(shown - 1, 0));
+	color_source.first = first;
+	color_source.chosen = chosen;
+	color_scroll_told = (short)(first + focus);
+	view->focus = focus;
+	view->count = rows;
+	view->first = first;
+	view->chosen = chosen;
+	view->shift = menu_scroll_shift(&color_scroll);
+	view->offset = color_scroll.offset;
+	view->content = color_scroll.content;
+}
+
+/* a d-pad step of the chosen row (+1 down), no further than the ends:
+taken where it moves it (at an end, the engine's) */
+static int color_source_step(short vertical)
+{
+	short before = color_scroll.chosen;
+
+	if (color_scroll.step <= 0.0f)
+		return FALSE;
+	menu_scroll_device(&color_scroll);
+	menu_scroll_step(&color_scroll, vertical, NULL, NULL);
+	return color_scroll.chosen != before;
+}
+
+/* the wheel's notches (+ down): the view scrolled a row a notch, alone */
+static void color_source_wheel(float notches)
+{
+	if (color_scroll.step > 0.0f)
+		menu_scroll_wheel(&color_scroll, notches, 1.0f);
+}
+
+/* the view put at offset at once (its thumb dragged) */
+static void color_source_scroll_to(float offset)
+{
+	if (color_scroll.step <= 0.0f)
+		return;
+	menu_scroll_to(&color_scroll, offset);
+	color_scroll.offset = color_scroll.target;
+}
+
 static void color_source_update(struct menu_table_view *view)
 {
 	short shown = view->shown, focused = view->focused;
 	short rows = COLOR_SOURCE_ROWS;
+
+	/* (a table of scroll="pixel"'s: color_source_update_pixel) */
+	if (view->step > 0.0f)
+	{
+		color_source_update_pixel(view);
+		return;
+	}
 
 	/* (as it opens: the profile's color chosen, the table from its top
 where the focus is on it (off its last row, which would scroll), else the
@@ -14178,7 +14394,8 @@ static void color_source_cell(short index, char const *column, int focused, stru
 
 struct menu_table_source const pc_menu_color_source =
 {
-	color_source_update, color_source_heading, color_source_cell, color_source_opened,
+	color_source_update, color_source_heading, color_source_cell, color_source_opened, NULL,
+	color_source_step, color_source_wheel, color_source_scroll_to,
 };
 
 /* a color.* binding's value (UTF-8; nonzero if it has one): the edited
@@ -16691,6 +16908,7 @@ boolean pc_menu_edit_leave(short local_player_index, boolean save)
 #include "campaign_menu.inc"
 /* (co-op's screens, the new engine's: HOST, JOIN, the lobby's WHO CAN JOIN) */
 #include "coop_menu.inc"
+#include "checkpoint_menu.inc"
 
 /* Controller Layouts' page and Controller Layout's screen (screens/controller_layout.xml) */
 #include "controller_layout_menu.inc"
@@ -17218,6 +17436,11 @@ boolean pc_menu_event_function_invoke(
 		{
 			/* (the crash question's: report.c) */
 			report_crash_answer(!strcmp(name, "port crash report"));
+		}
+		else if (!strcmp(name, "port safe keep") || !strcmp(name, "port safe restore"))
+		{
+			/* (the safe graphics question's: report.c, safe_graphics.c) */
+			report_safe_graphics_answer(!strcmp(name, "port safe keep"));
 		}
 		else if (!strcmp(name, "port multiplayer status end"))
 		{

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A license's text (docs/menu_screens.md, "Licenses"), as Settings' LICENSES' READ opens it (its stand-in
+screens/license_text). The tall layout of the NVIDIA DLSS add-on's license: the license's lines in the table (the row
+source licenses.text, reflowed to the column by tools/license_texts.py), scrolled with the d-pad and a page at a time
+with left and right. B goes back to the list. Its words: port/linux/src/licenses_page.c. -->
+<screen name="license_text">
+	<header title="{licenses.title}" detail="{licenses.kind}"/>
+	<table source="licenses.text" empty="{licenses.empty}" left="licenses page up" right="licenses page down">
+		<column id="line" label="LICENSE" width="388" title-width="96" grow="144" touch="12 7 340 0 144"/>
+	</table>
+	<buttons>
+		<button key="back" label="BACK"/>
+	</buttons>
+</screen>

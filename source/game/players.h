@@ -410,6 +410,18 @@ boolean player_position_switches_bsp(
 	real_point3d const *position);
 void players_note_checkpoint(
 	void);
+/* port: the scripts tested this object list against this trigger volume
+(a network co-op host's measure of how far along each player is: players.c's
+players_coop_progress) */
+void players_coop_volume_tested(
+	short trigger_volume_index,
+	long object_list_index);
+/* port: ... forgotten: a game loaded from a saved game keeps none */
+void players_coop_progress_forget(
+	void);
+/* port: ... for the demos (port/linux/game/demo.c's later parts) */
+void *players_coop_progress_port_demo_state(
+	long *size);
 /* port: network co-op's state above, which the ticks read, by part, for the
 demos (port/linux/game/demo.c's G records); NULL past the last */
 void *players_coop_port_demo_state(
@@ -417,6 +429,20 @@ void *players_coop_port_demo_state(
 	long *size);
 void players_respawn_at_checkpoint(
 	void);
+/* port: whether every player has a place on the loaded BSP to come back to
+after a team wipe (network_coop_wipe_reverts) */
+boolean players_checkpoint_places_here(
+	void);
+/* port: a network co-op host's revert (network_coop_reverted) */
+void players_coop_reverted(
+	void);
+/* port: the structure BSPs the co-op team has been in, by index (a kept
+checkpoint's label keeps them: checkpoint_history.c), and those of a kept
+checkpoint loaded added to them, as its checkpoint's */
+unsigned long players_coop_visited_structure_bsps(
+	void);
+void players_coop_visit_structure_bsps(
+	unsigned long visited);
 void players_reconnect_to_structure_bsp(
 	void);
 

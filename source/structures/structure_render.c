@@ -926,6 +926,20 @@ void structure_render_lightmaps(
 	return;
 }
 
+/* port: (structure_render.h) */
+boolean structure_render_material_pass = FALSE;
+int world_rt_material_pass_on(void); /* port: port/linux/game/world_rt.c */
+
+void structure_render_materials(
+	void)
+{
+	if (!world_rt_material_pass_on())
+		return;
+	structure_render_material_pass = TRUE;
+	structure_render_diffuse_texture();
+	structure_render_material_pass = FALSE;
+}
+
 void structure_render_diffuse_texture(
 	void)
 {

@@ -237,6 +237,11 @@ struct host_render_replay_platform
 	(HALO_LT_UNIT=<lt_lights_unit.so>: the list built again from the
 	recorded LT_INPUTS by the unit's code, port/linux/game/lt_lights_build.c) */
 	void (*lt_lights_take)(const struct xgpu_stream_lt_light *lights, uint32_t count, int window, uint32_t frame);
+	/* nonzero once the backend can no longer draw what the records ask (an
+	image's or a buffer's memory not had: the device's memory exhausted),
+	its reason into why (why_size bytes): the frames from then on would be
+	wrong pictures, so the replay fails rather than serve them (NULL: never) */
+	int (*failed)(char *why, uint32_t why_size);
 };
 
 int host_render_replay_main(int argc, char *argv[], const struct host_render_replay_platform *platform);

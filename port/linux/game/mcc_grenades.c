@@ -146,7 +146,7 @@ boolean mcc_grenades_pickup(long unit,long equipment)
         count>=MIN(grenade->maximum_count,127) || !unit_try_and_get(unit)) return FALSE;
     mcc_grenades_set(unit,type,count+1);
     player=player_index_from_unit_index(unit);
-    if (player!=NONE && player_get(player)->local_player_index!=NONE) equipment_handle_pickup(equipment);
+    if (player!=NONE && player_get(player)->local_player_index!=NONE) equipment_handle_pickup(equipment, unit);
     object_delete(equipment);
     return TRUE;
 }

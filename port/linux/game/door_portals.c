@@ -137,6 +137,9 @@ static struct
 	/* the portals shut this frame */
 	unsigned long shut[DOOR_PORTALS_MAXIMUM_PORTALS / 32];
 	short shut_count;
+	/* (audio, survey #7) the share of each portal a moving door covers this
+	frame: 1 less how far it has moved from the end where it shuts it */
+	real covered[DOOR_PORTALS_MAXIMUM_PORTALS];
 	/* for each rasterizer light this frame, the clusters it reaches only
 	through a shut portal (door_portals_light), if any */
 	boolean light_blocks[MAXIMUM_LIGHTS_PER_WINDOW];
@@ -382,6 +385,7 @@ void door_portals_update(
 	struct machine_datum *machine;
 
 	memset(door_portals.shut, 0, sizeof(door_portals.shut));
+	memset(door_portals.covered, 0, sizeof(door_portals.covered));
 	memset(door_portals.light_blocks, 0, sizeof(door_portals.light_blocks));
 	door_portals.shut_count = 0;
 	if (!pass_light_read || pass_light_read_at != config_changes())
@@ -402,7 +406,28 @@ void door_portals_update(
 			continue;
 		end = machine->device.position == 0.0f ? 0 : machine->device.position == 1.0f ? 1 : NONE;
 		if (end == NONE)
+		{
+			/* (moving, as paired at rest: the portals it shuts at an end
+			covered as much as it is still near that end; the lights'
+			portals stay open) */
+			if (door->object_index == iterator.index && door->definition_index == machine->definition_index &&
+				door->structure == structure && !memcmp(&door->position, &machine->object.position, sizeof(door->position)))
+			{
+				for (end = 0; end < 2; end++)
+				{
+					real near_end = end ? machine->device.position : 1.0f - machine->device.position;
+
+					for (index = 0; door->paired[end] && index < door->portal_count[end]; index++)
+					{
+						short portal_index = door->portals[end][index];
+
+						if (near_end > door_portals.covered[portal_index])
+							door_portals.covered[portal_index] = near_end;
+					}
+				}
+			}
 			continue;
+		}
 		/* (another object, or this one moved or in another structure, is
 		paired again) */
 		if (door->object_index != iterator.index || door->definition_index != machine->definition_index ||
@@ -437,6 +462,22 @@ static boolean door_portals_shut(
 {
 	return portal_index >= 0 && portal_index < DOOR_PORTALS_MAXIMUM_PORTALS &&
 		(door_portals.shut[portal_index >> 5] & (1ul << (portal_index & 31))) != 0;
+}
+
+/* whether a portal is shut this frame (audio.propagation "enhanced":
+port/linux/game/acoustic_game.c closes its portals as the lights' are) */
+boolean door_portals_portal_shut(
+	short portal_index)
+{
+	return door_portals_shut(portal_index);
+}
+
+/* (survey #7) the share of an open portal a moving door covers this frame,
+0 to 1 */
+real door_portals_portal_covered(
+	short portal_index)
+{
+	return portal_index >= 0 && portal_index < DOOR_PORTALS_MAXIMUM_PORTALS ? door_portals.covered[portal_index] : 0.0f;
 }
 
 /* the clusters a sphere floods into from a cluster through the portals, as

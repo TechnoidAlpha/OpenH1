@@ -24,6 +24,9 @@ Edition channel orders, which the command stream hands the host.
 #include "port_config.h"
 #include "hud_hires.h"
 #include "menu_files.h"
+#include "../game/galaxy_sky.h"
+#include "galaxy_image.h"
+#include "sky_layers.h"
 #include "menu_pictures.h"
 #include "text_hires.h"
 #include "../game/cache_file_formats.h"
@@ -421,6 +424,7 @@ void xgpu_texture_cache_begin_frame(void)
 
 	/* (the menus' vector art, drawn again for a display of another size) */
 	menu_art_begin_frame();
+	galaxy_sky_begin_frame();
 	replacement_frame++;
 	if (!changed && replacement_frame % 600)
 		return;
@@ -554,6 +558,20 @@ static unsigned int replacement_choose(DWORD resource, struct xgpu_texture_descr
 		description->levels = 1;
 		description->hires = TRUE;
 		description->hires_msdf = TRUE;
+		return image;
+	}
+	/* (ui.map's Vulkan particle sky: galaxy_sky.c) */
+	if ((image = galaxy_sky_texture(header[1], &levels)) != 0)
+	{
+		description->levels = levels;
+		description->hires = TRUE;
+		return image;
+	}
+	/* (the sky layers under it: sky_layers.c) */
+	if ((image = sky_layers_texture(header[1], description, &levels)) != 0)
+	{
+		description->levels = levels;
+		description->hires = TRUE;
 		return image;
 	}
 	/* (a menu's bitmap: menu_files.h) */

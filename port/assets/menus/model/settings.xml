@@ -61,7 +61,26 @@
 		<row key="first_person" kind="link" label="FIRST PERSON ›" crumb="VIDEO › DISPLAY" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/first_person_screen">
 			<help>The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a passenger's view, and your weapon, body and shields.</help>
 		</row>
-		<section key="section_10" title="GRAPHICS"/>
+		<row key="safe_area" kind="choice" setting="display.safe_area" label="SAFE AREA" crumb="VIDEO › DISPLAY" search_choices="tv monitor" when="goat_menus">
+			<help>How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your TV's edges. 100% suits a monitor, about 90% a TV.</help>
+			<choice shown="85%" value="85"/>
+			<choice shown="86%" value="86"/>
+			<choice shown="87%" value="87"/>
+			<choice shown="88%" value="88"/>
+			<choice shown="89%" value="89"/>
+			<choice shown="90% TV" value="90"/>
+			<choice shown="91%" value="91"/>
+			<choice shown="92%" value="92"/>
+			<choice shown="93%" value="93"/>
+			<choice shown="94%" value="94"/>
+			<choice shown="95%" value="95"/>
+			<choice shown="96%" value="96"/>
+			<choice shown="97%" value="97"/>
+			<choice shown="98%" value="98"/>
+			<choice shown="99%" value="99"/>
+			<choice shown="100% MONITOR" value="100"/>
+		</row>
+		<section key="section_11" title="GRAPHICS"/>
 		<row key="graphics" kind="choice" setting="display.graphics" label="QUALITY" crumb="VIDEO › GRAPHICS" search="preset" search_choices="custom">
 			<help>Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the Xbox did.</help>
 			<note>Changing one shows CUSTOM.</note>
@@ -138,6 +157,12 @@
 		<row key="background_volume" kind="slider" setting="audio.background_volume" label="BACKGROUND VOLUME" crumb="AUDIO › VOLUME" when="desktop" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it as it is.</help>
 		</row>
+		<row key="propagation" kind="choice" setting="audio.propagation" label="AUDIO MODE" crumb="AUDIO › VOLUME" search_choices="xbox in house" when="goat_menus">
+			<help>How sounds reach you past walls and doors. Xbox as the Xbox did; Enhanced follows the level's shape; In-house adds the air and edges.</help>
+			<choice shown="XBOX" value="xbox"/>
+			<choice shown="ENHANCED" value="enhanced"/>
+			<choice shown="IN-HOUSE" value="inhouse"/>
+		</row>
 		<row key="listening_mode" kind="choice" setting="audio.listening_mode" label="LISTENING MODE" crumb="AUDIO › VOLUME" search_choices="night">
 			<help>Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds come up, explosions and gunfire come down.</help>
 			<choice shown="DEFAULT" value="default"/>
@@ -170,7 +195,25 @@
 			<choice shown="TRAD. CHINESE" value="chinese"/>
 			<choice shown="SIMP. CHINESE" value="chinese_simplified"/>
 		</row>
-		<section key="section_3" title="ADVANCED AUDIO"/>
+		<section key="section_3" title="COLOR FILTER"/>
+		<row key="color_filter" kind="choice" setting="display.color_filter" label="COLOR FILTER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="protan deutan tritan" when="!vr_build+goat_menus">
+			<help>Shifts the colors the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="PROTAN" value="protan"/>
+			<choice shown="DEUTAN" value="deutan"/>
+			<choice shown="TRITAN" value="tritan"/>
+		</row>
+		<row key="color_filter_strength" kind="slider" setting="display.color_filter_strength" label="FILTER STRENGTH" crumb="AUDIO › SUBTITLES &amp; MORE" when="!vr_build+goat_menus" enabled="!color_filter=off" least="0" most="100" step="5" typed_least="0" typed_most="100" whole="true">
+			<help>How far the color filter shifts the colors: 100% fully, lower a little. Off shows the game as it is drawn.</help>
+			<note>Click the number (or press A) to type any from 0 to 100.</note>
+		</row>
+		<row key="subtitles_plate" kind="choice" setting="display.subtitles_plate" label="SUBTITLE PLATE" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="standard solid" when="goat_menus">
+			<help>The dark plate behind a subtitle. Standard is see-through; Solid is opaque for the clearest reading; None draws only the text and its outline.</help>
+			<choice shown="STANDARD" value="standard"/>
+			<choice shown="SOLID" value="solid"/>
+			<choice shown="NONE" value="none"/>
+		</row>
+		<section key="section_7" title="ADVANCED AUDIO"/>
 		<row key="stereo_spread" kind="slider" setting="audio.stereo_spread" label="STEREO SPREAD" crumb="AUDIO › SUBTITLES &amp; MORE" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
 			<help>How wide stereo sounds from mods and custom maps are heard: left and right from either side, narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.</help>
 		</row>
@@ -179,6 +222,30 @@
 			<choice shown="XBOX" value="xbox"/>
 			<choice shown="CLEAN" value="sinc"/>
 			<choice shown="CLASSIC" value="linear"/>
+		</row>
+		<row key="menu_sounds" kind="choice" setting="audio.menu_sounds" label="MENU SOUNDS" crumb="AUDIO › SUBTITLES &amp; MORE" when="goat_menus">
+			<help>The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own sounds play as set.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="inhouse_prebake" kind="choice" setting="audio.inhouse_prebake" label="PRE-BAKE BEFORE PLAY" crumb="AUDIO › SUBTITLES &amp; MORE" enabled="inhouse_heard+goat_menus">
+			<help>In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right from the first second.</help>
+			<note>The load waits for it the first time: seconds on a fast processor, up to two minutes on a slow one. After that it is read from disk.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="speaker_render" kind="choice" setting="audio.speaker_render" label="SPEAKER RENDER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="xbox panned" when="desktop+goat_menus">
+			<help>On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. Takes effect when the game restarts.</help>
+			<choice shown="XBOX" value="xbox"/>
+			<choice shown="PANNED" value="panned"/>
+		</row>
+		<row key="crossover_hz" kind="choice" setting="audio.crossover_hz" label="CROSSOVER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="hz" when="desktop+goat_menus">
+			<help>With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.</help>
+			<choice shown="OFF" value="0"/>
+			<choice shown="60 HZ" value="60"/>
+			<choice shown="80 HZ" value="80"/>
+			<choice shown="100 HZ" value="100"/>
+			<choice shown="120 HZ" value="120"/>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
@@ -476,9 +543,22 @@
 		<row key="report" kind="link" label="REPORT A PROBLEM" crumb="PROFILES › HELP" search="bug crash" run="port settings report">
 			<help>Saves a report (the log, your settings and GPU, the frame rate and a screenshot) and opens a GitHub issue filled in with it: say what happened, drag in the report's file, submit. F8 does the same in a game, its screenshot that moment.</help>
 		</row>
-		<section key="section_11" title="ABOUT"/>
-		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT">
+		<row key="safe_graphics_offer" kind="choice" setting="display.safe_graphics_offer" label="SAFE GRAPHICS" crumb="PROFILES › HELP" search_choices="ask" when="computer+goat_menus">
+			<help>After a graphics driver crash, the next session plays windowed at native resolution, with HDR, upscaling and anti-aliasing off at 60 FPS; the start after it asks whether to keep them.</help>
+			<note>Off never changes your graphics.</note>
+			<choice shown="ASK" value="ask"/>
+			<choice shown="OFF" value="off"/>
+		</row>
+		<section key="section_12" title="ABOUT"/>
+		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT" when="!goat_menus">
 			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
+		</row>
+		<row key="about_copy" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT" when="goat_menus" run="port settings about" same_place="true">
+			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
+			<note>Select it to copy this build's and your computer's details in one line, to paste into a problem report.</note>
+		</row>
+		<row key="licenses" kind="link" label="LICENSES ›" crumb="PROFILES › ABOUT" when="goat_menus" open="screens/licenses">
+			<help>GOAT H1's license and those of the software and fonts this build carries, each to read in full.</help>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
@@ -767,6 +847,11 @@
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen" kind="settings" layout="page" geometry="tall" title="FRAME RATE &amp; SYNC">
+		<row key="monitor" kind="choice" setting="display.monitor" label="DISPLAY" crumb="VIDEO › FRAME RATE &amp; SYNC" search="monitor" search_choices="main display" when="computer+goat_menus" enabled="displays">
+			<help>Which display the game opens on, centered. Main display is the system's own main one. A display unplugged stays chosen; until it is back, the game opens on the main one.</help>
+			<note>Dimmed while only one display is connected.</note>
+			<choice shown="MAIN DISPLAY" value="main"/>
+		</row>
 		<row key="vsync" kind="choice" setting="display.vsync" label="VSYNC" crumb="VIDEO › FRAME RATE &amp; SYNC">
 			<help>Shows each frame at a refresh of the display: even motion that never tears. With Low Latency it adds almost no input lag. It is on in the Steam Deck's Game Mode.</help>
 			<choice shown="ON" value="true"/>
@@ -831,7 +916,7 @@
 		<row key="performance_tools" kind="link" label="PERFORMANCE TOOLS ›" crumb="VIDEO › FRAME RATE &amp; SYNC" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/performance_tools/performance_tools_screen">
 			<help>The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for finding what slows the game down.</help>
 		</row>
-		<section key="section_7" title="UPSCALING" when="desktop android"/>
+		<section key="section_8" title="UPSCALING" when="desktop android"/>
 		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr android+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr">
 			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
@@ -873,7 +958,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_14" title="RAY TRACING"/>
+		<section key="section_15" title="RAY TRACING"/>
 		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries" enabled="!rt_lighting_on">
 			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
 			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>
@@ -908,6 +993,13 @@
 			<choice shown="SIMPLE" value="simple"/>
 			<choice shown="DETAILED" value="detailed"/>
 		</row>
+		<row key="perf_overlay_corner" kind="choice" setting="display.perf_overlay_corner" label="OVERLAY CORNER" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS" search_choices="bottom right left top" when="goat_menus">
+			<help>The corner the performance overlay sits in: the frame rate in the corner, the Detailed times beside it. Bottom right is where the console drew it.</help>
+			<choice shown="BOTTOM RIGHT" value="bottom_right"/>
+			<choice shown="BOTTOM LEFT" value="bottom_left"/>
+			<choice shown="TOP RIGHT" value="top_right"/>
+			<choice shown="TOP LEFT" value="top_left"/>
+		</row>
 		<row key="timings" kind="choice" setting="debug.timings" label="DEVELOPER TIMINGS" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS">
 			<help>Times the game's own work (AI, objects, effects, scripts...) and, with Vulkan, each graphics setting's passes on the GPU, shown in the Detailed overlay with counts of objects and effects. Off times nothing.</help>
 			<choice shown="ON" value="true"/>
@@ -918,7 +1010,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_3" title="BENCHMARK"/>
+		<section key="section_4" title="BENCHMARK"/>
 		<row key="benchmark_pacing" kind="choice" setting="display.benchmark_pacing" label="BENCHMARK PACING" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS" search_choices="uncapped your settings" when="!in_game">
 			<help>What the benchmark measures. Uncapped turns VSync, Variable Refresh and the frame cap off for the run: what your computer can draw. Your Settings keeps them: what you see as you play.</help>
 			<choice shown="UNCAPPED" value="uncapped"/>
@@ -1481,7 +1573,7 @@
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/dead_zones/dead_zones_screen" kind="settings" layout="page" geometry="tall" title="ADVANCED STICK SETTINGS">
 		<section key="section_0" title="DEAD ZONES"/>
-		<row key="left_stick_dead_zone" kind="choice" setting="input.left_stick_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift">
+		<row key="left_stick_dead_zone" kind="choice" setting="input.left_stick_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="!goat_menus">
 			<help>How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start walking sooner. Default is the game's own, 27%.</help>
 			<note>The touch controls' stick too.</note>
 			<choice shown="DEFAULT (27%)" value="-1"/>
@@ -1497,7 +1589,24 @@
 			<choice shown="45%" value="45"/>
 			<choice shown="50%" value="50"/>
 		</row>
-		<row key="right_stick_dead_zone" kind="choice" setting="input.right_stick_dead_zone" label="RIGHT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift">
+		<row key="left_stick_dead_zone_tested" kind="choice" setting="input.left_stick_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" search_choices="stick test" when="goat_menus" same_place="true">
+			<help>How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start walking sooner. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from the stick's drift (24% before it has).</help>
+			<note>The touch controls' stick too.</note>
+			<choice shown="DEFAULT (27%)" value="-1"/>
+			<choice shown="STICK TEST" value="-2"/>
+			<choice shown="0%" value="0"/>
+			<choice shown="5%" value="5"/>
+			<choice shown="10%" value="10"/>
+			<choice shown="15%" value="15"/>
+			<choice shown="20%" value="20"/>
+			<choice shown="25%" value="25"/>
+			<choice shown="30%" value="30"/>
+			<choice shown="35%" value="35"/>
+			<choice shown="40%" value="40"/>
+			<choice shown="45%" value="45"/>
+			<choice shown="50%" value="50"/>
+		</row>
+		<row key="right_stick_dead_zone" kind="choice" setting="input.right_stick_dead_zone" label="RIGHT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="!goat_menus">
 			<help>How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for finer aim. Default is the game's own, 27%.</help>
 			<choice shown="DEFAULT (27%)" value="-1"/>
 			<choice shown="0%" value="0"/>
@@ -1512,10 +1621,29 @@
 			<choice shown="45%" value="45"/>
 			<choice shown="50%" value="50"/>
 		</row>
-		<row key="stick_test" kind="link" label="STICK TEST ›" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" open="screens/stick_test">
+		<row key="right_stick_dead_zone_tested" kind="choice" setting="input.right_stick_dead_zone" label="RIGHT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" search_choices="stick test" when="goat_menus" same_place="true">
+			<help>How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for finer aim. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from the stick's drift (27% before it has).</help>
+			<choice shown="DEFAULT (27%)" value="-1"/>
+			<choice shown="STICK TEST" value="-2"/>
+			<choice shown="0%" value="0"/>
+			<choice shown="5%" value="5"/>
+			<choice shown="10%" value="10"/>
+			<choice shown="15%" value="15"/>
+			<choice shown="20%" value="20"/>
+			<choice shown="25%" value="25"/>
+			<choice shown="30%" value="30"/>
+			<choice shown="35%" value="35"/>
+			<choice shown="40%" value="40"/>
+			<choice shown="45%" value="45"/>
+			<choice shown="50%" value="50"/>
+		</row>
+		<row key="stick_test" kind="link" label="STICK TEST ›" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="!goat_menus" open="screens/stick_test">
 			<help>See what each stick reads, and what the game takes from it with the dead zones and shape set here: find a stick's drift, then set its dead zone just past it.</help>
 		</row>
-		<section key="section_4" title="OUTER DEAD ZONES"/>
+		<row key="stick_test_tested" kind="link" label="STICK TEST ›" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone drift" when="goat_menus" open="screens/stick_test" same_place="true">
+			<help>See what each stick reads, and what the game takes from it with the dead zones and shape set here: find a stick's drift, then set its dead zone just past it, or to STICK TEST, which keeps it. Turn a stick round its edge to see how far its middle is off.</help>
+		</row>
+		<section key="section_7" title="OUTER DEAD ZONES"/>
 		<row key="left_stick_outer_dead_zone" kind="choice" setting="input.left_stick_outer_dead_zone" label="LEFT STICK" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="deadzone">
 			<help>How much of the left stick's travel at its edge counts as a full push. Raise it for a worn stick that stops short of its edge and never reaches full speed. None is the game's own.</help>
 			<choice shown="NONE" value="0"/>
@@ -1536,7 +1664,7 @@
 			<choice shown="25%" value="25"/>
 			<choice shown="30%" value="30"/>
 		</row>
-		<section key="section_7" title="LOOK STICK"/>
+		<section key="section_10" title="LOOK STICK"/>
 		<row key="look_dead_zone_shape" kind="choice" setting="input.look_dead_zone_shape" label="SHAPE" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="aim deadzone" search_choices="axial round">
 			<help>The shape of the look stick's dead zone. Axial: each direction its own, a square in the middle, as Classic aim. Round: the same whichever way you push, as Modern aim. Auto follows your Aim Style.</help>
 			<choice shown="AUTO" value="auto"/>

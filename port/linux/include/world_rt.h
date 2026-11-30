@@ -149,11 +149,18 @@ struct world_rt_source_material
 	float alpha_scale[2], detail_scale;
 	struct world_rt_source_map maps[WORLD_RT_MAPS];
 	unsigned int normal_image, orm_image;
+	/* (the structure's) its structure material's permutation, the
+	bitmap of each map's group its draws take (0 a model's) */
+	short permutation;
 	/* its self-illumination's colour (RGBA8, R low; 0 none: a model's) */
 	unsigned int self_illumination;
 	/* (a model's part) the region of the model it is in, its first
 	permutation's (-1: none, the structure's) */
 	short region;
+	/* (an environment shader on a model: drawn by its own one-pass
+	combiners, rasterizer_xbox_models.c's, so evaluated as a model's draw
+	is) */
+	short as_model;
 };
 
 /* a render mesh as the game has it: its counts (the first opaque_count
@@ -194,6 +201,41 @@ struct world_rt_material
 	float detail_scale;
 	unsigned int multipurpose_map, bump_map, normal_map, orm_map, lightmap;
 	unsigned int self_illumination;
+};
+
+/* a material's evaluation and its animated values this frame
+(halo_world_rt_material_evals, _frame; as xgpu_stream.h's struct
+xgpu_world_rt_material_eval and _frame: ~/dev/rt2-material-pass.md) */
+#define WORLD_RT_EVAL_MAPS 8
+struct world_rt_material_eval
+{
+	unsigned int index, class_bits;
+	unsigned int slots[WORLD_RT_EVAL_MAPS];
+	float detail_scale[6];
+	float bump_scale[2];
+	float illumination_scale;
+	unsigned int material_color, plasma_on, plasma_off;
+	unsigned int reflection_perpendicular, reflection_parallel;
+	float specular_brightness, lightmap_brightness_scale;
+	unsigned int specular_perpendicular, specular_parallel;
+	/* (xgpu_stream.h's: the shader's intensity, its radiosity) */
+	float intensity[3], radiosity_power;
+};
+struct world_rt_material_frame
+{
+	unsigned int index;
+	float offset[2];
+	unsigned int primary, secondary, plasma;
+	unsigned int pad[2];
+};
+/* ... as the game has it: the record but its slots, its maps in their place
+(each the bitmap the draw binds: its group's bitmap of the permutation, or
+the game's default texture's where the shader names none or one of
+another type) */
+struct world_rt_source_eval
+{
+	struct world_rt_material_eval record;
+	struct world_rt_source_map maps[WORLD_RT_EVAL_MAPS];
 };
 
 /* a skinned object's pose this frame (halo_world_rt_poses; as
@@ -238,6 +280,13 @@ unsigned char const *world_rt_lamp_sides(void);
 /* an object's owner among the instances (its datum index plus one; 0 none,
 -1 an object index), which a pixel of its own leaves out */
 unsigned long world_rt_owner(long object_index);
+/* the first-person weapon's and hands' owner, as a ray-traced lighting
+pixel's receiver: none of the instances' (an object's datum index is far
+below 0xFFFE, the game's object pool's), nor the structure's 0, and the
+same in the low 16 bits the denoiser's guides keep (lt/e1.frag's
+RECEIVER_FIRST_PERSON: its pixels are found by the weapon's own projection
+and lit from the eye) */
+#define WORLD_RT_OWNER_FIRST_PERSON 0xFFFFul
 /* a mesh's triangles (nine floats each) turned to face out: each wound
 counterclockwise seen from outside, by the sign of the volume they hold
 (none flipped where it is under least, an open or flat mesh's); returns
@@ -300,6 +349,22 @@ long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *m
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
+/* the engine's one material evaluation (~/dev/rt2-material-pass.md): a
+shader's (its tag index) evaluation as drawn with the permutation, from its
+tag (0: not a class the evaluation has yet, eval's class NONE); and its
+animated values at the game's time in seconds (0: none animate) */
+int world_rt_source_material_eval(long shader, short permutation, int as_model, struct world_rt_source_eval *eval);
+int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame);
+/* the frame's game time in seconds, as the rasterizer draws it (its frame
+parameters') */
+double world_rt_source_game_time(void);
+/* a shader's definition's address (its tag index; NULL none); and the
+tag index of a shader definition's address (NONE: not a loaded shader's),
+and a shader's description as a material (its tag index: as a mesh's
+materials are described) */
+void const *world_rt_source_shader_address(long shader);
+long world_rt_source_shader_index(void const *address);
+void world_rt_source_material_of_shader(long shader, struct world_rt_source_material *material);
 /* an image's serial (xgpu_images.h's: it changes as its pixels do), 0 once
 it is deleted */
 unsigned long world_rt_source_image(unsigned int image);
@@ -319,12 +384,23 @@ struct world_rt_source_shading
 };
 /* (FALSE: no such object) */
 int world_rt_source_shading(long id, struct world_rt_source_shading *shading);
-/* whether a shader is an energy glow (the Covenant turret's energy, a
-portable shield, a plasma weapon's or powerup's glow, an energy field): a
-transparent generic or chicago shader drawn adding, with no radiosity power
-(rt2-glow-power's rule; object lamps are an object's, never the sky's or
-the first-person view's) */
-int world_rt_source_energy(long shader);
+/* a definition's model's shaders (their tag indices, at most maximum; 0
+none); and the colours a model's draw of the shader takes for the object
+at the frame's game time, as rasterizer_xbox_models.c's draw sets its
+combiners' constants: the self-illumination's (stage 1's c0) and the
+change colour (stage 2's c0), D3DCOLOR words quantized as uploaded (FALSE:
+not a shader a model's draw evaluates, or no such object) */
+long world_rt_source_definition_shaders(long definition, long *shaders, long maximum);
+int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc);
+/* the frame's instances' colours (halo_world_rt_instance_colours; as
+xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS): a word pair per
+instance, in the instances' order (its entries' first word past the pairs,
+their count), then the entries, three words each (a material's index
+among the map's, its self-illumination colour and change colour), at most
+xgpu_stream.h's XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES of them (the hit
+table's room: those past it are left out and logged) */
+#define WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096 * 4)
+void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count);
 /* a transparent generic shader (an object lamp's, drawn adding): its maps,
 at most 4, and each one's coordinates' scale and offset (u scale, v scale,
 u offset, v offset); 0 if its stages cannot be run here (none, or a cube
@@ -358,5 +434,7 @@ read them before its own first-person view is drawn) */
 void world_rt_source_first_person_forget(void);
 /* a definition's tag's name (HALO_WORLD_AO_COUNTS' log) */
 char const *world_rt_source_name(long definition);
+/* a shader's type (shaders.c's _shader_type_*; -1 not a shader's tag) */
+int world_rt_source_shader_type(long shader);
 
 #endif

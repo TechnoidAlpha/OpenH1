@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The question as B leaves GOAT Settings with changes waiting (docs/menu_screens.md, "GOAT Settings"; its
+"goat cancel"), a pop-up over it: SAVE saves them as APPLY does, then goes back from Settings (unless the display
+changed: KEEP or REVERT is asked over Settings first, which stays); DISCARD lets go of them and goes back from
+Settings; CANCEL and B close the question, Settings and its changes as they were. With no change waiting B goes
+back at once, as before. The actions are menu_functions.c's goat_settings.inc. -->
+<screen name="goat_leave">
+	<dialog title="SAVE CHANGES?" text="Save your changes before leaving Settings?" style="alert">
+		<list focus="cancel">
+			<item id="save" label="SAVE" do="goat leave save"/>
+			<item id="discard" label="DISCARD" do="goat leave discard"/>
+			<item id="cancel" label="CANCEL" do="back"/>
+		</list>
+	</dialog>
+</screen>

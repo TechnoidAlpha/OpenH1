@@ -131,6 +131,11 @@ void host_render_stream_gpu_passed(uint64_t fence)
 	(void)fence;
 }
 
+void host_render_stream_variable_latency(int least)
+{
+	(void)least;
+}
+
 void host_render_stream_frames_ahead(int frames)
 {
 	(void)frames;

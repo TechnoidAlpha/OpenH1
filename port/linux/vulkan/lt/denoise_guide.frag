@@ -47,7 +47,7 @@ void tap(ivec2 block, ivec2 pixel, vec3 p, vec3 n, uint owner, float distance, i
     uvec4 words = texelFetch(inputs, at, 0);
     if ((words.y & INPUT_PRESENT) == 0u || words.w != owner || dot(unfold(unpackSnorm2x16(words.x)), n) < COS_25)
         return;
-    if (abs(dot(world_point(at, uintBitsToFloat(words.z)) - p, n)) > 0.02 * distance)
+    if (abs(dot(world_point(at, uintBitsToFloat(words.z), words.w) - p, n)) > 0.02 * distance)
         return;
     vec2 off = vec2(at - pixel);
     float w = exp(-dot(off, off) * (1.0 / 18.0));
@@ -75,7 +75,7 @@ void main()
         (packHalf2x16(vec2(max(uintBitsToFloat(words.z), 1.0e-3), 0.0)) & 0xFFFFu) | (words.w << 16));
 #ifdef FOLD
     vec4 light = texelFetch(direct, pixel, 0);
-    vec3 p = world_point(pixel, uintBitsToFloat(words.z)), sum = vec3(0.0);
+    vec3 p = world_point(pixel, uintBitsToFloat(words.z), words.w), sum = vec3(0.0);
     float distance = length(p - pass.camera[0].xyz), weights = 0.0, fewest = 1.0e9;
     ivec2 middle = pixel / 2;
     for (int k = 0; k < 25; k++)

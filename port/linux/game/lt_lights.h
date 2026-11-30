@@ -163,6 +163,17 @@ HALO_LT_E1): the frame before's registers are then kept for the pre-pass's
 twins' motion too (motion_vectors.c) */
 boolean lt_lights_sent(void);
 
+/* the effects' lights' emitters (render-only notes; nothing the game
+reads): the effect whose parts are being made (effects.c's effect_update,
+NONE none), the frame's earlier one returned to put back after; a light
+an effect's light part made (its handle, NONE none); a particle made
+while an effect makes its parts. lt_lights.c then gives an effect's light
+the radius of its effect's live particles (lt_lights_inputs.h's
+visible_radius) */
+long lt_lights_effect_making(long effect_index);
+void lt_lights_effect_light(long light_index);
+void lt_lights_effect_particle(long particle_index);
+
 /* whether the ray-traced lighting (the light-transport pass) is on:
 display.ray_traced_lighting where the GPU has ray queries and the dynamic
 lights are enhanced; HALO_LT_E1, where given, overrides it (debug). Off,
@@ -175,8 +186,9 @@ decision for the menus' choices before they are kept (menu_functions.c's
 rt_lighting_on, which dims the older ray-traced rows it supersedes) */
 int lt_lights_pass_chosen(int lighting, int enhanced);
 /* whether the level is lit live with the pass on: the lightmap dropped, the
-sky's lights, its dome and their bounce the static light (its BSP's
-clusters mostly exterior; HALO_LT_REAL_SKY overrides) */
+pass's lights (the sky's, the glowing surfaces', the fixtures', the
+objects', the dynamic ones) and their bounce the whole light. Every BSP
+(HALO_LT_REAL_SKY=0 overrides, checking) */
 int lt_lights_real_sky(void);
 /* the level's static light sources (lt_emitters.c): whether the loaded
 BSP has glowing surfaces by the one rule (the level then lit live); whether

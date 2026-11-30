@@ -41,7 +41,13 @@ build's configure_args reused.
 The layout checks (each screen in each variant): text cut by its clip or
 past its box's foot, text over another's, anything off the screen, a phone's
 safe areas (an iPhone's in landscape, scaled), touch targets under about 7 mm
-on the phone, and prompts with the other input's glyphs. They are in the page
+on the phone, and prompts with the other input's glyphs. The safe area
+variants (safe-16x9, safe-tv-16x9; not in the default set) check
+display.safe_area's margins: on PC (100%) the CE edge margin,
+24 units in from each side and nothing over the title band's top (17); on
+the TV preset (90%) the TV's safe area, 5% of the screen in from each edge.
+The screen is the layout's: with the safe area's margin, the canvas the
+menus are fitted into (menu_layout.c, menu_view_screen). They are in the page
 and in report.json, and the exit status is 1 where there is one (with
 --compare, one the before has not; without, the touch targets are reported
 but do not fail it, since the touch layout's rows are 3 to 5 mm on every
@@ -191,6 +197,8 @@ class Variant:
     phone: bool = False
     default: bool = True
     settings: dict = field(default_factory=dict)
+    # display.safe_area's check: "ce" the CE edge margin (PC), "tv" the TV's 5% (the TV preset)
+    margin: str = ""
 
 
 VARIANTS = {
@@ -199,7 +207,17 @@ VARIANTS = {
     "touch-phone": Variant("touch, phone in landscape", (2400, 1080), "controller", touch=True, phone=True),
     "keyboard-4x3": Variant("keyboard and mouse, 4:3", (1440, 1080), "keyboard", default=False),
     "keyboard-21x9": Variant("keyboard and mouse, 21:9", (2520, 1080), "keyboard", default=False),
+    "safe-16x9": Variant("safe area 100%, 16:9, PC", (1920, 1080), "keyboard", default=False,
+                         settings={"HALO_SAFE_AREA": "100"}, margin="ce"),
+    "safe-tv-16x9": Variant("safe area 90%, 16:9, TV preset", (1920, 1080), "controller",
+                            default=False, settings={"HALO_SAFE_AREA": "90"}, margin="tv"),
 }
+
+# display.safe_area's margins: the TV's safe area, this share of the screen in from each edge
+# (5% each side); the CE edge margin, in menu units (Halo CE's own layout: its sides and the title band's top)
+TV_SAFE_SHARE = 0.05
+CE_EDGE_MARGIN = 24
+CE_TITLE_TOP = 17
 
 # a phone in landscape (an iPhone 15 Pro's 2556x1179 at 460 ppi, its safe area 59 points at each side and 21
 # at the foot, for 3 pixels a point), scaled to the variant's 1080 rows
@@ -312,6 +330,25 @@ def check_layout(layout: dict, variant: Variant) -> list:
         if variant.prompts == "controller" and glyph["key"]:
             add("glyphs", f"the key {glyph['name']} ({owner(glyph)}) shown to "
                           f"{'touch' if variant.touch else 'a controller'}", glyph["box"])
+
+    if variant.margin:
+        if variant.margin == "tv":
+            across = TV_SAFE_SHARE * (screen[2] - screen[0])
+            down = TV_SAFE_SHARE * (screen[3] - screen[1])
+            margin = [screen[0] + across, screen[1] + down, screen[2] - across, screen[3] - down]
+            check, where = "tv-area", "the TV's safe area (5%)"
+        else:
+            margin = [screen[0] + CE_EDGE_MARGIN, screen[1] + CE_TITLE_TOP, screen[2] - CE_EDGE_MARGIN, screen[3]]
+            check, where = "edge-margin", "the CE edge margin"
+        for text in texts:
+            area = visible(text)
+            if area and beyond(area, margin) > 1 and beyond(area, screen) <= 0:
+                add(check, f"{quoted(text['text'])} ({owner(text)}) is past {where}, {beyond(area, margin):.0f}"
+                           " units", area)
+        for glyph in glyphs:
+            if (glyph["box"][2] > glyph["box"][0] and beyond(glyph["box"], margin) > 1 and
+                    beyond(glyph["box"], screen) <= 0):
+                add(check, f"the {glyph['name']} glyph ({owner(glyph)}) is past {where}", glyph["box"])
 
     if variant.phone:
         units = (layout["screen"][3] - layout["screen"][1]) / variant.size[1]
@@ -941,7 +978,7 @@ ul.problems { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
 ul.problems li { margin: 2px 0; }
 .check { font-weight: 600; }
 .clipped, .cut, .overflow, .overlap { color: var(--bad); }
-.offscreen, .safe-area, .glyphs { color: var(--warn); }
+.offscreen, .safe-area, .tv-area, .edge-margin, .glyphs { color: var(--warn); }
 .touch-target { color: var(--accent); }
 .error { color: var(--bad); font-size: 13px; white-space: pre-wrap; max-height: 8em; overflow: auto; }
 .badge { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--line);

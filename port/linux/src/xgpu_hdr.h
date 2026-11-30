@@ -302,54 +302,35 @@ map, on SDR displays and HDR ones alike: while the light-transport pass
 lights the world, the frame is drawn in HDR whatever display.hdr says (the
 pass's light past white kept, xgpu_hdr_classify's XGPU_HDR_LIGHTS), and
 the 3D view goes through this instead of Faithful or Punchy. Its light (the
-frame's values made linear) is
-- exposed: times the exposure, fixed, 1. Halo has no eye adaptation: its
-  levels' moods (a dark corridor, a bright beach) are the bake's absolute
-  light, and the pass's lights are calibrated against the bake at that
-  exposure (~/dev/rt2-calibration.json: the k of each kind), so the
-  calibration is the exposure. A metered, adapting exposure would lift the
-  dark rooms and dim the beach toward one grey, pump with every muzzle flash
-  and the flashlight, and give held frames and replays a history. Fitted
-  against b30's bake, the best exposure with the live sky's k is 0.99.
-- its contrast on the light, not here: where the pass's light is the
-  whole light (a level lit live by its sky or its glowing surfaces), the
-  compose (xgpu_spirv.c's lt_e1_add, lt_forward_add) curves the
-  demodulated light's luminance Y, before the albedo multiplies, about
-  XGPU_HDR_CAMERA_LIGHT_PIVOT: Y to PIVOT (Y / PIVOT)^XGPU_HDR_CAMERA_LIGHT_
-  CONTRAST, its chroma kept. Not each channel apart: a channel's own power
-  moved a light's hue (a designer's colour is the on-screen colour) and
-  lifted a night's blue fill, whose blue alone sat above the pivot, while
-  its luminance is far below it (a50: darker in luminance, bluer and
-  brighter in the picture). One curve on every live view, day and night; the frame's
-  contrast here stays 1 (the window uniform's x). Where a level keeps its
-  lightmap, the lightmap is already a picture (the bake's own look), and
-  the pass's added light is not curved. The contrast is the bake's own
-  between sun and shade over the traced light's (b30, the truth renderer,
-  ~/dev/rt2-calibration.json's real_sky: sunlit over shaded 5.88 against
-  3.78, ln 5.88 / ln 3.78 = 1.33), which the tags' powers in the tool's one
-  unit (lt_light_colour.h's LT_TOOL_K) do not have: it lifts the sun and
-  deepens the shade. The pivot is middle grey's light, 0.18 (b30's
-  numbers put the light that the curve leaves as it is near 0.2: the
-  shade's 0.84 and the sun's 3.1 of it).
-- rolled off: each channel under Punchy's shoulder (identity to
-  XGPU_HDR_PUNCHY_KNEE of the peak, at most paper white; rising toward the
-  peak, never reaching it), so that the flashlight's pool, an explosion's
-  core and the sun on the sand keep their detail on an SDR display (a peak
-  of 1: white from 0.75 up rolled off, white itself at 0.875) and reach for
-  the peak on an HDR one, each channel apart, so that a core of light goes
-  white-hot as the original's clip has it.
+frame's values made linear: the pass's unit, the light a white surface
+shows) is
+- exposed as the player sees it: Halo's light is display-referred (its
+  levels' moods, a dark corridor or a bright beach, were made as pictures on
+  a TV), and its player is adapted to the TV in its viewing environment, not
+  to the scene: the reference viewing of ITU-R BT.1886 / BT.2035 (an SDR
+  reference display in a dim surround), the eye's adaptation the display's,
+  fixed. So the pass's unit 1 is the display's reference white, the exposure
+  that standard's, 1 (XGPU_HDR_CAMERA_EXPOSURE): no scene metering, no eye
+  adaptation, no contrast curve. The light's power is the tags'
+  (lt_light_colour.h), and nothing here changes it.
+- tone mapped by a published operator, none of its numbers ours
+  (xgpu_hdr.c's hdr_camera): on an SDR frame Khronos PBR Neutral (Khronos
+  3D Formats Working Group, 2024: made for reference white 1.0, base colours
+  exact below its start, its shoulder keeping hue; its toe and start derived
+  from PBR's Fresnel floor of 0.04, which our materials do not have, so with
+  their floor, 0: no toe, compression from 0.8); on an HDR one Gran
+  Turismo 7's (Polyphony Digital, SIGGRAPH 2025's Physically Based Shading
+  course; port/third_party/gt7_tone_mapping), ICtCp, toward the display's
+  peak in nits with paper white's nits as the light's 1 (its framebuffer
+  1.0 100 cd/m^2), and below its published range (a target under 250
+  cd/m^2) the SDR one.
 The HUD is drawn after it, over the tone mapped view, and the encoding
-then shows the frame for the display as it shows every frame. No white
-balance: the bake's light has more colour between sun and shade than the
-tags' (b30: warmer in the sun, bluer in the shade, its pages' ^2.2 on the
-light), which one gain a channel cannot give (a gain fitted to b30's beach
-turned Blood Gulch's sand pale; one from the lightmap's mean, sunlit texels
-dominating, made b30 warmer still). That colour is the sky lights' own,
-for their calibration. */
+then shows the frame for the display as it shows every frame. The
+upscalers are told the same exposure, 1 (DLSS's no exposure texture and
+pre-exposure 1, openh1_dlss.c; FSR's default exposure, xgpu_vulkan_fsr.c). */
 #define XGPU_HDR_CAMERA_EXPOSURE 1.0f
-#define XGPU_HDR_CAMERA_MIDDLE 0.18f
-#define XGPU_HDR_CAMERA_LIGHT_CONTRAST 1.333f
-#define XGPU_HDR_CAMERA_LIGHT_PIVOT 0.18f
+/* (an SDR frame's paper white: BT.1886's reference white, cd/m^2) */
+#define XGPU_HDR_CAMERA_WHITE_NITS 100.0f
 
 /* the display's encodings (xgpu_hdr_frame.output) */
 enum
@@ -687,26 +668,6 @@ static inline void xgpu_hdr_tone_map_full(float rgb[3], int mode, float peak, fl
 static inline void xgpu_hdr_tone_map(float rgb[3], int mode, float peak)
 {
 	xgpu_hdr_tone_map_full(rgb, mode, peak, 0.0f);
-}
-
-/* the camera's tone map of one pixel's colour (XGPU_HDR_MODE_CAMERA,
-above), in place: exposure and contrast its own (the tone map's window
-uniform's x and y), the peak and the full-frame peak as the tone map's */
-static inline void xgpu_hdr_camera(float rgb[3], float contrast, float exposure, float peak, float full_frame)
-{
-	static const float luma[3] = { 0.2126f, 0.7152f, 0.0722f };
-	float light[3], luminance = 0.0f, scale = 1.0f, knee = fminf(1.0f, XGPU_HDR_PUNCHY_KNEE * peak);
-	int channel;
-
-	for (channel = 0; channel < 3; channel++)
-	{
-		light[channel] = xgpu_hdr_linear(rgb[channel] < 0.0f ? 0.0f : rgb[channel]) * exposure;
-		luminance += luma[channel] * light[channel];
-	}
-	if (luminance > 0.0f && contrast != 1.0f)
-		scale = XGPU_HDR_CAMERA_MIDDLE * powf(luminance / XGPU_HDR_CAMERA_MIDDLE, contrast) / luminance;
-	for (channel = 0; channel < 3; channel++)
-		rgb[channel] = xgpu_hdr_encoded(xgpu_hdr_highlight(light[channel] * scale, knee, peak, full_frame));
 }
 
 /* the display's black (#1122; xgpu_hdr_frame.black, the output's units):
@@ -1064,6 +1025,87 @@ enum
 /* the display's peak (its headroom times its SDR white) and SDR white, as
 text of a kind (XGPU_HDR_DISPLAY_*) */
 void xgpu_hdr_display_text(const struct xgpu_hdr_display *display, int kind, char *text, unsigned int size);
+
+/* ---------- display.color_filter: the colour-blind correction over
+the frame as it is presented (xgpu_hdr.c) */
+
+/* its modes, display.color_filter's values in order */
+enum
+{
+	XGPU_HDR_COLOR_FILTER_OFF,
+	XGPU_HDR_COLOR_FILTER_PROTAN,
+	XGPU_HDR_COLOR_FILTER_DEUTAN,
+	XGPU_HDR_COLOR_FILTER_TRITAN,
+};
+
+/* the setting as the backends are sent it: the mode in the low byte, the
+strength (percent, 0 to 100) in the next; 0 (none) while the mode is off,
+unknown or the strength 0; and its matrix (over linear sRGB, rows) as the
+encoding's uniforms take it: each row's x, y, z, the first's w 1; 0 and all
+zero for none (both inline: the backends' hosts, which have no xgpu_hdr.c,
+take them too). The matrix is a correction (daltonisation), not a
+simulation: M = I + strength * E * (I - S), over linear sRGB. S simulates the
+dichromat (IEC 61966-2-1's sRGB to XYZ, Hunt-Pointer-Estevez LMS normalised
+to D65, the lost cone's response from the other two in the plane through
+white and CIE 1931's 575 nm (protan, deutan) or 485 nm (tritan): Vienot,
+Brettel and Mollon 1999's one-plane form of Brettel 1997); E moves the error
+the viewer loses into the channels they still tell apart (protan: green and
+blue, deutan: red and blue, tritan: red and green), the lost one offsetting
+it so that Rec.709 Y, and every grey, keep. tools/color_filter_matrices.py
+makes S's literals. */
+static float const xgpu_hdr_color_filter_simulations[3][9] =
+{
+	{ 0.223660999f, 1.09122438f, -0.314885139f, 0.157961693f, 0.777968759f, 0.0640696328f,
+		-0.00401778235f, 0.00564734854f, 0.998370412f },
+	{ 0.415646186f, 0.82136938f, -0.237015412f, 0.288688878f, 0.594218208f, 0.117092944f,
+		-0.0243201908f, 0.0341844791f, 0.990135699f },
+	{ 0.923035626f, 0.231007706f, -0.154043369f, 0.0643558803f, 0.806836548f, 0.128807675f,
+		-0.364663648f, 1.09453621f, 0.270127687f },
+};
+static float const xgpu_hdr_color_filter_corrections[3][9] =
+{
+	{ -1.85183443f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f },
+	{ 0.0f, 0.5f, 0.0f, 0.0f, -0.199105145f, 0.0f, 0.0f, 0.5f, 0.0f },
+	{ 0.0f, 0.0f, 0.25f, 0.0f, 0.0f, 0.25f, 0.0f, 0.0f, -3.21191136f },
+};
+
+static inline unsigned int xgpu_hdr_color_filter_value(int mode, int percent)
+{
+	if (mode <= XGPU_HDR_COLOR_FILTER_OFF || mode > XGPU_HDR_COLOR_FILTER_TRITAN || percent <= 0)
+		return 0;
+	if (percent > 100)
+		percent = 100;
+	return (unsigned int)mode | ((unsigned int)percent << 8);
+}
+
+static inline int xgpu_hdr_color_filter_rows(unsigned int value, float rows[3][4])
+{
+	int mode = (int)(value & 0xffu), r, c, k;
+	float strength = (float)((value >> 8) & 0xffu) / 100.0f;
+
+	for (r = 0; r < 3; r++)
+		for (c = 0; c < 4; c++)
+			rows[r][c] = 0.0f;
+	if (mode <= XGPU_HDR_COLOR_FILTER_OFF || mode > XGPU_HDR_COLOR_FILTER_TRITAN || strength <= 0.0f)
+		return 0;
+	if (strength > 1.0f)
+		strength = 1.0f;
+	for (r = 0; r < 3; r++)
+	{
+		for (c = 0; c < 3; c++)
+		{
+			float error = 0.0f;
+
+			for (k = 0; k < 3; k++)
+				error += xgpu_hdr_color_filter_corrections[mode - 1][r * 3 + k] *
+					((k == c ? 1.0f : 0.0f) - xgpu_hdr_color_filter_simulations[mode - 1][k * 3 + c]);
+			rows[r][c] = (r == c ? 1.0f : 0.0f) + strength * error;
+		}
+	}
+	rows[0][3] = 1.0f;
+	return 1;
+}
+
 
 /* the tag (nv2a_pixel_shader_key.hdr) of a draw into the HDR back buffer */
 unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw);

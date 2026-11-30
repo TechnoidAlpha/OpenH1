@@ -51,12 +51,34 @@ more between the player's hand and the picture.
   frames may wait for the display (the one the GPU draws and the one it
   has done), the GPU's own bound (host_render_stream_frames_ahead) keeps
   no more than one frame before on the GPU, and each frame is started just
-  in time for the GPU: its lead (the most a frame took from its start to
-  handed to the GPU, and the margin) before the GPU is predicted to be free
-  of the frames it has (frame_pacing_gpu_free,
-  frame_pacing_variable_start_time). The game writes a frame while the GPU
-  draws the one before, the frames come at the cap whenever the longer of
-  the two fits it, and a frame waits for the GPU no longer than the margin.
+  in time for the GPU: its lead before the GPU is predicted to be free of
+  the frames it has (frame_pacing_gpu_free,
+  frame_pacing_variable_start_time). The lead is not estimated but
+  measured: each frame whose GPU work is done had a start that would have
+  had it reach the GPU just as the GPU finished the one before (its start
+  moved by its own wait on the GPU, from handed over to the GPU done with
+  the frame before; negative where the GPU waited for it), and its lead is
+  the GPU's free time as predicted for it less that start
+  (frame_pacing_variable_lead): what the prediction errs by is in it.
+  Which lead the next frame is given is display.low_latency's choice
+  (frame_pacing_lead). On (and auto, which is on): the last frame's, so
+  that each frame's wait on the GPU is driven to nothing, the least
+  latency; a frame whose own work runs long then leaves the GPU a little
+  idle, a few percent of the frame rate where the GPU is the limit and the
+  frames' times spread. Off: the most the last FRAME_PACING_LEADS frames
+  needed, so that the GPU is not left waiting for such a frame, the most
+  frames: each reaches the GPU the frames' spread before it is free
+  (about 2 to 3 ms on a MacBook's M1 Max in b40). Each second the stream's
+  log says the frames' waits on the GPU and its idle times before them
+  (frame_pacing_waits).
+  (The lead had been the most of the last 128 frames' starts to handed
+  over and a 1.5 ms margin, before a GPU predicted free by the least of
+  its last 8 times: early by each of their spreads, stacked. GPU-bound on
+  a MacBook's M1 Max each frame waited about 4.5 ms on the GPU behind the
+  one before, two frames in flight, 22 to 25 ms from input to screen
+  against 16 to 20 capped under the GPU: #1448.) The game writes a frame
+  while the GPU draws the one before, and the frames come at the cap
+  whenever the longer of the two fits it.
 - Battery saver (display.battery_saver, battery_saver.c) shows each frame
   for a whole number of the display's refreshes, each on screen as long as
   the others, so that the game draws BATTERY_SAVER_MOST frames a second or
@@ -86,9 +108,6 @@ next (the one on screen not counted) */
 /* with VRR: the frame the GPU draws, and the one it has done that the
 display has not yet said it took */
 #define FRAME_PACING_VARIABLE_QUEUED 2
-/* with VRR: the frames whose GPU time the prediction takes the least of
-(frame_pacing_gpu_time) */
-#define FRAME_PACING_GPU_FRAMES 8
 /* the longest the game waits for the display to take a frame: a display
 that takes none (a window covered, minimized, between the desktop and
 fullscreen) must not stop the game, nor one that pauses for a few refreshes
@@ -134,10 +153,21 @@ struct frame_pacing_costs
 	uint32_t kept, held, misses;
 };
 
-/* (VRR) the GPU's times of the last frames (frame_pacing_gpu_add) */
+/* with VRR: the frames whose measured leads the lead given is the most of
+(frame_pacing_lead): the stream's frames in its rings */
+#define FRAME_PACING_LEADS 8
+
+/* (VRR) the GPU's time on the last frame it finished (frame_pacing_gpu_add;
+0: none yet) */
 struct frame_pacing_gpu
 {
-	uint64_t nanoseconds[FRAME_PACING_GPU_FRAMES];
+	uint64_t nanoseconds;
+};
+
+/* (VRR) the leads measured of the last frames (frame_pacing_lead_add) */
+struct frame_pacing_leads
+{
+	int64_t nanoseconds[FRAME_PACING_LEADS];
 	uint32_t next, count;
 };
 
@@ -246,26 +276,15 @@ static FRAME_PACING_UNUSED void frame_pacing_gpu_add(struct frame_pacing_gpu *gp
 {
 	if (!nanoseconds || nanoseconds > 1000000000ull)
 		return;
-	gpu->nanoseconds[gpu->next++ % FRAME_PACING_GPU_FRAMES] = nanoseconds;
-	if (gpu->count < FRAME_PACING_GPU_FRAMES)
-		gpu->count++;
+	gpu->nanoseconds = nanoseconds;
 }
 
-/* (VRR) the time a frame is predicted to take on the GPU: the least of the
-last FRAME_PACING_GPU_FRAMES (0: none yet). The least, not the most: a
-GPU predicted free too early only has the next frame wait for it, a
-little; one predicted free too late is left without work */
+/* (VRR) the time a frame is predicted to take on the GPU: the last one's
+(0: none yet). Not the least or the most of several: what the prediction
+errs by is measured and taken out (frame_pacing_variable_lead) */
 static FRAME_PACING_UNUSED uint64_t frame_pacing_gpu_time(const struct frame_pacing_gpu *gpu)
 {
-	uint64_t least = 0;
-	uint32_t index;
-
-	for (index = 0; index < gpu->count; index++)
-	{
-		if (!least || gpu->nanoseconds[index] < least)
-			least = gpu->nanoseconds[index];
-	}
-	return least;
+	return gpu->nanoseconds;
 }
 
 /* (VRR) when the GPU is predicted to be free of the game's frames: done,
@@ -286,14 +305,93 @@ static FRAME_PACING_UNUSED uint64_t frame_pacing_gpu_free(uint64_t done, uint64_
 	return start + (uint64_t)pending * gpu;
 }
 
-/* (VRR) when the game should start its next frame: its lead (the most a
-frame took from its start to handed to the GPU, and the margin:
-frame_pacing_budget) before the GPU is free (frame_pacing_gpu_free), so
-that the frame reaches the GPU as it finishes the one before, not after
-(0: at once) */
-static FRAME_PACING_UNUSED uint64_t frame_pacing_variable_start_time(uint64_t free, uint64_t lead)
+/* (VRR) a frame's lead, measured once the GPU has its work: free, the
+GPU's free time as predicted when the frame was started
+(frame_pacing_gpu_free); start, when it started (its input read); wait, its
+time handed over before the GPU was done with the frame before (negative:
+the GPU done that long before the frame came). start + wait is the start
+that would have had it reach the GPU just as the GPU was free; its lead is
+the prediction less that, signed (a prediction late, as much after it).
+Nanoseconds (frame_pacing_lead_add) */
+static FRAME_PACING_UNUSED int64_t frame_pacing_variable_lead(uint64_t free, uint64_t start, int64_t wait)
 {
-	return free > lead ? free - lead : 0;
+	return (int64_t)(free - start) - wait;
+}
+
+static FRAME_PACING_UNUSED void frame_pacing_lead_add(struct frame_pacing_leads *leads, int64_t lead)
+{
+	if (lead > 1000000000ll || lead < -1000000000ll)
+		return;
+	leads->nanoseconds[leads->next++ % FRAME_PACING_LEADS] = lead;
+	if (leads->count < FRAME_PACING_LEADS)
+		leads->count++;
+}
+
+/* (VRR) the lead to give the next frame: last (display.low_latency on), the
+last frame's measured; else the most of the last frames' (0: none yet,
+*lead not written) */
+static FRAME_PACING_UNUSED int frame_pacing_lead(const struct frame_pacing_leads *leads, int last, int64_t *lead)
+{
+	uint32_t index;
+
+	if (!leads->count)
+		return 0;
+	if (last)
+	{
+		*lead = leads->nanoseconds[(leads->next - 1) % FRAME_PACING_LEADS];
+		return 1;
+	}
+	*lead = leads->nanoseconds[0];
+	for (index = 1; index < leads->count; index++)
+	{
+		if (leads->nanoseconds[index] > *lead)
+			*lead = leads->nanoseconds[index];
+	}
+	return 1;
+}
+
+/* (VRR) the frames' waits on the GPU since the last look (the stream's log,
+each second): the frames, the time they waited behind the frame before
+and the most one did, and the GPU's idle time before the frames it waited
+for, in nanoseconds */
+struct frame_pacing_waits
+{
+	uint32_t frames, waited_frames;
+	uint64_t waited, most, idle;
+};
+
+/* (VRR) a frame's wait on the GPU (frame_pacing_variable_lead's wait:
+negative, the GPU's idle time before it) */
+static FRAME_PACING_UNUSED void frame_pacing_wait_add(struct frame_pacing_waits *waits, int64_t wait)
+{
+	if (wait > 1000000000ll || wait < -1000000000ll)
+		return;
+	waits->frames++;
+	if (wait > 0)
+	{
+		waits->waited_frames++;
+		waits->waited += (uint64_t)wait;
+		if ((uint64_t)wait > waits->most)
+			waits->most = (uint64_t)wait;
+	}
+	else
+	{
+		waits->idle += (uint64_t)-wait;
+	}
+}
+
+/* (VRR) when the game should start its next frame: lead
+(frame_pacing_lead's, of the frames' measured) before the GPU is
+predicted free (frame_pacing_gpu_free), so that the frame reaches the GPU
+as it finishes the one before, neither before nor after (0: at once; free
+0, the GPU free now) */
+static FRAME_PACING_UNUSED uint64_t frame_pacing_variable_start_time(uint64_t free, int64_t lead)
+{
+	if (!free)
+		return 0;
+	if (lead < 0)
+		return free + (uint64_t)-lead;
+	return free > (uint64_t)lead ? free - (uint64_t)lead : 0;
 }
 
 /* a display that takes no frames while its window is hidden (a Mac's on

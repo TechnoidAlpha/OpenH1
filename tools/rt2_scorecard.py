@@ -153,11 +153,13 @@ def target(host):
     return rt2_stability.ssh_target(host)
 
 
-def remote_script(command, lock):
-    """a bash script on a rig: the owner's own game not running, the GPU lock as goat-rig takes it ("shared":
-    gpu.lock shared and one of its 3 picture slots; "alone": gpu.lock, waited for at most 2 minutes), in a private
-    network (loopback only) where the machine allows it"""
-    lines = ['set -e', f'if pgrep -f "{rt2_stability.OWNER_GAME}" >/dev/null; then '
+def remote_script(command, lock, replay=None):
+    """a bash script on a rig: the replay (when given) built from its tree's commit (replay_check), the owner's own
+    game not running, the GPU lock as goat-rig takes it ("shared": gpu.lock shared and one of its 3 picture slots;
+    "alone": gpu.lock, waited for at most 2 minutes), in a private network (loopback only) where the machine
+    allows it"""
+    lines = ['set -e', *rt2_stability.replay_check(replay),
+             f'if pgrep -f "{rt2_stability.OWNER_GAME}" >/dev/null; then '
              'echo "the machine owner is playing" >&2; exit 3; fi', 'mkdir -p ~/goat-rig/locks']
     if lock == "shared":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock', 'flock -s 9',
@@ -184,7 +186,7 @@ class Service(rt2_stability.Service):
                             "--serve"])
         self.host = host
         self.errors = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(ssh(host, remote_script(command, lock)), stdin=subprocess.PIPE,
+        self.process = subprocess.Popen(ssh(host, remote_script(command, lock, replay)), stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
 
     def ask(self, request):

@@ -24,8 +24,8 @@ NEGATIVE_CONTROLS = {
     "centred": (("\t\t\treturn hires_text_run.offsets[current];",
                  "\t\t\treturn (font_character->character_width - advance) * 0.5f;"), "even"),
     # the font's spacing, untracked: the run's ink wider or narrower than the tag's
-    "untracked": (("real offset = font_pens[index] + (index - first) * tracking - tag_pens[index] +",
-                   "real offset = font_pens[index] - tag_pens[index] +"), "placed"),
+    "untracked": (("real offset = font_pens[index] + (index - first) * tracking - closer[index] - tag_pens[index] +",
+                   "real offset = font_pens[index] - closer[index] - tag_pens[index] +"), "placed"),
     # a word at a time (each word tracked on its own): its letters spaced unlike the next word's
     "words": (("return character == 0 || character == '\\t'", "return character == 0 || character == ' ' || character == '\\t'"),
               "even"),

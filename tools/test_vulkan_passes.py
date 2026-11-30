@@ -270,6 +270,8 @@ static struct
     uint8_t sampler_axes[XGPU_STREAM_TEXTURE_STAGES], sampler_valid[XGPU_STREAM_TEXTURE_STAGES];
     VkSampler sampler_made[XGPU_STREAM_TEXTURE_STAGES];
 } stream;
+/* (M3: the composed view's state, which another window's targets end) */
+static struct { int composed, owned; } material;
 static struct xgpu_vulkan_image images[4];
 static unsigned looked_up[4], samplers, binds;
 static uint32_t serial = 1;
@@ -292,6 +294,7 @@ static const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description
 { return &image->description; }
 static void targets_bind(void) { binds++; }
 static void prepass_prepare(void) { }
+static void xgpu_vulkan_lt_prepare(void) { }
 static void rt_shadows_prepare(void) { }
 static void contact_shadows_prepare(void) { }
 #define XGPU_VULKAN_CLEAR_COLOR 1

@@ -118,7 +118,9 @@ reads XML and has no JSON reader.
   value held): an expression of the platforms
   (`desktop android web vr touch pointer computer`), capabilities found at
   run time (`hdr`, `refresh_rates`, `vrr_found`, `vrr_system`, `gyro`,
-  `vr_build`, ...), states (`in_game`, `profile`, `weapon_held`) and another
+  `vr_build`, ...), states (`in_game`, `profile`, `weapon_held`, `goat_menus`:
+  a row a GOAT feature adds to a stock page, shown only while
+  `display.goat_menus` is on) and another
   row's value shown (`mode=windowed`), with `!`, space for *or*, `+` for
   *and*. `tools/port_settings.py` writes them (`SETTINGS_ROW_WHEN`,
   `SETTINGS_ROW_ENABLED`) beside the rows' platforms, and `menu_functions.c`
@@ -366,7 +368,10 @@ the same in layout, pixels and behaviour.
   ranks the rows against what is typed (a label's whole word, then the start
   of one, then a part of one; the other words of
   `SETTINGS_SEARCH_WORDS`; the choices' words but the common ones; the
-  help's; every word typed must find something); `menu_engine.c` makes the
+  help's; last, a label's or other word typed with a slip, one in a word
+  of 4 to 7 letters, two in a longer one, while `ui.search_typo_tolerance`
+  is on; every word typed must find
+  something); `menu_engine.c` makes the
   rows found in the screen's list from their own pages' widgets (each the
   real row, which `menu_functions.c` runs as on its page, its model's row
   given by `menu_engine_model_row_of`), as many as fit, grouped under the way

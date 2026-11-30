@@ -19,6 +19,9 @@ SOUND_DSOUND_XBOX.C
 
 #include <xtl.h>
 
+/* port: audio.propagation "enhanced"'s voice record (dsound_port_set_channel_acoustic) */
+#include "../../port/linux/src/dsound_acoustic.h"
+
 /* ---------- constants */
 
 enum
@@ -272,6 +275,14 @@ static struct
 		float velocity[3];
 		real minimum_distance;
 	} stereo_positions[MAXIMUM_SOUND_CHANNELS];
+	/* each channel's sound's bus for audio.listening_mode "night"
+	(dsound_port_set_channel_bus), given again to a stream switched in */
+	short buses[MAXIMUM_SOUND_CHANNELS];
+	/* audio.propagation "enhanced": a 3D channel's voice given its path
+	(dsound_port_set_channel_acoustic), and whether any ever was (until
+	then, "xbox", nothing here touches a voice) */
+	boolean acoustic_on[MAXIMUM_SOUND_CHANNELS];
+	boolean acoustic_used;
 	/* the streams made, and released, since the sound started (tests) */
 	long streams_made;
 	long streams_released;
@@ -2021,6 +2032,170 @@ static void dsound_virtual_set_location(
 	return;
 }
 
+/* port: audio.propagation "enhanced" (port/linux/game/acoustic_game.c): a
+3D channel's path to the listener through the level, the place it is heard
+from (the listener's space, DirectSound's axes: at its true distance, from
+a doorway or round a corner) and what it loses on the way, millibels added
+to the channel's own direct and room levels (dsound_channel_set_I3DL2_properties's,
+the game's obstruction and occlusion left out: these are in their place);
+on FALSE the channel is the Xbox's again. Its early reflections (S4):
+reflection_count of them, six floats each in reflections: the direction it
+arrives from (the place's space, a unit vector), seconds after the direct
+sound, its gain of the direct sound's amplitude and its high band's share */
+void dsound_port_set_channel_acoustic(
+	short virtual_channel_index,
+	boolean on,
+	float const *place,
+	long direct,
+	long direct_hf,
+	long room,
+	long reflection_count,
+	float const *reflections,
+	float const *coupled)
+{
+	short channel_index= dsound_virtual_touch(virtual_channel_index);
+	struct sound_channel *channel;
+
+	if (channel_index==NONE)
+	{
+		return;
+	}
+	channel= channel_get(channel_index);
+	if (!channel->stream || !TEST_FLAG(channel->type_flags, _sound_channel_3d_bit))
+	{
+		return;
+	}
+	if (on)
+	{
+		struct voice_acoustic acoustic;
+		long base_direct= 0, base_room;
+		real room_gain= 1.f-channel->reverb_attenuation;
+
+		if (channel->attenuate_direct_path)
+		{
+			base_direct= dsound_volume_from_gain(platform_sound_dsound.direct_path_gain, 0);
+		}
+		else
+		{
+			room_gain*= 0.5f;
+		}
+		base_room= dsound_volume_from_gain(room_gain, 0);
+		csmemset(&acoustic, 0, sizeof(acoustic));
+		acoustic.on= TRUE;
+		acoustic.position[0]= place[0];
+		acoustic.position[1]= place[1];
+		acoustic.position[2]= place[2];
+		acoustic.direct= PIN(base_direct+direct, DSBVOLUME_MIN, 0);
+		acoustic.direct_hf= PIN(base_direct+direct_hf, DSBVOLUME_MIN, 0);
+		acoustic.room= PIN(base_room+room, DSBVOLUME_MIN, 0);
+		acoustic.reflection_count= reflections ? PIN(reflection_count, 0, VOICE_ACOUSTIC_REFLECTIONS) : 0;
+		{
+			long reflection_index;
+
+			for (reflection_index= 0; reflection_index<acoustic.reflection_count; reflection_index++)
+			{
+				float const *reflection= reflections+reflection_index*6;
+
+				acoustic.reflection_arrival[reflection_index][0]= reflection[0];
+				acoustic.reflection_arrival[reflection_index][1]= reflection[1];
+				acoustic.reflection_arrival[reflection_index][2]= reflection[2];
+				acoustic.reflection_delay[reflection_index]= reflection[3];
+				acoustic.reflection_gain[reflection_index]= reflection[4];
+				acoustic.reflection_high[reflection_index]= reflection[5];
+			}
+		}
+		/* S5: its room's tail through the doorway (gain, decay, high ratio) */
+		if (coupled)
+		{
+			acoustic.coupled_gain= PIN(coupled[0], 0.f, 1.f);
+			acoustic.coupled_decay= coupled[1];
+			acoustic.coupled_decay_hf= coupled[2];
+			/* inhouse: its width (a vehicle's engine: acoustic_game.c) */
+			acoustic.width= coupled[7]>0.f ? coupled[7] : 0.f;
+			/* inhouse: the latest its echoes come (distant walls) */
+			acoustic.echo_longest= coupled[8]>0.f ? coupled[8] : 0.f;
+			/* inhouse (survey #12): soft ground's dip (Hz, dB) */
+			acoustic.ground_frequency= coupled[13]>0.f ? coupled[13] : 0.f;
+			acoustic.ground_depth= coupled[14]>0.f ? coupled[14] : 0.f;
+			/* inhouse: the listener's room's own tail, for a sound the
+			class sends to the room at all */
+			if (room_gain>0.f)
+			{
+				acoustic.late_area= coupled[3];
+				acoustic.late_decay= coupled[4];
+				acoustic.late_decay_hf= coupled[5];
+				/* inhouse (survey #2): its room's mean free path, its tail's size */
+				acoustic.late_path= coupled[9]>0.f ? coupled[9] : 0.f;
+				/* inhouse (survey #8): where its tail is heard more from */
+				acoustic.late_direction[0]= coupled[10];
+				acoustic.late_direction[1]= coupled[11];
+				acoustic.late_direction[2]= coupled[12];
+				/* (clarity F2) what it radiates all round over what it sends
+				ahead, dB (acoustic_directivity_power) */
+				acoustic.late_power= coupled[15]<0.f ? coupled[15] : 0.f;
+				acoustic.late_power_hf= coupled[16]<0.f ? coupled[16] : 0.f;
+				/* its headroom: the tail's first 80 ms (the part the ear
+				sums into the shot's loudness, 1 - 10^(-6 x 0.08 / decay)
+				of the diffuse energy, 16 pi r^2 / A of the direct's, at
+				most its direct's, r no nearer than the minimum distance)
+				shares the Xbox's direct energy with the direct sound and
+				reflections, as S4's reflections do: all three lowered
+				alike. Added on top, the tail held a10's mix at the
+				limiter 3.6 times as often as "enhanced" */
+				if (acoustic.late_area>0.f && acoustic.late_decay>0.f)
+				{
+					real distance= coupled[6]<channel->minimum_distance ? channel->minimum_distance : coupled[6];
+					real metres= 3.048f*distance;
+					real ratio= 50.2654825f*metres*metres/acoustic.late_area*powf(10.f, acoustic.late_power/10.f);
+					real early= 1.f-powf(10.f, -0.48f/acoustic.late_decay);
+					long trim= (long)(-1000.f*log10f(1.f+(ratio<1.f ? ratio : 1.f)*early));
+					real scale= powf(10.f, (real)trim/2000.f);
+					long index;
+
+					acoustic.direct= PIN(acoustic.direct+trim, DSBVOLUME_MIN, 0);
+					acoustic.direct_hf= PIN(acoustic.direct_hf+trim, DSBVOLUME_MIN, 0);
+					acoustic.late_trim= (real)trim;
+					for (index= 0; index<acoustic.reflection_count; index++)
+					{
+						acoustic.reflection_gain[index]*= scale;
+					}
+				}
+			}
+		}
+		dsound_sdl_stream_set_acoustic(channel->stream, &acoustic);
+		dsound_port_formats.acoustic_on[channel_index]= TRUE;
+		dsound_port_formats.acoustic_used= TRUE;
+	}
+	else if (dsound_port_formats.acoustic_on[channel_index])
+	{
+		dsound_sdl_stream_set_acoustic(channel->stream, NULL);
+		dsound_port_formats.acoustic_on[channel_index]= FALSE;
+	}
+
+	return;
+}
+
+/* port: audio.propagation "enhanced" (S5): the listener's room as the
+level's shape gives it (shape: its decay, seconds, mid and high band, and the
+share of it taken over the game's; NULL: the game's room as it is) */
+void dsound_port_set_room_shape(
+	float const *shape)
+{
+	dsound_sdl_set_room_shape(shape);
+
+	return;
+}
+
+/* port: audio.propagation "enhanced" (S6): sounds within a meter of the
+head heard near through the HRTF */
+void dsound_port_set_near_field(
+	boolean on)
+{
+	dsound_sdl_set_near_field(on ? 1 : 0);
+
+	return;
+}
+
 /* port: a stereo channel's sound in the world is heard from where it is,
 as a 3D channel's is: its place and velocity relative to the listener (as
 update_channels gives a 3D channel's, location), its minimum distance, and
@@ -2069,6 +2244,30 @@ void dsound_port_set_channel_stereo_position(
 			}
 			dsound_sdl_stream_set_stereo_position(channel->stream, positioned, position, velocity,
 				minimum_distance);
+		}
+	}
+
+	return;
+}
+
+/* port: audio.listening_mode "night"'s bus for the sound a channel starts:
+0 effects, 1 dialogue (a class marked speech), 2 music (sound_manager.c;
+port/linux/src/dsound_sdl.c, night_mix) */
+void dsound_port_set_channel_bus(
+	short virtual_channel_index,
+	short bus)
+{
+	extern void dsound_sdl_stream_set_bus(IDirectSoundStream *stream, int bus);
+	short channel_index= dsound_virtual_touch(virtual_channel_index);
+
+	if (channel_index!=NONE)
+	{
+		struct sound_channel *channel= channel_get(channel_index);
+
+		dsound_port_formats.buses[channel_index]= bus;
+		if (channel->stream)
+		{
+			dsound_sdl_stream_set_bus(channel->stream, bus);
 		}
 	}
 
@@ -2445,8 +2644,10 @@ static void dsound_channel_reapply(
 {
 	extern void dsound_sdl_stream_set_stereo_position(IDirectSoundStream *stream, BOOL positioned,
 		const float *position, const float *velocity, float minimum_distance);
+	extern void dsound_sdl_stream_set_bus(IDirectSoundStream *stream, int bus);
 	struct sound_channel *channel= channel_get(index);
 
+	dsound_sdl_stream_set_bus(channel->stream, dsound_port_formats.buses[index]);
 	IDirectSoundStream_SetVolume(channel->stream, dsound_volume_from_gain(PIN(channel->gain, 0.f, 1.f), 0));
 	IDirectSoundStream_SetFrequency(channel->stream,
 		dsound_frequency_from_pitch(dsound_channel_samples_per_second(index), channel->pitch));
@@ -3166,6 +3367,15 @@ static void dsound_channel_queue_sound(
 			if (!dsound_channel_use_format(index, sound_permutation_pcm_rate(sound)))
 			{
 				break;
+			}
+
+			/* port: a new sound starts as the Xbox's until its path is
+			given (audio.propagation "enhanced": the stream may have been
+			another's) */
+			if (dsound_port_formats.acoustic_used)
+			{
+				dsound_sdl_stream_set_acoustic(channel->stream, NULL);
+				dsound_port_formats.acoustic_on[index]= FALSE;
 			}
 
 			channel->state= _sound_channel_playing;

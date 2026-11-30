@@ -2333,6 +2333,13 @@ static boolean main_coop_host_revert(
 {
 	long now = game_time_get();
 
+	/* port: Host Controls' CHECKPOINTS: a kept checkpoint of this level in
+	the last one's place, every machine with it (network_coop.c) */
+	if (network_coop_kept_revert(now))
+	{
+		ui_widgets_disable_pause_game(30);
+		return TRUE;
+	}
 	if (!game_state_port_saved_game_valid())
 		return FALSE;
 	game_state_revert();
@@ -3671,6 +3678,9 @@ void main_framerate_render(
 	port/linux/game/perf_overlay.c): "simple" draws the frame rate as the
 	console's display_framerate does, "detailed" the frame's times above it */
 	short perf_overlay = perf_overlay_mode();
+	/* (and its corner, display.perf_overlay_corner: bottom right, the
+	console's place, by default) */
+	short corner = perf_overlay == _perf_overlay_off ? _perf_overlay_bottom_right : perf_overlay_corner();
 
 	if (display_framerate || perf_overlay != _perf_overlay_off) /* port: or the setting */
 	{
@@ -3721,17 +3731,25 @@ void main_framerate_render(
 				"%d",
 				(short)frame_rate);
 			frame_rate_string[NUMBEROF(frame_rate_string) - 1] = 0;
-			bounds.x0 = (short)(bounds.x1 - 50);
-			bounds.y0 = (short)(bounds.y1 - 50);
+			/* port: in the setting's corner (perf_overlay_place_corner;
+			bottom right, x1 - 50 and y1 - 50, as the console's) */
+			{
+				struct perf_overlay_place counter;
+
+				perf_overlay_place_corner(corner, bounds.x0, bounds.y0, bounds.x1, bounds.y1, 0.0f, FALSE, 0, 1,
+					1, &counter);
+				bounds.x0 = counter.counter_x;
+				bounds.y0 = counter.counter_y;
+			}
 			draw_string_set_format(NONE, _text_justification_left, 0);
 			draw_string_set_color(
 				(short)frame_rate >= 30 ? global_real_argb_green : global_real_argb_red);
 			draw_string_set_font(font_tag_index);
 			rasterizer_draw_string(&bounds, NULL, NULL, 0, frame_rate_string);
 
-			/* port: "detailed": the frame's times in cells above the
+			/* port: "detailed": the frame's times in cells beside the
 			counter, two to a row, a label at each cell's left and its value
-			at its right, scaled about the view's bottom right corner
+			at its right, scaled about the view's corner
 			(perf_overlay_place: compact, and readable from 720p to 4K and in
 			split screen) */
 			if (perf_overlay == _perf_overlay_detailed)
@@ -3757,7 +3775,7 @@ void main_framerate_render(
 				/* (a value as wide as the widest a cell shows) */
 				draw_string_compute_bounds(&wide, "000.00 ms", &text, &cursor);
 				value_width = (short)(text.x1 - text.x0);
-				perf_overlay_place(window.x0, window.y0, window.x1, window.y1, menu_shape_pixels(),
+				perf_overlay_place_corner(corner, window.x0, window.y0, window.x1, window.y1, menu_shape_pixels(),
 					local_player_count() > 1, count, (short)(label_most + 24 + value_width),
 					draw_string_capital_height(), &place);
 				rasterizer_text_set_scale(place.scale, (real)place.anchor_x, (real)place.anchor_y);
@@ -3767,9 +3785,9 @@ void main_framerate_render(
 					short row = (short)(cell / PERF_OVERLAY_COLUMNS);
 					short column = (short)(cell % PERF_OVERLAY_COLUMNS);
 
-					bounds.x0 = (short)(place.anchor_x - place.width + column * (place.cell_width + place.column_gap));
+					bounds.x0 = (short)(place.box_x + column * (place.cell_width + place.column_gap));
 					bounds.x1 = (short)(bounds.x0 + place.cell_width);
-					bounds.y0 = (short)(place.anchor_y - place.height + row * place.row_height);
+					bounds.y0 = (short)(place.box_y + row * place.row_height);
 					bounds.y1 = window.y1;
 					draw_string_set_format(NONE, _text_justification_left, 0);
 					rasterizer_draw_string(&bounds, NULL, NULL, 0, cells[cell].label);

@@ -65,6 +65,15 @@ long unattached_impulse_sound_new(
 long unspatialized_impulse_sound_new(
 	long definition_index,
 	real scale);
+long hand_impulse_sound_new(
+	long definition_index,
+	long unit_index,
+	real scale);
+long body_impulse_sound_new(
+	long definition_index,
+	short local_player_index,
+	real_vector3d const *toward,
+	real scale);
 long unattached_looping_sound_start(
 	long definition_index,
 	long source_object_index,

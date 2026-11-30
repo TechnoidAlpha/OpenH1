@@ -206,6 +206,8 @@ take (multipliers) */
 inner's most (STICK_DEAD_ZONE_MAXIMUM), a fifth of the travel still between */
 #define STICK_OUTER_DEAD_ZONE_MAXIMUM 30
 
+#include "stick_dead_zone.inc"
+
 /* each gamepad's player's settings: the local player of the gamepad's
 index (as controller_remap.c's ports are), their profile's; another
 gamepad's config.toml's */
@@ -216,6 +218,23 @@ void halo_stick_ranges(long percent, long outer, short *dead_range, short *live_
 {
 	*dead_range = percent < 0 || percent > STICK_DEAD_ZONE_MAXIMUM ? STICK_DEAD_RANGE : (short)(percent * 32767 / 100);
 	*live_range = outer <= 0 || outer > STICK_OUTER_DEAD_ZONE_MAXIMUM ? 32767 : (short)(32767 - outer * 32767 / 100);
+}
+
+/* a local player's (0 to 3; -1 config.toml's) stick's dead zone setting as
+the game takes it, in percent (below 0: the game's own): -2, STICK TEST, the
+stick's tested dead zone (stick_dead_zone.inc) */
+long halo_stick_dead_zone_percent(int local_player, short stick, long setting)
+{
+	static const char *const tested[2] = { "input.left_stick_tested_dead_zone", "input.right_stick_tested_dead_zone" };
+
+	return stick_dead_zone_resolve(setting, config_player_integer(local_player, tested[stick ? 1 : 0]), stick ? 1 : 0);
+}
+
+/* the dead zone the Stick Test suggests for a stick's drift at rest, of
+32767, in percent (stick_dead_zone.inc) */
+long halo_stick_dead_zone_suggestion(long drift)
+{
+	return stick_dead_zone_suggestion(drift);
 }
 
 /* a gamepad's sticks' dead zones (stick 0 the left, 1 the right), of 32767:
@@ -244,8 +263,11 @@ static void stick_dead_zones(short gamepad, short ranges[2], short live_ranges[2
 		pads[slot].read_at = config_changes();
 		for (index = 0; index < 2; index++)
 		{
-			halo_stick_ranges(config_player_integer(slot < PAD_PLAYERS ? slot : -1, settings[index]),
-				config_player_integer(slot < PAD_PLAYERS ? slot : -1, outer_settings[index]),
+			int player = slot < PAD_PLAYERS ? slot : -1;
+
+			halo_stick_ranges(halo_stick_dead_zone_percent(player, (short)index,
+					config_player_integer(player, settings[index])),
+				config_player_integer(player, outer_settings[index]),
 				&pads[slot].ranges[index], &pads[slot].live_ranges[index]);
 		}
 	}
@@ -1140,6 +1162,33 @@ int halo_keyboard_settings_keys_active(void)
 	return settings_keys_time && SDL_GetTicks() + 1 - settings_keys_time < BROWSER_KEYS_MILLISECONDS;
 }
 
+/* when a screen of the keyboard's own keys was shown last
+(halo_keyboard_menu_keys), within a quarter of a second */
+static Uint64 menu_keys_time;
+
+void halo_keyboard_menu_keys(void)
+{
+	menu_keys_time = SDL_GetTicks() + 1;
+}
+
+int halo_keyboard_menu_keys_active(void)
+{
+	return menu_keys_time && SDL_GetTicks() + 1 - menu_keys_time < BROWSER_KEYS_MILLISECONDS;
+}
+
+/* (a keystroke of those keys: Tab, Page Up, Page Down, End and Home, and a
+digit with Ctrl; none with Alt, whose Tab is the system's) */
+static BOOL menu_keys_keystroke(const struct platform_keystroke *keystroke)
+{
+	BYTE key = keystroke->virtual_key;
+
+	if (keystroke->flags & XINPUT_DEBUG_KEYSTROKE_FLAG_ALT)
+		return FALSE;
+	if (key == 0x09 /* tab */ || (key >= 0x21 /* page up */ && key <= 0x24 /* home */))
+		return TRUE;
+	return key >= '1' && key <= '9' && (keystroke->flags & XINPUT_DEBUG_KEYSTROKE_FLAG_CTRL) != 0;
+}
+
 static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GAMEPAD *pad)
 {
 	const unsigned char *k = input->keys;
@@ -1147,6 +1196,9 @@ static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GA
 	/* (on Settings, the menu engine's, W, A, S, D, F, R and L are letters that
 	start its search, not the stick and buttons: the arrows move the focus) */
 	BOOL settings = halo_keyboard_settings_keys_active();
+	/* (on a screen of the keyboard's own keys, Tab is its rows', neither X
+	nor Y: halo_keyboard_menu_keys) */
+	BOOL menu_keys = halo_keyboard_menu_keys_active();
 	BOOL mouse = !input->mouse_released;
 	const unsigned char *m = input->mouse_buttons;
 	int x = 0, y = 0;
@@ -1195,17 +1247,20 @@ static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GA
 #endif
 	/* (Delete and E as X: Load Game's, Profiles' and the gametypes' delete;
 	in a server browser Tab instead, its sort, drawn as Tab in the menus'
-	prompts while the keyboard and mouse play: ui_widget.c) */
+	prompts while the keyboard and mouse play: ui_widget.c; but on a screen
+	of the keyboard's own keys, whose Tab moves through its rows) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_X] |= analog(k[SDL_SCANCODE_DELETE] ||
-		(browser ? k[SDL_SCANCODE_TAB] : k[SDL_SCANCODE_E]));
+		(browser ? !menu_keys && k[SDL_SCANCODE_TAB] : k[SDL_SCANCODE_E]));
 	/* (Q and E as LB and RB, the white and black buttons: Settings' and the
 	server browsers' tabs) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] |= analog(k[SDL_SCANCODE_Q]);
 	pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] |= analog(k[SDL_SCANCODE_E]);
 	/* (F as Y: the server browsers' favorite, drawn as F; Tab too but in a
-	server browser: the Profiles screen's new profile) */
+	server browser: the Profiles screen's new profile; and but on a screen
+	of the keyboard's own keys, whose Tab moves through its rows:
+	halo_keyboard_menu_keys) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_Y] |= analog((!settings && k[SDL_SCANCODE_F]) ||
-		(!browser && k[SDL_SCANCODE_TAB]));
+		(!browser && !menu_keys && k[SDL_SCANCODE_TAB]));
 	/* (R as the right trigger: Multiplayer's and the server browser's
 	refresh, drawn as R) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] |= analog(!settings && k[SDL_SCANCODE_R]);
@@ -4575,9 +4630,11 @@ DWORD WINAPI XInputDebugGetKeystroke(PXINPUT_DEBUG_KEYSTROKE keystroke)
 			continue;
 		}
 		/* (and on a Settings screen of the menu engine's, whose letters start
-		its search: halo_keyboard_settings_keys) */
+		its search: halo_keyboard_settings_keys; and on a screen of the
+		keyboard's own keys, its tabs' and rows': halo_keyboard_menu_keys) */
 		if (key_up || next.virtual_key == VK_OEM_3_BACKQUOTE || console_is_active() || network_chat_typing() ||
-			((text_typing || halo_keyboard_settings_keys_active()) && next.virtual_key != 0x1B /* escape */))
+			((text_typing || halo_keyboard_settings_keys_active()) && next.virtual_key != 0x1B /* escape */) ||
+			(halo_keyboard_menu_keys_active() && menu_keys_keystroke(&next)))
 		{
 			keystroke->VirtualKey = next.virtual_key;
 			keystroke->Ascii = next.ascii;

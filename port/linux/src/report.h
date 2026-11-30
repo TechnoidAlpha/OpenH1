@@ -57,6 +57,10 @@ void report_session_handover(int leaving);
 and "port crash dismiss", 0): its report saved at the next frame, its issue
 opened, or the crash let go; neither asked of again */
 void report_crash_answer(int report);
+/* the safe graphics question's answer (menu_functions.c's "port safe keep",
+1, and "port safe restore", 0; safe_graphics.c): the safe graphics saved as
+the player's settings, or the player's own given back; not asked again */
+void report_safe_graphics_answer(int keep);
 
 /* ---------- report.c's parts (tools/harness/tests/test_report.py) */
 
@@ -97,7 +101,7 @@ waited for vsync or the frame cap */
 struct report_measure
 {
 	unsigned long frames, hitches;
-	double seconds, average_ms, average_fps, low_1_fps, low_01_fps, p50_ms, p95_ms, p99_ms;
+	double seconds, average_ms, average_fps, low_1_fps, low_01_fps, p1_ms, p50_ms, p95_ms, p99_ms;
 	double gpu_ms, game_ms, render_ms, waited_ms, paced_percent;
 };
 /* ... of count frames (micros, each frame's time; work, the work in it),
@@ -106,6 +110,12 @@ void report_measure_frames(const uint32_t *micros, const struct report_frame_wor
 	uint32_t *scratch, struct report_measure *measure);
 /* the processor's name and its cores, as report.md gives them */
 void report_processor_text(char *text, size_t size);
+/* the OS's words and version (never the computer's name); Settings' ABOUT
+copy, one line of the build, OS, GPU and processor; and REPORT A PROBLEM's
+help naming this build and the OS (build_line.c) */
+void report_os_text(char *text, size_t size);
+void report_about_text(char *text, size_t size);
+void report_version_os_text(char *text, size_t size);
 /* the frames presented so far: a mark a benchmark's measure begins or ends
 at */
 unsigned long report_frames_mark(void);
@@ -116,6 +126,11 @@ relative), and verdict, what held the frames back (report_gpu_summary's);
 1 if it was written */
 int report_benchmark_write(unsigned long first, unsigned long last, const char *map, const char *about,
 	struct report_measure *measure, char *verdict, size_t verdict_size, char *name, size_t name_size);
+/* the benchmark's last run: the newest file in benchmarks/ before written
+(that run's, benchmarks/<name>) of about's scenario and pacing, its measure
+into last and its path (relative) into name; 1 if there is one */
+int report_benchmark_last(const char *about, const char *written, struct report_measure *last, char *name,
+	size_t name_size);
 
 /* a new GitHub issue's address on OpenH1's repository, its title and body
 filled in (percent-encoded; the body cut at a line to keep the address

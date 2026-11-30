@@ -25,6 +25,8 @@ Only what this machine draws: nothing is sent.
 #include "rasterizer/rasterizer.h"
 #include "scenario/scenario.h"
 
+#include "menu_shape_band.h"
+
 #include <math.h>
 
 /* port/linux/src/d3d8_device.c: the display's pixels for each of the 480
@@ -37,12 +39,16 @@ void menu_shape_rounded_box_pixels(real x0, real y0, real x1, real y1, real radi
 	pixel32 color);
 void menu_shape_rounded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
 	pixel32 color);
+void menu_shape_rounded_box_band(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
+	pixel32 color, real band_y0, real band_y1, real fade_low, real fade_high);
 void menu_shape_shaded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 top, pixel32 bottom,
 	pixel32 color);
 void menu_shape_rounded_picture(struct bitmap_data *bitmap, real x0, real y0, real x1, real y1, real u0, real v0,
 	real u1, real v1, real radius, pixel32 color);
 void menu_shape_band(real x0, real y0, real x1, real y1, pixel32 top, pixel32 bottom);
 void menu_shape_caret(real x, real y0, real y1, real width, pixel32 color);
+void menu_shape_folder(real x0, real y0, real x1, real y1, real left, real right, real radius, real edge, pixel32 fill,
+	pixel32 color);
 real menu_shape_pixels(void);
 
 /* ---------- constants */
@@ -50,6 +56,12 @@ real menu_shape_pixels(void);
 /* (where the screen's unit 0 falls, in its units: the Xbox's pixels'
 centres, rasterizer_xbox_dynavobgeom.c) */
 #define MENU_SHAPE_PIXEL_ORIGIN 0.5f
+
+/* ---------- private variables */
+
+/* the band a menu_shape_rounded_box_band's quadrilaterals are cut to and
+faded in by, in the display's pixels, while it draws (NULL otherwise) */
+static struct menu_shape_band const *menu_shape_band_now = NULL;
 
 /* ---------- private code */
 
@@ -101,7 +113,7 @@ static pixel32 menu_shape_shaded(struct menu_shape_texture const *texture, real 
 
 /* a quadrilateral, its corners in the display's pixels and their colours,
 the colours blended between them, of the white texture or a picture's */
-static void menu_shape_quad(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+static void menu_shape_quad_draw(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
 	real const x[4], real const y[4], pixel32 const color[4])
 {
 	struct rasterizer_dynamic_screen_geometry_parameters parameters;
@@ -125,6 +137,45 @@ static void menu_shape_quad(struct bitmap_data *white, struct menu_shape_texture
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_cinematics;
 	rasterizer_psuedo_dynamic_screen_quad_draw(&parameters, vertices);
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
+}
+
+/* a quadrilateral (menu_shape_quad_draw), cut to the band being drawn to and
+faded in at its ends where there is one (menu_shape_band_split): each piece
+drawn as quadrilaterals fanned from its first corner, the last one's last two
+corners the same where it has an odd number */
+static void menu_shape_quad(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+	real const x[4], real const y[4], pixel32 const color[4])
+{
+	float px[3][MENU_SHAPE_BAND_CORNERS], py[3][MENU_SHAPE_BAND_CORNERS];
+	unsigned long pc[3][MENU_SHAPE_BAND_CORNERS];
+	short made[3], pieces, piece, first;
+
+	if (!menu_shape_band_now)
+	{
+		menu_shape_quad_draw(white, texture, pixels, x, y, color);
+		return;
+	}
+	pieces = menu_shape_band_split(menu_shape_band_now, x, y, color, 4, px, py, pc, made);
+	for (piece = 0; piece < pieces; piece++)
+	{
+		for (first = 1; first + 1 < made[piece]; first += 2)
+		{
+			short last = (short)MIN(first + 2, made[piece] - 1);
+			real qx[4], qy[4];
+			pixel32 qc[4];
+			short corner;
+
+			for (corner = 0; corner < 4; corner++)
+			{
+				short from = corner == 0 ? 0 : corner == 3 ? last : (short)(first + corner - 1);
+
+				qx[corner] = px[piece][from];
+				qy[corner] = py[piece][from];
+				qc[corner] = pc[piece][from];
+			}
+			menu_shape_quad_draw(white, texture, pixels, qx, qy, qc);
+		}
+	}
 }
 
 static void menu_shape_rectangle(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
@@ -245,6 +296,64 @@ static void menu_shape_rounded(struct bitmap_data *white, struct menu_shape_text
 	}
 }
 
+/* a folder tab in the display's pixels (its sides on their edges, its
+radius and edge whole pixels): its top corners rounded by radius, its sides
+down to its foot at y1, where they meet a line edge pixels tall from left to
+right in square corners (no fillet), the line open between them; filled
+with fill inside it (none for no alpha), edged in color. One shape: the
+line and the tab's outline are one edge, no piece of it over another */
+static void menu_shape_folder_drawn(struct bitmap_data *white, real pixels, real x0, real y0, real x1, real y1,
+	real left, real right, real radius, real edge, pixel32 fill, pixel32 color)
+{
+	static real const sides[2][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f } };
+	pixel32 clear = color & 0x00FFFFFFUL;
+	real solid;
+	short segments, corner;
+
+	edge = MAX(edge, 1.0f);
+	radius = MIN(radius, floorf(MIN(x1 - x0, y1 - y0) / 2.0f));
+	radius = MAX(radius, edge + 1.0f);
+	if (x1 - x0 < 2.0f * radius || y1 - y0 < radius + edge)
+		return;
+	segments = (short)MAX(2, MIN(8, (long)(radius / 2.0f)));
+	solid = radius - edge;
+	/* the fill: under the top, the top between its corners, the corners */
+	if (fill >> 24)
+	{
+		menu_shape_rectangle(white, NULL, pixels, x0 + edge, y0 + radius, x1 - edge, y1, fill, fill);
+		menu_shape_rectangle(white, NULL, pixels, x0 + radius, y0 + edge, x1 - radius, y0 + radius, fill, fill);
+		for (corner = 0; corner < 2; corner++)
+		{
+			menu_shape_corner(white, NULL, pixels, sides[corner][0] < 0.0f ? x0 + radius : x1 - radius, y0 + radius,
+				sides[corner][0], sides[corner][1], 0.0f, solid, fill, fill, segments);
+		}
+	}
+	/* the edge: the line up to the tab's left side, that side down to the
+	foot, the top between the corners, the right side, the line on from it */
+	menu_shape_rectangle(white, NULL, pixels, MIN(left, x0), y1 - edge, x0, y1, color, color);
+	menu_shape_rectangle(white, NULL, pixels, x0, y0 + radius, x0 + edge, y1, color, color);
+	menu_shape_rectangle(white, NULL, pixels, x0 + radius, y0, x1 - radius, y0 + edge, color, color);
+	menu_shape_rectangle(white, NULL, pixels, x1 - edge, y0 + radius, x1, y1, color, color);
+	menu_shape_rectangle(white, NULL, pixels, x1, y1 - edge, MAX(right, x1), y1, color, color);
+	/* (the top corners as a rounded box's: the edge blended into the fill
+	over a pixel, solid to the curve's last pixel, that blended to nothing
+	inside the radius) */
+	for (corner = 0; corner < 2; corner++)
+	{
+		real center_x = sides[corner][0] < 0.0f ? x0 + radius : x1 - radius;
+
+		if (solid >= 1.0f)
+		{
+			menu_shape_corner(white, NULL, pixels, center_x, y0 + radius, sides[corner][0], sides[corner][1],
+				solid - 1.0f, solid, clear, color, segments);
+		}
+		menu_shape_corner(white, NULL, pixels, center_x, y0 + radius, sides[corner][0], sides[corner][1], solid,
+			radius - 1.0f, color, color, segments);
+		menu_shape_corner(white, NULL, pixels, center_x, y0 + radius, sides[corner][0], sides[corner][1],
+			radius - 1.0f, radius, color, clear, segments);
+	}
+}
+
 /* a position in the screen's units as the display's pixel edge nearest it */
 static real menu_shape_pixel_edge(real units, real pixels)
 {
@@ -307,6 +416,65 @@ void menu_shape_rounded_box(
 		edge > 0.0f ? MAX(floorf(edge * pixels + 0.5f), 1.0f) : 0.0f,
 		fill,
 		color);
+}
+
+/* a box in the screen's units, as menu_shape_rounded_box draws it, cut to
+the band from band_y0 to band_y1 (a table's rows window, scroll="pixel") and
+faded in from nothing over fade_low units at its top and fade_high at its
+bottom (0 for none: a row scrolled part past the window's edge fades there) */
+void menu_shape_rounded_box_band(
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	real radius,
+	real edge,
+	pixel32 fill,
+	pixel32 color,
+	real band_y0,
+	real band_y1,
+	real fade_low,
+	real fade_high)
+{
+	real pixels = menu_shape_pixels();
+	struct menu_shape_band band;
+
+	band.low = menu_shape_pixel_edge(band_y0, pixels);
+	band.high = menu_shape_pixel_edge(band_y1, pixels);
+	band.fade_low = fade_low > 0.0f ? fade_low * pixels : 0.0f;
+	band.fade_high = fade_high > 0.0f ? fade_high * pixels : 0.0f;
+	if (band.high <= band.low)
+		return;
+	menu_shape_band_now = &band;
+	menu_shape_rounded_box(x0, y0, x1, y1, radius, edge, fill, color);
+	menu_shape_band_now = NULL;
+}
+
+/* a folder tab in the screen's units (menu_shape_folder_drawn): from x0, y0
+to its foot at y1, its top corners rounded by radius, open at its foot into
+a line edge units tall from left to right; its sides, the line and the
+edge on the display's pixels' edges, the edge as wide everywhere */
+void menu_shape_folder(
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	real left,
+	real right,
+	real radius,
+	real edge,
+	pixel32 fill,
+	pixel32 color)
+{
+	struct bitmap_data *white = menu_shape_white();
+	real pixels = menu_shape_pixels();
+
+	if (!white)
+		return;
+	menu_shape_folder_drawn(white, pixels, menu_shape_pixel_edge(x0, pixels), menu_shape_pixel_edge(y0, pixels),
+		menu_shape_pixel_edge(x1, pixels), menu_shape_pixel_edge(y1, pixels), menu_shape_pixel_edge(left, pixels),
+		menu_shape_pixel_edge(right, pixels), floorf(radius * pixels + 0.5f), MAX(floorf(edge * pixels + 0.5f), 1.0f),
+		fill, color);
 }
 
 /* a box in the screen's units, as menu_shape_rounded_box draws it, its fill

@@ -102,6 +102,7 @@ static struct { struct { struct hs_script elements[1]; } hs_scripts; } fake_scen
 #define coop_scripts_empty_player_list(list) FALSE
 #define coop_scripts_any_player_will_do(list) FALSE
 #define coop_scripts_gather_in_volume(volume, list) ((void)0)
+#define players_coop_volume_tested(volume, list) ((void)0)
 #define reference_list_port_full(array) ((void)0)
 
 static long object_index_from_name_index(short name_index)

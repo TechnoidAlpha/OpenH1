@@ -94,15 +94,20 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   Until a client has the host's, the host takes none of its players'
   movement and none of its loading zones, and after any switch no loading
   zone switches again until every machine has the new BSP (ten seconds at
-  most). Only the host's crossing of a loading zone switches the BSP, and
-  it brings to the host every player outside the new BSP, however far
-  behind, and anyone standing on one of its loading zones, so no one
-  running ahead or doubling back drags the team through the level (while
-  none of the host's players are alive, anyone's crossing does); a player
-  still inside the new BSP, as at the seam between two areas, stays where
-  they are. The host alone decides who moves: clients take the positions
-  it sends. A client
-  standing on a loading zone is told it waits for the host. Where there is
+  most). The BSP follows the one ahead: anyone's crossing of a loading
+  zone into a BSP the team has not been in switches it, as either split
+  screen player's did on the Xbox, so nobody stands at a section that is
+  not loaded while the host is elsewhere, dead or respawned beside them.
+  Going back to a BSP the team has been in takes the host's crossing
+  (anyone's while none of the host's players are alive), and never while
+  someone stands in a zone that leads on, so no one doubling back drags
+  the team back. A revert brings back the BSPs visited by its checkpoint.
+  A switch brings to whoever crossed every player outside the new BSP,
+  however far behind, and anyone standing on one of its loading zones; a
+  player still inside the new BSP, as at the seam between two areas, stays
+  where they are. The host alone decides who moves: clients take the
+  positions it sends. A client
+  standing on a loading zone back is told it waits for the host. Where there is
   no room beside the host or a teammate who is in, the player is tried in
   the host, the two passing through each other until they are apart. A
   player still outside the loaded BSP after two seconds, falling or
@@ -119,7 +124,12 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   reverting the world. REVERT CHECKPOINT and RESPAWN ONLY override the
   visibility choice, including public games with passwords. Reverting
   requires a saved checkpoint with the same players and machine
-  assignments; otherwise the host logs the fallback and respawns them.
+  assignments; otherwise the host logs the fallback and respawns them. A
+  respawn with the checkpoint on another BSP and someone with no place on
+  the loaded one (a team that fell through a loading zone before the next
+  checkpoint) reverts instead. The host's Restart at checkpoint in the
+  pause menu reverts every machine together; a client's says only the
+  host can.
   A mission the scripts fail
   with players still alive reverts to the last checkpoint on the host, as a
   skipped cutscene does (below); a client never reverts on its own. A level
@@ -146,6 +156,16 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   in the saved game's slot takes their player back, a saved partner who is
   absent leaves, anyone else spawns beside a teammate as a late joiner),
   and the loaded state becomes the checkpoint. No network message changes.
+  Every checkpoint is kept too (README.md, "Kept checkpoints"), solo or the
+  host's, and Choose Mission's CONTINUE FROM... loads one in coopsave.bin's
+  place, the same way: a host who saved with player B continues with C and
+  D (C takes B's player, D joins beside a teammate), the BSPs visited and
+  the chapter are the label's, and since the loaded state is saved as a
+  checkpoint of the players now, a team wipe right after it reverts to it
+  (`tools/harness/tests/test_checkpoint_history.py`). In a level, the
+  host's Host Controls CHECKPOINTS... takes every machine back to one of
+  the level's kept checkpoints the same way, as Restart at checkpoint
+  reverts them: to a client it is a revert.
 
   The host's EXTRA ENEMIES (`coop_enemies.c`, `network.coop_enemies_mode`)
   give each squad of enemies a level places more of itself: PER PLAYER, a
@@ -1597,9 +1617,13 @@ OpenCE machine is sent, are as before.
 - **The client's word.** A client's input (its byte that was padding) says
   how many of the host's ticks before `host_time` the latest is whose states
   it took, or 255: none, or a difference came from a state it has not (lost),
-  until a later tick's are all known. The host writes each difference from
-  the latest state of the player it sent that client at a tick no later than
-  that one, within 32 ticks; with none (or 255), whole.
+  until a later tick's are all known and it has taken a state of each player
+  whose difference it passed over (a dead or far player is in few of the
+  host's messages), each for 32 of the host's ticks from their latest passed
+  over at most (one the host sends no more does not keep them whole). The
+  host writes each difference from the latest state of the player it sent
+  that client at a tick no later than that one, within 32 ticks; with none
+  (or 255), whole.
 - **A difference** is the player, the host's ticks since the state it is
   from, and which parts differ (16 bits): the flags, the killer, the unit,
   the vehicle and seat, the position (its steps on the grid, 16 bits a part),
@@ -1613,9 +1637,10 @@ OpenCE machine is sent, are as before.
 - **Read.** A client keeps the states it took of the host's last 32 ticks of
   each player (`distributed_unit_bases`), reads a difference against the one
   it names and takes the result as the whole state would have been (written
-  and read back); a difference from one it has not is passed over, and the
-  next input asks for them whole. The sub-steps' states are written against
-  these states as before ("States at the sub-steps").
+  and read back); a difference from one it has not is passed over, and its
+  inputs ask for them whole until it has a state of that player. The
+  sub-steps' states are written against these states as before ("States at
+  the sub-steps").
 
 A player's tick state was 35 bytes on foot, and its difference is 14 to 18
 from the tick before (5 of its own, the position 6, the velocity, facing and

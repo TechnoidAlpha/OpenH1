@@ -111,6 +111,10 @@ their opacity */
 #define MISSION_BADGE_FAINT 0.3f
 #define MISSION_PANEL_BADGE_FAINT 0.4f
 
+/* (checkpoint_menu.inc: CONTINUE FROM...'s screen opened, on the mission
+chosen's kept checkpoints) */
+static boolean checkpoint_menu_open(short controller, short level);
+
 /* ---------- globals */
 
 static struct
@@ -135,6 +139,8 @@ static struct
 	unsigned long slide_start;
 	/* the tall layout's CONTINUE to have the focus as the screen opens */
 	boolean resume_focus;
+	/* CONTINUE FROM...: the profile has kept checkpoints (checkpoint_menu.inc) */
+	boolean history;
 } campaign_cards = { FALSE, 0, 0, 0, NONE, NONE, 1, NONE, 0.0f, 0, FALSE };
 
 /* the mission the question asks about (the saved game's), else NONE */
@@ -640,6 +646,8 @@ static boolean campaign_missions_initialize(struct widget_instance *list, short 
 	campaign_cards.custom = FALSE;
 	campaign_cards.shown_first = NONE;
 	campaign_cards.chosen = campaign_cards.opening_level;
+	/* (a split screen's game keeps none: checkpoint_history.c) */
+	campaign_cards.history = player_spawn_count < 2 && checkpoint_history_any();
 	campaign_cards.first = mission_cards_first(campaign_cards.chosen, campaign_mission_count());
 	list->focused_child = NULL;
 	/* (the tall layout's CONTINUE, with a saved game: the focus on it first) */
@@ -1126,6 +1134,8 @@ static void campaign_missions_update(struct widget_instance *list)
 	has the focus, the saved game's to restart, and on no card) */
 	visible_set(named(screen, "prompt_restart", 0), count > 0 && (tall ? resume_focused :
 		campaign_restart_offered(campaign.saved_level, campaign_cards.custom, campaign_cards.chosen)));
+	/* (CONTINUE FROM..., while the profile has kept checkpoints) */
+	visible_set(named(screen, "prompt_history", 0), campaign_cards.history);
 	campaign_text_set_ascii(named(screen, "prompt_select", 0),
 		!campaign_cards.custom && count > 0 && (tall ? resume_focused : campaign_cards.chosen == campaign.saved_level) ?
 		"%a-button RESUME" : "%a-button SELECT");
@@ -1501,6 +1511,10 @@ static boolean campaign_menu_event(struct widget_instance *widget, char const *n
 		return campaign_restart(controller);
 	if (!strcmp(name, "restart cancel"))
 		return campaign_restart_cancel();
+	/* (Choose Mission's CONTINUE FROM...: checkpoint_menu.inc) */
+	if (!strcmp(name, "history"))
+		return campaign_cards.history && checkpoint_menu_open(controller,
+			campaign_cards.custom ? NONE : campaign_cards.chosen);
 	return FALSE;
 }
 

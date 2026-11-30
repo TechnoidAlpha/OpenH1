@@ -17,7 +17,9 @@ network_host_game.c's, by the host's own ways: this file only shows it.
   typed), MOVE TO RED or BLUE (in the lobby, every game; in a game, one whose
   machines all hear of it), MUTE... (then how long) or UNMUTE, those the
   player may have done to them (network_host_controls_player_actions).
-- GAME: End game now and Restart round (each pressed twice), CHANGE MAP...
+- GAME: End game now and Restart round (each pressed twice), co-op's
+  CHECKPOINTS... in a level (the level's kept checkpoints: a revert of every
+  machine to one, PIN; screens/checkpoints.xml, checkpoint_menu.inc), CHANGE MAP...
   (MAPS), CHANGE RULES... (RULES), Shuffle and Balance teams (pressed twice in a game, where the
   players moved die), Announce (typed: every machine's notice), Score limit
   and Time limit (left and right: the lobby's at once, else the next
@@ -110,6 +112,9 @@ enum
 	_host_game_restart,
 	_host_game_change_map,
 	_host_game_change_rules,
+	/* a co-op level's kept checkpoints (checkpoint_menu.inc: a revert of
+	every machine to one, PIN) */
+	_host_game_checkpoints,
 	_host_game_shuffle_teams,
 	_host_game_balance_teams,
 	_host_game_announce,
@@ -619,6 +624,9 @@ static void host_game_rows_read(void)
 		case _host_game_change_rules:
 			shown = network_host_rules_available();
 			break;
+		case _host_game_checkpoints:
+			shown = host_cooperative() && !host_lobby();
+			break;
 		case _host_game_shuffle_teams:
 		case _host_game_balance_teams:
 			shown = teams && network_host_game_teams_arrangeable();
@@ -725,6 +733,11 @@ static void host_game_row_text(short row, wchar_t *label, wchar_t *value, wchar_
 			L"Pick the next map and gametype: now, or after this game. Or build a playlist.");
 		break;
 	}
+	case _host_game_checkpoints:
+		usnprintf(label, size - 1, L"CHECKPOINTS...");
+		usnprintf(help, size - 1, L"This level's kept checkpoints: take the team back to one, or pin the last "
+			L"one to keep it for good.");
+		break;
 	case _host_game_change_rules:
 		usnprintf(label, size - 1, L"CHANGE RULES...");
 		usnprintf(help, size - 1, lobby ? L"The vehicles, starting weapons, shields and more of the lobby's game." :
@@ -981,6 +994,16 @@ static void host_game_row_change(struct widget_instance *row_widget, short row, 
 		else
 			ui_play_audio_feedback_sound(SOUND_ERROR);
 		return;
+	case _host_game_checkpoints:
+	{
+		boolean deleted = FALSE;
+
+		if (step)
+			return;
+		if (!pc_menu_checkpoints_open_in_game(row_widget, &deleted))
+			ui_play_audio_feedback_sound(SOUND_ERROR);
+		return;
+	}
 	case _host_game_change_map:
 	case _host_game_change_rules:
 		if (step)

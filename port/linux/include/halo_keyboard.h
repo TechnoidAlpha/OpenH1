@@ -128,6 +128,14 @@ stick, Y and the triggers, and on the search's screen Backspace takes a
 letter off, not Esc. Whether they are (for the keys) */
 void halo_keyboard_settings_keys(int search);
 int halo_keyboard_settings_keys_active(void);
+/* a screen of the keyboard's own keys (a hand-written screen's
+keys="extended": port/linux/game/menu_screen_tall.inc says, each frame it is
+the top screen and nothing is typed, that it is): Tab, Page Up, Page Down,
+Home and End, with Ctrl or Shift or neither, and Ctrl+1 to 9 reach the game
+as keystrokes, for its tabs and rows, and Tab is not Y. Whether one is (for
+the keys) */
+void halo_keyboard_menu_keys(void);
+int halo_keyboard_menu_keys_active(void);
 
 /* the first controller's buttons (with the touch controls'), as the text
 chat's on-screen keyboard reads them: a bit for each (port/linux/game/

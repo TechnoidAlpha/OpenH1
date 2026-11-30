@@ -70,6 +70,10 @@ static unsigned long bytes_per_texel(D3DFORMAT format)
 (d3d8_device.c: a map's preparation keeps them so) */
 void d3d8_resource_created(void *resource);
 void d3d8_resource_freed(void *resource);
+/* the vertex buffers made, in order (d3d8_device.c: a map's preparation
+keeps a stream of one by its length and place among them, #1450); one let
+go is told by d3d8_resource_freed */
+void d3d8_vertex_buffer_made(const void *buffer, unsigned long length);
 
 /* ---------- surfaces used as the device's own targets */
 
@@ -371,6 +375,7 @@ HRESULT WINAPI D3DDevice_CreateVertexBuffer(UINT length, DWORD usage, DWORD fvf,
 	}
 	buffer->Common = D3DCOMMON_TYPE_VERTEXBUFFER | D3DCOMMON_D3DCREATED | 1;
 	buffer->Data = PLATFORM_VIRTUAL_TO_PHYSICAL(memory);
+	d3d8_vertex_buffer_made(buffer, length ? length : 1);
 	*result = buffer;
 	return S_OK;
 }

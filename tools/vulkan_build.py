@@ -8,8 +8,14 @@ builds' VR mode (HALO_VR) adds its eye passes and composition
 (host_vulkan_vr.c) and the stream's VR records (port/linux/host/
 host_vr_stream.c).
 """
+import functools
 import hashlib
+import io
 import os
+import platform
+import shutil
+import sys
+import zipfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -68,6 +74,25 @@ VR_STREAM_SOURCES = [Path("port/linux/host/host_vr_stream.c")]
 # the game) and the license are staged beside it. Linux x86-64, and Windows x64
 # (openh1_dlss.dll, nvngx_dlss.dll and nvngx_dlssd.dll beside it:
 # tools/windows_build.py).
+# The light-transport kernels' SPIR-V (port/linux/vulkan/lt, xgpu_vulkan_lt.c's
+# lt/xgpu_vulkan_lt_shaders.inc) is made by every build that has the
+# renderer, not kept in the tree (tools/vulkan_lt_shaders.py), with the
+# PATH's glslangValidator (GLSLANG_VALIDATOR names another), else Khronos'
+# release of glslang, downloaded at configure time where it has one for
+# this computer (BSD-3-Clause and others, its LICENSE.txt). Without either
+# the build's step says so and fails; the builds without the renderer
+# (macOS, iOS) need neither.
+GLSLANG_VERSION = "16.6.0"
+GLSLANG_URL = ("https://github.com/KhronosGroup/glslang/releases/download/{version}/"
+               "glslang-{version}-{platform}-release.zip")
+GLSLANG_RELEASES = {  # (sys.platform, machine): (the release's platform, its zip's SHA-256)
+    ("linux", "x86_64"): ("linux-x86_64", "a3fc4f083b1793eb53e55fa3577ac9649ffbe0340715e30d116290fb5382393f"),
+    ("darwin", "arm64"): ("macos-universal", "1086bc6c7ce8ff188e4e1d1a69078e9e38156a4c2c3f13e4f91b9289a1d90453"),
+    ("darwin", "x86_64"): ("macos-universal", "1086bc6c7ce8ff188e4e1d1a69078e9e38156a4c2c3f13e4f91b9289a1d90453"),
+    ("win32", "amd64"): ("windows-x86_64", "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"),
+}
+GLSLANG_DIR = Path("build/third_party") / f"glslang-{GLSLANG_VERSION}"
+
 DLSS_SDK_TAG = "v310.9.16"
 DLSS_SDK_URLS = [
     "https://raw.githubusercontent.com/NVIDIA/DLSS/{tag}/{name}",
@@ -202,6 +227,60 @@ def fetch_vulkan_headers(vulkan_dir: Path) -> None:
         header.with_suffix(".tmp").replace(header)
 
 
+@functools.lru_cache(maxsize=None)
+def glslang_validator() -> Optional[str]:
+    """the glslangValidator the builds compile the light-transport kernels with (configure time, once): the
+    GLSLANG_VALIDATOR setting's, the PATH's, else the pinned release's (GLSLANG_RELEASES, downloaded once into
+    GLSLANG_DIR); None when there is none"""
+    named = os.environ.get("GLSLANG_VALIDATOR")
+    if named:
+        return named
+    found = shutil.which("glslangValidator")
+    if found:
+        return found
+    release = GLSLANG_RELEASES.get((sys.platform, platform.machine().lower()))
+    if not release:
+        print("configure.py: no glslangValidator on the PATH and no glslang release for this computer: the "
+              "builds with the Vulkan renderer fail until one is installed (apt glslang-tools)")
+        return None
+    name, digest = release
+    binary = GLSLANG_DIR / ("glslang.exe" if sys.platform == "win32" else "glslang")
+    if binary.is_file():
+        return str(binary)
+    print(f"Downloading glslang {GLSLANG_VERSION} ({name}) for the light-transport kernels")
+    try:
+        data = download([GLSLANG_URL.format(version=GLSLANG_VERSION, platform=name)], digest)
+    except RuntimeError as error:
+        print(f"configure.py: {error}: the builds with the Vulkan renderer fail until glslangValidator is "
+              "installed or configure.py can download it")
+        return None
+    GLSLANG_DIR.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if "LICENSE.txt" in archive.namelist():
+            (GLSLANG_DIR / "LICENSE.txt").write_bytes(archive.read("LICENSE.txt"))
+        partial = binary.with_name(binary.name + ".tmp")
+        partial.write_bytes(archive.read(f"bin/{binary.name}"))
+    partial.chmod(0o755)
+    partial.replace(binary)
+    return str(binary)
+
+
+def lt_shaders(n: Writer, prefix: str, label: str, shared_dir: Path) -> Path:
+    """the light-transport kernels' SPIR-V for xgpu_vulkan_lt.c (tools/vulkan_lt_shaders.py), made by the build
+    beside the renderer's shared copies (its quoted include, lt/xgpu_vulkan_lt_shaders.inc, found through
+    -I<shared_dir>); its sources are the depfile's, every GLSL file of port/linux/vulkan/lt"""
+    output = shared_dir / "lt" / "xgpu_vulkan_lt_shaders.inc"
+    glslang = glslang_validator()
+    if glslang:
+        command = f'$python tools/vulkan_lt_shaders.py --glslang "{glslang}" --out $out --depfile $out.d'
+    else:
+        command = "$python tools/vulkan_lt_shaders.py --missing"
+    n.rule(name=f"{prefix}_vulkan_lt_shaders", command=command, description=f"{label} LT SHADERS $out",
+           depfile="$out.d", deps="gcc", restat=True)
+    n.build(outputs=output, rule=f"{prefix}_vulkan_lt_shaders", implicit=[Path("tools/vulkan_lt_shaders.py")])
+    return output
+
+
 def host_vulkan_renderer(n: Writer, prefix: str, label: str, build: Path, host_cc: str,
                          host_cflags: str, vulkan_headers: Path, vr: bool = False,
                          texture_decoding: bool = True, astc_cxx: Optional[str] = None) -> List[Path]:
@@ -247,7 +326,7 @@ def host_vulkan_renderer(n: Writer, prefix: str, label: str, build: Path, host_c
         shared_copies.append(shared_dir / "port_config.h")
     n.build(outputs=shared_dir / "xdk_enums.h", rule=f"{prefix}_vulkan_xdk_enums",
             inputs=[xdk / "xdk_pdb.h", xdk / "xdk_d3d8.h"])
-    shared_copies += [shared_dir / "platform.h", shared_dir / "xdk_enums.h"]
+    shared_copies += [shared_dir / "platform.h", shared_dir / "xdk_enums.h", lt_shaders(n, prefix, label, shared_dir)]
     vulkan_cflags = f"-I{shared_dir} -I{VULKAN_DIR} -I{vulkan_headers} {host_cflags}"
     if astc_cxx:
         vulkan_cflags += f" -DHALO_ASTC=1 -I{ASTC_DIR}"

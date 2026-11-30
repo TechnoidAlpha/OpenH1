@@ -1,0 +1,17 @@
+<!-- A screen with vector art: a plate behind its title, and a ring in its
+panel (the tall layout's, beside its table), under its text. Its SVGs are
+menu_art/'s, read as menu files for a local run. -->
+<screen name="art_test">
+	<art src="menu_art/plate.svg" x="16" y="6" width="200" height="34"/>
+	<header title="VECTOR ART"/>
+	<table source="profile.colors">
+		<column id="name" kind="strong" width="374"/>
+	</table>
+	<panel>
+		<art src="menu_art/ring.svg" x="8" y="32" width="24" height="24" when="desktop"/>
+		<text text="A RING UNDER THIS"/>
+	</panel>
+	<buttons>
+		<button key="back" label="BACK"/>
+	</buttons>
+</screen>

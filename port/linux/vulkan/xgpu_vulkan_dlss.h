@@ -194,32 +194,47 @@ int xgpu_vulkan_dlss_rr_available(void);
 destination; 0 if it could not be (nothing written: the denoiser's turn) */
 int xgpu_vulkan_dlss_reconstruct(int window, const struct xgpu_vulkan_dlss_rr_frame *frame);
 
-/* ---------- the light-transport pass's denoiser on RTX (xgpu_vulkan_lt.c;
-~/dev/rt2-realtime-design.md section 2) */
+/* ---------- the ray-traced lighting's denoiser and upscaler on RTX
+(xgpu_vulkan_lt.c, xgpu_vulkan_stream.c; NVIDIA's DLSS-RR Integration
+Guide) */
 
-/* the pass's cameras (xgpu_stream.h's struct xgpu_world_ao_pass's camera,
-previous and previous_corners: position, forward, right, up; this frame's
-and the last's, and the last's corners) */
-struct xgpu_vulkan_dlss_lt_cameras
-{
-	float camera[4][4], previous[4][4];
-	int32_t previous_corners[4];
-};
-
-/* 1 where HALO_LT_DENOISER=rr asks for Ray Reconstruction and it is
-available: the pass's light then goes to xgpu_vulkan_dlss_lt_denoise and
-never to our denoiser (one temporal stage) */
+/* the GPU's PCI vendor (xgpu_vulkan.c, before xgpu_vulkan_dlss_create):
+what decides the denoiser */
+void xgpu_vulkan_dlss_gpu(uint32_t vendor);
+/* 1 where Ray Reconstruction is the ray-traced lighting's denoiser and
+upscaler: an NVIDIA RTX GPU with the DLSS add-on's Ray Reconstruction.
+Chosen by the GPU, said once (on NVIDIA without it, why): every other GPU
+keeps our denoiser. Then the light pass draws its 1 spp with no history and
+no denoiser of ours, and hands its frame to xgpu_vulkan_dlss_lt_frame */
 int xgpu_vulkan_dlss_lt_selected(void);
-/* the pass's 1-spp light (RGBA32F, its rgb the demodulated diffuse
-irradiance) denoised by Ray Reconstruction at the pass's rectangle, from
-the pre-pass's inputs and guides (xgpu_spirv.h's C1; NULL none) and the
-pass's cameras; reset: the history begun again. The result (RGBA16F, the
-inputs' size; its rgb the irradiance) is the context's, kept until the next
-call; NULL where there is none this frame (the feature's first submission
-not done yet, or it failed) */
-struct xgpu_vulkan_image *xgpu_vulkan_dlss_lt_denoise(struct xgpu_vulkan_image *light,
-	struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *guides, const struct xgpu_vulkan_dlss_lt_cameras *pass,
-	const int32_t rectangle[4], int reset);
+/* the light pass's frame, its G-buffer at the lit picture's pixels: the
+pre-pass's inputs and C1 guides (xgpu_spirv.h: the shaded normal, the
+roughness, the motion), the material pass's diffuse and specular albedo
+(RGBA16F, the diffuse's alpha its coverage, 0 none), the reflections' guide
+(RGBA16F, its alpha the hit distance; NULL none: the environment's); the
+pass's cameras (xgpu_stream.h's struct xgpu_world_ao_pass's camera,
+previous and previous_corners), its rectangle; its history begun again */
+struct xgpu_vulkan_dlss_lt_frame
+{
+	struct xgpu_vulkan_image *inputs, *guides, *diffuse_albedo, *specular_albedo, *specular;
+	float camera[4][4], previous[4][4];
+	int32_t previous_corners[4], rectangle[4];
+	int reset;
+};
+/* (the light pass's, each window's frame) kept until it is reconstructed:
+the next xgpu_vulkan_dlss_lt_reconstruct's */
+void xgpu_vulkan_dlss_lt_frame(const struct xgpu_vulkan_dlss_lt_frame *frame);
+/* 1 while the light pass's frame is still to be reconstructed */
+int xgpu_vulkan_dlss_lt_pending(void);
+/* the window's lit picture (color: RGBA16F, linear light, before the tone
+map; the light pass's size) at source denoised and upscaled into
+destination's rectangle (destination may be color itself, at the same
+rectangle: 1:1); window: the stream's (0 to 3), or -1 (by its corners);
+jitter in the render's pixels (NULL none); reset: the history begun again.
+1 done; 0 not (said once: the lit picture is not the pass's, or the feature
+failed) */
+int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color, const int32_t source[4],
+	struct xgpu_vulkan_image *destination, const int32_t destination_rectangle[4], const float jitter[2], int reset);
 #endif
 
 #endif

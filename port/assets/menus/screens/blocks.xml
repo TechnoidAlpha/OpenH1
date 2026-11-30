@@ -23,6 +23,10 @@ screen file's, set on each widget as the screen is made. -->
 	<!-- Add Player's (screens/add_player.xml: menu_functions.c), as the lobby's and a game under way's ADD PLAYER
 	and another controller's START open it -->
 	<widget name="screens/add_player" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
+	<!-- Choose Mission's CONTINUE FROM... (screens/checkpoints.xml: menu_functions.c's checkpoint_menu.inc), the
+	kept checkpoints; its panel's picture a kept checkpoint's screenshot, this bitmap's texture made from it -->
+	<widget name="screens/checkpoints" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
+	<bitmap name="screens/checkpoint_shot" frames="ce/port/blank__0.png" width="140" height="114"/>
 	<!-- the built-in benchmark's results (screens/benchmark.xml: port/linux/game/benchmark.c), over the main menu
 	as its match ends -->
 	<widget name="screens/benchmark" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
@@ -108,6 +112,9 @@ screen file's, set on each widget as the screen is made. -->
 	<!-- the screen's parts that take no focus, under the body (the panel's
 picture, the line, the words for no rows) -->
 	<widget name="screens/layer" width="640" height="480"/>
+	<!-- an <art>: its SVG at its size, its picture and box the screen's (menu_screen.c's screen_art_add); no
+	words, no focus, nothing it does -->
+	<widget name="screens/art" width="1" height="1"/>
 	<!-- the tall layout's background (its band's line, its footer's), for a screen that takes the place of one
 	without its own (on a touchscreen, background_tall_touch: menu_tags.c's widget_build) -->
 	<widget name="screens/background" width="640" height="480" bitmap="main_menu/parts/background_tall"/>
@@ -122,6 +129,16 @@ picture, the line, the words for no rows) -->
 	the keys that step them either side; on a touchscreen, chips -->
 	<widget name="screens/tabs" type="column_list" width="640" height="22" flags="pass_unhandled_to_focused_child left_right_tabs_items"/>
 	<widget name="screens/tab" type="text" width="86" height="22" flags="keep_ends" bitmap="main_menu/parts/tab" font="ui\small_ui" color="#FF2896FF" align="center" text_y="2">
+		<on event="a" run="port screen do"/>
+		<on event="start" run="port screen do"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<!-- a tab of tabs drawn as folders (style="folder"): no picture, the
+	current one's outline drawn (menu_screen_tall.inc's tall_tabs_draw); its
+	words from its left (text_x and the words' own 2 in: TALL_FOLDER_PAD),
+	its box as wide as the folder with its dot's room, all of it a click on
+	the tab -->
+	<widget name="screens/folder_tab" type="text" width="86" height="22" font="ui\small_ui" color="#FF2896FF" align="left" text_x="10" text_y="2">
 		<on event="a" run="port screen do"/>
 		<on event="start" run="port screen do"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
@@ -208,6 +225,10 @@ picture, the line, the words for no rows) -->
 	<widget name="screens/touch_cell_large" type="text" width="220" height="20" font="ui\large_ui" color="#FFFFFFFF" text_flags="no_focus_test"/>
 	<widget name="screens/touch_cell_large_right" type="text" width="80" height="20" font="ui\large_ui" color="#FFC9DCF7" align="right" text_flags="no_focus_test"/>
 	<widget name="screens/cell_badge" type="text" width="30" height="16" bitmap="main_menu/parts/pill_30" font="ui\small_ui" color="#FFFFFFFF" align="center" text_y="-1" text_flags="no_focus_test"/>
+	<!-- a control cell's words centred in their place (kind="control": a segment's, a bar's value and arrows),
+	placed each frame (menu_screen_tall.inc's tall_control_frame) -->
+	<widget name="screens/cell_centred" type="text" width="40" height="24" font="ui\small_ui" color="#FF2895FF" align="center" text_y="3" text_flags="no_focus_test"/>
+	<widget name="screens/touch_cell_large_centred" type="text" width="40" height="20" font="ui\large_ui" color="#FF2895FF" align="center" text_flags="no_focus_test"/>
 	<widget name="screens/cell_lock" width="16" height="16" bitmap="main_menu/multiplayer_type_select/join_game/locked_icon"/>
 	<widget name="screens/cell_bars" width="24" height="16" bitmap="main_menu/multiplayer_type_select/ping_bars"/>
 	<widget name="screens/cell_star" width="16" height="18" bitmap="main_menu/multiplayer_type_select/join_game/favorite_star"/>
@@ -369,6 +390,9 @@ picture, the line, the words for no rows) -->
 	<widget name="screens/dialog_foot" width="280" height="32" flags="keep_ends" bitmap="dialog/dialog_foot"/>
 	<widget name="screens/dialog_title" type="text" width="245" height="20" font="ui\large_ui" color="#FF2896FF" text_flags="no_focus_test"/>
 	<widget name="screens/dialog_text" type="text" width="245" height="94" font="ui\large_ui" color="#FFCCCCCC" align="center" text_flags="no_focus_test wrap"/>
+	<!-- an alert's words (<dialog style="alert">): the stock alert's, as they are written, in the title's blue,
+	from the left -->
+	<widget name="screens/dialog_alert_text" type="text" width="245" height="94" font="ui\large_ui" color="#FF2896FF" text_flags="no_focus_test wrap"/>
 	<!-- its choices: left and right step them, the pointer over one gives it the focus; A, Start, a click or a
 	tap does its do -->
 	<widget name="screens/dialog_list" type="column_list" width="640" height="24" flags="pass_unhandled_to_focused_child left_right_tabs_items"/>
@@ -393,12 +417,24 @@ picture, the line, the words for no rows) -->
 	<!-- Settings' GAME DATA (screens/game_data.xml, as Mods' GAME DATA › opens it: port/linux/src/game_data_page.c),
 	pausing the game as Settings' pages do -->
 	<widget name="screens/game_data" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<!-- Settings' LICENSES (screens/licenses.xml, as PROFILES' ABOUT's LICENSES › opens it, and a license's text,
+	screens/license_text.xml, as its READ opens it: port/linux/src/licenses_page.c), pausing the game as Settings' pages do -->
+	<widget name="screens/licenses" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<widget name="screens/license_text" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
 	<!-- the question of a controller layout's bindings (screens/layout_bindings.xml, as Controller Layouts' ITS
 	BINDINGS opens it), a pop-up -->
 	<widget name="screens/layout_bindings" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
 	<!-- KEEP or REVERT after GOAT Settings' APPLY changes the display (screens/goat_keep.xml, goat_keep_revert.inc),
 	a pop-up -->
 	<widget name="screens/goat_keep" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<!-- GOAT Settings' changes waiting (screens/goat_changes.xml, as its CHANGES opens it: goat_settings.inc), pausing
+	the game as Settings' pages do -->
+	<widget name="screens/goat_changes" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<!-- the questions over GOAT Settings and its changes (screens/goat_leave.xml as B leaves with changes waiting,
+	screens/goat_save_all.xml and screens/goat_revert_all.xml as SAVE ALL and REVERT ALL ask), pop-ups -->
+	<widget name="screens/goat_leave" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<widget name="screens/goat_save_all" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<widget name="screens/goat_revert_all" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
 	<!-- a <stick>'s (Stick Test's): its label, its circle's anchor (the engine draws the circle there, as large as
 	its radius: menu_screen.c), its reading, its detail and its hint, each about its middle -->
 	<widget name="screens/stick_label" type="text" width="240" height="24" font="ui\large_ui" color="#FF8DB6E6" align="center" text_flags="no_focus_test"/>

@@ -122,6 +122,13 @@ int platform_display_refresh_rates(long *rates, int maximum);
 that fit the desktop, and display.window_size's; how many. None on
 Android. */
 int platform_window_sizes(long *widths, long *heights, int maximum);
+/* Frame Rate & Sync's Display (display.monitor; menu_tags.c): the displays'
+names, a name that an earlier display has too followed by " (2)", " (3)";
+how many. None on Android. */
+#define PLATFORM_DISPLAY_NAME_SIZE 128
+int platform_display_names(char (*names)[PLATFORM_DISPLAY_NAME_SIZE], int maximum);
+/* ... how many displays are connected (1 on Android) */
+int platform_display_count(void);
 /* Frame Rate & Sync's Variable Refresh (menu_tags.c, menu_functions.c):
 PLATFORM_VRR_FOUND or _NONE where the system is asked (the Linux builds:
 gamescope's word, a display's DRM), PLATFORM_VRR_UNKNOWN where nothing
@@ -156,8 +163,8 @@ void platform_display_apply(void);
 window's renderer: the main thread's, as it turns on or off */
 void platform_frame_rate_apply(void);
 /* the frames a second the game aims at: the display's refresh rate (60
-where it is unknown), or display.max_fps where that is lower
-(display.dynamic_resolution's budget: d3d8_device.c) */
+where it is unknown), VRR's cap under it with VRR on, or display.max_fps
+where that is lower (display.dynamic_resolution's budget: d3d8_device.c) */
 float platform_frame_rate_target(void);
 #ifdef HALO_VR
 /* the VR build's hidden window shown, to play flat in: no VR session */

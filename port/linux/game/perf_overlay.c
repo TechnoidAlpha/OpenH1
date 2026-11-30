@@ -2,7 +2,8 @@
 PERF_OVERLAY.C
 
 The performance overlay (display.perf_overlay, off by default): "simple" is
-the game's frame rate counter at the screen's bottom right (main.c's
+the game's frame rate counter at the screen's bottom right, or the corner
+display.perf_overlay_corner names (main.c's
 main_framerate_render, which the Xbox version's display_framerate console
 variable drew); "detailed" adds cells above it with the times the port
 already measures for Save Report (port/linux/src/report.c, perf_times.h):
@@ -30,9 +31,10 @@ it turns off.
 
 The cells are drawn two to a row, each group from a row of its own, a label
 at the left and its value at the right, every time in milliseconds with two
-decimals (perf_overlay_milliseconds). perf_overlay_place puts them in the
-view's bottom right corner above the counter, scaled to be compact and
-still readable from 720p to 4K and in split screen.
+decimals (perf_overlay_milliseconds). perf_overlay_place_corner puts them
+in the view's corner beside the counter (above it at the bottom, below it
+at the top), scaled to be compact and still readable from 720p to 4K and
+in split screen.
 */
 
 #include "cseries.h"
@@ -82,6 +84,24 @@ short perf_overlay_mode(
 			!strcmp(word, "simple") ? _perf_overlay_simple : _perf_overlay_off;
 	}
 	return mode;
+}
+
+short perf_overlay_corner(
+	void)
+{
+	static short corner = _perf_overlay_bottom_right;
+	static unsigned long read_at = (unsigned long)-1;
+
+	if (read_at != config_changes())
+	{
+		const char *word = config_string("display.perf_overlay_corner");
+
+		read_at = config_changes();
+		corner = !strcmp(word, "top_left") ? _perf_overlay_top_left :
+			!strcmp(word, "top_right") ? _perf_overlay_top_right :
+			!strcmp(word, "bottom_left") ? _perf_overlay_bottom_left : _perf_overlay_bottom_right;
+	}
+	return corner;
 }
 
 int perf_overlay_timings(
@@ -421,8 +441,14 @@ columns */
 #define PERF_OVERLAY_BOTTOM 52
 #define PERF_OVERLAY_ROW_GAP 7
 #define PERF_OVERLAY_COLUMN_GAP 16
+/* units: the counter's text from the right and bottom edges (the console's
+display_framerate's place), and from the left and top edges in those
+corners (the cells' side margin) */
+#define PERF_OVERLAY_COUNTER 50
+#define PERF_OVERLAY_COUNTER_NEAR 14
 
-void perf_overlay_place(
+void perf_overlay_place_corner(
+	short corner,
 	short x0,
 	short y0,
 	short x1,
@@ -436,6 +462,8 @@ void perf_overlay_place(
 {
 	real scale = split ? PERF_OVERLAY_SPLIT_SCALE : PERF_OVERLAY_SCALE;
 	real room_width, room_height, fit;
+	int left = corner == _perf_overlay_bottom_left || corner == _perf_overlay_top_left;
+	int top = corner == _perf_overlay_top_left || corner == _perf_overlay_top_right;
 	short rows = (short)((cells + PERF_OVERLAY_COLUMNS - 1) / PERF_OVERLAY_COLUMNS);
 
 	if (capital_height < 1)
@@ -446,16 +474,20 @@ void perf_overlay_place(
 		scale = PERF_OVERLAY_CAPITAL_PIXELS / (capital_height * pixels);
 	if (scale > 1.0f)
 		scale = 1.0f;
-	place->anchor_x = (short)(x1 - PERF_OVERLAY_RIGHT);
-	place->anchor_y = (short)(y1 - PERF_OVERLAY_BOTTOM);
+	/* (the anchor, the box's corner the text is scaled about: the view's
+	corner's, the counter's room between it and the edge) */
+	place->anchor_x = (short)(left ? x0 + PERF_OVERLAY_RIGHT : x1 - PERF_OVERLAY_RIGHT);
+	place->anchor_y = (short)(top ? y0 + PERF_OVERLAY_BOTTOM : y1 - PERF_OVERLAY_BOTTOM);
+	place->counter_x = (short)(left ? x0 + PERF_OVERLAY_COUNTER_NEAR : x1 - PERF_OVERLAY_COUNTER);
+	place->counter_y = (short)(top ? y0 + PERF_OVERLAY_COUNTER_NEAR : y1 - PERF_OVERLAY_COUNTER);
 	place->row_height = (short)(capital_height + PERF_OVERLAY_ROW_GAP);
 	place->cell_width = cell_width;
 	place->column_gap = PERF_OVERLAY_COLUMN_GAP;
 	place->width = (short)(PERF_OVERLAY_COLUMNS * cell_width + (PERF_OVERLAY_COLUMNS - 1) * PERF_OVERLAY_COLUMN_GAP);
 	room_width = (x1 - x0) * PERF_OVERLAY_WIDTH_SHARE;
 	room_height = (y1 - y0) * PERF_OVERLAY_HEIGHT_SHARE;
-	if (room_height > place->anchor_y - y0 - 4)
-		room_height = (real)(place->anchor_y - y0 - 4);
+	if (room_height > (top ? y1 - place->anchor_y : place->anchor_y - y0) - 4)
+		room_height = (real)((top ? y1 - place->anchor_y : place->anchor_y - y0) - 4);
 	if (room_height < 0.0f)
 		room_height = 0.0f;
 	fit = room_width / place->width;
@@ -473,4 +505,22 @@ void perf_overlay_place(
 	place->scale = scale;
 	place->rows = rows;
 	place->height = (short)(rows * place->row_height);
+	place->box_x = (short)(left ? place->anchor_x : place->anchor_x - place->width);
+	place->box_y = (short)(top ? place->anchor_y : place->anchor_y - place->height);
+}
+
+void perf_overlay_place(
+	short x0,
+	short y0,
+	short x1,
+	short y1,
+	real pixels,
+	boolean split,
+	short cells,
+	short cell_width,
+	short capital_height,
+	struct perf_overlay_place *place)
+{
+	perf_overlay_place_corner(_perf_overlay_bottom_right, x0, y0, x1, y1, pixels, split, cells, cell_width,
+		capital_height, place);
 }

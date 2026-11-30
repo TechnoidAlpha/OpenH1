@@ -10,5 +10,7 @@ host_metal_frame_period
 host_metal_frame_budget
 host_metal_sleep_until
 host_metal_display_adaptive
+host_metal_display_variable
+host_metal_screen_housing
 host_metal_metalfx_temporal
 host_app_take_link

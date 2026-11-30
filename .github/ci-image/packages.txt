@@ -9,6 +9,7 @@ ccache
 zip
 zstd
 clang
+glslang-tools
 libx11-dev
 libxext-dev
 libxrandr-dev

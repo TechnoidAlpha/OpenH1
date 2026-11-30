@@ -2,15 +2,25 @@
 <!-- GOAT Settings (docs/menu_screens.md, "GOAT Settings"), in place of Settings' first tab
 (video_settings_screen) while display.goat_menus is on. The tall layout: SETTINGS in the band, the changes
 waiting at its right; the tabs (DISPLAY to SYSTEM, the model's goat/* screens: model/goat_settings.xml, from
-tools/port_settings.py's GOAT_TABS); the tab's rows in the table at the left, under their sections' headings,
-each its label and its value (a choice's word, a slider's number, › for a row that opens a page), dimmed
-where its page dims it; and in the panel the chosen row's label and help. Left and right step a choice or a
-slider, A steps a choice (a toggle flips) or opens the row's page, the changes kept as they are on that
-page; Y (APPLY) writes the changes, B goes back and lets go of them. The rows and what each key does are
-menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions). -->
-<screen name="goat_settings" background="tall">
+tools/port_settings.py's GOAT_TABS), drawn as folders, a dot after a tab with a change waiting; the tab's rows
+in the table at the left, under their sections' headings, each on a plate (style="plate"), its label and its
+value (a choice's word, a slider's number, › for a row that opens a page; a slider and a choice of numbers
+drawn as a bar, notched at its default: kind="control"), a bar at the plate's left while it has a change
+waiting, dimmed where its page dims it; and in the panel the chosen row's label and help. Left and right step
+a choice or a slider, A steps a choice (a toggle flips) or opens the row's page, the changes kept as they are
+on that page; a click along a bar sets it there; X (RESET, a key alone) lets go of the chosen row's change;
+R3 (a key alone) or a click on the plate's pin mark pins the row or unpins it (display.menu_pins, written at
+once), PINNED, the first tab, listing the rows pinned, shown only while one is;
+Y (APPLY) writes the changes, B goes back and lets go of them (asking first while
+changes wait: screens/goat_leave.xml), View (CHANGES) shows them as rows (screens/goat_changes.xml). The rows and what each key does are
+menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions).
+The keyboard (keys="extended"): Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Up and Down and Ctrl+1 to 9 pick the
+tabs (9 the last); Tab and Shift+Tab move to the next or previous heading's rows; Page Up and Down move a
+page of rows; Home and End go to the first and last rows. -->
+<screen name="goat_settings" background="tall" keys="extended">
 	<header title="SETTINGS" detail="{goat.pending}"/>
-	<tabs current="goat.tab">
+	<tabs current="goat.tab" style="folder" marked="goat.tab_edited">
+		<tab id="pinned" label="PINNED" if="goat.pins" do="goat tab pinned"/>
 		<tab id="display" label="DISPLAY" do="goat tab display"/>
 		<tab id="graphics" label="GRAPHICS" do="goat tab graphics"/>
 		<tab id="audio" label="AUDIO" do="goat tab audio"/>
@@ -18,9 +28,9 @@ menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindi
 		<tab id="gameplay" label="GAMEPLAY" do="goat tab gameplay"/>
 		<tab id="system" label="SYSTEM" do="goat tab system"/>
 	</tabs>
-	<table source="goat.rows" do="goat row" left="goat left" right="goat right" empty="{goat.empty}">
+	<table source="goat.rows" style="plate" pin="goat pin" do="goat row" left="goat left" right="goat right" empty="{goat.empty}">
 		<column id="label" label="SETTING" kind="strong" width="236" grow="70" title-width="96" touch="12 7 220 0 70"/>
-		<column id="value" label="VALUE" width="150" grow="74" align="right" touch="236 7 150 70 74"/>
+		<column id="value" label="VALUE" kind="control" do="goat pick" width="150" grow="74" align="right" touch="236 7 150 70 74"/>
 	</table>
 	<panel>
 		<heading text="{goat.title}" lines="2"/>
@@ -28,6 +38,9 @@ menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindi
 	</panel>
 	<buttons>
 		<button key="back" label="BACK" do="goat cancel"/>
+		<button key="view" label="CHANGES" if="goat.changed" do="goat changes"/>
+		<button key="x" label="RESET" if="goat.edited" do="goat reset" key-only="true"/>
+		<button key="r3" label="PIN" do="goat pin" key-only="true"/>
 		<button key="y" label="APPLY" side="right" if="goat.changed" do="goat apply"/>
 		<button key="accept" label="SELECT" side="right"/>
 	</buttons>

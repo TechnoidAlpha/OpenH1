@@ -46,8 +46,9 @@ The zip holds:
                  device, validation errors, the swapchain's problems), kept
                  by the host (host_log_recent, port/android/host/host_common.c)
   debug.txt      the game's own log, in the data folder
-  settings.txt   the settings changed from their defaults (not config.toml:
-                 never the passwords, this machine's addresses, keys)
+  settings.txt   every setting at the value the run had, a preset's too
+                 (not config.toml: never the passwords, this machine's
+                 addresses, keys)
   input.txt      the input trace (input_trace.c): the keyboard's, mouse's
                  and gamepads' events, the window's focus, and what the game
                  read of them, over the last INPUT_TRACE_SECONDS
@@ -86,6 +87,9 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include "port_config.h"
 #include "posix.h"
 #include "report.h"
+#include "safe_graphics.h"
+#include "benchmark_read.h"
+#include "build_line.h"
 #include "input_trace.h"
 #include "xgpu_backend.h"
 #include "frame_gpu.h"
@@ -97,6 +101,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/utsname.h>
 
 int mkdir(const char *path, unsigned int mode);
 /* errors.c's: debug.txt's reference address is its own */
@@ -104,6 +109,8 @@ void write_to_error_file(char *string, unsigned char date);
 /* menu_functions.c's: the crash question opened over the main menu, if it
 was drawn last; 1 when it was opened, or cannot be */
 int pc_menu_crash_question_open(void);
+/* menu_functions.c's: the safe graphics question, as the crash question */
+int pc_menu_safe_question_open(void);
 #ifdef HALO_GUEST
 /* port/android/guest/runtime/guest_host.h: the host's last lines, and its
 record of a crash */
@@ -126,6 +133,8 @@ void p2p_discord_game(int *hosting, int *playing, char *description, int size, i
 /* (a stall: debug.stall_ms's default, whose samples the host logs:
 port/android/host/host_stall.c) */
 #define REPORT_STALL_MS 100
+/* the most of a benchmarks/ file read for the last run (one is under 4 KB) */
+#define REPORT_BENCHMARK_FILE_MOST 16384
 /* the longest frames listed */
 #define REPORT_LONGEST 8
 /* a frame's GPU time not measured (the backend gives none) */
@@ -190,6 +199,18 @@ static long long report_last_ns;
 
 static int report_open_issue(const char *url, const char *folder);
 static int report_unattended(void);
+static void report_safe_graphics_question(void);
+
+/* (safe_graphics_count's, at most; each value short: display settings') */
+#define REPORT_SAFE_MOST 16
+
+static struct
+{
+	/* (1: this start asks; 1 once asked; the player's own values, kept
+	for RESTORE) */
+	int ask, asked;
+	char own[REPORT_SAFE_MOST][256];
+} report_safe;
 
 /* the crash of the last run, found as this one started (report_session_start):
 its session's file and the host's record of it (NULL if it wrote none),
@@ -619,6 +640,10 @@ void report_frame_presented(void)
 	/* (the last run's crash, asked of at the main menu) */
 	if (report_crash.found && !report_crash.asked)
 		report_crash_question();
+	/* (after a lost graphics device, the safe graphics kept or not: asked
+	once the crash question is) */
+	else if (report_safe.ask && !report_safe.asked)
+		report_safe_graphics_question();
 
 	if (report_frames.last_ns)
 	{
@@ -992,8 +1017,9 @@ void report_gpu_summary(const uint32_t *micros, const struct report_frame_work *
 
 The frames of a benchmark's measured minute, summed as the report and the
 performance overlay sum theirs: the average, the 1% and 0.1% lows (the
-slowest frames' mean, report_low_fps), the frame time's percentiles
-(nearest rank), and the work in a frame: the GPU's (over the frames it was
+slowest frames' mean by their count, report_low_fps), the frame time's
+percentiles (nearest rank; P1 and P99 the smoothness' spread), and the
+work in a frame: the GPU's (over the frames it was
 measured on), the game's (a frame's time less its waits), the renderer's
 thread's, and the waits for vsync or the frame cap as a share of the
 time. */
@@ -1032,6 +1058,7 @@ void report_measure_frames(const uint32_t *micros, const struct report_frame_wor
 	measure->average_fps = total > 0 ? 1000000.0 * (double)count / total : 0;
 	measure->low_1_fps = report_low_fps(scratch, count, 10);
 	measure->low_01_fps = report_low_fps(scratch, count, 1);
+	measure->p1_ms = scratch[(count - 1) * 1 / 100] / 1000.0;
 	measure->p50_ms = scratch[(count - 1) * 50 / 100] / 1000.0;
 	measure->p95_ms = scratch[(count - 1) * 95 / 100] / 1000.0;
 	measure->p99_ms = scratch[(count - 1) * 99 / 100] / 1000.0;
@@ -1040,6 +1067,63 @@ void report_measure_frames(const uint32_t *micros, const struct report_frame_wor
 	measure->render_ms = render_total / 1000.0 / (double)count;
 	measure->waited_ms = waited_total / 1000.0 / (double)count;
 	measure->paced_percent = total > 0 ? 100.0 * paced_total / total : 0;
+}
+
+/* ---------- the benchmark's last run (the results' LAST RUN column)
+
+The files' names start with their date and time, so the newest before the
+run just written is the greatest name less than its own. Only a file of
+the same scenario and pacing (benchmark_read_scenario's key: the map, the
+bots, the seed and the player) is compared; another's settings may differ,
+which is what a player compares. */
+int report_benchmark_last(const char *about, const char *written, struct report_measure *last, char *name,
+	size_t name_size)
+{
+	char key[512], other[512], folder[1024], entry[256], best[256], path[1300];
+	const char *mine = written ? strrchr(written, '/') : NULL;
+	struct report_measure candidate;
+	void *directory;
+	char *text;
+	FILE *file;
+	size_t length;
+	int found = 0;
+
+	if (name_size)
+		name[0] = 0;
+	best[0] = 0;
+	mine = mine ? mine + 1 : (written ? written : "");
+	if (!benchmark_read_scenario(about, key, sizeof(key)))
+		return 0;
+	snprintf(folder, sizeof(folder), "%s/benchmarks", platform_data_root());
+	directory = posix_directory_open(folder);
+	if (!directory)
+		return 0;
+	text = malloc(REPORT_BENCHMARK_FILE_MOST + 1);
+	while (text && posix_directory_next(directory, entry, sizeof(entry)))
+	{
+		length = strlen(entry);
+		if (length < 5 || strcmp(entry + length - 4, ".txt") || (mine[0] && strcmp(entry, mine) >= 0) ||
+			(best[0] && strcmp(entry, best) <= 0))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", folder, entry);
+		file = fopen(path, "rb");
+		if (!file)
+			continue;
+		length = fread(text, 1, REPORT_BENCHMARK_FILE_MOST, file);
+		fclose(file);
+		text[length] = 0;
+		if (!benchmark_read_scenario(text, other, sizeof(other)) || strcmp(key, other) ||
+			!benchmark_read_measure(text, &candidate))
+			continue;
+		*last = candidate;
+		snprintf(best, sizeof(best), "%s", entry);
+		found = 1;
+	}
+	posix_directory_close(directory);
+	free(text);
+	if (found && name_size)
+		snprintf(name, name_size, "benchmarks/%s", best);
+	return found;
 }
 
 /* ---------- the zip (stored, not compressed: the PNG is already) */
@@ -1477,32 +1561,47 @@ static void report_zip_add_text(struct report_zip *zip, const char *name, const 
 	}
 }
 
-/* settings.txt: each setting changed from its default, as config.toml has
-it, but those report_setting_private names (never written); free() it */
+/* settings.txt: every setting at the value the game runs with, wherever it
+came from (config.toml, a preset: display.graphics or display.ray_tracing
+choosing one the player has not set, the environment), as config.toml
+writes it, but those report_setting_private names (never written); so that
+the settings alone set up the player's game again, the ones a preset gives
+included (a value at the table's default may be one the player chose over
+the preset's); free() it */
 static char *report_settings_text(size_t *size)
 {
 	struct config_setting_info info;
-	size_t room = 64 * 1024, used = 0;
-	char *text = malloc(room), value[300];
+	size_t room = 64 * 1024, used = 0, line;
+	char *text = malloc(room), *grown, value[300];
 	int index;
 
 	*size = 0;
 	if (!text)
 		return NULL;
-	used = (size_t)snprintf(text, room, "# The settings changed from their defaults (config.toml), but the passwords, "
-		"this machine's addresses, keys, names and paths, which a report leaves out\n");
-	for (index = 0; config_setting_info(index, &info) && used < room; index++)
+	used = (size_t)snprintf(text, room, "# Every setting at the value this run had (config.toml's, a preset's, the "
+		"environment's), but the passwords, this machine's addresses, keys, names and paths, which a report leaves out\n");
+	for (index = 0; config_setting_info(index, &info); index++)
 	{
-		if (!info.name || report_setting_private(info.name) || !config_text(info.name, value, sizeof(value)) ||
-			!strcmp(value, info.default_text))
+		if (!info.name || report_setting_private(info.name) || !config_text(info.name, value, sizeof(value)))
 			continue;
-		/* (a number as its default, written another way: "0" for "0.0") */
-		if (info.type && (!strcmp(info.type, "real") || !strcmp(info.type, "integer")) &&
-			strtod(value, NULL) == strtod(info.default_text, NULL))
+		/* (nor any other a file's or folder's whole path is the value of,
+		whatever its name: debug.menu_files, demo.play; the account's name
+		is a part of it) */
+		if (value[0] == '/' || value[0] == '~' || value[0] == '\\' ||
+			((value[0] | 0x20) >= 'a' && (value[0] | 0x20) <= 'z' && value[1] == ':' &&
+				(value[2] == '\\' || value[2] == '/')))
 			continue;
+		line = strlen(info.name) + strlen(value) + 5;
+		if (used + line >= room)
+		{
+			if (!(grown = realloc(text, room * 2 + line)))
+				break;
+			text = grown;
+			room = room * 2 + line;
+		}
 		used += (size_t)snprintf(text + used, room - used, "%s = %s\n", info.name, value);
 	}
-	*size = used < room ? used : room - 1;
+	*size = used;
 	return text;
 }
 
@@ -1841,7 +1940,7 @@ static char *report_text(const char *name, int crash)
 		custom = report_maps_in(folder);
 		REPORT_PRINT("- Maps: %ld in maps/, %ld in custom_maps/\n", stock > 0 ? stock : 0, custom > 0 ? custom : 0);
 	}
-	REPORT_PRINT("\n## Settings\n\nThe display's (the others changed: settings.txt in the zip)\n\n```\n");
+	REPORT_PRINT("\n## Settings\n\nThe display's (every setting: settings.txt in the zip)\n\n```\n");
 	for (index = 0; index < sizeof(settings) / sizeof(settings[0]); index++)
 	{
 		if (config_text(settings[index], line, sizeof(line)))
@@ -2128,11 +2227,112 @@ void report_session_handover(int leaving)
 	report_session_left = 0;
 }
 
+/* ---------- safe graphics (safe_graphics.c decides, this keeps its
+file, reports/.safe_graphics, and asks)
+
+After a run that lost the graphics device (a GPU driver crash: the record's
+"vulkan: the device was lost"), the next one plays with safe graphics, for
+itself alone (config_set_for_run: windowed at the default size on the main
+display, native resolution, HDR, the upscaler and anti-aliasing off, 60
+FPS); the clean start after it, safe too, asks at the main menu KEEP SAFE
+(saved as the player's settings) or RESTORE (the player's own given back for
+this run, and the file's are theirs still). display.safe_graphics_offer
+"off" does none of it. */
+static void report_safe_graphics_start(int crashed, const char *record)
+{
+	char path[1200], text[64];
+	char *state = NULL;
+	struct safe_graphics_start start;
+	struct safe_graphics_plan plan;
+	FILE *file;
+	int index;
+
+	report_crash_path(".safe_graphics", path, sizeof(path));
+	state = report_file_text(path, 256);
+	start.crashed = crashed;
+	start.record = record;
+	start.state = safe_graphics_state_read(state);
+	start.offer = safe_graphics_offer(config_string("display.safe_graphics_offer"));
+	free(state);
+	safe_graphics_decide(&start, &plan);
+	if (plan.reason != SAFE_GRAPHICS_NOTHING || start.state != SAFE_GRAPHICS_NONE)
+		platform_log("report: safe graphics: %s", safe_graphics_reason_text(plan.reason));
+	if (!safe_graphics_state_text(plan.state, text, sizeof(text)))
+		remove(path);
+	else if ((file = fopen(path, "wb")) != NULL)
+	{
+		fputs(text, file);
+		fclose(file);
+	}
+	if (!plan.apply)
+		return;
+	for (index = 0; index < safe_graphics_count() && index < REPORT_SAFE_MOST; index++)
+	{
+		const struct safe_graphics_setting *setting = safe_graphics_setting(index);
+
+		if (!config_text(setting->name, report_safe.own[index], sizeof(report_safe.own[index])))
+			report_safe.own[index][0] = 0;
+		if (!config_set_for_run(setting->name, setting->value))
+			platform_log("report: safe graphics: %s not set", setting->name);
+	}
+	report_safe.ask = plan.ask;
+}
+
+void report_safe_graphics_answer(int keep)
+{
+	char path[1200];
+	int index;
+
+	if (!report_safe.ask)
+		return;
+	report_safe.ask = 0;
+	report_safe.asked = 1;
+	for (index = 0; index < safe_graphics_count() && index < REPORT_SAFE_MOST; index++)
+	{
+		const struct safe_graphics_setting *setting = safe_graphics_setting(index);
+
+		if (safe_graphics_answer_saves(keep))
+			config_write(setting->name, setting->value);
+		else
+			config_set_for_run(setting->name, report_safe.own[index]);
+	}
+	report_crash_path(".safe_graphics", path, sizeof(path));
+	remove(path);
+	platform_log("report: safe graphics %s", safe_graphics_answer_saves(keep) ? "kept (saved as your settings)" :
+		"restored (your own settings)");
+}
+
+/* (each frame, until it is asked, after the crash question) the safe
+graphics question at the main menu; a run nobody watches leaves it to the
+next start, and a test answers it with debug.safe_graphics_answer */
+static void report_safe_graphics_question(void)
+{
+	int answer = safe_graphics_test_answer(config_string("debug.safe_graphics_answer"));
+
+	if (answer != SAFE_GRAPHICS_ASK_ANYWAY && (report_unattended() || answer >= 0))
+	{
+		report_safe.asked = 1;
+		if (answer >= 0)
+		{
+			platform_log("report: answering the safe graphics question (debug.safe_graphics_answer)");
+			report_safe_graphics_answer(answer);
+		}
+		else
+			platform_log("report: not asking the safe graphics question (nobody is watching): asked at the next start");
+		return;
+	}
+	if (!pc_menu_safe_question_open())
+		return;
+	report_safe.asked = 1;
+	platform_log("report: asking the safe graphics question at the main menu");
+}
+
 void report_session_start(void)
 {
 	static int started;
 	char folder[1024], running[1200], record[1200], crashed[1200], crashed_record[1200];
 	FILE *file;
+	int fresh = 0;
 
 	if (started)
 		return;
@@ -2152,6 +2352,7 @@ void report_session_start(void)
 		remove(crashed_record);
 		rename(record, crashed_record);
 		rename(running, crashed);
+		fresh = 1;
 	}
 	else
 		remove(record);
@@ -2162,6 +2363,13 @@ void report_session_start(void)
 	the host wrote at a crash is one) */
 	if (report_crash.session && !report_crash.record)
 		report_crash_forget();
+#endif
+	/* (a lost graphics device's: the next session's safe graphics, before
+	the window opens) */
+#if !defined(HALO_ANDROID) && !defined(HALO_IOS)
+	report_safe_graphics_start(fresh, fresh ? report_crash.record : NULL);
+#else
+	(void)fresh;
 #endif
 	report_crash.found = report_crash.session != NULL;
 	if (report_crash.found)
@@ -2959,6 +3167,50 @@ void report_processor_text(char *text, size_t size)
 	report_processor(text, size);
 }
 
+/* the OS's words, its version with them: report_platform's, with the
+host's uname release (Windows' 10.0.B, as Windows 10 or 11; Darwin's; the
+kernel's). Never the computer's name, which uname gives too */
+void report_os_text(char *text, size_t size)
+{
+	struct utsname host;
+
+	if (!text || !size)
+		return;
+	if (uname(&host) != 0)
+		build_line_os(report_platform(), NULL, NULL, text, (unsigned long)size);
+	else
+		build_line_os(report_platform(), host.sysname, host.release, text, (unsigned long)size);
+}
+
+/* the build and system details Settings' ABOUT copies, one line: "GOAT H1
+<build> | <OS> | GPU: <gpu> | CPU: <cpu>", to paste into a problem report
+written by hand (nothing is sent; build_line.c) */
+void report_about_text(char *text, size_t size)
+{
+	char build[160], os[128], processor[256];
+
+	if (!text || !size)
+		return;
+	updater_build_text(build, sizeof(build));
+	report_os_text(os, sizeof(os));
+	report_processor(processor, sizeof(processor));
+	build_line_about(build, os, xgpu_backend_device()[0] ? xgpu_backend_device() : "unknown (no renderer)",
+		processor, text, (unsigned long)size);
+}
+
+/* REPORT A PROBLEM's help: what its report names, this build's version and
+the OS (build_line_version_os) */
+void report_version_os_text(char *text, size_t size)
+{
+	char build[160], os[128];
+
+	if (!text || !size)
+		return;
+	updater_build_text(build, sizeof(build));
+	report_os_text(os, sizeof(os));
+	build_line_version_os(build, os, text, (unsigned long)size);
+}
+
 unsigned long report_frames_mark(void)
 {
 	return report_frames.count;
@@ -3029,17 +3281,21 @@ int report_benchmark_write(unsigned long first, unsigned long last, const char *
 	fprintf(file, "Frames: %lu in %.1f seconds\n", measure->frames, measure->seconds);
 	fprintf(file, "Average: %.1f fps (%.2f ms a frame)\n", measure->average_fps, measure->average_ms);
 	fprintf(file, "1%% low: %.1f fps\n0.1%% low: %.1f fps\n", measure->low_1_fps, measure->low_01_fps);
-	fprintf(file, "Frame time: p50 %.2f ms, p95 %.2f ms, p99 %.2f ms\n", measure->p50_ms, measure->p95_ms,
-		measure->p99_ms);
+	fprintf(file, "Lows: by frame count, the mean of the slowest 1%% and 0.1%% of the frames (those of %d ms or "
+		"more left out), not weighted by time\n", REPORT_STALL_MS);
+	fprintf(file, "Frame time (PresentMon's FrameTime): p1 %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
+		measure->p1_ms, measure->p50_ms, measure->p95_ms, measure->p99_ms);
+	fprintf(file, "Spread, p1 to p99: %.2f ms (the smaller, the smoother)\n", measure->p99_ms - measure->p1_ms);
 	fprintf(file, "Frames of %d ms or more: %lu\n\n", REPORT_HITCH_MS, measure->hitches);
 	fprintf(file, "## CPU and GPU\n\n");
 	if (measure->gpu_ms >= 0.0)
-		fprintf(file, "GPU: %.2f ms a frame\n", measure->gpu_ms);
+		fprintf(file, "GPU (as PresentMon's GPUBusy): %.2f ms a frame\n", measure->gpu_ms);
 	else
 		fprintf(file, "GPU: not measured\n");
-	fprintf(file, "Game thread (CPU): %.2f ms a frame\nRender thread (CPU): %.2f ms a frame\n", measure->game_ms,
-		measure->render_ms);
-	fprintf(file, "Waiting for the renderer or the display: %.2f ms a frame\n", measure->waited_ms);
+	fprintf(file, "Game thread (CPU, as PresentMon's CPUBusy): %.2f ms a frame\nRender thread (CPU): %.2f ms a "
+		"frame\n", measure->game_ms, measure->render_ms);
+	fprintf(file, "Waiting for the renderer or the display (as PresentMon's CPUWait): %.2f ms a frame\n",
+		measure->waited_ms);
 	fprintf(file, "%s\n", gpu_text);
 	fprintf(file, "## Settings\n\n");
 	{

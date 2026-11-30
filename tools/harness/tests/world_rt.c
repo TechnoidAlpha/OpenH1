@@ -221,13 +221,6 @@ int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
 	return 0;
 }
 
-/* (no energy-class shaders here: every lamp at its plain emission) */
-int world_rt_source_energy(long shader)
-{
-	(void)shader;
-	return 0;
-}
-
 int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
 {
 	(void)shader;
@@ -319,6 +312,37 @@ char const *world_rt_source_name(long definition)
 {
 	(void)definition;
 	return "a definition";
+}
+
+int world_rt_source_shader_type(long shader)
+{
+	(void)shader;
+	return -1;
+}
+
+/* (no model materials: no instance colours) */
+long world_rt_source_definition_shaders(long definition, long *shaders, long maximum)
+{
+	(void)definition;
+	(void)shaders;
+	(void)maximum;
+	return 0;
+}
+
+int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc)
+{
+	(void)id;
+	(void)shader;
+	(void)game_time;
+	*si = 0;
+	*cc = 0x00FFFFFFu;
+	return 0;
+}
+
+void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
+{
+	(void)words;
+	(void)count;
 }
 
 long world_proxies_source_instances(struct world_proxies_source_instance *instances, long maximum)
@@ -490,6 +514,60 @@ void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned lo
 	memcpy(textures_sent, textures, count * sizeof(*textures));
 	textures_count = count;
 	textures_sendings++;
+}
+
+/* (the engine's material evaluation, ~/dev/rt2-material-pass.md: no shader
+of these meshes' has one; nothing sent) */
+int world_rt_source_material_eval(long shader, short permutation, int as_model, struct world_rt_source_eval *eval)
+{
+	(void)shader;
+	(void)permutation;
+	(void)as_model;
+	memset(eval, 0, sizeof(*eval));
+	return 0;
+}
+
+int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame)
+{
+	(void)shader;
+	(void)game_time;
+	(void)frame;
+	return 0;
+}
+
+double world_rt_source_game_time(void)
+{
+	return 0.0;
+}
+
+void const *world_rt_source_shader_address(long shader)
+{
+	(void)shader;
+	return NULL;
+}
+
+long world_rt_source_shader_index(void const *address)
+{
+	(void)address;
+	return -1;
+}
+
+void world_rt_source_material_of_shader(long shader, struct world_rt_source_material *material)
+{
+	memset(material, 0, sizeof(*material));
+	material->shader = shader;
+}
+
+void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
+{
+	(void)evals;
+	(void)count;
+}
+
+void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count)
+{
+	(void)frames;
+	(void)count;
 }
 
 void halo_world_ao_mesh_release(unsigned long id)

@@ -42,38 +42,12 @@ void lt_musl_qsort(void *base, size_t count, size_t width, int (*compare)(void c
 #define NONE -1
 #endif
 
-/* k: the flashlight's, measured (~/dev/rt2-calibration.json); the suns' the
-truth helper's fit of the lightmap's direct share (sun_power_scale) */
-#define LT_LIGHTS_POWER_SCALE 1.009f
-/* a point light's k (a muzzle flash, an explosion, a projectile's light,
-the port's own lights: lt_point_power_scale) from the classic light model's
-own falloff (display.ray_traced_lighting off: d3d8_device.c's look[0],
-xgpu_spirv.c's dynamic_light_sum_classic): the linear light it adds at d is
-BRIGHTNESS x color^2.2 x W(d / r) / (1 + core d^2), core = max(CORE / r^2,
-1 / CORE_MOST^2), W the range window; so the classic's light scales with
-its reach, and one k a kind cannot match it at every reach
-(~/dev/rt2-calibration.json's dynamic_power_scales) */
-#define LT_LIGHTS_CLASSIC_BRIGHTNESS 1.7f
-#define LT_LIGHTS_CLASSIC_CORE 12.0f
-#define LT_LIGHTS_CLASSIC_CORE_MOST 0.6f
-/* a sun's (a narrow sky light's) and a fill's (a sky light LT_LIGHTS_FILL_DIAMETER
-across or more, b30's 50 degree one): ~/dev/rt2-calibration.json's
-sun_power_scale and fill_power_scale (xgpu_vulkan_lt.c's, the same rule) */
-#define LT_LIGHTS_SUN_POWER_SCALE 0.417f
-#define LT_LIGHTS_FILL_POWER_SCALE 0.187f
-#define LT_LIGHTS_FILL_DIAMETER 0.17453293f
-/* a level lit live (lt_lights_real_sky): the sky's lights and its ambient
-dome as the whole light, in the radiosity tool's units (lt_light_colour.h's
-LT_TOOL_K, the same as every glowing surface's: no per-group or
-per-channel k; the bake's extra contrast between sun and shade is the
-camera's light curve, xgpu_hdr.h's XGPU_HDR_CAMERA_LIGHT_CONTRAST) */
-/* the emitters' radii (world units): E1's flashlight disk, then
-dynamic_lights.c's shadow disks' (SHADOWED_DISK_*) */
-#define LT_LIGHTS_FLASHLIGHT_DISK 0.01f
-#define LT_LIGHTS_PROJECTILE_DISK 0.05f
-#define LT_LIGHTS_DISK_SCALE 0.05f
-#define LT_LIGHTS_DISK_LEAST 0.1f
-#define LT_LIGHTS_DISK_MOST 0.5f
+/* (the suns' and the sky's power: the radiosity tool's units, lt_light_colour.h's
+LT_TOOL_K, a level lit live or not (HALO_LT_REAL_SKY=0, checking): the sky
+tag's, never a share fitted to the lightmap) */
+/* the steps of each piece of the integrals below (Simpson's rule, even):
+the integrands are smooth on each piece, so this is exact to the float */
+#define LT_INTEGRAL_STEPS 64
 /* the light tag's flags (lt_lights.c's lt_light_definition) */
 #define LT_DEFINITION_NO_SPECULAR_BIT 1
 #define LT_DEFINITION_DONT_LIGHT_OWN_OBJECT_BIT 2
@@ -173,11 +147,9 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		lt_left(out);
 		out->cone_inner = out->cone_outer = -1.0f;
 		/* (the colour linearized keeping the tool's luminance: lt_light_colour.h;
-		lit live, the tool's unit, LT_TOOL_K; else its kind's share of the
-		lightmap) */
+		the tool's irradiance, colour x power, in the pass's unit, LT_TOOL_K) */
 		lt_light_colour_tool(light->color, colour);
-		out->power_scale = live ? LT_TOOL_K : light->diameter >= LT_LIGHTS_FILL_DIAMETER ? LT_LIGHTS_FILL_POWER_SCALE :
-			LT_LIGHTS_SUN_POWER_SCALE;
+		out->power_scale = LT_TOOL_K;
 		if (live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		lt_copy3(out->color, light->color[0], light->color[1], light->color[2]);
@@ -222,33 +194,152 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 	return count;
 }
 
-/* a point light's k: the classic's light at half its reach over the
-pass's there at k = 1, BRIGHTNESS max(d^2, emitter^2) / (1 + core d^2) at
-d = r / 2 (both have the same range window): so it adds what the classic
-adds where most of what it lights is seen; tools/rt2_effect_k.py measured
-the light each kind adds over its held frames' pixels against the classic's
-(~/dev/rt2-calibration.json's dynamic_power_scales: the need over this k
-0.57 to 1.2, about 1 on average; the classic's whole flux over the reach
-was 0.8 to 1.6) */
-static float lt_point_power_scale(float range, float emitter_radius)
-{
-	float core = LT_LIGHTS_CLASSIC_CORE / (range * range);
-	float least = 1.0f / (LT_LIGHTS_CLASSIC_CORE_MOST * LT_LIGHTS_CLASSIC_CORE_MOST);
-	float d2 = 0.25f * range * range, r2 = emitter_radius * emitter_radius;
+/* ---------- a light's power: its flux from the game's own light
 
-	if (!(range > 0.0f))
+The game's light (rasterizer_xbox_environment.c's diffuse light pass) adds,
+at a surface d from it facing it, its colour c times the game's distance
+attenuation A(d / r) (globals' rasterizer data: one volume texture every
+light samples at d / its radius r) to the framebuffer, in gamma: the light
+it shows there, taken to linear, is c^2.2 A(d / r)^2.2. That is a display
+rule, not a light's power (no inverse square; a fixed shape over the
+reach). The physical light that is the same light is the point source
+whose light inside the reach holds the same radiant energy. A light's
+energy in a volume is the integral of its energy density, the irradiance
+over the speed of light, u = E / c0, for a point source (its light one way
+at each place). The game's: U = (4 pi / c0) c^2.2 integral_0^r d^2
+A(d / r)^2.2 dd = (4 pi r^3 / c0) c^2.2 J, J = integral_0^1 x^2 A(x)^2.2
+dx. The pass lights a point source of intensity I as I / d^2 times its
+range window W(d / r) = (1 - (d / r)^4)^2 (lt/e1.frag's range_window: the
+light ends at the game's reach, smoothly), so the energy it holds inside the
+reach is U = (4 pi / c0) I integral_0^r W(d / r) dd = (4 pi / c0) I r w,
+w = integral_0^1 W(x) dx = 1 - 2/5 + 1/9 = 32/45 = 0.711. So I = r^2 c^2.2 J / w: the
+light as the pass draws it holds the game's light's energy, none lost to the
+window. Its flux is 4 pi I, in the pass's unit (the light a
+white surface shows, as the game's: nothing converts). J is the texture's
+own (about 0.024 for the retail one), from the samples d3d8_device.c reads
+of it (lt_lights_inputs.h's falloff), A linear between them; w the
+window's own, integrated here as the pass has it.
+
+A spot: the game's cone ramps its light by the cosine e at the light,
+ramp(e) between its tag's cutoff and falloff cosines (the pass's
+cone_ramp), its intensity I0 ramp(e) each way; the pass's spot is a disk
+facing forward, I ramp(e) max(e, 0). The same flux: I = I0 R, R =
+integral ramp(e) de over integral ramp(e) max(e, 0) de (the solid angle
+2 pi de). A cone of every way is a point.
+
+What has a physical unit already keeps it: a lit display (a panel) is a
+Lambertian disk whose colour as drawn is its radiance (lt_light_colour.h),
+which is its power here; a fixture's colour is its tag's radiosity
+intensity in the tool's unit (dynamic_lights.c), its intensity on its axis,
+its cone the same ratio R. The suns' and the sky's are the sky tag's
+(lt_suns). */
+
+/* J = integral_0^1 x^2 A(x)^2.2 dx (above), A linear on each span (a texture value, to linear by lt_image_linear)
+between samples, Simpson's rule on each span; 0 where the falloff was not
+read (the dynamic lights then have no power) */
+static float lt_reach_energy(struct lt_inputs const *in)
+{
+	float sum = 0.0f, span = 1.0f / (float)(LT_INPUTS_FALLOFF - 1);
+	int piece, step;
+
+	if (!in->has_falloff)
 		return 0.0f;
-	core = core > least ? core : least;
-	return LT_LIGHTS_CLASSIC_BRIGHTNESS * (d2 > r2 ? d2 : r2) / (1.0f + core * d2);
+	for (piece = 0; piece < LT_INPUTS_FALLOFF - 1; piece++)
+	{
+		float part = 0.0f;
+
+		for (step = 0; step <= LT_INTEGRAL_STEPS; step++)
+		{
+			float weight = step == 0 || step == LT_INTEGRAL_STEPS ? 1.0f : (step & 1) ? 4.0f : 2.0f;
+			float t = (float)step / (float)LT_INTEGRAL_STEPS, x = ((float)piece + t) * span;
+			float a = in->falloff[piece] + (in->falloff[piece + 1] - in->falloff[piece]) * t;
+
+			part += weight * x * x * lt_image_linear(a);
+		}
+		sum += part * span / (3.0f * (float)LT_INTEGRAL_STEPS);
+	}
+	return sum;
 }
 
-/* a light's k by its kind: a point's from its reach (lt_point_power_scale),
-the rest (a flashlight, a lamp, a panel) the flashlight's */
-static float lt_power_scale(struct xgpu_stream_lt_light const *light)
+/* w = integral_0^1 W(x) dx, W the pass's range window (lt/e1.frag's
+range_window, (1 - x^4)^2), Simpson's rule (above) */
+static float lt_window_energy(void)
 {
-	if ((light->flags & XGPU_LT_LIGHT_FLASHLIGHT) || light->kind != XGPU_LT_LIGHT_POINT)
-		return LT_LIGHTS_POWER_SCALE;
-	return lt_point_power_scale(light->range, light->emitter_radius);
+	float sum = 0.0f;
+	int step;
+
+	for (step = 0; step <= LT_INTEGRAL_STEPS; step++)
+	{
+		float weight = step == 0 || step == LT_INTEGRAL_STEPS ? 1.0f : (step & 1) ? 4.0f : 2.0f;
+		float x = (float)step / (float)LT_INTEGRAL_STEPS, w = 1.0f - x * x * x * x;
+
+		sum += weight * w * w;
+	}
+	return sum / (3.0f * (float)LT_INTEGRAL_STEPS);
+}
+
+/* the pass's cone ramp (lt/e1.frag's cone_ramp) */
+static float lt_cone_ramp(float e, float inner, float outer)
+{
+	if (inner <= outer)
+		return e > outer ? 1.0f : 0.0f;
+	e = (e - outer) / (inner - outer);
+	return e < 0.0f ? 0.0f : e > 1.0f ? 1.0f : e;
+}
+
+/* integral over [a, b] of ramp(e), with_cosine times max(e, 0) */
+static float lt_cone_integral(float a, float b, float inner, float outer, int with_cosine)
+{
+	float h = (b - a) / (float)LT_INTEGRAL_STEPS, sum = 0.0f;
+	int step;
+
+	if (!(b > a))
+		return 0.0f;
+	for (step = 0; step <= LT_INTEGRAL_STEPS; step++)
+	{
+		float e = a + h * (float)step, weight = step == 0 || step == LT_INTEGRAL_STEPS ? 1.0f : (step & 1) ? 4.0f : 2.0f;
+		float f = lt_cone_ramp(e, inner, outer);
+
+		sum += weight * (with_cosine ? f * (e > 0.0f ? e : 0.0f) : f);
+	}
+	return sum * h / 3.0f;
+}
+
+/* R, a spot's ratio (above): the integrals in pieces between the cone's
+cutoff, 0 and its falloff, where the integrands bend */
+static float lt_cone_ratio(float inner, float outer)
+{
+	float cuts[5], game = 0.0f, pass = 0.0f, low = outer, high = inner > outer ? (inner < 1.0f ? inner : 1.0f) : outer;
+	int count = 0, index;
+
+	cuts[count++] = low;
+	if (low < 0.0f && high > 0.0f)
+		cuts[count++] = 0.0f;
+	cuts[count++] = high;
+	if (high < 0.0f)
+		cuts[count++] = 0.0f;
+	cuts[count++] = 1.0f;
+	for (index = 0; index + 1 < count; index++)
+	{
+		game += lt_cone_integral(cuts[index], cuts[index + 1], inner, outer, 0);
+		pass += lt_cone_integral(cuts[index], cuts[index + 1], inner, outer, 1);
+	}
+	return pass > 0.0f ? game / pass : 0.0f;
+}
+
+/* a light's power over its colour taken to linear (c^2.2), once its kind
+is known (above): a panel's 1, a fixture's its cone's R (both physical
+already: their light is their own, the window only where it ends), else
+r^2 J / w (a spot's times R); reach_energy J / w */
+static float lt_power_scale(struct xgpu_stream_lt_light const *light, unsigned int source, float reach_energy)
+{
+	float cone = light->kind == XGPU_LT_LIGHT_SPOT ? lt_cone_ratio(light->cone_inner, light->cone_outer) : 1.0f;
+
+	if (light->kind == XGPU_LT_LIGHT_PANEL)
+		return 1.0f;
+	if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE)
+		return cone;
+	return light->range * light->range * reach_energy * cone;
 }
 
 static unsigned long long lt_key(struct lt_input_light const *light)
@@ -277,6 +368,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 {
 	long index, game_count = in->game_count, count = in->light_count;
 	int written = 0, flashlights = 0;
+	float reach_energy = lt_reach_energy(in) / lt_window_energy();
 
 	for (index = 0; index < count && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
 	{
@@ -289,7 +381,6 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		struct lt_input_light const *drawn = drawn_index != NONE && lights[drawn_index].has_drawn ?
 			&lights[drawn_index] : NULL;
 		struct lt_input_light const *definition = drawn && drawn->has_definition ? drawn : NULL;
-		float disk;
 		int channel;
 
 		if (!(light->radius > 0.0f) || !(light->color[0] > 0.0f || light->color[1] > 0.0f || light->color[2] > 0.0f))
@@ -404,22 +495,28 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		}
 		else
 			lt_left(out);
-		/* (the emitter's size) */
-		disk = light->radius * LT_LIGHTS_DISK_SCALE;
-		disk = disk < LT_LIGHTS_DISK_LEAST ? LT_LIGHTS_DISK_LEAST : disk > LT_LIGHTS_DISK_MOST ? LT_LIGHTS_DISK_MOST : disk;
-		if (light->flags & XGPU_LT_LIGHT_FLASHLIGHT)
-			disk = LT_LIGHTS_FLASHLIGHT_DISK;
-		else if (out->kind == XGPU_LT_LIGHT_PANEL)
-			disk = light->cone_offset > 0.0f ? sqrtf(light->cone_offset) : LT_LIGHTS_DISK_LEAST;
-		else if (light->flags & XGPU_LT_LIGHT_PROJECTILE)
-			disk = LT_LIGHTS_PROJECTILE_DISK;
-		out->emitter_radius = disk;
-		/* (the power: its kind's k, once its kind, flags and object are
-		known) */
-		out->power_scale = lt_power_scale(out);
+		/* (a cone of every way: a point) */
+		if (out->kind == XGPU_LT_LIGHT_SPOT && !(out->cone_outer > -1.0f))
+		{
+			out->kind = XGPU_LT_LIGHT_POINT;
+			out->cone_inner = out->cone_outer = -1.0f;
+		}
+		/* (the emitter's size: what is seen to glow there, lt_lights_inputs.h's
+		visible_radius; a panel's its own area (light_sources.c: radius
+		squared in its cone offset); nothing seen, a point) */
+		out->emitter_radius = out->kind == XGPU_LT_LIGHT_PANEL ? (light->cone_offset > 0.0f ?
+			sqrtf(light->cone_offset) : 0.0f) : light->visible_radius > 0.0f ? light->visible_radius : 0.0f;
+		/* (the power: its flux from the game's light, once its kind is
+		known, above) */
+		out->power_scale = lt_power_scale(out, source, reach_energy);
 		lt_light_colour_drawn(light->color, out->power);
 		for (channel = 0; channel < 3; channel++)
 			out->power[channel] *= out->power_scale;
+		/* (a level lit live, every record says so (xgpu_stream.h's
+		XGPU_LT_LIGHT_REAL_SKY): the backend drops the lightmap by it, a level
+		with no sky lights too) */
+		if (in->live)
+			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
 	}
 	written = lt_suns(in, records, written);
@@ -523,7 +620,8 @@ int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const
 		out->id[0] = (unsigned int)index;
 		out->kind = XGPU_LT_LIGHT_OBJECT_EMITTER;
 		out->flags = (sides && (lamp->sides & 3) == 2 ? XGPU_LT_LAMP_TWO_SIDED : 0) |
-			(sides && (lamp->sides & LT_LAMP_SIDE_ADDITIVE) ? XGPU_LT_LAMP_ADDITIVE : 0);
+			(sides && (lamp->sides & LT_LAMP_SIDE_ADDITIVE) ? XGPU_LT_LAMP_ADDITIVE : 0) |
+			(in->live ? XGPU_LT_LIGHT_REAL_SKY : 0);
 		out->object = (unsigned int)in->lamps_in_world;
 		out->owner = lamp->owner;
 		out->gel_slot = -1;

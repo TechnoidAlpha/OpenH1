@@ -108,5 +108,8 @@ void host_metal_hdr_frame(struct xgpu_hdr_frame *frame);
 1 for none; the presentation curves an SDR frame by one over it, an EDR
 layer's never */
 void host_metal_gamma(float gamma);
+/* display.color_filter (xgpu_hdr_color_filter_value's; 0 none): the
+presentation shifts the frame's colours by it from the next frame on */
+void host_metal_color_filter(uint32_t value);
 
 #endif

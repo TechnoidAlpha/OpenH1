@@ -89,7 +89,7 @@ vec3 row_light(int row, vec3 p, vec3 n, vec3 shaded)
         float inner = t2.w, outer = t3.w;
         float ramp = outer <= -1.0 ? 1.0 : inner <= outer ? (e > outer ? 1.0 : 0.0) :
             clamp((e - outer) / (inner - outer), 0.0, 1.0);
-        profile = ramp * e / max(d2, 1.0e-4);
+        profile = ramp * e / max(d2, r2);
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
             vec3 v = p - (t6.w > 0.5 ? t6.xyz : t0.xyz);
@@ -171,9 +171,13 @@ void main()
     if ((!deterministic && now.a <= 0.0) || (before.y & 0xFFFFu) == 0u)
         return;
     // (its point, from the previous camera, carried into this frame's pixels)
-    vec3 p = previous_point(q, unpackHalf2x16(before.y).x);
+    // (the weapon's carried with the view: lt/denoise_common.glsl's carried)
+    vec3 was = previous_point(q, unpackHalf2x16(before.y).x, before.y >> 16), p = was;
+    bool weapon = first_person(before.y >> 16);
+    if (weapon)
+        p = carried(was);
     vec2 at;
-    if (!project(p, at))
+    if (!project(p, before.y >> 16, at))
         return;
     ivec2 c = ivec2(floor(at));
     uvec2 here = texelFetch(guide, c, 0).xy;
@@ -190,12 +194,22 @@ void main()
         vec3 n = unfold(normals.zw), shaded = unfold(normals.xy);
         if (dot(shaded, n) < 0.0)
             shaded = n;
-        a = table_light(0, pass.lights.x, p, n, shaded);
-        b = table_light(pass.lights.z, pass.lights.y, p, n, shaded);
+        // (the weapon's surface the same in the view, not the world: the frame before's light where it was, this
+        // frame's where it is now, its normals turned with the view (carried). Both at the carried point, a light
+        // that moves with the view (the flashlight) changed there every frame the view moved, and a still world
+        // light never did)
+        vec3 n_now = n, shaded_now = shaded;
+        if (weapon)
+        {
+            n_now = normalize(carried(was + n) - p);
+            shaded_now = normalize(carried(was + shaded) - p);
+        }
+        a = table_light(0, pass.lights.x, p, n_now, shaded_now);
+        b = table_light(pass.lights.z, pass.lights.y, was, n, shaded);
         // (and the objects' lamps, each frame's)
         vec4 counts = texelFetch(light_table, ivec2(0, LAMP_HALVES_ROW), 0);
-        a += lamps_light(LAMP_HALVES_ROW + 1, int(counts.x), p, n, shaded);
-        b += lamps_light(LAMP_HALVES_ROW + 1 + LAMP_ROWS, int(counts.y), p, n, shaded);
+        a += lamps_light(LAMP_HALVES_ROW + 1, int(counts.x), p, n_now, shaded_now);
+        b += lamps_light(LAMP_HALVES_ROW + 1 + LAMP_ROWS, int(counts.y), was, n, shaded);
     }
     else
     {

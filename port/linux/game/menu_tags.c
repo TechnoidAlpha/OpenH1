@@ -59,6 +59,7 @@ looks", below).
 #include "benchmark.h"
 #include "halo_keyboard.h"
 #include "menu_models.h"
+#include "menu_screens.h"
 #include "menu_view.h"
 
 #include <stdlib.h>
@@ -74,6 +75,7 @@ int platform_display_refresh_rates(long *rates, int maximum);
 int platform_window_sizes(long *widths, long *heights, int maximum);
 /* (sdl_platform.c's PLATFORM_AUDIO_DEVICE_NAME_SIZE) */
 int platform_audio_devices(int recording, char (*names)[128], int maximum);
+int platform_display_names(char (*names)[128], int maximum);
 /* (display.gpu's devices, the renderer's: xgpu_backend.h) */
 int xgpu_backend_gpu_count(void);
 int xgpu_backend_gpus(int index, const char **value, const char **name);
@@ -140,6 +142,17 @@ co-op's FRIENDLY FIRE, and its host's HOST CONTROLS) */
 #define MAXIMUM_TEXT 2048
 /* the size of a menu bitmap's D3D texture, which only stands for its PNG */
 #define PLACEHOLDER_SIZE 4
+/* the most bitmaps of the screens' <art>s (each SVG at each size once) */
+#define MENU_ART_BITMAPS 256
+
+/* an <art>'s bitmap: its SVG, drawn at its size (menu_screens.h) */
+struct menu_art_bitmap
+{
+	char const *src;
+	short width, height;
+	char const *file;
+	long line;
+};
 
 enum
 {
@@ -584,12 +597,14 @@ static char const *const port_function_names[] =
 	"port update now",
 	/* (the crash question, report.c's: menu_functions.c) */
 	"port crash report", "port crash dismiss",
+	/* (the safe graphics question, report.c's: menu_functions.c) */
+	"port safe keep", "port safe restore",
 	/* (Multiplayer's panel: menu_functions.c's multiplayer_status) */
 	"port multiplayer status end", "port multiplayer refresh",
 	/* (Settings' tabs and pages: menu_functions.c's settings_*) */
 	"port settings begin", "port settings tab", "port settings tab next", "port settings tab previous",
 	"port settings ok", "port settings cancel", "port settings keep", "port settings page cancel",
-	"port settings new profile", "port settings profiles", "port settings report", "port settings weapon reset",
+	"port settings new profile", "port settings profiles", "port settings report", "port settings about", "port settings weapon reset",
 	"port settings gyro calibrate", "port settings layout export", "port settings clear caches",
 	"port settings mcc import", "port settings mcc import remove",
 	"port settings benchmark", "port settings stress test",
@@ -643,6 +658,8 @@ static char const *const port_function_names[] =
 	/* (a mission in progress started again: campaign_menu.inc's campaign_restart_*) */
 	"port campaign restart ask", "port campaign missions restart", "port campaign restart",
 	"port campaign restart cancel",
+	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints, checkpoint_menu.inc) */
+	"port campaign history",
 	/* (the main menu's 2V2 browser: doubles_browser.inc) */
 	"port doubles init", "port doubles dispose", "port doubles host", "port doubles find", "port doubles friend",
 	"port doubles join", "port doubles invite", "port doubles x",
@@ -821,6 +838,10 @@ static struct
 	/* a game map's font for the menus' fonts it has not by name (a Custom
 	Edition map's protected names): its pause menu's, else NONE */
 	long map_font;
+	/* the screens' <art>s' bitmaps and their tags' indices */
+	struct menu_art_bitmap art[MENU_ART_BITMAPS];
+	long art_tags[MENU_ART_BITMAPS];
+	long art_count;
 } build;
 
 /* ---------- the wide layout of the port's own screens
@@ -1565,13 +1586,26 @@ static long spinner_expand(char const *setting, boolean values, char const **pie
 		return count;
 	}
 
+	/* (and Frame Rate & Sync's Display: the displays by name, display.monitor's after
+	them where it names one not connected, so it stays chosen) */
 	if (setting && (!strcmp(setting, "audio.output_device") ||
-		!strcmp(setting, "audio.input_device")))
+		!strcmp(setting, "audio.input_device") || !strcmp(setting, "display.monitor")))
 	{
 		static char names[MAXIMUM_STRINGS][128];
 
-		added = platform_audio_devices(!strcmp(setting, "audio.input_device"), names,
-			(int)(MAXIMUM_STRINGS - count));
+		if (!strcmp(setting, "display.monitor"))
+		{
+			char const *saved = config_string("display.monitor");
+
+			added = platform_display_names(names, (int)(MAXIMUM_STRINGS - count));
+			for (index = 0; index < added && strcmp(names[index], saved); index++)
+				;
+			if (saved[0] && strcmp(saved, "main") && index == added && count + added < (long)MAXIMUM_STRINGS)
+				snprintf(names[added++], sizeof(names[0]), "%s", saved);
+		}
+		else
+			added = platform_audio_devices(!strcmp(setting, "audio.input_device"), names,
+				(int)(MAXIMUM_STRINGS - count));
 		for (index = 0; index < added; index++)
 		{
 			char shown[sizeof(names[0])];
@@ -1697,7 +1731,9 @@ static short tag_value_get(struct menu_tag_value const *values, long count, long
 	return 0;
 }
 
-static void *bitmap_build(struct halo_menu_bitmap const *source, long tag_index)
+/* a bitmap of the frames (the menus' files', or an <art>'s one) */
+static void *frames_bitmap_build(struct halo_menu_bitmap const *source, struct halo_menu_frame const *frames,
+	long tag_index)
 {
 	struct bitmap_group *group = allocate(sizeof(struct bitmap_group));
 	struct bitmap_group_sequence *sequence = allocate(sizeof(struct bitmap_group_sequence));
@@ -1719,7 +1755,7 @@ static void *bitmap_build(struct halo_menu_bitmap const *source, long tag_index)
 	group->bitmaps.address = bitmaps;
 	for (frame = 0; frame < source->frame_count; frame++)
 	{
-		struct halo_menu_frame const *data = &build.menus->frames[source->first_frame + frame];
+		struct halo_menu_frame const *data = &frames[frame];
 		struct bitmap_data *bitmap = &bitmaps[frame];
 		/* (a PNG, or an SVG drawn at the size it is shown: menu_files.c) */
 		char const *png = data->png ? data->png : data->svg;
@@ -1815,6 +1851,68 @@ static void *bitmap_build(struct halo_menu_bitmap const *source, long tag_index)
 			halo_menus_art_register(bitmap->hardware_format, png);
 	}
 	return group;
+}
+
+static void *bitmap_build(struct halo_menu_bitmap const *source, long tag_index)
+{
+	return frames_bitmap_build(source, build.menus->frames + source->first_frame, tag_index);
+}
+
+/* the bitmaps of the screens' <art>s: each SVG at each size once, in the
+order the screens have them, at most `most` (one past them logged and not
+drawn); their count */
+static long art_bitmaps_collect(struct menu_screen const *(*screen_at)(int), struct menu_art_bitmap *bitmaps,
+	long most)
+{
+	struct menu_screen const *screen;
+	long count = 0;
+	int screen_index;
+
+	for (screen_index = 0; (screen = screen_at(screen_index)) != NULL; screen_index++)
+	{
+		int block;
+
+		for (block = 0; block < screen->block_count; block++)
+		{
+			struct menu_screen_block const *art = &screen->blocks[block];
+			long index;
+
+			if (art->kind != MENU_SCREEN_ART || !art->art)
+				continue;
+			for (index = 0; index < count; index++)
+			{
+				if (!strcmp(bitmaps[index].src, art->art) && bitmaps[index].width == art->box_width &&
+					bitmaps[index].height == art->box_height)
+				{
+					break;
+				}
+			}
+			if (index < count)
+				continue;
+			if (count == most)
+			{
+				platform_log("menus: more than %ld art bitmaps; %s is not drawn", most, art->art);
+				continue;
+			}
+			bitmaps[count].src = art->art;
+			bitmaps[count].width = art->box_width;
+			bitmaps[count].height = art->box_height;
+			bitmaps[count].file = screen->file;
+			bitmaps[count].line = art->line;
+			count++;
+		}
+	}
+	return count;
+}
+
+/* an <art>'s bitmap's tag's name, as the screens find it: art/<its SVG's
+path, less .svg>@<width>x<height> */
+static void art_bitmap_name(struct menu_art_bitmap const *art, char *name, unsigned long size)
+{
+	size_t length = strlen(art->src);
+
+	snprintf(name, size, "art/%.*s@%dx%d", (int)(length > 4 ? length - 4 : length), art->src, art->width,
+		art->height);
 }
 
 /* ---------- the art decoded ahead
@@ -4056,8 +4154,10 @@ mcc_settings:
 	/* (ui.map's: the menus' models' tags, the Spartan's, read and checked,
 	menu_models.c) */
 	model_count = game_map ? 0 : menu_models_tags_load();
+	/* (the screens' <art>s' bitmaps, each SVG at each size once) */
+	build.art_count = art_bitmaps_collect(menu_screens_at, build.art, MENU_ART_BITMAPS);
 	total = (large_font != NONE) + widget_count + own_lists + menus->string_list_count + menus->bitmap_count +
-		model_count + (game_map ? PAUSE_PATCH_TAGS : 0);
+		build.art_count + model_count + (game_map ? PAUSE_PATCH_TAGS : 0);
 	instances = build.failed ? NULL : instances_grow(total, &build.first_index, &build.first_salt);
 	if (!instances)
 		goto failed;
@@ -4079,6 +4179,8 @@ mcc_settings:
 		build.strings_tags[index] = next_tag();
 	for (index = 0; index < menus->bitmap_count; index++)
 		build.bitmap_tags[index] = next_tag();
+	for (index = 0; index < build.art_count; index++)
+		build.art_tags[index] = next_tag();
 	build.heading_tag = NONE;
 	if (large_font != NONE)
 	{
@@ -4105,6 +4207,30 @@ mcc_settings:
 		instance_set(instances, BITMAP_GROUP_TAG, build.bitmap_tags[index], menus->bitmaps[index].name, "",
 			bitmap_build(&menus->bitmaps[index], build.bitmap_tags[index]));
 	}
+	/* (an <art>'s: one frame, its SVG drawn at its size, as a frame of the
+	files' is) */
+	for (index = 0; index < build.art_count && !build.failed; index++)
+	{
+		struct menu_art_bitmap const *art = &build.art[index];
+		struct halo_menu_frame frame;
+		struct halo_menu_bitmap source;
+		char name[160];
+
+		memset(&frame, 0, sizeof(frame));
+		frame.svg = art->src;
+		frame.width = art->width;
+		frame.height = art->height;
+		art_bitmap_name(art, name, sizeof(name));
+		memset(&source, 0, sizeof(source));
+		source.name = name;
+		source.frame_count = 1;
+		source.file = art->file;
+		source.line = art->line;
+		instance_set(instances, BITMAP_GROUP_TAG, build.art_tags[index], name, "",
+			frames_bitmap_build(&source, &frame, build.art_tags[index]));
+	}
+	if (!game_map)
+		platform_log("menus: %ld art bitmaps", build.art_count);
 	/* (the PC version's strings in the language of the Custom Edition the
 	maps come from, its loc.map's, unless English is chosen) */
 	locale = menus_language_maps() && custom_edition_locale_open();

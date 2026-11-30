@@ -124,7 +124,11 @@ take (`source/math/random_math.c`) and the players' input of each tick
   frames clear as they save; a playback's main loop makes no save of its
   own) and the scripted camera's time left
   (`scripted_camera_port_demo_state`: the scripts' `camera_time`, which the
-  frames count down by their own time), whole with each
+  frames count down by their own time), and a co-op host's measure of how
+  far along each player is (`players_coop_progress_port_demo_state`: the
+  trigger volume the scripts last found each in, which a team wipe regroups
+  by; a demo recorded before it holds the parts before it and plays on,
+  `demo_later_parts_held`), whole with each
   snapshot and, as the bytes that changed, wherever it changed outside the
   ticks; the playback puts it back as it was.
 - **The frames' choices a tick takes**: whether a particle waits for a

@@ -136,5 +136,20 @@
 		<on event="start" run="port settings report"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</behaviour>
+	<behaviour name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_safe_graphics_offer" flags="pass_unhandled_to_focused_child"/>
+	<behaviour name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/safe_graphics_offer_spinner" flags="pass_unhandled_to_focused_child left_right_tabs_items">
+		<on event="created" run="port setting load"/>
+		<on event="a" run="port setting segment"/>
+	</behaviour>
 	<behaviour name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_about" flags="pass_unhandled_to_focused_child"/>
+	<behaviour name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_about_copy" flags="pass_unhandled_to_focused_child">
+		<on event="a" run="port settings about"/>
+		<on event="start" run="port settings about"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
+	<behaviour name="main_menu/settings_select/player_setup/player_profile_edit/profile_settings/op_licenses" flags="pass_unhandled_to_focused_child">
+		<on event="a" open="screens/licenses"/>
+		<on event="start" open="screens/licenses"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
 </model>

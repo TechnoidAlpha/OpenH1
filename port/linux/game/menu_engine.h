@@ -146,6 +146,20 @@ void menu_screen_frame(struct widget_instance *screen);
 parent's place), shown or not: what the screen draws in its place in the
 widgets' order (its <spartan>'s Spartans' view, in the picture's) */
 void menu_screen_widget_drawing(struct widget_instance const *widget, point2d offset);
+/* a widget of a hand-written screen about to be drawn (at offset, its
+parent's place): a row of a table of scroll="pixel", its cut to the rows
+window (TRUE), its own and its children's draws in it until
+menu_screen_widget_uncut */
+boolean menu_screen_widget_cut(struct widget_instance const *widget, point2d offset, rectangle2d *cut);
+void menu_screen_widget_uncut(void);
+/* up or down (vertical -1, 1) on a hand-written screen's widget: the rows of
+a table of scroll="pixel" step their source's row, no further than its
+ends (TRUE: taken) */
+boolean menu_screen_widget_steps(struct widget_instance *widget, short vertical);
+/* the wheel's notches (+ down) at a place on a screen (ui_widget.c): over
+the rows of a table of scroll="pixel", its view scrolled, its focus as it
+was (TRUE: taken) */
+boolean menu_screen_wheel(struct widget_instance *screen, long notches, short x, short y);
 /* B or Back on the screen: its back action run (TRUE), else FALSE for the
 engine to take the event */
 boolean menu_screen_back(struct widget_instance *screen, struct event_record *event, boolean *deleted);

@@ -10,7 +10,7 @@ types, for both.
 A screen file holds <screen> (name, back), and in it, from the top of the
 screen down: <title-art/>, <header> (title, picture, detail, a <button>),
 <list> (focus) holding <item>s (id, label, hint or <hint>s, do, when, picture, backdrop),
-<cards> holding <card>s, <tabs> (current) holding <tab>s, <table> (source,
+<cards> holding <card>s, <tabs> (current, style, marked) holding <tab>s (each its if), <table> (source,
 sorted, do, empty, lanes, left, right) holding <lane>s, <column>s (each a <search> in its title) and a
 <button>, <search>, <panel>s (each its if) holding <heading>, <text>, <pills> of <pill>s,
 <pair>, <choice>, <picture>, <spartan> and <button>s, <chat> (source, lines, do, if), <space/>, <box> (x, y, width, align) holding a
@@ -106,11 +106,40 @@ enum menu_screen_block_kind
 	/* (the on-screen keyboard: its block, which the game draws and whose
 	input it reads (port/linux/game/keyboard.c); a screen with one is a pop-up,
 	opened over the screen it is typed for; it takes no room in the layout) */
-	MENU_SCREEN_KEYBOARD
+	MENU_SCREEN_KEYBOARD,
+	/* (a vector picture, an SVG of the menus' folder drawn whole at its
+	box's size (art its src, box_x box_y its place in the screen or its
+	panel, box_width box_height its size, in the menus' units); behind the
+	screen's other blocks, it takes no room in the layout) */
+	MENU_SCREEN_ART
 };
 
 /* a <dialog>'s choices, at most */
 #define MENU_SCREEN_MAXIMUM_CHOICES 4
+
+/* how a block is drawn (its style): stock's (its pictures, as the stock
+screens draw it); a <table>'s rows as plates, or as plates in a pop-up's box
+in the middle of the screen; <tabs> as folders (the current one's outline
+open into a line across the strip, the others their words, a marked one with
+a dot after them); or a <dialog>'s alert (the stock alert's box: 159 tall at
+least, its words at its top from the left in the title's blue) */
+enum menu_screen_style
+{
+	MENU_SCREEN_STYLE_STOCK,
+	MENU_SCREEN_STYLE_PLATE,
+	MENU_SCREEN_STYLE_LIST,
+	MENU_SCREEN_STYLE_FOLDER,
+	MENU_SCREEN_STYLE_ALERT
+};
+
+/* how a <table>'s rows scroll (its scroll): a row at a time, as the stock
+rows, or by the pixel, eased, a thumb at their right (a table of plates or a
+list whose source steps its rows itself: menu_table.h's step) */
+enum menu_screen_scroll
+{
+	MENU_SCREEN_SCROLL_ROWS,
+	MENU_SCREEN_SCROLL_PIXEL
+};
 
 /* a <spartan>'s color: the focused <colors> item's, the profile's, or a
 binding's (its value, the block's value: a color's number, random, or none
@@ -138,7 +167,10 @@ enum menu_screen_cell_kind
 	/* (a controller layout's symbol: its legend, the cell's words, in a
 	cap of the cell's fill, round or square by its frame; Controller
 	Layout's) */
-	MENU_SCREEN_CELL_SYMBOL
+	MENU_SCREEN_CELL_SYMBOL,
+	/* (a value as its row source's control for it: segments, a bar or a
+	pip, else its words alone; menu_table.h's control) */
+	MENU_SCREEN_CELL_CONTROL
 };
 
 /* a building block: its kind, the block it is in (-1: the screen), and what
@@ -204,6 +236,9 @@ struct menu_screen_block
 	short title_width;
 	int right;
 	short touch_x, touch_y, touch_width, touch_move, touch_grow;
+	/* (a <button>'s key-only="true": its key works while its if holds, but
+	it is never drawn) */
+	int key_only;
 	/* (a panel's text: the lines it wraps to, and on a touchscreen) */
 	short lines, touch_lines;
 	/* (a pill's frame, a number, or a binding's name giving one; a lane's) */
@@ -215,11 +250,31 @@ struct menu_screen_block
 	char const *left_action;
 	char const *right_action;
 	char const *dim;
+	/* (a block's style, MENU_SCREEN_STYLE_*: a <table>'s, a <tabs>' or a
+	<dialog>'s; and a table's action of a click on a row's pin mark, NULL for
+	none) */
+	short style;
+	char const *pin_action;
+	/* (a table's scroll, MENU_SCREEN_SCROLL_*) */
+	short scroll;
+	/* (a <tabs>' marked: the binding naming its marked tabs, their ids split
+	by spaces; NULL, none) */
+	char const *marked;
 	/* (a <dialog>'s words, under its title; a <stick>'s reading) */
 	char const *text;
 	/* (a <stick>'s line under its reading) */
 	char const *detail;
+	/* (an <art>'s SVG) */
+	char const *art;
 	long line;
+};
+
+/* a <screen>'s sky (its sky attribute) */
+enum
+{
+	MENU_SCREEN_SKY_UNSET,
+	MENU_SCREEN_SKY_STOCK,
+	MENU_SCREEN_SKY_GALAXY
 };
 
 struct menu_screen
@@ -233,6 +288,18 @@ struct menu_screen
 	screen's own, background="tall"; else the generated screen's, the tall
 	layout's where it has none) */
 	int tall_background;
+	/* (the keyboard's own keys on a tall screen's tabs and table besides the
+	controller's: Ctrl+Tab, Ctrl+Page Up and Down and Ctrl+1 to 9 its tabs,
+	Tab and Shift+Tab its rows' groups, Page Up and Down a page of its rows,
+	Home and End its first row and its last; keys="extended") */
+	int keys_extended;
+	/* (the menus' scene's sky from when the screen opens: MENU_SCREEN_SKY_*,
+	sky="stock|galaxy"; unset leaves it as the screens before set it) */
+	int sky;
+	/* (the baked layers under the galaxy sky from when the screen opens:
+	MENU_SCREEN_SKY_*, sky-layers="stock|baked" (baked as GALAXY); unset
+	leaves them as the screens before set them) */
+	int sky_layers;
 	char const *file;
 	struct menu_screen_block blocks[MENU_SCREEN_MAXIMUM_BLOCKS];
 	int block_count;
@@ -283,6 +350,10 @@ int menu_screen_when(char const *when);
 
 /* the screen of the name, its last good reading: NULL if no file has it */
 struct menu_screen const *menu_screens_find(char const *name);
+
+/* the screens read, one by one from 0 (NULL past the last): the menus'
+build finds their art there (menu_tags.c) */
+struct menu_screen const *menu_screens_at(int index);
 /* the number of the screen's reading (it changes when its file is read
 again), 0 for none */
 unsigned long menu_screens_generation(char const *name);

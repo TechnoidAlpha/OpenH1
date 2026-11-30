@@ -242,6 +242,9 @@ boolean hs_trigger_volume_test_objects(
 			&reference_index);
 	}
 
+	/* port: the players the scripts test against the volume, the co-op
+	host's measure of who is furthest along (players.c) */
+	players_coop_volume_tested(trigger_volume_index, object_list_index);
 	/* port: only the volumes hs_debug_data has bits for (a script's index,
 	map data; released maps have at most 158 volumes) */
 	if (VALID_INDEX(trigger_volume_index, MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO))

@@ -31,6 +31,9 @@ static struct sound_datum *checked_sound(long index) {
 #define sound_is_active() TRUE
 #define error(...) abort()
 #define sound_definition_get_maximum_distance(...) 100.f
+/* (inhouse: how far a sound's class carries, audio.inhouse_sound_reach; the Xbox's here) */
+#define sound_reach(...) 1.f
+#define looping_sound_reach(...) 1.f
 #define source_audible(...) 0
 #define real_seed_random_range(...) 1.f
 #define sound_definition_find_pitch_range_by_pitch(...) 0

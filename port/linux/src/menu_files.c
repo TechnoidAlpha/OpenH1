@@ -1737,6 +1737,38 @@ void menu_art_begin_frame(void)
 		xgpu_texture_replacements_changed();
 }
 
+/* a menu bitmap's texture drawn from pixels of the game's own (RGBA, width
+by height, malloc's: taken) in place of its PNG's, until they are set again
+or the menus are read again: a kept checkpoint's screenshot
+(port/linux/game/checkpoint_menu.inc) */
+void halo_menus_art_set_pixels(void const *texture, unsigned char *rgba, unsigned long width, unsigned long height)
+{
+	unsigned long slot;
+	long index;
+
+	if (!texture || !rgba || !art_count)
+	{
+		free(rgba);
+		return;
+	}
+	slot = art_slot(((const unsigned long *)texture)[1]);
+	index = art_lookup[slot] ? art_lookup[slot] - 1 : -1;
+	if (index < 0)
+	{
+		free(rgba);
+		return;
+	}
+	pthread_mutex_lock(&art_lock);
+	art_decode_forget(index);
+	pthread_mutex_unlock(&art_lock);
+	if (art[index].texture)
+		xgpu_image_delete(art[index].texture);
+	art[index].failed = 0;
+	art[index].scale = 0.0f;
+	art[index].texture = hud_hires_pixels_texture(rgba, width, height, &art[index].levels);
+	xgpu_texture_replacements_changed();
+}
+
 unsigned int menu_art_texture(unsigned long data, unsigned long *levels)
 {
 	unsigned long slot;

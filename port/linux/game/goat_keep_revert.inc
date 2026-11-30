@@ -178,7 +178,8 @@ static boolean goat_keep_stray_back(void)
 	return stray;
 }
 
-/* goat.keep_text and goat.keep_revert: its words and REVERT's seconds */
+/* goat.keep_text, goat.keep_revert and goat.keep_left: its words, REVERT's seconds and the countdown left in
+thousandths (a <dialog bar>'s; the whole of it before the question is first drawn) */
 static boolean goat_keep_value(char const *name, char *value, unsigned long size)
 {
 	long seconds = (goat_keep_left() + 999L) / 1000L;
@@ -188,6 +189,8 @@ static boolean goat_keep_value(char const *name, char *value, unsigned long size
 			seconds == 1 ? "" : "s");
 	else if (!strcmp(name, "goat.keep_revert"))
 		snprintf(value, size, "REVERT (%ld)", seconds);
+	else if (!strcmp(name, "goat.keep_left"))
+		snprintf(value, size, "%ld", goat_keep_left() * 1000L / GOAT_KEEP_MILLISECONDS);
 	else
 		return FALSE;
 	return TRUE;

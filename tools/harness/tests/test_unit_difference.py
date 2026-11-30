@@ -102,6 +102,13 @@ NEGATIVE_CONTROLS = {
     "joined-deck-gone": (("\t\t*cursor++ = present;", "\t\t*cursor++ = 1;"), "deck"),
     # (joined) the age of the entry before kept for one of another age
     "joined-age-kept": (("if (age == joining->age)", "if (1)"), "chain"),
+    # (the client) the asking for whole states ended by a message all known, a player passed over not taken since
+    "asking-ended-all-known": ((" &&\n\t\t!distributed_unit_players_missing(time))", ")"), "whole-until-taken"),
+    # (the client) a player passed over still counted once a state of theirs is taken
+    "taken-not-counted": (("\t\t\tdistributed_unit_missing_times[state.player_index] = NONE;\n", ""), "whole-until-taken"),
+    # (the client) a player passed over and sent no more counted for good: every state whole for the rest of the game
+    "asking-unbounded": (("if (time - distributed_unit_missing_times[player_index] >= UNIT_BASE_TICKS)", "if (0)"),
+                         "whole-until-taken"),
 }
 
 FUNCTIONS = ("distributed_put", "distributed_take", "distributed_real_valid", "legacy_put", "legacy_take",
@@ -112,7 +119,8 @@ FUNCTIONS = ("distributed_put", "distributed_take", "distributed_real_valid", "l
              "distributed_unit_deck_take", "distributed_unit_packed_time", "distributed_unit_packed_write",
              "distributed_unit_packed_read", "distributed_unit_difference_write", "distributed_unit_difference_read",
              "distributed_unit_packed_skip", "distributed_bits_copy", "distributed_unit_entry_join",
-             "distributed_unit_entry_unjoin", "distributed_prediction_trim")
+             "distributed_unit_entry_unjoin", "distributed_prediction_trim", "distributed_unit_players_missing",
+             "distributed_handle_unit_state_differences")
 
 
 def generated(fault=None):
@@ -145,6 +153,18 @@ def generated(fault=None):
 @pytest.mark.parametrize("case", CASES)
 def test_case(case):
     status, output = run(build("unit_difference", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("mode", ["", "-unpacked"])
+def test_whole_until_taken(mode):
+    """A client that passed over a player's difference (from a state it never took) asks for whole states until it
+    has taken a state of that player, not only until a later message all known: a player sent every sixth tick (dead,
+    or far off and out of sight) is in few of the host's messages, and the asking ended in those between, so every
+    later difference of the player came from a state the client had not, for the rest of the game (a bug that reached
+    players: a respawn never seen, the player left on the ground). The asking for one sent no more ends
+    UNIT_BASE_TICKS of the host's ticks on, or every state would go whole for good."""
+    status, output = run(build("unit_difference", generated()), "whole-until-taken" + mode)
     assert status == 0, output
 
 

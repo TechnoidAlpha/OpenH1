@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The behaviour of ce/main_menu.safe.xml's widgets, for the menu engine (docs/menu_engine.md; tools/menu_behaviour.py) -->
+<model>
+	<behaviour name="main_menu/safe/safe_screen" flags="pass_unhandled_to_focused_child">
+		<on event="b" run="port safe keep" back="true"/>
+		<on event="back" run="port safe keep" back="true"/>
+	</behaviour>
+	<behaviour name="main_menu/safe/button_bar" flags="pass_unhandled_to_focused_child up_down_tabs_items left_right_tabs_items"/>
+	<behaviour name="main_menu/safe/button_keep">
+		<on event="a" run="port safe keep" back="true"/>
+		<on event="start" run="port safe keep" back="true"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
+	<behaviour name="main_menu/safe/button_restore">
+		<on event="a" run="port safe restore" back="true"/>
+		<on event="start" run="port safe restore" back="true"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
+</model>

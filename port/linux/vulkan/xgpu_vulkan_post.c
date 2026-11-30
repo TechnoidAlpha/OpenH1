@@ -819,7 +819,7 @@ int xgpu_vulkan_post_prepare_hdr(uint8_t depth_format, uint32_t samples, int pre
 }
 
 void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image *depth,
-	const int32_t corners[4], const float hdr[4], const float camera[4])
+	const int32_t corners[4], const float hdr[4], float paper_nits)
 {
 	const struct xgpu_vulkan_image_description *description;
 	struct xgpu_vulkan_pipeline_description pipeline;
@@ -861,9 +861,8 @@ void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vul
 	uniforms->metrics[2] = (float)description->width;
 	uniforms->metrics[3] = (float)description->height;
 	memcpy(uniforms->hdr, hdr, sizeof(uniforms->hdr));
-	/* (the camera's, XGPU_HDR_MODE_CAMERA: its contrast, its exposure) */
-	if (camera)
-		memcpy(uniforms->window, camera, sizeof(uniforms->window));
+	/* (the camera's: paper white's nits, xgpu_hdr.c's hdr_camera) */
+	uniforms->window[0] = paper_nits;
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -988,6 +987,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *imag
 	uniforms->window[3] = frame->black;
 	uniforms->gamut[0] = frame->gamut ? 1.0f : 0.0f;
 	uniforms->gamut[1] = frame->gamut_target;
+	/* (display.color_filter's rows) */
+	memcpy(uniforms->filter, output->filter, sizeof(uniforms->filter));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)output->width;

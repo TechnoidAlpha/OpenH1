@@ -50,6 +50,32 @@ the GPU, at most one before it unfinished there (host_metal_vsync), so that
 a GPU-bound game queues no frames ahead of it; each second the log says the
 frames in flight and the drawables pending (latency_log).
 
+With display.vrr on (sdl_platform.c's platform_vrr: "auto" where the
+window's screen has a variable refresh, host_metal_display_variable), the
+display's refresh follows the frames, as Apple has it for ProMotion and
+Adaptive-Sync displays: each frame is presented as soon as it is drawn
+(immediate_present, the link let go, as with vsync off), but with the layer
+in sync with the display (displaySyncEnabled YES), so that a plain
+presentDrawable is shown at once, the display refreshing for it, within its
+range, without tearing. A frame that misses 8.3 ms at 120 Hz is shown when
+it is ready, not a whole refresh later. The game's frames are held under
+the display's highest rate by the game's own clock (display.vrr_cap_margin,
+or display.max_fps under it: sdl_platform.c's frame_interval_ns), and each
+is started just in time for the GPU (HOST_RENDER_DISPLAY_VARIABLE, as VRR's
+on Vulkan). No presentDrawable:afterMinimumDuration: there: with the game's
+clock at the same rate, each late frame would hold back every one after it,
+the frames queued for the display growing to the slowest frame's lateness.
+
+The path to the display (present_path_note): fullscreen, macOS can show
+the layer's drawables directly, without the window server's composite,
+which costs a refresh. No API says whether it does, and a frame's time
+from drawn to on screen does not tell it (the Metal HUD, which shows the
+system's answer, said "Composited" while that time was 6 ms with VRR): the
+log says, as they change, the window's conditions that bear on it (not in a
+fullscreen Space, an EDR layer, a hidden cursor, another window over it,
+the drawable's and the screen's sizes), and the latency line each second
+the frames' median time from drawn to on screen.
+
 HALO_METAL_UNPACED (with vsync on: the replay's measure of the GPU's and
 the render thread's full speed) has the link show the newest frame queued
 at each refresh, the older one dropped: nothing tears. The newest frame is
@@ -149,6 +175,12 @@ from: port/ios/README.md).
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 
+#if !TARGET_OS_IPHONE
+/* (host_raw_mouse.m's; not in the Metal tests, which link none) */
+int host_raw_mouse_cursor_invisible(void);
+#pragma weak host_raw_mouse_cursor_invisible
+#endif
+
 static void drawn_size(int *width, int *height);
 /* (vsync off: immediate_present) */
 static void immediate_request(void);
@@ -171,6 +203,10 @@ to 36 to 43 ms. */
 changes (host_metal_frame_phase): the budget, the most of the last frames'
 costs, moved by up to 8 ms at once as a long frame came or left */
 #define UNPACED_PHASE_SLEW_NS 500000ull
+/* (present_path_note) the steps of a frame's time from its presentation's
+GPU work done to on screen, counted each second */
+#define SHOWN_AFTER_STEP_MS 0.25
+#define SHOWN_AFTER_STEPS 128
 
 enum
 {
@@ -204,6 +240,8 @@ static struct
 	(nil: none), and the setting (a float's bits; 0 or 1: none) */
 	id<MTLRenderPipelineState> sdr_pipeline;
 	_Atomic uint32_t gamma;
+	/* display.color_filter's setting (xgpu_hdr_color_filter_value's; 0 none) */
+	_Atomic uint32_t color_filter;
 	_Atomic int hdr_active, hdr_mode, hdr_paper_white_nits, hdr_paper_white, hdr_ui_nits;
 	/* display.hdr_sdr_curve's setting (XGPU_HDR_SDR_CURVE_*) */
 	_Atomic int hdr_sdr_curve;
@@ -268,6 +306,11 @@ static struct
 	while the game's frames come (the link's thread's), and the last time
 	the screen's headroom was read for them */
 	_Atomic int immediate, immediate_pending;
+	/* (macOS, display.vrr on: host_metal_vsync) those frames presented in
+	sync with the display, whose refresh follows them; and whether the
+	window's screen has a variable refresh (host_metal_display_variable,
+	the main thread's: screen_variable_read) */
+	_Atomic int vrr, display_variable;
 	BOOL link_paused;
 	/* display.low_latency (host_metal_vsync): its "off", and the pacing the
 	stream was last told, for the log */
@@ -359,6 +402,12 @@ static struct
 	time (the link's thread's) */
 	_Atomic uint32_t second_frames, second_ahead_sum, second_ahead_most, second_drawables_most;
 	double second_since;
+	/* (the path to the display: present_path_note) the game's frames since
+	the last line by their time from the presentation's GPU work done to on
+	screen (SHOWN_AFTER_STEP_MS each, the last all later ones), and the
+	seconds counted since the window's conditions were last looked at */
+	_Atomic uint32_t shown_after[SHOWN_AFTER_STEPS];
+	int path_seen_seconds;
 	/* each queued image's frame's input time (host_render_stream_frame_input) */
 	uint64_t frame_input[PRESENT_IMAGES];
 	uint64_t frame_ready[PRESENT_IMAGES];
@@ -520,6 +569,11 @@ void host_metal_hdr_frame(struct xgpu_hdr_frame *frame)
 void host_metal_gamma(float gamma)
 {
 	atomic_store(&presentation.gamma, float_bits(gamma));
+}
+
+void host_metal_color_filter(uint32_t value)
+{
+	atomic_store(&presentation.color_filter, value);
 }
 
 /* display.gamma's power for an SDR drawable (one over the setting), or 0
@@ -1157,15 +1211,16 @@ static void present_draw(id<MTLRenderCommandEncoder> encoder, id<CAMetalDrawable
 		uniforms.window[3] = frame.output == XGPU_HDR_OUTPUT_SDR ? 0.0f : frame.black;
 		uniforms.gamut[0] = frame.output != XGPU_HDR_OUTPUT_SDR && frame.gamut ? 1.0f : 0.0f;
 		uniforms.gamut[1] = frame.gamut_target;
+		(void)xgpu_hdr_color_filter_rows(atomic_load(&presentation.color_filter), uniforms.filter);
 		[encoder setRenderPipelineState:presentation.edr_pipeline];
 		[encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	}
 	else if (drawable.texture.pixelFormat == MTLPixelFormatBGRA8Unorm && presentation.sdr_pipeline &&
-		(gamma_power() > 0.0f || picture.pixelFormat == MTLPixelFormatRGBA16Float ||
+		(gamma_power() > 0.0f || atomic_load(&presentation.color_filter) || picture.pixelFormat == MTLPixelFormatRGBA16Float ||
 		picture.pixelFormat == MTLPixelFormatRGBA16Unorm || area_scaled(picture, viewport)))
 	{
-		/* display.gamma, or a half-float or 16-bit frame (display.hdr "on"
+		/* display.gamma or display.color_filter, or a half-float or 16-bit frame (display.hdr "on"
 		over SDR, display.output_depth): the frame curved and dithered to 8
 		bits as it is drawn into the SDR layer (no pass of its own: this is
 		the frame's last, #1108); a frame larger than the viewport, scaled
@@ -1185,6 +1240,7 @@ static void present_draw(id<MTLRenderCommandEncoder> encoder, id<CAMetalDrawable
 		uniforms.hdr[2] = (float)XGPU_HDR_OUTPUT_SDR;
 		uniforms.window[1] = 255.0f;
 		uniforms.window[2] = power > 0.0f ? power : 1.0f;
+		(void)xgpu_hdr_color_filter_rows(atomic_load(&presentation.color_filter), uniforms.filter);
 		[encoder setRenderPipelineState:presentation.sdr_pipeline];
 		[encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1461,9 +1517,124 @@ static const char *thermal_state(void)
 static const char *pacing_words(int paced)
 {
 	return paced == HOST_RENDER_DISPLAY_VARIABLE ? "on: each frame started just in time for the GPU, at most one "
-		"before it unfinished there (vsync off)" : paced == HOST_RENDER_DISPLAY_PACED ? "on: each frame started just in "
+		"before it unfinished there (vsync off, or VRR on)" : paced == HOST_RENDER_DISPLAY_PACED ? "on: each frame started just in "
 		"time for its refresh (vsync on)" : paced == HOST_RENDER_DISPLAY_BOUNDED ? "off: each frame started as soon as "
 		"at most one waits for the display (vsync on)" : "off: frames started as the GPU's two in flight allow";
+}
+
+/* (a drawable's presented handler) a game's frame's time from its
+presentation's GPU work done to on screen */
+static void shown_after_note(double seconds)
+{
+	double step = seconds * 1000.0 / SHOWN_AFTER_STEP_MS;
+	uint32_t index = step <= 0.0 ? 0 : step >= SHOWN_AFTER_STEPS - 1 ? SHOWN_AFTER_STEPS - 1 : (uint32_t)step;
+
+	atomic_fetch_add(&presentation.shown_after[index], 1);
+}
+
+#if !TARGET_OS_IPHONE
+/* (the main thread) what Apple's direct path to the display needs
+(fullscreen in a Space of its own, an opaque layer of RGB content, on Apple
+silicon: "Managing your game window for Metal in macOS") that the window
+lacks now, and what else is known to have the window server composite it
+(a hidden cursor: host_raw_mouse.m; another window over it), in words */
+static void present_path_reasons(char *text, size_t size)
+{
+	NSWindow *native = presentation.window ? (__bridge NSWindow *)SDL_GetPointerProperty(
+		SDL_GetWindowProperties(presentation.window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : nil;
+	NSScreen *screen = native.screen ? native.screen : NSScreen.mainScreen;
+	CGSize native_size = screen ? [screen convertRectToBacking:screen.frame].size : CGSizeZero;
+	size_t at = 0;
+
+#define REASON(...) \
+	do \
+	{ \
+		if (at < size) \
+			at += (size_t)snprintf(text + at, size - at, "%s", at ? "; " : ""); \
+		if (at < size) \
+			at += (size_t)snprintf(text + at, size - at, __VA_ARGS__); \
+	} while (0)
+	text[0] = 0;
+	if (!native)
+		return;
+	if (!(native.styleMask & NSWindowStyleMaskFullScreen))
+		REASON(SDL_GetWindowFlags(presentation.window) & SDL_WINDOW_FULLSCREEN ? "fullscreen outside a Space of its "
+			"own (display.mode \"fullscreen\")" : "in a window, not fullscreen");
+	if (!presentation.layer.opaque)
+		REASON("the layer is not opaque");
+	if (presentation.layer.wantsExtendedDynamicRangeContent)
+		REASON("the layer is EDR's (display.hdr)");
+	/* (host_raw_mouse.m's way to see it) */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	if (!CGCursorIsVisible())
+		REASON("the cursor is hidden");
+#pragma clang diagnostic pop
+	else if (host_raw_mouse_cursor_invisible && host_raw_mouse_cursor_invisible())
+		REASON("the cursor is an invisible image");
+	/* (the windows over it on its screen, by their apps' names: the menu
+	bar's and the Dock's, a notification, an overlay) */
+	{
+		CFArrayRef above = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow |
+			kCGWindowListExcludeDesktopElements, (CGWindowID)native.windowNumber);
+		CGRect screen_bounds;
+		CFIndex index, count = above ? CFArrayGetCount(above) : 0;
+		int listed = 0;
+
+		/* (CGWindowList's bounds are the screens' in points, the main
+		screen's top left the origin) */
+		screen_bounds = NSRectToCGRect(screen.frame);
+		screen_bounds.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(screen.frame);
+		for (index = 0; index < count && listed < 4; index++)
+		{
+			NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(above, index);
+			CGRect bounds;
+			NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+			NSString *owner = info[(__bridge NSString *)kCGWindowOwnerName];
+
+			if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds],
+				&bounds) || (alpha && alpha.doubleValue <= 0.0) || CGRectIsEmpty(CGRectIntersection(bounds, screen_bounds)) ||
+				[info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == getpid())
+				continue;
+			REASON("a window of %s over it (%.0fx%.0f)", owner.length ? owner.UTF8String : "the system",
+				bounds.size.width, bounds.size.height);
+			listed++;
+		}
+		if (above)
+			CFRelease(above);
+	}
+	if (at < size)
+		snprintf(text + at, size - at, "%sdrawn at %ux%u, the screen %.0fx%.0f", at ? "; " : "",
+			presentation.drawable_width, presentation.drawable_height, native_size.width, native_size.height);
+#undef REASON
+}
+#endif
+
+/* (the link's thread, with the latency line, every few seconds) what the
+window has, as the frames are presented, that bears on whether macOS shows
+them directly or composites them first (present_path_reasons), logged as it
+changes. Whether it does, no API says, and a frame's time from drawn to on
+screen does not tell (with VRR on an M1 Max the Metal HUD said
+"Composited" while frames were on screen 6 ms after drawn): the Metal HUD
+(MTL_HUD_ENABLED=1) shows the system's answer. */
+static void present_path_note(double after_ms, uint32_t counted)
+{
+	(void)after_ms;
+	if (counted < 10 || ++presentation.path_seen_seconds % 4)
+		return;
+#if !TARGET_OS_IPHONE
+	dispatch_async(dispatch_get_main_queue(), ^{
+		static char said[512];
+		char reasons[512];
+
+		present_path_reasons(reasons, sizeof(reasons));
+		if (!strcmp(reasons, said))
+			return;
+		memcpy(said, reasons, sizeof(said));
+		host_logf(HOST_LOG_INFO, "metal: the window's presentation (the Metal HUD, MTL_HUD_ENABLED=1, says whether "
+			"macOS shows it directly or composites it): %s", reasons);
+	});
+#endif
 }
 
 /* (the link's thread, each second while the game's frames come, whatever
@@ -1472,16 +1643,39 @@ for the display, the game's frames handed over and not yet done on the
 GPU as each was (its mean and most: 1 is none queued ahead of the GPU), the
 most drawables waiting to reach the screen, and the input to screen times
 (left to pacing_log's line where HALO_METAL_STATS logs them) */
+static void present_path_note(double after_ms, uint32_t counted);
+
 static void latency_log(double now)
 {
 	uint32_t frames, sum, most, drawables;
 	float median = 0.0f, high = 0.0f;
-	uint32_t shown = 0;
+	uint32_t shown = 0, counted = 0, index, below = 0;
+	double after_ms = -1.0;
 
 	if (presentation.second_since <= 0.0)
 		presentation.second_since = now;
 	if (now - presentation.second_since < 1.0)
 		return;
+	/* (the frames' median time from drawn to on screen) */
+	{
+		uint32_t steps[SHOWN_AFTER_STEPS];
+
+		for (index = 0; index < SHOWN_AFTER_STEPS; index++)
+		{
+			steps[index] = atomic_exchange(&presentation.shown_after[index], 0);
+			counted += steps[index];
+		}
+		for (index = 0; counted && index < SHOWN_AFTER_STEPS; index++)
+		{
+			below += steps[index];
+			if (below * 2 >= counted)
+			{
+				after_ms = (index + 0.5) * SHOWN_AFTER_STEP_MS;
+				break;
+			}
+		}
+	}
+	present_path_note(after_ms, counted);
 	frames = atomic_exchange(&presentation.second_frames, 0);
 	sum = atomic_exchange(&presentation.second_ahead_sum, 0);
 	most = atomic_exchange(&presentation.second_ahead_most, 0);
@@ -1490,10 +1684,13 @@ static void latency_log(double now)
 		shown = host_render_stream_latency(&median, &high);
 	if (frames)
 	{
-		char latency[96] = "";
+		char latency[160] = "";
 
 		if (shown)
 			snprintf(latency, sizeof(latency), "; input to screen %.1f ms median, %.1f ms 95th percentile", median, high);
+		if (after_ms >= 0.0)
+			snprintf(latency + strlen(latency), sizeof(latency) - strlen(latency), "; on screen %.1f ms after drawn",
+				after_ms);
 		host_logf(HOST_LOG_INFO, "metal: %.1f s: %u frames; frames in flight %.2f mean, %u most; drawables "
 			"pending %u most (of %u)%s; low latency %s", now - presentation.second_since, frames, (double)sum / frames,
 			most, drawables, (unsigned)presentation.layer.maximumDrawableCount, latency, pacing_words(presentation.pacing_told));
@@ -2165,6 +2362,10 @@ static void present_taken(id<CAMetalDrawable> drawable, double target, const str
 				clock_gettime(CLOCK_MONOTONIC, &monotonic);
 				offset = (double)monotonic.tv_sec + monotonic.tv_nsec / 1e9 - CACurrentMediaTime();
 				host_render_stream_frame_shown(input, (uint64_t)((shown.presentedTime + offset) * 1e9));
+				/* (the path to the display: its time from the drawing
+				into the drawable done to on screen) */
+				if (buffer.GPUEndTime > 0.0)
+					shown_after_note(shown.presentedTime - buffer.GPUEndTime);
 			}
 		}];
 #endif
@@ -2228,7 +2429,8 @@ static void drawable_size_apply(void)
 Vsync off (presentation.immediate, macOS): the game's frames are presented
 as they come (immediate_present), the layer not waiting for the display's
 refresh (displaySyncEnabled NO: a frame may tear, as with vsync off
-elsewhere), and no link, but for the loading screen (loading: its
+elsewhere; with display.vrr on, YES: the display refreshes for each
+frame), and no link, but for the loading screen (loading: its
 pictures are the link's refreshes') and before the game's first frame (the
 window's black): a layer with a link refuses nextDrawable (an exception,
 even with the link paused), so the link is invalidated, and made again
@@ -2242,8 +2444,11 @@ static void link_state_apply(BOOL loading)
 	BOOL paused = immediate && !loading && presentation.frames_seen;
 
 #if !TARGET_OS_IPHONE
-	if (presentation.layer.displaySyncEnabled != !immediate)
-		presentation.layer.displaySyncEnabled = !immediate;
+	/* (display.vrr: in sync, the display refreshing for each frame) */
+	BOOL sync = !immediate || atomic_load(&presentation.vrr) != 0;
+
+	if (presentation.layer.displaySyncEnabled != sync)
+		presentation.layer.displaySyncEnabled = sync;
 #endif
 	if (!presentation.link_target || paused == presentation.link_paused)
 		return;
@@ -2553,6 +2758,31 @@ static bool SDLCALL window_event(void *userdata, SDL_Event *event)
 }
 
 #if !TARGET_OS_IPHONE
+/* whether a screen's refresh is variable: ProMotion, or an Adaptive-Sync
+display set to a variable rate in System Settings > Displays (its least
+refresh interval well under its most; a fixed display's are the same) */
+static BOOL screen_is_variable(NSScreen *screen)
+{
+	return screen && screen.minimumRefreshInterval > 0.0 &&
+		screen.maximumRefreshInterval > screen.minimumRefreshInterval * 1.25;
+}
+
+/* (the main thread: the window opened, moved to another screen, or the
+screens' settings changed) whether the window's screen is variable, for
+display.vrr's auto (host_metal_display_variable), logged as it changes */
+static void screen_variable_read(NSScreen *screen)
+{
+	int variable = screen_is_variable(screen) ? 1 : 0;
+
+	if (atomic_exchange(&presentation.display_variable, variable) == variable)
+		return;
+	if (variable)
+		host_logf(HOST_LOG_INFO, "metal: %s has a variable refresh, %.1f to %.1f Hz", screen.localizedName.UTF8String,
+			1.0 / screen.maximumRefreshInterval, 1.0 / screen.minimumRefreshInterval);
+	else
+		host_logf(HOST_LOG_INFO, "metal: the window's screen has a fixed refresh");
+}
+
 /* (the main thread, as the window moves to another screen) the screen's
 highest rate: the link's (link_rate_range), from its next refresh. The
 guest's frames follow SDL's rate for the window's display by themselves
@@ -2564,6 +2794,7 @@ static void display_rate_read(void)
 	NSScreen *screen = native.screen;
 	float rate = screen ? (float)screen.maximumFramesPerSecond : 0.0f;
 
+	screen_variable_read(screen);
 	if (rate <= 0.0f || rate == presentation.refresh_rate)
 		return;
 	host_logf(HOST_LOG_INFO, "metal: the window is on %s, at up to %.0f Hz%s", screen.localizedName.UTF8String, rate,
@@ -2756,10 +2987,25 @@ three before it was done: GPU-bound at 120 Hz (an M1 Max at its full
 8.3 ms), each picture was about three of the GPU's frames, 25 ms, old when
 shown, where now it is one and the game's lead. "off": vsync on, the
 frames bounded by the display alone (HOST_RENDER_DISPLAY_BOUNDED); vsync
-off, the stream's frames in flight, as before. */
+off, the stream's frames in flight, as before.
+
+mode 4, display.vrr on (macOS; the guest gives vsync too): the display's
+refresh follows the frames. Each is presented as it comes, as with vsync
+off, but in sync with the display (link_state_apply's displaySyncEnabled):
+a variable display shows it as soon as it is ready, within its range, and
+never tears. The display does not pace the game (no link, no phase:
+host_metal_frame_phase); the guest's clock holds the frames under its
+highest rate (frame_interval_ns), and each is started just in time for the
+GPU, whatever display.low_latency says (as VRR on Vulkan), so that none
+queues for the display while the GPU is the slower. */
 void host_metal_vsync(int mode)
 {
-	BOOL on = (mode & 1) != 0;
+#if TARGET_OS_IPHONE
+	BOOL vrr = NO;
+#else
+	BOOL vrr = (mode & 4) != 0;
+#endif
+	BOOL on = (mode & 1) != 0 && !vrr;
 	BOOL unpaced = !on || presentation.unpaced_forced;
 	int paced;
 
@@ -2770,18 +3016,26 @@ void host_metal_vsync(int mode)
 	pthread_mutex_unlock(&presentation.lock);
 	paced = !unpaced ? (presentation.low_latency_off ? HOST_RENDER_DISPLAY_BOUNDED : HOST_RENDER_DISPLAY_PACED) : 0;
 #if !TARGET_OS_IPHONE
-	if (!on && !presentation.unpaced_forced && !presentation.low_latency_off)
+	if (!on && !presentation.unpaced_forced && (!presentation.low_latency_off || vrr))
 		paced = HOST_RENDER_DISPLAY_VARIABLE;
 #endif
 	host_render_stream_frames_ahead(paced == HOST_RENDER_DISPLAY_VARIABLE ? 1 : -1);
+	/* (display.low_latency, auto on: each frame's lead the last frame's,
+	its wait on the GPU driven to nothing; off, with VRR: the most of the
+	last frames', the GPU never left waiting: frame_pacing.h) */
+	host_render_stream_variable_latency(!presentation.low_latency_off);
 	host_render_stream_display_paced(paced);
+	if (vrr != (atomic_load(&presentation.vrr) != 0))
+		host_logf(HOST_LOG_INFO, vrr ? "metal: variable refresh on: each frame presented in sync with the display as "
+			"soon as it is ready, the display refreshing for it" : "metal: variable refresh off");
 	if (paced != presentation.pacing_told)
 		host_logf(HOST_LOG_INFO, "metal: low latency %s", pacing_words(paced));
 	presentation.pacing_told = paced;
 #if !TARGET_OS_IPHONE
-	/* (each frame presented as it comes, the layer out of sync with the
-	display: immediate_present; the link and the layer as before, with
-	vsync on) */
+	/* (each frame presented as it comes: immediate_present, the layer out
+	of sync with the display, or in sync with VRR on; the link and the
+	layer as before, with vsync on) */
+	atomic_store(&presentation.vrr, vrr ? 1 : 0);
 	atomic_store(&presentation.immediate, !on);
 	immediate_request();
 #endif
@@ -2817,14 +3071,49 @@ int host_metal_display_adaptive(void)
 	{
 		NSScreen *screen = NSScreen.mainScreen ? NSScreen.mainScreen : NSScreen.screens.firstObject;
 
-		adaptive = screen && screen.minimumRefreshInterval > 0.0 &&
-			screen.maximumRefreshInterval > screen.minimumRefreshInterval * 1.25;
+		adaptive = screen_is_variable(screen);
 		host_logf(HOST_LOG_INFO, "metal: the display's refresh is %s (%.1f to %.1f Hz): display.vsync %s by default",
 			adaptive ? "variable" : "fixed", screen && screen.maximumRefreshInterval > 0.0 ?
 			1.0 / screen.maximumRefreshInterval : 0.0, screen && screen.minimumRefreshInterval > 0.0 ?
 			1.0 / screen.minimumRefreshInterval : 0.0, adaptive ? "on" : "off");
 	}
 	return adaptive;
+#endif
+}
+
+/* (a host import: the guest's sdl_platform.c, display.vrr's auto, any
+thread) whether the window's screen has a variable refresh now (ProMotion,
+an Adaptive-Sync display set to a variable rate), as the main thread last
+read it (screen_variable_read: the window opened, moved to another screen,
+the screens' settings changed); iOS's, none */
+int host_metal_display_variable(void)
+{
+#if TARGET_OS_IPHONE
+	return 0;
+#else
+	return atomic_load(&presentation.display_variable);
+#endif
+}
+
+/* (a host import: the guest's sdl_platform.c, on the main thread) whether
+the window's screen has a camera housing (its safe area short of the top):
+a fullscreen Space is put below it, so the game's fullscreen is a window over
+the screen's whole frame there (platform_fullscreen_kind_apply). 0 on iOS,
+whose layer fills the screen already */
+int host_metal_screen_housing(uint32_t window)
+{
+#if TARGET_OS_IPHONE
+	(void)window;
+	return 0;
+#else
+	SDL_Window *object = host_sdl_handle_get(window, _handle_window);
+	NSWindow *native = object ? (__bridge NSWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(object),
+		SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : nil;
+	NSScreen *screen = native.screen ? native.screen : NSScreen.mainScreen;
+
+	if (@available(macOS 12.0, *))
+		return screen && screen.safeAreaInsets.top > 0.0 ? 1 : 0;
+	return 0;
 #endif
 }
 
@@ -2973,6 +3262,7 @@ int host_metal_window_open(uint32_t window)
 		host_logf(HOST_LOG_INFO, "metal: window %dx%d pixels (scale %.1f), display %s at up to %ld Hz%s", width, height,
 			screen.backingScaleFactor, screen.localizedName.UTF8String, (long)screen.maximumFramesPerSecond,
 			screen.minimumRefreshInterval < screen.maximumRefreshInterval ? " (variable)" : "");
+		screen_variable_read(screen);
 #endif
 	}
 
@@ -3046,6 +3336,13 @@ int host_metal_window_open(uint32_t window)
 		queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
 			(void)note;
 			display_hdr_read();
+			display_rate_read();
+		}];
+	/* (a display's refresh set to variable or fixed in System Settings >
+	Displays, the window staying on it: display.vrr's auto) */
+	[[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+		object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+			(void)note;
 			display_rate_read();
 		}];
 	{

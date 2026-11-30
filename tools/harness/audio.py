@@ -80,7 +80,8 @@ typedef void (*LPFNXMEDIAOBJECTCALLBACK)(void *, void *, unsigned long);
         # These SDK status expressions include casts, unlike integer capacities.
         text += next(line for line in statuses.splitlines() if line.startswith("#define " + name + " ")) + "\n"
     for name in ["MAXIMUM_STREAM_PACKETS", "RESAMPLER_HISTORY", "HRTF_FRAMES", "HRTF_BANDS", "MAXIMUM_OUTPUT_CHANNELS",
-                 "CUT_FADE_FRAMES", "VOICE_FLUSHING", "VOICE_FLUSHED"]:
+                 "CUT_FADE_FRAMES", "VOICE_FLUSHING", "VOICE_FLUSHED", "VOICE_ACOUSTIC_REFLECTIONS",
+                 "WIDTH_LINE_FIRST", "WIDTH_LINE_SECOND"]:
         text += f"#define {name} {constant(backend, name)}\n"
     for name in ["MAXIMUM_SOUND_CHANNELS", "NUMBER_OF_SOUND_CHANNEL_TYPES"]:
         text += f"#define {name} {constant(game, name)}\n"
@@ -95,7 +96,7 @@ typedef struct _DSCAPS DSCAPS;
     text += structure(read("source/sound/sound_environment_definitions.h"), "sound_environment_definition") + "\n"
     for name in ["sound_virtual_channel", "sound_channel", "dsound_globals"]:
         text += structure(game, name) + "\n"
-    for name in ["voice_packet", "hrtf_parameters", "voice_settings", "sdl_stream"]:
+    for name in ["voice_packet", "hrtf_parameters", "voice_acoustic", "voice_settings", "sdl_stream"]:
         text += structure(backend, name) + "\n"
     return text
 
@@ -141,4 +142,10 @@ def dsound_port_formats_state():
     kept_end = game.index("};", kept_start) + 2
     start = game.index("static struct\n{", kept_end)
     end = game.index("} dsound_port_formats;", start) + len("} dsound_port_formats;")
-    return game[kept_start:kept_end] + "\n\n" + game[start:end] + "\n"
+    text = game[kept_start:kept_end] + "\n\n" + game[start:end] + "\n"
+    # (a new sound's stream is handed back to the Xbox's path, audio.propagation's: the path itself is not under
+    # test here)
+    if "dsound_sdl_stream_set_acoustic(" in game:
+        text += ("static HRESULT dsound_sdl_stream_set_acoustic(LPDIRECTSOUNDSTREAM stream, "
+                 "const struct voice_acoustic *acoustic)\n{\n\t(void)stream;\n\t(void)acoustic;\n\treturn 0;\n}\n")
+    return text

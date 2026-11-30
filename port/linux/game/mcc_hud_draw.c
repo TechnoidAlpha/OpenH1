@@ -344,6 +344,21 @@ static short mcc_hud_frame_inset(short gap,long maximum)
     return gap>4 ? (short)MIN(gap-gap/3,maximum) : 0;
 }
 
+/* The safe area (display.safe_area): the title-safe correction measures
+ * the game's own window; the frame it gives is kept inside the view's
+ * safe rectangle. */
+static boolean mcc_hud_safe_active;
+static rectangle2d mcc_hud_safe_window,mcc_hud_safe_bounds;
+
+void mcc_hud_safe_area(rectangle2d const *window, rectangle2d const *safe)
+{
+    mcc_hud_safe_active=window && safe;
+    if (mcc_hud_safe_active) {
+        mcc_hud_safe_window=*window;
+        mcc_hud_safe_bounds=*safe;
+    }
+}
+
 boolean mcc_hud_anchor_point(short anchor, struct hud_placement_definition const *placement,
     struct bitmap_data const *bitmap, real scale, rectangle2d const *window,
     rectangle2d const *viewport, point2d *point)
@@ -359,11 +374,19 @@ boolean mcc_hud_anchor_point(short anchor, struct hud_placement_definition const
      * player's frame from its viewport; leave the small split-screen seam
      * inset alone. Cap the correction at 5% of the 480p screen so zoom
      * layouts retain their extra inset. Centre anchors use the native path. */
+    if (mcc_hud_safe_active)
+        window=&mcc_hud_safe_window;
     frame=*window;
     frame.x0-=mcc_hud_frame_inset(window->x0-viewport->x0,horizontal_inset);
     frame.x1+=mcc_hud_frame_inset(viewport->x1-window->x1,horizontal_inset);
     frame.y0-=mcc_hud_frame_inset(window->y0-viewport->y0,24);
     frame.y1+=mcc_hud_frame_inset(viewport->y1-window->y1,24);
+    if (mcc_hud_safe_active) {
+        frame.x0=MAX(frame.x0,mcc_hud_safe_bounds.x0);
+        frame.y0=MAX(frame.y0,mcc_hud_safe_bounds.y0);
+        frame.x1=MIN(frame.x1,mcc_hud_safe_bounds.x1);
+        frame.y1=MIN(frame.y1,mcc_hud_safe_bounds.y1);
+    }
     if (anchor<4) {
         x=(anchor&1 ? frame.x1 : frame.x0)+placement->offset.x*scale*(anchor&1 ? -1 : 1);
         y=(anchor&2 ? frame.y1 : frame.y0)+placement->offset.y*scale*(anchor&2 ? -1 : 1);

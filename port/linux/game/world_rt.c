@@ -87,21 +87,19 @@ enum
 (a model's self-illumination albedo x (mask x colour)^2.2, tools/rt_truth's
 HaloSelfIllum; an additive part's map colour^2.2: lt_light_colour.h's
 colour as drawn), by 1: a glow with no radiosity data emits what it shows,
-the same radiance a ray that hits it sees (lt/indirect.glsl's hit.glow). A
-triangle glowing less on average (its luminance) than WORLD_RT_LAMP_LEAST is
-no lamp (the same triangles as when the lamps were 5.36 times their glow),
-and its samples a side */
-/* the energy class's emission (an art choice, 2026-11-28, not a fit: energy glows
-"turned up a bit", glowing like Halo's plasma): an energy glow's lamps
-(world_rt_source_energy: shields, the turret's plasma, energy fields,
-powerups; an object's transparent generic or chicago part drawn adding,
-with no radiosity power) emit this many times what the glow shows. Every
-other glow emits what it shows, by 1. One factor for the class, not a
-fit (lt_emitters.c's LT_EMITTERS_ENERGY_FACTOR is the level's, still 1) */
-#define WORLD_RT_LAMP_ENERGY_FACTOR 3.0f
+the same radiance a ray that hits it sees (lt/indirect.glsl's hit.glow):
+the glow is display-referred and the pass's unit 1 is display white, so what
+the camera sees of it is its radiance, with no class factor. A triangle that
+does not glow at all (luminance 0) is no lamp; its samples a side. A rigid
+model's own self-illuminated parts are the backend's light tree's (each
+node's mesh's emitting triangles, lt/light_tree.glsl), not lamps here: the
+lamps are a skinned model's and the additive parts' */
+/* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
+#define WORLD_RT_UNEVALUATED 256
+/* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a rigid instance's pad) */
+#define WORLD_RT_INSTANCE_OWN_LIGHT (1u << 31)
 /* (a material's kind: its shader's type, shader_transparent_generic's) */
 #define WORLD_RT_SHADER_TRANSPARENT_GENERIC 5
-#define WORLD_RT_LAMP_LEAST 0.00187f
 #define WORLD_RT_LAMP_SAMPLES 6
 /* (the maps read at their first level no larger than this each way) */
 #define WORLD_RT_LAMP_TEXELS 128
@@ -118,6 +116,11 @@ struct world_rt_material_key
 	long shader;
 	struct world_rt_source_map lightmap;
 	float alpha_scale[2];
+	/* (its structure material's permutation: the bitmaps its maps take,
+	the evaluation's) */
+	long permutation;
+	/* (an environment shader drawn on a model: its own material) */
+	long as_model;
 };
 
 /* a texture's slot: its map (bitmap NONE: an image's), and the header the
@@ -183,9 +186,6 @@ struct world_rt_lamp
 	/* (an additive part: a glow drawn over its object, which does not
 	shadow it, lt/e1.frag's object_lamp_sample) */
 	int additive;
-	/* (its emission over what it shows: WORLD_RT_LAMP_ENERGY_FACTOR for an
-	energy glow, else 1) */
-	float emission;
 };
 
 /* ---------- globals */
@@ -213,6 +213,29 @@ static struct
 	mesh being sent (its data), and the textures' slots to send */
 	struct world_rt_material_key *materials;
 	long material_count;
+	/* the engine's one material evaluation (~/dev/rt2-material-pass.md):
+	the evaluations made and not yet sent, and each evaluated material's
+	shader (NONE: none), whose animated values are sent each frame */
+	struct world_rt_material_eval *evals;
+	long eval_count;
+	/* (the shaders drawn whose material has no evaluation: not tried again
+this map, world_rt_material_of) */
+	struct { void const *shader; short permutation; int as_model; } unevaluated[WORLD_RT_UNEVALUATED];
+	int unevaluated_count;
+	/* each evaluated material's class as a draw evaluates it (a model's:
+	the record's XGPU_WORLD_RT_EVAL_CLASS_MODEL, 1; else 0), by index; the
+	frame's instances' objects and definitions (-1 none: the structure,
+	the first-person view's) as they are added (adding_*: the object
+	being added), and the frame's instances' colours
+	(world_rt_instance_colours: words) */
+	unsigned char *eval_model;
+	long adding_object, adding_definition;
+	long (*instance_objects)[2];
+	unsigned int *colour_words;
+	int colours_full_logged;
+	long *model_materials, model_material_count;
+	long *eval_shaders;
+	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
 	long slot_count;
 	unsigned char *blob;
@@ -666,6 +689,151 @@ static void world_rt_textures_frame(void)
 		halo_world_rt_textures(changed, count);
 }
 
+/* the engine's one material evaluation of a material just made (index
+the map's), its maps' textures' slots its own, kept to send
+(world_rt_material_evals_frame); none where its shader has none yet */
+static void world_rt_material_eval_made(long index, struct world_rt_source_material const *source)
+{
+	struct world_rt_source_eval eval;
+	int map;
+
+	if (!world_rt.eval_shaders)
+	{
+		world_rt.eval_shaders = malloc(sizeof(*world_rt.eval_shaders) * WORLD_RT_MATERIALS);
+		world_rt.evals = malloc(sizeof(*world_rt.evals) * WORLD_RT_MATERIALS);
+		world_rt.eval_frames = malloc(sizeof(*world_rt.eval_frames) * WORLD_RT_MATERIALS);
+		if (!world_rt.eval_shaders || !world_rt.evals || !world_rt.eval_frames)
+		{
+			free(world_rt.eval_shaders);
+			free(world_rt.evals);
+			free(world_rt.eval_frames);
+			world_rt.eval_shaders = NULL;
+			world_rt.evals = NULL;
+			world_rt.eval_frames = NULL;
+			return;
+		}
+		for (map = 0; map < WORLD_RT_MATERIALS; map++)
+			world_rt.eval_shaders[map] = -1;
+		world_rt.eval_count = 0;
+	}
+	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
+		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
+		return;
+	eval.record.index = (unsigned int)index;
+	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+		eval.record.slots[map] = eval.maps[map].bitmap != -1 ? world_rt_slot(&eval.maps[map], 0) : 0;
+	world_rt.evals[world_rt.eval_count++] = eval.record;
+	world_rt.eval_shaders[index] = source->shader;
+	if (!world_rt.eval_model)
+		world_rt.eval_model = calloc(WORLD_RT_MATERIALS, 1);
+	if (world_rt.eval_model)
+		world_rt.eval_model[index] = (eval.record.class_bits & 15u) == 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */;
+}
+
+/* the material pass (~/dev/rt2-material-pass.md, M1b): on with the
+ray-traced lighting's pass where the scene has evaluated materials */
+int world_rt_material_pass_on(void)
+{
+	return world_rt.eval_shaders && lt_lights_pass_on();
+}
+
+static long world_rt_material(struct world_rt_source_material const *source, struct world_rt_source_map const *lightmap,
+	struct world_rt_material *made, int *new_one);
+
+/* a draw's material for the material pass: the first evaluated material of
+its shader (its definition's address) and permutation, plus one; made now
+where there is none (a shader drawn that none of the scene's meshes has:
+another region permutation's or level of detail's, its evaluation sent with
+the frame's, its record never a hit's); 0 where the shader has no
+evaluation (its class not one the evaluation has: none tried again this
+map, world_rt.unevaluated). as_model: an environment shader drawn on a
+model (rasterizer_xbox_models.c's one-pass draw), its own material */
+static unsigned long world_rt_material_find(void const *shader, short permutation, int as_model)
+{
+	struct world_rt_source_material source;
+	struct world_rt_source_map none;
+	struct world_rt_material made;
+	long index, shader_index;
+	int new_one, tried;
+
+	if (!world_rt.eval_shaders || !shader)
+		return 0;
+	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	{
+		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
+			world_rt.materials[index].as_model == as_model &&
+			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
+			return (unsigned long)index + 1;
+	}
+	for (tried = 0; tried < world_rt.unevaluated_count; tried++)
+	{
+		if (world_rt.unevaluated[tried].shader == shader && world_rt.unevaluated[tried].permutation == permutation &&
+			world_rt.unevaluated[tried].as_model == as_model)
+			return 0;
+	}
+	shader_index = world_rt_source_shader_index(shader);
+	index = -1;
+	if (shader_index != -1)
+	{
+		world_rt_source_material_of_shader(shader_index, &source);
+		source.permutation = permutation;
+		source.as_model = (short)as_model;
+		memset(&none, 0, sizeof(none));
+		none.bitmap = -1;
+		index = world_rt_material(&source, &none, &made, &new_one);
+	}
+	if (index >= 0 && index < WORLD_RT_MATERIALS && world_rt.eval_shaders[index] != -1)
+		return (unsigned long)index + 1;
+	if (world_rt.unevaluated_count < WORLD_RT_UNEVALUATED)
+	{
+		/* (named once a map: the draws the material pass leaves to their
+		twins) */
+		platform_log("material pass: no material for shader %s (type %d), permutation %d%s: its draws keep their "
+			"twins", shader_index != -1 ? world_rt_source_name(shader_index) : "(not a loaded shader)",
+			shader_index != -1 ? world_rt_source_shader_type(shader_index) : -1, (int)permutation,
+			as_model ? ", drawn on a model" : "");
+		world_rt.unevaluated[world_rt.unevaluated_count].shader = shader;
+		world_rt.unevaluated[world_rt.unevaluated_count].permutation = permutation;
+		world_rt.unevaluated[world_rt.unevaluated_count].as_model = as_model;
+		world_rt.unevaluated_count++;
+	}
+	return 0;
+}
+
+unsigned long world_rt_material_of(void const *shader, short permutation)
+{
+	return world_rt_material_find(shader, permutation, 0);
+}
+
+unsigned long world_rt_material_of_model(void const *shader, short permutation)
+{
+	return world_rt_material_find(shader, permutation, 1);
+}
+
+/* the evaluations made since last sent, and every evaluated material's
+animated values at the frame's game time (the draws' own:
+world_rt_source_game_time) */
+static void world_rt_material_evals_frame(void)
+{
+	long index, count = 0;
+
+	if (!world_rt.eval_shaders)
+		return;
+	if (world_rt.eval_count)
+		halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
+	world_rt.eval_count = 0;
+	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	{
+		if (world_rt.eval_shaders[index] == -1)
+			continue;
+		world_rt.eval_frames[count].index = (unsigned int)index;
+		if (world_rt_source_material_frame(world_rt.eval_shaders[index], world_rt_source_game_time(),
+			&world_rt.eval_frames[count]))
+			count++;
+	}
+	halo_world_rt_material_frame(world_rt.eval_frames, (unsigned long)count);
+}
+
 /* a mesh's material's index among the map's (made the first time: its
 record into *made, *new set; -1 none is left) */
 static long world_rt_material(struct world_rt_source_material const *source, struct world_rt_source_map const *lightmap,
@@ -680,6 +848,8 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	key.lightmap = *lightmap;
 	key.alpha_scale[0] = source->alpha_scale[0];
 	key.alpha_scale[1] = source->alpha_scale[1];
+	key.permutation = source->permutation;
+	key.as_model = source->as_model;
 	if (!world_rt.materials)
 	{
 		world_rt.materials = malloc(sizeof(*world_rt.materials) * WORLD_RT_MATERIALS);
@@ -713,6 +883,7 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->orm_map = world_rt_slot(NULL, source->orm_image);
 	made->lightmap = world_rt_slot(lightmap, 0);
 	made->self_illumination = source->self_illumination;
+	world_rt_material_eval_made(index, source);
 	*new_one = 1;
 	return index;
 }
@@ -1058,8 +1229,6 @@ static void world_rt_lamps_made(struct world_rt_definition *entry, short node, s
 
 		/* (an additive transparent part's: what its first map adds, no mask) */
 		int additive = (material->flags & WORLD_RT_MATERIAL_TRANSPARENT) != 0;
-		/* (an energy glow's: WORLD_RT_LAMP_ENERGY_FACTOR) */
-		float emission = additive && world_rt_source_energy(material->shader) ? WORLD_RT_LAMP_ENERGY_FACTOR : 1.0f;
 		/* (... a generic shader's: what its stages add, from its maps) */
 		struct world_rt_source_map glow_maps[4];
 		float glow_transforms[4][4];
@@ -1158,9 +1327,9 @@ static void world_rt_lamps_made(struct world_rt_definition *entry, short node, s
 			continue;
 		}
 		for (channel = 0; channel < 3; channel++)
-			sum[channel] *= emission / (float)count;
+			sum[channel] /= (float)count;
 		luminance = 0.2126f * sum[0] + 0.7152f * sum[1] + 0.0722f * sum[2];
-		if (luminance < WORLD_RT_LAMP_LEAST)
+		if (!(luminance > 0.0f))
 		{
 			free(samples);
 			continue;
@@ -1180,7 +1349,6 @@ static void world_rt_lamps_made(struct world_rt_definition *entry, short node, s
 		lamp->samples = samples;
 		lamp->two_sided = additive && (material->flags & WORLD_RT_MATERIAL_TWO_SIDED) != 0;
 		lamp->additive = additive;
-		lamp->emission = emission;
 		/* (a skinned model's: on its triangle's major node, in that node's
 		space, as its rigid parts are) */
 		if (inverses)
@@ -1253,8 +1421,8 @@ static void world_rt_lamps_placed(struct world_rt_definition const *definition, 
 					radiance[channel] += rgb[channel];
 			}
 			for (channel = 0; channel < 3; channel++)
-				radiance[channel] *= lamp->emission / (float)lamp->sample_count;
-			if (0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2] < WORLD_RT_LAMP_LEAST)
+				radiance[channel] /= (float)lamp->sample_count;
+			if (!(0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2] > 0.0f))
 			{
 				world_rt_staged_counts[1]++;
 				continue;
@@ -1427,7 +1595,6 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		}
 		if (!part.triangle_count)
 			continue;
-		world_rt_lamps_made(entry, node_index, &part, NULL);
 		size = world_rt_blob(&part);
 		id = size ? world_rt_id_take() : 0;
 		if (!id)
@@ -1583,6 +1750,11 @@ static struct world_ao_instance *world_rt_instance_add(long *count, unsigned lon
 
 	if (*count >= WORLD_RT_INSTANCES)
 		return NULL;
+	if (world_rt.instance_objects)
+	{
+		world_rt.instance_objects[*count][0] = world_rt.adding_object;
+		world_rt.instance_objects[*count][1] = world_rt.adding_definition;
+	}
 	instance = &world_rt.instances[(*count)++];
 	memset(instance, 0, sizeof(*instance));
 	instance->mesh = (unsigned int)mesh;
@@ -1636,6 +1808,79 @@ static void world_rt_pose(struct world_rt_definition const *definition, unsigned
 	}
 }
 
+/* the frame's instances' colours (world_rt.h's halo_world_rt_instance_
+colours): for each instance of an object drawn as its own meshes, each
+model material of its model's shaders with the colours a draw of it takes
+for that object now, so that a ray's hit on it evaluates it as drawn */
+static void world_rt_instance_colours(long count)
+{
+	unsigned int *words;
+	long index, entries = 0, room = WORLD_RT_INSTANCE_COLOUR_ENTRIES, shaders[64], material, listed;
+	double game_time = world_rt_source_game_time();
+
+	if (!world_rt.eval_model || !world_rt.instance_objects || !world_rt.eval_shaders)
+		return;
+	if (!world_rt.colour_words)
+		world_rt.colour_words = malloc(sizeof(unsigned int) * (size_t)(2 * WORLD_RT_INSTANCES + 3 * room));
+	words = world_rt.colour_words;
+	if (!words)
+		return;
+	/* (the map's model materials this frame: their indices) */
+	if (!world_rt.model_materials)
+		world_rt.model_materials = malloc(sizeof(*world_rt.model_materials) * WORLD_RT_MATERIALS);
+	if (!world_rt.model_materials)
+		return;
+	world_rt.model_material_count = 0;
+	for (material = 0; material < world_rt.material_count && material < WORLD_RT_MATERIALS; material++)
+	{
+		if (world_rt.eval_model[material] && world_rt.eval_shaders[material] != -1)
+			world_rt.model_materials[world_rt.model_material_count++] = material;
+	}
+	for (index = 0; index < count; index++)
+	{
+		long object = world_rt.instance_objects[index][0], definition = world_rt.instance_objects[index][1];
+		long shader_count, shader, first = entries;
+
+		/* (an object's later node's instance: its first's entries) */
+		if (index > 0 && object != -1 && object == world_rt.instance_objects[index - 1][0])
+		{
+			words[2 * index] = words[2 * index - 2];
+			words[2 * index + 1] = words[2 * index - 1];
+			continue;
+		}
+		shader_count = object != -1 && definition != -1 ?
+			world_rt_source_definition_shaders(definition, shaders, (long)(sizeof(shaders) / sizeof(shaders[0]))) : 0;
+		for (shader = 0; shader < shader_count; shader++)
+		{
+			unsigned int si, cc;
+
+			if (!world_rt_source_model_colours(object, shaders[shader], game_time, &si, &cc))
+				continue;
+			for (listed = 0; listed < world_rt.model_material_count; listed++)
+			{
+				material = world_rt.model_materials[listed];
+				if (world_rt.eval_shaders[material] != shaders[shader])
+					continue;
+				if (entries >= room)
+				{
+					if (!world_rt.colours_full_logged)
+						platform_log("world ao: the ray-traced scene's instances' colours fill their %ld entries: "
+							"the rest of the frame's left out", room);
+					world_rt.colours_full_logged = 1;
+					break;
+				}
+				words[2 * count + 3 * entries] = (unsigned int)material;
+				words[2 * count + 3 * entries + 1] = si;
+				words[2 * count + 3 * entries + 2] = cc;
+				entries++;
+			}
+		}
+		words[2 * index] = (unsigned int)first;
+		words[2 * index + 1] = (unsigned int)(entries - first);
+	}
+	halo_world_rt_instance_colours(words, (unsigned long)(2 * count + 3 * entries));
+}
+
 void world_rt_frame(unsigned long frame)
 {
 	long object_count, object_index, count = 0, pose_count = 0;
@@ -1654,8 +1899,11 @@ void world_rt_frame(unsigned long frame)
 		world_rt.poses = malloc(sizeof(*world_rt.poses) * WORLD_RT_POSES);
 	if (!world_rt.objects)
 		world_rt.objects = malloc(sizeof(*world_rt.objects) * WORLD_RT_OBJECTS);
+	if (!world_rt.instance_objects)
+		world_rt.instance_objects = malloc(sizeof(*world_rt.instance_objects) * WORLD_RT_INSTANCES);
 	if (!world_rt.instances || !world_rt.objects || !world_rt.poses)
 		return;
+	world_rt.adding_object = world_rt.adding_definition = -1;
 	world_rt.lamp_count = 0;
 	world_rt_structure();
 	world_rt_textures_frame();
@@ -1698,10 +1946,13 @@ void world_rt_frame(unsigned long frame)
 		if (kind == WORLD_RT_OBJECT && object->shadowless && lt_lights_pass_on())
 			kind = WORLD_RT_SHADOWLESS;
 		short node_count, node_index, permutation_count;
+		int fixture_lit;
 
 		definition = world_rt_definition(object->definition);
 		if (!definition || definition->node_count <= 0)
 			continue;
+		world_rt.adding_object = object->id;
+		world_rt.adding_definition = definition->drawn ? object->definition : -1;
 		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
 		if (node_count <= 0)
 			continue;
@@ -1784,6 +2035,7 @@ void world_rt_frame(unsigned long frame)
 		}
 		/* (each node's collision mesh of the permutation the object has now:
 		a dead Jackal's shield is off, its frame alone left, #1311) */
+		fixture_lit = dynamic_lights_fixture_lit(object->id);
 		permutation_count = definition->any_permuted ?
 			world_proxies_source_permutations(object->id, world_rt.permutations, WORLD_RT_NODES) : 0;
 		for (node_index = 0; node_index < node_count && node_index < definition->node_count; node_index++)
@@ -1798,11 +2050,17 @@ void world_rt_frame(unsigned long frame)
 				continue;
 			instance = world_rt_instance_add(&count, mesh, owner, kind);
 			if (instance)
+			{
 				world_rt_transform(&world_rt.frames[node_index], instance->transform);
+				/* (a light fixture lit live: its glow's light is its spot,
+				not the light tree's) */
+				if (fixture_lit)
+					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
+			}
 		}
 		/* (its lamps, on their nodes, moved with it; as above, none of a
 		light fixture lit live) */
-		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !dynamic_lights_fixture_lit(object->id))
+		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit)
 		{
 			float transform[3][4];
 			struct world_rt_source_shading shading;
@@ -1816,6 +2074,7 @@ void world_rt_frame(unsigned long frame)
 			}
 		}
 	}
+	world_rt.adding_object = world_rt.adding_definition = -1;
 	/* (as drawn) the first-person weapon and hands as last drawn, their own
 	mask's, on their nodes */
 	if (world_rt.render_geometry)
@@ -1861,6 +2120,8 @@ void world_rt_frame(unsigned long frame)
 	}
 	if (pose_count)
 		halo_world_rt_poses(world_rt.poses, (unsigned long)pose_count);
+	world_rt_material_evals_frame();
+	world_rt_instance_colours(count);
 	halo_world_ao_instances(world_rt.instances, (unsigned long)count);
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -1922,6 +2183,16 @@ void world_rt_map_unloaded(void)
 	free(world_rt.materials);
 	world_rt.materials = NULL;
 	world_rt.material_count = 0;
+	free(world_rt.evals);
+	free(world_rt.eval_shaders);
+	free(world_rt.eval_frames);
+	world_rt.evals = NULL;
+	world_rt.eval_shaders = NULL;
+	world_rt.eval_frames = NULL;
+	world_rt.eval_count = 0;
+	free(world_rt.eval_model);
+	world_rt.eval_model = NULL;
+	world_rt.unevaluated_count = 0;
 	free(world_rt.slots);
 	world_rt.slots = NULL;
 	world_rt.slot_count = 0;

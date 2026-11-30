@@ -610,6 +610,7 @@ struct network_game *network_game_server_get_game(struct network_game_server *se
 #include "mcc_ui_teams.h" /* port: port/linux/game/mcc_ui_teams.c */
 #include "server_team_switch.h" /* port: port/linux/game/server_team_switch.c */
 #include "latency_meter.h" /* port: port/linux/game/latency_meter.c */
+#include "spartan_link.h" /* port: port/linux/game/spartan_link.c */
 #include "touch_postgame.h" /* port: port/linux/game/touch_postgame.c */
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
@@ -1988,7 +1989,9 @@ it showed last frame (opened, it shows the viewer's own player); its player
 menu (below): the player it is for (NONE: none open), the row under whose
 name it opens (from the title's), that name's left, whether Ban was picked
 once, whether the mouse's pointer opened it (which closes it as it goes),
-and the item lit for the controller and keyboard (NONE: none); and the
+whether it opened from the player's Spartan link feed (beside it, not under
+a name: spartan_link.c) and its first row there (from the title's), and
+the item lit for the controller and keyboard (NONE: none); and the
 controller's and keyboard's pick (scoreboard_pad_update): whether it holds
 the scoreboard open (picking a player, the menu open), and the player lit
 (NONE: the first on the page) */
@@ -2001,6 +2004,8 @@ struct scoreboard_view
 	short left;
 	boolean ban_picked;
 	boolean pointer_opened;
+	boolean feed_opened;
+	long feed_first_row;
 	short item;
 	boolean pinned;
 	long picked;
@@ -2251,9 +2256,47 @@ static long scoreboard_menu_first_row(
 	short item_count,
 	long last_row)
 {
+	/* (port: opened from a Spartan link feed: where it was placed beside the
+	feed, scoreboard_menu_feed_place) */
+	if (scoreboard_menu->feed_opened)
+		return scoreboard_menu->feed_first_row;
 	if (scoreboard_menu->row_index + 1 + item_count <= last_row)
 		return scoreboard_menu->row_index + 1;
 	return MAX(scoreboard_menu->row_index - item_count, 0);
+}
+
+/* port: the menu opened from a Spartan link feed, placed by the feed as it
+is drawn this frame (spartan_link_feed_rectangle, in the view's units, as
+the scoreboard's are): its first row clear of the feed, below it where the
+rows above the motion sensor's have room (a feed at the view's top), else
+above it; its left at the feed's, within the view. Where the feed no longer
+shows, where it last was */
+static void scoreboard_menu_feed_place(
+	long local_player_index,
+	short bounds_left,
+	short bounds_right,
+	short top,
+	long line_height,
+	short item_count,
+	long last_row)
+{
+	real_rectangle2d feed;
+	real row_height = line_height * SCOREBOARD_SCALE;
+	long below;
+	long above;
+	real left;
+
+	if (!scoreboard_menu->feed_opened || row_height <= 0.0f ||
+		!spartan_link_feed_rectangle((short)local_player_index, scoreboard_menu->player_index, &feed))
+	{
+		return;
+	}
+	below = (long)ceilf((feed.y1 - top) / row_height);
+	above = (long)floorf((feed.y0 - top) / row_height) - item_count;
+	scoreboard_menu->feed_first_row = below >= 0 && below + item_count <= last_row ? below : MAX(above, 0);
+	left = bounds_left + (feed.x0 - bounds_left) / SCOREBOARD_SCALE;
+	left = MIN(left, bounds_left + (bounds_right - bounds_left) / SCOREBOARD_SCALE - SCOREBOARD_MENU_WIDTH);
+	scoreboard_menu->left = (short)MAX(left, (real)bounds_left);
 }
 
 /* a rectangle of the scoreboard's text (laid out at full size, from left
@@ -2610,6 +2653,7 @@ static short scoreboard_pad_update(
 			view->pinned = TRUE;
 			view->player_index = view->picked;
 			view->pointer_opened = FALSE;
+			view->feed_opened = FALSE;
 			view->ban_picked = FALSE;
 			view->item = 0;
 			return _scoreboard_pad_opened;
@@ -3073,6 +3117,8 @@ static void game_engine_rasterize_scoreboard(
 		scoreboard_menu_items(menu_labels, menu_offered);
 		for (item = 0; item < NUMBER_OF_SCOREBOARD_ITEMS; item++)
 			menu_item_count += menu_offered[item] ? 1 : 0;
+		scoreboard_menu_feed_place(local_player_index, bounds.x0, bounds.x1, top, line_height, menu_item_count,
+			last_row);
 		menu_first_row = scoreboard_menu_first_row(menu_item_count, last_row);
 		if (clicked)
 		{
@@ -3378,6 +3424,7 @@ static void game_engine_rasterize_scoreboard(
 				scoreboard_menu->left = (short)(row_left + SCOREBOARD_PLACE_WIDTH);
 				scoreboard_menu->ban_picked = FALSE;
 				scoreboard_menu->pointer_opened = TRUE;
+				scoreboard_menu->feed_opened = FALSE;
 				scoreboard_menu->item = NONE;
 				scoreboard_menu->picked = entry->player_index;
 				clicked = FALSE;
@@ -3411,6 +3458,51 @@ static void game_engine_rasterize_scoreboard(
 				top,
 				(short)(left + column * (column_width + SCOREBOARD_COLUMN_GAP)),
 				TRUE);
+		}
+	}
+	/* port: the Spartan link's feeds beside the motion sensor
+	(spartan_link.c), each another machine's teammate, picked with the
+	pointer as their names are: the one under it (not under the menu) lit
+	as it draws (spartan_link_feed_point), and their menu opened by it when
+	clicked (scoreboard_menu_feed_place) */
+	if (pointer_state > 0)
+	{
+		long pointed = spartan_link_feed_player_at((short)local_player_index, pointer_x, pointer_y);
+		long feed_clicked = clicked ? spartan_link_feed_player_at((short)local_player_index, click_x, click_y) : NONE;
+		struct player_datum *pointed_player = pointed != NONE ? player_try_and_get(pointed) : NULL;
+		struct player_datum *clicked_player = feed_clicked != NONE ? player_try_and_get(feed_clicked) : NULL;
+		rectangle2d menu_rectangle;
+
+		scoreboard_rectangle(&menu_rectangle, bounds.x0, top, line_height, scoreboard_menu->left,
+			SCOREBOARD_MENU_WIDTH, menu_first_row, menu_item_count);
+		if (!pointed_player || pointed_player->local_player_index != NONE ||
+			(scoreboard_menu->player_index != NONE && scoreboard_point_in(&menu_rectangle, pointer_x, pointer_y)))
+		{
+			pointed = NONE;
+		}
+		spartan_link_feed_point((short)local_player_index, pointed);
+		if (clicked_player && clicked_player->local_player_index == NONE)
+		{
+			scoreboard_menu->player_index = feed_clicked;
+			scoreboard_menu->ban_picked = FALSE;
+			scoreboard_menu->pointer_opened = TRUE;
+			scoreboard_menu->feed_opened = TRUE;
+			scoreboard_menu->feed_first_row = 0;
+			scoreboard_menu->item = NONE;
+			scoreboard_menu->picked = feed_clicked;
+			clicked = FALSE;
+			/* (its items and place, for the menu drawn below) */
+			{
+				short item;
+
+				scoreboard_menu_items(menu_labels, menu_offered);
+				menu_item_count = 0;
+				for (item = 0; item < NUMBER_OF_SCOREBOARD_ITEMS; item++)
+					menu_item_count += menu_offered[item] ? 1 : 0;
+				scoreboard_menu_feed_place(local_player_index, bounds.x0, bounds.x1, top, line_height,
+					menu_item_count, last_row);
+				menu_first_row = scoreboard_menu_first_row(menu_item_count, last_row);
+			}
 		}
 	}
 	/* port: the vote running, then the footer */

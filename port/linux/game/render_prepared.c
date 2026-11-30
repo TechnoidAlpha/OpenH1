@@ -98,7 +98,7 @@ and the game's code it draws through) or to this file's form must make it 2,
 build, so that an update keeps them; the journal's own form is in the key
 too (halo_gpu_journal_form), and a record whose replay does not make its
 draws is made again all the same. */
-#define PREPARED_VERSION 9
+#define PREPARED_VERSION 10
 /* a record's words are its segments, each a structure's own walk: the
 first the map's (its first structure's, with its models, effects and the
 rest), each after it a later structure's (its first frame's world passes:
@@ -277,6 +277,17 @@ static long prepared_stable_tags(void)
 	return count - models;
 }
 
+/* (a model's base map's material maps now: journal_play's) */
+static unsigned long prepared_material_maps(unsigned long tag_index)
+{
+	unsigned int normal_map = 0, orm_map = 0;
+
+	if ((tag_index & 0xffff0000UL) == PREPARED_MODELS_TAG)
+		return 0;
+	mod_materials_maps((long)tag_index, &normal_map, &orm_map);
+	return (normal_map ? HALO_GPU_JOURNAL_NORMAL_MAP : 0) | (orm_map ? HALO_GPU_JOURNAL_ORM_MAP : 0);
+}
+
 static struct halo_gpu_journal_bitmaps const prepared_bitmaps =
 {
 	texture_cache_port_identify,
@@ -284,6 +295,7 @@ static struct halo_gpu_journal_bitmaps const prepared_bitmaps =
 	prepared_panini,
 	prepared_keep,
 	prepared_prefetch,
+	prepared_material_maps,
 };
 
 static boolean prepared_enabled(void)
@@ -339,15 +351,15 @@ static uint64_t prepared_key_models(uint64_t hash)
 	return identity ? xgpu_manifest_hash(&identity, sizeof(identity), hash) : hash;
 }
 
-/* ...and the bitmaps drawn with material maps now (mod_materials_identity:
-none, or which): their models' draws are others, which a record made without
-them (a shipped one) does not hold, so a map with them records its own */
-static uint64_t prepared_key_materials(uint64_t hash)
-{
-	uint32_t identity = (uint32_t)mod_materials_identity();
-
-	return identity ? xgpu_manifest_hash(&identity, sizeof(identity), hash) : hash;
-}
+/* (Not the bitmaps drawn with material maps now, mod_materials_identity:
+the models' draws with them are others, but a record of the map without
+them makes them too, each model draw whose base map has them played again
+with them (the journal's material_maps, journal_play), so that the shipped
+records serve a player with the MCC import's or a mod's material maps.
+Keyed by them, as they once were, every map of such a player was walked as
+it loaded, and each later structure in play, its first switch to it a
+freeze of up to two seconds: its record was its own, which held only the
+structures it had reached.) */
 
 /* the enumeration's label for HALO_RENDER_COVERAGE (xgpu_manifest.h): the
 map, how it is prepared (walked, played back from its record), the
@@ -361,20 +373,31 @@ void prepared_coverage_label(char const *how)
 	xgpu_manifest_coverage_label(label);
 }
 
-/* the settings, backend and GPU a record's draws are derived under now */
-static uint64_t prepared_derivation(void);
-
-unsigned long long render_prepared_derivation(void)
-{
-	return prepared_derivation();
-}
+/* the settings, backend and GPU a record's draws are derived under now,
+with the screen's shape (screen: its width in the game's units), which the
+menus' and the screen's passes are drawn to: a record made on a display of
+another plays as under other settings (its draws are other draws, not other
+pipelines of the same draws) */
+static uint64_t prepared_derivation_at(int32_t screen);
 
 static uint64_t prepared_derivation(void)
 {
+	return prepared_derivation_at((int32_t)halo_screen_width());
+}
+
+/* the settings', backend's and GPU's alone, without the screen's shape: no
+draw's pipeline is made of the screen's size (its targets are, made again
+at the new size: d3d8_device.c's render_targets_evict), so a map loaded
+before the window's size is taken up (a start straight into a map, before
+fullscreen) is not prepared again in play when it is */
+unsigned long long render_prepared_derivation(void)
+{
+	return prepared_derivation_at(0);
+}
+
+static uint64_t prepared_derivation_at(int32_t screen)
+{
 	uint64_t hash = halo_gpu_journal_derivation(XGPU_MANIFEST_HASH_START);
-	/* (the screen's shape, which the menus' and the screen's passes are drawn
-	to: a record made on a display of another plays as under other settings) */
-	int32_t screen = (int32_t)halo_screen_width();
 	short index;
 
 	hash = xgpu_manifest_hash(&screen, sizeof(screen), hash);
@@ -427,8 +450,8 @@ static boolean prepared_choose(boolean mirrors)
 	if (!prepared_enabled())
 		return FALSE;
 	/* (the structure the map starts in: a saved game's may be another) */
-	hash = prepared_key_materials(prepared_key_models(prepared_key(prepared_key_settings(scenario), mirrors,
-		global_structure_bsp_index_get())));
+	hash = prepared_key_models(prepared_key(prepared_key_settings(scenario), mirrors,
+		global_structure_bsp_index_get()));
 	prepared.checksum = cache_files_get_checksum();
 	/* (prepared again in play: from its record, whatever structure it is in) */
 	prepared.again = prepared.played.known && prepared.played.checksum == prepared.checksum &&
@@ -598,6 +621,11 @@ static int prepared_segments_play(unsigned int const *words, unsigned long count
 			if (words[at + 1] & PREPARED_SEGMENT_MIRRORS)
 				SET_FLAG(prepared.mirrored, structure, TRUE);
 		}
+		/* (a later structure's, not loaded now: its buffers' draws read
+		their few vertices elsewhere. The structure loaded's draws, and the
+		models', find their buffers by what holds them, wherever the
+		platform's caches put the geometry, and a buffer there that is not
+		the record's refuses it: d3d8_device.c's journal_stream_place) */
 		halo_gpu_journal_elsewhere(structure != global_structure_bsp_index_get());
 		formed = halo_gpu_journal_replay(words + at + PREPARED_SEGMENT_WORDS, (unsigned int)length, &prepared_bitmaps,
 			&found);

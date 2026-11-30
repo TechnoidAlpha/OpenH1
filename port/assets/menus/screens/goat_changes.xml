@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- GOAT Settings' changes waiting (docs/menu_screens.md, "GOAT Settings"), as its CHANGES (View, while a change
+waits) opens it. The tall layout: each change a row (the row source goat.changes, in the order they were made):
+its setting's label and its new value, as GOAT Settings shows them. A, or a click, on a row lets go of that change
+(back to Settings with the last); X (REVERT ALL) asks, then lets go of them all; Y (SAVE ALL) asks, then saves them
+all as APPLY does; each then back to Settings, on the tab it was on. B goes back to Settings, the changes kept. The
+rows and actions are menu_functions.c's goat_settings.inc. -->
+<screen name="goat_changes" background="tall">
+	<header title="CHANGES" detail="{goat.pending}"/>
+	<table source="goat.changes" style="plate" do="goat changes row" empty="No changes waiting.">
+		<column id="label" label="SETTING" kind="strong" width="236" grow="70"/>
+		<column id="value" label="NEW VALUE" width="150" grow="74" align="right"/>
+	</table>
+	<panel>
+		<heading text="UNSAVED CHANGES" lines="2"/>
+		<text text="A change, selected, is reverted. REVERT ALL undoes them all; SAVE ALL saves them, as APPLY does." lines="8"/>
+	</panel>
+	<buttons>
+		<button key="back" label="BACK"/>
+		<button key="x" label="REVERT ALL" if="goat.changed" do="goat changes revert"/>
+		<button key="y" label="SAVE ALL" side="right" if="goat.changed" do="goat changes save"/>
+		<button key="accept" label="REVERT" side="right" if="goat.changed"/>
+	</buttons>
+</screen>

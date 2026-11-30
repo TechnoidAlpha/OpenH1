@@ -8,8 +8,11 @@ tools/rt2_bench.py replay what the player saw, frame by frame.
 
 The report (F8: report.md and settings.txt) gives the tick (its "Time: N ticks" line) and the player's display
 settings (settings.txt's display.* lines, the ones a recording draws by; the window's, the frame cap's and the
-overlay's left out), passed as their HALO_* settings. --tick or --second instead name the moment by hand; --set
-VAR=value adds a setting. The demo is copied into the recording's folder (a rig path is copied there, a local file
+overlay's left out), written into the run's own config.toml (HALO_CONFIG_FILE, a file in the run's data folder:
+no limit to how many, where the guest's environment keeps only its first 128 entries and a full report's settings
+as HALO_* variables lost some, the light pass's among them). The environment holds only the run's own settings (the
+demo's play, seek and stop, the recording, the frame time, the lighting side). --tick or --second instead name the
+moment by hand; --set VAR=value adds a setting (the environment's: it overrides config.toml). The demo is copied into the recording's folder (a rig path is copied there, a local file
 sent), never played where it lies, so nothing of the player's own install is read but the file.
 
 The game (--build, goat-rig build --release: a play-tester's install is a release, and a demo plays only on a build
@@ -24,6 +27,15 @@ look, the art direction's reference to compare the ray-traced one against (--no-
 the game's art: they stay on the rig. Then name both as Inspector sources ("recording": those paths), classic as B.
 
 Whether the playback was exact: the game's log says so ("parted from the recording" if not), quoted at the end.
+A recording is refused (no meta.json: not a recording to use) when the game's log says a setting was left out of
+its environment, or, with ray-traced lighting on, the log has no line of the light pass (the backend's "vulkan:
+light transport" lines): a play-test recording without the pass the player saw. The settings written are kept as
+the recording's config.toml beside it, and meta.json's "config".
+
+The recording's meta.json names its source (the demo, kept beside it, the tick, the span played: "span", the seek's
+and the stop's seconds, and every setting), so tools/rt2_bench_remake.py makes it again from them when a replay of
+a newer stream version refuses it (<name>-s<stream>). A game build that refuses the demo itself (another build's
+layout) is said so plainly: that moment needs a fresh F8 on a current build.
 """
 
 import argparse
@@ -42,8 +54,14 @@ import rt2_scorecard  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "goat-rig/rt2-bench"
 TICKS_PER_SECOND = 30
+SECONDS = 360  # (a run's limit in real seconds: a safety cap only, debug.demo_stop ends the game; a 4K
+# ray-traced side with the bounce takes over 115 s)
+# (the game's log lines saying it will not play a demo: demo.c's demo_open)
+DEMO_REFUSED = r"does not play|recorded by another build|is not a demo|damaged header|cannot open"
 FPS = 60
 # (display settings a recording does not draw by: the window, the pacing, the overlay, the menus' fade)
+# (the backend's lines when the light pass runs: xgpu_vulkan_lt.c's)
+LIGHT_PASS = "vulkan: light transport"
 NOT_DRAWN = {"display.mode", "display.resolution", "display.window_size", "display.window_scale",
              "display.resolution_scaling", "display.vsync", "display.max_fps", "display.vrr", "display.low_latency",
              "display.refresh_rate", "display.perf_overlay", "display.menu_fade", "display.fullscreen"}
@@ -83,39 +101,81 @@ def graphics_preset_names():
     return re.findall(r'\{\s*"(display\.[a-z0-9_]+)"', block)
 
 
-def display_settings(settings_text):
-    """a report's settings.txt display.* lines as HALO_* settings. The report lists the settings that differ from
-    their defaults; one display.graphics chooses that it does not list was at its default, set (display.graphics
-    "classic" would otherwise choose its classic value: a tester's display.dynamic_lights "enhanced", which the
-    ray-traced lighting needs, beside the classic preset)"""
+def toml_value(kind, value):
+    """a setting's value, unquoted (settings.txt's, or the table's default), as config.toml reads it: text quoted,
+    a real with its point"""
+    if kind == "string":
+        return json.dumps(value)
+    if kind == "real" and re.fullmatch(r"-?\d+", value):
+        return value + ".0"
+    return value
+
+
+def display_config(settings_text):
+    """a report's settings.txt display.* lines as config.toml lines ("key = value" under [display]), the values as
+    settings.txt has them (config.toml's own form). A report lists every setting at its value (#1427); an older one
+    listed only those that differed from their defaults, so one display.graphics chooses that it does not list was
+    at its default, written (display.graphics "classic" would otherwise choose its classic value: a tester's
+    display.dynamic_lights "enhanced", which the ray-traced lighting needs, beside the classic preset)"""
     names = environment_names()
     given = {}
     for line in settings_text.splitlines():
-        match = re.match(r"\s*(display\.[a-z0-9_]+)\s*=\s*(.*?)\s*$", line)
+        match = re.match(r"\s*display\.([a-z0-9_]+)\s*=\s*(.*?)\s*$", line)
         if match:
-            given[match.group(1)] = match.group(2).strip('"')
+            given[f"display.{match.group(1)}"] = match.group(2)
     if "display.graphics" in given:
         for key in graphics_preset_names():
             if key not in given and key in names:
                 given[key] = names[key][3]
-    env, skipped = [], []
+    lines, skipped = [], []
     for key, value in given.items():
-        if key in NOT_DRAWN:
+        if key in NOT_DRAWN or key == "display.ray_traced_lighting":
             continue
         if key not in names:
             skipped.append(key)
             continue
-        name, kind, style, _ = names[key]
-        truth = value.lower() not in ("false", "0", "off", "no", "")
-        if style == "value":
-            env.append(f"{name}={value}")
-        elif style == "set_is_true" and truth or style == "set_is_false" and not truth:
-            env.append(f"{name}=1")
-        elif style.startswith("set_is"):
-            env.append(f"-{name}")
+        # (settings.txt writes text unquoted: config.toml's text is quoted, its other kinds as they are)
+        lines.append(f"{key.split('.', 1)[1]} = {toml_value(names[key][1], value.strip(chr(34)))}")
     if skipped:
-        say(f"demo_to_recording: no setting for {', '.join(skipped)}; left out")
-    return env
+        say(f"demo_to_recording: no setting for {', '.join(skipped)} in this checkout; left out")
+    return ["[display]", *lines] if lines else []
+
+
+def config_from_env(env):
+    """a recording's settings as an older demo_to_recording passed them (the player's display settings as HALO_*
+    variables): (their config.toml lines, the run's own left); for a remake"""
+    by_env = {name: (key, kind, style) for key, (name, kind, style, _) in environment_names().items()
+              if key.startswith("display.")}
+    lines, rest = [], []
+    for item in env:
+        unset = item.startswith("-") and "=" not in item
+        name, _, value = item[1:].partition("=") if unset else item.partition("=")
+        if name not in by_env or name == "HALO_RAY_TRACED_LIGHTING":
+            rest.append(item)
+            continue
+        key, kind, style = by_env[name]
+        if style == "value":
+            text = toml_value(kind, value.strip('"'))
+        else:
+            # (a switch: set is true for set_is_true, false for set_is_false; unset the other)
+            text = "true" if (style == "set_is_true") != unset else "false"
+        lines.append(f"{key.split('.', 1)[1]} = {text}")
+    return (["[display]", *lines] if lines else []), rest
+
+
+def ray_traced_on(settings_text):
+    """whether the report's game had ray-traced lighting on (settings.txt's display.ray_traced_lighting)"""
+    match = re.search(r"^\s*display\.ray_traced_lighting\s*=\s*(\S+)", settings_text, re.M)
+    return bool(match) and match.group(1).strip('"').lower() in ("true", "1", "on", "yes")
+
+
+def config_items(config, folder_name):
+    """the run's settings that give the game config (lines) as its config.toml: goat-rig run's @data file in the
+    run's data folder, named by HALO_CONFIG_FILE ({run:game}: the run's one instance's folder)"""
+    if not config:
+        return []
+    text = "\\n".join(config)
+    return [f"@data/{folder_name}.toml={text}", f"HALO_CONFIG_FILE={{run:game}}/data/{folder_name}.toml"]
 
 
 def main():
@@ -131,7 +191,7 @@ def main():
     parser.add_argument("--build", default="master", help="the game's build (goat-rig build --release)")
     parser.add_argument("--replay", default="master", help="the replay's build that finds the frame")
     parser.add_argument("--size", default="3840x2160")
-    parser.add_argument("--seconds", type=float, default=115, help="the run's limit in real seconds")
+    parser.add_argument("--seconds", type=float, default=SECONDS, help="the run's limit in real seconds")
     parser.add_argument("--no-classic", action="store_true",
                         help="no classic pair (<name>-classic: the menu setting off, the art direction's reference)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
@@ -139,7 +199,8 @@ def main():
 
     host, folder = args.host, f"{REMOTE}/{args.name}"
     report = Path(args.report) if args.report else None
-    env = display_settings((report / "settings.txt").read_text()) if report else []
+    settings_text = (report / "settings.txt").read_text() if report else ""
+    config = display_config(settings_text)
     tick = args.tick
     if tick is None and args.second is None:
         if not report:
@@ -152,7 +213,8 @@ def main():
     who = rt2_clips.owner_playing(host)
     if who:
         raise SystemExit(f"demo_to_recording: {host}'s owner is playing ({who}); not starting")
-    ssh(host, f"rm -rf ~/{folder} ~/{folder}-classic && mkdir -p ~/{folder}")
+    # (only the sides made now begun again: --no-classic keeps a classic pair there)
+    ssh(host, f"rm -rf ~/{folder}" + ("" if args.no_classic else f" ~/{folder}-classic") + f" && mkdir -p ~/{folder}")
     demo_name = Path(args.demo.split(":", 1)[-1]).name
     if ":" in args.demo and not Path(args.demo).exists():
         where, path = args.demo.split(":", 1)
@@ -176,9 +238,8 @@ def main():
     # (a seek lands on the snapshot nearest before its target: at 1 s, by the whole seconds to the target)
     by = int(second - args.before) - 1
     home = ssh(host, "echo $HOME").strip()
-    env = [e for e in env if not e.startswith("HALO_RAY_TRACED_LIGHTING=")]
-    env += [f"HALO_DEMO_PLAY={home}/{folder}/{demo_name}", f"HALO_DEMO_STOP={second + args.after:.2f}",
-            "HALO_RENDER_MARKS=1", f"HALO_FRAME_TIME={1 / FPS:.10f}", rt2_clips.MCC_IMPORT]
+    env = [f"HALO_DEMO_PLAY={home}/{folder}/{demo_name}", f"HALO_DEMO_STOP={second + args.after:.2f}",
+           "HALO_RENDER_MARKS=1", f"HALO_FRAME_TIME={1 / FPS:.10f}", rt2_clips.MCC_IMPORT]
     if by > 0:
         env.append(f"HALO_DEMO_SEEK=1,{by}")
     env += args.set
@@ -186,17 +247,24 @@ def main():
         f"seeking {by} s at 1 s, stopping at {second + args.after:.2f} s, on {host} at {args.size}")
     sha = ssh(host, f"git -C ~/{tree} rev-parse --short HEAD").strip()
     common = {"demo": demo_name, "demo_start_tick": start, "tick": tick, "second": round(second, 2),
-              "build": args.build, "sha": sha, "size": args.size}
+              "span": {"seek_seconds": max(by, 0), "stop_second": round(second + args.after, 2)},
+              "build": args.build, "sha": sha, "size": args.size, "config": config}
     sides = [("ray traced", folder, "1")] + ([] if args.no_classic else [("classic", folder + "-classic", "0")])
+    # (the light pass checked for on the ray-traced side when the player had it on, or no report said)
+    expect_pass = ray_traced_on(settings_text) if report else True
     for lighting, into, switch in sides:
-        record(args, host, home, into, lighting, env + [f"HALO_RAY_TRACED_LIGHTING={switch}"], tick, common)
+        record(args, host, home, into, lighting, [f"HALO_RAY_TRACED_LIGHTING={switch}"] + env, tick, common,
+               config=config, expect_pass=expect_pass and switch == "1")
     return 0
 
 
-def record(args, host, home, folder, lighting, env, tick, common):
-    """one side (the menu setting on or off) played and recorded into folder, its frame found, meta.json written"""
-    ssh(host, f"mkdir -p ~/{folder} && rm -f ~/{folder}/moment.hrpl")
-    env = env + [f"HALO_RENDER_RECORD={home}/{folder}/moment.hrpl"]
+def record(args, host, home, folder, lighting, env, tick, common, config=(), expect_pass=False):
+    """one side (the menu setting on or off) played and recorded into folder (env the run's settings, config the
+    player's as config.toml lines), checked (the module's doc), its frame found, meta.json written"""
+    ssh(host, f"mkdir -p ~/{folder} && rm -f ~/{folder}/moment.hrpl ~/{folder}/meta.json")
+    if config:
+        ssh(host, f"cat > ~/{folder}/config.toml <<'EOF'\n" + "\n".join(config) + "\nEOF\n")
+    env = [f"HALO_RENDER_RECORD={home}/{folder}/moment.hrpl"] + env + config_items(config, "report-settings")
     label = f"d2i-{Path(folder).name}"[:80]
     started = time.monotonic()
     result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "run", label, "--build", args.build,
@@ -206,6 +274,25 @@ def record(args, host, home, folder, lighting, env, tick, common):
         f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}", check=False)
     demo_lines = ssh(host, f"grep -E '^demos: |parted from|refused' ~/{folder}/game.log || true").strip()
     say(demo_lines)
+    refused = [line for line in demo_lines.splitlines() if re.search(DEMO_REFUSED, line)]
+    if refused:
+        raise SystemExit(f"demo_to_recording: the game ({args.build}) REFUSES the demo: {refused[0]}\n"
+                         "No build of today can play it again: this moment needs a fresh F8 from the player on a "
+                         "current build (or the commit the report names built: --build <sha>)")
+    # (a setting the guest's environment had no room for: host_common.c's "... is left out")
+    full = ssh(host, "grep -E -o \"environment is full .*|guest's environment.* is left out\" "
+                     f"~/{folder}/game.log || true", check=False).strip()
+    if full:
+        raise SystemExit(f"demo_to_recording: settings dropped, the recording is not the report's:\n{full}")
+    # (a game that died part way, a lost device: its recording stops short of the moment)
+    fatal = ssh(host, f"grep -m1 -E 'fatal:' ~/{folder}/game.log || true", check=False).strip()
+    if fatal:
+        raise SystemExit(f"demo_to_recording: the {lighting} game stopped: {fatal}")
+    if expect_pass and not ssh(host, f"grep -m1 -F {shlex.quote(LIGHT_PASS)} ~/{folder}/game.log || true",
+                               check=False).strip():
+        raise SystemExit(f"demo_to_recording: the {lighting} game drew no light pass (no \"{LIGHT_PASS}\" line in "
+                         f"{host}:~/{folder}/game.log) though the player had ray-traced lighting on: not the "
+                         "report's picture; check its config.toml beside it")
     if not ssh(host, f"test -s ~/{folder}/moment.hrpl && echo yes", check=False).strip():
         raise SystemExit(f"demo_to_recording: no {lighting} recording made:\n" +
                          "\n".join((result.stdout + result.stderr).strip().splitlines()[-12:]))
@@ -227,9 +314,14 @@ def record(args, host, home, folder, lighting, env, tick, common):
             else:
                 low = middle + 1
         frame = low
+        last_tick = tick_of(frames - 1)
     finally:
         service.close()
-    meta = dict(common, lighting=lighting, frame=frame, frames=frames, settings=env,
+    # (a run that ended before the moment, its limit reached or the game stopped: the recording is short of it)
+    if last_tick < tick:
+        raise SystemExit(f"demo_to_recording: the {lighting} recording stops at tick {last_tick}, before the moment's "
+                         f"{tick} (the run's limit, --seconds {args.seconds:g}, reached?): not the report's moment")
+    meta = dict(common, lighting=lighting, frame=frame, frames=frames, settings=env, config=list(config),
                 parted="parted from" in demo_lines, recorded=time.strftime("%Y-%m-%d %H:%M"))
     size = ssh(host, f"cat > ~/{folder}/meta.json <<'EOF'\n{json.dumps(meta, indent=1)}\nEOF\n"
                f"du -sh ~/{folder}/moment.hrpl | cut -f1").strip()

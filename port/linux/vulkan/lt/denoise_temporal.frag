@@ -177,14 +177,14 @@ void main()
     vec4 raw_texel = texelFetch(raw, pixel, 0);
     vec3 sample_rgb = max(raw_texel.rgb, vec3(0.0));
     vec3 n = unfold(unpackSnorm2x16(words.x));
-    vec3 p = world_point(pixel, uintBitsToFloat(words.z));
+    vec3 p = world_point(pixel, uintBitsToFloat(words.z), words.w);
     // (checking: the guides' motion less the cameras' reprojection, pixels; z 1 where the guides carry motion, 2
     // where not)
     if ((pass.control.y & MOTION_VIEW) != 0)
     {
         uint motion = texelFetch(guides, pixel, 0).w;
         vec2 camera;
-        bool seen = reproject_camera(p, camera);
+        bool seen = reproject_camera(p, words.w, camera);
         // (MOTION_RAW: the motion itself, and z the pixel's distance)
         vec3 off = motion == MOTION_NONE || !seen ? vec3(0.0, 0.0, 2.0) : (pass.control.y & MOTION_RAW) != 0 ?
             vec3(motion_fraction(motion) * vec2(pass.corners.zw - pass.corners.xy), -uintBitsToFloat(words.z)) :
@@ -201,7 +201,8 @@ void main()
 #endif
     // (the specular channel: nothing where the pixel has no specular; the history from where the reflection's virtual
     // point (behind the mirror by the hit's distance) was, by the cameras; the cap from 16 frames (smooth) to 32
-    // (rough: its noise is wider), the guides' roughness, or 0.1 where they have none)
+    // (rough: its noise is wider), the guides' roughness (lt/material.glsl's), or 1 where they have none, as Ray
+    // Reconstruction's guide takes it)
     bool specular = (pass.control.y & SPECULAR) != 0;
     vec3 reprojected = p;
     if (specular)
@@ -209,7 +210,7 @@ void main()
         if (raw_texel.a < 0.0)
             return;
         uint byte = (texelFetch(guides, pixel, 0).z >> 16) & 255u;
-        cap = mix(16.0, 32.0, clamp((byte == 255u ? 0.1 : float(byte) / 255.0) * 2.0, 0.0, 1.0));
+        cap = mix(16.0, 32.0, clamp((byte == 255u ? 1.0 : float(byte) / 255.0) * 2.0, 0.0, 1.0));
         if (raw_texel.a > 0.0)
             reprojected = p + normalize(p - pass.camera[0].xyz) * raw_texel.a;
     }
@@ -218,7 +219,7 @@ void main()
         probe_flags |= 2u;
 #endif
     if ((pass.control.y & HISTORY) != 0 && pass.history.x != 0.0 &&
-        reproject(reprojected, pixel, specular ? MOTION_NONE : texelFetch(guides, pixel, 0).w, at))
+        reproject(reprojected, pixel, specular ? MOTION_NONE : texelFetch(guides, pixel, 0).w, words.w, at))
     {
 #ifdef PROBE
         probe_flags |= 4u;

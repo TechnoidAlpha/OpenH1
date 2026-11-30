@@ -95,6 +95,7 @@ struct text_hires_glyph
 
 #define TEXT_HIRES_FIT_LETTERS 52
 int text_hires_enabled(void); /* port: port/linux/src/text_hires.c */
+int text_hires_fit_enabled(void); /* port: port/linux/src/text_hires.c */
 long text_hires_font(char const *tag_name, float cap_height, short const *letter_widths, float oversample);
 void text_hires_rasterize(long font, unsigned long code);
 int text_hires_glyph(long font, unsigned long code, struct text_hires_glyph *glyph);
@@ -1074,9 +1075,15 @@ the font's own advances, its spaces too, every character as much closer or
 further apart as makes the run's ink as wide as the tag's, on which it is
 laid: the font's own spacing throughout (its kerning too, where it has
 any: Cyborg Interface Gothic has none), and the run where the game puts it,
-in the room it gives it. A run the font cannot draw all of (or longer
-than a run can be) is drawn with each glyph's advance centred on its
-character's, as before. */
+in the room it gives it. With display.high_res_text_fit on, a run the
+font sets much wider than the tag (more than a tenth of the ascent closer
+an advance would take: a digit and Cyborg Interface Gothic's degree sign,
+a whole em with its ink in the middle) has its characters that much closer, then its widest gaps between
+inks made narrower, down to its narrowest, until it fits; what it still
+cannot fit is shared either side of the tag's ink; with it off (the
+default), such a run is laid with no tracking, centred on the tag's. A run
+the font cannot draw all of (or longer than a run can be) is drawn with
+each glyph's advance centred on its character's. */
 static struct
 {
 	long run;
@@ -1096,6 +1103,10 @@ static void hires_text_run_lay_out(
 	real tag_pens[256];
 	real font_pens[256];
 	real advances[256];
+	real inks_left[256];
+	real inks_right[256];
+	real closer[256];
+	real squeezed = 0.0f;
 	real tag_pen = 0.0f;
 	real font_pen = 0.0f;
 	real tag_left = 0.0f;
@@ -1121,6 +1132,9 @@ static void hires_text_run_lay_out(
 		real advance;
 
 		advances[index] = 0.0f;
+		inks_left[index] = 0.0f;
+		inks_right[index] = -1.0f;
+		closer[index] = 0.0f;
 		/* (a character the tag has not is not drawn, and moves nothing) */
 		if (!character)
 		{
@@ -1150,6 +1164,8 @@ static void hires_text_run_lay_out(
 			last = index;
 			tag_right = tag_pen + ink_right;
 			font_right = font_pen + glyph.ink_right;
+			inks_left[index] = font_pen + glyph.ink_left;
+			inks_right[index] = font_pen + glyph.ink_right;
 		}
 		tag_pen += character->character_width;
 		font_pen += advance;
@@ -1160,14 +1176,79 @@ static void hires_text_run_lay_out(
 	last; the run centred on the tag's where that is more than a tenth of
 	the ascent an advance) */
 	tracking = last > first ? ((tag_right - tag_left) - (font_right - font_left)) / (last - first) : 0.0f;
-	if (tracking > font->ascending_height * 0.1f || tracking < -font->ascending_height * 0.1f)
+	if (tracking > font->ascending_height * 0.1f ||
+		(tracking < -font->ascending_height * 0.1f && !text_hires_fit_enabled()))
 		tracking = 0.0f;
+	/* (a run the font sets much wider: closer by the tenth, then its widest
+	gaps narrowed to a level, no lower than its narrowest gap, that takes
+	up the rest; each character moved by the gaps narrowed before it) */
+	else if (tracking < -font->ascending_height * 0.1f)
+	{
+		real excess = (font_right - font_left) - (tag_right - tag_left);
+		real gaps[256];
+		short ends[256];
+		short gap_count = 0;
+		short before = NONE;
+		real narrowest = 0.0f;
+		real widest = 0.0f;
+		real level, low, high;
+		short step;
+
+		tracking = -font->ascending_height * 0.1f;
+		excess += (last - first) * tracking;
+		for (index = first; index <= last; index++)
+		{
+			if (inks_right[index] < inks_left[index])
+				continue;
+			if (before != NONE)
+			{
+				real gap = (inks_left[index] + (index - first) * tracking) -
+					(inks_right[before] + (before - first) * tracking);
+
+				gaps[gap_count] = gap;
+				ends[gap_count] = index;
+				if (gap_count == 0 || gap < narrowest)
+					narrowest = gap;
+				if (gap_count == 0 || gap > widest)
+					widest = gap;
+				gap_count++;
+			}
+			before = index;
+		}
+		narrowest = MAX(narrowest, 0.0f);
+		low = narrowest;
+		high = MAX(widest, narrowest);
+		/* (the level: its gaps' narrowing as near the excess as can be) */
+		for (step = 0; step < 24; step++)
+		{
+			real taken = 0.0f;
+			short gap;
+
+			level = (low + high) * 0.5f;
+			for (gap = 0; gap < gap_count; gap++)
+				taken += MAX(gaps[gap] - level, 0.0f);
+			if (taken > excess)
+				low = level;
+			else
+				high = level;
+		}
+		level = high;
+		for (index = 0; index < gap_count; index++)
+		{
+			real narrowed = MAX(gaps[index] - level, 0.0f);
+			short later;
+
+			squeezed += narrowed;
+			for (later = ends[index]; later < count; later++)
+				closer[later] += narrowed;
+		}
+	}
 	for (index = 0; index < count; index++)
 	{
 		struct font_character *character = font_get_character_by_ascii_code(font, characters[index]);
 		real centred = character ? (character->character_width - advances[index]) * 0.5f : 0.0f;
-		real offset = font_pens[index] + (index - first) * tracking - tag_pens[index] +
-			((tag_left + tag_right) - (font_left + font_right + (last - first) * tracking)) * 0.5f;
+		real offset = font_pens[index] + (index - first) * tracking - closer[index] - tag_pens[index] +
+			((tag_left + tag_right) - (font_left + font_right + (last - first) * tracking - squeezed)) * 0.5f;
 
 		/* (never further from its own place than the font's ascent: a run
 		the font draws much wider or narrower than the tag) */

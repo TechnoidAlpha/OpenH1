@@ -27,6 +27,7 @@ them at their "classic" values while it is on (config_battery_saver_set).
 
 #include <SDL3/SDL.h>
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,7 +224,13 @@ static const struct config_setting config_settings[] =
 		"\"fullscreen\" takes the display (at display.resolution's mode),\n"
 		"\"borderless\" is a window over the whole desktop, \"windowed\" a window\n"
 		"(display.window_size). Empty: display.fullscreen's (true: borderless).\n"
+		"On a Mac with a camera housing, borderless covers the whole screen, the\n"
+		"strip beside the housing too (not a fullscreen Space, which sits below it).\n"
 		"F11 switches to the window and back." },
+	{ "display.monitor", _config_string, "\"main\"", "HALO_MONITOR", _environment_value, _platform_desktop,
+		"The display the window opens on, centered, by its name as Frame Rate & Sync's Display\n"
+		"row lists it (a name two displays share followed by \" (2)\"); \"main\" (or\n"
+		"one not connected) the system's main display." },
 	{ "display.resolution", _config_string, "\"native\"", "HALO_RESOLUTION", _environment_value, _platform_desktop,
 		"What fullscreen and borderless draw at: \"native\", the display's own, or\n"
 		"\"<width>x<height>\" (\"1920x1080\"), 640x480 or more. Fullscreen sets the\n"
@@ -286,9 +293,10 @@ static const struct config_setting config_settings[] =
 		"the display refreshes as each frame is ready, without tearing or vsync's\n"
 		"lag.\n"
 		"\"auto\": on where the system says VRR is active (gamescope: the Steam\n"
-		"Deck, the Steam Frame; a Linux desktop whose display has it on), else\n"
-		"off (Windows says nothing of it: turn it on here). \"off\": never. Not\n"
-		"with battery saver on. Vulkan only (Linux, Windows)." },
+		"Deck, the Steam Frame; a Linux desktop whose display has it on; a Mac\n"
+		"screen with ProMotion or a variable Adaptive-Sync rate), else off\n"
+		"(Windows says nothing of it: turn it on here). \"off\": never. Not\n"
+		"with battery saver on." },
 	{ "display.vrr_cap_margin", _config_integer, "3", "HALO_VRR_CAP_MARGIN", _environment_value, _platform_desktop,
 		"With display.vrr on, how many frames a second under the refresh rate\n"
 		"the game holds its frames (1 to 10), so that they stay inside the\n"
@@ -535,6 +543,14 @@ static const struct config_setting config_settings[] =
 		"port/assets/fonts (Cyborg Interface Gothic, Hack) at the resolution\n"
 		"the game draws at, and the menus' titles from port/assets/titles;\n"
 		"false draws the maps' bitmap fonts and titles." },
+	{ "display.high_res_text_fit", _config_boolean, "false", "HALO_HIGH_RES_TEXT_FIT", _environment_value,
+		_platform_all,
+		"With the high-res text, a run of text the font sets much wider than the\n"
+		"map's font tag (more than a tenth of the font's ascent closer each\n"
+		"character would take) has its characters that much closer, then its\n"
+		"widest gaps between letters narrowed, down to its narrowest, until it\n"
+		"fits the room the game gives it; false (the default) lays such a run\n"
+		"with the font's own spacing, centered, over the space either side." },
 	{ "display.shadow_resolution", _config_integer, GRAPHICS_SHADOW_RESOLUTION, "HALO_SHADOW_RESOLUTION",
 		_environment_value, _platform_all,
 		"The size the objects' shadows are drawn at, in pixels each way: 128 as\n"
@@ -586,6 +602,38 @@ static const struct config_setting config_settings[] =
 		"Settings in the GOAT layout (with display.menu_engine \"new\"): one\n"
 		"screen of tabs, each its rows of Settings' pages, changed in place and\n"
 		"kept with APPLY. Off: Settings' own tabs and pages." },
+	{ "input.menu_repeat_delay", _config_integer, "500", "HALO_MENU_REPEAT_DELAY", _environment_value,
+		_platform_all,
+		"With GOAT H1's menus (display.goat_menus): how long a held stick, or\n"
+		"a held D-pad on the stock-drawn screens, waits, in milliseconds (150\n"
+		"to 2000), before it repeats in the menus. Off, the stock repeats." },
+	{ "input.menu_repeat_speed", _config_integer, "10", "HALO_MENU_REPEAT_SPEED", _environment_value,
+		_platform_all,
+		"With GOAT H1's menus (display.goat_menus): how many times a second a\n"
+		"held stick, or a held D-pad on the stock-drawn screens, repeats after\n"
+		"input.menu_repeat_delay (2 to 30). Off, the stock repeats." },
+	{ "display.safe_area", _config_integer, "100", "HALO_SAFE_AREA", _environment_value, _platform_all,
+		"The part of the screen, in percent of its width and height (85 to 100), that the menus and\n"
+		"the HUD keep inside, for a TV that cuts off its picture's edges\n"
+		"(overscan). 100 (the default) is the whole screen; 90 a TV's usual\n"
+		"safe area." },
+	{ "display.menu_galaxy", _config_string, "\"off\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
+		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
+		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
+		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
+		"ui.map's original bitmap. Other renderers keep it." },
+	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
+		_platform_all,
+		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
+		"point stars this many times as bright, 1.0 (as the original) to 4.0." },
+	{ "display.menu_planet_bump", _config_real, "0.0", "HALO_MENU_PLANET_BUMP", _environment_value,
+		_platform_all,
+		"With display.menu_galaxy: the menu planet's surface relief, from its\n"
+		"own texture's fine detail, 0.0 (none, as the original) to 2.0." },
+	{ "display.menu_pins", _config_string, "\"\"", "HALO_MENU_PINS", _environment_value, _platform_all,
+		"The rows pinned in GOAT Settings (display.goat_menus), its PINNED tab's:\n"
+		"their ids (\"<page>:<key>\") split by spaces, in the order pinned. R3,\n"
+		"or a click on a row's pin mark, pins it or unpins it." },
 	{ "display.menu_language", _config_string, "\"maps\"", "HALO_MENU_LANGUAGE", _environment_value, _platform_all,
 		"The PC menus' language: \"maps\" for the language of the Custom Edition\n"
 		"whose loc.map is in custom_maps (as that edition shows them; English\n"
@@ -636,15 +684,25 @@ static const struct config_setting config_settings[] =
 		"\"spanish\", \"latam_spanish\", \"portuguese\", \"japanese\", \"korean\",\n"
 		"\"chinese\" or \"chinese_simplified\". A line with letters the game's\n"
 		"font cannot draw is shown in English." },
+	{ "display.subtitles_plate", _config_string, "\"standard\"", "HALO_SUBTITLES_PLATE", _environment_value,
+		_platform_all,
+		"The dark plate behind each subtitle: \"standard\" (see-through, as\n"
+		"before), \"solid\" (opaque) or \"none\" (the text and its outline only)." },
 	{ "display.perf_overlay", _config_string, "\"off\"", "HALO_PERF_OVERLAY", _environment_value, _platform_all,
-		"The performance overlay at the bottom right: \"off\"; \"simple\", the\n"
-		"frame rate averaged over half a second, green at 30 and over (the\n"
-		"console's display_framerate draws it too); or \"detailed\", with the\n"
+		"The performance overlay, in display.perf_overlay_corner's corner: \"off\";\n"
+		"\"simple\", the frame rate averaged over half a second, green at 30 and\n"
+		"over (the console's display_framerate draws it too); or \"detailed\", with the\n"
 		"frame's time, the 1% low over the last 10 seconds, and a frame's\n"
 		"milliseconds on the GPU (as the backend measures it), the renderer's\n"
 		"thread, waiting for the display and on the game's thread. An older\n"
 		"version's display.show_fps or display.show_frame_rate = true reads as\n"
 		"\"simple\"." },
+	{ "display.perf_overlay_corner", _config_string, "\"bottom_right\"", "HALO_PERF_OVERLAY_CORNER",
+		_environment_value, _platform_all,
+		"The performance overlay's corner: \"bottom_right\" (the console's\n"
+		"place), \"bottom_left\", \"top_right\" or \"top_left\". The frame rate\n"
+		"sits in the corner and the detailed view's times beside it, toward\n"
+		"the middle." },
 	{ "display.benchmark_pacing", _config_string, "\"uncapped\"", "HALO_BENCHMARK_PACING", _environment_value,
 		_platform_all,
 		"The built-in benchmark's frame pacing (Settings > Video > Frame Rate &\n"
@@ -717,6 +775,13 @@ static const struct config_setting config_settings[] =
 		"size on the display's, so that more detail is kept at a distance at high\n"
 		"resolutions; \"highest\" draws the models \"native\" does, each at its most\n"
 		"detailed level; \"auto\" is \"native\" in VR and \"stock\" on a display." GRAPHICS_CHOOSES },
+	{ "display.safe_graphics_offer", _config_string, "\"off\"", "HALO_SAFE_GRAPHICS_OFFER", _environment_value,
+		_platform_desktop,
+		"After the graphics device was lost (a GPU driver crash, safe_graphics.c):\n"
+		"\"ask\" plays the next session windowed at the default size, at native\n"
+		"resolution, with HDR, the upscaler and anti-aliasing off and 60 FPS, for\n"
+		"that session alone, and the clean start after it asks whether to keep\n"
+		"them; \"off\" (the default) never does." },
 	{ "display.hdr", _config_string, "\"auto\"", "HALO_HDR", _environment_value, _platform_all,
 		"High dynamic range: \"auto\" draws in HDR while the window's display shows\n"
 		"it (an XDR or HDR display: macOS's EDR), \"on\" always (on an SDR display\n"
@@ -790,6 +855,16 @@ static const struct config_setting config_settings[] =
 		"raised to one over it as the frame is shown. 1.0 changes nothing and\n"
 		"costs nothing. Not with HDR on an HDR display (paper white is its\n"
 		"brightness), nor in the VR build." },
+	{ "display.color_filter", _config_string, "\"off\"", "HALO_COLOR_FILTER", _environment_value, _platform_all,
+		"A color-blind correction over the whole picture, the HUD and the menus\n"
+		"with it: \"protan\", \"deutan\" (reds and greens told apart) or \"tritan\"\n"
+		"(blues and yellows), one 3x3 matrix over each pixel's light as the frame\n"
+		"is shown; whites and greys stay. \"off\" changes nothing. Not in the VR\n"
+		"build." },
+	{ "display.color_filter_strength", _config_integer, "100", "HALO_COLOR_FILTER_STRENGTH", _environment_value,
+		_platform_all,
+		"How far display.color_filter shifts the colors, in percent: 0 (none) to\n"
+		"100 (fully)." },
 	{ "display.astc_textures", _config_string, ASTC_TEXTURES_DEFAULT, "HALO_ASTC_TEXTURES", _environment_value,
 		_platform_android | _platform_guest,
 		"The maps' DXT textures on a GPU that cannot sample them (iPhones, most\n"
@@ -856,9 +931,26 @@ static const struct config_setting config_settings[] =
 		"(512 on Windows), doubled up to 2048 each time the device runs dry,\n"
 		"which the log says." },
 	{ "audio.channels", _config_string, "\"auto\"", "HALO_AUDIO_CHANNELS", _environment_value, _platform_desktop,
-		"\"stereo\", \"5.1\" (surround, as the Xbox's Dolby Digital), or \"auto\"\n"
+		"\"stereo\", \"2.1\" (stereo with a subwoofer: the bass below\n"
+		"audio.crossover_hz, else 80 Hz, on it; never \"auto\"'s choice), \"5.1\"\n"
+		"(surround, as the Xbox's Dolby Digital), \"7.1\"\n"
+		"(with audio.speaker_render \"panned\"; 5.1 with \"xbox\"), or \"auto\"\n"
 		"for 5.1 when the sound device has six or more channels (a 5.1 or 7.1\n"
-		"receiver or headset) and stereo otherwise. Read when the game starts." },
+		"receiver or headset), 7.1 on eight when panned, and stereo otherwise.\n"
+		"Read when the game starts." },
+	{ "audio.speaker_render", _config_string, "\"xbox\"", "HALO_AUDIO_SPEAKER_RENDER", _environment_value,
+		_platform_desktop,
+		"On 5.1 and 7.1: \"xbox\" plays the world's sounds from the front and\n"
+		"back pairs of speakers, as the Xbox's Dolby Digital did (5.1 only);\n"
+		"\"panned\" from each sound's direction over every speaker round you,\n"
+		"the center and the sides too (7.1 as well). Read when the game starts." },
+	{ "audio.crossover_hz", _config_real, "0", "HALO_AUDIO_CROSSOVER_HZ", _environment_value, _platform_desktop,
+		"With audio.speaker_render \"panned\" on 5.1 and 7.1: the bass of every\n"
+		"speaker below this many Hz (40 to 200; 80 suits most small speakers)\n"
+		"played by the subwoofer instead, for speakers too small for it where\n"
+		"the receiver does not do so itself; the subwoofer's own limiter keeps\n"
+		"their summed bass under -3 dBFS. 0: off (on audio.channels \"2.1\": 80).\n"
+		"Read when the game starts." },
 	{ "audio.reverb", _config_boolean, "true", "HALO_REVERB", _environment_value, _platform_all,
 		"Reverberate the world's sounds as the place the player is in does (the\n"
 		"maps' sound environments, as the Xbox's I3DL2 reverb did); false keeps\n"
@@ -879,6 +971,10 @@ static const struct config_setting config_settings[] =
 		"any stereo output, speakers or headphones; \"speakers\" panned left and\n"
 		"right. The menus, music and HUD are not placed. On 5.1 the same, on\n"
 		"the front and back pairs of speakers, as the Xbox's Dolby Digital.\n"
+		"\"transaural\" for two speakers 30 degrees either side of you, with\n"
+		"you seated centred between them: the HRTF with each speaker's sound\n"
+		"to the far ear cancelled, so sounds are heard from beyond and behind\n"
+		"the speakers. Moving off centre loses the effect. Stereo only.\n"
 		"The VR mode keeps vr.hrtf." },
 	{ "audio.hrtf_file", _config_string, "\"\"", "HALO_AUDIO_HRTF_FILE", _environment_value, _platform_all,
 		"A SOFA file of measured head-related impulse responses (AES69,\n"
@@ -892,6 +988,35 @@ static const struct config_setting config_settings[] =
 		"images above a sound's own rate through; \"sinc\" with a band-limited low\n"
 		"pass, which keeps them out; \"linear\" between neighbouring samples,\n"
 		"brighter for the aliasing it lets through." },
+	{ "audio.propagation", _config_string, "\"xbox\"", "HALO_AUDIO_PROPAGATION", _environment_value, _platform_all,
+		"How the world's sounds reach you past walls and doors: \"xbox\" as the\n"
+		"Xbox did, muffled whenever one line from the sound to you is blocked;\n"
+		"\"enhanced\" through the level's shape, heard through a doorway from\n"
+		"the doorway, through a thin wall or glass less muffled than through\n"
+		"rock, and fading smoothly as a corner comes between you; \"inhouse\"\n"
+		"(a test) \"enhanced\" with the in-tree\n"
+		"engine's newer parts: the air's absorption over distance, and what\n"
+		"stands in the way graded by the share of the sound it hides." },
+	{ "audio.inhouse_sound_reach", _config_real, "1.0", "HALO_AUDIO_INHOUSE_SOUND_REACH", _environment_value,
+		_platform_all,
+		"How far the world's loud sounds carry in \"inhouse\" (audio.propagation),\n"
+		"1.0 to 4.0 times their own reach: gunfire, explosions and vehicles\n"
+		"heard that much farther off (voices half as much farther), fading and\n"
+		"dulling with the distance rather than stopping. 1.0 is the Xbox's\n"
+		"reach; other modes always keep it." },
+	{ "audio.inhouse_rain_level", _config_real, "0.25", "HALO_AUDIO_INHOUSE_RAIN_LEVEL", _environment_value,
+		_platform_all,
+		"How loud rain is heard in \"inhouse\" (audio.propagation) where the\n"
+		"game's rain falls on the player, 0.0 (none) to 1.0: a soft hiss, and far\n"
+		"sounds' highs a little masked by it. Not under shelter or indoors, nor in\n"
+		"snow; other modes never hear it." },
+	{ "audio.inhouse_prebake", _config_boolean, "false", "HALO_AUDIO_INHOUSE_PREBAKE", _environment_value,
+		_platform_all,
+		"Whether \"inhouse\" (audio.propagation) works out every room's echoes\n"
+		"and the listening points before play, the level's load and each area\n"
+		"change waiting for it (seconds on many cores, up to two minutes on two;\n"
+		"a few milliseconds once kept on disk), rather than while you play, its\n"
+		"sounds estimated until then. Other modes never bake." },
 	{ "audio.listening_mode", _config_string, "\"default\"", "HALO_AUDIO_LISTENING_MODE", _environment_value,
 		_platform_all,
 		"How wide the sound's range of loudness is: \"default\" plays the mix as\n"
@@ -904,6 +1029,9 @@ static const struct config_setting config_settings[] =
 		"voices play whatever this is (audio.voice_volume 0 silences them)." },
 	{ "audio.voice_volume", _config_real, "1.0", "HALO_VOICE_VOLUME", _environment_value, _platform_all,
 		"The volume of the other players' voices (0 to 2)." },
+	{ "audio.menu_sounds", _config_boolean, "true", "HALO_MENU_SOUNDS", _environment_value, _platform_all,
+		"The menus' sounds as a choice moves, is made or goes back (the\n"
+		"Xbox's cursor, forward, back and failure): false plays none." },
 	{ "audio.hit_sounds", _config_boolean, "false", "HALO_HIT_SOUNDS", _environment_value, _platform_all,
 		"Multiplayer: a short beep each time you damage another player, as Halo\n"
 		"PC played one: only for damage the host dealt (none for hitting\n"
@@ -1413,11 +1541,20 @@ static const struct config_setting config_settings[] =
 	{ "input.left_stick_dead_zone", _config_integer, "-1", "HALO_LEFT_STICK_DEAD_ZONE", _environment_value, _platform_all,
 		"How far the controller's left stick moves before it moves the player,\n"
 		"in percent of its travel (0 to 50): lower for finer control, higher for\n"
-		"a worn stick that drifts; -1 for the game's own (27%). On Android, the\n"
-		"touch controls' stick too.", _scope_player },
+		"a worn stick that drifts; -1 for the game's own (27%); -2, STICK TEST,\n"
+		"the stick's tested dead zone (input.left_stick_tested_dead_zone), 24%\n"
+		"before the Stick Test has measured it. On Android, the touch controls'\n"
+		"stick too.", _scope_player },
 	{ "input.right_stick_dead_zone", _config_integer, "-1", "HALO_RIGHT_STICK_DEAD_ZONE", _environment_value, _platform_all,
 		"How far the controller's right stick moves before it turns the view, in\n"
-		"percent of its travel (0 to 50); -1 for the game's own (27%).", _scope_player },
+		"percent of its travel (0 to 50); -1 for the game's own (27%); -2, STICK\n"
+		"TEST, the stick's tested dead zone (27% untested).", _scope_player },
+	{ "input.left_stick_tested_dead_zone", _config_integer, "-1", NULL, _environment_value, _platform_all,
+		"The left stick's own dead zone, in percent (0 to 50), which the Stick\n"
+		"Test keeps from its drift at rest: input.left_stick_dead_zone's -2,\n"
+		"STICK TEST; -1 not tested yet.", _scope_player },
+	{ "input.right_stick_tested_dead_zone", _config_integer, "-1", NULL, _environment_value, _platform_all,
+		"The same for the right stick (input.right_stick_dead_zone's -2).", _scope_player },
 	{ "input.left_stick_outer_dead_zone", _config_integer, "0", "HALO_LEFT_STICK_OUTER_DEAD_ZONE", _environment_value,
 		_platform_all,
 		"How much of the controller's left stick's travel at its rim reads as a\n"
@@ -2654,6 +2791,12 @@ static const struct config_setting config_settings[] =
 	{ "streamer.insults", _config_string, "\"off\"", "HALO_STREAMER_INSULTS", _environment_value, _platform_all,
 		"With streamer.enabled, the insults that are not slurs hidden: \"off\",\n"
 		"\"severe\", \"strong\" (and severe) or \"mild\" (all)." },
+	{ "ui.search_typo_tolerance", _config_boolean, "false", "HALO_SEARCH_TYPO_TOLERANCE", _environment_value,
+		_platform_all,
+		"Settings' search also finds a row by a word typed with a slip\n"
+		"(SENSITIVTY, VSNYC: a letter wrong, missing, added or two swapped; one\n"
+		"in a word of 4 to 7 letters, two in a longer one), after the rows found\n"
+		"without one (port/linux/game/menu_search.c)." },
 	{ "crash_reports.upload", _config_string, "\"ask\"", "HALO_CRASH_REPORTS", _environment_value, _platform_windows,
 		"Send a report of each crash (a minidump and halo.log) to the developers'\n"
 		"Sentry project (port/windows/host/host_crash_win.c): \"yes\" sends them, \"no\"\n"
@@ -2852,6 +2995,11 @@ static const struct config_setting config_settings[] =
 		"An automated test host's co-op game goes on from the host's own co-op\n"
 		"saved game, as co-op HOST's CONTINUE does (debug.network_test_profiles\n"
 		"gives player 1 the profile it is kept in)." },
+	{ "debug.network_test_coop_continue_from", _config_string, "\"\"", "HALO_NETWORK_TEST_COOP_CONTINUE_FROM",
+		_environment_value, _platform_all,
+		"An automated test host's co-op game goes on from a kept checkpoint of its\n"
+		"level, as Choose Mission's CONTINUE FROM... does: \"newest\", or a kept\n"
+		"checkpoint's name (a30_20261129_133012_4512); empty none." },
 	{ "debug.network_test_cue_players", _config_integer, "1", "HALO_NETWORK_TEST_CUE_PLAYERS", _environment_value,
 		_platform_all,
 		"The players debug.network_test_cues waits for." },
@@ -3031,6 +3179,12 @@ static const struct config_setting config_settings[] =
 	{ "debug.update_answer", _config_string, "\"\"", "HALO_UPDATE_ANSWER", _environment_value, _platform_desktop,
 		"The answer to the new version question, for automated tests: \"yes\",\n"
 		"\"no\" or \"never\" (do not ask again, confirmed); empty asks." },
+	{ "debug.safe_graphics_answer", _config_string, "\"\"", "HALO_SAFE_GRAPHICS_ANSWER", _environment_value,
+		_platform_desktop,
+		"The answer to the safe graphics question (after a lost graphics device),\n"
+		"for automated tests: \"keep\" keeps the safe graphics, \"restore\" gives\n"
+		"the player's own back, \"ask\" asks even in a run nobody watches; empty\n"
+		"asks (a run nobody watches leaves it asked again at the next start)." },
 	{ "debug.crash_answer", _config_string, "\"\"", "HALO_CRASH_ANSWER", _environment_value, _platform_all,
 		"The answer to the crash question (the last run closed unexpectedly),\n"
 		"for automated tests: \"yes\" saves its report, \"no\" lets it go, \"ask\"\n"
@@ -3544,6 +3698,11 @@ static const struct config_setting config_settings[] =
 	{ "debug.dynamic_lights_log", _config_boolean, "false", "HALO_DYNAMIC_LIGHTS_LOG", _environment_value, _platform_all,
 		"Log where the first projectile's light is drawn each frame (the\n"
 		"enhanced dynamic lights)." },
+	{ "debug.audio_propagation_key", _config_boolean, "false", "HALO_AUDIO_PROPAGATION_KEY", _environment_value,
+		_platform_all,
+		"Scroll Lock switches audio.propagation between \"xbox\", \"enhanced\" and\n"
+		"\"inhouse\" for the run (not saved), to compare them while playing; the\n"
+		"switch is logged." },
 	{ "debug.doors_pass_light", _config_boolean, "false", "HALO_DOORS_PASS_LIGHT", _environment_value, _platform_all,
 		"Leave the closed doors' portals open to the dynamic lights, as the game\n"
 		"did: a light behind a closed door lights the near side (for comparing)." },
@@ -3834,34 +3993,126 @@ static char *config_read_file(const char *path, size_t *size)
 #endif
 }
 
+/* why the last write failed, as errno had it (0: not known): GOAT Settings
+names the cause (goat_notice.inc's goat_notice_not_saved_help) */
+static int config_write_errno;
+
+int config_write_error(void)
+{
+	return config_write_errno;
+}
+
+/* the settings this start carried over from an older version's file, as
+config_migrate and its kind log them: GOAT Settings names them and why, once
+(goat_settings.inc's goat_notice_migrated): one entry a setting, the first
+change named; past the most kept, a count */
+#define CONFIG_MAXIMUM_MIGRATIONS 8
+static struct
+{
+	char name[64];
+	char why[80];
+} config_migrations[CONFIG_MAXIMUM_MIGRATIONS];
+static int config_migration_count, config_migrations_more;
+
+static void config_note_migration(const char *name, const char *why)
+{
+	int index;
+
+	for (index = 0; index < config_migration_count; index++)
+	{
+		if (!strcmp(config_migrations[index].name, name))
+			return;
+	}
+	if (config_migration_count >= CONFIG_MAXIMUM_MIGRATIONS)
+	{
+		config_migrations_more++;
+		return;
+	}
+	snprintf(config_migrations[config_migration_count].name, sizeof(config_migrations[0].name), "%s", name);
+	snprintf(config_migrations[config_migration_count].why, sizeof(config_migrations[0].why), "%s", why);
+	config_migration_count++;
+}
+
+int config_migrations_total(void)
+{
+	return config_migration_count + config_migrations_more;
+}
+
+int config_migration(int index, const char **name, const char **why)
+{
+	if (index < 0 || index >= config_migration_count)
+		return 0;
+	*name = config_migrations[index].name;
+	*why = config_migrations[index].why;
+	return 1;
+}
+
+/* the whole file goes to "<path>.new", which is renamed over the old one
+once it is complete: a write cut short (a full disk, a crash, a lost power)
+leaves the last good file, not part of one (browser_favorites.c's file_write
+does the same) */
 static int config_write_file(const char *path, const char *text)
 {
-#ifdef HALO_GUEST
-	FILE *file = fopen(path, "wb");
+	char temporary[1104];
 	int written;
+#ifdef HALO_GUEST
+	FILE *file;
+#endif
 
+	config_write_errno = 0;
+	errno = 0;
+	if (snprintf(temporary, sizeof(temporary), "%s.new", path) >= (int)sizeof(temporary))
+	{
+		config_write_errno = ENAMETOOLONG;
+		return 0;
+	}
+#ifdef HALO_GUEST
+	file = fopen(temporary, "wb");
 	if (!file)
+	{
+		config_write_errno = errno;
 		return 0;
+	}
 	written = fwrite(text, 1, strlen(text), file) == strlen(text);
-	if (fclose(file) != 0 || !written)
-		return 0;
+	if (!written)
+		config_write_errno = errno;
+	if (fclose(file) != 0 && written)
+	{
+		config_write_errno = errno;
+		written = 0;
+	}
 #if !defined(HALO_ANDROID) && !defined(HALO_IOS)
-	/* (a dedicated server's holds its passwords: its user's to read alone;
-	the apps have none: server_mode.h's HALO_SERVER_BUILD) */
-	if (config_server_mode)
-		posix_server_private_file(path);
+	/* (a dedicated server's holds its passwords: its user's to read alone,
+	before it takes the file's name; the apps have none: server_mode.h's
+	HALO_SERVER_BUILD) */
+	if (written && config_server_mode)
+		posix_server_private_file(temporary);
 #endif
-	return 1;
-#elif !defined(HALO_ANDROID)
-	/* (a dedicated server's holds its passwords: its user's to read alone) */
-	if (!SDL_SaveFile(path, text, strlen(text)))
-		return 0;
-	if (config_server_mode)
-		posix_server_private_file(path);
-	return 1;
+	if (written && rename(temporary, path) != 0)
+	{
+		config_write_errno = errno;
+		written = 0;
+	}
+	if (!written)
+		remove(temporary);
 #else
-	return SDL_SaveFile(path, text, strlen(text));
+	written = SDL_SaveFile(temporary, text, strlen(text));
+	if (!written)
+		config_write_errno = errno;
+#if !defined(HALO_ANDROID)
+	/* (a dedicated server's holds its passwords: its user's to read alone) */
+	if (written && config_server_mode)
+		posix_server_private_file(temporary);
 #endif
+	if (written && !SDL_RenamePath(temporary, path))
+	{
+		config_write_errno = errno;
+		written = 0;
+	}
+	if (!written)
+		SDL_RemovePath(temporary);
+#endif
+	return written;
 }
 
 /* in the file's head: a setting the player has not set is written
@@ -4208,6 +4459,7 @@ static char *config_migrate(const char *text, toml_datum_t table)
 		result = updated;
 		platform_log("settings: %s = %s was an older version's default: now this version's, %s", name, old,
 			config_default_of(&config_settings[setting]));
+		config_note_migration(name, "an older version's default, now this version's");
 	}
 	return result;
 }
@@ -4362,8 +4614,11 @@ static char *config_migrate_mouse(const char *text, toml_datum_t table)
 	config_real_text(old_horizontal * CONFIG_MOUSE_FROM_OLD, value, sizeof(value));
 	result = config_replace_setting(text, &config_settings[horizontal_index], horizontal_set ? value : NULL);
 	if (result && horizontal_set)
+	{
 		platform_log("settings: input.mouse_sensitivity %g is now %s, on CS2's scale (the same turn)", old_horizontal,
 			value);
+		config_note_migration("input.mouse_sensitivity", "now on CS2's scale (the same turn)");
+	}
 	config_real_text(old_vertical / old_horizontal, value, sizeof(value));
 	updated = config_replace_setting(result ? result : text, &config_settings[vertical_index],
 		vertical_set ? value : NULL);
@@ -4372,8 +4627,11 @@ static char *config_migrate_mouse(const char *text, toml_datum_t table)
 		free(result);
 		result = updated;
 		if (vertical_set)
+		{
 			platform_log("settings: input.mouse_vertical_sensitivity %g is now %s, times input.mouse_sensitivity",
 				old_vertical, value);
+			config_note_migration("input.mouse_vertical_sensitivity", "now a share of MOUSE SENSITIVITY (the same turn)");
+		}
 	}
 	return result;
 }
@@ -4427,6 +4685,12 @@ static char *config_migrate_words(const char *text, toml_datum_t table)
 		free(result);
 		result = updated;
 		platform_log("settings: %s = \"%s\" is an older version's: now \"%s\"", name, old, word);
+		{
+			char why[80];
+
+			snprintf(why, sizeof(why), "was \"%s\", now \"%s\"", old, word);
+			config_note_migration(name, why);
+		}
 	}
 	return result;
 }
@@ -4488,8 +4752,11 @@ static char *config_migrate_retired(const char *text)
 			if (!out.buffer)
 				continue;
 			if (!commented)
+			{
 				platform_log("settings: %s is an older version's setting, gone from this one: taken out of the file",
 					name);
+				config_note_migration(name, "gone from this version, taken out");
+			}
 			free(result);
 			result = out.buffer;
 		}
@@ -4537,13 +4804,19 @@ static char *config_migrate_supersampling(const char *text, toml_datum_t table)
 		}
 	}
 	if (result)
+	{
 		platform_log("settings: display.anti_aliasing = \"%s\" is an older version's: now \"off\", with "
 			"display.supersampling = %s", datum.u.s, asked >= 2.0 ? "as it was" : "2.0");
+		config_note_migration("display.anti_aliasing", "its supersampling moved to SUPERSAMPLING");
+	}
 #else
 	result = config_replace_setting(text, &config_settings[anti_aliasing], "\"off\"");
 	if (result)
+	{
 		platform_log("settings: display.anti_aliasing = \"%s\" is an older version's, which drew none here: now "
 			"\"off\"", datum.u.s);
+		config_note_migration("display.anti_aliasing", "an older value that drew nothing here, now OFF");
+	}
 #endif
 	return result;
 }
@@ -4575,8 +4848,17 @@ static char *config_migrate_frame_rate(const char *text, toml_datum_t table)
 	result = config_replace_setting(completed ? completed : text, &config_settings[overlay], "\"simple\"");
 	free(completed);
 	if (result)
+	{
 		platform_log("settings: the frame rate counter's setting is an older version's: now display.perf_overlay = "
 			"\"simple\"");
+		for (index = 0; index < sizeof(old_names) / sizeof(old_names[0]); index++)
+		{
+			toml_datum_t datum = toml_seek(table, old_names[index]);
+
+			if (datum.type == TOML_BOOLEAN && datum.u.boolean)
+				config_note_migration(old_names[index], "now PERFORMANCE OVERLAY, SIMPLE");
+		}
+	}
 	return result;
 }
 
@@ -5456,6 +5738,7 @@ static const struct
 	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
 	{ "display.temporal_aa", { "off", "fsr", "dlss", "metalfx", NULL }, "off" },
+	{ "display.safe_graphics_offer", { "ask", "off", NULL }, "off" },
 	{ "display.shadows", { "classic", "ray_traced", NULL }, "classic" },
 	{ "debug.rt_render_geometry", { "auto", "on", "off", NULL }, "auto" },
 	{ "display.ray_tracing", { "auto", "on", "off", NULL }, "off" },
@@ -5479,11 +5762,15 @@ static const struct
 	{ "display.chat_style", { "colors", "white", NULL }, NULL },
 	{ "display.subtitles_language", { "game", "english", "french", "german", "italian", "spanish", "latam_spanish",
 		"portuguese", "japanese", "korean", "chinese", "chinese_simplified", NULL }, "game" },
+	{ "display.color_filter", { "off", "protan", "deutan", "tritan", NULL }, "off" },
+	{ "display.subtitles_plate", { "standard", "solid", "none", NULL }, "standard" },
 	{ "display.shield_glow_intensity", { "default", "light_show", NULL }, NULL },
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
-	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
+	{ "audio.propagation", { "xbox", "enhanced", "inhouse", NULL }, NULL },
+	{ "audio.spatial", { "auto", "headphones", "speakers", "transaural", NULL }, "auto" },
+	{ "audio.speaker_render", { "xbox", "panned", NULL }, "xbox" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
 	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },
 	{ "audio.voice_chat", { "push_to_talk", "open_mic", "off", NULL }, NULL },
@@ -7228,6 +7515,14 @@ int config_player_has(int local_player, const char *name)
 	return slot >= 0 && config_profile_find(&config_profiles[slot], index) != NULL;
 }
 
+int config_is_set(const char *name)
+{
+	long index = config_setting_index(name);
+
+	config_ensure_loaded();
+	return index >= 0 && config_set[index];
+}
+
 int config_pinned_by_environment(const char *name)
 {
 	long index = config_setting_index(name);
@@ -7493,6 +7788,30 @@ int halo_fresh_memory_fill(void)
 long config_integer(const char *name)
 {
 	return config_read(name, _config_integer)->integer;
+}
+
+int menu_repeat_milliseconds(unsigned long *first, unsigned long *every)
+{
+	long delay = config_integer("input.menu_repeat_delay");
+	long speed = config_integer("input.menu_repeat_speed");
+
+	/* (GOAT H1's menus off: the stock repeats, the caller's own) */
+	if (!config_boolean("display.goat_menus"))
+	{
+		*first = *every = 0;
+		return 0;
+	}
+	if (delay < 150)
+		delay = 150;
+	if (delay > 2000)
+		delay = 2000;
+	if (speed < 2)
+		speed = 2;
+	if (speed > 30)
+		speed = 30;
+	*first = (unsigned long)delay;
+	*every = (unsigned long)(1000 / speed);
+	return 1;
 }
 
 unsigned long network_client_timeout_milliseconds(void)

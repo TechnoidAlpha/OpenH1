@@ -20,6 +20,10 @@ motion, xgpu_vulkan_fsr.c):
   display.temporal_aa_sharpness is above 0 (xgpu_metal_pipeline.m's
   xgpu_temporal_rcas, ported to MSL from the SDK's FsrRcasF as the Vulkan
   FSR runs it: the same constant, before the tone map; 0 the plain copy).
+  RCAS is drawn with the depth the destination was last drawn with (the
+  HUD's) attached, untouched, and the stream sets its own targets again only
+  as it draws next (xgpu_metal_stream.m), so RCAS, the tone map and the HUD
+  are one render pass, the destination not stored and loaded between them.
   The exposure is fixed at 1 (a 1x1 R16Float of 1), as FSR's. Each
   window (split screen's four) has a scaler and history of its own, made
   again as its sizes or formats change: off the render thread (a scaler
@@ -92,6 +96,11 @@ struct metalfx_fit
 	MTLPixelFormat color, depth, output;
 	NSUInteger input_width, input_height, output_width, output_height;
 	BOOL reactive;
+	/* (display.dynamic_resolution) made for any input up to its own, the
+	input's content given each frame: its scales of the output over the
+	input's content, the least and the most */
+	BOOL dynamic;
+	float content_min_scale, content_max_scale;
 };
 
 /* a window's scaler, what it was made for, its output, and its inputs'
@@ -162,6 +171,9 @@ static int functions_make(void)
 	return 1;
 }
 
+#define WRITE_ALL (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE | XGPU_WRITE_ALPHA)
+#define WRITE_COLOR (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE)
+
 static void pipeline_describe(int function, uint8_t format, uint8_t mask, struct xgpu_metal_pipeline *pipeline)
 {
 	memset(pipeline, 0, sizeof(*pipeline));
@@ -172,8 +184,13 @@ static void pipeline_describe(int function, uint8_t format, uint8_t mask, struct
 	pipeline->samples = 1;
 }
 
-#define WRITE_ALL (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE | XGPU_WRITE_ALPHA)
-#define WRITE_COLOR (XGPU_WRITE_RED | XGPU_WRITE_GREEN | XGPU_WRITE_BLUE)
+/* (RCAS's pipeline in a pass with a depth attached, which it neither tests
+nor writes: the pass the HUD goes on drawing in) */
+static void rcas_describe(uint8_t format, uint8_t depth_format, struct xgpu_metal_pipeline *pipeline)
+{
+	pipeline_describe(FUNCTION_RCAS, format, WRITE_ALL, pipeline);
+	pipeline->depth_format = depth_format;
+}
 
 int xgpu_metal_motion_prepare(uint8_t view_format)
 {
@@ -203,25 +220,26 @@ int xgpu_metal_motion_prepare(uint8_t view_format)
 			xgpu_metal_prepare(&pipeline);
 			pipeline_describe(FUNCTION_RCAS, formats[index], WRITE_ALL, &pipeline);
 			xgpu_metal_prepare(&pipeline);
+			/* (with the HUD's depth attached: xgpu_metal_metalfx_frame's) */
+			rcas_describe(formats[index], XGPU_METAL_FORMAT_D24S8, &pipeline);
+			xgpu_metal_prepare(&pipeline);
 		}
 	}
 	return 1;
 }
 
-/* a function's triangle over the rectangle into a texture, reading two */
-static void pass_draw(int function, uint32_t into, uint8_t format, uint8_t mask, const int32_t rectangle[4],
-	uint32_t texture0, uint32_t texture1, const struct xgpu_metal_motion_uniforms *uniforms)
+/* a function's triangle over the rectangle into a texture (with a depth
+attached, untouched: 0 none), reading two */
+static void pass_draw_with(const struct xgpu_metal_pipeline *described, uint32_t into, uint32_t depth,
+	const int32_t rectangle[4], uint32_t texture0, uint32_t texture1, const struct xgpu_metal_motion_uniforms *uniforms)
 {
-	struct xgpu_metal_pipeline pipeline;
+	struct xgpu_metal_pipeline pipeline = *described;
 	struct xgpu_metal_dynamic_state dynamic;
 	struct xgpu_metal_sampler sampler;
 	uint32_t stage, kind;
 
-	if (!functions_make())
-		return;
 	kind = xgpu_metal_pass_kind(XGPU_METAL_PASS_TEMPORAL);
-	xgpu_metal_set_targets(into, 0, 0, 0, 0);
-	pipeline_describe(function, format, mask, &pipeline);
+	xgpu_metal_set_targets(into, 0, 0, depth, 0);
 	xgpu_metal_set_pipeline(&pipeline);
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -241,6 +259,22 @@ static void pass_draw(int function, uint32_t into, uint8_t format, uint8_t mask,
 	xgpu_metal_draw(XGPU_METAL_PRIMITIVE_TRIANGLES, 3, 0, 0, (struct xgpu_metal_source){ XGPU_METAL_SOURCE_NONE, 0, 0, 0 });
 	xgpu_metal_pass_kind(kind);
 }
+
+static void pass_draw(int function, uint32_t into, uint8_t format, uint8_t mask, const int32_t rectangle[4],
+	uint32_t texture0, uint32_t texture1, const struct xgpu_metal_motion_uniforms *uniforms)
+{
+	struct xgpu_metal_pipeline pipeline;
+
+	if (!functions_make())
+		return;
+	pipeline_describe(function, format, mask, &pipeline);
+	pass_draw_with(&pipeline, into, 0, rectangle, texture0, texture1, uniforms);
+}
+
+#ifdef XGPU_METAL_METALFX
+static void place_into(uint32_t output, uint32_t destination, uint32_t depth, const int32_t rectangle[4],
+	float sharpness);
+#endif
 
 void xgpu_metal_motion_resolve(uint32_t into, uint32_t objects, uint32_t depth, const int32_t rectangle[4],
 	const struct xgpu_metal_motion_uniforms *uniforms)
@@ -384,7 +418,24 @@ static BOOL fit_same(const struct metalfx_fit *a, const struct metalfx_fit *b)
 {
 	return a->color == b->color && a->depth == b->depth && a->output == b->output &&
 		a->input_width == b->input_width && a->input_height == b->input_height &&
-		a->output_width == b->output_width && a->output_height == b->output_height && a->reactive == b->reactive;
+		a->output_width == b->output_width && a->output_height == b->output_height && a->reactive == b->reactive &&
+		a->dynamic == b->dynamic;
+}
+
+/* the scales of the output over the input's content a scaler of dynamic
+resolution can be made for on this device (0: none) */
+static void content_scales(float *least, float *most)
+{
+	id<MTLDevice> device = xgpu_metal_device();
+
+	*least = *most = 0.0f;
+	if (@available(macOS 14.0, iOS 17.0, *))
+	{
+		*least = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+		*most = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+	}
+	if (!(*least > 0.0f) || !(*most >= *least))
+		*least = *most = 0.0f;
 }
 
 /* a scaler made for a fit, off the render thread, handed to the window's
@@ -410,6 +461,12 @@ static void scaler_make(struct metalfx_window *entry, struct metalfx_fit fit)
 		descriptor.outputWidth = fit.output_width;
 		descriptor.outputHeight = fit.output_height;
 		descriptor.autoExposureEnabled = NO;
+		if (fit.dynamic)
+		{
+			descriptor.inputContentPropertiesEnabled = YES;
+			descriptor.inputContentMinScale = fit.content_min_scale;
+			descriptor.inputContentMaxScale = fit.content_max_scale;
+		}
 		if (fit.reactive)
 		{
 			descriptor.reactiveMaskTextureEnabled = YES;
@@ -417,9 +474,10 @@ static void scaler_make(struct metalfx_window *entry, struct metalfx_fit fit)
 		}
 		scaler = [descriptor newTemporalScalerWithDevice:xgpu_metal_device()];
 		if (scaler)
-			host_logf(HOST_LOG_INFO, "metal: MetalFX's temporal scaler (%lux%lu to %lux%lu) made in %.0f ms",
+			host_logf(HOST_LOG_INFO, "metal: MetalFX's temporal scaler (%lux%lu to %lux%lu%s) made in %.0f ms",
 				(unsigned long)fit.input_width, (unsigned long)fit.input_height, (unsigned long)fit.output_width,
-				(unsigned long)fit.output_height, (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
+				(unsigned long)fit.output_height, fit.dynamic ? ", any input up to it: dynamic resolution" : "",
+				(CFAbsoluteTimeGetCurrent() - started) * 1000.0);
 		os_unfair_lock_lock(&temporal.lock);
 		entry->made = scaler;
 		entry->made_done = YES;
@@ -505,14 +563,21 @@ static BOOL scaler_fit(struct metalfx_window *entry, const struct metalfx_fit *f
 /* an input as MetalFX reads it: the texture itself where the window is at
 its origin and of its size, else the window copied into one of that size */
 static id<MTLTexture> input_place(struct metalfx_window *entry, int which, id<MTLTexture> texture, const int32_t source[4],
-	id<MTLBlitCommandEncoder> *blit, id<MTLCommandBuffer> buffer)
+	id<MTLBlitCommandEncoder> *blit, id<MTLCommandBuffer> buffer, NSUInteger input_width, NSUInteger input_height)
 {
 	NSUInteger width = (NSUInteger)(source[2] - source[0]), height = (NSUInteger)(source[3] - source[1]);
 
-	if (!source[0] && !source[1] && texture.width == width && texture.height == height)
+	/* (the scaler's input's size: the window's, or with dynamic resolution
+	the most it is made for, the window's content at its top left: a
+	texture as large as the content and no larger than that is read as it
+	is, MetalFX reading the content's region alone) */
+	if (!source[0] && !source[1] && ((texture.width == input_width && texture.height == input_height) ||
+		(entry->fit.dynamic && texture.width >= width && texture.height >= height && texture.width <= input_width &&
+			texture.height <= input_height)))
 		return texture;
-	if (!entry->inputs[which] || entry->inputs[which].pixelFormat != texture.pixelFormat)
-		entry->inputs[which] = texture_make(texture.pixelFormat, width, height, MTLTextureUsageShaderRead);
+	if (!entry->inputs[which] || entry->inputs[which].pixelFormat != texture.pixelFormat ||
+		entry->inputs[which].width != input_width || entry->inputs[which].height != input_height)
+		entry->inputs[which] = texture_make(texture.pixelFormat, input_width, input_height, MTLTextureUsageShaderRead);
 	if (!entry->inputs[which])
 		return nil;
 	if (!*blit)
@@ -588,7 +653,7 @@ static int upscale_spatial(struct metalfx_window *entry, const struct xgpu_metal
 	buffer = xgpu_metal_outside_passes();
 	xgpu_metal_texture_encoded(frame->color, 0);
 	xgpu_metal_texture_encoded(entry->output, 1);
-	input = input_place(entry, 0, color, source, &blit, buffer);
+	input = input_place(entry, 0, color, source, &blit, buffer, fit.input_width, fit.input_height);
 	if (blit)
 		[blit endEncoding];
 	if (!input)
@@ -602,7 +667,7 @@ static int upscale_spatial(struct metalfx_window *entry, const struct xgpu_metal
 	entry->spatial.inputContentHeight = fit.input_height;
 	[entry->spatial encodeToCommandBuffer:buffer];
 	xgpu_metal_pass_kind(kind);
-	xgpu_metal_metalfx_place(entry->output, frame->destination, place, frame->sharpness);
+	place_into(entry->output, frame->destination, frame->destination_depth, place, frame->sharpness);
 	return 1;
 }
 
@@ -649,6 +714,50 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 	fit.output_width = output_width;
 	fit.output_height = output_height;
 	fit.reactive = reactive != nil;
+	/* (display.dynamic_resolution: the scaler made for the largest input
+	the window has had at this output, which a smaller one is the content
+	of, at its top left: a new render scale makes no new scaler, its history
+	kept, where each had cost one, 100 to 300 ms off the render thread with
+	the view stretched meanwhile and its history begun again; a larger
+	input than it was made for, one past its scales, makes one) */
+	fit.dynamic = NO;
+	fit.content_min_scale = fit.content_max_scale = 0.0f;
+	if (!spatial && input_width <= output_width && input_height <= output_height)
+	{
+		static float least = -1.0f, most;
+
+		if (least < 0.0f)
+			content_scales(&least, &most);
+		if (most > 0.0f)
+		{
+			struct metalfx_fit *had = entry->making ? &entry->asked : &entry->fit;
+			NSUInteger width = input_width, height = input_height;
+			float scale;
+
+			if ((entry->scaler || entry->making) && had->dynamic && had->color == fit.color &&
+				had->depth == fit.depth && had->output == fit.output && had->reactive == fit.reactive &&
+				had->output_width == output_width && had->output_height == output_height &&
+				had->input_width >= width && had->input_height >= height)
+			{
+				width = had->input_width;
+				height = had->input_height;
+			}
+			/* (the output over the input it is made for, and over this
+			content, within the device's scales) */
+			/* (the lesser of its two: MetalFX checks each against the
+			least, and the content's each against the most) */
+			scale = fminf((float)output_width / (float)width, (float)output_height / (float)height) * 0.999f;
+			if (scale >= least && (float)output_width / (float)input_width <= most &&
+				(float)output_height / (float)input_height <= most)
+			{
+				fit.dynamic = YES;
+				fit.input_width = width;
+				fit.input_height = height;
+				fit.content_min_scale = scale;
+				fit.content_max_scale = most;
+			}
+		}
+	}
 	if (spatial ? !upscale_spatial(entry, frame, color, destination) : !scaler_fit(entry, &fit))
 	{
 		/* (while it is made, or where the spatial scaler cannot be: the
@@ -682,10 +791,11 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 	if (reactive)
 		xgpu_metal_texture_encoded(entry->reactive, 0);
 	xgpu_metal_texture_encoded(entry->output, 1);
-	inputs[0] = input_place(entry, 0, color, source, &blit, buffer);
-	inputs[1] = input_place(entry, 1, depth, source, &blit, buffer);
-	inputs[2] = input_place(entry, 2, motion, source, &blit, buffer);
-	inputs[3] = reactive ? input_place(entry, 3, reactive, source, &blit, buffer) : nil;
+	inputs[0] = input_place(entry, 0, color, source, &blit, buffer, entry->fit.input_width, entry->fit.input_height);
+	inputs[1] = input_place(entry, 1, depth, source, &blit, buffer, entry->fit.input_width, entry->fit.input_height);
+	inputs[2] = input_place(entry, 2, motion, source, &blit, buffer, entry->fit.input_width, entry->fit.input_height);
+	inputs[3] = reactive ? input_place(entry, 3, reactive, source, &blit, buffer, entry->fit.input_width,
+		entry->fit.input_height) : nil;
 	if (blit)
 		[blit endEncoding];
 	blit = nil;
@@ -741,7 +851,7 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 	}
 	xgpu_metal_pass_kind(kind);
 	/* (the output into the destination's window) */
-	xgpu_metal_metalfx_place(entry->output, frame->destination, place, frame->sharpness);
+	place_into(entry->output, frame->destination, frame->destination_depth, place, frame->sharpness);
 	return 1;
 }
 #endif
@@ -749,6 +859,21 @@ static int upscale(const struct xgpu_metal_metalfx_frame *frame)
 void xgpu_metal_metalfx_place(uint32_t output, uint32_t destination, const int32_t rectangle[4], float sharpness)
 {
 #ifdef XGPU_METAL_METALFX
+	place_into(output, destination, 0, rectangle, sharpness);
+#else
+	(void)output;
+	(void)destination;
+	(void)rectangle;
+	(void)sharpness;
+#endif
+}
+
+#ifdef XGPU_METAL_METALFX
+/* (xgpu_metal_metalfx_place's, RCAS drawn with depth attached where its
+pipeline for it is made: 0 none) */
+static void place_into(uint32_t output, uint32_t destination, uint32_t depth, const int32_t rectangle[4],
+	float sharpness)
+{
 	id<MTLTexture> from = xgpu_metal_texture(output), into = xgpu_metal_texture(destination);
 	id<MTLBlitCommandEncoder> blit;
 	uint32_t kind;
@@ -760,13 +885,26 @@ void xgpu_metal_metalfx_place(uint32_t output, uint32_t destination, const int32
 	if (sharpness > 0.0f)
 	{
 		struct xgpu_metal_motion_uniforms uniforms;
+		struct xgpu_metal_pipeline pipeline;
 
+		if (!functions_make())
+			return;
 		memset(&uniforms, 0, sizeof(uniforms));
 		uniforms.metrics[0] = exp2f(-(2.0f - 2.0f * (sharpness < 1.0f ? sharpness : 1.0f)));
 		uniforms.window[0] = (float)rectangle[0];
 		uniforms.window[1] = (float)rectangle[1];
-		pass_draw(FUNCTION_RCAS, destination, backend_format(into.pixelFormat), WRITE_ALL, rectangle, output, 0,
-			&uniforms);
+		/* (the HUD's depth attached, the pass going on into the tone map
+		and the HUD, not stored and loaded again between: where its
+		pipeline is not made yet, without it, the pipeline asked for) */
+		rcas_describe(backend_format(into.pixelFormat), depth ? XGPU_METAL_FORMAT_D24S8 : XGPU_METAL_FORMAT_NONE,
+			&pipeline);
+		if (depth && !xgpu_metal_pipeline_made(&pipeline))
+		{
+			xgpu_metal_prepare(&pipeline);
+			depth = 0;
+			pipeline.depth_format = XGPU_METAL_FORMAT_NONE;
+		}
+		pass_draw_with(&pipeline, destination, depth, rectangle, output, 0, &uniforms);
 		return;
 	}
 	kind = xgpu_metal_pass_kind(XGPU_METAL_PASS_TEMPORAL);
@@ -779,13 +917,8 @@ void xgpu_metal_metalfx_place(uint32_t output, uint32_t destination, const int32
 		destinationOrigin:MTLOriginMake((NSUInteger)rectangle[0], (NSUInteger)rectangle[1], 0)];
 	[blit endEncoding];
 	xgpu_metal_pass_kind(kind);
-#else
-	(void)output;
-	(void)destination;
-	(void)rectangle;
-	(void)sharpness;
-#endif
 }
+#endif
 
 int xgpu_metal_metalfx_upscale(const struct xgpu_metal_metalfx_frame *frame)
 {

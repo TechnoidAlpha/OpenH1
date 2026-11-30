@@ -517,6 +517,27 @@ the cursor held alone (`CGAssociateMouseAndMouseCursorPosition(NO)`), or
 held with an opaque point for a cursor, kept the direct path; an image of
 one pixel almost transparent (alpha 1/255) composited too.
 
+**The camera housing.** macOS puts a fullscreen Space's window below a
+camera housing (the notch), the strip each side of it left black: on a
+16-inch MacBook Pro, 3456x2168 of the panel's 3456x2234. Apple gives a
+fullscreen Space no way to draw there; a window over the screen's whole
+frame (a custom fullscreen, `NSScreen.safeAreaInsets` saying what the
+housing covers) is drawn on all of it. So on a screen with a camera housing
+(its safe area short of the top: `host_metal_screen_housing`), borderless,
+the default fullscreen, is SDL's fullscreen at the desktop's mode, as
+`display.mode = "fullscreen"` is with no `display.resolution`: the display's
+mode is not changed (`platform_fullscreen_kind_apply`, `sdl_platform.c`).
+On an M1 Max (16-inch, 120 Hz, EDR, MetalFX) it is drawn at 3456x2234 and
+the Metal HUD said Direct in play. The HUD is laid out in the title-safe
+frame (7.5% of the height in from the top), below the strip (3% of the
+height), so the housing hides none of it; the 3D view and the menus'
+backgrounds fill the strip. As with `"fullscreen"`, the window is not in a
+Space of its own: switching to another app (Command-Tab, a click on the
+Dock) minimizes it (SDL's minimize on focus loss), to be brought back from
+the Dock or with Command-Tab, and Mission Control shows it on the desktop's
+Space, not as a Space of its own. Displays without a housing keep the
+Space.
+
 That pacing is `display.vsync = true`'s (iOS's default). With vsync off,
 the Mac's default (taken as the window opens, and as Settings change it),
 the display does not pace the game: it draws as many frames as

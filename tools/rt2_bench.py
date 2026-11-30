@@ -30,7 +30,9 @@ changed and its frames drawn again by the replay in seconds, with numbers, witho
         bounce_hold, footprint, grad_before / grad_now / grad_change (the stochastic gradient's inputs about the
         pixel), lit_before / lit_now / lit_change (the deterministic half's), relit, cap, mean_luminance; and each
         --region's means and the shares of its pixels found, disoccluded, cut by the gradients, by the sample, held
-        by the bounce, moving, relit
+        by the bounce, moving, relit. guide_<name> (any of the light pass's guides, xgpu_vulkan_lt.h's: direct_diffuse,
+        diffuse_albedo, specular_albedo, emission, ...): that guide's raw texels, a picture per channel
+        (view_guide_<name>_<r|g|b|a>.png), instead of the denoiser's internals
 
     python3 tools/rt2_bench.py reference|terms|triage --moment a50_shields --build local/my-branch --region x,y,w,h
         [--classic NAME] [--plays 2000] [--term-plays 600]
@@ -72,8 +74,19 @@ computed by the replay (rt_frames), next to the pictures: no picture crosses the
 What a try reaches: the GLSL of port/linux/vulkan/lt and the HALO_LT_* settings; with --unit, how the light list
 is built (port/linux/game/lt_lights_build.c, from the recording's LT_INPUTS). Not reached without recording again:
 what feeds the list's inputs (lt_lights.c's gather, lt_emitters.c, world_rt.c's object lamps, dynamic_lights.c). The backend's C (xgpu_vulkan_lt*.c, the denoiser's and the bounce's C): push the branch to the rig's
-mirror and rebuild the replay (goat-rig build <ref> linux_replay, about 30 s warm), then run again on the same
-recording. Recordings hold the game's art: they stay on the rig.
+mirror and run again on the same recording: every command first checks the commit its replay was built from (the
+stamp goat-rig build leaves beside it) against the ref's in the mirror and, when they differ, builds the replay again
+(goat-rig build <ref> linux_replay, about 30 s warm; the kept replay then ends and a new one starts), printing the
+commit it runs. Recordings hold the game's art: they stay on the rig.
+
+A shared recording is keyed by the build's whole game side less the areas known not to touch the render stream
+(rt2_bench_hosts.NOT_RENDER_SIDE: the replay side, bots and AI, menus, audio, networking, saves, tools, docs), plus
+the moment's staging. A change in a listed area keeps every recording valid; any other change, an unlisted new file
+included, re-keys them (recorded again), so a stale recording never replays. Every recording a command uses, however
+it is reached (--name, an alias, a link made by hand), is checked by the key stored with the folder it really is
+(its manifest.json, its shared name, else its meta.json's commit) against the build's, and refused when they differ.
+A replay always shows a Punchy recording Faithful (HALO_HDR_MODE_SHOWN=faithful: the classic answer key as the light
+is under white). Only RT2_DIAGNOSE=<why> lets either through, for a deliberate check, said loudly in its output.
 
 --host bosgame: the same on the Windows VM's RTX 3090 (rt2_clips.py's bosgame hosts: the hops through omarchy, Git
 Bash in the VM), the Windows build and its replay (windows_replay) cross-compiled on omarchy, the replay copied
@@ -100,6 +113,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import rt2_bench_cache  # noqa: E402
 import rt2_bench_hosts  # noqa: E402
+import rt2_bench_remake  # noqa: E402
 import rt2_clips  # noqa: E402
 import rt2_scorecard  # noqa: E402
 import vulkan_lt_shaders  # noqa: E402
@@ -113,6 +127,17 @@ WINDOWS_BUILDS = "goat-rig/builds"  # (bosgame: the replays in the VM, under its
 # HALO_LT_DENOISE_CAP=16 (a50_shields, 5900X): 8.6% of pixels off at 20, 1.7% (at most 4 of 255) at 60, then about
 # 0.8% (at most 3) from 100 on, the reservoirs' noise; warm 120's cold start strays 16% (at most 11)
 CHECKPOINT_FRAMES = 60
+# (#1530: a classic recording is the answer key, so every replay shows a Punchy recording Faithful, the light as it
+# is under white; the ray-traced side's camera is untouched. Another value only with RT2_DIAGNOSE)
+HDR_SHOWN = "HALO_HDR_MODE_SHOWN"
+HDR_SHOWN_FAITHFUL = f"{HDR_SHOWN}=faithful"
+
+
+def shown_env(env=()):
+    """env with HALO_HDR_MODE_SHOWN=faithful, unless it gives the setting itself (main allows that only under
+    RT2_DIAGNOSE)"""
+    env = list(env)
+    return env if any(e.startswith(HDR_SHOWN + "=") for e in env) else env + [HDR_SHOWN_FAITHFUL]
 
 
 def say(*words):
@@ -170,7 +195,7 @@ def build_windows(host, ref, game):
     if result.returncode:
         raise SystemExit(f"rt2_bench: building {ref} failed:\n{(result.stdout + result.stderr)[-2000:]}")
     built = f"goat-rig/builds/{rt2_scorecard.build_folder(ref)}.win/build/windows"
-    files = "halo_replay.exe SDL3.dll"
+    files = "halo_replay.exe SDL3.dll halo_replay.exe.built-from"  # (its commit's stamp too: the probe reads it)
     builder = ["ssh", "-o", "BatchMode=yes", rt2_clips.rig_target(rt2_clips.WINDOWS_BUILDER)]
     there = os.path.dirname(replay_path(host, ref))
     digest = subprocess.run(builder + [f"cd ~/{built} && sha256sum {files} | cut -c1-64"], capture_output=True,
@@ -231,7 +256,10 @@ def record(args):
             f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}",
             check=False)
     if result.returncode:
-        raise SystemExit("rt2_bench: the recording's run failed:\n" + "\n".join(tail[-12:]))
+        # (goat-rig run's FAIL lines quoted first: a render stream's error, which fails the run though the game
+        # exited 0; the shared recording's part folder is then removed, rt2_bench_hosts.record)
+        failures = [line.strip() for line in tail if line.strip().startswith("FAIL ")]
+        raise SystemExit("rt2_bench: the recording's run failed:\n" + "\n".join(failures + tail[-12:]))
     tree = rt2_scorecard.build_folder(args.build) + (".win" if on_windows else "")
     sha = ssh(rt2_clips.WINDOWS_BUILDER if on_windows else args.host,
               f"git -C ~/goat-rig/builds/{tree} rev-parse --short HEAD")
@@ -239,6 +267,8 @@ def record(args):
                                               ssh(args.host, f"ls ~/{folder}/game")))
     meta = {"moment": args.moment, "build": args.build, "sha": sha.strip(), "at": at, "size": SIZE,
             "lighting": "classic" if args.setting_off else "ray traced",
+            # (the source, for a remake when a newer replay refuses it: tools/rt2_bench_remake.py)
+            "setting_off": bool(args.setting_off), "set": list(args.set), "at_given": args.at,
             "shots": shots, "shot_every": SHOT_EVERY, "recorded": time.strftime("%Y-%m-%d %H:%M")}
     service = open_service(args.host, args.build, folder)
     try:
@@ -295,6 +325,7 @@ class WindowsService(rt2_scorecard.Service):
 
 def open_service(host, ref, folder, env=()):
     owner_check(host)
+    env = shown_env(env)
     if rt2_clips.windows(host):
         return WindowsService(host, replay_path(host, ref), f"{folder}/moment.hrpl", list(env))
     return rt2_scorecard.Service(host, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", list(env), "shared")
@@ -304,9 +335,13 @@ class KeptService(rt2_scorecard.Service):
     """run's replay on a Linux rig: the one kept for (rig, recording, replay build) (tools/rt2_bench_keep.py, sent
     inline), started detached if there is none; its checkpoint outlives this run. status: what it holds"""
 
-    def __init__(self, host, ref, replay, recording):
+    def __init__(self, host, ref, replay, recording, env=()):
+        # (the HDR view is read once, at the replay's start: so it is in the kept replay's own environment, and in
+        # its key, rt2_bench_keep.connect's: a replay kept with another view is never joined)
+        shown = [e for e in shown_env(env) if e.startswith(HDR_SHOWN + "=")]
         replay_script = rt2_scorecard.remote_script(
-            " ".join(["env", shlex.quote(replay), shlex.quote(recording), "--serve"]), "kept")
+            " ".join(["env", *[shlex.quote(e) for e in shown], shlex.quote(replay), shlex.quote(recording),
+                      "--serve"]), "kept", replay)
         # (the program and the replay's script as base64: nothing in them quoted through the rig's login shell)
         packed = [base64.b64encode(t.encode()).decode() for t in (KEEP_SOURCE.read_text(), replay_script)]
         command = " ".join(["exec python3 -c", shlex.quote(KEEP_BOOT), packed[0], "connect", shlex.quote(recording),
@@ -327,17 +362,20 @@ KEEP_SOURCE = ROOT / "tools" / "rt2_bench_keep.py"
 KEEP_BOOT = "import base64, sys; exec(base64.b64decode(sys.argv.pop(1)))"
 
 
-def open_kept(host, ref, folder):
-    """run's replay: the kept one (Linux rigs), else one of this run's own; (service, its status)"""
+def open_kept(host, ref, folder, env=()):
+    """run's replay: the kept one (Linux rigs), else one of this run's own; (service, its status). env: only its
+    HALO_HDR_MODE_SHOWN is the replay's own (the rest goes with each try)"""
     owner_check(host)
+    shown = [e for e in env if e.startswith(HDR_SHOWN + "=")]
     if rt2_clips.windows(host):
-        return open_service(host, ref, folder), {"keep": "cold", "why": f"{host} keeps no replay between runs",
-                                                 "state": {}}
-    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl")
+        return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"{host} keeps no replay between "
+                                                        "runs", "state": {}}
+    service = KeptService(host, ref, rt2_scorecard.replay_path(ref), f"{folder}/moment.hrpl", shown)
     if service.status.get("keep") not in ("warm", "cold"):
         why = service.status.get("why")
         service.close()
-        return open_service(host, ref, folder), {"keep": "cold", "why": f"no kept replay ({why})", "state": {}}
+        return open_service(host, ref, folder, shown), {"keep": "cold", "why": f"no kept replay ({why})",
+                                                        "state": {}}
     return service, service.status
 
 
@@ -620,7 +658,7 @@ def edited_kernels(args):
 
 
 UNIT_SOURCES = [ROOT / "port/linux/game/lt_lights_build.c", ROOT / "port/linux/game/lt_lights.h",
-                ROOT / "port/linux/game/lt_lights_inputs.h"]
+                ROOT / "port/linux/game/lt_lights_inputs.h", ROOT / "port/linux/game/lt_light_colour.h"]
 
 # on the rig: the working tree's lt_lights_build.c compiled as the build's linux_lt_unit compiles it (its commands,
 # ninja -t commands), linked with the build's musl objects, into the folder the sources came to
@@ -775,7 +813,7 @@ def run(args):
             checkpoint_at = frame - args.checkpoint - 1
             if checkpoint_at < 0:
                 raise SystemExit("rt2_bench: --checkpoint reaches before the recording's start")
-            service, keep = open_kept(args.host, args.build, folder)
+            service, keep = open_kept(args.host, args.build, folder, args.set)
             if "rt_checkpoint" not in service.ask({"cmd": "info"}).get("capabilities", []):
                 raise SystemExit("rt2_bench: this replay has no rt_checkpoint (build it from a branch with it), "
                                  "or run with --exact")
@@ -925,6 +963,32 @@ def view_lines(box, label):
             "    mean:  " + ", ".join(f"{k} {number(mean.get(k))}" for k in VIEW_MEANS)]
 
 
+def view_guides(args, guides, folder, frame, out):
+    """view guide_<name>,...: each guide's raw texels at the frame (the replay's rt_view of that guide, its
+    HALO_LT_GUIDE_VIEW), a picture of each channel"""
+    env = [f"{k}={v}" for k, v in settings_from(args.settings, args.set).items()]
+    started = time.monotonic()
+    service = open_service(args.host, args.build, folder, env)
+    try:
+        for guide in guides:
+            request = {"cmd": "rt_view", "view": guide, "show": "r,g,b,a", "n": frame, "warm": args.warm, "last": 1,
+                       "inline": True, "compress": True, "scale": args.scale}
+            request.update({"hold": args.hold} if args.hold else {"count": args.count or 1})
+            reply = service.ask(request)
+            if not reply.get("ok"):
+                raise SystemExit(f"rt2_bench: {guide}: {reply.get('error', reply)}")
+            (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
+            for picture in reply["view"]["pictures"]:
+                path = out / f"view_{guide}_{picture['show']}.png"
+                path.write_bytes(base64.b64decode(picture["png_base64"]))
+                say(f"    {guide} {picture['show']}: {path} (white = {picture['scale']:.4g})")
+    finally:
+        service.close()
+    say(f"rt2_bench: the guides at frame {frame} in {time.monotonic() - started:.1f} s; the frame itself: "
+        f"{out / 'view_frame.png'}")
+    return 0
+
+
 def view(args):
     folder = f"{REMOTE}/{name_of(args)}"
     meta = meta_of(args.host, folder)
@@ -935,6 +999,11 @@ def view(args):
     out.mkdir(parents=True, exist_ok=True)
     regions = [float(v) for r in args.region for v in r.split(",")]
     shows = args.show or "cut_share,history,disocclusion,cut"
+    guides = [s for s in shows.split(",") if s.startswith("guide_")]
+    if guides:
+        if len(guides) != len(shows.split(",")):
+            raise SystemExit("rt2_bench: view: guide_<name> views alone, or the denoiser's alone")
+        return view_guides(args, guides, folder, frame, out)
     request = {"cmd": "rt_view", "view": "denoise", "show": shows, "n": frame, "warm": args.warm, "last": 1,
                "inline": True, "compress": True, "scale": args.scale}
     request.update({"hold": args.hold} if args.hold else {"count": args.count})
@@ -1029,7 +1098,8 @@ class Cache:
                                          "code": found["code"], "files": found["files"], "gpu": found["gpu"]}
 
     def key(self, folder, env, request):
-        return job_key(self.fingerprints[folder], env, request)
+        # (the replay's whole environment, the HDR view included: a result shown another way is another result)
+        return job_key(self.fingerprints[folder], shown_env(env), request)
 
     def place(self, folder, key):
         return f"{folder}/{CACHE}/{key}"
@@ -1105,21 +1175,21 @@ class Cache:
 REFERENCE_ENV = ["HALO_LT_REUSE=0",           # no ReSTIR reuse: RIS alone each frame, no reservoirs kept (the lights,
                                               # the level's lamps)
                  "HALO_LT_INDIRECT=nocache"]  # the bounce traced: no radiance-cache lookups at its hits
-# what each term keeps (the rest masked: HALO_LT_KIND_SCALE's table kinds, HALO_LT_MASK's lamps, HALO_LT_DROP's
+# what each term keeps (the rest masked: HALO_LT_KIND_OFF's table kinds, HALO_LT_MASK's lamps, HALO_LT_DROP's
 # flashlight); every direct term with the bounce off, the bounce the whole less the direct
-_NONE = "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,sun=0,fill=0,dome=0"
+_NONE = "HALO_LT_KIND_OFF=point,spot,panel,sun,fill,dome"
 TERMS = {
     "all": [],
     "direct": ["HALO_LT_INDIRECT=0"],
     # (a level lit live: its sky rows' own real k scaled by the kind's where given; the sun a narrow sky light, the
     # sky the wide ones, the dome the outdoor ambient dome)
-    "sun": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,fill=0,dome=0",
+    "sun": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,fill,dome",
             "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "sky": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,sun=0,dome=0",
+    "sky": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,sun,dome",
             "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "dome": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=point=0,spot=0,panel=0,sun=0,fill=0",
+    "dome": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,sun,fill",
              "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "lights": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_SCALE=sun=0,fill=0,dome=0", "HALO_LT_MASK=emitters,objects",
+    "lights": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=sun,fill,dome", "HALO_LT_MASK=emitters,objects",
                "HALO_LT_DROP=flashlight"],
     "flashlight": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=emitters,objects"],
     "solved_lamps": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=objects", "HALO_LT_DROP=flashlight"],
@@ -1135,7 +1205,14 @@ ANALYSE = r"""
 import json, sys, zlib, struct
 import numpy as np
 job = json.loads(sys.argv[1])
-W, H = job["width"], job["height"]
+# (the views are at the light pass's resolution, the recording's size or a fraction of it (a 4K play-test's at
+# 1920x1080): their size found from the first file, the recording's aspect kept; the regions, in the recording's
+# pixels, scaled to them)
+first = np.fromfile(next(iter(job["files"].values())), dtype=np.float32)
+pixels = first.size // 13
+scale = (pixels / float(job["width"] * job["height"])) ** 0.5
+W = int(round(job["width"] * scale))
+H = pixels // W
 def load(path):
     a = np.fromfile(path, dtype=np.float32).reshape(H, W, 13)
     return a
@@ -1148,7 +1225,7 @@ def png(path, grey):
     open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 0, 0, 0, 0)) +
                           chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 images = {k: load(v) for k, v in job["files"].items()}
-boxes = [[0, 0, W, H]] + job["regions"]
+boxes = [[0, 0, W, H]] + [[v * scale for v in box] for box in job["regions"]]
 out = {"regions": []}
 for box in boxes:
     x, y, w, h = [int(v) for v in box]
@@ -1197,7 +1274,9 @@ def analyse(args, files, regions, pictures, save, out):
     """the saved views' numbers on the rig (whole picture first, then each region), their pictures copied to out"""
     job = {"width": 1280, "height": 720, "files": files, "regions": regions, "pictures": pictures,
            "dir": f"{service_home(args.host)}/{save}"}
-    w, h = (int(v) for v in SIZE.split("x"))
+    # (the recording's size: its meta's, else the moments' own)
+    size = meta_of(args.host, f"{REMOTE}/{name_of(args)}").get("size", SIZE)
+    w, h = (int(v) for v in size.split("x"))
     job["width"], job["height"] = w, h
     # (MSYS2_ARG_CONV_EXCL: Git Bash in bosgame's VM hands the job to Windows' Python unconverted)
     text = ssh(args.host, f"mkdir -p ~/{save} && MSYS2_ARG_CONV_EXCL='*' python3 - {shlex.quote(json.dumps(job))} "
@@ -1494,6 +1573,32 @@ def triage(args):
     return 0
 
 
+def remake_missing(args, missing):
+    """--moment on a game side with no shared recording of it yet: refused unless RT2_RECORD_MISSING=<why> asks
+    for it, then recorded (rt2_bench_hosts.record: the moment's own staging, to its end; refused there when
+    another helper made it meanwhile) and found as usual"""
+    _, classic, at, _, _, _ = rt2_bench_hosts.parse_id(missing.rid)
+    # (a new recording is never made unasked: recordings are reused, and one is made only when it is wanted,
+    # ~/dev/rt2-recordings.md; RT2_RECORD_MISSING=<reason> says so)
+    if not os.environ.get("RT2_RECORD_MISSING"):
+        raise SystemExit(f"rt2_bench: {args.build}'s game side has no {missing.rid.split('@')[0]} recording. "
+                         f"Reuse an existing recording (--name, a play-test's), or ask for one to be made, then "
+                         f"run again with RT2_RECORD_MISSING=<why> to record it")
+    say(f"rt2_bench: {args.build}'s game side has no {missing.rid.split('@')[0]} recording yet: recording it now "
+        f"(RT2_RECORD_MISSING={os.environ['RT2_RECORD_MISSING']}), then the {args.what}")
+    host = args.host if args.host not in (None, "auto") else None
+    for off in [classic] + ([True] if args.what == "triage" and args.classic in ("auto", "shared") and not classic
+                            else []):
+        record_args = argparse.Namespace(**{**vars(args), "what": "record", "name": None, "force_new": None,
+                                            "setting_off": off, "set": [], "seconds": 420, "host": host,
+                                            "at": None if at in (None, rt2_bench_hosts.ANY_AT) else float(at)})
+        code = rt2_bench_hosts.record(record_args, record, build)
+        if code:
+            raise SystemExit(code)
+        host = record_args.host
+    args.host = host
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["record", "verify", "run", "view", "reference", "terms", "triage"])
@@ -1504,8 +1609,10 @@ def main():
                         help="the rig (bosgame: the Windows VM with the RTX 3090, through omarchy); auto, the "
                              "default but for record: the least-busy eligible one, the recording copied there "
                              "(tools/rt2_bench_hosts.py); record: omarchy by default")
-    parser.add_argument("--name", help="a private recording's folder ~/goat-rig/rt2-bench/<name> (default: the "
-                                       "shared recording of the moment for the build's game side, found by --moment)")
+    parser.add_argument("--name", help="a private recording's folder ~/goat-rig/rt2-bench/<name>, or a shared one by "
+                                       "its id (<moment>[-classic]@<key>, or shared/<id>) (default: the shared "
+                                       "recording of the moment for the build's game side, found by --moment, the "
+                                       "classic one with --setting-off)")
     parser.add_argument("--force-new", metavar="REASON",
                         help="record: a new recording although a valid one exists (the reason logged)")
     parser.add_argument("--at", type=float, help="record: the moment's second the recording ends at; the others: "
@@ -1562,9 +1669,21 @@ def main():
                              "rt2-bench/<name>/cache, keyed by the recording, the replay's code, the kernels, the "
                              "GPU, the settings and the request)")
     args = parser.parse_args()
+    shown = [e for e in args.set if e.startswith(HDR_SHOWN + "=") and e != HDR_SHOWN_FAITHFUL]
+    if shown and args.what != "record" and not rt2_bench_hosts.let_through(args, f"{shown[0]} (not Faithful)"):
+        raise SystemExit(f"rt2_bench: REFUSED: {shown[0]}: a classic answer key is shown Faithful (#1530); "
+                         "another view only with RT2_DIAGNOSE=<why>")
     if args.what == "record":
         return rt2_bench_hosts.record(args, record, build)
-    rt2_bench_hosts.resolve(args, build)
+    try:
+        rt2_bench_hosts.resolve(args, build)
+    except rt2_bench_hosts.NoRecording as missing:
+        remake_missing(args, missing)
+        rt2_bench_hosts.resolve(args, build)
+    # (a recording the replay refuses as another version: remade from its demo or moment, then used)
+    rt2_bench_remake.ensure(args)
+    # (the recordings as used, every link resolved: their stored key against the build's, else refused)
+    rt2_bench_hosts.refuse_mismatch(args)
     if args.what in ("view", "reference", "terms", "triage"):
         args.set = [*args.set, *edited_kernels(args)]
     if args.what in ("verify", "run", "view", "reference", "terms", "triage"):

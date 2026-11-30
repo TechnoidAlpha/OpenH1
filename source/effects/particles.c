@@ -95,6 +95,7 @@ symbols in this file:
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the effects' lights' emitters */
 
 /* ---------- constants */
 
@@ -881,6 +882,9 @@ void particle_new(
 
 	if (particle_index == NONE)
 		return;
+	/* port: the effect making it noted (port/linux/game/lt_lights.c: an
+	effect's light's emitter is its particles), render-only */
+	lt_lights_effect_particle(particle_index);
 
 	particle = particle_get(particle_index);
 	/* port: at game.sim_rate 60 and 120 the frames' seed in a tick too

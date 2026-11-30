@@ -15,6 +15,8 @@ unsigned int host_metal_frame_period(void);
 unsigned int host_metal_frame_budget(void);
 void host_metal_sleep_until(unsigned long long when);
 int host_metal_display_adaptive(void);
+int host_metal_display_variable(void);
+int host_metal_screen_housing(unsigned int window);
 int host_metal_metalfx_temporal(void);
 /* (port/macos/host_links.c, iOS's too) the links the app was opened with:
 the oldest not taken yet, 1; else 0 */

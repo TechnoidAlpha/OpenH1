@@ -27,20 +27,19 @@ glowing shaders, the sky's lights and its outdoor ambient dome, and light tags' 
   - a50's floodlights: the old per-light fit gave 0.617 of power for their 1.8, the unit gives 0.573.
   - the per-BSP solves below: 0.27 (median) to 0.43 (power-weighted), 1/pi in the middle.
   - b30's sun: fitted 0.596, about 1.9x the unit. That is the bake's extra contrast (sunlit / shade 5.88 against the
-    traced 3.78), which the camera's light curve now carries (xgpu_hdr.h `XGPU_HDR_CAMERA_LIGHT_CONTRAST`, 1.33 =
-    ln 5.88 / ln 3.78, pivot 0.18, per channel on the light at compose where the pass is the whole light), not the
-    sun's power.
+    traced 3.78). The camera carried it once as a contrast curve (1.33); it is gone: the camera's exposure is the
+    reference viewing's (xgpu_hdr.h XGPU_HDR_MODE_CAMERA), and a remaining sun/shade gap is the light transport's
+    to find, not a curve's.
 - **Removed:** the per-channel sky k's (sun 0.558/0.592/0.722, sky 0.324/0.338/0.506), the baked lights' 0.446, the
   object lamps' 5.36, the bounce's glow k 0.48, and the frame's luminance contrast 1.22 where the sky lit the view.
 - **Not the tool's data:**
-  - Runtime lights (muzzle flashes, explosions, the port's own lights) keep the classic light model's own formula
-    (lt_lights_build.c `lt_point_power_scale`).
+  - Runtime lights (muzzle flashes, explosions, the port's own lights): the flux of the game's own light, colour^2.2
+    x r^2 x J, J = the integral of x^2 A(x)^2.2 over the reach, A the game's distance attenuation texture (the same
+    radiant energy inside the reach; lt_lights_build.c's derivation). No fitted k.
   - Glows with no radiosity data (an object's self-illumination, an additive part) emit what they show, by 1: the
     same radiance whether a light sample reaches them (world_rt.c's lamps) or a bounce or reflection ray hits them
-    (lt/indirect.glsl `hit.glow`). The energy class (shields, the turret's plasma, energy fields, powerups) is an art choice: its object lamps emit 3 times what they show
-    (`WORLD_RT_LAMP_ENERGY_FACTOR`, classified by `world_rt_source_energy`); the level's `LT_EMITTERS_ENERGY_FACTOR` stays 1.
-  - The suns' share of a kept lightmap (0.417 / 0.187, levels that keep their bake) is a measure of the lightmap,
-    not a light.
+    (lt/indirect.glsl `hit.glow`). No class factor and no least glow: a glow's radiance is what it shows. A rigid
+    object's glowing parts are the light tree's emitters (lt/light_tree.glsl), not lamps.
 - **Colours.** Every designer colour is an on-screen colour, so its hue is c^2.2. The tool multiplies colour by
   power linearly, so its luminance is kept: c_lin = lum(c) x c^2.2 / lum(c^2.2) (`lt_light_colour_tool`). A colour
   as drawn (a glow, a runtime light's colour in the classic formula) is the screen's own light, c^2.2

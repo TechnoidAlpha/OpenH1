@@ -376,14 +376,14 @@ MS = "main_menu/settings_select/multiplayer_setup"
 MT = "main_menu/multiplayer_type_select"
 # what the scripts click, by name ("click@<name>"): the 4:3 window's fractions of it (the menus' 640 x 480 fill it)
 # in the classic engine's layout and in the new engine's, Settings' tall one (docs/menu_engine.md, "Deliberate
-# differences"): a Settings tab's or page's buttons, Video's FIELD OF VIEW track and STARTUP MOVIES' spinner, and the
+# differences"): a Settings tab's or page's buttons, Video's FIELD OF VIEW track and SAFE AREA's spinner, and the
 # AUDIO tab
 CLICKS = {
     "ok": ("click:0.659:0.889", "click:0.659:0.960"),
     "cancel": ("click:0.859:0.889", "click:0.859:0.960"),
     "defaults": ("click:0.138:0.889", "click:0.138:0.960"),
     "fov_track": ("click:0.406:0.410", "click:0.406:0.390"),
-    "movies": ("click:0.53:0.498", "click:0.53:0.494"),
+    "safe_area": ("click:0.53:0.498", "click:0.53:0.494"),
     "audio_tab": ("click:0.230:0.181", "click:0.230:0.119"),
 }
 OK_CLICK, CANCEL_CLICK, DEFAULTS_CLICK = "click@ok", "click@cancel", "click@defaults"
@@ -426,9 +426,9 @@ SCRIPTS = [
      ["down", "right", "right", "down", "right", "up", "up", "a", "type:3", "enter", CANCEL_CLICK]),
     ("profile-tab", f"{PE}/profile_settings/profile_settings_screen",
      ["down", "right", "right", "down", "down", "right", "up", OK_CLICK]),
-    # (the 4:3 window's fractions of FIELD OF VIEW's track, MOVIES' spinner and the AUDIO tab)
+    # (the 4:3 window's fractions of FIELD OF VIEW's track, SAFE AREA's spinner and the AUDIO tab)
     ("clicks-and-wheel", f"{PE}/video_settings/video_settings_screen",
-     ["click@fov_track", "click@movies", "down", "down", "down", "wheel:1", "wheel:-3", "click@audio_tab",
+     ["click@fov_track", "click@safe_area", "down", "down", "down", "wheel:1", "wheel:-3", "click@audio_tab",
       "wait", "down", "right", OK_CLICK]),
     # (sliders without stops, Defaults over a page's sliders, and stops that write a word of the setting's:
     # VEHICLE FIELD OF VIEW's DEFAULT and MATCH)
@@ -467,7 +467,7 @@ SCRIPTS = [
      ["down", "right", "down", "down", "right", "rb", "wait", "down", "right", "lb", "wait", "up", "up", "right",
       "a"], "4x3-controller"),
     ("touch", f"{PE}/video_settings/video_settings_screen",
-     ["click@fov_track", "click@movies", "down", "right", "click@audio_tab", "wait", OK_CLICK],
+     ["click@fov_track", "click@safe_area", "down", "right", "click@audio_tab", "wait", OK_CLICK],
      "4x3-touch"),
 ]
 # the script that makes the player profile every other run starts from (its text field typed into): run on the

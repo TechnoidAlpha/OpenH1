@@ -2002,9 +2002,10 @@ static boolean pause_game_restart_at_checkpoint(
 	struct event_record *event,
 	boolean *widget_deleted)
 {
-	/* port: in co-op this would revert only this machine */
+	/* port: in network co-op the host reverts every machine together, and
+	a client is told only the host can (network_coop_restart_at_checkpoint) */
 	if (network_coop_active())
-		return FALSE;
+		return network_coop_restart_at_checkpoint();
 	main_revert_map();
 	return TRUE;
 }

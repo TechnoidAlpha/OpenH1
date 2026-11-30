@@ -55,25 +55,29 @@ void equipment_place(
 	return;
 }
 
+/* port: (unit_index: the unit that took it, its pickup heard at its hand in
+audio.propagation "inhouse"; NONE: unplaced, as the Xbox played it) */
 void equipment_handle_pickup(
-	long equipment_index)
+	long equipment_index,
+	long unit_index)
 {
 	struct item_datum *equipment = equipment_get(equipment_index);
 	struct equipment_definition *equipment_definition = equipment_definition_get(equipment->definition_index);
 
 	if (equipment_definition->equipment.pickup_sound.index != NONE)
-		unspatialized_impulse_sound_new(equipment_definition->equipment.pickup_sound.index, 1.f);
+		hand_impulse_sound_new(equipment_definition->equipment.pickup_sound.index, unit_index, 1.f);
 
 	return;
 }
 
 void equipment_definition_handle_pickup(
-	long equipment_definition_index)
+	long equipment_definition_index,
+	long unit_index)
 {
 	struct equipment_definition *equipment_definition = equipment_definition_get(equipment_definition_index);
 
 	if (equipment_definition->equipment.pickup_sound.index != NONE)
-		unspatialized_impulse_sound_new(equipment_definition->equipment.pickup_sound.index, 1.f);
+		hand_impulse_sound_new(equipment_definition->equipment.pickup_sound.index, unit_index, 1.f);
 
 	return;
 }

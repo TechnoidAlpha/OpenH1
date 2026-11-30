@@ -29,6 +29,9 @@ void weather_particle_system_new(
 struct shader_effect_definition;
 void weather_particle_systems_port_enumerate(
 	void (*draw)(long bitmap_group_index, struct shader_effect_definition const *shader));
+/* port: (acoustic_game.c, survey #21) */
+real weather_particle_system_port_streaks(
+	short weather_palette_index);
 void weather_particle_systems_render(
 	void);
 

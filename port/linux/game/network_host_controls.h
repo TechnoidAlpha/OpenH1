@@ -344,9 +344,15 @@ for the local player (the scoreboard's "Host controls...", the console's
 host_controls) */
 boolean network_host_controls_open(long player_index, short tab);
 /* the console's host_controls: its tab ("players", "game", "maps", "playlist", "bans", "bots", "rules"; none:
-Players) and a player chosen by their name's start; or "end" and "restart",
+Players) and a player chosen by their name's start; or "checkpoints" (co-op's kept checkpoints); or "end" and
+"restart",
 Game's End game now and Restart round; or "unban <players or address>" */
 boolean network_host_controls_open_command(char const *text);
+/* Host Controls' CHECKPOINTS (menu_functions.c's checkpoint_menu.inc), the
+co-op host's: opened over widget's screen (NULL: on its own, the console's);
+FALSE if this machine is no co-op host in a level */
+struct widget_instance;
+boolean pc_menu_checkpoints_open_in_game(struct widget_instance *widget, boolean *widget_deleted);
 /* whether Host Controls is shown now (its update ran a moment ago): the
 HUD hidden under it, the world dimmed (interface.c) */
 boolean network_host_controls_shown(void);

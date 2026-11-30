@@ -2261,7 +2261,7 @@ boolean unit_add_grenade_to_inventory(
 
 		if (local_player_index!=NONE)
 		{
-			equipment_handle_pickup(equipment_index);
+			equipment_handle_pickup(equipment_index, unit_index);
 		}
 
 		object_delete(equipment_index);
@@ -2318,7 +2318,7 @@ boolean unit_add_equipment_to_inventory(
 
 		if (local_player_index!=NONE)
 		{
-			equipment_handle_pickup(equipment_index);
+			equipment_handle_pickup(equipment_index, unit_index);
 		}
 
 		item_in_unit_inventory(equipment_index, unit_index);

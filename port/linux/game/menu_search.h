@@ -15,7 +15,8 @@ struct halo_menu_model_row;
 /* how well a row matches a word typed: by its label's words, the other words
 it is found by (its search: as its label's, a little less), its choices'
 words and its help's, each a whole word, then the start of one, then (its
-label's alone) a part of one */
+label's alone) a part of one; last, a label's or other word typed with a
+slip */
 enum
 {
 	MENU_SEARCH_LABEL_WORD = 100,
@@ -27,10 +28,14 @@ enum
 	MENU_SEARCH_CHOICE_START = 35,
 	MENU_SEARCH_HELP_WORD = 25,
 	MENU_SEARCH_HELP_START = 20,
+	MENU_SEARCH_SLIP = 15,
 	/* (more for a label that starts with the first word typed) */
 	MENU_SEARCH_LABEL_FIRST = 5,
 	/* (a word typed shorter than this finds no help, nor part of a label) */
 	MENU_SEARCH_LEAST_HELP = 3,
+	/* (a word typed this long may have a slip, and this long two) */
+	MENU_SEARCH_LEAST_SLIP = 4,
+	MENU_SEARCH_LEAST_SLIPS = 8,
 };
 
 /* a row found: its index in the model's rows, its screen's, and its score */

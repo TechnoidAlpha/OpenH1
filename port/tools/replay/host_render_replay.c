@@ -2997,6 +2997,22 @@ static int inspected_take(uint32_t n)
 	return 0;
 }
 
+/* nonzero once the backend can no longer draw what the records ask
+(platform->failed): said once on stderr as a replay error */
+static int backend_failed(void)
+{
+	static int said;
+	char why[256];
+
+	if (!platform->failed || !platform->failed(why, sizeof(why)))
+		return 0;
+	if (!said)
+		fprintf(stderr, "halo_replay: error: the backend cannot draw what the recording asks (%s): every picture "
+			"from here on is wrong\n", why);
+	said = 1;
+	return 1;
+}
+
 /* (HALO_REPLAY_SEEK_SKIPS=0: every frame on the way played whole) */
 static int seek_skips = 1;
 /* the frames played whole before the one asked for (SEEK_WHOLE_FRAMES; an
@@ -3082,6 +3098,8 @@ static const char *frame_play_as(uint32_t n, int ids, int draws, int played)
 	inspect.draws = NULL;
 	inspect.draw_count = inspect.draw_capacity = 0;
 	kept.ms = (seconds_now() - started) * 1000.0;
+	if (backend_failed())
+		return "the backend failed: its picture is wrong (the backend's error above)";
 	if (!kept.pixels)
 		return "the frame's picture was not read";
 	if (ids && !kept.ids)
@@ -4218,11 +4236,19 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 
 /* ---------- rt_view: the light pass's internals of the last frame played (tools/rt2_bench.py view) */
 
+/* a pixel's flags: the denoiser's view's eighth field (1 drawn, 16 disoccluded, ...); a view of four fields (a
+guide's texel, the sample, the light: r g b a) has none, every pixel drawn (its alpha is its own value, never read
+as the flags: its next pixel's alpha was, which hid every pixel beside one whose alpha is not odd) */
+static int rt_view_flags(const struct host_render_replay_view *view, const float *at)
+{
+	return view->fields > 7 ? (int)at[7] : 1;
+}
+
 /* a view's field's or derived quantity's value at a pixel (fields: the backend's names; NAN where it has none) */
 static float rt_view_value(const struct host_render_replay_view *view, const float *at, const char *what)
 {
 	uint32_t field;
-	int flags = (int)at[7];
+	int flags = rt_view_flags(view, at);
 
 	if (!strcmp(what, "cut_share"))
 		return at[0] > 0.0f ? 1.0f - (at[2] < at[0] ? at[2] : at[0]) / at[0] : NAN;
@@ -4230,13 +4256,13 @@ static float rt_view_value(const struct host_render_replay_view *view, const flo
 		return flags & 16 ? 1.0f : 0.0f;
 	if (!strcmp(what, "history"))
 		return at[3];
-	if (!strcmp(what, "grad_change"))
+	if (!strcmp(what, "grad_change") && view->fields > 11)
 	{
 		float a = at[8], b = at[9], larger = a > b ? a : b;
 
 		return a >= 0.0f && larger > 1.0e-8f ? fabsf(b - a) / larger : NAN;
 	}
-	if (!strcmp(what, "lit_change"))
+	if (!strcmp(what, "lit_change") && view->fields > 11)
 	{
 		float a = at[10], b = at[11], larger = a > b ? a : b;
 
@@ -4280,7 +4306,7 @@ static void rt_view_box_json(struct text *text, const struct host_render_replay_
 		for (x = x0; x < x1; x++)
 		{
 			const float *at = &view->values[((size_t)y * view->width + x) * view->fields];
-			int flags = (int)at[7];
+			int flags = rt_view_flags(view, at);
 
 			inside++;
 			if (!(flags & 1))
@@ -4596,7 +4622,7 @@ static void serve_rt_view(struct text *text, const struct request *request)
 			{
 				const float *at = &view.values[pixel * view.fields];
 
-				values[pixel] = ((int)at[7] & 1) ? rt_view_value(&view, at, what) : NAN;
+				values[pixel] = (rt_view_flags(&view, at) & 1) ? rt_view_value(&view, at, what) : NAN;
 				if (!isfinite(values[pixel]))
 					values[pixel] = NAN;
 				else
@@ -4959,6 +4985,7 @@ static const char *const record_type_names[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_PREPARED] = "prepared", [XGPU_STREAM_PREPARE] = "prepare", [XGPU_STREAM_LOADING] = "loading",
 	[XGPU_STREAM_HDR] = "hdr", [XGPU_STREAM_TONE_MAP] = "tone_map", [XGPU_STREAM_SCREENSHOT] = "screenshot",
 	[XGPU_STREAM_PICTURE_POSITION] = "picture_position", [XGPU_STREAM_GAMMA] = "gamma", [XGPU_STREAM_PANINI] = "panini",
+	[XGPU_STREAM_COLOR_FILTER] = "color_filter",
 	[XGPU_STREAM_SHARP_UPSCALE] = "sharp_upscale", [XGPU_STREAM_HDR_SDR_CURVE] = "hdr_sdr_curve",
 	[XGPU_STREAM_HDR_PEAK_NITS] = "hdr_peak_nits",
 	[XGPU_STREAM_HDR_GAMUT] = "hdr_gamut",
@@ -5726,10 +5753,14 @@ static int serve(void)
 			fprintf(stderr, "halo_replay: the stream stopped (error %u)\n", ring->error);
 			reply_error(&reply, "the stream stopped");
 		}
+		else if (backend_failed())
+		{
+			reply_error(&reply, "the backend failed (out of the device's memory?): its pictures are wrong");
+		}
 		text_add(&reply, "\n", 1);
 		fwrite(reply.data, 1, reply.used, stdout);
 		fflush(stdout);
-		if (ring->error)
+		if (ring->error || backend_failed())
 			break;
 	}
 	free(line);

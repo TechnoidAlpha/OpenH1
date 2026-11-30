@@ -23,9 +23,10 @@ and checksum of its pixels, from port/assets/hud/layout.json,
 port/assets/titles/titles.json and port/assets/buttons/buttons.json), the
 fonts and their tags from port/assets/fonts/fonts.json, the menu files
 listed in port/assets/menus/menus.json, the HD effects' list
-(port/assets/effects/effects.json: numbers only), the icon and the picture, as
-port/linux/src/hud_hires.h, text_hires.h, menu_files.h and sdl_platform.c
-declare them. The builds generate it (hud_assets_build, called by
+(port/assets/effects/effects.json: numbers only), the licenses Settings
+lists (tools/license_texts.py: those the releases carry), the icon and the
+picture, as port/linux/src/hud_hires.h, text_hires.h, menu_files.h,
+licenses_page.h and sdl_platform.c declare them. The builds generate it (hud_assets_build, called by
 tools/android_build.py, which the other guest builds share), so the assets
 are the committed source and the guests need no files beside their image.
 
@@ -41,6 +42,9 @@ import sys
 import zlib
 from pathlib import Path
 from typing import Any, List
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import license_texts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 HUD_ASSETS = Path("port/assets/hud")
@@ -62,6 +66,7 @@ CONTROLLER_LIST = CONTROLLER_ASSETS / "buttons.json"
 FONT_ASSETS = Path("port/assets/fonts")
 FONT_LIST = FONT_ASSETS / "fonts.json"
 MSDF_ATLAS = FONT_ASSETS / "msdf_atlas.zlib"
+GALAXY_PARTICLES = Path("port/assets/galaxy/particles.zlib")
 MENU_ASSETS = Path("port/assets/menus")
 MENU_LIST = MENU_ASSETS / "menus.json"
 # the desktop windows' icon (tools/app_icon.py; port/linux/src/sdl_platform.c)
@@ -429,11 +434,14 @@ def hud_asset_inputs() -> List[Path]:
               if (ROOT / listing).is_file()]
     return [*inputs, *(folder / f"{asset['name']}.png" for folder, asset, _ in textures()),
             *(FONT_ASSETS / name for name in font_files()), *(MENU_ASSETS / name for name in menu_files()),
+            Path("tools/license_texts.py"), Path("tools/linux_package.py"),
+            *(source.relative_to(license_texts.linux_package.ROOT) for source in license_texts.sources()),
             *([MSDF_ATLAS] if (ROOT / MSDF_ATLAS).is_file() else []),
             *([WINDOW_ICON] if (ROOT / WINDOW_ICON).is_file() else []),
             *([LOADING_PICTURE] if (ROOT / LOADING_PICTURE).is_file() else []),
             *([LOADING_SOURCE] if (ROOT / LOADING_SOURCE).is_file() else []),
             *([MENU_CURSOR] if (ROOT / MENU_CURSOR).is_file() else []),
+            *([GALAXY_PARTICLES] if (ROOT / GALAXY_PARTICLES).is_file() else []),
             *([PICTURE_MAPS] if (ROOT / PICTURE_MAPS).is_file() else []), *picture_poses(),
             *([EFFECT_LIST] if (ROOT / EFFECT_LIST).is_file() else []),
             *([MCC_FIT_LIST] if (ROOT / MCC_FIT_LIST).is_file() else []),
@@ -644,6 +652,11 @@ def main() -> None:
     lines.append(f"const unsigned int text_hires_msdf_offset = {assets.add(data) if data else 0}u;")
     lines.append(f"const unsigned int text_hires_msdf_size = {len(data)}u;")
     lines.append("")
+    # the menu galaxy's particle rows (galaxy_sky.c; optional)
+    data = (ROOT / GALAXY_PARTICLES).read_bytes() if (ROOT / GALAXY_PARTICLES).is_file() else b""
+    lines.append(f"const unsigned int galaxy_particles_offset = {assets.add(data) if data else 0}u;")
+    lines.append(f"const unsigned int galaxy_particles_size = {len(data)}u;")
+    lines.append("")
     # the menus' files (menu_files.h)
     lines.append('#include "menu_files.h"')
     lines.append("")
@@ -667,6 +680,20 @@ def main() -> None:
         lines.append("\t{ 0 },")
     lines.append("};")
     lines.append(f"const unsigned int menu_files_embedded_count = {len(menus)};")
+    # the licenses Settings lists (licenses_page.h; tools/license_texts.py),
+    # each text its lines, a line feed after each but the last
+    lines.append("")
+    lines.append('#include "licenses_page.h"')
+    lines.append("")
+    licenses = license_texts.licenses()
+    lines.append("const struct license_embedded licenses_embedded[] =")
+    lines.append("{")
+    for entry in licenses:
+        data = "\n".join(entry["lines"]).encode("ascii")
+        lines.append(f'\t{{ {c_string(entry["label"])}, {c_string(entry["kind"])}, {c_string(entry["about"])}, '
+                     f'{entry["platforms"]}, {assets.add(data)}u, {len(data)}u, {len(entry["lines"])} }},')
+    lines.append("};")
+    lines.append(f"const unsigned int licenses_embedded_count = {len(licenses)};")
     # the windows' icon, a PNG (of size 0 where the checkout has none)
     data = (ROOT / WINDOW_ICON).read_bytes() if (ROOT / WINDOW_ICON).is_file() else b""
     lines.append("")

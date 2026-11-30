@@ -81,13 +81,14 @@ picture's rectangle in the swapchain (which the core then copies 1:1); the
 sharp upscale's whole factors across and down (present_sharp's, in the
 pass: 1, 1 linear alone); display.gamma's power over an SDR output (1:
 none); the levels a channel is dithered to (255, 1023: the output's; 0:
-none) */
+none); display.color_filter's matrix rows (filter[0][3] 1; all 0: none) */
 struct xgpu_vulkan_output
 {
 	uint32_t width, height;
 	uint32_t factors[2];
 	float power;
 	float levels;
+	float filter[3][4];
 };
 
 /* an adapter as Windows' DXGI describes it (xgpu_vulkan_options.adapters) */
@@ -281,6 +282,9 @@ struct xgpu_vulkan_capabilities
 	/* ... and the GPU an NVIDIA one where DLSS's add-on could run (Linux,
 	Windows): the game offers the add-on's download there (dlss_addon.c) */
 	int dlss_gpu;
+	/* ... and the ray-traced lighting's denoiser and upscaler NVIDIA DLSS
+	Ray Reconstruction (xgpu_vulkan_dlss_lt_selected, as DLSS is made) */
+	int ray_reconstruction;
 	/* the ray-traced scene's render geometry's budget (MB) by the GPU's
 	class: its type and device-local memory (0 without ray queries) */
 	int rt_budget;
@@ -438,6 +442,10 @@ tone mapping to the caller (the screenshot key's, on the PNG's thread:
 host_screenshot.c). 1 on success, 0 if it cannot be read, -1 if the image
 is not RGBA16F */
 int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uint16_t **halves);
+/* an RGBA32Uint image's layer as it is (four words a pixel, rows from the
+first) into *words (malloc'd, the caller's to free), as read_halves; -1 if
+the image is not RGBA32Uint (HALO_LT_MATERIAL_CHECK's words) */
+int xgpu_vulkan_read_words(struct xgpu_vulkan_image *image, uint32_t layer, uint32_t **words);
 /* a 2D colour image's bytes' digest (0: none), waiting for the GPU */
 uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image);
 /* a layer's first level copied, after the work recorded so far, into a
@@ -515,6 +523,11 @@ VkShaderModule xgpu_vulkan_shader_constant(const uint32_t *words, size_t count);
 no stream feeds (a vec4 each, every vertex the same) */
 #define XGPU_VULKAN_BINDING_CONSTANT 16
 #define XGPU_VULKAN_BINDINGS 17
+/* the colour attachments a pass may have past its first (the motion's the
+first of them: xgpu_vulkan_set_extra_targets); more than the device's
+maxColorAttachments allows (Vulkan's least 4; desktop GPUs, RADV and
+MoltenVK 8) are never bound */
+#define XGPU_VULKAN_EXTRA_TARGETS 7
 
 struct xgpu_vulkan_attribute
 {
@@ -565,6 +578,13 @@ struct xgpu_vulkan_pipeline_description
 	/* display.temporal_aa: the motion's attachment, the second (its format,
 	XGPU_VULKAN_FORMAT_*, 0 none), and the channels written into it */
 	uint8_t motion_format, motion_mask;
+	/* the extra targets past the second (xgpu_vulkan_set_extra_targets):
+	the third attachment's format on (0 none: no more), each written whole,
+	never blended */
+	uint8_t extra_formats[XGPU_VULKAN_EXTRA_TARGETS - 1];
+	/* (each bit an extra target past the second its draws leave as it is:
+	bit 0 the third attachment's) */
+	uint8_t extra_unwritten;
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
@@ -625,6 +645,13 @@ colour attachment of the passes into color (the 3D view's target, while a
 window's objects draw); whether the targets bound now draw it */
 void xgpu_vulkan_set_motion_target(struct xgpu_vulkan_image *motion, struct xgpu_vulkan_image *color);
 int xgpu_vulkan_motion_bound(void);
+/* the colour attachments past the first, as the motion's is (the motion's
+call is this one with one): count images (at most XGPU_VULKAN_EXTRA_TARGETS,
+each of color's size) drawn as attachments 2 on of the passes into color
+(NULL none), loaded and stored; a draw's pipeline names their formats
+(motion_format, then extra_formats) */
+void xgpu_vulkan_set_extra_targets(struct xgpu_vulkan_image *const *extras, uint32_t count,
+	struct xgpu_vulkan_image *color);
 /* Copy to a runtime image of the matching channel order or exact depth
 format. It enters and leaves in COLOR_ATTACHMENT_OPTIMAL (colour) or
 DEPTH_STENCIL_ATTACHMENT_OPTIMAL (depth); OpenXR owns its lifetime. */
@@ -782,13 +809,24 @@ model's forward receivers read: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_TABLE;
 xgpu_vulkan_lt_table_image's, or the bounced light's image as a stand-in
 where the pass is off) */
 #define XGPU_VULKAN_BINDING_LT_TABLE 11
+/* (and the ray-traced lighting's light grid, which its transparents and
+forward receivers read: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_GRID; the
+bounced light's stand-in, a 1x1 of zeros, where there is none:
+xgpu_vulkan_lt_grid_set) */
+#define XGPU_VULKAN_BINDING_LT_GRID 12
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
+struct xgpu_vulkan_image *xgpu_vulkan_rt_bounce_image(void);
 int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image);
 /* the light-transport pass's light table the occlusion's sets name from now
 on (XGPU_VULKAN_BINDING_LT_TABLE; NULL: none) */
 void xgpu_vulkan_lt_table_set(struct xgpu_vulkan_image *image);
+/* the light grid the occlusion's sets name from now on
+(XGPU_VULKAN_BINDING_LT_GRID; NULL: the stand-in, none), and whether they
+name this one */
+void xgpu_vulkan_lt_grid_set(struct xgpu_vulkan_image *image);
+int xgpu_vulkan_lt_grid_bound(const struct xgpu_vulkan_image *image);
 /* display.rt_bounce's passes (xgpu_vulkan_gi.c): the window's lights (the
 stream's RT_BOUNCE), the passes drawn after the pre-pass (its inputs and
 its pass's uniforms; where the device has ray queries) and the stand-in
@@ -878,6 +916,25 @@ xgpu_world_rt_pose), which its instances name */
 struct xgpu_world_rt_pose;
 void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count);
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count);
+/* the materials' evaluations and the frame's animated values
+(xgpu_stream.h's WORLD_AO_MESH _MATERIALS, _MATERIAL_FRAME), and where this
+frame's animated values start in the hit table (words) */
+struct xgpu_world_rt_material_eval;
+struct xgpu_world_rt_material_frame;
+void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, uint32_t count);
+void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, uint32_t count);
+/* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_COLOURS), and where
+the current scene's copy of them starts in the hit table (words, XGPU_SPIRV_RT_HIT_INSTANCES's; 0 none) */
+void xgpu_vulkan_rt_instance_colours(const uint32_t *words, uint32_t count);
+uint32_t xgpu_vulkan_rt_instances_at(void);
+uint32_t xgpu_vulkan_rt_eval_frame_at(void);
+/* an evaluated material's map's image (its record's slots: xgpu_stream.h's
+struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage
+reads it; NULL none (the material pass's draws: xgpu_vulkan_stream.c) */
+struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_t map);
+/* an evaluated material's record's class and switches (its class_bits:
+XGPU_WORLD_RT_EVAL_CLASS_* in the low 4 bits); 0 none given */
+uint32_t xgpu_vulkan_rt_material_class(uint32_t material);
 /* the textures' slots' images found again from the next frame, as at the
 stream's start (a replay played from its start again) */
 void xgpu_vulkan_rt_textures_again(void);
@@ -886,6 +943,26 @@ layout holds where the device has ray queries, and the set the draws that
 trace bind beside the occlusion's (its hit table and textures as they are
 now), read by the work recorded now */
 VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void);
+/* the radiance cache's storage buffer (xgpu_vulkan_lt_indirect.c's), the
+hit set's binding 2: made of bytes (its contents undefined until the
+cache's first clear), the same one kept where it is that size; 0 lets it
+go. Whether it is had */
+int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
+/* the light tree's storage buffer (xgpu_vulkan_lt_indirect.c's,
+lt/light_tree.glsl), the hit set's binding 3: made of at least bytes (its
+contents undefined until the tree's build), kept where it is so large; 0
+lets it go. Whether it is had */
+int xgpu_vulkan_rt_light_tree(uint64_t bytes);
+/* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
+made again where the structure's instances or the materials' evaluations
+changed: its word and its count; its generation (a new list a new one; 0
+none) */
+uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
+/* the light tree's model emitters' instances this frame (the current
+scene's copy in the hit table: each slot of the emitters' list its
+instance's transform, row-major 3x4, and its built id at word 12), made
+here; its word (0 none) */
+uint32_t xgpu_vulkan_rt_emitter_slots_at(void);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
@@ -937,6 +1014,16 @@ draws of the submission being recorded, which are ordered after them; and
 the latest submission the GPU is done with */
 VkCommandBuffer xgpu_vulkan_early_commands(void);
 uint64_t xgpu_vulkan_completed(void);
+
+/* the backend can no longer draw what it is asked (an image's or a
+buffer's memory not had: the device's memory exhausted), what failed in
+what (printf's): said once as an error ("the pictures from here on are
+wrong", which fails a goat-rig run), the first reason kept; the replay
+fails then too (xgpu_vulkan_failed: its platform's failed) rather than
+serve wrong pictures with what is missing left out */
+void xgpu_vulkan_fail(const char *what, ...);
+/* nonzero once it has failed, its first reason into why (why_size bytes) */
+int xgpu_vulkan_failed(char *why, uint32_t why_size);
 
 /* the enhanced dynamic lights' block (struct xgpu_dynamic_lights_block,
 size bytes) and their grid's cells (32 x 32 x 16, four uints each: xgpu.h)
@@ -1038,7 +1125,9 @@ IMMEDIATE); the swapchain is made again when that changes. More than 1
 is presented that many times (xgpu_vulkan_frame_end) */
 void xgpu_vulkan_window_interval(int interval);
 /* display.low_latency (any thread): 0 auto, 1 on, 2 off; 3 display.vrr on
-(xgpu_vulkan_pacing.c's HOST_RENDER_DISPLAY_VARIABLE). On, with vsync
+(xgpu_vulkan_pacing.c's HOST_RENDER_DISPLAY_VARIABLE), 4 VRR with
+display.low_latency off (the frames' lead the most of the last, not the last
+frame's: frame_pacing.h). On, with vsync
 (the swap interval 1 or more, FIFO) and a device that says when each
 present reaches the screen, the game starts each frame just in time for
 the refresh it is shown at, with at most one frame waiting for the display
@@ -1099,6 +1188,10 @@ int xgpu_vulkan_device_luid(unsigned char luid[8]);
 none, from the next present on; an SDR frame is curved by one over it
 (present), an HDR swapchain's never */
 void xgpu_vulkan_gamma(float gamma);
+/* display.color_filter (the stream's record, render thread): the setting
+(xgpu_hdr_color_filter_value's, 0 none), from the next present on: the
+frame's last pass shifts its colours by the filter's matrix */
+void xgpu_vulkan_color_filter(uint32_t value);
 /* the tone map's and the encoding's parameters now (xgpu_hdr.h): the
 swapchain's output, paper white in its units, the peak in paper whites, the
 UI's white over paper white (1 and SDR where the swapchain is SDR) */

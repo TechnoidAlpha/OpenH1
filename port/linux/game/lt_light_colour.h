@@ -35,8 +35,9 @@ against b30's bake (the truth renderer, ~/dev/rt2-calibration.json's
 real_sky): the sky's (fill and dome) fitted k 0.339 against 0.318; a50's
 floodlights' (the old per-light fit) 0.617 for their 1.8 against 0.573;
 the sun's fitted 0.596 is the bake's extra contrast (its sunlit over shade
-5.88 against the traced 3.78), the camera's light curve's job
-(xgpu_hdr.h's XGPU_HDR_CAMERA_LIGHT_CONTRAST), not the sun's power.
+5.88 against the traced 3.78), not the sun's power (the camera's
+exposure is the reference viewing's, xgpu_hdr.h's XGPU_HDR_MODE_CAMERA: no
+curve carries it)
 
 A glowing surface with no radiosity data (an object's self-illumination,
 an additive part) emits what it shows: its drawn colour is its radiance,

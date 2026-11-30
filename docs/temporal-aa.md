@@ -110,11 +110,17 @@ no jitter (`motion_vectors_technique`).
 - **Ray Reconstruction.** The module's second feature (its ABI 2; an ABI 1 module still gives Super Resolution): NGX's
   DLSS-D, the ray-traced passes' denoiser and upscaler on RTX (docs/rt-plan/4-path-tracing.md, "Denoising"). The SDK's
   310.9.16 has its runtime, `libnvidia-ngx-dlssd.so.310.9.16` / `nvngx_dlssd.dll`, staged and packed beside Super
-  Resolution's. `xgpu_vulkan_dlss_reconstruct` takes the shared denoiser's inputs (diffuse and specular radiance,
-  the specular's alpha its hit distance; the albedos; normals with roughness in w; depth; motion; jitter; the camera's
-  matrices; reset); a compute pass (`tools/vulkan_dlss_shaders.py`) makes the one noisy colour and the hit distance
-  RR reads. `HALO_DLSS_RR_SMOKE=1` (with `"dlss"`) runs it once on a synthetic noisy frame and logs the result and
-  the runtime's version (read from NGX's log of its loading).
+  Resolution's. With ray-traced lighting on an RTX GPU it is the lighting's denoiser and upscaler
+  (`xgpu_vulkan_dlss_lt_*`), chosen by the GPU's vendor (every other GPU keeps our denoiser, and the log says which
+  runs and, on NVIDIA without RR, why). It runs where NVIDIA's DLSS-RR Integration Guide puts it, before the tone
+  map: in Super Resolution's (or FSR's) place when the window has a temporal technique, else at the tone map, 1:1.
+  It reads the lit picture as it is and the guides a compute pass (`tools/vulkan_dlss_shaders.py`'s `LT_PACK`)
+  packs at its pixels: the material pass's diffuse and specular albedo, the shaded normals with the roughness in w
+  and the motion (C1), the depth of the camera's matrices, the reflection rays' hit distance; the sky's the guide's
+  defaults. The light pass then runs at 1 spp with no history and no denoiser of ours.
+  `xgpu_vulkan_dlss_reconstruct` (the shared denoiser's inputs) is the smoke test's: `HALO_DLSS_RR_SMOKE=1` (with
+  `"dlss"`) runs it once on a synthetic noisy frame and logs the result and the runtime's version (read from NGX's
+  log of its loading).
 
 ### The add-on
 

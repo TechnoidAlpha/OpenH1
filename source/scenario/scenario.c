@@ -379,6 +379,13 @@ void scenario_unload(
 	/* port: and display.ambient_occlusion "world"'s scene, proxies and
 	field (port/linux/game/world_ao.c) */
 	world_ao_map_unloaded();
+	/* port: and audio.propagation "enhanced"'s scene
+	(port/linux/game/acoustic_game.c) */
+	{
+		void acoustic_game_dispose(void);
+
+		acoustic_game_dispose();
+	}
 	/* port: and the copies of its bsps (port/linux/game/structure_bsp_cache.c) */
 	structure_bsp_cache_dispose();
 	scenario_tags_unload();

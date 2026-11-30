@@ -1735,7 +1735,10 @@ stamp, which the scripts' game_reverted compares with the clock
 game_saving reads and the main loop's frames clear as they save it
 (main.c), and the scripted camera's time left, which the frames count down
 by their own time and the scripts' camera_time reads (camera_scripting.c);
-NULL past the last */
+then a co-op host's measure of how far along each player is, which a team
+wipe's respawn regroups by (players.c's players_coop_progress). A part is
+only ever added after the last, so that a demo recorded before it holds the
+ones before it (demo_later_parts_held); NULL past the last */
 static void *demo_outside_later_part(
 	short part,
 	long *size)
@@ -1745,21 +1748,39 @@ static void *demo_outside_later_part(
 	case 0: return game_state_port_demo_state(size);
 	case 1: return main_port_demo_saving_state(size);
 	case 2: return scripted_camera_port_demo_state(size);
+	case 3: return players_coop_progress_port_demo_state(size);
 	}
 	return NULL;
 }
 
-/* ... their size */
-static unsigned long demo_outside_later_size(
-	void)
+/* how many of the later parts a G record of recorded_size holds, the
+state's size with all of them being whole_size: each one this build has, a
+demo recorded before none of them, or before the later ones (the first
+three, before the co-op host's measure of progress); NONE where no count
+fits */
+static short demo_later_parts_held(
+	unsigned long recorded_size,
+	unsigned long whole_size)
 {
-	unsigned long total = 0;
-	long size;
-	short part;
+	unsigned long size = whole_size;
+	long part_size;
+	short count = 0;
 
-	for (part = 0; demo_outside_later_part(part, &size); part++)
-		total += (unsigned long)size;
-	return total;
+	while (demo_outside_later_part(count, &part_size))
+		count++;
+	for (; count >= 0; count--)
+	{
+		if (recorded_size == size)
+			return count;
+		if (count > 0)
+		{
+			demo_outside_later_part((short)(count - 1), &part_size);
+			if ((unsigned long)part_size > size)
+				return NONE;
+			size -= (unsigned long)part_size;
+		}
+	}
+	return NONE;
 }
 
 static void *demo_outside_part(
@@ -1942,7 +1963,7 @@ static void demo_engine_state_set(
 	unsigned long size;
 	short part;
 	long part_size;
-	unsigned long later_size;
+	short later_held;
 	void *address;
 
 	if (!state)
@@ -1950,15 +1971,15 @@ static void demo_engine_state_set(
 	if (!state || length < 4)
 		return;
 	size = demo_engine_state_get(state);
-	later_size = demo_outside_later_size();
-	/* (a demo recorded before the later parts has the rest: they are then
-	the playback's own, demo_playback_revert_stamp's and the main loop's) */
-	if (size > later_size && demo_read_u32(bytes) == size - later_size)
-		size -= later_size;
-	else if (size && demo_read_u32(bytes) == size)
-		demo_player.later_parts_recorded = TRUE;
-	if (!size || demo_read_u32(bytes) != size)
+	/* (a demo recorded before some of the later parts holds those before
+	them: the rest are then the playback's own, demo_playback_revert_stamp's,
+	the main loop's, the playback's ticks' measure of progress) */
+	later_held = size ? demo_later_parts_held(demo_read_u32(bytes), size) : NONE;
+	if (later_held == NONE)
 		return;
+	if (later_held > 0)
+		demo_player.later_parts_recorded = TRUE;
+	size = demo_read_u32(bytes);
 	while (position < length)
 	{
 		unsigned long offset, run;

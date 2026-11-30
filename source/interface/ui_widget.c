@@ -3460,6 +3460,8 @@ void main_screen_shell_begin_fade(
 	return;
 }
 
+int config_boolean(char const *name); /* port: port/linux/src/port_config.c */
+
 static void play_sound_tag(
 	long sound_tag_index)
 {
@@ -3475,6 +3477,9 @@ void ui_play_audio_feedback_sound(
 	/* port: debug.latency_log, a press the menus took */
 	if (audio_feedback != _ui_audio_feedback_none)
 		LATENCY_LOG(latency_log_menu_acted());
+	/* port: audio.menu_sounds off, the menus play none */
+	if (!config_boolean("audio.menu_sounds"))
+		return;
 	switch (audio_feedback)
 	{
 	case _ui_audio_feedback_cursor:
@@ -7292,7 +7297,6 @@ static struct ui_debug_mark ui_debug_down_mark, ui_debug_tap_mark;
 static long ui_debug_frame, ui_debug_click_frame;
 
 void platform_log(char const *format, ...);
-int config_boolean(char const *name);
 
 /* whether debug.touch_targets is on; read once: settings do not change
 while the game runs */
@@ -8948,7 +8952,7 @@ item (its place and when), for a slider (menu_functions.c's settings
 slider: a click on its track sets it, the mouse held drags it) */
 static boolean ui_widget_port_pointer_active;
 static boolean ui_widget_port_pointer_held;
-static short ui_widget_port_pointer_x;
+static short ui_widget_port_pointer_x, ui_widget_port_pointer_y;
 static short ui_widget_port_click_x, ui_widget_port_click_y;
 static unsigned long ui_widget_port_click_time;
 static boolean ui_widget_port_click_taken = TRUE;
@@ -8965,6 +8969,21 @@ boolean ui_widget_port_pointer(
 	*x = ui_widget_port_pointer_x;
 
 	return ui_widget_port_pointer_active && ui_widget_port_pointer_held;
+}
+
+/* port: the pointer's place on the menus (x and y) and whether its left
+button is held, while it is over them (FALSE: no pointer); a table of
+scroll="pixel"'s rows and thumb (port/linux/game/menu_screen_tall.inc) */
+boolean ui_widget_port_pointer_place(
+	short *x,
+	short *y,
+	boolean *held)
+{
+	*x = ui_widget_port_pointer_x;
+	*y = ui_widget_port_pointer_y;
+	*held = ui_widget_port_pointer_held;
+
+	return ui_widget_port_pointer_active;
 }
 
 /* the latest click on an item, once, if it was at most a quarter of a
@@ -9079,6 +9098,7 @@ static void ui_widgets_process_mouse(
 	{
 		ui_widget_port_pointer_held = pointer.left_held != 0;
 		ui_widget_port_pointer_x = pointer.x;
+		ui_widget_port_pointer_y = pointer.y;
 	}
 	if (pointer_active && ui_debug_targets_enabled())
 	{
@@ -9150,6 +9170,14 @@ static void ui_widgets_process_mouse(
 		}
 		if (pointer.touch && ui_widget_port_finger_taken)
 			pointer.wheel_steps = 0;
+		/* port: the wheel over a hand-written table of scroll="pixel"'s
+		rows scrolls its view, its focus as it was
+		(port/linux/game/menu_screen.c) */
+		if (pointer.wheel_steps && !pointer.touch && ui_mouse_menu() &&
+			menu_screen_wheel(ui_mouse_menu(), -pointer.wheel_steps, pointer.x, pointer.y))
+		{
+			pointer.wheel_steps = 0;
+		}
 		if (pointer.wheel_steps && ui_mouse_menu())
 		{
 			boolean touch = pointer.touch != 0;
@@ -10653,6 +10681,23 @@ static boolean widget_takes_events_of_controller(
 	return FALSE;
 }
 
+/* port: a held D-pad direction's repeats so far, each player's, each way's;
+and how long the next waits: with GOAT H1's menus, the first
+input.menu_repeat_delay, the rest input.menu_repeat_speed's step
+(menu_repeat_milliseconds), as a held stick's; without them, as stock,
+DPAD_EVENT_REPEAT_MILLISECONDS each */
+static long ui_widget_port_dpad_repeats[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS][NUMBER_OF_DPAD_DIRECTIONS];
+
+static unsigned long ui_widget_port_dpad_wait(
+	long repeats)
+{
+	unsigned long first, every;
+
+	if (menu_repeat_milliseconds(&first, &every))
+		return repeats ? every : first;
+	return DPAD_EVENT_REPEAT_MILLISECONDS;
+}
+
 static void widget_instance_process_one_event_recursive(
 	struct widget_instance *widget,
 	struct ui_widget_definition *definition,
@@ -10679,6 +10724,17 @@ static void widget_instance_process_one_event_recursive(
 		/* port: (ui_mouse_hovered_last) */
 		ui_mouse_hovered_last = FALSE;
 	}
+	/* port: (a fresh press: its held repeats counted again; ui_widget_port_dpad_wait) */
+	if (event->type == _event_type_button &&
+		event->data.button.value == 1 &&
+		event->controller_index >= 0 &&
+		event->controller_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+		event->data.button.index >= _widget_event_dpad_up &&
+		event->data.button.index <= _widget_event_dpad_right)
+	{
+		ui_widget_port_dpad_repeats[event->controller_index]
+			[event->data.button.index - _widget_event_dpad_up] = 0;
+	}
 	if (event->type == _event_type_button &&
 		event->data.button.value > 1 &&
 		event->controller_index >= 0 &&
@@ -10688,9 +10744,13 @@ static void widget_instance_process_one_event_recursive(
 		widget_globals.current_system_milliseconds -
 			dpad_event_times[event->controller_index]
 				[event->data.button.index - _widget_event_dpad_up] >=
-			DPAD_EVENT_REPEAT_MILLISECONDS)
+			/* port: (was DPAD_EVENT_REPEAT_MILLISECONDS; the same without GOAT H1's menus) */
+			ui_widget_port_dpad_wait(ui_widget_port_dpad_repeats[event->controller_index]
+				[event->data.button.index - _widget_event_dpad_up]))
 	{
 		event->data.button.value = 1;
+		ui_widget_port_dpad_repeats[event->controller_index]
+			[event->data.button.index - _widget_event_dpad_up]++;
 	}
 	if (widget->close_if_local_player_controller_present == TRUE)
 	{

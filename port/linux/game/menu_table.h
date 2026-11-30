@@ -19,6 +19,9 @@ struct event_record;
 
 #define MENU_TABLE_TEXT_LENGTH 64
 #define MENU_TABLE_BADGE_LENGTH 8
+/* a control's choices (segments) at most, and each one's words' length */
+#define MENU_TABLE_CHOICES 4
+#define MENU_TABLE_CHOICE_LENGTH 24
 
 /* a frame's look of the table, which the source reads and answers */
 struct menu_table_view
@@ -36,6 +39,26 @@ struct menu_table_view
 	in turn (the first lane's, then the next's), all of them shown (first
 	0); 1 for none */
 	short lanes;
+	/* (in) a table of scroll="pixel" whose source steps its rows (its
+	step): its row pitch and its rows window's height (0: it scrolls by
+	rows, as above), the milliseconds since the last frame, and the
+	pointer's y in the rows window (-1: not over it, or the pointer is not
+	the device used last) */
+	float step;
+	float window;
+	long elapsed;
+	float pointer;
+	/* (out) a table of scroll="pixel"'s: how far up its rows are drawn (0
+	to step), its view's offset from the top, and its rows' whole height
+	(for its thumb) */
+	float shift;
+	float offset;
+	float content;
+	/* (in) a row (of all, 0 up) a key of the keyboard's asked the focus onto
+	(a screen's keys="extended"), past the rows on the table: a source that
+	scrolls to it gives it the focus (focus); NONE for none. One on the table
+	the table focuses itself, as focused says */
+	short want;
 	/* (out) the rows in all; the first on the table; the row chosen (its
 	details the panel's: NONE, none); the row of the table to give the focus
 	(NONE: as it is), or the titles */
@@ -67,7 +90,47 @@ struct menu_table_cell
 	/* a symbol cell's (kind="symbol") cap's fill, 0xRRGGBBAA (0: none, its
 	words alone); its frame its shape, 0 round, 1 square */
 	unsigned long fill;
+	/* (its row's, column 0's: a table of plates' marks) its row has a
+	change waiting (a bar at its plate's left); it is not enabled (its
+	words dimmed toward its plate); its pin mark: 0 none, 1 unpinned (hollow,
+	while its row is focused), 2 pinned (filled) */
+	short edited;
+	short disabled;
+	short pin;
+	/* a control cell's (kind="control") control, drawn in the place of its
+	words (MENU_TABLE_CONTROL_*: none, its words alone); for segments, how
+	many (2 to MENU_TABLE_CHOICES) and the one chosen (NONE: none), each
+	one's words in choices; for a bar, its fill and its mark (a notch at
+	its default: NONE for none) in thousandths along it, and at a limit
+	which (-1 at its least, 1 at its most, 0 neither); for a pip, on (1) or
+	off (0). The table draws its words alone where the control does not
+	fit. A control cell's own disabled, as its row's, dims it to a third */
+	short control;
+	short control_count;
+	short control_value;
+	short control_mark;
+	short control_limit;
+	unsigned short choices[MENU_TABLE_CHOICES][MENU_TABLE_CHOICE_LENGTH];
 };
+
+/* a control cell's controls (menu_table_cell's control) */
+enum
+{
+	MENU_TABLE_CONTROL_NONE,
+	/* (2 to 4 choices side by side in one ring, the chosen one filled) */
+	MENU_TABLE_CONTROL_SEGMENTS,
+	/* (a bar filled to the value between its arrows, the value's words
+	centred on it, a notch at its mark) */
+	MENU_TABLE_CONTROL_BAR,
+	/* (an on/off value's words with a pip, a capsule, before them, filled
+	when on) */
+	MENU_TABLE_CONTROL_PIP
+};
+
+/* (menu_screen.c's) while a table's row's action runs from a click or a tap
+on its control cell's segments or bar: where along them, in thousandths
+(NONE: not on one, or no click) */
+extern short menu_table_control_pick;
 
 /* a row's state (a table's source's state): not shown (a lane's place
 with no row), a row, or a row marked as its own (framed: this machine's
@@ -95,6 +158,14 @@ struct menu_table_source
 	/* the row's state (MENU_TABLE_ROW_*): NULL, every row up to the count
 	a row */
 	int (*state)(short index);
+	/* a table of scroll="pixel"'s (NULL: it scrolls by rows): a d-pad step
+	of the chosen row (+1 down), taken by the source, no further than its
+	ends (nonzero: taken); the wheel's notches (+ down), the view scrolled
+	alone; the view put at offset (units from its top) at once, its thumb
+	dragged (NULL: none) */
+	int (*step)(short vertical);
+	void (*wheel)(float notches);
+	void (*scroll_to)(float offset);
 };
 
 /* a chat's line, as its source says it is */
@@ -139,6 +210,17 @@ int pc_menu_profile_value(char const *name, char *value, unsigned long size);
 /* the row's profile (NONE: the chosen one's) made player 1's: zero for the
 row that makes one */
 int pc_menu_profile_choose(struct widget_instance *widget, struct event_record *event, short row);
+
+/* ---------- CONTINUE FROM...'s (menu_functions.c's checkpoint_menu.inc):
+the kept checkpoints (checkpoint_history.c) */
+
+extern struct menu_table_source const pc_menu_checkpoint_source;
+/* a binding's value, UTF-8 ("checkpoints.<name>": nonzero if it has one) */
+int pc_menu_checkpoint_value(char const *name, char *value, unsigned long size);
+/* "checkpoints play", "checkpoints pin" (row: the table's row it is for,
+NONE the chosen one): FALSE if it did nothing */
+int pc_menu_checkpoint_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted);
 
 /* ---------- Profile Color's (menu_functions.c) */
 

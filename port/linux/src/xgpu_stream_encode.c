@@ -711,6 +711,7 @@ void xgpu_backend_initialize(void)
 	xgpu_backend_capabilities.temporal_dlss = stream.capabilities.temporal_dlss;
 	xgpu_backend_capabilities.temporal_metalfx = stream.capabilities.temporal_metalfx;
 	xgpu_backend_capabilities.dlss_gpu = stream.capabilities.dlss_gpu;
+	xgpu_backend_capabilities.ray_reconstruction = stream.capabilities.ray_reconstruction;
 	stream.capabilities.device[sizeof(stream.capabilities.device) - 1] = 0;
 
 	/* (the devices, which stay as they are until the game starts again:
@@ -883,6 +884,12 @@ void xgpu_backend_gamma(float gamma)
 	memcpy(&bits, &gamma, sizeof(bits));
 	if (stream.open)
 		record_value(XGPU_STREAM_GAMMA, bits);
+}
+
+void xgpu_backend_color_filter(unsigned int value)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_COLOR_FILTER, (uint32_t)value);
 }
 
 void xgpu_backend_category(int category)
@@ -1269,6 +1276,42 @@ void xgpu_backend_world_ao_mesh(unsigned long id, unsigned long count, const flo
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+/* (WORLD_AO_MESH, id 0) count records of size bytes each of a kind */
+static void world_rt_records(const void *records, unsigned long count, uint32_t each, uint32_t kind)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !records || !count)
+		return;
+	if (count > XGPU_WORLD_RT_MATERIALS)
+		count = XGPU_WORLD_RT_MATERIALS;
+	size = (uint32_t)count * each;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
+	record_body->id = 0;
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, records, size);
+	record_body->kind = kind;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count)
+{
+	world_rt_records(evals, count, (uint32_t)sizeof(*evals), XGPU_WORLD_AO_MESH_MATERIALS);
+}
+
+void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count)
+{
+	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME);
+}
+
+void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count)
+{
+	world_rt_records(words, count, (uint32_t)sizeof(*words), XGPU_WORLD_AO_MESH_INSTANCE_COLOURS);
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)
@@ -1319,7 +1362,8 @@ static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
-void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count)
+void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count,
+	const void *palette)
 {
 	struct xgpu_world_rt_texture described[64];
 	struct xgpu_stream_world_ao_mesh *record_body;
@@ -1331,8 +1375,8 @@ void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textur
 	/* (a record of at most 64 at a time) */
 	if (count > 64)
 	{
-		xgpu_backend_world_rt_textures(textures, 64);
-		xgpu_backend_world_rt_textures(textures + 64, count - 64);
+		xgpu_backend_world_rt_textures(textures, 64, palette);
+		xgpu_backend_world_rt_textures(textures + 64, count - 64, palette);
 		return;
 	}
 	memset(described, 0, sizeof(described));
@@ -1354,6 +1398,9 @@ void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textur
 			stage->resource = STREAM_ADDRESS(textures[index].header);
 			stage->resource_format = words[3];
 			stage->resource_size = words[4];
+			/* (a palettized one's texels the palette's indices: the
+			device's, as a draw's stage has it) */
+			stage->palette = palette ? STREAM_ADDRESS(palette) : 0;
 		}
 		else if (textures[index].image)
 		{

@@ -1283,6 +1283,80 @@ static BOOL platform_display_size(SDL_DisplayID display, long *width, long *heig
 	return TRUE;
 }
 
+/* ---------- display.monitor: the display the window opens on, by name
+
+Each display's name is SDL's, with " (2)", " (3)" after a name that an
+earlier display has too; display.monitor holds one, "main" the system's
+main display. A display not connected is passed over for the main one, and kept
+in the setting for when it is again. */
+
+/* the displays' names, in SDL's order; how many */
+int platform_display_names(char (*names)[PLATFORM_DISPLAY_NAME_SIZE], int maximum)
+{
+	SDL_DisplayID *displays;
+	int display_count = 0, count = 0, index, earlier;
+
+	if (maximum < 1 || !platform_sdl_initialize())
+		return 0;
+	displays = SDL_GetDisplays(&display_count);
+	for (index = 0; displays && index < display_count && count < maximum; index++)
+	{
+		const char *name = SDL_GetDisplayName(displays[index]);
+		int same = 1;
+
+		if (!name || !name[0])
+			name = "DISPLAY";
+		for (earlier = 0; earlier < index; earlier++)
+		{
+			const char *other = SDL_GetDisplayName(displays[earlier]);
+
+			if (!strcmp(other && other[0] ? other : "DISPLAY", name))
+				same++;
+		}
+		if (same > 1)
+			snprintf(names[count], PLATFORM_DISPLAY_NAME_SIZE, "%s (%d)", name, same);
+		else
+			snprintf(names[count], PLATFORM_DISPLAY_NAME_SIZE, "%s", name);
+		count++;
+	}
+	SDL_free(displays);
+	return count;
+}
+
+/* the display display.monitor names, else the system's main one */
+static SDL_DisplayID platform_saved_display(void)
+{
+	static char names[16][PLATFORM_DISPLAY_NAME_SIZE];
+	const char *saved = config_string("display.monitor");
+	SDL_DisplayID *displays;
+	SDL_DisplayID found = 0;
+	int count, index, display_count = 0;
+
+	if (!saved || !saved[0] || !strcmp(saved, "main"))
+		return SDL_GetPrimaryDisplay();
+	count = platform_display_names(names, 16);
+	displays = SDL_GetDisplays(&display_count);
+	for (index = 0; displays && index < count && index < display_count; index++)
+	{
+		if (!strcmp(names[index], saved))
+			found = displays[index];
+	}
+	SDL_free(displays);
+	return found ? found : SDL_GetPrimaryDisplay();
+}
+
+int platform_display_count(void)
+{
+	int display_count = 0;
+	SDL_DisplayID *displays;
+
+	if (!platform_sdl_initialize())
+		return 0;
+	displays = SDL_GetDisplays(&display_count);
+	SDL_free(displays);
+	return display_count;
+}
+
 /* whether fullscreen can set the display's refresh rate: on Windows, and
 on an X server's display of its own; not on Wayland or XWayland (whose
 modes are pretended, the display's own kept), nor under gamescope, nor on
@@ -1317,12 +1391,30 @@ static float platform_refresh_rate_setting(void)
 the whole desktop (SDL's fullscreen without a mode), or fullscreen, the
 display taken at display.resolution's mode (the one nearest it), else at its
 desktop one, at display.refresh_rate's rate (the nearest the display has at
-that size), else at the desktop's. F11 switches to the kind set. */
+that size), else at the desktop's. F11 switches to the kind set.
+
+On a Mac whose screen has a camera housing (host_metal_screen_housing),
+borderless is SDL's fullscreen at the desktop's mode too (no mode switch),
+not a fullscreen Space: macOS puts a Space's window below the housing, the
+strip each side of it left black (3456x2168 of a 3456x2234 panel), where a
+window over the screen's whole frame is drawn on all of it and still goes to
+the display directly (the Metal HUD said so on an M1 Max). The HUD keeps to
+the title-safe frame (rasterizer_xbox.c's 7.5% of the height from the top),
+lower than the strip (3% on the MacBook Pros), so the housing hides none of
+it. The window is then not in a Space of its own: it is minimized when
+another app is switched to (SDL's minimize on focus loss) and shown again
+fullscreen from the Dock or Command-Tab. */
+#ifdef HALO_METAL
+int host_metal_screen_housing(unsigned int window);
+#endif
+
 static void platform_fullscreen_kind_apply(void)
 {
 	static int applied = -1;
 	static long applied_width, applied_height;
 	static float applied_rate;
+	static SDL_DisplayID applied_display;
+	/* (2: borderless, at the desktop's mode, under a camera housing) */
 	int exclusive = platform_display_mode() == _display_mode_fullscreen ? 1 : 0;
 	long width = 0, height = 0;
 	float rate = 0.0f;
@@ -1332,18 +1424,29 @@ static void platform_fullscreen_kind_apply(void)
 
 	if (!platform_window)
 		return;
-	if (exclusive)
+#ifdef HALO_METAL
+	if (!exclusive && host_metal_screen_housing((unsigned int)(uintptr_t)platform_window))
+		exclusive = 2;
+#endif
+	if (exclusive == 1)
 	{
 		platform_resolution_setting(&width, &height);
 		rate = platform_refresh_rate_setting();
 	}
-	if (exclusive == applied && width == applied_width && height == applied_height && rate == applied_rate)
+	display = SDL_GetDisplayForWindow(platform_window);
+	if (exclusive == applied && width == applied_width && height == applied_height && rate == applied_rate &&
+		display == applied_display)
+	{
 		return;
+	}
+	if (exclusive == 2)
+		platform_log("display: borderless over the whole screen, the camera housing's strip too (a window, not a "
+			"fullscreen Space, which macOS puts below the housing)");
 	applied = exclusive;
 	applied_width = width;
 	applied_height = height;
 	applied_rate = rate;
-	display = SDL_GetDisplayForWindow(platform_window);
+	applied_display = display;
 	if (exclusive && display)
 	{
 		desktop = SDL_GetDesktopDisplayMode(display);
@@ -1441,7 +1544,7 @@ BOOL platform_screen_mode(long *width, long *height)
 			return FALSE;
 		fullscreen = platform_fullscreen_setting();
 		platform_window_size_setting(width, height);
-		if (fullscreen && !platform_display_size(SDL_GetPrimaryDisplay(), width, height))
+		if (fullscreen && !platform_display_size(platform_saved_display(), width, height))
 			return FALSE;
 	}
 	/* (fullscreen's display is at the resolution already, where it has that
@@ -1487,7 +1590,7 @@ int platform_display_resolutions(long *widths, long *heights, int maximum)
 		return 0;
 	display = platform_window ? SDL_GetDisplayForWindow(platform_window) : 0;
 	if (!display)
-		display = SDL_GetPrimaryDisplay();
+		display = platform_saved_display();
 	if (!platform_display_size(display, &display_width, &display_height))
 		return 0;
 	modes = SDL_GetFullscreenDisplayModes(display, &mode_count);
@@ -1537,7 +1640,7 @@ int platform_display_refresh_rates(long *rates, int maximum)
 		return 0;
 	display = platform_window ? SDL_GetDisplayForWindow(platform_window) : 0;
 	if (!display)
-		display = SDL_GetPrimaryDisplay();
+		display = platform_saved_display();
 	modes = display ? SDL_GetFullscreenDisplayModes(display, &mode_count) : NULL;
 	for (index = 0; modes && index <= mode_count; index++)
 	{
@@ -1586,7 +1689,7 @@ int platform_window_sizes(long *widths, long *heights, int maximum)
 		return 0;
 	display = platform_window ? SDL_GetDisplayForWindow(platform_window) : 0;
 	if (!display)
-		display = SDL_GetPrimaryDisplay();
+		display = platform_saved_display();
 	if (!display || !SDL_GetDisplayUsableBounds(display, &usable))
 		usable.w = usable.h = 0;
 	for (index = 0; index < (int)(sizeof(platform_window_sizes_offered) / sizeof(*platform_window_sizes_offered));
@@ -1655,6 +1758,19 @@ int platform_window_sizes(long *widths, long *heights, int maximum)
 	(void)heights;
 	(void)maximum;
 	return 0;
+}
+
+/* (Android's game fills the device's own screen: no Display row) */
+int platform_display_names(char (*names)[PLATFORM_DISPLAY_NAME_SIZE], int maximum)
+{
+	(void)names;
+	(void)maximum;
+	return 0;
+}
+
+int platform_display_count(void)
+{
+	return 1;
 }
 
 /* (Android's display keeps its own rate: no Refresh Rate row) */
@@ -1790,12 +1906,19 @@ display link at a whole fraction of the display's rate (frame_pacing.h) */
 void host_metal_battery_saver(int on);
 /* port/macos/host_metal.m: display.vsync (HOST_METAL_VSYNC), the game paced
 by the display or drawn as fast as display.max_fps lets it
-(frame_interval_ns); and display.low_latency "off" (HOST_METAL_LOW_LATENCY_OFF;
+(frame_interval_ns); display.low_latency "off" (HOST_METAL_LOW_LATENCY_OFF;
 "on" and "auto": each frame started just in time for the refresh with vsync,
-for the GPU without it) */
+for the GPU without it); and display.vrr's VRR on (HOST_METAL_VRR,
+platform_vrr: each frame presented in sync as soon as it is ready, the
+display refreshing for it, started just in time for the GPU) */
 void host_metal_vsync(int mode);
 #define HOST_METAL_VSYNC 1
 #define HOST_METAL_LOW_LATENCY_OFF 2
+#define HOST_METAL_VRR 4
+/* port/macos/host_metal.m: whether the window's screen has a variable
+refresh (ProMotion, an Adaptive-Sync display set to a variable rate):
+display.vrr's auto (0 on iOS) */
+int host_metal_display_variable(void);
 /* port/macos/host_metal.m: with vsync off, a start time for the game's
 frames on CLOCK_MONOTONIC (0: none), and the display's refreshes' period
 in nanoseconds (platform_frame_slot) */
@@ -1871,8 +1994,10 @@ static unsigned int platform_low_latency_flags(void)
 {
 	const char *mode = config_string("display.low_latency");
 
+	/* (VRR with display.low_latency off too: the frames' lead the most of
+	the last, not the last frame's, frame_pacing.h) */
 	if (platform_vrr())
-		return HOST_VULKAN_VRR;
+		return HOST_VULKAN_VRR | (mode && !strcmp(mode, "off") ? HOST_VULKAN_LOW_LATENCY_OFF : 0);
 	if (mode && !strcmp(mode, "on"))
 		return HOST_VULKAN_LOW_LATENCY_ON;
 	if (mode && !strcmp(mode, "off"))
@@ -2000,6 +2125,31 @@ static void menu_cursor_mouse_used(BOOL in_menus)
 }
 #endif
 
+#ifndef HALO_ANDROID
+/* display.monitor as the window last took it */
+static char platform_window_monitor[PLATFORM_DISPLAY_NAME_SIZE];
+
+/* the window centered on the display display.monitor names (the main one
+where it names none connected), out of fullscreen and back where it was in
+it, so the system moves it; display.monitor kept as taken */
+static void platform_window_to_saved_display(void)
+{
+	SDL_DisplayID display = platform_saved_display();
+	BOOL fullscreen = (SDL_GetWindowFlags(platform_window) & SDL_WINDOW_FULLSCREEN) != 0;
+
+	snprintf(platform_window_monitor, sizeof(platform_window_monitor), "%s", config_string("display.monitor"));
+	if (!display || display == SDL_GetDisplayForWindow(platform_window))
+		return;
+	if (fullscreen)
+		SDL_SetWindowFullscreen(platform_window, false);
+	SDL_SetWindowPosition(platform_window, SDL_WINDOWPOS_CENTERED_DISPLAY(display),
+		SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+	SDL_SyncWindow(platform_window);
+	if (fullscreen)
+		SDL_SetWindowFullscreen(platform_window, true);
+}
+#endif
+
 BOOL platform_video_initialize(unsigned long width, unsigned long height)
 {
 	if (platform_window)
@@ -2082,6 +2232,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 #endif
 	platform_fullscreen_requested = platform_fullscreen_setting();
 	platform_window_mode = platform_display_mode();
+	platform_window_to_saved_display();
 	platform_fullscreen_kind_apply();
 #endif
 #ifdef HALO_METAL
@@ -2173,6 +2324,9 @@ void platform_display_apply(void)
 
 	if (!platform_window)
 		return;
+	/* (a new display.monitor: the window moved to it) */
+	if (strcmp(platform_window_monitor, config_string("display.monitor")))
+		platform_window_to_saved_display();
 	platform_fullscreen_kind_apply();
 	/* Saving unrelated settings must preserve the window mode chosen by F11. */
 	if (mode != platform_window_mode)
@@ -2208,11 +2362,20 @@ static float platform_refresh_rate(void)
 #endif
 }
 
+static BOOL platform_vrr(void);
+static float platform_vrr_margin(void);
+
+/* the frames a second the game is paced to (display.dynamic_resolution's
+target): the display's refresh rate, or display.max_fps where that is lower;
+with VRR on, VRR's own cap under the refresh rate (frame_interval_ns), which
+the frames come at, not the refresh rate they never reach */
 float platform_frame_rate_target(void)
 {
 	float refresh = platform_refresh_rate() > 0.0f ? platform_refresh_rate() : 60.0f;
 	long maximum = config_integer("display.max_fps");
 
+	if (platform_vrr() && refresh > platform_vrr_margin())
+		refresh -= platform_vrr_margin();
 	return maximum > 0 && (float)maximum < refresh ? (float)maximum : refresh;
 }
 
@@ -2237,7 +2400,15 @@ turns VRR on once the game is fullscreen is followed. Windows says nothing
 reliable of it: there auto is off, and the player turns it on in Settings >
 Video. Not while battery saver is on, whose frames are a whole number of
 refreshes each (battery_saver.c). The choice and its reason are logged as
-they change. The Mac (Metal) and Android have none of it. */
+they change. Android has none of it.
+
+On the Mac (Metal), VRR on presents each frame in sync with the display
+(the layer's displaySyncEnabled) as soon as it is ready, not at the display
+link's refreshes: a ProMotion or Adaptive-Sync display then refreshes when
+the frame comes, inside its range (host_metal.m's host_metal_vsync). "auto"
+turns it on where the window's screen says its refresh is variable (its
+least refresh interval under its most: host_metal_display_variable), asked
+again every VRR_ASK_MS as the window moves between screens. */
 
 #define VRR_ASK_MS 2000u
 
@@ -2255,7 +2426,7 @@ static int platform_vrr_applied = -1;
 
 static BOOL platform_vrr(void)
 {
-#if defined(HALO_VULKAN) && !defined(HALO_ANDROID)
+#if (defined(HALO_VULKAN) && !defined(HALO_ANDROID)) || (defined(HALO_METAL) && !defined(HALO_IOS))
 	static unsigned long read_at = (unsigned long)-1;
 	static Uint64 asked_at;
 	static int on = -1;
@@ -2286,6 +2457,12 @@ static BOOL platform_vrr(void)
 	}
 	else
 	{
+#ifdef HALO_METAL
+		detected = host_metal_display_variable();
+		now_on = detected != 0;
+		snprintf(why, sizeof(why), "auto: %s", now_on ? "the window's screen has a variable refresh" :
+			"the window's screen has a fixed refresh");
+#else
 		detected = host_vulkan_vrr();
 		now_on = detected == HOST_VULKAN_VRR_GAMESCOPE || detected == HOST_VULKAN_VRR_DRM;
 		snprintf(why, sizeof(why), "auto: %s", detected == HOST_VULKAN_VRR_GAMESCOPE ? "gamescope says VRR is active" :
@@ -2293,6 +2470,7 @@ static BOOL platform_vrr(void)
 			detected == HOST_VULKAN_VRR_GAMESCOPE_OFF ? "gamescope says VRR is not active" :
 			detected == HOST_VULKAN_VRR_DRM_OFF ? "no display's DRM output has VRR enabled" :
 			"the system says nothing of VRR (display.vrr = \"on\" for a G-SYNC or FreeSync display)");
+#endif
 	}
 	if (now_on && battery_saver_active())
 	{
@@ -2323,9 +2501,9 @@ static BOOL platform_vrr(void)
 
 int platform_vrr_detected(void)
 {
-#if defined(HALO_METAL)
-	return PLATFORM_VRR_SYSTEM;
-#elif defined(HALO_ANDROID) || !defined(HALO_VULKAN)
+#if defined(HALO_METAL) && !defined(HALO_IOS)
+	return host_metal_display_variable() ? PLATFORM_VRR_FOUND : PLATFORM_VRR_NONE;
+#elif defined(HALO_ANDROID) || defined(HALO_IOS) || !defined(HALO_VULKAN)
 	return PLATFORM_VRR_NOT_HERE;
 #elif defined(HALO_WINDOWS)
 	return PLATFORM_VRR_UNKNOWN;
@@ -2430,7 +2608,8 @@ void platform_frame_rate_apply(void)
 		const char *low_latency = config_string("display.low_latency");
 
 		host_metal_vsync((platform_vsync() ? HOST_METAL_VSYNC : 0) |
-			(low_latency && !strcmp(low_latency, "off") ? HOST_METAL_LOW_LATENCY_OFF : 0));
+			(low_latency && !strcmp(low_latency, "off") ? HOST_METAL_LOW_LATENCY_OFF : 0) |
+			(platform_vrr_applied ? HOST_METAL_VRR : 0));
 	}
 	host_metal_battery_saver(saving);
 #elif defined(HALO_VULKAN)
@@ -3458,6 +3637,28 @@ BOOL platform_scoreboard_pointer(BOOL offered, struct platform_ui_pointer *point
 	scoreboard_pointer.right_clicks = 0;
 	scoreboard_pointer.wheel_steps = 0;
 	pthread_mutex_unlock(&input_lock);
+	/* (a scripted run, debug.test_input = "menu:...": its "point:<x>:<y>"
+	and "click:<x>:<y>" move and click the freed pointer, as the menus'
+	(platform_ui_pointer_read)) */
+	if (active && test_menu_run())
+	{
+		float x, y;
+		int width, height;
+		int clicked = platform_test_menu_click(&x, &y);
+
+		if (clicked)
+		{
+			SDL_GetWindowSize(platform_window, &width, &height);
+			pointer->x = pointer->click_x = x * width;
+			pointer->y = pointer->click_y = y * height;
+			pointer->moved = TRUE;
+			pointer->left_clicks = clicked == 1;
+			pthread_mutex_lock(&input_lock);
+			scoreboard_pointer.x = pointer->x;
+			scoreboard_pointer.y = pointer->y;
+			pthread_mutex_unlock(&input_lock);
+		}
+	}
 	return active;
 }
 #endif
@@ -3910,6 +4111,20 @@ void platform_pump_events(void)
 				event.key.scancode <= SDL_SCANCODE_F7)
 			{
 				menu_studio_keys |= 1 << (event.key.scancode - SDL_SCANCODE_F3);
+			}
+
+			/* Scroll Lock switches audio.propagation for the run, with
+			debug.audio_propagation_key (listening tests: port/linux/game/acoustic_game.c) */
+			if (event.key.down && !event.key.repeat && event.key.scancode == SDL_SCANCODE_SCROLLLOCK &&
+				config_boolean("debug.audio_propagation_key"))
+			{
+				const char *propagation = config_string("audio.propagation");
+				/* (xbox, enhanced, inhouse, and round again) */
+				const char *next = !propagation || !strcmp(propagation, "xbox") ? "enhanced" :
+					!strcmp(propagation, "enhanced") ? "inhouse" : "xbox";
+
+				config_set_for_run("audio.propagation", next);
+				platform_log("audio.propagation: %s (Scroll Lock)", next);
 			}
 
 			/* F12 releases or recaptures the mouse */

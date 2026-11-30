@@ -60,8 +60,13 @@ UPDATE = "main_menu/update"
 # the crash question (the last run closed unexpectedly: report.c), over the
 # main menu (_crash)
 CRASH = "main_menu/crash"
+# the safe graphics question (the last run lost the graphics device, the one
+# after it played safe: port/linux/src/safe_graphics.c), over the main menu (_safe)
+SAFE = "main_menu/safe"
 YES_NO = [("YES", "true"), ("NO", "false")]
 ON_OFF = [("ON", "true"), ("OFF", "false")]
+# audio.propagation's: the audio modes (port/linux/game/acoustic_game.c)
+AUDIO_MODES = [("XBOX", "xbox"), ("ENHANCED", "enhanced"), ("IN-HOUSE", "inhouse")]
 # the multiplayer armor colors, in the profile's order (player_profile.c)
 SHIELD_COLORS = ["white", "black", "red", "blue", "gray", "yellow", "green", "pink", "purple", "cyan", "cobalt",
                  "orange", "teal", "sage", "brown", "tan", "maroon", "salmon"]
@@ -526,7 +531,8 @@ SETTINGS_WIDE_SPINNER = 120
 SEGMENTED_MOST = 3
 SEGMENT_PAD, SEGMENT_LEAST, SEGMENT_GAP, SEGMENT_HEIGHT = 8, 48, 4, 18
 SEGMENT_NOT = {"display.vrr", "display.resolution", "display.window_size", "display.refresh_rate",
-               "audio.output_device", "audio.input_device", "display.benchmark_map", "display.gpu"}
+               "audio.output_device", "audio.input_device", "display.benchmark_map", "display.gpu",
+               "display.monitor"}
 
 # ---------- the tall layout (the menu engine's: docs/menu_engine.md, "Deliberate differences")
 #
@@ -692,6 +698,9 @@ KEYBOARD_LAYOUTS = [("AUTO", "auto"), ("QWERTY", "qwerty"), ("AZERTY", "azerty")
 # input.rumble_strength's: the motors' strength, in percent
 RUMBLE_STRENGTHS = [(f"{percent}%", str(percent)) for percent in range(0, 101, 10)]
 STICK_DEAD_ZONES = [("DEFAULT (27%)", "-1")] + [(f"{percent}%", str(percent)) for percent in range(0, 51, 5)]
+# (with the GOAT menus, STICK TEST, -2: the stick's own, kept by the Stick Test
+# from its drift at rest; port/linux/src/stick_dead_zone.inc)
+STICK_DEAD_ZONES_TESTED = STICK_DEAD_ZONES[:1] + [("STICK TEST", "-2")] + STICK_DEAD_ZONES[1:]
 # input.left_stick_outer_dead_zone's and right's: the part of the travel at
 # the rim read as full (none, the game's own: full only at the rim)
 STICK_OUTER_DEAD_ZONES = [("NONE", "0")] + [(f"{percent}%", str(percent)) for percent in range(5, 31, 5)]
@@ -700,6 +709,8 @@ STICK_OUTER_DEAD_ZONES = [("NONE", "0")] + [(f"{percent}%", str(percent)) for pe
 # PANINI_FIELD_OF_VIEW_MOST: why 160)
 FIELDS_OF_VIEW = Slider(80, 160, 5, 20, 160,
                         stops=(("DEFAULT", "0"),) + tuple((str(n), str(n)) for n in range(80, 161, 5)))
+# display.safe_area's: 85% to 100% of the screen, a monitor's whole screen and a TV's usual 90% named
+SAFE_AREAS = [(f"{n}%" + {90: " TV", 100: " MONITOR"}.get(n, ""), str(n)) for n in range(85, 101)]
 # display.viewmodel_fov's: to 150, the widest rectilinear view (menu_functions.c's
 # settings_viewmodel_fov_stops)
 WEAPON_FIELDS_OF_VIEW = Slider(80, 150, 5, 20, 150, stops=FIELDS_OF_VIEW.stops[:-2])
@@ -728,6 +739,11 @@ MENU_FRAME_RATE_LIMITS = [("REFRESH", "0")] + [(str(n), str(n)) for n in (30, 60
 # display.gamma's: Halo PC's gamma, past 1 brighter; 1 none (d3d8_device.c's
 # GAMMA_LEAST and GAMMA_MOST)
 GAMMA = Slider(0.5, 2.0, 0.05, 0.5, 2.0)
+# display.color_filter's: the color-blind correction filters
+# (port/linux/src/xgpu_hdr.h), and display.color_filter_strength's:
+# how far, 0 to 100 percent
+COLOR_FILTERS = [("OFF", "off"), ("PROTAN", "protan"), ("DEUTAN", "deutan"), ("TRITAN", "tritan")]
+COLOR_FILTER_STRENGTHS = Slider(0, 100, 5, 0, 100, whole=True)
 # display.panini's: its strength, off (0) to 1; any of 0 to 1 typed; and
 # display.panini_vertical's, 0 to 1
 PANINI_STRENGTHS = Slider(0.0, 1.0, 0.25, 0.0, 1.0,
@@ -817,6 +833,9 @@ DLSS_ADDON = "screens/dlss_addon"
 # screens/game_data.xml): the maps' sources, each its state, ADD and OPEN
 # FOLDER, the copies run in the game
 GAME_DATA = "screens/game_data"
+# Settings' LICENSES (port/linux/src/licenses_page.c, port/assets/menus/
+# screens/licenses.xml)
+LICENSES = "screens/licenses"
 # input.gyro_sensitivity's: the view's degrees for each degree the controller turns
 GYRO_SENSITIVITY = Slider(0.25, 8.0, 0.05, 0.05, 20.0)
 # input.gyro_smoothing's strengths (gyro_aim.c's gyro_aim_smoothing)
@@ -978,6 +997,11 @@ PAGES = {
             ("FIRST PERSON ›", None, _page_screen(*FIRST_PERSON),
              "The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a "
              "passenger's view, and your weapon, body and shields.", None),
+            # (display.safe_area: the menus fitted and the HUD's corners moved into it,
+            # port/linux/game/safe_area.inc)
+            ("SAFE AREA", "display.safe_area", SAFE_AREAS,
+             "How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your "
+             "TV's edges. 100% suits a monitor, about 90% a TV.", None),
             (SECTION, "GRAPHICS"),
             # (Classic or Enhanced, CUSTOM while any setting it chooses is
             # another value: menu_functions.c's graphics_preset_show; choosing
@@ -1048,6 +1072,10 @@ PAGES = {
              "The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it "
              "as it is.", "desktop"),
             # (port/linux/src/dsound_sdl.c's night_compress)
+            # (audio.propagation: port/linux/game/acoustic_game.c)
+            ("AUDIO MODE", "audio.propagation", AUDIO_MODES,
+             "How sounds reach you past walls and doors. Xbox as the Xbox did; Enhanced follows the level's "
+             "shape; In-house adds the air and edges.", None),
             ("LISTENING MODE", "audio.listening_mode", [("DEFAULT", "default"), ("NIGHT", "night")],
              "Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds "
              "come up, explosions and gunfire come down.", None),
@@ -1065,6 +1093,22 @@ PAGES = {
             ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
              "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
              "is shown in English.", None),
+            (SECTION, "COLOR FILTER"),
+            # (display.color_filter: one 3x3 matrix over the whole
+            # frame in its last pass, xgpu_hdr.c's xgpu_hdr_color_filter_rows; not the VR
+            # build's: SETTINGS_ROW_WHEN)
+            ("COLOR FILTER", "display.color_filter", COLOR_FILTERS,
+             "Shifts the colors the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) "
+             "or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are.",
+             None),
+            # (dimmed while the filter is off: SETTINGS_ROW_ENABLED)
+            ("FILTER STRENGTH", "display.color_filter_strength", COLOR_FILTER_STRENGTHS,
+             "How far the color filter shifts the colors: 100% fully, lower a little. Off shows the game as it is "
+             "drawn.|Click the number (or press A) to type any from 0 to 100.", None),
+            # (port/linux/game/subtitles.c's plate)
+            ("SUBTITLE PLATE", "display.subtitles_plate", [("STANDARD", "standard"), ("SOLID", "solid"), ("NONE", "none")],
+             "The dark plate behind a subtitle. Standard is see-through; Solid is opaque for the clearest reading; "
+             "None draws only the text and its outline.", None),
             (SECTION, "ADVANCED AUDIO"),
             # (port/linux/src/dsound_sdl.c's stereo spread)
             ("STEREO SPREAD", "audio.stereo_spread", STEREO_SPREADS,
@@ -1073,6 +1117,28 @@ PAGES = {
             ("RESAMPLER", "audio.resampler", [("XBOX", "xbox"), ("CLEAN", "sinc"), ("CLASSIC", "linear")],
              "How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; "
              "Classic is brighter but harsher. Xbox and Classic cost a little less.", None),
+            # (audio.menu_sounds: source/interface/ui_widget.c's ui_play_audio_feedback_sound; the VOLUME
+            # page has no room left)
+            ("MENU SOUNDS", "audio.menu_sounds", ON_OFF,
+             "The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own "
+             "sounds play as set.", None),
+            # (port/linux/game/acoustic_game.c's prebake; dimmed unless
+            # audio.propagation is "inhouse": settings_condition_term's
+            # inhouse_heard)
+            ("PRE-BAKE BEFORE PLAY", "audio.inhouse_prebake", ON_OFF,
+             "In-house 3D audio (a test) works out each area's echoes as it loads, so every room sounds right "
+             "from the first second.|The load waits for it the first time: seconds on a fast processor, up to "
+             "two minutes on a slow one. After that it is read from disk.", None),
+            # (port/linux/src/dsound_sdl.c's panned render and bass management;
+            # both read when the game starts)
+            ("SPEAKER RENDER", "audio.speaker_render", [("XBOX", "xbox"), ("PANNED", "panned")],
+             "On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back "
+             "pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. "
+             "Takes effect when the game restarts.", "desktop"),
+            ("CROSSOVER", "audio.crossover_hz",
+             [("OFF", "0"), ("60 HZ", "60"), ("80 HZ", "80"), ("100 HZ", "100"), ("120 HZ", "120")],
+             "With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for "
+             "speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.", "desktop"),
         ],
     },
     VOICE_CHAT[0]: {
@@ -1297,10 +1363,26 @@ PAGES = {
              "Saves a report (the log, your settings and GPU, the frame rate and a screenshot) and opens a "
              "GitHub issue filled in with it: say what happened, drag in the report's file, submit. F8 does the "
              "same in a game, its screenshot that moment.", None, "report", "port settings report"),
+            # (port/linux/src/safe_graphics.c: after a lost graphics device, one
+            # safe session and the KEEP SAFE / RESTORE question)
+            ("SAFE GRAPHICS", "display.safe_graphics_offer", [("ASK", "ask"), ("OFF", "off")],
+             "After a graphics driver crash, the next session plays windowed at native "
+             "resolution, with HDR, upscaling and anti-aliasing off at 60 FPS; the start after it asks whether to "
+             "keep them.|Off never changes your graphics.", "computer"),
             (SECTION, "ABOUT"),
             ("GOAT H1", None, None,
              "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 "
              "is a free fan project.", None, "about"),
+            # (with the GOAT menus, in its place: a press copies this build's and
+            # the computer's details, menu_functions.c's about_press)
+            ("GOAT H1", None, None,
+             "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 "
+             "is a free fan project.|Select it to copy this build's and your computer's details in one line, to paste "
+             "into a problem report.", None, "about_copy", "port settings about"),
+            # (port/linux/src/licenses_page.c: this build's)
+            ("LICENSES ›", None, LICENSES,
+             "GOAT H1's license and those of the software and fonts this build carries, each to read in full.",
+             None, "licenses"),
         ],
     },
     # (port/linux/game/mods.c: this machine's, every profile's; MANAGE MODS
@@ -1494,6 +1576,12 @@ PAGES = {
     FRAME_RATE[0]: {
         "screen": FRAME_RATE[1], "title": "FRAME RATE & SYNC",
         "rows": [
+            # (port/linux/game/menu_tags.c adds the connected displays by
+            # name, and display.monitor's while it names one not connected)
+            ("DISPLAY", "display.monitor", [("MAIN DISPLAY", "main")],
+             "Which display the game opens on, centered. Main display is the system's own main one. A display "
+             "unplugged stays chosen; until it is back, the game opens on the main one.|Dimmed while only one "
+             "display is connected.", "computer"),
             ("VSYNC", "display.vsync", ON_OFF,
              "Shows each frame at a refresh of the display: even motion that never tears. With Low Latency it adds "
              "almost no input lag. It is on in the Steam Deck's Game Mode.", None),
@@ -1609,6 +1697,14 @@ PAGES = {
              "Shows how the game runs, at the bottom right. Simple is the frame rate: green is 30 or more, red "
              "under 30. Detailed adds the frame time, the 1% low, and the milliseconds spent on the GPU, the render "
              "thread, the game and waiting for the display.",
+             None),
+            # (display.perf_overlay_corner: perf_overlay.c's
+            # perf_overlay_place_corner)
+            ("OVERLAY CORNER", "display.perf_overlay_corner",
+             [("BOTTOM RIGHT", "bottom_right"), ("BOTTOM LEFT", "bottom_left"), ("TOP RIGHT", "top_right"),
+              ("TOP LEFT", "top_left")],
+             "The corner the performance overlay sits in: the frame rate in the corner, the Detailed times "
+             "beside it. Bottom right is where the console drew it.",
              None),
             # (debug.timings: profile.c's sections, perf_overlay.c's lines,
             # the Vulkan passes' owners)
@@ -1969,12 +2065,25 @@ PAGES = {
             ("LEFT STICK", "input.left_stick_dead_zone", STICK_DEAD_ZONES,
              "How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start "
              "walking sooner. Default is the game's own, 27%.|The touch controls' stick too.", None),
+            # (with the GOAT menus, in its place: STICK TEST among the choices)
+            ("LEFT STICK", "input.left_stick_dead_zone", STICK_DEAD_ZONES_TESTED,
+             "How far the left stick moves before you move. Raise it for a stick that drifts; lower it to start "
+             "walking sooner. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from "
+             "the stick's drift (24% before it has).|The touch controls' stick too.", None, "left_stick_dead_zone_tested"),
             ("RIGHT STICK", "input.right_stick_dead_zone", STICK_DEAD_ZONES,
              "How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for "
              "finer aim. Default is the game's own, 27%.", None),
+            ("RIGHT STICK", "input.right_stick_dead_zone", STICK_DEAD_ZONES_TESTED,
+             "How far the right stick moves before the view turns. Raise it for a stick that drifts; lower it for "
+             "finer aim. Default is the game's own, 27%. STICK TEST takes the dead zone the Stick Test kept from the "
+             "stick's drift (27% before it has).", None, "right_stick_dead_zone_tested"),
             ("STICK TEST ›", None, STICK_TEST,
              "See what each stick reads, and what the game takes from it with the dead zones and shape set here: "
-             "find a stick's drift, then set its dead zone just past it.", None),
+             "find a stick's drift, then set its dead zone just past it.", None, "stick_test"),
+            ("STICK TEST ›", None, STICK_TEST,
+             "See what each stick reads, and what the game takes from it with the dead zones and shape set here: "
+             "find a stick's drift, then set its dead zone just past it, or to STICK TEST, which keeps it. Turn a stick "
+             "round its edge to see how far its middle is off.", None, "stick_test_tested"),
             (SECTION, "OUTER DEAD ZONES"),
             ("LEFT STICK", "input.left_stick_outer_dead_zone", STICK_OUTER_DEAD_ZONES,
              "How much of the left stick's travel at its edge counts as a full push. Raise it for a worn stick "
@@ -2394,9 +2503,11 @@ SETTINGS_SEARCH_WORDS = {
             "look_dead_zone_shape"],
     "acceleration": ["look_acceleration_strength", "look_acceleration_time", "aim_style",
                      "modern_aim_acceleration_angle", "modern_aim_acceleration_threshold"],
-    "deadzone": ["stick_settings", "left_stick_dead_zone", "right_stick_dead_zone", "left_stick_outer_dead_zone",
-                 "right_stick_outer_dead_zone", "look_dead_zone_shape", "stick_test"],
-    "drift": ["stick_test", "left_stick_dead_zone", "right_stick_dead_zone"],
+    "deadzone": ["stick_settings", "left_stick_dead_zone", "right_stick_dead_zone", "left_stick_dead_zone_tested",
+                 "right_stick_dead_zone_tested", "left_stick_outer_dead_zone",
+                 "right_stick_outer_dead_zone", "look_dead_zone_shape", "stick_test", "stick_test_tested"],
+    "drift": ["stick_test", "left_stick_dead_zone", "right_stick_dead_zone", "stick_test_tested",
+              "left_stick_dead_zone_tested", "right_stick_dead_zone_tested"],
     "rumble": ["vibration", "rumble_strength"], "haptics": ["rumble_strength", "trigger_resistance"],
     "dualsense": ["trigger_resistance"], "adaptive": ["trigger_resistance"],
     "keybinds": ["key_bindings"], "keys": ["key_bindings"],
@@ -2414,7 +2525,7 @@ SETTINGS_SEARCH_WORDS = {
     "bug": ["report"], "crash": ["report"],
     "intro": ["movies"],
     "lag": ["low_latency"],
-    "monitor": ["mode", "resolution", "refresh_rate"],
+    "monitor": ["monitor", "mode", "resolution", "refresh_rate"],
     "preset": ["graphics"],
 }
 # words that find no row but a place in the game that is not Settings': the
@@ -2512,10 +2623,10 @@ def settings_crumbs() -> dict:
     return crumbs
 
 
-# the settings whose rows have the wider spinner (a device's name; a GPU's
+# the settings whose rows have the wider spinner (a device's or display's name; a GPU's
 # short: menu_tags.c's pc_menu_gpu_short_name)
-WIDE_SETTINGS = {"audio.output_device", "audio.input_device", "display.gpu", "streamer.slurs", "streamer.swearing",
-                 "streamer.insults"}
+WIDE_SETTINGS = {"audio.output_device", "audio.input_device", "display.gpu", "display.monitor", "streamer.slurs",
+                 "streamer.swearing", "streamer.insults"}
 
 # Teamplay Options' rows of the port's (_teamplay_options_extras): the
 # gametype's FORCE TEAM SPAWNS, then the host's voice chat and vote kicks;
@@ -2892,7 +3003,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -2906,10 +3017,34 @@ SETTINGS_NOT_IN_VR = {"menu_cursor", "gamma"}
 # still saying why). Their terms: "<key>=<value>", another row's value shown
 # (its spinner's); in_game, profile (one being edited), vr (the game in the
 # headset), vr_build, refresh_rates (fullscreen can set the display's rate),
+# displays (more than one display connected),
 # vrr_found and vrr_system (platform_vrr_detected's), gyro (a controller's
 # gyroscope connected), weapon_held (in a game, a weapon held: Weapon
 # Position's THIS WEAPON rows); "!" not, "+" and, a space or.
 SETTINGS_ROW_WHEN = {
+    # (ABOUT's copy with the GOAT menus, in the stock row's place)
+    "about": "!goat_menus", "about_copy": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "safe_graphics_offer": "goat_menus",
+    "perf_overlay_corner": "goat_menus",
+    "safe_area": "goat_menus",
+    "licenses": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "menu_sounds": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "monitor": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus; the stock row, in the same
+    # place, without them)
+    "left_stick_dead_zone": "!goat_menus", "left_stick_dead_zone_tested": "goat_menus",
+    "right_stick_dead_zone": "!goat_menus", "right_stick_dead_zone_tested": "goat_menus",
+    "stick_test": "!goat_menus", "stick_test_tested": "goat_menus",
+    # (a row a GOAT feature adds to a stock page: shown only with the GOAT
+    # menus, settings_condition_term's goat_menus)
+    "subtitles_plate": "goat_menus",
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
@@ -2919,9 +3054,15 @@ SETTINGS_ROW_WHEN = {
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
     "max_fps": "vsync=false",
+    # (the audio mode's row: a GOAT feature on a stock page)
+    "propagation": "goat_menus",
+    # (the panned render's rows: GOAT features on a stock page)
+    "speaker_render": "goat_menus", "crossover_hz": "goat_menus",
     # (the headset's menus have no desktop pointer; the VR build never curves
     # its frames, nor draws through the Panini projection)
-    "menu_cursor": "!vr", "gamma": "!vr_build", "panini": "!vr_build", "panini_vertical": "!vr_build",
+    "menu_cursor": "!vr", "gamma": "!vr_build", "color_filter": "!vr_build+goat_menus",
+    "color_filter_strength": "!vr_build+goat_menus",
+    "panini": "!vr_build", "panini_vertical": "!vr_build",
     # (the VR build draws its eyes in 8 bits)
     "output_depth": "!vr_build",
     # (display.soft_particles: where the renderer draws it, Vulkan's;
@@ -2975,9 +3116,13 @@ SETTINGS_ROW_ENABLED = {
     "shadows": "!rt_lighting_on", "ambient_occlusion": "!rt_lighting_on",
     # (the flick's time while the flick stick is on)
     "flick_stick_time": "flick_stick=true",
+    # (the color filter's strength while a filter is chosen)
+    "color_filter_strength": "!color_filter=off",
     # (macOS's Metal and ProMotion set it: SET BY MACOS; its frame cap only
     # while it is on)
     "vrr": "!vrr_system",
+    # (Frame Rate & Sync's Display while more than one display is connected)
+    "monitor": "displays",
     "vrr_cap_margin": "vrr=on+!vrr_system vrr=auto+vrr_found+!vrr_system",
     # (Modern aim's tunables only while it aims: input.aim_style, on the
     # Gyro & Flick Stick page: menu_functions.c's aim_modern)
@@ -3001,6 +3146,9 @@ SETTINGS_ROW_ENABLED = {
     # (the headshot indicator's dot is in the high-res reticles: Interface's
     # HIGH-RES HUD, menu_functions.c's high_res_hud_on)
     "headshot_indicator": "high_res_hud_on",
+    # (audio.inhouse_prebake: only "inhouse" bakes: settings_condition_term's inhouse_heard;
+    # a GOAT feature on a stock page)
+    "inhouse_prebake": "inhouse_heard+goat_menus",
 }
 
 
@@ -3013,6 +3161,29 @@ def _settings_row_when(key: str, setting, platform):
     if not platform:
         return condition
     return " ".join(f"{name}+{term}" for name in platform.split() for term in condition.split())
+
+
+def goat_only(key: str) -> bool:
+    """whether a row is shown only with the GOAT menus (each term of its
+    SETTINGS_ROW_WHEN has goat_menus): a row a GOAT feature adds to a stock
+    page. The classic engine never shows the GOAT menus, so its pages do not
+    place the row (_settings_page), and a page fits without it
+    (test_port_settings.py's test_settings_rows_fit)"""
+    condition = SETTINGS_ROW_WHEN.get(key)
+    return bool(condition) and all("goat_menus" in term.split("+") for term in condition.split())
+
+
+def _goat_only_section(rows: list, start: int) -> bool:
+    """whether a section's rows are all shown only with the GOAT menus
+    (goat_only): the classic engine's pages leave it out with them"""
+    keys = []
+    for entry in rows[start + 1:]:
+        if entry[0] == SECTION:
+            break
+        label, setting, _choices, _help, _platform, *named = entry
+        keys.append(named[0] if named else setting.split(".", 1)[1] if setting else
+                    re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_"))
+    return bool(keys) and all(goat_only(key) for key in keys)
 
 
 def segmented(setting, choices) -> bool:
@@ -3049,13 +3220,17 @@ def _settings_page(folder: str, page: dict, g: SettingsLayout = SETTINGS_CLASSIC
     labels, helps, children, extra = [], [page.get("about", "")], [], []
     for index, entry in enumerate(page["rows"]):
         if entry[0] == SECTION:
+            # (not placed on the classic engine's page: goat_only; its widgets
+            # kept, the tall layout's looks taken from them)
+            placed = not (g is SETTINGS_CLASSIC and _goat_only_section(page["rows"], index))
             # (a section's title over its line, which the list passes over:
             # menu_functions.c's settings_rows_pack disables it)
             platform = _settings_platform(page["rows"], index)
             name = f"{base}/section_{index}"
-            if labels:
+            if labels and placed:
                 y += g.section_gap
-            children.append(f'<child{attributes([("widget", name), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
+            if placed:
+                children.append(f'<child{attributes([("widget", name), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
             extra += _widget(name, [("width", SETTINGS_ROW_WIDTH), ("height", g.section_height),
                                     ("bitmap", g.section_picture), ("platform", platform),
                                     ("wide", wide(-WIDE_HALF, SETTINGS_WIDE_ROWS)),
@@ -3070,17 +3245,20 @@ def _settings_page(folder: str, page: dict, g: SettingsLayout = SETTINGS_CLASSIC
                                                       ("text_scale", g.text_scale)])
             labels.append(entry[1])
             helps.append("")
-            y += g.section_step
+            y += g.section_step if placed else 0
             continue
         label, setting, choices, help_text, platform, *named = entry
         # (a link's by its label: "ADVANCED GRAPHICS ›", advanced_graphics)
         key = named[0] if named else setting.split(".", 1)[1] if setting else \
             re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
         row = f"{base}/op_{key}"
-        if key in SETTINGS_SAME_PLACE or setting == "display.window_size":
-            y -= g.row_step
-        children.append(f'<child{attributes([("widget", row), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
-        y += g.row_step
+        # (not placed on the classic engine's page: goat_only; its widgets
+        # kept, the tall layout's looks taken from them)
+        if not (g is SETTINGS_CLASSIC and goat_only(key)):
+            if key in SETTINGS_SAME_PLACE or setting == "display.window_size":
+                y -= g.row_step
+            children.append(f'<child{attributes([("widget", row), ("x", SETTINGS_ROW_X), ("y", y), ("platform", platform)])}/>')
+            y += g.row_step
         status = key in SETTINGS_STATUS_ROWS
         # (a label menu_functions.c writes: no text of a list's, which a text
         # box draws in place of its own; wider, its value narrower and at the
@@ -8951,6 +9129,10 @@ CAMPAIGN_HINTS = ["Pick up where you left off: no mission or difficulty to choos
                   "",
                   "",
                   "Play the mission in progress again from its start."]
+# Choose Mission's CONTINUE FROM... (the kept checkpoints: port/assets/menus/screens/checkpoints.xml,
+# checkpoint_menu.inc), beside BACK, shown while the profile has some
+CAMPAIGN_PROMPT_HISTORY = ("prompt_history", "%left-trigger CONTINUE FROM...", 132, 124,
+                           '<on event="a" run="port campaign history" open="screens/checkpoints"/>')
 # Choose Mission's RESTART (on the saved game's mission), beside SELECT
 CAMPAIGN_PROMPT_RESTART = ("prompt_restart", "%y-button RESTART", 260, 124,
                            '<on event="a" run="port campaign missions restart" open="main_menu/campaign/restart_screen"/>')
@@ -9418,6 +9600,8 @@ def _missions() -> list:
     select_x = 640 - WIDE_MARGIN - 124 if tall else 388
     back_x = WIDE_MARGIN if tall else 516
     restart_x = select_x - 8 - CAMPAIGN_PROMPT_RESTART[3] if tall else CAMPAIGN_PROMPT_RESTART[2]
+    # (CONTINUE FROM... beside BACK, at the left)
+    history_x = back_x + 96 + 8 if tall else CAMPAIGN_PROMPT_HISTORY[2]
     lines = _widget(f"{base}/mission_screen", [("width", 640), ("height", 480),
                                                ("flags", "pass_unhandled_to_focused_child"),
                                                ("bitmap", TALL_BACKGROUND if tall else "bitmaps/gradient")],
@@ -9432,6 +9616,7 @@ def _missions() -> list:
                      '<on event="white" run="port campaign tab previous"/>',
                      '<on event="black" run="port campaign tab next"/>',
                      f'<on event="y" run="port campaign missions restart" open="{base}/restart_screen"/>',
+                     '<on event="left_trigger" run="port campaign history" open="screens/checkpoints"/>',
                      f'<child widget="{base}/mission_cards"/>',
                      f'<child widget="{base}/header_missions"/>',
                      f'<child widget="{base}/source_prompt_previous"/>',
@@ -9549,7 +9734,8 @@ def _missions() -> list:
                                                  ("flags", "pass_unhandled_to_focused_child left_right_tabs_items")],
                      [f'<child widget="{base}/prompt_select" x="{select_x}" y="1"/>',
                       f'<child widget="{base}/prompt_back" x="{back_x}" y="1"/>',
-                      f'<child widget="{base}/{CAMPAIGN_PROMPT_RESTART[0]}" x="{restart_x}" y="1"/>'])
+                      f'<child widget="{base}/{CAMPAIGN_PROMPT_RESTART[0]}" x="{restart_x}" y="1"/>',
+                      f'<child widget="{base}/{CAMPAIGN_PROMPT_HISTORY[0]}" x="{history_x}" y="1"/>'])
     lines += _widget(f"{base}/prompt_select", [("type", "text"), ("width", 124), ("height", PART_PROMPT_HEIGHT),
                                                ("wide", prompt_wide(select_x, 124)),
                                                ("past", past(PAST_HALF) if tall else None),
@@ -9565,6 +9751,16 @@ def _missions() -> list:
     lines += _widget(f"{base}/{name}", [("type", "text"), ("width", width), ("height", PART_PROMPT_HEIGHT),
                                         ("wide", prompt_wide(restart_x if tall else x, width)),
                                         ("past", past(PAST_HALF) if tall else None),
+                                        ("bitmap", part_highlight(width, PART_PROMPT_HEIGHT)), ("text", words),
+                                        ("font", "ui\\small_ui"), ("color", PART_TEXT), ("text_x", 8),
+                                        ("text_y", caps_text_y(PART_PROMPT_HEIGHT))],
+                     [handler, handler.replace('event="a"', 'event="start"'),
+                      '<on event="left_mouse" run="mouse emit accept event"/>'])
+    # (CONTINUE FROM..., shown while the profile has kept checkpoints: as RESTART is made, at the left)
+    name, words, x, width, handler = _prompt_fitted(CAMPAIGN_PROMPT_HISTORY, 8, False)
+    lines += _widget(f"{base}/{name}", [("type", "text"), ("width", width), ("height", PART_PROMPT_HEIGHT),
+                                        ("wide", prompt_wide(history_x if tall else x, width)),
+                                        ("past", past(-PAST_HALF) if tall else None),
                                         ("bitmap", part_highlight(width, PART_PROMPT_HEIGHT)), ("text", words),
                                         ("font", "ui\\small_ui"), ("color", PART_TEXT), ("text_x", 8),
                                         ("text_y", caps_text_y(PART_PROMPT_HEIGHT))],
@@ -9817,6 +10013,13 @@ GOAT_TABS = [
     ("SYSTEM", [("profile_settings", None), ("mods_settings", None), ("interface_settings/streaming", None)],
      [("ONLINE", "network_setup")]),
 ]
+# (a tab's bind rows, after a section's rows (by its title): every action of Key Bindings' page, or of Button
+# Remapping's, a row of its own under its group's heading, beside the row that opens that page, which stays. Each
+# is one row of kind "bind" here, its key saying which (goat_settings.inc's goat_bind_list), opening that page)
+GOAT_BINDS = {
+    "CONTROLS": {"MOUSE AND KEYBOARD": ("keys", "KEY BINDINGS", KEY_BINDINGS),
+                 "LAYOUT & FEEDBACK": ("buttons", "BUTTON REMAPPING", BUTTON_REMAPPING)},
+}
 
 
 def _page_row_key(entry) -> str:
@@ -9868,10 +10071,15 @@ def _model_goat() -> list:
              "<model>"]
     for tab, sections, links in GOAT_TABS:
         inner = []
+        binds = GOAT_BINDS.get(tab, {})
         for index, (title, rows) in enumerate(goat_tab_rows(sections)):
             inner += _model_element("section", [("key", f"section_{index}"), ("title", title)])
             inner += [f"\t\t<row{attributes([('key', key), ('kind', 'ref'), ('open', screen)])}/>"
                       for screen, key in rows]
+            if title in binds:
+                key, label, (folder, screen) = binds[title]
+                inner += _model_element("row", [("key", key), ("kind", "bind"), ("label", label),
+                                                ("open", f"{PE}/{folder}/{screen}")])
         for label, folder in links:
             inner += _model_element("row", [("key", folder.rsplit("/", 1)[-1]), ("kind", "link"), ("label", label),
                                             ("open", f"{PE}/{folder}/{PAGES[folder]['screen']}")])
@@ -9991,6 +10199,10 @@ def multiplayer_files() -> dict:
                                            "the style of the PC version's Quit (tools/port_settings.py) -->",
                                            head[2]]
         + _crash() + ["</menus>", ""],
+        SAFE.replace("/", ".") + ".xml": [head[0], "<!-- The safe graphics question (KEEP SAFE / RESTORE, after a "
+                                          "lost graphics device), in the style of the PC version's Quit "
+                                          "(tools/port_settings.py) -->", head[2]]
+        + _safe() + ["</menus>", ""],
     }
 
 
@@ -10323,6 +10535,42 @@ def _crash() -> list:
     lines += _strings(f"{base}/crash_prompt",
                       ["GOAT H1 closed unexpectedly last time. Report it? A report is saved, and its GitHub issue "
                        "opens for you to send."])
+    return lines
+
+
+def _safe() -> list:
+    """the safe graphics question (port/linux/src/safe_graphics.c: the run
+    before the last lost the graphics device, the last one played with safe
+    graphics and ended well), laid out as the crash question is (_crash), over
+    the main menu (menu_functions.c's pc_menu_safe_question_open): KEEP SAFE
+    ("port safe keep": the safe graphics saved as the player's settings) and
+    RESTORE ("port safe restore": the player's own back); B keeps them, the
+    safer answer"""
+    base = SAFE
+    keep = 'run="port safe keep" back="true"'
+    lines = _widget(f"{base}/safe_screen",
+                    [("controller", 1), ("left", DIALOG_LEFT), ("top", DIALOG_TOP), ("width", DIALOG_WIDTH),
+                     ("height", DIALOG_HEIGHT), ("flags", "pass_unhandled_to_focused_child"),
+                     ("bitmap", "bitmaps/alert_bkd")],
+                    [f'<on event="b" {keep}/>', f'<on event="back" {keep}/>',
+                     f'<child widget="{base}/safe_message"/>',
+                     f'<child widget="{base}/button_bar" x="182" y="293"/>',
+                     f'<child widget="{base}/header_safe" x="182" y="164"/>'])
+    lines += _dialog_message(f"{base}/safe_message", [("string_list", f"{base}/safe_prompt")])
+    lines += _widget(f"{base}/header_safe",
+                     [("type", "text"), ("controller", 1), ("width", 200), ("height", 20), ("text", "SAFE GRAPHICS"),
+                      ("font", "ui\\large_ui"), ("color", "#FF2896FF")], [])
+    lines += _widget(f"{base}/button_bar",
+                     [("type", "column_list"), ("width", 256), ("height", 20),
+                      ("flags", "pass_unhandled_to_focused_child up_down_tabs_items left_right_tabs_items")],
+                     [f'<child widget="{base}/button_keep"/>', f'<child widget="{base}/button_restore" x="128"/>'])
+    lines += _text_button(f"{base}/button_keep", "KEEP SAFE", [f'<on event="a" {keep}/>', f'<on event="start" {keep}/>'])
+    lines += _text_button(f"{base}/button_restore", "RESTORE",
+                          ['<on event="a" run="port safe restore" back="true"/>',
+                           '<on event="start" run="port safe restore" back="true"/>'])
+    lines += _strings(f"{base}/safe_prompt",
+                      ["The graphics driver crashed, so GOAT H1 last played with safe graphics. Keep them, or restore "
+                       "your own settings?"])
     return lines
 
 

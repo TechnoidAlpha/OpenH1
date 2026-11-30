@@ -35,13 +35,16 @@ kept on the item of the same id.
 #include "menu_engine.h"
 #include "menu_screens.h"
 #include "menu_table.h"
+#include "menu_nav.h" /* port: port/linux/game/menu_nav.c */
 #include "menu_widget.h"
 #include "menu_spartan.h"
+#include "galaxy_sky.h"
 #include "network_host_controls.h"
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
 #include "../src/dlss_addon.h" /* port: port/linux/src/dlss_addon.c */
 #include "../src/game_data_page.h" /* port: port/linux/src/game_data_page.c */
+#include "../src/licenses_page.h" /* port: port/linux/src/licenses_page.c */
 #include "custom_edition_maps.h"
 #include "mcc_maps.h"
 
@@ -81,8 +84,17 @@ short ui_widget_port_wide_extra(void);
 short ui_widget_port_past_extra(void);
 short ui_widget_port_foot_lift(void);
 int ui_widget_port_touch_menus(void);
+/* (a screen of the keyboard's own keys shown: halo_keyboard.h's) */
+void halo_keyboard_menu_keys(void);
+/* (whether the console or a chat's line is typed into: console.c's,
+network_chat.c's) */
+boolean console_is_active(void);
+boolean network_chat_typing(void);
+struct widget_instance *ui_widget_port_active_screen(short local_player_index);
 boolean ui_widget_port_hover_focused(void);
 boolean ui_widget_port_take_click(short *x, short *y);
+boolean ui_widget_port_pointer_place(short *x, short *y, boolean *held);
+void menu_shape_caret(real x, real y0, real y1, real width, pixel32 color);
 /* (menu_functions.c: the server browser's actions, for the hand-written
 browser's) */
 boolean pc_menu_browser_tab(char const *word);
@@ -111,6 +123,7 @@ int pc_menu_layout_action(char const *name, short row);
 /* (menu_functions.c's goat_settings.inc: GOAT Settings' rows, their words,
 its actions (the row given), and whether it takes Settings' place) */
 extern struct menu_table_source const pc_menu_goat_source;
+extern struct menu_table_source const pc_menu_goat_changes_source;
 int pc_menu_goat_value(char const *name, char *value, unsigned long size);
 int pc_menu_goat_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
 	int *deleted);
@@ -130,6 +143,8 @@ the most items a screen's list makes */
 #define SCREEN_ID_LENGTH 32
 #define SCREEN_ACTION_LENGTH 48
 #define SCREEN_MAXIMUM_BUTTONS 4
+/* the most <art>s a screen draws */
+#define SCREEN_MAXIMUM_ART 32
 
 /* the layout, in the menus' 640 by 480 units: the title art's room at the
 top (its picture TITLE_ART_TOP down in it, as the main menu has it), an
@@ -261,6 +276,12 @@ this far above the box's foot */
 #define DIALOG_CHOICE_WIDTH 128
 #define DIALOG_CHOICES_UP 27
 #define DIALOG_CHOICES_ROOM 5
+/* (a <dialog style="alert">'s box at least this tall, the stock alert's:
+its words at its top, the room under them empty) */
+#define DIALOG_ALERT_LEAST_HEIGHT 159
+/* (a <dialog bar>'s: 2 pixels tall, in the title's blue) */
+#define DIALOG_BAR_HEIGHT 2
+#define DIALOG_BAR_COLOR 0xFF2896FFUL
 
 /* a <stick>'s layout (Stick Test's), from its top, about its middle: its
 label (blocks.xml's screens/stick_label, this tall), its circle this far
@@ -333,9 +354,14 @@ static boolean screen_call_game_data(struct widget_instance *widget, struct even
 	boolean *deleted);
 static boolean screen_call_goat(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
 static short screen_action_row = NONE;
+short menu_table_control_pick = NONE;
 
 static struct screen_action const screen_actions[] =
 {
@@ -524,6 +550,7 @@ static struct screen_action const screen_actions[] =
 	/* (GOAT Settings', screens/goat_settings.xml (menu_functions.c's
 	goat_settings.inc): a tab chosen, a row stepped or opened, the changes
 	written or let go of) */
+	{ "goat tab pinned", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat tab display", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat tab graphics", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat tab audio", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
@@ -535,9 +562,26 @@ static struct screen_action const screen_actions[] =
 	{ "goat right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat apply", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat cancel", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	/* (X: the chosen row's change let go of; a click along a row's bar: the
+	value there) */
+	{ "goat reset", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat pick", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	/* (R3, or a click on a plate's pin mark: the row pinned or unpinned) */
+	{ "goat pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	/* (its KEEP or REVERT after a display change, screens/goat_keep.xml) */
 	{ "goat keep", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	{ "goat keep revert", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	/* (its question as B leaves with changes waiting, screens/goat_leave.xml;
+	its changes as rows, screens/goat_changes.xml, and their questions,
+	screens/goat_save_all.xml and screens/goat_revert_all.xml) */
+	{ "goat leave save", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat leave discard", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes row", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes revert", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes save", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes revert ok", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
+	{ "goat changes save ok", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
 	/* (the NVIDIA DLSS add-on's, screens/dlss_addon.xml (port/linux/src/
 	dlss_addon.c): NVIDIA's license accepted and the add-on downloaded, the
 	add-on removed, the game restarted for it, the license's lines paged) */
@@ -551,6 +595,17 @@ static struct screen_action const screen_actions[] =
 	again; its folder shown on the desktop) */
 	{ "data add", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_game_data },
 	{ "data open folder", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_game_data },
+	/* (Choose Mission's CONTINUE FROM..., screens/checkpoints.xml
+	(menu_functions.c's checkpoint_menu.inc): a kept checkpoint continued,
+	pinned or not) */
+	{ "checkpoints play", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
+	{ "checkpoints pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
+	/* (Settings' LICENSES, screens/licenses.xml and license_text.xml
+	(port/linux/src/licenses_page.c): the row's license's text opened, its
+	lines paged) */
+	{ "licenses open", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
+	{ "licenses page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
+	{ "licenses page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
 };
 
 static char const *const screen_action_names[] =
@@ -577,7 +632,13 @@ static char const *const screen_action_names[] =
 	"dlss page down", "data add", "data open folder",
 	"goat tab display", "goat tab graphics", "goat tab audio", "goat tab controls", "goat tab gameplay",
 	"goat tab system", "goat row", "goat left", "goat right", "goat apply", "goat cancel",
-	"goat keep", "goat keep revert",
+	"goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
+	"licenses open", "licenses page up", "licenses page down",
+	"goat reset", "goat pick",
+	"goat leave save", "goat leave discard",
+	"goat changes", "goat changes row", "goat changes revert", "goat changes save", "goat changes revert ok",
+	"goat changes save ok",
+	"goat tab pinned", "goat pin",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -618,13 +679,21 @@ static char const *const screen_binding_names[] =
 	"pause.chapters", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
 	"benchmark.failure", "benchmark.verdict", "benchmark.held", "benchmark.pacing",
 	"benchmark.settings", "benchmark.gpu", "benchmark.cpu", "benchmark.file", "benchmark.scenario", "benchmark.player",
+	"benchmark.goat", "benchmark.stock",
 	"layout.controller", "layout.title", "layout.state", "layout.shape", "layout.color", "layout.about",
 	"layout.set", "layout.unset", "layout.bindings",
 	"dlss.detail", "dlss.heading", "dlss.status", "dlss.credit", "dlss.license.empty", "dlss.can_accept",
 	"dlss.can_remove", "dlss.can_restart", "dlss.panel",
 	"data.detail", "data.heading", "data.status", "data.from", "data.folder", "data.opened", "data.add",
 	"goat.tab", "goat.title", "goat.help", "goat.changed", "goat.pending", "goat.empty",
-	"goat.keep_text", "goat.keep_revert",
+	"goat.keep_text", "goat.keep_revert", "goat.keep_left",
+	"checkpoints.detail", "checkpoints.empty", "checkpoints.level", "checkpoints.chapter", "checkpoints.difficulty",
+	"checkpoints.when", "checkpoints.players", "checkpoints.kind", "checkpoints.unavailable", "checkpoints.available",
+	"checkpoints.pinned", "checkpoints.pin", "checkpoints.chosen", "checkpoints.shot", "checkpoints.title",
+	"checkpoints.play",
+	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
+	"goat.edited", "goat.tab_edited",
+	"goat.pins",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -640,6 +709,10 @@ static struct menu_table_source const *const screen_sources[] =
 	&dlss_addon_license_source,
 	&game_data_page_source,
 	&pc_menu_goat_source,
+	&pc_menu_checkpoint_source,
+	&licenses_list_source,
+	&licenses_text_source,
+	&pc_menu_goat_changes_source,
 };
 
 static char const *const screen_source_names[] =
@@ -654,6 +727,10 @@ static char const *const screen_source_names[] =
 	"dlss.license",
 	"data.sources",
 	"goat.rows",
+	"checkpoints",
+	"licenses.list",
+	"licenses.text",
+	"goat.changes",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -710,6 +787,12 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (GOAT Settings': goat_settings.inc) */
 	if (!strncmp(name, "goat.", 5))
 		return pc_menu_goat_value(name, value, size);
+	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
+	if (!strncmp(name, "checkpoints.", 12))
+		return pc_menu_checkpoint_value(name, value, size);
+	/* (Settings' LICENSES': port/linux/src/licenses_page.c) */
+	if (!strncmp(name, "licenses.", 9))
+		return licenses_page_value(name, value, size);
 	/* (Stick Test's: the sticks' readings and drift, stick_test_menu.inc) */
 	if (!strncmp(name, "stick.", 6))
 		return pc_menu_stick_value(name, value, size);
@@ -869,6 +952,21 @@ static struct screen_place const screen_places[] =
 	/* (its KEEP or REVERT, a pop-up over it after an APPLY that changes the
 	display: its countdown run each frame it is drawn, goat_keep_revert.inc) */
 	{ "goat_keep", "screens\\goat_keep", pc_menu_goat_keep_frame, NULL },
+	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints,
+	checkpoint_menu.inc) */
+	{ "checkpoints", "screens\\checkpoints", NULL, NULL },
+	/* (Settings' LICENSES, as PROFILES' ABOUT's LICENSES › opens it: the
+	licenses this build carries, and the one chosen's text, as the list's
+	A opens it: licenses_page.c) */
+	{ "licenses", "screens\\licenses", NULL, NULL },
+	{ "license_text", "screens\\license_text", NULL, NULL },
+	/* (its question as B leaves it with changes waiting, a pop-up; its
+	changes waiting as rows, as its CHANGES opens them; and their questions,
+	SAVE ALL's and REVERT ALL's, pop-ups: goat_settings.inc) */
+	{ "goat_leave", "screens\\goat_leave", NULL, NULL },
+	{ "goat_changes", "screens\\goat_changes", NULL, NULL },
+	{ "goat_save_all", "screens\\goat_save_all", NULL, NULL },
+	{ "goat_revert_all", "screens\\goat_revert_all", NULL, NULL },
 	/* (the on-screen keyboard, a pop-up: keyboard.c opens it, reads its
 	input each frame it is drawn and takes every event of its own) */
 	{ "keyboard", "screens\\keyboard", keyboard_frame, NULL, NULL, keyboard_event, keyboard_screen_closed },
@@ -967,11 +1065,19 @@ struct screen_open
 	the screen behind) */
 	struct widget_instance *dialog_under[4];
 	short dialog_width, dialog_height;
+	/* (its <dialog>: its bar's binding, read each frame) */
+	struct menu_screen_block const *dialog_block;
 	/* (its <stick>s) */
 	struct screen_stick sticks[SCREEN_MAXIMUM_STICKS];
 	long stick_count;
 	/* (its <keyboard>'s anchor, where keyboard.c draws it) */
 	struct widget_instance *keyboard_area;
+	/* (its <art>s: each one's widget, block and picture, shown each frame as
+	its if and when say) */
+	struct widget_instance *art[SCREEN_MAXIMUM_ART];
+	struct menu_screen_block const *art_blocks[SCREEN_MAXIMUM_ART];
+	long art_pictures[SCREEN_MAXIMUM_ART];
+	long art_count;
 };
 
 static struct
@@ -991,11 +1097,13 @@ static struct
 	long objectives_left_tag, objectives_center_tag, objectives_right_tag, objectives_title_tag, objectives_text_tag;
 	/* (a <dialog>'s) */
 	long dialog_tag, dialog_title_tag, dialog_text_tag, dialog_list_tag, dialog_choice_tag, dialog_foot_tag,
-		dialog_dim_tag;
+		dialog_dim_tag, dialog_alert_text_tag;
 	/* (a <stick>'s) */
 	long stick_tag, stick_label_tag, stick_value_tag, stick_note_tag, stick_hint_tag;
 	/* (a <keyboard>'s) */
 	long keyboard_area_tag;
+	/* (an <art>'s: NONE, its art not drawn, if the blocks have not got it) */
+	long art_tag;
 } screens = { FALSE };
 
 static void screens_names_give(void)
@@ -1080,12 +1188,14 @@ static boolean screen_blocks_found(void)
 	screens.dialog_choice_tag = screen_block_tag("pc\\screens\\dialog_choice");
 	screens.dialog_foot_tag = screen_block_tag("pc\\screens\\dialog_foot");
 	screens.dialog_dim_tag = screen_block_tag("pc\\screens\\dialog_dim");
+	screens.dialog_alert_text_tag = screen_block_tag("pc\\screens\\dialog_alert_text");
 	screens.stick_tag = screen_block_tag("pc\\screens\\stick");
 	screens.stick_label_tag = screen_block_tag("pc\\screens\\stick_label");
 	screens.stick_value_tag = screen_block_tag("pc\\screens\\stick_value");
 	screens.stick_note_tag = screen_block_tag("pc\\screens\\stick_note");
 	screens.stick_hint_tag = screen_block_tag("pc\\screens\\stick_hint");
 	screens.keyboard_area_tag = screen_block_tag("pc\\screens\\keyboard_area");
+	screens.art_tag = tag_loaded(UI_WIDGET_DEFINITION_TAG, "pc\\screens\\art");
 	if (screens.title_art_tag == NONE || screens.list_tag == NONE || screens.item_tag == NONE ||
 		screens.hint_tag == NONE || screens.prompt_left_tag == NONE || screens.button_tag == NONE ||
 		screens.cards_tag == NONE || screens.card_tag == NONE || screens.card_title_tag == NONE ||
@@ -1098,7 +1208,8 @@ static boolean screen_blocks_found(void)
 		screens.objectives_right_tag == NONE || screens.objectives_title_tag == NONE ||
 		screens.objectives_text_tag == NONE || screens.dialog_tag == NONE || screens.dialog_title_tag == NONE ||
 		screens.dialog_text_tag == NONE || screens.dialog_list_tag == NONE || screens.dialog_choice_tag == NONE ||
-		screens.dialog_foot_tag == NONE || screens.dialog_dim_tag == NONE || screens.stick_tag == NONE ||
+		screens.dialog_foot_tag == NONE || screens.dialog_dim_tag == NONE || screens.dialog_alert_text_tag == NONE ||
+		screens.stick_tag == NONE ||
 		screens.stick_label_tag == NONE || screens.stick_value_tag == NONE || screens.stick_note_tag == NONE ||
 		screens.stick_hint_tag == NONE || screens.keyboard_area_tag == NONE)
 	{
@@ -1211,6 +1322,98 @@ static boolean screen_item_shown(struct menu_screen_block const *item, struct sc
 		(!item->condition || screen_value(values, item->condition, shown, sizeof(shown)));
 }
 
+/* the <art>s of the screen in the parent (its own, parent NONE; a panel's,
+the panel's block's index), made in the widget at their places, before its
+other blocks so that they are drawn behind them; each one's bitmap is the
+menus' build's (menu_tags.c), as its SVG at its size: one new since the
+menus were built is not drawn until they are built again */
+static void screen_art_add(struct screen_open *open, struct widget_instance *widget, struct menu_screen const *screen,
+	long parent)
+{
+	long index;
+
+	for (index = 0; screens.art_tag != NONE && index < screen->block_count; index++)
+	{
+		struct menu_screen_block const *block = &screen->blocks[index];
+		struct widget_instance *made;
+		char tag_name[200];
+		size_t length;
+		long picture, character;
+
+		if (block->kind != MENU_SCREEN_ART || block->parent != parent || !block->art)
+			continue;
+		if (open->art_count >= SCREEN_MAXIMUM_ART)
+		{
+			platform_log("menus: %s has more than %d <art>s; %s is not drawn", screen->name, SCREEN_MAXIMUM_ART,
+				block->art);
+			return;
+		}
+		length = strlen(block->art);
+		snprintf(tag_name, sizeof(tag_name), "pc\\art\\%.*s@%dx%d", (int)(length > 4 ? length - 4 : length),
+			block->art, block->box_width, block->box_height);
+		for (character = 0; tag_name[character]; character++)
+		{
+			if (tag_name[character] == '/')
+				tag_name[character] = '\\';
+		}
+		picture = tag_loaded(BITMAP_GROUP_TAG, tag_name);
+		if (picture == NONE)
+		{
+			platform_log("menus: %s at %dx%d is drawn after the menus are built again", block->art, block->box_width,
+				block->box_height);
+			continue;
+		}
+		made = ui_widget_port_add_child(widget, screens.art_tag, NULL);
+		if (!made)
+			continue;
+		made->horizontal_offset = block->box_x;
+		made->vertical_offset = block->box_y;
+		open->art[open->art_count] = made;
+		open->art_blocks[open->art_count] = block;
+		open->art_pictures[open->art_count] = picture;
+		open->art_count++;
+	}
+}
+
+/* each <art> shown while its when holds and its if has a value */
+static void screen_art_frame(struct screen_open *open)
+{
+	struct screen_values values;
+	long index;
+
+	screen_values_clear(&values, open);
+	for (index = 0; index < open->art_count; index++)
+	{
+		struct menu_screen_block const *block = open->art_blocks[index];
+		char value[MENU_SCREEN_MAXIMUM_TEXT];
+
+		open->art[index]->visible = menu_screen_when(block->when) &&
+			(!block->condition || screen_value(&values, block->condition, value, sizeof(value)));
+	}
+}
+
+/* an <art>'s widget's picture, at its size */
+static boolean screen_art_picture_of(struct widget_instance const *widget, long *bitmap_tag, rectangle2d *bounds)
+{
+	long open_index, index;
+
+	for (open_index = 0; open_index < SCREEN_MAXIMUM_OPEN; open_index++)
+	{
+		struct screen_open const *open = &screens.open[open_index];
+
+		for (index = 0; open->widget && index < open->art_count; index++)
+		{
+			if (open->art[index] != widget)
+				continue;
+			*bitmap_tag = open->art_pictures[index];
+			bounds->x1 = (short)(bounds->x0 + open->art_blocks[index]->box_width);
+			bounds->y1 = (short)(bounds->y0 + open->art_blocks[index]->box_height);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* a button's side of the bar: back's the left, the rest's the right (or as
 its side says) */
 static boolean screen_button_right(struct menu_screen_block const *button)
@@ -1297,6 +1500,12 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 
 	if (!screen_blocks_found())
 		return FALSE;
+	open->art_count = 0;
+	/* (the menus' scene's sky, from this screen on: galaxy_sky.c) */
+	if (screen->sky != MENU_SCREEN_SKY_UNSET)
+		galaxy_sky_declare(screen->sky == MENU_SCREEN_SKY_GALAXY);
+	if (screen->sky_layers != MENU_SCREEN_SKY_UNSET)
+		galaxy_sky_declare_layers(screen->sky_layers == MENU_SCREEN_SKY_GALAXY);
 	/* (a screen with a table: the tall layout's, menu_screen_tall.inc) */
 	for (index = 0; index < screen->block_count; index++)
 	{
@@ -1371,6 +1580,7 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 	open->stick_count = 0;
 	open->keyboard_area = NULL;
 	focus_id = screens.focused[place_index][0] ? screens.focused[place_index] : NULL;
+	screen_art_add(open, widget, screen, NONE);
 	top = 0;
 	spaces_left = spaces;
 	for (index = 0; index < screen->block_count; index++)
@@ -1776,6 +1986,7 @@ static boolean box_build(struct screen_open *open, struct menu_screen const *scr
 	widget->focused_child = NULL;
 	while (widget->child)
 		ui_widget_delete(widget->child);
+	screen_art_add(open, widget, screen, NONE);
 	open->list = NULL;
 	open->item_count = 0;
 	open->colors = FALSE;
@@ -2041,6 +2252,7 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 	open->box = FALSE;
 	/* (the screen under it dimmed) */
 	screen_widget_add(widget, screens.dialog_dim_tag, 0, 0);
+	screen_art_add(open, widget, screen, NONE);
 	for (index = 0; index < NUMBEROF(open->dialog_under); index++)
 	{
 		open->dialog_under[index] = screen_widget_add(widget, index % 2 ? screens.dialog_foot_tag : screens.dialog_tag,
@@ -2051,7 +2263,10 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 	open->dialog_box = screen_widget_add(widget, screens.dialog_tag, left, 0);
 	open->dialog_foot = screen_widget_add(widget, screens.dialog_foot_tag, left, 0);
 	open->dialog_title = screen_widget_add(widget, screens.dialog_title_tag, (short)(left + DIALOG_TEXT_X), 0);
-	open->dialog_text = screen_widget_add(widget, screens.dialog_text_tag, (short)(left + DIALOG_TEXT_X), 0);
+	open->dialog_text = screen_widget_add(widget,
+		dialog->style == MENU_SCREEN_STYLE_ALERT ? screens.dialog_alert_text_tag : screens.dialog_text_tag,
+		(short)(left + DIALOG_TEXT_X), 0);
+	open->dialog_block = dialog;
 	if (!open->dialog_box || !open->dialog_foot || !open->dialog_title || !open->dialog_text)
 		return FALSE;
 	if (dialog->label && menu_screen_text(dialog->label, screen_value, &values, label, sizeof(label)))
@@ -2065,8 +2280,11 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 			(unsigned short const *)open->dialog_text->parameters.text_box.text,
 			(short)(shown - 2 * DIALOG_TEXT_X), DIALOG_MOST_LINES));
 	}
-	/* (as tall as its words, in the middle of the screen) */
+	/* (as tall as its words, in the middle of the screen; an alert's the
+	stock alert's height at least) */
 	height = (short)(DIALOG_HEAD + DIALOG_TEXT_ROOM * 2 + lines * DIALOG_LINE + DIALOG_FOOT_BAND);
+	if (dialog->style == MENU_SCREEN_STYLE_ALERT)
+		height = (short)MAX(height, DIALOG_ALERT_LEAST_HEIGHT);
 	top = (short)((SCREEN_HEIGHT - height) / 2);
 	open->dialog_width = width;
 	open->dialog_height = height;
@@ -2503,6 +2721,83 @@ static void screen_sticks_frame(struct screen_open *open)
 	}
 }
 
+/* a hand-written screen's tall screen whose table is of scroll="pixel" (its
+source stepping its rows), the widget's (NULL: none) */
+static struct screen_tall *menu_screen_scrolling(struct widget_instance const *widget)
+{
+	struct screen_open *open;
+	struct screen_tall *tall;
+
+	if (!widget)
+		return NULL;
+	open = screen_open_of(widget_instance_get_topmost_parent((struct widget_instance *)widget));
+	tall = open ? tall_of(open) : NULL;
+	return tall && tall->scrolls ? tall : NULL;
+}
+
+boolean menu_screen_widget_cut(struct widget_instance const *widget, point2d offset, rectangle2d *cut)
+{
+	struct screen_tall *tall = menu_screen_scrolling(widget);
+
+	return tall && tall_rows_cut(tall, widget, offset, cut);
+}
+
+void menu_screen_widget_uncut(void)
+{
+	tall_band.on = FALSE;
+}
+
+boolean menu_screen_widget_steps(struct widget_instance *widget, short vertical)
+{
+	struct screen_tall *tall = menu_screen_scrolling(widget);
+	short index;
+
+	if (!tall || widget != tall->body || !tall->body->focused_child)
+		return FALSE;
+	for (index = 0; index < tall->row_count && tall->rows[index].row != tall->body->focused_child; index++)
+		;
+	if (index >= tall->row_count)
+		return FALSE;
+	return tall->source->step(vertical) != 0;
+}
+
+boolean menu_screen_wheel(struct widget_instance *screen, long notches, short x, short y)
+{
+	struct screen_tall *tall = menu_screen_scrolling(screen);
+
+	if (!tall || !notches || !tall->source->wheel || !tall_rows_over(tall, x, y))
+		return FALSE;
+	tall->source->wheel((float)notches);
+	return TRUE;
+}
+
+/* a dialog's bar (its <dialog>'s bar): DIALOG_BAR_HEIGHT tall over its foot,
+inside its picture's margins, from the left as long as its binding's
+thousandths of the room (0 to 1000; none at 0), drawn as its title is */
+static void dialog_bar_draw(struct screen_open const *open, struct widget_instance const *widget, point2d offset)
+{
+	struct screen_values values;
+	char text[32];
+	real x0, x1, y0, room;
+	long thousandths;
+
+	if (widget != open->dialog_title || !open->dialog_block || !open->dialog_block->value || !open->dialog_foot)
+		return;
+	screen_values_clear(&values, open);
+	if (!screen_value(&values, open->dialog_block->value, text, sizeof(text)))
+		return;
+	thousandths = PIN(atol(text), 0, 1000);
+	if (!thousandths)
+		return;
+	/* (the box's shown width, its picture's transparent right left out, less
+	half the margin in from each side) */
+	room = (real)(open->dialog_width - 2 * DIALOG_PICTURE_MARGIN);
+	x0 = (real)(offset.x + open->dialog_foot->horizontal_offset) + 0.5f * (real)DIALOG_PICTURE_MARGIN;
+	x1 = x0 + room * (real)thousandths / 1000.0f;
+	y0 = (real)(offset.y + open->dialog_foot->vertical_offset);
+	menu_shape_rounded_box(x0, y0, x1, y0 + (real)DIALOG_BAR_HEIGHT, 1.0f, 0.0f, (pixel32)DIALOG_BAR_COLOR, 0);
+}
+
 void menu_screen_widget_drawing(struct widget_instance const *widget, point2d offset)
 {
 	long index;
@@ -2531,6 +2826,9 @@ void menu_screen_widget_drawing(struct widget_instance const *widget, point2d of
 				pc_menu_stick_test_draw(stick->stick, (real)(offset.x + widget->horizontal_offset) + radius,
 					(real)(offset.y + widget->vertical_offset) + radius, radius);
 		}
+		/* (its dialog's bar, over its foot) */
+		if (open->widget && open->dialog_box)
+			dialog_bar_draw(open, widget, offset);
 		/* (its <keyboard>, where its anchor is) */
 		if (open->widget && open->keyboard_area == widget)
 			keyboard_draw((real)(offset.x + widget->horizontal_offset), (real)(offset.y + widget->vertical_offset));
@@ -2538,6 +2836,16 @@ void menu_screen_widget_drawing(struct widget_instance const *widget, point2d of
 		Layout's) */
 		if (open->widget && tall_screens[index])
 			tall_symbol_draw(tall_screens[index], widget, offset);
+		/* (its table's controls, under their words) */
+		if (open->widget && tall_screens[index])
+			tall_control_draw(tall_screens[index], widget, offset);
+		/* (its table's plates, under their cells) */
+		if (open->widget && tall_screens[index])
+			tall_plate_draw(tall_screens[index], widget, offset);
+		/* (its folders' line, the current one's outline and their dots,
+		under their words) */
+		if (open->widget && tall_screens[index])
+			tall_tabs_draw(tall_screens[index], widget, offset);
 		/* (its chat's on-screen keyboard, over everything) */
 		if (open->widget && tall_screens[index] && tall_screens[index]->chat_keyboard == widget)
 			tall_chat_keyboard_draw(tall_screens[index], offset);
@@ -2588,6 +2896,8 @@ void menu_screen_frame(struct widget_instance *widget)
 		else
 			open->generation = menu_screens_generation(open->place->screen);
 	}
+	/* (its <art>s: shown as their ifs and whens say) */
+	screen_art_frame(open);
 	/* (a box's: its rows' labels, its legend's room) */
 	if (open->box)
 		box_frame(open);
@@ -2771,6 +3081,18 @@ static boolean screen_call_goat(struct widget_instance *widget, struct event_rec
 	return result;
 }
 
+/* CONTINUE FROM...'s actions (menu_functions.c's checkpoint_menu.inc), the
+row given */
+static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int checkpoint_deleted = FALSE;
+	boolean result = pc_menu_checkpoint_action(widget, event, name, screen_action_row, &checkpoint_deleted) != 0;
+
+	*deleted = checkpoint_deleted != 0;
+	return result;
+}
+
 /* Controller Layout's actions (menu_functions.c's controller_layout_menu.inc),
 the row given */
 static boolean screen_call_layout(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -2804,6 +3126,24 @@ static boolean screen_call_game_data(struct widget_instance *widget, struct even
 	(void)event;
 	*deleted = FALSE;
 	return game_data_page_action(name, screen_action_row) != 0;
+}
+
+/* Settings' LICENSES' actions (port/linux/src/licenses_page.c), the row
+given: the row's license's text opened in screens/license_text.xml */
+static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int open_deleted = FALSE;
+
+	*deleted = FALSE;
+	if (!licenses_page_action(name, screen_action_row))
+		return FALSE;
+	if (!strcmp(name, "licenses open"))
+	{
+		menu_screen_open_named(widget, event, "license_text", &open_deleted);
+		*deleted = open_deleted != 0;
+	}
+	return TRUE;
 }
 
 /* the lobby's actions of C's own (menu_functions.c's lobby_menu.inc), the
@@ -3140,6 +3480,9 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 {
 	long open_index, index;
 
+	/* (an <art>: its SVG at its size) */
+	if (screens.blocks_found && screen_art_picture_of(widget, bitmap_tag, bounds))
+		return TRUE;
 	/* (a tall screen's blocks: their places' widths and pictures) */
 	if (screens.blocks_found && tall_picture_of(widget, bitmap_tag, bounds))
 		return TRUE;

@@ -127,6 +127,7 @@ index and tag, since the map placed them at the same index everywhere.
 #include "demo.h"
 #include "coop_sound_sync.h"
 #include "network_coop.h"
+#include "checkpoint_history.h"
 #include "vehicle_riding.h"
 #include "network_distributed.h"
 #include "../src/server_events.h" /* port: port/linux/src/server_events.c */
@@ -2430,16 +2431,56 @@ boolean network_coop_wipe_reverts(
 	void)
 {
 	char const *mode;
+	boolean respawns;
 
 	if (!coop_host())
 		return FALSE;
 	mode = config_string("network.coop_team_wipe");
-	if (!strcmp(mode, "respawn") || (strcmp(mode, "revert") && network_coop_hosting_public()))
+	respawns = !strcmp(mode, "respawn") || (strcmp(mode, "revert") && network_coop_hosting_public());
+	/* (a respawn needs a place on the loaded BSP for everyone: with the last
+	checkpoint on another BSP and someone not yet on this one's ground, as a
+	team that fell to its death through a loading zone, it would bring them
+	back at the level's start read on this BSP: the team goes back to the
+	checkpoint instead) */
+	if (respawns && players_checkpoint_places_here())
 		return FALSE;
 	if (!checkpoint_players_match())
 	{
 		error(_error_silent, "co-op: team wipe respawns without a revert: no checkpoint with the current players and machines");
 		return FALSE;
+	}
+	if (respawns)
+		error(_error_silent, "co-op: team wipe reverts: the last checkpoint is on another BSP, with no place on this one");
+	return TRUE;
+}
+
+static void coop_tell_local_players(
+	wchar_t const *text)
+{
+	short local_player_index;
+
+	for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
+	{
+		if (local_player_get_player_index(local_player_index) != NONE)
+			hud_print_message(local_player_index, text);
+	}
+}
+
+boolean network_coop_restart_at_checkpoint(
+	void)
+{
+	if (!network_coop_active())
+		return FALSE;
+	if (!coop_host())
+		coop_tell_local_players(L"Only the host can restart at the checkpoint");
+	/* (the checkpoint's players must be the game's: a revert brings back
+	its players, network_coop_wipe_reverts) */
+	else if (!game_state_port_saved_game_valid() || !checkpoint_players_match())
+		coop_tell_local_players(L"No checkpoint with these players yet");
+	else
+	{
+		error(_error_silent, "co-op: the host restarts the team at the last checkpoint");
+		main_revert_map();
 	}
 	return TRUE;
 }
@@ -3003,8 +3044,12 @@ void network_coop_note_title(
 	short title_index,
 	real delay)
 {
-	struct distributed_coop_event *event = event_new(_coop_event_title);
+	struct distributed_coop_event *event;
 
+	/* (any game's: the chapter a kept checkpoint's label names,
+	checkpoint_history.c) */
+	checkpoint_history_note_title(title_index);
+	event = event_new(_coop_event_title);
 	if (!event)
 		return;
 	event->value = title_index;
@@ -3529,8 +3574,57 @@ void network_coop_reverted(
 	/* (the extra enemies' waits and the dropships' riders kept are the
 	reverted state's: game_state.c's after_load, coop_enemies.c) */
 	network_distributed_reverted();
+	players_coop_reverted();
 	error(_error_silent, "co-op: reverted %ld ticks, clock kept at %ld", ticks, now);
 	event_new(_coop_event_reverted);
+}
+
+/* Host Controls' CHECKPOINTS: a kept checkpoint asked for, taken by the
+next revert (main.c's main_coop_host_revert) */
+static boolean coop_kept_revert_requested;
+
+boolean network_coop_restart_at_kept(
+	char const *base)
+{
+	if (!network_coop_active() || !coop_host())
+		return FALSE;
+	checkpoint_history_request(base, tag_get_name(global_scenario_index));
+	coop_kept_revert_requested = TRUE;
+	error(_error_silent, "co-op: the host reverts the team to the kept checkpoint %s", base);
+	main_revert_map();
+	return TRUE;
+}
+
+/* the kept checkpoint loaded as a revert is, on every machine: the clock
+kept going (network_coop_reverted), the players the session's now
+(network_coop_restore_players), its BSPs visited and chapter the label's,
+and the loaded state saved as the checkpoint of these players, so a team
+wipe goes back to it */
+boolean network_coop_kept_revert(
+	long now)
+{
+	char kept[CHECKPOINT_BASE_LENGTH];
+	struct checkpoint_label label;
+
+	if (!coop_kept_revert_requested)
+		return FALSE;
+	coop_kept_revert_requested = FALSE;
+	if (!coop_host() || !checkpoint_history_take(tag_get_name(global_scenario_index), kept, &label))
+		return FALSE;
+	if (!game_state_port_kept_load(kept, &label, TRUE))
+	{
+		error(_error_silent, "co-op: the kept checkpoint %s is not taken; the game goes on", kept);
+		return TRUE;
+	}
+	network_coop_reverted(now);
+	players_coop_progress_forget();
+	players_coop_visit_structure_bsps(label.visited_structure_bsps);
+	checkpoint_history_loaded(&label);
+	players_note_checkpoint();
+	checkpoint_history_skip_next();
+	game_state_save();
+	error(_error_silent, "co-op: reverted to the kept checkpoint %s at tick %ld", kept, game_time_get());
+	return TRUE;
 }
 
 /* the co-op HOST's CONTINUE, for the next game hosted */
@@ -3559,26 +3653,48 @@ at it and the checkpoint's roster are the ones loaded. Anything else the
 host's ticks keep outside the game state starts over as it does at a map's
 start (the extra enemies' settings are the host's now, as are the scaled
 squads the saved game has; the riders and waiting extras a revert also
-forgets), but the extra vehicles' homes, kept with the saved game. */
+forgets), but the extra vehicles' homes, kept with the saved game.
+CONTINUE FROM...'s kept checkpoint (checkpoint_history.c: a solo game's or
+a co-op host's, with any players) loads the same way, in coopsave.bin's
+place, the BSPs visited and the chapter its label names its own too. */
 void network_coop_game_started(
 	void)
 {
 	boolean requested = coop_continue_requested;
+	char kept[CHECKPOINT_BASE_LENGTH];
+	struct checkpoint_label label;
+	boolean from_kept;
 	long now;
 
 	coop_continue_requested = FALSE;
+	from_kept = coop_host() && checkpoint_history_take(tag_get_name(global_scenario_index), kept, &label);
 	if (!requested || !coop_host())
 		return;
 	now = game_time_get();
-	if (!game_state_port_coop_load())
+	if (from_kept ? !game_state_port_kept_load(kept, &label, TRUE) : !game_state_port_coop_load())
 	{
-		error(_error_silent, "co-op: no saved game of the host's to continue; the mission starts from its beginning");
+		if (from_kept)
+			error(_error_silent, "co-op: the kept checkpoint %s is not taken; the mission starts from its beginning", kept);
+		else
+			error(_error_silent, "co-op: no saved game of the host's to continue; the mission starts from its beginning");
 		return;
 	}
 	network_coop_reverted(now);
+	players_coop_progress_forget();
+	if (from_kept)
+	{
+		players_coop_visit_structure_bsps(label.visited_structure_bsps);
+		checkpoint_history_loaded(&label);
+	}
 	players_note_checkpoint();
+	/* (the loaded state, the current players', is the checkpoint: not kept
+	again, it is the one loaded) */
+	checkpoint_history_skip_next();
 	game_state_save();
-	error(_error_silent, "co-op: continued the host's saved game at tick %ld", game_time_get());
+	if (from_kept)
+		error(_error_silent, "co-op: continued the kept checkpoint %s at tick %ld", kept, game_time_get());
+	else
+		error(_error_silent, "co-op: continued the host's saved game at tick %ld", game_time_get());
 }
 
 void network_coop_skip_answered(

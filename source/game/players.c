@@ -239,6 +239,7 @@ symbols in this file:
 #include "data.h"
 #include "devices/devices.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "hs/object_lists.h"
 #include "bots.h" /* port: port/linux/game/bots.c */
 #include "demo.h" /* port: port/linux/game/demo.c */
 #include "input_display.h" /* port: port/linux/game/input_display.c */
@@ -501,6 +502,11 @@ static struct
 	short ground_structure_bsp_index;
 	boolean has_ground_position[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
 	real_point3d ground_positions[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
+	/* the structure BSPs the team has been in, by index: a loading zone
+	into one it has not is the way on, and anyone's crossing takes it
+	(players_coop_bsp_switch_allowed). A revert brings back the
+	checkpoint's (players_coop_reverted) */
+	unsigned long visited_structure_bsps;
 } players_coop_state;
 
 /* port: where each player was at the last checkpoint, in network co-op
@@ -511,7 +517,149 @@ static struct
 	short structure_bsp_index;
 	boolean has_position[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
 	real_point3d positions[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
+	/* the BSPs visited by then (players_coop_state's) */
+	unsigned long visited_structure_bsps;
 } players_checkpoint;
+
+/* port: how far along the level each network co-op player is, as the level
+itself tells it: its scripts test the players against its trigger volumes to
+move it on (encounters, saves, BSP switches: hs_trigger_volume_test_objects),
+so the volume they last found a player in, and when the scripts first found
+anyone in that volume, say who is ahead: the one last found in the volume
+the team came to last. The structure BSP the scripts last found them on
+comes first, by when the team first came to it (a level that goes back
+through a BSP: its volumes there were found long before). Kept now and as
+it was at the last checkpoint (a revert takes it back), outside the game
+state, so saved games keep their layout: a game loaded from a saved game
+has none until the scripts find the players again, and a team wipe there
+comes back at the host's player (players_coop_furthest_player). Each tick
+plus one, 0 never. */
+#define COOP_PROGRESS_BSPS 32
+struct players_coop_progress
+{
+	long volume_found[MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO];
+	long structure_bsp_found[COOP_PROGRESS_BSPS];
+	short last_volume[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
+	short last_structure_bsp[NETWORK_GAME_MAXIMUM_PLAYER_COUNT];
+};
+
+static struct
+{
+	struct players_coop_progress now;
+	struct players_coop_progress checkpoint;
+} players_coop_progress;
+
+static void players_coop_progress_reset(
+	struct players_coop_progress *progress)
+{
+	csmemset(progress, 0, sizeof(*progress));
+	csmemset(progress->last_volume, NONE, sizeof(progress->last_volume));
+	csmemset(progress->last_structure_bsp, NONE, sizeof(progress->last_structure_bsp));
+	return;
+}
+
+/* port: the scripts found this object in this trigger volume: a network co-op
+host's player is noted there (players_coop_progress) */
+static void players_coop_note_volume(
+	short trigger_volume_index,
+	long object_index)
+{
+	struct players_coop_progress *progress = &players_coop_progress.now;
+	struct object_datum *object = object_try_and_get_and_verify_type(object_index, _object_mask_unit);
+	short structure_bsp_index = global_structure_bsp_index_get();
+	long player_index;
+	long now = game_time_get() + 1;
+	short index;
+
+	if (!object || !network_coop_active() || game_connection() != _game_connection_network_server ||
+		!VALID_INDEX(trigger_volume_index, MAXIMUM_TRIGGER_VOLUMES_PER_SCENARIO) ||
+		!VALID_INDEX(structure_bsp_index, COOP_PROGRESS_BSPS))
+	{
+		return;
+	}
+	player_index = unit_get(object_index)->unit.player_index;
+	if (player_index == NONE)
+		return;
+	index = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	if (!VALID_INDEX(index, NETWORK_GAME_MAXIMUM_PLAYER_COUNT))
+		return;
+	if (!progress->volume_found[trigger_volume_index])
+		progress->volume_found[trigger_volume_index] = now;
+	if (!progress->structure_bsp_found[structure_bsp_index])
+		progress->structure_bsp_found[structure_bsp_index] = now;
+	progress->last_volume[index] = trigger_volume_index;
+	progress->last_structure_bsp[index] = structure_bsp_index;
+	return;
+}
+
+/* port: the scripts tested this list against this trigger volume
+(hs_trigger_volume_test_objects): each player in the list who is in it is
+noted, all of them, not only those the test looked at before it had its
+answer; a network co-op host's only */
+void players_coop_volume_tested(
+	short trigger_volume_index,
+	long object_list_index)
+{
+	long reference_index;
+	long object_index;
+
+	if (!network_coop_active() || game_connection() != _game_connection_network_server)
+		return;
+	for (object_index = object_list_get_first(object_list_index, &reference_index); object_index != NONE;
+		object_index = object_list_get_next(object_list_index, &reference_index))
+	{
+		struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(object_index,
+			_object_mask_unit);
+
+		if (unit && unit->unit.player_index != NONE &&
+			scenario_trigger_volume_test_object(trigger_volume_index, object_index))
+		{
+			players_coop_note_volume(trigger_volume_index, object_index);
+		}
+	}
+	return;
+}
+
+/* port: whether the player of absolute index a is further along than b's
+(players_coop_progress): by the BSP, then the volume, the scripts last found
+them in; FALSE where a was found nowhere or they are even */
+static boolean players_coop_progress_ahead(
+	struct players_coop_progress const *progress,
+	short a,
+	short b)
+{
+	short volume_a = progress->last_volume[a], volume_b = progress->last_volume[b];
+	short bsp_a = progress->last_structure_bsp[a], bsp_b = progress->last_structure_bsp[b];
+	long bsp_found_a, bsp_found_b;
+
+	if (volume_a == NONE || bsp_a == NONE)
+		return FALSE;
+	if (volume_b == NONE || bsp_b == NONE)
+		return TRUE;
+	bsp_found_a = progress->structure_bsp_found[bsp_a];
+	bsp_found_b = progress->structure_bsp_found[bsp_b];
+	if (bsp_found_a != bsp_found_b)
+		return bsp_found_a > bsp_found_b;
+	return progress->volume_found[volume_a] > progress->volume_found[volume_b];
+}
+
+/* port: a game loaded from a saved game, which keeps none of it
+(players_coop_progress): forgotten, as at the map's start */
+void players_coop_progress_forget(
+	void)
+{
+	players_coop_progress_reset(&players_coop_progress.now);
+	players_coop_progress_reset(&players_coop_progress.checkpoint);
+	return;
+}
+
+/* port: (the demos': players.h) */
+void *players_coop_progress_port_demo_state(
+	long *size)
+{
+	*size = sizeof(players_coop_progress);
+	return &players_coop_progress;
+}
 
 struct players_globals *players_globals;
 struct data_array *team_data;
@@ -612,6 +760,8 @@ void players_initialize_for_new_map(
 	/* port: a new map has no network co-op checkpoint yet */
 	csmemset(&players_checkpoint, 0, sizeof(players_checkpoint));
 	csmemset(&players_coop_state, 0, sizeof(players_coop_state));
+	players_coop_progress_reset(&players_coop_progress.now);
+	players_coop_progress_reset(&players_coop_progress.checkpoint);
 	data_make_valid(player_data);
 	data_make_valid(team_data);
 	csmemset(
@@ -1619,7 +1769,7 @@ void network_player_show_pickup(
 		if (tag_index_is_group(definition_index, EQUIPMENT_DEFINITION_TAG))
 		{
 			hud_picked_up_grenade(player->local_player_index, definition_index);
-			equipment_definition_handle_pickup(definition_index);
+			equipment_definition_handle_pickup(definition_index, NONE);
 		}
 		break;
 	case _network_pickup_equipment:
@@ -1637,7 +1787,7 @@ void network_player_show_pickup(
 			case _equipment_powerup_active_camouflage: player_active_camo_screen_effect(player_index); break;
 			}
 			hud_picked_up_powerup(player->local_player_index, definition_index);
-			equipment_definition_handle_pickup(definition_index);
+			equipment_definition_handle_pickup(definition_index, NONE);
 		}
 		break;
 	}
@@ -3658,6 +3808,8 @@ void players_note_checkpoint(
 
 	csmemset(&players_checkpoint, 0, sizeof(players_checkpoint));
 	players_checkpoint.structure_bsp_index = global_structure_bsp_index_get();
+	players_checkpoint.visited_structure_bsps = players_coop_state.visited_structure_bsps;
+	players_coop_progress.checkpoint = players_coop_progress.now;
 	data_iterator_new(&iterator, player_data);
 	while ((player = data_iterator_next(&iterator)) != NULL)
 	{
@@ -3674,32 +3826,157 @@ void players_note_checkpoint(
 	return;
 }
 
-/* Everyone back after all died: each where they were at the last checkpoint
-(players_checkpoint_position), then those with no such spot beside the
-others. Players who come back are spawned first, at the level's start. */
+/* port: whether every player in the game has a place to come back to on
+the loaded BSP (players_checkpoint_position). Not when the last checkpoint
+was on another BSP and someone has not stood on this one's ground since the
+switch: a team that falls to its death through a loading zone, before any
+checkpoint past it, would otherwise come back at the level's start, read on
+this BSP (network_coop_wipe_reverts reverts instead) */
+boolean players_checkpoint_places_here(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		if (!player->quit_out_of_game && !players_checkpoint_position(iterator.datum_index))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/* port: a network co-op host's revert to its last checkpoint
+(network_coop_reverted): the BSPs visited are the checkpoint's again, so
+the loading zones it left ahead are the way on again */
+void players_coop_reverted(
+	void)
+{
+	if (players_checkpoint.valid)
+	{
+		players_coop_state.visited_structure_bsps = players_checkpoint.visited_structure_bsps;
+		players_coop_progress.now = players_coop_progress.checkpoint;
+	}
+	return;
+}
+
+unsigned long players_coop_visited_structure_bsps(
+	void)
+{
+	return players_coop_state.visited_structure_bsps;
+}
+
+void players_coop_visit_structure_bsps(
+	unsigned long visited)
+{
+	players_coop_state.visited_structure_bsps |= visited;
+	players_checkpoint.visited_structure_bsps |= visited;
+	return;
+}
+
+/* port: whether a player should be the team's anchor before the one
+chosen so far (NONE: none yet): further along (players_coop_progress), or
+even with them and the host's (players_coop_unit_where's order: the team
+follows the host where nothing tells them apart) */
+static boolean players_coop_ahead_of(
+	long player_index,
+	long chosen_player_index)
+{
+	short index = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	short chosen_index;
+
+	if (chosen_player_index == NONE)
+		return TRUE;
+	chosen_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(chosen_player_index);
+	if (players_coop_progress_ahead(&players_coop_progress.now, index, chosen_index))
+		return TRUE;
+	return !players_coop_progress_ahead(&players_coop_progress.now, chosen_index, index) &&
+		player_get(player_index)->local_player_index != NONE &&
+		player_get(chosen_player_index)->local_player_index == NONE;
+}
+
+/* Everyone back after all died (or a scripted failure's revert that became
+a respawn): together, as a co-op respawn always is (beside a living
+teammate: players_respawn_network_coop), at the player furthest along the
+level (players_coop_progress; the host's where nothing tells them apart):
+where they were at the last checkpoint (players_checkpoint_position), and
+the others beside them; where someone is still alive, the dead come back
+beside the living one furthest along.
+Each one apart was where they stood at that checkpoint, which in a spread-out
+fight is far from the rest. A player with no room beside the others comes
+back at their own checkpoint spot, else beside any teammate. Players who come
+back are spawned first, at the level's start. */
 void players_respawn_at_checkpoint(
 	void)
 {
 	struct data_iterator iterator;
 	struct player_datum *player;
-	boolean unplaced[NETWORK_GAME_MAXIMUM_PLAYER_COUNT] = { FALSE };
+	boolean spawned[NETWORK_GAME_MAXIMUM_PLAYER_COUNT] = { FALSE };
+	long anchor_unit_index = NONE;
+	long anchor_player_index = NONE;
 
+	/* (anyone alive whom others can stand beside: the one furthest along) */
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->unit_index != NONE && players_coop_unit_spawnable(player->unit_index) &&
+			players_coop_ahead_of(iterator.datum_index, anchor_player_index))
+		{
+			anchor_player_index = iterator.datum_index;
+		}
+	}
+	if (anchor_player_index != NONE)
+		anchor_unit_index = player_get(anchor_player_index)->unit_index;
+	anchor_player_index = NONE;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->unit_index != NONE || player->quit_out_of_game)
+			continue;
+		player_spawn(iterator.datum_index);
+		spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] = player->unit_index != NONE;
+	}
+	/* (nobody alive: the one furthest along, at their checkpoint spot;
+	the host's player where none is ahead of them, as where the scripts
+	have found nobody yet: a game loaded from a saved game) */
+	if (anchor_unit_index == NONE)
+	{
+		data_iterator_new(&iterator, player_data);
+		while ((player = data_iterator_next(&iterator)) != NULL)
+		{
+			if (!spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] ||
+				!players_checkpoint_position(iterator.datum_index))
+			{
+				continue;
+			}
+			if (players_coop_ahead_of(iterator.datum_index, anchor_player_index))
+				anchor_player_index = iterator.datum_index;
+		}
+		/* (where they find no room there, everyone comes back as they
+		would without them: below) */
+		if (anchor_player_index != NONE &&
+			player_teleport(anchor_player_index, NONE, players_checkpoint_position(anchor_player_index)))
+		{
+			anchor_unit_index = player_get(anchor_player_index)->unit_index;
+		}
+		else
+			anchor_player_index = NONE;
+	}
 	data_iterator_new(&iterator, player_data);
 	while ((player = data_iterator_next(&iterator)) != NULL)
 	{
 		real_point3d const *position;
 
-		if (player->unit_index != NONE || player->quit_out_of_game)
+		if (!spawned[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] || iterator.datum_index == anchor_player_index ||
+			(anchor_unit_index != NONE && players_coop_respawn_beside(iterator.datum_index, anchor_unit_index)))
+		{
 			continue;
-		player_spawn(iterator.datum_index);
+		}
 		position = players_checkpoint_position(iterator.datum_index);
-		unplaced[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)] = player->unit_index != NONE &&
-			!(position && player_teleport(iterator.datum_index, NONE, position));
-	}
-	data_iterator_new(&iterator, player_data);
-	while ((player = data_iterator_next(&iterator)) != NULL)
-	{
-		if (unplaced[DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)])
+		if (!(position && player_teleport(iterator.datum_index, NONE, position)))
 			player_place_beside_teammate(iterator.datum_index);
 	}
 	/* port: a revert brings back the saved all_dead, FALSE; this brings no state
@@ -3762,6 +4039,47 @@ static short players_coop_bsp_switch_trigger(
 	}
 
 	return NONE;
+}
+
+/* port: whether the team has been in the structure BSP (players_coop_state's
+visited_structure_bsps); an index past the mask's counts as visited */
+static boolean players_coop_bsp_visited(
+	short structure_bsp_index)
+{
+	if (!VALID_INDEX(structure_bsp_index, MIN(MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO, 32)))
+		return TRUE;
+	return TEST_FLAG(players_coop_state.visited_structure_bsps, structure_bsp_index);
+}
+
+/* port: whether the trigger leads on, into a BSP the team has not been in */
+static boolean players_coop_bsp_switch_leads_on(
+	short bsp_switch_trigger_volume_index)
+{
+	return !players_coop_bsp_visited(TAG_BLOCK_GET_ELEMENT(&global_scenario_get()->bsp_switch_trigger_volumes,
+		bsp_switch_trigger_volume_index, struct scenario_bsp_switch_trigger_volume)->destination_structure_bsp_index);
+}
+
+/* port: whether a living player, on a machine that has the loaded BSP,
+stands in a loading zone that leads on (players_coop_bsp_switch_leads_on) */
+static boolean players_coop_bsp_switch_on_waiting(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = data_iterator_next(&iterator)) != NULL)
+	{
+		short trigger;
+
+		if (player->unit_index == NONE || !network_coop_player_has_structure_bsp(iterator.datum_index))
+			continue;
+		trigger = players_coop_bsp_switch_trigger(player->unit_index);
+		if (trigger != NONE && players_coop_bsp_switch_leads_on(trigger))
+			return TRUE;
+	}
+
+	return FALSE;
 }
 
 /* port: a dedicated co-op server's loading zones (players_coop_bsp_switch_allowed):
@@ -3863,12 +4181,17 @@ static boolean players_coop_host_alive(
 	return FALSE;
 }
 
-/* port: whether the unit's crossing switches the BSP in network co-op. Only
-the host's does, and brings to the host whoever must move
-(players_reconnect_to_structure_bsp), so no one running ahead or doubling
-back drags the others through the level. With none of the host's players
-alive anyone's does, so the team never waits on the host's respawn. Never
-while the unit's machine still loads the host's BSP. */
+/* port: whether the unit's crossing switches the BSP in network co-op, and
+brings to whoever crossed the players who must move (player_teleport_on_bsp_switch).
+The BSP follows the one ahead: anyone's crossing into a BSP the team has
+not been in switches it, as either split screen player's did on the Xbox,
+so nobody stands at a section that is not loaded while the host is
+elsewhere, dead or respawned beside them past the zone. Going back to a BSP
+the team has been in takes the host's crossing (anyone's with none of the
+host's players alive), so no one doubling back drags the others with them,
+and never while someone stands in a zone that leads on: the one ahead is
+never pulled back. Never while the unit's machine still loads the host's
+BSP. */
 static boolean players_coop_bsp_switch_allowed(
 	long unit_index,
 	short bsp_switch_trigger_volume_index)
@@ -3883,6 +4206,10 @@ static boolean players_coop_bsp_switch_allowed(
 	drags the team back through the level */
 	if (network_coop_bsp_switch_majority())
 		return players_coop_bsp_switch_majority(bsp_switch_trigger_volume_index);
+	if (players_coop_bsp_switch_leads_on(bsp_switch_trigger_volume_index))
+		return TRUE;
+	if (players_coop_bsp_switch_on_waiting())
+		return FALSE;
 	return player_get(player_index)->local_player_index != NONE || !players_coop_host_alive();
 }
 
@@ -3900,7 +4227,10 @@ static void players_coop_show_host_wait(
 		long unit_index = player_index != NONE ? player_get(player_index)->unit_index : NONE;
 		long *time = &players_coop_state.host_wait_message_times[local_player_index];
 
-		if (unit_index == NONE || players_coop_bsp_switch_trigger(unit_index) == NONE)
+		short trigger = unit_index != NONE ? players_coop_bsp_switch_trigger(unit_index) : NONE;
+
+		/* (a zone that leads on switches by anyone's crossing) */
+		if (trigger == NONE || players_coop_bsp_switch_leads_on(trigger))
 		{
 			*time = 0;
 			continue;
@@ -3934,7 +4264,7 @@ static void player_teleport_on_bsp_switch(
 	if (biped)
 	{
 		/* port: in network co-op a loading zone brings to whoever crossed
-		it (the host: players_coop_bsp_switch_allowed) only the players who
+		it (players_coop_bsp_switch_allowed) only the players who
 		must move: those outside the new BSP (the leaf test below), where
 		they would fall, and those on one of its loading zones, which would
 		switch it straight back or on (players_update_after_game waits for
@@ -4077,8 +4407,8 @@ void players_reconnect_to_structure_bsp(
 		}
 
 		/* port: this machine's players first (the network co-op host's, whose
-		crossing switched: players_coop_bsp_switch_allowed), not a client
-		waiting on the trigger for them */
+		crossing a zone back takes: players_coop_bsp_switch_allowed), then
+		anyone's on the trigger (a client's that led on) */
 		for (pass = 0; pass < 2 && !found_player; pass++)
 		{
 			data_iterator_new(&iterator, player_data);
@@ -4966,7 +5296,7 @@ static void player_handle_powerup_equipment(
 		equipment->definition_index);
 	player_network_picked_up(player, player_index, _network_pickup_powerup, equipment->definition_index, 0);
 	if (player->local_player_index != NONE)
-		equipment_handle_pickup(equipment_index);
+		equipment_handle_pickup(equipment_index, player->unit_index);
 	object_delete(equipment_index);
 
 	return;
@@ -5601,6 +5931,9 @@ void players_update_after_game(
 	long telefrag_ticks;
 	long root_object_index;
 	short bsp_switch_trigger_volume_index;
+	/* port: network co-op's first crossing this tick takes the team; the
+	others are left for after it (players_coop_bsp_switch_ready) */
+	boolean coop_switched = FALSE;
 
 	profile_enter(PLAYERS_UPDATE_AFTER_GAME_PROFILE);
 
@@ -5615,6 +5948,8 @@ void players_update_after_game(
 		players_coop_state.structure_bsp_index = global_structure_bsp_index;
 		players_coop_state.bsp_switch_time = game_time_get();
 	}
+	if (VALID_INDEX(global_structure_bsp_index, MIN(MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO, 32)))
+		SET_FLAG(players_coop_state.visited_structure_bsps, global_structure_bsp_index, TRUE);
 	/* (a dedicated server's clients are told how many more players a zone
 	needs by the server instead: players_coop_bsp_switch_majority) */
 	if (network_coop_active() && network_game_distributed_client() && !network_coop_host_dedicated())
@@ -5681,11 +6016,12 @@ void players_update_after_game(
 			(network_distributed.c), and the host not again until everyone
 			has the new one */
 			if (!TEST_FLAG(root_object->object.flags, _object_outside_of_map_bit) &&
-				!(network_coop_active() && (network_game_distributed_client() || !players_coop_bsp_switch_ready())))
+				!(network_coop_active() &&
+					(coop_switched || network_game_distributed_client() || !players_coop_bsp_switch_ready())))
 			{
 				scenario = global_scenario_get();
 				for (bsp_switch_trigger_volume_index = 0;
-					bsp_switch_trigger_volume_index < scenario->bsp_switch_trigger_volumes.count;
+					bsp_switch_trigger_volume_index < scenario->bsp_switch_trigger_volumes.count && !coop_switched;
 					bsp_switch_trigger_volume_index++)
 				{
 					bsp_switch_trigger_volume = TAG_BLOCK_GET_ELEMENT(
@@ -5718,6 +6054,7 @@ void players_update_after_game(
 						main_switch_structure_bsp(
 							bsp_switch_trigger_volume->destination_structure_bsp_index);
 						players_coop_state.bsp_switch_time = game_time_get();
+						coop_switched = network_coop_active();
 					}
 				}
 			}

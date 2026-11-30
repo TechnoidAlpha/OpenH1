@@ -42,8 +42,9 @@ unsigned long render_prepared_draws_missing(unsigned long long const *recorded, 
 draws all made (missing 0) */
 boolean render_prepared_played(int formed, unsigned long unknown, unsigned long missing, boolean same_derivation);
 /* what the settings, backend and GPU now make of a map's draws (a hash of
-the settings that change them, render_prepared.c's prepared_settings): a
-map prepared under another is prepared again (render_enumerate.c) */
+the settings that change them, render_prepared.c's prepared_settings; not
+the screen's size, which makes no draw's pipeline another): a map prepared
+under another is prepared again (render_enumerate.c) */
 unsigned long long render_prepared_derivation(void);
 
 /* the enumeration's label for HALO_RENDER_COVERAGE (xgpu_manifest.h's

@@ -2,8 +2,9 @@
 <!-- The main menu (docs/menu_screens.md). The new menu engine's;
 display.menu_engine = "classic" keeps the PC version's. Laid out as the PC
 version's main menu: the title art, then the items as its lettered pictures,
-no hints or button bar. -->
-<screen name="main" back="quit">
+no hints or button bar. Its sky is the galaxy layer over the baked sky layers
+with display.menu_galaxy on (the map's bitmaps while it is off). -->
+<screen name="main" back="quit" sky="galaxy" sky-layers="baked">
 	<title-art/>
 	<list focus="campaign">
 		<item id="training" label="VR TUTORIAL" picture="main_menu/menu_training" when="vr" do="open training"/>

@@ -73,6 +73,9 @@ struct stream_target
 	struct xgpu_metal_texture_description description;
 	/* counts the draws and clears into it */
 	uint32_t written;
+	/* the depth target last set with it as the colour (0 none): what its
+	next pass will likely have (the HUD's, after an upscale into it) */
+	uint32_t depth_with;
 };
 
 struct stream_pipeline
@@ -131,6 +134,12 @@ static struct
 	uint32_t color, depth, samples;
 	/* the colour target's layer drawn into */
 	uint32_t color_layer;
+	/* the targets above not yet set again after a pass of the stream's own
+	(stream_state_restore_later): set before the stream's next draw or
+	clear, so that a pass of the stream's own into the target the next
+	pass draws into (an upscale, its tone map, then the HUD) is not ended
+	between them */
+	BOOL targets_later;
 	uint32_t back_buffer;
 	uint32_t uniforms_serial;
 	BOOL uniforms_set, preparing;
@@ -192,6 +201,10 @@ static struct
 {
 	BOOL on, objects, preparing, prepare_variant, reset;
 	uint32_t drawn, motion;
+	/* this frame's upscale's destination and the depth its RCAS pass was
+	given (0 none), which its tone map has too: the pass goes on into the
+	HUD (stream_motion) */
+	uint32_t upscaled, upscaled_depth;
 	struct xgpu_stream_pipeline_define *definitions;
 	struct stream_pipeline *entries;
 } motion;
@@ -343,6 +356,9 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 	(void)context;
 	stream.color = record->color;
 	stream.depth = record->depth;
+	stream.targets_later = NO;
+	if (target_get(record->color))
+		target_get(record->color)->depth_with = record->depth;
 	/* (whether a stage samples the target drawn into) */
 	stream.textures_dirty = YES;
 	stream.samples = record->samples;
@@ -370,6 +386,7 @@ a pass of the stream's own (the glows, anti-aliasing's) drew with its own:
 the next draw sets its pipeline and streams */
 static void stream_state_restore(void)
 {
+	stream.targets_later = NO;
 	if (prepass.active)
 		prepass_targets_bind();
 	else
@@ -381,12 +398,40 @@ static void stream_state_restore(void)
 	stream.uniforms_dirty = YES;
 }
 
+/* ... the targets set again only as the stream draws or clears next
+(stream_targets_now): the pass of the stream's own goes on into a next of
+the same targets (the HUD's after an upscale and its tone map), not
+stored, ended and loaded again between */
+static void stream_state_restore_later(void)
+{
+	if (prepass.active)
+	{
+		stream_state_restore();
+		return;
+	}
+	stream.targets_later = YES;
+	if (stream.dynamic_set)
+		xgpu_metal_set_dynamic_state(&stream.dynamic);
+	stream.textures_dirty = YES;
+	stream.uniforms_dirty = YES;
+}
+
+static void stream_targets_now(void)
+{
+	if (!stream.targets_later)
+		return;
+	stream.targets_later = NO;
+	xgpu_metal_set_targets(target_texture(stream.color), 0, stream.color_layer, target_texture(stream.depth),
+		stream.samples != 0);
+}
+
 static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 {
 	(void)context;
 	/* (none in the pre-pass) */
 	if (prepass.active)
 		return;
+	stream_targets_now();
 	if (target_get(stream.color))
 		target_get(stream.color)->written++;
 	xgpu_metal_clear((const int32_t (*)[4])record->rectangles, record->count, clear_parts(record->flags), record->color,
@@ -402,6 +447,7 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 		target_get(record->target)->written++;
 	xgpu_metal_set_targets(target_texture(record->target), 0, 0, 0, 0);
 	xgpu_metal_clear(NULL, 0, XGPU_METAL_CLEAR_COLOR | XGPU_METAL_CLEAR_CHANNELS, record->color, 1.0f, 0);
+	stream.targets_later = NO;
 	xgpu_metal_set_targets(target_texture(stream.color), 0, 0, target_texture(stream.depth), stream.samples != 0);
 }
 
@@ -1079,6 +1125,8 @@ static BOOL draw_prepare(const struct xgpu_metal_vertex_attribute *attributes, c
 	from their pixels, alone) */
 	if (prepass.active)
 		return prepass_draw_prepare(attributes, strides, streams, constants, integers);
+	if (!stream.preparing)
+		stream_targets_now();
 	/* (a map prepared with display.temporal_aa on: an object's draw's
 	pipeline into the motion too, as the window's objects draw in play) */
 	if (stream.preparing && motion.preparing && !motion.prepare_variant)
@@ -1691,6 +1739,13 @@ static void stream_hdr_sdr_curve(void *context, uint32_t curve)
 	host_metal_hdr_sdr_curve((int)curve);
 }
 
+/* display.color_filter: the presentation shifts the frame's colours by it */
+static void stream_color_filter(void *context, uint32_t value)
+{
+	(void)context;
+	host_metal_color_filter(value);
+}
+
 /* display.gamma: the presentation curves an SDR frame by it */
 static void stream_gamma(void *context, uint32_t gamma)
 {
@@ -1702,11 +1757,13 @@ static void stream_gamma(void *context, uint32_t gamma)
 }
 
 /* a window's 3D view tone mapped, in the pass that drew it, before the HUD
-and the menus are drawn over it */
+and the menus are drawn over it (where "metalfx" upscaled it into its
+target, in the pass of the upscale's RCAS, with its depth: stream_motion) */
 static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *record)
 {
 	struct stream_target *target = target_get(record->target);
-	struct stream_target *depth = stream.color == record->target ? target_get(stream.depth) : NULL;
+	struct stream_target *depth = stream.color == record->target ? target_get(stream.depth) :
+		motion.upscaled && motion.upscaled == record->target ? target_get(motion.upscaled_depth) : NULL;
 	uint32_t samples = target ? target->description.samples : 0;
 	struct xgpu_hdr_frame frame;
 	float hdr[4];
@@ -1735,7 +1792,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		depth ? depth->texture : 0, depth ? depth->description.format : XGPU_METAL_FORMAT_NONE, samples,
 		record->corners, hdr);
 	xgpu_metal_pass_kind(kind);
-	stream_state_restore();
+	stream_state_restore_later();
 }
 
 /* display.ambient_occlusion "world": the structure's distance field's
@@ -1991,9 +2048,29 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		frame.reset = pass.reset != 0 || motion.reset;
 		frame.window = (int)pass.window;
 		frame.sharpness = pass.sharpness;
+		/* (the depth the destination was last drawn with, the HUD's: RCAS
+		drawn with it attached, and the tone map after it, so the pass goes
+		on through them into the HUD's draws, the destination not stored
+		and loaded again between; where the tone map's pipeline with it is
+		made, asked for else) */
+		motion.upscaled = record->pad;
+		motion.upscaled_depth = 0;
+		{
+			struct stream_target *hud = target_get(destination->depth_with);
+
+			if (hud && hud->description.format == XGPU_METAL_FORMAT_D24S8 && hud->description.samples <= 1 &&
+				hud->description.depth_or_layers <= 1 && hud->description.width == destination->description.width &&
+				hud->description.height == destination->description.height &&
+				(destination->description.format != XGPU_METAL_FORMAT_RGBA16F ||
+					xgpu_metal_post_tone_map_made(XGPU_METAL_FORMAT_D24S8, 1)))
+			{
+				motion.upscaled_depth = destination->depth_with;
+				frame.destination_depth = hud->texture;
+			}
+		}
 		destination->written++;
 		(void)xgpu_metal_metalfx_upscale(&frame);
-		stream_state_restore();
+		stream_state_restore_later();
 	}
 }
 
@@ -2311,6 +2388,8 @@ static void stream_present(void *context, uint32_t back_buffer)
 {
 	(void)context;
 	stream.back_buffer = back_buffer;
+	/* (an upscale's depth its frame's alone) */
+	motion.upscaled = motion.upscaled_depth = 0;
 }
 
 static void prepass_prepare(void);
@@ -2348,6 +2427,7 @@ static void stream_frame_end(void *context)
 	xgpu_metal_gpu_time_tag(host_render_stream_frame_playing(), host_render_stream_gpu_frame);
 	xgpu_metal_frame_end(target_texture(stream.back_buffer));
 	stream.back_buffer = 0;
+	motion.upscaled = motion.upscaled_depth = 0;
 	xgpu_metal_textures_frame_end();
 	/* (the GPU's time so far, for the guest: a report's) */
 	host_render_stream_gpu_time(xgpu_metal_gpu_busy_nanoseconds());
@@ -2480,6 +2560,7 @@ const struct host_render_backend *xgpu_metal_stream_backend(void)
 		backend.hdr = stream_hdr;
 		backend.tone_map = stream_tone_map;
 		backend.gamma = stream_gamma;
+		backend.color_filter = stream_color_filter;
 		backend.hdr_sdr_curve = stream_hdr_sdr_curve;
 		backend.hdr_peak_nits = stream_hdr_peak_nits;
 		backend.hdr_gamut = stream_hdr_gamut;

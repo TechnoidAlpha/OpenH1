@@ -44,6 +44,7 @@ MAIN_BRANCHES = ("refs/heads/master", "refs/heads/dev")
 # The tests that need no build, the tests job's (in shards, tools/ci_test_shards.py)
 NO_BUILD_TESTS = [
     "tools/test_host_units.py", "tools/test_host_pages.py", "tools/test_android_elf_alignment.py", "tools/test_rt2_bench_hosts.py",
+    "tools/test_goat_rig_signs.py",
     "tools/test_guest_image_check.py", "tools/test_check_host_imports.py", "tools/test_host_syscall.py",
     "tools/test_guest_layout.py", "tools/test_linux_guest_build.py", "tools/test_build_errors.py",
     "tools/test_guest_toolchain.py", "tools/test_linux_port.py", "tools/test_join_page.py",
@@ -52,7 +53,8 @@ NO_BUILD_TESTS = [
     "tools/test_host_watch_hash.py", "tools/test_touch_menu.py", "tools/harness", "tools/test_controller_remap.py",
     "tools/test_controller_remap_context.py", "tools/test_net_compare.py", "tools/test_loading_ring.py",
     "tools/test_preparation.py", "tools/test_ci_test_shards.py", "tools/test_android_resolution.py",
-    "tools/test_notes.py", "tools/test_menu_look.py", "tools/test_mcc_local_package.py", "tools/test_mcc_server.py",
+    "tools/test_notes.py", "tools/test_menu_look.py", "tools/test_menu_svg_lint.py",
+    "tools/test_mcc_local_package.py", "tools/test_mcc_server.py",
     "tools/test_mcc_resource_selection.py", "tools/test_mcc_identity_candidates.py", "tools/test_mcc_cache_format.py",
     "tools/test_mcc_tag_validation.py", "tools/test_mcc_share.py", "tools/test_mcc_share_rules.py",
     "tools/test_mcc_share_stage.py", "tools/test_mcc_share_storage.py", "tools/test_mcc_share_metadata.py",
@@ -60,7 +62,7 @@ NO_BUILD_TESTS = [
     "tools/test_coop_checkpoint_recovery.py", "tools/test_mcc_checkpoint.py", "tools/test_hud_button_style.py",
     "tools/test_ci_plan.py", "tools/test_mcc_subtitles.py", "tools/test_render_manifest.py",
     "tools/test_preparation_coverage.py", "tools/test_loading_assets.py", "tools/test_rt2_bench.py",
-    "tools/test_rt2_light_colour.py",
+    "tools/test_rt2_light_colour.py", "tools/test_color_filter.py",
 ]
 
 # The tests that read linux-x86_64's debug build, that job's (its Start the build's tests step)

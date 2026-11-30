@@ -23,18 +23,17 @@ truth export's lights.json, so the two agree at a tick):
   flashlight, whose gel is projected from behind the eye
   (first_person_weapon_center_flashlight) and whose lamp is on the weapon in
   hand (first_person_weapon_flashlight_lamp): E1's disk, its shadows' origin.
-- emitter_radius: the tags have no emitter size. E1's flashlight disk (0.01,
-  a lamp's lens); a panel's from its area (light_sources.c: radius squared
-  in its cone offset); else dynamic_lights.c's shadow disks' rule (a
-  projectile 0.05, others 5% of the reach, 0.1 to 0.5).
-- power: the color as the enhanced lights draw it (the rasterizer's, times
-  the port's brightening past 1), taken to linear (^2.2), times k
-  (lt_power_scale: the flashlight's measured, ~/dev/rt2-calibration.json's
-  flashlight_power_scale, which a lamp and a panel share; a point light's
-  from its reach and emitter, the classic light model's own light at half
-  the reach, lt_point_power_scale and dynamic_power_scales). The gel is the
-  angular profile alone (pow(color * gel, 2.2) = pow(color, 2.2) x
-  pow(gel, 2.2)).
+- emitter_radius: what is seen to glow there (lt_lights_inputs.h's
+  visible_radius): a projectile's light its projectile's bounding sphere,
+  an effect's light its effect's live particles as one disk of their whole
+  area; a panel's from its area (light_sources.c: radius squared in its
+  cone offset); nothing seen, a point (0).
+- power: the light's flux from the game's own light (lt_lights_build.c's
+  derivation): the color as the enhanced lights draw it, taken to linear
+  (^2.2), times r^2 J, J the game's distance attenuation's energy over the
+  reach, a spot's times its cone's ratio; a panel's its radiance, a
+  fixture's its tag's radiosity intensity. The gel is the angular profile
+  alone (pow(color * gel, 2.2) = pow(color, 2.2) x pow(gel, 2.2)).
 - range: the reach as drawn (the tag's radius by its modifier), the range
   window's radius; cone_inner and cone_outer: the tag's runtime falloff and
   cutoff cosines (an own light's from its cone's scale and offset); -1 none.
@@ -45,8 +44,8 @@ truth export's lights.json, so the two agree at a tick):
 - suns: the sky the most BSP clusters name (lights.json's "sky"), each of its
   lights: forward toward it (vector3d_from_euler_angles2d, as render_sky.c
   aims its lens flare), its angular diameter, power color x the tag's power
-  x LT_LIGHTS_SUN_POWER_SCALE (the radiosity tool's units, linear: to be
-  calibrated against the lightmap's direct share), flagged LIGHTMAP_DIRECT.
+  x LT_TOOL_K (the radiosity tool's irradiance in the pass's unit,
+  lt_light_colour.h), flagged LIGHTMAP_DIRECT.
 
 HALO_LT_LIGHTS: 1 builds and sends the list each frame, 0 never; unset, it
 is sent with the light-transport pass on (HALO_LT_E1 not off).
@@ -73,6 +72,8 @@ against the truth export's lights.json at the same tick.
 #include "tag_files/tag_files.h"
 
 #include "physics/collisions.h"
+#include "effects/particles.h"
+#include "halo_port_capacity.h"
 #include "halo_dynamic_lights.h"
 #include "lt_lights.h"
 #include "lt_lights_inputs.h"
@@ -97,13 +98,8 @@ void xgpu_backend_lt_inputs(const void *inputs, unsigned int bytes, int window, 
 /* (object_lights.c) */
 extern struct data_array *light_data;
 
-/* (the k's, the suns' and the sky's, and the emitters' radii: lt_lights_build.c, where the list is built
-from what this file gathers) */
-/* the share of the BSP's clusters that must see a lit sky for the level to
-be lit live: Bungie's lightmap tool lit only those (a sky light's "affects
-exteriors"; the outdoor ambient radiosity "for exterior clusters"), so the
-tags' lights explain the bake there and nowhere else */
-#define LT_LIGHTS_REAL_SKY_SHARE 0.5f
+/* (the lights' power, the suns' and the sky's: lt_lights_build.c, where the list is built from what this
+file gathers) */
 /* the sky tag's outdoor ambient radiosity colour and power, a sky light's
 flags (bit 0: it lights exterior clusters) */
 #define LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET 0x48
@@ -185,6 +181,103 @@ static struct
 	void const *real_bsp;
 	int live;
 } lt = { -1 };
+
+/* the effects' lights and particles (lt_lights.h's lt_lights_effect_*):
+by absolute index, the datum's handle and its effect's (render-only) */
+static struct
+{
+	long making;
+	long lights[HALO_PORT_MAXIMUM_LIGHTS_PER_MAP][2];
+	long particles[HALO_PORT_MAXIMUM_PARTICLES][2];
+} lt_effects = { NONE };
+
+long lt_lights_effect_making(long effect_index)
+{
+	long before = lt_effects.making;
+
+	lt_effects.making = effect_index;
+	return before;
+}
+
+void lt_lights_effect_light(long light_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(light_index);
+
+	if (light_index == NONE || absolute >= HALO_PORT_MAXIMUM_LIGHTS_PER_MAP)
+		return;
+	lt_effects.lights[absolute][0] = light_index;
+	lt_effects.lights[absolute][1] = lt_effects.making;
+}
+
+void lt_lights_effect_particle(long particle_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(particle_index);
+
+	if (particle_index == NONE || absolute >= HALO_PORT_MAXIMUM_PARTICLES)
+		return;
+	lt_effects.particles[absolute][0] = particle_index;
+	lt_effects.particles[absolute][1] = lt_effects.making;
+}
+
+/* the effect a light of the frame belongs to (its key): a game light's
+the one whose light part made it (a copy's, its game light's), an own
+light of an effect's (light_sources.c's kind 1) that effect; NONE none */
+static long lt_light_effect(unsigned long long key)
+{
+	unsigned int source = (unsigned int)(key >> 56);
+	long handle = (long)(unsigned long)(key & 0xffffffffull), absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(handle);
+
+	if (source == XGPU_LT_LIGHT_SOURCE_OWN_FIRST)
+		return handle;
+	if ((source == XGPU_LT_LIGHT_SOURCE_GAME || source == XGPU_LT_LIGHT_SOURCE_COPY) &&
+		absolute < HALO_PORT_MAXIMUM_LIGHTS_PER_MAP && lt_effects.lights[absolute][0] == handle)
+		return lt_effects.lights[absolute][1];
+	return NONE;
+}
+
+/* each light's visible radius (lt_lights_inputs.h): a projectile's (its
+bounding sphere) as gathered; an effect's light's, its effect's live
+particles' whole area as one disk, sqrt(sum r^2) */
+static void lt_gather_visible(struct lt_input_light *lights, long count)
+{
+	static long effects[LT_INPUTS_LIGHTS_MOST];
+	static float area[LT_INPUTS_LIGHTS_MOST];
+	long index, particle_index, any = 0;
+
+	for (index = 0; index < count; index++)
+	{
+		unsigned long long key = ((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0];
+
+		effects[index] = lights[index].visible_radius > 0.0f ? NONE : lt_light_effect(key);
+		area[index] = 0.0f;
+		any |= effects[index] != NONE;
+	}
+	if (!any || !particle_data)
+		return;
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(particle_index), effect;
+		struct particle_datum const *particle;
+
+		if (absolute >= HALO_PORT_MAXIMUM_PARTICLES || lt_effects.particles[absolute][0] != particle_index)
+			continue;
+		effect = lt_effects.particles[absolute][1];
+		if (effect == NONE)
+			continue;
+		particle = particle_get(particle_index);
+		for (index = 0; index < count; index++)
+		{
+			if (effects[index] == effect)
+				area[index] += particle->radius * particle->radius;
+		}
+	}
+	for (index = 0; index < count; index++)
+	{
+		if (effects[index] != NONE && area[index] > 0.0f)
+			lights[index].visible_radius = sqrtf(area[index]);
+	}
+}
 
 /* ---------- the list */
 
@@ -294,8 +387,8 @@ static short lt_sky_index(void)
 	return lt.sky_index;
 }
 
-/* whether a sky lights clusters live: an exterior-lighting light with power,
-or an outdoor ambient dome */
+/* whether a sky is lit (a cluster that names it sees a lit sky, the log's
+count): an exterior-lighting light with power, or an outdoor ambient dome */
 static int lt_sky_lit(short sky_index)
 {
 	char const *sky = (char const *)scenario_get_sky(sky_index);
@@ -319,30 +412,20 @@ static int lt_sky_lit(short sky_index)
 	return FALSE;
 }
 
-/* whether the view is in an exterior cluster, one that sees a lit sky (the
-camera's cluster, structure_visibility.c's render.visible_sky_index): an
-outdoor level's interiors (b30's corridors) keep their lightmap while the
-view is in them, their light the emitters' the tags lack until step 2
-(~/dev/rt2-realtime-design.md section 9: the view's cluster now, each
-surface's own cluster next) */
-static int lt_view_exterior(void)
-{
-	return render.visible_sky_index != NONE && lt_sky_lit(render.visible_sky_index);
-}
-
-/* whether the level (its BSP) is lit live, the lightmap dropped: its
-clusters that see a lit sky (exterior clusters, the only ones Bungie's
-lightmap tool lit with the sky's lights and dome) LT_LIGHTS_REAL_SKY_SHARE
-of them or more. Interior clusters' light came from emitters the tags
-mostly lack (a10's cryo deck: none), so a level made mostly of them keeps
-its lightmap until those are solved (~/dev/rt2-realtime-design.md section
-9). A BSP whose light sources are solved (lt_emitters_live) drops its
-lightmap in every cluster: its lamps were fitted to the bake less the sky's
-share, so the sky is then the sky's whole light (the real k, the dome) in an
-interior view too, as the pass's LIGHTS_REAL takes it (xgpu_vulkan_lt.c: set
-by the solved lamps whatever the view), never the lightmap-share k under a
-pass that no longer takes that share off. HALO_LT_REAL_SKY=0 or 1 overrides
-it (checking) */
+/* whether the level (its BSP) is lit live, the lightmap dropped: every BSP,
+whenever the pass is on. The pass is then the whole light: the sky's lights
+and dome traced everywhere (an interior cluster gets the sky's light that
+reaches it through its openings, as in the world, not none and not the
+bake's), the level's glowing surfaces (lt_emitters.c's one rule), the
+fixtures' baked lights as lights (dynamic_lights.c), the objects' lamps,
+the game's dynamic lights and the flashlight, and their bounce. The
+lightmap is the offline answer key only, never a light source
+(~/dev/rt2-unified-design.md). Before, a BSP was lit live only where half
+its clusters saw a lit sky or it had glowing surfaces, and an outdoor
+level's interiors kept their lightmap while the view was in them. The
+clusters that see a lit sky are counted for the log alone.
+HALO_LT_REAL_SKY=0 or 1 overrides it (checking: 0 the lightmap kept, the
+pass the dynamic lights' alone) */
 int lt_lights_real_sky(void)
 {
 	struct structure_bsp *bsp = global_structure_bsp_get();
@@ -355,7 +438,7 @@ int lt_lights_real_sky(void)
 	if (!bsp || !scenario)
 		return FALSE;
 	if (bsp == lt.real_bsp)
-		return lt.live && (lt_emitters_live() || lt_view_exterior());
+		return lt.live;
 	lt.real_bsp = bsp;
 	for (index = 0; bsp->clusters.address && index < bsp->clusters.count; index++)
 	{
@@ -366,19 +449,10 @@ int lt_lights_real_sky(void)
 			lt_sky_lit(cluster->sky_index))
 			exterior++;
 	}
-	lt.live = total > 0 && (float)exterior >= LT_LIGHTS_REAL_SKY_SHARE * (float)total;
-	/* (or its interior's light sources solved from its lightmap: the level's
-	own lamps traced live, lt_emitters.c) */
-	if (!lt.live && lt_emitters_live())
-	{
-		lt.live = TRUE;
-		platform_log("lt lights: %ld of the BSP's %ld clusters see a lit sky; its light sources solved: lit live "
-			"(its lamps, the sky's lights and dome, the lightmap dropped)", exterior, total);
-		return lt.live;
-	}
-	platform_log("lt lights: %ld of the BSP's %ld clusters see a lit sky: %s", exterior, total,
-		lt.live ? "lit live (the sky's lights and dome, the lightmap dropped)" : "the lightmap kept");
-	return lt.live && (lt_emitters_live() || lt_view_exterior());
+	lt.live = TRUE;
+	platform_log("lt lights: %ld of the BSP's %ld clusters see a lit sky, %s: lit live (the lightmap dropped)",
+		exterior, total, lt_emitters_live() ? "glowing surfaces" : "no glowing surfaces");
+	return lt.live;
 }
 
 /* HALO_LT_SUN_ANGLES=<yaw>,<pitch> (degrees; checking): the sky's first
@@ -550,8 +624,13 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 			out->carrier_exists = object != NULL;
 			out->carrier_projectile = object && object->object.type == _object_type_projectile;
 			out->carrier_owner = object ? (unsigned int)world_rt_owner(object_get_ultimate_parent(carrier)) : 0;
+			/* (a projectile's light: the projectile is what glows, its
+			bounding sphere) */
+			if (out->carrier_projectile)
+				out->visible_radius = object->object.bounding_sphere_radius;
 		}
 	}
+	lt_gather_visible(out_lights, count);
 }
 
 /* ---------- the dump */
@@ -676,6 +755,9 @@ void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long
 	lt_gather_lights(in, in_lights, lights, keys, objects, owners, baked, game_count, count);
 	in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
 	lt_gather_lamps(in, in_lamps);
+	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
+	reading of the globals' texture) */
+	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
 	written = lt_lights_build_list(in, in_lights, lt.lights);
 	lt.frame++;

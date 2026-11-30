@@ -123,6 +123,14 @@ setting (not one its environment variable sets); and whether a setting's
 environment variable sets it for this run */
 int config_player_has(int local_player, const char *name);
 int config_pinned_by_environment(const char *name);
+/* whether config.toml sets a setting (not left at its default) */
+int config_is_set(const char *name);
+/* why config.toml's last write failed, as errno had it (0: not known) */
+int config_write_error(void);
+/* how many settings this start carried over from an older version's file,
+and one of them (FALSE past those kept): its name and why */
+int config_migrations_total(void);
+int config_migration(int index, const char **name, const char **why);
 /* whether a setting is each player's of the keyboard and mouse, which only
 player 1 plays with: player 1's profile's */
 int config_keyboard_setting(const char *name);

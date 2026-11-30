@@ -60,17 +60,18 @@ centred, and the bar's wide layout reaches the screen's edges up to 16:9.
 
 | Element | Attributes | Meaning |
 | --- | --- | --- |
-| `<screen>` | `name` (required), `back`, `start`, `background` | The screen. `back` is the action for B and Back; without it, B goes back to the screen before. `start` is the action for Start anywhere on the screen (the lobby's start, as the generated lobby's every control's Start: a controller not yet in the game joins, on Add Player's screen, and only a player's starts the game); where it does nothing (a player not the host), Start is the screen's widgets' and its own handlers'. `background` (a tall screen's): `own` (the default), the generated screen's own background, the tall layout's where it has none; `tall`, the tall layout's in place of the generated screen's own (Profile Color's, whose generated screen's is the PC version's gradient, its band's line lower) |
+| `<screen>` | `name` (required), `back`, `start`, `background`, `keys`, `sky` | The screen. `sky` (`stock` or `galaxy`) is the menus' scene's sky from when the screen opens until another screen sets it or the menus' map is unloaded; without it the sky stays as the screens before set it. `galaxy` is a background layer: ui.map's galaxy strip drawn as a particle galaxy by the Vulkan renderer (port/linux/src/galaxy_image.c, `port/assets/galaxy`), turning with the scene's camera, while `display.menu_galaxy` is on; with it off (the default), on other renderers, or in a map without the strip, the map's bitmap is drawn, as with `stock`. `sky-layers` (`stock` or `baked`) is held the same way: with `baked` and the galaxy sky, the sky's nebula, stars, star mask and planet are drawn from layers baked as the menus' map loads (port/linux/src/sky_layers.c and sky_planet.c: procedural stars and mask, the nebula's colors from the map's own bitmap, the planet a lit sphere from its sprite; `display.menu_stars_brightness`, `display.menu_planet_bump`). The main menu declares `galaxy` and `baked`. `back` is the action for B and Back; without it, B goes back to the screen before. `start` is the action for Start anywhere on the screen (the lobby's start, as the generated lobby's every control's Start: a controller not yet in the game joins, on Add Player's screen, and only a player's starts the game); where it does nothing (a player not the host), Start is the screen's widgets' and its own handlers'. `background` (a tall screen's): `own` (the default), the generated screen's own background, the tall layout's where it has none; `tall`, the tall layout's in place of the generated screen's own (Profile Color's, whose generated screen's is the PC version's gradient, its band's line lower). `keys` (a tall screen's): `standard` (the default), the controller's keys alone; `extended`, the keyboard's own keys too (the tall layout's, below) |
 | `<title-art/>` | | Halo's title art, where the main menu has it. If the screen's blocks need more height than the canvas has, this block gives up some of its room |
 | `<list>` | `id`, `focus` | A list of items. The d-pad, the stick and the mouse wheel move through it, wrapping from the last item to the first, as the classic lists do. `focus` is the id of the item focused when the screen first opens. After that the screen remembers the last focused item |
 | `<item>` | `label` (required), `do` (required), `id`, `hint`, `when`, `if`, `picture`, `backdrop` | One item. A, Start, a click or a tap runs `do`. `picture` is a bitmap of the menu files drawn in place of its words (its second frame while focused); `backdrop` one drawn behind them, 256 by 34, as a button's frame (a bitmap of vector elements: ce_menus.py's `VECTOR_PORT_BITMAPS`). `hint` is the line shown under the item while it is focused. Write `<hint>` children instead to give alternatives: the first whose bindings all have values is shown. `when` lists platforms (`desktop android vr hdr touch pointer computer`, as for `platform=` in the menu files) and the item is made only on one of them; `if` names a binding that must have a value for it to be made |
 | `<space/>` | | Takes the height left over (several spaces share it) |
 | `<buttons>` | | The button bar: each button a prompt, as Choose Mission's footer has them (its key's picture and word, lit while it has the focus; A, a click or a tap presses its key, accept running the chosen item's action), BACK at the left and the rest from the right, past 16:9 at the screen's edges, and on a touchscreen raised above a phone's safe area with the tall layout's footer (`foot`) |
-| `<button>` | `key` (`accept`, `back`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `r3`, `view`, `dpad`), `label`, `side`, `do`, `width`, `touch-width`, `if`, `when` | One hint in the bar: the key's picture (on the keyboard, the key the menus use for it) and its word. `do` is the action the key (anywhere on the screen) and a click run; without it, the key is pressed. In a tall screen's bar (below), `width` is its least width, `if` a binding that must have a value for it to be shown, two buttons of one key share one place, shown as their `if`s say, and the buttons run from the left one after another, but those of `side="right"` (written after the rest) end at the right margin, as Select Profile's BACK at the left and OK, CREATE NEW and DELETE at the right (on a touchscreen, `side` changes nothing; on a wide screen those of `side="right"` keep to its right edge, wherever their place); `touch-width` is its width on a touchscreen (the bar's own by default). `dpad`'s picture is the D-pad's left and right (on the keyboard, the left and right arrow keys' caps, `<` and `>`, which are the menus' left and right) and no key presses it: it is a click's, a tap's or A's on it. A prompt hidden by its `if` leaves no gap: the shown ones are laid out again as their `if`s change |
+| `<button>` | `key` (`accept`, `back`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `r3`, `view`, `dpad`), `label`, `side`, `do`, `width`, `touch-width`, `if`, `when`, `key-only` | One hint in the bar: the key's picture (on the keyboard, the key the menus use for it) and its word. `do` is the action the key (anywhere on the screen) and a click run; without it, the key is pressed. In a tall screen's bar (below), `width` is its least width, `if` a binding that must have a value for it to be shown, two buttons of one key share one place, shown as their `if`s say, and the buttons run from the left one after another, but those of `side="right"` (written after the rest) end at the right margin, as Select Profile's BACK at the left and OK, CREATE NEW and DELETE at the right (on a touchscreen, `side` changes nothing; on a wide screen those of `side="right"` keep to its right edge, wherever their place); `touch-width` is its width on a touchscreen (the bar's own by default). `dpad`'s picture is the D-pad's left and right (on the keyboard, the left and right arrow keys' caps, `<` and `>`, which are the menus' left and right) and no key presses it: it is a click's, a tap's or A's on it. A prompt hidden by its `if` leaves no gap: the shown ones are laid out again as their `if`s change. `key-only="true"` (in a tall screen's bar) makes the button a key alone: its key runs its `do` while its `if` holds, but it is never drawn and takes no place in the bar (a shortcut the screen's words already name) |
 | `<colors>` | `id` | The player profile's colors, one item each, under one another in its name and its color (white while focused). It is the screen's list (a screen has one `<list>`, `<cards>` or `<colors>`). The profile's own color is focused first. A chooses the color for the profile being edited, as the PC version's color picker did, and goes back. No shipped screen uses it now (Profile Color is a tall screen, its colors the `profile.colors` table's); it is kept for a simple screen of the colors, with `<spartan color="focus">` beside them |
 | `<spartan>` | `x`, `y`, `width`, `height`, `touch-height`, `color` (`focus`, `profile`, or a binding), `players` (1 to 4) | The Spartan, which the game draws (port/linux/game/menu_spartan.c) standing in this box of the 640 by 480 canvas, its feet at the box's foot, as tall as the box. Each Spartan is drawn in a view of its own where its block is in the screen's order: over the screen's background and the blocks before it, under those after, with its own fixed camera looking at it from about its knees, a little up, as the original pictures were taken (one at a screen's edge is drawn as one in its middle, not seen from the side), depth and light, so nothing of the menus' scene (the ring, the sky) cuts it and the scene's camera never moves or tilts it. It takes no room in the layout. `color="focus"` follows the focused `<colors>` item; `profile` (the default) is the color of the profile being edited, else the player's own, live as it changes; any other word is a binding, read each frame, whose value is the color's word: a profile color's number, `random`, or a team game's `red` or `blue` (as the game gives its teams their colors); while it has no value there is neither Spartan nor picture. A binding of a screen's own `<spartan>` may give several words, up to 8, each a place side by side (`-` an empty place): a lineup. `players` puts that many side by side, each its local player's profile's color. A screen has one `<spartan>` of its own and one in each `<panel>`; `touch-height` is its height on a touchscreen, `when` the platforms it is on. A random color's Spartan cycles through the profile colors in their list's order, one a second (each held three quarters of a second, then blended into the next), on the menus' frame clock, so it cycles while the game is paused too; side by side, each random one is an eighth of the round on from the one before. Where there is no Spartan (no multiplayer map exported one, a refused file, `display.menu_pictures` off, no profile), the box shows the original picture of the color (ui.map's `player_color_marine_large`, frame 18, the "?", for random or no profile). It stands in the rifle's idle, aimed nearly at the camera (the rifle at its shoulder, its muzzle at the viewer, as the original pictures hold it), both hands on the rifle as a unit's are (the rifle class's weapon IK puts the left hand on the rifle's forend; off while it reloads or readies, whose own hands are blended to), and every 10 to 20 seconds, each at its own times (never two starting together), fidgets: reloads, checks its weapon (puts it away and readies it again), looks around (its aim and head turned slowly to one side and the other, through the cyborg's aiming and looking screens) or dips into a crouch and stands again, each blended in from the idle and back out to it; all on the menus' frame clock, drawn only. It is gone as soon as its screen closes |
 | `<keyboard/>` | | The on-screen keyboard's block ("The on-screen keyboard", below): the game draws it and reads its input; a screen with one is a pop-up. A screen has one |
 | `<stick>` | `id` (required: `left`, `right`), `label` (required), `x`, `y` (required), `value`, `detail`, `hint`, `radius`, `when` | A stick's reading (Stick Test's): its label, large, at the top of a column 240 wide about `x`, from `y`; under it the stick's circle, `radius` (16 to 120, 88 by default) round, which the engine draws (menu_screen.c's `menu_screen_widget_drawing`, `stick_test_menu.inc`'s `pc_menu_stick_test_draw`): its travel, its outer and inner dead zones (round, or square for each direction's own), the raw reading a white dot and the reading after the dead zones a blue one (without a controller, the rings alone); under the circle its `value` and `detail`, filled again every frame (a line whose binding has no value empty), and its `hint`, a line. It takes no room in the layout. A screen has one of each id |
+| `<art>` | `src` (required: an `.svg` in `port/assets/menus/`), `width`, `height` (required: 1 to 640), `x`, `y` (-640 to 640), `if`, `when` | (on a screen, or in a `<panel>`) An SVG drawn whole at its size, `x` and `y` from the screen's top left (a panel's, in a panel), behind the screen's other blocks ("Vector art", below). It takes no room in the layout |
 
 ### A box of rows: the pause menu's
 
@@ -119,7 +120,7 @@ at every aspect ratio (in the menus' middle 640) and on a phone.
 
 | Element | Attributes | Meaning |
 | --- | --- | --- |
-| `<dialog>` | `title` (required), `text` | The box: its title and its words (wrapped to the box, bindings filled, and filled again each frame, its size as it opened; its choices' labels too). A screen with one has nothing else but its `<list>` |
+| `<dialog>` | `title` (required), `text`, `style`, `bar` | The box: its title and its words (wrapped to the box, bindings filled, and filled again each frame, its size as it opened; its choices' labels too). `style="alert"` draws the stock alert's box: 159 tall at least, its words at its top from the left in the title's blue, growing only for more words; `stock` (the default) is Quit's. `bar` names a binding whose value (0 to 1000) is the length, in thousandths of the box's width inside its picture's margins, of a bar 2 pixels tall in the title's blue over its foot (none at 0), read each frame: a countdown's. A screen with one has nothing else but its `<list>` |
 | `<list>` | `focus` | (in a `<dialog>`) Its choices: 1 to 4 `<item>`s, `focus` the one focused as it opens (each opening asks anew) |
 
 `screens/quit.xml` (in place of the PC version's Quit question) and
@@ -145,18 +146,37 @@ blue, the band's line and the footer's), the generated screen's own where it
 has one (the browser's), else made for it (`screens/background`: Select
 Profile's, whose generated screen's was its inner screen's).
 
+A tall screen of `keys="extended"` takes the keyboard's own keys besides the
+controller's, while it is the top screen and nothing is typed (a text field,
+a search, the chat's line):
+
+| Key | Does |
+| --- | --- |
+| Ctrl+Tab, Ctrl+Page Down | The next tab (the last's next the first), as RB |
+| Ctrl+Shift+Tab, Ctrl+Page Up | The tab before (the first's the last), as LB |
+| Ctrl+1 to Ctrl+8 | That tab (none past the last); Ctrl+9 the last |
+| Tab, Shift+Tab | The focus to the first row of the next heading's rows, or back to the first of its own (from its first, the one before's); a heading with no row the focus takes is passed over |
+| Page Down, Page Up | The focus a table's rows on or back (as many as it shows), stopping at the last or the first |
+| Home, End | The focus to the first row, or the last |
+
+The focus moves among the rows the focus takes: a heading or a row the source
+says is not there (`MENU_TABLE_ROW_NONE`) is passed over, and a table of
+lanes takes only the tabs' keys. Alt with any of them does nothing (Alt+Tab
+is the system's), and on such a screen Tab is not Y. Without
+`keys="extended"` these keys are the controller's as before.
+
 | Element | Attributes | Meaning |
 | --- | --- | --- |
 | `<header>` | `title`, `picture`, `detail`, `fallback` | (in a tall screen) its title's words in the band, `detail` at the band's right (on a touchscreen, under the title), and a `<button>` in the band. `fallback` gives shorter forms of the detail, each on a line of its own (a binding's value may hold several): where the detail does not fit its place, the first of them that fits is shown, else the last cut short with "..." (the lobby's drops the bots, then where the game is, then the players' word, then the game's name) |
-| `<tabs>` | `current`, `if`, `when` | A strip of tabs: `current` names the binding whose value is the current tab's id (framed, its words white). LB and RB (Q and E) run the `do` of the tab either side, the keys' prompts beside the strip; the d-pad steps the strip, A or a click runs a tab's `do` |
-| `<tab>` | `id` (required), `label` (required), `do` (required), `when` | One tab |
-| `<table>` | `source` (required), `sorted`, `do`, `empty`, `lanes`, `left`, `right` | A live table: its rows come from the row source C names `source` (below), as many as fit over the panel's foot, scrolling at their ends. `do` is the action A, a click or a double click on a row runs (the row given to it); `sorted` names the binding whose value is the column sorted by and its way (`players down`); `empty` the words in the rows' place while there are none. `left` and `right` are the actions left and right on a row run (the row given). `lanes` (1 to 4, 1 by default) lays its rows out in that many lanes side by side, as the generated lobby's teams' columns: each lane a panel from the titles' place to the rows' foot, its `<lane>`'s title and detail at its top, its rows (18 tall, 20 apart, 8 in from its sides, the computer's on a touchscreen too) under them; it has no columns' titles nor headings, and no row scrolls: the source's rows are each lane's places in turn (the first lane's, then the next's), every place a row, shown while the source says one is there (its `state`). A row's picture is framed while the source marks it as its own, the brighter with the focus. Its columns' places are from a row's left, their `width` and `grow` a lane's |
+| `<tabs>` | `current`, `if`, `when`, `style`, `marked` | A strip of tabs: `current` names the binding whose value is the current tab's id (framed, its words white). LB and RB (Q and E) run the `do` of the tab either side, past a hidden one, the keys' prompts beside the strip; the d-pad steps the strip, A or a click runs a tab's `do`. `style` is `stock` (the default) or `folder`: tabs as folders, each as wide as its words, spread between the keys where they fit and side by side from the current one where they do not, a line across the strip and the current tab's outline rising from it, open at its foot, its top corners round (filled while the strip has the focus), the current and focused tabs' words white, the others blue. `marked` names a binding whose value is tab ids split by spaces: each of those tabs has a dot after its words. A touchscreen's tabs are its stock chips whatever the style |
+| `<tab>` | `id` (required), `label` (required), `do` (required), `when`, `if` | One tab; while its `if` binding has no value it is hidden (a stock tab leaves its place empty, a folder takes no room) and LB and RB step past it |
+| `<table>` | `source` (required), `sorted`, `do`, `empty`, `lanes`, `left`, `right`, `style`, `pin`, `scroll` | A live table: its rows come from the row source C names `source` (below), as many as fit over the panel's foot, scrolling at their ends. `do` is the action A, a click or a double click on a row runs (the row given to it); `sorted` names the binding whose value is the column sorted by and its way (`players down`); `empty` the words in the rows' place while there are none. `left` and `right` are the actions left and right on a row run (the row given). `lanes` (1 to 4, 1 by default) lays its rows out in that many lanes side by side, as the generated lobby's teams' columns: each lane a panel from the titles' place to the rows' foot, its `<lane>`'s title and detail at its top, its rows (18 tall, 20 apart, 8 in from its sides, the computer's on a touchscreen too) under them; it has no columns' titles nor headings, and no row scrolls: the source's rows are each lane's places in turn (the first lane's, then the next's), every place a row, shown while the source says one is there (its `state`). A row's picture is framed while the source marks it as its own, the brighter with the focus. Its columns' places are from a row's left, their `width` and `grow` a lane's. `style` (`stock`, `plate` or `list`; below) is how its rows are drawn, `pin` the action a click on a row's pin mark runs (the row given), and `scroll` (`rows`, the default, or `pixel`; below) how a table of plates scrolls |
 | `<lane>` | `label` (required), `detail`, `tone` | (in a `<table lanes="N">`, one for each lane, in order) A lane's title at its top's left, large, in its tone's colour, and its `detail` at its top's right. `tone` (a number, or a binding giving one): 0 red's (the panel's edge and the title red), 1 blue's, 2 neither (the panel across all the lanes, the title its own blue). A lane whose label has no value is gone, and the panel across them all is drawn: the lobby's PLAYERS, one list down both lanes, its count at the second lane's right |
-| `<column>` | `id` (required), `width` (required), `label`, `kind`, `grow`, `gap`, `align`, `sort`, `do`, `title-width`, `touch`, `when` | One column, from the left: `kind` its cells, `text` (the default), `strong` (white words), `ping` (the ping's bars and its number), `star` (a favorite's star), `dot` (a dot of a team's colour: red's, blue's or no team's, by the source's frame) `swatch` (a profile color's 16-unit swatch: the 18 colors' by the source's frame, then random's, 18) or `symbol` (a controller layout's symbol: the cell's words, its legend, in a cap of the source's `fill`, round or square by its frame, drawn under them: `menu_screen_tall.inc`'s `tall_symbol_draw`). `width` and `gap` (the room before it, 4) in the menus' units; `grow`, how much wider it is at 16:9; `align` its words at its `right`. Its title (`label`) runs `sort` when chosen, its arrow after the words when `sorted` names it; `title-width` its title's width, if not its words'. `do`: a click on a cell of it runs that, not the table's. `touch`: its place in a touchscreen's row, `x y width move grow` |
+| `<column>` | `id` (required), `width` (required), `label`, `kind`, `grow`, `gap`, `align`, `sort`, `do`, `title-width`, `touch`, `when`, `if` | One column, from the left: `kind` its cells, `text` (the default), `strong` (white words), `ping` (the ping's bars and its number), `star` (a favorite's star), `dot` (a dot of a team's colour: red's, blue's or no team's, by the source's frame) `swatch` (a profile color's 16-unit swatch: the 18 colors' by the source's frame, then random's, 18) or `symbol` (a controller layout's symbol: the cell's words, its legend, in a cap of the source's `fill`, round or square by its frame, drawn under them: `menu_screen_tall.inc`'s `tall_symbol_draw`) or `control` (a setting's value as the source's control for it, below: segments, 2 to 4 of them, in one ring split by rules, the chosen one filled and ringed, each choice's words in its own, a click or tap on one choosing it; a bar filled to its value between its arrows, a notch at its mark, its value centered on it, an arrow a third as bright at its limit, a click on an arrow running the table's `left` or `right`, a click along it setting the value; a pip, an 18 by 10 capsule by the words, filled when on; the words alone where the source gives no control, a choice's words do not fit or, on a touchscreen, a segment is narrower than 48 units: `tall_control_frame` and `tall_control_draw`). `width` and `gap` (the room before it, 4) in the menus' units; `grow`, how much wider it is at 16:9; `align` its words at its `right`. Its title (`label`) runs `sort` when chosen, its arrow after the words when `sorted` names it; `title-width` its title's width, if not its words'. `do`: a click on a cell of it runs that, not the table's. `touch`: its place in a touchscreen's row, `x y width move grow`. While its `if` (a binding) has no value as the screen opens, it is left out and takes no room, so two columns of one id may stand for one another |
 | `<search>` | `value` (required), `label`, `if`, `when` | A search: in a `<column>`, its magnifying glass after the column's title, the field typed into in the title's place and its X; at the screen's level, a field of its own at the top's right (a touchscreen's). A, a click or a tap types into it; each letter typed sets the binding `value` (the list filtered at once); Enter, A again or the focus taken off it keeps the words; B and Esc clear them; the X clears them |
 | `<button>` | (in a `<table>`) | A button under the table's words for none (CLEAR SEARCH), shown as its `if` says, the focus on it as it comes |
 | `<panel>` | `if` | The details beside the table: its lines one after another from its top, and its `<button>`s at its foot. A screen may have up to 4, in one place: the first whose `if` has a value (or that has none) is shown, the others hidden with their lines, buttons and Spartans (the lobby's next game, a player's card, the friends to invite). As another than the first is shown, the focus goes to its first choice or button, and back where it was as the first comes again |
-| `<picture>` | `set` (required: `maps`, `missions`), `frame` (required: a binding), `height` (24 to 240, 120 by default), `touch-height`, `if`, `when` | (in a `<panel>`) A picture of the menus' set, a map's (ui.map's `mp_map_grafix`; a Custom Edition map's or a campaign level's by its display index, `custom_edition_maps.c`) or a mission's (`sp_levels`), the frame its binding's value gives (the menus' sharp pictures in the originals' place where they are made: `menu_pictures.h`), its 140 by 114 drawn whole, its corners round, in the middle of the panel. It is as tall as its height, or as the room the panel's other lines and its buttons shown leave it, as wide as its shape; with less than 40 units of room, or no frame, it is gone and the lines after it move up. In a panel with a picture, a text's lines its words do not fill (a one-line status where it has two) are the picture's room, the lines after it moved up |
+| `<picture>` | `set` (required: `maps`, `missions`, `checkpoint`), `frame` (required: a binding), `height` (24 to 240, 120 by default), `touch-height`, `if`, `when` | (in a `<panel>`) A picture of the menus' set, a map's (ui.map's `mp_map_grafix`; a Custom Edition map's or a campaign level's by its display index, `custom_edition_maps.c`) or a mission's (`sp_levels`), or a kept checkpoint's screenshot (`checkpoint`: the menus' bitmap `screens/checkpoint_shot`, whose texture CONTINUE FROM... makes from the chosen one's screenshot, `checkpoint_menu.inc`), the frame its binding's value gives (the menus' sharp pictures in the originals' place where they are made: `menu_pictures.h`), its 140 by 114 drawn whole, its corners round, in the middle of the panel. It is as tall as its height, or as the room the panel's other lines and its buttons shown leave it, as wide as its shape; with less than 40 units of room, or no frame, it is gone and the lines after it move up. In a panel with a picture, a text's lines its words do not fill (a one-line status where it has two) are the picture's room, the lines after it moved up |
 | `<heading>` | `text` (required), `lines`, `touch-lines`, `when`, `if` | The panel's heading, large and white, wrapped to its lines |
 | `<text>` | `text` (required), `lines`, `touch-lines`, `when`, `if` | A line of the panel's, wrapped to its lines (`touch-lines` on a touchscreen). While its `if` has no value it is gone, and the panel's lines after it move up into its room |
 | `<pills>`, `<pill>` | `text` (required), `width` (required), `tone` | A row of pills (as many to a line as fit): each its words, its frame `tone` (a number, or a binding giving one). A line of them none of whose words have a value is gone, the lines after it moved up |
@@ -175,6 +195,85 @@ the panel's lines, the buttons' labels, the words for none) is filled again
 every frame, and the `if`s read, so a binding's value can change while the
 screen is open.
 
+### Table styles
+
+A `<table>`'s `style` is how its rows are drawn on the computer (a touchscreen
+draws every style as `stock`):
+
+- `stock` (the default): the rows' pictures, under the columns' titles.
+- `plate`: each row a rounded plate (radius 10, navy at 0.6) in the place of
+  its picture, 24 tall and 29 apart, from where the titles would be (there are
+  none), its cells 14 in from its left. The focused plate is darker, with a
+  2 ring of the menus' blue. A heading has no plate.
+- `list`: a pop-up's table. Its rows are plates, in a box in the middle of the
+  screen (corners 8.75, shaded navy, ringed blue), as wide as its columns or
+  200 at least, as many rows as the source lists up to 10 (more scroll by
+  rows); the screen's `<bar>` buttons side by side in the middle under them.
+
+A table of `style="plate"` with `scroll="pixel"` scrolls its rows by the
+unit, where its row source steps them (`step`, `wheel` and `scroll_to` in
+`struct menu_table_source`; a source without them scrolls by rows, as
+`rows`). Its rows are eased to where the d-pad's step (the chosen row, no
+further than the first and last rows, never round), the wheel over them (a
+row a notch, the view alone) or its thumb put them; the row under the
+pointer is chosen once it moves. They are drawn in their window, from where
+the titles would be to the panel's foot, a slot more than fit, partly in
+view at the foot: cut to it, and a row scrolled part past an end faded in
+from nothing there (its plate and controls over 8 units, its words and
+pictures by how much of it is past). The thumb, 2 wide and 16 tall at
+least, is 3 right of the rows while they are more than the window: a press
+on it or its track takes it, the view following it until let go. Profile
+Color's source (`profile.colors`) steps its rows; its own screen is of
+`rows` and scrolls as it did.
+
+A row source marks a table of plates' rows by its first cell
+(`struct menu_table_cell` in `menu_table.h`): `edited`, a change waiting (a
+blue bar at its plate's left); `disabled`, not enabled (its words taken two
+thirds of the way to the plate's color; it still takes the focus and its
+`do`); `pin`, its pin mark in a table with a `pin` (0 none, 1 unpinned: a
+hollow dot while its row is focused, 2 pinned: a white dot), its cells moved
+right by 14 for it. A click from the plate's left to its cells runs the
+table's `pin` while the row has a mark (a touchscreen's stock rows have none). A source that sets none of them draws
+its rows as they were.
+
+A cell of a `control` column is drawn as the source's `control` for it
+(`MENU_TABLE_CONTROL_SEGMENTS`, `_BAR` or `_PIP`; none by default, the words
+alone): `control_count` the segments (2 to 4), their words its `choices`;
+`control_value` the chosen segment, a bar's fill in thousandths or a pip on
+(not 0); a bar's `control_mark` its notch (thousandths, none by default),
+`control_limit` the arrow at its end (-1 the left, 1 the right), the cell's
+words its value's. A cell `disabled` draws its control a third as
+bright. A click or tap on segments or along a bar runs the column's `do`, or
+the table's, with `menu_table_control_pick` set to where along it the click
+was, in thousandths (a segment `pick * count / 1000`), and none again after;
+the keys' and the d-pad's left and right run the table's `left` and `right`
+as before.
+
+## Vector art
+
+An `<art>` draws an SVG of the menu files at the size the screen gives it, as
+a bitmap's `svg` frame is drawn (`bitmaps.xml`): plutosvg draws it to a
+texture at that size once, at the screen's resolution, and keeps it. The
+menus' build (port/linux/game/menu_tags.c) makes one bitmap for each SVG at
+each size the screens give it, up to 256; the screen's layout (menu_screen.c's
+`screen_art_add`) puts each under the screen's widgets, or a panel's, in a
+widget of its own, `screens/art` (`blocks.xml`), shown while its `if` has a
+value and its `when` holds. The SVG carries its own colors. A screen has up
+to 32.
+
+An `<art>` added while the game runs (a hot reload) at a size no bitmap has
+is drawn once the menus are built again (the log says so).
+
+Keep the SVG to the subset `tools/menu_svg_lint.py` checks: `<path>`s (each
+shape one path, a hole an `evenodd` subpath), `<g>`, gradients, clip paths,
+`viewBox` set, no text, images, scripts, styles or links out of the file. The
+file must be listed in `port/assets/menus/menus.json` to be in the game.
+
+```sh
+python tools/menu_svg_lint.py            # every <art> the screens name
+python tools/menu_svg_lint.py some.svg   # one file
+```
+
 ## Row sources
 
 A table's rows are C's: `source` names a `struct menu_table_source`
@@ -190,7 +289,12 @@ its words, their colour, a picture's frame (a ping's bars, a star) and a pill
 or a lock after the words. The table cuts words too long for their column
 short with "...", puts the pill and the lock after them, and leaves a ping's
 bars out where they would meet its number. The actions a row runs get the row
-(0 up, on the table). A source may also be told when its screen opens (not
+(0 up, on the table). On a screen of `keys="extended"`, the view's `want`
+is a row (of all, 0 up) a key moved the focus to past the table's rows: a
+source that scrolls there and gives it the focus (`focus`) has the key's
+row; one that does not has the row at the table's end that way focused,
+which its own scroll at the ends moves one row on. A row on the table the
+table focuses itself. A source may also be told when its screen opens (not
 when a hot reload makes it again): Select Profile's then chooses player 1's
 profile.
 
@@ -200,6 +304,7 @@ profile.
 | `profiles` | The player profiles, and the row that makes one (Select Profile, below); its one column `name` |
 | `lobby.players` | The lobby's players (below), in a table of two lanes: red's and blue's (a game without teams' one list down both); its columns `dot`, `name` (a player's speaker beside it in voice chat) and `tag` |
 | `profile.colors` | The profile colors, the PC version's picker's 18 and Random after them (Profile Color, below); its columns `swatch` and `name` (the color's name in its color, black's a grey) |
+| `checkpoints` | CONTINUE FROM...'s kept checkpoints (below, "Continue from"), by level, each level a heading, newest first; its columns `when`, `chapter`, `difficulty` and `players`, a PIN pill after the time of one kept for good, one that cannot be loaded dimmed |
 | `add.players` | Add Player's rows (below): this machine's four controllers, P1 to P4; its columns `color` (a `swatch` of the profile's color), `controller`, `profile` and `state` (IN THE GAME, CHOOSING, READY), its players in the game and those joining framed as its own |
 
 A `<chat>`'s lines come from a chat source (`struct menu_chat_source`,
@@ -236,10 +341,11 @@ with no value; a binding named alone (`current`, `sorted`, `value`, `if`,
 `tone`, `dim`) that the game has not got; a `<lane>` in a table of fewer
 than 2 lanes, a table of lanes with some `<lane>`s but not one for each lane,
 a lane's `tone` past 2; a `<choice>` with no label, value, left or right, or
-a left or right the game has not got; a `<table>`'s `left` or `right` the
-game has not got; a second `<tabs>` or `<table>`; a fifth `<panel>`; a second
+a left or right the game has not got; a `<table>`'s `left`, `right` or `pin`
+the game has not got, a `style` not `stock`, `plate` or `list`, a `scroll` not `rows` or `pixel`, or `pixel` of a `stock` table, a table of
+plates (`plate` or `list`) with lanes; a second `<tabs>` or `<table>`; a fifth `<panel>`; a second
 `<spartan>` in a panel, or of the screen's own; a `<picture>` whose `set` is
-not `maps` or `missions`, with no `frame`, a frame or `if` the game has not
+not `maps`, `missions` or `checkpoint`, with no `frame`, a frame or `if` the game has not
 got, a height past 24 to 240; a tall screen's own `<spartan>` over a table
 without lanes.
 
@@ -295,6 +401,9 @@ item uses the next of its `<hint>`s. The bindings are listed in
 | `{lobby.details}`, `{lobby.card}`, `{lobby.inviting}`, `{lobby.panel.open}` | (for the panels' `if`s) the panel shown: the next game's, a player's card, the friends to invite; another than the next game's (BACK's) |
 | `{lobby.card.name}`, `{lobby.card.color}`, `{lobby.card.ping}`, `{lobby.card.platform}`, `{lobby.card.party}`, `{lobby.card.facts}`, `{lobby.card.note}` | A card's player: their name, color (the lineup's word), ping (`45 ms`: a client's own to the host, the host's of a client as a game measured it; `Host`, `Bot`, `Not yet`), platform (GOAT H1, OpenCE, Bot; `Unknown` where this machine cannot tell), party (`Your party`, `You`, `None`), the three on one line (a touchscreen's), and what was just done or what they are to this profile (`Friend request sent.`) |
 | `{lobby.card.friend}`, `{lobby.card.mutable}`, `{lobby.card.mute}`, `{lobby.card.kick}` | (for `if`s, and MUTE's words) ADD FRIEND's (a code the host told, of no friend, request or block yet), MUTE's (another machine's player), `MUTE` or `UNMUTE`, KICK's (Host Controls' own, the host's) |
+| `{checkpoints.title}`, `{checkpoints.detail}`, `{checkpoints.empty}`, `{checkpoints.play}` | CONTINUE FROM...'s title (`CONTINUE FROM`; Host Controls' `CHECKPOINTS`), band's detail (`SOLO  ·  3 KEPT`, `CO-OP HOST  ·  3 KEPT`, `THIS LEVEL  ·  3 KEPT`), words for none, and A's words (`CONTINUE`; Host Controls' `REVERT TO THIS`, `PRESS AGAIN`) |
+| `{checkpoints.level}`, `{checkpoints.chapter}`, `{checkpoints.difficulty}`, `{checkpoints.when}`, `{checkpoints.kind}`, `{checkpoints.players}`, `{checkpoints.unavailable}` | The chosen kept checkpoint's level, chapter title, difficulty, time (`13:54` today, else `Nov 29 13:54`), `Solo` or `Co-op`, players, and why it cannot be loaded (none while it can) |
+| `{checkpoints.available}`, `{checkpoints.pinned}`, `{checkpoints.chosen}`, `{checkpoints.pin}`, `{checkpoints.shot}` | (for `if`s) it can be loaded, it is pinned, one is chosen; PIN's words (`PIN`, `UNPIN`); its screenshot's frame (`0`; none without one) |
 | `{lobby.friends}`, `{lobby.friends.count}`, `{lobby.friend}`, `{lobby.friend.where}`, `{lobby.friends.said}` | INVITE FRIENDS: offered (an invite link, Internet play on); how many friends are online (or why none are listed); the friend chosen and where they are (the Friends screen's words); what was done |
 
 ## Actions
@@ -360,6 +469,7 @@ sounds and the fades are the game's.
 | `lobby friends` | INVITE FRIENDS: the panel of the friends to invite and the invite link (again: closed) |
 | `lobby friend left`, `lobby friend right`, `lobby friend invite` | The friend chosen stepped among those online; invited to this machine's party, as the Friends screen's INVITE (`p2p_friends_invite`), which then follows its leader into the game |
 | `lobby close` | A card or the invite closed, the next game's panel shown (BACK, B); nothing while it is shown |
+| `checkpoints play`, `checkpoints pin` | CONTINUE FROM...'s: the row's kept checkpoint (or the chosen one) continued (solo: its mission at its difficulty, going on from it; co-op's HOST: WHO CAN JOIN, then the game hosted going on from it), or pinned (kept for good) or not |
 
 A file is checked against `screen_action_names` as it is read, and
 `tools/harness/tests/test_menu_screens.py` checks that every name there has an
@@ -585,6 +695,31 @@ band, three cards as the Campaign screen's, and the bar:
 What it does is menu_functions.c's `coop_menu.inc`. The classic engine
 keeps Multiplayer's co-op page, ONLINE CO-OP's map list and Server Setup.
 
+## Continue from
+
+Choose Mission's CONTINUE FROM... (its footer's left trigger, L on the
+keyboard, beside BACK, shown while player 1's profile has kept checkpoints;
+solo and co-op's HOST, `port campaign history`) opens `screens/checkpoints.xml`
+(#1443): every campaign checkpoint the game kept (port/linux/README.md, "Kept
+checkpoints"), by level and newest first, the mission Choose Mission had
+chosen first. The panel shows the chosen one's screenshot (the picture set
+`checkpoint`), level, chapter, difficulty and time, its players, and why it
+cannot be loaded (another build's saved games' layout, an image missing:
+dimmed in the table, no CONTINUE). CONTINUE (A on a row, or the panel's
+button) plays it: solo, the mission at its difficulty, going on from it as
+the map starts; co-op's HOST, WHO CAN JOIN, the game hosted going on from it
+as CONTINUE goes on from its own saved game. PIN (Y, F on the keyboard)
+keeps it for good, or no longer. B goes back to Choose Mission. What it
+lists and does is `checkpoint_menu.inc`'s (the row source `checkpoints`, the
+`checkpoints.*` bindings and actions).
+
+The co-op host's Host Controls opens the same screen in a level (its GAME
+tab's CHECKPOINTS..., the console's `host_controls checkpoints`), titled
+CHECKPOINTS (`{checkpoints.title}`), of this level's kept checkpoints
+alone: its A is REVERT TO THIS, then PRESS AGAIN (`{checkpoints.play}`),
+which takes every machine back to the one chosen and closes the menus; Y
+pins it.
+
 ## The profile color screen
 
 `screens/profile_color.xml` takes the place of Settings' COLOR screen
@@ -715,8 +850,10 @@ stick side by side, each its label, its circle, its reading
 (`{stick.left}`: side to side, then up and down, in percent of its travel,
 raw | after the dead zones; `NO CONTROLLER` without one), DRIFT AT REST
 (`{stick.left.drift}`: the largest push it held still near its middle since
-the screen opened) and a line of what it shows. B (BACK) goes back to the
-page. The sticks are the controller's alone (never the keyboard's) of the
+the screen opened), then how far the middle of a full turn of the stick is
+off center (`{stick.left.center}`: ROTATE IT ROUND ITS EDGE until it has
+one, then CENTER OFF n%, FINE or a dead zone to try) and a line of what it
+shows. B (BACK) goes back to the page. The sticks are the controller's alone (never the keyboard's) of the
 player whose profile Settings edits, read each frame the screen is drawn
 (its place's frame, `stick_test_menu.inc`'s `pc_menu_stick_test_frame`), by
 the dead zones and shape Advanced Stick Settings shows, its changes not yet
@@ -752,20 +889,65 @@ row of `model/settings.xml`, so its label, help, choices, slider and conditions 
 its page hides (`when`) is not shown. A dimmed row (`enabled`) is shown grey and takes no change. The network
 pages are not among them; SYSTEM's ONLINE opens Settings' own network tab.
 
+Its tabs are folders (`style="folder"`), a dot after each tab with a change waiting (`marked="goat.tab_edited"`),
+and its rows plates (`style="plate"`): a row with a change waiting has the plate's bar at its left, and a row its
+page dims is drawn `disabled`. The value column is `kind="control"`: a slider, and a choice of five values or more
+that are numbers rising (a word before or after them all, as OFF, passed over), are a bar filled to the value,
+notched at its default; another row's value is its words. A click along a bar sets the value there
+(`goat pick`). X (`goat reset`, a key alone: `key-only`) lets go of the chosen row's change (`{goat.edited}`).
+
+A row may be pinned: R3 (`goat pin`, a key alone) or a click on its plate's pin mark (the table's `pin`) pins it
+or unpins it, written at once to `display.menu_pins` (the rows' ids, `<page>:<key>`, in the order pinned). PINNED,
+the first tab (`if="goat.pins"`), lists the rows pinned and is shown only while one is; Settings opens on it then.
+While it is the tab its rows are held, so a row unpinned there keeps its place, its mark hollow, until another tab
+is chosen. A link of a tab's own (no key) has no pin.
+
 Left and right step a choice or a slider; A steps a choice (a toggle flips) or opens a row's page (a link, or a
 row neither choice nor slider), the changes kept on the way. Changes wait in Settings' pending list, their count
 in the band (`{goat.pending}`): Y (APPLY, `goat apply`) writes them to the profile, B (`goat cancel`) goes back
-and lets go of them. The panel shows the chosen row's label and help (`{goat.title}`, `{goat.help}`). The code
-is `menu_functions.c`'s `goat_settings.inc`.
+and lets go of them. With changes waiting, B asks first, `screens/goat_leave.xml` (SAVE CHANGES?, an alert):
+SAVE (`goat leave save`) writes them as APPLY does and goes back (if the display changed, KEEP or REVERT is asked
+over Settings first, which stays), DISCARD (`goat leave discard`) lets go of them and goes back, CANCEL (focused)
+and B close the question. With none waiting, B goes back at once. View (CHANGES, `goat changes`, while
+`{goat.changed}`) opens `screens/goat_changes.xml`: each change a row (the row source `goat.changes`, in the order
+made), its setting's label and its new value (a key binding's or a button's as CONTROLS' bind rows show it); A on one (`goat changes row`) lets go of it (back to Settings with
+the last), X (REVERT ALL) and Y (SAVE ALL) ask first, `screens/goat_revert_all.xml` and
+`screens/goat_save_all.xml` (`goat changes revert ok`, `goat changes save ok`), then go back to Settings on the
+tab it was on; B goes back with the changes kept. The panel shows the chosen row's label and help (`{goat.title}`, `{goat.help}`). The code
+is `menu_functions.c`'s `goat_settings.inc`. The screen is `keys="extended"`: the keyboard's tab, heading,
+page and Home/End keys (above) move among its tabs and rows, and a row they ask for past the table's rows
+(`want`) is scrolled to and focused.
 
 An APPLY that changes the display (its mode, resolution, window size, refresh rate, orientation, HDR or render
 resolution) sets those settings for this run alone and then asks over the screen, `screens/goat_keep.xml`: KEEP
 (`goat keep`) or REVERT (`goat keep revert`, focused; B too), its label counting down from 20 seconds
-(`{goat.keep_revert}`, `{goat.keep_text}`). At 0 REVERT is taken. KEEP writes them into config.toml; REVERT sets
+(`{goat.keep_revert}`, `{goat.keep_text}`; `{goat.keep_left}` is the countdown left in thousandths, for a
+`<dialog bar>`, which no stock screen uses). At 0 REVERT is taken. KEEP writes them into config.toml; REVERT sets
 them back as they were before the APPLY, and the file never had the new values (nor does it if the game closes
 first); the other changes are written on APPLY as ever. A or B
 in the first half second after it shows does nothing, so a press meant for APPLY is not taken as an answer. The
 code is `goat_keep_revert.inc`.
+
+The band and the help also give notices (`goat_notice.inc` words them). When APPLY cannot write a change, the
+change stays waiting, the band says which ("NOT SAVED: MASTER VOLUME AND 1 MORE"), and the help gives the cause
+(read-only, disk full) and the fix first. A choice or slider row's help starts with its default and whether the
+player set it ("Default: ON. Set by you: OFF."), after a line for a value set by hand in `config.toml` that
+the row cannot show. The first opening after an update that carried settings over from an older version's
+`config.toml` says so ("UPDATE CHANGED 2 SETTINGS: SEE HELP"), the help naming each and why. A notice
+stands until a change is made.
+
+CONTROLS has every key binding and every button of the controller layout as a row of its own, beside KEY
+BINDINGS › and BUTTON REMAPPING ›, which still open their pages: a model row of kind `bind` (key `keys` or
+`buttons`, `GOAT_BINDS`) after its section's rows, listed while the tab lists the row that opens that page. A key's
+row is under its group's heading (KEYS › MOVEMENT, WEAPONS, ACTIONS, COMMUNICATION, VEHICLES): its two keys side
+by side, left and right choosing one, A or a click taking the next key pressed for it, as Key Bindings' page does
+(a key taken comes off the other actions of its seat), a key also on another action of its seat marked CLASH. A
+button's row is under BUTTONS › its group's heading, after PLAYER (whose layout, left and right or A stepping the
+player): left and right step its button, A takes the next button pressed on that player's controller, and a
+button another action has is put here only once A says so, leaving that one unbound. Nothing pressed in 5
+seconds leaves it as it was. Each change waits as any row's (a button's as `pad.p<player>.<action>`): X lets go
+of it, APPLY writes it (a player's whole layout), and RESET ALL KEYS or RESET ALL BUTTONS puts the defaults
+back as changes waiting. The code is `goat_bind.inc`.
 
 ## Leaving an editor with changes not saved
 
@@ -788,7 +970,12 @@ picture of a SAVE CHANGES question, which looked like one BACK asked (#901).
 (`port/linux/game/benchmark.c`) over the main menu as its match ends, a
 screen opened only by C (its stand-in `screens/benchmark`,
 `menu_functions.c`'s `pc_menu_benchmark_results_open`). Its table's rows are
-the row source `benchmark.results` (each measure and its value), its panel
+the row source `benchmark.results` (each measure and its value: the lows
+named as by frames, a 0.1% low of fewer than 10 frames marked rough, and the
+p1 to p99 spread), with the GOAT menus (`display.goat_menus`) a LAST RUN
+column (the same rows from the newest earlier file in `benchmarks/` of the
+same scenario and pacing, `benchmark_read.c`; a dash with none) beside
+narrower ones, the columns' `if`s `benchmark.goat` and `benchmark.stock`), its panel
 the `benchmark.*` bindings (what held the frames back, the pacing, the
 window, the GPU, the processor and the file written); a run that stopped
 has no rows, and the table's words for none (`benchmark.failure`) say why.
@@ -825,6 +1012,19 @@ writes every map again, which repairs a damaged one. The map lists see what was 
 are in use while the game runs, so their COPY AGAIN asks for the maps screen at the next start
 (`map_sources_request`); MCC's LOOK AGAIN finds the packages put in mcc_maps since. Its words and states are
 port/linux/src/game_data_page.c's.
+
+## Licenses
+
+`screens/licenses.xml` (its stand-in `screens/licenses`) is Settings' LICENSES, which PROFILES' ABOUT's LICENSES ›
+opens. The table, the row source `licenses.list`, is GOAT H1's own license first and then those of the software and
+fonts this build carries, each its kind: exactly the notices `tools/linux_package.py` ships beside the game on this
+platform, each text reflowed to the column by `tools/license_texts.py` and embedded by `tools/embed_assets.py`
+(`licenses_embedded`, with the platforms whose builds carry it). A license that the releases carry and
+`license_texts.py` does not name fails the build. The panel is the chosen row's (`licenses.heading`,
+`licenses.kind`, `licenses.about`), and READ (`licenses open`, A on a row or the panel) opens
+`screens/license_text.xml`: the license's lines, the row source `licenses.text`, scrolled as the DLSS add-on's
+license is (left and right page it: `licenses page up`, `licenses page down`). Its words are
+port/linux/src/licenses_page.c's.
 
 ## The pause menu
 
