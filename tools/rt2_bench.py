@@ -341,7 +341,7 @@ class KeptService(rt2_scorecard.Service):
         shown = [e for e in shown_env(env) if e.startswith(HDR_SHOWN + "=")]
         replay_script = rt2_scorecard.remote_script(
             " ".join(["env", *[shlex.quote(e) for e in shown], shlex.quote(replay), shlex.quote(recording),
-                      "--serve"]), "kept")
+                      "--serve"]), "kept", replay)
         # (the program and the replay's script as base64: nothing in them quoted through the rig's login shell)
         packed = [base64.b64encode(t.encode()).decode() for t in (KEEP_SOURCE.read_text(), replay_script)]
         command = " ".join(["exec python3 -c", shlex.quote(KEEP_BOOT), packed[0], "connect", shlex.quote(recording),

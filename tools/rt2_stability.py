@@ -45,6 +45,28 @@ MASKED_KINDS = {"hud", "text", "menu_widget", "cinematic_letterbox", "debug"}
 OWNER_GAME = "^$HOME/Applications/OpenH1[^/ ]*/bin/openh1"
 
 
+REPLAY_BINARY = "/build/linux_x86_64/halo_replay"
+# (the exit status of a launch refused for a replay that is not its tree's commit: replay_check)
+REPLAY_STALE = 5
+
+
+def replay_check(replay):
+    """bash lines refusing to start a goat-rig built replay (goat-rig/builds/<tree>/build/linux_x86_64/halo_replay)
+    that is not built from its tree's commit: goat-rig build's stamp (<binary>.built-from) must name the tree's HEAD
+    and be no older than the binary. A build of the game alone (goat-rig build <ref>) moves the tree and leaves the
+    replay as it was, which then plays recordings of the new game with the old backend (#1523's cause, and a
+    20-minute shader compile of the old light pass after #1547). Every launch on a rig goes through here
+    (remote_script), whatever started it. Nothing for a replay elsewhere"""
+    if not replay or not replay.startswith("goat-rig/builds/") or not replay.endswith(REPLAY_BINARY):
+        return []
+    tree = replay[:-len(REPLAY_BINARY)]
+    return [f'r=~/{shlex.quote(replay)}; h=$(git -C ~/{shlex.quote(tree)} rev-parse HEAD 2>/dev/null || echo -); f=-',
+            'if [ -f "$r.built-from" ] && [ -e "$r" ] && ! [ "$r" -nt "$r.built-from" ]; then '
+            'f=$(head -c 40 "$r.built-from"); fi',
+            'if [ "$f" != "$h" ]; then echo "the replay $r is not built from the commit of its tree (built from '
+            f'$f, the tree at $h): goat-rig build <ref> linux_replay first" >&2; exit {REPLAY_STALE}; fi']
+
+
 def ssh_target(host):
     """goat-rig's: <name>.fabric, unless ~/.config/goat-rig/hosts gives a "<name> <user@host>" line"""
     hosts = Path.home() / ".config" / "goat-rig" / "hosts"
