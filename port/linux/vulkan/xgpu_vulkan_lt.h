@@ -168,7 +168,10 @@ pre-exposed (the camera's light curve comes after). Distances in world units
 - direct_specular (RGBA16F): the lights' shine (the GGX lobe of every light
   at the pixel, lt/indirect.glsl's direct_specular); a 1 where the pixel has
   a specular lobe, 0 none.
-- indirect_diffuse (RGBA16F, HALF the lighting's resolution, a texel a 2x2
+- indirect_diffuse (RGBA16F; under ReSTIR GI, the raw mode's and DLSS Ray
+  Reconstruction's, the lighting's resolution: each pixel's estimate after
+  the spatial reuse, a its sample's distance, 65504 a direction; otherwise
+  HALF the lighting's resolution, a texel a 2x2
   block, its traced pixel this frame's phase's (lt/indirect.glsl's
   block_pixel; the pass's own bounce is this): the bounce's sample (cosine
   rays, the cache's light at the hits); a the mean hit distance of its rays
