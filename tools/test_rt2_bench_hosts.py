@@ -1,7 +1,11 @@
 """The workbench's shared recordings and host choice (tools/rt2_bench_hosts.py): what makes a recording stale, and
 which host a try goes to. No rig: the key over made-up trees, the choice over made-up probes."""
 
+import os
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -149,6 +153,76 @@ class HostChoice(unittest.TestCase):
     def test_none_eligible(self):
         with self.assertRaises(SystemExit):
             self.pick([state("5900x", game="openh1", have=["R"]), state("omarchy", game="x")])
+
+
+class ReplayFreshness(unittest.TestCase):
+    """a replay built from another commit than its ref's is built again before a try (goat-rig build <ref> alone
+    leaves the replay as it was); one built from the ref's commit is used as it is. The probe's real bash line run
+    over a made-up rig home: a mirror with the ref at the second of two commits, the replay and goat-rig's stamp"""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        home = Path(self.home.name)
+        repo = home / "goat-rig" / "repo.git"
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.commits = []
+        for n in range(2):
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", str(n)], check=True)
+            self.commits.append(subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True,
+                                               check=True).stdout.strip())
+        subprocess.run(git + ["branch", "-q", "-f", "rt-x", self.commits[1]], check=True)
+        self.replay = home / "goat-rig" / "builds" / "rt-x" / "build" / "linux_x86_64" / "halo_replay"
+        self.replay.parent.mkdir(parents=True)
+        self.replay.write_text("binary")
+        os.utime(self.replay, (1000, 1000))
+
+    def tearDown(self):
+        self.home.cleanup()
+
+    def stamp(self, commit, at=2000):
+        stamp = Path(str(self.replay) + ".built-from")
+        stamp.write_text(commit + "\n")
+        os.utime(stamp, (at, at))
+
+    def line(self):
+        env = {**os.environ, "HOME": self.home.name}
+        return subprocess.run(["bash", "-c", hosts.replay_from_command("omarchy", "rt-x")], env=env,
+                              capture_output=True, text=True, check=True).stdout.split()
+
+    def probed(self):
+        """probe's state from that line (rt2_bench's ssh stood in for)"""
+        text = f"built rt-x\nfrom rt-x {' '.join(self.line())}\n"
+        fake = types.ModuleType("rt2_bench")
+        fake.ssh = lambda host, script: text
+        fake.replay_path = lambda host, ref: f"goat-rig/builds/{ref}/build/linux_x86_64/halo_replay"
+        saved = sys.modules.get("rt2_bench")
+        sys.modules["rt2_bench"] = fake
+        try:
+            return hosts.probe("omarchy", ["rt-x"])
+        finally:
+            if saved is None:
+                del sys.modules["rt2_bench"]
+            else:
+                sys.modules["rt2_bench"] = saved
+
+    def test_stale_replay_is_built_again(self):
+        self.stamp(self.commits[0])  # (built from the ref's older commit: the game built since, not the replay)
+        self.assertEqual(self.line(), [self.commits[0], self.commits[1]])
+        self.assertFalse(hosts.replay_fresh(*self.line()))
+        self.assertNotIn("rt-x", self.probed()["built"])
+
+    def test_fresh_replay_is_used(self):
+        # (the negative control: the same rig, the stamp naming the ref's commit)
+        self.stamp(self.commits[1])
+        self.assertTrue(hosts.replay_fresh(*self.line()))
+        self.assertIn("rt-x", self.probed()["built"])
+
+    def test_unknown_replay_is_built_again(self):
+        self.assertEqual(self.line()[0], "-")  # (no stamp: built before stamps, or some other way)
+        self.assertNotIn("rt-x", self.probed()["built"])
+        self.stamp(self.commits[1], at=500)  # (the binary newer than its stamp: built again since by hand)
+        self.assertFalse(hosts.replay_fresh(*self.line()))
 
 
 if __name__ == "__main__":

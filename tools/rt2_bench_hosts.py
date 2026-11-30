@@ -162,6 +162,26 @@ def key_command(host, ref, mirror=False):
             f"python3 -c {shlex.quote(script)})\"; fi")
 
 
+def replay_from_command(host, ref):
+    """a bash line printing '<commit the ref's replay was built from> <the ref's commit in the mirror>' (each '-'
+    when unknown) on the host's builder: the commit from goat-rig build's stamp (<binary>.built-from), unknown when
+    there is none or the binary is newer than it (built some other way); the ref's commit as goat-rig build resolves
+    it (GitHub's branch as last fetched, then one pushed to the mirror, then a sha)"""
+    binary = "build/windows/halo_replay.exe" if rt2_clips.windows(host) else "build/linux_x86_64/halo_replay"
+    replay = f"~/goat-rig/builds/{tree_of(host, ref)}/{binary}"
+    names = " ".join(shlex.quote(n) for n in (f"refs/remotes/origin/{ref}", f"refs/heads/{ref}",
+                                               f"refs/remotes/{ref}", ref))
+    return (f"(r={replay}; f=-; if [ -f \"$r.built-from\" ] && [ -e \"$r\" ] && ! [ \"$r\" -nt \"$r.built-from\" ]; "
+            f"then f=$(head -c 40 \"$r.built-from\"); fi; c=-; for n in {names}; do "
+            f"x=$(git -C ~/goat-rig/repo.git rev-parse --verify -q \"$n^{{commit}}\" 2>/dev/null) && {{ c=$x; break; }}; "
+            f"done; echo \"$f $c\")")
+
+
+def replay_fresh(built_from, wanted):
+    """whether a replay built from built_from is the ref's (wanted: the ref's commit); unknown either way is not"""
+    return built_from not in (None, "", "-") and built_from == wanted
+
+
 def key_of(host, ref, recipe):
     """(sha, key) of the ref as built for the host; the key the recording's game side and the moment's staging"""
     from rt2_bench import ssh
@@ -423,6 +443,9 @@ def probe_script(host, refs):
                   "2>/dev/null | head -1 | tr -d '\\r ')\""]
         for ref in refs:
             lines.append(f"test -f ~/{rt2_clips_replay(host, ref)} && echo \"built {ref}\"")
+            # (the commit of the replay copied into the VM: its stamp copied with it)
+            lines.append(f"echo \"copied {ref} $(head -c 40 ~/{rt2_clips_replay(host, ref)}.built-from 2>/dev/null "
+                         f"|| echo -)\"")
     else:
         # (the replays drawing (argv0 halo_replay) or queued for one of the GPU's 3 picture slots: each replay's
         # outermost script once, its wrappers not counted again; the larger of the two counts)
@@ -438,6 +461,7 @@ def probe_script(host, refs):
                   "for j in ~/goat-rig/rt2-bench/keep/*.json; do [ -S \"${j%.json}.sock\" ] || continue; b=idle; "
                   "[ -e \"${j%.json}.busy\" ] && b=busy; echo \"kept $b $(cat \"$j\")\"; done"]
         for ref in refs:
+            lines.append(f"echo \"from {ref} $({replay_from_command(host, ref)})\"")
             lines.append(f"if test -x ~/{rt2_clips_replay(host, ref)}; then echo \"built {ref}\"; "
                          f"echo \"key {ref} $({key_command(host, ref)})\"; "
                          f"else echo \"key {ref} $({key_command(host, ref, mirror=True)})\"; fi")
@@ -456,12 +480,14 @@ def probe(host, refs):
     """the host's state for choose(): replays, util, game, lock, built refs, keys, have (shared ids), named"""
     from rt2_bench import ssh
     state = {"host": host, "replays": 0, "util": 0.0, "game": "", "lock": "free", "built": set(), "keys": {},
-             "have": set(), "named": set(), "kept": [], "error": None}
+             "have": set(), "named": set(), "kept": [], "from": {}, "copied": {}, "error": None}
     try:
         text = ssh(host, probe_script(host, refs))
         if rt2_clips.windows(host):
             # (the Windows builds' keys: their worktrees are on the builder)
-            keys = ssh(builder_of(host), "\n".join(f"echo \"key {ref} $({key_command(host, ref)})\"" for ref in refs))
+            keys = ssh(builder_of(host), "\n".join(f"echo \"key {ref} $({key_command(host, ref)})\"\n"
+                                                    f"echo \"from {ref} $({replay_from_command(host, ref)})\""
+                                                    for ref in refs))
             text += "\n" + keys
     except (SystemExit, OSError) as error:
         state["error"] = str(error)[-200:]
@@ -485,6 +511,14 @@ def probe(host, refs):
             ref, _, value = rest.partition(" ")
             if value.split():
                 state["keys"][ref] = tuple(value.split()[:2])
+        elif word == "from":
+            ref, _, value = rest.partition(" ")
+            words = value.split()
+            if len(words) == 2:
+                state["from"][ref] = tuple(words)
+        elif word == "copied":
+            ref, _, value = rest.partition(" ")
+            state["copied"][ref] = value.strip() or "-"
         elif word == "have":
             state["have"].add(rest.strip())
         elif word == "named":
@@ -495,6 +529,13 @@ def probe(host, refs):
                 state["kept"].append({**json.loads(info), "busy": busy == "busy"})
             except ValueError:
                 pass
+    # (a replay built from another commit than its ref's, or from one unknown, is not built: it is built again)
+    for ref, copied in state["copied"].items():
+        if ref in state["from"]:
+            state["from"][ref] = (copied, state["from"][ref][1])
+    for ref in refs:
+        if not replay_fresh(*state["from"].get(ref, (None, None))):
+            state["built"].discard(ref)
     # (an idle kept replay is no load)
     state["replays"] = max(0, state["replays"] - sum(1 for k in state["kept"] if not k["busy"]))
     return state
@@ -671,10 +712,17 @@ def resolve(args, build_fn):
 def provide(args, host, state, states, needs_of, build_fn):
     args.host = host
     if ("built", args.build) not in state["ready"]:
-        say(f"rt2_bench: building {args.build}'s replay on {host}")
+        built_from, wanted = state.get("from", {}).get(args.build, ("-", "-"))
+        say(f"rt2_bench: building {args.build}'s replay on {host}" +
+            (f" (built from {built_from[:9]}, {args.build} is {wanted[:9]})" if built_from != "-" else ""))
         build_fn(host, args.build, game=False)
         state = probe(host, [args.build])
         state["needs"], state["ready"] = needs_of(state)
+    built_from, wanted = state.get("from", {}).get(args.build, ("-", "-"))
+    if not replay_fresh(built_from, wanted):
+        raise SystemExit(f"rt2_bench: {host}'s replay of {args.build} is not its commit's (built from {built_from}, "
+                         f"{args.build} is {wanted}); not running it")
+    say(f"rt2_bench: the replay on {host} built from {built_from[:9]} ({args.build})")
     if args.name is None:
         key = state["keys"].get(args.build)
         if not key:

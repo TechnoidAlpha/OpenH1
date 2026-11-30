@@ -74,8 +74,10 @@ computed by the replay (rt_frames), next to the pictures: no picture crosses the
 What a try reaches: the GLSL of port/linux/vulkan/lt and the HALO_LT_* settings; with --unit, how the light list
 is built (port/linux/game/lt_lights_build.c, from the recording's LT_INPUTS). Not reached without recording again:
 what feeds the list's inputs (lt_lights.c's gather, lt_emitters.c, world_rt.c's object lamps, dynamic_lights.c). The backend's C (xgpu_vulkan_lt*.c, the denoiser's and the bounce's C): push the branch to the rig's
-mirror and rebuild the replay (goat-rig build <ref> linux_replay, about 30 s warm), then run again on the same
-recording. Recordings hold the game's art: they stay on the rig.
+mirror and run again on the same recording: every command first checks the commit its replay was built from (the
+stamp goat-rig build leaves beside it) against the ref's in the mirror and, when they differ, builds the replay again
+(goat-rig build <ref> linux_replay, about 30 s warm; the kept replay then ends and a new one starts), printing the
+commit it runs. Recordings hold the game's art: they stay on the rig.
 
 --host bosgame: the same on the Windows VM's RTX 3090 (rt2_clips.py's bosgame hosts: the hops through omarchy, Git
 Bash in the VM), the Windows build and its replay (windows_replay) cross-compiled on omarchy, the replay copied
@@ -173,7 +175,7 @@ def build_windows(host, ref, game):
     if result.returncode:
         raise SystemExit(f"rt2_bench: building {ref} failed:\n{(result.stdout + result.stderr)[-2000:]}")
     built = f"goat-rig/builds/{rt2_scorecard.build_folder(ref)}.win/build/windows"
-    files = "halo_replay.exe SDL3.dll"
+    files = "halo_replay.exe SDL3.dll halo_replay.exe.built-from"  # (its commit's stamp too: the probe reads it)
     builder = ["ssh", "-o", "BatchMode=yes", rt2_clips.rig_target(rt2_clips.WINDOWS_BUILDER)]
     there = os.path.dirname(replay_path(host, ref))
     digest = subprocess.run(builder + [f"cd ~/{built} && sha256sum {files} | cut -c1-64"], capture_output=True,
