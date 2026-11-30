@@ -26,6 +26,9 @@ layout(set = 0, binding = 1, std140) uniform Draw
     vec4 ps_c1[8];
     vec4 ps_final_c0;
     vec4 ps_final_c1;
+    // (the fog register's colour and its function's parameters: xgpu_spirv.c's fog_register)
+    vec4 fog_color;
+    vec4 fog_parameters;
     // (each stage's coordinates' scale, as the draws' pixel shaders take it: xgpu_spirv.c's U_TEXTURE_SCALE)
     layout(offset = 496) vec4 texture_scale[4];
     layout(offset = 1520) vec4 material;
@@ -74,6 +77,8 @@ vec2 projected(vec4 t)
 // (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength)
 layout(location = 0) in vec4 d0;
 layout(location = 1) in vec4 d1;
+// (the vertex's fog, the fog register's factor by draw.material.w's function: model_fog)
+layout(location = 6) in float fog_in;
 #endif
 layout(location = 2) in vec4 t0;
 layout(location = 3) in vec4 t1;
@@ -97,6 +102,23 @@ layout(location = 4) out vec4 klass;
 #include "material.glsl"
 
 #ifdef MODEL
+// the fog register (xgpu_spirv.c's fog_register): its colour, and its factor by the draw's pixel program's function
+// (xgpu_vulkan_stream.c's material_fog: 0 none, 1 exp, 2 exp2, 3 linear, 4 the vertex's fog itself)
+vec4 model_fog()
+{
+    uint function = uint(draw.material.w + 0.5);
+    float factor = 1.0;
+    if (function == 1u)
+        factor = exp(-draw.fog_parameters.z * fog_in);
+    else if (function == 2u)
+        factor = exp(-(draw.fog_parameters.z * fog_in) * (draw.fog_parameters.z * fog_in));
+    else if (function == 3u)
+        factor = (draw.fog_parameters.y - fog_in) / max(draw.fog_parameters.y - draw.fog_parameters.x, 1.0e-6);
+    else if (function == 4u)
+        factor = fog_in;
+    return vec4(draw.fog_color.rgb, clamp(factor, 0.0, 1.0));
+}
+
 // a model's draw (M2): its own textures at its own coordinates, its colours its uniforms' (models.c's constants)
 void main()
 {
@@ -117,7 +139,8 @@ void main()
     vec4 cube = texture(stage3, t3.xyz);
     vec4 classic;
     Material m = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0), clamp(d1, 0.0, 1.0),
-        draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, classic);
+        draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(),
+        classic);
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);

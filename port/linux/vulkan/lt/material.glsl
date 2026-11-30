@@ -244,6 +244,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 
 #define EVAL_CLASS_MODEL 2u
 #define EVAL_DETAIL_AFTER_REFLECTION (1u << 12)
+#define EVAL_TRUE_ATMOSPHERIC_FOG (1u << 13)
 
 // the detail function (models.c's detail_function_rgb_inputs) of x by the masked detail d
 vec3 model_detail(uint function, vec3 x, vec3 d)
@@ -256,7 +257,7 @@ vec3 model_detail(uint function, vec3 x, vec3 d)
 }
 
 Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4 v0, vec4 v1, vec3 si, vec3 cc,
-    vec3 fog_error, vec3 fog_atmospheric, vec4 fog_color, out vec4 classic)
+    vec3 fog_error, vec3 fog_atmospheric, vec4 fog_color, vec4 fog_register, out vec4 classic)
 {
     Material m;
     m.known = true;
@@ -302,8 +303,16 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
         else
             offset = 2.0 * detail - 1.0;
     }
-    // (the final combiner: the planar fog, v0.a its share, alpha the base's)
-    classic = vec4(clamp((1.0 - v0.a) * (sum * fog_color.a) + v0.a * fog_color.rgb + fog_r1, 0.0, 1.0), t0.a);
+    // (the final combiner, its inputs unsigned (clamped to [0, 1]), alpha the base's: with true atmospheric fog
+    // the fog register's, lerp(r0, fog, fog.a); else the planar fog, v0.a its share,
+    // E r0 by F c0.a, and r1 the correction added)
+    vec3 r0_final = clamp(sum, 0.0, 1.0);
+    if ((bits & EVAL_TRUE_ATMOSPHERIC_FOG) != 0u)
+        classic = vec4(clamp((1.0 - fog_register.a) * r0_final + fog_register.a * fog_register.rgb, 0.0, 1.0),
+            t0.a);
+    else
+        classic = vec4(clamp((1.0 - v0.a) * clamp(r0_final * clamp(fog_color.a, 0.0, 1.0), 0.0, 1.0) +
+            v0.a * clamp(fog_color.rgb, 0.0, 1.0) + clamp(fog_r1, 0.0, 1.0), 0.0, 1.0), t0.a);
     // (the light-free terms, linear: each a product of the gamma framebuffer's)
     vec3 albedo = clamp(base * tint * factor, 0.0, 1.0);
     vec3 emission_gamma = base * glow * factor + offset;

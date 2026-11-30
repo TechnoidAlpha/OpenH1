@@ -122,6 +122,10 @@ int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 _Static_assert(sizeof(struct xgpu_spirv_uniforms) <= UNIFORMS_RANGE, "the uniforms' range");
 _Static_assert(offsetof(struct xgpu_spirv_uniforms, texture_scale) == 496,
 	"the stages' scales as lt/material_draw.frag reads them");
+_Static_assert(offsetof(struct xgpu_spirv_uniforms, ps_c0) == 48 &&
+	offsetof(struct xgpu_spirv_uniforms, fog_color) == 48 + 18 * 16 &&
+	offsetof(struct xgpu_spirv_uniforms, fog_parameters) == 48 + 19 * 16,
+	"the combiners' constants and the fog's as lt/material_draw.frag reads them");
 _Static_assert(offsetof(struct xgpu_spirv_uniforms, material) == XGPU_SPIRV_UNIFORMS_MATERIAL,
 	"the material's uniforms as lt/material_draw.frag reads them");
 _Static_assert(XGPU_VULKAN_ADDRESS_REGION == XGPU_ADDRESS_REGION, "XGPU_ADDRESS_REGION's number");
@@ -306,6 +310,8 @@ static struct
 	int uniforms_set, uniforms_dirty;
 	/* (the constant depth bias the uniforms were made with) */
 	float depth_bias;
+	/* (the draw's fog register's function: material_fog) */
+	float material_fog;
 	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
 	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
@@ -2090,6 +2096,20 @@ static int constants_update(const struct stream_pipeline *entry, uint64_t serial
 
 /* the uniforms both stages read and the vertex constants, in the ring for
 this submission (with the VR effects' views, for a VR effect's draw) */
+/* the draw's fog register's factor as its pixel program finds it
+(xgpu_spirv.c's fog_register), for lt/material_draw.frag's MODEL: 0 none
+(a factor of 1), D3DFOG_EXP, _EXP2 or _LINEAR's 1-3 of the program's fog
+parameters, 4 the vertex's fog itself */
+static float material_fog(void)
+{
+	const struct xgpu_stream_pixel_program *program = stream.definition ? &stream.definition->pixel_program : NULL;
+
+	if (!program || !program->fog)
+		return 0.0f;
+	return program->fog_mode == D3DFOG_EXP || program->fog_mode == D3DFOG_EXP2 ||
+		program->fog_mode == D3DFOG_LINEAR ? (float)program->fog_mode : 4.0f;
+}
+
 static int uniforms_update(const struct stream_pipeline *entry)
 {
 	uint64_t serial = xgpu_vulkan_serial();
@@ -2106,6 +2126,11 @@ static int uniforms_update(const struct stream_pipeline *entry)
 	if (depth_bias != stream.depth_bias)
 	{
 		stream.depth_bias = depth_bias;
+		stream.uniforms_dirty = 1;
+	}
+	if (material_fog() != stream.material_fog)
+	{
+		stream.material_fog = material_fog();
 		stream.uniforms_dirty = 1;
 	}
 	if (stream.uniforms_dirty || stream.uniforms_uploaded != serial)
@@ -2148,6 +2173,7 @@ static int uniforms_update(const struct stream_pipeline *entry)
 		animated values start: lt/material_draw.frag) */
 		memcpy(to->material, from->material, sizeof(to->material));
 		to->material[1] = (float)xgpu_vulkan_rt_eval_frame_at();
+		to->material[3] = stream.material_fog;
 		/* (the enhanced dynamic lights' tint: in linear light, or, with the
 		ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
 		the gel pass multiplies it; worked out again where the colour or the
