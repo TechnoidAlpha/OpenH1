@@ -198,8 +198,14 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     vec3 s = vec3(0.0);
     if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
     {
+#ifdef MATERIAL_DRAW_STAGES
+        // (the raster draw's: the map as the lightmap pass's stage 1 samples it, its sampler's filtering, anisotropy
+        // and LOD bias the pass's own: material_draw.frag's stage 5)
+        vec4 i1 = draw_stage_texel(5, c.st[COORD_ILLUMINATION]);
+#else
         vec4 i1 = eval_texel(table.words[at + 7u], c.st[COORD_ILLUMINATION], c.dx[COORD_ILLUMINATION],
             c.dy[COORD_ILLUMINATION], (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
+#endif
         vec3 primary = eval_color(table.words[frame + 3u]).rgb;
         vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
         float plasma = eval_color(table.words[frame + 5u]).a;

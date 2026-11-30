@@ -862,9 +862,11 @@ vec4 specular_main(ivec2 pixel)
         return vec4(0.0, 0.0, 0.0, -1.0);
     uint byte = (material >> 16) & 255u;
     vec3 v = normalize(pass.camera[0].xyz - p), normal = dot(shaded, v) > 0.0 ? shaded : n;
-    // (only where the surface has a specular lobe)
-    float derived;
-    if (!(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
+    // (only where the surface has a specular lobe. The first-person weapon is not in the scene, so the eye's ray finds
+    // the world behind it, not the weapon: its lobe is its guides' (the cube flag above), its strength the material
+    // pass's specular albedo, which the compose applies, M3)
+    float derived = -1.0;
+    if (!first_person(owner) && !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
         return vec4(0.0, 0.0, 0.0, -1.0);
     // (the roughness: the material map's (the guides'), else its shader's data's (the record's), else by owner)
     float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived :

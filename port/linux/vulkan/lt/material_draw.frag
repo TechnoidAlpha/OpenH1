@@ -52,6 +52,9 @@ layout(set = 1, binding = 5) uniform sampler2D orm_map;
 #else
 // (a structure's: its bump map, as its lightmap pass's stage 0 samples it: xgpu_vulkan_stream.c's material.bump)
 layout(set = 1, binding = 4) uniform sampler2D bump_map;
+// (and its self-illumination map, as the lightmap pass's stage 1 samples it: xgpu_vulkan_stream.c's
+// material.illumination)
+layout(set = 1, binding = 5) uniform sampler2D illumination_map;
 #endif
 layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
@@ -83,6 +86,8 @@ vec4 draw_stage_texel(int stage, vec2 st)
 #else
     if (stage == 3)
         return texture(stage3, st);
+    if (stage == 5)
+        return texture(illumination_map, st);
     return texture(bump_map, st);
 #endif
 }

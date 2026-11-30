@@ -584,6 +584,12 @@ static struct
 	states: rasterizer_xbox_environment.c), at lt/material_draw.frag's
 	bump_map) */
 	struct xgpu_vulkan_image *bump;
+	/* (... and its self-illumination map, read as the lightmap pass's stage
+	1 reads it: the same states as stage 0 but its filtering, which its
+	unfiltered flag makes point (rasterizer_xbox_environment.c's
+	_lightmap_draw), at lt/material_draw.frag's illumination_map) */
+	struct xgpu_vulkan_image *illumination;
+	int illumination_point;
 	/* (HALO_LT_MATERIAL_CHECK_REPORT: this frame's twins with inputs of
 	draws without a material, by pipeline: draws, and the pipeline's
 	lighting and occlusion's light, the report's list of the surfaces the
@@ -3169,6 +3175,17 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].kind = XGPU_VULKAN_IMAGE_2D;
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].sampler = draw.textures[0].sampler;
 	}
+	if (material.drawing && material.illumination)
+	{
+		struct xgpu_stream_sampler point = stream.stages[0].stage.sampler;
+
+		if (material.illumination_point)
+			point.minify = point.magnify = point.mip = _filter_point;
+		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].image = material.illumination;
+		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].kind = XGPU_VULKAN_IMAGE_2D;
+		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = material.illumination_point ?
+			sampler_get(&point, border_axes(&point)) : draw.textures[0].sampler;
+	}
 	draw.constants = previous_constants ? previous_range : stream.constants_range;
 	draw.uniforms = stream.uniforms_range;
 	draw.dynamic = &stream.dynamic;
@@ -5615,6 +5632,10 @@ static int material_draw(const struct draw_input *input)
 		material.counted[(uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u][3]++;
 	/* (the evaluation record's bump map: its map 4) */
 	material.bump = model ? NULL : xgpu_vulkan_rt_material_map((uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u, 4);
+	material.illumination = model ? NULL :
+		xgpu_vulkan_rt_material_map((uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u, 5);
+	material.illumination_point = !model && (xgpu_vulkan_rt_material_class((uint32_t)(stream.uniforms.material[0] +
+		0.5f) - 1u) & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_UNFILTERED) != 0;
 	/* (in the twins' place, a model whose twin is none, or a blended one,
 	drawn over the surface behind it, whose material it then keeps (R5;
 	material_blended): none) */
@@ -5636,6 +5657,7 @@ static int material_draw(const struct draw_input *input)
 	material.making = 0;
 	material.flags = 0.0f;
 	material.bump = NULL;
+	material.illumination = NULL;
 	stream.definition = definition;
 	stream.pipeline = pipeline;
 	stream.pipeline_id = id;
@@ -5985,7 +6007,7 @@ static void material_words_check(void)
 	unsigned long pixels[4] = { 0 }, present[4] = { 0 }, mine_present[4] = { 0 }, wrong[4][8] = { { 0 } };
 	/* (the structure's S: its pixels with classic's, those whose 8-bit
 	operand differs, the most it differs by, in steps) */
-	unsigned long lit_pixels = 0, lit_wrong = 0;
+	unsigned long lit_pixels = 0, lit_wrong = 0, lit_none = 0, lit_by[4] = { 0 };
 	int lit_largest = 0, lit_shown = 0;
 	/* (a model's reflection tint v1, a ray's hit's from the record against
 	the draw's own: the pixels, those apart by an 8-bit step or more, the
@@ -6050,9 +6072,13 @@ static void material_words_check(void)
 				if (most)
 				{
 					lit_wrong++;
+					/* (by how much: 1 step, 2-3, 4-15, more; and where classic
+					drew none there, its draw not the surface's at that pixel) */
+					lit_by[most <= 1 ? 0 : most <= 3 ? 1 : most <= 15 ? 2 : 3]++;
+					lit_none += illumination[at + 3] == 0;
 					if (most > lit_largest)
 						lit_largest = most;
-					if (lit_shown < 3)
+					if (lit_shown < 24)
 					{
 						lit_shown++;
 						fprintf(out, "mismatch illumination at %u,%u: material %.4f %.4f %.4f, classic %.4f %.4f "
@@ -6130,8 +6156,9 @@ static void material_words_check(void)
 	fprintf(out, "model reflection tint (a hit's v1, f = (N.V)^4, against the draw's): %lu px, %lu apart (largest %d "
 		"steps of 255)\n", tint_pixels, tint_wrong, tint_largest);
 	if (illumination)
-		fprintf(out, "structure illumination: %lu px, %lu wrong (largest %d steps of 255)\n", lit_pixels, lit_wrong,
-			lit_largest);
+		fprintf(out, "structure illumination: %lu px, %lu wrong (largest %d steps of 255; 1 step %lu, 2-3 %lu, "
+			"4-15 %lu, more %lu; classic none drawn %lu)\n", lit_pixels, lit_wrong, lit_largest, lit_by[0], lit_by[1],
+			lit_by[2], lit_by[3], lit_none);
 done:
 	if (out)
 		fclose(out);
