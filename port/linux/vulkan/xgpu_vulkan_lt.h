@@ -181,6 +181,10 @@ struct xgpu_vulkan_lt_guides
 the window's size: the diffuse albedo, the specular albedo, the emission
 (~/dev/rt2-material-pass.md, M1b); 0 none drawn */
 int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3]);
+/* (xgpu_vulkan_stream.c) a model's fog the material pass wrote this frame (M3:
+lt/material_draw.frag's fog, (1 - a) colour + rgb in Halo's gamma, which the
+compose applies; 0 none, the structure's); NULL none drawn */
+struct xgpu_vulkan_image *xgpu_vulkan_stream_material_fog(void);
 /* (xgpu_vulkan_stream.c, HALO_LT_MATERIAL_CHECK=1) the evaluation's and
 classic's own (the structure's T and M; a model's whole output), and each
 pixel's class (0.25 structure, 0.5 a model, 0.75 the first-person weapon),

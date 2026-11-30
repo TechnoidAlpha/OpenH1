@@ -264,8 +264,11 @@ vec3 model_detail(uint function, vec3 x, vec3 d)
     return reg(x * 1.0 + (2.0 * d - 1.0) * 1.0);
 }
 
+// fog: the final combiner's fog as an affine map of the pass's colour r0 in Halo's gamma, r0' = (1 - fog.a) r0 +
+// fog.rgb (the compose's for the lit colour: lt/compose.frag), the light-free fog terms in it as the combiners have
+// them, their inputs unsigned; none (0) where there is none
 Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4 v0, vec4 v1, vec3 si, vec3 cc,
-    vec3 fog_error, vec3 fog_atmospheric, vec4 fog_color, vec4 fog_register, out vec4 classic)
+    vec3 fog_error, vec3 fog_atmospheric, vec4 fog_color, vec4 fog_register, out vec4 classic, out vec4 fog)
 {
     Material m;
     m.known = true;
@@ -316,11 +319,19 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     // E r0 by F c0.a, and r1 the correction added)
     vec3 r0_final = clamp(sum, 0.0, 1.0);
     if ((bits & EVAL_TRUE_ATMOSPHERIC_FOG) != 0u)
+    {
         classic = vec4(clamp((1.0 - fog_register.a) * r0_final + fog_register.a * fog_register.rgb, 0.0, 1.0),
             t0.a);
+        fog = vec4(fog_register.a * fog_register.rgb, fog_register.a);
+    }
     else
+    {
         classic = vec4(clamp((1.0 - v0.a) * clamp(r0_final * clamp(fog_color.a, 0.0, 1.0), 0.0, 1.0) +
             v0.a * clamp(fog_color.rgb, 0.0, 1.0) + clamp(fog_r1, 0.0, 1.0), 0.0, 1.0), t0.a);
+        // ((1 - v0.a) F.a r0 + v0.a F.rgb + r1: r0's factor (1 - v0.a) F.a, the rest added)
+        fog = vec4(v0.a * clamp(fog_color.rgb, 0.0, 1.0) + clamp(fog_r1, 0.0, 1.0),
+            1.0 - (1.0 - v0.a) * clamp(fog_color.a, 0.0, 1.0));
+    }
     // (the light-free terms, linear: each a product of the gamma framebuffer's)
     vec3 albedo = clamp(base * tint * factor, 0.0, 1.0);
     vec3 emission_gamma = base * glow * factor + offset;
@@ -393,9 +404,9 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
     vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
     vec4 v1 = clamp(mix(parallel, perpendicular, f), 0.0, 1.0);
-    vec4 classic;
+    vec4 classic, fog;
     m = material_model_at(bits, t0, t1, t2, vec4(0.0), vec4(0.0), v1, si, cc, vec3(0.0), vec3(0.0), vec4(0.0, 0.0,
-        0.0, 1.0), vec4(0.0), classic);
+        0.0, 1.0), vec4(0.0), classic, fog);
     m.normal = normalize(tbn[2]);
     return m;
 }

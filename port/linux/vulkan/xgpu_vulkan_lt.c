@@ -3519,20 +3519,22 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 
 /* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
 the bound light (the pass's light the surfaces read, at the output's
-pixels) times the material pass's albedos plus its emission, at the
-structure's pixels, into the window's colour (into, its XGPU_VULKAN_FORMAT_*
-format) over rectangle; FALSE where it was not drawn (no light bound, no
-material targets this frame, or its pipeline not made), the caller then
-drawing the surfaces' passes as before */
+pixels) times the material pass's albedos plus its emission, a model's fog
+then applied, at the pixels the material pass drew (the structure's, the
+models' and the first-person weapon's), into the window's colour (into, its
+XGPU_VULKAN_FORMAT_* format) over rectangle; FALSE where it was not drawn
+(no light bound, no material targets this frame, or its pipeline not made),
+the caller then drawing the surfaces' passes as before */
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs)
 {
-	struct xgpu_vulkan_image *materials[3], *textures[5];
+	struct xgpu_vulkan_image *materials[3], *textures[6];
 	struct lt_scale_params params;
 
 	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
+	struct xgpu_vulkan_image *fog = xgpu_vulkan_stream_material_fog();
 
-	if (!lt.made || !light || !into || !inputs || !xgpu_vulkan_stream_material_targets(materials))
+	if (!lt.made || !light || !into || !inputs || !fog || !xgpu_vulkan_stream_material_targets(materials))
 		return 0;
 	if (!lt.compose.pixel_shader || lt.compose.color_format != format)
 	{
@@ -3554,8 +3556,9 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	textures[2] = materials[1];
 	textures[3] = materials[2];
 	textures[4] = inputs;
+	textures[5] = fog;
 	memset(&params, 0, sizeof(params));
-	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 5, 'C');
+	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 6, 'C');
 	return 1;
 }
 

@@ -977,6 +977,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_
 	return xgpu_vulkan_textures_get(&rt.textures[slot]);
 }
 
+uint32_t xgpu_vulkan_rt_material_class(uint32_t material)
+{
+	if (!rt.ready || !rt.hit_words || material >= XGPU_WORLD_RT_MATERIALS)
+		return 0;
+	return rt.hit_words[RT_HIT_EVAL + material * 32u + 1u];
+}
+
 /* where this frame's animated values start in the hit table (words) */
 uint32_t xgpu_vulkan_rt_eval_frame_at(void)
 {

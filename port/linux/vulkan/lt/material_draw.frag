@@ -120,12 +120,16 @@ layout(location = 2) out vec4 emission;
 // pre-pass's twin wrote (xgpu_spirv.c's world_ao_inputs, lt_e1_guides): material_words
 layout(location = 3) out uvec4 inputs;
 layout(location = 4) out uvec4 guides;
+// a model's fog (M3): its final combiner's fog as an affine map of its colour in Halo's gamma, applied by the compose
+// to the lit colour (lt/compose.frag: (1 - a) colour + rgb; lt/material.glsl's material_model_at); 0 none (the
+// structure's, whose fog is drawn after it by the fog's own passes)
+layout(location = 5) out vec4 fog;
 // (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
 // pass's, xgpu_vulkan_stream.c's check)
-layout(location = 5) out vec4 check;
+layout(location = 6) out vec4 check;
 // (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
 // first-person weapon's; 0 none)
-layout(location = 6) out vec4 klass;
+layout(location = 7) out vec4 klass;
 
 #include "material.glsl"
 
@@ -276,6 +280,7 @@ void main()
     diffuse_albedo = vec4(0.0);
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
+    fog = vec4(0.0);
     inputs = uvec4(0u);
     guides = uvec4(0u);
     check = vec4(0.0);
@@ -315,13 +320,14 @@ void main()
     vec4 b1 = texture(stage1, projected(t1) * draw.texture_scale[1].xy);
     vec4 b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
     vec4 cube = texture(stage3, t3.xyz);
-    vec4 classic;
+    vec4 classic, fogged;
     Material m = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0), clamp(d1, 0.0, 1.0),
         draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(),
-        classic);
+        classic, fogged);
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
+    fog = fogged;
     check = classic;
 }
 #else
@@ -330,6 +336,7 @@ void main()
     diffuse_albedo = vec4(0.0);
     specular_albedo = vec4(0.0);
     emission = vec4(0.0);
+    fog = vec4(0.0);
     inputs = uvec4(0u);
     guides = uvec4(0u);
     check = vec4(0.0);
