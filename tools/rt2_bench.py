@@ -66,6 +66,8 @@ checkpoint were drawn by the code the run started with, so its effect needs --ch
 histories (verify --change measures how far a try strays by k). --exact: each try a fresh replay with every frame
 whole (the old way, ~35 s); --warm N: a fresh replay, the N frames before whole and the histories cold. bosgame
 keeps no replay between runs (each run's first try plays the recording through; --watch's later ones do not).
+A classic recording (lighting off: no light pass to keep) is never checkpointed: each try a replay of its own,
+every frame before whole (or --warm N as asked), the summary's "path: a classic recording ..." line says so.
 
 The numbers are tools/rt2_stability.py's measures on the presented picture's sRGB decoded to linear light (Rec. 709
 luminance): the mean, the colour's means, the temporal standard deviation of each pixel over the last --last plays
@@ -373,6 +375,9 @@ _denoisers = {}  # ((host, folder): the denoiser its replay said, for each job's
 def recorded_denoiser(host, folder):
     """the denoiser the recording's game drew with: "rr" where its game.log says Ray Reconstruction denoised it,
     else None (ours, or classic: any replay draws it)"""
+    if (host, folder) not in _recorded and classic_recording(host, folder):
+        # (a classic recording draws no light pass and no denoiser, whatever its game.log says of RR)
+        _recorded[(host, folder)] = None
     if (host, folder) not in _recorded:
         said = ssh(host, f"grep -qF {shlex.quote(rt2_bench_hosts.RR_SAID)} ~/{folder}/game.log 2>/dev/null && "
                          "echo rr || true", check=False).strip()
@@ -403,7 +408,8 @@ def denoiser_checked(service, host, folder):
         service.close()
         raise SystemExit(f"rt2_bench: REFUSED: {why}. Every goat-rig build on an NVIDIA rig has the DLSS add-on "
                          "since this check: build the replay again (goat-rig build REF linux_replay)")
-    said = (rt2_bench_hosts.OURS_BY_DESIGN if wanted == "ours" else
+    said = ("none (classic)" if classic_recording(host, folder) else
+            rt2_bench_hosts.OURS_BY_DESIGN if wanted == "ours" else
             info.get("denoiser", "unknown (a replay that does not say it)"))
     _denoisers[(host, folder)] = said
     if (host, folder) not in _said:
@@ -474,6 +480,30 @@ def open_kept(host, ref, folder, env=()):
     return denoiser_checked(service, host, folder), service.status
 
 
+# a classic recording (ray-traced lighting off: record --setting-off, demo_to_recording's classic side) has no light
+# pass, so nothing to keep a checkpoint of (the replay's rt_checkpoint refuses: "no light pass"): its frames are drawn
+# in a replay of their own, every frame before played whole (exact) or --warm N as asked, and every command says so
+NO_LIGHT_PASS = "no light pass"
+_classic = {}
+
+
+def classic_meta(meta):
+    """whether a recording's meta.json says it was made with ray-traced lighting off"""
+    return (meta or {}).get("lighting") == "classic" or (meta or {}).get("setting_off") is True
+
+
+def classic_recording(host, folder):
+    """classic_meta of the folder's meta.json (none, or unreadable: not known as classic; the kept replay's
+    checkpoint then says so, kept_job)"""
+    if (host, folder) not in _classic:
+        try:
+            meta = json.loads(ssh(host, f"cat ~/{folder}/meta.json 2>/dev/null", check=False) or "{}")
+        except ValueError:
+            meta = {}
+        _classic[(host, folder)] = classic_meta(meta)
+    return _classic[(host, folder)]
+
+
 def denoiser_said(host, folders):
     """the denoisers the jobs' replays said, for a summary line"""
     named = [_denoisers[(host, f)] for f in folders if (host, f) in _denoisers]
@@ -509,8 +539,8 @@ def kept_job(host, ref, folder, env, request):
     """a job's reply from the kept replay of (recording, replay build) on the rig: started (cold, then kept) where
     there is none, its checkpoint kept CHECKPOINT_FRAMES before the job's frame unless the one it holds will do, the
     job's settings given by rt_reload (the previous run's taken back), its frames played from the checkpoint;
-    (reply, how). None only for a recording with no light pass to keep (classic: the caller draws it in a replay of
-    its own). Refused loudly, never drawn cold instead, where no replay can be kept or the kept one fails: a replay
+    (reply, how). Never asked for a recording marked classic (job_reply draws it in a replay of its own). Refused
+    loudly, never drawn cold instead, where no replay can be kept or the kept one fails: a replay
     of the job's own would take as much of the GPU again (three at once ran the 4090 out of memory); a kept replay
     whose backend failed is ended (its pictures wrong from then on)"""
     env = [e for e in env if not e.startswith((DENOISER_ENV + "=", rt2_bench_hosts.NO_DLSS))]
@@ -551,10 +581,11 @@ def kept_job(host, ref, folder, env, request):
                     applied = {}
                 service.ask({"cmd": "rt_checkpoint", "n": at})
             except RuntimeError as error:
-                if "no light pass" in str(error):
-                    # (a classic recording: nothing to keep a checkpoint of)
-                    say(f"rt2_bench: no checkpoint in the kept replay ({error}): drawn in a replay of its own")
-                    return None
+                if NO_LIGHT_PASS in str(error):
+                    # (a recording marked classic never comes here (job_reply): a ray-traced one with no light
+                    # pass is broken, refused)
+                    failed(f"{error}; {folder} is a ray-traced recording (its meta.json does not say classic): "
+                           "the recording or the replay is broken", "checkpoint")
                 failed(error, "checkpoint")
             how = f"kept replay, cold ({why}): its checkpoint kept at frame {at} in {time.monotonic() - started:.0f} s"
         given = dict(e.partition("=")[::2] for e in env if not e.startswith(HDR_SHOWN + "="))
@@ -576,11 +607,10 @@ def kept_job(host, ref, folder, env, request):
 
 
 def job_reply(host, ref, folder, env, request):
-    """a job's reply: from the kept replay (kept_job) where kept_wanted, else a replay of its own; (reply, kept)"""
-    if kept_wanted(host, request):
-        got = kept_job(host, ref, folder, env, request)
-        if got:
-            return got[0], True
+    """a job's reply: from the kept replay (kept_job) where kept_wanted, else a replay of its own (bosgame, an
+    explicit --warm, a classic recording: no light pass to keep); (reply, kept)"""
+    if kept_wanted(host, request) and not classic_recording(host, folder):
+        return kept_job(host, ref, folder, env, request)[0], True
     service = open_service(host, ref, folder, env)
     try:
         return service.ask(request), False
@@ -978,10 +1008,18 @@ def run(args):
         raise SystemExit("rt2_bench: --region x,y,w,h")
     remote = f"{REMOTE}/spv/{os.getpid()}"
     home = service_home(args.host)
-    checkpointed = args.warm is None and not args.exact
+    # (a classic recording: no light pass, so no checkpoint; exact unless --warm N was asked, said below)
+    classic = classic_meta(meta)
+    checkpointed = args.warm is None and not args.exact and not classic
     warm = -1 if args.exact or args.warm is None else args.warm
     request = {"cmd": "rt_frames", "n": frame, "warm": warm, "last": args.last, "inline": True,
                "compress": True}
+
+    def classic_path():
+        return ("a classic recording (lighting off: no light pass, so no checkpoint): each try a replay of its own, "
+                + ("every frame before played whole (exact)" if warm < 0 else
+                   f"the {warm} before played whole (--warm {warm})"))
+
     if checkpointed:
         request["checkpoint"] = True
         request.pop("warm")
@@ -995,6 +1033,7 @@ def run(args):
     what = (f"frame {frame} held {args.hold} plays" if args.hold else
             f"frames {frame}-{frame + args.count - 1} as recorded")
     how = (f"from a checkpoint {args.checkpoint} frames before (the replay kept on the rig)" if checkpointed else
+           classic_path() if classic else
            "every frame before played whole (exact, a replay a try)" if warm < 0 else
            f"the {warm} before played whole (a replay a try)")
     say(f"rt2_bench: {args.moment} ({meta['build']} {meta['sha']}): {what}; {how}; the last {args.last} measured; "
@@ -1038,12 +1077,25 @@ def run(args):
                     service.ask({"cmd": "rt_reload", "env": " ".join(f"-{k}" for k in applied), "dir": ""})
                     applied = {}
                 t0 = time.monotonic()
-                service.ask({"cmd": "rt_checkpoint", "n": checkpoint_at})
+                try:
+                    service.ask({"cmd": "rt_checkpoint", "n": checkpoint_at})
+                except RuntimeError as error:
+                    if NO_LIGHT_PASS not in str(error):
+                        raise
+                    # (a ray-traced recording with no light pass: something is broken (the recording, the replay
+                    # or its backend); only a recording marked classic takes the classic path)
+                    try:
+                        service.ask({"cmd": "keep_end", "why": f"no light pass to keep ({error})"})
+                    except (RuntimeError, OSError, ValueError):
+                        pass
+                    raise SystemExit(f"rt2_bench: REFUSED: {folder} is a ray-traced recording (its meta.json does "
+                                     f"not say classic) but its replay drew no light pass ({error}): the recording "
+                                     "or the replay is broken; not drawn another way")
                 cold = (why, time.monotonic() - t0)
                 say(f"rt2_bench: the checkpoint kept at frame {checkpoint_at} (an exact play, the build's own "
                     f"kernels) in {cold[1]:.1f} s")
-        else:
-            cold = ("--exact" if warm < 0 else f"--warm {warm}", None)
+        if not checkpointed:
+            cold = ("classic" if classic else "--exact" if warm < 0 else f"--warm {warm}", None)
         seen = None
         while True:
             now = stamp()
@@ -1127,6 +1179,8 @@ def run(args):
                     whole = time.monotonic() - started
                     if cold is None:
                         say(f"rt2_bench: warm: from the kept checkpoint (frame {checkpoint_at}), {whole:.1f} s")
+                    elif cold[0] == "classic":
+                        say(f"rt2_bench: path: {classic_path()}, {whole:.1f} s")
                     elif cold[1] is None:
                         say(f"rt2_bench: cold ({cold[0]}: a replay of its own, from the recording's start), "
                             f"{whole:.1f} s")
