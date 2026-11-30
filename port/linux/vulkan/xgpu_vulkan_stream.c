@@ -6499,11 +6499,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			failed_signs), never the classic passes in its place, whose
 			pipelines the map's preparation no longer makes) */
 			if (!material.composed)
-				xgpu_vulkan_fail("material pass: the light not composed (%s): the structure left out",
+				xgpu_vulkan_fail("material pass: the light not composed (%s%s): the structure left out",
 					stream.samples > 1 ? "a multisampled window, which the ray-traced lighting turns off" :
 					!color || !color->image ? "no window colour" : !xgpu_vulkan_rt_bounce_image() ?
-					"no light: the light pass drew none (its kernels, the scene or the lights' cells)" :
-					"the compose's targets or pipeline");
+					"no light: " : "the compose's targets or pipeline",
+					stream.samples > 1 || !color || !color->image || xgpu_vulkan_rt_bounce_image() ? "" :
+					xgpu_vulkan_lt_none_why() ? xgpu_vulkan_lt_none_why() : "the light pass drew none");
 		}
 		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();

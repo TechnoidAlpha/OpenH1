@@ -3056,6 +3056,14 @@ void xgpu_vulkan_lt_prepare(void)
 		lt_prepare(mode);
 }
 
+/* why the last draw bound no light (xgpu_vulkan_lt_none_why) */
+static const char *lt_none_why;
+
+const char *xgpu_vulkan_lt_none_why(void)
+{
+	return lt_none_why;
+}
+
 static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -3084,6 +3092,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		mode = XGPU_VULKAN_LT_RAW;
 	/* (what the pass reads is not what it draws into) */
 	xgpu_vulkan_rt_bounce_set(NULL);
+	lt_none_why = !inputs || !pass ? "no pre-pass inputs" : !cells || !block ? "no lights' cells" :
+		"its kernels not made";
 	if (!inputs || !pass || !cells || !block || !lt_shaders())
 		return 1;
 	lt_prepare(mode);
@@ -3093,8 +3103,18 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	/* (its pipeline made now and waited for where it is not yet: the light
 	is this frame's, which the compose applies at the frame's first, never
 	a frame without it; lt_pass_draw) */
-	if (!xgpu_vulkan_pipeline(&lt.pass) || !xgpu_vulkan_rt_build())
+	if (!xgpu_vulkan_pipeline(&lt.pass))
+	{
+		lt_none_why = "its pipeline not made";
 		return 1;
+	}
+	if (!xgpu_vulkan_rt_build())
+	{
+		lt_none_why = xgpu_vulkan_rt_ready() ? "no scene built (no instances given, or no room)" :
+			"no ray tracing";
+		return 1;
+	}
+	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)
 	{
@@ -3435,6 +3455,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	}
 	xgpu_vulkan_rt_bounce_set(light_image);
 	lt.bound = light_image;
+	lt_none_why = NULL;
 	/* (DLSS Ray Reconstruction: this frame's G-buffer, for the lit picture
 	the surfaces make of this light, xgpu_vulkan_dlss_lt_reconstruct) */
 	if (xgpu_vulkan_dlss_lt_selected())

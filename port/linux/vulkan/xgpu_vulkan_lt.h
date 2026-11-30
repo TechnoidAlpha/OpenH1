@@ -70,6 +70,8 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
+/* why the last xgpu_vulkan_lt_draw bound no light (NULL: it bound one) */
+const char *xgpu_vulkan_lt_none_why(void);
 /* HALO_LT_E1=denoise, for the denoiser's A-SVGF gradients: the pass drawn
 into into (RGBA32F, a texel a 3x3 stratum of the previous frame) with this
 frame's light but the previous frame's uniforms, inputs and guides (its
