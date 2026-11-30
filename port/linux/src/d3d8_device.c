@@ -978,6 +978,22 @@ void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned lo
 		xgpu_backend_world_rt_textures((struct xgpu_backend_rt_texture const *)textures, count);
 }
 
+_Static_assert(sizeof(struct world_rt_material_eval) == sizeof(struct xgpu_world_rt_material_eval) &&
+	sizeof(struct world_rt_material_frame) == sizeof(struct xgpu_world_rt_material_frame) &&
+	WORLD_RT_EVAL_MAPS == XGPU_WORLD_RT_EVAL_MAPS, "the materials' evaluations");
+
+void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_material_evals((struct xgpu_world_rt_material_eval const *)evals, count);
+}
+
+void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_material_frame((struct xgpu_world_rt_material_frame const *)frames, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)
@@ -5284,10 +5300,21 @@ scale, screen offset, world object and LOD bias), read for every draw, then
 the render and texture states' (state_hash.uniform), read again only once
 one of them is set (state_hash.uniform_moved): until then they are the ones
 kept, the tables unchanged since */
-#define DRAW_UNIFORM_OWN_COUNT (4 + 4 + 16 + 1 + 4 + 1)
+#define DRAW_UNIFORM_OWN_COUNT (4 + 4 + 16 + 1 + 4 + 1 + 8)
 #define DRAW_UNIFORM_INPUT_COUNT (DRAW_UNIFORM_OWN_COUNT + 1 + 16 + 2 + 4 + 1 + 7 * D3DTSS_MAXSTAGES)
 
 static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
+/* the engine's material pass (~/dev/rt2-material-pass.md, M1b): the next
+draws' material among the ray-traced scene's plus one (0 none) and the
+view's axis, their uniforms' material[0] and [4] to [6] */
+static float draw_material[8];
+
+void halo_world_rt_material_draw(unsigned long material, float const *view_axis)
+{
+	draw_material[0] = (float)material;
+	if (view_axis)
+		memcpy(&draw_material[4], view_axis, 3 * sizeof(float));
+}
 static struct xgpu_draw_uniforms draw_uniforms;
 static unsigned long draw_uniforms_serial;
 /* state_hash.uniform_moved as the states' inputs were last read */
@@ -5384,6 +5411,9 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 	count += 4;
 	memcpy(&inputs[count], &lod_bias, sizeof(lod_bias));
 	count++;
+	/* (the material pass's: the draw's material, halo_world_rt_material_draw) */
+	memcpy(&inputs[count], draw_material, sizeof(draw_material));
+	count += 8;
 	same = draw_uniforms_serial && words_equal(inputs, draw_uniform_inputs, DRAW_UNIFORM_OWN_COUNT * sizeof(DWORD));
 	/* (the states': as kept while none is set; read and compared once one is) */
 	if (!draw_uniforms_serial || draw_uniform_states_read != state_hash.uniform_moved || draw_uniform_states_verify)
@@ -5445,6 +5475,7 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 		converted->world_ao[1] = world_object[1];
 		converted->world_ao[2] = world_object[2];
 		converted->world_ao[3] = world_object[3];
+		memcpy(converted->material, draw_material, sizeof(converted->material));
 	}
 }
 

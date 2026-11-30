@@ -581,6 +581,8 @@ static void render_window(
 				render_enumerate_models();
 				structure_render_preprocess();
 				structure_render_lightmaps();
+				/* port: the material pass (structure_render.h) */
+				structure_render_materials();
 				render_world_ao_prepass = FALSE;
 				world_ao_prepass_end(
 					parameters.camera.viewport_bounds.x0,
@@ -598,6 +600,11 @@ static void render_window(
 			structure_render_preprocess();
 		}
 		structure_render_lightmaps();
+		/* port: the material pass (structure_render.h) where the walk is
+		the pre-pass's too (the backend draws its draws in the pre-pass
+		alone, never as the surfaces') */
+		if (world_ao_walked)
+			structure_render_materials();
 		/* port: (the walk drawn as the pre-pass's, then again as the
 		surfaces': above) */
 		if (world_ao_walked)
@@ -615,6 +622,7 @@ static void render_window(
 				render_objects();
 				render_enumerate_models();
 				structure_render_lightmaps();
+				structure_render_materials(); /* port: (structure_render.h) */
 				render_world_ao_again = FALSE;
 				render_world_ao_prepass = FALSE;
 			}

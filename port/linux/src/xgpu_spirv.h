@@ -85,6 +85,11 @@ level an alpha map is sampled at) */
 #define XGPU_SPIRV_RT_HIT_MESHES 4096u
 #define XGPU_SPIRV_RT_HIT_MATERIALS (4096u * 4u)
 #define XGPU_SPIRV_RT_HIT_TEXTURES 512u
+/* (then each material's evaluation, 32 words, and its animated values, 8
+words: xgpu_stream.h's struct xgpu_world_rt_material_eval and _frame,
+lt/material.glsl's) */
+#define XGPU_SPIRV_RT_HIT_EVALS (XGPU_SPIRV_RT_HIT_MATERIALS + 4096u * 16u)
+#define XGPU_SPIRV_RT_HIT_EVAL_FRAMES (XGPU_SPIRV_RT_HIT_EVALS + 4096u * 32u)
 #define XGPU_SPIRV_RT_HIT_LEVEL 1.0f
 #define XGPU_SPIRV_BINDING_WORLD_SDF 1
 #define XGPU_SPIRV_BINDING_WORLD_AO 2
@@ -198,7 +203,13 @@ struct xgpu_spirv_uniforms
 	2.2), which the backend works out; declared (past world_ao) in those
 	pixel shaders alone */
 	float dynamic_light_tint[4];
+	/* (past the tint: the draw's material, xgpu_backend.h's; read by the
+	material pass's fragment shader alone, lt/material_draw.frag, at
+	XGPU_SPIRV_UNIFORMS_MATERIAL) */
+	float material[8];
 };
+
+#define XGPU_SPIRV_UNIFORMS_MATERIAL 1520
 
 /* what the SPIR-V is written for (xgpu_spirv.c):
 - count_samples: the pixel shaders of a visibility test count their samples

@@ -492,6 +492,47 @@ void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned lo
 	textures_sendings++;
 }
 
+/* (the engine's material evaluation, ~/dev/rt2-material-pass.md: no shader
+of these meshes' has one; nothing sent) */
+int world_rt_source_material_eval(long shader, short permutation, struct world_rt_source_eval *eval)
+{
+	(void)shader;
+	(void)permutation;
+	memset(eval, 0, sizeof(*eval));
+	return 0;
+}
+
+int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame)
+{
+	(void)shader;
+	(void)game_time;
+	(void)frame;
+	return 0;
+}
+
+double world_rt_source_game_time(void)
+{
+	return 0.0;
+}
+
+void const *world_rt_source_shader_address(long shader)
+{
+	(void)shader;
+	return NULL;
+}
+
+void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
+{
+	(void)evals;
+	(void)count;
+}
+
+void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count)
+{
+	(void)frames;
+	(void)count;
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	CHECK(id && released_count < 16, "let go of %lu", id);

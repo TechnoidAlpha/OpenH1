@@ -1,0 +1,112 @@
+// The engine's material pass (~/dev/rt2-material-pass.md, M1b): a structure draw's surface evaluated once
+// (lt/material.glsl's material_environment_at) where it is drawn. The draw is the texture pass's own (the game's
+// structure_render_materials in the pre-pass), its vertex program Halo's (the texture pass's permutation, lit as the
+// structure's so it also hands on the world's frame), so the maps' coordinates are the program's own: T0 the base
+// map's, T1-T3 the detail maps' (the bump and self-illumination maps' the base's times their scales, as the lightmap
+// pass's program makes them). Drawn into the pass's material targets over the pre-pass's depth (equal: the surface
+// the pre-pass kept), each linear, a 1 in alpha where the pixel has a material: the diffuse albedo, the specular
+// albedo at the view (Halo's reflection strength), the emission (xgpu_vulkan_lt.h's guides). Compiled offline by
+// tools/vulkan_lt_shaders.py; paired with the draw's vertex shader by xgpu_vulkan_stream.c's material_draw.
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+
+#define HIT_TEXTURES 512u
+#define MATERIAL_NO_HITS
+#define MATERIAL_DRAW_STAGES
+
+// the draw's uniforms (xgpu_spirv.h's struct xgpu_spirv_uniforms): its material, x its index plus one, y where this
+// frame's animated values start in the hit table; then the view's axis, the camera's forward (xgpu_vulkan_stream.c
+// checks the offset)
+layout(set = 0, binding = 1, std140) uniform Draw
+{
+    // (each stage's coordinates' scale, as the draws' pixel shaders take it: xgpu_spirv.c's U_TEXTURE_SCALE)
+    layout(offset = 496) vec4 texture_scale[4];
+    layout(offset = 1520) vec4 material;
+    vec4 material_view;
+} draw;
+layout(set = 4, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+// (the texture pass's own textures, as the draw binds them: xgpu_spirv.h's XGPU_SPIRV_SET_TEXTURES, a binding a stage)
+layout(set = 1, binding = 0) uniform sampler2D stage0;
+layout(set = 1, binding = 1) uniform sampler2D stage1;
+layout(set = 1, binding = 2) uniform sampler2D stage2;
+layout(set = 1, binding = 3) uniform sampler2D stage3;
+
+// a stage's texel at its coordinates (the draw's own sampling: implicit derivatives, the stage's sampler)
+vec4 draw_stage_texel(int stage, vec2 st)
+{
+    if (stage == 0)
+        return texture(stage0, st);
+    if (stage == 1)
+        return texture(stage1, st);
+    if (stage == 2)
+        return texture(stage2, st);
+    return texture(stage3, st);
+}
+
+// a projective stage's coordinates as the draws' pixel shaders make them (xT.xy / (xT.w != 0 ? xT.w : 1))
+vec2 projected(vec4 t)
+{
+    return t.xy / (t.w != 0.0 ? t.w : 1.0);
+}
+
+// (the vertex program's: xgpu_spirv.h's XGPU_SPIRV_LOCATION_*)
+layout(location = 2) in vec4 t0;
+layout(location = 3) in vec4 t1;
+layout(location = 4) in vec4 t2;
+layout(location = 5) in vec4 t3;
+layout(location = 7) in vec4 world_normal;
+layout(location = 8) in vec3 world_position;
+layout(location = 9) in vec3 world_binormal;
+layout(location = 10) in vec3 world_tangent;
+
+layout(location = 0) out vec4 diffuse_albedo;
+layout(location = 1) out vec4 specular_albedo;
+layout(location = 2) out vec4 emission;
+// (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
+// pass's, xgpu_vulkan_stream.c's check)
+layout(location = 3) out vec4 check;
+
+#include "material.glsl"
+
+void main()
+{
+    diffuse_albedo = vec4(0.0);
+    specular_albedo = vec4(0.0);
+    emission = vec4(0.0);
+    check = vec4(0.0);
+    uint index = uint(draw.material.x + 0.5);
+    if (index == 0u)
+        return;
+    uint material = index - 1u, frame_at = uint(draw.material.y + 0.5);
+    uint at = HIT_EVALS + material * 32u;
+    Coords c;
+    vec2 base = projected(t0);
+    vec2 bump_scale = vec2(uintBitsToFloat(table.words[at + 16u]), uintBitsToFloat(table.words[at + 17u]));
+    float illumination_scale = uintBitsToFloat(table.words[at + 18u]);
+    c.st[COORD_BASE] = base * draw.texture_scale[0].xy;
+    c.st[COORD_PRIMARY] = projected(t1) * draw.texture_scale[1].xy;
+    c.st[COORD_SECONDARY] = projected(t2) * draw.texture_scale[2].xy;
+    c.st[COORD_MICRO] = projected(t3) * draw.texture_scale[3].xy;
+    c.st[COORD_BUMP] = base * bump_scale;
+    c.st[COORD_ILLUMINATION] = base * illumination_scale;
+    for (int k = 0; k < 6; k++)
+    {
+        c.dx[k] = dFdx(c.st[k]);
+        c.dy[k] = dFdy(c.st[k]);
+    }
+    vec3 n = normalize(world_normal.xyz);
+    mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), n);
+    // (the view's axis: the reflection pass's, the camera's forward)
+    Material m = material_environment_at(material, c, tbn, normalize(draw.material_view.xyz), frame_at);
+    if (!m.known)
+        return;
+    diffuse_albedo = vec4(m.diffuse, 1.0);
+    specular_albedo = vec4(m.specular, m.mask);
+    emission = vec4(m.emission, 1.0);
+    check = vec4(m.texture_result, m.mask);
+}

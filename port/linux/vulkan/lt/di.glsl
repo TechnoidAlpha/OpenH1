@@ -1343,7 +1343,7 @@ void main()
         return;
     }
     result = vec4(0.0);
-    guides_write();
+    guides_write(pixel, words, present);
     if (!present)
         return;
     vec3 lit = vec3(0.0);

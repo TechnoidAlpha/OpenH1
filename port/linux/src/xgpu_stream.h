@@ -1304,6 +1304,7 @@ struct xgpu_stream_draw_uniforms
 	float screen_offset;
 	float texture_lod_bias[4];
 	float world_ao[4];
+	float material[8];
 };
 
 /* xgpu_backend_draw_state: what changed since the last follows, the
@@ -1884,6 +1885,13 @@ a pose's index plus one). */
 #define XGPU_WORLD_AO_MESH_TEXTURES 3u
 #define XGPU_WORLD_AO_MESH_SKINNED 4u
 #define XGPU_WORLD_AO_MESH_POSES 5u
+/* (_MATERIALS, id 0) the materials' evaluations (struct
+xgpu_world_rt_material_eval, count of them), each sent once a map as its
+material is made; (_MATERIAL_FRAME, id 0) the frame's animated values of
+those that animate (struct xgpu_world_rt_material_frame, count of them):
+~/dev/rt2-material-pass.md, the engine's one material evaluation */
+#define XGPU_WORLD_AO_MESH_MATERIALS 6u
+#define XGPU_WORLD_AO_MESH_MATERIAL_FRAME 7u
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,
@@ -1956,6 +1964,82 @@ struct xgpu_world_rt_material
 	float detail_scale;
 	uint32_t multipurpose_map, bump_map, normal_map, orm_map, lightmap;
 	uint32_t self_illumination;
+};
+/* A material's evaluation (~/dev/rt2-material-pass.md section 1; 128
+bytes, 32 words, read so by lt/material.glsl at XGPU_SPIRV_RT_HIT_EVALS +
+index * 32): what the engine's one material evaluation reads of its shader
+tag, so that it computes what the original passes combine, exactly. index:
+the material's (struct xgpu_world_rt_material's). class: its shader's type
+(XGPU_WORLD_RT_EVAL_CLASS_*, low 4 bits) and its switches (_BIT_*,
+_SHIFT_*). slots: its maps' texture slots (XGPU_WORLD_RT_EVAL_MAP_*; a map
+the shader leaves out is the slot of the game's own default texture for
+it, rasterizer_set_texture's, so the default is evaluated as drawn). The
+scales are the passes' (the detail maps' with the rescale flag's base
+size over their own already in). The colours are D3DCOLOR words (A R G B
+from the top), quantized as the game uploads them (real_rgb_color_to_
+pixel32, real_a_rgb_color_to_pixel32): the combiners read those 8-bit
+values, so the evaluation does. Environment (class 1):
+- detail_scale: primary (u, v), secondary (u, v), micro (u, v);
+- bump_scale: the runtime bump map scale (u, v); illumination_scale the
+  self-illumination map's;
+- material_color (its final combiner constant); plasma_on, plasma_off;
+- reflection_perpendicular/_parallel: the reflection pass's constants
+  (brightness in alpha, the specular colour in rgb);
+- specular_brightness, lightmap_brightness_scale (floats);
+- specular_perpendicular/_parallel: the specular colours alone. */
+#define XGPU_WORLD_RT_EVAL_CLASS_NONE 0u
+#define XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT 1u
+#define XGPU_WORLD_RT_EVAL_CLASS_MASK 0xFu
+/* (environment: its type, shader_environment's _normal 0, _blended 1,
+_blended_base_specular 2; its detail and micro detail functions,
+_double_biased_multiply 0, _multiply 1, _double_biased_add 2; its
+reflection's type) */
+#define XGPU_WORLD_RT_EVAL_SHIFT_TYPE 4
+#define XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_FUNCTION 6
+#define XGPU_WORLD_RT_EVAL_SHIFT_MICRO_FUNCTION 8
+#define XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED (1u << 10)
+#define XGPU_WORLD_RT_EVAL_BIT_BUMP_IS_SPECULAR_MASK (1u << 11)
+#define XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION (1u << 12)
+#define XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_UNFILTERED (1u << 13)
+#define XGPU_WORLD_RT_EVAL_SHIFT_REFLECTION_TYPE 14
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_OVERBRIGHT (1u << 16)
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_EXTRA_SHINY (1u << 17)
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_LIGHTMAP (1u << 18)
+#define XGPU_WORLD_RT_EVAL_BIT_REFLECTION (1u << 19)
+#define XGPU_WORLD_RT_EVAL_BIT_ANIMATED (1u << 20)
+#define XGPU_WORLD_RT_EVAL_MAP_BASE 0u
+#define XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL 1u
+#define XGPU_WORLD_RT_EVAL_MAP_SECONDARY_DETAIL 2u
+#define XGPU_WORLD_RT_EVAL_MAP_MICRO_DETAIL 3u
+#define XGPU_WORLD_RT_EVAL_MAP_BUMP 4u
+#define XGPU_WORLD_RT_EVAL_MAP_SELF_ILLUMINATION 5u
+#define XGPU_WORLD_RT_EVAL_MAP_CUBE 6u
+#define XGPU_WORLD_RT_EVAL_MAPS 8u
+struct xgpu_world_rt_material_eval
+{
+	uint32_t index, class_bits;
+	uint32_t slots[XGPU_WORLD_RT_EVAL_MAPS];
+	float detail_scale[6];
+	float bump_scale[2];
+	float illumination_scale;
+	uint32_t material_color, plasma_on, plasma_off;
+	uint32_t reflection_perpendicular, reflection_parallel;
+	float specular_brightness, lightmap_brightness_scale;
+	uint32_t specular_perpendicular, specular_parallel;
+	uint32_t pad[4];
+};
+/* a material's animated values this frame (32 bytes, eight words, at
+XGPU_SPIRV_RT_HIT_EVAL_FRAMES + index * 8): its base map's texture
+animation's offset (shader_environment_texture_animation_evaluate's u, v),
+its self-illumination's primary and secondary colours (D3DCOLOR, their
+animations' lerps as the lightmap pass makes them) and plasma value (its
+alpha byte, real_alpha_to_pixel32's) */
+struct xgpu_world_rt_material_frame
+{
+	uint32_t index;
+	float offset[2];
+	uint32_t primary, secondary, plasma;
+	uint32_t pad[2];
 };
 /* a texture's slot (1 to XGPU_WORLD_RT_TEXTURES - 1) and what it is: an
 Xbox texture (stage's source XGPU_SOURCE_TEXTURE, its header's guest
@@ -2047,6 +2131,8 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_mesh, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vertex, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);
@@ -2065,7 +2151,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_key, 308);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pixel_program, 436);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_define, 752);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_state, 68);
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_uniforms, 588);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_uniforms, 620);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_element, 6);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_layout_define, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_stream, 20);

@@ -509,6 +509,11 @@ struct shader_transparent_water_definition
 
 static void rasterizer_environment_specular_spot_light_begin(
 	long light_index);
+/* port: the material pass (structure_render.h; port/linux/game/world_rt.c,
+port/linux/src/d3d8_device.c) */
+extern boolean structure_render_material_pass;
+unsigned long world_rt_material_of(struct shader const *shader, short permutation);
+void halo_world_rt_material_draw(unsigned long material, float const *view_axis);
 
 /* ---------- globals */
 
@@ -1829,11 +1834,18 @@ void _rasterizer_environment_diffuse_texture_draw(
 			}
 			rasterizer_set_pixel_shader(&pixel_shader);
 
+			/* port: the material pass's draw (structure_render.h): its
+			material, the evaluation the backend draws in its place */
+			if (structure_render_material_pass)
+				halo_world_rt_material_draw(world_rt_material_of(shader, bitmap_index),
+					&global_window_parameters.camera.forward.i);
 			rasterizer_draw_dynamic_triangles_static_vertices(
 				dynamic_triangle_buffer_index,
 				first_triangle_index,
 				triangle_count,
 				vertex_buffer);
+			if (structure_render_material_pass)
+				halo_world_rt_material_draw(0, NULL);
 			if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_enabled)
 			{
 				rasterizer_frame_statistics.diffuse_texture_dynamic_draw_count++;

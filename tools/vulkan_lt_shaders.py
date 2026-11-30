@@ -53,7 +53,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
-           ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"])]
+           ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
+           # (the material pass's targets at the lighting's pixels: lt_scaled)
+           ("lt_scale_down_material_spirv", "scale.frag", ["DOWN", "MATERIAL"]),
+           # (the engine's material pass: xgpu_vulkan_stream.c's material_draw, ~/dev/rt2-material-pass.md M1b)
+           ("lt_material_draw_spirv", "material_draw.frag", [])]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -63,6 +67,8 @@ def kernel_name(source: str, defines=()) -> str:
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         return source.replace(".frag", "_di.frag")
+    if "MATERIAL" in defines:
+        return source.replace(".frag", "_down_material.frag")
     for define in ("FOLD", "PAIR", "FINAL", "PROBE", "DOWN", "UP"):
         if define in defines:
             return source.replace(".frag", f"_{define.lower()}.frag")

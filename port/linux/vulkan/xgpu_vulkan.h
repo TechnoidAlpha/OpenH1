@@ -905,6 +905,14 @@ xgpu_world_rt_pose), which its instances name */
 struct xgpu_world_rt_pose;
 void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count);
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count);
+/* the materials' evaluations and the frame's animated values
+(xgpu_stream.h's WORLD_AO_MESH _MATERIALS, _MATERIAL_FRAME), and where this
+frame's animated values start in the hit table (words) */
+struct xgpu_world_rt_material_eval;
+struct xgpu_world_rt_material_frame;
+void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, uint32_t count);
+void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, uint32_t count);
+uint32_t xgpu_vulkan_rt_eval_frame_at(void);
 /* the textures' slots' images found again from the next frame, as at the
 stream's start (a replay played from its start again) */
 void xgpu_vulkan_rt_textures_again(void);

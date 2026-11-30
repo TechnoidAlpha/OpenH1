@@ -288,6 +288,12 @@ frame's poses (xgpu_stream.h's struct xgpu_world_rt_pose) */
 struct xgpu_world_rt_pose;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
+struct xgpu_world_rt_material_eval;
+struct xgpu_world_rt_material_frame;
+/* the materials' evaluations, and the frame's animated values (xgpu_stream.h's
+WORLD_AO_MESH _MATERIALS, _MATERIAL_FRAME) */
+void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count);
+void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count);
 void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count);
 void xgpu_backend_world_ao_instances(const struct xgpu_world_ao_instance *instances, unsigned long count);
 BOOL xgpu_backend_display_hdr(float *headroom);
@@ -515,6 +521,13 @@ struct xgpu_draw_uniforms
 	cards (halo_world_ao_cards: their occlusion about their most open
 	direction) */
 	float world_ao[4];
+	/* the engine's one material evaluation (~/dev/rt2-material-pass.md,
+	M1b): [0] the draw's material among the ray-traced scene's plus one
+	(world_rt.c's index; 0 none: halo_world_rt_material_draw), a per-draw
+	value, never the pipeline's key; [1] the backend's (where the frame's
+	animated values start in its hit table); [4] to [6] the view's axis
+	(the camera's forward, the reflection pass's); the rest spare */
+	float material[8];
 };
 
 /* ---------- the pipeline key's values */

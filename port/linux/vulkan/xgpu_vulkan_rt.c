@@ -46,9 +46,14 @@ this file: xgpu_vulkan_rt_create).
   them in the texture cache; the empty ones a white stand-in), both in the
   hit set (XGPU_VULKAN_SET_RT_HITS), written again only as they change.
   The table: each mesh's record (RT_HIT_MESH: its corners', attributes' and
-  triangles' materials' words and its opaque triangles' count; a mesh of
+  triangles' materials' words and its opaque triangles' count; its data
+  its corners, its attributes, its triangles' materials and its vertices'
+  positions (three floats each, its own space) in turn; a mesh of
   triangles' all 0), each material's (RT_HIT_MATERIAL: xgpu_stream.h's
-  struct xgpu_world_rt_material, sixteen words), then the meshes' data. An
+  struct xgpu_world_rt_material, sixteen words), each material's
+  evaluation (RT_HIT_EVAL: struct xgpu_world_rt_material_eval, 32 words)
+  and its animated values (RT_HIT_EVAL_FRAME: _frame, 8 words), then the
+  meshes' data. An
   instance names its mesh by its shader binding table offset, which ray
   queries have no other use for. Everything there is checked as it comes
   (every corner, material and slot in range), so the shaders read it
@@ -88,7 +93,12 @@ first low), its opaque triangles' count), each material's (sixteen), then
 the meshes' data; and the hit sets in turn */
 #define RT_HIT_MESH 0u
 #define RT_HIT_MATERIAL (XGPU_STREAM_WORLD_AO_MESHES * 4u)
-#define RT_HIT_DATA (RT_HIT_MATERIAL + XGPU_WORLD_RT_MATERIALS * 16u)
+#define RT_HIT_EVAL (RT_HIT_MATERIAL + XGPU_WORLD_RT_MATERIALS * 16u)
+#define RT_HIT_EVAL_FRAME (RT_HIT_EVAL + XGPU_WORLD_RT_MATERIALS * 32u)
+/* (the animated values in turn, one copy a frame of RT_EVAL_FRAMES, as the
+scenes are: the GPU may still read a frame before's) */
+#define RT_EVAL_FRAMES 3u
+#define RT_HIT_DATA (RT_HIT_EVAL_FRAME + RT_EVAL_FRAMES * XGPU_WORLD_RT_MATERIALS * 8u)
 #define RT_HIT_SETS 8u
 /* (as the shaders read it: xgpu_spirv.h's XGPU_SPIRV_RT_HIT_*, which
 xgpu_vulkan_stream.c checks against these) */
@@ -263,6 +273,8 @@ static struct
 	set's binding 2: the hit table in its place where it has none) */
 	struct rt_buffer radiance_cache;
 	unsigned char hit_materials[XGPU_WORLD_RT_MATERIALS];
+	/* (the animated values' copy this frame's: xgpu_vulkan_rt_material_frame) */
+	uint32_t eval_frame;
 	struct xgpu_stream_texture_stage textures[XGPU_WORLD_RT_TEXTURES];
 	VkImageView texture_views[XGPU_WORLD_RT_TEXTURES];
 	struct xgpu_vulkan_image *stand_in;
@@ -808,7 +820,10 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		return;
 	mesh->positions = malloc((size_t)vertex_count * 12u);
 	mesh->indices = malloc((size_t)triangle_count * 12u);
-	corners_at = rt_hit_room(triangle_count * 3u + vertex_count * 6u + (triangle_count + 1u) / 2u);
+	/* (its positions after its triangles' materials, the mesh's own space:
+	the material evaluation's footprint, lt/material.glsl's material_hit, at
+	materials + (triangles + 1) / 2) */
+	corners_at = rt_hit_room(triangle_count * 3u + vertex_count * 6u + (triangle_count + 1u) / 2u + vertex_count * 3u);
 	if (!mesh->positions || !mesh->indices || !corners_at)
 	{
 		free(mesh->positions);
@@ -834,6 +849,7 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 
 		rt_hit_write(materials_at + triangle_count / 2u, &last, 1);
 	}
+	rt_hit_write(materials_at + (triangle_count + 1u) / 2u, positions, vertex_count * 3u);
 	record[0] = corners_at;
 	record[1] = attributes_at;
 	record[2] = materials_at;
@@ -859,6 +875,61 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	rt.meshes[id] = mesh;
 	if (!mesh->skinned)
 		rt.pending++;
+}
+
+/* the materials' evaluations (xgpu_stream.h's WORLD_AO_MESH _MATERIALS),
+each in its place in the hit table, checked as the materials are (every
+slot in range, every number finite: the shaders read them unchecked) */
+void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, uint32_t count)
+{
+	uint32_t index, map, field;
+
+	if (!rt.ready || !evals || (!rt.hit_words && !rt_hit_room(0)))
+		return;
+	for (index = 0; index < count && index < XGPU_WORLD_RT_MATERIALS; index++)
+	{
+		const struct xgpu_world_rt_material_eval *eval = &evals[index];
+		const float *numbers = eval->detail_scale;
+		int good = eval->index < XGPU_WORLD_RT_MATERIALS;
+
+		for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
+			good = good && eval->slots[map] < XGPU_WORLD_RT_TEXTURES;
+		/* (detail_scale, bump_scale and illumination_scale, nine floats) */
+		for (field = 0; field < 9; field++)
+			good = good && isfinite(numbers[field]);
+		good = good && isfinite(eval->specular_brightness) && isfinite(eval->lightmap_brightness_scale);
+		if (good)
+			rt_hit_write(RT_HIT_EVAL + eval->index * 32u, eval, 32);
+	}
+}
+
+/* the frame's animated values (_MATERIAL_FRAME) into the next copy, which
+the frame's passes read (xgpu_vulkan_rt_eval_frame_at); a material not
+given this frame keeps what the copy held: a material that animates is
+sent every frame, world_rt.c) */
+void xgpu_vulkan_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, uint32_t count)
+{
+	uint32_t index, at;
+	static const uint32_t zeros[8];
+
+	if (!rt.ready || (!rt.hit_words && !rt_hit_room(0)))
+		return;
+	rt.eval_frame = (rt.eval_frame + 1u) % RT_EVAL_FRAMES;
+	at = RT_HIT_EVAL_FRAME + rt.eval_frame * XGPU_WORLD_RT_MATERIALS * 8u;
+	for (index = 0; frames && index < count && index < XGPU_WORLD_RT_MATERIALS; index++)
+	{
+		const struct xgpu_world_rt_material_frame *frame = &frames[index];
+
+		if (frame->index < XGPU_WORLD_RT_MATERIALS)
+			rt_hit_write(at + frame->index * 8u, isfinite(frame->offset[0]) && isfinite(frame->offset[1]) ? (const void *)frame :
+				(const void *)zeros, 8);
+	}
+}
+
+/* where this frame's animated values start in the hit table (words) */
+uint32_t xgpu_vulkan_rt_eval_frame_at(void)
+{
+	return RT_HIT_EVAL_FRAME + rt.eval_frame * XGPU_WORLD_RT_MATERIALS * 8u;
 }
 
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count)

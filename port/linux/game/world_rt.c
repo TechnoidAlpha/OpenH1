@@ -118,6 +118,9 @@ struct world_rt_material_key
 	long shader;
 	struct world_rt_source_map lightmap;
 	float alpha_scale[2];
+	/* (its structure material's permutation: the bitmaps its maps take,
+	the evaluation's) */
+	long permutation;
 };
 
 /* a texture's slot: its map (bitmap NONE: an image's), and the header the
@@ -213,6 +216,13 @@ static struct
 	mesh being sent (its data), and the textures' slots to send */
 	struct world_rt_material_key *materials;
 	long material_count;
+	/* the engine's one material evaluation (~/dev/rt2-material-pass.md):
+	the evaluations made and not yet sent, and each evaluated material's
+	shader (NONE: none), whose animated values are sent each frame */
+	struct world_rt_material_eval *evals;
+	long eval_count;
+	long *eval_shaders;
+	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
 	long slot_count;
 	unsigned char *blob;
@@ -666,6 +676,91 @@ static void world_rt_textures_frame(void)
 		halo_world_rt_textures(changed, count);
 }
 
+/* the engine's one material evaluation of a material just made (index
+the map's), its maps' textures' slots its own, kept to send
+(world_rt_material_evals_frame); none where its shader has none yet */
+static void world_rt_material_eval_made(long index, struct world_rt_source_material const *source)
+{
+	struct world_rt_source_eval eval;
+	int map;
+
+	if (!world_rt.eval_shaders)
+	{
+		world_rt.eval_shaders = malloc(sizeof(*world_rt.eval_shaders) * WORLD_RT_MATERIALS);
+		world_rt.evals = malloc(sizeof(*world_rt.evals) * WORLD_RT_MATERIALS);
+		world_rt.eval_frames = malloc(sizeof(*world_rt.eval_frames) * WORLD_RT_MATERIALS);
+		if (!world_rt.eval_shaders || !world_rt.evals || !world_rt.eval_frames)
+		{
+			free(world_rt.eval_shaders);
+			free(world_rt.evals);
+			free(world_rt.eval_frames);
+			world_rt.eval_shaders = NULL;
+			world_rt.evals = NULL;
+			world_rt.eval_frames = NULL;
+			return;
+		}
+		for (map = 0; map < WORLD_RT_MATERIALS; map++)
+			world_rt.eval_shaders[map] = -1;
+		world_rt.eval_count = 0;
+	}
+	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
+		!world_rt_source_material_eval(source->shader, source->permutation, &eval))
+		return;
+	eval.record.index = (unsigned int)index;
+	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+		eval.record.slots[map] = eval.maps[map].bitmap != -1 ? world_rt_slot(&eval.maps[map], 0) : 0;
+	world_rt.evals[world_rt.eval_count++] = eval.record;
+	world_rt.eval_shaders[index] = source->shader;
+}
+
+/* the material pass (~/dev/rt2-material-pass.md, M1b): on with the
+ray-traced lighting's pass where the scene has evaluated materials */
+int world_rt_material_pass_on(void)
+{
+	return world_rt.eval_shaders && lt_lights_pass_on();
+}
+
+/* a draw's material for the material pass: the first evaluated material of
+its shader (its definition's address) and permutation, plus one; 0 none */
+unsigned long world_rt_material_of(void const *shader, short permutation)
+{
+	long index;
+
+	if (!world_rt.eval_shaders || !shader)
+		return 0;
+	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	{
+		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
+			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
+			return (unsigned long)index + 1;
+	}
+	return 0;
+}
+
+/* the evaluations made since last sent, and every evaluated material's
+animated values at the frame's game time (the draws' own:
+world_rt_source_game_time) */
+static void world_rt_material_evals_frame(void)
+{
+	long index, count = 0;
+
+	if (!world_rt.eval_shaders)
+		return;
+	if (world_rt.eval_count)
+		halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
+	world_rt.eval_count = 0;
+	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	{
+		if (world_rt.eval_shaders[index] == -1)
+			continue;
+		world_rt.eval_frames[count].index = (unsigned int)index;
+		if (world_rt_source_material_frame(world_rt.eval_shaders[index], world_rt_source_game_time(),
+			&world_rt.eval_frames[count]))
+			count++;
+	}
+	halo_world_rt_material_frame(world_rt.eval_frames, (unsigned long)count);
+}
+
 /* a mesh's material's index among the map's (made the first time: its
 record into *made, *new set; -1 none is left) */
 static long world_rt_material(struct world_rt_source_material const *source, struct world_rt_source_map const *lightmap,
@@ -680,6 +775,7 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	key.lightmap = *lightmap;
 	key.alpha_scale[0] = source->alpha_scale[0];
 	key.alpha_scale[1] = source->alpha_scale[1];
+	key.permutation = source->permutation;
 	if (!world_rt.materials)
 	{
 		world_rt.materials = malloc(sizeof(*world_rt.materials) * WORLD_RT_MATERIALS);
@@ -713,6 +809,7 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->orm_map = world_rt_slot(NULL, source->orm_image);
 	made->lightmap = world_rt_slot(lightmap, 0);
 	made->self_illumination = source->self_illumination;
+	world_rt_material_eval_made(index, source);
 	*new_one = 1;
 	return index;
 }
@@ -1861,6 +1958,7 @@ void world_rt_frame(unsigned long frame)
 	}
 	if (pose_count)
 		halo_world_rt_poses(world_rt.poses, (unsigned long)pose_count);
+	world_rt_material_evals_frame();
 	halo_world_ao_instances(world_rt.instances, (unsigned long)count);
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -1922,6 +2020,13 @@ void world_rt_map_unloaded(void)
 	free(world_rt.materials);
 	world_rt.materials = NULL;
 	world_rt.material_count = 0;
+	free(world_rt.evals);
+	free(world_rt.eval_shaders);
+	free(world_rt.eval_frames);
+	world_rt.evals = NULL;
+	world_rt.eval_shaders = NULL;
+	world_rt.eval_frames = NULL;
+	world_rt.eval_count = 0;
 	free(world_rt.slots);
 	world_rt.slots = NULL;
 	world_rt.slot_count = 0;

@@ -149,6 +149,9 @@ struct world_rt_source_material
 	float alpha_scale[2], detail_scale;
 	struct world_rt_source_map maps[WORLD_RT_MAPS];
 	unsigned int normal_image, orm_image;
+	/* (the structure's) its structure material's permutation, the
+	bitmap of each map's group its draws take (0 a model's) */
+	short permutation;
 	/* its self-illumination's colour (RGBA8, R low; 0 none: a model's) */
 	unsigned int self_illumination;
 	/* (a model's part) the region of the model it is in, its first
@@ -194,6 +197,40 @@ struct world_rt_material
 	float detail_scale;
 	unsigned int multipurpose_map, bump_map, normal_map, orm_map, lightmap;
 	unsigned int self_illumination;
+};
+
+/* a material's evaluation and its animated values this frame
+(halo_world_rt_material_evals, _frame; as xgpu_stream.h's struct
+xgpu_world_rt_material_eval and _frame: ~/dev/rt2-material-pass.md) */
+#define WORLD_RT_EVAL_MAPS 8
+struct world_rt_material_eval
+{
+	unsigned int index, class_bits;
+	unsigned int slots[WORLD_RT_EVAL_MAPS];
+	float detail_scale[6];
+	float bump_scale[2];
+	float illumination_scale;
+	unsigned int material_color, plasma_on, plasma_off;
+	unsigned int reflection_perpendicular, reflection_parallel;
+	float specular_brightness, lightmap_brightness_scale;
+	unsigned int specular_perpendicular, specular_parallel;
+	unsigned int pad[4];
+};
+struct world_rt_material_frame
+{
+	unsigned int index;
+	float offset[2];
+	unsigned int primary, secondary, plasma;
+	unsigned int pad[2];
+};
+/* ... as the game has it: the record but its slots, its maps in their place
+(each the bitmap the draw binds: its group's bitmap of the permutation, or
+the game's default texture's where the shader names none or one of
+another type) */
+struct world_rt_source_eval
+{
+	struct world_rt_material_eval record;
+	struct world_rt_source_map maps[WORLD_RT_EVAL_MAPS];
 };
 
 /* a skinned object's pose this frame (halo_world_rt_poses; as
@@ -307,6 +344,17 @@ long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *m
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
+/* the engine's one material evaluation (~/dev/rt2-material-pass.md): a
+shader's (its tag index) evaluation as drawn with the permutation, from its
+tag (0: not a class the evaluation has yet, eval's class NONE); and its
+animated values at the game's time in seconds (0: none animate) */
+int world_rt_source_material_eval(long shader, short permutation, struct world_rt_source_eval *eval);
+int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame);
+/* the frame's game time in seconds, as the rasterizer draws it (its frame
+parameters') */
+double world_rt_source_game_time(void);
+/* a shader's definition's address (its tag index; NULL none) */
+void const *world_rt_source_shader_address(long shader);
 /* an image's serial (xgpu_images.h's: it changes as its pixels do), 0 once
 it is deleted */
 unsigned long world_rt_source_image(unsigned int image);
