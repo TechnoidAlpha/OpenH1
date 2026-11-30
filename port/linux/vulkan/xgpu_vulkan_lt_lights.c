@@ -240,13 +240,13 @@ const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *gr
 		*version = 0;
 		return NULL;
 	}
-	/* (TRANSITIONAL, until M5 step 5 deletes the rule for the structure and
-	this matching with it: the light tree's emitters, a surface's whose
-	material emits (xgpu_vulkan_rt_emitters), are its light: the rule's
-	triangle of the same surface left out, its radiance 0, where the tree has
-	it, and its radiance given the tree's emitter as its shader's intensity;
-	the rule keeps the transparents' and the shaders' with no
-	self-illumination) */
+	/* (TRANSITIONAL, until the game stops sending the rule's triangles of
+	the surfaces the light tree takes (one game-side change, with a remake):
+	the light tree's emitters, a surface's whose material emits
+	(xgpu_vulkan_rt_emitters), are its light, at its material record's
+	intensity: the rule's triangle of the same surface left out, its radiance
+	0, where the tree has it; the rule keeps the transparents' and the
+	shaders' with no self-illumination) */
 	tree = xgpu_vulkan_rt_emitters(&list, &listed);
 	if (lt_lights.kept_from != lt_lights.emitter_version || lt_lights.kept_tree != tree)
 	{
@@ -260,7 +260,6 @@ const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *gr
 
 			if (emitter >= 0)
 			{
-				xgpu_vulkan_rt_emitter_intensity(emitter, kept[index].radiance);
 				kept[index].radiance[0] = kept[index].radiance[1] = kept[index].radiance[2] = 0.0f;
 				left_out++;
 			}

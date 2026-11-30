@@ -23,7 +23,7 @@
 //   its power their sum, its cone their cones' union (Conty Estevez and Kulla's appendix).
 // The emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, in the hit table at the list's word): 8 words (the
 // count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners in the world, its mesh,
-// its triangle, its material, its shader's intensity: rgb, the radiance of its self-illumination pattern's mean).
+// its triangle, its material, 4 spare words; its shader's intensity is its material record's, tree_given).
 //
 // An emitter's radiance (the one unit, as every light's): its material's evaluated emission there, the
 // self-illumination map's pattern and colour, normalized over the shader's surface (the area-weighted mean of its
@@ -31,8 +31,8 @@
 // sends exactly the light its intensity gives it (sum A lum(L) = sum A lum(I)), the pattern deciding where. A self-illumination map is display-referred
 // (capped at white: a lamp's pattern and colour, not its intensity); the shader's radiosity power and colour of
 // emitted light are the designer's physical intensity for it, what the lightmap was baked with (an emissive texture
-// times an emissive intensity, as physically based engines author emitters). The intensity is the rule's radiance
-// for now (xgpu_vulkan_rt_emitter_intensity, matched by the rule's triangles); a shader with no radiosity power
+// times an emissive intensity, as physically based engines author emitters). The intensity is the shader's material
+// record's (tree_given: the radiosity power by the colour of emitted light); a shader with no radiosity power
 // lights nothing (its intensity 0). The tree's words: TREE_HEADER (the count N, the root, the codes' sorted half, the padded
 // count P, the list's word), the codes' two halves (P pairs: code, emitter), then 2N - 1 nodes of 16 words (0-2 the box's low corner,
 // 3 the power, 4-6 its high corner, 7 theta_o, 8-10 the cone's axis, 11 theta_e, 12 the left child (a leaf: its
@@ -654,12 +654,16 @@ Material tree_emitter_emission(uint emitter, out float twice, out vec3 normal)
         mat3(t, bt, normal), -normal, pass.owners.y);
 }
 
-// an emitter's shader's intensity, the list's (rgb)
+// an emitter's shader's intensity (rgb): its material record's (xgpu_stream.h's xgpu_world_rt_material_eval: words
+// 28-30 the radiosity power x the colour of emitted light in the one unit, word 31 the tag's power), 0 where the
+// shader has no radiosity power (it casts no light)
 vec3 tree_given(uint emitter)
 {
-    uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
-    return vec3(uintBitsToFloat(table.words[entry + 12u]), uintBitsToFloat(table.words[entry + 13u]),
-        uintBitsToFloat(table.words[entry + 14u]));
+    uint material = table.words[tree_list() + 8u + emitter * TREE_EMITTER_WORDS + 11u], at = HIT_EVALS + material * 32u;
+    if (!(uintBitsToFloat(table.words[at + 31u]) > 0.0))
+        return vec3(0.0);
+    return vec3(uintBitsToFloat(table.words[at + 28u]), uintBitsToFloat(table.words[at + 29u]),
+        uintBitsToFloat(table.words[at + 30u]));
 }
 
 // TREE_MATERIALS' item: the list's material range r (after the entries: material, first, count)

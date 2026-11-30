@@ -1178,8 +1178,9 @@ static int rt_emitters_order(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-/* (TRANSITIONAL, until M5 step 5 deletes the rule for the structure:
-xgpu_vulkan_rt_emitter_owned matches the rule's triangles to the tree's)
+/* (TRANSITIONAL, until the game stops sending the rule's triangles of the
+tree's surfaces: xgpu_vulkan_rt_emitter_owned matches the rule's triangles
+to the tree's, to leave them out)
 how near two points must be to be one (world units): the rule's lift is
 exact to the float, the game's and the meshes' positions alike */
 #define RT_EMITTER_SAME 0.002f
@@ -1249,13 +1250,6 @@ int xgpu_vulkan_rt_emitter_owned(const float lifted[9], float lift)
 			return (int)emitter;
 	}
 	return -1;
-}
-
-void xgpu_vulkan_rt_emitter_intensity(int emitter, const float radiance[3])
-{
-	if (!rt.hit_words || emitter < 0 || (uint32_t)emitter >= rt.emitters_count)
-		return;
-	rt_hit_write(rt.emitters_at + 8u + (uint32_t)emitter * RT_EMITTER_WORDS + 12u, radiance, 3);
 }
 
 /* the list's entries by their material, then their mesh and triangle (the same order every time) */
@@ -1350,8 +1344,8 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 				words[9] = given->mesh;
 				words[10] = triangle;
 				words[11] = material;
-				/* (its shader's emitter intensity: none until the rule's set
-				gives it, xgpu_vulkan_rt_emitter_intensity) */
+				/* (spare: its shader's intensity is its material record's,
+				lt/light_tree.glsl's tree_given) */
 				words[12] = words[13] = words[14] = words[15] = 0;
 				if (written < total)
 					rt_hit_write(list + 8u + written * RT_EMITTER_WORDS, words, RT_EMITTER_WORDS);
