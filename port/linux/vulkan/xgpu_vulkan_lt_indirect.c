@@ -84,6 +84,10 @@ alone, no ray: lt/indirect.glsl's SHINE_ONLY) */
 /* (with SPECULAR_RAY: the glass layer's mirror rays, at a forward glass
 draw: lt/indirect.glsl's GLASS, xgpu_vulkan_lt_indirect_glass) */
 #define INDIRECT_GLASS 256
+/* forward glass's draw (xgpu_vulkan_lt_indirect_glass): its flags, and its
+target's format (xgpu_vulkan_stream.c's glass.light) */
+#define INDIRECT_GLASS_FLAGS (INDIRECT_SPECULAR_RAY | INDIRECT_GLASS)
+#define INDIRECT_GLASS_FORMAT XGPU_VULKAN_FORMAT_RGBA16F
 /* (the denoisers' guides, the bounce's and the reflections' extra outputs:
 lt/e1.frag's GUIDES, xgpu_vulkan_lt.h) */
 #define INDIRECT_GUIDES 268435456
@@ -553,6 +557,14 @@ void xgpu_vulkan_lt_indirect_prepare(int mode, int fold)
 				(void)xgpu_vulkan_pipeline_prepare(&described);
 			}
 		}
+	}
+	/* (forward glass's mirror rays, xgpu_vulkan_lt_indirect_glass: any
+	frame may draw glass) */
+	{
+		struct xgpu_vulkan_pipeline_description described = indirect_pipeline(INDIRECT_GLASS_FLAGS,
+			INDIRECT_GLASS_FORMAT);
+
+		(void)xgpu_vulkan_pipeline_prepare(&described);
 	}
 }
 
@@ -1241,7 +1253,7 @@ void xgpu_vulkan_lt_indirect_glass_forget(void)
 
 int xgpu_vulkan_lt_indirect_glass_ready(void)
 {
-	return indirect.kept_valid && indirect.made && indirect_ready(&indirect.half, INDIRECT_SPECULAR_RAY);
+	return indirect.kept_valid && indirect.made && indirect_ready(INDIRECT_GLASS_FLAGS, INDIRECT_GLASS_FORMAT);
 }
 
 /* the mirror rays of a glass draw's layer (lt/indirect.glsl's GLASS): the
@@ -1274,8 +1286,7 @@ int xgpu_vulkan_lt_indirect_glass(struct xgpu_vulkan_image *layer, struct xgpu_v
 		parameters[1][1] = (float)((indirect.frames - 1u) & 3);
 	}
 	xgpu_vulkan_pass_owner("LIGHT TRANSPORT");
-	indirect_pass(into, rectangle, &indirect.kept, INDIRECT_SPECULAR_RAY | INDIRECT_GLASS, indirect.kept.cap, textures,
-		&indirect.half, parameters);
+	indirect_pass(into, rectangle, &indirect.kept, INDIRECT_GLASS_FLAGS, indirect.kept.cap, textures, parameters);
 	xgpu_vulkan_pass_owner(NULL);
 	return 1;
 }
