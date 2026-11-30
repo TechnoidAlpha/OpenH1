@@ -1808,16 +1808,13 @@ int world_rt_source_material_eval(long shader_index, short permutation, struct w
 		world_rt_eval_map(environment->self_illumination.map.index, _world_rt_eval_bitmap_2d,
 			_world_rt_eval_usage_additive, permutation, &eval->maps[5], unused);
 	}
-	/* (the reflection pass's cube map, where it draws: its brightnesses
-	and its cube) */
+	/* (the reflection pass, where it draws: its brightnesses and type; its
+	cube map no slot: the hit's slots are 2D textures only, and the
+	reflected light is the traced one, the design's R2) */
 	if ((environment->reflection.view_perpendicular_brightness > 0.0f ||
 		environment->reflection.view_parallel_brightness > 0.0f) && environment->reflection.cube_map.index != NONE &&
 		environment->reflection.type >= 0 && environment->reflection.type <= 2)
-	{
 		record->class_bits |= (1u << 19) | ((unsigned int)environment->reflection.type << 14);
-		world_rt_eval_map(environment->reflection.cube_map.index, _world_rt_eval_bitmap_cube, _world_rt_eval_usage_additive,
-			permutation, &eval->maps[6], unused);
-	}
 	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_overbright_bit))
 		record->class_bits |= 1u << 16;
 	if (TEST_FLAG(environment->specular.flags, _world_rt_eval_specular_extra_shiny_bit))
