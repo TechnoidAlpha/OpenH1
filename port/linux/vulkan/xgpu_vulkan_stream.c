@@ -1763,6 +1763,54 @@ static uint8_t rt_reflection_of(const struct xgpu_stream_pipeline_key *key,
 	return (uint8_t)reflection;
 }
 
+/* M6: a pixel program whose v0 is the game's model lighting
+(xgpu_spirv_vertex_light) said where the light grid cannot light it as the
+material it is: not affine in its light (xgpu_spirv_pixel_light: drawn with
+the grid's light as its light input), or not a draw the grid lights
+(xgpu_manifest.c's xgpu_draw_lt_grid: its classic light kept); with its
+combiners' words, each stage's rgb and alpha inputs (register.mapping, a
+for the alpha) and the final combiner's */
+static void lt_light_report(const struct xgpu_stream_pipeline_define *definition,
+	const struct xgpu_pixel_program *pixel, uint64_t hash)
+{
+	char words[640];
+	const char *why = NULL;
+	int stage_light, affine = xgpu_spirv_pixel_light(pixel, &stage_light, &why), length = 0;
+	unsigned long stage;
+	int portion, input;
+
+	if (!affine || (affine > 0 && pixel->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID))
+		return;
+	for (stage = 0; stage < pixel->combiner_count && stage < 8 && length < (int)sizeof(words) - 64; stage++)
+	{
+		for (portion = 0; portion < 2; portion++)
+		{
+			const struct xgpu_combiner_portion *part = &pixel->combiners[stage].portions[portion];
+
+			length += snprintf(words + length, sizeof(words) - (size_t)length, "%s%lu%c[", stage || portion ? " " : "",
+				stage, portion ? 'a' : 'c');
+			for (input = 0; input < 4; input++)
+				length += snprintf(words + length, sizeof(words) - (size_t)length, "%s%u.%u%s", input ? "," : "",
+					(unsigned)part->inputs[input].reg, (unsigned)part->inputs[input].mapping,
+					part->inputs[input].alpha ? "a" : "");
+			length += snprintf(words + length, sizeof(words) - (size_t)length, "%s%s%s>%u,%u,%u]",
+				part->ab_dot ? " ab.dot" : "", part->cd_dot ? " cd.dot" : "", part->mux ? " mux" : "",
+				(unsigned)part->ab, (unsigned)part->cd, (unsigned)part->sum);
+		}
+	}
+	for (input = 0; pixel->final.present && input < 7 && length < (int)sizeof(words) - 16; input++)
+		length += snprintf(words + length, sizeof(words) - (size_t)length, "%s%u.%u%s", input ? "," : " final[",
+			(unsigned)pixel->final.inputs[input].reg, (unsigned)pixel->final.inputs[input].mapping,
+			pixel->final.inputs[input].alpha ? "a" : "");
+	if (pixel->final.present && length < (int)sizeof(words) - 2)
+		snprintf(words + length, sizeof(words) - (size_t)length, "]");
+	host_logf(HOST_LOG_WARN, "vulkan: light grid: vertex program %08x%08x's light (blend %u, hdr %x) %s%s: %s",
+		(unsigned)(hash >> 32), (unsigned)hash, (unsigned)definition->key.blend, (unsigned)pixel->hdr,
+		pixel->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID ? "kept classic (not a draw the light grid lights)" :
+		"not affine in the program, drawn with the grid's light substituted: ",
+		pixel->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && why ? why : "", words);
+}
+
 /* a pipeline's shaders for a variant: made if the pipeline has none for it;
 0 if they cannot be */
 static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_stream_pipeline_define *definition,
@@ -1775,8 +1823,9 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	struct program_entry *lighting_record = program_find(stream.lightings, hash);
 	struct xgpu_vertex_program *program;
 	struct xgpu_pixel_program pixel;
-	struct nv2a_vertex_lighting model;
+	struct nv2a_vertex_lighting model, light_normal;
 	const struct nv2a_vertex_lighting *lighting;
+	BOOL lt_vertex_light;
 	struct xgpu_spirv_options options;
 	struct xgpu_spirv_module module;
 	unsigned long packed = key->immediate ? 0 : key->packed_attributes;
@@ -1831,6 +1880,19 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	if (!program)
 		return 0;
 	vertex_program_convert(program_record->record, program);
+	/* (M6: a transparent the light grid lights, whose vertex program lights
+	its diffuse colour by the game's model lighting: the grid's light its
+	light input, by the normal that lighting lit by, handed on) */
+	lt_vertex_light = variant->light_transport && !lighting && xgpu_spirv_vertex_light(program, &light_normal);
+	if (lt_vertex_light && definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID)
+	{
+		options.lt_vertex_light = TRUE;
+		if (light_normal.lights)
+		{
+			lighting = &light_normal;
+			options.lt_vertex_normal = TRUE;
+		}
+	}
 	entry->inputs = (uint16_t)xgpu_spirv_vertex_inputs(program, lighting);
 	if (xgpu_spirv_vertex_shader(program, packed, integers, lighting, &options, &module))
 	{
@@ -1845,6 +1907,8 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	pixel_program_convert(&definition->pixel_program, &pixel);
 	pixel.material_maps = xgpu_pixel_program_material_maps(&pixel, definition->key.pixel.texture_modes);
 	pixel.rt_reflection = entry->rt_reflection;
+	if (lt_vertex_light)
+		lt_light_report(definition, &pixel, hash);
 	/* (a VR effect's, where its program leaves the effects' textures free) */
 	entry->effect = entry->effect_tests_depth = 0;
 	if (key->pixel.vr_effect && key->pixel.vr_effect <= XGPU_SPIRV_EFFECT_THICK && xgpu_spirv_effect_possible(&pixel))
