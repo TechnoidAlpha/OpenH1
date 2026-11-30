@@ -231,6 +231,17 @@ load, a measuring run's lock, its owner's game: the 5900X only when its owner is
 every replay; the VM with no game in it) and the try sent to the least busy below its cap (`CAPS`), a rig with the
 recording first. `--host 5900x|omarchy|bosgame` still picks one.
 
+**Copies** (`tools/rt2_bench_copy.py`): `rt2_bench.py copy --name <recording> --from 5900x --to bosgame|omarchy
+[--pair]` copies a recording's folder (moment.hrpl, meta.json, manifest.json, config.toml, the game log, the demo;
+not the rig's pipeline cache) to another rig, bosgame's into the VM through omarchy, never through the Mac; with
+`--pair` its classic one too. Every file's size and SHA-256 and the header are checked on arrival, and the key it
+was made by is kept in the copy's `copy.json` and checked; anything different is refused and removed, and a
+different recording already under that name is never overwritten. Any command whose host lacks its recording
+(`--host bosgame`, or the host `--host auto` chose) copies it first the same way and says so. A copy is then
+checked like any recording: against the build's game side for the platform it was recorded on (a Linux
+recording in the VM against the build's Linux key), and the replay still refuses a stream version it does not
+read. Each copy gets a row in `~/dev/rt2-recordings.md`'s copies.
+
 `--host bosgame` runs the same commands on the Windows VM's RTX 3090: the Windows build and `windows_replay`
 cross-compiled on omarchy, the recording made by `goat-rig @bosgame run` (its own data folder in the VM, the maps and
 the MCC import linked; the import copied from omarchy's once), the replay (`halo_replay.exe`) run in the VM, its

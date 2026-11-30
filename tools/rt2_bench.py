@@ -103,6 +103,13 @@ missing or stale sibling is refused with the command that makes it, never made s
 --host bosgame: the same on the Windows VM's RTX 3090 (rt2_clips.py's bosgame hosts: the hops through omarchy, Git
 Bash in the VM), the Windows build and its replay (windows_replay) cross-compiled on omarchy, the replay copied
 into the VM, the recordings in the VM's ~/goat-rig/rt2-bench.
+
+    python3 tools/rt2_bench.py copy --name playtest-b30-1814-grid2-rb72a04a-r1080 --from 5900x --to bosgame [--pair]
+        a recording copied to another rig (bosgame: into the VM, through omarchy), every file's size and SHA-256,
+        the header and the key checked on arrival, else refused and removed (tools/rt2_bench_copy.py). Any command
+        whose host lacks its recording (--host bosgame, or the one --host auto chose) copies it the same way first,
+        and says so; a copy is then checked like any recording (its key against the build's for the platform it
+        was recorded on; the replay refuses a stream version it does not read)
 """
 
 from __future__ import annotations
@@ -124,6 +131,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import rt2_bench_cache  # noqa: E402
+import rt2_bench_copy  # noqa: E402
 import rt2_bench_hosts  # noqa: E402
 import rt2_bench_remake  # noqa: E402
 import rt2_clips  # noqa: E402
@@ -1881,10 +1889,15 @@ def remake_missing(args, missing):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["record", "verify", "run", "view", "reference", "terms", "triage"])
+    parser.add_argument("what", choices=["record", "verify", "run", "view", "reference", "terms", "triage", "copy"])
     parser.add_argument("show", nargs="?", help="view: the pictures, a comma between (see above)")
-    parser.add_argument("--moment", required=True, choices=list(rt2_clips.MOMENTS), help="tools/rt2_clips.py's")
-    parser.add_argument("--build", required=True, help="the build (goat-rig build's ref: a branch, local/<name>)")
+    parser.add_argument("--moment", choices=list(rt2_clips.MOMENTS), help="tools/rt2_clips.py's (all but copy)")
+    parser.add_argument("--build", help="the build (goat-rig build's ref: a branch, local/<name>) (all but copy)")
+    parser.add_argument("--from", dest="source", default="5900x", choices=rt2_bench_copy.SOURCES,
+                        help="copy: the Linux rig holding the recording (default 5900x)")
+    parser.add_argument("--to", choices=("omarchy", "5900x", *rt2_clips.WINDOWS_HOSTS),
+                        help="copy: the rig it is copied to (bosgame: into the VM, through omarchy)")
+    parser.add_argument("--pair", action="store_true", help="copy: its classic pair too (<name>-classic)")
     parser.add_argument("--host", default=None, choices=("auto", "omarchy", "5900x", *rt2_clips.WINDOWS_HOSTS),
                         help="the rig (bosgame: the Windows VM with the RTX 3090, through omarchy); auto, the "
                              "default but for record: the least-busy eligible one, the recording copied there "
@@ -1953,7 +1966,13 @@ def main():
                              "rt2-bench/<name>/cache, keyed by the recording, the replay's code, the kernels, the "
                              "GPU, the settings and the request)")
     args = parser.parse_args()
-    shown = [e for e in args.set if e.startswith(HDR_SHOWN + "=") and e != HDR_SHOWN_FAITHFUL]
+    if args.what == "copy":
+        if not args.to:
+            parser.error("copy: --to omarchy|5900x|bosgame")
+        return rt2_bench_copy.main(args)
+    if not args.moment or not args.build:
+        parser.error(f"{args.what}: --moment and --build are required")
+    shown =[e for e in args.set if e.startswith(HDR_SHOWN + "=") and e != HDR_SHOWN_FAITHFUL]
     if shown and args.what != "record" and not rt2_bench_hosts.let_through(args, f"{shown[0]} (not Faithful)"):
         raise SystemExit(f"rt2_bench: REFUSED: {shown[0]}: a classic answer key is shown Faithful (#1530); "
                          "another view only with RT2_DIAGNOSE=<why>")
