@@ -3603,11 +3603,10 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 			lt.low_materials[k] = lt_image(lt.low_materials[k], XGPU_VULKAN_FORMAT_RGBA16F, width, height);
 			made = lt.low_materials[k] != NULL;
 		}
-		if (made && !xgpu_vulkan_pipeline_ready(&lt.scale_down_material))
-		{
-			(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down_material);
+		/* (its pipeline made now and waited for where it is not yet: never
+		a frame without the copy) */
+		if (made && !xgpu_vulkan_pipeline(&lt.scale_down_material))
 			made = 0;
-		}
 		if (made)
 		{
 			xgpu_vulkan_set_extra_targets(&lt.low_materials[1], 2, lt.low_materials[0]);

@@ -5149,7 +5149,10 @@ static int material_draw(const struct draw_input *input)
 	}
 	material.drawing = entry;
 	stream.definition = &material.definitions[id];
-	stream.world_now = world_waited() && !stream.preparing;
+	/* (its pipeline made now and waited for where it is not yet, never
+	left out: a frame without its materials would be a frame with other
+	guides; the map's preparation makes them first, as the rest) */
+	stream.world_now = !stream.preparing;
 	(void)draw_pipeline(input, 0);
 	stream.world_now = 0;
 	material.drawing = NULL;
