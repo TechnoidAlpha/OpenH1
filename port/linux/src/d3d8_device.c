@@ -1001,7 +1001,7 @@ _Static_assert(WORLD_RT_INSTANCE_COLOUR_ENTRIES == XGPU_WORLD_RT_INSTANCE_COLOUR
 void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
 {
 	if (xgpu_backend_capabilities.ray_queries)
-		xgpu_backend_world_rt_instance_colours((const uint32_t *)words, count);
+		xgpu_backend_world_rt_instance_colours(words, count);
 }
 
 void halo_world_ao_mesh_release(unsigned long id)
