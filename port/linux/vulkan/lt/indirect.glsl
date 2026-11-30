@@ -576,12 +576,11 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given,
 // where p is in this frame's pixels (continuous); false off its view
 bool project_now(vec3 p, out vec2 at, out float along)
 {
-    vec3 w = p - pass.camera[0].xyz, f = pass.camera[1].xyz, r = pass.camera[2].xyz, u = pass.camera[3].xyz;
-    along = dot(w, f) / dot(f, f);
+    vec2 screen = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - pass.camera[0].xyz,
+        1.0, along);
     at = vec2(0.0);
     if (along <= 0.0)
         return false;
-    vec2 screen = vec2(dot(w, r) / dot(r, r), dot(w, u) / dot(u, u)) / along;
     at = vec2(pass.corners.xy) + (screen + 1.0) * 0.5 * vec2(pass.corners.zw - pass.corners.xy);
     return all(greaterThanEqual(at, vec2(pass.corners.xy))) && all(lessThan(at, vec2(pass.corners.zw)));
 }
@@ -596,8 +595,8 @@ bool surface_at(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint o
         shaded = n;
     p = pixel_point(pixel, words);
     owner = words.w;
-    // (the pixel's own surface: its exact point, its rays started off it by ray_origin)
-    surface_exact(pixel, words, p);
+    // (the pixel's own receiver point, its rays started off it by ray_origin)
+    receiver_here(p);
     return (words.y & INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
 }
@@ -723,7 +722,7 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float de
     uint at = HIT_MATERIALS + (material << 4);
     uint flags = table.words[at + 2u];
     Material m = material_hit(q, eye, d, pixel_ray(pixel + ivec2(1, 0), owner), pixel_ray(pixel + ivec2(0, 1), owner),
-        normalize(pass.camera[1].xyz), pass.owners.y);
+        normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), pass.owners.y);
     if (m.known)
     {
         derived = m.roughness;
@@ -1389,12 +1388,12 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     float count = 0.0;
     if ((pass.control.w & RESET) == 0 && pass.history.x != 0.0)
     {
-        vec3 w = p - pass.previous[0].xyz, pf = pass.previous[1].xyz, pr = pass.previous[2].xyz, pu = pass.previous[3].xyz;
-        float along = dot(w, pf) / dot(pf, pf);
+        float along;
+        vec2 was = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
+            p - pass.previous[0].xyz, 1.0, along);
         float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
         if (along > pnear)
         {
-            vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
             vec3 cell = vec3((was + 1.0) * 0.5 * vec2(GRID_WIDTH, GRID_HEIGHT),
                 log(along / pnear) / log(pfar / pnear) * float(GRID_DEPTH));
             if (all(greaterThanEqual(cell, vec3(0.0))) &&

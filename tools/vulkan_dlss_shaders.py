@@ -114,6 +114,36 @@ vec3 unfold(vec2 e)
     return normalize(vec3(f, z));
 }
 
+// (lt/camera.glsl's: the cameras are the raster's, the middle ray off the view's axis by the drawn picture's offset)
+vec2 off_axis(vec4 c[4])
+{
+    return vec2(dot(c[1].xyz, c[2].xyz) / dot(c[2].xyz, c[2].xyz), dot(c[1].xyz, c[3].xyz) / dot(c[3].xyz, c[3].xyz));
+}
+
+vec3 view_axis(vec4 c[4])
+{
+    vec2 off = off_axis(c);
+    return c[1].xyz - c[2].xyz * off.x - c[3].xyz * off.y;
+}
+
+// where the point eye + w was in the frame before, in its pixels
+vec2 was_at(vec3 w)
+{
+    vec3 axis = view_axis(pack.previous), pr = pack.previous[2].xyz, pu = pack.previous[3].xyz;
+    vec2 size = vec2(pack.previous_corners.zw - pack.previous_corners.xy);
+    vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / max(dot(w, axis) / dot(axis, axis), 1.0e-6) -
+        off_axis(pack.previous);
+    return vec2(pack.previous_corners.xy) + (was + 1.0) * 0.5 * size;
+}
+
+// the drawn picture's middle the frame before less this frame's, in pixels: the jitter's change, which Ray
+// Reconstruction's motion leaves out
+vec2 jittered()
+{
+    return -off_axis(pack.previous) * 0.5 * vec2(pack.previous_corners.zw - pack.previous_corners.xy) +
+        off_axis(pack.camera) * 0.5 * vec2(pack.corners.zw - pack.corners.xy);
+}
+
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy) + pack.corners.xy;
@@ -133,17 +163,11 @@ void main()
     // reversed infinite projection)
     if ((words.y & PRESENT) == 0u)
     {
-        vec3 pf = pack.previous[1].xyz, pr = pack.previous[2].xyz, pu = pack.previous[3].xyz;
-        vec2 was;
-
         screen = (vec2(at) + 0.5 - low) * 2.0 / size - 1.0;
         ray = pack.camera[1].xyz + pack.camera[2].xyz * screen.x + pack.camera[3].xyz * screen.y;
-        was = vec2(dot(ray, pr) / dot(pr, pr), dot(ray, pu) / dot(pu, pu)) / max(dot(ray, pf) / dot(pf, pf), 1.0e-6);
-        was = vec2(pack.previous_corners.xy) + (was + 1.0) * 0.5 *
-            vec2(pack.previous_corners.zw - pack.previous_corners.xy);
         imageStore(normal_roughness, at, vec4(0.0));
         imageStore(depth, at, vec4(0.0));
-        imageStore(motion, at, vec4(was - (vec2(at) + 0.5), 0.0, 0.0));
+        imageStore(motion, at, vec4(was_at(ray) - (vec2(at) + 0.5) - jittered(), 0.0, 0.0));
         imageStore(diffuse_out, at, vec4(vec3(SKY_ALBEDO), 1.0));
         imageStore(specular_out, at, vec4(0.0, 0.0, 0.0, 1.0));
         imageStore(hit_distance, at, vec4(SKY_HIT, 0.0, 0.0, 0.0));
@@ -159,21 +183,13 @@ void main()
     ray = normalize(pack.camera[1].xyz + pack.camera[2].xyz * screen.x + pack.camera[3].xyz * screen.y);
     distance = max(uintBitsToFloat(words.z), 1.0e-3);
     p = ray * distance;
-    along = dot(p, pack.camera[1].xyz) / length(pack.camera[1].xyz);
+    along = dot(p, view_axis(pack.camera)) / length(view_axis(pack.camera));
     // (C1's motion: where the point is less where it was, a fraction of the window; Ray Reconstruction's: where
     // it was less where it is, in pixels)
     if (guide.w != MOTION_NONE)
         moved = -unpackSnorm2x16(guide.w ^ MOTION_FLIP) * MOTION_RANGE * size;
     else
-    {
-        vec3 pf = pack.previous[1].xyz, pr = pack.previous[2].xyz, pu = pack.previous[3].xyz;
-        vec3 w = pack.camera[0].xyz + p - pack.previous[0].xyz;
-        vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / max(dot(w, pf) / dot(pf, pf), 1.0e-6);
-
-        was = vec2(pack.previous_corners.xy) + (was + 1.0) * 0.5 *
-            vec2(pack.previous_corners.zw - pack.previous_corners.xy);
-        moved = was - (vec2(at) + 0.5);
-    }
+        moved = was_at(pack.camera[0].xyz + p - pack.previous[0].xyz) - (vec2(at) + 0.5) - jittered();
     diffuse = texelFetch(diffuse_albedo, at, 0);
     spec = texelFetch(specular_albedo, at, 0);
     // (a surface the material pass did not draw (no coverage): the guide's default albedo, no specular)

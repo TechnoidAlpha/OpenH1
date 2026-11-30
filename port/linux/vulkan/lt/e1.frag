@@ -16,6 +16,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 
+#include "camera.glsl"
 #include "gradient_pixel.glsl"
 #include "hash.glsl"
 
@@ -180,7 +181,8 @@ layout(set = 0, binding = 1, std140) uniform Pass
 float pixel_angle()
 {
     return 2.0 * length(pass.camera[2].xyz) /
-        (length(pass.camera[1].xyz) * max(float(pass.corners.z - pass.corners.x), 1.0));
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) *
+        max(float(pass.corners.z - pass.corners.x), 1.0));
 }
 
 // a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
@@ -189,12 +191,9 @@ float pixel_wide(vec3 p)
     return pixel_angle() * length(p - pass.camera[0].xyz);
 }
 
-// how far a ray starts off its receiver: the receiver's point is found on
-// the pixel's middle ray, at the drawn point's distance, and the drawn point
-// lies anywhere in the pixel (the camera's jitter, the pass's own scale), so
-// up to a pixel's width off its surface: 1.5 pixels' width at its distance,
-// over a floor (a fixed fraction of the distance fell short on b30's beach,
-// whole triangles shadowed by themselves)
+// how far a ray starts off a traced hit's point (the bounce's and the cache's paths' vertices): 1.5 pixels' width at
+// its distance, over a floor (a fixed fraction of the distance fell short on b30's beach, whole triangles shadowed by
+// themselves). A pixel's own receiver needs none: ray_origin
 float ray_lift(vec3 p)
 {
     return 0.004 + 1.5 * pixel_wide(p);
@@ -229,8 +228,8 @@ vec3 pixel_ray(ivec2 pixel, uint owner)
 {
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    float s = tangents(owner, pass.camera[2].w);
-    return normalize(pass.camera[1].xyz + (pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y) * s);
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen,
+        tangents(owner, pass.camera[2].w)));
 }
 
 // a pixel's point from its inputs' words (this frame's)
@@ -244,8 +243,8 @@ vec3 previous_pixel_point(ivec2 q, uvec4 before)
 {
     vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
     vec2 screen = (vec2(q) + 0.5 - plow) * 2.0 / (phigh - plow) - 1.0;
-    float s = tangents(before.w, pass.previous[2].w);
-    vec3 d = normalize(pass.previous[1].xyz + (pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y) * s);
+    vec3 d = normalize(camera_ray(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, screen,
+        tangents(before.w, pass.previous[2].w)));
     return pass.previous[0].xyz + d * uintBitsToFloat(before.z);
 }
 
@@ -254,9 +253,11 @@ vec3 previous_pixel_point(ivec2 q, uvec4 before)
 vec3 carried(vec3 was)
 {
     vec3 w = was - pass.previous[0].xyz;
-    vec3 f = pass.previous[1].xyz, r = pass.previous[2].xyz, u = pass.previous[3].xyz;
-    return pass.camera[0].xyz + pass.camera[1].xyz * (dot(w, f) / dot(f, f)) +
-        pass.camera[2].xyz * (dot(w, r) / dot(r, r)) + pass.camera[3].xyz * (dot(w, u) / dot(u, u));
+    vec3 f = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    vec3 r = pass.previous[2].xyz, u = pass.previous[3].xyz;
+    return pass.camera[0].xyz + camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz) *
+        (dot(w, f) / dot(f, f)) + pass.camera[2].xyz * (dot(w, r) / dot(r, r)) +
+        pass.camera[3].xyz * (dot(w, u) / dot(u, u));
 }
 
 // the pixel being shaded is the weapon's (the direct light's mains set it at the pixel; never at a bounce's or a
@@ -276,20 +277,26 @@ vec3 offset_ray(vec3 p, vec3 n)
         abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
 }
 
-// the pixel's receiver where its point is exact (surface_exact: the point where the pixel's own ray meets the
-// receiver's triangle, from that triangle's corners): the point and the triangle's normal on the pixel's side
-bool receiver_exact = false;
-vec3 receiver_point = vec3(0.0), receiver_normal = vec3(0.0, 0.0, 1.0);
+// the pixel's own receiver point (receiver_here): found along the pixel's own ray, the raster's (camera.glsl), at its
+// drawn sample's distance, so it lies on its surface
+bool receiver_set = false;
+vec3 receiver_point = vec3(0.0);
 
-// where a ray toward a light starts from p (normal n): the eye (from_eye); off the pixel's exact point by its
-// position's floating-point error alone (offset_ray, along its triangle's normal); else off the surface by ray_lift,
-// a point found from the inputs' distance alone, which may lie off its surface
+void receiver_here(vec3 p)
+{
+    receiver_set = true;
+    receiver_point = p;
+}
+
+// where a ray toward a light starts from p (normal n: the geometric one): the eye (from_eye); off the pixel's own
+// receiver point by its position's floating-point error alone (offset_ray, on the side the eye sees); off a traced
+// hit's point by ray_lift
 vec3 ray_origin(vec3 p, vec3 n)
 {
     if (from_eye)
         return pass.camera[0].xyz;
-    if (receiver_exact && all(equal(p, receiver_point)))
-        return offset_ray(p, receiver_normal);
+    if (receiver_set && all(equal(p, receiver_point)))
+        return offset_ray(p, dot(n, pass.camera[0].xyz - p) < 0.0 ? -n : n);
     return p + n * ray_lift(p);
 }
 
@@ -450,63 +457,6 @@ float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uin
 float visible(vec3 origin, vec3 d, float t_max, int receiver)
 {
     return visible_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
-}
-
-// the pixel's receiver point made exact (receiver_exact, ray_origin's): where the pixel's own ray (pixel_ray, from
-// the eye) first meets the scene as the shadow rays see it (their mask and alpha tests), where that is the receiver's
-// own surface (its instance, the inputs' owner word: the structure's 0), the point from the hit triangle's corners
-// and its barycentrics (Waechter and Binder's exact hit point), its normal the triangle's, turned to the eye. The
-// inputs' distance alone puts the point on the pixel's ray at the distance of the drawn sample, which lies elsewhere
-// in the pixel and is drawn with the frame's jitter: at a grazing floor that point lies below the floor by up to a
-// couple of the lighting's pixels, and every ray from it meets the floor itself (b30's bunker: its floor dark but
-// for single bright pixels on some frames of the jitter, lit on others). The surface's own point needs no lift. p is
-// left as it was where the ray meets another surface first (an edge, a surface not in the scene) or the weapon's
-// pixel (its rays from the eye)
-void surface_exact(ivec2 pixel, uvec4 words, inout vec3 p)
-{
-    receiver_exact = false;
-    if ((words.y & INPUT_PRESENT) == 0u || first_person(words.w))
-        return;
-    vec3 eye = pass.camera[0].xyz, dir = pixel_ray(pixel, words.w);
-    vec2 cone = vec2(0.0, pixel_angle());
-    rayQueryEXT q;
-    // (unbounded: the first surface the pixel's ray meets, whatever the inputs' distance)
-    rayQueryInitializeEXT(q, scene, 0u, MASK_SHADOW, eye, 0.0, dir, uintBitsToFloat(0x7f7fffffu));
-    while (rayQueryProceedEXT(q))
-        if (alpha_passes(q, dir, cone))
-            rayQueryConfirmIntersectionEXT(q);
-    // (the receiver's own surface: its instance, and at the drawn sample's distance as the reprojection finds a
-    // surface the same (within 3%): a nearer surface of the same instance that the pre-pass did not draw there (a
-    // level's glass, its sky's shell) is not the receiver)
-    float drawn = uintBitsToFloat(words.z);
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
-        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != int(words.w) ||
-        abs(rayQueryGetIntersectionTEXT(q, true) - drawn) > 0.03 * drawn)
-        return;
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
-    uint record = mesh << 2;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
-    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
-    // (its positions after its triangles' materials: alpha_passes's)
-    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
-    vec3 corner[3];
-    for (int k = 0; k < 3; k++)
-    {
-        uint where = positions + table.words[corners + uint(k)] * 3u;
-        corner[k] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
-            uintBitsToFloat(table.words[where + 2u]), 1.0);
-    }
-    vec3 g = cross(corner[1] - corner[0], corner[2] - corner[0]);
-    if (!(dot(g, g) > 0.0))
-        return;
-    g = normalize(g);
-    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
-    receiver_point = corner[0] + (corner[1] - corner[0]) * b.x + (corner[2] - corner[0]) * b.y;
-    receiver_normal = dot(g, dir) > 0.0 ? -g : g;
-    receiver_exact = true;
-    p = receiver_point;
 }
 
 // a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map: strata stay strata)
@@ -1321,12 +1271,10 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
     // before; its distance from the eye then: carried)
     bool weapon = first_person(owner);
     vec3 w = p - (weapon ? pass.camera[0].xyz : pass.previous[0].xyz);
-    vec3 pf = weapon ? pass.camera[1].xyz : pass.previous[1].xyz;
-    float s = weapon ? tangents(owner, pass.camera[2].w) : 1.0;
-    vec3 pr = (weapon ? pass.camera[2].xyz : pass.previous[2].xyz) * s;
-    vec3 pu = (weapon ? pass.camera[3].xyz : pass.previous[3].xyz) * s;
-    float along = dot(w, pf) / dot(pf, pf);
-    vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
+    float along;
+    vec2 was = weapon ? camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, w,
+        tangents(owner, pass.camera[2].w), along) :
+        camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, w, 1.0, along);
     vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
     vec2 at = plow + (was + 1.0) * 0.5 * (phigh - plow);
     if (!(along > 0.0 && all(greaterThanEqual(at, plow)) && all(lessThan(at, phigh))))
@@ -1454,7 +1402,8 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
         abs(rayQueryGetIntersectionTEXT(q, true) - distance) > distance * 0.01 + 0.02)
         return;
     Material m = material_hit(q, origin, d, pixel_ray(pixel + ivec2(1, 0), words.w),
-        pixel_ray(pixel + ivec2(0, 1), words.w), normalize(pass.camera[1].xyz), pass.owners.y);
+        pixel_ray(pixel + ivec2(0, 1), words.w),
+        normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), pass.owners.y);
     if (!m.known)
         return;
     guide_diffuse_albedo = vec4(m.diffuse, 1.0);

@@ -487,6 +487,13 @@ static struct
 	none, the pre-pass's depth cleared as before) */
 	uint32_t primed_depth;
 	int primed_logged;
+	/* (HALO_LT_E1: the pre-pass's draws' screen conversion, the last one's
+	(the window's: c[-38], c[-37], the uniforms' viewport scale and offset,
+	which has the jitter, and screen offset, and the viewport), which the
+	light pass's camera is made the raster's by (xgpu_vulkan_lt_drawn)) */
+	int drawn_set;
+	float drawn_conversion[2][4], drawn_scale[4], drawn_offset[4], drawn_screen_offset;
+	int32_t drawn_viewport[4];
 } prepass;
 
 /* a draw's kind in the material pass (its uniforms' material[2], the
@@ -3520,6 +3527,15 @@ static void draw_input(const struct draw_input *input)
 		int model = MATERIAL_TAGGED() && (MATERIAL_KIND() == MATERIAL_KIND_MODEL ||
 			MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON);
 
+		/* (where the draw puts the picture: the light pass's camera's, at
+		the END) */
+		memcpy(prepass.drawn_conversion, stream.constants[SCREEN_CONVERSION], sizeof(prepass.drawn_conversion));
+		memcpy(prepass.drawn_scale, stream.uniforms.viewport_scale, sizeof(prepass.drawn_scale));
+		memcpy(prepass.drawn_offset, stream.uniforms.viewport_offset, sizeof(prepass.drawn_offset));
+		prepass.drawn_screen_offset = stream.uniforms.screen_offset;
+		memcpy(prepass.drawn_viewport, stream.dynamic.viewport, sizeof(prepass.drawn_viewport));
+		prepass.drawn_set = 1;
+
 		/* (the material draws in the twins' place: a surface's lightmap pass
 		none, its material draw its inputs; a model's material draw alone) */
 		if (material.replaces && MATERIAL_TAGGED() && MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP)
@@ -6354,6 +6370,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		prepass.width = target->width;
 		prepass.height = target->height;
 		prepass.active = 1;
+		prepass.drawn_set = 0;
 		material.composed = material.owned = 0;
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END) */
@@ -6401,6 +6418,20 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		struct xgpu_world_ao_pass uniforms = record->pass;
 		uint32_t width = (prepass.width + (uint32_t)scale - 1) / (uint32_t)scale;
 		uint32_t height = (prepass.height + (uint32_t)scale - 1) / (uint32_t)scale;
+		/* (HALO_LT_E1: the light pass's cameras the raster's, this frame's
+		by its draws' conversion, the frame before's by that frame's: each
+		pixel's ray the one its drawn sample was found along. No draw, no
+		pixel with a surface: the cameras as given) */
+		struct xgpu_world_ao_pass lt_pass = record->pass;
+
+		if (prepass.drawn_set)
+		{
+			float drawn[4];
+
+			xgpu_vulkan_lt_drawn(corners, (const float (*)[4])prepass.drawn_conversion, prepass.drawn_scale,
+				prepass.drawn_offset, prepass.drawn_screen_offset, prepass.drawn_viewport, drawn);
+			xgpu_vulkan_lt_drawn_pass(&lt_pass, drawn);
+		}
 
 		/* (the last pass's occlusion kept as the history, this one's drawn
 		into the other: two in turn) */
@@ -6475,7 +6506,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					no_lights = calloc(1, DYNAMIC_LIGHTS_CELLS_SIZE);
 				cells = no_lights;
 			}
-			if (!xgpu_vulkan_lt_draw(prepass.inputs, &record->pass, cells, &lights_block))
+			if (!xgpu_vulkan_lt_draw(prepass.inputs, xgpu_vulkan_lt_mode() ? &lt_pass : &record->pass, cells,
+				&lights_block))
 				xgpu_vulkan_rt_bounce_draw(prepass.inputs, &record->pass);
 		}
 		/* (the surfaces' walk, played next, from the pre-pass's depth) */
@@ -6507,7 +6539,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			whose setting turns multisampling off (d3d8_device.c's
 			anti_aliasing_read)) */
 			else if (color && color->image && !(stream.samples > 1 && color->multisampled))
-				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &record->pass,
+				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &lt_pass,
 					prepass.inputs);
 			/* (M7: the light is this frame's, drawn above with its pipelines
 			waited for (xgpu_vulkan_lt_draw), so the compose has it from the
