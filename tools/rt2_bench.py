@@ -30,7 +30,9 @@ changed and its frames drawn again by the replay in seconds, with numbers, witho
         bounce_hold, footprint, grad_before / grad_now / grad_change (the stochastic gradient's inputs about the
         pixel), lit_before / lit_now / lit_change (the deterministic half's), relit, cap, mean_luminance; and each
         --region's means and the shares of its pixels found, disoccluded, cut by the gradients, by the sample, held
-        by the bounce, moving, relit
+        by the bounce, moving, relit. guide_<name> (any of the light pass's guides, xgpu_vulkan_lt.h's: direct_diffuse,
+        diffuse_albedo, specular_albedo, emission, ...): that guide's raw texels, a picture per channel
+        (view_guide_<name>_<r|g|b|a>.png), instead of the denoiser's internals
 
     python3 tools/rt2_bench.py reference|terms|triage --moment a50_shields --build local/my-branch --region x,y,w,h
         [--classic NAME] [--plays 2000] [--term-plays 600]
@@ -931,6 +933,32 @@ def view_lines(box, label):
             "    mean:  " + ", ".join(f"{k} {number(mean.get(k))}" for k in VIEW_MEANS)]
 
 
+def view_guides(args, guides, folder, frame, out):
+    """view guide_<name>,...: each guide's raw texels at the frame (the replay's rt_view of that guide, its
+    HALO_LT_GUIDE_VIEW), a picture of each channel"""
+    env = [f"{k}={v}" for k, v in settings_from(args.settings, args.set).items()]
+    started = time.monotonic()
+    service = open_service(args.host, args.build, folder, env)
+    try:
+        for guide in guides:
+            request = {"cmd": "rt_view", "view": guide, "show": "r,g,b,a", "n": frame, "warm": args.warm, "last": 1,
+                       "inline": True, "compress": True, "scale": args.scale}
+            request.update({"hold": args.hold} if args.hold else {"count": args.count or 1})
+            reply = service.ask(request)
+            if not reply.get("ok"):
+                raise SystemExit(f"rt2_bench: {guide}: {reply.get('error', reply)}")
+            (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
+            for picture in reply["view"]["pictures"]:
+                path = out / f"view_{guide}_{picture['show']}.png"
+                path.write_bytes(base64.b64decode(picture["png_base64"]))
+                say(f"    {guide} {picture['show']}: {path} (white = {picture['scale']:.4g})")
+    finally:
+        service.close()
+    say(f"rt2_bench: the guides at frame {frame} in {time.monotonic() - started:.1f} s; the frame itself: "
+        f"{out / 'view_frame.png'}")
+    return 0
+
+
 def view(args):
     folder = f"{REMOTE}/{name_of(args)}"
     meta = meta_of(args.host, folder)
@@ -941,6 +969,11 @@ def view(args):
     out.mkdir(parents=True, exist_ok=True)
     regions = [float(v) for r in args.region for v in r.split(",")]
     shows = args.show or "cut_share,history,disocclusion,cut"
+    guides = [s for s in shows.split(",") if s.startswith("guide_")]
+    if guides:
+        if len(guides) != len(shows.split(",")):
+            raise SystemExit("rt2_bench: view: guide_<name> views alone, or the denoiser's alone")
+        return view_guides(args, guides, folder, frame, out)
     request = {"cmd": "rt_view", "view": "denoise", "show": shows, "n": frame, "warm": args.warm, "last": 1,
                "inline": True, "compress": True, "scale": args.scale}
     request.update({"hold": args.hold} if args.hold else {"count": args.count})
