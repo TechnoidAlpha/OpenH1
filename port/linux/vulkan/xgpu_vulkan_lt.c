@@ -1827,6 +1827,12 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			/* (its stable id, 20 bits of it: the radiance cache's light-id
 			hash, lt/indirect.glsl) */
 			t[7][0] = (float)((light->id[0] ^ light->id[1] * 0x9e3779b9u) & 0xFFFFFu);
+			/* (w: the instance of the object it is on, 0 none: its shadow
+			rays leave it out, as its owner (its top parent) is: a light on an
+			attached part (a burning wreck's flames) sits inside that part.
+			world_rt_owner's arithmetic on the handle, as the scene's
+			instances have it) */
+			t[7][3] = light->object != 0xffffffffu ? (float)((light->object & 0xFFFFu) + 1u) : 0.0f;
 		}
 		else
 		{
@@ -1857,6 +1863,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			lt_set(t[4], block->color[row][0], block->color[row][1], block->color[row][2], 0.0f);
 			/* (no id: its row's, for the cache's light-id hash) */
 			t[7][0] = (float)(0x80000u | (unsigned)row);
+			t[7][3] = 0.0f;
 			if (lt.kind_off[kind])
 				for (index = 0; index < 3; index++)
 					t[4][index] = 0.0f;
@@ -2784,8 +2791,9 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		}
 		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
 		/* (texel 7's z: 1 where the game placed the light on the
-		first-person weapon, lt/di.glsl's di_holders) */
-		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, lt.first_person[row] ? 1.0f : 0.0f, 0.0f);
+		first-person weapon, lt/di.glsl's di_holders; its w the instance
+		of the object it is on, lt/e1.frag's light_carrier) */
+		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, lt.first_person[row] ? 1.0f : 0.0f, t[7][3]);
 		keys[count] = id[1] ? LT_DI_KEY_LIGHT | ((uint64_t)(id[1] & 0xffffffu) << 32) | id[0] : LT_DI_KEY_ROW |
 			(uint64_t)row;
 		lt_di_disk_group(lt_di.groups[groups++], base + count, t);

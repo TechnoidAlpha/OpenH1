@@ -139,7 +139,7 @@ vec3 di_centre(int row, vec4 t0, int kind)
 vec3 di_ray_origin, di_ray_d;
 float di_ray_t;
 int di_ray_receiver;
-uint di_ray_owner, di_ray_mask;
+uint di_ray_owner, di_ray_carrier, di_ray_mask;
 
 // a row's light at p (n the geometric normal, shaded the bump-mapped one) for its point xi in [0, 1)^2, unshadowed:
 // its estimate where the point has density 1 over xi (a triangle's area-measure light by its area; a disk's light
@@ -156,6 +156,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     {
         di_ray_receiver = receiver;
         di_ray_owner = 0xffffffffu;
+        di_ray_carrier = 0xffffffffu;
         di_ray_mask = MASK_SHADOW;
         return tree_light(uint(row - DI_TREE_ROW), p, n, shaded, xi, di_ray_origin, di_ray_d, di_ray_t);
     }
@@ -165,6 +166,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     di_ray_origin = ray_origin(p, n);
     di_ray_receiver = receiver;
     di_ray_owner = 0xffffffffu;
+    di_ray_carrier = 0xffffffffu;
     di_ray_mask = MASK_SHADOW;
     if (t4.w < 0.0 || kind == DI_KIND_ENV)
         return vec3(0.0);
@@ -195,7 +197,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
         {
             di_ray_receiver = -1;
             if (mod(t2.w, 4.0) >= 2.0)
-                di_ray_owner = uint(floor(t2.w * 0.25));
+                di_ray_owner = di_ray_carrier = uint(floor(t2.w * 0.25));
         }
         // (the receiver's cosine and 1 / d^2 over its footprint, a hit's or the pixel's, the bump's shading by its
         // cosine's share: bounded near the emitter, no floor)
@@ -269,7 +271,9 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     if (di_viewers_flashlight(row, kind))
         di_ray_t = 0.0;
     di_ray_d = ray / max(length_to, 1.0e-6);
+    // (its top parent's instance and the one it is on: light_carrier's)
     di_ray_owner = uint(t5.x);
+    di_ray_carrier = uint(di_texel(row, 7).w);
     return t4.rgb * lit;
 }
 
@@ -278,7 +282,7 @@ float di_seen()
 {
     if (di_ray_t <= 0.0)
         return 1.0;
-    return visible_by(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_mask);
+    return visible_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier, di_ray_mask);
 }
 
 // ---------- the grid
