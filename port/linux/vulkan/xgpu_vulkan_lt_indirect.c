@@ -54,6 +54,7 @@ Render thread alone.
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt_indirect.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +186,12 @@ static struct
 	history), whether that one is had */
 	struct xgpu_vulkan_image *grid_e0, *grid_e1, *grids[2];
 	int grid_current, grid_valid, grid_said;
+	/* the window's fog as the game gave it (xgpu_vulkan_lt_fog_given: its
+	fog constants, its fogs' colours as 8-bit r, g, b and whether they were
+	seen yet), which the grid's layout integrates (lt/fog.glsl) */
+	float fog_constants[4][4];
+	uint32_t fog_colours[2];
+	int fog_colours_known, fog_said;
 	/* the denoisers' guides (xgpu_vulkan_lt.h; xgpu_vulkan_lt_indirect.h's
 	order: the bounce's, the reflections' direct and indirect), the ones
 	this frame drew */
@@ -913,14 +920,76 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 	return 1;
 }
 
+void xgpu_vulkan_lt_fog_given(const float constants[4][4])
+{
+	memcpy(indirect.fog_constants, constants, sizeof(indirect.fog_constants));
+}
+
+void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar)
+{
+	indirect.fog_colours[0] = atmospheric & 0xffffffu;
+	indirect.fog_colours[1] = planar & 0xffffffu;
+	indirect.fog_colours_known = 1;
+}
+
+/* the fog's twelve numbers as lt/fog.glsl's struct Fog holds them, from
+the window's fog constants (rasterizer_xbox.c's _rasterizer_window_fog:
+c0 the view's axis over the atmospheric range and -(start + the eye's
+distance along the axis) over it, c1 the plane's -n and d over the planar
+depth, c2 the axis over the planar distance, c3 the atmospheric density,
+the eye's planar share and the planar density, each clamped to [0, 1]) and
+the eye (the view's, the game's camera's place); all zero (no fog) where
+the constants hold no fog */
+static void indirect_fog(const float eye[3], float fog[3][4])
+{
+	const float (*c)[4] = (const float (*)[4])indirect.fog_constants;
+	float atmospheric = sqrtf(c[0][0] * c[0][0] + c[0][1] * c[0][1] + c[0][2] * c[0][2]);
+	float planar = sqrtf(c[1][0] * c[1][0] + c[1][1] * c[1][1] + c[1][2] * c[1][2]);
+	float distance = sqrtf(c[2][0] * c[2][0] + c[2][1] * c[2][1] + c[2][2] * c[2][2]);
+	float range, depth, along;
+	int axis;
+
+	memset(fog, 0, sizeof(float) * 12);
+	if (!(atmospheric > 0.0f) || !(planar > 0.0f) || !(distance > 0.0f) || (c[3][0] <= 0.0f && c[3][2] <= 0.0f))
+		return;
+	range = 1.0f / atmospheric;
+	depth = 1.0f / planar;
+	along = 0.0f;
+	for (axis = 0; axis < 3; axis++)
+	{
+		along += eye[axis] * c[0][axis] * range;
+		fog[0][axis] = -c[1][axis] * depth;
+	}
+	fog[0][3] = c[1][3] * depth;
+	fog[1][0] = -c[0][3] * range - along;
+	fog[1][1] = fog[1][0] + range;
+	fog[1][2] = c[3][0];
+	fog[1][3] = depth;
+	fog[2][0] = 1.0f / distance;
+	fog[2][1] = c[3][2];
+	fog[2][2] = (float)indirect.fog_colours[0];
+	fog[2][3] = (float)indirect.fog_colours[1];
+	if (!indirect.fog_colours_known && !indirect.fog_said)
+	{
+		indirect.fog_said = 1;
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: the fog's colours not given yet (the game's fog pass not "
+			"seen): the fog scatters no light until they are");
+	}
+}
+
 /* the light grid (INDIRECT_GRID, INDIRECT_GRID_COPY) drawn, and named in the
-occlusion's sets; reset: the counts start again */
+occlusion's sets; reset: the counts start again. Its layout (xgpu.h's
+XGPU_LT_GRID_*) is three times WIDTH wide here: beside each cell's e0 and
+e1, at x + 2 WIDTH, the fog's in-scattered light from the eye to the cell's
+middle and the transmittance there (lt/indirect.glsl's grid_fog); and the
+view row's texels INDIRECT_GRID_FOG to + 2 the window's fog (lt/fog.glsl's
+struct Fog), which the compose reads */
 static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	const float parameters[4][4], int reset)
 {
 	const uint32_t cells_high = XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH;
 	int32_t cells[4] = { 0, 0, XGPU_LT_GRID_WIDTH, (int32_t)cells_high };
-	int32_t laid[4] = { 0, 0, 2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS };
+	int32_t laid[4] = { 0, 0, 3 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS };
 	float counted[4][4];
 	int index;
 
@@ -931,7 +1000,7 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 		if (!indirect.grids[index])
 			indirect.grid_valid = 0;
 		indirect.grids[index] = indirect_image(indirect.grids[index], XGPU_VULKAN_FORMAT_RGBA32F,
-			2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
+			3 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
 	}
 	if (!indirect.grid_e0 || !indirect.grid_e1 || !indirect.grids[0] || !indirect.grids[1])
 	{
@@ -957,8 +1026,9 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 		int axis;
 
 		/* (the view row's corners the output's, which the surfaces' gl_FragCoord
-		counts, not the reduced lighting's) */
+		counts, not the reduced lighting's; the fog in the first three) */
 		memcpy(view, parameters, sizeof(view));
+		indirect_fog(frame->pass->camera[0], view);
 		for (axis = 0; axis < 4; axis++)
 			view[3][axis] = (float)(frame->output_corners ? frame->output_corners[axis] : frame->pass->corners[axis]);
 		indirect_pass(indirect.grids[indirect.grid_current ^ 1], laid, frame,
