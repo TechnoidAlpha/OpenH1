@@ -221,13 +221,6 @@ int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
 	return 0;
 }
 
-/* (no energy-class shaders here: every lamp at its plain emission) */
-int world_rt_source_energy(long shader)
-{
-	(void)shader;
-	return 0;
-}
-
 int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
 {
 	(void)shader;
