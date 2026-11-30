@@ -508,23 +508,45 @@ void world_rt_source_first_person_forget(void)
 {
 }
 
+/* (the stream as the renderer has it, in its order: each texture's slot
+and each material's evaluation once sent) */
+static unsigned char slot_sent[WORLD_RT_TEXTURES], eval_sent[WORLD_RT_MATERIALS];
+static int evals_sent;
+
 void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned long count)
 {
+	unsigned long index;
+
 	CHECK(count && count <= 8, "%lu textures", count);
 	memcpy(textures_sent, textures, count * sizeof(*textures));
 	textures_count = count;
 	textures_sendings++;
+	for (index = 0; index < count; index++)
+		if (textures[index].slot < WORLD_RT_TEXTURES)
+			slot_sent[textures[index].slot] = 1;
 }
 
-/* (the engine's material evaluation, ~/dev/rt2-material-pass.md: no shader
-of these meshes' has one; nothing sent) */
+/* (the engine's material evaluation, ~/dev/rt2-material-pass.md: with
+eval_on, every shader's, its base map bitmap 200 and its second map its
+own, 1000 plus the shader; without, no shader of these meshes' has one,
+nothing sent) */
+static int eval_on;
+
 int world_rt_source_material_eval(long shader, short permutation, int as_model, struct world_rt_source_eval *eval)
 {
-	(void)shader;
+	int map;
+
 	(void)permutation;
 	(void)as_model;
 	memset(eval, 0, sizeof(*eval));
-	return 0;
+	if (!eval_on)
+		return 0;
+	eval->record.class_bits = 1;
+	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+		eval->maps[map].bitmap = -1;
+	eval->maps[0].bitmap = 200;
+	eval->maps[1].bitmap = 1000 + shader;
+	return 1;
 }
 
 int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame)
@@ -540,28 +562,55 @@ double world_rt_source_game_time(void)
 	return 0.0;
 }
 
+/* (with eval_on, shader n's definition at shader_tags[n]) */
+static char shader_tags[256];
+
 void const *world_rt_source_shader_address(long shader)
 {
-	(void)shader;
-	return NULL;
+	return eval_on && shader >= 0 && shader < 256 ? (void const *)&shader_tags[shader] : NULL;
 }
 
 long world_rt_source_shader_index(void const *address)
 {
-	(void)address;
-	return -1;
+	char const *tag = address;
+
+	return eval_on && tag >= shader_tags && tag < shader_tags + 256 ? (long)(tag - shader_tags) : -1;
 }
 
 void world_rt_source_material_of_shader(long shader, struct world_rt_source_material *material)
 {
+	int map;
+
 	memset(material, 0, sizeof(*material));
+	for (map = 0; map < WORLD_RT_MAPS; map++)
+		material->maps[map].bitmap = -1;
 	material->shader = shader;
 }
 
+/* (each evaluation's textures' slots in the stream before it) */
 void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
 {
-	(void)evals;
-	(void)count;
+	unsigned long index;
+	int map;
+
+	for (index = 0; index < count; index++)
+	{
+		CHECK(evals[index].index < WORLD_RT_MATERIALS, "an evaluation's index %u", evals[index].index);
+		for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+			CHECK(!evals[index].slots[map] || (evals[index].slots[map] < WORLD_RT_TEXTURES &&
+				slot_sent[evals[index].slots[map]]), "material %u's map %d (slot %u) sent after its evaluation",
+				evals[index].index, map, evals[index].slots[map]);
+		eval_sent[evals[index].index] = 1;
+		evals_sent++;
+	}
+}
+
+/* a draw naming material (world_rt_material_of's, plus one; 0 none): the
+renderer has its evaluation by then */
+static void drawn_with(unsigned long material)
+{
+	CHECK(material && material <= WORLD_RT_MATERIALS && eval_sent[material - 1],
+		"a draw names material %lu before its evaluation is sent", material);
 }
 
 void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count)
@@ -912,6 +961,40 @@ static void permutation_case(void)
 	CHECK(instance_count == 2 && instances[1].mesh == meshes[1].id, "back up: %u", instances[1].mesh);
 }
 
+/* the material pass's records before the draws naming them, from the
+stream's first frame: a material the scene's meshes made is sent with its
+frame, before its draws; one a draw makes (a shader none of the meshes
+has, first drawn in the middle of a frame) is sent before that draw, its
+textures' slots before it, never with the next frame's */
+static void order_case(void)
+{
+	unsigned long material;
+
+	render_on = eval_on = 1;
+	/* (the first frame: the collision mesh alone, no material yet, so no
+	draw is named) */
+	world_rt_frame(1);
+	CHECK(!world_rt_material_pass_on() && world_rt_material_of(&shader_tags[100], 0) == 0 && evals_sent == 0,
+		"the first frame: %d evaluations", evals_sent);
+	/* (the next: the render mesh's two, sent with the frame, before its draws) */
+	world_rt_frame(2);
+	CHECK(world_rt_material_pass_on() && evals_sent == 2, "the render mesh's evaluations: %d", evals_sent);
+	material = world_rt_material_of(&shader_tags[100], 0);
+	CHECK(material == 1, "shader 100's material: %lu", material);
+	drawn_with(material);
+	/* (a shader none of the meshes has, drawn now: made, and sent before
+	the draw) */
+	material = world_rt_material_of(&shader_tags[150], 0);
+	CHECK(material == 3, "shader 150's material: %lu", material);
+	drawn_with(material);
+	drawn_with(world_rt_material_of_model(&shader_tags[150], 0));
+	CHECK(evals_sent == 4, "the draws' evaluations: %d", evals_sent);
+	/* (none sent again) */
+	world_rt_frame(3);
+	drawn_with(world_rt_material_of(&shader_tags[150], 0));
+	CHECK(evals_sent == 4, "sent again: %d", evals_sent);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -928,6 +1011,8 @@ int main(int argc, char **argv)
 		skin_case();
 	else if (!strcmp(name, "permutation"))
 		permutation_case();
+	else if (!strcmp(name, "order"))
+		order_case();
 	else
 		return 2;
 	return 0;

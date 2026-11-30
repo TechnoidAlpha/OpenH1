@@ -739,16 +739,45 @@ int world_rt_material_pass_on(void)
 
 static long world_rt_material(struct world_rt_source_material const *source, struct world_rt_source_map const *lightmap,
 	struct world_rt_material *made, int *new_one);
+static void world_rt_textures_frame(void);
+
+/* the evaluations made since last sent, sent now, their maps' textures'
+slots before them. A draw names its material only once the renderer has
+its record (the backend reads the material's class and maps at the draw),
+so a material made in the middle of a frame (a shader first drawn then: a
+stream's first frame has many) is sent before the draw that names it, not
+with the next frame's */
+static void world_rt_material_evals_send(void)
+{
+	if (!world_rt.eval_shaders || !world_rt.eval_count)
+		return;
+	world_rt_textures_frame();
+	halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
+	world_rt.eval_count = 0;
+}
+
+static unsigned long world_rt_material_found(void const *shader, short permutation, int as_model);
 
 /* a draw's material for the material pass: the first evaluated material of
 its shader (its definition's address) and permutation, plus one; made now
 where there is none (a shader drawn that none of the scene's meshes has:
-another region permutation's or level of detail's, its evaluation sent with
-the frame's, its record never a hit's); 0 where the shader has no
-evaluation (its class not one the evaluation has: none tried again this
-map, world_rt.unevaluated). as_model: an environment shader drawn on a
-model (rasterizer_xbox_models.c's one-pass draw), its own material */
+another region permutation's or level of detail's, its evaluation sent at
+once, before the draw naming it; its record never a hit's); 0 where the
+shader has no evaluation (its class not one the evaluation has: none tried
+again this map, world_rt.unevaluated). as_model: an environment shader
+drawn on a model (rasterizer_xbox_models.c's one-pass draw), its own
+material */
 static unsigned long world_rt_material_find(void const *shader, short permutation, int as_model)
+{
+	unsigned long material = world_rt_material_found(shader, permutation, as_model);
+
+	/* (its record, and any other not sent yet, before the draw naming it) */
+	if (material)
+		world_rt_material_evals_send();
+	return material;
+}
+
+static unsigned long world_rt_material_found(void const *shader, short permutation, int as_model)
 {
 	struct world_rt_source_material source;
 	struct world_rt_source_map none;
@@ -819,9 +848,7 @@ static void world_rt_material_evals_frame(void)
 
 	if (!world_rt.eval_shaders)
 		return;
-	if (world_rt.eval_count)
-		halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
-	world_rt.eval_count = 0;
+	world_rt_material_evals_send();
 	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
 	{
 		if (world_rt.eval_shaders[index] == -1)
