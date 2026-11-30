@@ -1368,6 +1368,11 @@ void main()
             // (control.z's 16: the guide at half resolution, the bounce's; 15 its texel as it is)
             vec4 t = texelFetch(history_image, (pass.control.z & 16) != 0 ? pixel / 2 : pixel, 0);
             int how = pass.control.z & 15;
+            // (the material check's: its alpha as grey (32), or its colour with an alpha of 1 (64))
+            if ((pass.control.z & 32) != 0)
+                t = vec4(t.aaa, 1.0);
+            else if ((pass.control.z & 64) != 0)
+                t.a = 1.0;
             result = how == 15 ? t : vec4(guide_shown(t, how), 1.0);
             return;
         }

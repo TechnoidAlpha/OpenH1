@@ -152,7 +152,10 @@ enum
 guide_shown), its texel at half the pixel's coordinates (the bounce's) */
 enum
 {
-	LT_SHOW_LIGHT, LT_SHOW_DISTANCE, LT_SHOW_RAW = 15, LT_SHOW_HALF = 16
+	LT_SHOW_LIGHT, LT_SHOW_DISTANCE, LT_SHOW_RAW = 15, LT_SHOW_HALF = 16,
+	/* (the material check's: its alpha shown as grey, or its colour with an
+	alpha of 1, the views' "drawn": lt/e1.frag's GUIDE_VIEW) */
+	LT_SHOW_ALPHA_GREY = 32, LT_SHOW_ALPHA_ONE = 64
 };
 /* the main draw's guides (xgpu_vulkan_lt.h): direct_diffuse, then the
 surfaces' own from the engine's material evaluation at each pixel's
@@ -908,6 +911,8 @@ static void lt_settings(void)
 		if (!strncmp(given, "material_classic", length) && length == 16)
 			lt.guide_view = XGPU_VULKAN_LT_GUIDES + 1;
 		lt.guide_show = alpha ? LT_SHOW_DISTANCE : LT_SHOW_LIGHT;
+		if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
+			lt.guide_show = alpha ? LT_SHOW_ALPHA_GREY : LT_SHOW_ALPHA_ONE;
 		if (lt.guide_view == XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE)
 			lt.guide_show |= LT_SHOW_HALF;
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: %s guide view "
@@ -3028,7 +3033,7 @@ static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao
 	if (!guide || (lt.guide_view < XGPU_VULKAN_LT_GUIDES && !(guides.valid & (1u << lt.guide_view))))
 		return;
 	view.control[3] = LT_FINAL | LT_GUIDE_VIEW;
-	view.control[2] = LT_SHOW_RAW | (lt.guide_show & LT_SHOW_HALF);
+	view.control[2] = LT_SHOW_RAW | (lt.guide_show & (LT_SHOW_HALF | LT_SHOW_ALPHA_GREY | LT_SHOW_ALPHA_ONE));
 	lt.guide_raw = lt_image(lt.guide_raw, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
 	if (lt.guide_raw)
 		lt_pass_draw(lt.guide_raw, rectangle, pass, &view, &lt.copy, inputs, guide, lt.previous, lt.guides, NULL);
