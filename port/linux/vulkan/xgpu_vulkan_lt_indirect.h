@@ -73,6 +73,14 @@ into images (XGPU_VULKAN_LT_INDIRECT_GUIDES of them, NULL none); valid's bit
 k: images[k] is this frame's */
 #define XGPU_VULKAN_LT_INDIRECT_GUIDES 3
 void xgpu_vulkan_lt_indirect_guides(struct xgpu_vulkan_image **images, uint32_t *valid);
+/* forward glass's reflections (lt/indirect.glsl's GLASS): whether this
+frame's pass is had for them, and a glass draw's layer's mirror rays (layer:
+RGBA32Uint, xgpu_spirv.c's glass layer's words) traced into into (RGBA16F:
+rgb the radiance, a the hits' share) over rectangle (the window's corners);
+0 where they cannot be */
+int xgpu_vulkan_lt_indirect_glass_ready(void);
+int xgpu_vulkan_lt_indirect_glass(struct xgpu_vulkan_image *layer, struct xgpu_vulkan_image *into,
+	const int32_t rectangle[4]);
 /* this frame's reflections' noisy radiance (their rays: rgb, a the hit's
 distance, less than 0 none) and their hits' share (counted), for the
 denoiser; NULL where they are not drawn */

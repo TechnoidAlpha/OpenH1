@@ -60,6 +60,8 @@
 #define CACHE_ON 4194304
 // (with SPECULAR_RAY, checking: the lights' shine alone, no ray (HALO_LT_SHINE_VIEW=1))
 #define SHINE_ONLY 16777216
+// (with SPECULAR_RAY: the glass layer's mirror rays in place of the guides' lobes: specular_main's GLASS)
+#define GLASS 256
 // (with BOUNCE: its history too, the second output)
 #define BOUNCE_HISTORY 8388608
 // the radiance cache's update paths and its clearing (lt/indirect_cache.glsl)
@@ -879,49 +881,77 @@ vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 // lobe))
 vec4 guide_specular_direct = vec4(0.0), guide_specular_indirect = vec4(0.0);
 
+// GLASS (at a forward glass draw, xgpu_vulkan_lt_indirect_glass): the reflection of the glass drawn at the pixel,
+// from its own surface. The glass's layer (bound at guides: xgpu_spirv.c's glass_layer_words) holds its world point
+// (xyz, float bits; all 0 no glass) and the very vector Halo looks its reflection's cube map up by (w, octahedral: its
+// bump map's ripples in it), so the ray is the one the glass reflects along, a mirror's (roughness 0:
+// shader_transparent_glass has no highlight, ~/dev/rt2-material-pass.md's rule): one ray, the same each frame, its
+// hit lit as the opaque reflections' are (the loop below, one call site), faded at the reach as theirs. Out: rgb the
+// radiance (linear), a the hit's share (the opaque reflections' coverage: 1 a hit, to 0 at the reach, 0 a miss),
+// which the glass's reflection stage takes as it takes the pass's (xgpu_spirv.c's lt_reflection_texel): its cube
+// map where the ray leaves the scene; Halo's mask, tint and Fresnel (the tag's perpendicular and parallel colours)
+// after it, as classic
 vec4 specular_main(ivec2 pixel)
 {
     vec3 p, n, shaded;
     uint owner;
-    if (!surface_at(pixel, p, n, shaded, owner))
-        return vec4(0.0, 0.0, 0.0, -1.0);
-    uint material = texelFetch(guides, pixel, 0).z;
-    // (the structure's and the pre-pass's models' alike: each reads the pass's reflection at its own pixel, as it
-    // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced, the first-person weapon among them; a model
-    // the pre-pass did not draw (a forward receiver: a blended pass) traces its own mirror ray)
-    if (((material >> 24) & 255u) == 0u)
-        return vec4(0.0, 0.0, 0.0, -1.0);
-    uint byte = (material >> 16) & 255u;
-    vec3 v = normalize(pass.camera[0].xyz - p), normal = dot(shaded, v) > 0.0 ? shaded : n;
-    // (only where the surface has a specular lobe. The first-person weapon is not in the scene, so the eye's ray finds
-    // the world behind it, not the weapon: its lobe is its guides' (the cube flag above), its strength the material
-    // pass's specular albedo, which the compose applies, M3)
-    float derived = -1.0;
-    if (!first_person(owner) && !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
-        return vec4(0.0, 0.0, 0.0, -1.0);
-    // (the roughness: the guides' (the material pass's: its .orm.png's, else its shader's data's, the bump's spread
-    // in), else its shader's data's at the hit (the same functions), else none known: no lobe, 1)
-    float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
-    uint hs = seed(pixel, 17u);
-    // (the lobe widened by how much the shaded normal turns within the pixel (its neighbours' in the guides): a bump
-    // map finer than a far pixel, grazing sand, gave a sun's highlight pixel by pixel that crawled as the eye moved, a
-    // hatch; the normal's variance there added to alpha^2, Kaplanyan et al.'s specular antialiasing, at most 0.18)
-    float alpha2 = roughness * roughness * roughness * roughness;
+    bool glass = (pass.control.w & GLASS) != 0;
+    vec3 glass_ray = vec3(0.0);
+    if (glass)
     {
-        vec3 nx = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(1, 0), pass.corners.zw - 1), 0).x));
-        vec3 ny = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(0, 1), pass.corners.zw - 1), 0).x));
-        vec3 dx = dot(nx, nx) > 0.5 ? nx - normal : vec3(0.0), dy = dot(ny, ny) > 0.5 ? ny - normal : vec3(0.0);
-        // (the bump map's own spread within the pixel, Toksvig's, is in the roughness already: lt/material.glsl's
-        // environment_roughness; no more than 0.5)
-        alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
+        uvec4 words = texelFetch(guides, pixel, 0);
+        if (words.x == 0u && words.y == 0u && words.z == 0u)
+            return vec4(0.0);
+        p = uintBitsToFloat(words.xyz);
+        glass_ray = unfold(unpackSnorm2x16(words.w));
+        // (the ray off the glass along itself: the glass is not in the scene, what is behind it is)
+        n = glass_ray;
+        owner = 0u;
     }
-    float alpha = max(sqrt(alpha2), 1.0e-3);
-    vec3 shine = direct_specular(p, n, normal, v, alpha, int(owner), pixel, hs);
-    guide_specular_direct = vec4(shine, 1.0);
-    guide_specular_indirect = vec4(0.0, 0.0, 0.0, GUIDE_FAR);
-    // (a rough lobe: no ray, the cube map for the scene (a miss) and the lights' shine)
-    if (roughness > ROUGH_TRACED || (pass.control.w & SHINE_ONLY) != 0)
-        return vec4(shine, 0.0);
+    else if (!surface_at(pixel, p, n, shaded, owner))
+        return vec4(0.0, 0.0, 0.0, -1.0);
+    vec3 v = normalize(pass.camera[0].xyz - p), normal = n, shine = vec3(0.0);
+    float roughness = 0.0, alpha = 1.0e-3;
+    if (!glass)
+    {
+        uint material = texelFetch(guides, pixel, 0).z;
+        // (the structure's and the pre-pass's models' alike: each reads the pass's reflection at its own pixel, as it
+        // reads its diffuse light there, xgpu_spirv.c's lt_reflection_traced, the first-person weapon among them; a model
+        // the pre-pass did not draw (a forward receiver: a blended pass) traces its own mirror ray)
+        if (((material >> 24) & 255u) == 0u)
+            return vec4(0.0, 0.0, 0.0, -1.0);
+        uint byte = (material >> 16) & 255u;
+        normal = dot(shaded, v) > 0.0 ? shaded : n;
+        // (only where the surface has a specular lobe. The first-person weapon is not in the scene, so the eye's ray finds
+        // the world behind it, not the weapon: its lobe is its guides' (the cube flag above), its strength the material
+        // pass's specular albedo, which the compose applies, M3)
+        float derived = -1.0;
+        if (!first_person(owner) && !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
+            return vec4(0.0, 0.0, 0.0, -1.0);
+        // (the roughness: the guides' (the material pass's: its .orm.png's, else its shader's data's, the bump's spread
+        // in), else its shader's data's at the hit (the same functions), else none known: no lobe, 1)
+        roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
+        uint hs = seed(pixel, 17u);
+        // (the lobe widened by how much the shaded normal turns within the pixel (its neighbours' in the guides): a bump
+        // map finer than a far pixel, grazing sand, gave a sun's highlight pixel by pixel that crawled as the eye moved, a
+        // hatch; the normal's variance there added to alpha^2, Kaplanyan et al.'s specular antialiasing, at most 0.18)
+        float alpha2 = roughness * roughness * roughness * roughness;
+        {
+            vec3 nx = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(1, 0), pass.corners.zw - 1), 0).x));
+            vec3 ny = unfold(unpackSnorm2x16(texelFetch(guides, min(pixel + ivec2(0, 1), pass.corners.zw - 1), 0).x));
+            vec3 dx = dot(nx, nx) > 0.5 ? nx - normal : vec3(0.0), dy = dot(ny, ny) > 0.5 ? ny - normal : vec3(0.0);
+            // (the bump map's own spread within the pixel, Toksvig's, is in the roughness already: lt/material.glsl's
+            // environment_roughness; no more than 0.5)
+            alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
+        }
+        alpha = max(sqrt(alpha2), 1.0e-3);
+        shine = direct_specular(p, n, normal, v, alpha, int(owner), pixel, hs);
+        guide_specular_direct = vec4(shine, 1.0);
+        guide_specular_indirect = vec4(0.0, 0.0, 0.0, GUIDE_FAR);
+        // (a rough lobe: no ray, the cube map for the scene (a miss) and the lights' shine)
+        if (roughness > ROUGH_TRACED || (pass.control.w & SHINE_ONLY) != 0)
+            return vec4(shine, 0.0);
+    }
     // (a surface this smooth, Halo's own without a roughness map among them: its mirror ray, the same each frame,
     // no noise; its texture's level prefilters the hit)
     // (BOUNCE_FIRST rays where the history starts again, the bounce's rule: a sampled lobe's first frame as good as
@@ -929,10 +959,10 @@ vec4 specular_main(ivec2 pixel)
     // (lit live: every reflection its mirror ray, its texture's level prefiltering the hit, as Halo's own cube maps
     // are a mirror lookup of a prefiltered map: a lobe sampled a ray a frame over the live sun's and sky's hits, light
     // against shade, flickered past the denoiser (Blood Gulch's metal walls: 2.4% temporal against 0.7% mirrored))
-    bool mirror = roughness <= MIRROR_ROUGHNESS || real_sky();
+    bool mirror = glass || roughness <= MIRROR_ROUGHNESS || real_sky();
     int rays = !mirror && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0;
     vec3 origin = ray_origin(p, n), sum = vec3(0.0);
-    float distance = 0.0;
+    float distance = 0.0, share = 0.0;
     uint h = seed(pixel, 13u);
     // (the rays' cone: the pixel's footprint, widening as the pixel's own cone (a flat mirror's reflection of it) and
     // by the lobe each ray stands for: GGX's reflected directions spread about 2 alpha either side of the mirror's
@@ -941,7 +971,7 @@ vec4 specular_main(ivec2 pixel)
     vec2 cone = vec2(pixel_wide(p), pixel_angle() + cone_spread(3.14159265 * 4.0 * alpha * alpha / float(rays)));
     for (int k = 0; k < rays; k++)
     {
-        vec3 l = mirror ? reflect(-v, normal) : reflect(-v, ggx_visible_normal(v, normal,
+        vec3 l = glass ? glass_ray : mirror ? reflect(-v, normal) : reflect(-v, ggx_visible_normal(v, normal,
             max(roughness * roughness, 1.0e-3), stratified(pixel, 9.0 + 17.0 * float(k))));
         if (dot(l, n) <= 0.0)
             l = reflect(-v, normal);
@@ -955,10 +985,14 @@ vec4 specular_main(ivec2 pixel)
         vec3 radiance = reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
         if (any(isnan(radiance)) || any(isinf(radiance)))
             radiance = vec3(0.0);
-        sum += radiance * (1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t));
+        float fade = 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t);
+        sum += radiance * fade;
+        share += fade;
         distance += hit.t;
         hits++;
     }
+    if (glass)
+        return vec4(sum, share);
     // (the hits' radiance and distance their means: the coverage's count, SPEC_HISTORY, keeps the misses' share; a 0
     // where none met the scene)
     if (hits > 0)

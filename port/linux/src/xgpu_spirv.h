@@ -296,6 +296,17 @@ struct xgpu_spirv_options
 	(xgpu_spirv_vertex_world_position), for a pixel shader that traces its
 	reflection (xgpu_shader.h's rt_reflection) */
 	BOOL world_position_input;
+	/* ... or, where neither does (glass on an object, its vertices in its
+	nodes' frames), the point the program projects (the game's projection
+	rows take the world point: xgpu_vertex_program_depth_rows' operand) */
+	BOOL world_position_projected;
+	/* forward glass with the ray-traced lighting (xgpu.h's
+	XGPU_RT_REFLECTION_DYNAMIC_MIRROR): its layer's variant, drawn before the glass
+	itself, whose colour is the glass's surface at the pixel for its own
+	mirror ray (port/linux/vulkan/lt/indirect.glsl's GLASS): RGBA32Uint, xyz
+	its world point's float bits, w the reflection's vector (the one texture
+	3 is looked up by) octahedral, packSnorm2x16 */
+	BOOL glass_layer;
 	/* the ray-traced lighting's light grid (xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID):
 	the draw's vertex program lights its diffuse colour (v0) by the game's
 	model lighting (xgpu_spirv_vertex_light), so the light grid's light is
@@ -555,6 +566,11 @@ RGBA32F image, a 1x1 of zeros where there is none: no light, nothing lit
 live), read by the draws XGPU_DYNAMIC_LIGHTS_GRID lights and the forward
 receivers (xgpu_spirv.c's lt_grid_light) */
 #define XGPU_SPIRV_BINDING_LT_GRID 12
+/* forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_DYNAMIC_MIRROR): the
+glass draw's layer's mirror rays at each pixel (lt/indirect.glsl's GLASS:
+RGBA16F, rgb the radiance, a the hits' share), traced just before the
+draw; a 1x1 of zeros where none is (the cube map) */
+#define XGPU_SPIRV_BINDING_LT_GLASS 13
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8
 #define XGPU_SPIRV_LT_SUN_ROW 128
 #define XGPU_SPIRV_LT_SUNS 8

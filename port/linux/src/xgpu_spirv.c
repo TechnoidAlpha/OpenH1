@@ -2108,9 +2108,11 @@ BOOL xgpu_spirv_vertex_shader(const struct xgpu_vertex_program *program, unsigne
 	unsigned int one = 0;
 	int slot;
 	/* reversed depth: the point and the projection's rows its depth is the
-	dot products of (xgpu_vertex_program_depth_rows) */
+	dot products of (xgpu_vertex_program_depth_rows); the point, the world
+	position where it is handed on (world_position_projected) */
 	unsigned long depth_z = 0, depth_w = 0;
-	BOOL depth_rows = options->reversed_depth && xgpu_vertex_program_depth_rows(program, &depth_z, &depth_w);
+	BOOL depth_rows = (options->reversed_depth || options->world_position_projected) &&
+		xgpu_vertex_program_depth_rows(program, &depth_z, &depth_w);
 	unsigned int depth_point = 0, depth_z_row = 0, depth_w_row = 0;
 	/* (display.temporal_aa: the positions this frame and the frame before,
 	as the screen's conversion has them; none with views) */
@@ -2150,7 +2152,7 @@ BOOL xgpu_spirv_vertex_shader(const struct xgpu_vertex_program *program, unsigne
 	fog_out = interface_variable(&m, m.t_float, STORAGE_OUTPUT, XGPU_SPIRV_LOCATION_FOG, "xFog");
 	if (lighting)
 		world_normal_out = interface_variable(&m, m.t_v4, STORAGE_OUTPUT, XGPU_SPIRV_LOCATION_WORLD_NORMAL, "xWorldNormal");
-	if (lighting_position(lighting) || options->world_position_input)
+	if (lighting_position(lighting) || options->world_position_input || options->world_position_projected)
 		world_position_out = interface_variable(&m, m.t_v3, STORAGE_OUTPUT, XGPU_SPIRV_LOCATION_WORLD_POSITION, "xWorldPosition");
 	if (environment)
 	{
@@ -2294,6 +2296,10 @@ BOOL xgpu_spirv_vertex_shader(const struct xgpu_vertex_program *program, unsigne
 		}
 	}
 
+	/* (forward glass on an object: the point the program projects, the
+	world's: xgpu_spirv_options' world_position_projected) */
+	if (options->world_position_projected && !world_position)
+		world_position = depth_point ? xyz(&m, depth_point) : constant_splat(&m, 3, 0.0f);
 	if (motion)
 	{
 		store(&m, motion_current_out, motion_screen(&m, clip_captured, clip_position, state.position));
@@ -2542,6 +2548,10 @@ struct pixel_state
 	unsigned int lt_live, lt_open;
 	/* the ray-traced lighting's light grid (lt_grid_declare: 0 none) */
 	unsigned int lt_grid;
+	/* forward glass (XGPU_RT_REFLECTION_DYNAMIC_MIRROR): its own reflections' image
+	(lt_glass_declare: 0 none), and, its layer's variant (xgpu_spirv_options'
+	glass_layer), the vector texture 3 is looked up by (0 none yet) */
+	unsigned int lt_glass, glass_ray;
 };
 
 /* display.rt_bounce (below) */
@@ -2562,6 +2572,9 @@ static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *st
 static BOOL lt_reflection_traced(const struct pixel_state *state);
 static BOOL lt_reflection_pass_model(const struct pixel_state *state);
 static BOOL lt_reflection_inline(const struct pixel_state *state);
+static BOOL lt_glass(const struct pixel_state *state);
+static unsigned int lt_octahedral(struct module *m, unsigned int n);
+static unsigned int glass_layer_words(struct module *m, struct pixel_state *state);
 static void lt_table_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_forward_skips(struct module *m, struct pixel_state *state, unsigned int light);
 static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
@@ -3003,6 +3016,10 @@ static void texture_stage(struct module *m, struct pixel_state *state, int stage
 			state->t[stage] = material_reflection(m, state, xt);
 		else
 			state->t[stage] = sample(m, state, stage, xt);
+		/* (forward glass's layer: the vector it reflects along, its own
+		mirror ray's: glass_layer_words) */
+		if (stage == 3 && state->options->glass_layer)
+			state->glass_ray = xyz(m, xt);
 		/* (display.rt_reflections: the reflection's texel traced along the
 		same vector) */
 		if (stage == 3 && lt_reflection_inline(state))
@@ -3112,6 +3129,10 @@ static void texture_stage(struct module *m, struct pixel_state *state, int stage
 		r = fsub(m, 3, fdiv(m, 3, fscale(m, 3, fscale(m, 3, n, constant_float(m, 2.0f)), fdot(m, n, e)),
 			splat(m, 3, fmax_scalar(m, 1, fdot(m, n, n), (float)1.0e-20))), e);
 		state->t[stage] = sample(m, state, stage, vec4_of(m, r, one));
+		/* (forward glass's layer: the bump map's reflection, its own mirror
+		ray's: glass_layer_words) */
+		if (stage == 3 && state->options->glass_layer)
+			state->glass_ray = r;
 		/* (display.rt_reflections: the reflection's texel traced along the
 		bump map's reflection) */
 		if (stage == 3 && lt_reflection_inline(state))
@@ -6630,7 +6651,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		state.in_world_binormal = interface_variable(&m, m.t_v3, STORAGE_INPUT, XGPU_SPIRV_LOCATION_WORLD_BINORMAL, "xWorldBinormal");
 		state.in_world_tangent = interface_variable(&m, m.t_v3, STORAGE_INPUT, XGPU_SPIRV_LOCATION_WORLD_TANGENT, "xWorldTangent");
 	}
-	color_out = interface_variable(&m, world_inputs || occluder ? m.t_uv4 : m.t_v4, STORAGE_OUTPUT, 0, "fragment_color");
+	color_out = interface_variable(&m, world_inputs || occluder || options->glass_layer ? m.t_uv4 : m.t_v4, STORAGE_OUTPUT,
+		0, "fragment_color");
 	if (world_inputs && lt_e1_on())
 		lt_guides_out = interface_variable(&m, m.t_uv4, STORAGE_OUTPUT, XGPU_SPIRV_GUIDES_LOCATION, "lt_guides");
 	/* (and the twin's motion, where its vertex shader hands it on: xgpu_spirv.h's C1) */
@@ -7138,7 +7160,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		}
 		result = fmul(&m, 4, result, factor);
 	}
-	else if (XGPU_HDR_SHADER_BLENDS(program->hdr))
+	else if (XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer)
 	{
 		/* (no discard between the interlock's begin and end) */
 		if (zsprite_hidden && options->interlock)
@@ -7164,6 +7186,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	else if (occluder)
 		store(&m, color_out, op(&m, OP_COMPOSITE_CONSTRUCT, m.t_uv4, 4, (unsigned int[]){ constant_uint(&m, 0),
 			constant_uint(&m, 0), constant_uint(&m, 0), constant_uint(&m, 0) }));
+	else if (options->glass_layer)
+		store(&m, color_out, glass_layer_words(&m, &state));
 	else
 		store(&m, color_out, finite4(&m, result));
 	if (motion_out)
@@ -10626,14 +10650,13 @@ pre-pass, nor every model (characters: their pixels' guides can be the
 surfaces behind them): a model traces its own mirror ray as
 display.rt_reflections does (lt_reflection_inline; its roughness map past
 RT_REFLECTION_ROUGHEST keeps its cube map) and takes the lights' shine
-(lt_ggx) on top; the glass and water keep their cube maps, but for the
-level's dynamic mirror glass, drawn in the mirror's window's place, whose
-texel is the pass's reflection at its pixel */
+(lt_ggx) on top; the water keeps its cube map; glass reads its own mirror
+ray's, traced by the pass's kernel from the glass's own surface just before
+it is drawn (lt_glass) */
 static BOOL lt_reflection_traced(const struct pixel_state *state)
 {
 	return state->rt_reflection && (state->program->rt_reflection == XGPU_RT_REFLECTION_STRUCTURE ||
-		(lt_e1_on() && state->program->rt_reflection == XGPU_RT_REFLECTION_DYNAMIC_MIRROR) ||
-		lt_reflection_pass_model(state));
+		lt_glass(state) || lt_reflection_pass_model(state));
 }
 
 /* whether a model's reflection is the pass's (lt_reflection_traced): a
@@ -10668,6 +10691,48 @@ static BOOL lt_reflection_inline(const struct pixel_state *state)
 	return state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state);
 }
 
+/* whether a reflection is forward glass's own (xgpu.h's
+XGPU_RT_REFLECTION_DYNAMIC_MIRROR; the level's glass of a recording made before that
+class, MIRROR, the same with the pass on): its texel its own mirror ray's,
+which the pass's kernel traced from the glass's own surface (its layer's
+variant, glass_layer_words) just before it is drawn
+(port/linux/vulkan/xgpu_vulkan_stream.c's glass_trace, lt/indirect.glsl's
+GLASS): a perfect mirror, roughness 0, as shader_transparent_glass has no
+highlight; its strength and Fresnel the game's combiners after it, by the
+tag's perpendicular and parallel colours, as classic. Not its layer's own
+variant, which reads none */
+static BOOL lt_glass(const struct pixel_state *state)
+{
+	return lt_e1_on() && state->rt_reflection && !state->options->glass_layer &&
+		(state->program->rt_reflection == XGPU_RT_REFLECTION_DYNAMIC_MIRROR ||
+		state->program->rt_reflection == XGPU_RT_REFLECTION_MIRROR);
+}
+
+/* forward glass's own reflections' image (the occlusion set's
+XGPU_SPIRV_BINDING_LT_GLASS) */
+static void lt_glass_declare(struct module *m, struct pixel_state *state)
+{
+	state->lt_glass = variable(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), STORAGE_UNIFORM_CONSTANT,
+		"lt_glass");
+	decorate1(m, state->lt_glass, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_OCCLUSION);
+	decorate1(m, state->lt_glass, DECORATION_BINDING, XGPU_SPIRV_BINDING_LT_GLASS);
+}
+
+/* forward glass's layer's words (xgpu_spirv_options' glass_layer): its
+world point (xyz, float bits) and the vector texture 3 is looked up by
+(w, lt_octahedral), as GLSL:
+uvec4(floatBitsToUint(world_position), packSnorm2x16(octahedral(normalize(r)))) */
+static unsigned int glass_layer_words(struct module *m, struct pixel_state *state)
+{
+	unsigned int p = state->in_world_position ? pixel_input(m, state, state->in_world_position, m->t_v3) :
+		constant_splat(m, 3, 0.0f);
+	unsigned int r = state->glass_ray ? state->glass_ray : constant_vector(m, 3, (const float[]){ 0.0f, 0.0f, 1.0f });
+
+	return op(m, OP_COMPOSITE_CONSTRUCT, m->t_uv4, 4, (unsigned int[]){ op1(m, OP_BITCAST, m->t_uint, extract(m, p, 0)),
+		op1(m, OP_BITCAST, m->t_uint, extract(m, p, 1)), op1(m, OP_BITCAST, m->t_uint, extract(m, p, 2)),
+		lt_octahedral(m, r) });
+}
+
 /* HALO_LT_E1's reflections (~/dev/rt2-realtime-design.md section 1.4;
 port/linux/vulkan/xgpu_vulkan_lt_indirect.c): the reflection's texel
 (texture 3's cube map lookup, whose colour the game's combiners then mask,
@@ -10683,21 +10748,36 @@ texel = vec4(pow(max(s.rgb + (1.0 - s.a) * pow(max(cube.rgb, 0.0), vec3(2.2)), 0
 static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *state, unsigned int cube)
 {
 	unsigned int sampled, image, size, half, pixel, x, y, at, s, operands[4], linear, rgb;
+	BOOL glass = lt_glass(state);
 
-	if (!state->rt_bounce)
+	if (glass && !state->lt_glass)
+		lt_glass_declare(m, state);
+	if (!glass && !state->rt_bounce)
 		rt_bounce_declare(m, state);
 	if (!state->frag_coord)
 	{
 		state->frag_coord = variable(m, m->t_v4, STORAGE_INPUT, "gl_FragCoord");
 		decorate1(m, state->frag_coord, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD);
 	}
-	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->rt_bounce);
+	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), glass ? state->lt_glass : state->rt_bounce);
 	image = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
 	size = image_size(m, image, m->t_iv2);
-	half = op2(m, OP_SHIFT_RIGHT_ARITHMETIC, m->t_int, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, size, 0), constant_int(m, 1));
 	pixel = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, load(m, m->t_v4, state->frag_coord)));
-	x = op2(m, OP_I_ADD, m->t_int, ext3(m, GLSL_S_CLAMP, m->t_int, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 0), constant_int(m, 0),
-		ext2(m, GLSL_S_MAX, m->t_int, int_add(m, half, -1), constant_int(m, 0))), half);
+	/* (glass: its own image, the window's size, at the pixel; the pass's
+	light: its right half) */
+	if (glass)
+	{
+		x = ext3(m, GLSL_S_CLAMP, m->t_int, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 0), constant_int(m, 0),
+			ext2(m, GLSL_S_MAX, m->t_int, int_add(m, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, size, 0), -1),
+			constant_int(m, 0)));
+	}
+	else
+	{
+		half = op2(m, OP_SHIFT_RIGHT_ARITHMETIC, m->t_int, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, size, 0),
+			constant_int(m, 1));
+		x = op2(m, OP_I_ADD, m->t_int, ext3(m, GLSL_S_CLAMP, m->t_int, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 0),
+			constant_int(m, 0), ext2(m, GLSL_S_MAX, m->t_int, int_add(m, half, -1), constant_int(m, 0))), half);
+	}
 	y = ext2(m, GLSL_S_MIN, m->t_int, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 1), int_add(m, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, size, 1), -1));
 	at = rt_bounce_iv2(m, x, y);
 	operands[0] = image;
