@@ -3506,6 +3506,31 @@ static void draw_input(const struct draw_input *input)
 	draw_walk(input);
 }
 
+/* (M3) a map's preparation, with the light pass: a model's draw the
+compose may light gets its two pipelines made with the rest, never first at
+a frame (a hitch; a replay without the preparation compiled them then, for
+minutes on b30's firefight): its material draw's (material_draw, its
+evaluation in the pre-pass) and its colourless one (compose_model). Every
+opaque model draw with a twin, whatever its material's class is yet: one
+pipeline too many costs less than one made at a frame */
+static void compose_prepare(const struct draw_input *input)
+{
+	const struct xgpu_stream_pipeline_define *definition = stream.definition;
+	struct xgpu_stream_pipeline_define twin;
+
+	if (!stream.preparing || !xgpu_vulkan_lt_mode() || !definition || !MATERIAL_TAGGED() ||
+		(MATERIAL_KIND() != MATERIAL_KIND_MODEL && MATERIAL_KIND() != MATERIAL_KIND_FIRST_PERSON) ||
+		material_blended(definition))
+		return;
+	twin = *definition;
+	if (!xgpu_stream_world_ao_twin(&twin))
+		return;
+	(void)material_draw(input);
+	material.masking = 1;
+	(void)draw_pipeline(input, 0);
+	material.masking = 0;
+}
+
 /* a draw of the surfaces' walk, or another outside the pre-pass */
 static void draw_walk(const struct draw_input *input)
 {
@@ -3524,22 +3549,17 @@ static void draw_walk(const struct draw_input *input)
 	}
 	if (!stand_in || !definition || !world_definition(definition) || !stream.definitions[stand_in])
 	{
+		compose_prepare(input);
 		draw_pipeline(input, 0);
 		prepass_twin_prepare(input);
 		return;
 	}
 	/* (a map prepared: the world's pipeline made as the others, and its
-	twin; its stand-in only where its shaders cannot be made. With the
-	light pass, a model's draw the compose lights its colourless one too:
-	compose_model) */
+	twin; its stand-in only where its shaders cannot be made; with the light
+	pass, a model's material and colourless ones too: compose_prepare) */
 	if (stream.preparing)
 	{
-		if (xgpu_vulkan_lt_mode() && material_model_drawn(definition))
-		{
-			material.masking = 1;
-			draw_pipeline(input, 0);
-			material.masking = 0;
-		}
+		compose_prepare(input);
 		draw_pipeline(input, 0);
 		if (stream.pipelines[id].state != XGPU_STREAM_PIPELINE_FAILED)
 		{
