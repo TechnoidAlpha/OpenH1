@@ -275,8 +275,17 @@ static long bots_royale_slot(long player_index)
 void bots_royale_report(void)
 {
 	short winner = royale_winning_squad();
+	char split[64];
 
 	bots_royale.reported = TRUE;
+	/* (who went out how: Glassed's deaths by fire are the host's alone, so a
+	client leaves it out) */
+	split[0] = 0;
+	if (!royale_glassed() || !network_game_distributed_client())
+	{
+		snprintf(split, sizeof(split), ", out by the beam %ld, in combat %ld", bots_royale.out_by_beam,
+			bots_royale.out_by_combat);
+	}
 	/* (Glassed's draw: the squads that shared the round) */
 	if (royale_round_drawn())
 	{
@@ -289,17 +298,14 @@ void bots_royale_report(void)
 			if (royale_squad_drew(squad))
 				length += (short)snprintf(squads + length, sizeof(squads) - length, length ? " %d" : "%d", (int)squad);
 		}
-		platform_log("royale bots: match over: a draw between squads %s, %.1fs, out by the beam %ld, in combat %ld, "
-			"squads %d", squads, bots_royale_seconds(royale_match_time()), bots_royale.out_by_beam,
-			bots_royale.out_by_combat, (int)royale_squad_count());
+		platform_log("royale bots: match over: a draw between squads %s, %.1fs%s, squads %d", squads,
+			bots_royale_seconds(royale_match_time()), split, (int)royale_squad_count());
 		return;
 	}
-	platform_log("royale bots: match over: squad %d won (players %ld and %ld), %.1fs, out by the beam %ld, "
-		"in combat %ld, squads %d",
+	platform_log("royale bots: match over: squad %d won (players %ld and %ld), %.1fs%s, squads %d",
 		(int)winner, bots_royale_slot(winner != NONE ? royale_squad_member(winner, 0) : NONE),
 		bots_royale_slot(winner != NONE ? royale_squad_member(winner, 1) : NONE),
-		bots_royale_seconds(royale_match_time()),
-		bots_royale.out_by_beam, bots_royale.out_by_combat, (int)royale_squad_count());
+		bots_royale_seconds(royale_match_time()), split, (int)royale_squad_count());
 }
 
 /* ---------- insertion */
