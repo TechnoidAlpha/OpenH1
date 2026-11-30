@@ -288,6 +288,12 @@ struct xgpu_spirv_options
 	(xgpu_spirv_vertex_world_position), for a pixel shader that traces its
 	reflection (xgpu_shader.h's rt_reflection) */
 	BOOL world_position_input;
+	/* the ray-traced lighting's light grid (xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID):
+	the draw's vertex program lights its diffuse colour (v0) by the game's
+	model lighting (xgpu_spirv_vertex_light), so the light grid's light is
+	its light input; and it hands on the normal that lighting lit by
+	(XGPU_SPIRV_LOCATION_WORLD_NORMAL) */
+	BOOL lt_vertex_light, lt_vertex_normal;
 };
 
 /* ---------- the VR mode's effects
@@ -376,6 +382,30 @@ unsigned long xgpu_spirv_vertex_inputs(const struct xgpu_vertex_program *program
 /* the vertex shader of that lighting hands the pixel its world position
 (XGPU_SPIRV_LOCATION_WORLD_POSITION) */
 BOOL xgpu_spirv_vertex_world_position(const struct nv2a_vertex_lighting *lighting);
+
+/* M6 (~/dev/rt2-material-pass.md 1.3, 1.4, R5): a transparent's light
+input. TRUE where the vertex program's diffuse colour (oD0.xyz, the pixel
+program's v0) is the game's model lighting: written last by the sum's
+second distant light (a MAD by c[-70].xyz onto a temporary) whose terms
+reach the ambient light c[-69] and the first distant light's colour
+c[-72] (rasterizer_xbox_vertex_shaders_data.inc's transparent generic lit
+program, 31, and glass's diffuse pass, 25 and 50: nv2a_vsh.c's model
+lighting sum). normal (zeroed, lights 0 when there is none) is the normal
+that lighting lit by, for xgpu_spirv_vertex_shader: the temporary the
+first distant light's facing reads (lights 1, normal_instruction and
+normal_register), or the level's own vertex normal input v1
+(XGPU_ENVIRONMENT_LIGHTING: its vertices in the world). */
+BOOL xgpu_spirv_vertex_light(const struct xgpu_vertex_program *program, struct nv2a_vertex_lighting *normal);
+
+/* how a pixel program's colour depends on its light input (v0's rgb where
+the vertex program lights it: xgpu_spirv_vertex_light; and a texture added
+to v0 by one, in one stage, the lightmap: glass's diffuse pass, t2 + v0):
+0 it never reaches the colour; 1 affine (through products by what is not
+light, sums, the identity mappings and the outputs' scales, never a dot
+product, a mux, an inverting or expanding mapping, a product of two lights
+or the alpha); -1 not affine, why says how. light_stage: the lightmap's
+stage, or -1. */
+int xgpu_spirv_pixel_light(const struct xgpu_pixel_program *program, int *light_stage, const char **why);
 
 /* the pixel program (xgpu_shader.h) as a fragment shader, entry point
 "main". FALSE if out of memory. */

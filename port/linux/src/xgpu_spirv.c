@@ -1649,6 +1649,327 @@ BOOL xgpu_spirv_vertex_world_position(const struct nv2a_vertex_lighting *lightin
 	return lighting_position(lighting);
 }
 
+/* ---------- M6: a transparent's light input (xgpu_spirv.h)
+
+The vertex side: which of the model lighting's constants (c[-82] to c[-69],
+bit 0 to 13: nv2a_vsh.c's) each temporary's value comes from, instruction
+by instruction (a write of every component replaces, a partial one adds). */
+
+#define VERTEX_LIGHT_FIRST (-82)
+#define VERTEX_LIGHT_BIT(reg) (1u << ((reg) - VERTEX_LIGHT_FIRST))
+
+/* the operand is c[reg] (as the game numbers them), xyz unswizzled */
+static BOOL vertex_light_operand(const struct xgpu_vertex_instruction *instruction,
+	const struct xgpu_vertex_operand *operand, int reg, BOOL negated)
+{
+	return operand->file == XGPU_VERTEX_CONSTANT && !instruction->relative &&
+		operand->index == (unsigned long)(XGPU_VERTEX_CONSTANT_BIAS + reg) && (operand->negate != 0) == negated &&
+		operand->swizzle[0] == 0 && operand->swizzle[1] == 1 && operand->swizzle[2] == 2;
+}
+
+static unsigned int vertex_light_reads(const struct xgpu_vertex_operand *operand, BOOL relative,
+	const unsigned int *temporaries)
+{
+	long reg;
+
+	if (operand->file == XGPU_VERTEX_TEMPORARY && operand->index <= XGPU_VERTEX_POSITION)
+		return temporaries[operand->index];
+	if (operand->file != XGPU_VERTEX_CONSTANT || relative)
+		return 0;
+	reg = (long)operand->index - XGPU_VERTEX_CONSTANT_BIAS;
+	return reg >= VERTEX_LIGHT_FIRST && reg <= -69 ? VERTEX_LIGHT_BIT(reg) : 0;
+}
+
+static void vertex_light_write(unsigned int *temporaries, unsigned int reg, unsigned int mask, unsigned int value)
+{
+	if (reg > XGPU_VERTEX_POSITION || !mask)
+		return;
+	temporaries[reg] = (mask & 0xf) == 0xf ? value : temporaries[reg] | value;
+}
+
+BOOL xgpu_spirv_vertex_light(const struct xgpu_vertex_program *program, struct nv2a_vertex_lighting *normal)
+{
+	unsigned int temporaries[XGPU_VERTEX_POSITION + 1], diffuse = 0;
+	const struct xgpu_vertex_instruction *last = NULL;
+	BOOL normal_found = FALSE;
+	unsigned long index;
+
+	memset(temporaries, 0, sizeof(temporaries));
+	memset(normal, 0, sizeof(*normal));
+	for (index = 0; index < program->instruction_count; index++)
+	{
+		const struct xgpu_vertex_instruction *instruction = &program->instructions[index];
+		unsigned int operands = mac_operands(instruction->mac), mac = 0, ilu = 0;
+
+		if (operands & 1)
+			mac |= vertex_light_reads(&instruction->a, instruction->relative, temporaries);
+		if (operands & 2)
+			mac |= vertex_light_reads(&instruction->b, instruction->relative, temporaries);
+		if (operands & 4)
+			mac |= vertex_light_reads(&instruction->c, instruction->relative, temporaries);
+		if (instruction->ilu != XGPU_ILU_NOP)
+			ilu = vertex_light_reads(&instruction->c, instruction->relative, temporaries);
+		/* (the normal lit by: the first distant light's facing, the normal's
+		dot product with its direction reversed) */
+		if (!normal_found && instruction->mac == XGPU_MAC_DP3 &&
+			vertex_light_operand(instruction, &instruction->b, -73, TRUE))
+		{
+			normal_found = TRUE;
+			if (instruction->a.file == XGPU_VERTEX_TEMPORARY && instruction->a.index < XGPU_VERTEX_POSITION &&
+				!instruction->a.negate)
+			{
+				normal->lights = 1;
+				normal->normal_instruction = index;
+				normal->normal_register = instruction->a.index;
+			}
+			else if (instruction->a.file == XGPU_VERTEX_INPUT && instruction->a.index == 1 && !instruction->a.negate)
+			{
+				normal->lights = XGPU_ENVIRONMENT_LIGHTING;
+			}
+		}
+		/* (the diffuse colour's x, y and z) */
+		if (instruction->writes_output && instruction->output == XGPU_OUTPUT_DIFFUSE && (instruction->output_mask & 0xe))
+		{
+			last = instruction;
+			diffuse = instruction->output_from_ilu ? ilu : mac;
+		}
+		if (instruction->mac != XGPU_MAC_NOP && instruction->mac != XGPU_MAC_ARL)
+			vertex_light_write(temporaries, instruction->mac_temporary, instruction->mac_mask, mac);
+		if (instruction->ilu != XGPU_ILU_NOP)
+			vertex_light_write(temporaries, instruction->ilu_temporary, instruction->ilu_mask, ilu);
+	}
+	if (!last || (last->output_mask & 0xe) != 0xe || last->output_from_ilu || last->mac != XGPU_MAC_MAD ||
+		!vertex_light_operand(last, &last->b, -70, FALSE) || last->c.file != XGPU_VERTEX_TEMPORARY ||
+		(diffuse & (VERTEX_LIGHT_BIT(-69) | VERTEX_LIGHT_BIT(-72))) != (VERTEX_LIGHT_BIT(-69) | VERTEX_LIGHT_BIT(-72)))
+	{
+		memset(normal, 0, sizeof(*normal));
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* The pixel side (xgpu_spirv_pixel_light): which registers hold light, rgb
+and alpha apart, through the stages and the final combiner, as
+combiner_stage and combiners compute them. */
+
+struct pixel_light
+{
+	unsigned char rgb[16], alpha[16];
+	const char *why;
+};
+
+/* an input's light (FALSE where it has none); FALSE with why set where it
+reads light through a mapping that is not the identity */
+static BOOL pixel_light_input(struct pixel_light *light, const struct xgpu_combiner_input *input, BOOL alpha_portion)
+{
+	BOOL lit = input->alpha ? light->alpha[input->reg & 15] : light->rgb[input->reg & 15];
+
+	if (lit && input->mapping != XGPU_MAP_UNSIGNED_IDENTITY && input->mapping != XGPU_MAP_SIGNED_IDENTITY)
+	{
+		light->why = "light through an inverting, expanding or half-bias mapping";
+		return FALSE;
+	}
+	if (lit && alpha_portion)
+	{
+		light->why = "light into an alpha";
+		return FALSE;
+	}
+	return lit;
+}
+
+/* input i is one: the zero register inverted */
+static BOOL pixel_light_one(const struct xgpu_combiner_input *input)
+{
+	return input->reg == XGPU_REGISTER_ZERO && input->mapping == XGPU_MAP_UNSIGNED_INVERT;
+}
+
+/* the texture a stage adds to v0 by one (A * 1 + C * 1, both the identity:
+glass's diffuse pass, the lightmap plus the vertex's light), sampled in 2D
+and read by no other input and no later stage: its stage, else -1 */
+static int pixel_light_lightmap(const struct xgpu_pixel_program *program)
+{
+	unsigned long stage, portion, input;
+	int found = -1, reads = 0;
+
+	for (stage = 0; stage < program->combiner_count && stage < 8; stage++)
+	{
+		const struct xgpu_combiner_portion *part = &program->combiners[stage].portions[0];
+		const struct xgpu_combiner_input *a = &part->inputs[0], *c = &part->inputs[2];
+		const struct xgpu_combiner_input *texel = NULL;
+
+		if (part->mux || part->ab_dot || part->cd_dot || part->sum == XGPU_REGISTER_ZERO ||
+			!pixel_light_one(&part->inputs[1]) || !pixel_light_one(&part->inputs[3]) ||
+			a->mapping != XGPU_MAP_UNSIGNED_IDENTITY || c->mapping != XGPU_MAP_UNSIGNED_IDENTITY || a->alpha || c->alpha)
+		{
+			continue;
+		}
+		if (a->reg == XGPU_REGISTER_V0)
+			texel = c;
+		else if (c->reg == XGPU_REGISTER_V0)
+			texel = a;
+		if (texel && texel->reg >= XGPU_REGISTER_T0 && texel->reg <= XGPU_REGISTER_T3)
+		{
+			found = texel->reg - XGPU_REGISTER_T0;
+			break;
+		}
+	}
+	if (found < 0 || program->stages[found].mode != XGPU_TEXTURE_PROJECT2D ||
+		(found < 3 && program->stages[found + 1].mode != XGPU_TEXTURE_NONE &&
+		program->stages[found + 1].mode != XGPU_TEXTURE_PROJECT2D &&
+		program->stages[found + 1].mode != XGPU_TEXTURE_PROJECT3D &&
+		program->stages[found + 1].mode != XGPU_TEXTURE_CUBEMAP))
+	{
+		return -1;
+	}
+	/* (no stage before it writes its register, and it is read once) */
+	for (stage = 0; stage < program->combiner_count && stage < 8; stage++)
+	{
+		for (portion = 0; portion < 2; portion++)
+		{
+			const struct xgpu_combiner_portion *part = &program->combiners[stage].portions[portion];
+
+			for (input = 0; input < 4; input++)
+				reads += part->inputs[input].reg == XGPU_REGISTER_T0 + found;
+			if (part->ab == XGPU_REGISTER_T0 + found || part->cd == XGPU_REGISTER_T0 + found ||
+				part->sum == XGPU_REGISTER_T0 + found)
+			{
+				return -1;
+			}
+		}
+	}
+	for (input = 0; program->final.present && input < 7; input++)
+		reads += program->final.inputs[input].reg == XGPU_REGISTER_T0 + found;
+	return reads == 1 ? found : -1;
+}
+
+int xgpu_spirv_pixel_light(const struct xgpu_pixel_program *program, int *light_stage, const char **why)
+{
+	const struct xgpu_final_combiner *final = &program->final;
+	struct pixel_light light;
+	unsigned long stage;
+	BOOL lit;
+
+	memset(&light, 0, sizeof(light));
+	light.rgb[XGPU_REGISTER_V0] = 1;
+	*light_stage = pixel_light_lightmap(program);
+	if (*light_stage >= 0)
+		light.rgb[XGPU_REGISTER_T0 + *light_stage] = 1;
+	*why = NULL;
+	for (stage = 0; stage < program->combiner_count && stage < 8; stage++)
+	{
+		BOOL ab[2], cd[2], sum[2];
+		int portion;
+
+		for (portion = 0; portion < 2; portion++)
+		{
+			const struct xgpu_combiner_portion *part = &program->combiners[stage].portions[portion];
+			BOOL in[4];
+			int input;
+
+			for (input = 0; input < 4; input++)
+			{
+				in[input] = pixel_light_input(&light, &part->inputs[input], portion == 1);
+				if (light.why)
+					goto not_affine;
+			}
+			if ((in[0] && in[1]) || (in[2] && in[3]))
+			{
+				light.why = "a product of two lights";
+				goto not_affine;
+			}
+			ab[portion] = in[0] || in[1];
+			cd[portion] = in[2] || in[3];
+			if (portion == 0 && ((part->ab_dot && ab[0]) || (part->cd_dot && cd[0])))
+			{
+				light.why = "light in a dot product";
+				goto not_affine;
+			}
+			if (part->mux && (ab[portion] || cd[portion]))
+			{
+				light.why = "light through a mux";
+				goto not_affine;
+			}
+			sum[portion] = ab[portion] || cd[portion];
+		}
+		/* (written after both portions read, as combiner_stage writes) */
+		for (portion = 0; portion < 2; portion++)
+		{
+			const struct xgpu_combiner_portion *part = &program->combiners[stage].portions[portion];
+			unsigned char *target = portion ? light.alpha : light.rgb;
+
+			if (part->ab != XGPU_REGISTER_ZERO)
+			{
+				target[part->ab & 15] = (unsigned char)ab[portion];
+				if (!portion && part->ab_blue_to_alpha)
+					light.alpha[part->ab & 15] = (unsigned char)ab[0];
+			}
+			if (part->cd != XGPU_REGISTER_ZERO)
+			{
+				target[part->cd & 15] = (unsigned char)cd[portion];
+				if (!portion && part->cd_blue_to_alpha)
+					light.alpha[part->cd & 15] = (unsigned char)cd[0];
+			}
+			if (part->sum != XGPU_REGISTER_ZERO)
+				target[part->sum & 15] = (unsigned char)sum[portion];
+		}
+	}
+	if (!final->present)
+	{
+		if (light.alpha[XGPU_REGISTER_R0])
+		{
+			light.why = "light into the alpha";
+			goto not_affine;
+		}
+		return light.rgb[XGPU_REGISTER_R0] ? 1 : 0;
+	}
+	{
+		BOOL in[7];
+		int input;
+
+		/* (the final combiner's own registers: E * F and V1 + R0, its terms
+		inverted only where they hold no light) */
+		if ((light.rgb[XGPU_REGISTER_R0] && final->invert_r0) || (light.rgb[XGPU_REGISTER_V1] && final->invert_v1))
+		{
+			light.why = "light inverted in the final combiner's V1 + R0";
+			goto not_affine;
+		}
+		light.rgb[XGPU_REGISTER_V1R0_SUM] = light.rgb[XGPU_REGISTER_R0] || light.rgb[XGPU_REGISTER_V1];
+		for (input = 4; input < 6; input++)
+		{
+			in[input] = pixel_light_input(&light, &final->inputs[input], FALSE);
+			if (light.why)
+				goto not_affine;
+		}
+		if (in[4] && in[5])
+		{
+			light.why = "a product of two lights in the final combiner's E * F";
+			goto not_affine;
+		}
+		light.rgb[XGPU_REGISTER_EF_PRODUCT] = in[4] || in[5];
+		for (input = 0; input < 4; input++)
+		{
+			in[input] = pixel_light_input(&light, &final->inputs[input], FALSE);
+			if (light.why)
+				goto not_affine;
+		}
+		in[6] = pixel_light_input(&light, &final->inputs[6], TRUE);
+		if (light.why)
+			goto not_affine;
+		/* A * B + (1 - A) * C + D */
+		if (in[0] && (in[1] || in[2]))
+		{
+			light.why = "a product of two lights in the final combiner's lerp";
+			goto not_affine;
+		}
+		lit = in[0] || in[1] || in[2] || in[3];
+		return lit ? 1 : 0;
+	}
+
+not_affine:
+	*why = light.why;
+	return -1;
+}
+
 /* ---------- display.temporal_aa's motion
 
 The objects' draws while a window's objects draw with the motion
@@ -2249,7 +2570,7 @@ static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, 
 	unsigned int p, unsigned int n, unsigned int shaded);
 static void lt_grid_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live);
-static unsigned int lt_grid_apply(struct module *m, struct pixel_state *state, unsigned int result);
+static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine);
 static int lt_grid_view(void);
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
 static unsigned int lt_forward_light(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n,
@@ -6169,6 +6490,11 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	unsigned int self_illumination_base = 0, self_illumination = 0;
 	unsigned int in_motion_current = 0, in_motion_previous = 0, motion_out = 0;
 	BOOL lt_forward;
+	/* (M6: a transparent lit by the light grid in its light input's place,
+	lt_light_combiners: 1 affine in it, -1 not, 0 none; the lightmap's stage,
+	never sampled, or -1) */
+	int lt_light = 0, lt_light_stage = -1;
+	const char *lt_light_why = NULL;
 	int stage;
 
 	lt_shader_on = options->light_transport != 0;
@@ -6177,6 +6503,9 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	XGPU_SPIRV_BINDING_LT_TABLE) */
 	lt_forward = lt_shader_on && program->dynamic_lights && program->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID &&
 		!world_sampled && !world_inputs && !occluder && !effect;
+	if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && options->lt_vertex_light &&
+		!world_inputs && !occluder && !lt_forward && !self_illuminated)
+		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
 
 	memset(&state, 0, sizeof(state));
 	state.program = program;
@@ -6250,8 +6579,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		lt_table_declare(&m, &state);
 		lt_grid_declare(&m, &state);
 	}
-	/* (a transparent the light grid lights: lt_grid_apply) */
-	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && !world_inputs && !occluder)
+	/* (a transparent the light grid lights: lt_light_combiners) */
+	else if (lt_light)
 		lt_grid_declare(&m, &state);
 	/* (the one light model's shine on a model with a reflection, lt_ggx: the
 	pass's light table read by the pre-pass's models too) */
@@ -6287,7 +6616,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		state.in_light_point = interface_variable(&m, m.t_v3, STORAGE_INPUT, XGPU_SPIRV_LOCATION_LIGHT_POINT,
 			"xLightPoint");
 	}
-	if (program->per_pixel_lighting || environment || world)
+	if (program->per_pixel_lighting || environment || world || (lt_light && options->lt_vertex_normal))
 		state.in_world_normal = interface_variable(&m, m.t_v4, STORAGE_INPUT, XGPU_SPIRV_LOCATION_WORLD_NORMAL, "xWorldNormal");
 	if (world_position)
 		state.in_world_position = interface_variable(&m, m.t_v3, STORAGE_INPUT, XGPU_SPIRV_LOCATION_WORLD_POSITION, "xWorldPosition");
@@ -6503,7 +6832,13 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (effect)
 		effect_fade_value = effect_prelude(&m, &state);
 	for (stage = 0; stage < 4; stage++)
-		texture_stage(&m, &state, stage);
+	{
+		/* (the lightmap, the light grid's light in its place: never read) */
+		if (lt_light && stage == lt_light_stage)
+			state.t[stage] = state.zero4;
+		else
+			texture_stage(&m, &state, stage);
+	}
 	/* (a model's highlights of the lights, added to its reflection's texel:
 	xgpu.h XGPU_DYNAMIC_LIGHTS_HIGHLIGHT) */
 	if (shine_variable)
@@ -6567,7 +6902,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		state.r0 = r0;
 		state.r1 = r1;
 	}
-	result = combiners(&m, &state);
+	if (lt_light)
+		result = lt_light_combiners(&m, &state, lt_light > 0);
+	else
+		result = combiners(&m, &state);
 	/* (... and the light its self-illumination adds past white, toward its
 	ceiling where it is bright, as a glow's: xgpu_hdr_self_illuminate) */
 	if (self_illuminated)
@@ -6735,10 +7073,6 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		result = select_n(&m, 4, compare(&m, OP_F_ORD_GREATER_THAN, extract(&m, d0, 3), constant_float(&m, 0.0f)),
 			vec4_of(&m, xyz(&m, d0), constant_float(&m, 1.0f)), constant_v4(&m, 1.0f, 0.0f, 1.0f, 1.0f));
 	}
-	/* (the ray-traced lighting's light grid: a transparent that reflects
-	light, lit by the light there, lt_grid_apply) */
-	if (state.lt_grid && !state.lt_forward)
-		result = lt_grid_apply(&m, &state, result);
 	/* (debug.world_ao_view: the occlusion found in the world, in grey) */
 	if (world && (program->ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD_VIEW))
 		result = vec4_of(&m, splat(&m, 3, state.occlusion), constant_float(&m, 1.0f));
@@ -10195,6 +10529,18 @@ static int lt_grid_view(void)
 
 static unsigned int lt_grid_view_slice;
 
+/* HALO_LT_GRID_VIEW=2 (checking): the transparents lit by the grid in their
+light input's place (lt_light_combiners) magenta, at their own alpha: where
+they are on screen */
+static int lt_light_view(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("HALO_LT_GRID_VIEW") && atoi(getenv("HALO_LT_GRID_VIEW")) == 2;
+	return on;
+}
+
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live)
 {
 	static const int cells[3] = { XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH };
@@ -10260,13 +10606,7 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 		0.0f));
 }
 
-/* a draw the light grid lights (XGPU_DYNAMIC_LIGHTS_GRID: a transparent that
-reflects light): its colour the grid's light there (e0: a particle's or a
-thin card's, in any direction; the camera's light curve, as the pass's light
-has it) times its own colour, which is what its texture shows at the light
-the game assumes for it, none of its own: 1 (where there is no grid yet, a
-1x1 of zeros: its colour as it is). Its alpha as it is. As GLSL:
-result.rgb = grid ? pow(pow(max(result.rgb, 0.0), vec3(2.2)) * curve(e0), vec3(1.0 / 2.2)) : result.rgb */
+/* HALO_LT_GRID_VIEW: what a draw the grid lights reads of it (lt_grid_view) */
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live)
 {
 	unsigned int lum = fdot(m, light, constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f }));
@@ -10276,17 +10616,72 @@ static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, un
 		constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 0.0f }));
 }
 
-static unsigned int lt_grid_apply(struct module *m, struct pixel_state *state, unsigned int result)
+/* M6 (~/dev/rt2-material-pass.md 1.3, 1.4, R5): a transparent lit by the
+light grid (XGPU_DYNAMIC_LIGHTS_GRID, whose vertex program lights v0 by the
+game's model lighting: xgpu_spirv_options' lt_vertex_light). Its own
+program, the material's evaluation, with only its light input replaced: v0's
+rgb, and the lightmap glass's diffuse pass adds to it (its stage read as 0,
+never sampled). Where the program is affine in that light
+(xgpu_spirv_pixel_light), it is run at no light (f0: what the surface has
+of its own) and at the light the game assumes for it, white (f1: f1 - f0 is
+its reflectance there), in the combiners' own arithmetic, their clamps the
+material's; then lit linearly by the grid's irradiance E at its point, by
+the normal its vertex light lit by where the vertex shader hands it on (e0
+alone where it has none): the light never passes the combiners' clamp, and
+what the surface adds of its own is added, not lit. Its alpha is the
+program's (no light reaches it). Where the grid is not made yet (its 1x1
+stand-in: not live), the classic light, from the same two runs. A program
+not affine in its light (xgpu_vulkan_stream.c says so, with its words) is
+run once with the grid's light as its light input. The framebuffer blend
+stays the draw's own (R5). As GLSL:
+
+E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = 1, lightmap = 0);
+rgb = live ? pow(pow(max(f0, 0), 2.2) + pow(max(f1 - f0, 0), 2.2) * max(E, 0), 1 / 2.2)
+           : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
+static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine)
 {
-	unsigned int live, light = lt_grid_light(m, state, 0, &live), rgb = xyz(m, result), lit;
+	static const unsigned int rgb_a[4] = { 4, 5, 6, 3 };
+	unsigned int v0 = state->v0, v1 = state->v1, t[4], r0 = state->r0, r1 = state->r1;
+	unsigned int normal = 0, live, light, f0, f1, reflectance, lit, classic;
 
+	if (state->in_world_normal)
+	{
+		unsigned int n = xyz(m, pixel_input(m, state, state->in_world_normal, m->t_v4));
+
+		normal = fscale(m, 3, n, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
+			fmax_scalar(m, 1, fdot(m, n, n), (float)1.0e-24)));
+	}
+	light = lt_grid_light(m, state, normal, &live);
+	memcpy(t, state->t, sizeof(t));
+	if (!affine)
+	{
+		state->v0 = shuffle(m, 4, v0, select_n(m, 3, live, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
+			constant_splat(m, 3, 1.0f / 2.2f)), xyz(m, v0)), rgb_a);
+		f1 = combiners(m, state);
+		state->v0 = v0;
+		if (lt_grid_view())
+			return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, f1, 3));
+		return f1;
+	}
+	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 0.0f), rgb_a);
+	f0 = combiners(m, state);
+	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 1.0f), rgb_a);
+	state->v1 = v1;
+	memcpy(state->t, t, sizeof(t));
+	state->r0 = r0;
+	state->r1 = r1;
+	f1 = combiners(m, state);
+	state->v0 = v0;
 	if (lt_grid_view())
-		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, result, 3));
-
-	light = lt_light_live(m, light, live);
-	lit = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, rgb, 0.0f),
-		constant_splat(m, 3, 2.2f)), light), constant_splat(m, 3, 1.0f / 2.2f));
-	return vec4_of(m, select_n(m, 3, live, lit, rgb), extract(m, result, 3));
+		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, f1, 3));
+	if (lt_light_view())
+		return vec4_of(m, constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 1.0f }), extract(m, f1, 3));
+	reflectance = fsub(m, 3, xyz(m, f1), xyz(m, f0));
+	lit = ext2(m, GLSL_POW, m->t_v3, fadd(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, f0), 0.0f),
+		constant_splat(m, 3, 2.2f)), fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, reflectance, 0.0f),
+		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, light, 0.0f))), constant_splat(m, 3, 1.0f / 2.2f));
+	classic = fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
+	return vec4_of(m, select_n(m, 3, live, lit, classic), extract(m, f1, 3));
 }
 
 /* whether a reflection's texel is HALO_LT_E1's pass's: the structure's
