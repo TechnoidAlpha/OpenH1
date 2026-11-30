@@ -1211,7 +1211,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		}
 	}
 	/* (kept for the frame's glass, drawn after it: xgpu_vulkan_lt_indirect_glass) */
-	if (indirect.reflections && frame->params_size <= sizeof(indirect.kept_params))
+	if (frame->params_size <= sizeof(indirect.kept_params))
 	{
 		indirect.kept = *frame;
 		indirect.kept_pass = *frame->pass;
@@ -1232,6 +1232,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			"cache %s) and reflections %s", indirect.cache ? "on" : "off", indirect.reflections ? "on" : "off");
 	}
 	return frame->fold ? frame->direct : indirect.total;
+}
+
+void xgpu_vulkan_lt_indirect_glass_forget(void)
+{
+	indirect.kept_valid = 0;
 }
 
 int xgpu_vulkan_lt_indirect_glass_ready(void)

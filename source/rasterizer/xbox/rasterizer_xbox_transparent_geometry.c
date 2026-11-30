@@ -3116,8 +3116,8 @@ void rasterizer_transparent_geometry_group_draw(
 							/* port: with the ray-traced lighting every glass's
 							reflection is its own mirror ray, traced from its
 							surface (HALO_RT_REFLECTION_GLASS), the level's
-							and an object's alike, its cube map where the ray
-							leaves the scene; no mirror's window is drawn
+							and an object's alike, a miss's as the opaque
+							reflections' misses; no mirror's window is drawn
 							(render.c), so a dynamic mirror's glass is drawn
 							as other glass, its reflection a cube map lookup
 							whose texel is that ray's */

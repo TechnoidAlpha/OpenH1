@@ -10791,6 +10791,12 @@ static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *st
 	and strength are the combiners' after, as the game masks, tints and
 	fresnels the cube map's texel) */
 	rgb = fadd(m, 3, xyz(m, s), fscale(m, 3, linear, fsub(m, 1, constant_float(m, 1.0f), extract(m, s, 3))));
+	/* (glass: its ray's radiance alone, a miss's what the pass gives the
+	opaque reflections' misses (the compose's reflected radiance there:
+	lt/indirect.glsl's specular_main), never the glass tag's cube map, so
+	glass and the opaque surfaces about it reflect alike) */
+	if (glass)
+		rgb = xyz(m, s);
 	rgb = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, rgb, 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
 	/* (HALO_RT_REFLECTIONS_VIEW=1: green by the hits' share, red the rest) */
 	if (rt_reflections_view() == 1)

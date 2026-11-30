@@ -888,9 +888,9 @@ vec4 guide_specular_direct = vec4(0.0), guide_specular_indirect = vec4(0.0);
 // shader_transparent_glass has no highlight, ~/dev/rt2-material-pass.md's rule): one ray, the same each frame, its
 // hit lit as the opaque reflections' are (the loop below, one call site), faded at the reach as theirs. Out: rgb the
 // radiance (linear), a the hit's share (the opaque reflections' coverage: 1 a hit, to 0 at the reach, 0 a miss),
-// which the glass's reflection stage takes as it takes the pass's (xgpu_spirv.c's lt_reflection_texel): its cube
-// map where the ray leaves the scene; Halo's mask, tint and Fresnel (the tag's perpendicular and parallel colours)
-// after it, as classic
+// whose radiance the glass's reflection stage takes in its cube map's texel's place (xgpu_spirv.c's
+// lt_reflection_texel), a miss's what the opaque reflections' misses give (nothing reflected: the loop's), never the
+// cube map; Halo's mask, tint and Fresnel (the tag's perpendicular and parallel colours) after it, as classic
 vec4 specular_main(ivec2 pixel)
 {
     vec3 p, n, shaded;

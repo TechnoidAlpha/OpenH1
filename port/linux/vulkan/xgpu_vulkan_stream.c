@@ -639,7 +639,7 @@ static struct
 	struct stream_pipeline *entries;
 	struct xgpu_stream_pipeline_define *definitions;
 	struct stream_pipeline *drawing;
-	int making, said, failed_said;
+	int making, said;
 	struct xgpu_vulkan_image *layer, *light;
 	int32_t corners[4];
 } glass;
@@ -3732,10 +3732,13 @@ static int glass_layer_draw(const struct draw_input *input)
 }
 
 /* Just before a glass draw (the struct glass above): its layer drawn, its
-mirror rays traced into the light its reflection reads. A map prepared:
-its layer's variant made. Where the light cannot be traced (no pass this
-frame, no window depth, the layer's variant not made), an error said once
-and the light cleared: the glass's cube map, never another draw's rays */
+mirror rays traced into the light its reflection reads, by this frame's
+pass (xgpu_vulkan_lt_indirect_glass_ready: drawn since the frame's pre-pass
+began). A map prepared: its layer's variant made with the rest. Where the
+rays cannot be traced (no pass this frame, no single-sampled window depth,
+the layer's variant or the kernel not made), an error that fails the run
+(xgpu_vulkan_fail), the light cleared: never another draw's rays, never a
+cube map in the rays' place */
 static void glass_trace(const struct draw_input *input)
 {
 	struct stream_target *depth;
@@ -3770,7 +3773,10 @@ static void glass_trace(const struct draw_input *input)
 		glass.light = prepass_image(glass.light, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
 	}
 	if (!glass.layer || !glass.light)
+	{
+		xgpu_vulkan_fail("forward glass: its layer's or light's image cannot be made");
 		return;
+	}
 	xgpu_vulkan_lt_glass_set(glass.light);
 	/* (the pass's window corners, within the window) */
 	for (axis = 0; axis < 2; axis++)
@@ -3782,7 +3788,7 @@ static void glass_trace(const struct draw_input *input)
 			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
 	}
 	if (!xgpu_vulkan_lt_indirect_glass_ready())
-		why = "no light pass this frame (its reflections off, or not drawn)";
+		why = "no light pass drawn this frame";
 	else if (!depth || !depth->image || depth->multisampled || stream.samples > 1 || stream.views > 1)
 		why = "no single-sampled window depth";
 	else if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
@@ -3799,12 +3805,8 @@ static void glass_trace(const struct draw_input *input)
 	}
 	if (why)
 	{
-		if (!glass.failed_said)
-		{
-			glass.failed_said = 1;
-			host_logf(HOST_LOG_ERROR, "vulkan: forward glass: its own reflection not traced (%s): its cube map "
-				"drawn (said once)", why);
-		}
+		xgpu_vulkan_fail("forward glass: its own reflection not traced (pipeline %u): %s",
+			(unsigned)stream.pipeline_id, why);
 		xgpu_vulkan_set_target_views(glass.light, NULL, 0, 1);
 		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
 			1.0f, 0);
@@ -6547,6 +6549,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 
 		/* (the replay's checkpoint, between the frame before and this) */
 		xgpu_vulkan_lt_checkpoint_service();
+		/* (forward glass: this frame's pass, not the last's: glass_trace) */
+		xgpu_vulkan_lt_indirect_glass_forget();
 
 		/* (what the surfaces read: 1, until the pass finds it) */
 		xgpu_vulkan_world_ao_set_pixels(NULL);

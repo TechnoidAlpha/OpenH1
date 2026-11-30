@@ -569,7 +569,7 @@ receivers (xgpu_spirv.c's lt_grid_light) */
 /* forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS): the
 glass draw's layer's mirror rays at each pixel (lt/indirect.glsl's GLASS:
 RGBA16F, rgb the radiance, a the hits' share), traced just before the
-draw; a 1x1 of zeros where none is (the cube map) */
+draw; a 1x1 of zeros where none is (nothing reflected) */
 #define XGPU_SPIRV_BINDING_LT_GLASS 13
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8
 #define XGPU_SPIRV_LT_SUN_ROW 128

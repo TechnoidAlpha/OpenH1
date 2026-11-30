@@ -819,7 +819,7 @@ xgpu_vulkan_lt_grid_set) */
 #define XGPU_VULKAN_BINDING_LT_GRID 12
 /* (and forward glass's own reflections, which a glass draw's reflection
 stage reads at its pixel: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_GLASS; the
-bounced light's stand-in, a 1x1 of zeros (the cube map), where there is
+bounced light's stand-in, a 1x1 of zeros (nothing reflected), where there is
 none: xgpu_vulkan_lt_glass_set) */
 #define XGPU_VULKAN_BINDING_LT_GLASS 13
 /* the bounced light the occlusion's sets name from now on (NULL: the
