@@ -619,7 +619,7 @@ static struct
 	uint32_t (*counted)[4];
 } material = { .check = -1 };
 
-/* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_DYNAMIC_MIRROR), with
+/* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS), with
 the light pass: a glass draw's reflection is its own mirror ray's, traced
 from its own surface, not the pass's reflection of the opaque surface
 behind it. Just before each such draw (glass_trace): its layer's variant
@@ -1915,7 +1915,7 @@ static uint8_t rt_reflection_of(const struct xgpu_stream_pipeline_key *key,
 	}
 	/* (glass, the level's or an object's: the point its program projects,
 	the world's) */
-	if (reflection == XGPU_RT_REFLECTION_DYNAMIC_MIRROR)
+	if (reflection == XGPU_RT_REFLECTION_GLASS)
 	{
 		*world_position_projected = TRUE;
 		return (uint8_t)reflection;
@@ -3689,7 +3689,7 @@ static int glass_draw(void)
 		stream.definition->key.views != XGPU_MULTIVIEW_NONE)
 		return 0;
 	reflection = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
-	return reflection == XGPU_RT_REFLECTION_DYNAMIC_MIRROR || reflection == XGPU_RT_REFLECTION_MIRROR;
+	return reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR;
 }
 
 /* a glass draw's layer's variant drawn (or, a map prepared, made) with

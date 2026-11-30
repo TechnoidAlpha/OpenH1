@@ -2548,7 +2548,7 @@ struct pixel_state
 	unsigned int lt_live, lt_open;
 	/* the ray-traced lighting's light grid (lt_grid_declare: 0 none) */
 	unsigned int lt_grid;
-	/* forward glass (XGPU_RT_REFLECTION_DYNAMIC_MIRROR): its own reflections' image
+	/* forward glass (XGPU_RT_REFLECTION_GLASS): its own reflections' image
 	(lt_glass_declare: 0 none), and, its layer's variant (xgpu_spirv_options'
 	glass_layer), the vector texture 3 is looked up by (0 none yet) */
 	unsigned int lt_glass, glass_ray;
@@ -10687,12 +10687,12 @@ static BOOL lt_reflection_inline(const struct pixel_state *state)
 	if (!state->rt_reflection)
 		return FALSE;
 	if (!lt_e1_on())
-		return state->program->rt_reflection != XGPU_RT_REFLECTION_DYNAMIC_MIRROR;
+		return state->program->rt_reflection != XGPU_RT_REFLECTION_GLASS;
 	return state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state);
 }
 
 /* whether a reflection is forward glass's own (xgpu.h's
-XGPU_RT_REFLECTION_DYNAMIC_MIRROR; the level's glass of a recording made before that
+XGPU_RT_REFLECTION_GLASS; the level's glass of a recording made before that
 class, MIRROR, the same with the pass on): its texel its own mirror ray's,
 which the pass's kernel traced from the glass's own surface (its layer's
 variant, glass_layer_words) just before it is drawn
@@ -10704,7 +10704,7 @@ variant, which reads none */
 static BOOL lt_glass(const struct pixel_state *state)
 {
 	return lt_e1_on() && state->rt_reflection && !state->options->glass_layer &&
-		(state->program->rt_reflection == XGPU_RT_REFLECTION_DYNAMIC_MIRROR ||
+		(state->program->rt_reflection == XGPU_RT_REFLECTION_GLASS ||
 		state->program->rt_reflection == XGPU_RT_REFLECTION_MIRROR);
 }
 
