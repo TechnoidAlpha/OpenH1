@@ -85,6 +85,10 @@ Render thread alone, as the core.
 #include <stdlib.h>
 #include <string.h>
 
+/* (xgpu_vulkan_lt.h's, whose xgpu.h this file leaves out: the light
+transport's mode, 0 off; the objects' opacity follows it, rt_instance_of) */
+int xgpu_vulkan_lt_mode(void);
+
 /* ---------- constants */
 
 enum
@@ -408,6 +412,9 @@ static struct
 	struct xgpu_world_ao_instance *given;
 	uint32_t given_count, given_capacity;
 	int given_new;
+	/* whether the scenes' objects are built with their geometries' own
+	opacity (the light-transport pass: rt_instance_of), as last built */
+	int objects_opaque;
 	/* the frame's instances' colours as given (words; their count), in
 	the given instances' order; and where the current scene's copy starts */
 	uint32_t *colours;
@@ -416,6 +423,11 @@ static struct
 	/* the scenes in turn (current: the latest built, -1 none) and the empty
 	one */
 	struct rt_scene scenes[RT_SCENES], empty;
+	/* each scene's twin with every object triangle a candidate (built
+	beside it while its objects are opaque: rt.objects_opaque), which the
+	light-transport pass walks again where a hit was an object it leaves
+	out: xgpu_vulkan_rt_scene_candidates */
+	struct rt_scene candidates[RT_SCENES];
 	int current;
 	struct rt_garbage *garbage;
 	uint32_t garbage_count, garbage_capacity;
@@ -595,7 +607,8 @@ static void rt_memory_log(const char *when)
 	uint32_t index;
 
 	for (which = 0; which < RT_SCENES; which++)
-		scenes += rt.scenes[which].storage.size + rt.scenes[which].instances.size;
+		scenes += rt.scenes[which].storage.size + rt.scenes[which].instances.size +
+			rt.candidates[which].storage.size + rt.candidates[which].instances.size;
 	for (index = 0; index < rt.chunk_count; index++)
 		chunks += rt.chunks[index].size;
 	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's memory %s: bottom levels at most %.2f MB (%.2f MB now, "
@@ -3134,12 +3147,21 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	/* (its mesh, for the hit table: ray queries have no other use for it) */
 	instance->instanceShaderBindingTableRecordOffset = given->mesh;
 	/* (the structure's opaque geometry stops a ray at once, its
-	alpha-tested one is a candidate: the meshes' geometries say which; an
-	object's every triangle a candidate, so that the pass leaves a pixel's
-	own out) */
+	alpha-tested one is a candidate: the meshes' geometries say which. An
+	object's the same with the light-transport pass on, whose queries
+	leave a pixel's own object out exactly without its candidates: where
+	the hit a ray commits is one of the objects it leaves out, it is walked
+	again in the scene's twin, every object triangle a candidate there
+	(rt.candidates: lt/e1.frag's visible_through, lt/indirect.glsl's trace,
+	lt/light_tree.glsl's; xgpu_spirv.c's lt_forward_visible with
+	gl_RayFlagsNoOpaqueEXT). The other passes' queries (the ray-traced
+	shadows, occlusion, bounce: none of them drawn with it on) leave theirs
+	out by candidates alone, so with it off every object triangle is one,
+	as in the twin) */
 	instance->flags = given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE ?
 		VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR :
-		VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR | (rt.flip ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0);
+		(rt.objects_opaque ? 0 : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) |
+		(rt.flip ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0);
 	instance->accelerationStructureReference = address;
 	return 1;
 }
@@ -3266,6 +3288,13 @@ int xgpu_vulkan_rt_build(void)
 	rt_textures_find();
 	if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
 		rt_meshes_compact(xgpu_vulkan_early_commands());
+	/* (the objects' opacity as the light-transport pass is on or off: the
+	scene built again where it changed) */
+	if (rt.objects_opaque != (xgpu_vulkan_lt_mode() != 0))
+	{
+		rt.objects_opaque = xgpu_vulkan_lt_mode() != 0;
+		rt.given_new = 1;
+	}
 	/* (nothing moved, no mesh to build, no pose to skin: the scene as it is) */
 	if (!rt.given_new && !rt.pending && !rt.skin_due)
 		return rt.current >= 0;
@@ -3327,6 +3356,31 @@ int xgpu_vulkan_rt_build(void)
 	}
 	rt_scene_build(commands, scene, count);
 	scene->used = serial;
+	/* (its twin, the objects' every triangle a candidate, while they are
+	opaque in it; where it cannot be made, no scene, as where the scene
+	itself cannot be: the pass's walks again need it) */
+	if (rt.objects_opaque)
+	{
+		struct rt_scene *twin = &rt.candidates[scene - rt.scenes];
+
+		if (!rt_scene_room(twin, rt.given_count))
+		{
+			if (!rt.failed_said)
+				host_logf(HOST_LOG_WARN, "vulkan: the ray-traced scene's twin cannot be made: no scene");
+			rt.failed_said = 1;
+			return 0;
+		}
+		memcpy(twin->instances.mapped, written, (size_t)count * sizeof(*written));
+		for (index = 0; index < count; index++)
+		{
+			VkAccelerationStructureInstanceKHR *each = &((VkAccelerationStructureInstanceKHR *)twin->instances.mapped)[index];
+
+			if (each->mask != XGPU_WORLD_AO_INSTANCE_STRUCTURE)
+				each->flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+		}
+		rt_scene_build(commands, twin, count);
+		twin->used = serial;
+	}
 	rt.current = (int)(scene - rt.scenes);
 	rt.instances_at = RT_HIT_INSTANCES + (uint32_t)rt.current * RT_INSTANCE_WORDS;
 	return 1;
@@ -3343,6 +3397,17 @@ VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void)
 		return VK_NULL_HANDLE;
 	scene->used = xgpu_vulkan_serial();
 	return scene->structure;
+}
+
+VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void)
+{
+	struct rt_scene *twin;
+
+	if (!rt.ready || rt.current < 0 || !rt.objects_opaque || !rt.candidates[rt.current].built)
+		return xgpu_vulkan_rt_scene();
+	twin = &rt.candidates[rt.current];
+	twin->used = xgpu_vulkan_serial();
+	return twin->structure;
 }
 
 int xgpu_vulkan_rt_ready(void)
@@ -3450,6 +3515,10 @@ void xgpu_vulkan_rt_destroy(void)
 			rt.destroy(rt.device, rt.scenes[which].structure, NULL);
 		rt_buffer_free(&rt.scenes[which].storage);
 		rt_buffer_free(&rt.scenes[which].instances);
+		if (rt.candidates[which].structure)
+			rt.destroy(rt.device, rt.candidates[which].structure, NULL);
+		rt_buffer_free(&rt.candidates[which].storage);
+		rt_buffer_free(&rt.candidates[which].instances);
 	}
 	if (rt.empty.structure)
 		rt.destroy(rt.device, rt.empty.structure, NULL);

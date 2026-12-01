@@ -330,6 +330,9 @@ layout(set = 1, binding = 3) uniform usampler2D guides;
 layout(set = 1, binding = 4) uniform sampler2D light_table;
 layout(set = 1, binding = 5) uniform sampler2D reservoirs;
 layout(set = 3, binding = 8) uniform accelerationStructureEXT scene;
+// (its twin, every object triangle a candidate: walked again where a hit was an object left out; xgpu_vulkan_rt.c's
+// rt.candidates)
+layout(set = 3, binding = 15) uniform accelerationStructureEXT scene_candidates;
 layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
@@ -538,30 +541,45 @@ bool candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool test, bool tint, flo
 // The first surface it is blocked by ends the walk (gl_RayFlagsTerminateOnFirstHitEXT: any one blocks it, which is
 // nearest does not matter, and the transparent ones met before it are 0 all the same). tint false: whether it is
 // clear alone (visible_from's), the transparent surfaces' light not read
+// The objects' opaque geometry stops a ray in the hardware, as the structure's does (xgpu_vulkan_rt.c's
+// rt_instance_of), so the objects left out are left out after the walk: where the hit it ends on is one of theirs,
+// the walk is made again in the scene's twin, whose object triangles are every one a candidate (scene_candidates), each
+// left out or taken as it comes, which is what the walk was before. The first walk is exact where it ends on nothing (it met no opaque
+// surface, so no candidate was skipped but those left out) or on a surface taken (any blocks it).
 float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
     bool tint, out vec3 through)
 {
-    through = vec3(1.0);
     vec3 unit = normalize(d);
     vec2 cone = vec2(pixel_wide(origin), 0.0);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
-    while (rayQueryProceedEXT(q))
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        bool taken = candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
-        if (!taken)
-            continue;
-        vec3 let_through;
-        if (candidate_taken(q, unit, cone, true, tint, uintBitsToFloat(0x7f800000u), let_through))
-            rayQueryConfirmIntersectionEXT(q);
+        through = vec3(1.0);
+        if (walk == 0u)
+            rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
         else
-            through *= let_through;
-    }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-    {
-        through = vec3(0.0);
-        return 0.0;
+            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
+        while (rayQueryProceedEXT(q))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            bool taken = candidate == 0 ||
+                (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
+            if (!taken)
+                continue;
+            vec3 let_through;
+            if (candidate_taken(q, unit, cone, true, tint, uintBitsToFloat(0x7f800000u), let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                through *= let_through;
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            break;
+        int hit = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        if (walk == 1u || hit == 0 || (uint(hit) != owner && uint(hit) != carrier && hit != receiver))
+        {
+            through = vec3(0.0);
+            return 0.0;
+        }
     }
     // (the weapon's pixel, its ray from the eye: the world shadows it where it shadows the eye, and the weapon and
     // hands shadow it where they stand between its own point and where the ray ends (the light's point, or along the

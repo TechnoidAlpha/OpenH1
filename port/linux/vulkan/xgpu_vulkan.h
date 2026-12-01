@@ -803,6 +803,10 @@ found) */
 /* (and, where the device has ray queries, the ray-traced scene's top-level
 acceleration structure: xgpu_vulkan_rt_scene) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE 8
+/* (and its twin with every object triangle a candidate, which the
+light-transport pass walks again where a hit was an object it leaves out:
+xgpu_vulkan_rt_scene_candidates) */
+#define XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES 15
 /* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask, which
 the surfaces found once a pixel read: a 2D image of four bytes, a channel a
 light, read by texel, a 1x1 of every light seen where none is traced;
@@ -1022,6 +1026,9 @@ struct xgpu_world_ao_instance_move;
 void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, uint32_t count);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
+/* the same scene with every object triangle a candidate (the scene itself
+where its objects are not opaque) */
+VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void);
 int xgpu_vulkan_rt_ready(void);
 /* (the core's: at the device's making and end) */
 struct xgpu_vulkan_rt_device

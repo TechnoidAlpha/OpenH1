@@ -110,7 +110,7 @@ enum
 	DECORATION_NON_UNIFORM = 5300,
 	CAPABILITY_FRAGMENT_SHADER_SAMPLE_INTERLOCK = 5363, CAPABILITY_FRAGMENT_SHADER_PIXEL_INTERLOCK = 5378,
 	OP_BEGIN_INVOCATION_INTERLOCK = 5364, OP_END_INVOCATION_INTERLOCK = 5365,
-	RAY_FLAGS_CULL_BACK_FACING_TRIANGLES = 0x10, RAY_QUERY_CANDIDATE = 0, RAY_QUERY_COMMITTED = 1,
+	RAY_FLAGS_NO_OPAQUE = 0x2, RAY_FLAGS_CULL_BACK_FACING_TRIANGLES = 0x10, RAY_QUERY_CANDIDATE = 0, RAY_QUERY_COMMITTED = 1,
 	EXECUTION_MODEL_VERTEX = 0, EXECUTION_MODEL_FRAGMENT = 4, EXECUTION_MODEL_GL_COMPUTE = 5,
 	EXECUTION_MODE_LOCAL_SIZE = 17, BUILT_IN_GLOBAL_INVOCATION_ID = 28,
 	EXECUTION_MODE_ORIGIN_UPPER_LEFT = 7, EXECUTION_MODE_EARLY_FRAGMENT_TESTS = 9, EXECUTION_MODE_DEPTH_REPLACING = 12,
@@ -9999,27 +9999,19 @@ static unsigned int lt_table_rows(struct module *m, unsigned int image)
 	return op2(m, OP_COMPOSITE_EXTRACT, m->t_int, image_size(m, image, m->t_iv2), 1);
 }
 
-/* whether the segment from origin toward target is clear short of the
-emitter (its radius, as the pass ends its rays: lt/e1.frag's light_sample),
-its owner's instance and the receiver's own left out, the structure never:
-1 or 0 */
-static unsigned int lt_forward_visible(struct module *m, struct pixel_state *state, unsigned int origin,
-	unsigned int target, unsigned int radius, unsigned int owner, unsigned int receiver)
+/* lt_forward_visible's walk of the query from origin along d for t_max
+with flags: each candidate taken (rt_candidate_commits) but the light's
+owner's and the receiver's */
+static void lt_forward_walk(struct module *m, struct words *locals, unsigned int query, unsigned int origin,
+	unsigned int d, unsigned int t_max, unsigned int owner, unsigned int receiver, unsigned int flags)
 {
-	struct words *locals = &state->locals;
-	unsigned int query = local(m, locals, type0(m, OP_TYPE_RAY_QUERY)), seen = local(m, locals, m->t_float);
-	unsigned int candidate = constant_int(m, RAY_QUERY_CANDIDATE), committed = constant_int(m, RAY_QUERY_COMMITTED);
-	unsigned int ray = fsub(m, 3, target, origin), length = flength(m, ray), d, t_max, operands[8], merge;
+	unsigned int candidate = constant_int(m, RAY_QUERY_CANDIDATE), operands[8], mine_merge;
 	unsigned int header = id_new(m), condition = id_new(m), body = id_new(m), next = id_new(m), loop_merge = id_new(m);
-	unsigned int custom, structure, other, mine_merge;
+	unsigned int custom, structure, other;
 
-	store(m, seen, constant_float(m, 1.0f));
-	d = fdiv(m, 3, ray, splat(m, 3, fmax_scalar(m, 1, length, 1.0e-6f)));
-	t_max = fsub(m, 1, length, fmax_scalar(m, 1, fmul(m, 1, radius, constant_float(m, 1.5f)), 0.1f));
-	selection_begin(m, compare(m, OP_F_ORD_GREATER_THAN, t_max, constant_float(m, 0.0f)), &merge);
 	operands[0] = query;
 	operands[1] = load(m, type0(m, OP_TYPE_ACCELERATION_STRUCTURE), m->rt_reflection_scene);
-	operands[2] = constant_uint(m, 0);
+	operands[2] = constant_uint(m, flags);
 	operands[3] = constant_uint(m, XGPU_SPIRV_RT_MASK_AO);
 	operands[4] = origin;
 	operands[5] = constant_float(m, 0.0f);
@@ -10047,6 +10039,38 @@ static unsigned int lt_forward_visible(struct module *m, struct pixel_state *sta
 	label_at(m, next);
 	branch(m, header);
 	label_at(m, loop_merge);
+}
+
+/* whether the segment from origin toward target is clear short of the
+emitter (its radius, as the pass ends its rays: lt/e1.frag's light_sample),
+its owner's instance and the receiver's own left out, the structure never:
+1 or 0. The objects' opaque geometry stops it in the hardware, as the structure's does
+(xgpu_vulkan_rt.c's rt_instance_of, with the light-transport pass on), so
+where the hit it ends on is the owner's or the receiver's it is walked
+again with every triangle a candidate (RAY_FLAGS_NO_OPAQUE), theirs left
+out as they come, as lt/e1.frag's visible_through is */
+static unsigned int lt_forward_visible(struct module *m, struct pixel_state *state, unsigned int origin,
+	unsigned int target, unsigned int radius, unsigned int owner, unsigned int receiver)
+{
+	struct words *locals = &state->locals;
+	unsigned int query = local(m, locals, type0(m, OP_TYPE_RAY_QUERY)), seen = local(m, locals, m->t_float);
+	unsigned int committed = constant_int(m, RAY_QUERY_COMMITTED);
+	unsigned int ray = fsub(m, 3, target, origin), length = flength(m, ray), d, t_max, merge, again_merge;
+	unsigned int hit, again;
+
+	store(m, seen, constant_float(m, 1.0f));
+	d = fdiv(m, 3, ray, splat(m, 3, fmax_scalar(m, 1, length, 1.0e-6f)));
+	t_max = fsub(m, 1, length, fmax_scalar(m, 1, fmul(m, 1, radius, constant_float(m, 1.5f)), 0.1f));
+	selection_begin(m, compare(m, OP_F_ORD_GREATER_THAN, t_max, constant_float(m, 0.0f)), &merge);
+	lt_forward_walk(m, locals, query, origin, d, t_max, owner, receiver, 0);
+	hit = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query, committed);
+	again = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_I_NOT_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_TYPE,
+		m->t_uint, query, committed), constant_uint(m, 0)), op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_I_NOT_EQUAL,
+		m->t_bool, hit, constant_int(m, 0)), op2(m, OP_LOGICAL_OR, m->t_bool, op2(m, OP_I_EQUAL, m->t_bool, hit, owner),
+		op2(m, OP_I_EQUAL, m->t_bool, hit, receiver))));
+	selection_begin(m, again, &again_merge);
+	lt_forward_walk(m, locals, query, origin, d, t_max, owner, receiver, RAY_FLAGS_NO_OPAQUE);
+	selection_end(m, again_merge);
 	store(m, seen, fselect(m, op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_TYPE, m->t_uint, query,
 		committed), constant_uint(m, 0)), constant_float(m, 1.0f), constant_float(m, 0.0f)));
 	selection_end(m, merge);
