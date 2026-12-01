@@ -31,5 +31,8 @@ size: the caller frees them; NULL for one that cannot be read
 multipurpose maps) */
 unsigned long *xgpu_texture_texels(unsigned int format_word, unsigned int size_word, const unsigned char *texels,
 	unsigned long largest, unsigned long *width, unsigned long *height);
+/* ... let go of (the C library's heap, as they were made: never the game's
+own free, which a file with cseries.h has in its place; NULL nothing) */
+void xgpu_texture_texels_free(unsigned long *texels);
 
 #endif

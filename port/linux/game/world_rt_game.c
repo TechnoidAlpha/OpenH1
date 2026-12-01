@@ -1179,6 +1179,11 @@ void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)
 	return _texture_cache_bitmap_get_hardware_format(bitmap, TRUE, TRUE);
 }
 
+void world_rt_source_texels_free(unsigned long *texels)
+{
+	xgpu_texture_texels_free(texels);
+}
+
 unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,
 	unsigned long *width, unsigned long *height)
 {

@@ -213,6 +213,11 @@ unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, uns
 	return NULL;
 }
 
+void world_rt_source_texels_free(unsigned long *texels)
+{
+	(void)texels;
+}
+
 /* (no objects' shading, and no generic shader's stages, here) */
 int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
 {

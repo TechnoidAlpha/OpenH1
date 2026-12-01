@@ -741,6 +741,11 @@ int xgpu_texture_average_color(unsigned int format_word, unsigned int size_word,
 
 /* ---------- a texture's texels at a small level (xgpu_coverage.h) */
 
+void xgpu_texture_texels_free(unsigned long *texels)
+{
+	free(texels);
+}
+
 unsigned long *xgpu_texture_texels(unsigned int format_word, unsigned int size_word, const unsigned char *texels,
 	unsigned long largest, unsigned long *width, unsigned long *height)
 {

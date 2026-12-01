@@ -841,7 +841,7 @@ static boolean lt_sprite_mean(long bitmap_group, short sequence_index, short spr
 	texels = world_rt_source_texels(&map, LT_SPRITE_TEXELS, &width, &height);
 	if (!texels || !width || !height)
 	{
-		free(texels);
+		world_rt_source_texels_free(texels);
 		return FALSE;
 	}
 	x0 = sprite ? (unsigned long)MAX(0.0f, floorf(sprite->bounds.x0 * (float)width)) : 0;
@@ -865,7 +865,7 @@ static boolean lt_sprite_mean(long bitmap_group, short sequence_index, short spr
 			count++;
 		}
 	}
-	free(texels);
+	world_rt_source_texels_free(texels);
 	for (channel = 0; channel < 3; channel++)
 		mean[channel] = count ? (float)(sum[channel] / (double)count) : 0.0f;
 	if (lt_sprite_mean_count < LT_SPRITE_MEANS)
