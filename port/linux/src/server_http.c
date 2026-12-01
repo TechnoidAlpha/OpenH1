@@ -3065,8 +3065,9 @@ int server_http_start(void)
 		return 0;
 	}
 	/* (SO_REUSEADDR, Winsock's level and name: a restart takes its port at
-	once; not on Windows, where it lets another program take the port too) */
-#ifndef _WIN32
+	once; not on Windows, where it lets another program take the port too: the
+	Windows build's guest has HALO_WINDOWS, not _WIN32) */
+#if !defined(_WIN32) && !defined(HALO_WINDOWS)
 	posix_socket_setsockopt(listener, 0xFFFF, 0x0004, &reuse, sizeof(reuse));
 #else
 	(void)reuse;

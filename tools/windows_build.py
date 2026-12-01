@@ -94,7 +94,8 @@ SHARED_HOST_SOURCES = ["host_audio_route.c", "host_common.c", "host_https.c", "h
                        "host_watch_hash.c"]
 # the posix.h and update.h functions the guest's platform layer calls, on
 # Windows (port/windows/src)
-WIN32_HOST_SOURCES = ["win32_files.c", "win32_net.c", "win32_p2p.c", "win32_update.c", "win32_upnp.c"]
+WIN32_HOST_SOURCES = ["win32_files.c", "win32_net.c", "win32_p2p.c", "win32_steam_workshop.c", "win32_update.c",
+                      "win32_upnp.c"]
 # the host's libraries (with SDL3.lib and delayimp.lib, for the delay-loaded
 # SDL3.dll): Winsock and its helpers, the random number generator, timers,
 # WaitOnAddress (synchronization), the window's and registry's functions,

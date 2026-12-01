@@ -78,8 +78,9 @@ int steam_workshop_read_libraries(const char *text, int length, char (*paths)[ST
 
 /* ---------- the catalog */
 
-#ifdef _WIN32
-/* Windows-only registry reader; keeps Windows SDK headers out of Xbox-facing units. */
+#if defined(_WIN32) || defined(HALO_WINDOWS)
+/* the Steam folders the Windows registry names: port/windows/src/win32_steam_workshop.c, which keeps the Windows
+SDK's headers out of the game's units (the Windows build's guest asks its host for it: port/windows/host) */
 int steam_workshop_windows_roots(char (*paths)[STEAM_WORKSHOP_PATH_SIZE], int maximum);
 #endif
 

@@ -5686,6 +5686,14 @@ static int config_skip_line(char *text, int line_number, const char *message)
 		{
 			snprintf(hint, sizeof(hint), ": text needs quotes, %s = \"%.*s\"", key, (int)(value_end - value), value);
 		}
+		/* (a Windows path in double quotes: its backslashes are escapes
+		there, "C:\Steam" a bad one; in single quotes they are the text) */
+		else if (value_end - value > 2 && *value == '"' && value_end[-1] == '"' &&
+			memchr(value, '\\', (size_t)(value_end - value)))
+		{
+			snprintf(hint, sizeof(hint), ": a Windows path goes in single quotes, %s = '%.*s'", key,
+				(int)(value_end - value - 2), value + 1);
+		}
 	}
 	platform_log("config.toml line %d cannot be read (%s), so it is skipped%s", line_number, reason, hint);
 	memset(line, ' ', (size_t)(end - line));
