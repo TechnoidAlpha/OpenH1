@@ -670,6 +670,41 @@ static struct
 	float basis[6][3][3];
 } sky = { .category = XGPU_STREAM_CATEGORY_NONE };
 
+/* The ray-traced lighting's deferred decals (~/dev/rt2-rt-audit.md, group
+C): in a view the compose lit, each of the level's decals (the game's
+categories _rasterizer_profile_environment_decals_light, _alpha_tested,
+_primary and _secondary: DECAL_CATEGORY_*) is drawn into the material
+pass's targets by its own blend (xgpu_spirv.h's XGPU_SPIRV_DECAL_*: its
+pipeline's variant, xgpu_spirv_options' decal_gbuffer), so the compose
+lights it by the surface's light and the denoisers' guides have it, in
+place of its colour over the lit picture. The attachments: the diffuse
+albedo, the emission (the second), the specular albedo and the decals'
+light (light, RGBA16F, the window's size: the light layer's light, a 1 in
+alpha where a decal drew; cleared before the compose, which adds it). The
+compose is drawn again at the decals' pixels alone once their categories
+end (pending, decal_compose_again), into the window it drew (color,
+format, rectangle, pass). Each pipeline's variants (entries, definitions:
+[0] after the diffuse texture pass, [1] before it) made with the map's
+preparation (a draw whose pixel shader is the game's decal shader,
+decal_shader) and the one being drawn or made (drawing, making: its blend
+mode). A min or max decal (not affine) is drawn as before */
+#define DECAL_CATEGORY_LIGHT 6u
+#define DECAL_CATEGORY_ALPHA_TESTED 7u
+#define DECAL_CATEGORY_TEXTURES 8u
+#define DECAL_CATEGORY_PRIMARY 9u
+#define DECAL_CATEGORY_SECONDARY 10u
+static struct
+{
+	struct stream_pipeline *entries[2];
+	struct xgpu_stream_pipeline_define *definitions[2];
+	struct stream_pipeline *drawing;
+	int making, under, pending, said;
+	struct xgpu_vulkan_image *light, *color;
+	uint8_t format;
+	int32_t rectangle[4];
+	struct xgpu_world_ao_pass pass;
+} decal;
+
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
 has come (the previous registers kept from then on); a window's objects
 drawing their motion (objects) into the objects' image (RGBA32F: the
@@ -2049,7 +2084,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	/* (and, where the device's reads are not in rasterization order, its
 	own triangles over the same pixel ordered by the interlock: interlocked) */
 	entry->interlocked = 0;
-	if (interlocked(definition) && !glass.making)
+	if (interlocked(definition) && !glass.making && !decal.making)
 	{
 		options.interlock = options.input_samples > 1 && stream.capabilities.sample_interlock ?
 			XGPU_SPIRV_INTERLOCK_SAMPLE : XGPU_SPIRV_INTERLOCK_PIXEL;
@@ -2061,7 +2096,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	options.reversed_depth = XGPU_VULKAN_REVERSED_DEPTH;
 	options.subgroups = stream.capabilities.subgroups;
 	/* (display.temporal_aa: a window's objects' variant, its motion too) */
-	options.motion = motion.making != 0 || prepass.motion_making || material.making;
+	options.motion = (motion.making != 0 || prepass.motion_making || material.making) && !decal.making;
 	/* (the light-transport pass: its surfaces and twins, its light model) */
 	options.light_transport = variant->light_transport;
 	/* (display.rt_reflections: rt_reflection_of) */
@@ -2069,6 +2104,11 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 		&options.world_position_projected);
 	/* (forward glass's layer's variant: glass_trace) */
 	options.glass_layer = glass.making != 0;
+	/* (a deferred decal's variant: its colour into the material pass's
+	targets, unlit (the compose lights it), decal_draw) */
+	options.decal_gbuffer = decal.making;
+	if (decal.making)
+		entry->rt_reflection = 0;
 	program = malloc(sizeof(*program));
 	if (!program)
 		return 0;
@@ -2085,9 +2125,9 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	pixel_program_convert(&definition->pixel_program, &pixel);
 	/* (the light-transport pass on: a draw that fogs reads the volumetric
 	fog in its fog register's place, lt/fog.glsl) */
-	entry->lt_fog = variant->light_transport && pixel.fog;
+	entry->lt_fog = variant->light_transport && pixel.fog && !decal.making;
 	options.lt_fog = entry->lt_fog;
-	if (variant->light_transport && !lighting && (!pixel.dynamic_lights ||
+	if (variant->light_transport && !decal.making && !lighting && (!pixel.dynamic_lights ||
 		pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID) && xgpu_spirv_vertex_light(program, &light_normal) &&
 		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0)
 	{
@@ -2113,6 +2153,13 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	pixel_program_convert(&definition->pixel_program, &pixel);
 	pixel.material_maps = xgpu_pixel_program_material_maps(&pixel, definition->key.pixel.texture_modes);
 	pixel.rt_reflection = entry->rt_reflection;
+	/* (a deferred decal's colour as Halo's: no light of the grid's, no
+	display.hdr shaping, the compose's light and the tone map after) */
+	if (decal.making)
+	{
+		pixel.dynamic_lights = 0;
+		pixel.hdr = 0;
+	}
 	if (entry->lt_light)
 	{
 		pixel.dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
@@ -2133,7 +2180,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 		snprintf(name, sizeof(name), "ps_%08x_%02x%02x%02x%02x_fovea%u_effect%u%u%s", bytes_hash(&definition->pixel_program,
 			sizeof(definition->pixel_program)), options.border[0], options.border[1], options.border[2], options.border[3],
 			variant->foveated, (unsigned)options.effect, (unsigned)options.effect_fade, options.motion ? "_motion" :
-			options.glass_layer ? "_glass" : "");
+			options.glass_layer ? "_glass" : options.decal_gbuffer ? "_decal" : "");
 		shader_dump(name, &module);
 		entry->pixel_shader = xgpu_vulkan_shader(module.words, module.count);
 		free(module.words);
@@ -2964,6 +3011,8 @@ static int world_waited(void)
 	return (stream.wait_world && xgpu_vulkan_lt_mode()) || frames_fixed();
 }
 
+static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline);
+
 static int draw_pipeline(const struct draw_input *input, int apart)
 {
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
@@ -2989,9 +3038,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	}
 	/* (display.temporal_aa: a window's objects, into the motion too; those
 	that write it with their variant's shaders, the rest through it) */
-	motion_drawn = draw_motion_drawn();
+	motion_drawn = !decal.drawing && draw_motion_drawn();
 	motion_writes = motion_drawn && motion_writer(stream.definition) && motion_tables();
-	entry = glass.drawing ? glass.drawing : material.check_drawing ? material.check_drawing :
+	entry = decal.drawing ? decal.drawing : glass.drawing ? glass.drawing : material.check_drawing ? material.check_drawing :
 		material.drawing ? material.drawing :
 		prepass.drawing ? prepass.drawing :
 		motion_writes ? &motion.entries[stream.pipeline_id] : &stream.pipelines[stream.pipeline_id];
@@ -3124,6 +3173,11 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
 		}
 	}
+	/* (a deferred decal: into the material pass's targets by its blend
+	mode's, one sample, over the window's depth as the decal tests it:
+	decal_draw) */
+	else if (decal.drawing)
+		decal_pipeline(&pipeline);
 	/* (HALO_LT_MATERIAL_CHECK: the game's own texture pass, its pixel
 	shader's colour and alpha, unblended, over the same depth, equal) */
 	else if (material.check_drawing)
@@ -3685,6 +3739,9 @@ static void compose_unlit(void)
 
 static int material_draw(const struct draw_input *input);
 static void material_illumination_check(const struct draw_input *input);
+static int decal_categories(uint32_t category);
+static void decal_compose_again(void);
+static int decal_draw(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
 static void sky_capture(const struct draw_input *input);
 
@@ -3728,6 +3785,10 @@ static void draw_input(const struct draw_input *input)
 			material_illumination_check(input);
 		return;
 	}
+	/* (the decals' categories ended without a category of their own after
+	them: the compose again at their pixels, before this draw) */
+	if (decal.pending && !decal_categories(sky.category))
+		decal_compose_again();
 	/* (M3: a structure pass the compose lit, left out; M7: and not
 	prepared, its pipeline nor its twin) */
 	if (compose_skips() || (material_preparing() && compose_pass()))
@@ -3748,6 +3809,10 @@ static void draw_input(const struct draw_input *input)
 		material.masking = 0;
 		return;
 	}
+	/* (a level's decal in a composed view: into the material pass's
+	targets; a map prepared, its variants made too) */
+	if (decal_draw(input))
+		return;
 	compose_unlit();
 	draw_walk(input);
 	sky_capture(input);
@@ -3932,6 +3997,223 @@ static void glass_trace(const struct draw_input *input)
 		host_logf(HOST_LOG_INFO, "vulkan: forward glass: its reflection its own mirror ray, traced from its surface "
 			"(pipeline %u first)", (unsigned)stream.pipeline_id);
 	}
+	targets_bind();
+}
+
+/* ---------- the ray-traced lighting's deferred decals (the struct decal above) */
+
+/* the game's categories of the level's decals (and the diffuse texture
+pass between them, which the compose lit) */
+static int decal_categories(uint32_t category)
+{
+	return category >= DECAL_CATEGORY_LIGHT && category <= DECAL_CATEGORY_SECONDARY;
+}
+
+/* a decal's blend mode on the material pass's targets (xgpu_spirv.h's
+XGPU_SPIRV_DECAL_*) from its own blend (rasterizer_xbox.c's
+rasterizer_set_framebuffer_blend_function's), drawn before the diffuse
+texture pass (under) or after it; 0 none (unblended, min, max: not affine) */
+static int decal_mode(const struct xgpu_stream_pipeline_key *key, int under)
+{
+	int source = key->blend_source, destination = key->blend_destination, operation = key->blend_operation;
+
+	if (!key->blend)
+		return XGPU_SPIRV_DECAL_NONE;
+	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_DESTINATION_COLOR && destination == XGPU_BLEND_ZERO)
+		return XGPU_SPIRV_DECAL_MULTIPLY;
+	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_DESTINATION_COLOR &&
+		destination == XGPU_BLEND_SOURCE_COLOR)
+		return XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY;
+	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_SOURCE_ALPHA &&
+		destination == XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA)
+		return under ? XGPU_SPIRV_DECAL_UNDER : XGPU_SPIRV_DECAL_OVER;
+	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_ONE && destination == XGPU_BLEND_ONE)
+		return under ? XGPU_SPIRV_DECAL_LIGHT : XGPU_SPIRV_DECAL_EMISSION;
+	if (operation == XGPU_BLEND_REVERSE_SUBTRACT && source == XGPU_BLEND_ONE && destination == XGPU_BLEND_ONE)
+		return under ? XGPU_SPIRV_DECAL_LIGHT_SUBTRACT : XGPU_SPIRV_DECAL_EMISSION;
+	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_ONE && destination == XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA)
+		return under ? XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT : XGPU_SPIRV_DECAL_PREMULTIPLIED;
+	return XGPU_SPIRV_DECAL_NONE;
+}
+
+/* (a map prepared, where the game's categories are not sent) a draw whose
+pixel shader is the game's decal shader (rasterizer_xbox_decals.c's
+_rasterizer_decals_begin and blend function's: one texture times the
+vertex colour into r0, the final combiner r0; the combiner states by
+xdk_pdb.h's D3DRS_PS* order: ALPHAOUTPUTS0 26, FINALCOMBINERINPUTSABCD 8,
+EFG 9, RGBINPUTS0 34, RGBOUTPUTS0 45) */
+static int decal_shader(const struct xgpu_stream_pipeline_define *definition)
+{
+	const uint32_t *state = definition->key.pixel.combiner_state;
+
+	return definition->key.blend && state[8] == 0x0000000Cu && state[9] == 0x00001C00u && state[45] == 0xC00u &&
+		state[46] == 0xC00u && state[27] == 0xC00u && (state[34] == 0x08040000u || state[34] == 0x28240820u ||
+		state[34] == 0xA8240820u);
+}
+
+/* the pipeline of the decal's variant being drawn or made (draw_pipeline):
+its attachments the diffuse albedo, the emission, the specular albedo
+(blended as the first, its rgb alone; the specular written by a multiply
+after the diffuse texture pass alone, the reflection's mask Halo's multiply
+writes) and the decals' light (added to) */
+static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
+{
+	int mode = decal.making;
+
+	pipeline->color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->color_read = pipeline->color_store = 0;
+	pipeline->color_mask = 7;
+	pipeline->samples = 1;
+	pipeline->view_mask = 0;
+	pipeline->depth_write = 0;
+	pipeline->blend = 1;
+	pipeline->blend_operation = XGPU_BLEND_ADD;
+	switch (mode)
+	{
+	case XGPU_SPIRV_DECAL_MULTIPLY:
+	case XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY:
+	case XGPU_SPIRV_DECAL_UNDER:
+		pipeline->blend_source = XGPU_BLEND_DESTINATION_COLOR;
+		pipeline->blend_destination = XGPU_BLEND_ZERO;
+		break;
+	case XGPU_SPIRV_DECAL_OVER:
+		pipeline->blend_source = XGPU_BLEND_SOURCE_ALPHA;
+		pipeline->blend_destination = XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA;
+		break;
+	case XGPU_SPIRV_DECAL_PREMULTIPLIED:
+	case XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT:
+		pipeline->blend_source = XGPU_BLEND_ONE;
+		pipeline->blend_destination = XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA;
+		break;
+	default:
+		/* (EMISSION: its own operation, add or reverse subtract; the light's
+		added to (its subtraction's negative)) */
+		pipeline->blend_source = XGPU_BLEND_ONE;
+		pipeline->blend_destination = XGPU_BLEND_ONE;
+		if (mode == XGPU_SPIRV_DECAL_EMISSION)
+			pipeline->blend_operation = stream.definition->key.blend_operation;
+		break;
+	}
+	pipeline->motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->motion_mask = 7;
+	pipeline->motion_blended = 1;
+	memset(pipeline->extra_formats, 0, sizeof(pipeline->extra_formats));
+	pipeline->extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->extra_blended = 1;
+	pipeline->extra_added = 2;
+	pipeline->extra_unwritten = (mode == XGPU_SPIRV_DECAL_MULTIPLY || mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY) &&
+		!decal.under ? 0 : 1;
+}
+
+/* a decal's variant drawn (or, a map prepared, made) with the draw's own
+state, its entry the variant's (made again where its pipeline id's
+definition changed); made now and waited for where the preparation left
+it out: never a decal over the lit picture in its place */
+static int decal_variant_draw(const struct draw_input *input, int under, int mode)
+{
+	uint32_t id = stream.pipeline_id;
+	int made;
+
+	if (!decal.entries[under])
+	{
+		decal.entries[under] = calloc(XGPU_STREAM_PIPELINES, sizeof(*decal.entries[under]));
+		decal.definitions[under] = calloc(XGPU_STREAM_PIPELINES, sizeof(*decal.definitions[under]));
+		if (!decal.entries[under] || !decal.definitions[under])
+		{
+			free(decal.entries[under]);
+			free(decal.definitions[under]);
+			decal.entries[under] = NULL;
+			decal.definitions[under] = NULL;
+			return 0;
+		}
+	}
+	if (!id || id >= XGPU_STREAM_PIPELINES)
+		return 0;
+	if (memcmp(&decal.definitions[under][id], stream.definition, sizeof(*stream.definition)))
+	{
+		decal.definitions[under][id] = *stream.definition;
+		memset(&decal.entries[under][id], 0, sizeof(decal.entries[under][id]));
+	}
+	decal.drawing = &decal.entries[under][id];
+	decal.making = mode;
+	decal.under = under;
+	stream.world_now = !stream.preparing;
+	(void)draw_pipeline(input, 0);
+	stream.world_now = 0;
+	made = decal.entries[under][id].state == XGPU_STREAM_PIPELINE_MADE;
+	decal.making = 0;
+	decal.drawing = NULL;
+	return made;
+}
+
+/* a draw of the level's decals in a view the compose lit: drawn into the
+material pass's targets (the struct decal above); TRUE where it was, the
+draw then done. A map prepared with the light pass: a decal shader's
+variants made, both (after and before the diffuse texture pass), FALSE
+(its own pipeline made too, for a view the compose does not light) */
+static int decal_draw(const struct draw_input *input)
+{
+	struct stream_target *color, *depth;
+	struct xgpu_vulkan_image *extras[3];
+	uint32_t category = sky.category;
+	int under, mode;
+
+	if (!stream.definition)
+		return 0;
+	if (stream.preparing)
+	{
+		if (xgpu_vulkan_lt_mode() && material_replacing() && decal_shader(stream.definition))
+			for (under = 0; under < 2; under++)
+			{
+				mode = decal_mode(&stream.definition->key, under);
+				if (mode)
+					(void)decal_variant_draw(input, under, mode);
+			}
+		return 0;
+	}
+	if (!material.owned || !material.composed || !material.drawn || !decal.light || !decal_categories(category) ||
+		category == DECAL_CATEGORY_TEXTURES)
+		return 0;
+	under = category == DECAL_CATEGORY_LIGHT || category == DECAL_CATEGORY_ALPHA_TESTED;
+	mode = decal_mode(&stream.definition->key, under);
+	if (!mode)
+		return 0;
+	color = target_get(stream.color);
+	depth = target_get(stream.depth);
+	if (!color || color->image != decal.color || !depth || !depth->image || stream.samples > 1 || stream.views > 1)
+		return 0;
+	extras[0] = material.targets[2];
+	extras[1] = material.targets[1];
+	extras[2] = decal.light;
+	xgpu_vulkan_set_extra_targets(extras, 3, material.targets[0]);
+	xgpu_vulkan_set_target_views(material.targets[0], depth->image, 0, 1);
+	if (!decal_variant_draw(input, under, mode))
+		xgpu_vulkan_fail("deferred decals: a decal's variant could not be made (pipeline %u)",
+			(unsigned)stream.pipeline_id);
+	else
+		decal.pending = 1;
+	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+	targets_bind();
+	if (!decal.said)
+	{
+		decal.said = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: deferred decals: the level's decals drawn into the material pass's targets, "
+			"lit by the compose (pipeline %u first)", (unsigned)stream.pipeline_id);
+	}
+	return 1;
+}
+
+/* the compose drawn again at the decals' pixels, into the window it drew,
+after the decals' categories (pending) */
+static void decal_compose_again(void)
+{
+	if (!decal.pending)
+		return;
+	decal.pending = 0;
+	if (!xgpu_vulkan_lt_compose(decal.color, decal.format, decal.rectangle, &decal.pass, prepass.inputs, decal.light,
+		1))
+		xgpu_vulkan_fail("deferred decals: the compose not drawn again at their pixels");
 	targets_bind();
 }
 
@@ -6859,6 +7141,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		static const float zero[4];
 		int32_t whole[1][4];
 
+		/* (the decals of the view before composed, before this one's light) */
+		decal_compose_again();
 		/* (the replay's checkpoint, between the frame before and this) */
 		xgpu_vulkan_lt_checkpoint_service();
 		/* (forward glass: this frame's pass, not the last's: glass_trace) */
@@ -7080,8 +7364,27 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			whose setting turns multisampling off (d3d8_device.c's
 			anti_aliasing_read)) */
 			else if (color && color->image && !(stream.samples > 1 && color->multisampled))
+			{
+				/* (the decals' light cleared, for the decals the walk draws
+				into the material pass's targets: decal_draw; the window this
+				compose drew, for the compose again at their pixels) */
+				static const float zero[4];
+				int32_t whole[1][4] = { { 0, 0, (int32_t)prepass.width, (int32_t)prepass.height } };
+
+				decal.light = prepass_image(decal.light, XGPU_VULKAN_FORMAT_RGBA16F, prepass.width, prepass.height);
+				if (decal.light)
+				{
+					xgpu_vulkan_set_target_views(decal.light, NULL, 0, 1);
+					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
+						XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
+				}
+				decal.color = color->image;
+				decal.format = color->format;
+				memcpy(decal.rectangle, full, sizeof(decal.rectangle));
+				decal.pass = lt_pass;
 				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &lt_pass,
-					prepass.inputs);
+					prepass.inputs, decal.light, 0);
+			}
 			/* (M7: the light is this frame's, drawn above with its pipelines
 			waited for (xgpu_vulkan_lt_draw), so the compose has it from the
 			first frame; one not composed still is a failure, the structure
@@ -7163,6 +7466,9 @@ static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
 	sky.category = category;
+	/* (the decals' categories ended: the compose again at their pixels) */
+	if (decal.pending && !decal_categories(category))
+		decal_compose_again();
 	xgpu_vulkan_pass_category(category);
 }
 

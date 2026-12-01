@@ -6472,6 +6472,76 @@ static unsigned int effect_fade(struct module *m, int fade_mode, unsigned int re
 	}
 }
 
+/* a deferred decal's targets (xgpu_spirv_options' decal_gbuffer; xgpu_spirv.h's
+XGPU_SPIRV_DECAL_*, whose blends the backend gives the targets): from its
+colour and alpha (result, Halo's, in its framebuffer's gamma), into albedo
+(location 0) and decal[0..2] (the emission, the specular albedo, the
+decals' light) */
+static void decal_outputs(struct module *m, int mode, unsigned int result, unsigned int albedo,
+	const unsigned int decal[3])
+{
+	unsigned int colour = xyz(m, result), alpha = extract(m, result, 3);
+	unsigned int one = constant_float(m, 1.0f), zero = constant_float(m, 0.0f);
+	unsigned int none = constant_splat(m, 3, 0.0f), drew = constant_v4(m, 0.0f, 0.0f, 0.0f, 1.0f);
+	unsigned int gamma = constant_splat(m, 3, 2.2f);
+	unsigned int linear = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, colour, 0.0f), gamma);
+	unsigned int factor, mask;
+
+	switch (mode)
+	{
+	case XGPU_SPIRV_DECAL_MULTIPLY:
+	case XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY:
+	case XGPU_SPIRV_DECAL_UNDER:
+		/* (the factor in Halo's gamma: C, 2C or lerp(1, C, a); its mask's
+		a or 2a) */
+		if (mode == XGPU_SPIRV_DECAL_MULTIPLY)
+		{
+			factor = colour;
+			mask = alpha;
+		}
+		else if (mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY)
+		{
+			factor = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
+			mask = fmul(m, 1, alpha, constant_float(m, 2.0f));
+		}
+		else
+		{
+			factor = fadd(m, 3, splat(m, 3, fsub(m, 1, one, alpha)), fmul(m, 3, colour, splat(m, 3, alpha)));
+			mask = one;
+		}
+		factor = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, factor, 0.0f), gamma), one);
+		store(m, albedo, factor);
+		store(m, decal[0], factor);
+		store(m, decal[1], splat(m, 4, mask));
+		store(m, decal[2], drew);
+		return;
+	case XGPU_SPIRV_DECAL_OVER:
+		store(m, albedo, vec4_of(m, linear, alpha));
+		store(m, decal[0], vec4_of(m, none, alpha));
+		break;
+	case XGPU_SPIRV_DECAL_EMISSION:
+		store(m, albedo, vec4_of(m, none, zero));
+		store(m, decal[0], vec4_of(m, linear, zero));
+		break;
+	case XGPU_SPIRV_DECAL_PREMULTIPLIED:
+		store(m, albedo, vec4_of(m, none, alpha));
+		store(m, decal[0], vec4_of(m, linear, alpha));
+		break;
+	default:
+		/* (LIGHT, LIGHT_SUBTRACT, PREMULTIPLIED_LIGHT: the albedo and emission
+		x (1 - a) for the last, as they are for the others (added 0)) */
+		store(m, albedo, vec4_of(m, none, mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT ? alpha : zero));
+		store(m, decal[0], vec4_of(m, none, mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT ? alpha : zero));
+		store(m, decal[1], constant_v4(m, 0.0f, 0.0f, 0.0f, 0.0f));
+		store(m, decal[2], vec4_of(m, mode == XGPU_SPIRV_DECAL_LIGHT_SUBTRACT ?
+			fsub(m, 3, none, linear) : linear, one));
+		return;
+	}
+	/* (the specular left: unwritten) */
+	store(m, decal[1], constant_v4(m, 0.0f, 0.0f, 0.0f, 0.0f));
+	store(m, decal[2], drew);
+}
+
 BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const struct xgpu_spirv_options *options,
 	struct xgpu_spirv_module *module)
 {
@@ -6519,6 +6589,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	BOOL self_illuminated = XGPU_HDR_IS_SELF_ILLUMINATED(program->hdr) && !program->source_blend;
 	unsigned int self_illumination_base = 0, self_illumination = 0;
 	unsigned int in_motion_current = 0, in_motion_previous = 0, motion_out = 0;
+	/* (a deferred decal's other targets: decal_outputs) */
+	unsigned int decal_out[3] = { 0, 0, 0 };
 	BOOL lt_forward;
 	/* (M6: a transparent lit by the light grid in its light input's place,
 	lt_light_combiners: 1 affine in it, -1 not, 0 none; the lightmap's stage,
@@ -6676,7 +6748,16 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	/* (display.temporal_aa: the motion, the second attachment's: the
 	previous position less the current, as a fraction of the view, x right
 	and y down, and the pixel's depth, which the resolve finds it still is) */
-	if (options->motion && !program->multiview && !world_inputs && !occluder)
+	if (options->decal_gbuffer)
+	{
+		static const char *const decal_names[3] = { "decal_emission", "decal_specular", "decal_light" };
+		int target;
+
+		for (target = 0; target < 3; target++)
+			decal_out[target] = interface_variable(&m, m.t_v4, STORAGE_OUTPUT, 1 + (unsigned int)target,
+				decal_names[target]);
+	}
+	else if (options->motion && !program->multiview && !world_inputs && !occluder)
 	{
 		in_motion_current = interface_variable(&m, m.t_v3, STORAGE_INPUT, XGPU_SPIRV_LOCATION_MOTION_CURRENT,
 			"xMotionCurrent");
@@ -7198,6 +7279,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			constant_uint(&m, 0), constant_uint(&m, 0), constant_uint(&m, 0) }));
 	else if (options->glass_layer)
 		store(&m, color_out, glass_layer_words(&m, &state));
+	else if (options->decal_gbuffer)
+		decal_outputs(&m, options->decal_gbuffer, finite4(&m, result), color_out, decal_out);
 	else
 		store(&m, color_out, finite4(&m, result));
 	if (motion_out)

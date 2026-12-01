@@ -17,6 +17,11 @@
 // pass's fog target no longer read). No light curve, no clamp but light's own floor (light is never negative: the
 // light image's sun share below 0 is the lightmap's, never read here), no lightmap. A pixel with no material (the
 // sky, an effect, a blended draw) is left as it is: the sky stays as Halo draws it.
+// The level's decals (deferred: xgpu_vulkan_stream.c's decal_draw) are drawn into the material pass's targets by their
+// own blends after this compose, and the light decals' light (Halo's light and alpha-tested layers, added to the light
+// before its diffuse texture multiplies it in) into the decals' light (rgb, a 1 where a decal drew). The compose is
+// then drawn again at the pixels a decal drew alone (DECALS, its sizes.x 1), their light the pass's plus the decals':
+//   linear = (diffuse + decals) * diffuse_albedo + reflected * specular_albedo + emission
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
@@ -27,6 +32,9 @@ layout(set = 0, binding = 1, std140) uniform Pass
 {
     vec4 camera[4];
     ivec4 corners;
+    // (at 1024: xgpu_vulkan_lt.c's lt_scale_params) x 1 drawn again at the decals' pixels alone
+    layout(offset = 1024) ivec4 other_corners;
+    ivec4 sizes;
 } pass;
 
 layout(set = 1, binding = 0) uniform sampler2D light;
@@ -34,6 +42,8 @@ layout(set = 1, binding = 1) uniform sampler2D diffuse_albedo;
 layout(set = 1, binding = 2) uniform sampler2D specular_albedo;
 layout(set = 1, binding = 3) uniform sampler2D emission;
 layout(set = 1, binding = 4) uniform usampler2D inputs;
+// (binding 5 the models' fog, no longer read; the decals' light)
+layout(set = 1, binding = 6) uniform sampler2D decals;
 // (the occlusion's set: the light grid, xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT_GRID; a 1x1 stand-in where none)
 layout(set = 3, binding = 12) uniform sampler2D lt_grid;
 
@@ -100,7 +110,11 @@ void main()
     uvec4 words = texelFetch(inputs, pixel, 0);
     if (albedo.a < 0.5 || (words.y & INPUT_PRESENT) == 0u)
         discard;
-    vec3 linear = max(texelFetch(light, pixel, 0).rgb, vec3(0.0)) * albedo.rgb + texelFetch(emission, pixel, 0).rgb;
+    vec4 decal = texelFetch(decals, pixel, 0);
+    if (pass.sizes.x == 1 && decal.a <= 0.0)
+        discard;
+    vec3 linear = max(texelFetch(light, pixel, 0).rgb + decal.rgb, vec3(0.0)) * albedo.rgb +
+        texelFetch(emission, pixel, 0).rgb;
     // (wide: twice the window's width, the reflections' radiance in its right half)
     int half_width = textureSize(diffuse_albedo, 0).x;
     if (textureSize(light, 0).x >= 2 * half_width)

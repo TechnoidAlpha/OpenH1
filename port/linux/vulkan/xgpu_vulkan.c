@@ -6675,13 +6675,29 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 		uint32_t extra;
 
 		memset(&blend_attachments[1], 0, sizeof(blend_attachments[1]));
+		/* (a decal into the material pass's targets: blended as the first) */
+		if (description->motion_blended)
+			blend_attachments[1] = blend_attachments[0];
 		blend_attachments[1].colorWriteMask = description->motion_mask & 15;
 		blend.attachmentCount = 2;
-		/* (the extra attachments past it: written whole, never blended) */
+		/* (the extra attachments past it: written whole, never blended; or,
+		a decal's, blended as the first or added to) */
 		for (extra = 0; extra + 1 < XGPU_VULKAN_EXTRA_TARGETS && description->extra_formats[extra]; extra++)
 		{
 			color_formats[2 + extra] = vulkan_format(description->extra_formats[extra]);
 			memset(&blend_attachments[2 + extra], 0, sizeof(blend_attachments[2 + extra]));
+			if (description->extra_blended & (1u << extra))
+				blend_attachments[2 + extra] = blend_attachments[0];
+			else if (description->extra_added & (1u << extra))
+			{
+				blend_attachments[2 + extra].blendEnable = VK_TRUE;
+				blend_attachments[2 + extra].srcColorBlendFactor = blend_attachments[2 + extra].srcAlphaBlendFactor =
+					VK_BLEND_FACTOR_ONE;
+				blend_attachments[2 + extra].dstColorBlendFactor = blend_attachments[2 + extra].dstAlphaBlendFactor =
+					VK_BLEND_FACTOR_ONE;
+				blend_attachments[2 + extra].colorBlendOp = blend_attachments[2 + extra].alphaBlendOp =
+					VK_BLEND_OP_ADD;
+			}
 			blend_attachments[2 + extra].colorWriteMask = (description->extra_unwritten & (1u << extra)) ? 0 : 15;
 			blend.attachmentCount = 3 + extra;
 		}
@@ -13080,6 +13096,9 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	vk.capabilities.depth_clamp = available.features.depthClamp;
 	features.features.fillModeNonSolid = available.features.fillModeNonSolid;
 	features.features.samplerAnisotropy = available.features.samplerAnisotropy;
+	/* (attachments blended or written each their own way: the material
+	pass's targets, a decal's into them) */
+	features.features.independentBlend = available.features.independentBlend;
 	features.features.largePoints = available.features.largePoints;
 	features.features.occlusionQueryPrecise = available.features.occlusionQueryPrecise;
 	features.features.textureCompressionBC = available.features.textureCompressionBC;
