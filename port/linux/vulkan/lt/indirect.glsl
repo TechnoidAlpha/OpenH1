@@ -12,7 +12,8 @@
 // BOUNCE | RESTIR and COMBINE | RESTIR (the raw mode's, DLSS Ray Reconstruction's): ReSTIR GI at every pixel in place
 //   of the blocks and their upsampling (its section below).
 // SPECULAR_RAY (full resolution, the guides' specular mask's pixels): one GGX ray (Heitz's visible normals; the
-//   guides' roughness, else a fallback by owner); its hit lit live, as the primary view lights a pixel
+//   guides' roughness, else its shader's data's at the hit; SAMPLED, the raw mode's (DLSS Ray Reconstruction's):
+//   at every roughness, weighed G2 / G1); its hit lit live, as the primary view lights a pixel
 //   (reflection_radiance: its material's emission plus its albedo times its direct light and the cache's), faded
 //   to nothing at the reach. Out: rgb the radiance (linear), a the hit's distance (0 a miss, -1 no specular).
 // COMBINE: the bounce's blocks about each pixel on its surface, weighted (the half resolution's upsampling), added
@@ -67,6 +68,9 @@
 #define SHINE_ONLY 16777216
 // (with SPECULAR_RAY: the glass layer's mirror rays in place of the guides' lobes: specular_main's GLASS)
 #define GLASS 256
+// (with SPECULAR_RAY: every lobe sampled, one ray a pixel, at every roughness (the raw mode's, DLSS Ray
+// Reconstruction's: no history of ours); without it our denoiser's shortcuts, MIRROR_ROUGHNESS and ROUGH_TRACED)
+#define SAMPLED 1024
 // (with BOUNCE: its history too, the second output)
 #define BOUNCE_HISTORY 8388608
 // the radiance cache's update paths and its clearing (lt/indirect_cache.glsl)
@@ -108,10 +112,11 @@
 // lit live (real_sky): the bounce's rays a frame, and where its history starts again
 #define BOUNCE_LIVE 4
 #define BOUNCE_LIVE_FIRST 32
-// the roughness up to which a reflection is its mirror ray alone
+// our denoiser's sampler shortcuts (not SAMPLED's: Ray Reconstruction takes every lobe as sampled): the roughness up
+// to which a reflection is its mirror ray alone
 #define MIRROR_ROUGHNESS 0.1
-// past this roughness no ray is traced: the lobe is wide enough that the cube map (Halo's own soft environment)
-// stands for the scene's reflection, the lights' shine on top (direct_specular)
+// ... and past which no ray is traced: the cube map (Halo's own soft environment) stands for the scene's
+// reflection, the lights' shine on top (direct_specular)
 #define ROUGH_TRACED 0.5
 // the suns whose shine a reflection takes (narrower than this, radians: b30's 0.2 degree sun, not its 50 degree fill,
 // whose light the rays' misses already show as the sky)
@@ -812,6 +817,19 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float de
     return mix(perpendicular, parallel, f) * mask;
 }
 
+// a GGX lobe's sample's weight (Heitz 2018, "Sampling the GGX Distribution of Visible Normals", JCGT 7(4), section 3):
+// a direction l drawn by ggx_visible_normal has pdf D_v(h) / (4 v.h) = G1(v) D(h) / (4 n.v), so the estimator of
+// the lobe ggx_lobe weighs (D Vis n.l over that pdf, Vis Smith's height-correlated G2 / (4 n.l n.v)) is
+// G2(v, l) / G1(v); 0 where l is under the shaded normal
+float ggx_sample_weight(vec3 n, vec3 v, vec3 l, float alpha)
+{
+    float nl = dot(n, l), nv = max(dot(n, v), 1.0e-4), a2 = alpha * alpha;
+    if (nl <= 0.0)
+        return 0.0;
+    float lv = sqrt(nv * nv * (1.0 - a2) + a2), ll = sqrt(nl * nl * (1.0 - a2) + a2);
+    return nl * (nv + lv) / (nv * ll + nl * lv);
+}
+
 // GGX's lobe (~/dev/rt2-realtime-design.md section 10) toward l, pi D Vis (Smith's height-correlated visibility): the
 // radiance a light of irradiance E (the pass's units, the true one over pi) reflects is E x this, before the Fresnel
 // term, which Halo's combiners supply after (the shader's reflection strength, tint and mask)
@@ -1020,6 +1038,11 @@ vec4 specular_main(ivec2 pixel)
         return vec4(0.0, 0.0, 0.0, -1.0);
     vec3 v = normalize(pass.camera[0].xyz - p), normal = n, shine = vec3(0.0);
     float roughness = 0.0, alpha = 1.0e-3;
+    // (SAMPLED: the lobe sampled at every roughness, one ray, the hit lit as every other's; the lights' shine
+    // (direct_specular: the flashlight, the dynamic lights, the narrow suns) and the rays' (emitters, lit surfaces,
+    // the sky map) sample disjoint lights, so each estimator's MIS weight is 1 on its own (the balance heuristic,
+    // the other's pdf 0), the same lobe (alpha) in both)
+    bool sampled = !glass && (pass.control.w & SAMPLED) != 0;
     if (!glass)
     {
         uint material = texelFetch(guides, pixel, 0).z;
@@ -1057,8 +1080,8 @@ vec4 specular_main(ivec2 pixel)
         shine = direct_specular(p, n, normal, v, alpha, int(owner), pixel, hs);
         guide_specular_direct = vec4(shine, 1.0);
         guide_specular_indirect = vec4(0.0, 0.0, 0.0, GUIDE_FAR);
-        // (a rough lobe: no ray, the cube map for the scene (a miss) and the lights' shine)
-        if (roughness > ROUGH_TRACED || (pass.control.w & SHINE_ONLY) != 0)
+        // (our denoiser's rough lobe: no ray, the cube map for the scene (a miss) and the lights' shine)
+        if ((roughness > ROUGH_TRACED && !sampled) || (pass.control.w & SHINE_ONLY) != 0)
             return vec4(shine, 0.0);
     }
     // (a surface this smooth, Halo's own without a roughness map among them: its mirror ray, the same each frame,
@@ -1068,8 +1091,10 @@ vec4 specular_main(ivec2 pixel)
     // (lit live: every reflection its mirror ray, its texture's level prefiltering the hit, as Halo's own cube maps
     // are a mirror lookup of a prefiltered map: a lobe sampled a ray a frame over the live sun's and sky's hits, light
     // against shade, flickered past the denoiser (Blood Gulch's metal walls: 2.4% temporal against 0.7% mirrored))
-    bool mirror = glass || roughness <= MIRROR_ROUGHNESS || real_sky();
-    int rays = !mirror && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0, escaped = 0;
+    // (SAMPLED: none of these shortcuts; its one ray a pixel each frame, Ray Reconstruction's input as its guide asks)
+    bool mirror = glass || (!sampled && (roughness <= MIRROR_ROUGHNESS || real_sky()));
+    int rays = !mirror && !sampled && (pass.control.w & RESET) != 0 ? BOUNCE_FIRST : 1, hits = 0, escaped = 0,
+        empty = 0;
     vec3 origin = ray_origin(p, n), sum = vec3(0.0);
     float distance = 0.0, share = 0.0;
     uint h = seed(pixel, 13u);
@@ -1080,8 +1105,16 @@ vec4 specular_main(ivec2 pixel)
     vec2 cone = vec2(pixel_wide(p), pixel_angle() + cone_spread(3.14159265 * 4.0 * alpha * alpha / float(rays)));
     for (int k = 0; k < rays; k++)
     {
-        vec3 l = glass ? glass_ray : mirror ? reflect(-v, normal) : reflect(-v, ggx_visible_normal(v, normal,
-            max(roughness * roughness, 1.0e-3), stratified(pixel, 9.0 + 17.0 * float(k))));
+        // (a sampled lobe's ray: the shine's lobe, alpha, its weight G2 / G1; one under the shaded normal or into the
+        // surface weighs 0, a sample of the lobe all the same)
+        vec3 l = glass ? glass_ray : mirror ? reflect(-v, normal) : reflect(-v, ggx_visible_normal(v, normal, alpha,
+            stratified(pixel, 9.0 + 17.0 * float(k))));
+        float weight = mirror ? 1.0 : ggx_sample_weight(normal, v, l, alpha);
+        if (!mirror && (weight <= 0.0 || dot(l, n) <= 0.0))
+        {
+            empty++;
+            continue;
+        }
         if (dot(l, n) <= 0.0)
             l = reflect(-v, normal);
         if (dot(l, n) <= 0.0)
@@ -1096,7 +1129,7 @@ vec4 specular_main(ivec2 pixel)
             vec3 sky = sky_escaped(origin, l, mask);
             if (dot(sky, sky) > 0.0 && !(any(isnan(sky)) || any(isinf(sky))))
             {
-                sum += sky;
+                sum += sky * weight;
                 share += 1.0;
                 escaped++;
             }
@@ -1109,17 +1142,18 @@ vec4 specular_main(ivec2 pixel)
         if (any(isnan(radiance)) || any(isinf(radiance)))
             radiance = vec3(0.0);
         float fade = 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t);
-        sum += radiance * fade;
+        sum += radiance * (fade * weight);
         share += fade;
         distance += hit.t;
         hits++;
     }
     if (glass)
         return vec4(sum, share);
-    // (the radiance the mean of the rays that met the scene or the sky; the distance the scene's hits' mean, GUIDE_FAR
-    // where only the sky was met (DLSS RR's sky): the coverage's count, SPEC_HISTORY, keeps the share of the rays
-    // that met neither (a ray that met nothing within the reach, the sky closed past it); a 0 where none met either)
-    int met = hits + escaped;
+    // (the radiance the mean of the rays that met the scene or the sky, a sampled lobe's weighing 0 among them; the
+    // distance the scene's hits' mean, GUIDE_FAR where only the sky (or a weight of 0) was met (DLSS RR's sky): the
+    // coverage's count, SPEC_HISTORY, keeps the share of the rays that met neither (a ray that met nothing within the
+    // reach, the sky closed past it); a 0 where none met either)
+    int met = hits + escaped + empty;
     float far = hits > 0 ? max(distance / float(hits), 1.0e-3) : GUIDE_FAR;
     if (met > 0)
         guide_specular_indirect = vec4(sum / float(met), far);
@@ -2218,8 +2252,10 @@ void main()
         vec4 s = texelFetch(reservoirs, pixel, 0);
         if (!present || s.a < 0.0)
             return;
-        vec3 value = (flags & COVERAGE) != 0 ? vec3(s.a > 0.0 ? 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE,
-            SPECULAR_REACH, s.a) : 0.0) : s.rgb;
+        // (the hits' share: a hit's faded by its distance; GUIDE_FAR, a reflection of the sky (or of nothing, a
+        // sampled lobe's weight of 0), its radiance whole in s, no cube map under it; 0 the rays met neither)
+        vec3 value = (flags & COVERAGE) != 0 ? vec3(s.a >= GUIDE_FAR ? 1.0 : s.a > 0.0 ? 1.0 -
+            smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, s.a) : 0.0) : s.rgb;
         vec3 mean = vec3(0.0);
         float count = 0.0;
         ivec2 q;
