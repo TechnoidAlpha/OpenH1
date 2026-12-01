@@ -1042,6 +1042,14 @@ void rasterizer_water_draw(
 				tint_color.blue = (1.0f - reflection_amount) * water->view_parallel_tint_color.blue +
 					reflection_amount * water->view_perpendicular_tint_color.blue;
 				pixel_shader.constant_0[0] = real_rgb_color_to_pixel32(&tint_color);
+				/* port: the two tints themselves, in the second combiner's own
+				constants (which it does not read: unique per stage), so the
+				ray-traced lighting's reflection weighs them by each pixel's
+				view of its rippled surface (xgpu_spirv.c's water_fresnel), not
+				by the camera's forward axis */
+				pixel_shader.combiner_count |= 1 << 12 | 1 << 16;
+				pixel_shader.constant_0[1] = real_rgb_color_to_pixel32(&water->view_perpendicular_tint_color.rgb);
+				pixel_shader.constant_1[1] = real_rgb_color_to_pixel32(&water->view_parallel_tint_color.rgb);
 			}
 			else
 			{
