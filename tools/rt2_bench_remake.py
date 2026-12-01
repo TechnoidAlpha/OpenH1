@@ -304,7 +304,7 @@ def remake_demo(host, ref, name, meta, replay, sibling=False):
                          "it is done")
     started = time.monotonic()
     try:
-        for build_ref, extra in ((ref, ["--release"]), (ref, ["linux_replay"])):
+        for build_ref, extra in ((ref, ["--release"]), (ref, ["--release", "linux_replay"])):
             result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", build_ref, *extra],
                                     capture_output=True, text=True)
             if result.returncode:

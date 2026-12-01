@@ -224,7 +224,7 @@ def main():
     else:
         subprocess.run(["scp", "-q", args.demo, f"{rt2_clips.rig_target(host)}:{folder}/{demo_name}"], check=True)
 
-    for ref, extra in ((args.build, ["--release"]), (args.replay, ["linux_replay"])):
+    for ref, extra in ((args.build, ["--release"]), (args.replay, ["--release", "linux_replay"] if args.replay == args.build else ["linux_replay"])):
         result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", ref, *extra],
                                 capture_output=True, text=True)
         if result.returncode:
