@@ -229,12 +229,20 @@ xgpu_spirv.c's glass_layer_words, lt/indirect.glsl's GLASS; the level's
 glass of a recording made before this class, MIRROR, the same with the
 pass on) */
 #define XGPU_RT_REFLECTION_GLASS 5u
+/* (the level's water's refraction with the ray-traced lighting: a pass of
+the water's reflection pass's stages drawn first, before its own passes,
+whose texel is the screen as it was just before it, at the point the
+pixel's eye ray, bent by the rippled surface by Snell's law, meets under
+it (xgpu_spirv.c's water_refraction; the screen's and the depth's copies:
+xgpu_vulkan_stream.c's refraction_textures). Unhandled (the pass off), its
+draw blends to nothing, as the game sends it) */
+#define XGPU_RT_REFLECTION_REFRACTION 6u
 #define XGPU_RT_REFLECTION_OF(texture_modes) \
 	(((unsigned long)(texture_modes) & XGPU_TEXTURE_MODES_RT_REFLECTION) >> XGPU_TEXTURE_MODES_RT_REFLECTION_SHIFT)
 /* (its class's vertices are in the world) */
 #define XGPU_RT_REFLECTION_WORLD_VERTICES(reflection) \
 	((reflection) == XGPU_RT_REFLECTION_STRUCTURE || (reflection) == XGPU_RT_REFLECTION_MIRROR || \
-	(reflection) == XGPU_RT_REFLECTION_WATER)
+	(reflection) == XGPU_RT_REFLECTION_WATER || (reflection) == XGPU_RT_REFLECTION_REFRACTION)
 /* (the stages' own bits) */
 #define XGPU_TEXTURE_MODES_STAGES 0x000fffffu
 /* display.soft_particles: a first-person weapon's effect drawn over the

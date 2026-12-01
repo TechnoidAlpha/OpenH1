@@ -435,8 +435,10 @@ XGPU_RT_REFLECTION_*): the draws from now on, where their texture 3 is the
 reflection's cube map, trace it: HALO_RT_REFLECTION_STRUCTURE (the level's
 reflection pass), _MODEL (a model's shader), _MIRROR (the level's glass),
 _WATER (the level's water), _GLASS (glass with the ray-traced lighting, the
-level's and an object's: its own mirror ray, traced from its surface), or
-_NONE (as drawn). Nothing changes with the setting off */
+level's and an object's: its own mirror ray, traced from its surface),
+_REFRACTION (the level's water's refraction pass with the ray-traced
+lighting, rasterizer_xbox_water.c: the screen under it, bent by its
+ripples), or _NONE (as drawn). Nothing changes with the setting off */
 enum
 {
 	HALO_RT_REFLECTION_NONE = 0,
@@ -445,6 +447,7 @@ enum
 	HALO_RT_REFLECTION_MIRROR = 3,
 	HALO_RT_REFLECTION_WATER = 4,
 	HALO_RT_REFLECTION_GLASS = 5,
+	HALO_RT_REFLECTION_REFRACTION = 6,
 };
 void halo_rt_reflection(int reflection);
 /* the game's small targets sized for the Xbox's 640x480 screen, at the
