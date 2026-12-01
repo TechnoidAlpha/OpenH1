@@ -7,7 +7,8 @@
 //   maximum density D_p, maximum distance Z and maximum depth H), as rasterizer_xbox.c's window fog constants and
 //   the fog pass's combiner constants hand it to the backend (xgpu_vulkan_lt_indirect.c's xgpu_vulkan_lt_fog_given).
 // - what Halo draws with it (rasterizer_xbox_environment_fog.c's fog pass, its combiners decoded): a seen point's
-//   colour c becomes c (1 - f_a) (1 - f_p) + the fogs' colours, where f_a = D_a ramp((z - s) / (o - s)) (z the
+//   colour c becomes c (1 - f_a) (1 - f_p) + A f_a (1 - (1 - e_a) f_p) + P f_p (1 - e_a f_a) (A, P the atmospheric
+//   and planar colours, e_a the atmospheric eye share: fog_shares, fog_eye_share), where f_a = D_a ramp((z - s) / (o - s)) (z the
 //   point's distance along the view's axis; ramp the atmospheric fog density bitmap, 16 texels k / 15, bilinear and
 //   clamped: fog_ramp) and f_p = D_p g(z / Z) (e + (1 - e) g(h / H)) (h the point's depth under the fog plane, e the
 //   camera's own over H, clamped to [0, 1]; g the planar fog density bitmap's 16 texels, fog_planar_ramp).
@@ -95,21 +96,28 @@ float fog_transmittance(Fog fog, vec3 eye, vec3 p, float z)
     return (1.0 - f.x) * (1.0 - f.y);
 }
 
-// (the fogs' colours mixed by each one's share of the step's optical depth; where a fog's transmittance reaches 0 in
-// the step, that fog's)
-vec3 fog_step_mix(Fog fog, vec2 before, vec2 after)
+// the atmospheric fog's share in front of the planar fog where both cover a point: Halo's atmospheric eye density
+// (rasterizer_xbox_environment_fog.c's _rasterizer_environment_fog_begin: the eye's height above the fog plane over
+// the atmospheric fog's maximum distance, clamped to [0, 1]), this frame's; 1 where the fog's atmosphere is dominant
+// (dominant: the backend's word from the game's fog pass, xgpu_vulkan_lt_indirect.c's fog_dominant)
+float fog_eye_share(Fog fog, vec3 eye, float dominant)
 {
-    vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
-    bool a_ends = after.x >= 1.0, p_ends = after.y >= 1.0;
-    if (a_ends || p_ends)
-        return a_ends && p_ends ? 0.5 * (atmospheric + planar) : a_ends ? atmospheric : planar;
-    float ta = log(max(1.0 - before.x, 1.0e-30)) - log(1.0 - after.x);
-    float tp = log(max(1.0 - before.y, 1.0e-30)) - log(1.0 - after.y);
-    float total = ta + tp;
-    return abs(total) > 1.0e-12 ? (atmospheric * ta + planar * tp) / total : 0.5 * (atmospheric + planar);
+    if (dominant > 0.5)
+        return 1.0;
+    return clamp((dot(fog.plane.xyz, eye) - fog.plane.w) / max(fog.atmospheric.y, 1.0e-6), 0.0, 1.0);
 }
 
-// a cell's light as the fog's colour is relative to it (fog_step_colour): its e0 less the bounce, the same quantity
+// each fog's share of a point's coverage 1 - T (coverage f: atmospheric, planar), as Halo's fog pass splits it (its
+// combiners, decoded): the atmospheric colour by f_a (1 - (1 - e) f_p), the planar by f_p (1 - e f_a), e the
+// atmospheric fog's share in front (fog_eye_share). The two add to 1 - (1 - f_a)(1 - f_p): where the fogs overlap,
+// the planar fog's colour is seen through the atmospheric fog's eye share only, so the far water under a low eye
+// shows the planar fog's colour, not the air's
+vec2 fog_shares(vec2 f, float e)
+{
+    return vec2(f.x * (1.0 - (1.0 - e) * f.y), f.y * (1.0 - e * f.x));
+}
+
+// a cell's light as the fog's colour is relative to it (fog_step_scatter): its e0 less the bounce, the same quantity
 // as e0_sky (the lights' direct light by their visibility there, the lamps, the dome where it is open). The cell keeps
 // that share's luminance, sky (lt/indirect.glsl's grid_main); its colour is taken as e0's
 vec3 fog_cell_light(vec3 e0, float sky)
@@ -118,11 +126,13 @@ vec3 fog_cell_light(vec3 e0, float sky)
     return whole > 0.0 ? e0 * clamp(sky / whole, 0.0, 1.0) : vec3(0.0);
 }
 
-// the fog's colour (linear) of the medium between two points along a ray, the coverages at each (each fog's colour by
-// its share of the step's optical depth; where a fog's transmittance reaches 0 in the step, that fog's), over the
-// light it is lit by, sky (e0_sky, above; 0: 1): a step's in-scattered light is this x its e0 x (T before - T after)
-vec3 fog_step_colour(Fog fog, vec2 before, vec2 after, vec3 sky)
+// the light a step of the medium scatters toward the eye (linear) between two points along a ray, the coverages at
+// each, over the light it is lit by, sky (e0_sky, above; 0: 1): each fog's colour by the step's change of its share
+// (fog_shares), so under one light the steps add to exactly Halo's fog colour, A s_a + P s_p, and in all to the light
+// taken out of the view, T before - T after; times its e0 that is the step's in-scattered light
+vec3 fog_step_scatter(Fog fog, vec2 before, vec2 after, float e, vec3 sky)
 {
     vec3 reference = max(sky.r, max(sky.g, sky.b)) > 0.0 ? max(sky, vec3(1.0e-6)) : vec3(1.0);
-    return fog_step_mix(fog, before, after) / reference;
+    vec2 change = fog_shares(after, e) - fog_shares(before, e);
+    return (fog_colour(fog.planar.z) * change.x + fog_colour(fog.planar.w) * change.y) / reference;
 }

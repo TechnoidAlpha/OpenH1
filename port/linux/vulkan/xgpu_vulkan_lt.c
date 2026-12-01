@@ -1747,7 +1747,7 @@ static void lt_object_lamp_halves(int count)
 /* the frame's light table into lt.texels (and the GPU's), its rows' and
 suns' counts into params; skip: the view's shadowed flashlight's index in
 the block (-1 none), E1's own */
-/* the fog's reference light (lt/fog.glsl's fog_step_colour): the
+/* the fog's reference light (lt/fog.glsl's fog_step_scatter): the
 open-air, unshadowed e0 the sky's own lights give, in the pass's units,
 from the list's records as the pass's sun rows take them
 (lt_lights_build.c's powers, the k of each kind there: one definition).

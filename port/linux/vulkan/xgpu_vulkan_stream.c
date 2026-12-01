@@ -3566,7 +3566,9 @@ static int fog_pass(const struct xgpu_stream_pipeline_define *definition)
 /* ... its fogs' colours (its stage 1's constants: c0 the atmospheric fog's,
 c1 the planar fog's, 8 bits each as the game made them) handed to the
 light pass's medium for the next frame's light (the pass comes after this
-frame's compose); TRUE where the draw is the fog pass, then left out */
+frame's compose), and c0's alpha, the atmospheric fog's eye share (1 where
+the fog's atmosphere is dominant: xgpu_vulkan_lt_fog_eye_share); TRUE where
+the draw is the fog pass, then left out */
 static int fog_pass_take(void)
 {
 	uint32_t colours[2];
@@ -3587,6 +3589,7 @@ static int fog_pass_take(void)
 		}
 	}
 	xgpu_vulkan_lt_fog_colours(colours[0], colours[1]);
+	xgpu_vulkan_lt_fog_eye_share(stream.uniforms.ps_c0[1][3]);
 	return 1;
 }
 

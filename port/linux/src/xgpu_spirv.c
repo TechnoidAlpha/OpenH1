@@ -10585,37 +10585,44 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 
 /* The volumetric fog (port/linux/vulkan/lt/fog.glsl: Halo's fog read as a
 medium lit by the light pass) for a blended draw with the ray-traced
-lighting, in its fog register's place (classic: the fog's colour and the
-factor its vertex program found, 1 none): the medium's transmittance T from
-the eye to the fragment and its in-scattered light S there, the light
-grid's fog layout read trilinear at the fragment's place and view distance
-(lt_grid_light's cells). The draw blends in Halo's gamma as it always has
-(~/dev/rt2-material-pass.md R5), so the register keeps the classic lerp's
-form, lerp(colour, fog.rgb, 1 - fog.a): its factor is T, its colour the
-medium's own toward the eye, S / (1 - T), in that gamma. Where the draw's
-classic fog colour is a blend's neutral (black: an additive draw's; white:
-a multiplying draw's), the fog only fades it to that neutral by T, as
-classic does, the medium's light added once by what is behind. Where the
-grid is not made yet (its 1x1 stand-in: not live), the classic register.
-As GLSL:
+lighting, in its fog register's place. Classic: the fog's colour and the
+factor its vertex program found, which in Halo's programs is the fog's
+COVERAGE, 0 none: the programs that fog write oFog = dph(position, c[-88]),
+the atmospheric ramp (z - start) / (opaque - start) (rasterizer_xbox.c's
+window fog constants), and the combiners read it so: a model's final
+combiner is (1 - fog.a) r0 + fog.a fog.rgb (rasterizer_xbox_models.c), the
+water's reflection is faded by 1 - fog.a and its base map's multiply by
+fog.a + (1 - fog.a) t0 (rasterizer_xbox_water.c). Here: the medium's
+transmittance T from the eye to the fragment and its in-scattered light S
+there, the light grid's fog layout read trilinear at the fragment's place
+and view distance (lt_grid_light's cells). The draw blends in Halo's gamma
+as it always has (~/dev/rt2-material-pass.md R5), so the register keeps the
+classic form, lerp(colour, fog.rgb, fog.a): its factor is the medium's
+coverage 1 - T, its colour the medium's own toward the eye, S / (1 - T), in
+that gamma (so T colour + S). Where the draw's classic fog colour is a
+blend's neutral (black: an additive draw's; white: a multiplying draw's),
+the fog only fades it to that neutral by T, as classic does, the medium's
+light added once by what is behind. Where the grid is not made yet (its 1x1
+stand-in: not live), the classic register. As GLSL:
 
 g = grid_fog(); T = g.a; neutral = all(fog_color <= 0) || all(fog_color >= 1);
-fog = live ? vec4(neutral ? fog_color : pow(max(g.rgb, 0) / max(1 - T, 1e-6), 1 / 2.2), T) : classic */
+fog = live ? vec4(neutral ? fog_color : pow(max(g.rgb, 0) / max(1 - T, 1e-6), 1 / 2.2), 1 - T) : classic */
 static unsigned int lt_fog_register(struct module *m, struct pixel_state *state, unsigned int classic)
 {
-	unsigned int live, fog, transmittance, colour, medium, black, white, neutral;
+	unsigned int live, fog, transmittance, coverage, colour, medium, black, white, neutral;
 
 	(void)lt_grid_light(m, state, 0, &live, &fog);
 	transmittance = saturate(m, 1, extract(m, fog, 3));
+	coverage = fsub(m, 1, constant_float(m, 1.0f), transmittance);
 	colour = xyz(m, uniform(m, U_FOG_COLOR, -1));
 	medium = ext2(m, GLSL_POW, m->t_v3, fdiv(m, 3, fmax_scalar(m, 3, xyz(m, fog), 0.0f),
-		splat(m, 3, fmax_scalar(m, 1, fsub(m, 1, constant_float(m, 1.0f), transmittance), 1.0e-6f))),
+		splat(m, 3, fmax_scalar(m, 1, coverage, 1.0e-6f))),
 		constant_splat(m, 3, 1.0f / 2.2f));
 	black = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, colour, constant_splat(m, 3, 0.0f)));
 	white = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour,
 		constant_splat(m, 3, 1.0f)));
 	neutral = op2(m, OP_LOGICAL_OR, m->t_bool, black, white);
-	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), transmittance), classic);
+	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), coverage), classic);
 }
 
 /* HALO_LT_GRID_VIEW: what a draw the grid lights reads of it (lt_grid_view) */
