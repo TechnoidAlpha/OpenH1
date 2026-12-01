@@ -226,7 +226,8 @@ changed, without the game, and measured.
 `rt_set` sets the service's own environment (`VAR=value`; `-VAR` unsets it; separated by spaces), and the light
 pass, its bounce and its denoiser read their `HALO_LT_*` settings again (`xgpu_vulkan_lt_settings_generation`:
 those they read once and keep; a setting read only when the backend starts is not reached). `rt_reload` is that and
-`reload` at once: the kernels read again from `dir`'s SPIR-V. Either begins the pass's histories again and lets go
+`reload` at once: the kernels read again from `dir`'s SPIR-V, or the build's own where `dir` is left out or `""`
+(the reply's `dir` then `null`). Either begins the pass's histories again and lets go
 of every picture kept, so the next frame is played from the recording's start. (`reload` itself now lets go of the
 pictures kept too.)
 

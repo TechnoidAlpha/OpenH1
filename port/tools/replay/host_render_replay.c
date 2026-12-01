@@ -3847,7 +3847,9 @@ static const char *environment_set(const char *given, struct text *said)
 
 /* {"cmd":"rt_set","env":"HALO_LT_SUN=0 -HALO_LT_DROP"} and {"cmd":"rt_reload","dir":"<folder>","env":"..."}: the
 light pass's settings (its HALO_LT_* environment) changed and read again, and with rt_reload its kernels read again
-from the folder's SPIR-V (reload's); the next frame is played from the start */
+from the folder's SPIR-V (reload's), or the build's own where it names none ("dir" left out or ""): a reload naming
+no folder kept the last folder's kernels, so a try that asked for the build's own drew another try's; the next frame
+is played from the start */
 static void serve_rt_set(struct text *text, const struct request *request, int kernels)
 {
 	const char *directory = request_string(request, "dir"), *error;
@@ -3864,13 +3866,13 @@ static void serve_rt_set(struct text *text, const struct request *request, int k
 		reply_error(text, error);
 		return;
 	}
-	platform->shaders_reload(kernels ? directory : NULL);
+	platform->shaders_reload(kernels ? (directory ? directory : "") : NULL);
 	pictures_forget();
 	TEXT(text, "{\"ok\":true,\"set\":[");
 	if (said.used)
 		text_add(text, said.data, said.used);
 	TEXT(text, "],\"dir\":");
-	if (kernels && directory)
+	if (kernels && directory && *directory)
 		text_string(text, directory);
 	else
 		TEXT(text, "null");
