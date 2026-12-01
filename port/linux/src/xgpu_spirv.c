@@ -10888,7 +10888,7 @@ pre-pass, nor every model's draw (a blended pass: its pixel can be the
 surface behind it): such a model, and glass, read their own mirror ray's,
 traced by the pass's kernel from their own surface just before they are
 drawn (lt_glass), the model taking the lights' shine (lt_ggx) on top; the
-water keeps its cube map */
+water too, as glass (lt_glass) */
 static BOOL lt_reflection_traced(const struct pixel_state *state)
 {
 	return state->rt_reflection && (state->program->rt_reflection == XGPU_RT_REFLECTION_STRUCTURE ||
@@ -10948,13 +10948,17 @@ glass_layer_words) just before it is drawn
 GLASS), its hit lit as the opaque reflections' hits are: a perfect mirror,
 roughness 0, as shader_transparent_glass has no highlight; its strength and
 Fresnel the game's combiners after it, by the tag's perpendicular and
-parallel colours, as classic. Not its layer's own variant, which reads
-none */
+parallel colours, as classic. The level's water likewise
+(XGPU_RT_REFLECTION_WATER): its reflection pass's ray, the bump map's
+ripples in it (rasterizer_xbox_water.c), traced from its surface, its tint
+and fade the tag's combiners' as classic; it was the cube map. Not its
+layer's own variant, which reads none */
 static BOOL lt_glass(const struct pixel_state *state)
 {
 	return lt_e1_on() && state->rt_reflection && !state->options->glass_layer &&
 		(state->program->rt_reflection == XGPU_RT_REFLECTION_GLASS ||
 		state->program->rt_reflection == XGPU_RT_REFLECTION_MIRROR ||
+		state->program->rt_reflection == XGPU_RT_REFLECTION_WATER ||
 		(state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state)));
 }
 
@@ -10977,6 +10981,13 @@ static unsigned int glass_layer_words(struct module *m, struct pixel_state *stat
 	unsigned int p = state->in_world_position ? pixel_input(m, state, state->in_world_position, m->t_v3) :
 		constant_splat(m, 3, 0.0f);
 	unsigned int r = state->glass_ray ? state->glass_ray : constant_vector(m, 3, (const float[]){ 0.0f, 0.0f, 1.0f });
+
+	/* (water, level: a ray its ripples turn below the mean plane meets the
+	water again at once, at a grazing angle, where the Fresnel reflectance
+	is near 1, so it leaves off that plane: its z mirrored up. Never a ray
+	into the floor under the surface) */
+	if (state->program->rt_reflection == XGPU_RT_REFLECTION_WATER)
+		r = construct3(m, extract(m, r, 0), extract(m, r, 1), ext1(m, GLSL_F_ABS, m->t_float, extract(m, r, 2)));
 
 	return op(m, OP_COMPOSITE_CONSTRUCT, m->t_uv4, 4, (unsigned int[]){ op1(m, OP_BITCAST, m->t_uint, extract(m, p, 0)),
 		op1(m, OP_BITCAST, m->t_uint, extract(m, p, 1)), op1(m, OP_BITCAST, m->t_uint, extract(m, p, 2)),
