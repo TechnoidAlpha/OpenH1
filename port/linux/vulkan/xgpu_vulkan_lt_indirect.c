@@ -921,7 +921,9 @@ buffer cannot have it (the hits then read no cache) */
 static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	int reset, const float parameters[4][4])
 {
-	static const int32_t paths[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE, INDIRECT_CACHE_PATH_SIDE };
+	/* (two texels a path: its open-air vertex's and its surface path's,
+	lt/indirect.glsl's cache_update_main) */
+	static const int32_t paths[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE, 2 * INDIRECT_CACHE_PATH_SIDE };
 	static const int32_t buckets[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE,
 		(int32_t)(INDIRECT_CACHE_BUCKETS / INDIRECT_CACHE_PATH_SIDE) };
 	struct xgpu_vulkan_capabilities capabilities;
@@ -945,7 +947,7 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 	for (index = 0; index < 2; index++)
 	{
 		indirect.cache_targets[index] = indirect_image(indirect.cache_targets[index], XGPU_VULKAN_FORMAT_RGBA16F,
-			INDIRECT_CACHE_PATH_SIDE, INDIRECT_CACHE_PATH_SIDE);
+			INDIRECT_CACHE_PATH_SIDE, 2 * INDIRECT_CACHE_PATH_SIDE);
 		if (!indirect.cache_targets[index])
 			return 0;
 	}
