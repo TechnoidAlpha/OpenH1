@@ -10,7 +10,8 @@ a lane for each team (RED and BLUE, each its count; in a game without teams
 one list, PLAYERS, down both), each a row of its dot, name and tag (HOST,
 BOT and the bots' skill, PARTY, GOAT H1, OPENCE), this machine's own
 framed. Beside them a panel, one of three: the next game (its map's
-picture, its gametype and what wins it, the map and limits, the host's bots
+picture, its gametype and what wins it, the map and limits, a Steam
+Workshop map's AUTHOR, the host's bots
 (BOTS, SKILL, TEAMS), a GOAT H1 game's HIJACK (vehicle hijacking) and, in a team game, its LINK (the Spartan link:
 the teammates' feeds), how the game is, and HOST CONTROLS, GAME SETTINGS and
 START GAME, a player's WAITING FOR THE HOST); a player's card (A, a click
@@ -45,6 +46,7 @@ touchscreen; the host's LOBBY TEXT CHAT has it on or off for everyone. -->
 		<picture set="maps" frame="lobby.map.picture" height="132" touch-height="72"/>
 		<heading text="{lobby.gametype}"/>
 		<text text="{lobby.where}"/>
+		<text text="AUTHOR: {lobby.author}" if="lobby.author"/>
 		<text text="{lobby.description}" lines="2" touch-lines="1"/>
 		<pills>
 			<pill text="{lobby.kind}" tone="lobby.kind.tone" width="64"/>
