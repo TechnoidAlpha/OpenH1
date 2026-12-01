@@ -3882,7 +3882,7 @@ static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, 
 /* forward glass (the struct glass above): whether the draw being drawn
 reflects its own mirror ray, with the light pass on (xgpu_spirv.c's
 lt_glass): glass (its key's class: GLASS, or MIRROR, the level's glass of a
-recording made before that class), or a model's draw the pre-pass did not
+recording made before that class), the level's water (WATER), or a model's draw the pre-pass did not
 draw (a blended pass of a model: xgpu_spirv_lt_reflection_pass_model) */
 static int glass_draw(void)
 {
@@ -3893,7 +3893,8 @@ static int glass_draw(void)
 		stream.definition->key.views != XGPU_MULTIVIEW_NONE)
 		return 0;
 	reflection = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
-	if (reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR)
+	if (reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR ||
+		reflection == XGPU_RT_REFLECTION_WATER)
 		return 1;
 	if (reflection != XGPU_RT_REFLECTION_MODEL)
 		return 0;

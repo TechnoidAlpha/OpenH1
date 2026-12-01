@@ -218,7 +218,9 @@ lighting's world position). Without the bits the draw is as it was */
 #define XGPU_RT_REFLECTION_MODEL 2u
 #define XGPU_RT_REFLECTION_MIRROR 3u
 /* (water: level, so a ray its waves turn below the horizon would meet the
-water itself, and keeps the cube map's lower half, as the game drew it) */
+water itself: without the light pass it keeps the cube map's lower half, as
+the game drew it; with the pass, glass's own mirror ray, its z mirrored up,
+xgpu_spirv.c's glass_layer_words) */
 #define XGPU_RT_REFLECTION_WATER 4u
 /* (glass with the ray-traced lighting, the level's and an object's, a
 dynamic mirror's among them (no mirror's window is drawn): its texel its
