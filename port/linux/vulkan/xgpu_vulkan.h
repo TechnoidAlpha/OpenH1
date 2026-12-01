@@ -1089,6 +1089,11 @@ VkFormat xgpu_vulkan_depth_format(void);
 the game is divided by; number: the game's number for the test, written
 with its count */
 void xgpu_vulkan_visibility_end(uint32_t slot, float area, uint32_t number);
+/* a counter of the frame's for a test of slot that the GPU counts itself
+(the light pass's rays, xgpu_vulkan_lt_indirect_rays): its word in the
+draw set's counts (binding 4, zero now), read with the frame's other
+counts and published with number, in the GPU's units (area 1); -1 none */
+int64_t xgpu_vulkan_visibility_counter_take(uint32_t slot, uint32_t number);
 /* where each slot's latest count is written, divided by its area (a count
 of the game's pixels, as the game reads it; any thread), then, after
 XGPU_VULKAN_VISIBILITY_SLOTS counts, the number of the test each count is

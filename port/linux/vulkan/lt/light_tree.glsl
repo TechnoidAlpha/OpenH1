@@ -70,6 +70,7 @@ layout(set = 4, binding = 5, std430) readonly buffer SkinOut
 #define TREE_LEAVES 3
 #define TREE_REFIT 4
 #define TREE_MATERIALS 5
+#define TREE_RAYS 6
 #define TREE_HEADER 64u
 #define TREE_NONE 0xFFFFFFFFu
 #define TREE_NODE_WORDS 16u
@@ -1051,6 +1052,34 @@ void tree_refit(uint i)
     }
 }
 
+// a visibility test's counts (the draw set's, xgpu_vulkan.c's samples: xgpu_vulkan_visibility_counter_take), which
+// TREE_RAYS adds to
+layout(set = 0, binding = 4, std430) coherent buffer VisibilityCounts
+{
+    uint counts[];
+} visibility_counts;
+
+// TREE_RAYS' item i (xgpu_stream.h's VISIBILITY_RAYS, xgpu_vulkan_lt_indirect_rays: indirect[0] the eye and the
+// width, [1] the first point and the counter's word, [2] a pixel's step across and the height, [3].yzw a pixel's step
+// down): the ray from the eye to its pixel's point, counted where nothing of the scene stops it before the point (a
+// lens flare's occlusion test, each pixel of its rectangle a ray: the scene leaves out the level's glass, so it sees
+// through it; the eye's own body left out, as its primary rays leave it out: MASK_AO)
+void tree_rays(uint i)
+{
+    uint width = floatBitsToUint(pass.indirect[0].w), height = floatBitsToUint(pass.indirect[2].w);
+    if (width == 0u || i >= width * height)
+        return;
+    vec3 eye = pass.indirect[0].xyz;
+    vec3 point = pass.indirect[1].xyz + pass.indirect[2].xyz * float(i % width) +
+        pass.indirect[3].yzw * float(i / width);
+    vec3 to = point - eye;
+    float t = length(to);
+    if (!(t > 0.0))
+        return;
+    if (visible_from(eye, to / t, t, -1, 0xffffffffu, 0xffffffffu, MASK_AO) > 0.0)
+        atomicAdd(visibility_counts.counts[floatBitsToUint(pass.indirect[1].w)], 1u);
+}
+
 // TREE's texel: its item, the pixel's index across the draw's rows (TREE_WIDTH a row)
 #define TREE_WIDTH 1024
 void tree_main(ivec2 pixel)
@@ -1075,5 +1104,7 @@ void tree_main(ivec2 pixel)
         tree_refit(i);
     else if (mode == TREE_MATERIALS)
         tree_material(i);
+    else if (mode == TREE_RAYS)
+        tree_rays(i);
 }
 #endif
