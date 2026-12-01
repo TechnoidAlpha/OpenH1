@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""agent-link: message the person playing GOAT H1 on a test machine, and read the answers (tools/rig/README.md).
+
+    agent-link [@host] say "text" [--choices yes,no] [--id ID] [--wait SECONDS]
+    agent-link [@host] watch [--from-start]       the outbox's lines as they come (answers, F8 reports)
+    agent-link [@host] where                      the games running with the link on, and which is used
+    options for each: --run LABEL (a goat-rig run's game), --data FOLDER (a data root or its agent/ folder)
+
+A developer's tool: the game reads it only with debug.agent_link = true in its config.toml (or HALO_AGENT_LINK=1),
+and then through two files in its data root's agent/ folder (port/linux/src/agent_link.c): inbox.jsonl, a line
+appended for each message, and outbox.jsonl, a line for each answer and event. Nothing goes over a network but this
+script's ssh. @host is omarchy, 5900x or any ssh target (~/.config/goat-rig/hosts as goat-rig); with none, this
+machine. The game is found by the file each one with the link on writes, /tmp/openh1-agent-link-<user>/<pid>: the
+owner's install (~/Applications/OpenH1*) first, else the only one; --run or --data picks another. A message written
+before the game started is not shown (it reads only what comes after it starts).
+
+say prints the message's id; with --wait it waits for its answer and prints the outbox's line (exit 1 if none came).
+watch never ends (Claude Code's Monitor tool runs it).
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+# (run on the machine with the game: the arguments baked in, as JSON, by main below)
+REMOTE = r'''
+import glob, json, os, random, sys, time
+
+def say_err(*words):
+    print("agent-link:", *words, file=sys.stderr, flush=True)
+
+def games():
+    """the games running with the link on: (pid, agent folder, what it is)"""
+    found = []
+    home = os.path.expanduser("~")
+    for beacon in glob.glob("/tmp/openh1-agent-link-*/*"):
+        pid = os.path.basename(beacon)
+        if not pid.isdigit() or not os.path.exists(f"/proc/{pid}"):
+            continue
+        try:
+            folder = open(beacon).read().strip()
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if exe.startswith(home + "/Applications/OpenH1"):
+            kind = "install " + exe[len(home) + 1:].split("/")[1]
+        elif "/goat-rig/runs/" in folder:
+            kind = "goat-rig run " + "/".join(folder.split("/goat-rig/runs/")[1].split("/")[:2])
+        else:
+            kind = "game " + exe
+        found.append((int(pid), folder, kind))
+    return found
+
+def pick(args):
+    if args.get("data"):
+        folder = args["data"].rstrip("/")
+        if os.path.isdir(folder + "/agent"):
+            folder += "/agent"
+        if not os.path.isdir(folder):
+            say_err(folder, "is not a folder")
+            sys.exit(2)
+        say_err("using", folder, "(as given)")
+        return folder
+    found = games()
+    if args.get("run"):
+        found = [entry for entry in found if f"/goat-rig/runs/{args['run']}/" in entry[1] + "/"]
+    installs = [entry for entry in found if entry[2].startswith("install ")]
+    chosen = installs[:1] if installs and not args.get("run") else found
+    if len(chosen) != 1:
+        say_err("no game with the agent link on" if not chosen else "several games: pick one with --run or --data")
+        for pid, folder, kind in found:
+            say_err(f"  pid {pid}: {kind}: {folder}")
+        if not found:
+            say_err("  (the link is on with debug.agent_link = true in config.toml, or HALO_AGENT_LINK=1)")
+        sys.exit(2)
+    pid, folder, kind = chosen[0]
+    say_err(f"using pid {pid}: {kind}: {folder}")
+    return folder
+
+def follow(path, start_at_end, until=None, seconds=None):
+    """the file's new lines as they come; until: stop at the first line it accepts (returned)"""
+    deadline = time.monotonic() + seconds if seconds else None
+    offset = os.path.getsize(path) if start_at_end and os.path.exists(path) else 0
+    partial = b""
+    while deadline is None or time.monotonic() < deadline:
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        if size < offset:
+            offset, partial = 0, b""
+        if size > offset:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read(size - offset)
+            offset += len(data)
+            lines = (partial + data).split(b"\n")
+            partial = lines.pop()
+            for line in lines:
+                text = line.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                if until is None:
+                    print(text, flush=True)
+                elif until(text):
+                    return text
+        time.sleep(0.25)
+    return None
+
+def main(args):
+    folder = pick(args)
+    if args["command"] == "where":
+        print(folder)
+        return
+    outbox = folder + "/outbox.jsonl"
+    if args["command"] == "watch":
+        follow(outbox, not args.get("from_start"))
+        return
+    ident = args.get("id") or time.strftime("m%H%M%S-") + "%04x" % random.randrange(0x10000)
+    message = {"id": ident, "text": args["text"]}
+    if args.get("choices"):
+        message["choices"] = args["choices"]
+    start = os.path.getsize(outbox) if os.path.exists(outbox) else 0
+    with open(folder + "/inbox.jsonl", "a") as handle:
+        handle.write(json.dumps(message) + "\n")
+    print(ident, flush=True)
+    if not args.get("wait"):
+        return
+    def answers(text):
+        try:
+            return json.loads(text).get("id") == ident
+        except ValueError:
+            return False
+    # (from the outbox's size before the message went in)
+    reply = follow_from(outbox, start, answers, args["wait"])
+    if reply is None:
+        say_err(f"no answer in {args['wait']:g} s")
+        sys.exit(1)
+    print(reply, flush=True)
+
+def follow_from(path, offset, until, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if os.path.exists(path) and os.path.getsize(path) > offset:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                for line in handle.read().decode("utf-8", "replace").splitlines():
+                    if line.strip() and until(line.strip()):
+                        return line.strip()
+        time.sleep(0.25)
+    return None
+'''
+
+
+def hosts():
+    """the machines' ssh targets, as goat-rig has them"""
+    table = {"omarchy": "omarchy.fabric", "5900x": "5900x.fabric"}
+    try:
+        for line in (Path.home() / ".config/goat-rig/hosts").read_text().splitlines():
+            if len(line.split()) == 2 and not line.startswith("#"):
+                table[line.split()[0]] = line.split()[1]
+    except OSError:
+        pass
+    return table
+
+
+def usage(problem=None):
+    if problem:
+        print("agent-link:", problem, file=sys.stderr)
+    print(__doc__, file=sys.stderr if problem else sys.stdout)
+    sys.exit(2 if problem else 0)
+
+
+def main():
+    argv = sys.argv[1:]
+    host = None
+    if argv and argv[0].startswith("@"):
+        host, argv = argv[0][1:], argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+    args = {"command": argv[0]}
+    if args["command"] not in ("say", "watch", "where"):
+        usage(f"{argv[0]}: say, watch or where")
+    rest = argv[1:]
+    words = []
+    while rest:
+        word = rest.pop(0)
+        if word in ("--choices", "--id", "--wait", "--run", "--data") and rest:
+            value = rest.pop(0)
+            if word == "--choices":
+                args["choices"] = [choice.strip() for choice in value.split(",") if choice.strip()]
+            elif word == "--wait":
+                args["wait"] = float(value)
+            else:
+                args[word[2:]] = value
+        elif word == "--from-start":
+            args["from_start"] = True
+        elif word.startswith("--"):
+            usage(f"{word}: not an option")
+        else:
+            words.append(word)
+    if args["command"] == "say":
+        if len(words) != 1:
+            usage('say "text": one text, quoted')
+        args["text"] = words[0]
+    elif words:
+        usage(f"{args['command']} takes no text")
+    program = REMOTE + "\nmain(json.loads(" + repr(json.dumps(args)) + "))\n"
+    try:
+        if host:
+            # (python3 reads the program from its input: the login shell, fish on the 5900X, parses only this)
+            status = subprocess.run(["ssh", "-T", hosts().get(host, host), "python3", "-u", "-"], input=program,
+                                    text=True).returncode
+        else:
+            status = subprocess.run([sys.executable, "-u", "-"], input=program, text=True).returncode
+    except KeyboardInterrupt:
+        status = 130
+    sys.exit(status)
+
+
+if __name__ == "__main__":
+    main()
