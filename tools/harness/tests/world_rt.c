@@ -205,28 +205,13 @@ long world_rt_source_model_mesh(long definition, short detail, struct world_rt_s
 	return 3;
 }
 
-/* (no model has additive parts: no object lamps here) */
-long world_rt_source_model_lamps(long definition, short detail, struct world_rt_source_mesh *mesh)
+/* (no model has additive parts: no glows here) */
+long world_rt_source_model_glows(long definition, short detail, struct world_rt_source_mesh *mesh)
 {
 	(void)definition;
 	(void)detail;
 	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
 	return 0;
-}
-
-/* (no texture's texels are read here) */
-unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,
-	unsigned long *width, unsigned long *height)
-{
-	(void)map;
-	(void)largest;
-	*width = *height = 0;
-	return NULL;
-}
-
-void world_rt_source_texels_free(unsigned long *texels)
-{
-	(void)texels;
 }
 
 /* (no objects' shading, and no generic shader's stages, here) */
@@ -237,21 +222,20 @@ int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
 	return 0;
 }
 
-int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
+int world_rt_source_glow(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4])
 {
 	(void)shader;
+	(void)shading;
+	(void)glow;
 	(void)maps;
-	(void)transforms;
 	return 0;
 }
 
-void world_rt_source_glow(long shader, unsigned long const texels[4], struct world_rt_source_shading const *shading,
-	float rgb[3])
+void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
 {
-	(void)shader;
-	(void)texels;
-	(void)shading;
-	rgb[0] = rgb[1] = rgb[2] = 0.0f;
+	(void)glows;
+	(void)count;
 }
 
 /* (bitmap 200 loaded, 201 once bump_loaded) */

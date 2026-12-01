@@ -42,6 +42,7 @@ nodes. Read only; render-only.
 #include "rasterizer/common/rasterizer_common.h"
 #include "mods.h"
 #include "rasterizer/rasterizer.h"
+#include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
 
 #include "world_proxies_source.h"
 #include "world_rt.h"
@@ -159,32 +160,6 @@ struct world_rt_transparent_generic_map
 	byte reserved2C[0x64 - 0x2C];
 };
 
-/* (a generic shader's stage, shader_transparent_generic_preprocessor.c's:
-its constant colours and its combiner's inputs and outputs, each one an
-index into the tag's lists, below) */
-struct world_rt_transparent_generic_stage
-{
-	word flags;
-	short pad02;
-	short constant_color0_animation_source;
-	short constant_color0_animation_function;
-	real constant_color0_animation_period;
-	real_argb_color constant_color0_lower, constant_color0_upper;
-	real_argb_color color1;
-	short color_inputs[4][2];
-	short color_output_AB, color_output_AB_function;
-	short color_output_CD, color_output_CD_function;
-	short color_output_AB_CD_mux_sum, color_output_mapping;
-	short alpha_inputs[4][2];
-	short alpha_output_A, alpha_output_B, alpha_output_C, alpha_output_mapping;
-};
-
-struct world_rt_shader_transparent_generic
-{
-	struct world_rt_shader_transparent transparent;
-	struct tag_block stages;
-};
-
 struct world_rt_transparent_chicago_map
 {
 	byte reserved00[0x54];
@@ -200,11 +175,6 @@ typedef char verify_world_rt_shader_transparent_blend[
 typedef char verify_world_rt_transparent_generic_map[sizeof(struct world_rt_transparent_generic_map) == 0x64 ? 1 : -1];
 typedef char verify_world_rt_transparent_generic_map_map[
 	offsetof(struct world_rt_transparent_generic_map, map) == 0x1C ? 1 : -1];
-typedef char verify_world_rt_transparent_generic_stage[sizeof(struct world_rt_transparent_generic_stage) == 0x70 ? 1 : -1];
-typedef char verify_world_rt_transparent_generic_stage_inputs[
-	offsetof(struct world_rt_transparent_generic_stage, color_inputs) == 0x3C ? 1 : -1];
-typedef char verify_world_rt_shader_transparent_generic_stages[
-	offsetof(struct world_rt_shader_transparent_generic, stages) == 0x60 ? 1 : -1];
 typedef char verify_world_rt_transparent_chicago_map[sizeof(struct world_rt_transparent_chicago_map) == 0xDC ? 1 : -1];
 
 /* (rasterizer_geometry.c's environment_vertex_compressed) */
@@ -350,7 +320,7 @@ static boolean shader_cutout(struct shader const *shader, struct world_rt_source
 /* whether a transparent shader is drawn adding to the frame (blend 3,
 rasterizer_xbox_transparent_geometry.c's add) with a first map; with
 material, that map as its base, at its scale, white self-illumination,
-transparent: an object lamp (world_rt.c's world_rt_lamps_made reads it so) */
+transparent: an object's glow (world_rt.c's GLOW instances) */
 #define WORLD_RT_FRAMEBUFFER_BLEND_ADD 3
 
 static boolean additive_map(struct shader const *shader, struct world_rt_source_material *material)
@@ -394,7 +364,6 @@ static boolean additive_map(struct shader const *shader, struct world_rt_source_
 			material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
 		material->alpha_scale[0] = u_scale != 0.0f ? u_scale : 1.0f;
 		material->alpha_scale[1] = v_scale != 0.0f ? v_scale : 1.0f;
-		material->self_illumination = 0xFFFFFFFFu;
 	}
 	return TRUE;
 }
@@ -893,7 +862,7 @@ static int model_part_add(struct world_rt_source_mesh *mesh, struct model const 
 	else
 		kind = TEST_FLAG(((struct world_rt_shader_model const *)shader)->flags, _world_rt_shader_model_not_alpha_tested_bit) ?
 			WORLD_RT_SURFACES_OPAQUE : WORLD_RT_SURFACES_ALPHA_TESTED;
-	/* (an object's lamps: a transparent shader drawn adding, its first map
+	/* (an object's glows: a transparent shader drawn adding, its first map
 what it adds) */
 	if (surfaces == WORLD_RT_SURFACES_ADDITIVE)
 		kind = kind == WORLD_RT_SURFACES_TRANSPARENT && additive_map(shader, NULL) ? WORLD_RT_SURFACES_ADDITIVE : -1;
@@ -1100,7 +1069,7 @@ short world_rt_source_detail(long definition, long object_index)
 }
 
 static long model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
-	int lamps)
+	int glows)
 {
 	struct model const *model;
 	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
@@ -1136,8 +1105,8 @@ static long model_mesh(long definition, short detail, struct world_rt_source_mes
 			}
 		}
 	}
-	for (surfaces = lamps ? WORLD_RT_SURFACES_ADDITIVE : WORLD_RT_SURFACES_OPAQUE;
-		surfaces <= (lamps ? WORLD_RT_SURFACES_ADDITIVE : WORLD_RT_SURFACES_TRANSPARENT); surfaces++)
+	for (surfaces = glows ? WORLD_RT_SURFACES_ADDITIVE : WORLD_RT_SURFACES_OPAQUE;
+		surfaces <= (glows ? WORLD_RT_SURFACES_ADDITIVE : WORLD_RT_SURFACES_TRANSPARENT); surfaces++)
 	{
 		long before = mesh->triangle_count;
 
@@ -1191,7 +1160,7 @@ long world_rt_source_model_mesh(long definition, short detail, struct world_rt_s
 	return model_mesh(definition, detail, mesh, inverses, FALSE);
 }
 
-long world_rt_source_model_lamps(long definition, short detail, struct world_rt_source_mesh *mesh)
+long world_rt_source_model_glows(long definition, short detail, struct world_rt_source_mesh *mesh)
 {
 	return model_mesh(definition, detail, mesh, NULL, TRUE);
 }
@@ -1463,8 +1432,8 @@ int world_rt_source_shader_type(long shader_index)
 		(int)shader_definition_get(shader_index)->base.type : -1;
 }
 
-/* ---------- an object lamp's glow, a transparent generic shader's stages
-run on the CPU (world_rt.c's object lamps) */
+/* ---------- an object's shading as drawn (its additive parts' glows,
+world_rt_source_glow) */
 
 /* (render_interpolation.c: an object's shading as it is drawn) */
 float const *render_interpolation_object_function_values(long object_index);
@@ -1575,210 +1544,65 @@ int world_rt_source_model_colours(long id, long shader_index, double game_time, 
 	return TRUE;
 }
 
-static struct world_rt_shader_transparent_generic const *glow_shader(long shader_index)
+/* (rasterizer_xbox_transparent_geometry.c's: a transparent generic or
+chicago shader's draw as an object's glow) */
+short rasterizer_transparent_glow(struct shader *shader, struct render_animation const *animation, real game_time,
+	struct pixel_shader_definition *program, long maps[4], unsigned long *map_flags, real transforms[4][2][4],
+	real *fade);
+
+int world_rt_source_glow(long shader_index, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4])
 {
-	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+	struct shader *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
-	struct world_rt_shader_transparent_generic const *generic = (void const *)shader;
+	struct pixel_shader_definition program;
+	struct render_animation animation;
+	real_rgb_color colours[4];
+	real values[4], transforms[4][2][4], fade;
+	long bitmaps[4];
+	unsigned long map_flags;
+	short map_count;
+	int index;
 
-	/* (a 2D first map: a cube one is a reflection, not something on the
-	surface) */
-	if (!shader || shader->base.type != _world_rt_shader_type_transparent_generic ||
-		generic->transparent.type != 0 || generic->transparent.maps.count <= 0 || !generic->transparent.maps.address ||
-		generic->stages.count <= 0 || !generic->stages.address)
-		return NULL;
-	return generic;
-}
-
-int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
-{
-	struct world_rt_shader_transparent_generic const *generic = glow_shader(shader);
-	int index, count;
-
-	if (!generic)
-		return 0;
-	count = (int)MIN(generic->transparent.maps.count, 4);
+	if (!shader)
+		return FALSE;
+	/* (an object's: its functions and change colours as drawn; none's,
+	functions 0 and white) */
 	for (index = 0; index < 4; index++)
 	{
-		maps[index].bitmap = NONE;
+		values[index] = shading ? shading->values[index] : 0.0f;
+		colours[index].red = shading ? shading->colours[index][0] : 1.0f;
+		colours[index].green = shading ? shading->colours[index][1] : 1.0f;
+		colours[index].blue = shading ? shading->colours[index][2] : 1.0f;
+	}
+	animation.values = values;
+	animation.colors = colours;
+	map_count = rasterizer_transparent_glow(shader, &animation, (real)world_rt_source_game_time(), &program, bitmaps,
+		&map_flags, transforms, &fade);
+	if (map_count <= 0 || map_count > 4)
+		return FALSE;
+	glow->combiner_count = (unsigned int)program.combiner_count;
+	glow->final_abcd = (unsigned int)program.final_combiner_inputs_abcd;
+	glow->final_efg = (unsigned int)program.final_combiner_inputs_efg;
+	glow->map_count = (unsigned int)map_count;
+	glow->map_flags = (unsigned int)map_flags;
+	glow->fade = fade;
+	for (index = 0; index < 8; index++)
+	{
+		glow->rgb_inputs[index] = (unsigned int)program.rgb_inputs[index];
+		glow->rgb_outputs[index] = (unsigned int)program.rgb_outputs[index];
+		glow->alpha_inputs[index] = (unsigned int)program.alpha_inputs[index];
+		glow->alpha_outputs[index] = (unsigned int)program.alpha_outputs[index];
+		glow->c0[index] = (unsigned int)program.constant_0[index];
+		glow->c1[index] = (unsigned int)program.constant_1[index];
+	}
+	memcpy(glow->transforms, transforms, sizeof(glow->transforms));
+	for (index = 0; index < 4; index++)
+	{
+		maps[index].bitmap = index < map_count ? bitmaps[index] : NONE;
 		maps[index].index = 0;
-		transforms[index][0] = transforms[index][1] = 1.0f;
-		transforms[index][2] = transforms[index][3] = 0.0f;
 	}
-	for (index = 0; index < count; index++)
-	{
-		struct world_rt_transparent_generic_map const *map =
-			&((struct world_rt_transparent_generic_map const *)generic->transparent.maps.address)[index];
-
-		map_of(&map->map, &maps[index]);
-		transforms[index][0] = map->map_u_scale != 0.0f ? map->map_u_scale : 1.0f;
-		transforms[index][1] = map->map_v_scale != 0.0f ? map->map_v_scale : 1.0f;
-		transforms[index][2] = map->map_u_offset;
-		transforms[index][3] = map->map_v_offset;
-	}
-	return count;
-}
-
-/* (shader_transparent_generic_preprocessor.c's tables: an input's register,
-its alpha bit 0x10 and its mapping 0xE0; a constant one, the zero register
-mapped) */
-static const long glow_color_inputs[25] = { -1, -1, -1, -1, -1, 8, 9, 10, 11, 4, 5, 12, 13, 1, 2, 24, 25, 26, 27, 20, 21,
-	28, 29, 17, 18 };
-static const long glow_alpha_inputs[25] = { -1, -1, -1, -1, -1, 24, 25, 26, 27, 20, 21, 28, 29, 17, 18, 8, 9, 10, 11, 4, 5,
-	12, 13, 1, 2 };
-static const long glow_constant_inputs[5][8] = {
-	{ 0x00, 0x20, 0x40, 0x20, 0x80, 0xa0, 0x00, 0x00 },
-	{ 0x20, 0x00, 0x20, 0x40, 0xa0, 0x80, 0x20, 0x40 },
-	{ 0xa0, 0xa0, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x80 },
-	{ 0x00, 0x20, 0x40, 0x20, 0x80, 0xa0, 0x40, 0x20 },
-	{ 0x00, 0x20, 0x40, 0x20, 0x80, 0xa0, 0x80, 0xa0 } };
-static const int glow_outputs[9] = { 0, 12, 13, 4, 5, 8, 9, 10, 11 };
-
-static long glow_input_code(long const table[25], short input, short mapping)
-{
-	if (input < 0 || input >= 25 || mapping < 0 || mapping >= 8)
-		return 0;
-	return table[input] < 0 ? glow_constant_inputs[input][mapping] : table[input] | (long)mapping << 5;
-}
-
-/* (the NV2A's input mappings) */
-static float glow_mapped(float x, long code)
-{
-	float clamped = x < 0.0f ? 0.0f : x;
-
-	switch ((code >> 5) & 7)
-	{
-	case 0: return clamped;
-	case 1: return 1.0f - (clamped > 1.0f ? 1.0f : clamped);
-	case 2: return 2.0f * clamped - 1.0f;
-	case 3: return 1.0f - 2.0f * clamped;
-	case 4: return clamped - 0.5f;
-	case 5: return 0.5f - clamped;
-	case 6: return x;
-	default: return -x;
-	}
-}
-
-/* (its output mapping, the tag's index: identity, half, two, four, bias,
-bias then two; clamped as the combiner's registers are) */
-static float glow_output(float x, short mapping)
-{
-	switch (mapping)
-	{
-	case 1: x *= 0.5f; break;
-	case 2: x *= 2.0f; break;
-	case 3: x *= 4.0f; break;
-	case 4: x -= 0.5f; break;
-	case 5: x = 2.0f * (x - 0.5f); break;
-	default: break;
-	}
-	return x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x;
-}
-
-void world_rt_source_glow(long shader, unsigned long const texels[4], struct world_rt_source_shading const *shading,
-	float rgb[3])
-{
-	struct world_rt_shader_transparent_generic const *generic = glow_shader(shader);
-	float registers[16][4], written[16][4];
-	short stage_index, stage_count;
-	int index, channel;
-
-	rgb[0] = rgb[1] = rgb[2] = 0.0f;
-	if (!generic)
-		return;
-	memset(registers, 0, sizeof(registers));
-	for (index = 0; index < 4; index++)
-	{
-		registers[8 + index][0] = (float)((texels[index] >> 16) & 0xFF) / 255.0f;
-		registers[8 + index][1] = (float)((texels[index] >> 8) & 0xFF) / 255.0f;
-		registers[8 + index][2] = (float)(texels[index] & 0xFF) / 255.0f;
-		registers[8 + index][3] = (float)((texels[index] >> 24) & 0xFF) / 255.0f;
-	}
-	/* (the vertex colours, the diffuse light and the perpendicular fade:
-	full, a glow as seen face on; r0's alpha starts as the first map's) */
-	for (channel = 0; channel < 4; channel++)
-		registers[4][channel] = registers[5][channel] = 1.0f;
-	registers[12][3] = registers[8][3];
-	stage_count = (short)MIN(generic->stages.count, 7);
-	for (stage_index = 0; stage_index < stage_count; stage_index++)
-	{
-		struct world_rt_transparent_generic_stage const *stage =
-			&((struct world_rt_transparent_generic_stage const *)generic->stages.address)[stage_index];
-		float in[4][3], ab[4], cd[4], sum[4], f;
-		int mux = (stage->flags & 1) != 0, alpha_mux = (stage->flags & 2) != 0;
-		long code;
-
-		/* (its constant colours as rasterizer_xbox_transparent_geometry.c
-		sets them: colour 0 between its bounds by its function, times an
-		object's change colour) */
-		if (shading && (stage->flags & 4))
-			f = shading->values[0];
-		else
-			f = periodic_function_evaluate(stage->constant_color0_animation_function,
-				stage->constant_color0_animation_period != 0.0f && shading ?
-					shading->time / stage->constant_color0_animation_period : 0.0f);
-		for (channel = 0; channel < 4; channel++)
-		{
-			float value = stage->constant_color0_lower.n[channel] +
-				f * (stage->constant_color0_upper.n[channel] - stage->constant_color0_lower.n[channel]);
-
-			value = PIN(value, 0.0f, 1.0f);
-			/* (argb: alpha first) */
-			registers[1][channel == 0 ? 3 : channel - 1] = value;
-			registers[2][channel == 0 ? 3 : channel - 1] = PIN(stage->color1.n[channel], 0.0f, 1.0f);
-		}
-		if (stage->constant_color0_animation_source > 0 && stage->constant_color0_animation_source <= 4 && shading)
-		{
-			for (channel = 0; channel < 3; channel++)
-				registers[1][channel] *= PIN(shading->colours[stage->constant_color0_animation_source - 1][channel], 0.0f, 1.0f);
-		}
-		memcpy(written, registers, sizeof(written));
-		/* (the colour part) */
-		for (index = 0; index < 4; index++)
-		{
-			code = glow_input_code(glow_color_inputs, stage->color_inputs[index][0], stage->color_inputs[index][1]);
-			for (channel = 0; channel < 3; channel++)
-				in[index][channel] = glow_mapped(registers[code & 0x0F][code & 0x10 ? 3 : channel], code);
-		}
-		for (channel = 0; channel < 3; channel++)
-		{
-			ab[channel] = stage->color_output_AB_function == 1 ?
-				in[0][0] * in[1][0] + in[0][1] * in[1][1] + in[0][2] * in[1][2] : in[0][channel] * in[1][channel];
-			cd[channel] = stage->color_output_CD_function == 1 ?
-				in[2][0] * in[3][0] + in[2][1] * in[3][1] + in[2][2] * in[3][2] : in[2][channel] * in[3][channel];
-			sum[channel] = mux ? (registers[12][3] >= 0.5f ? cd[channel] : ab[channel]) : ab[channel] + cd[channel];
-		}
-		for (channel = 0; channel < 3; channel++)
-		{
-			if (stage->color_output_AB > 0 && stage->color_output_AB < 9)
-				written[glow_outputs[stage->color_output_AB]][channel] = glow_output(ab[channel], stage->color_output_mapping);
-			if (stage->color_output_CD > 0 && stage->color_output_CD < 9)
-				written[glow_outputs[stage->color_output_CD]][channel] = glow_output(cd[channel], stage->color_output_mapping);
-			if (stage->color_output_AB_CD_mux_sum > 0 && stage->color_output_AB_CD_mux_sum < 9)
-				written[glow_outputs[stage->color_output_AB_CD_mux_sum]][channel] =
-					glow_output(sum[channel], stage->color_output_mapping);
-		}
-		/* (the alpha part: an input's alpha, or its blue) */
-		for (index = 0; index < 4; index++)
-		{
-			code = glow_input_code(glow_alpha_inputs, stage->alpha_inputs[index][0], stage->alpha_inputs[index][1]);
-			in[index][0] = glow_mapped(registers[code & 0x0F][code & 0x10 ? 3 : 2], code);
-		}
-		ab[3] = in[0][0] * in[1][0];
-		cd[3] = in[2][0] * in[3][0];
-		sum[3] = alpha_mux ? (registers[12][3] >= 0.5f ? cd[3] : ab[3]) : ab[3] + cd[3];
-		if (stage->alpha_output_A > 0 && stage->alpha_output_A < 9)
-			written[glow_outputs[stage->alpha_output_A]][3] = glow_output(ab[3], stage->alpha_output_mapping);
-		if (stage->alpha_output_B > 0 && stage->alpha_output_B < 9)
-			written[glow_outputs[stage->alpha_output_B]][3] = glow_output(cd[3], stage->alpha_output_mapping);
-		if (stage->alpha_output_C > 0 && stage->alpha_output_C < 9)
-			written[glow_outputs[stage->alpha_output_C]][3] = glow_output(sum[3], stage->alpha_output_mapping);
-		memcpy(registers, written, sizeof(registers));
-	}
-	/* (the final combiner: r0, rasterizer_xbox_transparent_geometry.c's,
-	every generic shader's) */
-	for (channel = 0; channel < 3; channel++)
-		rgb[channel] = PIN(registers[12][channel], 0.0f, 1.0f);
+	return TRUE;
 }
 
 /* ---------- the engine's one material evaluation (~/dev/rt2-material-pass.md)

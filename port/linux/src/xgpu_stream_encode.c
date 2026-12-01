@@ -1315,6 +1315,11 @@ void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned 
 		2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES);
 }
 
+void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigned long count)
+{
+	world_rt_records(glows, count, (uint32_t)sizeof(*glows), XGPU_WORLD_AO_MESH_GLOWS, XGPU_WORLD_RT_GLOWS);
+}
+
 void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count)
 {
 	world_rt_records(moves, count, (uint32_t)sizeof(*moves), XGPU_WORLD_AO_MESH_INSTANCE_MOVES,

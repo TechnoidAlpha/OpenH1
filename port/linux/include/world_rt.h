@@ -56,6 +56,12 @@ enum
 	(world_proxies_source_instance's shadowless): its own mask, which
 	every ray takes but the pass's sun's dynamic one */
 	WORLD_RT_SHADOWLESS = 16,
+	/* (with the ray-traced lighting) an object's additive parts, the light
+	tree's emitters alone (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLOW: no ray
+	meets them), lit by the frame's glows (halo_world_rt_glows) */
+	WORLD_RT_GLOW = 32,
+	/* the most glows a frame (xgpu_stream.h's XGPU_WORLD_RT_GLOWS) */
+	WORLD_RT_GLOWS = 1024,
 	/* the first-person models' owners (the skinned structures' keys: not
 	their unit's, whose body has its own) */
 	WORLD_RT_FIRST_PERSON_OWNER = 0xFFFFF0,
@@ -68,8 +74,8 @@ enum
 	WORLD_RT_SURFACES_OPAQUE = 0,
 	WORLD_RT_SURFACES_ALPHA_TESTED = 1,
 	WORLD_RT_SURFACES_TRANSPARENT = 2,
-	/* (an object's lamps alone: its additive transparent parts,
-	world_rt_source_model_lamps) */
+	/* (an object's glows alone: its additive transparent parts,
+	world_rt_source_model_glows) */
 	WORLD_RT_SURFACES_ADDITIVE = 3,
 	/* a material's maps (struct world_rt_source_material's maps) */
 	WORLD_RT_MAP_BASE = 0,
@@ -238,6 +244,22 @@ struct world_rt_source_eval
 	struct world_rt_source_map maps[WORLD_RT_EVAL_MAPS];
 };
 
+/* an additive part's glow this frame (halo_world_rt_glows; as
+xgpu_stream.h's struct xgpu_world_rt_glow): its GLOW instance's index among
+the frame's, its material's, its draw's combiners, maps and constants */
+struct world_rt_glow
+{
+	unsigned int instance, material;
+	unsigned int combiner_count, final_abcd, final_efg;
+	unsigned int map_count, map_flags;
+	float fade;
+	unsigned int rgb_inputs[8], rgb_outputs[8], alpha_inputs[8], alpha_outputs[8];
+	unsigned int c0[8], c1[8];
+	unsigned int slots[4];
+	float transforms[4][2][4];
+	unsigned int pad[4];
+};
+
 /* a skinned object's pose this frame (halo_world_rt_poses; as
 xgpu_stream.h's struct xgpu_world_rt_pose): its definition's skinned mesh,
 its owner, its nodes, its key (the object's datum handle, whose skinned
@@ -267,14 +289,12 @@ int world_rt_object_traced(long object_index);
 /* (display.ray_traced_lighting) whether the last frame's scene lights by
 the object's own glow (a datum handle): a self-illuminated part of it that
 glows now, the light tree's emitter (rigid or skinned; not a light fixture
-lit live, whose glow's light is its spot), or an object lamp of its (an
-additive part) */
+lit live, whose glow's light is its spot), or an additive part of it (its
+GLOW instance's emitters) */
 int world_rt_object_glows(long object_index);
-/* (display.ray_traced_lighting) the last frame's object lamps: each a
-triangle of an object's self-illuminated surfaces where it glows, placed
-with the object (world-space corners, wound to glow toward their normal),
-its radiance (linear, the pass's units) and its object's owner; their
-count */
+/* (display.ray_traced_lighting) the last frame's object lamps: none (an
+object's glow, its self-illuminated parts and its additive ones, is the
+light tree's), the list lt_lights.c's glowing particles join; their count */
 long world_rt_lamps(float const (**corners)[9], float const (**radiance)[3], unsigned long const **owners);
 /* the frame's lamps' sides, in world_rt_lamps' order: 1, or 2 where it glows
 toward both (an additive part drawn from both sides) in the low bits (& 3),
@@ -361,10 +381,10 @@ long world_rt_source_model_mesh(long definition, short detail, struct world_rt_s
 	float (*inverses)[3][4]);
 /* ... and its additive transparent parts alone (a Pelican's bay lights:
 transparent shaders drawn adding to the frame), the ray-traced scene's
-object lamps (world_rt.c), each material's base map the shader's first
-map, its self-illumination white, its flags transparent; as
+glows (world_rt.c's GLOW instances), each material's base map the shader's
+first map, its flags transparent (and two-sided where it is drawn so); as
 world_rt_source_model_mesh, counted where the arrays are not given */
-long world_rt_source_model_lamps(long definition, short detail, struct world_rt_source_mesh *mesh);
+long world_rt_source_model_glows(long definition, short detail, struct world_rt_source_mesh *mesh);
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
@@ -395,8 +415,8 @@ unsigned long world_rt_source_texture_evictions(void);
 /* a map's 2D texture's texels (ARGB words) at its first level no larger
 than largest each way, and that level's size: the caller lets them go by
 world_rt_source_texels_free (their heap is the renderer's, not the game's
-free); NULL where it cannot be read (world_rt.c's object lamps, lt_lights.c's
-glowing particles' sprites) */
+free); NULL where it cannot be read (lt_lights.c's glowing particles'
+sprites) */
 unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,
 	unsigned long *width, unsigned long *height);
 void world_rt_source_texels_free(unsigned long *texels);
@@ -428,17 +448,19 @@ xgpu_stream.h's XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES of them (the hit
 table's room: those past it are left out and logged) */
 #define WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096 * 4)
 void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count);
-/* a transparent generic shader (an object lamp's, drawn adding): its maps,
-at most 4, and each one's coordinates' scale and offset (u scale, v scale,
-u offset, v offset); 0 if its stages cannot be run here (none, or a cube
-first map) */
-int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4]);
-/* ... what it adds at a point: its stages' combiners run as the pixel
-shader runs them (shader_transparent_generic_preprocessor.c's registers),
-on its maps' texels there (ARGB words), with an object's shading (NULL:
-white change colours, functions and time 0); its colour, 0 to 1 */
-void world_rt_source_glow(long shader, unsigned long const texels[4], struct world_rt_source_shading const *shading,
-	float rgb[3]);
+/* an additive part's glow (its shader's tag index, a transparent generic or
+chicago shader drawn adding) as an object of that shading draws it at the
+frame's game time (NULL: none's, its functions 0 and change colours white):
+the draw's combiners, constants, map flags and transforms and fade into
+glow (rasterizer_xbox_transparent_geometry.c's rasterizer_transparent_glow;
+its instance, material and slots left as they were), its maps' bitmaps into
+maps; FALSE where it is not a glow the light tree runs (a cube or
+screen-space first map, one scaled by distance, a numeric display) */
+int world_rt_source_glow(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4]);
+/* the frame's glows (as xgpu_stream.h's WORLD_AO_MESH _GLOWS), sent before
+its instances as they change */
+void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

@@ -303,6 +303,9 @@ void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_ev
 void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count);
 /* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_COLOURS: words) */
 void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count);
+/* the frame's glows (xgpu_stream.h's WORLD_AO_MESH _GLOWS) */
+struct xgpu_world_rt_glow;
+void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigned long count);
 /* the instances that moved since the last instances or moves sent
 (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;
