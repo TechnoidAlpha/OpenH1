@@ -76,11 +76,14 @@ against the truth export's lights.json at the same tick.
 
 #include "physics/collisions.h"
 #include "effects/particles.h"
+#include "bitmaps/bitmaps.h"
+#include "bitmaps/bitmap_group.h"
 #include "halo_port_capacity.h"
 #include "halo_dynamic_lights.h"
 #include "lt_lights.h"
 #include "lt_lights_inputs.h"
 #include "world_rt.h"
+#include "lt_light_colour.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -721,6 +724,264 @@ static void lt_gather_lamps(struct lt_inputs *in, struct lt_input_lamp *out)
 
 typedef char lt_lamp_additive_assert[WORLD_RT_LAMP_ADDITIVE == 4 ? 1 : -1];
 
+/* ---------- the glowing particles
+
+A particle that adds light to the frame (its shader's framebuffer blend add,
+3, or alpha-multiply-add, 7: render_sprite.c's) or is self-illuminated and
+alpha blended (its definition's flag 9, render_particles.c's emitter: what it
+shows is its own light) is light: two lamps of the frame's (world_rt.c's
+object lamps' kind, glowing toward both sides), its sprite as drawn, a
+square two particle radii wide (the sprite's width is the particle's
+diameter: render_particles.c's scale, 2r x the definition's 1 / width)
+facing the camera, its radiance what it adds as drawn, linear
+(lt_light_colour.h): its colour^2.2 by its fade^2.2 (the draw's, by its age:
+render_particles.c's) by its sprite's mean texel^2.2 (alpha-multiply-add:
+each texel by its alpha first; self-illuminated and alpha blended: by its
+coverage, the texel's alpha by the colour's and the fade, instead of the
+fade^2.2). The other particles (smoke, dust, debris) reflect light and are
+not light. A particle on a first-person weapon is the view model's (its
+third-person twin is the light); an effect with a light of its own lights by
+that light (its particles its emitter's size: lt_gather_visible), not by its
+particles again. */
+#define LT_PARTICLE_BLEND_ALPHA 0
+#define LT_PARTICLE_BLEND_ADD 3
+#define LT_PARTICLE_BLEND_ALPHA_MULTIPLY_ADD 7
+#define LT_PARTICLE_SELF_ILLUMINATED_BIT 9
+#define LT_PARTICLE_ATTACHED_TO_LOCAL_PLAYER_BIT 6
+/* the sprites' means kept (a map's), and the texels a sprite's mean reads at
+most each way of its bitmap */
+#define LT_SPRITE_MEANS 512
+#define LT_SPRITE_TEXELS 64
+
+static struct
+{
+	long bitmap_group;
+	short sequence, sprite;
+	int mode;
+	float mean[3];
+} lt_sprite_means[LT_SPRITE_MEANS];
+static int lt_sprite_mean_count;
+
+void lt_lights_particles_new_map(void)
+{
+	lt_sprite_mean_count = 0;
+}
+
+/* how a particle's definition glows: its blend (LT_PARTICLE_BLEND_*), -1
+not at all */
+static int lt_particle_glow(struct particle_definition const *definition)
+{
+	int blend = definition->shader.framebuffer_blend_function;
+
+	if (blend == LT_PARTICLE_BLEND_ADD || blend == LT_PARTICLE_BLEND_ALPHA_MULTIPLY_ADD)
+		return blend;
+	if (blend == LT_PARTICLE_BLEND_ALPHA && TEST_FLAG(definition->flags, LT_PARTICLE_SELF_ILLUMINATED_BIT))
+		return blend;
+	return -1;
+}
+
+/* a sprite's mean texel^2.2 as mode weighs it (above), kept; FALSE where
+its bitmap cannot be read */
+static boolean lt_sprite_mean(long bitmap_group, short sequence_index, short sprite_index, int mode, float mean[3])
+{
+	struct bitmap_group *group;
+	struct bitmap_group_sequence const *sequence;
+	struct bitmap_group_sprite const *sprite;
+	struct world_rt_source_map map;
+	unsigned long *texels, width = 0, height = 0, x, y, x0, x1, y0, y1, count = 0;
+	double sum[3] = { 0.0, 0.0, 0.0 };
+	int index, channel;
+
+	for (index = 0; index < lt_sprite_mean_count; index++)
+	{
+		if (lt_sprite_means[index].bitmap_group == bitmap_group && lt_sprite_means[index].sequence == sequence_index &&
+			lt_sprite_means[index].sprite == sprite_index && lt_sprite_means[index].mode == mode)
+		{
+			memcpy(mean, lt_sprite_means[index].mean, sizeof(lt_sprite_means[index].mean));
+			return TRUE;
+		}
+	}
+	if (bitmap_group == NONE || !(group = bitmap_group_get(bitmap_group)) || sequence_index < 0 ||
+		sequence_index >= group->sequences.count)
+		return FALSE;
+	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, sequence_index, struct bitmap_group_sequence);
+	if (sprite_index < 0 || sprite_index >= sequence->sprites.count)
+		return FALSE;
+	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, sprite_index, struct bitmap_group_sprite);
+	map.bitmap = bitmap_group;
+	map.index = sprite->bitmap_index;
+	texels = world_rt_source_texels(&map, LT_SPRITE_TEXELS, &width, &height);
+	if (!texels || !width || !height)
+	{
+		free(texels);
+		return FALSE;
+	}
+	x0 = (unsigned long)MAX(0.0f, floorf(sprite->bounds.x0 * (float)width));
+	x1 = (unsigned long)MIN((float)width, ceilf(sprite->bounds.x1 * (float)width));
+	y0 = (unsigned long)MAX(0.0f, floorf(sprite->bounds.y0 * (float)height));
+	y1 = (unsigned long)MIN((float)height, ceilf(sprite->bounds.y1 * (float)height));
+	for (y = y0; y < y1; y++)
+	{
+		for (x = x0; x < x1; x++)
+		{
+			unsigned long texel = texels[y * width + x];
+			float alpha = (float)((texel >> 24) & 0xFF) / 255.0f;
+
+			for (channel = 0; channel < 3; channel++)
+			{
+				float value = (float)((texel >> (16 - 8 * channel)) & 0xFF) / 255.0f;
+
+				sum[channel] += mode == LT_PARTICLE_BLEND_ALPHA_MULTIPLY_ADD ? lt_image_linear(value * alpha) :
+					mode == LT_PARTICLE_BLEND_ALPHA ? lt_image_linear(value) * alpha : lt_image_linear(value);
+			}
+			count++;
+		}
+	}
+	free(texels);
+	for (channel = 0; channel < 3; channel++)
+		mean[channel] = count ? (float)(sum[channel] / (double)count) : 0.0f;
+	if (lt_sprite_mean_count < LT_SPRITE_MEANS)
+	{
+		index = lt_sprite_mean_count++;
+		lt_sprite_means[index].bitmap_group = bitmap_group;
+		lt_sprite_means[index].sequence = sequence_index;
+		lt_sprite_means[index].sprite = sprite_index;
+		lt_sprite_means[index].mode = mode;
+		memcpy(lt_sprite_means[index].mean, mean, sizeof(lt_sprite_means[index].mean));
+	}
+	return TRUE;
+}
+
+/* a particle's place as drawn (render_particles.c's render_particle_place):
+FALSE where the object it is on is gone */
+static boolean lt_particle_place(struct particle_datum const *particle, real_point3d *position)
+{
+	if (particle->object_index == NONE)
+	{
+		*position = particle->position;
+		return TRUE;
+	}
+	if (!object_try_and_get(particle->object_index))
+		return FALSE;
+	matrix4x3_transform_point(object_get_node_matrix(particle->object_index, particle->node_index), &particle->position,
+		position);
+	return TRUE;
+}
+
+/* the effect a particle was made by (lt_lights_effect_particle), NONE none */
+static long lt_particle_effect(long particle_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(particle_index);
+
+	if (absolute >= HALO_PORT_MAXIMUM_PARTICLES || lt_effects.particles[absolute][0] != particle_index)
+		return NONE;
+	return lt_effects.particles[absolute][1];
+}
+
+int lt_lights_effect_glows(long effect_index)
+{
+	long particle_index;
+
+	if (effect_index == NONE || !particle_data || !lt_lights_pass_on())
+		return FALSE;
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		struct particle_datum const *particle = particle_get(particle_index);
+
+		if (lt_particle_effect(particle_index) == effect_index &&
+			lt_particle_glow(particle_definition_get(particle->definition_index)) >= 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* the glowing particles' lamps after the inputs' lamps (room in all), two
+triangles each, counted in the inputs; lights: the frame's lights (an
+effect with a light of its own is lit by it) */
+static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room,
+	struct lt_input_light const *lights)
+{
+	static long lit[LT_INPUTS_LIGHTS_MOST];
+	real_vector3d left, up;
+	long particle_index, count = in->lamp_count, lit_count = 0, index;
+
+	if (!particle_data || in->lamp_count != in->lamps_in_world)
+		return;
+	for (index = 0; index < in->light_count; index++)
+	{
+		long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
+
+		if (effect != NONE)
+			lit[lit_count++] = effect;
+	}
+	cross_product3d(&render.camera.up, &render.camera.forward, &left);
+	normalize3d(&left);
+	cross_product3d(&render.camera.forward, &left, &up);
+	normalize3d(&up);
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE && count + 2 <= room;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		struct particle_datum const *particle = particle_get(particle_index);
+		struct particle_definition const *definition = particle_definition_get(particle->definition_index);
+		int mode = lt_particle_glow(definition), channel, triangle;
+		long effect = lt_particle_effect(particle_index);
+		float mean[3], colour[3], radiance[3], fade = 1.0f, remaining = particle->lifespan - particle->age, weight;
+		real radius = particle_get_radius(particle_index);
+		real_point3d position;
+
+		if (mode < 0 || TEST_FLAG(particle->flags, LT_PARTICLE_ATTACHED_TO_LOCAL_PLAYER_BIT) || !(radius > 0.0f))
+			continue;
+		for (index = 0; effect != NONE && index < lit_count && lit[index] != effect; index++)
+			;
+		if (effect != NONE && index < lit_count)
+			continue;
+		if (!lt_particle_place(particle, &position) ||
+			!lt_sprite_mean(definition->bitmap.index, particle->sequence_index, particle->frame_index, mode, mean))
+			continue;
+		/* (the draw's fade: render_particles.c's) */
+		if (definition->fade_in_time > 0.0f && particle->age < definition->fade_in_time)
+			fade = particle->age / definition->fade_in_time;
+		if (definition->fade_out_time > 0.0f && remaining < definition->fade_out_time)
+			fade *= remaining / definition->fade_out_time;
+		colour[0] = particle->color.rgb.red;
+		colour[1] = particle->color.rgb.green;
+		colour[2] = particle->color.rgb.blue;
+		lt_light_colour_drawn(colour, colour);
+		weight = mode == LT_PARTICLE_BLEND_ALPHA ? particle->color.alpha * fade : lt_image_linear(fade);
+		for (channel = 0; channel < 3; channel++)
+			radiance[channel] = colour[channel] * mean[channel] * weight;
+		if (!(lt_light_luminance(radiance) > 0.0f))
+			continue;
+		for (triangle = 0; triangle < 2; triangle++)
+		{
+			/* (the square's corners: -left -up, +left -up, +left +up; then
+			-left -up, +left +up, -left +up) */
+			static float const signs[2][3][2] =
+				{ { { -1, -1 }, { 1, -1 }, { 1, 1 } }, { { -1, -1 }, { 1, 1 }, { -1, 1 } } };
+			struct lt_input_lamp *lamp = &out[count++];
+			int corner;
+
+			for (corner = 0; corner < 3; corner++)
+			{
+				float a = signs[triangle][corner][0] * radius, b = signs[triangle][corner][1] * radius;
+
+				lamp->corners[3 * corner] = position.x + a * left.i + b * up.i;
+				lamp->corners[3 * corner + 1] = position.y + a * left.j + b * up.j;
+				lamp->corners[3 * corner + 2] = position.z + a * left.k + b * up.k;
+			}
+			memcpy(lamp->radiance, radiance, sizeof(radiance));
+			/* (on no object: every surface shadows it, the level's too; not an
+			additive part's, whose own object alone is left out) */
+			lamp->owner = 0;
+			lamp->sides = 2;
+		}
+	}
+	in->lamps_in_world += (int)(count - in->lamp_count);
+	in->lamp_count = (int)count;
+}
+
+
 /* whether the inputs ride in the stream (xgpu_stream.h's LT_INPUTS): while
 the frames are recorded (HALO_RENDER_RECORD), for the replay to build the
 list again, or HALO_LT_INPUTS=1 */
@@ -759,6 +1020,7 @@ void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long
 	lt_gather_lights(in, in_lights, lights, keys, objects, owners, baked, game_count, count);
 	in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
 	lt_gather_lamps(in, in_lamps);
+	lt_gather_particle_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST, in_lights);
 	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
 	reading of the globals' texture) */
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);

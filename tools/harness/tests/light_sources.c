@@ -75,6 +75,8 @@ static boolean test_enhanced_game = TRUE;
 #define render_interpolation_game_time_sec(ticks) test_time
 #define object_try_and_get(index) ((struct object_datum *)NULL)
 #define dynamic_lights_first_person(index, position) FALSE
+/* (lt_lights.c's: no glowing particle here, the ray-traced lighting off) */
+#define lt_lights_effect_glows(index) FALSE
 #define render_interpolation_object_point(index, position) ((void)0)
 
 /* the effects there are: an identifier each (0: gone), all of the first row */

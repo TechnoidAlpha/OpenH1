@@ -179,6 +179,12 @@ visible_radius) */
 long lt_lights_effect_making(long effect_index);
 void lt_lights_effect_light(long light_index);
 void lt_lights_effect_particle(long particle_index);
+/* whether an effect has a glowing particle alive (one the light pass lights
+by as a lamp: lt_lights.c's glowing particles), with the pass on: its light
+is then its particles' own (light_sources.c leaves the effect be) */
+int lt_lights_effect_glows(long effect_index);
+/* a new map: the glowing particles' sprites' means found again */
+void lt_lights_particles_new_map(void);
 
 /* whether the ray-traced lighting (the light-transport pass) is on:
 display.ray_traced_lighting where the GPU has ray queries and the dynamic
