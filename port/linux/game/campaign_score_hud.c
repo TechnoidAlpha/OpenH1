@@ -26,16 +26,18 @@ only reads campaign_score.h and draws). Arcade style but quiet:
   SCORE_SUMMARY_COMPACT_MILLISECONDS, so that it covers none of its
   fighting.
 - The score corner (display.score_corner, each player profile's own): at
-  the HUD's bottom right, as a multiplayer HUD shows the scores, the view's
-  player's score (YOU) and, under it, the other player's that matters (the
-  leader, or the next when the view's player leads; none solo), each over a
-  thin bar, the leader's full and the other's its share. Drawn with the
-  HUD's own parts: the HUD's digits (the ammo counter's and the campaign
-  timer's) in the timer's colour, the HUD's font for the labels, placed by
-  the HUD's bottom right anchor (the safe area, a wide screen and each
-  split-screen view's window), over the mission's timer when it shows. A
-  score that rises counts up, brighter until it gets there. hud.c draws it
-  with the HUD (none with it hidden, in a cutscene, or under the scoreboard).
+  the HUD's bottom right, two lines of the HUD's digits and nothing else
+  (no panel, frame or bar), as sparse as the HUD's own: the view's
+  player's score on top, in the campaign timer's colour; under it, smaller
+  and dimmer, the other player's that matters (the leader, or the next when
+  the view's player leads; none solo), with that player's name tiny and dim
+  left of it in the HUD's font. No bigger than the campaign timer's digits;
+  its right end at the shield frame's inset and its bottom at the HUD's
+  bottom margin, placed by the HUD's bottom right anchor (the safe area, a
+  wide screen and each split-screen view's window), over the mission's
+  timer when it shows. A score that rises counts up, brighter until it gets
+  there; nothing else moves. hud.c draws it with the HUD (none with it
+  hidden, in a cutscene, or under the scoreboard).
 - For the scoreboard (game_engine.c) and the Spartan link (spartan_link.c):
   the score shown, a player's entry, a number's thousands, and a player's
   latest groups (the link's feed of a teammate's events).
@@ -1061,19 +1063,27 @@ enum
 	SCORE_CORNER_COUNT_MILLISECONDS = 700,
 };
 
-/* the corner's layout, in the HUD's units from the window's bottom right
-(the match clock's, hud.c's hud_draw_match_timer: the corner sits over it
-when it shows): the right margin and the bottom, the gap over the clock,
-the bar's length, height and gap under the digits, the rows' gap, and the
-label's gap from the digits */
-#define SCORE_CORNER_RIGHT 8
-#define SCORE_CORNER_BOTTOM 14
-#define SCORE_CORNER_CLOCK_GAP 6
-#define SCORE_CORNER_BAR_LENGTH 96.0f
-#define SCORE_CORNER_BAR_HEIGHT 2.0f
-#define SCORE_CORNER_BAR_GAP 2.0f
-#define SCORE_CORNER_ROW_GAP 5.0f
-#define SCORE_CORNER_LABEL_GAP 6.0f
+/* the corner's layout, in the HUD's units from the window's bottom right:
+its right end at the shield frame's inset from the window's right (the
+split screen's cyborg_mp: its picture's right edge 20 units in, placed 7
+out) and its bottom at the window's, as the motion sensor's at the other
+corner; over the match clock (hud.c's hud_draw_match_timer, 14 up, a gap
+over it) when it shows. The view's own score at a little under the
+campaign timer's digits' size, the other's smaller, a gap between the
+lines; the other's name a little under its digits' height, a gap left of
+them (of four digits at least, so that it holds still as scores count
+up), cut to SCORE_CORNER_LABEL_WIDTH */
+#define SCORE_CORNER_RIGHT 13
+#define SCORE_CORNER_BOTTOM 1
+#define SCORE_CORNER_CLOCK_BOTTOM 14
+#define SCORE_CORNER_CLOCK_GAP 3
+#define SCORE_CORNER_SELF_SCALE 0.85f
+#define SCORE_CORNER_OTHER_SCALE 0.65f
+#define SCORE_CORNER_LINE_GAP 3.0f
+#define SCORE_CORNER_LABEL_HEIGHT 6.0f
+#define SCORE_CORNER_LABEL_GAP 4.0f
+#define SCORE_CORNER_LABEL_WIDTH 40.0f
+#define SCORE_CORNER_MINIMUM_DIGITS 4
 
 /* each player slot's number as the corner counts it: from, to, since */
 static struct
@@ -1143,14 +1153,16 @@ static short score_corner_digit_count(
 and the campaign timer's), its bottom right at the bottom right anchor's
 x, y in the HUD's units. The digits' drawing takes a short, so a score of a
 thousand or more is drawn as its last three digits (leading zeros) and its
-thousands left of them, which read as one number */
+thousands left of them, which read as one number. digit_width is a digit's
+width at scale */
 static void score_corner_number(
 	short local_player_index,
 	short x,
 	short y,
 	long value,
 	pixel32 color,
-	real digit_width)
+	real digit_width,
+	real scale)
 {
 	struct hud_absolute_placement_definition placement;
 	struct score_corner_number_element number;
@@ -1171,17 +1183,17 @@ static void score_corner_number(
 
 		number.digits = 3;
 		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
-			(short)(magnitude % 1000), NONE, 0, 0, 1.0f);
+			(short)(magnitude % 1000), NONE, 0, 0, scale);
 		number.placement.offset.x = (short)(x + 3 * digit_width + 0.5f);
 		number.digits = (char)score_corner_digit_count(thousands);
 		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
-			(short)(value < 0 ? -thousands : thousands), NONE, 0, 0, 1.0f);
+			(short)(value < 0 ? -thousands : thousands), NONE, 0, 0, scale);
 	}
 	else
 	{
 		number.digits = (char)score_corner_digit_count(magnitude);
 		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
-			(short)value, NONE, 0, 0, 1.0f);
+			(short)value, NONE, 0, 0, scale);
 	}
 }
 
@@ -1228,73 +1240,62 @@ static pixel32 score_corner_color(
 		(pixel32)channel[2];
 }
 
-/* the labels' size: the HUD's font made about the digits' height */
-static real score_corner_label_scale(
-	real digit_height)
-{
-	real line = score_line_height();
-
-	return line > 0.0f ? PIN(digit_height * 1.2f / line, 0.4f, 1.0f) : 1.0f;
-}
-
-/* a row: the number (the HUD's digits, in the campaign timer's colour), its
-label left of it (the HUD's font), and under them the bar, fill of its
-length filled; the bar's bottom at the anchor's y */
-static void score_corner_row(
+/* a line: the number in the HUD's digits (the campaign timer's colour, at
+dim of its alpha; brighter while it counts up, as the points land), its
+bottom right at the anchor's x, y, scale times the digits' size; and, if
+there is one, the label tiny and dim left of it, centred on it */
+static void score_corner_line(
 	short local_player_index,
 	short y,
 	wchar_t const *label,
 	long value,
 	boolean counting,
-	real fill,
+	real scale,
+	real dim,
 	real digit_width,
 	real digit_height,
 	real alpha)
 {
 	pixel32 digits = hud_globals ? hud_globals->timer_definition.color.color : 0xFFFFFFFFUL;
-	short digits_y = (short)(y + SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP);
-	point2d right = score_corner_point(local_player_index, SCORE_CORNER_RIGHT, y);
-	point2d number_right = score_corner_point(local_player_index, SCORE_CORNER_RIGHT, digits_y);
 	real line = score_line_height();
 	long font_index = hud_get_font_index();
-	rectangle2d bar;
-	short filled;
 
-	/* (brighter while it counts up, as the points land) */
-	score_corner_number(local_player_index, SCORE_CORNER_RIGHT, digits_y, value,
-		score_corner_color(digits, counting ? 0.55f : 0.0f, alpha), digit_width);
+	score_corner_number(local_player_index, SCORE_CORNER_RIGHT, y, value,
+		score_corner_color(digits, counting ? 0.55f : 0.0f, (counting ? 1.0f : dim) * alpha),
+		digit_width * scale, scale);
 	if (label[0] && font_index != NONE && line > 0.0f)
 	{
+		real label_scale = PIN(SCORE_CORNER_LABEL_HEIGHT / line, 0.25f, 1.0f);
+		real columns = (real)MAX(score_corner_digit_count(value), SCORE_CORNER_MINIMUM_DIGITS);
+		point2d right = score_corner_point(local_player_index,
+			(short)(SCORE_CORNER_RIGHT + columns * digit_width * scale + SCORE_CORNER_LABEL_GAP + 0.5f),
+			(short)(y + (digit_height * scale + SCORE_CORNER_LABEL_HEIGHT) * 0.5f + 0.5f));
+		pixel32 color = score_corner_color(digits, 0.0f, 0.55f * alpha);
 		real_argb_color text_color;
-		real label_scale = score_corner_label_scale(digit_height);
-
-		/* (small beside the digits, centred on them, ending a gap left of
-		them) */
+		wchar_t text[16];
+		short length;
 		rectangle2d bounds;
 
-		score_color(&text_color, 0.35f, 0.8f * alpha);
-		bounds.x1 = (short)(number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP);
+		/* (cut to its width) */
+		for (length = 0; length < (short)NUMBEROF(text) - 1 && label[length]; length++)
+			text[length] = label[length];
+		text[length] = 0;
+		for (; length > 1 && score_text_width(text) * label_scale > SCORE_CORNER_LABEL_WIDTH; length--)
+			text[length - 1] = 0;
+		text_color.alpha = (real)((color >> 24) & 0xFF) / 255.0f;
+		text_color.red = (real)((color >> 16) & 0xFF) / 255.0f;
+		text_color.green = (real)((color >> 8) & 0xFF) / 255.0f;
+		text_color.blue = (real)(color & 0xFF) / 255.0f;
+		bounds.x1 = right.x;
 		bounds.x0 = (short)(bounds.x1 - 400);
-		bounds.y0 = (short)(number_right.y - digit_height + (digit_height - line * label_scale) * 0.5f);
+		bounds.y0 = right.y;
 		bounds.y1 = (short)(bounds.y0 + line + 1.0f);
 		/* (right justified, 1, and scaled about its right end, so that it
 		ends where it is put) */
 		draw_string_set_draw_mode(font_index, NONE, 1, 0, &text_color);
 		rasterizer_text_set_scale(label_scale, (real)bounds.x1, (real)bounds.y0);
-		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, label);
+		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
 		rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
-	}
-	/* (the bar: its track faint, its fill in the digits' colour) */
-	bar.x1 = right.x;
-	bar.x0 = (short)(right.x - SCORE_CORNER_BAR_LENGTH);
-	bar.y1 = right.y;
-	bar.y0 = (short)(right.y - SCORE_CORNER_BAR_HEIGHT);
-	draw_quad(&bar, score_corner_color(digits, 0.0f, 0.2f * alpha));
-	filled = (short)(SCORE_CORNER_BAR_LENGTH * PIN(fill, 0.0f, 1.0f) + 0.5f);
-	if (filled > 0)
-	{
-		bar.x0 = (short)(bar.x1 - filled);
-		draw_quad(&bar, score_corner_color(digits, 0.0f, 0.9f * alpha));
 	}
 }
 
@@ -1442,16 +1443,11 @@ void campaign_score_hud_draw_corner(
 	long self;
 	short self_slot;
 	short other_slot;
-	short rows[2];
-	short row_count = 0;
-	short row;
-	long shown[2];
-	boolean counting[2];
-	long leader = 0;
+	long shown;
+	boolean counting;
 	real digit_width = 8.0f;
 	real digit_height = 12.0f;
 	real alpha;
-	real row_height;
 	short bottom;
 	unsigned long now = score_hud_now();
 
@@ -1471,17 +1467,6 @@ void campaign_score_hud_draw_corner(
 	state = campaign_score_hud_state();
 	self_slot = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(self);
 	other_slot = score_corner_other(state, self_slot);
-	/* (the view's own first, on top) */
-	rows[row_count++] = self_slot;
-	if (other_slot != NONE)
-		rows[row_count++] = other_slot;
-	for (row = 0; row < row_count; row++)
-	{
-		long score = rows[row] < state->player_count ? state->players[rows[row]].score : 0;
-
-		shown[row] = score_corner_counted(rows[row], score, now, &counting[row]);
-		leader = MAX(leader, shown[row]);
-	}
 	digits = score_corner_digits();
 	if (digits)
 	{
@@ -1490,33 +1475,34 @@ void campaign_score_hud_draw_corner(
 		if (bitmap && clip)
 			digit_height = MAX(bitmap->height * (clip->y1 - clip->y0), 6.0f);
 	}
-	row_height = SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP +
-		MAX(digit_height, score_line_height() * score_corner_label_scale(digit_height)) +
-		SCORE_CORNER_ROW_GAP;
 	bottom = SCORE_CORNER_BOTTOM;
 	if (over_clock)
-		bottom = (short)(bottom + score_line_height() + SCORE_CORNER_CLOCK_GAP);
-	for (row = 0; row < row_count; row++)
+		bottom = (short)(SCORE_CORNER_CLOCK_BOTTOM + score_line_height() + SCORE_CORNER_CLOCK_GAP);
+	/* (the other's under the view's own: smaller and dimmer, its name left
+	of it) */
+	if (other_slot != NONE)
 	{
+		long score = other_slot < state->player_count ? state->players[other_slot].score : 0;
+		struct player_datum *player = score_player_at(other_slot, NULL);
 		wchar_t label[16];
-		short y = (short)(bottom + (row_count - 1 - row) * row_height + 0.5f);
+		short index;
 
-		if (rows[row] == self_slot)
-			usnprintf(label, NUMBEROF(label), L"YOU");
-		else
+		for (index = 0; player && index < (short)NUMBEROF(player->name) && index < (short)NUMBEROF(label) - 1 &&
+			player->name[index]; index++)
 		{
-			struct player_datum *player = score_player_at(rows[row], NULL);
-			short index;
-
-			for (index = 0; player && index < (short)NUMBEROF(player->name) && index < (short)NUMBEROF(label) - 1 &&
-				player->name[index]; index++)
-			{
-				label[index] = player->name[index];
-			}
-			label[index] = 0;
+			label[index] = player->name[index];
 		}
-		/* (the leader's bar full, the other's its share of the leader's) */
-		score_corner_row(local_player_index, y, label, shown[row], counting[row],
-			leader > 0 ? (real)shown[row] / (real)leader : 0.0f, digit_width, digit_height, alpha);
+		label[index] = 0;
+		shown = score_corner_counted(other_slot, score, now, &counting);
+		score_corner_line(local_player_index, bottom, label, shown, counting, SCORE_CORNER_OTHER_SCALE, 0.6f,
+			digit_width, digit_height, alpha);
+		bottom = (short)(bottom + digit_height * SCORE_CORNER_OTHER_SCALE + SCORE_CORNER_LINE_GAP + 0.5f);
+	}
+	{
+		long score = self_slot < state->player_count ? state->players[self_slot].score : 0;
+
+		shown = score_corner_counted(self_slot, score, now, &counting);
+		score_corner_line(local_player_index, bottom, L"", shown, counting, SCORE_CORNER_SELF_SCALE, 1.0f,
+			digit_width, digit_height, alpha);
 	}
 }
