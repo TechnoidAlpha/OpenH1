@@ -61,6 +61,7 @@ against the truth export's lights.json at the same tick.
 #include "real_math.h"
 #include "memory/data.h"
 #include "objects/objects.h"
+#include "objects/object_definitions.h"
 #include "game/game.h"
 #include "render/render.h"
 #include "rasterizer/rasterizer.h"
@@ -76,6 +77,10 @@ against the truth export's lights.json at the same tick.
 
 #include "physics/collisions.h"
 #include "effects/particles.h"
+#include "effects/particle_systems.h"
+#include "effects/particle_system_definitions.h"
+#include "effects/contrails.h"
+#include "effects/contrail_definitions.h"
 #include "bitmaps/bitmaps.h"
 #include "bitmaps/bitmap_group.h"
 #include "halo_port_capacity.h"
@@ -781,7 +786,9 @@ static int lt_particle_glow(struct particle_definition const *definition)
 }
 
 /* a sprite's mean texel^2.2 as mode weighs it (above), kept; FALSE where
-its bitmap cannot be read */
+its bitmap cannot be read. A sprite below 0 is frame -1 - sprite of the
+sequence, its whole bitmap (a contrail's: render_contrails.c's
+bitmap_group_get_bitmap_from_sequence) */
 static boolean lt_sprite_mean(long bitmap_group, short sequence_index, short sprite_index, int mode, float mean[3])
 {
 	struct bitmap_group *group;
@@ -805,21 +812,33 @@ static boolean lt_sprite_mean(long bitmap_group, short sequence_index, short spr
 		sequence_index >= group->sequences.count)
 		return FALSE;
 	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, sequence_index, struct bitmap_group_sequence);
-	if (sprite_index < 0 || sprite_index >= sequence->sprites.count)
-		return FALSE;
-	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, sprite_index, struct bitmap_group_sprite);
+	if (sprite_index < 0)
+	{
+		short frame = (short)(-1 - sprite_index);
+
+		if (sequence->first_bitmap_index == NONE || frame >= sequence->bitmap_count)
+			return FALSE;
+		sprite = NULL;
+		map.index = (short)(sequence->first_bitmap_index + frame);
+	}
+	else
+	{
+		if (sprite_index >= sequence->sprites.count)
+			return FALSE;
+		sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, sprite_index, struct bitmap_group_sprite);
+		map.index = sprite->bitmap_index;
+	}
 	map.bitmap = bitmap_group;
-	map.index = sprite->bitmap_index;
 	texels = world_rt_source_texels(&map, LT_SPRITE_TEXELS, &width, &height);
 	if (!texels || !width || !height)
 	{
 		free(texels);
 		return FALSE;
 	}
-	x0 = (unsigned long)MAX(0.0f, floorf(sprite->bounds.x0 * (float)width));
-	x1 = (unsigned long)MIN((float)width, ceilf(sprite->bounds.x1 * (float)width));
-	y0 = (unsigned long)MAX(0.0f, floorf(sprite->bounds.y0 * (float)height));
-	y1 = (unsigned long)MIN((float)height, ceilf(sprite->bounds.y1 * (float)height));
+	x0 = sprite ? (unsigned long)MAX(0.0f, floorf(sprite->bounds.x0 * (float)width)) : 0;
+	x1 = sprite ? (unsigned long)MIN((float)width, ceilf(sprite->bounds.x1 * (float)width)) : width;
+	y0 = sprite ? (unsigned long)MAX(0.0f, floorf(sprite->bounds.y0 * (float)height)) : 0;
+	y1 = sprite ? (unsigned long)MIN((float)height, ceilf(sprite->bounds.y1 * (float)height)) : height;
 	for (y = y0; y < y1; y++)
 	{
 		for (x = x0; x < x1; x++)
@@ -981,6 +1000,455 @@ static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	in->lamp_count = (int)count;
 }
 
+/* ---------- the glowing particle systems and contrails
+
+As the glowing particles (above), from their own data as drawn: a particle
+system's particle (particle_systems.c's particle_system_render) a sprite
+of its state's bitmap, its width and height its sprite's bounds by its
+bitmap's size by its scale (render_sprite.c's build_sprite_compute_scale),
+its colour its state's (blended toward its transition's as the draw does),
+facing the camera; drawn twice in a transition between unlike states, each
+by its weight as the fade. Its blend add or alpha-multiply-add: light (an
+alpha blended one is lit by its system's light, never light). A contrail
+(render_contrails.c's render_contrail): each segment between two of its
+points a quad as wide as the points' widths, along the segment and across
+it toward the camera, its radiance the mean of its two points' (each
+point's colour, its state's toward the next as the draw blends them, by
+its object's change colour), by its vertex alpha as the fade (its ends' 0
+where its definition fades them), by its bitmap frame's mean texel^2.2; its
+shader's blend add or alpha-multiply-add (the shader's word after its
+flags, at 0x2A as shader_effect's). The fade by the angle the camera sees a
+sprite or ribbon at (framebuffer_fade_mode) is the view's, not the light's,
+and is left out. */
+#define LT_CONTRAIL_STATE_WIDTH_BIT 4
+#define LT_CONTRAIL_STATE_COLOR_BIT 5
+#define LT_CONTRAIL_POINT_TRANSITIONING_BIT 1
+#define LT_CONTRAIL_FIRST_POINT_UNFADED_BIT 2
+#define LT_CONTRAIL_LAST_POINT_UNFADED_BIT 3
+#define LT_CONTRAIL_INSTANCES 4
+
+/* a glowing blend (add, alpha-multiply-add): itself, -1 none */
+static int lt_glowing_blend(int blend)
+{
+	return blend == LT_PARTICLE_BLEND_ADD || blend == LT_PARTICLE_BLEND_ALPHA_MULTIPLY_ADD ? blend : -1;
+}
+
+/* a quad's two lamps (corners a, b, c, d in turn), glowing toward both
+sides, on no object (every surface shadows them): the count after */
+static long lt_lamp_quad(struct lt_input_lamp *out, long count, real_point3d const corners[4], float const radiance[3])
+{
+	static int const order[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+	int triangle, corner;
+
+	for (triangle = 0; triangle < 2; triangle++)
+	{
+		struct lt_input_lamp *lamp = &out[count++];
+
+		for (corner = 0; corner < 3; corner++)
+		{
+			real_point3d const *point = &corners[order[triangle][corner]];
+
+			lamp->corners[3 * corner] = point->x;
+			lamp->corners[3 * corner + 1] = point->y;
+			lamp->corners[3 * corner + 2] = point->z;
+		}
+		memcpy(lamp->radiance, radiance, sizeof(lamp->radiance));
+		lamp->owner = 0;
+		lamp->sides = 2;
+	}
+	return count;
+}
+
+/* point + scale x direction */
+static void lt_point_along(real_point3d const *point, real_vector3d const *direction, real scale, real_point3d *out)
+{
+	out->x = point->x + scale * direction->i;
+	out->y = point->y + scale * direction->j;
+	out->z = point->z + scale * direction->k;
+}
+
+/* the camera's left and up */
+static void lt_camera_axes(real_vector3d *left, real_vector3d *up)
+{
+	cross_product3d(&render.camera.up, &render.camera.forward, left);
+	normalize3d(left);
+	cross_product3d(&render.camera.forward, left, up);
+	normalize3d(up);
+}
+
+/* one draw of a system's particle: its state's sprite at position, its
+colour (as drawn, 0 to 1) and its weight: its lamps after count */
+static long lt_system_sprite(struct lt_input_lamp *out, long count, struct particle_system_type_particle_state const *state,
+	short sprite_index, real scale, real_argb_color const *colour, real weight, real_point3d const *position,
+	real_vector3d const *left, real_vector3d const *up)
+{
+	int blend = lt_glowing_blend(state->shader.framebuffer_blend_function), channel;
+	struct bitmap_group *group;
+	struct bitmap_group_sequence const *sequence;
+	struct bitmap_group_sprite const *sprite;
+	struct bitmap_data const *bitmap;
+	float mean[3], linear[3], radiance[3], rgb[3], fade;
+	real half_width, half_height;
+	real_point3d corners[4];
+	int corner;
+
+	if (blend < 0 || !(weight > 0.0f) || state->bitmaps.index == NONE ||
+		!(group = bitmap_group_get(state->bitmaps.index)) || !VALID_INDEX(state->sequence_index, group->sequences.count))
+		return count;
+	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, state->sequence_index, struct bitmap_group_sequence);
+	if (sprite_index < 0 || sprite_index >= sequence->sprites.count)
+		return count;
+	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, sprite_index, struct bitmap_group_sprite);
+	if (!VALID_INDEX(sprite->bitmap_index, group->bitmaps.count))
+		return count;
+	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, sprite->bitmap_index, struct bitmap_data);
+	if (!lt_sprite_mean(state->bitmaps.index, state->sequence_index, sprite_index, blend, mean))
+		return count;
+	rgb[0] = colour->rgb.red;
+	rgb[1] = colour->rgb.green;
+	rgb[2] = colour->rgb.blue;
+	lt_light_colour_drawn(rgb, linear);
+	fade = lt_image_linear(weight);
+	for (channel = 0; channel < 3; channel++)
+		radiance[channel] = linear[channel] * mean[channel] * fade;
+	if (!(lt_light_luminance(radiance) > 0.0f))
+		return count;
+	half_width = 0.5f * (sprite->bounds.x1 - sprite->bounds.x0) * (real)bitmap->width * scale;
+	half_height = 0.5f * (sprite->bounds.y1 - sprite->bounds.y0) * (real)bitmap->height * scale;
+	if (!(half_width > 0.0f) || !(half_height > 0.0f))
+		return count;
+	for (corner = 0; corner < 4; corner++)
+	{
+		/* (-left -up, +left -up, +left +up, -left +up) */
+		real a = (corner == 1 || corner == 2 ? 1.0f : -1.0f) * half_width;
+		real b = (corner >= 2 ? 1.0f : -1.0f) * half_height;
+
+		corners[corner].x = position->x + a * left->i + b * up->i;
+		corners[corner].y = position->y + a * left->j + b * up->j;
+		corners[corner].z = position->z + a * left->k + b * up->k;
+	}
+	return lt_lamp_quad(out, count, corners, radiance);
+}
+
+/* the glowing particle systems' particles' lamps after the inputs' (room
+in all), counted in the inputs */
+static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room)
+{
+	real_vector3d left, up;
+	long system_index, count = in->lamp_count;
+
+	if (!particle_systems || !system_particles || in->lamp_count != in->lamps_in_world)
+		return;
+	lt_camera_axes(&left, &up);
+	for (system_index = data_next_index(particle_systems, NONE); system_index != NONE && count + 4 <= room;
+		system_index = data_next_index(particle_systems, system_index))
+	{
+		struct particle_system_datum *system = particle_system_get(system_index);
+		struct particle_system_definition *definition = particle_system_definition_get(system->definition_index);
+		short type_index;
+
+		for (type_index = 0; type_index < definition->types.count && type_index < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM;
+			type_index++)
+		{
+			struct particle_system_type const *type_definition =
+				TAG_BLOCK_GET_ELEMENT(&definition->types, type_index, struct particle_system_type);
+			struct particle_type const *type = &system->types[type_index];
+			short particle_index = (short)type->first_particle_index;
+
+			if (type->state_index == NONE || TEST_FLAG(type_definition->flags, _particle_system_type_disabled_bit))
+				continue;
+			for (; particle_index != NONE && count + 4 <= room;
+				particle_index = (short)ps_particle_get(particle_index)->next_particle_index)
+			{
+				struct ps_particle_datum const *particle = ps_particle_get(particle_index);
+				struct particle_system_type_particle_state const *state, *transition = NULL;
+				struct particle_system_type_particle_state_interpolated_randomized_variables const *multipliers =
+					&type->variables.particle_state_randomized_multipliers;
+				real state_weight = 1.0f, transition_weight = 0.0f, scale;
+				real_argb_color colour;
+				short sprite_index;
+				struct bitmap_group *group;
+
+				if (!particle->valid || !VALID_INDEX(particle->state_index, type_definition->particle_states.count) ||
+					particle->sprite_index < 0.0f)
+					continue;
+				state = TAG_BLOCK_GET_ELEMENT(&type_definition->particle_states, particle->state_index,
+					struct particle_system_type_particle_state);
+				scale = particle->randomized_variables.scale;
+				colour = particle->randomized_variables.color;
+				if (particle->transition_state_index != NONE &&
+					VALID_INDEX(particle->transition_state_index, type_definition->particle_states.count))
+				{
+					transition = TAG_BLOCK_GET_ELEMENT(&type_definition->particle_states, particle->transition_state_index,
+						struct particle_system_type_particle_state);
+					state_weight = particle->state_length > 0.0f ? particle->time_left_in_state / particle->state_length : 0.0f;
+					state_weight = state_weight < 0.0f ? 0.0f : state_weight > 1.0f ? 1.0f : state_weight;
+					transition_weight = 1.0f - state_weight;
+					scale = particle->transition_randomized_variables.scale * transition_weight + scale * state_weight;
+					colour.alpha = particle->transition_randomized_variables.color.alpha * transition_weight +
+						colour.alpha * state_weight;
+					colour.rgb.red = particle->transition_randomized_variables.color.red * transition_weight +
+						colour.rgb.red * state_weight;
+					colour.rgb.green = particle->transition_randomized_variables.color.green * transition_weight +
+						colour.rgb.green * state_weight;
+					colour.rgb.blue = particle->transition_randomized_variables.color.blue * transition_weight +
+						colour.rgb.blue * state_weight;
+					/* (one draw where the two states draw alike) */
+					if (state->shader.framebuffer_blend_function == transition->shader.framebuffer_blend_function &&
+						state->shader.primary_map_flags == transition->shader.primary_map_flags &&
+						state->sequence_index == transition->sequence_index)
+					{
+						state_weight = 1.0f;
+						transition_weight = 0.0f;
+					}
+				}
+				scale *= multipliers->scale;
+				colour.alpha *= multipliers->color.alpha;
+				colour.rgb.red *= multipliers->color.red;
+				colour.rgb.green *= multipliers->color.green;
+				colour.rgb.blue *= multipliers->color.blue;
+				/* (its sprite: the draw's, of the state's sequence) */
+				if (state->bitmaps.index == NONE || !(group = bitmap_group_get(state->bitmaps.index)) ||
+					!VALID_INDEX(state->sequence_index, group->sequences.count))
+					continue;
+				{
+					short sprites = (short)TAG_BLOCK_GET_ELEMENT(&group->sequences, state->sequence_index,
+						struct bitmap_group_sequence)->sprites.count;
+
+					if (sprites <= 0)
+						continue;
+					sprite_index = (short)((short)particle->sprite_index % sprites);
+					if (sprite_index < 0)
+						sprite_index += sprites;
+				}
+				if (state_weight > 0.01f)
+					count = lt_system_sprite(out, count, state, sprite_index, scale, &colour, state_weight,
+						&particle->position, &left, &up);
+				if (transition && transition_weight > 0.01f)
+					count = lt_system_sprite(out, count, transition, sprite_index, scale, &colour, transition_weight,
+						&particle->position, &left, &up);
+			}
+		}
+	}
+	in->lamps_in_world += (int)(count - in->lamp_count);
+	in->lamp_count = (int)count;
+}
+
+/* a contrail point's colour (as drawn, 0 to 1) and width, as
+render_contrail has them */
+static void lt_contrail_point(struct contrail_datum const *contrail, struct contrail_definition const *definition,
+	struct contrail_point_datum const *point, real_argb_color *colour, real *width)
+{
+	struct contrail_point_state const *state =
+		TAG_BLOCK_GET_ELEMENT(&definition->states, point->state_index, struct contrail_point_state);
+	real scale = TEST_FLAG(state->scale_flags, LT_CONTRAIL_STATE_COLOR_BIT) ? point->density : 1.0f;
+
+	*width = state->width * (TEST_FLAG(state->scale_flags, LT_CONTRAIL_STATE_WIDTH_BIT) ? point->density : 1.0f);
+	colour->alpha = (state->color_upper_bound.alpha - state->color_lower_bound.alpha) * scale +
+		state->color_lower_bound.alpha;
+	colour->rgb.red = (state->color_upper_bound.red - state->color_lower_bound.red) * scale + state->color_lower_bound.red;
+	colour->rgb.green = (state->color_upper_bound.green - state->color_lower_bound.green) * scale +
+		state->color_lower_bound.green;
+	colour->rgb.blue = (state->color_upper_bound.blue - state->color_lower_bound.blue) * scale +
+		state->color_lower_bound.blue;
+	if (TEST_FLAG(point->flags, LT_CONTRAIL_POINT_TRANSITIONING_BIT) &&
+		VALID_INDEX(point->state_index + 1, definition->states.count))
+	{
+		struct contrail_point_state const *next =
+			TAG_BLOCK_GET_ELEMENT(&definition->states, point->state_index + 1, struct contrail_point_state);
+		real next_scale = TEST_FLAG(next->scale_flags, LT_CONTRAIL_STATE_COLOR_BIT) ? point->density : 1.0f;
+		real next_width = next->width * (TEST_FLAG(next->scale_flags, LT_CONTRAIL_STATE_WIDTH_BIT) ? point->density : 1.0f);
+		real t = point->time;
+
+		*width = (next_width - *width) * t + *width;
+		colour->alpha = ((next->color_upper_bound.alpha - next->color_lower_bound.alpha) * next_scale +
+			next->color_lower_bound.alpha - colour->alpha) * t + colour->alpha;
+		colour->rgb.red = ((next->color_upper_bound.red - next->color_lower_bound.red) * next_scale +
+			next->color_lower_bound.red - colour->rgb.red) * t + colour->rgb.red;
+		colour->rgb.green = ((next->color_upper_bound.green - next->color_lower_bound.green) * next_scale +
+			next->color_lower_bound.green - colour->rgb.green) * t + colour->rgb.green;
+		colour->rgb.blue = ((next->color_upper_bound.blue - next->color_lower_bound.blue) * next_scale +
+			next->color_lower_bound.blue - colour->rgb.blue) * t + colour->rgb.blue;
+	}
+	/* (its object's change colour, where its attachment names one) */
+	if (contrail->object_index != NONE && object_try_and_get(contrail->object_index))
+	{
+		struct object_datum const *object = object_get(contrail->object_index);
+		struct object_definition const *object_definition = object_definition_get(object->definition_index);
+
+		if (VALID_INDEX(contrail->attachment_index, object_definition->object.attachments.count))
+		{
+			struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+				&object_definition->object.attachments, contrail->attachment_index, struct object_attachment_definition);
+			short change = attachment->change_color_reference - 1;
+
+			if (change != NONE && VALID_INDEX(change, NUMBER_OF_OBJECT_CHANGE_COLORS))
+			{
+				colour->rgb.red *= object->object.outgoing_change_colors[change].red;
+				colour->rgb.green *= object->object.outgoing_change_colors[change].green;
+				colour->rgb.blue *= object->object.outgoing_change_colors[change].blue;
+			}
+		}
+	}
+	colour->alpha = colour->alpha < 0.0f ? 0.0f : colour->alpha > 1.0f ? 1.0f : colour->alpha;
+	*width *= 0.5f;
+}
+
+/* a contrail's shader's framebuffer blend (shader_effect's place: the word
+after its flags) */
+static int lt_contrail_blend(struct contrail_definition const *definition)
+{
+	short blend;
+
+	memcpy(&blend, definition->shader.reserved28 + 2, sizeof(blend));
+	return blend;
+}
+
+/* the glowing contrails' lamps after the inputs' (room in all), counted in
+the inputs */
+static void lt_gather_contrail_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room)
+{
+	long contrail_index, count = in->lamp_count;
+
+	if (!contrail_data || !contrail_point_data || in->lamp_count != in->lamps_in_world)
+		return;
+	for (contrail_index = data_next_index(contrail_data, NONE); contrail_index != NONE && count + 2 <= room;
+		contrail_index = data_next_index(contrail_data, contrail_index))
+	{
+		struct contrail_datum const *contrail = datum_get(contrail_data, contrail_index);
+		struct contrail_definition const *definition = contrail_definition_get(contrail->definition_index);
+		int blend = lt_glowing_blend(lt_contrail_blend(definition)), instance;
+		float mean[3];
+
+		if (blend < 0 || !lt_sprite_mean(definition->bitmap.index, contrail->sequence_index,
+			(short)(-1 - contrail->frame_index), blend, mean))
+			continue;
+		for (instance = 0; instance < LT_CONTRAIL_INSTANCES; instance++)
+		{
+			long point_index = contrail->first_contrail_point_indices[instance];
+			short points = contrail->contrail_point_counts[instance], number = 0;
+			struct contrail_point_datum const *before = NULL;
+			real_argb_color before_colour;
+			real before_width = 0.0f;
+
+			for (; point_index != NONE && count + 2 <= room; number++)
+			{
+				struct contrail_point_datum const *point = datum_get(contrail_point_data, point_index);
+				real_argb_color colour;
+				real width;
+
+				lt_contrail_point(contrail, definition, point, &colour, &width);
+				/* (its ends faded out, as its definition has them) */
+				if ((number == 0 && !TEST_FLAG(definition->flags, LT_CONTRAIL_FIRST_POINT_UNFADED_BIT)) ||
+					(number == points - 1 && !TEST_FLAG(definition->flags, LT_CONTRAIL_LAST_POINT_UNFADED_BIT)))
+					colour.alpha = 0.0f;
+				if (before)
+				{
+					real_vector3d along, to_camera, across;
+					real_point3d middle, corners[4];
+					float radiance[3];
+					int channel;
+
+					vector_from_points3d(&before->position, &point->position, &along);
+					middle.x = 0.5f * (before->position.x + point->position.x);
+					middle.y = 0.5f * (before->position.y + point->position.y);
+					middle.z = 0.5f * (before->position.z + point->position.z);
+					vector_from_points3d(&middle, &render.camera.position, &to_camera);
+					cross_product3d(&along, &to_camera, &across);
+					if (normalize3d(&across) > 0.0f)
+					{
+						for (channel = 0; channel < 3; channel++)
+							radiance[channel] = 0.5f * (lt_image_linear((&before_colour.rgb.red)[channel]) *
+								lt_image_linear(before_colour.alpha) + lt_image_linear((&colour.rgb.red)[channel]) *
+								lt_image_linear(colour.alpha)) * mean[channel];
+						lt_point_along(&before->position, &across, -before_width, &corners[0]);
+						lt_point_along(&before->position, &across, before_width, &corners[1]);
+						lt_point_along(&point->position, &across, width, &corners[2]);
+						lt_point_along(&point->position, &across, -width, &corners[3]);
+						if (lt_light_luminance(radiance) > 0.0f)
+							count = lt_lamp_quad(out, count, corners, radiance);
+					}
+				}
+				before = point;
+				before_colour = colour;
+				before_width = width;
+				point_index = point->next_contrail_point_index;
+			}
+		}
+	}
+	in->lamps_in_world += (int)(count - in->lamp_count);
+	in->lamp_count = (int)count;
+}
+
+int lt_lights_object_glows(long object_index)
+{
+	unsigned long owner;
+	long index;
+
+	if (object_index == NONE || !lt_lights_pass_on())
+		return FALSE;
+	/* (a glowing particle on it) */
+	for (index = particle_data ? data_next_index(particle_data, NONE) : NONE; index != NONE;
+		index = data_next_index(particle_data, index))
+	{
+		struct particle_datum const *particle = particle_get(index);
+
+		if (particle->object_index == object_index &&
+			lt_particle_glow(particle_definition_get(particle->definition_index)) >= 0)
+			return TRUE;
+	}
+	/* (a particle system on it with a glowing state) */
+	for (index = particle_systems ? data_next_index(particle_systems, NONE) : NONE; index != NONE;
+		index = data_next_index(particle_systems, index))
+	{
+		struct particle_system_datum const *system = particle_system_get(index);
+		struct particle_system_definition const *definition;
+		short type_index, state_index;
+
+		if (system->object_index != object_index)
+			continue;
+		definition = particle_system_definition_get(system->definition_index);
+		for (type_index = 0; type_index < definition->types.count; type_index++)
+		{
+			struct particle_system_type const *type =
+				TAG_BLOCK_GET_ELEMENT(&definition->types, type_index, struct particle_system_type);
+
+			for (state_index = 0; state_index < type->particle_states.count; state_index++)
+			{
+				if (lt_glowing_blend(TAG_BLOCK_GET_ELEMENT(&type->particle_states, state_index,
+					struct particle_system_type_particle_state)->shader.framebuffer_blend_function) >= 0)
+					return TRUE;
+			}
+		}
+	}
+	/* (a glowing contrail on it) */
+	for (index = contrail_data ? data_next_index(contrail_data, NONE) : NONE; index != NONE;
+		index = data_next_index(contrail_data, index))
+	{
+		struct contrail_datum const *contrail = datum_get(contrail_data, index);
+
+		if (contrail->object_index == object_index &&
+			lt_glowing_blend(lt_contrail_blend(contrail_definition_get(contrail->definition_index))) >= 0)
+			return TRUE;
+	}
+	/* (an object lamp of its: its additive or skinned glowing parts) */
+	{
+		float const (*corners)[9];
+		float const (*radiance)[3];
+		unsigned long const *owners;
+		long lamps = world_rt_lamps(&corners, &radiance, &owners);
+
+		owner = world_rt_owner(object_get_ultimate_parent(object_index));
+		for (index = 0; owner && index < lamps; index++)
+		{
+			if (owners[index] == owner)
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+
 
 /* whether the inputs ride in the stream (xgpu_stream.h's LT_INPUTS): while
 the frames are recorded (HALO_RENDER_RECORD), for the replay to build the
@@ -1021,6 +1489,8 @@ void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long
 	in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
 	lt_gather_lamps(in, in_lamps);
 	lt_gather_particle_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST, in_lights);
+	lt_gather_system_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST);
+	lt_gather_contrail_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST);
 	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
 	reading of the globals' texture) */
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);

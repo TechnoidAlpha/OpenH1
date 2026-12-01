@@ -183,6 +183,11 @@ void lt_lights_effect_particle(long particle_index);
 by as a lamp: lt_lights.c's glowing particles), with the pass on: its light
 is then its particles' own (light_sources.c leaves the effect be) */
 int lt_lights_effect_glows(long effect_index);
+/* whether an object has a glow of its own the pass lights by: a glowing
+particle, particle system or contrail on it, or a lamp of its (world_rt.c's
+object lamps, on its top parent), with the pass on (light_sources.c leaves
+its hand-made lights of it be) */
+int lt_lights_object_glows(long object_index);
 /* a new map: the glowing particles' sprites' means found again */
 void lt_lights_particles_new_map(void);
 
