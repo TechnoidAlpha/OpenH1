@@ -2278,7 +2278,12 @@ vec4 grid_copy(ivec2 texel)
 // (tools/vulkan_lt_shaders.py; xgpu_vulkan_lt_indirect.c's indirect_kernel picks a draw's by its flags, in main's
 // order). A hit's light (every list's RIS, the light tree, the materials) is the pass's heaviest code: one kernel
 // that held every mode was every mode's copy of it at once for the shader compiler, compiled again for each of its
-// pipelines (~/dev/rt2-compile-fix.md). A part's kernel is its mode alone; the others' bodies are not in it
+// pipelines (~/dev/rt2-compile-fix.md). A part's kernel is its mode alone; the others' bodies are not in it, nor the
+// modes indirect_kernel draws with e1_indirect.frag (GRID_COPY, SPEC_FINAL, SUM, COMBINE, SPEC_HISTORY: a draw with
+// one of them never reaches a part's kernel, as indirect_kernel tests them first or the part's flag is not set).
+// Their code was each part's all the same for the driver: its registers are the kernel's whole code's most, so
+// COMBINE's ReSTIR GI arrays (restir_spatial) put every part in local memory (the bounce 688 bytes a thread, the
+// reflections' 720; the driver's pipeline statistics on a 4090)
 #if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_CACHE)
 #define LT_PART
 #endif
@@ -2303,11 +2308,13 @@ void main()
 #endif
         return;
     }
+#ifndef LT_PART
     if ((flags & GRID_COPY) != 0)
     {
         result = grid_copy(pixel);
         return;
     }
+#endif
     if ((flags & BOUNCE) != 0)
     {
 #ifdef LT_PART_BOUNCE
@@ -2376,6 +2383,7 @@ void main()
 #endif
         return;
     }
+#ifndef LT_PART
     if ((flags & SPEC_FINAL) != 0)
     {
         ivec2 at = pixel - ivec2(int(pass.indirect[1].x), 0);
@@ -2390,6 +2398,7 @@ void main()
             direct.a);
         return;
     }
+#endif
     if ((flags & (CACHE_UPDATE | CACHE_RESOLVE | CACHE_CLEAR | CACHE_KEEP)) != 0)
     {
         result = vec4(0.0);
@@ -2409,6 +2418,7 @@ void main()
 #endif
         return;
     }
+#ifndef LT_PART
     vec3 p, n, shaded;
     uint owner;
     bool present = surface_at(pixel, p, n, shaded, owner);
@@ -2473,5 +2483,6 @@ void main()
         result = vec4(mean, count);
         return;
     }
+#endif
     result = vec4(0.0);
 }
