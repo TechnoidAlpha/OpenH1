@@ -5,6 +5,8 @@
 //
 // - TREE_HEAD (once a set of emitters): the header, and each leaf's mark where its emitter is dark (tree_dark); leaf
 //   i is the list's emitter i;
+// - TREE_EMIT (every frame, first): each leaf's triangle evaluated once (its area, normal and emission), into the
+//   scratch nodes past the leaves (tree_emit), which the materials and the leaves read;
 // - TREE_MATERIALS (every frame, before the leaves): each emitting shader's normalization (its list's triangles of
 //   one material together, xgpu_vulkan_rt_emitters' ranges): sum A lum(I) over sum A lum(E) of its triangles that
 //   have an intensity, kept in the tree's material table (TREE_MATERIAL_TABLE + material);
@@ -74,6 +76,7 @@ layout(set = 4, binding = 5, std430) readonly buffer SkinOut
 #define TREE_RAYS 6
 #define TREE_SCAN 7
 #define TREE_GUIDE 8
+#define TREE_EMIT 9
 #define TREE_HEADER 64u
 #define TREE_NONE 0xFFFFFFFFu
 #define TREE_NODE_WORDS 16u
@@ -1062,7 +1065,42 @@ vec3 tree_given(uint emitter)
         uintBitsToFloat(table.words[at + 30u]));
 }
 
-// TREE_MATERIALS' item: the list's material range r (after the entries: material, first, count)
+// TREE_EMIT's item i (every frame, first): leaf i's triangle evaluated once (tree_emitter_emission: its area, its
+// normal, its material's emission), into the scratch node N + i (the nodes past the leaves, no longer a tree's: words
+// 0 twice the area, 1-3 the normal, 4-6 the emission, 7 1 where the material is known), which TREE_MATERIALS and
+// TREE_LEAVES read. Each emitter's evaluation its own item: TREE_MATERIALS' one item a material evaluated every
+// triangle of its range in turn (b30: 1.3 ms at 1% of the multiprocessors, the light pass's one serial step), and
+// TREE_LEAVES the same triangles again
+void tree_emit(uint i)
+{
+    // (a dark leaf's: never read. TREE_LEAVES gives it no light, and TREE_MATERIALS sums only the structure's
+    // ranges, whose leaves are never dark: tree_dark)
+    if (i >= ltree.words[0] || ltree.words[tree_node(i) + 13u] == 1u)
+        return;
+    float twice;
+    vec3 normal;
+    Material m = tree_emitter_emission(i, twice, normal);
+    uint at = tree_node(ltree.words[0] + i);
+    tree_set(at, twice);
+    tree_set3(at + 1u, normal);
+    tree_set3(at + 4u, m.emission);
+    ltree.words[at + 7u] = m.known ? 1u : 0u;
+}
+
+// an emitter's evaluation (TREE_EMIT's: tree_emitter_emission's, this frame)
+Material tree_emitted(uint emitter, out float twice, out vec3 normal)
+{
+    uint at = tree_node(ltree.words[0] + emitter);
+    twice = tree_float(at);
+    normal = tree_vec3(at + 1u);
+    Material m;
+    m.emission = tree_vec3(at + 4u);
+    m.known = ltree.words[at + 7u] != 0u;
+    return m;
+}
+
+// TREE_MATERIALS' item: the list's material range r (after the entries: material, first, count). Its sums in the
+// range's order, each triangle's terms read (TREE_EMIT's), not evaluated
 void tree_material(uint r)
 {
     uint list = tree_list(), ranges = list + 8u + tree_count() * TREE_EMITTER_WORDS;
@@ -1084,7 +1122,7 @@ void tree_material(uint r)
             continue;
         float twice;
         vec3 normal;
-        Material m = tree_emitter_emission(first + k, twice, normal);
+        Material m = tree_emitted(first + k, twice, normal);
         given += twice * intensity;
         emitted += m.known ? twice * luminance_of(m.emission) : 0.0;
     }
@@ -1111,7 +1149,7 @@ void tree_leaf(uint i)
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
     float twice;
     vec3 normal;
-    Material m = tree_emitter_emission(emitter, twice, normal);
+    Material m = tree_emitted(emitter, twice, normal);
     // (its shader's: sum A lum(I) / sum A lum(E) over its surface, TREE_MATERIALS')
     float intensity = tree_float(tree_material_slot(material));
     // (its power: pi x area x its radiance's mean over the triangle. 0 exactly where that emission is 0: every sample
@@ -1210,6 +1248,8 @@ void tree_main(ivec2 pixel)
     int mode = tree_mode();
     if (mode == TREE_HEAD)
         tree_head(i);
+    else if (mode == TREE_EMIT)
+        tree_emit(i);
     else if (mode == TREE_LEAVES)
         tree_leaf(i);
     else if (mode == TREE_MATERIALS)
