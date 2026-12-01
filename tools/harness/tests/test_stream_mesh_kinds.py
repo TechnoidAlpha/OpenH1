@@ -61,7 +61,7 @@ def test_mesh_kinds_decoded():
 def test_mesh_kinds_decoded_negative():
     """the decoder as before #1538 (the instance colours refused as past MATERIAL_FRAME): seen"""
     decoder = read(DECODER)
-    decoder = mutated(decoder, 'mesh->kind > XGPU_WORLD_AO_MESH_INSTANCE_MOVES', 'mesh->kind > XGPU_WORLD_AO_MESH_MATERIAL_FRAME')
+    decoder = mutated(decoder, 'mesh->kind > XGPU_WORLD_AO_MESH_GLOWS', 'mesh->kind > XGPU_WORLD_AO_MESH_MATERIAL_FRAME')
     decoder = re.sub(r'\t\t\t\(mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS && .*?\) \|\|\n', '', decoder, flags=re.S,
                      count=1)
     found = faults(read(STREAM), read(ENCODER), decoder, read(BACKEND))

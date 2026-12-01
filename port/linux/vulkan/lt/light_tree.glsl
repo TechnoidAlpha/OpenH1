@@ -23,7 +23,8 @@
 //   its power their sum, its cone their cones' union (Conty Estevez and Kulla's appendix).
 // The emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, in the hit table at the list's word): 8 words (the
 // count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners, its mesh, its triangle,
-// its material, its instance's owner, its slot, 2 spare words; its shader's intensity is its material record's,
+// its material, its instance's owner, its slot, whether it is an object's additive part's glow (tree_glow), 1 spare
+// word; its shader's intensity is its material record's,
 // tree_given). The structure's emitters (owner 0, slot TREE_NONE) have their corners in the world; a rigid object's
 // (each triangle of its node's mesh whose model material glows on it: its self-illumination colour not black) in its
 // mesh's space (a skinned one's rest corners, its corners this frame the skinning's output), placed each frame by its
@@ -392,8 +393,226 @@ vec3 tree_entry_corner(uint entry, int k)
         uintBitsToFloat(table.words[at + 2u])), 1.0);
 }
 
+// ---------- an object's additive part's glow (a GLOW instance's entry: entry word 14 set; xgpu_stream.h's struct
+// xgpu_world_rt_glow, its slot's words 14 and 15 its glows' first word and count, xgpu_vulkan_rt.c's
+// xgpu_vulkan_rt_emitter_slots_at)
+//
+// The glow's emission is its shader's draw run as the pixel shader runs it (port/linux/src/xgpu_spirv.c's combiners,
+// nv2a_psh.c's decoding, operation for operation): its maps sampled at the mesh's coordinates through their draw's
+// transforms, its stages' combiners on the registers with the stages' constants as its object's draw sets them now,
+// then the final combiner. The draw's last stage multiplies by its fade (its fade source's value), the glow seen face
+// on: its vertex colours white. It is display-referred, as a model's glow is: its radiance what it shows, by 1
+// (tree_material), linear (^2.2)
+
+// a combiner input byte's value (rgb, or the alpha portion's: its blue, or its alpha) with its mapping
+vec3 glow_mapped(vec3 v, uint mapping)
+{
+    if (mapping == 0u)
+        return max(v, 0.0);
+    if (mapping == 1u)
+        return 1.0 - clamp(v, 0.0, 1.0);
+    if (mapping == 2u)
+        return 2.0 * max(v, 0.0) - 1.0;
+    if (mapping == 3u)
+        return 1.0 - 2.0 * max(v, 0.0);
+    if (mapping == 4u)
+        return max(v, 0.0) - 0.5;
+    if (mapping == 5u)
+        return 0.5 - max(v, 0.0);
+    return mapping == 6u ? v : -v;
+}
+
+vec3 glow_input(vec4 r[14], uint byte, bool alpha_portion)
+{
+    vec4 source = r[min(byte & 15u, 13u)];
+    vec3 v = alpha_portion ? vec3((byte & 16u) != 0u ? source.a : source.b) :
+        ((byte & 16u) != 0u ? vec3(source.a) : source.rgb);
+    return glow_mapped(v, (byte >> 5) & 7u);
+}
+
+// an output's mapping (its flags' 0x38)
+vec3 glow_output(vec3 v, uint flags)
+{
+    uint mapping = flags & 0x38u;
+    if (mapping == 0x08u)
+        v -= 0.5;
+    else if (mapping == 0x10u)
+        v *= 2.0;
+    else if (mapping == 0x18u)
+        v = 2.0 * (v - 0.5);
+    else if (mapping == 0x20u)
+        v *= 4.0;
+    else if (mapping == 0x30u)
+        v *= 0.5;
+    return clamp(v, -1.0, 1.0);
+}
+
+// a register a combiner writes (v0, v1, t0-t3, r0, r1; else none)
+bool glow_destination(uint reg)
+{
+    return reg == 4u || reg == 5u || (reg >= 8u && reg <= 13u);
+}
+
+// a final combiner input byte's value (its register, the v1 + r0 sum and E x F among them; unsigned identity or invert)
+vec3 glow_final_input(vec4 r[14], vec3 sum, vec3 product, uint byte, bool alpha_portion)
+{
+    uint reg = byte & 15u;
+    vec4 source = reg == 14u ? vec4(sum, 0.0) : reg == 15u ? vec4(product, 0.0) : (reg == 1u || reg == 2u) ? vec4(0.0) :
+        r[min(reg, 13u)];
+    vec3 v = alpha_portion ? vec3((byte & 16u) != 0u ? source.a : source.b) :
+        ((byte & 16u) != 0u ? vec3(source.a) : source.rgb);
+    return (byte & 32u) != 0u ? 1.0 - clamp(v, 0.0, 1.0) : clamp(v, 0.0, 1.0);
+}
+
+// a glow's map k at the mesh's coordinates st (their derivatives dx, dy), through its transform, wrapped or clamped to
+// its edge as its draw addresses it, point sampled where its draw is unfiltered
+vec4 glow_map(uint at, uint k, vec2 st, vec2 dx, vec2 dy)
+{
+    uint slot = table.words[at + 56u + k], flags = table.words[at + 6u];
+    if (slot == 0u || k >= table.words[at + 5u])
+        return vec4(0.0);
+    uint row = at + 60u + k * 8u;
+    vec4 u = uintBitsToFloat(uvec4(table.words[row], table.words[row + 1u], table.words[row + 2u], table.words[row + 3u]));
+    vec4 v = uintBitsToFloat(uvec4(table.words[row + 4u], table.words[row + 5u], table.words[row + 6u],
+        table.words[row + 7u]));
+    vec2 c = vec2(dot(u, vec4(st, 0.0, 1.0)), dot(v, vec4(st, 0.0, 1.0)));
+    vec2 cx = vec2(dot(u.xy, dx), dot(v.xy, dx)), cy = vec2(dot(u.xy, dy), dot(v.xy, dy));
+    vec2 edge = 0.5 / vec2(textureSize(hit_textures[nonuniformEXT(min(slot, HIT_TEXTURES - 1u))], 0));
+    if ((flags & (16u << k)) != 0u)
+        c.x = clamp(c.x, edge.x, 1.0 - edge.x);
+    if ((flags & (256u << k)) != 0u)
+        c.y = clamp(c.y, edge.y, 1.0 - edge.y);
+    return eval_texel(slot, c, cx, cy, (flags & (1u << k)) != 0u);
+}
+
+// the glow at word at, at the mesh's coordinates st over the footprint dx, dy: what its draw adds (0 to 1, display)
+vec3 glow_run(uint at, vec2 st, vec2 dx, vec2 dy)
+{
+    // (the registers: zero, c0, c1, fog, v0, v1, two unused, t0-t3, r0, r1)
+    vec4 r[14];
+    for (int k = 0; k < 14; k++)
+        r[k] = vec4(0.0);
+    r[4] = vec4(1.0);
+    r[5] = vec4(1.0);
+    for (uint k = 0u; k < 4u; k++)
+        r[8u + k] = glow_map(at, k, st, dx, dy);
+    // (r0's alpha starts as t0's)
+    r[12].a = r[8].a;
+    uint combiners = table.words[at + 2u], stages = min(combiners & 255u, 8u);
+    for (uint stage = 0u; stage < stages; stage++)
+    {
+        r[1] = eval_color(table.words[at + 40u + ((combiners & 0x1000u) != 0u ? stage : 0u)]);
+        r[2] = eval_color(table.words[at + 48u + ((combiners & 0x10000u) != 0u ? stage : 0u)]);
+        vec3 ab[2], cd[2], sum[2];
+        uint outputs[2];
+        for (uint portion = 0u; portion < 2u; portion++)
+        {
+            bool alpha = portion == 1u;
+            uint inputs = table.words[at + (alpha ? 24u : 8u) + stage];
+            outputs[portion] = table.words[at + (alpha ? 32u : 16u) + stage];
+            uint flags = outputs[portion] >> 12;
+            vec3 a = glow_input(r, (inputs >> 24) & 255u, alpha), b = glow_input(r, (inputs >> 16) & 255u, alpha);
+            vec3 c = glow_input(r, (inputs >> 8) & 255u, alpha), d = glow_input(r, inputs & 255u, alpha);
+            ab[portion] = !alpha && (flags & 2u) != 0u ? vec3(dot(a, b)) : a * b;
+            cd[portion] = !alpha && (flags & 1u) != 0u ? vec3(dot(c, d)) : c * d;
+            if ((flags & 4u) != 0u)
+            {
+                bool high = (combiners & 0x100u) != 0u ? r[12].a >= 0.5 :
+                    (int(r[12].a * 255.0 + 0.5) & 1) != 0;
+                sum[portion] = high ? cd[portion] : ab[portion];
+            }
+            else
+                sum[portion] = ab[portion] + cd[portion];
+            ab[portion] = glow_output(ab[portion], flags);
+            cd[portion] = glow_output(cd[portion], flags);
+            sum[portion] = glow_output(sum[portion], flags);
+        }
+        // (written back once both portions have read their inputs)
+        for (uint portion = 0u; portion < 2u; portion++)
+        {
+            bool alpha = portion == 1u;
+            uint o = outputs[portion], flags = o >> 12;
+            uint to_ab = (o >> 4) & 15u, to_cd = o & 15u, to_sum = (o >> 8) & 15u;
+            if (glow_destination(to_ab))
+            {
+                if (alpha)
+                    r[to_ab].a = ab[1].x;
+                else
+                {
+                    r[to_ab].rgb = ab[0];
+                    if ((flags & 0x80u) != 0u)
+                        r[to_ab].a = ab[0].b;
+                }
+            }
+            if (glow_destination(to_cd))
+            {
+                if (alpha)
+                    r[to_cd].a = cd[1].x;
+                else
+                {
+                    r[to_cd].rgb = cd[0];
+                    if ((flags & 0x40u) != 0u)
+                        r[to_cd].a = cd[0].b;
+                }
+            }
+            if (glow_destination(to_sum))
+            {
+                if (alpha)
+                    r[to_sum].a = sum[1].x;
+                else
+                    r[to_sum].rgb = sum[0];
+            }
+        }
+    }
+    // (the draw's last stage: r0 by its fade)
+    r[12].rgb = clamp(r[12].rgb * uintBitsToFloat(table.words[at + 7u]), -1.0, 1.0);
+    uint abcd = table.words[at + 3u], efg = table.words[at + 4u];
+    if (abcd == 0u && efg == 0u)
+        return clamp(r[12].rgb, 0.0, 1.0);
+    vec3 product = glow_final_input(r, vec3(0.0), vec3(0.0), (efg >> 24) & 255u, false) *
+        glow_final_input(r, vec3(0.0), vec3(0.0), (efg >> 16) & 255u, false);
+    vec3 v1 = clamp(r[5].rgb, 0.0, 1.0), r0 = clamp(r[12].rgb, 0.0, 1.0);
+    vec3 sum = ((efg & 0x40u) != 0u ? 1.0 - v1 : v1) + ((efg & 0x20u) != 0u ? 1.0 - r0 : r0);
+    if ((efg & 0x80u) != 0u)
+        sum = clamp(sum, 0.0, 1.0);
+    vec3 fa = glow_final_input(r, sum, product, (abcd >> 24) & 255u, false);
+    vec3 fb = glow_final_input(r, sum, product, (abcd >> 16) & 255u, false);
+    vec3 fc = glow_final_input(r, sum, product, (abcd >> 8) & 255u, false);
+    vec3 fd = glow_final_input(r, sum, product, abcd & 255u, false);
+    return clamp(fa * fb + (1.0 - fa) * fc + fd, 0.0, 1.0);
+}
+
+// a glow entry's material at st over dx, dy: its emission its glow's (unknown where its instance has none this frame)
+Material tree_glow(uint entry, vec2 st, vec2 dx, vec2 dy, mat3 tbn)
+{
+    Material m;
+    m.known = false;
+    uint slot = tree_entry_slot(entry);
+    if (slot == TREE_NONE || pass.owners.w == 0u)
+        return m;
+    uint at = pass.owners.w + slot * 16u, first = table.words[at + 14u], count = table.words[at + 15u];
+    uint material = table.words[entry + 11u];
+    for (uint k = 0u; k < count && k < 64u; k++)
+    {
+        uint glow = first + k * 96u;
+        if (table.words[glow + 1u] != material)
+            continue;
+        m.known = true;
+        m.diffuse = vec3(0.0);
+        m.specular = vec3(0.0);
+        m.emission = pow(glow_run(glow, st, dx, dy), vec3(2.2));
+        m.texture_result = vec3(0.0);
+        m.mask = 0.0;
+        m.illumination = vec3(0.0);
+        m.normal = normalize(tbn[2]);
+        m.roughness = 1.0;
+        return m;
+    }
+    return m;
+}
+
 // an entry's material at base coordinates st (the mesh's) over the footprint dx, dy: an environment shader's (the
-// structure's), or a model's with its object's colours this frame (lt/material.glsl's instance_colours at
+// structure's), an object's additive part's glow (tree_glow), or a model's with its object's colours this frame (lt/material.glsl's instance_colours at
 // pass.owners.z, the scene's copy; material_model). A model's glow has no radiosity power: its radiance is what it
 // shows, its emission as drawn (the content is display-referred and the pass's unit 1 is display white, so what the
 // camera sees of the glow is its radiance: its intensity 1, tree_material's)
@@ -402,6 +621,8 @@ Material tree_entry_material(uint entry, vec2 st, vec2 dx, vec2 dy, mat3 tbn, ve
     uint material = table.words[entry + 11u];
     if (tree_entry_slot(entry) == TREE_NONE)
         return material_environment(material, st, dx, dy, tbn, view_axis, pass.owners.y);
+    if (table.words[entry + 14u] != 0u)
+        return tree_glow(entry, st, dx, dy, tbn);
     vec3 si, cc;
     instance_colours(pass.owners.z, tree_entry_instance(entry), material, si, cc);
     return material_model(material, st, dx, dy, tbn, view_axis, si, cc);
@@ -603,10 +824,14 @@ float tree_leaf_density(uint leaf, vec3 p, vec2 xi)
 }
 
 // the cosine ray's density (from origin o about the geometric normal n) of a leaf's point at xi, in the candidates'
-// measure (a leaf and its xi): cos_x / pi by the solid angle's change, cos_y x area / d^2; 0 where it cannot meet it
+// measure (a leaf and its xi): cos_x / pi by the solid angle's change, cos_y x area / d^2; 0 where it cannot meet it:
+// an object's additive part's (a glow entry: its GLOW instance's mask is no ray's, so the cosine ray never meets it,
+// and the tree's technique alone draws it, its weight 1)
 float tree_cosine_density(uint leaf, vec2 xi, vec3 o, vec3 n)
 {
     if (leaf >= tree_built_count())
+        return 0.0;
+    if (table.words[ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS + 14u] != 0u)
         return 0.0;
     float area;
     vec3 normal;
