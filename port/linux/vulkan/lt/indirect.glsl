@@ -882,6 +882,18 @@ float ggx_sample_weight(vec3 n, vec3 v, vec3 l, float alpha)
     return nl * (nv + lv) / (nv * ll + nl * lv);
 }
 
+// the density (per steradian) of a direction l drawn by ggx_visible_normal from v and reflected: D_v(h) / (4 v.h) =
+// G1(v) D(h) / (4 n.v) (Heitz 2018, section 3), Smith's G1 for GGX; 0 under n
+float ggx_visible_density(vec3 n, vec3 v, vec3 l, float alpha)
+{
+    if (dot(n, l) <= 0.0)
+        return 0.0;
+    vec3 hv = normalize(l + v);
+    float nv = max(dot(n, v), 1.0e-4), nh = max(dot(n, hv), 0.0), a2 = alpha * alpha, q = nh * nh * (a2 - 1.0) + 1.0;
+    float d = a2 / max(3.14159265 * q * q, 1.0e-12), g1 = 2.0 * nv / (nv + sqrt(a2 + (1.0 - a2) * nv * nv));
+    return g1 * d / (4.0 * nv);
+}
+
 // GGX's lobe (~/dev/rt2-realtime-design.md section 10) toward l, pi D Vis (Smith's height-correlated visibility): the
 // radiance a light of irradiance E (the pass's units, the true one over pi) reflects is E x this, before the Fresnel
 // term, which Halo's combiners supply after (the shader's reflection strength, tint and mask)
@@ -1258,8 +1270,9 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
 }
 
 // CACHE_UPDATE's texel: one path. Its first vertex v0 a pixel of its stratum of the view (the strata CACHE_PATH_SIDE
-// on a side, a pixel of each at random each frame) on the structure; one ray from it (uniform over its hemisphere) to
-// v1; from v1 (on the structure) one more to v2. v1's sample, what v2 sends back (its direct light and the cache's
+// on a side, a pixel of each at random each frame), the structure's or an object's (the cache holds both: every
+// secondary hit reads it, hit_cached); one ray from it (drawn by its reflectance, below) to v1; from v1 one more
+// (uniform over its hemisphere) to v2. An object's samples are marked moved. v1's sample, what v2 sends back (its direct light and the cache's
 // light there), into v1's entries; v0's, what v1 sends back (its direct light and its indirect: the cache's where it
 // holds it, by chance the rest v1's own traced sample from v2), into v0's; v1's direct irradiance (its next-event
 // samples, already taken for v0's sample) into v1's lit layers with its own. A sample is marked moved where its path
@@ -1274,13 +1287,38 @@ void cache_update_main(ivec2 texel)
     uint owner;
     if (!surface_at(pixel, p0, n0, shaded, owner) || first_person(owner))
         return;
-    vec3 w0 = hemisphere_direction(n0, vec2(random(h), random(h)));
-    // (a pixel with a specular lobe: by chance one half its path along the eye's mirror direction instead, so the
-    // cells its reflection meets are the cells the update meets; such a path writes no v0 sample, whose estimator
-    // is the uniform direction's)
-    bool mirrored = ((texelFetch(guides, pixel, 0).z >> 24) & 255u) != 0u && random(h) < 0.5;
-    if (mirrored)
-        w0 = reflect(normalize(p0 - pass.camera[0].xyz), n0);
+    // (v0's direction drawn from its surface's own reflectance, one-sample MIS over two techniques (Veach 1997's
+    // balance heuristic: the sample over the mixture's density): uniform over the hemisphere (the irradiance's
+    // estimator) and, where the pixel has a specular lobe, its GGX lobe's visible normals (Heitz 2018, as the
+    // reflections draw theirs), each chosen by its share of the light the pixel reflects (the specular albedo against
+    // the diffuse, at this view). Unbiased for any shares; these put the update's paths where the pixel's own rays go,
+    // so the cells its reflection meets are cells the update meets)
+    vec3 v = normalize(pass.camera[0].xyz - p0), normal = dot(shaded, v) > 0.0 ? shaded : n0;
+    float specular_share = 0.0, alpha = 1.0;
+    uint material = texelFetch(guides, pixel, 0).z;
+    if (((material >> 24) & 255u) != 0u)
+    {
+        float derived = -1.0;
+        float specular = reflection_strength(pixel, owner, p0, max(dot(normal, v), 0.0), derived);
+        // (the diffuse albedo there: the pixel's own surface, the eye's ray's segment about p0)
+        Hit seen = trace(p0 + v * 2.0 * ray_lift(p0), -v, 4.0 * ray_lift(p0), -1, false, MASK_REFLECTIONS,
+            vec2(pixel_wide(p0), pixel_angle()));
+        float diffuse = seen.hit && seen.attributes ? luminance_of(seen.albedo) : 0.0;
+        uint byte = (material >> 16) & 255u;
+        float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
+        alpha = max(roughness * roughness, 1.0e-3);
+        specular_share = specular + diffuse > 0.0 ? specular / (specular + diffuse) : 0.0;
+    }
+    vec3 w0 = random(h) < specular_share ? reflect(-v, ggx_visible_normal(v, normal, alpha, vec2(random(h),
+        random(h)))) : hemisphere_direction(n0, vec2(random(h), random(h)));
+    // (the mixture's density at w0, per steradian; v0's sample is 1 / it: 2 pi where uniform alone)
+    float density0 = (1.0 - specular_share) / 6.2831853 + specular_share * ggx_visible_density(normal, v, w0, alpha);
+    if (dot(w0, n0) <= 0.0)
+    {
+        // (a lobe's direction under the surface: a sample of nothing, counted)
+        cache_write(p0, n0, w0, vec3(0.0), vec3(0.0), owner != 0u, false, vec3(0.0), vec3(0.0), 1.0);
+        return;
+    }
     Hit hit1;
     vec3 s1, d1, lit1_static, lit1_dynamic;
     // (an object's samples are marked moved: its entries' history the dynamic layer's, as it may move)
@@ -1304,8 +1342,8 @@ void cache_update_main(ivec2 texel)
             moved = moved || (hit1.hit && hit1.owner > 0);
             if (!hit1.hit || !hit1.attributes)
             {
-                if (!mirrored)
-                    cache_write(p0, n0, w0, s1 * hit1.through, d1 * hit1.through, moved, false, vec3(0.0), vec3(0.0));
+                cache_write(p0, n0, w0, s1 * hit1.through, d1 * hit1.through, moved, false, vec3(0.0), vec3(0.0),
+                    1.0 / density0);
                 return;
             }
             vec3 cached_dynamic;
@@ -1331,7 +1369,7 @@ void cache_update_main(ivec2 texel)
         vec3 l2 = (s2 + hit2.albedo * cached2) * hit2.through, l2_dynamic = (d2 + hit2.albedo * cached2_dynamic) *
             hit2.through;
         bool moved2 = (hit2.hit && hit2.owner > 0) || hit1.owner > 0;
-        cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2, true, lit1_static, lit1_dynamic);
+        cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2, true, lit1_static, lit1_dynamic, 6.2831853);
         // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction 2 cos L)
         if (coverage < 1.0 && random(h) >= coverage)
         {
@@ -1341,10 +1379,8 @@ void cache_update_main(ivec2 texel)
             moved = moved || moved2;
         }
     }
-    if (mirrored)
-        return;
     cache_write(p0, n0, w0, (s1 + hit1.albedo * indirect) * hit1.through, (d1 + hit1.albedo * indirect_dynamic) *
-        hit1.through, moved, false, vec3(0.0), vec3(0.0));
+        hit1.through, moved, false, vec3(0.0), vec3(0.0), 1.0 / density0);
 }
 
 vec3 cache_vec3(int entry, uint word)
