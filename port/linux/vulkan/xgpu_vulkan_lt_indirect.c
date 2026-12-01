@@ -89,6 +89,11 @@ draw: lt/indirect.glsl's GLASS, xgpu_vulkan_lt_indirect_glass) */
 roughness: the raw mode's, DLSS Ray Reconstruction's, which keeps no
 history of ours; lt/indirect.glsl's SAMPLED) */
 #define INDIRECT_SAMPLED 1024
+/* (with SPECULAR_RAY or CACHE_UPDATE: the material pass's diffuse and
+specular albedos bound in texture slots 1 and 5, frame->materials: the
+pixel's own surface's read there, not traced again; lt/indirect.glsl's
+MATERIALS) */
+#define INDIRECT_MATERIALS 2048
 /* forward glass's draw (xgpu_vulkan_lt_indirect_glass): its flags, and its
 target's format (xgpu_vulkan_stream.c's glass.light) */
 #define INDIRECT_GLASS_FLAGS (INDIRECT_SPECULAR_RAY | INDIRECT_GLASS)
@@ -966,8 +971,19 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 			indirect.cache_kept = 1;
 		}
 		indirect.cache_keep = 0;
-		indirect_pass(indirect_cache_target(), paths, frame,
-			indirect_draw_flags(INDIRECT_DRAW_CACHE_UPDATE, shape, NULL, NULL), frame->cap, textures, parameters);
+		{
+			/* (the paths' first vertices' surfaces: their albedos the
+			material pass's where it drew them) */
+			struct xgpu_vulkan_image *update[6] = { frame->inputs, frame->materials[0], frame->previous_inputs,
+				frame->guides, frame->table, frame->materials[1] };
+			int materials = frame->materials[0] && frame->materials[1] ? INDIRECT_MATERIALS : 0;
+
+			if (!materials)
+				update[1] = update[5] = NULL;
+			indirect_pass(indirect_cache_target(), paths, frame,
+				indirect_draw_flags(INDIRECT_DRAW_CACHE_UPDATE, shape, NULL, NULL) | materials, frame->cap, update,
+				parameters);
+		}
 		indirect_pass(indirect_cache_target(), buckets, frame,
 			indirect_draw_flags(INDIRECT_DRAW_CACHE_RESOLVE, shape, NULL, NULL), frame->cap, textures, parameters);
 	}
@@ -1303,6 +1319,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	{
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, NULL,
 			frame->previous_inputs, frame->guides, frame->table, NULL };
+		int materials = 0;
 
 		if (shape.restir)
 		{
@@ -1357,15 +1374,22 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			indirect.guides_valid |= 1u;
 		indirect.bounced = 1;
 		/* (the reflections read no light to decide where they trace: every
-		specular lobe is traced, lt/indirect.glsl's reflection_strength) */
+		specular lobe is traced, lt/indirect.glsl's reflection_strength; its
+		strength the material pass's specular albedo where it drew it) */
 		textures[5] = NULL;
+		if (frame->materials[0] && frame->materials[1])
+		{
+			textures[1] = frame->materials[0];
+			textures[5] = frame->materials[1];
+			materials = INDIRECT_MATERIALS;
+		}
 		if (indirect.reflections && guides && indirect.guides[1] && indirect.guides[2] &&
 			indirect_ready(indirect_draw_flags(INDIRECT_DRAW_SPECULAR, &shape, &format, NULL), format))
 		{
 			xgpu_vulkan_set_extra_targets(indirect.guides + 1, 2, indirect.specular_raw);
 			indirect_pass(indirect.specular_raw, frame->rectangle, frame,
 				indirect_draw_flags(INDIRECT_DRAW_SPECULAR, &shape, NULL, NULL) | (reset ? INDIRECT_RESET : 0) |
-				(indirect.shine_only ? INDIRECT_SHINE_ONLY : 0), frame->cap, textures, parameters);
+				(indirect.shine_only ? INDIRECT_SHINE_ONLY : 0) | materials, frame->cap, textures, parameters);
 			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 			indirect.guides_valid |= 2u | 4u;
 		}
@@ -1377,7 +1401,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			plain.guides = 0;
 			indirect_pass(indirect.specular_raw, frame->rectangle, frame,
 				indirect_draw_flags(INDIRECT_DRAW_SPECULAR, &plain, NULL, NULL) | (reset ? INDIRECT_RESET : 0) |
-				(indirect.shine_only ? INDIRECT_SHINE_ONLY : 0), frame->cap, textures, parameters);
+				(indirect.shine_only ? INDIRECT_SHINE_ONLY : 0) | materials, frame->cap, textures, parameters);
 		}
 	}
 	/* 6: the light grid (this frame's cache), its layout for the

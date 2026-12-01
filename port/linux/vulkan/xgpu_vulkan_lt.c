@@ -210,6 +210,10 @@ enum
 	/* (the re-shade: the frame before's reservoirs bound, their samples
 	shaded at its gradient pixels) */
 	LT_DI_KEPT = 32,
+	/* (the main draw's guides: the surfaces' materials the material
+	pass's, lt_raster_materials, so its primary rays do not evaluate
+	them again: lt/e1.frag's guides_write) */
+	LT_DI_MATERIALS_DRAWN = 64,
 };
 /* the objects' own lamps this frame (xgpu_vulkan_lt_object_lamps) in the
 table's last rows, from LT_OBJECT_LAMP_ROW (lt/e1.frag's OBJECT_LAMP_ROW),
@@ -3091,12 +3095,45 @@ int xgpu_vulkan_lt_guides_on(void)
 	return lt.guides_on && xgpu_vulkan_lt_mode();
 }
 
+/* the surfaces' materials as the material pass drew them (diffuse albedo,
+specular albedo, emission: lt/material_draw.frag), where it did at the
+lighting's size (width x height): the raster's, exact at edges and in its
+texture footprints; at a reduced lighting resolution their point copies at
+its pixels (lt_scaled). 0 where the main draw's primary rays evaluate them
+instead (no material pass this frame, another size, or
+HALO_LT_MATERIAL_RAYS=1, checking): the design's M1a and M1b,
+~/dev/rt2-material-pass.md */
+static int lt_raster_materials(uint32_t width, uint32_t height, struct xgpu_vulkan_image *raster[3])
+{
+	raster[0] = raster[1] = raster[2] = NULL;
+	if (lt.material_rays)
+		return 0;
+	if (lt.low_materials_valid && lt.low_materials[0] &&
+		xgpu_vulkan_image_description(lt.low_materials[0])->width == width &&
+		xgpu_vulkan_image_description(lt.low_materials[0])->height == height)
+	{
+		raster[0] = lt.low_materials[0];
+		raster[1] = lt.low_materials[1];
+		raster[2] = lt.low_materials[2];
+		return 1;
+	}
+	if (!xgpu_vulkan_stream_material_targets(raster) ||
+		xgpu_vulkan_image_description(raster[0])->width != width ||
+		xgpu_vulkan_image_description(raster[0])->height != height)
+	{
+		raster[0] = raster[1] = raster[2] = NULL;
+		return 0;
+	}
+	return 1;
+}
+
 void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
 {
 	struct xgpu_vulkan_image *indirect[XGPU_VULKAN_LT_INDIRECT_GUIDES];
 	uint32_t indirect_valid = 0;
 	static const int indirect_kinds[XGPU_VULKAN_LT_INDIRECT_GUIDES] = { XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE,
 		XGPU_VULKAN_LT_GUIDE_DIRECT_SPECULAR, XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR };
+	struct xgpu_vulkan_image *raster[3];
 	int index;
 
 	memset(out, 0, sizeof(*out));
@@ -3108,38 +3145,15 @@ void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
 	out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = lt.guide_images[3];
 	out->valid = lt.guides_valid;
 	/* (the surfaces' materials as the material pass drew them, where it did
-	at the guides' size (the lighting at full resolution): the raster's,
-	exact at edges and in its texture footprints; the main draw's primary
-	rays' otherwise, or with HALO_LT_MATERIAL_RAYS=1 (checking): the
-	design's M1a and M1b, ~/dev/rt2-material-pass.md) */
+	at the guides' size; the main draw's primary rays' otherwise) */
+	if (lt.guide_images[1] && lt_raster_materials(xgpu_vulkan_image_description(lt.guide_images[1])->width,
+		xgpu_vulkan_image_description(lt.guide_images[1])->height, raster))
 	{
-		int rays = lt.material_rays;
-		struct xgpu_vulkan_image *raster[3] = { NULL, NULL, NULL };
-
-		/* (at a reduced lighting resolution, their point copies at its
-		pixels: lt_scaled) */
-		if (!rays && lt.guide_images[1] && lt.low_materials_valid && lt.low_materials[0] &&
-			xgpu_vulkan_image_description(lt.low_materials[0])->width ==
-			xgpu_vulkan_image_description(lt.guide_images[1])->width &&
-			xgpu_vulkan_image_description(lt.low_materials[0])->height ==
-			xgpu_vulkan_image_description(lt.guide_images[1])->height)
-		{
-			raster[0] = lt.low_materials[0];
-			raster[1] = lt.low_materials[1];
-			raster[2] = lt.low_materials[2];
-		}
-		else if (rays || !lt.guide_images[1] || !xgpu_vulkan_stream_material_targets(raster) ||
-			xgpu_vulkan_image_description(raster[0])->width != xgpu_vulkan_image_description(lt.guide_images[1])->width ||
-			xgpu_vulkan_image_description(raster[0])->height != xgpu_vulkan_image_description(lt.guide_images[1])->height)
-			raster[0] = NULL;
-		if (raster[0])
-		{
-			out->images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO] = raster[0];
-			out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = raster[1];
-			out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = raster[2];
-			out->valid |= (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) |
-				(1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
-		}
+		out->images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO] = raster[0];
+		out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = raster[1];
+		out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = raster[2];
+		out->valid |= (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) |
+			(1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
 	}
 	xgpu_vulkan_lt_indirect_guides(indirect, &indirect_valid);
 	for (index = 0; index < XGPU_VULKAN_LT_INDIRECT_GUIDES; index++)
@@ -3555,8 +3569,13 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		if (made && xgpu_vulkan_pipeline(lt_main_pipeline(di, 1)))
 		{
 			struct lt_params main_params = params;
+			struct xgpu_vulkan_image *raster[3];
 
 			main_params.control[3] |= LT_GUIDES;
+			/* (the materials the material pass drew are the guides'
+			(xgpu_vulkan_lt_guides_get): its primary rays left out) */
+			if (lt_raster_materials(size->width, size->height, raster))
+				main_params.di[0] |= LT_DI_MATERIALS_DRAWN;
 			xgpu_vulkan_set_extra_targets(lt.guide_images, LT_MAIN_GUIDES, lt.means[lt.current]);
 			lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, lt_main_pipeline(di, 1), inputs,
 				history, lt.previous, lt.guides, reservoirs);
@@ -3592,6 +3611,17 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.previous_valid = lt.previous_valid;
 	indirect_frame.live = (params.lights[2] & LT_LIGHTS_REAL) != 0;
 	indirect_frame.fold = lt_indirect_fold(mode);
+	/* (the surfaces' albedos the material pass drew at the lighting's
+	pixels: the reflections' lobes' strength read there, not traced again) */
+	{
+		struct xgpu_vulkan_image *raster[3];
+
+		if (lt_raster_materials(size->width, size->height, raster))
+		{
+			indirect_frame.materials[0] = raster[0];
+			indirect_frame.materials[1] = raster[1];
+		}
+	}
 	diffuse = xgpu_vulkan_lt_indirect_draw(&indirect_frame);
 	if (!diffuse)
 		diffuse = lt.means[lt.current];

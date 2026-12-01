@@ -30,6 +30,10 @@ struct xgpu_vulkan_lt_indirect_frame
 	struct xgpu_vulkan_image *inputs, *previous_inputs, *guides, *table;
 	/* the direct light's draw this frame (its 1-spp sample, or its mean) */
 	struct xgpu_vulkan_image *direct;
+	/* the surfaces' diffuse and specular albedos as the material pass drew
+	them at the lighting's pixels (xgpu_vulkan_lt.c's lt_raster_materials);
+	NULL where it did not */
+	struct xgpu_vulkan_image *materials[2];
 	const struct xgpu_world_ao_pass *pass;
 	/* the direct light's kernel's parameters (lt/e1.frag's, at 1024 of
 	the uniforms), their size, where their control (ivec4) is in them */
