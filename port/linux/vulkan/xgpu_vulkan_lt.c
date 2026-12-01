@@ -3785,7 +3785,7 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.pipeline = xgpu_vulkan_pipeline_ready(pipeline);
 	if (!draw.pipeline)
 		return;
-	for (stage = 0; stage < count; stage++)
+	for (stage = 0; stage < count && stage < XGPU_VULKAN_TEXTURES; stage++)
 	{
 		draw.textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
 		draw.textures[stage].sampler = lt.sampler;
@@ -3854,6 +3854,7 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 {
 	struct xgpu_vulkan_image *materials[3], *textures[7];
 	struct lt_scale_params params;
+	_Static_assert(XGPU_VULKAN_TEXTURES >= 7, "the compose's seven textures (the decals' light at binding 6) bound");
 
 	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
 	struct xgpu_vulkan_image *fog = xgpu_vulkan_stream_material_fog();
