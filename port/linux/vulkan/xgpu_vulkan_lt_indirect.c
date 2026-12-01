@@ -144,7 +144,7 @@ history (a light that comes or goes starts it again by the light-id hash
 all the same, lt/indirect.glsl) */
 #define INDIRECT_BOUNCE_CAP_LIVE 128
 
-_Static_assert(INDIRECT_PARAMS_OFFSET + 80 <= 192 * 16, "the parameters within the uniforms");
+_Static_assert(INDIRECT_PARAMS_OFFSET + 96 <= 192 * 16, "the parameters within the uniforms");
 
 /* the kernel's parts (lt/indirect.glsl's LT_PART_*, tools/vulkan_lt_shaders.py's
 e1_indirect_<part>.frag): each mode that light hits its own kernel, the rest
@@ -216,6 +216,8 @@ static struct
 	dominant: xgpu_vulkan_lt_fog_eye_share) */
 	float fog_sky[4];
 	float fog_dominant;
+	/* (the fog screen's depth ramp: xgpu_vulkan_lt_fog_screen_ramp) */
+	float fog_screen[4];
 	/* the denoisers' guides (xgpu_vulkan_lt.h; xgpu_vulkan_lt_indirect.h's
 	order: the bounce's, the reflections' direct and indirect), the ones
 	this frame drew */
@@ -768,6 +770,8 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	/* (lt/e1.frag's fog_sky: the fog colour's reference light, lt/fog.glsl's fog_step_scatter; w the
 	atmosphere dominant, fog_eye_share) */
 	memcpy(bytes + INDIRECT_PARAMS_OFFSET + 64, indirect.fog_sky, sizeof(indirect.fog_sky));
+	/* (lt/e1.frag's fog_screen: the fog screen's depth ramp, lt/fog.glsl's fog_screen_ramp) */
+	memcpy(bytes + INDIRECT_PARAMS_OFFSET + 80, indirect.fog_screen, sizeof(indirect.fog_screen));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -985,6 +989,11 @@ void xgpu_vulkan_lt_fog_eye_share(float share)
 	indirect.fog_sky[3] = indirect.fog_dominant;
 }
 
+void xgpu_vulkan_lt_fog_screen_ramp(const float ramp[4])
+{
+	memcpy(indirect.fog_screen, ramp, sizeof(indirect.fog_screen));
+}
+
 void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar)
 {
 	indirect.fog_colours[0] = atmospheric & 0xffffffu;
@@ -1080,9 +1089,11 @@ XGPU_LT_GRID_*) is four times WIDTH wide here: beside each cell's e0 and
 e1, at x + 2 WIDTH, the fog's in-scattered light from the eye to the cell's
 middle and the transmittance there (lt/indirect.glsl's grid_fog), at x + 3
 WIDTH the luminance of e0's share from the lights and the dome alone (the
-fog's light, no bounce: its history); and the
-view row's texels INDIRECT_GRID_FOG to + 2 the window's fog (lt/fog.glsl's
-struct Fog), which the compose reads */
+fog's light, no bounce: its history) and, in its other three channels, the
+fog screen's in-scattered light from the eye to the cell's middle by its
+noise (lt/indirect.glsl's grid_fog_screen); and the view row's texels
+INDIRECT_GRID_FOG to + 2 the window's fog (lt/fog.glsl's struct Fog) and
++ 4 the fog screen's depth ramp, which the compose reads */
 static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	const float parameters[4][4], int reset)
 {

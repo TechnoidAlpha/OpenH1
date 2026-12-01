@@ -154,6 +154,10 @@ hundred thousand) */
 #define RT_MEMORY_LOGGED 1800u
 /* the new textures found a frame at most (each may be read from the guest) */
 #define RT_TEXTURES_FOUND 16u
+/* the textures' slots: the scene's, then the fog screen's layers' maps
+(xgpu_vulkan_rt_fog_screen_maps), which the game's slots never name */
+#define RT_TEXTURE_SLOTS (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_FOG_SCREEN_LAYERS)
+_Static_assert(XGPU_VULKAN_RT_FOG_SCREEN_SLOT == XGPU_WORLD_RT_TEXTURES, "the fog screen's slots past the scene's");
 /* a mesh of so many triangles has a buffer of its own, and is compacted */
 #define RT_OWN_TRIANGLES 1024u
 /* the most meshes compacted at once (the compacted sizes' queries) */
@@ -338,15 +342,15 @@ static struct
 	first and count, xgpu_vulkan_rt_glows) */
 	uint32_t glow_copy;
 	uint16_t glow_first[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM], glow_count[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
-	struct xgpu_stream_texture_stage textures[XGPU_WORLD_RT_TEXTURES];
+	struct xgpu_stream_texture_stage textures[RT_TEXTURE_SLOTS];
 	/* (each evaluated material's maps' slots, as its record holds them:
 	xgpu_vulkan_rt_material_map) */
 	uint16_t eval_slots[XGPU_WORLD_RT_MATERIALS][XGPU_WORLD_RT_EVAL_MAPS];
-	VkImageView texture_views[XGPU_WORLD_RT_TEXTURES];
+	VkImageView texture_views[RT_TEXTURE_SLOTS];
 	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none),
 	the gels the light pass projects this frame (their slots, 0 none:
 	xgpu_vulkan_rt_gels) and their stand-in, a white cube */
-	VkImageView cube_views[XGPU_WORLD_RT_TEXTURES];
+	VkImageView cube_views[RT_TEXTURE_SLOTS];
 	uint32_t gels[XGPU_VULKAN_RT_GELS];
 	struct xgpu_vulkan_image *cube_stand_in;
 	struct xgpu_vulkan_image *stand_in;
@@ -1128,6 +1132,30 @@ void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS])
 	rt.hit_version++;
 }
 
+void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stages, uint32_t count)
+{
+	uint32_t layer;
+
+	if (!rt.ready)
+		return;
+	for (layer = 0; layer < XGPU_VULKAN_RT_FOG_SCREEN_LAYERS; layer++)
+	{
+		struct xgpu_stream_texture_stage stage;
+		uint32_t slot = XGPU_VULKAN_RT_FOG_SCREEN_SLOT + layer;
+
+		memset(&stage, 0, sizeof(stage));
+		if (stages && layer < count)
+			stage = stages[layer];
+		if (!memcmp(&rt.textures[slot], &stage, sizeof(stage)))
+			continue;
+		rt.textures[slot] = stage;
+		/* (found again at the next frame; none: the stand-in) */
+		rt.texture_views[slot] = VK_NULL_HANDLE;
+		rt.cube_views[slot] = VK_NULL_HANDLE;
+		rt.hit_version++;
+	}
+}
+
 int xgpu_vulkan_rt_gel_found(uint32_t slot)
 {
 	return rt.ready && slot && slot < XGPU_WORLD_RT_TEXTURES && rt.cube_views[slot] != VK_NULL_HANDLE;
@@ -1200,7 +1228,7 @@ static void rt_textures_find(void)
 	rt.textures_serial = serial;
 	if (!rt_stand_in_make())
 		return;
-	for (slot = 1; slot < XGPU_WORLD_RT_TEXTURES; slot++)
+	for (slot = 1; slot < RT_TEXTURE_SLOTS; slot++)
 	{
 		const struct xgpu_stream_texture_stage *stage = &rt.textures[slot];
 		struct xgpu_vulkan_image *image = NULL;
@@ -1693,7 +1721,7 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
 	VkDescriptorBufferInfo table, cache, tree, outs;
-	VkDescriptorImageInfo images[XGPU_WORLD_RT_TEXTURES], gels[XGPU_VULKAN_RT_GELS];
+	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
 	VkWriteDescriptorSet writes[6];
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
 	uint32_t which, slot;
@@ -1753,7 +1781,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	memset(&table, 0, sizeof(table));
 	table.buffer = rt.hit_buffer.buffer;
 	table.range = VK_WHOLE_SIZE;
-	for (slot = 0; slot < XGPU_WORLD_RT_TEXTURES; slot++)
+	for (slot = 0; slot < RT_TEXTURE_SLOTS; slot++)
 	{
 		images[slot].sampler = rt.sampler;
 		images[slot].imageView = rt.texture_views[slot] ? rt.texture_views[slot] : stand_in;
@@ -1768,7 +1796,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[0].pBufferInfo = &table;
 	writes[1] = writes[0];
 	writes[1].dstBinding = 1;
-	writes[1].descriptorCount = XGPU_WORLD_RT_TEXTURES;
+	writes[1].descriptorCount = RT_TEXTURE_SLOTS;
 	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[1].pBufferInfo = NULL;
 	writes[1].pImageInfo = images;
@@ -1836,7 +1864,7 @@ static int rt_hit_sets_make(void)
 	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	bindings[1].binding = 1;
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	bindings[1].descriptorCount = XGPU_WORLD_RT_TEXTURES;
+	bindings[1].descriptorCount = RT_TEXTURE_SLOTS;
 	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	/* (the radiance cache: lt/indirect_cache.glsl's) */
 	bindings[2] = bindings[0];
@@ -1863,7 +1891,7 @@ static int rt_hit_sets_make(void)
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[0].descriptorCount = 4 * RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[1].descriptorCount = RT_HIT_SETS * (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_GELS);
+	sizes[1].descriptorCount = RT_HIT_SETS * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
 	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool.maxSets = RT_HIT_SETS;

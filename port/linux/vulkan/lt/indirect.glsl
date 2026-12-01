@@ -45,8 +45,10 @@
 // GRID_COPY: the grid the surfaces and the next frame read (an RGBA32F image four times the cells' width): the first
 //   quarter GRID's first output's e0 and a 1 (a grid's cell: the stand-in's 0), the second its second (reservoirs),
 //   the third the fog's in-scattered light to each cell's middle (grid_fog, lt/fog.glsl), the fourth the first
-//   output's a (the lights' and dome's share, the next frame's history of it), and a last row of the view: texels 2-4 the fog's (pass.indirect
-//   [0..2]), texel 5 its colour's reference light (pass.fog_sky, lt/fog.glsl's fog_step_scatter), texel 0 the
+//   output's a (the lights' and dome's share, the next frame's history of it) and in its g, b, a the fog screen's
+//   in-scattered light to the cell's middle by its noise (grid_fog_screen), and a last row of the view: texels 2-4 the fog's (pass.indirect
+//   [0..2]), texel 5 its colour's reference light (pass.fog_sky, lt/fog.glsl's fog_step_scatter), texel 6 the fog
+//   screen's depth ramp (pass.fog_screen, lt/fog.glsl's fog_screen_ramp), texel 0 the
 //   output's window corners (indirect[3]: its pixels, which the surfaces' gl_FragCoord counts, where the pass lights
 //   at a reduced resolution too), texel 1 its near and far clip.
 // TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
@@ -2141,6 +2143,32 @@ vec4 grid_fog(int column, int row, int slice)
     return vec4(scattered, transmittance);
 }
 
+// the fog screen's in-scattered light from the eye to the middle of a cell by its noise (lt/fog.glsl's
+// fog_screen_ramp: the compose multiplies it by the pixel's noise N): along the ray as grid_fog, each step's light
+// the mean of the two cells' it joins (fog_cell_light) times the screen's colour over its reference light by the
+// step's change of the ramp R (the first from the eye, where R is 0: its near share at once)
+vec3 grid_fog_screen(int column, int row, int slice)
+{
+    if (pass.fog_screen.z <= 0.0)
+        return vec3(0.0);
+    float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+    vec3 colour = fog_colour(pass.fog_screen.w), reference = fog_reference();
+    reference = max(reference.r, max(reference.g, reference.b)) > 0.0 ? max(reference, vec3(1.0e-6)) : vec3(1.0);
+    vec3 scattered = vec3(0.0), light_before = vec3(0.0);
+    float before = 0.0;
+    for (int s = 0; s <= slice; s++)
+    {
+        float after = fog_screen_ramp(pass.fog_screen, grid_distance(float(s) + 0.5, near, far));
+        vec4 held = texelFetch(history_image, ivec2(column, s * GRID_HEIGHT + row), 0);
+        vec3 light = fog_cell_light(max(held.rgb, vec3(0.0)), held.a);
+        vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
+        scattered += colour / reference * (after - before) * step_light;
+        before = after;
+        light_before = light;
+    }
+    return scattered;
+}
+
 // GRID_COPY's texel
 vec4 grid_copy(ivec2 texel)
 {
@@ -2149,9 +2177,14 @@ vec4 grid_copy(ivec2 texel)
             vec4(max(pass.camera[0].w, 1.0e-4), max(pass.camera[1].w, 2.0 * max(pass.camera[0].w, 1.0e-4)), 0.0, 0.0) :
             texel.x >= GRID_FOG_TEXEL && texel.x < GRID_FOG_TEXEL + 3 ? pass.indirect[texel.x - GRID_FOG_TEXEL] :
             texel.x == GRID_FOG_TEXEL + 3 ? vec4(fog_reference(), pass.fog_sky.w) :
+            texel.x == GRID_FOG_TEXEL + 4 ? pass.fog_screen :
             vec4(0.0);
     if (texel.x >= 3 * GRID_WIDTH)
-        return vec4(texelFetch(history_image, texel - ivec2(3 * GRID_WIDTH, 0), 0).a, 0.0, 0.0, 1.0);
+    {
+        int column = texel.x - 3 * GRID_WIDTH, slice = texel.y / GRID_HEIGHT;
+        return vec4(texelFetch(history_image, texel - ivec2(3 * GRID_WIDTH, 0), 0).a,
+            grid_fog_screen(column, texel.y - slice * GRID_HEIGHT, slice));
+    }
     if (texel.x >= 2 * GRID_WIDTH)
     {
         int column = texel.x - 2 * GRID_WIDTH, slice = texel.y / GRID_HEIGHT;

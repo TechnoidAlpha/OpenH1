@@ -118,6 +118,30 @@ vec2 fog_shares(vec2 f, float e)
     return vec2(f.x * (1.0 - (1.0 - e) * f.y), f.y * (1.0 - e * f.x));
 }
 
+// Halo's fog screen (rasterizer_xbox_environment_fog.c's _rasterizer_environment_fog_screen_begin and _end: drawn
+// where the eye is inside the planar fog's depth) as a medium along the view ray, read exactly from its draws. Its
+// layers (up to 4 screen-wide noise maps, scrolled by the camera's strafe, zoom and turn and by the wind) blend over
+// the window as colour C by their coverage N = 1 - prod (1 - n_i) (n_i a layer's map's r, g, b by its weights, its
+// density (1 - |2u - 1|^3)^2 x the eye's density x the far density, the animation's frames: lt/compose.frag's
+// fog_screen_noise), N per pixel and in screen space, whatever the depth. Where its near and far densities differ,
+// an alpha pre-pass first writes each drawn point's share R(z) = r + (1 - r) g((z - near) / (far - near)) (z the
+// point's view distance, r the near density over the far, g the planar fog density bitmap, fog_planar_ramp: its
+// combiners decoded, the alpha 1 - R, its blend's 1 - destination alpha R) and the layers add C N R. Read as a
+// medium: R(z) is how much of the screen's coverage lies before z, so the coverage from the eye to z is N R(z), the
+// transmittance 1 - N R(z) (where the densities are equal no ramp is drawn: R is 1 from the eye on, the layers
+// blended over the whole window as a layer at the eye). Its colour is a lit colour as the fog's (relative to the
+// sky's light, fog_step_scatter), its in-scattered light N times the ramp's, each step C (e0 there / e0_sky)
+// (R after - R before) (lt/indirect.glsl's grid_fog_screen). It is in front of the fog, as Halo draws it over the
+// fogged picture: linear' = (1 - N R)(T linear + S) + N S_R.
+// the fog screen's share of its coverage before view distance z (screen: near, far, r, the colour; r 0 none)
+float fog_screen_ramp(vec4 screen, float z)
+{
+    if (screen.z <= 0.0 || z <= 0.0)
+        return 0.0;
+    float u = (z - screen.x) / max(screen.y - screen.x, 1.0e-6);
+    return screen.z + (1.0 - screen.z) * fog_planar_ramp(u);
+}
+
 // a cell's light as the fog's colour is relative to it (fog_step_scatter): its e0 less the bounce, the same quantity
 // as e0_sky (the lights' direct light by their visibility there, the lamps, the dome where it is open). The cell keeps
 // that share's luminance, sky (lt/indirect.glsl's grid_main); its colour is taken as e0's

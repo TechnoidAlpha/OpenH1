@@ -103,6 +103,27 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 /* its pipeline into a window of format asked for (a map's preparation's:
 each colour its draws go to), where the pass is on */
 void xgpu_vulkan_lt_compose_prepare(uint8_t format);
+/* Halo's fog screen (rasterizer_xbox_environment_fog.c's
+_rasterizer_environment_fog_screen_begin and _end) as the window's last
+frame drew it (xgpu_vulkan_stream.c's fog_screen_take), a medium of the
+light pass's (lt/fog.glsl's fog_screen_ramp, lt/compose.frag's
+fog_screen_noise): ramp, its depth ramp (the near and far view distances,
+the near density over the far, 1 where no ramp is drawn, and the screen's
+colour, 8-bit r << 16 | g << 8 | b; xgpu_vulkan_lt_fog_screen_ramp);
+transforms, each layer's two rows of texture coordinates from the window's
+corners (x, y, 0, 1: x -1 at the left, y 1 at the top), the vertex
+constants -81 to -74; colours, each layer's weights of its map's r, g and b
+(its pixel shader's stage constants); layers, how many (1 to 4; 0 none);
+fans, how many times its layers were drawn over the window's colour. Its
+maps are the hit set's (xgpu_vulkan_rt_fog_screen_maps) */
+struct xgpu_vulkan_lt_fog_screen
+{
+	float ramp[4];
+	float transforms[4][2][4];
+	float colours[4][4];
+	float layers, fans, pad[2];
+};
+void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
 /* why the last xgpu_vulkan_lt_draw bound no light (NULL: it bound one) */
