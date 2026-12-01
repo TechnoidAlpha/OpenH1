@@ -92,6 +92,9 @@ static struct
 	/* the demo being recorded, or the last one (its file's name) */
 	char demo[128];
 	int demo_recording;
+	/* the map played ("": the menus) and its game's ticks, as last seen */
+	char map[128];
+	long ticks;
 } agent_link = { (unsigned long)-1 };
 
 static long long agent_link_now_ms(void)
@@ -186,6 +189,16 @@ static void agent_link_beacon(void)
 	atexit(agent_link_beacon_remove);
 }
 #endif
+
+/* the map played and its ticks, kept */
+static void agent_link_where(void)
+{
+	struct report_where where;
+
+	report_game_where(&where);
+	snprintf(agent_link.map, sizeof(agent_link.map), "%s", where.playing ? where.map : "");
+	agent_link.ticks = where.playing ? where.ticks : 0;
+}
 
 /* the demos' listener: the one being recorded kept */
 static void agent_link_demo_listener(int started, const char *name, long tick)
@@ -356,6 +369,7 @@ void agent_link_update(void)
 	if (now < agent_link.next_poll_ms)
 		return;
 	agent_link.next_poll_ms = now + AGENT_LINK_POLL_MILLISECONDS;
+	agent_link_where();
 	agent_link_poll();
 }
 
@@ -398,16 +412,15 @@ void agent_link_reply(const char *text, const char *how, int choice)
 	network_chat_agent_answered(text);
 }
 
-void agent_link_report_saved(const char *path, const char *note)
+void agent_link_report_saved(const char *path, const char *note, int exiting)
 {
 	struct server_json json;
-	struct report_where where;
 	char demo[AGENT_LINK_PATH_SIZE], whole[AGENT_LINK_PATH_SIZE];
 
 	if (!agent_link_on() || !agent_link.started || !path)
 		return;
-	memset(&where, 0, sizeof(where));
-	report_game_where(&where);
+	if (!exiting)
+		agent_link_where();
 	server_json_begin(&json);
 	server_json_object_begin(&json, NULL);
 	server_json_string(&json, "event", "f8");
@@ -421,9 +434,9 @@ void agent_link_report_saved(const char *path, const char *note)
 	}
 	else
 		server_json_null(&json, "demo");
-	server_json_string(&json, "map", where.playing ? where.map : "");
-	if (where.playing)
-		server_json_integer(&json, "ticks", where.ticks);
+	server_json_string(&json, "map", agent_link.map);
+	if (agent_link.map[0])
+		server_json_integer(&json, "ticks", agent_link.ticks);
 	server_json_string(&json, "note", note && note[0] ? note : NULL);
 	agent_link_write(&json);
 	platform_log("agent link: the report told: %s", path);

@@ -26,7 +26,8 @@ written to the outbox */
 void agent_link_reply(const char *text, const char *how, int choice);
 /* a report saved (report.c, F8): its zip's whole path, and the note typed
 with it (NULL or empty: none); an "f8" event written to the outbox with
-the demo being recorded and the map */
-void agent_link_report_saved(const char *path, const char *note);
+the demo being recorded and the map (none as the game exits: its state may
+be gone) */
+void agent_link_report_saved(const char *path, const char *note, int exiting);
 
 #endif

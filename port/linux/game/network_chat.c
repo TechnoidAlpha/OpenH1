@@ -3158,8 +3158,8 @@ static void chat_agent_update(
 	}
 }
 
-/* each frame: the link's inbox read, F5 to F7 taken, and T outside a
-network game; TRUE while its reply is typed (the chat's own keys left) */
+/* each frame: F5 to F7 taken, and T outside a network game; TRUE while its
+reply is typed (the chat's own keys left) */
 static boolean chat_agent_frame(
 	void)
 {
@@ -3169,7 +3169,6 @@ static boolean chat_agent_frame(
 	boolean chat_down;
 	short choice;
 
-	agent_link_update();
 	if (chat_input.active && chat_input.agent)
 	{
 		chat_agent_update();
@@ -3258,6 +3257,8 @@ void network_chat_update(
 	unsigned int chat_mask = (1u << PAD_CHAT) | (1u << PAD_TEAM_CHAT) | (1u << PAD_VEHICLE_CHAT);
 	struct key_stroke key;
 
+	/* (the agent link's inbox, debug.agent_link: read once a second) */
+	agent_link_update();
 	/* Drain every port even while typing, so another player's press is not
 	 * replayed after this line closes. Keyboard and touch keep their path. */
 	for (port = 0; port < 4; port++)

@@ -2881,7 +2881,7 @@ static void report_finish_done(void)
 	if (report_job.crash)
 		report_crash_forget();
 	else
-		agent_link_report_saved(path, report_agent_note);
+		agent_link_report_saved(path, report_agent_note, report_exiting);
 	if (report_job.url && !report_game_menus())
 	{
 		/* (in a game, nothing opened over it: the issue waits for the
