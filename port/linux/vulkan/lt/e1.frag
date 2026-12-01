@@ -175,7 +175,8 @@ layout(set = 0, binding = 1, std140) uniform Pass
     // lt_indirect_params)
     layout(offset = 1536) vec4 indirect[4];
     // the fog colour's reference light (xgpu_vulkan_lt.c's lt_fog_sky: the open-air e0 of the sky's own lights; rgb,
-    // 0 where the level is not lit live), lt/fog.glsl's fog_step_colour
+    // 0 where the level is not lit live), lt/fog.glsl's fog_step_scatter; w 1 where the fog's atmosphere is dominant
+    // (xgpu_vulkan_lt_indirect.c's fog_dominant, lt/fog.glsl's fog_eye_share)
     layout(offset = 1600) vec4 fog_sky;
 #endif
 } pass;

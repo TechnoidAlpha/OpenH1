@@ -206,8 +206,10 @@ static struct
 	float fog_recorded[3][4];
 	int fog_record;
 	/* (the open-air e0 of the sky's own lights, the fog colour's reference
-	light: xgpu_vulkan_lt_fog_sky) */
+	light: xgpu_vulkan_lt_fog_sky; w whether the fog's atmosphere is
+	dominant: xgpu_vulkan_lt_fog_eye_share) */
 	float fog_sky[4];
+	float fog_dominant;
 	/* the denoisers' guides (xgpu_vulkan_lt.h; xgpu_vulkan_lt_indirect.h's
 	order: the bounce's, the reflections' direct and indirect), the ones
 	this frame drew */
@@ -750,7 +752,8 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 		INDIRECT_CACHE_ON : 0);
 	memcpy(bytes + 1024 + frame->control_offset, control, sizeof(control));
 	memcpy(bytes + INDIRECT_PARAMS_OFFSET, parameters, sizeof(float) * 16);
-	/* (lt/e1.frag's fog_sky: the fog colour's reference light, lt/fog.glsl's fog_step_colour) */
+	/* (lt/e1.frag's fog_sky: the fog colour's reference light, lt/fog.glsl's fog_step_scatter; w the
+	atmosphere dominant, fog_eye_share) */
 	memcpy(bytes + INDIRECT_PARAMS_OFFSET + 64, indirect.fog_sky, sizeof(indirect.fog_sky));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
@@ -960,7 +963,13 @@ void xgpu_vulkan_lt_fog_given(const float constants[4][4])
 void xgpu_vulkan_lt_fog_sky(const float e0[3])
 {
 	memcpy(indirect.fog_sky, e0, sizeof(float) * 3);
-	indirect.fog_sky[3] = 0.0f;
+	indirect.fog_sky[3] = indirect.fog_dominant;
+}
+
+void xgpu_vulkan_lt_fog_eye_share(float share)
+{
+	indirect.fog_dominant = share >= 1.0f ? 1.0f : 0.0f;
+	indirect.fog_sky[3] = indirect.fog_dominant;
 }
 
 void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar)

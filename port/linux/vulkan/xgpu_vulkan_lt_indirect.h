@@ -67,6 +67,12 @@ void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4],
 /* the open-air e0 the sky's own lights give (xgpu_vulkan_lt.c's
 lt_fog_sky), each frame: the light the fog's colour is lit by */
 void xgpu_vulkan_lt_fog_sky(const float e0[3]);
+/* the atmospheric fog's eye share the game's fog pass drew with
+(rasterizer_xbox_environment_fog.c: the eye's height over the atmospheric
+fog's maximum distance, or 1 where the fog's atmosphere is dominant): 1
+says the atmosphere is dominant (lt/fog.glsl's fog_eye_share; the shader
+finds any other share from this frame's geometry) */
+void xgpu_vulkan_lt_fog_eye_share(float share);
 
 /* whether the indirect light and the reflections are drawn (the settings,
 read once); the light the surfaces read is then twice as wide, its right
