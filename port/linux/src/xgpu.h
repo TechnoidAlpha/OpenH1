@@ -650,6 +650,10 @@ enum
 	(none of the enhanced dynamic lights' own: not "lit by the dynamic
 	lights" anywhere else) */
 	XGPU_DYNAMIC_LIGHTS_GRID,
+	/* ... a draw the game left unlit for it (HALO_HDR_KIND_LIT: a particle,
+	a detail object), any blend, its colour (v0's rgb) its own: the light
+	there multiplies it as the classic light did */
+	XGPU_DYNAMIC_LIGHTS_GRID_LIT,
 };
 
 /* the ray-traced lighting's light grid (xgpu_vulkan_lt_indirect.c,

@@ -94,6 +94,12 @@ enum particle_system_type_complex_sprite_render_mode
 
 #define particle_system_definition_get(index) ((struct particle_system_definition *)tag_get(PARTICLE_SYSTEM_DEFINITION_TAG, (index)))
 
+/* port: a particle system state's sprites' build flags
+(render_sprite.h's _build_sprites_lit_bit where the classic look lights it:
+the ray-traced lighting's light grid lights it; particle_systems.c) */
+struct shader_effect_definition;
+unsigned long particle_system_sprites_lit(struct shader_effect_definition const *shader);
+
 /* ---------- structures */
 
 struct particle_system_physics_constant

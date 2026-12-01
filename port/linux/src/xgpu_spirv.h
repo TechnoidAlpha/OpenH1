@@ -313,6 +313,10 @@ struct xgpu_spirv_options
 	its light input; and it hands on the normal that lighting lit by
 	(XGPU_SPIRV_LOCATION_WORLD_NORMAL) */
 	BOOL lt_vertex_light, lt_vertex_normal;
+	/* ... or the draw is one the game left unlit for it
+	(XGPU_DYNAMIC_LIGHTS_GRID_LIT): v0's rgb its own colour, which the light
+	grid's light multiplies as the classic light did */
+	BOOL lt_lit_colour;
 	/* the ray-traced lighting's volumetric fog (port/linux/vulkan/lt/fog.glsl):
 	the draw's fog register is the light grid's medium (xgpu_spirv.c's
 	lt_fog_register), the grid's sets bound (the occlusion's) */
@@ -476,6 +480,13 @@ product, a mux, an inverting or expanding mapping, a product of two lights
 or the alpha); -1 not affine, why says how. light_stage: the lightmap's
 stage, or -1. */
 int xgpu_spirv_pixel_light(const struct xgpu_pixel_program *program, int *light_stage, const char **why);
+
+/* with the light-transport pass, whether a model's draw is one the
+pre-pass drew (the occlusion sampled, with the dynamic lights), whose
+reflection is the pass's at its pixel; else (a blended pass of a model) its
+reflection is its own mirror ray, as forward glass's
+(xgpu_vulkan_stream.c's glass_trace) */
+BOOL xgpu_spirv_lt_reflection_pass_model(const struct xgpu_pixel_program *program);
 
 /* the pixel program (xgpu_shader.h) as a fragment shader, entry point
 "main". FALSE if out of memory. */

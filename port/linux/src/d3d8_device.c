@@ -7103,7 +7103,7 @@ static void manifest_note_basis(const struct vertex_shader_object *program, cons
 	context.environment = inputs.lights_environment ? 1 : 0;
 	context.hdr_category = (uint8_t)inputs.hdr_category;
 	context.hdr_view = inputs.hdr_view ? 1 : 0;
-	context.hdr_kind = (uint16_t)inputs.hdr_kind;
+	context.hdr_kind = (uint32_t)inputs.hdr_kind;
 	/* (display.ambient_occlusion "world"'s, as with it on: its window's
 	span as the game draws it, whatever the setting, as the journal notes
 	it) */

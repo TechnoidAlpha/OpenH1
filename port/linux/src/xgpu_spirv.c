@@ -6604,10 +6604,18 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	with no pass light of its own, nor a twin or an effect: xgpu_spirv.h's
 	XGPU_SPIRV_BINDING_LT_TABLE) */
 	lt_forward = lt_shader_on && program->dynamic_lights && program->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID &&
-		!world_sampled && !world_inputs && !occluder && !effect;
+		program->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID_LIT && !world_sampled && !world_inputs && !occluder && !effect;
 	if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && options->lt_vertex_light &&
 		!world_inputs && !occluder && !lt_forward && !self_illuminated)
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
+	/* (a draw the game left unlit for the grid: its colour v0's own, no
+	texture its light) */
+	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT && options->lt_lit_colour &&
+		!world_inputs && !occluder && !self_illuminated)
+	{
+		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
+		lt_light_stage = -1;
+	}
 
 	memset(&state, 0, sizeof(state));
 	state.program = program;
@@ -7718,26 +7726,6 @@ static unsigned int rt_hit_texel(struct module *m, unsigned int slot_word, unsig
 	return op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
 }
 
-/* a model's traced reflection with the one light model (~/dev/rt2-realtime-
-design.md section 10, "Reflection colour"): the cube map's texel at the
-ray's direction scaled by how bright the scene is there against the cube
-map's own mean, at most 4 times, as GLSL:
-vec3 mean = textureLod(cube, vec3(0, 0, 1), 16.0).rgb;
-return texel * clamp(lum(traced) / max(lum(mean), 1e-3), 0.0, 4.0); */
-static unsigned int lt_reflection_lit_cube(struct module *m, struct pixel_state *state, unsigned int traced,
-	unsigned int texel)
-{
-	unsigned int operands[4], mean, weights = constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f });
-
-	operands[0] = texture_load(m, state, 3);
-	operands[1] = constant_vector(m, 3, (const float[]){ 0.0f, 0.0f, 1.0f });
-	operands[2] = IMAGE_OPERANDS_LOD;
-	operands[3] = constant_float(m, 16.0f);
-	mean = xyz(m, op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands));
-	return fscale(m, 3, texel, fclamp_scalar(m, fdiv(m, 1, fdot(m, traced, weights),
-		fmax_scalar(m, 1, fdot(m, mean, weights), 1.0e-3f)), 0.0f, 4.0f));
-}
-
 static unsigned int rt_reflection_texel(struct module *m, struct pixel_state *state, unsigned int r, unsigned int cube)
 {
 	struct words *locals = &state->locals;
@@ -7858,13 +7846,6 @@ static unsigned int rt_reflection_texel(struct module *m, struct pixel_state *st
 			constant_splat(m, 3, RT_REFLECTION_OBJECT_LIGHT));
 	}
 	color = saturate(m, 3, fmul(m, 3, fmul(m, 3, color, detail), light));
-	/* (the one light model, a model's: Halo's cube map kept as the armour's
-	or paint's own pattern and hue, its brightness the scene's: the cube's
-	texel by the traced light's luminance over the cube's mean's, so an
-	Elite keeps its sheen and darkens where the scene is dark:
-	lt_reflection_lit_cube) */
-	if (lt_e1_on())
-		color = lt_reflection_lit_cube(m, state, color, xyz(m, cube));
 	fade = ext3(m, GLSL_SMOOTH_STEP, m->t_float, constant_float(m, RT_REFLECTION_DISTANCE * RT_REFLECTION_FADE),
 		constant_float(m, RT_REFLECTION_DISTANCE), t);
 	color = ext3(m, GLSL_F_MIX, m->t_v3, color, xyz(m, cube), splat(m, 3, fade));
@@ -10735,16 +10716,22 @@ program's (no light reaches it). Where the grid is not made yet (its 1x1
 stand-in: not live), the classic light, from the same two runs. A program
 not affine in its light (xgpu_vulkan_stream.c says so, with its words) is
 run once with the grid's light as its light input. The framebuffer blend
-stays the draw's own (R5). As GLSL:
+stays the draw's own (R5). A draw the game left unlit for the grid
+(xgpu_spirv_options' lt_lit_colour: a particle, a detail object) has its
+own colour in v0's rgb, with no light in it: f1 is run at that colour (the
+light the game assumes, white, by it), and the substituted light of a
+program not affine in it is that colour by the grid's (in Halo's gamma, as
+the classic light multiplied it in). As GLSL:
 
-E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = 1, lightmap = 0);
+E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = lit_colour ? v0.rgb : 1, lightmap = 0);
 rgb = live ? pow(pow(max(f0, 0), 2.2) + pow(max(f1 - f0, 0), 2.2) * max(E, 0), 1 / 2.2)
-           : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
+           : lit_colour ? f1 : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
 static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine)
 {
 	static const unsigned int rgb_a[4] = { 4, 5, 6, 3 };
 	unsigned int v0 = state->v0, v1 = state->v1, t[4], r0 = state->r0, r1 = state->r1;
 	unsigned int normal = 0, live, light, f0, f1, reflectance, lit, classic;
+	BOOL colour = state->options->lt_lit_colour;
 
 	if (state->in_world_normal)
 	{
@@ -10757,8 +10744,12 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	memcpy(t, state->t, sizeof(t));
 	if (!affine)
 	{
-		state->v0 = shuffle(m, 4, v0, select_n(m, 3, live, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
-			constant_splat(m, 3, 1.0f / 2.2f)), xyz(m, v0)), rgb_a);
+		unsigned int substituted = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
+			constant_splat(m, 3, 1.0f / 2.2f));
+
+		if (colour)
+			substituted = fmul(m, 3, xyz(m, v0), substituted);
+		state->v0 = shuffle(m, 4, v0, select_n(m, 3, live, substituted, xyz(m, v0)), rgb_a);
 		f1 = combiners(m, state);
 		state->v0 = v0;
 		if (lt_grid_view())
@@ -10767,7 +10758,7 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	}
 	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 0.0f), rgb_a);
 	f0 = combiners(m, state);
-	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 1.0f), rgb_a);
+	state->v0 = colour ? v0 : shuffle(m, 4, v0, constant_splat(m, 3, 1.0f), rgb_a);
 	state->v1 = v1;
 	memcpy(state->t, t, sizeof(t));
 	state->r0 = r0;
@@ -10782,20 +10773,18 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	lit = ext2(m, GLSL_POW, m->t_v3, fadd(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, f0), 0.0f),
 		constant_splat(m, 3, 2.2f)), fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, reflectance, 0.0f),
 		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, light, 0.0f))), constant_splat(m, 3, 1.0f / 2.2f));
-	classic = fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
+	classic = colour ? xyz(m, f1) : fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
 	return vec4_of(m, select_n(m, 3, live, lit, classic), extract(m, f1, 3));
 }
 
 /* whether a reflection's texel is HALO_LT_E1's pass's: the structure's
 (the pre-pass's surfaces, whose guides the pass traced from, glossy at
 their roughness and denoised). The level's glass and water are not in the
-pre-pass, nor every model (characters: their pixels' guides can be the
-surfaces behind them): a model traces its own mirror ray as
-display.rt_reflections does (lt_reflection_inline; its roughness map past
-RT_REFLECTION_ROUGHEST keeps its cube map) and takes the lights' shine
-(lt_ggx) on top; the water keeps its cube map; glass reads its own mirror
-ray's, traced by the pass's kernel from the glass's own surface just before
-it is drawn (lt_glass) */
+pre-pass, nor every model's draw (a blended pass: its pixel can be the
+surface behind it): such a model, and glass, read their own mirror ray's,
+traced by the pass's kernel from their own surface just before they are
+drawn (lt_glass), the model taking the lights' shine (lt_ggx) on top; the
+water keeps its cube map */
 static BOOL lt_reflection_traced(const struct pixel_state *state)
 {
 	return state->rt_reflection && (state->program->rt_reflection == XGPU_RT_REFLECTION_STRUCTURE ||
@@ -10818,37 +10807,51 @@ static BOOL lt_reflection_pass_model(const struct pixel_state *state)
 		!state->lt_forward && state->rt_bounce && state->frag_coord;
 }
 
-/* whether a reflection's texel is display.rt_reflections' own mirror ray
-(rt_reflection_texel): without the pass, every tagged draw's; with it, a
-model's alone: not the structure's (the pass's), nor the level's glass and
-water (transparent passes laid over the structure, b30's shore and a10's
-floors among them), whose cube maps keep the dynamic lights' glints the
-game draws over them (a hit's light is the lightmap's alone: the plasma's
-glow on b30's shore went with it) */
-static BOOL lt_reflection_inline(const struct pixel_state *state)
+/* (xgpu_spirv.h) a model's draw the pre-pass drew, as its shader finds it
+(lt_reflection_pass_model): the occlusion sampled with the dynamic lights,
+whose pixel shader then declares display.rt_bounce's binding and its
+fragment's place */
+BOOL xgpu_spirv_lt_reflection_pass_model(const struct xgpu_pixel_program *program)
 {
-	if (!state->rt_reflection)
-		return FALSE;
-	if (!lt_e1_on())
-		return state->program->rt_reflection != XGPU_RT_REFLECTION_GLASS;
-	return state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state);
+	int occlusion_light = (program->ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) ?
+		XGPU_AMBIENT_OCCLUSION_LIGHT_OF(program->ambient_occlusion) : XGPU_AMBIENT_OCCLUSION_LIGHT_NONE;
+
+	return occlusion_light != XGPU_AMBIENT_OCCLUSION_LIGHT_NONE &&
+		!(program->ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS) &&
+		(program->ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD_SAMPLED) && program->dynamic_lights;
 }
 
-/* whether a reflection is forward glass's own (xgpu.h's
-XGPU_RT_REFLECTION_GLASS; the level's glass of a recording made before that
-class, MIRROR, the same with the pass on): its texel its own mirror ray's,
-which the pass's kernel traced from the glass's own surface (its layer's
-variant, glass_layer_words) just before it is drawn
+/* whether a reflection's texel is display.rt_reflections' own mirror ray
+(rt_reflection_texel), its hit lit by the hit's lightmap: without the pass,
+every tagged draw's but glass's; with it, none (nothing reads the lightmap
+with the pass on: a model the pre-pass did not draw traces its own mirror
+ray as glass does, lt_glass) */
+static BOOL lt_reflection_inline(const struct pixel_state *state)
+{
+	if (!state->rt_reflection || lt_e1_on())
+		return FALSE;
+	return state->program->rt_reflection != XGPU_RT_REFLECTION_GLASS;
+}
+
+/* whether a reflection is its own mirror ray's with the pass on: forward
+glass's (xgpu.h's XGPU_RT_REFLECTION_GLASS; the level's glass of a
+recording made before that class, MIRROR, the same), and a model's the
+pre-pass did not draw (its blended passes, whose pixel can be the surface
+behind it, so the pass's reflection there is not its own): its texel the
+ray the pass's kernel traced from its own surface (its layer's variant,
+glass_layer_words) just before it is drawn
 (port/linux/vulkan/xgpu_vulkan_stream.c's glass_trace, lt/indirect.glsl's
-GLASS): a perfect mirror, roughness 0, as shader_transparent_glass has no
-highlight; its strength and Fresnel the game's combiners after it, by the
-tag's perpendicular and parallel colours, as classic. Not its layer's own
-variant, which reads none */
+GLASS), its hit lit as the opaque reflections' hits are: a perfect mirror,
+roughness 0, as shader_transparent_glass has no highlight; its strength and
+Fresnel the game's combiners after it, by the tag's perpendicular and
+parallel colours, as classic. Not its layer's own variant, which reads
+none */
 static BOOL lt_glass(const struct pixel_state *state)
 {
 	return lt_e1_on() && state->rt_reflection && !state->options->glass_layer &&
 		(state->program->rt_reflection == XGPU_RT_REFLECTION_GLASS ||
-		state->program->rt_reflection == XGPU_RT_REFLECTION_MIRROR);
+		state->program->rt_reflection == XGPU_RT_REFLECTION_MIRROR ||
+		(state->program->rt_reflection == XGPU_RT_REFLECTION_MODEL && !lt_reflection_pass_model(state)));
 }
 
 /* forward glass's own reflections' image (the occlusion set's

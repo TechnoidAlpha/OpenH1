@@ -121,7 +121,7 @@ struct xgpu_manifest_context
 {
 	uint8_t lights, world_found, multisampled, screen_colour;
 	uint8_t lights_present, environment, hdr_category, hdr_view;
-	uint16_t hdr_kind;
+	uint32_t hdr_kind;
 	uint8_t world, found;
 	/* the effect's group can be soft (display.soft_particles: d3d8_device.c's
 	soft_effect_key, on a flat screen; 2 a first-person weapon's over its
@@ -207,7 +207,7 @@ struct xgpu_draw_facts
 	lightmap), filtered linearly where the front end knows its filter */
 	int smooth_lightmaps, lightmap_stage;
 	/* the ray-traced lighting's light grid lights it (xgpu_draw_lt_grid,
-	with the pass on) */
+	with the pass on: 1, or XGPU_LT_GRID_LIT) */
 	int lt_grid;
 };
 
@@ -242,7 +242,10 @@ xgpu_hdr.h's HALO_HDR_KIND_*) is lit by the ray-traced lighting's light grid
 (xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID) where the pass is on: a transparent
 that reflects light (alpha blended over what is behind it: its blend
 enabled, its factors xgpu_backend.h's), not an emitter, a filter, a
-reflection or the first-person weapon's */
+reflection or the first-person weapon's: 1; and a draw the game left
+unlit for it (HALO_HDR_KIND_LIT), whatever its blend and category:
+XGPU_LT_GRID_LIT (xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID_LIT); else 0 */
+#define XGPU_LT_GRID_LIT 2
 int xgpu_draw_lt_grid(int blend, int source, int destination, int operation, int category, int view, int kind);
 
 /* the settings a manifest's draw is derived under: the targets' samples (1,
