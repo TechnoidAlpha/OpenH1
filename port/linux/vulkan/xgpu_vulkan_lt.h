@@ -60,6 +60,8 @@ lightmap, the view where it sees the sky), for the camera's contrast
 (xgpu_hdr.h's XGPU_HDR_MODE_CAMERA). Not a level lit by its solved light
 sources alone (port/assets/emitters): those are fitted to the bake's own
 light, which the contrast would bend a second time */
+/* the lean light transport's kernels in effect (HALO_LT_LEAN=1) */
+int xgpu_vulkan_lt_lean(void);
 int xgpu_vulkan_lt_live(void);
 /* the pre-pass's twins' guides (xgpu_spirv.h's C1), which the pass reads
 for the shaded normal */

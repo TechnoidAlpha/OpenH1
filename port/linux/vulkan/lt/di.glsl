@@ -1488,6 +1488,13 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
         f *= di_footprint(row, p, n, wide);
         if (k < 2 && !(dot(f, f) > 0.0))
             continue;
+#ifdef LEAN_HIT
+        // (the lean light transport: a term of the hit's one shadow ray, the caller's one_begin and one_end
+        // (lt/indirect.glsl's hit_layers))
+        one_add(k >= 2 ? f / density : f * w, di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner,
+            di_ray_carrier, di_ray_mask, k == 0 ? 0 : 1, random(h));
+        continue;
+#endif
         vec3 seen = di_through();
         vec3 add = k >= 2 ? f * seen / density : f * seen * w;
         if (k == 0)

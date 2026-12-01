@@ -24,6 +24,14 @@
 #include "gradient_pixel.glsl"
 #include "hash.glsl"
 
+// the lean light transport (LT_LEAN: HALO_LT_LEAN=1's kernels, ~/dev/rt2-speed-architecture.md): a secondary hit's
+// direct light one shadow ray for all its lights (one_*: the radiance cache's update paths and the light grid), and the
+// narrow suns in the cache's lit layers, so that no bounce or reflection hit traces them
+#ifdef LT_LEAN
+#define LEAN_HIT
+#define LEAN_NARROW
+#endif
+
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
 #define HIT_MESHES 4096u
@@ -747,6 +755,77 @@ vec2 stratified(ivec2 pixel, float salt)
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
     vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+}
+
+// ---------- one shadow ray a shading point (the lean light transport's hits, LT_LEAN: ~/dev/rt2-speed-architecture.md)
+// A point's direct light is a sum of estimates, each an unshadowed light e_k (its sample's f W, a sun's unblocked
+// irradiance, ...) times the visibility V_k of its own ray. One of them is chosen, with chance P_k = lum(e_k) / sum
+// lum(e_j) (one-sample MIS over the sum's terms, Veach 1997: any chance that is not 0 where the term is not), its ray
+// traced, and the estimate is e_k V_k / P_k: unbiased for the whole sum (its expectation sum_k P_k e_k V_k / P_k),
+// whatever the chances, as no chance depends on a visibility. Where every term is seen, its luminance is exact
+// (lum(e_k) / P_k = sum lum(e_j)): only the terms' colours and their shadows are left as noise. A term with no ray
+// (t 0: a light touching the receiver) is added as it is. A layer (0, 1, 2) keeps the radiance cache's static,
+// dynamic and narrow suns' light apart: the chosen term's light goes to its own layer.
+vec3 one_known[3];
+vec3 one_e;
+float one_total, one_w;
+vec3 one_origin, one_d;
+float one_t;
+int one_receiver, one_layer;
+uint one_owner, one_carrier, one_mask;
+
+void one_begin()
+{
+    one_known[0] = one_known[1] = one_known[2] = one_e = vec3(0.0);
+    one_total = one_w = 0.0;
+    one_layer = -1;
+}
+
+void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uint carrier, uint mask, int layer,
+    float u)
+{
+    if (!(dot(e, e) > 0.0) || any(isinf(e)) || any(isnan(e)))
+        return;
+    if (!(t > 0.0))
+    {
+        one_known[layer] += e;
+        return;
+    }
+    float w = luminance_of(e);
+    if (!(w > 0.0))
+        return;
+    one_total += w;
+    if (u * one_total < w)
+    {
+        one_e = e;
+        one_w = w;
+        one_origin = origin;
+        one_d = d;
+        one_t = t;
+        one_receiver = receiver;
+        one_owner = owner;
+        one_carrier = carrier;
+        one_mask = mask;
+        one_layer = layer;
+    }
+}
+
+// the chosen term's light (its ray traced), into its layer; the known terms with it
+void one_end(out vec3 layer0, out vec3 layer1, out vec3 layer2)
+{
+    layer0 = one_known[0];
+    layer1 = one_known[1];
+    layer2 = one_known[2];
+    if (one_layer < 0 || !(one_w > 0.0))
+        return;
+    vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask);
+    vec3 e = one_e * (one_total / one_w) * seen;
+    if (one_layer == 0)
+        layer0 += e;
+    else if (one_layer == 1)
+        layer1 += e;
+    else
+        layer2 += e;
 }
 
 // the cell's lights (the grid's mask about p: xgpu.h's dynamic lights' cells; the shadow rays stand in for the
