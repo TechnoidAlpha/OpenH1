@@ -171,6 +171,7 @@
 		<section key="section_5" title="SCORING"/>
 		<row key="scoring" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
 		<row key="score_popups" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
+		<row key="score_corner" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
 	</screen>
 	<screen name="goat/system" kind="goat" tab="SYSTEM">
 		<section key="section_0" title="PLAYER"/>

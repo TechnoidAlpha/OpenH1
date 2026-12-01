@@ -25,6 +25,17 @@ only reads campaign_score.h and draws). Arcade style but quiet:
   total and the badge, small at the right under the shield's meter, for
   SCORE_SUMMARY_COMPACT_MILLISECONDS, so that it covers none of its
   fighting.
+- The score corner (display.score_corner, each player profile's own): at
+  the HUD's bottom right, as a multiplayer HUD shows the scores, the view's
+  player's score (YOU) and, under it, the other player's that matters (the
+  leader, or the next when the view's player leads; none solo), each over a
+  thin bar, the leader's full and the other's its share. Drawn with the
+  HUD's own parts: the HUD's digits (the ammo counter's and the campaign
+  timer's) in the timer's colour, the HUD's font for the labels, placed by
+  the HUD's bottom right anchor (the safe area, a wide screen and each
+  split-screen view's window), over the mission's timer when it shows. A
+  score that rises counts up, brighter until it gets there. hud.c draws it
+  with the HUD (none with it hidden, in a cutscene, or under the scoreboard).
 - For the scoreboard (game_engine.c) and the Spartan link (spartan_link.c):
   the score shown, a player's entry, a number's thousands, and a player's
   latest groups (the link's feed of a teammate's events).
@@ -42,7 +53,11 @@ touched.
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "game/players.h"
+#include "interface/hud.h"
+#include "interface/hud_definitions.h"
+#include "interface/hud_draw.h"
 #include "interface/hud_messaging.h"
+#include "interface/interface.h"
 #include "bitmaps/bitmaps.h"
 #include "rasterizer/rasterizer.h"
 #include "render/render.h"
@@ -1008,6 +1023,283 @@ static void score_summary_update(
 	csstrncpy(score_hud.drawn_level, level, sizeof(score_hud.drawn_level) - 1);
 }
 
+/* ---------- the score corner: the HUD's own scores at the bottom right */
+
+/* (hud_draw.c's number element, as each HUD file that draws the HUD's
+digits keeps a copy: royale_hud.c's) */
+struct score_corner_number_element
+{
+	struct hud_placement_definition placement;
+	struct hud_color_definition colors;
+	char digits;
+	byte number_flags;
+	char fractional_digits;
+	byte pad;
+	long unused[3];
+};
+
+/* the HUD's digits' own tag ('hud#', hud_messaging.c's) */
+struct score_corner_digits
+{
+	struct tag_reference number_bitmap;
+	char character_width;
+	char screen_width;
+	char x_offset;
+	char y_offset;
+	char decimal_point_width;
+	char colon_width;
+	short pad;
+	long unused[19];
+};
+
+enum
+{
+	/* hud_draw.c's _hud_number_show_all_leading_zeros_bit */
+	SCORE_CORNER_LEADING_ZEROS = 1 << 0,
+	/* a score that rises is counted up to over this long (eased out) */
+	SCORE_CORNER_COUNT_MILLISECONDS = 700,
+};
+
+/* the corner's layout, in the HUD's units from the window's bottom right
+(the match clock's, hud.c's hud_draw_match_timer: the corner sits over it
+when it shows): the right margin and the bottom, the gap over the clock,
+the bar's length, height and gap under the digits, the rows' gap, and the
+label's gap from the digits */
+#define SCORE_CORNER_RIGHT 8
+#define SCORE_CORNER_BOTTOM 14
+#define SCORE_CORNER_CLOCK_GAP 6
+#define SCORE_CORNER_BAR_LENGTH 96.0f
+#define SCORE_CORNER_BAR_HEIGHT 2.0f
+#define SCORE_CORNER_BAR_GAP 2.0f
+#define SCORE_CORNER_ROW_GAP 5.0f
+#define SCORE_CORNER_LABEL_GAP 6.0f
+
+/* each player slot's number as the corner counts it: from, to, since */
+static struct
+{
+	long from[CAMPAIGN_SCORE_MAX_PLAYERS];
+	long to[CAMPAIGN_SCORE_MAX_PLAYERS];
+	unsigned long since[CAMPAIGN_SCORE_MAX_PLAYERS];
+	boolean known[CAMPAIGN_SCORE_MAX_PLAYERS];
+} score_corner = { 0 };
+
+static struct score_corner_digits const *score_corner_digits(
+	void)
+{
+	long index = interface_get_tag_index(_interface_hud_digits);
+
+	return index != NONE ? (struct score_corner_digits const *)tag_get('hud#', index) : NULL;
+}
+
+/* the number a slot shows now: its score, counted up to when it rises; a
+fall (a death's, a checkpoint's revert, a new level's) shown at once;
+counting whether it is still on its way */
+static long score_corner_counted(
+	short slot,
+	long score,
+	unsigned long now,
+	boolean *counting)
+{
+	real t;
+
+	*counting = FALSE;
+	if (!score_corner.known[slot] || score < score_corner.to[slot])
+	{
+		score_corner.known[slot] = TRUE;
+		score_corner.from[slot] = score_corner.to[slot] = score;
+		score_corner.since[slot] = now;
+		return score;
+	}
+	if (score != score_corner.to[slot])
+	{
+		/* (from where the count is, when points land mid-count) */
+		boolean unused;
+
+		score_corner.from[slot] = score_corner_counted(slot, score_corner.to[slot], now, &unused);
+		score_corner.to[slot] = score;
+		score_corner.since[slot] = now;
+	}
+	t = (real)(now - score_corner.since[slot]) / SCORE_CORNER_COUNT_MILLISECONDS;
+	if (t >= 1.0f)
+		return score;
+	*counting = TRUE;
+	t = 1.0f - (1.0f - t) * (1.0f - t);
+	return score_corner.from[slot] + (long)((score - score_corner.from[slot]) * t);
+}
+
+/* a number's width in digits, its sign one */
+static short score_corner_digit_count(
+	long value)
+{
+	short count = value < 0 ? 2 : 1;
+
+	for (value = value < 0 ? -value : value; value >= 10; value /= 10)
+		count++;
+	return count;
+}
+
+/* a number in the HUD's digits (hud_draw_numbers, as the ammo counter's
+and the campaign timer's), its bottom right at the bottom right anchor's
+x, y in the HUD's units. The digits' drawing takes a short, so a score of a
+thousand or more is drawn as its last three digits (leading zeros) and its
+thousands left of them, which read as one number */
+static void score_corner_number(
+	short local_player_index,
+	short x,
+	short y,
+	long value,
+	pixel32 color,
+	real digit_width)
+{
+	struct hud_absolute_placement_definition placement;
+	struct score_corner_number_element number;
+	long magnitude = value < 0 ? -value : value;
+
+	csmemset(&placement, 0, sizeof(placement));
+	csmemset(&number, 0, sizeof(number));
+	placement.corner = _hud_anchor_bottom_right;
+	number.placement.offset.x = x;
+	number.placement.offset.y = y;
+	number.placement.scale.i = 1.0f;
+	number.placement.scale.j = 1.0f;
+	number.colors.color = color;
+	number.number_flags = SCORE_CORNER_LEADING_ZEROS;
+	if (magnitude >= 1000)
+	{
+		long thousands = MIN(magnitude / 1000, 32767);
+
+		number.digits = 3;
+		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
+			(short)(magnitude % 1000), NONE, 0, 0, 1.0f);
+		number.placement.offset.x = (short)(x + 3 * digit_width + 0.5f);
+		number.digits = (char)score_corner_digit_count(thousands);
+		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
+			(short)(value < 0 ? -thousands : thousands), NONE, 0, 0, 1.0f);
+	}
+	else
+	{
+		number.digits = (char)score_corner_digit_count(magnitude);
+		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
+			(short)value, NONE, 0, 0, 1.0f);
+	}
+}
+
+/* where the bottom right anchor's x, y lands in the view (as the digits
+are placed: the HUD's window, which the safe area, a wide screen and a
+split screen set) */
+static point2d score_corner_point(
+	short local_player_index,
+	short x,
+	short y)
+{
+	struct hud_absolute_placement_definition placement;
+	struct hud_placement_definition offset;
+	point2d point;
+
+	csmemset(&placement, 0, sizeof(placement));
+	csmemset(&offset, 0, sizeof(offset));
+	placement.corner = _hud_anchor_bottom_right;
+	offset.offset.x = x;
+	offset.offset.y = y;
+	offset.scale.i = offset.scale.j = 1.0f;
+	hud_calculate_point(local_player_index, &placement, &offset, NULL, FALSE, 0.0f, &point);
+	return point;
+}
+
+/* a HUD colour lifted toward white by paler, its alpha times alpha */
+static pixel32 score_corner_color(
+	pixel32 color,
+	real paler,
+	real alpha)
+{
+	long channel[3];
+	long index;
+	long color_alpha = (long)((color >> 24) ? (color >> 24) : 255);
+
+	for (index = 0; index < 3; index++)
+	{
+		long value = (long)((color >> (16 - 8 * index)) & 0xFF);
+
+		channel[index] = value + (long)((255 - value) * paler + 0.5f);
+	}
+	color_alpha = (long)(color_alpha * PIN(alpha, 0.0f, 1.0f) + 0.5f);
+	return ((pixel32)color_alpha << 24) | ((pixel32)channel[0] << 16) | ((pixel32)channel[1] << 8) |
+		(pixel32)channel[2];
+}
+
+/* a row: the number (the HUD's digits, in the campaign timer's colour), its
+label left of it (the HUD's font), and under them the bar, fill of its
+length filled; the bar's bottom at the anchor's y */
+static void score_corner_row(
+	short local_player_index,
+	short y,
+	wchar_t const *label,
+	long value,
+	boolean counting,
+	real fill,
+	real digit_width,
+	real digit_height,
+	real alpha)
+{
+	pixel32 digits = hud_globals ? hud_globals->timer_definition.color.color : 0xFFFFFFFFUL;
+	short digits_y = (short)(y + SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP);
+	point2d right = score_corner_point(local_player_index, SCORE_CORNER_RIGHT, y);
+	point2d number_right = score_corner_point(local_player_index, SCORE_CORNER_RIGHT, digits_y);
+	real line = score_line_height();
+	long font_index = hud_get_font_index();
+	rectangle2d bar;
+	short filled;
+
+	/* (brighter while it counts up, as the points land) */
+	score_corner_number(local_player_index, SCORE_CORNER_RIGHT, digits_y, value,
+		score_corner_color(digits, counting ? 0.55f : 0.0f, alpha), digit_width);
+	if (label[0] && font_index != NONE)
+	{
+		real_argb_color text_color;
+		rectangle2d bounds;
+
+		score_color(&text_color, 0.35f, 0.8f * alpha);
+		bounds.x1 = (short)(number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP);
+		bounds.x0 = (short)(bounds.x1 - 200);
+		bounds.y0 = (short)(number_right.y - digit_height + (digit_height - line) * 0.5f);
+		bounds.y1 = (short)(bounds.y0 + line);
+		/* (right justified: 1) */
+		draw_string_set_draw_mode(font_index, NONE, 1, 0, &text_color);
+		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, label);
+	}
+	/* (the bar: its track faint, its fill in the digits' colour) */
+	bar.x1 = right.x;
+	bar.x0 = (short)(right.x - SCORE_CORNER_BAR_LENGTH);
+	bar.y1 = right.y;
+	bar.y0 = (short)(right.y - SCORE_CORNER_BAR_HEIGHT);
+	draw_quad(&bar, score_corner_color(digits, 0.0f, 0.25f * alpha));
+	filled = (short)(SCORE_CORNER_BAR_LENGTH * PIN(fill, 0.0f, 1.0f) + 0.5f);
+	if (filled > 0)
+	{
+		bar.x0 = (short)(bar.x1 - filled);
+		draw_quad(&bar, score_corner_color(digits, 0.0f, 0.9f * alpha));
+	}
+}
+
+/* the other player the corner shows beside the view's own, as
+multiplayer's does: the leader, or the next if the view's player leads;
+NONE for none (solo) */
+static short score_corner_other(
+	struct campaign_score_state const *state,
+	short self_slot)
+{
+	short ranked[CAMPAIGN_SCORE_MAX_PLAYERS];
+	short count = score_ranked(state, ranked, NUMBEROF(ranked));
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (ranked[index] != self_slot)
+			return ranked[index];
+	}
+	return NONE;
+}
+
 /* ---------- public code */
 
 boolean campaign_score_hud_active(
@@ -1120,4 +1412,93 @@ void campaign_score_hud_draw(
 	score_summary_update();
 	score_draw_popup(local_player_index);
 	score_draw_summary(local_player_index);
+}
+
+void campaign_score_hud_draw_corner(
+	short local_player_index,
+	boolean over_clock)
+{
+	struct campaign_score_state const *state;
+	struct score_corner_digits const *digits;
+	struct bitmap_data const *bitmap = NULL;
+	real_rectangle2d const *clip = NULL;
+	long self;
+	short self_slot;
+	short other_slot;
+	short rows[2];
+	short row_count = 0;
+	short row;
+	long shown[2];
+	boolean counting[2];
+	long leader = 0;
+	real digit_width = 8.0f;
+	real digit_height = 12.0f;
+	real alpha;
+	real row_height;
+	short bottom;
+	unsigned long now = score_hud_now();
+
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS || !campaign_score_hud_active() ||
+		score_cutscene() || !config_player_boolean(local_player_index, "display.score_corner"))
+	{
+		return;
+	}
+	self = local_player_get_player_index(local_player_index);
+	if (self == NONE || DATUM_INDEX_TO_ABSOLUTE_INDEX(self) >= CAMPAIGN_SCORE_MAX_PLAYERS)
+		return;
+	/* (fading out as the scoreboard, which has the scores, fades in, as the
+	motion tracker does) */
+	alpha = 1.0f - game_engine_scoreboard_alpha(local_player_index);
+	if (alpha <= 0.0f)
+		return;
+	state = campaign_score_hud_state();
+	self_slot = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(self);
+	other_slot = score_corner_other(state, self_slot);
+	/* (the view's own first, on top) */
+	rows[row_count++] = self_slot;
+	if (other_slot != NONE)
+		rows[row_count++] = other_slot;
+	for (row = 0; row < row_count; row++)
+	{
+		long score = rows[row] < state->player_count ? state->players[rows[row]].score : 0;
+
+		shown[row] = score_corner_counted(rows[row], score, now, &counting[row]);
+		leader = MAX(leader, shown[row]);
+	}
+	digits = score_corner_digits();
+	if (digits)
+	{
+		digit_width = (real)MAX(digits->screen_width, 4);
+		hud_retrieve_bitmap_and_bounding_rect(digits->number_bitmap.index, 0, 0, &bitmap, &clip);
+		if (bitmap && clip)
+			digit_height = MAX(bitmap->height * (clip->y1 - clip->y0), 6.0f);
+	}
+	row_height = SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP + MAX(digit_height, score_line_height()) +
+		SCORE_CORNER_ROW_GAP;
+	bottom = SCORE_CORNER_BOTTOM;
+	if (over_clock)
+		bottom = (short)(bottom + score_line_height() + SCORE_CORNER_CLOCK_GAP);
+	for (row = 0; row < row_count; row++)
+	{
+		wchar_t label[16];
+		short y = (short)(bottom + (row_count - 1 - row) * row_height + 0.5f);
+
+		if (rows[row] == self_slot)
+			usnprintf(label, NUMBEROF(label), L"YOU");
+		else
+		{
+			struct player_datum *player = score_player_at(rows[row], NULL);
+			short index;
+
+			for (index = 0; player && index < (short)NUMBEROF(player->name) && index < (short)NUMBEROF(label) - 1 &&
+				player->name[index]; index++)
+			{
+				label[index] = player->name[index];
+			}
+			label[index] = 0;
+		}
+		/* (the leader's bar full, the other's its share of the leader's) */
+		score_corner_row(local_player_index, y, label, shown[row], counting[row],
+			leader > 0 ? (real)shown[row] / (real)leader : 0.0f, digit_width, digit_height, alpha);
+	}
 }

@@ -119,6 +119,7 @@ symbols in this file:
 #include "basic_training.h" /* port: port/linux/game/basic_training.c */
 #include "halo_keyboard.h" /* port: port/linux/src/xinput_sdl.c */
 #include "input_display.h" /* port: port/linux/game/input_display.c */
+#include "campaign_score_hud.h" /* port: port/linux/game/campaign_score_hud.c */
 #include "practice.h" /* port: port/linux/game/practice.c */
 #include "text/font_group.h"
 #include "text/text_group.h"
@@ -1787,6 +1788,10 @@ void hud_draw_screen(
 		/* port: the match clock, in multiplayer; the mission's timer in the
 		campaign and co-op */
 		hud_draw_match_timer();
+		/* port: campaign scoring's score corner (display.score_corner), with
+		the HUD, over the timer when it shows */
+		if (hud_shown() && !cinematic_in_progress())
+			campaign_score_hud_draw_corner(render.local_player_index, hud_match_timer_shown());
 		/* port: the player's input (display.input_display), hidden with the
 		HUD and in a cinematic */
 		if (hud_shown() && !cinematic_in_progress())

@@ -509,6 +509,11 @@ static const struct config_setting config_settings[] =
 		"grouped (one \"+150 Triple Kill\"), small at the view's right for a\n"
 		"moment (campaign_score_hud.c); false: none, the scoreboard still has the\n"
 		"scores. Each player profile's own.", _scope_player },
+	{ "display.score_corner", _config_boolean, "true", "HALO_SCORE_CORNER", _environment_value, _platform_all,
+		"Campaign scoring's score corner (campaign.scoring): at the HUD's bottom\n"
+		"right, as a multiplayer HUD shows scores, your score and the leader's\n"
+		"(or the next's, if you lead) over bars, counting up as points land\n"
+		"(campaign_score_hud.c); false: none. Each player profile's own.", _scope_player },
 	{ "display.spartan_link_shown", _config_boolean, "false", "HALO_SPARTAN_LINK_SHOWN", _environment_value, _platform_all,
 		"Whether the Spartan link is shown (display.spartan_link): the key\n"
 		"turns it on and off and it stays so from game to game, each player\n"

@@ -2221,6 +2221,9 @@ PAGES = {
             ("SCORE POP-UPS", "display.score_popups", ON_OFF,
              "The small points that come up at the right of the screen as you score, such as "
              "+150 Triple Kill. Off hides them; Tab still shows the scores.", None),
+            ("SCORE CORNER", "display.score_corner", ON_OFF,
+             "Your score and the leader's at the bottom right of the HUD, as in multiplayer, counting up as "
+             "you score. Off hides them; Tab still shows the scores.", None),
         ],
     },
     SPARTAN_LINK[0]: {
