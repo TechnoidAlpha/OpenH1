@@ -555,6 +555,10 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 				if (light->object != NONE && light->has_lamp)
 					lt_copy3(out->emitter, light->lamp[0], light->lamp[1], light->lamp[2]);
 			}
+			/* (every other gel, a lamp's, an alarm's turning beams: its cube
+			map itself, in this frame) */
+			else if (light->gel_texture_slot)
+				out->gel_slot = (int)(XGPU_LT_GEL_TEXTURE + light->gel_texture_slot);
 		}
 		else
 			lt_left(out);

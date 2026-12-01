@@ -39,8 +39,11 @@ truth export's lights.json, so the two agree at a tick):
   cutoff cosines (an own light's from its cone's scale and offset); -1 none.
 - gel_slot: the flashlight's slot in the backend's flashlight table (the
   order dynamic_lights.c's dynamic_lights_flashlights gives them); gel_tag
-  its bitmap. A gel light that is not a flashlight (a lamp: models only, the
-  structure lit by the game's own gel pass) has its gel_tag and no slot.
+  its bitmap. A gel light that is not the flashlight (a lamp, an alarm's
+  turning beams) has its gel's cube map's texture slot among the ray-traced
+  scene's plus XGPU_LT_GEL_TEXTURE (world_rt.c's world_rt_gel_slot): the
+  pass projects that cube map in the light's gel frame as the game's gel
+  pass does.
 - suns: the sky the most BSP clusters name (lights.json's "sky"), each of its
   lights: forward toward it (vector3d_from_euler_angles2d, as render_sky.c
   aims its lens flare), its angular diameter, power color x the tag's power
@@ -594,6 +597,7 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 				out->cutoff_cosine = definition->runtime_cosine_cutoff_angle;
 				out->definition_flags = (unsigned int)definition->flags;
 				out->gel_index = (int)definition->gel_map.index;
+				out->gel_texture_slot = world_rt_gel_slot(out->gel_index);
 			}
 		}
 		if (source == XGPU_LT_LIGHT_SOURCE_GAME && light_data)
