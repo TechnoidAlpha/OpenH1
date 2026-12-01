@@ -21,6 +21,9 @@ replay gives way); when the machine's owner starts playing; when its replay or r
 another build, another service); or to make room (at most MOST kept per rig, the least recently used idle one ends). Its socket, state and log are in
 ~/goat-rig/rt2-bench/keep/<key>.*, key = the recording's and the replay's paths and the replay's script (its
 environment) hashed.
+
+A timing request (the replay's cost) is measured with the GPU alone, gpu.lock exclusive for its length, as goat-rig's
+measuring runs are (Kept.measure_alone): its reply says "alone", how long it waited, and any other renderer running.
 """
 
 import base64
@@ -68,6 +71,42 @@ def paths(key):
 
 def owner_playing():
     return subprocess.run(["pgrep", "-f", OWNER_GAME], capture_output=True).returncode == 0
+
+
+def other_renderers(own):
+    """the game's or a replay's processes on the rig other than own's (the kept replay's process) and its children:
+    "pid command" each (a renderer beside a timing run, whether or not it took the GPU lock)"""
+    parents = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            parents[int(name)] = int(fields[1])
+        except (OSError, IndexError, ValueError):
+            continue
+    mine = set()
+    for pid in parents:
+        at = pid
+        while at > 1 and own is not None:
+            if at == own:
+                mine.add(pid)
+                break
+            at = parents.get(at, 0)
+    others = []
+    for pid in parents:
+        if pid in mine:
+            continue
+        try:
+            program = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                command = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if program in ("halo_replay", "openh1", "halo"):
+            others.append(f"{pid} {command[:160]}")
+    return others
 
 
 def wanted_now():
@@ -255,6 +294,38 @@ class Kept:
                         self.state["applied"][k] = v
         return reply
 
+    def measure_alone(self, line):
+        """a timing request (the replay's cost): measured with the GPU alone, as goat-rig's measuring runs are
+        (gpu.lock exclusive), not under the picture runs' shared lock the kept replay otherwise holds: up to two
+        other picture runs drew on the GPU beside a cost, and their work landed in its Vulkan timestamps (a b30
+        reservoir pass read 24.6 ms for 5.4, every kernel set alike, for as long as it went on). The shared lock is
+        let go first and taken back after (two kept replays waiting to measure never hold it while they wait); idle
+        kept replays give way to the waiter as to any measuring run. The reply says so: "alone" true, the seconds it
+        waited, and any other renderer on the rig not under the lock (the owner's game, a run without goat-rig)
+        in "others", which makes "alone" false"""
+        gpu = self.locks[0] if self.locks else None
+        waited = time.time()
+        if gpu is not None:
+            fcntl.flock(gpu, fcntl.LOCK_UN)
+            fcntl.flock(gpu, fcntl.LOCK_EX)
+        waited = time.time() - waited
+        try:
+            others = other_renderers(self.process.pid if self.process else None)
+            reply = self.forward(line)
+        finally:
+            if gpu is not None:
+                fcntl.flock(gpu, fcntl.LOCK_SH)
+        if reply is None:
+            return None
+        try:
+            answer = json.loads(reply)
+        except ValueError:
+            return reply
+        answer["alone"] = gpu is not None and not others
+        answer["alone_waited_s"] = round(waited, 1)
+        answer["others"] = others
+        return json.dumps(answer)
+
     def stop(self, why):
         self.ending = why
 
@@ -287,7 +358,10 @@ class Kept:
                     stream.flush()
                     self.stop(request.get("why") or "asked to end by the run that joined it")
                     return
-                reply = self.forward(line)
+                if cmd == "cost":
+                    reply = self.measure_alone(line)
+                else:
+                    reply = self.forward(line)
                 if reply is None:
                     why = self.no_room or "its replay stopped (see keep/" + self.key + ".log)"
                     stream.write(json.dumps({"ok": False, "error": "the kept replay stopped: " + why}) + "\n")
