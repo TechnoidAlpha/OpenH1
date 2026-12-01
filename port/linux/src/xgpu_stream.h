@@ -1984,6 +1984,12 @@ sends the whole list only when it changes otherwise, and nothing on a frame
 where nothing moved: the scene is built again only then) */
 #define XGPU_WORLD_AO_MESH_INSTANCE_MOVES 9u
 #define XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096u * 4u)
+/* (_GLOWS, id 0) the frame's glows (struct xgpu_world_rt_glow, count of
+them, at most XGPU_WORLD_RT_GLOWS, by their instances' order): each GLOW
+instance's additive material's draw as its object's draw sets it now, the
+light tree's evaluation of that glow's emission (lt/light_tree.glsl's
+tree_glow), sent as they change; a GLOW instance with none lights nothing */
+#define XGPU_WORLD_AO_MESH_GLOWS 10u
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,
@@ -2200,6 +2206,37 @@ struct xgpu_world_rt_pose
 	uint32_t mesh, owner, node_count, key;
 	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 };
+/* a glow (384 bytes, 96 words, read so by lt/light_tree.glsl's tree_glow):
+a transparent generic or chicago shader drawn adding (an object's additive
+part: a Pelican's bay lights, a Banshee's exhaust) as its object's draw
+draws it this frame (rasterizer_xbox_transparent_geometry.c's
+rasterizer_transparent_glow). Its instance (its index in the instances
+record, kind GLOW) and material (struct xgpu_world_rt_material's index);
+the NV2A combiners of shader_transparent_generic_create or _chicago_create
+(the render states' words: PSCombinerCount, its stages' count in the low
+byte, 0x100 the mux by r0's high bit, 0x1000 and 0x10000 each stage its
+own c0 and c1; the final combiner's inputs; each stage's rgb and alpha
+inputs and outputs); its maps' count (1 to 4) and flags (map k's bit k
+point sampled, bit 4 + k its u clamped, bit 8 + k its v clamped); the fade
+its draw's last stage multiplies by (the fade source's function value, 1
+none: a glow seen face on); each stage's c0 and c1 as the draw sets them
+(D3DCOLOR); each map's texture slot (struct xgpu_world_rt_texture's) and its
+coordinates' transform (shader_texture_animation_evaluate's two rows: a
+map's (s, t) = (row 0, row 1) . (u, v, 0, 1) of the mesh's coordinates) */
+#define XGPU_WORLD_RT_GLOWS 1024u
+#define XGPU_WORLD_RT_GLOW_WORDS 96u
+struct xgpu_world_rt_glow
+{
+	uint32_t instance, material;
+	uint32_t combiner_count, final_abcd, final_efg;
+	uint32_t map_count, map_flags;
+	float fade;
+	uint32_t rgb_inputs[8], rgb_outputs[8], alpha_inputs[8], alpha_outputs[8];
+	uint32_t c0[8], c1[8];
+	uint32_t slots[4];
+	float transforms[4][2][4];
+	uint32_t pad[4];
+};
 struct xgpu_stream_world_ao_mesh
 {
 	uint32_t header;
@@ -2232,6 +2269,13 @@ definition's "does not cast shadow", a device's: b30's ring overhead): an
 object to every ray but the pass's sun's, which takes off the lightmap's
 sun only where an object casting a shadow the lightmap lacks blocks it */
 #define XGPU_WORLD_AO_INSTANCE_SHADOWLESS 16u
+/* (with the ray-traced lighting) an object's additive parts (its
+transparent shaders drawn adding: its glow drawn over it), emitters alone:
+every triangle of its mesh the light tree's, lit by its glow (WORLD_AO_MESH
+_GLOWS); its own mask, which no ray takes (each ray's mask is 0x1F or
+less), so nothing meets it: not the eye, nor a shadow, nor the cosine ray
+of the light tree's MIS (lt/light_tree.glsl's tree_cosine_density) */
+#define XGPU_WORLD_AO_INSTANCE_GLOW 32u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
 /* (pad, a rigid object's instance: a skinned one's pad is its pose's
 key) an object whose glow's light is a light of its own, a light
@@ -2283,6 +2327,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);

@@ -114,13 +114,21 @@ entries: xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS, rt_scene_colours) 
 #define RT_INSTANCE_WORDS (2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
 /* (the light tree's model emitters' instances this frame, a copy for each
 scene: RT_EMITTER_SLOT_WORDS a slot of the emitters' list, its instance's
-transform (row-major 3x4), its built instance's id, and a skinned one's
-positions' word in the skinning's output (RT_NOT_BUILT a rigid one's):
-lt/light_tree.glsl's tree_corner, xgpu_vulkan_rt_emitter_slots_at) */
+transform (row-major 3x4), its built instance's id, a skinned one's
+positions' word in the skinning's output (RT_NOT_BUILT a rigid one's), and
+a GLOW instance's glows' first word and count (0 another's):
+lt/light_tree.glsl's tree_corner, tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 #define RT_EMITTER_SLOT_WORDS 16u
 #define RT_EMITTER_SLOTS XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM
 #define RT_HIT_EMITTER_SLOTS (RT_HIT_INSTANCES + RT_SCENES * RT_INSTANCE_WORDS)
-#define RT_HIT_DATA (RT_HIT_EMITTER_SLOTS + RT_SCENES * RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS)
+/* (the frame's glows, a copy each time they are given, RT_EVAL_FRAMES in
+turn (the GPU may still read the last's): xgpu_stream.h's struct
+xgpu_world_rt_glow, by their instances' order; a GLOW instance's slot's
+words 14 and 15 its glows' first word and count, lt/light_tree.glsl's
+tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
+#define RT_GLOW_COPY (XGPU_WORLD_RT_GLOWS * XGPU_WORLD_RT_GLOW_WORDS)
+#define RT_HIT_GLOWS (RT_HIT_EMITTER_SLOTS + RT_SCENES * RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS)
+#define RT_HIT_DATA (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
 #define RT_EMITTER_LISTS 4
@@ -326,6 +334,10 @@ static struct
 	unsigned char hit_materials[XGPU_WORLD_RT_MATERIALS];
 	/* (the animated values' copy this frame's: xgpu_vulkan_rt_material_frame) */
 	uint32_t eval_frame;
+	/* (the glows' copy now, and each given instance's glows in it: their
+	first and count, xgpu_vulkan_rt_glows) */
+	uint32_t glow_copy;
+	uint16_t glow_first[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM], glow_count[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
 	struct xgpu_stream_texture_stage textures[XGPU_WORLD_RT_TEXTURES];
 	/* (each evaluated material's maps' slots, as its record holds them:
 	xgpu_vulkan_rt_material_map) */
@@ -644,6 +656,7 @@ static void rt_meshes_release(void)
 	rt.emitters_signature = 0;
 	memset(rt.emitter_lists, 0, sizeof(rt.emitter_lists));
 	rt.emitter_slot_count = 0;
+	memset(rt.glow_count, 0, sizeof(rt.glow_count));
 	for (id = 0; id < rt.chunk_count; id++)
 		rt_garbage_add(&rt.chunks[id], VK_NULL_HANDLE);
 	memset(rt.chunks, 0, sizeof(rt.chunks));
@@ -1052,6 +1065,42 @@ uint32_t xgpu_vulkan_rt_eval_frame_at(void)
 	return RT_HIT_EVAL_FRAME + rt.eval_frame * XGPU_WORLD_RT_MATERIALS * 8u;
 }
 
+/* the frame's glows (_GLOWS) into the next copy, each given instance's
+noted (its first and count): those in order of their instances, each whole
+(its material, maps and slots in range, its numbers finite); the rest left
+out */
+void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count)
+{
+	uint32_t index, at, kept = 0, last = 0;
+
+	if (!rt.ready || (!rt.hit_words && !rt_hit_room(0)))
+		return;
+	rt.glow_copy = (rt.glow_copy + 1u) % RT_EVAL_FRAMES;
+	at = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY;
+	memset(rt.glow_count, 0, sizeof(rt.glow_count));
+	for (index = 0; glows && index < count && index < XGPU_WORLD_RT_GLOWS; index++)
+	{
+		const struct xgpu_world_rt_glow *glow = &glows[index];
+		const float *numbers = &glow->transforms[0][0][0];
+		int good = glow->instance < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM && glow->instance >= last &&
+			glow->material < XGPU_WORLD_RT_MATERIALS && glow->map_count >= 1u && glow->map_count <= 4u &&
+			isfinite(glow->fade), k;
+
+		for (k = 0; good && k < 4; k++)
+			good = glow->slots[k] < XGPU_WORLD_RT_TEXTURES;
+		for (k = 0; good && k < 32; k++)
+			good = isfinite(numbers[k]);
+		if (!good)
+			break;
+		if (!rt.glow_count[glow->instance])
+			rt.glow_first[glow->instance] = (uint16_t)kept;
+		rt.glow_count[glow->instance]++;
+		rt_hit_write(at + kept * XGPU_WORLD_RT_GLOW_WORDS, glow, XGPU_WORLD_RT_GLOW_WORDS);
+		last = glow->instance;
+		kept++;
+	}
+}
+
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count)
 {
 	uint32_t index;
@@ -1257,8 +1306,8 @@ static uint64_t rt_hash(uint64_t hash, const void *bytes, size_t count)
 }
 
 /* an instance's mesh, where the list can read it (NULL: not): the
-structure's, a rigid object's (its node's mesh) whose glow's light is not a
-light of its own (XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a light fixture lit
+structure's, an object's additive parts' (a GLOW instance's), a rigid
+object's (its node's mesh) whose glow's light is not a light of its own (XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a light fixture lit
 live), and a skinned object's (its pad its key, no such bit: its corners
 the skinning's output this frame, its slot's, lt/light_tree.glsl's
 tree_entry_corner) */
@@ -1268,11 +1317,15 @@ static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instanc
 
 	if (given->mesh >= XGPU_STREAM_WORLD_AO_MESHES)
 		return NULL;
-	if (given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE && given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT)
+	if (given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE && given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT &&
+		given->kind != XGPU_WORLD_AO_INSTANCE_GLOW)
 		return NULL;
 	mesh = rt.meshes[given->mesh];
 	if (!mesh || !mesh->indexed)
 		return NULL;
+	/* (an object's additive parts: a rigid mesh, its glows' alone) */
+	if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+		return mesh->skinned ? NULL : mesh;
 	if (mesh->skinned)
 		return given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && given->pad ? mesh : NULL;
 	return given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT) ? NULL : mesh;
@@ -1282,7 +1335,9 @@ static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instanc
 its corners (the structure's in the world, a model's in its mesh's space),
 mesh, triangle, material, owner (the instance's custom index: 0 the
 structure), slot (a model's instance's among the frame's slots,
-RT_NOT_BUILT the structure's), two spare */
+RT_NOT_BUILT the structure's), whether it is a glow's (a GLOW instance's:
+its emission its glow's, lt/light_tree.glsl's tree_glow, and no cosine ray
+meets it), one spare */
 #define RT_EMITTER_WORDS 16u
 
 /* the list's entries by their material, then their triangle, mesh and owner (the same order every time:
@@ -1353,12 +1408,15 @@ static int rt_emitter_glows(uint32_t given, uint32_t material)
 }
 
 /* whether a triangle's material of a given instance emits: an environment
-shader's with its self-illumination map (the structure), or a model
-material that glows on that object (rt_emitter_glows) */
+shader's with its self-illumination map (the structure), every one of an
+object's additive parts (a GLOW instance's: its glow says how much), or a
+model material that glows on that object (rt_emitter_glows) */
 static int rt_emitter_is(uint32_t given, uint32_t material)
 {
 	uint32_t bits = rt.hit_words[RT_HIT_EVAL + material * 32u + 1u];
 
+	if (rt.given[given].kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+		return 1;
 	if (rt.given[given].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE)
 		return (bits & XGPU_WORLD_RT_EVAL_CLASS_MASK) == XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT &&
 			(bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION);
@@ -1418,6 +1476,14 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 			signature = rt_hash(signature, given->transform, sizeof(given->transform));
 			signature = rt_hash(signature, &given->mesh, sizeof(given->mesh));
 			signature = rt_hash(signature, &had, sizeof(had));
+			continue;
+		}
+		/* (an object's additive parts: every triangle, by its owner and mesh) */
+		if (had && given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+		{
+			signature = rt_hash(signature, &given->kind, sizeof(given->kind));
+			signature = rt_hash(signature, &given->owner, sizeof(given->owner));
+			signature = rt_hash(signature, &given->mesh, sizeof(given->mesh));
 			continue;
 		}
 		if (!had || !rt.colours || rt.colour_count < rt.given_count * 2u)
@@ -1510,7 +1576,8 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 				words[11] = material;
 				words[12] = structure ? 0u : given->owner;
 				words[13] = structure ? RT_NOT_BUILT : (uint32_t)slot;
-				words[14] = words[15] = 0;
+				words[14] = given->kind == XGPU_WORLD_AO_INSTANCE_GLOW ? 1u : 0u;
+				words[15] = 0;
 				if (written < total)
 					rt_hit_write(list + 8u + written * RT_EMITTER_WORDS, words, RT_EMITTER_WORDS);
 				written++;
@@ -1594,6 +1661,13 @@ uint32_t xgpu_vulkan_rt_emitter_slots_at(void)
 			continue;
 		memcpy(words + (uint32_t)slot * RT_EMITTER_SLOT_WORDS, given->transform, sizeof(given->transform));
 		words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 12u] = rt.built_of[index];
+		/* (a GLOW instance's: its glows' first word and count, none: no light) */
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+		{
+			words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 14u] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY +
+				(uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
+			words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 15u] = rt.glow_count[index];
+		}
 		/* (a skinned one's: its positions' word in the skinning's output,
 		its instance's space; not yet skinned, not built: no light) */
 		if (rt.meshes[given->mesh]->skinned)
@@ -3008,7 +3082,7 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	if (!mesh || given->owner >= XGPU_WORLD_AO_INSTANCE_OWNERS ||
 		(given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE && given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT &&
 			given->kind != XGPU_WORLD_AO_INSTANCE_FIRST_PERSON && given->kind != XGPU_WORLD_AO_INSTANCE_PLAYER &&
-			given->kind != XGPU_WORLD_AO_INSTANCE_SHADOWLESS))
+			given->kind != XGPU_WORLD_AO_INSTANCE_SHADOWLESS && given->kind != XGPU_WORLD_AO_INSTANCE_GLOW))
 		return 0;
 	/* (a skinned mesh's: its object's, skinned and refit this frame; a
 	posed one's alone) */

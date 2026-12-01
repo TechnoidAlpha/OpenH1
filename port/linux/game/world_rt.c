@@ -45,7 +45,6 @@ nodes move; the instances' colours only as they change.
 #include "world_ao.h"
 #include "world_proxies_source.h"
 #include "world_rt.h"
-#include "lt_light_colour.h"
 
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
@@ -83,35 +82,20 @@ enum
 	/* the BSPs whose meshes are kept by index (a scenario's most:
 	scenario_definitions.h's MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO) */
 	WORLD_RT_BSPS = 32,
-	/* the object lamps' triangles a frame holds (every object's: the ones
-	that matter most to a view go to its pass, lt_lights.c's
-	lt_object_lamps_append, at most the backend's room), and the bitmaps
-	decoded to find them kept */
-	WORLD_RT_LAMPS = 4096,
-	WORLD_RT_LAMP_BITMAPS = 64,
 };
 
-/* an object lamp's radiance (linear, the pass's units): its glow as drawn
-(a model's self-illumination albedo x (mask x colour)^2.2, tools/rt_truth's
-HaloSelfIllum; an additive part's map colour^2.2: lt_light_colour.h's
-colour as drawn), by 1: a glow with no radiosity data emits what it shows,
-the same radiance a ray that hits it sees (lt/indirect.glsl's hit.glow):
-the glow is display-referred and the pass's unit 1 is display white, so what
-the camera sees of it is its radiance, with no class factor. A triangle that
-does not glow at all (luminance 0) is no lamp; its samples a side. A
-model's own self-illuminated parts, rigid or skinned, are the backend's
-light tree's (each node's mesh's emitting triangles, a skinned one's as
-skinned, lt/light_tree.glsl), not lamps here: the lamps are the additive
-parts' */
+/* an object's glow (display.ray_traced_lighting) is the backend's light
+tree's: its self-illuminated parts, rigid or skinned, each node's mesh's
+emitting triangles (lt/light_tree.glsl); its additive parts (transparent
+shaders drawn adding over it: a Pelican's bay lights) GLOW instances of
+emitter-only meshes, each of a node's triangles of one material, lit by the
+frame's glows (their shaders' draws as the object draws them now,
+halo_world_rt_glows: lt/light_tree.glsl's tree_glow). No object lamps are
+made here (world_rt_lamps: none) */
 /* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
 #define WORLD_RT_UNEVALUATED 256
 /* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a rigid instance's pad) */
 #define WORLD_RT_INSTANCE_OWN_LIGHT (1u << 31)
-/* (a material's kind: its shader's type, shader_transparent_generic's) */
-#define WORLD_RT_SHADER_TRANSPARENT_GENERIC 5
-#define WORLD_RT_LAMP_SAMPLES 6
-/* (the maps read at their first level no larger than this each way) */
-#define WORLD_RT_LAMP_TEXELS 128
 
 /* the least volume a mesh is turned by: a closed node's is far more */
 #define WORLD_RT_ORIENT_LEAST 1.0e-6f
@@ -175,32 +159,21 @@ struct world_rt_definition
 	none; and whether any node has them */
 	unsigned short permuted[WORLD_RT_NODES][WORLD_RT_PERMUTATIONS - 1];
 	short any_permuted;
-	/* (as drawn, not skinned) its lamps: its self-illuminated triangles
-	where they glow, in their node's space (heap, lamp_count of them) */
-	struct world_rt_lamp *lamps;
-	long lamp_count;
+	/* (as drawn) its additive parts' meshes, the GLOW instances' (heap,
+	glow_count of them) */
+	struct world_rt_glow_mesh *glows;
+	long glow_count;
 };
 
-/* a lamp of a definition: its node, its corners in the node's space
-(wound to glow toward their normal) and its radiance */
-struct world_rt_lamp
+/* an additive part's mesh of a definition: its node (its triangles in
+that node's space) and region (-1 any), its mesh's id, its material (the
+map's) and shader, and its maps' texture slots */
+struct world_rt_glow_mesh
 {
-	short node;
-	/* (a model's) the region its triangle is in (-1: any) */
-	short region;
-	float corners[9], radiance[3];
-	/* (a transparent generic shader's, drawn adding: its glow as each
-	object of it draws it, its stages run on its maps' texels at its sample
-	points with the object's change colours and functions; shader NONE: the
-	radiance above) */
-	long shader;
-	long sample_count;
-	unsigned long (*samples)[4];
-	/* (an additive part drawn from both sides: it glows toward both) */
-	int two_sided;
-	/* (an additive part: a glow drawn over its object, which does not
-	shadow it, lt/e1.frag's object_lamp_sample) */
-	int additive;
+	short node, region;
+	unsigned short mesh;
+	long material, shader;
+	unsigned int slots[4];
 };
 
 /* ---------- globals */
@@ -290,23 +263,11 @@ this map, world_rt_material_of) */
 	own, its glow not a light of its own) */
 	unsigned long glow_id[WORLD_RT_TRACED], glow_frame[WORLD_RT_TRACED];
 	unsigned char *instance_glows;
-	/* the frame's object lamps (world_rt_lamps): world-space corners,
-	radiance, their objects' owners; and the bitmaps decoded to find them
-	(ARGB words, NULL one that could not be read) */
-	float (*lamp_corners)[9], (*lamp_radiance)[3];
-	unsigned long *lamp_owners;
-	/* (the sides each glows toward: 1, or 2 an additive part drawn from
-	both; and WORLD_RT_LAMP_ADDITIVE, an additive part's, world_rt.h) */
-	unsigned char *lamp_sides;
-	long lamp_count;
-	struct
-	{
-		long tag;
-		short index;
-		unsigned long width, height;
-		unsigned long *texels;
-	} lamp_bitmaps[WORLD_RT_LAMP_BITMAPS];
-	int lamp_bitmap_count;
+	/* the frame's glows (halo_world_rt_glows: each GLOW instance's) and
+	those last sent, their counts, and whether any were */
+	struct world_rt_glow *glows, *sent_glows;
+	long glow_count, sent_glow_count;
+	int glows_sent;
 	/* (measuring: HALO_WORLD_AO_COUNTS) */
 	int counts_wanted;
 	long count_frames, count_instances, count_triangles;
@@ -1262,342 +1223,231 @@ static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float
 	return mesh->triangle_count;
 }
 
-/* ---------- object lamps (display.ray_traced_lighting, a level lit live:
-lt/e1.frag's object_lamp_sample) */
-
-/* a bitmap's texels as decoded (kept; NULL none) */
-static unsigned long const *world_rt_lamp_bitmap(struct world_rt_source_map const *map, unsigned long *width,
-	unsigned long *height)
-{
-	int index;
-
-	if (map->bitmap == -1 || map->index < 0)
-		return NULL;
-	for (index = 0; index < world_rt.lamp_bitmap_count; index++)
-	{
-		if (world_rt.lamp_bitmaps[index].tag == map->bitmap && world_rt.lamp_bitmaps[index].index == map->index)
-		{
-			*width = world_rt.lamp_bitmaps[index].width;
-			*height = world_rt.lamp_bitmaps[index].height;
-			return world_rt.lamp_bitmaps[index].texels;
-		}
-	}
-	if (world_rt.lamp_bitmap_count >= WORLD_RT_LAMP_BITMAPS)
-		return NULL;
-	index = world_rt.lamp_bitmap_count++;
-	world_rt.lamp_bitmaps[index].tag = map->bitmap;
-	world_rt.lamp_bitmaps[index].index = (short)map->index;
-	world_rt.lamp_bitmaps[index].texels = world_rt_source_texels(map, WORLD_RT_LAMP_TEXELS,
-		&world_rt.lamp_bitmaps[index].width, &world_rt.lamp_bitmaps[index].height);
-	*width = world_rt.lamp_bitmaps[index].width;
-	*height = world_rt.lamp_bitmaps[index].height;
-	return world_rt.lamp_bitmaps[index].texels;
-}
-
-/* a texel's channel (shift 16 red, 8 green, 0 blue) at st, wrapped, as a
-fraction */
-static float world_rt_lamp_texel(unsigned long const *texels, unsigned long width, unsigned long height, float s, float t,
-	int shift)
-{
-	long x = (long)floorf((s - floorf(s)) * (float)width), y = (long)floorf((t - floorf(t)) * (float)height);
-
-	x = x < 0 ? 0 : x >= (long)width ? (long)width - 1 : x;
-	y = y < 0 ? 0 : y >= (long)height ? (long)height - 1 : y;
-	return (float)((texels[y * (long)width + x] >> shift) & 0xFF) / 255.0f;
-}
-
-/* ... and the whole texel (ARGB) */
-static unsigned long world_rt_lamp_word(unsigned long const *texels, unsigned long width, unsigned long height, float s,
-	float t)
-{
-	long x = (long)floorf((s - floorf(s)) * (float)width), y = (long)floorf((t - floorf(t)) * (float)height);
-
-	x = x < 0 ? 0 : x >= (long)width ? (long)width - 1 : x;
-	y = y < 0 ? 0 : y >= (long)height ? (long)height - 1 : y;
-	return texels[y * (long)width + x];
-}
-
-/* a node's part's lamps onto the definition's: each triangle of a
-material that glows (its self-illumination colour) sampled at points
-spread over it (its base map and its multipurpose map's green, as the
-model pass reads them at the coordinates by the map scale) */
-static void world_rt_lamps_made(struct world_rt_definition *entry, short node, struct world_rt_source_mesh const *part,
-	float (*inverses)[3][4])
-{
-	long triangle;
-
-	for (triangle = 0; triangle < part->triangle_count; triangle++)
-	{
-		struct world_rt_source_material const *material = &part->materials[part->triangle_materials[triangle]];
-		struct world_rt_source_vertex const *corner[3];
-		unsigned long const *base, *mask;
-		unsigned long base_width = 0, base_height = 0, mask_width = 0, mask_height = 0;
-		float colour[3], sum[3] = { 0.0f, 0.0f, 0.0f }, luminance;
-		int i, j, channel, count = 0;
-		struct world_rt_lamp *lamp;
-
-		/* (an additive transparent part's: what its first map adds, no mask) */
-		int additive = (material->flags & WORLD_RT_MATERIAL_TRANSPARENT) != 0;
-		/* (... a generic shader's: what its stages add, from its maps) */
-		struct world_rt_source_map glow_maps[4];
-		float glow_transforms[4][4];
-		int glow = additive && material->kind == WORLD_RT_SHADER_TRANSPARENT_GENERIC ?
-			world_rt_source_glow_maps(material->shader, glow_maps, glow_transforms) : 0;
-		unsigned long const *glow_texels[4] = { NULL, NULL, NULL, NULL };
-		unsigned long glow_width[4] = { 0, 0, 0, 0 }, glow_height[4] = { 0, 0, 0, 0 };
-		unsigned long (*samples)[4] = NULL;
-
-		if (!material->self_illumination)
-			continue;
-		if (glow)
-		{
-			for (i = 0; i < glow; i++)
-				glow_texels[i] = world_rt_lamp_bitmap(&glow_maps[i], &glow_width[i], &glow_height[i]);
-			/* (its first map unread: not a lamp, as below) */
-			if (!glow_texels[0] || !glow_width[0] || !glow_height[0])
-				continue;
-			samples = malloc(sizeof(*samples) * WORLD_RT_LAMP_SAMPLES * WORLD_RT_LAMP_SAMPLES);
-			if (!samples)
-				continue;
-		}
-		mask = additive ? NULL :
-			world_rt_lamp_bitmap(&material->maps[WORLD_RT_MAP_MULTIPURPOSE], &mask_width, &mask_height);
-		if (!additive && (!mask || !mask_width || !mask_height))
-			continue;
-		base = world_rt_lamp_bitmap(&material->maps[WORLD_RT_MAP_BASE], &base_width, &base_height);
-		if (additive && (!base || !base_width || !base_height))
-			continue;
-		for (channel = 0; channel < 3; channel++)
-			colour[channel] = (float)((material->self_illumination >> (8 * channel)) & 0xFF) / 255.0f;
-		for (i = 0; i < 3; i++)
-			corner[i] = &part->vertices[part->triangles[triangle][i]];
-		for (i = 0; i < WORLD_RT_LAMP_SAMPLES; i++)
-		{
-			for (j = 0; j < WORLD_RT_LAMP_SAMPLES - i; j++)
-			{
-				float a = ((float)i + 0.33f) / (float)WORLD_RT_LAMP_SAMPLES;
-				float b = ((float)j + 0.33f) / (float)WORLD_RT_LAMP_SAMPLES;
-				float c = 1.0f - a - b, st[2], m;
-
-				if (c < 0.0f)
-					continue;
-				st[0] = (c * corner[0]->uv[0] + a * corner[1]->uv[0] + b * corner[2]->uv[0]) * material->alpha_scale[0];
-				st[1] = (c * corner[0]->uv[1] + a * corner[1]->uv[1] + b * corner[2]->uv[1]) * material->alpha_scale[1];
-				m = mask ? world_rt_lamp_texel(mask, mask_width, mask_height, st[0], st[1], 8) : 1.0f;
-				if (glow)
-				{
-					float uv[2], rgb[3];
-					int map;
-
-					uv[0] = c * corner[0]->uv[0] + a * corner[1]->uv[0] + b * corner[2]->uv[0];
-					uv[1] = c * corner[0]->uv[1] + a * corner[1]->uv[1] + b * corner[2]->uv[1];
-					for (map = 0; map < 4; map++)
-					{
-						samples[count][map] = map < glow && glow_texels[map] && glow_width[map] && glow_height[map] ?
-							world_rt_lamp_word(glow_texels[map], glow_width[map], glow_height[map],
-								uv[0] * glow_transforms[map][0] + glow_transforms[map][2],
-								uv[1] * glow_transforms[map][1] + glow_transforms[map][3]) : 0;
-					}
-					/* (as an object of white change colours draws it, to
-					find whether it glows at all) */
-					world_rt_source_glow(material->shader, samples[count], NULL, rgb);
-					lt_light_colour_drawn(rgb, rgb);
-					for (channel = 0; channel < 3; channel++)
-						sum[channel] += rgb[channel];
-					count++;
-					continue;
-				}
-				{
-					float drawn[3];
-
-					for (channel = 0; channel < 3; channel++)
-					{
-						float glow = additive ? world_rt_lamp_texel(base, base_width, base_height, st[0], st[1],
-							16 - 8 * channel) * colour[channel] : m * colour[channel];
-
-						drawn[channel] = additive || glow <= 1.0f ? glow : 1.0f;
-					}
-					lt_light_colour_drawn(drawn, drawn);
-					for (channel = 0; channel < 3; channel++)
-					{
-						float albedo = !additive && base && base_width && base_height ?
-							lt_image_linear(world_rt_lamp_texel(base, base_width, base_height, st[0], st[1],
-							16 - 8 * channel)) : 1.0f;
-
-						sum[channel] += albedo * drawn[channel];
-					}
-				}
-				count++;
-			}
-		}
-		if (!count)
-		{
-			free(samples);
-			continue;
-		}
-		for (channel = 0; channel < 3; channel++)
-			sum[channel] /= (float)count;
-		luminance = 0.2126f * sum[0] + 0.7152f * sum[1] + 0.0722f * sum[2];
-		if (!(luminance > 0.0f))
-		{
-			free(samples);
-			continue;
-		}
-		lamp = realloc(entry->lamps, sizeof(*entry->lamps) * (size_t)(entry->lamp_count + 1));
-		if (!lamp)
-		{
-			free(samples);
-			return;
-		}
-		entry->lamps = lamp;
-		lamp = &entry->lamps[entry->lamp_count++];
-		lamp->node = node;
-		lamp->region = material->region;
-		lamp->shader = glow ? material->shader : -1;
-		lamp->sample_count = glow ? count : 0;
-		lamp->samples = samples;
-		lamp->two_sided = additive && (material->flags & WORLD_RT_MATERIAL_TWO_SIDED) != 0;
-		lamp->additive = additive;
-		/* (a skinned model's: on its triangle's major node, in that node's
-		space, as its rigid parts are) */
-		if (inverses)
-		{
-			int major = world_rt_triangle_node(corner[0], corner[1], corner[2]);
-
-			lamp->node = (short)(major >= 0 && major < entry->node_count ? major : 0);
-			for (i = 0; i < 3; i++)
-				world_rt_transformed(inverses[lamp->node], corner[i]->position, 1, &lamp->corners[3 * i]);
-		}
-		else
-		{
-			for (i = 0; i < 3; i++)
-				memcpy(&lamp->corners[3 * i], corner[i]->position, sizeof(float) * 3);
-		}
-		memcpy(lamp->radiance, sum, sizeof(sum));
-	}
-}
-
-/* (measuring) the generic shaders' lamps this frame: placed, too faint,
-their region not drawn; the placed ones' radiance summed */
-static long world_rt_staged_counts[3];
-static float world_rt_staged_radiance[3];
-/* (measuring) each definition's lamps placed and their power (luminance by
-area), summed over the frames */
-static struct { long definition, count; double power; } world_rt_lamp_shares[32];
-
-/* a node's lamps (its instance's transform this frame) onto the frame's */
-static void world_rt_lamps_placed(struct world_rt_definition const *definition, short node,
-	float const transform[3][4], unsigned long owner, struct world_rt_source_shading const *shading)
-{
-	long index;
-
-	if (!world_rt.lamp_corners)
-	{
-		world_rt.lamp_corners = malloc(sizeof(*world_rt.lamp_corners) * WORLD_RT_LAMPS);
-		world_rt.lamp_radiance = malloc(sizeof(*world_rt.lamp_radiance) * WORLD_RT_LAMPS);
-		world_rt.lamp_owners = malloc(sizeof(*world_rt.lamp_owners) * WORLD_RT_LAMPS);
-		world_rt.lamp_sides = malloc(sizeof(*world_rt.lamp_sides) * WORLD_RT_LAMPS);
-		if (!world_rt.lamp_corners || !world_rt.lamp_radiance || !world_rt.lamp_owners || !world_rt.lamp_sides)
-			return;
-	}
-	for (index = 0; index < definition->lamp_count && world_rt.lamp_count < WORLD_RT_LAMPS; index++)
-	{
-		struct world_rt_lamp const *lamp = &definition->lamps[index];
-		int corner;
-
-		if (lamp->node != node)
-			continue;
-		/* (its triangle drawn: its region standing, at the permutation it
-		was taken from) */
-		if (shading && lamp->region >= 0 && lamp->region < 8 &&
-			((shading->destroyed & (1u << lamp->region)) || shading->permutations[lamp->region] != 0))
-		{
-			world_rt_staged_counts[2] += lamp->samples != NULL;
-			continue;
-		}
-		if (lamp->samples)
-		{
-			float *radiance = world_rt.lamp_radiance[world_rt.lamp_count], rgb[3];
-			long sample;
-			int channel;
-
-			radiance[0] = radiance[1] = radiance[2] = 0.0f;
-			for (sample = 0; sample < lamp->sample_count; sample++)
-			{
-				world_rt_source_glow(lamp->shader, lamp->samples[sample], shading, rgb);
-				lt_light_colour_drawn(rgb, rgb);
-				for (channel = 0; channel < 3; channel++)
-					radiance[channel] += rgb[channel];
-			}
-			for (channel = 0; channel < 3; channel++)
-				radiance[channel] /= (float)lamp->sample_count;
-			if (!(0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2] > 0.0f))
-			{
-				world_rt_staged_counts[1]++;
-				continue;
-			}
-			world_rt_staged_counts[0]++;
-			/* (measuring: a generic shader's first lamp of each frame-600th, its object's shading) */
-			if (world_rt.counts_wanted > 0 && shading && world_rt.count_frames == 1 &&
-				(index == 0 || !definition->lamps[index - 1].samples))
-				printf("world ao: %s's lamp: functions %.2f %.2f %.2f %.2f, change colours %.2f %.2f %.2f | %.2f %.2f %.2f | "
-					"%.2f %.2f %.2f | %.2f %.2f %.2f, radiance %.4f %.4f %.4f\n", world_rt_source_name(definition->definition),
-					shading->values[0], shading->values[1], shading->values[2], shading->values[3], shading->colours[0][0],
-					shading->colours[0][1], shading->colours[0][2], shading->colours[1][0], shading->colours[1][1],
-					shading->colours[1][2], shading->colours[2][0], shading->colours[2][1], shading->colours[2][2],
-					shading->colours[3][0], shading->colours[3][1], shading->colours[3][2], radiance[0], radiance[1],
-					radiance[2]);
-			for (channel = 0; channel < 3; channel++)
-				world_rt_staged_radiance[channel] += radiance[channel];
-		}
-		else
-			memcpy(world_rt.lamp_radiance[world_rt.lamp_count], lamp->radiance, sizeof(lamp->radiance));
-		for (corner = 0; corner < 3; corner++)
-			world_rt_transformed(transform, &lamp->corners[3 * corner], 1,
-				&world_rt.lamp_corners[world_rt.lamp_count][3 * corner]);
-		world_rt.lamp_owners[world_rt.lamp_count] = owner;
-		world_rt.lamp_sides[world_rt.lamp_count] = (unsigned char)((lamp->two_sided ? 2 : 1) |
-			(lamp->additive ? WORLD_RT_LAMP_ADDITIVE : 0));
-		if (world_rt.counts_wanted > 0)
-		{
-			float const *q = world_rt.lamp_corners[world_rt.lamp_count], *r = world_rt.lamp_radiance[world_rt.lamp_count];
-			float e1[3], e2[3], c[3];
-			int share, axis;
-
-			for (axis = 0; axis < 3; axis++)
-			{
-				e1[axis] = q[3 + axis] - q[axis];
-				e2[axis] = q[6 + axis] - q[axis];
-			}
-			c[0] = e1[1] * e2[2] - e1[2] * e2[1];
-			c[1] = e1[2] * e2[0] - e1[0] * e2[2];
-			c[2] = e1[0] * e2[1] - e1[1] * e2[0];
-			for (share = 0; share < 32 && world_rt_lamp_shares[share].count &&
-				world_rt_lamp_shares[share].definition != definition->definition; share++)
-				;
-			if (share < 32)
-			{
-				world_rt_lamp_shares[share].definition = definition->definition;
-				world_rt_lamp_shares[share].count++;
-				world_rt_lamp_shares[share].power += (0.2126 * r[0] + 0.7152 * r[1] + 0.0722 * r[2]) * 0.5 *
-					sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-			}
-		}
-		world_rt.lamp_count++;
-	}
-}
+/* ---------- object lamps: none (an object's glow is the light tree's) */
 
 unsigned char const *world_rt_lamp_sides(void)
 {
-	return world_rt.lamp_corners ? world_rt.lamp_sides : NULL;
+	static const unsigned char none[1];
+
+	return none;
 }
 
 long world_rt_lamps(float const (**corners)[9], float const (**radiance)[3], unsigned long const **owners)
 {
-	*corners = (float const (*)[9])world_rt.lamp_corners;
-	*radiance = (float const (*)[3])world_rt.lamp_radiance;
-	*owners = world_rt.lamp_owners;
-	return world_rt.lamp_corners ? world_rt.lamp_count : 0;
+	*corners = NULL;
+	*radiance = NULL;
+	*owners = NULL;
+	return 0;
+}
+
+/* ---------- glows (display.ray_traced_lighting: the light tree's emitters
+of an object's additive parts, GLOW instances) */
+
+static struct world_ao_instance *world_rt_instance_add(long *count, unsigned long mesh, unsigned long owner,
+	unsigned int kind);
+
+/* (as drawn) a definition's additive parts' meshes (world_rt_source_model_
+glows), emitters alone: each node's triangles of one material (on their
+corners' major node, in its space by its default inverse, as its render
+mesh's are; a skinned model's alike, its glow a rigid part of the node it
+follows), turned to face as their normals do; a material drawn from both
+sides twice, the second facing the other way (the light tree's emitters
+light their front side). A material whose draw the light tree cannot run
+(world_rt_source_glow) has none */
+static void world_rt_definition_glows(long definition, struct world_rt_definition *entry, float (*inverses)[3][4])
+{
+	struct world_rt_source_mesh glows, part;
+	signed char *nodes = NULL;
+	long *stamps = NULL, *remap = NULL, triangle, material;
+
+	memset(&glows, 0, sizeof(glows));
+	memset(&part, 0, sizeof(part));
+	if (world_rt_source_model_glows(definition, entry->detail, &glows) <= 0 || !world_rt_source_mesh_make(&glows) ||
+		world_rt_source_model_glows(definition, entry->detail, &glows) <= 0)
+		goto done;
+	/* (room for each triangle twice: a two-sided one's other side, its
+	corners its own) */
+	part.vertex_count = 2 * glows.triangle_count * 3;
+	part.triangle_count = 2 * glows.triangle_count;
+	part.material_count = 1;
+	nodes = malloc((size_t)glows.triangle_count);
+	stamps = malloc(sizeof(*stamps) * (size_t)glows.vertex_count);
+	remap = malloc(sizeof(*remap) * (size_t)glows.vertex_count);
+	if (!nodes || !stamps || !remap || !world_rt_source_mesh_make(&part))
+		goto done;
+	for (triangle = 0; triangle < glows.triangle_count; triangle++)
+	{
+		int node = world_rt_triangle_node(&glows.vertices[glows.triangles[triangle][0]],
+			&glows.vertices[glows.triangles[triangle][1]], &glows.vertices[glows.triangles[triangle][2]]);
+
+		nodes[triangle] = (signed char)(node >= 0 && node < entry->node_count ? node : 0);
+	}
+	for (material = 0; material < glows.material_count; material++)
+	{
+		struct world_rt_source_material const *source = &glows.materials[material];
+		struct world_rt_source_map maps[4];
+		struct world_rt_glow probe;
+		int two_sided = (source->flags & WORLD_RT_MATERIAL_TWO_SIDED) != 0, map;
+		short node_index;
+
+		if (!world_rt_source_glow(source->shader, NULL, &probe, maps))
+			continue;
+		for (node_index = 0; node_index < entry->node_count; node_index++)
+		{
+			struct world_rt_glow_mesh *grown;
+			struct world_rt_material made;
+			unsigned long id, size;
+			long found;
+			int side, new_one;
+
+			part.vertex_count = part.triangle_count = 0;
+			memset(stamps, 0xFF, sizeof(*stamps) * (size_t)glows.vertex_count);
+			for (side = 0; side < 1 + two_sided; side++)
+			{
+				for (triangle = 0; triangle < glows.triangle_count; triangle++)
+				{
+					int corner;
+
+					if (glows.triangle_materials[triangle] != material || nodes[triangle] != node_index)
+						continue;
+					for (corner = 0; corner < 3; corner++)
+					{
+						unsigned long vertex = glows.triangles[triangle][corner];
+						struct world_rt_source_vertex *out = &part.vertices[part.vertex_count];
+
+						if (!side && stamps[vertex] == node_index)
+						{
+							part.triangles[part.triangle_count][corner] = (unsigned long)remap[vertex];
+							continue;
+						}
+						*out = glows.vertices[vertex];
+						world_rt_transformed(inverses[node_index], glows.vertices[vertex].position, 1, out->position);
+						world_rt_transformed(inverses[node_index], glows.vertices[vertex].normal, 0, out->normal);
+						world_rt_transformed(inverses[node_index], glows.vertices[vertex].tangent, 0, out->tangent);
+						world_rt_transformed(inverses[node_index], glows.vertices[vertex].binormal, 0, out->binormal);
+						world_rt_unit(out->normal);
+						world_rt_unit(out->tangent);
+						world_rt_unit(out->binormal);
+						/* (the other side's: its normal turned) */
+						if (side)
+						{
+							out->normal[0] = -out->normal[0];
+							out->normal[1] = -out->normal[1];
+							out->normal[2] = -out->normal[2];
+						}
+						else
+						{
+							stamps[vertex] = node_index;
+							remap[vertex] = part.vertex_count;
+						}
+						part.triangles[part.triangle_count][corner] = (unsigned long)part.vertex_count++;
+					}
+					world_rt_face_out(part.vertices, part.triangles[part.triangle_count]);
+					part.triangle_materials[part.triangle_count++] = 0;
+				}
+			}
+			if (!part.triangle_count)
+				continue;
+			/* (every triangle the first geometry's: no ray tests it) */
+			part.opaque_count = part.triangle_count;
+			part.material_count = 1;
+			part.materials[0] = *source;
+			size = world_rt_blob(&part);
+			found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
+			id = found >= 0 ? world_rt_id_take() : 0;
+			if (!id)
+				continue;
+			grown = realloc(entry->glows, sizeof(*entry->glows) * (size_t)(entry->glow_count + 1));
+			if (!grown)
+				continue;
+			halo_world_rt_mesh(id, world_rt.blob, size);
+			world_rt.count_triangles += part.triangle_count;
+			world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
+			entry->glows = grown;
+			grown = &entry->glows[entry->glow_count++];
+			grown->node = node_index;
+			grown->region = source->region;
+			grown->mesh = (unsigned short)id;
+			grown->material = found;
+			grown->shader = source->shader;
+			for (map = 0; map < 4; map++)
+				grown->slots[map] = maps[map].bitmap != -1 ? world_rt_slot(&maps[map], 0) : 0;
+		}
+	}
+	if (entry->glow_count > 0)
+		platform_log("world ao: the ray-traced scene's %s: %ld glow meshes", world_rt_source_name(definition),
+			entry->glow_count);
+done:
+	world_rt_source_mesh_free(&glows);
+	world_rt_source_mesh_free(&part);
+	free(nodes);
+	free(stamps);
+	free(remap);
+}
+
+/* an object's glows this frame: a GLOW instance of each of its additive
+parts' meshes on its node as drawn (its region standing, at the
+permutation it was made of), with its glow as the object draws it now
+(world_rt_source_glow); the object then glows (world_rt_object_glows) */
+static void world_rt_glows_add(struct world_rt_definition const *definition, long object_id, unsigned long owner,
+	short node_count, long *count)
+{
+	struct world_rt_source_shading shading;
+	int shaded = world_rt_source_shading(object_id, &shading);
+	unsigned long slot = (unsigned long)object_id & 0xffffu;
+	long index;
+
+	if (!world_rt.glows)
+		world_rt.glows = malloc(sizeof(*world_rt.glows) * WORLD_RT_GLOWS);
+	if (!world_rt.glows)
+		return;
+	for (index = 0; index < definition->glow_count; index++)
+	{
+		struct world_rt_glow_mesh const *mesh = &definition->glows[index];
+		struct world_rt_glow *glow = &world_rt.glows[world_rt.glow_count];
+		struct world_rt_source_map maps[4];
+		struct world_ao_instance *instance;
+
+		if (mesh->node >= node_count || world_rt.glow_count >= WORLD_RT_GLOWS)
+			continue;
+		if (shaded && mesh->region >= 0 && mesh->region < 8 &&
+			((shading.destroyed & (1u << mesh->region)) || shading.permutations[mesh->region] != 0))
+			continue;
+		memset(glow, 0, sizeof(*glow));
+		if (!world_rt_source_glow(mesh->shader, shaded ? &shading : NULL, glow, maps))
+			continue;
+		instance = world_rt_instance_add(count, mesh->mesh, owner, WORLD_RT_GLOW);
+		if (!instance)
+			return;
+		world_rt_transform(&world_rt.frames[mesh->node], instance->transform);
+		glow->instance = (unsigned int)(*count - 1);
+		glow->material = (unsigned int)mesh->material;
+		memcpy(glow->slots, mesh->slots, sizeof(glow->slots));
+		world_rt.glow_count++;
+		if (slot < WORLD_RT_TRACED)
+		{
+			world_rt.glow_id[slot] = (unsigned long)object_id;
+			world_rt.glow_frame[slot] = world_rt.frame;
+		}
+	}
+}
+
+/* the frame's glows handed to the renderer as they change (the renderer
+keeps the last) */
+static void world_rt_glows_send(void)
+{
+	if (!world_rt.sent_glows)
+		world_rt.sent_glows = malloc(sizeof(*world_rt.sent_glows) * WORLD_RT_GLOWS);
+	if (world_rt.sent_glows && world_rt.glows_sent && world_rt.glow_count == world_rt.sent_glow_count &&
+		(!world_rt.glow_count || !memcmp(world_rt.glows, world_rt.sent_glows,
+			sizeof(*world_rt.glows) * (size_t)world_rt.glow_count)))
+		return;
+	if (world_rt.glow_count)
+		halo_world_rt_glows(world_rt.glows, (unsigned long)world_rt.glow_count);
+	world_rt.glows_sent = world_rt.sent_glows != NULL;
+	if (world_rt.sent_glows && world_rt.glow_count)
+		memcpy(world_rt.sent_glows, world_rt.glows, sizeof(*world_rt.glows) * (size_t)world_rt.glow_count);
+	world_rt.sent_glow_count = world_rt.glow_count;
 }
 
 /* (as drawn) a definition's model's render mesh as drawn,
@@ -1635,23 +1485,11 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		goto done;
 	free(part.materials);
 	part.materials = mesh.materials;
+	/* (its additive transparent parts, the GLOW instances' meshes) */
+	world_rt_definition_glows(definition, entry, inverses);
 	/* (a model whose joints blend two nodes: one skinned mesh, posed and
-	refit for each object) */
-	/* (its additive transparent parts, its lamps alone: on their triangles'
-	major nodes) */
-	{
-		struct world_rt_source_mesh lamps;
-
-		memset(&lamps, 0, sizeof(lamps));
-		if (world_rt_source_model_lamps(definition, entry->detail, &lamps) > 0 && world_rt_source_mesh_make(&lamps) &&
-			world_rt_source_model_lamps(definition, entry->detail, &lamps) > 0)
-		{
-			world_rt_lamps_made(entry, -1, &lamps, inverses);
-		}
-		world_rt_source_mesh_free(&lamps);
-	}
-	/* (its self-illuminated parts the light tree's emitters, read from its
-	skinning as each object of it is posed: no lamps of them) */
+	refit for each object; its self-illuminated parts the light tree's
+	emitters, read from its skinning as each object of it is posed) */
 	if (world_rt_blended(mesh.vertices, mesh.vertex_count))
 	{
 		made = world_rt_definition_skinned(&mesh, inverses, entry);
@@ -1833,21 +1671,6 @@ static struct world_rt_definition *world_rt_definition(long definition, short de
 			world_rt.box = world_rt_mesh_send(12);
 		}
 		entry->boxed = world_rt.box != 0;
-	}
-	/* (its lamps, once a map) */
-	if (entry->lamp_count > 0)
-	{
-		long lamp, staged = 0;
-
-		long both = 0;
-
-		for (lamp = 0; lamp < entry->lamp_count; lamp++)
-		{
-			staged += entry->lamps[lamp].samples != NULL;
-			both += entry->lamps[lamp].two_sided != 0;
-		}
-		platform_log("world ao: the ray-traced scene's %s: %ld object lamps (%ld a generic shader's stages, %ld "
-			"two-sided)", world_rt_source_name(definition), entry->lamp_count, staged, both);
 	}
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -2125,7 +1948,7 @@ void world_rt_frame(unsigned long frame)
 	if (!world_rt.instances || !world_rt.objects || !world_rt.poses)
 		return;
 	world_rt.adding_object = world_rt.adding_definition = -1;
-	world_rt.lamp_count = 0;
+	world_rt.glow_count = 0;
 	world_rt_structure();
 	world_rt_textures_frame();
 	if (world_rt.structure)
@@ -2241,22 +2064,12 @@ void world_rt_frame(unsigned long frame)
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
 			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
 				world_rt.instance_glows[count - 1] = 1;
-			/* (its lamps, on their nodes as posed; none of a light fixture
-			lit live: its light is its spot, its lens's glow that light seen) */
-			if (definition->lamp_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
-				!dynamic_lights_fixture_lit(object->id))
-			{
-				float transform[3][4];
-				struct world_rt_source_shading shading;
-				int shaded = world_rt_source_shading(object->id, &shading);
-
-				for (node_index = 0; node_index < definition->node_count; node_index++)
-				{
-					world_rt_transform(&world_rt.frames[node_index], transform);
-					world_rt_lamps_placed(definition, node_index, (float const (*)[4])transform, owner,
-						shaded ? &shading : NULL);
-				}
-			}
+			/* (its additive parts' glows, on their nodes as posed; none of a
+			light fixture lit live: its light is its spot, its lens's glow that
+			light seen) */
+			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
+				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
+				world_rt_glows_add(definition, object->id, owner, node_count, &count);
 			/* (measuring: whether the first-person body's nodes move) */
 			if (kind == WORLD_RT_PLAYER)
 				world_rt_player_posed(&world_rt.poses[pose_count - 1]);
@@ -2291,23 +2104,12 @@ void world_rt_frame(unsigned long frame)
 					world_rt.instance_glows[count - 1] = 1;
 			}
 		}
-		/* (its lamps, on their nodes, moved with it; as above, none of a
-		light fixture lit live, nor of a held weapon: its glow's light is
-		the game's own lights' as before it was in the scene, group B's to
-		change) */
-		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held)
-		{
-			float transform[3][4];
-			struct world_rt_source_shading shading;
-			int shaded = world_rt_source_shading(object->id, &shading);
-
-			for (node_index = 0; node_index < node_count && node_index < definition->node_count; node_index++)
-			{
-				world_rt_transform(&world_rt.frames[node_index], transform);
-				world_rt_lamps_placed(definition, node_index, (float const (*)[4])transform, owner,
-					shaded ? &shading : NULL);
-			}
-		}
+		/* (its additive parts' glows, on their nodes, moved with it; as
+		above, none of a light fixture lit live, nor of a held weapon: its
+		glow's light is the game's own lights' as before it was in the scene) */
+		if (definition->glow_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held &&
+			lt_lights_pass_on())
+			world_rt_glows_add(definition, object->id, owner, node_count, &count);
 	}
 	world_rt.adding_object = world_rt.adding_definition = -1;
 	/* (as drawn) the first-person weapon and hands as last drawn, their own
@@ -2357,6 +2159,7 @@ void world_rt_frame(unsigned long frame)
 	world_rt_poses_send(pose_count);
 	world_rt_material_evals_frame();
 	world_rt_instance_colours(count);
+	world_rt_glows_send();
 	world_rt_instances_send(count);
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -2366,28 +2169,7 @@ void world_rt_frame(unsigned long frame)
 		{
 			printf("world ao: the ray-traced scene's %.1f instances a frame; %lu meshes made, %ld triangles\n",
 				(double)world_rt.count_instances / 600.0, world_rt.next_mesh - 1, world_rt.count_triangles);
-			printf("world ao: object lamps this frame %ld; generic shaders' a frame: %.1f placed (radiance %.3f %.3f "
-				"%.3f each), %.1f too faint, %.1f of regions not drawn\n", world_rt.lamp_count,
-				(double)world_rt_staged_counts[0] / 600.0,
-				world_rt_staged_counts[0] ? world_rt_staged_radiance[0] / (float)world_rt_staged_counts[0] : 0.0f,
-				world_rt_staged_counts[0] ? world_rt_staged_radiance[1] / (float)world_rt_staged_counts[0] : 0.0f,
-				world_rt_staged_counts[0] ? world_rt_staged_radiance[2] / (float)world_rt_staged_counts[0] : 0.0f,
-				(double)world_rt_staged_counts[1] / 600.0, (double)world_rt_staged_counts[2] / 600.0);
-			{
-				int share;
-				double total = 0.0;
-
-				for (share = 0; share < 32 && world_rt_lamp_shares[share].count; share++)
-					total += world_rt_lamp_shares[share].power;
-				for (share = 0; share < 32 && world_rt_lamp_shares[share].count; share++)
-					printf("world ao: object lamps of %s: %.1f a frame, %.4f of their power\n",
-						world_rt_source_name(world_rt_lamp_shares[share].definition),
-						(double)world_rt_lamp_shares[share].count / 600.0,
-						total > 0.0 ? world_rt_lamp_shares[share].power / total : 0.0);
-				memset(world_rt_lamp_shares, 0, sizeof(world_rt_lamp_shares));
-			}
-			memset(world_rt_staged_counts, 0, sizeof(world_rt_staged_counts));
-			memset(world_rt_staged_radiance, 0, sizeof(world_rt_staged_radiance));
+			printf("world ao: glows this frame %ld\n", world_rt.glow_count);
 			fflush(stdout);
 			world_rt.count_frames = world_rt.count_instances = 0;
 		}
@@ -2412,13 +2194,6 @@ int world_rt_object_glows(long object_index)
 	if (slot < WORLD_RT_TRACED && world_rt.glow_id[slot] == (unsigned long)object_index &&
 		world_rt.glow_frame[slot] == world_rt.frame)
 		return 1;
-	/* (an object lamp of its: its additive parts) */
-	slot = world_rt_owner(object_index);
-	for (index = 0; slot && index < world_rt.lamp_count; index++)
-	{
-		if (world_rt.lamp_owners[index] == slot)
-			return 1;
-	}
 	return 0;
 }
 
@@ -2469,25 +2244,13 @@ void world_rt_map_unloaded(void)
 		for (index = 0; index < WORLD_RT_DEFINITIONS; index++)
 		{
 			if (world_rt.definitions[index].definition != -1)
-			{
-				long lamp;
-
-				for (lamp = 0; lamp < world_rt.definitions[index].lamp_count; lamp++)
-					free(world_rt.definitions[index].lamps[lamp].samples);
-				free(world_rt.definitions[index].lamps);
-			}
+				free(world_rt.definitions[index].glows);
 		}
 	}
 	free(world_rt.definitions);
 	world_rt.definitions = NULL;
-	{
-		int index;
-
-		for (index = 0; index < world_rt.lamp_bitmap_count; index++)
-			world_rt_source_texels_free(world_rt.lamp_bitmaps[index].texels);
-		world_rt.lamp_bitmap_count = 0;
-		world_rt.lamp_count = 0;
-	}
+	world_rt.glow_count = world_rt.sent_glow_count = 0;
+	world_rt.glows_sent = 0;
 	free(world_rt.triangles);
 	world_rt.triangles = NULL;
 	world_rt.triangle_capacity = 0;

@@ -1083,6 +1083,14 @@ void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, 
 }
 
 _Static_assert(WORLD_RT_INSTANCE_COLOUR_ENTRIES == XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES, "the instances' colours");
+_Static_assert(sizeof(struct world_rt_glow) == sizeof(struct xgpu_world_rt_glow) && WORLD_RT_GLOWS == XGPU_WORLD_RT_GLOWS &&
+	WORLD_RT_GLOW == XGPU_WORLD_AO_INSTANCE_GLOW, "the glows");
+
+void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_glows((struct xgpu_world_rt_glow const *)glows, count);
+}
 
 void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
 {
