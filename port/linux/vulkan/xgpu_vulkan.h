@@ -715,8 +715,10 @@ struct xgpu_vulkan_texture
 	VkSampler sampler;
 };
 /* a draw's textures: the four stages', then a model's material maps
-(xgpu_spirv.h's XGPU_SPIRV_BINDING_NORMAL_MAP, _ORM_MAP; none: stand-ins) */
-#define XGPU_VULKAN_TEXTURES 6
+(xgpu_spirv.h's XGPU_SPIRV_BINDING_NORMAL_MAP, _ORM_MAP; none: stand-ins),
+then a seventh the game's shaders never read: the light pass's compose's
+decals' light (lt/compose.frag's binding 6, xgpu_vulkan_lt_compose) */
+#define XGPU_VULKAN_TEXTURES 7
 
 enum
 {

@@ -91,7 +91,7 @@ def test_stream_looks_the_thickness_up_again_once_destroyed(tmp_path):
 #include "xgpu_stream.h"
 #define XGPU_SPIRV_EFFECT_DEPTH_BINDING 2
 #define XGPU_SPIRV_EFFECT_THICKNESS_BINDING 3
-#define XGPU_VULKAN_TEXTURES 6
+#define XGPU_VULKAN_TEXTURES 7
 enum { XGPU_VULKAN_IMAGE_2D, XGPU_VULKAN_IMAGE_2D_ARRAY };
 enum { XGPU_VULKAN_FILTER_POINT, XGPU_VULKAN_FILTER_LINEAR };
 enum { XGPU_VULKAN_MIP_NONE };
