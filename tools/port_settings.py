@@ -1098,7 +1098,7 @@ PAGES = {
             (SECTION, "SUBTITLES"),
             ("SUBTITLES", "display.subtitles", ON_OFF,
              "Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.|Read from "
-             "your own Halo: The Master Chief Collection installed with Steam: without it, this is off.", None),
+             "your own Halo: The Master Chief Collection (its install or mcc_maps): without it, this is off.", None),
             ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
              "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
              "is shown in English.", None),

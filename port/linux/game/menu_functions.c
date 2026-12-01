@@ -3355,7 +3355,8 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (the renderer draws display.contact_shadows: Vulkan's) */
 	if (!strcmp(name, "contact_drawn"))
 		return halo_contact_shadows_drawn() != 0;
-	/* (MCC's install found, whose subtitles display.subtitles shows) */
+	/* (MCC's pack of subtitles found, in paths.mcc, mcc_maps or Steam, whose
+	lines display.subtitles shows) */
 	if (!strcmp(name, "mcc_subtitles"))
 		return subtitles_available();
 	if (!strcmp(name, "gyro"))

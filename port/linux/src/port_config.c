@@ -675,9 +675,11 @@ static const struct config_setting config_settings[] =
 		"Show the campaign's dialogue (the radio, the cutscenes, the Marines'\n"
 		"conversations) as subtitles at the bottom of the screen while each line\n"
 		"plays, with its speaker where the sound's name gives it. The lines are\n"
-		"read from your own copy of Halo: The Master Chief Collection, installed\n"
-		"with Steam (paths.steam finds another library); without it none are\n"
-		"shown. Nothing of MCC's comes with the game." },
+		"read from your own copy of Halo: The Master Chief Collection: its\n"
+		"halo1/prebuild/paks/initial_textures.s3dpak, found in the install\n"
+		"paths.mcc names, in the mcc_maps folder's prebuild/paks, or in Steam's\n"
+		"libraries (paths.steam's first); without it none are shown. Nothing\n"
+		"of MCC's comes with the game." },
 	{ "display.subtitles_language", _config_string, "\"game\"", "HALO_SUBTITLES_LANGUAGE", _environment_value,
 		_platform_all,
 		"The subtitles' language: \"game\" (game.language's, English for\n"

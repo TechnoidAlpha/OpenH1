@@ -247,7 +247,7 @@
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/help_strings">
 		<string text=""/>
 		<string text=""/>
-		<string text="Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.|Read from your own Halo: The Master Chief Collection installed with Steam: without it, this is off."/>
+		<string text="Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.|Read from your own Halo: The Master Chief Collection (its install or mcc_maps): without it, this is off."/>
 		<string text="The subtitles' language. Game's follows the game's language. A line the game's font cannot draw is shown in English."/>
 		<string text=""/>
 		<string text="Shifts the colors the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are."/>
