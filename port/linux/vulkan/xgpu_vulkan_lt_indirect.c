@@ -24,8 +24,9 @@ its modes there), drawn after the direct light (xgpu_vulkan_lt.c) each frame:
    fragments (the device's fragment stores; the backend's barrier after a
    pass makes them visible to the passes after it). No warm-up: the cache
    converges a bounce a frame, each frame's work a normal frame's. A path
-   (and a grid cell, 6.) whose light cannot change and is known is drawn
-   in its turn only, a rotating share a frame (lt/indirect.glsl's rotation);
+   (and a grid cell, 6.) out of every dynamic light's reach, known, is
+   drawn in its turn only, a rotating share a frame (lt/indirect.glsl's
+   rotation);
 4. the bounce upsampled on each pixel's surface and added to the direct
    light's sample: the one diffuse signal the denoiser then takes ("denoise",
    its gradients still the direct light's alone: their previous samples are

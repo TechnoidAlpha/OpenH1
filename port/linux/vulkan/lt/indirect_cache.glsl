@@ -34,16 +34,18 @@
 // there (one lookup): one trace and one lookup a bounce, so the cache converges to the light of every bounce, a bounce
 // a frame. Each vertex on the structure adds its sample into its entries (its level and the next: the lookups blend
 // the two) with atomics.
-// A path whose first entry is settled (its light cannot change and is known: lt/indirect.glsl's cache_entry_settled)
-// is drawn in its turn only, once in DYNAMIC_FRAMES frames (lt/indirect.glsl's rotation); every other path every frame.
+// A path whose first entry is settled (known, no dynamic light in its reach, no movable object met:
+// lt/indirect.glsl's cache_entry_settled) is drawn in its turn only, once in DYNAMIC_FRAMES frames (lt/indirect.glsl's
+// rotation); every other path every frame.
 //
 // Resolve (RESOLVE, a texel a bucket): each entry's samples this frame merged into its means, counted:
 // - static layer: an exact mean up to STATIC_COUNT samples (the level's light does not change), but where the entry's
 //   samples met a movable object (an object instance: a door, a vehicle, a biped) within the dynamic layer's
 //   history, its history is the dynamic layer's: what moves updates as fast as the dynamic light does;
 // - dynamic layer: DYNAMIC_FRAMES frames' worth of samples (a moving light's bounce trails its direct light by no more
-//   than the direct light's own history), started again where the dynamic lights about the entry change (a light
-//   came or went: its light-id hash), and let go of where no sample came for as long (its light is of the past);
+//   than the direct light's own history; a frame's worth the samples over the entry's age, the frames since its last),
+//   started again where the dynamic lights about the entry change (a light came or went: its light-id hash), and let
+//   go of where no sample came for as long after the rotation's turn it was owed (its light is of the past);
 // - an entry is let go of only where its bucket overflowed this frame (no room for a new cell): the one longest unwritten.
 //
 // The lit layers are merged as the indirect ones, by the same rules (STATIC_COUNT, DYNAMIC_FRAMES, the same keys

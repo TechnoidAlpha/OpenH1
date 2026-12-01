@@ -488,15 +488,16 @@ uint lights_hash(uvec4 mask)
 
 // ---------- the static work spread over frames (the cache's update paths, the light grid's cells)
 //
-// Work whose answer cannot change from one frame to the next (an entry or a cell lit by the level's own light alone,
-// whose history already holds enough samples) is done for a rotating share of its texels a frame: one period's
-// frames take every texel once. Everything whose light can change (a dynamic light or the flashlight in reach, the
-// dynamic layer holding light, a movable object met within the dynamic layer's history) or that is not known yet (a
-// new entry or cell: map load, a cut, the view moving on) is done every frame, as before. The rotated work is
-// therefore a mean of a light that does not change: its estimator needs no age (the cache's static layer is an exact
-// mean, the grid's cell a count-capped mean of the same light), and the light that can change keeps its frame-counted
-// history. A texel's turn goes by its 8x8 tile of the draw (a warp's texels: a warp whose texels all wait their turn
-// exits as one), tile t in the frames f with t = f mod period.
+// Work whose light comes from nothing near that can change (an entry or a cell out of every dynamic light's reach and
+// the flashlight's, no movable object met, its history already holding enough samples) is done for a rotating share of
+// its texels a frame: one period's frames take every texel once. Everything a dynamic light or the flashlight reaches,
+// or that met a movable object within the dynamic layer's history, or that is not known yet (a new entry or cell: map
+// load, a cut, the view moving on) is done every frame, as before. The rotated work's static light is a mean of a
+// light that does not change (the cache's static layer an exact mean, the grid's cell a count-capped mean): no age
+// owed. Its dynamic part (the bounce of a dynamic light out of its reach) is refreshed in its turn: the cache keeps
+// DYNAMIC_FRAMES frames' worth of it by the entry's own age (cache_resolve_main), so it trails by at most one period.
+// A texel's turn goes by its 8x8 tile of the draw (a warp's texels: a warp whose texels all wait their turn exits as
+// one), tile t in the frames f with t = f mod period.
 
 // the rotation's frame (xgpu_vulkan_lt_indirect.c's indirect_parameters: the frame's number from 1)
 uint rotation_frame()
@@ -511,9 +512,10 @@ bool rotation_turn(ivec2 texel, int width, uint period)
     return period <= 1u || tile % period == rotation_frame() % period;
 }
 
-// a dynamic light reaches p: a row of the light table whose range holds the light grid's cell about p (its mask), or
-// the flashlight on and p within its radius of its lamp (its range window is 0 there: neither its light nor its
-// bounce off what it lights reaches farther)
+// a dynamic light reaches p: p within the range of a row of the light table (one of the light grid's cell's about p,
+// its mask; a row of no range (1 / range 0) or a directional one everywhere), or the flashlight on and p within its
+// radius of its lamp: the range window ((1 - (d / r)^4)^2, range_window) is 0 beyond, so its light ends there (the
+// bounce off what it lights near the edge, out of reach, is the rotation's: refreshed in its turn)
 bool dynamic_lights_reach(vec3 p)
 {
     if (pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0 &&
@@ -524,29 +526,35 @@ bool dynamic_lights_reach(vec3 p)
     uvec4 mask = cell_lights(p);
     for (int word = 0; word < 4; word++)
     {
-        int rows = pass.lights.x - word * 32;
-        if (rows <= 0)
-            break;
-        if ((mask[word] & (rows >= 32 ? 0xFFFFFFFFu : (1u << uint(rows)) - 1u)) != 0u)
-            return true;
+        uint bits = mask[word];
+        while (bits != 0u)
+        {
+            int row = word * 32 + findLSB(bits);
+            bits &= bits - 1u;
+            if (row >= pass.lights.x)
+                return false;
+            vec4 t4 = row_texel(row, 4);
+            if (t4.w < 0.0)
+                continue;
+            float inverse_range = row_texel(row, 1).w;
+            if (int(t4.w) == DIRECTIONAL || inverse_range <= 0.0 ||
+                distance(p, row_texel(row, 0).xyz) * inverse_range < 1.0)
+                return true;
+        }
     }
     return false;
 }
 
-// a cache entry whose light cannot change and is known: it exists, its static layer holds at least needed samples,
-// no movable object met within window frames of frame (its E_MOVED rule), and its dynamic layers hold no light
+// a cache entry whose light is known and changes only with what it is not near: it exists, its static layer holds at
+// least needed samples, and no movable object met within window frames of frame (its E_MOVED rule). (Its dynamic
+// layers may hold the bounce of a dynamic light out of its reach, which the rotation refreshes in its turn: the
+// resolve keeps DYNAMIC_FRAMES frames' worth of it by the entry's own age, cache_resolve_main)
 bool cache_entry_settled(int entry, float needed, uint frame, uint window)
 {
     if (entry < 0 || uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) < needed)
         return false;
     uint moved = rcache.words[cache_word(entry, E_MOVED)];
-    if (moved != 0u && frame - moved < window)
-        return false;
-    for (int c = 0; c < 3; c++)
-        if (unpackHalf2x16(rcache.words[cache_word(entry, E_DYNAMIC + 2u * uint(c))]).x != 0.0)
-            return false;
-    uint at = cache_word(entry, E_LIT_DYNAMIC);
-    return all(equal(vec3(unpackHalf2x16(rcache.words[at]), unpackHalf2x16(rcache.words[at + 1u]).x), vec3(0.0)));
+    return moved == 0u || frame - moved >= window;
 }
 
 // the cache's indirect light at a hit (THE lookup: every consumer's, lt/indirect_cache.glsl's cache_query): its
@@ -1728,9 +1736,9 @@ void cache_resolve_main(ivec2 texel)
             cache_layer_clear(entry, E_STATIC, E_STATIC_COUNT, 6u);
             cache_layer_clear(entry, E_LIT_STATIC, E_LIT_STATIC_COUNT, 2u);
         }
-        // (the dynamic layer let go of where its lights changed, or no sample came for as long as its history: its
-        // light is of the past)
-        if ((hashes >> 16) != dynamic_key || (n <= 0.0 && frame - stamp > uint(DYNAMIC_FRAMES)))
+        // (the dynamic layer let go of where its lights changed, or no sample came for as long as its history after the
+        // rotation's turn it was owed (cache_update_main: once in DYNAMIC_FRAMES frames): its light is of the past)
+        if ((hashes >> 16) != dynamic_key || (n <= 0.0 && frame - stamp > 2u * uint(DYNAMIC_FRAMES)))
         {
             cache_layer_clear(entry, E_DYNAMIC, E_DYNAMIC_COUNT, 6u);
             cache_layer_clear(entry, E_LIT_DYNAMIC, E_LIT_DYNAMIC_COUNT, 2u);
@@ -1754,16 +1762,20 @@ void cache_resolve_main(ivec2 texel)
         uint moved = rcache.words[cache_word(entry, E_MOVED)];
         bool movable = moved != 0u && frame - moved < uint(DYNAMIC_FRAMES);
         vec3 offset = cache_vec3(entry, E_SUM_OFFSET);
+        // (DYNAMIC_FRAMES frames' worth of samples: this frame's n came over the frames since the entry's last
+        // samples (its age: 1 where written every frame, the rotation's period where only in its turn), so a frame's
+        // worth is n / age. Where the age passes the history, the new samples alone are kept)
+        float worth = DYNAMIC_FRAMES / float(max(frame - stamp, 1u));
         float keep = cache_merge(entry, E_STATIC, E_STATIC_COUNT, E_SUM_STATIC, n,
-            movable ? DYNAMIC_FRAMES * n : STATIC_COUNT);
-        cache_merge(entry, E_DYNAMIC, E_DYNAMIC_COUNT, E_SUM_DYNAMIC, n, DYNAMIC_FRAMES * n);
+            movable ? worth * n : STATIC_COUNT);
+        cache_merge(entry, E_DYNAMIC, E_DYNAMIC_COUNT, E_SUM_DYNAMIC, n, worth * n);
         // (the lit layers: their own samples, the same caps by their count)
         float lit_n = uintBitsToFloat(rcache.words[cache_word(entry, E_SUM_LIT_COUNT)]);
         if (lit_n > 0.0)
         {
             cache_merge_lit(entry, E_LIT_STATIC, E_LIT_STATIC_COUNT, E_SUM_LIT_STATIC, lit_n,
-                movable ? DYNAMIC_FRAMES * lit_n : STATIC_COUNT);
-            cache_merge_lit(entry, E_LIT_DYNAMIC, E_LIT_DYNAMIC_COUNT, E_SUM_LIT_DYNAMIC, lit_n, DYNAMIC_FRAMES * lit_n);
+                movable ? worth * lit_n : STATIC_COUNT);
+            cache_merge_lit(entry, E_LIT_DYNAMIC, E_LIT_DYNAMIC_COUNT, E_SUM_LIT_DYNAMIC, lit_n, worth * lit_n);
         }
         rcache.words[cache_word(entry, E_SUM_LIT_COUNT)] = 0u;
         // (the centroid by the static layer's counts: where its samples were)
@@ -2354,10 +2366,10 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
         }
     }
     // (out of its turn (the rotation, rotation_turn: the draw's 8x8 tiles over the history's own frames, so every cell is
-    // lit again within the window its mean already spans), a cell keeps its history as it is where its light cannot
-    // change and is known: its history full (the count at the cap), the cache holding its point whole (its own ray
-    // otherwise), no dynamic light in reach and the cache's open-air entry there settled (no dynamic light in its
-    // layers, no movable object met). Its mean is of a light that does not change: no sample of it is owed)
+    // lit again within the window its mean already spans), a cell keeps its history as it is where its light comes
+    // from nothing near that can change and is known: its history full (the count at the cap), the cache holding its
+    // point whole (its own ray otherwise), no dynamic light in reach and the cache's open-air entry there settled (no
+    // movable object met))
     float cap = max(pass.indirect[3].w, 1.0);
     if (!rotation_turn(texel, GRID_WIDTH, uint(cap)) && count >= cap && held && coverage >= 1.0 &&
         !dynamic_lights_reach(p))
