@@ -1644,12 +1644,12 @@ void main()
         else if (receiver == 0)
             lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
     }
-    // (lit live: the visible sky's direct light, the sky map's, SKY_RAYS samples a frame as a wide fill's rays were,
+    // (lit live: the visible sky's direct light, the sky map's, one sample a frame (a ray a sun's, above),
     // SUN_FIRST where the pixel has no history: lt/e1.frag's sky_direct)
     if ((pass.lights.z & LIGHTS_REAL) != 0)
     {
         bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
-        lit += sky_direct(p, n, shaded, pixel, fresh ? max(SUN_FIRST, SKY_RAYS) : SKY_RAYS);
+        lit += sky_direct(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
     }
     vec3 mean = vec3(0.0);
     float count = 0.0;
