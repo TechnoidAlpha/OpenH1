@@ -325,6 +325,15 @@ def record(args):
             # (the source, for a remake when a newer replay refuses it: tools/rt2_bench_remake.py)
             "setting_off": bool(args.setting_off), "set": list(args.set), "at_given": args.at,
             "shots": shots, "shot_every": SHOT_EVERY, "recorded": time.strftime("%Y-%m-%d %H:%M")}
+    if args.setting_off and not on_windows:
+        # (rt2_clips.settings' classic side is true classic: checked in the game's log, not assumed)
+        enhanced = ssh(args.host, f"grep -m3 -E {shlex.quote(rt2_clips.NOT_CLASSIC_LOG)} ~/{folder}/game.log || true",
+                       check=False).strip()
+        if enhanced:
+            raise SystemExit(f"rt2_bench: the classic recording was not true classic ({args.host}:~/{folder}): "
+                             f"{enhanced}")
+        meta["config_profile"] = rt2_clips.TRUE_CLASSIC_PROFILE
+        meta["classic_settings"] = rt2_clips.true_classic_env()
     service = open_service(args.host, args.build, folder)
     try:
         meta["frames"] = service.ask({"cmd": "info"})["frames"]
