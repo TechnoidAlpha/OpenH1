@@ -3671,6 +3671,141 @@ static int fog_pass_take(void)
 	return 1;
 }
 
+/* Halo's fog screen (rasterizer_xbox_environment_fog.c's
+_rasterizer_environment_fog_screen_begin, _draw and _end), with the
+ray-traced lighting a medium of the light pass's (lt/fog.glsl's
+fog_screen_ramp, lt/compose.frag's fog_screen_noise), read from its own
+draws in a view the material pass owns: what the window's draws gave this
+frame (taking: xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_fog_screen; its
+layers' stages; whether its depth ramp was drawn), handed to the light pass
+at the next frame's (fog_screen_give: the screen's draws come after the
+compose) */
+static struct
+{
+	struct xgpu_vulkan_lt_fog_screen taking;
+	struct xgpu_stream_texture_stage stages[XGPU_VULKAN_RT_FOG_SCREEN_LAYERS];
+	int ramp_seen;
+} fog_screen;
+
+/* its depth ramp's draw (its begin's alpha pre-pass, of the level's
+surfaces and of the models in front of it: the planar fog density bitmap
+at (z - near) / (far - near), its combiner's alpha (1 - t) c0.a + t, the
+near density over the far, written as 1 less it, the final combiner's G
+1 - r0.a; the combiner states by xdk_pdb.h's D3DRS_PS* order:
+PSALPHAINPUTS0 0, PSALPHAOUTPUTS0 26, PSFINALCOMBINERINPUTSEFG 9) */
+static int fog_screen_ramp_draw(const struct xgpu_stream_pipeline_define *definition)
+{
+	const uint32_t *state = definition ? definition->key.pixel.combiner_state : NULL;
+
+	return state && state[0] == 0x28110820u && state[26] == 0xC00u && state[9] == 0x3C00u;
+}
+
+/* ... its layers' draw (its end's: one triangle fan over the window, four
+combiners whose first two take each layer's map by its stage's constant in
+dot products, PSRGBINPUTS0 34 (t0, c0, t1, c1), PSRGBOUTPUTS0 45 and 1 46,
+PSFINALCOMBINERINPUTSABCD 8 (t0, c0, the EF product, zero): xdk_d3d8.h's
+check of 0x3089 and 0x30ab) */
+static int fog_screen_layers_draw(const struct xgpu_stream_pipeline_define *definition)
+{
+	const uint32_t *state = definition ? definition->key.pixel.combiner_state : NULL;
+
+	return state && state[34] == 0x08010902u && state[45] == 0x3089u && state[46] == 0x30abu &&
+		state[8] == 0x08010f00u;
+}
+
+/* an 8-bit colour (0 to 1 each) as r << 16 | g << 8 | b */
+static uint32_t fog_screen_colour(const float *c)
+{
+	uint32_t packed = 0;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		float v = c[axis] < 0.0f ? 0.0f : c[axis] > 1.0f ? 1.0f : c[axis];
+
+		packed = packed << 8 | (uint32_t)(v * 255.0f + 0.5f);
+	}
+	return packed;
+}
+
+/* the draw's part of the fog screen taken (in a view the material pass
+owns); TRUE where it is its layers' draw, then left out: the compose applies
+them. Its depth ramp's draws are drawn as before (alpha and depth alone,
+which the layers' draw no longer reads) */
+static int fog_screen_take(void)
+{
+	const struct xgpu_stream_pipeline_define *definition = stream.definition;
+	struct xgpu_vulkan_lt_fog_screen *taking = &fog_screen.taking;
+
+	if (fog_screen_ramp_draw(definition))
+	{
+		/* (its texture coordinate, the vertex constant -84: the eye's
+		forward by 1 / (far - near), and w -(eye . forward + near) / (far -
+		near); the eye the pass's, this frame's) */
+		const float *row = stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 84];
+		const float *eye = decal.pass.camera[0];
+		float k = sqrtf(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
+
+		if (k > 0.0f)
+		{
+			taking->ramp[0] = -row[3] / k - (eye[0] * row[0] + eye[1] * row[1] + eye[2] * row[2]) / k;
+			taking->ramp[1] = taking->ramp[0] + 1.0f / k;
+			taking->ramp[2] = stream.uniforms.ps_c0[0][3];
+			fog_screen.ramp_seen = 1;
+		}
+		return 0;
+	}
+	if (!fog_screen_layers_draw(definition))
+		return 0;
+	{
+		const uint32_t *state = definition->key.pixel.combiner_state;
+		int layer, layers;
+
+		/* (its layers: the second, third and fourth read where its
+		combiners take them, 1 - t1 in the second's alpha B, 1 - t2 and
+		1 - t3 in the third's A and B; ONE where there is none) */
+		layers = 1 + ((state[1] >> 16 & 0xffu) == 0x29u) + ((state[2] >> 24 & 0xffu) == 0x2au) +
+			((state[2] >> 16 & 0xffu) == 0x2bu);
+		/* (each layer's map's weights: stage 0's c0 and c1, stage 1's;
+		its texture coordinates' rows, the vertex constants -81 to -74) */
+		for (layer = 0; layer < layers; layer++)
+		{
+			const float *c = layer & 1 ? stream.uniforms.ps_c1[layer >> 1] : stream.uniforms.ps_c0[layer >> 1];
+
+			memcpy(taking->colours[layer], c, sizeof(taking->colours[layer]));
+			memcpy(taking->transforms[layer], stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 81 + 2 * layer],
+				sizeof(taking->transforms[layer]));
+			fog_screen.stages[layer] = stream.stages[layer].stage;
+		}
+		taking->layers = (float)layers;
+		/* (its colour: the final combiner's c0, the screen's or the planar
+		fog's) */
+		taking->ramp[3] = (float)fog_screen_colour(stream.uniforms.ps_final_c0);
+		/* (drawn over the window's colour: its begin's pass with a depth
+		ramp draws its layers into alpha alone first) */
+		if (definition->key.color_mask & 7u)
+			taking->fans += 1.0f;
+	}
+	return 1;
+}
+
+/* the fog screen the window's last frame drew handed to the light pass
+(before its light), and taken again from this frame's draws: no ramp drawn,
+its layers over the window from the eye on (R 1) */
+static void fog_screen_give(void)
+{
+	struct xgpu_vulkan_lt_fog_screen *taking = &fog_screen.taking;
+
+	if (!fog_screen.ramp_seen)
+	{
+		taking->ramp[0] = taking->ramp[1] = 0.0f;
+		taking->ramp[2] = 1.0f;
+	}
+	xgpu_vulkan_rt_fog_screen_maps(fog_screen.stages, (uint32_t)taking->layers);
+	xgpu_vulkan_lt_fog_screen(taking);
+	memset(&fog_screen, 0, sizeof(fog_screen));
+}
+
 /* (M7) the light pass's material draws in their twins' place: the light
 pass on and not checking (HALO_LT_MATERIAL_CHECK=1), read again with the
 pass's settings (a replay's setting applies); the pre-pass's, and a map's
@@ -3827,6 +3962,10 @@ static void draw_input(const struct draw_input *input)
 	/* (the fog pass, in a view the material pass owns: the light pass's
 	medium in its place, fog_pass_take; nor prepared) */
 	if ((material.owned && fog_pass_take()) || (material_preparing() && fog_pass(stream.definition)))
+		return;
+	/* (the fog screen's layers, in a view the material pass owns: the light
+	pass's medium in their place, fog_screen_take; nor prepared) */
+	if ((material.owned && fog_screen_take()) || (material_preparing() && fog_screen_layers_draw(stream.definition)))
 		return;
 	/* (M3: a model's draw the compose lit, drawn without its colour, made
 	now and waited for where it is not yet: never its forward colour in
@@ -7372,6 +7511,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			constants as the game set them for the window, the vertex
 			constants -88 to -85, rasterizer_xbox.c's _rasterizer_window_fog) */
 			xgpu_vulkan_lt_fog_given((const float (*)[4])stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 88]);
+			/* (and the fog screen its last frame drew: fog_screen_give) */
+			if (xgpu_vulkan_lt_mode())
+				fog_screen_give();
 			if (!xgpu_vulkan_lt_draw(prepass.inputs, xgpu_vulkan_lt_mode() ? &lt_pass : &record->pass, cells,
 				&lights_block))
 				xgpu_vulkan_rt_bounce_draw(prepass.inputs, &record->pass);

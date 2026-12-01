@@ -1005,6 +1005,15 @@ each frame before the pass; and whether a slot's cube map has been found */
 #define XGPU_VULKAN_RT_GELS 8u
 void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS]);
 int xgpu_vulkan_rt_gel_found(uint32_t slot);
+/* the fog screen's layers' maps (the hit set's binding 1 past the scene's
+slots: XGPU_VULKAN_RT_FOG_SCREEN_SLOT, one a layer, which the compose reads,
+lt/compose.frag's fog_screen_noise): each layer's frame of the screen's map
+as the game's screen draw sampled it (its stages; count of them, the rest
+none), set before the pass */
+#define XGPU_VULKAN_RT_FOG_SCREEN_SLOT 512u
+#define XGPU_VULKAN_RT_FOG_SCREEN_LAYERS 4u
+struct xgpu_stream_texture_stage;
+void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stages, uint32_t count);
 void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, uint32_t count);
 /* the instances that moved since (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;

@@ -182,6 +182,9 @@ layout(set = 0, binding = 1, std140) uniform Pass
     // 0 where the level is not lit live), lt/fog.glsl's fog_step_scatter; w 1 where the fog's atmosphere is dominant
     // (xgpu_vulkan_lt_indirect.c's fog_dominant, lt/fog.glsl's fog_eye_share)
     layout(offset = 1600) vec4 fog_sky;
+    // the fog screen's depth ramp (xgpu_vulkan_lt_indirect.c's fog_screen, lt/fog.glsl's fog_screen_ramp): its near
+    // and far view distances, its near density over its far, its colour (8-bit r, g, b packed); all 0 none
+    layout(offset = 1616) vec4 fog_screen;
 #endif
 } pass;
 

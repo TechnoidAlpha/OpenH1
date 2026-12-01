@@ -317,6 +317,8 @@ static struct
 	struct xgpu_vulkan_pipeline_description scale_down, scale_up, scale_down_material;
 	/* (the compose, M3: its pipeline for the window's colour format last drawn) */
 	struct xgpu_vulkan_pipeline_description compose;
+	/* (the fog screen the compose applies: xgpu_vulkan_lt_fog_screen) */
+	struct xgpu_vulkan_lt_fog_screen fog_screen;
 	/* (the material pass's targets at the lighting's pixels, and whether
 	this frame's: lt_scaled) */
 	struct xgpu_vulkan_image *low_materials[3];
@@ -3744,7 +3746,14 @@ struct lt_scale_params
 {
 	int32_t other_corners[4];
 	int32_t sizes[4];
+	/* (the compose's: the fog screen's layers, lt/compose.frag's
+	fog_screen_noise: their texture coordinates' rows, their colours, and x
+	how many, y the times they were drawn; zero none) */
+	float fog_screen_transforms[8][4];
+	float fog_screen_colours[4][4];
+	float fog_screen_count[4];
 };
+_Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_scale_params) <= 192 * 16, "the scale parameters within the uniforms");
 
 /* whether the pass may be drawn at a reduced resolution: our denoiser's
 (DLSS Ray Reconstruction upscales its own) */
@@ -3875,8 +3884,23 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	textures[6] = decals;
 	memset(&params, 0, sizeof(params));
 	params.sizes[0] = decals_alone != 0;
+	memcpy(params.fog_screen_transforms, lt.fog_screen.transforms, sizeof(params.fog_screen_transforms));
+	memcpy(params.fog_screen_colours, lt.fog_screen.colours, sizeof(params.fog_screen_colours));
+	params.fog_screen_count[0] = lt.fog_screen.layers;
+	params.fog_screen_count[1] = lt.fog_screen.fans;
 	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
 	return 1;
+}
+
+void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen)
+{
+	static const float none[4];
+
+	if (screen && screen->layers > 0.0f && screen->fans > 0.0f)
+		lt.fog_screen = *screen;
+	else
+		memset(&lt.fog_screen, 0, sizeof(lt.fog_screen));
+	xgpu_vulkan_lt_fog_screen_ramp(lt.fog_screen.layers > 0.0f ? lt.fog_screen.ramp : none);
 }
 
 /* a window's corners (or a rectangle) at 1/scale, clamped to extent */
