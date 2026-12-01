@@ -18,8 +18,12 @@ CASES = [
 
 JSMN = '#include "../../third_party/jsmn/jsmn.h"'
 
-# one thread's pthread.h: no locks needed, and no thread started (the case asks in its stead)
-PTHREAD = """typedef int pthread_mutex_t, pthread_cond_t, pthread_t;
+# one thread's pthread.h: no locks needed, and no thread started (the case asks in its stead). (Its types renamed:
+# the C library's own headers may already have declared pthread_t's.)
+PTHREAD = """typedef int test_mutex_t, test_cond_t, test_thread_t;
+#define pthread_mutex_t test_mutex_t
+#define pthread_cond_t test_cond_t
+#define pthread_t test_thread_t
 #define PTHREAD_MUTEX_INITIALIZER 0
 #define PTHREAD_COND_INITIALIZER 0
 #define pthread_mutex_lock(lock) ((void)(lock))
