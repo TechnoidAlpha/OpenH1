@@ -71,9 +71,9 @@ unsigned long long platform_shared_clock_microseconds(void);
 
 enum
 {
-	/* the definitions kept (a table of them by tag index, open addressing:
-	a power of two) */
-	WORLD_RT_DEFINITIONS = 1024,
+	/* the definitions kept (a table of them by tag index and detail, open
+	addressing: a power of two) */
+	WORLD_RT_DEFINITIONS = 2048,
 	/* the most objects of a frame read (world_scene.h's
 	WORLD_SCENE_MAXIMUM_INSTANCES) */
 	WORLD_RT_OBJECTS = 2048,
@@ -153,6 +153,9 @@ none), or the box where none has */
 struct world_rt_definition
 {
 	long definition; /* its tag index; -1 an empty entry */
+	/* (as drawn) the detail its model's mesh is of (world_rt_source_detail:
+	an entry each detail drawn); 0 otherwise */
+	short detail;
 	short node_count;
 	short boxed;
 	/* (as drawn) its meshes are its model's as drawn; or
@@ -1602,11 +1605,11 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 
 	memset(&mesh, 0, sizeof(mesh));
 	memset(&part, 0, sizeof(part));
-	expected = world_rt_source_model_mesh(definition, &mesh, NULL);
+	expected = world_rt_source_model_mesh(definition, entry->detail, &mesh, NULL);
 	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh))
 		goto done;
 	inverses = malloc(sizeof(*inverses) * WORLD_RT_NODES);
-	count = inverses ? world_rt_source_model_mesh(definition, &mesh, inverses) : 0;
+	count = inverses ? world_rt_source_model_mesh(definition, entry->detail, &mesh, inverses) : 0;
 	/* (past the budget: its collision meshes; a skinned one's own is
 	counted as each object of it is posed) */
 	if (count != expected || (!world_rt_blended(mesh.vertices, mesh.vertex_count) && !world_rt_render_fits(count, 0)))
@@ -1629,8 +1632,8 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		struct world_rt_source_mesh lamps;
 
 		memset(&lamps, 0, sizeof(lamps));
-		if (world_rt_source_model_lamps(definition, &lamps) > 0 && world_rt_source_mesh_make(&lamps) &&
-			world_rt_source_model_lamps(definition, &lamps) > 0)
+		if (world_rt_source_model_lamps(definition, entry->detail, &lamps) > 0 && world_rt_source_mesh_make(&lamps) &&
+			world_rt_source_model_lamps(definition, entry->detail, &lamps) > 0)
 		{
 			world_rt_lamps_made(entry, -1, &lamps, inverses);
 		}
@@ -1754,11 +1757,12 @@ static long world_rt_collision_meshes(long definition, short node_count, unsigne
 	return triangles;
 }
 
-/* a definition's meshes, made as it is first drawn (NULL: none can be
-kept) */
-static struct world_rt_definition *world_rt_definition(long definition)
+/* a definition's meshes at a detail (world_rt_source_detail's; as drawn
+alone: the collision meshes have none), made as it is first drawn at it
+(NULL: none can be kept) */
+static struct world_rt_definition *world_rt_definition(long definition, short detail)
 {
-	unsigned long slot = ((unsigned long)definition * 2654435761UL) & (WORLD_RT_DEFINITIONS - 1);
+	unsigned long slot;
 	struct world_rt_definition *entry;
 	long probes;
 	int any = 0, item = 0;
@@ -1772,10 +1776,13 @@ static struct world_rt_definition *world_rt_definition(long definition)
 		for (probes = 0; probes < WORLD_RT_DEFINITIONS; probes++)
 			world_rt.definitions[probes].definition = -1;
 	}
+	if (!world_rt.render_geometry)
+		detail = 0;
+	slot = (((unsigned long)definition + (unsigned long)detail * 40503UL) * 2654435761UL) & (WORLD_RT_DEFINITIONS - 1);
 	for (probes = 0; probes < WORLD_RT_DEFINITIONS; probes++, slot = (slot + 1) & (WORLD_RT_DEFINITIONS - 1))
 	{
 		entry = &world_rt.definitions[slot];
-		if (entry->definition == definition)
+		if (entry->definition == definition && entry->detail == detail)
 			return entry;
 		if (entry->definition == -1)
 			break;
@@ -1784,6 +1791,7 @@ static struct world_rt_definition *world_rt_definition(long definition)
 		return NULL;
 	memset(entry, 0, sizeof(*entry));
 	entry->definition = definition;
+	entry->detail = detail;
 	entry->node_count = world_rt_source_definition(definition, entry->sphere, &item);
 	if (entry->node_count > WORLD_RT_NODES)
 		entry->node_count = WORLD_RT_NODES;
@@ -2108,10 +2116,11 @@ void world_rt_frame(unsigned long frame)
 	/* (the objects; the static scenery the field and its pages hold, a
 	tree or a rock, as the structure is: owner 0, so it stops a ray and
 	occludes nothing, its occlusion the field's, not counted twice, yet a
-	shadow's ray stops at it. Held weapons and equipment are not here
-	(world_proxies_source_instances: their holder covers them, and they
-	would shade the hands holding them), nor the first-person weapon and
-	hands, drawn in a view of their own, not in the world) */
+	shadow's ray stops at it. A held weapon or equipment is its holder's
+	own: its holder's owner, so the hands holding it are not shaded by it
+	nor it by them, and its holder's kind (the viewer's own body's, which
+	the eye's rays leave out). The first-person weapon and hands, drawn in
+	a view of their own, come after) */
 	object_count = world_proxies_source_instances(world_rt.objects, WORLD_RT_OBJECTS);
 	for (object_index = 0; object_index < object_count && count < WORLD_RT_INSTANCES; object_index++)
 	{
@@ -2124,7 +2133,7 @@ void world_rt_frame(unsigned long frame)
 		shadow the lightmap lacks (lt/e1.frag's sun_share: the sun's share
 		taken off a lightmap already dark there, below 0 in a channel) */
 		int structure = object->baked || (lt_lights_pass_on() && world_proxies_source_lightmapped(object->id));
-		unsigned long owner = structure ? 0 : world_rt_owner(object->id);
+		unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);
 		/* (the body a local player sees from in first person: its own mask,
 		as drawn) */
 		unsigned int kind = structure ? WORLD_RT_STRUCTURE : object->first_person && world_rt.render_geometry ?
@@ -2137,7 +2146,9 @@ void world_rt_frame(unsigned long frame)
 		short node_count, node_index, permutation_count;
 		int fixture_lit;
 
-		definition = world_rt_definition(object->definition);
+		/* (as drawn: at the detail it is drawn at, render_model's) */
+		definition = world_rt_definition(object->definition,
+			world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0);
 		if (!definition || definition->node_count <= 0)
 			continue;
 		world_rt.adding_object = object->id;
@@ -2204,7 +2215,8 @@ void world_rt_frame(unsigned long frame)
 			instance->pad = (unsigned int)object->id;
 			/* (its lamps, on their nodes as posed; none of a light fixture
 			lit live: its light is its spot, its lens's glow that light seen) */
-			if (definition->lamp_count > 0 && kind == WORLD_RT_OBJECT && !dynamic_lights_fixture_lit(object->id))
+			if (definition->lamp_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
+				!dynamic_lights_fixture_lit(object->id))
 			{
 				float transform[3][4];
 				struct world_rt_source_shading shading;
@@ -2248,8 +2260,10 @@ void world_rt_frame(unsigned long frame)
 			}
 		}
 		/* (its lamps, on their nodes, moved with it; as above, none of a
-		light fixture lit live) */
-		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit)
+		light fixture lit live, nor of a held weapon: its glow's light is
+		the game's own lights' as before it was in the scene, group B's to
+		change) */
+		if (definition->lamp_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held)
 		{
 			float transform[3][4];
 			struct world_rt_source_shading shading;
@@ -2274,7 +2288,8 @@ void world_rt_frame(unsigned long frame)
 		{
 			long model, unit;
 			short node_count = world_rt_source_first_person(which, &model, &unit, world_rt.frames, WORLD_RT_NODES);
-			struct world_rt_definition const *definition = node_count > 0 ? world_rt_definition(model) : NULL;
+			struct world_rt_definition const *definition = node_count > 0 ?
+				world_rt_definition(model, world_rt_source_detail(model, -1)) : NULL;
 			unsigned long owner = WORLD_RT_FIRST_PERSON_OWNER + (unsigned long)which;
 			short node_index;
 

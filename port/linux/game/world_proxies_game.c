@@ -92,19 +92,26 @@ static short shape_class_of(short object_type)
 	}
 }
 
-/* an object that occludes: drawn, and not a held weapon or equipment (its
-holder's shapes cover it, and it would shade the hands holding it) */
+/* a held weapon or equipment's holder: its parent object (a unit, a
+vehicle whose gun it is); NONE for anything else */
+static long object_holder(long object_index)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
+
+	if (!object || object->object.parent_object_index == NONE ||
+		(object->object.type != _object_type_weapon && object->object.type != _object_type_equipment))
+		return NONE;
+	return object->object.parent_object_index;
+}
+
+/* an object that occludes: drawn, not a projectile or a sound (a held
+weapon or equipment too: object_holder says which) */
 static boolean object_occludes(long object_index)
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
 
 	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit))
 		return FALSE;
-	if (object->object.parent_object_index != NONE &&
-		(object->object.type == _object_type_weapon || object->object.type == _object_type_equipment))
-	{
-		return FALSE;
-	}
 	return object->object.type != _object_type_projectile && object->object.type != _object_type_sound_scenery;
 }
 
@@ -173,6 +180,13 @@ int world_proxies_source_lightmapped(long id)
 	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
 
 	return object && object_placed(id, object->definition_index, world_sdf_scenery_lightmapped);
+}
+
+long world_proxies_source_rays_object(long id)
+{
+	long holder = object_holder(id);
+
+	return holder != NONE ? holder : id;
 }
 
 int world_proxies_source_solid(long id)
@@ -388,8 +402,13 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 		instances[count].definition = scene[index].definition;
 		instances[count].baked = object_baked(scene[index].id, scene[index].definition);
 		instances[count].field_awaited = world_sdf_object_awaited(scene[index].definition);
-		instances[count].first_person = object_first_person(scene[index].id);
-		instances[count].shadowless = object_shadowless(scene[index].id);
+		instances[count].holder = object_holder(scene[index].id);
+		instances[count].held = instances[count].holder != NONE;
+		/* (a held one: its holder's, whose own it is) */
+		instances[count].first_person = object_first_person(instances[count].held ? instances[count].holder :
+			scene[index].id);
+		instances[count].shadowless = object_shadowless(scene[index].id) ||
+			(instances[count].held && object_shadowless(instances[count].holder));
 		count++;
 	}
 	return count;

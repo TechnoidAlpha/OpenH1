@@ -693,6 +693,15 @@ static real object_get_level_of_detail_pixels(
 #endif
 }
 
+/* port: an object's size on the screen as its level of detail is chosen
+(the ray-traced scene's models at the level drawn: port/linux/game/
+world_rt_game.c) */
+real render_objects_port_level_of_detail_pixels(
+	long object_index)
+{
+	return object_get_level_of_detail_pixels(object_index);
+}
+
 static void render_object_list(
 	struct object_render_data *data,
 	struct render_model_effect const *parent_model_effect,
