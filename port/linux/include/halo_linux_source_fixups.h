@@ -404,8 +404,21 @@ enum
 {
 	/* the shadow atlas's chain of passes (rasterizer_xbox_shadows.c) */
 	HALO_TIMING_SHADOW_BLUR = 29,
+	/* the sky drawn for the ray-traced lighting's sky light alone, not to
+	the screen (halo_sky_light_only) */
+	HALO_TIMING_SKY_LIGHT = 30,
 };
 void halo_timing_category(int category);
+/* (display.ray_traced_lighting) the sky's draws from now on (on) are for
+the light pass's sky map alone: sent as HALO_TIMING_SKY_LIGHT, which the
+backend draws into the sky's capture and never to the screen
+(render_sky.c, where the view sees no sky; port/linux/src/d3d8_device.c) */
+void halo_sky_light_only(int on);
+/* (display.ray_traced_lighting) the sky render_sky draws for the light
+pass's sky light where the view sees none (lt_lights.c: the level's sky,
+the one its light list's suns are of), NONE where none is (the pass off,
+no sky) */
+short lt_lights_sky_for_light(void);
 void halo_hdr_draw_kind(int kind);
 /* display.rt_reflections (port/linux/src/d3d8_device.c, xgpu.h's
 XGPU_RT_REFLECTION_*): the draws from now on, where their texture 3 is the

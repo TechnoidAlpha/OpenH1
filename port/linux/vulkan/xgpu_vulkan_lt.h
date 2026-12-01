@@ -40,13 +40,14 @@ enum
 DENOISE while it sends its light lists (display.ray_traced_lighting:
 xgpu_vulkan_lt_lights_on), OFF until it does and once it says it is off */
 int xgpu_vulkan_lt_mode(void);
-/* the sky map, the visible sky as a reflection's rays see it
+/* the sky map, the visible sky as the scene's sky light
 (xgpu_vulkan_lt_sky.c): the faces the sky was drawn into this frame and
 each face's right, up and forward (the stream's sky_capture; NULL none);
-the map made from them at the frame's pass (xgpu_vulkan_lt_sky_frame); its
-kernel's pipeline asked for with the pass's */
+the map made from them at the frame's pass (xgpu_vulkan_lt_sky_frame;
+light 0: what a ray sees alone, no light); its kernel's pipelines asked
+for with the pass's */
 void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*basis)[3][3]);
-void xgpu_vulkan_lt_sky_frame(void);
+void xgpu_vulkan_lt_sky_frame(int light);
 void xgpu_vulkan_lt_sky_prepare(void);
 /* the pass's pipelines (its kernels', the unified direct light's, the
 denoiser's, the indirect light's) asked for as the map's are made, so that

@@ -436,8 +436,9 @@ bool real_sky()
     return (pass.lights.z & LIGHTS_REAL) != 0;
 }
 
-// the sky's dome: the radiance of a ray that leaves the scene (its rows' power, the light a white surface facing
-// the whole unblocked dome shows)
+// the sky's dome: the radiance of a ray that leaves the scene where the sky tag's dome is a light (its rows' power,
+// the light a white surface facing the whole unblocked dome shows). Its row is no light where the drawn sky is
+// (xgpu_vulkan_lt.c's lt_sky_stand_in: its power 0), so this is none then; HALO_LT_SKY_LIGHT=0 (comparing) keeps it
 vec3 dome_radiance()
 {
     vec3 dome = vec3(0.0);
@@ -450,13 +451,27 @@ vec3 dome_radiance()
     return dome;
 }
 
-// the sky's light arriving at a hit that the cache has nothing for: one cosine ray from it to the dome (its later
+// the sky's light along a ray that leaves the scene: the drawn sky's (lt/sky.glsl's sky_light: the sky map's
+// radiance, the scene's sky light) and the dome's where it is the light instead
+vec3 sky_light_along(vec3 d)
+{
+    return sky_light(d) + dome_radiance();
+}
+
+// the sky's light a white surface facing n shows under the whole sky unblocked (a hit the cache has nothing for):
+// the drawn sky's harmonics and the dome's
+vec3 sky_light_facing(vec3 n)
+{
+    return sky_irradiance(n) + dome_radiance() * (0.5 + 0.5 * n.z);
+}
+
+// the sky's light arriving at a hit that the cache has nothing for: one cosine ray from it to the sky (its later
 // bounces left out)
 vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 {
     vec3 d = cosine_direction(n, stratified(pixel, salt));
     vec3 origin = p + n * ray_lift(p);
-    return dome_radiance() * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_AO);
+    return sky_light_along(d) * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_AO);
 }
 
 // the suns' direct light at a bounce's or a reflection's hit: ONE ray a sun, the narrow sun and the wide fill alike,
@@ -517,7 +532,7 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
     bool found;
     vec3 cached = cache_find(hit.p, hit.n, found);
     return suns_at(hit.p, hit.n, hit.shaded, pixel, salt) + (found ? vec3(0.0) : ray ? dome_at(hit.p, hit.n, pixel,
-        salt) : dome_radiance() * (0.5 + 0.5 * hit.shaded.z));
+        salt) : sky_light_facing(hit.shaded));
 }
 
 // a bounce hit's direct light (the pass's units: the irradiance its albedo reflects): every kind of light at the hit,
@@ -605,10 +620,10 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given,
         {
             first = hit;
             if (!hit.attributes)
-                return !hit.hit && real_sky() ? dome_radiance() : vec3(0.0);
+                return !hit.hit && real_sky() ? sky_light_along(d) : vec3(0.0);
         }
         else if (!hit.hit)
-            return first.albedo * (direct0 + dome_radiance());
+            return first.albedo * (direct0 + sky_light_along(d));
         else if (!hit.attributes)
             return first.albedo * (direct0 + vec3(0.0));
         bool traced = depth == 1 || !given;
@@ -733,9 +748,12 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // M5 makes them the materials' emission, ~/dev/rt2-material-pass.md section 5)
         // (a miss: the dome's where the level is lit live (real), hit_path's)
         Hit hit;
-        e += hit_path(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner),
+        vec3 got = hit_path(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner),
             vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))), false, true, pixel,
             6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
+        // (a ray that left the scene: its share of the sky's direct light, the rest the pixel's sky sample's,
+        // lt/sky.glsl's sky_cosine_share)
+        e += hit.hit ? got : got * sky_cosine_share(n, d);
         if (hit.hit)
         {
             hit_sum += hit.t;
@@ -947,19 +965,19 @@ vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
     bool found;
     vec3 indirect = cache_find(hit.p, hit.n, found);
     if (!found && real_sky())
-        indirect = dome_radiance() * (0.5 + 0.5 * hit.shaded.z);
+        indirect = sky_light_facing(hit.shaded);
     vec3 radiance = hit.emission + hit.glow + hit.albedo * (direct + indirect);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
 // the sky a reflection's ray sees where it leaves the scene (linear radiance along -l): the sky the game draws, the
 // sky map's radiance along l (lt/sky.glsl's sky_radiance: the sky model's draws captured about the camera,
-// xgpu_vulkan_lt_sky.c), as a mirror shows it: its clouds, the ring, the moon. Not the sky tag's dome and fills,
-// which stay the scene's sky LIGHT (the lightmap tool's, which the bake measures: the drawn sky is not the light it
-// lit by), only what the eye sees along the ray. Weighed by multiple importance sampling against the reflection
+// xgpu_vulkan_lt_sky.c), as a mirror shows it: its clouds, the ring, the moon; the scene's sky light too (sky_light),
+// and what the eye sees along the ray whether or not it is (HALO_LT_SKY_LIGHT=0 keeps it here). Weighed by multiple importance sampling against the reflection
 // estimator's own light sampling (the balance heuristic, Veach 1997: the lobe's ray, BSDF sampling, and the lights'
 // shine, direct_specular): the shine samples only the sun rows narrower than SUN_SPEC_WIDEST, never the map, so the
-// ray's weight on the map is p_b / (p_b + 0) = 1 at every roughness, a mirror's too. (The sun the sky draws is a
+// ray's weight on the map is p_b / (p_b + 0) = 1 at every roughness, a mirror's too, and SAMPLED's GGX ray's
+// (the map's light is sampled only by the diffuse estimators, sky_direct, never the specular's). (The sun the sky draws is a
 // disk of at most 1, not the sun's light, which is the shine's.) Open: the ray from origin along l meets nothing to
 // SUN_REACH (the sky is past any BSP)
 vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
@@ -997,7 +1015,7 @@ vec3 glass_hit_radiance(Hit hit)
         direct += t4.rgb * (axis * visible_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN));
     }
     if (!found && real_sky())
-        indirect = dome_radiance() * (0.5 + 0.5 * hit.shaded.z);
+        indirect = sky_light_facing(hit.shaded);
     vec3 radiance = hit.emission + hit.glow + hit.albedo * (direct + indirect);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
@@ -1193,7 +1211,7 @@ void cache_vertex(vec3 origin, vec3 w, float wide, ivec2 pixel, float salt, inou
     hit = trace(origin, w, SUN_REACH, -1, false, MASK_AO, vec2(wide, lobe_spread(1.0 / 6.2831853, 1.0)));
     if (!hit.hit)
     {
-        direct = dome_radiance();
+        direct = sky_light_along(w);
         return;
     }
     if (!hit.attributes)
@@ -1633,6 +1651,14 @@ bool gi_geometry(GiReservoir r, vec3 p, out vec3 w, out float d, out float g)
     return g > 0.0;
 }
 
+// a direction's share at a receiver of geometric normal n: the sky's light along it is the cosine rays' share of it
+// (lt/sky.glsl's sky_cosine_share, the balance heuristic against the pixel's sky sample, lt/e1.frag's sky_direct),
+// part of the integrand at that receiver; a point's 1
+float gi_share(GiReservoir r, vec3 n)
+{
+    return r.sky ? sky_cosine_share(n, r.x) : 1.0;
+}
+
 // the target at a receiver (p, geometric normal n), unshadowed
 float gi_target(GiReservoir r, vec3 p, vec3 n)
 {
@@ -1640,7 +1666,7 @@ float gi_target(GiReservoir r, vec3 p, vec3 n)
     float d, g;
     if (!gi_geometry(r, p, w, d, g))
         return 0.0;
-    return luminance_of(r.light) * max(dot(n, w), 0.0) * g * (1.0 / RESTIR_PI);
+    return luminance_of(r.light) * max(dot(n, w), 0.0) * g * gi_share(r, n) * (1.0 / RESTIR_PI);
 }
 
 // whether the sample is seen from the receiver (p, n, its owner's instance left out): a ray to a point lifted off
@@ -1731,7 +1757,7 @@ vec3 gi_estimate(GiReservoir r, vec3 p, vec3 n, vec3 shaded, out float distance)
     distance = 0.0;
     if (!(r.w > 0.0) || !gi_geometry(r, p, w, distance, g) || dot(n, w) <= 0.0)
         return vec3(0.0);
-    vec3 e = r.light * (max(dot(shaded, w), 0.0) * g * (1.0 / RESTIR_PI) * r.w);
+    vec3 e = r.light * (max(dot(shaded, w), 0.0) * g * gi_share(r, n) * (1.0 / RESTIR_PI) * r.w);
     return any(isnan(e)) || any(isinf(e)) ? vec3(0.0) : e;
 }
 
@@ -1774,21 +1800,25 @@ vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
         }
         else if (!hit.hit || weapon)
         {
-            // (a direction: a ray that left the scene, or the weapon's, whose samples are its own alone)
+            // (a direction: a ray that left the scene, or the weapon's, whose samples are its own alone; the weapon's
+            // that left the scene its share of the sky's light here, as gi_share weighs the others' at each receiver)
             s.x = d;
             s.sky = true;
+            if (weapon && !hit.hit)
+                s.light *= sky_cosine_share(n, d);
         }
         else
             continue;
-        // (its weight, its target over its density (cosine about n, in the target's measure): lum(L))
-        float w = luminance_of(light) / float(candidates);
+        // (its weight, its target over its density (cosine about n, in the target's measure): lum(L), a direction
+        // that left the scene by its share of the sky's light, gi_share)
+        float w = luminance_of(s.light) * (weapon ? 1.0 : gi_share(s, n)) / float(candidates);
         if (!(w > 0.0) || isinf(w))
             continue;
         w_sum += w;
         if (random(h) * w_sum < w)
         {
             c = s;
-            c_target = weapon ? luminance_of(light) * max(dot(n, d), 0.0) / RESTIR_PI : gi_target(s, p, n);
+            c_target = weapon ? luminance_of(s.light) * max(dot(n, d), 0.0) / RESTIR_PI : gi_target(s, p, n);
         }
     }
     c.m = float(candidates);
@@ -1862,6 +1892,16 @@ vec4 restir_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner)
 }
 
 // ---------- the light grid (GRID, GRID_COPY)
+
+// the fog colour's reference light, e0_sky (lt/fog.glsl): the open-air, unshadowed e0 of the sky's own light, the
+// suns' rows' (pass.fog_sky: xgpu_vulkan_lt.c's lt_fog_sky, each sun's power / 4) and the visible sky's, the sky map's
+// mean radiance over the sphere (lt/sky.glsl's sky_mean: e0 is the mean over every normal of E / pi, which for a
+// radiance L(w) is the integral of L over the sphere over 4 pi). A point in the air sees the sky the game draws in
+// every direction, as a ray that leaves the scene does (grid_main's)
+vec3 fog_reference()
+{
+    return pass.fog_sky.rgb + sky_mean();
+}
 
 // a cell's slice's view distance (along the eye's axis) at s slices from the near clip: near (far / near)^(s / D)
 float grid_distance(float s, float near, float far)
@@ -2044,7 +2084,7 @@ vec4 grid_fog(int column, int row, int slice)
         vec3 light = fog_cell_light(max(held.rgb, vec3(0.0)), held.a);
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         float t_after = (1.0 - after.x) * (1.0 - after.y);
-        scattered += fog_step_scatter(fog, before, after, share, pass.fog_sky.rgb) * step_light;
+        scattered += fog_step_scatter(fog, before, after, share, fog_reference()) * step_light;
         before = after;
         light_before = light;
         transmittance = t_after;
@@ -2059,7 +2099,7 @@ vec4 grid_copy(ivec2 texel)
         return texel.x == 0 ? pass.indirect[3] : texel.x == 1 ?
             vec4(max(pass.camera[0].w, 1.0e-4), max(pass.camera[1].w, 2.0 * max(pass.camera[0].w, 1.0e-4)), 0.0, 0.0) :
             texel.x >= GRID_FOG_TEXEL && texel.x < GRID_FOG_TEXEL + 3 ? pass.indirect[texel.x - GRID_FOG_TEXEL] :
-            texel.x == GRID_FOG_TEXEL + 3 ? pass.fog_sky :
+            texel.x == GRID_FOG_TEXEL + 3 ? vec4(fog_reference(), pass.fog_sky.w) :
             vec4(0.0);
     if (texel.x >= 3 * GRID_WIDTH)
         return vec4(texelFetch(history_image, texel - ivec2(3 * GRID_WIDTH, 0), 0).a, 0.0, 0.0, 1.0);

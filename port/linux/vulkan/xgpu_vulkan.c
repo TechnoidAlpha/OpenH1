@@ -3690,7 +3690,7 @@ static const char *const pass_times_categories[] =
 	"QUEUED TRANSPARENTS", "FLARE OCCLUSION", "FLARE QUERIES", "LENS FLARES", "SCREEN EFFECT", "HUD",
 	"SCREEN FLASH",
 	/* (the port's) */
-	"SHADOW BLUR",
+	"SHADOW BLUR", "SKY LIGHT",
 };
 
 /* a pass's label: the setting that owns it, else the category of its draws

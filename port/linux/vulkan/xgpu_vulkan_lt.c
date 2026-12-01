@@ -347,9 +347,12 @@ static struct
 	unsigned long ids_frame;
 	/* the settings (read again on each reload: a kept replay's request,
 	lt_settings): HALO_LT_ONLY, _HEROES, _RESTIR, _SUN, _KIND_OFF, _DROP,
-	_TABLE_LOG, _E1_UNSHADOWED */
+	_TABLE_LOG, _E1_UNSHADOWED, _SKY_LIGHT */
 	int settings_read, only, heroes_on, restir_on, sun_on, reuse_on, only_ids, emitter_reservoirs_valid;
 	int table_log, unshadowed;
+	/* (HALO_LT_SKY_LIGHT: the drawn sky the scene's sky light, lt_sky_stand_in;
+	0 comparing, the tag's dome and fills in its place) */
+	int sky_light;
 	/* (HALO_LT_MASK's, the workbench's light by term: LT_MASK_*) */
 	int mask;
 	uint32_t only_id[LT_ONLY_IDS];
@@ -983,6 +986,7 @@ static void lt_settings(void)
 	lt.heroes_on = !getenv("HALO_LT_HEROES") || strcmp(getenv("HALO_LT_HEROES"), "0");
 	lt.restir_on = !getenv("HALO_LT_RESTIR") || strcmp(getenv("HALO_LT_RESTIR"), "0");
 	lt.sun_on = !getenv("HALO_LT_SUN") || strcmp(getenv("HALO_LT_SUN"), "0");
+	lt.sky_light = !getenv("HALO_LT_SKY_LIGHT") || strcmp(getenv("HALO_LT_SKY_LIGHT"), "0");
 	/* (HALO_LT_REUSE=0: RIS alone each frame, no reservoirs kept: unbiased,
 	the reuse's check) */
 	lt.reuse_on = !getenv("HALO_LT_REUSE") || strcmp(getenv("HALO_LT_REUSE"), "0");
@@ -1026,6 +1030,9 @@ static void lt_settings(void)
 	for (kind = 0; kind < 3; kind++)
 		if (given && !strcmp(given, lt_kind_names[kind]))
 			lt.drop_kind = kind;
+	if (!lt.sky_light)
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: the sky tag's dome and fills the sky light, not the drawn "
+			"sky (HALO_LT_SKY_LIGHT=0, comparing)");
 	if (lt.only || !lt.heroes_on || !lt.restir_on || !lt.sun_on || getenv("HALO_LT_KIND_OFF") || lt.drop_kind != -2)
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: only %d, heroes %d, ReSTIR %d, sun %d, kinds off %d %d %d "
 			"%d %d %d, drop %d (checking)", lt.only, lt.heroes_on, lt.restir_on, lt.sun_on, lt.kind_off[0],
@@ -1789,9 +1796,24 @@ static void lt_object_lamp_halves(int count)
 			1 + 2 * LT_OBJECT_LAMP_ROWS, 1, rows, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (1 + 2 * LT_OBJECT_LAMP_ROWS) * 16);
 }
 
-/* the frame's light table into lt.texels (and the GPU's), its rows' and
-suns' counts into params; skip: the view's shadowed flashlight's index in
-the block (-1 none), E1's own */
+/* a level lit live: whether a sky record is the tag's stand-in for the
+visible sky's light, the dome (its outdoor ambient radiosity) or a fill (a
+sky light LT_SKY_FILL_NARROWEST wide or wider: b30's 50 degree blue
+zenith). The lightmap tool never saw the sky the game draws; these were its
+model of it. With the pass the sky map is that light (xgpu_vulkan_lt_sky.c:
+the sky as drawn, a ray that leaves the scene sees it, lt/e1.frag's
+sky_direct samples it), so the stand-ins are no light of the pass's:
+counted too, they would light the scene twice. A deliberate departure from
+the bake, which the tool lit by them. The narrow suns stay: the sky draws
+its sun as a disk of at most 1, not its light. HALO_LT_SKY_LIGHT=0
+(comparing, lt.sky_light): the stand-ins kept and the map no light,
+master's light before the sky was */
+static int lt_sky_stand_in(const struct xgpu_stream_lt_light *light)
+{
+	return lt.sky_light && (light->flags & XGPU_LT_LIGHT_REAL_SKY) &&
+		((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= LT_SKY_FILL_NARROWEST);
+}
+
 /* the fog's reference light (lt/fog.glsl's fog_step_scatter): the
 open-air, unshadowed e0 the sky's own lights give, in the pass's units,
 from the list's records as the pass's sun rows take them
@@ -1801,11 +1823,11 @@ own maps' light): the colour of open air in that light. So a step scatters
 the colour x (its own e0 / this): relative light, not an albedo. The
 ratio colour / this tops 1 on several maps (b30's blue 1.5, b40 2.1): the
 air is also lit by the visible sky (a blue sky makes blue haze), which the
-tag's lights here leave out, so it is not clamped. A sun's or a fill's row lights a
+tag's lights here leave out, so it is not clamped. A sun's row lights a
 plane by its power x the cosine at its axis (lt/indirect.glsl's
-suns_rows), so over every normal its e0 is power / 4; the dome is a
-radiance, over the open sky's hemisphere above a point in the air e0 =
-power / 2 (the mean over normals of (1 + n.z) / 2). Taken before the
+suns_rows), so over every normal its e0 is power / 4. The visible sky's
+(the dome's and the fills' in the tag: lt_sky_stand_in) is the sky map's,
+added by the shader (lt/indirect.glsl's fog_reference). Taken before the
 workbench's kinds are turned off, so the medium stays the same. The rows'
 first LT_SUNS only, as the pass has them; zero where the level is not lit
 live (the shader then reads the colour as lit by e0 = 1, as before) */
@@ -1819,10 +1841,13 @@ static void lt_fog_sky(const struct xgpu_stream_lt_light *list, int listed)
 		const struct xgpu_stream_lt_light *light = &list[index];
 		float share;
 
-		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT))
+		/* (counted as lt_table keeps them: the fills that stand in for the
+		sky no row, the dome's row its mark alone, no light) */
+		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT) ||
+			(lt_sky_stand_in(light) && !(light->flags & XGPU_LT_LIGHT_SKY_DOME)))
 			continue;
 		suns++;
-		if (!(light->flags & XGPU_LT_LIGHT_REAL_SKY))
+		if (!(light->flags & XGPU_LT_LIGHT_REAL_SKY) || lt_sky_stand_in(light))
 			continue;
 		share = light->flags & XGPU_LT_LIGHT_SKY_DOME ? 0.5f : 0.25f;
 		for (channel = 0; channel < 3; channel++)
@@ -1831,6 +1856,9 @@ static void lt_fog_sky(const struct xgpu_stream_lt_light *list, int listed)
 	xgpu_vulkan_lt_fog_sky(e0);
 }
 
+/* the frame's light table into lt.texels (and the GPU's), its rows' and
+suns' counts into params; skip: the view's shadowed flashlight's index in
+the block (-1 none), E1's own */
 static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_lights_block *block, int skip,
 	struct lt_params *params)
 {
@@ -1977,6 +2005,15 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 
 		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT))
 			continue;
+		/* (the fills: the sky map's light, lt_sky_stand_in; the dome's row
+		kept, its light none, as the mark of a level lit live that the
+		forward receivers read, xgpu_spirv.c's lt_forward_sky, which light
+		by the sky map too) */
+		if (lt_sky_stand_in(light) && !(light->flags & XGPU_LT_LIGHT_SKY_DOME))
+		{
+			real = 1;
+			continue;
+		}
 		lt_set(t[1], light->forward[0], light->forward[1], light->forward[2], 0.0f);
 		lt_set(t[2], light->up[0], light->up[1], light->up[2], -1.0f);
 		lt_set(t[3], light->left[0], light->left[1], light->left[2], -1.0f);
@@ -1988,7 +2025,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			workbench's terms) */
 			int kind = light->flags & XGPU_LT_LIGHT_SKY_DOME ? LT_KIND_SCALE_DOME :
 				light->angular_diameter >= LT_SKY_FILL_NARROWEST ? 4 : 3;
-			float k = lt.kind_off[kind] ? 0.0f : 1.0f;
+			float k = lt.kind_off[kind] || lt_sky_stand_in(light) ? 0.0f : 1.0f;
 
 			lt_set(t[4], light->power[0] * k, light->power[1] * k, light->power[2] * k, 0.0f);
 			real = 1;
@@ -3313,7 +3350,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	}
 	/* (the visible sky's map, from its draws this frame: before every
 	kernel that reads it) */
-	xgpu_vulkan_lt_sky_frame();
+	xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light);
 	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)

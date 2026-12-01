@@ -2554,6 +2554,8 @@ struct pixel_state
 	(lt_glass_declare: 0 none), and, its layer's variant (xgpu_spirv_options'
 	glass_layer), the vector texture 3 is looked up by (0 none yet) */
 	unsigned int lt_glass, glass_ray;
+	/* the sky map (lt_sky_irradiance: 0 none declared yet) */
+	unsigned int lt_sky;
 };
 
 /* display.rt_bounce (below) */
@@ -10290,6 +10292,61 @@ has no pixel of. Where the level keeps its lightmap (no dome row) nothing
 is added: the suns there are the lightmap's share */
 #define LT_FORWARD_DOME_DIAMETER 3.2f
 
+/* the visible sky's light at a forward receiver facing n, the whole sky
+unblocked: the sky map's E / pi from its second-order harmonics (the
+occlusion set's XGPU_SPIRV_BINDING_LT_SKY; lt/sky.glsl's sky_irradiance:
+the clamped cosine's bands pi, 2 pi / 3 and pi / 4, over pi; light's own
+floor) */
+static unsigned int lt_sky_irradiance(struct module *m, struct pixel_state *state, unsigned int n)
+{
+	static const float scale[9] = { 0.282095f, 0.488603f * 2.0f / 3.0f, 0.488603f * 2.0f / 3.0f,
+		0.488603f * 2.0f / 3.0f, 1.092548f * 0.25f, 1.092548f * 0.25f, 0.315392f * 0.25f, 1.092548f * 0.25f,
+		0.546274f * 0.25f };
+	unsigned int sampled, image, made, x, y, z, basis[9], sum = constant_splat(m, 3, 0.0f);
+	int i;
+
+	if (!state->lt_sky)
+	{
+		state->lt_sky = variable(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), STORAGE_UNIFORM_CONSTANT,
+			"lt_sky");
+		decorate1(m, state->lt_sky, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_OCCLUSION);
+		decorate1(m, state->lt_sky, DECORATION_BINDING, XGPU_SPIRV_BINDING_LT_SKY);
+	}
+	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->lt_sky);
+	image = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
+	/* (the map made, not the 1x1 stand-in: its texel (0, 0) read in the
+	harmonics' place where it is, zeros) */
+	made = op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, image_size(m, image, m->t_iv2), 0),
+		constant_int(m, 2 * XGPU_SPIRV_LT_SKY_SH_X));
+	x = extract(m, n, 0);
+	y = extract(m, n, 1);
+	z = extract(m, n, 2);
+	basis[0] = constant_float(m, 1.0f);
+	basis[1] = y;
+	basis[2] = z;
+	basis[3] = x;
+	basis[4] = fmul(m, 1, x, y);
+	basis[5] = fmul(m, 1, y, z);
+	basis[6] = fadd(m, 1, fmul(m, 1, constant_float(m, 3.0f), fmul(m, 1, z, z)), constant_float(m, -1.0f));
+	basis[7] = fmul(m, 1, x, z);
+	basis[8] = fadd(m, 1, fmul(m, 1, x, x), fmul(m, 1, fmul(m, 1, y, y), constant_float(m, -1.0f)));
+	for (i = 0; i < 9; i++)
+	{
+		unsigned int operands[4], texel;
+
+		operands[0] = image;
+		operands[1] = op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ op3(m, OP_SELECT, m->t_int, made,
+			constant_int(m, XGPU_SPIRV_LT_SKY_SH_X + i), constant_int(m, 0)), op3(m, OP_SELECT, m->t_int, made,
+			constant_int(m, XGPU_SPIRV_LT_SKY_SH_ROW), constant_int(m, 0)) });
+		operands[2] = IMAGE_OPERANDS_LOD;
+		operands[3] = constant_int(m, 0);
+		texel = op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
+
+		sum = fadd(m, 3, sum, fscale(m, 3, xyz(m, texel), fmul(m, 1, constant_float(m, scale[i]), basis[i])));
+	}
+	return fmax_scalar(m, 3, sum, 0.0f);
+}
+
 static void lt_forward_sky(struct module *m, struct pixel_state *state, const struct lt_forward_read *read)
 {
 	unsigned int sky = local(m, &state->locals, m->t_v3), dome_sum = local(m, &state->locals, m->t_v3), open_merge;
@@ -10343,8 +10400,11 @@ static void lt_forward_sky(struct module *m, struct pixel_state *state, const st
 	store(m, state->lt_open, lt_forward_visible(m, state, read->origin, fadd(m, 3, read->origin,
 		constant_vector(m, 3, (const float[]){ 0.0f, 0.0f, LT_SUN_REACH })), constant_float(m, 0.0f), constant_int(m, -1), constant_int(m, -1)));
 	selection_end(m, open_merge);
-	store(m, sky, fadd(m, 3, load(m, m->t_v3, sky), fscale(m, 3, load(m, m->t_v3, dome_sum),
-		load(m, m->t_float, state->lt_open))));
+	/* (and the visible sky's, the sky map's, in the dome's place: the
+	dome's row is the mark of a level lit live alone, its light none,
+	xgpu_vulkan_lt.c's lt_sky_stand_in) */
+	store(m, sky, fadd(m, 3, load(m, m->t_v3, sky), fscale(m, 3, fadd(m, 3, load(m, m->t_v3, dome_sum),
+		lt_sky_irradiance(m, state, read->shaded)), load(m, m->t_float, state->lt_open))));
 	store(m, read->sum, fadd(m, 3, load(m, m->t_v3, read->sum), select_n(m, 3, load(m, m->t_bool, state->lt_live),
 		load(m, m->t_v3, sky), constant_splat(m, 3, 0.0f))));
 	/* (lit live by the level's own lamps (the table's lamp rows are

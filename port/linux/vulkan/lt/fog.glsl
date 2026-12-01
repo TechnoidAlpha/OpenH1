@@ -25,8 +25,9 @@
 //   track their own maps' light (a50's night 0.09 luminance, the day maps' 0.64-0.94; c40's 0.2 x its cyan sun's
 //   hue). It is the colour of open air in the sky's light. So a step's in-scattered light is the colour x (e0 there /
 //   e0_sky) x (T before - T after), e0 there with the bounce left out (fog_cell_light: the same quantity as e0_sky; the
-//   tag's lit colour already holds all that open air receives), e0_sky the open-air, unshadowed e0 the sky tag's own lights give (xgpu_vulkan_lt.c's
-//   lt_fog_sky: the suns' and fills' rows' power / 4, the dome's / 2): relative light. Open sunlit air at full
+//   tag's lit colour already holds all that open air receives), e0_sky the open-air, unshadowed e0 the sky's own light gives (xgpu_vulkan_lt.c's
+//   lt_fog_sky: the suns' rows' power / 4; and the drawn sky's, the sky map's mean radiance, lt/indirect.glsl's
+//   fog_reference; with HALO_LT_SKY_LIGHT=0 the tag's fills' power / 4 and dome's / 2 in its place): relative light. Open sunlit air at full
 //   coverage shows exactly the tag's colour, shadowed air and interiors less, lamps add. colour / e0_sky is no
 //   albedo: it tops 1 on several maps (b30's blue 1.5, b40 2.1, blood gulch 2.0), as the air is also lit by the
 //   visible sky (a blue sky makes blue haze), which the tag's lights leave out; so nothing is clamped. Where the

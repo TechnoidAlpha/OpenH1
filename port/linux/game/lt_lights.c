@@ -398,6 +398,15 @@ static short lt_sky_index(void)
 	return lt.sky_index;
 }
 
+short lt_lights_sky_for_light(void)
+{
+	struct scenario *scenario = global_scenario_get();
+
+	if (!lt_lights_pass_on() || !scenario || scenario->sky_references.count <= 0)
+		return NONE;
+	return lt_sky_index();
+}
+
 /* whether a sky is lit (a cluster that names it sees a lit sky, the log's
 count): an exterior-lighting light with power, or an outdoor ambient dome */
 static int lt_sky_lit(short sky_index)

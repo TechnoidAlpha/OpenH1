@@ -647,7 +647,7 @@ static struct
 	int32_t corners[4];
 } glass;
 
-/* The visible sky as a reflection sees it, with the light pass (lt/sky.frag,
+/* The visible sky, the scene's sky light, with the light pass (lt/sky.frag,
 xgpu_vulkan_lt_sky.c): each draw of the sky (the game's category
 _rasterizer_profile_model_sky: render_sky.c's model, about the camera) is
 drawn again into the six faces of a cube about the camera, side by side in
@@ -661,6 +661,10 @@ looks a direction up by them) */
 #define SKY_FACE 512
 /* (rasterizer.h's _rasterizer_profile_model_sky: CATEGORY's value) */
 #define SKY_CATEGORY 1u
+/* (halo_linux_source_fixups.h's HALO_TIMING_SKY_LIGHT: the sky drawn for
+the light alone, where the view sees none; captured, never drawn to the
+screen: draw_input) */
+#define SKY_LIGHT_CATEGORY 30u
 static struct
 {
 	struct xgpu_vulkan_image *atlas, *depth;
@@ -3770,6 +3774,13 @@ static void draw_input(const struct draw_input *input)
 	const struct xgpu_stream_pipeline_define *definition = stream.definition;
 	struct xgpu_vulkan_pipeline_description pipeline;
 
+	/* (the sky drawn for the light alone: into the sky's faces, nothing
+	else; with the pass off, nothing) */
+	if (sky.category == SKY_LIGHT_CATEGORY)
+	{
+		sky_capture(input);
+		return;
+	}
 	/* (the pre-pass: the twins of the draws with the world's light, read
 	from their pixels, alone) */
 	if (prepass.active)
@@ -4357,7 +4368,7 @@ static void sky_capture(const struct draw_input *input)
 	uint8_t format, depth_format;
 	int face;
 
-	if (sky.category != SKY_CATEGORY || !xgpu_vulkan_lt_mode() || prepass.active ||
+	if ((sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY) || !xgpu_vulkan_lt_mode() || prepass.active ||
 		!stream.pipeline_id || !stream.definition || !color || !color->image || !depth || !depth->image)
 		return;
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)
