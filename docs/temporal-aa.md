@@ -12,8 +12,8 @@ uploads are as before.
   is taken away before the tone map, so the HUD and menus are never jittered.
 - **Texture LOD bias.** While the window's 3D view is upscaled, its draws into the screen's targets sample their
   textures' mip levels with the upscaler's bias added to the game's, so the render fetches the display's detail:
-  FSR's log2(render / display) - 1 (AMD's: -1 at the native scale, -1.58 at 0.67), DLSS's and MetalFX's
-  log2(render / display) (0 at DLAA). Vulkan's samplers have it (`mipLodBias`), Metal's lookups (`texture_lod_bias`).
+  FSR's and DLSS's log2(render / display) - 1 (AMD's, and NVIDIA's DLSS Programming Guide 310.6.0, 3.5, its epsilon
+  0: -1 at the native scale and DLAA, -1.58 at 0.67, -2 at DLSS Performance), MetalFX's log2(render / display). Vulkan's samplers have it (`mipLodBias`), Metal's lookups (`texture_lod_bias`).
   Not the HUD, menus, shadow maps or mirrors; off, nothing changes (`d3d8_device.c`'s `draw_lod_bias`).
 - **Motion.** The value is the previous position less the current one, as a fraction of the view (x right, y down),
   with the jitter left out. It is written to RGBA16F, the target's size; the backend's `motion.motion` is the
@@ -104,6 +104,12 @@ no jitter (`motion_vectors_technique`).
   window of the back buffer, where the tone map, Panini and the HUD follow. No reactive mask (DLSS has none).
 - **Quality.** Any render scale: the quality mode is the one whose range of render sizes (NGX's optimal settings)
   holds the render scale's, the nearest optimal; 1.0 is DLAA. The render preset is NGX's default.
+  With the ray-traced lighting's Ray Reconstruction, `display.render_scale` 0 (a computer's default) is NVIDIA's DLSS
+  Auto mode: the default mode for the output's resolution (RTX UI Developer Guidelines, "Default DLSS Mode"; DLSS
+  Programming Guide 310.6.0, 3.2.1): none below 1920x1080 (DLAA here), Quality (2/3) up to 2560x1440, Performance
+  (1/2) up to 3840x2160, Ultra Performance (1/3) above. The light pass, its guides and the jitter then run at that
+  render size, and RR denoises and upscales to the output (`d3d8_device.c`'s `render_scale_dlss_auto`). Render
+  Resolution's DLSS row offers Auto and NVIDIA's modes by name.
 - **License.** The NVIDIA RTX SDKs license: the runtime may be shipped inside an application, the SDK must not be
   made subject to an open-source license, NVIDIA's attribution is required (splash, credits) and NVIDIA is to be
   told before a commercial release. The repository holds none of the SDK.

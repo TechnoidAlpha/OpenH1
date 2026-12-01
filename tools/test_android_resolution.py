@@ -73,6 +73,8 @@ static void sharp_upscale_send(void) {}
 static void color_filter_send(void) {}
 /* (display.render_scale: none on Android's test) */
 static float render_scale_wanted(void) { return 1.0f; }
+/* (screen_mode_choose's upscaler output, for DLSS's Auto mode: unread here) */
+static double render_scale_output_pixels;
 static unsigned long screen_settings_taken;
 static unsigned long config_changes(void) { return 0; }
 static long shadow_scale_choose(void) { return 1; }

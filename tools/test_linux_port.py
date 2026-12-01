@@ -695,8 +695,10 @@ def metalfx_defaults(tmp_path, monkeypatch, fault=None):
     if older("get", "display.temporal_aa") != "off":
         return "off without the temporal scaler"
     linux = config_check_build(tmp_path / "linux", ["-DHALO_VULKAN=1", "-DHALO_GUEST=1"], fault)
-    if linux("get", "display.temporal_aa") != "off" or float(linux("get", "display.render_scale")) != 1.0:
-        return "Linux's as before"
+    # (0 on Linux too: d3d8_device.c's NVIDIA DLSS Auto mode while DLSS upscales the ray-traced lighting, else
+    # all the pixels, as 1.0 was)
+    if linux("get", "display.temporal_aa") != "off" or float(linux("get", "display.render_scale")) != 0.0:
+        return "Linux's render scale 0"
     return None
 
 

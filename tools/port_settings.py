@@ -766,6 +766,15 @@ DRAW_DISTANCES = Slider(1024, 10000, 1, 1024, 10000, whole=True,
 RENDER_RESOLUTIONS = [("XBOX 640X480", "original")] + \
     [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (0.25, 0.5, 0.75)] + [("FULL", "1")] + \
     [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (1.25, 1.5, 1.75, 2)]
+# (Vulkan with NVIDIA DLSS: AUTO first, display.render_scale's 0, a
+# computer's default: NVIDIA's DLSS Auto mode while DLSS upscales the
+# ray-traced lighting, else Full; and NVIDIA's quality modes' ratios, named
+# (Ultra Performance 1/3, Performance 1/2, Balanced 0.58, Quality 2/3;
+# DLAA is Full): d3d8_device.c's render_scale_dlss_auto)
+RENDER_RESOLUTIONS_DLSS = [("AUTO", "0"), ("XBOX 640X480", "original"), ("25%", "0.25"),
+                           ("ULTRA PERF 33%", "0.333"), ("PERF 50%", "0.5"), ("BALANCED 58%", "0.58"),
+                           ("QUALITY 67%", "0.667"), ("75%", "0.75"), ("FULL", "1")] + \
+    [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (1.25, 1.5, 1.75, 2)]
 # (Best: a computer's SMAA, as good as MSAA's samples at a fraction of their
 # cost there, and its Upscaler's better still; MSAA 2x on a phone's tile GPU,
 # and in the headset, whose eyes have no pass over the view: port_config.c's
@@ -1444,6 +1453,12 @@ PAGES = {
              "resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, "
              "scaled down. Xbox draws 640x480. The HUD and menus are always sharp.",
              "computer", "render_resolution_metalfx"),
+            # (Vulkan with NVIDIA DLSS: its own row in the same place, AUTO
+            # first and NVIDIA's modes named: RENDER_RESOLUTIONS_DLSS)
+            ("RENDER RESOLUTION", "display.render_resolution", RENDER_RESOLUTIONS_DLSS,
+             "Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, "
+             "Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.",
+             "computer", "render_resolution_dlss"),
             # (the best choice marked: a computer's SMAA; MSAA 2x on the
             # phones and in the headset, a row of its own in the same place:
             # SETTINGS_ROW_WHEN; ANTI_ALIASING_HELP)
@@ -3003,7 +3018,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "render_resolution_dlss", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -3049,7 +3064,9 @@ SETTINGS_ROW_WHEN = {
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
     # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
-    "render_resolution": "!temporal_metalfx", "render_resolution_metalfx": "temporal_metalfx",
+    # (... and AUTO with NVIDIA's modes where Vulkan has DLSS: temporal_dlss)
+    "render_resolution": "!temporal_metalfx+!temporal_dlss", "render_resolution_metalfx": "temporal_metalfx",
+    "render_resolution_dlss": "temporal_dlss+!temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)

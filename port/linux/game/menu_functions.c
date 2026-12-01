@@ -572,7 +572,10 @@ display.supersampling's (1, the screen's pixels, to 2); written as all three
 (render_resolution_write), the other factor 1. Where Metal has MetalFX
 (its own row, AUTO first: tools/port_settings.py's render_resolution_metalfx)
 "0" too, display.render_scale's 0, the Mac's default: 2/3 while MetalFX
-upscales, else the screen's pixels (d3d8_device.c's render_scale_configured) */
+upscales, else the screen's pixels; and where Vulkan has NVIDIA DLSS (its
+row render_resolution_dlss, AUTO and NVIDIA's mode ratios) a computer's
+default: NVIDIA's Auto mode while DLSS upscales the ray-traced lighting,
+else the screen's pixels (d3d8_device.c's render_scale_configured) */
 
 #define RENDER_RESOLUTION_SETTING "display.render_resolution"
 
@@ -598,8 +601,8 @@ static boolean render_resolution_text(char *text, unsigned int size, boolean def
 		{
 			if (below > 0.0 && below < 1.0)
 				return TRUE;
-			/* (AUTO, where its row is) */
-			if (below == 0.0 && halo_temporal_metalfx_drawn())
+			/* (AUTO, where its row is: MetalFX's, DLSS's) */
+			if (below == 0.0 && (halo_temporal_metalfx_drawn() || halo_temporal_dlss_drawn()))
 			{
 				snprintf(text, size, "%s", "0");
 				return TRUE;

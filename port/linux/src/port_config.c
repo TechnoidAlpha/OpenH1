@@ -192,15 +192,12 @@ display), whose rate then follows the frames (config_default_of) */
 #else
 #define VSYNC_DEFAULT "true"
 #endif
-/* display.render_scale's: the device's on the phones and tablets
-(port/android/host/host_main.c, port/ios/host_app.m) and the Mac's (lower
-while MetalFX upscales: d3d8_device.c's render_scale_configured), all the
-display's pixels on another computer */
-#if defined(HALO_ANDROID) || defined(HALO_MACOS)
+/* display.render_scale's: 0, the device's on the phones and tablets
+(port/android/host/host_main.c, port/ios/host_app.m), the Mac's (lower
+while MetalFX upscales) and another computer's (NVIDIA DLSS's Auto mode
+while DLSS upscales the ray-traced lighting, else all the display's pixels:
+d3d8_device.c's render_scale_configured) */
 #define RENDER_SCALE_DEFAULT "0.0"
-#else
-#define RENDER_SCALE_DEFAULT "1.0"
-#endif
 /* display.temporal_aa's: off; "metalfx" on a Mac or an iPhone or iPad
 whose GPU has MetalFX's temporal scaler (config_default_of) */
 #define TEMPORAL_AA_DEFAULT "\"off\""
@@ -254,7 +251,11 @@ static const struct config_setting config_settings[] =
 		"an iPad. Without it: 1.0 on a Mac, 0.67 on an iPhone of 3x pixels, 0.8\n"
 		"on another iPhone, 1.0 on an iPad; on Android 0.8, or about 1080 rows\n"
 		"where 0.8 would draw more. Read at start on a phone or tablet. On a\n"
-		"computer 1.0 (or 0, but a Mac's) draws all the display's pixels; the\n"
+		"computer 1.0 draws all the display's pixels, and so does 0 but on a Mac\n"
+		"and while NVIDIA DLSS upscales the ray-traced lighting (display.temporal_aa\n"
+		"\"dlss\"): then 0 is NVIDIA's Auto mode, by the output's resolution: 1.0\n"
+		"below 1920x1080, 0.67 (Quality) to 2560x1440, 0.5 (Performance) to\n"
+		"3840x2160, 0.33 (Ultra Performance) above. The\n"
 		"HUD and menus are drawn at the display's always. Vulkan scales up\n"
 		"sharply (whole multiples of the pixels, then smoothed), and it\n"
 		"multiplies display.supersampling." },
