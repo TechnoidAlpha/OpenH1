@@ -651,79 +651,40 @@ vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out f
     return e + dynamic;
 }
 
-// the light reaching a bounce hit from everything but the lights at it (its indirect irradiance, the pass's units):
-// the radiance cache's (lt/indirect_cache.glsl: every bounce after this one). Where the cache holds only a share of
-// the light about the hit (coverage: its own cell not yet written by a path, off every path), that share is the
-// cache's and the rest, by chance, the path's next bounce: one cosine ray from the hit, its own hit lit by its direct
-// light and the cache there, a ray that leaves a level lit live the dome's. So the cache's edge is no edge in the
-// light: the mixture's expectation is the interpolated cache where it is whole and the traced bounce where it is empty.
-//
-// A traced vertex on the structure takes its direct light from the cache too (its lit layers: every light but the
-// narrow suns, whose sharp shadows it still traces, one ray a sun), the share of it known by the same rule: where the
-// cell holding the hit has lit samples, else by chance the sampled direct light (hit_direct). The path ends at the
-// cache as SHaRC's do; the receiver's own direct light stays the pixel's sampled one, and the hit's emission stays
-// out (the receiver's direct light samples the emitters), so no light is counted twice. An object's hit (the cache
-// holds none of its own: it moves, its shadows its own) and a given vertex (the light grid's point in the air) keep
-// the sampled direct light.
-//
-// hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max, mask
-// and cone the trace's; the next vertex's ray every instance's but the first-person weapon's, MASK_SHADOW), its albedo x (its direct light (the above, or hit_direct at salt) + its indirect light (the
-// above, the next bounce's direction and its own direct light at salt_next)); a ray that leaves a level lit live the
-// dome's, one
-// that meets no surface's attributes 0. given: the first vertex is given (first, not traced), and onward false its
-// direct light alone (not by its albedo). Its vertices are one loop's, each one trace and one hit_direct: the hit's
-// direct light (every list's RIS and the light tree within it) is the light pass's heaviest code, and each call of it
-// one more copy of it for the shader compiler (~/dev/rt2-compile-fix.md)
-vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, bool given, bool onward, ivec2 pixel,
-    float salt, float salt_next, inout uint h, inout Hit first)
+// a traced hit's whole light from the radiance cache (the pass's units: the irradiance over pi its albedo reflects),
+// no light sampled there (~/dev/rt2-speed-architecture.md: a secondary hit never samples the lights; the cache's own
+// update does, once a cell, lt/indirect_cache.glsl): its lit layers (every light but the narrow suns), the narrow
+// suns' (one ray a sun: their sharp shadows each reader traces, suns_rows), and its indirect layers, interpolated
+// about the hit (cache_query_all: structure and objects alike, the update writes both). The path ends at the cache as
+// SHaRC's do. Where the cache holds nothing about the hit yet (a cell no update path has met: it fills as the update
+// meets it), no lit layer, and for the indirect the sky's dome unblocked by the share of it the normal faces where
+// the level is lit live (sky_light_facing, no ray). The hit's own emission is not here (a bounce's receiver samples
+// the emitters itself; a reflection adds it, reflection_radiance)
+vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
 {
-    vec3 direct0 = vec3(0.0);
-    // (what the first ray passed lets through: none, a given vertex)
-    vec3 through0 = vec3(1.0);
-    for (int depth = 0; depth < 2; depth++)
-    {
-        Hit hit;
-        if (depth == 0 && given)
-            hit = first;
-        else
-            hit = trace(origin, d, t_max, skip, false, depth == 0 ? mask : MASK_SHADOW, cone);
-        if (depth == 0)
-        {
-            first = hit;
-            if (!given)
-                through0 = hit.through;
-            if (!hit.attributes)
-                return !hit.hit && real_sky() ? through0 * sky_light_along(d) : vec3(0.0);
-        }
-        else if (!hit.hit)
-            return through0 * first.albedo * (direct0 + hit.through * sky_light_along(d));
-        else if (!hit.attributes)
-            return through0 * first.albedo * direct0;
-        bool traced = depth == 1 || !given;
-        float coverage = 0.0, lit_coverage = 0.0, at_salt = depth == 0 ? salt : salt_next + 0.5;
-        vec3 lit = vec3(0.0);
-        bool held = false, lit_held = false;
-        vec3 cached = traced ? cache_whole(hit, coverage, held, lit, lit_coverage, lit_held) : vec3(0.0);
-        vec3 direct;
-        if (traced && hit.owner == 0 && lit_held && (lit_coverage >= 1.0 || random(h) < lit_coverage))
-            direct = lit + suns_rows(hit.p, hit.n, hit.shaded, pixel, at_salt + 1.0, SUNS_NARROW);
-        else
-            direct = hit_direct(hit, pixel, at_salt, h);
-        if (depth == 1)
-            return through0 * first.albedo * (direct0 + hit.through * hit.albedo * (direct + cached));
-        if (!onward)
-            return through0 * direct;
-        direct0 = direct;
-        if (coverage >= 1.0 || random(h) < coverage)
-            return through0 * hit.albedo * (direct + cached);
-        d = cosine_direction(hit.n, stratified(pixel, salt_next));
-        // (its cone from the hit's footprint, one cosine sample's share of the hemisphere)
-        origin = hit.p + hit.n * ray_lift(hit.p);
-        t_max = SUN_REACH;
-        skip = -1;
-        cone = vec2(hit.wide, lobe_spread(max(dot(d, hit.n), 0.0) / 3.14159265, 1.0));
-    }
-    return vec3(0.0);
+    float coverage, lit_coverage;
+    vec3 lit;
+    bool held, lit_held;
+    vec3 indirect = cache_whole(hit, coverage, held, lit, lit_coverage, lit_held);
+    if (!held && real_sky())
+        indirect = sky_light_facing(hit.shaded);
+    return lit + indirect + suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
+}
+
+// hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max, mask
+// and cone the trace's), its albedo x its light from the cache (hit_cached); a ray that leaves a level lit live the
+// dome's (the sky's light along it), one that meets no surface's attributes 0. given: the vertex is given (first, the
+// light grid's point in the air, which no cache cell holds), its direct light alone, sampled (hit_direct)
+vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, bool given, ivec2 pixel, float salt,
+    inout uint h, inout Hit first)
+{
+    if (given)
+        return first.attributes ? hit_direct(first, pixel, salt, h) : vec3(0.0);
+    Hit hit = trace(origin, d, t_max, skip, false, mask, cone);
+    first = hit;
+    if (!hit.attributes)
+        return !hit.hit && real_sky() ? hit.through * sky_light_along(d) : vec3(0.0);
+    return hit.through * hit.albedo * hit_cached(hit, pixel, salt);
 }
 
 // where p is in this frame's pixels (continuous); false off its view
@@ -822,8 +783,8 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // (a miss: the dome's where the level is lit live (real), hit_path's)
         Hit hit;
         vec3 got = hit_path(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner), pixel_mask(owner),
-            vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))), false, true, pixel,
-            6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
+            vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))), false, pixel,
+            6.0 + 17.0 * float(k), h, hit);
         // (a ray that left the scene: its share of the sky's direct light, the rest the pixel's sky sample's,
         // lt/sky.glsl's sky_cosine_share)
         e += hit.hit ? got : got * sky_cosine_share(n, d);
@@ -1015,31 +976,15 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
     return spec;
 }
 
-// the light a reflection's hit sends back along its ray (linear): the hit as the eye would see it there, lit as the
-// primary view lights a pixel, so that a reflected room is the room. Its material's emission (the structure's: a
-// lamp's panel seen in a mirror is the panel as the eye sees it; the level's emitters' light reaches the pixel's lobe
-// only by its rays, direct_specular takes the dynamic lights' and suns' shine alone), a model's glow (its
-// self-illumination, the M2 handoff's), and its albedo times its irradiance at its bump-mapped normal: the direct light by the primary's own estimators at the hit (the unified list's
-// lights, lt/di.glsl's di_hit_light: the level's light sources, the objects' lamps, the dynamic lights and the
-// flashlight, each sample with its shadow ray; the suns one ray each, suns_at) and the indirect by the same radiance
-// cache the bounce reads (an object's hit too: the cache keeps no object's own samples, but the light about an object
-// is the world's there), where the cache holds nothing there the sky's dome unblocked by the share of it the normal
-// faces (no ray: a reflection's single sample a pixel shows, a dome ray's hit-or-miss flickered). The lightmap is
-// never the hit's light, a level not lit live (a check's one light alone) too. HALO_LT_DI=old: the old samplers at
-// the hit, as the primary's then are. The cube map is no light here: it is what a ray that leaves the scene shows (the compose's
-// miss, xgpu_spirv.c's lt_reflection_texel)
+// the light a reflection's hit sends back along its ray (linear): its material's emission (the structure's: a lamp's
+// panel seen in a mirror is the panel as the eye sees it), a model's glow (its self-illumination, the M2 handoff's),
+// and its albedo times its light from the radiance cache (hit_cached: the cache's lit and indirect layers and the
+// narrow suns' rays, no light sampled at the hit, as a bounce's hit and the glass's mirror hit take theirs). The
+// lightmap is never the hit's light. The cube map is no light here: it is what a ray that leaves the scene shows (the
+// compose's miss, xgpu_spirv.c's lt_reflection_texel)
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    vec3 direct = di_hit_on() ? di_hit_light(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h) : direct_one(hit.p, hit.n,
-        hit.owner, hit.wide, pixel, salt, h) + emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner,
-        true);
-    if (pass.lights.y > 0)
-        direct += suns_at(hit.p, hit.n, hit.shaded, pixel, salt + 1.0);
-    bool found;
-    vec3 indirect = cache_find(hit.p, hit.n, found);
-    if (!found && real_sky())
-        indirect = sky_light_facing(hit.shaded);
-    vec3 radiance = hit.emission + hit.glow + hit.albedo * (direct + indirect);
+    vec3 radiance = hit.emission + hit.glow + hit.albedo * hit_cached(hit, pixel, salt);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
@@ -1327,12 +1272,19 @@ void cache_update_main(ivec2 texel)
     ivec2 pixel = ivec2(low + (vec2(texel) + vec2(random(h), random(h))) * size / float(CACHE_PATH_SIDE));
     vec3 p0, n0, shaded;
     uint owner;
-    if (!surface_at(pixel, p0, n0, shaded, owner) || owner != 0u)
+    if (!surface_at(pixel, p0, n0, shaded, owner) || first_person(owner))
         return;
     vec3 w0 = hemisphere_direction(n0, vec2(random(h), random(h)));
+    // (a pixel with a specular lobe: by chance one half its path along the eye's mirror direction instead, so the
+    // cells its reflection meets are the cells the update meets; such a path writes no v0 sample, whose estimator
+    // is the uniform direction's)
+    bool mirrored = ((texelFetch(guides, pixel, 0).z >> 24) & 255u) != 0u && random(h) < 0.5;
+    if (mirrored)
+        w0 = reflect(normalize(p0 - pass.camera[0].xyz), n0);
     Hit hit1;
     vec3 s1, d1, lit1_static, lit1_dynamic;
-    bool moved = false;
+    // (an object's samples are marked moved: its entries' history the dynamic layer's, as it may move)
+    bool moved = owner != 0u;
     float coverage = 0.0;
     vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
     vec3 origin = ray_origin(p0, n0), w = w0;
@@ -1349,10 +1301,11 @@ void cache_update_main(ivec2 texel)
             d1 = d;
             lit1_static = ls;
             lit1_dynamic = ld;
-            moved = hit1.hit && hit1.owner > 0;
+            moved = moved || (hit1.hit && hit1.owner > 0);
             if (!hit1.hit || !hit1.attributes)
             {
-                cache_write(p0, n0, w0, s1 * hit1.through, d1 * hit1.through, moved, false, vec3(0.0), vec3(0.0));
+                if (!mirrored)
+                    cache_write(p0, n0, w0, s1 * hit1.through, d1 * hit1.through, moved, false, vec3(0.0), vec3(0.0));
                 return;
             }
             vec3 cached_dynamic;
@@ -1360,9 +1313,7 @@ void cache_update_main(ivec2 texel)
             // (v1's indirect irradiance over pi: the cache's where it holds it)
             indirect = cached;
             indirect_dynamic = cached_dynamic;
-            if (hit1.owner != 0)
-                break;
-            // (v2: from v1 on the structure)
+            // (v2: from v1, on the structure or an object)
             w = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
             origin = hit1.p + hit1.n * ray_lift(hit1.p);
             wide = hit1.wide;
@@ -1379,7 +1330,7 @@ void cache_update_main(ivec2 texel)
         vec3 cached2 = cache_layers_at(hit2, coverage2, cached2_dynamic);
         vec3 l2 = (s2 + hit2.albedo * cached2) * hit2.through, l2_dynamic = (d2 + hit2.albedo * cached2_dynamic) *
             hit2.through;
-        bool moved2 = hit2.hit && hit2.owner > 0;
+        bool moved2 = (hit2.hit && hit2.owner > 0) || hit1.owner > 0;
         cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2, true, lit1_static, lit1_dynamic);
         // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction 2 cos L)
         if (coverage < 1.0 && random(h) >= coverage)
@@ -1390,7 +1341,8 @@ void cache_update_main(ivec2 texel)
             moved = moved || moved2;
         }
     }
-    // (an object's v1: no entry of its own to write, the cache's estimate there alone)
+    if (mirrored)
+        return;
     cache_write(p0, n0, w0, (s1 + hit1.albedo * indirect) * hit1.through, (d1 + hit1.albedo * indirect_dynamic) *
         hit1.through, moved, false, vec3(0.0), vec3(0.0));
 }
@@ -1869,8 +1821,8 @@ vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
         vec3 d = cosine_direction(n, stratified(pixel, 5.0 + 17.0 * float(k)));
         Hit hit;
         vec3 light = hit_path(origin, d, live ? SUN_REACH : BOUNCE_REACH, int(owner), pixel_mask(owner),
-            vec2(pixel_wide(p), lobe_spread(max(dot(d, n), 0.0) / RESTIR_PI, float(candidates))), false, true, pixel,
-            6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
+            vec2(pixel_wide(p), lobe_spread(max(dot(d, n), 0.0) / RESTIR_PI, float(candidates))), false, pixel,
+            6.0 + 17.0 * float(k), h, hit);
         GiReservoir s = gi_none(hash);
         s.light = light;
         if (hit.hit && hit.attributes && !weapon)
@@ -2077,8 +2029,8 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             cone = vec2(0.0, lobe_spread(max(dot(d, side), 0.0) / 3.14159265, 1.0));
         }
         Hit at = here;
-        vec3 got = hit_path(p, d, SUN_REACH, -1, MASK_SHADOW, cone, face < 2, face == 2, texel, face == 0 ? 31.0 : 33.0,
-            34.0, h, at);
+        vec3 got = hit_path(p, d, SUN_REACH, -1, MASK_SHADOW, cone, face < 2, texel, face == 0 ? 31.0 : 33.0, h,
+            at);
         if (face == 0)
             front = got;
         else if (face == 1)
