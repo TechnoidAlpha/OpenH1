@@ -251,17 +251,16 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
         if (skip >= 0 && candidate != 0 && candidate == skip)
             continue;
-        if (alpha_passes(q, d, cone))
+        // (a candidate past the nearest hit committed so far lies past the hit found in the end, which is no
+        // farther: it tints nothing, and its map is not read)
+        float past = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ?
+            rayQueryGetIntersectionTEXT(q, true) : uintBitsToFloat(0x7f800000u);
+        vec3 through;
+        if (candidate_taken(q, d, cone, true, true, past, through))
             rayQueryConfirmIntersectionEXT(q);
         else
         {
-            // (a candidate past the nearest hit committed so far lies past the hit found in the end, which is no
-            // farther: it tints nothing, and its map is not read)
             float t = rayQueryGetIntersectionTEXT(q, false);
-            if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT &&
-                t > rayQueryGetIntersectionTEXT(q, true))
-                continue;
-            vec3 through = candidate_through(q, d, cone);
             if (any(lessThan(through, vec3(1.0))) || any(greaterThan(through, vec3(1.0))))
             {
                 hit.through *= through;
@@ -296,8 +295,12 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         while (rayQueryProceedEXT(again))
         {
             int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
+            vec3 through;
             if (skip < 0 || candidate == 0 || candidate != skip)
-                hit.through *= candidate_through(again, d, cone);
+            {
+                candidate_taken(again, d, cone, false, true, uintBitsToFloat(0x7f800000u), through);
+                hit.through *= through;
+            }
         }
     }
     hit.p = origin + d * hit.t;

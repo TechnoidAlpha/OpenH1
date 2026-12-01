@@ -504,6 +504,31 @@ vec3 candidate_through(rayQueryEXT q, vec3 d, vec2 cone)
     return pow(max(through, vec3(0.0)), vec3(2.2));
 }
 
+// alpha_passes and candidate_through at once, for a walk that asks both of a candidate: whether it is taken (true:
+// alpha_passes's), and where it is not, through the light it lets through (candidate_through's; 1 where tint is
+// false, or the candidate is transparent and lies past t_past, its map then not read). test false: an alpha-tested
+// candidate's map is not read either (only the light through matters: the walk takes no candidate). Its material
+// read once and its map once, so that one walk inlines one texel read, not one for each question (the driver's
+// registers: a kernel's most is its whole code's)
+bool candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool test, bool tint, float t_past, out vec3 through)
+{
+    through = vec3(1.0);
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return true;
+    uint at = candidate_material(q);
+    bool transparent = (table.words[at + 2u] & MATERIAL_TRANSPARENT) != 0u;
+    if (transparent ? !tint || rayQueryGetIntersectionTEXT(q, false) > t_past : !test)
+        return false;
+    vec4 texel = !transparent || table.words[at + 4u] != 0u ? candidate_texel(q, d, cone, at) : vec4(1.0);
+    if (!transparent)
+        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    uint word = table.words[at + 15u];
+    vec3 let_through = (word >> TRANSMISSION_MODE_SHIFT) == TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / TRANSMISSION_SCALE) * texel.rgb;
+    through = pow(max(let_through, vec3(0.0)), vec3(2.2));
+    return false;
+}
+
 // whether the segment from origin along d for t_max is clear (the light's wearer, the object it is on and the
 // receiver's own object left out; the structure never), and through the light the transparent surfaces it passes let
 // through (each one's candidate_through: a candidate is reported once, its geometry's no-duplicate flag, and every
@@ -527,10 +552,11 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
         bool taken = candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
         if (!taken)
             continue;
-        if (alpha_passes(q, unit, cone))
+        vec3 let_through;
+        if (candidate_taken(q, unit, cone, true, tint, uintBitsToFloat(0x7f800000u), let_through))
             rayQueryConfirmIntersectionEXT(q);
-        else if (tint)
-            through *= candidate_through(q, unit, cone);
+        else
+            through *= let_through;
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
     {
