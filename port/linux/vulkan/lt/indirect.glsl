@@ -1787,11 +1787,18 @@ vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
 // Pairwise MIS (Bitterli 2022, with confidence weights): the canonical reservoir c (the pixel's own) against each
 // other reservoir i (k of them) as a pair, c's confidence split among the pairs (M_c / k), the pairs weighted by
 // lambda_i = (M_i + M_c / k) / (M_c + sum M_j). For i's sample, m_i = lambda_i M_i p^_i / (M_i p^_i + M_c / k p^_c),
-// for c's, m_c = sum_i lambda_i (M_c / k) p^_c / (M_i p^_i + M_c / k p^_c): they sum to 1 at every sample, and the
-// targets carry visibility both ways (a ray from each receiver to the other's sample), so a domain that cannot see
-// a sample never takes a share of it (the bias the unshadowed weights give: light lost in shade). A reservoir's own
-// sample is seen from its own receiver (it was traced from there, or chosen with its visibility), so p^ there takes
-// no ray. A history whose receiver's light-id hash differs (a light came or went: master's bounce-history rule, the
+// for c's, m_c = sum_i lambda_i (M_c / k) p^_c / (M_i p^_i + M_c / k p^_c): they sum to 1 at every sample. A
+// reservoir's own sample is seen from its own receiver (it was traced from there, or chosen with its visibility), so
+// p^ there takes no ray. Visibility, one ray a pixel a pass at most (~/dev/rt2-speed-architecture.md's ray budget):
+// - c's sample at the other receiver (in m_c) is taken as seen there, as it is from c's: the other receiver is this
+//   surface's point the frame before (temporal) or a point of the same plane a few pixels off (spatial), whose view
+//   of a point c's ray met differs only past an occluder's edge between them. No ray.
+// - another's sample at c (the stream's weight and m_i's): temporal, one ray before the merge (a history the
+//   receiver no longer sees, a mover come between, is never drawn, so the kept reservoir's own sample stays seen
+//   from its receiver); spatial, the targets unshadowed and ONE ray for the merge's pick (when it is not c's own),
+//   its estimate f W with that visibility in f. An unseen sample's p^_c there is 0 and so is f: drawing it with the
+//   unshadowed target only spends the pick, it adds no bias (Bitterli 2022's visibility in the integrand, not the
+//   target). A history whose receiver's light-id hash differs (a light came or went: master's bounce-history rule, the
 // receiver's, never the sample's) is not taken. The weapon's pixels (their rays from the eye) take their own sample
 // alone, in solid angle.
 
@@ -1929,9 +1936,11 @@ struct GiMerge
 {
     GiReservoir pick;
     float w_sum, pick_target, m_c, m_total, m_share;
+    // (the pick seen from the canonical receiver: its own, or another's whose ray was traced)
+    bool pick_seen;
 };
 
-void gi_stream(inout GiMerge s, GiReservoir r, float w, float target, inout uint h)
+void gi_stream(inout GiMerge s, GiReservoir r, float w, float target, bool seen, inout uint h)
 {
     if (!(w > 0.0))
         return;
@@ -1940,32 +1949,33 @@ void gi_stream(inout GiMerge s, GiReservoir r, float w, float target, inout uint
     {
         s.pick = r;
         s.pick_target = target;
+        s.pick_seen = seen;
     }
 }
 
 // one pair: the canonical reservoir c (its receiver p, n, owner; its own target c_own) against r_i at its receiver
-// (pi, ni, oi)
+// (pi, ni); traced: r_i's sample's visibility from p traced here (temporal), else left to the pick's ray (spatial)
 void gi_pair(inout GiMerge s, GiReservoir c, float c_own, vec3 p, vec3 n, uint owner, GiReservoir r_i, vec3 pi,
-    vec3 ni, uint oi, inout uint h)
+    vec3 ni, bool traced, inout uint h)
 {
     float lambda = (r_i.m + s.m_share) / s.m_total;
     if (c_own > 0.0)
     {
-        float there = gi_target_seen(c, pi, ni, oi), whole = r_i.m * there + s.m_share * c_own;
+        float there = gi_target(c, pi, ni), whole = r_i.m * there + s.m_share * c_own;
         s.m_c += whole > 0.0 ? lambda * s.m_share * c_own / whole : 0.0;
     }
     if (!(r_i.w > 0.0))
         return;
-    float own = gi_target(r_i, pi, ni), here = gi_target_seen(r_i, p, n, owner);
+    float own = gi_target(r_i, pi, ni), here = traced ? gi_target_seen(r_i, p, n, owner) : gi_target(r_i, p, n);
     float whole = r_i.m * own + s.m_share * here;
     float m_i = whole > 0.0 ? lambda * r_i.m * own / whole : 0.0;
-    gi_stream(s, r_i, m_i * here * r_i.w, here, h);
+    gi_stream(s, r_i, m_i * here * r_i.w, here, traced, h);
 }
 
 // the merge's reservoir: the canonical sample streamed last (its share m_c, all of it where no pair was taken)
 GiReservoir gi_merged(inout GiMerge s, GiReservoir c, float c_own, int pairs, inout uint h)
 {
-    gi_stream(s, c, (pairs > 0 ? s.m_c : 1.0) * c_own * c.w, c_own, h);
+    gi_stream(s, c, (pairs > 0 ? s.m_c : 1.0) * c_own * c.w, c_own, true, h);
     GiReservoir r = s.pick;
     r.m = s.m_total;
     r.w = s.pick_target > 0.0 ? s.w_sum / s.pick_target : 0.0;
@@ -1979,6 +1989,7 @@ GiMerge gi_merge_begin(GiReservoir c, float others, int pairs)
     s.pick = gi_none(c.hash);
     s.pick.m = 0.0;
     s.w_sum = s.pick_target = s.m_c = 0.0;
+    s.pick_seen = true;
     s.m_total = c.m + others;
     s.m_share = pairs > 0 ? c.m / float(pairs) : c.m;
     return s;
@@ -2073,7 +2084,7 @@ vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
             if (before.m > 0.0)
             {
                 GiMerge s = gi_merge_begin(c, before.m, 1);
-                gi_pair(s, c, c_target, p, n, owner, before, pq, nq, owner, h);
+                gi_pair(s, c, c_target, p, n, owner, before, pq, nq, true, h);
                 c = gi_merged(s, c, c_target, 1, h);
             }
         }
@@ -2120,9 +2131,12 @@ vec4 restir_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner)
     }
     GiMerge s = gi_merge_begin(c, others, pairs);
     for (int j = 0; j < pairs; j++)
-        gi_pair(s, c, c_own, p, n, owner, rs[j], ps[j], ns[j], owner, h);
+        gi_pair(s, c, c_own, p, n, owner, rs[j], ps[j], ns[j], false, h);
     GiReservoir r = gi_merged(s, c, c_own, pairs, h);
     vec3 e = gi_estimate(r, p, n, shaded, distance);
+    // (the one ray: a neighbour's pick's visibility from here, in f)
+    if (!s.pick_seen && any(greaterThan(e, vec3(0.0))))
+        e *= gi_visible(r, p, n, owner);
     return vec4(e, r.w > 0.0 ? distance : GUIDE_FAR);
 }
 
