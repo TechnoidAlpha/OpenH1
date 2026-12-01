@@ -127,6 +127,13 @@ layout(set = 4, binding = 2, std430) coherent buffer RadianceCache
 {
     uint words[];
 } rcache;
+#ifdef CACHE_FLOAT_ATOMICS
+// (the same buffer as floats, for the hardware's atomic add: cache_add)
+layout(set = 4, binding = 2, std430) coherent buffer RadianceCacheFloats
+{
+    float words[];
+} rcache_floats;
+#endif
 
 uint cache_hash(uint x)
 {
@@ -398,10 +405,17 @@ bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float cove
 #ifndef CACHE_READ_ONLY
 // ---------- the update's writes
 
+// v added to the float at word at, atomically: the device's float add where it has one (CACHE_FLOAT_ATOMICS,
+// e1_indirect_cache_atomic.frag: one atomic, where the loop below retries each time another path's add came
+// between its read and its swap; on b30 the update 4.1 to 3.4 ms), else a compare-and-swap loop. The same adds
+// either way, in the order the paths make them (which no frame fixes)
 void cache_add(uint at, float v)
 {
     if (v == 0.0)
         return;
+#ifdef CACHE_FLOAT_ATOMICS
+    atomicAdd(rcache_floats.words[at], v);
+#else
     uint old = rcache.words[at];
     for (;;)
     {
@@ -410,6 +424,7 @@ void cache_add(uint at, float v)
             break;
         old = was;
     }
+#endif
 }
 
 // an entry found or made for a cell (-1: its bucket is full, marked for the resolve to make room)

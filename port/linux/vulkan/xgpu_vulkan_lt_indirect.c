@@ -625,6 +625,7 @@ void xgpu_vulkan_lt_indirect_prepare(int mode, int fold)
 static int indirect_shaders(void)
 {
 	struct xgpu_vulkan_sampler_description sampler;
+	struct xgpu_vulkan_capabilities capabilities;
 	unsigned generation = xgpu_vulkan_lt_kernels_generation();
 
 	if (indirect.generation != generation)
@@ -671,7 +672,11 @@ its start again draws the game's frames, not what the last play left) */
 	indirect.parts[INDIRECT_PART_GRID] = xgpu_vulkan_lt_kernel("e1_indirect_grid.frag");
 	indirect.parts[INDIRECT_PART_BOUNCE] = xgpu_vulkan_lt_kernel("e1_indirect_bounce.frag");
 	indirect.parts[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular.frag");
-	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel("e1_indirect_cache.frag");
+	/* (the cache's update by the device's float atomic adds where it has
+	them: lt/indirect_cache.glsl's cache_add) */
+	xgpu_vulkan_capabilities(&capabilities);
+	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
+		"e1_indirect_cache_atomic.frag" : "e1_indirect_cache.frag");
 	if (!indirect.sampler)
 	{
 		memset(&sampler, 0, sizeof(sampler));
