@@ -326,11 +326,11 @@ int cache_claim(ivec3 c, int level, uint face)
     return -1;
 }
 
-// one sample of the radiance arriving at p (geometric normal n) from direction w (uniform over n's hemisphere), its
-// static and dynamic parts; moved: its path met a movable object; lit: with it one sample of p's direct irradiance
+// one sample of the radiance arriving at p (geometric normal n) from direction w, its static and dynamic parts, by
+// weight (1 over w's density: 2 pi where uniform over n's hemisphere); moved: its path met a movable object; lit: with it one sample of p's direct irradiance
 // over pi (the lit layers', static and dynamic: lit_static, lit_dynamic). Into p's entries at its level and the next
 void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved, bool lit, vec3 lit_static,
-    vec3 lit_dynamic)
+    vec3 lit_dynamic, float weight)
 {
     if (any(isnan(static_light)) || any(isinf(static_light)) || any(isnan(dynamic_light)) || any(isinf(dynamic_light)))
         return;
@@ -355,7 +355,7 @@ void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, 
         }
         for (int ch = 0; ch < 3; ch++)
         {
-            float ls = 2.0 * 3.14159265 * static_light[ch], ld = 2.0 * 3.14159265 * dynamic_light[ch];
+            float ls = weight * static_light[ch], ld = weight * dynamic_light[ch];
             uint s = cache_word(entry, E_SUM_STATIC + 4u * uint(ch)), d = cache_word(entry, E_SUM_DYNAMIC + 4u * uint(ch));
             cache_add(s, ls);
             cache_add(d, ld);
