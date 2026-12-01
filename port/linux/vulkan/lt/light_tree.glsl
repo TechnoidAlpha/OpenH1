@@ -611,18 +611,40 @@ Material tree_glow(uint entry, vec2 st, vec2 dx, vec2 dy, mat3 tbn)
     return m;
 }
 
+// whether an entry is an object's additive part's glow (tree_glow)
+bool tree_entry_glow(uint entry)
+{
+    return table.words[entry + 14u] != 0u;
+}
+
+// a glow leaf's emission, kept in its word 15 by TREE_LEAVES (tree_leaf) for the samples that draw it: the glow's
+// draw is run once a leaf a frame, at the triangle's middle over its own footprint, which is where and how a sample of
+// the leaf reads it (tree_light), never once a sample, so the passes that sample the tree hold none of its code. Its
+// display value (0 to 1, glow_run's, before the ^2.2) 10 bits a channel: finer than the 8 bits a channel of the
+// framebuffer the game's draw lands in
+uint tree_glow_pack(vec3 emission)
+{
+    uvec3 c = uvec3(clamp(pow(max(emission, vec3(0.0)), vec3(1.0 / 2.2)), 0.0, 1.0) * 1023.0 + 0.5);
+    return c.r | (c.g << 10) | (c.b << 20);
+}
+
+vec3 tree_glow_unpack(uint word)
+{
+    return pow(vec3(uvec3(word, word >> 10, word >> 20) & 1023u) / 1023.0, vec3(2.2));
+}
+
 // an entry's material at base coordinates st (the mesh's) over the footprint dx, dy: an environment shader's (the
-// structure's), an object's additive part's glow (tree_glow), or a model's with its object's colours this frame (lt/material.glsl's instance_colours at
-// pass.owners.z, the scene's copy; material_model). A model's glow has no radiosity power: its radiance is what it
-// shows, its emission as drawn (the content is display-referred and the pass's unit 1 is display white, so what the
-// camera sees of the glow is its radiance: its intensity 1, tree_material's)
+// structure's), or a model's with its object's colours this frame (lt/material.glsl's instance_colours at
+// pass.owners.z, the scene's copy; material_model). Never a glow's (tree_entry_glow): its draw is run by the leaves
+// alone (tree_emitter_emission's tree_glow), its samples read what they kept (tree_glow_unpack). A model's glow has no
+// radiosity power: its radiance is what it shows, its emission as drawn (the content is display-referred and the
+// pass's unit 1 is display white, so what the camera sees of the glow is its radiance: its intensity 1,
+// tree_material's)
 Material tree_entry_material(uint entry, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis)
 {
     uint material = table.words[entry + 11u];
     if (tree_entry_slot(entry) == TREE_NONE)
         return material_environment(material, st, dx, dy, tbn, view_axis, pass.owners.y);
-    if (table.words[entry + 14u] != 0u)
-        return tree_glow(entry, st, dx, dy, tbn);
     vec3 si, cc;
     instance_colours(pass.owners.z, tree_entry_instance(entry), material, si, cc);
     return material_model(material, st, dx, dy, tbn, view_axis, si, cc);
@@ -681,13 +703,28 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     // mean over it: the same rule as a ray's cone (lt/material.glsl), the energy the triangle sends kept exactly (a
     // map's levels keep its mean), without the variance of a pattern's bright texels met by one point in many)
     vec2 dx = uv[1] - uv[0], dy = uv[2] - uv[0];
-    float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
-    mat3 frame = mat3(vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x),
-        vec3(fc, sz + normal.y * normal.y * fa, -normal.y), normal);
-    Material m = tree_entry_material(entry, st, dx, dy, frame, l);
-    // (its pattern by its shader's intensity over the pattern's mean: the leaf's word 15, tree_leaf's)
-    float intensity = tree_word_float(at + 15u);
-    if (!m.known || !(intensity > 0.0))
+    vec3 emission;
+    float intensity;
+    if (tree_entry_glow(entry))
+    {
+        // (a glow's: its leaf's kept emission (tree_glow_pack), at its intensity 1 (tree_material's); 0 where its
+        // instance had no glow)
+        emission = tree_glow_unpack(ltree.words[at + 15u]);
+        intensity = 1.0;
+    }
+    else
+    {
+        float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
+        mat3 frame = mat3(vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x),
+            vec3(fc, sz + normal.y * normal.y * fa, -normal.y), normal);
+        Material m = tree_entry_material(entry, st, dx, dy, frame, l);
+        // (its pattern by its shader's intensity over the pattern's mean: the leaf's word 15, tree_leaf's)
+        intensity = tree_word_float(at + 15u);
+        if (!m.known)
+            return vec3(0.0);
+        emission = m.emission;
+    }
+    if (!(intensity > 0.0))
         return vec3(0.0);
     // (ending at the sampled point itself, moved off the emitter's surface by its position's floating-point error
     // only (offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
@@ -700,7 +737,7 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     // (the receiver's cosine and 1 / d^2 over its footprint, the bump's shading by its cosine's share: no floor)
     float wide = di_hit_wide > 0.0 ? di_hit_wide : pixel_wide(p);
     float geometry = area_geometry(p, n, q, l, d2, wide) * lit / dot(n, l);
-    return m.emission * (intensity * emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
+    return emission * (intensity * emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
 }
 
 // ---------- the cosine ray's candidate (lt/di.glsl's di_ris: one technique more beside the tree's and the groups')
@@ -1126,8 +1163,10 @@ Material tree_emitter_emission(uint emitter, out float twice, out vec3 normal)
         none.known = false;
         return none;
     }
-    return tree_entry_material(entry, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0],
-        mat3(t, bt, normal), -normal);
+    vec2 st = (uv[0] + uv[1] + uv[2]) / 3.0;
+    if (tree_entry_glow(entry))
+        return tree_glow(entry, st, uv[1] - uv[0], uv[2] - uv[0], mat3(t, bt, normal));
+    return tree_entry_material(entry, st, uv[1] - uv[0], uv[2] - uv[0], mat3(t, bt, normal), -normal);
 }
 
 // an emitter's shader's intensity (rgb): its material record's (xgpu_stream.h's xgpu_world_rt_material_eval: words
@@ -1200,8 +1239,12 @@ void tree_leaf(uint i)
     tree_set(at + 11u, 0.5 * TREE_PI);
     ltree.words[at + 12u] = emitter;
     ltree.words[at + 13u] = TREE_NONE;
-    // (a leaf's word 15, which only an internal node's refit uses: its shader's intensity over its pattern's mean)
-    tree_set(at + 15u, intensity);
+    // (a leaf's word 15, which only an internal node's refit uses: its shader's intensity over its pattern's mean; a
+    // glow's, whose intensity is 1, its emission for the samples (tree_glow_pack, tree_light))
+    if (tree_entry_glow(tree_list() + 8u + emitter * TREE_EMITTER_WORDS))
+        ltree.words[at + 15u] = tree_glow_pack(m.known ? m.emission : vec3(0.0));
+    else
+        tree_set(at + 15u, intensity);
 }
 
 // the union of two orientation cones (axis, theta_o, theta_e): Conty Estevez and Kulla 2018's appendix
