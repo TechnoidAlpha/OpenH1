@@ -1290,20 +1290,37 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
 // was traced or validated this frame, W 0 where unseen). A neighbour's pick unseen where it was drawn weighs 0 here
 // (visibility reuse, as in the temporal merge)
 #define DI_REACH 12.0
+// (the merge's domains: the pixel's own (j 0) and its neighbours taken, each kept as its pixel alone (x + 65536 y,
+// one word of a uvec4: DI_NEIGHBOURS + 1 at most 4) and read again where it is weighed (di_domain), not kept whole:
+// the domains' points, normals, receivers, heroes and reservoirs as arrays indexed at run time were the kernel's
+// local memory and its most registers; the same texels give the same values)
+#if DI_NEIGHBOURS + 1 > 4
+#error "di_spatial keeps its domains' pixels in a uvec4"
+#endif
+
+// a neighbour's domain at its pixel at (di_spatial's j > 0): its point, normals (the shaded one the geometric where the
+// guides hold none or it faces away), receiver, heroes (kind 1's) and reservoir of kind k
+void di_domain(ivec2 at, int k, int half_width, out vec3 p, out vec3 n, out vec3 shaded, out int receiver,
+    out ivec4 heroes, out DiReservoir r)
+{
+    uvec4 there = texelFetch(inputs, at, 0);
+    n = unfold(unpackSnorm2x16(there.x));
+    shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
+    if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+        shaded = n;
+    p = di_point(at, there);
+    receiver = int(there.w);
+    heroes = k == 1 ? di_heroes_at(at) : ivec4(-1, 0, -1, 0);
+    r = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
+}
+
 vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float distance, int k, int half_width)
 {
     uint h = seed(pixel, 21u + uint(k));
-    vec3 ps[DI_NEIGHBOURS + 1], ns[DI_NEIGHBOURS + 1], ss[DI_NEIGHBOURS + 1];
-    int receivers[DI_NEIGHBOURS + 1];
-    DiReservoir rs[DI_NEIGHBOURS + 1];
     // (each domain's heroes, the dynamic lights': a target there is the light less its heroes')
-    ivec4 hs[DI_NEIGHBOURS + 1];
-    hs[0] = k == 1 ? di_heroes_at(pixel) : ivec4(-1, 0, -1, 0);
-    ps[0] = p;
-    ns[0] = n;
-    ss[0] = shaded;
-    receivers[0] = receiver;
-    rs[0] = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+    ivec4 own_heroes = k == 1 ? di_heroes_at(pixel) : ivec4(-1, 0, -1, 0);
+    DiReservoir own_r = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+    uvec4 domains = uvec4(0u);
     int count = 1;
     for (int j = 0; j < DI_NEIGHBOURS; j++)
     {
@@ -1316,42 +1333,47 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
         if ((there.y & INPUT_PRESENT) == 0u || abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance ||
             dot(there_n, n) < 0.9)
             continue;
-        vec3 there_shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
-        if (dot(there_shaded, there_shaded) < 0.5 || dot(there_shaded, there_n) < 0.0)
-            there_shaded = there_n;
-        ps[count] = di_point(at, there);
-        ns[count] = there_n;
-        ss[count] = there_shaded;
-        receivers[count] = int(there.w);
-        hs[count] = k == 1 ? di_heroes_at(at) : ivec4(-1, 0, -1, 0);
-        rs[count] = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
+        domains[count] = uint(at.x) + 65536u * uint(at.y);
         count++;
     }
     float w_sum = 0.0, chosen_target = 0.0;
     int chosen = -1;
+    DiReservoir chosen_r = own_r;
     for (int i = 0; i < count; i++)
     {
-        if (rs[i].row < 0 || rs[i].w <= 0.0)
+        vec3 pi, ni, si;
+        int ri;
+        ivec4 hi;
+        DiReservoir r = own_r;
+        if (i > 0)
+            di_domain(ivec2(domains[i] & 65535u, domains[i] >> 16), k, half_width, pi, ni, si, ri, hi, r);
+        if (r.row < 0 || r.w <= 0.0)
             continue;
         // (its target at each reservoir's surface, the pixel's own first (j 0: here; none there, the pick skipped):
         // one di_target_of)
         float here = 0.0, own = 0.0, all = 0.0;
         for (int j = 0; j < count; j++)
         {
-            float t = di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j]);
+            vec3 pj = p, nj = n, sj = shaded;
+            int rj = receiver;
+            ivec4 hj = own_heroes;
+            DiReservoir dj = own_r;
+            if (j > 0)
+                di_domain(ivec2(domains[j] & 65535u, domains[j] >> 16), k, half_width, pj, nj, sj, rj, hj, dj);
+            float t = di_target_of(r.row, r.xi, pj, nj, sj, rj, hj);
             if (j == 0)
             {
                 here = t;
                 if (here <= 0.0)
                     break;
             }
-            all += rs[j].m * t;
+            all += dj.m * t;
             if (j == i)
-                own = rs[j].m * t;
+                own = dj.m * t;
         }
         if (here <= 0.0)
             continue;
-        float w = all > 0.0 ? own / all * here * rs[i].w : 0.0;
+        float w = all > 0.0 ? own / all * here * r.w : 0.0;
         if (w <= 0.0)
             continue;
         w_sum += w;
@@ -1359,11 +1381,12 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
         {
             chosen = i;
             chosen_target = here;
+            chosen_r = r;
         }
     }
     if (chosen < 0)
         return vec3(0.0);
-    vec3 f = di_light(rs[chosen].row, p, n, shaded, rs[chosen].xi, receiver);
+    vec3 f = di_light(chosen_r.row, p, n, shaded, chosen_r.xi, receiver);
     vec3 seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0);
     return f * seen * (w_sum / chosen_target);
 }
@@ -1455,17 +1478,26 @@ vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout u
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+    // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the rest
+    // e1_di.frag (xgpu_vulkan_lt.c's di_reservoir_pass): reservoir a constant in each, so neither holds the other's
+    // code (the driver's registers and local memory are a kernel's whole code's most: the reservoirs' draw took the
+    // spatial reuse's and the shading's, ~/dev/rt2-speed-architecture.md)
+#ifdef LT_DI_RESERVOIR
+    const bool reservoir = true;
+#else
+    const bool reservoir = false;
     if ((pass.control.w & DI_GRID) != 0)
     {
         result = di_grid_texel(pixel);
         return;
     }
+#endif
     if ((pass.control.w & GRADIENT) != 0)
         pixel = lt_gradient_pixel_in(pixel, pass.history.y);
     // (the reservoirs' halves: the left the level's light sources', the right the dynamic lights', at the
     // pixel a window's width to the left)
     int half_width = textureSize(inputs, 0).x, kind = 0;
-    if ((pass.control.w & RESERVOIR) != 0 && pixel.x >= half_width)
+    if (reservoir && pixel.x >= half_width)
     {
         kind = pixel.x >= 2 * half_width ? 2 : 1;
         pixel.x -= kind * half_width;
@@ -1491,7 +1523,6 @@ void main()
     // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
     bool reuse = (pass.control.w & GRADIENT) == 0;
     ivec2 q;
-    bool reservoir = (pass.control.w & RESERVOIR) != 0;
     if (reservoir)
     {
         // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
