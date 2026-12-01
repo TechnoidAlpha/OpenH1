@@ -53,7 +53,17 @@
 // draws read the tree its last draw built and refit (the indirect kernel's, after the direct light's): a buffer
 // not yet built is the hit table's stand-in, whose word 0 (mesh 0's record, never a mesh) says no emitter.
 
+// (coherent only in the kernel that builds and refits it, whose refit's children meet at their parent through it (a
+// coherent buffer's loads are made where every invocation sees each other's stores: past the multiprocessor's own
+// cache, at the device's); the kernels that only sample it read it as a constant buffer for their draw, readonly,
+// cached where they run: a walk's dependent reads at the cache's latency, not the device's)
+#if defined(LT_INDIRECT) && !(defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || \
+    defined(LT_PART_CACHE))
+#define TREE_BUILDS
 layout(set = 4, binding = 3, std430) coherent buffer LightTree
+#else
+layout(set = 4, binding = 3, std430) readonly buffer LightTree
+#endif
 {
     uint words[];
 } ltree;
@@ -934,7 +944,7 @@ int tree_candidates(int count, float groups_power)
     return clamp(int(floor(float(count) * power / (power + groups_power) + 0.5)), 1, count - 1);
 }
 
-#ifdef LT_INDIRECT
+#ifdef TREE_BUILDS
 // ---------- the tree's build and refit (the indirect kernel's TREE draws)
 
 // (the draw's: indirect[3] x the sub-mode | the codes' half read << 4, y the list's word in the hit table, z P, w a
