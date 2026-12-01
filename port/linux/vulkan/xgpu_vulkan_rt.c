@@ -330,6 +330,12 @@ static struct
 	xgpu_vulkan_rt_material_map) */
 	uint16_t eval_slots[XGPU_WORLD_RT_MATERIALS][XGPU_WORLD_RT_EVAL_MAPS];
 	VkImageView texture_views[XGPU_WORLD_RT_TEXTURES];
+	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none),
+	the gels the light pass projects this frame (their slots, 0 none:
+	xgpu_vulkan_rt_gels) and their stand-in, a white cube */
+	VkImageView cube_views[XGPU_WORLD_RT_TEXTURES];
+	uint32_t gels[XGPU_VULKAN_RT_GELS];
+	struct xgpu_vulkan_image *cube_stand_in;
 	struct xgpu_vulkan_image *stand_in;
 	VkSampler sampler;
 	VkDescriptorSetLayout hit_layout;
@@ -1059,7 +1065,21 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 		rt.textures[slot] = textures[index].stage;
 		/* (found again at the next frame) */
 		rt.texture_views[slot] = VK_NULL_HANDLE;
+		rt.cube_views[slot] = VK_NULL_HANDLE;
 	}
+}
+
+void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS])
+{
+	if (!rt.ready || !memcmp(rt.gels, slots, sizeof(rt.gels)))
+		return;
+	memcpy(rt.gels, slots, sizeof(rt.gels));
+	rt.hit_version++;
+}
+
+int xgpu_vulkan_rt_gel_found(uint32_t slot)
+{
+	return rt.ready && slot && slot < XGPU_WORLD_RT_TEXTURES && rt.cube_views[slot] != VK_NULL_HANDLE;
 }
 
 /* the hit sets' stand-in texture (white, 1x1) and their sampler, made
@@ -1073,7 +1093,7 @@ static int rt_stand_in_make(void)
 	struct xgpu_vulkan_image_description description;
 	struct xgpu_vulkan_sampler_description sampler;
 
-	if (rt.stand_in && rt.sampler)
+	if (rt.stand_in && rt.cube_stand_in && rt.sampler)
 		return 1;
 	if (!rt.stand_in)
 	{
@@ -1086,6 +1106,21 @@ static int rt_stand_in_make(void)
 		if (!rt.stand_in)
 			return 0;
 		xgpu_vulkan_image_upload(rt.stand_in, 0, 0, 0, 0, 0, 1, 1, 1, white, 4, 4);
+	}
+	if (!rt.cube_stand_in)
+	{
+		uint32_t face;
+
+		memset(&description, 0, sizeof(description));
+		description.type = XGPU_VULKAN_IMAGE_CUBE;
+		description.format = XGPU_VULKAN_FORMAT_RGBA8;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED;
+		description.width = description.height = description.depth_or_layers = description.levels = 1;
+		rt.cube_stand_in = xgpu_vulkan_image_create(&description);
+		if (!rt.cube_stand_in)
+			return 0;
+		for (face = 0; face < 6; face++)
+			xgpu_vulkan_image_upload(rt.cube_stand_in, 0, face, 0, 0, 0, 1, 1, 1, white, 4, 4);
 	}
 	if (!rt.sampler)
 	{
@@ -1132,6 +1167,14 @@ static void rt_textures_find(void)
 		map's vector palette, not its indices as grey) */
 		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
 			image = xgpu_vulkan_textures_get(stage);
+		/* (a cube map, a light's gel, in the gels' array: xgpu_vulkan_rt_gels) */
+		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_CUBE ?
+			xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
+		if (view != rt.cube_views[slot])
+		{
+			rt.cube_views[slot] = view;
+			rt.hit_version++;
+		}
 		/* (a 2D one alone: the array is of 2D images) */
 		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?
 			xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
@@ -1152,6 +1195,8 @@ void xgpu_vulkan_rt_textures_again(void)
 	found, RT_TEXTURES_FOUND a frame) */
 	memset(rt.textures, 0, sizeof(rt.textures));
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
+	memset(rt.cube_views, 0, sizeof(rt.cube_views));
+	memset(rt.gels, 0, sizeof(rt.gels));
 	rt.textures_serial = 0;
 	rt.hit_version++;
 }
@@ -1555,11 +1600,11 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
 	VkDescriptorBufferInfo table, cache, tree;
-	VkDescriptorImageInfo images[XGPU_WORLD_RT_TEXTURES];
-	VkWriteDescriptorSet writes[4];
+	VkDescriptorImageInfo images[XGPU_WORLD_RT_TEXTURES], gels[XGPU_VULKAN_RT_GELS];
+	VkWriteDescriptorSet writes[5];
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
 	uint32_t which, slot;
-	VkImageView stand_in;
+	VkImageView stand_in, cube_stand_in;
 
 	if (!rt.ready || !rt.hit_pool)
 		return VK_NULL_HANDLE;
@@ -1573,7 +1618,8 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	if (!rt_stand_in_make())
 		return VK_NULL_HANDLE;
 	stand_in = xgpu_vulkan_image_view(rt.stand_in);
-	if (!stand_in || !rt.sampler)
+	cube_stand_in = xgpu_vulkan_image_view(rt.cube_stand_in);
+	if (!stand_in || !cube_stand_in || !rt.sampler)
 		return VK_NULL_HANDLE;
 	if (rt.hit_current >= 0 && rt.hit_set_versions[rt.hit_current] == rt.hit_version)
 	{
@@ -1647,7 +1693,21 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[3] = writes[0];
 	writes[3].dstBinding = 3;
 	writes[3].pBufferInfo = &tree;
-	rt.update_sets(rt.device, 4, writes, 0, NULL);
+	/* (the gels the light pass projects: lt/e1.frag's gels) */
+	for (slot = 0; slot < XGPU_VULKAN_RT_GELS; slot++)
+	{
+		uint32_t texture = rt.gels[slot];
+
+		gels[slot].sampler = rt.sampler;
+		gels[slot].imageView = texture && texture < XGPU_WORLD_RT_TEXTURES && rt.cube_views[texture] ?
+			rt.cube_views[texture] : cube_stand_in;
+		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	}
+	writes[4] = writes[1];
+	writes[4].dstBinding = 4;
+	writes[4].descriptorCount = XGPU_VULKAN_RT_GELS;
+	writes[4].pImageInfo = gels;
+	rt.update_sets(rt.device, 5, writes, 0, NULL);
 	rt.hit_set_versions[which] = rt.hit_version;
 	rt.hit_set_used[which] = serial;
 	rt.hit_current = (int)which;
@@ -1657,7 +1717,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[4];
+	VkDescriptorSetLayoutBinding bindings[5];
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool;
@@ -1683,9 +1743,13 @@ static int rt_hit_sets_make(void)
 	/* (the light tree: lt/light_tree.glsl's) */
 	bindings[3] = bindings[0];
 	bindings[3].binding = 3;
+	/* (the gels: lt/e1.frag's) */
+	bindings[4] = bindings[1];
+	bindings[4].binding = 4;
+	bindings[4].descriptorCount = XGPU_VULKAN_RT_GELS;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 4;
+	layout.bindingCount = 5;
 	layout.pBindings = bindings;
 	if (rt.create_layout(rt.device, &layout, NULL, &rt.hit_layout) != VK_SUCCESS)
 	{
@@ -1695,7 +1759,7 @@ static int rt_hit_sets_make(void)
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[0].descriptorCount = 3 * RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[1].descriptorCount = RT_HIT_SETS * XGPU_WORLD_RT_TEXTURES;
+	sizes[1].descriptorCount = RT_HIT_SETS * (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
 	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool.maxSets = RT_HIT_SETS;
@@ -3285,6 +3349,8 @@ void xgpu_vulkan_rt_destroy(void)
 		rt.destroy_layout(rt.device, rt.skin_layout, NULL);
 	if (rt.stand_in)
 		xgpu_vulkan_image_destroy(rt.stand_in);
+	if (rt.cube_stand_in)
+		xgpu_vulkan_image_destroy(rt.cube_stand_in);
 	rt_buffer_free(&rt.radiance_cache);
 	rt_buffer_free(&rt.light_tree);
 	if (rt.hit_pool)

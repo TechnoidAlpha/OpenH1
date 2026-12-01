@@ -260,6 +260,10 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     float lit = profile * max(dot(shaded, l), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
+    // (a gel's cube map, from the light's place: lt/e1.frag's gel_cube)
+    vec3 power = t4.rgb * gel_cube(di_texel(row, 6), p - t0.xyz, f, t3.xyz, t2.xyz);
+    if (all(lessThanEqual(power, vec3(0.0))))
+        return vec3(0.0);
     // (the point of the emitter it lit p from and its cos / d^2 there, max(d^2, r^2) as profile has it: di_footprint)
     di_light_point = emitter;
     di_light_geometry = max(dot(shaded, l), 0.0) / max(d2, r2);
@@ -274,7 +278,7 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     // (its top parent's instance and the one it is on: light_carrier's)
     di_ray_owner = uint(t5.x);
     di_ray_carrier = uint(di_texel(row, 7).w);
-    return t4.rgb * lit;
+    return power * lit;
 }
 
 // the last di_light's ray: 1 seen (or no ray: a light touching the receiver), 0 blocked

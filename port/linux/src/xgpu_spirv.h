@@ -85,6 +85,11 @@ level an alpha map is sampled at) */
 #define XGPU_SPIRV_RT_HIT_MESHES 4096u
 #define XGPU_SPIRV_RT_HIT_MATERIALS (4096u * 4u)
 #define XGPU_SPIRV_RT_HIT_TEXTURES 512u
+/* the light pass's gels in the hit set: an array of XGPU_SPIRV_RT_GELS cube
+maps, each a light's gel (xgpu_vulkan.h's XGPU_VULKAN_RT_GELS; the light
+table's texel 6's z its entry plus 1) */
+#define XGPU_SPIRV_BINDING_RT_GELS 4
+#define XGPU_SPIRV_RT_GELS 8u
 /* (then each material's evaluation, 32 words, and its animated values, 8
 words: xgpu_stream.h's struct xgpu_world_rt_material_eval and _frame,
 lt/material.glsl's) */

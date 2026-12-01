@@ -18,6 +18,7 @@
 // layout as the left half: x, y, z the before and now rgb as halves, w 1.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 #include "denoise_common.glsl"
 #include "gradient_pixel.glsl"
@@ -37,6 +38,9 @@ layout(set = 1, binding = 2) uniform sampler2D reshaded;
 layout(set = 1, binding = 3) uniform sampler2D previous_raw;
 // (the light table: this frame's rows, then the frame before's from lights.z; lt/e1.frag's layout)
 layout(set = 1, binding = 4) uniform sampler2D light_table;
+// (the lights' gels: lt/e1.frag's gels, both halves' entries kept)
+#define GELS 8
+layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 
 layout(location = 0) out uvec4 result;
 
@@ -61,6 +65,16 @@ float cookie(float a, float b)
         ivec2(COOKIE_SIZE - 1));
     return mix(mix(cookie_byte(i0.x, i0.y), cookie_byte(i1.x, i0.y), t.x),
         mix(cookie_byte(i0.x, i1.y), cookie_byte(i1.x, i1.y), t.x), t.y);
+}
+
+// a row's gel toward p: lt/e1.frag's gel_cube
+vec3 gel_cube(vec4 t6, vec3 v, vec3 f, vec3 left, vec3 up)
+{
+    // (none where texel 6 holds a gel's origin instead, w 1: the view's flashlight's row, its cookie's)
+    if (t6.w > 0.5 || t6.z < 0.5)
+        return vec3(1.0);
+    vec3 c = textureLod(gels[nonuniformEXT(int(t6.z) - 1)], vec3(dot(v, f), dot(v, left), dot(v, up)), 0.0).rgb;
+    return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
 // a row's unshadowed light at p (n its geometric normal, shaded its shaded one): lt/e1.frag's light_sample at the
@@ -106,7 +120,7 @@ vec3 row_light(int row, vec3 p, vec3 n, vec3 shaded)
         profile = e > 0.0 ? e * r2 / (r2 + d2) : 0.0;
     else
         profile = 1.0 / max(d2, r2);
-    return t4.rgb * (profile * max(dot(shaded, l), 0.0) * window);
+    return t4.rgb * gel_cube(t6, p - t0.xyz, t1.xyz, t3.xyz, t2.xyz) * (profile * max(dot(shaded, l), 0.0) * window);
 }
 
 // the objects' own lamps (xgpu_vulkan_lt.c's lt_object_lamp_halves): past the table's two halves, a header row (texel
