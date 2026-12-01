@@ -114,6 +114,10 @@ history), with COMBINE the spatial reuse and the pixel's estimate */
 #define INDIRECT_TREE_MATERIALS 5u
 /* (a visibility test's rays: lt/light_tree.glsl's TREE_RAYS) */
 #define INDIRECT_TREE_RAYS 6u
+/* (the leaves' power table: its scan's steps and its guide, lt/light_tree.glsl's
+TREE_SCAN and TREE_GUIDE) */
+#define INDIRECT_TREE_SCAN 7u
+#define INDIRECT_TREE_GUIDE 8u
 /* (the tree's header's words, a node's, the draws' texels a row:
 lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 #define INDIRECT_TREE_HEADER 64u
@@ -872,9 +876,10 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	while (padded < count)
 		padded *= 2;
 	/* (the header, the codes' halves, the nodes, the material table, the
-	map from the list's emitters to their leaves) */
+	map from the list's emitters to their leaves, then the power table: its
+	sums' two halves and its guide, 16-byte aligned) */
 	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count +
-		XGPU_WORLD_RT_MATERIALS + count) * 4u;
+		XGPU_WORLD_RT_MATERIALS + count + 3u + 3u * (uint64_t)padded) * 4u;
 	if (!xgpu_vulkan_rt_light_tree(bytes))
 		return;
 	for (index = 0; index < 2; index++)
@@ -908,6 +913,11 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_REFIT, 0, list, padded, 0, count);
+	/* (the leaves' power table the samples draw from: the scan's log2 P
+	steps, then the guide) */
+	for (k = 0; (2u << k) <= padded; k++)
+		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SCAN, 0, list, padded, k, padded);
+	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_GUIDE, 0, list, padded, 0, count);
 }
 
 /* the radiance cache's frame (lt/indirect_cache.glsl), before the bounce
