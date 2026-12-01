@@ -98,7 +98,7 @@ static const struct field context_fields[] = {
 	CONTEXT_FIELD("ct", multisampled, 1, 2),
 	CONTEXT_FIELD("cd", lights_present, 1, 2),
 	CONTEXT_FIELD("ch", hdr_category, 1, 2),
-	CONTEXT_FIELD("ck", hdr_kind, 2, 1),
+	CONTEXT_FIELD("ck", hdr_kind, 4, 1),
 	CONTEXT_FIELD("cw", world, 1, 1),
 	CONTEXT_FIELD("cf", found, 1, 1),
 	CONTEXT_FIELD("cs", soft, 1, 1),
@@ -757,6 +757,10 @@ int xgpu_draw_lt_grid(int blend, int source, int destination, int operation, int
 
 	if (!view || (kind & unlit_kinds))
 		return 0;
+	/* (the game left it unlit for the grid: its own colour, lit as the
+	classic light lit it, whatever its blend and category) */
+	if (kind & HALO_HDR_KIND_LIT)
+		return XGPU_LT_GRID_LIT;
 	if (category != XGPU_DRAW_CATEGORY_DECALS_PRIMARY && category != XGPU_DRAW_CATEGORY_DECALS_SECONDARY &&
 		category != XGPU_DRAW_CATEGORY_TRANSPARENTS && category != XGPU_DRAW_CATEGORY_WATER &&
 		category != XGPU_DRAW_CATEGORY_DECALS_WATER && category != XGPU_DRAW_CATEGORY_QUEUED_TRANSPARENTS)
@@ -791,7 +795,8 @@ int xgpu_draw_derive(const struct xgpu_draw_facts *facts, int unlit, struct xgpu
 	{
 		/* (lit: by the grid, whose pipeline the backend makes, else drawn
 		unlit as before, d3d8_device.c's pipeline_bind) */
-		derived->dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
+		derived->dynamic_lights = facts->lt_grid == XGPU_LT_GRID_LIT ? XGPU_DYNAMIC_LIGHTS_GRID_LIT :
+			XGPU_DYNAMIC_LIGHTS_GRID;
 		return 1;
 	}
 	/* (lit for each pixel where display.per_pixel_lighting says, or the

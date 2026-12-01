@@ -126,6 +126,7 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
 /* port: the material pass (structure_render.h; port/linux/game/world_rt.c) */
 int world_rt_material_pass_on(void);
 unsigned long world_rt_material_of(struct shader const *shader, short permutation);
@@ -565,6 +566,16 @@ void rasterizer_model_ambient_reflection_tint(
 	}
 
 	return;
+}
+
+/* port: the reflection tint a model's reflection is scaled by: the
+object's (object_lights.c's, from the lightmap under it, a stand-in for the
+light the cube map would show); with the ray-traced lighting none (white),
+the traced reflection carrying its own light */
+static real_argb_color const *rasterizer_model_reflection_tint(
+	void)
+{
+	return lt_lights_pass_on() ? global_real_argb_white : &local_parameters->lighting.reflection_tint_color;
 }
 
 /* ---------- private code */
@@ -1134,6 +1145,7 @@ void rasterizer_model_draw_environment_shader(
 	real vertex_constants[3][4];
 	real specular_constants[2][4];
 	real perpendicular_brightness;
+	real_argb_color const *reflection_tint; /* port: rasterizer_model_reflection_tint */
 	real_rgb_color perpendicular_color;
 	real parallel_brightness;
 	real_rgb_color parallel_color;
@@ -1357,30 +1369,31 @@ void rasterizer_model_draw_environment_shader(
 				vertex_shader_permutation] += vertex_buffer->count;
 		}
 
+		reflection_tint = rasterizer_model_reflection_tint();
 		perpendicular_brightness =
 			shader_environment->environment.reflection.view_perpendicular_brightness *
-			local_parameters->lighting.reflection_tint_color.alpha;
+			reflection_tint->alpha;
 		perpendicular_color.red =
 			shader_environment->environment.specular.view_perpendicular_color.red *
-			local_parameters->lighting.reflection_tint_color.red;
+			reflection_tint->red;
 		perpendicular_color.green =
 			shader_environment->environment.specular.view_perpendicular_color.green *
-			local_parameters->lighting.reflection_tint_color.green;
+			reflection_tint->green;
 		perpendicular_color.blue =
 			shader_environment->environment.specular.view_perpendicular_color.blue *
-			local_parameters->lighting.reflection_tint_color.blue;
+			reflection_tint->blue;
 		parallel_brightness =
 			shader_environment->environment.reflection.view_parallel_brightness *
-			local_parameters->lighting.reflection_tint_color.alpha;
+			reflection_tint->alpha;
 		parallel_color.red =
 			shader_environment->environment.specular.view_parallel_color.red *
-			local_parameters->lighting.reflection_tint_color.red;
+			reflection_tint->red;
 		parallel_color.green =
 			shader_environment->environment.specular.view_parallel_color.green *
-			local_parameters->lighting.reflection_tint_color.green;
+			reflection_tint->green;
 		parallel_color.blue =
 			shader_environment->environment.specular.view_parallel_color.blue *
-			local_parameters->lighting.reflection_tint_color.blue;
+			reflection_tint->blue;
 
 		detail_map_scale =
 			shader_environment->environment.diffuse.primary_detail_map_scale;
@@ -1677,6 +1690,7 @@ void _rasterizer_model_draw(
 	unsigned long vertex_shader_work;
 	short vertex_shader_permutation;
 	real_argb_color perpendicular;
+	real_argb_color const *reflection_tint; /* port: rasterizer_model_reflection_tint */
 	real_argb_color parallel;
 	real_vector4d vertex_constants[3];
 	real specular_constants[2][4];
@@ -2154,30 +2168,31 @@ void _rasterizer_model_draw(
 						vertex_shader_permutation] += vertex_buffer->count;
 				}
 
+				reflection_tint = rasterizer_model_reflection_tint();
 				perpendicular.alpha = reflection_fraction*
 					shader_model->model.perpendicular_brightness*
-					local_parameters->lighting.reflection_tint_color.alpha;
+					reflection_tint->alpha;
 				perpendicular.red =
 					shader_model->model.perpendicular_tint_color.red*
-					local_parameters->lighting.reflection_tint_color.red;
+					reflection_tint->red;
 				perpendicular.green =
 					shader_model->model.perpendicular_tint_color.green*
-					local_parameters->lighting.reflection_tint_color.green;
+					reflection_tint->green;
 				perpendicular.blue =
 					shader_model->model.perpendicular_tint_color.blue*
-					local_parameters->lighting.reflection_tint_color.blue;
+					reflection_tint->blue;
 				parallel.alpha = reflection_fraction*
 					shader_model->model.parallel_brightness*
-					local_parameters->lighting.reflection_tint_color.alpha;
+					reflection_tint->alpha;
 				parallel.red =
 					shader_model->model.parallel_tint_color.red*
-					local_parameters->lighting.reflection_tint_color.red;
+					reflection_tint->red;
 				parallel.green =
 					shader_model->model.parallel_tint_color.green*
-					local_parameters->lighting.reflection_tint_color.green;
+					reflection_tint->green;
 				parallel.blue =
 					shader_model->model.parallel_tint_color.blue*
-					local_parameters->lighting.reflection_tint_color.blue;
+					reflection_tint->blue;
 
 				vertex_constants[0].n[0] = shader_model->model.detail_map_scale;
 				vertex_constants[0].n[1] = shader_model->model.detail_map_scale*

@@ -87,6 +87,7 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox.h"
 #include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
 #include "mods.h" /* port: port/linux/game/mod_bitmaps.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
 
 /* ---------- constants */
 
@@ -236,6 +237,9 @@ static void detail_object_data_error(
 /* ---------- globals */
 
 static D3DVertexBuffer *bss_0045e904 = NULL;
+/* port: the detail objects are being drawn, tagged for the ray-traced
+lighting's light grid (_rasterizer_detail_objects_begin) */
+static boolean detail_objects_lit = FALSE;
 
 #define local_d3d_vertex_buffer bss_0045e904
 
@@ -291,7 +295,10 @@ static void detail_object_build_vertices(
 			vertex.position[0] = detail_object->position[0];
 			vertex.position[1] = detail_object->position[1];
 			vertex.position[2] = detail_object->position[2];
-			color = detail_object->color;
+			/* port: each object's colour is the lightmap tool's light at its
+			spot; with the ray-traced lighting none: white, the light grid's
+			light at it in its place (_rasterizer_detail_objects_begin) */
+			color = lt_lights_pass_on() ? 0xFFFF : detail_object->color;
 			color_high = (byte)(color >> 8);
 			color_low = (byte)color;
 			vertex.color[0] = (byte)((color_high & ~7) | ((color >> 13) & 7));
@@ -398,6 +405,12 @@ void _rasterizer_detail_objects_begin(
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZWRITEENABLE, FALSE);
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZBIAS, 0);
+	/* port: with the ray-traced lighting, the objects' colours carry no
+	light (detail_object_build_vertices): the light grid lights them where
+	they are drawn (xgpu_hdr.h's HALO_HDR_KIND_LIT; tagged whatever the
+	setting, which the backend reads, so a map's preparation makes both) */
+	detail_objects_lit = TRUE;
+	halo_hdr_draw_kind(HALO_HDR_KIND_LIT);
 
 	{
 		float vertex_constants[24] =
@@ -918,6 +931,12 @@ void _rasterizer_detail_objects_draw(
 void _rasterizer_detail_objects_end(
 	void)
 {
+	/* port: (drawn) */
+	if (detail_objects_lit)
+	{
+		halo_hdr_draw_kind(HALO_HDR_KIND_NONE);
+		detail_objects_lit = FALSE;
+	}
 	rasterizer_profile_end(_rasterizer_profile_detail_objects);
 	return;
 }

@@ -2099,6 +2099,23 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 			options.lt_vertex_normal = TRUE;
 		}
 	}
+	/* (... and a draw the game left unlit for the grid, HALO_HDR_KIND_LIT:
+	a particle, a detail object; its colour v0's, which the grid's light
+	multiplies) */
+	else if (variant->light_transport && !lighting && pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT &&
+		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0)
+	{
+		entry->lt_light = 1;
+		options.lt_lit_colour = TRUE;
+	}
+	/* (checking, HALO_LT_GRID_LOG=1: a draw with the pass on whose program
+	adds a lightmap to its vertex light, as glass's diffuse pass does, left
+	to read that lightmap: none should be) */
+	else if (variant->light_transport && getenv("HALO_LT_GRID_LOG") &&
+		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0 && light_stage >= 0)
+		host_logf(HOST_LOG_WARN, "vulkan: light grid: pipeline %08x%08x reads its lightmap (stage %d) with the pass "
+			"on (blend %u, lights %u)", (unsigned)(hash >> 32), (unsigned)hash, light_stage,
+			(unsigned)definition->key.blend, (unsigned)pixel.dynamic_lights);
 	entry->inputs = (uint16_t)xgpu_spirv_vertex_inputs(program, lighting);
 	if (xgpu_spirv_vertex_shader(program, packed, integers, lighting, &options, &module))
 	{
@@ -2115,7 +2132,8 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	pixel.rt_reflection = entry->rt_reflection;
 	if (entry->lt_light)
 	{
-		pixel.dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
+		if (!options.lt_lit_colour)
+			pixel.dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
 		lt_light_report(&pixel, hash);
 	}
 	/* (a VR effect's, where its program leaves the effects' textures free) */
@@ -3330,7 +3348,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0 || entry->lt_light;
 	/* (the light grid's transparents: how many pipelines, said as they come
 	to the first few, checking: HALO_LT_GRID_LOG=1) */
-	if (stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && getenv("HALO_LT_GRID_LOG"))
+	if ((stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID ||
+		stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT) && getenv("HALO_LT_GRID_LOG"))
 	{
 		static uint8_t *said;
 		static int count;

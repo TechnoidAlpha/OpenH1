@@ -525,6 +525,13 @@ void render_particles(
 							9): display.hdr_highlight_boost's */
 							(TEST_FLAG(definition->flags, 9)
 								? FLAG(_build_sprites_emitter_bit)
+								: 0) |
+							/* port: one that is not is lit by the ray-traced
+							lighting's light grid with it on, its colour made
+							without the lightmap (particles.c; tagged whatever
+							the setting, which the backend reads) */
+							(!TEST_FLAG(definition->flags, 9)
+								? FLAG(_build_sprites_lit_bit)
 								: 0));
 
 						for (; order_index < render_particles_part_ends[part_index]; order_index++)

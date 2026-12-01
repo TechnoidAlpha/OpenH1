@@ -207,10 +207,13 @@ enum
 #endif
 
 /* port: sprites that are light, which display.hdr_highlight_boost gains
-(render_sprite.c: a self-illuminated particle, a glow; #1123) */
+(render_sprite.c: a self-illuminated particle, a glow; #1123); sprites the
+ray-traced lighting's light grid lights (render_sprite.h's
+_build_sprites_lit_bit) */
 enum
 {
 	_rasterizer_geometry_emitter_bit = NUMBER_OF_RASTERIZER_GEOMETRY_FLAGS + 1,
+	_rasterizer_geometry_lit_bit,
 };
 
 enum
@@ -1168,6 +1171,9 @@ static int transparent_hdr_kind(
 	if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_emitter_bit))
 		kind |= TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) ?
 			HALO_HDR_KIND_EMITTER_FIRST_PERSON : HALO_HDR_KIND_EMITTER;
+	/* (sprites left unlit for the ray-traced lighting's light grid) */
+	if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_lit_bit))
+		kind |= HALO_HDR_KIND_LIT;
 	return kind;
 }
 

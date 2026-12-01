@@ -996,6 +996,14 @@ particle, a glow, a sun's lens flare and its glow; ... the first-person
 weapon's (its effects: a muzzle flash), toward the weapon's ceiling */
 #define HALO_HDR_KIND_EMITTER 128
 #define HALO_HDR_KIND_EMITTER_FIRST_PERSON (1 << 16)
+/* with the ray-traced lighting, a surface whose colour the game leaves
+without the light its classic look multiplies in (the lightmap's under it,
+or the lightmap tool's baked into it): a particle that is not
+self-illuminated, a particle system's alpha-blended sprites, a detail
+object (grass). The light grid's light at its place multiplies it instead
+(xgpu_manifest.c's xgpu_draw_lt_grid, XGPU_DYNAMIC_LIGHTS_GRID_LIT),
+whatever its blend */
+#define HALO_HDR_KIND_LIT (1 << 17)
 #endif
 
 /* ---------- the display, as the menus and the log show it (xgpu_hdr.c) */

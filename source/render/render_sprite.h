@@ -22,6 +22,11 @@ enum build_sprites_flags
 	/* port: the sprites are light (a self-illuminated particle, a glow):
 	display.hdr_highlight_boost gains them (xgpu_hdr.h, #1123) */
 	_build_sprites_emitter_bit,
+	/* port: with the ray-traced lighting, the sprites' colour left without
+	the light the classic look multiplies in (a particle that is not
+	self-illuminated, a particle system's alpha-blended sprites), for the
+	light grid to light (xgpu_hdr.h's HALO_HDR_KIND_LIT) */
+	_build_sprites_lit_bit,
 	NUMBER_OF_BUILD_SPRITES_FLAGS,
 };
 

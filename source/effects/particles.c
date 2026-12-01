@@ -973,7 +973,22 @@ void particle_new(
 		real_rgb_color light;
 		real_rgb_color diffuse;
 
-		light_particle(&position, &light, &diffuse, FALSE);
+		/* port: with the ray-traced lighting, no lightmap: the light grid
+		lights the particle where it is drawn (render_particles.c's
+		_build_sprites_lit_bit); the ground's colour under it (its diffuse
+		tint) is its own, kept */
+		if (lt_lights_pass_on() &&
+			!TEST_FLAG(definition->flags, _particle_definition_tint_from_diffuse_texture_bit))
+		{
+			light = *global_real_rgb_white;
+			diffuse = *global_real_rgb_white;
+		}
+		else
+		{
+			light_particle(&position, &light, &diffuse, FALSE);
+			if (lt_lights_pass_on())
+				light = *global_real_rgb_white;
+		}
 
 		match_assert_valid_real_rgb_color(
 			"c:\\halo\\SOURCE\\effects\\particles.c",

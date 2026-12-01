@@ -163,6 +163,7 @@ enum
 enum
 {
 	_rasterizer_geometry_emitter_bit = NUMBER_OF_RASTERIZER_GEOMETRY_FLAGS + 1,
+	_rasterizer_geometry_lit_bit,
 };
 
 /* ---------- macros */
@@ -323,6 +324,11 @@ void build_sprites_end(
 					geometry_flags,
 					_rasterizer_geometry_emitter_bit,
 					TEST_FLAG(data->flags, _build_sprites_emitter_bit));
+				/* port: (the ray-traced lighting's light grid lights them) */
+				SET_FLAG(
+					geometry_flags,
+					_rasterizer_geometry_lit_bit,
+					TEST_FLAG(data->flags, _build_sprites_lit_bit));
 #ifdef HALO_VR
 				/* port: (thick: VR_THICK_ANGLE) */
 				SET_FLAG(

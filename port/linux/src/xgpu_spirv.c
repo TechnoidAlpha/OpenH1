@@ -6532,10 +6532,18 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	with no pass light of its own, nor a twin or an effect: xgpu_spirv.h's
 	XGPU_SPIRV_BINDING_LT_TABLE) */
 	lt_forward = lt_shader_on && program->dynamic_lights && program->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID &&
-		!world_sampled && !world_inputs && !occluder && !effect;
+		program->dynamic_lights != XGPU_DYNAMIC_LIGHTS_GRID_LIT && !world_sampled && !world_inputs && !occluder && !effect;
 	if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && options->lt_vertex_light &&
 		!world_inputs && !occluder && !lt_forward && !self_illuminated)
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
+	/* (a draw the game left unlit for the grid: its colour v0's own, no
+	texture its light) */
+	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT && options->lt_lit_colour &&
+		!world_inputs && !occluder && !self_illuminated)
+	{
+		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
+		lt_light_stage = -1;
+	}
 
 	memset(&state, 0, sizeof(state));
 	state.program = program;
@@ -10618,16 +10626,22 @@ program's (no light reaches it). Where the grid is not made yet (its 1x1
 stand-in: not live), the classic light, from the same two runs. A program
 not affine in its light (xgpu_vulkan_stream.c says so, with its words) is
 run once with the grid's light as its light input. The framebuffer blend
-stays the draw's own (R5). As GLSL:
+stays the draw's own (R5). A draw the game left unlit for the grid
+(xgpu_spirv_options' lt_lit_colour: a particle, a detail object) has its
+own colour in v0's rgb, with no light in it: f1 is run at that colour (the
+light the game assumes, white, by it), and the substituted light of a
+program not affine in it is that colour by the grid's (in Halo's gamma, as
+the classic light multiplied it in). As GLSL:
 
-E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = 1, lightmap = 0);
+E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = lit_colour ? v0.rgb : 1, lightmap = 0);
 rgb = live ? pow(pow(max(f0, 0), 2.2) + pow(max(f1 - f0, 0), 2.2) * max(E, 0), 1 / 2.2)
-           : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
+           : lit_colour ? f1 : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
 static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine)
 {
 	static const unsigned int rgb_a[4] = { 4, 5, 6, 3 };
 	unsigned int v0 = state->v0, v1 = state->v1, t[4], r0 = state->r0, r1 = state->r1;
 	unsigned int normal = 0, live, light, f0, f1, reflectance, lit, classic;
+	BOOL colour = state->options->lt_lit_colour;
 
 	if (state->in_world_normal)
 	{
@@ -10640,8 +10654,12 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	memcpy(t, state->t, sizeof(t));
 	if (!affine)
 	{
-		state->v0 = shuffle(m, 4, v0, select_n(m, 3, live, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
-			constant_splat(m, 3, 1.0f / 2.2f)), xyz(m, v0)), rgb_a);
+		unsigned int substituted = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
+			constant_splat(m, 3, 1.0f / 2.2f));
+
+		if (colour)
+			substituted = fmul(m, 3, xyz(m, v0), substituted);
+		state->v0 = shuffle(m, 4, v0, select_n(m, 3, live, substituted, xyz(m, v0)), rgb_a);
 		f1 = combiners(m, state);
 		state->v0 = v0;
 		if (lt_grid_view())
@@ -10650,7 +10668,7 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	}
 	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 0.0f), rgb_a);
 	f0 = combiners(m, state);
-	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 1.0f), rgb_a);
+	state->v0 = colour ? v0 : shuffle(m, 4, v0, constant_splat(m, 3, 1.0f), rgb_a);
 	state->v1 = v1;
 	memcpy(state->t, t, sizeof(t));
 	state->r0 = r0;
@@ -10665,7 +10683,7 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	lit = ext2(m, GLSL_POW, m->t_v3, fadd(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, f0), 0.0f),
 		constant_splat(m, 3, 2.2f)), fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, reflectance, 0.0f),
 		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, light, 0.0f))), constant_splat(m, 3, 1.0f / 2.2f));
-	classic = fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
+	classic = colour ? xyz(m, f1) : fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
 	return vec4_of(m, select_n(m, 3, live, lit, classic), extract(m, f1, 3));
 }
 
