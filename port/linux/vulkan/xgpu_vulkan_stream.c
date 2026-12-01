@@ -3781,19 +3781,26 @@ static int compose_prepare(const struct draw_input *input)
 static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
 	uint32_t height);
 
-/* forward glass (the struct glass above): whether the draw being drawn is
-glass whose reflection is its own (its key's class: GLASS, or MIRROR, the
-level's glass of a recording made before that class), with the light pass
-on */
+/* forward glass (the struct glass above): whether the draw being drawn
+reflects its own mirror ray, with the light pass on (xgpu_spirv.c's
+lt_glass): glass (its key's class: GLASS, or MIRROR, the level's glass of a
+recording made before that class), or a model's draw the pre-pass did not
+draw (a blended pass of a model: xgpu_spirv_lt_reflection_pass_model) */
 static int glass_draw(void)
 {
+	struct xgpu_pixel_program pixel;
 	unsigned long reflection;
 
 	if (!xgpu_vulkan_lt_mode() || !stream.definition || !stream.capabilities.ray_queries ||
 		stream.definition->key.views != XGPU_MULTIVIEW_NONE)
 		return 0;
 	reflection = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
-	return reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR;
+	if (reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR)
+		return 1;
+	if (reflection != XGPU_RT_REFLECTION_MODEL)
+		return 0;
+	pixel_program_convert(&stream.definition->pixel_program, &pixel);
+	return !xgpu_spirv_lt_reflection_pass_model(&pixel);
 }
 
 /* a glass draw's layer's variant drawn (or, a map prepared, made) with
