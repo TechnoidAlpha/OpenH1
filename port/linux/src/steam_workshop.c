@@ -99,6 +99,31 @@ static void neutral_title(struct server_json_document const *document, char *out
 		copy_text(out, STEAM_WORKSHOP_TITLE_SIZE, text);
 }
 
+/* ModIdentifier.HostedModIds.SteamWorkshopId into out (STEAM_WORKSHOP_ID_SIZE): "" unless it is 1 to 20 digits, not
+all zeros. MCC writes a number, whose text is kept (an id may pass a double's precision); hand-made ones a string */
+static void workshop_id(struct server_json_document const *document, char *out)
+{
+	int token = server_json_member(document, server_json_member(document, server_json_member(document, 0,
+		"ModIdentifier"), "HostedModIds"), "SteamWorkshopId");
+	int length;
+
+	out[0] = 0;
+	if (token < 0)
+		return;
+	if (!server_json_get_string(document, token, out, STEAM_WORKSHOP_ID_SIZE))
+	{
+		length = document->tokens[token].end - document->tokens[token].start;
+		out[0] = 0;
+		if (document->tokens[token].type != _server_json_primitive || length <= 0 || length >= STEAM_WORKSHOP_ID_SIZE)
+			return;
+		memcpy(out, document->text + document->tokens[token].start, (size_t)length);
+		out[length] = 0;
+	}
+	length = (int)strlen(out);
+	if (length < 1 || length > 20 || strspn(out, "0123456789") != (size_t)length || strspn(out, "0") == (size_t)length)
+		out[0] = 0;
+}
+
 int steam_workshop_read_item(const char *text, int length, struct steam_workshop_item_text *item)
 {
 	struct server_json_document document;
@@ -109,6 +134,7 @@ int steam_workshop_read_item(const char *text, int length, struct steam_workshop
 	if (!parse(&document, text, length))
 		return 0;
 	neutral_title(&document, item->title);
+	workshop_id(&document, item->workshop_id);
 	if (server_json_get_string(&document, server_json_member(&document, 0, "Engine"), engine, (int)sizeof(engine)))
 		item->halo1 = !strcmp(engine, "Halo1");
 	server_json_get_boolean(&document, server_json_member(&document,
