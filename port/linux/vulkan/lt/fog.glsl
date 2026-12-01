@@ -155,9 +155,28 @@ vec3 fog_cell_light(vec3 e0, float sky)
 // each, over the light it is lit by, sky (e0_sky, above; 0: 1): each fog's colour by the step's change of its share
 // (fog_shares), so under one light the steps add to exactly Halo's fog colour, A s_a + P s_p, and in all to the light
 // taken out of the view, T before - T after; times its e0 that is the step's in-scattered light
+// (its parts the same along a ray, fog_step_colours: the fogs' colours and the reference, once a ray, not a step)
+struct FogStep
+{
+    vec3 atmospheric, planar, reference;
+};
+
+FogStep fog_step_colours(Fog fog, vec3 sky)
+{
+    FogStep c;
+    c.reference = max(sky.r, max(sky.g, sky.b)) > 0.0 ? max(sky, vec3(1.0e-6)) : vec3(1.0);
+    c.atmospheric = fog_colour(fog.planar.z);
+    c.planar = fog_colour(fog.planar.w);
+    return c;
+}
+
+vec3 fog_step_scatter_by(FogStep c, vec2 before, vec2 after, float e)
+{
+    vec2 change = fog_shares(after, e) - fog_shares(before, e);
+    return (c.atmospheric * change.x + c.planar * change.y) / c.reference;
+}
+
 vec3 fog_step_scatter(Fog fog, vec2 before, vec2 after, float e, vec3 sky)
 {
-    vec3 reference = max(sky.r, max(sky.g, sky.b)) > 0.0 ? max(sky, vec3(1.0e-6)) : vec3(1.0);
-    vec2 change = fog_shares(after, e) - fog_shares(before, e);
-    return (fog_colour(fog.planar.z) * change.x + fog_colour(fog.planar.w) * change.y) / reference;
+    return fog_step_scatter_by(fog_step_colours(fog, sky), before, after, e);
 }

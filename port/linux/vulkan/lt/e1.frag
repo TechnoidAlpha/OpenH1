@@ -510,14 +510,17 @@ vec3 candidate_through(rayQueryEXT q, vec3 d, vec2 cone)
 // one short of t_max is, so their product is the segment's; 0 where it is blocked). Its alpha tests at the cone of the
 // receiver's footprint carried toward the light, the pixel's width at its origin (a beam: a point light's rays from a
 // pixel's footprint converge on it no faster than the footprint is wide)
+// The first surface it is blocked by ends the walk (gl_RayFlagsTerminateOnFirstHitEXT: any one blocks it, which is
+// nearest does not matter, and the transparent ones met before it are 0 all the same). tint false: whether it is
+// clear alone (visible_from's), the transparent surfaces' light not read
 float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
-    out vec3 through)
+    bool tint, out vec3 through)
 {
     through = vec3(1.0);
     vec3 unit = normalize(d);
     vec2 cone = vec2(pixel_wide(origin), 0.0);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
@@ -526,7 +529,7 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
             continue;
         if (alpha_passes(q, unit, cone))
             rayQueryConfirmIntersectionEXT(q);
-        else
+        else if (tint)
             through *= candidate_through(q, unit, cone);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
@@ -547,7 +550,8 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
             return 1.0;
         vec3 along = to / length_to;
         rayQueryEXT own;
-        rayQueryInitializeEXT(own, scene, 0u, MASK_FIRST_PERSON, start, 0.0, along, length_to);
+        rayQueryInitializeEXT(own, scene, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FIRST_PERSON, start, 0.0, along,
+            length_to);
         while (rayQueryProceedEXT(own))
         {
             if (alpha_passes(own, along, cone))
@@ -567,13 +571,13 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
 float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
 {
     vec3 through;
-    return visible_through(origin, d, t_max, receiver, owner, carrier, mask, through);
+    return visible_through(origin, d, t_max, receiver, owner, carrier, mask, false, through);
 }
 
 vec3 through_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
 {
     vec3 through;
-    visible_through(origin, d, t_max, receiver, owner, carrier, mask, through);
+    visible_through(origin, d, t_max, receiver, owner, carrier, mask, true, through);
     return through;
 }
 

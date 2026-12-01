@@ -238,7 +238,12 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.p = hit.n = hit.shaded = hit.albedo = hit.emission = hit.glow = vec3(0.0);
     hit.through = vec3(1.0);
     hit.owner = 0;
-    float farthest = -1.0;
+    // (the tinting candidates taken, the first two of them each its distance and light kept: where one lies past the
+    // hit found in the end, the product again of those short of it from these, without a second walk; only where more
+    // than two were taken is the ray traced again)
+    float farthest = -1.0, t0 = 0.0, t1 = 0.0;
+    vec3 through0 = vec3(1.0), through1 = vec3(1.0);
+    int taken = 0;
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
     while (rayQueryProceedEXT(q))
@@ -250,11 +255,28 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
             rayQueryConfirmIntersectionEXT(q);
         else
         {
+            // (a candidate past the nearest hit committed so far lies past the hit found in the end, which is no
+            // farther: it tints nothing, and its map is not read)
+            float t = rayQueryGetIntersectionTEXT(q, false);
+            if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT &&
+                t > rayQueryGetIntersectionTEXT(q, true))
+                continue;
             vec3 through = candidate_through(q, d, cone);
             if (any(lessThan(through, vec3(1.0))) || any(greaterThan(through, vec3(1.0))))
             {
                 hit.through *= through;
-                farthest = max(farthest, rayQueryGetIntersectionTEXT(q, false));
+                farthest = max(farthest, t);
+                if (taken == 0)
+                {
+                    t0 = t;
+                    through0 = through;
+                }
+                else if (taken == 1)
+                {
+                    t1 = t;
+                    through1 = through;
+                }
+                taken++;
             }
         }
     }
@@ -263,7 +285,10 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.hit = true;
     hit.t = rayQueryGetIntersectionTEXT(q, true);
     // (a transparent surface met past the hit, before the hit was found: the product again, of those short of it)
-    if (farthest >= hit.t)
+    // (as the walk again to the hit would: those at most as far as it)
+    if (farthest > hit.t && taken <= 2)
+        hit.through = (t0 <= hit.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= hit.t ? through1 : vec3(1.0));
+    else if (farthest > hit.t)
     {
         hit.through = vec3(1.0);
         rayQueryEXT again;
@@ -2127,6 +2152,8 @@ vec4 grid_fog(int column, int row, int slice)
     vec3 scattered = vec3(0.0), light_before = vec3(0.0);
     vec2 before = vec2(0.0);
     float transmittance = 1.0, share = fog_eye_share(fog, eye, pass.fog_sky.w);
+    // (the colours and the reference light the same every step: read once)
+    FogStep colours = fog_step_colours(fog, fog_reference());
     for (int s = 0; s <= slice; s++)
     {
         float z = grid_distance(float(s) + 0.5, near, far);
@@ -2135,7 +2162,7 @@ vec4 grid_fog(int column, int row, int slice)
         vec3 light = fog_cell_light(max(held.rgb, vec3(0.0)), held.a);
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         float t_after = (1.0 - after.x) * (1.0 - after.y);
-        scattered += fog_step_scatter(fog, before, after, share, fog_reference()) * step_light;
+        scattered += fog_step_scatter_by(colours, before, after, share) * step_light;
         before = after;
         light_before = light;
         transmittance = t_after;

@@ -789,6 +789,10 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	for (stage = 12; stage < 26 && !(flags & (1 << stage)); stage++)
 		;
 	draw.kind[1] = (uint8_t)stage;
+	/* (and the flags' high byte and low one, which tell apart the draws
+	whose lowest bit is past 25: the grid's, the tree's, the cache's) */
+	draw.kind[2] = (uint8_t)((unsigned)flags >> 24);
+	draw.kind[3] = (uint8_t)flags;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 }
