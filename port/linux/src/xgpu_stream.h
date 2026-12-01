@@ -2273,8 +2273,7 @@ sun only where an object casting a shadow the lightmap lacks blocks it */
 transparent shaders drawn adding: its glow drawn over it), emitters alone:
 every triangle of its mesh the light tree's, lit by its glow (WORLD_AO_MESH
 _GLOWS); its own mask, which no ray takes (each ray's mask is 0x1F or
-less), so nothing meets it: not the eye, nor a shadow, nor the cosine ray
-of the light tree's MIS (lt/light_tree.glsl's tree_cosine_density) */
+less), so nothing meets it: not the eye, nor a shadow, nor a bounce */
 #define XGPU_WORLD_AO_INSTANCE_GLOW 32u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
 /* (pad, a rigid object's instance: a skinned one's pad is its pose's

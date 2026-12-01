@@ -802,14 +802,9 @@ float di_dynamic_weight(int group)
     return 0.0;
 }
 
-// whether this RIS takes the pixel's cosine ray's candidate (di_sample sets it for the level's light sources)
-bool di_cosine_here = false;
-
-// (di_ris's candidates' techniques: the light tree's leaves, a group's light (the rule's groups, the dynamic lights'),
-// the pixel's cosine ray)
+// (di_ris's candidates' techniques: the light tree's leaves, a group's light (the rule's groups, the dynamic lights'))
 #define DI_FROM_TREE 0
 #define DI_FROM_GROUP 1
-#define DI_FROM_COSINE 2
 
 // RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance. kind 0 the level's
 // light sources, 1 the dynamic lights.
@@ -829,13 +824,12 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
     // samplers did not)
     // (the light tree's leaves take a share of the candidates, the rule's groups the rest: each candidate's chance
     // its own technique's by its share of the count, the two drawing apart lights)
-    // (the pixel's cosine ray, a technique of one candidate beside the tree's: each leaf
-    // candidate's weight its target over count x its chance + the ray's density there, the balance heuristic over
-    // the techniques that can draw it; lt/light_tree.glsl's tree_cosine_candidate. The groups' lights the ray never
-    // draws: theirs stay as they were)
+    // (no cosine-ray candidate beside the tree's: a cosine ray a pixel to the first emitter it met, unbounded, was
+    // the reservoirs' costliest ray (~1.5 ms of b30 1814's ~35.5 at 1080p on a 4090) and moved neither the mean nor
+    // the noise under Ray Reconstruction (b30 1814, a10 cryo, a50's light cards); the tree's own technique draws
+    // every leaf the ray could meet)
     int from_tree = 0;
-    float cosine_count = 0.0, groups_share = 0.0;
-    vec3 cosine_origin = vec3(0.0);
+    float groups_share = 0.0;
     // the dynamic lights: DI_DYNAMIC_GLOBAL candidates by the view's importance, the rest the pixel's own (stratified
     // over its lights' weights: one walk of them, candidate j at (j + u) / local_count of their sum; the last light
     // takes what the sum's rounding leaves)
@@ -856,10 +850,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
     else
     {
         from_tree = tree_candidates(DI_CANDIDATES, pass.di_power.x);
-        cosine_count = di_cosine_here ? 1.0 : 0.0;
-        cosine_origin = ray_origin(p, n);
         groups_share = float(DI_CANDIDATES - from_tree) / count;
-        slots = DI_CANDIDATES + 1;
+        slots = DI_CANDIDATES;
     }
     for (int c = 0; c < slots; c++)
     {
@@ -881,7 +873,7 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
             from = DI_FROM_TREE;
             row = DI_TREE_ROW + leaf;
         }
-        else if (kind == 0 && c < DI_CANDIDATES)
+        else if (kind == 0)
         {
             if (!(pass.di_power.x > 0.0))
                 continue;
@@ -894,16 +886,6 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
             if (group < 0)
                 continue;
             chance = di_group_chance(group) * groups_share;
-        }
-        else if (kind == 0)
-        {
-            if (!di_cosine_here)
-                continue;
-            int leaf = tree_cosine_candidate(cosine_origin, n, vec2(random(h), random(h)), receiver, xi);
-            if (leaf < 0)
-                continue;
-            from = DI_FROM_COSINE;
-            row = DI_TREE_ROW + leaf;
         }
         else if (c < global_count)
         {
@@ -960,19 +942,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
                 continue;
             w = t / (count * chance);
         }
-        else if (from == DI_FROM_TREE)
-        {
-            float cosine = di_cosine_here ? tree_cosine_density(uint(row - DI_TREE_ROW), xi, cosine_origin, n) : 0.0;
-            w = t > 0.0 ? t / (count * chance + cosine_count * cosine) : 0.0;
-        }
         else
-        {
-            uint leaf = uint(row - DI_TREE_ROW);
-            float tree = from_tree > 0 ? float(from_tree) * tree_leaf_chance(leaf, p, shaded) *
-                tree_leaf_density(leaf, p, xi) : 0.0;
-            float density = tree + tree_cosine_density(leaf, xi, cosine_origin, n);
-            w = t > 0.0 && density > 0.0 ? t / density : 0.0;
-        }
+            w = t > 0.0 ? t / (count * chance) : 0.0;
         w_sum += w;
         if ((from == DI_FROM_GROUP || w > 0.0) && random(h) * w_sum < w)
         {
@@ -1191,12 +1162,7 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     uint h = seed(pixel, 11u + uint(kind));
     float target;
     di_heroes = ivec2(-1);
-    // (the level's light sources: the cosine ray's candidate too, at every pixel: each pixel's samples drawn alike
-    // and on their own, as DLSS Ray Reconstruction takes them (one pixel of each 2 x 2 block a frame, in turn, gave
-    // a quarter of the pixels another estimator each frame: a pattern across the screen))
-    di_cosine_here = kind == 0 && !from_eye;
     DiReservoir r = di_ris(p, n, shaded, receiver, kind, h, target);
-    di_cosine_here = false;
     // (the dynamic lights' heroes: this pixel's, found by its RIS; the frame before's pixel's, kept)
     ivec4 heroes_now = kind == 1 ? di_hero_rows(di_heroes) : ivec4(-1, 0, -1, 0), heroes_before = ivec4(-1, 0, -1, 0);
     // (the history: the frame before's reservoir where the surface was)
