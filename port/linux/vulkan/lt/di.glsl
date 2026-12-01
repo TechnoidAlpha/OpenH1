@@ -1307,9 +1307,8 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
 // the main draw's light of kind k at the pixel: its reservoir merged with DI_NEIGHBOURS neighbours' within
 // DI_REACH pixels on a like surface (the old samplers' spatial pass, which the punctual lights' and the level's light
 // sources' reservoirs had: a pick drawn with a small chance at one pixel, a large weight, is shared by its
-// neighbours at their own MIS weights instead of standing alone for the frames its history keeps it). The MIS is the
-// generalized balance heuristic over the reservoirs merged, by their counts M and their targets at their own
-// surfaces (unshadowed); the merged pick shaded with one shadow ray where it is a neighbour's (the pixel's own
+// neighbours at their own MIS weights instead of standing alone for the frames its history keeps it). The MIS is
+// pairwise (below), by the reservoirs' counts M and their targets (unshadowed); the merged pick shaded with one shadow ray where it is a neighbour's (the pixel's own
 // was traced or validated this frame, W 0 where unseen). A neighbour's pick unseen where it was drawn weighs 0 here
 // (visibility reuse, as in the temporal merge)
 #define DI_REACH 12.0
@@ -1359,52 +1358,96 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
         domains[count] = uint(at.x) + 65536u * uint(at.y);
         count++;
     }
-    float w_sum = 0.0, chosen_target = 0.0;
+    // (pairwise MIS, Bitterli 2022 with confidence weights, as ReSTIR GI's spatial merge (lt/indirect.glsl's gi_pair):
+    // the pixel's own reservoir c against each neighbour i as a pair, c's count split among the pairs (M_c / k), the
+    // pairs weighted lambda_i = (M_i + M_c / k) / (M_c + sum M_j); the same unshadowed targets as before, each pair's
+    // weights summing to 1 at every sample. Its targets O(k) (c's sample here; at each neighbour's surface c's sample,
+    // and the neighbour's own sample there and here), each neighbour's domain read once, all through one
+    // di_target_of (its one copy for the shader compiler, ~/dev/rt2-compile-fix.md); the generalized balance
+    // heuristic took every sample's target at every domain, (k + 1) squared, each domain read again for each)
+    int pairs = count - 1;
+    float m_total = own_r.m;
+    for (int i = 1; i < count; i++)
+        m_total += di_read(texelFetch(reservoirs, ivec2(domains[i] & 65535u, domains[i] >> 16) +
+            ivec2(k * half_width, 0), 0)).m;
+    float m_share = pairs > 0 ? own_r.m / float(pairs) : own_r.m;
+    float c_own = 0.0, m_c = 0.0, w_sum = 0.0, chosen_target = 0.0;
     int chosen = -1;
     DiReservoir chosen_r = own_r;
-    for (int i = 0; i < count; i++)
+    vec3 pi = p, ni = n, si = shaded;
+    int ri = receiver;
+    ivec4 hi = own_heroes;
+    DiReservoir r = own_r;
+    float there = 0.0, own = 0.0;
+    // (the evaluations in turn, s = 3 i + e: s 0 c's sample here; then each neighbour i's e 0 c's sample at its
+    // surface, e 1 its own sample there, e 2 its own sample here)
+    for (int s = 0; s < 3 * count - 2; s++)
     {
-        vec3 pi, ni, si;
-        int ri;
-        ivec4 hi;
-        DiReservoir r = own_r;
-        if (i > 0)
+        int i = s == 0 ? 0 : (s - 1) / 3 + 1, e = s == 0 ? 2 : (s - 1) % 3;
+        if (s > 0 && e == 0)
             di_domain(ivec2(domains[i] & 65535u, domains[i] >> 16), k, half_width, pi, ni, si, ri, hi, r);
-        if (r.row < 0 || r.w <= 0.0)
-            continue;
-        // (its target at each reservoir's surface, the pixel's own first (j 0: here; none there, the pick skipped):
-        // one di_target_of)
-        float here = 0.0, own = 0.0, all = 0.0;
-        for (int j = 0; j < count; j++)
+        bool from_c = s == 0 || e == 0;
+        if (from_c ? !(own_r.row >= 0 && own_r.w > 0.0) || (s > 0 && !(c_own > 0.0)) :
+            r.row < 0 || r.w <= 0.0 || (e == 2 && !(own > 0.0)))
         {
-            vec3 pj = p, nj = n, sj = shaded;
-            int rj = receiver;
-            ivec4 hj = own_heroes;
-            DiReservoir dj = own_r;
-            if (j > 0)
-                di_domain(ivec2(domains[j] & 65535u, domains[j] >> 16), k, half_width, pj, nj, sj, rj, hj, dj);
-            float t = di_target_of(r.row, r.xi, pj, nj, sj, rj, hj);
-            if (j == 0)
-            {
-                here = t;
-                if (here <= 0.0)
-                    break;
-            }
-            all += dj.m * t;
-            if (j == i)
-                own = dj.m * t;
+            if (s > 0 && e == 0)
+                there = 0.0;
+            if (e == 1)
+                own = 0.0;
+            if (s == 0 || e != 2)
+                continue;
         }
-        if (here <= 0.0)
-            continue;
-        float w = all > 0.0 ? own / all * here * r.w : 0.0;
-        if (w <= 0.0)
-            continue;
-        w_sum += w;
-        if (random(h) * w_sum < w)
+        else
         {
-            chosen = i;
-            chosen_target = here;
-            chosen_r = r;
+            bool at_i = s > 0 && e < 2;
+            float target = di_target_of(from_c ? own_r.row : r.row, from_c ? own_r.xi : r.xi, at_i ? pi : p,
+                at_i ? ni : n, at_i ? si : shaded, at_i ? ri : receiver, at_i ? hi : own_heroes);
+            if (s == 0)
+            {
+                c_own = target;
+                continue;
+            }
+            if (e == 0)
+                there = target;
+            else if (e == 1)
+                own = target;
+            else
+            {
+                // (the pair done: c's share of it, and its neighbour's sample streamed)
+                float here = target;
+                float lambda = m_total > 0.0 ? (r.m + m_share) / m_total : 0.0;
+                float whole = r.m * own + m_share * here;
+                float w = (whole > 0.0 && here > 0.0 ? lambda * r.m * own / whole : 0.0) * here * r.w;
+                if (w > 0.0)
+                {
+                    w_sum += w;
+                    if (random(h) * w_sum < w)
+                    {
+                        chosen = i;
+                        chosen_target = here;
+                        chosen_r = r;
+                    }
+                }
+            }
+        }
+        if (e == 2 && c_own > 0.0)
+        {
+            float lambda = m_total > 0.0 ? (r.m + m_share) / m_total : 0.0;
+            float whole = r.m * there + m_share * c_own;
+            m_c += whole > 0.0 ? lambda * m_share * c_own / whole : 0.0;
+        }
+    }
+    {
+        float w = (pairs > 0 ? m_c : 1.0) * c_own * own_r.w;
+        if (w > 0.0)
+        {
+            w_sum += w;
+            if (random(h) * w_sum < w)
+            {
+                chosen = 0;
+                chosen_target = c_own;
+                chosen_r = own_r;
+            }
         }
     }
     if (chosen < 0)
