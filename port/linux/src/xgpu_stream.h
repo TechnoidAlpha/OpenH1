@@ -1995,7 +1995,10 @@ XGPU_WORLD_RT_MATERIALS; padded to four bytes) and the materials it is the
 first to name (material_count of struct xgpu_world_rt_material). Its first
 opaque_count triangles are opaque (the structure's geometry 0, which stops
 a ray at once); the rest alpha-tested (geometry 1: a ray's candidate
-there is taken only where the material's alpha map passes its cutoff) */
+there is taken only where the material's alpha map passes its cutoff), or
+transparent (the structure's water, glass and the like, after them in
+geometry 1: XGPU_WORLD_RT_MATERIAL_TRANSPARENT, never taken, the light
+through it tinted by its transmission) */
 #define XGPU_WORLD_RT_VERTICES (1u << 20)
 #define XGPU_WORLD_RT_MATERIALS 4096u
 #define XGPU_WORLD_RT_TEXTURES 512u
@@ -2027,6 +2030,17 @@ tracing) read the rest */
 #define XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED 1u
 #define XGPU_WORLD_RT_MATERIAL_TWO_SIDED 2u
 #define XGPU_WORLD_RT_MATERIAL_TRANSPARENT 4u
+/* (a transparent material's transmission, in its self-illumination's word,
+which it has none of: how much light it lets through, its framebuffer
+blend's factor on what is behind it as the game draws it (world_rt_game.c's
+material_transmission), of its alpha map's texel (the alpha map's slot at
+its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
+1/XGPU_WORLD_RT_TRANSMISSION_SCALE (R low: 0 to 2) times the texel's colour
+(_COLOUR), or 1 less the texel's alpha (_ALPHA), its mode in the top byte) */
+#define XGPU_WORLD_RT_TRANSMISSION_COLOUR 1u
+#define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
+#define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
+#define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
 /* (the light transport's reflections, lt/indirect.glsl: how much a
 surface reflects, from its shader, in the flags' high bits: its specular
 mask the bump map's alpha (an environment's "bump map is specular mask"), or

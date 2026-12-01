@@ -983,7 +983,10 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->normal_map = world_rt_slot(NULL, source->normal_image);
 	made->orm_map = world_rt_slot(NULL, source->orm_image);
 	made->lightmap = world_rt_slot(lightmap, 0);
-	made->self_illumination = source->self_illumination;
+	/* (a traced transparent one's word its transmission: xgpu_stream.h's
+	XGPU_WORLD_RT_TRANSMISSION_*; it has no self-illumination) */
+	made->self_illumination = (source->flags & WORLD_RT_MATERIAL_TRANSPARENT) && source->transmission ?
+		source->transmission : source->self_illumination;
 	world_rt_material_eval_made(index, source);
 	*new_one = 1;
 	return index;
@@ -1093,7 +1096,8 @@ static void world_rt_source_mesh_free(struct world_rt_source_mesh *mesh)
 
 /* (as drawn) the structure's render mesh in its collision
 mesh's place, the frame after that was made: its opaque triangles, then its
-alpha-tested ones; the transparent ones counted and left out */
+alpha-tested ones and the transparent ones that let less than all light
+through; the other transparent ones counted and left out */
 static void world_rt_structure_render(void)
 {
 	short bsp_index = world_rt.bsp_index;
@@ -1133,7 +1137,7 @@ static void world_rt_structure_render(void)
 		halo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);
 	world_rt.bsps[bsp_index].collision = 0;
 	platform_log("world ao: the ray-traced scene's structure, BSP %d, as drawn: %ld "
-		"triangles (collision %ld), %ld of them alpha-tested, %ld transparent left out; %ld vertices, %ld materials "
+		"triangles (collision %ld), %ld of them alpha-tested or transparent, %ld transparent left out; %ld vertices, %ld materials "
 		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count, world_rt.collision_count,
 		count - mesh.opaque_count, mesh.left_out, mesh.vertex_count, mesh.material_count, world_rt.material_count,
 		world_rt.slot_count > 0 ? world_rt.slot_count - 1 : 0, (double)size / 1024.0,

@@ -617,6 +617,17 @@ static void hdr_programs(void)
 		emit(name, "the ray-traced lighting's light grid's transparent", xgpu_spirv_pixel_shader(&program, &options,
 			&module), &module);
 	}
+	/* (display.rt_reflections' traced texel, its ray's candidates taken
+where their alpha passes and never a transparent one: xgpu_spirv.c's
+rt_candidate_commits) */
+	synthetic_base(&program);
+	synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+	synthetic_stage(&program, 3, XGPU_TEXTURE_CUBEMAP, _xgpu_sampler_cube);
+	program.rt_reflection = XGPU_RT_REFLECTION_STRUCTURE;
+	memset(&options, 0, sizeof(options));
+	options.input_samples = 1;
+	emit("rt-reflection", "display.rt_reflections' traced texel", xgpu_spirv_pixel_shader(&program, &options, &module),
+		&module);
 }
 
 static void post_programs(void)

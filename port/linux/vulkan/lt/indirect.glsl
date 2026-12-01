@@ -125,12 +125,14 @@
 // a ray's hit (trace): where, its geometric normal n and its material's shaded (bump-mapped) normal, both toward the
 // ray; its albedo (linear), the light its material gives of itself (emission: the structure's, lt/material.glsl) and
 // a model's self-illumination (glow, the M2 handoff's); wide its ray cone's width there (world units, across the
-// ray: the next ray's cone starts at it)
+// ray: the next ray's cone starts at it); through the light the transparent surfaces between the ray's origin and the
+// hit (or, none hit, the ray's end) let through (trace: what the hit, or the sky, sends back along the ray is tinted
+// so)
 struct Hit
 {
     bool hit, attributes;
     float t, wide;
-    vec3 p, n, shaded, albedo, emission, glow;
+    vec3 p, n, shaded, albedo, emission, glow, through;
     int owner;
 };
 
@@ -215,6 +217,11 @@ uint pixel_mask(uint owner)
 // colour, animation and bump map; albedo, emission and the bump-mapped normal), else hit_material_approximate (the M2
 // handoff). reflection: a reflection's ray (only the approximate reading's level differs). The lightmap is no part of
 // a hit: its light is the pass's, at the hit.
+// The transparent surfaces the ray passes (the structure's glass and water, never its hit: alpha_passes) tint it:
+// through, the product of the light each one short of the hit lets through (lt/e1.frag's candidate_through). A
+// candidate is reported once and every one short of the final hit is (the committed hit only nears), so the product
+// of those met is exact where none of them lay past that hit; else the ray is traced again to the hit, the opaque
+// geometry culled, for those short of it alone.
 // The viewer's own body (the third-person model a local player sees from in first person, the instances'
 // XGPU_WORLD_AO_INSTANCE_PLAYER, its held weapon with it), by ~/dev/rt2-realtime-design.md section 10's rule: the eye
 // never sees it (it sees the first-person weapon and hands, drawn where the body is not), yet it is in the world, so a
@@ -227,19 +234,45 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.hit = hit.attributes = false;
     hit.t = hit.wide = 0.0;
     hit.p = hit.n = hit.shaded = hit.albedo = hit.emission = hit.glow = vec3(0.0);
+    hit.through = vec3(1.0);
     hit.owner = 0;
+    float farthest = -1.0;
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        if ((skip < 0 || candidate == 0 || candidate != skip) && alpha_passes(q, d, cone))
+        if (skip >= 0 && candidate != 0 && candidate == skip)
+            continue;
+        if (alpha_passes(q, d, cone))
             rayQueryConfirmIntersectionEXT(q);
+        else
+        {
+            vec3 through = candidate_through(q, d, cone);
+            if (any(lessThan(through, vec3(1.0))) || any(greaterThan(through, vec3(1.0))))
+            {
+                hit.through *= through;
+                farthest = max(farthest, rayQueryGetIntersectionTEXT(q, false));
+            }
+        }
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
         return hit;
     hit.hit = true;
     hit.t = rayQueryGetIntersectionTEXT(q, true);
+    // (a transparent surface met past the hit, before the hit was found: the product again, of those short of it)
+    if (farthest >= hit.t)
+    {
+        hit.through = vec3(1.0);
+        rayQueryEXT again;
+        rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, hit.t);
+        while (rayQueryProceedEXT(again))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
+            if (skip < 0 || candidate == 0 || candidate != skip)
+                hit.through *= candidate_through(again, d, cone);
+        }
+    }
     hit.p = origin + d * hit.t;
     hit.wide = cone.x + cone.y * hit.t;
     hit.owner = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
@@ -480,7 +513,7 @@ vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 {
     vec3 d = cosine_direction(n, stratified(pixel, salt));
     vec3 origin = p + n * ray_lift(p);
-    return sky_light_along(d) * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_SHADOW);
+    return sky_light_along(d) * through_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_SHADOW);
 }
 
 // the suns' direct light at a bounce's or a reflection's hit: ONE ray a sun, the narrow sun and the wide fill alike,
@@ -522,7 +555,7 @@ vec3 suns_rows(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows)
         vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
         vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
         if (dot(n, d) > 0.0)
-            light += t4.rgb * (axis * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN));
+            light += t4.rgb * axis * through_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
     }
     return light;
 }
@@ -618,6 +651,8 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, 
     float salt, float salt_next, inout uint h, inout Hit first)
 {
     vec3 direct0 = vec3(0.0);
+    // (what the first ray passed lets through: none, a given vertex)
+    vec3 through0 = vec3(1.0);
     for (int depth = 0; depth < 2; depth++)
     {
         Hit hit;
@@ -628,13 +663,15 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, 
         if (depth == 0)
         {
             first = hit;
+            if (!given)
+                through0 = hit.through;
             if (!hit.attributes)
-                return !hit.hit && real_sky() ? sky_light_along(d) : vec3(0.0);
+                return !hit.hit && real_sky() ? through0 * sky_light_along(d) : vec3(0.0);
         }
         else if (!hit.hit)
-            return first.albedo * (direct0 + sky_light_along(d));
+            return through0 * first.albedo * (direct0 + hit.through * sky_light_along(d));
         else if (!hit.attributes)
-            return first.albedo * (direct0 + vec3(0.0));
+            return through0 * first.albedo * direct0;
         bool traced = depth == 1 || !given;
         float coverage = 0.0, lit_coverage = 0.0, at_salt = depth == 0 ? salt : salt_next + 0.5;
         vec3 lit = vec3(0.0);
@@ -646,12 +683,12 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, 
         else
             direct = hit_direct(hit, pixel, at_salt, h);
         if (depth == 1)
-            return first.albedo * (direct0 + hit.albedo * (direct + cached));
+            return through0 * first.albedo * (direct0 + hit.through * hit.albedo * (direct + cached));
         if (!onward)
-            return direct;
+            return through0 * direct;
         direct0 = direct;
         if (coverage >= 1.0 || random(h) < coverage)
-            return hit.albedo * (direct + cached);
+            return through0 * hit.albedo * (direct + cached);
         d = cosine_direction(hit.n, stratified(pixel, salt_next));
         // (its cone from the hit's footprint, one cosine sample's share of the hemisphere)
         origin = hit.p + hit.n * ray_lift(hit.p);
@@ -943,7 +980,7 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
         if (lobe * luminance_of(t4.rgb) * cosine <= 1.0e-4)
             continue;
         // (the sun's blockers: not an object that casts no shadow, e1.frag's RT_MASK_DYNAMIC)
-        spec += t4.rgb * cosine * lobe * visible_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu,
+        spec += t4.rgb * cosine * lobe * through_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu,
             RT_MASK_STRUCTURE | RT_MASK_DYNAMIC);
     }
     if (any(isnan(spec)) || any(isinf(spec)))
@@ -994,7 +1031,7 @@ vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
     vec3 sky = sky_radiance(l);
     if (dot(sky, sky) <= 0.0)
         return vec3(0.0);
-    return sky * visible_by(origin, l, SUN_REACH, -1, 0xffffffffu, mask);
+    return sky * through_by(origin, l, SUN_REACH, -1, 0xffffffffu, mask);
 }
 
 // the light a glass's mirror ray's hit sends back, from the noise-free terms alone: the glass is drawn after the
@@ -1021,7 +1058,7 @@ vec3 glass_hit_radiance(Hit hit)
         if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0 ||
             !sun_rows(lit_held ? SUNS_NARROW : SUNS_ALL, t5.w))
             continue;
-        direct += t4.rgb * (axis * visible_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN));
+        direct += t4.rgb * axis * through_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
     }
     if (!found && real_sky())
         indirect = sky_light_facing(hit.shaded);
@@ -1153,7 +1190,7 @@ vec4 specular_main(ivec2 pixel)
         // (a ray that meets nothing within the reach: the sky where it leaves the scene, sky_escaped)
         if (!hit.hit)
         {
-            vec3 sky = sky_escaped(origin, l, mask);
+            vec3 sky = sky_escaped(origin, l, mask) * hit.through;
             if (dot(sky, sky) > 0.0 && !(any(isnan(sky)) || any(isinf(sky))))
             {
                 sum += sky * weight;
@@ -1165,7 +1202,8 @@ vec4 specular_main(ivec2 pixel)
         if (!hit.attributes)
             continue;
         // (the glass's: its noise-free terms, glass_hit_radiance; the opaque reflections', denoised after)
-        vec3 radiance = glass ? glass_hit_radiance(hit) : reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h);
+        vec3 radiance = (glass ? glass_hit_radiance(hit) : reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h)) *
+            hit.through;
         if (any(isnan(radiance)) || any(isinf(radiance)))
             radiance = vec3(0.0);
         float fade = 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t);
@@ -1284,7 +1322,7 @@ void cache_update_main(ivec2 texel)
             moved = hit1.hit && hit1.owner > 0;
             if (!hit1.hit || !hit1.attributes)
             {
-                cache_write(p0, n0, w0, s1, d1, moved, false, vec3(0.0), vec3(0.0));
+                cache_write(p0, n0, w0, s1 * hit1.through, d1 * hit1.through, moved, false, vec3(0.0), vec3(0.0));
                 return;
             }
             vec3 cached_dynamic;
@@ -1309,7 +1347,8 @@ void cache_update_main(ivec2 texel)
         float coverage2;
         vec3 cached2_dynamic;
         vec3 cached2 = cache_layers_at(hit2, coverage2, cached2_dynamic);
-        vec3 l2 = s2 + hit2.albedo * cached2, l2_dynamic = d2 + hit2.albedo * cached2_dynamic;
+        vec3 l2 = (s2 + hit2.albedo * cached2) * hit2.through, l2_dynamic = (d2 + hit2.albedo * cached2_dynamic) *
+            hit2.through;
         bool moved2 = hit2.hit && hit2.owner > 0;
         cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2, true, lit1_static, lit1_dynamic);
         // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction 2 cos L)
@@ -1322,8 +1361,8 @@ void cache_update_main(ivec2 texel)
         }
     }
     // (an object's v1: no entry of its own to write, the cache's estimate there alone)
-    cache_write(p0, n0, w0, s1 + hit1.albedo * indirect, d1 + hit1.albedo * indirect_dynamic, moved, false, vec3(0.0),
-        vec3(0.0));
+    cache_write(p0, n0, w0, (s1 + hit1.albedo * indirect) * hit1.through, (d1 + hit1.albedo * indirect_dynamic) *
+        hit1.through, moved, false, vec3(0.0), vec3(0.0));
 }
 
 vec3 cache_vec3(int entry, uint word)
@@ -1981,6 +2020,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     here.p = p;
     here.wide = 0.0;
     here.albedo = here.emission = here.glow = vec3(0.0);
+    here.through = vec3(1.0);
     here.owner = -1;
     here.n = here.shaded = n;
     // (the indirect light, smooth over the sphere, one face's a frame, the faces in turn: its mean over every
