@@ -1402,7 +1402,9 @@ void cache_update_main(ivec2 texel)
         float weight = 1.0 / density0;
         if (vertex == -1)
         {
+            // (with no open-air point the path ends here: v0 has no ray to trace on)
             write = true;
+            done = !open;
             wmoved = owner != 0u;
             weight = 1.0;
         }
@@ -1492,9 +1494,6 @@ void cache_update_main(ivec2 texel)
                 volume ? CACHE_VOLUME : cache_face_of(wn), ww, wl, wd, wmoved, wlit, wls, wld, weight);
         if (done)
             return;
-        // (after v0's sample of nothing: the open-air vertex, else v1, as the path went on)
-        if (vertex == -1 && !open)
-            vertex = 0;
     }
 }
 
