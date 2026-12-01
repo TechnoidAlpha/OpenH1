@@ -75,6 +75,9 @@
 #define SAMPLED 1024
 // (with BOUNCE: its history too, the second output)
 #define BOUNCE_HISTORY 8388608
+// (with SPECULAR_RAY or CACHE_UPDATE: the material pass's diffuse and specular albedos at the lighting's pixels bound
+// at history_image and reservoirs (xgpu_vulkan_lt_indirect.c's INDIRECT_MATERIALS): drawn_material)
+#define MATERIALS 2048
 // the radiance cache's update paths and its clearing (lt/indirect_cache.glsl)
 #define CACHE_UPDATE 33554432
 #define CACHE_CLEAR 536870912
@@ -822,6 +825,23 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     return vec4(e, 1.0 + float(block_hash(block)) + 1024.0 * float(which));
 }
 
+// MATERIALS: the pixel's own surface's diffuse and specular albedos as the material pass drew them (lt/material_draw.frag;
+// at a reduced lighting resolution their point copies at its pixels); false where it drew none there (its diffuse's
+// alpha 0: no material, or a shader with no evaluation yet) or none is bound
+bool drawn_material(ivec2 pixel, out vec3 diffuse, out vec3 specular)
+{
+    diffuse = vec3(0.0);
+    specular = vec3(0.0);
+    if ((pass.control.w & MATERIALS) == 0)
+        return false;
+    vec4 d = texelFetch(history_image, pixel, 0);
+    if (d.a == 0.0)
+        return false;
+    diffuse = d.rgb;
+    specular = texelFetch(reservoirs, pixel, 0).rgb;
+    return true;
+}
+
 // the strength of a pixel's specular lobe (its own surface's: the eye's ray to its point), the luminance of the share
 // of the reflected light it shows: the material's specular albedo at this view (lt/material.glsl: the reflection pass's
 // tint head-on to grazing, its brightness, the specular mask; linear), evaluated at the pixel's own footprint (its
@@ -833,9 +853,15 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
 // segment of the eye's ray about the point is traced, within the tolerance either side: the pixel's own surface is
 // what is looked for, and the pre-pass already found it nearest; a whole ray from the eye cost as much as the
 // reflections' own rays.)
-float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, out float derived)
+float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, bool roughness_wanted, out float derived)
 {
     derived = -1.0;
+    // (where the material pass drew the pixel's surface, its specular albedo there: the same evaluation
+    // (lt/material.glsl) at the raster's footprint, the one the guides and the compose show. The eye's ray is traced
+    // only where it did not, or for a roughness the guides lack (roughness_wanted))
+    vec3 drawn_diffuse, drawn_specular;
+    if (!roughness_wanted && drawn_material(pixel, drawn_diffuse, drawn_specular))
+        return luminance_of(drawn_specular);
     vec3 eye = pass.camera[0].xyz, d = p - eye;
     float distance = length(d), tolerance = 0.02 * distance + 0.02;
     d /= max(distance, 1.0e-6);
@@ -1126,7 +1152,8 @@ vec4 specular_main(ivec2 pixel)
         // finds the world behind it, not the weapon: its lobe is its guides' (the cube flag above), its strength the
         // material pass's specular albedo, which the compose applies, M3)
         float derived = -1.0;
-        if (!first_person(owner) && !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), derived) > 0.0))
+        if (!first_person(owner) &&
+            !(reflection_strength(pixel, owner, p, max(dot(normal, v), 0.0), byte == 255u, derived) > 0.0))
             return vec4(0.0, 0.0, 0.0, -1.0);
         // (the roughness: the guides' (the material pass's: its .orm.png's, else its shader's data's, the bump's spread
         // in), else its shader's data's at the hit (the same functions), else none known: no lobe, 1)
@@ -1361,12 +1388,20 @@ void cache_update_main(ivec2 texel)
         if (((material >> 24) & 255u) != 0u)
         {
             float derived = -1.0;
-            float specular = reflection_strength(pixel, owner, p0, max(dot(normal, v), 0.0), derived);
-            // (the diffuse albedo there: the pixel's own surface, the eye's ray's segment about p0)
-            Hit seen = trace(p0 + v * 2.0 * ray_lift(p0), -v, 4.0 * ray_lift(p0), -1, false, MASK_REFLECTIONS,
-                vec2(pixel_wide(p0), pixel_angle()));
-            float diffuse = seen.hit && seen.attributes ? luminance_of(seen.albedo) : 0.0;
             uint byte = (material >> 16) & 255u;
+            float specular = reflection_strength(pixel, owner, p0, max(dot(normal, v), 0.0), byte == 255u, derived);
+            // (the diffuse albedo there: the pixel's own surface, the material pass's where it drew it, else the eye's
+            // ray's segment about p0)
+            vec3 drawn_diffuse, drawn_specular;
+            float diffuse;
+            if (drawn_material(pixel, drawn_diffuse, drawn_specular))
+                diffuse = luminance_of(drawn_diffuse);
+            else
+            {
+                Hit seen = trace(p0 + v * 2.0 * ray_lift(p0), -v, 4.0 * ray_lift(p0), -1, false, MASK_REFLECTIONS,
+                    vec2(pixel_wide(p0), pixel_angle()));
+                diffuse = seen.hit && seen.attributes ? luminance_of(seen.albedo) : 0.0;
+            }
             float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
             alpha = max(roughness * roughness, 1.0e-3);
             specular_share = specular + diffuse > 0.0 ? specular / (specular + diffuse) : 0.0;

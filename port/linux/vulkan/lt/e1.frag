@@ -66,6 +66,9 @@
 // is the guide bound at history_image instead, shown (control.z how)
 #define GUIDES 268435456
 #define GUIDE_VIEW 536870912
+// (pass.di.x's, with GUIDES: the materials' guides are the material pass's (xgpu_vulkan_lt.c's lt_raster_materials),
+// so the main draw's primary rays do not evaluate them: guides_write)
+#define DI_MATERIALS_DRAWN 64
 // (a guide's "nothing there" distance: a miss's hit distance; the largest half float, as DLSS RR asks for the sky's)
 #define GUIDE_FAR 65504.0
 // the suns' rays a sun where the pixel has no history (a reset, a cut, a disocclusion), so that the first frame's
@@ -1615,7 +1618,9 @@ vec3 guide_shown(vec4 t, int how)
 // the main draw's guides before its light is known: the light 0 (a pixel with no surface keeps it); the surface's
 // material, evaluated once (lt/material.glsl) where the pixel's primary ray meets the structure at the pixel's own
 // distance (its inputs'), its footprint the neighbouring pixels' rays'; 0 elsewhere (an object's, the sky's, a
-// shader with no evaluation yet)
+// shader with no evaluation yet). Where the material pass drew the materials (DI_MATERIALS_DRAWN) the guides are its
+// targets, not these: no ray (it re-traced the eye's ray at every structure pixel, ~0.85 a pixel, for outputs no
+// one read)
 void guides_write(ivec2 pixel, uvec4 words, bool present)
 {
     if ((pass.control.w & GUIDES) == 0)
@@ -1626,6 +1631,10 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     guide_emission = vec4(0.0);
     if (!present || words.w != 0u)
         return;
+#ifdef LT_DI
+    if ((pass.di.x & DI_MATERIALS_DRAWN) != 0)
+        return;
+#endif
     vec3 origin = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
     float distance = uintBitsToFloat(words.z);
     rayQueryEXT q;
