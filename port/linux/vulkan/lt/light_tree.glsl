@@ -82,6 +82,8 @@ layout(set = 4, binding = 5, std430) readonly buffer SkinOut
 #define TREE_REFIT 4
 #define TREE_MATERIALS 5
 #define TREE_RAYS 6
+#define TREE_SCAN 7
+#define TREE_GUIDE 8
 #define TREE_HEADER 64u
 #define TREE_NONE 0xFFFFFFFFu
 #define TREE_NODE_WORDS 16u
@@ -276,69 +278,57 @@ float tree_power()
     return tree_built_count() > 0u ? tree_word_float(tree_at(ltree.words[1]) + 3u) : 0.0;
 }
 
-// a node's importance at p (shaded its receiving normal): power x cos(theta') x cos(theta_i') / d^2, theta' the
-// angle from the cone's axis to the point less the cone's and the box's spreads (0 past theta_e: no light this
-// way), theta_i' the receiver's angle to the box less the box's spread; within the box's sphere no bound
-float tree_importance(uint node, vec3 p, vec3 shaded)
+// (xgpu_stream.h's XGPU_WORLD_RT_MATERIALS: the tree's material table's length)
+#define TREE_MATERIAL_TABLE 4096u
+
+// ---------- the leaves' power table (TREE_SCAN and TREE_GUIDE, every frame after the leaves): a leaf in O(1)
+//
+// A candidate's leaf is drawn by its power alone: the leaves' powers' prefix sums (the cumulative distribution,
+// TREE_SCAN's steps: Hillis and Steele's scan, each step i's sum with i - 2^s's) and a guide table over them (the
+// cutpoint method, Chen and Asau 1974: P buckets, bucket j the first leaf whose sum passes j / P of the total), so a
+// draw is one bucket and on average about one step from it, and a leaf's chance its own sum's step over the total,
+// one read: no walk of the tree's levels (17 dependent pairs of node reads a draw on b30, ~7 draws a pixel's
+// direct light). The view's spatial importance the tree's walk gave is the reservoirs' reuse's (lt/di.glsl's temporal
+// and spatial merges). The words: after the leaves' map, 16-byte aligned, the sums' two halves (P floats each; the
+// last step's half the sums) and the guide (P words)
+uint tree_sums_base(uint padded, uint count)
 {
-    uint at = tree_at(node);
-    float power = tree_word_float(at + 3u);
-    if (!(power > 0.0))
-        return 0.0;
-    vec3 low = tree_word_vec3(at), high = tree_word_vec3(at + 4u), middle = 0.5 * (low + high);
-    float radius = 0.5 * length(high - low);
-    vec3 to = middle - p;
-    float d2 = dot(to, to), d = sqrt(d2);
-    if (d <= radius)
-        return power / max(d2, radius * radius);
-    vec3 l = to / d;
-    float spread = asin(clamp(radius / d, 0.0, 1.0));
-    float theta = acos(clamp(dot(tree_word_vec3(at + 8u), -l), -1.0, 1.0));
-    float emitting = max(theta - tree_word_float(at + 7u) - spread, 0.0);
-    if (emitting >= tree_word_float(at + 11u))
-        return 0.0;
-    float receiving = max(acos(clamp(dot(shaded, l), -1.0, 1.0)) - spread, 0.0);
-    if (receiving >= 0.5 * TREE_PI)
-        return 0.0;
-    return power * cos(emitting) * cos(receiving) / d2;
+    return (TREE_HEADER + 4u * padded + 2u * count * TREE_NODE_WORDS + TREE_MATERIAL_TABLE + count + 3u) & ~3u;
 }
 
-// a leaf drawn at p by u: its place in the tree (-1 none), its chance
+// the half the scan's last step wrote (its log2 P steps, step s into half s & 1)
+uint tree_sums_half(uint padded)
+{
+    return uint(findMSB(padded) - 1) & 1u;
+}
+
+// a leaf drawn by u: its place in the tree (-1 none), its chance (its power's share, as the sums have it)
 int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
 {
     chance = 0.0;
-    if (tree_built_count() == 0u)
+    uint n = tree_built_count();
+    if (n == 0u)
         return -1;
-    uint node = ltree.words[1];
-    float product = 1.0;
-    for (int depth = 0; depth < 64; depth++)
+    if (n == 1u)
     {
-        uint at = tree_at(node);
-        if (ltree.words[at + 13u] == TREE_NONE)
-        {
-            chance = product;
-            return int(node);
-        }
-        uint left = ltree.words[at + 12u], right = ltree.words[at + 13u];
-        float a = tree_importance(left, p, shaded), b = tree_importance(right, p, shaded), sum = a + b;
-        if (!(sum > 0.0))
-            return -1;
-        float share = a / sum;
-        if (u < share)
-        {
-            node = left;
-            u = u / share;
-            product *= share;
-        }
-        else
-        {
-            node = right;
-            u = (u - share) / max(1.0 - share, 1.0e-12);
-            product *= 1.0 - share;
-        }
-        u = min(u, 0.99999994);
+        chance = 1.0;
+        return 0;
     }
-    return -1;
+    uint padded = ltree.words[3], base = tree_sums_base(padded, table.words[ltree.words[4]]);
+    uint sums = base + tree_sums_half(padded) * padded;
+    float total = tree_word_float(sums + n - 1u);
+    if (!(total > 0.0))
+        return -1;
+    float x = u * total;
+    // (from the bucket's first leaf to the first whose sum passes x: the guide only says where to begin)
+    uint i = min(ltree.words[base + 2u * padded + min(uint(u * float(padded)), padded - 1u)], n - 1u);
+    while (i > 0u && tree_word_float(sums + i - 1u) > x)
+        i--;
+    while (i < n - 1u && tree_word_float(sums + i) <= x)
+        i++;
+    float below = i > 0u ? tree_word_float(sums + i - 1u) : 0.0;
+    chance = (tree_word_float(sums + i) - below) / total;
+    return chance > 0.0 ? int(i) : -1;
 }
 
 // ---------- an emitter's entry in the list (the structure's corners in the world; a model's in its mesh's space,
@@ -764,9 +754,6 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
 // it, and the estimate is unbiased. The ray is its pixel's alone (M = 1): at another pixel its density would need
 // its origin's visibility of every other candidate.
 
-// (xgpu_stream.h's XGPU_WORLD_RT_MATERIALS: the tree's material table's length)
-#define TREE_MATERIAL_TABLE 4096u
-
 // an emitter's word in the tree's map from the list's emitters to their leaves (after the material table: tree_leaf
 // writes it)
 uint tree_leaf_slot(uint padded, uint count, uint emitter)
@@ -803,26 +790,21 @@ int tree_emitter_of(uint mesh, uint triangle, uint material, uint owner)
     return -1;
 }
 
-// a leaf's chance of being drawn at p by tree_pick (the product of its ancestors' choices, the same importances)
+// a leaf's chance of being drawn by tree_pick (its sum's step over the total)
 float tree_leaf_chance(uint leaf, vec3 p, vec3 shaded)
 {
-    if (leaf >= tree_built_count())
+    uint n = tree_built_count();
+    if (leaf >= n)
         return 0.0;
-    float product = 1.0;
-    uint node = leaf;
-    for (int depth = 0; depth < 64; depth++)
-    {
-        uint parent = ltree.words[tree_at(node) + 14u];
-        if (parent == TREE_NONE)
-            return product;
-        uint at = tree_at(parent), left = ltree.words[at + 12u];
-        float a = tree_importance(left, p, shaded), b = tree_importance(ltree.words[at + 13u], p, shaded);
-        if (!(a + b > 0.0))
-            return 0.0;
-        product *= (node == left ? a : b) / (a + b);
-        node = parent;
-    }
-    return 0.0;
+    if (n == 1u)
+        return 1.0;
+    uint padded = ltree.words[3];
+    uint sums = tree_sums_base(padded, table.words[ltree.words[4]]) + tree_sums_half(padded) * padded;
+    float total = tree_word_float(sums + n - 1u);
+    if (!(total > 0.0))
+        return 0.0;
+    float below = leaf > 0u ? tree_word_float(sums + leaf - 1u) : 0.0;
+    return (tree_word_float(sums + leaf) - below) / total;
 }
 
 // a leaf's point for xi (tree_light's), its triangle's area (0 where its model is not in the scene) and its lit
@@ -1378,6 +1360,46 @@ void tree_refit(uint i)
     }
 }
 
+// TREE_SCAN's item i, step s (indirect[3].w): the sum of leaf i's power and the ones before it within 2^(s + 1),
+// into half s & 1 from the other (step 0 from the leaves' powers: 0 past the tree's leaves)
+float tree_scan_power(uint i)
+{
+    return i < ltree.words[0] ? tree_float(tree_node(i) + 3u) : 0.0;
+}
+
+void tree_scan(uint i)
+{
+    uint padded = tree_padded(), s = floatBitsToUint(pass.indirect[3].w), reach = 1u << s;
+    uint base = tree_sums_base(padded, tree_count());
+    float sum;
+    if (s == 0u)
+        sum = tree_scan_power(i) + (i >= 1u ? tree_scan_power(i - 1u) : 0.0);
+    else
+    {
+        uint from = base + ((s - 1u) & 1u) * padded;
+        sum = tree_float(from + i) + (i >= reach ? tree_float(from + i - reach) : 0.0);
+    }
+    tree_set(base + (s & 1u) * padded + i, sum);
+}
+
+// TREE_GUIDE's item i: leaf i the guide's first leaf for the buckets whose start of the total its step holds (each
+// bucket's by the same rounding on both sides of a boundary: every bucket once)
+void tree_guide(uint i)
+{
+    uint n = ltree.words[0], padded = tree_padded();
+    if (i >= n || n < 2u)
+        return;
+    uint base = tree_sums_base(padded, tree_count()), sums = base + tree_sums_half(padded) * padded;
+    float total = tree_float(sums + n - 1u);
+    if (!(total > 0.0))
+        return;
+    float scale = float(padded) / total;
+    uint first = i > 0u ? uint(ceil(tree_float(sums + i - 1u) * scale)) : 0u;
+    uint end = i == n - 1u ? padded : min(uint(ceil(tree_float(sums + i) * scale)), padded);
+    for (uint j = first; j < end; j++)
+        ltree.words[base + 2u * padded + j] = i;
+}
+
 // a visibility test's counts (the draw set's, xgpu_vulkan.c's samples: xgpu_vulkan_visibility_counter_take), which
 // TREE_RAYS adds to
 layout(set = 0, binding = 4, std430) coherent buffer VisibilityCounts
@@ -1432,5 +1454,12 @@ void tree_main(ivec2 pixel)
         tree_material(i);
     else if (mode == TREE_RAYS)
         tree_rays(i);
+    else if (mode == TREE_SCAN)
+    {
+        if (i < tree_padded())
+            tree_scan(i);
+    }
+    else if (mode == TREE_GUIDE)
+        tree_guide(i);
 }
 #endif
