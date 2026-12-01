@@ -55,6 +55,7 @@ the game simulates, nothing sent between machines.
 glowing particles, which light as lamps then) */
 int lt_lights_pass_on(void);
 int lt_lights_effect_glows(long effect_index);
+int lt_lights_object_glows(long object_index);
 void lt_lights_particles_new_map(void);
 
 #include <math.h>
@@ -682,6 +683,10 @@ static void light_sources_objects(
 			real_point3d position;
 
 			if (light_sources.object_definitions[row] != object->definition_index)
+				continue;
+			/* (with the ray-traced lighting, an object that glows lights by
+			its glow, its real source: lt_lights.c's lamps) */
+			if (lt_lights_object_glows(iterator.index))
 				continue;
 			if (TEST_FLAG(_object_mask_unit, object->object.type) && !(object->object.body_vitality > 0.0f))
 				continue;
