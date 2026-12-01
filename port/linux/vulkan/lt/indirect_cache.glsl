@@ -34,6 +34,8 @@
 // there (one lookup): one trace and one lookup a bounce, so the cache converges to the light of every bounce, a bounce
 // a frame. Each vertex on the structure adds its sample into its entries (its level and the next: the lookups blend
 // the two) with atomics.
+// A path whose first entry is settled (its light cannot change and is known: lt/indirect.glsl's cache_entry_settled)
+// is drawn in its turn only, once in DYNAMIC_FRAMES frames (lt/indirect.glsl's rotation); every other path every frame.
 //
 // Resolve (RESOLVE, a texel a bucket): each entry's samples this frame merged into its means, counted:
 // - static layer: an exact mean up to STATIC_COUNT samples (the level's light does not change), but where the entry's
