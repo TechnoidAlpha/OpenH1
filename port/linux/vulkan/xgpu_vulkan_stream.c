@@ -723,7 +723,10 @@ static struct
 	struct stream_pipeline *drawing;
 	int making, under, pending, said;
 	/* (depth: the window's depth the decal being drawn is tested against,
-	which targets_bind binds with the material pass's targets) */
+	which targets_bind binds with the material pass's targets; run: those
+	targets left bound after a decal for the next one, so a run of decals
+	is one pass, not one each: decal_run_end) */
+	int run;
 	struct xgpu_vulkan_image *light, *color, *depth;
 	uint8_t format;
 	int32_t rectangle[4];
@@ -1142,6 +1145,14 @@ static void targets_bind(void)
 	struct stream_target *color = target_get(stream.color), *depth = target_get(stream.depth);
 	struct xgpu_vulkan_image *color_image = color ? color->image : NULL, *depth_image = depth ? depth->image : NULL;
 
+	/* (a run of decals left bound, no decal being drawn: whatever binds the
+	targets now draws, clears or reads others, so the run ends) */
+	if (decal.run && !decal.drawing)
+	{
+		decal.run = 0;
+		decal.depth = NULL;
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+	}
 	/* (display.ambient_occlusion "world"'s pre-pass draws into its own; the
 	material pass's into the material's) */
 	if (prepass.active)
@@ -1218,6 +1229,10 @@ static void stream_lt_prepare(void)
 
 static void stream_set_targets(void *context, const struct xgpu_stream_set_targets *record)
 {
+	int same = record->color == stream.color && record->depth == stream.depth && record->samples == stream.samples &&
+		(record->views > 1 ? (uint32_t)record->views : 1) == stream.views &&
+		(record->views == -2 ? 1 : record->base) == stream.base && record->hud_group == stream.hud_group;
+
 	(void)context;
 	/* (M3: another window's colour, not the composed one's view) */
 	if (record->color != stream.color)
@@ -1240,7 +1255,11 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 				stream.textures_dirty |= 1u << index;
 		}
 	}
-	targets_bind();
+	/* (the guest sets the targets before most draws: the window a run of
+	decals is drawn over set again keeps the run's targets bound, its pass
+	open for the next decal; any other targets end it, targets_bind) */
+	if (!(decal.run && same && !stream.preparing))
+		targets_bind();
 	/* (display.ambient_occlusion "world"'s passes' pipelines, as the map's
 	are made) */
 	if (stream.preparing)
@@ -3998,6 +4017,7 @@ static void decal_compose_again(void);
 static int decal_draw(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
 static void sky_capture(const struct draw_input *input);
+static void decal_run_end(void);
 
 static void draw_input(const struct draw_input *input)
 {
@@ -4009,6 +4029,7 @@ static void draw_input(const struct draw_input *input)
 	else; with the pass off, nothing) */
 	if (sky.category == SKY_LIGHT_CATEGORY)
 	{
+		decal_run_end();
 		sky_capture(input);
 		return;
 	}
@@ -4018,6 +4039,8 @@ static void draw_input(const struct draw_input *input)
 	{
 		int model = MATERIAL_TAGGED() && (MATERIAL_KIND() == MATERIAL_KIND_MODEL ||
 			MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON);
+
+		decal_run_end();
 
 		/* (where the draw puts the picture: the light pass's camera's, at
 		the END) */
@@ -4067,6 +4090,7 @@ static void draw_input(const struct draw_input *input)
 	the compose's place; the map's preparation makes it, draw_walk) */
 	if (compose_model())
 	{
+		decal_run_end();
 		material.masking = 1;
 		stream.world_now = 1;
 		(void)draw_pipeline(input, 0);
@@ -4078,6 +4102,9 @@ static void draw_input(const struct draw_input *input)
 	targets; a map prepared, its variants made too) */
 	if (decal_draw(input))
 		return;
+	/* (not a decal's: into the targets the stream set, a run of decals'
+	ended) */
+	decal_run_end();
 	compose_unlit();
 	draw_walk(input);
 	sky_capture(input);
@@ -4532,13 +4559,21 @@ static int decal_draw(const struct draw_input *input)
 	xgpu_vulkan_set_target_views(material.targets[0], depth->image, 0, 1);
 	decal.depth = depth->image;
 	if (!decal_variant_draw(input, under, mode))
+	{
 		xgpu_vulkan_fail("deferred decals: a decal's variant could not be made (pipeline %u)",
 			(unsigned)stream.pipeline_id);
+		decal.depth = NULL;
+		decal.run = 0;
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+		targets_bind();
+	}
 	else
+	{
+		/* (the targets left bound for the next decal, a run of them one pass:
+		decal_run_end, or targets_bind binding any others, ends it) */
 		decal.pending = 1;
-	decal.depth = NULL;
-	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
-	targets_bind();
+		decal.run = 1;
+	}
 	if (!decal.said)
 	{
 		decal.said = 1;
@@ -4548,10 +4583,19 @@ static int decal_draw(const struct draw_input *input)
 	return 1;
 }
 
+/* a run of decals ended (decal.run): the targets the stream set bound again
+(targets_bind ends it), before a draw that is not a decal's draws */
+static void decal_run_end(void)
+{
+	if (decal.run)
+		targets_bind();
+}
+
 /* the compose drawn again at the decals' pixels, into the window it drew,
 after the decals' categories (pending) */
 static void decal_compose_again(void)
 {
+	decal_run_end();
 	if (!decal.pending)
 		return;
 	decal.pending = 0;
@@ -7994,6 +8038,7 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	decal_run_end();
 	world_make_some();
 	prepass.twins_made = 0;
 	sky.frame++;
