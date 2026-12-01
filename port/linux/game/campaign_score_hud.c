@@ -1270,10 +1270,19 @@ static void score_corner_row(
 
 		/* (small beside the digits, centred on them, ending a gap left of
 		them) */
+		rectangle2d bounds;
+
 		score_color(&text_color, 0.35f, 0.8f * alpha);
-		score_text(label, number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP,
-			number_right.y - digit_height + (digit_height - line * label_scale) * 0.5f, 1, label_scale,
-			&text_color);
+		bounds.x1 = (short)(number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP);
+		bounds.x0 = (short)(bounds.x1 - 400);
+		bounds.y0 = (short)(number_right.y - digit_height + (digit_height - line * label_scale) * 0.5f);
+		bounds.y1 = (short)(bounds.y0 + line + 1.0f);
+		/* (right justified, 1, and scaled about its right end, so that it
+		ends where it is put) */
+		draw_string_set_draw_mode(font_index, NONE, 1, 0, &text_color);
+		rasterizer_text_set_scale(label_scale, (real)bounds.x1, (real)bounds.y0);
+		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, label);
+		rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
 	}
 	/* (the bar: its track faint, its fill in the digits' colour) */
 	bar.x1 = right.x;
