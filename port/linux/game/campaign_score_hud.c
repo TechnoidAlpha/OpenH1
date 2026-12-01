@@ -1228,6 +1228,15 @@ static pixel32 score_corner_color(
 		(pixel32)channel[2];
 }
 
+/* the labels' size: the HUD's font made about the digits' height */
+static real score_corner_label_scale(
+	real digit_height)
+{
+	real line = score_line_height();
+
+	return line > 0.0f ? PIN(digit_height * 1.2f / line, 0.4f, 1.0f) : 1.0f;
+}
+
 /* a row: the number (the HUD's digits, in the campaign timer's colour), its
 label left of it (the HUD's font), and under them the bar, fill of its
 length filled; the bar's bottom at the anchor's y */
@@ -1254,26 +1263,24 @@ static void score_corner_row(
 	/* (brighter while it counts up, as the points land) */
 	score_corner_number(local_player_index, SCORE_CORNER_RIGHT, digits_y, value,
 		score_corner_color(digits, counting ? 0.55f : 0.0f, alpha), digit_width);
-	if (label[0] && font_index != NONE)
+	if (label[0] && font_index != NONE && line > 0.0f)
 	{
 		real_argb_color text_color;
-		rectangle2d bounds;
+		real label_scale = score_corner_label_scale(digit_height);
 
+		/* (small beside the digits, centred on them, ending a gap left of
+		them) */
 		score_color(&text_color, 0.35f, 0.8f * alpha);
-		bounds.x1 = (short)(number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP);
-		bounds.x0 = (short)(bounds.x1 - 200);
-		bounds.y0 = (short)(number_right.y - digit_height + (digit_height - line) * 0.5f);
-		bounds.y1 = (short)(bounds.y0 + line);
-		/* (right justified: 1) */
-		draw_string_set_draw_mode(font_index, NONE, 1, 0, &text_color);
-		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, label);
+		score_text(label, number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP,
+			number_right.y - digit_height + (digit_height - line * label_scale) * 0.5f, 1, label_scale,
+			&text_color);
 	}
 	/* (the bar: its track faint, its fill in the digits' colour) */
 	bar.x1 = right.x;
 	bar.x0 = (short)(right.x - SCORE_CORNER_BAR_LENGTH);
 	bar.y1 = right.y;
 	bar.y0 = (short)(right.y - SCORE_CORNER_BAR_HEIGHT);
-	draw_quad(&bar, score_corner_color(digits, 0.0f, 0.25f * alpha));
+	draw_quad(&bar, score_corner_color(digits, 0.0f, 0.2f * alpha));
 	filled = (short)(SCORE_CORNER_BAR_LENGTH * PIN(fill, 0.0f, 1.0f) + 0.5f);
 	if (filled > 0)
 	{
@@ -1474,7 +1481,8 @@ void campaign_score_hud_draw_corner(
 		if (bitmap && clip)
 			digit_height = MAX(bitmap->height * (clip->y1 - clip->y0), 6.0f);
 	}
-	row_height = SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP + MAX(digit_height, score_line_height()) +
+	row_height = SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP +
+		MAX(digit_height, score_line_height() * score_corner_label_scale(digit_height)) +
 		SCORE_CORNER_ROW_GAP;
 	bottom = SCORE_CORNER_BOTTOM;
 	if (over_clock)
