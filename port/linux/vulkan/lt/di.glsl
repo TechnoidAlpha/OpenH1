@@ -281,12 +281,20 @@ vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
     return power * lit;
 }
 
-// the last di_light's ray: 1 seen (or no ray: a light touching the receiver), 0 blocked
+// the last di_light's ray: 1 seen (or no ray: a light touching the receiver), 0 blocked; and the light it lets
+// through (lt/e1.frag's through_from: tinted by the transparent surfaces it passes), for the light itself
 float di_seen()
 {
     if (di_ray_t <= 0.0)
         return 1.0;
     return visible_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier, di_ray_mask);
+}
+
+vec3 di_through()
+{
+    if (di_ray_t <= 0.0)
+        return vec3(1.0);
+    return through_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier, di_ray_mask);
 }
 
 // ---------- the grid
@@ -1084,7 +1092,7 @@ vec3 di_hero_shade(vec3 f, int row, float density, vec3 p, vec3 n, bool seen, bo
     // (at a hit, a punctual light over the hit's footprint: di_footprint)
     if (body)
         f *= di_footprint(row, p, n, di_hit_wide);
-    return f * (seen ? di_seen() : 1.0) / density;
+    return f * (seen ? di_through() : vec3(1.0)) / density;
 }
 
 vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen,
@@ -1356,8 +1364,8 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     if (chosen < 0)
         return vec3(0.0);
     vec3 f = di_light(rs[chosen].row, p, n, shaded, rs[chosen].xi, receiver);
-    float seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0;
-    return f * (seen * w_sum / chosen_target);
+    vec3 seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0);
+    return f * seen * (w_sum / chosen_target);
 }
 
 // ---------- the lights at a hit (lt/indirect.glsl's: a bounce's or a reflection's; ~/dev/rt2-unified-design.md
@@ -1425,8 +1433,8 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
         f *= di_footprint(row, p, n, wide);
         if (k < 2 && !(dot(f, f) > 0.0))
             continue;
-        float seen = di_seen();
-        vec3 add = k >= 2 ? f * seen / density : f * (w * seen);
+        vec3 seen = di_through();
+        vec3 add = k >= 2 ? f * seen / density : f * seen * w;
         if (k == 0)
             lit += add;
         else
@@ -1543,7 +1551,8 @@ void main()
             if (r.row >= 0 && r.w > 0.0)
             {
                 vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
-                picked = own ? f * (r.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0)) : f * r.w;
+                picked = own ? f * r.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0)) :
+                    f * r.w;
             }
         }
         if (k == 0)

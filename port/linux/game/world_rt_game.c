@@ -75,12 +75,21 @@ enum
 	_world_rt_shader_type_model = 4,
 	_world_rt_shader_type_transparent_generic = 5,
 	_world_rt_shader_type_transparent_chicago = 6,
+	_world_rt_shader_type_transparent_water = 7,
+	_world_rt_shader_type_transparent_glass = 8,
 	/* a transparent shader's flags and blend (rasterizer_xbox_transparent_
 	geometry.c's): alpha-tested, a decal, two-sided; alpha-blended */
 	_world_rt_shader_transparent_alpha_tested_bit = 0,
 	_world_rt_shader_transparent_decal_bit = 1,
 	_world_rt_shader_transparent_two_sided_bit = 2,
 	_world_rt_framebuffer_blend_alpha_blend = 0,
+	_world_rt_framebuffer_blend_multiply = 1,
+	_world_rt_framebuffer_blend_double_multiply = 2,
+	/* a transparent shader's first map's type (its type field: 2D, else a
+	cube map) */
+	_world_rt_transparent_first_map_2d = 0,
+	/* shader_transparent_water's flags (rasterizer_xbox_water.c's) */
+	_world_rt_shader_water_base_map_color_modulates_background_bit = 1,
 	/* shader_environment's flags (rasterizer_xbox_environment.c's) */
 	_world_rt_shader_environment_alpha_tested_bit = 0,
 	_world_rt_shader_environment_bump_map_is_specular_mask_bit = 1,
@@ -194,6 +203,35 @@ struct world_rt_transparent_chicago_map
 	byte reserved7C[0xDC - 0x7C];
 };
 
+/* (tag_schema_render.c's shader_transparent_glass_definition, to its tint
+map; and shader_transparent_water_definition, to its tints) */
+struct world_rt_shader_glass
+{
+	struct shader shader;
+	word flags;
+	short pad2A;
+	byte reserved2C[0x54 - 0x2C];
+	real_rgb_color tint_color;
+	real tint_map_scale;
+	struct tag_reference tint_map;
+};
+
+struct world_rt_shader_water
+{
+	struct shader shader;
+	word flags;
+	short type;
+	byte reserved2C[0x4C - 0x2C];
+	struct tag_reference base_map;
+	byte reserved5C[0x6C - 0x5C];
+	real_argb_color view_perpendicular_tint_color;
+	real_argb_color view_parallel_tint_color;
+};
+
+typedef char verify_world_rt_shader_glass_tint_map[offsetof(struct world_rt_shader_glass, tint_map) == 0x64 ? 1 : -1];
+typedef char verify_world_rt_shader_water_base_map[offsetof(struct world_rt_shader_water, base_map) == 0x4C ? 1 : -1];
+typedef char verify_world_rt_shader_water_tints[
+	offsetof(struct world_rt_shader_water, view_parallel_tint_color) == 0x7C ? 1 : -1];
 typedef char verify_world_rt_shader_transparent_maps[offsetof(struct world_rt_shader_transparent, maps) == 0x54 ? 1 : -1];
 typedef char verify_world_rt_shader_transparent_blend[
 	offsetof(struct world_rt_shader_transparent, framebuffer_blend_function) == 0x2C ? 1 : -1];
@@ -395,6 +433,142 @@ static boolean additive_map(struct shader const *shader, struct world_rt_source_
 		material->alpha_scale[0] = u_scale != 0.0f ? u_scale : 1.0f;
 		material->alpha_scale[1] = v_scale != 0.0f ? v_scale : 1.0f;
 		material->self_illumination = 0xFFFFFFFFu;
+	}
+	return TRUE;
+}
+
+/* a generic or chicago shader's first map: its bitmap and scales (FALSE:
+none, or another shader's) */
+static boolean transparent_first_map(struct shader const *shader, struct tag_reference const **map, real *u_scale,
+	real *v_scale)
+{
+	struct world_rt_shader_transparent const *transparent = (void const *)shader;
+
+	if (!shader || (shader->base.type != _world_rt_shader_type_transparent_generic &&
+		shader->base.type != _world_rt_shader_type_transparent_chicago) ||
+		transparent->maps.count <= 0 || !transparent->maps.address)
+	{
+		return FALSE;
+	}
+	if (shader->base.type == _world_rt_shader_type_transparent_generic)
+	{
+		struct world_rt_transparent_generic_map const *first = transparent->maps.address;
+
+		*map = &first->map;
+		*u_scale = first->map_u_scale;
+		*v_scale = first->map_v_scale;
+	}
+	else
+	{
+		struct world_rt_transparent_chicago_map const *first = transparent->maps.address;
+
+		*map = &first->map;
+		*u_scale = first->map_u_scale;
+		*v_scale = first->map_v_scale;
+	}
+	return (*map)->index != NONE;
+}
+
+/* a transmission word (world_rt.h's WORLD_RT_TRANSMISSION_*) of a colour
+and mode (its bytes the encoding's range, 0 to 255 / 127) */
+static unsigned int transmission_word(real red, real green, real blue, unsigned int mode)
+{
+	real const rgb[3] = { red, green, blue };
+	unsigned int word = mode << WORLD_RT_TRANSMISSION_MODE_SHIFT;
+	int channel;
+
+	for (channel = 0; channel < 3; channel++)
+	{
+		real c = rgb[channel] * WORLD_RT_TRANSMISSION_SCALE + 0.5f;
+
+		word |= (unsigned int)(c < 0.0f ? 0.0f : c > 255.0f ? 255.0f : c) << (8 * channel);
+	}
+	return word;
+}
+
+/* how much light a transparent shader lets through, as the game draws it
+over what is behind it (the scene's rays pass its surfaces tinted so:
+world_rt.h's WORLD_RT_TRANSMISSION_*), into material (NULL: whether it
+has one): glass, its tint pass (rasterizer_xbox_transparent_geometry.c:
+the frame times its tint colour times its tint map at the tint map's
+scale, where it has either); water, its base map's colour where its
+"base map color modulates background" flag is set (rasterizer_xbox_water.c:
+the frame times the base map, at the vertices' coordinates); a generic or
+chicago shader by its framebuffer blend on its first map (a 2D one):
+multiply, the frame times its colour; double multiply, twice that; alpha
+blend, the frame times 1 less its alpha. FALSE where it blocks nothing
+(the adding blends, subtract, min and max; plasma and meter; a cube first
+map, which a hit's 2D maps cannot read), so it is left out */
+static boolean material_transmission(struct shader const *shader, struct world_rt_source_material *material)
+{
+	struct tag_reference const *map = NULL;
+	real u_scale = 1.0f, v_scale = 1.0f;
+	unsigned int word;
+
+	if (!shader)
+		return FALSE;
+	if (shader->base.type == _world_rt_shader_type_transparent_glass)
+	{
+		struct world_rt_shader_glass const *glass = (void const *)shader;
+
+		if (glass->tint_map.index == NONE && glass->tint_color.red == 0.0f && glass->tint_color.green == 0.0f &&
+			glass->tint_color.blue == 0.0f)
+		{
+			return FALSE;
+		}
+		map = &glass->tint_map;
+		u_scale = v_scale = glass->tint_map_scale;
+		word = transmission_word(glass->tint_color.red, glass->tint_color.green, glass->tint_color.blue,
+			WORLD_RT_TRANSMISSION_COLOUR);
+	}
+	else if (shader->base.type == _world_rt_shader_type_transparent_water)
+	{
+		struct world_rt_shader_water const *water = (void const *)shader;
+
+		if (!TEST_FLAG(water->flags, _world_rt_shader_water_base_map_color_modulates_background_bit) ||
+			water->base_map.index == NONE)
+		{
+			return FALSE;
+		}
+		map = &water->base_map;
+		word = transmission_word(1.0f, 1.0f, 1.0f, WORLD_RT_TRANSMISSION_COLOUR);
+	}
+	else
+	{
+		struct world_rt_shader_transparent const *transparent = (void const *)shader;
+
+		if (!transparent_first_map(shader, &map, &u_scale, &v_scale) ||
+			transparent->type != _world_rt_transparent_first_map_2d)
+		{
+			return FALSE;
+		}
+		/* (a scale of 0 is 1, as the cutouts' first map has it: shader_cutout) */
+		if (u_scale == 0.0f)
+			u_scale = 1.0f;
+		if (v_scale == 0.0f)
+			v_scale = 1.0f;
+		switch (transparent->framebuffer_blend_function)
+		{
+		case _world_rt_framebuffer_blend_multiply:
+			word = transmission_word(1.0f, 1.0f, 1.0f, WORLD_RT_TRANSMISSION_COLOUR);
+			break;
+		case _world_rt_framebuffer_blend_double_multiply:
+			word = transmission_word(2.0f, 2.0f, 2.0f, WORLD_RT_TRANSMISSION_COLOUR);
+			break;
+		case _world_rt_framebuffer_blend_alpha_blend:
+			word = transmission_word(1.0f, 1.0f, 1.0f, WORLD_RT_TRANSMISSION_ALPHA);
+			break;
+		default:
+			return FALSE;
+		}
+	}
+	if (material)
+	{
+		map_of(map, &material->maps[WORLD_RT_MAP_BASE]);
+		material->alpha_map = WORLD_RT_MAP_BASE;
+		material->alpha_scale[0] = u_scale;
+		material->alpha_scale[1] = v_scale;
+		material->transmission = word;
 	}
 	return TRUE;
 }
@@ -607,9 +781,13 @@ static void material_describe(long shader_index, struct world_rt_source_material
 			material->alpha_map = WORLD_RT_MAP_BASE;
 		}
 	}
-	/* (a transparent one drawn as a cutout: its first map's alpha tested) */
+	/* (a transparent one drawn as a cutout: its first map's alpha tested;
+	else the light it lets through) */
 	else if (!shader_cutout(shader, material))
+	{
 		material->flags |= WORLD_RT_MATERIAL_TRANSPARENT;
+		material_transmission(shader, material);
+	}
 	material_reflection(shader, material);
 	/* (the mods' material maps of its base map: docs/mods.md) */
 	if (material->maps[WORLD_RT_MAP_BASE].bitmap != NONE)
@@ -618,10 +796,14 @@ static void material_describe(long shader_index, struct world_rt_source_material
 
 /* a structure material's surfaces' kind (world_rt.h's WORLD_RT_SURFACES_*;
 -1 none: no shader). A BSP material that is not a shader_environment is a
-transparent one (water, glass, chicago, generic, plasma, meter) */
-static int material_surfaces(struct structure_material const *material)
+transparent one (water, glass, chicago, generic, plasma, meter); traced
+(the scene's), one that blocks nothing (material_transmission) is none,
+*left_out set */
+static int material_surfaces(struct structure_material const *material, boolean traced, boolean *left_out)
 {
 	struct shader const *shader;
+
+	*left_out = FALSE;
 
 	if (material->shader.index == NONE || !tag_index_is_group(material->shader.index, SHADER_DEFINITION_TAG))
 		return -1;
@@ -629,7 +811,12 @@ static int material_surfaces(struct structure_material const *material)
 	if (!shader)
 		return -1;
 	if (shader->base.type != _world_rt_shader_type_environment)
-		return shader_cutout(shader, NULL) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_TRANSPARENT;
+	{
+		if (shader_cutout(shader, NULL))
+			return WORLD_RT_SURFACES_ALPHA_TESTED;
+		*left_out = traced && !material_transmission(shader, NULL);
+		return *left_out ? -1 : WORLD_RT_SURFACES_TRANSPARENT;
+	}
 	return TEST_FLAG(((struct world_rt_shader_environment const *)shader)->flags,
 		_world_rt_shader_environment_alpha_tested_bit) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_OPAQUE;
 }
@@ -723,21 +910,22 @@ long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 	return count;
 }
 
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int last_surfaces);
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced);
 
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, WORLD_RT_SURFACES_ALPHA_TESTED);
+	return structure_mesh(bsp_index, mesh, TRUE);
 }
 
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, WORLD_RT_SURFACES_TRANSPARENT);
+	return structure_mesh(bsp_index, mesh, FALSE);
 }
 
-/* (the structure's render surfaces up to that kind: the opaque, then the
-alpha-tested, then the transparent: lt_emitters.c's glowing surfaces) */
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int last_surfaces)
+/* (the structure's render surfaces: the opaque, then the alpha-tested, then
+the transparent; traced, the scene's, those that block nothing left out,
+else every one: lt_emitters.c's glowing surfaces) */
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced)
 {
 	struct structure_bsp const *structure_bsp;
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
@@ -753,8 +941,8 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 	structure_bsp = global_structure_bsp_get();
 	if (!structure_bsp || !structure_bsp->lightmaps.address || !structure_bsp->surfaces.address)
 		return 0;
-	/* (the opaque materials, then the alpha-tested) */
-	for (surfaces = WORLD_RT_SURFACES_OPAQUE; surfaces <= last_surfaces; surfaces++)
+	/* (the opaque materials, then the alpha-tested, then the transparent) */
+	for (surfaces = WORLD_RT_SURFACES_OPAQUE; surfaces <= WORLD_RT_SURFACES_TRANSPARENT; surfaces++)
 	{
 		for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
 		{
@@ -771,13 +959,14 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 				byte const *vertices = (byte const *)material->compressed_vertex_data.address;
 				long surface_index, vertex_index, first_vertex = mesh->vertex_count;
 				long vertex_count = material->vertices.count;
-				int kind = material_surfaces(material);
+				boolean left_out;
+				int kind = material_surfaces(material, traced, &left_out);
 				/* (its lightmap vertices after its own, where it has them) */
 				byte const *lightmap_vertices = material->lightmap_vertices.count == vertex_count &&
 					material->compressed_vertex_data.size >= vertex_count * (vertex_size + 8) ?
 					vertices + vertex_count * vertex_size : NULL;
 
-				if (kind == WORLD_RT_SURFACES_TRANSPARENT && surfaces == WORLD_RT_SURFACES_OPAQUE)
+				if (left_out && surfaces == WORLD_RT_SURFACES_OPAQUE)
 					mesh->left_out += MAX(material->surface_count, 0);
 				/* (its compressed vertices there to read and its surfaces among
 				the BSP's: mod_lightmaps.c's material_readable) */

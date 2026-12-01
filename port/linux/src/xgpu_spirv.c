@@ -7554,7 +7554,8 @@ if (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1) {
   vec2 uv[3] = each corner's uintBitsToFloat(table[attributes + corner * 6 ..+1]);
   vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
   vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * uintBitsToFloat(table[at + 5 ..+6]);
-  passes = textureLod(textures[nonuniformEXT(min(table[at + 4], TEXTURES - 1))], st, LOD).a > uintBitsToFloat(table[at + 3]);
+  passes = textureLod(textures[nonuniformEXT(min(table[at + 4], TEXTURES - 1))], st, LOD).a > uintBitsToFloat(table[at + 3])
+    && (table[at + 2] & TRANSPARENT) == 0;      (a transparent one, glass or water, never taken)
 }
 commits = (condition || structure) && passes;
 
@@ -7676,8 +7677,12 @@ static unsigned int rt_candidate_commits(struct module *m, struct words *locals,
 	operands[2] = IMAGE_OPERANDS_LOD;
 	operands[3] = constant_float(m, XGPU_SPIRV_RT_HIT_LEVEL);
 	texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
-	store(m, passes, fselect(m, compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 3), rt_hit_float(m, uadd(m, at,
-		constant_uint(m, 3)))), constant_float(m, 1.0f), constant_float(m, 0.0f)));
+	/* (never a transparent one: the structure's glass and water, which a
+	ray passes) */
+	store(m, passes, fselect(m, op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 3),
+		rt_hit_float(m, uadd(m, at, constant_uint(m, 3)))), op2(m, OP_I_EQUAL, m->t_bool, uand(m, rt_hit_word(m,
+		uadd(m, at, constant_uint(m, 2))), constant_uint(m, XGPU_SPIRV_RT_HIT_TRANSPARENT)), constant_uint(m, 0))),
+		constant_float(m, 1.0f), constant_float(m, 0.0f)));
 	selection_end(m, merge);
 	return op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_OR, m->t_bool, condition, structure),
 		compare(m, OP_F_ORD_GREATER_THAN, load(m, m->t_float, passes), constant_float(m, 0.5f)));

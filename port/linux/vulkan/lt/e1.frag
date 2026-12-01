@@ -420,21 +420,33 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
     dy = duv[1];
 }
 
-// an alpha-tested candidate taken where its alpha map passes (xgpu_spirv.c's rt_candidate_commits), the map read at
-// the footprint of the ray's cone there (d the ray's unit direction, cone its width where it left and its apex angle:
-// lt/material.glsl's ray cones), as its material is (material_hit_cone): a grate or a leaf cuts out as the raster's
-// alpha test at the same footprint
-bool alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
+// a transparent material's record flag and its transmission (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_TRANSPARENT,
+// XGPU_WORLD_RT_TRANSMISSION_*: its modes, the shift of its mode, its colour bytes' unit)
+#define MATERIAL_TRANSPARENT 4u
+#define TRANSMISSION_COLOUR 1u
+#define TRANSMISSION_ALPHA 2u
+#define TRANSMISSION_MODE_SHIFT 24
+#define TRANSMISSION_SCALE 127.0
+
+// a geometry-1 candidate's material: its record's place in the hit table
+uint candidate_material(rayQueryEXT q)
 {
-    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
-        return true;
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+    return HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+}
+
+// a geometry-1 candidate's alpha map's texel (its material's at), read at the footprint of the ray's cone there (d
+// the ray's unit direction, cone its width where it left and its apex angle: lt/material.glsl's ray cones), as its
+// material is (material_hit_cone)
+vec4 candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
+{
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
-    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
-    uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
-    uint at = HIT_MATERIALS + (material << 4);
     // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data, lt/material.glsl's hit_surface)
     uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
     mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
@@ -454,16 +466,51 @@ bool alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
     cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
         position[2] - position[0], uv, dx, dy);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale).a >
-        uintBitsToFloat(table.words[at + 3u]);
+    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
+}
+
+// a candidate taken: an opaque one; an alpha-tested one where its alpha map passes (xgpu_spirv.c's
+// rt_candidate_commits), so a grate or a leaf cuts out as the raster's alpha test at the same footprint; never a
+// transparent one (the structure's glass and water: its light is tinted, candidate_through)
+bool alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
+{
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return true;
+    uint at = candidate_material(q);
+    if ((table.words[at + 2u] & MATERIAL_TRANSPARENT) != 0u)
+        return false;
+    return candidate_texel(q, d, cone, at).a > uintBitsToFloat(table.words[at + 3u]);
+}
+
+// the light a candidate lets through (1 but a transparent one's): its transmission (xgpu_stream.h's
+// XGPU_WORLD_RT_TRANSMISSION_*), the factor the game's framebuffer blend puts on what is behind it, of its map's
+// texel at the cone's footprint (slot 0, none: white): its colour times the texel's colour, or 1 less the texel's
+// alpha. The blend multiplies the frame as drawn, gamma: in the pass's linear light that factor to the power 2.2, as
+// a hit's albedo is (hit_material_approximate)
+vec3 candidate_through(rayQueryEXT q, vec3 d, vec2 cone)
+{
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return vec3(1.0);
+    uint at = candidate_material(q);
+    if ((table.words[at + 2u] & MATERIAL_TRANSPARENT) == 0u)
+        return vec3(1.0);
+    vec4 texel = table.words[at + 4u] != 0u ? candidate_texel(q, d, cone, at) : vec4(1.0);
+    uint word = table.words[at + 15u];
+    vec3 through = (word >> TRANSMISSION_MODE_SHIFT) == TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / TRANSMISSION_SCALE) * texel.rgb;
+    return pow(max(through, vec3(0.0)), vec3(2.2));
 }
 
 // whether the segment from origin along d for t_max is clear (the light's wearer, the object it is on and the
-// receiver's own object left out; the structure never). Its alpha tests at the cone of the receiver's footprint
-// carried toward the light, the pixel's width at its origin (a beam: a point light's rays from a pixel's footprint
-// converge on it no faster than the footprint is wide)
-float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
+// receiver's own object left out; the structure never), and through the light the transparent surfaces it passes let
+// through (each one's candidate_through: a candidate is reported once, its geometry's no-duplicate flag, and every
+// one short of t_max is, so their product is the segment's; 0 where it is blocked). Its alpha tests at the cone of the
+// receiver's footprint carried toward the light, the pixel's width at its origin (a beam: a point light's rays from a
+// pixel's footprint converge on it no faster than the footprint is wide)
+float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
+    out vec3 through)
 {
+    through = vec3(1.0);
     vec3 unit = normalize(d);
     vec2 cone = vec2(pixel_wide(origin), 0.0);
     rayQueryEXT q;
@@ -472,11 +519,18 @@ float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, u
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
         bool taken = candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
-        if (taken && alpha_passes(q, unit, cone))
+        if (!taken)
+            continue;
+        if (alpha_passes(q, unit, cone))
             rayQueryConfirmIntersectionEXT(q);
+        else
+            through *= candidate_through(q, unit, cone);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        through = vec3(0.0);
         return 0.0;
+    }
     // (the weapon's pixel, its ray from the eye: the world shadows it where it shadows the eye, and the weapon and
     // hands shadow it where they stand between its own point and where the ray ends (the light's point, or along the
     // sun's direction): their own instances alone, as placed in the world where they are drawn (world_rt.c). Its
@@ -496,9 +550,28 @@ float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, u
             if (alpha_passes(own, along, cone))
                 rayQueryConfirmIntersectionEXT(own);
         }
-        return rayQueryGetIntersectionTypeEXT(own, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+        if (rayQueryGetIntersectionTypeEXT(own, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            through = vec3(0.0);
+            return 0.0;
+        }
     }
     return 1.0;
+}
+
+// ... whether it is clear alone (1 or 0: the transparent surfaces block nothing), for a choice or a test; and the
+// light it lets through (visible_through's through), for the light itself
+float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
+{
+    vec3 through;
+    return visible_through(origin, d, t_max, receiver, owner, carrier, mask, through);
+}
+
+vec3 through_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
+{
+    vec3 through;
+    visible_through(origin, d, t_max, receiver, owner, carrier, mask, through);
+    return through;
 }
 
 float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
@@ -506,9 +579,14 @@ float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uin
     return visible_from(origin, d, t_max, receiver, owner, owner, mask);
 }
 
-float visible(vec3 origin, vec3 d, float t_max, int receiver)
+vec3 through_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
 {
-    return visible_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
+    return through_from(origin, d, t_max, receiver, owner, owner, mask);
+}
+
+vec3 through_visible(vec3 origin, vec3 d, float t_max, int receiver)
+{
+    return through_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
 }
 
 // a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map: strata stay strata)
@@ -561,19 +639,20 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     window *= window;
     if (facing <= 0.0 || emitting <= 0.0 || window <= 0.0)
         return vec3(0.0);
-    float seen = 1.0;
+    vec3 seen = vec3(1.0);
     if ((pass.control.w & VISIBILITY) != 0)
     {
         // (off the surface by a little more far away, where the distance's float has less room)
         vec3 origin = ray_origin(p, n);
-        seen = visible(origin, normalize(emitter - origin), max(length(emitter - origin) - 0.01, 0.0), receiver);
+        seen = through_visible(origin, normalize(emitter - origin), max(length(emitter - origin) - 0.01, 0.0),
+            receiver);
     }
     // (a disk emitter's irradiance: its intensity (the gel's angular profile, linear, by the power's scale) by
     // the cosines at the receiver and the emitter over the distance squared, in the range window)
     // (the receiver's cosine by its shaded, bump-mapped normal, the guides'; the geometric one decides which side is
     // lit and where the shadow rays start)
-    return pow(max(pass.color.rgb * gel, vec3(0.0)), vec3(2.2)) *
-        (pass.lamp.w * max(dot(shaded, l), 0.0) * emitting * window * seen /
+    return pow(max(pass.color.rgb * gel, vec3(0.0)), vec3(2.2)) * seen *
+        (pass.lamp.w * max(dot(shaded, l), 0.0) * emitting * window /
         max(d * d, max(pass.forward.w * pass.forward.w, 1.0e-8)));
 }
 
@@ -776,7 +855,8 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
         // (ending short of the emitter: its own glow, a bolt's body, the weapon it is on: emitter_body's reach)
         float t_max = length_to - emitter_body(radius);
         if (t_max > 0.0)
-            lit *= visible_from(origin, ray / length_to, t_max, receiver, uint(t5.x), light_carrier(row), MASK_SHADOW);
+            power *= through_from(origin, ray / length_to, t_max, receiver, uint(t5.x), light_carrier(row),
+                MASK_SHADOW);
     }
     return power * lit;
 }
@@ -865,26 +945,28 @@ vec3 emitter_light(vec3 p, vec3 n, vec3 shaded, int tri, vec2 ab, out vec3 q)
     return emitter_texel(2 * int(t1.w) + 1).rgb * (lit * emitting / (max(d2, 0.01) * 3.14159265));
 }
 
-// whether q (an object lamp's point) is seen from p (normal n), the lamp's own object (owner) left out
-float emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
+// the light of q (an object lamp's point) that reaches p (normal n): whether it is seen, the lamp's own object (owner)
+// left out, and through what (through_by)
+vec3 emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
 {
     vec3 origin = ray_origin(p, n);
     vec3 ray = q - origin;
     float length_to = length(ray);
     float t_max = length_to - 0.02;
     return t_max > 0.0 ?
-        visible_by(origin, ray / length_to, t_max, -1, owner == 0u ? 0xffffffffu : owner, MASK_SHADOW) : 0.0;
+        through_by(origin, ray / length_to, t_max, -1, owner == 0u ? 0xffffffffu : owner, MASK_SHADOW) : vec3(0.0);
 }
 
-// whether q (a light source's point) is seen from p (normal n), the receiver's own object left out
-float emitter_visible(vec3 p, vec3 n, vec3 q, int receiver)
+// the light of q (a light source's point) that reaches p (normal n), the receiver's own object left out: whether it
+// is seen, and through what (through_by)
+vec3 emitter_visible(vec3 p, vec3 n, vec3 q, int receiver)
 {
     vec3 origin = ray_origin(p, n);
     vec3 ray = q - origin;
     float length_to = length(ray);
     // (ending short of the lamp's own surface, 0.01 under the light)
     float t_max = length_to - 0.02;
-    return t_max > 0.0 ? visible_by(origin, ray / length_to, t_max, receiver, 0xffffffffu, MASK_SHADOW) : 0.0;
+    return t_max > 0.0 ? through_by(origin, ray / length_to, t_max, receiver, 0xffffffffu, MASK_SHADOW) : vec3(0.0);
 }
 
 // ---------- the objects' own lamps (xgpu_vulkan_lt.c's lt_object_lamp_rows): a model's self-illuminated triangles where
@@ -1078,7 +1160,7 @@ vec3 emitter_sample(vec3 p, vec3 n, vec3 shaded, int candidates, inout uint h, i
         return vec3(0.0);
     vec3 q;
     emitter_light(p, n, shaded, pick.tri, pick.ab, q);
-    return pick.f * pick.w * (shadow ? emitter_visible(p, n, q, receiver) : 1.0);
+    return pick.f * pick.w * (shadow ? emitter_visible(p, n, q, receiver) : vec3(1.0));
 }
 
 // ---------- ReSTIR over the level's light sources (~/dev/rt2-realtime-design.md section 11): a pixel's reservoir in
@@ -1317,7 +1399,8 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
         if (t4.w < 0.0 || t5.w > DOME_DIAMETER)
             continue;
         vec3 f = t1.xyz, up = row_texel(row, 2).xyz, left = row_texel(row, 3).xyz;
-        float half_cos = cos(0.5 * t5.w), seen = 0.0;
+        float half_cos = cos(0.5 * t5.w);
+        vec3 seen = vec3(0.0);
         // (none of the cone above the surface's horizon)
         if (dot(n, f) <= -sqrt(max(1.0 - half_cos * half_cos, 0.0)))
             continue;
@@ -1331,12 +1414,12 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
             vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
             vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
             if (dot(n, d) > 0.0)
-                seen += visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
+                seen += through_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
         }
         // (the rays find the share of the cone that is seen; the light is its unblocked irradiance (power x the shaded
         // cosine at its axis: exact for a cone above the horizon) by that share. Where nothing blocks it, it has no
         // noise at all, however wide the light: b30's 50 degree fill no longer shimmers on open ground)
-        light += t4.rgb * (max(dot(shaded, f), 0.0) * seen / float(n_rays));
+        light += t4.rgb * seen * (max(dot(shaded, f), 0.0) / float(n_rays));
     }
     return light;
 }
@@ -1364,7 +1447,7 @@ vec3 sky_direct(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
         float cosine = facing / SKY_PI;
         vec3 f = sky_radiance(d) * (lit / SKY_PI);
         light += f / (pdf + cosine) *
-            visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, from_eye ? MASK_AO : MASK_SHADOW);
+            through_by(origin, d, SUN_REACH, -1, 0xffffffffu, from_eye ? MASK_AO : MASK_SHADOW);
     }
     return light / float(rays);
 }
@@ -1608,7 +1691,7 @@ void main()
         vec3 q;
         if (r.tri >= 0 && r.w > 0.0)
         {
-            target = luminance_of(emitter_light(p, n, shaded, r.tri, r.ab, q)) * emitter_visible(p, n, q, receiver);
+            target = luminance_of(emitter_light(p, n, shaded, r.tri, r.ab, q) * emitter_visible(p, n, q, receiver));
             w_sum = target * r.w;
         }
         if (target <= 0.0)
@@ -1620,8 +1703,8 @@ void main()
             before.m = min(before.m, max(EMITTER_M_CAP - r.m, 0.0));
             float before_target = 0.0;
             if (before.tri >= 0 && before.m > 0.0 && before.w > 0.0)
-                before_target = luminance_of(emitter_light(p, n, shaded, before.tri, before.ab, q)) *
-                    emitter_visible(p, n, q, receiver);
+                before_target = luminance_of(emitter_light(p, n, shaded, before.tri, before.ab, q) *
+                    emitter_visible(p, n, q, receiver));
             emitter_reservoir_merge(r, w_sum, target, before, before_target, random(h));
         }
         r.w = r.tri >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
@@ -1736,7 +1819,7 @@ void main()
             if (r.tri >= 0 && target > 0.0 && r.m > 0.0)
             {
                 vec3 f = emitter_light(p, n, shaded, r.tri, r.ab, q);
-                lit += f * (w_sum / (r.m * target)) * (shadow ? emitter_visible(p, n, q, receiver) : 1.0);
+                lit += f * (w_sum / (r.m * target)) * (shadow ? emitter_visible(p, n, q, receiver) : vec3(1.0));
             }
         }
         else
