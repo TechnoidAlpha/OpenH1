@@ -326,6 +326,12 @@ to gametypes. Split-screen multiplayer skips **MCC SINGLEPLAYER**, just as
 it skips the existing singleplayer categories. These
 are menu routes in the implementation; multiplayer interoperability and
 complete campaigns require gameplay testing.
+
+In the new menus, the campaign's Choose Mission (alone, and co-op's HOST)
+has an **MCC** tab beside **HALO** and **CUSTOM**: the campaign maps of
+`mcc_maps` and of its package folders (campaign mods), each a card with its
+preview, name and description, then the difficulties. A co-op game hosted
+from it is set up as the network host map screen sets one up.
 Without campaign metadata enabled, each selected MCC campaign map remains an
 independent scenario. **CAMPAIGN MISSIONS** under Settings > Network Setup >
 MCC Packages (`game.mcc_campaigns`) is enabled by default to discover Workshop

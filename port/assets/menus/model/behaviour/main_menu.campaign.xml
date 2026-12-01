@@ -86,6 +86,11 @@
 		<on event="start" run="port campaign tab"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</behaviour>
+	<behaviour name="main_menu/campaign/tab_mcc">
+		<on event="a" run="port campaign tab"/>
+		<on event="start" run="port campaign tab"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
 	<behaviour name="main_menu/campaign/mission_cards" flags="pass_unhandled_to_focused_child wheel_sideways">
 		<on event="created" run="port campaign missions init"/>
 		<on event="left" run="port campaign previous"/>

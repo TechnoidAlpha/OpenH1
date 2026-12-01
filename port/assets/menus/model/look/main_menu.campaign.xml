@@ -93,7 +93,7 @@
 		<at widget="main_menu/campaign/header_missions" x="0" y="0"/>
 		<at widget="main_menu/campaign/source_prompt_previous" x="0" y="0"/>
 		<at widget="main_menu/campaign/source_prompt_next" x="0" y="0"/>
-		<at widget="main_menu/campaign/source_tabs" x="410" y="9"/>
+		<at widget="main_menu/campaign/source_tabs" x="322" y="9"/>
 		<at widget="main_menu/campaign/mission_dot_0" x="0" y="0"/>
 		<at widget="main_menu/campaign/mission_dot_1" x="0" y="0"/>
 		<at widget="main_menu/campaign/mission_dot_2" x="0" y="0"/>
@@ -138,21 +138,25 @@
 	<look name="main_menu/campaign/header_missions" type="text" box="24 0 616 40" wide="-106 0" past="-143 0">
 		<text font="heading" color="#FF2995FD" at="0 9" string_list="main_menu/campaign/tall_titles" scale="1.4 1.4"/>
 	</look>
-	<look name="main_menu/campaign/source_prompt_previous" type="text" box="380 9 410 31" wide="106 0" past="143 0">
+	<look name="main_menu/campaign/source_prompt_previous" type="text" box="292 9 322 31" wide="106 0" past="143 0">
 		<text font="ui\small_ui" color="#FF2896FF" at="0 2" flags="no_focus_test" text="%white-button"/>
 	</look>
 	<look name="main_menu/campaign/source_prompt_next" type="text" box="588 9 618 31" wide="106 0" past="143 0">
 		<text font="ui\small_ui" color="#FF2896FF" at="0 2" flags="no_focus_test" text="%black-button"/>
 	</look>
-	<look name="main_menu/campaign/source_tabs" type="column_list" box="0 0 176 22">
+	<look name="main_menu/campaign/source_tabs" type="column_list" box="0 0 264 22">
 		<at widget="main_menu/campaign/tab_halo" x="0" y="0"/>
 		<at widget="main_menu/campaign/tab_custom" x="88" y="0"/>
+		<at widget="main_menu/campaign/tab_mcc" x="176" y="0"/>
 	</look>
 	<look name="main_menu/campaign/tab_halo" type="text" box="0 0 86 22" wide="106 0" past="143 0" place="keep_ends" picture="main_menu/parts/tab">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 2" text="HALO"/>
 	</look>
 	<look name="main_menu/campaign/tab_custom" type="text" box="0 0 86 22" wide="106 0" past="143 0" place="keep_ends" picture="main_menu/parts/tab">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 2" text="CUSTOM"/>
+	</look>
+	<look name="main_menu/campaign/tab_mcc" type="text" box="0 0 86 22" wide="106 0" past="143 0" place="keep_ends" picture="main_menu/parts/tab">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 2" text="MCC"/>
 	</look>
 	<look name="main_menu/campaign/mission_cards" type="column_list">
 		<at widget="main_menu/campaign/card_big_0" x="0" y="78"/>

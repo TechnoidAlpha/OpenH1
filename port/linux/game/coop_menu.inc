@@ -261,7 +261,11 @@ static boolean coop_host_start(struct widget_instance *widget, struct event_reco
 	multiplayer.cooperative_maximum_players_set = FALSE;
 	if (!ui_widget_port_host(widget, event, widget_deleted) || *widget_deleted)
 		return campaign_fail();
-	if (!ui_widget_port_cooperative_level_choose(coop_host.map, coop_host.difficulty))
+	/* (an MCC campaign map, Choose Mission's MCC tab's, as Create Game's MCC
+	list hosts it) */
+	if (mcc_maps_level_campaign(coop_host.map) ?
+		!ui_widget_port_mcc_cooperative_level_choose(coop_host.map, coop_host.difficulty) :
+		!ui_widget_port_cooperative_level_choose(coop_host.map, coop_host.difficulty))
 		return campaign_fail();
 	coop_who_apply(who);
 	if (!multiplayer.game_name[0] && player_ui_get_active_player_profile_index(0) != NONE)

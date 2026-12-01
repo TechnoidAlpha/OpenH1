@@ -121,6 +121,7 @@ their handlers open opens.
 #include "mcc_maps.h"
 #include "mcc_progress.h"
 #include "mcc_menu_text.h"
+#include "mcc_menu_preview.h"
 #include "mcc_share.h"
 #include "mcc_share_menu.h"
 #include "mcc_cache.h"
