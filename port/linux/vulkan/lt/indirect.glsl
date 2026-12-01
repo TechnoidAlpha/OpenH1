@@ -241,46 +241,64 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     // (the tinting candidates taken, the first two of them each its distance and light kept: where one lies past the
     // hit found in the end, the product again of those short of it from these, without a second walk; only where more
     // than two were taken is the ray traced again)
-    float farthest = -1.0, t0 = 0.0, t1 = 0.0;
-    vec3 through0 = vec3(1.0), through1 = vec3(1.0);
-    int taken = 0;
+    float farthest, t0, t1;
+    vec3 through0, through1;
+    int taken;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
-    while (rayQueryProceedEXT(q))
+    // (an object's opaque geometry stops the ray in the hardware, as the structure's does: where the nearest hit is
+    // the skipped object's, the walk is made again in the scene's twin, every object triangle a candidate, the skipped
+    // one's passed over as they come (lt/e1.frag's visible_through); a nearest hit not the skipped object's is the
+    // walk's with them all candidates, as none of the skipped one's is nearer)
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        if (skip >= 0 && candidate != 0 && candidate == skip)
-            continue;
-        // (a candidate past the nearest hit committed so far lies past the hit found in the end, which is no
-        // farther: it tints nothing, and its map is not read)
-        float past = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ?
-            rayQueryGetIntersectionTEXT(q, true) : uintBitsToFloat(0x7f800000u);
-        vec3 through;
-        if (candidate_taken(q, d, cone, true, true, past, through))
-            rayQueryConfirmIntersectionEXT(q);
+        hit.through = vec3(1.0);
+        farthest = -1.0;
+        t0 = t1 = 0.0;
+        through0 = through1 = vec3(1.0);
+        taken = 0;
+        if (walk == 0u)
+            rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
         else
+            rayQueryInitializeEXT(q, scene_candidates, 0u, mask, origin, 0.0, d, t_max);
+        while (rayQueryProceedEXT(q))
         {
-            float t = rayQueryGetIntersectionTEXT(q, false);
-            if (any(lessThan(through, vec3(1.0))) || any(greaterThan(through, vec3(1.0))))
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            if (skip >= 0 && candidate != 0 && candidate == skip)
+                continue;
+            // (a candidate past the nearest hit committed so far lies past the hit found in the end, which is no
+            // farther: it tints nothing, and its map is not read)
+            float past = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ?
+                rayQueryGetIntersectionTEXT(q, true) : uintBitsToFloat(0x7f800000u);
+            vec3 through;
+            if (candidate_taken(q, d, cone, true, true, past, through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
             {
-                hit.through *= through;
-                farthest = max(farthest, t);
-                if (taken == 0)
+                float t = rayQueryGetIntersectionTEXT(q, false);
+                if (any(lessThan(through, vec3(1.0))) || any(greaterThan(through, vec3(1.0))))
                 {
-                    t0 = t;
-                    through0 = through;
+                    hit.through *= through;
+                    farthest = max(farthest, t);
+                    if (taken == 0)
+                    {
+                        t0 = t;
+                        through0 = through;
+                    }
+                    else if (taken == 1)
+                    {
+                        t1 = t;
+                        through1 = through;
+                    }
+                    taken++;
                 }
-                else if (taken == 1)
-                {
-                    t1 = t;
-                    through1 = through;
-                }
-                taken++;
             }
         }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return hit;
+        int nearest = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        if (skip < 0 || nearest == 0 || nearest != skip)
+            break;
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return hit;
     hit.hit = true;
     hit.t = rayQueryGetIntersectionTEXT(q, true);
     // (a transparent surface met past the hit, before the hit was found: the product again, of those short of it)

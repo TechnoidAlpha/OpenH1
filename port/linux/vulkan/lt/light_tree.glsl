@@ -887,16 +887,26 @@ int tree_cosine_candidate(vec3 o, vec3 n, vec2 u, int receiver, out vec2 xi)
     vec3 d = normalize(t * disk.x + b * disk.y + n * sqrt(max(1.0 - dot(disk, disk), 0.0)));
     vec2 cone = vec2(pixel_wide(o), 0.0);
     rayQueryEXT q;
-    // (unbounded: the float's largest)
-    rayQueryInitializeEXT(q, scene, 0u, MASK_SHADOW, o, 0.0, d, uintBitsToFloat(0x7f7fffffu));
-    while (rayQueryProceedEXT(q))
+    // (unbounded: the float's largest. The objects' opaque geometry stops it in the hardware: where the nearest hit is
+    // the receiver's own, walked again in the scene's twin, as lt/indirect.glsl's trace is)
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        if ((candidate == 0 || candidate != receiver) && alpha_passes(q, d, cone))
-            rayQueryConfirmIntersectionEXT(q);
+        if (walk == 0u)
+            rayQueryInitializeEXT(q, scene, 0u, MASK_SHADOW, o, 0.0, d, uintBitsToFloat(0x7f7fffffu));
+        else
+            rayQueryInitializeEXT(q, scene_candidates, 0u, MASK_SHADOW, o, 0.0, d, uintBitsToFloat(0x7f7fffffu));
+        while (rayQueryProceedEXT(q))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            if ((candidate == 0 || candidate != receiver) && alpha_passes(q, d, cone))
+                rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return -1;
+        int nearest = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        if (nearest == 0 || nearest != receiver)
+            break;
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return -1;
     // (the structure's triangle, or an object's: its owner the instance's custom index)
     uint owner = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
