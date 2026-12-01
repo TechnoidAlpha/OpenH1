@@ -422,7 +422,8 @@ static void scan_library(const char *library)
 	posix_directory_close(directory);
 }
 
-#ifndef _WIN32
+/* (the Windows build's guest is built as Linux code with HALO_WINDOWS, not _WIN32: Windows's discovery is its own) */
+#if !defined(_WIN32) && !defined(HALO_WINDOWS)
 static int linux_root(char *path, const char *base, const char *suffix)
 {
 	int written;
@@ -473,7 +474,7 @@ static int libraries(char (*paths)[STEAM_WORKSHOP_PATH_SIZE], int maximum)
 
 	if (setting && setting[0])
 		snprintf(roots[root_count++], STEAM_WORKSHOP_PATH_SIZE, "%s", setting);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(HALO_WINDOWS)
 	{
 		const char *program_files[] = { getenv("ProgramFiles(x86)"), getenv("ProgramFiles") };
 
