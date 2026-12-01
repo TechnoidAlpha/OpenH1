@@ -567,7 +567,7 @@ vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 // the suns' direct light at a bounce's or a reflection's hit: ONE ray a sun, the narrow sun and the wide fill alike,
 // its direction in the sun's disk drawn by the ray's own salt. The same estimator as sun_real's (the unblocked
 // irradiance at the axis by the seen share of the cone), so the same expectation, with one sample of the share in
-// place of sun_real's minimum of SUN_NARROW_RAYS / SUN_WIDE_RAYS. That minimum is for what the eye sees directly,
+// place of the 2 + 8 rays sun_real once took (it takes one a sun now too). Those were for what the eye sees directly,
 // whose one sample is a pixel's; a hit's light is averaged after it (the bounce's several rays a block, its history
 // and the cache; a reflection's by the denoiser's specular history), so a 2 + 8 ray estimate of each hit's share
 // (about 40% of the pass's rays, ~/dev/rt2-unified-design.md section 1; 1.3 ms of a30's reflections on the iGPU)
