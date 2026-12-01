@@ -385,7 +385,7 @@ static struct
 	table), whether its reservoirs are this one's; the reservoirs the frame
 	before drew (lt.reservoirs' index, -1 none), which the re-shade shades */
 	int di_on, di_prepared, di_reservoirs_valid, di_reshade_reservoir;
-	VkShaderModule di_fragment, di_reservoir_fragment;
+	VkShaderModule di_fragment, di_reservoir_fragment, di_level_fragment, di_ris_fragment;
 	struct xgpu_vulkan_pipeline_description di_pass, di_reservoir_pass;
 	struct xgpu_vulkan_image *di_grid_image;
 	/* the denoisers' guides (HALO_LT_GUIDES, xgpu_vulkan_lt.h): on, the one
@@ -396,6 +396,9 @@ static struct
 	int guides_on, guide_view, guide_show;
 	struct xgpu_vulkan_image *guide_images[LT_MAIN_GUIDES], *guide_raw;
 	struct xgpu_vulkan_pipeline_description pass_guides, di_guides;
+	/* (the main draw with RIS, lt_pass_draw's choice; the level's light
+	sources' reservoirs) */
+	struct xgpu_vulkan_pipeline_description di_ris_pass, di_ris_guides, di_level_pass;
 	uint32_t guides_valid;
 	int32_t guide_corners[4];
 } lt = { -1 };
@@ -607,6 +610,11 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
 		/* (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR) */
 		{ "e1_di_reservoir.frag", lt_e1_di_reservoir_spirv, sizeof(lt_e1_di_reservoir_spirv) / sizeof(uint32_t) },
+		/* (the level's light sources' reservoirs alone; the main draw with
+		RIS: lt/di.glsl's LT_DI_LEVEL, LT_DI_RIS) */
+		{ "e1_di_reservoir_level.frag", lt_e1_di_reservoir_level_spirv,
+			sizeof(lt_e1_di_reservoir_level_spirv) / sizeof(uint32_t) },
+		{ "e1_di_ris.frag", lt_e1_di_ris_spirv, sizeof(lt_e1_di_ris_spirv) / sizeof(uint32_t) },
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
@@ -789,6 +797,15 @@ static int lt_shaders(void)
 	lt.di_reservoir_fragment = xgpu_vulkan_lt_kernel("e1_di_reservoir.frag");
 	lt.di_reservoir_pass = lt.pass;
 	lt.di_reservoir_pass.pixel_shader = lt.di_reservoir_fragment;
+	/* (the level's light sources' reservoirs (the left part) a kernel of
+	their own, without the dynamic lights' arrays; the main draw's RIS too,
+	which it draws only without reservoirs: lt/di.glsl's main) */
+	lt.di_level_fragment = xgpu_vulkan_lt_kernel("e1_di_reservoir_level.frag");
+	lt.di_level_pass = lt.pass;
+	lt.di_level_pass.pixel_shader = lt.di_level_fragment;
+	lt.di_ris_fragment = xgpu_vulkan_lt_kernel("e1_di_ris.frag");
+	lt.di_ris_pass = lt.pass;
+	lt.di_ris_pass.pixel_shader = lt.di_ris_fragment;
 	lt.di_prepared = 0;
 	/* (the main draws with the guide's extra output: the direct diffuse
 	light, xgpu_vulkan_lt.h's format) */
@@ -801,6 +818,8 @@ static int lt_shaders(void)
 	lt.pass_guides.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA16F;
 	lt.di_guides = lt.pass_guides;
 	lt.di_guides.pixel_shader = lt.di_fragment;
+	lt.di_ris_guides = lt.pass_guides;
+	lt.di_ris_guides.pixel_shader = lt.di_ris_fragment;
 	/* (the lighting at a reduced resolution, lt_scaled: the inputs and
 	guides shrunk, two outputs; the light upsampled) */
 	memset(&lt.scale_down, 0, sizeof(lt.scale_down));
@@ -2274,6 +2293,12 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	int stage;
 
 	memset(&draw, 0, sizeof(draw));
+	/* (the unified light's main draw with neither this frame's reservoirs
+	nor the re-shade's kept ones draws RIS itself: e1_di_ris.frag, lt/di.glsl's
+	main, whose own test this is) */
+	if ((pass == &lt.di_pass || pass == &lt.di_guides) && !(((params->control[3] & LT_GRADIENT) == 0 &&
+		(params->di[0] & LT_DI_REUSE)) || ((params->control[3] & LT_GRADIENT) && (params->di[0] & LT_DI_KEPT))))
+		pass = pass == &lt.di_pass ? &lt.di_ris_pass : &lt.di_ris_guides;
 	/* (made now and waited for where it is not yet, as the compose's: the
 	frame's light is never left out for a pipeline still compiling, which
 	left the compose without it; prepared as the map loads,
@@ -3253,7 +3278,7 @@ static int lt_mode_drawn(void)
 /* whether the unified direct light draws (the default; HALO_LT_DI=old off) */
 static int lt_di_drawn(void)
 {
-	return lt.di_on && lt.di_fragment && lt.di_reservoir_fragment;
+	return lt.di_on && lt.di_fragment && lt.di_reservoir_fragment && lt.di_level_fragment && lt.di_ris_fragment;
 }
 
 /* the indirect light's fold (ours the denoiser: the bounce counted in its
@@ -3412,6 +3437,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	{
 		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
 		(void)xgpu_vulkan_pipeline_prepare(&lt.di_reservoir_pass);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_level_pass);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_ris_pass);
 		lt.di_prepared = 1;
 	}
 	di = lt_di_drawn() && lt_di_frame(&params, light, pass, inputs);
@@ -3533,7 +3560,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					third[1] = rectangle[1];
 					third[2] = rectangle[2] + 2 * (int32_t)size->width;
 					third[3] = rectangle[3];
-					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_reservoir_pass, inputs, history,
+					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_level_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_reservoir_pass, inputs, history,
 						lt.previous, lt.guides, before);

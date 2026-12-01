@@ -65,6 +65,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)
            ("lt_e1_di_reservoir_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR"]),
+           # (the level's light sources' reservoirs alone; the main draw with RIS: lt/di.glsl's LT_DI_LEVEL, LT_DI_RIS)
+           ("lt_e1_di_reservoir_level_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL"]),
+           ("lt_e1_di_ris_spirv", "e1.frag", ["LT_DI", "LT_DI_RIS"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
            # (the material pass's targets at the lighting's pixels: lt_scaled)
@@ -90,7 +93,10 @@ def kernel_name(source: str, defines=()) -> str:
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}.frag")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
-        return source.replace(".frag", "_di_reservoir.frag" if "LT_DI_RESERVOIR" in defines else "_di.frag")
+        if "LT_DI_RESERVOIR" in defines:
+            return source.replace(".frag", "_di_reservoir_level.frag" if "LT_DI_LEVEL" in defines else
+                                  "_di_reservoir.frag")
+        return source.replace(".frag", "_di_ris.frag" if "LT_DI_RIS" in defines else "_di.frag")
     if "MODEL" in defines:
         return source.replace(".frag", "_model.frag")
     if "MATERIAL" in defines:

@@ -1510,7 +1510,12 @@ vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout u
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the rest
+    // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the level's
+    // light sources' (the left part) one more, e1_di_reservoir_level.frag (LT_DI_LEVEL: its kind a constant, so the
+    // dynamic lights' arrays and walk are not its registers and local memory: 128 registers and 144 bytes, not 168
+    // and 368, on a 4090); the main draw without RIS, e1_di.frag (its RIS, di_sample's, the kernel's most registers:
+    // 255, else 168), and with it e1_di_ris.frag (LT_DI_RIS), which xgpu_vulkan_lt.c's lt_pass_draw takes for a main
+    // draw with neither this frame's reservoirs (DI_REUSE) nor the re-shade's kept ones (DI_KEPT); the rest
     // e1_di.frag (xgpu_vulkan_lt.c's di_reservoir_pass): reservoir a constant in each, so neither holds the other's
     // code (the driver's registers and local memory are a kernel's whole code's most: the reservoirs' draw took the
     // spatial reuse's and the shading's, ~/dev/rt2-speed-architecture.md)
@@ -1528,12 +1533,17 @@ void main()
         pixel = lt_gradient_pixel_in(pixel, pass.history.y);
     // (the reservoirs' halves: the left the level's light sources', the right the dynamic lights', at the
     // pixel a window's width to the left)
+#ifdef LT_DI_LEVEL
+    int half_width = textureSize(inputs, 0).x;
+    const int kind = 0;
+#else
     int half_width = textureSize(inputs, 0).x, kind = 0;
     if (reservoir && pixel.x >= half_width)
     {
         kind = pixel.x >= 2 * half_width ? 2 : 1;
         pixel.x -= kind * half_width;
     }
+#endif
     uvec4 words = texelFetch(inputs, pixel, 0);
     vec3 n = unfold(unpackSnorm2x16(words.x));
     vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
@@ -1604,8 +1614,13 @@ void main()
         {
             // (the pixel's own reservoir where it was drawn already (reuse, or the re-shade's kept one); else RIS
             // alone (and in the reservoirs' draw, the temporal reuse), drawn here)
+#if defined(LT_DI_RESERVOIR) || defined(LT_DI_RIS)
             DiReservoir r = own ? di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0)) :
                 di_sample(pixel, p, n, shaded, receiver, words.w, reservoir && reuse, k);
+#else
+            // (own here: a draw that is not is e1_di_ris.frag's)
+            DiReservoir r = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+#endif
             if (reservoir)
             {
                 result = di_write(r);
