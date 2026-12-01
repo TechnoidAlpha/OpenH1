@@ -36,8 +36,9 @@
 // lights nothing (its intensity 0). The tree's words: TREE_HEADER (the count N, 0, 0, the padded count P, the
 // list's word), P pairs of words no longer used (the layout kept), then N leaves of 16 words (0-2 the box's low
 // corner, 3 the power, 4-6 its high corner, 8-10 its lit side's normal, 12 its emitter (the list's, its own index),
-// 13 1 where it is dark (tree_dark), 15 its shader's intensity over its pattern's mean, or a glow's kept emission), the material table, N words no
-// longer used, then the power table (tree_sums_base).
+// 13 1 where it is dark (tree_dark), 7, 11 and 14 its radiance (its material's emission over its own footprint by
+// its shader's intensity, which the samples read: tree_light)), the material table, N words no longer used, then the
+// power table (tree_sums_base).
 //
 // Sampling (tree_pick, lt/di.glsl's level light sources' candidates): a leaf by its power (the power table), a point
 // of its triangle by the solid angle it fills (tree_leaf_draw); its light (tree_light) its material's emission there,
@@ -310,8 +311,22 @@ int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
     if (!(total > 0.0))
         return -1;
     float x = u * total;
-    // (from the bucket's first leaf to the first whose sum passes x: the guide only says where to begin)
-    uint i = min(ltree.words[base + 2u * padded + min(uint(u * float(padded)), padded - 1u)], n - 1u);
+    // (the first leaf whose sum passes x: between the bucket's first leaf and the next bucket's, by halves (a run of
+    // leaves of no power, a dark object's triangles, may lie between them); then checked against the sums
+    // themselves, so the guide only says where to look)
+    uint j = min(uint(u * float(padded)), padded - 1u), guide = base + 2u * padded;
+    uint low = min(ltree.words[guide + j], n - 1u), high = j + 1u < padded ? min(ltree.words[guide + j + 1u], n - 1u) :
+        n - 1u;
+    high = max(high, low);
+    while (low < high)
+    {
+        uint middle = (low + high) >> 1;
+        if (tree_word_float(sums + middle) <= x)
+            low = middle + 1u;
+        else
+            high = middle;
+    }
+    uint i = low;
     while (i > 0u && tree_word_float(sums + i - 1u) > x)
         i--;
     while (i < n - 1u && tree_word_float(sums + i) <= x)
@@ -607,26 +622,11 @@ bool tree_entry_glow(uint entry)
     return table.words[entry + 14u] != 0u;
 }
 
-// a glow leaf's emission, kept in its word 15 by TREE_LEAVES (tree_leaf) for the samples that draw it: the glow's
-// draw is run once a leaf a frame, at the triangle's middle over its own footprint, which is where and how a sample of
-// the leaf reads it (tree_light), never once a sample, so the passes that sample the tree hold none of its code. Its
-// display value (0 to 1, glow_run's, before the ^2.2) 10 bits a channel: finer than the 8 bits a channel of the
-// framebuffer the game's draw lands in
-uint tree_glow_pack(vec3 emission)
-{
-    uvec3 c = uvec3(clamp(pow(max(emission, vec3(0.0)), vec3(1.0 / 2.2)), 0.0, 1.0) * 1023.0 + 0.5);
-    return c.r | (c.g << 10) | (c.b << 20);
-}
-
-vec3 tree_glow_unpack(uint word)
-{
-    return pow(vec3(uvec3(word, word >> 10, word >> 20) & 1023u) / 1023.0, vec3(2.2));
-}
-
 // an entry's material at base coordinates st (the mesh's) over the footprint dx, dy: an environment shader's (the
 // structure's), or a model's with its object's colours this frame (lt/material.glsl's instance_colours at
 // pass.owners.z, the scene's copy; material_model). Never a glow's (tree_entry_glow): its draw is run by the leaves
-// alone (tree_emitter_emission's tree_glow), its samples read what they kept (tree_glow_unpack). A model's glow has no
+// alone (tree_emitter_emission's tree_glow). Evaluated by the leaves alone, once a leaf a frame: the samples read the
+// leaf's kept radiance (tree_light). A model's glow has no
 // radiosity power: its radiance is what it shows, its emission as drawn (the content is display-referred and the
 // pass's unit 1 is display white, so what the camera sees of the glow is its radiance: its intensity 1,
 // tree_material's)
@@ -669,7 +669,6 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     vec3 corner[3];
     for (int k = 0; k < 3; k++)
         corner[k] = tree_entry_corner(entry, k);
-    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u];
     float s = sqrt(xi.x), b1 = s * (1.0 - xi.y), b2 = s * xi.y;
     vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0], q = corner[0] + e1 * b1 + e2 * b2;
     vec3 to = q - p;
@@ -680,41 +679,15 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     float emitting = dot(normal, -l), lit = dot(shaded, l);
     if (emitting <= 0.0 || lit <= 0.0 || dot(n, l) <= 0.0)
         return vec3(0.0);
-    uint record = mesh << 2, attributes = table.words[record + 1u], corners = table.words[record] + primitive * 3u;
-    vec2 uv[3];
-    for (int k = 0; k < 3; k++)
-    {
-        uint first = attributes + table.words[corners + uint(k)] * 6u;
-        uv[k] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-    }
-    vec2 st = (uv[0] + uv[1] + uv[2]) / 3.0;
-    // (the emitter's maps at the footprint the sample stands for: a point of a leaf drawn by the tree stands for its
+    // (its radiance: the leaf's, kept by TREE_LEAVES (tree_leaf: its words 7, 11 and 14), its material's emission at
+    // the triangle's own footprint by its shader's intensity. A point of a leaf drawn by the tree stands for its
     // whole triangle (its chance is the leaf's), so its radiance is the maps' at the triangle's own footprint, their
     // mean over it: the same rule as a ray's cone (lt/material.glsl), the energy the triangle sends kept exactly (a
-    // map's levels keep its mean), without the variance of a pattern's bright texels met by one point in many)
-    vec2 dx = uv[1] - uv[0], dy = uv[2] - uv[0];
-    vec3 emission;
-    float intensity;
-    if (tree_entry_glow(entry))
-    {
-        // (a glow's: its leaf's kept emission (tree_glow_pack), at its intensity 1 (tree_material's); 0 where its
-        // instance had no glow)
-        emission = tree_glow_unpack(ltree.words[at + 15u]);
-        intensity = 1.0;
-    }
-    else
-    {
-        float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
-        mat3 frame = mat3(vec3(1.0 + sz * normal.x * normal.x * fa, sz * fc, -sz * normal.x),
-            vec3(fc, sz + normal.y * normal.y * fa, -normal.y), normal);
-        Material m = tree_entry_material(entry, st, dx, dy, frame, l);
-        // (its pattern by its shader's intensity over the pattern's mean: the leaf's word 15, tree_leaf's)
-        intensity = tree_word_float(at + 15u);
-        if (!m.known)
-            return vec3(0.0);
-        emission = m.emission;
-    }
-    if (!(intensity > 0.0))
+    // map's levels keep its mean), without the variance of a pattern's bright texels met by one point in many. That
+    // evaluation is the same for every sample of the leaf (an emission does not depend on the view), so it is made
+    // once a leaf a frame, as the leaf's power is, never once a sample)
+    vec3 radiance = vec3(tree_word_float(at + 7u), tree_word_float(at + 11u), tree_word_float(at + 14u));
+    if (all(equal(radiance, vec3(0.0))))
         return vec3(0.0);
     // (ending at the sampled point itself, moved off the emitter's surface by its position's floating-point error
     // only (offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
@@ -727,7 +700,7 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     // (the receiver's cosine and 1 / d^2 over its footprint, the bump's shading by its cosine's share: no floor)
     float wide = di_hit_wide > 0.0 ? di_hit_wide : pixel_wide(p);
     float geometry = area_geometry(p, n, q, l, d2, wide) * lit / dot(n, l);
-    return emission * (intensity * emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
+    return radiance * (emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
 }
 
 // ---------- the cosine ray's candidate (lt/di.glsl's di_ris: one technique more beside the tree's and the groups')
@@ -891,7 +864,9 @@ int tree_cosine_candidate(vec3 o, vec3 n, vec2 u, int receiver, out vec2 xi)
     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
     float s = bary.x + bary.y;
     xi = vec2(s * s, s > 0.0 ? bary.y / s : 0.0);
-    return emitter < int(tree_built_count()) ? emitter : -1;
+    // (a leaf of power 0 has no light: dark, not here, no intensity, or its emission 0 where its samples read it,
+    // tree_leaf's; its target would be 0, so it is no candidate, and its material is never evaluated)
+    return emitter < int(tree_built_count()) && tree_word_float(tree_at(uint(emitter)) + 3u) > 0.0 ? emitter : -1;
 }
 
 // how many of count candidates the tree's leaves take beside the rule's groups (their total groups_power, the
@@ -1115,6 +1090,10 @@ void tree_leaf(uint i)
     if (ltree.words[at + 13u] == 1u)
     {
         tree_set(at + 3u, 0.0);
+        tree_set3(at + 4u, vec3(0.0));
+        tree_set(at + 7u, 0.0);
+        tree_set(at + 11u, 0.0);
+        tree_set(at + 14u, 0.0);
         ltree.words[at + 12u] = emitter;
         return;
     }
@@ -1135,16 +1114,14 @@ void tree_leaf(uint i)
     tree_set3(at, min(a, min(b, c)));
     tree_set(at + 3u, power);
     tree_set3(at + 4u, max(a, max(b, c)));
-    tree_set(at + 7u, 0.0);
     tree_set3(at + 8u, normal);
-    tree_set(at + 11u, 0.5 * TREE_PI);
     ltree.words[at + 12u] = emitter;
-    // (a leaf's word 15: its shader's intensity over its pattern's mean; a
-    // glow's, whose intensity is 1, its emission for the samples (tree_glow_pack, tree_light))
-    if (tree_entry_glow(tree_list() + 8u + emitter * TREE_EMITTER_WORDS))
-        ltree.words[at + 15u] = tree_glow_pack(m.known ? m.emission : vec3(0.0));
-    else
-        tree_set(at + 15u, intensity);
+    // (its radiance for the samples (tree_light): words 7, 11 and 14; a glow's its emission at its intensity 1)
+    bool glow = tree_entry_glow(tree_list() + 8u + emitter * TREE_EMITTER_WORDS);
+    vec3 radiance = m.known && intensity > 0.0 ? m.emission * (glow ? 1.0 : intensity) : vec3(0.0);
+    tree_set(at + 7u, radiance.r);
+    tree_set(at + 11u, radiance.g);
+    tree_set(at + 14u, radiance.b);
 }
 
 // TREE_SCAN's item i, step s (indirect[3].w): the sum of leaf i's power and the ones before it within 2^(s + 1),
