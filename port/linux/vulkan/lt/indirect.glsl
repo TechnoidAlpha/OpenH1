@@ -27,13 +27,13 @@
 // SPEC_FINAL: the light the surfaces read's right half (xgpu_spirv.c's lt_reflection_texel): the specular
 //   radiance and the hits' share.
 // GRID (over the light grid's cells: xgpu.h's XGPU_LT_GRID_*, a texel a cell, the slices one above the other): the
-//   light at a point of the cell (jittered in it each frame) as the irradiance E(n) and E(-n) of the two faces of a
-//   plane there, n spread evenly over the sphere frame by frame: each face's direct light (hit_direct: the unified
-//   list, the suns), and one face's (the two in turn, frame by frame) indirect light: one cosine ray, as the bounce
-//   takes it (hit_path: the hit's albedo times its direct light and the live cache's light there; the dome where
-//   it leaves the scene; never the lightmap). E's moments over n are what the cell keeps: e0 = mean E (a particle's light, a
-//   medium's in-scattering: the pair's mean), e1 = 3 mean(lum(E) n) (E(n) ~ e0 + e1 . n, its first-order fit: 3/2
-//   the pair's difference along n). Counted like the bounce's
+//   light at a point of the cell (jittered in it each frame) as the irradiance E(n) of one face of a plane there, n
+//   spread evenly over the sphere frame by frame: its direct light (hit_direct: the unified list, the suns, sampled
+//   once) and the indirect light on n's face or -n's (in turn, frame by frame): the radiance cache's at the point
+//   where the cache holds the point's cell, else one cosine ray ending at its hit's light from the cache (hit_path;
+//   the dome where it leaves the scene; never the lightmap). E's moments over n are what the cell keeps: e0 = mean E
+//   (a particle's light, a medium's in-scattering), e1 = 3 mean(lum(E) n) (E(n) ~ e0 + e1 . n, its first-order fit),
+//   one sample of each a frame. Counted like the bounce's
 //   history (1/n up to indirect[3].w frames) where the cell's point was in the grid the frame before (the previous
 //   camera's cell). A point behind the surface the pre-pass drew at its pixel is moved onto it (in front, by the
 //   ray's lift): what is drawn there lies on that surface or before it, never inside the wall. A cell wholly behind
@@ -2024,12 +2024,9 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
         if ((words.y & INPUT_PRESENT) != 0u && reach > drawn)
             p = eye + ray / length(ray) * max(drawn - ray_lift(eye + ray / length(ray) * drawn), 0.0);
     }
-    // (the two faces of a plane there, n and -n, n spread evenly over the sphere frame by frame (a Fibonacci
-    // sphere's point by the frame, turned by the cell's own offset): each face's direct light and its indirect light
-    // as a bounce's hit has it (the radiance cache's there, else one cosine ray's path). The pair's mean is the
-    // light of either side alike (e0's estimate: half the sphere each, never a face turned from all the light), their
-    // difference along n e1's; one strong light gives every pair its light, where one face alone missed it half the
-    // time)
+    // (one face of a plane there, n spread evenly over the sphere frame by frame (a Fibonacci sphere's point by the
+    // frame, turned by the cell's own offset): E(n) at a uniform n is an unbiased sample of e0 = mean over n of E(n),
+    // and 3 lum(E(n)) n one of e1 = 3 mean(lum(E) n); the frames' history averages the faces)
     float index = mod(pass.history.y, 64.0) + 0.5, turn = random(h);
     float cz = 1.0 - 2.0 * fract(index / 64.0 + turn), phi = 2.3999632 * index + 6.2831853 * random(h);
     vec3 n = vec3(sqrt(max(1.0 - cz * cz, 0.0)) * vec2(cos(phi), sin(phi)), cz);
@@ -2043,34 +2040,40 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     here.through = vec3(1.0);
     here.owner = -1;
     here.n = here.shaded = n;
-    // (the indirect light, smooth over the sphere, one face's a frame, the faces in turn: its mean over every
-    // normal the same, half the paths)
+    // (the indirect light, smooth over the sphere, on n's face one frame and -n's the next: its mean over every
+    // normal the same)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
-    // (the front's direct light, the back's, then the side's indirect light: the light reaching the point on that
-    // face, one cosine ray's sample, as the bounce takes it: what the ray meets, its albedo times its direct light and
-    // its indirect light (the live radiance cache's, the one place it is read), the dome where it leaves the scene;
-    // the lightmap is no light here (an offline reference only). The three through hit_path's one loop: given the
-    // point's face for the first two, traced from it (a point's cone: no width where it leaves, one cosine sample's
-    // share of the hemisphere) for the third)
-    vec3 front, back, indirect;
+    // (the face's direct light, its lights sampled once (hit_path's given vertex: hit_direct), then the side's
+    // indirect light: the radiance cache's at the point where the cache holds the point's own cell (its coverage, the
+    // cache's own rule: lt/indirect_cache.glsl's lookups; a point on or near a surface), else one cosine ray from it
+    // (a point's cone: no width where it leaves, one cosine sample's share of the hemisphere), which ends at what it
+    // meets: its albedo times its whole light from the cache (hit_path's hit_cached), the dome where it leaves the
+    // scene. No path beyond that hit and no light sampled there: the cache holds them (~/dev/rt2-speed-architecture.md).
+    // The lightmap is no light here (an offline reference only). The two through hit_path's one call)
+    vec3 front = vec3(0.0), indirect = vec3(0.0);
     bool escaped = false;
-    for (int face = 0; face < 3; face++)
+    float coverage = 0.0;
+    bool held = false;
+    vec3 cached = (pass.control.w & CACHE_ON) != 0 ? cache_query(p, side, coverage, held) : vec3(0.0);
+    bool known = held && (coverage >= 1.0 || random(h) < coverage);
+    for (int face = 0; face < 2; face++)
     {
-        here.n = here.shaded = face == 1 ? -n : face == 0 ? n : side;
+        if (face == 1 && known)
+        {
+            indirect = cached;
+            break;
+        }
         vec3 d = vec3(0.0);
         vec2 cone = vec2(0.0);
-        if (face == 2)
+        if (face == 1)
         {
             d = cosine_direction(side, vec2(random(h), random(h)));
             cone = vec2(0.0, lobe_spread(max(dot(d, side), 0.0) / 3.14159265, 1.0));
         }
         Hit at = here;
-        vec3 got = hit_path(p, d, SUN_REACH, -1, MASK_SHADOW, cone, face < 2, texel, face == 0 ? 31.0 : 33.0, h,
-            at);
+        vec3 got = hit_path(p, d, SUN_REACH, -1, MASK_SHADOW, cone, face == 0, texel, face == 0 ? 31.0 : 33.0, h, at);
         if (face == 0)
             front = got;
-        else if (face == 1)
-            back = got;
         else
         {
             indirect = got;
@@ -2079,17 +2082,15 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     }
     if (any(isnan(front)) || any(isinf(front)))
         front = vec3(0.0);
-    if (any(isnan(back)) || any(isinf(back)))
-        back = vec3(0.0);
     if (any(isnan(indirect)) || any(isinf(indirect)))
         indirect = vec3(0.0);
-    vec3 e = 0.5 * (front + back) + indirect;
-    vec3 e1 = 1.5 * (luminance_of(front) - luminance_of(back)) * n + 3.0 * luminance_of(indirect) * side;
+    vec3 e = front + indirect;
+    vec3 e1 = 3.0 * luminance_of(front) * n + 3.0 * luminance_of(indirect) * side;
     // (the light the fog's colour is relative to, lt/fog.glsl's fog_step_scatter: the same quantity as its reference
     // e0_sky, the lights' own (the direct light: the suns and the fill, each by its visibility here, and the lamps)
     // and the dome's where the indirect ray leaves the scene, never the bounce (the tag's lit colour already holds all
     // that open air receives); its luminance)
-    float sky = luminance_of(0.5 * (front + back) + (escaped ? indirect : vec3(0.0)));
+    float sky = luminance_of(front + (escaped ? indirect : vec3(0.0)));
     // (the frame before's cell of this point: the previous camera's)
     vec3 mean0 = vec3(0.0), mean1 = vec3(0.0);
     float count = 0.0, mean_sky = 0.0;
