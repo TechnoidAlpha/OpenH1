@@ -3,7 +3,8 @@
 // xgpu_vulkan_rt_light_tree), made by the indirect kernel's TREE draws (xgpu_vulkan_lt_indirect.c's
 // indirect_light_tree), a texel an item:
 //
-// - TREE_HEAD (once a set of emitters): the header; leaf i is the list's emitter i;
+// - TREE_HEAD (once a set of emitters): the header, and each leaf's mark where its emitter is dark (tree_dark); leaf
+//   i is the list's emitter i;
 // - TREE_MATERIALS (every frame, before the leaves): each emitting shader's normalization (its list's triangles of
 //   one material together, xgpu_vulkan_rt_emitters' ranges): sum A lum(I) over sum A lum(E) of its triangles that
 //   have an intensity, kept in the tree's material table (TREE_MATERIAL_TABLE + material);
@@ -35,7 +36,7 @@
 // lights nothing (its intensity 0). The tree's words: TREE_HEADER (the count N, 0, 0, the padded count P, the
 // list's word), P pairs of words no longer used (the layout kept), then N leaves of 16 words (0-2 the box's low
 // corner, 3 the power, 4-6 its high corner, 8-10 its lit side's normal, 12 its emitter (the list's, its own index),
-// 15 its shader's intensity over its pattern's mean, or a glow's kept emission), the material table, N words no
+// 13 1 where it is dark (tree_dark), 15 its shader's intensity over its pattern's mean, or a glow's kept emission), the material table, N words no
 // longer used, then the power table (tree_sums_base).
 //
 // Sampling (tree_pick, lt/di.glsl's level light sources' candidates): a leaf by its power (the power table), a point
@@ -970,8 +971,43 @@ vec3 tree_corner(uint emitter, int k)
 }
 
 // TREE_HEAD's item 0: the header (leaf i the list's emitter i)
+// whether an emitter sends no light whatever its object's colours: an object's model material whose
+// self-illumination mask (the multipurpose map's green, material_model's r0) is 0 at the evaluation every sample of
+// its leaf reads (tree_light's and tree_leaf's: the triangle's middle over its own footprint), its emission base x
+// mask x colour x tint x detail then 0, and no light-free offset (the double-biased add's after the reflection,
+// 2 detail - 1, which no mask scales). Its samples' light is 0 (the tree's and the cosine ray's: tree_light), so
+// its leaf's power is 0 every frame without its evaluation (TREE_HEAD marks it once a set: most of a lamp-bearing
+// model's triangles)
+bool tree_dark(uint emitter)
+{
+    uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
+    if (tree_entry_slot(entry) == TREE_NONE || tree_entry_glow(entry))
+        return false;
+    uint material = table.words[entry + 11u], bits = table.words[HIT_EVALS + material * 32u + 1u];
+    if ((bits & 15u) != EVAL_CLASS_MODEL ||
+        ((bits & EVAL_DETAIL_AFTER_REFLECTION) != 0u && ((bits >> 6) & 3u) == 2u))
+        return false;
+    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u];
+    uint record = mesh << 2, attributes = table.words[record + 1u], corners = table.words[record] + primitive * 3u;
+    vec2 uv[3];
+    for (int k = 0; k < 3; k++)
+    {
+        uint first = attributes + table.words[corners + uint(k)] * 6u;
+        uv[k] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+    }
+    // (its colours white: the mask's zero is the colours' every product's)
+    Material m = material_model(material, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0], mat3(1.0),
+        vec3(0.0, 0.0, -1.0), vec3(1.0), vec3(1.0));
+    return m.known && all(equal(m.emission, vec3(0.0)));
+}
+
+// TREE_HEAD's item i (once a set of emitters): leaf i's mark, 1 where it is dark (tree_dark: word 13); item 0 the
+// header too
 void tree_head(uint i)
 {
+    if (i >= tree_count())
+        return;
+    ltree.words[tree_node(i) + 13u] = tree_dark(i) ? 1u : 0u;
     if (i != 0u)
         return;
     ltree.words[0] = tree_count();
@@ -1074,7 +1110,14 @@ void tree_leaf(uint i)
 {
     if (i >= ltree.words[0])
         return;
-    uint emitter = i;
+    uint emitter = i, at = tree_node(i);
+    // (a dark leaf's: no light, so no evaluation)
+    if (ltree.words[at + 13u] == 1u)
+    {
+        tree_set(at + 3u, 0.0);
+        ltree.words[at + 12u] = emitter;
+        return;
+    }
     uint material = table.words[tree_list() + 8u + emitter * TREE_EMITTER_WORDS + 11u];
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
     float twice;
@@ -1089,7 +1132,6 @@ void tree_leaf(uint i)
     // detail's biased offset), and a leaf never drawn would lose that light)
     float power = m.known && intensity > 0.0 && any(notEqual(m.emission, vec3(0.0))) ?
         max(TREE_PI * 0.5 * twice * luminance_of(m.emission) * intensity, 1.0e-6 * twice) : 0.0;
-    uint at = tree_node(i);
     tree_set3(at, min(a, min(b, c)));
     tree_set(at + 3u, power);
     tree_set3(at + 4u, max(a, max(b, c)));
@@ -1097,7 +1139,6 @@ void tree_leaf(uint i)
     tree_set3(at + 8u, normal);
     tree_set(at + 11u, 0.5 * TREE_PI);
     ltree.words[at + 12u] = emitter;
-    ltree.words[at + 13u] = TREE_NONE;
     // (a leaf's word 15: its shader's intensity over its pattern's mean; a
     // glow's, whose intensity is 1, its emission for the samples (tree_glow_pack, tree_light))
     if (tree_entry_glow(tree_list() + 8u + emitter * TREE_EMITTER_WORDS))

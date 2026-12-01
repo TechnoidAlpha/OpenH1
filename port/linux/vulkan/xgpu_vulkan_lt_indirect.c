@@ -891,7 +891,7 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	if (generation != indirect.tree_generation || indirect.tree_kernels != xgpu_vulkan_lt_kernels_generation() ||
 		bytes > indirect.tree_bytes)
 	{
-		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_HEAD, 0, list, padded, 0, 1);
+		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_HEAD, 0, list, padded, 0, count);
 		indirect.tree_generation = generation;
 		indirect.tree_kernels = xgpu_vulkan_lt_kernels_generation();
 		indirect.tree_bytes = bytes > indirect.tree_bytes ? bytes : indirect.tree_bytes;
