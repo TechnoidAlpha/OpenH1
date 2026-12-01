@@ -231,6 +231,11 @@ struct host_render_replay_platform
 	the next frame's pre-pass; 0 asks nothing. Returns whether one is still
 	asked (2) and whether one is kept (1) */
 	int (*lt_checkpoint)(int what);
+	/* Debug (NULL: none): the light pass's work in the last whole frame it
+	played (its draws' kernels, targets, rectangles and control words, a
+	line each): rt_frames's "work", which a reload must leave as a fresh
+	start has it (tools/rt2_reload_check.py) */
+	const char *(*lt_work)(void);
 	/* NULL: none. The light pass's denoiser, as the device was made: "rr"
 	(NVIDIA DLSS Ray Reconstruction) or "ours: <why>". Said at the start;
 	the replay refuses to start (exit 6) on another than the recording's:

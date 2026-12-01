@@ -252,6 +252,7 @@ static const struct host_render_replay_platform vulkan_platform =
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,
 	.lt_checkpoint = vulkan_lt_checkpoint,
+	.lt_work = xgpu_vulkan_lt_work,
 	.denoiser = xgpu_vulkan_dlss_lt_denoiser,
 	/* (debug: the light list built again by the light-list unit) */
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,

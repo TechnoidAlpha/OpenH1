@@ -176,6 +176,10 @@ int xgpu_vulkan_lt_checkpoint_pending(void);
 int xgpu_vulkan_lt_checkpoint_valid(void);
 /* (the stream's, at each frame's pre-pass: what was asked done) */
 void xgpu_vulkan_lt_checkpoint_service(void);
+/* debug: the last whole frame's light-pass work (xgpu_vulkan_lt_work_note's
+list, one draw a line), "" none: a reload must leave a replay drawing what a
+fresh start draws, draw for draw */
+const char *xgpu_vulkan_lt_work(void);
 /* ---------- the denoisers' guides (HALO_LT_GUIDES=1, or a guide view)
 
 One set of buffers that any denoiser reads (DLSS Ray Reconstruction, the
