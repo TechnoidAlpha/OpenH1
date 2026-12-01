@@ -505,6 +505,28 @@ static void effect_programs(void)
 	}
 }
 
+/* the level's water's refraction with the ray-traced lighting: the
+reflection pass's stages, the screen read where the eye's ray bent by the
+ripples meets under the surface (xgpu_spirv.c's water_refraction) */
+static void refraction_programs(void)
+{
+	struct xgpu_pixel_program program;
+	struct xgpu_spirv_options options;
+	struct xgpu_spirv_module module;
+
+	synthetic_base(&program);
+	synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+	synthetic_stage(&program, 1, XGPU_TEXTURE_DOT_PRODUCT, _xgpu_sampler_none);
+	synthetic_stage(&program, 2, XGPU_TEXTURE_DOT_PRODUCT, _xgpu_sampler_none);
+	synthetic_stage(&program, 3, XGPU_TEXTURE_DOT_REFLECT_SPECULAR, _xgpu_sampler_cube);
+	program.rt_reflection = XGPU_RT_REFLECTION_REFRACTION;
+	memset(&options, 0, sizeof(options));
+	options.input_samples = 1;
+	options.light_transport = TRUE;
+	emit("lt-water-refraction", "the ray-traced lighting's water refraction", xgpu_spirv_pixel_shader(&program, &options,
+		&module), &module);
+}
+
 /* anti-aliasing's passes: their vertex shader, FXAA and SMAA's three (as
 tools/vulkan_post_shaders.py checked them, made again here with the rest) */
 /* display.hdr's tags (xgpu_hdr.h), as the front end gives them
@@ -698,6 +720,7 @@ int main(int argc, char **argv)
 	synthetic_vertex_programs(synthetic_vertex);
 	halo_programs();
 	effect_programs();
+	refraction_programs();
 	hdr_programs();
 	post_programs();
 	fclose(index_file);

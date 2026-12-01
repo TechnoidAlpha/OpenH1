@@ -103,6 +103,9 @@ struct xgpu_vulkan_effects_view
 	/* the world point (homogeneous) at a pixel (gl_FragCoord's x and y) and
 	depth (the depth buffer's): columns */
 	float unproject[4][4];
+	/* and its inverse: a world point's pixel (x, y), depth and w, all times
+	w: rows */
+	float project[4][4];
 	/* the view's eye in the world (w 1) */
 	float eye[4];
 };

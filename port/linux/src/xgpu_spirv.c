@@ -50,7 +50,7 @@ enum
 	OP_CONVERT_F_TO_S = 110, OP_CONVERT_S_TO_F = 111, OP_BITCAST = 124,
 	OP_F_NEGATE = 127, OP_I_ADD = 128, OP_F_ADD = 129, OP_I_SUB = 130, OP_F_SUB = 131, OP_I_MUL = 132, OP_F_MUL = 133,
 	OP_F_DIV = 136, OP_VECTOR_TIMES_SCALAR = 142, OP_DOT = 148,
-	OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_LOGICAL_NOT = 168, OP_SELECT = 169,
+	OP_LOGICAL_NOT_EQUAL = 165, OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_LOGICAL_NOT = 168, OP_SELECT = 169,
 	OP_I_EQUAL = 170, OP_I_NOT_EQUAL = 171, OP_S_LESS_THAN = 177,
 	OP_F_ORD_EQUAL = 180, OP_F_UNORD_NOT_EQUAL = 183, OP_F_ORD_LESS_THAN = 184, OP_F_ORD_GREATER_THAN = 186,
 	OP_F_ORD_LESS_THAN_EQUAL = 188, OP_F_ORD_GREATER_THAN_EQUAL = 190,
@@ -75,7 +75,7 @@ enum
 {
 	GLSL_F_ABS = 4, GLSL_F_SIGN = 6, GLSL_ACOS = 17, GLSL_ATAN = 18, GLSL_ATAN2 = 25, GLSL_FLOOR = 8, GLSL_FRACT = 10, GLSL_SIN = 13, GLSL_COS = 14, GLSL_POW = 26, GLSL_EXP = 27, GLSL_EXP2 = 29,
 	GLSL_LOG2 = 30, GLSL_SQRT = 31, GLSL_INVERSE_SQRT = 32, GLSL_F_MIN = 37, GLSL_F_MAX = 40, GLSL_F_CLAMP = 43,
-	GLSL_U_MIN = 38, GLSL_S_MIN = 39, GLSL_S_MAX = 42, GLSL_S_CLAMP = 45, GLSL_F_MIX = 46, GLSL_SMOOTH_STEP = 49, GLSL_LENGTH = 66, GLSL_CROSS = 68, GLSL_NORMALIZE = 69, GLSL_FIND_I_LSB = 73,
+	GLSL_U_MIN = 38, GLSL_S_MIN = 39, GLSL_S_MAX = 42, GLSL_S_CLAMP = 45, GLSL_F_MIX = 46, GLSL_SMOOTH_STEP = 49, GLSL_LENGTH = 66, GLSL_CROSS = 68, GLSL_NORMALIZE = 69, GLSL_REFRACT = 72, GLSL_FIND_I_LSB = 73,
 	GLSL_PACK_SNORM_2X16 = 56, GLSL_PACK_HALF_2X16 = 58, GLSL_UNPACK_SNORM_2X16 = 60, GLSL_UNPACK_HALF_2X16 = 62,
 };
 
@@ -2556,6 +2556,10 @@ struct pixel_state
 	unsigned int lt_glass, glass_ray;
 	/* the sky map (lt_sky_irradiance: 0 none declared yet) */
 	unsigned int lt_sky;
+	/* the level's water's refraction (lt_refraction): the rippled normal
+	its stage 3 is looked up by (0 none: not drawn bent), and the screen's
+	and the depth's copies (water_refraction: 0 none declared yet) */
+	unsigned int refract_normal, refract_screen, refract_depth;
 };
 
 /* display.rt_bounce (below) */
@@ -2577,6 +2581,8 @@ static BOOL lt_reflection_traced(const struct pixel_state *state);
 static BOOL lt_reflection_pass_model(const struct pixel_state *state);
 static BOOL lt_reflection_inline(const struct pixel_state *state);
 static BOOL lt_glass(const struct pixel_state *state);
+static BOOL lt_refraction(const struct pixel_state *state);
+static unsigned int water_refraction(struct module *m, struct pixel_state *state);
 static unsigned int lt_octahedral(struct module *m, unsigned int n);
 static unsigned int glass_layer_words(struct module *m, struct pixel_state *state);
 static void lt_table_declare(struct module *m, struct pixel_state *state);
@@ -3138,6 +3144,10 @@ static void texture_stage(struct module *m, struct pixel_state *state, int stage
 		ray's: glass_layer_words) */
 		if (stage == 3 && state->options->glass_layer)
 			state->glass_ray = r;
+		/* (the level's water's refraction: the normal the eye's ray is bent
+		by, the reflection's own: water_refraction) */
+		if (stage == 3 && lt_refraction(state))
+			state->refract_normal = n;
 		/* (display.rt_reflections: the reflection's texel traced along the
 		bump map's reflection) */
 		if (stage == 3 && lt_reflection_inline(state))
@@ -7250,7 +7260,11 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			bound == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE : XGPU_HDR_CEILING_LIGHT_VALUE)),
 			extract(&m, result, 3));
 	}
-	if (program->source_blend)
+	/* (the level's water's refraction: the bent screen's colour, written
+	as it is, unblended: the screen's own values, past white kept) */
+	if (state.refract_normal)
+		result = water_refraction(&m, &state);
+	if (program->source_blend && !state.refract_normal)
 	{
 		unsigned int blend = uniform(&m, U_BLEND_CONSTANT, -1), factor;
 
@@ -7263,7 +7277,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		}
 		result = fmul(&m, 4, result, factor);
 	}
-	else if (XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer)
+	else if (XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer && !state.refract_normal)
 	{
 		/* (no discard between the interlock's begin and end) */
 		if (zsprite_hidden && options->interlock)
@@ -10934,7 +10948,8 @@ static BOOL lt_reflection_inline(const struct pixel_state *state)
 {
 	if (!state->rt_reflection || lt_e1_on())
 		return FALSE;
-	return state->program->rt_reflection != XGPU_RT_REFLECTION_GLASS;
+	return state->program->rt_reflection != XGPU_RT_REFLECTION_GLASS &&
+		state->program->rt_reflection != XGPU_RT_REFLECTION_REFRACTION;
 }
 
 /* whether a reflection is its own mirror ray's with the pass on: forward
@@ -10992,6 +11007,162 @@ static unsigned int glass_layer_words(struct module *m, struct pixel_state *stat
 	return op(m, OP_COMPOSITE_CONSTRUCT, m->t_uv4, 4, (unsigned int[]){ op1(m, OP_BITCAST, m->t_uint, extract(m, p, 0)),
 		op1(m, OP_BITCAST, m->t_uint, extract(m, p, 1)), op1(m, OP_BITCAST, m->t_uint, extract(m, p, 2)),
 		lt_octahedral(m, r) });
+}
+
+/* the level's water's refraction with the pass on (xgpu.h's
+XGPU_RT_REFLECTION_REFRACTION: rasterizer_xbox_water.c's
+rasterizer_water_refraction, a pass of the reflection pass's stages drawn
+before the water's own); not a layer's or a decal's variant */
+static BOOL lt_refraction(const struct pixel_state *state)
+{
+	return lt_e1_on() && state->rt_reflection && !state->options->glass_layer && !state->options->decal_gbuffer &&
+		state->program->rt_reflection == XGPU_RT_REFLECTION_REFRACTION;
+}
+
+/* water's index of refraction to air's: 1.333, the refractive index of
+water for visible light (the sodium D line, 589 nm, at 20 C: 1.3330; CRC
+Handbook of Chemistry and Physics, "Index of refraction of water"), air's
+1.0003 taken as 1 (its difference is under the fourth figure) */
+#define WATER_REFRACTIVE_INDEX 1.333f
+
+/* a depth copy's texel at a pixel (an ivec2), as the game has it */
+static unsigned int refraction_depth_at(struct module *m, struct pixel_state *state, unsigned int image, unsigned int pixel)
+{
+	unsigned int operands[4];
+
+	operands[0] = image;
+	operands[1] = pixel;
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_int(m, 0);
+	return effect_game_depth(m, state->options, extract(m, op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands), 0));
+}
+
+/* The level's water's refraction (lt_refraction): its pixel's colour the
+screen's as it was just before the pass (the backend's copy, texture 1:
+xgpu_vulkan_stream.c's refraction_textures), where the eye's ray, bent at
+the rippled surface by Snell's law, meets what is under it. The normal is
+the reflection's own (texture 3's DOT_REFLECT_SPECULAR lookup: the bump
+map's ripples in the world, refract_normal), the surface point the water's
+vertex position in the world, the eye and the view's transforms the
+window's (the uniforms' effect_unproject[0], [1] and effect_eye[0]:
+refraction_uniforms). How far under the surface the ray goes is how far the
+straight ray went to the surface behind it, from the depth's copy (texture
+2): the bent ray's point at that distance, projected, is where the screen
+is read. The base map's multiply and the reflection, Halo's own, are drawn
+over it after. As GLSL:
+
+vec3 v = normalize(xWorldPosition - eye[0].xyz), n = normalize(refract_normal);
+bool below = dot(n, v) > 0.0;      (the eye under the water: out of it into the air)
+n = below ? -n : n;
+vec3 t = refract(v, n, below ? WATER_REFRACTIVE_INDEX : 1.0 / WATER_REFRACTIVE_INDEX);
+vec4 f = unproject[0] * gl_FragCoord.x + unproject[1] * gl_FragCoord.y + unproject[2] * depth(pixel) + unproject[3];
+bool open = depth(pixel) >= 1.0 || f.w <= 0.0;      (nothing under it: the ray's direction, a point at infinity)
+vec4 q = open ? vec4(t, 0.0) : vec4(xWorldPosition + t * length(f.xyz / f.w - xWorldPosition), 1.0);
+vec4 w = vec4(dot(project[0], q), dot(project[1], q), dot(project[2], q), dot(project[3], q));
+vec2 bent = w.xy / w.w;
+vec3 plane = cross(dFdx(xWorldPosition), dFdy(xWorldPosition));
+vec4 g = unproject[0] * bent.x + unproject[1] * bent.y + unproject[2] * depth(bent) + unproject[3];
+bool under = w.w > 0.0 && (depth(bent) >= 1.0 || g.w <= 0.0 ||
+	sign(dot(g.xyz / g.w - xWorldPosition, plane)) != sign(dot(eye[0].xyz - xWorldPosition, plane)));
+vec2 at = under ? bent : gl_FragCoord.xy;
+colour = vec4(dot(t, t) > 0.0 ? textureLod(screen, at / textureSize(screen, 0), 0.0).rgb : vec3(0.0), 1.0);
+
+The screen holds what the bent ray meets only where the surface drawn at
+the bent pixel lies beyond the water's surface from the eye (the plane
+through the pixel's surface point, its geometric normal: water is level);
+where something on the eye's side of it is drawn there (an object standing
+in the water, out of it), the copy has nothing of what is under the water
+at that pixel, and the pixel's own (the straight ray's) is read. At total
+internal reflection (the eye under the water, past the critical angle) no
+light crosses the surface: none (refract's 0), the reflection Halo adds
+the whole of it. */
+static unsigned int water_refraction(struct module *m, struct pixel_state *state)
+{
+	unsigned int sampled_type = type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE);
+	unsigned int image_type = type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE);
+	unsigned int frag, p, eye, v, n, below, t, depth_image, screen, last, pixel, here, f, open, under_length, q, w;
+	unsigned int bent, bent_pixel, there, g, plane, side_eye, side_there, under, at, size, texel, colour;
+	unsigned int columns[4], rows[4], operands[4], zero = constant_float(m, 0.0f), one = constant_float(m, 1.0f);
+	int index;
+
+	if (!state->frag_coord)
+	{
+		state->frag_coord = variable(m, m->t_v4, STORAGE_INPUT, "gl_FragCoord");
+		decorate1(m, state->frag_coord, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD);
+	}
+	if (!state->refract_screen)
+	{
+		state->refract_screen = variable(m, sampled_type, STORAGE_UNIFORM_CONSTANT, "refract_screen");
+		decorate1(m, state->refract_screen, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_TEXTURES);
+		decorate1(m, state->refract_screen, DECORATION_BINDING, 1);
+		state->refract_depth = variable(m, sampled_type, STORAGE_UNIFORM_CONSTANT, "refract_depth");
+		decorate1(m, state->refract_depth, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_TEXTURES);
+		decorate1(m, state->refract_depth, DECORATION_BINDING, 2);
+	}
+	for (index = 0; index < 4; index++)
+	{
+		columns[index] = uniform(m, U_EFFECT_UNPROJECT, index);
+		rows[index] = uniform(m, U_EFFECT_UNPROJECT, 4 + index);
+	}
+	frag = load(m, m->t_v4, state->frag_coord);
+	p = pixel_input(m, state, state->in_world_position, m->t_v3);
+	eye = xyz(m, uniform(m, U_EFFECT_EYE, 0));
+	/* Snell's law at the rippled surface */
+	v = ext1(m, GLSL_NORMALIZE, m->t_v3, fsub(m, 3, p, eye));
+	n = ext1(m, GLSL_NORMALIZE, m->t_v3, state->refract_normal);
+	below = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, n, v), zero);
+	n = select_n(m, 3, below, fneg(m, 3, n), n);
+	t = ext3(m, GLSL_REFRACT, m->t_v3, v, n, op3(m, OP_SELECT, m->t_float, below,
+		constant_float(m, WATER_REFRACTIVE_INDEX), constant_float(m, 1.0f / WATER_REFRACTIVE_INDEX)));
+	/* the surface behind the pixel, and the distance under the water to it */
+	{
+		unsigned int sampled = load(m, sampled_type, state->refract_depth);
+
+		depth_image = op(m, OP_IMAGE, image_type, 1, &sampled);
+	}
+	last = op2(m, OP_I_SUB, m->t_iv2, image_size(m, depth_image, m->t_iv2),
+		op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 1), constant_int(m, 1) }));
+	pixel = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, frag));
+	here = refraction_depth_at(m, state, depth_image, pixel);
+	f = fadd(m, 4, fadd(m, 4, fadd(m, 4, fscale(m, 4, columns[0], extract(m, frag, 0)), fscale(m, 4, columns[1],
+		extract(m, frag, 1))), fscale(m, 4, columns[2], here)), columns[3]);
+	open = op2(m, OP_LOGICAL_OR, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN_EQUAL, here, one),
+		compare(m, OP_F_ORD_LESS_THAN_EQUAL, extract(m, f, 3), zero));
+	under_length = ext1(m, GLSL_LENGTH, m->t_float, fsub(m, 3, effect_point(m, f), p));
+	q = select_n(m, 4, open, vec4_of(m, t, zero), vec4_of(m, fadd(m, 3, p, fscale(m, 3, t, under_length)), one));
+	/* the bent point on the screen */
+	w = vec4_parts(m, fdot(m, rows[0], q), fdot(m, rows[1], q), fdot(m, rows[2], q), fdot(m, rows[3], q));
+	bent = fdiv(m, 2, xy(m, w), splat(m, 2, extract(m, w, 3)));
+	/* (what the screen shows there under the water's plane, beyond it from
+	the eye) */
+	bent_pixel = ext3(m, GLSL_S_CLAMP, m->t_iv2, op1(m, OP_CONVERT_F_TO_S, m->t_iv2, bent),
+		op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 0), constant_int(m, 0) }), last);
+	there = refraction_depth_at(m, state, depth_image, bent_pixel);
+	g = fadd(m, 4, fadd(m, 4, fadd(m, 4, fscale(m, 4, columns[0], extract(m, bent, 0)), fscale(m, 4, columns[1],
+		extract(m, bent, 1))), fscale(m, 4, columns[2], there)), columns[3]);
+	plane = ext2(m, GLSL_CROSS, m->t_v3, op1(m, OP_DPDX, m->t_v3, p), op1(m, OP_DPDY, m->t_v3, p));
+	side_eye = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, fsub(m, 3, eye, p), plane), zero);
+	side_there = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, fsub(m, 3, effect_point(m, g), p), plane), zero);
+	under = op2(m, OP_LOGICAL_OR, m->t_bool, op2(m, OP_LOGICAL_OR, m->t_bool,
+		compare(m, OP_F_ORD_GREATER_THAN_EQUAL, there, one), compare(m, OP_F_ORD_LESS_THAN_EQUAL, extract(m, g, 3), zero)),
+		op2(m, OP_LOGICAL_NOT_EQUAL, m->t_bool, side_there, side_eye));
+	under = op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN, extract(m, w, 3), zero), under);
+	at = select_n(m, 2, under, bent, xy(m, frag));
+	/* the screen there */
+	{
+		unsigned int sampled = load(m, sampled_type, state->refract_screen);
+
+		screen = op(m, OP_IMAGE, image_type, 1, &sampled);
+		size = op1(m, OP_CONVERT_S_TO_F, m->t_v2, image_size(m, screen, m->t_iv2));
+		operands[0] = sampled;
+		operands[1] = fdiv(m, 2, at, size);
+		operands[2] = IMAGE_OPERANDS_LOD;
+		operands[3] = zero;
+		texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
+	}
+	colour = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, fdot(m, t, t), zero), xyz(m, texel),
+		constant_splat(m, 3, 0.0f));
+	return vec4_of(m, colour, one);
 }
 
 /* HALO_LT_E1's reflections (~/dev/rt2-realtime-design.md section 1.4;

@@ -647,6 +647,24 @@ static struct
 	int32_t corners[4];
 } glass;
 
+/* The level's water's refraction with the ray-traced lighting (xgpu.h's
+XGPU_RT_REFLECTION_REFRACTION, rasterizer_xbox_water.c's
+rasterizer_water_refraction): just before its pass, the window's colour
+copied into screen (its format and size) and its depth into the depth
+target's copy (target_depth_sampled), bound at the pass's textures 1 and
+2, which its stages leave free (two dot products: xgpu_spirv.c's
+water_refraction); the pass drawn unblended, its colour the screen's at the
+bent point. said: its first draw told */
+#define REFRACTION_SCREEN_BINDING 1
+#define REFRACTION_DEPTH_BINDING 2
+#define UNIFORMS_REFRACTION 3
+static struct
+{
+	struct xgpu_vulkan_image *screen;
+	int said;
+} refraction;
+static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES]);
+
 /* The visible sky, the scene's sky light, with the light pass (lt/sky.frag,
 xgpu_vulkan_lt_sky.c): each draw of the sky (the game's category
 _rasterizer_profile_model_sky: render_sky.c's model, about the camera) is
@@ -2453,18 +2471,55 @@ static float material_fog(void)
 		program->fog_mode == D3DFOG_LINEAR ? (float)program->fog_mode : 4.0f;
 }
 
+/* the water's refraction (the struct refraction above): whether a pipeline
+draws it, its class's with the light pass (xgpu_spirv.c's lt_refraction:
+its shaders made with the pass on) */
+static int refraction_drawn(const struct stream_pipeline *entry)
+{
+	return entry->rt_reflection == XGPU_RT_REFLECTION_REFRACTION && entry->variant.light_transport;
+}
+
+/* its view in the uniforms, the window's own (a flat screen's, as
+display.soft_particles' effects have it: effect_views): the world point at
+a pixel and depth (effect_unproject[0]: columns), a world point's pixel
+(effect_unproject[1]: rows, xgpu_vulkan_effects_view's project) and the eye
+(effect_eye[0]); all 0 where the view cannot be inverted (nothing bent:
+xgpu_spirv.c's water_refraction finds no point) */
+static void refraction_uniforms(struct xgpu_spirv_uniforms *to, const struct xgpu_stream_draw_uniforms *from)
+{
+	struct xgpu_vulkan_effects_view made;
+	float projection[6][4], depth_range[2];
+
+	memcpy(projection, stream.constants[0], 4 * sizeof(projection[0]));
+	memcpy(projection[4], stream.constants[SCREEN_CONVERSION], 2 * sizeof(projection[0]));
+	depth_range[0] = stream.dynamic.depth_range[0] >= 0.0f && stream.dynamic.depth_range[0] <= 1.0f ?
+		stream.dynamic.depth_range[0] : 0.0f;
+	depth_range[1] = stream.dynamic.depth_range[1] >= 0.0f && stream.dynamic.depth_range[1] <= 1.0f ?
+		stream.dynamic.depth_range[1] : 1.0f;
+	if (!xgpu_vulkan_effects_view((const float (*)[4])projection, from->viewport_scale, from->viewport_offset,
+		from->screen_offset, NULL, NULL, stream.dynamic.viewport, depth_range, &made))
+		return;
+	memcpy(to->effect_unproject[0], made.unproject, sizeof(made.unproject));
+	memcpy(to->effect_unproject[1], made.project, sizeof(made.project));
+	memcpy(to->effect_eye[0], made.eye, sizeof(made.eye));
+}
+
 static int uniforms_update(const struct stream_pipeline *entry)
 {
 	uint64_t serial = xgpu_vulkan_serial();
 	int effect = entry->effect;
 	/* (display.soft_particles: a flat screen's effect, of no views) */
 	int effect_flat = effect && stream.definition && stream.definition->key.views == XGPU_MULTIVIEW_NONE;
+	/* (the water's refraction: the window's view, refraction_uniforms) */
+	int refracted = !effect && refraction_drawn(entry);
 	/* (the constant depth bias, reversed depth's: the pipeline's and the
 	dynamic state's) */
 	float depth_bias = XGPU_VULKAN_REVERSED_DEPTH && stream.definition ?
 		xgpu_reversed_depth_bias(stream.definition->key.depth_bias, stream.dynamic.depth_bias[1]) : 0.0f;
 
 	if (effect && stream.uniforms_effect != 1 + effect_flat)
+		stream.uniforms_dirty = 1;
+	if (refracted && stream.uniforms_effect != UNIFORMS_REFRACTION)
 		stream.uniforms_dirty = 1;
 	if (depth_bias != stream.depth_bias)
 	{
@@ -2574,6 +2629,11 @@ static int uniforms_update(const struct stream_pipeline *entry)
 			memcpy(to->effect_unproject, stream.effect_unproject, sizeof(to->effect_unproject));
 			memcpy(to->effect_eye, stream.effect_eye, sizeof(to->effect_eye));
 			stream.uniforms_effect = 1 + effect_flat;
+		}
+		else if (refracted)
+		{
+			refraction_uniforms(to, from);
+			stream.uniforms_effect = UNIFORMS_REFRACTION;
 		}
 		if (to != ring)
 		{
@@ -3231,6 +3291,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.motion_format = 0;
 		pipeline.motion_mask = 0;
 	}
+	/* (the water's refraction: its colour the bent screen's, unblended, in
+	the game's own blend's place, which keeps the screen: refraction_textures) */
+	else if (!prepass.drawing && refraction_drawn(entry))
+	{
+		pipeline.blend = 0;
+		pipeline.color_read = pipeline.color_store = 0;
+	}
 	/* (HALO_LT_E1: a twin's guides, its second attachment, xgpu_spirv.h's
 	C1; an occluder's attachment unwritten) */
 	else if (prepass.drawing && xgpu_vulkan_lt_mode() && prepass.guides)
@@ -3323,6 +3390,11 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		textures_bind();
 		if (entry->effect)
 			draw.reads_depth = (uint8_t)effect_textures(effect_draw_textures);
+		else if (refraction_drawn(entry) && !refraction_textures(effect_draw_textures))
+		{
+			preparation_end(0, traced);
+			return 1;
+		}
 		preparation_end(0, traced);
 		serial = xgpu_vulkan_serial();
 		traced = preparation_start();
@@ -3465,7 +3537,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
 			key->stencil_pass != XGPU_STENCIL_KEEP));
 	}
-	if (entry->effect)
+	if (entry->effect || refraction_drawn(entry))
 		memcpy(draw.textures, effect_draw_textures, sizeof(draw.textures));
 	/* (a multisampled depth target written: resolved again for the
 	effects that sample it; none of the game's targets by the pre-pass) */
@@ -4036,6 +4108,75 @@ static void glass_trace(const struct draw_input *input)
 			"(pipeline %u first)", (unsigned)stream.pipeline_id);
 	}
 	targets_bind();
+}
+
+/* the water's refraction's textures (the struct refraction above): the
+stages' and in textures 1 and 2 the window's colour and depth as they are
+now, copied (in the stream's order, before the draw: the screen the pass
+reads is the one it is drawn over). 0 where they cannot be: an error that
+fails the run (xgpu_vulkan_fail), the pass not drawn (the screen as it
+was, unbent), never another draw's screen */
+static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+{
+	struct stream_target *depth = target_get(stream.depth);
+	struct xgpu_vulkan_image *color = target_image(stream.color), *depth_copy = NULL;
+	const struct xgpu_vulkan_image_description *size = color ? xgpu_vulkan_image_description(color) : NULL;
+	struct xgpu_vulkan_sampler_description sampler;
+	const char *why = NULL;
+
+	memcpy(textures, stream.textures, sizeof(stream.textures));
+	if (!size)
+		why = "no window colour";
+	else if (stream.samples > 1 || !depth || !depth->depth || !depth->image || depth->multisampled)
+		why = "no single-sampled window depth";
+	else if (!(depth_copy = target_depth_sampled(depth)))
+		why = "its depth cannot be copied";
+	if (!why && (!refraction.screen || xgpu_vulkan_image_description(refraction.screen)->width != size->width ||
+		xgpu_vulkan_image_description(refraction.screen)->height != size->height ||
+		xgpu_vulkan_image_description(refraction.screen)->format != size->format))
+	{
+		struct xgpu_vulkan_image_description description;
+
+		xgpu_vulkan_image_destroy(refraction.screen);
+		memset(&description, 0, sizeof(description));
+		description.type = XGPU_VULKAN_IMAGE_2D;
+		description.format = size->format;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
+		description.width = size->width;
+		description.height = size->height;
+		description.depth_or_layers = 1;
+		description.levels = 1;
+		refraction.screen = xgpu_vulkan_image_create(&description);
+		if (!refraction.screen)
+			why = "its screen's copy cannot be made";
+	}
+	if (why)
+	{
+		xgpu_vulkan_fail("water refraction: not drawn (pipeline %u): %s", (unsigned)stream.pipeline_id, why);
+		return 0;
+	}
+	xgpu_vulkan_image_copy(color, 0, 0, refraction.screen, 0, 0);
+	memset(&sampler, 0, sizeof(sampler));
+	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
+	sampler.anisotropy = 1;
+	sampler.mip = XGPU_VULKAN_MIP_NONE;
+	/* (the screen between its pixels, as the bent point falls; the depth
+	by texel) */
+	sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_LINEAR;
+	textures[REFRACTION_SCREEN_BINDING].kind = XGPU_VULKAN_IMAGE_2D;
+	textures[REFRACTION_SCREEN_BINDING].sampler = xgpu_vulkan_sampler(&sampler);
+	textures[REFRACTION_SCREEN_BINDING].image = refraction.screen;
+	sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_POINT;
+	textures[REFRACTION_DEPTH_BINDING].kind = XGPU_VULKAN_IMAGE_2D;
+	textures[REFRACTION_DEPTH_BINDING].sampler = xgpu_vulkan_sampler(&sampler);
+	textures[REFRACTION_DEPTH_BINDING].image = depth_copy;
+	if (!refraction.said)
+	{
+		refraction.said = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: water refraction: the screen under the water bent by its ripples "
+			"(pipeline %u first)", (unsigned)stream.pipeline_id);
+	}
+	return 1;
 }
 
 /* ---------- the ray-traced lighting's deferred decals (the struct decal above) */

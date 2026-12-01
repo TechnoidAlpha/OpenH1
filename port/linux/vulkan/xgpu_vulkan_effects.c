@@ -642,6 +642,7 @@ int xgpu_vulkan_effects_view(const float projection[6][4], const float viewport_
 	window[2][3] = depth_range[0];
 	window[3][3] = 1.0f;
 	multiply(m, window, m);
+	memcpy(view->project, m, sizeof(m));
 	if (!invert(inverse, m))
 		return 0;
 	for (row = 0; row < 4; row++)
