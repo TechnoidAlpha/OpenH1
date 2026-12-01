@@ -1325,6 +1325,7 @@ void cache_update_main(ivec2 texel)
         return;
     vec3 w0 = vec3(0.0);
     float density0 = 1.0;
+    bool under = false;
     if (surface)
     {
         // (v0's direction drawn from its surface's own reflectance, one-sample MIS over two techniques (Veach 1997's
@@ -1353,12 +1354,10 @@ void cache_update_main(ivec2 texel)
             random(h)))) : hemisphere_direction(n0, vec2(random(h), random(h)));
         // (the mixture's density at w0, per steradian; v0's sample is 1 / it: 2 pi where uniform alone)
         density0 = (1.0 - specular_share) / 6.2831853 + specular_share * ggx_visible_density(normal, v, w0, alpha);
-        if (dot(w0, n0) <= 0.0)
-        {
-            // (a lobe's direction under the surface: a sample of nothing, counted)
-            cache_write(p0, n0, w0, vec3(0.0), vec3(0.0), owner != 0u, false, vec3(0.0), vec3(0.0), 1.0);
+        // (a lobe's direction under the surface: a sample of nothing, counted: the loop's first write, vertex -1)
+        under = dot(w0, n0) <= 0.0;
+        if (under)
             surface = false;
-        }
     }
     Hit hit1;
     vec3 s1, d1, lit1_static, lit1_dynamic;
@@ -1368,7 +1367,12 @@ void cache_update_main(ivec2 texel)
     vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
     vec3 origin = surface ? ray_origin(p0, n0) : air, w = w0;
     float wide = surface ? pixel_wide(p0) : 0.0, salt = 41.0, density = 1.0 / 6.2831853;
-    for (int vertex = open ? 0 : 1; vertex <= 2; vertex++)
+    // (each step one vertex's ray, its hit's light and the cache's there, then at most one sample written, in the
+    // order the path makes them: vertex -1 v0's sample of nothing (under), 0 the open-air one's, 1 v0's where v1 is
+    // no surface, 2 v1's, 3 (no ray) v0's. One call of each (cache_vertex, cache_layers_at, cache_write_cells) for
+    // the shader compiler: each was inlined where it was called, and the registers a kernel takes are its whole
+    // code's most)
+    for (int vertex = under ? -1 : open ? 0 : 1; vertex <= 3; vertex++)
     {
         if (vertex == 0)
         {
@@ -1380,26 +1384,45 @@ void cache_update_main(ivec2 texel)
             salt = 47.0;
         }
         Hit hit;
-        vec3 s, d, ls, ld;
-        cache_vertex(origin, w, wide, density, pixel, salt, h, hit, s, d, ls, ld);
-        if (vertex == 0)
+        hit.hit = hit.attributes = false;
+        vec3 s = vec3(0.0), d = vec3(0.0), ls = vec3(0.0), ld = vec3(0.0), cs = vec3(0.0), cd = vec3(0.0);
+        float c = 0.0;
+        if (vertex >= 0 && vertex <= 2)
+        {
+            cache_vertex(origin, w, wide, density, pixel, salt, h, hit, s, d, ls, ld);
+            // (the cache's light at the hit: none where it is no surface)
+            cs = cache_layers_at(hit, c, cd);
+        }
+        // (the sample this step writes: at wp, its face's (wn's) entries or the open-air ones (volume))
+        bool write = false, volume = false, done = false, wmoved = false, wlit = false;
+        vec3 wp = p0, wn = n0, ww = w0, wl = vec3(0.0), wd = vec3(0.0), wls = vec3(0.0), wld = vec3(0.0);
+        float weight = 1.0 / density0;
+        if (vertex == -1)
+        {
+            write = true;
+            wmoved = owner != 0u;
+            weight = 1.0;
+        }
+        else if (vertex == 0)
         {
             // (the path ends at the hit, as v2's: its direct light and the cache's light there, whole)
-            float c;
-            vec3 cd;
-            vec3 cs = cache_layers_at(hit, c, cd);
             vec3 l = (s + hit.albedo * cs) * hit.through, l_dynamic = (d + hit.albedo * cd) * hit.through;
-            cache_write_volume(air, w, l, l_dynamic, hit.hit && hit.owner > 0, hit.hit ? vec3(0.0) : l);
-            if (!surface)
-                return;
+            write = volume = wlit = true;
+            wp = air;
+            ww = w;
+            wl = l;
+            wd = l_dynamic;
+            wmoved = hit.hit && hit.owner > 0;
+            wls = hit.hit ? vec3(0.0) : l;
+            weight = 4.0 * 3.14159265;
+            done = !surface;
             origin = ray_origin(p0, n0);
             w = w0;
             wide = pixel_wide(p0);
             density = 1.0 / 6.2831853;
             salt = 41.0;
-            continue;
         }
-        if (vertex == 1)
+        else if (vertex == 1)
         {
             hit1 = hit;
             s1 = s;
@@ -1409,45 +1432,67 @@ void cache_update_main(ivec2 texel)
             moved = moved || (hit1.hit && hit1.owner > 0);
             if (!hit1.hit || !hit1.attributes)
             {
-                cache_write(p0, n0, w0, s1 * hit1.through, d1 * hit1.through, moved, false, vec3(0.0), vec3(0.0),
-                    1.0 / density0);
-                return;
+                write = done = true;
+                wl = s1 * hit1.through;
+                wd = d1 * hit1.through;
+                wmoved = moved;
             }
-            vec3 cached_dynamic;
-            vec3 cached = cache_layers_at(hit1, coverage, cached_dynamic);
-            // (v1's indirect irradiance over pi: the cache's where it holds it)
-            indirect = cached;
-            indirect_dynamic = cached_dynamic;
-            // (v2: from v1, on the structure or an object)
-            w = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
-            origin = hit1.p + hit1.n * ray_lift(hit1.p);
-            wide = hit1.wide;
-            salt = 43.0;
-            continue;
+            else
+            {
+                // (v1's indirect irradiance over pi: the cache's where it holds it)
+                coverage = c;
+                indirect = cs;
+                indirect_dynamic = cd;
+                // (v2: from v1, on the structure or an object)
+                w = hemisphere_direction(hit1.n, vec2(random(h), random(h)));
+                origin = hit1.p + hit1.n * ray_lift(hit1.p);
+                wide = hit1.wide;
+                salt = 43.0;
+            }
         }
-        vec3 w1 = w;
-        Hit hit2 = hit;
-        vec3 s2 = s, d2 = d;
-        // (the path ends at v2: the cache's estimate there, whatever share of it is known: an entry not yet known is
-        // unknown, not dark; scaled by that share, each bounce lost it again and the cache held one bounce)
-        float coverage2;
-        vec3 cached2_dynamic;
-        vec3 cached2 = cache_layers_at(hit2, coverage2, cached2_dynamic);
-        vec3 l2 = (s2 + hit2.albedo * cached2) * hit2.through, l2_dynamic = (d2 + hit2.albedo * cached2_dynamic) *
-            hit2.through;
-        bool moved2 = (hit2.hit && hit2.owner > 0) || hit1.owner > 0;
-        cache_write(hit1.p, hit1.n, w1, l2, l2_dynamic, moved2, true, lit1_static, lit1_dynamic, 6.2831853);
-        // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction 2 cos L)
-        if (coverage < 1.0 && random(h) >= coverage)
+        else if (vertex == 2)
         {
-            float c = 2.0 * max(dot(w1, hit1.n), 0.0);
-            indirect = l2 * c;
-            indirect_dynamic = l2_dynamic * c;
-            moved = moved || moved2;
+            vec3 w1 = w;
+            // (the path ends at v2: the cache's estimate there, whatever share of it is known: an entry not yet known
+            // is unknown, not dark; scaled by that share, each bounce lost it again and the cache held one bounce)
+            vec3 l2 = (s + hit.albedo * cs) * hit.through, l2_dynamic = (d + hit.albedo * cd) * hit.through;
+            bool moved2 = (hit.hit && hit.owner > 0) || hit1.owner > 0;
+            write = wlit = true;
+            wp = hit1.p;
+            wn = hit1.n;
+            ww = w1;
+            wl = l2;
+            wd = l2_dynamic;
+            wmoved = moved2;
+            wls = lit1_static;
+            wld = lit1_dynamic;
+            weight = 6.2831853;
+            // (the rest of the cache's share: v1's traced sample, the irradiance over pi of one uniform direction
+            // 2 cos L)
+            if (coverage < 1.0 && random(h) >= coverage)
+            {
+                float k = 2.0 * max(dot(w1, hit1.n), 0.0);
+                indirect = l2 * k;
+                indirect_dynamic = l2_dynamic * k;
+                moved = moved || moved2;
+            }
         }
+        else
+        {
+            write = true;
+            wl = (s1 + hit1.albedo * indirect) * hit1.through;
+            wd = (d1 + hit1.albedo * indirect_dynamic) * hit1.through;
+            wmoved = moved;
+        }
+        if (write)
+            cache_write_cells(wp, int(floor(volume ? cache_volume_level(wp) : cache_level(wp))),
+                volume ? CACHE_VOLUME : cache_face_of(wn), ww, wl, wd, wmoved, wlit, wls, wld, weight);
+        if (done)
+            return;
+        // (after v0's sample of nothing: the open-air vertex, else v1, as the path went on)
+        if (vertex == -1 && !open)
+            vertex = 0;
     }
-    cache_write(p0, n0, w0, (s1 + hit1.albedo * indirect) * hit1.through, (d1 + hit1.albedo * indirect_dynamic) *
-        hit1.through, moved, false, vec3(0.0), vec3(0.0), 1.0 / density0);
 }
 
 vec3 cache_vec3(int entry, uint word)
