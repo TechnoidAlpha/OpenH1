@@ -1233,16 +1233,24 @@ vec3 hemisphere_direction(vec3 n, vec2 xi)
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z);
 }
 
+// a direction uniform over the sphere
+vec3 sphere_direction(vec2 xi)
+{
+    float z = 1.0 - 2.0 * xi.x, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * xi.y;
+    return vec3(r * cos(phi), r * sin(phi), z);
+}
+
 // a path's vertex: what a ray from origin along w meets (hit), and what it sends back along the ray, its layers:
 // its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene; and the hit's
 // direct irradiance itself, its lit layers' sample (every light but the narrow suns: lit_static, lit_dynamic). The
 // ray's cone starts wide (the footprint it leaves from), one uniform sample's share of the hemisphere
-// (lt/material.glsl)
-void cache_vertex(vec3 origin, vec3 w, float wide, ivec2 pixel, float salt, inout uint h, out Hit hit, out vec3 direct,
-    out vec3 direct_dynamic, out vec3 lit_static, out vec3 lit_dynamic)
+// (lt/material.glsl), density its direction's (per steradian: 1 / (2 pi) uniform over a hemisphere, 1 / (4 pi) over
+// the sphere)
+void cache_vertex(vec3 origin, vec3 w, float wide, float density, ivec2 pixel, float salt, inout uint h, out Hit hit,
+    out vec3 direct, out vec3 direct_dynamic, out vec3 lit_static, out vec3 lit_dynamic)
 {
     direct = direct_dynamic = lit_static = lit_dynamic = vec3(0.0);
-    hit = trace(origin, w, SUN_REACH, -1, false, MASK_SHADOW, vec2(wide, lobe_spread(1.0 / 6.2831853, 1.0)));
+    hit = trace(origin, w, SUN_REACH, -1, false, MASK_SHADOW, vec2(wide, lobe_spread(density, 1.0)));
     if (!hit.hit)
     {
         direct = sky_light_along(w);
@@ -1276,48 +1284,81 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
 // light there), into v1's entries; v0's, what v1 sends back (its direct light and its indirect: the cache's where it
 // holds it, by chance the rest v1's own traced sample from v2), into v0's; v1's direct irradiance (its next-event
 // samples, already taken for v0's sample) into v1's lit layers with its own. A sample is marked moved where its path
-// met an object (it may move). v1 and v2 are one loop's vertices, one cache_vertex call (its hit's direct light the
+// met an object (it may move). Before them the open-air vertex (lt/indirect_cache.glsl's open-air entries): a point
+// on the pixel's eye ray in front of what it shows (the sky: as far as the far clip), one ray uniform over its sphere
+// ending at its hit's light as v1's sample does (the hit's direct light and the cache there), the dome where it
+// leaves, into its open-air entries. The vertices are one loop's, one cache_vertex call (its hit's direct light the
 // pass's heaviest code: one copy of it for the shader compiler, ~/dev/rt2-compile-fix.md)
 void cache_update_main(ivec2 texel)
 {
     uint h = seed(texel, 29u);
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    ivec2 pixel = ivec2(low + (vec2(texel) + vec2(random(h), random(h))) * size / float(CACHE_PATH_SIDE));
+    vec2 at = low + (vec2(texel) + vec2(random(h), random(h))) * size / float(CACHE_PATH_SIDE);
+    ivec2 pixel = ivec2(at);
     vec3 p0, n0, shaded;
     uint owner;
-    if (!surface_at(pixel, p0, n0, shaded, owner) || first_person(owner))
-        return;
-    // (v0's direction drawn from its surface's own reflectance, one-sample MIS over two techniques (Veach 1997's
-    // balance heuristic: the sample over the mixture's density): uniform over the hemisphere (the irradiance's
-    // estimator) and, where the pixel has a specular lobe, its GGX lobe's visible normals (Heitz 2018, as the
-    // reflections draw theirs), each chosen by its share of the light the pixel reflects (the specular albedo against
-    // the diffuse, at this view). Unbiased for any shares; these put the update's paths where the pixel's own rays go,
-    // so the cells its reflection meets are cells the update meets)
-    vec3 v = normalize(pass.camera[0].xyz - p0), normal = dot(shaded, v) > 0.0 ? shaded : n0;
-    float specular_share = 0.0, alpha = 1.0;
-    uint material = texelFetch(guides, pixel, 0).z;
-    if (((material >> 24) & 255u) != 0u)
+    bool surface = surface_at(pixel, p0, n0, shaded, owner) && !first_person(owner);
+    // (the open-air point: at a view distance z uniform in log z from the near clip to what the pixel shows, less the
+    // rays' lift off it (the light grid's own cut, grid_main): the open-air cells' side grows as z, so each cell along
+    // the ray takes an equal share, as the grid's slices do)
+    vec3 air = vec3(0.0);
+    bool open = false;
     {
-        float derived = -1.0;
-        float specular = reflection_strength(pixel, owner, p0, max(dot(normal, v), 0.0), derived);
-        // (the diffuse albedo there: the pixel's own surface, the eye's ray's segment about p0)
-        Hit seen = trace(p0 + v * 2.0 * ray_lift(p0), -v, 4.0 * ray_lift(p0), -1, false, MASK_REFLECTIONS,
-            vec2(pixel_wide(p0), pixel_angle()));
-        float diffuse = seen.hit && seen.attributes ? luminance_of(seen.albedo) : 0.0;
-        uint byte = (material >> 16) & 255u;
-        float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
-        alpha = max(roughness * roughness, 1.0e-3);
-        specular_share = specular + diffuse > 0.0 ? specular / (specular + diffuse) : 0.0;
+        uvec4 words = texelFetch(inputs, pixel, 0);
+        float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+        vec2 screen = (at - low) / size * 2.0 - 1.0;
+        vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
+        float end = far;
+        if ((words.y & INPUT_PRESENT) != 0u)
+        {
+            float drawn = uintBitsToFloat(words.z);
+            end = max(drawn - ray_lift(pass.camera[0].xyz + ray / length(ray) * drawn), 0.0) / length(ray);
+        }
+        float u = random(h);
+        if (end > near)
+        {
+            open = true;
+            air = pass.camera[0].xyz + ray * (near * pow(end / near, u));
+        }
     }
-    vec3 w0 = random(h) < specular_share ? reflect(-v, ggx_visible_normal(v, normal, alpha, vec2(random(h),
-        random(h)))) : hemisphere_direction(n0, vec2(random(h), random(h)));
-    // (the mixture's density at w0, per steradian; v0's sample is 1 / it: 2 pi where uniform alone)
-    float density0 = (1.0 - specular_share) / 6.2831853 + specular_share * ggx_visible_density(normal, v, w0, alpha);
-    if (dot(w0, n0) <= 0.0)
-    {
-        // (a lobe's direction under the surface: a sample of nothing, counted)
-        cache_write(p0, n0, w0, vec3(0.0), vec3(0.0), owner != 0u, false, vec3(0.0), vec3(0.0), 1.0);
+    if (!surface && !open)
         return;
+    vec3 w0 = vec3(0.0);
+    float density0 = 1.0;
+    if (surface)
+    {
+        // (v0's direction drawn from its surface's own reflectance, one-sample MIS over two techniques (Veach 1997's
+        // balance heuristic: the sample over the mixture's density): uniform over the hemisphere (the irradiance's
+        // estimator) and, where the pixel has a specular lobe, its GGX lobe's visible normals (Heitz 2018, as the
+        // reflections draw theirs), each chosen by its share of the light the pixel reflects (the specular albedo against
+        // the diffuse, at this view). Unbiased for any shares; these put the update's paths where the pixel's own rays go,
+        // so the cells its reflection meets are cells the update meets)
+        vec3 v = normalize(pass.camera[0].xyz - p0), normal = dot(shaded, v) > 0.0 ? shaded : n0;
+        float specular_share = 0.0, alpha = 1.0;
+        uint material = texelFetch(guides, pixel, 0).z;
+        if (((material >> 24) & 255u) != 0u)
+        {
+            float derived = -1.0;
+            float specular = reflection_strength(pixel, owner, p0, max(dot(normal, v), 0.0), derived);
+            // (the diffuse albedo there: the pixel's own surface, the eye's ray's segment about p0)
+            Hit seen = trace(p0 + v * 2.0 * ray_lift(p0), -v, 4.0 * ray_lift(p0), -1, false, MASK_REFLECTIONS,
+                vec2(pixel_wide(p0), pixel_angle()));
+            float diffuse = seen.hit && seen.attributes ? luminance_of(seen.albedo) : 0.0;
+            uint byte = (material >> 16) & 255u;
+            float roughness = byte != 255u ? float(byte) / 255.0 : derived >= 0.0 ? derived : 1.0;
+            alpha = max(roughness * roughness, 1.0e-3);
+            specular_share = specular + diffuse > 0.0 ? specular / (specular + diffuse) : 0.0;
+        }
+        w0 = random(h) < specular_share ? reflect(-v, ggx_visible_normal(v, normal, alpha, vec2(random(h),
+            random(h)))) : hemisphere_direction(n0, vec2(random(h), random(h)));
+        // (the mixture's density at w0, per steradian; v0's sample is 1 / it: 2 pi where uniform alone)
+        density0 = (1.0 - specular_share) / 6.2831853 + specular_share * ggx_visible_density(normal, v, w0, alpha);
+        if (dot(w0, n0) <= 0.0)
+        {
+            // (a lobe's direction under the surface: a sample of nothing, counted)
+            cache_write(p0, n0, w0, vec3(0.0), vec3(0.0), owner != 0u, false, vec3(0.0), vec3(0.0), 1.0);
+            surface = false;
+        }
     }
     Hit hit1;
     vec3 s1, d1, lit1_static, lit1_dynamic;
@@ -1325,13 +1366,39 @@ void cache_update_main(ivec2 texel)
     bool moved = owner != 0u;
     float coverage = 0.0;
     vec3 indirect = vec3(0.0), indirect_dynamic = vec3(0.0);
-    vec3 origin = ray_origin(p0, n0), w = w0;
-    float wide = pixel_wide(p0), salt = 41.0;
-    for (int vertex = 1; vertex <= 2; vertex++)
+    vec3 origin = surface ? ray_origin(p0, n0) : air, w = w0;
+    float wide = surface ? pixel_wide(p0) : 0.0, salt = 41.0, density = 1.0 / 6.2831853;
+    for (int vertex = open ? 0 : 1; vertex <= 2; vertex++)
     {
+        if (vertex == 0)
+        {
+            // (the open-air vertex's ray: from a point, no width where it leaves)
+            origin = air;
+            w = sphere_direction(vec2(random(h), random(h)));
+            wide = 0.0;
+            density = 1.0 / (4.0 * 3.14159265);
+            salt = 47.0;
+        }
         Hit hit;
         vec3 s, d, ls, ld;
-        cache_vertex(origin, w, wide, pixel, salt, h, hit, s, d, ls, ld);
+        cache_vertex(origin, w, wide, density, pixel, salt, h, hit, s, d, ls, ld);
+        if (vertex == 0)
+        {
+            // (the path ends at the hit, as v2's: its direct light and the cache's light there, whole)
+            float c;
+            vec3 cd;
+            vec3 cs = cache_layers_at(hit, c, cd);
+            vec3 l = (s + hit.albedo * cs) * hit.through, l_dynamic = (d + hit.albedo * cd) * hit.through;
+            cache_write_volume(air, w, l, l_dynamic, hit.hit && hit.owner > 0, hit.hit ? vec3(0.0) : l);
+            if (!surface)
+                return;
+            origin = ray_origin(p0, n0);
+            w = w0;
+            wide = pixel_wide(p0);
+            density = 1.0 / 6.2831853;
+            salt = 41.0;
+            continue;
+        }
         if (vertex == 1)
         {
             hit1 = hit;
@@ -1977,13 +2044,6 @@ float grid_distance(float s, float near, float far)
     return near * pow(far / near, s / float(GRID_DEPTH));
 }
 
-// a direction uniform over the sphere
-vec3 sphere_direction(vec2 xi)
-{
-    float z = 1.0 - 2.0 * xi.x, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * xi.y;
-    return vec3(r * cos(phi), r * sin(phi), z);
-}
-
 // GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
 vec4 grid_main(ivec2 texel, out vec4 moments)
 {
@@ -2043,26 +2103,24 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     // (the indirect light, smooth over the sphere, on n's face one frame and -n's the next: its mean over every
     // normal the same)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
-    // (the face's direct light, its lights sampled once (hit_path's given vertex: hit_direct), then the side's
-    // indirect light: the radiance cache's at the point where the cache holds the point's own cell (its coverage, the
-    // cache's own rule: lt/indirect_cache.glsl's lookups; a point on or near a surface), else one cosine ray from it
-    // (a point's cone: no width where it leaves, one cosine sample's share of the hemisphere), which ends at what it
-    // meets: its albedo times its whole light from the cache (hit_path's hit_cached), the dome where it leaves the
-    // scene. No path beyond that hit and no light sampled there: the cache holds them (~/dev/rt2-speed-architecture.md).
-    // The lightmap is no light here (an offline reference only). The two through hit_path's one call)
+    // (the face's direct light, its lights sampled once (hit_path's given vertex: hit_direct), then the indirect
+    // light: the radiance cache's open-air entries' at the point where the cache holds the point's own cell (its
+    // coverage, the cache's own rule: lt/indirect_cache.glsl's cache_volume), their e0, e1 and dome share exact, no
+    // ray; else the side's, one cosine ray from the point (a point's cone: no width where it leaves, one cosine
+    // sample's share of the hemisphere), which ends at what it meets: its albedo times its whole light from the cache
+    // (hit_path's hit_cached), the dome where it leaves the scene. No path beyond that hit and no light sampled there:
+    // the cache holds them (~/dev/rt2-speed-architecture.md). The lightmap is no light here (an offline reference
+    // only). The two through hit_path's one call)
     vec3 front = vec3(0.0), indirect = vec3(0.0);
     bool escaped = false;
     float coverage = 0.0;
-    bool held = false;
-    vec3 cached = (pass.control.w & CACHE_ON) != 0 ? cache_query(p, side, coverage, held) : vec3(0.0);
+    vec3 air_e0 = vec3(0.0), air_e1 = vec3(0.0), air_sky = vec3(0.0);
+    bool held = (pass.control.w & CACHE_ON) != 0 && cache_volume(p, air_e0, air_e1, air_sky, coverage);
     bool known = held && (coverage >= 1.0 || random(h) < coverage);
     for (int face = 0; face < 2; face++)
     {
         if (face == 1 && known)
-        {
-            indirect = cached;
             break;
-        }
         vec3 d = vec3(0.0);
         vec2 cone = vec2(0.0);
         if (face == 1)
@@ -2084,13 +2142,13 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
         front = vec3(0.0);
     if (any(isnan(indirect)) || any(isinf(indirect)))
         indirect = vec3(0.0);
-    vec3 e = front + indirect;
-    vec3 e1 = 3.0 * luminance_of(front) * n + 3.0 * luminance_of(indirect) * side;
+    vec3 e = front + (known ? air_e0 : indirect);
+    vec3 e1 = 3.0 * luminance_of(front) * n + (known ? air_e1 : 3.0 * luminance_of(indirect) * side);
     // (the light the fog's colour is relative to, lt/fog.glsl's fog_step_scatter: the same quantity as its reference
     // e0_sky, the lights' own (the direct light: the suns and the fill, each by its visibility here, and the lamps)
     // and the dome's where the indirect ray leaves the scene, never the bounce (the tag's lit colour already holds all
     // that open air receives); its luminance)
-    float sky = luminance_of(front + (escaped ? indirect : vec3(0.0)));
+    float sky = luminance_of(front + (known ? air_sky : escaped ? indirect : vec3(0.0)));
     // (the frame before's cell of this point: the previous camera's)
     vec3 mean0 = vec3(0.0), mean1 = vec3(0.0);
     float count = 0.0, mean_sky = 0.0;
