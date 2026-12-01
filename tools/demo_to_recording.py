@@ -40,6 +40,7 @@ layout) is said so plainly: that moment needs a fresh F8 on a current build.
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -54,7 +55,7 @@ import rt2_scorecard  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "goat-rig/rt2-bench"
 TICKS_PER_SECOND = 30
-SECONDS = 360  # (a run's limit in real seconds: a safety cap only, debug.demo_stop ends the game; a 4K
+SECONDS = float(os.environ.get("RT2_RECORD_SECONDS", "360"))  # (RT2_RECORD_SECONDS: another cap, for a slow build) (a run's limit in real seconds: a safety cap only, debug.demo_stop ends the game; a 4K
 # ray-traced side with the bounce takes over 115 s)
 # (the game's log lines saying it will not play a demo: demo.c's demo_open)
 DEMO_REFUSED = r"does not play|recorded by another build|is not a demo|damaged header|cannot open"
