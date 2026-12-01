@@ -928,7 +928,8 @@ int tree_cosine_candidate(vec3 o, vec3 n, vec2 u, int receiver, out vec2 xi)
     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
     float s = bary.x + bary.y;
     xi = vec2(s * s, s > 0.0 ? bary.y / s : 0.0);
-    return int(ltree.words[tree_leaf_slot(ltree.words[3], tree_built_count(), uint(emitter))]);
+    uint leaf = ltree.words[tree_leaf_slot(ltree.words[3], table.words[ltree.words[4]], uint(emitter))];
+    return leaf == TREE_NONE ? -1 : int(leaf);
 }
 
 // how many of count candidates the tree's leaves take beside the rule's groups (their total groups_power, the
@@ -1028,10 +1029,43 @@ uint tree_spread(uint v)
     return v;
 }
 
+// whether an emitter sends no light whatever its object's colours: an object's model material whose
+// self-illumination mask (the multipurpose map's green, material_model's r0) is 0 at the evaluation every sample of
+// its leaf reads (tree_light's and tree_leaf's: the triangle's middle over its own footprint), its emission base x
+// mask x colour x tint x detail then 0, and no light-free offset (the double-biased add's after the reflection,
+// 2 detail - 1, which no mask scales). Its samples' light is 0 (the tree's and the cosine ray's: tree_light), so the
+// tree leaves it out (tree_codes): every walk a level shorter for each halving of the leaves, and the candidates
+// the power's floor gave it (tree_leaf) go to emitters that light
+bool tree_dark(uint emitter)
+{
+    uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
+    if (tree_entry_slot(entry) == TREE_NONE || tree_entry_glow(entry))
+        return false;
+    uint material = table.words[entry + 11u], bits = table.words[HIT_EVALS + material * 32u + 1u];
+    if ((bits & 15u) != EVAL_CLASS_MODEL ||
+        ((bits & EVAL_DETAIL_AFTER_REFLECTION) != 0u && ((bits >> 6) & 3u) == 2u))
+        return false;
+    uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u];
+    uint record = mesh << 2, attributes = table.words[record + 1u], corners = table.words[record] + primitive * 3u;
+    vec2 uv[3];
+    for (int k = 0; k < 3; k++)
+    {
+        uint first = attributes + table.words[corners + uint(k)] * 6u;
+        uv[k] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+    }
+    // (its colours white: the mask's zero is the colours' every product's)
+    Material m = material_model(material, (uv[0] + uv[1] + uv[2]) / 3.0, uv[1] - uv[0], uv[2] - uv[0], mat3(1.0),
+        vec3(0.0, 0.0, -1.0), vec3(1.0), vec3(1.0));
+    return m.known && all(equal(m.emission, vec3(0.0)));
+}
+
 void tree_codes(uint i)
 {
     uint n = tree_count(), at = tree_code_word(0u, i);
-    if (i >= n)
+    // (the map from the list's emitters to their leaves: none until the leaves say, a dark emitter's never)
+    if (i < n)
+        ltree.words[tree_leaf_slot(tree_padded(), n, i)] = TREE_NONE;
+    if (i >= n || tree_dark(i))
     {
         ltree.words[at] = TREE_NONE;
         ltree.words[at + 1u] = i;
@@ -1076,10 +1110,26 @@ int tree_delta(int a, int b, int n, uint sorted)
     return 31 - findMSB(ca ^ cb);
 }
 
+// how many emitters light (tree_dark's left out): the sorted codes' first TREE_NONE (the padding's and the dark
+// emitters' code, above every real one)
+uint tree_lit(uint sorted)
+{
+    uint low = 0u, high = tree_count();
+    while (low < high)
+    {
+        uint middle = (low + high) >> 1;
+        if (ltree.words[tree_code_word(sorted, middle)] != TREE_NONE)
+            low = middle + 1u;
+        else
+            high = middle;
+    }
+    return low;
+}
+
 void tree_build(uint index)
 {
-    int n = int(tree_count()), i = int(index);
     uint sorted = tree_half();
+    int n = int(tree_lit(sorted)), i = int(index);
     if (i == 0)
     {
         ltree.words[0] = uint(n);
@@ -1222,12 +1272,11 @@ void tree_material(uint r)
 
 void tree_leaf(uint i)
 {
-    uint n = tree_count();
-    if (i >= n)
+    if (i >= ltree.words[0])
         return;
     uint emitter = ltree.words[tree_code_word(ltree.words[2], i) + 1u];
     // (the map from the list's emitters to their leaves: the cosine ray's candidates, tree_cosine_candidate)
-    ltree.words[tree_leaf_slot(tree_padded(), n, emitter)] = i;
+    ltree.words[tree_leaf_slot(tree_padded(), tree_count(), emitter)] = i;
     uint material = table.words[tree_list() + 8u + emitter * TREE_EMITTER_WORDS + 11u];
     vec3 a = tree_corner(emitter, 0), b = tree_corner(emitter, 1), c = tree_corner(emitter, 2);
     float twice;
@@ -1295,8 +1344,7 @@ void tree_cone_union(inout vec3 axis, inout float o, inout float e, vec3 axis2, 
 
 void tree_refit(uint i)
 {
-    uint n = tree_count();
-    if (i >= n)
+    if (i >= ltree.words[0])
         return;
     uint stamp = floatBitsToUint(pass.indirect[2].x), node = ltree.words[tree_node(i) + 14u];
     while (node != TREE_NONE)
