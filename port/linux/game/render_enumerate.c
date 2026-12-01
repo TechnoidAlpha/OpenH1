@@ -2005,7 +2005,10 @@ void render_enumerate_effects(void)
 	effect_sprite_emitter = TRUE;
 	glow_port_enumerate(effect_sprite);
 	effect_sprite_emitter = FALSE;
+	/* (rain and snow: lit by the light grid, weather_particle_systems.c) */
+	effect_sprite_lit = TRUE;
 	weather_particle_systems_port_enumerate(effect_sprite);
+	effect_sprite_lit = FALSE;
 	/* (a contrail's shader is drawn as an effect's: rasterizer_xbox_transparent_geometry.c) */
 	tag_iterator_new(&iterator, CONTRAIL_DEFINITION_TAG);
 	while ((tag_index = tag_iterator_next(&iterator)) != NONE)

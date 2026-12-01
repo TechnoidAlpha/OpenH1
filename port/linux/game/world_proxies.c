@@ -1426,8 +1426,9 @@ long world_proxies_scene(float const camera_position[3], float reach, struct wor
 		short node_count, shape_index, permutation_count;
 		int fielded = 0;
 
-		/* (a static placement the field holds is the structure's) */
-		if (!set || instance->baked)
+		/* (a static placement the field holds is the structure's; a held
+		weapon its holder's shapes cover) */
+		if (!set || instance->baked || instance->held)
 			continue;
 		node_count = world_proxies_source_nodes(instance->id, world_proxies.frames, WORLD_PROXIES_SOURCE_MAXIMUM_NODES);
 		if (node_count <= 0)
@@ -1488,7 +1489,9 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 		it comes, faded in) */
 		int fielded = 0, boxless;
 
-		if (!set)
+		/* (nor a held weapon: its holder's shapes cover it, and it would
+		shade the hands holding it) */
+		if (!set || instance->held)
 			continue;
 		node_count = world_proxies_source_nodes(instance->id, world_proxies.frames, WORLD_PROXIES_SOURCE_MAXIMUM_NODES);
 		if (node_count <= 0)

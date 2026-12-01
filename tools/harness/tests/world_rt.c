@@ -144,13 +144,23 @@ second wound against its normals), one on node 1, whose default inverse
 moves it 10 back along x; every other definition none) */
 static int model_on, model_asked;
 
-long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4])
+/* (every model drawn at one detail) */
+short world_rt_source_detail(long definition, long object_index)
+{
+	(void)definition;
+	(void)object_index;
+	return 0;
+}
+
+long world_rt_source_model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh,
+	float (*inverses)[3][4])
 {
 	static const float positions[9][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 0, 1 }, { 0, 1, 1 },
 		{ 10, 0, 0 }, { 11, 0, 0 }, { 10, 1, 0 } };
 	static const unsigned long corners[3][3] = { { 0, 1, 2 }, { 3, 5, 4 }, { 6, 7, 8 } };
 	int vertex, triangle, node;
 
+	(void)detail;
 	if (!model_on || definition != 7)
 		return 0;
 	model_asked++;
@@ -196,9 +206,10 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 }
 
 /* (no model has additive parts: no object lamps here) */
-long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh)
+long world_rt_source_model_lamps(long definition, short detail, struct world_rt_source_mesh *mesh)
 {
 	(void)definition;
+	(void)detail;
 	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
 	return 0;
 }

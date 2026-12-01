@@ -200,6 +200,14 @@ void hit_material_approximate(inout Hit hit, uint at, vec2 st, bool reflection)
     }
 }
 
+// the instances a pixel's rays meet (owner its owner word): the world's pixels every one but the first-person
+// weapon's, the viewer's own body too (MASK_SHADOW, the direct light's); the weapon's pixels, whose rays start at the
+// eye inside that body, not the body (MASK_AO)
+uint pixel_mask(uint owner)
+{
+    return first_person(owner) ? MASK_AO : MASK_SHADOW;
+}
+
 // the first surface along d (unit) of the instances mask takes (alpha-tested; skip's object left out, -1 none, the
 // structure never), its ray cone cone (x its width at origin, y its apex angle: lt/material.glsl's ray cones): where,
 // its normals (toward the ray), and its material: the material table's evaluation (lt/material.glsl's
@@ -208,10 +216,11 @@ void hit_material_approximate(inout Hit hit, uint at, vec2 st, bool reflection)
 // handoff). reflection: a reflection's ray (only the approximate reading's level differs). The lightmap is no part of
 // a hit: its light is the pass's, at the hit.
 // The viewer's own body (the third-person model a local player sees from in first person, the instances'
-// XGPU_WORLD_AO_INSTANCE_PLAYER), by ~/dev/rt2-realtime-design.md section 1.3's rule: the eye never sees it (it sees
-// the first-person weapon and hands, drawn where the body is not), so the rays that carry light to what the eye sees
-// leave it out, as the direct light's shadow rays do (MASK_AO: the bounce's); a reflection shows it, as a mirror
-// shows the player (MASK_REFLECTIONS)
+// XGPU_WORLD_AO_INSTANCE_PLAYER, its held weapon with it), by ~/dev/rt2-realtime-design.md section 10's rule: the eye
+// never sees it (it sees the first-person weapon and hands, drawn where the body is not), yet it is in the world, so a
+// ray from the world's pixels meets it as any object (pixel_mask: its shadow in the bounce and the sky's light, as in
+// the direct light's; it shows in a reflection, as a mirror shows the player), and only the weapon's pixels' rays,
+// which start at the eye inside it, leave it out (MASK_AO)
 Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask, vec2 cone)
 {
     Hit hit;
@@ -471,7 +480,7 @@ vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 {
     vec3 d = cosine_direction(n, stratified(pixel, salt));
     vec3 origin = p + n * ray_lift(p);
-    return sky_light_along(d) * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_AO);
+    return sky_light_along(d) * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_SHADOW);
 }
 
 // the suns' direct light at a bounce's or a reflection's hit: ONE ray a sun, the narrow sun and the wide fill alike,
@@ -597,16 +606,16 @@ vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out f
 // holds none of its own: it moves, its shadows its own) and a given vertex (the light grid's point in the air) keep
 // the sampled direct light.
 //
-// hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max and
-// cone the trace's), its albedo x (its direct light (the above, or hit_direct at salt) + its indirect light (the
+// hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max, mask
+// and cone the trace's; the next vertex's ray every instance's but the first-person weapon's, MASK_SHADOW), its albedo x (its direct light (the above, or hit_direct at salt) + its indirect light (the
 // above, the next bounce's direction and its own direct light at salt_next)); a ray that leaves a level lit live the
 // dome's, one
 // that meets no surface's attributes 0. given: the first vertex is given (first, not traced), and onward false its
 // direct light alone (not by its albedo). Its vertices are one loop's, each one trace and one hit_direct: the hit's
 // direct light (every list's RIS and the light tree within it) is the light pass's heaviest code, and each call of it
 // one more copy of it for the shader compiler (~/dev/rt2-compile-fix.md)
-vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given, bool onward, ivec2 pixel, float salt,
-    float salt_next, inout uint h, inout Hit first)
+vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, bool given, bool onward, ivec2 pixel,
+    float salt, float salt_next, inout uint h, inout Hit first)
 {
     vec3 direct0 = vec3(0.0);
     for (int depth = 0; depth < 2; depth++)
@@ -615,7 +624,7 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, vec2 cone, bool given,
         if (depth == 0 && given)
             hit = first;
         else
-            hit = trace(origin, d, t_max, skip, false, MASK_AO, cone);
+            hit = trace(origin, d, t_max, skip, false, depth == 0 ? mask : MASK_SHADOW, cone);
         if (depth == 0)
         {
             first = hit;
@@ -748,7 +757,7 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
         // M5 makes them the materials' emission, ~/dev/rt2-material-pass.md section 5)
         // (a miss: the dome's where the level is lit live (real), hit_path's)
         Hit hit;
-        vec3 got = hit_path(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner),
+        vec3 got = hit_path(origin, d, real ? SUN_REACH : BOUNCE_REACH, int(owner), pixel_mask(owner),
             vec2(2.0 * pixel_wide(p), lobe_spread(dot(d, shaded) / 3.14159265, float(rays))), false, true, pixel,
             6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
         // (a ray that left the scene: its share of the sky's direct light, the rest the pixel's sky sample's,
@@ -1208,7 +1217,7 @@ void cache_vertex(vec3 origin, vec3 w, float wide, ivec2 pixel, float salt, inou
     out vec3 direct_dynamic, out vec3 lit_static, out vec3 lit_dynamic)
 {
     direct = direct_dynamic = lit_static = lit_dynamic = vec3(0.0);
-    hit = trace(origin, w, SUN_REACH, -1, false, MASK_AO, vec2(wide, lobe_spread(1.0 / 6.2831853, 1.0)));
+    hit = trace(origin, w, SUN_REACH, -1, false, MASK_SHADOW, vec2(wide, lobe_spread(1.0 / 6.2831853, 1.0)));
     if (!hit.hit)
     {
         direct = sky_light_along(w);
@@ -1675,10 +1684,10 @@ float gi_visible(GiReservoir r, vec3 p, vec3 n, uint owner)
 {
     vec3 origin = ray_origin(p, n);
     if (r.sky)
-        return visible_from(origin, r.x, SUN_REACH, int(owner), owner, owner, MASK_AO);
+        return visible_from(origin, r.x, SUN_REACH, int(owner), owner, owner, pixel_mask(owner));
     vec3 end = r.x + r.normal * ray_lift(r.x), v = end - origin;
     float t = length(v);
-    return t > 0.0 ? visible_from(origin, v / t, t, int(owner), owner, owner, MASK_AO) : 0.0;
+    return t > 0.0 ? visible_from(origin, v / t, t, int(owner), owner, owner, pixel_mask(owner)) : 0.0;
 }
 
 // the target with its visibility (the ray only where the rest is not 0)
@@ -1788,7 +1797,7 @@ vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
         // (a cosine ray about the geometric normal: the target's own cosine)
         vec3 d = cosine_direction(n, stratified(pixel, 5.0 + 17.0 * float(k)));
         Hit hit;
-        vec3 light = hit_path(origin, d, live ? SUN_REACH : BOUNCE_REACH, int(owner),
+        vec3 light = hit_path(origin, d, live ? SUN_REACH : BOUNCE_REACH, int(owner), pixel_mask(owner),
             vec2(pixel_wide(p), lobe_spread(max(dot(d, n), 0.0) / RESTIR_PI, float(candidates))), false, true, pixel,
             6.0 + 17.0 * float(k), 7.0 + 17.0 * float(k), h, hit);
         GiReservoir s = gi_none(hash);
@@ -1996,8 +2005,8 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             cone = vec2(0.0, lobe_spread(max(dot(d, side), 0.0) / 3.14159265, 1.0));
         }
         Hit at = here;
-        vec3 got = hit_path(p, d, SUN_REACH, -1, cone, face < 2, face == 2, texel, face == 0 ? 31.0 : 33.0, 34.0, h,
-            at);
+        vec3 got = hit_path(p, d, SUN_REACH, -1, MASK_SHADOW, cone, face < 2, face == 2, texel, face == 0 ? 31.0 : 33.0,
+            34.0, h, at);
         if (face == 0)
             front = got;
         else if (face == 1)

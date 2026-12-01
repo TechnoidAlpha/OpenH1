@@ -31,13 +31,13 @@ CONTROLS = [
     # the box's centre left at the node's origin
     ("\t\t\tposition += frame->axes[column][row] * sphere[column];\n", "", "arithmetic"),
     # the static scenery the field and its pages hold traced as an object (its occlusion twice)
-    ("unsigned long owner = structure ? 0 : world_rt_owner(object->id);",
-     "unsigned long owner = world_rt_owner(object->id);", "frame"),
+    ("unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);",
+     "unsigned long owner = world_rt_owner(object->held ? object->holder : object->id);", "frame"),
     # ... or left out (rays through the trees and rocks)
-    ("\t\tdefinition = world_rt_definition(object->definition);\n",
-     "\t\tif (object->baked)\n\t\t\tcontinue;\n\t\tdefinition = world_rt_definition(object->definition);\n", "frame"),
+    ("\t\tdefinition = world_rt_definition(object->definition,\n",
+     "\t\tif (object->baked)\n\t\t\tcontinue;\n\t\tdefinition = world_rt_definition(object->definition,\n", "frame"),
     # a definition's meshes made again each time it is drawn
-    ("\t\tif (entry->definition == definition)\n\t\t\treturn entry;\n", "", "frame"),
+    ("\t\tif (entry->definition == definition && entry->detail == detail)\n\t\t\treturn entry;\n", "", "frame"),
     # the structure's mesh not made again for another BSP
     ("\tif (bsp_index == world_rt.bsp_index)\n\t{", "\tif (world_rt.structure)\n\t{", "frame"),
     # a box for anything with no collision geometry (an emitter's, the sky's ring's sphere)

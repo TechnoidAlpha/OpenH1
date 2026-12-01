@@ -46,6 +46,9 @@ nodes. Read only; render-only.
 #include "world_proxies_source.h"
 #include "world_rt.h"
 #include "world_scene.h"
+#include "model_detail.h"
+#include "render/render.h"
+#include "rasterizer/rasterizer_console_vars.h"
 #include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
 
@@ -267,12 +270,13 @@ enum
 	/* (models.c's) a part not drawn; one whose vertices name its own nodes */
 	_world_rt_model_part_stripped_bit = 0,
 	_world_rt_model_part_local_nodes_bit = 1,
-	/* the levels of detail (models.c's), and the one the rays take: the
-	second most detailed, the nearest there is where a permutation has
-	none (docs/rt-plan/1-geometry.md: one level for every view) */
+	/* the levels of detail (models.c's NUMBER_OF_DETAIL_LEVELS_PER_MODEL) */
 	_world_rt_model_detail_levels = 5,
-	_world_rt_model_detail_rays = 3,
 };
+
+/* an object's size on the screen, as its level of detail is chosen
+(source/render/render_objects.c) */
+real render_objects_port_level_of_detail_pixels(long object_index);
 
 /* ---------- private code */
 
@@ -1037,7 +1041,66 @@ what it adds) */
 	return TRUE;
 }
 
-static long model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4], int lamps)
+/* a model's level of detail and its permutations' rules (model_detail.h)
+as render_model chooses them for a size on the screen (its
+level_of_detail_pixels) */
+static void model_detail_drawn(struct model const *model, real pixels, short *level, short *rules)
+{
+	real detail_pixels = pixels * halo_model_detail_scale(TRUE);
+
+	*level = _world_rt_model_detail_levels - 1;
+	while (*level > 0 && detail_pixels < model->detail_cutoff_pixels[*level])
+		(*level)--;
+	if (rasterizer_debug_options.debug_model_lod != NONE)
+		*level = (short)PIN(rasterizer_debug_options.debug_model_lod, 0, _world_rt_model_detail_levels - 1);
+	*rules = model_detail_rules(model, pixels);
+}
+
+/* the geometry a model's region draws (its first permutation) at a detail
+(world_rt.h's world_rt_source_detail: level + levels x rules) */
+static short model_detail_region_geometry(struct model const *model, struct model_region const *region, short detail)
+{
+	struct model_region_permutation const *permutation;
+
+	if (region->permutations.count <= 0 || !region->permutations.address)
+		return NONE;
+	permutation = TAG_BLOCK_GET_ELEMENT(&region->permutations, 0, struct model_region_permutation);
+	return model_detail_geometry_index(model, permutation, (short)(detail % _world_rt_model_detail_levels),
+		(short)(detail / _world_rt_model_detail_levels));
+}
+
+short world_rt_source_detail(long definition, long object_index)
+{
+	struct model const *model = definition_model(definition);
+	short level, rules, detail, other, region_index;
+
+	if (!model || !model->regions.address || !model->geometries.address)
+		return 0;
+	/* (an object at its size on the screen; a view model at 0, as
+	first_person_weapons.c draws it) */
+	model_detail_drawn(model, object_index != NONE ? render_objects_port_level_of_detail_pixels(object_index) : 0.0f,
+		&level, &rules);
+	detail = (short)(level + _world_rt_model_detail_levels * rules);
+	/* (the first detail that draws the same geometry in every region: one
+	mesh for the levels and rules that draw the same) */
+	for (other = 0; other < detail; other++)
+	{
+		for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
+		{
+			struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index,
+				struct model_region);
+
+			if (model_detail_region_geometry(model, region, other) != model_detail_region_geometry(model, region, detail))
+				break;
+		}
+		if (region_index >= MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT))
+			return other;
+	}
+	return detail;
+}
+
+static long model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
+	int lamps)
 {
 	struct model const *model;
 	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
@@ -1081,20 +1144,9 @@ static long model_mesh(long definition, struct world_rt_source_mesh *mesh, float
 		for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
 		{
 			struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
-			struct model_region_permutation const *permutation;
-			short geometry_index = NONE, level, step;
+			/* (the geometry it draws at the detail drawn: none, none traced) */
+			short geometry_index = model_detail_region_geometry(model, region, detail);
 
-			if (region->permutations.count <= 0 || !region->permutations.address)
-				continue;
-			permutation = TAG_BLOCK_GET_ELEMENT(&region->permutations, 0, struct model_region_permutation);
-			/* (the rays' level, or the nearest there is: the less detailed first) */
-			for (step = 0; step < 2 * _world_rt_model_detail_levels && !VALID_INDEX(geometry_index, model->geometries.count);
-				step++)
-			{
-				level = (short)(_world_rt_model_detail_rays + (step & 1 ? (step + 1) / 2 : -(step / 2)));
-				if (level >= 0 && level < _world_rt_model_detail_levels)
-					geometry_index = permutation->geometry_indices[level];
-			}
 			if (!VALID_INDEX(geometry_index, model->geometries.count))
 				continue;
 			{
@@ -1133,14 +1185,15 @@ static long model_mesh(long definition, struct world_rt_source_mesh *mesh, float
 	return mesh->triangle_count;
 }
 
-long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4])
+long world_rt_source_model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh,
+	float (*inverses)[3][4])
 {
-	return model_mesh(definition, mesh, inverses, FALSE);
+	return model_mesh(definition, detail, mesh, inverses, FALSE);
 }
 
-long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh)
+long world_rt_source_model_lamps(long definition, short detail, struct world_rt_source_mesh *mesh)
 {
-	return model_mesh(definition, mesh, NULL, TRUE);
+	return model_mesh(definition, detail, mesh, NULL, TRUE);
 }
 
 unsigned long world_rt_source_image(unsigned int image)
@@ -1231,7 +1284,7 @@ short world_rt_source_definition(long definition, float sphere[4], int *item)
 
 /* the first-person weapon's and hands' models as last drawn: each local
 player's, its models and their nodes (world space), the unit holding them,
-the frame drawn in */
+the frame drawn in, and the view's camera then (its eye, forward and up) */
 static struct
 {
 	long model;
@@ -1239,6 +1292,7 @@ static struct
 	unsigned long frame;
 	short node_count;
 	struct world_proxies_frame frames[WORLD_RT_NODES];
+	float eye[3], forward[3], up[3];
 } first_person_drawn[MAXIMUM_LOCAL_PLAYERS][2];
 static unsigned long first_person_frame;
 
@@ -1258,6 +1312,9 @@ void world_rt_source_first_person_drawn(short local_player_index, int which, lon
 	first_person_drawn[local_player_index][which].unit = unit_index;
 	first_person_drawn[local_player_index][which].frame = first_person_frame;
 	first_person_drawn[local_player_index][which].node_count = (short)MIN(model->nodes.count, WORLD_RT_NODES);
+	memcpy(first_person_drawn[local_player_index][which].eye, &render.camera.position.x, sizeof(float[3]));
+	memcpy(first_person_drawn[local_player_index][which].forward, &render.camera.forward.i, sizeof(float[3]));
+	memcpy(first_person_drawn[local_player_index][which].up, &render.camera.up.i, sizeof(float[3]));
 	for (node_index = 0; node_index < first_person_drawn[local_player_index][which].node_count; node_index++)
 	{
 		struct world_proxies_frame *frame = &first_person_drawn[local_player_index][which].frames[node_index];
@@ -1274,9 +1331,49 @@ void world_rt_source_first_person_drawn(short local_player_index, int which, lon
 	}
 }
 
+/* a camera's axes, forward, left and up, unit and square (its up made
+square to its forward); FALSE where it has none */
+static int first_person_axes(float const forward[3], float const up[3], float axes[3][3])
+{
+	float length;
+	int k;
+
+	length = sqrtf(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
+	if (!(length > 0.0f))
+		return FALSE;
+	for (k = 0; k < 3; k++)
+		axes[0][k] = forward[k] / length;
+	axes[1][0] = up[1] * axes[0][2] - up[2] * axes[0][1];
+	axes[1][1] = up[2] * axes[0][0] - up[0] * axes[0][2];
+	axes[1][2] = up[0] * axes[0][1] - up[1] * axes[0][0];
+	length = sqrtf(axes[1][0] * axes[1][0] + axes[1][1] * axes[1][1] + axes[1][2] * axes[1][2]);
+	if (!(length > 0.0f))
+		return FALSE;
+	for (k = 0; k < 3; k++)
+		axes[1][k] /= length;
+	axes[2][0] = axes[0][1] * axes[1][2] - axes[0][2] * axes[1][1];
+	axes[2][1] = axes[0][2] * axes[1][0] - axes[0][0] * axes[1][2];
+	axes[2][2] = axes[0][0] * axes[1][1] - axes[0][1] * axes[1][0];
+	return TRUE;
+}
+
+/* a world vector seen from one camera's axes (then) carried to another's
+(now): as the view model is, fixed in the view */
+static void first_person_carry(float const then[3][3], float const now[3][3], float const v[3], float out[3])
+{
+	float local[3];
+	int i, k;
+
+	for (i = 0; i < 3; i++)
+		local[i] = then[i][0] * v[0] + then[i][1] * v[1] + then[i][2] * v[2];
+	for (k = 0; k < 3; k++)
+		out[k] = now[0][k] * local[0] + now[1][k] * local[1] + now[2][k] * local[2];
+}
+
 short world_rt_source_first_person(int which, long *model, long *unit, struct world_proxies_frame *frames, short maximum)
 {
 	short count;
+	float then[3][3], now[3][3];
 
 	/* (the first local player's, drawn since world_rt_source_first_person_next) */
 	if (which < 0 || which > 1 || first_person_drawn[0][which].frame != first_person_frame ||
@@ -1286,6 +1383,33 @@ short world_rt_source_first_person(int which, long *model, long *unit, struct wo
 	*model = first_person_drawn[0][which].model;
 	*unit = first_person_drawn[0][which].unit;
 	memcpy(frames, first_person_drawn[0][which].frames, sizeof(*frames) * (size_t)count);
+	/* (drawn in the frame before, fixed in that view: placed in this one's,
+	where its pixels are, the view's own camera now; its animation's step
+	since is the frame's alone) */
+	if (render.local_player_index == 0 &&
+		first_person_axes(first_person_drawn[0][which].forward, first_person_drawn[0][which].up, then) &&
+		first_person_axes(&render.camera.forward.i, &render.camera.up.i, now))
+	{
+		short node_index;
+		int axis, k;
+
+		for (node_index = 0; node_index < count; node_index++)
+		{
+			float offset[3], carried[3];
+
+			for (axis = 0; axis < 3; axis++)
+			{
+				first_person_carry((float const (*)[3])then, (float const (*)[3])now, frames[node_index].axes[axis],
+					carried);
+				memcpy(frames[node_index].axes[axis], carried, sizeof(carried));
+			}
+			for (k = 0; k < 3; k++)
+				offset[k] = frames[node_index].position[k] - first_person_drawn[0][which].eye[k];
+			first_person_carry((float const (*)[3])then, (float const (*)[3])now, offset, carried);
+			for (k = 0; k < 3; k++)
+				frames[node_index].position[k] = (&render.camera.position.x)[k] + carried[k];
+		}
+	}
 	return count;
 }
 

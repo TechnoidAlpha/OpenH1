@@ -807,9 +807,10 @@ void world_ao_object_begin(long object_index)
 			reference = world_ao_reference(world_ao.volume, instance->lighting_point);
 		if (baked)
 			reference = WORLD_AO_REFERENCE_NO_FIELD;
-		/* (its own instances, which its pixels' rays leave out) */
+		/* (its own instances, which its pixels' rays leave out: a held
+		weapon's its holder's, whose own it is in the scene) */
 		if ((world_ao_mode() & WORLD_AO_RAYS) || world_ao_rt_wanted())
-			rays_owner = world_rt_owner(object_index);
+			rays_owner = world_rt_owner(world_proxies_source_rays_object(object_index));
 	}
 	halo_world_ao_object(owner, reference, rays_owner);
 }

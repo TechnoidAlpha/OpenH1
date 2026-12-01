@@ -162,6 +162,11 @@ int world_proxies_source_solid(long id)
 	return id == 400;
 }
 
+long world_proxies_source_rays_object(long id)
+{
+	return id;
+}
+
 /* (no sky in view: an interior's bake, all of its light occluded) */
 float world_proxies_source_sky_outdoor(void)
 {

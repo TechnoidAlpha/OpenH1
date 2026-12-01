@@ -118,6 +118,13 @@ struct world_proxies_source_instance
 	/* an object that casts no shadow (render_objects.c draws it none: its
 	definition's "does not cast shadow", a device's): b30's ring overhead */
 	int shadowless;
+	/* a held weapon or equipment (on a parent object: a unit's weapon, a
+	Warthog's gun), and that parent, its holder: the occlusion proxies leave
+	it out (its holder's shapes cover it); the ray-traced scene takes it as
+	its holder's own (world_rt.c: its holder's owner and kind, so the hands
+	holding it are not shaded by it, nor it by them). 0 and -1 otherwise */
+	int held;
+	long holder;
 };
 
 /* ---------- prototypes (port/linux/game/world_proxies_game.c) */
@@ -126,8 +133,8 @@ struct world_proxies_source_instance
 then _world_proxies_source_none). The vertices stay valid while the map is
 loaded */
 int world_proxies_source_definition(long definition, struct world_proxies_source *source);
-/* the frame's objects that may occlude (drawn, not a held weapon), at most
-maximum; returns how many */
+/* the frame's objects that may occlude (drawn; a held weapon marked held),
+at most maximum; returns how many */
 long world_proxies_source_instances(struct world_proxies_source_instance *instances, long maximum);
 /* a definition's occlusion field, if one is drawn (FALSE: none; its
 shapes' boxes shade, as before) */

@@ -337,20 +337,28 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 /* the same with its transparent surfaces after (their materials and
 triangles last: lt_emitters.c's glowing surfaces, not traced) */
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh);
+/* the detail a definition's model is drawn at (an object's, at its size on
+the screen; object_index -1 a view model's, the first-person weapon's or
+hands'), as render_model chooses it (models.c, display.model_detail's
+rules): its level plus the levels' count times the rules, the first such
+that draws the same geometry in every region (0 for a definition without a
+model) */
+short world_rt_source_detail(long definition, long object_index);
 /* a definition's model's render mesh, its model's space (its default pose),
-each vertex with its nodes: its regions' first permutations at one level of
-detail (the second most detailed), the opaque parts first, then the
-alpha-tested ones, the transparent ones counted (left_out). Its counts, then
-(arrays given) its data; with inverses (room for WORLD_RT_NODES), each
+each vertex with its nodes: its regions' first permutations at a detail
+(world_rt_source_detail's: the geometry drawn), the opaque parts first, then
+the alpha-tested ones, the transparent ones counted (left_out). Its counts,
+then (arrays given) its data; with inverses (room for WORLD_RT_NODES), each
 node's default inverse, the model's space into the node's (a row-major
 3x4); its triangles (0 none) */
-long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4]);
+long world_rt_source_model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh,
+	float (*inverses)[3][4]);
 /* ... and its additive transparent parts alone (a Pelican's bay lights:
 transparent shaders drawn adding to the frame), the ray-traced scene's
 object lamps (world_rt.c), each material's base map the shader's first
 map, its self-illumination white, its flags transparent; as
 world_rt_source_model_mesh, counted where the arrays are not given */
-long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh);
+long world_rt_source_model_lamps(long definition, short detail, struct world_rt_source_mesh *mesh);
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
