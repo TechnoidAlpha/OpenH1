@@ -2554,6 +2554,10 @@ struct pixel_state
 	(lt_glass_declare: 0 none), and, its layer's variant (xgpu_spirv_options'
 	glass_layer), the vector texture 3 is looked up by (0 none yet) */
 	unsigned int lt_glass, glass_ray;
+	/* the level's water with the pass on (lt_glass, XGPU_RT_REFLECTION_WATER):
+	its view's cosine to its rippled surface at the pixel, 0 to 1 (a float:
+	water_fresnel; 0 none) */
+	unsigned int water_cosine;
 	/* the sky map (lt_sky_irradiance: 0 none declared yet) */
 	unsigned int lt_sky;
 };
@@ -3134,6 +3138,11 @@ static void texture_stage(struct module *m, struct pixel_state *state, int stage
 		r = fsub(m, 3, fdiv(m, 3, fscale(m, 3, fscale(m, 3, n, constant_float(m, 2.0f)), fdot(m, n, e)),
 			splat(m, 3, fmax_scalar(m, 1, fdot(m, n, n), (float)1.0e-20))), e);
 		state->t[stage] = sample(m, state, stage, vec4_of(m, r, one));
+		/* (the level's water with the pass on: the eye's cosine to the
+		rippled normal there, for its tints' Fresnel: water_fresnel) */
+		if (stage == 3 && lt_glass(state) && state->program->rt_reflection == XGPU_RT_REFLECTION_WATER)
+			state->water_cosine = saturate(m, 1, fdiv(m, 1, fdot(m, n, e), ext1(m, GLSL_SQRT, m->t_float,
+				fmax_scalar(m, 1, fmul(m, 1, fdot(m, n, n), fdot(m, e, e)), (float)1.0e-20))));
 		/* (forward glass's layer: the bump map's reflection, its own mirror
 		ray's: glass_layer_words) */
 		if (stage == 3 && state->options->glass_layer)
@@ -3245,6 +3254,26 @@ static unsigned int fog_register(struct module *m, struct pixel_state *state)
 	return state->fog;
 }
 
+/* the level's water's reflection tint with the pass on, its first
+combiner's C0: the game weighs its view's perpendicular and parallel tints
+by the camera's forward axis to the water's plane, one colour a draw
+(rasterizer_xbox_water.c: (1 - a) parallel + a perpendicular, a =
+-forward . n); the tints handed over in the second combiner's own C0 and C1
+(unique per stage: it reads neither), each pixel weighs them so by its own
+view's cosine to the rippled surface (water_cosine, the bump map's normal
+and the eye vector the reflection is looked up by). A recording made before
+the tints were handed over (no unique constants) keeps the game's colour */
+static unsigned int water_fresnel(struct module *m, struct pixel_state *state, int stage,
+	const struct xgpu_combiner_stage *combiner)
+{
+	const struct xgpu_combiner_stage *second = &state->program->combiners[1];
+
+	if (!state->water_cosine || stage != 0 || (state->program->combiner_count & 0xf) < 2 || second->c0 != 1 ||
+		second->c1 != 1)
+		return uniform(m, U_PS_C0, combiner->c0 & 7);
+	return ext3(m, GLSL_F_MIX, m->t_v4, uniform(m, U_PS_C1, 1), uniform(m, U_PS_C0, 1), splat(m, 4, state->water_cosine));
+}
+
 /* a register's value (a vec4) for a combiner input; stage < 0 the final
 combiner's */
 static unsigned int register_value(struct module *m, struct pixel_state *state, unsigned long reg, int stage,
@@ -3254,7 +3283,7 @@ static unsigned int register_value(struct module *m, struct pixel_state *state, 
 		return state->zero4;
 	switch (reg)
 	{
-	case XGPU_REGISTER_C0: return stage < 0 ? uniform(m, U_PS_FINAL_C0, -1) : uniform(m, U_PS_C0, combiner->c0 & 7);
+	case XGPU_REGISTER_C0: return stage < 0 ? uniform(m, U_PS_FINAL_C0, -1) : water_fresnel(m, state, stage, combiner);
 	case XGPU_REGISTER_C1: return stage < 0 ? uniform(m, U_PS_FINAL_C1, -1) : uniform(m, U_PS_C1, combiner->c1 & 7);
 	case XGPU_REGISTER_FOG: return fog_register(m, state);
 	case XGPU_REGISTER_V0: return state->v0;
