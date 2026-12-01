@@ -453,33 +453,33 @@ vec4 di_grid_texel(ivec2 at)
     return best;
 }
 
-// the pixel's cell's groups and weights (the level's light sources')
-float di_cell_w[DI_SLOTS];
-int di_cell_g[DI_SLOTS];
+// the pixel's cell's groups and weights (the level's light sources'): its row in the light table (-1 none) and their
+// sum, the slots themselves read from the table where they are walked (di_cell_slots: two a texel), not kept (kept,
+// DI_SLOTS groups and weights live across the RIS were the kernels' registers and local memory)
+int di_cell_row;
 float di_cell_total;
+
+// texel t's two slots of the pixel's cell: their groups and weights (0 an empty slot's)
+void di_cell_slots(int t, out ivec2 g, out vec2 w)
+{
+    vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, di_cell_row), 0);
+    g = ivec2(int(e.x), int(e.z));
+    w = vec2(e.x >= 0.0 ? e.y : 0.0, e.z >= 0.0 ? e.w : 0.0);
+}
 
 void di_cell_read(vec3 p)
 {
     int cell = di_cell(p);
     di_cell_total = 0.0;
+    di_cell_row = cell < 0 ? -1 : pass.di.w + cell;
     if (cell < 0)
-    {
-        for (int k = 0; k < DI_SLOTS; k++)
-        {
-            di_cell_g[k] = -1;
-            di_cell_w[k] = 0.0;
-        }
         return;
-    }
-    int row = pass.di.w + cell;
     for (int t = 0; t < DI_STATIC_TEXELS; t++)
     {
-        vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, row), 0);
-        di_cell_g[2 * t] = int(e.x);
-        di_cell_w[2 * t] = e.x >= 0.0 ? e.y : 0.0;
-        di_cell_g[2 * t + 1] = int(e.z);
-        di_cell_w[2 * t + 1] = e.z >= 0.0 ? e.w : 0.0;
-        di_cell_total += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
+        ivec2 g;
+        vec2 w;
+        di_cell_slots(t, g, w);
+        di_cell_total += w.x + w.y;
     }
 }
 
@@ -509,8 +509,14 @@ float di_group_chance(int group)
     if (di_cell_total > 0.0)
     {
         float w = 0.0;
-        for (int slot = 0; slot < DI_SLOTS; slot++)
-            w += di_cell_g[slot] == group ? di_cell_w[slot] : 0.0;
+        for (int t = 0; t < DI_STATIC_TEXELS; t++)
+        {
+            ivec2 g;
+            vec2 slot_w;
+            di_cell_slots(t, g, slot_w);
+            w += g.x == group ? slot_w.x : 0.0;
+            w += g.y == group ? slot_w.y : 0.0;
+        }
         chance += (1.0 - global_share) * w / di_cell_total;
     }
     return chance;
@@ -528,10 +534,14 @@ int di_group_pick(float u)
     int last = -1;
     for (int slot = 0; slot < DI_SLOTS; slot++)
     {
-        up_to += di_cell_w[slot];
-        if (di_cell_w[slot] > 0.0)
+        ivec2 g;
+        vec2 w;
+        di_cell_slots(slot / 2, g, w);
+        float slot_w = (slot & 1) == 0 ? w.x : w.y;
+        up_to += slot_w;
+        if (slot_w > 0.0)
         {
-            last = di_cell_g[slot];
+            last = (slot & 1) == 0 ? g.x : g.y;
             if (v < up_to)
                 return last;
         }
