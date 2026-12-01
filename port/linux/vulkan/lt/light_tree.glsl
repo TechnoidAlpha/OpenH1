@@ -26,7 +26,8 @@
 // its material, its instance's owner, its slot, 2 spare words; its shader's intensity is its material record's,
 // tree_given). The structure's emitters (owner 0, slot TREE_NONE) have their corners in the world; a rigid object's
 // (each triangle of its node's mesh whose model material glows on it: its self-illumination colour not black) in its
-// mesh's space, placed each frame by its slot's instance (tree_entry_corner), its radiance its material's emission
+// mesh's space (a skinned one's rest corners, its corners this frame the skinning's output), placed each frame by its
+// slot's instance (tree_entry_corner), its radiance its material's emission
 // as drawn (tree_entry_material). The shape is built again when the set of emitters changes, refit every frame.
 //
 // An emitter's radiance (the one unit, as every light's): its material's evaluated emission there, the
@@ -55,6 +56,13 @@ layout(set = 4, binding = 3, std430) coherent buffer LightTree
 {
     uint words[];
 } ltree;
+
+// the skinning's output (xgpu_vulkan_rt.c's rt_skin: each skinned object's positions, three floats a vertex, in its
+// instance's space, at its slot's word 13), else the hit table: a skinned object's emitters' corners this frame
+layout(set = 4, binding = 5, std430) readonly buffer SkinOut
+{
+    uint words[];
+} skin_out;
 
 #define TREE_CODES 0
 #define TREE_SORT 1
@@ -323,7 +331,8 @@ int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
 
 // ---------- an emitter's entry in the list (the structure's corners in the world; a model's in its mesh's space,
 // placed by its slot's instance this frame: pass.owners.w, xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitter_slots_at, 16
-// words a slot, its transform (row-major 3x4) and its built instance's id at word 12)
+// words a slot, its transform (row-major 3x4), its built instance's id at word 12 and a skinned one's positions' word in
+// the skinning's output at word 13; a skinned model's corners those positions this frame, its list's its rest ones)
 
 // an entry's slot (TREE_NONE: the structure's)
 uint tree_entry_slot(uint entry)
@@ -336,6 +345,14 @@ uint tree_entry_instance(uint entry)
 {
     uint slot = tree_entry_slot(entry);
     return slot == TREE_NONE || pass.owners.w == 0u ? TREE_NONE : table.words[pass.owners.w + slot * 16u + 12u];
+}
+
+// a skinned model entry's positions' word in the skinning's output this frame (TREE_NONE: a rigid one's, or the
+// structure's)
+uint tree_entry_skin(uint entry)
+{
+    uint slot = tree_entry_slot(entry);
+    return slot == TREE_NONE || pass.owners.w == 0u ? TREE_NONE : table.words[pass.owners.w + slot * 16u + 13u];
 }
 
 // whether an entry's emitter is in the scene this frame
@@ -358,10 +375,18 @@ vec3 tree_entry_world(uint entry, vec3 v, float w)
         table.words[at + 9u], table.words[at + 10u], table.words[at + 11u])), x));
 }
 
-// an entry's corner k in the world this frame
+// an entry's corner k in the world this frame: a skinned one's as skinned (its vertex's in the skinning's output),
+// else its list's (a model's in its mesh's space)
 vec3 tree_entry_corner(uint entry, int k)
 {
-    uint at = entry + uint(k) * 3u;
+    uint at = entry + uint(k) * 3u, skin = tree_entry_skin(entry);
+    if (skin != TREE_NONE)
+    {
+        uint mesh = table.words[entry + 9u], primitive = table.words[entry + 10u];
+        at = skin + table.words[table.words[mesh << 2] + primitive * 3u + uint(k)] * 3u;
+        return tree_entry_world(entry, vec3(uintBitsToFloat(skin_out.words[at]),
+            uintBitsToFloat(skin_out.words[at + 1u]), uintBitsToFloat(skin_out.words[at + 2u])), 1.0);
+    }
     return tree_entry_world(entry, vec3(uintBitsToFloat(table.words[at]), uintBitsToFloat(table.words[at + 1u]),
         uintBitsToFloat(table.words[at + 2u])), 1.0);
 }
@@ -853,8 +878,17 @@ Material tree_emitter_emission(uint emitter, out float twice, out vec3 normal)
     vec3 cross_ab = cross(b - a, c - a);
     twice = length(cross_ab);
     normal = twice > 0.0 ? cross_ab / twice : vec3(0.0, 0.0, 1.0);
-    // (the side it lights: its vertices' normals', the side its shader draws)
-    if (dot(normal, tree_entry_world(entry, vertex_normal, 0.0)) < 0.0)
+    // (the side it lights: its vertices' normals', the side its shader draws; a skinned one's as its rest triangle
+    // (its list's corners) has it, which the skinning keeps: its corners' winding)
+    if (tree_entry_skin(entry) != TREE_NONE)
+    {
+        vec3 r0 = uintBitsToFloat(uvec3(table.words[entry], table.words[entry + 1u], table.words[entry + 2u]));
+        vec3 r1 = uintBitsToFloat(uvec3(table.words[entry + 3u], table.words[entry + 4u], table.words[entry + 5u]));
+        vec3 r2 = uintBitsToFloat(uvec3(table.words[entry + 6u], table.words[entry + 7u], table.words[entry + 8u]));
+        if (dot(cross(r1 - r0, r2 - r0), vertex_normal) < 0.0)
+            normal = -normal;
+    }
+    else if (dot(normal, tree_entry_world(entry, vertex_normal, 0.0)) < 0.0)
         normal = -normal;
     vec3 t, bt;
     float sz = normal.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + normal.z), fc = normal.x * normal.y * fa;
