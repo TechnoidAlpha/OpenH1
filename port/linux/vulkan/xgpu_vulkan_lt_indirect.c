@@ -115,6 +115,9 @@ history), with COMBINE the spatial reuse and the pixel's estimate */
 TREE_SCAN and TREE_GUIDE) */
 #define INDIRECT_TREE_SCAN 7u
 #define INDIRECT_TREE_GUIDE 8u
+/* (each leaf's triangle evaluated once, before the materials' sums and
+the leaves read it: lt/light_tree.glsl's TREE_EMIT) */
+#define INDIRECT_TREE_EMIT 9u
 /* (the tree's header's words, a node's, the draws' texels a row:
 lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 #define INDIRECT_TREE_HEADER 64u
@@ -897,7 +900,10 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		indirect.tree_bytes = bytes > indirect.tree_bytes ? bytes : indirect.tree_bytes;
 		host_logf(HOST_LOG_INFO, "vulkan: light transport: the light table made over %u emitters", count);
 	}
-	/* (each shader's normalization, then the leaves by it: at most a range a material) */
+	/* (each leaf's triangle evaluated, a texel each; then each shader's
+	normalization from them, then the leaves by it: at most a range a
+	material) */
+	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_EMIT, 0, list, padded, 0, count);
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_MATERIALS, 0, list, padded, 0,
 		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
