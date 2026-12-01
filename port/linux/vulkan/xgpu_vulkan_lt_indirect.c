@@ -144,7 +144,7 @@ history (a light that comes or goes starts it again by the light-id hash
 all the same, lt/indirect.glsl) */
 #define INDIRECT_BOUNCE_CAP_LIVE 128
 
-_Static_assert(INDIRECT_PARAMS_OFFSET + 80 <= 192 * 16, "the parameters within the uniforms");
+_Static_assert(INDIRECT_PARAMS_OFFSET + 96 <= 192 * 16, "the parameters within the uniforms");
 
 /* the kernel's parts (lt/indirect.glsl's LT_PART_*, tools/vulkan_lt_shaders.py's
 e1_indirect_<part>.frag): each mode that light hits its own kernel, the rest
