@@ -264,6 +264,12 @@ void world_rt_map_unloaded(void);
 meshes of its own (not the structure's, not an item's box): a ray meets its
 shape, so the light-transport pass's sun shadow is cast by it */
 int world_rt_object_traced(long object_index);
+/* (display.ray_traced_lighting) whether the last frame's scene lights by
+the object's own glow (a datum handle): a self-illuminated part of it that
+glows now, the light tree's emitter (rigid or skinned; not a light fixture
+lit live, whose glow's light is its spot), or an object lamp of its (an
+additive part) */
+int world_rt_object_glows(long object_index);
 /* (display.ray_traced_lighting) the last frame's object lamps: each a
 triangle of an object's self-illuminated surfaces where it glows, placed
 with the object (world-space corners, wound to glow toward their normal),

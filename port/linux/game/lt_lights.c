@@ -1391,7 +1391,6 @@ static void lt_gather_contrail_lamps(struct lt_inputs *in, struct lt_input_lamp 
 
 int lt_lights_object_glows(long object_index)
 {
-	unsigned long owner;
 	long index;
 
 	if (object_index == NONE || !lt_lights_pass_on())
@@ -1440,20 +1439,11 @@ int lt_lights_object_glows(long object_index)
 			lt_glowing_blend(lt_contrail_blend(contrail_definition_get(contrail->definition_index))) >= 0)
 			return TRUE;
 	}
-	/* (an object lamp of its: its additive or skinned glowing parts) */
-	{
-		float const (*corners)[9];
-		float const (*radiance)[3];
-		unsigned long const *owners;
-		long lamps = world_rt_lamps(&corners, &radiance, &owners);
-
-		owner = world_rt_owner(object_get_ultimate_parent(object_index));
-		for (index = 0; owner && index < lamps; index++)
-		{
-			if (owners[index] == owner)
-				return TRUE;
-		}
-	}
+	/* (a glow of its in the light tree, its rigid or skinned self-illuminated
+	parts, or an object lamp of its, its additive parts: its own or its
+	ultimate parent's) */
+	if (world_rt_object_glows(object_index) || world_rt_object_glows(object_get_ultimate_parent(object_index)))
+		return TRUE;
 	return FALSE;
 }
 

@@ -685,7 +685,8 @@ static void light_sources_objects(
 			if (light_sources.object_definitions[row] != object->definition_index)
 				continue;
 			/* (with the ray-traced lighting, an object that glows lights by
-			its glow, its real source: lt_lights.c's lamps) */
+			its glow, its real source: lt_lights.c's lamps, the light tree's
+			emitters) */
 			if (lt_lights_object_glows(iterator.index))
 				continue;
 			if (TEST_FLAG(_object_mask_unit, object->object.type) && !(object->object.body_vitality > 0.0f))

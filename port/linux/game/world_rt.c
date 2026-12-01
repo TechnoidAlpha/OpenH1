@@ -98,10 +98,11 @@ colour as drawn), by 1: a glow with no radiosity data emits what it shows,
 the same radiance a ray that hits it sees (lt/indirect.glsl's hit.glow):
 the glow is display-referred and the pass's unit 1 is display white, so what
 the camera sees of it is its radiance, with no class factor. A triangle that
-does not glow at all (luminance 0) is no lamp; its samples a side. A rigid
-model's own self-illuminated parts are the backend's light tree's (each
-node's mesh's emitting triangles, lt/light_tree.glsl), not lamps here: the
-lamps are a skinned model's and the additive parts' */
+does not glow at all (luminance 0) is no lamp; its samples a side. A
+model's own self-illuminated parts, rigid or skinned, are the backend's
+light tree's (each node's mesh's emitting triangles, a skinned one's as
+skinned, lt/light_tree.glsl), not lamps here: the lamps are the additive
+parts' */
 /* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
 #define WORLD_RT_UNEVALUATED 256
 /* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a rigid instance's pad) */
@@ -280,6 +281,12 @@ this map, world_rt_material_of) */
 	(as drawn or their collision meshes, not an item's box), by their
 	datum's absolute index: its id and that frame (world_rt_object_traced) */
 	unsigned long traced_id[WORLD_RT_TRACED], traced_frame[WORLD_RT_TRACED];
+	/* the objects whose glow the light tree takes this frame, by the same
+	index (world_rt_object_glows), and whether each of the frame's
+	instances can carry such a glow (world_rt_instance_colours: an object's
+	own, its glow not a light of its own) */
+	unsigned long glow_id[WORLD_RT_TRACED], glow_frame[WORLD_RT_TRACED];
+	unsigned char *instance_glows;
 	/* the frame's object lamps (world_rt_lamps): world-space corners,
 	radiance, their objects' owners; and the bitmaps decoded to find them
 	(ARGB words, NULL one that could not be read) */
@@ -1636,9 +1643,10 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		}
 		world_rt_source_mesh_free(&lamps);
 	}
+	/* (its self-illuminated parts the light tree's emitters, read from its
+	skinning as each object of it is posed: no lamps of them) */
 	if (world_rt_blended(mesh.vertices, mesh.vertex_count))
 	{
-		world_rt_lamps_made(entry, -1, &mesh, inverses);
 		made = world_rt_definition_skinned(&mesh, inverses, entry);
 		goto done;
 	}
@@ -1850,6 +1858,8 @@ static struct world_ao_instance *world_rt_instance_add(long *count, unsigned lon
 		world_rt.instance_objects[*count][0] = world_rt.adding_object;
 		world_rt.instance_objects[*count][1] = world_rt.adding_definition;
 	}
+	if (world_rt.instance_glows)
+		world_rt.instance_glows[*count] = 0;
 	instance = &world_rt.instances[(*count)++];
 	memset(instance, 0, sizeof(*instance));
 	instance->mesh = (unsigned int)mesh;
@@ -1960,6 +1970,14 @@ static void world_rt_instance_colours(long count)
 				words[2 * count + 3 * entries + 1] = si;
 				words[2 * count + 3 * entries + 2] = cc;
 				entries++;
+				/* (a model material that glows on it now: the light tree's
+				emitter, xgpu_vulkan_rt.c's rt_emitter_glows, the same test) */
+				if ((si & 0xFFFFFFu) && world_rt.instance_glows && world_rt.instance_glows[index] &&
+					((unsigned long)object & 0xffffu) < WORLD_RT_TRACED)
+				{
+					world_rt.glow_id[(unsigned long)object & 0xffffu] = (unsigned long)object;
+					world_rt.glow_frame[(unsigned long)object & 0xffffu] = world_rt.frame;
+				}
 			}
 		}
 		words[2 * index] = (unsigned int)first;
@@ -2090,6 +2108,8 @@ void world_rt_frame(unsigned long frame)
 		world_rt.objects = malloc(sizeof(*world_rt.objects) * WORLD_RT_OBJECTS);
 	if (!world_rt.instance_objects)
 		world_rt.instance_objects = malloc(sizeof(*world_rt.instance_objects) * WORLD_RT_INSTANCES);
+	if (!world_rt.instance_glows)
+		world_rt.instance_glows = malloc(WORLD_RT_INSTANCES);
 	if (!world_rt.instances || !world_rt.objects || !world_rt.poses)
 		return;
 	world_rt.adding_object = world_rt.adding_definition = -1;
@@ -2202,6 +2222,10 @@ void world_rt_frame(unsigned long frame)
 			world_rt_transform(&world_rt.frames[0], instance->transform);
 			world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
 			instance->pad = (unsigned int)object->id;
+			/* (its glowing parts the light tree's emitters, read from its
+			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
+			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+				world_rt.instance_glows[count - 1] = 1;
 			/* (its lamps, on their nodes as posed; none of a light fixture
 			lit live: its light is its spot, its lens's glow that light seen) */
 			if (definition->lamp_count > 0 && kind == WORLD_RT_OBJECT && !dynamic_lights_fixture_lit(object->id))
@@ -2245,6 +2269,10 @@ void world_rt_frame(unsigned long frame)
 				not the light tree's) */
 				if (fixture_lit)
 					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
+				/* (else its glowing parts the light tree's emitters, as its
+				node's render mesh: xgpu_vulkan_rt.c's rt_emitters_mesh) */
+				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+					world_rt.instance_glows[count - 1] = 1;
 			}
 		}
 		/* (its lamps, on their nodes, moved with it; as above, none of a
@@ -2353,6 +2381,26 @@ int world_rt_object_traced(long object_index)
 
 	return world_rt.framed && object_index != -1 && slot < WORLD_RT_TRACED &&
 		world_rt.traced_id[slot] == (unsigned long)object_index && world_rt.traced_frame[slot] == world_rt.frame;
+}
+
+int world_rt_object_glows(long object_index)
+{
+	unsigned long slot = (unsigned long)object_index & 0xffffu;
+	long index;
+
+	if (!world_rt.framed || object_index == -1)
+		return 0;
+	if (slot < WORLD_RT_TRACED && world_rt.glow_id[slot] == (unsigned long)object_index &&
+		world_rt.glow_frame[slot] == world_rt.frame)
+		return 1;
+	/* (an object lamp of its: its additive parts) */
+	slot = world_rt_owner(object_index);
+	for (index = 0; slot && index < world_rt.lamp_count; index++)
+	{
+		if (world_rt.lamp_owners[index] == slot)
+			return 1;
+	}
+	return 0;
 }
 
 void world_rt_map_unloaded(void)
