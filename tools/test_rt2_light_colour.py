@@ -21,8 +21,9 @@ ALLOWED_GAMMA = {("dynamic_lights.c", "powf((real)count, -1.0f / 2.2f)")}
 TOOL_COLOURS = ["color_of_emitted_light", "ambient_color", "radiosity_color"]
 TOOL_FUNCTIONS = {"lt_emitters.c": "lt_emitters_rule", "lt_lights_build.c": "lt_suns",
                   "dynamic_lights.c": "dynamic_lights_baked_add"}
-# (the files that make lights of colours; lt_lights.c only gathers them)
-CONVERTERS = ["lt_emitters.c", "lt_lights_build.c", "world_rt.c", "dynamic_lights.c"]
+# (the files that make lights of colours; lt_lights.c only gathers them, and world_rt.c's glows are
+# made on the GPU since the CPU lamps left: light_tree.glsl's tree_glow)
+CONVERTERS = ["lt_emitters.c", "lt_lights_build.c", "dynamic_lights.c"]
 # the per-source fits the one unit replaced
 GONE = ["WORLD_RT_LAMP_K", "DYNAMIC_LIGHTS_BAKED_K ", "lt_lights_real_sun_k", "lt_lights_real_sky_k",
         "LT_EMITTERS_EXITANCE_TO_RADIANCE", "GLOW_K", "XGPU_HDR_CAMERA_CONTRAST"]
