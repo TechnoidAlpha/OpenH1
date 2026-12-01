@@ -231,7 +231,8 @@ def build(host, ref, game=True):
         return build_windows(host, ref, game)
     for extra in ([[]] if game else []) + [["linux_replay"]]:
         # (master on a rig is the --release build the play-tests' recordings are made by: kept so, not reconfigured)
-        release = ["--release"] if ref in ("master", "origin/master") else []
+        # (RT2_RELEASE=1: another ref built so too, a recording set made by a pinned commit of master)
+        release = ["--release"] if ref in ("master", "origin/master") or os.environ.get("RT2_RELEASE") == "1" else []
         result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", ref, *release, *extra],
                                 capture_output=True, text=True)
         if result.returncode:
