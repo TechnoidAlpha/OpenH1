@@ -137,11 +137,11 @@ INDIRECT_CACHE_PATH_SIDE squared texels) and the resolve's draw (a texel a
 bucket, INDIRECT_CACHE_PATH_SIDE wide) */
 #define INDIRECT_CACHE_BUCKETS 32768u
 #define INDIRECT_CACHE_BUCKET 8u
-#define INDIRECT_CACHE_ENTRY_WORDS 65u
+#define INDIRECT_CACHE_ENTRY_WORDS 72u
 #define INDIRECT_CACHE_PATH_SIDE 256
 #define INDIRECT_CACHE_WORDS (INDIRECT_CACHE_BUCKETS + INDIRECT_CACHE_BUCKETS * INDIRECT_CACHE_BUCKET * \
 	(1u + INDIRECT_CACHE_ENTRY_WORDS))
-/* (twice: the second half the workbench's checkpoint's copy, 138 MB in all) */
+/* (twice: the second half the workbench's checkpoint's copy, 153 MB in all) */
 #define INDIRECT_CACHE_BYTES ((uint64_t)INDIRECT_CACHE_WORDS * 4u * 2u)
 /* the hits' share's history (frames); the bounce's own ahead of the
 denoiser ("denoise": its noise counted down before it joins the direct

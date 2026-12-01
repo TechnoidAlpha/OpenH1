@@ -82,34 +82,39 @@
 // the buffer's words: the buckets' overflow marks, the entries' keys, then the entries
 #define CACHE_KEYS CACHE_BUCKETS
 #define CACHE_DATA (CACHE_KEYS + CACHE_ENTRIES)
-#define CACHE_ENTRY_WORDS 65u
+#define CACHE_ENTRY_WORDS 72u
 // (the cache's words; the buffer is twice that: the second half the workbench's checkpoint's copy)
 #define CACHE_WORDS (CACHE_DATA + CACHE_ENTRIES * CACHE_ENTRY_WORDS)
-// an entry's words: the resolved layers (each channel's m0, m1 as 4 halves in 2 words), the centroid, the counts,
-// the frame it was last written (+1), the light-id hashes (static low 16, dynamic high 16), the frame its samples last
-// met a movable object (+1); this frame's sums (floats, added by compare-and-swap) and the cell's middle
-#define E_STATIC 0u
-#define E_DYNAMIC 6u
-#define E_CENTROID 12u
-#define E_STATIC_COUNT 15u
-#define E_DYNAMIC_COUNT 16u
-#define E_STAMP 17u
-#define E_HASHES 18u
-#define E_MOVED 19u
-#define E_SUM_STATIC 20u
-#define E_SUM_DYNAMIC 32u
-#define E_SUM_OFFSET 44u
-#define E_MIDDLE 47u
-#define E_SUM_COUNT 50u
-#define E_SUM_MOVED 51u
-// the lit layers: each channel's mean as halves (r g, b), counts, this frame's sums (floats) and samples
-#define E_LIT_STATIC 52u
-#define E_LIT_DYNAMIC 54u
-#define E_LIT_STATIC_COUNT 56u
-#define E_LIT_DYNAMIC_COUNT 57u
-#define E_SUM_LIT_STATIC 58u
-#define E_SUM_LIT_DYNAMIC 61u
-#define E_SUM_LIT_COUNT 64u
+// an entry's words, laid out for the lookups' reads. An entry is 72 words (9 sectors of 32 bytes, the memory's
+// smallest transfer; CACHE_DATA a whole number of sectors in), so each entry starts a sector and what a lookup reads
+// of it (cache_query_all, cache_volume) is its first three sectors alone: the counts and the centroid (sector 0, all
+// a rejected entry costs), the resolved layers (each channel's m0, m1 as 4 halves in 2 words) and the lit layers
+// (each channel's mean as halves: r g, b). At 65 words an entry began anywhere in a sector and those reads were two
+// runs, words 0-15 and 52-56, about 4.4 sectors an entry on average. Then the resolve's own words (the counts it
+// alone reads, the frame it was last written (+1), the light-id hashes (static low 16, dynamic high 16), the frame
+// its samples last met a movable object (+1), the cell's middle) in sector 3, and this frame's sums (floats, added
+// by compare-and-swap) after them; the last 7 words unused. Every word holds what it held: no format changed
+#define E_STATIC_COUNT 0u
+#define E_LIT_STATIC_COUNT 1u
+#define E_CENTROID 2u
+#define E_STATIC 5u
+#define E_DYNAMIC 11u
+#define E_LIT_STATIC 17u
+#define E_LIT_DYNAMIC 19u
+#define E_DYNAMIC_COUNT 21u
+#define E_LIT_DYNAMIC_COUNT 22u
+#define E_STAMP 23u
+#define E_HASHES 24u
+#define E_MOVED 25u
+#define E_MIDDLE 26u
+#define E_SUM_COUNT 29u
+#define E_SUM_MOVED 30u
+#define E_SUM_LIT_COUNT 31u
+#define E_SUM_STATIC 32u
+#define E_SUM_DYNAMIC 44u
+#define E_SUM_OFFSET 56u
+#define E_SUM_LIT_STATIC 59u
+#define E_SUM_LIT_DYNAMIC 62u
 // the static layer's count: the resolved half's significand (11 bits) tells no more samples apart
 #define STATIC_COUNT 2048.0
 

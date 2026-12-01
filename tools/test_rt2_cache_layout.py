@@ -57,6 +57,14 @@ def failures():
             problems.append(f"{a} ({a0}-{a1 - 1}) overlaps {b} ({b0}-{b1 - 1})")
     if used and used[-1][1] > words:
         problems.append(f"{used[-1][2]} ends at {used[-1][1]}, past the entry's {words} words")
+    # (the lookups' reads, cache_query_all's and cache_volume's: an entry a whole number of 32-byte sectors from a
+    # sector's start, and the fields they read within its first three sectors)
+    if words % 8 or (glsl.get("CACHE_BUCKETS", 0) * (1 + glsl.get("CACHE_BUCKET", 0))) % 8:
+        problems.append("an entry does not start a 32-byte sector")
+    for field in ("E_STATIC_COUNT", "E_LIT_STATIC_COUNT", "E_CENTROID", "E_STATIC", "E_DYNAMIC", "E_LIT_STATIC",
+                  "E_LIT_DYNAMIC"):
+        if glsl.get(field, 0) + FIELDS[field] > 24:
+            problems.append(f"{field}, which the lookups read, is past the entry's first three sectors")
     # (the backend's words: the overflow marks, the keys, the entries; the GLSL's are the same three parts)
     text = CACHE.read_text()
     if "#define CACHE_KEYS CACHE_BUCKETS" not in text or \
