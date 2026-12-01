@@ -166,6 +166,8 @@ bitwise or (GroupNonUniformArithmetic) */
 	SPV_EXT_descriptor_indexing) */
 	BOOL ray_query;
 	unsigned int rt_hit_table, rt_hit_textures;
+	/* (the light pass's gels, the hit set's cube maps: lt_forward_gel_cube) */
+	unsigned int rt_gels;
 	/* (display.rt_reflections: the ray-traced scene a surface's reflection
 	traces, 0 until declared: rt_reflection_texel) */
 	unsigned int rt_reflection_scene;
@@ -10066,6 +10068,46 @@ static unsigned int lt_ggx_widened(struct module *m, unsigned int alpha, unsigne
 		fmax_scalar(m, 1, d, 1.0e-3f))), constant_float(m, 1.0f));
 }
 
+/* a row's gel toward v (the pixel less the light's place), texels t[1] to
+t[3] its gel frame (forward, up, left), t[6]'s z its entry plus 1 among the
+light pass's gels (XGPU_SPIRV_BINDING_RT_GELS), w 0: the gel's cube map
+looked up by v in that frame (forward, left and up its x, y and z), its
+colour linear (lt/e1.frag's gel_cube); 1 where the row has none */
+static unsigned int lt_forward_gel_cube(struct module *m, const unsigned int t[7], unsigned int v)
+{
+	unsigned int type = type_sampled_image(m, DIM_CUBE, FALSE, FALSE, TRUE), operands[4], entry, pointer, sampled;
+	unsigned int direction[3], texel, colour, has;
+
+	if (!m->rt_gels)
+	{
+		m->rt_gels = variable(m, type2(m, OP_TYPE_ARRAY, type, constant_uint(m, XGPU_SPIRV_RT_GELS)),
+			STORAGE_UNIFORM_CONSTANT, "rt_gels");
+		decorate1(m, m->rt_gels, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_RT_HITS);
+		decorate1(m, m->rt_gels, DECORATION_BINDING, XGPU_SPIRV_BINDING_RT_GELS);
+	}
+	entry = ext3(m, GLSL_S_CLAMP, m->t_int, op1(m, OP_CONVERT_F_TO_S, m->t_int, fsub(m, 1, extract(m, t[6], 2),
+		constant_float(m, 1.0f))), constant_int(m, 0), constant_int(m, (int)XGPU_SPIRV_RT_GELS - 1));
+	decorate(m, entry, DECORATION_NON_UNIFORM, 0, NULL);
+	operands[0] = m->rt_gels;
+	operands[1] = entry;
+	pointer = op(m, OP_ACCESS_CHAIN, type_pointer(m, STORAGE_UNIFORM_CONSTANT, type), 2, operands);
+	decorate(m, pointer, DECORATION_NON_UNIFORM, 0, NULL);
+	sampled = load(m, type, pointer);
+	decorate(m, sampled, DECORATION_NON_UNIFORM, 0, NULL);
+	direction[0] = fdot(m, v, xyz(m, t[1]));
+	direction[1] = fdot(m, v, xyz(m, t[3]));
+	direction[2] = fdot(m, v, xyz(m, t[2]));
+	operands[0] = sampled;
+	operands[1] = construct(m, 3, direction);
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_float(m, 0.0f);
+	texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
+	colour = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 2.2f));
+	has = op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_LESS_THAN, extract(m, t[6], 3), constant_float(m, 0.5f)),
+		compare(m, OP_F_ORD_GREATER_THAN, extract(m, t[6], 2), constant_float(m, 0.5f)));
+	return select_n(m, 3, has, colour, constant_splat(m, 3, 1.0f));
+}
+
 /* a row's (an int) light at the pixel, added to the sum (lt_forward_light's
 loop body); view_flashlight: the row is the view's flashlight's
 (XGPU_SPIRV_LT_FLASHLIGHT_ROW) */
@@ -10073,7 +10115,7 @@ static void lt_forward_row(struct module *m, struct pixel_state *state, const st
 	unsigned int row, BOOL view_flashlight)
 {
 	unsigned int t[7], kind, emitter, ray, to, d2, d, l, window, x, e, r2, ramp, inner, outer, spot, panel, point, profile;
-	unsigned int gel_origin, v, z, inverse, a, b, inside, gel, has_gel, lit, seen, merge, lit_merge, taken;
+	unsigned int gel_origin, v, z, inverse, a, b, inside, gel, has_gel, lit, seen, merge, lit_merge, taken, power;
 	int texel;
 
 	taken = op2(m, OP_S_LESS_THAN, m->t_bool, row, read->rows);
@@ -10162,6 +10204,8 @@ static void lt_forward_row(struct module *m, struct pixel_state *state, const st
 	has_gel = op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN_EQUAL, extract(m, t[5], 1),
 		constant_float(m, 0.0f)), compare(m, OP_F_ORD_GREATER_THAN, extract(m, t[5], 2), constant_float(m, 0.0f)));
 	spot = fmul(m, 1, spot, fselect(m, has_gel, gel, constant_float(m, 1.0f)));
+	/* (and a gel's cube map, a spot's or a point's: lt_forward_gel_cube) */
+	power = fmul(m, 3, xyz(m, t[4]), lt_forward_gel_cube(m, t, v));
 	/* (a panel: a one-sided Lambertian disk, e r^2 / (r^2 + d^2); a point: 1 / max(d^2, r^2)) */
 	panel = fdiv(m, 1, fmul(m, 1, e, r2), fadd(m, 1, r2, d2));
 	point = fdiv(m, 1, constant_float(m, 1.0f), ext2(m, GLSL_F_MAX, m->t_float, d2, r2));
@@ -10182,12 +10226,12 @@ static void lt_forward_row(struct module *m, struct pixel_state *state, const st
 			op1(m, OP_CONVERT_F_TO_S, m->t_int, extract(m, t[5], 0)), read->receiver);
 		store(m, lit_variable, fmul(m, 1, lit, seen));
 		selection_end(m, ray_merge);
-		store(m, read->sum, fadd(m, 3, load(m, m->t_v3, read->sum), fscale(m, 3, xyz(m, t[4]),
+		store(m, read->sum, fadd(m, 3, load(m, m->t_v3, read->sum), fscale(m, 3, power,
 			load(m, m->t_float, lit_variable))));
 		/* (the shine: the same light, its visibility, by GGX's lobe toward the
 		emitter's middle at the widened roughness) */
 		if (read->spec)
-			store(m, read->spec, fadd(m, 3, load(m, m->t_v3, read->spec), fscale(m, 3, xyz(m, t[4]),
+			store(m, read->spec, fadd(m, 3, load(m, m->t_v3, read->spec), fscale(m, 3, power,
 				fmul(m, 1, load(m, m->t_float, lit_variable), lt_ggx(m, read->shaded, read->v, l,
 				lt_ggx_widened(m, read->alpha, extract(m, t[0], 3), d))))));
 	}

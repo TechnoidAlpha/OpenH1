@@ -248,6 +248,13 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 		NULL;
 }
 
+/* (a light's gel's cube map: none loaded here) */
+void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)
+{
+	(void)map;
+	return NULL;
+}
+
 unsigned long world_rt_source_image(unsigned int image)
 {
 	return image;

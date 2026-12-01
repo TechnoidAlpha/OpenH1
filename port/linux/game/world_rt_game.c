@@ -86,6 +86,7 @@ enum
 	_world_rt_shader_model_not_alpha_tested_bit = 2,
 	/* a bitmap's type (bitmap_group.h's _bitmap_type_2d) */
 	_world_rt_bitmap_type_2d = 0,
+	_world_rt_bitmap_type_cube_map = 2,
 };
 
 /* ---------- structures */
@@ -1163,6 +1164,19 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 	if (!bitmap || bitmap->type != _world_rt_bitmap_type_2d)
 		return NULL;
 	return _texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE);
+}
+
+void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)
+{
+	struct bitmap_data *bitmap;
+
+	if (map->bitmap == NONE || map->index < 0 || !tag_index_is_group(map->bitmap, BITMAP_GROUP_TAG))
+		return NULL;
+	bitmap = bitmap_group_try_and_get_bitmap(map->bitmap, map->index);
+	/* (as the game's gel pass loads it: rasterizer_environment_port_gel_textures) */
+	if (!bitmap || bitmap->type != _world_rt_bitmap_type_cube_map)
+		return NULL;
+	return _texture_cache_bitmap_get_hardware_format(bitmap, TRUE, TRUE);
 }
 
 unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,

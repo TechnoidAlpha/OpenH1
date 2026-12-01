@@ -995,6 +995,13 @@ frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
 #define XGPU_VULKAN_RT_SKIN_GROUP 64u
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count);
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
+/* the lights' gels the light pass projects (the hit set's binding 4, an
+array of cube maps: lt/e1.frag's gels): each entry's texture slot (the
+scene's, xgpu_stream.h's xgpu_world_rt_texture; 0 none, a white cube), set
+each frame before the pass; and whether a slot's cube map has been found */
+#define XGPU_VULKAN_RT_GELS 8u
+void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS]);
+int xgpu_vulkan_rt_gel_found(uint32_t slot);
 void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, uint32_t count);
 /* the instances that moved since (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;

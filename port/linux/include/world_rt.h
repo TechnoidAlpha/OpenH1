@@ -280,6 +280,11 @@ unsigned char const *world_rt_lamp_sides(void);
 /* an object's owner among the instances (its datum index plus one; 0 none,
 -1 an object index), which a pixel of its own leaves out */
 unsigned long world_rt_owner(long object_index);
+/* a light's gel (its tag's gel map, a bitmap group: its first bitmap, a
+cube map) in a texture slot of the ray-traced scene's, sent at once where it
+is new, so the light pass projects it as the game's gel pass does (0: none,
+or no slot is left) */
+unsigned int world_rt_gel_slot(long bitmap_group);
 /* the first-person weapon's and hands' owner, as a ray-traced lighting
 pixel's receiver: none of the instances' (an object's datum index is far
 below 0xFFFE, the game's object pool's), nor the structure's 0, and the
@@ -349,6 +354,8 @@ long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *m
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
+/* ... a cube map's (a light's gel), the same */
+void const *world_rt_source_cube_texture(struct world_rt_source_map const *map);
 /* the engine's one material evaluation (~/dev/rt2-material-pass.md): a
 shader's (its tag index) evaluation as drawn with the permutation, from its
 tag (0: not a class the evaluation has yet, eval's class NONE); and its

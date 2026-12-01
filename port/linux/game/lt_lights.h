@@ -99,6 +99,11 @@ enum
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,   /* a light fixture's (dynamic_lights.c): low word its object's handle */
 };
 
+/* a gel_slot from here on: the gel's cube map, the ray-traced scene's
+texture slot gel_slot - XGPU_LT_GEL_TEXTURE (world_rt.c's world_rt_gel_slot),
+projected by the pass as the game's gel pass projects it */
+#define XGPU_LT_GEL_TEXTURE 0x10000
+
 /* 144 bytes. Positions in world units; directions unit length. */
 struct xgpu_stream_lt_light
 {
@@ -111,8 +116,9 @@ struct xgpu_stream_lt_light
 	leave it out; 0 none) */
 	unsigned int object, owner;
 	/* the gel: its slot in the backend's flashlight table (xgpu.h's
-	XGPU_DYNAMIC_LIGHTS_FLASHLIGHT, the cells' cookie; -1 none), its bitmap
-	tag (-1 none) */
+	XGPU_DYNAMIC_LIGHTS_FLASHLIGHT, the cells' cookie), else its cube map's
+	texture slot plus XGPU_LT_GEL_TEXTURE (-1 none); its bitmap tag (-1
+	none) */
 	int gel_slot, gel_tag;
 	/* where it is drawn (a gel's projection origin), and its emitter's
 	radius (world units) */

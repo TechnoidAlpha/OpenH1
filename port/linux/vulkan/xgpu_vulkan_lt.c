@@ -74,7 +74,9 @@ read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 _Static_assert(sizeof(struct xgpu_world_ao_pass) <= LT_PARAMS_OFFSET, "the pass's uniforms before the parameters");
 _Static_assert(XGPU_DYNAMIC_LIGHTS_GRID_Z == 16 && XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE == 80 &&
 	XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF == 32 && XGPU_WORLD_CASCADES == 4 && XGPU_WORLD_AO_INPUT_PRESENT == 0x400u &&
-	XGPU_SPIRV_RT_MASK_AO == 0x13u && XGPU_SPIRV_RT_HIT_TEXTURES == 512u, "lt/e1.frag's constants");
+	XGPU_SPIRV_RT_MASK_AO == 0x13u && XGPU_SPIRV_RT_HIT_TEXTURES == 512u &&
+	XGPU_SPIRV_RT_GELS == XGPU_VULKAN_RT_GELS && XGPU_SPIRV_BINDING_RT_GELS == 4 && XGPU_VULKAN_RT_GELS == 8u,
+	"lt/e1.frag's constants");
 
 /* lt/e1.frag's, std140 */
 struct lt_params
@@ -281,6 +283,12 @@ _Static_assert(LT_KIND_POINT == 0 && LT_KIND_SPOT == 1 && LT_KIND_PANEL == 2 && 
 static struct
 {
 	int mode, made, failed, said, prepared;
+	/* the gels the pass projects (xgpu_vulkan_rt_gels: each entry's texture
+	slot, 0 none), the table frame each was last named in, and that frame's
+	count; whether too many were named at once (said once) */
+	uint32_t gels[XGPU_VULKAN_RT_GELS];
+	unsigned long gel_named[XGPU_VULKAN_RT_GELS], gel_frame;
+	int gels_full_said;
 	VkShaderModule vertex, fragment;
 	VkSampler sampler;
 	struct xgpu_vulkan_pipeline_description pass, copy;
@@ -1029,6 +1037,43 @@ absence in the top bit; 0 a row from the block alone; and its record's
 object (0xffffffff none) and owner) */
 static uint32_t lt_row_flags[XGPU_DYNAMIC_LIGHTS_MAXIMUM], lt_row_object[XGPU_DYNAMIC_LIGHTS_MAXIMUM],
 	lt_row_owner[XGPU_DYNAMIC_LIGHTS_MAXIMUM];
+
+/* a record's gel (its gel_slot past XGPU_LT_GEL_TEXTURE: the scene's
+texture slot of its cube map) among the gels the pass projects: its entry
+plus 1 for the table's texel 6's z, 0 none; -1 where its cube map is not
+found yet (the light waits a frame for it, dark, never lit without its gel);
+an entry kept for its slot while named this frame or the last */
+static int lt_gel(const struct xgpu_stream_lt_light *light)
+{
+	uint32_t texture, entry, free = XGPU_VULKAN_RT_GELS;
+
+	if (light->gel_slot < XGPU_LT_GEL_TEXTURE)
+		return 0;
+	texture = (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE);
+	if (!xgpu_vulkan_rt_gel_found(texture))
+		return -1;
+	for (entry = 0; entry < XGPU_VULKAN_RT_GELS; entry++)
+	{
+		if (lt.gels[entry] == texture)
+		{
+			lt.gel_named[entry] = lt.gel_frame;
+			return (int)entry + 1;
+		}
+		if (free == XGPU_VULKAN_RT_GELS && (!lt.gels[entry] || lt.gel_named[entry] + 1 < lt.gel_frame))
+			free = entry;
+	}
+	if (free == XGPU_VULKAN_RT_GELS)
+	{
+		if (!lt.gels_full_said)
+			host_logf(HOST_LOG_WARN, "vulkan: light transport: more than %u gels in a frame: a light waits for "
+				"room", XGPU_VULKAN_RT_GELS);
+		lt.gels_full_said = 1;
+		return -1;
+	}
+	lt.gels[free] = texture;
+	lt.gel_named[free] = lt.gel_frame;
+	return (int)free + 1;
+}
 
 /* the list's record of the block's light at position (its 1 / radius in
 w): the same place (within a millimetre) and reach; NULL none */
@@ -1812,6 +1857,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		lt.texels[row][4][3] = (float)LT_KIND_SKIP;
 		lt.texels[row][6][0] = lt.texels[row][6][1] = -1.0f;
 	}
+	lt.gel_frame++;
 	for (row = 0; row < rows && lt.only != 1; row++)
 	{
 		const float *position = block->position[row];
@@ -1819,9 +1865,11 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		float (*t)[4] = lt.texels[row];
 		int kind;
 
-		/* (models only: the structure lit by the game's own gel pass, the
-		models by the game's lights; a light of no colour) */
-		if (row == skip || !(position[3] > 0.0f) || !(block->color[row][0] > 0.0f || block->color[row][1] > 0.0f ||
+		/* (a light of no colour. A models-only light (w below 0: a spot's
+		or a gel's, whose structure light the classic game draws in its gel
+		pass) is lit here as every other: with the pass on, the compose
+		leaves that gel pass out and lights the models itself) */
+		if (row == skip || !(fabsf(position[3]) > 0.0f) || !(block->color[row][0] > 0.0f || block->color[row][1] > 0.0f ||
 			block->color[row][2] > 0.0f))
 			continue;
 		light = lt_record(list, listed, position);
@@ -1839,7 +1887,9 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		}
 		if (light)
 		{
-			if (light->flags & XGPU_LT_LIGHT_MODELS_ONLY)
+			int gel = lt_gel(light);
+
+			if (gel < 0)
 				continue;
 			kind = light->kind == XGPU_LT_LIGHT_SPOT ? LT_KIND_SPOT : light->kind == XGPU_LT_LIGHT_PANEL ?
 				LT_KIND_PANEL : LT_KIND_POINT;
@@ -1858,10 +1908,15 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			instance among the ray-traced scene's: world_rt_owner's
 			arithmetic on the object's handle for records made before
 			lt_lights.c gave every light its owner) */
-			lt_set(t[5], (float)light->owner, (float)light->gel_slot, light->gel_width,
+			lt_set(t[5], (float)light->owner, light->gel_slot < XGPU_LT_GEL_TEXTURE ? (float)light->gel_slot : -1.0f,
+				light->gel_width,
 				(light->flags & (XGPU_LT_LIGHT_PROJECTILE | XGPU_LT_LIGHT_NOT_OWN_OBJECT)) &&
 				(light->owner || light->object != 0xffffffffu) ?
 				(float)(light->owner ? light->owner : (light->object & 0xFFFFu) + 1u) : 0.0f);
+			/* (z: its gel's entry plus 1 among the pass's cube maps, 0 none:
+			lt/e1.frag's gel_cube, in its frame (texels 1 to 3) from its
+			position) */
+			t[6][2] = (float)gel;
 			lt.first_person[row] = (light->flags & XGPU_LT_LIGHT_FIRST_PERSON) != 0;
 			lt.ids[now][row][0] = light->id[0];
 			lt.ids[now][row][1] = light->id[1] | 1u << 23;
@@ -1879,14 +1934,14 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		{
 			/* (the block alone: its cone (scale, offset: cos's ramp), its
 			colour, lt_lights.c's disk) */
-			float reach = 1.0f / position[3], disk = reach * LT_DISK_SCALE, scale = block->cone[row][3];
+			float reach = 1.0f / fabsf(position[3]), disk = reach * LT_DISK_SCALE, scale = block->cone[row][3];
 			const float *axis = block->cone[row];
 
 			disk = disk < LT_DISK_LEAST ? LT_DISK_LEAST : disk > LT_DISK_MOST ? LT_DISK_MOST : disk;
 			kind = panels[row >> 5] & (1u << (row & 31)) ? LT_KIND_PANEL : scale > 0.0f ? LT_KIND_SPOT : LT_KIND_POINT;
 			lt_set(t[0], position[0], position[1], position[2], kind == LT_KIND_PANEL && block->color[row][3] > 0.0f ?
 				sqrtf(block->color[row][3]) : disk);
-			lt_set(t[1], axis[0], axis[1], axis[2], position[3]);
+			lt_set(t[1], axis[0], axis[1], axis[2], fabsf(position[3]));
 			{
 				/* (an up and a left about the axis) */
 				float ux = fabsf(axis[2]) < 0.9f ? 0.0f : 1.0f, uz = 1.0f - ux;
@@ -1912,6 +1967,8 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		}
 		t[4][3] = (float)kind;
 	}
+	/* (the gels named, in the hit set before the pass draws) */
+	xgpu_vulkan_rt_gels(lt.gels);
 	lt_fog_sky(list, listed);
 	for (index = 0; index < listed && suns < LT_SUNS && lt.sun_on && lt.only != 3; index++)
 	{

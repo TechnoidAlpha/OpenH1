@@ -1646,6 +1646,11 @@ enum
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,
 };
+/* a record's gel_slot from here on: its gel's cube map, the ray-traced
+scene's texture slot gel_slot - XGPU_LT_GEL_TEXTURE (xgpu_world_rt_texture's),
+which the light pass projects as the game's gel pass does (below it: the
+flashlight table's slot) */
+#define XGPU_LT_GEL_TEXTURE 0x10000
 /* (each member as lt_lights.h describes it) */
 struct xgpu_stream_lt_light
 {

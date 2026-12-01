@@ -319,6 +319,10 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
     uint words[];
 } table;
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+// (the lights' gels: each a gel's cube map, as the game's gel pass projects it (xgpu_vulkan.h's XGPU_VULKAN_RT_GELS,
+// a light table row's texel 6's z its entry plus 1); a white cube where none)
+#define GELS 8
+layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 // (the sky map: the sky the game draws, what a reflection's ray that leaves the scene sees, xgpu_vulkan_lt_sky.c)
 #define SKY_MAP
 #include "sky.glsl"
@@ -603,6 +607,18 @@ float cone_ramp(float e, float inner, float outer)
     return clamp((e - outer) / (inner - outer), 0.0, 1.0);
 }
 
+// a row's gel toward p (t6: its texel 6, z its entry plus 1 among the gels; v = p less the light's place; f, left, up
+// its gel frame, texels 1 to 3): the gel's colour, linear (the game's gel pass multiplies the light's colour by it, in
+// gamma), the cube map looked up by v in that frame, forward, left and up its x, y and z, as the pass's program does
+vec3 gel_cube(vec4 t6, vec3 v, vec3 f, vec3 left, vec3 up)
+{
+    // (none where texel 6 holds a gel's origin instead, w 1: the view's flashlight's row, its cookie's)
+    if (t6.w > 0.5 || t6.z < 0.5)
+        return vec3(1.0);
+    vec3 c = textureLod(gels[nonuniformEXT(int(t6.z) - 1)], vec3(dot(v, f), dot(v, left), dot(v, up)), 0.0).rgb;
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
 // a row's light at p, unshadowed, from its emitter's middle (the RIS's target and the heroes' ranking): luminance
 float light_estimate(int row, vec3 p, vec3 shaded)
 {
@@ -626,6 +642,10 @@ float light_estimate(int row, vec3 p, vec3 shaded)
         profile = e > 0.0 ? e * r2 / (r2 + d2) : 0.0;
     else
         profile = 1.0 / max(d2, r2);
+    vec4 t6 = row_texel(row, 6);
+    if (t6.w < 0.5 && t6.z > 0.5 && profile > 0.0)
+        return luminance_of(t4.rgb * gel_cube(t6, p - t0.xyz, t1.xyz, row_texel(row, 3).xyz, row_texel(row, 2).xyz)) *
+            profile * facing * window;
     return luminance_of(t4.rgb) * profile * facing * window;
 }
 
@@ -707,6 +727,10 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
         profile = 1.0 / max(d2, r2);
     float lit = profile * max(dot(shaded, l), 0.0) * window;
     if (lit <= 0.0)
+        return vec3(0.0);
+    // (a gel's cube map: gel_cube)
+    power *= gel_cube(row_texel(row, 6), p - centre, f, t3.xyz, t2.xyz);
+    if (all(lessThanEqual(power, vec3(0.0))))
         return vec3(0.0);
     if (shadow)
     {

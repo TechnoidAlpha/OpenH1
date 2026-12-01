@@ -142,6 +142,8 @@ struct world_rt_slot
 	void const *header;
 	unsigned long serial;
 	int sent, gone;
+	/* a cube map's (a light's gel: world_rt_gel_slot) */
+	int cube;
 };
 /* (a map's slot whose texture was found loaded is found again only after
 the texture cache lets a texture go: world_rt_textures_frame) */
@@ -662,7 +664,7 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 		struct world_rt_slot const *slot = &world_rt.slots[index];
 
 		if (image ? slot->image == image && !slot->gone :
-			slot->map.bitmap == map->bitmap && slot->map.index == map->index)
+			!slot->cube && slot->map.bitmap == map->bitmap && slot->map.index == map->index)
 			return (unsigned int)index;
 	}
 	if (world_rt.slot_count >= WORLD_RT_TEXTURES)
@@ -701,7 +703,8 @@ static void world_rt_textures_frame(void)
 
 		if (slot->gone || (!slot->image && slot->sent && slot->header && !evicted))
 			continue;
-		header = slot->image ? NULL : world_rt_source_texture(&slot->map);
+		header = slot->image ? NULL : slot->cube ? world_rt_source_cube_texture(&slot->map) :
+			world_rt_source_texture(&slot->map);
 		serial = slot->image ? world_rt_source_image(slot->image) : 0;
 		if (slot->sent && header == slot->header && serial == slot->serial)
 			continue;
@@ -718,6 +721,36 @@ static void world_rt_textures_frame(void)
 	}
 	if (count)
 		halo_world_rt_textures(changed, count);
+}
+
+unsigned int world_rt_gel_slot(long bitmap_group)
+{
+	long index;
+
+	if (bitmap_group == -1)
+		return 0;
+	if (!world_rt.slots)
+	{
+		world_rt.slots = calloc(WORLD_RT_TEXTURES, sizeof(*world_rt.slots));
+		if (!world_rt.slots)
+			return 0;
+		world_rt.slot_count = 1;
+	}
+	for (index = 1; index < world_rt.slot_count; index++)
+	{
+		if (world_rt.slots[index].cube && world_rt.slots[index].map.bitmap == bitmap_group)
+			return (unsigned int)index;
+	}
+	if (world_rt.slot_count >= WORLD_RT_TEXTURES)
+		return 0;
+	memset(&world_rt.slots[index], 0, sizeof(world_rt.slots[index]));
+	world_rt.slots[index].map.bitmap = bitmap_group;
+	world_rt.slots[index].map.index = 0;
+	world_rt.slots[index].cube = 1;
+	world_rt.slot_count++;
+	/* (its header sent now, before the light list that names it) */
+	world_rt_textures_frame();
+	return (unsigned int)index;
 }
 
 /* the engine's one material evaluation of a material just made (index
