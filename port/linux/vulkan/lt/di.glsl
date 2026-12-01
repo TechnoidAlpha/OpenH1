@@ -458,11 +458,21 @@ vec4 di_grid_texel(ivec2 at)
 // DI_SLOTS groups and weights live across the RIS were the kernels' registers and local memory)
 int di_cell_row;
 float di_cell_total;
+#ifdef LT_DI_RESERVOIR
+// (the reservoirs' kernel keeps the cell's texels: its RIS walks the slots once a candidate, DI_CANDIDATES times a
+// kind, and reading them again each walk cost more than keeping them (its pass 6.2 -> 7.4-8.8 ms on the 4090); the
+// kernels that walk them once or twice read them where they walk)
+vec4 di_cell_texels[DI_STATIC_TEXELS];
+#endif
 
 // texel t's two slots of the pixel's cell: their groups and weights (0 an empty slot's)
 void di_cell_slots(int t, out ivec2 g, out vec2 w)
 {
+#ifdef LT_DI_RESERVOIR
+    vec4 e = di_cell_texels[t];
+#else
     vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, di_cell_row), 0);
+#endif
     g = ivec2(int(e.x), int(e.z));
     w = vec2(e.x >= 0.0 ? e.y : 0.0, e.z >= 0.0 ? e.w : 0.0);
 }
@@ -476,6 +486,9 @@ void di_cell_read(vec3 p)
         return;
     for (int t = 0; t < DI_STATIC_TEXELS; t++)
     {
+#ifdef LT_DI_RESERVOIR
+        di_cell_texels[t] = texelFetch(light_table, ivec2(GRID_COLUMN + t, di_cell_row), 0);
+#endif
         ivec2 g;
         vec2 w;
         di_cell_slots(t, g, w);
