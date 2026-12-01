@@ -317,6 +317,53 @@ struct xgpu_spirv_options
 	the draw's fog register is the light grid's medium (xgpu_spirv.c's
 	lt_fog_register), the grid's sets bound (the occlusion's) */
 	BOOL lt_fog;
+	/* the ray-traced lighting's deferred decals (port/linux/vulkan/
+	xgpu_vulkan_stream.c's decal_draw): a structure decal drawn into the
+	material pass's targets before the compose lights them, its colour C and
+	alpha a (Halo's, its framebuffer's gamma) turned into what its blend
+	does to each (XGPU_SPIRV_DECAL_*; 0 none): location 0 the diffuse
+	albedo, 1 the emission, 2 the specular albedo, 3 the decals' light (rgb,
+	added to the light the compose multiplies the albedo by; a 1 where a
+	decal drew) */
+	int decal_gbuffer;
+};
+
+/* a decal's blend on the material pass's targets (xgpu_spirv_options'
+decal_gbuffer), from Halo's framebuffer blend dst' = dst S + K (rasterizer_
+xbox.c's rasterizer_set_framebuffer_blend_function), each term in its own
+light (linear: x^2.2): a decal after the diffuse texture pass (primary,
+secondary) acts on the lit surface, one before it (light, alpha-tested) on
+its light, so on the albedo the texture multiplies it into, or on the light.
+- MULTIPLY (DESTCOLOR, ZERO): albedo and emission x C^2.2, the specular x a
+  (the reflection's mask, the framebuffer's alpha, which Halo's multiply
+  writes); before the texture pass, the specular left (the texture pass
+  writes the mask)
+- DOUBLE_MULTIPLY (DESTCOLOR, SRCCOLOR): x (2C)^2.2, the specular x 2a
+- UNDER (alpha blend before the texture pass): the light lerp(1, C, a), so
+  the albedo and emission x lerp(1, C, a)^2.2
+- OVER (alpha blend after it): the albedo lerp(albedo, C^2.2, a), the
+  emission x (1 - a): the decal's colour its albedo, lit by the surface's
+  light (a white light: Halo's picture)
+- EMISSION (add, reverse subtract after it): the emission +- C^2.2
+- PREMULTIPLIED (alpha multiply add after it): the albedo x (1 - a), the
+  emission x (1 - a) + C^2.2
+- LIGHT, LIGHT_SUBTRACT (add, reverse subtract before it): the decals'
+  light +- C^2.2
+- PREMULTIPLIED_LIGHT (alpha multiply add before it): the albedo and
+  emission x (1 - a), the decals' light + C^2.2
+MIN and MAX are not affine: no decal of them is drawn so. */
+enum
+{
+	XGPU_SPIRV_DECAL_NONE,
+	XGPU_SPIRV_DECAL_MULTIPLY,
+	XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY,
+	XGPU_SPIRV_DECAL_UNDER,
+	XGPU_SPIRV_DECAL_OVER,
+	XGPU_SPIRV_DECAL_EMISSION,
+	XGPU_SPIRV_DECAL_PREMULTIPLIED,
+	XGPU_SPIRV_DECAL_LIGHT,
+	XGPU_SPIRV_DECAL_LIGHT_SUBTRACT,
+	XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT
 };
 
 /* ---------- the VR mode's effects

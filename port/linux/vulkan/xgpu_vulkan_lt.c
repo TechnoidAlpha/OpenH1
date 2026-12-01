@@ -3755,15 +3755,16 @@ void xgpu_vulkan_lt_compose_prepare(uint8_t format)
 }
 
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
-	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs)
+	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
+	int decals_alone)
 {
-	struct xgpu_vulkan_image *materials[3], *textures[6];
+	struct xgpu_vulkan_image *materials[3], *textures[7];
 	struct lt_scale_params params;
 
 	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
 	struct xgpu_vulkan_image *fog = xgpu_vulkan_stream_material_fog();
 
-	if (!lt.made || !light || !into || !inputs || !fog || !xgpu_vulkan_stream_material_targets(materials))
+	if (!lt.made || !light || !into || !inputs || !fog || !decals || !xgpu_vulkan_stream_material_targets(materials))
 		return 0;
 	lt_compose_described(format);
 	/* (its pipeline made now and waited for where it is not yet: never a
@@ -3777,8 +3778,10 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	textures[3] = materials[2];
 	textures[4] = inputs;
 	textures[5] = fog;
+	textures[6] = decals;
 	memset(&params, 0, sizeof(params));
-	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 6, 'C');
+	params.sizes[0] = decals_alone != 0;
+	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
 	return 1;
 }
 

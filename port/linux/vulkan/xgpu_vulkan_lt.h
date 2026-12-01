@@ -92,9 +92,13 @@ void xgpu_vulkan_lt_drawn_camera(float camera[4][4], const float drawn[4]);
 /* ... a pass's: its camera by drawn, its previous camera by the frame
 before's drawn (kept here, with the pass's checkpointed state) */
 void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float drawn[4]);
-/* the light applied once into the window's colour (M3: lt/compose.frag); FALSE not drawn */
+/* the light applied once into the window's colour (M3: lt/compose.frag), the
+decals' light (decals: RGBA16F, the window's size; xgpu_vulkan_stream.c's
+decal_draw) added to the pass's; decals_alone: drawn again at the pixels a
+decal drew alone (its alpha past 0). FALSE not drawn */
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
-	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs);
+	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
+	int decals_alone);
 /* its pipeline into a window of format asked for (a map's preparation's:
 each colour its draws go to), where the pass is on */
 void xgpu_vulkan_lt_compose_prepare(uint8_t format);

@@ -585,6 +585,13 @@ struct xgpu_vulkan_pipeline_description
 	/* (each bit an extra target past the second its draws leave as it is:
 	bit 0 the third attachment's) */
 	uint8_t extra_unwritten;
+	/* the attachments past the first blended too (a decal drawn into the
+	material pass's targets, xgpu_vulkan_stream.c's decal_draw): the second
+	(motion_blended) and each extra target of extra_blended's bits (bit 0
+	the third attachment's) with the first's blend, through their own write
+	masks; each of extra_added's bits added to (source and destination
+	factors one, the operation add) */
+	uint8_t motion_blended, extra_blended, extra_added;
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
