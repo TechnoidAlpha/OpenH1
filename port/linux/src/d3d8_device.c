@@ -671,7 +671,7 @@ static int rt_reflections_wanted(void)
 void halo_rt_reflection(int reflection)
 {
 	/* (the draw's input whatever the setting: draw_inputs' rt_reflection) */
-	inputs.rt_reflection = reflection > 0 && reflection <= HALO_RT_REFLECTION_GLASS ? (uint32_t)reflection : 0;
+	inputs.rt_reflection = reflection > 0 && reflection <= HALO_RT_REFLECTION_REFRACTION ? (uint32_t)reflection : 0;
 }
 
 /* the class the draw traces its reflection as (xgpu.h's
