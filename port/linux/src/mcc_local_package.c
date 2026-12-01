@@ -26,7 +26,7 @@ static int component(const char *name)
     return 1;
 }
 
-int mcc_local_package_path(const char *request, const char *data_root, char *path, unsigned long size)
+int mcc_local_package_path(const char *request, const char *mcc_maps_root, char *path, unsigned long size)
 {
     char relative[128], root[1024], package[1024], folder[1024], candidate[1024];
     char *separator, *leaf, *extension;
@@ -46,7 +46,9 @@ int mcc_local_package_path(const char *request, const char *data_root, char *pat
     if (!component(separator+1) || !component(leaf) || same(separator+1,"_shared")) return 0;
     extension=strrchr(leaf,'.');
     if (!extension || (!same(extension,".map") && !same(extension,".txt"))) return 0;
-    if (!child(data_root,"mcc_maps",root) || !child(root,separator+1,package)) return 0;
+    if (!mcc_maps_root || !*mcc_maps_root || strlen(mcc_maps_root)>=sizeof(root)) return 0;
+    strcpy(root,mcc_maps_root);
+    if (!child(root,separator+1,package)) return 0;
     /* Even an invalid direct override stays authoritative. Never borrow a
      * nested replacement for it, or resources from a second installation. */
     if (child(package,leaf,candidate)) return 0;

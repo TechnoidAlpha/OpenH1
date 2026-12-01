@@ -2106,6 +2106,10 @@ static const struct config_setting config_settings[] =
 	{ "paths.custom_maps", _config_string, "\"\"", "HALO_CUSTOM_MAPS_ROOT", _environment_value, _platform_desktop,
 		"The custom_maps folder (Custom Edition maps, and their bitmaps.map,\n"
 		"sounds.map and loc.map); empty for the one in the data folder." },
+	{ "paths.mcc_maps", _config_string, "\"\"", "HALO_MCC_MAPS_ROOT", _environment_value, _platform_desktop,
+		"The mcc_maps folder (Halo 1 MCC maps and packages, campaign mods in\n"
+		"their own folders); empty for the one in the data folder. Downloaded\n"
+		"packages are staged in an mcc_staging folder beside it." },
 	{ "paths.steam", _config_string, "\"\"", "HALO_STEAM_ROOT", _environment_value, _platform_desktop,
 		"A Steam folder (or Steam library) to check first for subscribed Halo CE\n"
 		"Workshop items. Empty uses automatic discovery: Windows registry, Linux\n"

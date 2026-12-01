@@ -46,7 +46,8 @@ completion-record limits. Fork-specific Modern and Xbox-style menus are not
 part of this upstream contribution.
 
 Put the map in the game data root's `mcc_maps` directory, beside `maps` and
-`custom_maps`. For example:
+`custom_maps` (or in the folder `paths.mcc_maps` names, as `paths.custom_maps`
+moves `custom_maps`). For example:
 
 ```text
 maps/                 Xbox game data
