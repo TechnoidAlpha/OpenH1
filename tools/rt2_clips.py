@@ -84,7 +84,7 @@ TRUE_CLASSIC = {
 TRUE_CLASSIC_PROFILE = "true classic"
 # (the game's log lines a true classic run never has: the enhanced passes it turns off)
 NOT_CLASSIC_LOG = (r'vulkan: light transport|display\.shadows "ray_traced"|display\.ambient_occlusion "|'
-                   r'display\.temporal_aa "(dlss|fsr)"')
+                   r'display\.temporal_aa "(dlss|fsr)": a |anti-aliasing: off \(display\.temporal_aa')
 
 
 def true_classic_env():

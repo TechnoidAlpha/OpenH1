@@ -275,7 +275,7 @@ def record(args, host, home, folder, lighting, env, tick, common, config=(), exp
     label = f"d2i-{Path(folder).name}"[:80]
     started = time.monotonic()
     result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "run", label, "--build", args.build,
-                             "--shared", "--size", args.size, "--seconds", str(args.seconds), "--",
+                             "--shared", *(["--keep"] if classic else []), "--size", args.size, "--seconds", str(args.seconds), "--",
                              *env], capture_output=True, text=True)
     # (the settings file the game read, as it left it: config.used.toml, checked below for a classic side)
     ssh(host, f"cp ~/goat-rig/runs/{label}/game/halo.log ~/{folder}/game.log 2>/dev/null; "
