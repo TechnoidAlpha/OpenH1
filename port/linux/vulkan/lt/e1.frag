@@ -29,6 +29,8 @@
 #define MASK_AO 0x13u
 // (direct light's shadow rays: MASK_AO plus the viewer's own body, XGPU_WORLD_AO_INSTANCE_PLAYER, as RT_MASK_SUN)
 #define MASK_SHADOW 0x1Bu
+// (the first-person weapon and hands, XGPU_WORLD_AO_INSTANCE_FIRST_PERSON: what the weapon's pixels' own rays meet)
+#define MASK_FIRST_PERSON 0x04u
 #define COOKIE_SIZE 80
 #define GRID_Z 16
 #define FALLOFF 32
@@ -269,6 +271,15 @@ vec3 carried(vec3 was)
 // the pixel being shaded is the weapon's (the direct light's mains set it at the pixel; never at a bounce's or a
 // reflection's hit, whose kernel does not set it): its rays from the eye
 bool from_eye = false;
+// (from_eye) the weapon's pixel's own point and geometric normal (weapon_here), where its own rays toward a light
+// start: the weapon shadows itself (visible_from)
+vec3 weapon_point = vec3(0.0), weapon_normal = vec3(0.0, 0.0, 1.0);
+
+void weapon_here(vec3 p, vec3 n)
+{
+    weapon_point = p;
+    weapon_normal = n;
+}
 
 // a point of a surface moved off it along its geometric normal n by the floating-point error of its position, so a
 // ray ending (or starting) there does not meet the surface itself (Waechter and Binder, "A Fast and Robust Method
@@ -464,7 +475,30 @@ float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, u
         if (taken && alpha_passes(q, unit, cone))
             rayQueryConfirmIntersectionEXT(q);
     }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return 0.0;
+    // (the weapon's pixel, its ray from the eye: the world shadows it where it shadows the eye, and the weapon and
+    // hands shadow it where they stand between its own point and where the ray ends (the light's point, or along the
+    // sun's direction): their own instances alone, as placed in the world where they are drawn (world_rt.c). Its
+    // point lifted off its surface as a traced hit's is (ray_lift), on the side the eye sees)
+    if (from_eye && all(equal(origin, pass.camera[0].xyz)))
+    {
+        vec3 n = dot(weapon_normal, pass.camera[0].xyz - weapon_point) < 0.0 ? -weapon_normal : weapon_normal;
+        vec3 start = weapon_point + n * ray_lift(weapon_point), to = origin + unit * t_max - start;
+        float length_to = length(to);
+        if (!(length_to > 0.0))
+            return 1.0;
+        vec3 along = to / length_to;
+        rayQueryEXT own;
+        rayQueryInitializeEXT(own, scene, 0u, MASK_FIRST_PERSON, start, 0.0, along, length_to);
+        while (rayQueryProceedEXT(own))
+        {
+            if (alpha_passes(own, along, cone))
+                rayQueryConfirmIntersectionEXT(own);
+        }
+        return rayQueryGetIntersectionTypeEXT(own, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    }
+    return 1.0;
 }
 
 float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
@@ -1309,8 +1343,8 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
 
 // lit live: the visible sky's direct light at p (the pass's units: the irradiance over pi a white surface shows), the
 // sky map's (lt/sky.glsl: the sky the game draws, its radiance along every direction): rays samples drawn by its
-// luminance (sky_sample), each with its visibility to SUN_REACH through what the bounce's rays meet (MASK_AO: the
-// same occluders as the bounce's cosine rays, its other technique), weighed against them by the balance heuristic
+// luminance (sky_sample), each with its visibility to SUN_REACH through what the bounce's rays meet (lt/indirect.glsl's
+// pixel_mask: the same occluders as the bounce's cosine rays, its other technique), weighed against them by the balance heuristic
 // (sky_cosine_share: a bounce ray that leaves the scene takes the rest). f = L V max(shaded.d, 0) / pi where the
 // geometric normal faces d. The sun is not in the map's light (the game's sky draws it as a disk of at most 1, no
 // more than its glow): the sun's is sun_real's, the tag's
@@ -1329,7 +1363,8 @@ vec3 sky_direct(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
             continue;
         float cosine = facing / SKY_PI;
         vec3 f = sky_radiance(d) * (lit / SKY_PI);
-        light += f / (pdf + cosine) * visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, MASK_AO);
+        light += f / (pdf + cosine) *
+            visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, from_eye ? MASK_AO : MASK_SHADOW);
     }
     return light / float(rays);
 }
@@ -1519,8 +1554,9 @@ void main()
     vec3 p = pixel_point(pixel, words);
     bool present = (words.y & INPUT_PRESENT) != 0u;
     int receiver = int(words.w);
-    // (the weapon's pixel: its rays from the eye, ray_origin)
+    // (the weapon's pixel: its rays from the eye, ray_origin; its own toward the lights from its point, weapon_here)
     from_eye = present && first_person(words.w);
+    weapon_here(p, n);
     if ((pass.control.w & COPY) != 0)
     {
         vec4 mean = texelFetch(history_image, pixel, 0);

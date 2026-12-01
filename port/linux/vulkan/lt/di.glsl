@@ -1470,8 +1470,9 @@ void main()
     vec3 p = pixel_point(pixel, words);
     bool present = (words.y & INPUT_PRESENT) != 0u;
     int receiver = int(words.w);
-    // (the weapon's pixel: its rays from the eye, ray_origin)
+    // (the weapon's pixel: its rays from the eye, ray_origin; its own toward the lights from its point, weapon_here)
     from_eye = present && first_person(words.w);
+    weapon_here(p, n);
     // (the pixel's own receiver point: its rays start off it by its float error alone)
     if (present && (pass.control.w & DI_GRID) == 0)
         receiver_here(p);
