@@ -718,7 +718,7 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
 // its origin's visibility of every other candidate.
 
 // the list's emitter of a triangle (its mesh, its triangle, its material, its instance's owner, 0 the structure: the
-// list's order, a material's together, then by triangle, mesh and owner, xgpu_vulkan_rt.c's rt_emitters_by_material),
+// list's order, a material's together, then by mesh, owner and triangle, xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters),
 // -1 none
 int tree_emitter_of(uint mesh, uint triangle, uint material, uint owner)
 {
@@ -734,7 +734,7 @@ int tree_emitter_of(uint mesh, uint triangle, uint material, uint owner)
         {
             uint middle = (low + high) >> 1, e = list + 8u + middle * TREE_EMITTER_WORDS;
             uint t = table.words[e + 10u], m = table.words[e + 9u], o = table.words[e + 12u];
-            if (t < triangle || (t == triangle && (m < mesh || (m == mesh && o < owner))))
+            if (m < mesh || (m == mesh && (o < owner || (o == owner && t < triangle))))
                 low = middle + 1u;
             else
                 high = middle;

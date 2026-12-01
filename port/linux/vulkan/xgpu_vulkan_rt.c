@@ -335,6 +335,8 @@ static struct
 	/* (the list's model instances, its slots: each an (owner, mesh) pair,
 	by owner then mesh) */
 	uint32_t (*emitter_slots)[2];
+	/* (the list's instances in its order: mesh, owner, index) */
+	uint32_t (*emitter_order)[3];
 	uint32_t emitter_slot_count;
 	/* (each given instance's built id in the current scene, or
 	RT_NOT_BUILT) */
@@ -1381,18 +1383,17 @@ its emission its glow's, lt/light_tree.glsl's tree_glow, and no cosine ray
 meets it), one spare */
 #define RT_EMITTER_WORDS 16u
 
-/* the list's entries by their material, then their triangle, mesh and owner (the same order every time:
-lt/light_tree.glsl's tree_emitter_of searches it so) */
-static int rt_emitters_by_material(const void *a, const void *b)
+/* the list's instances by mesh, then owner (the structure's 0), then
+their index (rt.emitter_order: mesh, owner, index) */
+static int rt_emitter_order_by(const void *a, const void *b)
 {
-	static const int fields[4] = { 11, 10, 9, 12 };
 	const uint32_t *x = a, *y = b;
 	int field;
 
-	for (field = 0; field < 4; field++)
+	for (field = 0; field < 3; field++)
 	{
-		if (x[fields[field]] != y[fields[field]])
-			return x[fields[field]] < y[fields[field]] ? -1 : 1;
+		if (x[field] != y[field])
+			return x[field] < y[field] ? -1 : 1;
 	}
 	return 0;
 }
@@ -1550,111 +1551,146 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		*count = rt.emitters_count;
 		return rt.emitters_generation;
 	}
-	/* (counted, then written, a material's together: 8 words, then RT_EMITTER_WORDS an emitter, then each
-	material's range (material, first, count; header word 7 their number), lt/light_tree.glsl's
-	form: every triangle of the structure whose material's evaluation can
-	emit, an environment shader's with its self-illumination, and every
-	triangle of a rigid object's material that glows on it; the objects'
-	instances' slots, by owner and mesh) */
+	/* (counted, then written straight into place, a material's together: 8 words, then RT_EMITTER_WORDS an
+	emitter, then each material's range (material, first, count; header word 7 their number), lt/light_tree.glsl's
+	form: every triangle of the structure whose material's evaluation can emit, an environment shader's with its
+	self-illumination, and every triangle of a rigid object's material that glows on it; the objects' instances'
+	slots, by owner and mesh. Within a material by mesh, owner and triangle (tree_emitter_of's order): the
+	instances taken by mesh and owner, each one's triangles in order, each entry written at its material's next
+	place (a counting sort: no sort of the list, whose entries are 64 bytes each), whether an instance's material
+	emits asked once an instance, not once a triangle) */
 	if (!rt.emitter_slots && !(rt.emitter_slots = malloc(sizeof(*rt.emitter_slots) * RT_EMITTER_SLOTS)))
 		return 0;
+	if (!rt.emitter_order && !(rt.emitter_order = malloc(sizeof(*rt.emitter_order) * RT_EMITTER_SLOTS * 2u)))
+		return 0;
 	rt.emitter_slot_count = 0;
-	for (pass = 0; pass < 2; pass++)
 	{
-		for (index = 0; index < rt.given_count; index++)
-		{
-			const struct xgpu_world_ao_instance *given = &rt.given[index];
-			const struct rt_mesh *mesh = rt_emitters_mesh(given);
-			const uint32_t *record;
-			uint32_t triangle, positions, structure = given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE;
-			int slot = -1, counted = 0;
+		static uint32_t counts[XGPU_WORLD_RT_MATERIALS], places[XGPU_WORLD_RT_MATERIALS];
+		static uint32_t asked[XGPU_WORLD_RT_MATERIALS], answer[XGPU_WORLD_RT_MATERIALS], stamp;
+		uint32_t ordered = 0, k, material, ranges = 0;
 
-			if (!mesh)
+		/* (the instances the list can read, by mesh and owner: the structure's owner 0) */
+		for (index = 0; index < rt.given_count && ordered < RT_EMITTER_SLOTS * 2u; index++)
+		{
+			if (!rt_emitters_mesh(&rt.given[index]))
 				continue;
-			if (pass && !structure)
-				slot = rt_emitter_slot(given);
-			record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
-			positions = record[2] + (mesh->count + 1u) / 2u;
-			for (triangle = 0; triangle < mesh->count; triangle++)
+			rt.emitter_order[ordered][0] = rt.given[index].mesh;
+			rt.emitter_order[ordered][1] = rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE ? 0u :
+				rt.given[index].owner;
+			rt.emitter_order[ordered++][2] = index;
+		}
+		qsort(rt.emitter_order, ordered, sizeof(*rt.emitter_order), rt_emitter_order_by);
+		memset(counts, 0, sizeof(counts));
+		for (pass = 0; pass < 2; pass++)
+		{
+			for (k = 0; k < ordered; k++)
 			{
-				uint32_t material = (rt.hit_words[record[2] + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
-				uint32_t words[RT_EMITTER_WORDS], corner;
+				const struct xgpu_world_ao_instance *given = &rt.given[rt.emitter_order[k][2]];
+				const struct rt_mesh *mesh = rt_emitters_mesh(given);
+				const uint32_t *record;
+				uint32_t triangle, positions, structure = given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE;
+				int slot = -1, counted = 0;
 
-				if (!rt_emitter_is(index, material) || (pass && !structure && slot < 0))
+				index = rt.emitter_order[k][2];
+				if (pass && !structure && (slot = rt_emitter_slot(given)) < 0)
 					continue;
-				if (!pass)
+				/* (this instance's answers, asked anew) */
+				if (!++stamp)
 				{
-					/* (an object's instance: its slot, once; none past the
-					slots' room) */
-					if (!structure && !counted++)
-					{
-						if (rt.emitter_slot_count == RT_EMITTER_SLOTS)
-							break;
-						rt.emitter_slots[rt.emitter_slot_count][0] = given->owner;
-						rt.emitter_slots[rt.emitter_slot_count++][1] = given->mesh;
-					}
-					total++;
-					continue;
+					memset(asked, 0, sizeof(asked));
+					stamp = 1;
 				}
-				for (corner = 0; corner < 3; corner++)
+				record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
+				positions = record[2] + (mesh->count + 1u) / 2u;
+				for (triangle = 0; triangle < mesh->count; triangle++)
 				{
-					float local[3], world[3];
-					uint32_t vertex = rt.hit_words[record[0] + triangle * 3u + corner];
+					uint32_t words[RT_EMITTER_WORDS], corner;
 
-					memcpy(local, rt.hit_words + positions + vertex * 3u, sizeof(local));
-					/* (the list's box: where it is now) */
-					for (axis = 0; axis < 3; axis++)
+					material = (rt.hit_words[record[2] + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
+					if (material >= XGPU_WORLD_RT_MATERIALS)
+						continue;
+					if (asked[material] != stamp)
 					{
-						world[axis] = given->transform[axis][0] * local[0] + given->transform[axis][1] * local[1] +
-							given->transform[axis][2] * local[2] + given->transform[axis][3];
-						low[axis] = world[axis] < low[axis] ? world[axis] : low[axis];
-						high[axis] = world[axis] > high[axis] ? world[axis] : high[axis];
+						asked[material] = stamp;
+						answer[material] = (uint32_t)rt_emitter_is(index, material);
 					}
-					memcpy(words + corner * 3u, structure ? world : local, sizeof(world));
+					if (!answer[material])
+						continue;
+					if (!pass)
+					{
+						/* (an object's instance: its slot, once; none past the
+						slots' room) */
+						if (!structure && !counted++)
+						{
+							if (rt.emitter_slot_count == RT_EMITTER_SLOTS)
+								break;
+							rt.emitter_slots[rt.emitter_slot_count][0] = given->owner;
+							rt.emitter_slots[rt.emitter_slot_count++][1] = given->mesh;
+						}
+						counts[material]++;
+						total++;
+						continue;
+					}
+					for (corner = 0; corner < 3; corner++)
+					{
+						float local[3], world[3];
+						uint32_t vertex = rt.hit_words[record[0] + triangle * 3u + corner];
+
+						memcpy(local, rt.hit_words + positions + vertex * 3u, sizeof(local));
+						/* (the list's box: where it is now) */
+						for (axis = 0; axis < 3; axis++)
+						{
+							world[axis] = given->transform[axis][0] * local[0] + given->transform[axis][1] * local[1] +
+								given->transform[axis][2] * local[2] + given->transform[axis][3];
+							low[axis] = world[axis] < low[axis] ? world[axis] : low[axis];
+							high[axis] = world[axis] > high[axis] ? world[axis] : high[axis];
+						}
+						memcpy(words + corner * 3u, structure ? world : local, sizeof(world));
+					}
+					words[9] = given->mesh;
+					words[10] = triangle;
+					words[11] = material;
+					words[12] = structure ? 0u : given->owner;
+					words[13] = structure ? RT_NOT_BUILT : (uint32_t)slot;
+					words[14] = given->kind == XGPU_WORLD_AO_INSTANCE_GLOW ? 1u : 0u;
+					words[15] = 0;
+					/* (an instance counted in the first pass has the same
+					triangles in the second: its material's places are its own) */
+					if (places[material] < total)
+						rt_hit_write(list + 8u + places[material]++ * RT_EMITTER_WORDS, words, RT_EMITTER_WORDS);
+					written++;
 				}
-				words[9] = given->mesh;
-				words[10] = triangle;
-				words[11] = material;
-				words[12] = structure ? 0u : given->owner;
-				words[13] = structure ? RT_NOT_BUILT : (uint32_t)slot;
-				words[14] = given->kind == XGPU_WORLD_AO_INSTANCE_GLOW ? 1u : 0u;
-				words[15] = 0;
-				if (written < total)
-					rt_hit_write(list + 8u + written * RT_EMITTER_WORDS, words, RT_EMITTER_WORDS);
-				written++;
 			}
-		}
-		if (!pass)
-		{
-			qsort(rt.emitter_slots, rt.emitter_slot_count, sizeof(*rt.emitter_slots), rt_emitter_slots_order);
-			list = rt_emitter_list_room(8u + total * RT_EMITTER_WORDS + 3u * total);
-			if (!list)
-				return 0;
-		}
-	}
-	written = written < total ? written : total;
-	/* (a material's emitters together, and each material's range after
-	them: the shader's normalization, lt/light_tree.glsl's TREE_MATERIALS) */
-	{
-		uint32_t *entries = rt.hit_words + list + 8u, ranges = 0, first;
+			if (!pass)
+			{
+				uint32_t first = 0;
 
-		qsort(entries, written, RT_EMITTER_WORDS * 4u, rt_emitters_by_material);
-		memcpy((uint32_t *)rt.hit_buffer.mapped + list + 8u, entries, (size_t)written * RT_EMITTER_WORDS * 4u);
-		for (first = 0; first < written;)
-		{
-			uint32_t end = first, range[3];
+				qsort(rt.emitter_slots, rt.emitter_slot_count, sizeof(*rt.emitter_slots), rt_emitter_slots_order);
+				list = rt_emitter_list_room(8u + total * RT_EMITTER_WORDS + 3u * total);
+				if (!list)
+					return 0;
+				/* (each material's first place, and its range after the
+				entries: the shader's normalization, lt/light_tree.glsl's
+				TREE_MATERIALS) */
+				for (material = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
+				{
+					uint32_t range[3];
 
-			while (end < written && entries[end * RT_EMITTER_WORDS + 11u] == entries[first * RT_EMITTER_WORDS + 11u])
-				end++;
-			range[0] = entries[first * RT_EMITTER_WORDS + 11u];
-			range[1] = first;
-			range[2] = end - first;
-			rt_hit_write(list + 8u + written * RT_EMITTER_WORDS + ranges * 3u, range, 3);
-			ranges++;
-			first = end;
+					places[material] = first;
+					if (!counts[material])
+						continue;
+					range[0] = material;
+					range[1] = first;
+					range[2] = counts[material];
+					rt_hit_write(list + 8u + total * RT_EMITTER_WORDS + ranges * 3u, range, 3);
+					ranges++;
+					first += counts[material];
+				}
+			}
 		}
 		header[7] = ranges;
 	}
+	written = written < total ? written : total;
 	for (axis = 0; axis < 3; axis++)
 	{
 		size[axis] = written ? high[axis] - low[axis] : 0.0f;
