@@ -58,6 +58,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_indirect_bounce_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
+           # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
+           # cache_add)
+           ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)
@@ -83,7 +86,8 @@ def kernel_name(source: str, defines=()) -> str:
     if "LT_INDIRECT" in defines:
         for define in defines:
             if define.startswith("LT_PART_"):
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}.frag")
+                atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}.frag")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         return source.replace(".frag", "_di_reservoir.frag" if "LT_DI_RESERVOIR" in defines else "_di.frag")

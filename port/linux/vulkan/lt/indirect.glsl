@@ -1325,7 +1325,10 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
     return cache_covered_layers(hit.p, hit.n, coverage, dynamic);
 }
 
-// CACHE_UPDATE's texel: one path. Its first vertex v0 a pixel of its stratum of the view (the strata CACHE_PATH_SIDE
+// CACHE_UPDATE's texel: one path's part (two texels a path, each its own thread: below CACHE_PATH_SIDE rows the
+// open-air vertex, above them the surface path; each its own random sequence. As one thread's they were one after
+// the other, the open-air vertex's hit lit before the surface path began: 65,536 threads at 255 registers, 9% of the
+// 4090's warps busy). One path. Its first vertex v0 a pixel of its stratum of the view (the strata CACHE_PATH_SIDE
 // on a side, a pixel of each at random each frame), the structure's or an object's (the cache holds both: every
 // secondary hit reads it, hit_cached); one ray from it (drawn by its reflectance, below) to v1; from v1 one more
 // (uniform over its hemisphere) to v2. An object's samples are marked moved. v1's sample, what v2 sends back (its direct light and the cache's
@@ -1339,18 +1342,24 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
 // pass's heaviest code: one copy of it for the shader compiler, ~/dev/rt2-compile-fix.md)
 void cache_update_main(ivec2 texel)
 {
+    // (its role: the draw's rows CACHE_PATH_SIDE to twice it the surface paths, below them the open-air vertices, a
+    // stratum's two at the same pixel)
+    bool air_role = texel.y < CACHE_PATH_SIDE;
+    if (!air_role)
+        texel.y -= CACHE_PATH_SIDE;
     uint h = seed(texel, 29u);
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 at = low + (vec2(texel) + vec2(random(h), random(h))) * size / float(CACHE_PATH_SIDE);
     ivec2 pixel = ivec2(at);
-    vec3 p0, n0, shaded;
-    uint owner;
-    bool surface = surface_at(pixel, p0, n0, shaded, owner) && !first_person(owner);
+    vec3 p0 = vec3(0.0), n0 = vec3(0.0, 0.0, 1.0), shaded = n0;
+    uint owner = 0u;
+    bool surface = !air_role && surface_at(pixel, p0, n0, shaded, owner) && !first_person(owner);
     // (the open-air point: at a view distance z uniform in log z from the near clip to what the pixel shows, less the
     // rays' lift off it (the light grid's own cut, grid_main): the open-air cells' side grows as z, so each cell along
     // the ray takes an equal share, as the grid's slices do)
     vec3 air = vec3(0.0);
     bool open = false;
+    if (air_role)
     {
         uvec4 words = texelFetch(inputs, pixel, 0);
         float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
@@ -1371,6 +1380,9 @@ void cache_update_main(ivec2 texel)
     }
     if (!surface && !open)
         return;
+    // (the surface path's draws its own sequence's, apart from the open-air vertex's: the two are independent)
+    if (!air_role)
+        h = seed(texel, 31u);
     vec3 w0 = vec3(0.0);
     float density0 = 1.0;
     bool under = false;

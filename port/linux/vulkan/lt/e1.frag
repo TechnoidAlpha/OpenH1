@@ -13,6 +13,10 @@
 // are (one triangle over the window, the backend's sets as the surfaces have them).
 #version 460
 #extension GL_EXT_ray_query : require
+// (the radiance cache's update where the device adds floats atomically: lt/indirect_cache.glsl's cache_add)
+#ifdef CACHE_FLOAT_ATOMICS
+#extension GL_EXT_shader_atomic_float : require
+#endif
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 

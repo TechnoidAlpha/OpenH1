@@ -633,6 +633,7 @@ void xgpu_vulkan_lt_indirect_prepare(int mode, int fold)
 static int indirect_shaders(void)
 {
 	struct xgpu_vulkan_sampler_description sampler;
+	struct xgpu_vulkan_capabilities capabilities;
 	unsigned generation = xgpu_vulkan_lt_kernels_generation();
 
 	if (indirect.generation != generation)
@@ -679,7 +680,11 @@ its start again draws the game's frames, not what the last play left) */
 	indirect.parts[INDIRECT_PART_GRID] = xgpu_vulkan_lt_kernel("e1_indirect_grid.frag");
 	indirect.parts[INDIRECT_PART_BOUNCE] = xgpu_vulkan_lt_kernel("e1_indirect_bounce.frag");
 	indirect.parts[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular.frag");
-	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel("e1_indirect_cache.frag");
+	/* (the cache's update by the device's float atomic adds where it has
+	them: lt/indirect_cache.glsl's cache_add) */
+	xgpu_vulkan_capabilities(&capabilities);
+	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
+		"e1_indirect_cache_atomic.frag" : "e1_indirect_cache.frag");
 	if (!indirect.sampler)
 	{
 		memset(&sampler, 0, sizeof(sampler));
@@ -927,7 +932,9 @@ buffer cannot have it (the hits then read no cache) */
 static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	int reset, const float parameters[4][4])
 {
-	static const int32_t paths[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE, INDIRECT_CACHE_PATH_SIDE };
+	/* (two texels a path: its open-air vertex's and its surface path's,
+	lt/indirect.glsl's cache_update_main) */
+	static const int32_t paths[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE, 2 * INDIRECT_CACHE_PATH_SIDE };
 	static const int32_t buckets[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE,
 		(int32_t)(INDIRECT_CACHE_BUCKETS / INDIRECT_CACHE_PATH_SIDE) };
 	struct xgpu_vulkan_capabilities capabilities;
@@ -951,7 +958,7 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 	for (index = 0; index < 2; index++)
 	{
 		indirect.cache_targets[index] = indirect_image(indirect.cache_targets[index], XGPU_VULKAN_FORMAT_RGBA16F,
-			INDIRECT_CACHE_PATH_SIDE, INDIRECT_CACHE_PATH_SIDE);
+			INDIRECT_CACHE_PATH_SIDE, 2 * INDIRECT_CACHE_PATH_SIDE);
 		if (!indirect.cache_targets[index])
 			return 0;
 	}

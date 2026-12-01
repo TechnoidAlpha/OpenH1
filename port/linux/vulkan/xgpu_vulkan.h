@@ -269,6 +269,11 @@ struct xgpu_vulkan_capabilities
 	acceleration structures (VK_KHR_ray_query, VK_KHR_acceleration_structure:
 	xgpu_vulkan_rt.c), unless HALO_VULKAN_NO_RAY_QUERIES */
 	int ray_queries;
+	/* a shader adds floats to a storage buffer atomically
+	(VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the radiance
+	cache's update, xgpu_vulkan_lt_indirect.c), unless
+	HALO_VULKAN_NO_FLOAT_ATOMICS */
+	int float_atomics;
 	/* display.output_depth: RGBA16 (unsigned normalized) targets drawn
 	into, blended, multisampled, sampled linearly and copied */
 	int deep_sdr;

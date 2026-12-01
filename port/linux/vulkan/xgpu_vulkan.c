@@ -13024,6 +13024,11 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int micromaps = ray_queries && device_has_extension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) &&
 		!getenv("HALO_VULKAN_NO_MICROMAPS");
 	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
+	/* (floats added atomically in a storage buffer: the radiance cache's
+	update; HALO_VULKAN_NO_FLOAT_ATOMICS as a device without them) */
+	int float_atomics = device_has_extension(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) &&
+		!getenv("HALO_VULKAN_NO_FLOAT_ATOMICS");
+	VkPhysicalDeviceShaderAtomicFloatFeaturesEXT available_floats, float_features;
 	VkPhysicalDeviceBufferDeviceAddressFeatures addresses;
 	VkPhysicalDeviceDescriptorIndexingFeatures indexing;
 	void **chain;
@@ -13098,6 +13103,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		*chain = &available_micromaps;
 		chain = &available_micromaps.pNext;
+	}
+	memset(&available_floats, 0, sizeof(available_floats));
+	available_floats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+	if (float_atomics)
+	{
+		*chain = &available_floats;
+		chain = &available_floats.pNext;
 	}
 	memset(&available_id, 0, sizeof(available_id));
 	available_id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
@@ -13263,6 +13275,17 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		extensions[extension_count++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
 		vk.display_timing = 1;
+	}
+	vk.capabilities.float_atomics = 0;
+	if (float_atomics && available_floats.shaderBufferFloat32AtomicAdd)
+	{
+		memset(&float_features, 0, sizeof(float_features));
+		float_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+		float_features.shaderBufferFloat32AtomicAdd = VK_TRUE;
+		*chain = &float_features;
+		chain = &float_features.pNext;
+		extensions[extension_count++] = VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
+		vk.capabilities.float_atomics = 1;
 	}
 	vk.capabilities.ray_queries = 0;
 	/* (and the hit set's textures indexed per pixel: xgpu_vulkan_rt.c) */

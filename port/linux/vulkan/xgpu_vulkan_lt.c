@@ -601,6 +601,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "e1_indirect_specular.frag", lt_indirect_specular_spirv,
 			sizeof(lt_indirect_specular_spirv) / sizeof(uint32_t) },
 		{ "e1_indirect_cache.frag", lt_indirect_cache_spirv, sizeof(lt_indirect_cache_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_cache_atomic.frag", lt_indirect_cache_atomic_spirv,
+			sizeof(lt_indirect_cache_atomic_spirv) / sizeof(uint32_t) },
 		/* (the unified direct light: lt/di.glsl) */
 		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
 		/* (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR) */
