@@ -46,5 +46,9 @@ real campaign_score_hud_board_header(short local_player_index, real left, real r
 /* render.c, after the Spartan link: the window's pop-ups and the level's
 summary */
 void campaign_score_hud_draw(short local_player_index);
+/* hud.c, with the HUD: the score corner at the bottom right (the view's
+player's score and the leader's or next's, each over a bar), over the
+mission's timer if over_clock */
+void campaign_score_hud_draw_corner(short local_player_index, boolean over_clock);
 
 #endif
