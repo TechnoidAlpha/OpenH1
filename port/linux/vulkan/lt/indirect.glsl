@@ -1253,6 +1253,9 @@ vec4 specular_main(ivec2 pixel)
 }
 
 // ---------- the radiance cache's modes (lt/indirect_cache.glsl)
+//
+// (writers all: none in a kernel that only reads the cache, CACHE_READ_ONLY)
+#ifndef CACHE_READ_ONLY
 
 // the frame's number (xgpu_vulkan_lt_indirect.c's, from 1)
 uint cache_frame()
@@ -1566,6 +1569,8 @@ void cache_clear_main(ivec2 texel)
             rcache.words[cache_word(entry, k)] = 0u;
     }
 }
+#endif
+
 // the bounce's samples about pixel on its surface (the 5x5 blocks about its own, Gaussian, 3 pixels; each block's traced pixel within a
 // few pixels, the same owner, its normal within 25 degrees and its point on this pixel's plane)
 vec3 upsampled(ivec2 pixel, vec3 p, vec3 n, uint owner)
@@ -2347,12 +2352,14 @@ void main()
             cache_update_main(pixel);
 #endif
         }
+#ifndef CACHE_READ_ONLY
         else if ((flags & CACHE_RESOLVE) != 0)
             cache_resolve_main(pixel);
         else if ((flags & CACHE_CLEAR) != 0)
             cache_clear_main(pixel);
         else
             cache_copy_main(pixel, (flags & RESET) == 0);
+#endif
         return;
     }
     vec3 p, n, shaded;

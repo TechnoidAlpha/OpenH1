@@ -97,7 +97,17 @@
 // the static layer's count: the resolved half's significand (11 bits) tells no more samples apart
 #define STATIC_COUNT 2048.0
 
+// The kernels that only read the cache (the grid's, the bounce's, the reflections': lt/indirect.glsl's parts but the
+// cache's own) bind it readonly, not coherent: the update and the resolve that write it are other draws, whose writes
+// the barriers between the draws make visible, so the readers' loads may go through the caches (coherent bypasses
+// them: every lookup's eight bucket keys and its entries read from L2). Only the kernels that write it (the update,
+// whose paths read entries other paths are adding to, and e1_indirect.frag's resolve, clear and copy) keep it coherent
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR)
+#define CACHE_READ_ONLY
+layout(set = 4, binding = 2, std430) restrict readonly buffer RadianceCache
+#else
 layout(set = 4, binding = 2, std430) coherent buffer RadianceCache
+#endif
 {
     uint words[];
 } rcache;
@@ -282,6 +292,7 @@ vec3 cache_query(vec3 p, vec3 n, out float coverage, out bool held)
     return e + dynamic;
 }
 
+#ifndef CACHE_READ_ONLY
 // ---------- the update's writes
 
 void cache_add(uint at, float v)
@@ -368,3 +379,4 @@ void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, 
             atomicAdd(rcache.words[cache_word(entry, E_SUM_MOVED)], 1u);
     }
 }
+#endif
