@@ -58,6 +58,7 @@ touched.
 #include "interface/hud_draw.h"
 #include "interface/hud_messaging.h"
 #include "interface/interface.h"
+#include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmaps.h"
 #include "rasterizer/rasterizer.h"
 #include "render/render.h"
