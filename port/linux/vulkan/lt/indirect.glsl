@@ -215,6 +215,24 @@ uint pixel_mask(uint owner)
     return first_person(owner) ? MASK_AO : MASK_SHADOW;
 }
 
+// the order a ray-tracing pipeline's threads are put in after their rays' hits (LT_RAYGEN: the bounce's raygen kernel,
+// xgpu_vulkan.c's xgpu_vulkan_trace; VK_NV_ray_tracing_invocation_reorder), before what a hit costs is run: its
+// material's evaluation, the cache's lookup and the narrow suns' rays there. A ray of a pixel's bounce meets any
+// surface of the scene, so the 32 threads of a fragment shader's warp met as many materials and ran each one's code
+// in turn; reordered, the threads whose hits share a material run it together. The key: 0 a miss (the sky), 1 a hit
+// with no attributes (the approximate reading), else 2 + the hit's material (its triangle's, as hit_surface finds
+// it), in TRACE_ORDER_BITS bits. Only the threads' order follows it, never a result: each thread keeps its own values
+#define TRACE_ORDER_BITS 16u
+uint trace_order(Committed c)
+{
+    uint record = (c.sbt & (HIT_MESHES - 1u)) << 2;
+    if (table.words[record + 1u] == 0u)
+        return 1u;
+    uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
+    uint material = (table.words[table.words[record + 2u] + (primitive >> 1)] >> ((primitive & 1u) << 4)) & 0xFFFFu;
+    return (2u + material) & ((1u << TRACE_ORDER_BITS) - 1u);
+}
+
 // the first surface along d (unit) of the instances mask takes (alpha-tested; skip's object left out, -1 none, the
 // structure never), its ray cone cone (x its width at origin, y its apex angle: lt/material.glsl's ray cones): where,
 // its normals (toward the ray), and its material: the material table's evaluation (lt/material.glsl's
@@ -247,6 +265,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     float farthest, t0, t1;
     vec3 through0, through1;
     int taken;
+    bool missed = false;
     rayQueryEXT q;
     // (an object's opaque geometry stops the ray in the hardware, as the structure's does: where the nearest hit is
     // the skipped object's, the walk is made again in the scene's twin, every object triangle a candidate, the skipped
@@ -297,47 +316,63 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
             }
         }
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-            return hit;
+        {
+            missed = true;
+            break;
+        }
         int nearest = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
         if (skip < 0 || nearest == 0 || nearest != skip)
             break;
     }
-    hit.hit = true;
-    hit.t = rayQueryGetIntersectionTEXT(q, true);
-    // (a transparent surface met past the hit, before the hit was found: the product again, of those short of it)
-    // (as the walk again to the hit would: those at most as far as it)
-    if (farthest > hit.t && taken <= 2)
-        hit.through = (t0 <= hit.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= hit.t ? through1 : vec3(1.0));
-    else if (farthest > hit.t)
+    Committed c;
+    uint order = 0u;
+    if (!missed)
     {
-        hit.through = vec3(1.0);
-        rayQueryEXT again;
-        rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, hit.t);
-        while (rayQueryProceedEXT(again))
+        hit.hit = true;
+        hit.t = rayQueryGetIntersectionTEXT(q, true);
+        // (a transparent surface met past the hit, before the hit was found: the product again, of those short of
+        // it) (as the walk again to the hit would: those at most as far as it)
+        if (farthest > hit.t && taken <= 2)
+            hit.through = (t0 <= hit.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= hit.t ? through1 : vec3(1.0));
+        else if (farthest > hit.t)
         {
-            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
-            vec3 through;
-            if (skip < 0 || candidate == 0 || candidate != skip)
+            hit.through = vec3(1.0);
+            rayQueryEXT again;
+            rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, hit.t);
+            while (rayQueryProceedEXT(again))
             {
-                candidate_taken(again, d, cone, false, true, uintBitsToFloat(0x7f800000u), through);
-                hit.through *= through;
+                int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
+                vec3 through;
+                if (skip < 0 || candidate == 0 || candidate != skip)
+                {
+                    candidate_taken(again, d, cone, false, true, uintBitsToFloat(0x7f800000u), through);
+                    hit.through *= through;
+                }
             }
         }
+        // (the hit read out of the query: what follows reads it alone, so the queries end here)
+        c = hit_committed(q);
+        order = trace_order(c);
     }
+#ifdef LT_RAYGEN
+    // (the threads put in their hits' order, the misses' too: trace_order)
+    reorderThreadNV(order, TRACE_ORDER_BITS);
+#endif
+    if (missed)
+        return hit;
     hit.p = origin + d * hit.t;
     hit.wide = cone.x + cone.y * hit.t;
-    hit.owner = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    hit.owner = c.custom;
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
     uint record = mesh << 2, attributes = table.words[record + 1u];
     if (attributes == 0u)
         return hit;
     hit.attributes = true;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
     uint corners = table.words[record] + primitive * 3u;
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
-    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec2 b = c.barycentrics;
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
     vec2 st = vec2(0.0);
     vec3 normal = vec3(0.0);
@@ -347,12 +382,12 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         st += w[corner] * vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
         normal += w[corner] * unfold(unpackSnorm2x16(table.words[first + 2u]));
     }
-    hit.n = normalize(mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * normal);
+    hit.n = normalize(mat3(c.to_world) * normal);
     float side = dot(hit.n, d) > 0.0 ? -1.0 : 1.0;
     hit.n *= side;
     hit.shaded = hit.n;
     // (the view's axis at the hit, for the reflection strength's Fresnel: the ray's direction)
-    Material m = material_hit_cone(q, d, hit.wide, d, pass.owners.y);
+    Material m = material_hit_cone(c, d, hit.wide, d, pass.owners.y);
     if (!m.known)
     {
         hit_material_approximate(hit, at, st, reflection);
@@ -2414,9 +2449,17 @@ vec4 grid_copy(ivec2 texel)
 #define LT_PART
 #endif
 
+#ifdef LT_RAYGEN
+// (the raygen kernel's: its launch's texel, in the target's pixels; its main at the end of this file)
+ivec2 raygen_pixel;
+void indirect_main()
+{
+    ivec2 pixel = raygen_pixel;
+#else
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+#endif
     int flags = pass.control.w;
     result = vec4(0.0);
     if ((flags & TREE) != 0)
@@ -2612,3 +2655,23 @@ void main()
 #endif
     result = vec4(0.0);
 }
+
+#ifdef LT_RAYGEN
+// LT_RAYGEN (with LT_PART_BOUNCE, tools/vulkan_lt_shaders.py's e1_indirect_bounce.rgen): the bounce's kernel as a
+// ray-tracing pipeline's raygen shader (xgpu_vulkan.c's xgpu_vulkan_trace), a launch's thread a texel of the
+// fragment kernel's draw: the same main, its outputs stored where the draw's targets are (set 5: the target, the
+// second output and the third, as xgpu_vulkan_lt_indirect.c's indirect_pipeline has them for the bounce's flags), and
+// trace's reorder (trace_order) in it, which only a raygen shader has
+void main()
+{
+    raygen_pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    result = bounce_history = guide_2 = vec4(0.0);
+    indirect_main();
+    int flags = pass.control.w;
+    imageStore(raygen_out[0], raygen_pixel, result);
+    if ((flags & (BOUNCE_HISTORY | RESTIR | GUIDES)) != 0)
+        imageStore(raygen_out[1], raygen_pixel, bounce_history);
+    if ((flags & GUIDES) != 0 && (flags & BOUNCE_HISTORY) != 0)
+        imageStore(raygen_out[2], raygen_pixel, guide_2);
+}
+#endif

@@ -502,24 +502,48 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
 }
 
 #ifndef MATERIAL_NO_HITS
-// a committed hit's triangle (q after its proceed loop): its material, base coordinates st and its corners' (uv), its
-// corners' world positions, its frame (tangent, binormal, normal: world space, the vertices' interpolated). False
-// where its mesh has no attributes
-bool hit_surface(rayQueryEXT q, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
+// a ray query's committed hit, read out of it (hit_committed): what its triangle's surface is found from. Plain values,
+// so that a hit can be carried where the query cannot (lt/indirect.glsl's trace: past the reorder of a ray-tracing
+// pipeline's threads, which carries a thread's values, not its ray queries)
+struct Committed
+{
+    float t;
+    int custom, geometry;
+    uint sbt, primitive;
+    vec2 barycentrics;
+    mat4x3 to_world;
+};
+
+Committed hit_committed(rayQueryEXT q)
+{
+    Committed c;
+    c.t = rayQueryGetIntersectionTEXT(q, true);
+    c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+    c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
+    c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    c.to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    return c;
+}
+
+// a committed hit's triangle: its material, base coordinates st and its corners' (uv), its corners' world positions,
+// its frame (tangent, binormal, normal: world space, the vertices' interpolated). False where its mesh has no
+// attributes
+bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
 {
     material = 0u;
     st = vec2(0.0);
     tbn = mat3(1.0);
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
     uint record = mesh << 2, attributes = table.words[record + 1u];
     if (attributes == 0u)
         return false;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
     uint corners = table.words[record] + primitive * 3u;
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    mat4x3 to_world = c.to_world;
     vec3 normal[3], tangent[3];
     float flip = 1.0;
     for (int corner = 0; corner < 3; corner++)
@@ -542,7 +566,7 @@ bool hit_surface(rayQueryEXT q, out uint material, out vec2 st, out vec2 uv[3], 
         position[corner] = to_world * vec4(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]),
             uintBitsToFloat(table.words[first + 2u]), 1.0);
     }
-    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec2 b = c.barycentrics;
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);
     st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
     mat3 normal_to_world = mat3(to_world);
@@ -553,6 +577,12 @@ bool hit_surface(rayQueryEXT q, out uint material, out vec2 st, out vec2 uv[3], 
     // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
     tbn = mat3(tt, cross(nn, tt) * flip, nn);
     return true;
+}
+
+// (the same, of q after its proceed loop)
+bool hit_surface(rayQueryEXT q, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
+{
+    return hit_surface(hit_committed(q), material, st, uv, position, tbn);
 }
 
 // the material a ray's committed hit meets (q after its proceed loop), its texture footprint from the pixel's
@@ -610,7 +640,7 @@ float lobe_spread(float pdf, float n)
 
 // the material at a committed hit along d (unit), its ray cone wide across the ray there (world units); view_axis as
 // material_environment's. Unknown as material_hit's
-Material material_hit_cone(rayQueryEXT q, vec3 d, float wide, vec3 view_axis, uint frame_at)
+Material material_hit_cone(Committed c, vec3 d, float wide, vec3 view_axis, uint frame_at)
 {
     Material m;
     m.known = false;
@@ -618,7 +648,7 @@ Material material_hit_cone(rayQueryEXT q, vec3 d, float wide, vec3 view_axis, ui
     vec2 st, uv[3];
     vec3 position[3];
     mat3 tbn;
-    if (!hit_surface(q, material, st, uv, position, tbn))
+    if (!hit_surface(c, material, st, uv, position, tbn))
         return m;
     // (lt/e1.frag's cone_footprint, as its alpha test reads the same hit)
     vec2 dx, dy;

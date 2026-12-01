@@ -601,6 +601,9 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		/* (its modes that light hits, a kernel each: lt/indirect.glsl's LT_PART_*) */
 		{ "e1_indirect_grid.frag", lt_indirect_grid_spirv, sizeof(lt_indirect_grid_spirv) / sizeof(uint32_t) },
 		{ "e1_indirect_bounce.frag", lt_indirect_bounce_spirv, sizeof(lt_indirect_bounce_spirv) / sizeof(uint32_t) },
+		/* (the bounce as a raygen kernel: lt/indirect.glsl's LT_RAYGEN) */
+		{ "e1_indirect_bounce.rgen", lt_indirect_bounce_raygen_spirv,
+			sizeof(lt_indirect_bounce_raygen_spirv) / sizeof(uint32_t) },
 		{ "e1_indirect_specular.frag", lt_indirect_specular_spirv,
 			sizeof(lt_indirect_specular_spirv) / sizeof(uint32_t) },
 		{ "e1_indirect_cache.frag", lt_indirect_cache_spirv, sizeof(lt_indirect_cache_spirv) / sizeof(uint32_t) },
