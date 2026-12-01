@@ -2417,7 +2417,7 @@ void world_rt_map_unloaded(void)
 		int index;
 
 		for (index = 0; index < world_rt.lamp_bitmap_count; index++)
-			free(world_rt.lamp_bitmaps[index].texels);
+			world_rt_source_texels_free(world_rt.lamp_bitmaps[index].texels);
 		world_rt.lamp_bitmap_count = 0;
 		world_rt.lamp_count = 0;
 	}
