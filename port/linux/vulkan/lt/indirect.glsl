@@ -2152,6 +2152,8 @@ vec4 grid_fog(int column, int row, int slice)
     vec3 scattered = vec3(0.0), light_before = vec3(0.0);
     vec2 before = vec2(0.0);
     float transmittance = 1.0, share = fog_eye_share(fog, eye, pass.fog_sky.w);
+    // (the colours and the reference light the same every step: read once)
+    FogStep colours = fog_step_colours(fog, fog_reference());
     for (int s = 0; s <= slice; s++)
     {
         float z = grid_distance(float(s) + 0.5, near, far);
@@ -2160,7 +2162,7 @@ vec4 grid_fog(int column, int row, int slice)
         vec3 light = fog_cell_light(max(held.rgb, vec3(0.0)), held.a);
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         float t_after = (1.0 - after.x) * (1.0 - after.y);
-        scattered += fog_step_scatter(fog, before, after, share, fog_reference()) * step_light;
+        scattered += fog_step_scatter_by(colours, before, after, share) * step_light;
         before = after;
         light_before = light;
         transmittance = t_after;
