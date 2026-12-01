@@ -45,7 +45,8 @@ int steam_workshop_windows_roots(char paths[][STEAM_WORKSHOP_PATH_SIZE],int n) {
 '''
     native = (SRC / "xbox_files.c").read_text()
     driver += "\n".join(function(native, name) for name in
-                         ("trim_separators", "names_match", "translate_workshop", "translate_elsewhere", "platform_translate_path"))
+                         ("trim_separators", "names_match", "mcc_maps_folder", "translate_workshop", "translate_mcc_maps",
+                          "translate_elsewhere", "platform_translate_path"))
     driver += r'''
 int main(int argc,char **argv) {
     char path[1024],reason[128];struct mcc_preview_image image;

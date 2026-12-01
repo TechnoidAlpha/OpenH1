@@ -93,8 +93,9 @@ const struct steam_workshop_map *steam_workshop_map(int index);
 if no scanned map belongs to that id */
 int steam_workshop_package_folder(const char *item_id, char *folder, unsigned long size);
 /* Resolve an MCC-relative package/shared resource in place; zero keeps the existing path.
- * Explicit data-root packages/files and beside-level resources retain precedence. */
-int steam_workshop_resource_path(const char *request, const char *data_root, char *path, unsigned long size);
+ * Explicit mcc_maps packages/files and beside-level resources retain precedence. mcc_maps_root is
+ * the mcc_maps folder itself (the data root's, or paths.mcc_maps). */
+int steam_workshop_resource_path(const char *request, const char *mcc_maps_root, char *path, unsigned long size);
 /* the item's title; 1 if some scanned map belongs to the id (the title may still be "") */
 int steam_workshop_item_title(const char *item_id, char *title, unsigned long size);
 /* a file of the MCC install (relative: '/' separators, under its folder, e.g. halo1/prebuild/paks/...) in the

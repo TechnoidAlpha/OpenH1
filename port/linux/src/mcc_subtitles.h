@@ -52,7 +52,8 @@ struct mcc_subtitles *mcc_subtitles_read(const unsigned char *data, size_t size,
 struct mcc_subtitles *mcc_subtitles_read_file(const char *path, const char *language,
 	char reason[MCC_SUBTITLES_REASON_SIZE]);
 /* the pack in the MCC Steam install (steam_workshop_mcc_file): 1 and its host
-path, or 0 */
+path, or 0. (The game looks in paths.mcc's install and the mcc_maps folder
+first: subtitles.c's subtitles_pak_path) */
 int mcc_subtitles_pak_path(char *path, unsigned long size);
 void mcc_subtitles_free(struct mcc_subtitles *subtitles);
 

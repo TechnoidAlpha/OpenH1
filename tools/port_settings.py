@@ -1098,7 +1098,7 @@ PAGES = {
             (SECTION, "SUBTITLES"),
             ("SUBTITLES", "display.subtitles", ON_OFF,
              "Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.|Read from "
-             "your own Halo: The Master Chief Collection installed with Steam: without it, this is off.", None),
+             "your own Halo: The Master Chief Collection (its install or mcc_maps): without it, this is off.", None),
             ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
              "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
              "is shown in English.", None),
@@ -9016,7 +9016,7 @@ def _touch_host_controls() -> tuple:
 # the mission it would play), CHOOSE MISSION the missions as cards in a row
 # (the Xbox's level select, modernized: three shown, the one chosen larger and
 # outlined, arrows and a dot for each mission, the mission's details under
-# them; HALO's missions or the custom_maps folder's campaign maps, LB and RB
+# them; HALO's missions, the custom_maps folder's or the mcc_maps folder's campaign maps, LB and RB
 # or a click), and a mission chosen the difficulties as four cards. Their
 # pictures are the player's ui.map's (sp_levels, difficulty_options and
 # difficulty_options_small, drawn scaled: <frame map=...>); nothing of the
@@ -9517,12 +9517,16 @@ def _mission_card(size: tuple, slot: int, kind: str = None) -> list:
 # _missions_tall_widgets with _MISSIONS_TALL set; its title's words, a <strings> of their own
 MISSIONS_TALL_TITLES = f"{CAMPAIGN}/tall_titles"
 _MISSIONS_TALL = False
+# Choose Mission's sources, a tab each, in campaign_menu.inc's order (CAMPAIGN_SOURCE_HALO, _CUSTOM, _MCC): the
+# game's missions, the custom_maps folder's campaign maps, the mcc_maps folder's (its packages' too)
+MISSION_SOURCE_TABS = (("tab_halo", "HALO"), ("tab_custom", "CUSTOM"), ("tab_mcc", "MCC"))
+MISSION_SOURCES = len(MISSION_SOURCE_TABS)
 
 
 def _missions_tall_widgets() -> list:
     """Choose Mission's widgets in the tall layout, each that it has otherwise, as <widget> elements' lines
     (tall_widgets): the tall background (its band and footer line edge to edge), its title as words in the band,
-    the HALO and CUSTOM tabs in the band at the right, and the footer's prompts on the bottom line, BACK at the
+    the HALO, CUSTOM and MCC tabs in the band at the right, and the footer's prompts on the bottom line, BACK at the
     left and SELECT (and RESTART beside it) at the right"""
     global _MISSIONS_TALL
 
@@ -9542,7 +9546,7 @@ def _missions_tall_widgets() -> list:
     tall_foot(tall)
     # (past 16:9, the footer's prompts and the band's tabs to the screen's edges, as the title is)
     for name, dx in ((f"{CAMPAIGN}/prompt_back", -PAST_HALF), (f"{CAMPAIGN}/prompt_play", PAST_HALF),
-                     (f"{CAMPAIGN}/tab_halo", PAST_HALF), (f"{CAMPAIGN}/tab_custom", PAST_HALF),
+                     *((f"{CAMPAIGN}/{name}", PAST_HALF) for name, _ in MISSION_SOURCE_TABS),
                      (f"{CAMPAIGN}/source_prompt_previous", PAST_HALF), (f"{CAMPAIGN}/source_prompt_next", PAST_HALF),
                      (f"{CAMPAIGN}/difficulty_mission", -PAST_HALF)):
         if name in tall:
@@ -9601,7 +9605,7 @@ def _mission_resume() -> list:
 
 
 def _missions() -> list:
-    """Choose Mission: HALO's or CUSTOM's missions (LB and RB, Q and E, or a
+    """Choose Mission: HALO's, CUSTOM's or MCC's missions (LB and RB, Q and E, or a
     click on its chip), three cards of them in a row between their arrows
     (left and right, the stick, A and D, the arrows, the mouse's wheel, a card
     a notch, or a pointer over a card choose one: menu_functions.c lays the row out, the one chosen larger), a
@@ -9638,7 +9642,8 @@ def _missions() -> list:
                      f'<child widget="{base}/header_missions"/>',
                      f'<child widget="{base}/source_prompt_previous"/>',
                      f'<child widget="{base}/source_prompt_next"/>',
-                     f'<child widget="{base}/source_tabs" x="{640 - 28 - 2 * SETTINGS_TAB_STEP - 26}" y="{tabs_y}"/>',
+                     f'<child widget="{base}/source_tabs" x="{640 - 28 - MISSION_SOURCES * SETTINGS_TAB_STEP - 26}" '
+                     f'y="{tabs_y}"/>',
                      *(f'<child widget="{base}/mission_dot_{index}"/>' for index in range(MISSION_DOTS)),
                      f'<child widget="{base}/mission_empty"/>',
                      f'<child widget="{base}/mission_resume_row" x="{(640 - MISSION_RESUME[0]) // 2}" '
@@ -9652,18 +9657,18 @@ def _missions() -> list:
                                                      ("height", 59), ("bitmap", f"{base}/header_missions"),
                                                      ("wide", WIDE_LEFT)], [])
         lines += _strings(MISSIONS_TALL_TITLES, [TITLES[f"{base}/header_missions"], "CHOOSE DIFFICULTY"])
-    tabs_x = 640 - 28 - 2 * SETTINGS_TAB_STEP - 26
+    tabs_x = 640 - 28 - MISSION_SOURCES * SETTINGS_TAB_STEP - 26
     for name, icon, x in (("previous", "white", tabs_x - SETTINGS_TAB_PROMPT_WIDTH),
-                          ("next", "black", tabs_x + SETTINGS_TAB_STEP + SETTINGS_TAB_LAID + 4)):
+                          ("next", "black", tabs_x + (MISSION_SOURCES - 1) * SETTINGS_TAB_STEP + SETTINGS_TAB_LAID + 4)):
         lines += _campaign_text(f"{base}/source_prompt_{name}", x, tabs_y, SETTINGS_TAB_PROMPT_WIDTH, SETTINGS_TAB_HEIGHT,
                                 "ui\\small_ui", SETTINGS_BLUE, words=f"%{icon}-button", wide_layout=WIDE_RIGHT,
                                 text_y=caps_text_y(SETTINGS_TAB_HEIGHT))
-    lines += _widget(f"{base}/source_tabs", [("type", "column_list"), ("width", 2 * SETTINGS_TAB_STEP),
+    lines += _widget(f"{base}/source_tabs", [("type", "column_list"), ("width", MISSION_SOURCES * SETTINGS_TAB_STEP),
                                              ("height", SETTINGS_TAB_HEIGHT),
                                              ("flags", "pass_unhandled_to_focused_child left_right_tabs_items")],
                      [f'<child widget="{base}/{name}" x="{index * SETTINGS_TAB_STEP}"/>'
-                      for index, name in enumerate(("tab_halo", "tab_custom"))])
-    for name, words in (("tab_halo", "HALO"), ("tab_custom", "CUSTOM")):
+                      for index, name in enumerate(name for name, _ in MISSION_SOURCE_TABS)])
+    for name, words in MISSION_SOURCE_TABS:
         lines += _widget(f"{base}/{name}", [("type", "text"), ("controller", 1), ("width", SETTINGS_TAB_LAID),
                                             ("height", SETTINGS_TAB_HEIGHT), ("flags", "keep_ends"),
                                             ("wide", WIDE_RIGHT), ("bitmap", PARTS_TAB), ("text", words),

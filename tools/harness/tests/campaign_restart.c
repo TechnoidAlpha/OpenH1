@@ -60,9 +60,15 @@ static boolean profile_present = TRUE;
 
 static struct
 {
-	boolean custom;
+	/* (HALO's missions: 0, campaign_menu.inc's CAMPAIGN_SOURCE_HALO) */
+	short source;
 	short chosen;
 } campaign_cards;
+
+static boolean campaign_source_maps(void)
+{
+	return campaign_cards.source != 0;
+}
 
 static struct
 {
@@ -231,7 +237,7 @@ static void saved_in_progress(void)
 	profile_present = TRUE;
 	campaign.saved_level = 3;
 	campaign.saved_difficulty = 2;
-	campaign_cards.custom = FALSE;
+	campaign_cards.source = 0;
 	campaign_cards.chosen = 3;
 	campaign_restart_level = NONE;
 }

@@ -46,6 +46,45 @@ static int managed_folder(const char *component, size_t length)
     return 0;
 }
 
+/* the mcc_maps folder kept elsewhere (posix_mcc_share_trust_folder), as the
+ * paths checked are written; "" for none */
+static char trusted_folder[2048];
+
+void posix_mcc_share_trust_folder(const char *folder)
+{
+    size_t length;
+    if (!folder || !*folder || strlen(folder)>=sizeof(trusted_folder)) { trusted_folder[0]=0; return; }
+#ifdef _WIN32
+    length=GetFullPathNameA(folder,sizeof(trusted_folder),trusted_folder,NULL);
+    if (!length || length>=sizeof(trusted_folder)) { trusted_folder[0]=0; return; }
+#else
+    strcpy(trusted_folder,folder); length=strlen(trusted_folder);
+#endif
+    while (length>1 && (trusted_folder[length-1]=='/' || trusted_folder[length-1]=='\\'))
+        trusted_folder[--length]=0;
+}
+
+/* the offset of the trusted folder's own name in path when path is in it (or
+ * is it), else (size_t)-1 */
+static size_t trusted_offset(const char *path)
+{
+    size_t i,length=strlen(trusted_folder),name=0;
+    if (!length || strlen(path)<length) return (size_t)-1;
+    for (i=0;i<length;i++) {
+        char a=path[i], b=trusted_folder[i];
+        if (a=='\\') a='/';
+        if (b=='\\') b='/';
+#ifdef _WIN32
+        if (a>='A' && a<='Z') a=(char)(a-'A'+'a');
+        if (b>='A' && b<='Z') b=(char)(b-'A'+'a');
+#endif
+        if (a!=b) return (size_t)-1;
+        if (b=='/') name=i+1;
+    }
+    if (path[length] && path[length]!='/' && path[length]!='\\') return (size_t)-1;
+    return name;
+}
+
 int posix_mcc_share_path_safe(const char *name)
 {
     char path[2048];
@@ -62,14 +101,18 @@ int posix_mcc_share_path_safe(const char *name)
 #else
     strcpy(path,name); length=strlen(path); start=path[0]=='/' ? 1 : 0;
 #endif
-    /* the first managed folder's offset, or the path's first component */
-    checked=start;
-    for (i=start;i<=length;i++) {
-        if (path[i] && path[i]!='/' && path[i]!='\\') continue;
-        if (i>checked && managed_folder(path+checked,i-checked)) break;
-        checked=i+1;
+    /* the trusted folder's offset, else the first managed folder's, else the
+     * path's first component */
+    checked=trusted_offset(path);
+    if (checked==(size_t)-1 || checked<start) {
+        checked=start;
+        for (i=start;i<=length;i++) {
+            if (path[i] && path[i]!='/' && path[i]!='\\') continue;
+            if (i>checked && managed_folder(path+checked,i-checked)) break;
+            checked=i+1;
+        }
+        if (i>length) checked=start;
     }
-    if (i>length) checked=start;
     for (i=start;i<=length;i++) {
         char saved;
         if (path[i] && path[i]!='/' && path[i]!='\\') continue;
