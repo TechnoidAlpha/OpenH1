@@ -94,6 +94,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include "xgpu_backend.h"
 #include "frame_gpu.h"
 #include "demo_files.h"
+#include "agent_link.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -2823,6 +2824,10 @@ static void *report_job_write(void *unused)
 	return NULL;
 }
 
+/* (the note typed with the report being written: debug.agent_link's
+outbox has it, agent_link.c) */
+static char report_agent_note[512];
+
 /* (the game's thread) the job's zip written: the player told, its issue
 opened or held for the menus */
 static void report_finish_done(void)
@@ -2875,6 +2880,8 @@ static void report_finish_done(void)
 	/* (the crash reported: not asked of again) */
 	if (report_job.crash)
 		report_crash_forget();
+	else
+		agent_link_report_saved(path, report_agent_note, report_exiting);
 	if (report_job.url && !report_game_menus())
 	{
 		/* (in a game, nothing opened over it: the issue waits for the
@@ -2995,6 +3002,7 @@ static void report_finish(const char *note, int wait)
 	report_job.time = (unsigned short)(local.tm_hour << 11 | local.tm_min << 5 | local.tm_sec / 2);
 	report_job.date = (unsigned short)((local.tm_year - 80) << 9 | (local.tm_mon + 1) << 5 | local.tm_mday);
 	report_job.noted = note && note[0];
+	snprintf(report_agent_note, sizeof(report_agent_note), "%s", note ? note : "");
 	issue = report_issue_text(name, note, report_capture.text, report_capture.crash);
 	report_job.issue = issue;
 	free(report_capture.text);

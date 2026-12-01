@@ -124,6 +124,7 @@ to no one, and the host's notices say what came of it.
 #include "networking/network_game_manager.h"
 #include "networking/network_client_manager.h"
 #include "../src/report.h" /* port: port/linux/src/report.c */
+#include "../src/agent_link.h" /* port: port/linux/src/agent_link.c */
 #include "server_team_switch.h"
 
 #include <stdio.h>
@@ -359,6 +360,10 @@ struct chat_line
 	short hearers;
 	/* (system_milliseconds) */
 	unsigned long time;
+	/* the agent link's (debug.agent_link): shown in any game, in the first
+	local player's view; sticky: shown whole while its message waits */
+	boolean agent;
+	boolean sticky;
 };
 
 /* ---------- globals */
@@ -399,6 +404,9 @@ static struct
 	char text[CHAT_TEXT_SIZE];
 	/* (a report's note: its own, longer than a line) */
 	char note[CHAT_NOTE_SIZE];
+	/* a reply to the agent link's message (port/linux/src/agent_link.c),
+	typed into note: in any game, sent to the link, not the players */
+	boolean agent;
 } chat_input;
 
 /* the keyboard's chat actions held last frame (a press starts a line) */
@@ -2493,6 +2501,15 @@ static void chat_send(
 	}
 	if (player_index == NONE || !chat_text_clean(text, typed, CHAT_TEXT_SIZE))
 		return;
+	/* (the agent link's: "@claude ..." goes to it, not to the players) */
+	if (from_editor && agent_link_on() && chat_command_word(text, "@claude"))
+	{
+		char const *reply = chat_command_word(text, "@claude");
+
+		if (*reply)
+			agent_link_reply(reply, "chat", -1);
+		return;
+	}
 	/* (the votes' words, not said: "!endgame" starts a vote to end the game,
 	"!yes" and "!no" vote in the one running, as F1 and F2 do; the host's
 	notices tell everyone: network_votekick.c) */
@@ -2907,6 +2924,279 @@ static void chat_report_update(
 	}
 }
 
+/* ---------- the agent link (debug.agent_link: port/linux/src/agent_link.c)
+
+A message of the link's is shown as lines of "Claude" (the rest of a long
+one under it, without the name; at most CHAT_AGENT_PARTS lines), and its
+keys under them in a notice's colour, all of them shown whole while it
+waits for its answer; in any game, network or not, in the first local
+player's view (in the menus, on the console's lines too). F5, F6 and F7
+pick its first, second and third choice; T (controls.chat) opens a line
+for a reply outside a network game, and in one a chat line that starts
+with "@claude" is the reply (chat_send). */
+
+enum
+{
+	CHAT_AGENT_PARTS = 5,
+	CHAT_AGENT_CHOICES = 3,
+};
+
+/* the link's text in the chat's ASCII: its UTF-8 quotes, dashes and
+ellipses as theirs, any other character one "?" */
+static void chat_agent_ascii(
+	char *ascii,
+	char const *text,
+	short size)
+{
+	unsigned char const *in = (unsigned char const *)text;
+	short length = 0;
+
+	while (*in && length < size - 4)
+	{
+		if (*in < 0x80)
+		{
+			ascii[length++] = *in == '|' || *in < ' ' ? (*in == '\n' || *in == '\t' ? ' ' : '?') : (char)*in;
+			in++;
+			continue;
+		}
+		/* (U+2018/2019 quotes, U+201C/201D double quotes, U+2013/2014 dashes,
+		U+2026 the ellipsis) */
+		if (in[0] == 0xE2 && in[1] == 0x80 && in[2])
+		{
+			char const *folded = in[2] == 0x98 || in[2] == 0x99 ? "'" : in[2] == 0x9C || in[2] == 0x9D ? "\"" :
+				in[2] == 0x93 || in[2] == 0x94 ? "-" : in[2] == 0xA6 ? "..." : "?";
+
+			while (*folded)
+				ascii[length++] = *folded++;
+			in += 3;
+			continue;
+		}
+		ascii[length++] = '?';
+		/* (the rest of the character's bytes) */
+		for (in++; (*in & 0xC0) == 0x80; in++)
+			;
+	}
+	ascii[length] = 0;
+}
+
+/* the lines of a text, broken at spaces into a chat line's size each: the
+first named, the rest not; with no more than parts of them (the last cut
+with "...") */
+static void chat_agent_lines(
+	char const *text,
+	wchar_t const *name,
+	short color,
+	short parts)
+{
+	long length = (long)csstrlen(text);
+	long start = 0;
+	short part;
+
+	for (part = 0; part < parts && start < length; part++)
+	{
+		char piece[CHAT_TEXT_SIZE];
+		long end = start + CHAT_TEXT_SIZE - 1;
+		struct chat_line *line;
+
+		if (end >= length)
+			end = length;
+		else
+		{
+			long space;
+
+			for (space = end; space > start && text[space] != ' '; space--)
+				;
+			if (space > start)
+				end = space;
+		}
+		/* (the last part, cut short) */
+		if (part == parts - 1 && end < length)
+		{
+			end = MIN(end, start + CHAT_TEXT_SIZE - 4);
+			csmemcpy(piece, text + start, end - start);
+			csmemcpy(piece + (end - start), "...", 4);
+		}
+		else
+		{
+			csmemcpy(piece, text + start, end - start);
+			piece[end - start] = 0;
+		}
+		line = chat_new_line(piece);
+		if (part == 0 && name)
+		{
+			short letter;
+
+			for (letter = 0; name[letter] && letter < CHAT_NAME_SIZE - 1; letter++)
+				line->name[letter] = name[letter];
+		}
+		line->color = color;
+		line->channel = _chat_channel_everyone;
+		line->hearers = chat_local_players();
+		line->agent = TRUE;
+		line->sticky = TRUE;
+		for (start = end; start < length && text[start] == ' '; start++)
+			;
+	}
+}
+
+/* the lines of an earlier message let go: faded from now */
+static void chat_agent_unstick(
+	void)
+{
+	unsigned long now = system_milliseconds();
+	short index;
+
+	for (index = 0; index < CHAT_MAXIMUM_LINES; index++)
+	{
+		if (chat_lines[index].sticky)
+		{
+			chat_lines[index].sticky = FALSE;
+			chat_lines[index].time = now;
+		}
+	}
+}
+
+void network_chat_agent_message(
+	char const *text,
+	char const *const *choices,
+	int choice_count)
+{
+	char ascii[CHAT_AGENT_PARTS * CHAT_TEXT_SIZE + 8];
+	char keys[CHAT_AGENT_CHOICES * (CHAT_TEXT_SIZE + 12) + 64];
+	char choice[CHAT_TEXT_SIZE];
+	int index;
+
+	chat_agent_unstick();
+	chat_agent_ascii(ascii, text, (short)sizeof(ascii));
+	chat_agent_lines(ascii, L"Claude", _chat_color_host, CHAT_AGENT_PARTS);
+	/* (its keys: "F5: yes   F6: no   T: reply") */
+	keys[0] = 0;
+	for (index = 0; index < choice_count && index < CHAT_AGENT_CHOICES; index++)
+	{
+		chat_agent_ascii(choice, choices[index], (short)sizeof(choice));
+		snprintf(keys + csstrlen(keys), sizeof(keys) - csstrlen(keys), "F%d: %s   ", 5 + index, choice);
+	}
+	snprintf(keys + csstrlen(keys), sizeof(keys) - csstrlen(keys), "%s",
+		chat_network_game() ? "T: @claude <reply>" : "T: reply");
+	chat_agent_lines(keys, NULL, _chat_color_notice, 2);
+	error(_error_log, "agent link: Claude: %s (%s)", ascii, keys);
+	/* (in the menus, or a cinematic: on the console's lines too) */
+	if (!game_in_progress() || chat_hidden())
+		terminal_printf(global_real_argb_white, "Claude: %s  (%s)", ascii, keys);
+}
+
+void network_chat_agent_answered(
+	char const *text)
+{
+	char ascii[CHAT_AGENT_PARTS * CHAT_TEXT_SIZE + 8];
+	char line[CHAT_AGENT_PARTS * CHAT_TEXT_SIZE + 32];
+
+	chat_agent_unstick();
+	chat_agent_ascii(ascii, text, (short)sizeof(ascii));
+	snprintf(line, sizeof(line), "Sent to Claude: %s", ascii);
+	chat_agent_lines(line, NULL, _chat_color_notice, 2);
+	chat_agent_unstick();
+}
+
+/* the reply's keys, as a report's note's, into its text: Enter sends it,
+Escape lets it go; left (the game over, a menu or a cinematic over it) */
+static void chat_agent_update(
+	void)
+{
+	struct key_stroke key;
+
+	if (!game_in_progress() || chat_hidden() || !agent_link_on())
+	{
+		chat_input_end();
+		return;
+	}
+	if (console_is_active())
+		return;
+	while (chat_input.active && input_get_key(&key))
+	{
+		switch (key.key_code)
+		{
+		case _key_escape:
+			chat_input_end();
+			break;
+		case _key_return:
+		case _keypad_enter:
+		{
+			char reply[CHAT_NOTE_SIZE];
+
+			csmemcpy(reply, chat_input.note, sizeof(reply));
+			chat_input_end();
+			if (reply[0])
+				agent_link_reply(reply, "chat", -1);
+			break;
+		}
+		case _key_backspace:
+			if (chat_input.note[0])
+				chat_input.note[csstrlen(chat_input.note) - 1] = 0;
+			break;
+		case _key_backquote:
+		case _key_tab:
+			break;
+		default:
+			if (TEST_FLAG(key.modifier_flags, CHAT_KEY_MODIFIER_CONTROL_BIT))
+			{
+				char clipboard[CHAT_NOTE_SIZE];
+
+				if (key.key_code == _key_v && platform_clipboard_get(clipboard, sizeof(clipboard)))
+					chat_text_append(chat_input.note, clipboard, CHAT_NOTE_SIZE);
+			}
+			else if (key.ascii_code >= ' ' && key.ascii_code <= '~')
+			{
+				char typed[2];
+
+				typed[0] = key.ascii_code;
+				typed[1] = 0;
+				chat_text_append(chat_input.note, typed, CHAT_NOTE_SIZE);
+			}
+			break;
+		}
+	}
+}
+
+/* each frame: F5 to F7 taken, and T outside a network game; TRUE while its
+reply is typed (the chat's own keys left) */
+static boolean chat_agent_frame(
+	void)
+{
+	static boolean keys_held[CHAT_AGENT_CHOICES];
+	static boolean chat_held;
+	boolean free_to_answer;
+	boolean chat_down;
+	short choice;
+
+	if (chat_input.active && chat_input.agent)
+	{
+		chat_agent_update();
+		return chat_input.active;
+	}
+	free_to_answer = agent_link_waiting() && game_in_progress() && !chat_hidden() && !chat_input.active &&
+		!console_is_active() && local_player_get_next(NONE) != NONE;
+	for (choice = 0; choice < CHAT_AGENT_CHOICES; choice++)
+	{
+		boolean down = free_to_answer && agent_link_choice(choice) && input_key_is_down((short)(_key_f5 + choice));
+
+		if (down && !keys_held[choice])
+			agent_link_reply(agent_link_choice(choice), "key", choice);
+		keys_held[choice] = down;
+	}
+	chat_down = free_to_answer && !chat_network_game() &&
+		TEST_FLAG(halo_keyboard_actions(0), HALO_KEYBOARD_CHAT);
+	if (chat_down && !chat_held)
+	{
+		chat_held = chat_down;
+		chat_input_begin(_chat_channel_everyone, NONE, FALSE);
+		chat_input.agent = chat_input.active;
+		return chat_input.active;
+	}
+	chat_held = chat_down;
+	return FALSE;
+}
+
 unsigned char network_chat_keyboard_open(
 	void)
 {
@@ -2967,6 +3257,8 @@ void network_chat_update(
 	unsigned int chat_mask = (1u << PAD_CHAT) | (1u << PAD_TEAM_CHAT) | (1u << PAD_VEHICLE_CHAT);
 	struct key_stroke key;
 
+	/* (the agent link's inbox, debug.agent_link: read once a second) */
+	agent_link_update();
 	/* Drain every port even while typing, so another player's press is not
 	 * replayed after this line closes. Keyboard and touch keep their path. */
 	for (port = 0; port < 4; port++)
@@ -3040,6 +3332,12 @@ void network_chat_update(
 	{
 		chat_actions_held = 0;
 		chat_report_update();
+		return;
+	}
+	/* (the agent link's, debug.agent_link: its messages, keys and reply) */
+	if (agent_link_on() && chat_agent_frame())
+	{
+		chat_actions_held = 0;
 		return;
 	}
 	/* (the lobby's: its keys while its chat area is shown, network_chat_lobby_frame) */
@@ -3762,8 +4060,13 @@ void network_chat_draw(
 	/* the point the lines are scaled about */
 	short anchor;
 
+	/* (the players' lines: a network game's, the chat shown; the agent link's
+	in any game, in the first local player's view) */
+	boolean players_lines = chat_network_game() && chat_shown();
+	boolean agent_lines = agent_link_on() && local_player_index == local_player_get_next(NONE);
+
 	/* (a report's note is drawn in any game, the chat shown or not) */
-	if ((!chat_input.report && (!chat_network_game() || !chat_shown())) || chat_hidden() || font_index == NONE ||
+	if ((!chat_input.report && !players_lines && !agent_lines) || chat_hidden() || font_index == NONE ||
 		local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS || (!chat_line_count && !typing))
 	{
 		return;
@@ -3811,12 +4114,12 @@ void network_chat_draw(
 	right = (short)(left + (right - left) / scale);
 	anchor = edge;
 	rasterizer_text_set_scale(scale, (real)left, (real)anchor);
-	if (typing && chat_input.report)
+	if (typing && (chat_input.report || chat_input.agent))
 	{
 		real_argb_color color;
 		struct chat_layout layout;
 		wchar_t text[CHAT_NOTE_SIZE + 2];
-		wchar_t const *prompt = L"What happened?";
+		wchar_t const *prompt = chat_input.agent ? L"Reply to Claude:" : L"What happened?";
 		short length = chat_line_text(chat_input.note, text, CHAT_NOTE_SIZE);
 		short height;
 
@@ -3910,18 +4213,23 @@ void network_chat_draw(
 	{
 		struct chat_line const *line =
 			&chat_lines[(chat_newest_line - index + CHAT_MAXIMUM_LINES) % CHAT_MAXIMUM_LINES];
-		real alpha = chat_line_alpha(now - line->time, typing);
+		real alpha = line->sticky ? 1.0f : chat_line_alpha(now - line->time, typing);
 		/* (a name and its " (vehicle):" fit as a notice's text does) */
 		wchar_t name[CHAT_TEXT_SIZE];
 		wchar_t text[CHAT_TEXT_SIZE];
 		real_argb_color color;
 		struct chat_layout layout;
 
-		/* (the older ones have faded too) */
+		/* (the older ones have faded too; but the agent link's that wait) */
 		if (alpha <= 0.0f)
+		{
+			if (agent_lines)
+				continue;
 			break;
-		/* (this view's player hears it) */
-		if (!TEST_FLAG(line->hearers, local_player_index))
+		}
+		/* (this view's player hears it; the agent link's, the first local
+		player's view) */
+		if (line->agent ? !agent_lines : !players_lines || !TEST_FLAG(line->hearers, local_player_index))
 			continue;
 		/* (scrolled past while typing: Page Up) */
 		if (typing && skipped < chat_scroll)
@@ -3940,6 +4248,9 @@ void network_chat_draw(
 		else
 		{
 			chat_line_name(line, name, NUMBEROF(name));
+			/* (an agent link's message's lines after its first: no name) */
+			if (line->agent && !line->name[0])
+				name[0] = 0;
 			chat_text_color(alpha, &text_color);
 		}
 		/* (streamer mode's words hidden in the whole line, which is then

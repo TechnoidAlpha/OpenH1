@@ -250,6 +250,29 @@ recordings in the VM's `~/goat-rig/rt2-bench`. The VM is reached through omarchy
 in Git Bash there. Nothing starts while a game runs in the VM. `reference`, `terms` and `triage` work out their
 numbers with the VM's Python 3.12 and numpy, their pictures brought back as a tar stream through the hops.
 
+## agent-link: messages to the player
+
+`tools/rig/agent-link` (run from a Mac checkout) lets an agent ask the person playing a question and read the
+answer, and see each F8 report the moment it is saved. It is a developer's tool: the game takes part only with
+`debug.agent_link = true` in its config.toml (or `HALO_AGENT_LINK=1`), never in player menus, and only through two
+files in its data root's `agent/` folder (`port/linux/src/agent_link.c`). No socket, no port.
+```sh
+tools/rig/agent-link @5900x say "Is the flicker back?" --choices yes,no --wait 300   # prints the id, then the answer
+tools/rig/agent-link @5900x watch                    # each answer and F8 report as a JSON line (for Monitor)
+tools/rig/agent-link @omarchy where --run my-label   # which game it would use
+```
+The message shows as chat lines of "Claude" in any game (in the menus on the console's lines too), staying up
+until it is answered. The player answers with **F5, F6, F7** (the first, second, third choice), or **T** and a typed
+reply (Enter sends, Esc drops it); in a network game T is the match's chat, so the reply is a chat line starting
+`@claude` (it goes to the outbox, not the players). A line goes to `agent/outbox.jsonl` for each answer,
+`{"id":"q1","reply":"yes","via":"key","choice":0,"time":...}` (`"via":"chat"` typed; `"id":null` for an `@claude`
+line with no message waiting), for each F8 report, `{"event":"f8","report":<zip>,"demo":<the demo being
+recorded>,"map":...,"ticks":...,"note":...}`, and `{"event":"start",...}` as the game starts. The script finds the
+game through `/tmp/openh1-agent-link-<user>/<pid>`, which each game with the link on writes (Linux and macOS): the
+owner's install (`~/Applications/OpenH1*`) first, else the only one; `--run <label>` picks a goat-rig run's,
+`--data <folder>` a folder by hand. It says which it used. A message sent before the game started is not shown.
+In a goat-rig run, pass `HALO_AGENT_LINK=1` after `--`.
+
 ## What it does for you
 
 - **build** `<branch|sha|pr/N|local branch>` fetches `~/goat-rig/repo.git` (a bare clone of GitHub's
