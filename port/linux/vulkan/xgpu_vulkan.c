@@ -1371,6 +1371,8 @@ static struct
 	/* (the push descriptor extension: the four per-draw textures are pushed rather
 	than kept as descriptor sets (HALO_VULKAN_PUSH_TEXTURES=0: kept sets) */
 	int push_textures;
+	/* (VK_EXT_opacity_micromap enabled with the ray queries: xgpu_vulkan_rt.c) */
+	int micromaps;
 	/* what the next submission's first barrier must still be for, as it was
 	without the numbers: a barrier for the vertex stages that no pass of its
 	submission came after (a buffer's upload; the early commands' end, in a
@@ -13016,6 +13018,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && !getenv("HALO_VULKAN_NO_RAY_QUERIES");
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR available_structures, structures;
 	VkPhysicalDeviceRayQueryFeaturesKHR available_queries, queries;
+	/* (and the alpha-tested triangles' opacity micromaps where the device
+	has them, xgpu_vulkan_rt.c's rt_omm_*; HALO_VULKAN_NO_MICROMAPS as a
+	device without them) */
+	int micromaps = ray_queries && device_has_extension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) &&
+		!getenv("HALO_VULKAN_NO_MICROMAPS");
+	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
 	VkPhysicalDeviceBufferDeviceAddressFeatures addresses;
 	VkPhysicalDeviceDescriptorIndexingFeatures indexing;
 	void **chain;
@@ -13083,6 +13091,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		*chain = &available_structures;
 		available_structures.pNext = &available_queries;
 		chain = &available_queries.pNext;
+	}
+	memset(&available_micromaps, 0, sizeof(available_micromaps));
+	available_micromaps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+	if (micromaps)
+	{
+		*chain = &available_micromaps;
+		chain = &available_micromaps.pNext;
 	}
 	memset(&available_id, 0, sizeof(available_id));
 	available_id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
@@ -13275,6 +13290,17 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
 		extensions[extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
 		vk.capabilities.ray_queries = 1;
+		vk.micromaps = 0;
+		if (micromaps && available_micromaps.micromap)
+		{
+			memset(&micromap_features, 0, sizeof(micromap_features));
+			micromap_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+			micromap_features.micromap = VK_TRUE;
+			*chain = &micromap_features;
+			chain = &micromap_features.pNext;
+			extensions[extension_count++] = VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME;
+			vk.micromaps = 1;
+		}
 	}
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
@@ -13323,10 +13349,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR structure_properties;
 		VkPhysicalDeviceProperties2 properties;
+		VkPhysicalDeviceOpacityMicromapPropertiesEXT micromap_properties;
 		struct xgpu_vulkan_rt_device device;
 
 		memset(&structure_properties, 0, sizeof(structure_properties));
 		structure_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+		memset(&micromap_properties, 0, sizeof(micromap_properties));
+		micromap_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
+		if (vk.micromaps)
+			structure_properties.pNext = &micromap_properties;
 		memset(&properties, 0, sizeof(properties));
 		properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		properties.pNext = &structure_properties;
@@ -13336,6 +13367,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device.get_device_proc_addr = vkGetDeviceProcAddr;
 		device.memory = vk.memory_properties;
 		device.scratch_alignment = structure_properties.minAccelerationStructureScratchOffsetAlignment;
+		device.micromaps = vk.micromaps;
+		device.micromap_levels = micromap_properties.maxOpacity4StateSubdivisionLevel;
 		device.timestamp_period = vk.capabilities.gpu_timestamps ? vk.properties.limits.timestampPeriod : 0.0f;
 		vk.capabilities.ray_queries = xgpu_vulkan_rt_create(&device);
 		/* (the render geometry's budget by the GPU's class: a discrete

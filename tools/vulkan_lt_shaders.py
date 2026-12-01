@@ -18,6 +18,7 @@ The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again
 lt/indirect.glsl's main, lt/indirect_cache.glsl's cells), and with LT_PART_GRID, _BOUNCE, _SPECULAR, _CACHE each of
 its modes that light hits alone (e1_indirect_<part>.frag).
 The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
+The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp, a compute kernel.
 """
 
 from __future__ import annotations
@@ -71,7 +72,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the light applied once, M3: xgpu_vulkan_lt.c's xgpu_vulkan_lt_compose)
            ("lt_compose_spirv", "compose.frag", []),
            # (the sky map: xgpu_vulkan_lt_sky.c)
-           ("lt_sky_spirv", "sky.frag", [])]
+           ("lt_sky_spirv", "sky.frag", []),
+           # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
+           ("lt_omm_spirv", "omm.comp", [])]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -136,7 +139,7 @@ def depfile_text(output: str) -> str:
     script (read when the build runs, so a new include is in the next build's list)"""
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
-    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".glsl"))
+    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".glsl"))
     # (the output as the build named it; the sources relative to where it runs, the checkout)
     return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, Path(__file__)]) + "\n"
 

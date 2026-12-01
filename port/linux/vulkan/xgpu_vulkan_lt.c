@@ -614,6 +614,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
 		/* (the sky map: xgpu_vulkan_lt_sky.c) */
 		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
+		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */
+		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
