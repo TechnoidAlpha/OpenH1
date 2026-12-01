@@ -706,79 +706,6 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     return radiance * (emitting * 0.5 * length(cross(e1, e2)) * geometry / TREE_PI);
 }
 
-// ---------- the cosine ray's candidate (lt/di.glsl's di_ris: one technique more beside the tree's and the groups')
-//
-// Each pixel traces one cosine-distributed ray a frame, and an emitter the ray meets first is a candidate of the
-// pixel's RIS, combined with the tree's and the groups' by
-// Talbot's multi-sample MIS with the balance heuristic (Talbot, Cline and Egbert, "Importance Resampling for Global
-// Illumination", 2005; as RTXDI takes its BRDF rays' hits): each candidate y's weight is its target over
-// sum_j M_j p_j(y), every technique's density at y by its count, in one measure (a leaf and its point xi: the tree's
-// chance of the leaf by 1, the ray's density cos_x / pi x cos_y x area / d^2). The ray's density at y holds its
-// visibility from the ray's origin; the shadow ray of the pixel's sample starts at that origin too
-// (ray_origin) and sees the scene as the ray does (visible_by's exclusions and alpha tests), so wherever a sample
-// lights the pixel the unshadowed density is the exact one: the weights sum to 1 over the techniques that can draw
-// it, and the estimate is unbiased. The ray is its pixel's alone (M = 1): at another pixel its density would need
-// its origin's visibility of every other candidate.
-
-// the list's emitter of a triangle (its mesh, its triangle, its material, its instance's owner, 0 the structure: the
-// list's order, a material's together, then by mesh, owner and triangle, xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters),
-// -1 none
-int tree_emitter_of(uint mesh, uint triangle, uint material, uint owner)
-{
-    uint list = ltree.words[4], count = table.words[list], ranges = list + 8u + count * TREE_EMITTER_WORDS;
-    uint number = table.words[list + 7u];
-    for (uint r = 0u; r < number; r++)
-    {
-        if (table.words[ranges + 3u * r] != material)
-            continue;
-        uint first = table.words[ranges + 3u * r + 1u], end = first + table.words[ranges + 3u * r + 2u];
-        uint low = first, high = end;
-        while (low < high)
-        {
-            uint middle = (low + high) >> 1, e = list + 8u + middle * TREE_EMITTER_WORDS;
-            uint t = table.words[e + 10u], m = table.words[e + 9u], o = table.words[e + 12u];
-            if (m < mesh || (m == mesh && (o < owner || (o == owner && t < triangle))))
-                low = middle + 1u;
-            else
-                high = middle;
-        }
-        uint e = list + 8u + low * TREE_EMITTER_WORDS;
-        return low < end && table.words[e + 10u] == triangle && table.words[e + 9u] == mesh &&
-            table.words[e + 12u] == owner ? int(low) : -1;
-    }
-    return -1;
-}
-
-// a leaf's chance of being drawn by tree_pick (its sum's step over the total)
-float tree_leaf_chance(uint leaf, vec3 p, vec3 shaded)
-{
-    uint n = tree_built_count();
-    if (leaf >= n)
-        return 0.0;
-    uint padded = ltree.words[3];
-    uint sums = tree_sums_base(padded, table.words[ltree.words[4]]) + tree_sums_half(padded) * padded;
-    float total = tree_word_float(sums + n - 1u);
-    if (!(total > 0.0))
-        return 0.0;
-    float below = leaf > 0u ? tree_word_float(sums + leaf - 1u) : 0.0;
-    return (tree_word_float(sums + leaf) - below) / total;
-}
-
-// a leaf's point for xi (tree_light's), its triangle's area (0 where its model is not in the scene) and its lit
-// side's normal (tree_light's)
-vec3 tree_leaf_point(uint leaf, vec2 xi, out float area, out vec3 normal)
-{
-    uint entry = ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS;
-    vec3 corner[3];
-    for (int k = 0; k < 3; k++)
-        corner[k] = tree_entry_corner(entry, k);
-    vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0];
-    area = tree_entry_here(entry) ? 0.5 * length(cross(e1, e2)) : 0.0;
-    normal = tree_leaf_normal(tree_at(leaf), e1, e2);
-    float s = sqrt(xi.x);
-    return corner[0] + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
-}
-
 // a leaf's triangle now (its corner, edges and area; area 0 where its model is not in the scene)
 float tree_leaf_triangle(uint leaf, out vec3 c0, out vec3 e1, out vec3 e2)
 {
@@ -807,79 +734,6 @@ float tree_leaf_density(uint leaf, vec3 p, vec2 xi)
     vec3 c0, e1, e2;
     float area = tree_leaf_triangle(leaf, c0, e1, e2);
     return area > 0.0 ? triangle_density(c0, e1, e2, area, p, xi) : 1.0;
-}
-
-// the cosine ray's density (from origin o about the geometric normal n) of a leaf's point at xi, in the candidates'
-// measure (a leaf and its xi): cos_x / pi by the solid angle's change, cos_y x area / d^2; 0 where it cannot meet it:
-// an object's additive part's (a glow entry: its GLOW instance's mask is no ray's, so the cosine ray never meets it,
-// and the tree's technique alone draws it, its weight 1)
-float tree_cosine_density(uint leaf, vec2 xi, vec3 o, vec3 n)
-{
-    if (leaf >= tree_built_count())
-        return 0.0;
-    if (table.words[ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS + 14u] != 0u)
-        return 0.0;
-    float area;
-    vec3 normal;
-    vec3 to = tree_leaf_point(leaf, xi, area, normal) - o;
-    float d2 = dot(to, to);
-    if (!(d2 > 0.0))
-        return 0.0;
-    vec3 l = to * inversesqrt(d2);
-    float c = dot(n, l), e = dot(normal, -l);
-    return c > 0.0 && e > 0.0 ? c / TREE_PI * e * area / d2 : 0.0;
-}
-
-// the cosine ray from o about n for u: the leaf its first hit is (-1 none: no emitter, or nothing met) and the hit's
-// point as the leaf's xi (the inverse of tree_light's map: s = b1 + b2, xi = (s^2, b2 / s)), the scene as a shadow
-// ray sees it (visible_by's mask, exclusions and alpha tests)
-int tree_cosine_candidate(vec3 o, vec3 n, vec2 u, int receiver, out vec2 xi)
-{
-    xi = vec2(0.0);
-    if (tree_built_count() == 0u)
-        return -1;
-    vec2 disk = concentric(u);
-    float sz = n.z >= 0.0 ? 1.0 : -1.0, fa = -1.0 / (sz + n.z), fc = n.x * n.y * fa;
-    vec3 t = vec3(1.0 + sz * n.x * n.x * fa, sz * fc, -sz * n.x), b = vec3(fc, sz + n.y * n.y * fa, -n.y);
-    vec3 d = normalize(t * disk.x + b * disk.y + n * sqrt(max(1.0 - dot(disk, disk), 0.0)));
-    vec2 cone = vec2(pixel_wide(o), 0.0);
-    rayQueryEXT q;
-    // (unbounded: the float's largest. The objects' opaque geometry stops it in the hardware: where the nearest hit is
-    // the receiver's own, walked again in the scene's twin, as lt/indirect.glsl's trace is)
-    for (uint walk = 0u; walk < 2u; walk++)
-    {
-        if (walk == 0u)
-            rayQueryInitializeEXT(q, scene, 0u, MASK_SHADOW, o, 0.0, d, uintBitsToFloat(0x7f7fffffu));
-        else
-            rayQueryInitializeEXT(q, scene_candidates, 0u, MASK_SHADOW, o, 0.0, d, uintBitsToFloat(0x7f7fffffu));
-        while (rayQueryProceedEXT(q))
-        {
-            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-            if ((candidate == 0 || candidate != receiver) && alpha_passes(q, d, cone))
-                rayQueryConfirmIntersectionEXT(q);
-        }
-        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-            return -1;
-        int nearest = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
-        if (nearest == 0 || nearest != receiver)
-            break;
-    }
-    // (the structure's triangle, or an object's: its owner the instance's custom index)
-    uint owner = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
-    uint record = mesh << 2;
-    uint triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
-    uint material_word = table.words[table.words[record + 2u] + (triangle >> 1)];
-    int emitter = tree_emitter_of(mesh, triangle, (material_word >> ((triangle & 1u) << 4)) & 0xFFFFu, owner);
-    if (emitter < 0)
-        return -1;
-    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
-    float s = bary.x + bary.y;
-    xi = vec2(s * s, s > 0.0 ? bary.y / s : 0.0);
-    // (a leaf of power 0 has no light: dark, not here, no intensity, or its emission 0 where its samples read it,
-    // tree_leaf's; its target would be 0, so it is no candidate, and its material is never evaluated)
-    return emitter < int(tree_built_count()) && tree_word_float(tree_at(uint(emitter)) + 3u) > 0.0 ? emitter : -1;
 }
 
 // how many of count candidates the tree's leaves take beside the rule's groups (their total groups_power, the
@@ -963,7 +817,7 @@ vec3 tree_corner(uint emitter, int k)
 // self-illumination mask (the multipurpose map's green, material_model's r0) is 0 at the evaluation every sample of
 // its leaf reads (tree_light's and tree_leaf's: the triangle's middle over its own footprint), its emission base x
 // mask x colour x tint x detail then 0, and no light-free offset (the double-biased add's after the reflection,
-// 2 detail - 1, which no mask scales). Its samples' light is 0 (the tree's and the cosine ray's: tree_light), so
+// 2 detail - 1, which no mask scales). Its samples' light is 0 (the tree's: tree_light), so
 // its leaf's power is 0 every frame without its evaluation (TREE_HEAD marks it once a set: most of a lamp-bearing
 // model's triangles)
 bool tree_dark(uint emitter)

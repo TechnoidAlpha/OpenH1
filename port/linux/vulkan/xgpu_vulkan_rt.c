@@ -1464,8 +1464,8 @@ its corners (the structure's in the world, a model's in its mesh's space),
 mesh, triangle, material, owner (the instance's custom index: 0 the
 structure), slot (a model's instance's among the frame's slots,
 RT_NOT_BUILT the structure's), whether it is a glow's (a GLOW instance's:
-its emission its glow's, lt/light_tree.glsl's tree_glow, and no cosine ray
-meets it), one spare */
+its emission its glow's, lt/light_tree.glsl's tree_glow, and no ray meets
+it), one spare */
 #define RT_EMITTER_WORDS 16u
 
 /* the list's instances by mesh, then owner (the structure's 0), then
