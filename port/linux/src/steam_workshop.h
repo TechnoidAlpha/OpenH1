@@ -49,6 +49,10 @@ struct steam_workshop_map
 struct steam_workshop_item_text
 {
 	char title[STEAM_WORKSHOP_TITLE_SIZE];
+	/* ModIdentifier.HostedModIds.SteamWorkshopId, which MCC's tools write when the package is published: 1 to 20
+	decimal digits, not all zeros (a number's text kept as written, past a double's precision, or a string); "" if
+	it has none */
+	char workshop_id[STEAM_WORKSHOP_ID_SIZE];
 	/* Engine is "Halo1" */
 	int halo1;
 	int has_campaign;

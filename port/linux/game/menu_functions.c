@@ -125,6 +125,8 @@ their handlers open opens.
 #include "mcc_share.h"
 #include "mcc_share_menu.h"
 #include "mcc_cache.h"
+#include "mcc_workshop.h"
+#include "../src/workshop_authors.h" /* port: a Workshop map's author, lobby_menu.inc's lobby.author */
 #include "custom_edition_maps.h"
 #include "game_modes.h"
 #include "royale.h"

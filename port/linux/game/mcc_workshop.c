@@ -3,7 +3,11 @@
 #include "mcc_workshop.h"
 #include "mcc_maps.h"
 #include "mcc_package.h"
+#include "../src/mcc_manifest.h"
+#include "../src/posix.h"
+#include "../src/steam_workshop.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int mcc_workshop_digits(char const *text, unsigned length)
@@ -41,6 +45,43 @@ int mcc_workshop_parse_sidecar(char const *text, struct mcc_workshop_item *item)
     return 1;
 }
 
+int mcc_workshop_parse_modinfo(char const *text, int length, struct mcc_workshop_item *item)
+{
+    struct steam_workshop_item_text *read;
+    int valid=0;
+    memset(item,0,sizeof(*item));
+    /* (a byte order mark, as Windows editors leave one) */
+    if (text && length>=3 && (unsigned char)text[0]==0xEF && (unsigned char)text[1]==0xBB &&
+        (unsigned char)text[2]==0xBF) {
+        text+=3;
+        length-=3;
+    }
+    /* (the package reader's own: steam_workshop.c's; its map list is too
+     * large for a thread's stack) */
+    if (!(read=malloc(sizeof(*read)))) return 0;
+    if (steam_workshop_read_item(text,length,read) && read->halo1 && read->workshop_id[0] &&
+        strlen(read->workshop_id)<sizeof(item->id)) {
+        strcpy(item->id,read->workshop_id);
+        mcc_workshop_title_copy(read->title,(unsigned)strlen(read->title),item->title);
+        valid=1;
+    }
+    free(read);
+    return valid;
+}
+
+/* the package's ModInfo.json, where its folder is resolved (beside the
+ * level, or a Steam item's above its maps folder) */
+static int mcc_workshop_modinfo_item(char const *name, struct mcc_workshop_item *item)
+{
+    char root[1024],*text;
+    int length,valid=0;
+    if (!mcc_manifest_package_root(name,root) || !(text=malloc(STEAM_WORKSHOP_MAXIMUM_JSON))) return 0;
+    length=posix_mcc_preview_read(root,"ModInfo.json",text,STEAM_WORKSHOP_MAXIMUM_JSON);
+    if (length>0) valid=mcc_workshop_parse_modinfo(text,length,item);
+    free(text);
+    return valid;
+}
+
 int mcc_workshop_package_folder(char const *name, char folder[64])
 {
     char canonical[64],*first,*last;
@@ -74,6 +115,12 @@ int mcc_workshop_local_item(char const *name, struct mcc_workshop_item *item)
         /* the Steam item's own title when this machine has the item */
         if (mcc_maps_workshop_title(folder,title,sizeof(title)))
             mcc_workshop_title_copy(title,(unsigned)strlen(title),item->title);
+        if (!item->title[0]) mcc_workshop_title_from_level(name,item->title);
+        return 1;
+    }
+    /* a package copied in under a name of its own, with neither: the id MCC's
+     * tools wrote into its ModInfo.json */
+    if (mcc_workshop_modinfo_item(name,item)) {
         if (!item->title[0]) mcc_workshop_title_from_level(name,item->title);
         return 1;
     }
