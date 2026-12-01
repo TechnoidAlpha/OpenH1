@@ -105,6 +105,14 @@ int xgpu_vulkan_lt_indirect_glass_ready(void);
 void xgpu_vulkan_lt_indirect_glass_forget(void);
 int xgpu_vulkan_lt_indirect_glass(struct xgpu_vulkan_image *layer, struct xgpu_vulkan_image *into,
 	const int32_t rectangle[4]);
+/* a visibility test counted by rays (xgpu_stream.h's VISIBILITY_RAYS: the
+lens flares' with the ray-traced lighting), traced now through this
+frame's scene by the kernel's TREE_RAYS draw (lt/light_tree.glsl), each ray
+nothing stops adding 1 to the draw set's counts at word counter
+(xgpu_vulkan_visibility_counter_take); 0 where it cannot be (no pass drawn
+this frame, or no stores from draws), and nothing counted */
+struct xgpu_stream_visibility_rays;
+int xgpu_vulkan_lt_indirect_rays(const struct xgpu_stream_visibility_rays *rays, uint32_t counter);
 /* this frame's reflections' noisy radiance (their rays: rgb, a the hit's
 distance, less than 0 none) and their hits' share (counted), for the
 denoiser; NULL where they are not drawn */

@@ -4377,6 +4377,20 @@ uint32_t xgpu_vulkan_visibility_counter(void)
 	return (uint32_t)(frame - vk.query_frames) * (XGPU_VULKAN_VISIBILITY_SLOTS + 1) + frame->counter_count;
 }
 
+int64_t xgpu_vulkan_visibility_counter_take(uint32_t slot, uint32_t number)
+{
+	struct query_frame *frame = slot < XGPU_VULKAN_VISIBILITY_SLOTS ? queries_current() : NULL;
+	uint32_t word;
+
+	if (!frame || !vk.samples || frame->counter_count >= XGPU_VULKAN_VISIBILITY_SLOTS)
+		return -1;
+	word = (uint32_t)(frame - vk.query_frames) * (XGPU_VULKAN_VISIBILITY_SLOTS + 1) + frame->counter_count;
+	frame->counter_slots[frame->counter_count] = (uint16_t)slot;
+	frame->counter_numbers[frame->counter_count] = number;
+	frame->counter_areas[frame->counter_count++] = 1.0f;
+	return (int64_t)word;
+}
+
 void xgpu_vulkan_visibility_begin(void)
 {
 	vk.test_active = 1;

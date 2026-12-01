@@ -212,6 +212,7 @@ struct host_render_backend
 
 	void (*visibility_begin)(void *context);
 	void (*visibility_end)(void *context, const struct xgpu_stream_visibility_end *record);
+	void (*visibility_rays)(void *context, const struct xgpu_stream_visibility_rays *record);
 	void (*visibility_frame)(void *context);
 
 	void (*present)(void *context, uint32_t back_buffer);

@@ -7652,6 +7652,25 @@ static void stream_visibility_end(void *context, const struct xgpu_stream_visibi
 	stream.uniforms_dirty = 1;
 }
 
+/* a visibility test counted by rays (xgpu_stream.h's VISIBILITY_RAYS):
+traced now, its count the GPU's own counter's, published with the frame's
+others; a test that cannot be traced (no light pass this frame) counts 0,
+as a test whose draw counted nothing */
+static void stream_visibility_rays(void *context, const struct xgpu_stream_visibility_rays *record)
+{
+	int64_t counter;
+
+	(void)context;
+	if (stream.preparing)
+		return;
+	counter = xgpu_vulkan_visibility_counter_take(record->slot, record->test);
+	if (counter < 0)
+		return;
+	if (xgpu_vulkan_lt_indirect_rays(record, (uint32_t)counter))
+		targets_bind();
+	stream.uniforms_dirty = 1;
+}
+
 static void stream_present(void *context, uint32_t back_buffer)
 {
 	(void)context;
@@ -7988,6 +8007,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.draw_immediate = stream_draw_immediate;
 		backend.visibility_begin = stream_visibility_begin;
 		backend.visibility_end = stream_visibility_end;
+		backend.visibility_rays = stream_visibility_rays;
 		backend.present = stream_present;
 		backend.loading = xgpu_vulkan_loading;
 		backend.loading_owned = xgpu_vulkan_loading_owned;

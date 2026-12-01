@@ -301,6 +301,16 @@ float halo_screen_scale(void);
 0: none), which D3DDevice_GetVisibilityTestResult gives as the time stamp
 of the test a slot's count is of (port/linux/src/d3d8_device.c) */
 unsigned long d3d8_visibility_test_number(void);
+/* a visibility test of slot index counted by rays from eye to width x
+height points (corner + across x i + down x j) through the ray-traced
+scene, in place of a test's draws (xgpu_backend_visibility_rays): numbered
+as a test that ends is (d3d8_visibility_test_number); FALSE where it cannot
+be (no renderer, no ray queries) (port/linux/src/d3d8_device.c) */
+int d3d8_visibility_rays(unsigned long index, float const eye[3], float const corner[3], float const across[3],
+	float const down[3], unsigned long width, unsigned long height);
+/* whether the light-transport pass lights the frame (display.ray_traced_
+lighting with ray queries: port/linux/game/lt_lights.c) */
+int lt_lights_pass_on(void);
 /* the viewport's depth range (D3DVIEWPORT8's MinZ and MaxZ), the rest of
 it kept, and the range it had in previous (NULL: not wanted): a range in
 the last step before 1 draws behind everything drawn, still clipped at the

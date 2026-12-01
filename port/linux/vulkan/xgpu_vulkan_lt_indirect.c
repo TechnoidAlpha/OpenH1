@@ -112,6 +112,8 @@ history), with COMBINE the spatial reuse and the pixel's estimate */
 #define INDIRECT_TREE_LEAVES 3u
 #define INDIRECT_TREE_REFIT 4u
 #define INDIRECT_TREE_MATERIALS 5u
+/* (a visibility test's rays: lt/light_tree.glsl's TREE_RAYS) */
+#define INDIRECT_TREE_RAYS 6u
 /* (the tree's header's words, a node's, the draws' texels a row:
 lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 #define INDIRECT_TREE_HEADER 64u
@@ -227,6 +229,10 @@ static struct
 	emitters' list it was built from (its generation; 0 none), the kernels'
 	generation and the buffer's bytes it was built in */
 	struct xgpu_vulkan_image *tree_targets[2];
+	/* (the visibility tests' rays' draws' targets, in turn: no two in a
+	row one pass, xgpu_vulkan_lt_indirect_rays) */
+	struct xgpu_vulkan_image *ray_targets[2];
+	int ray_turn;
 	int tree_turn;
 	uint32_t tree_generation, tree_kernels;
 	uint64_t tree_bytes;
@@ -1502,6 +1508,45 @@ int xgpu_vulkan_lt_indirect_glass(struct xgpu_vulkan_image *layer, struct xgpu_v
 	}
 	xgpu_vulkan_pass_owner("LIGHT TRANSPORT");
 	indirect_pass(into, rectangle, &indirect.kept, INDIRECT_GLASS_FLAGS, indirect.kept.cap, textures, parameters);
+	xgpu_vulkan_pass_owner(NULL);
+	return 1;
+}
+
+int xgpu_vulkan_lt_indirect_rays(const struct xgpu_stream_visibility_rays *rays, uint32_t counter)
+{
+	struct xgpu_vulkan_image *textures[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+	struct xgpu_vulkan_capabilities capabilities;
+	uint32_t items = rays->width * rays->height, words[4];
+	float given[4][4];
+	int32_t rectangle[4];
+
+	xgpu_vulkan_capabilities(&capabilities);
+	if (!capabilities.fragment_stores || !items || !xgpu_vulkan_lt_indirect_glass_ready() ||
+		!indirect_ready(INDIRECT_TREE, XGPU_VULKAN_FORMAT_RGBA16F))
+		return 0;
+	indirect.ray_turn ^= 1;
+	indirect.ray_targets[indirect.ray_turn] = indirect_image(indirect.ray_targets[indirect.ray_turn],
+		XGPU_VULKAN_FORMAT_RGBA16F, INDIRECT_TREE_WIDTH, (items + INDIRECT_TREE_WIDTH - 1u) / INDIRECT_TREE_WIDTH);
+	if (!indirect.ray_targets[indirect.ray_turn])
+		return 0;
+	/* (lt/light_tree.glsl's tree_rays: the eye and the width, the first
+	point and the counter's word, a pixel's step across and the height; the
+	mode and a pixel's step down) */
+	memcpy(given[0], rays->eye, sizeof(rays->eye));
+	memcpy(&given[0][3], &rays->width, sizeof(rays->width));
+	memcpy(given[1], rays->corner, sizeof(rays->corner));
+	memcpy(&given[1][3], &counter, sizeof(counter));
+	memcpy(given[2], rays->across, sizeof(rays->across));
+	memcpy(&given[2][3], &rays->height, sizeof(rays->height));
+	words[0] = INDIRECT_TREE_RAYS;
+	memcpy(&words[1], rays->down, sizeof(rays->down));
+	memcpy(given[3], words, sizeof(words));
+	rectangle[0] = rectangle[1] = 0;
+	rectangle[2] = (int32_t)(items < INDIRECT_TREE_WIDTH ? items : INDIRECT_TREE_WIDTH);
+	rectangle[3] = (int32_t)((items + INDIRECT_TREE_WIDTH - 1u) / INDIRECT_TREE_WIDTH);
+	xgpu_vulkan_pass_owner("LIGHT TRANSPORT");
+	indirect_pass(indirect.ray_targets[indirect.ray_turn], rectangle, &indirect.kept, INDIRECT_TREE, indirect.kept.cap,
+		textures, given);
 	xgpu_vulkan_pass_owner(NULL);
 	return 1;
 }

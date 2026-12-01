@@ -2697,6 +2697,25 @@ void xgpu_backend_visibility_end(unsigned long slot, float area, int views, int 
 	record_body->test = (uint32_t)test;
 }
 
+void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const float eye[3], const float corner[3],
+	const float across[3], const float down[3], unsigned long width, unsigned long height)
+{
+	struct xgpu_stream_visibility_rays *record_body;
+
+	if (!stream.open || slot >= XGPU_STREAM_VISIBILITY_SLOTS || !width || !height ||
+		(unsigned long long)width * height > XGPU_STREAM_VISIBILITY_RAYS_MOST)
+		return;
+	record_body = record(XGPU_STREAM_VISIBILITY_RAYS, sizeof(*record_body));
+	record_body->slot = (uint32_t)slot;
+	record_body->test = (uint32_t)test;
+	record_body->width = (uint32_t)width;
+	record_body->height = (uint32_t)height;
+	memcpy(record_body->eye, eye, sizeof(record_body->eye));
+	memcpy(record_body->corner, corner, sizeof(record_body->corner));
+	memcpy(record_body->across, across, sizeof(record_body->across));
+	memcpy(record_body->down, down, sizeof(record_body->down));
+}
+
 UINT xgpu_backend_visibility_result(unsigned long slot, unsigned long *test)
 {
 	*test = 0;
