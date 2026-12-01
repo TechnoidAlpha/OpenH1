@@ -59,6 +59,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
+           # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)
+           ("lt_e1_di_reservoir_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
            # (the material pass's targets at the lighting's pixels: lt_scaled)
@@ -81,7 +83,7 @@ def kernel_name(source: str, defines=()) -> str:
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}.frag")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
-        return source.replace(".frag", "_di.frag")
+        return source.replace(".frag", "_di_reservoir.frag" if "LT_DI_RESERVOIR" in defines else "_di.frag")
     if "MODEL" in defines:
         return source.replace(".frag", "_model.frag")
     if "MATERIAL" in defines:
