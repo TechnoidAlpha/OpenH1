@@ -64,7 +64,11 @@ enum
 	as drawn; alpha-tested (shader_environment's flag: grates, fences,
 	foliage cards; and the transparent shaders drawn as cutouts), traced as a second geometry whose rays
 	test the alpha map's alpha (docs/rt-plan/1-geometry.md, stage 3); and
-	transparent (water, glass and the other transparent shaders), left out */
+	transparent (water, glass and the other transparent shaders): those that
+	let less than all light through (world_rt_source_structure_mesh's
+	transmission, WORLD_RT_TRANSMISSION_*) after the alpha-tested ones in
+	that second geometry, a ray passing them, never stopping (its light
+	tinted by them); the rest left out */
 	WORLD_RT_SURFACES_OPAQUE = 0,
 	WORLD_RT_SURFACES_ALPHA_TESTED = 1,
 	WORLD_RT_SURFACES_TRANSPARENT = 2,
@@ -89,6 +93,18 @@ enum
 	WORLD_RT_MATERIAL_ALPHA_TESTED = 1,
 	WORLD_RT_MATERIAL_TWO_SIDED = 2,
 	WORLD_RT_MATERIAL_TRANSPARENT = 4,
+	/* a traced transparent material's transmission (struct
+	world_rt_source_material's transmission; xgpu_stream.h's
+	XGPU_WORLD_RT_TRANSMISSION_*): how much light it lets through, its
+	framebuffer blend's factor on what is behind it as the game draws it,
+	read from its alpha map's texel (its alpha_map's map, at alpha_scale;
+	none: white): RGB a colour by bytes of 1/WORLD_RT_TRANSMISSION_SCALE (R
+	low: 0 to 2, a double multiply's twice its colour), times the texel's
+	colour (_COLOUR), or 1 less the texel's alpha (_ALPHA, the colour
+	unused), the mode in the top byte (0: no transmission, not traced) */
+	WORLD_RT_TRANSMISSION_COLOUR = 1,
+	WORLD_RT_TRANSMISSION_ALPHA = 2,
+	WORLD_RT_TRANSMISSION_MODE_SHIFT = 24,
 	/* (its reflection: xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_MASK_*,
 	_REFLECTION_*) */
 	WORLD_RT_MATERIAL_MASK_BUMP = 0x100,
@@ -113,6 +129,9 @@ item's bounding radius (world units). Anything else with none has no mesh:
 an emitter's, a wire's or the sky's ring's sphere is not its shape */
 #define WORLD_RT_BOX_SHARE 0.6f
 #define WORLD_RT_BOX_LARGEST 1.0f
+/* (a transmission's colour bytes' unit: 254 is 2, a double multiply's
+twice white) */
+#define WORLD_RT_TRANSMISSION_SCALE 127.0f
 
 /* ---------- structures */
 
@@ -161,6 +180,10 @@ struct world_rt_source_material
 	combiners, rasterizer_xbox_models.c's, so evaluated as a model's draw
 	is) */
 	short as_model;
+	/* (a transparent one's) how much light it lets through
+	(WORLD_RT_TRANSMISSION_*; 0: all of it, or none the scene can read: not
+	traced) */
+	unsigned int transmission;
 };
 
 /* a render mesh as the game has it: its counts (the first opaque_count
@@ -337,11 +360,13 @@ triangles: NULL for the count alone, at most maximum): how many (0 none) */
 long world_rt_source_structure(short bsp_index, float *triangles, long maximum);
 /* its render mesh, world space: its lightmaps' materials' surfaces (no
 invisible clip: nothing draws it, so the render geometry has none), the
-opaque ones first, then the alpha-tested; each of its materials its own.
-Its counts, then (arrays given) its data; its triangles (0 none) */
+opaque ones first, then the alpha-tested, then the transparent ones that
+let less than all light through (their transmission; left_out counts the
+other transparent ones); each of its materials its own. Its counts, then
+(arrays given) its data; its triangles (0 none) */
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh);
-/* the same with its transparent surfaces after (their materials and
-triangles last: lt_emitters.c's glowing surfaces, not traced) */
+/* the same with every transparent surface after (their materials and
+triangles last: lt_emitters.c's glowing surfaces) */
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
