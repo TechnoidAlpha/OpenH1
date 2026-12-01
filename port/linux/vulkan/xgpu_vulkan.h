@@ -1039,6 +1039,10 @@ struct xgpu_vulkan_rt_device
 	uint32_t scratch_alignment;
 	/* a timestamp's nanoseconds on the queue (0: no timestamps there) */
 	float timestamp_period;
+	/* VK_EXT_opacity_micromap on (its 4-state maps' most subdivision
+	levels) */
+	int micromaps;
+	uint32_t micromap_levels;
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);
 void xgpu_vulkan_rt_destroy(void);

@@ -78,6 +78,7 @@ Render thread alone, as the core.
 
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 
@@ -173,6 +174,16 @@ _Static_assert(XGPU_VULKAN_RT_FOG_SCREEN_SLOT == XGPU_WORLD_RT_TEXTURES, "the fo
 
 /* ---------- structures */
 
+/* the opacity micromaps' (rt_omm_*): a mesh's state, the most subdivision
+levels a triangle's map takes (VK_EXT_opacity_micromap's 4-state maps go to
+12 on the devices that have them: the device's own most is taken where it
+is fewer), and the classifying kernel's sets in turn */
+#define RT_OMM_NONE 0
+#define RT_OMM_WANTED 1
+#define RT_OMM_MADE 2
+#define RT_OMM_LEVELS 13
+#define RT_OMM_SETS 4
+
 /* a buffer of its own memory, with its device address (mapped where it is
 host-visible) */
 struct rt_buffer
@@ -214,6 +225,20 @@ struct rt_mesh
 	struct rt_buffer corners;
 	uint32_t node_count;
 	float (*inverses)[3][4];
+	/* (an indexed one with alpha-tested triangles, where the device has
+	opacity micromaps: rt_omm_*) its micromap: RT_OMM_WANTED until its
+	maps are found (its vertices' map coordinates and those triangles'
+	materials kept till then, and a posed one's positions and corners),
+	RT_OMM_MADE once made; the micromap, its storage, its triangles'
+	indices into it and their link, which its alpha-tested geometry names
+	at each build */
+	int omm;
+	float *omm_uvs;
+	uint16_t *omm_materials;
+	VkMicromapEXT micromap;
+	struct rt_buffer micromap_storage, micromap_indices;
+	VkMicromapUsageEXT micromap_usages[RT_OMM_LEVELS];
+	VkAccelerationStructureTrianglesOpacityMicromapEXT micromap_link;
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -254,6 +279,7 @@ struct rt_garbage
 	uint64_t serial;
 	struct rt_buffer buffer;
 	VkAccelerationStructureKHR structure;
+	VkMicromapEXT micromap;
 };
 
 /* ---------- globals */
@@ -386,6 +412,24 @@ static struct
 	PFN_vkCmdBindPipeline bind_pipeline;
 	PFN_vkCmdBindDescriptorSets bind_sets;
 	PFN_vkCmdDispatch dispatch;
+	/* the opacity micromaps (rt_omm_*): on where the device has them, its
+	4-state maps' most levels, the functions, the classifying kernel's
+	pipeline (made at its first use) and sets (each its last submission),
+	and each material's record as given (its alpha map's slot, cutoff and
+	scale, and whether it is transparent) */
+	int micromaps, omm_failed;
+	uint32_t micromap_levels;
+	PFN_vkCreateMicromapEXT create_micromap;
+	PFN_vkDestroyMicromapEXT destroy_micromap;
+	PFN_vkCmdBuildMicromapsEXT build_micromaps;
+	PFN_vkGetMicromapBuildSizesEXT micromap_sizes;
+	VkDescriptorSetLayout omm_layout;
+	VkPipelineLayout omm_pipeline_layout;
+	VkPipeline omm_pipeline;
+	VkDescriptorPool omm_pool;
+	VkDescriptorSet omm_sets[RT_OMM_SETS];
+	uint64_t omm_set_used[RT_OMM_SETS];
+	struct xgpu_world_rt_material materials_kept[XGPU_WORLD_RT_MATERIALS];
 	int skin_failed;
 	VkDescriptorSetLayout skin_layout;
 	VkPipelineLayout skin_pipeline_layout;
@@ -446,6 +490,7 @@ static struct
 
 static void rt_skinned_release(uint32_t index);
 static struct rt_skinned *rt_skinned_find(uint32_t key);
+static void rt_omm_free(struct rt_mesh *mesh);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
 	const float *inverses, uint32_t node_count);
 
@@ -542,6 +587,8 @@ static void rt_garbage_collect(void)
 		}
 		if (item->structure)
 			rt.destroy(rt.device, item->structure, NULL);
+		if (item->micromap)
+			rt.destroy_micromap(rt.device, item->micromap, NULL);
 		rt_buffer_free(&item->buffer);
 		rt.garbage[index] = rt.garbage[--rt.garbage_count];
 	}
@@ -643,6 +690,7 @@ static void rt_meshes_release(void)
 			rt_garbage_add(mesh->own.buffer ? &mesh->own : NULL, mesh->structure);
 		if (mesh->corners.buffer)
 			rt_garbage_add(&mesh->corners, VK_NULL_HANDLE);
+		rt_omm_free(mesh);
 		free(mesh->triangles);
 		free(mesh->positions);
 		free(mesh->indices);
@@ -744,6 +792,7 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 	}
 	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's mesh %u let go of (%.2f MB); %.2f MB of meshes now", id,
 		(double)mesh->bytes / 1048576.0, (double)rt.live_bytes / 1048576.0);
+	rt_omm_free(mesh);
 	free(mesh->triangles);
 	free(mesh->positions);
 	free(mesh->indices);
@@ -1003,6 +1052,32 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			continue;
 		rt.hit_materials[materials[index].index] = 1;
 		rt_hit_write(RT_HIT_MATERIAL + materials[index].index * 16u, &materials[index], 16);
+		rt.materials_kept[materials[index].index] = materials[index];
+	}
+	/* (its alpha-tested triangles' micromap, made once their maps are
+	found: their map coordinates and materials kept till then) */
+	if (rt.micromaps && header->opaque_count < triangle_count)
+	{
+		mesh->omm_uvs = malloc((size_t)vertex_count * 8u);
+		mesh->omm_materials = malloc((size_t)(triangle_count - header->opaque_count) * 2u);
+		if (mesh->omm_uvs && mesh->omm_materials)
+		{
+			for (index = 0; index < vertex_count; index++)
+			{
+				mesh->omm_uvs[index * 2u] = attributes[index].uv[0];
+				mesh->omm_uvs[index * 2u + 1u] = attributes[index].uv[1];
+			}
+			for (index = header->opaque_count; index < triangle_count; index++)
+				mesh->omm_materials[index - header->opaque_count] = triangle_materials[index];
+			mesh->omm = RT_OMM_WANTED;
+		}
+		else
+		{
+			free(mesh->omm_uvs);
+			free(mesh->omm_materials);
+			mesh->omm_uvs = NULL;
+			mesh->omm_materials = NULL;
+		}
 	}
 	rt.meshes[id] = mesh;
 	rt.meshes_serial++;
@@ -2084,11 +2159,12 @@ static int rt_hit_sets_make(void)
 	bindings[0].binding = 0;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[0].descriptorCount = 1;
-	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	/* (and the opacity micromaps' kernel's: rt_omm_make) */
+	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 	bindings[1].binding = 1;
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	bindings[1].descriptorCount = RT_TEXTURE_SLOTS;
-	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 	/* (the radiance cache: lt/indirect_cache.glsl's) */
 	bindings[2] = bindings[0];
 	bindings[2].binding = 2;
@@ -2538,6 +2614,9 @@ static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skin
 		geometries[index].geometry.triangles.indexData.deviceAddress = mesh->corners.address;
 		geometries[index].flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR |
 			(index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0);
+		/* (its alpha-tested triangles' micromap, once made) */
+		if (index == 1 && mesh->omm == RT_OMM_MADE)
+			geometries[index].geometry.triangles.pNext = &mesh->micromap_link;
 		ranges[index].primitiveCount = primitives[index];
 		ranges[index].primitiveOffset = index ? primitives[0] * 12u : 0;
 	}
@@ -2949,6 +3028,9 @@ static void rt_meshes_build(VkCommandBuffer commands)
 			}
 			each->flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR |
 				(geometry_index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0);
+			/* (its alpha-tested triangles' micromap, once made) */
+			if (geometry_index == 1 && mesh->omm == RT_OMM_MADE)
+				each->geometry.triangles.pNext = &mesh->micromap_link;
 			ranges[geometry_count + geometry_index].primitiveCount = primitives[geometry_index];
 			/* (the alpha-tested ones' corners after the opaque ones', in bytes) */
 			ranges[geometry_count + geometry_index].primitiveOffset = geometry_index ? primitives[0] * 12u : 0;
@@ -3068,10 +3150,11 @@ static void rt_meshes_build(VkCommandBuffer commands)
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
 		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
 done:
-	/* (every mesh tried: their triangles let go of) */
+	/* (every mesh tried: their triangles let go of, but a posed one's whose
+	micromap is yet to be made, which is built again with it) */
 	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 	{
-		if (rt.meshes[id] && rt.meshes[id]->built)
+		if (rt.meshes[id] && rt.meshes[id]->built && rt.meshes[id]->omm != RT_OMM_WANTED)
 		{
 			free(rt.meshes[id]->triangles);
 			free(rt.meshes[id]->positions);
@@ -3198,6 +3281,502 @@ static void rt_meshes_compact(VkCommandBuffer commands)
 		host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's meshes compacted: %u, %.2f MB to %.2f MB; %.2f MB of "
 			"meshes now", copied, (double)before / 1048576.0, (double)after / 1048576.0, (double)rt.live_bytes / 1048576.0);
 	}
+}
+
+/* ---------- opacity micromaps (VK_EXT_opacity_micromap)
+
+An indexed mesh's alpha-tested triangles (its geometry 1) are candidates:
+the pass reads each one's alpha map where a ray meets it (lt/e1.frag's
+candidate_taken). Where the device has opacity micromaps, once the maps of
+a mesh's alpha-tested triangles are found, each triangle is cut into
+micro-triangles (4^level, a micro-triangle about a texel of the map's
+largest level: the triangle's area in those texels, to the device's most
+levels) and each one's state found by lt/omm.comp from the very maps the
+pass reads: opaque where every read inside it passes the test, transparent
+where every one fails, unknown otherwise. The hardware then takes or passes
+the hits on the first two with no shader, and only the unknown ones are
+candidates as before: exact (omm.comp says why). A transparent material's
+triangles (glass, water: tinted) stay candidates (their special index
+FULLY_UNKNOWN_OPAQUE). The mesh's structure is built again naming its
+micromap (a posed one's: kept positions and corners; a skinned one's
+objects': built anew at their next skinning). */
+
+static void rt_omm_free(struct rt_mesh *mesh)
+{
+	free(mesh->omm_uvs);
+	free(mesh->omm_materials);
+	mesh->omm_uvs = NULL;
+	mesh->omm_materials = NULL;
+	if (mesh->micromap || mesh->micromap_storage.buffer)
+	{
+		rt_garbage_add(mesh->micromap_storage.buffer ? &mesh->micromap_storage : NULL, VK_NULL_HANDLE);
+		rt.garbage[rt.garbage_count - 1].micromap = mesh->micromap;
+	}
+	if (mesh->micromap_indices.buffer)
+		rt_garbage_add(&mesh->micromap_indices, VK_NULL_HANDLE);
+	mesh->micromap = VK_NULL_HANDLE;
+	memset(&mesh->micromap_storage, 0, sizeof(mesh->micromap_storage));
+	memset(&mesh->micromap_indices, 0, sizeof(mesh->micromap_indices));
+	mesh->omm = RT_OMM_NONE;
+}
+
+/* a material's alpha map's size (its largest level's texels, 1 by 1 where
+it has none: the stand-in's); FALSE where its map is not yet found (its
+slot's view the stand-in, or none) */
+static int rt_omm_map_size(uint32_t material, uint32_t *width, uint32_t *height)
+{
+	const struct xgpu_world_rt_material *kept = &rt.materials_kept[material];
+	uint32_t slot = kept->alpha_map < RT_TEXTURE_SLOTS ? kept->alpha_map : RT_TEXTURE_SLOTS - 1;
+	struct xgpu_vulkan_image *image;
+
+	*width = *height = 1;
+	/* (slot 0: none, the stand-in read as it always is) */
+	if (!slot)
+		return 1;
+	if (!rt.stand_in || !rt.texture_views[slot] || rt.texture_views[slot] == xgpu_vulkan_image_view(rt.stand_in))
+		return 0;
+	if (rt.textures[slot].source != XGPU_STREAM_SOURCE_TEXTURE && rt.textures[slot].source != XGPU_STREAM_SOURCE_IMAGE)
+		return 0;
+	image = xgpu_vulkan_textures_get(&rt.textures[slot]);
+	if (!image || xgpu_vulkan_image_view(image) != rt.texture_views[slot])
+		return 0;
+	*width = xgpu_vulkan_image_description(image)->width;
+	*height = xgpu_vulkan_image_description(image)->height;
+	return 1;
+}
+
+/* whether a mesh's micromap can be made now (its alpha maps found; not
+while its structure's compaction is under way) */
+static int rt_omm_ready(const struct rt_mesh *mesh)
+{
+	uint32_t index, width, height;
+
+	if (mesh->omm != RT_OMM_WANTED || (!mesh->skinned && (!mesh->built || mesh->compacting)))
+		return 0;
+	for (index = 0; index < mesh->count - mesh->opaque_count; index++)
+	{
+		uint32_t material = mesh->omm_materials[index];
+
+		/* (a part's triangles are together: its material asked once) */
+		if (index && material == mesh->omm_materials[index - 1u])
+			continue;
+		if (!(rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) &&
+			!rt_omm_map_size(material, &width, &height))
+			return 0;
+	}
+	return 1;
+}
+
+static int rt_omm_due(void)
+{
+	uint32_t id;
+
+	if (!rt.micromaps || rt.omm_failed)
+		return 0;
+	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+	{
+		if (rt.meshes[id] && rt_omm_ready(rt.meshes[id]))
+			return 1;
+	}
+	return 0;
+}
+
+/* the classifying kernel's pipeline, layout and sets (FALSE: none: no
+micromap is made) */
+static int rt_omm_pipeline_make(void)
+{
+	VkShaderModule module;
+	VkDescriptorSetLayoutBinding bindings[2];
+	VkDescriptorSetLayoutCreateInfo layout;
+	VkDescriptorSetLayout set_layouts[2];
+	VkPipelineLayoutCreateInfo pipeline_layout;
+	VkComputePipelineCreateInfo pipeline;
+	VkDescriptorPoolSize size;
+	VkDescriptorPoolCreateInfo pool;
+	VkDescriptorSetLayout layouts[RT_OMM_SETS];
+	VkDescriptorSetAllocateInfo allocate;
+	uint32_t which;
+
+	if (rt.omm_pipeline)
+		return 1;
+	if (rt.omm_failed || !rt.create_pipeline_layout || !rt.create_compute || !rt.bind_pipeline || !rt.bind_sets ||
+		!rt.dispatch || !rt.hit_layout || !(module = xgpu_vulkan_lt_kernel("omm.comp")))
+		goto failed;
+	memset(bindings, 0, sizeof(bindings));
+	for (which = 0; which < 2; which++)
+	{
+		bindings[which].binding = which;
+		bindings[which].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[which].descriptorCount = 1;
+		bindings[which].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	memset(&layout, 0, sizeof(layout));
+	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	layout.bindingCount = 2;
+	layout.pBindings = bindings;
+	if (rt.create_layout(rt.device, &layout, NULL, &rt.omm_layout) != VK_SUCCESS)
+		goto failed;
+	set_layouts[0] = rt.omm_layout;
+	set_layouts[1] = rt.hit_layout;
+	memset(&pipeline_layout, 0, sizeof(pipeline_layout));
+	pipeline_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipeline_layout.setLayoutCount = 2;
+	pipeline_layout.pSetLayouts = set_layouts;
+	if (rt.create_pipeline_layout(rt.device, &pipeline_layout, NULL, &rt.omm_pipeline_layout) != VK_SUCCESS)
+		goto failed;
+	memset(&pipeline, 0, sizeof(pipeline));
+	pipeline.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline.stage.module = module;
+	pipeline.stage.pName = "main";
+	pipeline.layout = rt.omm_pipeline_layout;
+	if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.omm_pipeline) != VK_SUCCESS)
+	{
+		rt.omm_pipeline = VK_NULL_HANDLE;
+		goto failed;
+	}
+	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	size.descriptorCount = RT_OMM_SETS * 2u;
+	memset(&pool, 0, sizeof(pool));
+	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool.maxSets = RT_OMM_SETS;
+	pool.poolSizeCount = 1;
+	pool.pPoolSizes = &size;
+	if (rt.create_pool(rt.device, &pool, NULL, &rt.omm_pool) != VK_SUCCESS)
+		goto failed;
+	for (which = 0; which < RT_OMM_SETS; which++)
+		layouts[which] = rt.omm_layout;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocate.descriptorPool = rt.omm_pool;
+	allocate.descriptorSetCount = RT_OMM_SETS;
+	allocate.pSetLayouts = layouts;
+	if (rt.allocate_sets(rt.device, &allocate, rt.omm_sets) != VK_SUCCESS)
+		goto failed;
+	return 1;
+failed:
+	rt.omm_failed = 1;
+	host_logf(HOST_LOG_WARN, "vulkan: the ray-traced scene's opacity micromaps cannot be made: alpha-tested triangles "
+		"read by the shaders alone");
+	if (rt.omm_pipeline)
+		rt.destroy_pipeline(rt.device, rt.omm_pipeline, NULL);
+	rt.omm_pipeline = VK_NULL_HANDLE;
+	return 0;
+}
+
+/* a triangle's subdivision level: a micro-triangle about a texel of its
+map's largest level (the triangle's area in those texels; 0 where it has
+none), and no more micro-triangles than its map has texels (a triangle
+over the map repeated many times, a tiled grate's: its states' memory
+bounded by its map's, the repeats it spans left unknown where they mix),
+to the device's most */
+static uint32_t rt_omm_level(const struct rt_mesh *mesh, uint32_t triangle, uint32_t width, uint32_t height)
+{
+	const struct xgpu_world_rt_material *kept = &rt.materials_kept[mesh->omm_materials[triangle - mesh->opaque_count]];
+	/* (a skinned one's corners in its corners' buffer, its own let go of) */
+	const uint32_t *corners = &(mesh->indices ? mesh->indices : (const uint32_t *)mesh->corners.mapped)[triangle * 3u];
+	const float *a = &mesh->omm_uvs[corners[0] * 2u], *b = &mesh->omm_uvs[corners[1] * 2u];
+	const float *c = &mesh->omm_uvs[corners[2] * 2u];
+	double area = fabs((double)(b[0] - a[0]) * (c[1] - a[1]) - (double)(b[1] - a[1]) * (c[0] - a[0])) * 0.5 *
+		fabs((double)kept->alpha_scale[0] * kept->alpha_scale[1]) * (double)width * (double)height;
+	uint32_t level = 0;
+
+	if (area > (double)width * (double)height)
+		area = (double)width * (double)height;
+	while (level < rt.micromap_levels && (double)(1u << (2u * level)) < area)
+		level++;
+	return level;
+}
+
+/* the micromaps of the meshes whose maps are found, made in the commands
+(before the meshes' structures are built: a posed mesh's built again
+naming it, in rt_meshes_build; a skinned one's objects' at their next
+skinning) */
+static void rt_omm_make(VkCommandBuffer commands)
+{
+	struct rt_buffer states, jobs, triangles, scratch;
+	VkMicromapBuildInfoEXT *infos = NULL;
+	uint32_t *mesh_of = NULL, mesh_count = 0, job_count = 0, words = 0, id, index, set, row;
+	VkDeviceSize scratch_bytes = 0, storage_bytes = 0;
+	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
+	VkDescriptorSet sets[2];
+	VkDescriptorBufferInfo buffers[2];
+	VkWriteDescriptorSet writes[2];
+	VkMemoryBarrier barrier;
+	uint32_t *job_words;
+	VkMicromapTriangleEXT *triangle_words;
+
+	memset(&states, 0, sizeof(states));
+	memset(&jobs, 0, sizeof(jobs));
+	memset(&triangles, 0, sizeof(triangles));
+	memset(&scratch, 0, sizeof(scratch));
+	if (!rt_omm_due() || !rt_omm_pipeline_make())
+		return;
+	for (set = 0; set < RT_OMM_SETS && !(rt.omm_set_used[set] < serial && rt.omm_set_used[set] <= done); set++)
+		;
+	if (set == RT_OMM_SETS || !(sets[1] = xgpu_vulkan_rt_hit_set()))
+		return;
+	sets[0] = rt.omm_sets[set];
+	/* (the meshes, their jobs and their states' words counted) */
+	mesh_of = calloc(XGPU_STREAM_WORLD_AO_MESHES, sizeof(*mesh_of));
+	infos = calloc(XGPU_STREAM_WORLD_AO_MESHES, sizeof(*infos));
+	if (!mesh_of || !infos)
+		goto done;
+	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+	{
+		struct rt_mesh *mesh = rt.meshes[id];
+		uint32_t triangle, width, height;
+
+		if (!mesh || !rt_omm_ready(mesh))
+			continue;
+		for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
+		{
+			uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];
+
+			if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) ||
+				!rt_omm_map_size(material, &width, &height))
+				continue;
+			job_count++;
+			words += ((1u << (2u * rt_omm_level(mesh, triangle, width, height))) * 2u + 31u) / 32u;
+		}
+		mesh_of[mesh_count++] = id;
+	}
+	if (!mesh_count)
+		goto done;
+	if (job_count && (!rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, 1, &states) ||
+		!rt_buffer_make((VkDeviceSize)(job_count + 1u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &jobs) ||
+		!rt_buffer_make((VkDeviceSize)job_count * sizeof(VkMicromapTriangleEXT),
+			VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, 1, &triangles)))
+		goto done;
+	if (job_count)
+		memset(states.mapped, 0, (size_t)words * 4u);
+	job_words = jobs.mapped;
+	triangle_words = triangles.mapped;
+	/* (each mesh's jobs, triangles and indices; its micromap) */
+	job_count = words = 0;
+	for (index = 0; index < mesh_count; index++)
+	{
+		struct rt_mesh *mesh = rt.meshes[mesh_of[index]];
+		uint32_t triangle, first = job_count, alpha = mesh->count - mesh->opaque_count, *indices, level, usages = 0;
+		VkMicromapBuildSizesInfoEXT sizes;
+		VkMicromapCreateInfoEXT create;
+		VkMicromapBuildInfoEXT *info = &infos[index];
+
+		memset(mesh->micromap_usages, 0, sizeof(mesh->micromap_usages));
+		if (!rt_buffer_make((VkDeviceSize)alpha * 4u, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+			1, &mesh->micromap_indices))
+			continue;
+		indices = mesh->micromap_indices.mapped;
+		for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
+		{
+			uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count], width, height;
+
+			if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) ||
+				!rt_omm_map_size(material, &width, &height))
+			{
+				indices[triangle - mesh->opaque_count] = (uint32_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT;
+				continue;
+			}
+			level = rt_omm_level(mesh, triangle, width, height);
+			job_words[(job_count + 1u) * 4u] = mesh_of[index] << 2;
+			job_words[(job_count + 1u) * 4u + 1u] = triangle;
+			job_words[(job_count + 1u) * 4u + 2u] = level;
+			job_words[(job_count + 1u) * 4u + 3u] = words;
+			triangle_words[job_count].dataOffset = words * 4u;
+			triangle_words[job_count].subdivisionLevel = (uint16_t)level;
+			triangle_words[job_count].format = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;
+			indices[triangle - mesh->opaque_count] = job_count - first;
+			mesh->micromap_usages[level].count++;
+			job_count++;
+			words += ((1u << (2u * level)) * 2u + 31u) / 32u;
+		}
+		for (level = 0; level < RT_OMM_LEVELS; level++)
+		{
+			if (!mesh->micromap_usages[level].count)
+				continue;
+			mesh->micromap_usages[usages].count = mesh->micromap_usages[level].count;
+			mesh->micromap_usages[usages].subdivisionLevel = level;
+			mesh->micromap_usages[usages].format = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;
+			usages++;
+		}
+		/* (no triangle of its own: every one transparent, the indices alone) */
+		if (!usages)
+			continue;
+		info->sType = VK_STRUCTURE_TYPE_MICROMAP_BUILD_INFO_EXT;
+		info->type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+		info->flags = VK_BUILD_MICROMAP_PREFER_FAST_TRACE_BIT_EXT;
+		info->mode = VK_BUILD_MICROMAP_MODE_BUILD_EXT;
+		info->usageCountsCount = usages;
+		info->pUsageCounts = mesh->micromap_usages;
+		info->data.deviceAddress = states.address;
+		info->triangleArray.deviceAddress = triangles.address + (VkDeviceAddress)first * sizeof(VkMicromapTriangleEXT);
+		info->triangleArrayStride = sizeof(VkMicromapTriangleEXT);
+		memset(&sizes, 0, sizeof(sizes));
+		sizes.sType = VK_STRUCTURE_TYPE_MICROMAP_BUILD_SIZES_INFO_EXT;
+		rt.micromap_sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info, &sizes);
+		if (!rt_buffer_make(sizes.micromapSize, VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT, 0, &mesh->micromap_storage))
+		{
+			info->sType = 0;
+			continue;
+		}
+		memset(&create, 0, sizeof(create));
+		create.sType = VK_STRUCTURE_TYPE_MICROMAP_CREATE_INFO_EXT;
+		create.buffer = mesh->micromap_storage.buffer;
+		create.size = sizes.micromapSize;
+		create.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+		if (rt.create_micromap(rt.device, &create, NULL, &mesh->micromap) != VK_SUCCESS)
+		{
+			mesh->micromap = VK_NULL_HANDLE;
+			rt_buffer_free(&mesh->micromap_storage);
+			info->sType = 0;
+			continue;
+		}
+		info->dstMicromap = mesh->micromap;
+		/* (its scratch's offset, for now, in its address) */
+		info->scratchData.deviceAddress = scratch_bytes;
+		scratch_bytes += (sizes.buildScratchSize + rt.scratch_alignment - 1) & ~(VkDeviceSize)(rt.scratch_alignment - 1);
+		storage_bytes += sizes.micromapSize;
+	}
+	if (scratch_bytes && !rt_buffer_make(scratch_bytes + rt.scratch_alignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
+		&scratch))
+		goto done;
+	/* (the states found: the kernel, a group a triangle) */
+	if (job_count)
+	{
+		job_words[0] = job_count;
+		job_words[1] = row = job_count < 65535u ? job_count : 65535u;
+		memset(buffers, 0, sizeof(buffers));
+		buffers[0].buffer = states.buffer;
+		buffers[0].range = VK_WHOLE_SIZE;
+		buffers[1].buffer = jobs.buffer;
+		buffers[1].range = VK_WHOLE_SIZE;
+		memset(writes, 0, sizeof(writes));
+		for (index = 0; index < 2; index++)
+		{
+			writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[index].dstSet = sets[0];
+			writes[index].dstBinding = index;
+			writes[index].descriptorCount = 1;
+			writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			writes[index].pBufferInfo = &buffers[index];
+		}
+		rt.update_sets(rt.device, 2, writes, 0, NULL);
+		rt.omm_set_used[set] = serial;
+		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.omm_pipeline);
+		rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.omm_pipeline_layout, 0, 2, sets, 0, NULL);
+		rt.dispatch(commands, row, (job_count + row - 1u) / row, 1);
+		/* (the states written before the micromaps' builds read them) */
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+			NULL, 0, NULL);
+	}
+	/* (the micromaps built, each its scratch, before the structures that
+	name them are built) */
+	{
+		VkMicromapBuildInfoEXT *built = calloc(mesh_count, sizeof(*built));
+		uint32_t built_count = 0;
+		VkDeviceAddress at = (scratch.address + rt.scratch_alignment - 1) & ~(VkDeviceAddress)(rt.scratch_alignment - 1);
+
+		for (index = 0; built && index < mesh_count; index++)
+		{
+			if (infos[index].sType != VK_STRUCTURE_TYPE_MICROMAP_BUILD_INFO_EXT)
+				continue;
+			built[built_count] = infos[index];
+			built[built_count].scratchData.deviceAddress = at + infos[index].scratchData.deviceAddress;
+			built_count++;
+		}
+		if (built_count)
+		{
+			rt.build_micromaps(commands, built_count, built);
+			memset(&barrier, 0, sizeof(barrier));
+			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+			rt.barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+				NULL, 0, NULL);
+		}
+		free(built);
+	}
+	/* (each mesh's structure built again naming its micromap) */
+	for (index = 0; index < mesh_count; index++)
+	{
+		struct rt_mesh *mesh = rt.meshes[mesh_of[index]];
+		uint32_t usages = infos[index].usageCountsCount, object;
+
+		free(mesh->omm_uvs);
+		free(mesh->omm_materials);
+		mesh->omm_uvs = NULL;
+		mesh->omm_materials = NULL;
+		/* (none: its structure as it is, every alpha-tested triangle a
+		candidate; a mesh of transparent ones alone among them) */
+		if (!mesh->micromap_indices.buffer || !usages || !mesh->micromap)
+		{
+			if (mesh->micromap_indices.buffer)
+				rt_garbage_add(&mesh->micromap_indices, VK_NULL_HANDLE);
+			memset(&mesh->micromap_indices, 0, sizeof(mesh->micromap_indices));
+			mesh->omm = RT_OMM_NONE;
+			continue;
+		}
+		memset(&mesh->micromap_link, 0, sizeof(mesh->micromap_link));
+		mesh->micromap_link.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT;
+		mesh->micromap_link.indexType = VK_INDEX_TYPE_UINT32;
+		mesh->micromap_link.indexBuffer.deviceAddress = mesh->micromap_indices.address;
+		mesh->micromap_link.indexStride = 4;
+		mesh->micromap_link.usageCountsCount = usages;
+		mesh->micromap_link.pUsageCounts = mesh->micromap_usages;
+		mesh->micromap_link.micromap = mesh->micromap;
+		mesh->omm = RT_OMM_MADE;
+		if (mesh->skinned)
+		{
+			for (object = 0; object < rt.skinned_count; object++)
+			{
+				struct rt_skinned *each = rt.skinned[object];
+
+				if (each->mesh != mesh_of[index] || !each->structure)
+					continue;
+				rt_garbage_add(&each->own, each->structure);
+				memset(&each->own, 0, sizeof(each->own));
+				rt_live_bytes(0, each->bytes);
+				each->structure = VK_NULL_HANDLE;
+				each->address = 0;
+				each->built = 0;
+				each->due = 1;
+				rt.skin_due = 1;
+			}
+			continue;
+		}
+		if (mesh->structure)
+		{
+			rt_garbage_add(mesh->own.buffer ? &mesh->own : NULL, mesh->structure);
+			memset(&mesh->own, 0, sizeof(mesh->own));
+			rt_live_bytes(0, mesh->bytes);
+			mesh->structure = VK_NULL_HANDLE;
+			mesh->address = 0;
+		}
+		mesh->built = 0;
+		mesh->compaction_asked = 0;
+		rt.pending++;
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's opacity micromaps made: %u meshes, %u triangles, %.2f MB of "
+		"states, %.2f MB of micromaps", mesh_count, job_count, (double)words * 4.0 / 1048576.0,
+		(double)storage_bytes / 1048576.0);
+	rt.given_new = 1;
+done:
+	if (states.buffer)
+		rt_garbage_add(&states, VK_NULL_HANDLE);
+	if (jobs.buffer)
+		rt_garbage_add(&jobs, VK_NULL_HANDLE);
+	if (triangles.buffer)
+		rt_garbage_add(&triangles, VK_NULL_HANDLE);
+	if (scratch.buffer)
+		rt_garbage_add(&scratch, VK_NULL_HANDLE);
+	free(mesh_of);
+	free(infos);
 }
 
 /* ---------- the scenes */
@@ -3505,8 +4084,9 @@ int xgpu_vulkan_rt_build(void)
 		rt.objects_opaque = xgpu_vulkan_lt_mode() != 0;
 		rt.given_new = 1;
 	}
-	/* (nothing moved, no mesh to build, no pose to skin: the scene as it is) */
-	if (!rt.given_new && !rt.pending && !rt.skin_due)
+	/* (nothing moved, no mesh to build, no pose to skin, no micromap to
+	make: the scene as it is) */
+	if (!rt.given_new && !rt.pending && !rt.skin_due && !rt_omm_due())
 		return rt.current >= 0;
 	/* (its memory, every RT_MEMORY_LOGGED frames' instances, with meshes) */
 	if (rt.live_bytes && ++rt.memory_frames >= RT_MEMORY_LOGGED)
@@ -3516,6 +4096,7 @@ int xgpu_vulkan_rt_build(void)
 	}
 	rt_garbage_collect();
 	commands = xgpu_vulkan_early_commands();
+	rt_omm_make(commands);
 	rt_meshes_build(commands);
 	rt_compaction_ask(commands);
 	rt_skin(commands);
@@ -3672,7 +4253,17 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	LOAD(vkCmdBindPipeline, bind_pipeline)
 	LOAD(vkCmdBindDescriptorSets, bind_sets)
 	LOAD(vkCmdDispatch, dispatch)
+	if (device->micromaps)
+	{
+		LOAD(vkCreateMicromapEXT, create_micromap)
+		LOAD(vkDestroyMicromapEXT, destroy_micromap)
+		LOAD(vkCmdBuildMicromapsEXT, build_micromaps)
+		LOAD(vkGetMicromapBuildSizesEXT, micromap_sizes)
+	}
 #undef LOAD
+	rt.micromaps = device->micromaps && rt.create_micromap && rt.destroy_micromap && rt.build_micromaps &&
+		rt.micromap_sizes;
+	rt.micromap_levels = device->micromap_levels < RT_OMM_LEVELS - 1 ? device->micromap_levels : RT_OMM_LEVELS - 1;
 	rt.ready = rt.create && rt.destroy && rt.sizes && rt.build && rt.structure_address && rt.buffer_address &&
 		rt.create_buffer && rt.destroy_buffer && rt.requirements && rt.allocate && rt.free_memory && rt.bind && rt.map &&
 		rt.barrier;
@@ -3765,6 +4356,14 @@ void xgpu_vulkan_rt_destroy(void)
 	rt_buffer_free(&rt.skin_scratch);
 	if (rt.skin_times)
 		rt.destroy_queries(rt.device, rt.skin_times, NULL);
+	if (rt.omm_pipeline)
+		rt.destroy_pipeline(rt.device, rt.omm_pipeline, NULL);
+	if (rt.omm_pipeline_layout)
+		rt.destroy_pipeline_layout(rt.device, rt.omm_pipeline_layout, NULL);
+	if (rt.omm_pool)
+		rt.destroy_pool(rt.device, rt.omm_pool, NULL);
+	if (rt.omm_layout)
+		rt.destroy_layout(rt.device, rt.omm_layout, NULL);
 	if (rt.skin_pipeline)
 		rt.destroy_pipeline(rt.device, rt.skin_pipeline, NULL);
 	if (rt.skin_pipeline_layout)
