@@ -1244,11 +1244,21 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 					lens_flare_parameters->internal__occlusion_pixels = 0;
 					if (slot != NONE)
 					{
+						/* port: with the ray-traced lighting, counted by rays from
+						the eye (seen through glass, which the scene leaves out);
+						not the first-person weapon's, drawn in a view of its own */
+						rasterizer_widget_port_occlusion_rays = !first_person && lt_lights_pass_on();
+#ifdef HALO_VR
+						/* (the VR mode's eyes: drawn, in both at once) */
+						if (vr_render_eye_pass())
+							rasterizer_widget_port_occlusion_rays = FALSE;
+#endif
 						lens_flare_parameters->internal__occlusion_pixels =
 							rasterizer_widget_submit_occlusion_test(
 								&occlusion_point,
 								occlusion_radius,
 								slot);
+						rasterizer_widget_port_occlusion_rays = FALSE;
 						if (d3d8_visibility_test_number() != test)
 							local_lens_flare_tests[lens_flare_index] = d3d8_visibility_test_number();
 						lens_flare_test_slot_tested(slot, local_lens_flare_tests[lens_flare_index],

@@ -838,6 +838,11 @@ void xgpu_backend_visibility_begin(void);
 /* test: the front end's number for the test (never 0, one more each test,
 modulo 2^32), which the count is published with */
 void xgpu_backend_visibility_end(unsigned long slot, float area, int views, int samples, unsigned long test);
+/* a visibility test of slot counted by rays instead of drawn (xgpu_stream.h's
+VISIBILITY_RAYS: its count in rays, published with test), where the backend
+has ray queries (xgpu_backend_capabilities' ray_queries) */
+void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const float eye[3], const float corner[3],
+	const float across[3], const float down[3], unsigned long width, unsigned long height);
 /* the latest count known for the slot (0: none yet; at most
 XGPU_VISIBILITY_COUNT_MOST), and in test the number of the test it is of
 (0: none yet): the count is of that test or a later one of the slot.

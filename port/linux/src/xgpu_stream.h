@@ -383,6 +383,10 @@ enum
 	/* the light-transport pass's fog: a window's fog as its draws have it,
 	before them (xgpu_backend_fog) */
 	XGPU_STREAM_FOG,
+	/* a visibility test counted by rays, with the ray-traced lighting on
+	(xgpu_backend_visibility_rays) in place of BEGIN, the test's draws and
+	END */
+	XGPU_STREAM_VISIBILITY_RAYS,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -1455,6 +1459,23 @@ struct xgpu_stream_draw_immediate
 };
 
 /* ---------- visibility tests */
+
+/* VISIBILITY_RAYS: a visibility test of slot counted by rays from eye, one
+to each of width x height points corner + across x i + down x j (i, j from
+0; world units: a pixel of the test's rectangle at the depth it is drawn
+at, on the view's plane there), each counted where nothing of the
+ray-traced scene stops it before its point (the lens flares': the raster
+test's pixels, each its ray from the eye, rasterizer_xbox_widgets.c); the
+count, in rays, published with test as END's is */
+#define XGPU_STREAM_VISIBILITY_RAYS_MOST (1u << 20)
+struct xgpu_stream_visibility_rays
+{
+	uint32_t header;
+	uint32_t slot;
+	uint32_t test;
+	uint32_t width, height;
+	float eye[3], corner[3], across[3], down[3];
+};
 
 struct xgpu_stream_visibility_end
 {

@@ -3819,6 +3819,21 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	return S_OK;
 }
 
+int d3d8_visibility_rays(unsigned long index, float const eye[3], float const corner[3], float const across[3],
+	float const down[3], unsigned long width, unsigned long height)
+{
+	if (!device.gl_ready || inputs.visibility || !xgpu_backend_capabilities.ray_queries || !width || !height ||
+		(unsigned long long)width * height > XGPU_STREAM_VISIBILITY_RAYS_MOST)
+		return FALSE;
+	/* (numbered as D3DDevice_EndVisibilityTest numbers a test) */
+	device.visibility_test_number = (device.visibility_test_number + 1) & 0xffffffffUL;
+	if (!device.visibility_test_number)
+		device.visibility_test_number = 1;
+	xgpu_backend_visibility_rays(index % XGPU_VISIBILITY_TEST_SLOTS, device.visibility_test_number, eye, corner, across,
+		down, width, height);
+	return TRUE;
+}
+
 /* The latest count known for the slot, never pending (the Xbox's waited
 for the test, D3DERR_TESTINCOMPLETE; here the counts are the GPU's of a
 frame or more before). time_stamp: the number of the test the count is of
