@@ -722,7 +722,9 @@ static struct
 	struct xgpu_stream_pipeline_define *definitions[2];
 	struct stream_pipeline *drawing;
 	int making, under, pending, said;
-	struct xgpu_vulkan_image *light, *color;
+	/* (depth: the window's depth the decal being drawn is tested against,
+	which targets_bind binds with the material pass's targets) */
+	struct xgpu_vulkan_image *light, *color, *depth;
 	uint8_t format;
 	int32_t rectangle[4];
 	struct xgpu_world_ao_pass pass;
@@ -1145,6 +1147,18 @@ static void targets_bind(void)
 	if (prepass.active)
 	{
 		xgpu_vulkan_set_target_views(material.bound ? material.targets[0] : prepass.inputs, prepass.depth, 0, 1);
+		return;
+	}
+	/* (a deferred decal's variant drawn: the material pass's targets, as
+	decal_draw bound them. Its draw binds its textures, which binds the
+	targets again (textures_bind): without this the decal was drawn into
+	the window, its albedo over the lit picture, not lit by the compose) */
+	if (decal.drawing && decal.depth && !stream.preparing)
+	{
+		struct xgpu_vulkan_image *extras[3] = { material.targets[2], material.targets[1], decal.light };
+
+		xgpu_vulkan_set_extra_targets(extras, 3, material.targets[0]);
+		xgpu_vulkan_set_target_views(material.targets[0], decal.depth, 0, 1);
 		return;
 	}
 	/* (forward glass's layer, its variant drawn: glass_trace) */
@@ -4516,11 +4530,13 @@ static int decal_draw(const struct draw_input *input)
 	extras[2] = decal.light;
 	xgpu_vulkan_set_extra_targets(extras, 3, material.targets[0]);
 	xgpu_vulkan_set_target_views(material.targets[0], depth->image, 0, 1);
+	decal.depth = depth->image;
 	if (!decal_variant_draw(input, under, mode))
 		xgpu_vulkan_fail("deferred decals: a decal's variant could not be made (pipeline %u)",
 			(unsigned)stream.pipeline_id);
 	else
 		decal.pending = 1;
+	decal.depth = NULL;
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	targets_bind();
 	if (!decal.said)
