@@ -3686,6 +3686,8 @@ static struct
 	struct xgpu_stream_texture_stage stages[XGPU_VULKAN_RT_FOG_SCREEN_LAYERS];
 	int ramp_seen;
 } fog_screen;
+/* (said once, the first fog screen taken) */
+static int fog_screen_said;
 
 /* its depth ramp's draw (its begin's alpha pre-pass, of the level's
 surfaces and of the models in front of it: the planar fog density bitmap
@@ -3800,6 +3802,13 @@ static void fog_screen_give(void)
 	{
 		taking->ramp[0] = taking->ramp[1] = 0.0f;
 		taking->ramp[2] = 1.0f;
+	}
+	if (taking->layers > 0.0f && taking->fans > 0.0f && !fog_screen_said)
+	{
+		fog_screen_said = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: light transport: the fog screen is the light pass's medium (%d layers, "
+			"drawn %d times; ramp %g to %g, near density %g of the far)", (int)taking->layers, (int)taking->fans,
+			taking->ramp[0], taking->ramp[1], taking->ramp[2]);
 	}
 	xgpu_vulkan_rt_fog_screen_maps(fog_screen.stages, (uint32_t)taking->layers);
 	xgpu_vulkan_lt_fog_screen(taking);
