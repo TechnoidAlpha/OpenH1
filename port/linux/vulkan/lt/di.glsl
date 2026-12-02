@@ -112,6 +112,21 @@ int hit_kinds = HIT_ALL;
 // the light tree (the level's emissive surfaces by their materials' emission: its sampling, tree_pick and tree_light)
 #include "light_tree.glsl"
 
+#ifdef STORE_DIRECT
+// STORE_DIRECT (HALO_LT_STORE=1: the kernels e1_di_store.frag, e1_di_shade_store.rgen, e1_di_reservoir_level_store.*):
+// at the structure's pixels the level's light sources' light is the light store's direct layer (lt/store.glsl's
+// store_direct), not their reservoirs'. The level reservoirs' draw finds the pixel's triangle of the store and its
+// barycentrics with one short ray along the eye's ray about the pixel's own distance (di_store_pixel) and writes that
+// light into the pixel's level reservoir marked (x DI_STORE_MARK, yzw the light, W-weighted as a pick's is: no ray
+// left to trace); the main draw adds it as it is, no spatial reuse; a neighbour's or the frame before's marked
+// reservoir is no sample and no count to a merge (di_read). Where the store holds none of the pixel (an object, the
+// scenery, a triangle not yet sampled) the reservoirs as before. The pre-pass gives no triangle of the BSP: Halo draws
+// the structure from each frame's list of visible surfaces in a dynamic index buffer (structure_render.c's
+// structure_render_build_dynamic_triangles), so gl_PrimitiveID indexes that list; hence the ray
+#include "store.glsl"
+#define DI_STORE_MARK -1024.0
+#endif
+
 // (the grid: pass.di_grid's low corner and 1 / its cell's size, pass.di_dims its cells along each axis)
 vec4 di_texel(int row, int t)
 {
@@ -678,6 +693,11 @@ struct DiReservoir
 // the sparkle about a shield's light on a still world)
 DiReservoir di_read(vec4 t)
 {
+#ifdef STORE_DIRECT
+    // (the light store's light at a structure pixel: no sample, no count, di_store_pixel)
+    if (t.x <= DI_STORE_MARK)
+        return DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+#endif
     if (t.x < 0.0)
         return DiReservoir(-1, vec2(0.0), max(-1.0 - t.x, 0.0), 0.0);
     int packed = int(t.x + 0.5);
@@ -1613,6 +1633,48 @@ vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout u
     return lit + dynamic;
 }
 
+#ifdef STORE_DIRECT
+// the light store's direct layer at a structure pixel (words.w 0: the pre-pass's receiver of the structure), its
+// shaded normal shaded, into e; false where the store holds none of it. Its triangle and barycentrics from one ray
+// along the eye's ray over the segment about the pixel's distance (lt/indirect.glsl's reflection_strength's segment,
+// its tolerance either side), the structure alone (RT_MASK_STRUCTURE), its front (the side the store's texels are of:
+// the interpolated normal toward the eye, as lt/indirect.glsl's trace has it); the normal the layer's facing is taken
+// at the triangle's interpolated normal there, the one its texels were lit for
+bool di_store_pixel(ivec2 pixel, uvec4 words, vec3 shaded, out vec3 e)
+{
+    e = vec3(0.0);
+    uint store_mesh = table.words[STORE_HEADER + 1u];
+    if (words.w != 0u || table.words[STORE_HEADER] == 0u || store_mesh == 0u)
+        return false;
+    vec3 eye = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
+    float distance = uintBitsToFloat(words.z), tolerance = 0.02 * distance + 0.02;
+    float start = max(distance - tolerance, 0.0);
+    rayQueryEXT q;
+    RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, RT_MASK_STRUCTURE, eye + d * start, 0.0, d,
+        distance + tolerance - start))
+        if (alpha_passes(q, d, vec2(pixel_angle() * start, pixel_angle())))
+            rayQueryConfirmIntersectionEXT(q);
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return false;
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    if (mesh != store_mesh)
+        return false;
+    uint record = mesh << 2, attributes = table.words[record + 1u];
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y), normal = vec3(0.0);
+    for (int corner = 0; corner < 3; corner++)
+        normal += w[corner] * unfold(unpackSnorm2x16(table.words[attributes +
+            table.words[table.words[record] + primitive * 3u + uint(corner)] * 6u + 2u]));
+    // (the structure's instance is at the world's own place, xgpu_vulkan_rt.c's rt_store_structure: its normals the
+    // world's)
+    if (!(dot(normal, d) < 0.0))
+        return false;
+    return store_direct(primitive, b, normalize(normal), shaded, e);
+}
+#endif
+
 // (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
 #ifndef LT_INDIRECT
 // the light at the pixel after its reservoirs' picks (lit): the suns', the sky's (their rays the pixel's alone), then
@@ -1786,6 +1848,15 @@ void main()
             result = vec4(-1.0, 0.0, 0.0, 0.0);
             return;
         }
+#if defined(STORE_DIRECT) && defined(LT_DI_LEVEL)
+        // (the light store's direct layer where it holds the pixel, marked: di_store_pixel)
+        vec3 stored;
+        if (di_store_pixel(pixel, words, shaded, stored))
+        {
+            result = vec4(DI_STORE_MARK, stored);
+            return;
+        }
+#endif
     }
     else
     {
@@ -1811,6 +1882,18 @@ void main()
     for (int k = reservoir ? kind : 0; k < (reservoir ? kind + 1 : 2); k++)
     {
         vec3 picked = vec3(0.0);
+#ifdef STORE_DIRECT
+        // (the light store's light at a structure pixel, its level reservoir marked (di_store_pixel): as it is)
+        if (k == 0 && !reservoir && (spatial || own))
+        {
+            vec4 level = texelFetch(reservoirs, pixel, 0);
+            if (level.x <= DI_STORE_MARK)
+            {
+                lit += level.yzw;
+                continue;
+            }
+        }
+#endif
         if (spatial)
             picked = di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
         else

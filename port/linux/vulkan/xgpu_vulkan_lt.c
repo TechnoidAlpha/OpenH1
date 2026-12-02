@@ -412,6 +412,12 @@ static struct
 	/* (the reservoirs' draws launched as raygen kernels, the level's light
 	sources' and the rest, where the device runs them: lt_reservoir_draw) */
 	VkShaderModule di_level_launch, di_reservoir_launch;
+	/* (HALO_LT_STORE=1: the structure's pixels' level light the light
+	store's direct layer, lt/di.glsl's STORE_DIRECT: its kernels for the
+	main draw, the level's reservoirs and the shading, and the plain ones,
+	the passes and the kernels above the chosen ones: lt_di_store_select) */
+	int di_store;
+	VkShaderModule di_plain[5], di_stored[5];
 	struct xgpu_vulkan_image *di_records;
 	uint32_t guides_valid;
 	int32_t guide_corners[4];
@@ -681,6 +687,12 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		lt/di.glsl's LT_DI_SHADE, LT_DI_TRACE, lt_di_wave) */
 		LT_RQ_KERNEL("e1_di_shade.rgen", lt_e1_di_shade_spirv),
 		LT_RQ_KERNEL("e1_di_trace.rgen", lt_e1_di_trace_spirv),
+		/* (the same reading the light store's direct layer: lt/di.glsl's
+		STORE_DIRECT, lt_di_store_select) */
+		LT_RQ_KERNEL("e1_di_store.frag", lt_e1_di_store_spirv),
+		LT_RQ_KERNEL("e1_di_reservoir_level_store.frag", lt_e1_di_reservoir_level_store_spirv),
+		LT_RQ_KERNEL("e1_di_reservoir_level_store.rgen", lt_e1_di_reservoir_level_store_raygen_spirv),
+		LT_RQ_KERNEL("e1_di_shade_store.rgen", lt_e1_di_shade_store_spirv),
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
@@ -944,6 +956,24 @@ static void lt_restart(void)
 	lt_di_reset();
 }
 
+/* the unified direct light's kernels, the light store's (lt/di.glsl's
+STORE_DIRECT) where HALO_LT_STORE=1, else the plain ones, as before it:
+the passes' and the raygen kernels' (once they are made) */
+static void lt_di_store_select(void)
+{
+	int store = lt.di_store && lt.di_stored[0] && lt.di_stored[1];
+	VkShaderModule *kernels = store ? lt.di_stored : lt.di_plain;
+
+	if (!lt.di_plain[0])
+		return;
+	lt.di_pass.pixel_shader = kernels[0];
+	lt.di_guides.pixel_shader = kernels[0];
+	lt.di_level_pass.pixel_shader = kernels[1];
+	/* (the launched ones as the device has them: NULL where it runs none) */
+	lt.di_level_launch = kernels[2];
+	lt.di_shade = kernels[3];
+}
+
 static int lt_shaders(void)
 {
 	struct xgpu_vulkan_sampler_description sampler;
@@ -1018,6 +1048,17 @@ static int lt_shaders(void)
 			VK_NULL_HANDLE;
 		lt.di_reservoir_launch = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_reservoir.rgen") :
 			VK_NULL_HANDLE;
+		/* (the light store's (HALO_LT_STORE=1): lt_di_store_select) */
+		lt.di_plain[0] = lt.di_fragment;
+		lt.di_plain[1] = lt.di_level_fragment;
+		lt.di_plain[2] = lt.di_level_launch;
+		lt.di_plain[3] = lt.di_shade;
+		lt.di_stored[0] = xgpu_vulkan_lt_kernel("e1_di_store.frag");
+		lt.di_stored[1] = xgpu_vulkan_lt_kernel("e1_di_reservoir_level_store.frag");
+		lt.di_stored[2] = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_reservoir_level_store.rgen") :
+			VK_NULL_HANDLE;
+		lt.di_stored[3] = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_shade_store.rgen") :
+			VK_NULL_HANDLE;
 	}
 	lt.di_prepared = 0;
 	/* (the main draws with the guide's extra output: the direct diffuse
@@ -1033,6 +1074,7 @@ static int lt_shaders(void)
 	lt.di_guides.pixel_shader = lt.di_fragment;
 	lt.di_ris_guides = lt.pass_guides;
 	lt.di_ris_guides.pixel_shader = lt.di_ris_fragment;
+	lt_di_store_select();
 	/* (the lighting at a reduced resolution, lt_scaled: the inputs and
 	guides shrunk, two outputs; the light upsampled) */
 	memset(&lt.scale_down, 0, sizeof(lt.scale_down));
@@ -1255,6 +1297,9 @@ static void lt_settings(void)
 				break;
 		}
 	}
+	given = getenv("HALO_LT_STORE");
+	lt.di_store = given && atoi(given) > 0;
+	lt_di_store_select();
 	lt.heroes_on = !getenv("HALO_LT_HEROES") || strcmp(getenv("HALO_LT_HEROES"), "0");
 	lt.restir_on = !getenv("HALO_LT_RESTIR") || strcmp(getenv("HALO_LT_RESTIR"), "0");
 	lt.sun_on = !getenv("HALO_LT_SUN") || strcmp(getenv("HALO_LT_SUN"), "0");

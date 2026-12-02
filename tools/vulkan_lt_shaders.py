@@ -124,6 +124,13 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # LT_DI_SHADE, LT_DI_TRACE, xgpu_vulkan_lt.c's lt_di_wave)
            ("lt_e1_di_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE"]),
            ("lt_e1_di_trace_spirv", "e1.frag", ["LT_DI", "LT_DI_TRACE"]),
+           # (the same where the light store is on (HALO_LT_STORE=1): the structure's pixels' level light its direct
+           # layer, lt/di.glsl's STORE_DIRECT; off, the kernels above, as before it)
+           ("lt_e1_di_store_spirv", "e1.frag", ["LT_DI", "STORE_DIRECT"]),
+           ("lt_e1_di_reservoir_level_store_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "STORE_DIRECT"]),
+           ("lt_e1_di_reservoir_level_store_raygen_spirv", "e1.frag",
+            ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_LAUNCH", "STORE_DIRECT"]),
+           ("lt_e1_di_shade_store_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE", "STORE_DIRECT"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
            # (the material pass's targets at the lighting's pixels: lt_scaled)
@@ -165,14 +172,15 @@ def kernel_name(source: str, defines=()) -> str:
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{stage}")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
+        store = "_store" if "STORE_DIRECT" in defines else ""
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):
             if define in defines:
-                return source.replace(".frag", f"_di_{define[6:].lower()}.rgen")
+                return source.replace(".frag", f"_di_{define[6:].lower()}{store}.rgen")
         if "LT_DI_RESERVOIR" in defines:
             stage = ".rgen" if "LT_DI_LAUNCH" in defines else ".frag"
             return source.replace(".frag", ("_di_reservoir_level" if "LT_DI_LEVEL" in defines else "_di_reservoir") +
-                                  stage)
-        return source.replace(".frag", "_di_ris.frag" if "LT_DI_RIS" in defines else "_di.frag")
+                                  store + stage)
+        return source.replace(".frag", "_di_ris.frag" if "LT_DI_RIS" in defines else f"_di{store}.frag")
     if "MODEL" in defines:
         return source.replace(".frag", "_model.frag")
     if "MATERIAL" in defines:
