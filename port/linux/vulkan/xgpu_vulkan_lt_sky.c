@@ -9,21 +9,47 @@ its luminance, the alias tables that sample it and its harmonics;
 lt/sky.glsl's layout)
 that the pass's kernels read (the occlusion's sets' binding
 XGPU_VULKAN_BINDING_LT_SKY): what a ray that leaves the scene sees and the
-light the pass samples from the sky. Made again each frame the sky was
-drawn (the clouds move), at the frame's pass, before its kernels; kept
-where it was not drawn. No sky drawn since the stream began: the stand-in,
-zeros, no sky.
+light the pass samples from the sky. At the frame's pass, before its
+kernels, where the sky was drawn; kept where it was not. No sky drawn since
+the stream began: the stand-in, zeros, no sky.
 
-Its tables are made again only where its level 0 changed: everything past
-level 0 (its pyramid, harmonics and alias tables) is a function of level 0
-and whether the sky is a light, so a frame whose faces give the level 0 of
-the map made before, bit for bit, with the same light, has that map's
-tables. The GPU tells (lt/sky.frag's SAME: the two level 0s compared, then
-reduced to one texel), and LOW, HIGH and TABLE draw nothing where it says
-none differs: the map keeps what it holds, exactly what they would draw.
-The map's image is the same one throughout (made into from the work
-images: MAP into work, LOW into other, HIGH into work, TABLE into map), so
-it holds the map made before when they draw nothing.
+Two ages in the one image (lt/sky.glsl's header):
+- level 0's radiance (rgb) is drawn every frame the sky is drawn (MAP, into
+  the map itself, rgb alone): what a sampled direction or a ray that leaves
+  the scene returns is always this frame's sky. b30's sky really changes
+  every frame: render_sky.c advances each animation's phase by the time
+  (lines 166-172) and draws the model at 1023/1024 of the camera's place
+  (262-265), so it moves with the camera too;
+- everything else (level 0's luminance, the pyramid, the harmonics, the
+  alias tables) is a snapshot's, made by the build's three stages, one a
+  frame the sky is drawn, each from the one before's image: LOW (the map's
+  level 0 radiance, this frame's: the snapshot, with its luminance, and
+  levels 1 to 4) into work, HIGH (levels 5 to 9, the harmonics, the sweep
+  sums) into other, TABLE (the alias tables, and a copy of the rest) into
+  the map, whole at once, then MAP again (TABLE copied the snapshot's rgb).
+  The tables only steer the sampling: sky_sample's pdf and sky_pdf read the
+  same snapshot, so a sample's divisor is the density it was drawn by and
+  the estimate stays unbiased whichever snapshot the map holds.
+The schedule is the build's own: SKY_STAGES draws, each needing the one
+before's whole image, one a frame. A snapshot is taken every SKY_STAGES
+frames the sky is drawn and is in the map from the last stage's frame on:
+the tables follow the sky SKY_STAGES - 1 to 2 SKY_STAGES - 2 frames behind
+(2 to 4). The whole build at once (every stage, this frame's snapshot) on
+the first map, a change of light, a frame with no faces that changes the
+light, after a draw not drawn, and a cut (the pass's history begun again:
+xgpu_vulkan_lt.c's, as Ray Reconstruction's; a map's load is one, its
+frames not drawn in a row).
+
+A snapshot's stages are drawn only where its level 0 changed: everything
+past level 0's rgb is a function of the snapshot's level 0 and whether the
+sky is a light. The work image keeps the level 0 of the snapshot in the map
+(LOW's, which HIGH and TABLE only read) until the next LOW, so at a
+snapshot's frame SAME compares the map's level 0 (this frame's radiance,
+the snapshot's luminance) with it bit for bit, reduced to one texel; LOW,
+HIGH and TABLE of that snapshot draw nothing where it says none differs:
+their targets keep what they hold, and the map its tables, exactly what
+they would draw. The roles are fixed (LOW from map into work, HIGH from
+work into other, TABLE from other into map), so nothing is swapped.
 
 This departs from the bake on purpose: the lightmap tool lit a level by
 the sky tag's dome and wide fills, its model of the sky; the pass lights
@@ -51,6 +77,8 @@ half floats, rows from the first.
 #define SKY_DRAW_COPY 3
 #define SKY_DRAW_TABLE 4
 #define SKY_DRAW_SAME 5
+/* the tables' stages, one a frame (above) */
+#define SKY_STAGES 3
 /* (SAME's steps' targets, a side: level 0's 512 by 8 a step, lt/sky.frag's
 SAME_BLOCK) */
 #define SKY_SAME_STEPS 3
@@ -68,13 +96,17 @@ static struct
 	axes */
 	struct xgpu_vulkan_image *atlas;
 	float basis[6][3][3];
-	/* the map (made from work and other: MAP into work, LOW into other,
-	HIGH into work and TABLE into map), its copy for the dump, SAME's
-	steps' targets; whether it is a light (-1 none made) */
+	/* the map (MAP into it each frame; LOW from it into work, HIGH from
+	work into other and TABLE from other into it), its copy for the dump,
+	SAME's steps' targets; whether it is a light (-1 none made) */
 	struct xgpu_vulkan_image *map, *other, *work, *dump, *same[SKY_SAME_STEPS];
-	struct xgpu_vulkan_pipeline_description pass, copy;
+	/* (radiance: MAP's, its rgb alone) */
+	struct xgpu_vulkan_pipeline_description pass, radiance, copy;
 	unsigned generation;
 	int made, failed, dumped, said, light;
+	/* the stage the next frame draws (0 LOW: a snapshot), whether this
+	snapshot's stages watch SAME's texel */
+	int stage, watching;
 } sky = { .light = -1 };
 
 void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*basis)[3][3])
@@ -129,6 +161,8 @@ static int sky_shaders(void)
 	sky.pass.samples = 1;
 	sky.copy = sky.pass;
 	sky.copy.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	sky.radiance = sky.pass;
+	sky.radiance.color_mask = 7;
 	if (!sky.pass.vertex_shader || !sky.pass.pixel_shader)
 	{
 		xgpu_vulkan_fail("the sky map: its kernel cannot be made");
@@ -249,64 +283,89 @@ static void sky_restart(void)
 	sky.light = -1;
 }
 
-/* the frame's three draws past level 0 (LOW into other, HIGH into work,
-TABLE into the map), from level0; where second is given, each watching its
-texel (SAME's: nothing drawn where it is 0) */
-static int sky_tables(int light, struct xgpu_vulkan_image *level0, struct xgpu_vulkan_image *second)
+/* one of the tables' stages (0 LOW from the map into work, 1 HIGH from work
+into other, 2 TABLE from other into the map); watching SAME's texel where
+watch (nothing drawn where it is 0) */
+static int sky_stage(int stage, int light, int watch)
 {
-	int watch = second != NULL;
+	static const int draws[SKY_STAGES] = { SKY_DRAW_LOW, SKY_DRAW_HIGH, SKY_DRAW_TABLE };
+	struct xgpu_vulkan_image *const from[SKY_STAGES] = { sky.map, sky.work, sky.other };
+	struct xgpu_vulkan_image *const into[SKY_STAGES] = { sky.work, sky.other, sky.map };
 
-	return sky_draw_with(&sky.pass, SKY_DRAW_LOW, light, level0, second, 0, watch, sky.other) &&
-		sky_draw_with(&sky.pass, SKY_DRAW_HIGH, light, sky.other, second, 0, watch, sky.work) &&
-		sky_draw_with(&sky.pass, SKY_DRAW_TABLE, light, sky.work, second, 0, watch, sky.map);
+	return sky_draw_with(&sky.pass, draws[stage], light, from[stage], watch ? sky.same[SKY_SAME_STEPS - 1] : NULL,
+		0, watch, into[stage]);
 }
 
-void xgpu_vulkan_lt_sky_frame(int light)
+/* this frame's radiance into the map's level 0 (its rgb alone) */
+static int sky_radiance(int light)
 {
-	int from_faces = sky.atlas != NULL, watch, step, drawn;
+	return sky_draw(&sky.radiance, SKY_DRAW_MAP, light, sky.atlas, sky.map);
+}
+
+void xgpu_vulkan_lt_sky_frame(int light, int cut)
+{
+	int from_faces = sky.atlas != NULL, whole, stage, step, drawn = 1;
 
 	sky_restart();
 
 	light = light != 0;
-	/* (no faces this frame: the map kept; its pyramid and harmonics made
-	again from its level 0 where it turned to or from a light) */
+	/* (no faces this frame: the map kept, its stages too; its tables made
+	again whole from its level 0 where it turned to or from a light) */
 	if (!from_faces && (!sky.map || light == sky.light))
 		return;
 	if (!sky_shaders())
 		return;
-	/* (the tables watch SAME where level 0 is made from faces and there is
-	a map made before with the same light: sky.light -1 until a map is
-	made whole, and again where a draw of one was not drawn) */
-	watch = from_faces && sky.map && light == sky.light;
+	/* (every stage this frame: no map made whole with this light (sky.light
+	-1 until one is, and again where a draw of one was not drawn), no
+	faces (here a change of light), or a cut) */
+	whole = !sky.map || light != sky.light || !from_faces || cut;
+	stage = whole ? 0 : sky.stage;
 	sky.map = sky_image(sky.map, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.other = sky_image(sky.other, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.work = sky_image(sky.work, XGPU_VULKAN_FORMAT_RGBA32F);
-	for (step = 0; watch && step < SKY_SAME_STEPS; step++)
-	{
-		sky.same[step] = sky_image_of(sky.same[step], XGPU_VULKAN_FORMAT_RGBA32F, sky_same_sides[step],
-			sky_same_sides[step]);
-		watch = sky.same[step] != NULL;
-	}
 	if (!sky.map || !sky.other || !sky.work)
 	{
 		xgpu_vulkan_fail("the sky map: its images cannot be made");
 		sky.light = -1;
 		return;
 	}
+	/* (a snapshot's stages watch SAME where there is a snapshot in the map
+	made with this light, and SAME's images are had) */
+	if (!whole && stage == 0)
+	{
+		sky.watching = 1;
+		for (step = 0; sky.watching && step < SKY_SAME_STEPS; step++)
+		{
+			sky.same[step] = sky_image_of(sky.same[step], XGPU_VULKAN_FORMAT_RGBA32F, sky_same_sides[step],
+				sky_same_sides[step]);
+			sky.watching = sky.same[step] != NULL;
+		}
+	}
 	/* (never the image the sets name while it is drawn into) */
 	xgpu_vulkan_lt_sky_set(NULL);
-	if (from_faces)
+	/* (this frame's radiance: before LOW reads it, after TABLE, which
+	copies its snapshot's over it) */
+	if (from_faces && (whole || stage < SKY_STAGES - 1))
+		drawn = sky_radiance(light);
+	if (whole)
 	{
-		/* (level 0 from the faces into work; then whether any texel of it
-		differs from the map's, bit for bit: SAME's steps to one texel) */
-		drawn = sky_draw(&sky.pass, SKY_DRAW_MAP, light, sky.atlas, sky.work);
-		for (step = 0; drawn && watch && step < SKY_SAME_STEPS; step++)
-			drawn = sky_draw_with(&sky.pass, SKY_DRAW_SAME, light, step ? sky.same[step - 1] : sky.work,
-				step ? NULL : sky.map, step, 0, sky.same[step]);
-		drawn = drawn && sky_tables(light, sky.work, watch ? sky.same[SKY_SAME_STEPS - 1] : NULL);
+		for (stage = 0; drawn && stage < SKY_STAGES; stage++)
+			drawn = sky_stage(stage, light, 0);
+		sky.stage = 0;
 	}
 	else
-		drawn = sky_tables(light, sky.map, NULL);
+	{
+		/* (a snapshot: whether this frame's level 0 differs from the
+		map's snapshot's, kept in work, bit for bit: SAME's steps to one
+		texel) */
+		for (step = 0; drawn && stage == 0 && sky.watching && step < SKY_SAME_STEPS; step++)
+			drawn = sky_draw_with(&sky.pass, SKY_DRAW_SAME, light, step ? sky.same[step - 1] : sky.map,
+				step ? NULL : sky.work, step, 0, sky.same[step]);
+		drawn = drawn && sky_stage(stage, light, sky.watching);
+		if (drawn && stage == SKY_STAGES - 1)
+			drawn = sky_radiance(light);
+		sky.stage = (stage + 1) % SKY_STAGES;
+	}
 	if (!drawn)
 	{
 		/* (a draw not drawn: the map is no longer one whole map, made
@@ -332,6 +391,7 @@ void xgpu_vulkan_lt_sky_prepare(void)
 	if (sky_shaders())
 	{
 		(void)xgpu_vulkan_pipeline_prepare(&sky.pass);
+		(void)xgpu_vulkan_pipeline_prepare(&sky.radiance);
 		(void)xgpu_vulkan_pipeline_prepare(&sky.copy);
 	}
 }

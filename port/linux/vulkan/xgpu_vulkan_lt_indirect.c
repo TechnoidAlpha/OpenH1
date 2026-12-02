@@ -212,6 +212,14 @@ static struct
 	/* the workbench's checkpoint: the kept half holds the cache as it was
 	(cache_kept), a copy into it or back asked for the next draw */
 	int cache_kept, cache_keep, cache_put;
+	/* the open-air clipmap (indirect_air, lt/indirect_cache.glsl's
+	cache_air): its stamp (a frame's, never one used before: never started
+	again, not by a reload nor a checkpoint put back; 0 none), its buffer's
+	making and bytes, the making its stamps were last cleared in (its words
+	undefined till then), whether this frame's resolve wrote it */
+	uint32_t air_stamp;
+	uint64_t air_made, air_bytes, air_cleared;
+	int air_drawn;
 	unsigned long frames;
 	/* this frame's bounce's phase, and whether it was drawn (the fold's) */
 	int phase, bounced;
@@ -921,6 +929,103 @@ static void indirect_parameters(const struct xgpu_vulkan_lt_indirect_frame *fram
 	}
 }
 
+/* ray_lift's least (lt/e1.frag's ray_lift: 0.004 + 1.5 pixel_wide, so no
+cache cell is finer than its level, floor(log2 0.004)) */
+#define INDIRECT_AIR_LIFT 0.004f
+/* a clipmap cell's bytes: its stamp and its 8 words (lt/indirect_cache.glsl's
+cache_air_cells) */
+#define INDIRECT_AIR_CELL_BYTES 36u
+
+/* a triangle's solid angle seen from the origin, its corners' unit
+directions (lt/indirect_cache.glsl's triangle_solid_angle) */
+static float indirect_solid_angle(const float a[3], const float b[3], const float c[3])
+{
+	float bc[3] = { b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0] };
+	float numerator = fabsf(a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2]);
+	float denominator = 1.0f + (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) + (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]) +
+		(b[0] * c[0] + b[1] * c[1] + b[2] * c[2]);
+
+	return 2.0f * atan2f(numerator, denominator);
+}
+
+/* the open-air clipmap's frame (lt/indirect_cache.glsl's note above
+cache_hash): its shape from the view (the open-air cells' angle a,
+cache_volume_angle's: a cascade 2 ceil(2 / a + 1.5) + 1 cells a side, the
+cascades from ray_lift's least level to the far clip's corner ray's plus
+one), its buffer made where the cache is cleared this frame (clearing: its
+clear draw clears the clipmap's stamps too) as large as that shape needs,
+never larger than the radiance cache's own buffer (the copy of the
+open-air entries never outgrows what it copies; where it has no room for
+every cascade, the lowest are read from the hash, as before: the same
+answer). Into parameters[2]'s y (the stamp: 0 where no buffer), z (the side
+| the cascades << 16: 0 none) and w (the lowest cascade's level) */
+static void indirect_air(const struct xgpu_vulkan_lt_indirect_frame *frame, float parameters[4][4], int clearing)
+{
+	const float (*camera)[4] = (const float (*)[4])frame->pass->camera;
+	float corners[4][3], longest = 0.0f, omega, near, far, angle;
+	uint32_t stamp = 0, shape = 0;
+	int32_t lowest = 0;
+	uint64_t size = 0;
+	int k, axis;
+
+	for (k = 0; k < 4; k++)
+	{
+		float length = 0.0f;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			corners[k][axis] = camera[1][axis] + camera[2][axis] * ((k & 1) ? 1.0f : -1.0f) +
+				camera[3][axis] * ((k & 2) ? 1.0f : -1.0f);
+			length += corners[k][axis] * corners[k][axis];
+		}
+		length = sqrtf(length);
+		if (length > longest)
+			longest = length;
+		for (axis = 0; axis < 3; axis++)
+			corners[k][axis] = length > 0.0f ? corners[k][axis] / length : 0.0f;
+	}
+	omega = indirect_solid_angle(corners[0], corners[1], corners[3]) +
+		indirect_solid_angle(corners[0], corners[3], corners[2]);
+	near = fmaxf(camera[0][3], 1.0e-4f);
+	far = fmaxf(camera[1][3], 2.0f * near);
+	angle = cbrtf(omega * logf(far / near) / (float)(INDIRECT_CACHE_PATH_SIDE * INDIRECT_CACHE_PATH_SIDE));
+	if (angle > 0.0f && isfinite(angle) && isfinite(longest) && 2.0f / angle + 1.5f < 32767.0f)
+	{
+		uint64_t side = 2u * (uint64_t)ceilf(2.0f / angle + 1.5f) + 1u, cube = side * side * side;
+		int32_t least = (int32_t)floorf(log2f(INDIRECT_AIR_LIFT)), highest;
+		uint64_t levels, room = (INDIRECT_CACHE_BYTES / INDIRECT_AIR_CELL_BYTES) & ~(uint64_t)7u, cells, cascades;
+
+		highest = (int32_t)floorf(log2f(fmaxf(far * longest * angle, INDIRECT_AIR_LIFT))) + 1;
+		levels = (uint64_t)(highest - least + 1);
+		cells = (levels * cube + 7u) & ~(uint64_t)7u;
+		if (cells > room)
+			cells = room;
+		/* (made where the cache is cleared: its clear clears the stamps; else
+		the one had, its making checked: made again, it waits for a clear) */
+		if (clearing || indirect.air_bytes)
+			indirect.air_made = xgpu_vulkan_rt_cache_air(clearing && cells * INDIRECT_AIR_CELL_BYTES >
+				indirect.air_bytes ? cells * INDIRECT_AIR_CELL_BYTES : indirect.air_bytes, &size);
+		indirect.air_bytes = indirect.air_made ? size : 0;
+		cascades = indirect.air_bytes / INDIRECT_AIR_CELL_BYTES / cube;
+		if (cascades > levels)
+			cascades = levels;
+		if (indirect.air_made)
+		{
+			if (++indirect.air_stamp == 0u)
+				indirect.air_stamp = 1u;
+			stamp = indirect.air_stamp;
+			if (cascades)
+			{
+				shape = (uint32_t)side | (uint32_t)cascades << 16;
+				lowest = highest - (int32_t)cascades + 1;
+			}
+		}
+	}
+	memcpy(&parameters[2][1], &stamp, sizeof(stamp));
+	memcpy(&parameters[2][2], &shape, sizeof(shape));
+	memcpy(&parameters[2][3], &lowest, sizeof(lowest));
+}
+
 /* the next of the cache's draws' targets, in turn: no two of its draws in
 a row draw into one target, which would make them one pass, with no barrier
 between their writes to the buffer */
@@ -1108,8 +1213,11 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 		indirect.cache_put = 0;
 		if (reset || !indirect.cache_valid)
 		{
-			indirect_pass(indirect_cache_target(), buckets, frame,
-				indirect_draw_flags(INDIRECT_DRAW_CACHE_CLEAR, shape, NULL, NULL), frame->cap, textures, parameters);
+			/* (the open-air clipmap's stamps with it: indirect_air) */
+			if (indirect_pass(indirect_cache_target(), buckets, frame,
+				indirect_draw_flags(INDIRECT_DRAW_CACHE_CLEAR, shape, NULL, NULL), frame->cap, textures, parameters) &&
+				indirect.air_made)
+				indirect.air_cleared = indirect.air_made;
 			indirect.cache_valid = 1;
 		}
 		if (indirect.cache_keep)
@@ -1132,7 +1240,7 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 				indirect_draw_flags(INDIRECT_DRAW_CACHE_UPDATE, shape, NULL, NULL) | materials, frame->cap, update,
 				parameters);
 		}
-		indirect_pass(indirect_cache_target(), buckets, frame,
+		indirect.air_drawn = indirect_pass(indirect_cache_target(), buckets, frame,
 			indirect_draw_flags(INDIRECT_DRAW_CACHE_RESOLVE, shape, NULL, NULL), frame->cap, textures, parameters);
 	}
 	return 1;
@@ -1458,9 +1566,18 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	indirect_parameters(frame, parameters);
 	indirect.phase = (int)(indirect.frames & 3);
 	xgpu_vulkan_pass_owner("LIGHT TRANSPORT");
-	/* 0: the radiance cache's frame (this frame's, which the hits read) */
+	/* 0: the radiance cache's frame (this frame's, which the hits read),
+	its open-air clipmap's shape before it (the resolve writes it) */
+	indirect.air_drawn = 0;
+	if (indirect.cache && shape.cache)
+		indirect_air(frame, parameters, reset || !indirect.cache_valid);
 	if (indirect.cache && !indirect_cache_frame(frame, &shape, reset, parameters))
 		indirect.cache_valid = 0;
+	/* (the clipmap read by the draws after only where this frame's resolve
+	wrote it into a buffer whose stamps were cleared: else every lookup the
+	hash's, as before) */
+	if (!indirect.air_drawn || !indirect.air_made || indirect.air_cleared != indirect.air_made)
+		memset(&parameters[2][2], 0, sizeof(float));
 	/* (the light tree's: built and refit) */
 	indirect_light_tree(frame, &shape, parameters);
 	/* 1, 2: the bounce and the reflections' rays */

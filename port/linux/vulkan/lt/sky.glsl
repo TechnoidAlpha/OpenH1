@@ -17,13 +17,22 @@
 //   sky_mean()             the mean radiance over the sphere (the open air's e0, the fog's reference light)
 // Where the sky is no light (HALO_LT_SKY_LIGHT=0, comparing; HALO_LT_KIND_OFF's dome, the workbench's terms) the
 // pyramid's top and the harmonics are zeros (sky_lit false): the map is then what a ray sees alone.
+// Two ages in one map (xgpu_vulkan_lt_sky.c): level 0's rgb is this frame's sky (sky_radiance); everything else (level
+// 0's luminance, the pyramid, the harmonics and the alias tables) is one snapshot's, made again over the frames after
+// it (lt/sky.frag's stages) and replaced whole. sky_sample, its pdf and sky_pdf read only the snapshot's, so a drawn
+// direction's pdf is the density it was drawn by, whichever snapshot it is: f / pdf, with f this frame's radiance,
+// stays an unbiased estimate (the snapshot only steers where samples go). Where the snapshot's luminance is 0 but
+// this frame's sky is not, sky_pdf is 0 there and the balance heuristic gives that direction wholly to the cosine
+// ray (sky_cosine_share 1), whose density covers every direction a surface faces: still unbiased. The harmonics
+// (sky_irradiance) and the mean (sky_mean) are the snapshot's sky, a few frames behind.
 #ifndef LT_SKY_GLSL
 #define LT_SKY_GLSL
 
 #define SKY_PI 3.14159265358979323846
 #define SKY_SIZE 512
 #define SKY_LEVELS 9
-// (the harmonics' nine: row SKY_SH_ROW from x SKY_SIZE, below the pyramid's levels, which reach y SKY_SIZE / 2)
+// (the harmonics' nine: row SKY_SH_ROW from x SKY_SIZE, below the pyramid's levels, which reach y SKY_SIZE / 2; the
+// first's a whether the sky is a light, sky_light_on)
 #define SKY_SH_ROW (SKY_SIZE - 1)
 // (the alias tables' blocks: level SKY_TABLE_LEVEL's texels, SKY_BLOCK x SKY_BLOCK texels of level 0 each,
 // SKY_BLOCKS x SKY_BLOCKS of them)
@@ -143,11 +152,18 @@ bool sky_lit()
     return sky_made() && sky_level(SKY_LEVELS, ivec2(0)) > 0.0;
 }
 
+// whether the sky is a light at all (lt/sky.frag's HIGH: the first harmonic's a), black or not: its radiance this
+// frame's even where the tables' snapshot was black (sky_lit false)
+bool sky_light_on()
+{
+    return sky_made() && texelFetch(sky_map, ivec2(SKY_SIZE, SKY_SH_ROW), 0).a > 0.0;
+}
+
 // the sky's light along d (what a bounce's or the cache's ray that leaves the scene brings): sky_radiance where the
 // sky is a light, else none
 vec3 sky_light(vec3 d)
 {
-    return sky_lit() ? sky_radiance(d) : vec3(0.0);
+    return sky_light_on() ? sky_radiance(d) : vec3(0.0);
 }
 
 // the density over solid angle of a direction in a texel of luminance leaf, the map's mean luminance root (the top

@@ -3780,8 +3780,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		return 1;
 	}
 	/* (the visible sky's map, from its draws this frame: before every
-	kernel that reads it) */
-	xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light);
+	kernel that reads it; its tables made whole at a cut, the history begun
+	again as below) */
+	xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light,
+		!lt.previous_valid || pass->history[0] == 0.0f);
 	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)
