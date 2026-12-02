@@ -1,25 +1,29 @@
 // The sky map (xgpu_vulkan_lt_sky.c, lt/sky.glsl): the sky the game draws (render_sky.c's model, its draws drawn again
 // into a cube's six faces about the camera, side by side 3 x 2: xgpu_vulkan_stream.c's sky_capture) made into the
 // map the pass reads: an equal-area octahedral map of its radiance, the pyramid of its luminance, the alias tables
-// that sample it and the second-order spherical harmonics of its radiance. Four draws, each into the whole of its
-// target, each reading the one before's:
-//   MAP     (the faces) -> level 0: each texel the mean of SUB x SUB directions over it of the faces' colour, decoded
-//           from Halo's gamma (its framebuffer's 1 / 2.2, as the pass reads every picture: the light a white surface
-//           shows, the units of the lightmap's pages and of the sky tag's lights, #1559)
-//   LOW     (level 0)  -> level 0 again, and levels 1 to 4, each texel the mean of its block of level 0
+// that sample it and the second-order spherical harmonics of its radiance. Four draws, each reading the one before's:
+//   MAP     (the faces) -> level 0's radiance (rgb; the host's pipeline writes no alpha, and nothing outside level 0
+//           is drawn): each texel the mean of SUB x SUB directions over it of the faces' colour, decoded from Halo's
+//           gamma (its framebuffer's 1 / 2.2, as the pass reads every picture: the light a white surface shows, the
+//           units of the lightmap's pages and of the sky tag's lights, #1559). Every frame the sky is drawn, into the
+//           map itself: what a direction returns is always this frame's sky
+//   LOW     (the map's level 0 radiance) -> level 0 again with its luminance, and levels 1 to 4, each texel the mean
+//           of its block of level 0 (the tables' snapshot of the sky: everything after is made from it)
 //   HIGH    (LOW's)    -> LOW's again, levels 5 to SKY_LEVELS from level 4, the harmonics from level 4, and below
 //           the map each texel's sweep sums in its block (leaf_sums)
 //   TABLE   (HIGH's)   -> HIGH's above the map; below it the alias tables (lt/sky.glsl's sky_leaf_entry and
 //           sky_block_entry), from the sums
-// Everything LOW, HIGH and TABLE make is a function of level 0 and whether the sky is a light, so where MAP's level 0
-// is, bit for bit, the level 0 of the map made before (with the same light) the map made before is the map they would
-// make: SAME (MAP's and the map's level 0, then its own reductions) tells whether any texel differs, into a single
-// texel, and LOW, HIGH and TABLE, where told to watch it (control.w), draw nothing (their targets keep what they hold)
-// where it says none did (xgpu_vulkan_lt_sky.c's sky_frame)
+// LOW, HIGH and TABLE (the tables' stages) run one a frame (xgpu_vulkan_lt_sky.c), each from the one before's image,
+// so the map's tables (everything but level 0's rgb) are one snapshot's, made whole by TABLE at once.
+// Everything LOW, HIGH and TABLE make is a function of the snapshot's level 0 and whether the sky is a light, so where
+// this frame's level 0 is, bit for bit, the snapshot the map's tables were made from (with the same light) they are
+// the tables the stages would make: SAME (the map's level 0, this frame's radiance with the tables' luminance, and the
+// snapshot's, kept in the work image) tells whether any texel differs, into a single texel, and LOW, HIGH and TABLE,
+// where told to watch it (control.w), draw nothing (their targets keep what they hold) where it says none did
 // The layout (lt/sky.glsl's): level 0 at x 0 to SKY_SIZE - 1, level k at x 2 SKY_SIZE - 2 (SKY_SIZE >> k), y 0; rgb
-// the mean radiance, a its luminance; the harmonics' nine at y SKY_SH_ROW, x SKY_SIZE + i; the alias tables in rows
-// SKY_SIZE on. Where the sky is no light (control.y 0) HIGH leaves the top level and the harmonics zeros (lt/sky.glsl's
-// sky_lit false), and HIGH and TABLE the rows below the map.
+// the mean radiance, a its luminance; the harmonics' nine at y SKY_SH_ROW, x SKY_SIZE + i (the first's a 1 where the
+// sky is a light); the alias tables in rows SKY_SIZE on. Where the sky is no light (control.y 0) HIGH leaves the top
+// level and the harmonics zeros (lt/sky.glsl's sky_lit false), and HIGH and TABLE the rows below the map.
 //
 // The alias tables (lt/sky.glsl's sky_sample: a block of level SKY_TABLE_LEVEL by the blocks' table, then a texel
 // in it by the block's), each the exact distribution of its n weights v_i, by Walker's alias method in the order of
@@ -43,15 +47,16 @@
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
-    // x the draw (SKY_DRAW_*), y whether the sky is a light, z SAME's step (0 the two level 0s, else its own last
-    // step's), w whether LOW, HIGH and TABLE watch SAME's texel (second's (0, 0)): nothing drawn where it is 0
+    // x the draw (SKY_DRAW_*), y whether the sky is a light, z SAME's step (0 the two level 0s: the map's and the
+    // snapshot's, else its own last step's), w whether LOW, HIGH and TABLE watch SAME's texel (second's (0, 0)):
+    // nothing drawn where it is 0
     ivec4 control;
     // each face's right, up and forward in the world (xgpu_vulkan_stream.c's sky_face_views)
     vec4 basis[6][3];
 } pass;
 
 layout(set = 1, binding = 0) uniform sampler2D source;
-// (SAME's first step: the map made before, its level 0; LOW, HIGH and TABLE watching: SAME's texel)
+// (SAME's first step: the tables' snapshot, its level 0; LOW, HIGH and TABLE watching: SAME's texel)
 layout(set = 1, binding = 1) uniform sampler2D second;
 
 layout(location = 0) out vec4 result;
@@ -85,13 +90,25 @@ vec3 face_colour(vec3 d)
     return pow(max(colour, vec3(0.0)), vec3(2.2));
 }
 
-// the mean of a block of level `from` (side texels of it a side), at its texel `corner`
+// LOW: level 0's texel t of the map, its radiance (MAP's, this frame's) and that radiance's luminance (the map's own
+// alpha is its tables' snapshot's: MAP writes rgb alone). One expression, so the snapshot's level 0 and the means of
+// it agree
+vec4 radiance_texel(ivec2 t)
+{
+    vec3 c = texelFetch(source, t, 0).rgb;
+    precise float l = sky_luminance(c);
+    return vec4(c, l);
+}
+
+// the mean of a block of level `from` (side texels of it a side), at its texel `corner` (level 0's: LOW's, from the
+// radiance)
 vec4 level_mean(int from, ivec2 corner, int side)
 {
     vec4 sum = vec4(0.0);
     for (int y = 0; y < side; y++)
         for (int x = 0; x < side; x++)
-            sum += texelFetch(source, sky_level_texel(from, corner + ivec2(x, y)), 0);
+            sum += from == 0 ? radiance_texel(corner + ivec2(x, y)) :
+                texelFetch(source, sky_level_texel(from, corner + ivec2(x, y)), 0);
     return sum / float(side * side);
 }
 
@@ -295,6 +312,9 @@ void main()
         result = vec4(same_block(p));
         return;
     }
+    // (MAP: level 0's radiance alone, into the map; the rest of it, its tables, kept)
+    if (draw == SKY_DRAW_MAP && (p.x >= SKY_SIZE || p.y >= SKY_SIZE))
+        discard;
     // (watching SAME's texel: level 0 as the map's, so the map as it is)
     if (pass.control.w != 0 && texelFetch(second, ivec2(0), 0).x == 0.0)
         discard;
@@ -322,11 +342,6 @@ void main()
     }
     if (draw == SKY_DRAW_MAP)
     {
-        if (p.x >= SKY_SIZE)
-        {
-            result = vec4(0.0);
-            return;
-        }
         vec3 sum = vec3(0.0);
         for (int y = 0; y < SUB; y++)
             for (int x = 0; x < SUB; x++)
@@ -351,8 +366,9 @@ void main()
                 vec3 d = sky_direction((vec2(x, y) + 0.5) / float(side));
                 sum += texelFetch(source, sky_level_texel(SH_LEVEL, ivec2(x, y)), 0).rgb * sky_sh_basis(index, d);
             }
-        // (each texel's solid angle, the map being equal-area: 4 pi over the texels)
-        result = vec4(sum * (4.0 * SKY_PI / float(side * side)), 0.0);
+        // (each texel's solid angle, the map being equal-area: 4 pi over the texels; the first's a: the sky a light,
+        // lt/sky.glsl's sky_light_on)
+        result = vec4(sum * (4.0 * SKY_PI / float(side * side)), index == 0 ? 1.0 : 0.0);
         return;
     }
     ivec2 at;
@@ -364,7 +380,7 @@ void main()
     }
     if (level == 0 || (draw == SKY_DRAW_HIGH && level <= SH_LEVEL))
     {
-        result = texelFetch(source, p, 0);
+        result = level == 0 && draw == SKY_DRAW_LOW ? radiance_texel(p) : texelFetch(source, p, 0);
         return;
     }
     if (draw == SKY_DRAW_LOW)
