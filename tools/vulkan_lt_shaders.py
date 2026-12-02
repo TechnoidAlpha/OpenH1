@@ -96,6 +96,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
             ["LT_INDIRECT", "LT_PART_BOUNCE", "STORE_READ", "LT_RAYGEN", "LT_REORDER"]),
            ("lt_indirect_specular_store_raygen_spirv", "e1.frag",
             ["LT_INDIRECT", "LT_PART_SPECULAR", "STORE_READ", "LT_RAYGEN"]),
+           # (the ReSTIR GI combine where the store is on: the pixels its gather layer lights as the bounce wrote them,
+           # lt/indirect.glsl's STORE_COMBINE; off, e1_indirect.frag's, as before it)
+           ("lt_indirect_combine_store_spirv", "e1.frag", ["LT_INDIRECT", "STORE_COMBINE"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
@@ -177,7 +180,8 @@ def kernel_name(source: str, defines=()) -> str:
                 old = "_old" if "LT_HIT_OLD" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{old}{stage}")
-        return source.replace(".frag", "_indirect.frag")
+        return source.replace(".frag", "_indirect_combine_store.frag" if "STORE_COMBINE" in defines else
+                              "_indirect.frag")
     if "LT_DI" in defines:
         store = "_store" if "STORE_DIRECT" in defines else ""
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):

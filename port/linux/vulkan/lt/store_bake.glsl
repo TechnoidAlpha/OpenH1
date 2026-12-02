@@ -55,6 +55,11 @@ void store_main(ivec2 texel)
             store.texels[STORE_TEXEL_QUADS * t + q] = vec4(0.0);
         return;
     }
+    if (mode == STORE_GATHER_CLEAR)
+    {
+        store.texels[STORE_TEXEL_QUADS * t + 4u] = store.texels[STORE_TEXEL_QUADS * t + 5u] = vec4(0.0);
+        return;
+    }
     if (mode == STORE_KEEP || mode == STORE_PUT)
     {
         uint from = mode == STORE_KEEP ? 0u : STORE_TEXEL_QUADS * texels, to = mode == STORE_KEEP ?
@@ -149,36 +154,46 @@ void store_main(ivec2 texel)
     // one_level): unbiased for their light alone, as the one estimate is for the sum)
     vec3 level = one_level, level_d = one_level_d;
     hit_kinds = HIT_ALL;
-    // (the gather: one cosine ray about the shaded normal; one under the flat triangle meets that triangle itself)
+    // (the gather: one cosine ray about the shaded normal; one under the flat triangle meets that triangle itself. Its
+    // light, the gather layer's sample too (lt/store.glsl), the sky's there by the cosine rays' share of it at the
+    // interpolated normal (lt/sky.glsl's sky_cosine_share, the balance heuristic against a pixel's own sky sample,
+    // lt/e1.frag's sky_direct, which the pixels the layer lights keep): their bounce is lt/indirect.glsl's
+    // store_bounce)
     vec3 d = cosine_direction(shaded, stratified(pixel, 3.0));
     bool back = false;
+    vec3 gathered = vec3(0.0);
     if (dot(d, flat_n) > 0.0)
     {
         Hit hit = trace(lifted + flat_n * store_lift, d, SUN_REACH, -1, false, RT_MASK_STRUCTURE,
             vec2(wide, lobe_spread(max(dot(d, shaded), 0.0) / 3.14159265, 1.0)));
         if (!hit.hit)
-            value += real_sky() ? hit.through * sky_light_along(d) : vec3(0.0);
+        {
+            vec3 sky = real_sky() ? hit.through * sky_light_along(d) : vec3(0.0);
+            value += sky;
+            gathered = sky * sky_cosine_share(shaded, d);
+        }
         else if (hit.stored == -2)
             back = true;
         else if (hit.attributes)
         {
-            vec3 e, dynamic, dynamic_lit;
-            bool held = store_read(hit, e);
-            if (!held && (pass.control.w & CACHE_ON) != 0)
-                e = cache_query_parts(hit.p, hit.n, dynamic, dynamic_lit, held);
-            value += held ? hit.through * hit.albedo * e : vec3(0.0);
+            gathered = store_still_light(hit);
+            value += gathered;
         }
     }
     one_mask_keep = 0xFFFFFFFFu;
     store_lift = -1.0;
     strata_frame = -1.0;
     if (any(isnan(value)) || any(isinf(value)) || any(isnan(level)) || any(isinf(level)) || any(isnan(level_d)) ||
-        any(isinf(level_d)))
+        any(isinf(level_d)) || any(isnan(gathered)) || any(isinf(gathered)))
         return;
     float lum = luminance_of(value);
     store.texels[STORE_TEXEL_QUADS * t] = sums + vec4(value, 1.0);
     store.texels[STORE_TEXEL_QUADS * t + 1u] = more + vec4(lum * lum, back ? 1.0 : 0.0, 0.0, 0.0);
     store.texels[STORE_TEXEL_QUADS * t + 2u] += vec4(level, 0.0);
     store.texels[STORE_TEXEL_QUADS * t + 3u] += vec4(level_d, 0.0);
+    // (a sample whose gather met the structure's back is a point inside the sealed level: no sample of the open side's
+    // bounce, so not counted in the gather layer, whose texel's light is the mean over its support's open part)
+    store.texels[STORE_TEXEL_QUADS * t + 4u] += vec4(gathered, back ? 0.0 : 1.0);
+    store.texels[STORE_TEXEL_QUADS * t + 5u] += vec4(luminance_of(gathered) * d, 0.0);
 }
 #endif

@@ -61,6 +61,11 @@
 #if defined(STORE_READ) || defined(LT_PART_STORE) || defined(STORE_PATHS)
 #define STORE_TAG
 #endif
+// (the bounce reading the light store (STORE_READ's): the structure's pixels' bounce from its gather layer,
+// store_bounce; the combine that reads what it writes, STORE_COMBINE's kernel)
+#if defined(STORE_READ) && defined(LT_PART_BOUNCE)
+#define STORE_BOUNCE
+#endif
 
 #include "indirect_cache.glsl"
 
@@ -901,6 +906,20 @@ vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out f
     return e + dynamic;
 }
 
+#ifdef STORE_TAG
+// the still world's light a hit of a ray through it alone sends back (the light store's gather, lt/store_bake.glsl,
+// and the store's pixels' bounce, store_bounce, alike): its albedo times the static light there, the store's where it
+// holds the hit, else the cache's static layers (the scenery that never moves, a triangle not yet sampled), else none
+vec3 store_still_light(Hit hit)
+{
+    vec3 e, dynamic, dynamic_lit;
+    bool held = store_read(hit, e);
+    if (!held && (pass.control.w & CACHE_ON) != 0)
+        e = cache_query_parts(hit.p, hit.n, dynamic, dynamic_lit, held);
+    return held ? hit.through * hit.albedo * e : vec3(0.0);
+}
+#endif
+
 // a traced hit's whole light from the radiance cache (the pass's units: the irradiance over pi its albedo reflects),
 // no light sampled there and no shadow ray (~/dev/rt2-speed-architecture.md: a secondary hit never samples the
 // lights; the cache's own update does, once a cell, lt/indirect_cache.glsl): its lit layers (every light, the narrow
@@ -1008,6 +1027,10 @@ uint block_hash(ivec2 block)
 // bounce_main's)
 float bounce_hit_distance = 0.0;
 
+#ifdef STORE_BOUNCE
+bool store_bounce(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner, out vec3 e);
+#endif
+
 vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool found)
 {
     int phase = int(pass.indirect[1].y);
@@ -1023,6 +1046,17 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     if (!found)
         return vec4(0.0);
     which--;
+#ifdef STORE_BOUNCE
+    // (the light store's pixels: their bounce its gather layer's and what can change, store_bounce; the block's)
+    {
+        vec3 stored;
+        if (store_bounce(pixel, p, n, shaded, owner, stored))
+        {
+            bounce_hit_distance = GUIDE_FAR;
+            return vec4(stored, 1.0 + float(block_hash(block)) + 1024.0 * float(which));
+        }
+    }
+#endif
     // (BOUNCE_FIRST rays where the history starts again, so its first frame is as good as a few: the suns' share's
     // rule, lt/e1.frag)
     // (lit live: the sky's bounce the most of the light in shade, BOUNCE_LIVE rays a frame, BOUNCE_LIVE_FIRST where
@@ -2389,6 +2423,96 @@ uint gi_hash(vec3 p, vec3 n)
     return lights_hash(cell_lights(p + n * 0.02));
 }
 
+#if defined(STORE_BOUNCE) || defined(STORE_COMBINE)
+// the reservoir's a of a pixel the light store's gather layer lights (store_bounce): rgb its bounce, w this mark; its
+// b 0, so a merge's gi_read takes it as no sample and no count (M 0)
+#define GI_STORE_MARK -1024.0
+#endif
+
+#ifdef STORE_BOUNCE
+// the light store's pixels' bounce (~/dev/rt2-live-bake-design.md section 3, milestone 2's indirect half): at a
+// structure pixel the store holds (lt/store.glsl's store_pixel), the bounce is its gather layer's, the still world's
+// light by every bounce of it (store_indirect, at the shaded normal), plus only what can change, each its own
+// estimator, no ReSTIR GI:
+// - the dynamic lights' bounce: the radiance cache's dynamic layer at the pixel (lt/indirect_cache.glsl: its
+//   entries there hold the light the update's paths from the view's pixels bring back of the dynamic lights, the
+//   flashlight and the objects' lamps, both their own light at the paths' hits and its bounces: the same samples the
+//   bounce's hits read there, cache_whole), no ray;
+// - the objects' difference: the layer is the light that reaches the pixel through the still world alone,
+//   integral of L_s f; the pixel's is through everything, integral of L f, so the bounce is the layer's plus
+//   integral of (L - L_s) f, D. One sample of D: one cosine ray about the shaded normal (the layer's own measure; the
+//   bounce's rule below the geometric one: none), through the objects alone first. Where it meets none and passes
+//   through none, L = L_s: D's sample is 0 for one ray against the objects. Otherwise one more through the still
+//   world alone: L_s is what it meets (store_still_light, the bake's own) or the sky by the cosine rays' share
+//   (the bake's), L the object's static light (the cache's static layers there, else the sky facing it, hit_cached's
+//   rule; its dynamic light is the cache's dynamic layer's above) or, past objects it only passes through, their
+//   transmittance times L_s; where the still world is nearer than the object, L = L_s. Exact in expectation for the
+//   object's own static light and for the still light it hides, whatever the store's error.
+// Light the dynamic lights send off an object stays in the dynamic layer (no double count: D takes the object's static
+// layers alone). Out: the bounce; false where the store holds none of the pixel (its ReSTIR GI as before)
+bool store_bounce(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner, out vec3 e)
+{
+    e = vec3(0.0);
+    uint triangle;
+    vec2 bary;
+    vec3 normal;
+    if (!store_pixel(pixel, texelFetch(inputs, pixel, 0), triangle, bary, normal) ||
+        !store_indirect(triangle, bary, normal, shaded, e))
+        return false;
+    if ((pass.control.w & CACHE_ON) != 0)
+    {
+        vec3 dynamic, dynamic_lit;
+        bool held;
+        cache_query_parts(p, n, dynamic, dynamic_lit, held);
+        e += dynamic;
+    }
+    vec3 d = cosine_direction(shaded, stratified(pixel, 5.0));
+    if (dot(d, n) <= 0.0)
+        return true;
+    bool live = real_sky();
+    vec3 origin = ray_origin(p, n);
+    vec2 cone = vec2(pixel_wide(p), lobe_spread(max(dot(d, shaded), 0.0) / RESTIR_PI, 1.0));
+    uint mask = pixel_mask(owner);
+    // (the two rays through one call: one copy of trace's code for the shader compiler)
+    Hit moved, still;
+    for (int k = 0; k < 2; k++)
+    {
+        Hit hit = trace(origin, d, live ? SUN_REACH : BOUNCE_REACH, int(owner), false,
+            k == 0 ? mask & ~RT_MASK_STRUCTURE : mask & RT_MASK_STRUCTURE, cone);
+        if (k == 0)
+        {
+            moved = hit;
+            if (!hit.hit && all(equal(hit.through, vec3(1.0))))
+                return true;
+        }
+        else
+            still = hit;
+    }
+    if (moved.hit && still.hit && still.t < moved.t)
+        return true;
+    vec3 l_still = !still.hit ? (live ? still.through * sky_light_along(d) * sky_cosine_share(n, d) : vec3(0.0)) :
+        still.attributes && still.stored != -2 ? store_still_light(still) : vec3(0.0);
+    vec3 l = moved.through * l_still;
+    if (moved.hit)
+    {
+        l = vec3(0.0);
+        if (moved.attributes)
+        {
+            vec3 dynamic, dynamic_lit;
+            bool held;
+            vec3 lit = cache_query_parts(moved.p, moved.n, dynamic, dynamic_lit, held);
+            if (!held && live)
+                lit = sky_light_facing(moved.shaded);
+            l = moved.through * moved.albedo * lit;
+        }
+    }
+    vec3 difference = l - l_still;
+    if (!any(isnan(difference)) && !any(isinf(difference)))
+        e += difference;
+    return true;
+}
+#endif
+
 // BOUNCE | RESTIR: the pixel's new sample, merged with its history. Out: the reservoir's a and b (b in the second
 // output); found false where the pixel has no surface
 vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
@@ -2398,6 +2522,14 @@ vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
     b = vec4(0.0);
     if (!surface_at(pixel, p, n, shaded, owner))
         return vec4(0.0);
+#ifdef STORE_BOUNCE
+    // (the light store's pixels: their bounce its gather layer's and what can change, marked, store_bounce)
+    {
+        vec3 stored;
+        if (store_bounce(pixel, p, n, shaded, owner, stored))
+            return vec4(stored, GI_STORE_MARK);
+    }
+#endif
     bool live = real_sky(), weapon = first_person(owner);
     int candidates = (pass.control.w & RESET) != 0 ? (live ? BOUNCE_LIVE_FIRST : BOUNCE_FIRST) / 4 : 1;
     vec3 origin = weapon ? pass.camera[0].xyz : ray_origin(p, n);
@@ -2472,6 +2604,14 @@ vec4 restir_bounce_main(ivec2 pixel, out vec4 b)
 // COMBINE | RESTIR: the pixel's reservoir merged with its neighbours', its estimate (rgb) and its sample's distance
 vec4 restir_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner)
 {
+#ifdef STORE_COMBINE
+    // (a pixel the light store lights: its bounce as the bounce pass wrote it, store_bounce)
+    {
+        vec4 a = texelFetch(reservoirs, pixel, 0);
+        if (a.w == GI_STORE_MARK)
+            return vec4(a.rgb, GUIDE_FAR);
+    }
+#endif
     GiReservoir c = gi_read(texelFetch(reservoirs, pixel, 0), texelFetch(light_table, pixel, 0));
     float distance;
     if (first_person(owner) || c.m <= 0.0)

@@ -1627,44 +1627,18 @@ void di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
 }
 
 #ifdef STORE_DIRECT
-// the light store's direct layer at a structure pixel (words.w 0: the pre-pass's receiver of the structure), its
-// shaded normal shaded, into e; false where the store holds none of it. Its triangle and barycentrics from one ray
-// along the eye's ray over the segment about the pixel's distance (lt/indirect.glsl's reflection_strength's segment,
-// its tolerance either side), the structure alone (RT_MASK_STRUCTURE), its front (the side the store's texels are of:
-// the interpolated normal toward the eye, as lt/indirect.glsl's trace has it); the normal the layer's facing is taken
-// at the triangle's interpolated normal there, the one its texels were lit for
+// the light store's direct layer at a structure pixel (its triangle and barycentrics: lt/store.glsl's store_pixel), its
+// shaded normal shaded, into e; false where the store holds none of it. The normal the layer's facing is taken at is
+// the triangle's interpolated normal there, the one its texels were lit for
 bool di_store_pixel(ivec2 pixel, uvec4 words, vec3 shaded, out vec3 e)
 {
     e = vec3(0.0);
-    uint store_mesh = table.words[STORE_HEADER + 1u];
-    if (words.w != 0u || table.words[STORE_HEADER] == 0u || store_mesh == 0u)
+    uint triangle;
+    vec2 b;
+    vec3 normal;
+    if (!store_pixel(pixel, words, triangle, b, normal))
         return false;
-    vec3 eye = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
-    float distance = uintBitsToFloat(words.z), tolerance = 0.02 * distance + 0.02;
-    float start = max(distance - tolerance, 0.0);
-    rayQueryEXT q;
-    RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, RT_MASK_STRUCTURE, eye + d * start, 0.0, d,
-        distance + tolerance - start))
-        if (alpha_passes(q, d, vec2(pixel_angle() * start, pixel_angle())))
-            rayQueryConfirmIntersectionEXT(q);
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return false;
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
-    if (mesh != store_mesh)
-        return false;
-    uint record = mesh << 2, attributes = table.words[record + 1u];
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
-    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
-    vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y), normal = vec3(0.0);
-    for (int corner = 0; corner < 3; corner++)
-        normal += w[corner] * unfold(unpackSnorm2x16(table.words[attributes +
-            table.words[table.words[record] + primitive * 3u + uint(corner)] * 6u + 2u]));
-    // (the structure's instance is at the world's own place, xgpu_vulkan_rt.c's rt_store_structure: its normals the
-    // world's)
-    if (!(dot(normal, d) < 0.0))
-        return false;
-    return store_direct(primitive, b, normalize(normal), shaded, e);
+    return store_direct(triangle, b, normal, shaded, e);
 }
 
 #ifdef LT_DI_LEVEL

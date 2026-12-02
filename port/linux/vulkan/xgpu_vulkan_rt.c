@@ -2005,11 +2005,12 @@ they come */
 xgpu_vulkan_rt_mesh_indexed): the triangles' table's word, the mesh, its
 triangles, its texels (lt/store.glsl's STORE_HEADER) */
 #define RT_STORE_HEADER (RT_HIT_MESH + 0u)
-/* a texel's bytes (four vec4s: its sums, its squares and back faces, its
-direct layer's light and direction: lt/store.glsl), and
+/* a texel's bytes (six vec4s: its sums, its squares and back faces, its
+direct layer's light and direction, its gather layer's light and moment:
+lt/store.glsl), and
 the most subdivisions a triangle's side takes (its table word's low 10
 bits; its first texel the 22 above, so 4M texels at most) */
-#define RT_STORE_TEXEL_BYTES 64u
+#define RT_STORE_TEXEL_BYTES 96u
 #define RT_STORE_MOST_R 1023u
 #define RT_STORE_MOST_TEXELS (1u << 22)
 /* (one world spacing, the lightmap's sizes not known) the most
