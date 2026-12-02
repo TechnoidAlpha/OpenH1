@@ -397,6 +397,7 @@ symbols in this file:
 #include "map_share.h" /* port: port/linux/game/map_share.c */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
+#include "step_frame_costs.h" /* port: port/linux/game/step_frame_costs.h */
 #ifdef HALO_PROFILE
 #include "profile_trace.h" /* port: port/linux/src/profile_trace.c */
 #endif
@@ -4219,20 +4220,19 @@ start sooner than one that runs the step (a step of 5 to 7 ms with 60 bots
 on a weak processor, left to the frame for want of a whole step's room, had
 the frame shown that much later). How long that work takes (nanoseconds:
 the step frame's own less its game_time_update's), the longest of late,
-each at most MAIN_STEP_FRAME_LONGEST_COST (a hitch is not the next's), and
+each at most STEP_FRAME_LONGEST_COST (a hitch is not the next's), and
 the margin over it. And the step frame starts as late as it can and still
 end by the frame's time, never before the step falls due: its whole cost
-(the longest of late, at most MAIN_STEP_FRAME_LONGEST_WHOLE) and the margin
+(that work and the step's own time, each the longest of late:
+step_frame_costs.h) and the margin
 before it, so that the step's input is read as late as the frame's would
 be, and no later than the frame would have read it */
-#define MAIN_STEP_FRAME_FIRST_COST 1500000ULL
-#define MAIN_STEP_FRAME_LONGEST_COST 4000000ULL
-#define MAIN_STEP_FRAME_LONGEST_WHOLE 10000000ULL
-#define MAIN_STEP_FRAME_MARGIN 300000ULL
+/* (port/linux/game/step_frame_costs.h: the whole cost is the work beside
+the step and the step's own time, learned from every frame that runs a
+step, so that the wake's window, the step's time, is never empty) */
 static boolean main_frame_waiting;
-static unsigned long long main_step_frame_cost = MAIN_STEP_FRAME_FIRST_COST;
-static unsigned long long main_step_frame_whole = MAIN_STEP_FRAME_FIRST_COST;
-/* (a frame woken for a step) its game_time_update's time, nanoseconds */
+static struct step_frame_costs main_step_frame_costs = STEP_FRAME_COSTS_INITIAL;
+/* (a frame that ran a step) its game_time_update's time, nanoseconds */
 static unsigned long long main_step_frame_step;
 
 /* port: display.step_in_wait (port_config.c): a step that falls due in a
@@ -4325,15 +4325,14 @@ static int main_frame_step_lead(
 		return FALSE;
 	/* (the cost of late, let go of slowly, here too: with vsync no frames'
 	limit asks main_frame_step_due; where both wait, twice as fast) */
-	main_step_frame_cost -= main_step_frame_cost / 256;
-	main_step_frame_whole -= main_step_frame_whole / 256;
+	step_frame_costs_decay(&main_step_frame_costs);
 	if (!main_frame_step_left(&nanoseconds))
 		return FALSE;
 	/* (a second either way at most: steps come 30 to 120 a second) */
 	nanoseconds = MAX(MIN(nanoseconds, 1000000000LL), -1000000000LL);
 	*left = (int)(nanoseconds / 1000);
-	*whole = (unsigned int)((main_step_frame_whole + MAIN_STEP_FRAME_MARGIN) / 1000ULL);
-	*cost = (unsigned int)((main_step_frame_cost + MAIN_STEP_FRAME_MARGIN) / 1000ULL);
+	*whole = (unsigned int)(step_frame_costs_whole(&main_step_frame_costs) / 1000ULL);
+	*cost = (unsigned int)(step_frame_costs_beside(&main_step_frame_costs) / 1000ULL);
 	return TRUE;
 }
 
@@ -4346,14 +4345,12 @@ static unsigned long long main_frame_step_due(
 	long long left;
 
 	/* (the cost of late, let go of slowly) */
-	main_step_frame_cost -= main_step_frame_cost / 256;
-	main_step_frame_whole -= main_step_frame_whole / 256;
+	step_frame_costs_decay(&main_step_frame_costs);
 	if (!main_frame_step_left(&left))
 		return 0;
 	/* (not before the frame's time less the step frame's whole cost) */
-	if (frame_due > now)
-		left = MAX(left, (long long)(frame_due - now) - (long long)(main_step_frame_whole + MAIN_STEP_FRAME_MARGIN));
-	return frame_step_wake(now, frame_due, left, main_step_frame_cost + MAIN_STEP_FRAME_MARGIN);
+	left = step_frame_costs_left(&main_step_frame_costs, now, frame_due, left);
+	return frame_step_wake(now, frame_due, left, step_frame_costs_beside(&main_step_frame_costs));
 }
 
 /* (a frame woken for a step, which drew nothing) the rest of the frame's
@@ -4362,13 +4359,8 @@ wait, a host reading its datagrams meanwhile as in a frame's present
 static void main_frame_wait_after_step(
 	unsigned long long began)
 {
-	unsigned long long cost = SDL_GetTicksNS() - began;
-
-	main_step_frame_whole = MAX(main_step_frame_whole, MIN(cost, MAIN_STEP_FRAME_LONGEST_WHOLE));
-	cost = cost > main_step_frame_step ? cost - main_step_frame_step : 0;
+	step_frame_costs_step_frame(&main_step_frame_costs, SDL_GetTicksNS() - began, main_step_frame_step);
 	main_step_frame_step = 0;
-	cost = MIN(cost, MAIN_STEP_FRAME_LONGEST_COST);
-	main_step_frame_cost = MAX(main_step_frame_cost, cost);
 	main_frame_waiting = TRUE;
 	network_receive_frame_presenting(TRUE);
 	network_receive_frame_wait_begin();
@@ -4793,13 +4785,24 @@ void main_loop(
 					profile_scope_exit(main_network_end_frame_section)
 
 					{
-						unsigned long long step_began = frame_for_step ? SDL_GetTicksNS() : 0;
+						/* port: (the step's own time, from every frame that runs one:
+						step_frame_costs.h) */
+						unsigned long long step_began = SDL_GetTicksNS();
+						long ticks_before = game_time_get();
+						short substep_before = sim_substep_next();
+						unsigned long long step_time;
 
 						profile_scope(main_game_time_update_section,
 							game_time_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);)
-						/* port: (the step frame's work beside its step: main_frame_wait_after_step) */
+						step_time = SDL_GetTicksNS() - step_began;
+
+						/* port: (a frame that ran a step, drawn or not: the step's
+						time. A step frame's time less it is its work beside the
+						step: main_frame_wait_after_step) */
+						if (game_time_get() != ticks_before || sim_substep_next() != substep_before)
+							step_frame_costs_step_ran(&main_step_frame_costs, step_time);
 						if (frame_for_step)
-							main_step_frame_step = SDL_GetTicksNS() - step_began;
+							main_step_frame_step = step_time;
 					}
 					frame_ticks = game_time_get_elapsed();
 
