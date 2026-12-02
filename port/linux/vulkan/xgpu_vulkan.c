@@ -62,6 +62,10 @@ options' gamma) first, where the setting is not 1.
 #define XGPU_HDR_REFERENCE
 #include "../src/xgpu_hdr.h"
 #include "../src/xgpu_stream.h"
+#include "xgpu.h"
+#include "xgpu_backend.h"
+#include "xgpu_shader.h"
+#include "xgpu_spirv.h"
 
 #ifdef _WIN32
 /* (the 64-bit Windows host: Windows's loader, vulkan-1.dll) */
@@ -14698,6 +14702,11 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
 			!getenv("HALO_VULKAN_NO_SUBGROUPS");
 		vk.nvidia = properties12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+		/* (RADV's lowering of ray queries, Mesa 26.3.1 and its main:
+		radv_nir_lower_ray_queries.c's lower_rq_proceed reads the query's
+		initialize it freed; xgpu_vulkan.h's ray_query_proceed_first) */
+		vk.capabilities.ray_query_proceed_first = properties12.driverID == VK_DRIVER_ID_MESA_RADV;
+		xgpu_spirv_ray_query_proceed_first(vk.capabilities.ray_query_proceed_first);
 		/* (the problem report's GPU line: which of the GPUs listed was
 		chosen first, where the driver's long text cannot cut it off) */
 		if (vk.adapter_missing[0])

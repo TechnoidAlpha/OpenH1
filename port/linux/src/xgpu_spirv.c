@@ -3832,6 +3832,69 @@ static void selection_end(struct module *m, unsigned int merge)
 	label_at(m, merge);
 }
 
+/* rayQueryInitializeEXT(initialize[0], initialize[1..7]); while (rayQueryProceedEXT(initialize[0])) { (the caller's
+code) }: the loop begun, its body's block (body) next. The caller ends the body with a branch to next, labels next and
+branches from it to header, and labels merge.
+Where the driver is RADV (xgpu_spirv_ray_query_proceed_first), written with the proceed ahead of the initialize in
+the shader's order:
+    for (bool begun = false; ; begun = true) { if (begun) { if (!proceed) break; } else { initialize; continue; } ... }
+RADV (Mesa 26.3.1, still so in its main) reads a query's initialize after it has lowered and freed it, when it lowers
+the query's next proceed (src/amd/vulkan/nir/radv_nir_lower_ray_queries.c, lower_rq_proceed's vars->initialize), which
+crashed the pipeline compilers where that memory was reused; a proceed met ahead of every initialize of its query has
+none to read. Every other driver keeps the plain walk, word for word as before: NVIDIA's 4090 faults (Xid 13) on the
+reordered one. (lt/e1.frag's RAY_WALK, the light pass's kernels' RADV set, the same.) */
+static BOOL ray_query_proceed_first;
+
+void xgpu_spirv_ray_query_proceed_first(BOOL first)
+{
+	ray_query_proceed_first = first;
+}
+
+static void ray_walk_begin(struct module *m, struct words *locals, const unsigned int initialize[8], unsigned int header,
+	unsigned int condition, unsigned int body, unsigned int next, unsigned int merge)
+{
+	unsigned int begun, asked, start, operands[3], was_begun;
+
+	if (!ray_query_proceed_first)
+	{
+		op_void(m, OP_RAY_QUERY_INITIALIZE, 8, initialize);
+		branch(m, header);
+		label_at(m, header);
+		operands[0] = merge;
+		operands[1] = next;
+		operands[2] = 0;
+		op_void(m, OP_LOOP_MERGE, 3, operands);
+		branch(m, condition);
+		label_at(m, condition);
+		branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, initialize[0]), body, merge);
+		label_at(m, body);
+		return;
+	}
+	begun = local(m, locals, m->t_bool);
+	asked = id_new(m);
+	start = id_new(m);
+	store(m, begun, constant_bool(m, FALSE));
+	branch(m, header);
+	label_at(m, header);
+	operands[0] = merge;
+	operands[1] = next;
+	operands[2] = 0;
+	op_void(m, OP_LOOP_MERGE, 3, operands);
+	branch(m, condition);
+	label_at(m, condition);
+	/* (each value made ahead of the merge instruction: it must be its block's second to last) */
+	was_begun = load(m, m->t_bool, begun);
+	selection_merge(m, body);
+	branch_conditional(m, was_begun, asked, start);
+	label_at(m, asked);
+	branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, initialize[0]), body, merge);
+	label_at(m, start);
+	op_void(m, OP_RAY_QUERY_INITIALIZE, 8, initialize);
+	store(m, begun, constant_bool(m, TRUE));
+	branch(m, next);
+	label_at(m, body);
+}
+
 /* a box at p, as box_occlusion and world_proxy_box_fade both take it: its
 half extents (|v1.xyz|, |v2.xyz|, v2.w), p's offset from its centre, and p
 and n along its unit axes (v1.xyz and v2.xyz made unit, and their cross);
@@ -7815,17 +7878,7 @@ static unsigned int rt_reflection_texel(struct module *m, struct pixel_state *st
 	operands[5] = constant_float(m, 0.0f);
 	operands[6] = d;
 	operands[7] = ray_length;
-	op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
-	branch(m, header);
-	label_at(m, header);
-	operands[0] = merge;
-	operands[1] = next;
-	operands[2] = 0;
-	op_void(m, OP_LOOP_MERGE, 3, operands);
-	branch(m, condition);
-	label_at(m, condition);
-	branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, merge);
-	label_at(m, body);
+	ray_walk_begin(m, locals, operands, header, condition, body, next, merge);
 	/* (every owner's: a surface sees itself, the player too) */
 	structure = op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
 		candidate), constant_int(m, 0));
@@ -8042,19 +8095,9 @@ static unsigned int world_ao_traced_rays(struct module *m, struct pixel_state *s
 		operands[5] = constant_float(m, 0.0f);
 		operands[6] = d;
 		operands[7] = constant_float(m, XGPU_WORLD_AO_RAY_REACH);
-		op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
 		/* while (rayQueryProceedEXT(query)): each candidate (an object's: the
 		structure's is opaque) committed but the pixel's own */
-		branch(m, header);
-		label_at(m, header);
-		operands[0] = merge;
-		operands[1] = next;
-		operands[2] = 0;
-		op_void(m, OP_LOOP_MERGE, 3, operands);
-		branch(m, condition);
-		label_at(m, condition);
-		branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, merge);
-		label_at(m, body);
+		ray_walk_begin(m, &state->locals, operands, header, condition, body, next, merge);
 		index = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
 			constant_int(m, RAY_QUERY_CANDIDATE));
 		selection_begin(m, rt_candidate_commits(m, &state->locals, query, op2(m, OP_I_EQUAL, m->t_bool, index,
@@ -8716,17 +8759,7 @@ BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct
 		operands[5] = constant_float(&m, 0.0f);
 		operands[6] = d;
 		operands[7] = reach;
-		op_void(&m, OP_RAY_QUERY_INITIALIZE, 8, operands);
-		branch(&m, ray_header);
-		label_at(&m, ray_header);
-		operands[0] = ray_merge;
-		operands[1] = ray_next;
-		operands[2] = 0;
-		op_void(&m, OP_LOOP_MERGE, 3, operands);
-		branch(&m, ray_condition);
-		label_at(&m, ray_condition);
-		branch_conditional(&m, op1(&m, OP_RAY_QUERY_PROCEED, m.t_bool, query), ray_body, ray_merge);
-		label_at(&m, ray_body);
+		ray_walk_begin(&m, &locals, operands, ray_header, ray_condition, ray_body, ray_next, ray_merge);
 		candidate = uand(&m, op1(&m, OP_BITCAST, m.t_uint, op2(&m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX,
 			m.t_int, query, constant_int(&m, RAY_QUERY_CANDIDATE))), constant_uint(&m, 0xFFFFu));
 		mine = op2(&m, OP_LOGICAL_OR, m.t_bool, op2(&m, OP_I_EQUAL, m.t_bool, candidate, owner0),
@@ -8915,17 +8948,7 @@ static unsigned int light_shadows_rays(struct module *m, struct words *locals, s
 			operands[6] = ext1(m, GLSL_NORMALIZE, m->t_v3, to_point);
 			operands[7] = fmax_scalar(m, 1, fsub(m, 1, flength(m, to_point), constant_float(m, 0.05f)), 0.0f);
 		}
-		op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
-		branch(m, header);
-		label_at(m, header);
-		operands[0] = merge;
-		operands[1] = next;
-		operands[2] = 0;
-		op_void(m, OP_LOOP_MERGE, 3, operands);
-		branch(m, condition);
-		label_at(m, condition);
-		branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, merge);
-		label_at(m, body);
+		ray_walk_begin(m, locals, operands, header, condition, body, next, merge);
 		candidate = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
 			constant_int(m, RAY_QUERY_CANDIDATE));
 		/* (HALO_LIGHT_SHADOWS_VIEW=3, checking: no owner left out) */
@@ -9108,22 +9131,12 @@ static void flashlight_map_main(struct module *m, struct words *locals, struct w
 	operands[5] = constant_float(m, 0.02f);
 	operands[6] = d;
 	operands[7] = reach;
-	op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
 	header = id_new(m);
 	condition = id_new(m);
 	body = id_new(m);
 	next = id_new(m);
 	merge = id_new(m);
-	branch(m, header);
-	label_at(m, header);
-	operands[0] = merge;
-	operands[1] = next;
-	operands[2] = 0;
-	op_void(m, OP_LOOP_MERGE, 3, operands);
-	branch(m, condition);
-	label_at(m, condition);
-	branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, merge);
-	label_at(m, body);
+	ray_walk_begin(m, locals, operands, header, condition, body, next, merge);
 	candidate = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
 		constant_int(m, RAY_QUERY_CANDIDATE));
 	/* (HALO_FLASHLIGHT_SHADOW_VIEW=3, checking: no owner left out) */
@@ -9315,17 +9328,7 @@ static void rt_bounce_query(struct module *m, struct words *locals, struct rt_bo
 	operands[5] = constant_float(m, 0.0f);
 	operands[6] = d;
 	operands[7] = far;
-	op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
-	branch(m, header);
-	label_at(m, header);
-	operands[0] = merge;
-	operands[1] = next;
-	operands[2] = 0;
-	op_void(m, OP_LOOP_MERGE, 3, operands);
-	branch(m, condition);
-	label_at(m, condition);
-	branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, merge);
-	label_at(m, body);
+	ray_walk_begin(m, locals, operands, header, condition, body, next, merge);
 	candidate = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
 		constant_int(m, RAY_QUERY_CANDIDATE));
 	condition_id = objects ? op2(m, OP_I_NOT_EQUAL, m->t_bool, candidate, owner) : constant_bool(m, FALSE);
@@ -10017,17 +10020,7 @@ static void lt_forward_walk(struct module *m, struct words *locals, unsigned int
 	operands[5] = constant_float(m, 0.0f);
 	operands[6] = d;
 	operands[7] = t_max;
-	op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
-	branch(m, header);
-	label_at(m, header);
-	operands[0] = loop_merge;
-	operands[1] = next;
-	operands[2] = 0;
-	op_void(m, OP_LOOP_MERGE, 3, operands);
-	branch(m, condition);
-	label_at(m, condition);
-	branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, loop_merge);
-	label_at(m, body);
+	ray_walk_begin(m, locals, operands, header, condition, body, next, loop_merge);
 	custom = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query, candidate);
 	structure = op2(m, OP_I_EQUAL, m->t_bool, custom, constant_int(m, 0));
 	other = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_I_NOT_EQUAL, m->t_bool, custom, owner),

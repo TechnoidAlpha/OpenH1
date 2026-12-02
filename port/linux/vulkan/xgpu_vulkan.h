@@ -283,6 +283,12 @@ struct xgpu_vulkan_capabilities
 	without a format): the bounce's raygen kernel, xgpu_vulkan_trace;
 	unless HALO_VULKAN_NO_REORDER */
 	int ray_reorder;
+	/* the driver is RADV (VK_DRIVER_ID_MESA_RADV): ray queries' walks
+	written with the proceed ahead of the initialize, the light pass's
+	kernels' RADV set and xgpu_spirv.c's ray_walk_begin (RADV, Mesa 26.3.1
+	and its main: radv_nir_lower_ray_queries.c's lower_rq_proceed reads a
+	freed initialize otherwise) */
+	int ray_query_proceed_first;
 	/* display.output_depth: RGBA16 (unsigned normalized) targets drawn
 	into, blended, multisampled, sampled linearly and copied */
 	int deep_sdr;
