@@ -17008,6 +17008,9 @@ boolean pc_menu_event_function_invoke(
 			coop_join_dispose();
 			return TRUE;
 		}
+		/* (B on Choose Mission: out of MCC's open mod first) */
+		if (!strcmp(name, "port campaign missions back"))
+			return campaign_missions_back(widget, widget_deleted);
 		if (!strncmp(name, "port campaign ", 14))
 			return campaign_menu_event(widget, name + 14, controller);
 		if (!strcmp(name, "main menu quit game"))

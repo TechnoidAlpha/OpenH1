@@ -141,8 +141,8 @@
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
 	<widget name="main_menu/campaign/mission_screen" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="bitmaps/gradient" source="tools/port_settings.py campaign_files/_missions">
-		<on event="b" back="true"/>
-		<on event="back" back="true"/>
+		<on event="b" run="port campaign missions back"/>
+		<on event="back" run="port campaign missions back"/>
 		<on event="left" run="port campaign previous"/>
 		<on event="stick_left" run="port campaign previous"/>
 		<on event="right" run="port campaign next"/>
