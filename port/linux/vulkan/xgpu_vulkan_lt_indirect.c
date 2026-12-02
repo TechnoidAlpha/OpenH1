@@ -126,6 +126,11 @@ TREE_SCAN and TREE_GUIDE) */
 /* (each leaf's triangle evaluated once, before the materials' sums and
 the leaves read it: lt/light_tree.glsl's TREE_EMIT) */
 #define INDIRECT_TREE_EMIT 9u
+/* (each material's animated values as its leaves were made from them, after
+the leaves: lt/light_tree.glsl's TREE_KEEP; and with a draw's mode, every
+leaf made again, none kept: TREE_ALL) */
+#define INDIRECT_TREE_KEEP 10u
+#define INDIRECT_TREE_ALL 256u
 /* (the tree's header's words, a node's, the draws' texels a row:
 lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 #define INDIRECT_TREE_HEADER 64u
@@ -245,8 +250,12 @@ static struct
 	struct xgpu_vulkan_image *uint_stand_in;
 	/* the light tree (indirect_light_tree): its draws' targets in turn, the
 	emitters' list it was built from (its generation; 0 none), the kernels'
-	generation and the buffer's bytes it was built in */
+	generation and the buffer's bytes it was built in, the buffer's making
+	and the textures' stamp its leaves were made with, and whether a draw of
+	its last making was not drawn (every leaf made again at the next) */
 	struct xgpu_vulkan_image *tree_targets[2];
+	uint64_t tree_made;
+	int tree_redo;
 	/* (the visibility tests' rays' draws' targets, in turn: no two in a
 	row one pass, xgpu_vulkan_lt_indirect_rays) */
 	struct xgpu_vulkan_image *ray_targets[2];
@@ -807,7 +816,7 @@ static int indirect_inputs(const struct xgpu_vulkan_lt_indirect_frame *frame, in
 /* one of the kernel's draws over rectangle of into: its mode's flags (the
 direct light's shadow setting kept), the count's cap, its six textures (a
 NULL slot the light table's), the indirect's parameters */
-static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangle[4],
+static int indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangle[4],
 	const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap, struct xgpu_vulkan_image *const textures[6],
 	const float parameters[4][4])
 {
@@ -822,9 +831,9 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	described = indirect_pipeline(flags, xgpu_vulkan_image_description(into)->format);
 	draw.pipeline = xgpu_vulkan_pipeline_ready(&described);
 	if (!draw.pipeline)
-		return;
+		return 0;
 	if (!indirect_inputs(frame, flags, cap, textures, parameters, draw.textures, &draw.uniforms, control))
-		return;
+		return 0;
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -849,6 +858,7 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 	xgpu_vulkan_lt_work_note(&described, rectangle, control);
+	return 1;
 }
 
 /* the bounce's draw over rectangle of into (its flags' mode, BOUNCE), its
@@ -921,9 +931,10 @@ static struct xgpu_vulkan_image *indirect_cache_target(void)
 	return indirect.cache_targets[turn];
 }
 
-/* one of the light tree's draws (lt/light_tree.glsl): mode, the codes'
-half it reads, a sort's step, over items texels (TREE_WIDTH a row) */
-static void indirect_tree_pass(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
+/* one of the light tree's draws (lt/light_tree.glsl): mode (with
+INDIRECT_TREE_ALL or not), the codes' half it reads, a sort's step, over
+items texels (TREE_WIDTH a row). Whether it was drawn (none to draw is) */
+static int indirect_tree_pass(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	const float parameters[4][4], uint32_t mode, uint32_t half, uint32_t list, uint32_t padded, uint32_t step,
 	uint32_t items)
 {
@@ -933,7 +944,7 @@ static void indirect_tree_pass(const struct xgpu_vulkan_lt_indirect_frame *frame
 	int32_t rectangle[4];
 
 	if (!items)
-		return;
+		return 1;
 	memcpy(given, parameters, sizeof(given));
 	words[0] = mode | half << 4;
 	words[1] = list;
@@ -944,21 +955,39 @@ static void indirect_tree_pass(const struct xgpu_vulkan_lt_indirect_frame *frame
 	rectangle[2] = (int32_t)(items < INDIRECT_TREE_WIDTH ? items : INDIRECT_TREE_WIDTH);
 	rectangle[3] = (int32_t)((items + INDIRECT_TREE_WIDTH - 1u) / INDIRECT_TREE_WIDTH);
 	indirect.tree_turn ^= 1;
-	indirect_pass(indirect.tree_targets[indirect.tree_turn], rectangle, frame,
+	return indirect_pass(indirect.tree_targets[indirect.tree_turn], rectangle, frame,
 		indirect_draw_flags(INDIRECT_DRAW_TREE, shape, NULL, NULL), frame->cap, textures, given);
 }
 
 /* the light tree's frame (lt/light_tree.glsl): built again where the
 level's emitters' list is new (its codes, their bitonic sort, the shape),
-then its leaves' power from their materials' emission and its refit, every
-frame (the materials' animation). Nothing where the device cannot store
-from its draws or the level has no emitter */
+then its leaves' power from their materials' emission and its refit, where
+their inputs changed (the materials' animation, an object's place). Nothing
+where the device cannot store from its draws or the level has no emitter.
+
+The leaves are made again only from inputs that changed, found exactly,
+never guessed: a leaf's power and radiance (TREE_EMIT, TREE_MATERIALS,
+TREE_LEAVES) are a function of the list (its generation: the structure's
+places, the meshes, the materials' evaluations), the hit sets' textures
+(their images' texels' stamps, xgpu_vulkan_rt_textures_same), its material's animated
+values this frame (its frame copy's 8 words) and, for an object's, its
+place, skinning and colours this frame. So a structure leaf whose material's
+animated values are the ones it was made from (lt/light_tree.glsl's
+tree_still, against TREE_KEEP's copy) keeps what it holds: the same
+evaluation of the same inputs, the same bits. Every leaf is made again
+(TREE_ALL) with a new list, buffer, kernels or textures, or after a making
+whose draws were not all drawn; an object's material's leaves every frame.
+The power table (TREE_SCAN, TREE_GUIDE) is made again whenever any leaf
+may have changed, and nothing at all where no input did
+(xgpu_vulkan_rt_emitters_still: no object in the list, no material's
+animated values changed) */
 static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	const float parameters[4][4])
 {
 	struct xgpu_vulkan_capabilities capabilities;
-	uint32_t list, count, generation, padded = 1, k, index;
-	uint64_t bytes;
+	uint32_t list, count, generation, padded = 1, k, index, all;
+	uint64_t bytes, made;
+	int head, textures, still, drawn = 1;
 
 	xgpu_vulkan_capabilities(&capabilities);
 	generation = xgpu_vulkan_rt_emitters(&list, &count);
@@ -967,11 +996,13 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	while (padded < count)
 		padded *= 2;
 	/* (the header, the codes' halves, the nodes, the material table, the
-	map from the list's emitters to their leaves, then the power table: its
-	sums' two halves and its guide, 16-byte aligned) */
+	map from the list's emitters to their leaves, the power table: its
+	sums' two halves and its guide, 16-byte aligned; then each material's
+	animated values its leaves were made from, TREE_KEEP's) */
 	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count +
-		XGPU_WORLD_RT_MATERIALS + count + 3u + 3u * (uint64_t)padded) * 4u;
-	if (!xgpu_vulkan_rt_light_tree(bytes))
+		XGPU_WORLD_RT_MATERIALS + count + 3u + 3u * (uint64_t)padded + 8u * (uint64_t)XGPU_WORLD_RT_MATERIALS) * 4u;
+	made = xgpu_vulkan_rt_light_tree(bytes);
+	if (!made)
 		return;
 	for (index = 0; index < 2; index++)
 	{
@@ -980,29 +1011,46 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		if (!indirect.tree_targets[index])
 			return;
 	}
+	if (!indirect_ready(indirect_draw_flags(INDIRECT_DRAW_TREE, shape, NULL, NULL), XGPU_VULKAN_FORMAT_RGBA16F))
+		return;
 	/* (a new list, kernels or buffer: its header again; leaf i is the
 	list's emitter i, so nothing is sorted or built) */
-	if (generation != indirect.tree_generation || indirect.tree_kernels != xgpu_vulkan_lt_kernels_generation() ||
-		bytes > indirect.tree_bytes)
+	head = generation != indirect.tree_generation || indirect.tree_kernels != xgpu_vulkan_lt_kernels_generation() ||
+		bytes > indirect.tree_bytes || made != indirect.tree_made;
+	/* (both asked every frame the tree gets here, each keeping what it
+	found: so a change either is drawn from now or leaves tree_redo) */
+	textures = xgpu_vulkan_rt_textures_same();
+	still = xgpu_vulkan_rt_emitters_still();
+	if (!head && !indirect.tree_redo && textures && still)
+		return;
+	all = head || indirect.tree_redo || !textures ? INDIRECT_TREE_ALL : 0u;
+	if (head)
 	{
-		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_HEAD, 0, list, padded, 0, count);
+		if (!indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_HEAD, 0, list, padded, 0, count))
+			return;
 		indirect.tree_generation = generation;
 		indirect.tree_kernels = xgpu_vulkan_lt_kernels_generation();
 		indirect.tree_bytes = bytes > indirect.tree_bytes ? bytes : indirect.tree_bytes;
+		indirect.tree_made = made;
 		host_logf(HOST_LOG_INFO, "vulkan: light transport: the light table made over %u emitters", count);
 	}
 	/* (each leaf's triangle evaluated, a texel each; then each shader's
 	normalization from them, then the leaves by it: at most a range a
-	material) */
-	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_EMIT, 0, list, padded, 0, count);
-	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_MATERIALS, 0, list, padded, 0,
+	material; each where its inputs changed, or all) */
+	drawn &= indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_EMIT | all, 0, list, padded, 0, count);
+	drawn &= indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_MATERIALS | all, 0, list, padded, 0,
 		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
-	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
+	drawn &= indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_LEAVES | all, 0, list, padded, 0, count);
 	/* (the leaves' power table the samples draw from: the scan's log2 P
 	steps, then the guide) */
 	for (k = 0; (2u << k) <= padded; k++)
-		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SCAN, 0, list, padded, k, padded);
-	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_GUIDE, 0, list, padded, 0, count);
+		drawn &= indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SCAN, 0, list, padded, k, padded);
+	drawn &= indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_GUIDE, 0, list, padded, 0, count);
+	/* (the animated values the leaves now hold, after every draw that
+	compares them) */
+	drawn &= indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_KEEP, 0, list, padded, 0,
+		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
+	indirect.tree_redo = !drawn;
 }
 
 /* the radiance cache's frame (lt/indirect_cache.glsl), before the bounce

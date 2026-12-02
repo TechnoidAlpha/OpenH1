@@ -1081,6 +1081,10 @@ struct xgpu_vulkan_image
 	by its images' addresses and numbers, so an image made where a
 	destroyed one was is never given the destroyed one's sets */
 	uint64_t number;
+	/* its texels' stamp (xgpu_vulkan_image_content): a number never given
+	before, new as it is made and at each write outside the passes (an
+	upload, its levels made, a copy into it) */
+	uint64_t content;
 	/* HALO_VULKAN_DISCARDS (the passes' stores chosen at the submission):
 	the last pass of the submission being recorded (pass_serial) that has
 	it as an attachment (its segment, plus one: 0 none), and which of the
@@ -1335,8 +1339,9 @@ static struct
 
 	/* memory blocks for images, by memory type */
 	struct block *blocks;
-	/* the last number given to an image */
-	uint64_t image_number;
+	/* the last number given to an image, and the last texels' stamp
+	(xgpu_vulkan_image_content) */
+	uint64_t image_number, image_contents;
 
 	/* the timeline: the next submission's number, the last done */
 	VkSemaphore timeline;
@@ -2839,6 +2844,7 @@ static void image_use(struct xgpu_vulkan_image *image)
 destination) */
 static void image_written(struct xgpu_vulkan_image *image)
 {
+	image->content = ++vk.image_contents;
 	if (vk.deferred)
 		image->writes++;
 	aside_image_written(image);
@@ -4721,6 +4727,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	if (!image)
 		return NULL;
 	image->number = ++vk.image_number;
+	image->content = ++vk.image_contents;
 	image->description = *description;
 	if (!image->description.levels)
 		image->description.levels = 1;
@@ -4969,6 +4976,11 @@ const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description(const 
 	return &image->description;
 }
 
+uint64_t xgpu_vulkan_image_content(const struct xgpu_vulkan_image *image)
+{
+	return image ? image->content : 0;
+}
+
 struct xgpu_vulkan_image *xgpu_vulkan_image_vertex_read(struct xgpu_vulkan_image *image)
 {
 	if (image)
@@ -5077,6 +5089,7 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 	{
 		image_first_use(image, 0, "an early upload");
 		image->writes++;
+		image->content = ++vk.image_contents;
 	}
 	else
 	{
