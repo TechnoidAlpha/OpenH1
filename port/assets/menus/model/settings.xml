@@ -969,12 +969,17 @@
 			<stop shown="0.9" value="0.9"/>
 			<stop shown="1" value="1"/>
 		</row>
+		<row key="frame_generation" kind="choice" setting="display.frame_generation" label="FRAME GENERATION" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="nvidia dlss" when="desktop+frame_generation_dlss+!vr">
+			<help>NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an Upscaler on; best at 60 frames a second or more.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="NVIDIA DLSS" value="dlss"/>
+		</row>
 		<row key="dynamic_resolution" kind="choice" setting="display.dynamic_resolution" label="DYNAMIC RESOLUTION" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop">
 			<help>Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_15" title="RAY TRACING"/>
+		<section key="section_16" title="RAY TRACING"/>
 		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries" enabled="!rt_lighting_on">
 			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
 			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>

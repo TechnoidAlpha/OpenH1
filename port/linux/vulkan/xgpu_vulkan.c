@@ -51,6 +51,7 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan_galaxy.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_pacing.h"
+#include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
 #include "host.h"
@@ -1612,6 +1613,8 @@ static struct
 	VkImage swapchain_images[8];
 	uint32_t swapchain_image_count;
 	VkSemaphore acquired[SLOTS], presentable[8];
+	/* the swapchain made with display.frame_generation's image more */
+	int framegen_images;
 	int swapchain_stale;
 	VkPresentModeKHR present_mode;
 	/* debug.vulkan_present_mode's, plus one (0: none asked, the interval's
@@ -9940,7 +9943,10 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	info.pCommandBuffers = buffers;
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
 	info.pSignalSemaphores = signals;
+	/* (one at a time with display.frame_generation's presenting thread) */
+	xgpu_vulkan_framegen_queue_lock();
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
+	xgpu_vulkan_framegen_queue_unlock();
 	vk.slot->ring_end = vk.ring_head;
 	vk.recording = 0;
 	vk.early_recording = 0;
@@ -10004,6 +10010,7 @@ static void swapchain_forget(void)
 
 	if (!vk.swapchain)
 		return;
+	(void)xgpu_vulkan_framegen_presented();
 	vkDeviceWaitIdle(vk.device);
 	for (index = 0; index < vk.swapchain_image_count; index++)
 	{
@@ -10715,6 +10722,11 @@ static int swapchain_make(void)
 	}
 	else if (!vk.paced && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR)
 		info.minImageCount = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
+	/* (display.frame_generation: one more, the drawn frame's, held for the
+	presenting thread while the next frame's generated one is acquired) */
+	vk.framegen_images = xgpu_vulkan_framegen_active();
+	if (vk.framegen_images)
+		info.minImageCount++;
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
 		info.minImageCount = capabilities.maxImageCount;
 	if (info.minImageCount > 8)
@@ -10740,6 +10752,7 @@ static int swapchain_make(void)
 		swapchain made from it must have it to itself, and the thread's
 		calls on it, display timing's, crashed gamescope's layer on the Steam
 		Deck as the new one was made) */
+		(void)xgpu_vulkan_framegen_presented();
 		xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 		vkDeviceWaitIdle(vk.device);
 		for (index = 0; index < vk.swapchain_image_count; index++)
@@ -10851,6 +10864,7 @@ void xgpu_vulkan_window_suspend(int suspended)
 		if (!vk.window_suspended && vk.surface_create)
 			host_logf(HOST_LOG_INFO, "vulkan: the app is in the background: the window's surface is let go of");
 		vk.window_suspended = 1;
+		(void)xgpu_vulkan_framegen_presented();
 		vkDeviceWaitIdle(vk.device);
 		surface_forget();
 		xgpu_vulkan_pipeline_cache_save();
@@ -11210,12 +11224,34 @@ static void present_rectangle(const struct xgpu_vulkan_image *image, int turns, 
 	rectangle_turned(turns, window_width, window_height, x, y, width, height);
 }
 
+/* (render thread) display.frame_generation's presenting thread's last
+present done, its result taken as one of this thread's would be */
+static void framegen_presented(void)
+{
+	VkResult result = xgpu_vulkan_framegen_presented();
+
+	if (result == VK_ERROR_SURFACE_LOST_KHR)
+		surface_lost("vkQueuePresentKHR");
+	else if (result == VK_ERROR_OUT_OF_DATE_KHR)
+		vk.swapchain_stale = 1;
+	else if (result != VK_SUBOPTIMAL_KHR)
+		check(result, "vkQueuePresentKHR");
+}
+
 /* the image shown in the window: letterboxed into a swapchain image
 (cleared black), then presented. 0 if nothing is presented: no surface (the
 app in the background, the window not back yet), a swapchain that cannot
-be made; the caller then submits the frame's work itself. */
-static uint64_t present(struct xgpu_vulkan_image *image, int frame)
+be made; the caller then submits the frame's work itself. how:
+PRESENT_LATER, the drawn frame after a generated one
+(display.frame_generation), its present left to the presenting thread,
+which makes it half a frame's interval after the generated one's
+(xgpu_vulkan_framegen.c); PRESENT_ENCODED, an image of the frame's last
+pass already (frame_encoded's), copied as it is */
+#define PRESENT_LATER 1
+#define PRESENT_ENCODED 2
+static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 {
+	int later = (how & PRESENT_LATER) != 0, encoded = (how & PRESENT_ENCODED) != 0;
 	int trace = host_load_trace_detail_enabled();
 	VkSemaphore acquired;
 	VkCommandBuffer commands;
@@ -11239,7 +11275,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 	window_changes();
 	/* (display.output_depth: a 16-bit frame wants a 10-bit swapchain, an
 	8-bit one the 8 bits it had; made again as that changes) */
-	if (image && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
+	if (image && !encoded && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
 	{
 		vk.deep_wanted = image->description.format == XGPU_VULKAN_FORMAT_RGBA16;
 		if (vk.swapchain)
@@ -11258,7 +11294,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 		if (!swapchain_make())
 			return 0;
 	}
-	if (image && vk.swapchain_turns && vk.rotate)
+	if (image && !encoded && vk.swapchain_turns && vk.rotate)
 	{
 		image = present_turned(image);
 		/* (none if it could not be turned: vk.rotate is let go of) */
@@ -11268,7 +11304,9 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 	which the blit below then copies 1:1) */
 	if (image)
 		present_rectangle(image, turns, &x, &y, &width, &height);
-	if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
+	if (encoded)
+		copied = 1;
+	else if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
 	{
 		struct xgpu_vulkan_image *frame_image = image;
 
@@ -11301,8 +11339,12 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 
 		for (;;)
 		{
+			/* (each part one at a time with the presenting thread's present,
+			which may be what frees an image) */
+			xgpu_vulkan_framegen_queue_lock();
 			result = xgpu_vulkan_pacing_acquire(vkAcquireNextImageKHR, vk.device, vk.swapchain, ACQUIRE_PART_NS,
 				acquired, &index);
+			xgpu_vulkan_framegen_queue_unlock();
 			if (result != VK_TIMEOUT && result != VK_NOT_READY)
 				break;
 			waited += ACQUIRE_PART_NS;
@@ -11402,11 +11444,23 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 	info.swapchainCount = 1;
 	info.pSwapchains = &vk.swapchain;
 	info.pImageIndices = &index;
+	/* (display.frame_generation: the drawn frame's present held for the
+	presenting thread, after the generated one's; every other present after
+	the thread's last) */
+	if (later)
+	{
+		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial);
+		host_load_trace("vulkan.present.return", "result=held image=%d", image != NULL);
+		return serial;
+	}
+	framegen_presented();
 	if (trace)
 		host_load_trace("vulkan.queue_present.begin", "");
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(1);
+	xgpu_vulkan_framegen_queue_lock();
 	result = xgpu_vulkan_pacing_present(vkQueuePresentKHR, vk.queue, &info, frame, serial);
+	xgpu_vulkan_framegen_queue_unlock();
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(0);
 	if (trace)
@@ -12018,7 +12072,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presenta
 void xgpu_vulkan_loading_present(struct xgpu_vulkan_image *image)
 {
 	pass_end();
-	if (!present(image, 0))
+	if (!present(image, 0, 0))
 		xgpu_vulkan_fence();
 	completed_serial();
 	garbage_collect();
@@ -12085,6 +12139,67 @@ static void frames_ahead_update(int present_window)
 		"ahead of the GPU as the stream allows");
 }
 
+/* the frame drawn shown (frame_end's): with display.frame_generation, the
+frame generated before it first (recorded now), then it, held for the
+presenting thread (xgpu_vulkan_framegen.h); its submission's number, 0 if
+nothing was presented */
+/* (display.frame_generation of a display.hdr frame) image through the
+frame's last pass as present draws it (its encoding: HDR10's PQ, or an SDR
+display's curve; at the picture's size in the window), into the pass's
+own image, or image itself where the pass changes nothing; NULL where it
+cannot be: no swapchain yet, or scRGB's (linear light, not the
+display-ready signal NVIDIA's DLSS-FG Programming Guide's "HDR" asks for) */
+static struct xgpu_vulkan_image *frame_encoded(struct xgpu_vulkan_image *image)
+{
+	struct xgpu_vulkan_output output;
+	uint32_t x, y, width, height;
+	uint8_t format;
+
+	if (!image || !vk.swapchain || vk.swapchain_stale || vk.hdr_output == XGPU_HDR_OUTPUT_SCRGB)
+		return NULL;
+	present_rectangle(image, 0, &x, &y, &width, &height);
+	if (!width || !height)
+		return NULL;
+	if (!vk.encode || !present_output(image, width, height, &output, &format))
+		return image->description.width == width && image->description.height == height ? image : NULL;
+	return present_last(image, &output, format);
+}
+
+static uint64_t frame_present(struct xgpu_vulkan_image *image)
+{
+	struct xgpu_vulkan_image *generated = NULL, *drawn = image;
+	uint64_t serial, again;
+	int active = xgpu_vulkan_framegen_active();
+
+	/* (the swapchain's images, one more with it: made again as it comes
+	and goes) */
+	if (active != vk.framegen_images && vk.swapchain)
+		vk.swapchain_stale = 1;
+	/* (not with battery saver's frames shown for several refreshes, nor a
+	turned window's) */
+	if (active && vk.interval <= 1 && !(vk.swapchain_turns && vk.rotate))
+	{
+		struct xgpu_hdr_frame frame;
+
+		xgpu_vulkan_hdr_frame(&frame);
+		generated = xgpu_vulkan_framegen_generate(image, frame.output != XGPU_HDR_OUTPUT_SDR ||
+			(image && xgpu_vulkan_image_description(image)->format == XGPU_VULKAN_FORMAT_RGBA16F), frame_encoded,
+			&drawn);
+	}
+	else
+		(void)xgpu_vulkan_framegen_generate(NULL, 0, NULL, NULL);
+	if (!generated)
+		return present(image, 1, 0);
+	/* (an HDR frame's: both encoded already, the generated one from the
+	encoded frames) */
+	serial = present(generated, 1, drawn != image ? PRESENT_ENCODED : 0);
+	if (!serial)
+		return 0;
+	xgpu_vulkan_framegen_generated(serial);
+	again = present(drawn, 0, PRESENT_LATER | (drawn != image ? PRESENT_ENCODED : 0));
+	return again ? again : serial;
+}
+
 void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 {
 	uint64_t serial;
@@ -12105,7 +12220,9 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	submission, or one of its own; with discards, its last passes' stores
 	chosen as the frame's) */
 	vk.frame_ending = vk.deferred;
-	serial = present_window ? present(image, 1) : 0;
+	serial = present_window ? frame_present(image) : 0;
+	if (!present_window)
+		(void)xgpu_vulkan_framegen_generate(NULL, 0, NULL, NULL);
 	if (!serial)
 		xgpu_vulkan_pacing_unshown();
 	/* (a swap interval of more than one, battery saver's: the frame
@@ -12114,7 +12231,7 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	thread, and so the game, waits for the display meanwhile) */
 	for (repeat = 1; serial && repeat < vk.interval && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR; repeat++)
 	{
-		uint64_t again = present(image, 0);
+		uint64_t again = present(image, 0, 0);
 
 		if (!again)
 			break;
@@ -15084,6 +15201,20 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		pacing.statistics = options->statistics;
 		xgpu_vulkan_pacing_start(&pacing);
 	}
+	/* (display.frame_generation: its presenting thread, not in VR, whose
+	headset paces its frames) */
+#ifndef HALO_VR
+	{
+		struct xgpu_vulkan_framegen_device framegen;
+
+		memset(&framegen, 0, sizeof(framegen));
+		framegen.device = vk.device;
+		framegen.get_device_proc_addr = vkGetDeviceProcAddr;
+		framegen.timeline = vk.timeline;
+		xgpu_vulkan_framegen_mode(options->frame_generation);
+		xgpu_vulkan_framegen_start(&framegen);
+	}
+#endif
 #ifndef HALO_VR
 	/* (always: two timestamps a frame, for a report's GPU time) */
 	vk.frame_timing = 1;
@@ -15245,6 +15376,7 @@ void xgpu_vulkan_shutdown(void)
 	loading_art_hd_free(&vk.loading_art);
 	if (vk.recording)
 		xgpu_vulkan_fence();
+	xgpu_vulkan_framegen_stop();
 	vkDeviceWaitIdle(vk.device);
 	/* (the pictures' threads done with what they read back) */
 	readbacks_stop();
@@ -15263,6 +15395,7 @@ void xgpu_vulkan_initialize_undo(void)
 	it) */
 	if (vk.device)
 	{
+		xgpu_vulkan_framegen_stop();
 		vkDeviceWaitIdle(vk.device);
 		xgpu_vulkan_pacing_stop();
 		xgpu_vulkan_rt_destroy();

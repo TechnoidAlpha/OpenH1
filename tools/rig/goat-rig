@@ -295,7 +295,7 @@ def cmd_build(argv):
 
 # the DLSS add-on's files beside a build's binaries (tools/vulkan_build.py's dlss_module and dlss_module_windows)
 DLSS_FILES = re.compile(r"^build (build/(?:linux_x86_64|windows)/(?:libopenh1_dlss\.so|openh1_dlss\.dll|"
-                        r"libnvidia-ngx-dlssd?\.so\.[0-9.]+|nvngx_dlssd?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
+                        r"libnvidia-ngx-dlss[dg]?\.so\.[0-9.]+|nvngx_dlss[dg]?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
                         re.MULTILINE)
 # (... a Windows build's, which go into bosgame's VM beside halo.exe and halo_replay.exe: every Windows build has them)
 WINDOWS_DLSS_FILES = ["openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll"]

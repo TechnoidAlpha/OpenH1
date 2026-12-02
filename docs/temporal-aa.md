@@ -135,7 +135,8 @@ The game's packages hold none of NVIDIA's files (`tools/dlss_addon.py check-pack
 
 - **Package.** `configure.py --dlss` then `ninja dlss_addon` writes `build/dlss-addon/`:
   `openh1-dlss-<platform>-<version>.zip` (linux-x86_64: `libopenh1_dlss.so`, `libnvidia-ngx-dlss.so.310.9.16`,
-  `libnvidia-ngx-dlssd.so.310.9.16`; windows-x64: `openh1_dlss.dll`, `nvngx_dlss.dll`, `nvngx_dlssd.dll`; and `NVIDIA-DLSS-LICENSE.txt`, `OPENH1-DLSS-LICENSE.txt`), its
+  `libnvidia-ngx-dlssd.so.310.9.16`, `libnvidia-ngx-dlssg.so.310.9.16`; windows-x64: `openh1_dlss.dll`,
+  `nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`; and `NVIDIA-DLSS-LICENSE.txt`, `OPENH1-DLSS-LICENSE.txt`), its
   manifest (`.json`: version, platform, size, SHA-256, each file's) and `openh1-dlss-license-<version>.txt`. The
   version is the SDK's and the module's source's (`310.9.16-<8 hex>`). The same inputs make the same bytes.
   `openh1_dlss.c` is MIT licensed (its header; the interface it includes, `xgpu_vulkan_dlss.h`, may be used so too):
@@ -168,6 +169,58 @@ The game's packages hold none of NVIDIA's files (`tools/dlss_addon.py check-pack
   each `openh1-dlss-*` file beside them, the very bytes pinned. Other runs build none of it and keep the committed pin.
   DLSS never holds a release back: a platform whose add-on fails is left out of the pin, and with no pin the game keeps
   the committed one and the release publishes no add-on.
+
+### Frame generation: `display.frame_generation`
+
+A frame generated between each two the game draws, presented between them: up to twice the frames on screen, on top
+of the frames the game really draws (their input and their own latency), never in their place. Off by default.
+`"dlss"` is NVIDIA DLSS Frame Generation (Settings > Video > Frame Rate & Sync > Frame Generation, shown where it can
+run); AMD FSR's frame generation is to come as another of the same generators (`xgpu_vulkan_framegen.h`'s
+`struct xgpu_vulkan_framegen_generator`, the same inputs and the same presenting).
+
+- **NVIDIA's way.** NGX's DLSS-G feature, straight from the DLSS SDK the add-on already pins (v310.9.16: its
+  `nvsdk_ngx_defs_dlssg.h`, and the runtime `libnvidia-ngx-dlssg.so.310.9.16` / `nvngx_dlssg.dll`, redistributable
+  under the same NVIDIA RTX SDKs license as Super Resolution's), not Streamline: NGX has it on Vulkan on Linux and
+  Windows alike (NVIDIA's DLSS-FG Programming Guide 310.7.0, "Getting Started": `libnvidia-ngx-dlssg.so.<ver>` on
+  Linux). The guide recommends Streamline but documents NGX's own integration; Streamline is Windows-only. An RTX 40
+  or later (an RTX 50's multi-frame counts are left for later: one frame between two, 2x). The add-on's module
+  (`openh1_dlss.c`, its ABI 3) asks NGX for Frame Generation's instance and device extensions beside Super
+  Resolution's, so an add-on installed before this needs the newer add-on.
+- **Inputs** (`xgpu_vulkan_framegen.c`): the frame drawn whole (its HUD too), the same frame before its HUD (the
+  back buffer copied as soon as the 3D view is upscaled into it, again after the Panini pass: the guide's "HUD-less"
+  colour, so the HUD is never warped), and the view's depth (reversed) and motion at the render's size with their
+  rectangle, copied at the upscale. So it runs with `display.temporal_aa` on (its motion). The camera: the view's
+  projection from its near and far planes and field of view, and the motion resolve's reprojection (clip to the
+  frame before's clip), the depth reversed as the depth buffer's; no jitter (the motion has none). An SDR frame is
+  generated before the frame's last pass (the gamma curve, the dither), which then goes over each frame alike.
+- **HDR.** The guide's "HDR" wants the display-ready signal, HDR10's PQ in RGB10A2 (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`)
+  recommended, never scRGB or scene-referred linear light; `DLSSG.ColorBuffersHDR` marks it. Our `display.hdr` back
+  buffer is linear light (RGBA16F) until the frame's last pass (`xgpu_vulkan_post_encode`: the PQ encoding), and the
+  view's tone map comes before the HUD. So an HDR frame is generated from its encoding: the frame before its HUD is
+  taken again after the tone map (the HUD's light is then all that differs), and both it and the frame drawn go
+  through the frame's last pass as the present draws it (`xgpu_vulkan.c`'s `frame_encoded`, at the picture's size)
+  into images of their own; the generated frame and the encoded drawn one are presented as they are. scRGB's output
+  (Windows' HDR swapchain where HDR10's is not offered) is linear light: none generated there, the log says so. An
+  `display.hdr` frame on an SDR display is generated from its SDR encoding the same way.
+- **Not generated:** split screen's windows, battery saver's intervals and VR: their frames are presented as before,
+  and the log says why once.
+- **Presenting** (`xgpu_vulkan.c`'s `frame_present`). The generated frame is presented as soon as it is drawn,
+  through the usual present (its last pass, its letterbox). The drawn frame is recorded and submitted at once too,
+  into a swapchain image of its own (the swapchain has one image more), and its present is left to a thread of
+  `xgpu_vulkan_framegen.c`: it waits for the generated frame's work (on screen then, with no vsync), then for half the
+  drawn frames' interval (the average of the last eight), then presents it. The render thread goes on with the next
+  frame meanwhile and presents nothing more until that present is done, so the order on screen is generated, drawn,
+  generated, drawn. With vsync each one takes a refresh of its own. The queue's and swapchain's calls are one at a
+  time between the two threads.
+- **Latency.** The drawn frame reaches the screen about half a drawn frame later than without it (the guide's
+  "Maintaining the correct sequence and spacing inherently introduces a degree of latency"), plus the generation's
+  own GPU time (1.35 ms at 1080p to 2.77 ms at 4K on an RTX 4090, the guide's table). NVIDIA pairs it with Reflex;
+  the game has `display.low_latency`'s pacing of its own, which stays on with it. NGX's frame generation itself needs
+  no Reflex.
+- **Measured.** Every 5 seconds the log says the frames drawn and shown a second and how long after the generated
+  frame the drawn one was presented. `HALO_FRAME_GENERATION_SHOTS=<folder>` writes the generated frame and the drawn
+  one after it as PPM every 300th generated frame (`HALO_FRAME_GENERATION_SHOT_EVERY`), four at most (an HDR10
+  frame's PQ codes as they are, 10 bits): the game's own screenshots read the drawn frame.
 
 ## Milestone 4: Metal's motion and `"metalfx"` (macOS, iOS)
 

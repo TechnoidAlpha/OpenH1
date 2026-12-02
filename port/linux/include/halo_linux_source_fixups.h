@@ -487,6 +487,9 @@ int halo_temporal_upscale_drawn(void);
 /* display.temporal_aa "dlss": the renderer upscales with NVIDIA DLSS (its
 module beside the game, an NVIDIA GPU: port/linux/src/d3d8_device.c) */
 int halo_temporal_dlss_drawn(void);
+/* display.frame_generation "dlss": the renderer generates frames with NVIDIA
+DLSS Frame Generation (port/linux/src/d3d8_device.c) */
+int halo_frame_generation_dlss_drawn(void);
 /* the GPU an NVIDIA one on Vulkan, where the DLSS add-on could run
 (port/linux/src/dlss_addon.c offers its download) */
 int halo_dlss_gpu(void);

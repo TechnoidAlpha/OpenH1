@@ -1668,6 +1668,13 @@ PAGES = {
              "How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
              "Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.",
              "desktop android"),
+            # (display.frame_generation: where NVIDIA DLSS Frame Generation can
+            # run, an RTX 40 or later with the DLSS add-on: SETTINGS_ROW_WHEN,
+            # settings_condition_term's frame_generation_dlss)
+            ("FRAME GENERATION", "display.frame_generation", [("OFF", "off"), ("NVIDIA DLSS", "dlss")],
+             "NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the "
+             "frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an "
+             "Upscaler on; best at 60 frames a second or more.", "desktop"),
             # (display.dynamic_resolution: d3d8_device.c's
             # dynamic_resolution_update, port/linux/src/dynamic_resolution.h)
             ("DYNAMIC RESOLUTION", "display.dynamic_resolution", ON_OFF,
@@ -3103,6 +3110,9 @@ SETTINGS_ROW_WHEN = {
     "temporal_aa_dlss_get": "temporal_upscale+dlss_addon_offer+!temporal_dlss+!vr",
     "dlss_addon": "dlss_addon_installed+!vr",
     "temporal_aa_sharpness": "temporal_upscale+!vr temporal_metalfx+!vr",
+    # (display.frame_generation: where DLSS Frame Generation can run,
+    # settings_condition_term's frame_generation_dlss; not in the headset)
+    "frame_generation": "frame_generation_dlss+!vr",
     # (the renderer has ray queries: settings_condition_term's ray_queries)
     "shadows": "ray_queries", "ray_traced_lighting": "ray_queries", "experimental": "ray_queries",
     # (the renderer draws display.contact_shadows: settings_condition_term's contact_drawn)

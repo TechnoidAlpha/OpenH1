@@ -121,6 +121,9 @@ struct xgpu_vulkan_options
 	int interval;
 	/* display.low_latency at the start: xgpu_vulkan_window_low_latency */
 	int low_latency;
+	/* display.frame_generation at the start (xgpu_vulkan_framegen.h's
+	XGPU_VULKAN_FRAMEGEN_*): xgpu_vulkan_framegen_mode */
+	int frame_generation;
 	/* debug.vulkan_present_mode: a VkPresentModeKHR plus one, which the
 swapchain takes where the surface has it (0: the swap interval's choice) */
 	int present_mode;

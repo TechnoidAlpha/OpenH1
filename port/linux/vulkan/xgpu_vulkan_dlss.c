@@ -49,11 +49,19 @@ the executable, which alone holds NVIDIA's NGX library.
   plane: those given with it), the reflection rays' hit distance (the
   reflections' guide), the sky's and a pixel without a material's the
   guide's defaults. "DLSS RR" in debug.pass_times.
+- Frame Generation (the module's ABI 3; display.frame_generation "dlss",
+  xgpu_vulkan_framegen.c's generator): one feature, made for the back
+  buffer's size and format and the 3D view's render size, and made again
+  as they change. The inputs are read in place (xgpu_vulkan_framegen.c's
+  copies, and the frame drawn); the output is the module's own image of
+  the back buffer's format (a storage image: NGX's write), copied into the
+  generated frame's image. "FRAME GENERATION" in debug.pass_times.
 
 Render thread alone, as the core.
 */
 
 #include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_framegen.h"
 #include "host.h"
 #include "host_load_trace.h"
 #include "dlss_addon_folder.h"
@@ -160,6 +168,13 @@ static struct
 	uint32_t garbage_count;
 	double recording;
 	uint32_t recorded;
+	/* Frame Generation: available (and said once that it failed), its
+	feature, the size, format and render size it was made for, its output */
+	int fg_ready, fg_failed_said;
+	void *fg_feature;
+	uint32_t fg_size[2], fg_render[2];
+	VkFormat fg_format;
+	struct dlss_output fg_output;
 #define DLSS_FUNCTIONS(F) \
 	F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkAllocateMemory) F(vkFreeMemory) \
 	F(vkBindImageMemory) F(vkCreateImageView) F(vkDestroyImageView) F(vkCmdPipelineBarrier) F(vkCmdBlitImage) \
@@ -170,7 +185,7 @@ static struct
 	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) F(vkCmdDispatch) \
 	F(vkCmdClearColorImage) F(vkCmdClearDepthStencilImage) F(vkCmdCopyBufferToImage) F(vkCmdCopyImageToBuffer) \
 	F(vkCreateBuffer) F(vkDestroyBuffer) F(vkGetBufferMemoryRequirements) F(vkBindBufferMemory) F(vkMapMemory) \
-	F(vkUnmapMemory)
+	F(vkUnmapMemory) F(vkCmdCopyImage)
 #define DECLARE(name) PFN_##name name;
 	DLSS_FUNCTIONS(DECLARE)
 #undef DECLARE
@@ -351,6 +366,15 @@ int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device)
 		return 0;
 	dlss.ready = 1;
 	rr_setup();
+	/* (Frame Generation: the module's ABI 3, the GPU's and the runtime's) */
+	{
+		uint32_t most = 0;
+
+		dlss.fg_ready = calls->abi >= 3 && calls->fg_available(&most);
+		host_logf(HOST_LOG_INFO, "vulkan: DLSS Frame Generation: %s", dlss.fg_ready ? "available" :
+			calls->abi < 3 ? "not available (the add-on's module is older)" :
+			"not available (the GPU, its driver or the runtime)");
+	}
 	return 1;
 }
 
@@ -1913,6 +1937,133 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 }
 
 /* (the device idle) */
+/* ---------- Frame Generation */
+
+int xgpu_vulkan_dlss_fg_available(void)
+{
+	return dlss.ready && dlss.fg_ready;
+}
+
+int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *inputs, struct xgpu_vulkan_image *output)
+{
+	const struct xgpu_vulkan_image_description *description;
+	struct xgpu_vulkan_image *read[4], *written[1];
+	struct openh1_dlss_fg_frame frame;
+	VkCommandBuffer commands;
+	VkMemoryBarrier memory;
+	VkImageCopy region;
+	uint32_t size[2], render[2], count = 0;
+	VkFormat format;
+	int ok;
+
+	if (!dlss.ready || !dlss.fg_ready || !inputs->color || !inputs->depth || !inputs->motion || !output)
+		return 0;
+	description = xgpu_vulkan_image_description(inputs->color);
+	size[0] = description->width;
+	size[1] = description->height;
+	format = xgpu_vulkan_image_format(inputs->color);
+	if (inputs->rectangle[2] - inputs->rectangle[0] < 8 || inputs->rectangle[3] - inputs->rectangle[1] < 8 ||
+		inputs->rectangle[0] < 0 || inputs->rectangle[1] < 0 ||
+		inputs->rectangle[2] > (int32_t)xgpu_vulkan_image_description(inputs->motion)->width ||
+		inputs->rectangle[3] > (int32_t)xgpu_vulkan_image_description(inputs->motion)->height ||
+		xgpu_vulkan_image_description(inputs->depth)->width != xgpu_vulkan_image_description(inputs->motion)->width ||
+		xgpu_vulkan_image_description(inputs->depth)->height != xgpu_vulkan_image_description(inputs->motion)->height ||
+		xgpu_vulkan_image_description(output)->width != size[0] ||
+		xgpu_vulkan_image_description(output)->height != size[1] || xgpu_vulkan_image_format(output) != format)
+		return 0;
+	render[0] = (uint32_t)(inputs->rectangle[2] - inputs->rectangle[0]);
+	render[1] = (uint32_t)(inputs->rectangle[3] - inputs->rectangle[1]);
+	garbage_collect(0);
+	read[count++] = inputs->color;
+	read[count++] = inputs->depth;
+	read[count++] = inputs->motion;
+	if (inputs->hudless)
+		read[count++] = inputs->hudless;
+	written[0] = output;
+	commands = xgpu_vulkan_outside_begin(read, count, written, 1);
+	if (!dlss.fg_feature || dlss.fg_size[0] != size[0] || dlss.fg_size[1] != size[1] || dlss.fg_format != format ||
+		dlss.fg_render[0] != render[0] || dlss.fg_render[1] != render[1])
+	{
+		struct openh1_dlss_fg_create create;
+
+		garbage_add(dlss.fg_feature, &dlss.fg_output, NULL, NULL);
+		dlss.fg_feature = NULL;
+		memset(&dlss.fg_output, 0, sizeof(dlss.fg_output));
+		memset(&create, 0, sizeof(create));
+		memcpy(create.size, size, sizeof(size));
+		memcpy(create.render, render, sizeof(render));
+		create.format = format;
+		if (!image_make(commands, &dlss.fg_output, size[0], size[1], format) ||
+			!(dlss.fg_feature = dlss.calls->fg_create(commands, &create)))
+		{
+			if (!dlss.fg_failed_said)
+				host_logf(HOST_LOG_WARN, "vulkan: DLSS Frame Generation: its feature cannot be made (%ux%u, format %d)",
+					size[0], size[1], (int)format);
+			dlss.fg_failed_said = 1;
+			garbage_add(NULL, &dlss.fg_output, NULL, NULL);
+			memset(&dlss.fg_output, 0, sizeof(dlss.fg_output));
+			xgpu_vulkan_outside_end(commands);
+			return 0;
+		}
+		memcpy(dlss.fg_size, size, sizeof(size));
+		memcpy(dlss.fg_render, render, sizeof(render));
+		dlss.fg_format = format;
+	}
+	memset(&frame, 0, sizeof(frame));
+	frame.color = image_of(inputs->color, VK_IMAGE_ASPECT_COLOR_BIT);
+	if (inputs->hudless)
+		frame.hudless = image_of(inputs->hudless, VK_IMAGE_ASPECT_COLOR_BIT);
+	frame.depth = image_of(inputs->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+	frame.motion = image_of(inputs->motion, VK_IMAGE_ASPECT_COLOR_BIT);
+	frame.output.image = dlss.fg_output.image;
+	frame.output.view = dlss.fg_output.view;
+	frame.output.format = format;
+	frame.output.width = size[0];
+	frame.output.height = size[1];
+	frame.output.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	frame.corner[0] = (uint32_t)inputs->rectangle[0];
+	frame.corner[1] = (uint32_t)inputs->rectangle[1];
+	memcpy(frame.render, render, sizeof(render));
+	/* (the motion a fraction of the view: the render's pixels) */
+	frame.motion_scale[0] = (float)render[0];
+	frame.motion_scale[1] = (float)render[1];
+	memcpy(frame.view_to_clip, inputs->view_to_clip, sizeof(frame.view_to_clip));
+	memcpy(frame.clip_to_view, inputs->clip_to_view, sizeof(frame.clip_to_view));
+	memcpy(frame.clip_to_previous, inputs->clip_to_previous, sizeof(frame.clip_to_previous));
+	memcpy(frame.previous_to_clip, inputs->previous_to_clip, sizeof(frame.previous_to_clip));
+	frame.near_plane = inputs->near_plane;
+	frame.far_plane = inputs->far_plane;
+	frame.field_of_view = inputs->field_of_view;
+	frame.aspect = inputs->aspect;
+	frame.reset = inputs->reset != 0;
+	frame.hdr = inputs->hdr != 0;
+	ok = dlss.calls->fg_evaluate(commands, dlss.fg_feature, &frame);
+	if (ok)
+	{
+		memset(&memory, 0, sizeof(memory));
+		memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+			&memory, 0, NULL, 0, NULL);
+		memset(&region, 0, sizeof(region));
+		region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+		region.extent.width = size[0];
+		region.extent.height = size[1];
+		region.extent.depth = 1;
+		dlss.vkCmdCopyImage(commands, dlss.fg_output.image, VK_IMAGE_LAYOUT_GENERAL, xgpu_vulkan_image_handle(output),
+			VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+	}
+	else if (!dlss.fg_failed_said)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: DLSS Frame Generation: a frame cannot be recorded");
+		dlss.fg_failed_said = 1;
+	}
+	xgpu_vulkan_outside_end(commands);
+	return ok;
+}
+
 void xgpu_vulkan_dlss_destroy(void)
 {
 	const struct openh1_dlss *calls = dlss.calls;
@@ -1922,6 +2073,8 @@ void xgpu_vulkan_dlss_destroy(void)
 	{
 		for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
 			context_release(&dlss.contexts[index]);
+		garbage_add(dlss.fg_feature, &dlss.fg_output, NULL, NULL);
+		dlss.fg_feature = NULL;
 		rr_teardown();
 		garbage_collect(1);
 		calls->shutdown(dlss.device);
