@@ -433,6 +433,9 @@ static struct
 	its texels and the most it was made for */
 	struct rt_buffer store;
 	uint32_t store_mesh, store_texels, store_most;
+	/* (its share by the lightmap's texel: every lit triangle's page size
+	known when it was made; else one spacing, made again once they are) */
+	int store_by_lightmap;
 	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
 	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
 	word, its count, its generation; the materials' evaluations' changes */
@@ -1984,15 +1987,19 @@ uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes)
 
 The still world's light on the level's structure, a lattice of texels on
 each of its triangles whose material has a lightmap page (the surfaces
-the level's makers lit; never a texel of it read). One spacing lambda for
-the whole structure (world units: a triangle's longest side over its
-subdivisions), the least whose texels fit the store's
-(xgpu_vulkan_rt_store); a triangle's subdivisions at most
-RT_STORE_BACKDROP_R, so the backdrop's few vast triangles (b30's ocean:
-53 of them, 37 km^2, ~1.3 km a side) take a coarse lattice, not the
-store. (The design's share by Bungie's own lightmap texel density needs
-the lightmap pages' sizes, which the renderer is not given with the
-pass on: the game never loads those textures. ~/dev/rt2-engine-wishlist.md) */
+the level's makers lit; never a texel of it read). Shared out as the
+level's makers shared their lightmap's texels: each triangle's spacing
+the same scale lambda of its own lightmap texel's side (its area over
+its texels on its page: its UV area times the page's width and height,
+the sizes the engine sends, xgpu_vulkan_rt_lightmap_size), lambda the
+least whose texels fit the store's (xgpu_vulkan_rt_store). So b30's ocean
+backdrop (125 m a lightmap texel) stays coarse and its island (2-4 m)
+and a10's rooms (under 1.5 m) take the texels. Where a page's size is not
+known (a recording made before the engine sent them), one world spacing
+for every lit triangle, a triangle's subdivisions at most
+RT_STORE_BACKDROP_R (the backdrop's few vast triangles: b30's 53 ocean
+ones, ~1.3 km a side, a coarse lattice), made again by the sizes once
+they come */
 
 /* the store's header in the hit table: mesh 0's record (no mesh has id 0,
 xgpu_vulkan_rt_mesh_indexed): the triangles' table's word, the mesh, its
@@ -2004,10 +2011,11 @@ bits; its first texel the 22 above, so 4M texels at most) */
 #define RT_STORE_TEXEL_BYTES 32u
 #define RT_STORE_MOST_R 1023u
 #define RT_STORE_MOST_TEXELS (1u << 22)
-/* the most subdivisions the spacing gives a triangle: its texels at most
-2,145, a 1.3 km backdrop triangle ~20 m a texel; never reached by the
-playable world's triangles at the spacings the budget gives (b30: under
-~0.6 m a texel where a triangle is under ~40 m) */
+/* (one world spacing, the lightmap's sizes not known) the most
+subdivisions a triangle takes: its texels at most 2,145, a 1.3 km
+backdrop triangle ~20 m a texel; never reached by the playable world's
+triangles at the spacings the budget gives (b30: under ~0.6 m a texel
+where a triangle is under ~40 m) */
 #define RT_STORE_BACKDROP_R 64u
 
 /* the store let go of (its structure's mesh gone, the map's end): its
@@ -2034,14 +2042,15 @@ static uint64_t rt_store_points(uint32_t r)
 /* a triangle's subdivisions at spacing lambda: its longest side over
 lambda, at least 1 (its corners), at most RT_STORE_BACKDROP_R; 0 where
 it is not lit by its makers (lit 0: no lightmap page) */
-static uint32_t rt_store_r(float longest, float lit, double lambda)
+static uint32_t rt_store_r(float longest, float texel, double lambda, int by_lightmap)
 {
 	double r;
 
-	if (!(lit > 0.0f))
+	if (!(texel > 0.0f))
 		return 0u;
-	r = ceil((double)longest / lambda);
-	return r < 1.0 ? 1u : r > (double)RT_STORE_BACKDROP_R ? RT_STORE_BACKDROP_R : (uint32_t)r;
+	r = ceil((double)longest / (lambda * (double)texel));
+	return r < 1.0 ? 1u : r > (double)(by_lightmap ? RT_STORE_MOST_R : RT_STORE_BACKDROP_R) ?
+		(by_lightmap ? RT_STORE_MOST_R : RT_STORE_BACKDROP_R) : (uint32_t)r;
 }
 
 /* the structure's mesh the store is of: a structure instance at the
@@ -2075,13 +2084,14 @@ static uint32_t rt_store_structure(void)
 /* the store's layout's inputs for mesh id: each triangle's longest side
 (world units) into longest, and into lit 1 where its makers lit it (a
 lightmap page, its layout's area on it not 0), else 0. FALSE: none */
-static int rt_store_sides(uint32_t id, float *longest, float *texel)
+static int rt_store_sides(uint32_t id, float *longest, float *texel, int *by_lightmap)
 {
 	const struct rt_mesh *mesh = rt.meshes[id];
 	const uint32_t *record = rt.hit_words + RT_HIT_MESH + id * 4u;
 	uint32_t corners = record[0], attributes = record[1], materials = record[2];
 	uint32_t positions = materials + (mesh->count + 1u) / 2u, t;
 
+	*by_lightmap = 1;
 	for (t = 0; t < mesh->count; t++)
 	{
 		float p[3][3], uv[3][2], e[3][3], cross[3], area, uv_area;
@@ -2115,9 +2125,51 @@ static int rt_store_sides(uint32_t id, float *longest, float *texel)
 		uv_area = 0.5f * fabsf((uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1]) - (uv[2][0] - uv[0][0]) *
 			(uv[1][1] - uv[0][1]));
 		slot = material < XGPU_WORLD_RT_MATERIALS && rt.hit_materials[material] ? rt.materials_kept[material].lightmap : 0u;
-		/* (lit by its makers: a lightmap page and a layout of its own on it) */
-		texel[t] = slot && slot < XGPU_WORLD_RT_TEXTURES && uv_area > 0.0f && area > 0.0f && isfinite(area) ? 1.0f :
-			0.0f;
+		/* (lit by its makers: a lightmap page and a layout of its own on it;
+		its lightmap texel's side where its page's size is known: the
+		square root of its area over its texels there, its UV area times
+		the page's width and height, Bungie's own share) */
+		texel[t] = 0.0f;
+		if (slot && slot < XGPU_WORLD_RT_TEXTURES && uv_area > 0.0f && area > 0.0f && isfinite(area))
+		{
+			uint32_t width, height;
+
+			if (xgpu_vulkan_rt_lightmap_size(slot, &width, &height) && width && height)
+				texel[t] = sqrtf(area / (uv_area * (float)width * (float)height));
+			else
+			{
+				texel[t] = 1.0f;
+				*by_lightmap = 0;
+			}
+		}
+	}
+	/* (one unknown page: every lit triangle by one spacing) */
+	if (!*by_lightmap)
+	{
+		for (t = 0; t < mesh->count; t++)
+			texel[t] = texel[t] > 0.0f ? 1.0f : 0.0f;
+	}
+	return 1;
+}
+
+/* whether every lit triangle's lightmap page size is known for mesh id
+(the first unknown one ends the search: none known, as with a recording
+made before the sizes were sent, costs a triangle or two) */
+static int rt_store_sizes_known(uint32_t id)
+{
+	const struct rt_mesh *mesh = rt.meshes[id];
+	uint32_t materials = rt.hit_words[RT_HIT_MESH + id * 4u + 2u], t, last = 0xFFFFFFFFu;
+
+	for (t = 0; t < mesh->count; t++)
+	{
+		uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu, slot;
+
+		if (material == last)
+			continue;
+		last = material;
+		slot = material < XGPU_WORLD_RT_MATERIALS && rt.hit_materials[material] ? rt.materials_kept[material].lightmap : 0u;
+		if (slot && slot < XGPU_WORLD_RT_TEXTURES && !xgpu_vulkan_rt_lightmap_size(slot, NULL, NULL))
+			return 0;
 	}
 	return 1;
 }
@@ -2129,7 +2181,7 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	float *longest, *texel;
 	double low = 1.0e-4, high = 1.0e5;
 	uint64_t total = 0, first = 0;
-	int step;
+	int step, by_lightmap = 0;
 
 	*made = making;
 	if (!rt.ready)
@@ -2146,6 +2198,12 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	id = rt_store_structure();
 	if (!id)
 		return 0;
+	/* (made by one spacing while the lightmap's sizes were not known: made
+	again by them once they are, the page of the first lit material's the
+	sign) */
+	if (id == rt.store_mesh && rt.store.buffer && most == rt.store_most && !rt.store_by_lightmap &&
+		rt_store_sizes_known(id))
+		rt_store_forget();
 	if (id == rt.store_mesh && rt.store.buffer && most == rt.store_most)
 	{
 		/* (shown or not: HALO_LT_STORE=0's hits read the cache alone, the
@@ -2162,7 +2220,7 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	longest = malloc(sizeof(float) * count);
 	texel = malloc(sizeof(float) * count);
 	words = malloc(sizeof(uint32_t) * count);
-	if (!longest || !texel || !words || !rt_store_sides(id, longest, texel))
+	if (!longest || !texel || !words || !rt_store_sides(id, longest, texel, &by_lightmap))
 	{
 		free(longest);
 		free(texel);
@@ -2178,7 +2236,7 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 		total = 0;
 		for (t = 0; t < count; t++)
 		{
-			uint32_t r = rt_store_r(longest[t], texel[t], lambda);
+			uint32_t r = rt_store_r(longest[t], texel[t], lambda, by_lightmap);
 
 			total += r ? rt_store_points(r) : 0u;
 		}
@@ -2189,7 +2247,7 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	}
 	for (t = 0; t < count; t++)
 	{
-		uint32_t r = rt_store_r(longest[t], texel[t], high);
+		uint32_t r = rt_store_r(longest[t], texel[t], high, by_lightmap);
 
 		words[t] = (uint32_t)first << 10 | r;
 		first += r ? rt_store_points(r) : 0u;
@@ -2213,11 +2271,12 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	rt.store_mesh = id;
 	rt.store_texels = (uint32_t)first;
 	rt.store_most = most;
+	rt.store_by_lightmap = by_lightmap;
 	rt.hit_version++;
 	*made = ++making;
 	host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB with its kept half), "
-		"%.4f world units a texel", id, count, rt.store_texels,
-		(double)rt.store_texels * RT_STORE_TEXEL_BYTES * 2.0 / 1048576.0, high);
+		"%.4f %s", id, count, rt.store_texels, (double)rt.store_texels * RT_STORE_TEXEL_BYTES * 2.0 / 1048576.0, high,
+		by_lightmap ? "of each triangle's lightmap texel's side" : "world units a texel (the lightmap's sizes not known)");
 	return rt.store_texels;
 }
 
