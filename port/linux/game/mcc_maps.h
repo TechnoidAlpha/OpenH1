@@ -14,6 +14,9 @@ short mcc_maps_index(short row, boolean multiplayer_only);
 short mcc_maps_type_count(boolean campaign);
 short mcc_maps_type_index(short row, boolean campaign);
 short mcc_maps_find(char const *level_name);
+/* bumped each time the folders are looked through again: catalog indices
+ * (and a browser's rows) of an older look are stale */
+unsigned mcc_maps_generation(void);
 char const *mcc_maps_level_name(short index);
 wchar_t const *mcc_maps_name(short index);
 wchar_t const *mcc_maps_description(short index);
@@ -47,6 +50,11 @@ void mcc_map_browser_select(struct mcc_map_browser *browser, short row);
 boolean mcc_map_browser_enter(struct mcc_map_browser *browser, short row);
 boolean mcc_map_browser_back(struct mcc_map_browser *browser);
 short mcc_map_browser_index(struct mcc_map_browser const *browser, short row);
+/* a row's words for a list: a map's name, a folder's title in brackets */
 void mcc_map_browser_text(struct mcc_map_browser const *browser, short row, wchar_t text[64]);
+/* a row's name for a card: a map's name, a folder's title (a mod's, a collection's) */
+void mcc_map_browser_title(struct mcc_map_browser const *browser, short row, wchar_t text[64]);
+/* the maps a folder row opens on (0 for a map's row) */
+short mcc_map_browser_folder_count(struct mcc_map_browser const *browser, short row);
 
 #endif

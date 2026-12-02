@@ -9629,7 +9629,9 @@ def _missions() -> list:
     lines = _widget(f"{base}/mission_screen", [("width", 640), ("height", 480),
                                                ("flags", "pass_unhandled_to_focused_child"),
                                                ("bitmap", TALL_BACKGROUND if tall else "bitmaps/gradient")],
-                    ['<on event="b" back="true"/>', '<on event="back" back="true"/>',
+                    # (B: out of MCC's open mod to its mods first, campaign_menu.inc's campaign_missions_back)
+                    ['<on event="b" run="port campaign missions back"/>',
+                     '<on event="back" run="port campaign missions back"/>',
                      # (left and right, the arrows, A and D, the stick: the row's, whatever has the focus, the
                      # footer's prompts or the tabs the pointer passed over; up and down none)
                      *(f'<on event="{event}" run="port campaign previous"/>' for event in ("left", "stick_left")),
