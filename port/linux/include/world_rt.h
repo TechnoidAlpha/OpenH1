@@ -95,6 +95,9 @@ enum
 	XGPU_WORLD_RT_MATERIALS, _TEXTURES: slot 0 none) */
 	WORLD_RT_MATERIALS = 4096,
 	WORLD_RT_TEXTURES = 512,
+	/* a model's details (world_rt_source_detail's: its levels, models.c's
+	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules) */
+	WORLD_RT_DETAILS = 5 * 3,
 	/* a material's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_*) */
 	WORLD_RT_MATERIAL_ALPHA_TESTED = 1,
 	WORLD_RT_MATERIAL_TWO_SIDED = 2,
@@ -395,6 +398,14 @@ rules): its level plus the levels' count times the rules, the first such
 that draws the same geometry in every region (0 for a definition without a
 model) */
 short world_rt_source_detail(long definition, long object_index);
+/* a definition's details that draw geometry of their own (each as
+world_rt_source_detail could give it: the first detail of the same
+geometry), at most maximum; their count */
+short world_rt_source_details(long definition, short *details, short maximum);
+/* the map's object definitions' tag indices (each tag of the object group
+or a group of it), at most maximum (definitions NULL: none written); their
+count */
+long world_rt_source_definitions(long *definitions, long maximum);
 /* a definition's model's render mesh, its model's space (its default pose),
 each vertex with its nodes: its regions' first permutations at a detail
 (world_rt_source_detail's: the geometry drawn), the opaque parts first, then
@@ -413,6 +424,9 @@ long world_rt_source_model_glows(long definition, short detail, struct world_rt_
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
+/* the same, read now where it is not yet loaded and waited for (a map's
+load: world_rt.c's preload) */
+void const *world_rt_source_texture_now(struct world_rt_source_map const *map);
 /* ... a cube map's (a light's gel), the same */
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map);
 /* the engine's one material evaluation (~/dev/rt2-material-pass.md): a

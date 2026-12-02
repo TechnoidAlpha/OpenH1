@@ -20,7 +20,8 @@ The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again
 lt/indirect.glsl's main, lt/indirect_cache.glsl's cells), and with LT_PART_GRID, _BOUNCE, _SPECULAR, _CACHE each of
 its modes that light hits alone (e1_indirect_<part>.frag).
 The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
-The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp, a compute kernel.
+The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp and its windows' lt/omm_windows.comp,
+compute kernels.
 The ray-traced scene's instances written on the GPU (xgpu_vulkan_rt.c): lt/instances.comp, a compute kernel.
 The light tree's emitters' list (xgpu_vulkan_rt.c's rt_emitters_gpu_make): lt/emitters.comp, a compute kernel.
 """
@@ -96,6 +97,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_sky_spirv", "sky.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
            ("lt_omm_spirv", "omm.comp", []),
+           # (its windows, found once for each map and alpha reference: lt/omm_windows.comp)
+           ("lt_omm_windows_spirv", "omm_windows.comp", []),
            # (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*)
            ("lt_instances_spirv", "instances.comp", []),
            # (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)

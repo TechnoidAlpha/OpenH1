@@ -5,9 +5,8 @@ made once a map as they are first needed (the structure's, a definition's
 nodes', the box for one with none), each frame's instances of them on the
 objects' nodes, the static scenery left out, all let go of at the map's
 end, each BSP's kept by its index (a switch back makes nothing again); and
-with debug.rt_render_geometry, the structure's render mesh in its collision
-mesh's place from the frame after (its opaque triangles alone), the
-collision mesh let go of then. */
+with debug.rt_render_geometry, the structure's render mesh from its first
+frame (its opaque triangles first), no collision mesh made beside it. */
 
 #include "harness.h"
 #include "world_ao.h"
@@ -152,6 +151,24 @@ short world_rt_source_detail(long definition, long object_index)
 	return 0;
 }
 
+short world_rt_source_details(long definition, short *details, short maximum)
+{
+	(void)definition;
+	if (maximum < 1)
+		return 0;
+	details[0] = 0;
+	return 1;
+}
+
+/* (the map's object definitions: none listed here, so the map's load
+makes none ahead of their drawing, as these cases count them) */
+long world_rt_source_definitions(long *definitions, long maximum)
+{
+	(void)definitions;
+	(void)maximum;
+	return 0;
+}
+
 long world_rt_source_model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh,
 	float (*inverses)[3][4])
 {
@@ -246,6 +263,11 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 {
 	return map->bitmap == 200 ? (void const *)base_header : map->bitmap == 201 && bump_loaded ? (void const *)bump_header :
 		NULL;
+}
+
+void const *world_rt_source_texture_now(struct world_rt_source_map const *map)
+{
+	return world_rt_source_texture(map);
 }
 
 /* (a light's gel's cube map: none loaded here) */
@@ -833,16 +855,12 @@ static void render_case(void)
 	int asked;
 
 	render_on = 1;
-	/* the first frame: the collision mesh alone, as without the switch (a
-	load waits for nothing more) */
+	/* the first frame (the map's load): the render mesh at once, no
+	collision mesh: its opaque triangles, then its alpha-tested one */
 	world_rt_frame(1);
-	CHECK(mesh_count == 3 && render_asked == 0, "the first frame: %d meshes, %d asked", mesh_count, render_asked);
-	CHECK(instance_of(0, WORLD_RT_STRUCTURE)->mesh == 1, "the collision mesh first");
-	/* the next: the render mesh, in the collision mesh's place: its opaque
-	triangles, then its alpha-tested one */
-	world_rt_frame(2);
-	CHECK(mesh_count == 4 && meshes[3].id == 4 && meshes[3].count == 3 && meshes[3].first[2] == 0.0f &&
-		meshes[3].first[5] == 1.0f, "the render mesh: %d %lu %lu", mesh_count, meshes[3].id, meshes[3].count);
+	CHECK(mesh_count == 3 && meshes[0].id == 1 && meshes[0].count == 3 && meshes[0].first[2] == 0.0f &&
+		meshes[0].first[5] == 1.0f, "the render mesh: %d %lu %lu", mesh_count, meshes[0].id, meshes[0].count);
+	CHECK(structure_asked == 0, "the collision mesh read %d times", structure_asked);
 	CHECK(render_filled == 1 && drawn.opaque_count == 2 && drawn.vertex_count == 7, "filled %d, %u opaque",
 		render_filled, drawn.opaque_count);
 	/* (its materials the map's, both new to it; the alpha-tested one's alpha
@@ -857,45 +875,42 @@ static void render_case(void)
 	CHECK(textures_sendings == 1 && textures_count == 3, "the textures sent: %d, %lu", textures_sendings, textures_count);
 	CHECK(textures_sent[0].header == base_header && textures_sent[0].slot == carried[0].base_map &&
 		textures_sent[2].slot == carried[1].bump_map && !textures_sent[2].header, "the textures' headers");
-	CHECK(instance_count == 4 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 4, "the structure's instance: %u",
+	CHECK(instance_count == 4 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 1, "the structure's instance: %u",
 		instance_of(0, WORLD_RT_STRUCTURE)->mesh);
-	/* (and its collision mesh let go of) */
-	CHECK(released_count == 1 && released[0] == 1, "let go of: %d %lu", released_count, released[0]);
+	/* (and nothing let go of: no collision mesh was made) */
+	CHECK(released_count == 0, "let go of: %d", released_count);
 	/* made once; a texture sent again only as it changes */
 	world_rt_frame(3);
-	CHECK(mesh_count == 4 && render_filled == 1 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 4, "made again: %d",
+	CHECK(mesh_count == 3 && render_filled == 1 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 1, "made again: %d",
 		mesh_count);
 	CHECK(textures_sendings == 1, "the textures sent again: %d", textures_sendings);
 	bump_loaded = 1;
 	world_rt_frame(4);
 	CHECK(textures_sendings == 2 && textures_count == 1 && textures_sent[0].header == bump_header &&
 		textures_sent[0].slot == carried[1].bump_map, "the bump map once loaded: %d %lu", textures_sendings, textures_count);
-	/* another BSP: its collision mesh, then its render mesh, whose materials
-	the map has already */
+	/* another BSP: its render mesh at once, whose materials the map has
+	already */
 	bsp_index = 1;
 	world_rt_frame(5);
-	CHECK(mesh_count == 5 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 5, "another BSP's collision mesh");
-	world_rt_frame(6);
-	CHECK(mesh_count == 6 && meshes[5].count == 3 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 6,
+	CHECK(mesh_count == 4 && meshes[3].count == 3 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 4,
 		"another BSP's render mesh");
 	CHECK(drawn.material_count == 0 && drawn_materials[2] == 1, "its materials carried again: %u", drawn.material_count);
-	CHECK(released_count == 2 && released[1] == 5, "another BSP's collision mesh let go of: %d", released_count);
+	CHECK(released_count == 0 && structure_asked == 0, "another BSP's collision mesh: %d %d", released_count,
+		structure_asked);
 	/* back to the first: its render mesh at once, nothing made or read */
 	bsp_index = 0;
 	asked = render_asked;
 	world_rt_frame(7);
-	CHECK(mesh_count == 6 && render_asked == asked && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 4,
+	CHECK(mesh_count == 4 && render_asked == asked && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 1,
 		"back to the first BSP: %d meshes, its render mesh %u", mesh_count, instance_of(0, WORLD_RT_STRUCTURE)->mesh);
 	world_rt_frame(8);
-	CHECK(mesh_count == 6 && render_asked == asked, "back to the first BSP, the frame after: %d", mesh_count);
-	/* the map's end: the collision mesh first again, the materials and
-	textures the next map's */
+	CHECK(mesh_count == 4 && render_asked == asked, "back to the first BSP, the frame after: %d", mesh_count);
+	/* the map's end: its render mesh again at the next map's first frame,
+	the materials and textures the next map's */
 	world_rt_map_unloaded();
 	world_rt_frame(9);
-	CHECK(mesh_count == 9 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 1, "after the map's end: %d", mesh_count);
-	world_rt_frame(10);
-	CHECK(mesh_count == 10 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 4 && drawn.material_count == 2,
-		"its render mesh again: %u materials", drawn.material_count);
+	CHECK(mesh_count == 7 && instance_of(0, WORLD_RT_STRUCTURE)->mesh == 1 && drawn.material_count == 2,
+		"after the map's end: %d meshes, %u materials", mesh_count, drawn.material_count);
 	CHECK(textures_count == 3, "its textures again: %lu", textures_count);
 }
 
@@ -1016,13 +1031,9 @@ static void order_case(void)
 	unsigned long material;
 
 	render_on = eval_on = 1;
-	/* (the first frame: the collision mesh alone, no material yet, so no
-	draw is named) */
+	/* (the first frame: the render mesh's two, sent with the frame, before
+	its draws) */
 	world_rt_frame(1);
-	CHECK(!world_rt_material_pass_on() && world_rt_material_of(&shader_tags[100], 0) == 0 && evals_sent == 0,
-		"the first frame: %d evaluations", evals_sent);
-	/* (the next: the render mesh's two, sent with the frame, before its draws) */
-	world_rt_frame(2);
 	CHECK(world_rt_material_pass_on() && evals_sent == 2, "the render mesh's evaluations: %d", evals_sent);
 	material = world_rt_material_of(&shader_tags[100], 0);
 	CHECK(material == 1, "shader 100's material: %lu", material);
@@ -1035,7 +1046,7 @@ static void order_case(void)
 	drawn_with(world_rt_material_of_model(&shader_tags[150], 0));
 	CHECK(evals_sent == 4, "the draws' evaluations: %d", evals_sent);
 	/* (none sent again) */
-	world_rt_frame(3);
+	world_rt_frame(2);
 	drawn_with(world_rt_material_of(&shader_tags[150], 0));
 	CHECK(evals_sent == 4, "sent again: %d", evals_sent);
 }

@@ -16,6 +16,12 @@
 // inside the micro-triangle are those about its corners' box in that level's texels, one more each way for the filter's
 // sub-texel rounding (its weights' fixed point, at most 1/256 texel off, and the coordinates' float rounding, far less).
 // Its corners on the micro-triangle by the curve the extension orders them by (the "bird" curve: index2bary).
+// The texels are not read here: lt/omm_windows.comp has found, once for each map and alpha reference the build's
+// triangles use, for each texel of each level whether any of the 4x4 texels from it (wrapped) passes and whether any
+// fails. A level's box (at least 4 texels each way, or the whole map where the map is narrower) is the union of the
+// windows from its first texel every 4 and from its last but 3, so its answer is theirs: the same texels compared
+// with the same reference, each read once for the map instead of once for each micro-triangle and level (the
+// main menu's 1728 triangles: 92 million micro-triangles, each reading every level).
 // The mesh's alpha-tested triangles that are transparent materials (glass, water: tinted, candidate_through) are not
 // made here: their special index keeps them candidates (FULLY_UNKNOWN_OPAQUE).
 
@@ -29,12 +35,20 @@ layout(set = 0, binding = 0, std430) buffer States
 {
     uint words[];
 } states;
-// the first four words the jobs' count and the groups a row of the dispatch has; then each job four words: the mesh's
-// record (its id << 2), the triangle (the mesh's own index), its level, its states' first word
+// the first four words the jobs' count, the groups a row of the dispatch has, the windows' sets' count and the word
+// their records start at; then each job four words: the mesh's record (its id << 2), the triangle (the mesh's own
+// index), its level, its states' first word; then each job's windows' set (a word each); then each set's record:
+// a material of it (its map and alpha reference the set's), its first word in the windows, its words, 0
 layout(set = 0, binding = 1, std430) readonly buffer Jobs
 {
-    uvec4 jobs[];
+    uint words[];
 } jobs;
+// each set's windows, level after level: two bits a texel (row-major, 16 to a word, the first low): any of the
+// window's texels passes (1), any fails (2)
+layout(set = 0, binding = 2, std430) readonly buffer Windows
+{
+    uint words[];
+} windows;
 layout(set = 1, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
@@ -93,18 +107,30 @@ void index2bary(uint index, uint level, out vec2 c0, out vec2 c1, out vec2 c2)
     c2 = at + vec2(0.0, d);
 }
 
+// (a level's windows' answer for the window from its texel (x, y), wrapped) found into passes and fails
+void window_read(uint first, ivec2 size, int x, int y, inout bool passes, inout bool fails)
+{
+    uint texel = uint(((y % size.y) + size.y) % size.y) * uint(size.x) + uint(((x % size.x) + size.x) % size.x);
+    uint bits = (windows.words[first + (texel >> 4)] >> ((texel & 15u) * 2u)) & 3u;
+    passes = passes || (bits & 1u) != 0u;
+    fails = fails || (bits & 2u) != 0u;
+}
+
 void main()
 {
-    uint job = gl_WorkGroupID.y * jobs.jobs[0].y + gl_WorkGroupID.x;
-    if (job >= jobs.jobs[0].x)
+    uint job_count = jobs.words[0], row = jobs.words[1];
+    uint job = gl_WorkGroupID.y * row + gl_WorkGroupID.x;
+    if (job >= job_count)
         return;
-    uvec4 given = jobs.jobs[job + 1u];
+    uvec4 given = uvec4(jobs.words[4u + job * 4u], jobs.words[5u + job * 4u], jobs.words[6u + job * 4u],
+        jobs.words[7u + job * 4u]);
+    uint set = jobs.words[4u + job_count * 4u + job];
+    uint windows_first = jobs.words[jobs.words[3] + set * 4u + 1u];
     uint record = given.x, primitive = given.y, level = given.z, first = given.w;
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
-    float reference = uintBitsToFloat(table.words[at + 3u]);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     vec2 uv[3];
     for (int corner = 0; corner < 3; corner++)
@@ -125,6 +151,7 @@ void main()
             st[k] = uv[0] + (uv[1] - uv[0]) * c[k].x + (uv[2] - uv[0]) * c[k].y;
         vec2 low = min(st[0], min(st[1], st[2])), high = max(st[0], max(st[1], st[2]));
         bool passes = false, fails = false;
+        uint level_first = windows_first;
         for (int lod = 0; lod < levels && !(passes && fails); lod++)
         {
             ivec2 size = textureSize(hit_textures[nonuniformEXT(slot)], lod);
@@ -132,18 +159,22 @@ void main()
             ivec2 from = ivec2(floor(low * vec2(size) - 0.5)) - 1, to = ivec2(floor(high * vec2(size) - 0.5)) + 2;
             // (a box wider than the map: every texel)
             to = min(to, from + size - 1);
-            for (int y = from.y; y <= to.y && !(passes && fails); y++)
+            // (the windows from its first texel every 4, then from its last but 3; a map narrower than 4: the
+            // one window from its first, which is the whole map that way, as the box is)
+            for (int y = from.y; !(passes && fails); y += 4)
             {
-                for (int x = from.x; x <= to.x && !(passes && fails); x++)
+                int wy = size.y < 4 ? from.y : min(y, to.y - 3);
+                for (int x = from.x; !(passes && fails); x += 4)
                 {
-                    ivec2 texel = ivec2(((x % size.x) + size.x) % size.x, ((y % size.y) + size.y) % size.y);
-                    float alpha = texelFetch(hit_textures[nonuniformEXT(slot)], texel, lod).a;
-                    if (alpha > reference)
-                        passes = true;
-                    else
-                        fails = true;
+                    int wx = size.x < 4 ? from.x : min(x, to.x - 3);
+                    window_read(level_first, size, wx, wy, passes, fails);
+                    if (size.x < 4 || wx == to.x - 3)
+                        break;
                 }
+                if (size.y < 4 || wy == to.y - 3)
+                    break;
             }
+            level_first += (uint(size.x) * uint(size.y) + 15u) >> 4;
         }
         uint state = passes && fails ? 3u : passes ? 1u : 0u;
         uint bit = micro * 2u;

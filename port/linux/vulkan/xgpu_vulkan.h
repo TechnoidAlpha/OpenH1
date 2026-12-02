@@ -1098,6 +1098,9 @@ struct xgpu_world_ao_instance_move;
 void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, uint32_t count);
 /* the scene's own kernels' pipelines made (a map's preparation) */
 void xgpu_vulkan_rt_prepare(void);
+/* the loading screen's state (xgpu_vulkan_loading): with the game's first
+picture of a map ready, the ray-traced scene settled before play */
+void xgpu_vulkan_rt_loading(int active, int ready);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
 /* the same scene with every object triangle a candidate (the scene itself

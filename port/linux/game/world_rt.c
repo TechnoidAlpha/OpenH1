@@ -23,9 +23,10 @@ past the GPU's budget (halo_world_rt_budget: the render meshes' and the
 posed skinned objects' bytes, estimated at WORLD_RT_TRIANGLE_BYTES a
 triangle; logged once a map), where a definition's or the level's
 collision meshes stand in for what is left. The structure is traced as
-drawn: its render mesh, made the frame after its collision mesh,
-which stands in for it until then (so that a load waits for no more than it
-did) and is let go of as the render mesh takes its place. That mesh is
+drawn: its render mesh, made as its BSP is first drawn (the map's
+preparation, under the loading screen, where the renderer makes its
+structure and micromap before play), its collision mesh only where the
+render mesh cannot be made or is past the budget. That mesh is
 indexed, its opaque triangles then its alpha-tested ones (whose rays test
 their alpha maps), with what a ray's hit reads (halo_world_rt_mesh): each
 vertex's coordinates, normal and tangent, each triangle's material, and the
@@ -129,6 +130,9 @@ struct world_rt_slot
 	int sent, gone;
 	/* a cube map's (a light's gel: world_rt_gel_slot) */
 	int cube;
+	/* a material's alpha map (its texture read now at a map's load, for
+	its micromaps: world_rt_preload) */
+	int alpha;
 };
 /* (a map's slot whose texture was found loaded is found again only after
 the texture cache lets a texture go: world_rt_textures_frame) */
@@ -191,6 +195,9 @@ static struct
 	unsigned long structure, box;
 	short bsp_index;
 	int render_due;
+	/* the map's object types' meshes made (world_rt_preload: once a map),
+	and their alpha maps read now while it runs */
+	int preloaded, preloading;
 	long collision_count;
 	struct
 	{
@@ -587,7 +594,10 @@ static void world_rt_structure(void)
 	world_rt.render_due = 0;
 	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS)
 		return;
-	/* (its render mesh, made before) */
+	/* (its render mesh, made before; else made now, as the BSP loads, so
+	that its structure, micromap and compaction are made under the
+	loading screen, never in the first frames of play: the collision mesh
+	only where it cannot be, or past the budget) */
 	if (world_rt.render_geometry)
 	{
 		if (world_rt.bsps[bsp_index].render)
@@ -596,7 +606,9 @@ static void world_rt_structure(void)
 			platform_log("world ao: the ray-traced scene's structure, BSP %d: its render mesh kept", (int)bsp_index);
 			return;
 		}
-		world_rt.render_due = 1;
+		world_rt_structure_render();
+		if (world_rt.structure)
+			return;
 	}
 	/* (its collision mesh, made before) */
 	if (world_rt.bsps[bsp_index].collision)
@@ -675,6 +687,7 @@ static void world_rt_textures_frame(void)
 		if (slot->gone || (!slot->image && slot->sent && slot->header && !evicted))
 			continue;
 		header = slot->image ? NULL : slot->cube ? world_rt_source_cube_texture(&slot->map) :
+			world_rt.preloading && slot->alpha ? world_rt_source_texture_now(&slot->map) :
 			world_rt_source_texture(&slot->map);
 		serial = slot->image ? world_rt_source_image(slot->image) : 0;
 		if (slot->sent && header == slot->header && serial == slot->serial)
@@ -934,6 +947,8 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->alpha_cutoff = source->alpha_cutoff;
 	made->alpha_map = source->alpha_map >= 0 && source->alpha_map < WORLD_RT_MAPS ?
 		world_rt_slot(&source->maps[source->alpha_map], 0) : 0;
+	if (made->alpha_map && world_rt.slots)
+		world_rt.slots[made->alpha_map].alpha = 1;
 	made->alpha_scale[0] = source->alpha_scale[0];
 	made->alpha_scale[1] = source->alpha_scale[1];
 	made->base_map = world_rt_slot(&source->maps[WORLD_RT_MAP_BASE], 0);
@@ -1923,6 +1938,230 @@ static void world_rt_instances_send(long count)
 	world_rt.instances_sent = 1;
 }
 
+/* ---------- the map's object types at its load
+
+Every object definition of the map, at each detail its model draws geometry
+of its own (world_rt_source_details), made as the map loads (its first
+frame, its preparation's, under the loading screen) rather than as each is
+first drawn: their meshes, micromaps and structures are made before play
+(the renderer's settling, xgpu_vulkan_rt_loading), and their alpha maps
+read now for those micromaps. Only where all of it fits what the scene
+holds (its meshes' ids, the definitions' table, the materials, the
+textures' slots, the GPU's budget for meshes as drawn), counted from the
+definitions' own meshes first; else none, each made as drawn, as before,
+so that the map's later BSPs and the objects drawn keep their room. */
+
+/* (world_rt_preload's count) the maps and images a mesh's materials would
+take that no slot has yet, and the materials no key has, each once */
+struct world_rt_preload_count
+{
+	struct world_rt_source_map *maps;
+	unsigned int *images;
+	struct world_rt_material_key *keys;
+	long map_count, image_count, key_count;
+};
+
+static int world_rt_preload_map(struct world_rt_preload_count *counted, struct world_rt_source_map const *map,
+	unsigned int image)
+{
+	long index;
+
+	if ((!map || map->bitmap == -1) && !image)
+		return 1;
+	for (index = 1; world_rt.slots && index < world_rt.slot_count; index++)
+	{
+		struct world_rt_slot const *slot = &world_rt.slots[index];
+
+		if (image ? slot->image == image && !slot->gone :
+			!slot->cube && slot->map.bitmap == map->bitmap && slot->map.index == map->index)
+			return 1;
+	}
+	if (image)
+	{
+		for (index = 0; index < counted->image_count; index++)
+			if (counted->images[index] == image)
+				return 1;
+		if (counted->image_count >= WORLD_RT_TEXTURES)
+			return 0;
+		counted->images[counted->image_count++] = image;
+		return 1;
+	}
+	for (index = 0; index < counted->map_count; index++)
+		if (counted->maps[index].bitmap == map->bitmap && counted->maps[index].index == map->index)
+			return 1;
+	if (counted->map_count >= WORLD_RT_TEXTURES)
+		return 0;
+	counted->maps[counted->map_count++] = *map;
+	return 1;
+}
+
+/* (world_rt_material's key, a model's: no lightmap) each of a mesh's
+materials no key has, and its maps, counted */
+static int world_rt_preload_materials(struct world_rt_preload_count *counted, struct world_rt_source_mesh const *mesh)
+{
+	long material, index;
+	int map;
+
+	for (material = 0; material < mesh->material_count; material++)
+	{
+		struct world_rt_source_material const *source = &mesh->materials[material];
+		struct world_rt_material_key key;
+
+		memset(&key, 0, sizeof(key));
+		key.shader = source->shader;
+		key.lightmap.bitmap = -1;
+		key.alpha_scale[0] = source->alpha_scale[0];
+		key.alpha_scale[1] = source->alpha_scale[1];
+		key.permutation = source->permutation;
+		key.as_model = source->as_model;
+		for (index = 0; world_rt.materials && index < world_rt.material_count; index++)
+			if (memcmp(&key, &world_rt.materials[index], sizeof(key)) == 0)
+				break;
+		if (world_rt.materials && index < world_rt.material_count)
+			continue;
+		for (index = 0; index < counted->key_count; index++)
+			if (!memcmp(&counted->keys[index], &key, sizeof(key)))
+				break;
+		if (index < counted->key_count)
+			continue;
+		if (counted->key_count >= WORLD_RT_MATERIALS)
+			return 0;
+		counted->keys[counted->key_count++] = key;
+		if (source->alpha_map >= 0 && source->alpha_map < WORLD_RT_MAPS &&
+			!world_rt_preload_map(counted, &source->maps[source->alpha_map], 0))
+			return 0;
+		for (map = 0; map < WORLD_RT_MAPS; map++)
+			if (!world_rt_preload_map(counted, &source->maps[map], 0))
+				return 0;
+		if (!world_rt_preload_map(counted, NULL, source->normal_image) ||
+			!world_rt_preload_map(counted, NULL, source->orm_image))
+			return 0;
+	}
+	return 1;
+}
+
+/* (world_rt_definition's table) whether a definition's detail has its entry */
+static int world_rt_definition_kept(long definition, short detail)
+{
+	unsigned long slot = (((unsigned long)definition + (unsigned long)detail * 40503UL) * 2654435761UL) &
+		(WORLD_RT_DEFINITIONS - 1);
+	long probes;
+
+	for (probes = 0; world_rt.definitions && probes < WORLD_RT_DEFINITIONS;
+		probes++, slot = (slot + 1) & (WORLD_RT_DEFINITIONS - 1))
+	{
+		if (world_rt.definitions[slot].definition == -1)
+			return 0;
+		if (world_rt.definitions[slot].definition == definition && world_rt.definitions[slot].detail == detail)
+			return 1;
+	}
+	return 0;
+}
+
+static void world_rt_preload(void)
+{
+	struct world_rt_preload_count counted;
+	long *definitions = NULL, count, index, entries = 0, kept = 0, meshes = 0, triangles = 0, made = 0;
+	short details[WORLD_RT_DETAILS], detail_count, detail;
+	const char *why = NULL;
+	unsigned long long started = platform_shared_clock_microseconds();
+
+	world_rt.preloaded = 1;
+	if (!world_rt.render_geometry)
+		return;
+	memset(&counted, 0, sizeof(counted));
+	count = world_rt_source_definitions(NULL, 0);
+	definitions = count > 0 ? malloc(sizeof(*definitions) * (size_t)count) : NULL;
+	counted.maps = malloc(sizeof(*counted.maps) * WORLD_RT_TEXTURES);
+	counted.images = malloc(sizeof(*counted.images) * WORLD_RT_TEXTURES);
+	counted.keys = malloc(sizeof(*counted.keys) * WORLD_RT_MATERIALS);
+	if (!definitions || !counted.maps || !counted.images || !counted.keys)
+		goto done;
+	count = world_rt_source_definitions(definitions, count);
+	if (world_rt.definitions)
+		for (index = 0; index < WORLD_RT_DEFINITIONS; index++)
+			kept += world_rt.definitions[index].definition != -1;
+	/* (what they would take, counted from their meshes) */
+	for (index = 0; index < count && !why; index++)
+	{
+		float sphere[4];
+		int item;
+		short nodes = world_rt_source_definition(definitions[index], sphere, &item);
+
+		if (nodes <= 0)
+			continue;
+		detail_count = world_rt_source_details(definitions[index], details, WORLD_RT_DETAILS);
+		for (detail = 0; detail < detail_count && !why; detail++)
+		{
+			struct world_rt_source_mesh mesh;
+			long expected;
+
+			if (world_rt_definition_kept(definitions[index], details[detail]))
+				continue;
+			memset(&mesh, 0, sizeof(mesh));
+			expected = world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL);
+			if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES)
+				continue;
+			if (!world_rt_source_mesh_make(&mesh) ||
+				world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL) != expected)
+				why = "its meshes could not be read";
+			else if (!world_rt_preload_materials(&counted, &mesh))
+				why = "past the materials or textures the scene holds";
+			world_rt_source_mesh_free(&mesh);
+			entries++;
+			/* (a mesh a node, and a node's additive parts' at most another) */
+			meshes += (long)nodes * 2;
+			triangles += expected;
+		}
+	}
+	if (!why && kept + entries >= WORLD_RT_DEFINITIONS)
+		why = "past the definitions' table";
+	if (!why && (long)world_rt.next_mesh + meshes > WORLD_RT_MESHES)
+		why = "past the scene's meshes";
+	if (!why && world_rt.material_count + counted.key_count > WORLD_RT_MATERIALS)
+		why = "past the scene's materials";
+	if (!why && (world_rt.slot_count > 0 ? world_rt.slot_count : 1) + counted.map_count + counted.image_count >
+		WORLD_RT_TEXTURES)
+		why = "past the scene's texture slots";
+	if (!why && world_rt.budgeted &&
+		world_rt.render_bytes + (unsigned long long)triangles * WORLD_RT_TRIANGLE_BYTES > world_rt.budget)
+		why = "past this GPU's budget";
+	if (why)
+	{
+		platform_log("world ao: the ray-traced scene's object types not made as the map loads (%ld definitions, %ld "
+			"details, %ld triangles, %ld materials and %ld textures new): %s; each made as drawn", count, entries,
+			triangles, counted.key_count, counted.map_count + counted.image_count, why);
+		goto done;
+	}
+	world_rt.preloading = 1;
+	for (index = 0; index < count; index++)
+	{
+		float sphere[4];
+		int item;
+
+		if (world_rt_source_definition(definitions[index], sphere, &item) <= 0)
+			continue;
+		detail_count = world_rt_source_details(definitions[index], details, WORLD_RT_DETAILS);
+		for (detail = 0; detail < detail_count; detail++)
+		{
+			if (world_rt_definition_kept(definitions[index], details[detail]))
+				continue;
+			if (world_rt_definition(definitions[index], details[detail]))
+				made++;
+		}
+	}
+	platform_log("world ao: the ray-traced scene's object types made as the map loads: %ld definitions' details, %ld "
+		"of them with meshes as drawn (%ld triangles counted, %ld materials and %ld textures new), %.0f ms", made, entries,
+		triangles,
+		counted.key_count, counted.map_count + counted.image_count,
+		(double)(platform_shared_clock_microseconds() - started) / 1000.0);
+done:
+	free(definitions);
+	free(counted.maps);
+	free(counted.images);
+	free(counted.keys);
+}
+
 void world_rt_frame(unsigned long frame)
 {
 	long object_count, object_index, count = 0, pose_count = 0;
@@ -1950,7 +2189,12 @@ void world_rt_frame(unsigned long frame)
 	world_rt.adding_object = world_rt.adding_definition = -1;
 	world_rt.glow_count = 0;
 	world_rt_structure();
+	/* (the map's object types', once, as it loads; their alpha maps read
+	with this frame's textures) */
+	if (!world_rt.preloaded)
+		world_rt_preload();
 	world_rt_textures_frame();
+	world_rt.preloading = 0;
 	if (world_rt.structure)
 	{
 		static const float identity[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f },
@@ -2209,6 +2453,7 @@ void world_rt_map_unloaded(void)
 	world_rt.structure = world_rt.box = 0;
 	world_rt.bsp_index = -1;
 	world_rt.render_due = 0;
+	world_rt.preloaded = world_rt.preloading = 0;
 	memset(world_rt.bsps, 0, sizeof(world_rt.bsps));
 	free(world_rt.materials);
 	world_rt.materials = NULL;
