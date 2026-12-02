@@ -160,6 +160,10 @@ static struct
 	struct insertion_ride rides[ROYALE_INSERTION_MAXIMUM_RIDES];
 	short ride_limit;
 	long debug_ride_lose_ticks;
+	/* (a test's HALO_ROYALE_RIDE_STRAND, 0 for never) 1: a winner the full
+	table turns away is not dropped, as one with no unit yet, and is left for
+	insertion_ride_strays; 2: that left off too, the test's control */
+	short debug_ride_strand;
 } insertion;
 
 static void insertion_log_area(char const *from);
@@ -1447,6 +1451,39 @@ static boolean insertion_ride_seat(struct insertion_ride *ride, long unit_index)
 	return TRUE;
 }
 
+/* a rider with no ride: the ride gave them up while they had no unit (the
+table full, no Pelican, or never seated in time, with a spawn still to come)
+and the unit came after. No one is left aboard nothing, where the fire burns
+no one and their squad counts as alive for good: they fall over their ride's
+spot, as its fallbacks do */
+static void insertion_ride_strays(void)
+{
+	struct data_iterator iterator;
+
+	data_iterator_new(&iterator, player_data);
+	while (data_iterator_next(&iterator) != NULL)
+	{
+		struct insertion_player *state = insertion_player_get(iterator.datum_index);
+		real_point3d point;
+		long unit_index;
+
+		if (!state || state->ride != NONE || !state->ride_spot_known ||
+			royale_player_state(iterator.datum_index) != ROYALE_PLAYER_IN_PELICAN)
+		{
+			continue;
+		}
+		unit_index = insertion_ride_unit(iterator.datum_index);
+		if (unit_index == NONE)
+			continue;
+		point.x = state->ride_spot_x;
+		point.y = state->ride_spot_y;
+		point.z = insertion.height;
+		insertion_drop_over(iterator.datum_index, unit_index, &point);
+		platform_log("royale insertion: slot %ld aboard no ride: falls over the spot (%.1f, %.1f), match tick %ld",
+			DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index), point.x, point.y, royale_match_time());
+	}
+}
+
 /* each tick, in any phase while a ride flies: the Pelican made at its start,
 the rider seated once they have a living unit, the Pelican flown on its path
 by the match's clock, the rider out (the drop's order: out of the seat, past
@@ -1594,6 +1631,8 @@ static void insertion_ride_fly(void)
 			object_delete(ride->pelican.object_index);
 		}
 	}
+	if (!over && insertion.debug_ride_strand != 2)
+		insertion_ride_strays();
 }
 
 /* ---------- public code */
@@ -1620,6 +1659,8 @@ void royale_insertion_start(struct royale_map_config const *config)
 			insertion.ride_limit = (short)PIN(atol(value), 0, ROYALE_INSERTION_MAXIMUM_RIDES);
 		value = royale_test_setting("HALO_ROYALE_RIDE_LOSE");
 		insertion.debug_ride_lose_ticks = value ? MAX(atol(value), 0) : 0;
+		value = royale_test_setting("HALO_ROYALE_RIDE_STRAND");
+		insertion.debug_ride_strand = value ? (short)PIN(atol(value), 0, 2) : 0;
 	}
 	insertion.config = config;
 	insertion.started = TRUE;
@@ -1832,7 +1873,9 @@ void royale_insertion_ride(long player_index, short reason)
 
 		platform_log("royale insertion: slot %ld falls over loot spot %d (%.1f, %.1f) instead (the rides' table full), "
 			"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), spot, point.x, point.y, royale_match_time());
-		if (unit_index != NONE)
+		/* (with no unit yet, or a test's HALO_ROYALE_RIDE_STRAND: left for
+		insertion_ride_strays, once a unit comes) */
+		if (unit_index != NONE && insertion.debug_ride_strand == 0)
 			insertion_drop_over(player_index, unit_index, &point);
 		return;
 	}
