@@ -615,6 +615,25 @@ static struct
 	(compose_model): its depth, stencil (the first-person weapon's mark) and
 	motion as ever, its colour the compose's */
 	int masking;
+	/* the window's depth target the walk is played over, the pre-pass's
+	depth and stencil copied into it at the pre-pass's end
+	(prepass_prime_end), and its image then; 0 none (another pre-pass begun,
+	its depth cleared, the frame ended). A model's masking draw over it is
+	left out where nothing it writes is read (masking_left_out) */
+	uint32_t walk_depth;
+	struct xgpu_vulkan_image *walk_depth_image;
+	/* the pre-pass's model draws in the material draw's place (draw_input),
+	in order, each one's material draw drawn or not (a bit each: models_drawn,
+	room for models_room); the walk played again from its BEGIN plays the
+	same draws in the same order (models_walked: the next one's place), so
+	that a masking draw is left out only where its material draw was drawn
+	(recorded: set by draw_pipeline as a material draw is recorded) */
+	uint8_t *models_drawn;
+	uint32_t models_seen, models_walked, models_room;
+	int recorded;
+	/* HALO_LT_MASKING_DRAWN=1: every masking draw drawn, as before (-1 not
+	read yet) */
+	int masking_drawn;
 	/* (a structure's material draw: its bump map, read as its lightmap
 	pass's stage 0 reads it (the texture pass's stage 0 sampler, the same
 	states: rasterizer_xbox_environment.c), at lt/material_draw.frag's
@@ -634,7 +653,7 @@ static struct
 	/* (and each structure material's draws this frame: its lightmap
 	passes' twins with inputs, as occluders, none; its material draws) */
 	uint32_t (*counted)[4];
-} material = { .check = -1 };
+} material = { .check = -1, .masking_drawn = -1 };
 
 /* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS), with
 the light pass: a glass draw's reflection is its own mirror ray's, traced
@@ -1312,6 +1331,8 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 		uint32_t index;
 
 		depth->depth_writes++;
+		if (stream.depth == material.walk_depth)
+			material.walk_depth = 0;
 		/* (cleared whole, one sample, one layer, the image the stream's own,
 		no smaller colour bound with it (the clear's rectangles are kept
 		inside both): its depth that value alone until its next write) */
@@ -3656,6 +3677,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		split_dynamic.stencil_reference = 0;
 		draw.dynamic = &split_dynamic;
 	}
+	if (material.drawing)
+		material.recorded = 1;
 	xgpu_vulkan_draw(&draw);
 	if (first_person)
 	{
@@ -4039,6 +4062,65 @@ static int compose_model(void)
 	return material.owned && material.replaces && material_model_drawn(stream.definition);
 }
 
+/* (the pre-pass: its next model draw's material draw drawn or not, as
+material.models_drawn keeps it) */
+static void model_drawn_note(int drawn)
+{
+	uint32_t index = material.models_seen;
+
+	if (index / 8 >= material.models_room)
+	{
+		uint32_t room = material.models_room ? material.models_room * 2 : 256;
+		uint8_t *grown = realloc(material.models_drawn, room);
+
+		/* (no room: this and the later ones as not drawn, their masking
+		draws drawn: past models_room) */
+		if (!grown)
+		{
+			material.models_seen = index + 1;
+			return;
+		}
+		memset(grown + material.models_room, 0, room - material.models_room);
+		material.models_drawn = grown;
+		material.models_room = room;
+	}
+	if (drawn)
+		material.models_drawn[index / 8] |= (uint8_t)(1u << (index % 8));
+	else
+		material.models_drawn[index / 8] &= (uint8_t)~(1u << (index % 8));
+	material.models_seen = index + 1;
+}
+
+/* (M3) a model's masking draw (compose_model) that changes nothing read
+after it, left out: the walk played over the window's depth as the
+pre-pass's end copied it (material.walk_depth: depth and stencil, its
+image unchanged since, not cleared), into which the draw's material draw
+(drawn: its place in the walk, walked, as model_drawn_note kept it; in
+its twin's place, the same vertex program, constants, depth function and
+stencil state) already wrote the depth and stencil the masking draw would
+write; its colour is masked; and its motion (display.temporal_aa's,
+draw_motion_drawn) is not drawn, or this frame's upscale is DLSS Ray
+Reconstruction's (xgpu_vulkan_dlss_lt_pending: the light pass handed over
+its frame, whose motion is the pre-pass's guides, never the window's).
+A world model's alone: the first-person weapon's are drawn as before
+(left out, the effects drawn after them, the muzzle flash, came out over
+the weapon: what they test of the window's depth and stencil there is not
+the copy's). HALO_LT_MASKING_DRAWN=1 draws them all, as before. */
+static int masking_left_out(uint32_t walked)
+{
+	struct stream_target *depth;
+
+	if (debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) || stream.preparing || !material.walk_depth ||
+		stream.depth != material.walk_depth || stream.views > 1 || MATERIAL_KIND() != MATERIAL_KIND_MODEL ||
+		walked >= material.models_seen ||
+		walked / 8 >= material.models_room || !(material.models_drawn[walked / 8] & (1u << (walked % 8))))
+		return 0;
+	depth = target_get(stream.depth);
+	if (!depth || depth->image != material.walk_depth_image)
+		return 0;
+	return !draw_motion_drawn() || xgpu_vulkan_dlss_lt_pending();
+}
+
 /* (M3) a surface the compose did not light, in a composed view: one that
 reads the world's light (its twin XGPU_STREAM_WORLD_AO_SAMPLED's), opaque,
 neither a structure pass the compose lit nor a model it composed: a
@@ -4087,6 +4169,7 @@ static void draw_input(const struct draw_input *input)
 	uint32_t id = stream.pipeline_id, stand_in = id ? stream.stand_ins[id] : 0;
 	const struct xgpu_stream_pipeline_define *definition = stream.definition;
 	struct xgpu_vulkan_pipeline_description pipeline;
+	uint32_t walked;
 
 	/* (the sky drawn for the light alone: into the sky's faces, nothing
 	else; with the pass off, nothing) */
@@ -4120,7 +4203,9 @@ static void draw_input(const struct draw_input *input)
 			return;
 		if (material.replaces && model)
 		{
+			material.recorded = 0;
 			(void)material_draw(input);
+			model_drawn_note(material.recorded);
 			return;
 		}
 		prepass_draw(input);
@@ -4132,6 +4217,11 @@ static void draw_input(const struct draw_input *input)
 			material_illumination_check(input);
 		return;
 	}
+	/* (the walk played again: its model draws' places, as the pre-pass
+	counted them) */
+	walked = material.walk_depth && material.replaces && MATERIAL_TAGGED() &&
+		(MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON) ?
+		material.models_walked++ : UINT32_MAX;
 	/* (the decals' categories ended without a category of their own after
 	them: the compose again at their pixels, before this draw) */
 	if (decal.pending && !decal_categories(sky.category))
@@ -4154,6 +4244,8 @@ static void draw_input(const struct draw_input *input)
 	if (compose_model())
 	{
 		decal_run_end();
+		if (masking_left_out(walked))
+			return;
 		material.masking = 1;
 		stream.world_now = 1;
 		(void)draw_pipeline(input, 0);
@@ -7402,6 +7494,9 @@ static void prepass_prime_end(uint32_t replay)
 	{
 		depth->written++;
 		depth->depth_writes++;
+		material.walk_depth = prepass.primed_depth;
+		material.walk_depth_image = depth->image;
+		material.models_walked = 0;
 		if (!prepass.primed_logged)
 		{
 			prepass.primed_logged = 1;
@@ -7627,6 +7722,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		static const float zero[4];
 		int32_t whole[1][4];
 
+		material.walk_depth = 0;
+		material.models_seen = 0;
 		/* (the decals of the view before composed, before this one's light) */
 		decal_compose_again();
 		/* (the last frame's inputs read for the last time: the light pass
@@ -8148,6 +8245,7 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	material.walk_depth = 0;
 	decal_run_end();
 	world_make_some();
 	prepass.twins_made = 0;
