@@ -80,6 +80,14 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 	return VK_NULL_HANDLE;
 }
 
+/* a kernel's source's name (xgpu_vulkan_lt.c, HALO_VK_PIPELINE_STATS'
+lines): none made here */
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
+{
+	(void)module;
+	return NULL;
+}
+
 /* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
 here, no skinned object traced */
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
