@@ -335,6 +335,7 @@ static struct
 	PFN_vkBindBufferMemory bind;
 	PFN_vkMapMemory map;
 	PFN_vkCmdPipelineBarrier barrier;
+	PFN_vkCmdFillBuffer fill;
 	PFN_vkCreateQueryPool create_queries;
 	PFN_vkDestroyQueryPool destroy_queries;
 	PFN_vkCmdResetQueryPool reset_queries;
@@ -4291,7 +4292,7 @@ static int rt_omm_pipeline_make(void)
 	if (rt.omm_pipeline)
 		return 1;
 	if (rt.omm_failed || !rt.create_pipeline_layout || !rt.create_compute || !rt.bind_pipeline || !rt.bind_sets ||
-		!rt.dispatch || !rt.hit_layout || !(module = xgpu_vulkan_lt_kernel("omm.comp")))
+		!rt.dispatch || !rt.fill || !rt.hit_layout || !(module = xgpu_vulkan_lt_kernel("omm.comp")))
 		goto failed;
 	memset(bindings, 0, sizeof(bindings));
 	for (which = 0; which < 2; which++)
@@ -4437,14 +4438,28 @@ static void rt_omm_make(VkCommandBuffer commands)
 	}
 	if (!mesh_count)
 		goto done;
+	/* (the states in the device's own memory, cleared there: the kernel
+	ORs each micro-triangle's state into them, an atomic a write, and the
+	builds read them. In the host's memory every one of those atomics
+	crossed the bus, hundreds of ms of GPU time for a map's first meshes
+	(b30's: 300 ms, the main menu's 22 MB of states: 540 ms) in the first
+	frames of play) */
 	if (job_count && (!rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-		VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, 1, &states) ||
+		VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, &states) ||
 		!rt_buffer_make((VkDeviceSize)(job_count + 1u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &jobs) ||
 		!rt_buffer_make((VkDeviceSize)job_count * sizeof(VkMicromapTriangleEXT),
 			VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, 1, &triangles)))
 		goto done;
 	if (job_count)
-		memset(states.mapped, 0, (size_t)words * 4u);
+	{
+		rt.fill(commands, states.buffer, 0, VK_WHOLE_SIZE, 0);
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+			NULL, 0, NULL);
+	}
 	job_words = jobs.mapped;
 	triangle_words = triangles.mapped;
 	/* (each mesh's jobs, triangles and indices; its micromap) */
@@ -5533,6 +5548,23 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 	return 1;
 }
 
+/* the scene's own kernels' pipelines (the instances' writer, the light
+tree's emitters' list, the skinning, the micromaps' states), made at a map's
+preparation, beside its draws' (xgpu_vulkan_lt_prepare): asked for at first
+use they were compiled on the render thread in the first frames of play,
+10 to 26 ms each with no cache. Each made once; one that cannot be made is
+left as it was, its work done as it is without it */
+void xgpu_vulkan_rt_prepare(void)
+{
+	if (!rt.ready)
+		return;
+	(void)rt_instances_pipeline_make();
+	(void)rt_emitters_pipeline_make();
+	(void)rt_skin_pipeline_make();
+	if (rt.micromaps)
+		(void)rt_omm_pipeline_make();
+}
+
 int xgpu_vulkan_rt_build(void)
 {
 	uint64_t serial = xgpu_vulkan_serial();
@@ -5711,6 +5743,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	LOAD(vkBindBufferMemory, bind)
 	LOAD(vkMapMemory, map)
 	LOAD(vkCmdPipelineBarrier, barrier)
+	LOAD(vkCmdFillBuffer, fill)
 	LOAD(vkCreateQueryPool, create_queries)
 	LOAD(vkDestroyQueryPool, destroy_queries)
 	LOAD(vkCmdResetQueryPool, reset_queries)
