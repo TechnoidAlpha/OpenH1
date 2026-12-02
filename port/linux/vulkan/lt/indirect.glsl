@@ -165,9 +165,9 @@ Hit air_hit(vec3 p, vec3 n, float wide)
     return here;
 }
 
-// (the kernels whose hits the light store lights: lt/store.glsl, trace's tag)
-#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_STORE) || \
-    defined(STORE_PATHS)
+// (the kernels whose hits the light store lights: lt/store.glsl, trace's tag; the bounce's, the reflections' and the
+// grid's only as their STORE_READ kernels, drawn where the store is on, so with it off they are as before it)
+#if defined(STORE_READ) || defined(LT_PART_STORE) || defined(STORE_PATHS)
 #define STORE_TAG
 #endif
 #include "store.glsl"
@@ -1833,6 +1833,12 @@ void cache_update_main(ivec2 texel)
                 origin = hit1.p + hit1.n * ray_lift(hit1.p);
                 wide = hit1.wide;
                 salt = 43.0;
+#ifdef STORE_PATHS
+                // (the store's paths end at v1: its static light whole in the store, its dynamic indirect the cache's
+                // there, which reads itself, as v2's does; v0's sample next, no v2: b30 1814 the store's paths 0.86
+                // to 0.42 ms)
+                vertex = 2;
+#endif
             }
         }
         else if (vertex == 2)
