@@ -1098,6 +1098,16 @@ void halo_world_rt_instance_colours(unsigned int const *words, unsigned long cou
 		xgpu_backend_world_rt_instance_colours(words, count);
 }
 
+_Static_assert(WORLD_RT_FACTS_INSTANCES == XGPU_WORLD_AO_MESH_INSTANCE_FACTS &&
+	WORLD_RT_FACTS_TEXTURES == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && WORLD_RT_FACT_STILL == XGPU_WORLD_RT_FACT_STILL,
+	"the renderer's facts");
+
+void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_facts(kind, pairs, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)

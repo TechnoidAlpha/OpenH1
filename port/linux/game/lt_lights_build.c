@@ -198,7 +198,8 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		out->id[0] = ((unsigned int)sky_index << 8) | (unsigned int)(index & 0xff);
 		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_SUN << 24;
 		out->kind = XGPU_LT_LIGHT_DIRECTIONAL;
-		out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT;
+		/* (the sky tag's: never changes, #1699) */
+		out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT | XGPU_LT_LIGHT_STILL;
 		out->object = 0xffffffffu;
 		out->gel_slot = -1;
 		out->gel_tag = -1;
@@ -236,7 +237,8 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 			out->id[0] = ((unsigned int)sky_index << 8) | 0xffu;
 			out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_SUN << 24;
 			out->kind = XGPU_LT_LIGHT_DIRECTIONAL;
-			out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT | XGPU_LT_LIGHT_REAL_SKY | XGPU_LT_LIGHT_SKY_DOME;
+			out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT | XGPU_LT_LIGHT_REAL_SKY | XGPU_LT_LIGHT_SKY_DOME |
+				XGPU_LT_LIGHT_STILL;
 			out->object = 0xffffffffu;
 			out->gel_slot = -1;
 			out->gel_tag = -1;
@@ -472,6 +474,9 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_COPY << 24) | number;
 		}
 		out->flags |= light->flags & 0x1fu;
+		/* (from its tags: lt_lights.c's lt_light_still, #1699) */
+		if (light->still)
+			out->flags |= XGPU_LT_LIGHT_STILL;
 		if (light->baked)
 			out->flags |= XGPU_LT_LIGHT_BAKED;
 		out->object = light->object != NONE ? (unsigned int)light->object : 0xffffffffu;

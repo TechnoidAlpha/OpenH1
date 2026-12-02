@@ -54,6 +54,10 @@ void light_disconnect_from_map(long light_index);
 void light_reconnect_to_map(long light_index);
 /* port: an object's light following it (object_connect_lights) */
 void light_port_follow_object(long light_index);
+/* port: whether a light's colour and power change only with its object
+(attached, no function or change colour drives them), and that object
+(render-only, read only) */
+boolean light_port_constant(long light_index, long *object_index);
 void lights_disconnect_from_structure_bsp(
 	void);
 void lights_reconnect_to_structure_bsp(

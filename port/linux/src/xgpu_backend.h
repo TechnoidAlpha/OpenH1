@@ -328,6 +328,9 @@ void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigne
 (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;
 void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count);
+/* facts for the ray-traced scene, count pairs of words (xgpu_stream.h's
+WORLD_AO_MESH _INSTANCE_FACTS or _TEXTURE_FACTS, kind) */
+void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, unsigned long count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */

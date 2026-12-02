@@ -521,7 +521,8 @@ int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maxim
 		out->id[0] = (unsigned int)index;
 		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_EMITTER << 24 | lt_emitters.generation;
 		out->kind = XGPU_LT_LIGHT_EMITTER;
-		out->flags = XGPU_LT_LIGHT_EMITTER_SOLVED;
+		/* (radiosity power from its shader: never changes, #1699) */
+		out->flags = XGPU_LT_LIGHT_EMITTER_SOLVED | XGPU_LT_LIGHT_STILL;
 		out->object = (unsigned int)lt_emitters.triangle_count;
 		out->owner = (unsigned int)lt_emitters.group_count;
 		out->gel_slot = lt_emitters.group_of[index];

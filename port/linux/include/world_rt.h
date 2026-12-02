@@ -429,6 +429,17 @@ load: world_rt.c's preload) */
 void const *world_rt_source_texture_now(struct world_rt_source_map const *map);
 /* ... a cube map's (a light's gel), the same */
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map);
+/* a lightmap page's size from its bitmap tag (width | height << 16; 0 none),
+its texels never read: the live bake's store density (#1699) */
+unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *map);
+/* whether an object can never move, from its tags and the scenario (#1699,
+~/dev/rt2-engine-static-design.md section 1): scenery, sound scenery or a
+light fixture, attached to nothing, with no animation graph, in no device
+group, its name (if any) not among the scripts' strings. A hint (the
+renderer demotes what it sees move); answered once an object handle, until
+world_rt_source_still_forget (a map unloaded). Read only */
+int world_rt_source_still(long object_index);
+void world_rt_source_still_forget(void);
 /* the engine's one material evaluation (~/dev/rt2-material-pass.md): a
 shader's (its tag index) evaluation as drawn with the permutation, from its
 tag (0: not a class the evaluation has yet, eval's class NONE); and its
@@ -500,6 +511,17 @@ int world_rt_source_glow(long shader, struct world_rt_source_shading const *shad
 /* the frame's glows (as xgpu_stream.h's WORLD_AO_MESH _GLOWS), sent before
 its instances as they change */
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count);
+/* facts for the renderer (#1699; xgpu_stream.h's WORLD_AO_MESH
+_INSTANCE_FACTS and _TEXTURE_FACTS, kind WORLD_RT_FACTS_*): pairs of words,
+count of pairs */
+enum
+{
+	WORLD_RT_FACTS_INSTANCES = 11,
+	WORLD_RT_FACTS_TEXTURES = 12,
+	/* (an instance's facts' still bit: xgpu_stream.h's XGPU_WORLD_RT_FACT_STILL) */
+	WORLD_RT_FACT_STILL = 1,
+};
+void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

@@ -570,6 +570,40 @@ static void lt_gather_sky(struct lt_inputs *in)
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));
 }
 
+/* (object_lights.c) whether a light's colour and power change only with its
+object, and that object */
+boolean light_port_constant(long light_index, long *object_index);
+
+/* whether a light of the frame's can never change its power, colour or
+place (#1699; lt_lights_inputs.h's still): one the game's light datum is
+(a game light, a copy of one on another marker, a fixture's light datum),
+constant (attached, no function or change colour drives it:
+light_port_constant) on an object that never moves (world_rt_source_still:
+its marker's place fixed); a fixture's attachment that has no datum
+(dynamic_lights.c's datumless: its tag's colour and intensity) on such an
+object. Not the port's own lights (light_sources.c's), nor one with no id.
+A hint: the backend demotes one it sees change (xgpu_vulkan_lt_lights.c) */
+static unsigned int lt_light_still(unsigned int source, unsigned long long key)
+{
+	long light = (long)(key & 0xffffffffull), object = NONE;
+
+	switch (source)
+	{
+	case XGPU_LT_LIGHT_SOURCE_GAME:
+	case XGPU_LT_LIGHT_SOURCE_COPY:
+		return light_port_constant(light, &object) && world_rt_source_still(object);
+	case XGPU_LT_LIGHT_SOURCE_FIXTURE:
+		/* (dynamic_lights.c's keys: a datumless attachment's its number
+		plus one in bits 40 on and its object's handle, a light datum's its
+		handle alone) */
+		if ((key >> 40) & 0xffffu)
+			return (unsigned int)world_rt_source_still(light);
+		return light_port_constant(light, &object) && world_rt_source_still(object);
+	default:
+		return 0;
+	}
+}
+
 /* the lights' part: each light as drawn and what its rasterizer light, its
 tag, its datum, the gel pass and its object say of it */
 static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_lights,
@@ -663,6 +697,7 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 			if (out->carrier_projectile)
 				out->visible_radius = object->object.bounding_sphere_radius;
 		}
+		out->still = lt_light_still(source, key);
 	}
 	lt_gather_visible(out_lights, count);
 }

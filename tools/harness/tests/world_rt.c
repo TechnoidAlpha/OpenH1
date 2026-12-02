@@ -270,6 +270,37 @@ void const *world_rt_source_texture_now(struct world_rt_source_map const *map)
 	return world_rt_source_texture(map);
 }
 
+/* (the renderer's facts, #1699: no lightmap page's size, no object still;
+each handing's pairs there and within their bound) */
+unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *map)
+{
+	(void)map;
+	return 0;
+}
+
+int world_rt_source_still(long object_index)
+{
+	(void)object_index;
+	return 0;
+}
+
+void world_rt_source_still_forget(void)
+{
+}
+
+/* (the instances' facts handed just before (their count; -1 none since the
+last instances): every whole list has its own, of its count, the wire's
+contract with the backend, xgpu_stream.h's _INSTANCE_FACTS) */
+static long facts_handed = -1;
+
+void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count)
+{
+	CHECK(pairs && count && (kind == WORLD_RT_FACTS_INSTANCES || kind == WORLD_RT_FACTS_TEXTURES) && count <= 4096,
+		"facts %u, %lu of them", kind, count);
+	if (kind == WORLD_RT_FACTS_INSTANCES)
+		facts_handed = (long)count;
+}
+
 /* (a light's gel's cube map: none loaded here) */
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)
 {
@@ -672,6 +703,8 @@ void halo_world_ao_mesh_release(unsigned long id)
 void halo_world_ao_instances(struct world_ao_instance const *given, unsigned long count)
 {
 	CHECK(count <= 16, "%lu instances", count);
+	CHECK(!count || facts_handed == (long)count, "%lu instances after %ld facts", count, facts_handed);
+	facts_handed = -1;
 	memcpy(instances, given, count * sizeof(*given));
 	instance_count = count;
 	instance_handings++;
