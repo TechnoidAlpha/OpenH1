@@ -15,7 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from tools import linux_guest_build  # noqa: E402
+from tools import linux_guest_build, vulkan_build  # noqa: E402
 from tools.ninja_syntax import Writer  # noqa: E402
 
 X86_64 = next(target for target in linux_guest_build.LINUX_GUESTS if target.name == "linux_x86_64")
@@ -35,6 +35,7 @@ def tree(tmp_path, monkeypatch):
     monkeypatch.setattr(linux_guest_build, "fetch_third_party", lambda third_party: fetches.append(third_party))
     monkeypatch.setattr(linux_guest_build, "fetch_vulkan_headers", lambda path: fetches.append(path))
     monkeypatch.setattr(linux_guest_build, "fetch_openxr_headers", lambda path: fetches.append(path))
+    monkeypatch.setattr(vulkan_build, "_fetch_glslang_source", lambda: True)
     return fetches
 
 

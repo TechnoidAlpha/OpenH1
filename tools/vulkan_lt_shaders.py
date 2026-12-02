@@ -6,8 +6,10 @@ xgpu_vulkan_lt_shaders.inc, which xgpu_vulkan_lt.c includes: the game needs no s
 kept in the tree and parallel changes to the GLSL never clash on it:
     python3 tools/vulkan_lt_shaders.py --out <file> [--depfile <file>] [--glslang <glslangValidator>]
     python3 tools/vulkan_lt_shaders.py --check      # every kernel compiles (and passes spirv-val, when it is here)
-glslangValidator is the PATH's unless --glslang (configure.py's: the PATH's, else a pinned release it downloads,
-tools/vulkan_build.py's glslang_validator); spirv-val checks each kernel when it is on the PATH.
+The build compiles with its one pinned glslang (--glslang: tools/vulkan_build.py's, made from its source by the build
+on Linux and macOS, never the computer's own). Run by hand, the compiler is GLSLANG_VALIDATOR, else that pinned one
+when a build has made it, else the PATH's glslangValidator. --check also has spirv-val check each kernel when it is on
+the PATH (the build does not: an older spirv-val than the pinned glslang refuses newer SPIR-V).
 
 The lighting at a reduced resolution (xgpu_vulkan_lt.c's lt_scaled): lt/scale.frag's DOWN and UP.
 E1/E2 (the flashlight's direct light, accumulated by count): lt/e1.vert, a triangle over the window, and lt/e1.frag.
@@ -40,8 +42,12 @@ FOLDER = ROOT / "port/linux/vulkan/lt"
 # xgpu_vulkan_lt.c's quoted include finds first)
 STALE = FOLDER / "xgpu_vulkan_lt_shaders.inc"
 DEFAULT_OUTPUT = ROOT / "build/lt/xgpu_vulkan_lt_shaders.inc"
-# (the compiler: --glslang, else GLSLANG_VALIDATOR, else the PATH's)
-GLSLANG = os.environ.get("GLSLANG_VALIDATOR") or "glslangValidator"
+# (the compiler: --glslang, else GLSLANG_VALIDATOR, else the build's pinned one (tools/vulkan_build.py's
+# GLSLANG_BINARY) when it is made, else the PATH's)
+sys.path.insert(0, str(ROOT))
+from tools.vulkan_build import GLSLANG_BINARY  # noqa: E402
+PINNED = ROOT / GLSLANG_BINARY
+GLSLANG = os.environ.get("GLSLANG_VALIDATOR") or (str(PINNED) if PINNED.is_file() else "glslangValidator")
 # (the array's name, the source, its defines)
 KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", []),
            ("lt_denoise_gradient_spirv", "denoise_gradient.frag", []),
@@ -130,8 +136,9 @@ def kernel_name(source: str, defines=()) -> str:
     return source
 
 
-def spirv(source: Path, defines=(), glslang=None) -> bytes:
-    """the kernel's SPIR-V; a GLSL error prints glslang's lines and raises CalledProcessError"""
+def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
+    """the kernel's SPIR-V (checked by spirv-val when validate and it is on the PATH); a GLSL error prints
+    glslang's lines and raises CalledProcessError"""
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
@@ -143,12 +150,12 @@ def spirv(source: Path, defines=(), glslang=None) -> bytes:
         if made.returncode:
             sys.stderr.write(made.stdout)
             raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
-        if shutil.which("spirv-val"):
+        if validate and shutil.which("spirv-val"):
             subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(output)], check=True)
         return output.read_bytes()
 
 
-def text(glslang=None) -> str:
+def text(glslang=None, validate=True) -> str:
     lines = [
         "/*",
         "XGPU_VULKAN_LT_SHADERS.INC",
@@ -159,7 +166,7 @@ def text(glslang=None) -> str:
         "",
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), KERNELS))
+        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate), KERNELS))
     for (name, _, _), words in zip(KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
@@ -184,15 +191,16 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT,
                         help=f"the file to write (default {DEFAULT_OUTPUT.relative_to(ROOT)})")
     parser.add_argument("--depfile", type=Path, help="also write the output's sources there, for ninja")
-    parser.add_argument("--glslang", help="the glslangValidator to compile with (default: the PATH's)")
+    parser.add_argument("--glslang", help="the glslangValidator to compile with (default: GLSLANG_VALIDATOR, the "
+                        "build's pinned one, the PATH's)")
     parser.add_argument("--check", action="store_true", help="only compile every kernel: fail on an error")
     parser.add_argument("--missing", action="store_true",
                         help="(the build's rule when configure.py had no glslangValidator) say so and fail")
     args = parser.parse_args()
     if args.missing:
-        print("tools/vulkan_lt_shaders.py: no glslangValidator for the light-transport kernels: install glslang "
-              "(apt glslang-tools, brew glslang), or let configure.py download its pinned release (it needs to be "
-              "online once), then run configure.py again", file=sys.stderr)
+        print("tools/vulkan_lt_shaders.py: no glslang for the light-transport kernels: configure.py fetches its "
+              "pinned one (tools/vulkan_build.py; it needs to be online once, and git, CMake and a C++ compiler "
+              "outside Windows): run configure.py again", file=sys.stderr)
         return 1
     if STALE.exists():
         print(f"tools/vulkan_lt_shaders.py: {STALE.relative_to(ROOT)} is made by the build now and not kept in the "
@@ -204,7 +212,7 @@ def main() -> int:
         print(f"tools/vulkan_lt_shaders.py: {glslang} not found", file=sys.stderr)
         return 1
     try:
-        made = text(glslang)
+        made = text(glslang, validate=args.check)
     except subprocess.CalledProcessError:
         return 1
     if args.check:
