@@ -1493,8 +1493,11 @@ static int rt_stand_in_make(void)
 the texture cache keeps them, and one made again is seen), at most
 RT_TEXTURES_FOUND new ones; a slot whose view changed changes the hit
 sets' version */
-/* (xgpu_vulkan_rt_loading's: the scene settled now, the textures found all at once) */
+/* (xgpu_vulkan_rt_loading's: the scene settled now, the materials'
+alpha maps found all at once, which its micromaps wait for; the other
+slots as in play, RT_TEXTURES_FOUND a frame) */
 static int rt_settling;
+static unsigned char rt_settle_alpha[RT_TEXTURE_SLOTS];
 
 static void rt_textures_find(void)
 {
@@ -1515,8 +1518,8 @@ static void rt_textures_find(void)
 		rt.texture_stamps[slot] = 0;
 		if (stage->source == XGPU_STREAM_SOURCE_NONE)
 			continue;
-		/* (under the loading screen every one: rt_settle) */
-		if (!rt.texture_views[slot] && !rt_settling)
+		/* (under the loading screen every alpha map: rt_settle) */
+		if (!rt.texture_views[slot] && !(rt_settling && rt_settle_alpha[slot]))
 		{
 			if (found >= RT_TEXTURES_FOUND)
 				continue;
@@ -5709,7 +5712,7 @@ static uint64_t rt_settle_left(void)
 
 /* the scene made whole while the loading screen is still up (the game's
 first picture of a map, its meshes and maps given: xgpu_vulkan_rt_loading):
-every texture slot found, every micromap whose maps are found made, every
+every material's alpha map found (the other slots as in play), every micromap whose maps are found made, every
 mesh built and compacted, each round submitted and waited for, until a
 round leaves nothing or changes nothing. In play the same work came over
 the first frames (16 slots found a frame, a mesh's micromap once its maps
@@ -5723,6 +5726,12 @@ static void rt_settle(void)
 
 	if (!rt.ready)
 		return;
+	memset(rt_settle_alpha, 0, sizeof(rt_settle_alpha));
+	for (rounds = 0; rounds < XGPU_WORLD_RT_MATERIALS; rounds++)
+		if (rt.materials_kept[rounds].alpha_map)
+			rt_settle_alpha[rt.materials_kept[rounds].alpha_map < RT_TEXTURE_SLOTS ?
+				rt.materials_kept[rounds].alpha_map : RT_TEXTURE_SLOTS - 1] = 1;
+	rounds = 0;
 	rt_settling = 1;
 	for (;;)
 	{
