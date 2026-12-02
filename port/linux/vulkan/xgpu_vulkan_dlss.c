@@ -1556,8 +1556,11 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 		ok = dlss.calls->rr_evaluate(commands, context->feature, &frame);
 		context->fresh = 0;
 		/* (written in place: xgpu_vulkan_outside_end's barrier orders it
-		before what reads the destination next) */
-		if (ok && !direct)
+		before what reads the destination next; only a refused frame
+		fails, never a frame written in place) */
+		if (!ok)
+			xgpu_vulkan_fail("DLSS Ray Reconstruction: a frame not recorded");
+		else if (!direct)
 		{
 			rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -1567,8 +1570,6 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 			blit(commands, context->output_image.image, whole, xgpu_vulkan_image_handle(destination),
 				destination_rectangle, VK_FILTER_NEAREST);
 		}
-		else
-			xgpu_vulkan_fail("DLSS Ray Reconstruction: a frame not recorded");
 	}
 	xgpu_vulkan_outside_end(commands);
 	xgpu_vulkan_pass_owner(NULL);

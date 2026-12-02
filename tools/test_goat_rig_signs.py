@@ -34,6 +34,14 @@ class StreamErrorFails(unittest.TestCase):
         log = LOG.replace("halo-linux: bitmaps", error + "\nhalo-linux: bitmaps")
         self.assertEqual(rig.failed_signs(log), [error])
 
+    def test_ray_reconstruction_frame_not_recorded_fails(self):
+        # (DLSS RR refused a frame, or said it did: the lighting undenoised from there on)
+        error = ("halo-host: error: vulkan: DLSS Ray Reconstruction: a frame not recorded: the pictures from here on "
+                 "are wrong (what it is missing left out)")
+        log = LOG.replace("halo-linux: bitmaps", error + "\nhalo-linux: bitmaps")
+        self.assertEqual(rig.failed_signs(log), [error])
+        self.assertIn(f"FAIL {error}", rig.failure_signs(log))
+
     def test_negative_control_clean_log(self):
         self.assertEqual(rig.failed_signs(LOG), [])
         self.assertFalse(any(line.startswith("FAIL") for line in rig.failure_signs(LOG)))
