@@ -161,6 +161,14 @@ the host has released up to position; the stream ended */
 int host_render_stream_open(unsigned int ring);
 void host_render_stream_submit(unsigned int flags);
 void host_render_stream_wait(unsigned int position);
+/* (display.step_in_wait) a step of the game's clock the next wait for the
+display may wake for: due left microseconds from now, its frame whole
+microseconds long and cost of them beside the step (cost 0: none);
+whether the last wait woke for it (once); the rest of the wait after a
+frame woken so, and whether it woke again */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 void host_render_stream_close(void);
 /* (display.frame_generation) the frames the host generated and presented
 between those the game drew, a running count modulo 2^32 */

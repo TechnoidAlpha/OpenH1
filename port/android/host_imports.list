@@ -66,6 +66,9 @@ host_sdl_audio_stream_timing
 host_render_stream_open
 host_render_stream_submit
 host_render_stream_wait
+host_render_stream_step
+host_render_stream_step_woken
+host_render_stream_step_wait
 host_render_stream_close
 host_render_stream_frames_generated
 host_audio_headphones
