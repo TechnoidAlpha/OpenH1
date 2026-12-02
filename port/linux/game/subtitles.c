@@ -116,36 +116,18 @@ static struct
 
 /* ---------- private code */
 
-/* whether a file is there to be read */
-static boolean subtitles_file(char const *path)
-{
-	FILE *file = fopen(path, "rb");
-
-	if (!file)
-		return FALSE;
-	fclose(file);
-	return TRUE;
-}
-
 /* MCC's pack of the lines (initial_textures.s3dpak): in the install
 paths.mcc names (its halo1/prebuild/paks), else in the mcc_maps folder's
 prebuild/paks (the data root's, or paths.mcc_maps), else in MCC's Steam
-install (mcc_subtitles_pak_path: paths.steam's library first). TRUE and its
+install (paths.steam's library first). The host paths are checked by
+mcc_subtitles_pak_path: this file's fopen takes Xbox paths. TRUE and its
 host path, or FALSE */
 static boolean subtitles_pak_path(char *path, unsigned long size)
 {
-	char const *install = config_string("paths.mcc");
+	char maps_pak[1024];
 
-	if (install && install[0])
-	{
-		snprintf(path, size, "%s/halo1/prebuild/paks/initial_textures.s3dpak", install);
-		if (subtitles_file(path))
-			return TRUE;
-	}
-	platform_translate_path("d:\\mcc_maps\\prebuild\\paks\\initial_textures.s3dpak", path, size);
-	if (subtitles_file(path))
-		return TRUE;
-	return mcc_subtitles_pak_path(path, size) != 0;
+	platform_translate_path("d:\\mcc_maps\\prebuild\\paks\\initial_textures.s3dpak", maps_pak, sizeof(maps_pak));
+	return mcc_subtitles_pak_path(config_string("paths.mcc"), maps_pak, path, size) != 0;
 }
 
 /* the language chosen: display.subtitles_language's, "game" the game's
@@ -189,7 +171,7 @@ static struct mcc_subtitles *subtitles_load(char const *language)
 	}
 	lines = mcc_subtitles_read_file(path, language, reason);
 	if (lines)
-		platform_log("subtitles: %d %s lines from MCC", mcc_subtitles_count(lines), language);
+		platform_log("subtitles: %d %s lines from MCC (%s)", mcc_subtitles_count(lines), language, path);
 	else
 		platform_log("subtitles: MCC's %s lines not read (%s), so none are shown", language, reason);
 	return lines;
