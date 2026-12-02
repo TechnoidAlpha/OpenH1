@@ -5548,6 +5548,23 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 	return 1;
 }
 
+/* the scene's own kernels' pipelines (the instances' writer, the light
+tree's emitters' list, the skinning, the micromaps' states), made at a map's
+preparation, beside its draws' (xgpu_vulkan_lt_prepare): asked for at first
+use they were compiled on the render thread in the first frames of play,
+10 to 26 ms each with no cache. Each made once; one that cannot be made is
+left as it was, its work done as it is without it */
+void xgpu_vulkan_rt_prepare(void)
+{
+	if (!rt.ready)
+		return;
+	(void)rt_instances_pipeline_make();
+	(void)rt_emitters_pipeline_make();
+	(void)rt_skin_pipeline_make();
+	if (rt.micromaps)
+		(void)rt_omm_pipeline_make();
+}
+
 int xgpu_vulkan_rt_build(void)
 {
 	uint64_t serial = xgpu_vulkan_serial();

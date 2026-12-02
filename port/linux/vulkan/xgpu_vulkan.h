@@ -1096,6 +1096,8 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 /* the instances that moved since (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;
 void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, uint32_t count);
+/* the scene's own kernels' pipelines made (a map's preparation) */
+void xgpu_vulkan_rt_prepare(void);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
 /* the same scene with every object triangle a candidate (the scene itself

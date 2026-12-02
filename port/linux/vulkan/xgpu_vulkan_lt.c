@@ -3731,6 +3731,9 @@ static void lt_prepare(int mode)
 		xgpu_vulkan_denoise_prepare();
 	/* (the indirect light's and the reflections') */
 	xgpu_vulkan_lt_indirect_prepare(mode, lt_indirect_fold(mode));
+	/* (the scene's own kernels': its instances', emitters', skinning's and
+	micromaps') */
+	xgpu_vulkan_rt_prepare();
 	lt.prepared = 1;
 }
 
