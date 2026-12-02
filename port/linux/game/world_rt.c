@@ -57,6 +57,7 @@ int dynamic_lights_fixture_lit(long id);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "profile_sections.h"
 
 const char *config_string(const char *name);
 /* (xgpu_stream_encode.c) the ray-traced scene's render geometry's budget
@@ -1923,7 +1924,7 @@ static void world_rt_instances_send(long count)
 	world_rt.instances_sent = 1;
 }
 
-void world_rt_frame(unsigned long frame)
+static void world_rt_frame_timed(unsigned long frame)
 {
 	long object_count, object_index, count = 0, pose_count = 0;
 
@@ -2174,6 +2175,14 @@ void world_rt_frame(unsigned long frame)
 			world_rt.count_frames = world_rt.count_instances = 0;
 		}
 	}
+}
+
+/* (the profiling build's section around it: profile_sections.h) */
+PROFILE_SECTION(world_rt_frame_section, "world_rt_frame")
+
+void world_rt_frame(unsigned long frame)
+{
+	profile_scope(world_rt_frame_section, world_rt_frame_timed(frame);)
 }
 
 int world_rt_object_traced(long object_index)
