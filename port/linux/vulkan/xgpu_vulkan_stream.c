@@ -116,6 +116,11 @@ int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 	return 1;
 }
 
+void xgpu_vulkan_spirv_ray_query_proceed_first(int first)
+{
+	xgpu_spirv_ray_query_proceed_first(first ? TRUE : FALSE);
+}
+
 /* the mirror's segments: 4 MB of the contiguous window each */
 #define MIRROR_SEGMENT_SIZE 0x400000u
 #define MIRROR_SEGMENT_MAXIMUM 64

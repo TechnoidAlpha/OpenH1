@@ -1084,6 +1084,11 @@ shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
 #define XGPU_VULKAN_RT_SKIN_GROUP 64u
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count);
+/* (xgpu_vulkan_stream.c's, for xgpu_vulkan.c, which includes windows.h and
+so not the guest's xgpu_spirv.h) xgpu_spirv.h's
+xgpu_spirv_ray_query_proceed_first: the capabilities' ray_query_proceed_first,
+as the device is made */
+void xgpu_vulkan_spirv_ray_query_proceed_first(int first);
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
 /* the lights' gels the light pass projects (the hit set's binding 4, an
 array of cube maps: lt/e1.frag's gels): each entry's texture slot (the
