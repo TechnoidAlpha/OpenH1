@@ -136,6 +136,17 @@ layout(set = 4, binding = 2, std430) coherent buffer RadianceCache
 {
     uint words[];
 } rcache;
+// (the same buffer as 16-byte quads, for the keys' wide reads: cache_match. A bucket's CACHE_BUCKET keys are 8 words
+// at CACHE_KEYS + 8 bucket, 32 bytes from a 32-byte boundary (the buffer bound at offset 0, CACHE_KEYS a multiple of
+// 8 words: tools/test_rt2_cache_layout.py), so the two quads of a bucket are one sector)
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR)
+layout(set = 4, binding = 2, std430) readonly buffer RadianceCacheKeys
+#else
+layout(set = 4, binding = 2, std430) coherent buffer RadianceCacheKeys
+#endif
+{
+    uvec4 quads[];
+} rcache_keys;
 #ifdef CACHE_FLOAT_ATOMICS
 // (the same buffer as floats, for the hardware's atomic add: cache_add)
 layout(set = 4, binding = 2, std430) coherent buffer RadianceCacheFloats
@@ -197,33 +208,89 @@ uint cache_face(vec3 n, int a)
     return uint(2 * a) + (n[a] < 0.0 ? 1u : 0u);
 }
 
+// a normal's dominant axis
+int cache_axis_of(vec3 n)
+{
+    vec3 m = abs(n);
+    return m.x >= m.y && m.x >= m.z ? 0 : m.y >= m.z ? 1 : 2;
+}
+
 // a normal's dominant face
 uint cache_face_of(vec3 n)
 {
-    vec3 m = abs(n);
-    return cache_face(n, m.x >= m.y && m.x >= m.z ? 0 : m.y >= m.z ? 1 : 2);
+    return cache_face(n, cache_axis_of(n));
+}
+
+// a cell's part of its entries' keys (the same for its every level's face: cache_key_of)
+uint cache_cell_hash(ivec3 c)
+{
+    uint h = cache_hash(uint(c.x) + 0x9e3779b9u);
+    h = cache_hash(h ^ uint(c.y));
+    return cache_hash(h ^ uint(c.z));
+}
+
+// an entry's key (never 0) and bucket, from its cell's hash (cache_cell_hash)
+uint cache_key_of(uint cell, int level, uint face, out uint bucket)
+{
+    uint h = cache_hash(cell ^ ((uint(level + 512) << 3) | face));
+    bucket = h & (CACHE_BUCKETS - 1u);
+    uint check = cache_hash(h ^ 0x68e31da4u);
+    return check == 0u ? 1u : check;
 }
 
 // an entry's key (never 0) and bucket
 uint cache_key(ivec3 c, int level, uint face, out uint bucket)
 {
-    uint h = cache_hash(uint(c.x) + 0x9e3779b9u);
-    h = cache_hash(h ^ uint(c.y));
-    h = cache_hash(h ^ uint(c.z));
-    h = cache_hash(h ^ ((uint(level + 512) << 3) | face));
-    bucket = h & (CACHE_BUCKETS - 1u);
-    uint check = cache_hash(h ^ 0x68e31da4u);
-    return check == 0u ? 1u : check;
+    return cache_key_of(cache_cell_hash(c), level, face, bucket);
+}
+
+// a bucket's keys (its 8 words, one sector: two 16-byte reads issued together, where a word at a time was eight
+// loads each waited on in turn, the frame's hottest line)
+void cache_bucket_keys(uint bucket, out uvec4 lo, out uvec4 hi)
+{
+    uint quad = (CACHE_KEYS + bucket * CACHE_BUCKET) >> 2;
+    lo = rcache_keys.quads[quad];
+    hi = rcache_keys.quads[quad + 1u];
+}
+
+// the entry of key in its bucket, from the bucket's keys (cache_bucket_keys): the first slot holding it, as the
+// word-at-a-time search's first match (the lowest set bit of the slots' matches), -1 none
+int cache_match(uint bucket, uint key, uvec4 lo, uvec4 hi)
+{
+    uvec4 one = uvec4(1u), none = uvec4(0u);
+    uvec4 bits = mix(none, one << uvec4(0u, 1u, 2u, 3u), equal(lo, uvec4(key))) |
+        mix(none, one << uvec4(4u, 5u, 6u, 7u), equal(hi, uvec4(key)));
+    uint matches = bits.x | bits.y | bits.z | bits.w;
+    return matches == 0u ? -1 : int(bucket * CACHE_BUCKET + uint(findLSB(matches)));
 }
 
 // an entry's index (-1 none)
 int cache_entry(ivec3 c, int level, uint face)
 {
     uint bucket, key = cache_key(c, level, face, bucket);
-    for (uint i = 0u; i < CACHE_BUCKET; i++)
-        if (rcache.words[CACHE_KEYS + bucket * CACHE_BUCKET + i] == key)
-            return int(bucket * CACHE_BUCKET + i);
-    return -1;
+    uvec4 lo, hi;
+    cache_bucket_keys(bucket, lo, hi);
+    return cache_match(bucket, key, lo, hi);
+}
+
+// a cell's entries of the faces along the axes a normal leans toward (each axis a with wa[a] = n[a]^2 > 0, the
+// lookup's own test; the others -2, not looked for): every face's bucket read before any is compared, so the
+// cell's up to three probes wait once, not in turn. Each entry the one cache_entry finds
+void cache_cell_entries(ivec3 c, int level, vec3 n, vec3 wa, out int entries[3])
+{
+    uint cell = cache_cell_hash(c), buckets[3], keys[3];
+    uvec4 lo[3], hi[3];
+    for (int a = 0; a < 3; a++)
+    {
+        buckets[a] = keys[a] = 0u;
+        lo[a] = hi[a] = uvec4(0u);
+        if (wa[a] <= 0.0)
+            continue;
+        keys[a] = cache_key_of(cell, level, cache_face(n, a), buckets[a]);
+        cache_bucket_keys(buckets[a], lo[a], hi[a]);
+    }
+    for (int a = 0; a < 3; a++)
+        entries[a] = wa[a] <= 0.0 ? -2 : cache_match(buckets[a], keys[a], lo[a], hi[a]);
 }
 
 uint cache_word(int entry, uint word)
@@ -279,13 +346,12 @@ vec3 cache_query_all(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out b
         int level = int(whole) + l;
         float size = exp2(float(level));
         vec3 q = p / size - 0.5, base = floor(q), t = q - base;
-        {
-            int own = cache_entry(ivec3(floor(p / size)), level, cache_face_of(n));
-            if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_STATIC_COUNT)]) > 0.0)
-                coverage += wl;
-            if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_LIT_STATIC_COUNT)]) > 0.0)
-                lit_coverage += wl;
-        }
+        // (the cell holding p, its dominant face's entry: the corner loop's own probe of that cell and face where it
+        // makes one (the cell is a corner of p's 8, the axis one with n_a^2 > 0), else its own probe after it; -2
+        // not yet looked for)
+        ivec3 own_cell = ivec3(floor(p / size));
+        int own_axis = cache_axis_of(n), own = -2;
+        vec3 wa3 = n * n;
         for (int corner = 0; corner < 8; corner++)
         {
             ivec3 o = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
@@ -294,13 +360,17 @@ vec3 cache_query_all(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out b
             if (wc <= 0.0)
                 continue;
             ivec3 c = ivec3(base) + o;
+            int entries[3];
+            cache_cell_entries(c, level, n, wa3, entries);
+            if (all(equal(c, own_cell)))
+                own = entries[own_axis];
             for (int a = 0; a < 3; a++)
             {
-                float wa = n[a] * n[a];
+                float wa = wa3[a];
                 if (wa <= 0.0)
                     continue;
                 float w = wc * wa;
-                int entry = cache_entry(c, level, cache_face(n, a));
+                int entry = entries[a];
                 if (entry < 0 || uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
                     continue;
                 vec3 middle_of_samples = vec3(uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID)]),
@@ -320,6 +390,12 @@ vec3 cache_query_all(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out b
                 }
             }
         }
+        if (own == -2)
+            own = cache_entry(own_cell, level, cache_face(n, own_axis));
+        if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_STATIC_COUNT)]) > 0.0)
+            coverage += wl;
+        if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_LIT_STATIC_COUNT)]) > 0.0)
+            lit_coverage += wl;
     }
     if (lit_weights > 0.0)
     {
@@ -371,9 +447,9 @@ bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float cove
         int level = int(whole) + l;
         float size = exp2(float(level));
         vec3 q = p / size - 0.5, base = floor(q), t = q - base;
-        int own = cache_entry(ivec3(floor(p / size)), level, CACHE_VOLUME);
-        if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_STATIC_COUNT)]) > 0.0)
-            coverage += wl;
+        // (the cell holding p's entry: the corner loop's probe of it where it makes one, else its own; -2 not yet)
+        ivec3 own_cell = ivec3(floor(p / size));
+        int own = -2;
         for (int corner = 0; corner < 8; corner++)
         {
             ivec3 o = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
@@ -382,6 +458,8 @@ bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float cove
             if (w <= 0.0)
                 continue;
             int entry = cache_entry(ivec3(base) + o, level, CACHE_VOLUME);
+            if (all(equal(ivec3(base) + o, own_cell)))
+                own = entry;
             if (entry < 0 || uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
                 continue;
             vec3 m0, m1 = vec3(0.0);
@@ -399,6 +477,10 @@ bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float cove
                 sky += w * cache_lit_layer(entry, E_LIT_STATIC);
             weights += w;
         }
+        if (own == -2)
+            own = cache_entry(own_cell, level, CACHE_VOLUME);
+        if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_STATIC_COUNT)]) > 0.0)
+            coverage += wl;
     }
     if (weights <= 0.0)
     {
@@ -440,9 +522,14 @@ void cache_add(uint at, float v)
 int cache_claim(ivec3 c, int level, uint face)
 {
     uint bucket, key = cache_key(c, level, face, bucket), first = CACHE_KEYS + bucket * CACHE_BUCKET;
-    for (uint i = 0u; i < CACHE_BUCKET; i++)
-        if (rcache.words[first + i] == key)
-            return int(bucket * CACHE_BUCKET + i);
+    // (found: the bucket's keys in one read (cache_match), where the claims below are each a word's own atomic. A
+    // key another path claims meanwhile is the same race the word-at-a-time reads had: the claims' was == key
+    // finds it)
+    uvec4 lo, hi;
+    cache_bucket_keys(bucket, lo, hi);
+    int found = cache_match(bucket, key, lo, hi);
+    if (found >= 0)
+        return found;
     for (uint i = 0u; i < CACHE_BUCKET; i++)
     {
         uint was = atomicCompSwap(rcache.words[first + i], 0u, key);

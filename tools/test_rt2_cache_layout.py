@@ -65,6 +65,10 @@ def failures():
                   "E_LIT_DYNAMIC"):
         if glsl.get(field, 0) + FIELDS[field] > 24:
             problems.append(f"{field}, which the lookups read, is past the entry's first three sectors")
+    # (the keys' wide reads, cache_bucket_keys: a bucket's keys are two 16-byte quads, one 32-byte sector, so a
+    # bucket is 8 keys and the keys start (CACHE_KEYS = CACHE_BUCKETS words in) on a sector)
+    if glsl.get("CACHE_BUCKET") != 8 or glsl.get("CACHE_BUCKETS", 0) % 8:
+        problems.append("a bucket's keys are not one 32-byte sector (cache_bucket_keys reads two quads)")
     # (the backend's words: the overflow marks, the keys, the entries; the GLSL's are the same three parts)
     text = CACHE.read_text()
     if "#define CACHE_KEYS CACHE_BUCKETS" not in text or \
