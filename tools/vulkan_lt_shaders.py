@@ -57,6 +57,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # indirect_kernel)
            ("lt_indirect_grid_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID"]),
            ("lt_indirect_bounce_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE"]),
+           # (the bounce as a ray-tracing pipeline's raygen shader, its threads reordered by their hits where the device
+           # has VK_NV_ray_tracing_invocation_reorder: lt/indirect.glsl's LT_RAYGEN, xgpu_vulkan.c's xgpu_vulkan_trace)
+           ("lt_indirect_bounce_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
@@ -102,7 +105,8 @@ def kernel_name(source: str, defines=()) -> str:
         for define in defines:
             if define.startswith("LT_PART_"):
                 atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}.frag")
+                stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}{stage}")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         if "LT_DI_RESERVOIR" in defines:
@@ -124,7 +128,9 @@ def spirv(source: Path, defines=(), glslang=None) -> bytes:
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
-        made = subprocess.run([glslang or GLSLANG, "-V", "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
+        # (a raygen kernel from a .frag source: its stage named, lt/indirect.glsl's LT_RAYGEN)
+        stage = ["-S", "rgen"] if "LT_RAYGEN" in defines else []
+        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
                                "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)
         if made.returncode:

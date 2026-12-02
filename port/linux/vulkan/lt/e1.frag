@@ -19,6 +19,11 @@
 #endif
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
+// (the bounce's raygen kernel: lt/indirect.glsl's LT_RAYGEN)
+#ifdef LT_RAYGEN
+#extension GL_EXT_ray_tracing : require
+#extension GL_NV_shader_invocation_reorder : require
+#endif
 
 #include "camera.glsl"
 #include "gradient_pixel.glsl"
@@ -357,6 +362,16 @@ layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 #define SKY_MAP
 #include "sky.glsl"
 
+#ifdef LT_RAYGEN
+// (the raygen kernel's outputs: lt/indirect.glsl's main stores them into its targets, set 5's storage images (written
+// without a format: each the target's own), its launch's origin in their pixels pushed)
+vec4 result, bounce_history, guide_2;
+layout(set = 5, binding = 0) uniform writeonly image2D raygen_out[3];
+layout(push_constant) uniform RaygenOrigin
+{
+    ivec2 origin;
+} raygen_origin;
+#else
 layout(location = 0) out vec4 result;
 #ifdef LT_INDIRECT
 // (BOUNCE with BOUNCE_HISTORY: the bounce's half-resolution history, its second output; lt/indirect.glsl. With
@@ -371,6 +386,7 @@ layout(location = 1) out vec4 guide_direct;
 layout(location = 2) out vec4 guide_diffuse_albedo;
 layout(location = 3) out vec4 guide_specular_albedo;
 layout(location = 4) out vec4 guide_emission;
+#endif
 #endif
 
 vec3 unfold(vec2 e)

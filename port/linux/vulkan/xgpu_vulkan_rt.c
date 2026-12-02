@@ -295,6 +295,9 @@ static struct
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memory;
 	uint32_t scratch_alignment;
+	/* the stages its hit set is read by besides the fragment and compute
+	ones (xgpu_vulkan_rt_device's) */
+	VkShaderStageFlags stages;
 	PFN_vkCreateAccelerationStructureKHR create;
 	PFN_vkDestroyAccelerationStructureKHR destroy;
 	PFN_vkGetAccelerationStructureBuildSizesKHR sizes;
@@ -2209,11 +2212,11 @@ static int rt_hit_sets_make(void)
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[0].descriptorCount = 1;
 	/* (and the opacity micromaps' kernel's: rt_omm_make) */
-	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
 	bindings[1].binding = 1;
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	bindings[1].descriptorCount = RT_TEXTURE_SLOTS;
-	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
 	/* (the radiance cache: lt/indirect_cache.glsl's) */
 	bindings[2] = bindings[0];
 	bindings[2].binding = 2;
@@ -4405,6 +4408,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	memset(&rt, 0, sizeof(rt));
 	rt.device = device->device;
 	rt.memory = device->memory;
+	rt.stages = device->stages;
 	rt.scratch_alignment = device->scratch_alignment ? device->scratch_alignment : 256u;
 	rt.current = -1;
 	rt.flip = getenv("HALO_VULKAN_RT_FLIP") && atoi(getenv("HALO_VULKAN_RT_FLIP")) != 0;

@@ -274,6 +274,12 @@ struct xgpu_vulkan_capabilities
 	cache's update, xgpu_vulkan_lt_indirect.c), unless
 	HALO_VULKAN_NO_FLOAT_ATOMICS */
 	int float_atomics;
+	/* ray-tracing pipelines whose raygen shaders reorder their threads
+	(VK_KHR_ray_tracing_pipeline and VK_NV_ray_tracing_invocation_reorder,
+	the device reordering, not only taking the hint; storage images written
+	without a format): the bounce's raygen kernel, xgpu_vulkan_trace;
+	unless HALO_VULKAN_NO_REORDER */
+	int ray_reorder;
 	/* display.output_depth: RGBA16 (unsigned normalized) targets drawn
 	into, blended, multisampled, sampled linearly and copied */
 	int deep_sdr;
@@ -371,6 +377,9 @@ enum
 	game renders): with a target's, its memory is its own ("memory of its
 	own", xgpu_vulkan.c) */
 	XGPU_VULKAN_USAGE_COPIED = 8,
+	/* written as a storage image by a ray-tracing pipeline's raygen shader
+	(xgpu_vulkan_trace), where the device has them (ray_reorder) */
+	XGPU_VULKAN_USAGE_STORAGE = 16,
 };
 
 struct xgpu_vulkan_image_description
@@ -777,6 +786,27 @@ struct xgpu_vulkan_draw
 #define XGPU_VULKAN_DRAW_GAME 0x80
 void xgpu_vulkan_draw(const struct xgpu_vulkan_draw *draw);
 
+/* a draw's work as a ray-tracing pipeline's raygen kernel (capabilities'
+ray_reorder): a thread a texel of the rectangle width x height at origin of
+its outputs (the target, and the second and third outputs where the draw
+has them, else NULL: each made with XGPU_VULKAN_USAGE_STORAGE), with the
+draw's textures and uniforms (its constants the same range), the sets it
+would have (display.ambient_occlusion's and the hits' among them), and its
+outputs in set 5 (lt/e1.frag's raygen_out), its origin pushed. Outside the
+passes (xgpu_vulkan_outside_begin). The kernel's pipeline is made on a
+thread of its own the first time it is asked for; FALSE until it is made
+(or where it cannot be), and the caller draws the work as before */
+struct xgpu_vulkan_trace
+{
+	VkShaderModule raygen;
+	struct xgpu_vulkan_range uniforms;
+	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
+	struct xgpu_vulkan_image *outputs[3];
+	int32_t origin[2];
+	uint32_t width, height;
+};
+int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *trace);
+
 /* display.ambient_occlusion "world" (xgpu_vulkan_world_ao.c, xgpu_stream.h's
 struct xgpu_world_ao_block), which the draws lighting by it read
 (xgpu_vulkan_draw's ambient_occlusion) in the pipeline layout's set
@@ -1053,6 +1083,9 @@ struct xgpu_vulkan_rt_device
 	levels) */
 	int micromaps;
 	uint32_t micromap_levels;
+	/* the stages its hits' set is read by besides the fragment and compute
+	ones (the raygen kernels', capabilities' ray_reorder) */
+	VkShaderStageFlags stages;
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);
 void xgpu_vulkan_rt_destroy(void);
