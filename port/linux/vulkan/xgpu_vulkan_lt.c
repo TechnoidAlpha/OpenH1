@@ -3985,7 +3985,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	struct xgpu_vulkan_denoise_final shared;
 	struct lt_params params;
 	int32_t rectangle[4];
-	int axis, light, start, cut, di;
+	int axis, light, start, cut, di, sky_whole;
 	/* (the mode in effect: HALO_LT_E1's, or, not given, the game's light
 	lists' (display.ray_traced_lighting's shipping configuration: the
 	denoised pass), never the setting's unread -2: tested as lt.mode, that
@@ -4025,7 +4025,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	/* (the visible sky's map, from its draws this frame: before every
 	kernel that reads it; its tables made whole at a cut, the history begun
 	again as below) */
-	xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light,
+	sky_whole = xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light,
 		!lt.previous_valid || pass->history[0] == 0.0f);
 	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
@@ -4283,6 +4283,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.live = (params.lights[2] & LT_LIGHTS_REAL) != 0;
 	indirect_frame.hits_old = !(params.di[0] & LT_DI_ON);
 	indirect_frame.fold = lt_indirect_fold(mode);
+	indirect_frame.sky_whole = sky_whole;
 	/* (the surfaces' albedos the material pass drew at the lighting's
 	pixels: the reflections' lobes' strength read there, not traced again) */
 	{

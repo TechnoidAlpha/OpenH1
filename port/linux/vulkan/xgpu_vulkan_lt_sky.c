@@ -302,7 +302,7 @@ static int sky_radiance(int light)
 	return sky_draw(&sky.radiance, SKY_DRAW_MAP, light, sky.atlas, sky.map);
 }
 
-void xgpu_vulkan_lt_sky_frame(int light, int cut)
+int xgpu_vulkan_lt_sky_frame(int light, int cut)
 {
 	int from_faces = sky.atlas != NULL, whole, stage, step, drawn = 1;
 
@@ -312,9 +312,9 @@ void xgpu_vulkan_lt_sky_frame(int light, int cut)
 	/* (no faces this frame: the map kept, its stages too; its tables made
 	again whole from its level 0 where it turned to or from a light) */
 	if (!from_faces && (!sky.map || light == sky.light))
-		return;
+		return sky.map && sky.light == light;
 	if (!sky_shaders())
-		return;
+		return 0;
 	/* (every stage this frame: no map made whole with this light (sky.light
 	-1 until one is, and again where a draw of one was not drawn), no
 	faces (here a change of light), or a cut) */
@@ -327,7 +327,7 @@ void xgpu_vulkan_lt_sky_frame(int light, int cut)
 	{
 		xgpu_vulkan_fail("the sky map: its images cannot be made");
 		sky.light = -1;
-		return;
+		return 0;
 	}
 	/* (a snapshot's stages watch SAME where there is a snapshot in the map
 	made with this light, and SAME's images are had) */
@@ -372,7 +372,7 @@ void xgpu_vulkan_lt_sky_frame(int light, int cut)
 		whole at the next) */
 		xgpu_vulkan_fail("the sky map: its kernel's pipeline is not made");
 		sky.light = -1;
-		return;
+		return 0;
 	}
 	sky.atlas = NULL;
 	sky.light = light;
@@ -384,6 +384,7 @@ void xgpu_vulkan_lt_sky_frame(int light, int cut)
 			light ? "" : ": none, what a ray sees alone");
 	}
 	sky_dump();
+	return 1;
 }
 
 void xgpu_vulkan_lt_sky_prepare(void)

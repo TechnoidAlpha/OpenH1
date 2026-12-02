@@ -58,6 +58,13 @@ struct xgpu_vulkan_lt_indirect_frame
 	parameters' di[0] without LT_DI_ON: HALO_LT_DI=old, comparing): the
 	parts' LT_HIT_OLD kernels drawn (lt/di.glsl's di_hit_on) */
 	int hits_old;
+	/* the sky map whole this frame (xgpu_vulkan_lt_sky_frame's): the one
+	input of the light store's samples the frame makes (the rest are the
+	level's: its structure, its lights, the radiance cache). Without it a
+	ray that leaves the scene reads the map's 1x1 stand-in, no sky, and the
+	store, a mean that keeps every sample it takes, would keep that dark
+	sample for good: no sample is taken then (indirect_store_frame) */
+	int sky_whole;
 };
 
 /* the window's fog (lt/fog.glsl, the volumetric fog the light grid's

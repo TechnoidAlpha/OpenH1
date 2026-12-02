@@ -224,6 +224,8 @@ static struct
 	uint64_t store_made;
 	struct xgpu_vulkan_image *store_targets[2];
 	int store_kept, store_keep, store_put, store_turn;
+	/* (said once that the samples wait for the sky map) */
+	int store_waited;
 	/* (this frame's store shown and the cache's: the update's still-world
 	surface paths the store's kernel's, INDIRECT_DRAW_CACHE_PATHS) */
 	int store_live;
@@ -1535,8 +1537,9 @@ cleared, the map's load's full passes started again), its kept half
 copied (a checkpoint) or put back, then this frame's samples: a sample
 for every texel a frame while the map loads (INDIRECT_STORE_LOAD frames,
 each draw's work bounded), then texels / INDIRECT_STORE_LOAD a frame in
-turn. Shown or not (HALO_LT_STORE=0: its header names no mesh, so neither
-the hits nor its own samples read it, and none is taken) */
+turn, each taken only in a frame whose sky map is whole (frame->sky_whole).
+Shown or not (HALO_LT_STORE=0: its header names no mesh, so neither the
+hits nor its own samples read it, and none is taken) */
 static void indirect_store_frame(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	const float parameters[4][4])
 {
@@ -1584,6 +1587,17 @@ static void indirect_store_frame(const struct xgpu_vulkan_lt_indirect_frame *fra
 	indirect.store_keep = 0;
 	if (!indirect.store_shown || !indirect.cache)
 		return;
+	/* (no samples from a frame without the sky map (frame->sky_whole): its
+	gathers that leave the scene would read no sky, kept in the mean for
+	good. The load waits for the map: its passes are counted only as they
+	are taken) */
+	if (!frame->sky_whole)
+	{
+		if (!indirect.store_waited)
+			host_logf(HOST_LOG_INFO, "vulkan: light store: no samples until the sky map is made");
+		indirect.store_waited = 1;
+		return;
+	}
 	/* (the gather layer started again half way through the load: the
 	samples whose gathers read a store still filling dropped, lt/store.glsl) */
 	if (indirect.store_passes == INDIRECT_STORE_LOAD / 2u)
