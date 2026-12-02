@@ -33,8 +33,9 @@ display.temporal_aa "dlss"'s module (xgpu_vulkan_dlss.h): the game's calls
 into NVIDIA's NGX (the DLSS SDK's libnvsdk_ngx.a / nvsdk_ngx_s.lib, linked
 into this module alone), which loads the driver's NGX core and the DLSS
 runtimes staged beside this module: Super Resolution's
-(libnvidia-ngx-dlss.so.<version> / nvngx_dlss.dll) and Ray Reconstruction's
-(libnvidia-ngx-dlssd.so.<version> / nvngx_dlssd.dll). configure.py --dlss builds it (tools/vulkan_build.py's
+(libnvidia-ngx-dlss.so.<version> / nvngx_dlss.dll), Ray Reconstruction's
+(libnvidia-ngx-dlssd.so.<version> / nvngx_dlssd.dll) and Frame Generation's
+(libnvidia-ngx-dlssg.so.<version> / nvngx_dlssg.dll). configure.py --dlss builds it (tools/vulkan_build.py's
 dlss_module), from the SDK fetched at configure time; the repository holds
 none of NVIDIA's files.
 
@@ -51,6 +52,15 @@ none of NVIDIA's files.
   the device's (reversed), the roughness packed in the normals' w. Its
   runtime's version is read from NGX's own log of the feature's loading
   (no call gives it), else "unknown".
+- DLSS Frame Generation (NGX's DLSS-G, ABI 3; NVIDIA's DLSS-FG Programming
+  Guide 310.7.0): one generated frame between two drawn ones (2x; an RTX
+  50's multi-frame counts left for later), from the frame drawn whole (its
+  HUD too), the same frame without the HUD, the 3D view's depth (reversed)
+  and motion at the render's size, and the camera. Its own parameter map
+  (the guide's advice where features share NGX). The game presents the
+  generated frame, then the drawn one, paced (xgpu_vulkan_framegen.c): the
+  feature paces nothing itself. The instance's and the device's extensions
+  it needs are added with Super Resolution's.
 */
 
 #define OPENH1_DLSS_MODULE 1
@@ -60,6 +70,7 @@ none of NVIDIA's files.
 #include "nvsdk_ngx.h"
 #include "nvsdk_ngx_vk.h"
 #include "nvsdk_ngx_defs_dlssd.h"
+#include "nvsdk_ngx_defs_dlssg.h"
 
 #include "../xgpu_vulkan_dlss.h"
 
@@ -83,7 +94,11 @@ none of NVIDIA's files.
 
 static struct
 {
-	int ready, rr_ready;
+	int ready, rr_ready, fg_ready;
+	/* Frame Generation's most frames between two drawn ones, and its own
+	parameter map */
+	uint32_t fg_most;
+	NVSDK_NGX_Parameter *fg_parameters;
 	VkDevice device;
 	/* Ray Reconstruction's runtime's version, from NGX's log */
 	char rr_version[64];
@@ -94,8 +109,8 @@ static struct
 	wchar_t folder[1024], data[1024];
 	const wchar_t *paths[1];
 	NVSDK_NGX_FeatureCommonInfo common;
-	/* the extensions' names, kept */
-	char names[32][VK_MAX_EXTENSION_NAME_SIZE];
+	/* the extensions' names, kept: the instance's 32, the device's 32 */
+	char names[64][VK_MAX_EXTENSION_NAME_SIZE];
 } module;
 
 static void say(int warning, const char *format, ...)
@@ -210,11 +225,11 @@ static void common_make(const char *data_folder)
 	module.common.LoggingInfo.DisableOtherLoggingSinks = getenv("HALO_DLSS_LOG") == NULL;
 }
 
-static void discovery(NVSDK_NGX_FeatureDiscoveryInfo *info)
+static void discovery(NVSDK_NGX_FeatureDiscoveryInfo *info, NVSDK_NGX_Feature feature)
 {
 	memset(info, 0, sizeof(*info));
 	info->SDKVersion = NVSDK_NGX_Version_API;
-	info->FeatureID = NVSDK_NGX_Feature_SuperSampling;
+	info->FeatureID = feature;
 	info->Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Project_Id;
 	info->Identifier.v.ProjectDesc.ProjectId = PROJECT_ID;
 	info->Identifier.v.ProjectDesc.EngineType = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
@@ -223,14 +238,20 @@ static void discovery(NVSDK_NGX_FeatureDiscoveryInfo *info)
 	info->FeatureInfo = &module.common;
 }
 
-/* (the names kept from first, at most capacity) */
+/* (the names kept after the kept ones, from first, those not already
+there, at most capacity in all: the count now) */
 static uint32_t names_kept(const VkExtensionProperties *properties, uint32_t count, uint32_t first, const char **names,
-	uint32_t capacity)
+	uint32_t kept, uint32_t capacity)
 {
-	uint32_t index, kept = 0;
+	uint32_t index, have;
 
-	for (index = 0; index < count && kept < capacity && first + kept < 32; index++)
+	for (index = 0; index < count && kept < capacity && kept < 32; index++)
 	{
+		for (have = 0; have < kept && strcmp(names[have], properties[index].extensionName); have++)
+		{
+		}
+		if (have < kept)
+			continue;
 		snprintf(module.names[first + kept], VK_MAX_EXTENSION_NAME_SIZE, "%s", properties[index].extensionName);
 		names[kept] = module.names[first + kept];
 		kept++;
@@ -238,36 +259,53 @@ static uint32_t names_kept(const VkExtensionProperties *properties, uint32_t cou
 	return kept;
 }
 
+/* the features whose extensions are asked for: Super Resolution's (Ray
+Reconstruction's are the same), and Frame Generation's */
+static const NVSDK_NGX_Feature extension_features[] = {
+	NVSDK_NGX_Feature_SuperSampling, NVSDK_NGX_Feature_FrameGeneration };
+
 static uint32_t instance_extensions(const char **names, uint32_t capacity)
 {
 	NVSDK_NGX_FeatureDiscoveryInfo info;
-	VkExtensionProperties *properties = NULL;
-	uint32_t count = 0;
+	uint32_t feature, kept = 0;
 
 	if (!module.common.PathListInfo.Path)
 		common_make(NULL);
-	discovery(&info);
-	if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(&info, &count, &properties)))
-		return 0;
-	/* (the instance's names first in the list, the device's after) */
-	return names_kept(properties, count, 0, names, capacity < 16 ? capacity : 16);
+	for (feature = 0; feature < sizeof(extension_features) / sizeof(extension_features[0]); feature++)
+	{
+		VkExtensionProperties *properties = NULL;
+		uint32_t count = 0;
+
+		discovery(&info, extension_features[feature]);
+		if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(&info, &count, &properties)))
+			continue;
+		/* (the instance's names first in the list, the device's after) */
+		kept = names_kept(properties, count, 0, names, kept, capacity < 32 ? capacity : 32);
+	}
+	return kept;
 }
 
 static uint32_t device_extensions(VkInstance instance, VkPhysicalDevice physical,
 	PFN_vkGetInstanceProcAddr get_instance_proc_addr, const char **names, uint32_t capacity)
 {
 	NVSDK_NGX_FeatureDiscoveryInfo info;
-	VkExtensionProperties *properties = NULL;
-	uint32_t count = 0;
+	uint32_t feature, kept = 0;
 
 	(void)get_instance_proc_addr;
 	if (!module.common.PathListInfo.Path)
 		common_make(NULL);
-	discovery(&info);
-	if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(instance, physical, &info, &count,
-		&properties)))
-		return 0;
-	return names_kept(properties, count, 16, names, capacity < 16 ? capacity : 16);
+	for (feature = 0; feature < sizeof(extension_features) / sizeof(extension_features[0]); feature++)
+	{
+		VkExtensionProperties *properties = NULL;
+		uint32_t count = 0;
+
+		discovery(&info, extension_features[feature]);
+		if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(instance, physical, &info, &count,
+			&properties)))
+			continue;
+		kept = names_kept(properties, count, 32, names, kept, capacity < 32 ? capacity : 32);
+	}
+	return kept;
 }
 
 static int initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
@@ -324,6 +362,32 @@ static int initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice d
 		NVSDK_NGX_Parameter_GetI(module.parameters, NVSDK_NGX_Parameter_SuperSamplingDenoising_FeatureInitResult,
 			&code);
 		say(0, "DLSS Ray Reconstruction not available (0x%08x%s)", (unsigned)code,
+			needs_driver ? ", a newer driver needed" : "");
+	}
+	/* (Frame Generation: an RTX 40 or later, its runtime found; its own
+	parameter map) */
+	available = needs_driver = 0;
+	NVSDK_NGX_Parameter_GetI(module.parameters, NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver, &needs_driver);
+	result = NVSDK_NGX_Parameter_GetI(module.parameters, NVSDK_NGX_Parameter_FrameGeneration_Available, &available);
+	if (NVSDK_NGX_SUCCEED(result) && available &&
+		NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_AllocateParameters(&module.fg_parameters)) && module.fg_parameters)
+	{
+		unsigned int most = 0;
+
+		module.fg_ready = 1;
+		if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(module.parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,
+			&most)) || most < 1)
+			most = 1;
+		module.fg_most = most;
+		say(0, "DLSS Frame Generation available (at most %u frames between two drawn ones)", most);
+	}
+	else
+	{
+		int code = 0;
+
+		module.fg_parameters = NULL;
+		NVSDK_NGX_Parameter_GetI(module.parameters, NVSDK_NGX_Parameter_FrameGeneration_FeatureInitResult, &code);
+		say(0, "DLSS Frame Generation not available (0x%08x%s)", (unsigned)code,
 			needs_driver ? ", a newer driver needed" : "");
 	}
 	return 1;
@@ -630,6 +694,176 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	return 1;
 }
 
+/* ---------- Frame Generation */
+
+static int fg_available(uint32_t *most)
+{
+	if (most)
+		*most = module.fg_ready ? module.fg_most : 0;
+	return module.ready && module.fg_ready;
+}
+
+static void *fg_create(VkCommandBuffer commands, const struct openh1_dlss_fg_create *create)
+{
+	NVSDK_NGX_Parameter *parameters = module.fg_parameters;
+	NVSDK_NGX_Handle *handle = NULL;
+	NVSDK_NGX_Result result;
+
+	if (!module.ready || !module.fg_ready || !create->size[0] || !create->size[1] || !create->render[0] ||
+		!create->render[1])
+		return NULL;
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_CreationNodeMask, 1);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_Width, create->size[0]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_Height, create->size[1]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_Width, create->size[0]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_Height, create->size[1]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_BackbufferFormat, (unsigned int)create->format);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_InternalWidth, create->render[0]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_InternalHeight, create->render[1]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_DynamicResolution, 0);
+	result = NVSDK_NGX_VULKAN_CreateFeature1(module.device, commands, NVSDK_NGX_Feature_FrameGeneration, parameters,
+		&handle);
+	if (NVSDK_NGX_FAILED(result) || !handle)
+	{
+		say(1, "a Frame Generation feature not made, %ux%u (the view %ux%u), format %d (0x%08x)", create->size[0],
+			create->size[1], create->render[0], create->render[1], (int)create->format, (unsigned)result);
+		return NULL;
+	}
+	say(0, "a Frame Generation feature made, %ux%u (the view %ux%u), format %d", create->size[0], create->size[1],
+		create->render[0], create->render[1], (int)create->format);
+	return handle;
+}
+
+static void subrect(NVSDK_NGX_Parameter *parameters, const char *x, const char *y, const char *width,
+	const char *height, uint32_t corner_x, uint32_t corner_y, uint32_t size_x, uint32_t size_y)
+{
+	NVSDK_NGX_Parameter_SetUI(parameters, x, corner_x);
+	NVSDK_NGX_Parameter_SetUI(parameters, y, corner_y);
+	NVSDK_NGX_Parameter_SetUI(parameters, width, size_x);
+	NVSDK_NGX_Parameter_SetUI(parameters, height, size_y);
+}
+
+static int fg_evaluate(VkCommandBuffer commands, void *feature, const struct openh1_dlss_fg_frame *frame)
+{
+	NVSDK_NGX_Parameter *parameters = module.fg_parameters;
+	NVSDK_NGX_Resource_VK color, hudless, depth, motion, output;
+	NVSDK_NGX_Result result;
+	uint32_t size[2];
+
+	if (!module.ready || !module.fg_ready || !feature)
+		return 0;
+	size[0] = frame->color.width;
+	size[1] = frame->color.height;
+	color = resource(&frame->color, 0);
+	hudless = resource(&frame->hudless, 0);
+	depth = resource(&frame->depth, 0);
+	motion = resource(&frame->motion, 0);
+	output = resource(&frame->output, 1);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer, &color);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_Depth, &depth);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_MVecs, &motion);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess,
+		frame->hudless.view ? &hudless : NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_UI, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlpha, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_BidirectionalDistortionField, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated, &output);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation, NULL);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_CameraViewToClip,
+		(void *)frame->view_to_clip);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_ClipToCameraView,
+		(void *)frame->clip_to_view);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_ClipToLensClip, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_ClipToPrevClip,
+		(void *)frame->clip_to_previous);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_PrevClipToClip,
+		(void *)frame->previous_to_clip);
+	/* (the motion and the matrices hold no jitter: the motion's is left
+	out, docs/temporal-aa.md) */
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecScaleX, frame->motion_scale[0]);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecScaleY, frame->motion_scale[1]);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPinholeOffsetX, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPinholeOffsetY, 0.0f);
+	/* (the camera's place and axes in its own view: the matrices hold its
+	movement) */
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPosX, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPosY, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPosZ, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraUpX, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraUpY, 1.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraUpZ, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraRightX, 1.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraRightY, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraRightZ, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFwdX, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFwdY, 0.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFwdZ, 1.0f);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraNear, frame->near_plane);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFar, frame->far_plane);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFOV, frame->field_of_view);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraAspectRatio, frame->aspect);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_ColorBuffersHDR, 0);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_DepthInverted, 1);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_CameraMotionIncluded, 1);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_Reset, frame->reset ? 1 : 0);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_AutomodeOverrideReset, 0);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_OrthoProjection, 0);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecInvalidValue, 0.0f);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_MvecDilated, 0);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_MenuDetectionEnabled, 0);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_MVecsSubrectWidth, NVSDK_NGX_DLSSG_Parameter_MVecsSubrectHeight, frame->corner[0],
+		frame->corner[1], frame->render[0], frame->render[1]);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth, NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight, frame->corner[0],
+		frame->corner[1], frame->render[0], frame->render[1]);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight, 0, 0,
+		frame->hudless.view ? size[0] : 0, frame->hudless.view ? size[1] : 0);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX, NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_UISubrectWidth, NVSDK_NGX_DLSSG_Parameter_UISubrectHeight, 0, 0, 0, 0);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight, 0, 0, 0, 0);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_BidirectionalDistortionFieldSubrectBaseX,
+		NVSDK_NGX_DLSSG_Parameter_BidirectionalDistortionFieldSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_BidirectionalDistortionFieldSubrectWidth,
+		NVSDK_NGX_DLSSG_Parameter_BidirectionalDistortionFieldSubrectHeight, 0, 0, 0, 0);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,
+		NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,
+		NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight, 0, 0, size[0], size[1]);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,
+		NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,
+		NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight, 0, 0, size[0], size[1]);
+	subrect(parameters, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY,
+		NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight, 0, 0, 0,
+		0);
+	result = NVSDK_NGX_VULKAN_EvaluateFeature_C(commands, (NVSDK_NGX_Handle *)feature, parameters, NULL);
+	/* (the resources not left pointing at this call's locals) */
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_Depth, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_MVecs, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_CameraViewToClip, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_ClipToCameraView, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_ClipToPrevClip, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_PrevClipToClip, NULL);
+	if (NVSDK_NGX_FAILED(result))
+	{
+		say(1, "a generated frame not recorded (0x%08x)", (unsigned)result);
+		return 0;
+	}
+	return 1;
+}
+
 static void feature_release(void *feature)
 {
 	if (feature)
@@ -640,6 +874,10 @@ static void shutdown_device(VkDevice device)
 {
 	if (module.parameters)
 		NVSDK_NGX_VULKAN_DestroyParameters(module.parameters);
+	if (module.fg_parameters)
+		NVSDK_NGX_VULKAN_DestroyParameters(module.fg_parameters);
+	module.fg_parameters = NULL;
+	module.fg_ready = 0;
 	if (module.ready || module.device)
 		NVSDK_NGX_VULKAN_Shutdown1(device);
 	module.parameters = NULL;
@@ -652,7 +890,8 @@ EXPORT const struct openh1_dlss *openh1_dlss(void)
 {
 	static const struct openh1_dlss calls = {
 		OPENH1_DLSS_ABI, instance_extensions, device_extensions, initialize, feature_create, feature_evaluate,
-		feature_release, shutdown_device, rr_available, rr_create, rr_evaluate };
+		feature_release, shutdown_device, rr_available, rr_create, rr_evaluate, fg_available, fg_create,
+		fg_evaluate };
 
 	return &calls;
 }

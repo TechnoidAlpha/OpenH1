@@ -3311,6 +3311,10 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (... NVIDIA DLSS too: where its module and an NVIDIA GPU are) */
 	if (!strcmp(name, "temporal_dlss"))
 		return halo_temporal_dlss_drawn() != 0;
+	/* (display.frame_generation "dlss": DLSS Frame Generation can run, an
+	RTX 40 or later with the add-on's module) */
+	if (!strcmp(name, "frame_generation_dlss"))
+		return halo_frame_generation_dlss_drawn() != 0;
 	/* (the DLSS add-on's download offered: an NVIDIA GPU with Vulkan, an
 	add-on this build pins; and the add-on installed: dlss_addon.c) */
 	if (!strcmp(name, "dlss_addon_offer"))

@@ -67,6 +67,7 @@ its swapchain.
 #include "xgpu_vulkan_post_shaders.h"
 #include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_stream.h"
 #include "xgpu_vulkan_textures.h"
 #ifdef HALO_VR
@@ -761,6 +762,8 @@ static struct
 	/* (the last resolve's jitter, in the target's pixels: DLSS Ray
 	Reconstruction's at the tone map, where no technique took the view) */
 	float jitter[2];
+	/* (... and its reprojection: display.frame_generation's camera) */
+	float reproject[4][4];
 	struct xgpu_vulkan_image *drawn, *motion;
 	struct stream_pipeline *entries;
 	struct xgpu_stream_pipeline_define *definitions;
@@ -6256,6 +6259,8 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 		target->unresolved = 1;
 	xgpu_vulkan_pass_owner(NULL);
 	target_moved(target, was);
+	/* (display.frame_generation: the frame before its HUD is this one) */
+	xgpu_vulkan_framegen_view_redrawn(target->image);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -6578,6 +6583,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		xgpu_vulkan_set_motion_target(NULL, NULL);
 		/* (the technique's history begun again: milestone 2's) */
 		motion.reset = record->pass.motion[3] == 0.0f;
+		memcpy(motion.reproject, record->pass.reproject, sizeof(motion.reproject));
 		motion.jitter[0] = record->pass.jitter[0];
 		motion.jitter[1] = record->pass.jitter[1];
 		if (!target || target->depth || target->samples > 1 || !depth || !depth->depth || depth->samples > 1 ||
@@ -6677,6 +6683,24 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			(void)xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
 		else
 			(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
+		/* (display.frame_generation: the view's depth, motion and camera,
+		and the back buffer before the HUD, xgpu_vulkan_framegen.c) */
+		{
+			struct xgpu_vulkan_framegen_view view;
+
+			memset(&view, 0, sizeof(view));
+			view.depth = frame.depth;
+			view.motion = frame.motion;
+			view.destination = frame.destination;
+			memcpy(view.source, frame.source, sizeof(view.source));
+			memcpy(view.destination_rectangle, frame.destination_rectangle, sizeof(view.destination_rectangle));
+			view.near_plane = frame.near_plane;
+			view.far_plane = frame.far_plane;
+			view.field_of_view = frame.field_of_view;
+			memcpy(view.reproject, motion.reproject, sizeof(view.reproject));
+			view.reset = frame.reset;
+			xgpu_vulkan_framegen_view(&view);
+		}
 		targets_bind();
 	}
 }
@@ -8300,8 +8324,11 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 #endif
 	/* (display.temporal_aa "fsr": xgpu_vulkan_fsr.c) */
 	capabilities->temporal_upscale = stream.capabilities.temporal_fsr != 0;
-	/* (display.temporal_aa "dlss": xgpu_vulkan_dlss.c) */
-	capabilities->temporal_dlss = stream.capabilities.temporal_dlss != 0;
+	/* (display.temporal_aa "dlss": xgpu_vulkan_dlss.c; its bit 2
+	display.frame_generation "dlss", xgpu_vulkan_framegen.h: a game that
+	knows only the first takes either as DLSS) */
+	capabilities->temporal_dlss = (uint8_t)((stream.capabilities.temporal_dlss != 0) |
+		(xgpu_vulkan_framegen_available(XGPU_VULKAN_FRAMEGEN_DLSS) ? 2 : 0));
 	/* (the DLSS add-on's download offered: an NVIDIA GPU, dlss_addon.c) */
 	capabilities->dlss_gpu = stream.capabilities.dlss_gpu != 0;
 	/* (the ray-traced lighting's Ray Reconstruction: the game's jitter

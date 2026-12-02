@@ -357,6 +357,15 @@ static const struct config_setting config_settings[] =
 		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
 		"VR (docs/temporal-aa.md). Commented out: \"metalfx\" where the GPU has\n"
 		"MetalFX's temporal scaler (Apple silicon, an A14 or later), else \"off\"." },
+	{ "display.frame_generation", _config_string, "\"off\"", "HALO_FRAME_GENERATION", _environment_value,
+		_platform_desktop,
+		"A frame generated between each two the game draws, shown between them,\n"
+		"for up to twice the frames on screen: \"off\", or \"dlss\", NVIDIA DLSS\n"
+		"Frame Generation (Vulkan, an RTX 40 or later, with the DLSS add-on).\n"
+		"It needs display.temporal_aa on (its motion). The game's own frames,\n"
+		"their input and their latency stay as they were, plus about half a\n"
+		"frame; best where the game already runs at 60 or more. Not in split\n"
+		"screen, with display.hdr, or in VR (docs/temporal-aa.md)." },
 	{ "display.temporal_aa_sharpness", _config_real, "0.8", "HALO_TEMPORAL_AA_SHARPNESS", _environment_value,
 		_platform_all,
 		"How much display.temporal_aa \"fsr\" or \"metalfx\" sharpens its\n"
@@ -5762,6 +5771,7 @@ static const struct
 	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
 	{ "display.temporal_aa", { "off", "fsr", "dlss", "metalfx", NULL }, "off" },
+	{ "display.frame_generation", { "off", "dlss", NULL }, "off" },
 	{ "display.safe_graphics_offer", { "ask", "off", NULL }, "off" },
 	{ "display.shadows", { "classic", "ray_traced", NULL }, "classic" },
 	{ "debug.rt_render_geometry", { "auto", "on", "off", NULL }, "auto" },

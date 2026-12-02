@@ -79,6 +79,7 @@ names another file, or none (empty).
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
 #include "../src/xgpu_hdr.h"
+#include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_stream.h"
@@ -469,6 +470,10 @@ fifo_relaxed (0: the swap interval's choice) */
 /* and debug.vulkan_push_textures, debug.vulkan_bar_uploads */
 #define PUSH_TEXTURES 256
 #define BAR_UPLOADS 512
+/* and display.frame_generation's technique (xgpu_vulkan_framegen.h's
+XGPU_VULKAN_FRAMEGEN_*: 0 off) */
+#define FRAME_GENERATION_SHIFT 10
+#define FRAME_GENERATION_MASK 3u
 
 /* ---------- whether the system says VRR is active (host_vulkan_vrr) */
 
@@ -734,6 +739,7 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 		xgpu_vulkan_window_interval(interval);
 		xgpu_vulkan_window_low_latency(debug & VRR_ON ? (debug & LOW_LATENCY_OFF ? 4 : 3) : debug & LOW_LATENCY_ON ? 1 :
 			debug & LOW_LATENCY_OFF ? 2 : 0);
+		xgpu_vulkan_framegen_mode((int)((debug >> FRAME_GENERATION_SHIFT) & FRAME_GENERATION_MASK));
 		return 1;
 	}
 	if (getenv("HALO_VULKAN_STATS"))
@@ -795,6 +801,7 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 	options.interval = interval;
 	options.low_latency = debug & VRR_ON ? (debug & LOW_LATENCY_OFF ? 4 : 3) : debug & LOW_LATENCY_ON ? 1 :
 		debug & LOW_LATENCY_OFF ? 2 : 0;
+	options.frame_generation = (int)((debug >> FRAME_GENERATION_SHIFT) & FRAME_GENERATION_MASK);
 	{
 		static const VkPresentModeKHR modes[] = { VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
 			VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR };

@@ -1955,6 +1955,10 @@ fifo_relaxed (none: the swap interval's choice) */
 /* debug.vulkan_push_textures, debug.vulkan_bar_uploads */
 #define HOST_VULKAN_PUSH_TEXTURES 256
 #define HOST_VULKAN_BAR_UPLOADS 512
+/* display.frame_generation's technique, of these bits: 1 NVIDIA DLSS (0:
+off; xgpu_vulkan_framegen.h's XGPU_VULKAN_FRAMEGEN_*) */
+#define HOST_VULKAN_FRAME_GENERATION_SHIFT 10
+#define HOST_VULKAN_FRAME_GENERATION_MASK (3u << HOST_VULKAN_FRAME_GENERATION_SHIFT)
 /* port/linux/vulkan/host_vulkan.c: whether the system says VRR is active
 (display.vrr's auto): HOST_VULKAN_VRR_NONE where it says nothing of it;
 gamescope's word (the Steam Deck's, the Steam Frame's), or a Linux
@@ -1993,16 +1997,19 @@ static unsigned int platform_present_mode_flags(void)
 static unsigned int platform_low_latency_flags(void)
 {
 	const char *mode = config_string("display.low_latency");
+	const char *generation = config_string("display.frame_generation");
+	/* (display.frame_generation, with them: asked again as either changes) */
+	unsigned int frames = generation && !strcmp(generation, "dlss") ? 1u << HOST_VULKAN_FRAME_GENERATION_SHIFT : 0;
 
 	/* (VRR with display.low_latency off too: the frames' lead the most of
 	the last, not the last frame's, frame_pacing.h) */
 	if (platform_vrr())
-		return HOST_VULKAN_VRR | (mode && !strcmp(mode, "off") ? HOST_VULKAN_LOW_LATENCY_OFF : 0);
+		return frames | HOST_VULKAN_VRR | (mode && !strcmp(mode, "off") ? HOST_VULKAN_LOW_LATENCY_OFF : 0);
 	if (mode && !strcmp(mode, "on"))
-		return HOST_VULKAN_LOW_LATENCY_ON;
+		return frames | HOST_VULKAN_LOW_LATENCY_ON;
 	if (mode && !strcmp(mode, "off"))
-		return HOST_VULKAN_LOW_LATENCY_OFF;
-	return 0;
+		return frames | HOST_VULKAN_LOW_LATENCY_OFF;
+	return frames;
 }
 #define PLATFORM_WINDOW_DRAWING SDL_WINDOW_VULKAN
 #endif

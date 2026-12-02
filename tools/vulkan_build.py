@@ -68,11 +68,12 @@ VR_STREAM_SOURCES = [Path("port/linux/host/host_vr_stream.c")]
 # its GitHub release (the NVIDIA RTX SDKs license, its LICENSE.txt: not open
 # source; the repository holds none of it). Its NGX headers and static library
 # build the module beside the game (libopenh1_dlss.so), which alone links them;
-# the DLSS runtimes (libnvidia-ngx-dlss.so.<version>, Super Resolution's, and
-# libnvidia-ngx-dlssd.so.<version>, Ray Reconstruction's: redistributable with
+# the DLSS runtimes (libnvidia-ngx-dlss.so.<version>, Super Resolution's,
+# libnvidia-ngx-dlssd.so.<version>, Ray Reconstruction's, and
+# libnvidia-ngx-dlssg.so.<version>, Frame Generation's: redistributable with
 # the game) and the license are staged beside it. Linux x86-64, and Windows x64
-# (openh1_dlss.dll, nvngx_dlss.dll and nvngx_dlssd.dll beside it:
-# tools/windows_build.py).
+# (openh1_dlss.dll, nvngx_dlss.dll, nvngx_dlssd.dll and nvngx_dlssg.dll beside
+# it: tools/windows_build.py).
 # The light-transport kernels' SPIR-V (port/linux/vulkan/lt, xgpu_vulkan_lt.c's
 # lt/xgpu_vulkan_lt_shaders.inc) is made by every build that has the
 # renderer, not kept in the tree (tools/vulkan_lt_shaders.py), with one
@@ -112,6 +113,7 @@ DLSS_SDK_FILES = {
     "include/nvsdk_ngx_defs.h": "ea23f33497cd274860d1c25a97644fce807dcb0037c594547203343103fad03e",
     "include/nvsdk_ngx_defs_vk.h": "0a24d0861ace7d6b9362a67b7f08bea1b33ea123c5ce730b19133de8a891d031",
     "include/nvsdk_ngx_defs_dlssd.h": "2e97fe1595b1334f71b51724f2cb67496e8c296a7a2eec5606da53055882e716",
+    "include/nvsdk_ngx_defs_dlssg.h": "c29765ab9e0125f9d724ae9811cc2abe03738d17486ec8eee80d78a1504549e1",
     "include/nvsdk_ngx_params.h": "943bc8cc5cdae03b6303016fbad3183636f2335ae27a2d18776798c3b4efabbc",
     "include/nvsdk_ngx_vk.h": "2d364ce7132881eb669e9498fd570d74cba563b1fbebc82c235f8e1ad2dd8b6d",
     "include/nvsdk_ngx_loader.h": "abdf5f66a692620538357d29fdf78e3e2a677ee8140b7a638962ecb766585e75",
@@ -124,11 +126,14 @@ DLSS_SDK_PLATFORM_FILES = {
             "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6",
         "lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.310.9.16":
             "a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96",
+        "lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.310.9.16":
+            "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
     },
     "windows": {
         "lib/Windows_x86_64/x64/nvsdk_ngx_s.lib": "7b9a5239c1145af5f645ab472aa066f9ea79db36ac819562312aae69d65f3765",
         "lib/Windows_x86_64/rel/nvngx_dlss.dll": "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
         "lib/Windows_x86_64/rel/nvngx_dlssd.dll": "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
+        "lib/Windows_x86_64/rel/nvngx_dlssg.dll": "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
     },
 }
 DLSS_RUNTIME = "libnvidia-ngx-dlss.so.310.9.16"
@@ -136,6 +141,9 @@ DLSS_RUNTIME_WINDOWS = "nvngx_dlss.dll"
 # (Ray Reconstruction's)
 DLSS_RR_RUNTIME = "libnvidia-ngx-dlssd.so.310.9.16"
 DLSS_RR_RUNTIME_WINDOWS = "nvngx_dlssd.dll"
+# (Frame Generation's)
+DLSS_FG_RUNTIME = "libnvidia-ngx-dlssg.so.310.9.16"
+DLSS_FG_RUNTIME_WINDOWS = "nvngx_dlssg.dll"
 
 
 def fetch_dlss_sdk(sdk_dir: Path, platform: str = "linux") -> None:
@@ -156,8 +164,9 @@ def fetch_dlss_sdk(sdk_dir: Path, platform: str = "linux") -> None:
 def dlss_module(n: Writer, prefix: str, label: str, build: Path, host_cc: str, host_cflags: str,
                 vulkan_headers: Path, sdk_dir: Path) -> List[Path]:
     """Build the DLSS module beside the game, and stage the DLSS runtimes
-    (Super Resolution's, Ray Reconstruction's) and the SDK's license beside
-    it: their paths (the module, the runtimes, the license)"""
+    (Super Resolution's, Ray Reconstruction's, Frame Generation's) and the
+    SDK's license beside it: their paths (the module, the runtimes, the
+    license)"""
     module = build / "libopenh1_dlss.so"
     obj = build / "host" / "obj" / "dlss" / "openh1_dlss.c.o"
     library = sdk_dir / "lib/Linux_x86_64/libnvsdk_ngx.a"
@@ -167,7 +176,7 @@ def dlss_module(n: Writer, prefix: str, label: str, build: Path, host_cc: str, h
            command=f"${prefix}_cc -shared -o $out $in {library} -lstdc++ -ldl -Wl,--no-undefined",
            description=f"{label} LINK $out")
     n.build(outputs=module, rule=f"{prefix}_dlss_link", inputs=obj, implicit=[library])
-    runtimes = [build / DLSS_RUNTIME, build / DLSS_RR_RUNTIME]
+    runtimes = [build / DLSS_RUNTIME, build / DLSS_RR_RUNTIME, build / DLSS_FG_RUNTIME]
     for runtime in runtimes:
         n.build(outputs=runtime, rule=f"{prefix}_copy", inputs=sdk_dir / "lib/Linux_x86_64/rel" / runtime.name)
     license_copy = build / "NVIDIA-DLSS-LICENSE.txt"
@@ -190,7 +199,7 @@ def dlss_module_windows(n: Writer, build: Path, host_cflags: str, cross_prefix: 
            f"-Wl,/DYNAMICBASE -Wl,/HIGHENTROPYVA -o $out $in {library} -ladvapi32 -luser32",
            description="WINDOWS LINK $out")
     n.build(outputs=module, rule="windows_dlss_link", inputs=obj, implicit=[library])
-    runtimes = [build / DLSS_RUNTIME_WINDOWS, build / DLSS_RR_RUNTIME_WINDOWS]
+    runtimes = [build / DLSS_RUNTIME_WINDOWS, build / DLSS_RR_RUNTIME_WINDOWS, build / DLSS_FG_RUNTIME_WINDOWS]
     for runtime in runtimes:
         n.build(outputs=runtime, rule="windows_copy", inputs=sdk_dir / "lib/Windows_x86_64/rel" / runtime.name)
     license_copy = build / "NVIDIA-DLSS-LICENSE.txt"

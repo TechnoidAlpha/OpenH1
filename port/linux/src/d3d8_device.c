@@ -6843,6 +6843,14 @@ int halo_temporal_dlss_drawn(void)
 	return xgpu_backend_capabilities.temporal_dlss != 0;
 }
 
+/* display.frame_generation "dlss": the renderer generates frames with
+NVIDIA DLSS Frame Generation (the stream's capabilities' temporal_dlss's
+bit 2: xgpu_vulkan_stream.c) */
+int halo_frame_generation_dlss_drawn(void)
+{
+	return (xgpu_backend_capabilities.temporal_dlss & 2) != 0;
+}
+
 int halo_dlss_gpu(void)
 {
 	return xgpu_backend_capabilities.dlss_gpu != 0;
