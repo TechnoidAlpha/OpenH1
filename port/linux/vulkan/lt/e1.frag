@@ -19,10 +19,12 @@
 #endif
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
-// (the bounce's raygen kernel: lt/indirect.glsl's LT_RAYGEN)
+// (the indirect parts' raygen kernels: lt/indirect.glsl's LT_RAYGEN; LT_REORDER, the ones that reorder their threads)
 #ifdef LT_RAYGEN
 #extension GL_EXT_ray_tracing : require
+#ifdef LT_REORDER
 #extension GL_NV_shader_invocation_reorder : require
+#endif
 #endif
 // (the unified direct light's main draw as two raygen kernels, its shading and its rays: lt/di.glsl's LT_DI_SHADE and
 // LT_DI_TRACE)
