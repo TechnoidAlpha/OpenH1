@@ -4,8 +4,9 @@ XGPU_VULKAN_LT_SKY.C
 The visible sky as the scene's sky light, with the light pass: the sky the
 game draws, captured in a cube's six faces about the camera
 (xgpu_vulkan_stream.c's sky_capture), made into the sky map (lt/sky.frag's
-three draws: an equal-area octahedral map of its radiance, the pyramid of
-its luminance that samples it and its harmonics; lt/sky.glsl's layout)
+four draws: an equal-area octahedral map of its radiance, the pyramid of
+its luminance, the alias tables that sample it and its harmonics;
+lt/sky.glsl's layout)
 that the pass's kernels read (the occlusion's sets' binding
 XGPU_VULKAN_BINDING_LT_SKY): what a ray that leaves the scene sees and the
 light the pass samples from the sky. Made again each frame the sky was
@@ -37,9 +38,11 @@ half floats, rows from the first.
 #define SKY_DRAW_LOW 1
 #define SKY_DRAW_HIGH 2
 #define SKY_DRAW_COPY 3
-/* (lt/sky.glsl's layout: level 0 and the pyramid beside it) */
+#define SKY_DRAW_TABLE 4
+/* (lt/sky.glsl's layout: level 0 and the pyramid beside it, the alias
+tables below them) */
 #define SKY_WIDTH 1024
-#define SKY_HEIGHT 512
+#define SKY_HEIGHT 1024
 /* (lt/e1.frag's LT_KIND: the draws' timing label) */
 #define SKY_KIND 0xfa
 
@@ -49,8 +52,9 @@ static struct
 	axes */
 	struct xgpu_vulkan_image *atlas;
 	float basis[6][3][3];
-	/* the map (made in turn: map, then low into other, then high into
-	map), its copy for the dump; whether it is a light (-1 none made) */
+	/* the map (made in turn: map, then low into other, high into map and
+	the tables into other, which then is the map), its copy for the dump;
+	whether it is a light (-1 none made) */
 	struct xgpu_vulkan_image *map, *other, *dump;
 	struct xgpu_vulkan_pipeline_description pass, copy;
 	unsigned generation;
@@ -214,6 +218,7 @@ static void sky_restart(void)
 
 void xgpu_vulkan_lt_sky_frame(int light)
 {
+	struct xgpu_vulkan_image *other;
 	int from_faces = sky.atlas != NULL;
 
 	sky_restart();
@@ -236,11 +241,15 @@ void xgpu_vulkan_lt_sky_frame(int light)
 	xgpu_vulkan_lt_sky_set(NULL);
 	if ((from_faces && !sky_draw(&sky.pass, SKY_DRAW_MAP, light, sky.atlas, sky.map)) ||
 		!sky_draw(&sky.pass, SKY_DRAW_LOW, light, sky.map, sky.other) ||
-		!sky_draw(&sky.pass, SKY_DRAW_HIGH, light, sky.other, sky.map))
+		!sky_draw(&sky.pass, SKY_DRAW_HIGH, light, sky.other, sky.map) ||
+		!sky_draw(&sky.pass, SKY_DRAW_TABLE, light, sky.map, sky.other))
 	{
 		xgpu_vulkan_fail("the sky map: its kernel's pipeline is not made");
 		return;
 	}
+	other = sky.map;
+	sky.map = sky.other;
+	sky.other = other;
 	sky.atlas = NULL;
 	sky.light = light;
 	xgpu_vulkan_lt_sky_set(sky.map);

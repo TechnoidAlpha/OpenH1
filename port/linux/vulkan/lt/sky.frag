@@ -1,16 +1,36 @@
 // The sky map (xgpu_vulkan_lt_sky.c, lt/sky.glsl): the sky the game draws (render_sky.c's model, its draws drawn again
 // into a cube's six faces about the camera, side by side 3 x 2: xgpu_vulkan_stream.c's sky_capture) made into the
-// map the pass reads: an equal-area octahedral map of its radiance, the pyramid of its luminance that samples it
-// (hierarchical sample warping) and the second-order spherical harmonics of its radiance. Three draws, each into the
-// whole of its target, each reading the one before's:
+// map the pass reads: an equal-area octahedral map of its radiance, the pyramid of its luminance, the alias tables
+// that sample it and the second-order spherical harmonics of its radiance. Four draws, each into the whole of its
+// target, each reading the one before's:
 //   MAP     (the faces) -> level 0: each texel the mean of SUB x SUB directions over it of the faces' colour, decoded
 //           from Halo's gamma (its framebuffer's 1 / 2.2, as the pass reads every picture: the light a white surface
 //           shows, the units of the lightmap's pages and of the sky tag's lights, #1559)
 //   LOW     (level 0)  -> level 0 again, and levels 1 to 4, each texel the mean of its block of level 0
-//   HIGH    (LOW's)    -> LOW's again, levels 5 to SKY_LEVELS from level 4, and the harmonics from level 4
+//   HIGH    (LOW's)    -> LOW's again, levels 5 to SKY_LEVELS from level 4, the harmonics from level 4, and below
+//           the map each texel's sweep sums in its block (leaf_sums)
+//   TABLE   (HIGH's)   -> HIGH's above the map; below it the alias tables (lt/sky.glsl's sky_leaf_entry and
+//           sky_block_entry), from the sums
 // The layout (lt/sky.glsl's): level 0 at x 0 to SKY_SIZE - 1, level k at x 2 SKY_SIZE - 2 (SKY_SIZE >> k), y 0; rgb
-// the mean radiance, a its luminance; the harmonics' nine at y SKY_SH_ROW, x SKY_SIZE + i. Where the sky is no light
-// (control.y 0) HIGH leaves the top level and the harmonics zeros (lt/sky.glsl's sky_lit false).
+// the mean radiance, a its luminance; the harmonics' nine at y SKY_SH_ROW, x SKY_SIZE + i; the alias tables in rows
+// SKY_SIZE on. Where the sky is no light (control.y 0) HIGH leaves the top level and the harmonics zeros (lt/sky.glsl's
+// sky_lit false), and HIGH and TABLE the rows below the map.
+//
+// The alias tables (lt/sky.glsl's sky_sample: a block of level SKY_TABLE_LEVEL by the blocks' table, then a texel
+// in it by the block's), each the exact distribution of its n weights v_i, by Walker's alias method in the order of
+// Huebschle-Schneider and Sanders' sweep (Parallel Weighted Random Sampling, 2022), each bucket's entry computed on
+// its own from prefix sums. With w_i = v_i / mean(v) (sum n), bucket i a light where w_i <= 1 (deficit 1 - w_i), a
+// heavy where w_i > 1 (surplus w_i - 1), each in index order: D the lights' deficits summed through i, S the heavies'
+// surpluses, H the heavies counted. The sweep gives each light, in turn, to the current heavy while that heavy's
+// residual (1 + S_m - the deficits given out so far) exceeds 1; a heavy whose residual is at most 1 keeps it as its own
+// bucket's chance and takes the rest from the next heavy. So, in closed form:
+//   light i: keeps w_i; alias the first heavy j with S(j) > D(i - 1) (the deficits before it)
+//   heavy i (S(i) = S_m): keeps 1 + S_m - X, X the lights' deficits through the first light whose D reaches S_m (all
+//            of them where none does); alias the next heavy (the first with H > H(i))
+// Heavy m's mass is then its own 1 + S_m - X_m, the deficits of the lights it is the alias of, X_m - X_{m-1}, and
+// the previous heavy's rest, X_{m-1} - S_{m-1}: 1 + S_m - S_{m-1} = w_m, and a light's is its w_i: the distribution
+// v_i / sum(v), exact up to the sums' float rounding (~1e-4 of a bucket at n 1024). The sweep's leftovers, where
+// rounding leaves a light no heavy past D or the last heavy no next one, keep themselves whole (rounding's size).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
@@ -32,6 +52,7 @@ layout(location = 0) out vec4 result;
 #define SKY_DRAW_LOW 1
 #define SKY_DRAW_HIGH 2
 #define SKY_DRAW_COPY 3
+#define SKY_DRAW_TABLE 4
 // (the directions a map texel averages, a side)
 #define SUB 3
 // (the level the harmonics are summed over, and the last LOW makes)
@@ -81,6 +102,163 @@ int level_of(ivec2 p, out ivec2 at)
     return -1;
 }
 
+// ---------- the alias tables (above)
+// a texel's index in its block, row by row, and back
+int leaf_index(ivec2 t)
+{
+    ivec2 l = t & (SKY_BLOCK - 1);
+    return l.y * SKY_BLOCK + l.x;
+}
+
+ivec2 leaf_of(ivec2 b, int i)
+{
+    return b * SKY_BLOCK + ivec2(i % SKY_BLOCK, i / SKY_BLOCK);
+}
+
+// a block's mean luminance (level SKY_TABLE_LEVEL's), a texel's weight in its block, a block's in the map (the top
+// level's mean): one expression each, for the sums and the entries alike (precise: no draw nor walk computes them
+// otherwise, so they class a bucket the same in each)
+float block_mean(ivec2 b)
+{
+    return texelFetch(source, sky_level_texel(SKY_TABLE_LEVEL, b), 0).a;
+}
+
+float leaf_weight(ivec2 b, int i, float mean)
+{
+    precise float w = texelFetch(source, leaf_of(b, i), 0).a / mean;
+    return w;
+}
+
+float block_weight(int i, float root)
+{
+    precise float w = block_mean(ivec2(i % SKY_BLOCKS, i / SKY_BLOCKS)) / root;
+    return w;
+}
+
+// the sweep sums (D, S, H) with bucket weight w added (precise: every walk adds the same floats in the same order)
+vec3 sweep_add(vec3 sums, float w)
+{
+    precise vec3 next = sums;
+    if (w <= 1.0)
+        next.x = sums.x + (1.0 - w);
+    else
+    {
+        next.y = sums.y + (w - 1.0);
+        next.z = sums.z + 1.0;
+    }
+    return next;
+}
+
+// HIGH: texel t's sweep sums through it in its block (zeros where the block is black: its table is never drawn)
+vec4 leaf_sums(ivec2 t)
+{
+    ivec2 b = t >> SKY_TABLE_LEVEL;
+    float mean = block_mean(b);
+    precise vec3 sums = vec3(0.0);
+    if (!(mean > 0.0))
+        return vec4(0.0);
+    for (int k = 0, i = leaf_index(t); k <= i; k++)
+        sums = sweep_add(sums, leaf_weight(b, k, mean));
+    return vec4(sums, 0.0);
+}
+
+// TABLE: block b's texel k's sums (HIGH's)
+vec3 leaf_sum(ivec2 b, int k)
+{
+    return texelFetch(source, sky_leaf_entry(leaf_of(b, k)), 0).xyz;
+}
+
+// the first of block b's texels whose sum c is past x (above it; or at least it, reach), SKY_BLOCK^2 if none (the
+// sums do not fall: a binary search)
+int leaf_first(ivec2 b, int c, float x, bool reach)
+{
+    int low = 0, high = SKY_BLOCK * SKY_BLOCK;
+    while (low < high)
+    {
+        int middle = (low + high) / 2;
+        float v = leaf_sum(b, middle)[c];
+        if (reach ? v >= x : v > x)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    return low;
+}
+
+// TABLE: texel t's entry in its block's table
+vec4 leaf_entry(ivec2 t)
+{
+    ivec2 b = t >> SKY_TABLE_LEVEL;
+    int i = leaf_index(t), n = SKY_BLOCK * SKY_BLOCK, j;
+    float mean = block_mean(b), leaf = texelFetch(source, t, 0).a, keep;
+    if (!(mean > 0.0))
+        return vec4(1.0, float(i), leaf, leaf);
+    float w = leaf_weight(b, i, mean);
+    vec3 sums = leaf_sum(b, i);
+    if (w <= 1.0)
+    {
+        keep = w;
+        j = leaf_first(b, 1, i > 0 ? leaf_sum(b, i - 1).x : 0.0, false);
+    }
+    else
+    {
+        int x = leaf_first(b, 0, sums.y, true);
+        // (a chance: float rounding's edges)
+        keep = clamp(1.0 + sums.y - leaf_sum(b, min(x, n - 1)).x, 0.0, 1.0);
+        j = leaf_first(b, 2, sums.z, false);
+    }
+    if (j >= n)
+        return vec4(1.0, float(i), leaf, leaf);
+    return vec4(keep, float(j), leaf, texelFetch(source, leaf_of(b, j), 0).a);
+}
+
+// TABLE: block b's entry in the blocks' table (SKY_BLOCKS^2 of them: its sums walked, twice, in the entry itself)
+vec4 block_entry(ivec2 b)
+{
+    int i = b.y * SKY_BLOCKS + b.x, n = SKY_BLOCKS * SKY_BLOCKS, j = n;
+    float root = texelFetch(source, sky_level_texel(SKY_LEVELS, ivec2(0)), 0).a;
+    if (!(root > 0.0))
+        return vec4(1.0, float(i), 0.0, 0.0);
+    precise vec3 sums = vec3(0.0);
+    for (int k = 0; k < i; k++)
+        sums = sweep_add(sums, block_weight(k, root));
+    float w = block_weight(i, root), before = sums.x, keep;
+    sums = sweep_add(sums, w);
+    precise vec3 walk = vec3(0.0);
+    if (w <= 1.0)
+    {
+        keep = w;
+        for (int k = 0; k < n; k++)
+        {
+            walk = sweep_add(walk, block_weight(k, root));
+            if (walk.y > before)
+            {
+                j = k;
+                break;
+            }
+        }
+    }
+    else
+    {
+        bool reached = false;
+        float covered = 0.0;
+        for (int k = 0; k < n && !(reached && j < n); k++)
+        {
+            walk = sweep_add(walk, block_weight(k, root));
+            if (!reached && walk.x >= sums.y)
+            {
+                reached = true;
+                covered = walk.x;
+            }
+            if (j == n && walk.z > sums.z)
+                j = k;
+        }
+        // (a chance: float rounding's edges)
+        keep = clamp(1.0 + sums.y - (reached ? covered : walk.x), 0.0, 1.0);
+    }
+    return j >= n ? vec4(1.0, float(i), 0.0, 0.0) : vec4(keep, float(j), 0.0, 0.0);
+}
+
 void main()
 {
     ivec2 p = ivec2(gl_FragCoord.xy);
@@ -88,6 +266,22 @@ void main()
     bool light = pass.control.y != 0;
     // (COPY, checking: the map as it is, HALO_LT_SKY_DUMP's)
     if (draw == SKY_DRAW_COPY)
+    {
+        result = texelFetch(source, p, 0);
+        return;
+    }
+    // (below the map: HIGH's sums, TABLE's tables, from them; else zeros)
+    if (p.y >= SKY_SIZE)
+    {
+        ivec2 at = p - ivec2(0, SKY_SIZE);
+        result = !light ? vec4(0.0) :
+            draw == SKY_DRAW_HIGH && at.x < SKY_SIZE ? leaf_sums(at) :
+            draw == SKY_DRAW_TABLE && at.x < SKY_SIZE ? leaf_entry(at) :
+            draw == SKY_DRAW_TABLE && at.x - SKY_SIZE < SKY_BLOCKS && at.y < SKY_BLOCKS ?
+                block_entry(at - ivec2(SKY_SIZE, 0)) : vec4(0.0);
+        return;
+    }
+    if (draw == SKY_DRAW_TABLE)
     {
         result = texelFetch(source, p, 0);
         return;
