@@ -3,7 +3,9 @@ ROYALE_INSERTION.C
 
 Royale's insertion (royale_insertion.h): the Pelicans' scripted flights with
 squads aboard, the jump, the free fall with air control and no falling damage
-until the landing, the landing's impact, and the gulag winners' redeploy.
+until the landing, the landing's impact, and the gulag winners' redeploy (in
+a Glassed game in play, their ride back: a Pelican of its own for each,
+flown in after the drop by the match's clock).
 
 Who does what:
 - The host (or a game of one machine) draws the paths, makes the Pelicans,
@@ -42,6 +44,7 @@ Who does what:
 #include "royale_insertion.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 void platform_log(char const *format, ...);
@@ -108,6 +111,25 @@ struct insertion_player
 	/* the unit this machine saw land, until the host's state says it is
 	no longer falling (a client's land comes before the host's ALIVE) */
 	long landed_unit;
+	/* (Glassed's ride back, the host's) the ride aboard, NONE when none */
+	short ride;
+};
+
+/* (Glassed's ride back, the host's) a Pelican flown in after the drop for one
+rider: made the tick after the ride starts, its clock the match's */
+struct insertion_ride
+{
+	boolean used;
+	short reason; /* enum royale_insertion_ride_reason */
+	long player_index; /* the rider, NONE once they are out or gone */
+	boolean made; /* the Pelican made (pelican.object_index NONE after: lost or gone) */
+	boolean seated;
+	boolean respawn; /* the rider's unit lost: a new one asked for, waited for */
+	long seated_time; /* the match tick the rider sat */
+	short side; /* the side it comes in from (enum royale_side) */
+	short spot_index; /* the loot spot, NONE for a point that is none */
+	real spot_x, spot_y;
+	struct insertion_pelican pelican; /* its start_tick a match tick */
 };
 
 static struct
@@ -129,6 +151,12 @@ static struct
 	boolean steady_known;
 	short steady_count;
 	boolean steady[ROYALE_MAXIMUM_LOOT_SPOTS];
+	/* (Glassed's ride back, the host's) the rides flying; the table's size
+	(a test's HALO_ROYALE_RIDES caps it); the ticks into a ride its Pelican
+	is deleted at (a test's HALO_ROYALE_RIDE_LOSE, 0 for never) */
+	struct insertion_ride rides[ROYALE_INSERTION_MAXIMUM_RIDES];
+	short ride_limit;
+	long debug_ride_lose_ticks;
 } insertion;
 
 static void insertion_log_area(char const *from);
@@ -543,13 +571,13 @@ static long insertion_pelican_tag(void)
 	return tag_index;
 }
 
-static void insertion_pelican_place(struct insertion_pelican *pelican)
+/* a Pelican where its path says, ticks into its flight */
+static void insertion_pelican_place(struct insertion_pelican *pelican, long ticks)
 {
 	real_point3d position;
 	real_vector3d velocity;
 	real_vector3d forward;
 	struct object_datum *object;
-	long ticks = insertion.insertion_ticks - pelican->start_tick;
 
 	if (pelican->object_index == NONE || !object_try_and_get_and_verify_type(pelican->object_index, _object_mask_unit))
 	{
@@ -864,7 +892,7 @@ static void insertion_board(void)
 			royale_set_player_state(player_index, ROYALE_PLAYER_IN_PELICAN);
 			boarded++;
 		}
-		insertion_pelican_place(pelican);
+		insertion_pelican_place(pelican, insertion.insertion_ticks - pelican->start_tick);
 	}
 	/* (more players than seats: the rest drop at once) */
 	for (; next < player_count; next++)
@@ -890,7 +918,7 @@ static void insertion_fly(void)
 		struct insertion_pelican *pelican = &insertion.pelicans[index];
 
 		if (pelican->object_index != NONE)
-			insertion_pelican_place(pelican);
+			insertion_pelican_place(pelican, insertion.insertion_ticks - pelican->start_tick);
 	}
 	data_iterator_new(&iterator, player_data);
 	while ((player = data_iterator_next(&iterator)) != NULL)
@@ -1170,6 +1198,400 @@ static void insertion_steady_spots(struct royale_map_config const *config)
 		insertion.steady_count, config->loot_spot_count, ROYALE_INSERTION_STEADY_DROP, ROYALE_INSERTION_STEADY_REACH);
 }
 
+/* where a gulag winner comes back down, ahead of the fire (a redeploy's
+point, and a ride's): the loot spot's index, NONE for a point that is none.
+The same draws from the lane's seed for either */
+static short insertion_return_point(real_point3d *point)
+{
+	short spot = NONE;
+
+	if (royale_beam_shape() == ROYALE_BEAM_RING)
+	{
+		struct royale_map_config const *config = royale_map_config_get();
+		real margins[ROYALE_MAXIMUM_LOOT_SPOTS];
+		real draws[ROYALE_INSERTION_RING_TRIES];
+		short index;
+
+		/* (a ring's safe ground is no box, and the bounds reach out to sea: a
+		few draws among the island's loot spots, land every one, for one ahead
+		of where the next surge lands, else the spot farthest ahead of it) */
+		point->z = insertion.height;
+		for (index = 0; index < ROYALE_INSERTION_RING_TRIES; index++)
+			draws[index] = real_seed_random_range(&insertion.seed, 0.0f, 1.0f);
+		if (config && config->loot_spot_count > 0)
+		{
+			for (index = 0; index < config->loot_spot_count; index++)
+				margins[index] = royale_beam_margin(&config->loot_spots[index].position, TRUE);
+			index = NONE;
+			/* (Glassed's: a steady spot, not one beside a deadly drop; with
+			none ahead, the spot as before) */
+			if (royale_glassed())
+			{
+				insertion_steady_spots(config);
+				index = royale_insertion_ring_spot_steady(margins, insertion.steady, config->loot_spot_count, draws,
+					ROYALE_INSERTION_RING_TRIES);
+			}
+			if (index == NONE)
+				index = royale_insertion_ring_spot(margins, config->loot_spot_count, draws, ROYALE_INSERTION_RING_TRIES);
+			point->x = config->loot_spots[index].position.x;
+			point->y = config->loot_spots[index].position.y;
+			spot = index;
+		}
+		else
+		{
+			royale_insertion_redeploy_point(&insertion.bounds, insertion.height, &insertion.seed, point);
+			royale_beam_refuge(TRUE, ROYALE_INSERTION_REDEPLOY_MARGIN, &point->x, &point->y);
+		}
+	}
+	else
+	{
+		struct royale_bounds safe;
+
+		royale_insertion_safe_area(&insertion.bounds, royale_beam_side(), royale_beam_target(), &safe);
+		royale_insertion_redeploy_point(&safe, insertion.height, &insertion.seed, point);
+	}
+	return spot;
+}
+
+/* a player's unit put high over a point, still, falling */
+static void insertion_drop_over(long player_index, long unit_index, real_point3d const *point)
+{
+	if (!player_teleport(player_index, NONE, point))
+	{
+		if (object_get(unit_index)->object.parent_object_index != NONE)
+			unit_exit_seat_end(unit_index);
+		object_set_position(unit_index, point, NULL, NULL);
+	}
+	object_get(unit_index)->object.translational_velocity = *global_zero_vector3d;
+	insertion_fall_begin(player_index, unit_index);
+}
+
+/* ---------- (Glassed's) the ride back, the host's */
+
+static char const *insertion_side_name(short side)
+{
+	switch (side)
+	{
+	case ROYALE_SIDE_NORTH: return "north";
+	case ROYALE_SIDE_EAST: return "east";
+	case ROYALE_SIDE_SOUTH: return "south";
+	default: return "west";
+	}
+}
+
+/* a living unit of the player's, NONE if none */
+static long insertion_ride_unit(long player_index)
+{
+	long unit_index = player_index != NONE ? insertion_player_unit(player_index) : NONE;
+
+	return unit_index != NONE && !TEST_FLAG(object_get(unit_index)->object.damage_flags, _object_dead_bit) ?
+		unit_index : NONE;
+}
+
+/* the island file's flight speed (its first path's), else none: a speed from
+the path's length (royale_insertion_path_speed) */
+static real insertion_ride_speed(void)
+{
+	short index;
+
+	for (index = 0; insertion.config && index < insertion.config->flight_path_count &&
+		index < ROYALE_MAXIMUM_FLIGHT_PATHS; index++)
+	{
+		if (insertion.config->flight_paths[index].speed > 0.0f)
+			return insertion.config->flight_paths[index].speed;
+	}
+	return 0.0f;
+}
+
+/* the log's line for a rider out of a ride: how, where, how far from the
+spot, how long they sat */
+static void insertion_ride_log_out(short index, long player_index, char const *how)
+{
+	struct insertion_ride const *ride = &insertion.rides[index];
+	long unit_index = insertion_ride_unit(player_index);
+	long seated = ride->seated ? royale_match_time() - ride->seated_time : 0;
+	real_point3d position;
+
+	if (unit_index == NONE)
+	{
+		platform_log("royale insertion: slot %ld out of ride %d: %s, no unit, %ld ticks seated, match tick %ld",
+			DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, how, seated, royale_match_time());
+		return;
+	}
+	object_get_origin(unit_index, &position);
+	platform_log("royale insertion: slot %ld out of ride %d: %s at (%.1f, %.1f, %.1f), %.1f from the spot, "
+		"%ld ticks seated, match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, how, position.x,
+		position.y, position.z, sqrtf((position.x - ride->spot_x) * (position.x - ride->spot_x) +
+			(position.y - ride->spot_y) * (position.y - ride->spot_y)), seated, royale_match_time());
+}
+
+/* the rider no longer the ride's */
+static void insertion_ride_release(struct insertion_ride *ride)
+{
+	struct insertion_player *state = insertion_player_get(ride->player_index);
+
+	if (state)
+		state->ride = NONE;
+	ride->player_index = NONE;
+}
+
+/* the seated rider out: jumped, keeping half the Pelican's speed as the
+drop's jumpers do; or put out, straight down over the spot (one who does
+nothing comes down on it) */
+static void insertion_ride_out(short index, boolean put_out, char const *how)
+{
+	struct insertion_ride *ride = &insertion.rides[index];
+	long player_index = ride->player_index;
+	long unit_index = insertion_ride_unit(player_index);
+
+	insertion_jump(player_index, &ride->pelican);
+	if (put_out && unit_index != NONE)
+	{
+		object_get(unit_index)->object.translational_velocity.i = 0.0f;
+		object_get(unit_index)->object.translational_velocity.j = 0.0f;
+	}
+	insertion_ride_log_out(index, player_index, how);
+	insertion_ride_release(ride);
+}
+
+/* no ride after all: the rider falls over the spot, as a redeploy's do */
+static void insertion_ride_fall_back(short index, char const *why)
+{
+	struct insertion_ride *ride = &insertion.rides[index];
+	long player_index = ride->player_index;
+	long unit_index = insertion_ride_unit(player_index);
+	real_point3d point;
+
+	point.x = ride->spot_x;
+	point.y = ride->spot_y;
+	point.z = insertion.height;
+	if (unit_index != NONE)
+	{
+		if (object_get(unit_index)->object.parent_object_index != NONE)
+			unit_exit_seat_end(unit_index);
+		insertion_drop_over(player_index, unit_index, &point);
+	}
+	platform_log("royale insertion: slot %ld falls over the spot instead (ride %d: %s)%s, match tick %ld",
+		DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, why, unit_index == NONE ? ", no unit" : "",
+		royale_match_time());
+	insertion_ride_release(ride);
+}
+
+/* a ride over: its Pelican gone (the rider out of it first) */
+static void insertion_ride_end(short index)
+{
+	struct insertion_ride *ride = &insertion.rides[index];
+
+	if (ride->pelican.object_index != NONE &&
+		object_try_and_get_and_verify_type(ride->pelican.object_index, _object_mask_unit))
+	{
+		object_delete(ride->pelican.object_index);
+	}
+	ride->pelican.object_index = NONE;
+	ride->used = FALSE;
+}
+
+/* a ride's Pelican at its path's start, as the drop's (insertion_board) */
+static long insertion_ride_make(struct insertion_ride const *ride)
+{
+	long tag_index = insertion_pelican_tag();
+	struct object_placement_data placement;
+	real_vector3d velocity;
+	long object_index;
+
+	if (tag_index == NONE)
+		return NONE;
+	object_placement_data_new(&placement, tag_index, NONE);
+	royale_insertion_path_point(&ride->pelican.path, 0, &placement.position, &velocity);
+	placement.forward = velocity;
+	placement.forward.k = 0.0f;
+	if (normalize3d(&placement.forward) == 0.0f)
+		placement.forward = *global_forward3d;
+	placement.up = *global_up3d;
+	SET_FLAG(placement.flags, _new_object_never_automatically_delete_bit, TRUE);
+	insertion.creating = TRUE;
+	object_index = object_new(&placement);
+	insertion.creating = FALSE;
+	if (object_index == NONE)
+		return NONE;
+	SET_FLAG(object_get(object_index)->object.damage_flags, _object_cannot_take_damage_bit, TRUE);
+	unit_set_enterable_by_player(object_index, FALSE);
+	object_set_automatic_deactivation(object_index, FALSE);
+	return object_index;
+}
+
+/* the rider into a seat of the ride's Pelican */
+static boolean insertion_ride_seat(struct insertion_ride *ride, long unit_index)
+{
+	struct insertion_player *state = insertion_player_get(ride->player_index);
+	long vehicle_index = ride->pelican.object_index;
+	short seats[ROYALE_INSERTION_MAXIMUM_SEATS];
+	real_point3d position = object_get(vehicle_index)->object.position;
+
+	if (!state || insertion_pelican_seats(vehicle_index, seats) <= 0)
+		return FALSE;
+	if (object_get(unit_index)->object.parent_object_index != NONE)
+		unit_exit_seat_end(unit_index);
+	object_set_position(unit_index, &position, NULL, NULL);
+	if (!insertion_enter_seat(unit_index, vehicle_index, seats[0]))
+		return FALSE;
+	state->seat_slot = 0;
+	state->falling = FALSE;
+	state->jump_requested = FALSE;
+	state->jump_was_down = TRUE;
+	insertion_set_falling_immunity(unit_index, TRUE);
+	return TRUE;
+}
+
+/* each tick, in any phase while a ride flies: the Pelican made at its start,
+the rider seated once they have a living unit, the Pelican flown on its path
+by the match's clock, the rider out (the drop's order: out of the seat, past
+the window, a fresh jump inside it), and the Pelican gone once it has flown
+its path empty. The round over: anyone aboard out, every Pelican gone */
+static void insertion_ride_fly(void)
+{
+	boolean over = royale_phase() != ROYALE_PHASE_PLAY && royale_phase() != ROYALE_PHASE_ENDGAME;
+	long now = royale_match_time();
+	short index;
+
+	for (index = 0; index < ROYALE_INSERTION_MAXIMUM_RIDES; index++)
+	{
+		struct insertion_ride *ride = &insertion.rides[index];
+		struct player_datum *player;
+		struct insertion_player *state;
+		struct unit_datum *unit;
+		long player_index;
+		long unit_index;
+		long ticks;
+		boolean jump_down;
+
+		if (!ride->used)
+			continue;
+		ticks = now - ride->pelican.start_tick;
+		player_index = ride->player_index;
+		player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+		/* (the rider gone: killed aboard, left the game, or put out of the
+		round: the Pelican flies on empty) */
+		if (player_index != NONE &&
+			(!player || player->quit_out_of_game || royale_player_state(player_index) != ROYALE_PLAYER_IN_PELICAN))
+		{
+			unit_index = insertion_ride_unit(player_index);
+			if (unit_index != NONE && object_get(unit_index)->object.parent_object_index != NONE)
+				unit_exit_seat_end(unit_index);
+			platform_log("royale insertion: slot %ld out of ride %d: %s (state %d), match tick %ld",
+				DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, !player || player->quit_out_of_game ?
+				"left the game" : "no longer aboard", royale_player_state(player_index), now);
+			insertion_ride_release(ride);
+			player_index = NONE;
+		}
+		if (over)
+		{
+			if (player_index != NONE && ride->seated && ride->pelican.object_index != NONE)
+				insertion_ride_out(index, TRUE, "put out: the round is over");
+			else if (player_index != NONE)
+				insertion_ride_fall_back(index, "the round is over");
+			insertion_ride_end(index);
+			continue;
+		}
+		if (!ride->made)
+		{
+			if (ticks < 0)
+				continue;
+			ride->made = TRUE;
+			ride->pelican.object_index = insertion_ride_make(ride);
+			if (ride->pelican.object_index == NONE)
+			{
+				if (player_index != NONE)
+					insertion_ride_fall_back(index, "no Pelican made");
+				insertion_ride_end(index);
+				continue;
+			}
+		}
+		state = insertion_player_get(player_index);
+		unit_index = insertion_ride_unit(player_index);
+		/* (the Pelican lost: deleted, and a seated rider's unit with it. The
+		rider falls over the spot, once the new unit asked for comes) */
+		if (ride->pelican.object_index == NONE ||
+			!object_try_and_get_and_verify_type(ride->pelican.object_index, _object_mask_unit))
+		{
+			ride->pelican.object_index = NONE;
+			if (player_index != NONE && unit_index != NONE)
+				insertion_ride_fall_back(index, "the Pelican lost");
+			else if (player_index != NONE && !ride->respawn)
+			{
+				ride->respawn = TRUE;
+				royale_request_spawn(player_index);
+				platform_log("royale insertion: slot %ld lost their unit with ride %d's Pelican: a new unit asked for, "
+					"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, now);
+			}
+			if (ride->player_index == NONE)
+				insertion_ride_end(index);
+			continue;
+		}
+		insertion_pelican_place(&ride->pelican, ticks);
+		if (player_index != NONE && ride->seated && unit_index == NONE)
+		{
+			/* (a seated rider's unit lost, the Pelican not: a new one asked
+			for, seated if it comes in time) */
+			ride->seated = FALSE;
+			ride->respawn = TRUE;
+			royale_request_spawn(player_index);
+			platform_log("royale insertion: slot %ld lost their unit aboard ride %d: a new unit asked for, match tick %ld",
+				DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, now);
+		}
+		else if (player_index != NONE && !ride->seated)
+		{
+			if (unit_index != NONE && ticks < ride->pelican.leave_ticks && !ride->pelican.done)
+			{
+				if (insertion_ride_seat(ride, unit_index))
+				{
+					real_point3d const *at = &object_get(ride->pelican.object_index)->object.position;
+
+					ride->seated = TRUE;
+					ride->seated_time = now;
+					state->ride = index;
+					platform_log("royale insertion: slot %ld seated in ride %d's Pelican at (%.1f, %.1f, %.1f), match tick %ld",
+						DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, at->x, at->y, at->z, now);
+				}
+				else
+				{
+					insertion_ride_fall_back(index, "no seat");
+				}
+			}
+			else if (unit_index != NONE || (!ride->respawn && (ticks >= ride->pelican.leave_ticks || ride->pelican.done)))
+			{
+				insertion_ride_fall_back(index, "never seated in time");
+			}
+		}
+		else if (player_index != NONE)
+		{
+			unit = unit_get(unit_index);
+			jump_down = TEST_FLAG(unit->unit.control_flags, _unit_control_jump_bit) != 0;
+			if (unit->object.parent_object_index != ride->pelican.object_index)
+				insertion_ride_out(index, FALSE, "jumped (out of the seat)");
+			else if (ticks >= ride->pelican.leave_ticks || ride->pelican.done)
+				insertion_ride_out(index, TRUE, "put out over the spot");
+			else if (ticks >= ride->pelican.enter_ticks && ((jump_down && !state->jump_was_down) || state->jump_requested))
+				insertion_ride_out(index, FALSE, "jumped");
+			else
+				state->jump_was_down = jump_down;
+		}
+		/* (flown its path, and empty: gone) */
+		if (ride->pelican.done && ride->player_index == NONE)
+		{
+			insertion_ride_end(index);
+		}
+		/* (a test's: the Pelican deleted this far into the ride,
+		HALO_ROYALE_RIDE_LOSE) */
+		else if (insertion.debug_ride_lose_ticks > 0 && ticks == insertion.debug_ride_lose_ticks)
+		{
+			platform_log("royale insertion: ride %d's Pelican deleted (a test's HALO_ROYALE_RIDE_LOSE), match tick %ld",
+				index, now);
+			object_delete(ride->pelican.object_index);
+		}
+	}
+}
+
 /* ---------- public code */
 
 void royale_insertion_start(struct royale_map_config const *config)
@@ -1182,9 +1604,19 @@ void royale_insertion_start(struct royale_map_config const *config)
 		insertion.players[index].pelican = NONE;
 		insertion.players[index].unit_index = NONE;
 		insertion.players[index].landed_unit = NONE;
+		insertion.players[index].ride = NONE;
 	}
 	for (index = 0; index < ROYALE_INSERTION_MAXIMUM_PELICANS; index++)
 		insertion.pelicans[index].object_index = NONE;
+	insertion.ride_limit = ROYALE_INSERTION_MAXIMUM_RIDES;
+	{
+		char const *value = royale_test_setting("HALO_ROYALE_RIDES");
+
+		if (value)
+			insertion.ride_limit = (short)PIN(atol(value), 0, ROYALE_INSERTION_MAXIMUM_RIDES);
+		value = royale_test_setting("HALO_ROYALE_RIDE_LOSE");
+		insertion.debug_ride_lose_ticks = value ? MAX(atol(value), 0) : 0;
+	}
 	insertion.config = config;
 	insertion.started = TRUE;
 	/* (the game's seeded random, drawn once: its own sequence after, so
@@ -1277,6 +1709,9 @@ void royale_insertion_tick(void)
 		insertion_fly();
 		insertion.pelican_count = 0;
 	}
+	/* (Glassed's rides back, the host's) */
+	if (royale_glassed() && insertion_authority())
+		insertion_ride_fly();
 	insertion_fall();
 }
 
@@ -1327,69 +1762,76 @@ void royale_insertion_redeploy(long player_index)
 {
 	struct insertion_player *state = insertion_player_get(player_index);
 	long unit_index = insertion_player_unit(player_index);
-	struct royale_bounds safe;
 	real_point3d point;
+	short spot;
 
 	if (!state || unit_index == NONE || !insertion_authority())
 		return;
 	if (!insertion.started)
 		royale_insertion_start(royale_map_config_get());
-	if (royale_beam_shape() == ROYALE_BEAM_RING)
+	spot = insertion_return_point(&point);
+	if (spot != NONE && royale_glassed())
 	{
-		struct royale_map_config const *config = royale_map_config_get();
-		real margins[ROYALE_MAXIMUM_LOOT_SPOTS];
-		real draws[ROYALE_INSERTION_RING_TRIES];
-		short index;
+		platform_log("royale insertion: slot %ld redeploys over loot spot %d (%.1f, %.1f), %s, match tick %ld",
+			DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), spot, point.x, point.y,
+			insertion.steady[spot] ? "steady" : "not steady (none steady ahead)", royale_match_time());
+	}
+	insertion_drop_over(player_index, unit_index, &point);
+}
 
-		/* (a ring's safe ground is no box, and the bounds reach out to sea: a
-		few draws among the island's loot spots, land every one, for one ahead
-		of where the next surge lands, else the spot farthest ahead of it) */
-		point.z = insertion.height;
-		for (index = 0; index < ROYALE_INSERTION_RING_TRIES; index++)
-			draws[index] = real_seed_random_range(&insertion.seed, 0.0f, 1.0f);
-		if (config && config->loot_spot_count > 0)
-		{
-			for (index = 0; index < config->loot_spot_count; index++)
-				margins[index] = royale_beam_margin(&config->loot_spots[index].position, TRUE);
-			index = NONE;
-			/* (Glassed's: a steady spot, not one beside a deadly drop; with
-			none ahead, the spot as before) */
-			if (royale_glassed())
-			{
-				insertion_steady_spots(config);
-				index = royale_insertion_ring_spot_steady(margins, insertion.steady, config->loot_spot_count, draws,
-					ROYALE_INSERTION_RING_TRIES);
-			}
-			if (index == NONE)
-				index = royale_insertion_ring_spot(margins, config->loot_spot_count, draws, ROYALE_INSERTION_RING_TRIES);
-			point.x = config->loot_spots[index].position.x;
-			point.y = config->loot_spots[index].position.y;
-			if (royale_glassed())
-			{
-				platform_log("royale insertion: slot %ld redeploys over loot spot %d (%.1f, %.1f), %s, match tick %ld",
-					DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, point.x, point.y,
-					insertion.steady[index] ? "steady" : "not steady (none steady ahead)", royale_match_time());
-			}
-		}
-		else
-		{
-			royale_insertion_redeploy_point(&insertion.bounds, insertion.height, &insertion.seed, &point);
-			royale_beam_refuge(TRUE, ROYALE_INSERTION_REDEPLOY_MARGIN, &point.x, &point.y);
-		}
-	}
-	else
+void royale_insertion_ride(long player_index, short reason)
+{
+	struct insertion_player *state = insertion_player_get(player_index);
+	struct insertion_ride *ride;
+	real_point3d point;
+	short spot;
+	short index;
+
+	if (!state || !insertion_authority())
+		return;
+	if (!insertion.started)
+		royale_insertion_start(royale_map_config_get());
+	/* (the spot as a redeploy's, the same draws) */
+	spot = insertion_return_point(&point);
+	for (index = 0; index < insertion.ride_limit && insertion.rides[index].used; index++)
+		;
+	if (index >= insertion.ride_limit)
 	{
-		royale_insertion_safe_area(&insertion.bounds, royale_beam_side(), royale_beam_target(), &safe);
-		royale_insertion_redeploy_point(&safe, insertion.height, &insertion.seed, &point);
+		long unit_index = insertion_player_unit(player_index);
+
+		platform_log("royale insertion: slot %ld falls over loot spot %d (%.1f, %.1f) instead (the rides' table full), "
+			"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), spot, point.x, point.y, royale_match_time());
+		if (unit_index != NONE)
+			insertion_drop_over(player_index, unit_index, &point);
+		return;
 	}
-	if (!player_teleport(player_index, NONE, &point))
+	ride = &insertion.rides[index];
+	csmemset(ride, 0, sizeof(*ride));
+	ride->used = TRUE;
+	ride->reason = reason;
+	ride->player_index = player_index;
+	ride->spot_index = spot;
+	ride->spot_x = point.x;
+	ride->spot_y = point.y;
+	ride->pelican.object_index = NONE;
+	/* (its Pelican made at the next tick: a default win's unit is born this
+	tick, in the spawn before the lanes' tick) */
+	ride->pelican.start_tick = royale_match_time() + 1;
+	ride->side = royale_insertion_ride_path(&insertion.bounds, insertion.height, insertion_ride_speed(), point.x,
+		point.y, &ride->pelican.path);
+	if (!royale_insertion_ride_window(&ride->pelican.path, &insertion.bounds, point.x, point.y,
+		&ride->pelican.enter_ticks, &ride->pelican.leave_ticks))
 	{
-		if (object_get(unit_index)->object.parent_object_index != NONE)
-			unit_exit_seat_end(unit_index);
-		object_set_position(unit_index, &point, NULL, NULL);
+		ride->pelican.enter_ticks = 0;
+		ride->pelican.leave_ticks = 0;
 	}
-	object_get(unit_index)->object.translational_velocity = *global_zero_vector3d;
-	insertion_fall_begin(player_index, unit_index);
+	state->ride = index;
+	platform_log("royale insertion: slot %ld rides back in ride %d (%s) over loot spot %d (%.1f, %.1f)%s, in from the %s "
+		"at (%.1f, %.1f), window %ld..%ld, match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index,
+		reason == ROYALE_INSERTION_RIDE_BEACON ? "a beacon" : "the gulag", spot, point.x, point.y,
+		spot != NONE && insertion.steady[spot] ? ", steady" : "", insertion_side_name(ride->side),
+		ride->pelican.path.start.x, ride->pelican.path.start.y, ride->pelican.enter_ticks, ride->pelican.leave_ticks,
+		royale_match_time());
 }
 
 /* (royale.h) not started: no Pelicans, no one aboard or falling */
@@ -1402,6 +1844,7 @@ void royale_insertion_reset(void)
 	{
 		insertion.players[index].pelican = NONE;
 		insertion.players[index].unit_index = NONE;
+		insertion.players[index].ride = NONE;
 	}
 	for (index = 0; index < ROYALE_INSERTION_MAXIMUM_PELICANS; index++)
 		insertion.pelicans[index].object_index = NONE;

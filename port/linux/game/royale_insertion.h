@@ -23,6 +23,13 @@ royale_insertion_pelican_position) are defined in royale_insertion.c. */
 over the current safe area (outside the glassed part, from the beam's front),
 FALLING. Host/simulation, once per gulag win. */
 void royale_insertion_redeploy(long player_index);
+/* (gulag, Glassed's in play) a player back to the island by Pelican: the spot
+picked as the redeploy picks it, a Pelican flown in from the nearest side the
+next tick and the player seated (IN_PELICAN, set by the caller), who jumps
+when they like over the island or is put out over the spot. With no ride to
+be had (the table full, no Pelican, no seat) they fall over the spot as a
+redeploy's do. Host/simulation, once per ride */
+void royale_insertion_ride(long player_index, short reason);
 
 /* (bots) an IN_PELICAN player jumps at the next tick over the play area (as
 jump pressed); FALSE if they are not aboard a Pelican */
@@ -55,6 +62,17 @@ enum
 	any settled stand ends it: no one is kept falling and immune for good */
 	ROYALE_INSERTION_PERCHED_TICKS = 300,
 	ROYALE_INSERTION_FALL_LIMIT_TICKS = 900,
+	/* (Glassed's) the Pelicans flying riders back after the drop at once:
+	two gulag winners close together and a beacon's call */
+	ROYALE_INSERTION_MAXIMUM_RIDES = 4,
+};
+
+/* (Glassed's) why a Pelican flies a rider back */
+enum royale_insertion_ride_reason
+{
+	ROYALE_INSERTION_RIDE_GULAG = 0, /* the gulag's winner */
+	ROYALE_INSERTION_RIDE_BEACON, /* a squadmate called back (not yet) */
+	NUMBER_OF_ROYALE_INSERTION_RIDE_REASONS
 };
 
 /* the Pelican's speed (world units a second) when the path gives none, and

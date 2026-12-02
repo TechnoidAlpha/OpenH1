@@ -8,7 +8,8 @@ sends them to a 1v1 arena inside the map's own structure BSP (the engine
 holds one BSP at a time, so the arena is a walled spot of the exterior, given
 by the map config's gulag block). Gulag players fight in pairs in the order
 they arrived, a pistol each and no grenades; the first kill wins, the winner
-redeploys (royale_insertion_redeploy) and the loser is eliminated. Waiting
+redeploys (royale_insertion_redeploy; a Glassed game's in play rides back by
+Pelican, royale_insertion_ride) and the loser is eliminated. Waiting
 players watch the fight.
 
 The line and the pairing (royale_gulag_queue_*) are pure simulation: driven
@@ -442,10 +443,21 @@ void royale_gulag_start(
 		royale_gulag.arena = config->gulag;
 }
 
-/* a winner goes back to the island */
+/* a winner goes back to the island: in a Glassed game in play, by Pelican
+(IN_PELICAN at once: the arena lies under land the fire takes, and the fire
+burns only the living); in the drop, or Royale's, dropped from the sky */
 static void royale_gulag_win(
 	long player_index)
 {
+	enum royale_phase phase = royale_phase();
+
+	if (royale_glassed() && (phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME))
+	{
+		royale_set_player_state(player_index, ROYALE_PLAYER_IN_PELICAN);
+		if (royale_gulag_host())
+			royale_insertion_ride(player_index, ROYALE_INSERTION_RIDE_GULAG);
+		return;
+	}
 	royale_set_player_state(player_index, ROYALE_PLAYER_ALIVE);
 	if (royale_gulag_host())
 		royale_insertion_redeploy(player_index);
