@@ -88,6 +88,19 @@
 // for the lights at a hit (di_hit_layers sets it): di_footprint's punctual lights, the area lights' area_geometry
 float di_hit_wide = 0.0;
 
+// which of a hit's lights its direct light samples (lt/indirect.glsl's hit_layers, di_hit_layers: the radiance cache's
+// layers): HIT_STATIC the level's own (its light sources, the list's kind 0, and the wide suns and fills), HIT_DYNAMIC
+// the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes), HIT_NARROW the narrow suns. Each
+// kind is its own estimator (its own RIS or rows, its own samples), so leaving one out leaves the others' estimates
+// as they were: what is sampled is exactly the sum of the kinds asked for. HIT_ALL every caller's but two: the light
+// grid where the cache's open-air entries hold its point's static direct light (grid_main: dynamic and narrow), and
+// the cache's open-air point's own sample of that light (cache_update_main: static)
+#define HIT_STATIC 1
+#define HIT_DYNAMIC 2
+#define HIT_NARROW 4
+#define HIT_ALL 7
+int hit_kinds = HIT_ALL;
+
 // the light tree (the level's emissive surfaces by their materials' emission: its sampling, tree_pick and tree_light)
 #include "light_tree.glsl"
 
@@ -1523,6 +1536,9 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
     ivec4 heroes = ivec4(-1, 0, -1, 0);
     for (int k = 0; k < 4; k++)
     {
+        // (the kinds the caller asks for, hit_kinds: the static RIS k 0; the dynamic RIS and its heroes k 1-3)
+        if ((hit_kinds & (k == 0 ? HIT_STATIC : HIT_DYNAMIC)) == 0)
+            continue;
         int row;
         vec2 xi;
         float w = 0.0, density = 0.0;

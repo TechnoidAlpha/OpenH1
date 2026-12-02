@@ -31,7 +31,9 @@
 //   spread evenly over the sphere frame by frame: its direct light (hit_direct: the unified list, the suns, sampled
 //   once) and the indirect light on n's face or -n's (in turn, frame by frame): the radiance cache's at the point
 //   where the cache holds the point's cell, else one cosine ray ending at its hit's light from the cache (hit_path;
-//   the dome where it leaves the scene; never the lightmap). E's moments over n are what the cell keeps: e0 = mean E
+//   the dome where it leaves the scene; never the lightmap). Where the cache holds the cell, its open-air entries
+//   hold the static lights' direct light too, and the cell samples only the dynamic lights and the narrow suns
+//   (grid_main). E's moments over n are what the cell keeps: e0 = mean E
 //   (a particle's light, a medium's in-scattering), e1 = 3 mean(lum(E) n) (E(n) ~ e0 + e1 . n, its first-order fit),
 //   one sample of each a frame (a cell whose light cannot change and whose history is full: in its turn only, once in
 //   the history's frames, its history kept as it is between: the rotation, grid_main). Counted like the bounce's
@@ -141,6 +143,24 @@ struct Hit
     vec3 p, n, shaded, albedo, emission, glow, through;
     int owner;
 };
+
+// a point in the air as a hit (the light grid's cell's point, the cache's open-air point): a plane there facing n, a
+// footprint of side wide, nothing of its own (albedo 1: its direct light as it is), no instance
+Hit air_hit(vec3 p, vec3 n, float wide)
+{
+    Hit here;
+    here.hit = true;
+    here.attributes = true;
+    here.t = 0.0;
+    here.p = p;
+    here.wide = wide;
+    here.albedo = vec3(1.0);
+    here.emission = here.glow = vec3(0.0);
+    here.through = vec3(1.0);
+    here.owner = -1;
+    here.n = here.shaded = n;
+    return here;
+}
 
 void frame_about(vec3 n, out vec3 t, out vec3 b)
 {
@@ -772,18 +792,22 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
 // in the list). The one place a hit's lights are sampled (~/dev/rt2-unified-design.md section 2A). Split by the
 // radiance cache's layers (lt/indirect_cache.glsl): the level's own light (its light sources, the wide suns)
 // returned, the dynamic lights' (the dynamic lights, the flashlight, the objects' lamps) in dynamic, the narrow suns'
-// (SUNS_NARROW, which the cache's lit layers leave to each reader's own ray) in narrow
+// (SUNS_NARROW, which the cache's lit layers leave to each reader's own ray) in narrow. Only the kinds hit_kinds asks
+// for (lt/di.glsl: each kind its own estimator, the rest 0)
 vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic, out vec3 narrow)
 {
-    vec3 lit;
+    vec3 lit = vec3(0.0);
+    dynamic = narrow = vec3(0.0);
 #ifdef LEAN_HIT
     // (the lean light transport: the hit's every term, the kinds' picks, its heroes and the suns, one shadow ray)
     if (di_hit_on())
     {
         one_begin();
         di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
-        suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_WIDE, 0, h);
-        suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW, 2, h);
+        if ((hit_kinds & HIT_STATIC) != 0)
+            suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_WIDE, 0, h);
+        if ((hit_kinds & HIT_NARROW) != 0)
+            suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW, 2, h);
         one_end(lit, dynamic, narrow);
         return lit;
     }
@@ -792,12 +816,16 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
         lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
     else
     {
-        dynamic = object_lamp_sample(hit.p, hit.n, hit.shaded, 1, h, true) + direct_one(hit.p, hit.n, hit.owner,
-            hit.wide, pixel, salt, h);
-        lit = emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
+        if ((hit_kinds & HIT_DYNAMIC) != 0)
+            dynamic = object_lamp_sample(hit.p, hit.n, hit.shaded, 1, h, true) + direct_one(hit.p, hit.n, hit.owner,
+                hit.wide, pixel, salt, h);
+        if ((hit_kinds & HIT_STATIC) != 0)
+            lit = emitter_sample(hit.p, hit.n, hit.shaded, EMITTER_BOUNCE_CANDIDATES, h, hit.owner, true);
     }
-    lit += suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_WIDE);
-    narrow = suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
+    if ((hit_kinds & HIT_STATIC) != 0)
+        lit += suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_WIDE);
+    if ((hit_kinds & HIT_NARROW) != 0)
+        narrow = suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
     return lit;
 }
 
@@ -1448,12 +1476,17 @@ vec3 sphere_direction(vec2 xi)
 // direct irradiance itself, its lit layers' sample (every light but the narrow suns: lit_static, lit_dynamic). The
 // ray's cone starts wide (the footprint it leaves from), one uniform sample's share of the hemisphere
 // (lt/material.glsl), density its direction's (per steradian: 1 / (2 pi) uniform over a hemisphere, 1 / (4 pi) over
-// the sphere)
-void cache_vertex(vec3 origin, vec3 w, float wide, float density, ivec2 pixel, float salt, inout uint h, out Hit hit,
-    out vec3 direct, out vec3 direct_dynamic, out vec3 lit_static, out vec3 lit_dynamic)
+// the sphere). given: no ray, the vertex is origin itself, a point in the air (air_hit: a plane facing w, a footprint
+// of side wide), its direct light of the kinds hit_kinds asks for in direct and lit_static (cache_update_main's
+// open-air point's own sample)
+void cache_vertex(vec3 origin, vec3 w, float wide, float density, bool given, ivec2 pixel, float salt, inout uint h,
+    out Hit hit, out vec3 direct, out vec3 direct_dynamic, out vec3 lit_static, out vec3 lit_dynamic)
 {
     direct = direct_dynamic = lit_static = lit_dynamic = vec3(0.0);
-    hit = trace(origin, w, SUN_REACH, -1, false, MASK_SHADOW, vec2(wide, lobe_spread(density, 1.0)));
+    if (given)
+        hit = air_hit(origin, w, wide);
+    else
+        hit = trace(origin, w, SUN_REACH, -1, false, MASK_SHADOW, vec2(wide, lobe_spread(density, 1.0)));
     if (!hit.hit)
     {
         direct = sky_light_along(w);
@@ -1498,8 +1531,10 @@ vec3 cache_layers_at(Hit hit, out float coverage, out vec3 dynamic)
 // met an object (it may move). Before them the open-air vertex (lt/indirect_cache.glsl's open-air entries): a point
 // on the pixel's eye ray in front of what it shows (the sky: as far as the far clip), one ray uniform over its sphere
 // ending at its hit's light as v1's sample does (the hit's direct light and the cache there), the dome where it
-// leaves, into its open-air entries. The vertices are one loop's, one cache_vertex call (its hit's direct light the
-// pass's heaviest code: one copy of it for the shader compiler, ~/dev/rt2-compile-fix.md)
+// leaves, and with it the point's own static direct light (one plane facing a uniform normal, the light grid's own
+// estimator: a given vertex, hit_kinds HIT_STATIC), into its open-air entries. The vertices are one loop's, one
+// cache_vertex call (its hit's direct light the pass's heaviest code: one copy of it for the shader compiler,
+// ~/dev/rt2-compile-fix.md)
 void cache_update_main(ivec2 texel)
 {
     // (its role: the draw's rows CACHE_PATH_SIDE to twice it the surface paths, below them the open-air vertices, a
@@ -1614,20 +1649,28 @@ void cache_update_main(ivec2 texel)
     vec3 origin = surface ? ray_origin(p0, n0) : air, w = w0;
     float wide = surface ? pixel_wide(p0) : 0.0, salt = 41.0, density = 1.0 / 6.2831853;
     // (each step one vertex's ray, its hit's light and the cache's there, then at most one sample written, in the
-    // order the path makes them: vertex -1 v0's sample of nothing (under), 0 the open-air one's, 1 v0's where v1 is
-    // no surface, 2 v1's, 3 (no ray) v0's. One call of each (cache_vertex, cache_layers_at, cache_write_cells) for
-    // the shader compiler: each was inlined where it was called, and the registers a kernel takes are its whole
-    // code's most)
-    for (int vertex = under ? -1 : open ? 0 : 1; vertex <= 3; vertex++)
+    // order the path makes them: vertex -1 v0's sample of nothing (under), 0 the open-air one's (two steps: first its
+    // point's own static direct light, given, then its ray), 1 v0's where v1 is no surface, 2 v1's, 3 (no ray) v0's.
+    // One call of each (cache_vertex, cache_layers_at, cache_write_cells) for the shader compiler: each was inlined
+    // where it was called, and the registers a kernel takes are its whole code's most)
+    bool air_lit = open, given = false;
+    vec3 air_direct = vec3(0.0), air_n = vec3(0.0);
+    for (int vertex = under ? -1 : open ? 0 : 1; vertex <= 3; vertex += given ? 0 : 1)
     {
+        given = vertex == 0 && air_lit;
+        if (given)
+            air_lit = false;
         if (vertex == 0)
         {
-            // (the open-air vertex's ray: from a point, no width where it leaves)
+            // (the open-air vertex's ray: from a point, no width where it leaves; its given step's plane: facing a
+            // normal uniform over the sphere (as the grid's own sample, grid_main), its footprint the open-air cell's
+            // side at the point's level (what an entry's sample stands for: lt/di.glsl's di_footprint), the static
+            // lights alone (hit_kinds: the dynamic lights and the narrow suns stay each grid cell's own))
             origin = air;
             w = sphere_direction(vec2(random(h), random(h)));
-            wide = 0.0;
+            wide = given ? exp2(floor(cache_volume_level(air))) : 0.0;
             density = 1.0 / (4.0 * 3.14159265);
-            salt = 47.0;
+            salt = given ? 53.0 : 47.0;
         }
         Hit hit;
         hit.hit = hit.attributes = false;
@@ -1635,15 +1678,25 @@ void cache_update_main(ivec2 texel)
         float c = 0.0;
         if (vertex >= 0 && vertex <= 2)
         {
-            cache_vertex(origin, w, wide, density, pixel, salt, h, hit, s, d, ls, ld);
-            // (the cache's light at the hit: none where it is no surface)
-            cs = cache_layers_at(hit, c, cd);
+            hit_kinds = given ? HIT_STATIC : HIT_ALL;
+            cache_vertex(origin, w, wide, density, given, pixel, salt, h, hit, s, d, ls, ld);
+            hit_kinds = HIT_ALL;
+            // (the cache's light at the hit: none where it is no surface, or no ray)
+            if (!given)
+                cs = cache_layers_at(hit, c, cd);
         }
         // (the sample this step writes: at wp, its face's (wn's) entries or the open-air ones (volume))
         bool write = false, volume = false, done = false, wmoved = false, wlit = false;
         vec3 wp = p0, wn = n0, ww = w0, wl = vec3(0.0), wd = vec3(0.0), wls = vec3(0.0), wld = vec3(0.0);
+        vec3 wx = vec3(0.0), wxn = vec3(0.0);
         float weight = 1.0 / density0;
-        if (vertex == -1)
+        if (given)
+        {
+            // (the open-air point's static direct irradiance over pi on its plane, written with its ray's sample)
+            air_direct = s;
+            air_n = w;
+        }
+        else if (vertex == -1)
         {
             // (with no open-air point the path ends here: v0 has no ray to trace on)
             write = true;
@@ -1661,7 +1714,12 @@ void cache_update_main(ivec2 texel)
             wl = l;
             wd = l_dynamic;
             wmoved = hit.hit && hit.owner > 0;
-            wls = hit.hit ? vec3(0.0) : l;
+            // (the lit layer: the dome's share and the point's static direct light, the fog's reference light's
+            // parts the cache holds (grid_main's sky); the moments: with the ray's, the direct light's own
+            // (cache_write_cells' extra, by the same weight))
+            wls = (hit.hit ? vec3(0.0) : l) + air_direct;
+            wx = air_direct;
+            wxn = air_n;
             weight = 4.0 * 3.14159265;
             done = !surface;
             origin = ray_origin(p0, n0);
@@ -1734,7 +1792,7 @@ void cache_update_main(ivec2 texel)
         }
         if (write)
             cache_write_cells(wp, int(floor(volume ? cache_volume_level(wp) : cache_level(wp))),
-                volume ? CACHE_VOLUME : cache_face_of(wn), ww, wl, wd, wmoved, wlit, wls, wld, weight);
+                volume ? CACHE_VOLUME : cache_face_of(wn), ww, wl, wd, wx, wxn, wmoved, wlit, wls, wld, weight);
         if (done)
             return;
     }
@@ -2418,27 +2476,19 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     float index = mod(pass.history.y, 64.0) + 0.5, turn = random(h);
     float cz = 1.0 - 2.0 * fract(index / 64.0 + turn), phi = 2.3999632 * index + 6.2831853 * random(h);
     vec3 n = vec3(sqrt(max(1.0 - cz * cz, 0.0)) * vec2(cos(phi), sin(phi)), cz);
-    Hit here;
-    here.hit = true;
-    here.attributes = true;
-    here.t = 0.0;
-    here.p = p;
-    here.wide = 0.0;
-    here.albedo = here.emission = here.glow = vec3(0.0);
-    here.through = vec3(1.0);
-    here.owner = -1;
-    here.n = here.shaded = n;
+    Hit here = air_hit(p, n, 0.0);
     // (the indirect light, smooth over the sphere, on n's face one frame and -n's the next: its mean over every
     // normal the same)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
     // (the face's direct light, its lights sampled once (hit_path's given vertex: hit_direct), then the indirect
     // light: the radiance cache's open-air entries' at the point where the cache holds the point's own cell (its
     // coverage, the cache's own rule: lt/indirect_cache.glsl's cache_volume), their e0, e1 and dome share exact, no
-    // ray; else the side's, one cosine ray from the point (a point's cone: no width where it leaves, one cosine
-    // sample's share of the hemisphere), which ends at what it meets: its albedo times its whole light from the cache
-    // (hit_path's hit_cached), the dome where it leaves the scene. No path beyond that hit and no light sampled there:
-    // the cache holds them (~/dev/rt2-speed-architecture.md). The lightmap is no light here (an offline reference
-    // only). The two through hit_path's one call)
+    // ray, and with them the point's static direct light (below); else the side's, one cosine ray from the point (a
+    // point's cone: no width where it leaves, one cosine sample's share of the hemisphere), which ends at what it
+    // meets: its albedo times its whole light from the cache (hit_path's hit_cached), the dome where it leaves the
+    // scene. No path beyond that hit and no light sampled there: the cache holds them
+    // (~/dev/rt2-speed-architecture.md). The lightmap is no light here (an offline reference only). The two through
+    // hit_path's one call)
     vec3 front = vec3(0.0), indirect = vec3(0.0);
     bool escaped = false;
     float coverage = 0.0;
@@ -2490,6 +2540,20 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             return vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0));
         }
     }
+    // (where known, the static lights' direct light (the level's light sources, the wide suns and fills: hit_kinds'
+    // HIT_STATIC) is the open-air entries' too: their samples hold it, one plane facing a uniform normal at the
+    // update's open-air point, the estimator this cell's own face 0 is, written into the same moments and lit layer
+    // (lt/indirect_cache.glsl's cache_write_cells, extra). So the cell samples only the lights the cache can't hold or
+    // would trail: the dynamic lights, the flashlight and the objects' lamps (a muzzle flash in the fog as before: the
+    // cell's own history alone, no cache history on it), and the narrow suns, one ray each as before (their sharp
+    // shafts the cell's own, not an open-air cell's). Where not known (coverage's share by chance, as the indirect's),
+    // every light, as before: the two estimators mixed by the same coin, each unbiased for the whole. What the cache's
+    // part differs by, as its indirect does: its trilinear blend over the open-air cells (a cell of side ~ the view
+    // distance x cache_volume_angle; a punctual light's sample spread over a footprint of that side, lt/di.glsl's
+    // di_footprint), and its history (the static layer's mean of up to STATIC_COUNT samples; the dynamic layer's
+    // history where its samples met a movable object, which its indirect ray marks but its shadow ray does not: a
+    // moving object's shadow of a static light in the air settles at the static layer's pace))
+    hit_kinds = known ? HIT_DYNAMIC | HIT_NARROW : HIT_ALL;
     for (int face = 0; face < 2; face++)
     {
         if (face == 1 && known)
@@ -2511,6 +2575,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             escaped = !at.hit;
         }
     }
+    hit_kinds = HIT_ALL;
     if (any(isnan(front)) || any(isinf(front)))
         front = vec3(0.0);
     if (any(isnan(indirect)) || any(isinf(indirect)))
@@ -2520,7 +2585,8 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     // (the light the fog's colour is relative to, lt/fog.glsl's fog_step_scatter: the same quantity as its reference
     // e0_sky, the lights' own (the direct light: the suns and the fill, each by its visibility here, and the lamps)
     // and the dome's where the indirect ray leaves the scene, never the bounce (the tag's lit colour already holds all
-    // that open air receives); its luminance)
+    // that open air receives); its luminance. Where known the cache's lit layer holds the static lights' part with the
+    // dome's, front the rest)
     float sky = luminance_of(front + (known ? air_sky : escaped ? indirect : vec3(0.0)));
     count = min(count + 1.0, cap);
     mean0 += (e - mean0) / count;

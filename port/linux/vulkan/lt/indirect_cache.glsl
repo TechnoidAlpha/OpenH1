@@ -68,12 +68,15 @@
 // entry holds the same moments as a face's, m0 = integral of L and m1 = integral of L w, over the sphere: each
 // update sample uniform over it, of weight 4 pi. Its e0 (the mean over every normal of E / pi, the grid's quantity,
 // the fluence over 4 pi) is m0 / (4 pi), and its e1 (3 x the mean of lum(E / pi) n) is lum(m1) / (2 pi): exact, no
-// face sampled. Its lit layers hold, in its place (no surface: no direct irradiance of its own), the dome's share of
-// e0, the sky's light its samples met unblocked (the fog's reference light's part, lt/fog.glsl's fog_cell_light):
-// the same words, the same merges. The samples come from the update's paths: each path one point on its pixel's
-// eye ray in front of what the pixel shows (the air the grid reads), at a view distance uniform in its log from the
-// near clip, one ray from it ending at its hit's light as a surface's samples do (the hit's direct light and the
-// cache there), the dome where it leaves. The cells' side: one sample a cell a frame, as the faces' (above). The
+// face sampled. Its static layer holds with it the point's own static direct light (the level's light sources, the wide
+// suns and fills: the light grid reads it, where it samples only the dynamic lights and the narrow suns itself,
+// lt/indirect.glsl's grid_main), one sample a write of the grid's own estimator (cache_write_cells' extra). Its lit
+// layers hold, in its place (no surface: no direct irradiance of its own), the dome's share of e0, the sky's light its
+// samples met unblocked, and that static direct light's (the fog's reference light's parts, lt/fog.glsl's
+// fog_cell_light): the same words, the same merges. The samples come from the update's paths: each path one point on
+// its pixel's eye ray in front of what the pixel shows (the air the grid reads), at a view distance uniform in its log
+// from the near clip, one ray from it ending at its hit's light as a surface's samples do (the hit's direct light and
+// the cache there), the dome where it leaves. The cells' side: one sample a cell a frame, as the faces' (above). The
 // CACHE_PATHS points a frame fill the view's solid angle Omega times the log of its depth range ln(far / near); a
 // cell of side a d at distance d takes a^2 of the one and a of the other, so a^3 = Omega ln(far / near) /
 // CACHE_PATHS (cache_volume_level). Coverage as a face's: the cell holding the point has samples.
@@ -507,10 +510,11 @@ vec3 cache_query(vec3 p, vec3 n, out float coverage, out bool held)
     return e + dynamic;
 }
 
-// the open-air light at p (the light grid's lookup): the indirect light's e0 (the mean over every normal of its
-// irradiance over pi: m0 / (4 pi)) and e1 (lum(m1) / (2 pi)), and the dome's share of e0 (sky), interpolated over the
-// open-air entries about p (trilinear, the two levels blended) whose samples are known; coverage the share known (the
-// cell holding p has samples, by the levels' weights); false where no entry about p holds any
+// the open-air light at p (the light grid's lookup): the indirect and the static direct light's e0 (the mean over
+// every normal of its irradiance over pi: m0 / (4 pi)) and e1 (lum(m1) / (2 pi)), and the dome's and the static
+// direct light's share of e0 (sky), interpolated over the open-air entries about p (trilinear, the two levels
+// blended) whose samples are known; coverage the share known (the cell holding p has samples, by the levels'
+// weights); false where no entry about p holds any
 bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float coverage)
 {
     e0 = e1 = sky = vec3(0.0);
@@ -703,11 +707,20 @@ int cache_claim(ivec3 c, int level, uint face)
 // one sample of the radiance arriving at p from direction w, its static and dynamic parts, by weight (1 over w's
 // density: 2 pi where uniform over a face's hemisphere, 4 pi over an open-air point's sphere); moved: its path met a
 // movable object; lit: with it one sample of the lit layers' (static and dynamic: lit_static, lit_dynamic). Into the
-// face's entries about p at its level (whole) and the next
-void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved,
-    bool lit, vec3 lit_static, vec3 lit_dynamic, float weight)
+// face's entries about p at its level (whole) and the next.
+// extra (an open-air point's, 0 else): with it, in the static moments, the point's static direct light, one sample
+// of it as the light grid's own: E(n), the irradiance over pi of a plane there facing extra_n, n uniform over the
+// sphere (cache_update_main's given step). Its moments' unbiased samples, by the same weight 4 pi: for a light whose
+// integral of L is Phi from direction u, E(n) = Phi max(n . u, 0) / pi, and over a uniform n the mean of
+// max(n . u, 0) is 1 / 4 and of max(n . u, 0) n is u / 6 (the integral of cos^2 over a hemisphere, 2 pi / 3, over
+// 4 pi); so 4 pi E(n) has the mean Phi = m0, and 4 pi x 3/2 E(n) n the mean Phi u = m1, per channel. The open-air
+// entry's e0 = m0 / (4 pi) and e1 = lum(m1) / (2 pi) then hold the direct light's mean E and 3 lum(E) n, the very
+// quantities the grid's own sample estimates (grid_main's front)
+void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, vec3 dynamic_light, vec3 extra,
+    vec3 extra_n, bool moved, bool lit, vec3 lit_static, vec3 lit_dynamic, float weight)
 {
-    if (any(isnan(static_light)) || any(isinf(static_light)) || any(isnan(dynamic_light)) || any(isinf(dynamic_light)))
+    if (any(isnan(static_light)) || any(isinf(static_light)) || any(isnan(dynamic_light)) || any(isinf(dynamic_light))
+        || any(isnan(extra)) || any(isinf(extra)))
         return;
     lit = lit && !any(isnan(lit_static)) && !any(isinf(lit_static)) && !any(isnan(lit_dynamic)) &&
         !any(isinf(lit_dynamic));
@@ -730,13 +743,13 @@ void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, 
         }
         for (int ch = 0; ch < 3; ch++)
         {
-            float ls = weight * static_light[ch], ld = weight * dynamic_light[ch];
+            float ls = weight * static_light[ch], ld = weight * dynamic_light[ch], lx = weight * extra[ch];
             uint s = cache_word(entry, E_SUM_STATIC + 4u * uint(ch)), d = cache_word(entry, E_SUM_DYNAMIC + 4u * uint(ch));
-            cache_add(s, ls);
+            cache_add(s, ls + lx);
             cache_add(d, ld);
             for (int k = 0; k < 3; k++)
             {
-                cache_add(s + 1u + uint(k), ls * w[k]);
+                cache_add(s + 1u + uint(k), ls * w[k] + 1.5 * lx * extra_n[k]);
                 cache_add(d + 1u + uint(k), ld * w[k]);
             }
         }
@@ -759,15 +772,15 @@ void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, 
 void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved, bool lit, vec3 lit_static,
     vec3 lit_dynamic, float weight)
 {
-    cache_write_cells(p, int(floor(cache_level(p))), cache_face_of(n), w, static_light, dynamic_light, moved, lit,
-        lit_static, lit_dynamic, weight);
+    cache_write_cells(p, int(floor(cache_level(p))), cache_face_of(n), w, static_light, dynamic_light, vec3(0.0),
+        vec3(0.0), moved, lit, lit_static, lit_dynamic, weight);
 }
 
 // an open-air point's sample (uniform over the sphere: weight 4 pi), its lit layer's the dome's share (sky: the
 // sample's light where its ray left the scene, else 0)
 void cache_write_volume(vec3 p, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved, vec3 sky)
 {
-    cache_write_cells(p, int(floor(cache_volume_level(p))), CACHE_VOLUME, w, static_light, dynamic_light, moved, true,
-        sky, vec3(0.0), 4.0 * 3.14159265);
+    cache_write_cells(p, int(floor(cache_volume_level(p))), CACHE_VOLUME, w, static_light, dynamic_light, vec3(0.0),
+        vec3(0.0), moved, true, sky, vec3(0.0), 4.0 * 3.14159265);
 }
 #endif
