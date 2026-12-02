@@ -98,10 +98,9 @@ void *xgpu_stream_test_allocate(size_t alignment, size_t size);
 #define stream_free free
 #endif
 
-/* the ring: 32 MB (a busy frame writes a few, most of it vertices), two
-frames in flight */
+/* the ring: 32 MB (a busy frame writes a few, most of it vertices); its
+frames in flight xgpu_stream.h's XGPU_STREAM_FRAMES_IN_FLIGHT */
 #define RING_SIZE_DEFAULT (32u << 20)
-#define FRAMES_IN_FLIGHT_DEFAULT 2u
 #define TARGET_MAXIMUM 4096
 #define ASIDE_MAXIMUM 64
 /* a map's preparation's records handed to the render thread this often
@@ -635,7 +634,7 @@ void xgpu_backend_initialize(void)
 	if (!stream.ring_size)
 		stream.ring_size = RING_SIZE_DEFAULT;
 	if (!stream.frames_in_flight)
-		stream.frames_in_flight = FRAMES_IN_FLIGHT_DEFAULT;
+		stream.frames_in_flight = XGPU_STREAM_FRAMES_IN_FLIGHT;
 	ring = stream_allocate(64, sizeof(*ring));
 	stream.buffer = stream_allocate(XGPU_STREAM_RING_ALIGNMENT, stream.ring_size);
 	/* (the counts, then the numbers of the tests they are of) */

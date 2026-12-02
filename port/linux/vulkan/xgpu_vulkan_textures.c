@@ -203,6 +203,48 @@ static uint32_t palette_hash(const uint32_t *palette)
 	return hash ? hash : 1;
 }
 
+/* a palette's hash as its memory has it now (palette: its bytes, at the
+guest's address), found again only once its pages have been written: they
+are watched as a texture's texels are (xbox_entry_current), so a draw's
+lookup no longer hashes 256 words of it each time. One remembered for each
+of PALETTES_WATCHED addresses (another at the same place hashed afresh) */
+#define PALETTES_WATCHED 64
+static struct palette_watched
+{
+	uint32_t address, hash, generation, watched_serial;
+} palettes[PALETTES_WATCHED];
+
+static uint32_t palette_hash_watched(uint32_t address, const uint32_t *palette)
+{
+	uint32_t size = 256 * sizeof(D3DCOLOR), serial, generation;
+	struct palette_watched *slot = &palettes[((address >> 10) * 2654435761u >> 16) % PALETTES_WATCHED];
+
+	/* (outside the window the tracking watches: hashed each time) */
+	if (!palette || (uint64_t)address < CONTIGUOUS_BASE ||
+		(uint64_t)address + size > (uint64_t)CONTIGUOUS_BASE + CONTIGUOUS_SIZE)
+		return palette_hash(palette);
+	serial = host_memory_watch_serial();
+	if (slot->address == address && slot->generation)
+	{
+		if (slot->watched_serial == serial)
+			return slot->hash;
+		generation = host_memory_watch_generation(address, size);
+		if (generation <= slot->generation)
+		{
+			slot->watched_serial = serial;
+			return slot->hash;
+		}
+	}
+	/* protect first, so a write racing with the hashing is noticed */
+	host_memory_watch_protect(address, size);
+	generation = host_memory_watch_generation(address, size);
+	slot->address = address;
+	slot->generation = generation ? generation : 1;
+	slot->hash = palette_hash(palette);
+	slot->watched_serial = serial;
+	return slot->hash;
+}
+
 static DWORD *converted_get(size_t texels)
 {
 	if (texels > cache.converted_size)
@@ -602,7 +644,7 @@ static struct entry *xbox_entry_find(const struct xgpu_stream_texture_stage *sta
 	const uint32_t *header = host_pointer(stage->resource);
 	uint32_t data, format_word = stage->resource_format, size_word = stage->resource_size;
 	BOOL palettized = ((format_word & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == FORMAT_PALETTIZED;
-	uint32_t hash = palettized ? palette_hash(palette) : 0;
+	uint32_t hash = palettized ? palette_hash_watched(stage->palette, palette) : 0;
 	struct entry **bucket, *entry, *oldest = NULL;
 	unsigned long variants = 0;
 

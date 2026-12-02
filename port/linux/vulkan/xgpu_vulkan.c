@@ -2424,6 +2424,7 @@ static void gpu_time_start(void);
 
 static void pass_times_mark(VkCommandBuffer main, const char *label);
 static const char *pass_times_label(const struct segment *segment, int aside);
+static void pass_times_mark_segment(VkCommandBuffer main, const struct segment *segment, int aside);
 static void timing_mark(VkCommandBuffer main, const struct segment *segment, int aside, int outside);
 static void timing_outside_owner(const char *owner);
 static void timing_early(VkCommandBuffer early, int end);
@@ -3189,7 +3190,7 @@ static void segments_play(void)
 				{
 					pass_play(main, between, between);
 					vk.statistics.passes_aside++;
-					pass_times_mark(main, pass_times_label(aside, 1));
+					pass_times_mark_segment(main, aside, 1);
 					timing_mark(main, aside, 1, 0);
 				}
 				else
@@ -3203,13 +3204,13 @@ static void segments_play(void)
 				}
 			}
 			pass_play(main, index, last);
-			pass_times_mark(main, pass_times_label(segment, 0));
+			pass_times_mark_segment(main, segment, 0);
 			timing_mark(main, segment, 0, 0);
 			index = last;
 			continue;
 		}
 		pass_play(main, index, index);
-		pass_times_mark(main, pass_times_label(segment, 0));
+		pass_times_mark_segment(main, segment, 0);
 		timing_mark(main, segment, 0, 0);
 	}
 	vk.segment_count = 0;
@@ -3616,7 +3617,7 @@ void xgpu_vulkan_pass_category(uint32_t category)
 	pass going on under the new one) */
 	if (host_pass_times && !vk.deferred && vk.pass_active && !vk.direct_pass.owner)
 	{
-		pass_times_mark(vk.slot->main, pass_times_label(&vk.direct_pass, 0));
+		pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
 		vk.direct_pass.category = value;
 	}
 	vk.pass_category = value;
@@ -3744,6 +3745,15 @@ void xgpu_vulkan_pass_times_follow(int frames)
 #endif
 }
 
+/* whether a labelled pass_times_mark now would write a timestamp: only on a
+timed frame whose start was marked, with room left (so a pass's label is
+built only then: pass_times_mark_segment) */
+static int pass_times_due(void)
+{
+	return host_pass_times && !pass_times.pending && pass_times.used && pass_times.frame == vk.frame &&
+		pass_times.used < PASS_TIMES_MAXIMUM;
+}
+
 /* a timestamp in the main command buffer, after the work label names (NULL:
 a submission's start, which begins the frame's timing on a timed frame) */
 static void pass_times_mark(VkCommandBuffer main, const char *label)
@@ -3757,7 +3767,7 @@ static void pass_times_mark(VkCommandBuffer main, const char *label)
 		vkResetQueryPool(vk.device, pass_times.pool, 0, PASS_TIMES_MAXIMUM);
 		pass_times.frame = vk.frame;
 	}
-	if (!pass_times.used && label)
+	if (label && !pass_times_due())
 		return;
 	if (pass_times.frame != vk.frame || pass_times.used >= PASS_TIMES_MAXIMUM)
 		return;
@@ -3805,6 +3815,14 @@ static const char *pass_times_label(const struct segment *segment, int aside)
 		segment->area.extent.height, segment->color.image ? " colour" : "", segment->depth.image ? " depth" : "",
 		image && image->description.samples > 1 ? " msaa" : "", segment->ended_by ? segment->ended_by : "?");
 	return label;
+}
+
+/* a timestamp after a pass, labelled by pass_times_label only when it will be
+written (the label's formatting was every pass's cost with debug.pass_times off) */
+static void pass_times_mark_segment(VkCommandBuffer main, const struct segment *segment, int aside)
+{
+	if (pass_times_due())
+		pass_times_mark(main, pass_times_label(segment, aside));
 }
 
 static void pass_times_frame_end(void)
@@ -7671,7 +7689,7 @@ static void pass_end_body(void)
 	{
 		vkCmdEndRendering(vk.slot->main);
 		pass_barrier(vk.slot->main);
-		pass_times_mark(vk.slot->main, pass_times_label(&vk.direct_pass, 0));
+		pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
 		timing_mark(vk.slot->main, &vk.direct_pass, 0, 0);
 	}
 	vk.pass_active = 0;

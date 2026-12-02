@@ -702,44 +702,61 @@ const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
 	return NULL;
 }
 
-/* the frame's work (xgpu_vulkan_lt_work_note), and the last whole frame's */
+/* the frame's work (xgpu_vulkan_lt_work_note/_launch), and the last whole
+frame's: kept as their fields and formatted only when the list is read
+(xgpu_vulkan_lt_work), since a line formatted for every light-pass draw was
+a share of the render thread nobody read. The text is cut at LT_WORK_BYTES
+as before, so no more entries are kept than the shortest line
+("? launch 0,0,0,0 c0,0,0,0\n") could fill it with */
 #define LT_WORK_BYTES 16384
-static char lt_work_now[LT_WORK_BYTES], lt_work_last[LT_WORK_BYTES];
-static size_t lt_work_used;
+#define LT_WORK_ENTRIES (LT_WORK_BYTES / (sizeof("? launch 0,0,0,0 c0,0,0,0\n") - 1))
+struct lt_work_entry
+{
+	/* (the kernel's name, a string constant: xgpu_vulkan_lt_kernel_name) */
+	const char *name;
+	int32_t rectangle[4], control[4];
+	/* (a draw's formats: colour, motion, the first three extra targets'; a
+	launch has none) */
+	uint8_t launch, formats[5];
+};
+static struct lt_work_entry lt_work_now[LT_WORK_ENTRIES], lt_work_last[LT_WORK_ENTRIES];
+static size_t lt_work_used, lt_work_last_used;
+static char lt_work_text[LT_WORK_BYTES];
 
 void xgpu_vulkan_lt_work_note(const struct xgpu_vulkan_pipeline_description *pipeline, const int32_t rectangle[4],
 	const int32_t control[4])
 {
-	const char *name = xgpu_vulkan_lt_kernel_name(pipeline->pixel_shader);
-	int written;
+	struct lt_work_entry *entry;
 
-	if (lt_work_used >= sizeof(lt_work_now))
+	if (lt_work_used >= LT_WORK_ENTRIES)
 		return;
-	written = snprintf(lt_work_now + lt_work_used, sizeof(lt_work_now) - lt_work_used,
-		"%s f%u/%u/%u%u%u %d,%d,%d,%d c%x,%x,%x,%x\n", name ? name : "?", pipeline->color_format,
-		pipeline->motion_format, pipeline->extra_formats[0], pipeline->extra_formats[1], pipeline->extra_formats[2],
-		rectangle[0], rectangle[1], rectangle[2], rectangle[3], (unsigned)control[0], (unsigned)control[1],
-		(unsigned)control[2], (unsigned)control[3]);
-	if (written > 0)
-		lt_work_used += (size_t)written < sizeof(lt_work_now) - lt_work_used ? (size_t)written :
-			sizeof(lt_work_now) - lt_work_used;
+	entry = &lt_work_now[lt_work_used++];
+	entry->name = xgpu_vulkan_lt_kernel_name(pipeline->pixel_shader);
+	memcpy(entry->rectangle, rectangle, sizeof(entry->rectangle));
+	memcpy(entry->control, control, sizeof(entry->control));
+	entry->launch = 0;
+	entry->formats[0] = pipeline->color_format;
+	entry->formats[1] = pipeline->motion_format;
+	entry->formats[2] = pipeline->extra_formats[0];
+	entry->formats[3] = pipeline->extra_formats[1];
+	entry->formats[4] = pipeline->extra_formats[2];
 }
 
 void xgpu_vulkan_lt_work_launch(VkShaderModule raygen, const int32_t origin[2], uint32_t width, uint32_t height,
 	const int32_t control[4])
 {
-	const char *name = xgpu_vulkan_lt_kernel_name(raygen);
-	int written;
+	struct lt_work_entry *entry;
 
-	if (lt_work_used >= sizeof(lt_work_now))
+	if (lt_work_used >= LT_WORK_ENTRIES)
 		return;
-	written = snprintf(lt_work_now + lt_work_used, sizeof(lt_work_now) - lt_work_used,
-		"%s launch %d,%d,%d,%d c%x,%x,%x,%x\n", name ? name : "?", origin[0], origin[1], origin[0] + (int32_t)width,
-		origin[1] + (int32_t)height, (unsigned)control[0], (unsigned)control[1], (unsigned)control[2],
-		(unsigned)control[3]);
-	if (written > 0)
-		lt_work_used += (size_t)written < sizeof(lt_work_now) - lt_work_used ? (size_t)written :
-			sizeof(lt_work_now) - lt_work_used;
+	entry = &lt_work_now[lt_work_used++];
+	entry->name = xgpu_vulkan_lt_kernel_name(raygen);
+	entry->rectangle[0] = origin[0];
+	entry->rectangle[1] = origin[1];
+	entry->rectangle[2] = origin[0] + (int32_t)width;
+	entry->rectangle[3] = origin[1] + (int32_t)height;
+	memcpy(entry->control, control, sizeof(entry->control));
+	entry->launch = 1;
 }
 
 /* (a frame's pre-pass: the frame before's list kept whole, this one's begun) */
@@ -747,8 +764,8 @@ static void lt_work_turn(void)
 {
 	if (!lt_work_used)
 		return;
-	memcpy(lt_work_last, lt_work_now, lt_work_used < sizeof(lt_work_now) ? lt_work_used : sizeof(lt_work_now) - 1);
-	lt_work_last[lt_work_used < sizeof(lt_work_now) ? lt_work_used : sizeof(lt_work_now) - 1] = 0;
+	memcpy(lt_work_last, lt_work_now, lt_work_used * sizeof(lt_work_now[0]));
+	lt_work_last_used = lt_work_used;
 	lt_work_used = 0;
 }
 
@@ -774,8 +791,32 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_inputs_next(struct xgpu_vulkan_image *i
 /* (read between frames, the replay's frames played: the last one's own) */
 const char *xgpu_vulkan_lt_work(void)
 {
+	size_t index, used = 0;
+
 	lt_work_turn();
-	return lt_work_last;
+	lt_work_text[0] = 0;
+	for (index = 0; index < lt_work_last_used && used < sizeof(lt_work_text) - 1; index++)
+	{
+		const struct lt_work_entry *entry = &lt_work_last[index];
+		const char *name = entry->name ? entry->name : "?";
+		int written;
+
+		if (entry->launch)
+			written = snprintf(lt_work_text + used, sizeof(lt_work_text) - used,
+				"%s launch %d,%d,%d,%d c%x,%x,%x,%x\n", name, entry->rectangle[0], entry->rectangle[1],
+				entry->rectangle[2], entry->rectangle[3], (unsigned)entry->control[0], (unsigned)entry->control[1],
+				(unsigned)entry->control[2], (unsigned)entry->control[3]);
+		else
+			written = snprintf(lt_work_text + used, sizeof(lt_work_text) - used,
+				"%s f%u/%u/%u%u%u %d,%d,%d,%d c%x,%x,%x,%x\n", name, entry->formats[0], entry->formats[1],
+				entry->formats[2], entry->formats[3], entry->formats[4], entry->rectangle[0], entry->rectangle[1],
+				entry->rectangle[2], entry->rectangle[3], (unsigned)entry->control[0], (unsigned)entry->control[1],
+				(unsigned)entry->control[2], (unsigned)entry->control[3]);
+		if (written <= 0)
+			break;
+		used += (size_t)written < sizeof(lt_work_text) - used ? (size_t)written : sizeof(lt_work_text) - 1 - used;
+	}
+	return lt_work_text;
 }
 
 static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image);
