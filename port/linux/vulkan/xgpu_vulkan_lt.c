@@ -663,6 +663,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
 		/* (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*) */
 		{ "instances.comp", lt_instances_spirv, sizeof(lt_instances_spirv) / sizeof(uint32_t) },
+		/* (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make) */
+		{ "emitters.comp", lt_emitters_spirv, sizeof(lt_emitters_spirv) / sizeof(uint32_t) },
 	};
 	size_t index, length = strlen(source);
 	char lean[64];

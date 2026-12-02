@@ -1,0 +1,171 @@
+#version 460
+
+// The level's emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, lt/light_tree.glsl's form) written on the
+// GPU where its inputs already are (rt_emitters_gpu_make): every triangle of the list's sources (the structure's instances
+// and the objects' keys' (mesh, owner) pairs, in the list's order) whose material emits on its source, its 16 words at
+// its place. The CPU works out each place from the meshes' material counts alone (rt_emitter_statics, made once a
+// mesh): a source's material's first place (its pair's base, the CPU list's counting sort's place at that source) plus
+// the triangle's rank (how many triangles of its mesh before it have its material, the mesh's ranks in the hit table).
+// That is the place the CPU's counting sort writes it at: within a material, by source, then by triangle. So the list
+// is the same, entry for entry, in the same order.
+//
+// The corners as the CPU makes them: a model's in its mesh's space, copied; the structure's placed by its instance,
+// ((t0 x + t1 y) + t2 z) + t3 in the CPU's order, each step rounded (precise: no fused multiply-add, which the
+// x86-64 build's C does not fuse either), so the same floats. The list's box (header words 1 to 6: the structure's
+// world corners' least and their extent; no kernel reads it) by atomic minimum and maximum of the floats' order-keeping
+// bits from the CPU's 1e30 and -1e30, a NaN left out as the CPU's comparisons leave it, then (mode 1) the extent as
+// the CPU's subtraction.
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Step
+{
+    uint mode;
+} step;
+
+// the hit table (written here: the list's entries and its box)
+layout(set = 0, binding = 0, std430) buffer HitTable
+{
+    uint words[];
+} table;
+
+// rt_emitters_gpu_make's jobs: 8 words (the list's word, the sources' count, their triangles' count, the entries' count),
+// then 32 words a source (its first triangle among all the sources', its triangles, its mesh, owner, slot, glow,
+// whether it is placed (the structure's: its corners in the world), its corners' word, its materials' word, its
+// positions' word, its ranks' word, its first pair, its pairs' count, 3 unused, its transform's 12 floats by row, 4
+// unused), then 4 words a pair (a material that emits on the source, by material: the material, its base, 1 where
+// the material has an object's entries in the list, unused)
+layout(set = 0, binding = 1, std430) readonly buffer Jobs
+{
+    uint words[];
+} jobs;
+
+#define JOB_HEADER 8u
+#define JOB_SOURCE_WORDS 32u
+#define EMITTER_WORDS 16u
+#define MATERIALS 4096u
+
+shared uint box[6];
+
+// a float's bits in an order that keeps the floats' (a NaN never given)
+uint ordered(float value)
+{
+    uint bits = floatBitsToUint(value);
+    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+
+float unordered(uint bits)
+{
+    return uintBitsToFloat((bits & 0x80000000u) != 0u ? bits & 0x7FFFFFFFu : ~bits);
+}
+
+// the source of a triangle among all the sources' (their first triangles rising)
+uint source_of(uint g, uint sources)
+{
+    uint low = 0u, high = sources;
+    while (high - low > 1u)
+    {
+        uint middle = (low + high) / 2u;
+        if (jobs.words[JOB_HEADER + middle * JOB_SOURCE_WORDS] <= g)
+            low = middle;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+void main()
+{
+    uint list = jobs.words[0];
+    if (step.mode == 1u)
+    {
+        // (the box: its least corner and its extent, header words 1 to 6)
+        if (gl_GlobalInvocationID.x != 0u)
+            return;
+        for (uint axis = 0u; axis < 3u; axis++)
+        {
+            precise float low = unordered(table.words[list + 1u + axis]);
+            precise float high = unordered(table.words[list + 4u + axis]);
+            precise float size = high - low;
+            table.words[list + 1u + axis] = floatBitsToUint(low);
+            table.words[list + 4u + axis] = floatBitsToUint(size);
+        }
+        return;
+    }
+    uint sources = jobs.words[1], triangles = jobs.words[2];
+    uint low[3] = uint[3](0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu), high[3] = uint[3](0u, 0u, 0u);
+    if (gl_LocalInvocationIndex < 6u)
+        box[gl_LocalInvocationIndex] = gl_LocalInvocationIndex < 3u ? 0xFFFFFFFFu : 0u;
+    for (uint g = gl_GlobalInvocationID.x; g < triangles; g += gl_NumWorkGroups.x * 64u)
+    {
+        uint source = source_of(g, sources), at = JOB_HEADER + source * JOB_SOURCE_WORDS;
+        uint triangle = g - jobs.words[at];
+        uint material = (table.words[jobs.words[at + 8u] + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
+        if (material >= MATERIALS)
+            continue;
+        // (its source's pair of its material: none, it does not emit there)
+        uint first = jobs.words[at + 11u], count = jobs.words[at + 12u], pair = first, end = first + count;
+        while (pair < end)
+        {
+            uint middle = (pair + end) / 2u;
+            if (jobs.words[JOB_HEADER + sources * JOB_SOURCE_WORDS + middle * 4u] < material)
+                pair = middle + 1u;
+            else
+                end = middle;
+        }
+        uint pair_at = JOB_HEADER + sources * JOB_SOURCE_WORDS + pair * 4u;
+        if (pair == first + count || jobs.words[pair_at] != material)
+            continue;
+        uint place = jobs.words[pair_at + 1u] + table.words[jobs.words[at + 10u] + triangle];
+        uint entry = list + 8u + place * EMITTER_WORDS;
+        bool placed = jobs.words[at + 6u] != 0u;
+        uint corners = jobs.words[at + 7u], positions = jobs.words[at + 9u];
+        for (uint corner = 0u; corner < 3u; corner++)
+        {
+            uint vertex = table.words[corners + triangle * 3u + corner];
+            uint p = positions + vertex * 3u;
+            if (!placed)
+            {
+                table.words[entry + corner * 3u] = table.words[p];
+                table.words[entry + corner * 3u + 1u] = table.words[p + 1u];
+                table.words[entry + corner * 3u + 2u] = table.words[p + 2u];
+                continue;
+            }
+            float x = uintBitsToFloat(table.words[p]), y = uintBitsToFloat(table.words[p + 1u]);
+            float z = uintBitsToFloat(table.words[p + 2u]);
+            for (uint axis = 0u; axis < 3u; axis++)
+            {
+                uint row = at + 16u + axis * 4u;
+                precise float world = uintBitsToFloat(jobs.words[row]) * x + uintBitsToFloat(jobs.words[row + 1u]) * y +
+                    uintBitsToFloat(jobs.words[row + 2u]) * z + uintBitsToFloat(jobs.words[row + 3u]);
+                table.words[entry + corner * 3u + axis] = floatBitsToUint(world);
+                if (!isnan(world))
+                {
+                    low[axis] = min(low[axis], ordered(world));
+                    high[axis] = max(high[axis], ordered(world));
+                }
+            }
+        }
+        table.words[entry + 9u] = jobs.words[at + 2u];
+        table.words[entry + 10u] = triangle;
+        table.words[entry + 11u] = material;
+        table.words[entry + 12u] = jobs.words[at + 3u];
+        table.words[entry + 13u] = jobs.words[at + 4u];
+        table.words[entry + 14u] = jobs.words[at + 5u];
+        table.words[entry + 15u] = jobs.words[pair_at + 2u];
+    }
+    // (the box: the group's, then the list's, from the CPU's 1e30 and -1e30 in the header)
+    barrier();
+    for (uint axis = 0u; axis < 3u; axis++)
+    {
+        if (low[axis] != 0xFFFFFFFFu)
+            atomicMin(box[axis], low[axis]);
+        if (high[axis] != 0u)
+            atomicMax(box[3u + axis], high[axis]);
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < 3u && box[gl_LocalInvocationIndex] != 0xFFFFFFFFu)
+        atomicMin(table.words[list + 1u + gl_LocalInvocationIndex], box[gl_LocalInvocationIndex]);
+    else if (gl_LocalInvocationIndex >= 3u && gl_LocalInvocationIndex < 6u && box[gl_LocalInvocationIndex] != 0u)
+        atomicMax(table.words[list + 1u + gl_LocalInvocationIndex], box[gl_LocalInvocationIndex]);
+}
