@@ -445,6 +445,12 @@ static struct
 	xgpu_vulkan_rt_material_map) */
 	uint16_t eval_slots[XGPU_WORLD_RT_MATERIALS][XGPU_WORLD_RT_EVAL_MAPS];
 	VkImageView texture_views[RT_TEXTURE_SLOTS];
+	/* (the hit version from which each slot's view is the one it names now,
+	and from which every slot's is (a set made again, the stand-in or the
+	sampler made): a hit set written at an earlier version names an older
+	one, so writing a set again writes only the slots changed since its
+	own version, rt_texture_changed, xgpu_vulkan_rt_hit_set) */
+	uint64_t texture_versions[RT_TEXTURE_SLOTS], textures_all_version;
 	/* (each slot's image's texels' stamp as the sets name it, 0 none:
 	rt_textures_find, xgpu_vulkan_rt_textures_same) */
 	uint64_t texture_stamps[RT_TEXTURE_SLOTS];
@@ -1380,6 +1386,17 @@ void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count
 	}
 }
 
+/* a texture slot's view changed (or will, by the next frame's
+rt_textures_find): the sets written before now name the old one. The
+version after the current one, as a change made without a new version
+(xgpu_vulkan_rt_textures': its view found again the next frame) still
+reaches every set written before it, and a set written later at the
+current version writes the slot again, which costs one descriptor */
+static void rt_texture_changed(uint32_t slot)
+{
+	rt.texture_versions[slot] = rt.hit_version + 1u;
+}
+
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count)
 {
 	uint32_t index;
@@ -1394,6 +1411,7 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 			continue;
 		rt.textures[slot] = textures[index].stage;
 		/* (found again at the next frame) */
+		rt_texture_changed(slot);
 		rt.texture_views[slot] = VK_NULL_HANDLE;
 		rt.cube_views[slot] = VK_NULL_HANDLE;
 	}
@@ -1425,6 +1443,7 @@ void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stag
 			continue;
 		rt.textures[slot] = stage;
 		/* (found again at the next frame; none: the stand-in) */
+		rt_texture_changed(slot);
 		rt.texture_views[slot] = VK_NULL_HANDLE;
 		rt.cube_views[slot] = VK_NULL_HANDLE;
 		rt.hit_version++;
@@ -1485,6 +1504,9 @@ static int rt_stand_in_make(void)
 		sampler.anisotropy = 1;
 		rt.sampler = xgpu_vulkan_sampler(&sampler);
 	}
+	/* (every slot without an image of its own names the stand-in, and
+	every slot the sampler) */
+	rt.textures_all_version = rt.hit_version + 1u;
 	rt.hit_version++;
 	return rt.sampler != VK_NULL_HANDLE;
 }
@@ -1544,6 +1566,7 @@ static void rt_textures_find(void)
 			view = xgpu_vulkan_image_view(rt.stand_in);
 		if (view != rt.texture_views[slot])
 		{
+			rt_texture_changed(slot);
 			rt.texture_views[slot] = view;
 			rt.hit_version++;
 		}
@@ -1572,6 +1595,7 @@ void xgpu_vulkan_rt_textures_again(void)
 	found, RT_TEXTURES_FOUND a frame) */
 	memset(rt.textures, 0, sizeof(rt.textures));
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
+	rt.textures_all_version = rt.hit_version + 1u;
 	memset(rt.texture_stamps, 0, sizeof(rt.texture_stamps));
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
 	memset(rt.gels, 0, sizeof(rt.gels));
@@ -2890,9 +2914,11 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
 	VkDescriptorBufferInfo table, cache, tree, outs, air;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
-	VkWriteDescriptorSet writes[7];
-	uint64_t serial = xgpu_vulkan_serial(), done;
-	uint32_t which, slot;
+	/* (the buffers' and the gels' writes, then a run of changed texture
+	slots each: at most every other slot) */
+	VkWriteDescriptorSet writes[6 + (RT_TEXTURE_SLOTS + 1u) / 2u];
+	uint64_t serial = xgpu_vulkan_serial(), done, since;
+	uint32_t which, slot, count;
 	VkImageView stand_in, cube_stand_in;
 
 	if (!rt.ready || !rt.hit_pool)
@@ -2953,12 +2979,6 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	memset(&table, 0, sizeof(table));
 	table.buffer = rt.hit_buffer.buffer;
 	table.range = VK_WHOLE_SIZE;
-	for (slot = 0; slot < RT_TEXTURE_SLOTS; slot++)
-	{
-		images[slot].sampler = rt.sampler;
-		images[slot].imageView = rt.texture_views[slot] ? rt.texture_views[slot] : stand_in;
-		images[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	}
 	memset(writes, 0, sizeof(writes));
 	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 	writes[0].dstSet = rt.hit_sets[which];
@@ -2966,26 +2986,20 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[0].descriptorCount = 1;
 	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[0].pBufferInfo = &table;
-	writes[1] = writes[0];
-	writes[1].dstBinding = 1;
-	writes[1].descriptorCount = RT_TEXTURE_SLOTS;
-	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[1].pBufferInfo = NULL;
-	writes[1].pImageInfo = images;
 	/* (the radiance cache, else the table: a binding no draw then writes) */
 	memset(&cache, 0, sizeof(cache));
 	cache.buffer = rt.radiance_cache.buffer ? rt.radiance_cache.buffer : rt.hit_buffer.buffer;
 	cache.range = VK_WHOLE_SIZE;
-	writes[2] = writes[0];
-	writes[2].dstBinding = 2;
-	writes[2].pBufferInfo = &cache;
+	writes[1] = writes[0];
+	writes[1].dstBinding = 2;
+	writes[1].pBufferInfo = &cache;
 	/* (the light tree, else the table: a binding no draw then writes) */
 	memset(&tree, 0, sizeof(tree));
 	tree.buffer = rt.light_tree.buffer ? rt.light_tree.buffer : rt.hit_buffer.buffer;
 	tree.range = VK_WHOLE_SIZE;
-	writes[3] = writes[0];
-	writes[3].dstBinding = 3;
-	writes[3].pBufferInfo = &tree;
+	writes[2] = writes[0];
+	writes[2].dstBinding = 3;
+	writes[2].pBufferInfo = &tree;
 	/* (the gels the light pass projects: lt/e1.frag's gels) */
 	for (slot = 0; slot < XGPU_VULKAN_RT_GELS; slot++)
 	{
@@ -2996,27 +3010,54 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 			rt.cube_views[texture] : cube_stand_in;
 		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
-	writes[4] = writes[1];
-	writes[4].dstBinding = 4;
-	writes[4].descriptorCount = XGPU_VULKAN_RT_GELS;
-	writes[4].pImageInfo = gels;
+	writes[3] = writes[0];
+	writes[3].dstBinding = 4;
+	writes[3].descriptorCount = XGPU_VULKAN_RT_GELS;
+	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[3].pBufferInfo = NULL;
+	writes[3].pImageInfo = gels;
 	/* (the skinning's output, else the table: the light tree's skinned
 	emitters' corners, lt/light_tree.glsl's skin_out) */
 	memset(&outs, 0, sizeof(outs));
 	outs.buffer = rt.outs.buffer ? rt.outs.buffer : rt.hit_buffer.buffer;
 	outs.range = VK_WHOLE_SIZE;
-	writes[5] = writes[0];
-	writes[5].dstBinding = 5;
-	writes[5].pBufferInfo = &outs;
+	writes[4] = writes[0];
+	writes[4].dstBinding = 5;
+	writes[4].pBufferInfo = &outs;
 	/* (the radiance cache's open-air clipmap, else the table: a binding no
 	draw then reads or writes, lt/indirect_cache.glsl's cache_air) */
 	memset(&air, 0, sizeof(air));
 	air.buffer = rt.cache_air.buffer ? rt.cache_air.buffer : rt.hit_buffer.buffer;
 	air.range = VK_WHOLE_SIZE;
-	writes[6] = writes[0];
-	writes[6].dstBinding = 6;
-	writes[6].pBufferInfo = &air;
-	rt.update_sets(rt.device, 7, writes, 0, NULL);
+	writes[5] = writes[0];
+	writes[5].dstBinding = 6;
+	writes[5].pBufferInfo = &air;
+	count = 6;
+	/* (the textures' array: only the slots whose view changed since this
+	set was last written, each run of them one write; a set never written
+	(version 0), or written before every slot changed, all of them. The
+	other bindings are a few descriptors and are written each time) */
+	since = rt.hit_set_versions[which];
+	for (slot = 0; slot < RT_TEXTURE_SLOTS; slot++)
+	{
+		images[slot].sampler = rt.sampler;
+		images[slot].imageView = rt.texture_views[slot] ? rt.texture_views[slot] : stand_in;
+		images[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		if (since && since >= rt.textures_all_version && since >= rt.texture_versions[slot])
+			continue;
+		if (count > 6 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
+		{
+			writes[count - 1].descriptorCount++;
+			continue;
+		}
+		writes[count] = writes[3];
+		writes[count].dstBinding = 1;
+		writes[count].dstArrayElement = slot;
+		writes[count].descriptorCount = 1;
+		writes[count].pImageInfo = &images[slot];
+		count++;
+	}
+	rt.update_sets(rt.device, count, writes, 0, NULL);
 	rt.hit_set_versions[which] = rt.hit_version;
 	rt.hit_set_used[which] = serial;
 	rt.hit_current = (int)which;
