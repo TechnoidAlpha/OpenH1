@@ -81,6 +81,7 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
+#include "host_load_trace.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -1492,6 +1493,9 @@ static int rt_stand_in_make(void)
 the texture cache keeps them, and one made again is seen), at most
 RT_TEXTURES_FOUND new ones; a slot whose view changed changes the hit
 sets' version */
+/* (xgpu_vulkan_rt_loading's: the scene settled now, the textures found all at once) */
+static int rt_settling;
+
 static void rt_textures_find(void)
 {
 	uint32_t slot, found = 0;
@@ -1511,7 +1515,8 @@ static void rt_textures_find(void)
 		rt.texture_stamps[slot] = 0;
 		if (stage->source == XGPU_STREAM_SOURCE_NONE)
 			continue;
-		if (!rt.texture_views[slot])
+		/* (under the loading screen every one: rt_settle) */
+		if (!rt.texture_views[slot] && !rt_settling)
 		{
 			if (found >= RT_TEXTURES_FOUND)
 				continue;
@@ -5678,6 +5683,87 @@ void xgpu_vulkan_rt_prepare(void)
 	(void)rt_skin_pipeline_make();
 	if (rt.micromaps)
 		(void)rt_omm_pipeline_make();
+}
+
+/* what is left to make before the scene stops changing by itself: meshes
+to build, micromaps whose maps are found, large meshes not yet compacted
+(rt_settle's measure of its progress) */
+static uint64_t rt_settle_left(void)
+{
+	uint64_t left = (uint64_t)rt.pending + rt.compacted_count;
+	uint32_t id;
+
+	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+	{
+		const struct rt_mesh *mesh = rt.meshes[id];
+
+		if (!mesh)
+			continue;
+		if (rt.micromaps && !rt.omm_failed && rt_omm_ready(mesh))
+			left++;
+		if (mesh->built && mesh->structure && mesh->own.buffer && !mesh->compaction_asked && rt.compacted_sizes)
+			left++;
+	}
+	return left;
+}
+
+/* the scene made whole while the loading screen is still up (the game's
+first picture of a map, its meshes and maps given: xgpu_vulkan_rt_loading):
+every texture slot found, every micromap whose maps are found made, every
+mesh built and compacted, each round submitted and waited for, until a
+round leaves nothing or changes nothing. In play the same work came over
+the first frames (16 slots found a frame, a mesh's micromap once its maps
+were, then its structure built again and compacted), hundreds of ms of
+GPU time in the frames after the load */
+static void rt_settle(void)
+{
+	uint64_t left = rt_settle_left(), now;
+	double started = host_load_trace_clock(CLOCK_MONOTONIC);
+	uint32_t rounds = 0;
+
+	if (!rt.ready)
+		return;
+	rt_settling = 1;
+	for (;;)
+	{
+		VkCommandBuffer commands;
+
+		rt.textures_serial = 0;
+		rt_textures_find();
+		left = rt_settle_left();
+		if (!left)
+			break;
+		commands = xgpu_vulkan_early_commands();
+		if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
+			rt_meshes_compact(commands);
+		rt_omm_make(commands);
+		rt_meshes_build(commands);
+		rt_compaction_ask(commands);
+		xgpu_vulkan_wait(xgpu_vulkan_fence());
+		rt_garbage_collect();
+		rounds++;
+		now = rt_settle_left();
+		if (now >= left && !rt.compacted_count)
+			break;
+	}
+	rt_settling = 0;
+	if (rounds)
+		host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene settled under the loading screen in %u rounds, %.0f ms "
+			"(%llu left)", rounds, (host_load_trace_clock(CLOCK_MONOTONIC) - started) * 1000.0,
+			(unsigned long long)rt_settle_left());
+}
+
+void xgpu_vulkan_rt_loading(int active, int ready)
+{
+	static int settled;
+
+	if (!active)
+		settled = 0;
+	else if (ready && !settled)
+	{
+		settled = 1;
+		rt_settle();
+	}
 }
 
 int xgpu_vulkan_rt_build(void)
