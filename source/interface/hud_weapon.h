@@ -40,6 +40,17 @@ void hud_weapon_interface_tick(
 	struct player_datum *player);
 void hud_render_weapon_interface(
 	struct player_datum *player);
+/* port: a unit's weapon's crosshairs, the aim's and the zoom's, each piece
+handed to piece (port/linux/game/spartan_link.c's feeds of teammates):
+hud_weapon.c's hud_weapon_unit_crosshairs */
+struct bitmap_data;
+typedef void (*hud_weapon_crosshair_piece_proc)(void *context, struct bitmap_data const *bitmap,
+	real_rectangle2d const *clip, real_rectangle2d const *bounds, pixel32 color, boolean hide_outside_area);
+boolean hud_weapon_unit_crosshairs(
+	long unit_index,
+	boolean on_enemy,
+	hud_weapon_crosshair_piece_proc piece,
+	void *context);
 #ifdef HALO_VR
 void hud_render_weapon_crosshairs(
 	struct player_datum *player);

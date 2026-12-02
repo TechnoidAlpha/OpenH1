@@ -2468,6 +2468,188 @@ void hud_render_weapon_interface(
 	return;
 }
 
+/* port: the crosshairs a unit's weapon shows, as crosshairs_draw draws
+them for a player of this machine (the weapon in their hands, their gunner
+seat's, or none at all on foot: the default reticle; none in a seat without
+a weapon), for port/linux/game/spartan_link.c's feeds of teammates, whose
+HUD this machine does not run. Of the states, the aim's (on_enemy: the
+reticle's enemy frame, as an autoaim of 1 gives it) and the zoom's (the
+unit's zoom level: a scope's pieces, its dark about the view) alone; the
+warnings (reload, no ammo) are their own HUD's. Each piece is handed to piece
+with its bitmap, its texture's rectangle (clip, as hud_draw_bitmap takes it),
+its rectangle about the reticle's middle in the HUD's units (its placement's
+scale and offset), its colour, and whether the view about it is to be
+filled with the piece's dark (hide outside area: a scope's). FALSE where
+there is none to draw. Nothing of the game is touched */
+boolean hud_weapon_unit_crosshairs(
+	long unit_index,
+	boolean on_enemy,
+	hud_weapon_crosshair_piece_proc piece,
+	void *context)
+{
+	struct unit_datum *unit = unit_try_and_get(unit_index);
+	long weapon_index;
+	long hud_index;
+	short zoom_level;
+	long zoom_value;
+	long aim_value;
+	short map_type_flags;
+	struct weapon_hud_interface_definition *hierarchy[MAXIMUM_WEAPON_HUD_DEFINITION_DEPTH];
+	short definition_count = 0;
+	short definition_index;
+	boolean drawn = FALSE;
+
+	if (!unit || !weapon_hud_globals || !hud_globals ||
+		!TEST_FLAG(weapon_hud_globals->script_flags, _hud_crosshair_show_bit))
+	{
+		return FALSE;
+	}
+	weapon_index = unit_inventory_get_weapon(unit_index, unit->unit.current_weapon_index);
+	if (weapon_index == NONE && unit->object.parent_object_index != NONE && unit->unit.parent_seat_index != NONE)
+	{
+		struct unit_datum *parent = unit_try_and_get(unit->object.parent_object_index);
+		struct unit_definition *parent_definition = parent ? unit_definition_get(parent->definition_index) : NULL;
+		struct unit_seat *seat;
+
+		if (!parent_definition || unit->unit.parent_seat_index < 0 ||
+			unit->unit.parent_seat_index >= parent_definition->unit.seats.count)
+		{
+			return FALSE;
+		}
+		seat = TAG_BLOCK_GET_ELEMENT(&parent_definition->unit.seats, unit->unit.parent_seat_index, struct unit_seat);
+		if (!TEST_FLAG(seat->flags, _unit_seat_gunner_bit))
+			return FALSE;
+		weapon_index = unit_inventory_get_weapon(unit->object.parent_object_index, parent->unit.current_weapon_index);
+		if (weapon_index == NONE)
+			return FALSE;
+	}
+	if (weapon_index != NONE)
+		hud_index = weapon_definition_get(weapon_get(weapon_index)->definition_index)->weapon.interface_definition.hud_interface.index;
+	else if (!unit_get_weapon_count(unit_index))
+		hud_index = hud_globals->defaults.default_weapon_hud.index;
+	else
+		return FALSE;
+	if (hud_index == NONE)
+		return FALSE;
+	/* (as hud_update_weapon_local_player has them: the aim's 1 on an enemy
+	with a weapon; the zoom's 0 unzoomed, else its level and 1) */
+	aim_value = weapon_index != NONE && on_enemy;
+	zoom_level = unit_get_zoom_level(unit_index);
+	zoom_value = zoom_level != NONE ? zoom_level + 1 : 0;
+	/* (as on a screen of one player alone, the teammate's own) */
+	map_type_flags = global_scenario_get()->type != _scenario_type_main_menu;
+	SET_FLAG(map_type_flags, 1, TRUE);
+	while (hud_index != NONE && definition_count < MAXIMUM_WEAPON_HUD_DEFINITION_DEPTH)
+	{
+		hierarchy[definition_count++] = weapon_hud_interface_definition_get(hud_index);
+		hud_index = hierarchy[definition_count - 1]->parent_hud.index;
+	}
+	for (definition_index = 0; definition_index < definition_count; definition_index++)
+	{
+		struct weapon_hud_interface_definition *definition = hierarchy[definition_index];
+		short crosshair_index;
+
+		for (crosshair_index = 0; crosshair_index < definition->crosshairs.count; crosshair_index++)
+		{
+			struct weapon_hud_crosshairs_element *element = TAG_BLOCK_GET_ELEMENT(&definition->crosshairs,
+				crosshair_index, struct weapon_hud_crosshairs_element);
+			short state_index = element->crosshair_type;
+			struct bitmap_group *bitmap_group;
+			short item_index;
+
+			if ((state_index != _crosshair_state_aim && state_index != _crosshair_state_zoom) ||
+				element->use_on_map_type < 0 || element->use_on_map_type > 15 ||
+				!TEST_FLAG(map_type_flags, element->use_on_map_type) || element->crosshairs.bitmap.index == NONE)
+			{
+				continue;
+			}
+			bitmap_group = bitmap_group_get(element->crosshairs.bitmap.index);
+			for (item_index = 0; item_index < element->crosshairs.items.count; item_index++)
+			{
+				struct weapon_hud_crosshair_item *item = TAG_BLOCK_GET_ELEMENT(&element->crosshairs.items,
+					item_index, struct weapon_hud_crosshair_item);
+				struct bitmap_group_sequence *sequence = NULL;
+				struct bitmap_data *bitmap;
+				boolean interface_bitmap = bitmap_group->type == _bitmap_group_type_interface_bitmaps;
+				real_rectangle2d clip;
+				real_rectangle2d bounds;
+				real width, height;
+				short frame_index;
+				short bitmap_index;
+				pixel32 color = item->colors.color;
+
+				if (TEST_FLAG(item->flags, _hud_crosshair_runtime_invalid_bit) ||
+					(TEST_FLAG(item->flags, _hud_crosshair_not_on_default_zoom_bit) && zoom_value <= 0) ||
+					(TEST_FLAG(item->flags, _hud_crosshair_only_on_default_zoom_bit) && zoom_value != 0))
+				{
+					continue;
+				}
+				if (!TEST_FLAG(item->flags, _hud_crosshair_not_a_sprite_bit))
+				{
+					if (item->sequence_index < 0 || item->sequence_index >= bitmap_group->sequences.count)
+						continue;
+					sequence = TAG_BLOCK_GET_ELEMENT(&bitmap_group->sequences, item->sequence_index,
+						struct bitmap_group_sequence);
+				}
+				if (state_index == _crosshair_state_aim)
+				{
+					frame_index = TEST_FLAG(item->flags, _hud_crosshair_flashes_bit) ? 0 : (short)aim_value;
+					if (TEST_FLAG(item->flags, _hud_crosshair_flashes_bit) && aim_value > 0)
+						color = get_flash_color(&item->colors, 0);
+				}
+				else
+				{
+					if (TEST_FLAG(item->flags, _hud_crosshair_one_zoom_level_bit))
+					{
+						if (!zoom_value)
+							continue;
+						frame_index = 0;
+					}
+					else
+					{
+						frame_index = (short)(zoom_value - TEST_FLAG(item->flags, _hud_crosshair_not_on_default_zoom_bit));
+					}
+					if (TEST_FLAG(item->flags, _hud_crosshair_flashes_bit) && aim_value > 0)
+						color = get_flash_color(&item->colors, 0);
+				}
+				if (frame_index < 0 || (sequence && frame_index >= sequence->sprites.count))
+					continue;
+				bitmap_index = sequence ?
+					TAG_BLOCK_GET_ELEMENT(&sequence->sprites, frame_index, struct bitmap_group_sprite)->bitmap_index :
+					item->sequence_index;
+				if (bitmap_index < 0 || bitmap_index >= bitmap_group->bitmaps.count)
+					continue;
+				bitmap = TAG_BLOCK_GET_ELEMENT(&bitmap_group->bitmaps, bitmap_index, struct bitmap_data);
+				if (!_texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+					continue;
+				if (sequence)
+				{
+					clip = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, frame_index, struct bitmap_group_sprite)->bounds;
+				}
+				else
+				{
+					clip.x0 = 0.0f;
+					clip.y0 = 0.0f;
+					clip.x1 = interface_bitmap ? (real)bitmap->width : 1.0f;
+					clip.y1 = interface_bitmap ? (real)bitmap->height : 1.0f;
+				}
+				/* (hud_calculate_bitmap_bounds' about the middle, by the
+				placement's scale, at its offset) */
+				width = (clip.x1 - clip.x0) * (interface_bitmap ? 1.0f : (real)bitmap->width) * item->placement.scale.i;
+				height = (clip.y1 - clip.y0) * (interface_bitmap ? 1.0f : (real)bitmap->height) * item->placement.scale.j;
+				bounds.x0 = item->placement.offset.x - width * 0.5f;
+				bounds.x1 = item->placement.offset.x + width * 0.5f;
+				bounds.y0 = item->placement.offset.y - height * 0.5f;
+				bounds.y1 = item->placement.offset.y + height * 0.5f;
+				piece(context, bitmap, &clip, &bounds, color,
+					TEST_FLAG(item->flags, _hud_crosshair_hide_outside_area_bit));
+				drawn = TRUE;
+			}
+		}
+	}
+	return drawn;
+}
+
 #ifdef HALO_VR
 /* the VR mode's crosshairs alone (the weapon's, as
 hud_render_weapon_interface finds it), which port/linux/game/vr_render.c
