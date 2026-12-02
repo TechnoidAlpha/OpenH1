@@ -149,9 +149,12 @@ def gpu_locked(label, shared):
                     handle.close()
                 return
             # (every slot taken: said to an idle kept workbench replay holding one, which then gives it up,
-            # tools/rt2_bench_keep.py)
+            # tools/rt2_bench_keep.py). The shared hold on gpu.lock is let go while it waits: a slot's owner
+            # about to measure waits for gpu.lock alone, and a waiter holding it shared would never let it
             (LOCKS / "gpu-wanted").touch()
+            fcntl.flock(gpu, fcntl.LOCK_UN)
             time.sleep(1)
+            fcntl.flock(gpu, fcntl.LOCK_SH)
 
 
 def git(*arguments, check=True, capture=True, cwd=None):
