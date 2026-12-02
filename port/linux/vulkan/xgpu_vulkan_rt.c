@@ -95,8 +95,19 @@ int xgpu_vulkan_lt_mode(void);
 
 enum
 {
-	/* the scenes in turn */
-	RT_SCENES = 3,
+	/* the scenes in turn: a scene stays the current one, read by every
+	pass that traces (xgpu_vulkan_rt_scene), until the next build replaces
+	it, so it is read by the frame it was built in and by the next one up
+	to that one's build. When the render thread builds frame k's scene, the
+	game's pacing lets the frames from k - XGPU_STREAM_FRAMES_IN_FLIGHT on
+	be unfinished (host_render_stream.c's guest wait), and those read the
+	scenes built from frame k - XGPU_STREAM_FRAMES_IN_FLIGHT - 1 on: one
+	scene more than the frames in flight, and the one built now. With one
+	fewer (3), the build waited for frame k - 2, which the pacing lets the
+	GPU still have: the render thread held a frame tighter than the game's
+	own bound, every frame of a GPU-bound play. A display that bounds the
+	frames tighter (vsync's FIFO: frames_ahead_update) leaves one spare */
+	RT_SCENES = XGPU_STREAM_FRAMES_IN_FLIGHT + 2u,
 	/* the meshes' storage's buffers, each at least so large */
 	RT_CHUNKS = 64,
 };
@@ -5644,6 +5655,12 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 	rt_scene_colours(scene);
 	rt_scene_build(commands, scene, count, from);
 	scene->used = serial;
+	/* (a refit's source is read by this submission's build too: not made
+	again before it is done, as a scene the passes read is not. Its last
+	pass's read may be an earlier submission's; its twin, the refit's
+	twin's source, goes with it: a twin is taken by its scene's turn) */
+	if (from)
+		rt.scenes[from - rt.scenes].used = serial;
 	rt.scene_builds += !from;
 	rt.scene_refits += from != NULL;
 	if (twin)

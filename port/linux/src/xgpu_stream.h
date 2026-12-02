@@ -70,6 +70,12 @@ the work that read them (the backend's fence). */
 (vertex data's alignment in every API) */
 #define XGPU_STREAM_RECORD_ALIGNMENT 4u
 #define XGPU_STREAM_DATA_ALIGNMENT 16u
+/* the ring's frames_in_flight as the game opens it (xgpu_stream_encode.c).
+The render thread is given a frame's records only once the game may start
+it, so then at most so many frames before it are unfinished on the GPU
+(host_render_stream.c's guest wait); the host's copies kept a frame are
+counted by it (xgpu_vulkan_rt.c's RT_SCENES) */
+#define XGPU_STREAM_FRAMES_IN_FLIGHT 2u
 
 struct xgpu_stream_ring
 {
@@ -78,7 +84,8 @@ struct xgpu_stream_ring
 	/* the ring's bytes: guest address and size (a power of two) */
 	uint32_t buffer, size;
 	/* the most frames submitted and not yet retired (the GPU done with
-	them): 2, the frame the host draws and the one the game writes */
+	them): XGPU_STREAM_FRAMES_IN_FLIGHT, the frame the host draws and the
+	one the game writes */
 	uint32_t frames_in_flight;
 	/* the host's answers, in guest memory the guest allocates:
 	visibility: XGPU_STREAM_VISIBILITY_SLOTS counts (uint32_t), the latest
