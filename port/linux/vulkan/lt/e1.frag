@@ -231,21 +231,30 @@ float pixel_angle()
         max(float(pass.corners.z - pass.corners.x), 1.0));
 }
 
-// a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
-float pixel_wide(vec3 p)
-{
-    return pixel_angle() * length(p - pass.camera[0].xyz);
-}
-
-// how far a ray starts off a traced hit's point (the bounce's and the cache's paths' vertices): 1.5 pixels' width at
-// its distance, over a floor (a fixed fraction of the distance fell short on b30's beach, whole triangles shadowed by
-// themselves). A pixel's own receiver needs none: ray_origin
 #ifdef LT_PART_STORE
 // (the light store's samples, lt/store.glsl: their rays' lift where it is set (>= 0), no pixel under them; the mask
 // their shadow rays are kept to (the still world's), and the sequence's index stratified takes in the frame's place)
 float store_lift = -1.0, strata_frame = -1.0;
 uint one_mask_keep = 0xFFFFFFFFu;
 #endif
+
+// a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
+float pixel_wide(vec3 p)
+{
+#ifdef LT_PART_STORE
+    // (a light store's sample is a point: its texel's footprint is its places' own spread over the hat's support
+    // (lt/store_bake.glsl), so its lights are taken at the point, not again over a footprint about it (a footprint
+    // on top of the spread filtered twice: a lamp's near light over a narrow sill spread onto the plane past its
+    // edges, a10 cryo's sill lit low))
+    if (store_lift >= 0.0)
+        return 0.0;
+#endif
+    return pixel_angle() * length(p - pass.camera[0].xyz);
+}
+
+// how far a ray starts off a traced hit's point (the bounce's and the cache's paths' vertices): 1.5 pixels' width at
+// its distance, over a floor (a fixed fraction of the distance fell short on b30's beach, whole triangles shadowed by
+// themselves). A pixel's own receiver needs none: ray_origin
 float ray_lift(vec3 p)
 {
 #ifdef LT_PART_STORE

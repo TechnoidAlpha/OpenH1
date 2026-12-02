@@ -140,7 +140,8 @@ void store_main(ivec2 texel)
     store_lift = 0.004;
     one_mask_keep = RT_MASK_STRUCTURE;
     hit_kinds = HIT_STATIC | HIT_NARROW;
-    Hit here = air_hit(lifted, shaded, wide);
+    // (its lights taken at the point, no footprint: pixel_wide, lt/e1.frag)
+    Hit here = air_hit(lifted, shaded, 0.0);
     here.owner = 0;
     vec3 dynamic, narrow;
     vec3 value = hit_layers(here, pixel, 0.0, h, dynamic, narrow) + narrow;
