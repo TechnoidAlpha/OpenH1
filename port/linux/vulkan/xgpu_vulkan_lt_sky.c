@@ -193,9 +193,30 @@ static void sky_dump(void)
 	free(halves);
 }
 
+/* (a reload: the map let go of, as at the stream's start, until the sky is
+drawn again: a replay played from its start again lit its first frames by
+the last play's sky, which a fresh start has not) */
+static unsigned sky_kept_generation;
+
+static void sky_restart(void)
+{
+	unsigned generation = xgpu_vulkan_lt_kernels_generation();
+
+	if (sky_kept_generation == generation)
+		return;
+	sky_kept_generation = generation;
+	xgpu_vulkan_lt_sky_set(NULL);
+	xgpu_vulkan_image_destroy(sky.map);
+	xgpu_vulkan_image_destroy(sky.other);
+	sky.map = sky.other = NULL;
+	sky.light = -1;
+}
+
 void xgpu_vulkan_lt_sky_frame(int light)
 {
 	int from_faces = sky.atlas != NULL;
+
+	sky_restart();
 
 	light = light != 0;
 	/* (no faces this frame: the map kept; its pyramid and harmonics made
