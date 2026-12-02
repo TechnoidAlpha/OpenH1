@@ -137,7 +137,7 @@
 // the barriers between the draws make visible, so the readers' loads may go through the caches (coherent bypasses
 // them: every lookup's eight bucket keys and its entries read from L2). Only the kernels that write it (the update,
 // whose paths read entries other paths are adding to, and e1_indirect.frag's resolve, clear and copy) keep it coherent
-#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR)
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_STORE)
 #define CACHE_READ_ONLY
 layout(set = 4, binding = 2, std430) restrict readonly buffer RadianceCache
 #else
@@ -149,7 +149,7 @@ layout(set = 4, binding = 2, std430) coherent buffer RadianceCache
 // (the same buffer as 16-byte quads, for the keys' wide reads: cache_match. A bucket's CACHE_BUCKET keys are 8 words
 // at CACHE_KEYS + 8 bucket, 32 bytes from a 32-byte boundary (the buffer bound at offset 0, CACHE_KEYS a multiple of
 // 8 words: tools/test_rt2_cache_layout.py), so the two quads of a bucket are one sector)
-#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR)
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_STORE)
 layout(set = 4, binding = 2, std430) readonly buffer RadianceCacheKeys
 #else
 layout(set = 4, binding = 2, std430) coherent buffer RadianceCacheKeys
@@ -494,6 +494,65 @@ vec3 cache_query_all(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out b
     dynamic = sum_dynamic / weights;
     return sum / weights;
 }
+
+#ifdef STORE_TAG
+// the cache's two parts at p for normal n apart, each interpolated as cache_query_all interpolates it (the same
+// entries, the same weights): the static one whole (its indirect and its lit layers summed: every static light and its
+// bounces) returned, the dynamic one's indirect in dynamic and its lit layer in dynamic_lit; held false where no entry
+// about p has samples. The light store's readers' (lt/store.glsl): where the store holds a hit's static light, the
+// dynamic part alone is the cache's (lt/indirect.glsl's cache_whole); where it holds none, the static part the cache's
+vec3 cache_query_parts(vec3 p, vec3 n, out vec3 dynamic, out vec3 dynamic_lit, out bool held)
+{
+    vec3 sum = vec3(0.0), sum_dynamic = vec3(0.0), sum_lit = vec3(0.0), sum_dynamic_lit = vec3(0.0);
+    float weights = 0.0, lit_weights = 0.0;
+    float s = cache_level(p), whole = floor(s), f = s - whole;
+    vec3 wa3 = n * n;
+    for (int l = 0; l < 2; l++)
+    {
+        float wl = l == 0 ? 1.0 - f : f;
+        if (wl <= 0.0)
+            continue;
+        int level = int(whole) + l;
+        float size = exp2(float(level));
+        vec3 q = p / size - 0.5, base = floor(q), t = q - base;
+        for (int corner = 0; corner < 8; corner++)
+        {
+            ivec3 o = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
+            vec3 tri = mix(1.0 - t, t, vec3(o));
+            float wc = wl * tri.x * tri.y * tri.z;
+            if (wc <= 0.0)
+                continue;
+            int entries[3];
+            cache_cell_entries(ivec3(base) + o, level, n, wa3, entries);
+            for (int a = 0; a < 3; a++)
+            {
+                int entry = entries[a];
+                if (wa3[a] <= 0.0 || entry < 0 || uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
+                    continue;
+                vec3 middle_of_samples = vec3(uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID)]),
+                    uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID + 1u)]),
+                    uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID + 2u)]));
+                float w = wc * wa3[a] * max(1.0 - abs(dot(middle_of_samples - p, n)) / size, 0.0);
+                if (w <= 0.0)
+                    continue;
+                sum += w * cache_layer(entry, E_STATIC, n);
+                sum_dynamic += w * cache_layer(entry, E_DYNAMIC, n);
+                weights += w;
+                if (uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0)
+                {
+                    sum_lit += w * cache_lit_layer(entry, E_LIT_STATIC);
+                    sum_dynamic_lit += w * cache_lit_layer(entry, E_LIT_DYNAMIC);
+                    lit_weights += w;
+                }
+            }
+        }
+    }
+    held = weights > 0.0;
+    dynamic = held ? sum_dynamic / weights : vec3(0.0);
+    dynamic_lit = lit_weights > 0.0 ? sum_dynamic_lit / lit_weights : vec3(0.0);
+    return (held ? sum / weights : vec3(0.0)) + (lit_weights > 0.0 ? sum_lit / lit_weights : vec3(0.0));
+}
+#endif
 
 vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out bool held)
 {

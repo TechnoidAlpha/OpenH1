@@ -1076,6 +1076,16 @@ contents undefined until the tree's build), kept where it is so large; 0
 lets it go. Its making's number (a buffer made again a new one: its
 contents undefined again), 0 where it is not had */
 uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes);
+/* the light store of the level's structure (lt/store.glsl; the hit set's
+binding 7, its header and triangles' table in the hit table): made for
+the structure's mesh where it is new (or most changed), at most most
+texels, its texels' share of each triangle from the structure's
+lightmap layout (never their light). Its texels (0: none yet: no
+structure, or its lightmap pages' sizes not given yet); *made the
+making's number (a new one: its texels undefined until cleared, the
+kept half too). shown 0: the hits read none of it (its header's mesh 0,
+checking), its texels kept */
+uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made);
 /* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0

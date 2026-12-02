@@ -56,6 +56,12 @@
 //   at a reduced resolution too), texel 1 its near and far clip.
 // TREE: the light tree's build and refit (lt/light_tree.glsl), a texel an item.
 
+// (the kernels whose hits the light store lights: lt/store.glsl, trace's tag; the bounce's, the reflections' and the
+// grid's only as their STORE_READ kernels, drawn where the store is on, so with it off they are as before it)
+#if defined(STORE_READ) || defined(LT_PART_STORE) || defined(STORE_PATHS)
+#define STORE_TAG
+#endif
+
 #include "indirect_cache.glsl"
 
 #define BOUNCE 4096
@@ -130,18 +136,24 @@
 // whose light the rays' misses already show as the sky)
 #define SUN_SPEC_WIDEST 0.2
 
+
 // a ray's hit (trace): where, its geometric normal n and its material's shaded (bump-mapped) normal, both toward the
 // ray; its albedo (linear), the light its material gives of itself (emission: the structure's, lt/material.glsl) and
 // a model's self-illumination (glow, the M2 handoff's); wide its ray cone's width there (world units, across the
 // ray: the next ray's cone starts at it); through the light the transparent surfaces between the ray's origin and the
 // hit (or, none hit, the ray's end) let through (trace: what the hit, or the sky, sends back along the ray is tinted
-// so)
+// so); stored the hit's triangle of the light store's structure (lt/store.glsl) where it met its front, -2 its back, -1
+// none of it, bary its barycentrics there
 struct Hit
 {
     bool hit, attributes;
     float t, wide;
     vec3 p, n, shaded, albedo, emission, glow, through;
     int owner;
+#ifdef STORE_TAG
+    int stored;
+    vec2 bary;
+#endif
 };
 
 // a point in the air as a hit (the light grid's cell's point, the cache's open-air point): a plane there facing n, a
@@ -158,9 +170,15 @@ Hit air_hit(vec3 p, vec3 n, float wide)
     here.emission = here.glow = vec3(0.0);
     here.through = vec3(1.0);
     here.owner = -1;
+#ifdef STORE_TAG
+    here.stored = -1;
+    here.bary = vec2(0.0);
+#endif
     here.n = here.shaded = n;
     return here;
 }
+
+#include "store.glsl"
 
 void frame_about(vec3 n, out vec3 t, out vec3 b)
 {
@@ -280,6 +298,10 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.p = hit.n = hit.shaded = hit.albedo = hit.emission = hit.glow = vec3(0.0);
     hit.through = vec3(1.0);
     hit.owner = 0;
+#ifdef STORE_TAG
+    hit.stored = -1;
+    hit.bary = vec2(0.0);
+#endif
     // (the tinting candidates taken, the first two of them each its distance and light kept: where one lies past the
     // hit found in the end, the product again of those short of it from these, without a second walk; only where more
     // than two were taken is the ray traced again)
@@ -408,6 +430,16 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.shaded = hit.n;
     // (the view's axis at the hit, for the reflection strength's Fresnel: the ray's direction)
     Material m = material_hit_cone(c, d, hit.wide, d, pass.owners.y);
+    // (the light store's structure: its triangle where the ray met its front, the side its texels are of; in the kernels
+    // that read the store alone (STORE_TAG): the cache's update kernel sits at the edge of its register tier, 168,
+    // and these few words more put it at 255, 1.4 to 1.75 ms on b30 (~/dev/rt2-nsight-findings.md, the compiler cliff))
+#ifdef STORE_TAG
+    if (mesh == table.words[STORE_HEADER + 1u] && table.words[STORE_HEADER] != 0u)
+    {
+        hit.stored = side > 0.0 ? int(primitive) : -2;
+        hit.bary = b;
+    }
+#endif
     if (!m.known)
     {
         hit_material_approximate(hit, at, st, reflection);
@@ -842,8 +874,28 @@ vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out f
     coverage = lit_coverage = 0.0;
     lit = vec3(0.0);
     held = lit_held = false;
+    // (the light store's, where it holds the hit (lt/store.glsl): the static light, every bounce of it, whole; the
+    // cache's dynamic layers with it, the lights that move or change)
+#ifdef STORE_TAG
+    if (!hit.hit || !hit.attributes)
+        return vec3(0.0);
+    vec3 stored;
+    if (store_read(hit, stored))
+    {
+        bool dynamic_held;
+        vec3 dynamic = vec3(0.0), dynamic_lit = vec3(0.0);
+        held = lit_held = true;
+        coverage = lit_coverage = 1.0;
+        if ((pass.control.w & CACHE_ON) != 0)
+            cache_query_parts(hit.p, hit.n, dynamic, dynamic_lit, dynamic_held);
+        return stored + dynamic + dynamic_lit;
+    }
+    if ((pass.control.w & CACHE_ON) == 0)
+        return vec3(0.0);
+#else
     if ((pass.control.w & CACHE_ON) == 0 || !hit.hit || !hit.attributes)
         return vec3(0.0);
+#endif
     vec3 dynamic;
     vec3 e = cache_query_all(hit.p, hit.n, coverage, dynamic, held, lit, lit_coverage, lit_held);
     return e + dynamic;
@@ -866,6 +918,19 @@ vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
     vec3 lit;
     bool held, lit_held;
     vec3 indirect = cache_whole(hit, coverage, held, lit, lit_coverage, lit_held);
+#ifdef LT_REFERENCE_BOUNCE
+    // (LT_REFERENCE_BOUNCE, a reference's own kernels (a kernel folder compiled with it, HALO_LT_SHADER_DIR): with
+    // the cache off (HALO_LT_INDIRECT=nocache: the workbench's reference, tools/rt2_bench.py's REFERENCE_ENV), the
+    // hit's own lights sampled, every kind, one shadow ray (hit_direct), and the dome unblocked by the share the normal
+    // faces: one bounce of every light, a lower bound of the bounce. Since the hits read the cache alone (#1686), a
+    // hit with it off has no lamp's light, so the reference of a level with no sky is its direct light alone. A
+    // compile-time mode: behind the uniform flag the bounce kernel was versioned, 264 KB to 1.04 MB)
+    if ((pass.control.w & CACHE_ON) == 0 && hit.hit && hit.attributes)
+    {
+        uint h = pcg4d(uvec4(uvec2(pixel), floatBitsToUint(salt) ^ uint(pass.history.y), 0x52454655u)).x;
+        return hit_direct(hit, pixel, salt + 2.0, h) + (real_sky() ? sky_light_facing(hit.shaded) : vec3(0.0));
+    }
+#endif
     if (!held && real_sky())
         indirect = sky_light_facing(hit.shaded);
     if (lit_held)
@@ -1539,6 +1604,24 @@ void cache_update_main(ivec2 texel)
     vec3 p0 = vec3(0.0), n0 = vec3(0.0, 0.0, 1.0), shaded = n0;
     uint owner = 0u;
     bool surface = !air_role && surface_at(pixel, p0, n0, shaded, owner) && !first_person(owner);
+    // (the paths split between two kernels where the light store is shown (its header names its mesh): the surface
+    // paths from the still world's pixels (owner 0: the structure and the scenery that never moves) this one's with
+    // STORE_PATHS, whose hits' static light is the store's; the open-air ones and the objects' the other's, as before.
+    // Two draws, each its own kernel (~/dev/rt2-nsight-findings.md's compiler cliff, rule 1): no mode switch inside
+    // either)
+    // (and the unified light the pass's: that kernel has no other, lt/di.glsl's di_hit_on)
+#if defined(STORE_PATHS) || defined(STORE_SPLIT)
+    bool stored_paths = table.words[STORE_HEADER] != 0u && table.words[STORE_HEADER + 1u] != 0u &&
+        (pass.di.x & DI_ON) != 0;
+#endif
+#ifdef STORE_PATHS
+    if (air_role || !surface || owner != 0u || !stored_paths)
+        return;
+#elif defined(STORE_SPLIT)
+    // (STORE_SPLIT: the others' kernel where the store is on; off, the kernel is as before it)
+    if (surface && owner == 0u && stored_paths)
+        surface = false;
+#endif
     // (the open-air point: at a view distance z uniform in log z from the near clip to what the pixel shows, less the
     // rays' lift off it (the light grid's own cut, grid_main): the open-air cells' side grows as z, so each cell along
     // the ray takes an equal share, as the grid's slices do)
@@ -1675,12 +1758,29 @@ void cache_update_main(ivec2 texel)
         float c = 0.0;
         if (vertex >= 0 && vertex <= 2)
         {
-            hit_kinds = given ? HIT_STATIC : HIT_ALL;
+            HIT_KINDS_SET(given ? HIT_STATIC : HIT_ALL);
             cache_vertex(origin, w, wide, density, given, pixel, salt, h, hit, s, d, ls, ld);
-            hit_kinds = HIT_ALL;
+            HIT_KINDS_SET(HIT_ALL);
+#ifdef STORE_PATHS
+            // (the light store's paths: the hit's static light whole, the store's where it holds the hit, else the
+            // cache's static layers there (its lit and its indirect: the light that kernel's paths sample); its
+            // dynamic lights sampled (cache_vertex, hit_kinds HIT_DYNAMIC), the cache's dynamic indirect with them)
+            if (hit.hit && hit.attributes)
+            {
+                vec3 kept, dynamic_lit;
+                bool held;
+                vec3 cached = cache_query_parts(hit.p, hit.n, cd, dynamic_lit, held);
+                if (!store_read(hit, kept))
+                    kept = cached;
+                s = hit.albedo * kept;
+                cs = vec3(0.0);
+                c = 1.0;
+            }
+#else
             // (the cache's light at the hit: none where it is no surface, or no ray)
             if (!given)
                 cs = cache_layers_at(hit, c, cd);
+#endif
         }
         // (the sample this step writes: at wp, its face's (wface) entries or the open-air ones (volume))
         bool write = false, volume = false, done = false, wmoved = false, wlit = false;
@@ -1747,6 +1847,12 @@ void cache_update_main(ivec2 texel)
                 origin = hit.p + hit.n * ray_lift(hit.p);
                 wide = hit.wide;
                 salt = 43.0;
+#ifdef STORE_PATHS
+                // (the store's paths end at v1: its static light whole in the store, its dynamic indirect the cache's
+                // there, which reads itself, as v2's does; v0's sample next, no v2: b30 1814 the store's paths 0.86
+                // to 0.42 ms)
+                vertex = 2;
+#endif
             }
         }
         else if (vertex == 2)
@@ -1755,7 +1861,13 @@ void cache_update_main(ivec2 texel)
             // is unknown, not dark; scaled by that share, each bounce lost it again and the cache held one bounce)
             vec3 l2 = (s + hit.albedo * cs) * hit.through, l2_dynamic = (d + hit.albedo * cd) * hit.through;
             bool moved2 = (hit.hit && hit.owner > 0) || moved1;
+#ifdef STORE_PATHS
+            // (the lit layers' sample: none from the store's paths, which sample the dynamic lights alone; the
+            // other kernel's paths feed them)
+            write = true;
+#else
             write = wlit = true;
+#endif
             wp = p1;
             wface = face1;
             ww = w;
@@ -2596,7 +2708,7 @@ vec4 grid_light(ivec2 texel, GridCell c, out vec4 moments)
     // di_footprint), and its history (the static layer's mean of up to STATIC_COUNT samples; the dynamic layer's
     // history where its samples met a movable object, which its indirect ray marks but its shadow ray does not: a
     // moving object's shadow of a static light in the air settles at the static layer's pace))
-    hit_kinds = known ? HIT_DYNAMIC | HIT_NARROW : HIT_ALL;
+    HIT_KINDS_SET(known ? HIT_DYNAMIC | HIT_NARROW : HIT_ALL);
     for (int face = 0; face < 2; face++)
     {
         if (face == 1 && known)
@@ -2618,7 +2730,7 @@ vec4 grid_light(ivec2 texel, GridCell c, out vec4 moments)
             escaped = !at.hit;
         }
     }
-    hit_kinds = HIT_ALL;
+    HIT_KINDS_SET(HIT_ALL);
     if (any(isnan(front)) || any(isinf(front)))
         front = vec3(0.0);
     if (any(isnan(indirect)) || any(isinf(indirect)))
@@ -2751,9 +2863,12 @@ vec4 grid_copy(ivec2 texel)
 // Their code was each part's all the same for the driver: its registers are the kernel's whole code's most, so
 // COMBINE's ReSTIR GI arrays (restir_spatial) put every part in local memory (the bounce 688 bytes a thread, the
 // reflections' 720; the driver's pipeline statistics on a 4090)
-#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_CACHE)
+#if defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || defined(LT_PART_CACHE) || \
+    defined(LT_PART_STORE)
 #define LT_PART
 #endif
+
+#include "store_bake.glsl"
 
 #ifdef LT_RAYGEN
 // (the raygen kernel's: its launch's texel, in the target's pixels; its main at the end of this file)
@@ -2768,6 +2883,11 @@ void main()
 #endif
     int flags = pass.control.w;
     result = vec4(0.0);
+#ifdef LT_PART_STORE
+    // (the light store's kernel: its draws alone, lt/store.glsl)
+    store_main(pixel);
+    return;
+#endif
     if ((flags & TREE) != 0)
     {
 #ifndef LT_PART

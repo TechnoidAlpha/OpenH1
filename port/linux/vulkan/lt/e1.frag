@@ -231,9 +231,24 @@ float pixel_angle()
         max(float(pass.corners.z - pass.corners.x), 1.0));
 }
 
+#ifdef LT_PART_STORE
+// (the light store's samples, lt/store.glsl: their rays' lift where it is set (>= 0), no pixel under them; the mask
+// their shadow rays are kept to (the still world's), and the sequence's index stratified takes in the frame's place)
+float store_lift = -1.0, strata_frame = -1.0;
+uint one_mask_keep = 0xFFFFFFFFu;
+#endif
+
 // a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
 float pixel_wide(vec3 p)
 {
+#ifdef LT_PART_STORE
+    // (a light store's sample is a point: its texel's footprint is its places' own spread over the hat's support
+    // (lt/store_bake.glsl), so its lights are taken at the point, not again over a footprint about it (a footprint
+    // on top of the spread filtered twice: a lamp's near light over a narrow sill spread onto the plane past its
+    // edges, a10 cryo's sill lit low))
+    if (store_lift >= 0.0)
+        return 0.0;
+#endif
     return pixel_angle() * length(p - pass.camera[0].xyz);
 }
 
@@ -242,6 +257,10 @@ float pixel_wide(vec3 p)
 // themselves). A pixel's own receiver needs none: ray_origin
 float ray_lift(vec3 p)
 {
+#ifdef LT_PART_STORE
+    if (store_lift >= 0.0)
+        return store_lift;
+#endif
     return 0.004 + 1.5 * pixel_wide(p);
 }
 
@@ -818,7 +837,12 @@ vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
     vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
+#ifdef LT_PART_STORE
+    float frame = strata_frame >= 0.0 ? strata_frame : pass.history.y;
+    return fract(start + (frame + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+#else
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+#endif
 }
 
 // ---------- one shadow ray a shading point (a secondary hit's: lt/indirect.glsl's hit_layers; ~/dev/rt2-speed-architecture.md)
@@ -837,12 +861,23 @@ vec3 one_origin, one_d;
 float one_t;
 int one_receiver, one_layer;
 uint one_owner, one_carrier, one_mask;
+#ifdef LT_PART_STORE
+// (the light store's samples, lt/store_bake.glsl: the level's light sources' terms (one_tag 1 while lt/di.glsl's kind 0
+// adds its own) apart too: their light in one_level and its direction, each term's luminance times its unit direction,
+// in one_level_d; the store's direct layer)
+int one_tag = 0, one_tag_chosen = 0;
+vec3 one_level = vec3(0.0), one_level_d = vec3(0.0);
+#endif
 
 void one_begin()
 {
     one_known[0] = one_known[1] = one_known[2] = one_e = vec3(0.0);
     one_total = one_w = 0.0;
     one_layer = -1;
+#ifdef LT_PART_STORE
+    one_tag_chosen = 0;
+    one_level = one_level_d = vec3(0.0);
+#endif
 }
 
 void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uint carrier, uint mask, int layer,
@@ -853,6 +888,13 @@ void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uin
     if (!(t > 0.0))
     {
         one_known[layer] += e;
+#ifdef LT_PART_STORE
+        if (one_tag == 1)
+        {
+            one_level += e;
+            one_level_d += luminance_of(e) * d;
+        }
+#endif
         return;
     }
     float w = luminance_of(e);
@@ -871,6 +913,9 @@ void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uin
         one_carrier = carrier;
         one_mask = mask;
         one_layer = layer;
+#ifdef LT_PART_STORE
+        one_tag_chosen = one_tag;
+#endif
     }
 }
 
@@ -882,8 +927,19 @@ void one_end(out vec3 layer0, out vec3 layer1, out vec3 layer2)
     layer2 = one_known[2];
     if (one_layer < 0 || !(one_w > 0.0))
         return;
+#ifdef LT_PART_STORE
+    vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask & one_mask_keep);
+#else
     vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask);
+#endif
     vec3 e = one_e * (one_total / one_w) * seen;
+#ifdef LT_PART_STORE
+    if (one_tag_chosen == 1)
+    {
+        one_level += e;
+        one_level_d += luminance_of(e) * one_d;
+    }
+#endif
     if (one_layer == 0)
         layer0 += e;
     else if (one_layer == 1)
