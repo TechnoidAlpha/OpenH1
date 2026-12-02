@@ -795,17 +795,25 @@ would have (display.ambient_occlusion's and the hits' among them), and its
 outputs in set 5 (lt/e1.frag's raygen_out), its origin pushed. Outside the
 passes (xgpu_vulkan_outside_begin). The kernel's pipeline is made on a
 thread of its own the first time it is asked for; FALSE until it is made
-(or where it cannot be), and the caller draws the work as before */
+(or where it cannot be), and the caller draws the work as before. records:
+an RGBA32_UINT image it writes too (set 5's binding 1, lt/e1.frag's
+wave_records_out; NULL none), for a kernel whose outputs are records for
+the next one (xgpu_vulkan_lt.c's lt_di_wave): with it the outputs may all be
+NULL */
 struct xgpu_vulkan_trace
 {
 	VkShaderModule raygen;
 	struct xgpu_vulkan_range uniforms;
 	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
-	struct xgpu_vulkan_image *outputs[3];
+	struct xgpu_vulkan_image *outputs[3], *records;
 	int32_t origin[2];
 	uint32_t width, height;
 };
 int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *trace);
+/* whether the raygen kernel's pipeline is made (its making begun where it
+is not yet asked for): a caller whose work is two kernels in turn asks both
+first, so that it never draws the first without the second */
+int xgpu_vulkan_trace_ready(VkShaderModule raygen);
 
 /* display.ambient_occlusion "world" (xgpu_vulkan_world_ao.c, xgpu_stream.h's
 struct xgpu_world_ao_block), which the draws lighting by it read

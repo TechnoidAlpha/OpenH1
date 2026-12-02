@@ -297,6 +297,60 @@ vec3 di_through()
     return through_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier, di_ray_mask);
 }
 
+// ---------- the main draw as two kernels (LT_DI_SHADE, then LT_DI_TRACE: xgpu_vulkan_lt.c's lt_di_wave, where the
+// device runs raygen kernels; ~/dev/rt2-3x-plan.md lever 6)
+// The main draw's whole light transport in one kernel held the spatial reuse's targets, the light choice and the ray
+// walks at once: the register file full, a warp slot in 5 holding work, its rays' latency unhidden. Split, the same
+// light: the shading kernel (main below, LT_DI_SHADE) does all but the shadow rays of its picks, and writes each pick
+// that wants one as a record (its unshadowed light and its ray); the rays' kernel (LT_DI_TRACE, di_wave_trace) walks
+// the records' rays and the suns' and the sky's (sun_real, sky_direct: their rays from the pixel alone), and keeps the
+// count's mean (di_finish) as the one kernel did. Every term is the one kernel's: f x through with f and the ray
+// di_light's, only summed in another order (the picks without a ray first, then the records in the order they were
+// drawn), so the light is the same to float rounding. The ray: its origin ray_origin(p, n) at the pixel (every di_light's
+// and tree_light's, found again from the same inputs), its direction and length kept as their product (d t: d and t
+// again as v / |v| and |v|, to rounding).
+// Records (an RGBA32_UINT image 3 windows wide and 3 high: a pixel's texel j at its pixel + (j mod 3, j / 3) x the
+// window's size): texel 0 the picks' light without a ray (rgb, float bits) and the records' count (w); each record k
+// two texels, 1 + 2k: d t (xyz) and its carrier (w's low 24 bits; bit 24 the receiver left out: -1, else the
+// pixel's), 2 + 2k: its light (xyz) and its owner (w's low 24 bits). An instance's custom index is 24 bits
+// (VkAccelerationStructureInstanceKHR's instanceCustomIndex): an owner or carrier past it (none, 0xffffffff) is
+// kept as 0xffffff, which no instance has (an object's owner is its datum index plus one, world_rt.c), so either
+// matches no candidate, as before. At most DI_WAVE_RECORDS a pixel: the main draw's shadow rays (each kind's spatial
+// pick (di_spatial), the dynamic lights' two heroes (di_heroes_light)); the re-shade (DI_KEPT) is the one kernel's
+#define DI_WAVE_RECORDS 4
+#define DI_WAVE_NONE 0xffffffu
+#define DI_WAVE_RECEIVER_NONE 0x1000000u
+#if defined(LT_DI_SHADE) || defined(LT_DI_TRACE)
+ivec2 di_wave_at(ivec2 pixel, int j)
+{
+    return pixel + ivec2(j % 3, j / 3) * textureSize(inputs, 0);
+}
+#endif
+
+#ifdef LT_DI_SHADE
+// (the shading kernel's pixel and its records so far)
+ivec2 di_wave_pixel;
+int di_wave_count = 0;
+
+// f x di_through(), deferred: where the last di_light has a ray, f and the ray kept as a record for the rays' kernel
+// (0 here: its light is the rays' kernel's); else f (di_through's 1). An f of 0 keeps none: its light is 0 whatever
+// the ray finds
+vec3 di_wave_defer(vec3 f)
+{
+    if (di_ray_t <= 0.0)
+        return f;
+    if (all(equal(f, vec3(0.0))) || di_wave_count >= DI_WAVE_RECORDS)
+        return vec3(0.0);
+    uint receiver = di_ray_receiver < 0 ? DI_WAVE_RECEIVER_NONE : 0u;
+    imageStore(wave_records_out, di_wave_at(di_wave_pixel, 1 + 2 * di_wave_count),
+        uvec4(floatBitsToUint(di_ray_d * di_ray_t), min(di_ray_carrier, DI_WAVE_NONE) | receiver));
+    imageStore(wave_records_out, di_wave_at(di_wave_pixel, 2 + 2 * di_wave_count),
+        uvec4(floatBitsToUint(f), min(di_ray_owner, DI_WAVE_NONE)));
+    di_wave_count++;
+    return vec3(0.0);
+}
+#endif
+
 // ---------- the grid
 
 // p's cell (-1 off the grid)
@@ -1086,7 +1140,11 @@ vec3 di_hero_shade(vec3 f, int row, float density, vec3 p, vec3 n, bool seen, bo
     // (at a hit, a punctual light over the hit's footprint: di_footprint)
     if (body)
         f *= di_footprint(row, p, n, di_hit_wide);
+#ifdef LT_DI_SHADE
+    return seen ? di_wave_defer(f / density) : f / density;
+#else
     return f * (seen ? di_through() : vec3(1.0)) / density;
+#endif
 }
 
 vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen,
@@ -1419,8 +1477,13 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     if (chosen < 0)
         return vec3(0.0);
     vec3 f = di_light(chosen_r.row, p, n, shaded, chosen_r.xi, receiver);
+#ifdef LT_DI_SHADE
+    return chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_wave_defer(f * (w_sum / chosen_target)) :
+        f * (w_sum / chosen_target);
+#else
     vec3 seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0);
     return f * seen * (w_sum / chosen_target);
+#endif
 }
 
 // ---------- the lights at a hit (lt/indirect.glsl's: a bounce's or a reflection's; ~/dev/rt2-unified-design.md
@@ -1514,9 +1577,102 @@ vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout u
 
 // (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
 #ifndef LT_INDIRECT
+// the light at the pixel after its reservoirs' picks (lit): the suns', the sky's (their rays the pixel's alone), then
+// the count's mean with its history (result) and the guide (this frame's sample). The main draw's tail; the rays'
+// kernel's (LT_DI_TRACE), after its records' rays
+void di_finish(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uvec4 words, int receiver, vec3 lit)
+{
+    ivec2 q;
+    // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
+    // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for
+    // a narrow sun, 8 for a wide fill, SUN_FIRST where the pixel has no history), so open ground has no noise at
+    // all. As one candidate among the level's light sources' it lit a pixel by one of the sun, the fill or a
+    // lamp, through one ray of a 50 degree fill, and the temporal reuse held that ray's direction for up to
+    // DI_M_CAP frames: grain on b30's sand, and a pixel come out of a moving shadow kept dark by its unseen history's
+    // count until it caught up)
+    if (pass.lights.y > 0)
+    {
+        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
+        if ((pass.lights.z & LIGHTS_REAL) != 0)
+            lit += sun_real(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
+        // (a level the lightmap lights: the suns' lightmap share less what a dynamic object blocks)
+        else if (receiver == 0)
+            lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
+    }
+    // (lit live: the visible sky's direct light, the sky map's, one sample a frame (a ray a sun's, above),
+    // SUN_FIRST where the pixel has no history: lt/e1.frag's sky_direct)
+    if ((pass.lights.z & LIGHTS_REAL) != 0)
+    {
+        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
+        lit += sky_direct(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
+    }
+    vec3 mean = vec3(0.0);
+    float count = 0.0;
+    if (pass.control.x > 1 && (pass.control.w & RESET) == 0 && reproject(p, n, words.w, q))
+    {
+        vec4 old = texelFetch(history_image, q, 0);
+        mean = old.rgb;
+        count = old.a;
+    }
+    count = min(count + 1.0, float(pass.control.x));
+    mean += (lit - mean) / count;
+    result = vec4(mean, count);
+    // (the guide: this frame's sample, before the count's mean)
+    if ((pass.control.w & GUIDES) != 0)
+        guide_direct = vec4(lit, 1.0);
+}
+
+#ifdef LT_DI_TRACE
+// the rays' kernel (lt/e1.frag's LT_DI_WAVE; the shading kernel's records, di_wave_defer): at a pixel with a surface,
+// the picks' light without a ray, each record's light through its ray (its origin the one kernel's, ray_origin at the
+// pixel; its owner, carrier, receiver and mask di_light's: MASK_SHADOW, every di_light's), then di_finish
+void main()
+{
+    ivec2 pixel = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    uvec4 words = texelFetch(inputs, pixel, 0);
+    result = vec4(0.0);
+    guide_direct = vec4(0.0);
+    if ((words.y & INPUT_PRESENT) != 0u)
+    {
+        vec3 n = unfold(unpackSnorm2x16(words.x));
+        vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
+        if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+            shaded = n;
+        vec3 p = pixel_point(pixel, words);
+        int receiver = int(words.w);
+        // (the pixel's as the shading kernel had them: the weapon's from the eye, the receiver's own point)
+        from_eye = first_person(words.w);
+        weapon_here(p, n);
+        receiver_here(p);
+        uvec4 head = texelFetch(wave_records, di_wave_at(pixel, 0), 0);
+        vec3 lit = uintBitsToFloat(head.xyz), origin = ray_origin(p, n);
+        int count = min(int(head.w), DI_WAVE_RECORDS);
+        for (int k = 0; k < count; k++)
+        {
+            uvec4 ray = texelFetch(wave_records, di_wave_at(pixel, 1 + 2 * k), 0);
+            uvec4 light = texelFetch(wave_records, di_wave_at(pixel, 2 + 2 * k), 0);
+            vec3 v = uintBitsToFloat(ray.xyz);
+            float t = length(v);
+            lit += uintBitsToFloat(light.xyz) * through_from(origin, v / t, t,
+                (ray.w & DI_WAVE_RECEIVER_NONE) != 0u ? -1 : receiver, light.w & DI_WAVE_NONE, ray.w & DI_WAVE_NONE,
+                MASK_SHADOW);
+        }
+        di_finish(pixel, p, n, shaded, words, receiver, lit);
+    }
+    imageStore(wave_out[0], pixel, result);
+    if ((pass.control.w & GUIDES) != 0)
+        imageStore(wave_out[1], pixel, guide_direct);
+}
+#else
+#ifdef LT_DI_SHADE
+// (the shading kernel's: main below calls it at its launch's pixel)
+void di_main(ivec2 pixel)
+{
+#else
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+#endif
     // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the level's
     // light sources' (the left part) one more, e1_di_reservoir_level.frag (LT_DI_LEVEL: its kind a constant, so the
     // dynamic lights' arrays and walk are not its registers and local memory: 128 registers and 144 bytes, not 168
@@ -1530,11 +1686,14 @@ void main()
     const bool reservoir = true;
 #else
     const bool reservoir = false;
+#ifndef LT_DI_SHADE
+    // (the shading kernel draws the main draw alone, never the grid: its rays not its code)
     if ((pass.control.w & DI_GRID) != 0)
     {
         result = di_grid_texel(pixel);
         return;
     }
+#endif
 #endif
     if ((pass.control.w & GRADIENT) != 0)
         pixel = lt_gradient_pixel_in(pixel, pass.history.y);
@@ -1571,7 +1730,6 @@ void main()
     // its neighbours reusing it): a pixel's history about 9 frames, not DI_M_CAP, and one pixel a 3x3 block at
     // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
     bool reuse = (pass.control.w & GRADIENT) == 0;
-    ivec2 q;
     if (reservoir)
     {
         // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
@@ -1636,8 +1794,12 @@ void main()
             if (r.row >= 0 && r.w > 0.0)
             {
                 vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
+#ifdef LT_DI_SHADE
+                picked = own && kept && (pass.control.w & VISIBILITY) != 0 ? di_wave_defer(f * r.w) : f * r.w;
+#else
                 picked = own ? f * r.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0)) :
                     f * r.w;
+#endif
             }
         }
         if (k == 0)
@@ -1659,42 +1821,29 @@ void main()
             lit += heroes;
         }
     }
-    // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
-    // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for
-    // a narrow sun, 8 for a wide fill, SUN_FIRST where the pixel has no history), so open ground has no noise at
-    // all. As one candidate among the level's light sources' it lit a pixel by one of the sun, the fill or a
-    // lamp, through one ray of a 50 degree fill, and the temporal reuse held that ray's direction for up to
-    // DI_M_CAP frames: grain on b30's sand, and a pixel come out of a moving shadow kept dark by its unseen history's
-    // count until it caught up)
-    if (pass.lights.y > 0)
-    {
-        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
-        if ((pass.lights.z & LIGHTS_REAL) != 0)
-            lit += sun_real(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
-        // (a level the lightmap lights: the suns' lightmap share less what a dynamic object blocks)
-        else if (receiver == 0)
-            lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
-    }
-    // (lit live: the visible sky's direct light, the sky map's, one sample a frame (a ray a sun's, above),
-    // SUN_FIRST where the pixel has no history: lt/e1.frag's sky_direct)
-    if ((pass.lights.z & LIGHTS_REAL) != 0)
-    {
-        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
-        lit += sky_direct(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
-    }
-    vec3 mean = vec3(0.0);
-    float count = 0.0;
-    if (pass.control.x > 1 && (pass.control.w & RESET) == 0 && reproject(p, n, words.w, q))
-    {
-        vec4 old = texelFetch(history_image, q, 0);
-        mean = old.rgb;
-        count = old.a;
-    }
-    count = min(count + 1.0, float(pass.control.x));
-    mean += (lit - mean) / count;
-    result = vec4(mean, count);
-    // (the guide: this frame's sample, before the count's mean)
-    if ((pass.control.w & GUIDES) != 0)
-        guide_direct = vec4(lit, 1.0);
+#ifdef LT_DI_SHADE
+    // (the picks' light without a ray and the records' count: the rays' kernel's)
+    imageStore(wave_records_out, di_wave_at(di_wave_pixel, 0), uvec4(floatBitsToUint(lit), uint(di_wave_count)));
+#else
+    di_finish(pixel, p, n, shaded, words, receiver, lit);
+#endif
 }
+#ifdef LT_DI_SHADE
+// the shading kernel (lt/e1.frag's LT_DI_WAVE): main's at its launch's pixel, its records written there
+// (di_wave_defer), the material guides' outputs (zeros: guides_write's, its materials the material pass's)
+void main()
+{
+    ivec2 pixel = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    di_wave_pixel = pixel;
+    guide_diffuse_albedo = guide_specular_albedo = guide_emission = vec4(0.0);
+    di_main(pixel);
+    if ((pass.control.w & GUIDES) != 0)
+    {
+        imageStore(wave_out[0], pixel, guide_diffuse_albedo);
+        imageStore(wave_out[1], pixel, guide_specular_albedo);
+        imageStore(wave_out[2], pixel, guide_emission);
+    }
+}
+#endif
+#endif
 #endif
