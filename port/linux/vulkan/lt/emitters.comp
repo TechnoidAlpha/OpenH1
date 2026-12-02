@@ -1,7 +1,7 @@
 #version 460
 
 // The level's emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, lt/light_tree.glsl's form) written on the
-// GPU where its inputs already are (rt_emitters_gpu): every triangle of the list's sources (the structure's instances
+// GPU where its inputs already are (rt_emitters_gpu_make): every triangle of the list's sources (the structure's instances
 // and the objects' keys' (mesh, owner) pairs, in the list's order) whose material emits on its source, its 16 words at
 // its place. The CPU works out each place from the meshes' material counts alone (rt_emitter_statics, made once a
 // mesh): a source's material's first place (its pair's base, the CPU list's counting sort's place at that source) plus
@@ -29,7 +29,7 @@ layout(set = 0, binding = 0, std430) buffer HitTable
     uint words[];
 } table;
 
-// rt_emitters_gpu's jobs: 8 words (the list's word, the sources' count, their triangles' count, the entries' count),
+// rt_emitters_gpu_make's jobs: 8 words (the list's word, the sources' count, their triangles' count, the entries' count),
 // then 32 words a source (its first triangle among all the sources', its triangles, its mesh, owner, slot, glow,
 // whether it is placed (the structure's: its corners in the world), its corners' word, its materials' word, its
 // positions' word, its ranks' word, its first pair, its pairs' count, 3 unused, its transform's 12 floats by row, 4

@@ -137,7 +137,7 @@ tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
 #define RT_EMITTER_LISTS 4
-/* (the list's entries made on the GPU, lt/emitters.comp: rt_emitters_gpu.
+/* (the list's entries made on the GPU, lt/emitters.comp: rt_emitters_gpu_make.
 Its kernel's sets in turn, the most groups a making dispatches (each
 invocation then takes every so manyth triangle), and a mesh's ranks that
 cannot be had (rt_emitter_statics)) */
@@ -402,7 +402,7 @@ static struct
 	uint32_t emitter_keys_version;
 	uint64_t meshes_serial;
 	uint32_t emitter_slot_count;
-	/* (the list's entries made on the GPU: rt_emitters_gpu) its kernel's
+	/* (the list's entries made on the GPU: rt_emitters_gpu_make) its kernel's
 	layout, pipeline layout, pipeline, pool and sets (each its last
 	submission); 1 where it cannot be had (HALO_RT_EMITTERS_CPU=1 asks for
 	the CPU's making, checking); the current list's jobs (kept while it is
