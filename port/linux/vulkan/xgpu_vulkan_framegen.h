@@ -16,8 +16,13 @@ over the same inputs; the inputs and the presenting are this file's.
   view is upscaled, again after the Panini pass), and the 3D view's depth,
   motion and camera at the upscale (the temporal technique's,
   display.temporal_aa: frame generation needs its motion). One window
-  alone (split screen's several: none generated), an SDR frame (display.hdr's
-  linear light: none yet).
+  alone (split screen's several: none generated). A display.hdr frame
+  (linear light) is generated from its encoding instead: the frame and the
+  frame before its HUD (taken again after the tone map) each through the
+  frame's last pass (HDR10's PQ: NVIDIA's DLSS-FG Programming Guide's
+  "HDR" wants the display-ready signal), the generated frame and the
+  encoded drawn one then presented as they are. Not scRGB's linear
+  output.
 - The presenting: the generated frame presented as soon as it is drawn,
   the drawn frame after it, half a drawn frame's interval later (a thread
   of its own waits for it: the render thread goes on with the next frame),
@@ -53,6 +58,8 @@ struct xgpu_vulkan_framegen_inputs
 	float view_to_clip[16], clip_to_view[16], clip_to_previous[16], previous_to_clip[16];
 	float near_plane, far_plane, field_of_view, aspect;
 	int reset;
+	/* the colour (and the frame before its HUD) HDR10's PQ, else SDR */
+	int hdr;
 };
 
 /* a technique's generator: its name (the log's); whether it can run here;
@@ -106,11 +113,18 @@ void xgpu_vulkan_framegen_view(const struct xgpu_vulkan_framegen_view *view);
 the HUD (the Panini pass): the target's image now, copied again */
 void xgpu_vulkan_framegen_view_redrawn(struct xgpu_vulkan_image *target);
 
+/* (display.hdr) an image through the frame's last pass, into the pass's
+own image (or the image itself where it changes nothing); NULL if it cannot
+be (xgpu_vulkan.c's frame_encoded) */
+typedef struct xgpu_vulkan_image *(*xgpu_vulkan_framegen_encode)(struct xgpu_vulkan_image *image);
 /* (render thread, the frame's end) the frame generated before image, the
 frame just drawn (recorded now, before its presenting), or NULL: none
 asked for, no view this frame (a menu, split screen), the generator
-failed. hdr: the frame is display.hdr's (none generated) */
-struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image *image, int hdr);
+failed. hdr: the frame is display.hdr's, generated from its encoding by
+encode; *drawn is then the encoded frame drawn, presented as it is (else
+image itself) */
+struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image *image, int hdr,
+	xgpu_vulkan_framegen_encode encode, struct xgpu_vulkan_image **drawn);
 /* (render thread) the generated frame presented, by the submission serial */
 void xgpu_vulkan_framegen_generated(uint64_t serial);
 

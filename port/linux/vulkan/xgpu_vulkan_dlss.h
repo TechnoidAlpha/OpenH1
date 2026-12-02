@@ -112,7 +112,8 @@ Resolution's) in their rectangle (corner, render size), the output (the
 generated frame, the frame's size and format); the camera, each matrix 16
 floats of row vectors (view to clip, clip to view, clip to the frame
 before's clip, back), its near and far planes, vertical field of view
-(radians) and aspect; the history begun again */
+(radians) and aspect; the history begun again; the frames HDR10's (PQ,
+display-ready: their last pass's encoding), else SDR's */
 struct openh1_dlss_fg_frame
 {
 	struct openh1_dlss_image color, hudless, depth, motion, output;
@@ -120,7 +121,7 @@ struct openh1_dlss_fg_frame
 	float motion_scale[2];
 	float view_to_clip[16], clip_to_view[16], clip_to_previous[16], previous_to_clip[16];
 	float near_plane, far_plane, field_of_view, aspect;
-	int reset;
+	int reset, hdr;
 };
 
 struct openh1_dlss

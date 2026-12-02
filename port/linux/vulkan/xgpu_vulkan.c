@@ -11157,12 +11157,17 @@ static void framegen_presented(void)
 /* the image shown in the window: letterboxed into a swapchain image
 (cleared black), then presented. 0 if nothing is presented: no surface (the
 app in the background, the window not back yet), a swapchain that cannot
-be made; the caller then submits the frame's work itself. later: the drawn
-frame after a generated one (display.frame_generation), its present left
-to the presenting thread, which makes it half a frame's interval after the
-generated one's (xgpu_vulkan_framegen.c) */
-static uint64_t present(struct xgpu_vulkan_image *image, int frame, int later)
+be made; the caller then submits the frame's work itself. how:
+PRESENT_LATER, the drawn frame after a generated one
+(display.frame_generation), its present left to the presenting thread,
+which makes it half a frame's interval after the generated one's
+(xgpu_vulkan_framegen.c); PRESENT_ENCODED, an image of the frame's last
+pass already (frame_encoded's), copied as it is */
+#define PRESENT_LATER 1
+#define PRESENT_ENCODED 2
+static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 {
+	int later = (how & PRESENT_LATER) != 0, encoded = (how & PRESENT_ENCODED) != 0;
 	int trace = host_load_trace_detail_enabled();
 	VkSemaphore acquired;
 	VkCommandBuffer commands;
@@ -11186,7 +11191,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int later)
 	window_changes();
 	/* (display.output_depth: a 16-bit frame wants a 10-bit swapchain, an
 	8-bit one the 8 bits it had; made again as that changes) */
-	if (image && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
+	if (image && !encoded && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
 	{
 		vk.deep_wanted = image->description.format == XGPU_VULKAN_FORMAT_RGBA16;
 		if (vk.swapchain)
@@ -11205,7 +11210,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int later)
 		if (!swapchain_make())
 			return 0;
 	}
-	if (image && vk.swapchain_turns && vk.rotate)
+	if (image && !encoded && vk.swapchain_turns && vk.rotate)
 	{
 		image = present_turned(image);
 		/* (none if it could not be turned: vk.rotate is let go of) */
@@ -11215,7 +11220,9 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int later)
 	which the blit below then copies 1:1) */
 	if (image)
 		present_rectangle(image, turns, &x, &y, &width, &height);
-	if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
+	if (encoded)
+		copied = 1;
+	else if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
 	{
 		struct xgpu_vulkan_image *frame_image = image;
 
@@ -12052,9 +12059,31 @@ static void frames_ahead_update(int present_window)
 frame generated before it first (recorded now), then it, held for the
 presenting thread (xgpu_vulkan_framegen.h); its submission's number, 0 if
 nothing was presented */
+/* (display.frame_generation of a display.hdr frame) image through the
+frame's last pass as present draws it (its encoding: HDR10's PQ, or an SDR
+display's curve; at the picture's size in the window), into the pass's
+own image, or image itself where the pass changes nothing; NULL where it
+cannot be: no swapchain yet, or scRGB's (linear light, not the
+display-ready signal NVIDIA's DLSS-FG Programming Guide's "HDR" asks for) */
+static struct xgpu_vulkan_image *frame_encoded(struct xgpu_vulkan_image *image)
+{
+	struct xgpu_vulkan_output output;
+	uint32_t x, y, width, height;
+	uint8_t format;
+
+	if (!image || !vk.swapchain || vk.swapchain_stale || vk.hdr_output == XGPU_HDR_OUTPUT_SCRGB)
+		return NULL;
+	present_rectangle(image, 0, &x, &y, &width, &height);
+	if (!width || !height)
+		return NULL;
+	if (!vk.encode || !present_output(image, width, height, &output, &format))
+		return image->description.width == width && image->description.height == height ? image : NULL;
+	return present_last(image, &output, format);
+}
+
 static uint64_t frame_present(struct xgpu_vulkan_image *image)
 {
-	struct xgpu_vulkan_image *generated = NULL;
+	struct xgpu_vulkan_image *generated = NULL, *drawn = image;
 	uint64_t serial, again;
 	int active = xgpu_vulkan_framegen_active();
 
@@ -12070,17 +12099,20 @@ static uint64_t frame_present(struct xgpu_vulkan_image *image)
 
 		xgpu_vulkan_hdr_frame(&frame);
 		generated = xgpu_vulkan_framegen_generate(image, frame.output != XGPU_HDR_OUTPUT_SDR ||
-			(image && xgpu_vulkan_image_description(image)->format == XGPU_VULKAN_FORMAT_RGBA16F));
+			(image && xgpu_vulkan_image_description(image)->format == XGPU_VULKAN_FORMAT_RGBA16F), frame_encoded,
+			&drawn);
 	}
 	else
-		(void)xgpu_vulkan_framegen_generate(NULL, 0);
+		(void)xgpu_vulkan_framegen_generate(NULL, 0, NULL, NULL);
 	if (!generated)
 		return present(image, 1, 0);
-	serial = present(generated, 1, 0);
+	/* (an HDR frame's: both encoded already, the generated one from the
+	encoded frames) */
+	serial = present(generated, 1, drawn != image ? PRESENT_ENCODED : 0);
 	if (!serial)
 		return 0;
 	xgpu_vulkan_framegen_generated(serial);
-	again = present(image, 0, 1);
+	again = present(drawn, 0, PRESENT_LATER | (drawn != image ? PRESENT_ENCODED : 0));
 	return again ? again : serial;
 }
 
@@ -12106,7 +12138,7 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	vk.frame_ending = vk.deferred;
 	serial = present_window ? frame_present(image) : 0;
 	if (!present_window)
-		(void)xgpu_vulkan_framegen_generate(NULL, 0);
+		(void)xgpu_vulkan_framegen_generate(NULL, 0, NULL, NULL);
 	if (!serial)
 		xgpu_vulkan_pacing_unshown();
 	/* (a swap interval of more than one, battery saver's: the frame

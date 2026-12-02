@@ -8112,6 +8112,10 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr,
 		frame.output == XGPU_HDR_OUTPUT_SDR ? XGPU_HDR_CAMERA_WHITE_NITS :
 		frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f));
+	/* (display.frame_generation: the frame before its HUD is the tone
+	mapped one, the HUD's light then drawn over it) */
+	if (color_image == target->image)
+		xgpu_vulkan_framegen_view_redrawn(target->image);
 	/* (the stream's targets again: the same, so that the pass goes on) */
 	targets_bind();
 }

@@ -2036,6 +2036,7 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	frame.field_of_view = inputs->field_of_view;
 	frame.aspect = inputs->aspect;
 	frame.reset = inputs->reset != 0;
+	frame.hdr = inputs->hdr != 0;
 	ok = dlss.calls->fg_evaluate(commands, dlss.fg_feature, &frame);
 	if (ok)
 	{

@@ -191,10 +191,19 @@ run); AMD FSR's frame generation is to come as another of the same generators (`
   colour, so the HUD is never warped), and the view's depth (reversed) and motion at the render's size with their
   rectangle, copied at the upscale. So it runs with `display.temporal_aa` on (its motion). The camera: the view's
   projection from its near and far planes and field of view, and the motion resolve's reprojection (clip to the
-  frame before's clip), the depth reversed as the depth buffer's; no jitter (the motion has none). Generated before
-  the frame's last pass (the gamma curve, the dither), which then goes over each frame alike. Not for split screen's
-  windows, `display.hdr`'s frames (the guide wants a display-ready picture; ours is linear light until the last
-  pass), battery saver's intervals or VR: their frames are presented as before, and the log says why once.
+  frame before's clip), the depth reversed as the depth buffer's; no jitter (the motion has none). An SDR frame is
+  generated before the frame's last pass (the gamma curve, the dither), which then goes over each frame alike.
+- **HDR.** The guide's "HDR" wants the display-ready signal, HDR10's PQ in RGB10A2 (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`)
+  recommended, never scRGB or scene-referred linear light; `DLSSG.ColorBuffersHDR` marks it. Our `display.hdr` back
+  buffer is linear light (RGBA16F) until the frame's last pass (`xgpu_vulkan_post_encode`: the PQ encoding), and the
+  view's tone map comes before the HUD. So an HDR frame is generated from its encoding: the frame before its HUD is
+  taken again after the tone map (the HUD's light is then all that differs), and both it and the frame drawn go
+  through the frame's last pass as the present draws it (`xgpu_vulkan.c`'s `frame_encoded`, at the picture's size)
+  into images of their own; the generated frame and the encoded drawn one are presented as they are. scRGB's output
+  (Windows' HDR swapchain where HDR10's is not offered) is linear light: none generated there, the log says so. An
+  `display.hdr` frame on an SDR display is generated from its SDR encoding the same way.
+- **Not generated:** split screen's windows, battery saver's intervals and VR: their frames are presented as before,
+  and the log says why once.
 - **Presenting** (`xgpu_vulkan.c`'s `frame_present`). The generated frame is presented as soon as it is drawn,
   through the usual present (its last pass, its letterbox). The drawn frame is recorded and submitted at once too,
   into a swapchain image of its own (the swapchain has one image more), and its present is left to a thread of
@@ -210,8 +219,8 @@ run); AMD FSR's frame generation is to come as another of the same generators (`
   no Reflex.
 - **Measured.** Every 5 seconds the log says the frames drawn and shown a second and how long after the generated
   frame the drawn one was presented. `HALO_FRAME_GENERATION_SHOTS=<folder>` writes the generated frame and the drawn
-  one after it as PPM every 300th generated frame (`HALO_FRAME_GENERATION_SHOT_EVERY`), four at most: the game's own
-  screenshots read the drawn frame.
+  one after it as PPM every 300th generated frame (`HALO_FRAME_GENERATION_SHOT_EVERY`), four at most (an HDR10
+  frame's PQ codes as they are, 10 bits): the game's own screenshots read the drawn frame.
 
 ## Milestone 4: Metal's motion and `"metalfx"` (macOS, iOS)
 

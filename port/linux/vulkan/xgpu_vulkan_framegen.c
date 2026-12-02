@@ -56,6 +56,8 @@ static struct
 	/* the view this frame: windows upscaled, and the one's copies */
 	int views;
 	struct xgpu_vulkan_image *depth, *motion, *hudless, *hudless_of, *output;
+	/* (display.hdr) the frame and the frame before its HUD encoded */
+	struct xgpu_vulkan_image *encoded, *encoded_hudless;
 	int32_t rectangle[4];
 	float near_plane, far_plane, field_of_view;
 	float reproject[4][4];
@@ -219,7 +221,8 @@ void xgpu_vulkan_framegen_start(const struct xgpu_vulkan_framegen_device *device
 
 static void framegen_images_free(void)
 {
-	struct xgpu_vulkan_image **images[] = { &framegen.depth, &framegen.motion, &framegen.hudless, &framegen.output };
+	struct xgpu_vulkan_image **images[] = { &framegen.depth, &framegen.motion, &framegen.hudless, &framegen.output,
+		&framegen.encoded, &framegen.encoded_hudless };
 	size_t index;
 
 	for (index = 0; index < sizeof(images) / sizeof(images[0]); index++)
@@ -511,13 +514,35 @@ static void framegen_shot_write(struct xgpu_vulkan_image *image, const char *fol
 	snprintf(path, sizeof(path), "%s/%s-%u.ppm", folder, name, framegen.shots);
 	if (xgpu_vulkan_read_pixels(image, 0, pixels, width * 4, 0) && (file = fopen(path, "wb")) != NULL)
 	{
-		fprintf(file, "P6\n%u %u\n255\n", width, height);
-		/* (BGRA rows: RGB) */
+		int ten = description->format == XGPU_VULKAN_FORMAT_RGB10A2;
+
+		/* (HDR10's PQ codes as they are, 10 bits: 16-bit PPM) */
+		fprintf(file, "P6\n%u %u\n%u\n", width, height, ten ? 1023u : 255u);
+		/* (BGRA rows: RGB; A2B10G10R10's words: red's 10 bits lowest) */
 		for (index = 0; index < width * height; index++)
 		{
-			unsigned char rgb[3] = { pixels[index * 4 + 2], pixels[index * 4 + 1], pixels[index * 4] };
+			if (ten)
+			{
+				uint32_t word = (uint32_t)pixels[index * 4] | (uint32_t)pixels[index * 4 + 1] << 8 |
+					(uint32_t)pixels[index * 4 + 2] << 16 | (uint32_t)pixels[index * 4 + 3] << 24;
+				unsigned char rgb[6];
+				int channel;
 
-			fwrite(rgb, 1, 3, file);
+				for (channel = 0; channel < 3; channel++)
+				{
+					uint32_t code = word >> (channel * 10) & 1023u;
+
+					rgb[channel * 2] = (unsigned char)(code >> 8);
+					rgb[channel * 2 + 1] = (unsigned char)code;
+				}
+				fwrite(rgb, 1, 6, file);
+			}
+			else
+			{
+				unsigned char rgb[3] = { pixels[index * 4 + 2], pixels[index * 4 + 1], pixels[index * 4] };
+
+				fwrite(rgb, 1, 3, file);
+			}
 		}
 		fclose(file);
 		host_logf(HOST_LOG_INFO, "vulkan: frame generation: wrote %s", path);
@@ -539,8 +564,10 @@ static void framegen_shot(struct xgpu_vulkan_image *drawn)
 	framegen.shots++;
 }
 
-struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image *image, int hdr)
+struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image *image, int hdr,
+	xgpu_vulkan_framegen_encode encode, struct xgpu_vulkan_image **drawn)
 {
+	struct xgpu_vulkan_image *color = image, *hudless = NULL;
 	int mode = (int)__atomic_load_n(&framegen.mode, __ATOMIC_ACQUIRE), views = framegen.views;
 	const struct xgpu_vulkan_image_description *description;
 	struct xgpu_vulkan_framegen_inputs inputs;
@@ -554,15 +581,36 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	}
 	if (!image)
 		reason = "no frame";
-	else if (hdr)
-		reason = "display.hdr's frames are not generated yet";
 	else if (views > 1)
 		reason = "split screen's windows are not generated";
 	else if (!views || !framegen.depth || !framegen.motion)
 		reason = "no 3D view upscaled this frame (display.temporal_aa off, or a menu)";
+	/* (the frame before its HUD only where it is this frame's back buffer's:
+	else none, the HUD then found by the generator itself) */
+	if (!reason)
+		hudless = framegen.hudless_of == image ? framegen.hudless : NULL;
+	/* (display.hdr: the frame and the frame before its HUD through the
+	frame's last pass, each copied out of the pass's own image) */
+	if (!reason && hdr)
+	{
+		struct xgpu_vulkan_image *encoded = encode ? encode(image) : NULL;
+
+		xgpu_vulkan_pass_owner("FRAME GENERATION");
+		if (encoded)
+			color = framegen.encoded = framegen_copy(encoded, framegen.encoded, 0);
+		if (encoded && hudless)
+		{
+			encoded = encode(hudless);
+			hudless = encoded ? (framegen.encoded_hudless = framegen_copy(encoded, framegen.encoded_hudless, 0)) :
+				NULL;
+		}
+		xgpu_vulkan_pass_owner(NULL);
+		if (!encoded || !color)
+			reason = "display.hdr's frame cannot be encoded for it (scRGB's output is not one it takes, HDR10's is)";
+	}
 	if (!reason)
 	{
-		description = xgpu_vulkan_image_description(image);
+		description = xgpu_vulkan_image_description(color);
 		memset(&inputs, 0, sizeof(inputs));
 		if (!framegen_camera(&inputs, (uint32_t)(framegen.rectangle[2] - framegen.rectangle[0]),
 			(uint32_t)(framegen.rectangle[3] - framegen.rectangle[1])))
@@ -585,10 +633,10 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 		return NULL;
 	}
 	framegen.said_reason = NULL;
-	inputs.color = image;
-	/* (the frame before its HUD only where it is this frame's back buffer's:
-	else none, the HUD then found by the generator itself) */
-	inputs.hudless = framegen.hudless_of == image ? framegen.hudless : NULL;
+	inputs.color = color;
+	inputs.hudless = hudless;
+	inputs.hdr = hdr && description->format == XGPU_VULKAN_FORMAT_RGB10A2 &&
+		xgpu_vulkan_image_format(color) == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 	inputs.depth = framegen.depth;
 	inputs.motion = framegen.motion;
 	memcpy(inputs.rectangle, framegen.rectangle, sizeof(inputs.rectangle));
@@ -608,11 +656,16 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 			framegen_generators[mode].name, description->width, description->height,
 			(int)(inputs.rectangle[2] - inputs.rectangle[0]), (int)(inputs.rectangle[3] - inputs.rectangle[1]),
 			inputs.hudless ? ", the frame before its HUD given" : ", no frame before its HUD");
+		if (hdr)
+			host_logf(HOST_LOG_INFO, "vulkan: frame generation: display.hdr's frame generated from its encoding (%s)",
+				inputs.hdr ? "HDR10's PQ" : "an SDR display's");
 		framegen.said_first = 1;
 	}
 	framegen.generated_last = 1;
 	framegen_report(1);
-	framegen_shot(image);
+	framegen_shot(color);
+	if (drawn)
+		*drawn = color;
 	return framegen.output;
 }
 

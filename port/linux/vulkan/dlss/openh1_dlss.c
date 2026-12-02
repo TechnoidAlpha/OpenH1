@@ -808,7 +808,8 @@ static int fg_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFar, frame->far_plane);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraFOV, frame->field_of_view);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraAspectRatio, frame->aspect);
-	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_ColorBuffersHDR, 0);
+	/* (HDR10's PQ frames, display-ready: the guide's "HDR") */
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_ColorBuffersHDR, frame->hdr ? 1 : 0);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_DepthInverted, 1);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_CameraMotionIncluded, 1);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_Reset, frame->reset ? 1 : 0);

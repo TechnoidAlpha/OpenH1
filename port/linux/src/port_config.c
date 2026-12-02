@@ -364,8 +364,9 @@ static const struct config_setting config_settings[] =
 		"Frame Generation (Vulkan, an RTX 40 or later, with the DLSS add-on).\n"
 		"It needs display.temporal_aa on (its motion). The game's own frames,\n"
 		"their input and their latency stay as they were, plus about half a\n"
-		"frame; best where the game already runs at 60 or more. Not in split\n"
-		"screen, with display.hdr, or in VR (docs/temporal-aa.md)." },
+		"frame; best where the game already runs at 60 or more. With\n"
+		"display.hdr too (HDR10). Not in split screen or VR\n"
+		"(docs/temporal-aa.md)." },
 	{ "display.temporal_aa_sharpness", _config_real, "0.8", "HALO_TEMPORAL_AA_SHARPNESS", _environment_value,
 		_platform_all,
 		"How much display.temporal_aa \"fsr\" or \"metalfx\" sharpens its\n"
