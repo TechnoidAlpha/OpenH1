@@ -642,6 +642,11 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		LT_RQ_KERNEL("e1_indirect_specular.frag", lt_indirect_specular_spirv),
 		LT_RQ_KERNEL("e1_indirect_cache.frag", lt_indirect_cache_spirv),
 		LT_RQ_KERNEL("e1_indirect_cache_atomic.frag", lt_indirect_cache_atomic_spirv),
+		/* (the same with the old samplers at their hits, HALO_LT_DI=old's: lt/di.glsl's di_hit_on, LT_HIT_OLD) */
+		LT_RQ_KERNEL("e1_indirect_grid_old.frag", lt_indirect_grid_old_spirv),
+		LT_RQ_KERNEL("e1_indirect_bounce_old.frag", lt_indirect_bounce_old_spirv),
+		LT_RQ_KERNEL("e1_indirect_specular_old.frag", lt_indirect_specular_old_spirv),
+		LT_RQ_KERNEL("e1_indirect_cache_old.frag", lt_indirect_cache_old_spirv),
 		/* (the grid and the reflections as raygen kernels: xgpu_vulkan_lt_indirect.c's indirect_launch) */
 		LT_RQ_KERNEL("e1_indirect_grid.rgen", lt_indirect_grid_raygen_spirv),
 		LT_RQ_KERNEL("e1_indirect_specular.rgen", lt_indirect_specular_raygen_spirv),
@@ -4213,6 +4218,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.start = start;
 	indirect_frame.previous_valid = lt.previous_valid;
 	indirect_frame.live = (params.lights[2] & LT_LIGHTS_REAL) != 0;
+	indirect_frame.hits_old = !(params.di[0] & LT_DI_ON);
 	indirect_frame.fold = lt_indirect_fold(mode);
 	/* (the surfaces' albedos the material pass drew at the lighting's
 	pixels: the reflections' lobes' strength read there, not traced again) */

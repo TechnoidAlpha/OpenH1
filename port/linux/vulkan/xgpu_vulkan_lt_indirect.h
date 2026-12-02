@@ -54,6 +54,10 @@ struct xgpu_vulkan_lt_indirect_frame
 	/* a level lit live (lt/e1.frag's LIGHTS_REAL): the cache warmed where it
 	starts again (INDIRECT_WARM passes) */
 	int live;
+	/* the hits lit by the old samplers, not the unified direct light (its
+	parameters' di[0] without LT_DI_ON: HALO_LT_DI=old, comparing): the
+	parts' LT_HIT_OLD kernels drawn (lt/di.glsl's di_hit_on) */
+	int hits_old;
 };
 
 /* the window's fog (lt/fog.glsl, the volumetric fog the light grid's
