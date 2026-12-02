@@ -607,7 +607,7 @@ static void world_rt_structure(void)
 			return;
 		}
 		world_rt_structure_render();
-		if (world_rt.bsps[bsp_index].render)
+		if (world_rt.structure)
 			return;
 	}
 	/* (its collision mesh, made before) */

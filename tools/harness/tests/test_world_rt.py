@@ -49,9 +49,10 @@ CONTROLS = [
     # debug.rt_render_geometry's render mesh made with the switch off
     ("\tif (world_rt.render_geometry)\n\t{\n\t\tif (world_rt.bsps[bsp_index].render)",
      "\tif (1)\n\t{\n\t\tif (world_rt.bsps[bsp_index].render)", "frame"),
-    # ... or in the same frame as the collision mesh (a load waits for it)
-    ("\tworld_rt.collision_count = count;\n",
-     "\tworld_rt.collision_count = count;\n\tif (world_rt.render_due)\n\t\tworld_rt_structure_render();\n", "render"),
+    # ... or not at the map's load (its first frame), the collision mesh made first
+    ("\t\tworld_rt_structure_render();\n\t\tif (world_rt.structure)\n\t\t\treturn;\n", "", "render"),
+    # ... or its collision mesh made beside it
+    ("\t\tif (world_rt.structure)\n\t\t\treturn;\n", "", "render"),
     # ... or its materials carried again by another BSP's mesh (the renderer has them)
     ("\t\tif (!memcmp(&world_rt.materials[index], &key, sizeof(key)))", "\t\tif (0)", "render"),
     # ... or its textures sent every frame, or not again as one loads
@@ -82,10 +83,6 @@ CONTROLS = [
     ("\t\t\tworld_rt.moves[moves].index = (unsigned int)index;\n", "\t\t\tworld_rt.moves[moves].index = 0;\n", "frame"),
     # the octahedral map's lower half not folded
     ("\tif (vector[2] < 0.0f)\n", "\tif (0)\n", "arithmetic"),
-    # ... or not made again for another BSP
-    ("\t\tworld_rt.render_due = 1;", "\t\tworld_rt.render_due = world_rt.next_mesh <= 2;", "render"),
-    # ... or its collision mesh kept beside it
-    ("\t\thalo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);", "", "render"),
     # a BSP switched back to made again (a10's start: 0, 7, 0)
     ("\tif (world_rt.bsps[bsp_index].collision)\n\t{", "\tif (0)\n\t{", "frame"),
     ("\t\tif (world_rt.bsps[bsp_index].render)\n", "\t\tif (0)\n", "render"),
