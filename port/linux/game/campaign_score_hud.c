@@ -8,7 +8,8 @@ only reads campaign_score.h and draws). Arcade style but quiet:
   SCORE_GROUP_TICKS of the last in the game's time, the events' own ticks)
   are one group, its points summed
   and its words the most notable event's ("+150 Triple Kill", not three
-  kills and a multi-kill), shown small just right of and below the
+  kills and a multi-kill; a teabag's "+69 Teabag" its own, which none
+  joins), shown small just right of and below the
   reticle (clear of it and of a weapon's own counter), for
   SCORE_POPUP_MILLISECONDS after it began to show or its last event, then
   faded; the player's own score under it. Each group waits its turn, the
@@ -140,6 +141,9 @@ static struct
 	struct campaign_score_hud_group groups[SCORE_GROUPS];
 	/* each group's rank (its words' event's), as a new event weighs in */
 	short ranks[SCORE_GROUPS];
+	/* a group of one event alone, which none joins (a teabag's: its 69 on
+	its own) */
+	boolean alone[SCORE_GROUPS];
 	/* and its last event's tick */
 	long ticks[SCORE_GROUPS];
 	short next;
@@ -268,6 +272,9 @@ static short score_event_words(
 	case _campaign_score_event_stick:
 		usnprintf(text, size, L"Stuck");
 		return 5;
+	case _campaign_score_event_teabag:
+		usnprintf(text, size, L"Teabag");
+		return 5;
 	case _campaign_score_event_headshot:
 		usnprintf(text, size, L"Headshot");
 		return 5;
@@ -325,16 +332,17 @@ static void score_group_add(
 	short rank,
 	wchar_t const *text,
 	long tick,
-	unsigned long now)
+	unsigned long now,
+	boolean alone)
 {
 	short index;
 	short newest = NONE;
 
-	for (index = 0; index < SCORE_GROUPS; index++)
+	for (index = 0; index < SCORE_GROUPS && !alone; index++)
 	{
 		struct campaign_score_hud_group *group = &score_hud.groups[index];
 
-		if (group->last_at && group->player == player && tick >= score_hud.ticks[index] &&
+		if (group->last_at && group->player == player && !score_hud.alone[index] && tick >= score_hud.ticks[index] &&
 			tick - score_hud.ticks[index] <= SCORE_GROUP_TICKS &&
 			(newest == NONE || group->last_at > score_hud.groups[newest].last_at))
 		{
@@ -367,6 +375,7 @@ static void score_group_add(
 	ustrncpy(score_hud.groups[index].text, text, NUMBEROF(score_hud.groups[index].text) - 1);
 	score_hud.ranks[index] = rank;
 	score_hud.ticks[index] = tick;
+	score_hud.alone[index] = alone;
 }
 
 /* debug.score_fill's made-up score: the players in the game, each with
@@ -434,7 +443,7 @@ static void score_fill_update(
 			long pick = (period + order++) % NUMBEROF(groups);
 
 			score_group_add((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index), groups[pick].points,
-				groups[pick].rank, groups[pick].text, game_time_get(), score_hud_now());
+				groups[pick].rank, groups[pick].text, game_time_get(), score_hud_now(), FALSE);
 		}
 	}
 }
@@ -464,7 +473,7 @@ static void score_poll(
 
 			if (rank > 0)
 				score_group_add(events[index].player, events[index].points, rank, text, events[index].tick,
-					score_hud_now());
+					score_hud_now(), events[index].kind == _campaign_score_event_teabag);
 		}
 		if (count < (long)NUMBEROF(events))
 			break;

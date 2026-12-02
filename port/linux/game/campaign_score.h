@@ -71,6 +71,9 @@ enum campaign_score_event_kind
 	/* a kill by a gunner or passenger (a player or an ally's AI) of the
 	vehicle a player drives: the driver's share; victim_class the kill's */
 	_campaign_score_event_driver_assist,
+	/* a crouch on the body of a player's kill soon after it (69 points,
+	exactly); victim_class the kill's */
+	_campaign_score_event_teabag,
 	NUMBER_OF_CAMPAIGN_SCORE_EVENT_KINDS
 };
 

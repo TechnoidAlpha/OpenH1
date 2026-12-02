@@ -26,6 +26,13 @@ kills, solo and co-op.
   melee's. A kill by a gunner or passenger of a vehicle a player drives (a
   player or an ally's AI) gives the driver an assist: half the kill's points
   (the table's, to the nearest), times the multiplier.
+- A player who kills an enemy biped and crouches on its body within the
+  multi-kill's window (CAMPAIGN_SCORE_MULTI_KILL_TICKS, 4 s, the scoring's
+  own "short time") gets the teabag's bonus, 69 points exactly (not
+  multiplied), once a body: crouched is the game's crouched stance (the
+  unit's base seat the crouch's, as the crouch button puts it), on foot; on the body is over it, the player's feet
+  within the body's own bounding radius of its middle across and up or down
+  (campaign_score_teabag_on).
 - Personal bests: campaign_scores.txt in the config folder, a line each of
   the level, the difficulty, the players and the team's best score.
 */
@@ -45,6 +52,7 @@ kills, solo and co-op.
 #include "scenario/scenario_definitions.h"
 #include "tag_files/tag_files.h"
 #include "units/units.h"
+#include "units/bipeds.h"
 #include "campaign_score.h"
 #include "demo.h"
 #include "network_campaign_score.h"
@@ -82,6 +90,8 @@ enum
 	CAMPAIGN_SCORE_MAX_TRACKED_UNITS = 4096,
 	CAMPAIGN_SCORE_MAX_DIED_PER_TICK = 256,
 	CAMPAIGN_SCORE_LEVEL_NAME_SIZE = 64,
+	/* the bodies a player's kills left, followed for the teabag's bonus */
+	CAMPAIGN_SCORE_TEABAG_BODIES = 4,
 };
 
 /* the damage categories (damage.c's, which it keeps to itself) */
@@ -169,6 +179,9 @@ static struct
 	/* a kill by a gunner or passenger of the vehicle a player drives: the
 	driver's, this percent of the kill's points (the table's), to the nearest */
 	short driver_assist_percent;
+	/* a crouch on the body of a kill, within the multi-kill's window: this,
+	exactly (not multiplied) */
+	short teabag;
 } const campaign_score_bonuses =
 {
 	15, 10, 25, 5, 10, 15,
@@ -178,6 +191,7 @@ static struct
 	1000, 500,
 	25, 50, 100,
 	50,
+	69,
 };
 
 /* each difficulty's multiplier: easy, normal, heroic, legendary */
@@ -192,6 +206,15 @@ struct campaign_score_timing
 	long last_kill_tick;
 	short multi_count;
 	short pad;
+};
+
+/* a body a player's kill left, for the teabag's bonus: the dead unit, the
+kill's tick and its class (NONE: none) */
+struct campaign_score_body
+{
+	long unit_index;
+	long tick;
+	long victim_class;
 };
 
 /* each encounter's tallies, kept with the checkpoint's copy: the points
@@ -269,6 +292,9 @@ static struct
 	long died_units[CAMPAIGN_SCORE_MAX_DIED_PER_TICK];
 	short died_count;
 	long encounter_indices[CAMPAIGN_SCORE_MAX_ENCOUNTERS];
+	/* the bodies each player's kills left, the newest last (a revert lets
+	them go: its units are another tick's) */
+	struct campaign_score_body bodies[CAMPAIGN_SCORE_MAX_PLAYERS][CAMPAIGN_SCORE_TEABAG_BODIES];
 	/* the last level's summary */
 	boolean summary_valid;
 	boolean summary_new_best;
@@ -1110,6 +1136,106 @@ static void campaign_score_encounters_update(
 
 /* ---------- public code */
 
+/* whether a player's feet (at) are on a body (its bounding sphere's middle
+and radius): over it, within its radius of its middle across, and up or
+down */
+static boolean campaign_score_teabag_on(
+	real_point3d const *at,
+	real_point3d const *middle,
+	real radius)
+{
+	real dx = at->x - middle->x;
+	real dy = at->y - middle->y;
+	real dz = at->z - middle->z;
+
+	return dx * dx + dy * dy <= radius * radius && dz <= radius && dz >= -radius;
+}
+
+/* a body a player's kill left, followed (the oldest let go of for it) */
+static void campaign_score_teabag_follow(
+	short slot,
+	long unit_index,
+	long tick,
+	long victim_class)
+{
+	struct campaign_score_body *bodies = campaign_score.bodies[slot];
+
+	csmemmove(&bodies[0], &bodies[1], sizeof(bodies[0]) * (CAMPAIGN_SCORE_TEABAG_BODIES - 1));
+	bodies[CAMPAIGN_SCORE_TEABAG_BODIES - 1].unit_index = unit_index;
+	bodies[CAMPAIGN_SCORE_TEABAG_BODIES - 1].tick = tick;
+	bodies[CAMPAIGN_SCORE_TEABAG_BODIES - 1].victim_class = victim_class;
+}
+
+/* a tick's look at each player's bodies: one crouched on, on foot, within the window, the teabag's bonus (once a body); one gone or
+past the window let go of */
+static void campaign_score_teabag_update(
+	void)
+{
+	long now = game_time_get();
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		short slot = campaign_score_slot(iterator.datum_index);
+		struct biped_datum *biped = player->unit_index != NONE ? biped_try_and_get(player->unit_index) : NULL;
+		boolean crouched = biped && !TEST_FLAG(biped->object.damage_flags, _object_dead_bit) &&
+			biped->object.parent_object_index == NONE && biped->unit.animation.base_seat_index == _unit_base_seat_crouch;
+		short index;
+
+		if (slot == NONE)
+			continue;
+		for (index = 0; index < CAMPAIGN_SCORE_TEABAG_BODIES; index++)
+		{
+			struct campaign_score_body *body = &campaign_score.bodies[slot][index];
+			struct object_datum *object;
+			real_point3d middle;
+			real radius;
+
+			if (body->unit_index == NONE)
+				continue;
+			object = object_try_and_get_and_verify_type(body->unit_index, _object_mask_unit);
+			if (!object || now < body->tick || now - body->tick > CAMPAIGN_SCORE_MULTI_KILL_TICKS)
+			{
+				body->unit_index = NONE;
+				continue;
+			}
+			if (!crouched)
+				continue;
+			object_get_bounding_sphere(body->unit_index, &middle, &radius);
+			if (campaign_score_teabag_on(&biped->object.position, &middle, radius))
+			{
+				struct campaign_score_event event;
+
+				event.player = slot;
+				event.kind = _campaign_score_event_teabag;
+				event.points = campaign_score_bonuses.teabag;
+				event.tick = now;
+				event.victim_class = body->victim_class;
+				campaign_score.state.players[slot].score += event.points;
+				campaign_score_add_events(&event, 1);
+				campaign_score.dirty[slot] = TRUE;
+				campaign_score_team_total();
+				body->unit_index = NONE;
+			}
+		}
+	}
+}
+
+static void campaign_score_teabag_forget(
+	void)
+{
+	short slot;
+	short index;
+
+	for (slot = 0; slot < CAMPAIGN_SCORE_MAX_PLAYERS; slot++)
+	{
+		for (index = 0; index < CAMPAIGN_SCORE_TEABAG_BODIES; index++)
+			campaign_score.bodies[slot][index].unit_index = NONE;
+	}
+}
+
 boolean campaign_score_enabled(
 	void)
 {
@@ -1208,6 +1334,7 @@ void campaign_score_new_map(
 	csmemset(&campaign_score.encounters, 0, sizeof(campaign_score.encounters));
 	csmemset(&campaign_score.encounters_checkpoint, 0, sizeof(campaign_score.encounters_checkpoint));
 	campaign_score.died_count = 0;
+	campaign_score_teabag_forget();
 	campaign_score_bests_read();
 	campaign_score.heard = FALSE;
 	campaign_score.level_over = FALSE;
@@ -1237,6 +1364,7 @@ void campaign_score_tick(
 	while (data_iterator_next(&iterator))
 		campaign_score_slot(iterator.datum_index);
 	campaign_score_encounters_update();
+	campaign_score_teabag_update();
 	now = game_time_get();
 	if (now - campaign_score.last_send_tick >= CAMPAIGN_SCORE_SEND_TICKS || now < campaign_score.last_send_tick)
 		campaign_score_send(FALSE);
@@ -1318,6 +1446,9 @@ void campaign_score_unit_killed(
 			unsuspecting, campaign_score.state.difficulty_multiplier, events, &event_count);
 		campaign_score_add_events(events, event_count);
 		campaign_score.dirty[killer_slot] = TRUE;
+		/* (a biped's body, for the teabag's bonus) */
+		if (unit->object.type == _object_type_biped)
+			campaign_score_teabag_follow(killer_slot, unit_index, game_time_get(), victim_class);
 	}
 	/* the driver's assist (the kill's alone: no streak or multi-kill) */
 	if (driver_slot != NONE && driver_slot != killer_slot)
@@ -1405,6 +1536,7 @@ void campaign_score_reverted(
 	campaign_score.encounters.tallies = campaign_score.encounters_checkpoint;
 	campaign_score.encounters.rescan = TRUE;
 	campaign_score.died_count = 0;
+	campaign_score_teabag_forget();
 	/* (the deaths and betrayals since stay counted, and every player's
 	streak ends: what was played since is played again) */
 	for (slot = 0; slot < CAMPAIGN_SCORE_MAX_PLAYERS; slot++)
