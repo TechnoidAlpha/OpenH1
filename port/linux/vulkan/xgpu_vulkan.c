@@ -56,6 +56,7 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan_post_shaders.h"
 #include "host.h"
 #include "host_load_trace.h"
+#include "host_render_stream.h"
 #include "../src/loading_presentation.h"
 #include "../src/loading_art.h"
 /* (the reference's xgpu_hdr_sdr_pixel: the screenshot key's pictures) */
@@ -11442,9 +11443,12 @@ PRESENT_LATER, the drawn frame after a generated one
 (display.frame_generation), its present left to the presenting thread,
 which makes it half a frame's interval after the generated one's
 (xgpu_vulkan_framegen.c); PRESENT_ENCODED, an image of the frame's last
-pass already (frame_encoded's), copied as it is */
+pass already (frame_encoded's), copied as it is; PRESENT_GENERATED, a
+generated frame, counted once presented (host_render_stream_frame_generated:
+the frames shown that the game did not draw, for its frame rates) */
 #define PRESENT_LATER 1
 #define PRESENT_ENCODED 2
+#define PRESENT_GENERATED 4
 static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 {
 	int later = (how & PRESENT_LATER) != 0, encoded = (how & PRESENT_ENCODED) != 0;
@@ -11662,6 +11666,8 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	if (trace)
 		host_load_trace("vulkan.queue_present.end", "result=%d", result);
 	host_load_trace("vulkan.present.return", "result=%d image=%d", result, image != NULL);
+	if ((how & PRESENT_GENERATED) && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+		host_render_stream_frame_generated();
 	if (result == VK_ERROR_SURFACE_LOST_KHR)
 		surface_lost("vkQueuePresentKHR");
 	else if (result == VK_ERROR_OUT_OF_DATE_KHR || (result == VK_SUBOPTIMAL_KHR && swapchain_changed()))
@@ -12388,7 +12394,7 @@ static uint64_t frame_present(struct xgpu_vulkan_image *image)
 		return present(image, 1, 0);
 	/* (an HDR frame's: both encoded already, the generated one from the
 	encoded frames) */
-	serial = present(generated, 1, drawn != image ? PRESENT_ENCODED : 0);
+	serial = present(generated, 1, PRESENT_GENERATED | (drawn != image ? PRESENT_ENCODED : 0));
 	if (!serial)
 		return 0;
 	xgpu_vulkan_framegen_generated(serial);

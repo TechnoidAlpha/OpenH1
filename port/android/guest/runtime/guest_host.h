@@ -162,6 +162,9 @@ int host_render_stream_open(unsigned int ring);
 void host_render_stream_submit(unsigned int flags);
 void host_render_stream_wait(unsigned int position);
 void host_render_stream_close(void);
+/* (display.frame_generation) the frames the host generated and presented
+between those the game drew, a running count modulo 2^32 */
+unsigned int host_render_stream_frames_generated(void);
 
 /* ---------- Android (android_imports.list) */
 

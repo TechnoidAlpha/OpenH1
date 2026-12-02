@@ -5,7 +5,10 @@ The performance overlay (display.perf_overlay, off by default): "simple" is
 the game's frame rate counter at the screen's bottom right, or the corner
 display.perf_overlay_corner names (main.c's
 main_framerate_render, which the Xbox version's display_framerate console
-variable drew); "detailed" adds cells above it with the times the port
+variable drew). With display.frame_generation presenting frames between
+those the game draws, the counter shows both: the frames drawn a second
+and the frames shown, the generated ones counted as the renderer presents
+them (perf_overlay_counter_text). "detailed" adds cells above it with the times the port
 already measures for Save Report (port/linux/src/report.c, perf_times.h):
 the frame's time, the 1% low, and a frame's milliseconds on the GPU (the
 backend's timestamps), on the renderer's thread, waiting for the display
@@ -60,6 +63,7 @@ extern struct data_array *object_header_data;
 extern struct data_array *effect_data;
 extern struct data_array *particle_data;
 unsigned long xgpu_backend_pipelines_defined(void);
+unsigned long xgpu_backend_frames_generated(void);
 #ifdef HALO_GUEST
 /* the host's last lines (port/android/guest/runtime/guest_host.h) */
 unsigned int host_log_recent(char *buffer, unsigned int size);
@@ -116,6 +120,26 @@ int perf_overlay_timings(
 		timings = config_boolean("debug.timings") != 0;
 	}
 	return timings;
+}
+
+unsigned long perf_overlay_frames_generated(
+	void)
+{
+	return xgpu_backend_frames_generated();
+}
+
+void perf_overlay_counter_text(
+	long drawn,
+	long shown,
+	char *text,
+	short size)
+{
+	if (size <= 0)
+		return;
+	if (shown > drawn)
+		snprintf(text, (size_t)size, "%ld drawn / %ld shown", drawn, shown);
+	else
+		snprintf(text, (size_t)size, "%ld", drawn);
 }
 
 boolean profile_port_timings(
