@@ -228,7 +228,11 @@ class Kept:
                     slot.close()
             with open(os.path.join(LOCKS, WANTED), "a"):
                 os.utime(os.path.join(LOCKS, WANTED))
+            # (gpu.lock let go while waiting for a slot: a slot's owner measuring waits for it alone
+            # (measure_alone), and a waiter holding it shared would never let it: the two waited on each other)
+            fcntl.flock(gpu, fcntl.LOCK_UN)
             time.sleep(0.5)
+            fcntl.flock(gpu, fcntl.LOCK_SH)
 
     def unlock(self):
         for f in self.locks[1:]:
