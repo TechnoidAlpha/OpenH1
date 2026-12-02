@@ -181,6 +181,9 @@ directions the table (hrtf_table) holds: every 15 degrees round from ahead
 to behind, at 40, 20 and 0 degrees below and above. Measured on an Xbox
 (see the HRTF's comment below) */
 #define HRTF_FRAMES 64
+/* (a run's line: its kept frames, its mix's, and room for the four-frame
+reads past the last, hrtf_run_held_sse) */
+#define HRTF_LINE (HRTF_FRAMES + MIX_CHUNK_FRAMES + 4)
 #define HRTF_NEAR 0.25f
 #define HRTF_BANDS 9
 #define HRTF_AZIMUTHS 13
@@ -2032,6 +2035,22 @@ static void hrtf_place_near(float right, float up, float ahead, float distance, 
 	parameters->delay[!mirrored] = 0.0f;
 }
 
+/* whether count floats are each +0, bit for bit (hrtf_run) */
+static BOOL hrtf_at_rest(const float *values, unsigned long count)
+{
+	unsigned long at;
+	uint32_t bits = 0;
+
+	for (at = 0; at < count; at++)
+	{
+		uint32_t value;
+
+		memcpy(&value, &values[at], sizeof(value));
+		bits |= value;
+	}
+	return bits == 0;
+}
+
 /* the frame delay frames before newest (at least 1: one frame each side of
 it is read; at most HRTF_FRAMES - 2), interpolated (Catmull-Rom) */
 static float hrtf_read(const float *newest, float delay)
@@ -2089,10 +2108,111 @@ static __m128 hrtf_flush4(__m128 value)
 	return _mm_andnot_ps(_mm_cmplt_ps(size, _mm_set1_ps(1.0e-20f)), value);
 }
 
+/* hrtf_run_sse's frames from from on, its parameters held (now, mix: no
+ramp left, each already the fixed point of its frame's add of nothing, so
+the same values every frame): first every frame's low passes and weighted
+sums into the lines, then the delays, the gains and the output four frames
+to a vector, an ear at a time, each lane the operations of the frame-at-a-
+time loop in its order (the same bits), and none of the weights' adds */
+static void hrtf_run_held_sse(const struct hrtf_parameters *now, float mix, float line[2][HRTF_LINE],
+	const __m128 c0[2], const __m128 c1[2], const __m128 c2[2], const __m128 c3[2], __m128 s0[2], __m128 s1[2],
+	const __m128 w[HRTF_BANDS], const float *direct, float *output, unsigned long from, unsigned long frames)
+{
+	unsigned long frame, whole[2];
+	__m128 t[2], gain = _mm_set1_ps(now->gain), mixed = _mm_set1_ps(mix);
+	__m128 pair0 = _mm_set1_ps(now->pair[0]), pair1 = _mm_set1_ps(now->pair[1]);
+	int half, ear;
+
+	for (frame = from; frame < frames; frame++)
+	{
+		__m128 vx = _mm_set1_ps(direct[frame]), low[2], heard;
+
+		for (half = 0; half < 2; half++)
+		{
+			__m128 y = _mm_add_ps(_mm_mul_ps(c0[half], vx), s0[half]);
+
+			s0[half] = hrtf_flush4(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(c1[half], vx), _mm_mul_ps(c2[half], y)), s1[half]));
+			s1[half] = hrtf_flush4(_mm_sub_ps(_mm_mul_ps(c0[half], vx), _mm_mul_ps(c3[half], y)));
+			low[half] = y;
+		}
+		heard = _mm_mul_ps(w[HRTF_BANDS - 1], vx);
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[0], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(0, 0, 0, 0))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[1], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(1, 1, 1, 1))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[2], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(2, 2, 2, 2))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[3], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(3, 3, 3, 3))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[4], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(0, 0, 0, 0))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[5], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(1, 1, 1, 1))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[6], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(2, 2, 2, 2))));
+		heard = _mm_add_ps(heard, _mm_mul_ps(w[7], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(3, 3, 3, 3))));
+		_mm_store_ss(&line[0][HRTF_FRAMES + frame], heard);
+		_mm_store_ss(&line[1][HRTF_FRAMES + frame], _mm_shuffle_ps(heard, heard, _MM_SHUFFLE(1, 1, 1, 1)));
+	}
+	for (ear = 0; ear < 2; ear++)
+	{
+		float delay = 1.0f + now->delay[ear];
+
+		whole[ear] = (unsigned long)delay;
+		t[ear] = _mm_set1_ps(delay - (float)whole[ear]);
+	}
+	for (frame = from; frame < frames; frame += 4)
+	{
+		/* (the last few frames: their lanes read the line's next frames,
+		written or not, and are not added) */
+		unsigned long count = frames - frame < 4 ? frames - frame : 4, lane;
+		__m128 sound[2], pairs[2];
+
+		for (ear = 0; ear < 2; ear++)
+		{
+			const float *at = line[ear] + HRTF_FRAMES + frame - whole[ear];
+			__m128 newer = _mm_loadu_ps(at + 1), x0 = _mm_loadu_ps(at), x1 = _mm_loadu_ps(at - 1), older = _mm_loadu_ps(at - 2);
+			__m128 inner = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.0f), _mm_sub_ps(x0, x1)), older), newer);
+			__m128 middle = _mm_add_ps(_mm_sub_ps(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(_mm_set1_ps(2.0f), newer),
+				_mm_mul_ps(_mm_set1_ps(5.0f), x0)), _mm_mul_ps(_mm_set1_ps(4.0f), x1)), older), _mm_mul_ps(t[ear], inner));
+
+			sound[ear] = _mm_add_ps(x0, _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), t[ear]),
+				_mm_add_ps(_mm_sub_ps(x1, newer), _mm_mul_ps(t[ear], middle))));
+			sound[ear] = _mm_mul_ps(_mm_mul_ps(sound[ear], gain), mixed);
+		}
+		/* (each frame's two ears side by side: frames 0 and 1, then 2 and 3) */
+		pairs[0] = _mm_unpacklo_ps(sound[0], sound[1]);
+		pairs[1] = _mm_unpackhi_ps(sound[0], sound[1]);
+		if (output_channels == 6)
+		{
+			for (lane = 0; lane < count; lane++)
+			{
+				float *front = output + (frame + lane) * 6, *back = front + 4;
+				__m128 ears = lane & 1 ? _mm_movehl_ps(pairs[lane >> 1], pairs[lane >> 1]) : pairs[lane >> 1];
+
+				_mm_storel_pi((__m64 *)front, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)front),
+					_mm_mul_ps(ears, pair0)));
+				_mm_storel_pi((__m64 *)back, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)back),
+					_mm_mul_ps(ears, pair1)));
+			}
+		}
+		else if (count == 4)
+		{
+			float *pair = output + frame * 2;
+
+			_mm_storeu_ps(pair, _mm_add_ps(_mm_loadu_ps(pair), pairs[0]));
+			_mm_storeu_ps(pair + 4, _mm_add_ps(_mm_loadu_ps(pair + 4), pairs[1]));
+		}
+		else
+		{
+			for (lane = 0; lane < count; lane++)
+			{
+				float *pair = output + (frame + lane) * 2;
+				__m128 ears = lane & 1 ? _mm_movehl_ps(pairs[lane >> 1], pairs[lane >> 1]) : pairs[lane >> 1];
+
+				_mm_storel_pi((__m64 *)pair, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)pair), ears));
+			}
+		}
+	}
+}
+
 /* hrtf_run's loop over its frames: the low passes four bands to a vector,
 the two ears' weighted sums two lanes of one; the delays, the gains and
 the output as the scalar loop has them */
-static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters *ramp_at, float line[2][HRTF_FRAMES + MIX_CHUNK_FRAMES],
+static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters *ramp_at, float line[2][HRTF_LINE],
 	float state[HRTF_BANDS - 1][2], const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
 	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
 {
@@ -2199,6 +2319,16 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 			now.pair[1] += ramp.pair[1];
 		}
 		mix = hrtf_mix_step(mix, ramp_mix, mix_end);
+		/* (held from here on: hrtf_run_held_sse, the frames left) */
+		if (frame >= ramp_frames && (ramp_mix == 0.0f || mix == mix_end))
+		{
+			frame++;
+			break;
+		}
+	}
+	if (frame < frames)
+	{
+		hrtf_run_held_sse(&now, mix, line, c0, c1, c2, c3, s0, s1, w, direct, output, frame, frames);
 	}
 	for (band = 0; band < HRTF_BANDS; band++)
 	{
@@ -2237,7 +2367,7 @@ static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES]
 	const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
 	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
 {
-	float line[2][HRTF_FRAMES + MIX_CHUNK_FRAMES];
+	float line[2][HRTF_LINE];
 	struct hrtf_parameters now = *current, ramp;
 	float state[HRTF_BANDS - 1][2];
 	float share = ramp_frames ? 1.0f / (float)ramp_frames : 0.0f;
@@ -2254,6 +2384,34 @@ static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES]
 	ramp.gain = (target->gain - now.gain) * share;
 	ramp.pair[0] = (target->pair[0] - now.pair[0]) * share;
 	ramp.pair[1] = (target->pair[1] - now.pair[1]) * share;
+	/* silence into filters at rest (a voice out of earshot, a bus's quiet
+	direction): every frame's low passes, sums and line stay +0 and add +0
+	to the output, so only the parameters move on, as the loop moves them,
+	until they hold (past the ramp, a frame's add of nothing their fixed
+	point) */
+	if (hrtf_at_rest(direct, frames) && hrtf_at_rest(&kept[0][0], 2 * HRTF_FRAMES) &&
+		hrtf_at_rest(&bands[0][0], 2 * (HRTF_BANDS - 1)))
+	{
+		for (frame = 0; frame < frames; frame++)
+		{
+			if (frame + 1 == ramp_frames)
+			{
+				memcpy(now.delay, target->delay, sizeof(now.delay));
+				memcpy(now.weights, target->weights, sizeof(now.weights));
+				now.gain = target->gain;
+				now.pair[0] = target->pair[0];
+				now.pair[1] = target->pair[1];
+				memset(&ramp, 0, sizeof(ramp));
+			}
+			else
+				hrtf_step(&now, &ramp);
+			if (frame >= ramp_frames)
+				break;
+		}
+		memcpy(now.decibels, target->decibels, sizeof(now.decibels));
+		*current = now;
+		return;
+	}
 	memcpy(state, bands, sizeof(state));
 #if defined(__SSE2__) && HRTF_BANDS == 9
 	if (hrtf_simd)
