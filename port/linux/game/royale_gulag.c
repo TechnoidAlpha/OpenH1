@@ -351,6 +351,11 @@ static struct
 	again 3 s later (HALO_ROYALE_GULAG_KILL_LOCAL: a test's way into the
 	gulag), 0 for never */
 	long debug_kill_ticks;
+	/* (debug) the match second the host kills its first local player and one
+	living player of another squad at once, so the two meet in the gulag
+	(HALO_ROYALE_GULAG_DUEL: a hand player's way to a fight where a death is
+	not a down first), 0 for never */
+	long debug_duel_ticks;
 } royale_gulag;
 
 static void royale_gulag_arm_fighters(void);
@@ -426,6 +431,8 @@ void royale_gulag_start(
 		char const *value = royale_test_setting("HALO_ROYALE_GULAG_KILL_LOCAL");
 
 		royale_gulag.debug_kill_ticks = value ? royale_seconds_to_ticks((real)atol(value)) : 0;
+		value = royale_test_setting("HALO_ROYALE_GULAG_DUEL");
+		royale_gulag.debug_duel_ticks = value ? royale_seconds_to_ticks((real)atol(value)) : 0;
 	}
 	csmemset(&royale_gulag.arena, 0, sizeof(royale_gulag.arena));
 	/* (no arena in the config, or an empty box: no gulag, deaths eliminate) */
@@ -580,6 +587,35 @@ void royale_gulag_tick(
 
 		if (unit_index != NONE)
 			unit_kill(unit_index);
+	}
+	/* (debug: the first local player and one living player of another squad
+	killed on the same tick) */
+	if (royale_gulag.debug_duel_ticks > 0 && royale_gulag_host() &&
+		royale_match_time() == royale_gulag.debug_duel_ticks)
+	{
+		long local_index = local_player_get_player_index(0);
+		long unit_index = royale_gulag_living_unit(local_index);
+
+		if (unit_index != NONE)
+		{
+			struct data_iterator iterator;
+			struct player_datum *player;
+
+			data_iterator_new(&iterator, player_data);
+			while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+			{
+				long other_unit = royale_gulag_living_unit(iterator.datum_index);
+
+				if (iterator.datum_index != local_index && other_unit != NONE &&
+					royale_player_state(iterator.datum_index) == ROYALE_PLAYER_ALIVE &&
+					royale_squad_of(iterator.datum_index) != royale_squad_of(local_index))
+				{
+					unit_kill(other_unit);
+					break;
+				}
+			}
+			unit_kill(unit_index);
+		}
 	}
 	if (royale_gulag_host())
 	{
