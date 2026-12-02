@@ -58,6 +58,7 @@ int host_render_stream_open(unsigned int ring);
 void host_render_stream_submit(unsigned int flags);
 void host_render_stream_wait(unsigned int position);
 void host_render_stream_close(void);
+unsigned int host_render_stream_frames_generated(void);
 
 void xgpu_stream_encode_close(void);
 #ifndef XGPU_STREAM_TEST
@@ -770,6 +771,11 @@ int xgpu_backend_frame_times(struct xgpu_backend_frame_times *times)
 		return 0;
 	times->gpu = load_acquire(&stream.ring->gpu_microseconds);
 	return 1;
+}
+
+unsigned long xgpu_backend_frames_generated(void)
+{
+	return stream.open ? host_render_stream_frames_generated() : 0;
 }
 
 unsigned long xgpu_backend_frame_number(void)

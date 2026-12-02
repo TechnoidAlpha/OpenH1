@@ -149,6 +149,10 @@ struct xgpu_backend_frame_times
 };
 
 int xgpu_backend_frame_times(struct xgpu_backend_frame_times *times);
+/* (display.frame_generation) the frames the backend generated and presented
+between those the game drew, a running count modulo 2^32 (0 where it
+generates none): the frames shown are the game's presented and these */
+unsigned long xgpu_backend_frames_generated(void);
 /* the number of the last frame handed to the backend (xgpu_backend_frame_end:
 the stream's frames_submitted; 0 none), and each recent frame's own GPU
 time by its number (NULL while the backend has no stream): the running

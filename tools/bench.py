@@ -120,8 +120,11 @@ def percentile(sorted_values, fraction):
 
 
 def read_frame_log(text: str, start: float, end: float) -> dict:
-    """debug.frame_log's frames from start to end seconds of the scenario: the summary (milliseconds)"""
+    """debug.frame_log's frames from start to end seconds of the scenario: the summary (milliseconds). Format 3's
+    lines and format 4's (a last column more: the frames display.frame_generation generated and presented since the
+    frame before; "shown_fps" then counts them with the drawn frames, when there are any)"""
     frames, gpu, render, waited, cpu = [], [], [], [], []
+    generated = 0
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
@@ -138,6 +141,8 @@ def read_frame_log(text: str, start: float, end: float) -> dict:
         waited.append(int(fields[4]) / 1000.0)
         if int(fields[5]) >= 0:
             cpu.append(int(fields[5]) / 1000.0)
+        if len(fields) >= 8:
+            generated += int(fields[7])
     if not frames:
         raise RuntimeError("the frame log has no frames of the scenario")
     ordered = sorted(frames)
@@ -157,6 +162,8 @@ def read_frame_log(text: str, start: float, end: float) -> dict:
                   "fps": 1000.0 / mean(frames)},
         "gpu": spread(gpu) if gpu else None, "render": spread(render), "waited": spread(waited),
         "game_cpu": spread(cpu) if cpu else None,
+        "generated": generated,
+        "shown_fps": (len(frames) + generated) / (sum(frames) / 1000.0) if generated else None,
     }
 
 
@@ -362,6 +369,8 @@ def report(results, arguments) -> str:
         lines.append(f"  {'':<22}{'mean':>10}{'p50':>10}{'p95':>10}{'p99':>10}{'1% low':>10}")
         lines.append(row("frame", [frame["mean"], frame["p50"], frame["p95"], frame["p99"], frame["low_1"]]))
         lines.append(f"  {'':<22}{frame['fps']:>10.1f}{'':>30}{frame['low_1_fps']:>10.1f}  fps")
+        if result.get("shown_fps"):
+            lines.append(f"  {'shown (frame gen)':<22}{result['shown_fps']:>10.1f}{'':>40}  fps")
         for name, key in (("GPU", "gpu"), ("game thread CPU", "game_cpu"), ("render thread busy", "render"),
                           ("game waits", "waited")):
             if result.get(key):

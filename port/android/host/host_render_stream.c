@@ -2684,6 +2684,20 @@ void host_render_stream_gpu_time(uint64_t nanoseconds)
 	__atomic_store_n(&ring->gpu_measured, 1u, __ATOMIC_RELEASE);
 }
 
+/* (display.frame_generation) the frames generated presented: a running
+count, read by the guest at any time */
+static uint32_t frames_generated;
+
+void host_render_stream_frame_generated(void)
+{
+	__atomic_add_fetch(&frames_generated, 1u, __ATOMIC_RELEASE);
+}
+
+unsigned int host_render_stream_frames_generated(void)
+{
+	return __atomic_load_n(&frames_generated, __ATOMIC_ACQUIRE);
+}
+
 uint32_t host_render_stream_frame_playing(void)
 {
 	return render.submitted_at_open + (render.frames_played - render.played_at_open) + 1;

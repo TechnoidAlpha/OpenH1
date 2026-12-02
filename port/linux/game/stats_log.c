@@ -9,7 +9,9 @@ running and what the frame rate was, without reading numbers off a screen.
 Nothing is sent anywhere and nothing is drawn: it is the port's log (logcat
 on Android). The renderer's text is the driver's own (glGetString, in
 d3d8_gl.c's gl_initialize) and the mode is the game engine's, as the
-scoreboard names it.
+scoreboard names it. With display.frame_generation presenting frames
+between those the game draws, the line ends with the frames shown a second
+too (shown=, the drawn and the generated: fps= stays the game's own).
 */
 
 #include "cseries.h"
@@ -29,6 +31,9 @@ unsigned long config_changes(void);
 void platform_log(const char *format, ...);
 /* the engine's clock (source/cseries/cseries_windows.c) */
 unsigned long system_milliseconds(void);
+/* (display.frame_generation) the frames generated presented, a running count
+modulo 2^32 (port/linux/src/xgpu_stream_encode.c) */
+unsigned long xgpu_backend_frames_generated(void);
 
 /* the window a line covers: a second of frames */
 #define STATS_LOG_MILLISECONDS 1000
@@ -101,8 +106,11 @@ void stats_log_tick(void)
 {
 	static unsigned long window_start;
 	static unsigned long frames;
+	static unsigned long generated_start;
 	unsigned long now;
 	unsigned long elapsed;
+	unsigned long generated;
+	char shown[32] = "";
 	rectangle2d bounds;
 
 	if (!stats_log_enabled())
@@ -116,15 +124,21 @@ void stats_log_tick(void)
 	if (!window_start)
 	{
 		window_start = now;
+		generated_start = xgpu_backend_frames_generated();
 		return;
 	}
 	elapsed = now - window_start;
 	if (elapsed < STATS_LOG_MILLISECONDS)
 		return;
 	bounds = render.camera.window_bounds;
-	platform_log("STATS fps=%.1f mode=%s map=%s gpu=\"%s\" res=%dx%d",
+	generated = xgpu_backend_frames_generated();
+	if ((generated - generated_start) & 0xFFFFFFFFul)
+		snprintf(shown, sizeof(shown), " shown=%.1f",
+			stats_log_fps(elapsed, frames + ((generated - generated_start) & 0xFFFFFFFFul)));
+	platform_log("STATS fps=%.1f mode=%s map=%s gpu=\"%s\" res=%dx%d%s",
 		stats_log_fps(elapsed, frames), stats_log_mode(), stats_log_map(),
-		stats_log_renderer, (int)(bounds.x1 - bounds.x0), (int)(bounds.y1 - bounds.y0));
+		stats_log_renderer, (int)(bounds.x1 - bounds.x0), (int)(bounds.y1 - bounds.y0), shown);
 	window_start = now;
+	generated_start = generated;
 	frames = 0;
 }

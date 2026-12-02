@@ -3694,8 +3694,12 @@ void main_framerate_render(
 			long frame_rate;
 			rectangle2d bounds;
 			/* room for three digits under C99 snprintf, which (unlike MSVC's
-			_snprintf) keeps a byte of the count for the terminator */
-			char frame_rate_string[8];
+			_snprintf) keeps a byte of the count for the terminator; port:
+			and for display.frame_generation's "999 drawn / 999 shown" */
+			char frame_rate_string[32];
+			/* port: the frames shown a second (display.frame_generation's
+			generated ones too), 0 where none are generated */
+			long shown_rate;
 
 			bounds = render.camera.window_bounds;
 			/* The native ports draw at the display's refresh rate, up to
@@ -3707,7 +3711,18 @@ void main_framerate_render(
 				static real window_seconds = 0.0f;
 				static long window_frames = 0;
 				static long average_frame_rate = 0;
+				/* port: display.frame_generation's frames presented between
+				the game's (perf_overlay_frames_generated's count at the
+				window's start), and the frames shown a second with them */
+				static unsigned long window_generated = 0;
+				static boolean window_generated_known = FALSE;
+				static long average_shown_rate = 0;
 
+				if (!window_generated_known)
+				{
+					window_generated = perf_overlay_frames_generated();
+					window_generated_known = TRUE;
+				}
 				if (main_globals.frame_start_milliseconds != counted_frame_start)
 				{
 					counted_frame_start = main_globals.frame_start_milliseconds;
@@ -3715,22 +3730,27 @@ void main_framerate_render(
 					window_frames++;
 					if (window_seconds >= 0.5f)
 					{
+						unsigned long generated = perf_overlay_frames_generated();
+						unsigned long shown_generated = (generated - window_generated) & 0xFFFFFFFFul;
+
 						average_frame_rate = fast_ftol(window_frames / window_seconds);
+						average_shown_rate = shown_generated ?
+							fast_ftol((window_frames + (real)shown_generated) / window_seconds) : 0;
+						window_generated = generated;
 						window_seconds = 0.0f;
 						window_frames = 0;
 					}
 				}
 				frame_rate = PIN(average_frame_rate, 0, 999);
+				shown_rate = PIN(average_shown_rate, 0, 999);
 				(void)frame_seconds;
 				(void)frame_rate_real;
 			}
 
-			_snprintf(
-				frame_rate_string,
-				NUMBEROF(frame_rate_string) - 1,
-				"%d",
-				(short)frame_rate);
-			frame_rate_string[NUMBEROF(frame_rate_string) - 1] = 0;
+			/* port: "%d" as the console's, or with frame generation the
+			frames drawn and shown (perf_overlay_counter_text) */
+			perf_overlay_counter_text(frame_rate, shown_rate, frame_rate_string,
+				(short)NUMBEROF(frame_rate_string));
 			/* port: in the setting's corner (perf_overlay_place_corner;
 			bottom right, x1 - 50 and y1 - 50, as the console's) */
 			{
@@ -3745,6 +3765,20 @@ void main_framerate_render(
 			draw_string_set_color(
 				(short)frame_rate >= 30 ? global_real_argb_green : global_real_argb_red);
 			draw_string_set_font(font_tag_index);
+			/* port: a right corner's longer text (frame generation's) ends
+			where three digits would, inside the view */
+			if (shown_rate > frame_rate &&
+				(corner == _perf_overlay_bottom_right || corner == _perf_overlay_top_right))
+			{
+				rectangle2d wide = bounds, text, cursor;
+				short digits_width;
+
+				wide.x1 = 0x3FFF;
+				draw_string_compute_bounds(&wide, "000", &text, &cursor);
+				digits_width = (short)(text.x1 - text.x0);
+				draw_string_compute_bounds(&wide, frame_rate_string, &text, &cursor);
+				bounds.x0 = (short)(bounds.x0 - ((text.x1 - text.x0) - digits_width));
+			}
 			rasterizer_draw_string(&bounds, NULL, NULL, 0, frame_rate_string);
 
 			/* port: "detailed": the frame's times in cells beside the

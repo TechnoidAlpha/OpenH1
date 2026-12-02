@@ -404,6 +404,13 @@ recording's, whose memory after the pipelines' states may be no table) */
 uint32_t host_render_stream_frame_playing(void);
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds);
 void host_render_stream_gpu_frames(int on);
+/* (display.frame_generation) a frame the backend generated presented
+(render thread, or its presenting thread), and the guest's read of the
+running count of them, modulo 2^32 (guest_host.h's import): the frames
+shown that the game did not draw, for its frame rates (the performance
+overlay, display.stats_log, debug.frame_log) */
+void host_render_stream_frame_generated(void);
+unsigned int host_render_stream_frames_generated(void);
 
 /* ---------- pacing by the display (frame_pacing.h)
 
