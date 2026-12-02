@@ -64,6 +64,10 @@ static struct
 	int emitter_version_seen[4];
 	uint32_t demoted[LT_DEMOTED][2];
 	uint32_t demoted_count;
+	/* (each window's next list the first of a map: compared with none, its
+	lights all new, none demoted: a list of the map before holds the same
+	ids, a sun's its sky's index, with that map's values) */
+	int fresh[4];
 	/* (a window's list before this one, for the comparison) */
 	struct xgpu_stream_lt_light last[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
 	uint16_t slots[LT_SLOTS];
@@ -244,8 +248,12 @@ int xgpu_vulkan_lt_light_still(int window, int index)
 
 void xgpu_vulkan_lt_lights_forget(void)
 {
+	int window;
+
 	memset(lt_lights.demoted, 0, sizeof(lt_lights.demoted));
 	lt_lights.demoted_count = 0;
+	for (window = 0; window < 4; window++)
+		lt_lights.fresh[window] = 1;
 }
 
 void xgpu_vulkan_lt_lights_receive(void *context, const struct xgpu_stream_lt_lights *record)
@@ -284,7 +292,7 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		into their set) */
 		const struct xgpu_stream_lt_light *in = lights;
 		uint32_t index;
-		int kept = 0, last_count = lt_lights.counts[window];
+		int kept = 0, last_count = lt_lights.fresh[window] ? 0 : lt_lights.counts[window];
 
 		/* (the list before, for its changes: lt_changes_make) */
 		if (last_count)
@@ -318,6 +326,7 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		lt_lights.counts[window] = kept;
 		lt_lights.lamp_counts[window] = lamps;
 		lt_changes_make(window, last_count);
+		lt_lights.fresh[window] = 0;
 	}
 	lt_lights.frames[window] = record->frame;
 	lt_lights.last_window = window;
