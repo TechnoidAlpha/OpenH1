@@ -147,10 +147,11 @@ tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 #define RT_GLOW_COPY (XGPU_WORLD_RT_GLOWS * XGPU_WORLD_RT_GLOW_WORDS)
 #define RT_HIT_GLOWS (RT_HIT_EMITTER_SLOTS + RT_SCENES * RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS)
 /* (then the scene's records, lt/scene_records.glsl's: each built instance's (a copy
-for each scene) and each texture slot's; ~/dev/rt2-scene-records.md) */
+for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md) */
 #define RT_HIT_SCENE (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
 _Static_assert(RT_HIT_SCENE == SCENE_RECORDS_AT && RT_SCENES == SCENE_COPIES &&
-	XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS,
+	XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
+	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES,
 	"lt/scene_records.glsl's layout is the hit table's");
 #define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS)
 /* (the emitters' lists made in turn: one is made again only once the GPU

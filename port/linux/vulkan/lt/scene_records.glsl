@@ -18,6 +18,7 @@
 // New here, after the glows (RT_HIT_GLOWS' copies) and before the meshes' data (RT_HIT_DATA):
 //   SCENE_INSTANCE  per built instance of each scene copy (RT_SCENES of them, as the colours are)
 //   SCENE_TEXTURE   per texture slot (one copy: they change only as a map loads)
+//   SCENE_MESH      per mesh id (one copy, written as the mesh is made)
 // Host-side alone (C): the light classes and the frame's change record (xgpu_vulkan_lt_lights.h's readers).
 
 #ifndef SCENE_RECORDS_GLSL
@@ -50,7 +51,8 @@
 #define SCENE_INSTANCE_OBJECT 12u
 // word 13: its flags (SCENE_INSTANCE_*_BIT)
 #define SCENE_INSTANCE_FLAGS 13u
-// word 14: its BSP cluster (gpu-feed lane; 0xFFFFFFFF not known)
+// word 14: its BSP cluster, an object's root's (gpu-feed lane; 0xFFFFFFFF not known; the structure's are per
+// triangle: SCENE_MESH_CLUSTERS)
 #define SCENE_INSTANCE_CLUSTER 14u
 // word 15: reserved
 #define SCENE_INSTANCE_RESERVED 15u
@@ -81,8 +83,22 @@
 // word 1: reserved (bindless lane)
 #define SCENE_TEXTURE_RESERVED 1u
 
+// ---------- SCENE_MESH: one a mesh id (xgpu_stream.h's XGPU_STREAM_WORLD_AO_MESHES, 4096), 4 words at
+// SCENE_MESH_AT + mesh * SCENE_MESH_WORDS, beside the mesh's own 4-word record (RT_HIT_MESH), one copy (written as
+// the mesh is made)
+#define SCENE_MESHES 4096u
+#define SCENE_MESH_WORDS 4u
+#define SCENE_MESH_AT (SCENE_TEXTURE_AT + SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS)
+// word 0: the word of its triangles' BSP clusters in the hit table's data, 16 bits a triangle, two to a word (the
+// first low, as the triangles' materials), 0xFFFF unknown; 0 none (gpu-feed lane: the structure is one instance
+// spanning every cluster)
+#define SCENE_MESH_CLUSTERS 0u
+// words 1-3: reserved
+#define SCENE_MESH_RESERVED 1u
+
 // the words the new records take (xgpu_vulkan_rt.c's RT_HIT_DATA after them)
-#define SCENE_RECORDS_WORDS (SCENE_COPIES * SCENE_INSTANCE_COPY + SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS)
+#define SCENE_RECORDS_WORDS (SCENE_COPIES * SCENE_INSTANCE_COPY + SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS + \
+    SCENE_MESHES * SCENE_MESH_WORDS)
 
 // ---------- a light's class and changes (engine-still lane): the light list's records' flags
 // (xgpu_stream.h's struct xgpu_stream_lt_light.flags; lt_lights.h's game copy)
