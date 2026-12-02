@@ -256,6 +256,20 @@ begun (XGPU_WORLD_AO_PREPASS_BEGIN), and ended (_END, pass), nonzero where
 it is played again (0: drawn as the pre-pass's alone, the surfaces to be
 walked again) */
 int xgpu_backend_world_ao_walk(int phase, xgpu_target target, const struct xgpu_world_ao_pass *pass);
+/* the ray-traced lighting's compose (the backend's material pass, M3): the
+structure's passes it lights (xgpu_stream.h's XGPU_WORLD_RT_PASS_*, the draw
+uniforms' material[1]) are left out of the window it composed, so the game
+need not send them. lit: the pre-pass about to begin (or begun) is one the
+compose lights (the light pass on, its material draws in the twins' place:
+the backend's material.replaces); told before its BEGIN. Then, as the
+backend decides it: a structure pass's draw into color left out of the
+walk (the pre-pass's: a lightmap draw whose material draw is drawn in its
+place, never played again as the surfaces'), or after it (the window's
+owner the compose: the backend's material.owned, kept until another
+colour is drawn into) */
+void xgpu_backend_compose_lit(int lit);
+int xgpu_backend_compose_walk_leaves_out(xgpu_target color);
+int xgpu_backend_compose_leaves_out(xgpu_target color);
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): a window's objects
 begun or ended (XGPU_MOTION_OBJECTS_BEGIN, _END), and the window's motion
 resolved (_RESOLVE, pass) */
