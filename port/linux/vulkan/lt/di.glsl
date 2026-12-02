@@ -1586,8 +1586,15 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
             continue;
         // (a term of the hit's one shadow ray, the caller's one_begin and one_end (lt/indirect.glsl's hit_layers). The
         // lines after it are never reached, but kept: lt/indirect.glsl's hit_layers says why)
+#ifdef LT_PART_STORE
+        // (the light store's samples: the level's light sources' term marked, its direct layer's, lt/e1.frag's one_tag)
+        one_tag = k == 0 ? 1 : 0;
+#endif
         one_add(k >= 2 ? f / density : f * w, di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner,
             di_ray_carrier, di_ray_mask, k == 0 ? 0 : 1, random(h));
+#ifdef LT_PART_STORE
+        one_tag = 0;
+#endif
         continue;
         vec3 seen = di_through();
         vec3 add = k >= 2 ? f * seen / density : f * seen * w;

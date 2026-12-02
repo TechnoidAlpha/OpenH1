@@ -51,14 +51,16 @@ void store_main(ivec2 texel)
     uint t = (floatBitsToUint(pass.indirect[3].x) + k) % texels;
     if (mode == STORE_CLEAR)
     {
-        store.texels[2u * t] = store.texels[2u * t + 1u] = vec4(0.0);
+        for (uint q = 0u; q < STORE_TEXEL_QUADS; q++)
+            store.texels[STORE_TEXEL_QUADS * t + q] = vec4(0.0);
         return;
     }
     if (mode == STORE_KEEP || mode == STORE_PUT)
     {
-        uint from = mode == STORE_KEEP ? 0u : 2u * texels, to = mode == STORE_KEEP ? 2u * texels : 0u;
-        store.texels[to + 2u * t] = store.texels[from + 2u * t];
-        store.texels[to + 2u * t + 1u] = store.texels[from + 2u * t + 1u];
+        uint from = mode == STORE_KEEP ? 0u : STORE_TEXEL_QUADS * texels, to = mode == STORE_KEEP ?
+            STORE_TEXEL_QUADS * texels : 0u;
+        for (uint q = 0u; q < STORE_TEXEL_QUADS; q++)
+            store.texels[to + STORE_TEXEL_QUADS * t + q] = store.texels[from + STORE_TEXEL_QUADS * t + q];
         return;
     }
     // (the texel's triangle: the last whose first texel is at most t, the table's words in order)
@@ -95,7 +97,7 @@ void store_main(ivec2 texel)
             uintBitsToFloat(table.words[positions + 3u * v + 2u]));
         normal[c] = unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
     }
-    vec4 sums = store.texels[2u * t], more = store.texels[2u * t + 1u];
+    vec4 sums = store.texels[STORE_TEXEL_QUADS * t], more = store.texels[STORE_TEXEL_QUADS * t + 1u];
     // (the texel's own sequence: its samples' count, so each sample is the next of its strata however rarely its
     // turn comes)
     strata_frame = sums.w;
@@ -142,6 +144,9 @@ void store_main(ivec2 texel)
     here.owner = 0;
     vec3 dynamic, narrow;
     vec3 value = hit_layers(here, pixel, 0.0, h, dynamic, narrow) + narrow;
+    // (the direct layer: the level's light sources' share of that one estimate, and its direction (lt/e1.frag's
+    // one_level): unbiased for their light alone, as the one estimate is for the sum)
+    vec3 level = one_level, level_d = one_level_d;
     hit_kinds = HIT_ALL;
     // (the gather: one cosine ray about the shaded normal; one under the flat triangle meets that triangle itself)
     vec3 d = cosine_direction(shaded, stratified(pixel, 3.0));
@@ -166,10 +171,13 @@ void store_main(ivec2 texel)
     one_mask_keep = 0xFFFFFFFFu;
     store_lift = -1.0;
     strata_frame = -1.0;
-    if (any(isnan(value)) || any(isinf(value)))
+    if (any(isnan(value)) || any(isinf(value)) || any(isnan(level)) || any(isinf(level)) || any(isnan(level_d)) ||
+        any(isinf(level_d)))
         return;
     float lum = luminance_of(value);
-    store.texels[2u * t] = sums + vec4(value, 1.0);
-    store.texels[2u * t + 1u] = more + vec4(lum * lum, back ? 1.0 : 0.0, 0.0, 0.0);
+    store.texels[STORE_TEXEL_QUADS * t] = sums + vec4(value, 1.0);
+    store.texels[STORE_TEXEL_QUADS * t + 1u] = more + vec4(lum * lum, back ? 1.0 : 0.0, 0.0, 0.0);
+    store.texels[STORE_TEXEL_QUADS * t + 2u] += vec4(level, 0.0);
+    store.texels[STORE_TEXEL_QUADS * t + 3u] += vec4(level_d, 0.0);
 }
 #endif

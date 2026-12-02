@@ -852,12 +852,23 @@ vec3 one_origin, one_d;
 float one_t;
 int one_receiver, one_layer;
 uint one_owner, one_carrier, one_mask;
+#ifdef LT_PART_STORE
+// (the light store's samples, lt/store_bake.glsl: the level's light sources' terms (one_tag 1 while lt/di.glsl's kind 0
+// adds its own) apart too: their light in one_level and its direction, each term's luminance times its unit direction,
+// in one_level_d; the store's direct layer)
+int one_tag = 0, one_tag_chosen = 0;
+vec3 one_level = vec3(0.0), one_level_d = vec3(0.0);
+#endif
 
 void one_begin()
 {
     one_known[0] = one_known[1] = one_known[2] = one_e = vec3(0.0);
     one_total = one_w = 0.0;
     one_layer = -1;
+#ifdef LT_PART_STORE
+    one_tag_chosen = 0;
+    one_level = one_level_d = vec3(0.0);
+#endif
 }
 
 void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uint carrier, uint mask, int layer,
@@ -868,6 +879,13 @@ void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uin
     if (!(t > 0.0))
     {
         one_known[layer] += e;
+#ifdef LT_PART_STORE
+        if (one_tag == 1)
+        {
+            one_level += e;
+            one_level_d += luminance_of(e) * d;
+        }
+#endif
         return;
     }
     float w = luminance_of(e);
@@ -886,6 +904,9 @@ void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uin
         one_carrier = carrier;
         one_mask = mask;
         one_layer = layer;
+#ifdef LT_PART_STORE
+        one_tag_chosen = one_tag;
+#endif
     }
 }
 
@@ -903,6 +924,13 @@ void one_end(out vec3 layer0, out vec3 layer1, out vec3 layer2)
     vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask);
 #endif
     vec3 e = one_e * (one_total / one_w) * seen;
+#ifdef LT_PART_STORE
+    if (one_tag_chosen == 1)
+    {
+        one_level += e;
+        one_level_d += luminance_of(e) * one_d;
+    }
+#endif
     if (one_layer == 0)
         layer0 += e;
     else if (one_layer == 1)

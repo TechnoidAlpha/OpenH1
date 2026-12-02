@@ -142,8 +142,8 @@ lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 /* the light store's draws (lt/store.glsl, its own kernel: indirect_store_frame).
 Its flag (16: free in the indirect kernel's flags), its draws' width
 (lt/store.glsl's STORE_SIDE) and most rows (a draw's texels at most), its
-modes (parameters[3].w: STORE_*), the most texels it holds (each 32 bytes,
-twice with its kept half: 128 MB), the samples each texel takes as the
+modes (parameters[3].w: STORE_*), the most texels it holds (each 64 bytes,
+twice with its kept half: 256 MB), the samples each texel takes as the
 map loads (each frame every texel one, so many frames; the estimate's
 error then about one in 16 of the light where its samples vary as much as
 the light itself, ~/dev/rt2-live-bake-design.md section 2), and its
