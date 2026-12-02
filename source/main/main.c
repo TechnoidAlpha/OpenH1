@@ -397,6 +397,7 @@ symbols in this file:
 #include "map_share.h" /* port: port/linux/game/map_share.c */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
+#include "step_frame_costs.h" /* port: port/linux/game/step_frame_costs.h */
 #ifdef HALO_PROFILE
 #include "profile_trace.h" /* port: port/linux/src/profile_trace.c */
 #endif
@@ -742,12 +743,17 @@ then (port/linux/src/sdl_platform.c, port/linux/game/unseen_frames.c) */
 void platform_frame_step_hook(unsigned long long (*due)(unsigned long long now, unsigned long long frame_due));
 int platform_frame_woken_for_step(void);
 void platform_frame_wait(void);
+/* ... and in the host's wait for the display (port/linux/src/xgpu_stream_encode.c) */
+void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds));
 unsigned long long SDL_GetTicksNS(void);
 void platform_delay_nanoseconds(unsigned long long nanoseconds);
 unsigned long long frame_step_wake(unsigned long long now, unsigned long long frame_due, long long left,
 	unsigned long long cost);
 /* port: port/linux/src/port_config.c */
 double config_real(const char *name);
+int config_boolean(const char *name);
+unsigned long config_changes(void);
 /* the display's pixels a screen unit (port/linux/game/menu_shapes.c: the
 performance overlay's text scaled to be readable) */
 real menu_shape_pixels(void);
@@ -4214,21 +4220,45 @@ start sooner than one that runs the step (a step of 5 to 7 ms with 60 bots
 on a weak processor, left to the frame for want of a whole step's room, had
 the frame shown that much later). How long that work takes (nanoseconds:
 the step frame's own less its game_time_update's), the longest of late,
-each at most MAIN_STEP_FRAME_LONGEST_COST (a hitch is not the next's), and
+each at most STEP_FRAME_LONGEST_COST (a hitch is not the next's), and
 the margin over it. And the step frame starts as late as it can and still
 end by the frame's time, never before the step falls due: its whole cost
-(the longest of late, at most MAIN_STEP_FRAME_LONGEST_WHOLE) and the margin
+(that work and the step's own time, each the longest of late:
+step_frame_costs.h) and the margin
 before it, so that the step's input is read as late as the frame's would
 be, and no later than the frame would have read it */
-#define MAIN_STEP_FRAME_FIRST_COST 1500000ULL
-#define MAIN_STEP_FRAME_LONGEST_COST 4000000ULL
-#define MAIN_STEP_FRAME_LONGEST_WHOLE 10000000ULL
-#define MAIN_STEP_FRAME_MARGIN 300000ULL
+/* (port/linux/game/step_frame_costs.h: the whole cost is the work beside
+the step and the step's own time, learned from every frame that runs a
+step, so that the wake's window, the step's time, is never empty) */
 static boolean main_frame_waiting;
-static unsigned long long main_step_frame_cost = MAIN_STEP_FRAME_FIRST_COST;
-static unsigned long long main_step_frame_whole = MAIN_STEP_FRAME_FIRST_COST;
-/* (a frame woken for a step) its game_time_update's time, nanoseconds */
+static struct step_frame_costs main_step_frame_costs = STEP_FRAME_COSTS_INITIAL;
+/* (a frame that ran a step) its game_time_update's time, nanoseconds */
 static unsigned long long main_step_frame_step;
+
+/* port: display.step_in_wait (port_config.c): a step that falls due in a
+frame's wait run then in every game whose frames are seen, a local one too,
+not only in an OpenH1 network game; and in the host's wait for the display
+as well as the frames' limit's (main_frame_step_lead). The step frame is
+the game's own work in its own order on the game's thread, only sooner
+than the next frame's start: the same ticks, each with the input read at
+the step frame's start (never before the step falls due), and nothing else
+runs meanwhile (docs/world-tick-thread-plan.md, Stage 1). Read when the
+settings change */
+static boolean main_frame_step_in_wait(
+	void)
+{
+	static unsigned long read_at;
+	static boolean read;
+	static boolean on;
+
+	if (!read || read_at != config_changes())
+	{
+		read = TRUE;
+		read_at = config_changes();
+		on = config_boolean("display.step_in_wait") != 0;
+	}
+	return on;
+}
 
 static boolean main_frame_steps_when_due(
 	void)
@@ -4240,8 +4270,70 @@ static boolean main_frame_steps_when_due(
 	return main_frame_waiting && game_in_progress() && main_globals.halt_time_scale && !main_globals.movie &&
 		halo_interpolation_enabled() && main_frame_time_fixed() <= 0.0f && !main_frame_work_pending() &&
 		!demo_playing() && !menu_pictures_preparing() && !game_time_get_paused() &&
-		network_clock_steps_when_due();
+		(network_clock_steps_when_due() ||
+			(main_globals.connection == _game_connection_local && !halo_frames_unseen() &&
+				main_frame_step_in_wait()));
 #endif
+}
+
+/* (a frame's wait) the nanoseconds from now to the clock's next step (0 or
+less: due already): FALSE where none is run when due */
+static boolean main_frame_step_left(
+	long long *left)
+{
+	LARGE_INTEGER counter;
+	LARGE_INTEGER frequency;
+	double since;
+	real seconds;
+
+	if (!main_frame_steps_when_due())
+		return FALSE;
+	seconds = game_time_seconds_to_next_step();
+	QueryPerformanceCounter(&counter);
+	QueryPerformanceFrequency(&frequency);
+	if (seconds < 0.0f || !previous_counter.QuadPart || !frequency.QuadPart)
+		return FALSE;
+	/* (the step's time counted from the frame's time read; a microsecond
+	more, so that the step is due, not a rounding short of it) */
+	since = (double)(counter.QuadPart - previous_counter.QuadPart) / (double)frequency.QuadPart;
+	*left = (long long)(((double)seconds - since) * 1e9) + 1000;
+	return TRUE;
+}
+
+/* (xgpu_stream_encode.c, as a frame goes to the host and before the rest
+of a step frame's wait) the step the host's wait for the display (vsync's
+start just in time for the refresh, display.low_latency; VRR's just in
+time for the GPU: frame_pacing.h) may wake for, with display.step_in_wait
+on: microseconds from now to it, the step frame's whole cost and its work
+beside the step, each with the margin, as main_frame_step_due gives them
+to the frames' limit's wait; the host wakes then by the same rule
+(frame_pacing.h's frame_pacing_step_wake, unseen_frames.c's
+frame_step_wake). FALSE: none. Once the frame that carried the step runs
+without it, the pacing's budget (its costs, from the input read to the
+renderer done) no longer holds the step, so the frames start later by as
+much and the step frame, its whole cost before the frame's start, reads
+the step's input when the frame that carried it did */
+static int main_frame_step_lead(
+	int *left,
+	unsigned int *whole,
+	unsigned int *cost)
+{
+	long long nanoseconds;
+
+	/* (off: nothing told, and the costs let go of only as before) */
+	if (!main_frame_step_in_wait())
+		return FALSE;
+	/* (the cost of late, let go of slowly, here too: with vsync no frames'
+	limit asks main_frame_step_due; where both wait, twice as fast) */
+	step_frame_costs_decay(&main_step_frame_costs);
+	if (!main_frame_step_left(&nanoseconds))
+		return FALSE;
+	/* (a second either way at most: steps come 30 to 120 a second) */
+	nanoseconds = MAX(MIN(nanoseconds, 1000000000LL), -1000000000LL);
+	*left = (int)(nanoseconds / 1000);
+	*whole = (unsigned int)(step_frame_costs_whole(&main_step_frame_costs) / 1000ULL);
+	*cost = (unsigned int)(step_frame_costs_beside(&main_step_frame_costs) / 1000ULL);
+	return TRUE;
 }
 
 /* (sdl_platform.c, in a frame's wait for the frames' limit, its time at
@@ -4250,30 +4342,15 @@ static unsigned long long main_frame_step_due(
 	unsigned long long now,
 	unsigned long long frame_due)
 {
-	LARGE_INTEGER counter;
-	LARGE_INTEGER frequency;
-	double since;
 	long long left;
-	real seconds;
 
 	/* (the cost of late, let go of slowly) */
-	main_step_frame_cost -= main_step_frame_cost / 256;
-	main_step_frame_whole -= main_step_frame_whole / 256;
-	if (!main_frame_steps_when_due())
+	step_frame_costs_decay(&main_step_frame_costs);
+	if (!main_frame_step_left(&left))
 		return 0;
-	seconds = game_time_seconds_to_next_step();
-	QueryPerformanceCounter(&counter);
-	QueryPerformanceFrequency(&frequency);
-	if (seconds < 0.0f || !previous_counter.QuadPart || !frequency.QuadPart)
-		return 0;
-	/* (the step's time counted from the frame's time read; a microsecond
-	more, so that the step is due, not a rounding short of it) */
-	since = (double)(counter.QuadPart - previous_counter.QuadPart) / (double)frequency.QuadPart;
-	left = (long long)(((double)seconds - since) * 1e9) + 1000;
 	/* (not before the frame's time less the step frame's whole cost) */
-	if (frame_due > now)
-		left = MAX(left, (long long)(frame_due - now) - (long long)(main_step_frame_whole + MAIN_STEP_FRAME_MARGIN));
-	return frame_step_wake(now, frame_due, left, main_step_frame_cost + MAIN_STEP_FRAME_MARGIN);
+	left = step_frame_costs_left(&main_step_frame_costs, now, frame_due, left);
+	return frame_step_wake(now, frame_due, left, step_frame_costs_beside(&main_step_frame_costs));
 }
 
 /* (a frame woken for a step, which drew nothing) the rest of the frame's
@@ -4282,13 +4359,8 @@ wait, a host reading its datagrams meanwhile as in a frame's present
 static void main_frame_wait_after_step(
 	unsigned long long began)
 {
-	unsigned long long cost = SDL_GetTicksNS() - began;
-
-	main_step_frame_whole = MAX(main_step_frame_whole, MIN(cost, MAIN_STEP_FRAME_LONGEST_WHOLE));
-	cost = cost > main_step_frame_step ? cost - main_step_frame_step : 0;
+	step_frame_costs_step_frame(&main_step_frame_costs, SDL_GetTicksNS() - began, main_step_frame_step);
 	main_step_frame_step = 0;
-	cost = MIN(cost, MAIN_STEP_FRAME_LONGEST_COST);
-	main_step_frame_cost = MAX(main_step_frame_cost, cost);
 	main_frame_waiting = TRUE;
 	network_receive_frame_presenting(TRUE);
 	network_receive_frame_wait_begin();
@@ -4329,6 +4401,8 @@ void main_loop(
 	main_initialize_time();
 	/* port: a step that falls due in a frame's wait run then */
 	platform_frame_step_hook(main_frame_step_due);
+	/* port: ... and in the host's wait for the display (display.step_in_wait) */
+	xgpu_backend_frame_step_hook(main_frame_step_lead);
 
 	while (TRUE)
 	{
@@ -4711,13 +4785,24 @@ void main_loop(
 					profile_scope_exit(main_network_end_frame_section)
 
 					{
-						unsigned long long step_began = frame_for_step ? SDL_GetTicksNS() : 0;
+						/* port: (the step's own time, from every frame that runs one:
+						step_frame_costs.h) */
+						unsigned long long step_began = SDL_GetTicksNS();
+						long ticks_before = game_time_get();
+						short substep_before = sim_substep_next();
+						unsigned long long step_time;
 
 						profile_scope(main_game_time_update_section,
 							game_time_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);)
-						/* port: (the step frame's work beside its step: main_frame_wait_after_step) */
+						step_time = SDL_GetTicksNS() - step_began;
+
+						/* port: (a frame that ran a step, drawn or not: the step's
+						time. A step frame's time less it is its work beside the
+						step: main_frame_wait_after_step) */
+						if (game_time_get() != ticks_before || sim_substep_next() != substep_before)
+							step_frame_costs_step_ran(&main_step_frame_costs, step_time);
 						if (frame_for_step)
-							main_step_frame_step = SDL_GetTicksNS() - step_began;
+							main_step_frame_step = step_time;
 					}
 					frame_ticks = game_time_get_elapsed();
 

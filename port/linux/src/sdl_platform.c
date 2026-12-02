@@ -2851,8 +2851,16 @@ int platform_frame_report_held(void)
 limit's wait, which a step due first may wake again */
 void platform_frame_wait(void)
 {
-	Uint64 interval = frame_interval_ns();
+	Uint64 interval;
 
+	/* (the host's wait for the display woken for the step: its rest first,
+	which a step due first may wake again; xgpu_stream_encode.c) */
+	if (xgpu_backend_frame_woken_for_step() && xgpu_backend_frame_step_wait())
+	{
+		platform_frame_woken = TRUE;
+		return;
+	}
+	interval = frame_interval_ns();
 	platform_frame_woken = interval &&
 		!platform_frame_wait_until(&platform_frame_next, interval, platform_frame_step_due, SDL_GetTicksNS,
 			platform_frame_sleep);
@@ -2861,6 +2869,10 @@ void platform_frame_wait(void)
 		platform_frame_report_waits = FALSE;
 		report_frame_presented();
 	}
+	/* (the frame after reads its input now: its start, the pacing's and
+	the latency's, d3d8_device.c. Woken again, the next wait's end sets it
+	again) */
+	d3d_frame_input_now();
 }
 
 /* The frames' limit (display.max_fps, battery saver's without vsync): no
@@ -2891,6 +2903,14 @@ void platform_video_swap(void)
 	swap_time = SDL_GetTicks() - swap_start;
 	if (swap_time >= 2000)
 		platform_log("display: showing a frame took %.1f s in the graphics driver", (double)swap_time / 1000.0);
+	/* (the host's wait for the display woken for a step of the game's clock
+	before the frame's start: no wait here, the step frame first, and then
+	the rest of both waits, platform_frame_wait) */
+	if (xgpu_backend_frame_woken_for_step())
+	{
+		platform_frame_woken = TRUE;
+		return;
+	}
 	interval = frame_interval_ns();
 	platform_frame_woken = FALSE;
 	if (!interval)

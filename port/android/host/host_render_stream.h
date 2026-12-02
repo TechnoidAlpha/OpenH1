@@ -363,6 +363,13 @@ int host_render_stream_open(uint32_t ring);
 void host_render_stream_submit(uint32_t flags);
 /* returns once the host has released up to position */
 void host_render_stream_wait(uint32_t position);
+/* (display.step_in_wait) a step of the game's clock the next wait for the
+display may wake for (cost 0: none); whether the last wait woke for it,
+once; the rest of the wait after a frame woken so, whether it woke again
+(host_render_stream.c) */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 /* ends the render thread after the records submitted (at exit) */
 void host_render_stream_close(void);
 /* tells the backend the process is ending (host_exit) */

@@ -886,6 +886,19 @@ void xgpu_backend_present(xgpu_target back_buffer);
 /* after either present: textures, streamed data and counters for the
 next frame */
 void xgpu_backend_frame_end(void);
+/* (display.step_in_wait) the game's step of its clock that the host's wait
+for the display, in xgpu_backend_frame_end's submit, may wake for: lead
+(main.c's main_frame_step_lead) gives when it falls due, microseconds from
+now, the whole time of the frame that runs it and that frame's work beside
+the step, each with its margin, or FALSE for none; whether the last wait
+woke for it (the frame's time still to come: sdl_platform.c's
+platform_video_swap waits no more, and a frame of the game's runs the
+step); and the rest of that wait, after such a frame, TRUE where a step
+woke it again */
+void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds));
+int xgpu_backend_frame_woken_for_step(void);
+int xgpu_backend_frame_step_wait(void);
 
 /* ---------- enhanced dynamic lights (display.dynamic_lights)
 
