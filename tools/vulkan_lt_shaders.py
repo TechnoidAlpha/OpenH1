@@ -72,6 +72,10 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the level's light sources' reservoirs alone; the main draw with RIS: lt/di.glsl's LT_DI_LEVEL, LT_DI_RIS)
            ("lt_e1_di_reservoir_level_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL"]),
            ("lt_e1_di_ris_spirv", "e1.frag", ["LT_DI", "LT_DI_RIS"]),
+           # (its main draw as two raygen kernels where the device has them, the shading and its rays: lt/di.glsl's
+           # LT_DI_SHADE, LT_DI_TRACE, xgpu_vulkan_lt.c's lt_di_wave)
+           ("lt_e1_di_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE"]),
+           ("lt_e1_di_trace_spirv", "e1.frag", ["LT_DI", "LT_DI_TRACE"]),
            # (the lean light transport, HALO_LT_LEAN=1: the kernels whose light it changes, LT_LEAN, a set of their own
            # (xgpu_vulkan_lt.c's xgpu_vulkan_lt_kernel takes <name>_lean.frag in <name>.frag's place))
            ("lt_indirect_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_LEAN"]),
@@ -109,6 +113,9 @@ def kernel_name(source: str, defines=()) -> str:
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}{stage}")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
+        for define in ("LT_DI_SHADE", "LT_DI_TRACE"):
+            if define in defines:
+                return source.replace(".frag", f"_di_{define[6:].lower()}.rgen")
         if "LT_DI_RESERVOIR" in defines:
             return source.replace(".frag", "_di_reservoir_level.frag" if "LT_DI_LEVEL" in defines else
                                   "_di_reservoir.frag")
@@ -129,7 +136,7 @@ def spirv(source: Path, defines=(), glslang=None) -> bytes:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
         # (a raygen kernel from a .frag source: its stage named, lt/indirect.glsl's LT_RAYGEN)
-        stage = ["-S", "rgen"] if "LT_RAYGEN" in defines else []
+        stage = ["-S", "rgen"] if {"LT_RAYGEN", "LT_DI_SHADE", "LT_DI_TRACE"} & set(defines) else []
         made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
                                "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)

@@ -399,6 +399,10 @@ static struct
 	/* (the main draw with RIS, lt_pass_draw's choice; the level's light
 	sources' reservoirs) */
 	struct xgpu_vulkan_pipeline_description di_ris_pass, di_ris_guides, di_level_pass;
+	/* (the main draw's two raygen kernels where the device runs them, NULL
+	elsewhere, and the shading's records for the rays' kernel: lt_di_wave) */
+	VkShaderModule di_shade, di_trace;
+	struct xgpu_vulkan_image *di_records;
 	uint32_t guides_valid;
 	int32_t guide_corners[4];
 } lt = { -1 };
@@ -618,6 +622,10 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "e1_di_reservoir_level.frag", lt_e1_di_reservoir_level_spirv,
 			sizeof(lt_e1_di_reservoir_level_spirv) / sizeof(uint32_t) },
 		{ "e1_di_ris.frag", lt_e1_di_ris_spirv, sizeof(lt_e1_di_ris_spirv) / sizeof(uint32_t) },
+		/* (its main draw as two raygen kernels, its shading and its rays:
+		lt/di.glsl's LT_DI_SHADE, LT_DI_TRACE, lt_di_wave) */
+		{ "e1_di_shade.rgen", lt_e1_di_shade_spirv, sizeof(lt_e1_di_shade_spirv) / sizeof(uint32_t) },
+		{ "e1_di_trace.rgen", lt_e1_di_trace_spirv, sizeof(lt_e1_di_trace_spirv) / sizeof(uint32_t) },
 		/* (the lean light transport's set, HALO_LT_LEAN=1: LT_LEAN, each
 		taken in its <name>.frag's place, xgpu_vulkan_lt_lean) */
 		{ "e1_indirect_lean.frag", lt_indirect_lean_spirv, sizeof(lt_indirect_lean_spirv) / sizeof(uint32_t) },
@@ -793,7 +801,7 @@ static void lt_restart(void)
 {
 	struct xgpu_vulkan_image **images[] = { &lt.means[0], &lt.means[1], &lt.previous, &lt.dump, &lt.table,
 		&lt.reservoirs[0], &lt.reservoirs[1], &lt.final, &lt.forward_table, &lt.emitter_visibility, &lt.low_inputs,
-		&lt.low_guides, &lt.full, &lt.di_grid_image };
+		&lt.low_guides, &lt.full, &lt.di_grid_image, &lt.di_records };
 	size_t index;
 
 	xgpu_vulkan_rt_bounce_set(NULL);
@@ -884,6 +892,15 @@ static int lt_shaders(void)
 	lt.di_ris_fragment = xgpu_vulkan_lt_kernel("e1_di_ris.frag");
 	lt.di_ris_pass = lt.pass;
 	lt.di_ris_pass.pixel_shader = lt.di_ris_fragment;
+	/* (the main draw's raygen kernels, where the device runs them:
+	lt_di_wave) */
+	{
+		struct xgpu_vulkan_capabilities capabilities;
+
+		xgpu_vulkan_capabilities(&capabilities);
+		lt.di_shade = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_shade.rgen") : VK_NULL_HANDLE;
+		lt.di_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_trace.rgen") : VK_NULL_HANDLE;
+	}
 	lt.di_prepared = 0;
 	/* (the main draws with the guide's extra output: the direct diffuse
 	light, xgpu_vulkan_lt.h's format) */
@@ -942,13 +959,16 @@ static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image)
 	return NULL;
 }
 
-static struct xgpu_vulkan_image *lt_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
-	uint32_t height)
+/* (lt_image's, with usage's bits too: an image made again where it has not
+them) */
+static struct xgpu_vulkan_image *lt_image_with(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+	uint32_t height, uint8_t usage)
 {
 	struct xgpu_vulkan_image_description description;
 
 	if (image && xgpu_vulkan_image_description(image)->width == width &&
-		xgpu_vulkan_image_description(image)->height == height)
+		xgpu_vulkan_image_description(image)->height == height &&
+		(xgpu_vulkan_image_description(image)->usage & usage) == usage)
 		return image;
 	/* (never one the sets still name) */
 	if (xgpu_vulkan_rt_bounce_bound(image))
@@ -957,12 +977,25 @@ static struct xgpu_vulkan_image *lt_image(struct xgpu_vulkan_image *image, uint8
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | usage;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
 	description.levels = 1;
 	return xgpu_vulkan_image_create(&description);
+}
+
+static struct xgpu_vulkan_image *lt_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+	uint32_t height)
+{
+	return lt_image_with(image, format, width, height, 0);
+}
+
+/* the main draw's targets' usage: storage too where its raygen kernels may
+write them (lt_di_wave) */
+static uint8_t lt_wave_usage(void)
+{
+	return lt.di_shade && lt.di_trace ? XGPU_VULKAN_USAGE_STORAGE : 0;
 }
 
 /* a cells' texel of the clusters' slice (xgpu.h) */
@@ -2462,6 +2495,46 @@ static int lt_flashlight_index(const unsigned char *cells, const struct xgpu_dyn
 /* a pass's triangle over rectangle of into: the pre-pass's inputs, the last
 mean, the last frame's inputs; the uniforms, the lights, the occlusion's and
 the hits' sets */
+/* a draw's textures (the inputs, its history, the frame before's inputs, the
+guides, the light table, the reservoirs) and its uniforms (the draw set's
+range: the pass's, then the params at LT_PARAMS_OFFSET): lt_pass_draw's and
+lt_di_wave's; FALSE where the upload has no room */
+static int lt_pass_inputs(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], struct xgpu_vulkan_range *range,
+	const struct xgpu_world_ao_pass *uniforms, const struct lt_params *params, struct xgpu_vulkan_image *inputs,
+	struct xgpu_vulkan_image *history, struct xgpu_vulkan_image *previous, struct xgpu_vulkan_image *guides,
+	struct xgpu_vulkan_image *reservoirs)
+{
+	unsigned char *bytes;
+	int stage;
+
+	for (stage = 0; stage < 4; stage++)
+	{
+		textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
+		textures[stage].sampler = lt.sampler;
+	}
+	textures[0].image = inputs;
+	textures[1].image = history;
+	textures[2].image = previous;
+	textures[3].image = guides ? guides : previous;
+	/* (W2: the light table, the reservoirs; where there are none, an
+	image of the pass's that the kernel then does not read) */
+	for (stage = 4; stage < 6; stage++)
+	{
+		textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
+		textures[stage].sampler = lt.sampler;
+	}
+	textures[4].image = lt.table ? lt.table : history;
+	textures[5].image = reservoirs ? reservoirs : history;
+	/* (the draw set's uniforms' range, which the constants' share) */
+	bytes = xgpu_vulkan_upload(192 * 16, 256, range);
+	if (!bytes)
+		return 0;
+	memset(bytes, 0, 192 * 16);
+	memcpy(bytes, uniforms, sizeof(*uniforms));
+	memcpy(bytes + LT_PARAMS_OFFSET, params, sizeof(*params));
+	return 1;
+}
+
 static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *uniforms, const struct lt_params *params,
 	const struct xgpu_vulkan_pipeline_description *pass, struct xgpu_vulkan_image *inputs,
@@ -2470,8 +2543,6 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 {
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
-	unsigned char *bytes;
-	int stage;
 
 	memset(&draw, 0, sizeof(draw));
 	/* (the unified light's main draw with neither this frame's reservoirs
@@ -2487,31 +2558,8 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	draw.pipeline = xgpu_vulkan_pipeline(pass);
 	if (!draw.pipeline)
 		return;
-	for (stage = 0; stage < 4; stage++)
-	{
-		draw.textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
-		draw.textures[stage].sampler = lt.sampler;
-	}
-	draw.textures[0].image = inputs;
-	draw.textures[1].image = history;
-	draw.textures[2].image = previous;
-	draw.textures[3].image = guides ? guides : previous;
-	/* (W2: the light table, the reservoirs; where there are none, an
-	image of the pass's that the kernel then does not read) */
-	for (stage = 4; stage < 6; stage++)
-	{
-		draw.textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
-		draw.textures[stage].sampler = lt.sampler;
-	}
-	draw.textures[4].image = lt.table ? lt.table : history;
-	draw.textures[5].image = reservoirs ? reservoirs : history;
-	/* (the draw set's uniforms' range, which the constants' share) */
-	bytes = xgpu_vulkan_upload(192 * 16, 256, &draw.uniforms);
-	if (!bytes)
+	if (!lt_pass_inputs(draw.textures, &draw.uniforms, uniforms, params, inputs, history, previous, guides, reservoirs))
 		return;
-	memset(bytes, 0, 192 * 16);
-	memcpy(bytes, uniforms, sizeof(*uniforms));
-	memcpy(bytes + LT_PARAMS_OFFSET, params, sizeof(*params));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
@@ -2535,6 +2583,81 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 	xgpu_vulkan_lt_work_note(pass, rectangle, params->control);
+}
+
+/* whether image may be written by a raygen kernel */
+static int lt_storage(struct xgpu_vulkan_image *image)
+{
+	return image && (xgpu_vulkan_image_description(image)->usage & XGPU_VULKAN_USAGE_STORAGE);
+}
+
+/* the unified light's main draw over rectangle of into (lt/di.glsl's main;
+with params' LT_GUIDES, the direct guide into direct and the materials'
+three into materials) as its two raygen kernels, where the device runs them
+(~/dev/rt2-3x-plan.md lever 6): the shading kernel (LT_DI_SHADE) does all
+but its picks' shadow rays and writes each pick that has one as a record
+(lt.di_records); the rays' kernel (LT_DI_TRACE) walks those and the suns'
+and the sky's, and keeps the mean. The one draw held the light choice, the
+reuse's targets and the ray walks at once, its registers full and its rays'
+latency unhidden; split, each kernel holds a part. The same light as the
+draw's, to float rounding (lt/di.glsl's di_wave_defer). FALSE where it does
+not draw it (no raygen kernels; one not made yet: both made before either
+draws; a draw this frame that is not the main one with reservoirs: the
+re-shade, RIS without reservoirs; the materials' guides evaluated by the main
+draw itself; an image without storage), and the caller draws it as before,
+every output written again */
+static int lt_di_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *direct,
+	struct xgpu_vulkan_image *const materials[3], const int32_t rectangle[4], const struct xgpu_world_ao_pass *pass,
+	const struct lt_params *params, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *history,
+	struct xgpu_vulkan_image *previous, struct xgpu_vulkan_image *guides, struct xgpu_vulkan_image *reservoirs)
+{
+	const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(inputs);
+	int guided = (params->control[3] & LT_GUIDES) != 0, shade, trace, index;
+	struct xgpu_vulkan_trace work;
+
+	if (!lt.di_shade || !lt.di_trace || !reservoirs || (params->control[3] & (LT_GRADIENT | LT_DI_GRID)) ||
+		!(params->di[0] & LT_DI_REUSE) || (guided && !(params->di[0] & LT_DI_MATERIALS_DRAWN)) ||
+		rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return 0;
+	/* (both asked, so that each is made) */
+	shade = xgpu_vulkan_trace_ready(lt.di_shade);
+	trace = xgpu_vulkan_trace_ready(lt.di_trace);
+	if (!shade || !trace || !lt_storage(into))
+		return 0;
+	for (index = 0; guided && index < 4; index++)
+		if (!lt_storage(index ? materials[index - 1] : direct))
+			return 0;
+	/* (a pixel's 9 texels, lt/di.glsl's di_wave_at: 3 windows wide, 3 high) */
+	lt.di_records = lt_image_with(lt.di_records, XGPU_VULKAN_FORMAT_RGBA32_UINT, 3 * size->width, 3 * size->height,
+		XGPU_VULKAN_USAGE_STORAGE);
+	if (!lt.di_records)
+		return 0;
+	memset(&work, 0, sizeof(work));
+	if (!lt_pass_inputs(work.textures, &work.uniforms, pass, params, inputs, history, previous, guides, reservoirs))
+		return 0;
+	work.origin[0] = rectangle[0];
+	work.origin[1] = rectangle[1];
+	work.width = (uint32_t)(rectangle[2] - rectangle[0]);
+	work.height = (uint32_t)(rectangle[3] - rectangle[1]);
+	/* (the shading: its records, and the materials' guides (zeros: the
+	material pass's are the guides', xgpu_vulkan_lt_guides_get)) */
+	work.raygen = lt.di_shade;
+	for (index = 0; guided && index < 3; index++)
+		work.outputs[index] = materials[index];
+	work.records = lt.di_records;
+	if (!xgpu_vulkan_trace(&work))
+		return 0;
+	/* (the rays: the light and the direct guide; the records its texture 6,
+	lt/e1.frag's wave_records) */
+	work.raygen = lt.di_trace;
+	work.records = NULL;
+	work.outputs[0] = into;
+	work.outputs[1] = guided ? direct : NULL;
+	work.outputs[2] = NULL;
+	work.textures[6].kind = XGPU_VULKAN_IMAGE_2D;
+	work.textures[6].sampler = lt.sampler;
+	work.textures[6].image = lt.di_records;
+	return xgpu_vulkan_trace(&work);
 }
 
 /* a half float's value (visibility shares: 0 to 1) */
@@ -3496,6 +3619,12 @@ static void lt_prepare(int mode)
 	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
 	(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 0));
 	lt.di_prepared = di;
+	/* (the main draw's raygen kernels, made on their own threads: lt_di_wave) */
+	if (di && lt.di_shade && lt.di_trace)
+	{
+		(void)xgpu_vulkan_trace_ready(lt.di_shade);
+		(void)xgpu_vulkan_trace_ready(lt.di_trace);
+	}
 	xgpu_vulkan_lt_sky_prepare();
 	/* (with the guides: DLSS Ray Reconstruction's, the guide views') */
 	if (lt.guides_on)
@@ -3600,8 +3729,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return 1;
 	lt_state_log("before", inputs);
-	lt.means[0] = lt_image(lt.means[0], XGPU_VULKAN_FORMAT_RGBA32F, size->width, size->height);
-	lt.means[1] = lt_image(lt.means[1], XGPU_VULKAN_FORMAT_RGBA32F, size->width, size->height);
+	lt.means[0] = lt_image_with(lt.means[0], XGPU_VULKAN_FORMAT_RGBA32F, size->width, size->height, lt_wave_usage());
+	lt.means[1] = lt_image_with(lt.means[1], XGPU_VULKAN_FORMAT_RGBA32F, size->width, size->height, lt_wave_usage());
 	if (!lt.previous || xgpu_vulkan_image_description(lt.previous)->width != size->width ||
 		xgpu_vulkan_image_description(lt.previous)->height != size->height)
 		lt.previous_valid = 0;
@@ -3771,7 +3900,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 
 		for (index = 0; index < LT_MAIN_GUIDES; index++)
 		{
-			lt.guide_images[index] = lt_image(lt.guide_images[index], formats[index], size->width, size->height);
+			lt.guide_images[index] = lt_image_with(lt.guide_images[index], formats[index], size->width, size->height,
+				lt_wave_usage());
 			made = made && lt.guide_images[index];
 		}
 		/* (the pipeline with them made now and waited for where it is not
@@ -3787,18 +3917,24 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			(xgpu_vulkan_lt_guides_get): its primary rays left out) */
 			if (lt_raster_materials(size->width, size->height, raster))
 				main_params.di[0] |= LT_DI_MATERIALS_DRAWN;
-			xgpu_vulkan_set_extra_targets(lt.guide_images, LT_MAIN_GUIDES, lt.means[lt.current]);
-			lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, lt_main_pipeline(di, 1), inputs,
-				history, lt.previous, lt.guides, reservoirs);
-			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			if (!di || !lt_di_wave(lt.means[lt.current], lt.guide_images[0], &lt.guide_images[1], rectangle, pass,
+				&main_params, inputs, history, lt.previous, lt.guides, reservoirs))
+			{
+				xgpu_vulkan_set_extra_targets(lt.guide_images, LT_MAIN_GUIDES, lt.means[lt.current]);
+				lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, lt_main_pipeline(di, 1), inputs,
+					history, lt.previous, lt.guides, reservoirs);
+				xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			}
 			lt.guides_valid = (1u << XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE) | (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) |
 				(1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
 		}
-		else
+		else if (!di || !lt_di_wave(lt.means[lt.current], NULL, NULL, rectangle, pass, &params, inputs, history,
+			lt.previous, lt.guides, reservoirs))
 			lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, lt_main_pipeline(di, 0), inputs, history,
 				lt.previous, lt.guides, reservoirs);
 	}
-	else
+	else if (!di || !lt_di_wave(lt.means[lt.current], NULL, NULL, rectangle, pass, &params, inputs, history,
+		lt.previous, lt.guides, reservoirs))
 		lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, lt_main_pipeline(di, 0), inputs, history,
 			lt.previous, lt.guides, reservoirs);
 	/* (the dynamic lights' indirect light and reflections,

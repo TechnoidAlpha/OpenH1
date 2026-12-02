@@ -24,6 +24,12 @@
 #extension GL_EXT_ray_tracing : require
 #extension GL_NV_shader_invocation_reorder : require
 #endif
+// (the unified direct light's main draw as two raygen kernels, its shading and its rays: lt/di.glsl's LT_DI_SHADE and
+// LT_DI_TRACE)
+#if defined(LT_DI_SHADE) || defined(LT_DI_TRACE)
+#define LT_DI_WAVE
+#extension GL_EXT_ray_tracing : require
+#endif
 
 #include "camera.glsl"
 #include "gradient_pixel.glsl"
@@ -371,6 +377,18 @@ layout(push_constant) uniform RaygenOrigin
 {
     ivec2 origin;
 } raygen_origin;
+#elif defined(LT_DI_WAVE)
+// (the unified direct light's two kernels' outputs, lt/di.glsl's di_wave_*: set 5's storage images, written without a
+// format (each the target's own), as the bounce's raygen kernel's above; binding 1 the shading's records (RGBA32_UINT),
+// which the rays' kernel reads as its texture 6; the launch's origin in the targets' pixels pushed)
+vec4 result, guide_direct, guide_diffuse_albedo, guide_specular_albedo, guide_emission;
+layout(set = 5, binding = 0) uniform writeonly image2D wave_out[3];
+layout(set = 5, binding = 1) uniform writeonly uimage2D wave_records_out;
+layout(set = 1, binding = 6) uniform usampler2D wave_records;
+layout(push_constant) uniform WaveOrigin
+{
+    ivec2 origin;
+} wave_origin;
 #else
 layout(location = 0) out vec4 result;
 #ifdef LT_INDIRECT
@@ -1730,6 +1748,10 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     guide_emission = vec4(0.0);
     if (!present || words.w != 0u)
         return;
+#ifdef LT_DI_SHADE
+    // (the main draw's shading kernel: drawn only where the material pass drew the materials, or with no guides
+    // (xgpu_vulkan_lt.c's lt_di_wave), so the primary ray and the material's evaluation are not its code)
+#else
 #ifdef LT_DI
     if ((pass.di.x & DI_MATERIALS_DRAWN) != 0)
         return;
@@ -1754,6 +1776,7 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     guide_diffuse_albedo = vec4(m.diffuse, 1.0);
     guide_specular_albedo = vec4(m.specular, m.mask);
     guide_emission = vec4(m.emission, 1.0);
+#endif
 }
 #endif
 

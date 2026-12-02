@@ -8983,8 +8983,8 @@ static struct
 	VkDescriptorSetLayout outputs_layout;
 	VkPipelineLayout layout;
 	/* (an output the work has not: never written, its slot's descriptor
-	valid) */
-	struct xgpu_vulkan_image *stand_in;
+	valid; the records' binding's, an RGBA32_UINT one) */
+	struct xgpu_vulkan_image *stand_in, *stand_in_records;
 	struct trace_kernel kernels[TRACE_KERNELS];
 	struct
 	{
@@ -9023,24 +9023,28 @@ static int trace_create(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *p
 }
 
 /* (layouts_make's) the outputs' set and the kernels' pipeline layout: the
-draws' sets (0 to 4), the outputs' (5), the origin pushed */
+draws' sets (0 to 4), the outputs' (5: binding 0 the targets, 1 the records,
+xgpu_vulkan_trace's), the origin pushed */
 static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 {
-	VkDescriptorSetLayoutBinding outputs;
+	VkDescriptorSetLayoutBinding outputs[2];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkDescriptorSetLayout sets[6];
 	VkPipelineLayoutCreateInfo layout;
 	VkPushConstantRange origin;
 
-	memset(&outputs, 0, sizeof(outputs));
-	outputs.binding = 0;
-	outputs.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	outputs.descriptorCount = 3;
-	outputs.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+	memset(outputs, 0, sizeof(outputs));
+	outputs[0].binding = 0;
+	outputs[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	outputs[0].descriptorCount = 3;
+	outputs[0].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+	outputs[1] = outputs[0];
+	outputs[1].binding = 1;
+	outputs[1].descriptorCount = 1;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	info.bindingCount = 1;
-	info.pBindings = &outputs;
+	info.bindingCount = 2;
+	info.pBindings = outputs;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &trace.outputs_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
 	memcpy(sets, draws, sizeof(VkDescriptorSetLayout) * 5);
@@ -9245,11 +9249,11 @@ static void trace_stop(void)
 
 /* the outputs' set of this submission: from a pool the GPU is done with
 (fsr's way, xgpu_vulkan_fsr.c's pool_get) */
-static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs[3])
+static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs[3], struct xgpu_vulkan_image *records)
 {
 	uint64_t serial = vk.serial, completed = completed_serial();
-	VkDescriptorImageInfo images[3];
-	VkWriteDescriptorSet write;
+	VkDescriptorImageInfo images[4];
+	VkWriteDescriptorSet write[2];
 	VkDescriptorSetAllocateInfo allocate;
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	int attempt, index;
@@ -9272,7 +9276,7 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 					VkDescriptorPoolCreateInfo info;
 
 					size.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-					size.descriptorCount = TRACE_POOL_SETS * 3;
+					size.descriptorCount = TRACE_POOL_SETS * 4;
 					memset(&info, 0, sizeof(info));
 					info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 					info.maxSets = TRACE_POOL_SETS;
@@ -9306,66 +9310,83 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 	}
 	if (!set)
 		return VK_NULL_HANDLE;
-	for (index = 0; index < 3; index++)
+	for (index = 0; index < 4; index++)
 	{
-		struct xgpu_vulkan_image *image = outputs[index] ? outputs[index] : trace.stand_in;
+		struct xgpu_vulkan_image *image = index < 3 ? (outputs[index] ? outputs[index] : trace.stand_in) :
+			records ? records : trace.stand_in_records;
 
 		images[index].sampler = VK_NULL_HANDLE;
 		images[index].imageView = image->sampled;
 		images[index].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		image->used = vk.serial;
 	}
-	memset(&write, 0, sizeof(write));
-	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = set;
-	write.dstBinding = 0;
-	write.descriptorCount = 3;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	write.pImageInfo = images;
-	vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
+	memset(write, 0, sizeof(write));
+	write[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	write[0].dstSet = set;
+	write[0].dstBinding = 0;
+	write[0].descriptorCount = 3;
+	write[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	write[0].pImageInfo = images;
+	write[1] = write[0];
+	write[1].dstBinding = 1;
+	write[1].descriptorCount = 1;
+	write[1].pImageInfo = &images[3];
+	vkUpdateDescriptorSets(vk.device, 2, write, 0, NULL);
 	return set;
+}
+
+int xgpu_vulkan_trace_ready(VkShaderModule raygen)
+{
+	return vk.capabilities.ray_reorder && trace.layout && raygen && trace_kernel_of(raygen) != NULL;
+}
+
+/* (xgpu_vulkan_trace's) a 1x1 stand-in of format for an output the work
+has not */
+static struct xgpu_vulkan_image *trace_stand_in(uint8_t format)
+{
+	struct xgpu_vulkan_image_description description;
+
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = format;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE;
+	description.width = description.height = 1;
+	description.depth_or_layers = description.levels = 1;
+	return xgpu_vulkan_image_create(&description);
 }
 
 int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 {
 	struct trace_kernel *kernel;
-	struct xgpu_vulkan_image *read[XGPU_VULKAN_TEXTURES + 6], *written[3];
+	struct xgpu_vulkan_image *read[XGPU_VULKAN_TEXTURES + 6], *written[4];
 	VkDescriptorSet textures = VK_NULL_HANDLE, occlusion, hits, outputs, draws;
 	VkStridedDeviceAddressRegionKHR none;
 	VkCommandBuffer commands;
 	uint32_t offsets[2], reads = 0, writes = 0;
 	int index;
 
-	if (!vk.capabilities.ray_reorder || !trace.layout || !work->raygen || !work->outputs[0] || !work->width ||
-		!work->height)
+	if (!vk.capabilities.ray_reorder || !trace.layout || !work->raygen || !(work->outputs[0] || work->records) ||
+		!work->width || !work->height)
 		return 0;
 	for (index = 0; index < 3; index++)
 		if (work->outputs[index] && !work->outputs[index]->sampled)
 			return 0;
+	if (work->records && !work->records->sampled)
+		return 0;
 	kernel = trace_kernel_of(work->raygen);
 	if (!kernel)
 		return 0;
-	if (!trace.stand_in)
-	{
-		struct xgpu_vulkan_image_description description;
-
-		memset(&description, 0, sizeof(description));
-		description.type = XGPU_VULKAN_IMAGE_2D;
-		description.format = XGPU_VULKAN_FORMAT_RGBA16F;
-		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE;
-		description.width = description.height = 1;
-		description.depth_or_layers = description.levels = 1;
-		trace.stand_in = xgpu_vulkan_image_create(&description);
-		if (!trace.stand_in)
-			return 0;
-	}
+	if (!trace.stand_in && !(trace.stand_in = trace_stand_in(XGPU_VULKAN_FORMAT_RGBA16F)))
+		return 0;
+	if (!trace.stand_in_records && !(trace.stand_in_records = trace_stand_in(XGPU_VULKAN_FORMAT_RGBA32_UINT)))
+		return 0;
 	/* (the sets a draw of the work would bind: draw_body's) */
 	recording_begin();
 	if (!vk.push_textures && !(textures = texture_set(work->textures)))
 		return 0;
 	occlusion = occlusion_set();
 	hits = xgpu_vulkan_rt_hit_set();
-	outputs = trace_outputs_set(work->outputs);
+	outputs = trace_outputs_set(work->outputs, work->records);
 	if (!occlusion || !hits || !outputs)
 		return 0;
 	/* (what it reads, which the passes before it wrote, and writes) */
@@ -9381,6 +9402,8 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	for (index = 0; index < 3; index++)
 		if (work->outputs[index])
 			written[writes++] = work->outputs[index];
+	if (work->records)
+		written[writes++] = work->records;
 	commands = xgpu_vulkan_outside_begin(read, reads, written, writes);
 	vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, kernel->pipeline);
 	draws = vk.draw_set;
