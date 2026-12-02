@@ -3504,3 +3504,28 @@ void lights_prepare_for_object_static(
 
 	return;
 }
+
+/* port (render-only, read only: #1699): whether a light's colour and power
+can change only with its object, never on their own: attached to an object
+(not an unattached light fading by its transition, parent_light_index its
+start time; not a glow whose colour is set), and driven by none of the
+object's functions or change colours (light_new's function_index and
+color_function_index, from the attachment's primary scale function and
+change colour: object_definitions.h's object_attachment_definition). Its
+object (NONE none) */
+boolean light_port_constant(
+	long light_index,
+	long *object_index)
+{
+	struct light_datum const *light = light_data ? datum_try_and_get(light_data, light_index) : NULL;
+
+	*object_index = NONE;
+	if (!light)
+		return FALSE;
+	*object_index = light->object_index;
+	return light->parent_light_index == NONE &&
+		!TEST_FLAG(light->flags, _point_light_port_glow_bit) &&
+		light->object_index != NONE &&
+		light->function_index == NONE &&
+		light->color_function_index == NONE;
+}

@@ -987,6 +987,57 @@ static void steady_part_case(void)
 		"the part never moved far in a tick: the case shows nothing");
 }
 
+/* An object that does not move (a weapon lying still, turned on the ground): its nodes the same at every tick, so
+every frame draws them as its tick pose has them, bit for bit, at any part of a tick, at 30 and 120. A pose blended
+between two equal snapshots by their rotations' quaternions comes back a last bit off, differently at each frame's
+fraction: the ray-traced scene took that for a move each frame and demoted every still object (#1699) */
+#define STILL 0x00050005L
+
+static void still_case(short substep_count)
+{
+	long frame, at;
+	short node_index;
+
+	world_new(substep_count);
+	object_add(STILL, _object_type_weapon, NONE, 3);
+	object_place(STILL, 3.0f, -2.0f, 0.5f);
+	at = absolute(STILL);
+	/* (a basis no quaternion holds in its last bits: turned 37 degrees about z, tipped 11 about its left) */
+	for (node_index = 0; node_index < 3; node_index++)
+	{
+		real_matrix4x3 *m = &world_nodes[at][node_index];
+		real cy = (real)cos(0.6457718), sy = (real)sin(0.6457718), cp = (real)cos(0.1919862), sp = (real)sin(0.1919862);
+
+		m->forward.i = cy * cp;
+		m->forward.j = sy * cp;
+		m->forward.k = -sp;
+		m->left.i = -sy;
+		m->left.j = cy;
+		m->left.k = 0.0f;
+		m->up.i = cy * sp;
+		m->up.j = sy * sp;
+		m->up.k = cp;
+	}
+	for (frame = 0; frame < 100; frame++)
+	{
+		real_matrix4x3 const *drawn;
+
+		world_substep();
+		if (ticks_ended < 3)
+			continue;
+		frame_begin(random_part());
+		drawn = render_interpolation_object_node_matrices(STILL);
+		CHECK(drawn, "frame %ld: not drawn between the ticks", frame);
+		for (node_index = 0; node_index < 3; node_index++)
+			CHECK(!memcmp(&drawn[node_index], &world_nodes[at][node_index], sizeof(drawn[node_index])),
+				"frame %ld (%.3f of a tick): node %d of an object that never moved drawn off its pose (forward %.9g "
+				"%.9g %.9g, posed %.9g %.9g %.9g)", frame, fake_fraction, node_index, drawn[node_index].forward.i,
+				drawn[node_index].forward.j, drawn[node_index].forward.k, world_nodes[at][node_index].forward.i,
+				world_nodes[at][node_index].forward.j, world_nodes[at][node_index].forward.k);
+		render_interpolation_frame_end();
+	}
+}
+
 int main(int argc, char **argv)
 {
 	char name[64];
@@ -1035,6 +1086,10 @@ int main(int argc, char **argv)
 		scripted_camera_case(1, 2.9, 61.3);
 	else if (!strcmp(argv[1], "steady_part"))
 		steady_part_case();
+	else if (!strcmp(argv[1], "still"))
+		still_case(1);
+	else if (!strcmp(argv[1], "still_120"))
+		still_case(4);
 	else if (!strcmp(argv[1], "vr_release"))
 		case_vr_release();
 	else if (!strcmp(argv[1], "lead"))

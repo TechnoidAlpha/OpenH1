@@ -18,7 +18,8 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["classic", "substeps", "substeps_60", "carried", "camera_slow", "projectile", "projectile_late",
          "projectile_turning", "vr_release", "respawn", "respawn_120", "scripted_camera", "scripted_camera_120",
-         "scripted_camera_fast", "scripted_camera_fast_120", "scripted_camera_cut", "steady_part", "lead",
+         "scripted_camera_fast", "scripted_camera_fast_120", "scripted_camera_cut", "steady_part", "still", "still_120",
+         "lead",
          "lead_60", "lead_glide", "lead_classic"]
 
 # a fault in the code, and the case that must catch it
@@ -93,6 +94,8 @@ NEGATIVE_CONTROLS = {
     "new-pose-blended": (("\t\t\tif (!(moved <= NODE_SNAP_DISTANCE + (steady ? NODE_STEADY_GROWTH * "
                           "moves_before[node_index] : 0.0f)))",
                           "\t\t\tif (0)"), "steady_part"),
+    # an object that never moved blended between its two equal snapshots: its pose a last bit off each frame (#1699)
+    "still-blended": (("\tif (!memcmp(a, b, sizeof(*a)))", "\tif (0)"), "still"),
     # another's player drawn from the tick drawn's sub-steps, a tick behind, not its newest
     "lead-a-tick-behind": (("\treturn (short)(interpolation_substep_index + interpolation_substep_count - 1);",
                             "\treturn interpolation_substep_index;"), "lead"),

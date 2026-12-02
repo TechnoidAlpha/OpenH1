@@ -19,7 +19,7 @@ light_count struct lt_input_light, then lamp_count struct lt_input_lamp.
 
 /* the layout's version: raised when a member changes (an older recording's
 inputs are then not taken) */
-#define LT_INPUTS_VERSION 3
+#define LT_INPUTS_VERSION 4
 /* the sky's lights taken (the sky tag's block) */
 #define LT_INPUTS_SKY_LIGHTS 64
 /* the frame's lights taken (dynamic_lights_submit's count; more, and the
@@ -78,6 +78,10 @@ struct lt_input_light
 	world_rt_gel_slot: the gel's cube map, which the light pass projects as
 	the gel pass does), 0 none */
 	unsigned int gel_texture_slot;
+	/* whether it can never change its power, colour or place, from its tags
+	(lt_lights.c's lt_light_still; xgpu_stream.h's XGPU_LT_LIGHT_STILL: a
+	hint the backend demotes where it sees a change, #1699) */
+	unsigned int still;
 };
 
 /* one of the sky's lights, as the tag has it, its direction worked out (the

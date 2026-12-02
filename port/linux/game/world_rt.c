@@ -133,6 +133,9 @@ struct world_rt_slot
 	/* a material's alpha map (its texture read now at a map's load, for
 	its micromaps: world_rt_preload) */
 	int alpha;
+	/* a material's lightmap page, and whether its size went to the renderer
+	(world_rt_lightmap_sizes) */
+	int lightmap, size_sent;
 };
 /* (a map's slot whose texture was found loaded is found again only after
 the texture cache lets a texture go: world_rt_textures_frame) */
@@ -287,6 +290,9 @@ this map, world_rt_material_of) */
 	struct world_ao_instance *sent_instances;
 	long sent_count;
 	int instances_sent;
+	/* (and with the ray-traced lighting, each instance's facts, the frame's
+	and those last sent with the whole list: world_rt_instance_facts) */
+	unsigned int (*facts)[2], (*sent_facts)[2];
 	struct world_ao_instance_move *moves;
 	struct world_rt_pose *sent_poses, *pose_changes;
 	long sent_pose_count;
@@ -670,6 +676,8 @@ is found again only then), an image's as its serial changes, and an
 image's slot emptied as the image is deleted (its pixels are freed a few
 frames later: the renderer reads a slot's texture every frame, so it must
 be told before then) */
+static void world_rt_lightmap_sizes(void);
+
 static void world_rt_textures_frame(void)
 {
 	struct world_rt_texture changed[WORLD_RT_TEXTURES];
@@ -705,6 +713,39 @@ static void world_rt_textures_frame(void)
 	}
 	if (count)
 		halo_world_rt_textures(changed, count);
+	world_rt_lightmap_sizes();
+}
+
+/* (world_rt_textures_frame) with the ray-traced lighting, the lightmap
+pages' sizes the renderer has not had (#1699; xgpu_stream.h's WORLD_AO_MESH
+_TEXTURE_FACTS): each material's lightmap slot's, from its bitmap tag, once a
+map; their texels are never loaded with the pass on, so their headers never
+come (the live bake sizes its store by Bungie's lightmap density) */
+static void world_rt_lightmap_sizes(void)
+{
+	unsigned int pairs[WORLD_RT_TEXTURES][2];
+	unsigned long count = 0;
+	long index;
+
+	if (!lt_lights_pass_on())
+		return;
+	for (index = 1; world_rt.slots && index < world_rt.slot_count; index++)
+	{
+		struct world_rt_slot *slot = &world_rt.slots[index];
+		unsigned long size;
+
+		if (!slot->lightmap || slot->size_sent || slot->cube || slot->image)
+			continue;
+		slot->size_sent = 1;
+		size = world_rt_source_lightmap_size(&slot->map);
+		if (!size)
+			continue;
+		pairs[count][0] = (unsigned int)index;
+		pairs[count][1] = (unsigned int)size;
+		count++;
+	}
+	if (count)
+		halo_world_rt_facts(WORLD_RT_FACTS_TEXTURES, &pairs[0][0], count);
 }
 
 unsigned int world_rt_gel_slot(long bitmap_group)
@@ -959,6 +1000,8 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->normal_map = world_rt_slot(NULL, source->normal_image);
 	made->orm_map = world_rt_slot(NULL, source->orm_image);
 	made->lightmap = world_rt_slot(lightmap, 0);
+	if (made->lightmap && world_rt.slots)
+		world_rt.slots[made->lightmap].lightmap = 1;
 	/* (a traced transparent one's word its transmission: xgpu_stream.h's
 	XGPU_WORLD_RT_TRANSMISSION_*; it has no self-illumination) */
 	made->self_illumination = (source->flags & WORLD_RT_MATERIAL_TRANSPARENT) && source->transmission ?
@@ -1891,13 +1934,46 @@ static void world_rt_poses_send(long pose_count)
 	world_rt.sent_pose_count = pose_count;
 }
 
+/* each instance's facts for the renderer (#1699; xgpu_stream.h's WORLD_AO_MESH
+_INSTANCE_FACTS), with the ray-traced lighting: its object's handle (0xFFFFFFFF
+the structure, a first-person model) and whether it can never move (the
+structure; an object world_rt_source_still says so). Whether they are made */
+static int world_rt_instance_facts(long count)
+{
+	long index;
+
+	if (!lt_lights_pass_on() || !world_rt.instance_objects)
+		return 0;
+	if (!world_rt.facts)
+		world_rt.facts = malloc(sizeof(*world_rt.facts) * WORLD_RT_INSTANCES);
+	if (!world_rt.sent_facts)
+		world_rt.sent_facts = malloc(sizeof(*world_rt.sent_facts) * WORLD_RT_INSTANCES);
+	if (!world_rt.facts || !world_rt.sent_facts)
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		long object = world_rt.instance_objects[index][0];
+		unsigned int kind = world_rt.instances[index].kind;
+		int still = kind == WORLD_RT_STRUCTURE && object == -1 ? 1 :
+			kind == WORLD_RT_FIRST_PERSON || kind == WORLD_RT_PLAYER || kind == WORLD_RT_GLOW ? 0 :
+			world_rt_source_still(object);
+
+		world_rt.facts[index][0] = object == -1 ? 0xFFFFFFFFu : (unsigned int)object;
+		world_rt.facts[index][1] = still ? WORLD_RT_FACT_STILL : 0u;
+	}
+	return 1;
+}
+
 /* the frame's instances handed to the renderer: the whole list where its
-set changed (an instance's mesh, owner, kind or pad, or their count), else
-the moved ones' transforms alone, else nothing (the renderer's scene stands) */
+set changed (an instance's mesh, owner, kind or pad, or their count) or,
+with the ray-traced lighting, its instances' facts did (each whole list
+after its facts), else the moved ones' transforms alone, else nothing (the
+renderer's scene stands) */
 static void world_rt_instances_send(long count)
 {
 	long index, moves = 0;
 	int whole = !world_rt.instances_sent || count != world_rt.sent_count;
+	int facts = world_rt_instance_facts(count);
 
 	if (!world_rt.sent_instances)
 		world_rt.sent_instances = malloc(sizeof(*world_rt.sent_instances) * WORLD_RT_INSTANCES);
@@ -1915,8 +1991,20 @@ static void world_rt_instances_send(long count)
 
 		whole = now->mesh != was->mesh || now->owner != was->owner || now->kind != was->kind || now->pad != was->pad;
 	}
+	/* (an instance's facts changed: an object of another handle, the same
+	mesh and owner (a slot's datum made again), sends the whole list too) */
+	if (facts && !whole)
+		whole = !!memcmp(world_rt.facts, world_rt.sent_facts, sizeof(*world_rt.facts) * (size_t)count);
 	if (whole)
+	{
+		/* (the facts before the list they are of) */
+		if (facts)
+		{
+			halo_world_rt_facts(WORLD_RT_FACTS_INSTANCES, &world_rt.facts[0][0], (unsigned long)count);
+			memcpy(world_rt.sent_facts, world_rt.facts, sizeof(*world_rt.facts) * (size_t)count);
+		}
 		halo_world_ao_instances(world_rt.instances, (unsigned long)count);
+	}
 	else
 	{
 		for (index = 0; index < count; index++)
@@ -2478,6 +2566,8 @@ void world_rt_map_unloaded(void)
 	world_rt.instances_sent = world_rt.colours_sent = 0;
 	world_rt.sent_count = world_rt.sent_pose_count = 0;
 	world_rt.sent_colour_count = 0;
+	/* (the objects' classes are the map's: a handle may be another's in the next) */
+	world_rt_source_still_forget();
 	world_rt.full_logged = 0;
 	world_rt.count_triangles = 0;
 	world_rt.render_bytes = world_rt.skinned_bytes = 0;

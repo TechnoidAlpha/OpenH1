@@ -1384,6 +1384,14 @@ void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_mo
 		XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM);
 }
 
+void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, unsigned long count)
+{
+	if (kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS)
+		world_rt_records(pairs, count, 8u, kind, XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM);
+	else if (kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS)
+		world_rt_records(pairs, count, 8u, kind, XGPU_WORLD_RT_TEXTURES);
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)

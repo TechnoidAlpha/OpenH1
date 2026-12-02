@@ -812,6 +812,15 @@ static void matrix_blend_rotations(
 	real t,
 	real_matrix4x3 *result)
 {
+	/* a node that did not move between the ticks is drawn as it is, bit for
+	bit: blended through its rotation's quaternion it comes back a last bit
+	off, differently at each frame's fraction (the ray-traced scene's still
+	objects seen moving every frame, #1699) */
+	if (!memcmp(a, b, sizeof(*a)))
+	{
+		*result = *b;
+		return;
+	}
 	result->scale = lerp(a->scale, b->scale, t);
 	point_lerp(&a->position, &b->position, t, &result->position);
 	if (rotation_a->is_rotation && rotation_b->is_rotation)

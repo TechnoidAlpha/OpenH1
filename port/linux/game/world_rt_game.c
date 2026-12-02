@@ -30,6 +30,8 @@ nodes. Read only; render-only.
 #include "scenario/scenario.h"
 #include "shaders/shader_definitions.h"
 #include "objects/objects.h"
+#include "devices/devices.h"
+#include "scenario/scenario_definitions.h"
 #include "game/game.h"
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
@@ -1435,6 +1437,179 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 	if (!bitmap || bitmap->type != _world_rt_bitmap_type_2d)
 		return NULL;
 	return _texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE);
+}
+
+unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *map)
+{
+	struct bitmap_data const *bitmap;
+
+	if (map->bitmap == NONE || map->index < 0 || !tag_index_is_group(map->bitmap, BITMAP_GROUP_TAG))
+		return 0;
+	/* (the bitmap tag's own block, its texels never read: the lightmap
+	page's width and height as the lightmap tool laid it out) */
+	bitmap = bitmap_group_try_and_get_bitmap(map->bitmap, map->index);
+	if (!bitmap || bitmap->width <= 0 || bitmap->height <= 0)
+		return 0;
+	return (unsigned long)(unsigned short)bitmap->width | (unsigned long)(unsigned short)bitmap->height << 16;
+}
+
+/* (world_rt_source_still) whether a name (length of it) is among the
+scenario's script string constants (NUL-separated): what the scripts can
+name an object or a device group by */
+static int still_script_string(struct scenario const *scenario, char const *name, size_t length)
+{
+	char const *strings = (char const *)scenario->hs_string_constants.address, *at, *end;
+
+	if (!strings || scenario->hs_string_constants.size <= 0 || !length)
+		return 0;
+	end = strings + scenario->hs_string_constants.size;
+	for (at = strings; at < end; at += strnlen(at, (size_t)(end - at)) + 1)
+	{
+		if ((size_t)(end - at) > length && !memcmp(at, name, length) && !at[length])
+			return 1;
+	}
+	return 0;
+}
+
+/* whether a placement's name is one the scripts name (a name out of the
+table's range taken as named) */
+static int still_script_named(short name_index)
+{
+	struct scenario *scenario = global_scenario_get();
+	struct scenario_object_name const *name;
+
+	if (name_index == NONE)
+		return 0;
+	if (!scenario || !scenario->object_names.address || name_index < 0 || name_index >= scenario->object_names.count)
+		return 1;
+	name = TAG_BLOCK_GET_ELEMENT(&scenario->object_names, name_index, struct scenario_object_name);
+	return still_script_string(scenario, name->name, strnlen(name->name, sizeof(name->name)));
+}
+
+/* the scenario's device groups that can change, found once a map (devices.c:
+a group's value is set by a control using it as its position group
+(device_controls.c's device_group_set_desired_value), by a machine moving on
+its position group (device_machines.c's doors), by the scripts by the group's
+name (hs.c's device_group_set) or by a device they name (device_set_power,
+device_set_position: that device's power and position groups)). A group none
+of those reach keeps its initial value for the map: a light fixture on it
+never changes. Devices made later than the first question are not seen here;
+a light of theirs that changes is demoted by the renderer */
+#define STILL_GROUPS 256
+#define STILL_GROUP_BYTES 0x34
+static struct
+{
+	void const *scenario;
+	unsigned char changes[STILL_GROUPS];
+} still_groups;
+
+static void still_group_mark(short group)
+{
+	if (group >= 0 && group < STILL_GROUPS)
+		still_groups.changes[group] = 1;
+}
+
+static int still_group_changes(short group)
+{
+	struct scenario *scenario = global_scenario_get();
+
+	if (group == NONE)
+		return 0;
+	if (!scenario || group < 0 || group >= scenario->device_groups.count || group >= STILL_GROUPS ||
+		!scenario->device_groups.address)
+		return 1;
+	if (still_groups.scenario != scenario)
+	{
+		struct object_iterator iterator;
+		struct object_datum const *object;
+		long index;
+
+		memset(still_groups.changes, 0, sizeof(still_groups.changes));
+		/* (by its name: scenario_device_group's first 32 bytes, devices.c) */
+		for (index = 0; index < scenario->device_groups.count && index < STILL_GROUPS; index++)
+		{
+			char const *name = (char const *)scenario->device_groups.address + index * STILL_GROUP_BYTES;
+
+			if (still_script_string(scenario, name, strnlen(name, 32)))
+				still_groups.changes[index] = 1;
+		}
+		object_iterator_new(&iterator, _object_mask_device, 0);
+		while ((object = (struct object_datum const *)object_iterator_next(&iterator)) != NULL)
+		{
+			struct device_datum const *device = (struct device_datum const *)object;
+
+			if (object->object.type == _object_type_control || object->object.type == _object_type_machine)
+				still_group_mark(device->device.position_group_index);
+			if (still_script_named(object->object.name_index))
+			{
+				still_group_mark(device->device.power_group_index);
+				still_group_mark(device->device.position_group_index);
+			}
+		}
+		still_groups.scenario = scenario;
+	}
+	return still_groups.changes[group];
+}
+
+/* (its answers: by the datum's absolute index, its handle and class, 1
+still, -1 not, 0 not yet asked; forgotten with the map) */
+#define STILL_SLOTS 8192
+static struct
+{
+	long handle;
+	signed char still;
+} still_cache[STILL_SLOTS];
+
+void world_rt_source_still_forget(void)
+{
+	memset(still_cache, 0, sizeof(still_cache));
+	still_groups.scenario = NULL;
+}
+
+int world_rt_source_still(long object_index)
+{
+	unsigned long slot = (unsigned long)object_index & 0xffffu;
+	struct object_datum const *object;
+	struct object_definition const *definition;
+	int still;
+
+	if (object_index == NONE)
+		return 0;
+	if (slot < STILL_SLOTS && still_cache[slot].still && still_cache[slot].handle == object_index)
+		return still_cache[slot].still > 0;
+	object = (struct object_datum const *)object_try_and_get(object_index);
+	if (!object)
+		return 0;
+	definition = object->definition_index != NONE ?
+		(struct object_definition const *)tag_get(OBJECT_DEFINITION_TAG, object->definition_index) : NULL;
+	/* (by its type: scenery, sound scenery and light fixtures alone; units,
+	vehicles, items, projectiles and garbage have physics or are held, and
+	machines and controls move by their device groups) */
+	still = definition && (object->object.type == _object_type_scenery ||
+		object->object.type == _object_type_sound_scenery || object->object.type == _object_type_light_fixture);
+	/* (attached to nothing: a child moves with its parent) */
+	still = still && object->object.parent_object_index == NONE;
+	/* (no animation graph: scenery_new plays its definition's looping
+	animation where it has one, scenery.c) */
+	still = still && definition->object.animation_graph.index == NONE;
+	/* (a light fixture whose device groups, if any, never change: no
+	control, machine, script or scripted device sets them, still_group_changes) */
+	if (still && object->object.type == _object_type_light_fixture)
+	{
+		struct device_datum const *device = (struct device_datum const *)object;
+
+		still = !still_group_changes(device->device.power_group_index) &&
+			!still_group_changes(device->device.position_group_index);
+	}
+	/* (and not named by the scripts: object_teleport, object_destroy,
+	device_set_power and the like reach an object by its name) */
+	still = still && !still_script_named(object->object.name_index);
+	if (slot < STILL_SLOTS)
+	{
+		still_cache[slot].handle = object_index;
+		still_cache[slot].still = still ? 1 : -1;
+	}
+	return still;
 }
 
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)

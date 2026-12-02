@@ -84,6 +84,8 @@ enum
 	XGPU_LT_LIGHT_SKY_DOME = 1 << 16,
 	/* (an EMITTER's: its set solved from the lightmap, the level lit live) */
 	XGPU_LT_LIGHT_EMITTER_SOLVED = 1 << 17,
+	/* (xgpu_stream.h's: it can never change, from its tags, #1699) */
+	XGPU_LT_LIGHT_STILL = 1 << 18,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as

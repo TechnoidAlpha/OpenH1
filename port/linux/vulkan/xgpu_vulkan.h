@@ -1082,10 +1082,11 @@ changed: its word and its count; its generation (a new list a new one; 0
 none) */
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
 /* whether the light tree's inputs from the list (xgpu_vulkan_rt_emitters')
-are as at the last call: the list has no object's entries (their places,
-skinning and colours are the frame's) and none of its materials' animated
-values (this frame's copy, xgpu_vulkan_rt_material_frame) changed since the
-last call. Called once a frame the tree is made (each call keeps what it
+are as at the last call: its objects' entries' inputs the same (each
+slot's instance's transform, built id and glows, none skinned, the
+instances' colours not given again: #1699) and none of its materials'
+animated values (this frame's copy, xgpu_vulkan_rt_material_frame) changed
+since the last call. Called once a frame the tree is made (each call keeps what it
 found) */
 int xgpu_vulkan_rt_emitters_still(void);
 /* whether the hit sets' textures, as this submission's sets name them,
@@ -1129,6 +1130,27 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 /* the instances that moved since (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;
 void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, uint32_t count);
+/* the scene's facts (#1699; lt/scene_records.glsl, ~/dev/rt2-scene-records.md).
+Taken: the next instances' (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_FACTS,
+count pairs: object handle, XGPU_WORLD_RT_FACT_*) and the lightmap pages'
+sizes (_TEXTURE_FACTS: slot, width | height << 16) */
+void xgpu_vulkan_rt_instance_facts(const uint32_t *pairs, uint32_t count);
+void xgpu_vulkan_rt_texture_facts(const uint32_t *pairs, uint32_t count);
+/* Read (render thread): a given instance's (its index in the list given)
+SCENE_INSTANCE_* flags (STILL: classed still by the game and never seen to
+move this map; DEMOTED: classed still, seen to move; MOVED: changed in the
+last change record) and its object's handle (0xFFFFFFFF the structure, or
+not known); a lightmap page's size by its texture slot (width | height <<
+16, each also given where asked; 0 not known); and the change record the
+last xgpu_vulkan_rt_build made (once a submission: the instances moved or
+new since the record before, the light list's changes), NULL none. With the
+light-transport pass on, the scene's copy of the instances' records in the
+hit table (SCENE_INSTANCE at SCENE_INSTANCE_AT + the scene's copy) holds the
+same flags, object and transform by the built instance's id */
+struct scene_changes;
+uint32_t xgpu_vulkan_rt_instance_flags(uint32_t given, uint32_t *object);
+uint32_t xgpu_vulkan_rt_lightmap_size(uint32_t slot, uint32_t *width, uint32_t *height);
+const struct scene_changes *xgpu_vulkan_rt_changes(void);
 /* the scene's own kernels' pipelines made (a map's preparation) */
 void xgpu_vulkan_rt_prepare(void);
 /* the loading screen's state (xgpu_vulkan_loading): with the game's first
