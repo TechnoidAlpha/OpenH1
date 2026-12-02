@@ -654,6 +654,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
 		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */
 		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
+		/* (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make) */
+		{ "emitters.comp", lt_emitters_spirv, sizeof(lt_emitters_spirv) / sizeof(uint32_t) },
 	};
 	size_t index, length = strlen(source);
 	char lean[64];
@@ -1901,7 +1903,7 @@ static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lam
 		best = reach * reach;
 		if (isfinite(middle[0]) && isfinite(best))
 		{
-			int low = 0, high = sorted_count, first, at;
+			int low = 0, high = sorted_count, first, at, up, down;
 
 			/* (the owner's run, and the first of it at or past the lamp's x) */
 			while (low < high)
@@ -1925,21 +1927,34 @@ static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lam
 				else
 					high = mid;
 			}
-			for (at = low; at < sorted_count && lt_lamp_was[window][sorted[at]].owner == owner; at++)
+			/* (both ways at once, the nearer x first: the match is found
+			early, the nearest so far shrinks, and the walk stops a way as
+			soon as its x term alone is more than it. Walking one way to its
+			end first, a lamp whose match was the other way (an object moving
+			along -x) walked all of its owner's lamps within its reach. The
+			lamps found are the same: the order a lamp's candidates are
+			weighed in does not change which wins (the nearest, the first in
+			the list where two are as near), and no candidate that could win
+			is passed by (its x term is never more than its distance, which
+			is never more than the nearest so far)) */
+			for (up = low, down = low - 1;;)
 			{
-				float d = middle[0] - lt_lamp_was[window][sorted[at]].middle[0];
+				float d_up = 0.0f, d_down = 0.0f;
+				int up_open = up < sorted_count && lt_lamp_was[window][sorted[up]].owner == owner, down_open = down >= first;
 
-				if (d * d > best)
+				if (up_open)
+				{
+					d_up = middle[0] - lt_lamp_was[window][sorted[up]].middle[0];
+					up_open = !(d_up * d_up > best);
+				}
+				if (down_open)
+				{
+					d_down = middle[0] - lt_lamp_was[window][sorted[down]].middle[0];
+					down_open = !(d_down * d_down > best);
+				}
+				if (!up_open && !down_open)
 					break;
-				if (!taken[sorted[at]])
-					LT_LAMP_WEIGH(sorted[at]);
-			}
-			for (at = low - 1; at >= first; at--)
-			{
-				float d = middle[0] - lt_lamp_was[window][sorted[at]].middle[0];
-
-				if (d * d > best)
-					break;
+				at = up_open && (!down_open || d_up * d_up <= d_down * d_down) ? up++ : down--;
 				if (!taken[sorted[at]])
 					LT_LAMP_WEIGH(sorted[at]);
 			}

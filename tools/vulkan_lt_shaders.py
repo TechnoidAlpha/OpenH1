@@ -22,6 +22,7 @@ its modes that light hits alone (e1_indirect_<part>.frag).
 The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
 The lean light transport (HALO_LT_LEAN=1): the indirect light's kernels again with LT_LEAN.
 The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp, a compute kernel.
+The light tree's emitters' list (xgpu_vulkan_rt.c's rt_emitters_gpu_make): lt/emitters.comp, a compute kernel.
 """
 
 from __future__ import annotations
@@ -103,7 +104,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the sky map: xgpu_vulkan_lt_sky.c)
            ("lt_sky_spirv", "sky.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
-           ("lt_omm_spirv", "omm.comp", [])]
+           ("lt_omm_spirv", "omm.comp", []),
+           # (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
+           ("lt_emitters_spirv", "emitters.comp", [])]
 
 
 def kernel_name(source: str, defines=()) -> str:

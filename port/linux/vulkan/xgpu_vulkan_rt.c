@@ -137,6 +137,13 @@ tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
 #define RT_EMITTER_LISTS 4
+/* (the list's entries made on the GPU, lt/emitters.comp: rt_emitters_gpu.
+Its kernel's sets in turn, the most groups a making dispatches (each
+invocation then takes every so manyth triangle), and a mesh's ranks that
+cannot be had (rt_emitter_statics)) */
+#define RT_EMITTERS_SETS 8
+#define RT_EMITTERS_GROUPS 1024u
+#define RT_NO_RANKS 0xFFFFFFFFu
 #define RT_NOT_BUILT 0xFFFFFFFFu
 #define RT_HIT_SETS 8u
 /* (as the shaders read it: xgpu_spirv.h's XGPU_SPIRV_RT_HIT_*, which
@@ -242,6 +249,13 @@ struct rt_mesh
 	struct rt_buffer micromap_storage, micromap_indices;
 	VkMicromapUsageEXT micromap_usages[RT_OMM_LEVELS];
 	VkAccelerationStructureTrianglesOpacityMicromapEXT micromap_link;
+	/* (an indexed one the emitters' list has taken: rt_emitter_statics)
+	its triangles' materials, a (material, its triangles) pair each, by
+	material, and their count; and the hit table's word of its triangles'
+	ranks (each the number of its triangles before it with its material:
+	0 not yet found, RT_NO_RANKS where they cannot be had) */
+	uint32_t (*emitter_materials)[2];
+	uint32_t emitter_material_count, emitter_ranks;
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -385,6 +399,23 @@ static struct
 	uint32_t emitter_keys_version;
 	uint64_t meshes_serial;
 	uint32_t emitter_slot_count;
+	/* (the list's entries made on the GPU: rt_emitters_gpu) its kernel's
+	layout, pipeline layout, pipeline, pool and sets (each its last
+	submission); 1 where it cannot be had (HALO_RT_EMITTERS_CPU=1 asks for
+	the CPU's making, checking); the current list's jobs (kept while it is
+	the list: a larger hit table has its entries made again, from them:
+	rt_emitters_gpu_again), their triangles, and whether the current list's
+	entries are the GPU's */
+	VkDescriptorSetLayout emitters_layout;
+	VkPipelineLayout emitters_pipeline_layout;
+	VkPipeline emitters_pipeline;
+	VkDescriptorPool emitters_pool;
+	VkDescriptorSet emitters_sets[RT_EMITTERS_SETS];
+	uint64_t emitters_set_used[RT_EMITTERS_SETS];
+	int emitters_gpu_failed, emitters_gpu;
+	struct rt_buffer emitters_jobs;
+	uint32_t emitters_jobs_triangles;
+	PFN_vkCmdPushConstants push_constants;
 	/* (each given instance's built id in the current scene, or
 	RT_NOT_BUILT) */
 	uint32_t built_of[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
@@ -522,6 +553,7 @@ static struct
 static void rt_skinned_release(uint32_t index);
 static struct rt_skinned *rt_skinned_find(uint32_t key);
 static void rt_omm_free(struct rt_mesh *mesh);
+static void rt_emitters_gpu_again(void);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
 	const float *inverses, uint32_t node_count);
 
@@ -750,6 +782,7 @@ static void rt_meshes_release(void)
 		free(mesh->positions);
 		free(mesh->indices);
 		free(mesh->inverses);
+		free(mesh->emitter_materials);
 		free(mesh);
 		rt.meshes[id] = NULL;
 		rt.meshes_serial++;
@@ -783,6 +816,10 @@ static void rt_meshes_release(void)
 	/* (the emitters' list was in it: made again, a new generation, from the
 	next map's) */
 	rt.emitters_at = rt.emitters_count = rt.emitters_objects = 0;
+	rt.emitters_gpu = 0;
+	if (rt.emitters_jobs.buffer)
+		rt_garbage_add(&rt.emitters_jobs, VK_NULL_HANDLE);
+	memset(&rt.emitters_jobs, 0, sizeof(rt.emitters_jobs));
 	rt.emitter_sources_made_count = 0;
 	memset(rt.emitter_lists, 0, sizeof(rt.emitter_lists));
 	rt.emitter_slot_count = 0;
@@ -855,6 +892,7 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 	free(mesh->positions);
 	free(mesh->indices);
 	free(mesh->inverses);
+	free(mesh->emitter_materials);
 	free(mesh);
 	rt.meshes[id] = NULL;
 	rt.meshes_serial++;
@@ -970,6 +1008,9 @@ static uint32_t rt_hit_room(uint32_t count)
 	rt.hit_buffer = buffer;
 	rt.hit_capacity = capacity;
 	rt.hit_version++;
+	/* (the CPU's copy has no entries the GPU made: the current list's made
+	again in the new buffer, before any work recorded from now reads it) */
+	rt_emitters_gpu_again();
 	at = rt.hit_used;
 	rt.hit_used += count;
 	return at;
@@ -1786,6 +1827,521 @@ static uint32_t rt_emitter_keys_now(uint32_t (*keys)[4], uint32_t room)
 	return made;
 }
 
+/* ---------- the list's entries made on the GPU (lt/emitters.comp)
+
+The list's 16 words an emitter are a function of what the GPU already has:
+the meshes' corners, positions and triangles' materials in the hit table,
+and each source's transform, owner, slot and emitting materials. The CPU
+made them by walking every triangle of every source twice (a count, then
+each entry written at its material's next place: ~125k entries, 8 MB, each
+time an emitting object first appears). Now it works out each source's
+place for each of its materials from the meshes' material counts alone
+(rt_emitter_statics, once a mesh), and the kernel writes every entry at
+its source's place for its material plus its rank in its mesh (how many of
+the mesh's triangles before it have its material). The CPU's counting sort
+put the entry there: within a material by source (the list's order), then
+by triangle; a source's triangles of one material all emit or none do (the
+answer is the source's and the material's). So the list is the same, word
+for word, in the same order (the corners' arithmetic is the CPU's,
+lt/emitters.comp says how). The header and the materials' ranges are the
+CPU's as before (xgpu_vulkan_rt_emitters_still reads them back); the box's
+words are the kernel's. Where the kernel cannot be had, the CPU makes the
+list as before. */
+
+/* a mesh's materials and its triangles' ranks (FALSE where they cannot be
+had: the CPU's making then). Once a mesh: the hit table keeps the ranks
+for the map's length, as it does the mesh's own words */
+static int rt_emitter_statics(uint32_t id)
+{
+	static uint32_t counts[XGPU_WORLD_RT_MATERIALS];
+	struct rt_mesh *mesh = id < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[id] : NULL;
+	uint32_t *ranks, triangle, material, materials_at, distinct = 0, at;
+
+	if (!mesh || !mesh->indexed || !rt.hit_words)
+		return 0;
+	if (mesh->emitter_ranks)
+		return mesh->emitter_ranks != RT_NO_RANKS;
+	mesh->emitter_ranks = RT_NO_RANKS;
+	if (!(ranks = malloc((size_t)mesh->count * 4u)))
+		return 0;
+	/* (as the CPU's making reads them: two to a word, the first low) */
+	materials_at = rt.hit_words[RT_HIT_MESH + id * 4u + 2u];
+	for (triangle = 0; triangle < mesh->count; triangle++)
+	{
+		material = (rt.hit_words[materials_at + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
+		ranks[triangle] = material < XGPU_WORLD_RT_MATERIALS ? counts[material]++ : 0u;
+	}
+	for (material = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
+		distinct += counts[material] != 0u;
+	mesh->emitter_materials = malloc((distinct ? distinct : 1u) * sizeof(*mesh->emitter_materials));
+	for (material = 0, distinct = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
+	{
+		if (!counts[material])
+			continue;
+		if (mesh->emitter_materials)
+		{
+			mesh->emitter_materials[distinct][0] = material;
+			mesh->emitter_materials[distinct][1] = counts[material];
+		}
+		distinct++;
+		counts[material] = 0;
+	}
+	at = mesh->emitter_materials ? rt_hit_room(mesh->count) : 0u;
+	if (at)
+		rt_hit_write(at, ranks, mesh->count);
+	free(ranks);
+	if (!at)
+	{
+		free(mesh->emitter_materials);
+		mesh->emitter_materials = NULL;
+		return 0;
+	}
+	mesh->emitter_material_count = distinct;
+	mesh->emitter_ranks = at;
+	return 1;
+}
+
+/* the kernel's pipeline, made the first time (FALSE: none, the CPU's
+making) */
+static int rt_emitters_pipeline_make(void)
+{
+	VkShaderModule module;
+	VkDescriptorSetLayoutBinding bindings[2];
+	VkDescriptorSetLayoutCreateInfo layout;
+	VkPushConstantRange push;
+	VkPipelineLayoutCreateInfo pipeline_layout;
+	VkComputePipelineCreateInfo pipeline;
+	VkDescriptorPoolSize size;
+	VkDescriptorPoolCreateInfo pool;
+	VkDescriptorSetLayout layouts[RT_EMITTERS_SETS];
+	VkDescriptorSetAllocateInfo allocate;
+	const char *cpu;
+	uint32_t which;
+
+	if (rt.emitters_pipeline)
+		return 1;
+	if (rt.emitters_gpu_failed)
+		return 0;
+	rt.emitters_gpu_failed = 1;
+	if ((cpu = getenv("HALO_RT_EMITTERS_CPU")) && atoi(cpu))
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: the light tree's emitters' list made on the CPU (HALO_RT_EMITTERS_CPU)");
+		return 0;
+	}
+	if (!rt.create_pipeline_layout || !rt.create_compute || !rt.bind_pipeline || !rt.bind_sets || !rt.dispatch ||
+		!rt.push_constants || !(module = xgpu_vulkan_lt_kernel("emitters.comp")))
+		goto failed;
+	memset(bindings, 0, sizeof(bindings));
+	for (which = 0; which < 2; which++)
+	{
+		bindings[which].binding = which;
+		bindings[which].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[which].descriptorCount = 1;
+		bindings[which].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	memset(&layout, 0, sizeof(layout));
+	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	layout.bindingCount = 2;
+	layout.pBindings = bindings;
+	if (rt.create_layout(rt.device, &layout, NULL, &rt.emitters_layout) != VK_SUCCESS)
+	{
+		rt.emitters_layout = VK_NULL_HANDLE;
+		goto failed;
+	}
+	memset(&push, 0, sizeof(push));
+	push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	push.size = 4;
+	memset(&pipeline_layout, 0, sizeof(pipeline_layout));
+	pipeline_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipeline_layout.setLayoutCount = 1;
+	pipeline_layout.pSetLayouts = &rt.emitters_layout;
+	pipeline_layout.pushConstantRangeCount = 1;
+	pipeline_layout.pPushConstantRanges = &push;
+	if (rt.create_pipeline_layout(rt.device, &pipeline_layout, NULL, &rt.emitters_pipeline_layout) != VK_SUCCESS)
+	{
+		rt.emitters_pipeline_layout = VK_NULL_HANDLE;
+		goto failed;
+	}
+	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	size.descriptorCount = RT_EMITTERS_SETS * 2u;
+	memset(&pool, 0, sizeof(pool));
+	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool.maxSets = RT_EMITTERS_SETS;
+	pool.poolSizeCount = 1;
+	pool.pPoolSizes = &size;
+	if (rt.create_pool(rt.device, &pool, NULL, &rt.emitters_pool) != VK_SUCCESS)
+	{
+		rt.emitters_pool = VK_NULL_HANDLE;
+		goto failed;
+	}
+	for (which = 0; which < RT_EMITTERS_SETS; which++)
+		layouts[which] = rt.emitters_layout;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocate.descriptorPool = rt.emitters_pool;
+	allocate.descriptorSetCount = RT_EMITTERS_SETS;
+	allocate.pSetLayouts = layouts;
+	if (rt.allocate_sets(rt.device, &allocate, rt.emitters_sets) != VK_SUCCESS)
+		goto failed;
+	memset(&pipeline, 0, sizeof(pipeline));
+	pipeline.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline.stage.module = module;
+	pipeline.stage.pName = "main";
+	pipeline.layout = rt.emitters_pipeline_layout;
+	if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.emitters_pipeline) != VK_SUCCESS)
+	{
+		rt.emitters_pipeline = VK_NULL_HANDLE;
+		goto failed;
+	}
+	memset(rt.emitters_set_used, 0, sizeof(rt.emitters_set_used));
+	rt.emitters_gpu_failed = 0;
+	return 1;
+failed:
+	host_logf(HOST_LOG_WARN, "vulkan: the light tree's emitters' list cannot be made on the GPU: made on the CPU");
+	return 0;
+}
+
+/* a set of the kernel's that no work still to run reads (-1 none: every
+one this frame's), the oldest waited for where none is free */
+static int rt_emitters_set(void)
+{
+	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed(), oldest = UINT64_MAX;
+	int which, set = -1;
+
+	for (which = 0; which < RT_EMITTERS_SETS; which++)
+	{
+		if (rt.emitters_set_used[which] < serial && rt.emitters_set_used[which] <= done)
+			return which;
+		if (rt.emitters_set_used[which] < oldest)
+		{
+			oldest = rt.emitters_set_used[which];
+			set = which;
+		}
+	}
+	if (set < 0 || oldest >= serial)
+		return -1;
+	xgpu_vulkan_wait(oldest);
+	return set;
+}
+
+/* the kernel's making of a list (jobs, its sources' triangles) into the
+hit table, recorded in the early commands (before every pass of the frame
+that reads the list): the entries and the box's least and most, then the
+box's extent, then the list read by everything after */
+static void rt_emitters_record(int set, const struct rt_buffer *jobs, uint32_t triangles)
+{
+	VkDescriptorBufferInfo buffers[2];
+	VkWriteDescriptorSet writes[2];
+	VkMemoryBarrier barrier;
+	VkCommandBuffer commands;
+	uint32_t mode, groups, index;
+
+	memset(buffers, 0, sizeof(buffers));
+	buffers[0].buffer = rt.hit_buffer.buffer;
+	buffers[0].range = VK_WHOLE_SIZE;
+	buffers[1].buffer = jobs->buffer;
+	buffers[1].range = VK_WHOLE_SIZE;
+	memset(writes, 0, sizeof(writes));
+	for (index = 0; index < 2; index++)
+	{
+		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[index].dstSet = rt.emitters_sets[set];
+		writes[index].dstBinding = index;
+		writes[index].descriptorCount = 1;
+		writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[index].pBufferInfo = &buffers[index];
+	}
+	rt.update_sets(rt.device, 2, writes, 0, NULL);
+	rt.emitters_set_used[set] = xgpu_vulkan_serial();
+	commands = xgpu_vulkan_early_commands();
+	rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.emitters_pipeline);
+	rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.emitters_pipeline_layout, 0, 1, &rt.emitters_sets[set], 0,
+		NULL);
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	groups = (triangles + 63u) / 64u;
+	mode = 0;
+	rt.push_constants(commands, rt.emitters_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &mode);
+	rt.dispatch(commands, groups < RT_EMITTERS_GROUPS ? groups : RT_EMITTERS_GROUPS, 1, 1);
+	/* (the box's least and most, all the groups', before its extent) */
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+		NULL, 0, NULL);
+	mode = 1;
+	rt.push_constants(commands, rt.emitters_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &mode);
+	rt.dispatch(commands, 1, 1, 1);
+	/* (the list written before every reader, and before a later making's
+	writes to the same words) */
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+		NULL, 0, NULL);
+}
+
+/* (whether a list is being made (xgpu_vulkan_rt_emitters): the last one's
+entries are not made again while it is, a larger hit table noted instead,
+and made again only where no list comes of it) */
+static int rt_emitters_making, rt_emitters_again_due;
+
+/* the current list's entries made again (a new, larger hit table: its
+CPU's copy has none of the GPU's words), into the new buffer, by the same
+jobs; its room marked as read this frame, so no later list takes it until
+the GPU is past this making */
+static void rt_emitters_gpu_again(void)
+{
+	int set;
+
+	if (!rt.emitters_gpu || !rt.emitters_jobs.buffer)
+		return;
+	if (rt_emitters_making)
+	{
+		rt_emitters_again_due = 1;
+		return;
+	}
+	set = rt_emitters_set();
+	if (set < 0)
+	{
+		/* (none: the list made again at its next asking) */
+		host_logf(HOST_LOG_WARN, "vulkan: the emitters' list could not be made again in the larger hit table");
+		rt.emitters_gpu = 0;
+		rt.emitter_sources_made_count = 0;
+		return;
+	}
+	rt_emitters_record(set, &rt.emitters_jobs, rt.emitters_jobs_triangles);
+	rt.emitter_lists[rt.emitter_list].used = xgpu_vulkan_serial();
+}
+
+/* (the kernel's state for one source of the list's order: its emitting
+materials' answers (by stamp), as the CPU's making finds them) */
+static uint32_t rt_emitters_stamp, rt_emitters_asked[XGPU_WORLD_RT_MATERIALS],
+	rt_emitters_answer[XGPU_WORLD_RT_MATERIALS];
+
+/* source k (rt.emitter_order's) begun: its glow and slot (RT_NOT_BUILT the
+structure's), and whether every material of it emits (a GLOW instance's) */
+static void rt_emitters_source(uint32_t k, uint32_t *glow, uint32_t *slot, uint32_t *all)
+{
+	uint32_t source = rt.emitter_order[k][2], mesh_id = rt.emitter_order[k][0], owner = rt.emitter_order[k][1], key;
+	uint32_t pair[2] = { owner, mesh_id }, low_s = 0, high_s = rt.emitter_slot_count;
+
+	if (!++rt_emitters_stamp)
+	{
+		memset(rt_emitters_asked, 0, sizeof(rt_emitters_asked));
+		rt_emitters_stamp = 1;
+	}
+	*glow = *all = 0;
+	*slot = RT_NOT_BUILT;
+	if (!(source & RT_EMITTER_KEYED))
+		return;
+	for (key = source & ~RT_EMITTER_KEYED; key < rt.emitter_key_count && rt.emitter_keys[key][0] == mesh_id &&
+		rt.emitter_keys[key][1] == owner; key++)
+	{
+		if (rt.emitter_keys[key][2] == RT_EMITTER_ALL)
+			*all = 1;
+		else if (rt.emitter_keys[key][2] < XGPU_WORLD_RT_MATERIALS)
+		{
+			rt_emitters_asked[rt.emitter_keys[key][2]] = rt_emitters_stamp;
+			rt_emitters_answer[rt.emitter_keys[key][2]] = 1u;
+		}
+		*glow |= rt.emitter_keys[key][3];
+	}
+	while (low_s < high_s)
+	{
+		uint32_t middle = (low_s + high_s) / 2u;
+
+		if (rt_emitter_slots_order(rt.emitter_slots[middle], pair) < 0)
+			low_s = middle + 1u;
+		else
+			high_s = middle;
+	}
+	*slot = low_s;
+}
+
+/* whether material emits on source k (begun by rt_emitters_source) */
+static uint32_t rt_emitters_emits(uint32_t k, uint32_t material, uint32_t all)
+{
+	uint32_t source = rt.emitter_order[k][2];
+
+	if (rt_emitters_asked[material] != rt_emitters_stamp)
+	{
+		rt_emitters_asked[material] = rt_emitters_stamp;
+		rt_emitters_answer[material] = source & RT_EMITTER_KEYED ? all : (uint32_t)rt_emitter_is(source, material);
+	}
+	return rt_emitters_answer[material];
+}
+
+/* a float's bits in an order that keeps the floats' (lt/emitters.comp's
+ordered) */
+static uint32_t rt_emitters_ordered(float value)
+{
+	uint32_t bits;
+
+	memcpy(&bits, &value, sizeof(bits));
+	return bits & 0x80000000u ? ~bits : bits | 0x80000000u;
+}
+
+/* the list of the ordered sources (rt.emitter_order's) made on the GPU:
+1 made (its word, entries and objects' entries out), 0 not (no room
+taken: the CPU's making then), -1 no room for it */
+static int rt_emitters_gpu_make(uint32_t ordered, uint32_t *made_at, uint32_t *made_count, uint32_t *made_objects)
+{
+	static uint32_t counts[XGPU_WORLD_RT_MATERIALS], objects[XGPU_WORLD_RT_MATERIALS], places[XGPU_WORLD_RT_MATERIALS];
+	struct rt_buffer jobs;
+	uint32_t k, index, material, total = 0, triangles = 0, pairs = 0, ranges = 0, first = 0, list, keyed_total = 0;
+	uint32_t glow, slot, all, header[8], *words, *range_words;
+	int set = 0;
+
+	if (!rt.hit_buffer.buffer || !rt_emitters_pipeline_make())
+		return 0;
+	/* (each source's mesh's materials and ranks: these may take room) */
+	for (k = 0; k < ordered; k++)
+		if (!rt_emitter_statics(rt.emitter_order[k][0]))
+			return 0;
+	/* (counted, as the CPU's first pass counts them: each material's
+	entries, and its objects') */
+	memset(counts, 0, sizeof(counts));
+	memset(objects, 0, sizeof(objects));
+	for (k = 0; k < ordered; k++)
+	{
+		const struct rt_mesh *mesh = rt.meshes[rt.emitter_order[k][0]];
+		uint32_t keyed = (rt.emitter_order[k][2] & RT_EMITTER_KEYED) != 0u;
+
+		rt_emitters_source(k, &glow, &slot, &all);
+		for (index = 0; index < mesh->emitter_material_count; index++)
+		{
+			material = mesh->emitter_materials[index][0];
+			if (!rt_emitters_emits(k, material, all))
+				continue;
+			counts[material] += mesh->emitter_materials[index][1];
+			objects[material] += keyed ? mesh->emitter_materials[index][1] : 0u;
+			total += mesh->emitter_materials[index][1];
+			keyed_total += keyed ? mesh->emitter_materials[index][1] : 0u;
+			pairs++;
+		}
+		triangles += mesh->count;
+	}
+	/* (the kernel's jobs and a set for it, before the list's room is taken:
+	nothing fails past it) */
+	memset(&jobs, 0, sizeof(jobs));
+	if (total && !rt_buffer_make((VkDeviceSize)(8u + 32u * ordered + 4u * pairs) * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		RT_HOST, &jobs))
+		return 0;
+	if (total && (set = rt_emitters_set()) < 0)
+	{
+		rt_buffer_free(&jobs);
+		return 0;
+	}
+	list = rt_emitter_list_room(8u + total * RT_EMITTER_WORDS + 3u * total);
+	if (!list)
+	{
+		rt_buffer_free(&jobs);
+		return -1;
+	}
+	/* (each material's first place, and its range after the entries, as
+	the CPU's: lt/light_tree.glsl's TREE_MATERIALS) */
+	range_words = malloc((size_t)(total ? total : 1u) * 3u * 4u);
+	for (material = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
+	{
+		places[material] = first;
+		if (!counts[material])
+			continue;
+		if (range_words)
+		{
+			range_words[ranges * 3u] = material;
+			range_words[ranges * 3u + 1u] = first;
+			range_words[ranges * 3u + 2u] = counts[material];
+		}
+		else
+		{
+			uint32_t range[3] = { material, first, counts[material] };
+
+			rt_hit_write(list + 8u + total * RT_EMITTER_WORDS + ranges * 3u, range, 3);
+		}
+		ranges++;
+		first += counts[material];
+	}
+	if (range_words && ranges)
+		rt_hit_write(list + 8u + total * RT_EMITTER_WORDS, range_words, 3u * ranges);
+	free(range_words);
+	/* (the header: the count, the box's least and most corners where the
+	kernel's atomics start from (the CPU's 1e30 and -1e30: its least and
+	its extent the kernel's), the ranges' count; no entries, the CPU's
+	zeros) */
+	header[0] = total;
+	for (index = 0; index < 3; index++)
+	{
+		header[1 + index] = total ? rt_emitters_ordered(1.0e30f) : 0u;
+		header[4 + index] = total ? rt_emitters_ordered(-1.0e30f) : 0u;
+	}
+	header[7] = ranges;
+	rt_hit_write(list, header, 8);
+	*made_at = list;
+	*made_count = total;
+	*made_objects = keyed_total;
+	if (rt.emitters_jobs.buffer)
+		rt_garbage_add(&rt.emitters_jobs, VK_NULL_HANDLE);
+	memset(&rt.emitters_jobs, 0, sizeof(rt.emitters_jobs));
+	rt.emitters_gpu = 0;
+	/* (nothing for the GPU to write) */
+	if (!total)
+		return 1;
+	/* (the jobs: the sources in the list's order, each material's place at
+	each source as the CPU's second pass takes them) */
+	words = jobs.mapped;
+	memset(words, 0, (size_t)(8u + 32u * ordered) * 4u);
+	words[0] = list;
+	words[1] = ordered;
+	words[2] = triangles;
+	words[3] = total;
+	pairs = 0;
+	triangles = 0;
+	for (k = 0; k < ordered; k++)
+	{
+		uint32_t mesh_id = rt.emitter_order[k][0], given = rt.emitter_order[k][2], *source = words + 8u + 32u * k;
+		const struct rt_mesh *mesh = rt.meshes[mesh_id];
+		const uint32_t *record = rt.hit_words + RT_HIT_MESH + mesh_id * 4u;
+
+		rt_emitters_source(k, &glow, &slot, &all);
+		source[0] = triangles;
+		source[1] = mesh->count;
+		source[2] = mesh_id;
+		source[3] = rt.emitter_order[k][1];
+		source[4] = slot;
+		source[5] = glow;
+		source[6] = given & RT_EMITTER_KEYED ? 0u : 1u;
+		source[7] = record[0];
+		source[8] = record[2];
+		source[9] = record[2] + (mesh->count + 1u) / 2u;
+		source[10] = mesh->emitter_ranks;
+		source[11] = pairs;
+		if (!(given & RT_EMITTER_KEYED))
+			memcpy(source + 16, rt.given[given].transform, sizeof(rt.given[given].transform));
+		for (index = 0; index < mesh->emitter_material_count; index++)
+		{
+			uint32_t *pair = words + 8u + 32u * ordered + 4u * pairs;
+
+			material = mesh->emitter_materials[index][0];
+			if (!rt_emitters_emits(k, material, all))
+				continue;
+			pair[0] = material;
+			pair[1] = places[material];
+			pair[2] = objects[material] != 0u;
+			pair[3] = 0u;
+			places[material] += mesh->emitter_materials[index][1];
+			pairs++;
+		}
+		source[12] = pairs - source[11];
+		triangles += mesh->count;
+	}
+	rt_emitters_record(set, &jobs, triangles);
+	rt.emitters_jobs = jobs;
+	rt.emitters_jobs_triangles = triangles;
+	rt.emitters_gpu = 1;
+	return 1;
+}
+
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 {
 	static uint32_t now[RT_EMITTER_KEYS][4];
@@ -1795,7 +2351,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	static int listed_valid;
 	uint32_t index, total = 0, list = 0, written = 0, header[8], keys_now, k, objects_written = 0;
 	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, size[3];
-	int pass, axis, fresh, same;
+	int pass, axis, fresh, same, gpu;
 
 	*at = *count = 0;
 	if (!rt.ready || !rt.hit_words)
@@ -1960,9 +2516,13 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		}
 		qsort(rt.emitter_order, ordered, sizeof(*rt.emitter_order), rt_emitter_order_by);
 		qsort(rt.emitter_slots, rt.emitter_slot_count, sizeof(*rt.emitter_slots), rt_emitter_slots_order);
+		/* (its entries made on the GPU where they can be, the same list:
+		rt_emitters_gpu_make; else by the CPU, below) */
+		rt_emitters_making = 1;
+		gpu = rt_emitters_gpu_make(ordered, &list, &written, &objects_written);
 		memset(counts, 0, sizeof(counts));
 		memset(objects, 0, sizeof(objects));
-		for (pass = 0; pass < 2; pass++)
+		for (pass = 0; pass < 2 && !gpu; pass++)
 		{
 			for (k = 0; k < ordered; k++)
 			{
@@ -2073,7 +2633,10 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 
 				list = rt_emitter_list_room(8u + total * RT_EMITTER_WORDS + 3u * total);
 				if (!list)
-					return 0;
+				{
+					gpu = -1;
+					break;
+				}
 				/* (each material's first place, and its range after the
 				entries: the shader's normalization, lt/light_tree.glsl's
 				TREE_MATERIALS) */
@@ -2095,17 +2658,39 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		}
 		header[7] = ranges;
 	}
-	written = written < total ? written : total;
-	for (axis = 0; axis < 3; axis++)
+	/* (no list made (no room): the last one kept, its entries made again
+	where the hit table grew meanwhile) */
+	rt_emitters_making = 0;
+	if (gpu < 0)
 	{
-		size[axis] = written ? high[axis] - low[axis] : 0.0f;
-		if (!written)
-			low[axis] = 0.0f;
+		if (rt_emitters_again_due)
+		{
+			rt_emitters_again_due = 0;
+			rt_emitters_gpu_again();
+		}
+		return 0;
 	}
-	header[0] = written;
-	memcpy(header + 1, low, sizeof(low));
-	memcpy(header + 4, size, sizeof(size));
-	rt_hit_write(list, header, 8);
+	rt_emitters_again_due = 0;
+	if (!gpu)
+	{
+		/* (the CPU's: its entries in the hit table's copy too, no jobs to
+		make them again from) */
+		if (rt.emitters_jobs.buffer)
+			rt_garbage_add(&rt.emitters_jobs, VK_NULL_HANDLE);
+		memset(&rt.emitters_jobs, 0, sizeof(rt.emitters_jobs));
+		rt.emitters_gpu = 0;
+		written = written < total ? written : total;
+		for (axis = 0; axis < 3; axis++)
+		{
+			size[axis] = written ? high[axis] - low[axis] : 0.0f;
+			if (!written)
+				low[axis] = 0.0f;
+		}
+		header[0] = written;
+		memcpy(header + 1, low, sizeof(low));
+		memcpy(header + 4, size, sizeof(size));
+		rt_hit_write(list, header, 8);
+	}
 	rt.emitters_at = list;
 	rt.emitters_count = written;
 	memcpy(rt.emitter_sources_made, rt.emitter_sources_now, rt.emitter_sources_count * sizeof(uint32_t));
@@ -4590,6 +5175,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	LOAD(vkCmdBindPipeline, bind_pipeline)
 	LOAD(vkCmdBindDescriptorSets, bind_sets)
 	LOAD(vkCmdDispatch, dispatch)
+	LOAD(vkCmdPushConstants, push_constants)
 	if (device->micromaps)
 	{
 		LOAD(vkCreateMicromapEXT, create_micromap)
@@ -4703,6 +5289,15 @@ void xgpu_vulkan_rt_destroy(void)
 		rt.destroy_pool(rt.device, rt.omm_pool, NULL);
 	if (rt.omm_layout)
 		rt.destroy_layout(rt.device, rt.omm_layout, NULL);
+	rt_buffer_free(&rt.emitters_jobs);
+	if (rt.emitters_pipeline)
+		rt.destroy_pipeline(rt.device, rt.emitters_pipeline, NULL);
+	if (rt.emitters_pipeline_layout)
+		rt.destroy_pipeline_layout(rt.device, rt.emitters_pipeline_layout, NULL);
+	if (rt.emitters_pool)
+		rt.destroy_pool(rt.device, rt.emitters_pool, NULL);
+	if (rt.emitters_layout)
+		rt.destroy_layout(rt.device, rt.emitters_layout, NULL);
 	if (rt.skin_pipeline)
 		rt.destroy_pipeline(rt.device, rt.skin_pipeline, NULL);
 	if (rt.skin_pipeline_layout)
