@@ -2122,6 +2122,22 @@ static uint64_t completed_serial(void)
 	return vk.completed;
 }
 
+/* whether the GPU has passed serial: completed_serial()'s answer, the
+driver asked only where what it said last does not settle it. The timeline
+only goes up, so a serial at or before the last value read has passed; it
+is signalled only by submit, with the serial being recorded (vk.serial) and
+then the next, so that one and later ones have not. (The render thread asks
+for each record it plays, a thousand times a frame: a call into the driver
+each time.) */
+static int serial_passed(uint64_t serial)
+{
+	if (serial <= vk.completed)
+		return 1;
+	if (serial >= vk.serial)
+		return 0;
+	return serial <= completed_serial();
+}
+
 static void garbage_collect(void);
 static void ring_reclaim(void);
 
@@ -2131,7 +2147,7 @@ static void serial_wait(uint64_t serial)
 	VkSemaphoreWaitInfo info;
 	double started;
 
-	if (serial <= completed_serial())
+	if (serial_passed(serial))
 		return;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -2171,7 +2187,9 @@ static struct
 	pthread_t thread;
 	pthread_mutex_t lock;
 	pthread_cond_t wake;
-	/* the newest serial submitted, and the newest the thread has seen done */
+	/* the newest serial submitted, and the newest the thread has seen done
+	(written under the lock, atomically: xgpu_vulkan_fence_ready reads it
+	without) */
 	uint64_t wanted, seen;
 	int started, stopping;
 	void (*completed)(uint64_t serial);
@@ -2212,7 +2230,7 @@ static void *watcher_main(void *unused)
 		if (result == VK_SUCCESS)
 		{
 			if (value > watcher.seen)
-				watcher.seen = value;
+				__atomic_store_n(&watcher.seen, value, __ATOMIC_RELEASE);
 			value = watcher.seen;
 			pthread_mutex_unlock(&watcher.lock);
 			watcher.completed(value);
@@ -2222,7 +2240,7 @@ static void *watcher_main(void *unused)
 		{
 			/* (a lost device: nothing more is waited for; the render thread's
 			own wait reports it) */
-			watcher.seen = watcher.wanted;
+			__atomic_store_n(&watcher.seen, watcher.wanted, __ATOMIC_RELEASE);
 			pthread_mutex_unlock(&watcher.lock);
 			watcher.completed(0);
 			pthread_mutex_lock(&watcher.lock);
@@ -2268,9 +2286,22 @@ int xgpu_vulkan_completion_notify(void (*completed)(uint64_t serial))
 	return watcher.started;
 }
 
+/* (with the watcher: a fence it has not seen done is not asked of the
+driver. The stream asks for its oldest fence between every two batches of
+records it plays, which was most of a thousand calls a frame, nearly all
+"not yet". The watcher waits for each fence submitted (watcher_submitted)
+and, once it has seen it, calls the stream back, which asks again: so a
+"not yet" here is followed by that call, as one from the driver was by the
+stream's next look. A fence it has seen is asked of the driver as before,
+whose count is at least the watcher's (the timeline only goes up), and a
+lost device's (the watcher's seen set to all) gets the driver's answer) */
 int xgpu_vulkan_fence_ready(uint64_t fence)
 {
-	return fence <= completed_serial();
+	if (fence <= vk.completed)
+		return 1;
+	if (watcher.started && fence > __atomic_load_n(&watcher.seen, __ATOMIC_ACQUIRE))
+		return 0;
+	return serial_passed(fence);
 }
 
 /* ---------- garbage */
@@ -5950,7 +5981,7 @@ const void *xgpu_vulkan_buffer_contents(const struct xgpu_vulkan_buffer *buffer)
 		return NULL;
 	/* (a renamed buffer's bytes are the GPU's copy, made as the submission
 	that renamed it begins: waited for) */
-	if (buffer->renamed > completed_serial())
+	if (!serial_passed(buffer->renamed))
 		xgpu_vulkan_wait(vk.recording && buffer->renamed == vk.serial ? xgpu_vulkan_fence() : buffer->renamed);
 	return buffer->mapped;
 }
@@ -6070,7 +6101,7 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 	if (unused)
 	{
 		memcpy((unsigned char *)buffer->mapped + offset, data, size);
-		if (buffer->renamed <= completed_serial())
+		if (serial_passed(buffer->renamed))
 			return;
 	}
 	staging = xgpu_vulkan_upload(size, 16, &range);

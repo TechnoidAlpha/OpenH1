@@ -357,11 +357,15 @@ static struct
 	struct rt_buffer radiance_cache;
 	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
 	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
-	word, its count, its generation, its structure's signature; the
-	materials' evaluations' changes */
+	word, its count, its generation; the materials' evaluations' changes */
 	struct rt_buffer light_tree;
 	uint32_t emitters_at, emitters_count, emitters_generation;
-	uint64_t emitters_signature, evals_serial;
+	uint64_t evals_serial;
+	/* (what the list is made from, as words: this frame's and those it was
+	last made from, their counts (made: 0 none), compared:
+	xgpu_vulkan_rt_emitters) */
+	uint32_t *emitter_sources_now, *emitter_sources_made;
+	uint32_t emitter_sources_count, emitter_sources_made_count, emitter_sources_room;
 	/* (the lists' room in turn: its word, its words, the last submission
 	that read it; the one now) */
 	struct { uint32_t at, capacity; uint64_t used; } emitter_lists[RT_EMITTER_LISTS];
@@ -375,6 +379,8 @@ static struct
 	that order; kept as objects come and go) and the meshes' changes */
 	uint32_t (*emitter_keys)[4];
 	uint32_t emitter_key_count;
+	/* (emitter_keys' changes: each one counted) */
+	uint32_t emitter_keys_version;
 	uint64_t meshes_serial;
 	uint32_t emitter_slot_count;
 	/* (each given instance's built id in the current scene, or
@@ -772,10 +778,11 @@ static void rt_meshes_release(void)
 	/* (the emitters' list was in it: made again, a new generation, from the
 	next map's) */
 	rt.emitters_at = rt.emitters_count = 0;
-	rt.emitters_signature = 0;
+	rt.emitter_sources_made_count = 0;
 	memset(rt.emitter_lists, 0, sizeof(rt.emitter_lists));
 	rt.emitter_slot_count = 0;
 	rt.emitter_key_count = 0;
+	rt.emitter_keys_version++;
 	memset(rt.glow_count, 0, sizeof(rt.glow_count));
 	for (id = 0; id < rt.chunk_count; id++)
 		rt_garbage_add(&rt.chunks[id], VK_NULL_HANDLE);
@@ -1501,15 +1508,30 @@ int xgpu_vulkan_rt_light_tree(uint64_t bytes)
 	return 1;
 }
 
-/* a 64-bit FNV-1a over count bytes, continued from hash */
-static uint64_t rt_hash(uint64_t hash, const void *bytes, size_t count)
+/* count words of what the emitters' list is made from, after this
+frame's others (0: no room) */
+static int rt_emitter_sources_put(const void *words, uint32_t count)
 {
-	const unsigned char *at = bytes;
-	size_t index;
+	if (rt.emitter_sources_count + count > rt.emitter_sources_room)
+	{
+		uint32_t room = rt.emitter_sources_room ? rt.emitter_sources_room : 4096u;
+		uint32_t *now, *made;
 
-	for (index = 0; index < count; index++)
-		hash = (hash ^ at[index]) * 0x100000001b3ull;
-	return hash;
+		while (rt.emitter_sources_count + count > room)
+			room *= 2u;
+		now = realloc(rt.emitter_sources_now, room * sizeof(uint32_t));
+		if (now)
+			rt.emitter_sources_now = now;
+		made = realloc(rt.emitter_sources_made, room * sizeof(uint32_t));
+		if (made)
+			rt.emitter_sources_made = made;
+		if (!now || !made)
+			return 0;
+		rt.emitter_sources_room = room;
+	}
+	memcpy(rt.emitter_sources_now + rt.emitter_sources_count, words, count * sizeof(uint32_t));
+	rt.emitter_sources_count += count;
+	return 1;
 }
 
 /* an instance's mesh, where the list can read it (NULL: not): the
@@ -1740,10 +1762,13 @@ static uint32_t rt_emitter_keys_now(uint32_t (*keys)[4], uint32_t room)
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 {
 	static uint32_t now[RT_EMITTER_KEYS][4];
-	uint64_t signature = 0xcbf29ce484222325ull;
+	/* (the last frame's keys found all listed, and the version of the list's
+	they were found in: the same keys in the same list need no search) */
+	static uint32_t listed[RT_EMITTER_KEYS][4], listed_count, listed_version;
+	static int listed_valid;
 	uint32_t index, total = 0, list = 0, written = 0, header[8], keys_now, k;
 	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, size[3];
-	int pass, axis, fresh;
+	int pass, axis, fresh, same;
 
 	*at = *count = 0;
 	if (!rt.ready || !rt.hit_words)
@@ -1754,20 +1779,27 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	structure's instances, their meshes had or not, the materials'
 	evaluations and the meshes; and each object's emitting materials (its
 	keys: not where it is, a model's corners its mesh's, placed each frame by
-	its slot, xgpu_vulkan_rt_emitter_slots_at)) */
+	its slot, xgpu_vulkan_rt_emitter_slots_at). Those of the structure and
+	the serials as words, compared with the ones the list was made from:
+	same, where they are all the same) */
+	rt.emitter_sources_count = 0;
 	for (index = 0; index < rt.given_count; index++)
 	{
 		const struct xgpu_world_ao_instance *given = &rt.given[index];
-		int had = rt_emitters_mesh(given) != NULL;
+		uint32_t words[14];
 
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE)
 			continue;
-		signature = rt_hash(signature, given->transform, sizeof(given->transform));
-		signature = rt_hash(signature, &given->mesh, sizeof(given->mesh));
-		signature = rt_hash(signature, &had, sizeof(had));
+		memcpy(words, given->transform, sizeof(given->transform));
+		words[12] = given->mesh;
+		words[13] = rt_emitters_mesh(given) != NULL;
+		if (!rt_emitter_sources_put(words, 14u))
+			return 0;
 	}
-	signature = rt_hash(signature, &rt.evals_serial, sizeof(rt.evals_serial));
-	signature = rt_hash(signature, &rt.meshes_serial, sizeof(rt.meshes_serial));
+	if (!rt_emitter_sources_put(&rt.evals_serial, 2u) || !rt_emitter_sources_put(&rt.meshes_serial, 2u))
+		return 0;
+	same = rt.emitters_generation && rt.emitter_sources_made_count == rt.emitter_sources_count &&
+		!memcmp(rt.emitter_sources_now, rt.emitter_sources_made, rt.emitter_sources_count * sizeof(uint32_t));
 	keys_now = rt_emitter_keys_now(now, RT_EMITTER_KEYS);
 	/* (made again only where the structure, the materials or the meshes
 	changed, or an object has an emitting material the list has not: an
@@ -1775,9 +1807,20 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	which light nothing while it is not in the scene (its slot not built,
 	tree_entry_here) or its colour is black (its emission 0: its leaf's power
 	0, tree_leaf), so the list is not made again as objects come and go) */
-	fresh = !rt.emitters_generation || signature != rt.emitters_signature || keys_now > RT_EMITTER_KEYS;
-	for (k = 0; !fresh && k < keys_now; k++)
-		fresh = !rt_emitter_key_listed(now[k]);
+	fresh = !same || keys_now > RT_EMITTER_KEYS;
+	if (!fresh && !(listed_valid && listed_version == rt.emitter_keys_version && listed_count == keys_now &&
+		!memcmp(listed, now, (size_t)keys_now * sizeof(now[0]))))
+	{
+		for (k = 0; !fresh && k < keys_now; k++)
+			fresh = !rt_emitter_key_listed(now[k]);
+		if (!fresh)
+		{
+			memcpy(listed, now, (size_t)keys_now * sizeof(now[0]));
+			listed_count = keys_now;
+			listed_version = rt.emitter_keys_version;
+			listed_valid = 1;
+		}
+	}
 	if (!fresh)
 	{
 		rt.emitter_lists[rt.emitter_list].used = xgpu_vulkan_serial();
@@ -1786,7 +1829,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		return rt.emitters_generation;
 	}
 	/* (the list's keys: this frame's, and the list's own kept where the
-	meshes are the same (its signature's) and they are not more than this
+	meshes are the same (same) and they are not more than this
 	frame's (so the kept keys of objects gone stay fewer than the list's
 	live ones)) */
 	{
@@ -1795,7 +1838,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		if (keys_now > RT_EMITTER_KEYS)
 			keys_now = 0;
 		qsort(now, keys_now, sizeof(now[0]), rt_emitter_keys_order);
-		if (rt.emitters_generation && signature == rt.emitters_signature)
+		if (same)
 		{
 			for (k = 0; k < rt.emitter_key_count; k++)
 			{
@@ -1814,7 +1857,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 					kept++;
 			}
 		}
-		if (kept > keys_now || !(rt.emitters_generation && signature == rt.emitters_signature))
+		if (kept > keys_now || !same)
 			rt.emitter_key_count = 0;
 		/* (the union, by merging the two sorted lists) */
 		{
@@ -1836,6 +1879,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 			}
 			memcpy(rt.emitter_keys, merged_keys, (size_t)merged * sizeof(merged_keys[0]));
 			rt.emitter_key_count = merged;
+			rt.emitter_keys_version++;
 		}
 	}
 	/* (counted, then written straight into place, a material's together: 8 words, then RT_EMITTER_WORDS an
@@ -2031,7 +2075,8 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	rt_hit_write(list, header, 8);
 	rt.emitters_at = list;
 	rt.emitters_count = written;
-	rt.emitters_signature = signature;
+	memcpy(rt.emitter_sources_made, rt.emitter_sources_now, rt.emitter_sources_count * sizeof(uint32_t));
+	rt.emitter_sources_made_count = rt.emitter_sources_count;
 	rt.emitter_lists[rt.emitter_list].used = xgpu_vulkan_serial();
 	if (!++rt.emitters_generation)
 		rt.emitters_generation = 1;

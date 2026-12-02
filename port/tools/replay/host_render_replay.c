@@ -125,17 +125,48 @@ size_t host_page_size(void)
 	return page_size;
 }
 
+/* ranges found readable: a page is never taken back once put back
+(pages_mark), so a range readable once stays readable, and the answer is
+kept (address and size in one word, 0 none: no range at address 0 is
+readable). The textures ask of each stage of each draw, its whole image's
+range, which was a tenth of the render thread's time looked at page by
+page. A range not found here is looked at as before, eight pages a word */
+#define READABLE_KEPT 1024
+static _Atomic uint64_t readable_kept[READABLE_KEPT];
+
 static int pages_readable(uint32_t address, uint32_t size)
 {
 	uint64_t page, last = ((uint64_t)address + size + page_size - 1) / page_size;
+	uint64_t key = (uint64_t)address | (uint64_t)size << 32;
+	_Atomic uint64_t *kept = &readable_kept[(uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 54) % READABLE_KEPT];
 
 	if (!address)
 		return 0;
-	for (page = address / page_size; page < last; page++)
+	if (atomic_load_explicit(kept, memory_order_relaxed) == key)
+		return 1;
+	/* (a page past the low 4 GB: not readable, as the walk below found) */
+	if (last > 0x100000000ull / page_size)
+		return 0;
+	page = address / page_size;
+	for (; page < last && (page & 7); page++)
 	{
-		if (page >= 0x100000000ull / page_size || !pages_restored[page])
+		if (!pages_restored[page])
 			return 0;
 	}
+	for (; page + 8 <= last; page += 8)
+	{
+		uint64_t eight;
+
+		memcpy(&eight, pages_restored + page, sizeof(eight));
+		if (eight != 0x0101010101010101ull)
+			return 0;
+	}
+	for (; page < last; page++)
+	{
+		if (!pages_restored[page])
+			return 0;
+	}
+	atomic_store_explicit(kept, key, memory_order_relaxed);
 	return 1;
 }
 

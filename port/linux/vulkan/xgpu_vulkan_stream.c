@@ -360,6 +360,12 @@ static struct
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_range uniforms_range, constants_range;
 	uint64_t uniforms_uploaded, constants_uploaded;
+	/* (both frames' registers, all 384, as uploaded for the last draw that
+	read them (draw_pipeline's previous_constants): their range, in the
+	submission constants_both_uploaded, 0 none; set 0 wherever a register
+	of either frame is written: constants_both_changed) */
+	struct xgpu_vulkan_range constants_both_range;
+	uint64_t constants_both_uploaded;
 	/* the enhanced dynamic lights' tint, and the colour it is of */
 	float tint[3], tint_from[4];
 	int tint_valid;
@@ -1759,6 +1765,17 @@ static void registers_mask(uint32_t first, uint32_t end, uint64_t mask[3])
 	}
 }
 
+/* (count registers from first about to be written with values: both
+frames' upload no longer theirs where any differs) */
+static void constants_both_changed(uint32_t first, const void *values, uint32_t count)
+{
+	if (stream.constants_both_uploaded &&
+		memcmp(stream.constants[first], values, (size_t)count * sizeof(stream.constants[0])))
+	{
+		stream.constants_both_uploaded = 0;
+	}
+}
+
 static void stream_set_constants(void *context, const struct xgpu_stream_constants *record)
 {
 	uint32_t count = record->count;
@@ -1772,6 +1789,7 @@ static void stream_set_constants(void *context, const struct xgpu_stream_constan
 		{
 			if (count > 2 * XGPU_STREAM_PREVIOUS_CONSTANTS - record->first)
 				count = 2 * XGPU_STREAM_PREVIOUS_CONSTANTS - record->first;
+			constants_both_changed(record->first, record->values, count);
 			memcpy(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0]));
 		}
 		return;
@@ -1780,10 +1798,14 @@ static void stream_set_constants(void *context, const struct xgpu_stream_constan
 		count = 192 - record->first;
 	/* (and the previous frame's the same, until a record sets them apart) */
 	if (motion.on)
+	{
+		constants_both_changed(XGPU_STREAM_PREVIOUS_CONSTANTS + record->first, record->values, count);
 		memcpy(stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS + record->first], record->values,
 			(size_t)count * sizeof(stream.constants[0]));
+	}
 	if (!memcmp(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0])))
 		return;
+	stream.constants_both_uploaded = 0;
 	memcpy(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0]));
 	/* (uploaded again for the draws that read them) */
 	registers_mask(record->first, record->first + count, changed);
@@ -3465,7 +3487,11 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		}
 		/* (display.temporal_aa: a writer's registers, this frame's and the
 		frame before's, 384: its own upload, never the others') */
-		if (previous_constants)
+		/* (the same bytes as the last such draw's, uploaded in this
+		submission, unless a register was written since: that upload's) */
+		if (previous_constants && stream.constants_both_uploaded == serial)
+			previous_range = stream.constants_both_range;
+		else if (previous_constants)
 		{
 			void *to = xgpu_vulkan_upload((uint32_t)sizeof(stream.constants), 256, &previous_range);
 
@@ -3475,6 +3501,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 				return 1;
 			}
 			memcpy(to, stream.constants, sizeof(stream.constants));
+			stream.constants_both_range = previous_range;
+			stream.constants_both_uploaded = serial;
 		}
 		preparation_end(2, traced);
 		if (serial == xgpu_vulkan_serial())
@@ -4782,6 +4810,7 @@ static void sky_capture(const struct draw_input *input)
 	{
 		memcpy(stream.constants[0], faces[face], sizeof(faces[face]));
 		stream.constants_changed[0] |= 15u;
+		stream.constants_both_uploaded = 0;
 		stream.dynamic.viewport[0] = stream.dynamic.scissor[0] = (face % 3) * SKY_FACE;
 		stream.dynamic.viewport[1] = stream.dynamic.scissor[1] = (face / 3) * SKY_FACE;
 		stream.dynamic.viewport[2] = stream.dynamic.scissor[2] = SKY_FACE;
@@ -4791,6 +4820,7 @@ static void sky_capture(const struct draw_input *input)
 	stream.world_now = 0;
 	memcpy(stream.constants[0], game, sizeof(game));
 	stream.constants_changed[0] |= 15u;
+	stream.constants_both_uploaded = 0;
 	stream.dynamic = dynamic;
 	sky.capturing = 0;
 	if (stream.preparing)
@@ -6453,8 +6483,11 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	/* (the previous frame's registers this frame's, from the first: the
 	game sets some of them once) */
 	if (!motion.on)
+	{
 		memcpy(stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS], stream.constants[0],
 			XGPU_STREAM_PREVIOUS_CONSTANTS * sizeof(stream.constants[0]));
+		stream.constants_both_uploaded = 0;
+	}
 	motion.on = 1;
 	if (stream.preparing)
 	{
