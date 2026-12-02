@@ -203,8 +203,26 @@ is fewer), and the classifying kernel's sets in turn */
 #define RT_OMM_LEVELS 13
 #define RT_OMM_SETS 4
 
-/* a buffer of its own memory, with its device address (mapped where it is
-host-visible) */
+/* a block of memory the smaller buffers are bound into (rt_buffer_make):
+its memory type, mapped where it is host-visible, and its free ranges in
+order of their offsets */
+struct rt_block
+{
+	VkDeviceMemory memory;
+	VkDeviceSize size;
+	uint32_t type;
+	void *mapped;
+	struct rt_range
+	{
+		VkDeviceSize offset, size;
+	} *free;
+	uint32_t free_count, free_capacity;
+	struct rt_block *next;
+};
+
+/* a buffer with its device address (mapped where it is host-visible), in a
+range of a block (block: its offset and the bytes taken) or of memory of
+its own (block NULL) */
 struct rt_buffer
 {
 	VkBuffer buffer;
@@ -212,6 +230,8 @@ struct rt_buffer
 	VkDeviceAddress address;
 	VkDeviceSize size;
 	void *mapped;
+	struct rt_block *block;
+	VkDeviceSize offset, taken;
 };
 
 struct rt_mesh
@@ -598,6 +618,8 @@ static struct
 	uint64_t instances_serial, instances_seen, meshes_seen, colours_version;
 	struct rt_garbage *garbage;
 	uint32_t garbage_count, garbage_capacity;
+	/* the blocks the smaller buffers are bound into (rt_buffer_make) */
+	struct rt_block *blocks;
 	int failed_said;
 	uint32_t memory_frames;
 } rt;
@@ -621,6 +643,187 @@ static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
 			return (int)index;
 	}
 	return -1;
+}
+
+/* the blocks: a buffer no larger than a quarter of RT_BLOCK_BYTES is bound
+into a range of one (each vkAllocateMemory a system call and the driver's
+bookkeeping, a few milliseconds over the first frames of a map whose every
+mesh, skinned object, micromap and build's temporaries had their own); a
+larger one has its memory to itself, as the backend's images do
+(xgpu_vulkan.c's memory_for). A block is the meshes' storage chunks' size
+(RT_CHUNK_BYTES), allocated with device addresses and mapped whole where its
+type is host-visible; a block emptied is let go of unless it is its type's
+last, so the temporaries made and let go of every build come and go in a
+kept one. Ranges start at multiples of their buffer's alignment and of 256
+bytes, the offset Vulkan asks of an acceleration structure or micromap in
+its buffer (VkAccelerationStructureCreateInfoKHR's offset), so a range's
+start is as good as a buffer's own memory's */
+#define RT_BLOCK_BYTES RT_CHUNK_BYTES
+#define RT_BLOCK_ALIGNMENT ((VkDeviceSize)256)
+
+/* (a free range into the block's list, merged with its neighbours where
+they touch; 0 if the list could not grow: the range is lost to the block
+until it is let go of) */
+static int rt_block_give(struct rt_block *block, VkDeviceSize offset, VkDeviceSize size)
+{
+	uint32_t at = 0;
+
+	while (at < block->free_count && block->free[at].offset < offset)
+		at++;
+	if (at > 0 && block->free[at - 1].offset + block->free[at - 1].size == offset)
+	{
+		block->free[at - 1].size += size;
+		if (at < block->free_count && block->free[at - 1].offset + block->free[at - 1].size == block->free[at].offset)
+		{
+			block->free[at - 1].size += block->free[at].size;
+			memmove(&block->free[at], &block->free[at + 1], (block->free_count - at - 1) * sizeof(block->free[0]));
+			block->free_count--;
+		}
+		return 1;
+	}
+	if (at < block->free_count && offset + size == block->free[at].offset)
+	{
+		block->free[at].offset = offset;
+		block->free[at].size += size;
+		return 1;
+	}
+	if (block->free_count == block->free_capacity)
+	{
+		uint32_t capacity = block->free_capacity ? block->free_capacity * 2 : 16;
+		struct rt_range *grown = realloc(block->free, capacity * sizeof(*grown));
+
+		if (!grown)
+			return 0;
+		block->free = grown;
+		block->free_capacity = capacity;
+	}
+	memmove(&block->free[at + 1], &block->free[at], (block->free_count - at) * sizeof(block->free[0]));
+	block->free[at].offset = offset;
+	block->free[at].size = size;
+	block->free_count++;
+	return 1;
+}
+
+/* a range of size bytes at alignment in the block (first fit): its offset,
+or VK_WHOLE_SIZE if it has none */
+static VkDeviceSize rt_block_take(struct rt_block *block, VkDeviceSize size, VkDeviceSize alignment)
+{
+	uint32_t index;
+
+	for (index = 0; index < block->free_count; index++)
+	{
+		struct rt_range range = block->free[index];
+		VkDeviceSize start = (range.offset + alignment - 1) & ~(alignment - 1);
+
+		if (start + size > range.offset + range.size)
+			continue;
+		/* (the range becomes what is left before and after it) */
+		memmove(&block->free[index], &block->free[index + 1], (block->free_count - index - 1) * sizeof(block->free[0]));
+		block->free_count--;
+		if (start > range.offset)
+			(void)rt_block_give(block, range.offset, start - range.offset);
+		if (start + size < range.offset + range.size)
+			(void)rt_block_give(block, start + size, range.offset + range.size - (start + size));
+		return start;
+	}
+	return VK_WHOLE_SIZE;
+}
+
+/* a new block of the memory type (NULL if it cannot be had) */
+static struct rt_block *rt_block_make(uint32_t type)
+{
+	VkMemoryAllocateFlagsInfo flags;
+	VkMemoryAllocateInfo allocate;
+	struct rt_block *block = calloc(1, sizeof(*block));
+
+	if (!block)
+		return NULL;
+	memset(&flags, 0, sizeof(flags));
+	flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+	flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate.pNext = &flags;
+	allocate.allocationSize = RT_BLOCK_BYTES;
+	allocate.memoryTypeIndex = type;
+	if (rt.allocate(rt.device, &allocate, NULL, &block->memory) != VK_SUCCESS)
+	{
+		free(block);
+		return NULL;
+	}
+	if ((rt.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+		rt.map(rt.device, block->memory, 0, VK_WHOLE_SIZE, 0, &block->mapped) != VK_SUCCESS)
+	{
+		rt.free_memory(rt.device, block->memory, NULL);
+		free(block);
+		return NULL;
+	}
+	block->size = RT_BLOCK_BYTES;
+	block->type = type;
+	if (!rt_block_give(block, 0, RT_BLOCK_BYTES))
+	{
+		rt.free_memory(rt.device, block->memory, NULL);
+		free(block);
+		return NULL;
+	}
+	block->next = rt.blocks;
+	rt.blocks = block;
+	return block;
+}
+
+static void rt_block_free(struct rt_block *block)
+{
+	struct rt_block **link;
+
+	for (link = &rt.blocks; *link; link = &(*link)->next)
+	{
+		if (*link == block)
+		{
+			*link = block->next;
+			break;
+		}
+	}
+	rt.free_memory(rt.device, block->memory, NULL);
+	free(block->free);
+	free(block);
+}
+
+/* the buffer bound into a range of a block of the memory type (one made
+where none has room, if make), mapped where host asks it; 0 if none */
+static int rt_block_bind(uint32_t type, int make, const VkMemoryRequirements *requirements, int host,
+	struct rt_buffer *buffer)
+{
+	VkDeviceSize alignment = requirements->alignment > RT_BLOCK_ALIGNMENT ? requirements->alignment :
+		RT_BLOCK_ALIGNMENT, offset = VK_WHOLE_SIZE;
+	struct rt_block *block;
+
+	for (block = rt.blocks; block; block = block->next)
+	{
+		if (block->type == type && (!host || block->mapped) &&
+			(offset = rt_block_take(block, requirements->size, alignment)) != VK_WHOLE_SIZE)
+			break;
+	}
+	if (!block && make)
+	{
+		block = rt_block_make(type);
+		if (block && host && !block->mapped)
+			block = NULL;
+		else if (block && (offset = rt_block_take(block, requirements->size, alignment)) == VK_WHOLE_SIZE)
+			block = NULL;
+	}
+	if (!block)
+		return 0;
+	if (rt.bind(rt.device, buffer->buffer, block->memory, offset) != VK_SUCCESS)
+	{
+		(void)rt_block_give(block, offset, requirements->size);
+		return 0;
+	}
+	buffer->block = block;
+	buffer->memory = block->memory;
+	buffer->offset = offset;
+	buffer->taken = requirements->size;
+	buffer->mapped = block->mapped ? (unsigned char *)block->mapped + offset : NULL;
+	return 1;
 }
 
 /* a buffer of size bytes for usage (and its device address), in memory of
@@ -666,6 +869,26 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocate.pNext = &flags;
 	allocate.allocationSize = requirements.size;
+	/* (a smaller one in a block: RT_HOST_NEAR's in a bar block with room,
+	or a new one the heap's budget has room for, else in one of the type's) */
+	if (requirements.size <= RT_BLOCK_BYTES / 4)
+	{
+		bar = host == RT_HOST_NEAR ? xgpu_vulkan_bar_type(0) : -1;
+		if (bar >= 0 && (requirements.memoryTypeBits & (1u << bar)) &&
+			rt_block_bind((uint32_t)bar, xgpu_vulkan_bar_type(RT_BLOCK_BYTES) == bar, &requirements, host, buffer))
+			result = VK_SUCCESS;
+		else if (type >= 0 && rt_block_bind((uint32_t)type, 1, &requirements, host, buffer))
+			result = VK_SUCCESS;
+		if (result == VK_SUCCESS)
+		{
+			memset(&address, 0, sizeof(address));
+			address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+			address.buffer = buffer->buffer;
+			buffer->address = rt.buffer_address(rt.device, &address);
+			buffer->size = size;
+			return 1;
+		}
+	}
 	bar = host == RT_HOST_NEAR ? xgpu_vulkan_bar_type(requirements.size) : -1;
 	if (bar >= 0 && (requirements.memoryTypeBits & (1u << bar)))
 	{
@@ -701,9 +924,24 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 
 static void rt_buffer_free(struct rt_buffer *buffer)
 {
+	struct rt_block *block = buffer->block, *other;
+
 	if (buffer->buffer)
 		rt.destroy_buffer(rt.device, buffer->buffer, NULL);
-	if (buffer->memory)
+	if (block)
+	{
+		/* (its range given back; a block emptied let go of, unless it is
+		its type's last) */
+		(void)rt_block_give(block, buffer->offset, buffer->taken);
+		if (block->free_count == 1 && block->free[0].size == block->size)
+		{
+			for (other = rt.blocks; other && (other == block || other->type != block->type); other = other->next)
+				;
+			if (other)
+				rt_block_free(block);
+		}
+	}
+	else if (buffer->memory)
 		rt.free_memory(rt.device, buffer->memory, NULL);
 	memset(buffer, 0, sizeof(*buffer));
 }
@@ -6164,6 +6402,9 @@ void xgpu_vulkan_rt_destroy(void)
 	if (rt.hit_layout)
 		rt.destroy_layout(rt.device, rt.hit_layout, NULL);
 	free(rt.garbage);
+	/* (the blocks, every buffer in them let go of above) */
+	while (rt.blocks)
+		rt_block_free(rt.blocks);
 	free(rt.given);
 	free(rt.instances_now);
 	free(rt.instances_last);
