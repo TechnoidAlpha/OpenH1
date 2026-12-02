@@ -20,7 +20,6 @@ The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again
 lt/indirect.glsl's main, lt/indirect_cache.glsl's cells), and with LT_PART_GRID, _BOUNCE, _SPECULAR, _CACHE each of
 its modes that light hits alone (e1_indirect_<part>.frag).
 The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
-The lean light transport (HALO_LT_LEAN=1): the indirect light's kernels again with LT_LEAN.
 The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp, a compute kernel.
 The ray-traced scene's instances written on the GPU (xgpu_vulkan_rt.c): lt/instances.comp, a compute kernel.
 The light tree's emitters' list (xgpu_vulkan_rt.c's rt_emitters_gpu_make): lt/emitters.comp, a compute kernel.
@@ -84,15 +83,6 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # LT_DI_SHADE, LT_DI_TRACE, xgpu_vulkan_lt.c's lt_di_wave)
            ("lt_e1_di_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE"]),
            ("lt_e1_di_trace_spirv", "e1.frag", ["LT_DI", "LT_DI_TRACE"]),
-           # (the lean light transport, HALO_LT_LEAN=1: the kernels whose light it changes, LT_LEAN, a set of their own
-           # (xgpu_vulkan_lt.c's xgpu_vulkan_lt_kernel takes <name>_lean.frag in <name>.frag's place))
-           ("lt_indirect_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_LEAN"]),
-           ("lt_indirect_grid_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_LEAN"]),
-           ("lt_indirect_bounce_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_LEAN"]),
-           ("lt_indirect_specular_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_LEAN"]),
-           ("lt_indirect_cache_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "LT_LEAN"]),
-           ("lt_indirect_cache_atomic_lean_spirv", "e1.frag",
-            ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS", "LT_LEAN"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
            # (the material pass's targets at the lighting's pixels: lt_scaled)
@@ -114,9 +104,7 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
 
 def kernel_name(source: str, defines=()) -> str:
     """the kernel's name in the backend (xgpu_vulkan_lt_kernel's; a reload's <name>.spv): its source's, a variant's
-    with its define (e1.frag's LT_INDIRECT: e1_indirect.frag; LT_LEAN's set: e1_indirect_lean.frag)"""
-    if "LT_LEAN" in defines:
-        return kernel_name(source, [d for d in defines if d != "LT_LEAN"]).replace(".frag", "_lean.frag")
+    with its define (e1.frag's LT_INDIRECT: e1_indirect.frag)"""
     if "LT_INDIRECT" in defines:
         for define in defines:
             if define.startswith("LT_PART_"):

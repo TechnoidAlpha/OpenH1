@@ -238,7 +238,7 @@ uint pixel_mask(uint owner)
 
 // the order a ray-tracing pipeline's threads are put in after their rays' hits (LT_RAYGEN: the bounce's raygen kernel,
 // xgpu_vulkan.c's xgpu_vulkan_trace; VK_NV_ray_tracing_invocation_reorder), before what a hit costs is run: its
-// material's evaluation, the cache's lookup and the narrow suns' rays there. A ray of a pixel's bounce meets any
+// material's evaluation and the cache's lookup there. A ray of a pixel's bounce meets any
 // surface of the scene, so the 32 threads of a fragment shader's warp met as many materials and ran each one's code
 // in turn; reordered, the threads whose hits share a material run it together. The key: 0 a miss (the sky), 1 a hit
 // with no attributes (the approximate reading), else 2 + the hit's material (its triangle's, as hit_surface finds
@@ -707,8 +707,9 @@ vec3 dome_at(vec3 p, vec3 n, ivec2 pixel, float salt)
 // (about 40% of the pass's rays, ~/dev/rt2-unified-design.md section 1; 1.3 ms of a30's reflections on the iGPU)
 // bought noise the averaging already removes. The dome's light is not here: it is the cache's (sky_at). n the hit's
 // geometric normal (its ray's lift, the side a sun's ray leaves from), shaded its material's (the cosine). rows: which
-// suns (SUNS_ALL; SUNS_NARROW those narrower than SUN_SPEC_WIDEST, the shine's, whose sharp shadows each reader
-// traces itself; SUNS_WIDE the rest, the wide suns and fills, which the radiance cache's lit layers hold)
+// suns (SUNS_ALL; SUNS_NARROW those narrower than SUN_SPEC_WIDEST, the shine's, which the light grid's cells sample
+// themselves (their sharp shafts in the fog); SUNS_WIDE the rest, the wide suns and fills, which the radiance cache's
+// open-air entries hold; a surface's lit layers hold both, cache_vertex)
 #define SUNS_ALL 0
 #define SUNS_NARROW 1
 #define SUNS_WIDE 2
@@ -742,8 +743,7 @@ vec3 suns_rows(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows)
     return light;
 }
 
-#ifdef LEAN_HIT
-// suns_rows' suns as terms of the hit's one shadow ray (one_add, into layer)
+// suns_rows' suns as terms of the hit's one shadow ray (lt/e1.frag's one_add, into layer)
 void suns_rows_one(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows, int layer, inout uint h)
 {
     vec3 origin = p + n * ray_lift(p);
@@ -765,7 +765,6 @@ void suns_rows_one(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int row
             one_add(t4.rgb * axis, origin, d, SUN_REACH, -1, 0xffffffffu, 0xffffffffu, RT_MASK_SUN, layer, random(h));
     }
 }
-#endif
 
 vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
 {
@@ -784,22 +783,23 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
         salt) : sky_light_facing(hit.shaded));
 }
 
-// a bounce hit's direct light (the pass's units: the irradiance its albedo reflects): every kind of light at the hit,
-// one sample each with its shadow ray. With the unified light (the default): the one list's, each kind's RIS and the
-// hit's two heroes (lt/di.glsl's di_hit_light: the level's light sources, the dynamic lights, the flashlight, the
-// objects' lamps), as the pixels draw them; HALO_LT_DI=old: the old samplers (an object's lamps, the dynamic lights
-// and the flashlight by direct_one, the level's light sources). Lit live, the suns too (one ray a sun: they are not
-// in the list). The one place a hit's lights are sampled (~/dev/rt2-unified-design.md section 2A). Split by the
-// radiance cache's layers (lt/indirect_cache.glsl): the level's own light (its light sources, the wide suns)
-// returned, the dynamic lights' (the dynamic lights, the flashlight, the objects' lamps) in dynamic, the narrow suns'
-// (SUNS_NARROW, which the cache's lit layers leave to each reader's own ray) in narrow. Only the kinds hit_kinds asks
-// for (lt/di.glsl: each kind its own estimator, the rest 0)
+// a secondary hit's direct light (the pass's units: the irradiance its albedo reflects; the radiance cache's update
+// paths' and the light grid's hits: a bounce's or a reflection's reads the cache, hit_cached): every kind of light at
+// the hit. With the unified light (the default): the one list's terms, each kind's RIS pick and the hit's two heroes
+// (lt/di.glsl's di_hit_layers: the level's light sources, the dynamic lights, the flashlight, the objects' lamps), as
+// the pixels draw them, and lit live the suns (one point a sun: they are not in the list), ONE shadow ray for all of
+// them (lt/e1.frag's one_*: one term chosen by its unshadowed light, unbiased for the sum;
+// ~/dev/rt2-speed-architecture.md); HALO_LT_DI=old: the old samplers (an object's lamps, the dynamic lights and the
+// flashlight by direct_one, the level's light sources), a ray each, and the suns' rays. The one place a hit's lights
+// are sampled (~/dev/rt2-unified-design.md section 2A). Split by the radiance cache's layers
+// (lt/indirect_cache.glsl): the level's own light (its light sources, the wide suns) returned, the dynamic lights'
+// (the dynamic lights, the flashlight, the objects' lamps) in dynamic, the narrow suns' (SUNS_NARROW: the light
+// grid's own, not the open-air entries') in narrow. Only the kinds hit_kinds asks for (lt/di.glsl: each kind its own
+// terms, the rest 0)
 vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic, out vec3 narrow)
 {
     vec3 lit = vec3(0.0);
     dynamic = narrow = vec3(0.0);
-#ifdef LEAN_HIT
-    // (the lean light transport: the hit's every term, the kinds' picks, its heroes and the suns, one shadow ray)
     if (di_hit_on())
     {
         one_begin();
@@ -811,7 +811,9 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
         one_end(lit, dynamic, narrow);
         return lit;
     }
-#endif
+    // (never reached with the unified light (the block above returns), but kept: NVIDIA's compiler builds the light
+    // grid's and the cache update's kernels about twice as slow without this second call site of di_hit_layers
+    // (4090, b30 1814: +4 ms, the two passes 1.4 -> 3.7 and 1.5 -> 3.3 ms; ~/dev/rt2-renderer-findings.md 2026-12-02))
     if (di_hit_on())
         lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
     else
@@ -837,8 +839,9 @@ vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
 }
 
 // the cache's light at a traced hit, all of it (lt/indirect_cache.glsl's cache_query_all): its indirect irradiance
-// over pi returned (coverage its share known, held any found), its direct irradiance over pi from every light but the narrow suns in
-// lit (lit_coverage its share known, lit_held any found)
+// over pi returned (coverage its share known, held any found), its direct irradiance over pi from every light in lit
+// (lit_coverage its share known, lit_held any found). The one place a traced hit reads the store of the scene's light
+// (hit_cached, glass_hit_radiance): which store that is, is this function's alone
 vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out float lit_coverage, out bool lit_held)
 {
     coverage = lit_coverage = 0.0;
@@ -852,14 +855,16 @@ vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out f
 }
 
 // a traced hit's whole light from the radiance cache (the pass's units: the irradiance over pi its albedo reflects),
-// no light sampled there (~/dev/rt2-speed-architecture.md: a secondary hit never samples the lights; the cache's own
-// update does, once a cell, lt/indirect_cache.glsl): its lit layers (every light but the narrow suns), the narrow
-// suns' (one ray a sun: their sharp shadows each reader traces, suns_rows), and its indirect layers, interpolated
-// about the hit (cache_query_all: structure and objects alike, the update writes both). The path ends at the cache as
-// SHaRC's do. Where the cache holds nothing about the hit yet (a cell no update path has met: it fills as the update
-// meets it), no lit layer, and for the indirect the sky's dome unblocked by the share of it the normal faces where
-// the level is lit live (sky_light_facing, no ray). The hit's own emission is not here (a bounce's receiver samples
-// the emitters itself; a reflection adds it, reflection_radiance)
+// no light sampled there and no shadow ray (~/dev/rt2-speed-architecture.md: a secondary hit never samples the
+// lights; the cache's own update does, once a cell, lt/indirect_cache.glsl): its lit layers (every light, the narrow
+// suns too: cache_vertex) and its indirect layers, interpolated about the hit (cache_whole: structure and objects
+// alike, the update writes both). The path ends at the cache as SHaRC's do. Where the cache holds no lit samples about
+// the hit yet (a cell no update path has met: it fills as the update meets it), no lit layer but the narrow suns'
+// (one ray a sun, suns_rows, as before the lit layers held them); where it holds no indirect, the sky's dome
+// unblocked by the share of it the normal faces where the level is lit live (sky_light_facing, no ray). The hit's own
+// emission is not here (a bounce's receiver samples the emitters itself; a reflection adds it, reflection_radiance).
+// Each light once: the lit layers are v1's direct sample (cache_vertex's lit_static, lit_dynamic), the indirect ones
+// v2's light arriving at v1 (cache_update_main's vertex 2), never a light's own emission (lt/indirect_cache.glsl)
 vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
 {
     float coverage, lit_coverage;
@@ -868,13 +873,9 @@ vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
     vec3 indirect = cache_whole(hit, coverage, held, lit, lit_coverage, lit_held);
     if (!held && real_sky())
         indirect = sky_light_facing(hit.shaded);
-#ifdef LEAN_NARROW
-    // (the lean light transport: the narrow suns are the lit layers' too; where the cache holds no direct light about
-    // the hit yet, the suns along their axes, one ray each, as the glass's hits take them)
     if (lit_held)
         return lit + indirect;
-#endif
-    return lit + indirect + suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
+    return indirect + suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
 }
 
 // hit_path: a path's light from its first vertex: the hit the ray from origin along d meets (first; skip, t_max, mask
@@ -1219,8 +1220,8 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
 
 // the light a reflection's hit sends back along its ray (linear): its material's emission (the structure's: a lamp's
 // panel seen in a mirror is the panel as the eye sees it), a model's glow (its self-illumination, the M2 handoff's),
-// and its albedo times its light from the radiance cache (hit_cached: the cache's lit and indirect layers and the
-// narrow suns' rays, no light sampled at the hit, as a bounce's hit and the glass's mirror hit take theirs). The
+// and its albedo times its light from the radiance cache (hit_cached: the cache's lit and indirect layers, no light
+// sampled at the hit, as a bounce's hit and the glass's mirror hit take theirs). The
 // lightmap is never the hit's light. The cube map is no light here: it is what a ray that leaves the scene shows (the
 // compose's miss, xgpu_spirv.c's lt_reflection_texel)
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
@@ -1250,11 +1251,10 @@ vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
 // the light a glass's mirror ray's hit sends back, from the noise-free terms alone: the glass is drawn after the
 // denoiser, in the window's forward pass, so its one ray a pixel reaches the screen as it is; a mirror's hit is
 // lit as a surface cache lights it (UE5 Lumen's reflections on translucency, its surface cache): the hit's own
-// emission and glow (exact), its albedo times the narrow suns' direct light along each sun's axis (one ray each, the
-// same every frame: a narrow sun's light exactly, its shadow sharp) and the radiance cache's whole light there (its
-// lit layers: the lamps, the dynamic lights, the level's light sources, the wide suns and fills; its indirect; both
-// interpolated and temporally accumulated). Where the cache holds no direct light about the hit yet, the wide suns
-// along their axes as the narrow (the lamps then left out: a sampled one would show raw); where it holds no indirect,
+// emission and glow (exact) and its albedo times the radiance cache's whole light there (its lit layers: the lamps,
+// the dynamic lights, the level's light sources, the suns and fills; its indirect; both interpolated and temporally
+// accumulated). Where the cache holds no direct light about the hit yet, the suns along their axes (one ray each, the
+// same every frame: no noise; the lamps then left out: a sampled one would show raw); where it holds no indirect,
 // the dome's unblocked light by the share of the sky the normal faces, as reflection_radiance
 vec3 glass_hit_radiance(Hit hit)
 {
@@ -1268,14 +1268,8 @@ vec3 glass_hit_radiance(Hit hit)
         int row = SUN_ROW + s;
         vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
         float axis = max(dot(hit.shaded, t1.xyz), 0.0);
-        if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0 ||
-            !sun_rows(lit_held ? SUNS_NARROW : SUNS_ALL, t5.w))
+        if (lit_held || t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0)
             continue;
-#ifdef LEAN_NARROW
-        // (the narrow suns are the lit layers' too)
-        if (lit_held)
-            continue;
-#endif
         direct += t4.rgb * axis * through_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
     }
     if (!found && real_sky())
@@ -1473,7 +1467,7 @@ vec3 sphere_direction(vec2 xi)
 
 // a path's vertex: what a ray from origin along w meets (hit), and what it sends back along the ray, its layers:
 // its albedo times its direct light (static, dynamic), or the dome where the ray leaves the scene; and the hit's
-// direct irradiance itself, its lit layers' sample (every light but the narrow suns: lit_static, lit_dynamic). The
+// direct irradiance itself, its lit layers' sample (every light: lit_static, lit_dynamic). The
 // ray's cone starts wide (the footprint it leaves from), one uniform sample's share of the hemisphere
 // (lt/material.glsl), density its direction's (per steradian: 1 / (2 pi) uniform over a hemisphere, 1 / (4 pi) over
 // the sphere). given: no ray, the vertex is origin itself, a point in the air (air_hit: a plane facing w, a footprint
@@ -1496,12 +1490,9 @@ void cache_vertex(vec3 origin, vec3 w, float wide, float density, bool given, iv
         return;
     vec3 narrow;
     vec3 lit = hit_layers(hit, pixel, salt, h, direct_dynamic, narrow);
-#ifdef LEAN_NARROW
-    // (the lean light transport: the narrow suns in the lit layers too, so that no reader traces them)
+    // (the narrow suns in the lit layers too, so that no bounce or reflection hit traces them: hit_cached. A given
+    // vertex (the open-air point) samples none (hit_kinds HIT_STATIC): the light grid's cells sample their own)
     lit_static = lit + narrow;
-#else
-    lit_static = lit;
-#endif
     lit_dynamic = direct_dynamic;
     direct = hit.albedo * (lit + narrow);
     direct_dynamic *= hit.albedo;

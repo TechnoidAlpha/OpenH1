@@ -35,14 +35,6 @@
 #include "gradient_pixel.glsl"
 #include "hash.glsl"
 
-// the lean light transport (LT_LEAN: HALO_LT_LEAN=1's kernels, ~/dev/rt2-speed-architecture.md): a secondary hit's
-// direct light one shadow ray for all its lights (one_*: the radiance cache's update paths and the light grid), and the
-// narrow suns in the cache's lit layers, so that no bounce or reflection hit traces them
-#ifdef LT_LEAN
-#define LEAN_HIT
-#define LEAN_NARROW
-#endif
-
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
 #define HIT_MESHES 4096u
@@ -791,7 +783,7 @@ vec2 stratified(ivec2 pixel, float salt)
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
 }
 
-// ---------- one shadow ray a shading point (the lean light transport's hits, LT_LEAN: ~/dev/rt2-speed-architecture.md)
+// ---------- one shadow ray a shading point (a secondary hit's: lt/indirect.glsl's hit_layers; ~/dev/rt2-speed-architecture.md)
 // A point's direct light is a sum of estimates, each an unshadowed light e_k (its sample's f W, a sun's unblocked
 // irradiance, ...) times the visibility V_k of its own ray. One of them is chosen, with chance P_k = lum(e_k) / sum
 // lum(e_j) (one-sample MIS over the sum's terms, Veach 1997: any chance that is not 0 where the term is not), its ray
