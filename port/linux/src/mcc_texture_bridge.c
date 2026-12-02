@@ -5,7 +5,16 @@
  * GOAT H1: the renderer has no GL. A registered header's Data is
  * XGPU_MCC_TEXTURE_DATA; the front end draws the texture as an image of its
  * own (xbox_textures.c: xgpu_mcc_texture_image), asking for its texels here
- * (mcc_texture_bridge_texels). */
+ * (mcc_texture_bridge_texels).
+ *
+ * Images are 2D and RGBA, so a texture no image can stand for (a cube map,
+ * a volume, a P8 texture whose palette is the stage's) is drawn as the
+ * Xbox's own instead: its packed texels (already in the hardware layout,
+ * mcc_bitmaps.c) copied once into contiguous memory, and its header's Data
+ * that memory's physical address. Every reader of an Xbox texture then
+ * reads it as it reads a stock map's: the backends' texture caches (cube
+ * and volume images, the stage's palette), the lights' gels (the
+ * flashlight's cube map), the ray tracing's material textures. */
 #include "xgpu.h"
 #include "mcc_texture_bridge.h"
 #include "hud_hires.h"
@@ -24,6 +33,9 @@ struct mcc_gpu_texture {
     unsigned long bytes;
     struct xgpu_texture_description description;
     long hud_asset;
+    /* (a texture no image can stand for) its texels in contiguous memory,
+     * which the header's Data is; NULL for one drawn as an image */
+    void *contiguous;
 };
 static struct mcc_gpu_texture *mcc_gpu_textures[MCC_TEXTURE_BUCKETS];
 static struct mcc_gpu_texture *mcc_gpu_hardware[MCC_TEXTURE_BUCKETS];
@@ -87,6 +99,12 @@ void mcc_texture_bridge_meter(void const *bitmap)
         }
 }
 
+/* a texture an image (2D, RGBA, decoded with no palette) cannot stand for */
+static int mcc_texture_needs_xbox(struct xgpu_texture_description const *description)
+{
+    return description->cube_map || description->depth>1 || description->format==D3DFMT_P8;
+}
+
 static void *mcc_texture_register(void const *bitmap,unsigned long format,
     unsigned long size,void const *pixels,unsigned long bytes,
     unsigned long width,unsigned long height,unsigned long pitch)
@@ -114,13 +132,30 @@ static void *mcc_texture_register(void const *bitmap,unsigned long format,
     if (!face_bytes || face_bytes>bytes/faces) return NULL;
     entry=calloc(1,sizeof(*entry));
     if (!entry) return NULL;
+    if (mcc_texture_needs_xbox(&description)) {
+        /* (every face, each on the alignment the packing kept: at most
+         * bytes, checked above) */
+        unsigned long copied=face_bytes*faces;
+        entry->contiguous=platform_contiguous_alloc(copied,D3DTEXTURE_ALIGNMENT,PLATFORM_ANY_PHYSICAL_ADDRESS,
+            PAGE_READWRITE);
+        if (!entry->contiguous) {
+            platform_log("mcc textures: no contiguous memory for a %lux%lux%lu texture of format %02lx (%lu bytes); "
+                "not drawn",description.width,description.height,description.depth,
+                (unsigned long)description.format,copied);
+            free(entry);
+            return NULL;
+        }
+        memcpy(entry->contiguous,pixels,copied);
+    }
     entry->bitmap=bitmap;entry->pixels=pixels;entry->bytes=bytes;
     entry->description=description;
     entry->hud_asset=mcc_hud_texture_asset(&description,pixels,bytes);
     entry->header[0]=D3DCOMMON_TYPE_TEXTURE|1;
-    /* Outside the guest physical arena and never dereferenced. The device
-     * requires nonzero Data; the exact header registry resolves this token. */
-    entry->header[1]=XGPU_MCC_TEXTURE_DATA;
+    /* An image's: outside the guest physical arena and never dereferenced.
+     * The device requires nonzero Data; the exact header registry resolves
+     * this token. One drawn as the Xbox's: its copy's physical address. */
+    entry->header[1]=entry->contiguous ? (DWORD)PLATFORM_VIRTUAL_TO_PHYSICAL(entry->contiguous) :
+        XGPU_MCC_TEXTURE_DATA;
     entry->header[3]=format;entry->header[4]=size;
     bucket=mcc_texture_bucket(bitmap);
     entry->next=mcc_gpu_textures[bucket];mcc_gpu_textures[bucket]=entry;
@@ -157,9 +192,16 @@ BOOL mcc_texture_bridge_texels(DWORD const *resource,struct xgpu_texture_descrip
     void const **pixels,unsigned long *bytes,long *hud_asset)
 {
     struct mcc_gpu_texture *entry=mcc_texture_hardware_find(resource);
-    if (!entry) return FALSE;
+    /* (one drawn as the Xbox's has no image) */
+    if (!entry || entry->contiguous) return FALSE;
     *description=entry->description;*pixels=entry->pixels;*bytes=entry->bytes;*hud_asset=entry->hud_asset;
     return TRUE;
+}
+
+void const *mcc_texture_bridge_bitmap(void const *header)
+{
+    struct mcc_gpu_texture *entry=mcc_texture_hardware_find((DWORD const *)header);
+    return entry ? entry->bitmap : NULL;
 }
 
 void mcc_texture_bridge_dispose(void)
@@ -173,6 +215,7 @@ void mcc_texture_bridge_dispose(void)
             struct mcc_gpu_texture *next=entry->next;
             xgpu_mcc_texture_unbind(entry->header);
             xgpu_mcc_texture_forget(entry->header);
+            if (entry->contiguous) platform_contiguous_free(entry->contiguous);
             free(entry);entry=next;
         }
     }
@@ -184,6 +227,7 @@ unsigned long mcc_texture_bridge_prepare(void const *bitmap, unsigned long budge
     for (entry=mcc_gpu_textures[mcc_texture_bucket(bitmap)];entry;entry=entry->next) {
         unsigned long charge;
         if (entry->bitmap!=bitmap) continue;
+        if (entry->contiguous) return 0;
         /* Small images are made at first bind; budget only large ones. */
         if ((unsigned long long)entry->description.width*entry->description.height*4<256*1024) return 0;
         charge=xgpu_mcc_texture_prepare(entry->header,budget);

@@ -72,3 +72,8 @@ void *mcc_texture_cache_get(struct bitmap_data const *bitmap,boolean load)
 }
 
 void mcc_texture_cache_dispose(void) {mcc_texture_bridge_dispose();}
+
+struct bitmap_data const *mcc_texture_cache_bitmap(void const *header)
+{
+    return header && mcc_cache_tags_loaded() ? mcc_texture_bridge_bitmap(header) : NULL;
+}
