@@ -3683,9 +3683,19 @@ static void lt_prepare(int mode)
 	lt_settings();
 	di = lt_di_drawn();
 	/* (the main draw's, and its reservoirs' and its re-shade's: the old
-	pass's is the re-shade's too) */
+	pass's is the re-shade's too, and a frame's whose unified light did not
+	draw, lt_draw_at's di. Each a pipeline lt_pass_draw may ask for: its
+	reservoirs' two, and its RIS where it draws without reservoirs. Asked for
+	in play they were made on the render thread, seconds of compiling at the
+	first lit frame) */
 	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
-	(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 0));
+	if (di)
+	{
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_reservoir_pass);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_level_pass);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.di_ris_pass);
+	}
 	lt.di_prepared = di;
 	/* (the main draw's raygen kernels, made on their own threads: lt_di_wave) */
 	if (di && lt.di_shade && lt.di_trace)
@@ -3696,7 +3706,14 @@ static void lt_prepare(int mode)
 	xgpu_vulkan_lt_sky_prepare();
 	/* (with the guides: DLSS Ray Reconstruction's, the guide views') */
 	if (lt.guides_on)
-		(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 1));
+	{
+		(void)xgpu_vulkan_pipeline_prepare(&lt.pass_guides);
+		if (di)
+		{
+			(void)xgpu_vulkan_pipeline_prepare(&lt.di_guides);
+			(void)xgpu_vulkan_pipeline_prepare(&lt.di_ris_guides);
+		}
+	}
 	/* (without the unified light: the level's light sources' visibility,
 	lt_emitter_visibility's) */
 	if (!di)
