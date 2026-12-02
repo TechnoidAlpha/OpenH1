@@ -1327,9 +1327,9 @@ void royale_hud_row(
 	*bottom = (short)(*top + line);
 }
 
-/* the line at the top: the lobby's countdown, and DROP while this player is
-aboard or falling (once down, the squads left and the kills are the HUD's:
-royale_hud.c) */
+/* the line at the top: the lobby's countdown, DROP while this player is
+aboard or falling, and RECLAIMED while a gulag winner rides or falls back
+(once down, the squads left and the kills are the HUD's: royale_hud.c) */
 static void royale_draw_banner(
 	long player_index)
 {
@@ -1355,10 +1355,14 @@ static void royale_draw_banner(
 		break;
 	case ROYALE_RULES_PHASE_PLAY:
 	case ROYALE_RULES_PHASE_ENDGAME:
-		/* (a Reclaimer's winner falling back to the island) */
-		if (state != ROYALE_PLAYER_FALLING)
+		/* (a Reclaimer's winner riding back to the island, Glassed's, then
+		falling back to it) */
+		if (state == ROYALE_PLAYER_IN_PELICAN && royale_glassed())
+			usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMED  -  JUMP WHEN READY");
+		else if (state == ROYALE_PLAYER_FALLING)
+			usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMED  -  REDEPLOYING");
+		else
 			return;
-		usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMED  -  REDEPLOYING");
 		break;
 	default:
 		return;
