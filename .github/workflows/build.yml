@@ -49,7 +49,10 @@ name: Build
 # (every push starts the run, documentation's too, so that the platforms'
 # checks are always reported: the changes job decides whether they build)
 on:
-  pull_request:
+  # (no pull_request trigger: GitHub CI runs only for releases and on request
+  # (Run workflow); pull requests are checked on the rigs before merge, so
+  # enabling the workflow for a release doesn't also build every pull request
+  # pushed meanwhile)
   # (a release's tag runs the full suite; a push to master runs nothing, so
   # a release's master push and its tag don't run it twice: the full suite
   # on master is Run workflow's)
