@@ -200,6 +200,9 @@ struct rt_mesh
 	VkAccelerationStructureKHR structure;
 	VkDeviceAddress address;
 	uint32_t count;
+	/* its bounding sphere in its own space (a skinned one's at rest): the
+	scene's refit's test, rt_scene_refits */
+	float centre[3], radius;
 	/* its triangles until it is built (NULL after) */
 	float *triangles;
 	int built;
@@ -271,7 +274,9 @@ struct rt_scene
 	uint32_t capacity;
 	/* the last submission that reads it */
 	uint64_t used;
+	/* (built: its instances' count, which a refit of it keeps) */
 	int built;
+	uint32_t count;
 };
 
 struct rt_garbage
@@ -480,6 +485,15 @@ static struct
 	out: xgpu_vulkan_rt_scene_candidates */
 	struct rt_scene candidates[RT_SCENES];
 	int current;
+	/* (the instances as the current scene was built and as this build
+	makes them, host copies; the scene the next build may refit (its index
+	plus one, 0 none); each built instance's world bounding sphere at the
+	last full build, by built id; the builds and refits since logged) */
+	VkAccelerationStructureInstanceKHR *instances_last, *instances_now;
+	uint32_t instances_room, instances_last_count;
+	int refit_scene;
+	float (*built_spheres)[4];
+	uint32_t scene_builds, scene_refits;
 	struct rt_garbage *garbage;
 	uint32_t garbage_count, garbage_capacity;
 	int failed_said;
@@ -679,6 +693,8 @@ static void rt_meshes_release(void)
 	/* (a map's: logged once, as it is let go of) */
 	if (rt.live_most || rt.hit_used)
 		rt_memory_log("at the map's end, let go of");
+	/* (the next scene a new tree: its meshes are new) */
+	rt.refit_scene = 0;
 
 	for (id = 0; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 	{
@@ -800,6 +816,37 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 	free(mesh);
 	rt.meshes[id] = NULL;
 	rt.meshes_serial++;
+	/* (its slot may name another mesh next: the next scene a new tree) */
+	rt.refit_scene = 0;
+}
+
+/* a mesh's bounding sphere, of its points: its box's centre, and the
+farthest point from it */
+static void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t count)
+{
+	float low[3], high[3], most = 0.0f;
+	uint32_t index, axis;
+
+	for (axis = 0; axis < 3; axis++)
+		low[axis] = high[axis] = count ? points[axis] : 0.0f;
+	for (index = 0; index < count; index++)
+	{
+		for (axis = 0; axis < 3; axis++)
+		{
+			low[axis] = fminf(low[axis], points[index * 3u + axis]);
+			high[axis] = fmaxf(high[axis], points[index * 3u + axis]);
+		}
+	}
+	for (axis = 0; axis < 3; axis++)
+		mesh->centre[axis] = 0.5f * (low[axis] + high[axis]);
+	for (index = 0; index < count; index++)
+	{
+		float x = points[index * 3u] - mesh->centre[0], y = points[index * 3u + 1u] - mesh->centre[1],
+			z = points[index * 3u + 2u] - mesh->centre[2];
+
+		most = fmaxf(most, x * x + y * y + z * z);
+	}
+	mesh->radius = sqrtf(most);
 }
 
 void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
@@ -836,6 +883,7 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
 	}
 	memcpy(mesh->triangles, triangles, (size_t)count * 36u);
 	mesh->count = count;
+	rt_mesh_bounds(mesh, triangles, count * 3u);
 	rt.meshes[id] = mesh;
 	rt.meshes_serial++;
 	rt.pending++;
@@ -1013,6 +1061,7 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	}
 	memcpy(mesh->positions, positions, (size_t)vertex_count * 12u);
 	memcpy(mesh->indices, indices, (size_t)triangle_count * 12u);
+	rt_mesh_bounds(mesh, positions, vertex_count);
 	mesh->indexed = 1;
 	mesh->count = triangle_count;
 	mesh->vertex_count = vertex_count;
@@ -3839,6 +3888,13 @@ void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *mov
 	}
 }
 
+/* the scenes' builds: fast to build (each new instance set is built
+again: PREFER_FAST_TRACE was measured no faster to trace, and not
+bit-identical), and refit where only their transforms and the skinned
+objects' poses changed (rt_scene_refits) */
+#define RT_SCENE_FLAGS \
+	(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+
 /* a scene's structure, with room for count instances (made again where it
 has not: the old let go of once its work is done); 0 if it cannot be */
 static int rt_scene_room(struct rt_scene *scene, uint32_t count)
@@ -3847,6 +3903,7 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count)
 	VkAccelerationStructureBuildGeometryInfoKHR info;
 	VkAccelerationStructureBuildSizesInfoKHR sizes;
 	VkAccelerationStructureCreateInfoKHR create;
+	VkDeviceSize scratch_bytes;
 	uint32_t capacity;
 
 	if (scene->structure && count <= scene->capacity)
@@ -3868,16 +3925,18 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count)
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+	info.flags = RT_SCENE_FLAGS;
 	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 	info.geometryCount = 1;
 	info.pGeometries = &geometry;
 	memset(&sizes, 0, sizeof(sizes));
 	sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 	rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &capacity, &sizes);
-	/* (its scratch after its structure, in the same buffer) */
+	/* (its scratch after its structure, in the same buffer: a build's or a
+	refit's, the larger) */
+	scratch_bytes = sizes.buildScratchSize > sizes.updateScratchSize ? sizes.buildScratchSize : sizes.updateScratchSize;
 	if (!rt_buffer_make(((sizes.accelerationStructureSize + rt.scratch_alignment - 1) &
-		~(VkDeviceSize)(rt.scratch_alignment - 1)) + sizes.buildScratchSize + rt.scratch_alignment,
+		~(VkDeviceSize)(rt.scratch_alignment - 1)) + scratch_bytes + rt.scratch_alignment,
 		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &scene->storage))
 		return 0;
 	if (!rt_buffer_make((VkDeviceSize)capacity * sizeof(VkAccelerationStructureInstanceKHR),
@@ -3955,8 +4014,11 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	return 1;
 }
 
-/* a scene's instances built into its structure, in the commands */
-static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count)
+/* a scene's instances built into its structure, in the commands; or,
+from (not NULL), its structure refit from from's, whose instances were
+the same but for their transforms (and their structures' contents: a
+skinned object's refit), as rt_scene_refits found */
+static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, const struct rt_scene *from)
 {
 	VkAccelerationStructureGeometryKHR geometry;
 	VkAccelerationStructureBuildGeometryInfoKHR info;
@@ -3974,8 +4036,9 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
-	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	info.flags = RT_SCENE_FLAGS;
+	info.mode = from ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	info.srcAccelerationStructure = from ? from->structure : VK_NULL_HANDLE;
 	info.geometryCount = 1;
 	info.pGeometries = &geometry;
 	info.dstAccelerationStructure = scene->structure;
@@ -3998,6 +4061,70 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0,
 		NULL, 0, NULL);
 	scene->built = 1;
+	scene->count = count;
+}
+
+/* a built instance's world bounding sphere: its mesh's, by its transform
+(the radius by its longest axis: a rigid transform's scale) */
+static void rt_instance_sphere(const VkAccelerationStructureInstanceKHR *instance, float sphere[4])
+{
+	const struct rt_mesh *mesh = rt.meshes[instance->instanceShaderBindingTableRecordOffset];
+	const float (*matrix)[4] = instance->transform.matrix;
+	float scale = 0.0f;
+	int row, column;
+
+	for (row = 0; row < 3; row++)
+	{
+		sphere[row] = matrix[row][0] * mesh->centre[0] + matrix[row][1] * mesh->centre[1] +
+			matrix[row][2] * mesh->centre[2] + matrix[row][3];
+	}
+	for (column = 0; column < 3; column++)
+	{
+		scale = fmaxf(scale, matrix[0][column] * matrix[0][column] + matrix[1][column] * matrix[1][column] +
+			matrix[2][column] * matrix[2][column]);
+	}
+	sphere[3] = mesh->radius * sqrtf(scale);
+}
+
+/* whether this build's instances (rt.instances_now, count) may refit the
+scene last built (its index plus one: rt.refit_scene) rather than build a
+new tree: the same instances in the same order, each the same in all but
+its transform (its structure the same one: a skinned object's refit
+changes only its contents), and none moved out of the space it held at the
+last full build (its bounding sphere then and now no longer overlapping:
+the tree's grouping of it no longer holds, and a refit's boxes would span
+both places). A refit's hits are the same geometry's: the same triangles,
+the same transforms, the same flags and masks */
+static int rt_scene_refits(uint32_t count)
+{
+	/* (an instance's transform first, then the rest) */
+	const size_t past = sizeof(VkTransformMatrixKHR);
+	const struct rt_scene *from;
+	uint32_t index;
+
+	if (!rt.refit_scene || !count || count != rt.instances_last_count)
+		return 0;
+	from = &rt.scenes[rt.refit_scene - 1];
+	if (!from->built || !from->structure || from->count != count)
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		const VkAccelerationStructureInstanceKHR *now = &rt.instances_now[index], *last = &rt.instances_last[index];
+		float sphere[4], x, y, z, reach;
+
+		if (memcmp((const char *)now + past, (const char *)last + past, sizeof(*now) - past))
+			return 0;
+		if (!memcmp(&now->transform, &last->transform, sizeof(now->transform)))
+			continue;
+		rt_instance_sphere(now, sphere);
+		x = sphere[0] - rt.built_spheres[index][0];
+		y = sphere[1] - rt.built_spheres[index][1];
+		z = sphere[2] - rt.built_spheres[index][2];
+		reach = sphere[3] + rt.built_spheres[index][3];
+		if (x * x + y * y + z * z > reach * reach)
+			return 0;
+	}
+	return 1;
 }
 
 /* the empty scene, made and built once (0 if it cannot be) */
@@ -4007,7 +4134,7 @@ static int rt_empty_scene(void)
 		return 1;
 	if (!rt.empty.structure && !rt_scene_room(&rt.empty, 0))
 		return 0;
-	rt_scene_build(xgpu_vulkan_early_commands(), &rt.empty, 0);
+	rt_scene_build(xgpu_vulkan_early_commands(), &rt.empty, 0, NULL);
 	return 1;
 }
 
@@ -4066,8 +4193,8 @@ int xgpu_vulkan_rt_build(void)
 {
 	uint64_t serial = xgpu_vulkan_serial(), done;
 	VkCommandBuffer commands;
-	struct rt_scene *scene = NULL;
-	VkAccelerationStructureInstanceKHR *written;
+	struct rt_scene *scene = NULL, *from;
+	VkAccelerationStructureInstanceKHR *swap;
 	uint32_t index, count = 0, colours;
 	int which;
 
@@ -4093,6 +4220,9 @@ int xgpu_vulkan_rt_build(void)
 	{
 		rt.memory_frames = 0;
 		rt_memory_log("now");
+		host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's tree: %u built, %u refit", rt.scene_builds,
+			rt.scene_refits);
+		rt.scene_builds = rt.scene_refits = 0;
 	}
 	rt_garbage_collect();
 	commands = xgpu_vulkan_early_commands();
@@ -4104,7 +4234,47 @@ int xgpu_vulkan_rt_build(void)
 	rt.current = -1;
 	xgpu_vulkan_world_ao_touch();
 	if (!rt.given_count)
+	{
+		rt.refit_scene = 0;
 		return 0;
+	}
+	/* (the instances, host copies, made larger as the list is) */
+	if (rt.given_count > rt.instances_room)
+	{
+		VkAccelerationStructureInstanceKHR *now = malloc(rt.given_count * sizeof(*now)),
+			*last = malloc(rt.given_count * sizeof(*last));
+		float (*spheres)[4] = malloc(rt.given_count * sizeof(*spheres));
+
+		if (!now || !last || !spheres)
+		{
+			free(now);
+			free(last);
+			free(spheres);
+			rt.refit_scene = 0;
+			return 0;
+		}
+		free(rt.instances_now);
+		free(rt.instances_last);
+		free(rt.built_spheres);
+		rt.instances_now = now;
+		rt.instances_last = last;
+		rt.built_spheres = spheres;
+		rt.instances_room = rt.given_count;
+		/* (the last's gone: a new tree) */
+		rt.refit_scene = 0;
+	}
+	/* the instances as the device takes them, and whether they refit the
+	scene last built */
+	for (index = 0; index < rt.given_count; index++)
+	{
+		rt.built_of[index] = RT_NOT_BUILT;
+		if (!rt_instance_of(&rt.given[index], &rt.instances_now[count]))
+			continue;
+		rt.built_of[index] = count;
+		count++;
+	}
+	from = rt_scene_refits(count) ? &rt.scenes[rt.refit_scene - 1] : NULL;
+	rt.refit_scene = 0;
 	/* (a scene no work recorded so far reads, the GPU done with it; the
 	oldest waited for where none is) */
 	done = xgpu_vulkan_completed();
@@ -4134,25 +4304,35 @@ int xgpu_vulkan_rt_build(void)
 		rt.failed_said = 1;
 		return 0;
 	}
-	written = scene->instances.mapped;
+	/* (refit into a scene with room for the tree refit: the same one,
+	unless it was made again, or another as large) */
+	if (from && (scene == from ? !scene->built : scene->capacity < from->capacity))
+		from = NULL;
+	memcpy(scene->instances.mapped, rt.instances_now, (size_t)count * sizeof(*rt.instances_now));
 	colours = rt_scene_colours_begin((uint32_t)(scene - rt.scenes));
 	for (index = 0; index < rt.given_count; index++)
 	{
-		rt.built_of[index] = RT_NOT_BUILT;
-		if (!rt_instance_of(&rt.given[index], &written[count]))
-			continue;
-		rt_scene_colour(colours, index, count);
-		rt.built_of[index] = count;
-		count++;
+		if (rt.built_of[index] != RT_NOT_BUILT)
+			rt_scene_colour(colours, index, rt.built_of[index]);
 	}
-	rt_scene_build(commands, scene, count);
+	rt_scene_build(commands, scene, count, from);
 	scene->used = serial;
+	/* (a new tree: its instances' spheres, which the refits after it keep
+	to) */
+	if (!from)
+	{
+		for (index = 0; index < count; index++)
+			rt_instance_sphere(&rt.instances_now[index], rt.built_spheres[index]);
+	}
+	rt.scene_builds += !from;
+	rt.scene_refits += from != NULL;
 	/* (its twin, the objects' every triangle a candidate, while they are
 	opaque in it; where it cannot be made, no scene, as where the scene
 	itself cannot be: the pass's walks again need it) */
 	if (rt.objects_opaque)
 	{
 		struct rt_scene *twin = &rt.candidates[scene - rt.scenes];
+		const struct rt_scene *twin_from = from ? &rt.candidates[from - rt.scenes] : NULL;
 
 		if (!rt_scene_room(twin, rt.given_count))
 		{
@@ -4161,18 +4341,30 @@ int xgpu_vulkan_rt_build(void)
 			rt.failed_said = 1;
 			return 0;
 		}
-		memcpy(twin->instances.mapped, written, (size_t)count * sizeof(*written));
+		/* (its tree refit where the scene's is and its own was built
+		beside that one's, with these instances (whose flags its own
+		follow): as the scene's, with room) */
+		if (twin_from && (!twin_from->built || twin_from->count != count ||
+			(twin == twin_from ? 0 : twin->capacity < twin_from->capacity)))
+			twin_from = NULL;
 		for (index = 0; index < count; index++)
 		{
-			VkAccelerationStructureInstanceKHR *each = &((VkAccelerationStructureInstanceKHR *)twin->instances.mapped)[index];
+			VkAccelerationStructureInstanceKHR each = rt.instances_now[index];
 
-			if (each->mask != XGPU_WORLD_AO_INSTANCE_STRUCTURE)
-				each->flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+			if (each.mask != XGPU_WORLD_AO_INSTANCE_STRUCTURE)
+				each.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+			((VkAccelerationStructureInstanceKHR *)twin->instances.mapped)[index] = each;
 		}
-		rt_scene_build(commands, twin, count);
+		rt_scene_build(commands, twin, count, twin_from);
 		twin->used = serial;
 	}
 	rt.current = (int)(scene - rt.scenes);
+	/* (the next build may refit it, with these instances) */
+	swap = rt.instances_last;
+	rt.instances_last = rt.instances_now;
+	rt.instances_now = swap;
+	rt.instances_last_count = count;
+	rt.refit_scene = rt.current + 1;
 	rt.instances_at = RT_HIT_INSTANCES + (uint32_t)rt.current * RT_INSTANCE_WORDS;
 	return 1;
 }
@@ -4384,5 +4576,8 @@ void xgpu_vulkan_rt_destroy(void)
 		rt.destroy_layout(rt.device, rt.hit_layout, NULL);
 	free(rt.garbage);
 	free(rt.given);
+	free(rt.instances_now);
+	free(rt.instances_last);
+	free(rt.built_spheres);
 	memset(&rt, 0, sizeof(rt));
 }
