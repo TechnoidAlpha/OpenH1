@@ -645,6 +645,10 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		/* (the grid and the reflections as raygen kernels: xgpu_vulkan_lt_indirect.c's indirect_launch) */
 		LT_RQ_KERNEL("e1_indirect_grid.rgen", lt_indirect_grid_raygen_spirv),
 		LT_RQ_KERNEL("e1_indirect_specular.rgen", lt_indirect_specular_raygen_spirv),
+		/* (the grid's work lists: lt/indirect.glsl's LT_GRID_MARK and
+		LT_GRID_LIST, xgpu_vulkan_lt_indirect.c's indirect_grid_listed) */
+		LT_RQ_KERNEL("e1_indirect_grid_mark.rgen", lt_indirect_grid_mark_spirv),
+		LT_RQ_KERNEL("e1_indirect_grid_list.rgen", lt_indirect_grid_list_spirv),
 		/* (the unified direct light: lt/di.glsl) */
 		LT_RQ_KERNEL("e1_di.frag", lt_e1_di_spirv),
 		/* (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR) */

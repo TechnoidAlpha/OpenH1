@@ -22,6 +22,11 @@
 // (the indirect parts' raygen kernels: lt/indirect.glsl's LT_RAYGEN; LT_REORDER, the ones that reorder their threads)
 #ifdef LT_RAYGEN
 #extension GL_EXT_ray_tracing : require
+// (the grid's work list kernels: lt/indirect.glsl's LT_GRID_MARK appends a subgroup's cells at once)
+#ifdef LT_GRID_MARK
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 #ifdef LT_REORDER
 #extension GL_NV_shader_invocation_reorder : require
 #endif
@@ -381,10 +386,29 @@ layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 // without a format: each the target's own), its launch's origin in their pixels pushed)
 vec4 result, bounce_history, guide_2;
 layout(set = 5, binding = 0) uniform writeonly image2D raygen_out[3];
+#if defined(LT_GRID_MARK) || defined(LT_GRID_LIST)
+// (a launch over a work list (xgpu_vulkan.c's xgpu_vulkan_trace, XGPU_VULKAN_TRACE_*): list 0 the launch's rectangle,
+// 1 the mark that writes the lists (LT_GRID_MARK), 2 the front list's items, 3 the back list's (LT_GRID_LIST); room
+// the items' room, the rectangle's texels. The lists in set 5's binding 2: words 0-2 the front list's launch
+// (VkTraceRaysIndirectCommandKHR: its count, 1, 1), 4-6 the back list's, from 8 the items (a texel's x | y << 16),
+// the front list's from the first up, the back list's from the last down: a texel is in one list at most, so the
+// two never meet)
+layout(push_constant) uniform RaygenOrigin
+{
+    ivec2 origin;
+    uint list, room;
+} raygen_origin;
+layout(set = 5, binding = 2, std430) buffer WorkList
+{
+    uint words[];
+} work_list;
+#define WORK_LIST_ITEMS 8u
+#else
 layout(push_constant) uniform RaygenOrigin
 {
     ivec2 origin;
 } raygen_origin;
+#endif
 #elif defined(LT_DI_WAVE)
 // (the unified direct light's two kernels' outputs, lt/di.glsl's di_wave_*: set 5's storage images, written without a
 // format (each the target's own), as the bounce's raygen kernel's above; binding 1 the shading's records (RGBA32_UINT),

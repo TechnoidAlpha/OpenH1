@@ -9243,7 +9243,10 @@ until it is made. Its shader binding table holds the raygen group alone: the
 kernel traces no ray of the pipeline's own (its rays are ray queries), so the
 miss, hit and callable tables are empty. */
 
-#define TRACE_KERNELS 8
+/* (the kernels' slots: the bounce's, the grid's (its mark and list too),
+the reflections', the direct light's four; a reload's take the slot of the
+longest unused) */
+#define TRACE_KERNELS 12
 #define TRACE_POOLS 8
 #define TRACE_POOL_SETS 16
 
@@ -9273,6 +9276,8 @@ static struct
 	PFN_vkCreateRayTracingPipelinesKHR create_pipelines;
 	PFN_vkGetRayTracingShaderGroupHandlesKHR group_handles;
 	PFN_vkCmdTraceRaysKHR trace_rays;
+	PFN_vkCmdTraceRaysIndirectKHR trace_rays_indirect;
+	PFN_vkCmdUpdateBuffer update_buffer;
 	PFN_vkGetBufferDeviceAddress buffer_address;
 	PFN_vkDestroyPipeline destroy_pipeline;
 	uint32_t handle_size, handle_alignment, base_alignment;
@@ -9288,7 +9293,24 @@ static struct
 		uint64_t serial;
 	} pools[TRACE_POOLS];
 	int pool;
+	/* the work lists (xgpu_vulkan_trace's list, lt/e1.frag's work_list:
+	TRACE_LIST_HEAD words of the two lists' launches, then room items),
+	made at the first MARK (else a stand-in of the head alone, which set 5's
+	binding 2 names for the kernels that read no list), its address */
+	VkBuffer list;
+	VkDeviceMemory list_memory;
+	VkDeviceAddress list_address;
+	uint32_t list_room;
+	int list_failed;
 } trace;
+
+/* (device creation's: the indirect launch's feature enabled, and the raygen
+stage's subgroups' ballots: xgpu_vulkan_trace_lists) */
+static int trace_indirect_enabled, trace_raygen_ballots;
+
+/* (the work lists' head: the front list's launch, VkTraceRaysIndirectCommandKHR
+in words 0-2, the back list's in 4-6; lt/e1.frag's WORK_LIST_ITEMS) */
+#define TRACE_LIST_HEAD 8u
 
 /* (device creation's) the functions and the pipelines' properties; FALSE
 where the device only takes the reorder's hint (no reordering: nothing to
@@ -9306,6 +9328,9 @@ static int trace_create(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *p
 	trace.group_handles = (PFN_vkGetRayTracingShaderGroupHandlesKHR)vkGetDeviceProcAddr(vk.device,
 		"vkGetRayTracingShaderGroupHandlesKHR");
 	trace.trace_rays = (PFN_vkCmdTraceRaysKHR)vkGetDeviceProcAddr(vk.device, "vkCmdTraceRaysKHR");
+	trace.trace_rays_indirect = trace_indirect_enabled ?
+		(PFN_vkCmdTraceRaysIndirectKHR)vkGetDeviceProcAddr(vk.device, "vkCmdTraceRaysIndirectKHR") : NULL;
+	trace.update_buffer = (PFN_vkCmdUpdateBuffer)vkGetDeviceProcAddr(vk.device, "vkCmdUpdateBuffer");
 	trace.buffer_address = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(vk.device, "vkGetBufferDeviceAddress");
 	trace.destroy_pipeline = (PFN_vkDestroyPipeline)vkGetDeviceProcAddr(vk.device, "vkDestroyPipeline");
 	trace.handle_size = properties->shaderGroupHandleSize;
@@ -9320,10 +9345,10 @@ static int trace_create(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *p
 
 /* (layouts_make's) the outputs' set and the kernels' pipeline layout: the
 draws' sets (0 to 4), the outputs' (5: binding 0 the targets, 1 the records,
-xgpu_vulkan_trace's), the origin pushed */
+2 the work lists, xgpu_vulkan_trace's), the origin, list and room pushed */
 static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 {
-	VkDescriptorSetLayoutBinding outputs[2];
+	VkDescriptorSetLayoutBinding outputs[3];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkDescriptorSetLayout sets[6];
 	VkPipelineLayoutCreateInfo layout;
@@ -9337,9 +9362,13 @@ static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 	outputs[1] = outputs[0];
 	outputs[1].binding = 1;
 	outputs[1].descriptorCount = 1;
+	/* (the work lists: xgpu_vulkan_trace's list) */
+	outputs[2] = outputs[1];
+	outputs[2].binding = 2;
+	outputs[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	info.bindingCount = 2;
+	info.bindingCount = 3;
 	info.pBindings = outputs;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &trace.outputs_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
@@ -9347,7 +9376,8 @@ static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 	sets[5] = trace.outputs_layout;
 	memset(&origin, 0, sizeof(origin));
 	origin.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-	origin.size = 2 * sizeof(int32_t);
+	/* (the origin, the list and the lists' room: xgpu_vulkan_trace's) */
+	origin.size = 4 * sizeof(int32_t);
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	layout.setLayoutCount = 6;
@@ -9553,7 +9583,8 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 {
 	uint64_t serial = vk.serial, completed = completed_serial();
 	VkDescriptorImageInfo images[4];
-	VkWriteDescriptorSet write[2];
+	VkDescriptorBufferInfo lists;
+	VkWriteDescriptorSet write[3];
 	VkDescriptorSetAllocateInfo allocate;
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	int attempt, index;
@@ -9572,16 +9603,18 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 
 				if (!trace.pools[at].pool)
 				{
-					VkDescriptorPoolSize size;
+					VkDescriptorPoolSize sizes[2];
 					VkDescriptorPoolCreateInfo info;
 
-					size.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-					size.descriptorCount = TRACE_POOL_SETS * 4;
+					sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+					sizes[0].descriptorCount = TRACE_POOL_SETS * 4;
+					sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+					sizes[1].descriptorCount = TRACE_POOL_SETS;
 					memset(&info, 0, sizeof(info));
 					info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 					info.maxSets = TRACE_POOL_SETS;
-					info.poolSizeCount = 1;
-					info.pPoolSizes = &size;
+					info.poolSizeCount = 2;
+					info.pPoolSizes = sizes;
 					if (vkCreateDescriptorPool(vk.device, &info, NULL, &trace.pools[at].pool) != VK_SUCCESS)
 					{
 						trace.pools[at].pool = VK_NULL_HANDLE;
@@ -9631,8 +9664,100 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 	write[1].dstBinding = 1;
 	write[1].descriptorCount = 1;
 	write[1].pImageInfo = &images[3];
-	vkUpdateDescriptorSets(vk.device, 2, write, 0, NULL);
+	/* (the work lists, or their stand-in: xgpu_vulkan_trace made one) */
+	lists.buffer = trace.list;
+	lists.offset = 0;
+	lists.range = VK_WHOLE_SIZE;
+	write[2] = write[1];
+	write[2].dstBinding = 2;
+	write[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	write[2].pImageInfo = NULL;
+	write[2].pBufferInfo = &lists;
+	vkUpdateDescriptorSets(vk.device, 3, write, 0, NULL);
 	return set;
+}
+
+int xgpu_vulkan_trace_lists(void)
+{
+	return vk.capabilities.ray_reorder && trace.layout && trace.trace_rays_indirect && trace.update_buffer &&
+		trace_raygen_ballots && !trace.list_failed;
+}
+
+/* (xgpu_vulkan_trace's) the work lists with room items (0: the head alone,
+a stand-in), made where they have less (a larger room asked again: the old
+let go of once no submission uses it, as images are) */
+static int trace_list_room(uint32_t room)
+{
+	VkBufferCreateInfo info;
+	VkMemoryRequirements requirements;
+	VkMemoryAllocateFlagsInfo flags;
+	VkMemoryAllocateInfo allocate;
+	VkBufferDeviceAddressInfo address;
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	int type;
+
+	if (trace.list && trace.list_room >= room)
+		return 1;
+	if (trace.list_failed)
+		return 0;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = ((VkDeviceSize)TRACE_LIST_HEAD + room) * sizeof(uint32_t);
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk.device, &info, NULL, &buffer) != VK_SUCCESS)
+		goto failed;
+	vkGetBufferMemoryRequirements(vk.device, buffer, &requirements);
+	type = memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+	if (type < 0)
+		goto failed;
+	memset(&flags, 0, sizeof(flags));
+	flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+	flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate.pNext = &flags;
+	allocate.allocationSize = requirements.size;
+	allocate.memoryTypeIndex = (uint32_t)type;
+	if (vkAllocateMemory(vk.device, &allocate, NULL, &memory) != VK_SUCCESS)
+	{
+		memory = VK_NULL_HANDLE;
+		goto failed;
+	}
+	if (vkBindBufferMemory(vk.device, buffer, memory, 0) != VK_SUCCESS)
+		goto failed;
+	/* (the old lists: let go of once the GPU is done with every submission
+	that may use them, this one's last) */
+	if (trace.list)
+	{
+		struct garbage old;
+
+		memset(&old, 0, sizeof(old));
+		old.kind = _garbage_buffer;
+		old.serial = vk.serial;
+		old.buffer = trace.list;
+		old.memory.memory = trace.list_memory;
+		garbage_add(&old);
+		trace.list = VK_NULL_HANDLE;
+	}
+	memset(&address, 0, sizeof(address));
+	address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+	address.buffer = buffer;
+	trace.list = buffer;
+	trace.list_memory = memory;
+	trace.list_address = trace.buffer_address(vk.device, &address);
+	trace.list_room = room;
+	return 1;
+failed:
+	if (buffer)
+		vkDestroyBuffer(vk.device, buffer, NULL);
+	if (memory)
+		vkFreeMemory(vk.device, memory, NULL);
+	trace.list_failed = 1;
+	host_logf(HOST_LOG_WARN, "vulkan: the raygen kernels' work lists cannot be made: their work launched whole");
+	return 0;
 }
 
 int xgpu_vulkan_trace_ready(VkShaderModule raygen)
@@ -9665,8 +9790,15 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	uint32_t offsets[2], reads = 0, writes = 0;
 	int index;
 
+	int listed = work->list == XGPU_VULKAN_TRACE_FRONT || work->list == XGPU_VULKAN_TRACE_BACK;
+
 	if (!vk.capabilities.ray_reorder || !trace.layout || !work->raygen || !(work->outputs[0] || work->records) ||
-		!work->width || !work->height)
+		work->list > XGPU_VULKAN_TRACE_BACK || (!listed && (!work->width || !work->height)))
+		return 0;
+	/* (a launch over the lists: their room the MARK's that wrote them, on a
+	device that has them) */
+	if (work->list != XGPU_VULKAN_TRACE_RECTANGLE && (!xgpu_vulkan_trace_lists() || !work->room ||
+		(listed && (!trace.list || trace.list_room != work->room))))
 		return 0;
 	for (index = 0; index < 3; index++)
 		if (work->outputs[index] && !work->outputs[index]->sampled)
@@ -9679,6 +9811,10 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	if (!trace.stand_in && !(trace.stand_in = trace_stand_in(XGPU_VULKAN_FORMAT_RGBA16F)))
 		return 0;
 	if (!trace.stand_in_records && !(trace.stand_in_records = trace_stand_in(XGPU_VULKAN_FORMAT_RGBA32_UINT)))
+		return 0;
+	/* (the work lists (a MARK's room), else their stand-in for set 5) */
+	if (!trace_list_room(work->list == XGPU_VULKAN_TRACE_MARK ? work->room : 0) &&
+		(work->list != XGPU_VULKAN_TRACE_RECTANGLE || !trace.list))
 		return 0;
 	/* (the sets a draw of the work would bind: draw_body's) */
 	recording_begin();
@@ -9742,9 +9878,32 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, trace.layout, XGPU_VULKAN_SET_RT_HITS, 1,
 		&hits, 0, NULL);
 	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, trace.layout, 5, 1, &outputs, 0, NULL);
-	vkCmdPushConstants(commands, trace.layout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(work->origin), work->origin);
+	{
+		uint32_t pushed[4];
+
+		memcpy(pushed, work->origin, sizeof(work->origin));
+		pushed[2] = work->list;
+		pushed[3] = work->room;
+		vkCmdPushConstants(commands, trace.layout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(pushed), pushed);
+	}
 	memset(&none, 0, sizeof(none));
-	trace.trace_rays(commands, &kernel->raygen, &none, &none, &none, work->width, work->height, 1);
+	if (work->list == XGPU_VULKAN_TRACE_MARK)
+	{
+		/* (the lists emptied: each one's launch a count of 0 by 1 by 1; the
+		kernel's appends add to the counts after) */
+		static const uint32_t head[TRACE_LIST_HEAD] = { 0, 1, 1, 0, 0, 1, 1, 0 };
+
+		trace.update_buffer(commands, trace.list, 0, sizeof(head), head);
+		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	}
+	if (listed)
+		/* (the count the MARK's appends wrote: outside_begin's barrier made
+		them visible to the indirect read) */
+		trace.trace_rays_indirect(commands, &kernel->raygen, &none, &none, &none, trace.list_address +
+			(work->list == XGPU_VULKAN_TRACE_FRONT ? 0u : 4u * sizeof(uint32_t)));
+	else
+		trace.trace_rays(commands, &kernel->raygen, &none, &none, &none, work->width, work->height, 1);
 	xgpu_vulkan_outside_end(commands);
 	kernel->used = vk.serial;
 	/* (the lights written after this are written after it: draw_body's) */
@@ -14394,6 +14553,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			memset(&ray_pipelines, 0, sizeof(ray_pipelines));
 			ray_pipelines.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
 			ray_pipelines.rayTracingPipeline = VK_TRUE;
+			/* (the launches whose counts the GPU writes: xgpu_vulkan_trace's
+			work lists) */
+			ray_pipelines.rayTracingPipelineTraceRaysIndirect = available_pipelines.rayTracingPipelineTraceRaysIndirect;
+			trace_indirect_enabled = available_pipelines.rayTracingPipelineTraceRaysIndirect == VK_TRUE;
 			memset(&reorder_features, 0, sizeof(reorder_features));
 			reorder_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
 			reorder_features.rayTracingInvocationReorder = VK_TRUE;
@@ -14704,6 +14867,10 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 		properties11.pNext = &properties12;
 		vkGetPhysicalDeviceProperties2(vk.physical, &properties);
 		vk.capabilities.multiview_views = available11.multiview ? properties11.maxMultiviewViewCount : 0;
+		/* (the work lists' appends: lt/indirect.glsl's work_list_append) */
+		trace_raygen_ballots = (properties11.subgroupSupportedStages & VK_SHADER_STAGE_RAYGEN_BIT_KHR) &&
+			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+			!getenv("HALO_VULKAN_NO_SUBGROUPS");
 		vk.capabilities.subgroups = (properties11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
 			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
 			!getenv("HALO_VULKAN_NO_SUBGROUPS");

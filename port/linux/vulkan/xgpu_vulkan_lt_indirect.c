@@ -188,6 +188,11 @@ static struct
 	the device has them (lt/indirect.glsl's LT_RAYGEN, xgpu_vulkan_trace;
 	none elsewhere: the part a draw, as before): indirect_launch */
 	VkShaderModule raygens[INDIRECT_PARTS];
+	/* the grid's work-list kernels (lt/indirect.glsl's LT_GRID_MARK and
+	LT_GRID_LIST: indirect_grid_listed), where the device has raygen kernels;
+	grid_listed: HALO_LT_GRID_LIST=0 (checking, measuring) launches it whole */
+	VkShaderModule grid_mark, grid_list;
+	int grid_listed;
 	VkSampler sampler;
 	/* the draws' pipelines' common part (indirect_pipeline's) */
 	struct xgpu_vulkan_pipeline_description base;
@@ -326,6 +331,10 @@ static void indirect_settings(void)
 	resolution's blocks, upsampled, as the denoiser's fold has it) */
 	given = getenv("HALO_LT_RESTIR");
 	indirect.restir = !given || strcmp(given, "0");
+	/* (HALO_LT_GRID_LIST=0, checking and measuring: the grid's cells
+	launched whole, not sorted into work lists: indirect_grid_listed) */
+	given = getenv("HALO_LT_GRID_LIST");
+	indirect.grid_listed = !given || strcmp(given, "0");
 	if (getenv("HALO_LT_INDIRECT") || getenv("HALO_LT_SPECULAR"))
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: indirect %d (only %d, cache %d), reflections %d (checking)",
 			indirect.indirect, indirect.only, indirect.cache, indirect.reflections);
@@ -740,6 +749,8 @@ its start again draws the game's frames, not what the last play left) */
 		indirect.raygens[INDIRECT_PART_GRID] = xgpu_vulkan_lt_kernel("e1_indirect_grid.rgen");
 		indirect.raygens[INDIRECT_PART_BOUNCE] = xgpu_vulkan_lt_kernel("e1_indirect_bounce.rgen");
 		indirect.raygens[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular.rgen");
+		indirect.grid_mark = xgpu_vulkan_lt_kernel("e1_indirect_grid_mark.rgen");
+		indirect.grid_list = xgpu_vulkan_lt_kernel("e1_indirect_grid_list.rgen");
 	}
 	if (!indirect.sampler)
 	{
@@ -910,6 +921,52 @@ that kernel's pipeline is made) the draw as before. The same code is faster laun
 a 4090 (b30 1814: the bounce 2.76 ms drawn, 2.48 launched, 2.29 launched
 and reordered; the grid and the reflections launched, the frame -0.8 ms;
 the reorder slows those two) */
+/* the grid's launch (work, its rectangle's) as work lists, where the device
+has them (xgpu_vulkan_trace_lists) and its three kernels are made: a MARK
+over every cell (lt/indirect.glsl's LT_GRID_MARK: the hidden cells' and the
+kept ones' texels written, the others sorted into the front list (known: the
+cache holds their point, no ray) and the back list (each traces its indirect
+ray)), then a launch over each list (LT_GRID_LIST), its count the GPU's, so
+that the cells lit run in full waves of like work, not scattered among the
+hidden ones (~/dev/rt2-engine-wishlist.md, GPU-sized passes). Every cell's
+texel is written once, by the mark or by its list's launch, as the whole
+launch writes it (one grid_cell sort, one function of its texel). FALSE
+where nothing was launched; a mark whose lists cannot be launched after it
+has the whole launch made after it, which writes every texel again */
+static int indirect_grid_listed(const struct xgpu_vulkan_trace *whole, const int32_t control[4])
+{
+	struct xgpu_vulkan_trace work = *whole;
+	uint32_t list;
+
+	if (!indirect.grid_listed || !indirect.grid_mark || !indirect.grid_list || !xgpu_vulkan_trace_lists() ||
+		!xgpu_vulkan_trace_ready(indirect.grid_mark) || !xgpu_vulkan_trace_ready(indirect.grid_list) ||
+		!xgpu_vulkan_trace_ready(whole->raygen))
+		return 0;
+	work.raygen = indirect.grid_mark;
+	work.list = XGPU_VULKAN_TRACE_MARK;
+	work.room = whole->width * whole->height;
+	if (!xgpu_vulkan_trace(&work))
+		return 0;
+	xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, control);
+	work.raygen = indirect.grid_list;
+	for (list = XGPU_VULKAN_TRACE_FRONT; list <= XGPU_VULKAN_TRACE_BACK; list++)
+	{
+		work.list = list;
+		if (!xgpu_vulkan_trace(&work))
+		{
+			/* (the whole launch, every texel again; failing that, the
+			caller's draw) */
+			if (!xgpu_vulkan_trace(whole))
+				return 0;
+			xgpu_vulkan_lt_work_launch(whole->raygen, whole->origin, whole->width, whole->height, control);
+			return 1;
+		}
+		/* (noted at the rectangle's size: the GPU's count is not known here) */
+		xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, control);
+	}
+	return 1;
+}
+
 static void indirect_launch(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second,
 	struct xgpu_vulkan_image *third, const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame,
 	int flags, int cap, struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
@@ -930,8 +987,12 @@ static void indirect_launch(struct xgpu_vulkan_image *into, struct xgpu_vulkan_i
 		work.origin[1] = rectangle[1];
 		work.width = (uint32_t)(rectangle[2] - rectangle[0]);
 		work.height = (uint32_t)(rectangle[3] - rectangle[1]);
-		if (indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms, control) &&
-			xgpu_vulkan_trace(&work))
+		int inputs = indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms, control);
+
+		/* (the grid's as work lists, which note their own launches) */
+		if (inputs && part == INDIRECT_PART_GRID && indirect_grid_listed(&work, control))
+			return;
+		if (inputs && xgpu_vulkan_trace(&work))
 		{
 			xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, control);
 			return;
