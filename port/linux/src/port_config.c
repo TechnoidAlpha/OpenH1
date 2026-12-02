@@ -309,6 +309,13 @@ static const struct config_setting config_settings[] =
 		"refresh rate, -1 for no limit (which can hang some Intel graphics). On\n"
 		"Linux, the display's refresh rate or a whole fraction of it (60 at\n"
 		"60 Hz, 30) shows the frames in step with the display, as vsync does." },
+	{ "display.step_in_wait", _config_boolean, "false", "HALO_STEP_IN_WAIT", _environment_value, _platform_all,
+		"Run a tick of the game that falls due while a frame waits for its time\n"
+		"(display.max_fps, display.vrr's cap, or with vsync and display.low_latency\n"
+		"the display) in that wait, in every game, so that the frame after it\n"
+		"does not carry the tick and starts later, its input fresher. Its input\n"
+		"is read no earlier than the frame would have read it. false: only in an\n"
+		"OpenH1 network game, and only in display.max_fps's wait, as before." },
 	{ "display.menu_max_fps", _config_integer, "0", "HALO_MENU_MAX_FPS", _environment_value, _platform_desktop,
 		"While the main menu's map is up (the main menu, its menus and the\n"
 		"lobby, over no game), the most frames a second, with vsync on or off:\n"

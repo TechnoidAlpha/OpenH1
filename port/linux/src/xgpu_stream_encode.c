@@ -59,6 +59,9 @@ void host_render_stream_submit(unsigned int flags);
 void host_render_stream_wait(unsigned int position);
 void host_render_stream_close(void);
 unsigned int host_render_stream_frames_generated(void);
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 
 void xgpu_stream_encode_close(void);
 #ifndef XGPU_STREAM_TEST
@@ -2819,6 +2822,48 @@ void xgpu_backend_present(xgpu_target back_buffer)
 		record_value(XGPU_STREAM_PRESENT, back_buffer);
 }
 
+/* (display.step_in_wait) the game's step that the host's wait for the
+display may wake for (main.c's main_frame_step_lead: FALSE, none), told
+before each wait; and whether the last wait woke for it */
+static int (*frame_step_lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds);
+static int frame_step_woken;
+
+void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds))
+{
+	frame_step_lead = lead;
+}
+
+static void frame_step_tell(void)
+{
+	int left = 0;
+	unsigned int whole = 0, cost = 0;
+
+	if (!frame_step_lead || !frame_step_lead(&left, &whole, &cost))
+	{
+		left = 0;
+		whole = 0;
+		cost = 0;
+	}
+	host_render_stream_step(left, whole, cost);
+}
+
+int xgpu_backend_frame_woken_for_step(void)
+{
+	return frame_step_woken;
+}
+
+int xgpu_backend_frame_step_wait(void)
+{
+	frame_step_woken = 0;
+	if (!stream.open)
+		return 0;
+	frame_step_tell();
+	frame_step_woken = host_render_stream_step_wait() != 0;
+	return frame_step_woken;
+}
+
 void xgpu_backend_frame_end(void)
 {
 	struct xgpu_stream_frame_end *record_body;
@@ -2841,7 +2886,11 @@ void xgpu_backend_frame_end(void)
 	if (network_latency_trace_on)
 		network_latency_trace_frame_committed();
 #endif
+	/* (a step that falls due in the host's wait for the display run then:
+	xgpu_backend_frame_woken_for_step) */
+	frame_step_tell();
 	commit(XGPU_STREAM_SUBMIT_FRAME);
+	frame_step_woken = host_render_stream_step_woken() != 0;
 #ifndef XGPU_STREAM_TEST
 	/* (the deleted images' pixels freed once no frame in flight reads them) */
 	xgpu_images_frame_end();

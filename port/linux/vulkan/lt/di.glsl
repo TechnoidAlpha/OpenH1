@@ -1154,7 +1154,7 @@ float di_footprint(int row, vec3 p, vec3 n, float wide)
 
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
 // point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen; at a hit
-// (body: di_hit_light's), 0 where p is within the light's body (di_within_body).
+// (body: di_hit_layers'), 0 where p is within the light's body (di_within_body).
 // Drawn (di_hero_draw: the light's row, -1 none, xi moved to its point, its density) apart from its light there (one
 // di_light, the caller's), then shaded (di_hero_shade): a caller that weighs other lights too takes all of them
 // through its one di_light (di_hit_layers)
@@ -1533,16 +1533,26 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
 // ---------- the lights at a hit (lt/indirect.glsl's: a bounce's or a reflection's; ~/dev/rt2-unified-design.md
 // section 2A, "hit points use the same sampler with RIS only")
 
-// whether the unified light is the pass's (HALO_LT_DI=old: not, the old samplers at the hits as at the pixels)
+// whether the unified light is the pass's (HALO_LT_DI=old: not, the old samplers at the hits as at the pixels). The
+// indirect light's parts (lt/indirect.glsl's LT_PART_*) know it when they are built: theirs is the unified light,
+// their LT_HIT_OLD kernels the old samplers' (xgpu_vulkan_lt_indirect.c's indirect_kernel draws those with
+// HALO_LT_DI=old). A uniform read here made NVIDIA's compiler version the parts on it, a whole copy of their body
+// for each value (~/dev/rt2-nsight-findings.md, "the compiler cliff")
+#if defined(LT_INDIRECT) && (defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || \
+    defined(LT_PART_CACHE))
+#ifdef LT_HIT_OLD
+#define DI_HIT_KNOWN false
+#else
+#define DI_HIT_KNOWN true
+#endif
+#endif
 bool di_hit_on()
 {
-#ifdef STORE_PATHS
-    // (the cache's update for the light store's paths: the unified light alone, fixed (xgpu_vulkan_lt_indirect.c draws
-    // it only with it on). Read from the uniform, the compiler made two whole copies of that kernel, one a value (the
-    // compiler cliff, ~/dev/rt2-nsight-findings.md): 334 KB at 248 registers fixed, against 457 KB at 255)
-    return true;
-#endif
+#ifdef DI_HIT_KNOWN
+    return DI_HIT_KNOWN;
+#else
     return (pass.di.x & DI_ON) != 0;
+#endif
 }
 
 // the unified list's light at a hit p (n its geometric normal, toward the ray; shaded its material's bump-mapped
@@ -1553,16 +1563,15 @@ bool di_hit_on()
 // (wide, Hit.wide: di_footprint), its RIS's target as a pixel's (any target leaves the estimate unbiased for the light
 // it weighs). Otherwise unbiased: its expectation the light a pixel at p gets from the list, over the footprint. The suns are not in the list (the
 // pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on).
-// Split by the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources (the list's kind 0) the
-// static light, returned; the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes) the
-// dynamic, in dynamic. di_hit_light is their sum: the same samples in the same order
-vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h, out vec3 dynamic)
+// Each pick a term of the hit's one shadow ray (lt/e1.frag's one_add, between the caller's one_begin and one_end:
+// lt/indirect.glsl's hit_layers), in the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources
+// (the list's kind 0) the static light's, layer 0; the dynamic lights, the flashlight and the objects' lamps (kind 1
+// and the heroes) the dynamic's, layer 1
+void di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h)
 {
-    vec3 lit = vec3(0.0);
-    dynamic = vec3(0.0);
     di_hit_wide = wide;
     if (!di_hit_on())
-        return lit;
+        return;
     // (di_ris's dynamic kind finds the hit's heroes, di_dynamic_read; none where it has no dynamic light to read)
     di_heroes = ivec2(-1);
     // (each kind's RIS pick (k 0, 1), then the 2 heroes' points (k 2, 3), in that order: each one's light at the hit
@@ -1604,8 +1613,7 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
         f *= di_footprint(row, p, n, wide);
         if (k < 2 && !(dot(f, f) > 0.0))
             continue;
-        // (a term of the hit's one shadow ray, the caller's one_begin and one_end (lt/indirect.glsl's hit_layers). The
-        // lines after it are never reached, but kept: lt/indirect.glsl's hit_layers says why)
+        // (a term of the hit's one shadow ray)
 #ifdef LT_PART_STORE
         // (the light store's samples: the level's light sources' term marked, its direct layer's, lt/e1.frag's one_tag)
         one_tag = k == 0 ? 1 : 0;
@@ -1615,22 +1623,7 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
 #ifdef LT_PART_STORE
         one_tag = 0;
 #endif
-        continue;
-        vec3 seen = di_through();
-        vec3 add = k >= 2 ? f * seen / density : f * seen * w;
-        if (k == 0)
-            lit += add;
-        else
-            dynamic += add;
     }
-    return lit;
-}
-
-vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h)
-{
-    vec3 dynamic;
-    vec3 lit = di_hit_layers(p, n, shaded, receiver, wide, h, dynamic);
-    return lit + dynamic;
 }
 
 #ifdef STORE_DIRECT

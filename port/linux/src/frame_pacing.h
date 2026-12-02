@@ -134,6 +134,9 @@ missed and a quarter step, which comes down by a decay each HOLD_FRAMES */
 /* (the game's renderer front end, d3d8_device.c: not in the hosts) when the
 game read the input of the frame it draws, as D3DDevice_Present stamped it */
 uint64_t d3d_frame_input_time(void);
+/* ... stamped now instead: the frame after a step frame's wait reads its
+input at that wait's end (sdl_platform.c's platform_frame_wait) */
+void d3d_frame_input_now(void);
 
 struct frame_pacing_latency
 {
@@ -392,6 +395,31 @@ static FRAME_PACING_UNUSED uint64_t frame_pacing_variable_start_time(uint64_t fr
 	if (lead < 0)
 		return free + (uint64_t)-lead;
 	return free > (uint64_t)lead ? free - (uint64_t)lead : 0;
+}
+
+/* (display.step_in_wait: main.c's main_frame_step_lead) when the game's
+wait for its next frame's start (start, after now) wakes early for a step
+of the game's clock instead, a frame of the game's own then running the
+step and drawing nothing before it waits on to start: at the step's time
+(due; now where it is due already), but no earlier than whole (that step
+frame's whole cost and its margin) before start, so that the step's input
+is read as late as the frame would read it and no later; and only where
+that frame's work beside the step (cost, with its margin) ends before
+start, the frame then starting sooner than one that runs the step itself.
+0: no wake, the wait runs to start (as sdl_platform.c's frames' limit and
+port/linux/game/unseen_frames.c's frame_step_wake decide it) */
+static FRAME_PACING_UNUSED uint64_t frame_pacing_step_wake(uint64_t now, uint64_t start, uint64_t due,
+	uint64_t whole, uint64_t cost)
+{
+	uint64_t wake = due > now ? due : now;
+
+	if (!due || start <= now)
+		return 0;
+	if (start > whole && wake < start - whole)
+		wake = start - whole;
+	if (wake + cost >= start)
+		return 0;
+	return wake;
 }
 
 /* a display that takes no frames while its window is hidden (a Mac's on

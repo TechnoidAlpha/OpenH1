@@ -109,6 +109,12 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
             ["LT_INDIRECT", "LT_PART_CACHE", "STORE_SPLIT", "CACHE_FLOAT_ATOMICS"]),
            ("lt_indirect_cache_paths_atomic_spirv", "e1.frag",
             ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS", "CACHE_FLOAT_ATOMICS"]),
+           # (the parts with the old samplers at their hits, HALO_LT_DI=old's (comparing): lt/di.glsl's di_hit_on is
+           # known when a part is built, LT_HIT_OLD; drawn, never launched: xgpu_vulkan_lt_indirect.c's indirect_kernel)
+           ("lt_indirect_grid_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_HIT_OLD"]),
+           ("lt_indirect_bounce_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_HIT_OLD"]),
+           ("lt_indirect_specular_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_HIT_OLD"]),
+           ("lt_indirect_cache_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "LT_HIT_OLD"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)
@@ -168,8 +174,9 @@ def kernel_name(source: str, defines=()) -> str:
                 listed = "_mark" if "LT_GRID_MARK" in defines else "_list" if "LT_GRID_LIST" in defines else ""
                 paths = "_paths" if "STORE_PATHS" in defines else "_store" if "STORE_READ" in defines else \
                     "_split" if "STORE_SPLIT" in defines else ""
+                old = "_old" if "LT_HIT_OLD" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{stage}")
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{old}{stage}")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         store = "_store" if "STORE_DIRECT" in defines else ""

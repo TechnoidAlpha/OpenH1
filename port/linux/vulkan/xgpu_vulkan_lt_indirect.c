@@ -231,6 +231,11 @@ static struct
 	/* the modes that light hits, a kernel each (lt/indirect.glsl's LT_PART_*:
 	indirect_kernel's) */
 	VkShaderModule parts[INDIRECT_PARTS];
+	/* ... with the old samplers at their hits (LT_HIT_OLD: lt/di.glsl's
+	di_hit_on, known when a part is built), drawn where this frame's hits
+	are theirs (hits_old: HALO_LT_DI=old, comparing), never launched */
+	VkShaderModule parts_old[INDIRECT_PARTS];
+	int hits_old;
 	/* the parts' kernels as ray-tracing pipelines' raygen shaders, where
 	the device has them (lt/indirect.glsl's LT_RAYGEN, xgpu_vulkan_trace;
 	none elsewhere: the part a draw, as before): indirect_launch */
@@ -520,24 +525,18 @@ static int indirect_part(int flags)
 
 static VkShaderModule indirect_kernel(int flags)
 {
-	if (flags & INDIRECT_STORE)
-		return indirect.parts[INDIRECT_PART_STORE];
-	if (flags & INDIRECT_TREE)
+	int part = indirect_part(flags);
+
+	if (part == INDIRECT_PARTS)
 		return indirect.fragment;
-	if (flags & INDIRECT_GRID)
-		return ((flags & INDIRECT_STORE_READ) ? indirect.store_parts : indirect.parts)[INDIRECT_PART_GRID];
-	if (flags & INDIRECT_GRID_COPY)
-		return indirect.fragment;
-	if (flags & INDIRECT_BOUNCE)
-		return ((flags & INDIRECT_STORE_READ) ? indirect.store_parts : indirect.parts)[INDIRECT_PART_BOUNCE];
-	if (flags & INDIRECT_SPECULAR_RAY)
-		return ((flags & INDIRECT_STORE_READ) ? indirect.store_parts : indirect.parts)[INDIRECT_PART_SPECULAR];
-	if (flags & (INDIRECT_SPEC_FINAL | INDIRECT_SUM))
-		return indirect.fragment;
-	if (flags & INDIRECT_CACHE_UPDATE)
-		return indirect.parts[(flags & INDIRECT_CACHE_PATHS) ? INDIRECT_PART_CACHE_PATHS :
-			(flags & INDIRECT_STORE_READ) ? INDIRECT_PART_CACHE_SPLIT : INDIRECT_PART_CACHE];
-	return indirect.fragment;
+	/* (HALO_LT_DI=old, comparing: the plain parts' old kernels; the light
+	store's paths draw nothing then, lt/indirect.glsl's stored_paths) */
+	if (indirect.hits_old)
+		return part == INDIRECT_PART_CACHE_SPLIT ? indirect.parts_old[INDIRECT_PART_CACHE] :
+			part <= INDIRECT_PART_CACHE ? indirect.parts_old[part] : indirect.parts[part];
+	/* (the parts reading the light store, where it is on: STORE_READ's) */
+	return (flags & INDIRECT_STORE_READ) && part < INDIRECT_PART_CACHE ? indirect.store_parts[part] :
+		indirect.parts[part];
 }
 
 /* the pipeline of a draw: its flags' kernel into a target of format, with
@@ -847,6 +846,10 @@ its start again draws the game's frames, not what the last play left) */
 		"e1_indirect_cache_paths_atomic.frag" : "e1_indirect_cache_paths.frag");
 	indirect.parts[INDIRECT_PART_CACHE_SPLIT] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
 		"e1_indirect_cache_split_atomic.frag" : "e1_indirect_cache_split.frag");
+	indirect.parts_old[INDIRECT_PART_GRID] = xgpu_vulkan_lt_kernel("e1_indirect_grid_old.frag");
+	indirect.parts_old[INDIRECT_PART_BOUNCE] = xgpu_vulkan_lt_kernel("e1_indirect_bounce_old.frag");
+	indirect.parts_old[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular_old.frag");
+	indirect.parts_old[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel("e1_indirect_cache_old.frag");
 	/* (the parts launched as raygen kernels where the device has them: the
 	bounce, its threads reordered, the reflections and the grid; the cache's
 	update stays a draw, as launched it hangs the 4090 (Xid 109) without the
@@ -877,7 +880,10 @@ its start again draws the game's frames, not what the last play left) */
 		!indirect.parts[INDIRECT_PART_CACHE] || !indirect.parts[INDIRECT_PART_STORE] ||
 		!indirect.parts[INDIRECT_PART_CACHE_PATHS] || !indirect.parts[INDIRECT_PART_CACHE_SPLIT] ||
 		!indirect.store_parts[INDIRECT_PART_GRID] ||
-		!indirect.store_parts[INDIRECT_PART_BOUNCE] || !indirect.store_parts[INDIRECT_PART_SPECULAR] || !indirect.sampler)
+		!indirect.store_parts[INDIRECT_PART_BOUNCE] || !indirect.store_parts[INDIRECT_PART_SPECULAR] ||
+		!indirect.parts_old[INDIRECT_PART_GRID] ||
+		!indirect.parts_old[INDIRECT_PART_BOUNCE] || !indirect.parts_old[INDIRECT_PART_SPECULAR] ||
+		!indirect.parts_old[INDIRECT_PART_CACHE] || !indirect.sampler)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: the indirect light's passes cannot be made");
 		indirect.failed = 1;
@@ -1091,8 +1097,8 @@ static void indirect_launch(struct xgpu_vulkan_image *into, struct xgpu_vulkan_i
 {
 	int part = indirect_part(flags);
 
-	VkShaderModule raygen = part < INDIRECT_PARTS ? ((flags & INDIRECT_STORE_READ) ? indirect.store_raygens :
-		indirect.raygens)[part] : VK_NULL_HANDLE;
+	VkShaderModule raygen = part < INDIRECT_PARTS && !indirect.hits_old ? ((flags & INDIRECT_STORE_READ) ?
+		indirect.store_raygens : indirect.raygens)[part] : VK_NULL_HANDLE;
 
 	if (raygen && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 	{
@@ -1788,6 +1794,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	if (!xgpu_vulkan_lt_indirect_on() || !frame->inputs || !frame->direct || !frame->table || !frame->guides ||
 		!indirect_shaders())
 		return NULL;
+	/* (whose samplers light the hits: the parts' kernels the frame's draws
+	and its glass draws take, indirect_kernel) */
+	indirect.hits_old = frame->hits_old;
 	/* (every pipeline the frame draws without the guides made, before any
 	of its draws: the map's preparation's, xgpu_vulkan_lt_indirect_prepare) */
 	shape = indirect_shape_of(frame->mode, frame->fold, 0);

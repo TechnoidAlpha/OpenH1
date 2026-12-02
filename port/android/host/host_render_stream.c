@@ -1650,6 +1650,16 @@ static struct
 	void *call_argument;
 	uint32_t call_position;
 	uint64_t calls_run;
+	/* (display.step_in_wait; the game's thread only, under render.lock) a
+	step of the game's clock the next display_wait may wake for, told by
+	host_render_stream_step (due 0: none; taken by the wait that reads
+	it), and whether the last wait woke for it (host_render_stream_step_woken
+	reads it once) */
+	struct
+	{
+		uint64_t due, whole, cost;
+	} step;
+	int step_woken;
 } render =
 {
 	.variable_last = 1,
@@ -2405,7 +2415,12 @@ static void display_wait(uint64_t *start)
 	writes the next frame meanwhile) */
 	uint32_t queued = render.display_paced == HOST_RENDER_DISPLAY_VARIABLE ? FRAME_PACING_VARIABLE_QUEUED :
 		FRAME_PACING_QUEUED;
+	/* (display.step_in_wait: the step told for this wait, taken by it;
+	frame_pacing_step_wake) */
+	uint64_t step_due = render.step.due, step_whole = render.step.whole, step_cost = render.step.cost, wake;
 
+	render.step.due = 0;
+	render.step_woken = 0;
 	if (!render.display_paced)
 		return;
 	clock_gettime(CLOCK_REALTIME, &until);
@@ -2477,9 +2492,14 @@ static void display_wait(uint64_t *start)
 				*start = now;
 				render.ring->waits++;
 			}
+			/* (or until a step of the game's clock falls due first: the
+			game runs it in a frame that draws nothing, then waits on,
+			host_render_stream_step_wait) */
+			wake = frame_pacing_step_wake(now, start_time, step_due, step_whole, step_cost);
 			pthread_mutex_unlock(&render.lock);
-			sleep_until(start_time);
+			sleep_until(wake ? wake : start_time);
 			pthread_mutex_lock(&render.lock);
+			render.step_woken = wake != 0;
 		}
 		return;
 	}
@@ -2509,10 +2529,73 @@ static void display_wait(uint64_t *start)
 			*start = now;
 			render.ring->waits++;
 		}
+		/* (or until a step falls due first, as above) */
+		wake = frame_pacing_step_wake(now, start_time, step_due, step_whole, step_cost);
 		pthread_mutex_unlock(&render.lock);
-		sleep_until(start_time);
+		sleep_until(wake ? wake : start_time);
 		pthread_mutex_lock(&render.lock);
+		render.step_woken = wake != 0;
 	}
+}
+
+static void guest_waited(uint64_t start);
+
+/* (display.step_in_wait, the game's thread) a step of the game's clock
+that the next wait for the display (this frame's submit's, or
+host_render_stream_step_wait's) may wake for: due left microseconds from
+now (0 or less: due already), the frame that runs it whole microseconds
+long and cost of them beside the step, each with its margin (main.c's
+main_frame_step_lead); cost 0: none. The guest tells it before each wait,
+as it has none to tell or one */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds)
+{
+	uint64_t now = monotonic_nanoseconds();
+
+	pthread_mutex_lock(&render.lock);
+	render.step.due = !cost_microseconds ? 0 : left_microseconds > 0 ?
+		now + (uint64_t)left_microseconds * 1000ull : now;
+	render.step.whole = (uint64_t)whole_microseconds * 1000ull;
+	render.step.cost = (uint64_t)cost_microseconds * 1000ull;
+	pthread_mutex_unlock(&render.lock);
+}
+
+/* whether the last wait for the display woke for a step before the frame's
+start, once */
+int host_render_stream_step_woken(void)
+{
+	int woken;
+
+	pthread_mutex_lock(&render.lock);
+	woken = render.step_woken;
+	render.step_woken = 0;
+	pthread_mutex_unlock(&render.lock);
+	return woken;
+}
+
+/* (a frame woken for a step, which drew nothing) the rest of the wait for
+the display, to the next frame's start, which a step told first
+(host_render_stream_step) may wake again: whether it did */
+int host_render_stream_step_wait(void)
+{
+	uint64_t start = 0, paced;
+	int woken;
+
+	if (!render.running)
+		return 0;
+	pthread_mutex_lock(&render.lock);
+	paced = render.display_paced ? monotonic_nanoseconds() : 0;
+	display_wait(&start);
+	if (paced)
+	{
+		render.paced_nanoseconds += monotonic_nanoseconds() - paced;
+		__atomic_store_n(&render.ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u),
+			__ATOMIC_RELEASE);
+	}
+	guest_waited(start);
+	woken = render.step_woken;
+	render.step_woken = 0;
+	pthread_mutex_unlock(&render.lock);
+	return woken;
 }
 
 /* whether the game waits for the render thread, or will: a guest waiting,
