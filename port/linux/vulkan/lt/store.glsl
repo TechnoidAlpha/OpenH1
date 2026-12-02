@@ -1,12 +1,12 @@
 // The still world's light store ("the live bake", ~/dev/rt2-live-bake-design.md; xgpu_vulkan_rt.c's
 // xgpu_vulkan_rt_store, xgpu_vulkan_lt_indirect.c's indirect_store_frame): the static light on the level's structure
 // (its BSP's render mesh), lit by the pass's own tracer as the map loads and refined a little every frame, stored on
-// the structure's own triangles. Never Bungie's lightmap texels: only whether a triangle has a lightmap layout (the
-// surfaces its makers lit) is read.
+// the structure's own triangles. Never Bungie's lightmap texels: only its layout's geometry is read (which triangles
+// its makers lit, and how finely: each one's lightmap texel's side).
 //
 // Where the light lives: each triangle of the structure a lattice of R + 1 points a side (R its subdivisions, its
-// longest side over the store's one spacing: xgpu_vulkan_rt.c's xgpu_vulkan_rt_store), its points at barycentrics
-// (i / R, j / R), i + j <= R, its corners and edges among them (mesh colours, Yuksel et al. 2010), so the two
+// longest side over a scale of its lightmap texel's side: xgpu_vulkan_rt.c's xgpu_vulkan_rt_store), its points at
+// barycentrics (i / R, j / R), i + j <= R, its corners and edges among them (mesh colours, Yuksel et al. 2010), so the two
 // triangles of an edge hold points at the same places
 // and the light read across it is continuous to the texels' own error. A point (a texel) holds the mean of its samples
 // over its hat function's support (the sub-triangles about it within its triangle, each sample's place drawn with the
