@@ -759,13 +759,14 @@ static struct xgpu_vulkan_image *indirect_bounce_image(struct xgpu_vulkan_image 
 /* a draw's textures (its six slots: an empty one a stand-in) and uniforms
 (the frame's pass and parameters, its flags, cap and the indirect
 parameters): indirect_pass's, and the bounce's raygen kernel's
-(indirect_bounce) */
+(indirect_bounce); its control words into control (four: an array
+parameter is a pointer, so their size is said, not sizeof'd) */
 static int indirect_inputs(const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap,
 	struct xgpu_vulkan_image *const textures[6], const float parameters[4][4],
-	struct xgpu_vulkan_texture drawn[XGPU_VULKAN_TEXTURES], struct xgpu_vulkan_range *uniforms)
+	struct xgpu_vulkan_texture drawn[XGPU_VULKAN_TEXTURES], struct xgpu_vulkan_range *uniforms,
+	int32_t control[4])
 {
 	unsigned char *bytes;
-	int32_t control[4];
 	int stage;
 
 	for (stage = 0; stage < 6; stage++)
@@ -786,11 +787,11 @@ static int indirect_inputs(const struct xgpu_vulkan_lt_indirect_frame *frame, in
 	memset(bytes, 0, 192 * 16);
 	memcpy(bytes, frame->pass, sizeof(*frame->pass));
 	memcpy(bytes + 1024, frame->params, frame->params_size);
-	memcpy(control, bytes + 1024 + frame->control_offset, sizeof(control));
+	memcpy(control, bytes + 1024 + frame->control_offset, sizeof(int32_t) * 4);
 	control[0] = cap;
 	control[3] = (control[3] & INDIRECT_VISIBILITY) | flags | (indirect.cache && indirect.cache_valid ?
 		INDIRECT_CACHE_ON : 0);
-	memcpy(bytes + 1024 + frame->control_offset, control, sizeof(control));
+	memcpy(bytes + 1024 + frame->control_offset, control, sizeof(int32_t) * 4);
 	memcpy(bytes + INDIRECT_PARAMS_OFFSET, parameters, sizeof(float) * 16);
 	/* (lt/e1.frag's fog_sky: the fog colour's reference light, lt/fog.glsl's fog_step_scatter; w the
 	atmosphere dominant, fog_eye_share) */
@@ -810,6 +811,7 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	struct xgpu_vulkan_pipeline_description described;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
+	int32_t control[4];
 	int stage;
 
 	memset(&draw, 0, sizeof(draw));
@@ -818,7 +820,7 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.pipeline = xgpu_vulkan_pipeline_ready(&described);
 	if (!draw.pipeline)
 		return;
-	if (!indirect_inputs(frame, flags, cap, textures, parameters, draw.textures, &draw.uniforms))
+	if (!indirect_inputs(frame, flags, cap, textures, parameters, draw.textures, &draw.uniforms, control))
 		return;
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
@@ -858,6 +860,7 @@ static void indirect_bounce(struct xgpu_vulkan_image *into, struct xgpu_vulkan_i
 	if (indirect.bounce_raygen && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 	{
 		struct xgpu_vulkan_trace work;
+		int32_t control[4];
 
 		memset(&work, 0, sizeof(work));
 		work.raygen = indirect.bounce_raygen;
@@ -868,7 +871,7 @@ static void indirect_bounce(struct xgpu_vulkan_image *into, struct xgpu_vulkan_i
 		work.origin[1] = rectangle[1];
 		work.width = (uint32_t)(rectangle[2] - rectangle[0]);
 		work.height = (uint32_t)(rectangle[3] - rectangle[1]);
-		if (indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms) &&
+		if (indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms, control) &&
 			xgpu_vulkan_trace(&work))
 			return;
 	}
