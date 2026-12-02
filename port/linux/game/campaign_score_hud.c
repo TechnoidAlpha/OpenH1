@@ -268,6 +268,9 @@ static short score_event_words(
 	case _campaign_score_event_stick:
 		usnprintf(text, size, L"Stuck");
 		return 5;
+	case _campaign_score_event_teabag:
+		usnprintf(text, size, L"Teabag");
+		return 5;
 	case _campaign_score_event_headshot:
 		usnprintf(text, size, L"Headshot");
 		return 5;

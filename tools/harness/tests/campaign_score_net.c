@@ -141,13 +141,15 @@ int main(int argc, char **argv)
 	}
 	CASE("new-kinds")
 	{
-		/* an assassination and a driver's assist: their kinds' numbers on the
-		wire (after the flawless bonus's 14), read back */
+		/* an assassination, a driver's assist and a teabag: their kinds'
+		numbers on the wire (after the flawless bonus's 14), read back */
 		contents.events[0].kind = _campaign_score_event_assassination;
 		contents.events[1].kind = _campaign_score_event_driver_assist;
+		contents.events[2].kind = _campaign_score_event_teabag;
 		length = network_campaign_score_pack(buffer, sizeof(buffer), &contents);
-		CHECK(buffer[12 + 2 * 56 + 1] == 15 && buffer[12 + 2 * 56 + 12 + 1] == 16, "the kinds' bytes: %u, %u",
-			buffer[12 + 2 * 56 + 1], buffer[12 + 2 * 56 + 12 + 1]);
+		CHECK(buffer[12 + 2 * 56 + 1] == 15 && buffer[12 + 2 * 56 + 12 + 1] == 16 &&
+			buffer[12 + 2 * 56 + 24 + 1] == 17, "the kinds' bytes: %u, %u, %u",
+			buffer[12 + 2 * 56 + 1], buffer[12 + 2 * 56 + 12 + 1], buffer[12 + 2 * 56 + 24 + 1]);
 		CHECK(network_campaign_score_unpack(buffer, length, &read), "read back");
 		expect_same(&read, &contents);
 		return 0;
