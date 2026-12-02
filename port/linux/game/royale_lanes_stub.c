@@ -72,6 +72,14 @@ ROYALE_WEAK boolean royale_insertion_pelican_position(long player_index, real_po
 	return FALSE;
 }
 
+ROYALE_WEAK boolean royale_insertion_ride_spot(long player_index, real *x, real *y)
+{
+	(void)player_index;
+	(void)x;
+	(void)y;
+	return FALSE;
+}
+
 ROYALE_WEAK long royale_gulag_opponent(long player_index) { (void)player_index; return NONE; }
 
 ROYALE_WEAK void royale_loot_postspawn(long player_index) { (void)player_index; }

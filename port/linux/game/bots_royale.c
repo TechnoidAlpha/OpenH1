@@ -52,6 +52,9 @@ void platform_log(char const *format, ...);
 #define BOTS_ROYALE_MATE_OFFSET 3.0f
 /* (the squads aboard a Pelican jump in this many shares of its way) */
 #define BOTS_ROYALE_JUMP_SHARES 4
+/* (Glassed's ride back: a riding bot jumps within this of the ride's spot,
+flat) */
+#define BOTS_ROYALE_RIDE_JUMP_DISTANCE 2.5f
 /* (the loot kinds whose tiers are kept) */
 #define BOTS_ROYALE_TIER_KINDS 64
 /* (a power-up within this is gone for; health when hurt) */
@@ -384,10 +387,22 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 	case ROYALE_PLAYER_IN_PELICAN:
 	{
 		real_vector3d velocity;
-		real progress;
+		real progress, spot_x, spot_y;
 
 		if (!royale_insertion_pelican_position(player_index, &position, &velocity))
 			return TRUE;
+		/* (Glassed's ride back: no squad's share of the opening drop's way
+		over, the jump over the ride's spot) */
+		if (royale_insertion_ride_spot(player_index, &spot_x, &spot_y))
+		{
+			real dx = spot_x - position.x, dy = spot_y - position.y;
+
+			control->yaw = (real)atan2(dy, dx);
+			control->pitch = -0.6f;
+			if (dx * dx + dy * dy <= BOTS_ROYALE_RIDE_JUMP_DISTANCE * BOTS_ROYALE_RIDE_JUMP_DISTANCE)
+				control->flags |= bots_royale_press(FLAG(_unit_control_jump_bit));
+			return TRUE;
+		}
 		if (!bot->planned && !bots_royale_plan_jump(bot, player_index, &position, &velocity))
 			return TRUE;
 		progress = bots_royale_path_progress(bot->path_start_x, bot->path_start_y, bot->path_end_x, bot->path_end_y,
@@ -407,10 +422,16 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 	case ROYALE_PLAYER_FALLING:
 	{
 		real yaw, throttle, landing_x = bot->landing_x, landing_y = bot->landing_y;
+		boolean ride;
 
 		if (!bots_royale_player_position(player_index, &position))
 			return TRUE;
-		if (!bot->planned)
+		/* (Glassed's ride back: for the ride's spot, steady and ahead of the
+		fire already, not a refuge of its own) */
+		ride = royale_insertion_ride_spot(player_index, &landing_x, &landing_y);
+		if (ride)
+			bot->planned = TRUE;
+		else if (!bot->planned)
 		{
 			/* (out without a plan: where it is, ahead of the beam) */
 			bot->landing_x = position.x;
@@ -419,7 +440,7 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 			landing_x = position.x;
 			landing_y = position.y;
 		}
-		if (royale_beam_shape() == ROYALE_BEAM_RING)
+		if (!ride && royale_beam_shape() == ROYALE_BEAM_RING)
 		{
 			/* (a ring's: on the land, the loot spot nearest it ahead of the
 			fire) */
@@ -431,7 +452,7 @@ boolean bots_royale_control(long bot_index, long player_index, struct bots_royal
 			landing_x = refuge.x;
 			landing_y = refuge.y;
 		}
-		else
+		else if (!ride)
 			royale_beam_refuge(TRUE, BOTS_ROYALE_REFUGE_MARGIN, &landing_x, &landing_y);
 		bots_royale_fall_steer(position.x, position.y, landing_x, landing_y, &yaw, &throttle);
 		control->yaw = yaw;

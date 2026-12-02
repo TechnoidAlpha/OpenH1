@@ -412,6 +412,10 @@ long royale_beam_fire_death_tick(long player_index);
 
 /* (bots) insertion lane: an IN_PELICAN player's Pelican, FALSE if none */
 boolean royale_insertion_pelican_position(long player_index, real_point3d *position, real_vector3d *velocity);
+/* (bots) insertion lane, Glassed's: the spot of the ride back a player is
+aboard or falling from (a ride's fallback's too), until they land; FALSE when
+none */
+boolean royale_insertion_ride_spot(long player_index, real *x, real *y);
 
 /* the HUD's fixed rows at the top of a view, so the lanes' lines never
 overlap: a row's top and bottom in the view's own coordinates (a split

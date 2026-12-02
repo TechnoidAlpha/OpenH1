@@ -111,8 +111,11 @@ struct insertion_player
 	/* the unit this machine saw land, until the host's state says it is
 	no longer falling (a client's land comes before the host's ALIVE) */
 	long landed_unit;
-	/* (Glassed's ride back, the host's) the ride aboard, NONE when none */
+	/* (Glassed's ride back, the host's) the ride aboard, NONE when none;
+	the ride's spot, kept until the landing (royale_insertion_ride_spot) */
 	short ride;
+	boolean ride_spot_known;
+	real ride_spot_x, ride_spot_y;
 };
 
 /* (Glassed's ride back, the host's) a Pelican flown in after the drop for one
@@ -1114,6 +1117,7 @@ static void insertion_fall(void)
 			insertion_set_falling_immunity(state->unit_index, FALSE);
 			state->falling = FALSE;
 			state->landed_unit = state->unit_index;
+			state->ride_spot_known = FALSE;
 			/* (a landing stands only the falling: one downed or out on the
 			way down stays so) */
 			if (insertion_authority() && royale_player_state(iterator.datum_index) == ROYALE_PLAYER_FALLING)
@@ -1723,18 +1727,41 @@ boolean royale_insertion_pelican_position(long player_index, real_point3d *posit
 {
 	struct insertion_player *state = insertion_player_get(player_index);
 	struct object_datum *object;
+	long object_index = NONE;
 
-	if (!state || state->pelican == NONE || !VALID_INDEX(state->pelican, insertion.pelican_count) ||
-		insertion.pelicans[state->pelican].object_index == NONE)
-	{
+	if (!state)
 		return FALSE;
+	if (state->pelican != NONE && VALID_INDEX(state->pelican, insertion.pelican_count))
+		object_index = insertion.pelicans[state->pelican].object_index;
+	/* (Glassed's: a seated rider's ride back) */
+	else if (state->ride != NONE && VALID_INDEX(state->ride, ROYALE_INSERTION_MAXIMUM_RIDES) &&
+		insertion.rides[state->ride].used && insertion.rides[state->ride].seated)
+	{
+		object_index = insertion.rides[state->ride].pelican.object_index;
 	}
+	if (object_index == NONE)
+		return FALSE;
 	/* (a Pelican destroyed, or its handle stale: none) */
-	object = object_try_and_get_and_verify_type(insertion.pelicans[state->pelican].object_index, _object_mask_unit);
+	object = object_try_and_get_and_verify_type(object_index, _object_mask_unit);
 	if (!object)
 		return FALSE;
 	*position = object->object.position;
 	*velocity = object->object.translational_velocity;
+	return TRUE;
+}
+
+boolean royale_insertion_ride_spot(long player_index, real *x, real *y)
+{
+	struct insertion_player *state = insertion_player_get(player_index);
+	enum royale_player_state player_state = royale_player_state(player_index);
+
+	if (!state || !state->ride_spot_known ||
+		(player_state != ROYALE_PLAYER_IN_PELICAN && player_state != ROYALE_PLAYER_FALLING))
+	{
+		return FALSE;
+	}
+	*x = state->ride_spot_x;
+	*y = state->ride_spot_y;
 	return TRUE;
 }
 
@@ -1793,6 +1820,10 @@ void royale_insertion_ride(long player_index, short reason)
 		royale_insertion_start(royale_map_config_get());
 	/* (the spot as a redeploy's, the same draws) */
 	spot = insertion_return_point(&point);
+	/* (the spot for a riding bot's jump and fall, a fallback's too) */
+	state->ride_spot_known = TRUE;
+	state->ride_spot_x = point.x;
+	state->ride_spot_y = point.y;
 	for (index = 0; index < insertion.ride_limit && insertion.rides[index].used; index++)
 		;
 	if (index >= insertion.ride_limit)
