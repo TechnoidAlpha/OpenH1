@@ -649,6 +649,9 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		LT_RQ_KERNEL("e1_indirect_grid_store.rgen", lt_indirect_grid_store_raygen_spirv),
 		LT_RQ_KERNEL("e1_indirect_bounce_store.rgen", lt_indirect_bounce_store_raygen_spirv),
 		LT_RQ_KERNEL("e1_indirect_specular_store.rgen", lt_indirect_specular_store_raygen_spirv),
+		/* (the cache's update for the others where the light store is on: lt/indirect.glsl's STORE_SPLIT) */
+		LT_RQ_KERNEL("e1_indirect_cache_split.frag", lt_indirect_cache_split_spirv),
+		LT_RQ_KERNEL("e1_indirect_cache_split_atomic.frag", lt_indirect_cache_split_atomic_spirv),
 		/* (the cache's update for the light store's paths: lt/indirect.glsl's STORE_PATHS) */
 		LT_RQ_KERNEL("e1_indirect_cache_paths.frag", lt_indirect_cache_paths_spirv),
 		LT_RQ_KERNEL("e1_indirect_cache_paths_atomic.frag", lt_indirect_cache_paths_atomic_spirv),

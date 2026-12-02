@@ -102,6 +102,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the radiance cache's update for the light store's paths, the dynamic lights alone at its hits:
            # lt/indirect.glsl's STORE_PATHS, xgpu_vulkan_lt_indirect.c's indirect_cache_frame)
            ("lt_indirect_cache_paths_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS"]),
+           # (the others' update where the store is on, the still world's surface paths left to the above:
+           # STORE_SPLIT; off, the update is the plain kernel's, as before the store)
+           ("lt_indirect_cache_split_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "STORE_SPLIT"]),
+           ("lt_indirect_cache_split_atomic_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_CACHE", "STORE_SPLIT", "CACHE_FLOAT_ATOMICS"]),
            ("lt_indirect_cache_paths_atomic_spirv", "e1.frag",
             ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS", "CACHE_FLOAT_ATOMICS"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
@@ -154,7 +159,8 @@ def kernel_name(source: str, defines=()) -> str:
             if define.startswith("LT_PART_"):
                 atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
                 listed = "_mark" if "LT_GRID_MARK" in defines else "_list" if "LT_GRID_LIST" in defines else ""
-                paths = "_paths" if "STORE_PATHS" in defines else "_store" if "STORE_READ" in defines else ""
+                paths = "_paths" if "STORE_PATHS" in defines else "_store" if "STORE_READ" in defines else \
+                    "_split" if "STORE_SPLIT" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{stage}")
         return source.replace(".frag", "_indirect.frag")

@@ -204,6 +204,7 @@ enum
 	INDIRECT_PART_CACHE,
 	INDIRECT_PART_STORE,
 	INDIRECT_PART_CACHE_PATHS,
+	INDIRECT_PART_CACHE_SPLIT,
 	INDIRECT_PARTS
 };
 
@@ -512,7 +513,8 @@ static int indirect_part(int flags)
 	if (flags & (INDIRECT_SPEC_FINAL | INDIRECT_SUM))
 		return INDIRECT_PARTS;
 	if (flags & INDIRECT_CACHE_UPDATE)
-		return (flags & INDIRECT_CACHE_PATHS) ? INDIRECT_PART_CACHE_PATHS : INDIRECT_PART_CACHE;
+		return (flags & INDIRECT_CACHE_PATHS) ? INDIRECT_PART_CACHE_PATHS : (flags & INDIRECT_STORE_READ) ?
+			INDIRECT_PART_CACHE_SPLIT : INDIRECT_PART_CACHE;
 	return INDIRECT_PARTS;
 }
 
@@ -533,7 +535,8 @@ static VkShaderModule indirect_kernel(int flags)
 	if (flags & (INDIRECT_SPEC_FINAL | INDIRECT_SUM))
 		return indirect.fragment;
 	if (flags & INDIRECT_CACHE_UPDATE)
-		return indirect.parts[(flags & INDIRECT_CACHE_PATHS) ? INDIRECT_PART_CACHE_PATHS : INDIRECT_PART_CACHE];
+		return indirect.parts[(flags & INDIRECT_CACHE_PATHS) ? INDIRECT_PART_CACHE_PATHS :
+			(flags & INDIRECT_STORE_READ) ? INDIRECT_PART_CACHE_SPLIT : INDIRECT_PART_CACHE];
 	return indirect.fragment;
 }
 
@@ -649,7 +652,9 @@ static int indirect_draw_flags(int draw, const struct indirect_shape *shape, uin
 		on = shape->cache;
 		break;
 	case INDIRECT_DRAW_CACHE_UPDATE:
-		flags = INDIRECT_CACHE_UPDATE;
+		/* (where the store is on, the kernel that leaves its paths to the
+		store's: STORE_SPLIT) */
+		flags = INDIRECT_CACHE_UPDATE | (shape->store ? INDIRECT_STORE_READ : 0);
 		on = shape->cache;
 		break;
 	case INDIRECT_DRAW_CACHE_PATHS:
@@ -840,6 +845,8 @@ its start again draws the game's frames, not what the last play left) */
 	indirect.store_parts[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular_store.frag");
 	indirect.parts[INDIRECT_PART_CACHE_PATHS] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
 		"e1_indirect_cache_paths_atomic.frag" : "e1_indirect_cache_paths.frag");
+	indirect.parts[INDIRECT_PART_CACHE_SPLIT] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
+		"e1_indirect_cache_split_atomic.frag" : "e1_indirect_cache_split.frag");
 	/* (the parts launched as raygen kernels where the device has them: the
 	bounce, its threads reordered, the reflections and the grid; the cache's
 	update stays a draw, as launched it hangs the 4090 (Xid 109) without the
@@ -868,7 +875,8 @@ its start again draws the game's frames, not what the last play left) */
 	if (!indirect.vertex || !indirect.fragment || !indirect.parts[INDIRECT_PART_GRID] ||
 		!indirect.parts[INDIRECT_PART_BOUNCE] || !indirect.parts[INDIRECT_PART_SPECULAR] ||
 		!indirect.parts[INDIRECT_PART_CACHE] || !indirect.parts[INDIRECT_PART_STORE] ||
-		!indirect.parts[INDIRECT_PART_CACHE_PATHS] || !indirect.store_parts[INDIRECT_PART_GRID] ||
+		!indirect.parts[INDIRECT_PART_CACHE_PATHS] || !indirect.parts[INDIRECT_PART_CACHE_SPLIT] ||
+		!indirect.store_parts[INDIRECT_PART_GRID] ||
 		!indirect.store_parts[INDIRECT_PART_BOUNCE] || !indirect.store_parts[INDIRECT_PART_SPECULAR] || !indirect.sampler)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: the indirect light's passes cannot be made");

@@ -495,6 +495,7 @@ vec3 cache_query_all(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out b
     return sum / weights;
 }
 
+#ifdef STORE_TAG
 // the cache's two parts at p for normal n apart, each interpolated as cache_query_all interpolates it (the same
 // entries, the same weights): the static one whole (its indirect and its lit layers summed: every static light and its
 // bounces) returned, the dynamic one's indirect in dynamic and its lit layer in dynamic_lit; held false where no entry
@@ -551,6 +552,7 @@ vec3 cache_query_parts(vec3 p, vec3 n, out vec3 dynamic, out vec3 dynamic_lit, o
     dynamic_lit = lit_weights > 0.0 ? sum_dynamic_lit / lit_weights : vec3(0.0);
     return (held ? sum / weights : vec3(0.0)) + (lit_weights > 0.0 ? sum_lit / lit_weights : vec3(0.0));
 }
+#endif
 
 vec3 cache_query_layers(vec3 p, vec3 n, out float coverage, out vec3 dynamic, out bool held)
 {

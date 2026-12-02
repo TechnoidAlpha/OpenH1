@@ -47,6 +47,8 @@
 #define STORE_KEEP 2u
 #define STORE_PUT 3u
 
+// (the store's words only in the kernels that read it, STORE_TAG: with it off, the others are as before it)
+#ifdef STORE_TAG
 #ifdef LT_PART_STORE
 layout(set = 4, binding = 7, std430) restrict buffer LightStore
 #else
@@ -124,3 +126,4 @@ bool store_read(Hit hit, out vec3 e)
     e = sum / weights;
     return true;
 }
+#endif

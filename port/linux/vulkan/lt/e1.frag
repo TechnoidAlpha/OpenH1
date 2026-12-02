@@ -828,12 +828,12 @@ vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
     vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
-    float frame = pass.history.y;
 #ifdef LT_PART_STORE
-    if (strata_frame >= 0.0)
-        frame = strata_frame;
-#endif
+    float frame = strata_frame >= 0.0 ? strata_frame : pass.history.y;
     return fract(start + (frame + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+#else
+    return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+#endif
 }
 
 // ---------- one shadow ray a shading point (a secondary hit's: lt/indirect.glsl's hit_layers; ~/dev/rt2-speed-architecture.md)
