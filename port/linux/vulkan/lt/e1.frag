@@ -240,8 +240,18 @@ float pixel_wide(vec3 p)
 // how far a ray starts off a traced hit's point (the bounce's and the cache's paths' vertices): 1.5 pixels' width at
 // its distance, over a floor (a fixed fraction of the distance fell short on b30's beach, whole triangles shadowed by
 // themselves). A pixel's own receiver needs none: ray_origin
+#ifdef LT_PART_STORE
+// (the light store's samples, lt/store.glsl: their rays' lift where it is set (>= 0), no pixel under them; the mask
+// their shadow rays are kept to (the still world's), and the sequence's index stratified takes in the frame's place)
+float store_lift = -1.0, strata_frame = -1.0;
+uint one_mask_keep = 0xFFFFFFFFu;
+#endif
 float ray_lift(vec3 p)
 {
+#ifdef LT_PART_STORE
+    if (store_lift >= 0.0)
+        return store_lift;
+#endif
     return 0.004 + 1.5 * pixel_wide(p);
 }
 
@@ -818,7 +828,12 @@ vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
     vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
-    return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+    float frame = pass.history.y;
+#ifdef LT_PART_STORE
+    if (strata_frame >= 0.0)
+        frame = strata_frame;
+#endif
+    return fract(start + (frame + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
 }
 
 // ---------- one shadow ray a shading point (a secondary hit's: lt/indirect.glsl's hit_layers; ~/dev/rt2-speed-architecture.md)
@@ -882,7 +897,11 @@ void one_end(out vec3 layer0, out vec3 layer1, out vec3 layer2)
     layer2 = one_known[2];
     if (one_layer < 0 || !(one_w > 0.0))
         return;
+#ifdef LT_PART_STORE
+    vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask & one_mask_keep);
+#else
     vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask);
+#endif
     vec3 e = one_e * (one_total / one_w) * seen;
     if (one_layer == 0)
         layer0 += e;

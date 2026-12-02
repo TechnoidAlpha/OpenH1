@@ -99,7 +99,15 @@ float di_hit_wide = 0.0;
 #define HIT_DYNAMIC 2
 #define HIT_NARROW 4
 #define HIT_ALL 7
+#ifdef STORE_PATHS
+// (the radiance cache's update for the light store's paths, lt/indirect.glsl's STORE_PATHS: the dynamic lights alone at
+// every hit, fixed, so the static lights' sampling is no part of that kernel)
+const int hit_kinds = HIT_DYNAMIC;
+#define HIT_KINDS_SET(kinds)
+#else
 int hit_kinds = HIT_ALL;
+#define HIT_KINDS_SET(kinds) hit_kinds = (kinds)
+#endif
 
 // the light tree (the level's emissive surfaces by their materials' emission: its sampling, tree_pick and tree_light)
 #include "light_tree.glsl"
@@ -1508,6 +1516,12 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
 // whether the unified light is the pass's (HALO_LT_DI=old: not, the old samplers at the hits as at the pixels)
 bool di_hit_on()
 {
+#ifdef STORE_PATHS
+    // (the cache's update for the light store's paths: the unified light alone, fixed (xgpu_vulkan_lt_indirect.c draws
+    // it only with it on). Read from the uniform, the compiler made two whole copies of that kernel, one a value (the
+    // compiler cliff, ~/dev/rt2-nsight-findings.md): 334 KB at 248 registers fixed, against 457 KB at 255)
+    return true;
+#endif
     return (pass.di.x & DI_ON) != 0;
 }
 

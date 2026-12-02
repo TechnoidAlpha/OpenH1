@@ -71,6 +71,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_indirect_bounce_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN", "LT_REORDER"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
+           # (the light store's samples, its clearing and its checkpoint's copies: lt/store.glsl, lt/store_bake.glsl;
+           # xgpu_vulkan_lt_indirect.c's indirect_store_frame)
+           ("lt_indirect_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_STORE"]),
            # (the grid and the reflections as raygen kernels too, without the reorder, which slows them:
            # xgpu_vulkan_lt_indirect.c's indirect_launch)
            ("lt_indirect_grid_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN"]),
@@ -83,6 +86,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
+           # (the radiance cache's update for the light store's paths, the dynamic lights alone at its hits:
+           # lt/indirect.glsl's STORE_PATHS, xgpu_vulkan_lt_indirect.c's indirect_cache_frame)
+           ("lt_indirect_cache_paths_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS"]),
+           ("lt_indirect_cache_paths_atomic_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS", "CACHE_FLOAT_ATOMICS"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)
@@ -133,8 +141,9 @@ def kernel_name(source: str, defines=()) -> str:
             if define.startswith("LT_PART_"):
                 atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
                 listed = "_mark" if "LT_GRID_MARK" in defines else "_list" if "LT_GRID_LIST" in defines else ""
+                paths = "_paths" if "STORE_PATHS" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}{listed}{stage}")
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{stage}")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):

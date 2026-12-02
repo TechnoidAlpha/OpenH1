@@ -427,6 +427,12 @@ static struct
 	/* the radiance cache's open-air clipmap (xgpu_vulkan_rt_cache_air; the
 	hit set's binding 6: the hit table in its place where it has none) */
 	struct rt_buffer cache_air;
+	/* the light store (xgpu_vulkan_rt_store; the hit set's binding 7: the
+	hit table in its place where it has none): its texels' buffer (the live
+	texels, then the kept half), the structure's mesh it is of (0 none),
+	its texels and the most it was made for */
+	struct rt_buffer store;
+	uint32_t store_mesh, store_texels, store_most;
 	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
 	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
 	word, its count, its generation; the materials' evaluations' changes */
@@ -669,6 +675,7 @@ static void rt_skinned_release(uint32_t index);
 static struct rt_skinned *rt_skinned_find(uint32_t key);
 static void rt_omm_free(struct rt_mesh *mesh);
 static void rt_emitters_gpu_again(void);
+static void rt_store_forget(void);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
 	const float *inverses, uint32_t node_count);
 
@@ -1135,6 +1142,7 @@ static void rt_meshes_release(void)
 	free(rt.rest_words);
 	rt.rest_words = NULL;
 	rt.skin_due = 0;
+	rt_store_forget();
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
@@ -1227,6 +1235,8 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 	free(mesh);
 	rt.meshes[id] = NULL;
 	rt.meshes_serial++;
+	if (id == rt.store_mesh)
+		rt_store_forget();
 	/* (its slot may name another mesh next: the next scene a new tree) */
 	rt.refit_scene = 0;
 }
@@ -1968,6 +1978,247 @@ uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes)
 		return 0;
 	rt.light_tree = buffer;
 	return ++rt_light_tree_made;
+}
+
+/* ---------- the light store (lt/store.glsl; ~/dev/rt2-live-bake-design.md)
+
+The still world's light on the level's structure, a lattice of texels on
+each of its triangles whose material has a lightmap page (the surfaces
+the level's makers lit; never a texel of it read). One spacing lambda for
+the whole structure (world units: a triangle's longest side over its
+subdivisions), the least whose texels fit the store's
+(xgpu_vulkan_rt_store); a triangle's subdivisions at most
+RT_STORE_BACKDROP_R, so the backdrop's few vast triangles (b30's ocean:
+53 of them, 37 km^2, ~1.3 km a side) take a coarse lattice, not the
+store. (The design's share by Bungie's own lightmap texel density needs
+the lightmap pages' sizes, which the renderer is not given with the
+pass on: the game never loads those textures. ~/dev/rt2-engine-wishlist.md) */
+
+/* the store's header in the hit table: mesh 0's record (no mesh has id 0,
+xgpu_vulkan_rt_mesh_indexed): the triangles' table's word, the mesh, its
+triangles, its texels (lt/store.glsl's STORE_HEADER) */
+#define RT_STORE_HEADER (RT_HIT_MESH + 0u)
+/* a texel's bytes (two vec4s: its sums, its squares and back faces), and
+the most subdivisions a triangle's side takes (its table word's low 10
+bits; its first texel the 22 above, so 4M texels at most) */
+#define RT_STORE_TEXEL_BYTES 32u
+#define RT_STORE_MOST_R 1023u
+#define RT_STORE_MOST_TEXELS (1u << 22)
+/* the most subdivisions the spacing gives a triangle: its texels at most
+2,145, a 1.3 km backdrop triangle ~20 m a texel; never reached by the
+playable world's triangles at the spacings the budget gives (b30: under
+~0.6 m a texel where a triangle is under ~40 m) */
+#define RT_STORE_BACKDROP_R 64u
+
+/* the store let go of (its structure's mesh gone, the map's end): its
+header says none, its buffer (the GPU may still read it) freed after */
+static void rt_store_forget(void)
+{
+	static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
+
+	if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
+		rt_hit_write(RT_STORE_HEADER, none, 4u);
+	if (rt.store.buffer)
+		rt_garbage_add(&rt.store, VK_NULL_HANDLE);
+	memset(&rt.store, 0, sizeof(rt.store));
+	rt.store_mesh = rt.store_texels = rt.store_most = 0;
+	rt.hit_version++;
+}
+
+/* a lattice of r subdivisions' texels */
+static uint64_t rt_store_points(uint32_t r)
+{
+	return (uint64_t)(r + 1u) * (r + 2u) / 2u;
+}
+
+/* a triangle's subdivisions at spacing lambda: its longest side over
+lambda, at least 1 (its corners), at most RT_STORE_BACKDROP_R; 0 where
+it is not lit by its makers (lit 0: no lightmap page) */
+static uint32_t rt_store_r(float longest, float lit, double lambda)
+{
+	double r;
+
+	if (!(lit > 0.0f))
+		return 0u;
+	r = ceil((double)longest / lambda);
+	return r < 1.0 ? 1u : r > (double)RT_STORE_BACKDROP_R ? RT_STORE_BACKDROP_R : (uint32_t)r;
+}
+
+/* the structure's mesh the store is of: a structure instance at the
+world's own place (its BSP: world_rt.c's first instance, its transform
+the identity; the scenery's placements are structure instances too,
+placed) whose mesh has attributes in the hit table, the largest such; 0
+none */
+static uint32_t rt_store_structure(void)
+{
+	static const float identity[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f },
+		{ 0.0f, 0.0f, 1.0f, 0.0f } };
+	uint32_t index, best = 0, most = 0;
+
+	if (!rt.hit_words)
+		return 0;
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh = given->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[given->mesh] : NULL;
+
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE || !mesh || !mesh->indexed || mesh->skinned ||
+			memcmp(given->transform, identity, sizeof(identity)) ||
+			!rt.hit_words[RT_HIT_MESH + given->mesh * 4u + 1u] || mesh->count <= most)
+			continue;
+		best = given->mesh;
+		most = mesh->count;
+	}
+	return best;
+}
+
+/* the store's layout's inputs for mesh id: each triangle's longest side
+(world units) into longest, and into lit 1 where its makers lit it (a
+lightmap page, its layout's area on it not 0), else 0. FALSE: none */
+static int rt_store_sides(uint32_t id, float *longest, float *texel)
+{
+	const struct rt_mesh *mesh = rt.meshes[id];
+	const uint32_t *record = rt.hit_words + RT_HIT_MESH + id * 4u;
+	uint32_t corners = record[0], attributes = record[1], materials = record[2];
+	uint32_t positions = materials + (mesh->count + 1u) / 2u, t;
+
+	for (t = 0; t < mesh->count; t++)
+	{
+		float p[3][3], uv[3][2], e[3][3], cross[3], area, uv_area;
+		uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu, slot, c, k;
+
+		for (c = 0; c < 3; c++)
+		{
+			uint32_t v = rt.hit_words[corners + t * 3u + c], packed = rt.hit_words[attributes + v * 6u + 4u];
+
+			memcpy(p[c], rt.hit_words + positions + v * 3u, sizeof(p[c]));
+			uv[c][0] = (float)(int16_t)(packed & 0xFFFFu) / 32767.0f;
+			uv[c][1] = (float)(int16_t)(packed >> 16) / 32767.0f;
+		}
+		for (c = 0; c < 3; c++)
+		{
+			for (k = 0; k < 3; k++)
+				e[c][k] = p[(c + 1u) % 3u][k] - p[c][k];
+		}
+		longest[t] = 0.0f;
+		for (c = 0; c < 3; c++)
+		{
+			float length = sqrtf(e[c][0] * e[c][0] + e[c][1] * e[c][1] + e[c][2] * e[c][2]);
+
+			if (length > longest[t])
+				longest[t] = length;
+		}
+		cross[0] = e[0][1] * e[1][2] - e[0][2] * e[1][1];
+		cross[1] = e[0][2] * e[1][0] - e[0][0] * e[1][2];
+		cross[2] = e[0][0] * e[1][1] - e[0][1] * e[1][0];
+		area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+		uv_area = 0.5f * fabsf((uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1]) - (uv[2][0] - uv[0][0]) *
+			(uv[1][1] - uv[0][1]));
+		slot = material < XGPU_WORLD_RT_MATERIALS && rt.hit_materials[material] ? rt.materials_kept[material].lightmap : 0u;
+		/* (lit by its makers: a lightmap page and a layout of its own on it) */
+		texel[t] = slot && slot < XGPU_WORLD_RT_TEXTURES && uv_area > 0.0f && area > 0.0f && isfinite(area) ? 1.0f :
+			0.0f;
+	}
+	return 1;
+}
+
+uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
+{
+	static uint64_t making;
+	uint32_t id, count, t, *words, header[4];
+	float *longest, *texel;
+	double low = 1.0e-4, high = 1.0e5;
+	uint64_t total = 0, first = 0;
+	int step;
+
+	*made = making;
+	if (!rt.ready)
+		return 0;
+	/* (none wanted: one made let go of, its header none) */
+	if (!most)
+	{
+		if (rt.store_mesh)
+			rt_store_forget();
+		return 0;
+	}
+	if (most > RT_STORE_MOST_TEXELS)
+		most = RT_STORE_MOST_TEXELS;
+	id = rt_store_structure();
+	if (!id)
+		return 0;
+	if (id == rt.store_mesh && rt.store.buffer && most == rt.store_most)
+	{
+		/* (shown or not: HALO_LT_STORE=0's hits read the cache alone, the
+		store's mesh 0 in its header; its texels kept) */
+		uint32_t mesh = shown ? id : 0u;
+
+		if (rt.hit_words[RT_STORE_HEADER + 1u] != mesh)
+			rt_hit_write(RT_STORE_HEADER + 1u, &mesh, 1u);
+		return rt.store_texels;
+	}
+	if (rt.store_mesh)
+		rt_store_forget();
+	count = rt.meshes[id]->count;
+	longest = malloc(sizeof(float) * count);
+	texel = malloc(sizeof(float) * count);
+	words = malloc(sizeof(uint32_t) * count);
+	if (!longest || !texel || !words || !rt_store_sides(id, longest, texel))
+	{
+		free(longest);
+		free(texel);
+		free(words);
+		return 0;
+	}
+	/* (lambda: the least whose texels fit, by bisection on its log; the
+	texels fall as it grows) */
+	for (step = 0; step < 64; step++)
+	{
+		double lambda = sqrt(low * high);
+
+		total = 0;
+		for (t = 0; t < count; t++)
+		{
+			uint32_t r = rt_store_r(longest[t], texel[t], lambda);
+
+			total += r ? rt_store_points(r) : 0u;
+		}
+		if (total > most)
+			low = lambda;
+		else
+			high = lambda;
+	}
+	for (t = 0; t < count; t++)
+	{
+		uint32_t r = rt_store_r(longest[t], texel[t], high);
+
+		words[t] = (uint32_t)first << 10 | r;
+		first += r ? rt_store_points(r) : 0u;
+	}
+	free(longest);
+	free(texel);
+	header[0] = first && first <= most ? rt_hit_room(count) : 0u;
+	if (!header[0] || !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES * 2u,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.store))
+	{
+		free(words);
+		memset(&rt.store, 0, sizeof(rt.store));
+		return 0;
+	}
+	rt_hit_write(header[0], words, count);
+	free(words);
+	header[1] = shown ? id : 0u;
+	header[2] = count;
+	header[3] = (uint32_t)first;
+	rt_hit_write(RT_STORE_HEADER, header, 4u);
+	rt.store_mesh = id;
+	rt.store_texels = (uint32_t)first;
+	rt.store_most = most;
+	rt.hit_version++;
+	*made = ++making;
+	host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB with its kept half), "
+		"%.4f world units a texel", id, count, rt.store_texels,
+		(double)rt.store_texels * RT_STORE_TEXEL_BYTES * 2.0 / 1048576.0, high);
+	return rt.store_texels;
 }
 
 /* count words of what the emitters' list is made from, after this
@@ -3252,11 +3503,11 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
-	VkDescriptorBufferInfo table, cache, tree, outs, air;
+	VkDescriptorBufferInfo table, cache, tree, outs, air, store;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
 	/* (the buffers' and the gels' writes, then a run of changed texture
 	slots each: at most every other slot) */
-	VkWriteDescriptorSet writes[6 + (RT_TEXTURE_SLOTS + 1u) / 2u];
+	VkWriteDescriptorSet writes[7 + (RT_TEXTURE_SLOTS + 1u) / 2u];
 	uint64_t serial = xgpu_vulkan_serial(), done, since;
 	uint32_t which, slot, count;
 	VkImageView stand_in, cube_stand_in;
@@ -3372,7 +3623,15 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[5] = writes[0];
 	writes[5].dstBinding = 6;
 	writes[5].pBufferInfo = &air;
-	count = 6;
+	/* (the light store's texels, else the table: a binding no draw then
+	reads (its header in the table says there is no store), lt/store.glsl) */
+	memset(&store, 0, sizeof(store));
+	store.buffer = rt.store.buffer ? rt.store.buffer : rt.hit_buffer.buffer;
+	store.range = VK_WHOLE_SIZE;
+	writes[6] = writes[0];
+	writes[6].dstBinding = 7;
+	writes[6].pBufferInfo = &store;
+	count = 7;
 	/* (the textures' array: only the slots whose view changed since this
 	set was last written, each run of them one write; a set never written
 	(version 0), or written before every slot changed, all of them. The
@@ -3385,7 +3644,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 		images[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		if (since && since >= rt.textures_all_version && since >= rt.texture_versions[slot])
 			continue;
-		if (count > 6 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
+		if (count > 7 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
 		{
 			writes[count - 1].descriptorCount++;
 			continue;
@@ -3407,7 +3666,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[7];
+	VkDescriptorSetLayoutBinding bindings[8];
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool;
@@ -3445,9 +3704,12 @@ static int rt_hit_sets_make(void)
 	cache_air) */
 	bindings[6] = bindings[0];
 	bindings[6].binding = 6;
+	/* (the light store's texels: lt/store.glsl's store) */
+	bindings[7] = bindings[0];
+	bindings[7].binding = 7;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 7;
+	layout.bindingCount = 8;
 	layout.pBindings = bindings;
 	if (rt.create_layout(rt.device, &layout, NULL, &rt.hit_layout) != VK_SUCCESS)
 	{
@@ -3455,7 +3717,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = 5 * RT_HIT_SETS;
+	sizes[0].descriptorCount = 6 * RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[1].descriptorCount = RT_HIT_SETS * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
@@ -6830,6 +7092,7 @@ void xgpu_vulkan_rt_destroy(void)
 		xgpu_vulkan_image_destroy(rt.cube_stand_in);
 	rt_buffer_free(&rt.radiance_cache);
 	rt_buffer_free(&rt.cache_air);
+	rt_buffer_free(&rt.store);
 	rt_buffer_free(&rt.light_tree);
 	if (rt.hit_pool)
 		rt.destroy_pool(rt.device, rt.hit_pool, NULL);
