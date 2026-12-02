@@ -1,16 +1,17 @@
 // The sky map (lt/sky.frag makes it, xgpu_vulkan_lt_sky.c): the visible sky's radiance as the game draws it, in the
 // pass's units (the light a white surface shows: Halo's gamma decoded, as the pass reads every picture and the sky
 // tag's lights, #1559), over every direction, as an equal-area octahedral map (PBRT-v4's EqualAreaSquareToSphere:
-// every texel the same solid angle, 4 pi / SKY_SIZE^2), the pyramid of its luminance (the means of 2^k x 2^k blocks)
-// and the second-order spherical harmonics of its radiance. The scene's sky light: what a ray that leaves the scene
+// every texel the same solid angle, 4 pi / SKY_SIZE^2), the pyramid of its luminance (the means of 2^k x 2^k blocks),
+// the alias tables that draw a texel by its luminance and the second-order spherical harmonics of its radiance. The scene's sky light: what a ray that leaves the scene
 // sees (a reflection's, glass's, a bounce's) and the light the pass samples from the sky (lt/e1.frag's sky_direct).
 // The sky tag's dome and wide fills, the lightmap tool's stand-ins for it, are no light of the pass's
 // (xgpu_vulkan_lt.c's lt_sky_stand_in); its narrow suns stay analytic rows (the sky draws its sun as a disk of at
 // most 1, not its light).
 //   sky_radiance(d)        the radiance along d, bilinear in linear light
-//   sky_sample(u, pdf)     a direction drawn by the luminance (hierarchical sample warping, Clarberg et al. 2005):
-//                          its density over solid angle the product of the choices' chances, exact
-//   sky_pdf(d)             that density at d, by the same walk
+//   sky_sample(u, pdf)     a direction drawn by the luminance: a texel by two alias tables (Walker 1977), a block
+//                          of SKY_BLOCK x SKY_BLOCK texels by its mean, then a texel in it by its own; pdf its
+//                          density over solid angle, sky_pdf's
+//   sky_pdf(d)             that density at d: the texel's luminance over the whole map's, over 4 pi
 //   sky_irradiance(n)      the light a white surface facing n shows, the whole sky unblocked: (1 / pi) times the
 //                          clamped-cosine convolution of the harmonics (Ramamoorthi and Hanrahan 2001)
 //   sky_mean()             the mean radiance over the sphere (the open air's e0, the fog's reference light)
@@ -24,17 +25,36 @@
 #define SKY_LEVELS 9
 // (the harmonics' nine: row SKY_SH_ROW from x SKY_SIZE, below the pyramid's levels, which reach y SKY_SIZE / 2)
 #define SKY_SH_ROW (SKY_SIZE - 1)
+// (the alias tables' blocks: level SKY_TABLE_LEVEL's texels, SKY_BLOCK x SKY_BLOCK texels of level 0 each,
+// SKY_BLOCKS x SKY_BLOCKS of them)
+#define SKY_TABLE_LEVEL 4
+#define SKY_BLOCK (1 << SKY_TABLE_LEVEL)
+#define SKY_BLOCKS (SKY_SIZE >> SKY_TABLE_LEVEL)
 
 float sky_luminance(vec3 c)
 {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// level k's texel t in the layout (2 SKY_SIZE x SKY_SIZE): level 0 at x 0, level k (SKY_SIZE >> k a side) at
+// level k's texel t in the layout (2 SKY_SIZE x 2 SKY_SIZE): level 0 at x 0, level k (SKY_SIZE >> k a side) at
 // x 2 SKY_SIZE - 2 (SKY_SIZE >> k), y 0
 ivec2 sky_level_texel(int level, ivec2 t)
 {
     return level == 0 ? t : t + ivec2(2 * SKY_SIZE - 2 * (SKY_SIZE >> level), 0);
+}
+
+// the alias tables' entries in the layout, below the map (lt/sky.frag's TABLE draw): level 0's texel t's at
+// (t.x, SKY_SIZE + t.y), block b's at (SKY_SIZE + b.x, SKY_SIZE + b.y). An entry: x the chance its bucket keeps
+// itself, y its alias (a texel's: its index in its block, row by row; a block's: its index in the map's blocks),
+// z and w (a texel's) the luminance of itself and of its alias
+ivec2 sky_leaf_entry(ivec2 t)
+{
+    return t + ivec2(0, SKY_SIZE);
+}
+
+ivec2 sky_block_entry(ivec2 b)
+{
+    return b + ivec2(SKY_SIZE);
 }
 
 // [0, 1]^2 to the unit sphere, equal-area (PBRT-v4's EqualAreaSquareToSphere)
@@ -130,74 +150,77 @@ vec3 sky_light(vec3 d)
     return sky_lit() ? sky_radiance(d) : vec3(0.0);
 }
 
-// a direction drawn by the luminance: from the top, each level's 2 x 2 children chosen by their luminance, u reused
-// (rescaled) at each choice; pdf its density over solid angle. Where the sky is no light, pdf 0
+// the density over solid angle of a direction in a texel of luminance leaf, the map's mean luminance root (the top
+// level's): sky_pdf's and sky_sample's, one expression, so a drawn direction's pdf is sky_pdf's of it
+float sky_texel_pdf(float leaf, float root)
+{
+    precise float pdf = leaf / root * (1.0 / (4.0 * SKY_PI));
+    return pdf;
+}
+
+// one alias bucket of an entry (lt/sky.frag's TABLE): kept with chance e.x, else its alias; u.x rescaled to [0, 1)
+// within the choice made
+bool sky_alias_keeps(vec4 e, inout vec2 u)
+{
+    bool keep = u.x < e.x;
+    u.x = keep ? u.x / e.x : (u.x - e.x) / (1.0 - e.x);
+    u = min(u, vec2(0.99999994));
+    return keep;
+}
+
+// a direction drawn by the luminance, in O(1): a block by the blocks' alias table, then a texel by its block's, u
+// split at each choice (its bucket by the integer part of u times the buckets a side, the bucket's coin by the
+// rest's x), the rest the point in the texel. Each table is the exact distribution of its weights (lt/sky.frag
+// builds it), the block's mean over the map's, then the texel's over the block's mean, so the texel t is drawn with
+// chance (L_4(b) / (SKY_BLOCKS^2 L_9)) (L_0(t) / (SKY_BLOCK^2 L_4(b))) = L_0(t) / (SKY_SIZE^2 L_9), L_k the
+// pyramid's: over the texel's solid angle 4 pi / SKY_SIZE^2, the density L_0(t) / L_9 / 4 pi, sky_pdf's (up to the
+// tables' float rounding, ~1e-4 of a bucket). Where the sky is no light, pdf 0
 vec3 sky_sample(vec2 u, out float pdf)
 {
-    ivec2 t = ivec2(0);
-    float chance = 1.0;
     pdf = 0.0;
     if (!sky_lit())
         return vec3(0.0, 0.0, 1.0);
-    for (int level = SKY_LEVELS - 1; level >= 0; level--)
+    float root = sky_level(SKY_LEVELS, ivec2(0));
+    vec2 q = u * float(SKY_BLOCKS);
+    ivec2 b = min(ivec2(q), ivec2(SKY_BLOCKS - 1));
+    u = min(q - vec2(b), vec2(0.99999994));
+    vec4 e = texelFetch(sky_map, sky_block_entry(b), 0);
+    if (!sky_alias_keeps(e, u))
     {
-        t *= 2;
-        float a = sky_level(level, t), b = sky_level(level, t + ivec2(1, 0)), c = sky_level(level, t + ivec2(0, 1)),
-            d = sky_level(level, t + ivec2(1, 1));
-        float total = a + b + c + d;
-        if (!(total > 0.0))
-            return vec3(0.0, 0.0, 1.0);
-        float left = (a + c) / total;
-        float top, column;
-        if (u.x < left)
-        {
-            u.x = u.x / left;
-            column = a + c;
-            top = a / column;
-        }
-        else
-        {
-            u.x = (u.x - left) / (1.0 - left);
-            t.x += 1;
-            column = b + d;
-            top = b / column;
-        }
-        float picked;
-        if (u.y < top)
-        {
-            u.y = u.y / top;
-            picked = t.x % 2 == 0 ? a : b;
-        }
-        else
-        {
-            u.y = (u.y - top) / (1.0 - top);
-            t.y += 1;
-            picked = t.x % 2 == 0 ? c : d;
-        }
-        chance *= picked / total;
-        u = min(u, vec2(0.99999994));
+        int i = int(e.y);
+        b = ivec2(i % SKY_BLOCKS, i / SKY_BLOCKS);
     }
-    pdf = chance * float(SKY_SIZE * SKY_SIZE) / (4.0 * SKY_PI);
+    q = u * float(SKY_BLOCK);
+    ivec2 l = min(ivec2(q), ivec2(SKY_BLOCK - 1));
+    u = min(q - vec2(l), vec2(0.99999994));
+    ivec2 t = b * SKY_BLOCK + l;
+    e = texelFetch(sky_map, sky_leaf_entry(t), 0);
+    float leaf = e.z;
+    if (!sky_alias_keeps(e, u))
+    {
+        int i = int(e.y);
+        t = b * SKY_BLOCK + ivec2(i % SKY_BLOCK, i / SKY_BLOCK);
+        leaf = e.w;
+    }
+    pdf = sky_texel_pdf(leaf, root);
     return sky_direction((vec2(t) + u) / float(SKY_SIZE));
 }
 
-// sky_sample's density at d (the same choices' chances)
+// sky_sample's density at d, in 2 reads. It was the hierarchical walk's product of chances over the levels,
+// prod_{k=0}^{8} L_k(t_k) / sum_{c in 2x2 children of t_{k+1}} L_k(c), t_k the level-k texel over d's level-0 texel
+// t_0 = t. Each level's texel is the mean of its 2^k x 2^k block of level 0 (lt/sky.frag: levels 1 to 4 from level 0,
+// 5 to 9 from level 4, each the mean of whole blocks), so the 4 children of t_{k+1} are a partition of its block into
+// 4 equal blocks: their sum is 4 L_{k+1}(t_{k+1}). SKY_SIZE is a power of 2, so every texel, the edges' too, has its
+// 4 children, and sky_texel clamps d to a texel of level 0. The product telescopes:
+//   prod_k L_k(t_k) / (4 L_{k+1}(t_{k+1})) = L_0(t) / (4^9 L_9),   4^9 = SKY_SIZE^2 (= 2^18),
+// and over the texel's solid angle (times SKY_SIZE^2 / 4 pi) the density is L_0(t) / L_9 / 4 pi. Where a level's 4
+// sum to 0 the walk gave 0: then L_0(t), in it, is 0 too (luminances are not negative: sky.frag's max(colour, 0)).
+// L_9 > 0 where the sky is lit. The same value up to float rounding (the stored means', ~1e-7 a level)
 float sky_pdf(vec3 d)
 {
     if (!sky_lit())
         return 0.0;
-    ivec2 t = sky_texel(d);
-    float chance = 1.0;
-    for (int level = SKY_LEVELS - 1; level >= 0; level--)
-    {
-        ivec2 child = t >> level, parent = child & ~1;
-        float total = sky_level(level, parent) + sky_level(level, parent + ivec2(1, 0)) +
-            sky_level(level, parent + ivec2(0, 1)) + sky_level(level, parent + ivec2(1, 1));
-        if (!(total > 0.0))
-            return 0.0;
-        chance *= sky_level(level, child) / total;
-    }
-    return chance * float(SKY_SIZE * SKY_SIZE) / (4.0 * SKY_PI);
+    return sky_texel_pdf(sky_level(0, sky_texel(d)), sky_level(SKY_LEVELS, ivec2(0)));
 }
 
 // the light a white surface facing n shows under the whole sky unblocked: E(n) / pi from the harmonics
