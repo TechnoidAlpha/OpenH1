@@ -932,7 +932,10 @@ static void indirect_launch(struct xgpu_vulkan_image *into, struct xgpu_vulkan_i
 		work.height = (uint32_t)(rectangle[3] - rectangle[1]);
 		if (indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms, control) &&
 			xgpu_vulkan_trace(&work))
+		{
+			xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, control);
 			return;
+		}
 	}
 	if (third)
 	{

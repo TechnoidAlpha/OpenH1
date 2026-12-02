@@ -2146,6 +2146,7 @@ static void rt_emitters_record(int set, const struct rt_buffer *jobs, uint32_t t
 	rt.update_sets(rt.device, 2, writes, 0, NULL);
 	rt.emitters_set_used[set] = xgpu_vulkan_serial();
 	commands = xgpu_vulkan_early_commands();
+	xgpu_vulkan_work_timed(commands, "light tree emitters", 0);
 	rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.emitters_pipeline);
 	rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.emitters_pipeline_layout, 0, 1, &rt.emitters_sets[set], 0,
 		NULL);
@@ -2169,6 +2170,7 @@ static void rt_emitters_record(int set, const struct rt_buffer *jobs, uint32_t t
 	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
 		NULL, 0, NULL);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
 }
 
 /* (whether a list is being made (xgpu_vulkan_rt_emitters): the last one's
@@ -5812,10 +5814,18 @@ int xgpu_vulkan_rt_build(void)
 	}
 	rt_garbage_collect();
 	commands = xgpu_vulkan_early_commands();
+	/* (each timed as its own where the frame is timed for a caller:
+	xgpu_vulkan_work_timed) */
+	xgpu_vulkan_work_timed(commands, "AS opacity micromaps", 0);
 	rt_omm_make(commands);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
+	xgpu_vulkan_work_timed(commands, "AS meshes", 0);
 	rt_meshes_build(commands);
 	rt_compaction_ask(commands);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
+	xgpu_vulkan_work_timed(commands, "AS skinning", 0);
 	rt_skin(commands);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
 	rt.given_new = 0;
 	rt.current = -1;
 	xgpu_vulkan_world_ao_touch();
@@ -5886,11 +5896,14 @@ int xgpu_vulkan_rt_build(void)
 			rt_instances_records(count);
 	}
 	rt.refit_scene = 0;
+	xgpu_vulkan_work_timed(commands, "AS scene", 0);
 	if (!rt_scene_make(commands, serial, count, from, gpu, moved_only))
 	{
+		xgpu_vulkan_work_timed(commands, NULL, 1);
 		rt_instances_lost();
 		return 0;
 	}
+	xgpu_vulkan_work_timed(commands, NULL, 1);
 	/* (the next build may send the moves since alone) */
 	rt_moved_clear();
 	rt.instances_kept = gpu;
