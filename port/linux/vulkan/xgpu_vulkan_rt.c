@@ -82,6 +82,8 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 #include "host_load_trace.h"
+/* (the scene's records start at RT_HIT_SCENE, below: lt/scene_records.glsl) */
+#define SCENE_RECORDS_AT RT_HIT_SCENE
 #include "lt/scene_records.glsl"
 #include "xgpu_vulkan_lt_lights.h"
 
@@ -151,11 +153,10 @@ tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 /* (then the scene's records, lt/scene_records.glsl's: each built instance's (a copy
 for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md) */
 #define RT_HIT_SCENE (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
-_Static_assert(RT_HIT_SCENE == SCENE_RECORDS_AT && RT_SCENES == SCENE_COPIES &&
-	XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
+_Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
 	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES,
 	"lt/scene_records.glsl's layout is the hit table's");
-#define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS)
+#define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
 #define RT_EMITTER_LISTS 4
@@ -5432,7 +5433,7 @@ static void rt_scene_records(const struct rt_scene *scene)
 	uint32_t which = (uint32_t)(scene - rt.scenes), at = SCENE_INSTANCE_AT + which * SCENE_INSTANCE_COPY, index;
 	uint32_t record[SCENE_INSTANCE_WORDS];
 
-	if (!rt.hit_words || which >= SCENE_COPIES)
+	if (!rt.hit_words || which >= RT_SCENES)
 		return;
 	for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
 	{
