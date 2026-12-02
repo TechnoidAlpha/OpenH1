@@ -1088,6 +1088,11 @@ struct xgpu_vulkan_rt_device
 	VkShaderStageFlags stages;
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);
+/* the memory type for a buffer of bytes the CPU writes and the GPU reads
+every frame: the device's own memory the CPU writes through the BAR (a
+resizable BAR's, its heap's budget having room), -1 where there is none
+(the host's memory) */
+int xgpu_vulkan_bar_type(VkDeviceSize bytes);
 void xgpu_vulkan_rt_destroy(void);
 /* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): the device it makes its
 images, pipelines and sets on, and the pipeline cache */

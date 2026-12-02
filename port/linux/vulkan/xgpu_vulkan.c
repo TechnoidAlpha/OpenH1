@@ -98,7 +98,8 @@ float host_app_render_scale(void);
 #define INSTANCE_FUNCTIONS(F) \
 	F(vkEnumeratePhysicalDevices) F(vkGetPhysicalDeviceProperties) \
 	F(vkGetPhysicalDeviceFeatures2) F(vkGetPhysicalDeviceQueueFamilyProperties) \
-	F(vkGetPhysicalDeviceProperties2) F(vkGetPhysicalDeviceMemoryProperties) F(vkGetPhysicalDeviceFormatProperties) F(vkCreateDevice) \
+	F(vkGetPhysicalDeviceProperties2) F(vkGetPhysicalDeviceMemoryProperties) F(vkGetPhysicalDeviceMemoryProperties2) \
+	F(vkGetPhysicalDeviceFormatProperties) F(vkCreateDevice) \
 	F(vkGetDeviceProcAddr) F(vkEnumerateDeviceExtensionProperties) F(vkDestroyInstance)
 
 #define SURFACE_FUNCTIONS(F) \
@@ -1368,6 +1369,10 @@ static struct
 	the two it takes (BAR_RING, BAR_MIRROR; HALO_VULKAN_BAR_UPLOADS) */
 	int bar_type;
 	int bar_uploads;
+	/* (VK_EXT_memory_budget on the device: the heaps' budgets told, so a
+	buffer that would take bar memory past its heap's budget is in the
+	host's memory instead: xgpu_vulkan_bar_type) */
+	int memory_budget;
 	/* (the push descriptor extension: the four per-draw textures are pushed rather
 	than kept as descriptor sets (HALO_VULKAN_PUSH_TEXTURES=0: kept sets) */
 	int push_textures;
@@ -2011,6 +2016,31 @@ static int bar_type_for(uint32_t bits, int host)
 	if (!wanted || !(vk.bar_uploads & wanted) || vk.bar_type < 0 || !(bits & (1u << vk.bar_type)))
 		return -1;
 	return vk.bar_type;
+}
+
+/* the bar memory's type for a buffer of bytes (its memory's requirements)
+the CPU writes and the GPU reads, where there is bar memory (the rule of
+the ring's and the mirror's, device_make) and its heap's budget has room
+for it (VK_EXT_memory_budget, where the device tells it: past the budget
+the driver moves memory out to the host's, slower than the host's memory
+taken at the start); -1: none (the host's memory) */
+int xgpu_vulkan_bar_type(VkDeviceSize bytes)
+{
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+	VkPhysicalDeviceMemoryProperties2 properties;
+	uint32_t heap;
+
+	if (vk.bar_type < 0 || !vk.memory_budget)
+		return vk.bar_type;
+	memset(&budget, 0, sizeof(budget));
+	budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+	memset(&properties, 0, sizeof(properties));
+	properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+	properties.pNext = &budget;
+	vkGetPhysicalDeviceMemoryProperties2(vk.physical, &properties);
+	heap = vk.memory_properties.memoryTypes[vk.bar_type].heapIndex;
+	return budget.heapUsage[heap] < budget.heapBudget[heap] && bytes <= budget.heapBudget[heap] - budget.heapUsage[heap] ?
+		vk.bar_type : -1;
 }
 
 static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, VkBuffer *buffer,
@@ -14102,7 +14132,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.capabilities.completion_told = !(fence_wait && *fence_wait) || atoi(fence_wait) == 0;
 	}
 	/* (bar memory: the ring and the mirror's segments, which the CPU writes
-and the GPU reads every frame, in the device's own memory where the CPU can
+and the GPU reads every frame (and the ray-traced scene's such buffers,
+xgpu_vulkan_bar_type), in the device's own memory where the CPU can
 write all of it, a heap larger than the old 256 MB window, and where the
 host's memory isn't the device's already (not an integrated GPU).
 debug.vulkan_bar_uploads, on by default; off, neither) */
@@ -14135,6 +14166,8 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 				break;
 			}
 		}
+		vk.memory_budget = vk.bar_type >= 0 && vkGetPhysicalDeviceMemoryProperties2 &&
+			device_has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		if (vk.bar_type >= 0)
 			host_logf(HOST_LOG_INFO, "vulkan: bar memory (type %d, heap of %llu MB) for the%s%s%s",
 				vk.bar_type, (unsigned long long)(vk.memory_properties.memoryHeaps[

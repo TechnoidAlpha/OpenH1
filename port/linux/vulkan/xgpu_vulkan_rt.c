@@ -448,6 +448,9 @@ static struct
 	uint64_t skin_frame_used[RT_SKIN_FRAMES];
 	struct rt_buffer rests, outs, skin_scratch;
 	uint32_t rests_used, outs_used, outs_wanted;
+	/* (the rest buffer's words, a copy the CPU reads when it is made
+	larger: the buffer itself is written only, RT_HOST_NEAR) */
+	uint32_t *rest_words;
 	struct rt_slot { uint32_t at, count; } free_outs[RT_SKINNED];
 	uint32_t free_out_count;
 	struct rt_skinned *skinned[RT_SKINNED];
@@ -524,7 +527,18 @@ static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
 }
 
 /* a buffer of size bytes for usage (and its device address), in memory of
-its own, host-visible or the device's; 0 if it cannot be */
+its own: host (RT_HOST_NEAR, RT_HOST or 0) host-visible or the device's; 0
+if it cannot be. RT_HOST_NEAR: one the CPU writes and the GPU reads every
+frame (the hit table, the rest vertices, the skinning's frames, a skinned
+mesh's corners, the scenes' instances), in the device's own memory the CPU
+writes through the BAR where there is some with room (xgpu_vulkan_bar_type:
+a resizable BAR's, within its heap's budget), read by the GPU from its own
+memory rather than across the bus; elsewhere, or where it cannot be had,
+the host's as RT_HOST. That memory is write-combined and uncached: the CPU
+writes it in order and never reads it (a copy of its own kept where it
+reads the words again: the hit table's, the rest vertices') */
+#define RT_HOST 1
+#define RT_HOST_NEAR 2
 static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, struct rt_buffer *buffer)
 {
 	VkBufferCreateInfo info;
@@ -532,7 +546,8 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	VkMemoryAllocateFlagsInfo flags;
 	VkMemoryAllocateInfo allocate;
 	VkBufferDeviceAddressInfo address;
-	int type;
+	VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	int type, bar;
 
 	memset(buffer, 0, sizeof(*buffer));
 	memset(&info, 0, sizeof(info));
@@ -554,8 +569,18 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocate.pNext = &flags;
 	allocate.allocationSize = requirements.size;
-	allocate.memoryTypeIndex = (uint32_t)type;
-	if (type < 0 || rt.allocate(rt.device, &allocate, NULL, &buffer->memory) != VK_SUCCESS)
+	bar = host == RT_HOST_NEAR ? xgpu_vulkan_bar_type(requirements.size) : -1;
+	if (bar >= 0 && (requirements.memoryTypeBits & (1u << bar)))
+	{
+		allocate.memoryTypeIndex = (uint32_t)bar;
+		result = rt.allocate(rt.device, &allocate, NULL, &buffer->memory);
+	}
+	if (result != VK_SUCCESS && type >= 0)
+	{
+		allocate.memoryTypeIndex = (uint32_t)type;
+		result = rt.allocate(rt.device, &allocate, NULL, &buffer->memory);
+	}
+	if (result != VK_SUCCESS)
 	{
 		rt.destroy_buffer(rt.device, buffer->buffer, NULL);
 		memset(buffer, 0, sizeof(*buffer));
@@ -732,6 +757,8 @@ static void rt_meshes_release(void)
 	memset(&rt.rests, 0, sizeof(rt.rests));
 	memset(&rt.outs, 0, sizeof(rt.outs));
 	rt.rests_used = rt.outs_used = rt.outs_wanted = 0;
+	free(rt.rest_words);
+	rt.rest_words = NULL;
 	rt.skin_due = 0;
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
@@ -923,7 +950,7 @@ static uint32_t rt_hit_room(uint32_t count)
 	if (!rt.hit_words)
 		memset(grown, 0, (size_t)RT_HIT_DATA * 4u);
 	rt.hit_words = grown;
-	if (!rt_buffer_make((VkDeviceSize)capacity * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &buffer))
+	if (!rt_buffer_make((VkDeviceSize)capacity * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &buffer))
 		return 0;
 	memcpy(buffer.mapped, rt.hit_words, (size_t)rt.hit_used * 4u);
 	if (rt.hit_buffer.buffer)
@@ -2283,23 +2310,27 @@ static uint32_t rt_skin_words(uint32_t used, uint32_t more, uint32_t most)
 	return words > most ? 0 : (uint32_t)words;
 }
 
-/* the rest buffer made, or made larger, with room for more words (its
-words copied: it is host-visible; the old let go of once the GPU is done
-with it). FALSE: no room */
+/* the rest buffer made, or made larger, with room for more words, and its
+copy as large (its words copied from the copy: the buffer is written only;
+the old let go of once the GPU is done with it). FALSE: no room */
 static int rt_rests_room(uint32_t more)
 {
-	uint32_t words = rt_skin_words(rt.rests_used, more, RT_SKIN_RESTS);
+	uint32_t words = rt_skin_words(rt.rests_used, more, RT_SKIN_RESTS), *copy;
 	struct rt_buffer grown;
 
 	if (!words)
 		return 0;
 	if (rt.rests.buffer && (VkDeviceSize)words * 4u <= rt.rests.size)
 		return 1;
-	if (!rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &grown))
+	copy = realloc(rt.rest_words, (size_t)words * 4u);
+	if (!copy)
+		return 0;
+	rt.rest_words = copy;
+	if (!rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &grown))
 		return 0;
 	if (rt.rests.buffer)
 	{
-		memcpy(grown.mapped, rt.rests.mapped, (size_t)rt.rests_used * 4u);
+		memcpy(grown.mapped, rt.rest_words, (size_t)rt.rests_used * 4u);
 		rt_garbage_add(&rt.rests, VK_NULL_HANDLE);
 	}
 	rt.rests = grown;
@@ -2317,7 +2348,7 @@ static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, co
 	mesh->inverses = malloc((size_t)node_count * 48u);
 	if (!mesh->inverses || !rt_rests_room(mesh->vertex_count * 5u) ||
 		!rt_buffer_make((VkDeviceSize)mesh->count * 12u, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-			1, &mesh->corners))
+			RT_HOST_NEAR, &mesh->corners))
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: the ray-traced scene's skinned meshes have no room: one left out");
 		free(mesh->inverses);
@@ -2327,13 +2358,15 @@ static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, co
 	memcpy(mesh->inverses, inverses, (size_t)node_count * 48u);
 	mesh->node_count = node_count;
 	memcpy(mesh->corners.mapped, mesh->indices, (size_t)mesh->count * 12u);
-	words = (uint32_t *)rt.rests.mapped + rt.rests_used;
+	/* (into the copy, then the buffer in one pass) */
+	words = rt.rest_words + rt.rests_used;
 	for (index = 0; index < mesh->vertex_count; index++)
 	{
 		memcpy(&words[index * 5u], &positions[index * 3u], 12);
 		words[index * 5u + 3u] = skin[index * 2u];
 		words[index * 5u + 4u] = skin[index * 2u + 1u];
 	}
+	memcpy((uint32_t *)rt.rests.mapped + rt.rests_used, words, (size_t)mesh->vertex_count * 20u);
 	mesh->rest_at = rt.rests_used;
 	rt.rests_used += mesh->vertex_count * 5u;
 	mesh->skinned = 1;
@@ -2788,7 +2821,7 @@ static void rt_skin(VkCommandBuffer commands)
 		xgpu_vulkan_wait(rt.skin_frame_used[frame_slot]);
 	}
 	if (!rt.skin_frames[frame_slot].buffer && !rt_buffer_make((VkDeviceSize)RT_SKIN_FRAME_WORDS * 4u,
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &rt.skin_frames[frame_slot]))
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &rt.skin_frames[frame_slot]))
 	{
 		rt.skin_due = 1;
 		return;
@@ -3523,11 +3556,13 @@ none), and no more micro-triangles than its map has texels (a triangle
 over the map repeated many times, a tiled grate's: its states' memory
 bounded by its map's, the repeats it spans left unknown where they mix),
 to the device's most */
-static uint32_t rt_omm_level(const struct rt_mesh *mesh, uint32_t triangle, uint32_t width, uint32_t height)
+static uint32_t rt_omm_level(const struct rt_mesh *mesh, uint32_t id, uint32_t triangle, uint32_t width, uint32_t height)
 {
 	const struct xgpu_world_rt_material *kept = &rt.materials_kept[mesh->omm_materials[triangle - mesh->opaque_count]];
-	/* (a skinned one's corners in its corners' buffer, its own let go of) */
-	const uint32_t *corners = &(mesh->indices ? mesh->indices : (const uint32_t *)mesh->corners.mapped)[triangle * 3u];
+	/* (a skinned one's, its own let go of, in the hit table's copy: the
+	same corners its corners' buffer has (both copied from them in
+	xgpu_vulkan_rt_mesh_indexed), which is written only, RT_HOST_NEAR) */
+	const uint32_t *corners = &(mesh->indices ? mesh->indices : rt.hit_words + rt.hit_words[RT_HIT_MESH + id * 4u])[triangle * 3u];
 	const float *a = &mesh->omm_uvs[corners[0] * 2u], *b = &mesh->omm_uvs[corners[1] * 2u];
 	const float *c = &mesh->omm_uvs[corners[2] * 2u];
 	double area = fabs((double)(b[0] - a[0]) * (c[1] - a[1]) - (double)(b[1] - a[1]) * (c[0] - a[0])) * 0.5 *
@@ -3590,7 +3625,7 @@ static void rt_omm_make(VkCommandBuffer commands)
 				!rt_omm_map_size(material, &width, &height))
 				continue;
 			job_count++;
-			words += ((1u << (2u * rt_omm_level(mesh, triangle, width, height))) * 2u + 31u) / 32u;
+			words += ((1u << (2u * rt_omm_level(mesh, id, triangle, width, height))) * 2u + 31u) / 32u;
 		}
 		mesh_of[mesh_count++] = id;
 	}
@@ -3631,7 +3666,7 @@ static void rt_omm_make(VkCommandBuffer commands)
 				indices[triangle - mesh->opaque_count] = (uint32_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT;
 				continue;
 			}
-			level = rt_omm_level(mesh, triangle, width, height);
+			level = rt_omm_level(mesh, mesh_of[index], triangle, width, height);
 			job_words[(job_count + 1u) * 4u] = mesh_of[index] << 2;
 			job_words[(job_count + 1u) * 4u + 1u] = triangle;
 			job_words[(job_count + 1u) * 4u + 2u] = level;
@@ -3943,7 +3978,7 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count)
 		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &scene->storage))
 		return 0;
 	if (!rt_buffer_make((VkDeviceSize)capacity * sizeof(VkAccelerationStructureInstanceKHR),
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &scene->instances))
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, RT_HOST_NEAR, &scene->instances))
 	{
 		rt_buffer_free(&scene->storage);
 		return 0;
@@ -4548,6 +4583,8 @@ void xgpu_vulkan_rt_destroy(void)
 	for (which = 0; which < (int)RT_SKIN_FRAMES; which++)
 		rt_buffer_free(&rt.skin_frames[which]);
 	rt_buffer_free(&rt.rests);
+	free(rt.rest_words);
+	rt.rest_words = NULL;
 	rt_buffer_free(&rt.outs);
 	rt_buffer_free(&rt.skin_scratch);
 	if (rt.skin_times)
