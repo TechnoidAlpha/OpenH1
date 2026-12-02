@@ -10685,6 +10685,19 @@ uint64_t d3d_frame_input_time(void)
 	return frame_input_time;
 }
 
+/* the next frame's input read now, not at the last present: a frame woken
+for a step of the game's clock waited on to the next frame's time after
+it (sdl_platform.c's platform_frame_wait), and the frame drawn then reads
+its input at its own start. Else its cost (the pacing's budget) and its
+latency would be counted from the step frame's start, its wait in them */
+void d3d_frame_input_now(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	frame_input_time = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
 /* now, in that clock (debug.latency_log's, game/latency_log.c) */
 uint64_t d3d_frame_clock_now(void)
 {

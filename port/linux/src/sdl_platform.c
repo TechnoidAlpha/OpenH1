@@ -2861,6 +2861,10 @@ void platform_frame_wait(void)
 		platform_frame_report_waits = FALSE;
 		report_frame_presented();
 	}
+	/* (the frame after reads its input now: its start, the pacing's and
+	the latency's, d3d8_device.c. Woken again, the next wait's end sets it
+	again) */
+	d3d_frame_input_now();
 }
 
 /* The frames' limit (display.max_fps, battery saver's without vsync): no

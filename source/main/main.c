@@ -748,6 +748,8 @@ unsigned long long frame_step_wake(unsigned long long now, unsigned long long fr
 	unsigned long long cost);
 /* port: port/linux/src/port_config.c */
 double config_real(const char *name);
+int config_boolean(const char *name);
+unsigned long config_changes(void);
 /* the display's pixels a screen unit (port/linux/game/menu_shapes.c: the
 performance overlay's text scaled to be readable) */
 real menu_shape_pixels(void);
@@ -4230,6 +4232,31 @@ static unsigned long long main_step_frame_whole = MAIN_STEP_FRAME_FIRST_COST;
 /* (a frame woken for a step) its game_time_update's time, nanoseconds */
 static unsigned long long main_step_frame_step;
 
+/* port: display.step_in_wait (port_config.c): a step that falls due in a
+frame's wait run then in every game whose frames are seen, a local one too,
+not only in an OpenH1 network game; and in the host's wait for the display
+as well as the frames' limit's (main_frame_step_lead). The step frame is
+the game's own work in its own order on the game's thread, only sooner
+than the next frame's start: the same ticks, each with the input read at
+the step frame's start (never before the step falls due), and nothing else
+runs meanwhile (docs/world-tick-thread-plan.md, Stage 1). Read when the
+settings change */
+static boolean main_frame_step_in_wait(
+	void)
+{
+	static unsigned long read_at;
+	static boolean read;
+	static boolean on;
+
+	if (!read || read_at != config_changes())
+	{
+		read = TRUE;
+		read_at = config_changes();
+		on = config_boolean("display.step_in_wait") != 0;
+	}
+	return on;
+}
+
 static boolean main_frame_steps_when_due(
 	void)
 {
@@ -4240,7 +4267,9 @@ static boolean main_frame_steps_when_due(
 	return main_frame_waiting && game_in_progress() && main_globals.halt_time_scale && !main_globals.movie &&
 		halo_interpolation_enabled() && main_frame_time_fixed() <= 0.0f && !main_frame_work_pending() &&
 		!demo_playing() && !menu_pictures_preparing() && !game_time_get_paused() &&
-		network_clock_steps_when_due();
+		(network_clock_steps_when_due() ||
+			(main_globals.connection == _game_connection_local && !halo_frames_unseen() &&
+				main_frame_step_in_wait()));
 #endif
 }
 

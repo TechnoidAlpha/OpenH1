@@ -134,6 +134,9 @@ missed and a quarter step, which comes down by a decay each HOLD_FRAMES */
 /* (the game's renderer front end, d3d8_device.c: not in the hosts) when the
 game read the input of the frame it draws, as D3DDevice_Present stamped it */
 uint64_t d3d_frame_input_time(void);
+/* ... stamped now instead: the frame after a step frame's wait reads its
+input at that wait's end (sdl_platform.c's platform_frame_wait) */
+void d3d_frame_input_now(void);
 
 struct frame_pacing_latency
 {
