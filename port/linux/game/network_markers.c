@@ -558,7 +558,7 @@ static struct object_datum *markers_object_get(
 		MARKER_OBJECT_MASK);
 
 	if (object && object->object.type == _object_type_machine &&
-		machine_definition_get(object->object.definition_index)->machine.type != 0 /* a door */)
+		machine_definition_get(object->definition_index)->machine.type != 0 /* a door */)
 	{
 		return NULL;
 	}
