@@ -284,30 +284,38 @@ def _fetch_glslang_source() -> bool:
     return True
 
 
-# (configure.py's settings, generate_glslang's)
+# (configure.py's settings, generate_glslang's; and _glslang's answer, once per configure: the glslang the
+# light-transport kernels are compiled with, None when there is none)
 _SETTINGS: List[Any] = []
+_GLSLANG: List[Optional[Path]] = []
 
 
 def generate_glslang(sln: Any) -> None:
     """configure.py's settings for the build's one glslang (configure.py, before the builds), which the first
-    build that compiles the light-transport kernels fetches and adds (_glslang): a build without them (macOS, iOS)
-    fetches nothing"""
+    build that compiles the light-transport kernels fetches (_glslang): a build without them (macOS, iOS) fetches
+    nothing"""
     _SETTINGS[:] = [sln]
+    _GLSLANG.clear()
 
 
-def _glslang(n: Writer) -> Optional[Path]:
-    """The build's one glslang (once per build.ninja, n): on a Windows host the pinned release; elsewhere its
-    source fetched now and the build's step that makes GLSLANG_BINARY from it (as sdl3_rule makes SDL3: CMake and
-    ninja, the --compiler-launcher, its logs beside it), which lt_shaders' steps wait for. None when there is
+def _glslang() -> Optional[Path]:
+    """The build's one glslang (fetched once per configure): on a Windows host the pinned release; elsewhere
+    GLSLANG_BINARY, which the build makes from the source fetched now (write_glslang's step). None when there is
     none."""
-    if hasattr(n, "glslang"):
-        return n.glslang
-    n.glslang = None
-    if sys.platform == "win32":
-        n.glslang = _glslang_windows_release()
-        return n.glslang
-    if not _fetch_glslang_source():
-        return None
+    if not _GLSLANG:
+        if sys.platform == "win32":
+            _GLSLANG[:] = [_glslang_windows_release()]
+        else:
+            _GLSLANG[:] = [GLSLANG_BINARY if _fetch_glslang_source() else None]
+    return _GLSLANG[0]
+
+
+def write_glslang(n: Writer) -> None:
+    """The step that makes GLSLANG_BINARY from its source, once in build.ninja (configure.py, after the builds,
+    which may write theirs aside: tools/linux_guest_build.py), when a build compiles the light-transport kernels
+    with it: as sdl3_rule makes SDL3, CMake and ninja, the --compiler-launcher, its logs beside it."""
+    if not _GLSLANG or _GLSLANG[0] != GLSLANG_BINARY:
+        return
     launcher = getattr(_SETTINGS[0], "compiler_launcher", None) if _SETTINGS else None
     options = GLSLANG_CMAKE_OPTIONS + ([f"-DCMAKE_CXX_COMPILER_LAUNCHER={launcher}",
                                         f"-DCMAKE_C_COMPILER_LAUNCHER={launcher}"] if launcher else [])
@@ -325,8 +333,6 @@ def _glslang(n: Writer) -> Optional[Path]:
     )
     n.build(outputs=GLSLANG_BINARY, rule="glslang", implicit=[GLSLANG_SOURCE / "CMakeLists.txt"])
     n.newline()
-    n.glslang = GLSLANG_BINARY
-    return n.glslang
 
 
 def lt_shaders(n: Writer, prefix: str, label: str, shared_dir: Path) -> Path:
@@ -334,7 +340,7 @@ def lt_shaders(n: Writer, prefix: str, label: str, shared_dir: Path) -> Path:
     beside the renderer's shared copies (its quoted include, lt/xgpu_vulkan_lt_shaders.inc, found through
     -I<shared_dir>); its sources are the depfile's, every GLSL file of port/linux/vulkan/lt"""
     output = shared_dir / "lt" / "xgpu_vulkan_lt_shaders.inc"
-    glslang = _glslang(n)
+    glslang = _glslang()
     if glslang:
         command = f'$python tools/vulkan_lt_shaders.py --glslang "{glslang}" --out $out --depfile $out.d'
     else:
