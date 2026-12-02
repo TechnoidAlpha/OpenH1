@@ -14,6 +14,17 @@ drawn (the clouds move), at the frame's pass, before its kernels; kept
 where it was not drawn. No sky drawn since the stream began: the stand-in,
 zeros, no sky.
 
+Its tables are made again only where its level 0 changed: everything past
+level 0 (its pyramid, harmonics and alias tables) is a function of level 0
+and whether the sky is a light, so a frame whose faces give the level 0 of
+the map made before, bit for bit, with the same light, has that map's
+tables. The GPU tells (lt/sky.frag's SAME: the two level 0s compared, then
+reduced to one texel), and LOW, HIGH and TABLE draw nothing where it says
+none differs: the map keeps what it holds, exactly what they would draw.
+The map's image is the same one throughout (made into from the work
+images: MAP into work, LOW into other, HIGH into work, TABLE into map), so
+it holds the map made before when they draw nothing.
+
 This departs from the bake on purpose: the lightmap tool lit a level by
 the sky tag's dome and wide fills, its model of the sky; the pass lights
 it by the sky the player sees (xgpu_vulkan_lt.c's lt_sky_stand_in drops
@@ -39,6 +50,11 @@ half floats, rows from the first.
 #define SKY_DRAW_HIGH 2
 #define SKY_DRAW_COPY 3
 #define SKY_DRAW_TABLE 4
+#define SKY_DRAW_SAME 5
+/* (SAME's steps' targets, a side: level 0's 512 by 8 a step, lt/sky.frag's
+SAME_BLOCK) */
+#define SKY_SAME_STEPS 3
+static const uint32_t sky_same_sides[SKY_SAME_STEPS] = { 64, 8, 1 };
 /* (lt/sky.glsl's layout: level 0 and the pyramid beside it, the alias
 tables below them) */
 #define SKY_WIDTH 1024
@@ -52,10 +68,10 @@ static struct
 	axes */
 	struct xgpu_vulkan_image *atlas;
 	float basis[6][3][3];
-	/* the map (made in turn: map, then low into other, high into map and
-	the tables into other, which then is the map), its copy for the dump;
-	whether it is a light (-1 none made) */
-	struct xgpu_vulkan_image *map, *other, *dump;
+	/* the map (made from work and other: MAP into work, LOW into other,
+	HIGH into work and TABLE into map), its copy for the dump, SAME's
+	steps' targets; whether it is a light (-1 none made) */
+	struct xgpu_vulkan_image *map, *other, *work, *dump, *same[SKY_SAME_STEPS];
 	struct xgpu_vulkan_pipeline_description pass, copy;
 	unsigned generation;
 	int made, failed, dumped, said, light;
@@ -68,7 +84,8 @@ void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*bas
 		memcpy(sky.basis, basis, sizeof(sky.basis));
 }
 
-static struct xgpu_vulkan_image *sky_image(struct xgpu_vulkan_image *image, uint8_t format)
+static struct xgpu_vulkan_image *sky_image_of(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+	uint32_t height)
 {
 	struct xgpu_vulkan_image_description description;
 
@@ -78,11 +95,16 @@ static struct xgpu_vulkan_image *sky_image(struct xgpu_vulkan_image *image, uint
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
 	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
-	description.width = SKY_WIDTH;
-	description.height = SKY_HEIGHT;
+	description.width = width;
+	description.height = height;
 	description.depth_or_layers = 1;
 	description.levels = 1;
 	return xgpu_vulkan_image_create(&description);
+}
+
+static struct xgpu_vulkan_image *sky_image(struct xgpu_vulkan_image *image, uint8_t format)
+{
+	return sky_image_of(image, format, SKY_WIDTH, SKY_HEIGHT);
 }
 
 static int sky_shaders(void)
@@ -117,15 +139,17 @@ static int sky_shaders(void)
 	return 1;
 }
 
-/* one of lt/sky.frag's draws: into the whole of into, reading source */
-static int sky_draw(const struct xgpu_vulkan_pipeline_description *description, int which, int light,
-	struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *into)
+/* one of lt/sky.frag's draws: into the whole of into, reading source and
+second (NULL: source again), with its control's z and w */
+static int sky_draw_with(const struct xgpu_vulkan_pipeline_description *description, int which, int light,
+	struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *second, int32_t z, int32_t w,
+	struct xgpu_vulkan_image *into)
 {
 	struct xgpu_vulkan_sampler_description sampler;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
 	unsigned char *bytes;
-	int32_t control[4] = { which, light, 0, 0 };
+	int32_t control[4] = { which, light, z, w };
 	float basis[6][3][4];
 	int face, axis;
 
@@ -141,6 +165,8 @@ static int sky_draw(const struct xgpu_vulkan_pipeline_description *description, 
 	draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
 	draw.textures[0].sampler = xgpu_vulkan_sampler(&sampler);
 	draw.textures[0].image = source;
+	draw.textures[1] = draw.textures[0];
+	draw.textures[1].image = second ? second : source;
 	memset(basis, 0, sizeof(basis));
 	for (face = 0; face < 6; face++)
 		for (axis = 0; axis < 3; axis++)
@@ -153,8 +179,8 @@ static int sky_draw(const struct xgpu_vulkan_pipeline_description *description, 
 	memcpy(bytes + sizeof(control), basis, sizeof(basis));
 	draw.constants = draw.uniforms;
 	memset(&dynamic, 0, sizeof(dynamic));
-	dynamic.viewport[2] = dynamic.scissor[2] = SKY_WIDTH;
-	dynamic.viewport[3] = dynamic.scissor[3] = SKY_HEIGHT;
+	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)xgpu_vulkan_image_description(into)->width;
+	dynamic.viewport[3] = dynamic.scissor[3] = (int32_t)xgpu_vulkan_image_description(into)->height;
 	dynamic.depth_range[1] = 1.0f;
 	draw.dynamic = &dynamic;
 	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
@@ -164,6 +190,12 @@ static int sky_draw(const struct xgpu_vulkan_pipeline_description *description, 
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 	return 1;
+}
+
+static int sky_draw(const struct xgpu_vulkan_pipeline_description *description, int which, int light,
+	struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *into)
+{
+	return sky_draw_with(description, which, light, source, NULL, 0, 0, into);
 }
 
 /* HALO_LT_SKY_DUMP: the map written once (its copy in half floats) */
@@ -212,14 +244,26 @@ static void sky_restart(void)
 	xgpu_vulkan_lt_sky_set(NULL);
 	xgpu_vulkan_image_destroy(sky.map);
 	xgpu_vulkan_image_destroy(sky.other);
-	sky.map = sky.other = NULL;
+	xgpu_vulkan_image_destroy(sky.work);
+	sky.map = sky.other = sky.work = NULL;
 	sky.light = -1;
+}
+
+/* the frame's three draws past level 0 (LOW into other, HIGH into work,
+TABLE into the map), from level0; where second is given, each watching its
+texel (SAME's: nothing drawn where it is 0) */
+static int sky_tables(int light, struct xgpu_vulkan_image *level0, struct xgpu_vulkan_image *second)
+{
+	int watch = second != NULL;
+
+	return sky_draw_with(&sky.pass, SKY_DRAW_LOW, light, level0, second, 0, watch, sky.other) &&
+		sky_draw_with(&sky.pass, SKY_DRAW_HIGH, light, sky.other, second, 0, watch, sky.work) &&
+		sky_draw_with(&sky.pass, SKY_DRAW_TABLE, light, sky.work, second, 0, watch, sky.map);
 }
 
 void xgpu_vulkan_lt_sky_frame(int light)
 {
-	struct xgpu_vulkan_image *other;
-	int from_faces = sky.atlas != NULL;
+	int from_faces = sky.atlas != NULL, watch, step, drawn;
 
 	sky_restart();
 
@@ -230,26 +274,47 @@ void xgpu_vulkan_lt_sky_frame(int light)
 		return;
 	if (!sky_shaders())
 		return;
+	/* (the tables watch SAME where level 0 is made from faces and there is
+	a map made before with the same light: sky.light -1 until a map is
+	made whole, and again where a draw of one was not drawn) */
+	watch = from_faces && sky.map && light == sky.light;
 	sky.map = sky_image(sky.map, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.other = sky_image(sky.other, XGPU_VULKAN_FORMAT_RGBA32F);
-	if (!sky.map || !sky.other)
+	sky.work = sky_image(sky.work, XGPU_VULKAN_FORMAT_RGBA32F);
+	for (step = 0; watch && step < SKY_SAME_STEPS; step++)
+	{
+		sky.same[step] = sky_image_of(sky.same[step], XGPU_VULKAN_FORMAT_RGBA32F, sky_same_sides[step],
+			sky_same_sides[step]);
+		watch = sky.same[step] != NULL;
+	}
+	if (!sky.map || !sky.other || !sky.work)
 	{
 		xgpu_vulkan_fail("the sky map: its images cannot be made");
+		sky.light = -1;
 		return;
 	}
 	/* (never the image the sets name while it is drawn into) */
 	xgpu_vulkan_lt_sky_set(NULL);
-	if ((from_faces && !sky_draw(&sky.pass, SKY_DRAW_MAP, light, sky.atlas, sky.map)) ||
-		!sky_draw(&sky.pass, SKY_DRAW_LOW, light, sky.map, sky.other) ||
-		!sky_draw(&sky.pass, SKY_DRAW_HIGH, light, sky.other, sky.map) ||
-		!sky_draw(&sky.pass, SKY_DRAW_TABLE, light, sky.map, sky.other))
+	if (from_faces)
 	{
+		/* (level 0 from the faces into work; then whether any texel of it
+		differs from the map's, bit for bit: SAME's steps to one texel) */
+		drawn = sky_draw(&sky.pass, SKY_DRAW_MAP, light, sky.atlas, sky.work);
+		for (step = 0; drawn && watch && step < SKY_SAME_STEPS; step++)
+			drawn = sky_draw_with(&sky.pass, SKY_DRAW_SAME, light, step ? sky.same[step - 1] : sky.work,
+				step ? NULL : sky.map, step, 0, sky.same[step]);
+		drawn = drawn && sky_tables(light, sky.work, watch ? sky.same[SKY_SAME_STEPS - 1] : NULL);
+	}
+	else
+		drawn = sky_tables(light, sky.map, NULL);
+	if (!drawn)
+	{
+		/* (a draw not drawn: the map is no longer one whole map, made
+		whole at the next) */
 		xgpu_vulkan_fail("the sky map: its kernel's pipeline is not made");
+		sky.light = -1;
 		return;
 	}
-	other = sky.map;
-	sky.map = sky.other;
-	sky.other = other;
 	sky.atlas = NULL;
 	sky.light = light;
 	xgpu_vulkan_lt_sky_set(sky.map);

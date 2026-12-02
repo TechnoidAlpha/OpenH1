@@ -11,6 +11,11 @@
 //           the map each texel's sweep sums in its block (leaf_sums)
 //   TABLE   (HIGH's)   -> HIGH's above the map; below it the alias tables (lt/sky.glsl's sky_leaf_entry and
 //           sky_block_entry), from the sums
+// Everything LOW, HIGH and TABLE make is a function of level 0 and whether the sky is a light, so where MAP's level 0
+// is, bit for bit, the level 0 of the map made before (with the same light) the map made before is the map they would
+// make: SAME (MAP's and the map's level 0, then its own reductions) tells whether any texel differs, into a single
+// texel, and LOW, HIGH and TABLE, where told to watch it (control.w), draw nothing (their targets keep what they hold)
+// where it says none did (xgpu_vulkan_lt_sky.c's sky_frame)
 // The layout (lt/sky.glsl's): level 0 at x 0 to SKY_SIZE - 1, level k at x 2 SKY_SIZE - 2 (SKY_SIZE >> k), y 0; rgb
 // the mean radiance, a its luminance; the harmonics' nine at y SKY_SH_ROW, x SKY_SIZE + i; the alias tables in rows
 // SKY_SIZE on. Where the sky is no light (control.y 0) HIGH leaves the top level and the harmonics zeros (lt/sky.glsl's
@@ -38,13 +43,16 @@
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
-    // x the draw (SKY_DRAW_*), y whether the sky is a light
+    // x the draw (SKY_DRAW_*), y whether the sky is a light, z SAME's step (0 the two level 0s, else its own last
+    // step's), w whether LOW, HIGH and TABLE watch SAME's texel (second's (0, 0)): nothing drawn where it is 0
     ivec4 control;
     // each face's right, up and forward in the world (xgpu_vulkan_stream.c's sky_face_views)
     vec4 basis[6][3];
 } pass;
 
 layout(set = 1, binding = 0) uniform sampler2D source;
+// (SAME's first step: the map made before, its level 0; LOW, HIGH and TABLE watching: SAME's texel)
+layout(set = 1, binding = 1) uniform sampler2D second;
 
 layout(location = 0) out vec4 result;
 
@@ -53,6 +61,9 @@ layout(location = 0) out vec4 result;
 #define SKY_DRAW_HIGH 2
 #define SKY_DRAW_COPY 3
 #define SKY_DRAW_TABLE 4
+#define SKY_DRAW_SAME 5
+// (SAME's block a texel of its target reduces, a side: 512 = 8^3, so three steps to one texel)
+#define SAME_BLOCK 8
 // (the directions a map texel averages, a side)
 #define SUB 3
 // (the level the harmonics are summed over, and the last LOW makes)
@@ -259,11 +270,34 @@ vec4 block_entry(ivec2 b)
     return j >= n ? vec4(1.0, float(i), 0.0, 0.0) : vec4(keep, float(j), 0.0, 0.0);
 }
 
+// SAME: 1 where any texel of its block differs (its first step: source's level 0 and second's, bit for bit; its
+// others: any of source's texels 1), else 0
+float same_block(ivec2 p)
+{
+    for (int y = 0; y < SAME_BLOCK; y++)
+        for (int x = 0; x < SAME_BLOCK; x++)
+        {
+            ivec2 t = p * SAME_BLOCK + ivec2(x, y);
+            if (pass.control.z == 0 ? any(notEqual(floatBitsToUint(texelFetch(source, t, 0)),
+                floatBitsToUint(texelFetch(second, t, 0)))) : texelFetch(source, t, 0).x != 0.0)
+                return 1.0;
+        }
+    return 0.0;
+}
+
 void main()
 {
     ivec2 p = ivec2(gl_FragCoord.xy);
     int draw = pass.control.x;
     bool light = pass.control.y != 0;
+    if (draw == SKY_DRAW_SAME)
+    {
+        result = vec4(same_block(p));
+        return;
+    }
+    // (watching SAME's texel: level 0 as the map's, so the map as it is)
+    if (pass.control.w != 0 && texelFetch(second, ivec2(0), 0).x == 0.0)
+        discard;
     // (COPY, checking: the map as it is, HALO_LT_SKY_DUMP's)
     if (draw == SKY_DRAW_COPY)
     {

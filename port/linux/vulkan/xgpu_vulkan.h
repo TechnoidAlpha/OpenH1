@@ -404,6 +404,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 /* (after the work recorded so far that uses it) */
 void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image);
 const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description(const struct xgpu_vulkan_image *image);
+/* its texels' stamp: a number no other image or write of this one has had,
+made new as it is made and as its texels are written outside the passes
+(uploads, its levels made, copies into it); the same stamp, the same
+texels. Not changed by a pass that draws into it (0: NULL) */
+uint64_t xgpu_vulkan_image_content(const struct xgpu_vulkan_image *image);
 /* marks an image (NULL: none) as one a vertex stage samples, before
 anything is written to it, and returns it: what is written to it is then
 ordered before the draws' vertex stages too, as a buffer's is, not before
@@ -1026,13 +1031,26 @@ int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
 /* the light tree's storage buffer (xgpu_vulkan_lt_indirect.c's,
 lt/light_tree.glsl), the hit set's binding 3: made of at least bytes (its
 contents undefined until the tree's build), kept where it is so large; 0
-lets it go. Whether it is had */
-int xgpu_vulkan_rt_light_tree(uint64_t bytes);
+lets it go. Its making's number (a buffer made again a new one: its
+contents undefined again), 0 where it is not had */
+uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes);
 /* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0
 none) */
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
+/* whether the light tree's inputs from the list (xgpu_vulkan_rt_emitters')
+are as at the last call: the list has no object's entries (their places,
+skinning and colours are the frame's) and none of its materials' animated
+values (this frame's copy, xgpu_vulkan_rt_material_frame) changed since the
+last call. Called once a frame the tree is made (each call keeps what it
+found) */
+int xgpu_vulkan_rt_emitters_still(void);
+/* whether the hit sets' textures, as this submission's sets name them,
+are the images with the texels the last call found (each slot's image's
+xgpu_vulkan_image_content, compared whole: the same stamps, the same
+images and texels). Each call keeps what it found */
+int xgpu_vulkan_rt_textures_same(void);
 /* the light tree's model emitters' instances this frame (the current
 scene's copy in the hit table: each slot of the emitters' list its
 instance's transform, row-major 3x4, and its built id at word 12), made

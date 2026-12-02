@@ -14,13 +14,17 @@
 //   evaluation at the triangle's middle, over the triangle's own footprint: the map's level whose texel covers it, so
 //   its mean), pi x area x the emission's luminance (one-sided: a Lambertian emitter's exitance), its box, and its
 //   normal;
-// - TREE_SCAN and TREE_GUIDE (every frame, after the leaves): the leaves' power table (tree_pick's).
+// - TREE_SCAN and TREE_GUIDE (every frame, after the leaves): the leaves' power table (tree_pick's);
+// - TREE_KEEP (every frame, last): each material's animated values as its leaves now have them (tree_keep), which the
+//   next frame's TREE_EMIT, TREE_MATERIALS and TREE_LEAVES compare (tree_still): a structure leaf whose material's
+//   animated values are the same keeps what it holds, the same evaluation of the same inputs (the draw's TREE_ALL bit
+//   makes every leaf again: a new list, buffer, kernels or textures, xgpu_vulkan_lt_indirect.c's indirect_light_tree).
 // The samples draw a leaf from the power table in O(1) (tree_pick): no hierarchy is walked, so none is built (no
 // Morton codes, sort or refit: a new set of emitters costs one draw, not a sort of the whole list).
 // The emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, in the hit table at the list's word): 8 words (the
 // count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners, its mesh, its triangle,
-// its material, its instance's owner, its slot, whether it is an object's additive part's glow (tree_glow), 1 spare
-// word; its shader's intensity is its material record's,
+// its material, its instance's owner, its slot, whether it is an object's additive part's glow (tree_glow), whether
+// its material has an object's entries in the list (tree_still); its shader's intensity is its material record's,
 // tree_given). The structure's emitters (owner 0, slot TREE_NONE) have their corners in the world; a rigid object's
 // (each triangle of its node's mesh whose model material glows on it: its self-illumination colour not black) in its
 // mesh's space (a skinned one's rest corners, its corners this frame the skinning's output), placed each frame by its
@@ -40,7 +44,7 @@
 // corner, 3 the power, 4-6 its high corner, 8-10 its lit side's normal, 12 its emitter (the list's, its own index),
 // 13 1 where it is dark (tree_dark), 7, 11 and 14 its radiance (its material's emission over its own footprint by
 // its shader's intensity, which the samples read: tree_light)), the material table, N words no longer used, then the
-// power table (tree_sums_base).
+// power table (tree_sums_base) and each material's kept animated values (tree_kept_slot, TREE_KEEP's).
 //
 // Sampling (tree_pick, lt/di.glsl's level light sources' candidates): a leaf by its power (the power table), a point
 // of its triangle by the solid angle it fills (tree_leaf_draw); its light (tree_light) its material's emission there,
@@ -77,6 +81,9 @@ layout(set = 4, binding = 5, std430) readonly buffer SkinOut
 #define TREE_SCAN 7
 #define TREE_GUIDE 8
 #define TREE_EMIT 9
+#define TREE_KEEP 10
+// (with a draw's mode: every leaf made again, none kept: tree_still)
+#define TREE_ALL 256u
 #define TREE_HEADER 64u
 #define TREE_NONE 0xFFFFFFFFu
 #define TREE_NODE_WORDS 16u
@@ -282,6 +289,12 @@ vec3 tree_word_vec3(uint at)
 uint tree_sums_base(uint padded, uint count)
 {
     return (TREE_HEADER + 4u * padded + 2u * count * TREE_NODE_WORDS + TREE_MATERIAL_TABLE + count + 3u) & ~3u;
+}
+
+// a material's 8 words of animated values its leaves were made from (TREE_KEEP's), after the power table's 3 P words
+uint tree_kept_slot(uint padded, uint count, uint material)
+{
+    return tree_sums_base(padded, count) + 3u * padded + material * 8u;
 }
 
 // the half the scan's last step wrote (its log2 P steps, step s into half s & 1)
@@ -919,6 +932,40 @@ vec3 tree_given(uint emitter)
         uintBitsToFloat(table.words[at + 30u]));
 }
 
+// whether leaf i's evaluation (TREE_EMIT's), its material's sum (TREE_MATERIALS') and its leaf (TREE_LEAVES') are
+// kept, not made again: their inputs are this frame's what they were made from. A structure leaf's are the list's
+// (its corners, mesh and material record: a new list makes every leaf again), the textures (the same: else TREE_ALL),
+// and its material's animated values in this frame's copy (pass.owners.y, xgpu_stream.h's struct
+// xgpu_world_rt_material_frame, its 8 words), compared with the ones TREE_KEEP kept after the last making. An
+// object's material's (its entry's word 15: any entry of its material an object's, so its range's sum too) are its
+// object's place, skinning and colours this frame: never kept
+bool tree_still(uint i)
+{
+    if ((floatBitsToUint(pass.indirect[3].x) & TREE_ALL) != 0u)
+        return false;
+    uint entry = tree_list() + 8u + i * TREE_EMITTER_WORDS;
+    if (table.words[entry + 15u] != 0u)
+        return false;
+    uint material = table.words[entry + 11u];
+    uint frame = pass.owners.y + material * 8u, kept = tree_kept_slot(tree_padded(), tree_count(), material);
+    for (uint k = 0u; k < 8u; k++)
+        if (table.words[frame + k] != ltree.words[kept + k])
+            return false;
+    return true;
+}
+
+// TREE_KEEP's item: the list's material range r's animated values in this frame's copy, kept (tree_still's)
+void tree_keep(uint r)
+{
+    uint list = tree_list(), ranges = list + 8u + tree_count() * TREE_EMITTER_WORDS;
+    if (r >= table.words[list + 7u])
+        return;
+    uint material = table.words[ranges + r * 3u];
+    uint frame = pass.owners.y + material * 8u, kept = tree_kept_slot(tree_padded(), tree_count(), material);
+    for (uint k = 0u; k < 8u; k++)
+        ltree.words[kept + k] = table.words[frame + k];
+}
+
 // TREE_EMIT's item i (every frame, first): leaf i's triangle evaluated once (tree_emitter_emission: its area, its
 // normal, its material's emission), into the scratch node N + i (the nodes past the leaves, no longer a tree's: words
 // 0 twice the area, 1-3 the normal, 4-6 the emission, 7 1 where the material is known), which TREE_MATERIALS and
@@ -929,7 +976,7 @@ void tree_emit(uint i)
 {
     // (a dark leaf's: never read. TREE_LEAVES gives it no light, and TREE_MATERIALS sums only the structure's
     // ranges, whose leaves are never dark: tree_dark)
-    if (i >= ltree.words[0] || ltree.words[tree_node(i) + 13u] == 1u)
+    if (i >= ltree.words[0] || ltree.words[tree_node(i) + 13u] == 1u || tree_still(i))
         return;
     float twice;
     vec3 normal;
@@ -962,6 +1009,9 @@ void tree_material(uint r)
         return;
     uint material = table.words[ranges + r * 3u], first = table.words[ranges + r * 3u + 1u],
         count = table.words[ranges + r * 3u + 2u];
+    // (its leaves' inputs as they were made from: its sum kept, as they are)
+    if (tree_still(first))
+        return;
     // (a model's glow: its radiance what it shows, by 1, tree_entry_material's)
     if (tree_entry_slot(list + 8u + first * TREE_EMITTER_WORDS) != TREE_NONE)
     {
@@ -985,7 +1035,7 @@ void tree_material(uint r)
 
 void tree_leaf(uint i)
 {
-    if (i >= ltree.words[0])
+    if (i >= ltree.words[0] || tree_still(i))
         return;
     uint emitter = i, at = tree_node(i);
     // (a dark leaf's: no light, so no evaluation)
@@ -1117,5 +1167,7 @@ void tree_main(ivec2 pixel)
     }
     else if (mode == TREE_GUIDE)
         tree_guide(i);
+    else if (mode == TREE_KEEP)
+        tree_keep(i);
 }
 #endif

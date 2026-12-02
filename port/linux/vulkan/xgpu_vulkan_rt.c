@@ -360,6 +360,8 @@ static struct
 	word, its count, its generation; the materials' evaluations' changes */
 	struct rt_buffer light_tree;
 	uint32_t emitters_at, emitters_count, emitters_generation;
+	/* (the list's objects' entries: xgpu_vulkan_rt_emitters_still) */
+	uint32_t emitters_objects;
 	uint64_t evals_serial;
 	/* (what the list is made from, as words: this frame's and those it was
 	last made from, their counts (made: 0 none), compared:
@@ -398,6 +400,9 @@ static struct
 	xgpu_vulkan_rt_material_map) */
 	uint16_t eval_slots[XGPU_WORLD_RT_MATERIALS][XGPU_WORLD_RT_EVAL_MAPS];
 	VkImageView texture_views[RT_TEXTURE_SLOTS];
+	/* (each slot's image's texels' stamp as the sets name it, 0 none:
+	rt_textures_find, xgpu_vulkan_rt_textures_same) */
+	uint64_t texture_stamps[RT_TEXTURE_SLOTS];
 	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none),
 	the gels the light pass projects this frame (their slots, 0 none:
 	xgpu_vulkan_rt_gels) and their stand-in, a white cube */
@@ -777,7 +782,7 @@ static void rt_meshes_release(void)
 	rt.hit_version++;
 	/* (the emitters' list was in it: made again, a new generation, from the
 	next map's) */
-	rt.emitters_at = rt.emitters_count = 0;
+	rt.emitters_at = rt.emitters_count = rt.emitters_objects = 0;
 	rt.emitter_sources_made_count = 0;
 	memset(rt.emitter_lists, 0, sizeof(rt.emitter_lists));
 	rt.emitter_slot_count = 0;
@@ -1420,6 +1425,7 @@ static void rt_textures_find(void)
 		struct xgpu_vulkan_image *image = NULL;
 		VkImageView view;
 
+		rt.texture_stamps[slot] = 0;
 		if (stage->source == XGPU_STREAM_SOURCE_NONE)
 			continue;
 		if (!rt.texture_views[slot])
@@ -1450,7 +1456,22 @@ static void rt_textures_find(void)
 			rt.texture_views[slot] = view;
 			rt.hit_version++;
 		}
+		rt.texture_stamps[slot] = xgpu_vulkan_image_content(image);
 	}
+}
+
+int xgpu_vulkan_rt_textures_same(void)
+{
+	/* (the stamps the last call found) */
+	static uint64_t kept[RT_TEXTURE_SLOTS];
+	int same;
+
+	if (!rt.ready)
+		return 0;
+	rt_textures_find();
+	same = !memcmp(kept, rt.texture_stamps, sizeof(kept));
+	memcpy(kept, rt.texture_stamps, sizeof(kept));
+	return same;
 }
 
 void xgpu_vulkan_rt_textures_again(void)
@@ -1460,6 +1481,7 @@ void xgpu_vulkan_rt_textures_again(void)
 	found, RT_TEXTURES_FOUND a frame) */
 	memset(rt.textures, 0, sizeof(rt.textures));
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
+	memset(rt.texture_stamps, 0, sizeof(rt.texture_stamps));
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
 	memset(rt.gels, 0, sizeof(rt.gels));
 	rt.textures_serial = 0;
@@ -1488,14 +1510,18 @@ int xgpu_vulkan_rt_radiance_cache(uint64_t bytes)
 	return 1;
 }
 
-int xgpu_vulkan_rt_light_tree(uint64_t bytes)
+/* (the light tree's buffers made: xgpu_vulkan_rt_light_tree's stamp, kept
+past a shutdown, so a buffer made again is never taken for the one before) */
+static uint64_t rt_light_tree_made;
+
+uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes)
 {
 	struct rt_buffer buffer;
 
 	if (!rt.ready)
 		return 0;
 	if (bytes && rt.light_tree.buffer && rt.light_tree.size >= bytes)
-		return 1;
+		return rt_light_tree_made;
 	if (rt.light_tree.buffer)
 		rt_garbage_add(&rt.light_tree, VK_NULL_HANDLE);
 	memset(&rt.light_tree, 0, sizeof(rt.light_tree));
@@ -1505,7 +1531,7 @@ int xgpu_vulkan_rt_light_tree(uint64_t bytes)
 	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
 		return 0;
 	rt.light_tree = buffer;
-	return 1;
+	return ++rt_light_tree_made;
 }
 
 /* count words of what the emitters' list is made from, after this
@@ -1566,7 +1592,8 @@ mesh, triangle, material, owner (the instance's custom index: 0 the
 structure), slot (a model's instance's among the frame's slots,
 RT_NOT_BUILT the structure's), whether it is a glow's (a GLOW instance's:
 its emission its glow's, lt/light_tree.glsl's tree_glow, and no ray meets
-it), one spare */
+it), and 1 where its material has an object's entries in the list (its
+range's evaluation then made every frame: lt/light_tree.glsl's tree_still) */
 #define RT_EMITTER_WORDS 16u
 
 /* the list's instances by mesh, then owner (the structure's 0), then
@@ -1766,7 +1793,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	they were found in: the same keys in the same list need no search) */
 	static uint32_t listed[RT_EMITTER_KEYS][4], listed_count, listed_version;
 	static int listed_valid;
-	uint32_t index, total = 0, list = 0, written = 0, header[8], keys_now, k;
+	uint32_t index, total = 0, list = 0, written = 0, header[8], keys_now, k, objects_written = 0;
 	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, size[3];
 	int pass, axis, fresh, same;
 
@@ -1896,7 +1923,8 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		return 0;
 	rt.emitter_slot_count = 0;
 	{
-		static uint32_t counts[XGPU_WORLD_RT_MATERIALS], places[XGPU_WORLD_RT_MATERIALS];
+		static uint32_t counts[XGPU_WORLD_RT_MATERIALS], places[XGPU_WORLD_RT_MATERIALS],
+			objects[XGPU_WORLD_RT_MATERIALS];
 		static uint32_t asked[XGPU_WORLD_RT_MATERIALS], answer[XGPU_WORLD_RT_MATERIALS], stamp;
 		uint32_t ordered = 0, material, ranges = 0;
 
@@ -1933,6 +1961,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		qsort(rt.emitter_order, ordered, sizeof(*rt.emitter_order), rt_emitter_order_by);
 		qsort(rt.emitter_slots, rt.emitter_slot_count, sizeof(*rt.emitter_slots), rt_emitter_slots_order);
 		memset(counts, 0, sizeof(counts));
+		memset(objects, 0, sizeof(objects));
 		for (pass = 0; pass < 2; pass++)
 		{
 			for (k = 0; k < ordered; k++)
@@ -1995,6 +2024,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 					if (!pass)
 					{
 						counts[material]++;
+						objects[material] += keyed;
 						total++;
 						continue;
 					}
@@ -2028,9 +2058,12 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 					words[12] = owner;
 					words[13] = slot;
 					words[14] = glow;
-					words[15] = 0;
+					words[15] = objects[material] != 0u;
 					if (places[material] < total)
+					{
 						rt_hit_write(list + 8u + places[material]++ * RT_EMITTER_WORDS, words, RT_EMITTER_WORDS);
+						objects_written += keyed;
+					}
 					written++;
 				}
 			}
@@ -2077,12 +2110,40 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	rt.emitters_count = written;
 	memcpy(rt.emitter_sources_made, rt.emitter_sources_now, rt.emitter_sources_count * sizeof(uint32_t));
 	rt.emitter_sources_made_count = rt.emitter_sources_count;
+	rt.emitters_objects = objects_written;
 	rt.emitter_lists[rt.emitter_list].used = xgpu_vulkan_serial();
 	if (!++rt.emitters_generation)
 		rt.emitters_generation = 1;
 	*at = list;
 	*count = written;
 	return rt.emitters_generation;
+}
+
+int xgpu_vulkan_rt_emitters_still(void)
+{
+	/* (each material's animated values as the last call found them in its
+	frame's copy: xgpu_vulkan_rt_material_frame's 8 words) */
+	static uint32_t kept[XGPU_WORLD_RT_MATERIALS][8];
+	uint32_t ranges, range, material, frame = xgpu_vulkan_rt_eval_frame_at();
+	int still = 1;
+
+	if (!rt.ready || !rt.hit_words || !rt.emitters_count)
+		return 0;
+	/* (each of the list's materials' ranges: material, first, count, after
+	its entries; header word 7 their number) */
+	ranges = rt.hit_words[rt.emitters_at + 7u];
+	for (range = 0; range < ranges; range++)
+	{
+		material = rt.hit_words[rt.emitters_at + 8u + rt.emitters_count * RT_EMITTER_WORDS + range * 3u];
+		if (material >= XGPU_WORLD_RT_MATERIALS)
+			continue;
+		if (memcmp(kept[material], rt.hit_words + frame + material * 8u, sizeof(kept[material])))
+		{
+			memcpy(kept[material], rt.hit_words + frame + material * 8u, sizeof(kept[material]));
+			still = 0;
+		}
+	}
+	return still && !rt.emitters_objects;
 }
 
 uint32_t xgpu_vulkan_rt_emitter_slots_at(void)
