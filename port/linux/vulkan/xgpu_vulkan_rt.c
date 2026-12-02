@@ -1848,14 +1848,21 @@ CPU's as before (xgpu_vulkan_rt_emitters_still reads them back); the box's
 words are the kernel's. Where the kernel cannot be had, the CPU makes the
 list as before. */
 
+static int rt_word_order(const void *a, const void *b)
+{
+	uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
 /* a mesh's materials and its triangles' ranks (FALSE where they cannot be
 had: the CPU's making then). Once a mesh: the hit table keeps the ranks
 for the map's length, as it does the mesh's own words */
 static int rt_emitter_statics(uint32_t id)
 {
-	static uint32_t counts[XGPU_WORLD_RT_MATERIALS];
+	static uint32_t counts[XGPU_WORLD_RT_MATERIALS], touched[XGPU_WORLD_RT_MATERIALS];
 	struct rt_mesh *mesh = id < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[id] : NULL;
-	uint32_t *ranks, triangle, material, materials_at, distinct = 0, at;
+	uint32_t *ranks, triangle, material, materials_at, distinct = 0, at, index;
 
 	if (!mesh || !mesh->indexed || !rt.hit_words)
 		return 0;
@@ -1869,22 +1876,26 @@ static int rt_emitter_statics(uint32_t id)
 	for (triangle = 0; triangle < mesh->count; triangle++)
 	{
 		material = (rt.hit_words[materials_at + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
-		ranks[triangle] = material < XGPU_WORLD_RT_MATERIALS ? counts[material]++ : 0u;
-	}
-	for (material = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
-		distinct += counts[material] != 0u;
-	mesh->emitter_materials = malloc((distinct ? distinct : 1u) * sizeof(*mesh->emitter_materials));
-	for (material = 0, distinct = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
-	{
-		if (!counts[material])
+		if (material >= XGPU_WORLD_RT_MATERIALS)
+		{
+			ranks[triangle] = 0u;
 			continue;
+		}
+		if (!counts[material])
+			touched[distinct++] = material;
+		ranks[triangle] = counts[material]++;
+	}
+	/* (by material: the CPU's making's order of ranges) */
+	qsort(touched, distinct, sizeof(touched[0]), rt_word_order);
+	mesh->emitter_materials = malloc((distinct ? distinct : 1u) * sizeof(*mesh->emitter_materials));
+	for (index = 0; index < distinct; index++)
+	{
 		if (mesh->emitter_materials)
 		{
-			mesh->emitter_materials[distinct][0] = material;
-			mesh->emitter_materials[distinct][1] = counts[material];
+			mesh->emitter_materials[index][0] = touched[index];
+			mesh->emitter_materials[index][1] = counts[touched[index]];
 		}
-		distinct++;
-		counts[material] = 0;
+		counts[touched[index]] = 0;
 	}
 	at = mesh->emitter_materials ? rt_hit_room(mesh->count) : 0u;
 	if (at)
@@ -2190,7 +2201,7 @@ static int rt_emitters_gpu_make(uint32_t ordered, uint32_t *made_at, uint32_t *m
 	static uint32_t counts[XGPU_WORLD_RT_MATERIALS], objects[XGPU_WORLD_RT_MATERIALS], places[XGPU_WORLD_RT_MATERIALS];
 	struct rt_buffer jobs;
 	uint32_t k, index, material, total = 0, triangles = 0, pairs = 0, ranges = 0, first = 0, list, keyed_total = 0;
-	uint32_t glow, slot, all, header[8], *words, *range_words;
+	uint32_t glow, slot, all, header[8], *words, *range_words, job_words;
 	int set = 0;
 
 	if (!rt.hit_buffer.buffer || !rt_emitters_pipeline_make())
@@ -2222,20 +2233,28 @@ static int rt_emitters_gpu_make(uint32_t ordered, uint32_t *made_at, uint32_t *m
 		}
 		triangles += mesh->count;
 	}
-	/* (the kernel's jobs and a set for it, before the list's room is taken:
+	/* (the kernel's jobs (made here, then copied into their buffer, which
+	is written only) and a set for it, before the list's room is taken:
 	nothing fails past it) */
 	memset(&jobs, 0, sizeof(jobs));
-	if (total && !rt_buffer_make((VkDeviceSize)(8u + 32u * ordered + 4u * pairs) * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-		RT_HOST, &jobs))
+	job_words = 8u + 32u * ordered + 4u * pairs;
+	words = total ? calloc(job_words, 4u) : NULL;
+	if (total && (!words || !rt_buffer_make((VkDeviceSize)job_words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST,
+		&jobs)))
+	{
+		free(words);
 		return 0;
+	}
 	if (total && (set = rt_emitters_set()) < 0)
 	{
+		free(words);
 		rt_buffer_free(&jobs);
 		return 0;
 	}
 	list = rt_emitter_list_room(8u + total * RT_EMITTER_WORDS + 3u * total);
 	if (!list)
 	{
+		free(words);
 		rt_buffer_free(&jobs);
 		return -1;
 	}
@@ -2289,8 +2308,6 @@ static int rt_emitters_gpu_make(uint32_t ordered, uint32_t *made_at, uint32_t *m
 		return 1;
 	/* (the jobs: the sources in the list's order, each material's place at
 	each source as the CPU's second pass takes them) */
-	words = jobs.mapped;
-	memset(words, 0, (size_t)(8u + 32u * ordered) * 4u);
 	words[0] = list;
 	words[1] = ordered;
 	words[2] = triangles;
@@ -2335,6 +2352,8 @@ static int rt_emitters_gpu_make(uint32_t ordered, uint32_t *made_at, uint32_t *m
 		source[12] = pairs - source[11];
 		triangles += mesh->count;
 	}
+	memcpy(jobs.mapped, words, (size_t)job_words * 4u);
+	free(words);
 	rt_emitters_record(set, &jobs, triangles);
 	rt.emitters_jobs = jobs;
 	rt.emitters_jobs_triangles = triangles;
