@@ -28,7 +28,9 @@ firing push back, a reload, empty or full, a melee, a grenade's throw, a
 weapon put away and readied, overheating and its vent, a charge, come as on
 their own machine) and from their unit as this machine has it each tick
 (the weapon in their hand, their throttle's moving overlay, their aim's
-turning sway). It is hidden while they zoom, as on their screen. Drawn at
+turning sway). It is hidden while they zoom, as on their screen, where
+the view is their weapon's zoom and their scope's crosshairs are drawn over
+it. Drawn at
 the frame's time, so it moves every frame though the feed is drawn in turn. A teammate in a seat whose camera follows the vehicle
 is seen from behind. Framed as upright rectangles in the motion tracker's
 own color and translucency, the image in its true colors. Under each, within
@@ -37,8 +39,12 @@ health as their unit's HUD draws them (its interface's shield and health
 meters and their panels, made small, flashing as the HUD's do; thin bars
 where a map's HUD has no meter).
 
-On each feed, the teammate's reticle: a dot in a thin ring where they aim,
-in the HUD's blue, red with an enemy under it as Halo's turns red (a living
+On each feed, the teammate's reticle: their weapon's own crosshairs (as
+their HUD draws them, hud_weapon.c's hud_weapon_unit_crosshairs: the aim's,
+its enemy frame on an enemy, and zoomed the scope's pieces and its dark about
+the view), at the feed's share of the window's height and cut to its
+picture; where their weapon's HUD has none, a dot in a thin ring. Red with
+an enemy under it as Halo's turns red (a living
 enemy biped, within their weapon's autoaim reach, that a line along their
 aim meets first: a collision test of this machine's world, which takes no
 seed and makes nothing). Through their eyes it is the feed's middle, the
@@ -112,6 +118,7 @@ over the network, in the game record (OpenH1's protocol version 36).
 #include "interface/hud.h"
 #include "interface/hud_messaging.h"
 #include "interface/hud_draw.h"
+#include "interface/hud_weapon.h"
 #include "interface/player_ui.h"
 #include "interface/ui_widget.h"
 #include "game/game_allegiance.h"
@@ -1388,14 +1395,15 @@ feed's image; its corners on the display's pixels' edges (snap), or where
 they fall (a reticle's curves) */
 /* a quad at x, y (snapped to the display's pixels or not), its texture
 coordinates u, v */
-static void spartan_link_quad_mapped(
+static void spartan_link_quad_mapped_blended(
 	struct bitmap_data *white,
 	real const x[4],
 	real const y[4],
 	real const u[4],
 	real const v[4],
 	pixel32 color,
-	boolean snap)
+	boolean snap,
+	short blend)
 {
 	struct rasterizer_dynamic_screen_geometry_parameters parameters;
 	struct dynamic_screen_vertex vertices[4];
@@ -1416,9 +1424,22 @@ static void spartan_link_quad_mapped(
 	parameters.map[0] = white;
 	parameters.map_texture_scale[0].i = parameters.map_texture_scale[0].j = 1.0f;
 	parameters.map_scale[0].i = parameters.map_scale[0].j = 1.0f;
+	parameters.framebuffer_blend_function = blend;
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_cinematics;
 	rasterizer_psuedo_dynamic_screen_quad_draw(&parameters, vertices);
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
+}
+
+static void spartan_link_quad_mapped(
+	struct bitmap_data *white,
+	real const x[4],
+	real const y[4],
+	real const u[4],
+	real const v[4],
+	pixel32 color,
+	boolean snap)
+{
+	spartan_link_quad_mapped_blended(white, x, y, u, v, color, snap, 0 /* alpha blend */);
 }
 
 static void spartan_link_quad_snapped(
@@ -1847,6 +1868,86 @@ static void spartan_link_draw_reticle(
 		x[3] = place->x - side; y[3] = place->y + dot;
 		spartan_link_quad_snapped(white, x, y, color, NULL, FALSE);
 	}
+}
+
+/* the teammate's own crosshairs on their feed (hud_weapon.c's
+hud_weapon_unit_crosshairs: their weapon's reticle, red on an enemy as
+theirs turns, and zoomed their scope's pieces), each piece where it is on
+their screen about the reticle's place, at the feed's share of the window's
+height (as on their screen, the feed being their view made small), cut to
+the feed's picture; a scope's dark (hide outside area) fills the picture
+about it */
+struct spartan_link_crosshairs
+{
+	struct bitmap_data *white;
+	real_rectangle2d feed;
+	real_point2d place;
+	real scale;
+};
+
+static void spartan_link_crosshair_piece(
+	void *context,
+	struct bitmap_data const *bitmap,
+	real_rectangle2d const *clip,
+	real_rectangle2d const *bounds,
+	pixel32 color,
+	boolean hide_outside_area)
+{
+	struct spartan_link_crosshairs const *crosshairs = (struct spartan_link_crosshairs const *)context;
+	real_rectangle2d const *feed = &crosshairs->feed;
+	real x0 = crosshairs->place.x + bounds->x0 * crosshairs->scale;
+	real x1 = crosshairs->place.x + bounds->x1 * crosshairs->scale;
+	real y0 = crosshairs->place.y + bounds->y0 * crosshairs->scale;
+	real y1 = crosshairs->place.y + bounds->y1 * crosshairs->scale;
+	real cut_x0 = MAX(x0, feed->x0), cut_x1 = MIN(x1, feed->x1);
+	real cut_y0 = MAX(y0, feed->y0), cut_y1 = MIN(y1, feed->y1);
+
+	if (x1 > x0 && y1 > y0 && cut_x1 > cut_x0 && cut_y1 > cut_y0)
+	{
+		real u0 = clip->x0 + (cut_x0 - x0) / (x1 - x0) * (clip->x1 - clip->x0);
+		real u1 = clip->x0 + (cut_x1 - x0) / (x1 - x0) * (clip->x1 - clip->x0);
+		real v0 = clip->y0 + (cut_y0 - y0) / (y1 - y0) * (clip->y1 - clip->y0);
+		real v1 = clip->y0 + (cut_y1 - y0) / (y1 - y0) * (clip->y1 - clip->y0);
+		real x[4] = { cut_x0, cut_x1, cut_x1, cut_x0 };
+		real y[4] = { cut_y0, cut_y0, cut_y1, cut_y1 };
+		real u[4] = { u0, u1, u1, u0 };
+		real v[4] = { v0, v0, v1, v1 };
+
+		/* (blended as the HUD draws them: hud_draw.c's alpha multiply add) */
+		spartan_link_quad_mapped_blended((struct bitmap_data *)bitmap, x, y, u, v, color, FALSE, 7);
+	}
+	if (hide_outside_area)
+	{
+		pixel32 dark = color & 0xFF000000UL;
+
+		cut_x0 = MAX(MIN(x0, feed->x1), feed->x0);
+		cut_x1 = MIN(MAX(x1, feed->x0), feed->x1);
+		cut_y0 = MAX(MIN(y0, feed->y1), feed->y0);
+		cut_y1 = MIN(MAX(y1, feed->y0), feed->y1);
+		spartan_link_rectangle(crosshairs->white, feed->x0, feed->y0, feed->x1, cut_y0, dark);
+		spartan_link_rectangle(crosshairs->white, feed->x0, cut_y1, feed->x1, feed->y1, dark);
+		spartan_link_rectangle(crosshairs->white, feed->x0, cut_y0, cut_x0, cut_y1, dark);
+		spartan_link_rectangle(crosshairs->white, cut_x1, cut_y0, feed->x1, cut_y1, dark);
+	}
+}
+
+static boolean spartan_link_draw_crosshairs(
+	struct bitmap_data *white,
+	long unit_index,
+	real_rectangle2d const *feed,
+	real_point2d const *place,
+	boolean enemy)
+{
+	struct spartan_link_crosshairs crosshairs;
+	real window_height = (real)(render.camera.window_bounds.y1 - render.camera.window_bounds.y0);
+
+	if (window_height <= 0.0f)
+		return FALSE;
+	crosshairs.white = white;
+	crosshairs.feed = *feed;
+	crosshairs.place = *place;
+	crosshairs.scale = (feed->y1 - feed->y0) / window_height;
+	return hud_weapon_unit_crosshairs(unit_index, enemy, spartan_link_crosshair_piece, &crosshairs);
 }
 
 /* the HUD's health meter's colour at a vitality, from the unit's own HUD
@@ -3063,7 +3164,9 @@ void spartan_link_draw(
 			boolean shown = spartan_link_feed_aim_place(feed, &rectangles[index], radius, &place);
 
 			spartan_link_draw_ping(local_player_index, feed, &rectangles[index]);
-			if (shown)
+			/* (theirs, as their HUD draws it; a ring and dot where their
+			weapon's HUD has none) */
+			if (shown && !spartan_link_draw_crosshairs(white, feed->unit_index, &rectangles[index], &place, enemy))
 				spartan_link_draw_reticle(white, &place, radius, enemy);
 			/* (debug.spartan_link_log: the reticle's and the health's
 			changes, and the first red's frame saved) */
