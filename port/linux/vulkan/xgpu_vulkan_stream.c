@@ -1974,7 +1974,7 @@ static int effect_fade(const struct xgpu_stream_pipeline_key *key)
 /* the shaders' debugging switches (HALO_GPU_DEBUG_T0, _FLAT), each read once
 (the render thread's; Windows's getenv locks and scans the environment);
 -1 until read */
-static int debug_texture0 = -1, debug_flat = -1;
+static int debug_texture0 = -1, debug_flat = -1, debug_grid_log = -1;
 
 static int debug_switch(const char *variable, int *cached)
 {
@@ -2121,8 +2121,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	static const struct nv2a_vertex_lighting environment = { XGPU_ENVIRONMENT_LIGHTING };
 	const struct xgpu_stream_pipeline_key *key = &definition->key;
 	uint64_t hash = key->vertex_program[0] | ((uint64_t)key->vertex_program[1] << 32);
-	struct program_entry *program_record = program_find(stream.programs, hash);
-	struct program_entry *lighting_record = program_find(stream.lightings, hash);
+	struct program_entry *program_record, *lighting_record;
 	struct xgpu_vertex_program *program;
 	struct xgpu_pixel_program pixel;
 	struct nv2a_vertex_lighting model, light_normal;
@@ -2135,8 +2134,12 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	unsigned long integers = key->immediate ? 0 : variant->integer_attributes;
 	char name[96];
 
+	/* (made in this variant: the draw's usual answer, a compare; the
+	programs looked for only where its shaders are made) */
 	if (entry->state == XGPU_STREAM_PIPELINE_MADE && !memcmp(&entry->variant, variant, sizeof(*variant)))
 		return 1;
+	program_record = program_find(stream.programs, hash);
+	lighting_record = program_find(stream.lightings, hash);
 	if (entry->state == XGPU_STREAM_PIPELINE_FAILED || !program_record)
 	{
 		entry->state = XGPU_STREAM_PIPELINE_FAILED;
@@ -3541,7 +3544,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	/* (the light grid's transparents: how many pipelines, said as they come
 	to the first few, checking: HALO_LT_GRID_LOG=1) */
 	if ((stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID ||
-		stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT) && getenv("HALO_LT_GRID_LOG"))
+		stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT) &&
+		debug_switch("HALO_LT_GRID_LOG", &debug_grid_log))
 	{
 		static uint8_t *said;
 		static int count;

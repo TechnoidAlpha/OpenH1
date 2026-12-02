@@ -9486,6 +9486,10 @@ void xgpu_vulkan_draw(const struct xgpu_vulkan_draw *draw)
 	inspect_after(looked);
 }
 
+/* HALO_VULKAN_HDR_SERIAL (checking display.hdr's reads: each triangle
+ordered after the one before), -1 until read */
+static int hdr_serial = -1;
+
 static void draw_body(const struct xgpu_vulkan_draw *draw)
 {
 	const struct xgpu_vulkan_dynamic_state *dynamic = draw->dynamic;
@@ -9741,7 +9745,11 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		}
 		draw_times_draw(commands, draw, 0);
 		timing_draw_mark(commands, 0);
-		if (draw->reads_color && getenv("HALO_VULKAN_HDR_SERIAL") && draw->topology == XGPU_VULKAN_TOPOLOGY_TRIANGLES)
+		/* (HALO_VULKAN_HDR_SERIAL read once: not a scan of the environment a
+		draw) */
+		if (draw->reads_color && hdr_serial < 0)
+			hdr_serial = getenv("HALO_VULKAN_HDR_SERIAL") != NULL;
+		if (draw->reads_color && hdr_serial > 0 && draw->topology == XGPU_VULKAN_TOPOLOGY_TRIANGLES)
 		{
 			uint32_t triangle;
 
