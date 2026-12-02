@@ -687,6 +687,31 @@ vec3 suns_rows(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows)
     return light;
 }
 
+#ifdef LEAN_HIT
+// suns_rows' suns as terms of the hit's one shadow ray (one_add, into layer)
+void suns_rows_one(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows, int layer, inout uint h)
+{
+    vec3 origin = p + n * ray_lift(p);
+    for (int s = 0; s < pass.lights.y; s++)
+    {
+        int row = SUN_ROW + s;
+        vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
+        if (t4.w < 0.0 || t5.w > DOME_DIAMETER || !sun_rows(rows, t5.w))
+            continue;
+        vec3 f = t1.xyz, up = row_texel(row, 2).xyz, left = row_texel(row, 3).xyz;
+        float half_cos = cos(0.5 * t5.w), axis = max(dot(shaded, f), 0.0);
+        if (axis <= 0.0)
+            continue;
+        vec2 disk = concentric(stratified(pixel, salt + 0.5 + 0.37 * float(s)));
+        float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos), sine = sqrt(max(1.0 - c * c, 0.0));
+        vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
+        vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
+        if (dot(n, d) > 0.0)
+            one_add(t4.rgb * axis, origin, d, SUN_REACH, -1, 0xffffffffu, 0xffffffffu, RT_MASK_SUN, layer, random(h));
+    }
+}
+#endif
+
 vec3 suns_at(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt)
 {
     return suns_rows(p, n, shaded, pixel, salt, SUNS_ALL);
@@ -716,6 +741,18 @@ vec3 sky_at(Hit hit, ivec2 pixel, float salt, bool ray)
 vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic, out vec3 narrow)
 {
     vec3 lit;
+#ifdef LEAN_HIT
+    // (the lean light transport: the hit's every term, the kinds' picks, its heroes and the suns, one shadow ray)
+    if (di_hit_on())
+    {
+        one_begin();
+        di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
+        suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_WIDE, 0, h);
+        suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW, 2, h);
+        one_end(lit, dynamic, narrow);
+        return lit;
+    }
+#endif
     if (di_hit_on())
         lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
     else
@@ -768,6 +805,12 @@ vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
     vec3 indirect = cache_whole(hit, coverage, held, lit, lit_coverage, lit_held);
     if (!held && real_sky())
         indirect = sky_light_facing(hit.shaded);
+#ifdef LEAN_NARROW
+    // (the lean light transport: the narrow suns are the lit layers' too; where the cache holds no direct light about
+    // the hit yet, the suns along their axes, one ray each, as the glass's hits take them)
+    if (lit_held)
+        return lit + indirect;
+#endif
     return lit + indirect + suns_rows(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW);
 }
 
@@ -1165,6 +1208,11 @@ vec3 glass_hit_radiance(Hit hit)
         if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0 || dot(hit.n, t1.xyz) <= 0.0 ||
             !sun_rows(lit_held ? SUNS_NARROW : SUNS_ALL, t5.w))
             continue;
+#ifdef LEAN_NARROW
+        // (the narrow suns are the lit layers' too)
+        if (lit_held)
+            continue;
+#endif
         direct += t4.rgb * axis * through_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
     }
     if (!found && real_sky())
@@ -1380,7 +1428,12 @@ void cache_vertex(vec3 origin, vec3 w, float wide, float density, ivec2 pixel, f
         return;
     vec3 narrow;
     vec3 lit = hit_layers(hit, pixel, salt, h, direct_dynamic, narrow);
+#ifdef LEAN_NARROW
+    // (the lean light transport: the narrow suns in the lit layers too, so that no reader traces them)
+    lit_static = lit + narrow;
+#else
     lit_static = lit;
+#endif
     lit_dynamic = direct_dynamic;
     direct = hit.albedo * (lit + narrow);
     direct_dynamic *= hit.albedo;
