@@ -2999,16 +2999,67 @@ static void lt_di_group(float (*g)[4], int first, int count, float intensity, co
 	lt_set(g[3], axis ? axis[0] : 0.0f, axis ? axis[1] : 0.0f, axis ? axis[2] : 1.0f, 0.0f);
 }
 
+/* the most weights an alias table is made over: a group's triangles (the
+level's light sources' every triangle at most) or a kind's groups */
+#define LT_DI_ALIAS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM > LT_DI_GROUPS ? XGPU_VULKAN_LT_EMITTERS_MAXIMUM : LT_DI_GROUPS)
+_Static_assert(LT_DI_DYNAMIC_LIGHTS <= LT_DI_ALIAS_MOST, "a frame's object lamps' group within an alias table's most");
+
+/* an alias table over count weights (Walker 1977; Vose 1991's two
+worklists, in doubles): entry i keeps itself where a uniform number in
+[0, 1) is below threshold[i], else its alias[i], so that lt/di.glsl draws
+one in O(1) (di_global_pick, di_light_pick: one entry's read, not a search
+of the shares' sums), each with its weight's share of the total exactly
+(the shares the draws divide by: written from the same doubles). A total
+of 0 keeps every entry itself (each its 1 / count) */
+static void lt_di_alias(const float *weight, int count, double total, float *threshold, int stride, int *alias)
+{
+	static double scaled[LT_DI_ALIAS_MOST];
+	static int small[LT_DI_ALIAS_MOST], large[LT_DI_ALIAS_MOST];
+	int index, smalls = 0, larges = 0;
+
+	for (index = 0; index < count; index++)
+	{
+		scaled[index] = total > 0.0 ? (double)weight[index] * (double)count / total : 1.0;
+		alias[index] = index;
+		if (scaled[index] < 1.0)
+			small[smalls++] = index;
+		else
+			large[larges++] = index;
+	}
+	while (smalls > 0 && larges > 0)
+	{
+		int less = small[--smalls], more = large[larges - 1];
+
+		threshold[less * stride] = (float)scaled[less];
+		alias[less] = more;
+		scaled[more] -= 1.0 - scaled[less];
+		if (scaled[more] < 1.0)
+		{
+			larges--;
+			small[smalls++] = more;
+		}
+	}
+	/* (what is left is a whole bucket each, but for the doubles'
+	rounding) */
+	while (larges > 0)
+		threshold[large[--larges] * stride] = 1.0f;
+	while (smalls > 0)
+		threshold[small[--smalls] * stride] = 1.0f;
+}
+
 /* the groups' global shares (texel 0's w up to and with each, 3's w its
-own): their importance to the view, intensity over the distance squared
-from the eye to the group's box, no nearer than its own size (the old
-object lamps' sampler's distribution: a small lamp by the player, which
-lights the ground about the player, is drawn as often as its light there
-asks, though a cell's weights, at its size, cannot see it); their sum */
+own) and their alias table (texel 4: x the threshold, y the alias, of
+these groups): their importance to the view, intensity over the distance
+squared from the eye to the group's box, no nearer than its own size (the
+old object lamps' sampler's distribution: a small lamp by the player,
+which lights the ground about the player, is drawn as often as its light
+there asks, though a cell's weights, at its size, cannot see it); their
+sum */
 static float lt_di_shares(float (*groups)[LT_TABLE_TEXELS][4], int count, const float eye[3])
 {
 	static float importance[LT_DI_GROUPS];
-	float total = 0.0f, running = 0.0f;
+	static int alias[LT_DI_GROUPS];
+	double total = 0.0, running = 0.0;
 	int index, axis;
 
 	for (index = 0; index < count; index++)
@@ -3032,10 +3083,16 @@ static float lt_di_shares(float (*groups)[LT_TABLE_TEXELS][4], int count, const 
 	for (index = 0; index < count; index++)
 	{
 		running += importance[index];
-		groups[index][0][3] = total > 0.0f ? (index == count - 1 ? 1.0f : running / total) : 0.0f;
-		groups[index][3][3] = total > 0.0f ? importance[index] / total : 0.0f;
+		groups[index][0][3] = total > 0.0 ? (index == count - 1 ? 1.0f : (float)(running / total)) : 0.0f;
+		groups[index][3][3] = total > 0.0 ? (float)(importance[index] / total) : 0.0f;
 	}
-	return total;
+	if (count > 0)
+	{
+		lt_di_alias(importance, count, total, &groups[0][4][0], LT_TABLE_TEXELS * 4, alias);
+		for (index = 0; index < count; index++)
+			groups[index][4][1] = (float)alias[index];
+	}
+	return (float)total;
 }
 
 /* a triangle's record: corner and edges, area, flags (-1 a world
@@ -3065,20 +3122,29 @@ static float lt_di_triangle(float (*t)[4], const float corners[9], const float r
 }
 
 /* a group's triangles' shares (rows first to first + count, intensity
-each): texel 3's w up to and with each, 4's x its own */
+each): texel 3's w up to and with each, 4's x its own; and their alias
+table (texel 4: y the threshold, z the alias, of the group's rows) */
 static void lt_di_triangle_shares(float (*rows)[LT_TABLE_TEXELS][4], const float *intensity, int count)
 {
-	float total = 0.0f, running = 0.0f;
+	static int alias[LT_DI_ALIAS_MOST];
+	double total = 0.0, running = 0.0;
 	int index;
 
+	/* (count at most a group's: the level's light sources' or a frame's
+	dynamic rows, both within LT_DI_ALIAS_MOST) */
+	if (count <= 0)
+		return;
 	for (index = 0; index < count; index++)
 		total += intensity[index];
 	for (index = 0; index < count; index++)
 	{
 		running += intensity[index];
-		rows[index][3][3] = total > 0.0f ? (index == count - 1 ? 1.0f : running / total) : 1.0f;
-		rows[index][4][0] = total > 0.0f ? intensity[index] / total : 1.0f / (float)count;
+		rows[index][3][3] = total > 0.0 ? (index == count - 1 ? 1.0f : (float)(running / total)) : 1.0f;
+		rows[index][4][0] = total > 0.0 ? (float)(intensity[index] / total) : 1.0f / (float)count;
 	}
+	lt_di_alias(intensity, count, total, &rows[0][4][1], LT_TABLE_TEXELS * 4, alias);
+	for (index = 0; index < count; index++)
+		rows[index][4][2] = (float)alias[index];
 }
 
 static void lt_di_box_add(float low[3], float high[3], const float *p)

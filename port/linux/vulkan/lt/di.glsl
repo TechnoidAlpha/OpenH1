@@ -551,20 +551,20 @@ void di_cell_read(vec3 p)
 }
 
 // a group of kind k (0 the level's light sources, 1 the dynamic lights) by the kind's importance to the view (its
-// global shares) for v in [0, 1)
+// global shares) for v in [0, 1): from the kind's alias table (xgpu_vulkan_lt.c's lt_di_alias, made with the shares:
+// group j's texel 4, x its threshold, y its alias, of the kind's groups), so a draw is one group's read, not a search
+// of the shares' sums (each step's read waiting on the one before), and each group is drawn with its share (texel
+// 3's w, the chance the callers give it) exactly: v's bucket j = floor(v count), uniform over the groups, its
+// fraction kept below the threshold or else the alias
 int di_global_pick(float v, int k)
 {
     int first = k == 0 ? 0 : pass.di_counts.z, count = k == 0 ? pass.di_counts.z : pass.di_counts.w - pass.di_counts.z;
-    int low = 0, high = count - 1;
-    while (low < high)
-    {
-        int middle = (low + high) >> 1;
-        if (di_texel(di_group_row(first + middle), 0).w > v)
-            high = middle;
-        else
-            low = middle + 1;
-    }
-    return first + low;
+    if (count <= 1)
+        return first;
+    float x = v * float(count);
+    int j = min(int(x), count - 1);
+    vec4 t = di_texel(di_group_row(first + j), 4);
+    return first + (x - float(j) < t.x ? j : int(t.y));
 }
 
 // a level's group's density of being drawn by its candidates: the mixture of the level's importance to the view
@@ -616,7 +616,9 @@ int di_group_pick(float u)
     return last;
 }
 
-// a group's light (its row) for u, and its share of the group
+// a group's light (its row) for u, and its share of the group: from the group's alias table (xgpu_vulkan_lt.c's
+// lt_di_alias, made with the shares: a group of more than one light is of triangles, row j's texel 4 y its threshold
+// and z its alias, of the group's rows), each light drawn with its share (texel 4's x) exactly, as di_global_pick
 int di_light_pick(int group, float u, out float share)
 {
     vec4 g0 = di_texel(di_group_row(group), 0);
@@ -624,17 +626,17 @@ int di_light_pick(int group, float u, out float share)
     share = 1.0;
     if (count <= 1)
         return first;
-    int low = 0, high = count - 1;
-    while (low < high)
+    float x = u * float(count);
+    int j = min(int(x), count - 1);
+    vec4 t = di_texel(first + j, 4);
+    if (x - float(j) < t.y)
     {
-        int middle = (low + high) >> 1;
-        if (di_texel(first + middle, 3).w > u)
-            high = middle;
-        else
-            low = middle + 1;
+        share = t.x;
+        return first + j;
     }
-    share = di_texel(first + low, 4).x;
-    return first + low;
+    int row = first + int(t.z);
+    share = di_texel(row, 4).x;
+    return row;
 }
 
 // ---------- the reservoirs
@@ -916,7 +918,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
         float chance = 0.0, v = 0.0;
         if (kind == 0 && c < from_tree)
         {
-            int leaf = tree_pick(p, shaded, random(h), chance);
+            // (the alias table's draw takes a whole 32-bit number: its bucket and its comparison, tree_pick)
+            int leaf = tree_pick(hash_next(h), chance);
             xi = vec2(random(h), random(h));
             if (leaf < 0)
                 continue;
