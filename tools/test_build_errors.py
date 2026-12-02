@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from tools import (android_build, build_common, linux_guest_build, macos_build, windows_build,  # noqa: E402
-                   x86_game_abi)
+                   vulkan_build, x86_game_abi)
 from tools.guest_toolchain import GuestToolchain  # noqa: E402
 from tools.ninja_syntax import Writer  # noqa: E402
 
@@ -106,7 +106,7 @@ def check(units: List[Tuple[str, str, str]], tmp_path: Path, expected_folders: L
 @pytest.fixture
 def repository(monkeypatch):
     """configure.py's folder, with its downloads (musl, SDL, Sparkle, the
-    Vulkan and OpenXR headers) and the pinned LLVM taken as there"""
+    Vulkan and OpenXR headers, glslang's source) and the pinned LLVM taken as there"""
     monkeypatch.chdir(ROOT)
     for module in (android_build, linux_guest_build, macos_build, windows_build):
         for name in ("fetch_third_party", "fetch_vulkan_headers", "fetch_openxr_headers", "fetch_sdl"):
@@ -114,6 +114,7 @@ def repository(monkeypatch):
                 monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(macos_build, "fetch_sparkle", lambda third_party: third_party / "Sparkle")
     monkeypatch.setattr(macos_build, "is_macos_arm64", lambda: True)
+    monkeypatch.setattr(vulkan_build, "_fetch_glslang_source", lambda: True)
     for module in (android_build, linux_guest_build, macos_build, windows_build):
         monkeypatch.setattr(module, "guest_toolchain", lambda sln, explicit_cc: TOOLCHAIN)
 

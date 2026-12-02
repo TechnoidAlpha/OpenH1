@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tools import ninja_syntax
-from tools.vulkan_build import DLSS_ADDON_TARGETS
+from tools.vulkan_build import DLSS_ADDON_TARGETS, generate_glslang
 from tools.android_build import android_configure_inputs, generate_android_build
 from tools.build_common import check_profile_options, common_configure_inputs, generate_msvc_semantics
 from tools.guest_toolchain import LLVM_VERSION, default_cache
@@ -261,6 +261,8 @@ n.variable("python", f'"{sys.executable}"')
 n.newline()
 
 generate_msvc_semantics(n)
+# (the one glslang the builds with the Vulkan renderer compile its light-transport kernels with)
+generate_glslang(sln)
 generate_android_build(n, sln)
 generate_linux_guest_builds(n, sln)
 generate_windows_build(n, sln)
