@@ -1895,6 +1895,13 @@ void cache_resolve_main(ivec2 texel)
             rcache.words[cache_word(entry, k)] = 0u;
         rcache.words[CACHE_KEYS + uint(entry)] = 0u;
     }
+    // (the bucket's open-air entries as the lookups now read them, into the clipmap: cache_air_write)
+    for (uint i = 0u; i < CACHE_BUCKET; i++)
+    {
+        int entry = int(bucket * CACHE_BUCKET + i);
+        if (rcache.words[CACHE_KEYS + uint(entry)] != 0u)
+            cache_air_write(entry);
+    }
 }
 
 // CACHE_KEEP's texel: a bucket copied into the buffer's kept half, or (with RESET) back from it (the workbench's
@@ -1929,6 +1936,7 @@ void cache_clear_main(ivec2 texel)
         for (uint k = 0u; k < CACHE_ENTRY_WORDS; k++)
             rcache.words[cache_word(entry, k)] = 0u;
     }
+    cache_air_clear(bucket);
 }
 #endif
 

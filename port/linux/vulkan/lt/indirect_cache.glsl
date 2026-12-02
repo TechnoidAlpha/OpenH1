@@ -101,7 +101,8 @@
 // runs, words 0-15 and 52-56, about 4.4 sectors an entry on average. Then the resolve's own words (the counts it
 // alone reads, the frame it was last written (+1), the light-id hashes (static low 16, dynamic high 16), the frame
 // its samples last met a movable object (+1), the cell's middle) in sector 3, and this frame's sums (floats, added
-// by compare-and-swap) after them; the last 7 words unused. Every word holds what it held: no format changed
+// by compare-and-swap) after them; then the entry's level and face (E_PLACE: the open-air clipmap's writer finds
+// its cell by it, cache_air_write); the last 6 words unused. Every word holds what it held: no format changed
 #define E_STATIC_COUNT 0u
 #define E_LIT_STATIC_COUNT 1u
 #define E_CENTROID 2u
@@ -123,6 +124,8 @@
 #define E_SUM_OFFSET 56u
 #define E_SUM_LIT_STATIC 59u
 #define E_SUM_LIT_DYNAMIC 62u
+// (its level and face, (level + 512) << 3 | face, as the key's hash takes them (cache_bucket_hash); 0 none yet)
+#define E_PLACE 65u
 // the static layer's count: the resolved half's significand (11 bits) tells no more samples apart
 #define STATIC_COUNT 2048.0
 
@@ -158,6 +161,67 @@ layout(set = 4, binding = 2, std430) coherent buffer RadianceCacheFloats
     float words[];
 } rcache_floats;
 #endif
+
+// The open-air clipmap (set 4, binding 6: xgpu_vulkan_rt.c's xgpu_vulkan_rt_cache_air; its shape this frame
+// xgpu_vulkan_lt_indirect.c's indirect_air): the open-air entries the resolve holds (cache_volume's) laid out again
+// each frame as dense cubes about the eye, one a level (a cascade), so the light grid's lookup reads each of its 8
+// cells a level at its place, every read independent of the others, where the hash's was a bucket read, then its
+// entry's, eight times (~/dev/rt2-round3-plan.md lever 3). A cascade's side is the reach of a level's lookups: a
+// point reads level L where its continuous level s is in [L - 1, L + 1), so its distance d < 2^(L + 1) / a (a the
+// open-air cells' angle, cache_volume_angle: d a <= 2^s), 2 / a cells of side 2^L from the eye; with the trilinear's
+// corner, a cube of 2 ceil(2 / a + 1.5) + 1 cells a side about the eye's cell holds every cell a lookup reads at L.
+// The cascades from ray_lift's least level (no cell is finer) to the far clip's (its corner ray's) plus one, the
+// lowest let go of where the buffer has no room for them all. A level whose cells are not all in its cascade is read
+// from the hash, as before (cache_volume).
+// A cell's words: its entry's m0 (static + dynamic, each channel's sum of the two halves, as floats), its m1 summed
+// by luminance (lum(m1), as floats), and its lit static layer's two words as the entry holds them (0 where it has no
+// lit samples): 8 words, one sector; and its stamp (the frame's clipmap number, never one used before; 0 none) in a
+// word apart, the stamps first. Only an entry whose static count is > 0 is written, so a cell whose stamp is not this
+// frame's has no entry known (no cell outside its cube is written: none takes another's place). So the lookup sums
+// the very terms cache_volume sums, in its order: the same answer (up to the floats' rounding where the compiler
+// fuses m1's multiply-adds differently in the two kernels)
+#ifdef CACHE_READ_ONLY
+layout(set = 4, binding = 6, std430) readonly buffer CacheAir
+#else
+layout(set = 4, binding = 6, std430) coherent buffer CacheAir
+#endif
+{
+    uint words[];
+} cache_air;
+#ifdef CACHE_READ_ONLY
+// (the same buffer as 16-byte quads: a cell's 8 words two reads)
+layout(set = 4, binding = 6, std430) readonly buffer CacheAirQuads
+{
+    uvec4 quads[];
+} cache_air_quads;
+#endif
+
+// the clipmap's cells (its buffer's words: a stamp and 8 words a cell)
+uint cache_air_cells()
+{
+    return uint(cache_air.words.length()) / 9u;
+}
+
+// this frame's clipmap stamp (pass.indirect[2].y: indirect_air's)
+uint cache_air_stamp()
+{
+    return floatBitsToUint(pass.indirect[2].y);
+}
+
+// a cell's index in the clipmap at its level (side its cascades' side), -1 outside it (or no clipmap this frame:
+// pass.indirect[2].z 0). pass.indirect[2].z the side | the cascades << 16, .w the lowest cascade's level
+int cache_air_cell(ivec3 c, int level, out int side)
+{
+    uint shape = floatBitsToUint(pass.indirect[2].z);
+    side = int(shape & 0xFFFFu);
+    int cascade = level - floatBitsToInt(pass.indirect[2].w);
+    if (side == 0 || cascade < 0 || cascade >= int(shape >> 16))
+        return -1;
+    ivec3 d = c - ivec3(floor(pass.camera[0].xyz / exp2(float(level)))) + (side - 1) / 2;
+    if (any(lessThan(d, ivec3(0))) || any(greaterThanEqual(d, ivec3(side))))
+        return -1;
+    return ((cascade * side + d.z) * side + d.y) * side + d.x;
+}
 
 uint cache_hash(uint x)
 {
@@ -461,8 +525,38 @@ bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float cove
         int level = int(whole) + l;
         float size = exp2(float(level));
         vec3 q = p / size - 0.5, base = floor(q), t = q - base;
-        // (the cell holding p's entry: the corner loop's probe of it where it makes one, else its own; -2 not yet)
         ivec3 own_cell = ivec3(floor(p / size));
+#ifdef CACHE_READ_ONLY
+        // (the clipmap, where it holds the level's 8 cells (cache_air_cell; the cell holding p one of them: floor(q +
+        // 0.5)): the terms the loop below sums, in its order, each cell's stamp and words read at its place)
+        int side, first = cache_air_cell(ivec3(base), level, side), last = cache_air_cell(ivec3(base) + 1, level, side);
+        ivec3 own_at = own_cell - ivec3(base);
+        if (first >= 0 && last >= 0 && all(greaterThanEqual(own_at, ivec3(0))) && all(lessThanEqual(own_at, ivec3(1))))
+        {
+            uint cells = cache_air_cells(), now = cache_air_stamp();
+            for (int corner = 0; corner < 8; corner++)
+            {
+                ivec3 o = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
+                vec3 tri = mix(1.0 - t, t, vec3(o));
+                float w = wl * tri.x * tri.y * tri.z;
+                uint at = uint(first + o.x + side * (o.y + side * o.z));
+                if (w <= 0.0 || cache_air.words[at] != now)
+                    continue;
+                uvec4 lo = cache_air_quads.quads[(cells >> 2u) + 2u * at],
+                    hi = cache_air_quads.quads[(cells >> 2u) + 2u * at + 1u];
+                vec3 m0 = uintBitsToFloat(lo.xyz), m1 = vec3(uintBitsToFloat(lo.w), uintBitsToFloat(hi.xy));
+                e0 += w * m0 / (4.0 * 3.14159265);
+                e1 += w * m1 / (2.0 * 3.14159265);
+                // (0 where its entry has no lit samples: w x 0 adds nothing, as the hash's skip)
+                sky += w * max(vec3(unpackHalf2x16(hi.z), unpackHalf2x16(hi.w).x), vec3(0.0));
+                weights += w;
+            }
+            if (cache_air.words[uint(first + own_at.x + side * (own_at.y + side * own_at.z))] == now)
+                coverage += wl;
+            continue;
+        }
+#endif
+        // (the cell holding p's entry: the corner loop's probe of it where it makes one, else its own; -2 not yet)
         int own = -2;
         for (int corner = 0; corner < 8; corner++)
         {
@@ -532,6 +626,57 @@ void cache_add(uint at, float v)
 #endif
 }
 
+// an open-air entry's cell into the clipmap (cache_resolve_main's, after its merges and evictions: the entry as the
+// lookups then read it), where it is in the clipmap and has samples: its words as cache_volume sums them, then its
+// stamp (the clipmap's note, above cache_hash)
+void cache_air_write(int entry)
+{
+    uint place = rcache.words[cache_word(entry, E_PLACE)];
+    if (place == 0u || (place & 7u) != CACHE_VOLUME ||
+        uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
+        return;
+    int level = int(place >> 3) - 512, side;
+    float size = exp2(float(level));
+    // (its cell from its middle, (c + 0.5) 2^level: exact)
+    vec3 middle = vec3(uintBitsToFloat(rcache.words[cache_word(entry, E_MIDDLE)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, E_MIDDLE + 1u)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, E_MIDDLE + 2u)]));
+    int cell = cache_air_cell(ivec3(floor(middle / size)), level, side);
+    if (cell < 0)
+        return;
+    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    vec3 m0, m1 = vec3(0.0);
+    for (int c = 0; c < 3; c++)
+    {
+        uint at = cache_word(entry, E_STATIC + 2u * uint(c)), dt = cache_word(entry, E_DYNAMIC + 2u * uint(c));
+        vec2 a = unpackHalf2x16(rcache.words[at]) + unpackHalf2x16(rcache.words[dt]);
+        vec2 b = unpackHalf2x16(rcache.words[at + 1u]) + unpackHalf2x16(rcache.words[dt + 1u]);
+        m0[c] = a.x;
+        m1 += lum[c] * vec3(a.y, b.x, b.y);
+    }
+    bool lit = uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0;
+    uint data = cache_air_cells() + 8u * uint(cell);
+    for (int k = 0; k < 3; k++)
+    {
+        cache_air.words[data + uint(k)] = floatBitsToUint(m0[k]);
+        cache_air.words[data + 3u + uint(k)] = floatBitsToUint(m1[k]);
+    }
+    cache_air.words[data + 6u] = lit ? rcache.words[cache_word(entry, E_LIT_STATIC)] : 0u;
+    cache_air.words[data + 7u] = lit ? rcache.words[cache_word(entry, E_LIT_STATIC + 1u)] : 0u;
+    cache_air.words[uint(cell)] = cache_air_stamp();
+}
+
+// the clipmap's stamps let go of (CACHE_CLEAR's, a texel a bucket: every CACHE_BUCKETS-th stamp from the bucket's;
+// a new buffer's words are undefined, and the cache cleared starts its clipmap again too). Only where the frame has
+// a clipmap buffer (its stamp not 0: indirect_air's; else binding 6 is the hit table's stand-in)
+void cache_air_clear(uint bucket)
+{
+    if (cache_air_stamp() == 0u)
+        return;
+    for (uint k = bucket; k < cache_air_cells(); k += CACHE_BUCKETS)
+        cache_air.words[k] = 0u;
+}
+
 // an entry found or made for a cell (-1: its bucket is full, marked for the resolve to make room: the key's bit of the
 // bucket's word (its low 5 bits), so the resolve makes room for each key that found none: cache_resolve_main)
 int cache_claim(ivec3 c, int level, uint face)
@@ -575,6 +720,8 @@ void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, 
         if (entry < 0)
             continue;
         vec3 middle = (vec3(c) + 0.5) * size;
+        // (the same value by every writer: its level and face)
+        rcache.words[cache_word(entry, E_PLACE)] = (uint(level + 512) << 3) | face;
         for (int k = 0; k < 3; k++)
         {
             // (the same value by every writer: the cell's middle)

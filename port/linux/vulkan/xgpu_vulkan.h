@@ -1036,6 +1036,12 @@ hit set's binding 2: made of bytes (its contents undefined until the
 cache's first clear), the same one kept where it is that size; 0 lets it
 go. Whether it is had */
 int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
+/* the radiance cache's open-air clipmap's storage buffer
+(xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's cache_air), the hit
+set's binding 6: made of at least bytes (its contents undefined until a
+clear), kept where it is so large; 0 lets it go. Its making's number (a
+buffer made again a new one), 0 where it is not had; its bytes in size */
+uint64_t xgpu_vulkan_rt_cache_air(uint64_t bytes, uint64_t *size);
 /* the light tree's storage buffer (xgpu_vulkan_lt_indirect.c's,
 lt/light_tree.glsl), the hit set's binding 3: made of at least bytes (its
 contents undefined until the tree's build), kept where it is so large; 0
