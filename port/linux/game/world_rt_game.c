@@ -1257,6 +1257,66 @@ short world_rt_source_detail(long definition, long object_index)
 	return detail;
 }
 
+short world_rt_source_details(long definition, short *details, short maximum)
+{
+	struct model const *model = definition_model(definition);
+	short detail, other, region_index, count = 0;
+
+	if (!model || !model->regions.address || !model->geometries.address)
+		return 0;
+	/* (each level and rules' detail that draws other geometry than every
+	one before it: world_rt_source_detail's first of the same) */
+	for (detail = 0; detail < _world_rt_model_detail_levels * (_model_detail_rules_close_up + 1) && count < maximum;
+		detail++)
+	{
+		for (other = 0; other < detail; other++)
+		{
+			for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
+			{
+				struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index,
+					struct model_region);
+
+				if (model_detail_region_geometry(model, region, other) !=
+					model_detail_region_geometry(model, region, detail))
+					break;
+			}
+			if (region_index >= MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT))
+				break;
+		}
+		if (other == detail)
+			details[count++] = detail;
+	}
+	return count;
+}
+
+long world_rt_source_definitions(long *definitions, long maximum)
+{
+	struct tag_iterator iterator;
+	long definition, count = 0;
+
+	tag_iterator_new(&iterator, OBJECT_DEFINITION_TAG);
+	while ((definition = tag_iterator_next(&iterator)) != NONE)
+	{
+		if (definitions && count < maximum)
+			definitions[count] = definition;
+		count++;
+	}
+	return count;
+}
+
+void const *world_rt_source_texture_now(struct world_rt_source_map const *map)
+{
+	struct bitmap_data *bitmap;
+
+	if (map->bitmap == NONE || map->index < 0 || !tag_index_is_group(map->bitmap, BITMAP_GROUP_TAG))
+		return NULL;
+	bitmap = bitmap_group_try_and_get_bitmap(map->bitmap, map->index);
+	if (!bitmap || bitmap->type != _world_rt_bitmap_type_2d)
+		return NULL;
+	/* (read now, waited for: world_rt_source_texture's, blocking) */
+	return _texture_cache_bitmap_get_hardware_format(bitmap, TRUE, TRUE);
+}
+
 static long model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
 	int glows)
 {
