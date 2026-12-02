@@ -84,6 +84,9 @@ next surge, before the spot farthest ahead is taken */
 more than the drop within the reach of it (world units) */
 #define ROYALE_INSERTION_STEADY_DROP 3.0f
 #define ROYALE_INSERTION_STEADY_REACH 4.0f
+/* (Glassed's ride back) a rider still aboard is put out this far past the
+spot (world units) */
+#define ROYALE_INSERTION_RIDE_PAST 1.0f
 
 /* (a ring's redeploy) of count loot spots, each margins ahead of where the
 next surge lands: the first drawn (draws, each 0 to 1, a spot's share) that
@@ -111,6 +114,16 @@ boolean royale_insertion_path_point(struct royale_flight_path const *path, long 
 out): FALSE if it never crosses it */
 boolean royale_insertion_path_window(struct royale_flight_path const *path, struct royale_bounds const *bounds,
 	long *enter_ticks, long *leave_ticks);
+/* (Glassed's ride back) a Pelican's path to a spot: in from the play area's
+side nearest it (enum royale_side, returned), ROYALE_INSERTION_PATH_MARGIN
+outside it, at height, straight over the spot and on until the margin past
+the far side. No draw */
+short royale_insertion_ride_path(struct royale_bounds const *bounds, real height, real speed, real spot_x,
+	real spot_y, struct royale_flight_path *path);
+/* its jump window: from the tick it crosses into the play area to the tick it
+is ROYALE_INSERTION_RIDE_PAST beyond the spot; FALSE if it never crosses */
+boolean royale_insertion_ride_window(struct royale_flight_path const *path, struct royale_bounds const *bounds,
+	real spot_x, real spot_y, long *enter_ticks, long *leave_ticks);
 /* the speed a path flies at: its own, else its length over the crossing time
 within the limits */
 real royale_insertion_path_speed(struct royale_flight_path const *path);

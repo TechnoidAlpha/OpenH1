@@ -10,12 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run
 
 CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'safe', 'ring-spot',
-         'ring-spot-steady', 'spot-steady']
+         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
              'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_safe_area',
              'royale_insertion_redeploy_point', 'royale_insertion_ring_spot', 'royale_insertion_ring_spot_steady',
-             'royale_insertion_spot_steady']
+             'royale_insertion_spot_steady', 'royale_insertion_ride_path', 'royale_insertion_ride_window']
 CONTROLS = [
     # (no margin: the Pelicans start over the island)
     ('line_box2d(cx, cy, dx, dy, bounds, ROYALE_INSERTION_PATH_MARGIN, &t0, &t1)',
@@ -51,6 +51,18 @@ CONTROLS = [
     # (Glassed's redeploy: no ground beside a spot taken for flat ground)
     ('if (!(around[index] >= ground - ROYALE_INSERTION_STEADY_DROP))',
      'if (around[index] > -REAL_MAX && around[index] < ground - ROYALE_INSERTION_STEADY_DROP)', 'spot-steady'),
+    # (Glassed's ride back: in from the farthest side, not the nearest)
+    ('if (edge[index] < edge[side])', 'if (edge[index] > edge[side])', 'ride-path'),
+    # (Glassed's ride back: no margin, the Pelican made over the island)
+    ('path->start.x = bounds->minimum.x - ROYALE_INSERTION_PATH_MARGIN;', 'path->start.x = bounds->minimum.x;',
+     'ride-path'),
+    # (Glassed's ride back: the path through the island's middle, not over the spot)
+    ('\tpath->start.x = path->end.x = x;\n',
+     '\tpath->start.x = path->end.x = 0.5f * (bounds->minimum.x + bounds->maximum.x);\n', 'ride-path'),
+    # (Glassed's ride back: a rider who does nothing put out at the far edge, not over the spot)
+    ('\tif (past < *leave_ticks)\n\t\t*leave_ticks = past;\n', '', 'ride-window'),
+    # (Glassed's ride back: the window open from the path's start, out over the sea)
+    ('\tif (past < *leave_ticks)\n', '\t*enter_ticks = 0;\n\tif (past < *leave_ticks)\n', 'ride-window'),
     # (the jump window past the island's edge)
     ('*leave_ticks = (long)floorf(t1 / per_tick);', '*leave_ticks = (long)floorf(t1 / per_tick) + 10;', 'window'),
 ]

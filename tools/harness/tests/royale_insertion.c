@@ -310,6 +310,86 @@ static void case_spot_steady(void)
 	CHECK(!royale_insertion_spot_steady(10.0f, sea, 4), "%s", "no ground beside it steady");
 }
 
+/* (Glassed's ride back) in from the side nearest the spot, the margin out,
+at the height, straight over the spot and out the far side by the margin;
+every side taken for a spot beside it */
+static void case_ride_path(void)
+{
+	struct royale_bounds bounds = island();
+	real spots[6][2] = { { 0.0f, 85.0f }, { 110.0f, 10.0f }, { 20.0f, -55.0f }, { -75.0f, 30.0f },
+		{ 20.0f, 15.0f }, { 60.0f, 70.0f } };
+	short wanted[6] = { ROYALE_SIDE_NORTH, ROYALE_SIDE_EAST, ROYALE_SIDE_SOUTH, ROYALE_SIDE_WEST, NONE, NONE };
+	int sides = 0;
+	int index;
+
+	for (index = 0; index < 6; index++)
+	{
+		struct royale_flight_path path;
+		real sx = spots[index][0];
+		real sy = spots[index][1];
+		real nearest = MIN(MIN(bounds.maximum.y - sy, sy - bounds.minimum.y),
+			MIN(bounds.maximum.x - sx, sx - bounds.minimum.x));
+		short side = royale_insertion_ride_path(&bounds, 60.0f, 9.0f, sx, sy, &path);
+		real dx = path.end.x - path.start.x;
+		real dy = path.end.y - path.start.y;
+		real length = sqrtf(dx * dx + dy * dy);
+		real cross = fabsf((sx - path.start.x) * dy - (sy - path.start.y) * dx) / length;
+		real along = ((sx - path.start.x) * dx + (sy - path.start.y) * dy) / length;
+
+		CHECK(wanted[index] == NONE || side == wanted[index], "spot %d: in from side %d, not %d", index, side,
+			wanted[index]);
+		sides |= 1 << side;
+		CHECK(path.start.z == 60.0f && path.end.z == 60.0f && path.speed == 9.0f, "spot %d: height or speed", index);
+		CHECK(cross < 1e-3f, "spot %d: passes %f off the spot", index, cross);
+		CHECK(fabsf(along - (nearest + ROYALE_INSERTION_PATH_MARGIN)) < 1e-3f,
+			"spot %d: %f from its start to the spot, not the nearest side's %f and the margin", index, along, nearest);
+		CHECK(!inside2d(&bounds, &path.start, ROYALE_INSERTION_PATH_MARGIN - 0.5f), "spot %d: starts inside", index);
+		CHECK(inside2d(&bounds, &path.start, ROYALE_INSERTION_PATH_MARGIN + 0.01f), "spot %d: starts too far out",
+			index);
+		CHECK(!inside2d(&bounds, &path.end, ROYALE_INSERTION_PATH_MARGIN - 0.5f), "spot %d: ends inside", index);
+		CHECK(along < length - ROYALE_INSERTION_PATH_MARGIN, "spot %d: ends before the far side", index);
+	}
+	CHECK(sides == 15, "not every side taken (%x)", sides);
+}
+
+/* (Glassed's ride back) the window: from the edge in to a little past the
+spot, over the island all the way */
+static void case_ride_window(void)
+{
+	struct royale_bounds bounds = island();
+	real spots[5][2] = { { 0.0f, 85.0f }, { 110.0f, 10.0f }, { 20.0f, -55.0f }, { -75.0f, 30.0f }, { 20.0f, 15.0f } };
+	int index;
+
+	for (index = 0; index < 5; index++)
+	{
+		struct royale_flight_path path;
+		real_point3d position;
+		real_vector3d velocity;
+		real per_tick = 9.0f / TICKS_PER_SECOND;
+		long enter;
+		long leave;
+		long path_enter;
+		long path_leave;
+		real past;
+
+		royale_insertion_ride_path(&bounds, 60.0f, 9.0f, spots[index][0], spots[index][1], &path);
+		CHECK(royale_insertion_ride_window(&path, &bounds, spots[index][0], spots[index][1], &enter, &leave),
+			"spot %d: no window", index);
+		royale_insertion_path_window(&path, &bounds, &path_enter, &path_leave);
+		CHECK(enter == path_enter && enter > 0, "spot %d: opens at %ld, not at the edge %ld", index, enter, path_enter);
+		royale_insertion_path_point(&path, enter, &position, &velocity);
+		CHECK(inside2d(&bounds, &position, 0.01f), "spot %d: outside at the window's start", index);
+		royale_insertion_path_point(&path, enter - 2, &position, &velocity);
+		CHECK(!inside2d(&bounds, &position, 0.0f), "spot %d: inside before the window", index);
+		royale_insertion_path_point(&path, leave, &position, &velocity);
+		CHECK(inside2d(&bounds, &position, 0.01f), "spot %d: outside at the window's end", index);
+		past = (position.x - spots[index][0]) * velocity.i / per_tick + (position.y - spots[index][1]) * velocity.j / per_tick;
+		CHECK(past >= ROYALE_INSERTION_RIDE_PAST - per_tick - 1e-3f && past <= ROYALE_INSERTION_RIDE_PAST + 1e-3f,
+			"spot %d: closes %f past the spot", index, past);
+		CHECK(leave <= path_leave, "spot %d: closes past the island", index);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -325,6 +405,8 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "ring-spot")) case_ring_spot();
 	else if (!strcmp(name, "ring-spot-steady")) case_ring_spot_steady();
 	else if (!strcmp(name, "spot-steady")) case_spot_steady();
+	else if (!strcmp(name, "ride-path")) case_ride_path();
+	else if (!strcmp(name, "ride-window")) case_ride_window();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);

@@ -289,6 +289,71 @@ boolean royale_insertion_path_window(struct royale_flight_path const *path, stru
 	return *leave_ticks >= *enter_ticks;
 }
 
+short royale_insertion_ride_path(struct royale_bounds const *bounds, real height, real speed, real spot_x,
+	real spot_y, struct royale_flight_path *path)
+{
+	real x = PIN(spot_x, bounds->minimum.x, bounds->maximum.x);
+	real y = PIN(spot_y, bounds->minimum.y, bounds->maximum.y);
+	real edge[NUMBER_OF_ROYALE_SIDES];
+	short side = ROYALE_SIDE_NORTH;
+	short index;
+
+	edge[ROYALE_SIDE_NORTH] = bounds->maximum.y - y;
+	edge[ROYALE_SIDE_EAST] = bounds->maximum.x - x;
+	edge[ROYALE_SIDE_SOUTH] = y - bounds->minimum.y;
+	edge[ROYALE_SIDE_WEST] = x - bounds->minimum.x;
+	for (index = 1; index < NUMBER_OF_ROYALE_SIDES; index++)
+	{
+		if (edge[index] < edge[side])
+			side = index;
+	}
+	/* (in square to its side, over the spot, out the far side) */
+	path->start.x = path->end.x = x;
+	path->start.y = path->end.y = y;
+	switch (side)
+	{
+	case ROYALE_SIDE_NORTH:
+		path->start.y = bounds->maximum.y + ROYALE_INSERTION_PATH_MARGIN;
+		path->end.y = bounds->minimum.y - ROYALE_INSERTION_PATH_MARGIN;
+		break;
+	case ROYALE_SIDE_EAST:
+		path->start.x = bounds->maximum.x + ROYALE_INSERTION_PATH_MARGIN;
+		path->end.x = bounds->minimum.x - ROYALE_INSERTION_PATH_MARGIN;
+		break;
+	case ROYALE_SIDE_SOUTH:
+		path->start.y = bounds->minimum.y - ROYALE_INSERTION_PATH_MARGIN;
+		path->end.y = bounds->maximum.y + ROYALE_INSERTION_PATH_MARGIN;
+		break;
+	default:
+		path->start.x = bounds->minimum.x - ROYALE_INSERTION_PATH_MARGIN;
+		path->end.x = bounds->maximum.x + ROYALE_INSERTION_PATH_MARGIN;
+		break;
+	}
+	path->start.z = height;
+	path->end.z = height;
+	path->speed = speed;
+	return side;
+}
+
+boolean royale_insertion_ride_window(struct royale_flight_path const *path, struct royale_bounds const *bounds,
+	real spot_x, real spot_y, long *enter_ticks, long *leave_ticks)
+{
+	real_vector3d direction;
+	real per_tick = royale_insertion_path_speed(path) / (real)TICKS_PER_SECOND;
+	real along;
+	long past;
+
+	path_length(path, &direction);
+	if (!royale_insertion_path_window(path, bounds, enter_ticks, leave_ticks))
+		return FALSE;
+	/* (the spot's place along the path, and a little beyond it) */
+	along = (spot_x - path->start.x) * direction.i + (spot_y - path->start.y) * direction.j;
+	past = (long)floorf((along + ROYALE_INSERTION_RIDE_PAST) / per_tick);
+	if (past < *leave_ticks)
+		*leave_ticks = past;
+	return *leave_ticks >= *enter_ticks;
+}
+
 void royale_insertion_air_control(real_vector3d *velocity, real throttle_forward, real throttle_left,
 	real_vector3d const *facing)
 {
