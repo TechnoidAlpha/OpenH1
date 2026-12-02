@@ -1350,7 +1350,7 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 	struct xgpu_vulkan_image *destination, const int32_t destination_rectangle[4], const float jitter[2], int reset)
 {
 	const struct xgpu_vulkan_dlss_lt_frame *pass = &dlss.lt_frame;
-	const struct xgpu_vulkan_image_description *size, *target;
+	const struct xgpu_vulkan_image_description *size, *target, *into;
 	struct dlss_lt_context *context;
 	struct xgpu_vulkan_image *read[6], *written[1];
 	VkDescriptorImageInfo images[LT_PACK_BINDINGS];
@@ -1362,7 +1362,7 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 	float axes[3][3], half[2], off[2];
 	uint32_t render[2], output[2], index;
 	int32_t whole[4];
-	int ok = 1, remake, reads = 0;
+	int ok = 1, remake, reads = 0, direct;
 
 	if (!dlss.lt_pending || !color || !destination)
 		return 0;
@@ -1396,6 +1396,20 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 	render[1] = (uint32_t)(source[3] - source[1]);
 	output[0] = (uint32_t)(destination_rectangle[2] - destination_rectangle[0]);
 	output[1] = (uint32_t)(destination_rectangle[3] - destination_rectangle[1]);
+	/* (the output written straight into the destination, no blit, where it
+	can be the feature's output as it is: another image than the lit
+	picture (the feature reads that while it writes), RGBA16F (the
+	output's own format: the blit converted nothing), a storage image of
+	one sample and one layer (the feature writes it from a kernel; the
+	RGBA16F targets are where the device draws them interlocked,
+	xgpu_vulkan_image_create), and the rectangle the whole of it (the
+	module's frame gives no output corner). The blit was 1:1 and nearest,
+	every texel copied as it is, so the destination's texels are the same) */
+	into = xgpu_vulkan_image_description(destination);
+	direct = destination != color && xgpu_vulkan_image_format(destination) == VK_FORMAT_R16G16B16A16_SFLOAT &&
+		xgpu_vulkan_image_storage(destination) && into->samples <= 1 && into->type == XGPU_VULKAN_IMAGE_2D &&
+		into->levels <= 1 && destination_rectangle[0] == 0 && destination_rectangle[1] == 0 &&
+		output[0] == into->width && output[1] == into->height;
 	garbage_collect(0);
 	context = lt_context_for(window, source);
 	remake = !context->feature || context->render[0] != render[0] || context->render[1] != render[1] ||
@@ -1530,7 +1544,7 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 		frame.diffuse_albedo = lt_image_of(&context->diffuse_albedo);
 		frame.specular_albedo = lt_image_of(&context->specular_albedo);
 		frame.specular_hit_distance = lt_image_of(&context->hit_distance);
-		frame.output = lt_image_of(&context->output_image);
+		frame.output = direct ? image_of(destination, VK_IMAGE_ASPECT_COLOR_BIT) : lt_image_of(&context->output_image);
 		frame.corner[0] = (uint32_t)source[0];
 		frame.corner[1] = (uint32_t)source[1];
 		memcpy(frame.render, render, sizeof(render));
@@ -1541,7 +1555,12 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 		frame.reset = reset || pass->reset || context->fresh;
 		ok = dlss.calls->rr_evaluate(commands, context->feature, &frame);
 		context->fresh = 0;
-		if (ok)
+		/* (written in place: xgpu_vulkan_outside_end's barrier orders it
+		before what reads the destination next; only a refused frame
+		fails, never a frame written in place) */
+		if (!ok)
+			xgpu_vulkan_fail("DLSS Ray Reconstruction: a frame not recorded");
+		else if (!direct)
 		{
 			rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -1551,18 +1570,18 @@ int xgpu_vulkan_dlss_lt_reconstruct(int window, struct xgpu_vulkan_image *color,
 			blit(commands, context->output_image.image, whole, xgpu_vulkan_image_handle(destination),
 				destination_rectangle, VK_FILTER_NEAREST);
 		}
-		else
-			xgpu_vulkan_fail("DLSS Ray Reconstruction: a frame not recorded");
 	}
 	xgpu_vulkan_outside_end(commands);
 	xgpu_vulkan_pass_owner(NULL);
-	if (ok && !dlss.lt_said)
+	if (ok && dlss.lt_said != 1 + direct)
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: DLSS Ray Reconstruction: the ray-traced lighting's picture reconstructed "
 			"(%ux%u to %ux%u; the material pass's albedos, C1's normals and roughness, the reflections' hit "
-			"distance %s)", render[0], render[1], output[0], output[1], pass->specular ? "traced" :
-			"none: the environment's");
-		dlss.lt_said = 1;
+			"distance %s; %s)", render[0], render[1], output[0], output[1], pass->specular ? "traced" :
+			"none: the environment's", direct ? "written into its destination" :
+			destination == color ? "blitted: its destination the lit picture it reads" :
+			"blitted: its destination not a whole RGBA16F storage image");
+		dlss.lt_said = 1 + direct;
 	}
 	return ok;
 }

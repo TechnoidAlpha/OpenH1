@@ -2222,6 +2222,8 @@ static struct
 	unsigned long draws, immediate_draws, clears, presents;
 	unsigned long skipped_no_program, skipped_no_target, skipped_link;
 	unsigned long target_changes;
+	/* the structure's draws the compose lights, not sent (compose_left_out) */
+	unsigned long compose_left_out;
 	/* vertex and index bytes drawn from the mirror, and streamed */
 	unsigned long mirrored_bytes, streamed_bytes;
 } stats;
@@ -7248,6 +7250,55 @@ was last prepared */
 static BOOL draw_state_kept_asked;
 static unsigned long prepare_draw_count;
 static unsigned long plain_prepared_count = ~0UL;
+
+/* ---------- the structure's passes the ray-traced lighting's compose lights
+
+With the light pass on, the backend lights the window's structure once (its
+material pass and compose, xgpu_vulkan_stream.c's material.owned and
+compose_skips) and leaves out every draw of the structure's passes whose
+light that applies (the draw uniforms' material[1], XGPU_WORLD_RT_PASS_*:
+the lightmaps, diffuse textures, dynamic lights, specular lightmaps,
+reflections' masks and reflections), and in the pre-pass's walk the
+lightmap draws whose material draw is drawn in their place (their twins,
+never played again as the surfaces'). Those draws are not prepared or sent
+at all: the game's draws would come to the backend only to be dropped. A
+draw left out changes nothing a later draw is drawn with: its state is the
+device's and is prepared at the next draw sent (prepare_draw), as it would
+have been; the target it would have drawn into is still counted as drawn
+into (bind_targets: a later copy of it made again). The compose's own
+rules (xgpu_backend_compose_leaves_out) are the encoder's, as the backend
+applies them. HALO_LT_SEND_COMPOSED=1 sends them all the same (as before). */
+static BOOL compose_left_out(void)
+{
+	static int send = -1;
+	struct render_target_entry *color;
+	int pass = (int)(draw_material[1] + 0.5f), tagged = draw_material[0] >= 0.5f;
+	BOOL out;
+
+	if (pass < (int)XGPU_WORLD_RT_PASS_LIGHTMAP || pass > (int)XGPU_WORLD_RT_PASS_REFLECTION || !device.gl_ready ||
+		preparation.active || journal_recording || journal_playing || xgpu_manifest_recording() ||
+		device.immediate_active)
+		return FALSE;
+	if (send < 0)
+		send = getenv("HALO_LT_SEND_COMPOSED") && atoi(getenv("HALO_LT_SEND_COMPOSED")) == 1;
+	if (send)
+		return FALSE;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return FALSE;
+	/* (the pre-pass's walk: a tagged lightmap draw, MATERIAL_KIND_LIGHTMAP;
+	after it: any of the passes) */
+	out = world_ao.prepass ? tagged && (int)(draw_material[2] + 0.5f) == 3 &&
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number);
+	if (!out)
+		return FALSE;
+	color->last_rendered = device.frame + 1;
+	color->target.written = ++render_target_write_serial;
+	plain_prepared_count = ~0UL;
+	stats.compose_left_out++;
+	return TRUE;
+}
 static BOOL plain_drawing;
 
 void d3d8_draw_state_kept(int kept)
@@ -8843,7 +8894,7 @@ void WINAPI D3DDevice_SetIndices(D3DIndexBuffer *index_data, UINT base_vertex_in
 
 void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_vertex, UINT vertex_count)
 {
-	if (!vertex_count || !prepare_draw(FALSE, primitive_type))
+	if (!vertex_count || compose_left_out() || !prepare_draw(FALSE, primitive_type))
 		return;
 	trace_draw("draw", primitive_type, vertex_count, NULL);
 	setup_streams(start_vertex, vertex_count);
@@ -9057,6 +9108,8 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 	WORD *reached, *unreached;
 	unsigned long reached_count, unreached_count;
 
+	if (vertex_count && index_data && compose_left_out())
+		return;
 	if (!inputs.lights_environment || !vertex_count || !index_data || dynamic_lights.reach_count < 0 ||
 		!lights_reach_parted())
 	{
@@ -9530,6 +9583,24 @@ int halo_world_ao_prepass_found(void)
 	return device.render_target == &device.back_buffer && device.depth_stencil == &device.depth_buffer;
 }
 
+/* the pre-pass's structure lit by the compose (compose_left_out): the light
+pass on, as the backend has it (xgpu_vulkan_lt_mode: HALO_LT_E1, or the
+game's light lists), its material draws in the twins' place (the backend's
+material_replacing: not HALO_LT_MATERIAL_CHECK=1), the lists sent as the
+pass says (no HALO_LT_LIGHTS) */
+static BOOL compose_lights(void)
+{
+	static int asked = -1;
+
+	if (asked < 0)
+	{
+		const char *check = getenv("HALO_LT_MATERIAL_CHECK"), *lights = getenv("HALO_LT_LIGHTS");
+
+		asked = (check && atoi(check) == 1) || (lights && *lights);
+	}
+	return !asked && xgpu_backend_capabilities.ray_queries && lt_lights_pass_on();
+}
+
 int halo_world_ao_prepass_begin(void)
 {
 	struct render_target_entry *target;
@@ -9538,6 +9609,8 @@ int halo_world_ao_prepass_begin(void)
 		device.depth_stencil != &device.depth_buffer || !(target = render_target_get(&device.back_buffer)))
 		return FALSE;
 	world_ao.prepass = world_ao.sampled = TRUE;
+	/* (whether the compose lights it: compose_left_out) */
+	xgpu_backend_compose_lit(compose_lights());
 	/* (the window's surfaces walked once, played twice; with
 	HALO_WORLD_AO_NO_REPLAY=1, for measuring, walked twice as before) */
 	{
@@ -10801,9 +10874,10 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	if (debug_settings.statistics && device.frame % 60 == 0)
 	{
 		platform_log("frame %lu: %lu draws, %lu immediate, %lu clears, %lu target changes; skipped %lu no program, %lu no target, %lu link; "
-			"%lu KB mirrored, %lu KB streamed",
+			"%lu composed not sent; %lu KB mirrored, %lu KB streamed",
 			device.frame, stats.draws / stats.presents, stats.immediate_draws / stats.presents, stats.clears / stats.presents,
 			stats.target_changes / stats.presents, stats.skipped_no_program, stats.skipped_no_target, stats.skipped_link,
+			stats.compose_left_out / stats.presents,
 			stats.mirrored_bytes / stats.presents / 1024, stats.streamed_bytes / stats.presents / 1024);
 		memset(&stats, 0, sizeof(stats));
 	}

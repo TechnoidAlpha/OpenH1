@@ -299,6 +299,13 @@ static struct
 	/* the means in turn (this frame's, the last), the last frame's inputs,
 	the dump's halves */
 	struct xgpu_vulkan_image *means[2], *previous, *dump;
+	/* the last frame's inputs are the stream's inputs image itself, kept
+	rather than copied (xgpu_vulkan_lt_inputs_next): from the pass's end
+	until the pre-pass's next BEGIN, previous is that image, still the
+	stream's, and spare the one previous was, ours, which the stream then
+	takes to draw the next frame's inputs into, previous ours from then on
+	(NULL: none handed over, previous ours) */
+	struct xgpu_vulkan_image *spare;
 	/* the pre-pass's twins' guides (xgpu_vulkan_stream.c; xgpu_spirv.h's C1) */
 	struct xgpu_vulkan_image *guides;
 	int current, previous_valid;
@@ -654,6 +661,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
 		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */
 		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
+		/* (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*) */
+		{ "instances.comp", lt_instances_spirv, sizeof(lt_instances_spirv) / sizeof(uint32_t) },
 		/* (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make) */
 		{ "emitters.comp", lt_emitters_spirv, sizeof(lt_emitters_spirv) / sizeof(uint32_t) },
 	};
@@ -728,6 +737,25 @@ static void lt_work_turn(void)
 	memcpy(lt_work_last, lt_work_now, lt_work_used < sizeof(lt_work_now) ? lt_work_used : sizeof(lt_work_now) - 1);
 	lt_work_last[lt_work_used < sizeof(lt_work_now) ? lt_work_used : sizeof(lt_work_now) - 1] = 0;
 	lt_work_used = 0;
+}
+
+/* the image the pre-pass draws this frame's inputs into, given the one it
+drew the last frame's into (inputs): the light pass kept that one as its
+previous (the pass's end, xgpu_vulkan_lt_draw), so the stream takes the
+image previous was, ours until now, and previous is ours from now (the
+stream's own inputs where none was handed over). Called at the pre-pass's
+BEGIN, after the last frame's inputs are read for the last time (the
+decals' compose again) and before the checkpoint's service, which then
+saves and puts back a previous that is ours */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_inputs_next(struct xgpu_vulkan_image *inputs)
+{
+	struct xgpu_vulkan_image *next;
+
+	if (!lt.spare || lt.previous != inputs)
+		return inputs;
+	next = lt.spare;
+	lt.spare = NULL;
+	return next;
 }
 
 /* (read between frames, the replay's frames played: the last one's own) */
@@ -809,6 +837,13 @@ static void lt_restart(void)
 	xgpu_vulkan_rt_bounce_set(NULL);
 	lt.bound = NULL;
 	xgpu_vulkan_lt_table_set(NULL);
+	/* (previous, where it is the stream's inputs still, left to the stream:
+	ours the spare, let go; xgpu_vulkan_lt_inputs_next) */
+	if (lt.spare)
+	{
+		lt.previous = NULL;
+		lt.spare = lt_image_free(lt.spare);
+	}
 	for (index = 0; index < sizeof(images) / sizeof(images[0]); index++)
 		*images[index] = lt_image_free(*images[index]);
 	lt.previous_valid = 0;
@@ -3799,6 +3834,15 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return 1;
 	lt_state_log("before", inputs);
+	/* (previous the stream's still: the pre-pass's BEGIN takes the spare
+	before every pass (xgpu_vulkan_lt_inputs_next), so never; were it not
+	taken, the stream's left to it and ours made again, no history) */
+	if (lt.spare)
+	{
+		lt.previous = lt.spare;
+		lt.spare = NULL;
+		lt.previous_valid = 0;
+	}
 	lt.means[0] = lt_image_with(lt.means[0], XGPU_VULKAN_FORMAT_RGBA32F, size->width, size->height, lt_wave_usage());
 	lt.means[1] = lt_image_with(lt.means[1], XGPU_VULKAN_FORMAT_RGBA32F, size->width, size->height, lt_wave_usage());
 	if (!lt.previous || xgpu_vulkan_image_description(lt.previous)->width != size->width ||
@@ -4129,8 +4173,23 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	read, and its raw texels for the replay's view) */
 	if (lt.guide_view >= 0 && lt.final)
 		lt_guide_view(rectangle, pass, &params, inputs);
-	/* (this frame's inputs kept for the next's reprojection) */
-	xgpu_vulkan_image_copy(inputs, 0, 0, lt.previous, 0, 0);
+	/* (this frame's inputs kept for the next's reprojection: the image
+	itself, no copy. previous is the stream's inputs from now, the same
+	texels a copy would have (nothing writes the inputs between the pass
+	and the pre-pass's next BEGIN: the pre-pass alone draws them, and the
+	compose, the decals and the glass read them); the image previous was,
+	the same size and format (made for these inputs above), the spare the
+	stream draws the next frame's inputs into, every texel cleared first
+	(stream_world_ao_prepass): xgpu_vulkan_lt_inputs_next. Lit at a
+	reduced scale (our denoiser's, lt_scaled), the inputs are our own
+	low_inputs, which the upsample reads after this: copied, as before) */
+	if (inputs == lt.low_inputs)
+		xgpu_vulkan_image_copy(inputs, 0, 0, lt.previous, 0, 0);
+	else if (lt.previous != inputs)
+	{
+		lt.spare = lt.previous;
+		lt.previous = inputs;
+	}
 	lt.previous_valid = 1;
 	xgpu_vulkan_pass_owner(NULL);
 	{
