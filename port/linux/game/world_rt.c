@@ -2150,8 +2150,9 @@ static void world_rt_preload(void)
 				made++;
 		}
 	}
-	platform_log("world ao: the ray-traced scene's object types made as the map loads: %ld of %ld definitions' details "
-		"(%ld triangles counted, %ld materials and %ld textures new), %.0f ms", made, entries, triangles,
+	platform_log("world ao: the ray-traced scene's object types made as the map loads: %ld definitions' details, %ld "
+		"of them with meshes as drawn (%ld triangles counted, %ld materials and %ld textures new), %.0f ms", made, entries,
+		triangles,
 		counted.key_count, counted.map_count + counted.image_count,
 		(double)(platform_shared_clock_microseconds() - started) / 1000.0);
 done:
