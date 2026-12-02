@@ -137,6 +137,13 @@ void vehicle_hijack_filter_action(long player_index, struct player_action *actio
 /* whether a unit's controls are held (a jacker's leap, a thrown rider in
 the air): player_control.c's sub-steps leave them */
 boolean vehicle_hijack_unit_held(long unit_index);
+/* whether a unit is a jacker the hijack carries (its vault's arc, held
+beside the seat or on the Scorpion's top until the sequence ends), by that
+vehicle's hijack (NONE: any vehicle's). The arc is placed, not fallen or
+run into: bipeds.c's falling damage and physics.c's vehicle collision
+leave such a unit be (its arc's steps, steeper than the level's gravity,
+read as a fall of some twenty units or as being run over) */
+boolean vehicle_hijack_unit_carried(long unit_index, long vehicle_index);
 /* whether the vehicle's rider in that seat passes on no controls (a seat
 being hijacked: units.c's unit_update) */
 boolean vehicle_hijack_seat_held(long vehicle_index, long rider_index);
