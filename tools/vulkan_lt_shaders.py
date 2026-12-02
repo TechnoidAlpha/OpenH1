@@ -85,6 +85,10 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the level's light sources' reservoirs alone; the main draw with RIS: lt/di.glsl's LT_DI_LEVEL, LT_DI_RIS)
            ("lt_e1_di_reservoir_level_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL"]),
            ("lt_e1_di_ris_spirv", "e1.frag", ["LT_DI", "LT_DI_RIS"]),
+           # (the reservoirs' draws launched as raygen kernels where the device has them: lt/di.glsl's LT_DI_LAUNCH,
+           # xgpu_vulkan_lt.c's lt_reservoir_draw)
+           ("lt_e1_di_reservoir_raygen_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LAUNCH"]),
+           ("lt_e1_di_reservoir_level_raygen_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_LAUNCH"]),
            # (its main draw as two raygen kernels where the device has them, the shading and its rays: lt/di.glsl's
            # LT_DI_SHADE, LT_DI_TRACE, xgpu_vulkan_lt.c's lt_di_wave)
            ("lt_e1_di_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE"]),
@@ -125,8 +129,9 @@ def kernel_name(source: str, defines=()) -> str:
             if define in defines:
                 return source.replace(".frag", f"_di_{define[6:].lower()}.rgen")
         if "LT_DI_RESERVOIR" in defines:
-            return source.replace(".frag", "_di_reservoir_level.frag" if "LT_DI_LEVEL" in defines else
-                                  "_di_reservoir.frag")
+            stage = ".rgen" if "LT_DI_LAUNCH" in defines else ".frag"
+            return source.replace(".frag", ("_di_reservoir_level" if "LT_DI_LEVEL" in defines else "_di_reservoir") +
+                                  stage)
         return source.replace(".frag", "_di_ris.frag" if "LT_DI_RIS" in defines else "_di.frag")
     if "MODEL" in defines:
         return source.replace(".frag", "_model.frag")
@@ -145,7 +150,7 @@ def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
         # (a raygen kernel from a .frag source: its stage named, lt/indirect.glsl's LT_RAYGEN)
-        stage = ["-S", "rgen"] if {"LT_RAYGEN", "LT_DI_SHADE", "LT_DI_TRACE"} & set(defines) else []
+        stage = ["-S", "rgen"] if {"LT_RAYGEN", "LT_DI_SHADE", "LT_DI_TRACE", "LT_DI_LAUNCH"} & set(defines) else []
         made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
                                "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)

@@ -1681,8 +1681,8 @@ void main()
         imageStore(wave_out[1], pixel, guide_direct);
 }
 #else
-#ifdef LT_DI_SHADE
-// (the shading kernel's: main below calls it at its launch's pixel)
+#if defined(LT_DI_SHADE) || defined(LT_DI_LAUNCH)
+// (the shading kernel's and the launched reservoirs': main below calls it at its launch's pixel)
 void di_main(ivec2 pixel)
 {
 #else
@@ -1860,6 +1860,19 @@ void main()
         imageStore(wave_out[1], pixel, guide_specular_albedo);
         imageStore(wave_out[2], pixel, guide_emission);
     }
+}
+#endif
+#ifdef LT_DI_LAUNCH
+// LT_DI_LAUNCH (with LT_DI_RESERVOIR: tools/vulkan_lt_shaders.py's e1_di_reservoir*.rgen): the reservoirs' draw as a
+// ray-tracing pipeline's raygen kernel (xgpu_vulkan_lt.c's lt_reservoir_draw), a launch's thread a texel of the
+// draw's: the same main, its reservoir stored where the draw's target is (set 5's first output). The same code runs
+// faster launched than drawn on a 4090 (~/dev/rt2-nsight-findings.md, "the compiler cliff")
+void main()
+{
+    ivec2 pixel = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    result = vec4(0.0);
+    di_main(pixel);
+    imageStore(wave_out[0], pixel, result);
 }
 #endif
 #endif

@@ -27,8 +27,8 @@
 #endif
 #endif
 // (the unified direct light's main draw as two raygen kernels, its shading and its rays: lt/di.glsl's LT_DI_SHADE and
-// LT_DI_TRACE)
-#if defined(LT_DI_SHADE) || defined(LT_DI_TRACE)
+// LT_DI_TRACE; its reservoirs' draws launched as raygen kernels: LT_DI_LAUNCH)
+#if defined(LT_DI_SHADE) || defined(LT_DI_TRACE) || defined(LT_DI_LAUNCH)
 #define LT_DI_WAVE
 #extension GL_EXT_ray_tracing : require
 #endif
