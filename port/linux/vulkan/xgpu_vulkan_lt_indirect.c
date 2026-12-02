@@ -1182,11 +1182,12 @@ animated values are the ones it was made from (lt/light_tree.glsl's
 tree_still, against TREE_KEEP's copy) keeps what it holds: the same
 evaluation of the same inputs, the same bits. Every leaf is made again
 (TREE_ALL) with a new list, buffer, kernels or textures, or after a making
-whose draws were not all drawn; an object's material's leaves every frame.
-The alias table (TREE_SCAN, TREE_SPLIT, TREE_ALIAS) is made again whenever any leaf
-may have changed, and nothing at all where no input did
-(xgpu_vulkan_rt_emitters_still: no object in the list, no material's
-animated values changed) */
+whose draws were not all drawn; an object's material's leaves each frame
+the tree is made. The alias table (TREE_SCAN, TREE_SPLIT, TREE_ALIAS) is made
+again whenever any leaf may have changed, and nothing at all where no input
+did (xgpu_vulkan_rt_emitters_still: no material's animated values changed,
+and the list's objects' entries as they were: each slot's instance unmoved,
+none skinned, its glows and the instances' colours not given again, #1699) */
 static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	const float parameters[4][4])
 {

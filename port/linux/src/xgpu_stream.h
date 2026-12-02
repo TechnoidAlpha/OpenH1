@@ -1663,6 +1663,13 @@ enum
 	XGPU_LT_LIGHT_REAL_SKY = 1 << 15,
 	XGPU_LT_LIGHT_SKY_DOME = 1 << 16,
 	XGPU_LT_LIGHT_EMITTER_SOLVED = 1 << 17,
+	/* (#1699) it can never change its power, colour or place, from its
+	tags: a sun, the sky's dome, a level light source's triangle, a game
+	light attached with no function or change colour to an object that
+	never moves, a fixture's light on one (lt_lights.c's lt_light_still). A
+	hint: the backend demotes a light it sees change, for the map
+	(lt/scene_records.glsl's SCENE_LIGHT_STILL_FLAG, the same bit) */
+	XGPU_LT_LIGHT_STILL = 1 << 18,
 };
 enum
 {
@@ -1997,6 +2004,26 @@ instance's additive material's draw as its object's draw sets it now, the
 light tree's evaluation of that glow's emission (lt/light_tree.glsl's
 tree_glow), sent as they change; a GLOW instance with none lights nothing */
 #define XGPU_WORLD_AO_MESH_GLOWS 10u
+/* (_INSTANCE_FACTS, id 0; with the ray-traced lighting, #1699) facts of
+the next WORLD_AO_INSTANCES' instances, sent just before it (and only
+with a whole list: moves keep them), two words an instance in its order
+(count of instances, at most XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM): its
+object's datum handle (0xFFFFFFFF the structure, a first-person model) and
+its facts (XGPU_WORLD_RT_FACT_*). A list with no facts just before it, or
+of another count, has none (nothing known). (_TEXTURE_FACTS, id 0) two
+words a texture slot (count of them, at most XGPU_WORLD_RT_TEXTURES): the
+slot, and a lightmap page's size from its bitmap tag (width | height << 16),
+sent once a map as its material is made: with the pass on its texels are
+never loaded, so no header gives it (lt/scene_records.glsl's SCENE_TEXTURE) */
+#define XGPU_WORLD_AO_MESH_INSTANCE_FACTS 11u
+#define XGPU_WORLD_AO_MESH_TEXTURE_FACTS 12u
+/* (an instance's: its nodes can never move, from its tags: the structure,
+or scenery, sound scenery or a light fixture attached to nothing, with no
+animation graph, in no device group, not named by the scripts
+(port/linux/game/world_rt_game.c's world_rt_source_still). A hint: the
+backend demotes what it sees move, lt/scene_records.glsl's
+SCENE_INSTANCE_STILL_BIT) */
+#define XGPU_WORLD_RT_FACT_STILL 1u
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,

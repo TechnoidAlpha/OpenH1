@@ -46,8 +46,9 @@
 // words 0-11: its object-to-world transform this frame, row-major 3x4, as given (bindless lane: the bounce's
 // reorder carries an instance id instead of to_world)
 #define SCENE_INSTANCE_TRANSFORM 0u
-// word 12: its object's stable id: the game's datum handle (index | salt << 16) of its top parent, 0xFFFFFFFF the
-// structure or none (engine-still lane; the instance's custom index stays the owner, index + 1)
+// word 12: its object's stable id: the game's datum handle (index | salt << 16) of the object it was made for (a held
+// weapon's its own), 0xFFFFFFFF the structure, a first-person model, or not known (engine-still lane; the instance's
+// custom index stays the owner, index + 1)
 #define SCENE_INSTANCE_OBJECT 12u
 // word 13: its flags (SCENE_INSTANCE_*_BIT)
 #define SCENE_INSTANCE_FLAGS 13u
@@ -62,7 +63,8 @@
 // no animation graph, not named by the scripts, attached to nothing, in no device group. A hint: an instance seen to
 // move is demoted (DEMOTED) for the rest of the map, so a wrong class costs speed, never a wrong picture
 #define SCENE_INSTANCE_STILL_BIT 1u
-// (engine-still) its transform differs from the last frame's given one, or it is new to the list this frame
+// (engine-still) moved or new to the list in the change record the build of this copy saw (xgpu_vulkan_rt_changes:
+// since the record before, once a submission); a copy is made only as something changed, so read it with the record
 #define SCENE_INSTANCE_MOVED_BIT 2u
 // (engine-still) classed STILL but seen to move: STILL no longer set, sticky for the map
 #define SCENE_INSTANCE_DEMOTED_BIT 4u

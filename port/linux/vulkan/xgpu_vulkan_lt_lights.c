@@ -12,15 +12,28 @@ kind XGPU_LT_LIGHT_EMITTER, a share of them a frame (port/linux/game/
 lt_emitters.c): taken out of the list here and gathered by their set's
 generation into one set, whole once every triangle has come
 (xgpu_vulkan_lt_emitters).
+
+Each window's list is also compared with its last, light by light by id
+(#1699: xgpu_vulkan_lt_light_changes): new, its power or colour changed, its
+place changed; and a light the game classed still (XGPU_LT_LIGHT_STILL, from
+its tags) seen to change is demoted for the map (sticky), so the class is a
+hint that costs speed when wrong, never a wrong picture.
 */
 
 #include "host.h"
 #include "xgpu_stream.h"
 #include "xgpu_vulkan_lt_lights.h"
+#include "lt/scene_records.glsl"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* the most lights demoted a map (a power of two, kept below 3/4 full: past
+it every light is), and the comparison's table of the last list's ids (a
+power of two, at least twice the most lights) */
+#define LT_DEMOTED 2048u
+#define LT_SLOTS 2048u
 
 static struct
 {
@@ -42,6 +55,18 @@ static struct
 	struct xgpu_vulkan_lt_object_lamp lamps[4][XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
 	int lamp_counts[4];
 	unsigned char emitter_had[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
+	/* each window's last list's changes (SCENE_LIGHT_* bits, by the kept
+	lights' order), whether its list made the light sources' set whole
+	again, and the set's number it last saw; the lights demoted from still
+	(their ids, open addressing by id: id[1] 0 empty, which no light's is) */
+	uint32_t changes[4][XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	uint32_t emitters_new[4];
+	int emitter_version_seen[4];
+	uint32_t demoted[LT_DEMOTED][2];
+	uint32_t demoted_count;
+	/* (a window's list before this one, for the comparison) */
+	struct xgpu_stream_lt_light last[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	uint16_t slots[LT_SLOTS];
 } lt_lights;
 
 /* a light source's triangle into the set (a new generation starts it again) */
@@ -84,6 +109,145 @@ static void lt_emitter_take(const struct xgpu_stream_lt_light *light)
 	}
 }
 
+/* ---------- the lights' changes (#1699) */
+
+_Static_assert(SCENE_LIGHT_STILL_FLAG == XGPU_LT_LIGHT_STILL, "lt/scene_records.glsl's light class is the stream's");
+
+static uint32_t lt_id_hash(const uint32_t id[2], uint32_t size)
+{
+	return ((id[0] * 2654435761u) ^ (id[1] * 2246822519u)) & (size - 1u);
+}
+
+static int lt_demoted(const uint32_t id[2])
+{
+	uint32_t at;
+
+	if (lt_lights.demoted_count >= LT_DEMOTED / 4u * 3u)
+		return 1;
+	for (at = lt_id_hash(id, LT_DEMOTED); lt_lights.demoted[at][1]; at = (at + 1u) & (LT_DEMOTED - 1u))
+	{
+		if (lt_lights.demoted[at][0] == id[0] && lt_lights.demoted[at][1] == id[1])
+			return 1;
+	}
+	return 0;
+}
+
+static void lt_demote(const uint32_t id[2])
+{
+	uint32_t at;
+
+	if (!id[1] || lt_demoted(id))
+		return;
+	for (at = lt_id_hash(id, LT_DEMOTED); lt_lights.demoted[at][1]; at = (at + 1u) & (LT_DEMOTED - 1u))
+		;
+	lt_lights.demoted[at][0] = id[0];
+	lt_lights.demoted[at][1] = id[1];
+	lt_lights.demoted_count++;
+}
+
+/* (a power's or colour's words, a place's: the record's members that say
+how much it emits, and where and how it is aimed) */
+static int lt_power_differs(const struct xgpu_stream_lt_light *a, const struct xgpu_stream_lt_light *b)
+{
+	return memcmp(a->power, b->power, sizeof(a->power)) || memcmp(a->color, b->color, sizeof(a->color)) ||
+		a->power_scale != b->power_scale || a->angular_diameter != b->angular_diameter || a->kind != b->kind ||
+		a->gel_slot != b->gel_slot || a->gel_tag != b->gel_tag;
+}
+
+static int lt_place_differs(const struct xgpu_stream_lt_light *a, const struct xgpu_stream_lt_light *b)
+{
+	return memcmp(a->position, b->position, sizeof(a->position)) || memcmp(a->forward, b->forward, sizeof(a->forward)) ||
+		memcmp(a->up, b->up, sizeof(a->up)) || memcmp(a->left, b->left, sizeof(a->left)) ||
+		memcmp(a->emitter, b->emitter, sizeof(a->emitter)) || a->emitter_radius != b->emitter_radius ||
+		a->range != b->range || a->cone_inner != b->cone_inner || a->cone_outer != b->cone_outer ||
+		a->gel_width != b->gel_width;
+}
+
+/* a window's new list (its kept lights, count) against the last (last_count
+of them, in lt_lights.last): each light's SCENE_LIGHT_* bits */
+static void lt_changes_make(int window, int last_count)
+{
+	const struct xgpu_stream_lt_light *now = lt_lights.lights[window];
+	int count = lt_lights.counts[window], index;
+	uint32_t at;
+
+	/* (the last list's ids, each its index plus one) */
+	memset(lt_lights.slots, 0, sizeof(lt_lights.slots));
+	for (index = 0; index < last_count; index++)
+	{
+		for (at = lt_id_hash(lt_lights.last[index].id, LT_SLOTS); lt_lights.slots[at]; at = (at + 1u) & (LT_SLOTS - 1u))
+			;
+		lt_lights.slots[at] = (uint16_t)(index + 1);
+	}
+	for (index = 0; index < count; index++)
+	{
+		const struct xgpu_stream_lt_light *light = &now[index], *was = NULL;
+		uint32_t bits = 0;
+
+		/* (an id the game made for this frame alone matches none) */
+		if (!(light->flags & XGPU_LT_LIGHT_UNSTABLE_ID))
+		{
+			for (at = lt_id_hash(light->id, LT_SLOTS); lt_lights.slots[at]; at = (at + 1u) & (LT_SLOTS - 1u))
+			{
+				const struct xgpu_stream_lt_light *other = &lt_lights.last[lt_lights.slots[at] - 1u];
+
+				if (other->id[0] == light->id[0] && other->id[1] == light->id[1])
+				{
+					was = other;
+					break;
+				}
+			}
+		}
+		if (!was)
+			bits |= SCENE_LIGHT_NEW;
+		else
+		{
+			if (lt_power_differs(light, was))
+				bits |= SCENE_LIGHT_POWER;
+			if (lt_place_differs(light, was))
+				bits |= SCENE_LIGHT_PLACE;
+		}
+		if (light->flags & SCENE_LIGHT_STILL_FLAG)
+		{
+			if (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))
+				lt_demote(light->id);
+			bits |= lt_demoted(light->id) ? SCENE_LIGHT_DEMOTED : SCENE_LIGHT_STILL;
+		}
+		lt_lights.changes[window][index] = bits;
+	}
+	lt_lights.emitters_new[window] = lt_lights.emitter_version != lt_lights.emitter_version_seen[window];
+	lt_lights.emitter_version_seen[window] = lt_lights.emitter_version;
+}
+
+const uint32_t *xgpu_vulkan_lt_light_changes(int window, int *count, uint32_t *frame, uint32_t *emitters_new)
+{
+	*count = 0;
+	if (frame)
+		*frame = 0;
+	if (emitters_new)
+		*emitters_new = 0;
+	if (!lt_lights.on || window < 0 || window > 3)
+		return NULL;
+	*count = lt_lights.counts[window];
+	if (frame)
+		*frame = lt_lights.frames[window];
+	if (emitters_new)
+		*emitters_new = lt_lights.emitters_new[window];
+	return lt_lights.changes[window];
+}
+
+int xgpu_vulkan_lt_light_still(int window, int index)
+{
+	return window >= 0 && window <= 3 && index >= 0 && index < lt_lights.counts[window] &&
+		(lt_lights.changes[window][index] & SCENE_LIGHT_STILL) != 0;
+}
+
+void xgpu_vulkan_lt_lights_forget(void)
+{
+	memset(lt_lights.demoted, 0, sizeof(lt_lights.demoted));
+	lt_lights.demoted_count = 0;
+}
+
 void xgpu_vulkan_lt_lights_receive(void *context, const struct xgpu_stream_lt_lights *record)
 {
 	(void)context;
@@ -120,7 +284,11 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		into their set) */
 		const struct xgpu_stream_lt_light *in = lights;
 		uint32_t index;
-		int kept = 0;
+		int kept = 0, last_count = lt_lights.counts[window];
+
+		/* (the list before, for its changes: lt_changes_make) */
+		if (last_count)
+			memcpy(lt_lights.last, lt_lights.lights[window], (size_t)last_count * sizeof(lt_lights.last[0]));
 
 		int lamps = 0;
 
@@ -149,6 +317,7 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		}
 		lt_lights.counts[window] = kept;
 		lt_lights.lamp_counts[window] = lamps;
+		lt_changes_make(window, last_count);
 	}
 	lt_lights.frames[window] = record->frame;
 	lt_lights.last_window = window;
