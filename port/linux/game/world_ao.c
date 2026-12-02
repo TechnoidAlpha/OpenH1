@@ -655,8 +655,17 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 			memset(world_ao.cascades, 0, sizeof(world_ao.cascades));
 			world_rt_frame(world_ao_scene.frame);
 		}
-		else
+		else if (mode & WORLD_AO_FIELD)
 			world_ao_scene_update(camera_position, world_ao.cascades);
+		/* (the ray-traced lighting on, which traces the occlusion itself:
+		no "world" pass steps through the cascades, so none are kept or
+		uploaded, as with "ray_traced"; their fills were a frame's 1 ms or
+		so for nothing) */
+		else
+		{
+			world_ao_scene_release();
+			memset(world_ao.cascades, 0, sizeof(world_ao.cascades));
+		}
 		/* (display.shadows "ray_traced": the frame's ray-traced scene before
 		the pre-pass's end, where the dynamic lights' shadows are traced:
 		dynamic_lights.c, xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED) */
