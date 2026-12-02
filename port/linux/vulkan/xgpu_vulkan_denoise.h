@@ -99,5 +99,11 @@ unsigned xgpu_vulkan_lt_kernels_generation(void);
 /* the source's name of a kernel xgpu_vulkan_lt_kernel made, NULL where module
 is not one (the pipelines a map's preparation missed, named) */
 const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module);
+/* debug (the replay's rt_frames "work", tools/rt2_reload_check.py): a draw of
+the light pass's, its bounce's or its compose's noted into the frame's list
+(its kernel, target format, rectangle and control words), which says what
+work the frame asked of the GPU */
+void xgpu_vulkan_lt_work_note(const struct xgpu_vulkan_pipeline_description *pipeline, const int32_t rectangle[4],
+	const int32_t control[4]);
 
 #endif

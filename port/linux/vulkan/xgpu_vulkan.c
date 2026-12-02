@@ -4825,6 +4825,27 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 	}
 	if (image == vk.chain_color || image == vk.chain_depth)
 		aside_break();
+	/* (the occlusion's sets never name it again: an image let go of while
+	one of them still named it was read through, and had its views made in,
+	after it was freed, and a new image made at its address was taken for
+	it; a reload's or a checkpoint's images, xgpu_vulkan_lt.c) */
+	if (vk.rt_bounce == image || vk.lt_table == image || vk.lt_grid == image || vk.lt_glass == image ||
+		vk.lt_sky == image || vk.light_shadows == image)
+	{
+		if (vk.rt_bounce == image)
+			vk.rt_bounce = NULL;
+		if (vk.lt_table == image)
+			vk.lt_table = NULL;
+		if (vk.lt_grid == image)
+			vk.lt_grid = NULL;
+		if (vk.lt_glass == image)
+			vk.lt_glass = NULL;
+		if (vk.lt_sky == image)
+			vk.lt_sky = NULL;
+		if (vk.light_shadows == image)
+			vk.light_shadows = NULL;
+		xgpu_vulkan_world_ao_touch();
+	}
 	/* (with discards: the submission's passes keep their views, which are
 	freed after it, and store what they drew as before) */
 	for (index = 0; index < vk.segment_count; index++)
@@ -6851,11 +6872,18 @@ static int pipeline_frames_fixed(void)
 	return fixed;
 }
 
+static int pipelines_waited;
+
+void xgpu_vulkan_pipelines_waited(int waited)
+{
+	pipelines_waited = waited;
+}
+
 VkPipeline xgpu_vulkan_pipeline_ready(const struct xgpu_vulkan_pipeline_description *description)
 {
 	struct pipeline_entry *entry;
 
-	if (pipeline_frames_fixed())
+	if (pipelines_waited || pipeline_frames_fixed())
 		return xgpu_vulkan_pipeline(description);
 	entry = pipeline_find_apart(description, 1);
 

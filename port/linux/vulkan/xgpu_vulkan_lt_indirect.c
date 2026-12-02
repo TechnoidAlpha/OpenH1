@@ -809,6 +809,7 @@ static void indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.kind[3] = (uint8_t)flags;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+	xgpu_vulkan_lt_work_note(&described, rectangle, control);
 }
 
 static void indirect_parameters(const struct xgpu_vulkan_lt_indirect_frame *frame, float parameters[4][4])

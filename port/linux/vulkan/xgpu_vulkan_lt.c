@@ -649,6 +649,46 @@ const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
 	return NULL;
 }
 
+/* the frame's work (xgpu_vulkan_lt_work_note), and the last whole frame's */
+#define LT_WORK_BYTES 16384
+static char lt_work_now[LT_WORK_BYTES], lt_work_last[LT_WORK_BYTES];
+static size_t lt_work_used;
+
+void xgpu_vulkan_lt_work_note(const struct xgpu_vulkan_pipeline_description *pipeline, const int32_t rectangle[4],
+	const int32_t control[4])
+{
+	const char *name = xgpu_vulkan_lt_kernel_name(pipeline->pixel_shader);
+	int written;
+
+	if (lt_work_used >= sizeof(lt_work_now))
+		return;
+	written = snprintf(lt_work_now + lt_work_used, sizeof(lt_work_now) - lt_work_used,
+		"%s f%u/%u/%u%u%u %d,%d,%d,%d c%x,%x,%x,%x\n", name ? name : "?", pipeline->color_format,
+		pipeline->motion_format, pipeline->extra_formats[0], pipeline->extra_formats[1], pipeline->extra_formats[2],
+		rectangle[0], rectangle[1], rectangle[2], rectangle[3], (unsigned)control[0], (unsigned)control[1],
+		(unsigned)control[2], (unsigned)control[3]);
+	if (written > 0)
+		lt_work_used += (size_t)written < sizeof(lt_work_now) - lt_work_used ? (size_t)written :
+			sizeof(lt_work_now) - lt_work_used;
+}
+
+/* (a frame's pre-pass: the frame before's list kept whole, this one's begun) */
+static void lt_work_turn(void)
+{
+	if (!lt_work_used)
+		return;
+	memcpy(lt_work_last, lt_work_now, lt_work_used < sizeof(lt_work_now) ? lt_work_used : sizeof(lt_work_now) - 1);
+	lt_work_last[lt_work_used < sizeof(lt_work_now) ? lt_work_used : sizeof(lt_work_now) - 1] = 0;
+	lt_work_used = 0;
+}
+
+/* (read between frames, the replay's frames played: the last one's own) */
+const char *xgpu_vulkan_lt_work(void)
+{
+	lt_work_turn();
+	return lt_work_last;
+}
+
 static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image);
 static void lt_object_lamps_restart(void);
 static void lt_di_reset(void);
@@ -2353,6 +2393,7 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	draw.kind[2] = (uint8_t)(rectangle[0] >= (int32_t)xgpu_vulkan_image_description(inputs)->width);
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+	xgpu_vulkan_lt_work_note(pass, rectangle, params->control);
 }
 
 /* a half float's value (visibility shares: 0 to 1) */
@@ -3891,6 +3932,7 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.kind[1] = label;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+	xgpu_vulkan_lt_work_note(pipeline, rectangle, params->sizes);
 }
 
 /* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
@@ -3905,11 +3947,23 @@ the caller then drawing the surfaces' passes as before */
 /* the compose's pipeline into a window of format (lt.compose) */
 static void lt_compose_described(uint8_t format)
 {
+	/* (its kernel read once a kernels' generation: a reload's own, as at
+	the start; read for each window's format in turn, its file was opened
+	and the kernel hashed twice a frame, and a reload never took it) */
+	static VkShaderModule kernel;
+	static unsigned kernel_generation;
+
+	if (kernel_generation != lt_generation)
+	{
+		kernel = xgpu_vulkan_lt_kernel("compose.frag");
+		kernel_generation = lt_generation;
+		lt.compose.pixel_shader = VK_NULL_HANDLE;
+	}
 	if (lt.compose.pixel_shader && lt.compose.color_format == format)
 		return;
 	memset(&lt.compose, 0, sizeof(lt.compose));
 	lt.compose.vertex_shader = lt.vertex;
-	lt.compose.pixel_shader = xgpu_vulkan_lt_kernel("compose.frag");
+	lt.compose.pixel_shader = kernel;
 	lt.compose.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
 	/* (the colour alone: the window's alpha as the passes left it) */
 	lt.compose.color_mask = 7;
@@ -4411,6 +4465,7 @@ void xgpu_vulkan_lt_checkpoint_service(void)
 {
 	int asked = __atomic_load_n(&lt_checkpoint.asked, __ATOMIC_ACQUIRE);
 
+	lt_work_turn();
 	if (!asked)
 		return;
 	if (asked == 1)

@@ -4249,6 +4249,12 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	}
 	TEXT(text, "]");
 	rt_measure_json(text, &measure, request);
+	/* (the light pass's work in the last frame played: tools/rt2_reload_check.py) */
+	if (platform->lt_work && request_true(request, "work"))
+	{
+		TEXT(text, ",\"work\":");
+		text_string(text, platform->lt_work());
+	}
 	text_printf(text, ",\"width\":%u,\"height\":%u,\"ms\":%.1f}", measure.width, measure.height,
 		(seconds_now() - started) * 1000.0);
 	free(measure.sum);

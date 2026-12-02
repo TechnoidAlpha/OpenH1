@@ -72,6 +72,11 @@ static int vulkan_initialize(int window, int width, int height)
 	/* (a world pipeline waited for, not its stand-in drawn: the frames
 	played from the start have no map preparation's pipelines) */
 	xgpu_vulkan_stream_wait_world(1);
+	/* (and every pipeline a draw is skipped without, the light pass's: its
+	first frames drew less while their compilers ran, so a fresh start and a
+	play after a reload, its pipelines made, drew different frames: the
+	unified light's grid a frame's parity apart, tools/rt2_reload_check.py) */
+	xgpu_vulkan_pipelines_waited(1);
 	host_render_stream_set_backend(&backend);
 	host_render_record_set_shooter(xgpu_vulkan_stream_shot);
 	return 1;
@@ -252,6 +257,7 @@ static const struct host_render_replay_platform vulkan_platform =
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,
 	.lt_checkpoint = vulkan_lt_checkpoint,
+	.lt_work = xgpu_vulkan_lt_work,
 	.denoiser = xgpu_vulkan_dlss_lt_denoiser,
 	/* (debug: the light list built again by the light-list unit) */
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
