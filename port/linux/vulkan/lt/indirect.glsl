@@ -236,7 +236,7 @@ uint pixel_mask(uint owner)
     return first_person(owner) ? MASK_AO : MASK_SHADOW;
 }
 
-// the order a ray-tracing pipeline's threads are put in after their rays' hits (LT_RAYGEN: the bounce's raygen kernel,
+// the order a ray-tracing pipeline's threads are put in after their rays' hits (LT_REORDER: the bounce's raygen kernel,
 // xgpu_vulkan.c's xgpu_vulkan_trace; VK_NV_ray_tracing_invocation_reorder), before what a hit costs is run: its
 // material's evaluation and the cache's lookup there. A ray of a pixel's bounce meets any
 // surface of the scene, so the 32 threads of a fragment shader's warp met as many materials and ran each one's code
@@ -375,7 +375,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         c = hit_committed(q);
         order = trace_order(c);
     }
-#ifdef LT_RAYGEN
+#ifdef LT_REORDER
     // (the threads put in their hits' order, the misses' too: trace_order)
     reorderThreadNV(order, TRACE_ORDER_BITS);
 #endif
@@ -811,9 +811,14 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
         one_end(lit, dynamic, narrow);
         return lit;
     }
-    // (never reached with the unified light (the block above returns), but kept: NVIDIA's compiler builds the light
-    // grid's and the cache update's kernels about twice as slow without this second call site of di_hit_layers
-    // (4090, b30 1814: +4 ms, the two passes 1.4 -> 3.7 and 1.5 -> 3.3 ms; ~/dev/rt2-renderer-findings.md 2026-12-02))
+    // (never reached with the unified light (the block above returns), but kept, and why: di_hit_on() is uniform, so
+    // NVIDIA's compiler may version the kernel on it, two whole copies of the grid's and the cache update's body,
+    // one a value. Without this second call site the old path below is small enough that it does: the kernel the
+    // sum of the two copies (grid 569 KB = 277 + 275, the cache's 757 = 368 + 388) and 255 registers, not one body
+    // with this branch inside at 168 (424 and 532 KB), so the two passes about 2.4x slower (4090, b30 1814: +4 ms,
+    // 1.4 -> 3.7 and 1.5 -> 3.3 ms). The dead call is inlined (a third adds a copy, +122 KB) and makes the branch
+    // too big to version. Removing the old path instead was no faster (+0.05 ms): ~/dev/rt2-nsight-findings.md,
+    // "the compiler cliff")
     if (di_hit_on())
         lit = di_hit_layers(hit.p, hit.n, hit.shaded, hit.owner, hit.wide, h, dynamic);
     else
@@ -2898,11 +2903,13 @@ void main()
 }
 
 #ifdef LT_RAYGEN
-// LT_RAYGEN (with LT_PART_BOUNCE, tools/vulkan_lt_shaders.py's e1_indirect_bounce.rgen): the bounce's kernel as a
-// ray-tracing pipeline's raygen shader (xgpu_vulkan.c's xgpu_vulkan_trace), a launch's thread a texel of the
-// fragment kernel's draw: the same main, its outputs stored where the draw's targets are (set 5: the target, the
-// second output and the third, as xgpu_vulkan_lt_indirect.c's indirect_pipeline has them for the bounce's flags), and
-// trace's reorder (trace_order) in it, which only a raygen shader has
+// LT_RAYGEN (with LT_PART_BOUNCE, _GRID, _SPECULAR: tools/vulkan_lt_shaders.py's e1_indirect_<part>.rgen): a part's
+// kernel as a ray-tracing pipeline's raygen shader (xgpu_vulkan.c's xgpu_vulkan_trace,
+// xgpu_vulkan_lt_indirect.c's indirect_launch), a launch's thread a texel of the fragment kernel's draw: the same
+// main, its outputs stored where the draw's targets are (set 5: the target, the second output and the third, as
+// xgpu_vulkan_lt_indirect.c's indirect_pipeline has them for the part's flags); the bounce's with trace's reorder
+// (LT_REORDER, trace_order), which only a raygen shader has. The same code runs faster launched than drawn on a
+// 4090 (~/dev/rt2-nsight-findings.md, "the compiler cliff")
 void main()
 {
     raygen_pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
@@ -2910,9 +2917,9 @@ void main()
     indirect_main();
     int flags = pass.control.w;
     imageStore(raygen_out[0], raygen_pixel, result);
-    if ((flags & (BOUNCE_HISTORY | RESTIR | GUIDES)) != 0)
+    if ((flags & (BOUNCE_HISTORY | RESTIR | GUIDES | GRID)) != 0)
         imageStore(raygen_out[1], raygen_pixel, bounce_history);
-    if ((flags & GUIDES) != 0 && (flags & BOUNCE_HISTORY) != 0)
+    if ((flags & GUIDES) != 0 && (flags & (BOUNCE_HISTORY | SPECULAR_RAY)) != 0)
         imageStore(raygen_out[2], raygen_pixel, guide_2);
 }
 #endif

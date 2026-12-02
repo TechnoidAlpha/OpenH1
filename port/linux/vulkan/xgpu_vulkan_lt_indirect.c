@@ -184,10 +184,10 @@ static struct
 	/* the modes that light hits, a kernel each (lt/indirect.glsl's LT_PART_*:
 	indirect_kernel's) */
 	VkShaderModule parts[INDIRECT_PARTS];
-	/* the bounce's kernel as a ray-tracing pipeline's raygen shader, where
-	the device reorders its threads (lt/indirect.glsl's LT_RAYGEN,
-	xgpu_vulkan_trace; none elsewhere: the bounce a draw, as before) */
-	VkShaderModule bounce_raygen;
+	/* the parts' kernels as ray-tracing pipelines' raygen shaders, where
+	the device has them (lt/indirect.glsl's LT_RAYGEN, xgpu_vulkan_trace;
+	none elsewhere: the part a draw, as before): indirect_launch */
+	VkShaderModule raygens[INDIRECT_PARTS];
 	VkSampler sampler;
 	/* the draws' pipelines' common part (indirect_pipeline's) */
 	struct xgpu_vulkan_pipeline_description base;
@@ -408,6 +408,27 @@ static int indirect_shaders(void);
 /* the kernel a draw's flags' mode draws with: lt/indirect.glsl's main tests
 the modes in this order, and each that light hits is its own part's kernel
 (LT_PART_*), the rest e1_indirect.frag's */
+/* the part a draw's flags take (INDIRECT_PARTS: none, e1_indirect.frag's):
+indirect_kernel's order */
+static int indirect_part(int flags)
+{
+	if (flags & INDIRECT_TREE)
+		return INDIRECT_PARTS;
+	if (flags & INDIRECT_GRID)
+		return INDIRECT_PART_GRID;
+	if (flags & INDIRECT_GRID_COPY)
+		return INDIRECT_PARTS;
+	if (flags & INDIRECT_BOUNCE)
+		return INDIRECT_PART_BOUNCE;
+	if (flags & INDIRECT_SPECULAR_RAY)
+		return INDIRECT_PART_SPECULAR;
+	if (flags & (INDIRECT_SPEC_FINAL | INDIRECT_SUM))
+		return INDIRECT_PARTS;
+	if (flags & INDIRECT_CACHE_UPDATE)
+		return INDIRECT_PART_CACHE;
+	return INDIRECT_PARTS;
+}
+
 static VkShaderModule indirect_kernel(int flags)
 {
 	if (flags & INDIRECT_TREE)
@@ -710,7 +731,16 @@ its start again draws the game's frames, not what the last play left) */
 	xgpu_vulkan_capabilities(&capabilities);
 	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
 		"e1_indirect_cache_atomic.frag" : "e1_indirect_cache.frag");
-	indirect.bounce_raygen = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_bounce.rgen") : VK_NULL_HANDLE;
+	/* (the parts launched as raygen kernels where the device has them: the
+	bounce, its threads reordered, the reflections and the grid; the cache's
+	update stays a draw, as launched it hangs the 4090 (Xid 109) without the
+	reorder and is slower with it, 2.87 against 1.94 ms on b30) */
+	if (capabilities.ray_reorder)
+	{
+		indirect.raygens[INDIRECT_PART_GRID] = xgpu_vulkan_lt_kernel("e1_indirect_grid.rgen");
+		indirect.raygens[INDIRECT_PART_BOUNCE] = xgpu_vulkan_lt_kernel("e1_indirect_bounce.rgen");
+		indirect.raygens[INDIRECT_PART_SPECULAR] = xgpu_vulkan_lt_kernel("e1_indirect_specular.rgen");
+	}
 	if (!indirect.sampler)
 	{
 		memset(&sampler, 0, sizeof(sampler));
@@ -769,9 +799,9 @@ static struct xgpu_vulkan_image *indirect_image(struct xgpu_vulkan_image *image,
 	return indirect_image_of(image, format, width, height, 0);
 }
 
-/* ... one the bounce writes (its target, its second and third outputs):
-written by its raygen kernel too, where the device has it (indirect_bounce) */
-static struct xgpu_vulkan_image *indirect_bounce_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+/* ... one a part writes (its target, its second and third outputs):
+written by its raygen kernel too, where the device has it (indirect_launch) */
+static struct xgpu_vulkan_image *indirect_launch_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
 	uint32_t height)
 {
 	return indirect_image_of(image, format, width, height, XGPU_VULKAN_USAGE_STORAGE);
@@ -779,8 +809,8 @@ static struct xgpu_vulkan_image *indirect_bounce_image(struct xgpu_vulkan_image 
 
 /* a draw's textures (its six slots: an empty one a stand-in) and uniforms
 (the frame's pass and parameters, its flags, cap and the indirect
-parameters): indirect_pass's, and the bounce's raygen kernel's
-(indirect_bounce); its control words into control (four: an array
+parameters): indirect_pass's, and the parts' raygen kernels'
+(indirect_launch); its control words into control (four: an array
 parameter is a pointer, so their size is said, not sizeof'd) */
 static int indirect_inputs(const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap,
 	struct xgpu_vulkan_image *const textures[6], const float parameters[4][4],
@@ -870,23 +900,29 @@ static int indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangle
 	return 1;
 }
 
-/* the bounce's draw over rectangle of into (its flags' mode, BOUNCE), its
-second and third outputs where its flags have them (indirect_pipeline's;
-else NULL): where the device reorders a ray-tracing pipeline's threads, its
-raygen kernel (lt/indirect.glsl's LT_RAYGEN: the same main, its threads put
-in the order of their rays' hits before the hits are shaded), else (and
-until that kernel's pipeline is made) the draw as before */
-static void indirect_bounce(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second,
+/* a part's draw over rectangle of into (its flags' mode: the bounce, the
+reflections, the grid), its second and third outputs
+where its flags have them (indirect_pipeline's; else NULL): where the device
+has ray-tracing pipelines, its raygen kernel (lt/indirect.glsl's LT_RAYGEN:
+the same main, its outputs stored; the bounce's threads put in the order of
+their rays' hits before the hits are shaded, LT_REORDER), else (and until
+that kernel's pipeline is made) the draw as before. The same code is faster launched than drawn on
+a 4090 (b30 1814: the bounce 2.76 ms drawn, 2.48 launched, 2.29 launched
+and reordered; the grid and the reflections launched, the frame -0.8 ms;
+the reorder slows those two) */
+static void indirect_launch(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second,
 	struct xgpu_vulkan_image *third, const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame,
 	int flags, int cap, struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
 {
-	if (indirect.bounce_raygen && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
+	int part = indirect_part(flags);
+
+	if (part < INDIRECT_PARTS && indirect.raygens[part] && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 	{
 		struct xgpu_vulkan_trace work;
 		int32_t control[4];
 
 		memset(&work, 0, sizeof(work));
-		work.raygen = indirect.bounce_raygen;
+		work.raygen = indirect.raygens[part];
 		work.outputs[0] = into;
 		work.outputs[1] = second;
 		work.outputs[2] = third;
@@ -1377,8 +1413,8 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 	float counted[4][4];
 	int index;
 
-	indirect.grid_e0 = indirect_image(indirect.grid_e0, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH, cells_high);
-	indirect.grid_e1 = indirect_image(indirect.grid_e1, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH, cells_high);
+	indirect.grid_e0 = indirect_launch_image(indirect.grid_e0, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH, cells_high);
+	indirect.grid_e1 = indirect_launch_image(indirect.grid_e1, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH, cells_high);
 	for (index = 0; index < 2; index++)
 	{
 		if (!indirect.grids[index])
@@ -1399,10 +1435,9 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, NULL,
 			frame->previous_inputs, frame->guides, frame->table, indirect.grids[indirect.grid_current] };
 
-		xgpu_vulkan_set_motion_target(indirect.grid_e1, indirect.grid_e0);
-		indirect_pass(indirect.grid_e0, cells, frame, indirect_draw_flags(INDIRECT_DRAW_GRID, shape, NULL, NULL) |
-			(reset || !indirect.grid_valid ? INDIRECT_RESET : 0), frame->cap, textures, counted);
-		xgpu_vulkan_set_motion_target(NULL, NULL);
+		indirect_launch(indirect.grid_e0, indirect.grid_e1, NULL, cells, frame,
+			indirect_draw_flags(INDIRECT_DRAW_GRID, shape, NULL, NULL) | (reset || !indirect.grid_valid ? INDIRECT_RESET : 0),
+			frame->cap, textures, counted);
 	}
 	{
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, indirect.grid_e0, NULL, NULL, NULL, indirect.grid_e1 };
@@ -1478,7 +1513,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		indirect.total = NULL;
 		indirect.cache_valid = 0;
 	}
-	indirect.bounce = indirect_bounce_image(indirect.bounce, XGPU_VULKAN_FORMAT_RGBA32F, half_width, half_height);
+	indirect.bounce = indirect_launch_image(indirect.bounce, XGPU_VULKAN_FORMAT_RGBA32F, half_width, half_height);
 	if (frame->fold)
 	{
 		for (index = 0; index < 2; index++)
@@ -1487,7 +1522,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 				xgpu_vulkan_image_description(indirect.bounce_histories[index])->width != half_width ||
 				xgpu_vulkan_image_description(indirect.bounce_histories[index])->height != half_height)
 				indirect.bounce_history_valid = 0;
-			indirect.bounce_histories[index] = indirect_bounce_image(indirect.bounce_histories[index],
+			indirect.bounce_histories[index] = indirect_launch_image(indirect.bounce_histories[index],
 				XGPU_VULKAN_FORMAT_RGBA32F, half_width, half_height);
 			if (!indirect.bounce_histories[index])
 				return NULL;
@@ -1509,7 +1544,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 				if (!*pair[side] || xgpu_vulkan_image_description(*pair[side])->width != width ||
 					xgpu_vulkan_image_description(*pair[side])->height != height)
 					indirect.restir_valid = 0;
-				*pair[side] = indirect_bounce_image(*pair[side], XGPU_VULKAN_FORMAT_RGBA32F, width, height);
+				*pair[side] = indirect_launch_image(*pair[side], XGPU_VULKAN_FORMAT_RGBA32F, width, height);
 				if (!*pair[side])
 					return NULL;
 			}
@@ -1535,17 +1570,17 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		}
 	}
 	if (indirect.reflections)
-		indirect.specular_raw = indirect_image(indirect.specular_raw, XGPU_VULKAN_FORMAT_RGBA16F, width, height);
+		indirect.specular_raw = indirect_launch_image(indirect.specular_raw, XGPU_VULKAN_FORMAT_RGBA16F, width, height);
 	/* (the denoisers' guides, xgpu_vulkan_lt.h: the bounce's at its half
 	resolution (ReSTIR GI's at the lighting's), the reflections' at the
 	lighting's) */
 	guides = xgpu_vulkan_lt_guides_on();
 	if (guides)
 	{
-		indirect.guides[0] = indirect_bounce_image(indirect.guides[0], XGPU_VULKAN_FORMAT_RGBA16F,
+		indirect.guides[0] = indirect_launch_image(indirect.guides[0], XGPU_VULKAN_FORMAT_RGBA16F,
 			shape.restir ? width : half_width, shape.restir ? height : half_height);
 		for (index = 1; index < XGPU_VULKAN_LT_INDIRECT_GUIDES && indirect.reflections; index++)
-			indirect.guides[index] = indirect_image(indirect.guides[index], XGPU_VULKAN_FORMAT_RGBA16F, width, height);
+			indirect.guides[index] = indirect_launch_image(indirect.guides[index], XGPU_VULKAN_FORMAT_RGBA16F, width, height);
 		/* (each pipeline with them made, else the draw as it was: a draw is
 		never left out for its guides) */
 		shape.guides = 1;
@@ -1592,7 +1627,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			history; its two texels the target and the second output) */
 			textures[1] = indirect.restir_a[indirect.current];
 			textures[5] = indirect.restir_b[indirect.current];
-			indirect_bounce(indirect.restir_a[indirect.current ^ 1], indirect.restir_b[indirect.current ^ 1], NULL,
+			indirect_launch(indirect.restir_a[indirect.current ^ 1], indirect.restir_b[indirect.current ^ 1], NULL,
 				frame->rectangle, frame, indirect_draw_flags(INDIRECT_DRAW_BOUNCE, &shape, NULL, NULL) |
 				(reset || !indirect.restir_valid ? INDIRECT_RESET : 0), frame->cap, textures, parameters);
 			textures[1] = textures[5] = NULL;
@@ -1609,14 +1644,14 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			counted[3][0] = (float)(frame->live ? INDIRECT_BOUNCE_CAP_LIVE : INDIRECT_BOUNCE_CAP);
 			textures[5] = indirect.bounce_histories[indirect.current];
 			indirect.bounce_history = indirect.bounce_histories[indirect.current ^ 1];
-			indirect_bounce(indirect.bounce, indirect.bounce_history, guides ? indirect.guides[0] : NULL, half, frame,
+			indirect_launch(indirect.bounce, indirect.bounce_history, guides ? indirect.guides[0] : NULL, half, frame,
 				indirect_draw_flags(INDIRECT_DRAW_BOUNCE, &shape, NULL, NULL) | (history_reset ? INDIRECT_RESET : 0),
 				frame->cap, textures, counted);
 			textures[5] = NULL;
 			indirect.bounce_history_valid = 1;
 		}
 		else
-			indirect_bounce(indirect.bounce, guides ? indirect.guides[0] : NULL, NULL, half, frame,
+			indirect_launch(indirect.bounce, guides ? indirect.guides[0] : NULL, NULL, half, frame,
 				indirect_draw_flags(INDIRECT_DRAW_BOUNCE, &shape, NULL, NULL) | (reset ? INDIRECT_RESET : 0), frame->cap,
 				textures, parameters);
 		if (guides && !shape.restir)
@@ -1635,11 +1670,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		if (indirect.reflections && guides && indirect.guides[1] && indirect.guides[2] &&
 			indirect_ready(indirect_draw_flags(INDIRECT_DRAW_SPECULAR, &shape, &format, NULL), format))
 		{
-			xgpu_vulkan_set_extra_targets(indirect.guides + 1, 2, indirect.specular_raw);
-			indirect_pass(indirect.specular_raw, frame->rectangle, frame,
+			indirect_launch(indirect.specular_raw, indirect.guides[1], indirect.guides[2], frame->rectangle, frame,
 				indirect_draw_flags(INDIRECT_DRAW_SPECULAR, &shape, NULL, NULL) | (reset ? INDIRECT_RESET : 0) |
 				(indirect.shine_only ? INDIRECT_SHINE_ONLY : 0) | materials, frame->cap, textures, parameters);
-			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 			indirect.guides_valid |= 2u | 4u;
 		}
 		else if (indirect.reflections)
@@ -1648,7 +1681,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 			struct indirect_shape plain = shape;
 
 			plain.guides = 0;
-			indirect_pass(indirect.specular_raw, frame->rectangle, frame,
+			indirect_launch(indirect.specular_raw, NULL, NULL, frame->rectangle, frame,
 				indirect_draw_flags(INDIRECT_DRAW_SPECULAR, &plain, NULL, NULL) | (reset ? INDIRECT_RESET : 0) |
 				(indirect.shine_only ? INDIRECT_SHINE_ONLY : 0) | materials, frame->cap, textures, parameters);
 		}

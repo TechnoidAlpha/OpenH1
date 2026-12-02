@@ -6436,6 +6436,82 @@ bounds the driver's memory of the compiles at once. (A pipeline cache
 needs no lock of ours: Vulkan synchronizes one not made externally
 synchronized.) */
 #define PIPELINE_WORKERS_MOST 16
+/* HALO_VK_PIPELINE_STATS=1 (a diagnostic): the driver's own statistics of
+each light-transport kernel's pipeline as it is made (registers, spills,
+instruction counts: VK_KHR_pipeline_executable_properties), one log line an
+executable. How a kernel's code shape changes what the compiler builds
+(~/dev/rt2-nsight-findings.md, "the compiler cliff") */
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module);
+static struct
+{
+	int on;
+	PFN_vkGetPipelineExecutablePropertiesKHR properties;
+	PFN_vkGetPipelineExecutableStatisticsKHR statistics;
+} pipeline_stats;
+
+static void pipeline_stats_log(VkPipeline pipeline, const char *name)
+{
+	VkPipelineExecutablePropertiesKHR executables[8];
+	VkPipelineInfoKHR info;
+	uint32_t count = 8, index;
+
+	if (!pipeline_stats.on || !pipeline || !name)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+	info.pipeline = pipeline;
+	for (index = 0; index < count; index++)
+	{
+		memset(&executables[index], 0, sizeof(executables[index]));
+		executables[index].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+	}
+	if (pipeline_stats.properties(vk.device, &info, &count, executables) < 0 || !count)
+	{
+		host_logf(HOST_LOG_WARN, "pipeline stats: %s: the driver gives none", name);
+		return;
+	}
+	for (index = 0; index < count; index++)
+	{
+		VkPipelineExecutableStatisticKHR statistics[32];
+		VkPipelineExecutableInfoKHR executable;
+		uint32_t many = 32, at;
+		char line[2048];
+		size_t used;
+
+		memset(&executable, 0, sizeof(executable));
+		executable.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+		executable.pipeline = pipeline;
+		executable.executableIndex = index;
+		for (at = 0; at < many; at++)
+		{
+			memset(&statistics[at], 0, sizeof(statistics[at]));
+			statistics[at].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+		}
+		if (pipeline_stats.statistics(vk.device, &executable, &many, statistics) < 0)
+			continue;
+		used = (size_t)snprintf(line, sizeof(line), "pipeline stats: %s [%s, subgroup %u]", name,
+			executables[index].name, executables[index].subgroupSize);
+		for (at = 0; at < many && used < sizeof(line); at++)
+		{
+			const VkPipelineExecutableStatisticKHR *statistic = &statistics[at];
+
+			if (statistic->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR)
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%u", statistic->name,
+					statistic->value.b32);
+			else if (statistic->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR)
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%lld", statistic->name,
+					(long long)statistic->value.i64);
+			else if (statistic->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR)
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%llu", statistic->name,
+					(unsigned long long)statistic->value.u64);
+			else
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%g", statistic->name,
+					statistic->value.f64);
+		}
+		host_logf(HOST_LOG_WARN, "%s", line);
+	}
+}
+
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
 static struct
@@ -6861,8 +6937,12 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	{
 		host_load_trace("vulkan.pipeline.driver.begin", "hash=%08x", description_hash(description));
 		started = seconds_now();
+		if (pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader))
+			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 		*result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &info, NULL, &pipeline);
 		*elapsed = seconds_now() - started;
+		if (*result == VK_SUCCESS)
+			pipeline_stats_log(pipeline, xgpu_vulkan_lt_kernel_name(description->pixel_shader));
 		host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d", description_hash(description), *result);
 	}
 	else
@@ -9120,12 +9200,16 @@ static void *trace_kernel_make(void *argument)
 	/* (no traceRayEXT: its rays are ray queries) */
 	info.maxPipelineRayRecursionDepth = 0;
 	info.layout = trace.layout;
+	if (pipeline_stats.on)
+		info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	if (trace.create_pipelines(vk.device, VK_NULL_HANDLE, vk.pipeline_cache, 1, &info, NULL, &kernel->pipeline) !=
 		VK_SUCCESS)
 	{
 		kernel->pipeline = VK_NULL_HANDLE;
 		goto done;
 	}
+	pipeline_stats_log(kernel->pipeline, xgpu_vulkan_lt_kernel_name(kernel->module) ? xgpu_vulkan_lt_kernel_name(
+		kernel->module) : "raygen");
 	/* (the table: the handle at the first address of the base alignment in
 	it) */
 	memset(&buffer, 0, sizeof(buffer));
@@ -13602,6 +13686,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT available_border;
 	VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT available_cube, cube;
 	VkPhysicalDeviceFeatures2 features;
+	VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_info;
 	VkPhysicalDeviceMultiviewFeatures multiview;
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline;
 	VkPhysicalDeviceHostQueryResetFeatures query_reset;
@@ -14001,6 +14086,17 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			vk.capabilities.ray_reorder = 1;
 		}
 	}
+	/* (HALO_VK_PIPELINE_STATS: pipeline_stats_log) */
+	memset(&executable_info, 0, sizeof(executable_info));
+	executable_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+	if (getenv("HALO_VK_PIPELINE_STATS") && device_has_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME))
+	{
+		executable_info.pipelineExecutableInfo = VK_TRUE;
+		*chain = &executable_info;
+		chain = &executable_info.pNext;
+		extensions[extension_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+		pipeline_stats.on = 1;
+	}
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
 	if (dlss)
@@ -14042,6 +14138,14 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	if (vk.hdr_metadata)
 		LOAD(vkSetHdrMetadataEXT)
 #undef LOAD
+	if (pipeline_stats.on)
+	{
+		pipeline_stats.properties = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(vk.device,
+			"vkGetPipelineExecutablePropertiesKHR");
+		pipeline_stats.statistics = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(vk.device,
+			"vkGetPipelineExecutableStatisticsKHR");
+		pipeline_stats.on = pipeline_stats.properties && pipeline_stats.statistics;
+	}
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
 	if (vk.capabilities.ray_queries)

@@ -66,10 +66,15 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_indirect_grid_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID"]),
            ("lt_indirect_bounce_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE"]),
            # (the bounce as a ray-tracing pipeline's raygen shader, its threads reordered by their hits where the device
-           # has VK_NV_ray_tracing_invocation_reorder: lt/indirect.glsl's LT_RAYGEN, xgpu_vulkan.c's xgpu_vulkan_trace)
-           ("lt_indirect_bounce_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN"]),
+           # has VK_NV_ray_tracing_invocation_reorder: lt/indirect.glsl's LT_RAYGEN and LT_REORDER, xgpu_vulkan.c's
+           # xgpu_vulkan_trace)
+           ("lt_indirect_bounce_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN", "LT_REORDER"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
+           # (the grid and the reflections as raygen kernels too, without the reorder, which slows them:
+           # xgpu_vulkan_lt_indirect.c's indirect_launch)
+           ("lt_indirect_grid_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN"]),
+           ("lt_indirect_specular_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_RAYGEN"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
