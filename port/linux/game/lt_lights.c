@@ -95,6 +95,7 @@ against the truth export's lights.json at the same tick.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "profile_sections.h"
 
 /* (the C library's own fopen: the dump's folder is a whole host path, not
 an Xbox path for port/linux/include/stdio.h to translate) */
@@ -316,9 +317,21 @@ int lt_lights_pass_chosen(int lighting, int enhanced)
 	return lighting && halo_world_ao_ray_queries() && halo_dynamic_lights_enhanced_chosen(enhanced);
 }
 
+/* (the frame's decision while one is drawn: -1 none, lt_lights_pass_frame) */
+static int lt_pass_drawn = -1;
+
 int lt_lights_pass_on(void)
 {
+	if (lt_pass_drawn >= 0)
+		return lt_pass_drawn;
 	return lt_lights_pass_chosen(config_boolean("display.ray_traced_lighting"), -1);
+}
+
+void lt_lights_pass_frame(int begun)
+{
+	lt_pass_drawn = -1;
+	if (begun)
+		lt_pass_drawn = lt_lights_pass_on() != 0;
 }
 
 /* whether the list is built and sent: HALO_LT_LIGHTS (or HALO_LT_LIGHTS_DUMP)
@@ -1467,7 +1480,7 @@ static int lt_inputs_sent(void)
 
 /* ---------- public code */
 
-void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
+static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
 	unsigned long const *owners, unsigned char const *baked, long game_count, long count)
 {
 	int written, window = render.window_index;
@@ -1503,6 +1516,15 @@ void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long
 	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_emitters_append(lt.lights, written,
 		XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
 	lt_dump(written, window);
+}
+
+/* (the profiling build's section around it: profile_sections.h) */
+PROFILE_SECTION(lt_lights_frame_section, "lt_lights_frame")
+
+void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
+	unsigned long const *owners, unsigned char const *baked, long game_count, long count)
+{
+	profile_scope(lt_lights_frame_section, lt_lights_frame_timed(lights, keys, objects, owners, baked, game_count, count);)
 }
 
 /* ---------- the objects' sun shadows */

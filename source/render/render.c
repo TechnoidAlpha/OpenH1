@@ -101,6 +101,7 @@ symbols in this file:
 #include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
 #include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
+#include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
@@ -443,6 +444,47 @@ static void render_light_pass_view(
 	view_vector->n[2] = -1.0f;
 }
 
+/* port: render_window's steps, timed in the profiling build (profile_sections.h) */
+PROFILE_SECTION(render_frame_rasterizer_frame_begin_section, "rf.rasterizer_frame_begin")
+PROFILE_SECTION(render_frame_world_ao_frame_begin_section, "rf.world_ao_frame_begin")
+PROFILE_SECTION(render_frame_rasterizer_frame_end_section, "rf.rasterizer_frame_end")
+PROFILE_SECTION(render_frame_spartan_link_feed_section, "rf.spartan_link_feed")
+PROFILE_SECTION(render_window_structure_visibility_compute_section, "rw.structure_visibility_compute")
+PROFILE_SECTION(render_window_render_enumerate_structure_section, "rw.render_enumerate_structure")
+PROFILE_SECTION(render_window_rasterizer_window_begin_section, "rw.rasterizer_window_begin")
+PROFILE_SECTION(render_window_render_sky_section, "rw.render_sky")
+PROFILE_SECTION(render_window_first_person_weapon_render_update_section, "rw.first_person_weapon_render_update")
+PROFILE_SECTION(render_window_lights_preprocess_scene_section, "rw.lights_preprocess_scene")
+PROFILE_SECTION(render_window_world_ao_window_begin_section, "rw.world_ao_window_begin")
+PROFILE_SECTION(render_window_render_objects_section, "rw.render_objects")
+PROFILE_SECTION(render_window_render_enumerate_models_section, "rw.render_enumerate_models")
+PROFILE_SECTION(render_window_structure_render_preprocess_section, "rw.structure_render_preprocess")
+PROFILE_SECTION(render_window_structure_render_lightmaps_section, "rw.structure_render_lightmaps")
+PROFILE_SECTION(render_window_structure_render_materials_section, "rw.structure_render_materials")
+PROFILE_SECTION(render_window_world_ao_window_end_section, "rw.world_ao_window_end")
+PROFILE_SECTION(render_window_render_object_shadows_section, "rw.render_object_shadows")
+PROFILE_SECTION(render_window_render_enumerate_shadows_section, "rw.render_enumerate_shadows")
+PROFILE_SECTION(render_window_lights_render_diffuse_section, "rw.lights_render_diffuse")
+PROFILE_SECTION(render_window_render_enumerate_lights_section, "rw.render_enumerate_lights")
+PROFILE_SECTION(render_window_render_enumerate_decals_section, "rw.render_enumerate_decals")
+PROFILE_SECTION(render_window_structure_render_diffuse_texture_section, "rw.structure_render_diffuse_texture")
+PROFILE_SECTION(render_window_lights_render_specular_section, "rw.lights_render_specular")
+PROFILE_SECTION(render_window_game_engine_post_rasterize_objects_section, "rw.game_engine_post_rasterize_objects")
+PROFILE_SECTION(render_window_weather_particle_systems_render_section, "rw.weather_particle_systems_render")
+PROFILE_SECTION(render_window_render_particles_section, "rw.render_particles")
+PROFILE_SECTION(render_window_particle_systems_render_section, "rw.particle_systems_render")
+PROFILE_SECTION(render_window_render_contrails_normal_section, "rw.render_contrails_normal")
+PROFILE_SECTION(render_window_render_enumerate_effects_section, "rw.render_enumerate_effects")
+PROFILE_SECTION(render_window_rasterizer_transparent_geometry_draw_section, "rw.rasterizer_transparent_geometry_draw")
+PROFILE_SECTION(render_window_structure_render_detail_objects_section, "rw.structure_render_detail_objects")
+PROFILE_SECTION(render_window_interface_draw_screen_section, "rw.interface_draw_screen")
+PROFILE_SECTION(render_window_render_enumerate_interface_section, "rw.render_enumerate_interface")
+PROFILE_SECTION(render_window_render_ui_widgets_section, "rw.render_ui_widgets")
+PROFILE_SECTION(render_window_render_enumerate_debug_section, "rw.render_enumerate_debug")
+PROFILE_SECTION(render_window_rasterizer_window_end_section, "rw.rasterizer_window_end")
+PROFILE_SECTION(render_window_rasterizer_lens_flares_draw_section, "rw.rasterizer_lens_flares_draw")
+PROFILE_SECTION(render_window_render_enumerate_lens_flares_section, "rw.render_enumerate_lens_flares")
+
 static void render_window(
 	short local_player_index,
 	const struct render_camera *camera,
@@ -475,10 +517,10 @@ static void render_window(
 	parameters.window_index = render.window_index;
 	parameters.fog = render.fog;
 
-	structure_visibility_compute();
+	profile_scope(render_window_structure_visibility_compute_section, structure_visibility_compute();)
 	/* port: a map's first frame drawn through every material's surfaces
 	(port/linux/game/render_enumerate.c) */
-	render_enumerate_structure();
+	profile_scope(render_window_render_enumerate_structure_section, render_enumerate_structure();)
 	player_effect_get_screen_flash(local_player_index, &parameters.screen_flash);
 	/* port: display.panini, the view drawn through it with this projection
 	(port/linux/game/panini.c) */
@@ -501,7 +543,7 @@ static void render_window(
 		!render_vr_eye_pass && !render_vr_scope_pass &&
 #endif
 		TRUE, rasterizer_camera, &parameters.frustum);
-	rasterizer_window_begin(&parameters);
+	profile_scope(render_window_rasterizer_window_begin_section, rasterizer_window_begin(&parameters);)
 	/* port: debug.render_marks: the window's camera, its viewport the
 	rasterizer's (port/linux/game/render_marks.c) */
 	render_marks_view(render.window_index, rasterizer_camera);
@@ -509,7 +551,7 @@ static void render_window(
 	if (!bink_playback_in_progress())
 	{
 		build_sprite_prepare_for_window();
-		render_sky();
+		profile_scope(render_window_render_sky_section, render_sky();)
 #ifdef HALO_VR
 		if (render_vr_eye_pass)
 		{
@@ -517,7 +559,7 @@ static void render_window(
 			struct render_camera head = render.camera;
 
 			vr_render_weapon_camera(&render.camera);
-			first_person_weapon_render_update();
+			profile_scope(render_window_first_person_weapon_render_update_section, first_person_weapon_render_update();)
 			render.camera = head;
 		}
 		else if (render_vr_scope_pass)
@@ -527,15 +569,15 @@ static void render_window(
 		}
 		else
 #endif
-		first_person_weapon_render_update();
-		lights_preprocess_scene();
+		profile_scope(render_window_first_person_weapon_render_update_section, first_person_weapon_render_update();)
+		profile_scope(render_window_lights_preprocess_scene_section, lights_preprocess_scene();)
 		/* port: display.ambient_occlusion "world": the window's proxies and
 		the field's place handed to the shaders' ambient slot before the
 		opaque surfaces shade (port/linux/game/world_ao.c; the objects' draws
 		say which they are: world_ao_object_begin), taken away after the
 		lightmap pass, which the later passes never read */
 		if (!render_link_pass) /* port: (spartan_link.c) */
-			world_ao_window_begin(local_player_index, rasterizer_target, &render.camera.position.x);
+			profile_scope(render_window_world_ao_window_begin_section, world_ao_window_begin(local_player_index, rasterizer_target, &render.camera.position.x);)
 		/* port: display.rt_reflections: the frame's ray-traced scene, which
 		the shiny surfaces' reflections trace (port/linux/game/rt_reflections.c) */
 		rt_reflections_window(rasterizer_target == _render_target_primary && !rasterizer_camera->mirrored &&
@@ -596,12 +638,12 @@ static void render_window(
 			if (world_ao_prepassed && !world_ao_walked)
 			{
 				render_world_ao_prepass = TRUE;
-				render_objects();
-				render_enumerate_models();
-				structure_render_preprocess();
-				structure_render_lightmaps();
+				profile_scope(render_window_render_objects_section, render_objects();)
+				profile_scope(render_window_render_enumerate_models_section, render_enumerate_models();)
+				profile_scope(render_window_structure_render_preprocess_section, structure_render_preprocess();)
+				profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
 				/* port: the material pass (structure_render.h) */
-				structure_render_materials();
+				profile_scope(render_window_structure_render_materials_section, structure_render_materials();)
 				render_world_ao_prepass = FALSE;
 				world_ao_prepass_end(
 					parameters.camera.viewport_bounds.x0,
@@ -611,19 +653,19 @@ static void render_window(
 					(float const (*)[4])pass_camera);
 			}
 		}
-		render_objects();
+		profile_scope(render_window_render_objects_section, render_objects();)
 		/* port: and through every model's parts */
-		render_enumerate_models();
+		profile_scope(render_window_render_enumerate_models_section, render_enumerate_models();)
 		if (!world_ao_prepassed || world_ao_walked)
 		{
-			structure_render_preprocess();
+			profile_scope(render_window_structure_render_preprocess_section, structure_render_preprocess();)
 		}
-		structure_render_lightmaps();
+		profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
 		/* port: the material pass (structure_render.h) where the walk is
 		the pre-pass's too (the backend draws its draws in the pre-pass
 		alone, never as the surfaces') */
 		if (world_ao_walked)
-			structure_render_materials();
+			profile_scope(render_window_structure_render_materials_section, structure_render_materials();)
 		/* port: (the walk drawn as the pre-pass's, then again as the
 		surfaces': above) */
 		if (world_ao_walked)
@@ -638,16 +680,16 @@ static void render_window(
 			{
 				render_world_ao_prepass = TRUE;
 				render_world_ao_again = TRUE;
-				render_objects();
-				render_enumerate_models();
-				structure_render_lightmaps();
-				structure_render_materials(); /* port: (structure_render.h) */
+				profile_scope(render_window_render_objects_section, render_objects();)
+				profile_scope(render_window_render_enumerate_models_section, render_enumerate_models();)
+				profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
+				profile_scope(render_window_structure_render_materials_section, structure_render_materials();) /* port: (structure_render.h) */
 				render_world_ao_again = FALSE;
 				render_world_ao_prepass = FALSE;
 			}
 		}
 		if (!render_link_pass) /* port: (spartan_link.c) */
-			world_ao_window_end();
+			profile_scope(render_window_world_ao_window_end_section, world_ao_window_end();)
 		/* port: nor in a feed of the Spartan link's (spartan_link.c), as the
 		VR mode's scope's below */
 		if (!render_link_pass)
@@ -660,16 +702,16 @@ static void render_window(
 		{
 #endif
 		rasterizer_lens_flares_submit_occlusion_tests();
-		render_object_shadows();
+		profile_scope(render_window_render_object_shadows_section, render_object_shadows();)
 		/* port: and every model's (port/linux/game/render_enumerate.c) */
-		render_enumerate_shadows();
+		profile_scope(render_window_render_enumerate_shadows_section, render_enumerate_shadows();)
 #ifdef HALO_VR
 		}
 #endif
 		}
-		lights_render_diffuse();
+		profile_scope(render_window_lights_render_diffuse_section, lights_render_diffuse();)
 		/* port: and every light's */
-		render_enumerate_lights(FALSE);
+		profile_scope(render_window_render_enumerate_lights_section, render_enumerate_lights(FALSE);)
 
 		/* port: (no decals in a Spartan link feed: spartan_link.c) */
 		if (!render_link_pass)
@@ -697,7 +739,7 @@ static void render_window(
 			rasterizer_decals_end();
 		}
 
-		structure_render_diffuse_texture();
+		profile_scope(render_window_structure_render_diffuse_texture_section, structure_render_diffuse_texture();)
 
 		/* port: (no decals in a Spartan link feed: spartan_link.c) */
 		if (!render_link_pass)
@@ -725,10 +767,10 @@ static void render_window(
 			rasterizer_decals_end();
 		}
 		/* port: and every decal's (port/linux/game/render_enumerate.c) */
-		render_enumerate_decals();
+		profile_scope(render_window_render_enumerate_decals_section, render_enumerate_decals();)
 
-		lights_render_specular();
-		render_enumerate_lights(TRUE);	/* port: (render_enumerate.c) */
+		profile_scope(render_window_lights_render_specular_section, lights_render_specular();)
+		profile_scope(render_window_render_enumerate_lights_section, render_enumerate_lights(TRUE);)	/* port: (render_enumerate.c) */
 		structure_render_specular_lightmaps();
 		structure_render_reflection_lightmap_masks();
 		structure_render_reflection_mirrors();
@@ -739,7 +781,7 @@ static void render_window(
 		particles, effects, transparent objects, water and lens flares, for
 		the upscaler's reactive mask (port/linux/game/motion_vectors.c) */
 		motion_vectors_opaque(&rasterizer_camera->viewport_bounds);
-		game_engine_post_rasterize_objects();
+		profile_scope(render_window_game_engine_post_rasterize_objects_section, game_engine_post_rasterize_objects();)
 		/* port: (the weather's particles about the window's camera, not a
 		feed's: spartan_link.c) */
 		if (!render_link_pass)
@@ -747,16 +789,16 @@ static void render_window(
 		/* (the weather's particles about the camera: the eyes') */
 		if (!render_vr_scope_pass)
 #endif
-		weather_particle_systems_render();
-		render_particles();
-		particle_systems_render();
-		render_contrails_normal();
+		profile_scope(render_window_weather_particle_systems_render_section, weather_particle_systems_render();)
+		profile_scope(render_window_render_particles_section, render_particles();)
+		profile_scope(render_window_particle_systems_render_section, particle_systems_render();)
+		profile_scope(render_window_render_contrails_normal_section, render_contrails_normal();)
 		/* port: Royale's glassing beam (port/linux/game/royale_beam.c) */
 		royale_beam_render();
 		royale_fx_render();
 		/* port: and every effect's (port/linux/game/render_enumerate.c) */
-		render_enumerate_effects();
-		rasterizer_transparent_geometry_draw(TRUE);
+		profile_scope(render_window_render_enumerate_effects_section, render_enumerate_effects();)
+		profile_scope(render_window_rasterizer_transparent_geometry_draw_section, rasterizer_transparent_geometry_draw(TRUE);)
 
 		/* port: a Spartan link feed draws no decals, nor the grass and the
 		other detail objects, too fine to see in it (spartan_link.c) */
@@ -771,9 +813,9 @@ static void render_window(
 			}
 			rasterizer_decals_end();
 
-			structure_render_detail_objects();
+			profile_scope(render_window_structure_render_detail_objects_section, structure_render_detail_objects();)
 		}
-		rasterizer_transparent_geometry_draw(FALSE);
+		profile_scope(render_window_rasterizer_transparent_geometry_draw_section, rasterizer_transparent_geometry_draw(FALSE);)
 		rasterizer_transparent_geometry_stop();
 		/* port: the plasma bolts' lights' glows (display.dynamic_lights,
 		port/linux/src/d3d8_device.c) */
@@ -801,8 +843,8 @@ static void render_window(
 		else if (render_vr_eye_pass)
 		{
 			/* port: (port/linux/game/render_enumerate.c) */
-			render_enumerate_lens_flares();
-			rasterizer_lens_flares_draw();
+			profile_scope(render_window_render_enumerate_lens_flares_section, render_enumerate_lens_flares();)
+			profile_scope(render_window_rasterizer_lens_flares_draw_section, rasterizer_lens_flares_draw();)
 			render_enumerate_screen_flashes();
 			rasterizer_screen_flash();
 			/* a blink through a jump of the eye (port/linux/game/vr_seat.c) */
@@ -829,8 +871,8 @@ static void render_window(
 		if (rasterizer_target == _render_target_primary && !rasterizer_camera->mirrored)
 			network_markers_render_outlines(local_player_index);
 		/* port: (port/linux/game/render_enumerate.c) */
-		render_enumerate_lens_flares();
-		rasterizer_lens_flares_draw();
+		profile_scope(render_window_render_enumerate_lens_flares_section, render_enumerate_lens_flares();)
+		profile_scope(render_window_rasterizer_lens_flares_draw_section, rasterizer_lens_flares_draw();)
 		/* port: the 3D view tone mapped (display.hdr) and antialiased
 		(display.anti_aliasing), before the HUD and menus are drawn over it
 		(not the VR mode's eye pass: its targets have a layer for each eye) */
@@ -863,7 +905,7 @@ static void render_window(
 				rasterizer_camera->viewport_bounds.x1,
 				rasterizer_camera->viewport_bounds.y1);
 		}
-		interface_draw_screen();
+		profile_scope(render_window_interface_draw_screen_section, interface_draw_screen();)
 		/* port: the HUD's Spartan link: the teammates' feeds in its top line
 		(port/linux/game/spartan_link.c) */
 		if (rasterizer_target == _render_target_primary)
@@ -873,11 +915,11 @@ static void render_window(
 		if (rasterizer_target == _render_target_primary)
 			campaign_score_hud_draw(local_player_index);
 		/* port: and every HUD's (port/linux/game/render_enumerate.c) */
-		render_enumerate_interface();
+		profile_scope(render_window_render_enumerate_interface_section, render_enumerate_interface();)
 		render_enumerate_screen_flashes();
 		rasterizer_screen_flash();
 		halo_screen_ui_offset(TRUE);
-		render_ui_widgets(local_player_index, &rasterizer_camera->viewport_bounds);
+		profile_scope(render_window_render_ui_widgets_section, render_ui_widgets(local_player_index, &rasterizer_camera->viewport_bounds);)
 		halo_screen_ui_offset(FALSE);
 		}
 	}
@@ -892,7 +934,7 @@ static void render_window(
 	render_debug();
 	editor_render();
 	/* port: prepare debug geometry too (port/linux/game/render_enumerate.c) */
-	render_enumerate_debug();
+	profile_scope(render_window_render_enumerate_debug_section, render_enumerate_debug();)
 	rasterizer_debug_draw();
 	}
 	/* port: the loading transition too (port/linux/game/render_enumerate.c) */
@@ -902,7 +944,7 @@ static void render_window(
 	/* port: (and none of its jitter past the window: motion_vectors.c) */
 	motion_vectors_window_end(NULL);
 	halo_screen_view_end(FALSE, 0, 0, 0, 0); /* port */
-	rasterizer_window_end();
+	profile_scope(render_window_rasterizer_window_end_section, rasterizer_window_end();)
 	profile_render_window_end();
 
 	return;
@@ -1276,7 +1318,10 @@ void render_frame(
 	memset(&parameters, 0, sizeof(parameters));
 	/* continuous between ticks (render_interpolation.c) */
 	parameters.game_time_sec = render_interpolation_game_time_sec(game_time_get());
-	rasterizer_frame_begin(&parameters);
+	profile_scope(render_frame_rasterizer_frame_begin_section, rasterizer_frame_begin(&parameters);)
+	/* port: the ray-traced lighting decided once for the frame's drawing
+	(port/linux/game/lt_lights.c) */
+	lt_lights_pass_frame(TRUE);
 	rasterizer_windows_begin();
 	/* port: debug.render_marks: the frame's map and tick
 	(port/linux/game/render_marks.c) */
@@ -1284,7 +1329,7 @@ void render_frame(
 	/* port: display.ambient_occlusion "world": the scene's objects as drawn
 	this frame, the field's upload continued (port/linux/game/world_ao.c;
 	nothing unless it is on) */
-	world_ao_frame_begin();
+	profile_scope(render_frame_world_ao_frame_begin_section, world_ao_frame_begin();)
 	/* port: display.temporal_aa: the frame's number, the jitter's phase
 	(port/linux/game/motion_vectors.c) */
 	motion_vectors_frame_begin();
@@ -1333,7 +1378,7 @@ void render_frame(
 				feed_window.rasterizer_camera = feed_window.render_camera;
 				feed_window.local_player_index = NONE;
 				render_link_pass = TRUE;
-				render_player_frame(&feed_window, NULL);
+				profile_scope(render_frame_spartan_link_feed_section, render_player_frame(&feed_window, NULL);)
 				render_link_pass = FALSE;
 				spartan_link_feed_end();
 			}
@@ -1358,7 +1403,8 @@ void render_frame(
 	progress_bar_eachframe();
 	halo_screen_ui_offset(FALSE);
 	rasterizer_windows_end();
-	rasterizer_frame_end();
+	lt_lights_pass_frame(FALSE); /* port: (above) */
+	profile_scope(render_frame_rasterizer_frame_end_section, rasterizer_frame_end();)
 	projectile_muzzle_views(FALSE);
 	/* port: between frames, render.camera and render.frustum are the first
 	player window's view, not the last window's drawn (the frame's console
