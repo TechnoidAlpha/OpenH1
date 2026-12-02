@@ -1,0 +1,132 @@
+// SCENE_RECORDS.GLSL
+//
+// The ray-traced scene as one model the GPU and the backend share: instance -> mesh -> material -> lights, plus a
+// per-frame change record (~/dev/rt2-scene-records.md). Included by the kernels (lt/*.glsl) and by the backend's C
+// (xgpu_vulkan_rt.c, xgpu_vulkan_lt_lights.c), so it holds only what both languages read alike: #defines of word
+// counts, word offsets and flag bits (unsigned literals), and, for C alone, the host's structs.
+//
+// Each field names its owner lane; a field another lane needs goes in under that lane's name. Words marked
+// "reserved" are zero until their owner fills them; a reader takes zero as "not known" (never a guess).
+//
+// Records already in the hit table (xgpu_vulkan_rt.c's RT_HIT_*, xgpu_spirv.h's XGPU_SPIRV_RT_HIT_*), kept as they are:
+//   mesh      4 words at RT_HIT_MESH + mesh * 4: corners' first word, attributes', triangles' materials (16-bit, two
+//             a word, first low), opaque triangles' count (lt/material.glsl's mesh record)
+//   material  16 words at HIT_MATERIALS + m * 16 (the approximate path, indirect.glsl)
+//   eval      32 words at HIT_EVALS + m * 32 (class and bits, six texture slots into the one 512-slot array, scales,
+//             colours: xgpu_stream.h's struct xgpu_world_rt_material_eval); its frame 8 words at HIT_EVAL_FRAMES
+//   colours   per built instance: first and count, then (material, self-illumination, change colour) entries
+// New here, after the glows (RT_HIT_GLOWS' copies) and before the meshes' data (RT_HIT_DATA):
+//   SCENE_INSTANCE  per built instance of each scene copy (RT_SCENES of them, as the colours are)
+//   SCENE_TEXTURE   per texture slot (one copy: they change only as a map loads)
+// Host-side alone (C): the light classes and the frame's change record (xgpu_vulkan_lt_lights.h's readers).
+
+#ifndef SCENE_RECORDS_GLSL
+#define SCENE_RECORDS_GLSL
+
+// ---------- where the new records are in the hit table (words)
+
+// (the hit table's regions up to the glows, as xgpu_vulkan_rt.c lays them: meshes 4096 x 4, materials 4096 x 16,
+// evals 4096 x 32, eval frames 3 x 4096 x 8, instance colours 3 x (2 x 4096 + 3 x 16384), emitter slots
+// 3 x 4096 x 16, glows 3 x 1024 x 96. xgpu_vulkan_rt.c asserts SCENE_RECORDS_AT is its RT_HIT_GLOWS' end)
+#define SCENE_RECORDS_AT (4096u * 4u + 4096u * 16u + 4096u * 32u + 3u * 4096u * 8u + \
+    3u * (2u * 4096u + 3u * 16384u) + 3u * 4096u * 16u + 3u * 1024u * 96u)
+
+// the scenes' copies (xgpu_vulkan_rt.c's RT_SCENES) and the most instances a scene holds
+// (xgpu_stream.h's XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+#define SCENE_COPIES 3u
+#define SCENE_INSTANCES_MOST 4096u
+
+// ---------- SCENE_INSTANCE: one a built instance (rayQueryGet...InstanceIdEXT, the scene's built order), 16 words
+// at SCENE_INSTANCE_AT + copy * SCENE_INSTANCE_COPY + id * SCENE_INSTANCE_WORDS; the current copy's start a pass's
+// uniform, as the colours' is.
+#define SCENE_INSTANCE_WORDS 16u
+#define SCENE_INSTANCE_COPY (SCENE_INSTANCES_MOST * SCENE_INSTANCE_WORDS)
+#define SCENE_INSTANCE_AT SCENE_RECORDS_AT
+// words 0-11: its object-to-world transform this frame, row-major 3x4, as given (bindless lane: the bounce's
+// reorder carries an instance id instead of to_world)
+#define SCENE_INSTANCE_TRANSFORM 0u
+// word 12: its object's stable id: the game's datum handle (index | salt << 16) of its top parent, 0xFFFFFFFF the
+// structure or none (engine-still lane; the instance's custom index stays the owner, index + 1)
+#define SCENE_INSTANCE_OBJECT 12u
+// word 13: its flags (SCENE_INSTANCE_*_BIT)
+#define SCENE_INSTANCE_FLAGS 13u
+// word 14: its BSP cluster (gpu-feed lane; 0xFFFFFFFF not known)
+#define SCENE_INSTANCE_CLUSTER 14u
+// word 15: reserved
+#define SCENE_INSTANCE_RESERVED 15u
+
+// its flags:
+// (engine-still) its nodes can never move, from the tags: structure; scenery, sound scenery or a light fixture with
+// no animation graph, not named by the scripts, attached to nothing, in no device group. A hint: an instance seen to
+// move is demoted (DEMOTED) for the rest of the map, so a wrong class costs speed, never a wrong picture
+#define SCENE_INSTANCE_STILL_BIT 1u
+// (engine-still) its transform differs from the last frame's given one, or it is new to the list this frame
+#define SCENE_INSTANCE_MOVED_BIT 2u
+// (engine-still) classed STILL but seen to move: STILL no longer set, sticky for the map
+#define SCENE_INSTANCE_DEMOTED_BIT 4u
+// (gpu-feed) every triangle of its mesh is opaque (no alpha-tested or transparent material): committed by the RT
+// cores in hardware, no candidate goes back to the shader
+#define SCENE_INSTANCE_OPAQUE_BIT 8u
+// (bits 4-15 free; 16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
+// bindless 24-27)
+
+// ---------- SCENE_TEXTURE: one a texture slot (xgpu_stream.h's XGPU_WORLD_RT_TEXTURES, 512), 2 words at
+// SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS
+#define SCENE_TEXTURE_SLOTS 512u
+#define SCENE_TEXTURE_WORDS 2u
+#define SCENE_TEXTURE_AT (SCENE_INSTANCE_AT + SCENE_COPIES * SCENE_INSTANCE_COPY)
+// word 0: a lightmap page's size from its bitmap tag (width | height << 16; 0 not a lightmap page), known with the
+// light pass on although its texels are never loaded (engine-still lane; the live bake's store density)
+#define SCENE_TEXTURE_LIGHTMAP_SIZE 0u
+// word 1: reserved (bindless lane)
+#define SCENE_TEXTURE_RESERVED 1u
+
+// the words the new records take (xgpu_vulkan_rt.c's RT_HIT_DATA after them)
+#define SCENE_RECORDS_WORDS (SCENE_COPIES * SCENE_INSTANCE_COPY + SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS)
+
+// ---------- a light's class and changes (engine-still lane): the light list's records' flags
+// (xgpu_stream.h's struct xgpu_stream_lt_light.flags; lt_lights.h's game copy)
+// (the game) its power, colour and place can never change, from its tags: a sun, a level emitter (radiosity power),
+// a light of a STILL object attached with no scale or change-colour function and constant colour bounds, a light
+// fixture in no device group and not named by the scripts
+#define SCENE_LIGHT_STILL_FLAG (1u << 18)
+
+// the backend's per-light change bits this frame (xgpu_vulkan_lt_lights.h's xgpu_vulkan_lt_light_changes),
+// by the list's order, found by id against the window's last list
+#define SCENE_LIGHT_NEW 1u        // its id was not in the last list
+#define SCENE_LIGHT_POWER 2u      // its power or colour differs
+#define SCENE_LIGHT_PLACE 4u      // its position, frame, cone or range differs
+#define SCENE_LIGHT_STILL 8u      // STILL_FLAG given and never seen to change this map
+#define SCENE_LIGHT_DEMOTED 16u   // STILL_FLAG given but seen to change: sticky for the map
+
+#if !defined(GL_SPIRV) && !defined(VULKAN)
+// ---------- C alone
+
+#include <stdint.h>
+
+// the frame's change record (engine-still lane), the backend's, after the frame's instances and light lists came:
+// what changed since the last frame. Lists hold at most their MOST; more and *_all is set (treat as all changed)
+#define SCENE_CHANGES_INSTANCES_MOST 4096u
+#define SCENE_CHANGES_LIGHTS_MOST 1024u
+struct scene_changes
+{
+	// the backend's frame it is for, and the light list's frame (the game's count of lists)
+	uint64_t frame;
+	uint32_t light_frame;
+	// the instance list was given whole (a set change: every built id may be another object's)
+	uint32_t instances_whole;
+	// the given instances that moved (their index in the given list), count of them; all moved past MOST
+	uint32_t moved_count, moved_all;
+	uint32_t moved[SCENE_CHANGES_INSTANCES_MOST];
+	// the light list's lights that changed (their index in the window's list) and the bits, count; all past MOST
+	uint32_t lights_count, lights_all;
+	uint32_t lights[SCENE_CHANGES_LIGHTS_MOST];
+	uint32_t light_bits[SCENE_CHANGES_LIGHTS_MOST];
+	// the level emitters' set came whole again (a new BSP: every emitter new)
+	uint32_t emitters_new;
+	// the lights in the list classed STILL and never demoted, of how many
+	uint32_t lights_still, lights_total;
+};
+#endif
+
+#endif
