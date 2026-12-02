@@ -807,8 +807,10 @@ the host's texture cache reads texels from. Each has a header of its own
 address, and is drawn as an image (xgpu_images.h) in its place: its first
 level decoded to RGBA as it is first bound, or as the map loads
 (xgpu_mcc_texture_prepare), and the levels past it made by the host
-(xbox_textures.c). A cube map or a volume has no image (images are 2D), nor
-does a P8 texture bound with no palette, and is not drawn. */
+(xbox_textures.c). A cube map, a volume or a P8 texture has no image
+(images are 2D, and a P8 texture's texels are read with the stage's
+palette): its texels are copied into contiguous memory as it is registered,
+its Data is their physical address, and it is drawn as any Xbox texture. */
 #define XGPU_MCC_TEXTURE_DATA 0xffffffffUL
 
 /* (mcc_texture_bridge.c) for an MCC texture's header: its description (a
