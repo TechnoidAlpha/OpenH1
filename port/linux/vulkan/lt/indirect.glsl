@@ -914,6 +914,19 @@ vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
     vec3 lit;
     bool held, lit_held;
     vec3 indirect = cache_whole(hit, coverage, held, lit, lit_coverage, lit_held);
+#ifdef LT_REFERENCE_BOUNCE
+    // (LT_REFERENCE_BOUNCE, a reference's own kernels (a kernel folder compiled with it, HALO_LT_SHADER_DIR): with
+    // the cache off (HALO_LT_INDIRECT=nocache: the workbench's reference, tools/rt2_bench.py's REFERENCE_ENV), the
+    // hit's own lights sampled, every kind, one shadow ray (hit_direct), and the dome unblocked by the share the normal
+    // faces: one bounce of every light, a lower bound of the bounce. Since the hits read the cache alone (#1686), a
+    // hit with it off has no lamp's light, so the reference of a level with no sky is its direct light alone. A
+    // compile-time mode: behind the uniform flag the bounce kernel was versioned, 264 KB to 1.04 MB)
+    if ((pass.control.w & CACHE_ON) == 0 && hit.hit && hit.attributes)
+    {
+        uint h = pcg4d(uvec4(uvec2(pixel), floatBitsToUint(salt) ^ uint(pass.history.y), 0x52454655u)).x;
+        return hit_direct(hit, pixel, salt + 2.0, h) + (real_sky() ? sky_light_facing(hit.shaded) : vec3(0.0));
+    }
+#endif
     if (!held && real_sky())
         indirect = sky_light_facing(hit.shaded);
     if (lit_held)
