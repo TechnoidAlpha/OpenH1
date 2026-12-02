@@ -128,6 +128,10 @@ struct xgpu_vulkan_lt_fog_screen
 void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
+/* the pre-pass's BEGIN: the image to draw this frame's inputs into, given
+the one the last frame's were drawn into, which the light pass keeps as its
+previous frame's in place of a copy (inputs itself where it kept none) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_inputs_next(struct xgpu_vulkan_image *inputs);
 /* why the last xgpu_vulkan_lt_draw bound no light (NULL: it bound one) */
 const char *xgpu_vulkan_lt_none_why(void);
 /* HALO_LT_E1=denoise, for the denoiser's A-SVGF gradients: the pass drawn

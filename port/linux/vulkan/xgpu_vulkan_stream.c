@@ -213,6 +213,13 @@ struct stream_target
 	(draws, clears, copies into it) */
 	struct xgpu_vulkan_image *depth_copy, *depth_copied_from;
 	uint32_t depth_writes, depth_copied;
+	/* (a depth target) the image a clear of the game's last cleared whole
+	(NULL: none), depth_writes just after it, and the depth it cleared to:
+	where depth_writes is still that, the image holds that depth alone
+	(prepass_prime_begin) */
+	struct xgpu_vulkan_image *depth_cleared;
+	uint32_t depth_cleared_writes;
+	float depth_cleared_value;
 };
 
 /* what a pipeline's shaders are made for besides its key */
@@ -1300,7 +1307,31 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 	if (target_get(stream.color))
 		target_get(stream.color)->written++;
 	if ((parts & XGPU_VULKAN_CLEAR_DEPTH) && target_get(stream.depth))
-		target_get(stream.depth)->depth_writes++;
+	{
+		struct stream_target *depth = target_get(stream.depth), *color = target_get(stream.color);
+		uint32_t index;
+
+		depth->depth_writes++;
+		/* (cleared whole, one sample, one layer, the image the stream's own,
+		no smaller colour bound with it (the clear's rectangles are kept
+		inside both): its depth that value alone until its next write) */
+		depth->depth_cleared = NULL;
+		for (index = 0; index < record->count && !stream.preparing && depth->image && !depth->multisampled &&
+			!depth->borrowed && depth->layers <= 1 && stream.views <= 1 &&
+			(!color || (color->width >= depth->width && color->height >= depth->height)); index++)
+		{
+			const int32_t *rectangle = record->rectangles[index];
+
+			if (rectangle[0] <= 0 && rectangle[1] <= 0 && (int64_t)rectangle[0] + rectangle[2] >= (int64_t)depth->width &&
+				(int64_t)rectangle[1] + rectangle[3] >= (int64_t)depth->height)
+			{
+				depth->depth_cleared = depth->image;
+				depth->depth_cleared_writes = depth->depth_writes;
+				depth->depth_cleared_value = record->depth;
+				break;
+			}
+		}
+	}
 	targets_bind();
 	/* Preparation clears nothing: the enumeration's frame is not seen, and
 	its draws are not drawn, so its clears were its only GPU work, each a
@@ -7318,15 +7349,43 @@ multisampled, transient, layered, of another format or size, or the walk
 is not played twice (the game walks the surfaces again, which need not be
 the same draws), the pre-pass's depth is cleared as before and nothing is
 handed on. HALO_WORLD_AO_DEPTH_UNSHARED=1 (for comparing) never hands it
-on. */
-static uint32_t prepass_prime_begin(void)
+on.
+Where the window's depth was cleared whole and nothing has written it
+since (depth_writes counts every write: the draws that write depth, the
+clears, the copies into it, as the soft effects' copy trusts), it holds the
+clear's depth alone: the pre-pass's is cleared to that depth (*cleared 1,
+*value it), the same clear of the same value into the same format the
+game's was, so the same texels as the copy, with no copy. */
+static uint32_t prepass_prime_begin(int *cleared, float *value)
 {
-	static int unshared = -1;
+	static int unshared = -1, said = -1;
 	struct stream_target *depth = target_get(stream.depth);
+	const struct xgpu_vulkan_image_description *window, *mine;
 
+	*cleared = 0;
 	if (debug_switch("HALO_WORLD_AO_DEPTH_UNSHARED", &unshared) || !depth || !depth->depth || depth->multisampled || depth->layers > 1 || !depth->image ||
-		!prepass.depth || !xgpu_vulkan_image_copy_depth(depth->image, prepass.depth))
+		!prepass.depth)
 		return 0;
+	window = xgpu_vulkan_image_description(depth->image);
+	mine = xgpu_vulkan_image_description(prepass.depth);
+	/* (xgpu_vulkan_image_copy_depth's conditions, which the copy back at
+	the END needs too) */
+	if (depth->depth_cleared == depth->image && depth->depth_cleared_writes == depth->depth_writes &&
+		window->format == mine->format && window->width == mine->width && window->height == mine->height &&
+		window->samples <= 1 && mine->samples <= 1 && window->depth_or_layers == mine->depth_or_layers)
+	{
+		*cleared = 1;
+		*value = depth->depth_cleared_value;
+	}
+	else if (!xgpu_vulkan_image_copy_depth(depth->image, prepass.depth))
+		return 0;
+	/* (said as it changes) */
+	if (said != *cleared)
+	{
+		said = *cleared;
+		host_logf(HOST_LOG_INFO, "vulkan: display.ambient_occlusion \"world\": the pre-pass's depth begun %s",
+			*cleared ? "from the window's clear (no copy)" : "as a copy of the window's (drawn into before the pre-pass)");
+	}
 	return stream.depth;
 }
 
@@ -7566,6 +7625,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 
 		/* (the decals of the view before composed, before this one's light) */
 		decal_compose_again();
+		/* (the last frame's inputs read for the last time: the light pass
+		keeps that image as its frame before's, no copy, and hands over the
+		one it kept until now, which this frame's are drawn into, cleared
+		whole below: xgpu_vulkan_lt_inputs_next. Before the checkpoint's
+		service, which saves and puts back the light pass's own) */
+		prepass.inputs = xgpu_vulkan_lt_inputs_next(prepass.inputs);
 		/* (the replay's checkpoint, between the frame before and this) */
 		xgpu_vulkan_lt_checkpoint_service();
 		/* (forward glass: this frame's pass, not the last's: glass_trace) */
@@ -7616,15 +7681,23 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		material.composed = material.owned = 0;
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END) */
-		prepass.primed_depth = record->replay ? prepass_prime_begin() : 0;
-		if (xgpu_vulkan_lt_mode() && prepass.guides)
-			xgpu_vulkan_set_motion_target(prepass.guides, prepass.inputs);
-		xgpu_vulkan_set_target_views(prepass.inputs, prepass.depth, 0, 1);
-		whole[0][0] = whole[0][1] = 0;
-		whole[0][2] = (int32_t)target->width;
-		whole[0][3] = (int32_t)target->height;
-		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
-			(prepass.primed_depth ? 0 : XGPU_VULKAN_CLEAR_DEPTH) | XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
+		{
+			int cleared = 0;
+			float value = 1.0f;
+
+			prepass.primed_depth = record->replay ? prepass_prime_begin(&cleared, &value) : 0;
+			if (xgpu_vulkan_lt_mode() && prepass.guides)
+				xgpu_vulkan_set_motion_target(prepass.guides, prepass.inputs);
+			xgpu_vulkan_set_target_views(prepass.inputs, prepass.depth, 0, 1);
+			whole[0][0] = whole[0][1] = 0;
+			whole[0][2] = (int32_t)target->width;
+			whole[0][3] = (int32_t)target->height;
+			/* (the depth cleared where it is not the window's copy: to 1, or
+			to the window's clear's depth, prepass_prime_begin) */
+			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+				(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) | XGPU_VULKAN_CLEAR_STENCIL, zero,
+				value, 0);
+		}
 		return;
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)

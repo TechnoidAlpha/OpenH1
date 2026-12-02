@@ -1143,6 +1143,9 @@ format, for xgpu_vulkan_fsr.c's work (in the GENERAL layout, as all are) */
 VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image);
 VkImageView xgpu_vulkan_image_view(const struct xgpu_vulkan_image *image);
 VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image);
+/* whether it was made a storage image too (a kernel may write it in place,
+through its view) */
+int xgpu_vulkan_image_storage(const struct xgpu_vulkan_image *image);
 
 /* (the core's, for xgpu_vulkan_rt.c) the early commands, begun: before the
 draws of the submission being recorded, which are ordered after them; and

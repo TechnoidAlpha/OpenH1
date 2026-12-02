@@ -1107,6 +1107,8 @@ struct xgpu_vulkan_image
 	pieces sampled it (its chain_number) */
 	uint64_t aside_read;
 	uint8_t pass_slot, clears[2], discarded[2], transient;
+	/* made with VK_IMAGE_USAGE_STORAGE_BIT (xgpu_vulkan_image_storage) */
+	uint8_t storage;
 };
 
 struct xgpu_vulkan_buffer
@@ -4802,6 +4804,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		free(image);
 		return NULL;
 	}
+	image->storage = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
 	vkGetImageMemoryRequirements(vk.device, image->image, &requirements);
 	if (!(image->transient ? memory_transient(&requirements, &image->memory) :
 		memory_own(description) ? memory_of_its_own(&requirements, &image->memory) :
@@ -5317,6 +5320,11 @@ VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image)
 VkImageView xgpu_vulkan_image_view(const struct xgpu_vulkan_image *image)
 {
 	return image ? image->sampled : VK_NULL_HANDLE;
+}
+
+int xgpu_vulkan_image_storage(const struct xgpu_vulkan_image *image)
+{
+	return image && image->storage;
 }
 
 VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image)
