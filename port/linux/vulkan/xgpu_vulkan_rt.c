@@ -2238,7 +2238,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	VkDescriptorBufferInfo table, cache, tree, outs, air;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
 	VkWriteDescriptorSet writes[7];
-	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
+	uint64_t serial = xgpu_vulkan_serial(), done;
 	uint32_t which, slot;
 	VkImageView stand_in, cube_stand_in;
 
@@ -2262,6 +2262,10 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 		rt.hit_set_used[rt.hit_current] = serial;
 		return rt.hit_sets[rt.hit_current];
 	}
+	/* (the GPU's progress asked of the driver only here, where a set is
+	written: every draw that reads the hits asks for the set, and the set
+	kept is its usual answer) */
+	done = xgpu_vulkan_completed();
 	/* (one no work not yet done reads; none: the oldest waited for, an
 	earlier submission's, never a set kept as it was: the table it names
 	may have grown since and the old one be let go of once the GPU is done

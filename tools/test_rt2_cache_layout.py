@@ -109,6 +109,31 @@ def without_main(text):
     return text[:start] + (text[end + 2:] if end >= 0 else "")
 
 
+def indirect_only(text):
+    """a source as the indirect kernel compiles it (tools/vulkan_lt_shaders.py's lt_indirect_spirv defines
+    LT_INDIRECT): the parts under `#ifndef LT_INDIRECT` (and `#ifdef LT_INDIRECT`'s #else) dropped. Other
+    conditionals are kept whole: their flags are the kernel's on some path. (lt/di.glsl's DI_GRID is tested only
+    under #ifndef LT_INDIRECT, in the direct light's own kernels, so it never meets SPECULAR_RAY's bit in one draw)"""
+    out, stack = [], []
+    for line in text.split("\n"):
+        word = line.strip()
+        if word.startswith("#if"):
+            # (each frame: [whether it is LT_INDIRECT's own, whether its part now is dropped])
+            mine = word in ("#ifndef LT_INDIRECT", "#ifdef LT_INDIRECT")
+            stack.append([mine, word == "#ifndef LT_INDIRECT"])
+            if mine:
+                continue
+        elif word.startswith("#else") and stack and stack[-1][0]:
+            stack[-1][1] = not stack[-1][1]
+            continue
+        elif word.startswith("#endif") and stack:
+            if stack.pop()[0]:
+                continue
+        if not any(frame[1] for frame in stack):
+            out.append(line)
+    return "\n".join(out)
+
+
 def flag_failures(texts):
     """the indirect kernel's control.w flags (texts: each source's text by its path, the backend's too): every flag
     its code tests (`flags & X`, `pass.control.w & X`, `& (X | Y)`), in any source it is made of, a bit of its own
@@ -118,7 +143,7 @@ def flag_failures(texts):
     problems, values, origin = [], {}, {}
     tested = set()
     for path in INDIRECT_SOURCES:
-        text = without_main(texts[path]) if path in WITHOUT_MAIN else texts[path]
+        text = indirect_only(without_main(texts[path]) if path in WITHOUT_MAIN else texts[path])
         for name, value in re.findall(r"^#define (\w+) +([0-9]+)u?\b\s*$", text, flags=re.M):
             values.setdefault(name, int(value))
             origin.setdefault(name, path.name)

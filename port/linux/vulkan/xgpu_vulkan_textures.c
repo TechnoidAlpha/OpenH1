@@ -729,7 +729,11 @@ static struct xgpu_vulkan_image *xbox_texture_get(const struct xgpu_stream_textu
 (palette: its palette, NULL none) */
 static struct entry *xbox_entry_current(const struct xgpu_stream_texture_stage *stage, const D3DCOLOR **palette_out)
 {
-	const D3DCOLOR *palette = readable(stage->palette, 256 * sizeof(D3DCOLOR)) ? host_pointer(stage->palette) : NULL;
+	/* (the palette's pages looked at only where it is read: a palettized
+	texture's, or the caller's; only P8 texels read it) */
+	BOOL palettized = ((stage->resource_format & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == FORMAT_PALETTIZED;
+	const D3DCOLOR *palette = (palettized || palette_out) && readable(stage->palette, 256 * sizeof(D3DCOLOR)) ?
+		host_pointer(stage->palette) : NULL;
 	struct entry *entry;
 	uint32_t serial, generation;
 
@@ -741,7 +745,7 @@ static struct entry *xbox_entry_current(const struct xgpu_stream_texture_stage *
 	if (host_render_record_active)
 	{
 		host_render_record_note(stage->resource, 5 * sizeof(uint32_t));
-		if (palette && ((stage->resource_format & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == FORMAT_PALETTIZED)
+		if (palette && palettized)
 			host_render_record_note(stage->palette, 256 * sizeof(D3DCOLOR));
 	}
 	entry = xbox_entry_find(stage, palette);

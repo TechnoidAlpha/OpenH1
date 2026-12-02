@@ -44,10 +44,11 @@ int xgpu_vulkan_lt_mode(void);
 (xgpu_vulkan_lt_sky.c): the faces the sky was drawn into this frame and
 each face's right, up and forward (the stream's sky_capture; NULL none);
 the map made from them at the frame's pass (xgpu_vulkan_lt_sky_frame;
-light 0: what a ray sees alone, no light); its kernel's pipelines asked
+light 0: what a ray sees alone, no light; cut: its tables made whole
+this frame, the pass's history begun again); its kernel's pipelines asked
 for with the pass's */
 void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*basis)[3][3]);
-void xgpu_vulkan_lt_sky_frame(int light);
+void xgpu_vulkan_lt_sky_frame(int light, int cut);
 void xgpu_vulkan_lt_sky_prepare(void);
 /* the pass's pipelines (its kernels', the unified direct light's, the
 denoiser's, the indirect light's) asked for as the map's are made, so that
