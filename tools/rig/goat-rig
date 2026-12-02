@@ -254,7 +254,11 @@ def cmd_build(argv):
             options.append("--dlss")
         configured = tree / "build.ninja"
         stamp = tree / "build" / ".rig-configure"
-        if not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options):
+        # (also when ninja cannot read the build.ninja an earlier commit wrote: it would stop on it before its own
+        # rule could run configure.py again)
+        if (not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options)
+                or subprocess.run(["ninja", "-t", "query", "build.ninja"], cwd=tree, env=build_env(),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
             say(f"configuring {tree.name}")
             with open(tree / "configure.log", "w") as log:
                 if subprocess.run([sys.executable, "configure.py", *options], cwd=tree, env=build_env(),
