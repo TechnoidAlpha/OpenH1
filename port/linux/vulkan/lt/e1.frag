@@ -33,6 +33,20 @@
 #extension GL_EXT_ray_tracing : require
 #endif
 
+// RAY_WALK(q, initialize) body: initialize (rayQueryInitializeEXT on q), then body for each candidate while
+// rayQueryProceedEXT(q). On RADV (LT_RQ_PROCEED_FIRST: the kernels' RADV set, xgpu_vulkan_lt.c's
+// xgpu_vulkan_lt_kernel) it is written with the proceed ahead of the initialize in the shader's order: RADV (Mesa
+// 26.3.1, still so in its main) reads a query's initialize after it has lowered and freed it, when it lowers the
+// query's next proceed (src/amd/vulkan/nir/radv_nir_lower_ray_queries.c, lower_rq_proceed's vars->initialize), which
+// crashed the pipeline compilers where that memory was reused; a proceed met ahead of every initialize of its query
+// has none to read. Every other driver keeps the plain walk: NVIDIA's faults (Xid 13) on the reordered one
+#ifdef LT_RQ_PROCEED_FIRST
+#define RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
+    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
+#else
+#define RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
+#endif
+
 #include "camera.glsl"
 #include "gradient_pixel.glsl"
 #include "hash.glsl"
@@ -594,11 +608,10 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
     for (uint walk = 0u; walk < 2u; walk++)
     {
         through = vec3(1.0);
-        if (walk == 0u)
+        RAY_WALK(q, if (walk == 0u)
             rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
         else
-            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
-        while (rayQueryProceedEXT(q))
+            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
         {
             int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
             bool taken = candidate == 0 ||
@@ -633,9 +646,8 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
             return 1.0;
         vec3 along = to / length_to;
         rayQueryEXT own;
-        rayQueryInitializeEXT(own, scene, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FIRST_PERSON, start, 0.0, along,
-            length_to);
-        while (rayQueryProceedEXT(own))
+        RAY_WALK(own, rayQueryInitializeEXT(own, scene, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FIRST_PERSON, start,
+            0.0, along, length_to))
         {
             if (alpha_passes(own, along, cone))
                 rayQueryConfirmIntersectionEXT(own);
@@ -1753,8 +1765,7 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     vec3 origin = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
     float distance = uintBitsToFloat(words.z);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05);
-    while (rayQueryProceedEXT(q))
+    RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05))
     {
         if (alpha_passes(q, d, vec2(0.0, pixel_angle())))
             rayQueryConfirmIntersectionEXT(q);

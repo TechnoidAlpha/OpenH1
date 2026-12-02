@@ -299,11 +299,11 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         t0 = t1 = 0.0;
         through0 = through1 = vec3(1.0);
         taken = 0;
-        if (walk == 0u)
+        // (RAY_WALK: lt/e1.frag's, RADV's own shape on RADV)
+        RAY_WALK(q, if (walk == 0u)
             rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
         else
-            rayQueryInitializeEXT(q, scene_candidates, 0u, mask, origin, 0.0, d, t_max);
-        while (rayQueryProceedEXT(q))
+            rayQueryInitializeEXT(q, scene_candidates, 0u, mask, origin, 0.0, d, t_max))
         {
             int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
             if (skip >= 0 && candidate != 0 && candidate == skip)
@@ -359,8 +359,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         {
             hit.through = vec3(1.0);
             rayQueryEXT again;
-            rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, hit.t);
-            while (rayQueryProceedEXT(again))
+            RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, hit.t))
             {
                 int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
                 vec3 through;
@@ -1056,8 +1055,8 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, bool roughne
     rayQueryEXT q;
     // (from the segment's start, not from the eye with a least distance: RADV's traversal does not cull by it)
     float start = max(distance - tolerance, 0.0);
-    rayQueryInitializeEXT(q, scene, 0u, MASK_REFLECTIONS, eye + d * start, 0.0, d, distance + tolerance - start);
-    while (rayQueryProceedEXT(q))
+    RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, MASK_REFLECTIONS, eye + d * start, 0.0, d,
+        distance + tolerance - start))
         if (alpha_passes(q, d, vec2(pixel_angle() * start, pixel_angle())))
             rayQueryConfirmIntersectionEXT(q);
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)

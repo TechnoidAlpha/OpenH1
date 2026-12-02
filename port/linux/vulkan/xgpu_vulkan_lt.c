@@ -591,6 +591,23 @@ unsigned xgpu_vulkan_lt_kernels_generation(void)
 	return lt_generation;
 }
 
+/* a ray-query kernel's words: its RADV set's (tools/vulkan_lt_shaders.py's RADV_KERNELS, <name>_radv: lt/e1.frag's
+RAY_WALK with its proceed ahead of its initialize) where the device's driver is RADV (the capabilities'
+ray_query_proceed_first), as RADV (Mesa 26.3.1, still so in its main) reads a query's initialize after it has
+lowered and freed it, when it lowers the query's next proceed (src/amd/vulkan/nir/radv_nir_lower_ray_queries.c,
+lower_rq_proceed's vars->initialize), which crashed the pipeline compilers; the plain set's elsewhere (NVIDIA's
+4090 faults on the RADV set's walks, Xid 13) */
+#define LT_RQ_KERNEL(source, name) { source, name, sizeof(name) / sizeof(uint32_t), name##_radv, \
+	sizeof(name##_radv) / sizeof(uint32_t) }
+
+static int lt_rq_proceed_first(void)
+{
+	struct xgpu_vulkan_capabilities capabilities;
+
+	xgpu_vulkan_capabilities(&capabilities);
+	return capabilities.ray_query_proceed_first;
+}
+
 VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 {
 	static const struct
@@ -598,6 +615,9 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		const char *source;
 		const uint32_t *words;
 		size_t count;
+		/* (a ray-query kernel's RADV set: LT_RQ_KERNEL) */
+		const uint32_t *radv_words;
+		size_t radv_count;
 	} kernels[] = {
 		{ "e1.vert", lt_e1_vertex_spirv, sizeof(lt_e1_vertex_spirv) / sizeof(uint32_t) },
 		{ "denoise_gradient.frag", lt_denoise_gradient_spirv, sizeof(lt_denoise_gradient_spirv) / sizeof(uint32_t) },
@@ -613,41 +633,34 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "denoise_guide.frag", lt_denoise_guide_spirv, sizeof(lt_denoise_guide_spirv) / sizeof(uint32_t) },
 		{ "denoise_guide_fold.frag", lt_denoise_guide_fold_spirv, sizeof(lt_denoise_guide_fold_spirv) / sizeof(uint32_t) },
 		/* (the indirect light and reflections: xgpu_vulkan_lt_indirect.c) */
-		{ "e1_indirect.frag", lt_indirect_spirv, sizeof(lt_indirect_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_indirect.frag", lt_indirect_spirv),
 		/* (its modes that light hits, a kernel each: lt/indirect.glsl's LT_PART_*) */
-		{ "e1_indirect_grid.frag", lt_indirect_grid_spirv, sizeof(lt_indirect_grid_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_bounce.frag", lt_indirect_bounce_spirv, sizeof(lt_indirect_bounce_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_indirect_grid.frag", lt_indirect_grid_spirv),
+		LT_RQ_KERNEL("e1_indirect_bounce.frag", lt_indirect_bounce_spirv),
 		/* (the bounce as a raygen kernel: lt/indirect.glsl's LT_RAYGEN) */
-		{ "e1_indirect_bounce.rgen", lt_indirect_bounce_raygen_spirv,
-			sizeof(lt_indirect_bounce_raygen_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_specular.frag", lt_indirect_specular_spirv,
-			sizeof(lt_indirect_specular_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_cache.frag", lt_indirect_cache_spirv, sizeof(lt_indirect_cache_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_cache_atomic.frag", lt_indirect_cache_atomic_spirv,
-			sizeof(lt_indirect_cache_atomic_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_indirect_bounce.rgen", lt_indirect_bounce_raygen_spirv),
+		LT_RQ_KERNEL("e1_indirect_specular.frag", lt_indirect_specular_spirv),
+		LT_RQ_KERNEL("e1_indirect_cache.frag", lt_indirect_cache_spirv),
+		LT_RQ_KERNEL("e1_indirect_cache_atomic.frag", lt_indirect_cache_atomic_spirv),
 		/* (the grid and the reflections as raygen kernels: xgpu_vulkan_lt_indirect.c's indirect_launch) */
-		{ "e1_indirect_grid.rgen", lt_indirect_grid_raygen_spirv, sizeof(lt_indirect_grid_raygen_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_specular.rgen", lt_indirect_specular_raygen_spirv,
-			sizeof(lt_indirect_specular_raygen_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_indirect_grid.rgen", lt_indirect_grid_raygen_spirv),
+		LT_RQ_KERNEL("e1_indirect_specular.rgen", lt_indirect_specular_raygen_spirv),
 		/* (the unified direct light: lt/di.glsl) */
-		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_di.frag", lt_e1_di_spirv),
 		/* (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR) */
-		{ "e1_di_reservoir.frag", lt_e1_di_reservoir_spirv, sizeof(lt_e1_di_reservoir_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_di_reservoir.frag", lt_e1_di_reservoir_spirv),
 		/* (the level's light sources' reservoirs alone; the main draw with
 		RIS: lt/di.glsl's LT_DI_LEVEL, LT_DI_RIS) */
-		{ "e1_di_reservoir_level.frag", lt_e1_di_reservoir_level_spirv,
-			sizeof(lt_e1_di_reservoir_level_spirv) / sizeof(uint32_t) },
-		{ "e1_di_ris.frag", lt_e1_di_ris_spirv, sizeof(lt_e1_di_ris_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_di_reservoir_level.frag", lt_e1_di_reservoir_level_spirv),
+		LT_RQ_KERNEL("e1_di_ris.frag", lt_e1_di_ris_spirv),
 		/* (its reservoirs' draws launched as raygen kernels: lt/di.glsl's
 		LT_DI_LAUNCH, lt_reservoir_draw) */
-		{ "e1_di_reservoir.rgen", lt_e1_di_reservoir_raygen_spirv,
-			sizeof(lt_e1_di_reservoir_raygen_spirv) / sizeof(uint32_t) },
-		{ "e1_di_reservoir_level.rgen", lt_e1_di_reservoir_level_raygen_spirv,
-			sizeof(lt_e1_di_reservoir_level_raygen_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_di_reservoir.rgen", lt_e1_di_reservoir_raygen_spirv),
+		LT_RQ_KERNEL("e1_di_reservoir_level.rgen", lt_e1_di_reservoir_level_raygen_spirv),
 		/* (its main draw as two raygen kernels, its shading and its rays:
 		lt/di.glsl's LT_DI_SHADE, LT_DI_TRACE, lt_di_wave) */
-		{ "e1_di_shade.rgen", lt_e1_di_shade_spirv, sizeof(lt_e1_di_shade_spirv) / sizeof(uint32_t) },
-		{ "e1_di_trace.rgen", lt_e1_di_trace_spirv, sizeof(lt_e1_di_trace_spirv) / sizeof(uint32_t) },
+		LT_RQ_KERNEL("e1_di_shade.rgen", lt_e1_di_shade_spirv),
+		LT_RQ_KERNEL("e1_di_trace.rgen", lt_e1_di_trace_spirv),
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
@@ -673,7 +686,9 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 
 	for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
 		if (!strcmp(kernels[index].source, source))
-			return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
+			return kernels[index].radv_words && lt_rq_proceed_first() ?
+				lt_shader(kernels[index].source, kernels[index].radv_words, kernels[index].radv_count) :
+				lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
 	return VK_NULL_HANDLE;
 }
 
@@ -887,7 +902,10 @@ static int lt_shaders(void)
 	if (lt.failed)
 		return 0;
 	lt.vertex = lt_shader("e1.vert", lt_e1_vertex_spirv, sizeof(lt_e1_vertex_spirv) / sizeof(uint32_t));
-	lt.fragment = lt_shader("e1.frag", lt_e1_spirv, sizeof(lt_e1_spirv) / sizeof(uint32_t));
+	/* (its RADV set's on RADV: LT_RQ_KERNEL) */
+	lt.fragment = lt_rq_proceed_first() ?
+		lt_shader("e1.frag", lt_e1_spirv_radv, sizeof(lt_e1_spirv_radv) / sizeof(uint32_t)) :
+		lt_shader("e1.frag", lt_e1_spirv, sizeof(lt_e1_spirv) / sizeof(uint32_t));
 	memset(&sampler, 0, sizeof(sampler));
 	sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_POINT;
 	sampler.mip = XGPU_VULKAN_MIP_NONE;

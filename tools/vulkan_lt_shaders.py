@@ -112,6 +112,12 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_instances_spirv", "instances.comp", []),
            # (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
            ("lt_emitters_spirv", "emitters.comp", [])]
+# (the ray-query kernels' RADV set, <name>_radv: lt/e1.frag's RAY_WALK written with its proceed ahead of its
+# initialize (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
+# radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c's xgpu_vulkan_lt_kernel takes them on RADV alone.
+# Not KERNELS' (the workbench's reloads and their names are the plain set's)
+RADV_KERNELS = [(f"{name}_radv", source, [*defines, "LT_RQ_PROCEED_FIRST"]) for name, source, defines in KERNELS
+                if source == "e1.frag"]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -173,8 +179,9 @@ def text(glslang=None, validate=True) -> str:
         "",
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate), KERNELS))
-    for (name, _, _), words in zip(KERNELS, made):
+        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
+                             KERNELS + RADV_KERNELS))
+    for (name, _, _), words in zip(KERNELS + RADV_KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
@@ -223,7 +230,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         return 1
     if args.check:
-        print(f"{len(KERNELS)} light-transport kernels compile")
+        print(f"{len(KERNELS)} light-transport kernels compile, and {len(RADV_KERNELS)} of their RADV set")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds

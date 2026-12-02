@@ -516,6 +516,14 @@ enum
 };
 BOOL xgpu_spirv_world_ao_pass(int pass, const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module);
 
+/* the device's driver is RADV (the Vulkan backend's, as its device is
+made): every ray query's walk the shaders make from then on is written with
+its proceed ahead of its initialize (xgpu_spirv.c's ray_walk_begin), as
+RADV's lowering reads a freed initialize otherwise (Mesa 26.3.1 and its
+main: radv_nir_lower_ray_queries.c's lower_rq_proceed). FALSE (the plain
+walk) until told */
+void xgpu_spirv_ray_query_proceed_first(BOOL first);
+
 /* display.shadows "ray_traced" (xgpu_backend.h's xgpu_backend_rt_shadows):
 its pass's pixel shader, drawn with world_ao_pass's vertex shader (the
 triangle over the viewport): the scene's depth at texture 0, a header of
