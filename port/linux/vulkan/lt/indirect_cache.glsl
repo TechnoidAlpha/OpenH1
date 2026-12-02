@@ -20,13 +20,13 @@
 // less than 0 (light is never negative): evaluated with each hit's own normal, so a floor and a wall in one cell, or a
 // bump's tilt, each see their own light.
 //
-// The lit layers: the direct irradiance over pi its surfaces receive from the lights themselves, every source but
-// the narrow suns (indirect.glsl's SUNS_NARROW: their sharp shadows are each reader's own ray), static (the level's
-// light sources, the wide suns and fills) and dynamic (the dynamic lights, the flashlight, the objects' lamps) apart
-// as the indirect's. Kept per face as a mean (no direction: the hit's direct sample sums several lights), from the
-// next-event samples the update already takes at each path's first hit (v1). So with the hit's own albedo and
-// emission an entry gives a point's whole outgoing light, emission + albedo x (narrow suns + lit + indirect), as
-// SHaRC's and Lumen's surface caches do, the texture's detail left to the reader's own material. The lit layers and
+// The lit layers: the direct irradiance over pi its surfaces receive from the lights themselves, every source,
+// static (the level's light sources, the suns and fills, the narrow suns among them) and dynamic (the dynamic lights,
+// the flashlight, the objects' lamps) apart as the indirect's. Kept per face as a mean (no direction: the hit's direct
+// sample sums several lights), from the next-event samples the update already takes at each path's first hit (v1:
+// indirect.glsl's cache_vertex). So with the hit's own albedo and emission an entry gives a point's whole outgoing
+// light, emission + albedo x (lit + indirect), and a bounce's or a reflection's hit samples no light and traces no
+// shadow ray itself where the cache holds it (indirect.glsl's hit_cached), as SHaRC's and Lumen's surface caches do, the texture's detail left to the reader's own material. The lit layers and
 // the indirect ones never hold the same light: the indirect samples are what a ray meets (a surface's reflected
 // light, the dome), never a light's own emission or a sun's disk.
 //

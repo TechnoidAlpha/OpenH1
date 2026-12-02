@@ -633,19 +633,6 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		lt/di.glsl's LT_DI_SHADE, LT_DI_TRACE, lt_di_wave) */
 		{ "e1_di_shade.rgen", lt_e1_di_shade_spirv, sizeof(lt_e1_di_shade_spirv) / sizeof(uint32_t) },
 		{ "e1_di_trace.rgen", lt_e1_di_trace_spirv, sizeof(lt_e1_di_trace_spirv) / sizeof(uint32_t) },
-		/* (the lean light transport's set, HALO_LT_LEAN=1: LT_LEAN, each
-		taken in its <name>.frag's place, xgpu_vulkan_lt_lean) */
-		{ "e1_indirect_lean.frag", lt_indirect_lean_spirv, sizeof(lt_indirect_lean_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_grid_lean.frag", lt_indirect_grid_lean_spirv,
-			sizeof(lt_indirect_grid_lean_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_bounce_lean.frag", lt_indirect_bounce_lean_spirv,
-			sizeof(lt_indirect_bounce_lean_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_specular_lean.frag", lt_indirect_specular_lean_spirv,
-			sizeof(lt_indirect_specular_lean_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_cache_lean.frag", lt_indirect_cache_lean_spirv,
-			sizeof(lt_indirect_cache_lean_spirv) / sizeof(uint32_t) },
-		{ "e1_indirect_cache_atomic_lean.frag", lt_indirect_cache_atomic_lean_spirv,
-			sizeof(lt_indirect_cache_atomic_lean_spirv) / sizeof(uint32_t) },
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
@@ -666,34 +653,12 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		/* (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make) */
 		{ "emitters.comp", lt_emitters_spirv, sizeof(lt_emitters_spirv) / sizeof(uint32_t) },
 	};
-	size_t index, length = strlen(source);
-	char lean[64];
+	size_t index;
 
-	/* (the lean light transport's kernel in its place, where it has one) */
-	if (xgpu_vulkan_lt_lean() && length > 5 && length < sizeof(lean) - 5 && !strcmp(source + length - 5, ".frag"))
-	{
-		snprintf(lean, sizeof(lean), "%.*s_lean.frag", (int)(length - 5), source);
-		for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
-			if (!strcmp(kernels[index].source, lean))
-				return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
-	}
 	for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
 		if (!strcmp(kernels[index].source, source))
 			return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
 	return VK_NULL_HANDLE;
-}
-
-/* the lean light transport (HALO_LT_LEAN=1, ~/dev/rt2-speed-architecture.md):
-the same passes with the indirect light's kernels of LT_LEAN (lt/e1.frag's
-LEAN_*): the radiance cache's update paths and the light grid trace one shadow
-ray a hit for all its lights (one_*), the radiance cache's lit layers hold the
-narrow suns too, so a bounce's or a reflection's hit traces none. Off by
-default; read where the kernels are made (a reload reads it again) */
-int xgpu_vulkan_lt_lean(void)
-{
-	const char *given = getenv("HALO_LT_LEAN");
-
-	return given && !strcmp(given, "1");
 }
 
 const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
