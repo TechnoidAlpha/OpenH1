@@ -6407,8 +6407,11 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	BOOL light_model = lt_lights_pass_on() != 0;
 
 	inputs.lights_count = 0;
-	dynamic_lights.reach_count = 0;
-	dynamic_lights.model_reach_count = 0;
+	/* (the lights' reach, for the draws parted by it, lights_reach_parted:
+	none found with the ray-traced lighting's light model, whose draws are
+	never parted; -1, as not known) */
+	dynamic_lights.reach_count = light_model ? -1 : 0;
+	dynamic_lights.model_reach_count = light_model ? -1 : 0;
 	dynamic_lights.model_unreached = FALSE;
 	halos->count = 0;
 	if (!halo_dynamic_lights_walked())
@@ -6457,9 +6460,12 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 
 		if (!(light->radius > 0.0f))
 			continue;
-		memcpy(dynamic_lights.model_reach[dynamic_lights.model_reach_count], light->position, 3 * sizeof(float));
-		dynamic_lights.model_reach[dynamic_lights.model_reach_count++][3] = LIGHT_REACH(light->radius);
-		if (!(light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+		if (!light_model)
+		{
+			memcpy(dynamic_lights.model_reach[dynamic_lights.model_reach_count], light->position, 3 * sizeof(float));
+			dynamic_lights.model_reach[dynamic_lights.model_reach_count++][3] = LIGHT_REACH(light->radius);
+		}
+		if (!light_model && !(light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
 		{
 			float *reach = dynamic_lights.reach[dynamic_lights.reach_count];
 
