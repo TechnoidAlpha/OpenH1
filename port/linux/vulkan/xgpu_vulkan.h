@@ -813,7 +813,21 @@ thread of its own the first time it is asked for; FALSE until it is made
 an RGBA32_UINT image it writes too (set 5's binding 1, lt/e1.frag's
 wave_records_out; NULL none), for a kernel whose outputs are records for
 the next one (xgpu_vulkan_lt.c's lt_di_wave): with it the outputs may all be
-NULL */
+NULL.
+list (XGPU_VULKAN_TRACE_*): a launch over the work lists (set 5's binding
+2, lt/e1.frag's work_list): MARK the rectangle's launch that writes them
+(their counts set to 0 first), FRONT and BACK a launch of one thread for
+each item of that list, its count the GPU's (vkCmdTraceRaysIndirectKHR:
+width and height not read); room the lists' items' room (the rectangle's
+texels), the same for a MARK and the launches over what it wrote. Only
+where xgpu_vulkan_trace_lists */
+enum
+{
+	XGPU_VULKAN_TRACE_RECTANGLE,
+	XGPU_VULKAN_TRACE_MARK,
+	XGPU_VULKAN_TRACE_FRONT,
+	XGPU_VULKAN_TRACE_BACK
+};
 struct xgpu_vulkan_trace
 {
 	VkShaderModule raygen;
@@ -822,8 +836,13 @@ struct xgpu_vulkan_trace
 	struct xgpu_vulkan_image *outputs[3], *records;
 	int32_t origin[2];
 	uint32_t width, height;
+	uint32_t list, room;
 };
 int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *trace);
+/* whether the device launches over work lists (xgpu_vulkan_trace's list):
+launches whose counts the GPU writes (the ray-tracing pipelines' indirect
+launch) and the raygen kernels' subgroups' ballots (their appends) */
+int xgpu_vulkan_trace_lists(void);
 /* whether the raygen kernel's pipeline is made (its making begun where it
 is not yet asked for): a caller whose work is two kernels in turn asks both
 first, so that it never draws the first without the second */

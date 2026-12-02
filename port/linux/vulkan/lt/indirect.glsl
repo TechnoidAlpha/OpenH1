@@ -2425,10 +2425,29 @@ float grid_distance(float s, float near, float far)
     return near * pow(far / near, s / float(GRID_DEPTH));
 }
 
-// GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
-vec4 grid_main(ivec2 texel, out vec4 moments)
+// GRID's cell before its light: what grid_cell finds, which grid_light goes on from
+struct GridCell
 {
-    moments = vec4(0.0);
+    vec3 p, n, side, air_e0, air_e1, air_sky, mean0, mean1;
+    float coverage, count, mean_sky;
+    bool known;
+    uint h;
+};
+
+// GRID's cell (its texel) sorted before any light is sampled: GRID_HIDDEN behind every surface near it (its light 0),
+// GRID_KEPT its history kept as it is (grid_kept), else its light made (grid_light): GRID_KNOWN where the cache holds
+// its point (no ray), GRID_TRACED where it traces its indirect ray. A cell's sort and its light are one function of
+// its texel and the frame's inputs, so the grid's work list (LT_GRID_MARK, LT_GRID_LIST) sorts each cell as the
+// whole launch does
+#define GRID_HIDDEN 0
+#define GRID_KEPT 1
+#define GRID_KNOWN 2
+#define GRID_TRACED 3
+int grid_cell(ivec2 texel, out GridCell c)
+{
+    c.p = c.n = c.side = c.air_e0 = c.air_e1 = c.air_sky = c.mean0 = c.mean1 = vec3(0.0);
+    c.coverage = c.count = c.mean_sky = 0.0;
+    c.known = false;
     int column = texel.x, slice = texel.y / GRID_HEIGHT, row = texel.y - slice * GRID_HEIGHT;
     uint h = seed(texel, 23u);
     vec3 jitter = vec3(random(h), random(h), random(h));
@@ -2452,7 +2471,10 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             farthest = max(farthest, (words.y & INPUT_PRESENT) != 0u ? uintBitsToFloat(words.z) / length(r) : far);
         }
         if (grid_distance(float(slice) - 1.0, near, far) > farthest)
-            return vec4(0.0);
+        {
+            c.h = h;
+            return GRID_HIDDEN;
+        }
     }
     float z = grid_distance(float(slice) + jitter.z, near, far);
     vec3 eye = pass.camera[0].xyz, p = eye + ray * z;
@@ -2471,7 +2493,6 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     float index = mod(pass.history.y, 64.0) + 0.5, turn = random(h);
     float cz = 1.0 - 2.0 * fract(index / 64.0 + turn), phi = 2.3999632 * index + 6.2831853 * random(h);
     vec3 n = vec3(sqrt(max(1.0 - cz * cz, 0.0)) * vec2(cos(phi), sin(phi)), cz);
-    Hit here = air_hit(p, n, 0.0);
     // (the indirect light, smooth over the sphere, on n's face one frame and -n's the next: its mean over every
     // normal the same)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
@@ -2484,8 +2505,6 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     // scene. No path beyond that hit and no light sampled there: the cache holds them
     // (~/dev/rt2-speed-architecture.md). The lightmap is no light here (an offline reference only). The two through
     // hit_path's one call)
-    vec3 front = vec3(0.0), indirect = vec3(0.0);
-    bool escaped = false;
     float coverage = 0.0;
     vec3 air_e0 = vec3(0.0), air_e1 = vec3(0.0), air_sky = vec3(0.0);
     bool held = (pass.control.w & CACHE_ON) != 0 && cache_volume(p, air_e0, air_e1, air_sky, coverage);
@@ -2524,17 +2543,49 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     // point whole (its own ray otherwise), no dynamic light in reach and the cache's open-air entry there settled (no
     // movable object met))
     float cap = max(pass.indirect[3].w, 1.0);
+    bool kept = false;
     if (!rotation_turn(texel, GRID_WIDTH, uint(cap)) && count >= cap && held && coverage >= 1.0 &&
         !dynamic_lights_reach(p))
     {
         int level = int(floor(cache_volume_level(p)));
         if (cache_entry_settled(cache_entry(ivec3(floor(p / exp2(float(level)))), level, CACHE_VOLUME), 0.0,
             rotation_frame(), uint(DYNAMIC_FRAMES)))
-        {
-            moments = vec4(mean1, count);
-            return vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0));
-        }
+            kept = true;
     }
+    c.p = p;
+    c.n = n;
+    c.side = side;
+    c.air_e0 = air_e0;
+    c.air_e1 = air_e1;
+    c.air_sky = air_sky;
+    c.mean0 = mean0;
+    c.mean1 = mean1;
+    c.coverage = coverage;
+    c.count = count;
+    c.mean_sky = mean_sky;
+    c.known = known;
+    c.h = h;
+    return kept ? GRID_KEPT : known ? GRID_KNOWN : GRID_TRACED;
+}
+
+// a GRID_KEPT cell's history as it is: e0 and live; e1 and the count into moments
+vec4 grid_kept(GridCell c, out vec4 moments)
+{
+    moments = vec4(c.mean1, c.count);
+    return vec4(max(c.mean0, vec3(0.0)), max(c.mean_sky, 0.0));
+}
+
+// a GRID_KNOWN or GRID_TRACED cell's light: e0 and live; e1 and the count into moments
+vec4 grid_light(ivec2 texel, GridCell c, out vec4 moments)
+{
+    vec3 p = c.p, n = c.n, side = c.side, air_e0 = c.air_e0, air_e1 = c.air_e1, air_sky = c.air_sky;
+    vec3 mean0 = c.mean0, mean1 = c.mean1;
+    float count = c.count, mean_sky = c.mean_sky, cap = max(pass.indirect[3].w, 1.0);
+    bool known = c.known;
+    uint h = c.h;
+    Hit here = air_hit(p, n, 0.0);
+    vec3 front = vec3(0.0), indirect = vec3(0.0);
+    bool escaped = false;
     // (where known, the static lights' direct light (the level's light sources, the wide suns and fills: hit_kinds'
     // HIT_STATIC) is the open-air entries' too: their samples hold it, one plane facing a uniform normal at the
     // update's open-air point, the estimator this cell's own face 0 is, written into the same moments and lit layer
@@ -2589,6 +2640,19 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     mean_sky += (sky - mean_sky) / count;
     moments = vec4(mean1, count);
     return vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0));
+}
+
+// GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
+vec4 grid_main(ivec2 texel, out vec4 moments)
+{
+    moments = vec4(0.0);
+    GridCell c;
+    int sort = grid_cell(texel, c);
+    if (sort == GRID_HIDDEN)
+        return vec4(0.0);
+    if (sort == GRID_KEPT)
+        return grid_kept(c, moments);
+    return grid_light(texel, c, moments);
 }
 
 // the fog's in-scattered light from the eye to the middle of a cell (lt/fog.glsl: the medium Halo's fog data
@@ -2909,9 +2973,54 @@ void main()
 // xgpu_vulkan_lt_indirect.c's indirect_pipeline has them for the part's flags); the bounce's with trace's reorder
 // (LT_REORDER, trace_order), which only a raygen shader has. The same code runs faster launched than drawn on a
 // 4090 (~/dev/rt2-nsight-findings.md, "the compiler cliff")
+#ifdef LT_GRID_MARK
+// LT_GRID_MARK (with LT_PART_GRID: e1_indirect_grid_mark.rgen, xgpu_vulkan_lt_indirect.c's indirect_grid_listed): the
+// grid's cells sorted (grid_cell), the hidden and kept ones' texels written here (theirs is no light to make), the
+// others put in the work lists, the known ones (no ray) in the front list and the traced ones in the back list, so that
+// LT_GRID_LIST lights each list in full waves of like work: GPU-sized launches (vkCmdTraceRaysIndirectKHR) whose counts
+// these appends write. A subgroup's items are appended with one atomic: its lowest active thread adds the subgroup's
+// count, the others take their places after the base it broadcasts (every thread reaches both appends)
+uint work_list_append(bool wanted, uint counter)
+{
+    uvec4 ballot = subgroupBallot(wanted);
+    uint total = subgroupBallotBitCount(ballot), base = 0u;
+    if (total > 0u && subgroupElect())
+        base = atomicAdd(work_list.words[counter], total);
+    base = subgroupBroadcastFirst(base);
+    return base + subgroupBallotExclusiveBitCount(ballot);
+}
+
 void main()
 {
+    ivec2 pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    GridCell c;
+    int sort = grid_cell(pixel, c);
+    if (sort == GRID_HIDDEN || sort == GRID_KEPT)
+    {
+        vec4 moments = vec4(0.0);
+        vec4 kept = sort == GRID_KEPT ? grid_kept(c, moments) : vec4(0.0);
+        imageStore(raygen_out[0], pixel, kept);
+        imageStore(raygen_out[1], pixel, moments);
+    }
+    uint item = uint(pixel.x) | (uint(pixel.y) << 16);
+    uint front = work_list_append(sort == GRID_KNOWN, 0u), back = work_list_append(sort == GRID_TRACED, 4u);
+    if (sort == GRID_KNOWN && front < raygen_origin.room)
+        work_list.words[WORK_LIST_ITEMS + front] = item;
+    else if (sort == GRID_TRACED && back < raygen_origin.room)
+        work_list.words[WORK_LIST_ITEMS + raygen_origin.room - 1u - back] = item;
+}
+#else
+void main()
+{
+#ifdef LT_GRID_LIST
+    // (LT_GRID_LIST: a thread a work list's item (LT_GRID_MARK's), the front list's (list 2) or the back list's)
+    uint at = raygen_origin.list == 2u ? WORK_LIST_ITEMS + gl_LaunchIDEXT.x :
+        WORK_LIST_ITEMS + raygen_origin.room - 1u - gl_LaunchIDEXT.x;
+    uint item = work_list.words[at];
+    raygen_pixel = ivec2(int(item & 0xFFFFu), int(item >> 16));
+#else
     raygen_pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+#endif
     result = bounce_history = guide_2 = vec4(0.0);
     indirect_main();
     int flags = pass.control.w;
@@ -2921,4 +3030,5 @@ void main()
     if ((flags & GUIDES) != 0 && (flags & (BOUNCE_HISTORY | SPECULAR_RAY)) != 0)
         imageStore(raygen_out[2], raygen_pixel, guide_2);
 }
+#endif
 #endif

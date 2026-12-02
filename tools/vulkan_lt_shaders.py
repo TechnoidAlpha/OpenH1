@@ -75,6 +75,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # xgpu_vulkan_lt_indirect.c's indirect_launch)
            ("lt_indirect_grid_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN"]),
            ("lt_indirect_specular_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_RAYGEN"]),
+           # (the grid's cells sorted into work lists, then each list lit in full waves by launches whose counts the
+           # GPU writes: lt/indirect.glsl's LT_GRID_MARK and LT_GRID_LIST, xgpu_vulkan_lt_indirect.c's
+           # indirect_grid_listed)
+           ("lt_indirect_grid_mark_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN", "LT_GRID_MARK"]),
+           ("lt_indirect_grid_list_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN", "LT_GRID_LIST"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
@@ -127,8 +132,9 @@ def kernel_name(source: str, defines=()) -> str:
         for define in defines:
             if define.startswith("LT_PART_"):
                 atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
+                listed = "_mark" if "LT_GRID_MARK" in defines else "_list" if "LT_GRID_LIST" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}{stage}")
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}{listed}{stage}")
         return source.replace(".frag", "_indirect.frag")
     if "LT_DI" in defines:
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):
