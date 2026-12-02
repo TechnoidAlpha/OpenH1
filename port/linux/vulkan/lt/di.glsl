@@ -1666,6 +1666,68 @@ bool di_store_pixel(ivec2 pixel, uvec4 words, vec3 shaded, out vec3 e)
         return false;
     return store_direct(primitive, b, normalize(normal), shaded, e);
 }
+
+#ifdef LT_DI_LEVEL
+// the difference term (~/dev/rt2-live-bake-design.md section 3, milestone 3): the level's light sources' light that the
+// objects block at a structure pixel the store lights. The store's direct layer is that light through the still world
+// alone (its shadow rays' mask RT_MASK_STRUCTURE, lt/store_bake.glsl), E_s = integral of f T_s; the pixel's is through
+// everything, integral of f T_s T_o (T a segment's transmittance: through_from's, the product over the surfaces it
+// passes, so the still world's and the objects' multiply), so it is E_s less D = integral of f T_s (1 - T_o). One
+// sample of D: a light of the level's drawn as one of di_ris's candidates is (the light tree's leaves by their share
+// of the two techniques' power, tree_candidates's, else the cell's groups), f over its chance (unbiased for the
+// unshadowed integral, so f T_s (1 - T_o) over it is for D), its ray through the objects alone (di_light's mask less
+// the still world's); only where they take light away (T_o < 1, the pixels in an object's shadow) a second through the
+// still world alone. Exact in expectation, whatever the store's error. One candidate, not di_ris's RIS: D is 0 but
+// where objects block, so the pixels pay one draw and one ray, the RIS's candidates (1.1 ms of b30's frame) none
+vec3 di_store_blocked(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver)
+{
+    uint h = seed(pixel, 11u);
+    float tree = tree_power() / (TREE_PI * TREE_PI), groups = pass.di_power.x;
+    float share = tree > 0.0 ? (groups > 0.0 ? tree / (tree + groups) : 1.0) : 0.0;
+    float chance;
+    int row;
+    vec2 xi;
+    if (random(h) < share)
+    {
+        int leaf = tree_pick(hash_next(h), chance);
+        xi = vec2(random(h), random(h));
+        if (leaf < 0)
+            return vec3(0.0);
+        chance *= tree_leaf_draw(uint(leaf), p, xi) * share;
+        row = DI_TREE_ROW + leaf;
+    }
+    else
+    {
+        if (!(groups > 0.0))
+            return vec3(0.0);
+        di_cell_read(p + n * 0.02);
+        float u = random(h), v = random(h);
+        xi = vec2(random(h), random(h));
+        int group = di_group_pick(u);
+        if (group < 0)
+            return vec3(0.0);
+        chance = di_group_chance(group) * (1.0 - share);
+        row = di_candidate_draw(group, chance, v, xi, p);
+        if (row < 0)
+            return vec3(0.0);
+    }
+    if (!(chance > 0.0))
+        return vec3(0.0);
+    vec3 blocked = di_light(row, p, n, shaded, xi, receiver) / chance;
+    if (di_ray_t <= 0.0 || all(equal(blocked, vec3(0.0))))
+        return vec3(0.0);
+    // (the two walks through one call: one copy of its code for the shader compiler)
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 through = through_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier,
+            di_ray_mask & (k == 0 ? ~RT_MASK_STRUCTURE : RT_MASK_STRUCTURE));
+        if (k == 0 && all(equal(through, vec3(1.0))))
+            return vec3(0.0);
+        blocked *= k == 0 ? 1.0 - through : through;
+    }
+    return blocked;
+}
+#endif
 #endif
 
 // (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
@@ -1846,7 +1908,8 @@ void main()
         vec3 stored;
         if (di_store_pixel(pixel, words, shaded, stored))
         {
-            result = vec4(DI_STORE_MARK, stored);
+            // (less what the objects block of it: di_store_blocked)
+            result = vec4(DI_STORE_MARK, stored - di_store_blocked(pixel, p, n, shaded, receiver));
             return;
         }
 #endif
