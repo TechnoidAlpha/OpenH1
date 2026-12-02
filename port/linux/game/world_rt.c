@@ -2015,7 +2015,7 @@ static int world_rt_preload_materials(struct world_rt_preload_count *counted, st
 		key.permutation = source->permutation;
 		key.as_model = source->as_model;
 		for (index = 0; world_rt.materials && index < world_rt.material_count; index++)
-			if (!memcmp(&world_rt.materials[index], &key, sizeof(key)))
+			if (memcmp(&key, &world_rt.materials[index], sizeof(key)) == 0)
 				break;
 		if (world_rt.materials && index < world_rt.material_count)
 			continue;
