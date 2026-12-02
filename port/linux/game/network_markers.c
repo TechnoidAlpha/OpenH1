@@ -12,7 +12,9 @@ button) or, on a controller, PING in its Button Remapping, which with the
 stock layouts is D-pad Right (xinput_sdl.c then keeps that direction's
 strafe from the game while pings can be sent).
 
-What the ping is on: the first of the units, vehicles, weapons and equipment
+What the ping is on: a door the aim hits (a machine whose type is a door,
+device_machines.c's _machine_type_door: drawn with its outline, its arrow
+at its middle); else the first of the units, vehicles, weapons and equipment
 the aim passes near (within MARKER_PICK_TANGENT of the line, a small item's
 reach as one of MARKER_PICK_SMALLEST_RADIUS, before what it hits or lying
 just past it: network_markers_pick), followed as it moves and drawn over it;
@@ -123,6 +125,7 @@ test_hud_marks.py's.
 #include "interface/weapon_hud_interface_definition.h"
 #include "items/equipment_definitions.h"
 #include "items/weapon_definitions.h"
+#include "devices/device_definitions.h"
 #include "game/game_allegiance.h"
 #include "bitmaps/bitmap_color_conversion.h"
 #include "draw_bounds.h"
@@ -180,8 +183,12 @@ enum
 	MARKER_REFUSALS_LOGGED = 32,
 	MAXIMUM_MARKER_PLAYERS = MAXIMUM_TRACKED_PLAYERS,
 	MAXIMUM_MARKER_MACHINES = HALO_PORT_MAXIMUM_NETWORK_MACHINES,
-	/* a ping's object's kinds */
-	MARKER_OBJECT_MASK = _object_mask_unit | FLAG(_object_type_weapon) | FLAG(_object_type_equipment),
+	/* a ping's object's kinds (a machine a door alone: markers_object_get),
+	and those the aim reaches passing near (a door only by hitting it: its
+	bounding sphere, a room's width, would take the aim at the floor by it) */
+	MARKER_OBJECT_MASK = _object_mask_unit | FLAG(_object_type_weapon) | FLAG(_object_type_equipment) |
+		FLAG(_object_type_machine),
+	MARKER_PICK_MASK = _object_mask_unit | FLAG(_object_type_weapon) | FLAG(_object_type_equipment),
 	/* the aim's line: the level, its media skipped, invisible surfaces
 	skipped, and those objects and scenery and machines */
 	MARKER_AIM_FLAGS = FLAG(_collision_test_front_facing_surfaces_bit) |
@@ -530,10 +537,32 @@ static void markers_object_drawn_point(
 		unit_get_head_position(object_index, &head_position);
 		position->z = head_position.z + MARKER_HEAD_HEIGHT;
 	}
+	else if (object_try_and_get_and_verify_type(object_index, FLAG(_object_type_machine)))
+	{
+		/* (a door: at its middle, where the aim met it; over it, the
+		ceiling or the wall above would hide it) */
+	}
 	else
 	{
 		position->z += radius * MARKER_OBJECT_RADIUS_PART + MARKER_OBJECT_HEIGHT;
 	}
+}
+
+/* an object of a ping's kinds that is there: a unit, vehicle, weapon or
+equipment, or a machine that is a door (its type: device_machines.c's
+_machine_type_door, 0); NULL else */
+static struct object_datum *markers_object_get(
+	long object_index)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get_and_verify_type(object_index,
+		MARKER_OBJECT_MASK);
+
+	if (object && object->object.type == _object_type_machine &&
+		machine_definition_get(object->object.definition_index)->machine.type != 0 /* a door */)
+	{
+		return NULL;
+	}
+	return object;
 }
 
 /* whether a ping's kind is of an object (a claim is too) */
@@ -549,8 +578,7 @@ static long markers_drawn_position(
 	struct marker *marker,
 	real_point3d *position)
 {
-	if (markers_kind_of_object(marker->kind) && object_try_and_get_and_verify_type(marker->object_index,
-		MARKER_OBJECT_MASK))
+	if (markers_kind_of_object(marker->kind) && markers_object_get(marker->object_index))
 	{
 		markers_object_drawn_point(marker->object_index, &marker->point, position);
 		return marker->object_index;
@@ -636,7 +664,7 @@ static void markers_claim_label(
 /* what a ping of an object of a type is drawn as (beside its arrow,
 distance and name): a weapon or equipment its icon, if it has one, else its
 outline (a health pack's, a powerup's), through walls; a unit or a vehicle
-its outline, through walls (through_walls), except one with an enemy player
+its outline, through walls (through_walls), and a door, except one with an enemy player
 in it in a game against other players (versus_players), which is drawn only
 where the viewer sees it (no outline through a wall, which would show where
 they hide); else the arrow alone */
@@ -659,6 +687,10 @@ short network_markers_shape(
 	case _object_type_biped:
 	case _object_type_vehicle:
 		*through_walls = !(versus_players && enemy_player);
+		return _marker_shape_outline;
+	case _object_type_machine:
+		/* (a door) */
+		*through_walls = TRUE;
 		return _marker_shape_outline;
 	default:
 		return _marker_shape_arrow;
@@ -1100,7 +1132,7 @@ static void markers_host_take(
 		return;
 	}
 	/* (an object of the kinds that is there; else the point) */
-	if (kind == _marker_kind_object && !object_try_and_get_and_verify_type(object_index, MARKER_OBJECT_MASK))
+	if (kind == _marker_kind_object && !markers_object_get(object_index))
 		kind = _marker_kind_point;
 	if (kind == _marker_kind_object)
 	{
@@ -1174,8 +1206,7 @@ on it, or the point) */
 static boolean markers_object_pingable(
 	long object_index)
 {
-	struct object_datum *object = (struct object_datum *)object_try_and_get_and_verify_type(object_index,
-		MARKER_OBJECT_MASK);
+	struct object_datum *object = markers_object_get(object_index);
 
 	return object && !(object->object.type == _object_type_biped &&
 		TEST_FLAG(object->object.damage_flags, _object_dead_bit));
@@ -1270,7 +1301,7 @@ static boolean markers_aim_from(
 		real hit_distance = hit ? distance3d(camera_position, &result.point) : MARKER_RANGE;
 		real best = 0.0f;
 
-		object_iterator_new(&iterator, MARKER_OBJECT_MASK, 0);
+		object_iterator_new(&iterator, MARKER_PICK_MASK, 0);
 		while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
 		{
 			real_point3d center;
@@ -1746,7 +1777,7 @@ void network_markers_render_outlines(
 		pinger = markers_live(player_index, viewer, now);
 		if (!pinger)
 			continue;
-		object = (struct object_datum *)object_try_and_get_and_verify_type(marker->object_index, MARKER_OBJECT_MASK);
+		object = markers_object_get(marker->object_index);
 		if (!object || marker->object_index == viewer->unit_index || marker->object_index == viewer_root)
 			continue;
 		/* (a claim of a ping up: outlined with it) */
@@ -2034,7 +2065,7 @@ void network_markers_handle_message(
 	}
 	/* (an object this machine does not have: its point) */
 	if (markers_kind_of_object(body.kind) &&
-		!object_try_and_get_and_verify_type(body.object_index, MARKER_OBJECT_MASK))
+		!markers_object_get(body.object_index))
 	{
 		body.kind = _marker_kind_point;
 	}
