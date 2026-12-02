@@ -12,15 +12,17 @@
 //   have an intensity, kept in the tree's material table (TREE_MATERIAL_TABLE + material);
 // - TREE_LEAVES (every frame): each leaf's triangle's power from its material's emission (lt/material.glsl's
 //   evaluation at the triangle's middle, over the triangle's own footprint: the map's level whose texel covers it, so
-//   its mean), pi x area x the emission's luminance (one-sided: a Lambertian emitter's exitance), its box, and its
-//   normal;
-// - TREE_SCAN and TREE_GUIDE (every frame, after the leaves): the leaves' power table (tree_pick's);
+//   its mean), pi x area x the emission's luminance (one-sided: a Lambertian emitter's exitance), and the leaf's
+//   record, everything a sample of it reads in one place (tree_leaf_corners);
+// - TREE_SCAN, TREE_SPLIT and TREE_ALIAS (every frame some leaf was made again, after the leaves): the leaves' alias
+//   table (tree_pick's), kept as it is in the frames none was (with the leaves' records it was made from);
 // - TREE_KEEP (every frame, last): each material's animated values as its leaves now have them (tree_keep), which the
 //   next frame's TREE_EMIT, TREE_MATERIALS and TREE_LEAVES compare (tree_still): a structure leaf whose material's
 //   animated values are the same keeps what it holds, the same evaluation of the same inputs (the draw's TREE_ALL bit
 //   makes every leaf again: a new list, buffer, kernels or textures, xgpu_vulkan_lt_indirect.c's indirect_light_tree).
-// The samples draw a leaf from the power table in O(1) (tree_pick): no hierarchy is walked, so none is built (no
-// Morton codes, sort or refit: a new set of emitters costs one draw, not a sort of the whole list).
+// The samples draw a leaf from the alias table in O(1) (tree_pick): one bucket, one comparison, no search; no
+// hierarchy is walked, so none is built (no Morton codes, sort or refit: a new set of emitters costs one draw, not a
+// sort of the whole list).
 // The emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, in the hit table at the list's word): 8 words (the
 // count, the box's low corner and its size), then TREE_EMITTER_WORDS an emitter (its corners, its mesh, its triangle,
 // its material, its instance's owner, its slot, whether it is an object's additive part's glow (tree_glow), whether
@@ -40,13 +42,16 @@
 // times an emissive intensity, as physically based engines author emitters). The intensity is the shader's material
 // record's (tree_given: the radiosity power by the colour of emitted light); a shader with no radiosity power
 // lights nothing (its intensity 0). The tree's words: TREE_HEADER (the count N, 0, 0, the padded count P, the
-// list's word), P pairs of words no longer used (the layout kept), then N leaves of 16 words (0-2 the box's low
-// corner, 3 the power, 4-6 its high corner, 8-10 its lit side's normal, 12 its emitter (the list's, its own index),
-// 13 1 where it is dark (tree_dark), 7, 11 and 14 its radiance (its material's emission over its own footprint by
-// its shader's intensity, which the samples read: tree_light)), the material table, N words no longer used, then the
-// power table (tree_sums_base) and each material's kept animated values (tree_kept_slot, TREE_KEEP's).
+// list's word), the alias table's P buckets of 4 words (tree_pick's: its threshold, its alias, its own leaf's units,
+// 0), then N leaves of 16 words (the leaf's record: 0-2, 4-6 and 8-10 its corners as its list entry keeps them (the
+// structure's in the world, an object's in its mesh's space), 3 the power, 7, 11 and 14 its radiance (its material's
+// emission over its own footprint by its shader's intensity, which the samples read: tree_light), 12 its emitter
+// (the list's, its own index), 13 1 where it is dark (tree_dark), else 2 where its lit side faces against its
+// corners' winding (tree_leaf_normal), 15 its slot (TREE_NONE the structure's)), N scratch nodes (TREE_EMIT's), the
+// material table, N words no longer used, then the power table's sums (tree_sums_base), the split's
+// (tree_split_base) and each material's kept animated values (tree_kept_slot, TREE_KEEP's).
 //
-// Sampling (tree_pick, lt/di.glsl's level light sources' candidates): a leaf by its power (the power table), a point
+// Sampling (tree_pick, lt/di.glsl's level light sources' candidates): a leaf by its power (the alias table), a point
 // of its triangle by the solid angle it fills (tree_leaf_draw); its light (tree_light) its material's emission there,
 // evaluated at the shadow ray's footprint. A leaf is the candidate set's row DI_TREE_ROW + its emitter (the same
 // until the list is made again). The pass's draws read the table its last draw made (the indirect kernel's, after
@@ -79,9 +84,10 @@ layout(set = 4, binding = 5, std430) readonly buffer SkinOut
 #define TREE_MATERIALS 5
 #define TREE_RAYS 6
 #define TREE_SCAN 7
-#define TREE_GUIDE 8
+#define TREE_SPLIT 8
 #define TREE_EMIT 9
 #define TREE_KEEP 10
+#define TREE_ALIAS 11
 // (with a draw's mode: every leaf made again, none kept: tree_still)
 #define TREE_ALL 256u
 #define TREE_HEADER 64u
@@ -276,25 +282,56 @@ vec3 tree_word_vec3(uint at)
 // (xgpu_stream.h's XGPU_WORLD_RT_MATERIALS: the tree's material table's length)
 #define TREE_MATERIAL_TABLE 4096u
 
-// ---------- the leaves' power table (TREE_SCAN and TREE_GUIDE, every frame after the leaves): a leaf in O(1)
+// ---------- the leaves' alias table (TREE_SCAN, TREE_SPLIT and TREE_ALIAS, every frame after the leaves): a leaf
+// in O(1)
 //
-// A candidate's leaf is drawn by its power alone: the leaves' powers' prefix sums (the cumulative distribution,
-// TREE_SCAN's steps: Hillis and Steele's scan, each step i's sum with i - 2^s's) and a guide table over them (the
-// cutpoint method, Chen and Asau 1974: P buckets, bucket j the first leaf whose sum passes j / P of the total), so a
-// draw is one bucket and on average about one step from it, and a leaf's chance its own sum's step over the total,
-// one read: no walk of the tree's levels (17 dependent pairs of node reads a draw on b30, ~7 draws a pixel's
-// direct light). The view's spatial importance the tree's walk gave is the reservoirs' reuse's (lt/di.glsl's temporal
-// and spatial merges). The words: after the leaves' map, 16-byte aligned, the sums' two halves (P floats each; the
-// last step's half the sums) and the guide (P words)
+// A candidate's leaf is drawn by its power alone, from an alias table (Walker 1977): P buckets of equal chance,
+// bucket j keeping its own leaf below its threshold, else its alias, so a draw is one bucket's read and one
+// comparison, and the leaf's chance one more word: no search of the powers' sums (the guide table's bucket, then
+// steps between its leaves and two checks, each read waiting on the one before: lt/di.glsl's light choice was a
+// quarter of the lighting's time) and no walk of a tree's levels. The view's spatial importance a tree's walk gave
+// is the reservoirs' reuse's (lt/di.glsl's temporal and spatial merges).
+//
+// The table is in whole units, so that what it draws is exactly what it says: each leaf's weight m (tree_units,
+// TREE_SPLIT's first step: its power's share of 2^31 in whole units, at least 1 where it has power, so no leaf with
+// light is ever left out), each bucket 2^31 / P units (P a power of 2: a 32-bit number's top log2 P bits are its
+// bucket exactly, the rest its comparison's), the leaves whose m fills no bucket (m at most a bucket: "small") and
+// the rest ("large") paired as the sweep of Hubschle-Schneider and Sanders pairs them ("Parallel Weighted Random
+// Sampling", 2019: small leaf a's bucket's rest goes to the large leaf whose surplus reaches past a's deficits
+// before it; a large leaf's bucket keeps what is left of it once the small leaves before its surplus's end have
+// taken theirs, its rest the next large leaf's), each bucket made on its own from searches of the small leaves'
+// deficits' and the large leaves' surpluses' prefix sums (their parallel split's; TREE_SPLIT's scan: Hillis and
+// Steele's, on integers, so exact). In whole units the sweep's books balance exactly: each leaf's buckets hold m of
+// its units, no more, no less (tree_alias proves it), so a leaf's chance is m / 2^31 exactly, which the RIS divides
+// by (lt/di.glsl's di_ris): unbiased whatever the floats of the powers. The units the m leave over (the margin
+// tree_units keeps: about P / 2 units, P / 2^32 of the whole) are no leaf's: a draw of them finds none (the
+// candidate empty, as a leaf of no light's).
+// The words: after the leaves' map, 16-byte aligned, the sums' two halves (P floats each; the last step's half the
+// sums; TREE_SCAN's: Hillis and Steele's scan, each step i's sum with i - 2^s's) and the split's two halves (P pairs
+// of words each: the deficits' and surpluses' sums up to and with each leaf)
 uint tree_sums_base(uint padded, uint count)
 {
     return (TREE_HEADER + 4u * padded + 2u * count * TREE_NODE_WORDS + TREE_MATERIAL_TABLE + count + 3u) & ~3u;
 }
 
-// a material's 8 words of animated values its leaves were made from (TREE_KEEP's), after the power table's 3 P words
+// the split's half h (TREE_SPLIT's step s writes half s & 1)
+uint tree_split_base(uint padded, uint count, uint h)
+{
+    return tree_sums_base(padded, count) + 2u * padded + h * 2u * padded;
+}
+
+// a bucket's words: its threshold (its own leaf where the comparison's number is below it), its alias (TREE_NONE
+// none: the units no leaf holds), its own leaf's units m (TREE_SPLIT's, its chance m / 2^31)
+uint tree_bucket(uint j)
+{
+    return TREE_HEADER + 4u * j;
+}
+
+// a material's 8 words of animated values its leaves were made from (TREE_KEEP's), after the power table's sums and
+// the split's (6 P words)
 uint tree_kept_slot(uint padded, uint count, uint material)
 {
-    return tree_sums_base(padded, count) + 3u * padded + material * 8u;
+    return tree_sums_base(padded, count) + 6u * padded + material * 8u;
 }
 
 // the half the scan's last step wrote (its log2 P steps, step s into half s & 1)
@@ -314,41 +351,22 @@ float tree_power()
         1u);
 }
 
-// a leaf drawn by u: its place in the tree (-1 none), its chance (its power's share, as the sums have it)
-int tree_pick(vec3 p, vec3 shaded, float u, out float chance)
+// a leaf drawn by the 32 uniform bits r: its place in the tree (-1 none), its chance (its units' share of 2^31,
+// exactly what the table draws). r's top log2 P bits are the bucket, uniform over the P buckets; its other 32 -
+// log2 P bits, less their lowest, a number uniform over the bucket's 2^(31 - log2 P) units, kept below its threshold
+int tree_pick(uint r, out float chance)
 {
     chance = 0.0;
     uint n = tree_built_count();
     if (n == 0u)
         return -1;
-    uint padded = ltree.words[3], base = tree_sums_base(padded, table.words[ltree.words[4]]);
-    uint sums = base + tree_sums_half(padded) * padded;
-    float total = tree_word_float(sums + n - 1u);
-    if (!(total > 0.0))
+    uint s = uint(findMSB(ltree.words[3]));
+    uint j = s == 0u ? 0u : r >> (32u - s), at = tree_bucket(j);
+    uint i = ((r << s) >> (s + 1u)) < ltree.words[at] ? j : ltree.words[at + 1u];
+    // (TREE_NONE: the units no leaf holds; a leaf past the list's never holds any)
+    if (i >= n)
         return -1;
-    float x = u * total;
-    // (the first leaf whose sum passes x: between the bucket's first leaf and the next bucket's, by halves (a run of
-    // leaves of no power, a dark object's triangles, may lie between them); then checked against the sums
-    // themselves, so the guide only says where to look)
-    uint j = min(uint(u * float(padded)), padded - 1u), guide = base + 2u * padded;
-    uint low = min(ltree.words[guide + j], n - 1u), high = j + 1u < padded ? min(ltree.words[guide + j + 1u], n - 1u) :
-        n - 1u;
-    high = max(high, low);
-    while (low < high)
-    {
-        uint middle = (low + high) >> 1;
-        if (tree_word_float(sums + middle) <= x)
-            low = middle + 1u;
-        else
-            high = middle;
-    }
-    uint i = low;
-    while (i > 0u && tree_word_float(sums + i - 1u) > x)
-        i--;
-    while (i < n - 1u && tree_word_float(sums + i) <= x)
-        i++;
-    float below = i > 0u ? tree_word_float(sums + i - 1u) : 0.0;
-    chance = (tree_word_float(sums + i) - below) / total;
+    chance = float(i == j ? ltree.words[at + 2u] : ltree.words[tree_bucket(i) + 2u]) * (1.0 / 2147483648.0);
     return chance > 0.0 ? int(i) : -1;
 }
 
@@ -384,18 +402,23 @@ bool tree_entry_here(uint entry)
     return tree_entry_slot(entry) == TREE_NONE || tree_entry_instance(entry) != TREE_NONE;
 }
 
+// a point (w 1) or direction (w 0) of a mesh in the world by its slot's transform (at: the slot's word)
+vec3 tree_slot_world(uint at, vec3 v, float w)
+{
+    vec4 x = vec4(v, w);
+    return vec3(dot(uintBitsToFloat(uvec4(table.words[at], table.words[at + 1u], table.words[at + 2u],
+        table.words[at + 3u])), x), dot(uintBitsToFloat(uvec4(table.words[at + 4u], table.words[at + 5u],
+        table.words[at + 6u], table.words[at + 7u])), x), dot(uintBitsToFloat(uvec4(table.words[at + 8u],
+        table.words[at + 9u], table.words[at + 10u], table.words[at + 11u])), x));
+}
+
 // a point (w 1) or direction (w 0) of an entry's mesh in the world
 vec3 tree_entry_world(uint entry, vec3 v, float w)
 {
     uint slot = tree_entry_slot(entry);
     if (slot == TREE_NONE || pass.owners.w == 0u)
         return v;
-    uint at = pass.owners.w + slot * 16u;
-    vec4 x = vec4(v, w);
-    return vec3(dot(uintBitsToFloat(uvec4(table.words[at], table.words[at + 1u], table.words[at + 2u],
-        table.words[at + 3u])), x), dot(uintBitsToFloat(uvec4(table.words[at + 4u], table.words[at + 5u],
-        table.words[at + 6u], table.words[at + 7u])), x), dot(uintBitsToFloat(uvec4(table.words[at + 8u],
-        table.words[at + 9u], table.words[at + 10u], table.words[at + 11u])), x));
+    return tree_slot_world(pass.owners.w + slot * 16u, v, w);
 }
 
 // an entry's corner k in the world this frame: a skinned one's as skinned (its vertex's in the skinning's output),
@@ -656,16 +679,49 @@ Material tree_entry_material(uint entry, vec2 st, vec2 dx, vec2 dy, mat3 tbn, ve
     return material_model(material, st, dx, dy, tbn, view_axis, si, cc);
 }
 
-// a leaf's lit side's normal now: its triangle's (e1 x e2) on the side its leaf's cone faces (tree_leaf's: its
-// vertices' normals'), which a moving model's corners keep
+// ---------- a leaf's record (TREE_LEAVES' 16 words: what a candidate of it reads, in one place, one leaf's read)
+
+// a leaf's corners now (at: its record's word), false where its object is not in the scene this frame (no light):
+// the structure's as kept (in the world, as the list's entry has them); a rigid object's kept ones (its mesh's) by
+// its slot's transform this frame; a skinned one's from the skinning's output this frame through its list entry
+// (tree_entry_corner's: they move each frame). The same numbers as tree_entry_corner's, by the same operations: the
+// record keeps the entry's own corners and slot, not a copy made otherwise
+bool tree_leaf_corners(uint at, out vec3 corner[3])
+{
+    uint slot = ltree.words[at + 15u];
+    for (int k = 0; k < 3; k++)
+        corner[k] = tree_word_vec3(at + 4u * uint(k));
+    if (slot == TREE_NONE)
+        return true;
+    if (pass.owners.w == 0u)
+        return false;
+    uint owner = pass.owners.w + slot * 16u;
+    if (table.words[owner + 12u] == TREE_NONE)
+        return false;
+    if (table.words[owner + 13u] != TREE_NONE)
+    {
+        uint entry = ltree.words[4] + 8u + ltree.words[at + 12u] * TREE_EMITTER_WORDS;
+        for (int k = 0; k < 3; k++)
+            corner[k] = tree_entry_corner(entry, k);
+        return true;
+    }
+    for (int k = 0; k < 3; k++)
+        corner[k] = tree_slot_world(owner, corner[k], 1.0);
+    return true;
+}
+
+// a leaf's lit side's normal now: its triangle's (e1 x e2), turned where its record says its lit side (its vertices'
+// normals', the side its shader draws: tree_emitter_emission's) faces against its corners' winding (word 13's 2,
+// set by the leaves from the same corners: a rigid or skinned triangle keeps its winding as it moves); none where
+// the triangle has no area (its light is its area's: 0)
 vec3 tree_leaf_normal(uint at, vec3 e1, vec3 e2)
 {
     vec3 g = cross(e1, e2);
     float length_g = length(g);
     if (!(length_g > 0.0))
-        return tree_word_vec3(at + 8u);
+        return vec3(0.0);
     g /= length_g;
-    return dot(g, tree_word_vec3(at + 8u)) < 0.0 ? -g : g;
+    return (ltree.words[at + 13u] & 2u) != 0u ? -g : g;
 }
 
 // a leaf's light at p (n the geometric normal, shaded the bump-mapped one) for its point xi in [0, 1)^2 (uniform
@@ -678,13 +734,21 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     t = 0.0;
     if (position >= tree_built_count())
         return vec3(0.0);
-    uint at = tree_at(position), emitter = ltree.words[at + 12u];
-    uint entry = ltree.words[4] + 8u + emitter * TREE_EMITTER_WORDS;
-    if (!tree_entry_here(entry))
+    uint at = tree_at(position);
+    // (its radiance: the leaf's, kept by TREE_LEAVES (tree_leaf: its words 7, 11 and 14), its material's emission at
+    // the triangle's own footprint by its shader's intensity. A point of a leaf drawn by the tree stands for its
+    // whole triangle (its chance is the leaf's), so its radiance is the maps' at the triangle's own footprint, their
+    // mean over it: the same rule as a ray's cone (lt/material.glsl), the energy the triangle sends kept exactly (a
+    // map's levels keep its mean), without the variance of a pattern's bright texels met by one point in many. That
+    // evaluation is the same for every sample of the leaf (an emission does not depend on the view), so it is made
+    // once a leaf a frame, as the leaf's power is, never once a sample. Asked first: a leaf of no light (a dark one,
+    // whose record keeps no corners) is 0 whatever its geometry)
+    vec3 radiance = vec3(tree_word_float(at + 7u), tree_word_float(at + 11u), tree_word_float(at + 14u));
+    if (all(equal(radiance, vec3(0.0))))
         return vec3(0.0);
     vec3 corner[3];
-    for (int k = 0; k < 3; k++)
-        corner[k] = tree_entry_corner(entry, k);
+    if (!tree_leaf_corners(at, corner))
+        return vec3(0.0);
     float s = sqrt(xi.x), b1 = s * (1.0 - xi.y), b2 = s * xi.y;
     vec3 e1 = corner[1] - corner[0], e2 = corner[2] - corner[0], q = corner[0] + e1 * b1 + e2 * b2;
     vec3 to = q - p;
@@ -694,16 +758,6 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
     vec3 l = to * inversesqrt(d2), normal = tree_leaf_normal(at, e1, e2);
     float emitting = dot(normal, -l), lit = dot(shaded, l);
     if (emitting <= 0.0 || lit <= 0.0 || dot(n, l) <= 0.0)
-        return vec3(0.0);
-    // (its radiance: the leaf's, kept by TREE_LEAVES (tree_leaf: its words 7, 11 and 14), its material's emission at
-    // the triangle's own footprint by its shader's intensity. A point of a leaf drawn by the tree stands for its
-    // whole triangle (its chance is the leaf's), so its radiance is the maps' at the triangle's own footprint, their
-    // mean over it: the same rule as a ray's cone (lt/material.glsl), the energy the triangle sends kept exactly (a
-    // map's levels keep its mean), without the variance of a pattern's bright texels met by one point in many. That
-    // evaluation is the same for every sample of the leaf (an emission does not depend on the view), so it is made
-    // once a leaf a frame, as the leaf's power is, never once a sample)
-    vec3 radiance = vec3(tree_word_float(at + 7u), tree_word_float(at + 11u), tree_word_float(at + 14u));
-    if (all(equal(radiance, vec3(0.0))))
         return vec3(0.0);
     // (ending at the sampled point itself, moved off the emitter's surface by its position's floating-point error
     // only (offset_ray), so the ray never meets the emitter's own triangle and everything in front of it counts:
@@ -722,11 +776,12 @@ vec3 tree_light(uint position, vec3 p, vec3 n, vec3 shaded, vec2 xi, out vec3 or
 // a leaf's triangle now (its corner, edges and area; area 0 where its model is not in the scene)
 float tree_leaf_triangle(uint leaf, out vec3 c0, out vec3 e1, out vec3 e2)
 {
-    uint entry = ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS;
-    c0 = tree_entry_corner(entry, 0);
-    e1 = tree_entry_corner(entry, 1) - c0;
-    e2 = tree_entry_corner(entry, 2) - c0;
-    return tree_entry_here(entry) ? 0.5 * length(cross(e1, e2)) : 0.0;
+    vec3 corner[3];
+    bool here = tree_leaf_corners(tree_at(leaf), corner);
+    c0 = corner[0];
+    e1 = corner[1] - c0;
+    e2 = corner[2] - c0;
+    return here ? 0.5 * length(cross(e1, e2)) : 0.0;
 }
 
 // a leaf's candidate point for p drawn by the solid angle its triangle fills seen from p (triangle_draw, as the light
@@ -1063,10 +1118,15 @@ void tree_leaf(uint i)
     // detail's biased offset), and a leaf never drawn would lose that light)
     float power = m.known && intensity > 0.0 && any(notEqual(m.emission, vec3(0.0))) ?
         max(TREE_PI * 0.5 * twice * luminance_of(m.emission) * intensity, 1.0e-6 * twice) : 0.0;
-    tree_set3(at, min(a, min(b, c)));
+    // (its record (tree_leaf_corners): its list entry's own corners (the structure's in the world, an object's in its
+    // mesh's space) and slot, which the samples place this frame as tree_entry_corner does; 2 in word 13 where its lit
+    // side faces against its corners' winding now (the normal's side, from these corners: tree_leaf_normal))
+    uint entry = tree_list() + 8u + emitter * TREE_EMITTER_WORDS;
+    for (uint k = 0u; k < 9u; k++)
+        ltree.words[at + k + k / 3u] = table.words[entry + k];
     tree_set(at + 3u, power);
-    tree_set3(at + 4u, max(a, max(b, c)));
-    tree_set3(at + 8u, normal);
+    ltree.words[at + 13u] = dot(cross(b - a, c - a), normal) < 0.0 ? 2u : 0u;
+    ltree.words[at + 15u] = tree_entry_slot(entry);
     ltree.words[at + 12u] = emitter;
     // (its radiance for the samples (tree_light): words 7, 11 and 14; a glow's its emission at its intensity 1)
     bool glow = tree_entry_glow(tree_list() + 8u + emitter * TREE_EMITTER_WORDS);
@@ -1098,22 +1158,124 @@ void tree_scan(uint i)
     tree_set(base + (s & 1u) * padded + i, sum);
 }
 
-// TREE_GUIDE's item i: leaf i the guide's first leaf for the buckets whose start of the total its step holds (each
-// bucket's by the same rounding on both sides of a boundary: every bucket once)
-void tree_guide(uint i)
+// a bucket's units (the alias table's: 2^31 over P buckets)
+uint tree_full(uint padded)
 {
-    uint n = ltree.words[0], padded = tree_padded();
-    if (i >= n || n < 2u)
+    return 1u << (31u - uint(findMSB(padded)));
+}
+
+// leaf i's weight in the alias table's units (TREE_SPLIT's first step keeps it in its bucket's word 2, which every
+// later reader takes, never this again): floor(x) + 1 for a leaf with power p, x = p (K / W) its share of K units (W
+// the power table's total, TREE_SCAN's), 0 without power. At least 1: a leaf with light, however little, is drawn
+// (its light near a surface can be the surface's light). The m sum to at most 2^31, the table's units, whatever the
+// floats: m <= x + 1, and sum x <= K (1 + u)(1 + 5u) / (1 - log2(P) u) with u = 2^-24 (the product's rounding, the
+// quotient's 2.5 ulp (the Vulkan specification's precision of OpFDiv), and W's own error, a sum of nonnegative
+// terms by a tree of log2 P additions each rounded: within log2(P) u / (1 - log2(P) u) of the true sum, Higham,
+// "Accuracy and Stability of Numerical Algorithms", 2002, section 4.2), under K (1 + (log2(P) + 7) u) for P up to
+// 2^24, so K = 2^31 - 256 r with 256 r at least P (the + 1s) and (log2(P) + 8) 2^31 u = (log2(P) + 8) 128: K a
+// float exactly (2^23 - r significant bits, by 2^8). What is left over (about P / 2 units: P / 2^32 of the whole)
+// is no leaf's
+uint tree_units(float power, float total, uint padded)
+{
+    if (!(power > 0.0))
+        return 0u;
+    uint r = (padded + (uint(findMSB(padded)) + 8u) * 128u + 255u) / 256u;
+    float scale = float((1u << 23) - r) * 256.0 / total;
+    return uint(floor(power * scale)) + 1u;
+}
+
+// the half the split's last step wrote (its log2 P + 1 steps, step s into half s & 1)
+uint tree_split_half(uint padded)
+{
+    return uint(findMSB(padded)) & 1u;
+}
+
+// TREE_SPLIT's item i, step s (indirect[3].w, 0 to log2 P): the split's prefix sums, small leaves' deficits (a
+// bucket's units less m, where m is at most a bucket's) and large leaves' surpluses (m less a bucket's), each item's
+// up to and with it, into half s & 1 from the other. Step 0 the item's own, from its units (tree_units, made here
+// once and kept in its bucket's word 2: the sums and the table read the one number); then Hillis and Steele's steps,
+// step s each item's sum with i - 2^(s - 1)'s, on integers (exact: every sum at most 2^31)
+void tree_split(uint i)
+{
+    uint padded = tree_padded(), s = floatBitsToUint(pass.indirect[3].w);
+    uint to = tree_split_base(padded, tree_count(), s & 1u) + 2u * i;
+    uvec2 sum;
+    if (s == 0u)
+    {
+        uint full = tree_full(padded), m = tree_units(tree_scan_power(i), tree_power(), padded);
+        ltree.words[tree_bucket(i) + 2u] = m;
+        sum = m <= full ? uvec2(full - m, 0u) : uvec2(0u, m - full);
+    }
+    else
+    {
+        uint from = tree_split_base(padded, tree_count(), (s - 1u) & 1u), reach = 1u << (s - 1u);
+        sum = uvec2(ltree.words[from + 2u * i], ltree.words[from + 2u * i + 1u]);
+        if (i >= reach)
+            sum += uvec2(ltree.words[from + 2u * (i - reach)], ltree.words[from + 2u * (i - reach) + 1u]);
+    }
+    ltree.words[to] = sum.x;
+    ltree.words[to + 1u] = sum.y;
+}
+
+// the first item whose split sum (part 0 the deficits', 1 the surpluses') is at least v; P where none is
+uint tree_split_first(uint split, uint part, uint v)
+{
+    uint low = 0u, high = tree_padded();
+    while (low < high)
+    {
+        uint middle = (low + high) >> 1;
+        if (ltree.words[split + 2u * middle + part] >= v)
+            high = middle;
+        else
+            low = middle + 1u;
+    }
+    return low;
+}
+
+// TREE_ALIAS's item j: bucket j (its threshold and alias; its units TREE_SPLIT's), from the split's sums alone, as
+// the sweep would make it (Hubschle-Schneider and Sanders' parallel split: each bucket on its own). With F a
+// bucket's units, D(a) the small leaves' deficits before small leaf a and S(b) the large leaves' surpluses before
+// large leaf b (b's own not counted), in the items' order:
+// - small leaf a keeps m_a and sends F - m_a to the large leaf b with S(b) <= D(a) < S(b + 1): the first item whose
+//   surplus sum passes D(a) (only a large leaf's raises it);
+// - large leaf b keeps F + S(b + 1) - D(a*), a* the first small leaf with D(a*) >= S(b + 1) (the first item whose
+//   deficit sum reaches it: the sums are flat between small leaves), and sends the rest, D(a*) - S(b + 1), to the
+//   next large leaf (the first item whose surplus sum passes S(b + 1): every large leaf has a surplus, m > F).
+// Each large leaf's buckets then hold exactly m_b: its own F + S(b + 1) - D(a*(b)), the small leaves a*(b - 1) up to
+// a*(b) sending D(a*(b)) - D(a*(b - 1)), and the large leaf before sending D(a*(b - 1)) - S(b): F + S(b + 1) - S(b) =
+// m_b (for the first, a*(b - 1) = 0 and S(b) = 0). Each kept share is in 0 to F: D(a*) >= S(b + 1), and D(a*) <
+// S(b + 1) + F, the small leaf before a* below it by at most its own deficit. The deficits' total is at least the
+// surpluses' (the m sum to at most 2^31, P F), so a* is always found; what the surpluses cannot take (the small
+// leaves past the last large leaf's reach, the last large leaf's rest) is the units no leaf holds (TREE_NONE)
+void tree_alias(uint j)
+{
+    uint padded = tree_padded(), at = tree_bucket(j);
+    uint full = tree_full(padded), m = ltree.words[at + 2u];
+    // (one leaf: every unit its own, no split made (no step of the scan))
+    if (padded == 1u)
+    {
+        m = tree_scan_power(0u) > 0.0 ? full : 0u;
+        ltree.words[at] = m;
+        ltree.words[at + 1u] = TREE_NONE;
+        ltree.words[at + 2u] = m;
         return;
-    uint base = tree_sums_base(padded, tree_count()), sums = base + tree_sums_half(padded) * padded;
-    float total = tree_float(sums + n - 1u);
-    if (!(total > 0.0))
-        return;
-    float scale = float(padded) / total;
-    uint first = i > 0u ? uint(ceil(tree_float(sums + i - 1u) * scale)) : 0u;
-    uint end = i == n - 1u ? padded : min(uint(ceil(tree_float(sums + i) * scale)), padded);
-    for (uint j = first; j < end; j++)
-        ltree.words[base + 2u * padded + j] = i;
+    }
+    uint split = tree_split_base(padded, tree_count(), tree_split_half(padded));
+    uint alias, kept;
+    if (m <= full)
+    {
+        kept = m;
+        alias = tree_split_first(split, 1u, (j > 0u ? ltree.words[split + 2u * (j - 1u)] : 0u) + 1u);
+    }
+    else
+    {
+        // (a* is always found, as above; the min only keeps the read inside the sums)
+        uint reach = ltree.words[split + 2u * j + 1u], a = tree_split_first(split, 0u, reach);
+        kept = full + reach - ltree.words[split + 2u * min(a, padded - 1u)];
+        alias = tree_split_first(split, 1u, reach + 1u);
+    }
+    ltree.words[at] = kept;
+    ltree.words[at + 1u] = alias < padded ? alias : TREE_NONE;
 }
 
 // a visibility test's counts (the draw set's, xgpu_vulkan.c's samples: xgpu_vulkan_visibility_counter_take), which
@@ -1165,8 +1327,16 @@ void tree_main(ivec2 pixel)
         if (i < tree_padded())
             tree_scan(i);
     }
-    else if (mode == TREE_GUIDE)
-        tree_guide(i);
+    else if (mode == TREE_SPLIT)
+    {
+        if (i < tree_padded())
+            tree_split(i);
+    }
+    else if (mode == TREE_ALIAS)
+    {
+        if (i < tree_padded())
+            tree_alias(i);
+    }
     else if (mode == TREE_KEEP)
         tree_keep(i);
 }
