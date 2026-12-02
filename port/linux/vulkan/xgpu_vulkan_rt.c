@@ -5437,11 +5437,18 @@ static void rt_scene_records(const struct rt_scene *scene)
 	for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
 	{
 		uint32_t built = rt.built_of[index];
+		const struct rt_mesh *mesh;
 
 		if (built >= SCENE_INSTANCES_MOST)
 			continue;
+		mesh = rt.given[index].mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[rt.given[index].mesh] : NULL;
 		memcpy(record + SCENE_INSTANCE_TRANSFORM, rt.given[index].transform, 12u * 4u);
 		record[SCENE_INSTANCE_FLAGS] = xgpu_vulkan_rt_instance_flags(index, &record[SCENE_INSTANCE_OBJECT]);
+		/* (gpu-feed's: every triangle of its mesh opaque, the opaque ones
+		first in an indexed mesh (rt_mesh.opaque_count), so one geometry
+		and never a candidate; a collision mesh's count is 0, so not said) */
+		if (mesh && mesh->count && mesh->opaque_count == mesh->count)
+			record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_OPAQUE_BIT;
 		record[SCENE_INSTANCE_CLUSTER] = 0xFFFFFFFFu;
 		record[SCENE_INSTANCE_RESERVED] = 0u;
 		rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
