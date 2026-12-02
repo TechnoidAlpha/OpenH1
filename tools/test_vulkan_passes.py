@@ -272,6 +272,8 @@ static struct
 } stream;
 /* (M3: the composed view's state, which another window's targets end) */
 static struct { int composed, owned; } material;
+/* (the deferred decals' run, which a set of the same targets keeps open) */
+static struct { int run, drawing, making; struct xgpu_vulkan_image *depth; } decal;
 static struct xgpu_vulkan_image images[4];
 static unsigned looked_up[4], samplers, binds;
 static uint32_t serial = 1;
