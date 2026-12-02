@@ -355,6 +355,9 @@ static struct
 	/* the radiance cache's storage (xgpu_vulkan_lt_indirect.c's; the hit
 	set's binding 2: the hit table in its place where it has none) */
 	struct rt_buffer radiance_cache;
+	/* the radiance cache's open-air clipmap (xgpu_vulkan_rt_cache_air; the
+	hit set's binding 6: the hit table in its place where it has none) */
+	struct rt_buffer cache_air;
 	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
 	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
 	word, its count, its generation; the materials' evaluations' changes */
@@ -1510,6 +1513,35 @@ int xgpu_vulkan_rt_radiance_cache(uint64_t bytes)
 	return 1;
 }
 
+/* (the open-air clipmaps made: xgpu_vulkan_rt_cache_air's number, kept past
+a shutdown, so a buffer made again is never taken for the one before) */
+static uint64_t rt_cache_air_made;
+
+uint64_t xgpu_vulkan_rt_cache_air(uint64_t bytes, uint64_t *size)
+{
+	struct rt_buffer buffer;
+
+	*size = 0;
+	if (!rt.ready)
+		return 0;
+	if (bytes && rt.cache_air.buffer && rt.cache_air.size >= bytes)
+	{
+		*size = rt.cache_air.size;
+		return rt_cache_air_made;
+	}
+	if (rt.cache_air.buffer)
+		rt_garbage_add(&rt.cache_air, VK_NULL_HANDLE);
+	memset(&rt.cache_air, 0, sizeof(rt.cache_air));
+	rt.hit_version++;
+	if (!bytes)
+		return 0;
+	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
+		return 0;
+	rt.cache_air = buffer;
+	*size = buffer.size;
+	return ++rt_cache_air_made;
+}
+
 /* (the light tree's buffers made: xgpu_vulkan_rt_light_tree's stamp, kept
 past a shutdown, so a buffer made again is never taken for the one before) */
 static uint64_t rt_light_tree_made;
@@ -2203,9 +2235,9 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
-	VkDescriptorBufferInfo table, cache, tree, outs;
+	VkDescriptorBufferInfo table, cache, tree, outs, air;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
-	VkWriteDescriptorSet writes[6];
+	VkWriteDescriptorSet writes[7];
 	uint64_t serial = xgpu_vulkan_serial(), done;
 	uint32_t which, slot;
 	VkImageView stand_in, cube_stand_in;
@@ -2323,7 +2355,15 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[5] = writes[0];
 	writes[5].dstBinding = 5;
 	writes[5].pBufferInfo = &outs;
-	rt.update_sets(rt.device, 6, writes, 0, NULL);
+	/* (the radiance cache's open-air clipmap, else the table: a binding no
+	draw then reads or writes, lt/indirect_cache.glsl's cache_air) */
+	memset(&air, 0, sizeof(air));
+	air.buffer = rt.cache_air.buffer ? rt.cache_air.buffer : rt.hit_buffer.buffer;
+	air.range = VK_WHOLE_SIZE;
+	writes[6] = writes[0];
+	writes[6].dstBinding = 6;
+	writes[6].pBufferInfo = &air;
+	rt.update_sets(rt.device, 7, writes, 0, NULL);
 	rt.hit_set_versions[which] = rt.hit_version;
 	rt.hit_set_used[which] = serial;
 	rt.hit_current = (int)which;
@@ -2333,7 +2373,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[6];
+	VkDescriptorSetLayoutBinding bindings[7];
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool;
@@ -2367,9 +2407,13 @@ static int rt_hit_sets_make(void)
 	/* (the skinning's output: lt/light_tree.glsl's skin_out) */
 	bindings[5] = bindings[0];
 	bindings[5].binding = 5;
+	/* (the radiance cache's open-air clipmap: lt/indirect_cache.glsl's
+	cache_air) */
+	bindings[6] = bindings[0];
+	bindings[6].binding = 6;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 6;
+	layout.bindingCount = 7;
 	layout.pBindings = bindings;
 	if (rt.create_layout(rt.device, &layout, NULL, &rt.hit_layout) != VK_SUCCESS)
 	{
@@ -2377,7 +2421,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = 4 * RT_HIT_SETS;
+	sizes[0].descriptorCount = 5 * RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[1].descriptorCount = RT_HIT_SETS * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
@@ -4720,6 +4764,7 @@ void xgpu_vulkan_rt_destroy(void)
 	if (rt.cube_stand_in)
 		xgpu_vulkan_image_destroy(rt.cube_stand_in);
 	rt_buffer_free(&rt.radiance_cache);
+	rt_buffer_free(&rt.cache_air);
 	rt_buffer_free(&rt.light_tree);
 	if (rt.hit_pool)
 		rt.destroy_pool(rt.device, rt.hit_pool, NULL);

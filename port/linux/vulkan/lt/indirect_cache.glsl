@@ -3,12 +3,14 @@
 // bounce's hits, the reflections' hits, the first-person weapon's (its bounce), the light grid's (the transparents).
 //
 // Storage: a hash table of entries in a storage buffer (set 4, binding 2: xgpu_vulkan_rt.c's
-// xgpu_vulkan_rt_radiance_cache), CACHE_BUCKETS buckets of CACHE_BUCKET entries. An entry is a cell of the world and a
-// face: the cell a cube of side 2^level (world units) at its place, the face the axis its surfaces' geometric normal
-// leans toward most, with its sign (so the two sides of a wall never share an entry: no light through it). Its level
-// follows its distance from the eye (cache_level): CACHE_PATHS update paths a frame cover the whole sphere about the
-// eye (the cells behind it too), so a cell subtends 4 pi / CACHE_PATHS steradians, never finer than the rays' own lift
-// off a surface (ray_lift: below it two points are one). A cell's side then never depends on the screen's resolution.
+// xgpu_vulkan_rt_radiance_cache), CACHE_BUCKETS buckets of CACHE_BUCKET entries, a cell's every face's entries at a
+// level in its one bucket (cache_bucket_hash: a lookup's up to three faces of a cell are one bucket read). An entry is
+// a cell of the world and a face: the cell a cube of side 2^level (world units) at its place, the face the axis its
+// surfaces' geometric normal leans toward most, with its sign (so the two sides of a wall never share an entry: no
+// light through it). Its level follows its distance from the eye (cache_level): CACHE_PATHS update paths a frame
+// cover the whole sphere about the eye (the cells behind it too), so a cell subtends 4 pi / CACHE_PATHS steradians,
+// never finer than the rays' own lift off a surface (ray_lift: below it two points are one). A cell's side then never
+// depends on the screen's resolution.
 //
 // What an entry holds: the radiance arriving at its surfaces from the scene, as its first moments over the sphere of
 // directions (SH L1: m0 = integral of L, m1 = integral of L w), per colour channel, in two layers: the static (the
@@ -46,7 +48,9 @@
 //   than the direct light's own history; a frame's worth the samples over the entry's age, the frames since its last),
 //   started again where the dynamic lights about the entry change (a light came or went: its light-id hash), and let
 //   go of where no sample came for as long after the rotation's turn it was owed (its light is of the past);
-// - an entry is let go of only where its bucket overflowed this frame (no room for a new cell): the one longest unwritten.
+// - an entry is let go of only where its bucket overflowed this frame (no room for a new cell): one for each key that
+//   found no room (a cell's faces share a bucket, where each face had its own: each new face waits a frame for its
+//   room, as it did), the longest unwritten first.
 //
 // The lit layers are merged as the indirect ones, by the same rules (STATIC_COUNT, DYNAMIC_FRAMES, the same keys
 // and the movable objects' mark), with their own sample counts (only v1 carries a direct sample).
@@ -64,12 +68,15 @@
 // entry holds the same moments as a face's, m0 = integral of L and m1 = integral of L w, over the sphere: each
 // update sample uniform over it, of weight 4 pi. Its e0 (the mean over every normal of E / pi, the grid's quantity,
 // the fluence over 4 pi) is m0 / (4 pi), and its e1 (3 x the mean of lum(E / pi) n) is lum(m1) / (2 pi): exact, no
-// face sampled. Its lit layers hold, in its place (no surface: no direct irradiance of its own), the dome's share of
-// e0, the sky's light its samples met unblocked (the fog's reference light's part, lt/fog.glsl's fog_cell_light):
-// the same words, the same merges. The samples come from the update's paths: each path one point on its pixel's
-// eye ray in front of what the pixel shows (the air the grid reads), at a view distance uniform in its log from the
-// near clip, one ray from it ending at its hit's light as a surface's samples do (the hit's direct light and the
-// cache there), the dome where it leaves. The cells' side: one sample a cell a frame, as the faces' (above). The
+// face sampled. Its static layer holds with it the point's own static direct light (the level's light sources, the wide
+// suns and fills: the light grid reads it, where it samples only the dynamic lights and the narrow suns itself,
+// lt/indirect.glsl's grid_main), one sample a write of the grid's own estimator (cache_write_cells' extra). Its lit
+// layers hold, in its place (no surface: no direct irradiance of its own), the dome's share of e0, the sky's light its
+// samples met unblocked, and that static direct light's (the fog's reference light's parts, lt/fog.glsl's
+// fog_cell_light): the same words, the same merges. The samples come from the update's paths: each path one point on
+// its pixel's eye ray in front of what the pixel shows (the air the grid reads), at a view distance uniform in its log
+// from the near clip, one ray from it ending at its hit's light as a surface's samples do (the hit's direct light and
+// the cache there), the dome where it leaves. The cells' side: one sample a cell a frame, as the faces' (above). The
 // CACHE_PATHS points a frame fill the view's solid angle Omega times the log of its depth range ln(far / near); a
 // cell of side a d at distance d takes a^2 of the one and a of the other, so a^3 = Omega ln(far / near) /
 // CACHE_PATHS (cache_volume_level). Coverage as a face's: the cell holding the point has samples.
@@ -97,7 +104,8 @@
 // runs, words 0-15 and 52-56, about 4.4 sectors an entry on average. Then the resolve's own words (the counts it
 // alone reads, the frame it was last written (+1), the light-id hashes (static low 16, dynamic high 16), the frame
 // its samples last met a movable object (+1), the cell's middle) in sector 3, and this frame's sums (floats, added
-// by compare-and-swap) after them; the last 7 words unused. Every word holds what it held: no format changed
+// by compare-and-swap) after them; then the entry's level and face (E_PLACE: the open-air clipmap's writer finds
+// its cell by it, cache_air_write); the last 6 words unused. Every word holds what it held: no format changed
 #define E_STATIC_COUNT 0u
 #define E_LIT_STATIC_COUNT 1u
 #define E_CENTROID 2u
@@ -119,6 +127,8 @@
 #define E_SUM_OFFSET 56u
 #define E_SUM_LIT_STATIC 59u
 #define E_SUM_LIT_DYNAMIC 62u
+// (its level and face, (level + 512) << 3 | face, as the key's hash takes them (cache_bucket_hash); 0 none yet)
+#define E_PLACE 65u
 // the static layer's count: the resolved half's significand (11 bits) tells no more samples apart
 #define STATIC_COUNT 2048.0
 
@@ -154,6 +164,67 @@ layout(set = 4, binding = 2, std430) coherent buffer RadianceCacheFloats
     float words[];
 } rcache_floats;
 #endif
+
+// The open-air clipmap (set 4, binding 6: xgpu_vulkan_rt.c's xgpu_vulkan_rt_cache_air; its shape this frame
+// xgpu_vulkan_lt_indirect.c's indirect_air): the open-air entries the resolve holds (cache_volume's) laid out again
+// each frame as dense cubes about the eye, one a level (a cascade), so the light grid's lookup reads each of its 8
+// cells a level at its place, every read independent of the others, where the hash's was a bucket read, then its
+// entry's, eight times (~/dev/rt2-round3-plan.md lever 3). A cascade's side is the reach of a level's lookups: a
+// point reads level L where its continuous level s is in [L - 1, L + 1), so its distance d < 2^(L + 1) / a (a the
+// open-air cells' angle, cache_volume_angle: d a <= 2^s), 2 / a cells of side 2^L from the eye; with the trilinear's
+// corner, a cube of 2 ceil(2 / a + 1.5) + 1 cells a side about the eye's cell holds every cell a lookup reads at L.
+// The cascades from ray_lift's least level (no cell is finer) to the far clip's (its corner ray's) plus one, the
+// lowest let go of where the buffer has no room for them all. A level whose cells are not all in its cascade is read
+// from the hash, as before (cache_volume).
+// A cell's words: its entry's m0 (static + dynamic, each channel's sum of the two halves, as floats), its m1 summed
+// by luminance (lum(m1), as floats), and its lit static layer's two words as the entry holds them (0 where it has no
+// lit samples): 8 words, one sector; and its stamp (the frame's clipmap number, never one used before; 0 none) in a
+// word apart, the stamps first. Only an entry whose static count is > 0 is written, so a cell whose stamp is not this
+// frame's has no entry known (no cell outside its cube is written: none takes another's place). So the lookup sums
+// the very terms cache_volume sums, in its order: the same answer (up to the floats' rounding where the compiler
+// fuses m1's multiply-adds differently in the two kernels)
+#ifdef CACHE_READ_ONLY
+layout(set = 4, binding = 6, std430) readonly buffer CacheAir
+#else
+layout(set = 4, binding = 6, std430) coherent buffer CacheAir
+#endif
+{
+    uint words[];
+} cache_air;
+#ifdef CACHE_READ_ONLY
+// (the same buffer as 16-byte quads: a cell's 8 words two reads)
+layout(set = 4, binding = 6, std430) readonly buffer CacheAirQuads
+{
+    uvec4 quads[];
+} cache_air_quads;
+#endif
+
+// the clipmap's cells (its buffer's words: a stamp and 8 words a cell)
+uint cache_air_cells()
+{
+    return uint(cache_air.words.length()) / 9u;
+}
+
+// this frame's clipmap stamp (pass.indirect[2].y: indirect_air's)
+uint cache_air_stamp()
+{
+    return floatBitsToUint(pass.indirect[2].y);
+}
+
+// a cell's index in the clipmap at its level (side its cascades' side), -1 outside it (or no clipmap this frame:
+// pass.indirect[2].z 0). pass.indirect[2].z the side | the cascades << 16, .w the lowest cascade's level
+int cache_air_cell(ivec3 c, int level, out int side)
+{
+    uint shape = floatBitsToUint(pass.indirect[2].z);
+    side = int(shape & 0xFFFFu);
+    int cascade = level - floatBitsToInt(pass.indirect[2].w);
+    if (side == 0 || cascade < 0 || cascade >= int(shape >> 16))
+        return -1;
+    ivec3 d = c - ivec3(floor(pass.camera[0].xyz / exp2(float(level)))) + (side - 1) / 2;
+    if (any(lessThan(d, ivec3(0))) || any(greaterThanEqual(d, ivec3(side))))
+        return -1;
+    return ((cascade * side + d.z) * side + d.y) * side + d.x;
+}
 
 uint cache_hash(uint x)
 {
@@ -229,13 +300,31 @@ uint cache_cell_hash(ivec3 c)
     return cache_hash(h ^ uint(c.z));
 }
 
+// a cell's bucket's hash at a level, from its cell's hash (cache_cell_hash): the same for the cell's six faces (one
+// bucket read finds a lookup's up to three faces of a cell: cache_cell_entries), the open-air entries' (CACHE_VOLUME,
+// read alone: cache_volume) their own. (Each face had its own bucket, so a lookup read up to three buckets a cell. A
+// cell's six faces now sit in face 0's old bucket, its open-air entry in its old one)
+uint cache_bucket_hash(uint cell, int level, uint face)
+{
+    return cache_hash(cell ^ ((uint(level + 512) << 3) | (face == CACHE_VOLUME ? CACHE_VOLUME : 0u)));
+}
+
+// a face's key (never 0) in its cell's bucket (g: cache_bucket_hash). The cell's faces' keys are told apart for sure:
+// g ^ (k + face) is a different word for each face, and cache_hash is a bijection (each of its steps is: a shift-xor,
+// a multiply by an odd number), so no two faces of a cell share a key (but where one's hash is 0 and is taken as 1, as
+// before, 2^-32); two cells' keys meet as two cells' did, by chance alone (2^-32)
+uint cache_key_in(uint g, uint face)
+{
+    uint check = cache_hash(g ^ (0x68e31da4u + face));
+    return check == 0u ? 1u : check;
+}
+
 // an entry's key (never 0) and bucket, from its cell's hash (cache_cell_hash)
 uint cache_key_of(uint cell, int level, uint face, out uint bucket)
 {
-    uint h = cache_hash(cell ^ ((uint(level + 512) << 3) | face));
-    bucket = h & (CACHE_BUCKETS - 1u);
-    uint check = cache_hash(h ^ 0x68e31da4u);
-    return check == 0u ? 1u : check;
+    uint g = cache_bucket_hash(cell, level, face);
+    bucket = g & (CACHE_BUCKETS - 1u);
+    return cache_key_in(g, face);
 }
 
 // an entry's key (never 0) and bucket
@@ -274,23 +363,15 @@ int cache_entry(ivec3 c, int level, uint face)
 }
 
 // a cell's entries of the faces along the axes a normal leans toward (each axis a with wa[a] = n[a]^2 > 0, the
-// lookup's own test; the others -2, not looked for): every face's bucket read before any is compared, so the
-// cell's up to three probes wait once, not in turn. Each entry the one cache_entry finds
+// lookup's own test; the others -2, not looked for): the cell's one bucket read (its faces share it:
+// cache_bucket_hash), each face's key matched in it. Each entry the one cache_entry finds (the same bucket and key)
 void cache_cell_entries(ivec3 c, int level, vec3 n, vec3 wa, out int entries[3])
 {
-    uint cell = cache_cell_hash(c), buckets[3], keys[3];
-    uvec4 lo[3], hi[3];
+    uint g = cache_bucket_hash(cache_cell_hash(c), level, 0u), bucket = g & (CACHE_BUCKETS - 1u);
+    uvec4 lo, hi;
+    cache_bucket_keys(bucket, lo, hi);
     for (int a = 0; a < 3; a++)
-    {
-        buckets[a] = keys[a] = 0u;
-        lo[a] = hi[a] = uvec4(0u);
-        if (wa[a] <= 0.0)
-            continue;
-        keys[a] = cache_key_of(cell, level, cache_face(n, a), buckets[a]);
-        cache_bucket_keys(buckets[a], lo[a], hi[a]);
-    }
-    for (int a = 0; a < 3; a++)
-        entries[a] = wa[a] <= 0.0 ? -2 : cache_match(buckets[a], keys[a], lo[a], hi[a]);
+        entries[a] = wa[a] <= 0.0 ? -2 : cache_match(bucket, cache_key_in(g, cache_face(n, a)), lo, hi);
 }
 
 uint cache_word(int entry, uint word)
@@ -429,10 +510,11 @@ vec3 cache_query(vec3 p, vec3 n, out float coverage, out bool held)
     return e + dynamic;
 }
 
-// the open-air light at p (the light grid's lookup): the indirect light's e0 (the mean over every normal of its
-// irradiance over pi: m0 / (4 pi)) and e1 (lum(m1) / (2 pi)), and the dome's share of e0 (sky), interpolated over the
-// open-air entries about p (trilinear, the two levels blended) whose samples are known; coverage the share known (the
-// cell holding p has samples, by the levels' weights); false where no entry about p holds any
+// the open-air light at p (the light grid's lookup): the indirect and the static direct light's e0 (the mean over
+// every normal of its irradiance over pi: m0 / (4 pi)) and e1 (lum(m1) / (2 pi)), and the dome's and the static
+// direct light's share of e0 (sky), interpolated over the open-air entries about p (trilinear, the two levels
+// blended) whose samples are known; coverage the share known (the cell holding p has samples, by the levels'
+// weights); false where no entry about p holds any
 bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float coverage)
 {
     e0 = e1 = sky = vec3(0.0);
@@ -447,8 +529,38 @@ bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float cove
         int level = int(whole) + l;
         float size = exp2(float(level));
         vec3 q = p / size - 0.5, base = floor(q), t = q - base;
-        // (the cell holding p's entry: the corner loop's probe of it where it makes one, else its own; -2 not yet)
         ivec3 own_cell = ivec3(floor(p / size));
+#ifdef CACHE_READ_ONLY
+        // (the clipmap, where it holds the level's 8 cells (cache_air_cell; the cell holding p one of them: floor(q +
+        // 0.5)): the terms the loop below sums, in its order, each cell's stamp and words read at its place)
+        int side, first = cache_air_cell(ivec3(base), level, side), last = cache_air_cell(ivec3(base) + 1, level, side);
+        ivec3 own_at = own_cell - ivec3(base);
+        if (first >= 0 && last >= 0 && all(greaterThanEqual(own_at, ivec3(0))) && all(lessThanEqual(own_at, ivec3(1))))
+        {
+            uint cells = cache_air_cells(), now = cache_air_stamp();
+            for (int corner = 0; corner < 8; corner++)
+            {
+                ivec3 o = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
+                vec3 tri = mix(1.0 - t, t, vec3(o));
+                float w = wl * tri.x * tri.y * tri.z;
+                uint at = uint(first + o.x + side * (o.y + side * o.z));
+                if (w <= 0.0 || cache_air.words[at] != now)
+                    continue;
+                uvec4 lo = cache_air_quads.quads[(cells >> 2u) + 2u * at],
+                    hi = cache_air_quads.quads[(cells >> 2u) + 2u * at + 1u];
+                vec3 m0 = uintBitsToFloat(lo.xyz), m1 = vec3(uintBitsToFloat(lo.w), uintBitsToFloat(hi.xy));
+                e0 += w * m0 / (4.0 * 3.14159265);
+                e1 += w * m1 / (2.0 * 3.14159265);
+                // (0 where its entry has no lit samples: w x 0 adds nothing, as the hash's skip)
+                sky += w * max(vec3(unpackHalf2x16(hi.z), unpackHalf2x16(hi.w).x), vec3(0.0));
+                weights += w;
+            }
+            if (cache_air.words[uint(first + own_at.x + side * (own_at.y + side * own_at.z))] == now)
+                coverage += wl;
+            continue;
+        }
+#endif
+        // (the cell holding p's entry: the corner loop's probe of it where it makes one, else its own; -2 not yet)
         int own = -2;
         for (int corner = 0; corner < 8; corner++)
         {
@@ -518,7 +630,59 @@ void cache_add(uint at, float v)
 #endif
 }
 
-// an entry found or made for a cell (-1: its bucket is full, marked for the resolve to make room)
+// an open-air entry's cell into the clipmap (cache_resolve_main's, after its merges and evictions: the entry as the
+// lookups then read it), where it is in the clipmap and has samples: its words as cache_volume sums them, then its
+// stamp (the clipmap's note, above cache_hash)
+void cache_air_write(int entry)
+{
+    uint place = rcache.words[cache_word(entry, E_PLACE)];
+    if (place == 0u || (place & 7u) != CACHE_VOLUME ||
+        uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
+        return;
+    int level = int(place >> 3) - 512, side;
+    float size = exp2(float(level));
+    // (its cell from its middle, (c + 0.5) 2^level: exact)
+    vec3 middle = vec3(uintBitsToFloat(rcache.words[cache_word(entry, E_MIDDLE)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, E_MIDDLE + 1u)]),
+        uintBitsToFloat(rcache.words[cache_word(entry, E_MIDDLE + 2u)]));
+    int cell = cache_air_cell(ivec3(floor(middle / size)), level, side);
+    if (cell < 0)
+        return;
+    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    vec3 m0, m1 = vec3(0.0);
+    for (int c = 0; c < 3; c++)
+    {
+        uint at = cache_word(entry, E_STATIC + 2u * uint(c)), dt = cache_word(entry, E_DYNAMIC + 2u * uint(c));
+        vec2 a = unpackHalf2x16(rcache.words[at]) + unpackHalf2x16(rcache.words[dt]);
+        vec2 b = unpackHalf2x16(rcache.words[at + 1u]) + unpackHalf2x16(rcache.words[dt + 1u]);
+        m0[c] = a.x;
+        m1 += lum[c] * vec3(a.y, b.x, b.y);
+    }
+    bool lit = uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0;
+    uint data = cache_air_cells() + 8u * uint(cell);
+    for (int k = 0; k < 3; k++)
+    {
+        cache_air.words[data + uint(k)] = floatBitsToUint(m0[k]);
+        cache_air.words[data + 3u + uint(k)] = floatBitsToUint(m1[k]);
+    }
+    cache_air.words[data + 6u] = lit ? rcache.words[cache_word(entry, E_LIT_STATIC)] : 0u;
+    cache_air.words[data + 7u] = lit ? rcache.words[cache_word(entry, E_LIT_STATIC + 1u)] : 0u;
+    cache_air.words[uint(cell)] = cache_air_stamp();
+}
+
+// the clipmap's stamps let go of (CACHE_CLEAR's, a texel a bucket: every CACHE_BUCKETS-th stamp from the bucket's;
+// a new buffer's words are undefined, and the cache cleared starts its clipmap again too). Only where the frame has
+// a clipmap buffer (its stamp not 0: indirect_air's; else binding 6 is the hit table's stand-in)
+void cache_air_clear(uint bucket)
+{
+    if (cache_air_stamp() == 0u)
+        return;
+    for (uint k = bucket; k < cache_air_cells(); k += CACHE_BUCKETS)
+        cache_air.words[k] = 0u;
+}
+
+// an entry found or made for a cell (-1: its bucket is full, marked for the resolve to make room: the key's bit of the
+// bucket's word (its low 5 bits), so the resolve makes room for each key that found none: cache_resolve_main)
 int cache_claim(ivec3 c, int level, uint face)
 {
     uint bucket, key = cache_key(c, level, face, bucket), first = CACHE_KEYS + bucket * CACHE_BUCKET;
@@ -536,18 +700,27 @@ int cache_claim(ivec3 c, int level, uint face)
         if (was == 0u || was == key)
             return int(bucket * CACHE_BUCKET + i);
     }
-    atomicOr(rcache.words[bucket], 1u);
+    atomicOr(rcache.words[bucket], 1u << (key & 31u));
     return -1;
 }
 
 // one sample of the radiance arriving at p from direction w, its static and dynamic parts, by weight (1 over w's
 // density: 2 pi where uniform over a face's hemisphere, 4 pi over an open-air point's sphere); moved: its path met a
 // movable object; lit: with it one sample of the lit layers' (static and dynamic: lit_static, lit_dynamic). Into the
-// face's entries about p at its level (whole) and the next
-void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved,
-    bool lit, vec3 lit_static, vec3 lit_dynamic, float weight)
+// face's entries about p at its level (whole) and the next.
+// extra (an open-air point's, 0 else): with it, in the static moments, the point's static direct light, one sample
+// of it as the light grid's own: E(n), the irradiance over pi of a plane there facing extra_n, n uniform over the
+// sphere (cache_update_main's given step). Its moments' unbiased samples, by the same weight 4 pi: for a light whose
+// integral of L is Phi from direction u, E(n) = Phi max(n . u, 0) / pi, and over a uniform n the mean of
+// max(n . u, 0) is 1 / 4 and of max(n . u, 0) n is u / 6 (the integral of cos^2 over a hemisphere, 2 pi / 3, over
+// 4 pi); so 4 pi E(n) has the mean Phi = m0, and 4 pi x 3/2 E(n) n the mean Phi u = m1, per channel. The open-air
+// entry's e0 = m0 / (4 pi) and e1 = lum(m1) / (2 pi) then hold the direct light's mean E and 3 lum(E) n, the very
+// quantities the grid's own sample estimates (grid_main's front)
+void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, vec3 dynamic_light, vec3 extra,
+    vec3 extra_n, bool moved, bool lit, vec3 lit_static, vec3 lit_dynamic, float weight)
 {
-    if (any(isnan(static_light)) || any(isinf(static_light)) || any(isnan(dynamic_light)) || any(isinf(dynamic_light)))
+    if (any(isnan(static_light)) || any(isinf(static_light)) || any(isnan(dynamic_light)) || any(isinf(dynamic_light))
+        || any(isnan(extra)) || any(isinf(extra)))
         return;
     lit = lit && !any(isnan(lit_static)) && !any(isinf(lit_static)) && !any(isnan(lit_dynamic)) &&
         !any(isinf(lit_dynamic));
@@ -560,6 +733,8 @@ void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, 
         if (entry < 0)
             continue;
         vec3 middle = (vec3(c) + 0.5) * size;
+        // (the same value by every writer: its level and face)
+        rcache.words[cache_word(entry, E_PLACE)] = (uint(level + 512) << 3) | face;
         for (int k = 0; k < 3; k++)
         {
             // (the same value by every writer: the cell's middle)
@@ -568,13 +743,13 @@ void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, 
         }
         for (int ch = 0; ch < 3; ch++)
         {
-            float ls = weight * static_light[ch], ld = weight * dynamic_light[ch];
+            float ls = weight * static_light[ch], ld = weight * dynamic_light[ch], lx = weight * extra[ch];
             uint s = cache_word(entry, E_SUM_STATIC + 4u * uint(ch)), d = cache_word(entry, E_SUM_DYNAMIC + 4u * uint(ch));
-            cache_add(s, ls);
+            cache_add(s, ls + lx);
             cache_add(d, ld);
             for (int k = 0; k < 3; k++)
             {
-                cache_add(s + 1u + uint(k), ls * w[k]);
+                cache_add(s + 1u + uint(k), ls * w[k] + 1.5 * lx * extra_n[k]);
                 cache_add(d + 1u + uint(k), ld * w[k]);
             }
         }
@@ -597,15 +772,15 @@ void cache_write_cells(vec3 p, int whole, uint face, vec3 w, vec3 static_light, 
 void cache_write(vec3 p, vec3 n, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved, bool lit, vec3 lit_static,
     vec3 lit_dynamic, float weight)
 {
-    cache_write_cells(p, int(floor(cache_level(p))), cache_face_of(n), w, static_light, dynamic_light, moved, lit,
-        lit_static, lit_dynamic, weight);
+    cache_write_cells(p, int(floor(cache_level(p))), cache_face_of(n), w, static_light, dynamic_light, vec3(0.0),
+        vec3(0.0), moved, lit, lit_static, lit_dynamic, weight);
 }
 
 // an open-air point's sample (uniform over the sphere: weight 4 pi), its lit layer's the dome's share (sky: the
 // sample's light where its ray left the scene, else 0)
 void cache_write_volume(vec3 p, vec3 w, vec3 static_light, vec3 dynamic_light, bool moved, vec3 sky)
 {
-    cache_write_cells(p, int(floor(cache_volume_level(p))), CACHE_VOLUME, w, static_light, dynamic_light, moved, true,
-        sky, vec3(0.0), 4.0 * 3.14159265);
+    cache_write_cells(p, int(floor(cache_volume_level(p))), CACHE_VOLUME, w, static_light, dynamic_light, vec3(0.0),
+        vec3(0.0), moved, true, sky, vec3(0.0), 4.0 * 3.14159265);
 }
 #endif

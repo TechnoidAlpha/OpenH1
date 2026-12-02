@@ -16,7 +16,8 @@ BACKEND = ROOT / "port/linux/vulkan/xgpu_vulkan_lt_indirect.c"
 FIELDS = {"E_STATIC": 6, "E_DYNAMIC": 6, "E_CENTROID": 3, "E_STATIC_COUNT": 1, "E_DYNAMIC_COUNT": 1, "E_STAMP": 1,
           "E_HASHES": 1, "E_MOVED": 1, "E_SUM_STATIC": 12, "E_SUM_DYNAMIC": 12, "E_SUM_OFFSET": 3, "E_MIDDLE": 3,
           "E_SUM_COUNT": 1, "E_SUM_MOVED": 1, "E_LIT_STATIC": 2, "E_LIT_DYNAMIC": 2, "E_LIT_STATIC_COUNT": 1,
-          "E_LIT_DYNAMIC_COUNT": 1, "E_SUM_LIT_STATIC": 3, "E_SUM_LIT_DYNAMIC": 3, "E_SUM_LIT_COUNT": 1}
+          "E_LIT_DYNAMIC_COUNT": 1, "E_SUM_LIT_STATIC": 3, "E_SUM_LIT_DYNAMIC": 3, "E_SUM_LIT_COUNT": 1,
+          "E_PLACE": 1}
 # the modes the cache adds (indirect.glsl's name, the backend's)
 CACHE_MODES = {"CACHE_UPDATE": "INDIRECT_CACHE_UPDATE", "CACHE_RESOLVE": "INDIRECT_CACHE_RESOLVE",
                "CACHE_CLEAR": "INDIRECT_CACHE_CLEAR", "CACHE_KEEP": "INDIRECT_CACHE_KEEP",
