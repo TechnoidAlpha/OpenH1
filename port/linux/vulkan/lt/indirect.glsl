@@ -1795,7 +1795,12 @@ void cache_layer_clear(int entry, uint layer, uint count_word, uint words)
 }
 
 // CACHE_RESOLVE's texel: a bucket's entries, each its frame's samples merged into its layers (lt/indirect_cache.glsl's
-// rules); room made where the bucket overflowed: its entry longest unwritten (none written this frame) let go of
+// rules); room made where the bucket overflowed: for each key that found none (its bit in the bucket's word:
+// cache_claim), the entry longest unwritten (none written this frame) let go of, the first such slot on a tie. (A
+// cell's faces share its bucket (cache_bucket_hash); each face had its own, where an overflow freed one slot for the
+// one key that found none. One slot a key keeps that: each new face gets its room the next frame, as before. With
+// one key it is the entry let go of before. Two keys' bits meet one time in 32: one slot the fewer, the second key's
+// room a frame later)
 void cache_resolve_main(ivec2 texel)
 {
     uint bucket = uint(texel.x) + uint(texel.y) * uint(CACHE_PATH_SIDE);
@@ -1803,10 +1808,11 @@ void cache_resolve_main(ivec2 texel)
         return;
     uint frame = cache_frame(), overflow = rcache.words[bucket];
     rcache.words[bucket] = 0u;
-    int oldest = -1;
-    uint oldest_age = 0u;
+    // (the unwritten entries' slots (bits) and ages)
+    uint unwritten = 0u, ages[CACHE_BUCKET];
     for (uint i = 0u; i < CACHE_BUCKET; i++)
     {
+        ages[i] = 0u;
         int entry = int(bucket * CACHE_BUCKET + i);
         if (rcache.words[CACHE_KEYS + uint(entry)] == 0u)
             continue;
@@ -1832,14 +1838,10 @@ void cache_resolve_main(ivec2 texel)
             cache_layer_clear(entry, E_LIT_DYNAMIC, E_LIT_DYNAMIC_COUNT, 2u);
         }
         rcache.words[cache_word(entry, E_HASHES)] = static_key | (dynamic_key << 16);
+        ages[i] = frame - stamp;
         if (n <= 0.0)
         {
-            uint age = frame - stamp;
-            if (oldest < 0 || age > oldest_age)
-            {
-                oldest = entry;
-                oldest_age = age;
-            }
+            unwritten |= 1u << i;
             continue;
         }
         // (a sample met a movable object: the static layer's history the dynamic's while that lasts, so a door that
@@ -1877,11 +1879,21 @@ void cache_resolve_main(ivec2 texel)
         rcache.words[cache_word(entry, E_SUM_COUNT)] = 0u;
         rcache.words[cache_word(entry, E_STAMP)] = frame;
     }
-    if (overflow != 0u && oldest >= 0)
+    for (int room = bitCount(overflow); room > 0 && unwritten != 0u; room--)
     {
+        int oldest = -1;
+        uint oldest_age = 0u;
+        for (uint i = 0u; i < CACHE_BUCKET; i++)
+            if ((unwritten & (1u << i)) != 0u && (oldest < 0 || ages[i] > oldest_age))
+            {
+                oldest = int(i);
+                oldest_age = ages[i];
+            }
+        unwritten &= ~(1u << uint(oldest));
+        int entry = int(bucket * CACHE_BUCKET) + oldest;
         for (uint k = 0u; k < CACHE_ENTRY_WORDS; k++)
-            rcache.words[cache_word(oldest, k)] = 0u;
-        rcache.words[CACHE_KEYS + uint(oldest)] = 0u;
+            rcache.words[cache_word(entry, k)] = 0u;
+        rcache.words[CACHE_KEYS + uint(entry)] = 0u;
     }
 }
 

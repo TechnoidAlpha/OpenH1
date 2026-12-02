@@ -3,12 +3,14 @@
 // bounce's hits, the reflections' hits, the first-person weapon's (its bounce), the light grid's (the transparents).
 //
 // Storage: a hash table of entries in a storage buffer (set 4, binding 2: xgpu_vulkan_rt.c's
-// xgpu_vulkan_rt_radiance_cache), CACHE_BUCKETS buckets of CACHE_BUCKET entries. An entry is a cell of the world and a
-// face: the cell a cube of side 2^level (world units) at its place, the face the axis its surfaces' geometric normal
-// leans toward most, with its sign (so the two sides of a wall never share an entry: no light through it). Its level
-// follows its distance from the eye (cache_level): CACHE_PATHS update paths a frame cover the whole sphere about the
-// eye (the cells behind it too), so a cell subtends 4 pi / CACHE_PATHS steradians, never finer than the rays' own lift
-// off a surface (ray_lift: below it two points are one). A cell's side then never depends on the screen's resolution.
+// xgpu_vulkan_rt_radiance_cache), CACHE_BUCKETS buckets of CACHE_BUCKET entries, a cell's every face's entries at a
+// level in its one bucket (cache_bucket_hash: a lookup's up to three faces of a cell are one bucket read). An entry is
+// a cell of the world and a face: the cell a cube of side 2^level (world units) at its place, the face the axis its
+// surfaces' geometric normal leans toward most, with its sign (so the two sides of a wall never share an entry: no
+// light through it). Its level follows its distance from the eye (cache_level): CACHE_PATHS update paths a frame
+// cover the whole sphere about the eye (the cells behind it too), so a cell subtends 4 pi / CACHE_PATHS steradians,
+// never finer than the rays' own lift off a surface (ray_lift: below it two points are one). A cell's side then never
+// depends on the screen's resolution.
 //
 // What an entry holds: the radiance arriving at its surfaces from the scene, as its first moments over the sphere of
 // directions (SH L1: m0 = integral of L, m1 = integral of L w), per colour channel, in two layers: the static (the
@@ -46,7 +48,9 @@
 //   than the direct light's own history; a frame's worth the samples over the entry's age, the frames since its last),
 //   started again where the dynamic lights about the entry change (a light came or went: its light-id hash), and let
 //   go of where no sample came for as long after the rotation's turn it was owed (its light is of the past);
-// - an entry is let go of only where its bucket overflowed this frame (no room for a new cell): the one longest unwritten.
+// - an entry is let go of only where its bucket overflowed this frame (no room for a new cell): one for each key that
+//   found no room (a cell's faces share a bucket, where each face had its own: each new face waits a frame for its
+//   room, as it did), the longest unwritten first.
 //
 // The lit layers are merged as the indirect ones, by the same rules (STATIC_COUNT, DYNAMIC_FRAMES, the same keys
 // and the movable objects' mark), with their own sample counts (only v1 carries a direct sample).
@@ -229,13 +233,31 @@ uint cache_cell_hash(ivec3 c)
     return cache_hash(h ^ uint(c.z));
 }
 
+// a cell's bucket's hash at a level, from its cell's hash (cache_cell_hash): the same for the cell's six faces (one
+// bucket read finds a lookup's up to three faces of a cell: cache_cell_entries), the open-air entries' (CACHE_VOLUME,
+// read alone: cache_volume) their own. (Each face had its own bucket, so a lookup read up to three buckets a cell. A
+// cell's six faces now sit in face 0's old bucket, its open-air entry in its old one)
+uint cache_bucket_hash(uint cell, int level, uint face)
+{
+    return cache_hash(cell ^ ((uint(level + 512) << 3) | (face == CACHE_VOLUME ? CACHE_VOLUME : 0u)));
+}
+
+// a face's key (never 0) in its cell's bucket (g: cache_bucket_hash). The cell's faces' keys are told apart for sure:
+// g ^ (k + face) is a different word for each face, and cache_hash is a bijection (each of its steps is: a shift-xor,
+// a multiply by an odd number), so no two faces of a cell share a key (but where one's hash is 0 and is taken as 1, as
+// before, 2^-32); two cells' keys meet as two cells' did, by chance alone (2^-32)
+uint cache_key_in(uint g, uint face)
+{
+    uint check = cache_hash(g ^ (0x68e31da4u + face));
+    return check == 0u ? 1u : check;
+}
+
 // an entry's key (never 0) and bucket, from its cell's hash (cache_cell_hash)
 uint cache_key_of(uint cell, int level, uint face, out uint bucket)
 {
-    uint h = cache_hash(cell ^ ((uint(level + 512) << 3) | face));
-    bucket = h & (CACHE_BUCKETS - 1u);
-    uint check = cache_hash(h ^ 0x68e31da4u);
-    return check == 0u ? 1u : check;
+    uint g = cache_bucket_hash(cell, level, face);
+    bucket = g & (CACHE_BUCKETS - 1u);
+    return cache_key_in(g, face);
 }
 
 // an entry's key (never 0) and bucket
@@ -274,23 +296,15 @@ int cache_entry(ivec3 c, int level, uint face)
 }
 
 // a cell's entries of the faces along the axes a normal leans toward (each axis a with wa[a] = n[a]^2 > 0, the
-// lookup's own test; the others -2, not looked for): every face's bucket read before any is compared, so the
-// cell's up to three probes wait once, not in turn. Each entry the one cache_entry finds
+// lookup's own test; the others -2, not looked for): the cell's one bucket read (its faces share it:
+// cache_bucket_hash), each face's key matched in it. Each entry the one cache_entry finds (the same bucket and key)
 void cache_cell_entries(ivec3 c, int level, vec3 n, vec3 wa, out int entries[3])
 {
-    uint cell = cache_cell_hash(c), buckets[3], keys[3];
-    uvec4 lo[3], hi[3];
+    uint g = cache_bucket_hash(cache_cell_hash(c), level, 0u), bucket = g & (CACHE_BUCKETS - 1u);
+    uvec4 lo, hi;
+    cache_bucket_keys(bucket, lo, hi);
     for (int a = 0; a < 3; a++)
-    {
-        buckets[a] = keys[a] = 0u;
-        lo[a] = hi[a] = uvec4(0u);
-        if (wa[a] <= 0.0)
-            continue;
-        keys[a] = cache_key_of(cell, level, cache_face(n, a), buckets[a]);
-        cache_bucket_keys(buckets[a], lo[a], hi[a]);
-    }
-    for (int a = 0; a < 3; a++)
-        entries[a] = wa[a] <= 0.0 ? -2 : cache_match(buckets[a], keys[a], lo[a], hi[a]);
+        entries[a] = wa[a] <= 0.0 ? -2 : cache_match(bucket, cache_key_in(g, cache_face(n, a)), lo, hi);
 }
 
 uint cache_word(int entry, uint word)
@@ -518,7 +532,8 @@ void cache_add(uint at, float v)
 #endif
 }
 
-// an entry found or made for a cell (-1: its bucket is full, marked for the resolve to make room)
+// an entry found or made for a cell (-1: its bucket is full, marked for the resolve to make room: the key's bit of the
+// bucket's word (its low 5 bits), so the resolve makes room for each key that found none: cache_resolve_main)
 int cache_claim(ivec3 c, int level, uint face)
 {
     uint bucket, key = cache_key(c, level, face, bucket), first = CACHE_KEYS + bucket * CACHE_BUCKET;
@@ -536,7 +551,7 @@ int cache_claim(ivec3 c, int level, uint face)
         if (was == 0u || was == key)
             return int(bucket * CACHE_BUCKET + i);
     }
-    atomicOr(rcache.words[bucket], 1u);
+    atomicOr(rcache.words[bucket], 1u << (key & 31u));
     return -1;
 }
 
