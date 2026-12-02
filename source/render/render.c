@@ -1319,6 +1319,9 @@ void render_frame(
 	/* continuous between ticks (render_interpolation.c) */
 	parameters.game_time_sec = render_interpolation_game_time_sec(game_time_get());
 	profile_scope(render_frame_rasterizer_frame_begin_section, rasterizer_frame_begin(&parameters);)
+	/* port: the ray-traced lighting decided once for the frame's drawing
+	(port/linux/game/lt_lights.c) */
+	lt_lights_pass_frame(TRUE);
 	rasterizer_windows_begin();
 	/* port: debug.render_marks: the frame's map and tick
 	(port/linux/game/render_marks.c) */
@@ -1400,6 +1403,7 @@ void render_frame(
 	progress_bar_eachframe();
 	halo_screen_ui_offset(FALSE);
 	rasterizer_windows_end();
+	lt_lights_pass_frame(FALSE); /* port: (above) */
 	profile_scope(render_frame_rasterizer_frame_end_section, rasterizer_frame_end();)
 	projectile_muzzle_views(FALSE);
 	/* port: between frames, render.camera and render.frustum are the first

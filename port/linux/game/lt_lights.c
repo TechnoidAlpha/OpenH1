@@ -317,9 +317,21 @@ int lt_lights_pass_chosen(int lighting, int enhanced)
 	return lighting && halo_world_ao_ray_queries() && halo_dynamic_lights_enhanced_chosen(enhanced);
 }
 
+/* (the frame's decision while one is drawn: -1 none, lt_lights_pass_frame) */
+static int lt_pass_drawn = -1;
+
 int lt_lights_pass_on(void)
 {
+	if (lt_pass_drawn >= 0)
+		return lt_pass_drawn;
 	return lt_lights_pass_chosen(config_boolean("display.ray_traced_lighting"), -1);
+}
+
+void lt_lights_pass_frame(int begun)
+{
+	lt_pass_drawn = -1;
+	if (begun)
+		lt_pass_drawn = lt_lights_pass_on() != 0;
 }
 
 /* whether the list is built and sent: HALO_LT_LIGHTS (or HALO_LT_LIGHTS_DUMP)
