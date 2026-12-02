@@ -1152,6 +1152,13 @@ first; _end: everything recorded after it waits for it */
 VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
 	struct xgpu_vulkan_image *const *written, uint32_t written_count);
 void xgpu_vulkan_outside_end(VkCommandBuffer commands);
+/* (the core's, for the work it does not record itself: the ray-traced
+scene's builds) while a frame is timed for a caller (xgpu_vulkan_timing_*),
+the work recorded into commands from now (after 0) to the call with after
+1 timed as name's (prefixed by the pass owner's; NULL: not timed), one at a
+time; xgpu_vulkan_outside_begin and _end time theirs so, named by the
+pass owner (a kernel launched: its source's name) */
+void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after);
 /* an image's handle, its view sampled (a depth image's depth alone) and its
 format, for xgpu_vulkan_fsr.c's work (in the GENERAL layout, as all are) */
 VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image);
@@ -1437,7 +1444,8 @@ are the caller's index'th (UINT32_MAX: none). xgpu_vulkan_timing_wait:
 (the frame ended, the render thread idle) waits up to seconds for its
 GPU work, then gives its time (its passes', which sum to it), its passes
 (each from the timestamp before it, ms from the frame's first; kind its
-label), each draw's own time and its pass (UINT32_MAX: none), by the
+label; the early commands one, and each named work outside passes one:
+xgpu_vulkan_work_timed), each draw's own time and its pass (UINT32_MAX: none), by the
 caller's numbers; they are the backend's until the next begin. 0 if it
 was not timed. */
 struct xgpu_vulkan_pass_time

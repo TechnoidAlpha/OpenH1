@@ -2420,6 +2420,9 @@ static void gpu_time_start(void);
 static void pass_times_mark(VkCommandBuffer main, const char *label);
 static const char *pass_times_label(const struct segment *segment, int aside);
 static void timing_mark(VkCommandBuffer main, const struct segment *segment, int aside, int outside);
+static void timing_outside_owner(const char *owner);
+static void timing_early(VkCommandBuffer early, int end);
+static int timing_on(void);
 
 /* the barrier after a write to an image, or (vertex_read) to what a vertex
 stage reads */
@@ -2599,6 +2602,7 @@ static VkCommandBuffer early_commands_begun(void)
 		barrier(vk.slot->early, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 		vk.early_recording = 1;
+		timing_early(vk.slot->early, 0);
 	}
 	return vk.slot->early;
 }
@@ -3162,6 +3166,7 @@ static void segments_play(void)
 			if (segment->transfer > vk.transfers_played)
 				vk.transfers_played = segment->transfer;
 			pass_times_mark(main, segment->owner ? segment->owner : "outside passes");
+			timing_outside_owner(segment->owner);
 			timing_mark(main, NULL, 0, 1);
 			continue;
 		}
@@ -3188,6 +3193,7 @@ static void segments_play(void)
 					if (aside->transfer > vk.transfers_played)
 						vk.transfers_played = aside->transfer;
 					pass_times_mark(main, aside->owner ? aside->owner : "outside passes");
+					timing_outside_owner(aside->owner);
 					timing_mark(main, NULL, 0, 1);
 				}
 			}
@@ -3236,6 +3242,7 @@ static void direct_outside_mark(void)
 		return;
 	vk.direct_outside = 0;
 	pass_times_mark(vk.slot->main, vk.direct_outside_owner ? vk.direct_outside_owner : "outside passes");
+	timing_outside_owner(vk.direct_outside_owner);
 	timing_mark(vk.slot->main, NULL, 0, 1);
 }
 
@@ -3588,8 +3595,9 @@ static int pass_times_owned(const char *label)
 
 void xgpu_vulkan_pass_owner(const char *owner)
 {
-	/* (kept only while the passes are timed) */
-	if (host_pass_times)
+	/* (kept only while the passes are timed, by debug.pass_times or for a
+	caller: xgpu_vulkan_timing_*) */
+	if (host_pass_times || timing_on() || !owner)
 		vk.pass_owner = owner;
 }
 
@@ -3914,14 +3922,29 @@ a draw's time is its own, without the overlap, and the frame drawn so is
 slower than it is untimed (its passes' times are those of the frame drawn
 so); a tiler's draws are binned and shaded at the pass's end, so their
 timestamps say little. HALO_VULKAN_TIMING_DRAWS=0 times the passes alone
-(the frame drawn as untimed; the replay's subtraction needs no more). */
+(the frame drawn as untimed; the replay's subtraction needs no more).
+
+The early commands (the ray-traced scene's builds, its skinning, the
+uploads before the draws) are a span of their own, from their start to
+their end: a pass "early commands". Named work outside passes (a kernel
+launched, xgpu_vulkan_trace; a setting's work between
+xgpu_vulkan_outside_begin and _end: "DLSS RR", "FSR"; the scene's builds,
+xgpu_vulkan_work_timed) has timestamps of its own about it, between its
+barriers, and is a pass of its own where its span lies in a piece of work
+outside passes or in the early commands: that piece split into its named
+work, in order, and the rest (barriers, copies, uploads) last under the
+piece's own name. The passes' times still sum to the frame's. The owners
+of passes (xgpu_vulkan_pass_owner) are kept while a frame is timed, and
+name its passes first ("LIGHT TRANSPORT e1_di_shade.rgen"). */
 
 #define TIMING_QUERIES 16384
-/* (room kept for the passes' timestamps) */
+/* (room kept for the passes' timestamps, and the named work's) */
 #define TIMING_PASS_ROOM 1024
+#define TIMING_WORK_ROOM 512
 #define TIMING_LABEL 64
 
-enum { TIMING_START, TIMING_PASS, TIMING_DRAW_BEFORE, TIMING_DRAW_AFTER };
+enum { TIMING_START, TIMING_PASS, TIMING_DRAW_BEFORE, TIMING_DRAW_AFTER, TIMING_EARLY_START, TIMING_EARLY_END,
+	TIMING_WORK_BEFORE, TIMING_WORK_AFTER };
 
 static struct
 {
@@ -3934,17 +3957,29 @@ static struct
 	struct
 	{
 		uint8_t what;
-		/* a draw's number; a pass's place in passes */
+		/* a draw's number; a pass's place in passes; a named work's in
+		works */
 		uint32_t index;
 	} marks[TIMING_QUERIES];
 	struct
 	{
 		char label[TIMING_LABEL];
 		uint32_t width, height;
+		/* (work outside passes, or the early commands: split by the named
+		work in it) */
+		int outside;
 	} passes[TIMING_PASS_ROOM];
 	uint32_t pass_count;
-	/* the results */
-	struct xgpu_vulkan_pass_time results[TIMING_PASS_ROOM];
+	/* the named work's names; the one begun (UINT32_MAX: none); the early
+	commands' pass being recorded (UINT32_MAX: none) */
+	char works[TIMING_WORK_ROOM][TIMING_LABEL];
+	uint32_t work_count, work_open, early_pass;
+	/* the owner of the work outside passes timing_mark marks next */
+	const char *outside_owner;
+	/* the passes' spans; the results (the spans split), and each pass's
+	place in them */
+	struct xgpu_vulkan_pass_time spans[TIMING_PASS_ROOM], results[TIMING_PASS_ROOM + TIMING_WORK_ROOM];
+	uint32_t result_of[TIMING_PASS_ROOM];
 	uint32_t *draw_pass;
 	double *draw_ms;
 	uint32_t draw_count, draw_capacity;
@@ -3952,6 +3987,11 @@ static struct
 } timing;
 
 static int timing_write(VkCommandBuffer commands, uint8_t what, uint32_t index);
+
+static int timing_on(void)
+{
+	return timing.active;
+}
 
 int xgpu_vulkan_timing_begin(void)
 {
@@ -3974,6 +4014,9 @@ int xgpu_vulkan_timing_begin(void)
 	vkResetQueryPool(vk.device, timing.pool, 0, TIMING_QUERIES);
 	timing.used = 0;
 	timing.pass_count = 0;
+	timing.work_count = 0;
+	timing.work_open = timing.early_pass = UINT32_MAX;
+	timing.outside_owner = NULL;
 	timing.draw = UINT32_MAX;
 	timing.done = 0;
 	timing.draws_off = getenv("HALO_VULKAN_TIMING_DRAWS") && !atoi(getenv("HALO_VULKAN_TIMING_DRAWS"));
@@ -4015,12 +4058,65 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 		timing_write(commands, TIMING_DRAW_AFTER, timing.draw);
 }
 
+void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after)
+{
+	if (!timing.active)
+		return;
+	if (after)
+	{
+		if (timing.work_open != UINT32_MAX)
+			timing_write(commands, TIMING_WORK_AFTER, timing.work_open);
+		timing.work_open = UINT32_MAX;
+		return;
+	}
+	/* (one at a time: one begun and not ended has no span) */
+	timing.work_open = UINT32_MAX;
+	if (!name || timing.work_count >= TIMING_WORK_ROOM || !timing_write(commands, TIMING_WORK_BEFORE, timing.work_count))
+		return;
+	if (vk.pass_owner && strcmp(vk.pass_owner, name))
+		snprintf(timing.works[timing.work_count], TIMING_LABEL, "%s %s", vk.pass_owner, name);
+	else
+		snprintf(timing.works[timing.work_count], TIMING_LABEL, "%s", name);
+	timing.work_open = timing.work_count++;
+}
+
+/* (the early commands begun, after their first barrier, or ended, after
+their last: their span a pass of its own) */
+static void timing_early(VkCommandBuffer early, int end)
+{
+	if (!timing.active)
+		return;
+	if (end)
+	{
+		if (timing.early_pass != UINT32_MAX)
+			timing_write(early, TIMING_EARLY_END, timing.early_pass);
+		timing.early_pass = UINT32_MAX;
+		return;
+	}
+	timing.early_pass = UINT32_MAX;
+	if (timing.pass_count >= TIMING_PASS_ROOM || !timing_write(early, TIMING_EARLY_START, timing.pass_count))
+		return;
+	snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "early commands");
+	timing.passes[timing.pass_count].width = timing.passes[timing.pass_count].height = 0;
+	timing.passes[timing.pass_count].outside = 1;
+	timing.early_pass = timing.pass_count++;
+}
+
+/* (the work outside passes timing_mark marks next: the setting that owns
+it, NULL none) */
+static void timing_outside_owner(const char *owner)
+{
+	timing.outside_owner = owner;
+}
+
 /* (segments_play) a submission's start (segment NULL, outside 0), or the
 end of a pass (segment) or of work outside passes (outside) */
 static void timing_mark(VkCommandBuffer main, const struct segment *segment, int aside, int outside)
 {
 	const struct xgpu_vulkan_image *image;
+	const char *owner = timing.outside_owner;
 
+	timing.outside_owner = NULL;
 	if (!timing.active)
 		return;
 	if (!segment && !outside)
@@ -4030,15 +4126,17 @@ static void timing_mark(VkCommandBuffer main, const struct segment *segment, int
 	}
 	if (timing.pass_count >= TIMING_PASS_ROOM || !timing_write(main, TIMING_PASS, timing.pass_count))
 		return;
+	timing.passes[timing.pass_count].outside = outside;
 	if (outside)
 	{
-		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "outside passes");
+		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%soutside passes", owner ? owner : "",
+			owner ? " " : "");
 		timing.passes[timing.pass_count].width = timing.passes[timing.pass_count].height = 0;
 	}
 	else
 	{
 		image = segment->color.image ? segment->color.image : segment->depth.image;
-		/* (a setting's pass named by its owner first, where the passes' owners are kept: HALO_PASS_TIMES) */
+		/* (a setting's pass named by its owner first) */
 		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%s%s%ux%u%s%s%s",
 			segment->owner ? segment->owner : "", segment->owner ? " " : "", aside ? "aside " : "pass ",
 			segment->area.extent.width, segment->area.extent.height, segment->color.image ? " colour" : "",
@@ -4061,9 +4159,10 @@ static void timing_frame_end(void)
 int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 {
 	static uint64_t times[TIMING_QUERIES][2];
+	static uint32_t work_before[TIMING_WORK_ROOM], work_after[TIMING_WORK_ROOM], early_start[TIMING_PASS_ROOM];
 	uint64_t mask = vk.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << vk.timestamp_bits) - 1, first = 0, previous = 0;
 	double period = (double)vk.properties.limits.timestampPeriod * 1e-6, frame = 0.0, waited = 0.0;
-	uint32_t index, pass, draws = 0;
+	uint32_t index, pass, work, count, draws = 0;
 	int have_first = 0, have_previous = 0;
 	VkResult status;
 
@@ -4082,7 +4181,10 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 			return 0;
 		for (index = 0; index < timing.used && ready; index++)
 		{
-			if ((timing.marks[index].what == TIMING_START || timing.marks[index].what == TIMING_PASS) && !times[index][1])
+			uint8_t what = timing.marks[index].what;
+
+			if ((what == TIMING_START || what == TIMING_PASS || what == TIMING_EARLY_START || what == TIMING_EARLY_END) &&
+				!times[index][1])
 				ready = 0;
 		}
 		if (ready)
@@ -4096,32 +4198,108 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 			waited += 0.0002;
 		}
 	}
-	/* the passes: each from the timestamp before it, in its submission */
+	/* (the frame's first timestamp: its first submission's start, or the
+	early commands' that submission runs before it) */
 	for (index = 0; index < timing.used; index++)
 	{
-		if (timing.marks[index].what == TIMING_START)
+		uint8_t what = timing.marks[index].what;
+
+		if ((what == TIMING_START || what == TIMING_EARLY_START) &&
+			(!have_first || ((times[index][0] - first) & mask) > (mask >> 1)))
 		{
-			if (!have_first)
-			{
-				first = times[index][0];
-				have_first = 1;
-			}
+			first = times[index][0];
+			have_first = 1;
+		}
+	}
+	for (pass = 0; pass < timing.pass_count; pass++)
+	{
+		memset(&timing.spans[pass], 0, sizeof(timing.spans[pass]));
+		timing.spans[pass].kind = timing.passes[pass].label;
+		timing.spans[pass].width = timing.passes[pass].width;
+		timing.spans[pass].height = timing.passes[pass].height;
+		early_start[pass] = UINT32_MAX;
+	}
+	/* the passes: each from the timestamp before it, in its submission; the
+	early commands', from their start to their end */
+	for (index = 0; index < timing.used; index++)
+	{
+		uint8_t what = timing.marks[index].what;
+
+		pass = timing.marks[index].index;
+		if (what == TIMING_EARLY_START)
+		{
+			early_start[pass] = index;
+			continue;
+		}
+		if (what == TIMING_EARLY_END)
+		{
+			if (early_start[pass] == UINT32_MAX)
+				continue;
+			timing.spans[pass].start_ms = (double)((times[early_start[pass]][0] - first) & mask) * period;
+			timing.spans[pass].end_ms = (double)((times[index][0] - first) & mask) * period;
+			timing.spans[pass].ms = (double)((times[index][0] - times[early_start[pass]][0]) & mask) * period;
+			frame += timing.spans[pass].ms;
+			continue;
+		}
+		if (what == TIMING_START)
+		{
 			previous = times[index][0];
 			have_previous = 1;
 			continue;
 		}
-		if (timing.marks[index].what != TIMING_PASS || !have_previous)
+		if (what != TIMING_PASS || !have_previous)
 			continue;
-		pass = timing.marks[index].index;
-		timing.results[pass].kind = timing.passes[pass].label;
-		timing.results[pass].width = timing.passes[pass].width;
-		timing.results[pass].height = timing.passes[pass].height;
-		timing.results[pass].draws = 0;
-		timing.results[pass].start_ms = (double)((previous - first) & mask) * period;
-		timing.results[pass].end_ms = (double)((times[index][0] - first) & mask) * period;
-		timing.results[pass].ms = (double)((times[index][0] - previous) & mask) * period;
-		frame += timing.results[pass].ms;
+		timing.spans[pass].start_ms = (double)((previous - first) & mask) * period;
+		timing.spans[pass].end_ms = (double)((times[index][0] - first) & mask) * period;
+		timing.spans[pass].ms = (double)((times[index][0] - previous) & mask) * period;
+		frame += timing.spans[pass].ms;
 		previous = times[index][0];
+	}
+	/* the named work's timestamps (UINT32_MAX: none) */
+	for (work = 0; work < timing.work_count; work++)
+		work_before[work] = work_after[work] = UINT32_MAX;
+	for (index = 0; index < timing.used; index++)
+	{
+		work = timing.marks[index].index;
+		if (work >= timing.work_count || !times[index][1])
+			continue;
+		if (timing.marks[index].what == TIMING_WORK_BEFORE)
+			work_before[work] = index;
+		else if (timing.marks[index].what == TIMING_WORK_AFTER)
+			work_after[work] = index;
+	}
+	/* the results: each pass as it is, but work outside passes (and the
+	early commands) split into the named work its span holds, in order (a
+	piece's work is in one command buffer, recorded in the order it runs),
+	and the rest under its own name, last */
+	count = 0;
+	for (pass = 0; pass < timing.pass_count; pass++)
+	{
+		const struct xgpu_vulkan_pass_time *span = &timing.spans[pass];
+		double rest = span->ms;
+
+		for (work = 0; timing.passes[pass].outside && work < timing.work_count; work++)
+		{
+			struct xgpu_vulkan_pass_time *named = &timing.results[count];
+			double start, end;
+
+			if (work_before[work] == UINT32_MAX || work_after[work] == UINT32_MAX)
+				continue;
+			start = (double)((times[work_before[work]][0] - first) & mask) * period;
+			end = (double)((times[work_after[work]][0] - first) & mask) * period;
+			if (start < span->start_ms || end > span->end_ms || end < start)
+				continue;
+			memset(named, 0, sizeof(*named));
+			named->kind = timing.works[work];
+			named->start_ms = start;
+			named->end_ms = end;
+			named->ms = (double)((times[work_after[work]][0] - times[work_before[work]][0]) & mask) * period;
+			rest -= named->ms;
+			count++;
+		}
+		timing.results[count] = *span;
+		timing.results[count].ms = rest;
+		timing.result_of[pass] = count++;
 	}
 	/* the draws: each its own time, in the pass whose span holds its end */
 	for (index = 0; index + 1 < timing.used; index++)
@@ -4162,22 +4340,23 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 		end = (double)((times[index + 1][0] - first) & mask) * period;
 		for (pass = 0; pass < timing.pass_count; pass++)
 		{
-			if (end > timing.results[pass].start_ms && end <= timing.results[pass].end_ms)
+			if (!timing.passes[pass].outside && end > timing.spans[pass].start_ms && end <= timing.spans[pass].end_ms)
 			{
 				if (timing.draw_pass[draw] == UINT32_MAX)
-					timing.results[pass].draws++;
-				timing.draw_pass[draw] = pass;
+					timing.results[timing.result_of[pass]].draws++;
+				timing.draw_pass[draw] = timing.result_of[pass];
 				break;
 			}
 		}
 	}
 	snprintf(timing.note, sizeof(timing.note), "Vulkan timestamps at the bottom of the pipeline about each draw "
 		"(period %.3f ns, %u valid bits): overlapping draws are drawn one after another, so a draw's ms is its own "
-		"and the timed frame is slower than untimed; a tiler's draws are shaded at the pass's end",
+		"and the timed frame is slower than untimed; a tiler's draws are shaded at the pass's end. Named work outside "
+		"passes (kernels launched, DLSS RR, the scene's builds) timed about each; the early commands a pass",
 		(double)vk.properties.limits.timestampPeriod, vk.timestamp_bits);
 	result->frame_ms = frame;
 	result->passes = timing.results;
-	result->pass_count = timing.pass_count;
+	result->pass_count = count;
 	result->draw_pass = timing.draw_pass;
 	result->draw_ms = timing.draw_ms;
 	result->draw_count = draws;
@@ -5276,6 +5455,10 @@ void xgpu_vulkan_image_copy_rectangle(struct xgpu_vulkan_image *source, uint32_t
 	image_transfer_done(commands, destination, source);
 }
 
+/* (xgpu_vulkan_trace's) the kernel whose launch xgpu_vulkan_outside_begin
+begins, its timed work's name (NULL: the owner's) */
+static const char *outside_kernel;
+
 /* display.temporal_aa "fsr"'s work (xgpu_vulkan_fsr.c): compute passes,
 copies and a blit outside the passes, between barriers as wide as the
 replay's (inspect_after): what came before done, what comes after waiting.
@@ -5301,11 +5484,15 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 	vk.transfer_unnumbered = 1;
 	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+	/* (timed for a caller as its own, between the barriers: named by the
+	kernel launched, else by the setting that owns it) */
+	xgpu_vulkan_work_timed(commands, outside_kernel ? outside_kernel : vk.pass_owner, 0);
 	return commands;
 }
 
 void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 {
+	xgpu_vulkan_work_timed(commands, NULL, 1);
 	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	/* (the draws after it bind their state again: the compute pipelines
@@ -9512,7 +9699,11 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 			written[writes++] = work->outputs[index];
 	if (work->records)
 		written[writes++] = work->records;
+	outside_kernel = xgpu_vulkan_lt_kernel_name(work->raygen);
+	if (!outside_kernel)
+		outside_kernel = "raygen";
 	commands = xgpu_vulkan_outside_begin(read, reads, written, writes);
+	outside_kernel = NULL;
 	vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, kernel->pipeline);
 	draws = vk.draw_set;
 	offsets[0] = offsets[1] = (uint32_t)work->uniforms.offset;
@@ -9913,6 +10104,7 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		if (vk.early_work && !vk.passes_recorded)
 			vk.vertex_barrier_unused = 1;
+		timing_early(vk.slot->early, 1);
 		check(vkEndCommandBuffer(vk.slot->early), "vkEndCommandBuffer");
 		buffers[count++] = vk.slot->early;
 	}

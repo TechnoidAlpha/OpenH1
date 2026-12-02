@@ -102,7 +102,7 @@ static void vulkan_ids_draw(uint32_t index)
 (xgpu_vulkan_timing_*); the service's subtraction needs only the frame's
 and its passes' */
 
-static struct host_render_replay_pass_time cost_passes[1024];
+static struct host_render_replay_pass_time cost_passes[2048];
 
 static int vulkan_cost_end(struct host_render_replay_cost *cost)
 {

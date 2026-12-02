@@ -530,8 +530,10 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 }
 
 /* the kernels made and their sources' names (string constants), for
-xgpu_vulkan_lt_kernel_name; a reload's too (the same words, the same
-module) */
+xgpu_vulkan_lt_kernel_name: a source's latest module (a reload's, which is
+the module before where its words are the same). One entry a source, so a
+reload from HALO_LT_SHADER_DIR never runs out of room, and a module no
+longer any source's has no name */
 #define LT_NAMED 64
 static struct
 {
@@ -572,7 +574,7 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 	free(read);
 	/* (its name kept: xgpu_vulkan_lt_kernel_name) */
 	for (named = 0; module && named < LT_NAMED; named++)
-		if (!lt_named[named].module || lt_named[named].module == module)
+		if (!lt_named[named].source || !strcmp(lt_named[named].source, source))
 		{
 			lt_named[named].module = module;
 			lt_named[named].source = source;
@@ -679,7 +681,7 @@ const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
 {
 	size_t named;
 
-	for (named = 0; module && named < LT_NAMED && lt_named[named].module; named++)
+	for (named = 0; module && named < LT_NAMED && lt_named[named].source; named++)
 		if (lt_named[named].module == module)
 			return lt_named[named].source;
 	return NULL;
@@ -703,6 +705,23 @@ void xgpu_vulkan_lt_work_note(const struct xgpu_vulkan_pipeline_description *pip
 		pipeline->motion_format, pipeline->extra_formats[0], pipeline->extra_formats[1], pipeline->extra_formats[2],
 		rectangle[0], rectangle[1], rectangle[2], rectangle[3], (unsigned)control[0], (unsigned)control[1],
 		(unsigned)control[2], (unsigned)control[3]);
+	if (written > 0)
+		lt_work_used += (size_t)written < sizeof(lt_work_now) - lt_work_used ? (size_t)written :
+			sizeof(lt_work_now) - lt_work_used;
+}
+
+void xgpu_vulkan_lt_work_launch(VkShaderModule raygen, const int32_t origin[2], uint32_t width, uint32_t height,
+	const int32_t control[4])
+{
+	const char *name = xgpu_vulkan_lt_kernel_name(raygen);
+	int written;
+
+	if (lt_work_used >= sizeof(lt_work_now))
+		return;
+	written = snprintf(lt_work_now + lt_work_used, sizeof(lt_work_now) - lt_work_used,
+		"%s launch %d,%d,%d,%d c%x,%x,%x,%x\n", name ? name : "?", origin[0], origin[1], origin[0] + (int32_t)width,
+		origin[1] + (int32_t)height, (unsigned)control[0], (unsigned)control[1], (unsigned)control[2],
+		(unsigned)control[3]);
 	if (written > 0)
 		lt_work_used += (size_t)written < sizeof(lt_work_now) - lt_work_used ? (size_t)written :
 			sizeof(lt_work_now) - lt_work_used;
@@ -2647,7 +2666,10 @@ static void lt_reservoir_draw(struct xgpu_vulkan_image *into, const int32_t rect
 			work.width = (uint32_t)(rectangle[2] - rectangle[0]);
 			work.height = (uint32_t)(rectangle[3] - rectangle[1]);
 			if (xgpu_vulkan_trace(&work))
+			{
+				xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, params->control);
 				return;
+			}
 		}
 	}
 	lt_pass_draw(into, rectangle, uniforms, params, pass, inputs, history, previous, guides, reservoirs);
@@ -2709,6 +2731,7 @@ static int lt_di_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *
 	work.records = lt.di_records;
 	if (!xgpu_vulkan_trace(&work))
 		return 0;
+	xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, params->control);
 	/* (the rays: the light and the direct guide; the records its texture 6,
 	lt/e1.frag's wave_records) */
 	work.raygen = lt.di_trace;
@@ -2719,7 +2742,10 @@ static int lt_di_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *
 	work.textures[6].kind = XGPU_VULKAN_IMAGE_2D;
 	work.textures[6].sampler = lt.sampler;
 	work.textures[6].image = lt.di_records;
-	return xgpu_vulkan_trace(&work);
+	if (!xgpu_vulkan_trace(&work))
+		return 0;
+	xgpu_vulkan_lt_work_launch(work.raygen, work.origin, work.width, work.height, params->control);
+	return 1;
 }
 
 /* a half float's value (visibility shares: 0 to 1) */

@@ -105,5 +105,9 @@ the light pass's, its bounce's or its compose's noted into the frame's list
 work the frame asked of the GPU */
 void xgpu_vulkan_lt_work_note(const struct xgpu_vulkan_pipeline_description *pipeline, const int32_t rectangle[4],
 	const int32_t control[4]);
+/* ... and a kernel launched in its place (xgpu_vulkan_trace: its raygen
+kernel, its rectangle from origin, width and height) */
+void xgpu_vulkan_lt_work_launch(VkShaderModule raygen, const int32_t origin[2], uint32_t width, uint32_t height,
+	const int32_t control[4]);
 
 #endif
