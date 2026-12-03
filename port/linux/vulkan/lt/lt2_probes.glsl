@@ -13,9 +13,9 @@
 // view (Chebyshev's bound, as Majercik et al.'s irradiance fields, "Dynamic Diffuse Global Illumination with
 // Ray-Traced Irradiance Fields", JCGT 2019, with six directions in place of their octahedral map). Its texels in the
 // atlas (LT2_IMAGE_PROBES, RGBA16F): 0 (L0 rgb, validity), 1 to 3 (L1 x, y, z rgb, 0), 4 to 6 (x, y, z: the mean
-// and mean square toward + then -), 7 its rays' record (the shares the bake lit, that left the scene, that were not
-// numbers, that met a back face). A slot's stamp (the state buffer) names the cell and generation it holds; a slot
-// read for another cell is none.
+// and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, their mean albedo, the
+// sky's mean radiance, the share the bake lit plus 64 times the share not a number). A slot's stamp (the state
+// buffer) names the cell and generation it holds; a slot read for another cell is none.
 
 #ifndef LT2_PROBES_GLSL
 #define LT2_PROBES_GLSL
@@ -247,8 +247,8 @@ vec3 lt2_probes_debug(vec3 p, vec3 n)
     return vec3(1.0, matched / 8.0, matched > 0.0 ? valid / matched : 0.0);
 }
 
-// (HALO_LT2_MOVERS_DEBUG=2: the nearest probe's record of its rays (texel 7): r the share the bake lit, g the share
-// that left the scene, b the share whose light was not a number; =3: its zeroth band, x 4)
+// (HALO_LT2_MOVERS_DEBUG=2: the nearest probe's record of its rays (texel 7), each 1 past 0.05: r the bake's mean light
+// at its hits (E / pi), g their mean albedo, b the sky's mean radiance where they left; =3: its zeroth band, x 4)
 vec3 lt2_probes_debug_probe(vec3 p, int mode)
 {
     if (!lt2_probes_live())
@@ -257,7 +257,7 @@ vec3 lt2_probes_debug_probe(vec3 p, int mode)
     ivec3 cell = ivec3(floor(p / s - LT2_PROBES_OFFSET + 0.5));
     uint slot = lt2_probes_slot(cell);
     vec4 t = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(0, slot, mode == 2 ? 7 : 0));
-    return mode == 2 ? t.rgb : t.rgb * 4.0;
+    return mode == 2 ? step(vec3(0.05), t.rgb) : t.rgb * 4.0;
 }
 
 #endif
