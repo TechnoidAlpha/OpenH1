@@ -88,6 +88,7 @@
 #define LT2_VIEW_MOVERS 4
 #define LT2_VIEW_REFLECT 5
 #define LT2_VIEW_LIGHTS 6
+#define LT2_VIEW_VOLUME 7
 #define LT2_VIS_NONE 0xffffffffu
 #define LT2_VIS_KIND_NONE 0u
 #define LT2_VIS_KIND_STRUCTURE 1u
