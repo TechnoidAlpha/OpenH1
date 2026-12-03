@@ -282,6 +282,9 @@ struct xgpu_vulkan_lt2_common
 /* a kernel's module by its source's name (lt/lt2_*.comp: its SPIR-V built in
 by tools/vulkan_lt_shaders.py, which finds every lt/lt2_* kernel itself, or
 HALO_LT_SHADER_DIR's .spv, as the old pass's kernels) */
+/* a kernel's SPIR-V as built in (FALSE: none of that name; HALO_LT_SHADER_DIR's
+files are the caller's to read): what lane C's bake keys its disk cache by */
+int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, size_t *count);
 VkShaderModule xgpu_vulkan_lt2_kernel(const char *source);
 /* an image or buffer in its slot for the dispatches from now on (until
 the frame's end, or another in the slot) */

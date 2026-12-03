@@ -563,6 +563,22 @@ static int lt_rq_proceed_first(void);
 
 /* (lt2's kernels, built in beside this pass's: tools/vulkan_lt_shaders.py's
 LT2_KERNELS, lt2_kernels[]; HALO_LT_SHADER_DIR's as this pass's) */
+int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, size_t *count)
+{
+	int k;
+
+	for (k = 0; lt2_kernels[k].source; k++)
+		if (!strcmp(lt2_kernels[k].source, source))
+		{
+			*words = lt2_kernels[k].words;
+			*count = lt2_kernels[k].count;
+			return 1;
+		}
+	*words = NULL;
+	*count = 0;
+	return 0;
+}
+
 VkShaderModule xgpu_vulkan_lt2_kernel(const char *source)
 {
 	int k;

@@ -2593,8 +2593,9 @@ uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, u
 	return found;
 }
 
-/* the still objects (XGPU_VULKAN_INSTANCE_STILL: rt_instance_of) as lt2's
-bake sees them: each one's signature (its mesh's triangles and vertices
+/* the still objects (XGPU_VULKAN_INSTANCE_STILL: rt_instance_of) and the
+structure's placements (its instances but the lattice's own) as lt2's bake
+sees them: each one's signature (its mesh's triangles and vertices
 and its transform: not its mesh's id, the load's order) and its box (its
 mesh's bounding sphere placed, grown by twice its radius and 2 world units:
 the shadow, sky and bounce about it), sorted by signature, this call's and
@@ -2646,10 +2647,14 @@ int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most,
 		float scale = 0.0f, centre[3], reach;
 		int row, axis;
 
-		if (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT || !mesh || rt_instance_flags(index) != SCENE_INSTANCE_STILL_BIT)
+		/* (an object classed still, or a placement of the structure: every
+		structure instance but the lattice's own, the scenery the scene
+		takes for the structure, world_rt.c's lightmapped placements) */
+		if (!mesh || (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT ? rt_instance_flags(index) != SCENE_INSTANCE_STILL_BIT :
+			given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->mesh == rt.store_mesh))
 			continue;
 		shape[0] = mesh->count;
-		shape[1] = mesh->vertex_count;
+		shape[1] = mesh->vertex_count | (given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE ? 0x80000000u : 0u);
 		rt_store_hash_words(signature, shape, 2u);
 		rt_store_hash_words(signature, (const uint32_t *)given->transform, 12u);
 		for (row = 0; row < 3; row++)
@@ -2691,7 +2696,7 @@ int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most,
 	if (count != rt_still_counts[rt_still_now] && rt_still_said < 8)
 	{
 		rt_still_said++;
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %u still objects in the still world", count);
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %u still objects and placements in the still world", count);
 	}
 	rt_still_now ^= 1;
 	rt_still_counts[rt_still_now] = count;
