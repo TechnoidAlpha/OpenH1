@@ -9,6 +9,8 @@
 // own: the output's corners and rectangle.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
 #define LT2_OWN ivec4 full_corners; ivec4 full_rectangle;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"

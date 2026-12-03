@@ -12,6 +12,8 @@
 // are all seen or all blocked; a weak light's shadow is its stronger neighbours'.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
 #define LT2_OWN uvec4 tiles; uvec4 lists;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
@@ -44,7 +46,7 @@ void main()
     // (pass 1: the strongest light's unshadowed light at the pixel, the traced share's measure)
     uvec2 range = lt2_lights_at(r.p);
     float strongest = 0.0;
-    for (uint i = range.x; i < range.x + range.y; i++)
+    LT2_DONT_UNROLL for (uint i = range.x; i < range.x + range.y; i++)
     {
         uint row = lt2_light_row(i);
         Lt2Light light = lt2_light_record(row);
@@ -61,7 +63,7 @@ void main()
     vec3 traced_light = vec3(0.0), traced_weight = vec3(0.0), rest_light = vec3(0.0);
     vec3 traced_shine = vec3(0.0), rest_shine = vec3(0.0);
     int traced = 0;
-    for (uint i = range.x; strongest > 0.0 && i < range.x + range.y; i++)
+    LT2_DONT_UNROLL for (uint i = range.x; strongest > 0.0 && i < range.x + range.y; i++)
     {
         uint row = lt2_light_row(i);
         Lt2Light light = lt2_light_record(row);
