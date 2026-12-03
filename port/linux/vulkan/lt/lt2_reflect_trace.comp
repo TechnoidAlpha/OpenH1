@@ -70,10 +70,11 @@ void main()
     uint flags = pass.lane[LT2_LANE_REFLECT].z;
     float met;
     // (the material's reflection scale, lt2_reflect_scale.glsl: classic's cube map's brightness over what the trace sees
-    // on this level; the pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is
-    // its specular passes', not the cube map's)
+    // on this level; the pixel's material from the vis's triangle; the material table's in its place where it sets one,
+    // lt2_material.glsl. Not the suns' shine below: classic's highlight is its specular passes', not the cube map's)
+    uint material = seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(seen.mesh, seen.triangle);
     float scale = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() :
-        lt2_reflect_scale(lt2_scale_material(seen.mesh, seen.triangle));
+        lt2_material_reflection_scale(material, lt2_reflect_scale(material));
     vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * scale;
 
     // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
