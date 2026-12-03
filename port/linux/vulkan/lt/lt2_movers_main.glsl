@@ -12,6 +12,15 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #include "lt2_movers_shapes.glsl"
 
+// a leaf's (a two-sided model shader's card's) light through it against the light it reflects: green leaves let
+// through about 0.7 of what they reflect (reflectance about 0.10, transmittance about 0.07 at 550 nm, the PROSPECT
+// leaf model's typical blade, Jacquemoud and Baret 1990)
+#define LT2_FOLIAGE_TRANSMISSION 0.7
+// 1: the other objects' shapes darken a leaf too; 0 not (a canopy is porous: its leaves are lit through the other
+// crowns' boxes, which stand for solid shapes)
+#define LT2_FOLIAGE_OCCLUSION 0
+#define LT2_INPUT_CARDS 0x800u
+
 shared uint tile_low[3], tile_high[3];
 shared uint tile_count, tile_directed;
 // the tile's shapes: their records (lt2_movers_shapes.glsl's four rows each), copied from the frame's
@@ -91,6 +100,8 @@ void main()
     bool has_light = false;
     // (the structure's: no object's slot, so every shape shades it)
     float own_slot = -1000.0;
+    // (a two-sided model shader's cards, a plant's leaves: lit from both sides)
+    bool cards = false;
     bool unbaked = false;
     if (inside)
     {
@@ -111,16 +122,26 @@ void main()
             // them, which a wall the gun clips into can put behind the wall; the eye is always in the open, and moves
             // smoothly through the grid, so the weapon's light is the player's place's and steady)
             vec3 at = kind == LT2_VIS_KIND_FIRST_PERSON ? pass.camera[0].xyz : p;
+            // (the pre-pass's owner slot plus 2 in the low byte of its second word, and the cards' bit: xgpu.h's
+            // XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS, XGPU_WORLD_AO_INPUT_CARDS)
+            uint word = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y;
+            own_slot = float(word & 0xffu) - 2.0;
+            cards = (word & LT2_INPUT_CARDS) != 0u;
+            // (a card's side the eye sees: the light it reflects comes from that side, what it lets through from the
+            // other; its probes are read from that side's point)
+            if (cards)
+            {
+                vec3 view = pass.camera[0].xyz - p;
+                n = dot(n, view) < 0.0 ? -n : n;
+                shaded = dot(shaded, view) < 0.0 ? -shaded : shaded;
+            }
             has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics(at, shaded, harmonics);
-            // (the pre-pass's owner slot plus 2 in the low byte of its second word: xgpu.h's
-            // XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS)
-            own_slot = float(lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & 0xffu) - 2.0;
         }
     }
     // (the block's counts are floats: d3d8_device.c's halo_world_ao_window)
     uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
     bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u &&
-        (pass.lane[LT2_LANE_MOVERS].w & 1u) == 0u;
+        (pass.lane[LT2_LANE_MOVERS].w & 1u) == 0u && !(cards && LT2_FOLIAGE_OCCLUSION == 0);
     bool directed = shadowed && direction.w > 0.0 && dot(direction.xyz, direction.xyz) > 0.25;
     // (the tile's box of its shadowed points: each subgroup's least and most first, one atomic a subgroup)
     for (int axis = 0; axis < 3; axis++)
@@ -254,7 +275,13 @@ void main()
         return;
     vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
     if (has_light)
+    {
         result.rgb = lt2_harmonics_light(harmonics, shaded);
+        // (a leaf: the light from its far side its blade lets through, as much again as it reflects times
+        // LT2_FOLIAGE_TRANSMISSION; the compose's albedo then stands for both)
+        if (cards)
+            result.rgb += LT2_FOLIAGE_TRANSMISSION * lt2_harmonics_light(harmonics, -shaded);
+    }
     // (at the bake's structure: the objects' bounce, which the final adds to the still light)
     else if (kind == LT2_VIS_KIND_STRUCTURE && !unbaked)
         result.rgb = bounce;
