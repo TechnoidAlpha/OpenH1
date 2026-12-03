@@ -1,7 +1,8 @@
 // LT2_SCALE_DOWN.COMP
 //
 // lt2, the frame lane (xgpu_vulkan_lt2.h's lighting scale): the pre-pass's inputs and guides and the material pass's
-// targets at the lighting's resolution, one texel each, for every lane to work on. A texel takes the output pixel under
+// specular albedo (the one of its targets a lane reads there) at the lighting's resolution, one texel each, for every
+// lane to work on. A texel takes the output pixel under
 // its middle, the same one every frame (so a still view lights the same surface points each frame), and its distance
 // measured again along its own ray to that pixel's plane, so that the point a lane finds from the texel's ray
 // (lt2_surface) lies on the surface. The uniforms' corners are the lighting's; the output's come as own.
@@ -37,9 +38,9 @@ void main()
     vec2 screen = to_screen(vec2(pixel) + 0.5, pass.corners);
     ivec2 at = clamp(ivec2(floor(from_screen(screen, full))), full.xy, full.zw - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
-    imageStore(lt2_float_out[LT2_IMAGE_DIFFUSE_ALBEDO], pixel, lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, at));
+    // (of the material pass's targets the specular albedo alone: no lane reads the others at the lighting's resolution,
+    // xgpu_vulkan_lt2.c's frame says so)
     imageStore(lt2_float_out[LT2_IMAGE_SPECULAR_ALBEDO], pixel, lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, at));
-    imageStore(lt2_float_out[LT2_IMAGE_EMISSION], pixel, lt2_fetch(LT2_IMAGE_FULL_EMISSION, at));
     imageStore(lt2_uint_out[LT2_IMAGE_GUIDES], pixel, lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, at));
     if ((words.y & LT2_INPUT_PRESENT) != 0u)
     {

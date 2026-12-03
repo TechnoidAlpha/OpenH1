@@ -982,18 +982,22 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	{
 		lt2.low[0] = xgpu_vulkan_lt2_image(lt2.low[0], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
 		lt2.low[1] = xgpu_vulkan_lt2_image(lt2.low[1], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
-		for (axis = 2; axis < 5; axis++)
-			lt2.low[axis] = xgpu_vulkan_lt2_image(lt2.low[axis], XGPU_VULKAN_FORMAT_RGBA16F, frame.width, frame.height);
-		for (axis = 0; axis < 5; axis++)
-			if (!lt2.low[axis])
-				return 0;
+		/* (of the material pass's targets the specular albedo alone: no
+		lane reads the diffuse albedo or the emission at the lighting's
+		resolution (the compose reads them at the output's), so they are
+		not copied there, their slots empty: a reader reads the stand-in's
+		zeros. A lane that comes to need them asks for them here) */
+		lt2.low[3] = xgpu_vulkan_lt2_image(lt2.low[3], XGPU_VULKAN_FORMAT_RGBA16F, frame.width, frame.height);
+		if (!lt2.low[0] || !lt2.low[1] || !lt2.low[3])
+			return 0;
 		internal.images[LT2_IMAGE_INPUTS] = lt2.low[0];
 		internal.images[LT2_IMAGE_GUIDES] = lt2.low[1];
-		internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = lt2.low[2];
+		internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = NULL;
 		internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = lt2.low[3];
-		internal.images[LT2_IMAGE_EMISSION] = lt2.low[4];
+		internal.images[LT2_IMAGE_EMISSION] = NULL;
 		frame.inputs = lt2.low[0];
-		memcpy(frame.materials, &lt2.low[2], sizeof(frame.materials));
+		frame.materials[0] = frame.materials[2] = NULL;
+		frame.materials[1] = lt2.low[3];
 	}
 	xgpu_vulkan_lt2_effects_begin(&frame);
 	xgpu_vulkan_lt2_vis_begin(&frame);
@@ -1015,12 +1019,11 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	if (frame.scale > 1)
 	{
 		int32_t full_corners[4];
-		int down[5] = { LT2_IMAGE_INPUTS, LT2_IMAGE_GUIDES, LT2_IMAGE_DIFFUSE_ALBEDO, LT2_IMAGE_SPECULAR_ALBEDO,
-			LT2_IMAGE_EMISSION };
+		int down[3] = { LT2_IMAGE_INPUTS, LT2_IMAGE_GUIDES, LT2_IMAGE_SPECULAR_ALBEDO };
 
 		memcpy(full_corners, pass->corners, sizeof(full_corners));
 		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_down.comp", groups, full_corners, sizeof(full_corners), down,
-			5))
+			3))
 			return 0;
 	}
 
@@ -1087,7 +1090,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		internal.buffers[LT2_BUFFER_FRAME] = lt2.frame_buffer;
 		lt2_unmatched_log(&frame);
 		xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_FRAME, 0, 16, 0);
-		groups[0] = (frame.full_width * 2 + 7) / 8;
+		/* (a thread an output pixel, both halves of the wide image) */
+		groups[0] = (frame.full_width + 7) / 8;
 		groups[1] = (frame.full_height + 7) / 8;
 		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_up.comp", groups, &up, sizeof(up), &written, 1))
 			return 0;
