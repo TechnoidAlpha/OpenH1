@@ -6801,6 +6801,24 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 	return buffer;
 }
 
+void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
+{
+	struct garbage item;
+
+	if (!buffer)
+		return;
+	/* (freed once the GPU has passed the submission being recorded: every
+	one that named it is that one or before; a renamed buffer's earlier
+	ones are its spares', let go of as spares are) */
+	memset(&item, 0, sizeof(item));
+	item.kind = _garbage_buffer;
+	item.serial = vk.serial;
+	item.buffer = buffer->buffer;
+	item.memory = buffer->memory;
+	garbage_add(&item);
+	free(buffer);
+}
+
 /* (the mirror's segments, in bar memory where there is some: what the CPU
 reads back of them, xgpu_vulkan_buffer_contents, it reads slowly there) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size)

@@ -430,8 +430,9 @@ static struct
 	struct rt_buffer cache_air;
 	/* the light store (xgpu_vulkan_rt_store; the hit set's binding 7: the
 	hit table in its place where it has none): its texels' buffer (the live
-	texels, then the kept half), the structure's mesh it is of (0 none),
-	its texels and the most it was made for */
+	texels, then the kept half where the replay's checkpoints want it), the
+	structure's mesh it is of (0 none), its texels and the most it was made
+	for */
 	struct rt_buffer store;
 	uint32_t store_mesh, store_texels, store_most;
 	/* (its share by the lightmap's texel: every lit triangle's page size
@@ -440,6 +441,8 @@ static struct
 	/* (lt2's bake: its lattice alone, its texels lt2's own buffer,
 	xgpu_vulkan_rt_store_lattice; no buffer here) */
 	int store_lattice;
+	/* (its buffer's halves: 2 with the kept half, the workbench's) */
+	int store_halves;
 	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
 	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
 	word, its count, its generation; the materials' evaluations' changes */
@@ -2034,6 +2037,25 @@ triangles at the spacings the budget gives (b30: under ~0.6 m a texel
 where a triangle is under ~40 m) */
 #define RT_STORE_BACKDROP_R 64u
 
+/* (the replay's: the workbench's checkpoints wanted, so each store made
+with its kept half) */
+static int rt_store_checkpoints;
+
+void xgpu_vulkan_rt_store_checkpoints(int on)
+{
+	rt_store_checkpoints = on != 0;
+}
+
+int xgpu_vulkan_rt_checkpoints_on(void)
+{
+	return rt_store_checkpoints;
+}
+
+int xgpu_vulkan_rt_store_kept_half(void)
+{
+	return rt.store.buffer && rt.store_halves == 2;
+}
+
 /* the store let go of (its structure's mesh gone, the map's end): its
 header says none, its buffer (the GPU may still read it) freed after */
 static void rt_store_forget(void)
@@ -2275,7 +2297,10 @@ static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *m
 	free(longest);
 	free(texel);
 	header[0] = first && first <= most ? rt_hit_room(count) : 0u;
-	if (!header[0] || (!lattice && !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES * 2u,
+	/* (the kept half, the workbench's checkpoint's copy, only where the
+	replay asks for checkpoints: xgpu_vulkan_rt_store_checkpoints) */
+	if (!header[0] || (!lattice && !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES *
+		(rt_store_checkpoints ? 2u : 1u),
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.store)))
 	{
 		free(words);
@@ -2293,6 +2318,7 @@ static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *m
 	rt.store_most = most;
 	rt.store_by_lightmap = by_lightmap;
 	rt.store_lattice = lattice;
+	rt.store_halves = lattice ? 0 : rt_store_checkpoints ? 2 : 1;
 	rt.hit_version++;
 	*made = ++making;
 	if (lattice)
@@ -2300,8 +2326,9 @@ static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *m
 			rt.store_texels, high, by_lightmap ? "of each triangle's lightmap texel's side" :
 			"world units a texel (the lightmap's sizes not known)");
 	else
-		host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB with its kept half), "
-			"%.4f %s", id, count, rt.store_texels, (double)rt.store_texels * RT_STORE_TEXEL_BYTES * 2.0 / 1048576.0,
+		host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB), "
+			"%.4f %s", id, count, rt.store_texels,
+			(double)rt.store_texels * RT_STORE_TEXEL_BYTES * (rt_store_checkpoints ? 2.0 : 1.0) / 1048576.0,
 			high, by_lightmap ? "of each triangle's lightmap texel's side" :
 			"world units a texel (the lightmap's sizes not known)");
 	return rt.store_texels;
@@ -6032,6 +6059,8 @@ void xgpu_vulkan_rt_instance_facts(const uint32_t *pairs, uint32_t count)
 
 /* (xgpu_vulkan_rt_instances, before the list is taken: the given list's
 facts, and each instance changed against the list before) */
+static int rt_facts_said;
+
 static void rt_instances_facts(const struct xgpu_world_ao_instance *instances, uint32_t count)
 {
 	int known = rt.facts_next_count >= 0 && (uint32_t)rt.facts_next_count == count && rt_facts_room(count);
@@ -6060,6 +6089,24 @@ static void rt_instances_facts(const struct xgpu_world_ao_instance *instances, u
 	rt.changed_whole = 1;
 	if (known && count)
 		memcpy(rt.facts, rt.facts_next, (size_t)count * sizeof(*rt.facts));
+	/* (a map's first lists said: whether their facts came, and how many of
+	the objects they class still, which lt2's bake's still world is made of) */
+	if (rt_facts_said < 3)
+	{
+		uint32_t objects = 0, still = 0;
+
+		for (index = 0; index < count; index++)
+		{
+			if (instances[index].kind != XGPU_WORLD_AO_INSTANCE_OBJECT)
+				continue;
+			objects++;
+			still += known && (rt.facts_next[index][1] & XGPU_WORLD_RT_FACT_STILL) ? 1u : 0u;
+		}
+		rt_facts_said++;
+		host_logf(HOST_LOG_INFO, "vulkan: ray-traced scene: a list of %u instances, %u objects; its facts %s "
+			"(%d given), %u objects classed still", count, objects, known ? "known" : "not known",
+			rt.facts_next_count, still);
+	}
 	rt.facts_known = known;
 	rt.facts_next_count = -1;
 }
@@ -6172,7 +6219,11 @@ static void rt_scene_records(const struct rt_scene *scene)
 			record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_OPAQUE_BIT;
 		record[SCENE_INSTANCE_CLUSTER] = 0xFFFFFFFFu;
 		record[SCENE_INSTANCE_RESERVED] = 0u;
-		rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
+		/* (written only where it changed: the scene's copy holds what its
+		last build wrote, the CPU's mirror of it the same words; a still
+		object's record stays, never sent over the bus again) */
+		if (memcmp(rt.hit_words + at + built * SCENE_INSTANCE_WORDS, record, sizeof(record)))
+			rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
 	}
 }
 
@@ -6219,6 +6270,7 @@ static void rt_facts_forget(void)
 	xgpu_vulkan_lt2_lights_forget();
 	rt.facts_known = 0;
 	rt.facts_next_count = -1;
+	rt_facts_said = 0;
 	if (rt.hit_words)
 		rt_hit_write(SCENE_TEXTURE_AT, none, SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS);
 }

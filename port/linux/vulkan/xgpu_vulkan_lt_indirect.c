@@ -143,10 +143,10 @@ lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 Its flag (16: free in the indirect kernel's flags), its draws' width
 (lt/store.glsl's STORE_SIDE) and most rows (a draw's texels at most), its
 modes (parameters[3].w: STORE_*), the most texels it holds (each 96 bytes,
-twice with its kept half: 384 MB), the samples each texel takes as the
-map loads (each frame every texel one, so many frames; the estimate's
-error then about one in 16 of the light where its samples vary as much as
-the light itself, ~/dev/rt2-live-bake-design.md section 2), and its
+twice with its kept half where the replay wants checkpoints: 384 MB), the
+samples each texel takes as the map loads (each frame every texel one, so
+many frames; the estimate's error then about one in 16 of the light
+where its samples vary as much as the light itself, ~/dev/rt2-live-bake-design.md section 2), and its
 refinement after them: a load frame's samples spread over as many frames
 as the load took (texels / INDIRECT_STORE_LOAD a frame: each texel one
 more sample in each such span) */
@@ -1576,6 +1576,10 @@ static void indirect_store_frame(const struct xgpu_vulkan_lt_indirect_frame *fra
 		host_logf(HOST_LOG_INFO, "vulkan: light store: %u texels, lit over the next %u frames", texels,
 			INDIRECT_STORE_LOAD);
 	}
+	/* (a store made without its kept half, the game's: no checkpoint of it,
+	xgpu_vulkan_rt_store_checkpoints) */
+	if (!xgpu_vulkan_rt_store_kept_half())
+		indirect.store_keep = indirect.store_put = indirect.store_kept = 0;
 	if (indirect.store_put && indirect.store_kept)
 		indirect_store_draws(frame, shape, parameters, INDIRECT_STORE_PUT, 0u, texels, texels);
 	indirect.store_put = 0;

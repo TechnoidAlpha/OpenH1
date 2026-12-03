@@ -143,8 +143,10 @@ static struct
 {
 	int read;
 	uint32_t texels_most, samples, slice_least, slice_most;
+	/* (the texels' buffer's room: the lattice's texels it was made for) */
+	uint32_t room;
 	float frame_ms;
-	/* the buffers (each made once at its most: no buffer is let go of) */
+	/* the buffers (the texels and the list the lattice's size, the lamps at their most) */
 	struct xgpu_vulkan_buffer *texels, *lamps, *list;
 	struct xgpu_vulkan_image *still, *direction;
 	/* the lattice: its making's number, texels, mesh, triangles, the hash
@@ -714,9 +716,9 @@ static void lt2_bake_boxes(void)
 		lt2_bake_start(0);
 		return;
 	}
-	list = malloc(sizeof(uint32_t) * bake.texels_most);
+	list = malloc(sizeof(uint32_t) * bake.count);
 	found = list ? xgpu_vulkan_rt_store_texels_in((const float (*)[2][3])bake.boxes, bake.boxes_count, list,
-		bake.texels_most) : bake.texels_most + 1u;
+		bake.count) : bake.count + 1u;
 	bake.boxes_count = 0;
 	/* (more than a third of the texels: the whole bake again, cheaper than
 	a list and as good) */
@@ -879,12 +881,24 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	texels = xgpu_vulkan_rt_store_lattice(bake.texels_most, &made);
 	if (!texels)
 		return;
+	/* (the texels' and the list's buffers the lattice's size, made again
+	for another's: the old ones freed once the GPU is past them) */
+	if (bake.texels && bake.room != texels)
+	{
+		xgpu_vulkan_lt2_buffer_free(bake.texels);
+		xgpu_vulkan_lt2_buffer_free(bake.list);
+		bake.texels = bake.list = NULL;
+	}
 	if (!bake.texels)
-		bake.texels = xgpu_vulkan_lt2_buffer(bake.texels_most * LT2_BAKE_TEXEL_BYTES);
+	{
+		bake.texels = xgpu_vulkan_lt2_buffer(texels * LT2_BAKE_TEXEL_BYTES);
+		bake.list = xgpu_vulkan_lt2_buffer(texels * (uint32_t)sizeof(uint32_t));
+		bake.room = texels;
+		/* (a buffer new: whatever bake was in the old one gone) */
+		bake.made = 0;
+	}
 	if (!bake.lamps)
 		bake.lamps = xgpu_vulkan_lt2_buffer(LT2_BAKE_LAMP_WORDS * (uint32_t)sizeof(uint32_t));
-	if (!bake.list)
-		bake.list = xgpu_vulkan_lt2_buffer(bake.texels_most * (uint32_t)sizeof(uint32_t));
 	if (!bake.texels || !bake.lamps || !bake.list)
 		return;
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL, bake.texels);

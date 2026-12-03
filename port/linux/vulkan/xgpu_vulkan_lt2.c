@@ -393,6 +393,15 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t size)
 	return xgpu_vulkan_buffer_create_device(size);
 }
 
+void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer)
+{
+	if (!buffer)
+		return;
+	/* (its handle may be another buffer's later: no kept set names it) */
+	lt2_cache_forget();
+	xgpu_vulkan_buffer_destroy(buffer);
+}
+
 /* the slots' key: every image's view, size and kinds, every buffer, the
 uniforms' buffer and the scene (FNV-1a) */
 static uint64_t lt2_key_add(uint64_t key, uint64_t value)
