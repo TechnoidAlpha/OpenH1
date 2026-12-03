@@ -260,4 +260,19 @@ vec3 lt2_probes_debug_probe(vec3 p, int mode)
     return mode == 2 ? step(vec3(0.05), t.rgb) : t.rgb * 4.0;
 }
 
+// (the nearest probe's texel 7, its rays' record)
+vec4 lt2_probes_debug_record(vec3 p)
+{
+    float s = lt2_probes_spacing(0);
+    ivec3 cell = ivec3(floor(p / s - LT2_PROBES_OFFSET + 0.5));
+    return lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(0, lt2_probes_slot(cell), 7));
+}
+
+// (HALO_LT2_MOVERS_DEBUG=4: a value as a colour by its decade: blue under 0.01, green to 0.1, yellow to 1, red past)
+vec3 lt2_probes_decade(float v)
+{
+    return v < 0.01 ? vec3(0.0, 0.0, 1.0) : v < 0.1 ? vec3(0.0, 1.0, 0.0) : v < 1.0 ? vec3(1.0, 1.0, 0.0) :
+        vec3(1.0, 0.0, 0.0);
+}
+
 #endif

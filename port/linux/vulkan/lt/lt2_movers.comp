@@ -258,8 +258,20 @@ void main()
     // (HALO_LT2_MOVERS_DEBUG: an object's pixel shows the finer cascade's state about it: magenta the grid not read;
     // else r 1 inside the box, g the share of its 8 probes filled for their cells, b the share of those in the open)
     if (pass.lane[LT2_LANE_MOVERS].z != 0u && kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_STRUCTURE)
-        result = vec4(pass.lane[LT2_LANE_MOVERS].z == 1u ? lt2_probes_debug(p, shaded) :
-            lt2_probes_debug_probe(p, int(pass.lane[LT2_LANE_MOVERS].z)), 1.0);
+    {
+        // (=4: the screen's quarters, left to right: the nearest probe's bake light at its hits, their albedo, the
+        // sky where its rays left, and the pixel's light from the grid, each by its decade)
+        uint mode = pass.lane[LT2_LANE_MOVERS].z;
+        if (mode == 4u)
+        {
+            vec4 t = lt2_probes_debug_record(p);
+            int quarter = clamp((pixel.x - pass.rectangle.x) * 4 / max(pass.rectangle.z - pass.rectangle.x, 1), 0, 3);
+            float v = quarter == 3 ? dot(result.rgb, vec3(0.2126, 0.7152, 0.0722)) : t[quarter];
+            result.rgb = lt2_probes_decade(v);
+        }
+        else
+            result.rgb = mode == 1u ? lt2_probes_debug(p, shaded) : lt2_probes_debug_probe(p, int(mode));
+    }
     if (shadowed)
     {
         vec3 L = normalize(direction.xyz);
