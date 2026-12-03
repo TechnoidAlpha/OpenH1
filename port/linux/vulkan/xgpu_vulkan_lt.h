@@ -54,6 +54,10 @@ pass's */
 void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*basis)[3][3]);
 int xgpu_vulkan_lt_sky_frame(int light, int cut);
 void xgpu_vulkan_lt_sky_prepare(void);
+/* (lt2's bake, xgpu_vulkan_lt2_bake.c: LT2_IMAGE_SKY) the sky map as
+xgpu_vulkan_lt_sky_frame last made it whole (lt/sky.glsl's layout), NULL
+none (no map, or one not whole: a draw of it not drawn) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void);
 /* the pass's pipelines (its kernels', the unified direct light's, the
 denoiser's, the indirect light's) asked for as the map's are made, so that
 the compilers make them while it loads, not at its first lit frame; nothing

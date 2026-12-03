@@ -1,0 +1,30 @@
+// LT2_BAKE_FREEZE.COMP
+//
+// lt2, lane C: the end of one of the bake's rounds (xgpu_vulkan_lt2_bake.c): each of the work's texels' gather mean
+// kept in layer 5, the one the bake's own rays read at their hits from now on (lt/lt2_still.glsl), and (but with
+// LT2_BAKE_KEEP) its gather's sums started again, so the next round's are each one bounce over a whole estimate of
+// the light: no sample of the next round reads a mean still filling. With LT2_BAKE_KEEP: the copy alone (the
+// smoothing's input, lt/lt2_bake_smooth.comp). own.work as lt/lt2_bake.comp's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+#define LT2_BAKE_KEEP 2u
+
+layout(local_size_x = 64) in;
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
+        return;
+    vec4 gather = lt2_bake_quad(t, 3u);
+    lt2_bake_put(t, 5u, gather.w > 0.0 ? vec4(gather.rgb / gather.w, 1.0) : vec4(0.0));
+    if ((own.work.z & LT2_BAKE_KEEP) != 0u)
+        return;
+    lt2_bake_put(t, 3u, vec4(0.0));
+    lt2_bake_put(t, 4u, vec4(0.0));
+}

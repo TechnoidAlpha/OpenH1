@@ -436,6 +436,9 @@ static struct
 	/* (its share by the lightmap's texel: every lit triangle's page size
 	known when it was made; else one spacing, made again once they are) */
 	int store_by_lightmap;
+	/* (lt2's bake: its lattice alone, its texels lt2's own buffer,
+	xgpu_vulkan_rt_store_lattice; no buffer here) */
+	int store_lattice;
 	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
 	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
 	word, its count, its generation; the materials' evaluations' changes */
@@ -2037,6 +2040,7 @@ static void rt_store_forget(void)
 		rt_garbage_add(&rt.store, VK_NULL_HANDLE);
 	memset(&rt.store, 0, sizeof(rt.store));
 	rt.store_mesh = rt.store_texels = rt.store_most = 0;
+	rt.store_lattice = 0;
 	rt.hit_version++;
 }
 
@@ -2181,7 +2185,9 @@ static int rt_store_sizes_known(uint32_t id)
 	return 1;
 }
 
-uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
+/* the store made (xgpu_vulkan_rt_store), or its lattice alone (lattice:
+lt2's bake, whose texels are its own buffer's, xgpu_vulkan_rt_store_lattice) */
+static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *made)
 {
 	static uint64_t making;
 	uint32_t id, count, t, *words, header[4];
@@ -2208,10 +2214,11 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	/* (made by one spacing while the lightmap's sizes were not known: made
 	again by them once they are, the page of the first lit material's the
 	sign) */
-	if (id == rt.store_mesh && rt.store.buffer && most == rt.store_most && !rt.store_by_lightmap &&
-		rt_store_sizes_known(id))
+	if (id == rt.store_mesh && (rt.store.buffer || rt.store_lattice) && most == rt.store_most &&
+		!rt.store_by_lightmap && rt_store_sizes_known(id))
 		rt_store_forget();
-	if (id == rt.store_mesh && rt.store.buffer && most == rt.store_most)
+	if (id == rt.store_mesh && (lattice ? rt.store_lattice : rt.store.buffer != VK_NULL_HANDLE) &&
+		most == rt.store_most)
 	{
 		/* (shown or not: HALO_LT_STORE=0's hits read the cache alone, the
 		store's mesh 0 in its header; its texels kept) */
@@ -2262,8 +2269,8 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	free(longest);
 	free(texel);
 	header[0] = first && first <= most ? rt_hit_room(count) : 0u;
-	if (!header[0] || !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES * 2u,
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.store))
+	if (!header[0] || (!lattice && !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES * 2u,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.store)))
 	{
 		free(words);
 		memset(&rt.store, 0, sizeof(rt.store));
@@ -2279,12 +2286,280 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	rt.store_texels = (uint32_t)first;
 	rt.store_most = most;
 	rt.store_by_lightmap = by_lightmap;
+	rt.store_lattice = lattice;
 	rt.hit_version++;
 	*made = ++making;
-	host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB with its kept half), "
-		"%.4f %s", id, count, rt.store_texels, (double)rt.store_texels * RT_STORE_TEXEL_BYTES * 2.0 / 1048576.0, high,
-		by_lightmap ? "of each triangle's lightmap texel's side" : "world units a texel (the lightmap's sizes not known)");
+	if (lattice)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: lattice of mesh %u, %u triangles, %u texels, %.4f %s", id, count,
+			rt.store_texels, high, by_lightmap ? "of each triangle's lightmap texel's side" :
+			"world units a texel (the lightmap's sizes not known)");
+	else
+		host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB with its kept half), "
+			"%.4f %s", id, count, rt.store_texels, (double)rt.store_texels * RT_STORE_TEXEL_BYTES * 2.0 / 1048576.0,
+			high, by_lightmap ? "of each triangle's lightmap texel's side" :
+			"world units a texel (the lightmap's sizes not known)");
 	return rt.store_texels;
+}
+
+uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
+{
+	/* (the old pass's store: a lattice lt2 made let go of first, so the
+	two never share one) */
+	if (rt.store_lattice && most)
+		rt_store_forget();
+	return rt_store_make(most, shown, 0, made);
+}
+
+
+/* ---------- lt2's bake (xgpu_vulkan_lt2_bake.c): the store's lattice
+alone, what it is of, and the structure's self-illuminated emitters. The
+lattice is the store's (the table of each triangle's first texel and
+subdivisions in the hit table, its header at RT_STORE_HEADER), its texels
+lt2's own buffer (lt/lt2_bake.glsl). Declared in xgpu_vulkan_lt2_bake.c,
+whose alone they are */
+uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);
+int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
+int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
+uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
+
+uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made)
+{
+	return rt_store_make(most, 1, 1, made);
+}
+
+/* (FNV-1a, 64 bits, over words: two of them from two bases, the key's) */
+static void rt_store_hash_words(uint64_t hash[2], const uint32_t *words, uint32_t count)
+{
+	uint32_t k;
+	int b;
+
+	for (k = 0; k < count; k++)
+	{
+		for (b = 0; b < 4; b++)
+		{
+			uint32_t byte = (words[k] >> (b * 8)) & 0xFFu;
+
+			hash[0] = (hash[0] ^ byte) * 0x100000001b3ull;
+			hash[1] = (hash[1] ^ byte) * 0x100000001b3ull;
+		}
+	}
+}
+
+/* what the lattice is of: its mesh, its triangles, and a hash of
+everything of the structure the bake's light depends on and the hit table
+holds: its corners, positions, vertex attributes, triangles' materials,
+the lattice's table, and each of its materials' records and evaluations
+(but their texture slots, which are the load's order, not the map's).
+FALSE: no lattice */
+int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2])
+{
+	const uint32_t *record;
+	uint32_t count, corners, attributes, materials, positions, vertices = 0, t, last = 0xFFFFFFFFu;
+
+	hash[0] = 0xcbf29ce484222325ull;
+	hash[1] = 0x84222325cbf29ce4ull;
+	if (!rt.hit_words || !rt.store_mesh || !rt.store_lattice || !rt.meshes[rt.store_mesh])
+		return 0;
+	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
+	count = rt.meshes[rt.store_mesh]->count;
+	corners = record[0];
+	attributes = record[1];
+	materials = record[2];
+	positions = materials + (count + 1u) / 2u;
+	for (t = 0; t < count * 3u; t++)
+		if (rt.hit_words[corners + t] + 1u > vertices)
+			vertices = rt.hit_words[corners + t] + 1u;
+	*mesh = rt.store_mesh;
+	*triangles = count;
+	rt_store_hash_words(hash, &count, 1u);
+	rt_store_hash_words(hash, record + 3, 1u);
+	rt_store_hash_words(hash, rt.hit_words + corners, count * 3u);
+	rt_store_hash_words(hash, rt.hit_words + materials, (count + 1u) / 2u);
+	rt_store_hash_words(hash, rt.hit_words + positions, vertices * 3u);
+	rt_store_hash_words(hash, rt.hit_words + attributes, vertices * 6u);
+	rt_store_hash_words(hash, rt.hit_words + rt.hit_words[RT_STORE_HEADER], count);
+	rt_store_hash_words(hash, rt.hit_words + RT_STORE_HEADER + 2u, 2u);
+	for (t = 0; t < count; t++)
+	{
+		uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu;
+		const uint32_t *words;
+
+		if (material == last || material >= XGPU_WORLD_RT_MATERIALS)
+			continue;
+		last = material;
+		rt_store_hash_words(hash, &material, 1u);
+		/* (the material's record: its flags, cutoff, scales and
+		transmission; its slots left out) */
+		words = rt.hit_words + RT_HIT_MATERIAL + material * 16u;
+		rt_store_hash_words(hash, words + 2, 2u);
+		rt_store_hash_words(hash, words + 5, 2u);
+		rt_store_hash_words(hash, words + 15, 1u);
+		/* (its evaluation: all but its maps' slots, words 2 to 9) */
+		words = rt.hit_words + RT_HIT_EVAL + material * 32u;
+		rt_store_hash_words(hash, words, 2u);
+		rt_store_hash_words(hash, words + 10, 22u);
+	}
+	return 1;
+}
+
+/* an octahedral normal's unit vector (lt/e1.frag's unfold) */
+static void rt_store_unfold(uint32_t packed, float n[3])
+{
+	float e[2], a[2], z, t, length;
+	int k;
+
+	e[0] = (float)(int16_t)(packed & 0xFFFFu) / 32767.0f;
+	e[1] = (float)(int16_t)(packed >> 16) / 32767.0f;
+	for (k = 0; k < 2; k++)
+	{
+		e[k] = e[k] < -1.0f ? -1.0f : e[k];
+		a[k] = fabsf(e[k]);
+	}
+	z = 1.0f - a[0] - a[1];
+	t = z < 0.0f ? -z : 0.0f;
+	n[0] = e[0] + (e[0] >= 0.0f ? -t : t);
+	n[1] = e[1] + (e[1] >= 0.0f ? -t : t);
+	n[2] = z;
+	length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	for (k = 0; k < 3; k++)
+		n[k] = length > 0.0f ? n[k] / length : 0.0f;
+}
+
+/* the lattice's structure's triangles whose shader glows by its own
+evaluation (an environment shader with a self-illumination map and
+radiosity power: lt_emitters.c leaves those to the evaluation, the light
+tree's), each as lt/lt2_bake.glsl's lamp record: its first corner and
+kind, its two edges (wound so that their cross is its lit side, its
+vertex normals' side) and area, its radiance (the evaluation's intensity,
+the shader's emitted radiance in the one unit: its pattern's mean),
+16 floats. The count (at most most) */
+int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most)
+{
+	const uint32_t *record;
+	uint32_t count, corners, attributes, materials, positions, t;
+	int found = 0;
+
+	if (!rt.hit_words || !rt.store_mesh || !rt.meshes[rt.store_mesh])
+		return 0;
+	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
+	count = rt.meshes[rt.store_mesh]->count;
+	corners = record[0];
+	attributes = record[1];
+	materials = record[2];
+	positions = materials + (count + 1u) / 2u;
+	for (t = 0; t < count && found < most; t++)
+	{
+		uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu;
+		const uint32_t *eval;
+		float p[3][3], radiance[3], power, e1[3], e2[3], cross[3], normal[3] = { 0.0f, 0.0f, 0.0f }, area;
+		uint32_t c;
+		int k;
+
+		if (material >= XGPU_WORLD_RT_MATERIALS)
+			continue;
+		eval = rt.hit_words + RT_HIT_EVAL + material * 32u;
+		memcpy(&power, eval + 31, sizeof(power));
+		memcpy(radiance, eval + 28, sizeof(radiance));
+		if ((eval[1] & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT ||
+			!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) || !(power > 0.0f) ||
+			!(radiance[0] + radiance[1] + radiance[2] > 0.0f) || !isfinite(radiance[0] + radiance[1] + radiance[2]))
+			continue;
+		for (c = 0; c < 3; c++)
+		{
+			uint32_t v = rt.hit_words[corners + t * 3u + c];
+			float n[3];
+
+			memcpy(p[c], rt.hit_words + positions + v * 3u, sizeof(p[c]));
+			rt_store_unfold(rt.hit_words[attributes + v * 6u + 2u], n);
+			for (k = 0; k < 3; k++)
+				normal[k] += n[k];
+		}
+		for (k = 0; k < 3; k++)
+		{
+			e1[k] = p[1][k] - p[0][k];
+			e2[k] = p[2][k] - p[0][k];
+		}
+		cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+		if (!(area > 0.0f) || !isfinite(area))
+			continue;
+		/* (lit toward its vertex normals: the edges swapped where their
+		cross faces away) */
+		if (cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] < 0.0f)
+		{
+			float swap[3];
+
+			memcpy(swap, e1, sizeof(swap));
+			memcpy(e1, e2, sizeof(e1));
+			memcpy(e2, swap, sizeof(e2));
+		}
+		memset(out[found], 0, sizeof(out[found]));
+		memcpy(out[found], p[0], sizeof(p[0]));
+		memcpy(out[found] + 4, e1, sizeof(e1));
+		out[found][7] = area;
+		memcpy(out[found] + 8, e2, sizeof(e2));
+		memcpy(out[found] + 12, radiance, sizeof(radiance));
+		found++;
+	}
+	return found;
+}
+
+/* the lattice's texels on the triangles that meet any of the boxes (low,
+high pairs, world units; each triangle's own box against them), into list
+(at most most of them, in order); their count, or most + 1 where there
+were more (the caller then takes them all) */
+uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most)
+{
+	const uint32_t *record;
+	uint32_t triangles, corners, materials, positions, table, t, found = 0;
+
+	if (!rt.hit_words || !rt.store_mesh || !rt.store_lattice || !rt.meshes[rt.store_mesh] || count <= 0)
+		return 0;
+	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
+	triangles = rt.meshes[rt.store_mesh]->count;
+	corners = record[0];
+	materials = record[2];
+	positions = materials + (triangles + 1u) / 2u;
+	table = rt.hit_words[RT_STORE_HEADER];
+	for (t = 0; t < triangles; t++)
+	{
+		uint32_t word = rt.hit_words[table + t], r = word & RT_STORE_MOST_R, c, k, points;
+		float low[3], high[3];
+		int box, axis, meets = 0;
+
+		if (!r)
+			continue;
+		for (c = 0; c < 3; c++)
+		{
+			float p[3];
+
+			memcpy(p, rt.hit_words + positions + rt.hit_words[corners + t * 3u + c] * 3u, sizeof(p));
+			for (axis = 0; axis < 3; axis++)
+			{
+				low[axis] = c ? fminf(low[axis], p[axis]) : p[axis];
+				high[axis] = c ? fmaxf(high[axis], p[axis]) : p[axis];
+			}
+		}
+		for (box = 0; box < count && !meets; box++)
+		{
+			meets = 1;
+			for (axis = 0; axis < 3; axis++)
+				if (high[axis] < boxes[box][0][axis] || low[axis] > boxes[box][1][axis])
+					meets = 0;
+		}
+		if (!meets)
+			continue;
+		points = (uint32_t)rt_store_points(r);
+		for (k = 0; k < points; k++)
+		{
+			if (found >= most)
+				return most + 1u;
+			list[found++] = (word >> 10) + k;
+		}
+	}
+	return found;
 }
 
 /* count words of what the emitters' list is made from, after this

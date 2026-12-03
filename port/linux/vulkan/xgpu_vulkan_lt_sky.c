@@ -387,6 +387,11 @@ int xgpu_vulkan_lt_sky_frame(int light, int cut)
 	return 1;
 }
 
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void)
+{
+	return sky.map && sky.light >= 0 ? sky.map : NULL;
+}
+
 void xgpu_vulkan_lt_sky_prepare(void)
 {
 	if (sky_shaders())
