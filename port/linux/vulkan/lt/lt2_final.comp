@@ -67,6 +67,9 @@ void main()
     vec3 highlight = max(lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb, vec3(0.0)) +
         lt2_still_shine(max(lt2_fetch(LT2_IMAGE_OWN_DIRECT + 1, pixel).rgb, vec3(0.0))) * clamp(movers.a, 0.0, 1.0) +
         (reflected.a > 1.0 ? (reflected.a - 1.0) * lt2_reflect_sun_hue() : vec3(0.0));
+    // (HALO_LT2_STILL_SHINE=all: every light's highlight by its brightness alone, classic's whole rule, to compare)
+    if (own.preview.y > 1.5)
+        highlight = vec3(dot(highlight, vec3(0.2126, 0.7152, 0.0722)));
     switch (pass.size.z)
     {
     case LT2_VIEW_VIS:
