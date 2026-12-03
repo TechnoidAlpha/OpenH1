@@ -4215,14 +4215,17 @@ static void kt_record(VkCommandBuffer commands, const struct kt_key *now)
 	open->label = kt_label(now);
 }
 
+/* (a submission's main or early commands begun: with discards, the main
+commands' as their segments are played) */
 static void kt_start(VkCommandBuffer commands)
 {
-	struct kt_key *open = kt_open(commands);
-
-	if (!open)
+	if (!kt.active || !vk.slot)
 		return;
 	kt_mark(commands, XGPU_VULKAN_KERNEL_GAP, 0);
-	open->place = KT_NONE;
+	if (commands == vk.slot->early)
+		kt.early_key.place = KT_NONE;
+	else if (commands == vk.slot->main)
+		kt.main_key.place = KT_NONE;
 }
 
 static void kt_key_clear(struct kt_key *key, uint8_t place)
