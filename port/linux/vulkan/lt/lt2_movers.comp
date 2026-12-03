@@ -6,10 +6,11 @@
 //   share of it the other objects leave (the model below, about the probes' own dominant direction: their first
 //   band; the pixel's own object's shapes left out, by the pre-pass's owner slot). The first-person weapon's a is 1:
 //   the viewer's own shapes would shade it.
-// - A structure pixel: rgb 0; a the share of the still light the objects leave. The still light's dominant direction
-//   and its share there (lane C's still direction) against the window's dynamic objects' proxies (the world AO's
-//   spheres, capsules, boxes and vehicles' fields as their boxes): each a soft shadow of a cone about that direction,
-//   analytic, no rays (below), the share the direction holds darkened by their product.
+// - A structure pixel: rgb 0; a the share of the still light the objects leave, against the window's dynamic
+//   objects' proxies (the world AO's spheres, capsules, boxes and vehicles' fields as their boxes), analytic, no rays:
+//   the share the still light's dominant direction holds (lane C's still direction) darkened by each shape's soft
+//   shadow of a cone about it (below); the rest, the light from every side (the sky's, the bounce's), by the share of
+//   the cosine-weighted hemisphere each shape leaves (lt2_movers_occlusion.glsl: the world AO's exact forms).
 // The proxies are culled a tile at a time: the tile's structure points' box against each proxy's bound grown by the
 // shadow's reach, into a list the tile's threads read.
 //
@@ -22,6 +23,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "lt2_common.glsl"
 #include "lt2_movers.glsl"
+#include "lt2_movers_occlusion.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -225,8 +227,7 @@ void main()
     }
     uint count = min(min(lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_COUNT_WORD],
         lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_DYNAMIC_WORD]), PROXIES_MOST);
-    bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && direction.w > 0.0 &&
-        count > 0u && dot(direction.xyz, direction.xyz) > 0.25;
+    bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u;
     if (shadowed)
         for (int axis = 0; axis < 3; axis++)
         {
@@ -304,19 +305,26 @@ void main()
     }
     if (shadowed)
     {
-        vec3 L = normalize(direction.xyz);
-        float share = clamp(direction.w, 0.0, 1.0), k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
+        // (the share from the dominant direction: each shape's soft shadow about it; the rest, the light from every
+        // side: the share of the cosine-weighted hemisphere each shape leaves)
+        bool directed = direction.w > 0.0 && dot(direction.xyz, direction.xyz) > 0.25;
+        vec3 L = directed ? normalize(direction.xyz) : n;
+        float share = directed ? clamp(direction.w, 0.0, 1.0) : 0.0, k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
         // (off the surface a little, so a shape resting on it is not inside the receiver's own point)
         vec3 from = p + n * 0.005;
-        float left = 1.0;
+        float left = 1.0, open = 1.0;
         uint listed = tile_count;
-        for (uint k_item = 0u; k_item < listed && left > 0.0; k_item++)
+        for (uint k_item = 0u; k_item < listed && (left > 0.0 || open > 0.0); k_item++)
         {
             Lt2Shape shape;
-            if (lt2_shape(tile_list[k_item], shape) && shape.owner != own_slot)
+            if (!lt2_shape(tile_list[k_item], shape) || shape.owner == own_slot)
+                continue;
+            if (directed)
                 left *= lt2_shape_cover(shape, from, L, k);
+            open *= 1.0 - (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
+                lt2_capsule_occlusion(shape.a, shape.b, shape.radius, from, n));
         }
-        result.a = 1.0 - share * (1.0 - left);
+        result.a = clamp(1.0 - share * (1.0 - left) - (1.0 - share) * (1.0 - open), 0.0, 1.0);
     }
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
