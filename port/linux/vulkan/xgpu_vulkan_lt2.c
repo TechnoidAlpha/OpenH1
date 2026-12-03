@@ -15,6 +15,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 #include <time.h>
 
@@ -67,6 +68,18 @@ static struct
 		uint64_t serial;
 	} dropped[LT2_KERNELS_MOST * 2];
 	int dropped_count;
+	/* the kernels whose words a reload changed, their pipelines made apart
+	(lt2_kernels_making) while the ones before draw; taken at a frame's
+	start once all are made, never a frame waiting for a compiler */
+	struct
+	{
+		int index;
+		VkShaderModule module;
+		VkPipeline pipeline;
+	} making[LT2_KERNELS_MOST];
+	int making_count, making_running, making_done;
+	pthread_t making_thread;
+	struct timespec making_start;
 	/* the stand-ins of an empty slot, and the buffer's */
 	struct xgpu_vulkan_image *blank_float, *blank_uint;
 	struct xgpu_vulkan_buffer *blank_buffer;
@@ -382,10 +395,73 @@ static int lt2_kernel_index(const char *kernel, int make)
 	return lt2.kernels[k].pipeline ? k : -1;
 }
 
+/* the thread of a reload's pipelines (lt2.making): each made from its new
+module; a pipeline cache is safe to share across threads (the render thread's
+are made in it meanwhile) */
+static void *lt2_kernels_making(void *unused)
+{
+	int k;
+
+	(void)unused;
+	for (k = 0; k < lt2.making_count; k++)
+	{
+		VkComputePipelineCreateInfo info;
+
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		info.stage.module = lt2.making[k].module;
+		info.stage.pName = "main";
+		info.layout = lt2.pipeline_layout;
+		if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &lt2.making[k].pipeline) != VK_SUCCESS)
+			lt2.making[k].pipeline = VK_NULL_HANDLE;
+	}
+	__atomic_store_n(&lt2.making_done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+/* a reload's pipelines made (lt2.making) taken in the ones before's place,
+those let go of; one line says how many and how long they took apart */
+static void lt2_kernels_taken(void)
+{
+	struct timespec now;
+	int k, made = 0;
+
+	lt2.making_running = 0;
+	for (k = 0; k < lt2.making_count; k++)
+	{
+		int index = lt2.making[k].index;
+
+		if (!lt2.making[k].pipeline)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: the one before kept",
+				lt2.kernels[index].source);
+			continue;
+		}
+		if (lt2.kernels[index].pipeline && lt2.dropped_count < (int)(sizeof(lt2.dropped) / sizeof(lt2.dropped[0])))
+		{
+			lt2.dropped[lt2.dropped_count].pipeline = lt2.kernels[index].pipeline;
+			lt2.dropped[lt2.dropped_count].serial = xgpu_vulkan_serial();
+			lt2.dropped_count++;
+		}
+		lt2.kernels[index].pipeline = lt2.making[k].pipeline;
+		lt2.kernels[index].module = lt2.making[k].module;
+		made++;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: the reload's kernels drawn from this frame: %d of %d changed made "
+		"(%.0f ms apart, the ones before drawn meanwhile)", made, lt2.making_count,
+		(double)(now.tv_sec - lt2.making_start.tv_sec) * 1000.0 +
+		(double)(now.tv_nsec - lt2.making_start.tv_nsec) / 1.0e6);
+	lt2.making_count = 0;
+}
+
 /* a reload's (xgpu_vulkan_lt_shaders_reloads, debug.agent_link's "reload"):
-every kernel's pipeline let go of, each made again from the reload's files
-as its next dispatch asks for it; and the ones let go of before destroyed
-once the GPU is done with them */
+the kernels whose words changed made again from the reload's files apart, on
+a thread (lt2_kernels_making), the ones before drawn until all are made; one
+not yet made at all is made from the files at its first dispatch; and the
+pipelines let go of destroyed once the GPU is done with them */
 static void lt2_kernels_reload(void)
 {
 	uint64_t completed = xgpu_vulkan_completed();
@@ -400,22 +476,50 @@ static void lt2_kernels_reload(void)
 			lt2.dropped[kept++] = lt2.dropped[k];
 	}
 	lt2.dropped_count = kept;
+	if (lt2.making_running)
+	{
+		if (!__atomic_load_n(&lt2.making_done, __ATOMIC_ACQUIRE))
+			return;
+		pthread_join(lt2.making_thread, NULL);
+		lt2_kernels_taken();
+	}
+	/* (a reload while one is being made: taken once that one is) */
 	if (lt2.reloads_seen == reloads)
 		return;
 	lt2.reloads_seen = reloads;
+	lt2.making_count = 0;
 	for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)
 	{
+		VkShaderModule module;
+
 		if (!lt2.kernels[k].pipeline)
-			continue;
-		if (lt2.dropped_count < (int)(sizeof(lt2.dropped) / sizeof(lt2.dropped[0])))
 		{
-			lt2.dropped[lt2.dropped_count].pipeline = lt2.kernels[k].pipeline;
-			lt2.dropped[lt2.dropped_count].serial = xgpu_vulkan_serial();
-			lt2.dropped_count++;
+			/* (none made yet: made from the reload's at its first dispatch) */
+			lt2.kernels[k].module = VK_NULL_HANDLE;
+			continue;
 		}
-		lt2.kernels[k].pipeline = VK_NULL_HANDLE;
-		lt2.kernels[k].module = VK_NULL_HANDLE;
+		/* (one whose words are the same kept: a module is the same for the
+		same words, xgpu_vulkan_shader) */
+		module = xgpu_vulkan_lt2_kernel(lt2.kernels[k].source);
+		if (!module || module == lt2.kernels[k].module)
+			continue;
+		lt2.making[lt2.making_count].index = k;
+		lt2.making[lt2.making_count].module = module;
+		lt2.making[lt2.making_count].pipeline = VK_NULL_HANDLE;
+		lt2.making_count++;
 	}
+	if (!lt2.making_count)
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &lt2.making_start);
+	lt2.making_done = 0;
+	if (pthread_create(&lt2.making_thread, NULL, lt2_kernels_making, NULL) == 0)
+	{
+		lt2.making_running = 1;
+		return;
+	}
+	/* (no thread: made here, this frame) */
+	(void)lt2_kernels_making(NULL);
+	lt2_kernels_taken();
 }
 
 void xgpu_vulkan_lt2_kernel_prepare(const char *kernel)

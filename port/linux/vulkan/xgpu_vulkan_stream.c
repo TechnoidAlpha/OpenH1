@@ -5440,8 +5440,9 @@ static void dynamic_lights_flashlight(void)
 		targets_bind();
 }
 
-/* the light pass's settings generation the stream's lights were kept in
-(xgpu_vulkan_lt_settings_generation: 0 not yet) */
+/* the light pass's restart generation the stream's lights were kept in
+(xgpu_vulkan_lt_restart_generation: 0 not yet; a replay's reload, never a
+live set's) */
 static unsigned lights_generation;
 
 /* a reload (a replay played from its start again: the generation raised)
@@ -5455,7 +5456,7 @@ each record the light pass's state is made from (the lights, the pre-pass,
 the ray-traced scene's), so that it comes before the first of them */
 static void lights_restart(void)
 {
-	unsigned generation = xgpu_vulkan_lt_settings_generation();
+	unsigned generation = xgpu_vulkan_lt_restart_generation();
 
 	if (lights_generation == generation)
 		return;
@@ -8491,6 +8492,8 @@ static void stream_frame_end(void *context)
 	cache sees it used and keeps it: textures_bind; and its sampler) */
 	stream.textures_dirty = TEXTURES_ALL;
 	memset(stream.sampler_valid, 0, sizeof(stream.sampler_valid));
+	/* (debug.agent_link's commands, for the next frame whole) */
+	xgpu_vulkan_dev_frame_end();
 }
 
 static void stream_open(void *context, void *ring, uint32_t ring_size, volatile uint32_t *visibility)

@@ -527,6 +527,31 @@ static unsigned lt_kernels_reloads;
 /* (the HALO_LT_* settings' generation: a reload's, so that the pass, the
 bounce and the denoiser read them again; the replay's "rt_set") */
 static unsigned lt_settings_generation = 1;
+/* (the replay's reloads alone: the stream's lights let go of as at its
+start, xgpu_vulkan_lt_restart_generation; never a live tuning's) */
+static unsigned lt_restart_generation = 1;
+
+unsigned xgpu_vulkan_lt_restart_generation(void)
+{
+	return __atomic_load_n(&lt_restart_generation, __ATOMIC_ACQUIRE);
+}
+
+void xgpu_vulkan_lt_settings_set(void)
+{
+	__atomic_add_fetch(&lt_settings_generation, 1, __ATOMIC_ACQ_REL);
+}
+
+void xgpu_vulkan_lt_kernels_reload(const char *folder)
+{
+	snprintf(lt_shader_folder, sizeof(lt_shader_folder), "%s", folder ? folder : "");
+	lt_shader_folder_read = 1;
+	__atomic_add_fetch(&lt_kernels_reloads, 1, __ATOMIC_ACQ_REL);
+	/* (the old pass made again only where it is the one drawn: under lt2 its
+	pipelines are not, and remaking them stalls the frame for seconds; lt2's
+	kernels and the compose's are remade where their words changed) */
+	if (!xgpu_vulkan_lt2_on())
+		__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
+}
 
 unsigned xgpu_vulkan_lt_settings_generation(void)
 {
@@ -542,6 +567,7 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 		__atomic_add_fetch(&lt_kernels_reloads, 1, __ATOMIC_ACQ_REL);
 	}
 	__atomic_add_fetch(&lt_settings_generation, 1, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&lt_restart_generation, 1, __ATOMIC_ACQ_REL);
 	/* (the game's light lists let go too: until the stream's first list
 	comes again the pass is off, as it was at the start; otherwise the frames
 	before it, a menu's, are lit by the pass, and the histories it starts
@@ -4724,30 +4750,84 @@ XGPU_VULKAN_FORMAT_* format) over rectangle; FALSE where it was not drawn
 (no light bound, no material targets this frame, or its pipeline not made),
 the caller then drawing the surfaces' passes as before */
 /* the compose's pipeline into a window of format (lt.compose) */
+static void lt_compose_with(struct xgpu_vulkan_pipeline_description *compose, VkShaderModule kernel, uint8_t format)
+{
+	memset(compose, 0, sizeof(*compose));
+	compose->vertex_shader = lt.vertex;
+	compose->pixel_shader = kernel;
+	compose->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	/* (the colour alone: the window's alpha as the passes left it) */
+	compose->color_mask = 7;
+	compose->color_format = format;
+	compose->samples = 1;
+}
+
+#define LT_COMPOSE_FORMATS 4
+
 static void lt_compose_described(uint8_t format)
 {
 	/* (its kernel read once a kernels' generation: a reload's own, as at
 	the start; read for each window's format in turn, its file was opened
 	and the kernel hashed twice a frame, and a reload never took it) */
-	static VkShaderModule kernel;
-	static unsigned kernel_generation;
+	static VkShaderModule kernel, pending;
+	static unsigned kernel_generation, kernel_reloads;
+	/* (the windows' formats it has drawn into: a live reload's kernel taken
+	once its pipeline for each is made) */
+	static uint8_t formats[LT_COMPOSE_FORMATS];
+	static int format_count;
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+	int k;
 
+	for (k = 0; k < format_count && formats[k] != format; k++)
+		;
+	if (k == format_count && format_count < LT_COMPOSE_FORMATS)
+		formats[format_count++] = format;
 	if (kernel_generation != lt_generation)
 	{
+		/* (the old pass made again, the replay's reload: taken now) */
 		kernel = xgpu_vulkan_lt_kernel("compose.frag");
 		kernel_generation = lt_generation;
+		kernel_reloads = reloads;
+		pending = VK_NULL_HANDLE;
 		lt.compose.pixel_shader = VK_NULL_HANDLE;
+	}
+	else if (kernel_reloads != reloads)
+	{
+		/* (a live reload, debug.agent_link's: the kernel changed only
+		where its words did, modules being the same for the same words,
+		xgpu_vulkan_shader; its pipelines made apart, the one before drawn
+		until they are, never a frame waiting for a compiler) */
+		VkShaderModule now = xgpu_vulkan_lt_kernel("compose.frag");
+
+		kernel_reloads = reloads;
+		pending = now && now != kernel ? now : VK_NULL_HANDLE;
+	}
+	if (pending)
+	{
+		int ready = 1;
+
+		for (k = 0; k < format_count; k++)
+		{
+			struct xgpu_vulkan_pipeline_description next;
+
+			lt_compose_with(&next, pending, formats[k]);
+			if (!xgpu_vulkan_pipeline_ready(&next))
+			{
+				(void)xgpu_vulkan_pipeline_prepare(&next);
+				ready = 0;
+			}
+		}
+		if (ready || !kernel)
+		{
+			kernel = pending;
+			pending = VK_NULL_HANDLE;
+			lt.compose.pixel_shader = VK_NULL_HANDLE;
+			host_logf(HOST_LOG_INFO, "vulkan: light transport: the reloaded compose drawn from this frame");
+		}
 	}
 	if (lt.compose.pixel_shader && lt.compose.color_format == format)
 		return;
-	memset(&lt.compose, 0, sizeof(lt.compose));
-	lt.compose.vertex_shader = lt.vertex;
-	lt.compose.pixel_shader = kernel;
-	lt.compose.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
-	/* (the colour alone: the window's alpha as the passes left it) */
-	lt.compose.color_mask = 7;
-	lt.compose.color_format = format;
-	lt.compose.samples = 1;
+	lt_compose_with(&lt.compose, kernel, format);
 }
 
 void xgpu_vulkan_lt_compose_prepare(uint8_t format)
@@ -4798,13 +4878,13 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	times the specular pass's albedo alone, 2 that albedo, 3 the highlight,
 	in the compose's place: lt/compose.frag) */
 	{
-		static int read, view;
+		static unsigned seen;
+		static int view;
 
-		if (!read)
+		if (xgpu_vulkan_lt2_settings_fresh(&seen))
 		{
 			const char *given = getenv("HALO_LT2_HIGHLIGHT_VIEW");
 
-			read = 1;
 			view = given ? atoi(given) : 0;
 			if (view < 0 || view > 3)
 				view = 0;
