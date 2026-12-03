@@ -304,7 +304,8 @@ static unsigned long movie_skip_presses, movie_skip_presses_seen;
 #define INPUT_TRIGGER_PRESSED PLATFORM_GAMEPAD_TRIGGER_PRESSED
 /* port/linux/src/xinput_sdl.c: the scripted player's mouse, as its events
 would bring it (debug.test_input "latency:") */
-void halo_test_input_pump(struct platform_input_state *state, unsigned char *buttons_pressed);
+void halo_test_input_pump(struct platform_input_state *state, unsigned char *buttons_pressed,
+	unsigned char *keys_pressed);
 
 /* (under input_lock) each gamepad's buttons pressed and triggers pulled since
 the controller's last reading of it (platform_gamepad_presses_take), as
@@ -4485,7 +4486,7 @@ void platform_pump_events(void)
 		int button;
 
 		memcpy(before, input_state.mouse_buttons, sizeof(before));
-		halo_test_input_pump(&input_state, mouse_buttons_pressed);
+		halo_test_input_pump(&input_state, mouse_buttons_pressed, keys_pressed);
 		for (button = 0; button < PLATFORM_MOUSE_BUTTON_COUNT; button++)
 		{
 			if (!before[button] && input_state.mouse_buttons[button])
