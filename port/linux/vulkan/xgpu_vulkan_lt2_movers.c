@@ -146,11 +146,17 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 		const char *given = getenv("HALO_LT2_MOVERS_DEBUG");
 
 		movers.debug_read = 1;
-		movers.debug = given && atoi(given) > 0;
+		movers.debug = given && atoi(given) > 0 ? atoi(given) : 0;
 	}
 	row[0] = (uint32_t)movers.live;
 	row[1] = movers.grid.generation;
 	row[2] = (uint32_t)movers.debug;
+	{
+		/* (HALO_LT2_MOVERS_SKIP, for measuring: 1 no shapes, 2 no probes read) */
+		const char *skip = getenv("HALO_LT2_MOVERS_SKIP");
+
+		row[3] = skip ? (uint32_t)atoi(skip) : 0u;
+	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PROBES, movers.probes);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS, movers.proxies);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 1, movers.state);
@@ -257,7 +263,8 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
 	written[0] = LT2_IMAGE_MOVERS;
-	if (xgpu_vulkan_lt2_dispatch(frame, "lt2_movers.comp", groups, NULL, 0, written, 1))
+	if (xgpu_vulkan_lt2_dispatch(frame, movers.debug ? "lt2_movers_debug.comp" : "lt2_movers.comp", groups, NULL, 0,
+		written, 1))
 		frame->movers = movers.image;
 }
 
