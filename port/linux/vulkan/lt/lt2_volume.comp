@@ -1,0 +1,54 @@
+// LT2_VOLUME.COMP
+//
+// lt2, lane V (xgpu_vulkan_lt2.h's LT2_IMAGE_VOLUME, lt/lt2_volume.glsl): the lit air at each pixel: rgb the light
+// the fog scatters toward the eye in front of the pixel's surface (the columns' sums, bilinear between the four
+// columns about the pixel and linear between the two slices' ends about its view distance), a the share of the
+// surface's light that comes through, Halo's own transmittance at the pixel's exact point (lt/fog.glsl's
+// fog_transmittance). A pixel with no surface (the sky, which Halo draws unfogged: lt/compose.frag leaves it as
+// drawn) 0 and 1. A thread a pixel.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 range; vec4 mode;
+#include "lt2_common.glsl"
+#include "lt2_volume.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// a column's sum to boundary j (0: the eye's, none)
+vec3 lt2_volume_sum(ivec2 column, int j)
+{
+    return j <= 0 ? vec3(0.0) : texelFetch(lt2_float[LT2_VOLUME_SUMS], lt2_volume_texel(column, j - 1), 0).rgb;
+}
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    float z;
+    vec3 p;
+    if (!lt2_volume_pixel(pixel, z, p))
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_VOLUME], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    Fog fog = lt2_volume_fog();
+    float through = fog_transmittance(fog, pass.camera[0].xyz, p, z);
+    vec2 size = vec2(pass.corners.zw - pass.corners.xy);
+    vec2 c = clamp((vec2(pixel) + 0.5 - vec2(pass.corners.xy)) / size * vec2(LT2_VOLUME_W, LT2_VOLUME_H) - 0.5,
+        vec2(0.0), vec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
+    ivec2 base = ivec2(floor(c));
+    vec2 f = c - vec2(base);
+    float j = lt2_volume_slice(z);
+    int j0 = int(floor(j)), j1 = min(j0 + 1, LT2_VOLUME_D);
+    float t = j - float(j0);
+    vec3 scattered = vec3(0.0);
+    for (int k = 0; k < 4; k++)
+    {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 column = min(base + o, ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        scattered += w * mix(lt2_volume_sum(column, j0), lt2_volume_sum(column, j1), t);
+    }
+    imageStore(lt2_float_out[LT2_IMAGE_VOLUME], pixel, vec4(max(scattered, vec3(0.0)), through));
+}
