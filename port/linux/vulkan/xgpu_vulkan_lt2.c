@@ -809,6 +809,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_snap.comp");
 	xgpu_vulkan_lt2_vis_prepare();
 	xgpu_vulkan_lt2_bake_prepare();
 	xgpu_vulkan_lt2_direct_prepare();
@@ -1018,6 +1019,16 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	structure first, which the reflections read) */
 	xgpu_vulkan_lt2_effects_draw(&frame);
 	xgpu_vulkan_lt2_vis_draw(&frame);
+	/* (the scale's: each lighting texel's distance made its own ray's to
+	the vis's triangle's plane, so every lane's point from it lies on its
+	triangle: lt/lt2_scale_snap.comp; the scale-down's could not, before the
+	vis) */
+	if (frame.scale > 1 && frame.vis)
+	{
+		int snapped = LT2_IMAGE_INPUTS;
+
+		(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_snap.comp", groups, NULL, 0, &snapped, 1);
+	}
 	xgpu_vulkan_lt2_lights_draw(&frame);
 	xgpu_vulkan_lt2_still_draw(&frame);
 	xgpu_vulkan_lt2_direct_draw(&frame);

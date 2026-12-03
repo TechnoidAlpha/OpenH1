@@ -17,9 +17,6 @@
 #ifndef LT2_DIRECT_GLSL
 #define LT2_DIRECT_GLSL
 
-// (lane B's: the vis's triangle and its point, lt2_receiver's)
-#include "lt2_vis.glsl"
-
 // a loop kept rolled ([[dont_unroll]]) where the includer enables GL_EXT_control_flow_attributes and says so with
 // LT2_ROLLED: lane F's kernels in their RADV form alone (LT_RQ_PROCEED_FIRST), where the rolled loops cut AMD's
 // registers (strix1's direct 208 to 192 VGPRs, 4 to 5 waves); NVIDIA's plain form is faster unrolled (the 4090's
@@ -367,23 +364,11 @@ void lt2_receiver_origins(inout Lt2Receiver r)
 #endif
 }
 
-// The point is the vis's (lane B's lt2_vis_world: the texel's own ray's hit on its triangle, exact on the triangle's
-// plane) where it has one near the drawn point, not the pre-pass's distance: at a lighting scale above 1 that distance
-// is the output pixel's measured again along the texel's ray to the plane of its interpolated vertex normal
-// (lt2_scale_down.comp), which is not the triangle's, so the point lay off the surface, below it as often as above;
-// a shadow ray that starts below its own triangle meets it (its start lifted only by its position's float error), and
-// at a grazing sun whole rows of texels shadowed themselves: b30's stepped stripes on the terrain and the rocks
+// (its point on its own triangle at any lighting scale: the scaled inputs' distance is its own ray's to the vis's
+// triangle's plane, lt2_scale_snap.comp)
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
 {
     bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
-    vec3 seen, seen_n;
-    if (present && lt2_vis_world(lt2_vis_read(pixel), seen, seen_n))
-    {
-        vec3 apart = seen - r.p;
-        float distance = length(r.p - pass.camera[0].xyz);
-        if (dot(apart, apart) < (0.02 * distance + 0.02) * (0.02 * distance + 0.02))
-            r.p = seen;
-    }
     lt2_receiver_origins(r);
     return present;
 }
