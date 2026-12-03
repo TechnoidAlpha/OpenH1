@@ -20,11 +20,16 @@
 // ---------- the layout (xgpu_vulkan_lt2_direct.c's, which must agree)
 
 #define LT2_TILE 16
-// the lights a tile keeps (its record's room); a pixel traces the first LT2_DIRECT_CAP of them that light it, one
-// ray each, and past that one more, drawn from the rest by its light
+// the lights a tile keeps (its record's room: the heat map's count; the pixels read their own cells' lists)
 #define LT2_TILE_MOST 63u
 #define LT2_TILE_WORDS 64u
+// the heat map's scale (its yellow)
 #define LT2_DIRECT_CAP 6
+// a changing light's ray at a pixel: none below LOW of the pixel's strongest light's unshadowed light, its own ray
+// wholly from HIGH, a smooth blend between (lt2_direct.comp); at most this many rays a pixel
+#define LT2_DIRECT_TRACE_LOW 0.1
+#define LT2_DIRECT_TRACE_HIGH 0.3
+#define LT2_DIRECT_TRACED_MOST 8
 // a tile's candidates before they are merged and culled; the distinct cluster lists a tile merges
 #define LT2_TILE_CANDIDATES 256u
 #define LT2_TILE_RANGES 16u
