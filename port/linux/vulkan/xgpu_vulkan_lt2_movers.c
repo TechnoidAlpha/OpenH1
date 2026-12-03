@@ -146,7 +146,7 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 		const char *given = getenv("HALO_LT2_MOVERS_DEBUG");
 
 		movers.debug_read = 1;
-		movers.debug = given && atoi(given) > 0;
+		movers.debug = given && atoi(given) > 0 ? atoi(given) : 0;
 	}
 	row[0] = (uint32_t)movers.live;
 	row[1] = movers.grid.generation;
