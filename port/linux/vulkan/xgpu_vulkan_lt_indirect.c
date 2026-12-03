@@ -2345,3 +2345,17 @@ write:
 	}
 	free(halves);
 }
+
+/* the window's fog now as lt/fog.glsl's struct Fog holds it (fog[0] the
+plane's, fog[1] the atmosphere's, fog[2] the planar fog's and the colours)
+and fog[3] = { the atmosphere dominant at the eye (0 or 1:
+xgpu_vulkan_lt_fog_eye_share), 0, 0, 0 }, for the eye given (lt2's lane V,
+for recordings without the stream's fog record); 0 where the window has no
+fog */
+int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4])
+{
+	memset(fog[3], 0, sizeof(fog[3]));
+	indirect_fog(eye, (float (*)[4])fog);
+	fog[3][0] = indirect.fog_dominant;
+	return fog[1][2] > 0.0f || fog[2][1] > 0.0f;
+}
