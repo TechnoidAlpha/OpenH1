@@ -14,8 +14,9 @@
 //     direction for the dominant direction;
 //   - each sun's visibility (lane D's first LT2_BAKE_SUNS_HELD suns: one ray a sun, along its axis where its disk is
 //     sharp, else a point of its disk, as lane F's lt2_suns draws them), for the bounce and the bake's readers;
-//   - the gather: the sky's light and every bounce, two techniques by the balance heuristic: one cosine ray (at its
-//     hit the still world's light there, albedo times the bake's light at its texels, or at a hit of no texels its
+//   - the gather: the sky's light, the glowing surfaces' (their emission as drawn, where no lamp of the bake's is
+//     theirs) and every bounce, two techniques by the balance heuristic: one cosine ray (at its hit the still world's
+//     light there, albedo times the bake's light at its texels, or at a hit of no texels its
 //     suns' and lamps' direct light; the sky's where it leaves the scene) and one ray drawn from the sky map by its
 //     luminance (lt/sky.glsl's tables). The two directions are the sample's R4 point (Roberts' generalized golden
 //     ratio, a start of the texel's own): the texel's samples are a low-discrepancy set over its hemisphere, so its
