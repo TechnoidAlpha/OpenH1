@@ -93,7 +93,9 @@ def layout_of(spirv: bytes) -> list[tuple[int, int, int, int]]:
         if entry[0] == OP_TYPE_RUNTIME_ARRAY:
             return kind(entry[1], storage)[0], RUNTIME_COUNT
         if entry[0] == OP_TYPE_SAMPLED_IMAGE:
-            return COMBINED, 1
+            # (a samplerBuffer is a texel buffer, not an image and its sampler)
+            image = types[entry[1]]
+            return (UNIFORM_TEXEL if image[2] == DIM_BUFFER else COMBINED), 1
         if entry[0] == OP_TYPE_SAMPLER:
             return SAMPLER, 1
         if entry[0] == OP_TYPE_ACCELERATION_STRUCTURE:
