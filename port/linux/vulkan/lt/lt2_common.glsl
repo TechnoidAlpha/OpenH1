@@ -28,6 +28,45 @@
 #define LT2_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
 #endif
 
+// a walk that leaves instances out (the light's owner and carrier, the receiver's own object: their custom indices,
+// skip; 0 none: the structure, custom index 0, is never left out), in the one scene (xgpu_vulkan_rt.c: no twin with
+// the objects' triangles candidates). The first walk keeps the hardware's opaque path, the left-out instances'
+// candidates passed over; it is exact where it ends on nothing or on a surface taken. Only where the surface it ended
+// on is a left-out instance's (an opaque triangle the hardware took unseen: with gl_RayFlagsTerminateOnFirstHitEXT any
+// one ends it, without it the nearest may be the left-out one's, the one behind it unseen) is it walked again with
+// every triangle a candidate (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over as they come (lt/e1.frag's
+// visible_through, lt/indirect.glsl's trace: the old pass's same rule):
+//     rayQueryEXT q;
+//     for (uint walk = 0u; walk < 2u; walk++)
+//     {
+//         (the walk's own sums reset)
+//         LT2_SKIP_WALK(q, walk, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, d, t_max)
+//         {
+//             if (lt2_walk_skipped(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), skip))
+//                 continue;
+//             (the candidate taken or passed, as the walk's own)
+//         }
+//         if (lt2_walk_final(q, walk, skip))
+//             break;
+//     }
+//     (the committed hit, if any, is the answer)
+#define LT2_SKIP_WALK(q, walk, flags, mask, origin, d, t_max) LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, \
+    (flags) | ((walk) == 1u ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsNoneEXT), mask, origin, 0.0, d, t_max))
+
+// whether an instance (its custom index) is left out
+bool lt2_walk_skipped(uint custom, uvec3 skip)
+{
+    return custom != 0u && any(equal(uvec3(custom), skip));
+}
+
+// whether the walk's result stands: it met nothing taken, or the surface it ended on is not left out, or it was the
+// walk again
+bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
+{
+    return walk == 1u || rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        !lt2_walk_skipped(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)), skip);
+}
+
 #define HIT_MESHES 4096u
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 512u

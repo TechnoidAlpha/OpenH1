@@ -177,13 +177,10 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 
 // the light the segment from origin along the unit d for t_max lets through: 0 where something blocks it, else the
 // product of the transparent surfaces' tints. skip: up to three instances (their custom index) that do not block it
-// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). One scene, its
-// opaque triangles opaque (xgpu_vulkan_rt.c: no candidates' twin): the walk keeps the hardware's opaque path, the
-// left-out instances' alpha-tested and transparent candidates passed over; it is exact where it ends on nothing or on
-// a surface taken. Only where the surface it ended on is a left-out instance's (an opaque triangle the hardware took
-// unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
-// (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
-// taken ends a walk
+// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). lt2 has no candidates' twin of
+// the scene (lt/e1.frag's scene_candidates), so a ray that leaves an instance out is walked with every triangle a
+// candidate (gl_RayFlagsNoOpaqueEXT), each opaque one taken unless it is left out; a ray that leaves none out keeps the
+// hardware's opaque path. The first surface taken ends the walk
 vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
 {
     vec3 through = vec3(1.0);
@@ -192,28 +189,21 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
     bool skips = any(notEqual(skip, uvec3(0u)));
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
-    for (uint walk = 0u; walk < 2u; walk++)
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+        (skips ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
     {
-        through = vec3(1.0);
-        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
-            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
-        {
-            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-            if (candidate != 0u && any(equal(uvec3(candidate), skip)))
-                continue;
-            vec3 let_through;
-            if (lt2_candidate_taken(q, d, wide, let_through))
-                rayQueryConfirmIntersectionEXT(q);
-            else
-                through *= let_through;
-        }
-        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-            return through;
-        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
-            return vec3(0.0);
+        uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+        if (candidate != 0u && any(equal(uvec3(candidate), skip)))
+            continue;
+        vec3 let_through;
+        if (lt2_candidate_taken(q, d, wide, let_through))
+            rayQueryConfirmIntersectionEXT(q);
+        else
+            through *= let_through;
     }
-    return vec3(0.0);
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return vec3(0.0);
+    return through;
 }
 
 // whether the first-person weapon and hands leave the segment from their point start toward end clear (their own
