@@ -81,25 +81,6 @@ float lt2_luminance(vec3 c)
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map: strata stay strata)
-vec2 lt2_concentric(vec2 xi)
-{
-    vec2 o = xi * 2.0 - 1.0;
-    if (o.x == 0.0 && o.y == 0.0)
-        return vec2(0.0);
-    float r, theta;
-    if (abs(o.x) > abs(o.y))
-    {
-        r = o.x;
-        theta = 0.78539816 * (o.y / o.x);
-    }
-    else
-    {
-        r = o.y;
-        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
-    }
-    return r * vec2(cos(theta), sin(theta));
-}
 
 // two unit vectors across a unit vector (Duff et al.)
 void lt2_across(vec3 d, out vec3 a, out vec3 b)
@@ -130,21 +111,12 @@ vec3 lt2_offset_ray(vec3 p, vec3 n)
 }
 
 // the range window (1 - (d / r)^4)^2 (lt/e1.frag's)
-float lt2_range_window(float d, float inverse_range)
+float lt2_direct_range_window(float d, float inverse_range)
 {
     float x = d * inverse_range, w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
     return w * w;
 }
 
-// a cone's ramp at the emitter's cosine e (inner, outer; outer -1 none)
-float lt2_cone_ramp(float e, float inner, float outer)
-{
-    if (outer <= -1.0)
-        return 1.0;
-    if (inner <= outer)
-        return e > outer ? 1.0 : 0.0;
-    return clamp((e - outer) / (inner - outer), 0.0, 1.0);
-}
 
 // ---------- the shadow rays' walk (lt/e1.frag's visible_through, the alpha tests and the transparent surfaces'
 // tint as it has them)
@@ -461,7 +433,7 @@ vec3 lt2_light_at(uint index, Lt2Light light, Lt2Receiver r, out vec3 to, out fl
     vec3 v = centre - r.p;
     float d2 = max(dot(v, v), 1.0e-8), d = sqrt(d2);
     vec3 l = v / d;
-    float window = lt2_range_window(d, 1.0 / range);
+    float window = lt2_direct_range_window(d, 1.0 / range);
     if (dot(r.n, l) <= 0.0 || window <= 0.0)
         return vec3(0.0);
     float lit = max(dot(r.shaded, l), 0.0);
