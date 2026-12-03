@@ -59,9 +59,10 @@ float lt2_bake_lift(vec3 p)
     return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
 }
 
-// the still world's light a gather ray's hit sends back along it (the radiance, E / pi times the hit's albedo): the
-// bake's light at the structure's texels there (the bounce's frozen layer where a round froze it), else (the scenery,
-// a triangle of none) the suns' and lamps' direct light at the hit; back where it met the structure's back face
+// the still world's light a gather ray's hit sends back along it (the radiance): its own emission where it glows with
+// no lamp of the bake's for it, and E / pi times the hit's albedo: the bake's light at the structure's texels there (the
+// bounce's frozen layer where a round froze it), else (the scenery, a triangle of none) the suns' and lamps' direct
+// light at the hit; back where it met the structure's back face
 vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bool back)
 {
     back = false;
@@ -90,12 +91,22 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
     }
     else
         m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
-    if (!m.known || all(equal(m.diffuse, vec3(0.0))))
+    if (!m.known)
         return vec3(0.0);
+    // (the light the surface gives of itself: its emission as drawn, its radiance by 1, lt_light_colour.h's rule for a
+    // glowing surface with no radiosity data: an environment shader's self-illumination (the glowing panels, the
+    // Covenant's lights) or a still object's. A structure shader with radiosity power is one of the bake's own lamps,
+    // sampled by RIS (the level's emitters, port/assets/emitters' rule, and the structure's self-illuminated shaders
+    // at their intensity: xgpu_vulkan_lt2_bake.c): its emission not taken twice. Its light reaches the texels by the
+    // gather alone, every bounce of it with it)
+    bool lamp = structure && uintBitsToFloat(table.words[HIT_EVALS + material * 32u + 31u]) > 0.0;
+    vec3 glow = lamp ? vec3(0.0) : max(m.emission, vec3(0.0));
+    if (all(equal(m.diffuse, vec3(0.0))))
+        return glow;
     Lt2Still s;
     uint triangle = hit.c.primitive + (hit.c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
     if (structure && lt2_bake_read(triangle, hit.c.barycentrics, true, s))
-        return m.diffuse * (s.lamps + lt2_still_sun_light(s.seen, n, n) + s.gather);
+        return glow + m.diffuse * (s.lamps + lt2_still_sun_light(s.seen, n, n) + s.gather);
     vec3 w = vec3(1.0 - hit.c.barycentrics.x - hit.c.barycentrics.y, hit.c.barycentrics);
     vec3 p = w.x * position[0] + w.y * position[1] + w.z * position[2];
     vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
@@ -104,7 +115,7 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
         flat_n = -flat_n;
     vec3 origin = p + flat_n * lt2_bake_lift(p), toward;
     vec2 cone = vec2(wide, 0.0);
-    return m.diffuse * (lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward) +
+    return glow + m.diffuse * (lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward) +
         lt2_still_sun_light(lt2_bake_suns_seen(origin, flat_n, cone, h), flat_n, n));
 }
 

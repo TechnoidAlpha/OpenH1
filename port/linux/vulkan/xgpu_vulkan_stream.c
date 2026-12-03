@@ -4443,8 +4443,12 @@ static void glass_trace(const struct draw_input *input)
 			xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
 				1.0f, 0);
+			/* (the level's water its own kernel: a ray a block of the
+			lighting's resolution, no reflection scale) */
 			if (glass_layer_draw(input))
-				light = xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle);
+				light = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes) == XGPU_RT_REFLECTION_WATER ?
+					xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle) :
+					xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle);
 		}
 		if (light)
 			xgpu_vulkan_lt_glass_set(light);

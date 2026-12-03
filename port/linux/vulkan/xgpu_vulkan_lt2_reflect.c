@@ -68,7 +68,7 @@ static struct
 	uint64_t kept_serial;
 	int kept_valid;
 	struct xgpu_vulkan_image *glass_light;
-	int said_glass;
+	int said_glass, said_water;
 } reflect;
 
 static float lt2_reflect_least(void)
@@ -167,6 +167,7 @@ void xgpu_vulkan_lt2_reflect_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
 }
 
 /* ---------- forward glass's own reflection
@@ -188,11 +189,14 @@ int xgpu_vulkan_lt2_reflect_glass_ready(void)
 	return reflect.kept_valid && reflect.kept_serial == xgpu_vulkan_serial();
 }
 
-struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
+/* a layer's reflection (the glass's or the water's kernel): over rectangle,
+in blocks of block x block pixels (own's), into the lane's glass light */
+static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
+	const char *kernel, uint32_t block)
 {
 	const struct xgpu_vulkan_image_description *size;
 	uint32_t groups[3];
-	int32_t own[4];
+	int32_t own[8];
 	int written = LT2_REFLECT_GLASS_LIGHT, ok;
 
 	if (!layer || !rectangle || !xgpu_vulkan_lt2_reflect_glass_ready())
@@ -208,20 +212,86 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image
 		size->height);
 	if (!reflect.glass_light)
 		return NULL;
-	memcpy(own, rectangle, sizeof(own));
-	groups[0] = (uint32_t)(rectangle[2] - rectangle[0] + 7) / 8;
-	groups[1] = (uint32_t)(rectangle[3] - rectangle[1] + 7) / 8;
+	if (!block)
+		block = 1;
+	memset(own, 0, sizeof(own));
+	memcpy(own, rectangle, 4 * sizeof(own[0]));
+	own[4] = (int32_t)block;
+	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + block * 8u - 1u) / (block * 8u);
+	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + block * 8u - 1u) / (block * 8u);
 	groups[2] = 1;
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, reflect.glass_light);
-	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass.comp", groups, own, sizeof(own), &written, 1);
+	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, kernel, groups, own, sizeof(own), &written, 1);
 	/* (the slots as the frame left them: the next glass's layer is its own) */
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
-	if (!ok)
-		return NULL;
-	if (!reflect.said_glass)
+	return ok ? reflect.glass_light : NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
+{
+	struct xgpu_vulkan_image *light = lt2_reflect_layer(layer, rectangle, "lt2_reflect_glass.comp", 1);
+
+	if (light && !reflect.said_glass)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: forward glass's reflection its own mirror ray, lit from the bake");
-	reflect.said_glass = 1;
-	return reflect.glass_light;
+	if (light)
+		reflect.said_glass = 1;
+	return light;
+}
+
+/* ---------- the level's water's reflection (shader_transparent_water: the
+stream's glass path, its draw's kind XGPU_RT_REFLECTION_WATER)
+
+Its layer is the glass's (xgpu_spirv.c's glass_layer_words: the water's
+point, and the very vector its reflection stage looks its cube map up by,
+the bump map's ripples in it), its light read where its cube map's texel
+was (lt_reflection_texel), and its own combiners then tint, fresnel and
+colour it as Halo's water does. What differs from glass:
+
+- one ray a block of the window's pixels, the lighting's own resolution
+  (the window's width over lt2's frame's: 2 at a 4K window lit at 1080p;
+  HALO_LT2_WATER_BLOCK, for the checkpoints), not a ray a window pixel:
+  water may cover the screen, and its rays would be the window's 8.3
+  million at 4K. The block's ray is its pixels' mean point along their
+  mean vector; their vectors' spread (the ripples within the block) its
+  lobe, for the sky's (lt2_sky_lobe) and its cone's: the block's light is
+  the ripples' mean, which its pixels' own combiners then tint by their
+  own Fresnel and colour;
+- no reflection scale: the water's cube map is a picture of the sky the
+  game draws, and a miss is that sky (the sky map) itself; a hit is the
+  world as traced. */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
+{
+	static int read, given;
+	uint32_t block;
+	struct xgpu_vulkan_image *light;
+
+	if (!read)
+	{
+		const char *value = getenv("HALO_LT2_WATER_BLOCK");
+
+		read = 1;
+		given = value ? atoi(value) : 0;
+		if (given < 0 || given > 16)
+			given = 0;
+	}
+	/* (the lighting's resolution: the window's width over the frame's) */
+	block = 1;
+	if (layer && reflect.kept.width)
+	{
+		uint32_t window = xgpu_vulkan_image_description(layer)->width;
+
+		block = (window + reflect.kept.width / 2u) / reflect.kept.width;
+	}
+	if (given)
+		block = (uint32_t)given;
+	light = lt2_reflect_layer(layer, rectangle, "lt2_reflect_water.comp", block);
+	if (light && !reflect.said_water)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the water's reflection traced, a ray a %ux%u block", block, block);
+	if (light)
+		reflect.said_water = 1;
+	return light;
 }

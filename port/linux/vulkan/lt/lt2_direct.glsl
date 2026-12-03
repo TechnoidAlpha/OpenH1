@@ -311,9 +311,39 @@ vec2 lt2_sun_pattern(ivec2 pixel, int k)
     return vec2((float(i) + 0.5) / n, float(bitfieldReverse(i)) * 2.3283064365386963e-10);
 }
 
+// the wide suns' highlight (the shine's units: the sun's power x the cosine at its axis x the share of its disk the
+// pixel's rays found clear (its visibility here, no ray of its own) x the GGX lobe toward its axis, the lobe widened
+// by half its angular diameter as lane H's narrow suns' is). Lane H's reflections give the narrow suns' highlight
+// (lt2_reflect.glsl's LT2_SUN_SHINE_WIDEST, its first LT2_SUNS_MOST suns); a wider sun's (b30's 50 degree fill) is
+// nobody else's: H's misses read the sky map, the sky as the game draws it (its art), not the energy of the level's
+// sky-light tags, whose power the fill sun carries (lt_light_colour.h), so this is no double count of H's misses.
+// (the split: lt2_common.glsl's, shared with lt2_reflect.glsl)
+#define LT2_SHINE_H_SUN_WIDEST LT2_SUN_SHINE_NARROWEST_SPLIT
+// (the lobe: the highlight's section below)
+float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha);
+#define LT2_SHINE_H_SUNS LT2_SUN_SHINE_SUNS
+
+bool lt2_shine_wide_sun(int index, Lt2Light sun)
+{
+    return index >= LT2_SHINE_H_SUNS || sun.extent.x >= LT2_SHINE_H_SUN_WIDEST;
+}
+
+// whether the frame has a sun whose highlight is lt2_suns_shine's
+bool lt2_shine_wide_suns_any()
+{
+    int suns = lt2_sun_count();
+    for (int s = 0; s < suns; s++)
+    {
+        Lt2Light sun = lt2_sun(s);
+        if (lt2_luminance(sun.colour.rgb) > 0.0 && sun.extent.x <= LT2_SUN_DOME_DIAMETER && lt2_shine_wide_sun(s, sun))
+            return true;
+    }
+    return false;
+}
+
 // the suns' direct light at the receiver (each its unblocked irradiance, power x the shaded cosine at its axis, by the
 // share of its disk the rays find clear: lt/e1.frag's sun_real), and their visibility (a), weighed by their light
-vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
+vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine)
 {
     vec3 light = vec3(0.0);
     float seen_sum = 0.0, weight = 0.0;
@@ -349,9 +379,20 @@ vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
             seen /= float(LT2_SUN_FILL_RAYS);
         }
         light += sun.colour.rgb * seen * axis;
+        // (its highlight where lane H's sun shine has none: lt2_shine_wide_sun)
+        if (alpha > 0.0 && lt2_shine_wide_sun(s, sun) && dot(normal, f) > 0.0)
+            shine += sun.colour.rgb * seen * (max(dot(normal, f), 0.0) *
+                lt2_shine_lobe(normal, v, f, min(alpha + 0.5 * max(sun.extent.x, 0.0), 1.0)));
         seen_sum += power * dot(seen, vec3(1.0 / 3.0));
     }
     return vec4(light, weight > 0.0 ? seen_sum / weight : 1.0);
+}
+
+// the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image)
+vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
+{
+    vec3 shine = vec3(0.0);
+    return lt2_suns_shine(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine);
 }
 
 // the lane's row of the uniforms (xgpu_vulkan_lt2_direct.c's): x 1 where the suns are traced at the output's
@@ -478,6 +519,43 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     vec3 dx = dot(nx, nx) > 0.5 ? nx - normal : vec3(0.0), dy = dot(ny, ny) > 0.5 ? ny - normal : vec3(0.0);
     alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
     return clamp(sqrt(alpha2), 1.0e-2, 1.0);
+}
+
+// the still lamps' highlight at the pixel (classic's specular lightmap pass's counterpart for the lamps), in the
+// shine's units: the still lamps' E / pi at the pixel (the still image's light by the lamps' share of it, lane C's
+// still direction's w: its colour the still light's) x the lobe toward their dominant direction (the still direction's
+// xyz: the directional lightmap's, as classic's specular lightmap takes its highlight from the lightmap's incident
+// direction). No ray: the bake's shadows are the lamps'. Only the lamps: the rest of the still light (the gather: the
+// sky and every bounce) is the environment lane H's reflection rays bring back (their hits lit from the same bake,
+// their misses the sky map), so a lobe of it here would count it twice; a still lamp is a point no reflection ray
+// meets. 0 where the bake holds no lamp's light at the pixel (lane G: outdoors the direction is about 0, there being
+// no lamps)
+bool lt2_still_lamps_at(ivec2 pixel, out vec3 lamps, out vec3 d)
+{
+    vec4 direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
+    vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel);
+    lamps = still.rgb * clamp(direction.w, 0.0, 1.0);
+    d = direction.xyz;
+    return still.a > 0.0 && direction.w > 0.0 && dot(d, d) > 0.25 && lt2_luminance(lamps) > 0.0;
+}
+
+vec3 lt2_still_shine(vec3 lamps, vec3 d, vec3 n, vec3 normal, vec3 v, float alpha)
+{
+    d = normalize(d);
+    if (!(alpha > 0.0) || dot(n, d) <= 0.0 || dot(normal, d) <= 0.0)
+        return vec3(0.0);
+    return lamps * lt2_shine_lobe(normal, v, d, alpha);
+}
+
+// the still lamps' highlight alone (the kernels with no changing light: their alpha found only where there are lamps)
+vec3 lt2_still_shine_only(ivec2 pixel, Lt2Receiver r)
+{
+    vec3 lamps, d, normal, v;
+    if (!lt2_still_lamps_at(pixel, lamps, d))
+        return vec3(0.0);
+    float alpha = lt2_shine_alpha(pixel, r, normal, v);
+    vec3 shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
+    return any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
 }
 
 // the lane's row's y: HALO_LT2_DIRECT_DEBUG (xgpu_vulkan_lt2_direct.c's LT2_DIRECT_DEBUG_*): 1 the shine shown in the
