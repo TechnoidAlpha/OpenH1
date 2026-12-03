@@ -477,7 +477,9 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		memset(&adapt, 0, sizeof(adapt));
 		adapt.aim[0] = XGPU_HDR_CAMERA_KEY;
-		adapt.aim[1] = XGPU_HDR_CAMERA_STRENGTH;
+		/* (HALO_RT_EXPOSURE_STRENGTH: a tuning override of the strength, for A/Bs) */
+		adapt.aim[1] = getenv("HALO_RT_EXPOSURE_STRENGTH") && atof(getenv("HALO_RT_EXPOSURE_STRENGTH")) > 0.0 ?
+			(float)atof(getenv("HALO_RT_EXPOSURE_STRENGTH")) : XGPU_HDR_CAMERA_STRENGTH;
 		adapt.aim[2] = -XGPU_HDR_CAMERA_DARKER;
 		adapt.aim[3] = XGPU_HDR_CAMERA_BRIGHTER;
 		/* (the view's first frame, one after a pause or a cut: at once) */
