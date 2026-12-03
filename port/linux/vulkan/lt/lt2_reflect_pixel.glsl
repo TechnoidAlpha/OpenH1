@@ -1,0 +1,139 @@
+// LT2_REFLECT_PIXEL.GLSL
+//
+// lt2, lane H: one pixel's reflection, the trace's (lt2_reflect_trace.comp, at the lighting's resolution) and the
+// mirrors' (lt2_reflect_mirror_trace.comp, at the output's): its lobe (the surface's own roughness, widened by how much
+// the shaded normal turns to the next pixels), its one ray along the mirror direction, the lobe in the cone and a
+// miss's sky, the material's reflection scale, and the narrow suns' shine. Included after lt2_reflect.glsl.
+
+#ifndef LT2_REFLECT_PIXEL_GLSL
+#define LT2_REFLECT_PIXEL_GLSL
+
+// a pixel as the reflection sees it: its point, geometric normal (toward the eye) and shaded normal, owner, guides'
+// words, its next pixels' shaded normals (x, y; 0 none), its vis, its view's width in pixels, and the lighting's pixel
+// it is at (the direct image's: its suns' visibility)
+struct Lt2ReflectPixel
+{
+    vec3 p, n, shaded;
+    uint owner;
+    uvec4 guide;
+    vec3 nx, ny;
+    Lt2Vis seen;
+    float width;
+    ivec2 light_pixel;
+};
+
+// the normal the reflection is about (the shaded one where the eye sees it, else the geometric one) and the eye's
+// direction
+vec3 lt2_reflect_normal(Lt2ReflectPixel r, out vec3 v)
+{
+    v = normalize(pass.camera[0].xyz - r.p);
+    return dot(r.shaded, v) > 0.0 ? r.shaded : r.n;
+}
+
+// the lobe's alpha^2: the surface's own roughness (lt2_reflect_roughness), widened by the shaded normal's turn to
+// the next pixels (specular antialiasing, Kaplanyan et al.), that at most 0.5
+float lt2_reflect_alpha2(Lt2ReflectPixel r, vec3 normal)
+{
+    float roughness = lt2_reflect_roughness(r.guide, r.seen);
+    float alpha2 = roughness * roughness * roughness * roughness;
+    vec3 dx = dot(r.nx, r.nx) > 0.5 ? r.nx - normal : vec3(0.0), dy = dot(r.ny, r.ny) > 0.5 ? r.ny - normal : vec3(0.0);
+    return alpha2 + min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
+}
+
+// the pixel's reflected radiance (what the compose multiplies by the specular albedo); scale its material's
+// reflection scale (lt2_reflect_scale.glsl); shine the narrow suns' highlight, per unit of the specular pass's albedo
+vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
+{
+    vec3 v;
+    vec3 normal = lt2_reflect_normal(r, v), n = r.n;
+    float alpha = max(sqrt(lt2_reflect_alpha2(r, normal)), 1.0e-3);
+
+    // (one ray, the mirror direction about the shaded normal, at every roughness: no sample of the lobe, so nothing
+    // that moves from frame to frame nor a fixed pattern of the lobe's strata for DLSS SR to keep. The lobe is in
+    // its cone, which opens by it (the hit's textures read at the lobe's footprint, lt/indirect.glsl's mirror ray
+    // that stands for a whole lobe), and in a miss's sky (lt2_sky_lobe). What a rough lobe's single ray does not
+    // blur is the reflected geometry's edges and its light's changes across the lobe)
+    vec3 l = reflect(-v, normal);
+    if (dot(l, n) <= 0.0)
+        l = reflect(-v, n);
+    lt2_reflect_alpha = alpha;
+
+    // (the ray's cone: the pixel's footprint, opening as the pixel's own and by the lobe it stands for)
+    float wide = lt2_pixel_angle(r.width) * length(r.p - pass.camera[0].xyz);
+    vec2 cone = vec2(wide, lt2_pixel_angle(r.width) + 4.0 * alpha);
+    uint mask = lt2_first_person(r.owner) ? LT2_MASK_AO : LT2_MASK_REFLECTIONS;
+    uint flags = pass.lane[LT2_LANE_REFLECT].z;
+    float met;
+    // (the material's reflection scale: classic's cube map's brightness over what the trace sees on this level; the
+    // pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is its specular
+    // passes', not the cube map's)
+    // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
+    uint material = r.seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(r.seen.mesh, r.seen.triangle);
+    scale = r.seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() :
+        lt2_material_reflection_scale(material, lt2_reflect_scale(material));
+    vec3 radiance = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * scale;
+
+    // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
+    // sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the reflection's: so
+    // apart from the reflected light, as radiance per unit of the specular pass's albedo, its luminance here (the
+    // reflect image's alpha past 1) and the suns' hue put back by lt2_final (lt2_reflect_sun_hue), which the compose
+    // multiplies by that albedo (lt/compose.frag). None where the compose finds no specular pass)
+    shine = 0.0;
+    if ((flags & LT2_REFLECT_SHINE) != 0u)
+    {
+        float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, r.light_pixel).a, 0.0, 1.0);
+        int suns = visible > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
+        for (int k = 0; k < suns; k++)
+        {
+            Lt2Light sun = lt2_sun(k);
+            vec3 s = normalize(sun.position.xyz);
+            float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
+            if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
+                continue;
+            shine += lt2_luminance(sun.colour.rgb) *
+                (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
+        }
+        if (isnan(shine) || isinf(shine))
+            shine = 0.0;
+    }
+    return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
+}
+
+// ---------- a pixel at the output's resolution (the FULL slots; corners the output's: the mirrors')
+
+// the ray through a pixel's middle at corners, its owner's projection (lt2_common.glsl's lt2_pixel_ray's)
+vec3 lt2_reflect_full_ray(ivec2 pixel, uint owner, ivec4 corners)
+{
+    vec2 low = vec2(corners.xy), size = vec2(corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    float t = lt2_first_person(owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
+}
+
+// the output pixel's surface (lt2_surface's from the FULL slots), its geometric normal toward the eye; false none
+bool lt2_reflect_full_surface(ivec2 pixel, ivec4 corners, ivec2 size, out Lt2ReflectPixel r)
+{
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    r.guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel);
+    r.n = lt2_unfold(unpackSnorm2x16(words.x));
+    r.shaded = lt2_unfold(unpackSnorm2x16(r.guide.x));
+    if (dot(r.shaded, r.shaded) < 0.5 || dot(r.shaded, r.n) < 0.0)
+        r.shaded = r.n;
+    r.owner = words.w;
+    r.p = pass.camera[0].xyz + lt2_reflect_full_ray(pixel, r.owner, corners) * uintBitsToFloat(words.z);
+    if (dot(r.n, pass.camera[0].xyz - r.p) < 0.0)
+        r.n = -r.n;
+    ivec2 last = min(corners.zw, size) - 1;
+    r.nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, min(pixel + ivec2(1, 0), last)).x));
+    r.ny = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, min(pixel + ivec2(0, 1), last)).x));
+    r.width = float(corners.z - corners.x);
+    // (the lighting's pixel it is in: its vis and its direct light's suns' visibility)
+    vec2 at = (vec2(pixel) + 0.5 - vec2(corners.xy)) / vec2(corners.zw - corners.xy) *
+        vec2(pass.corners.zw - pass.corners.xy) + vec2(pass.corners.xy);
+    r.light_pixel = clamp(ivec2(floor(at)), pass.rectangle.xy, pass.rectangle.zw - 1);
+    r.seen = lt2_vis_read(r.light_pixel);
+    return (words.y & LT2_INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, corners.xy)) &&
+        all(lessThan(pixel, corners.zw));
+}
+
+#endif

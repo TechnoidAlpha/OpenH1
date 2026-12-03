@@ -1,0 +1,178 @@
+// LT2_LIGHTS_AIR_MARK.COMP
+//
+// lt2, lane D: the light in the air's cells that someone reads (lt/lt2_lights_air.comp lights only those). A thread a
+// column of the grid (XGPU_LT_GRID_WIDTH x HEIGHT, its DEPTH slices), and one a texel of the view row past them. A
+// column's cells read:
+// - the shell of the surfaces drawn over the column and its neighbours: from a little in front of the nearest to the
+//   farthest (a draw on or before a surface: a decal, a detail object, a model's blended pass, a transparent on it), as
+//   the draws' trilinear read takes them (lt_grid_light: the cells about floor(c - 0.5), c the slice coordinate);
+// - the effects' boxes (xgpu_vulkan_lt2_lights.c: the effect groups of the frame before, grown by their motion, as
+//   screen rectangles of columns and masks of slices);
+// - the fog's: where lane V will draw the fog (the window's fog given), each slice whose step of Halo's fog (its
+//   coverage, lt/fog.glsl's fog_coverage, or the fog screen's ramp) changes, and the one before it (lane V's step
+//   takes the light of both: lt/lt2_volume_grid.comp);
+// none behind every surface drawn about the column (the old grid's hidden cells). Where the frame was given no
+// effects (the stream not wired: own.mode.z 0), every cell in front of the surfaces, as before.
+// The marked cells go into the list (lane D's buffer: words 0-2 the lit kernel's dispatch, 3 the count, then each
+// column's mask this frame (2 words) and the list); a cell marked the frame before and not now is emptied (rgb 0, a 0:
+// not live, the draws' classic light there); the view row is written here.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// the fog (lane V's: lt/fog.glsl's struct Fog), the fog screen's ramp, mode: x 1 the fog's cells marked, y 1 the
+// image new (every cell not marked emptied), z 1 effects given, w the rectangles; corners the output window's
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 screen; vec4 mode; ivec4 corners;
+#include "lt2_common.glsl"
+#include "fog.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define AIR_WIDTH 160
+#define AIR_HEIGHT 90
+#define AIR_DEPTH 64
+#define AIR_ROWS (AIR_HEIGHT * AIR_DEPTH + 1)
+#define AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1)
+#define AIR_RECTS (LT2_IMAGE_OWN_LIGHTS + 2)
+#define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
+#define AIR_MASKS 4u
+#define AIR_LIST (AIR_MASKS + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
+// the surfaces' samples across a column's neighbourhood (each way), and the shell's room in front of the nearest
+#define AIR_SAMPLES 9
+#define AIR_SHELL_FIXED 0.5
+#define AIR_SHELL_SHARE 0.3
+
+float air_distance(float s, float near, float far)
+{
+    return near * pow(far / near, s / float(AIR_DEPTH));
+}
+
+// the slice coordinate of view distance z (the draws': 0 at the near clip, DEPTH at the far)
+float air_slice(float z, float near, float far)
+{
+    return log2(max(z, near) / near) / log2(far / near) * float(AIR_DEPTH);
+}
+
+// the slices low to high (inclusive, clamped) as a mask
+uvec2 air_bits(int low, int high)
+{
+    low = max(low, 0);
+    high = min(high, AIR_DEPTH - 1);
+    uvec2 bits = uvec2(0u);
+    for (int s = low; s <= high; s++)
+        bits[s >> 5] |= 1u << uint(s & 31);
+    return bits;
+}
+
+void main()
+{
+    ivec2 column = ivec2(gl_GlobalInvocationID.xy);
+    float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+    if (column.y == AIR_HEIGHT)
+    {
+        // (the view row: the output's window corners, the near and far clip)
+        if (column.x < 2)
+        {
+            vec4 view = column.x == 0 ? vec4(own.corners) : vec4(near, far, 0.0, 0.0);
+            imageStore(lt2_float_out[AIR_IMAGE], ivec2(column.x, AIR_ROWS - 1), view);
+            imageStore(lt2_float_out[AIR_IMAGE], ivec2(column.x + AIR_WIDTH, AIR_ROWS - 1), vec4(0.0));
+        }
+        return;
+    }
+    if (column.x >= AIR_WIDTH || column.y > AIR_HEIGHT)
+        return;
+    uint at = AIR_MASKS + 2u * uint(column.y * AIR_WIDTH + column.x);
+    uvec2 before = own.mode.y > 0.5 ? uvec2(0xffffffffu) : uvec2(AIR_WORDS[at], AIR_WORDS[at + 1u]);
+    // (the surfaces over the column and its neighbours: the nearest and the farthest, the sky as far as the far clip)
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    float nearest = far, farthest = 0.0;
+    for (int j = 0; j < AIR_SAMPLES; j++)
+        for (int i = 0; i < AIR_SAMPLES; i++)
+        {
+            vec2 cell = vec2(column) - 1.0 + 3.0 * (vec2(i, j) + 0.5) / float(AIR_SAMPLES);
+            vec2 at_screen = cell / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
+            ivec2 pixel = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+            vec3 r = pass.camera[1].xyz + pass.camera[2].xyz * at_screen.x + pass.camera[3].xyz * at_screen.y;
+            float z = (words.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(words.z) / length(r) : far;
+            nearest = min(nearest, z);
+            farthest = max(farthest, z);
+        }
+    // (seen: not behind every surface about it by more than its slice, as the old grid's hidden cells)
+    int seen_last = AIR_DEPTH - 1;
+    for (int s = 0; s < AIR_DEPTH; s++)
+        if (air_distance(float(s) - 1.0, near, far) > farthest)
+        {
+            seen_last = s - 1;
+            break;
+        }
+    uvec2 marked;
+    if (own.mode.z < 0.5)
+        marked = air_bits(0, seen_last);
+    else
+    {
+        // (the shell)
+        float front = max(nearest - AIR_SHELL_FIXED - AIR_SHELL_SHARE * nearest, near);
+        marked = air_bits(int(floor(air_slice(front, near, far) - 0.5)), int(floor(air_slice(farthest, near, far) - 0.5)) +
+            1);
+        // (the effects' rectangles: x low, high | y low, high << 16 in x, y; the slices' mask in z, w)
+        int rects = int(own.mode.w);
+        for (int k = 0; k < rects; k++)
+        {
+            uvec4 rect = texelFetch(lt2_uint[AIR_RECTS], ivec2(k, 0), 0);
+            ivec2 x = ivec2(rect.x & 0xFFFFu, rect.x >> 16), y = ivec2(rect.y & 0xFFFFu, rect.y >> 16);
+            if (column.x >= x.x && column.x <= x.y && column.y >= y.x && column.y <= y.y)
+                marked |= rect.zw;
+        }
+        // (the fog's: its steps along the column's ray, as lane V takes them)
+        if (own.mode.x > 0.5)
+        {
+            Fog fog = Fog(own.plane, own.atmospheric, own.planar);
+            bool fogged = fog_present(fog), screened = own.screen.z > 0.0;
+            vec2 screen = (vec2(column) + 0.5) / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
+            vec3 eye = pass.camera[0].xyz;
+            vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
+            vec2 coverage_before = vec2(0.0);
+            float screen_before = 0.0;
+            for (int s = 0; s <= seen_last; s++)
+            {
+                float z = air_distance(float(s) + 0.5, near, far);
+                bool changes = false;
+                if (fogged)
+                {
+                    vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
+                    changes = any(notEqual(after, coverage_before));
+                    coverage_before = after;
+                }
+                if (screened)
+                {
+                    float after = fog_screen_ramp(own.screen, z);
+                    changes = changes || after != screen_before;
+                    screen_before = after;
+                }
+                if (changes)
+                    marked |= air_bits(s - 1, s);
+            }
+        }
+        marked &= air_bits(0, seen_last);
+    }
+    AIR_WORDS[at] = marked.x;
+    AIR_WORDS[at + 1u] = marked.y;
+    // (the cells marked before and not now: emptied)
+    uvec2 gone = before & ~marked;
+    for (int s = 0; s < AIR_DEPTH; s++)
+        if ((gone[s >> 5] & (1u << uint(s & 31))) != 0u)
+        {
+            ivec2 texel = ivec2(column.x, s * AIR_HEIGHT + column.y);
+            imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(0.0));
+            imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(0.0));
+        }
+    // (the marked cells into the list; the lit kernel's groups, 64 cells each)
+    uint count = uint(bitCount(marked.x) + bitCount(marked.y));
+    if (count == 0u)
+        return;
+    uint first = atomicAdd(AIR_WORDS[3], count);
+    atomicMax(AIR_WORDS[0], (first + count + 63u) / 64u);
+    uint k = first;
+    for (int s = 0; s < AIR_DEPTH; s++)
+        if ((marked[s >> 5] & (1u << uint(s & 31))) != 0u)
+            AIR_WORDS[AIR_LIST + k++] = uint(column.x) | uint(s * AIR_HEIGHT + column.y) << 8;
+}

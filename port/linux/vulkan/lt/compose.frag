@@ -5,6 +5,7 @@
 // surface sends back; its right half, where it is wide, the reflections' radiance) times the surface's own material,
 // plus the light the surface gives of itself:
 //   linear = diffuse * diffuse_albedo + reflected * specular_albedo + emission
+// (with lt2, + highlight * specular_pass_albedo: the lights' highlight, rgb, at classic's specular pass's own albedo)
 // then seen through the fog (lt/fog.glsl: the medium Halo's fog data describes, lit by the pass's light): the
 // transmittance T from the eye to the pixel's point, exact at its point, and the light the medium scatters toward the
 // eye in front of it, S (the light grid's fog layout, xgpu_vulkan_lt_indirect.c's indirect_grid, read at the pixel's place and view
@@ -31,6 +32,7 @@
 
 #include "camera.glsl"
 #include "fog.glsl"
+#include "lt2_highlight.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -53,7 +55,9 @@ layout(set = 1, binding = 1) uniform sampler2D diffuse_albedo;
 layout(set = 1, binding = 2) uniform sampler2D specular_albedo;
 layout(set = 1, binding = 3) uniform sampler2D emission;
 layout(set = 1, binding = 4) uniform usampler2D inputs;
-// (binding 5 the models' fog, no longer read; the decals' light)
+// (binding 5 the models' fog, no longer read as fog: at an environment shader's pixel the specular pass's albedo, a
+// -1 its mark, lt/material_draw.frag; read with lt2 alone, sizes.y; the decals' light)
+layout(set = 1, binding = 5) uniform sampler2D specular_pass_albedo;
 layout(set = 1, binding = 6) uniform sampler2D decals;
 // (the occlusion's set: the light grid, xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT_GRID; a 1x1 stand-in where none)
 layout(set = 3, binding = 12) uniform sampler2D lt_grid;
@@ -164,8 +168,28 @@ void main()
     vec4 decal = texelFetch(decals, pixel, 0);
     if (pass.sizes.x == 1 && decal.a <= 0.0)
         discard;
-    vec3 linear = max(texelFetch(light, pixel, 0).rgb + decal.rgb, vec3(0.0)) * albedo.rgb +
-        texelFetch(emission, pixel, 0).rgb;
+    vec4 diffuse_light = texelFetch(light, pixel, 0);
+    vec3 linear = max(diffuse_light.rgb + decal.rgb, vec3(0.0)) * albedo.rgb + texelFetch(emission, pixel, 0).rgb;
+    // (lt2, sizes.y 1: the lights' highlight, the light image's left half's alpha (lt2_final: rgb radiance per unit of
+    // the specular pass's albedo in the light's own hue, packed: lt/lt2_highlight.glsl), times that albedo: classic's
+    // dynamic-light and sun specular, at its own albedo, not the reflection's)
+    if (pass.sizes.y == 1)
+    {
+        vec4 specular_pass = texelFetch(specular_pass_albedo, pixel, 0);
+        vec3 highlight = lt2_highlight_unpack(diffuse_light.a), albedo_s = max(specular_pass.rgb, vec3(0.0));
+        if (specular_pass.a < 0.0)
+            linear += highlight * albedo_s;
+        // (HALO_LT2_HIGHLIGHT_VIEW, sizes.z: 1 the highlight times the specular pass's albedo alone, 2 that albedo
+        // alone (by 10), 3 the highlight alone (its radiance per unit albedo); black where the pixel has no specular
+        // pass's albedo (not an environment shader's pixel: its a not -1))
+        if (pass.sizes.z != 0)
+        {
+            vec3 shown = specular_pass.a >= 0.0 ? vec3(0.0) : pass.sizes.z == 1 ? highlight * albedo_s :
+                pass.sizes.z == 2 ? 10.0 * albedo_s : highlight;
+            result = vec4(pow(max(shown, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+            return;
+        }
+    }
     // (wide: twice the window's width, the reflections' radiance in its right half)
     int half_width = textureSize(diffuse_albedo, 0).x;
     if (textureSize(light, 0).x >= 2 * half_width)

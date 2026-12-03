@@ -5462,6 +5462,7 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 
 static void resolve_light_prepare(const struct xgpu_vulkan_image *multisampled);
 static int resolve_in_light(struct xgpu_vulkan_image *multisampled);
+static int format_has(VkFormat format, int buffer, VkFormatFeatureFlags features);
 
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
 {
@@ -5521,6 +5522,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	/* (or by a raygen kernel: xgpu_vulkan_trace) */
 	if ((description->usage & XGPU_VULKAN_USAGE_STORAGE) && vk.capabilities.ray_reorder)
+		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	/* (or by compute kernels, on every device: lt2's. Not by
+	XGPU_VULKAN_USAGE_STORAGE alone, which asks for it only where the device
+	has raygen kernels: an AMD GPU's lt2 images were made without it, every
+	write of lt2's then into the stand-ins, the world drawn black) */
+	if ((description->usage & XGPU_VULKAN_USAGE_COMPUTE) && format_has(info.format, 0,
+		VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	/* (with discards, where the device has lazily allocated memory: a
 	multisampled target is an attachment alone, transient) */
@@ -6802,6 +6810,24 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 	buffer->usage = BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 	buffer->size = size;
 	return buffer;
+}
+
+void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
+{
+	struct garbage item;
+
+	if (!buffer)
+		return;
+	/* (freed once the GPU has passed the submission being recorded: every
+	one that named it is that one or before; a renamed buffer's earlier
+	ones are its spares', let go of as spares are) */
+	memset(&item, 0, sizeof(item));
+	item.kind = _garbage_buffer;
+	item.serial = vk.serial;
+	item.buffer = buffer->buffer;
+	item.memory = buffer->memory;
+	garbage_add(&item);
+	free(buffer);
 }
 
 /* (the mirror's segments, in bar memory where there is some: what the CPU
@@ -10997,6 +11023,11 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	vk.serial++;
 	vk.statistics.submissions++;
 	return serial;
+}
+
+uint64_t xgpu_vulkan_frame_number(void)
+{
+	return vk.frame;
 }
 
 uint64_t xgpu_vulkan_serial(void)

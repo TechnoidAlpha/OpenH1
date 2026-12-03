@@ -79,7 +79,11 @@ static struct
 	int made, failed, debug;
 	VkDescriptorSetLayout layout;
 	VkPipelineLayout pipeline_layout;
-	VkPipeline meter, adapt;
+	VkPipeline meter, meter_inputs, adapt;
+	/* (lt2's frame, xgpu_vulkan_exposure_surfaces) the pre-pass's inputs
+	this frame, till the next tone map takes them */
+	struct xgpu_vulkan_image *inputs;
+	uint64_t inputs_frame;
 	VkSampler sampler;
 	VkDescriptorPool pool;
 	/* the views' histograms (the device's memory, emptied by the GPU after
@@ -182,8 +186,9 @@ static int exposure_make(void)
 	if (exposure.vkCreatePipelineLayout(exposure.device, &pipeline_info, NULL, &exposure.pipeline_layout) != VK_SUCCESS)
 		return 0;
 	exposure.meter = exposure_pipeline("lt2_exposure_meter.comp");
+	exposure.meter_inputs = exposure_pipeline("lt2_exposure_meter_inputs.comp");
 	exposure.adapt = exposure_pipeline("lt2_exposure_adapt.comp");
-	if (!exposure.meter || !exposure.adapt)
+	if (!exposure.meter || !exposure.meter_inputs || !exposure.adapt)
 		return 0;
 	/* (texelFetch's: the sampler's filtering unused) */
 	memset(&sampler_info, 0, sizeof(sampler_info));
@@ -369,8 +374,9 @@ static void exposure_log(double now)
 			k, exposure.views[k].rectangle[2] - exposure.views[k].rectangle[0],
 			exposure.views[k].rectangle[3] - exposure.views[k].rectangle[1], view[1], (double)XGPU_HDR_CAMERA_KEY,
 			view[2], view[0], view[3], 100.0 * view[4],
-			exposure.views[k].surfaces == 1 ? " (told by the material pass)" : exposure.views[k].surfaces == 2 ?
-			" (told by the depth)" : " (every pixel)", 100.0 * view[5], view[8], view[9],
+			exposure.views[k].surfaces == 3 ? " (told by the pre-pass)" : exposure.views[k].surfaces == 1 ?
+			" (told by the material pass)" : exposure.views[k].surfaces == 2 ? " (told by the depth)" :
+			" (every pixel)", 100.0 * view[5], view[8], view[9],
 			view[10], view[11] >= 0.5f ? "yes" : "no");
 	}
 }
@@ -378,7 +384,10 @@ static void exposure_log(double now)
 int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulkan_image *depth,
 	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
 {
-	struct xgpu_vulkan_image *materials[3], *surfaces = NULL;
+	/* (the pre-pass's inputs taken by this tone map, whatever it does: the
+	next view's are its own frame's, never an image let go of since) */
+	struct xgpu_vulkan_image *materials[3], *surfaces = NULL,
+		*inputs = exposure.inputs_frame == xgpu_vulkan_frame_number() ? exposure.inputs : NULL;
 	int told = 0;
 	const struct xgpu_vulkan_image_description *description;
 	struct exposure_meter_push meter;
@@ -393,6 +402,7 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 	int index, metered, step = XGPU_HDR_CAMERA_STEP;
 	uint32_t width, height;
 
+	exposure.inputs = NULL;
 	if (!image || !uniforms || !exposure_make())
 		return 0;
 	description = xgpu_vulkan_image_description(image);
@@ -410,7 +420,12 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 	albedo, this frame's, else the view's depth (lt2's frames have no
 	material pass of the stream's), each of the view's size, one sample,
 	that can be sampled; else every pixel metered) */
-	if (xgpu_vulkan_stream_material_targets(materials) && exposure_surfaces_usable(materials[0], description))
+	if (inputs && exposure_surfaces_usable(inputs, description))
+	{
+		surfaces = inputs;
+		told = 3;
+	}
+	else if (xgpu_vulkan_stream_material_targets(materials) && exposure_surfaces_usable(materials[0], description))
 	{
 		surfaces = materials[0];
 		told = 1;
@@ -453,7 +468,8 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 		meter.range[2] = (float)index;
 		width = ((uint32_t)(rectangle[2] - rectangle[0]) + (uint32_t)step - 1) / (uint32_t)step;
 		height = ((uint32_t)(rectangle[3] - rectangle[1]) + (uint32_t)step - 1) / (uint32_t)step;
-		exposure.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, exposure.meter);
+		exposure.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, told == 3 ? exposure.meter_inputs :
+			exposure.meter);
 		exposure.vkCmdPushConstants(commands, exposure.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(meter),
 			&meter);
 		exposure.vkCmdDispatch(commands, (width + 15) / 16, (height + 15) / 16, 1);
@@ -461,7 +477,9 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		memset(&adapt, 0, sizeof(adapt));
 		adapt.aim[0] = XGPU_HDR_CAMERA_KEY;
-		adapt.aim[1] = XGPU_HDR_CAMERA_STRENGTH;
+		/* (HALO_RT_EXPOSURE_STRENGTH: a tuning override of the strength, for A/Bs) */
+		adapt.aim[1] = getenv("HALO_RT_EXPOSURE_STRENGTH") && atof(getenv("HALO_RT_EXPOSURE_STRENGTH")) > 0.0 ?
+			(float)atof(getenv("HALO_RT_EXPOSURE_STRENGTH")) : XGPU_HDR_CAMERA_STRENGTH;
 		adapt.aim[2] = -XGPU_HDR_CAMERA_DARKER;
 		adapt.aim[3] = XGPU_HDR_CAMERA_BRIGHTER;
 		/* (the view's first frame, one after a pause or a cut: at once) */
@@ -500,6 +518,12 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 	if (exposure.debug)
 		exposure_log(now);
 	return 1;
+}
+
+void xgpu_vulkan_exposure_surfaces(struct xgpu_vulkan_image *inputs)
+{
+	exposure.inputs = inputs;
+	exposure.inputs_frame = xgpu_vulkan_frame_number();
 }
 
 void xgpu_vulkan_exposure_cut(void)

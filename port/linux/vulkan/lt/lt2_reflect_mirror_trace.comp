@@ -1,0 +1,40 @@
+// LT2_REFLECT_MIRROR_TRACE.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's mirrors): one reflection ray at each output pixel of the mirrors' list
+// (lt2_reflect_mirror_select.comp's), launched by the count the GPU wrote, as the trace's (lt2_reflect_pixel.glsl) at
+// the output's resolution: into the full mirrors' image (LT2_REFLECT_FULL_MIRRORS: rgb the reflected radiance, a 1),
+// which the upsample takes in the place of the lighting's reflection there (lt2_scale_up.comp's right half).
+// own: as the mirror selection's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners; uvec4 sizes; uvec4 at; ivec4 rectangle;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_pixel.glsl"
+
+layout(local_size_x = 64) in;
+
+#define LIST lt2_buffers[LT2_BUFFER_OWN_REFLECT].words
+
+void main()
+{
+    uint item = gl_GlobalInvocationID.x;
+    if (item >= min(LIST[LT2_REFLECT_MIRROR_HEADER + 3u], own.sizes.w))
+        return;
+    uint packed = LIST[own.at.x + item];
+    ivec2 pixel = ivec2(packed & 0xFFFFu, packed >> 16);
+    Lt2ReflectPixel r;
+    if (!lt2_reflect_full_surface(pixel, own.full_corners, ivec2(own.sizes.xy), r))
+        return;
+    float scale, shine;
+    // (the suns' highlight is the lighting's, in the light's left half: not taken from here)
+    vec3 radiance = lt2_reflect_pixel(r, scale, shine);
+    // (HALO_LT2_VIEW=reflect: as the trace's, the reflection itself over the specular albedo's luminance)
+    if (pass.size.z == LT2_VIEW_REFLECT)
+    {
+        imageStore(lt2_float_out[LT2_REFLECT_FULL_MIRRORS], pixel, lt2_reflect_debug(radiance,
+            lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
+    imageStore(lt2_float_out[LT2_REFLECT_FULL_MIRRORS], pixel, vec4(radiance, 1.0));
+}

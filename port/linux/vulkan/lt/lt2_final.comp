@@ -9,17 +9,18 @@
 //   an object's pixel:                 the probes' still light (movers' rgb) x the share other objects leave
 //                                      (movers' a) + direct
 //   else:                              direct
-// The right half: the reflection + the changing lights' highlight (lane F's LT2_IMAGE_SHINE, radiance per unit of
-// the specular pass's albedo, in the light's own colour: a departure from classic, whose pass took the light's
-// brightness alone) x lane H's ratio of the specular pass's albedo to the reflection's, which the compose multiplies
-// this half by. Where a specular pass has no reflection (LT2_SHINE_NO_REFLECTION) the compose's albedo is 0: no
-// highlight there yet (docs/lt2-findings.md).
+// The right half: the reflection. The left half's alpha: the lights' highlight, lane F's changing lights' and wide
+// suns' (LT2_IMAGE_SHINE), its still lamps' (its slot 41, by the objects' shadow) and lane H's narrow suns' (the reflect image's alpha past 1, by their hue), rgb radiance per unit
+// of the specular pass's albedo in the light's own hue, packed (lt/lt2_highlight.glsl), which the compose multiplies
+// by that albedo, the material pass's (lt/material_draw.frag's, in the models' fog's place at an environment pixel);
+// any specular pass's, with or without a reflection. 0 in the lanes' views.
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none)
 #define LT2_OWN vec4 preview;
 #include "lt2_common.glsl"
+#include "lt2_highlight.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_volume_read.glsl"
 
@@ -29,6 +30,13 @@ vec3 lt2_hue(uint h)
 {
     h = (h ^ 61u) ^ (h >> 16); h *= 9u; h ^= h >> 4; h *= 0x27d4eb2du; h ^= h >> 15;
     return vec3(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0;
+}
+
+// the still lamps' highlight: in its light's colour, or (own.preview.y, HALO_LT2_STILL_SHINE=white) by its brightness
+// alone, as classic's specular passes take a light (Rec. 709 luminance)
+vec3 lt2_still_shine(vec3 c)
+{
+    return own.preview.y > 0.5 ? vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))) : c;
 }
 
 void main()
@@ -49,19 +57,19 @@ void main()
     else if (object)
         diffuse += movers.rgb * movers.a;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
-    vec3 highlight = lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb;
-    if (any(greaterThan(highlight, vec3(0.0))))
-    {
-        vec3 p, n, shaded;
-        uint owner;
-        if (lt2_surface(pixel, p, n, shaded, owner))
-        {
-            vec3 ratio = lt2_shine_albedo_ratio(v, shaded,
-                normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)));
-            if (all(greaterThanEqual(ratio, vec3(0.0))))
-                shine += highlight * ratio;
-        }
-    }
+    // (the lights' highlight, apart from the reflected light: lane F's changing lights' and wide suns'
+    // (LT2_IMAGE_SHINE, rgb, the light's own hue), lane F's still lamps' in its own slot (LT2_IMAGE_OWN_DIRECT + 1),
+    // which the objects' shadow on the still light darkens as it darkens the still light (movers' a, finding 13), and
+    // lane H's narrow suns' (the reflect image's alpha past 1, their luminance, times their hue), each radiance per
+    // unit of the specular pass's albedo, packed in the left half's alpha (lt/lt2_highlight.glsl), which the compose
+    // multiplies by that albedo (lt/compose.frag, lt/material_draw.frag's), not by the reflection's: the reflection's
+    // tint left the door panels' highlight orange and dim where classic's is white)
+    vec3 highlight = max(lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb, vec3(0.0)) +
+        lt2_still_shine(max(lt2_fetch(LT2_IMAGE_OWN_DIRECT + 1, pixel).rgb, vec3(0.0))) * clamp(movers.a, 0.0, 1.0) +
+        (reflected.a > 1.0 ? (reflected.a - 1.0) * lt2_reflect_sun_hue() : vec3(0.0));
+    // (HALO_LT2_STILL_SHINE=all: every light's highlight by its brightness alone, classic's whole rule, to compare)
+    if (own.preview.y > 1.5)
+        highlight = vec3(dot(highlight, vec3(0.2126, 0.7152, 0.0722)));
     switch (pass.size.z)
     {
     case LT2_VIEW_VIS:
@@ -93,6 +101,8 @@ void main()
     }
     }
     diffuse = max(diffuse, vec3(0.0));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 1.0));
+    if (pass.size.z != LT2_VIEW_NONE)
+        highlight = vec3(0.0);
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, lt2_highlight_pack(max(highlight, vec3(0.0)))));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)), 1.0));
 }

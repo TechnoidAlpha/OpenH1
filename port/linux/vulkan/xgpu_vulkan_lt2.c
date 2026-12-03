@@ -84,6 +84,9 @@ static struct
 	unsigned long frames;
 	/* lane V made and bound the fog grid this frame */
 	int volume;
+	/* the slots a dispatch wrote whose image is no storage image, said
+	once each */
+	uint32_t said_unwritable[(LT2_IMAGES + 31) / 32];
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -271,7 +274,7 @@ static int lt2_make(void)
 	/* (the stand-ins: 1x1, zeros, sampled and storage) */
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = description.height = 1;
 	description.depth_or_layers = description.levels = 1;
 	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
@@ -384,7 +387,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;
@@ -394,6 +397,15 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t size)
 {
 	return xgpu_vulkan_buffer_create_device(size);
+}
+
+void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer)
+{
+	if (!buffer)
+		return;
+	/* (its handle may be another buffer's later: no kept set names it) */
+	lt2_cache_forget();
+	xgpu_vulkan_buffer_destroy(buffer);
 }
 
 /* the slots' key: every image's view, size and kinds, every buffer, the
@@ -701,15 +713,30 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	int buffer_slot, uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count)
 {
 	struct lt2_internal *internal = frame->internal;
-	int k = lt2_kernel_index(kernel, 1);
+	int k = lt2_kernel_index(kernel, 1), w;
 	VkDescriptorSet sets[2];
 	VkCommandBuffer commands;
 	uint32_t dynamic;
 
-	(void)written;
-	(void)written_count;
 	if (k < 0 || !internal || own_bytes > LT2_OWN_BYTES)
 		return 0;
+	/* (a slot it writes whose image is no storage image: its writes go to
+	the stand-in, lost; said once a slot, as an AMD GPU's black world was
+	not: its images made without storage, xgpu_vulkan.h's
+	XGPU_VULKAN_USAGE_COMPUTE) */
+	for (w = 0; written && w < written_count; w++)
+	{
+		int slot = written[w];
+
+		if (slot >= 0 && slot < LT2_IMAGES && internal->images[slot] &&
+			!xgpu_vulkan_image_storage(internal->images[slot]) &&
+			!(lt2.said_unwritable[slot / 32] & (1u << (slot % 32))))
+		{
+			lt2.said_unwritable[slot / 32] |= 1u << (slot % 32);
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: %s writes slot %d, whose image is no storage image: its writes lost",
+				kernel, slot);
+		}
+	}
 	sets[0] = lt2_set(frame);
 	sets[1] = xgpu_vulkan_rt_hit_set();
 	if (!sets[0] || !sets[1])
@@ -770,6 +797,7 @@ void xgpu_vulkan_lt2_prepare(void)
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
@@ -1021,6 +1049,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		if (preview < 0.0f)
 			preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
 		own[0] = preview > 0.0f ? preview : 1.0f;
+		/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
+		for the maintainer's choice; else in the light's own colour) */
+		own[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
+			getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
 		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, own, sizeof(own), &written, 1))
 			return 0;
 	}
@@ -1070,6 +1102,9 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 
 	/* (its kernels' times under one owner: "LT2 lt2_x.comp") */
 	xgpu_vulkan_pass_owner("LT2");
+	/* (the auto exposure meters only the pixels the pre-pass drew a surface at: the sky left out) */
+	if (inputs)
+		xgpu_vulkan_exposure_surfaces(inputs);
 	drawn = lt2_draw(inputs, pass, cells, block);
 	if (lt2.cycle_hold)
 	{

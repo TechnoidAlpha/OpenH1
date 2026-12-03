@@ -85,8 +85,8 @@ Lt2VisHit lt2_vis_walk(vec3 eye, vec3 d, float start, float end, uint mask, bool
     Lt2VisHit h;
     h.found = false;
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, all ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsNoneEXT, mask,
-        eye + d * start, 0.0, d, end - start))
+    // (lt2_common.glsl's walk again: every triangle a candidate in the one scene)
+    LT2_SKIP_WALK(q, all ? 1u : 0u, gl_RayFlagsNoneEXT, mask, eye + d * start, d, end - start)
     {
         if (!lt2_vis_owned(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
             uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u),

@@ -4,11 +4,16 @@ XGPU_VULKAN_LT2_BAKE.C
 lt2, lane C (xgpu_vulkan_lt2.h, docs/lt2.md): the bake of the still world's
 light on the structure's triangles, its disk cache, and the still image.
 
-THE STILL WORLD: the structure (with the static placements it holds) and
-the objects classed still (XGPU_VULKAN_INSTANCE_STILL: scenery that can
-never move, by the game's world_rt_source_still, not yet seen to move).
-Their set is in the cache's key; one that comes or goes later (a demoted
-one's place too) is baked again where it stands, as bake_changed's boxes.
+THE STILL WORLD: the structure (the BSP, and the scenery placed as its
+instances: world_rt.c's lightmapped placements, which a level's scenery
+mostly is with the pass on) and the objects classed still
+(XGPU_VULKAN_INSTANCE_STILL: scenery that can never move, by the game's
+world_rt_source_still, not yet seen to move). Their set (the placements
+and those objects, xgpu_vulkan_rt_store_still) is in the cache's key; the
+bake waits for it to stay the same a second, so the scene's lists filling
+in as the map loads come before it begins, and one that comes or goes
+later (a demoted object's place too) is baked again where it stands, as
+bake_changed's boxes.
 
 THE BAKE. The light store's lattice (xgpu_vulkan_rt.c's rt_store_*: each
 triangle of the level's structure a lattice of texels as fine as its
@@ -44,7 +49,8 @@ under a display step on the gather's smooth light.
 THE CACHE. A whole bake is written to the caches' folder (host_vulkan.c's:
 XDG_CACHE_HOME/openh1 or ~/.cache/openh1, LOCALAPPDATA\OpenH1 on Windows;
 HALO_LT2_BAKE_CACHE another, "" none) as lt2_bake/<key>.bin, the key a
-hash of the bake's version and settings, of what the structure is (its
+hash of the bake's version, settings and kernels' code (lt2_bake_code), of
+what the structure is (its
 geometry, its triangles' materials' records and evaluations, the lattice)
 and of its lights (the lamps' records and the suns'): a later load of the
 same structure with the same lights reads it in place of baking. Its
@@ -82,7 +88,7 @@ int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most,
 
 /* the bake's version (a change of what a texel holds or how it is made:
 the disk cache's files of another are not read) */
-#define LT2_BAKE_VERSION 3u
+#define LT2_BAKE_VERSION 4u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 #define LT2_BAKE_SUNS 8
@@ -143,8 +149,10 @@ static struct
 {
 	int read;
 	uint32_t texels_most, samples, slice_least, slice_most;
+	/* (the texels' buffer's room: the lattice's texels it was made for) */
+	uint32_t room;
 	float frame_ms;
-	/* the buffers (each made once at its most: no buffer is let go of) */
+	/* the buffers (the texels and the list the lattice's size, the lamps at their most) */
 	struct xgpu_vulkan_buffer *texels, *lamps, *list;
 	struct xgpu_vulkan_image *still, *direction;
 	/* the lattice: its making's number, texels, mesh, triangles, the hash
@@ -481,6 +489,44 @@ static uint64_t lt2_bake_inputs(void)
 
 /* ---------- the disk cache */
 
+/* the bake's kernels' code into the key: each one's SPIR-V as built in, or
+HALO_LT_SHADER_DIR's file of it where one is there (a replay's reloaded
+kernels), so a bake made by other code is never read back */
+static void lt2_bake_code(uint64_t hash[2])
+{
+	static const char *const kernels[] = { "lt2_bake.comp", "lt2_bake_clear.comp", "lt2_bake_freeze.comp",
+		"lt2_bake_smooth.comp", "lt2_bake_pack.comp" };
+	const char *folder = getenv("HALO_LT_SHADER_DIR");
+	size_t k;
+
+	for (k = 0; k < sizeof(kernels) / sizeof(kernels[0]); k++)
+	{
+		const uint32_t *words;
+		size_t count;
+		FILE *file = NULL;
+
+		if (folder && *folder)
+		{
+			char path[1100];
+
+			snprintf(path, sizeof(path), "%s/%s.spv", folder, kernels[k]);
+			file = fopen(path, "rb");
+		}
+		if (file)
+		{
+			unsigned char chunk[4096];
+			size_t got;
+
+			while ((got = fread(chunk, 1, sizeof(chunk), file)) > 0)
+				lt2_bake_hash(hash, chunk, got);
+			fclose(file);
+		}
+		else if (xgpu_vulkan_lt2_kernel_words(kernels[k], &words, &count) && words)
+			lt2_bake_hash(hash, words, count * sizeof(uint32_t));
+		lt2_bake_hash(hash, kernels[k], strlen(kernels[k]));
+	}
+}
+
 /* the cache's folder, made (folders as mkdir -p); FALSE none */
 static int lt2_bake_folder(char *folder, size_t size)
 {
@@ -714,9 +760,9 @@ static void lt2_bake_boxes(void)
 		lt2_bake_start(0);
 		return;
 	}
-	list = malloc(sizeof(uint32_t) * bake.texels_most);
+	list = malloc(sizeof(uint32_t) * bake.count);
 	found = list ? xgpu_vulkan_rt_store_texels_in((const float (*)[2][3])bake.boxes, bake.boxes_count, list,
-		bake.texels_most) : bake.texels_most + 1u;
+		bake.count) : bake.count + 1u;
 	bake.boxes_count = 0;
 	/* (more than a third of the texels: the whole bake again, cheaper than
 	a list and as good) */
@@ -879,12 +925,24 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	texels = xgpu_vulkan_rt_store_lattice(bake.texels_most, &made);
 	if (!texels)
 		return;
+	/* (the texels' and the list's buffers the lattice's size, made again
+	for another's: the old ones freed once the GPU is past them) */
+	if (bake.texels && bake.room != texels)
+	{
+		xgpu_vulkan_lt2_buffer_free(bake.texels);
+		xgpu_vulkan_lt2_buffer_free(bake.list);
+		bake.texels = bake.list = NULL;
+	}
 	if (!bake.texels)
-		bake.texels = xgpu_vulkan_lt2_buffer(bake.texels_most * LT2_BAKE_TEXEL_BYTES);
+	{
+		bake.texels = xgpu_vulkan_lt2_buffer(texels * LT2_BAKE_TEXEL_BYTES);
+		bake.list = xgpu_vulkan_lt2_buffer(texels * (uint32_t)sizeof(uint32_t));
+		bake.room = texels;
+		/* (a buffer new: whatever bake was in the old one gone) */
+		bake.made = 0;
+	}
 	if (!bake.lamps)
 		bake.lamps = xgpu_vulkan_lt2_buffer(LT2_BAKE_LAMP_WORDS * (uint32_t)sizeof(uint32_t));
-	if (!bake.list)
-		bake.list = xgpu_vulkan_lt2_buffer(bake.texels_most * (uint32_t)sizeof(uint32_t));
 	if (!bake.texels || !bake.lamps || !bake.list)
 		return;
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL, bake.texels);
@@ -983,6 +1041,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		lt2_bake_hash(bake.key, bake.geometry, sizeof(bake.geometry));
 		lt2_bake_hash(bake.key, bake.lights, sizeof(bake.lights));
 		lt2_bake_hash(bake.key, bake.still_set, sizeof(bake.still_set));
+		lt2_bake_code(bake.key);
 		if (lt2_bake_load())
 		{
 			bake.state = LT2_BAKE_WHOLE;

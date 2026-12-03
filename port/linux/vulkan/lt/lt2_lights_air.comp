@@ -8,22 +8,22 @@
 // additive effects never read it.
 //
 // A cell (WIDTH x HEIGHT across the view's window, DEPTH slices of view distance, logarithmic from the near clip to the
-// far one), a thread, at its middle; deterministic, no history, the same every frame for the same scene:
+// far one), a thread, at its middle, for the cells someone reads alone (lt/lt2_lights_air_mark.comp's list: the
+// surfaces' shell, the effects' boxes, the fog's steps; this kernel launched by the count it wrote); deterministic, no
+// history, the same every frame for the same scene:
 // - the suns: one shadow ray to each sun's middle through what lane F's suns meet (lt2_direct.glsl's lt2_through, its
 //   mask, its transparent surfaces' tints);
 // - the still light: lane G's probe grid (its harmonics, the bake's still lights and every bounce);
 // - the changing lights: the cell's list (lt2_lights_at), its strongest AIR_LIGHTS, unshadowed.
 // Each as E(n) = e0 + e1 . n over a plane's normal n: e0 the mean over every n, e1 three times the first moment of
 // its luminance, the old grid's terms (a light of irradiance P / pi head on from d: e0 += P / 4, e1 += lum(P) d / 2;
-// the probes' linear harmonics read at the six axes). A cell wholly behind the surfaces drawn over its part of the
-// window and its neighbours' (the cells a seen point's trilinear read can take) is never seen: it holds nothing. A
-// cell's middle behind the surface drawn at its pixel is moved onto it, in front: what is drawn there is in front of
-// that surface, never in it.
+// the probes' linear harmonics read at the six axes). A cell's middle behind the surface drawn at its pixel is moved
+// onto it, in front: what is drawn there is in front of that surface, never in it.
 //
 // The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, 1) at x + WIDTH (the old grid's fog
 // quarters left out: a transparent's fog register finds a medium of no fog, as the compose finds none in a grid this
-// narrow); the last row the view: texel 0 the output's window corners (the pixels the draws' gl_FragCoord counts),
-// texel 1 the near and far clip.
+// narrow; lane V lays them out with its own); a cell no one reads (0, 0): not live, the draws' classic light; the last
+// row the view (the marking kernel's).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (lane F's kernels' own, which lt2_direct.glsl reads, then this one's)
@@ -33,7 +33,7 @@
 #include "lt2_direct.glsl"
 #include "lt2_movers.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 64) in;
 
 // (xgpu.h's XGPU_LT_GRID_*; xgpu_vulkan_lt2_lights.c's LT2_AIR_*)
 #define AIR_WIDTH 160
@@ -43,6 +43,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1)
 // the changing lights a cell takes (its list's strongest)
 #define AIR_LIGHTS 8u
+// (the marking kernel's list, lane D's buffer)
+#define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
+#define AIR_LIST (4u + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
 
 float air_distance(float s, float near, float far)
 {
@@ -58,39 +61,17 @@ void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
 
 void main()
 {
-    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
-    if (texel.x >= AIR_WIDTH || texel.y >= AIR_ROWS)
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= AIR_WORDS[3])
         return;
+    uint cell = AIR_WORDS[AIR_LIST + index];
+    ivec2 texel = ivec2(int(cell & 0xFFu), int(cell >> 8));
     float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
-    if (texel.y == AIR_ROWS - 1)
-    {
-        vec4 view = texel.x == 0 ? vec4(own.corners) : texel.x == 1 ? vec4(near, far, 0.0, 0.0) : vec4(0.0);
-        imageStore(lt2_float_out[AIR_IMAGE], texel, view);
-        imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(0.0));
-        return;
-    }
     int column = texel.x, slice = texel.y / AIR_HEIGHT, row = texel.y - slice * AIR_HEIGHT;
     vec2 screen = (vec2(column, row) + 0.5) / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
     // (camera[1] one unit along the eye's axis: the point at view distance z is the eye's plus ray z)
     vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    // (hidden: behind every surface drawn over its part of the window and its neighbours' by more than its slice)
-    float farthest = 0.0;
-    for (int k = 0; k < 9 && farthest < far; k++)
-    {
-        vec2 at_screen = (vec2(column, row) + vec2(float(k % 3), float(k / 3)) - 0.5) /
-            vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
-        ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        vec3 r = pass.camera[1].xyz + pass.camera[2].xyz * at_screen.x + pass.camera[3].xyz * at_screen.y;
-        farthest = max(farthest, (words.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(words.z) / length(r) : far);
-    }
-    if (air_distance(float(slice) - 1.0, near, far) > farthest)
-    {
-        imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(0.0, 0.0, 0.0, 1.0));
-        return;
-    }
     float z = air_distance(float(slice) + 0.5, near, far), length_ray = length(ray);
     vec3 eye = pass.camera[0].xyz, unit = ray / length_ray, p = eye + ray * z;
     {
