@@ -35,8 +35,6 @@ whose rgb the upsample adds to the diffuse light.
 #include <stdlib.h>
 #include <string.h>
 
-/* (the frame lane's to declare in xgpu_vulkan_lt2.h: lane F's report) */
-
 /* (lt/lt2_direct.glsl's LT2_TILE, LT2_TILE_WORDS) */
 #define LT2_DIRECT_TILE 16u
 #define LT2_DIRECT_TILE_WORDS 64u

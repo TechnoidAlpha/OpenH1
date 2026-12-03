@@ -53,76 +53,9 @@
 // (an instance a ray leaves out: none; the structure's is 0, which no ray leaves out)
 #define LT2_SKIP_NONE 0u
 
-// ---------- lane D's interface (lt2_lights.glsl: lt2_light_row, _record, _more, _centre, _point, _unshadowed,
-// lt2_sun_direction, and its helpers lt2_concentric, lt2_range_window, lt2_cone_ramp). Where the branch still has the
-// contract's first stub (no LT2_CELL_CAP), stand-ins of the same names: no lights, no suns
-#ifndef LT2_CELL_CAP
-struct Lt2LightMore
-{
-    vec3 up;
-    uint flags;
-    vec3 left;
-    uint unlit;
-    vec3 gel_origin;
-    uint owner;
-    uint carrier;
-    uint id;
-};
-
-uint lt2_light_row(uint index)
-{
-    return index;
-}
-
-Lt2Light lt2_light_record(uint row)
-{
-    return lt2_light(row);
-}
-
-Lt2LightMore lt2_light_more(uint row)
-{
-    return Lt2LightMore(vec3(0.0, 0.0, 1.0), 0u, vec3(1.0, 0.0, 0.0), 0u, vec3(0.0), 0u, 0u, row);
-}
-
-vec2 lt2_concentric(vec2 xi)
-{
-    vec2 o = xi * 2.0 - 1.0;
-    if (o.x == 0.0 && o.y == 0.0)
-        return vec2(0.0);
-    float r, theta;
-    if (abs(o.x) > abs(o.y))
-    {
-        r = o.x;
-        theta = 0.78539816 * (o.y / o.x);
-    }
-    else
-    {
-        r = o.y;
-        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
-    }
-    return r * vec2(cos(theta), sin(theta));
-}
-
-vec3 lt2_sun_direction(int index, vec2 xi)
-{
-    return lt2_sun(index).axis.xyz;
-}
-
-vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
-{
-    return l.position.xyz;
-}
-
-vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
-{
-    return centre;
-}
-
-vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, vec3 shaded)
-{
-    return vec3(0.0);
-}
-#endif
+// ---------- lane D's interface (lt2_lights.glsl): lt2_light_row, _record, _more, _centre, _point, _unshadowed,
+// lt2_sun_direction and its helpers (lt2_range_window, lt2_cone_ramp) are the one source of the lights' falloff, cones,
+// gels and owners; the concentric map is lt2_common.glsl's
 
 // ---------- small helpers (lt/e1.frag's, copied: the old pass's GLSL is not edited)
 
