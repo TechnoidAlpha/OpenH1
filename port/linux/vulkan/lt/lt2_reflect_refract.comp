@@ -1,0 +1,87 @@
+// LT2_REFLECT_REFRACT.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's xgpu_vulkan_lt2_reflect_refract): the level's water's refraction, what lies
+// under the water along the eye's ray bent at the rippled surface, traced just before the refraction pass from its
+// layer (LT2_REFLECT_GLASS_LAYER, the glass's words: xyz the water's point, w its reflection stage's vector, the bump
+// map's ripples in it) into LT2_REFLECT_GLASS_LIGHT (here the refraction's own image: rgb the radiance, linear; a 1
+// where the pass drew), which the refraction pass reads at its own pixel in the place of the screen as it was before
+// the pass (xgpu_spirv.c's water_refraction with lt2), its base map's multiply and the water's reflection drawn over
+// it after as ever. One thread a block of own.block.x x own.block.x pixels (the lighting's resolution), as the water's
+// reflection: the block's water pixels' mean point and vector; the ray lit as the reflections' hits are
+// (lt2_reflect_ray_behind: the bake, the probes, the suns, the changing lights); nothing met within the reach under
+// the water dark, not the sky. Total internal reflection (the eye under the water, past the critical angle): none, as
+// the screen-space pass has it. own: as the water's reflection's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rectangle; ivec4 block;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+// water's index of refraction to air's (xgpu_spirv.c's WATER_REFRACTIVE_INDEX)
+#define LT2_WATER_INDEX 1.333
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define BLOCK_MOST 16
+
+void main()
+{
+    int side = clamp(own.block.x, 1, BLOCK_MOST);
+    ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
+    if (any(greaterThanEqual(first, own.rectangle.zw)))
+        return;
+    ivec2 last = min(first + side, own.rectangle.zw);
+    vec3 point = vec3(0.0), along = vec3(0.0);
+    float count = 0.0;
+    for (int y = first.y; y < last.y; y++)
+        for (int x = first.x; x < last.x; x++)
+        {
+            uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+            if (words.x == 0u && words.y == 0u && words.z == 0u)
+                continue;
+            point += uintBitsToFloat(words.xyz);
+            along += lt2_unfold(unpackSnorm2x16(words.w));
+            count += 1.0;
+        }
+    vec4 light = vec4(0.0);
+    if (count > 0.0)
+    {
+        point /= count;
+        vec3 r = length(along) > 1.0e-6 ? normalize(along) : vec3(0.0, 0.0, 1.0);
+        // (the surface's rippled normal from the eye's ray and its reflection, r = v - 2 (v.n) n: n along r - v, the
+        // eye's side; Snell's law at it, water's 1.333 to air's 1, out of the water where the eye is under it, as
+        // xgpu_spirv.c's water_refraction has it)
+        vec3 v = normalize(point - pass.camera[0].xyz);
+        vec3 n = r - v;
+        n = dot(n, n) > 1.0e-12 ? normalize(n) : -v;
+        bool below = dot(n, v) > 0.0;
+        n = below ? -n : n;
+        vec3 t = refract(v, n, below ? LT2_WATER_INDEX : 1.0 / LT2_WATER_INDEX);
+        if (dot(t, t) > 0.0)
+        {
+            t = normalize(t);
+            float width = float(own.rectangle.z - own.rectangle.x);
+            float wide = lt2_pixel_angle(width) * float(side) * length(point - pass.camera[0].xyz);
+            float met, t_hit;
+            lt2_reflect_alpha = 0.0;
+            vec3 radiance = lt2_reflect_ray_behind(point + t * lt2_ray_lift(wide), t, LT2_MASK_REFLECTIONS,
+                vec2(wide, lt2_pixel_angle(width) * float(side)), pass.lane[LT2_LANE_REFLECT].z, met, t_hit);
+            // (nothing under the water within the reach: dark, not the sky a reflection's miss is)
+            if (t_hit >= LT2_REFLECT_REACH)
+                radiance = vec3(0.0);
+            light = vec4(max(radiance, vec3(0.0)), 1.0);
+        }
+        else
+            light = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    for (int y = first.y; y < last.y; y++)
+        for (int x = first.x; x < last.x; x++)
+        {
+            uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+            bool water = !(words.x == 0u && words.y == 0u && words.z == 0u);
+            imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), water ? light : vec4(0.0));
+            // (taken: cleared for the next draw, where the stream asks, as the glass's)
+            if (water && own.block.y != 0)
+                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+        }
+}

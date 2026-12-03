@@ -11127,6 +11127,17 @@ at that pixel, and the pixel's own (the straight ray's) is read. At total
 internal reflection (the eye under the water, past the critical angle) no
 light crosses the surface: none (refract's 0), the reflection Halo adds
 the whole of it. */
+/* lt2 (HALO_LT2=1, read once): the water's refraction traced by lt2's
+reflections (water_refraction) */
+static int lt2_traced_refraction(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("HALO_LT2") && atoi(getenv("HALO_LT2")) > 0;
+	return on;
+}
+
 /* whether the screen at the point at (a pixel's place, a vec2) shows what is
 under the water's plane from the eye (water_refraction's test): its depth
 copy's surface there beyond the plane through p, normal plane, from the eye
@@ -11178,6 +11189,27 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 		rows[index] = uniform(m, U_EFFECT_UNPROJECT, 4 + index);
 	}
 	frag = load(m, m->t_v4, state->frag_coord);
+	/* port: lt2 (HALO_LT2=1): what lies under the water traced along the bent
+	ray (port/linux/vulkan/lt/lt2_reflect_refract.comp: the stream binds it
+	at texture 1 in the screen's place, linear radiance at the window's
+	pixels), read at the pixel itself and taken to Halo's gamma: the screen
+	as it was before the pass holds, with the light pass, every surface in
+	front of the water too, and a bend that landed on one (a ledge, the
+	weapon) froze the water there */
+	if (lt2_traced_refraction())
+	{
+		unsigned int sampled = load(m, sampled_type, state->refract_screen);
+
+		screen = op(m, OP_IMAGE, image_type, 1, &sampled);
+		size = op1(m, OP_CONVERT_S_TO_F, m->t_v2, image_size(m, screen, m->t_iv2));
+		operands[0] = sampled;
+		operands[1] = fdiv(m, 2, xy(m, frag), size);
+		operands[2] = IMAGE_OPERANDS_LOD;
+		operands[3] = zero;
+		texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
+		colour = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
+		return vec4_of(m, colour, one);
+	}
 	p = pixel_input(m, state, state->in_world_position, m->t_v3);
 	eye = xyz(m, uniform(m, U_EFFECT_EYE, 0));
 	/* Snell's law at the rippled surface */
