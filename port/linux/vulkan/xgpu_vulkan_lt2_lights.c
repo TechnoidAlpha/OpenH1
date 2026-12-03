@@ -23,6 +23,16 @@ use and the grid's entries that changed.
 The cube gels the lights name are put in the hit set's gel entries
 (xgpu_vulkan_rt_gels: set 1 binding 4), which the old pass's lt_table did.
 
+THE LIGHT IN THE AIR (lt/lt2_lights_air.comp): the light grid the
+transparents read (xgpu.h's XGPU_LT_GRID_*, the old pass's layout and
+binding: xgpu_vulkan_lt_grid_set), so that a lit effect (smoke, dust, steam)
+and a transparent the game lights by its model lighting take the scene's
+light where they are (the suns through their shadows, lane G's probes'
+still light, the changing lights near them) in place of the game's vertex
+light; the draws' code is xgpu_spirv.c's as the old pass had it. Made each
+frame after the lights; where it is not (no pipeline yet), none is bound and
+the draws keep the classic light. HALO_LT2_AIR=0 (checking): none made.
+
 HALO_LT2_LIGHTS_LOG=1 (checking): each second, the lights, the cells made, the
 cells past the cap and the longest list.
 */
@@ -42,13 +52,26 @@ _Static_assert(LT2_SHAPE_POINT == LT2_LIGHT_POINT && LT2_SHAPE_SPOT == LT2_LIGHT
 	LT2_SHAPE_PANEL == LT2_LIGHT_PANEL && LT2_SHAPE_SUN == LT2_LIGHT_SUN, "the shapes");
 _Static_assert(LT2_COOKIE_SIZE == XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE, "the cookie's size");
 _Static_assert(LT2_LIGHTS_MOST >= XGPU_DYNAMIC_LIGHTS_MAXIMUM, "a slot for every block row");
+_Static_assert(XGPU_LT_GRID_WIDTH == 160 && XGPU_LT_GRID_HEIGHT == 90 && XGPU_LT_GRID_DEPTH == 64,
+	"lt/lt2_lights_air.comp's AIR_*");
+
+/* the light in the air's image (its slot) and its kernel's own (lane F's
+two rows, which lt2_direct.glsl declares, then the output's corners) */
+#define LT2_AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1)
+#define LT2_AIR_KERNEL "lt2_lights_air.comp"
+struct lt2_air_own
+{
+	uint32_t tiles[4], lists[4];
+	int32_t corners[4];
+};
 
 static struct lt2_lights lt2_lights;
 
 static struct
 {
 	int made, log_read, log;
-	struct xgpu_vulkan_image *lights, *grid;
+	struct xgpu_vulkan_image *lights, *grid, *air;
+	int air_read, air_on, air_said;
 	struct xgpu_vulkan_lt2_light still[LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_MOST];
 	int still_count, cookie;
 	float said_at;
@@ -168,6 +191,47 @@ static struct xgpu_vulkan_image *lt2d_image(uint8_t format, uint32_t width, uint
 	return xgpu_vulkan_image_create(&description);
 }
 
+/* the light in the air (lt/lt2_lights_air.comp), bound for the draws as
+the light grid; none bound where it is not made */
+static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_air_own own;
+	uint32_t groups[3];
+	int written = LT2_AIR_IMAGE;
+
+	if (!lt2d.air_read)
+	{
+		const char *given = getenv("HALO_LT2_AIR");
+
+		lt2d.air_read = 1;
+		lt2d.air_on = !given || atoi(given) != 0;
+	}
+	if (!lt2d.air_on)
+		return;
+	lt2d.air = xgpu_vulkan_lt2_image(lt2d.air, XGPU_VULKAN_FORMAT_RGBA32F, 2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
+	if (!lt2d.air)
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return;
+	}
+	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air);
+	memset(&own, 0, sizeof(own));
+	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
+	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
+	groups[1] = (XGPU_LT_GRID_ROWS + 7) / 8;
+	groups[2] = 1;
+	if (!xgpu_vulkan_lt2_dispatch(frame, LT2_AIR_KERNEL, groups, &own, sizeof(own), &written, 1))
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return;
+	}
+	xgpu_vulkan_lt_grid_set(lt2d.air);
+	if (!lt2d.air_said)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells) lights the transparents",
+			XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH);
+	lt2d.air_said = 1;
+}
+
 void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_lights_region regions[LT2_REGIONS_MOST];
@@ -184,7 +248,10 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 		lt2_lights.all_dirty = 1;
 	}
 	if (!lt2d.lights || !lt2d.grid)
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
 		return;
+	}
 	if (lt2_lights.light_rows[1] > 0)
 		xgpu_vulkan_image_upload(lt2d.lights, 0, 0, 0, 0, 0, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.light_rows[1], 1,
 			lt2_lights.rows, LT2_LIGHT_TEXELS * 16, LT2_LIGHT_TEXELS * 16 * (uint32_t)lt2_lights.light_rows[1]);
@@ -199,6 +266,7 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 	frame->lights = lt2d.lights;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_LIGHTS, lt2d.lights);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_LIGHTS, lt2d.grid);
+	lt2d_air(frame);
 }
 
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights)
