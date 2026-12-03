@@ -14,6 +14,7 @@
 //   9  at the structure, the grid's light against the bake's (a 0.5 the same, 0 four times darker, 1 four brighter)
 //  10  at the structure, the shapes: 1 none in the window, 0.65 none reaching the tile, 0.35 some
 //  11  at the structure, the nearest shape's centre's distance over 8 world units; 12 the shapes' kinds read
+//  13  as 11, the boxes alone (a vehicle's boxes, or its occlusion field as its box)
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_MOVERS_DEBUG
