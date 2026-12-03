@@ -212,6 +212,12 @@ enum
 	LT2_IMAGE_FULL_SPECULAR_ALBEDO,
 	LT2_IMAGE_FULL_EMISSION,
 	LT2_IMAGE_LIGHT_LOW,
+	/* lane F: RGBA16F at the lighting's size, the changing lights' specular
+	highlight at the pixel (radiance toward the eye per unit of the material's
+	specular-pass albedo, the lights' E / pi times the shader's lobe, shadowed
+	as the diffuse); the frame lane scales it by the material's specular-pass
+	albedo and adds it to the light image's right half */
+	LT2_IMAGE_SHINE,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGES = 80
 };
