@@ -10,7 +10,9 @@
 //   w  HALO_LT2_REFLECT_DEBUG's view (checking; 0 none): LT2_REFLECT_DEBUG_*, each colour over the pixel's specular
 //      albedo's luminance, so that the compose's product with it shows the colour itself
 // The lane's buffer (LT2_BUFFER_OWN_REFLECT): words 0 to 2 the trace's indirect dispatch (x the groups, y and z 1),
-// word 3 the list's count, from word LT2_REFLECT_LIST the list: a pixel a word, x | y << 16.
+// word 3 the list's count; words 4 to 7 the same of the mirrors' list (LT2_REFLECT_MIRROR_HEADER: the pixels at the
+// output's resolution whose lobe is narrower than the lighting's pixel, xgpu_vulkan_lt2_reflect.c's mirrors); from
+// word LT2_REFLECT_LIST the list (its capacity the lane row's y), then the mirrors' list: a pixel a word, x | y << 16.
 // Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
 // LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky).
 //
@@ -28,7 +30,10 @@
 #ifndef LT2_REFLECT_GLSL
 #define LT2_REFLECT_GLSL
 
-#define LT2_REFLECT_LIST 4u
+#define LT2_REFLECT_LIST 8u
+#define LT2_REFLECT_MIRROR_HEADER 4u
+// (the mirrors' reflection at the output's resolution, RGBA16F: rgb as the reflect image's, a 1 where traced)
+#define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
@@ -590,7 +595,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
 
 // ---------- a pixel's reflection lobe
 
-// the pixel's reflection roughness (linear; GGX alpha its square), from what the surface is, as lt/material.glsl's
+// the pixel's reflection roughness (linear; GGX alpha its square; guide the pixel's guides' words), from what the surface is, as lt/material.glsl's
 // environment_roughness and model_roughness have it, not from the guides alone: the guides carry a roughness only where
 // a material has an ORM map (lt_e1_guides; 255 elsewhere, every stock map), which wins where it is there. Else the
 // vis's triangle's material: an environment shader a dynamic mirror 0; with a specular highlight (word 24 above 0)
@@ -599,9 +604,8 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
 // cube map's mirror lookup widened by that variance alone; a model's a mirror where it reflects (model_roughness); a
 // surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight.) The material table's
 // roughness for the material's shader in its place where it sets one (lt2_reflect_roughness, below)
-float lt2_reflect_roughness_derived(ivec2 pixel, Lt2Vis v)
+float lt2_reflect_roughness_derived(uvec4 guide, Lt2Vis v)
 {
-    uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
     uint byte = (guide.z >> 16) & 255u;
     if (byte != 255u)
         return float(byte) / 255.0;
@@ -625,9 +629,9 @@ float lt2_reflect_roughness_derived(ivec2 pixel, Lt2Vis v)
     return 1.0;
 }
 
-float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
+float lt2_reflect_roughness(uvec4 guide, Lt2Vis v)
 {
-    float derived = lt2_reflect_roughness_derived(pixel, v);
+    float derived = lt2_reflect_roughness_derived(guide, v);
     if (v.kind == LT2_VIS_KIND_NONE)
         return derived;
     return lt2_material_roughness(lt2_scale_material(v.mesh, v.triangle), derived);
