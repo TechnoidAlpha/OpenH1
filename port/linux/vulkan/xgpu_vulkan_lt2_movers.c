@@ -176,7 +176,8 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 	VkDescriptorBufferInfo block;
 	VkCommandBuffer commands;
 	VkBuffer state = xgpu_vulkan_buffer_handle(movers.state);
-	int c;
+	int c, have_block;
+	uint64_t serial;
 
 	if (movers.live && (frame->common->sky[0] || frame->seconds - movers.ready_at > LT2_MOVERS_SKY_WAIT ||
 		frame->seconds < movers.ready_at))
@@ -193,11 +194,19 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 		memcpy(&header[c * 4 + 3], &movers.grid.spacing[c], sizeof(float));
 	}
 
+	/* (the window's block as the draws read it this submission, put in the
+	upload ring first: making room in the ring may submit the commands
+	recorded so far, so it comes before this work's commands are taken, not
+	between their recording; and again where it did, so the block is in the
+	ring of the submission that copies it; zeros, no proxies, where there is
+	none) */
+	serial = xgpu_vulkan_serial();
+	have_block = xgpu_vulkan_world_ao_block(serial, &block) && block.buffer;
+	if (xgpu_vulkan_serial() != serial)
+		have_block = xgpu_vulkan_world_ao_block(xgpu_vulkan_serial(), &block) && block.buffer;
 	xgpu_vulkan_outside_kernel("lt2 movers upload");
 	commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
-	/* (the window's block as the draws read it this submission; zeros, no
-	proxies, where there is none) */
-	if (xgpu_vulkan_world_ao_block(xgpu_vulkan_serial(), &block) && block.buffer)
+	if (have_block)
 	{
 		VkBufferCopy copy;
 
