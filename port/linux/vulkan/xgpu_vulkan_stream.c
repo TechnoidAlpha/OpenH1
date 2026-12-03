@@ -60,6 +60,7 @@ its swapchain.
 #include "xgpu_vulkan_contact_shadows.h"
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_lt2_effects.h"
+#include "xgpu_vulkan_lt2_lights_grid.h"
 #include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
@@ -8379,6 +8380,8 @@ static void stream_lt_effects(void *context, const struct xgpu_stream_lt_effects
 {
 	(void)context;
 	xgpu_vulkan_lt2_effects_capture(record, host_pointer(record->data));
+	/* (lane D's air grid: the cells lit effects can reach, the next frame's) */
+	xgpu_vulkan_lt2_lights_effects(host_pointer(record->data), record->count);
 }
 
 static void stream_present(void *context, uint32_t back_buffer)
@@ -8395,6 +8398,7 @@ static void stream_frame_end(void *context)
 	(void)context;
 	/* (lt2's effects: this frame's are the next one's) */
 	xgpu_vulkan_lt2_effects_frame_end();
+	xgpu_vulkan_lt2_lights_effects_end();
 	material.walk_depth = 0;
 	decal_run_end();
 	world_make_some();
