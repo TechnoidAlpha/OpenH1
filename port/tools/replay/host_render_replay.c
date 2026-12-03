@@ -65,6 +65,10 @@ uintptr_t host_guest_base;
 void (*host_memory_remapped)(uint32_t address, uint32_t size);
 /* (debug.pass_times: off) */
 int host_pass_times;
+/* (debug.kernel_times, xgpu_vulkan.c's: HALO_KERNEL_TIMES, the replay
+having no config.toml; the replay's own frames timed by kernel as the
+game's are) */
+int host_kernel_times;
 int host_render_replay_verbose;
 
 void host_logf(int priority, const char *format, ...)
@@ -5898,6 +5902,8 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	double started;
 
 	platform = given;
+	if (getenv("HALO_KERNEL_TIMES") && *getenv("HALO_KERNEL_TIMES"))
+		host_kernel_times = atoi(getenv("HALO_KERNEL_TIMES"));
 	if (argc == 4 && !strcmp(argv[1], "--compare"))
 		return compare(argv[2], argv[3]);
 	play.loops = 1;
