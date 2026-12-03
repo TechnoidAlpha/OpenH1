@@ -9,6 +9,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt.h"
 #include "host.h"
 
@@ -903,6 +904,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	frame.delta = (float)(now - before);
 	before = now;
 	frame.cut = cut;
+	/* (the exposure snaps on a cut, not adapting across it) */
+	if (cut)
+		xgpu_vulkan_exposure_cut();
 	if (xgpu_vulkan_stream_material_targets(materials))
 		memcpy(frame.materials, materials, sizeof(materials));
 

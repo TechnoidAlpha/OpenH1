@@ -46,6 +46,7 @@ read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_indirect.h"
 #include "xgpu_vulkan_lt_lights.h"
@@ -4127,6 +4128,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	start = light != lt.had_light || !lt.previous_valid || pass->history[0] == 0.0f;
 	/* (a cut: DLSS Ray Reconstruction's history begun again) */
 	cut = !lt.previous_valid || pass->history[0] == 0.0f;
+	if (cut)
+		xgpu_vulkan_exposure_cut();
 	if (light && lt.had_light)
 	{
 		float dx = params.lamp[0] - lt.last_lamp[0], dy = params.lamp[1] - lt.last_lamp[1];
