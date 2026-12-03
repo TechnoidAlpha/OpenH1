@@ -54,8 +54,21 @@
 #define LT2_REFLECT_DEBUG_ALBEDO 6u
 // (the specular albedo's luminance times 10, grey, at every pixel)
 #define LT2_REFLECT_DEBUG_SPECULAR 7u
+// (the material's reflection scale, a heat map: lt2_reflect_scale.glsl; dark blue below 1, blue 1, then green, yellow,
+// red at 64 and past it)
+#define LT2_REFLECT_DEBUG_SCALE 8u
 // (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
 vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
+
+// a scale as a heat colour (LT2_REFLECT_DEBUG_SCALE)
+vec3 lt2_reflect_heat(float s)
+{
+    if (s < 1.0)
+        return vec3(0.0, 0.0, 0.25 + 0.5 * clamp(s, 0.0, 1.0));
+    float t = clamp(log2(s) / 6.0, 0.0, 1.0);
+    return t < 0.5 ? mix(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), t * 2.0) :
+        mix(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), t * 2.0 - 1.0);
+}
 
 // a debug colour as the compose shows it through the specular albedo
 vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
@@ -124,6 +137,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 }
 
 #include "material.glsl"
+#include "lt2_reflect_scale.glsl"
 
 // ---------- the pixel's cone and the rays' start (lt/e1.frag's pixel_angle, pixel_wide, ray_lift)
 

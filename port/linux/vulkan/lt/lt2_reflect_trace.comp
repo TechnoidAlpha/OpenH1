@@ -73,7 +73,13 @@ void main()
     uint mask = lt2_first_person(owner) ? LT2_MASK_AO : LT2_MASK_REFLECTIONS;
     uint flags = pass.lane[LT2_LANE_REFLECT].z;
     float met;
-    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * weight;
+    // (the material's reflection scale, lt2_reflect_scale.glsl: classic's cube map's brightness over what the trace sees
+    // on this level; the pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is
+    // its specular passes', not the cube map's)
+    Lt2Vis seen = lt2_vis_read(pixel);
+    float scale = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() :
+        lt2_reflect_scale(lt2_scale_material(seen.mesh, seen.triangle));
+    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * (weight * scale);
 
     // (the narrow suns' shine at the pixel, by their visibility here: the direct image's a)
     if ((flags & LT2_REFLECT_SHINE) != 0u)
@@ -93,6 +99,12 @@ void main()
     if (any(isnan(radiance)) || any(isinf(radiance)))
         radiance = vec3(0.0);
     uint debug = pass.lane[LT2_LANE_REFLECT].w;
+    if (debug == LT2_REFLECT_DEBUG_SCALE)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(lt2_reflect_heat(scale),
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
     if (debug >= LT2_REFLECT_DEBUG_RAW && debug <= LT2_REFLECT_DEBUG_ALBEDO)
     {
         vec3 shown = debug == LT2_REFLECT_DEBUG_RAW ? radiance : debug == LT2_REFLECT_DEBUG_HITS ? lt2_reflect_kind :
