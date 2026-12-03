@@ -81,6 +81,10 @@ static struct
 	struct xgpu_vulkan_image *low[5], *light_low;
 	struct xgpu_vulkan_buffer *frame_buffer;
 	unsigned long frames;
+	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
+	(so DLSS's history settles), in views[]' order from none; 0 off */
+	unsigned cycle_hold;
+	unsigned long cycle_frames;
 } lt2;
 
 static void lt2_cache_forget(void);
@@ -108,9 +112,12 @@ int xgpu_vulkan_lt2_on(void)
 		for (k = 0; view && k < (int)(sizeof(views) / sizeof(views[0])); k++)
 			if (!strcmp(view, views[k]))
 				lt2.view = k;
+		/* (cycle[:<frames held>]: the checkpoints' pictures of every view from one run) */
+		if (view && !strncmp(view, "cycle", 5))
+			lt2.cycle_hold = view[5] == ':' && atoi(view + 6) > 0 ? (unsigned)atoi(view + 6) : 32u;
 		if (lt2.on)
-			host_logf(HOST_LOG_INFO, "vulkan: lt2: the new lighting pipeline (HALO_LT2=1)%s%s", lt2.view ? ", view " : "",
-				lt2.view ? views[lt2.view] : "");
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: the new lighting pipeline (HALO_LT2=1)%s%s%s", lt2.view ? ", view " : "",
+				lt2.view ? views[lt2.view] : "", lt2.cycle_hold ? ", every view in turn" : "");
 	}
 	return lt2.on;
 }
@@ -118,6 +125,8 @@ int xgpu_vulkan_lt2_on(void)
 int xgpu_vulkan_lt2_view(void)
 {
 	(void)xgpu_vulkan_lt2_on();
+	if (lt2.cycle_hold)
+		return (int)((lt2.cycle_frames / lt2.cycle_hold) % (LT2_VIEW_LIGHTS + 1));
 	return lt2.view;
 }
 
@@ -1050,6 +1059,13 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (its kernels' times under one owner: "LT2 lt2_x.comp") */
 	xgpu_vulkan_pass_owner("LT2");
 	drawn = lt2_draw(inputs, pass, cells, block);
+	if (lt2.cycle_hold)
+	{
+		if (lt2.cycle_frames % lt2.cycle_hold == 0)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: view %d from lt2's frame %lu", xgpu_vulkan_lt2_view(),
+				lt2.cycle_frames);
+		lt2.cycle_frames++;
+	}
 
 	/* (the frame's piece of outside work ended: the draws after it wait for
 	it, its full barrier) */
