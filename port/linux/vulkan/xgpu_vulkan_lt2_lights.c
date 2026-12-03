@@ -80,7 +80,15 @@ effect may move in a frame (world units, and a share of its box's size) */
 struct lt2_air_own
 {
 	uint32_t tiles[4], lists[4];
+	/* x the frame's number (1 on; 0 none: no history), the sun's history's
+	stamp (lt/lt2_lights_air.comp's own.air) */
+	uint32_t air[4];
 };
+/* the first sun's visibility's history (lt/lt2_lights_air.comp's
+AIR_SUN_NOW, _BEFORE): this frame's written, the frame before's read, the
+two images in turn */
+#define LT2_AIR_SUN_NOW (LT2_IMAGE_OWN_LIGHTS + 3)
+#define LT2_AIR_SUN_BEFORE (LT2_IMAGE_OWN_LIGHTS + 4)
 struct lt2_air_mark_own
 {
 	float plane[4], atmospheric[4], planar[4], screen[4], mode[4];
@@ -92,7 +100,8 @@ static struct lt2_lights lt2_lights;
 static struct
 {
 	int made, log_read, log;
-	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects;
+	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects, *air_sun[2];
+	uint32_t air_frames;
 	struct xgpu_vulkan_buffer *air_buffer;
 	int air_read, air_on, air_said;
 	/* the effect groups' boxes: the frame's being given, and the frame
@@ -402,6 +411,25 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air);
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_RECTS, lt2d.air_rects);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, lt2d.air_buffer);
+	/* (the sun's history: the two images in turn, the one written the
+	frame before read now; none, the kernel keeps none) */
+	{
+		int now;
+
+		if (++lt2d.air_frames == 0)
+			lt2d.air_frames = 1;
+		now = (int)(lt2d.air_frames & 1u);
+
+		lt2d.air_sun[now] = xgpu_vulkan_lt2_image(lt2d.air_sun[now], XGPU_VULKAN_FORMAT_RGBA16F, XGPU_LT_GRID_WIDTH,
+			XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH);
+		lt2d.air_sun[now ^ 1] = xgpu_vulkan_lt2_image(lt2d.air_sun[now ^ 1], XGPU_VULKAN_FORMAT_RGBA16F,
+			XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH);
+		if (lt2d.air_sun[0] && lt2d.air_sun[1])
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_NOW, lt2d.air_sun[now]);
+			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_BEFORE, lt2d.air_sun[now ^ 1]);
+		}
+	}
 
 	/* (what is read: the effects' rectangles, the fog lane V draws) */
 	memset(&mark, 0, sizeof(mark));
@@ -438,8 +466,13 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		return;
 	}
 	memset(&own, 0, sizeof(own));
+	/* (the frame's number, from 1: the stamp a cell's history was written
+	with; 0 without the history's images) */
+	if (lt2d.air_sun[0] && lt2d.air_sun[1])
+		own.air[0] = lt2d.air_frames;
+	written[1] = LT2_AIR_SUN_NOW;
 	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
-		1))
+		2))
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;
