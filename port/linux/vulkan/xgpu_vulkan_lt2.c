@@ -67,7 +67,7 @@ static struct
 	{
 		uint64_t key, used;
 		VkDescriptorSet set;
-	} cache[LT2_CACHE];
+	} kept[LT2_CACHE];
 	/* the frame's dispatches in one piece of outside work (lt2_section): its
 	commands, the images it named, its submission */
 	VkCommandBuffer section;
@@ -421,7 +421,7 @@ static void lt2_cache_forget(void)
 	int k;
 
 	for (k = 0; k < LT2_CACHE; k++)
-		lt2.cache[k].key = 0;
+		lt2.kept[k].key = 0;
 }
 
 static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet set, VkAccelerationStructureKHR structure);
@@ -440,41 +440,41 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 		return VK_NULL_HANDLE;
 	key = lt2_key(internal, structure);
 	for (k = 0; k < LT2_CACHE; k++)
-		if (lt2.cache[k].key == key && lt2.cache[k].set)
+		if (lt2.kept[k].key == key && lt2.kept[k].set)
 		{
-			lt2.cache[k].used = xgpu_vulkan_serial();
-			return lt2.cache[k].set;
+			lt2.kept[k].used = xgpu_vulkan_serial();
+			return lt2.kept[k].set;
 		}
 	/* (room: an empty entry, else the least recently used the GPU is done
 	with, its set freed) */
 	for (k = 0; k < LT2_CACHE && victim < 0; k++)
-		if (!lt2.cache[k].set)
+		if (!lt2.kept[k].set)
 			victim = k;
 	for (k = 0; k < LT2_CACHE && victim < 0; k++)
-		if (lt2.cache[k].used <= completed && (victim < 0 || lt2.cache[k].used < lt2.cache[victim].used ||
-			!lt2.cache[k].key))
+		if (lt2.kept[k].used <= completed && (victim < 0 || lt2.kept[k].used < lt2.kept[victim].used ||
+			!lt2.kept[k].key))
 			victim = k;
 	if (victim >= 0)
 	{
 		VkDescriptorSetAllocateInfo allocate;
 
-		if (lt2.cache[victim].set)
-			lt2.vkFreeDescriptorSets(lt2.device, lt2.cache_pool, 1, &lt2.cache[victim].set);
-		lt2.cache[victim].set = VK_NULL_HANDLE;
-		lt2.cache[victim].key = 0;
+		if (lt2.kept[victim].set)
+			lt2.vkFreeDescriptorSets(lt2.device, lt2.cache_pool, 1, &lt2.kept[victim].set);
+		lt2.kept[victim].set = VK_NULL_HANDLE;
+		lt2.kept[victim].key = 0;
 		memset(&allocate, 0, sizeof(allocate));
 		allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 		allocate.descriptorPool = lt2.cache_pool;
 		allocate.descriptorSetCount = 1;
 		allocate.pSetLayouts = &lt2.layout;
-		if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &lt2.cache[victim].set) == VK_SUCCESS)
+		if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &lt2.kept[victim].set) == VK_SUCCESS)
 		{
-			lt2_set_write(frame, lt2.cache[victim].set, structure);
-			lt2.cache[victim].key = key;
-			lt2.cache[victim].used = xgpu_vulkan_serial();
-			return lt2.cache[victim].set;
+			lt2_set_write(frame, lt2.kept[victim].set, structure);
+			lt2.kept[victim].key = key;
+			lt2.kept[victim].used = xgpu_vulkan_serial();
+			return lt2.kept[victim].set;
 		}
-		lt2.cache[victim].set = VK_NULL_HANDLE;
+		lt2.kept[victim].set = VK_NULL_HANDLE;
 	}
 	return lt2_set_once(frame, structure);
 }
