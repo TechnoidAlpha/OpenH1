@@ -3829,8 +3829,8 @@ static const struct config_setting config_settings[] =
 		"the ray-traced scene's builds, each setting's work) and log, every 30\n"
 		"timed frames, each one's milliseconds and count a frame and their total\n"
 		"against the frame's GPU time (tools/kernel_times.py reads them); 0\n"
-		"never. The Vulkan builds, from the environment variable alone for now\n"
-		"(port/linux/vulkan/xgpu_vulkan.c's kt_create)." },
+		"never. The Vulkan builds; read by the host from the file\n"
+		"(port/android/host/host_common.c)." },
 	{ "debug.memory_watch", _config_boolean, "true", "HALO_MEMORY_WATCH", _environment_value, _platform_android | _platform_guest,
 		"Notice the game's writes to cached textures and vertices by page\n"
 		"protection; false compares page contents once a frame instead, which is\n"
