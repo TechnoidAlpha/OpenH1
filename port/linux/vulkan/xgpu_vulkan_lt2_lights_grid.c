@@ -250,7 +250,7 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, u
 	lt2_set(t[0], light->emitter[0], light->emitter[1], light->emitter[2], light->range > 0.0f ? light->range : 0.0f);
 	lt2_set(t[1], light->power[0], light->power[1], light->power[2], shape == LT2_SHAPE_SPOT ? light->cone_outer : -1.0f);
 	lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)shape);
-	lt2_set(t[3], light->emitter_radius, shape == LT2_SHAPE_SPOT ? light->cone_inner : -1.0f, gel_width, gel_code);
+	lt2_set(t[3], light->emitter_radius, gel_code, gel_width, shape == LT2_SHAPE_SPOT ? light->cone_inner : -1.0f);
 	lt2_set(t[4], light->up[0], light->up[1], light->up[2], lt2_bits_float(lt2_flags(light) | extra));
 	lt2_set(t[5], light->left[0], light->left[1], light->left[2],
 		(light->flags & (XGPU_LT_LIGHT_PROJECTILE | XGPU_LT_LIGHT_NOT_OWN_OBJECT)) &&
@@ -281,8 +281,8 @@ static void lt2_from_block(const float position[4], const float color[4], const 
 	lt2_set(t[0], position[0], position[1], position[2], reach);
 	lt2_set(t[1], color[0], color[1], color[2], shape == LT2_SHAPE_SPOT ? -color[3] / scale : -1.0f);
 	lt2_set(t[2], cone[0], cone[1], cone[2], (float)shape);
-	lt2_set(t[3], shape == LT2_SHAPE_PANEL && color[3] > 0.0f ? sqrtf(color[3]) : disk,
-		shape == LT2_SHAPE_SPOT ? -color[3] / scale + 1.0f / scale : -1.0f, 0.0f, 0.0f);
+	lt2_set(t[3], shape == LT2_SHAPE_PANEL && color[3] > 0.0f ? sqrtf(color[3]) : disk, 0.0f, 0.0f,
+		shape == LT2_SHAPE_SPOT ? -color[3] / scale + 1.0f / scale : -1.0f);
 	lt2_set(t[4], ly * cone[2] - lz * cone[1], lz * cone[0] - lx * cone[2], lx * cone[1] - ly * cone[0],
 		lt2_bits_float(LT2_LIGHT_BLOCK_ONLY));
 	lt2_set(t[5], lx, ly, lz, 0.0f);
@@ -367,15 +367,21 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 		return 0;
 	cell_radius = 0.5f * sqrtf(3.0f) * (LT2_CELL + 2.0f * LT2_CELL_MARGIN);
 	/* (a spot's cone, a panel's front, from its emitter's middle, the cell's
-	sphere grown by the emitter's disk; a gel's pyramid from its origin) */
+	sphere grown by the emitter's disk; a gel's pyramid from its origin. A
+	flashlight's cone from its gel's origin too: the view's flashlight lights
+	the weapon in hand from behind the eye, lt2_lights.glsl's
+	lt2_light_centre, and the weapon is partly behind its lamp) */
 	if (shape == LT2_SHAPE_SPOT || shape == LT2_SHAPE_PANEL)
 	{
 		float cosine = shape == LT2_SHAPE_SPOT && t[1][3] > 0.0f ? t[1][3] : 0.0f;
+		uint32_t flags;
 
-		if (!lt2_sphere_cone(middle, cell_radius + t[3][0], t[0], t[2], cosine))
+		memcpy(&flags, &t[4][3], sizeof(flags));
+		if (!lt2_sphere_cone(middle, cell_radius + t[3][0], t[0], t[2], cosine) &&
+			!((flags & LT2_LIGHT_FLASHLIGHT) && lt2_sphere_cone(middle, cell_radius, t[6], t[2], cosine)))
 			return 0;
 	}
-	if (t[3][2] > 0.0f && t[3][3] != 0.0f &&
+	if (t[3][2] > 0.0f && t[3][1] != 0.0f &&
 		!lt2_sphere_cone(middle, cell_radius, t[6], t[2], 1.0f / sqrtf(1.0f + 2.0f * t[3][2] * t[3][2])))
 		return 0;
 	if (floor2 < 0.01f)
@@ -654,9 +660,9 @@ static void lt2_suns(struct lt2_lights *lights, const struct lt2_lights_input *i
 			lt2_sky_stand_in(light))
 			continue;
 		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2], 0.0f);
-		lt2_set(t[1], light->power[0], light->power[1], light->power[2], -1.0f);
+		lt2_set(t[1], light->power[0], light->power[1], light->power[2], cosf(0.5f * light->angular_diameter));
 		lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)LT2_SHAPE_SUN);
-		lt2_set(t[3], light->angular_diameter, -1.0f, 0.0f, 0.0f);
+		lt2_set(t[3], light->angular_diameter, 0.0f, 0.0f, -1.0f);
 		lt2_set(t[4], light->up[0], light->up[1], light->up[2], lt2_bits_float(lt2_flags(light) | LT2_LIGHT_STILL));
 		lt2_set(t[5], light->left[0], light->left[1], light->left[2], 0.0f);
 		lt2_set(t[7], 0.0f, (float)((light->id[0] ^ light->id[1] * 0x9e3779b9u) & 0xFFFFFu), 0.0f, 0.0f);
@@ -819,7 +825,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	/* (the still lights' gels named, so that their entries are kept) */
 	for (index = 0; index < lights->still_count; index++)
 	{
-		float code = lights->rows[LT2_LIGHT_ROW_STILL + index][3][3];
+		float code = lights->rows[LT2_LIGHT_ROW_STILL + index][3][1];
 
 		if (code > 0.0f && code <= 8.0f)
 			lights->gel_named[(int)code - 1] = lights->gel_frame;

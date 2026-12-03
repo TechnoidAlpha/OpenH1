@@ -28,11 +28,11 @@
 struct Lt2Light
 {
     vec4 position;   // xyz the emitter's middle; w the range (0 none: no window). A sun: xyz its direction toward it, w 0
-    vec4 colour;     // linear rgb power; w the cone's outer cosine (-1 none)
+    vec4 colour;     // linear rgb power; w the cone's outer cosine (-1 none; a sun: its disk's half angle's cosine)
     vec4 axis;       // a spot's or panel's axis (forward; a sun's direction); w the shape (LT2_LIGHT_*)
-    vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians), y the cone's inner cosine (-1 none),
-                     // z the gel's half width (tan), w the gel: 0 none, -1 the flashlight's cookie, k > 0 the hit set's
-                     // gel cube k - 1
+    vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians), y the gel: 0 none, -1 the
+                     // flashlight's cookie, k > 0 the hit set's gel cube k - 1, z the gel's half width (tan), w the
+                     // cone's inner cosine (-1 none; a hard edge where it is no more than the outer)
 };
 #define LT2_LIGHT_POINT 0
 #define LT2_LIGHT_SPOT 1
@@ -75,6 +75,12 @@ struct Lt2LightMore
 layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[8];
 #endif
 
+// what this file gives beyond the contract's stub (lane F tests them)
+#define LT2_LIGHTS_GEL
+#define LT2_LIGHTS_OWNERS
+#define LT2_LIGHTS_ID
+#define LT2_LIGHTS_IRRADIANCE
+
 // ---------- the rows
 
 Lt2Light lt2_light_record(uint row)
@@ -104,6 +110,25 @@ Lt2LightMore lt2_light_more(uint row)
     return m;
 }
 
+// a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map, lt/e1.frag's concentric)
+vec2 lt2_lights_concentric(vec2 xi)
+{
+    vec2 o = xi * 2.0 - 1.0;
+    if (o.x == 0.0 && o.y == 0.0)
+        return vec2(0.0);
+    float r, theta;
+    if (abs(o.x) > abs(o.y))
+    {
+        r = o.x;
+        theta = 0.78539816 * (o.y / o.x);
+    }
+    else
+    {
+        r = o.y;
+        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
+    }
+    return r * vec2(cos(theta), sin(theta));
+}
 
 // ---------- the suns
 
@@ -124,7 +149,7 @@ vec3 lt2_sun_direction(int index, vec2 xi)
 {
     Lt2Light s = lt2_sun(index);
     Lt2LightMore m = lt2_light_more(uint(index));
-    vec2 disk = lt2_concentric(xi);
+    vec2 disk = lt2_lights_concentric(xi);
     float half_cos = cos(0.5 * s.extent.x), r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos);
     float sine = sqrt(max(1.0 - c * c, 0.0));
     vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
@@ -179,7 +204,7 @@ uint lt2_still_row(uint index)
 // ---------- a light's light at a point (the old pass's: lt/di.glsl's di_light, lt/e1.frag's helpers)
 
 // the range window: (1 - (d / range)^4)^2; 1 where the light has no range
-float lt2_range_window(float d, float range)
+float lt2_lights_window(float d, float range)
 {
     if (range <= 0.0)
         return 1.0;
@@ -188,7 +213,7 @@ float lt2_range_window(float d, float range)
 }
 
 // a spot's cone at the emitter's cosine e (inner, outer: -1 none)
-float lt2_cone_ramp(float e, float inner, float outer)
+float lt2_lights_cone_ramp(float e, float inner, float outer)
 {
     if (outer <= -1.0)
         return 1.0;
@@ -198,7 +223,7 @@ float lt2_cone_ramp(float e, float inner, float outer)
 }
 
 // the flashlight's cookie (the gel's brightness, gamma), bilinear, at a, b in -1 to 1 (each axis warped, xgpu.h)
-float lt2_cookie_byte(int x, int y)
+float lt2_lights_cookie_byte(int x, int y)
 {
     int k = y * LT2_COOKIE_SIZE + x, t = k >> 4;
     uvec4 words = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(t & (LT2_GRID_WIDTH - 1),
@@ -206,7 +231,7 @@ float lt2_cookie_byte(int x, int y)
     return float((words[(k >> 2) & 3] >> uint((k & 3) * 8)) & 255u) / 255.0;
 }
 
-float lt2_cookie(float a, float b)
+float lt2_lights_cookie(float a, float b)
 {
     if (pass.lane[LT2_LANE_LIGHTS].w == 0u)
         return 1.0;
@@ -214,18 +239,18 @@ float lt2_cookie(float a, float b)
     vec2 f = floor(xy), t = xy - f;
     ivec2 i0 = clamp(ivec2(f), ivec2(0), ivec2(LT2_COOKIE_SIZE - 1));
     ivec2 i1 = clamp(ivec2(f) + 1, ivec2(0), ivec2(LT2_COOKIE_SIZE - 1));
-    return mix(mix(lt2_cookie_byte(i0.x, i0.y), lt2_cookie_byte(i1.x, i0.y), t.x),
-        mix(lt2_cookie_byte(i0.x, i1.y), lt2_cookie_byte(i1.x, i1.y), t.x), t.y);
+    return mix(mix(lt2_lights_cookie_byte(i0.x, i0.y), lt2_lights_cookie_byte(i1.x, i0.y), t.x),
+        mix(lt2_lights_cookie_byte(i0.x, i1.y), lt2_lights_cookie_byte(i1.x, i1.y), t.x), t.y);
 }
 
 // the light's gel at p (linear: the old pass's pow(gel, 2.2)): 1 none; the cookie's from the gel's origin (0 outside
 // its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube)
 vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
 {
-    if (l.extent.w == 0.0)
+    if (l.extent.y == 0.0)
         return vec3(1.0);
     vec3 f = l.axis.xyz;
-    if (l.extent.w < 0.0)
+    if (l.extent.y < 0.0)
     {
         vec3 v = p - m.gel_origin;
         float z = dot(v, f);
@@ -234,10 +259,10 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
         float a = dot(v, m.left) / (z * l.extent.z), b = dot(v, m.up) / (z * l.extent.z);
         if (abs(a) >= 1.0 || abs(b) >= 1.0)
             return vec3(0.0);
-        return vec3(pow(max(lt2_cookie(a, b), 0.0), 2.2));
+        return vec3(pow(max(lt2_lights_cookie(a, b), 0.0), 2.2));
     }
     vec3 v = p - l.position.xyz;
-    vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.w) - 1)], vec3(dot(v, f), dot(v, m.left),
+    vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
         dot(v, m.up)), 0.0).rgb;
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
@@ -255,7 +280,7 @@ vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
 // a spot's and a panel's face their axis (the old pass's)
 vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 {
-    vec2 disk = lt2_concentric(xi) * l.extent.x;
+    vec2 disk = lt2_lights_concentric(xi) * l.extent.x;
     if (int(l.axis.w) == LT2_LIGHT_POINT)
     {
         vec3 w = normalize(p - centre);
@@ -273,7 +298,7 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     vec3 to = q - p;
     float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
     vec3 dir = to / d;
-    float window = lt2_range_window(d, l.position.w);
+    float window = lt2_lights_window(d, l.position.w);
     if (dot(n, dir) <= 0.0 || window <= 0.0)
         return vec3(0.0);
     int shape = int(l.axis.w);
@@ -282,7 +307,7 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = lt2_cone_ramp(e, l.extent.y, l.colour.w) * e / max(d2, r2);
+        profile = lt2_lights_cone_ramp(e, l.extent.w, l.colour.w) * e / max(d2, r2);
     }
     else if (shape == LT2_LIGHT_PANEL)
     {
@@ -296,6 +321,62 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     if (lit <= 0.0)
         return vec3(0.0);
     return l.colour.rgb * lit * lt2_light_gel(l, m, p);
+}
+
+// the light at p from its emitter's middle, unshadowed, as E / pi, the one definition every lane lights by (lane C's
+// bake, lane G's probes, lane F's direct light): lt2_light_unshadowed's with n the normal both ways, no gel (a record
+// alone has not its frame: the row's form below has). A sun: colour x max(dot(n, axis), 0) (its colour is already
+// E / pi at normal incidence: not divided by pi again)
+vec3 lt2_light_irradiance(Lt2Light light, vec3 p, vec3 n)
+{
+    if (int(light.axis.w) == LT2_LIGHT_SUN)
+        return light.colour.rgb * max(dot(n, light.axis.xyz), 0.0);
+    Lt2LightMore none;
+    none.up = vec3(0.0);
+    none.flags = 0u;
+    none.left = vec3(0.0);
+    none.unlit = 0u;
+    none.gel_origin = light.position.xyz;
+    none.owner = 0u;
+    none.carrier = 0u;
+    none.id = 0u;
+    light.extent.y = 0.0;
+    return lt2_light_unshadowed(light, none, light.position.xyz, p, n, n);
+}
+
+// the same of a row of the lights' image (a changing light's, lt2_light_row; a still one's, lt2_still_row; a sun's,
+// its index), its gel with it
+vec3 lt2_light_irradiance(uint row, vec3 p, vec3 n)
+{
+    Lt2Light light = lt2_light_record(row);
+    if (int(light.axis.w) == LT2_LIGHT_SUN)
+        return lt2_light_irradiance(light, p, n);
+    return lt2_light_unshadowed(light, lt2_light_more(row), light.position.xyz, p, n, n);
+}
+
+// ---------- by the list's index (lt2_lights_at's range), lane F's
+
+// the light's gel at p, linear (1 none)
+vec3 lt2_light_gel(uint index, vec3 p)
+{
+    uint row = lt2_light_row(index);
+    return lt2_light_gel(lt2_light_record(row), lt2_light_more(row), p);
+}
+
+// x its owner (the flashlight's wearer: its top parent), y its carrier (the part it is on), z the instance it leaves
+// unlit (a projectile's own body): the scene's instances' custom indices (the owner, world_rt_owner's), 0xffffffff
+// none
+uvec3 lt2_light_owners(uint index)
+{
+    Lt2LightMore m = lt2_light_more(lt2_light_row(index));
+    uvec3 owners = uvec3(m.owner, m.carrier, m.unlit);
+    return mix(owners, uvec3(0xffffffffu), equal(owners, uvec3(0u)));
+}
+
+// its identity, the same in every cell's list and from frame to frame while it is listed: its slot
+uint lt2_light_id(uint index)
+{
+    return lt2_light_row(index) - LT2_LIGHT_ROW_CHANGING;
 }
 
 #endif
