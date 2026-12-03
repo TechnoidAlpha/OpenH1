@@ -394,6 +394,10 @@ enum
 	(xgpu_backend_visibility_rays) in place of BEGIN, the test's draws and
 	END */
 	XGPU_STREAM_VISIBILITY_RAYS,
+	/* lt2's effects (HALO_LT2=1, the ray-traced lighting on): an effect
+	group's geometry in the world, before its draw, whose texture is that
+	draw's stage 0 (xgpu_backend_lt_effects) */
+	XGPU_STREAM_LT_EFFECTS,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -1484,6 +1488,67 @@ struct xgpu_stream_visibility_rays
 	float eye[3], corner[3], across[3], down[3];
 };
 
+/* LT_EFFECTS: lt2's effects in reflections (xgpu_vulkan_lt2.h's lane I,
+port/linux/src/lt2_effects_capture.c). One effect group of the game's
+(rasterizer_xbox_transparent_geometry.c: a particle system's or a weapon's
+sprites, a contrail, lightning: a shader_effect's dynamic geometry), sent
+just before the group's draw, whose stage 0 is the group's bitmap: count
+quads (struct xgpu_lt_effect, at most XGPU_STREAM_LT_EFFECTS_MOST) at
+data, in the world's units; and the eye of the window it is drawn in. Read
+by the renderer alone; nothing of the game's state is in it. */
+#define XGPU_STREAM_LT_EFFECTS_MOST 4096u
+/* a quad (64 bytes, 16 words, as lt/lt2_effects.glsl reads it): its middle,
+its half axes along (s, -1 to 1) and across (t, -1 to 1: across at s is
+across x (1 + taper x s), a ribbon's segment widening along it), its map's
+coordinates at the middle and their change along s and t (half floats:
+uv = middle + s along + t across), its colour at s -1 and s 1 (RGBA8, the
+vertices' D3DCOLOR as drawn: red in bits 16 to 23, alpha 24 to 31), and
+its kind and the group's draw (XGPU_LT_EFFECT_*; bits 16 on the
+renderer's: its texture's tile) */
+struct xgpu_lt_effect
+{
+	float middle[3];
+	uint32_t flags;
+	float along[3];
+	float taper;
+	float across[3];
+	uint32_t uv_middle, uv_along, uv_across;
+	uint32_t colour[2];
+};
+/* the kind (flags' low 2 bits): how the quad turns for a ray from
+elsewhere than the eye it was made for (its orientation as the game makes
+it, each a function of that eye): FACING, a sprite parallel to the view's
+plane (or facing the eye), turned as a whole as the line of sight to its
+middle turns; AXIAL, a sprite or ribbon turned about its along axis toward
+the eye, turned about that axis as the line of sight does; FIXED, one
+whose orientation is its own (a sprite perpendicular to its direction, a
+flat ribbon) */
+#define XGPU_LT_EFFECT_FACING 0u
+#define XGPU_LT_EFFECT_AXIAL 1u
+#define XGPU_LT_EFFECT_FIXED 2u
+/* the group's framebuffer blend function (bits 2 to 4:
+_framebuffer_blend_function_*, 0 alpha blend .. 7 alpha multiply add) */
+#define XGPU_LT_EFFECT_BLEND_SHIFT 2u
+/* the game leaves its colour for the light to multiply (a particle that is
+not self-illuminated: _rasterizer_geometry_lit_bit) */
+#define XGPU_LT_EFFECT_LIT (1u << 5)
+/* the map's u, v clamped (else wrapped: the shader's primary map flags) */
+#define XGPU_LT_EFFECT_CLAMP_U (1u << 6)
+#define XGPU_LT_EFFECT_CLAMP_V (1u << 7)
+/* the first-person weapon's (a muzzle flash in the viewer's hand) */
+#define XGPU_LT_EFFECT_FIRST_PERSON (1u << 8)
+#define XGPU_LT_EFFECT_TILE_SHIFT 16u
+struct xgpu_stream_lt_effects
+{
+	uint32_t header;
+	uint32_t count;
+	uint32_t data, size;
+	float eye[3];
+	uint32_t pad;
+};
+/* (the guest's: xgpu_stream_encode.c) one LT_EFFECTS record */
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3]);
+
 struct xgpu_stream_visibility_end
 {
 	uint32_t header;
@@ -2384,6 +2449,8 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_element, 6);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_layout_define, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_stream, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertices, 12);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_lt_effect, 64);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_effects, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_immediate, 28);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_block, 6192);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_halos, 192);

@@ -2798,6 +2798,30 @@ void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const 
 	memcpy(record_body->down, down, sizeof(record_body->down));
 }
 
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+{
+	struct xgpu_stream_lt_effects *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !effects || !count)
+		return;
+	/* (a record of at most XGPU_STREAM_LT_EFFECTS_MOST at a time) */
+	if (count > XGPU_STREAM_LT_EFFECTS_MOST)
+	{
+		xgpu_backend_lt_effects(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		xgpu_backend_lt_effects(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		return;
+	}
+	size = (uint32_t)(count * sizeof(effects[0]));
+	record_body = record_data(XGPU_STREAM_LT_EFFECTS, sizeof(*record_body), carried_one(size), &place);
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, effects, size);
+	memcpy(record_body->eye, eye, sizeof(record_body->eye));
+	record_body->pad = 0;
+}
+
 UINT xgpu_backend_visibility_result(unsigned long slot, unsigned long *test)
 {
 	*test = 0;

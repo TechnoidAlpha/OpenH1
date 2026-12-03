@@ -40,6 +40,14 @@ short _rasterizer_dynamic_vertices_get_type(
 	long dynamic_vertex_buffer_index);
 void *_rasterizer_dynamic_vertices_lock(
 	long dynamic_vertex_buffer_index);
+/* port: (lt2's effects: port/linux/src/lt2_effects_capture.c) */
+void const *rasterizer_dynamic_vertices_peek(
+	long dynamic_vertex_buffer_index,
+	short *type,
+	long *count);
+short const *rasterizer_dynamic_triangles_peek(
+	long dynamic_triangle_buffer_index,
+	long *count);
 void _rasterizer_dynamic_vertices_unlock(
 	long dynamic_vertex_buffer_index);
 void _rasterizer_dynamic_vertices_delete(
