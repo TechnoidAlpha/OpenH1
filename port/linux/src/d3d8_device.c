@@ -561,6 +561,9 @@ static struct
 	display.hdr_ui_nits as last sent to the backend (sent: once at least) */
 	BOOL active, sent;
 	int mode, paper_white_nits, paper_white, ui_nits;
+	/* (the camera's) display.rt_auto_exposure, as last sent (the mode's
+	XGPU_HDR_MODE_AUTO_EXPOSURE) */
+	int auto_exposure;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most; #1123) */
 	int boost;
@@ -3355,10 +3358,10 @@ static void hdr_read(void)
 	/* (the settings, read again as they change: config_changes; the
 	display is asked every frame) */
 	static unsigned long read_at = (unsigned long)-1;
-	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read;
+	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read, auto_exposure_read;
 	float headroom = 1.0f;
 	BOOL display = FALSE, active = FALSE;
-	int setting, paper_white, paper_white_nits, ui_nits, mode;
+	int setting, paper_white, paper_white_nits, ui_nits, mode, auto_exposure = 0;
 
 	if (read_at != config_changes())
 	{
@@ -3369,6 +3372,7 @@ static void hdr_read(void)
 		ui_nits_read = (int)config_integer("display.hdr_ui_nits");
 		mode_read = config_string("display.hdr_mode") && !strcmp(config_string("display.hdr_mode"), "punchy") ?
 			XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
+		auto_exposure_read = config_boolean("display.rt_auto_exposure") ? 1 : 0;
 		/* (display.hdr_highlight_boost: the draws' tags take it as they are
 		made, #1123) */
 		hdr.boost = (int)config_integer("display.hdr_highlight_boost");
@@ -3393,6 +3397,10 @@ static void hdr_read(void)
 		{
 			active = TRUE;
 			mode = XGPU_HDR_MODE_CAMERA;
+			/* (display.rt_auto_exposure: the camera's exposure metered and
+			adapted, xgpu_hdr.h's XGPU_HDR_CAMERA_KEY; the bit the backend
+			takes off the mode) */
+			auto_exposure = auto_exposure_read;
 		}
 	}
 #ifdef HALO_VR
@@ -3440,17 +3448,20 @@ static void hdr_read(void)
 	if (active != hdr.active)
 	{
 		platform_log("HDR: %s (display.hdr \"%s\", %s)", active ? "on" : "off", config_string("display.hdr"),
-			mode == XGPU_HDR_MODE_CAMERA ? "the ray-traced lighting's camera" : mode == XGPU_HDR_MODE_PUNCHY ?
+			mode == XGPU_HDR_MODE_CAMERA ? (auto_exposure ? "the ray-traced lighting's camera, its exposure adapting" :
+			"the ray-traced lighting's camera") : mode == XGPU_HDR_MODE_PUNCHY ?
 			"punchy" : "faithful");
 		hdr.active = active;
 		render_targets_evict();
 	}
-	if (!hdr.sent || mode != hdr.mode || paper_white_nits != hdr.paper_white_nits || paper_white != hdr.paper_white ||
-		ui_nits != hdr.ui_nits || active != hdr.active)
+	if (!hdr.sent || mode != hdr.mode || auto_exposure != hdr.auto_exposure || paper_white_nits != hdr.paper_white_nits ||
+		paper_white != hdr.paper_white || ui_nits != hdr.ui_nits || active != hdr.active)
 	{
-		xgpu_backend_hdr(active, mode, paper_white_nits, paper_white, ui_nits);
+		xgpu_backend_hdr(active, mode | (auto_exposure ? XGPU_HDR_MODE_AUTO_EXPOSURE : 0), paper_white_nits,
+			paper_white, ui_nits);
 		hdr.sent = TRUE;
 		hdr.mode = mode;
+		hdr.auto_exposure = auto_exposure;
 		hdr.paper_white_nits = paper_white_nits;
 		hdr.paper_white = paper_white;
 		hdr.ui_nits = ui_nits;
