@@ -5,7 +5,8 @@
 //   lt2_reflect_mirror_at(output_pixel)   the full mirrors' image's texel (xgpu_vulkan_lt2_reflect.c's mirrors: the
 //                                         output's pixels whose lobe is narrower than a lighting texel, traced at the
 //                                         output's resolution): rgb the reflected radiance, a 1 where traced; 0 where
-//                                         not, and everywhere at scale 1 (the slot empty: its stand-in)
+//                                         not, and everywhere at scale 1 (the slot empty: its stand-in); or as
+//                                         vec3 lt2_reflect_mirror_at(output_pixel, out bool has_mirror)
 //   lt2_reflect_low(texel)                the reflect image's (LT2_IMAGE_REFLECT, the lighting's resolution) reflected
 //                                         radiance at a lighting texel: rgb where traced (a > 0), else 0 (its a past
 //                                         1 is the narrow suns' highlight, lt2_final's, not the reflection's)
@@ -35,6 +36,14 @@ vec4 lt2_reflect_mirror_at(ivec2 output_pixel)
 {
     vec4 mirror = LT2_REFLECT_MIRROR_TEXEL(output_pixel);
     return mirror.a > 0.0 ? vec4(max(mirror.rgb, vec3(0.0)), 1.0) : vec4(0.0);
+}
+
+// (the same, the shape lane B's lt2_light_at takes: the mirror's rgb, has_mirror where it was traced)
+vec3 lt2_reflect_mirror_at(ivec2 output_pixel, out bool has_mirror)
+{
+    vec4 mirror = lt2_reflect_mirror_at(output_pixel);
+    has_mirror = mirror.a > 0.0;
+    return mirror.rgb;
 }
 
 vec3 lt2_reflect_low(ivec2 texel)
