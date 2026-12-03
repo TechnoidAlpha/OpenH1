@@ -49,6 +49,9 @@ this cosine of the view's axis or the line of sight; a quad turned about its
 along axis toward the eye: its across axis within this cosine of square to
 the line of sight or the view's axis */
 #define LT2_FACING_COSINE 0.999f
+/* the least a quad's half size over its distance from the eye (radians: a
+pixel's half of a 1080p view 90 degrees wide) */
+#define LT2_LEAST_ANGLE 0.0005f
 #define LT2_AXIAL_COSINE 0.01f
 
 static struct
@@ -171,6 +174,11 @@ static int lt2_quad(int count, const struct lt2_effects_vertex *a, const struct 
 	normal_length = lt2_length(normal);
 	sight_length = lt2_length(sight);
 	if (!(normal_length > 1.0e-10f))
+		return 0;
+	/* (smaller than a pixel from the eye, it is smaller still in a flat or
+	convex mirror, whose path to it is longer: a spark, a shell's glint far
+	off, left out) */
+	if ((along_length + across_length * (1.0f + fabsf(quad->taper))) < LT2_LEAST_ANGLE * sight_length)
 		return 0;
 	/* (how it turns: as the game made it toward this eye) */
 	if (fabsf(lt2_dot(normal, forward)) > LT2_FACING_COSINE * normal_length * lt2_length(forward) ||
