@@ -69,6 +69,8 @@ int xgpu_vulkan_lt_live(void);
 /* the pre-pass's twins' guides (xgpu_spirv.h's C1), which the pass reads
 for the shaded normal */
 void xgpu_vulkan_lt_guides(struct xgpu_vulkan_image *guides);
+/* (lt2's) the guides this frame's pre-pass drew (NULL none) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_guides_image(void);
 /* the light table's image (NULL none): this frame's rows, then from
 lights[2] the frame before's (the denoiser's deterministic gradients,
 lt/denoise_gradient.frag); lights[0] and [1] the block's rows of each,

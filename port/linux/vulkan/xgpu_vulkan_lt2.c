@@ -57,7 +57,7 @@ static struct
 	struct xgpu_vulkan_image *blank_float, *blank_uint;
 	struct xgpu_vulkan_buffer *blank_buffer;
 	struct xgpu_vulkan_image *final;
-	int said_none;
+	int said_none, said_drawn;
 } lt2;
 
 /* the frame lane's per-frame state (frame->internal) */
@@ -592,6 +592,7 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	common.time[1] = frame.delta;
 	common.sky[0] = (uint32_t)sky_whole;
 	internal.images[LT2_IMAGE_INPUTS] = inputs;
+	internal.images[LT2_IMAGE_GUIDES] = xgpu_vulkan_lt_guides_image();
 	internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = frame.materials[0];
 	internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = frame.materials[1];
 	internal.images[LT2_IMAGE_EMISSION] = frame.materials[2];
@@ -628,5 +629,8 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, NULL, 0, &written, 1))
 		return 0;
 	xgpu_vulkan_rt_bounce_set(lt2.final);
+	if (!lt2.said_drawn)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light drawn (%ux%u)", frame.width, frame.height);
+	lt2.said_drawn = 1;
 	return 1;
 }

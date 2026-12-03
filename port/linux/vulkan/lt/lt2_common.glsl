@@ -36,6 +36,9 @@
 #define LT2_IMAGE_MOVERS 10
 #define LT2_IMAGE_REFLECT 11
 #define LT2_IMAGE_FINAL 12
+#define LT2_IMAGE_GUIDES 13
+#define LT2_IMAGE_STILL_DIRECTION 14
+#define LT2_IMAGE_PROBES 15
 #define LT2_IMAGE_OWN_VIS 16
 #define LT2_IMAGE_OWN_STILL 24
 #define LT2_IMAGE_OWN_LIGHTS 32
@@ -173,6 +176,50 @@ Lt2Vis lt2_vis_read(ivec2 pixel)
 uvec4 lt2_vis_encode(uint mesh, uint triangle, vec2 uv, uint instance, uint kind)
 {
     return uvec4(mesh, triangle, packUnorm2x16(uv), (instance & 0xffffffu) | (kind << 24));
+}
+
+// ---------- the pixel's surface, from the pre-pass's inputs (lt/indirect.glsl's surface_at, lt/e1.frag's pixel_ray)
+#define LT2_INPUT_PRESENT 0x400u
+#define LT2_RECEIVER_FIRST_PERSON 65535u
+
+vec3 lt2_unfold(vec2 e)
+{
+    vec2 a = abs(e);
+    float z = 1.0 - a.x - a.y;
+    float t = max(-z, 0.0);
+    vec2 f = e + vec2(e.x >= 0.0 ? -t : t, e.y >= 0.0 ? -t : t);
+    return normalize(vec3(f, z));
+}
+
+bool lt2_first_person(uint owner)
+{
+    return (owner & 0xFFFFu) == LT2_RECEIVER_FIRST_PERSON;
+}
+
+// the unit ray through a pixel's middle, its owner's projection (the first-person weapon's tangents its own,
+// camera[2].w)
+vec3 lt2_pixel_ray(ivec2 pixel, uint owner)
+{
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    float t = lt2_first_person(owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
+}
+
+// the pixel's surface: its point p, geometric normal n, shaded (bump-mapped) normal shaded and owner (the receiver:
+// 0 the structure, else the object's, LT2_RECEIVER_FIRST_PERSON the weapon in hand); false where the pre-pass drew
+// none there
+bool lt2_surface(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint owner)
+{
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    n = lt2_unfold(unpackSnorm2x16(words.x));
+    shaded = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).x));
+    if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+        shaded = n;
+    owner = words.w;
+    p = pass.camera[0].xyz + lt2_pixel_ray(pixel, owner) * uintBitsToFloat(words.z);
+    return (words.y & LT2_INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
+        all(lessThan(pixel, pass.corners.zw));
 }
 
 // the pixel's ray through the window's view (lt/camera.glsl's, not a unit long). The first-person weapon's pixels have

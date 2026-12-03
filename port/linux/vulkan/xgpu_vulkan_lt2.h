@@ -167,6 +167,11 @@ enum
 	LT2_IMAGE_MOVERS,           /* lane G */
 	LT2_IMAGE_REFLECT,          /* lane H */
 	LT2_IMAGE_FINAL,            /* the frame lane's: the light image the compose reads */
+	LT2_IMAGE_GUIDES,           /* the pre-pass's guides (uint: x the shaded normal; lt2_surface reads it) */
+	LT2_IMAGE_STILL_DIRECTION,  /* lane C: RGBA16F, xyz the still direct light's dominant direction at the
+	                               pixel (unit, toward the light), w the share of the still light from it (0 to 1);
+	                               lane G's shadows of the objects read it */
+	LT2_IMAGE_PROBES,           /* lane G: its probe grid, read through lt/lt2_movers.glsl's lt2_probe_at */
 	LT2_IMAGE_OWN_VIS = 16,     /* each lane's own: 8 from here */
 	LT2_IMAGE_OWN_STILL = 24,
 	LT2_IMAGE_OWN_LIGHTS = 32,
@@ -282,6 +287,9 @@ enum
 	LT2_VIS_KIND_FIRST_PERSON
 };
 void xgpu_vulkan_lt2_vis_begin(struct xgpu_vulkan_lt2_frame *frame);
+/* (the pixel's point and normals come from the pre-pass's inputs and
+guides: lt2_common.glsl's lt2_surface; vis adds the triangle's identity,
+which the bake and the materials need) */
 /* fills frame->vis */
 void xgpu_vulkan_lt2_vis_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_vis_prepare(void);
@@ -296,7 +304,10 @@ the probes') and read the still image (the pixels'):
   still: RGBA16F at the frame's size: rgb the still light at the pixel as
   E / pi (the radiance a white Lambertian surface sends back) at its shaded
   normal; a 1 where the bake holds the pixel, 0 not (an object, the sky, a
-  triangle not baked yet). */
+  triangle not baked yet).
+  still direction (LT2_IMAGE_STILL_DIRECTION): the still direct light's
+  dominant direction and share at the pixel (the objects' shadows on it are
+  lane G's). */
 void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame);
 /* the bake's work this frame (a part, within its budget, until it is whole;
 then nothing) and frame->still */
@@ -354,7 +365,9 @@ void xgpu_vulkan_lt2_direct_prepare(void);
 movers: RGBA16F at the frame's size: at an object's pixel rgb its still
 light (E / pi at its shaded normal, from the probe grid), a 1; at a structure
 pixel rgb 0, a the share of the still light the objects leave (1 none
-blocked: the world AO's proxies against the bake's dominant direction). */
+blocked: the world AO's proxies against the bake's dominant direction).
+The probe grid (LT2_IMAGE_PROBES and lane G's buffers) is read by others only
+through lt/lt2_movers.glsl's lt2_probe_at (the reflections' hits on objects). */
 void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_movers_prepare(void);

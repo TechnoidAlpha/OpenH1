@@ -433,6 +433,11 @@ void xgpu_vulkan_lt_guides(struct xgpu_vulkan_image *guides)
 	lt.guides = guides;
 }
 
+struct xgpu_vulkan_image *xgpu_vulkan_lt_guides_image(void)
+{
+	return lt.guides;
+}
+
 struct xgpu_vulkan_image *xgpu_vulkan_lt_table_halves(int32_t lights[4])
 {
 	lights[0] = lt.forward_table ? lt.rows[lt.ids_current] : 0;

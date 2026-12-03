@@ -61,6 +61,7 @@ its swapchain.
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_indirect.h"
 #include "xgpu_vulkan_denoise.h" /* (xgpu_vulkan_lt_kernel: the material pass) */
 #include "xgpu_vulkan_post.h"
@@ -4427,7 +4428,9 @@ static void glass_trace(const struct draw_input *input)
 	reflection has none: its light cleared below, as asked, not a failure.
 	The bounce's pass is not drawn then, so the rays have no pass to trace
 	with) */
-	if (!xgpu_vulkan_lt_indirect_on())
+	/* (lt2: the glass's own mirror ray is its reflections lane's, docs/lt2.md;
+	its light cleared until then, not a failure) */
+	if (!xgpu_vulkan_lt_indirect_on() || xgpu_vulkan_lt2_on())
 		why = "";
 	else if (!xgpu_vulkan_lt_indirect_glass_ready())
 		why = "no light pass drawn this frame";
