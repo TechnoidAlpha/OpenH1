@@ -2,8 +2,10 @@
 //
 // lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the movers image (LT2_IMAGE_MOVERS).
 // - An object's pixel (vis's kind STILL, MOVING or FIRST_PERSON; until vis has a kind there, the pre-pass's owner:
-//   not 0): rgb its still light from the probe grid (lt2_movers.glsl's lt2_probe_at) at its point and shaded normal,
-//   E / pi; a 1.
+//   not 0): rgb its still light from the probe grid (lt2_movers.glsl) at its point and shaded normal, E / pi; a the
+//   share of it the other objects leave (the model below, about the probes' own dominant direction: their first
+//   band; the pixel's own object's shapes left out, by the pre-pass's owner slot). The first-person weapon's a is 1:
+//   the viewer's own shapes would shade it.
 // - A structure pixel: rgb 0; a the share of the still light the objects leave. The still light's dominant direction
 //   and its share there (lane C's still direction) against the window's dynamic objects' proxies (the world AO's
 //   spheres, capsules, boxes and vehicles' fields as their boxes): each a soft shadow of a cone about that direction,
@@ -74,6 +76,8 @@ struct Lt2Shape
     vec3 extents;
     vec3 centre;
     float bound;
+    // its object's owner slot in the window (the world AO's: an object's own shapes do not shade it)
+    float owner;
 };
 
 bool lt2_shape(uint proxy, out Lt2Shape shape)
@@ -86,6 +90,7 @@ bool lt2_shape(uint proxy, out Lt2Shape shape)
     shape.axes = mat3(1.0);
     shape.extents = vec3(0.0);
     shape.bound = 0.0;
+    shape.owner = r1.w;
     if (kind == PROXY_SPHERE || kind == PROXY_CAPSULE)
     {
         shape.b = kind == PROXY_CAPSULE ? r1.xyz : r0.xyz;
@@ -194,6 +199,10 @@ void main()
     vec3 p = vec3(0.0), n = vec3(0.0, 0.0, 1.0), shaded = n;
     uint owner = 0u, kind = LT2_VIS_KIND_NONE;
     vec4 direction = vec4(0.0);
+    Lt2Harmonics harmonics;
+    bool has_light = false;
+    // (the structure's: no object's slot, so every shape shades it)
+    float own_slot = -1000.0;
     if (inside)
     {
         bool present = lt2_surface(pixel, p, n, shaded, owner);
@@ -204,11 +213,20 @@ void main()
                 LT2_VIS_KIND_MOVING;
         if (kind == LT2_VIS_KIND_STRUCTURE)
             direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
+        else if (kind == LT2_VIS_KIND_STILL || kind == LT2_VIS_KIND_MOVING || kind == LT2_VIS_KIND_FIRST_PERSON)
+        {
+            has_light = lt2_probe_harmonics(p, shaded, harmonics);
+            if (has_light && kind != LT2_VIS_KIND_FIRST_PERSON)
+                direction = lt2_harmonics_direction(harmonics);
+            // (the pre-pass's owner slot plus 2 in the low byte of its second word: xgpu.h's
+            // XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS)
+            own_slot = float(lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & 0xffu) - 2.0;
+        }
     }
     uint count = min(min(lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_COUNT_WORD],
         lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_DYNAMIC_WORD]), PROXIES_MOST);
-    bool shadowed = kind == LT2_VIS_KIND_STRUCTURE && direction.w > 0.0 && count > 0u &&
-        dot(direction.xyz, direction.xyz) > 0.25;
+    bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && direction.w > 0.0 &&
+        count > 0u && dot(direction.xyz, direction.xyz) > 0.25;
     if (shadowed)
         for (int axis = 0; axis < 3; axis++)
         {
@@ -235,13 +253,9 @@ void main()
     if (!inside)
         return;
     vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
-    if (kind == LT2_VIS_KIND_STILL || kind == LT2_VIS_KIND_MOVING || kind == LT2_VIS_KIND_FIRST_PERSON)
-    {
-        vec3 e;
-        if (lt2_probe_at(p, shaded, e))
-            result.rgb = e;
-    }
-    else if (shadowed)
+    if (has_light)
+        result.rgb = lt2_harmonics_light(harmonics, shaded);
+    if (shadowed)
     {
         vec3 L = normalize(direction.xyz);
         float share = clamp(direction.w, 0.0, 1.0), k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
@@ -252,7 +266,7 @@ void main()
         for (uint k_item = 0u; k_item < listed && left > 0.0; k_item++)
         {
             Lt2Shape shape;
-            if (lt2_shape(tile_list[k_item], shape))
+            if (lt2_shape(tile_list[k_item], shape) && shape.owner != own_slot)
                 left *= lt2_shape_cover(shape, from, L, k);
         }
         result.a = 1.0 - share * (1.0 - left);

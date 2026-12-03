@@ -9,30 +9,40 @@
 
 #include "lt2_probes.glsl"
 
-// the still light at the point p for a receiver of normal n, E / pi, from the probe grid into e; false where the grid
-// has none there (not made yet, or outside it). The finer cascade where p is well inside it, blended into the coarser
-// over its last cells
-bool lt2_probe_at(vec3 p, vec3 n, out vec3 e)
+// the still light about the point p for a receiver of normal n as the probes' harmonics (blended), into h; false
+// where the grid has none there. The finer cascade where p is well inside it, blended into the coarser over its last
+// cells
+bool lt2_probe_harmonics(vec3 p, vec3 n, out Lt2Harmonics h)
 {
-    e = vec3(0.0);
+    h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     if (!lt2_probes_live())
         return false;
-    vec3 fine, coarse;
+    Lt2Harmonics fine, coarse;
     float fine_weight, coarse_weight;
     bool has_fine = lt2_probes_cascade(0, p, n, fine, fine_weight);
     if (has_fine && fine_weight >= 1.0)
     {
-        e = fine;
+        h = fine;
         return true;
     }
     bool has_coarse = lt2_probes_cascade(1, p, n, coarse, coarse_weight);
     if (has_fine && has_coarse)
-        e = mix(coarse, fine, fine_weight);
+        h = lt2_harmonics_mix(coarse, fine, fine_weight);
     else if (has_fine)
-        e = fine;
+        h = fine;
     else if (has_coarse)
-        e = coarse;
+        h = coarse;
     return has_fine || has_coarse;
+}
+
+// the still light at the point p for a receiver of normal n, E / pi, from the probe grid into e; false where the grid
+// has none there (not made yet, or outside it)
+bool lt2_probe_at(vec3 p, vec3 n, out vec3 e)
+{
+    Lt2Harmonics h;
+    bool has = lt2_probe_harmonics(p, n, h);
+    e = has ? lt2_harmonics_light(h, n) : vec3(0.0);
+    return has;
 }
 
 #endif

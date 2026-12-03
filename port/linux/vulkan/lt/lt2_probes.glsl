@@ -107,13 +107,43 @@ vec3 lt2_probes_light(vec3 l0, vec3 lx, vec3 ly, vec3 lz, vec3 n)
     return max(LT2_PROBES_Y0 * l0 + (2.0 / 3.0) * LT2_PROBES_Y1 * (lx * n.x + ly * n.y + lz * n.z), vec3(0.0));
 }
 
+// a probe's harmonics, or a blend of probes'
+struct Lt2Harmonics
+{
+    vec3 l0, lx, ly, lz;
+};
+
+Lt2Harmonics lt2_harmonics_mix(Lt2Harmonics a, Lt2Harmonics b, float t)
+{
+    return Lt2Harmonics(mix(a.l0, b.l0, t), mix(a.lx, b.lx, t), mix(a.ly, b.ly, t), mix(a.lz, b.lz, t));
+}
+
+vec3 lt2_harmonics_light(Lt2Harmonics h, vec3 n)
+{
+    return lt2_probes_light(h.l0, h.lx, h.ly, h.lz, n);
+}
+
+// the light's dominant direction (unit, toward it: the harmonics' first band by luminance) and its share of the light
+// (0 the same from every side, 1 all of it from one direction: a single light's first band is Y1 / Y0 times its
+// zeroth's) in w; w 0 where there is no light
+vec4 lt2_harmonics_direction(Lt2Harmonics h)
+{
+    const vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+    vec3 band = vec3(dot(h.lx, luminance), dot(h.ly, luminance), dot(h.lz, luminance));
+    float zeroth = dot(h.l0, luminance), length_band = length(band);
+    if (!(zeroth > 1.0e-6) || !(length_band > 1.0e-6))
+        return vec4(0.0, 0.0, 1.0, 0.0);
+    float share = (length_band / LT2_PROBES_Y1) / (zeroth / LT2_PROBES_Y0);
+    return vec4(band / length_band, clamp(share, 0.0, 1.0));
+}
+
 // the still light at p (a receiver of normal n) from one cascade's 8 probes about it, weighted by where they are,
 // whether they are filled and in the open, which side of the receiver they are on and whether p is in their view.
 // weight: the cascades' blend (1 well inside the box, falling to 0 over its last cells); false where p is outside
 // the box or no probe about it counts
-bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out vec3 e, out float weight)
+bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out float weight)
 {
-    e = vec3(0.0);
+    h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     weight = 0.0;
     float s = lt2_probes_spacing(cascade);
     if (!(s > 0.0))
@@ -129,7 +159,7 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out vec3 e, out float weigh
     vec3 inside = min(q - vec3(origin), vec3(origin + LT2_PROBES_SIDE - 1) - q);
     weight = clamp((min(inside.x, min(inside.y, inside.z)) - 1.0) / 3.0, 0.0, 1.0);
     uint generation = lt2_probes_generation();
-    vec3 sum = vec3(0.0);
+    Lt2Harmonics sum = h;
     float total = 0.0;
     for (int corner = 0; corner < 8; corner++)
     {
@@ -175,7 +205,10 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out vec3 e, out float weigh
         vec3 lx = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 1)).rgb;
         vec3 ly = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 2)).rgb;
         vec3 lz = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 3)).rgb;
-        sum += w * lt2_probes_light(t0.rgb, lx, ly, lz, n);
+        sum.l0 += w * t0.rgb;
+        sum.lx += w * lx;
+        sum.ly += w * ly;
+        sum.lz += w * lz;
         total += w;
     }
     if (!(total > 1.0e-6))
@@ -183,7 +216,7 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out vec3 e, out float weigh
         weight = 0.0;
         return false;
     }
-    e = sum / total;
+    h = Lt2Harmonics(sum.l0 / total, sum.lx / total, sum.ly / total, sum.lz / total);
     return true;
 }
 
