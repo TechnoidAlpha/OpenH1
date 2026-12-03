@@ -5,8 +5,9 @@
 // (lt/lt2_still.glsl): its texels about the vis's barycentrics, at the triangle's interpolated normal (the one they
 // were lit for) and the pixel's shaded normal (the guides': the bump's tilt by the lamps' dominant direction and the
 // gather's first moment), E / pi, a 1; the still lamps' dominant direction (unit, toward the light) and their share
-// of the still light. Elsewhere (an object, the sky, a triangle with no texels, the bake not whole) zeros: a 0. No
-// rays: a few reads of the hit table and of nine texels' words a pixel.
+// of the still light. While a whole bake is under way, once every texel has a sample, its means so far (lt2_still_shown:
+// the lamps' light at once, the bounces as its rounds add them). Elsewhere (an object, the sky, a triangle with no
+// texels, no bake to show) zeros: a 0. No rays: a few reads of the hit table and of nine texels' words a pixel.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "lt2_common.glsl"
@@ -22,7 +23,7 @@ void main()
     vec4 still = vec4(0.0), direction = vec4(0.0);
     Lt2Vis vis = lt2_vis_read(pixel);
     Lt2Still s;
-    if (vis.kind == LT2_VIS_KIND_STRUCTURE && lt2_still_ready(vis.mesh) &&
+    if (vis.kind == LT2_VIS_KIND_STRUCTURE && lt2_still_shown(vis.mesh) &&
         lt2_bake_read(vis.triangle, vis.bary.yz, false, s))
     {
         // (the triangle's interpolated normal and point, from the hit table: the structure's instance is at the

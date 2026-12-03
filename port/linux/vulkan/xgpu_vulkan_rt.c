@@ -2715,6 +2715,25 @@ int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most,
 	return found > most ? most + 1 : found;
 }
 
+/* the set the last xgpu_vulkan_rt_store_still call found, sorted by
+signature: its signatures and boxes (at most most of them), its count (the
+disk cache keeps it beside a bake, to bake again only what differs when it
+is read). Declared in xgpu_vulkan_lt2_bake.c */
+int xgpu_vulkan_rt_store_still_entries(uint64_t *signatures, float (*boxes)[2][3], int most);
+
+int xgpu_vulkan_rt_store_still_entries(uint64_t *signatures, float (*boxes)[2][3], int most)
+{
+	const struct rt_still *now = rt_still_sets[rt_still_now];
+	int count = (int)rt_still_counts[rt_still_now], index;
+
+	for (index = 0; index < count && index < most; index++)
+	{
+		signatures[index] = now[index].signature;
+		memcpy(boxes[index], now[index].box, sizeof(now[index].box));
+	}
+	return count < most ? count : most;
+}
+
 /* count words of what the emitters' list is made from, after this
 frame's others (0: no room) */
 static int rt_emitter_sources_put(const void *words, uint32_t count)

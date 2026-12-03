@@ -400,6 +400,16 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t size)
 	return xgpu_vulkan_buffer_create_device(size);
 }
 
+void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image)
+{
+	if (!image)
+		return;
+	/* (its view may be another image's later: no kept set names it) */
+	lt2_cache_forget();
+	lt2_section_close();
+	xgpu_vulkan_image_destroy(image);
+}
+
 void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer)
 {
 	if (!buffer)

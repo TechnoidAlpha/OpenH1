@@ -485,10 +485,10 @@ uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image);
 /* a layer's first level copied, after the work recorded so far, into a
 buffer of its own without waiting for the GPU (a screenshot's, a Save
 Report's: a 4K display.hdr frame read back and copied held the render
-thread, and the game, about 50 ms): NULL where it cannot be (a format other
-than BGRA8, RGBA16F or RGBA16, both buffers in use, no memory), for the
-caller to read it as before. *format: its pixels' (XGPU_VULKAN_FORMAT_*:
-one of those three). xgpu_vulkan_readback_wait, on any thread but the render
+thread, and the game, about 50 ms; lt2's bake for its disk cache): NULL
+where it cannot be (a format other than BGRA8, RGBA16F, RGBA16 or
+RGBA32_UINT, both buffers in use, no memory), for the caller to read it as
+before. *format: its pixels' (XGPU_VULKAN_FORMAT_*: one of those four). xgpu_vulkan_readback_wait, on any thread but the render
 thread's (whose submission it waits for), waits for the GPU to have copied
 it and gives its rows from the first, NULL if they never come (the device
 lost, the renderer shut down); xgpu_vulkan_readback_release, on any thread,

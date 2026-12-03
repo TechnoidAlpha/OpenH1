@@ -3,9 +3,10 @@
 // lt2, lane C: layer 5 of each of the work's texels (lt/lt2_still.glsl) made from its sums now
 // (xgpu_vulkan_lt2_bake.c's steps). By default (a round's end) the texel's whole still light at its interpolated
 // normal, E / pi (the lamps', the suns' by their visibilities, the gather's), w 1 where the texel is held (0 not), the
-// light the bake's own rays read at their hits from now on, and its gather's sums started again: the next round's
-// samples are each one bounce over a whole estimate, and read only what this froze, never a mean still filling, so the
-// bake is the same however its passes were sliced over the frames. With LT2_BAKE_KEEP: the same, its sums kept (after
+// light the bake's own rays read at their hits from now on, and its gather's sums started again from its mean as one
+// sample (so the bake read meanwhile, its preview, keeps its light as the round begins, the round's own samples soon
+// outweighing it): the next round's samples are each one bounce over a whole estimate, and read only what this froze,
+// never a mean still filling, so the bake is the same however its passes were sliced over the frames. With LT2_BAKE_KEEP: the same, its sums kept (after
 // the bake's smoothing, or a bake read from the disk cache: what a later bake of a box's texels reads). With
 // LT2_BAKE_GATHER (and LT2_BAKE_KEEP): its gather's mean alone, the smoothing's input (lt/lt2_bake_smooth.comp).
 // own.work as lt/lt2_bake.comp's.
@@ -53,6 +54,7 @@ void main()
     lt2_bake_put(t, 5u, frozen);
     if ((own.work.z & LT2_BAKE_KEEP) != 0u)
         return;
-    lt2_bake_put(t, 3u, vec4(0.0));
-    lt2_bake_put(t, 4u, vec4(0.0));
+    bool gathered = gather.w > 0.0;
+    lt2_bake_put(t, 3u, gathered ? vec4(gather.rgb / gather.w, 1.0) : vec4(0.0));
+    lt2_bake_put(t, 4u, gathered ? vec4(lt2_bake_quad(t, 4u).xyz / gather.w, 0.0) : vec4(0.0));
 }

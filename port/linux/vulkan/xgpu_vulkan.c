@@ -6637,13 +6637,14 @@ struct xgpu_vulkan_readback *xgpu_vulkan_readback_begin(struct xgpu_vulkan_image
 
 	if (!image || image->description.samples > 1 || (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
 		(image->description.format != XGPU_VULKAN_FORMAT_RGBA16F && image->description.format != XGPU_VULKAN_FORMAT_RGBA16 &&
-		image->description.format != XGPU_VULKAN_FORMAT_BGRA8))
+		image->description.format != XGPU_VULKAN_FORMAT_BGRA8 && image->description.format != XGPU_VULKAN_FORMAT_RGBA32_UINT))
 	{
 		return NULL;
 	}
 	*format = image->description.format;
 	size = (VkDeviceSize)image->description.width * image->description.height *
-		(image->description.format == XGPU_VULKAN_FORMAT_BGRA8 ? 4 : 8);
+		(image->description.format == XGPU_VULKAN_FORMAT_BGRA8 ? 4 :
+		image->description.format == XGPU_VULKAN_FORMAT_RGBA32_UINT ? 16 : 8);
 	done = completed_serial();
 	pthread_mutex_lock(&readbacks.lock);
 	for (index = 0; index < LATER_READBACKS && !readbacks.stopping && !readback; index++)

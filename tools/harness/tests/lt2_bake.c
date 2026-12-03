@@ -1,6 +1,6 @@
 /* lt2's bake (port/linux/vulkan/xgpu_vulkan_lt2_bake.c): the lamps' alias table (each lamp drawn by its share of the
-power), the disk cache's half floats and its packed texel read back into the bake's 24 words in the order
-lt/lt2_bake_pack.comp packs them, and the key's hash. */
+power), the half floats its views read, the rounds' ends, and the key's hash. (The disk cache's packed texel read back
+on the GPU, lt/lt2_bake_unpack.comp, in the order lt/lt2_bake_pack.comp packs it: test_lt2_bake.py's.) */
 
 #include "harness.h"
 
@@ -12,22 +12,11 @@ lt/lt2_bake_pack.comp packs them, and the key's hash. */
 #define LAMP_WORDS (LT2_BAKE_LAMPS_AT + 64u * 18u)
 static struct
 {
-	uint32_t lamp_count;
+	uint32_t lamp_count, samples;
 } bake;
 static uint32_t lamp_words[LAMP_WORDS];
 
 #include "under_test.inc"
-
-/* a float exactly a half's, as its bits (normal values only) */
-static uint16_t half_of(float value)
-{
-	uint32_t bits;
-
-	memcpy(&bits, &value, sizeof(bits));
-	if (!(bits & 0x7FFFFFFFu))
-		return (uint16_t)(bits >> 16);
-	return (uint16_t)(((bits >> 16) & 0x8000u) | ((((bits >> 23) & 0xFFu) - 112u) << 10) | ((bits >> 13) & 0x3FFu));
-}
 
 /* the lamps' chances as the alias table draws them: a bucket uniformly, then its own lamp or its alias */
 static void case_alias(void)
@@ -69,33 +58,24 @@ static void case_half(void)
 	CHECK(lt2_bake_half(0x8000u) == 0.0f && signbit(lt2_bake_half(0x8000u)), "-0");
 }
 
-/* a texel packed as lt/lt2_bake_pack.comp packs it: the lamps, the back share, the direction, the gather, its moment
-(14 halves, two a word, the first in the low bits), then the suns' visibilities as unorm bytes */
-static void case_unpack(void)
+/* the rounds' ends: 640 samples' at 8, 24, 56 and 120 (each round twice the last), none past; a few samples' each
+pass from the first */
+static void case_rounds(void)
 {
-	static const float h[14] = { 0.5f, 1.0f, 1.5f, 0.25f, -0.75f, 0.125f, 2.0f, 6.0f, 7.0f, 8.0f, -0.5f, 0.375f,
-		0.0625f, 0.0f };
-	uint32_t packed[8];
-	float out[24];
-	int k;
+	static const uint32_t ends[4] = { 8u, 24u, 56u, 120u };
+	uint32_t pass, found = 0;
 
-	for (k = 0; k < 7; k++)
-		packed[k] = (uint32_t)half_of(h[2 * k]) | (uint32_t)half_of(h[2 * k + 1]) << 16;
-	packed[7] = 255u | 0u << 8 | 51u << 16 | 102u << 24;
-	lt2_bake_unpack(packed, out);
-	/* (0 the lamps and a count of 1; 1 the direction and the back share; 2 the suns' visibilities; 3 the gather, a
-	count of 1; 4 its moment; 5 the gather again, frozen) */
-	CHECK(out[0] == 0.5f && out[1] == 1.0f && out[2] == 1.5f && out[3] == 1.0f, "the lamps");
-	CHECK(out[4] == -0.75f && out[5] == 0.125f && out[6] == 2.0f && out[7] == 0.25f, "the direction and back share");
-	CHECK(out[8] == 1.0f && out[9] == 0.0f && fabsf(out[10] - 0.2f) < 1e-6f && fabsf(out[11] - 0.4f) < 1e-6f,
-		"the suns' visibilities %f %f %f %f", out[8], out[9], out[10], out[11]);
-	CHECK(out[12] == 6.0f && out[13] == 7.0f && out[14] == 8.0f && out[15] == 1.0f, "the gather");
-	CHECK(out[16] == -0.5f && out[17] == 0.375f && out[18] == 0.0625f && out[19] == 0.0f, "the moment");
-	CHECK(out[20] == 6.0f && out[21] == 7.0f && out[22] == 8.0f && out[23] == 1.0f, "the frozen gather");
-	/* (a texel of no samples packs a back share of 1: never held, 2 x 1 > 1) */
-	packed[1] = (uint32_t)half_of(1.5f) | (uint32_t)half_of(1.0f) << 16;
-	lt2_bake_unpack(packed, out);
-	CHECK(2.0f * out[7] > out[3], "an empty texel held");
+	bake.samples = 640u;
+	for (pass = 0; pass <= 640u; pass++)
+		if (lt2_bake_round_end(pass))
+		{
+			CHECK(found < 4u && pass == ends[found], "a round ends at %u", pass);
+			found++;
+		}
+	CHECK(found == 4u, "%u rounds' ends", found);
+	bake.samples = 16u;
+	CHECK(lt2_bake_round_end(1u) && lt2_bake_round_end(3u) && lt2_bake_round_end(7u) && lt2_bake_round_end(15u) &&
+		!lt2_bake_round_end(16u) && !lt2_bake_round_end(0u), "16 samples' rounds");
 }
 
 /* FNV-1a's 64 bits over "a" (its published value) from the first base; the second its own */
@@ -119,8 +99,8 @@ int main(int argc, char **argv)
 		case_alias();
 	else if (!strcmp(argv[1], "half"))
 		case_half();
-	else if (!strcmp(argv[1], "unpack"))
-		case_unpack();
+	else if (!strcmp(argv[1], "rounds"))
+		case_rounds();
 	else if (!strcmp(argv[1], "hash"))
 		case_hash();
 	else
