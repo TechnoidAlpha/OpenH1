@@ -1,0 +1,29 @@
+/*
+XGPU_VULKAN_EXPOSURE.H
+
+display.rt_auto_exposure: the ray-traced lighting's camera's exposure,
+metered from the view's light and adapted in time on the GPU, with nothing
+read back (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY; xgpu_vulkan_exposure.c,
+lt/lt2_exposure_meter.comp and lt2_exposure_adapt.comp). Render thread
+alone.
+*/
+
+#ifndef __HALO_LINUX_XGPU_VULKAN_EXPOSURE_H
+#define __HALO_LINUX_XGPU_VULKAN_EXPOSURE_H
+
+#include "xgpu_vulkan.h"
+
+/* (xgpu_vulkan_post_tone_map, before its draw) the view's light in the
+rectangle of view metered, its exposure adapted, and the exposure copied
+by the GPU into the float at offset of the buffer uniforms (the tone map's
+uniforms' window.y), all as work outside the passes before the tone map's
+draw. 0 where there is no exposure for it (none could be made or metered
+yet): the float left as the CPU wrote it, 1 */
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *view, const int32_t rectangle[4], VkBuffer uniforms,
+	VkDeviceSize offset);
+
+/* a cut (a map's start, a camera's jump): each view's next exposure the one
+its frame asks for, at once, not adapted toward it */
+void xgpu_vulkan_exposure_cut(void);
+
+#endif
