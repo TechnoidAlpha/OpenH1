@@ -43,15 +43,10 @@
 // a tile's candidates before they are merged and culled; the distinct cluster lists a tile merges
 #define LT2_TILE_CANDIDATES 256u
 #define LT2_TILE_RANGES 16u
-// the buffer (LT2_BUFFER_OWN_DIRECT): words 0-2 the suns' list's dispatch (VkDispatchIndirectCommand), 4-6 the plain
-// lights' list's, 8-10 the shine list's, 12-14 the full list's; own.lists.x the suns' list's first word, y the plain
-// lights', z the tiles' records' (the heat map's), w the shine list's; own.tiles.z the full list's; words 16-18 the
-// weapon suns' list's dispatch, own.tiles.w its first word
+// the buffer (LT2_BUFFER_OWN_DIRECT): words 0-2 the suns' list's dispatch (VkDispatchIndirectCommand), 4-6 the
+// lights' list's; own.lists.x the suns' list's first word, y the lights', z the tiles' records' (the heat map's)
 #define LT2_DIRECT_SUN_DISPATCH 0u
 #define LT2_DIRECT_LIGHT_DISPATCH 4u
-#define LT2_DIRECT_SHINE_DISPATCH 8u
-#define LT2_DIRECT_FULL_DISPATCH 12u
-#define LT2_DIRECT_SUN_WEAPON_DISPATCH 16u
 
 // the kernels' own (xgpu_vulkan_lt2_direct.c's struct lt2_direct_own), which each kernel declares before it includes
 // lt2_common.glsl: #define LT2_OWN uvec4 tiles; uvec4 lists; (tiles x, y the tiles across and down)
@@ -361,12 +356,7 @@ vec3 lt2_receiver_weapon_start(Lt2Receiver r)
 
 void lt2_receiver_origins(inout Lt2Receiver r)
 {
-#ifdef LT2_DIRECT_NO_WEAPON
-    // (a kernel whose tiles hold no weapon's pixel: lt2_tiles.comp's test, and no weapon's code in it)
-    r.weapon = false;
-#else
     r.weapon = lt2_first_person(r.owner);
-#endif
 #ifndef LT_RQ_PROCEED_FIRST
     vec3 facing = dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
     r.origin = r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, facing);
@@ -823,13 +813,6 @@ vec3 lt2_still_shine_only(ivec2 pixel, Lt2Receiver r)
 // direct image's rgb
 #define LT2_DIRECT_DEBUG_SHINE 1u
 
-// the lane's row's z: 1 where the split kernels run (the RADV forms', AMD's: xgpu_vulkan_lt2_direct.c), 0 the single
-// path (lt2_direct.comp the suns and the changing lights at once)
-bool lt2_direct_split()
-{
-    return pass.lane[LT2_LANE_DIRECT].z != 0u;
-}
-
 bool lt2_direct_debug_shine()
 {
     return pass.lane[LT2_LANE_DIRECT].y == LT2_DIRECT_DEBUG_SHINE;
@@ -837,8 +820,8 @@ bool lt2_direct_debug_shine()
 
 // ---------- the direct image's base at a pixel with a surface: its suns' light (rgb) and visibility (a; none with the
 // suns at the output's resolution), the wide suns' highlight (shine) and the still lamps' (still_shine), at the lobe's
-// alpha (0 none). The suns' kernels write it, the single lights' kernel (lt2_direct.comp's, LT2_DIRECT_WITH_SUNS) makes
-// it too: the same base in both
+// alpha (0 none). lt2_direct_sun.comp writes it, lt2_direct.comp makes it before it adds the changing lights: the same
+// base in both
 vec4 lt2_direct_base(ivec2 pixel, Lt2Receiver r, float alpha, out vec3 shine, out vec3 still_shine)
 {
     vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
