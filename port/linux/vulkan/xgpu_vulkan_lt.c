@@ -46,6 +46,7 @@ read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_indirect.h"
@@ -2312,6 +2313,11 @@ static void lt_fog_sky(const struct xgpu_stream_lt_light *list, int listed)
 	xgpu_vulkan_lt_fog_sky(e0);
 }
 
+/* (the table's and the forward table's images as last uploaded, and what
+the table holds: lt_table uploads only what changed) */
+static float lt_table_sent[LT_PASS_ROWS][LT_TABLE_TEXELS][4];
+static const struct xgpu_vulkan_image *lt_table_uploaded, *lt_forward_uploaded;
+
 /* the frame's light table into lt.texels (and the GPU's), its rows' and
 suns' counts into params; skip: the view's shadowed flashlight's index in
 the block (-1 none), E1's own */
@@ -2605,10 +2611,19 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		description.levels = 1;
 		lt.table = xgpu_vulkan_image_create(&description);
 		lt.emitter_uploaded = 0;
+		lt_table_uploaded = NULL;
 	}
-	if (lt.table)
+	/* (uploaded where its rows changed: a frame whose lights are the frame
+	before's, as a still scene's are, leaves the image as it holds them, no
+	copy and no barrier in the frame; the replay's checkpoints send each) */
+	if (lt.table && (lt_table_uploaded != lt.table || xgpu_vulkan_rt_checkpoints_on() ||
+		memcmp(lt_table_sent, lt.texels, sizeof(float) * 4u * LT_TABLE_TEXELS * LT_PASS_ROWS)))
+	{
 		xgpu_vulkan_image_upload(lt.table, 0, 0, 0, 0, 0, LT_TABLE_TEXELS, LT_PASS_ROWS, 1, lt.texels,
 			LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * LT_PASS_ROWS * 16);
+		memcpy(lt_table_sent, lt.texels, sizeof(float) * 4u * LT_TABLE_TEXELS * LT_PASS_ROWS);
+		lt_table_uploaded = lt.table;
+	}
 	/* (the level's light sources, once a set) */
 	lt_emitter_tables();
 	if (lt.table && lt.emitter_counts[3] > 0 && !lt.emitter_uploaded)
@@ -2636,10 +2651,12 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		description.depth_or_layers = 1;
 		description.levels = 1;
 		lt.forward_table = xgpu_vulkan_image_create(&description);
+		lt_forward_uploaded = NULL;
 	}
 	if (lt.forward_table)
 	{
 		static float halves[2 * LT_TABLE_ROWS][LT_TABLE_TEXELS][4];
+		static float sent[2 * LT_TABLE_ROWS][LT_TABLE_TEXELS][4];
 
 		memcpy(halves, lt.texels, sizeof(lt.texels));
 		memcpy(halves[LT_TABLE_ROWS], lt.previous_texels, sizeof(lt.previous_texels));
@@ -2649,8 +2666,15 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			halves[skip][4][3] = (float)LT_KIND_FLASHLIGHT;
 		for (row = 0; row < rows; row++)
 			halves[row][7][1] = lt.first_person[row] ? 1.0f : 0.0f;
-		xgpu_vulkan_image_upload(lt.forward_table, 0, 0, 0, 0, 0, LT_TABLE_TEXELS, 2 * LT_TABLE_ROWS, 1, halves,
-			LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * 2 * LT_TABLE_ROWS * 16);
+		/* (as the table: where it changed) */
+		if (lt_forward_uploaded != lt.forward_table || xgpu_vulkan_rt_checkpoints_on() ||
+			memcmp(sent, halves, sizeof(halves)))
+		{
+			xgpu_vulkan_image_upload(lt.forward_table, 0, 0, 0, 0, 0, LT_TABLE_TEXELS, 2 * LT_TABLE_ROWS, 1, halves,
+				LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * 2 * LT_TABLE_ROWS * 16);
+			memcpy(sent, halves, sizeof(halves));
+			lt_forward_uploaded = lt.forward_table;
+		}
 	}
 	/* (the forward receivers read it at the occlusion set's binding) */
 	xgpu_vulkan_lt_table_set(lt.forward_table);
@@ -4663,6 +4687,9 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	textures[6] = decals;
 	memset(&params, 0, sizeof(params));
 	params.sizes[0] = decals_alone != 0;
+	/* (lt2: the lights' highlight in the light's left half's alpha, at the
+	specular pass's albedo, lt/compose.frag; never the old pass's light) */
+	params.sizes[1] = xgpu_vulkan_lt2_on() ? 1 : 0;
 	memcpy(params.fog_screen_transforms, lt.fog_screen.transforms, sizeof(params.fog_screen_transforms));
 	memcpy(params.fog_screen_colours, lt.fog_screen.colours, sizeof(params.fog_screen_colours));
 	params.fog_screen_count[0] = lt.fog_screen.layers;

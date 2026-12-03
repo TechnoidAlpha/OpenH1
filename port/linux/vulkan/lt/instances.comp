@@ -4,8 +4,8 @@
 // level's build reads (VkAccelerationStructureInstanceKHR, sixteen words each: the row-major 3x4 transform, then
 // custom index | mask << 24, shader binding table offset | flags << 24, the bottom level's address, low then high),
 // made from what changes rarely and what changes every frame, uploaded apart:
-// - the records (six words a built instance, in built order: its given instance's index, custom index | mask << 24,
-//   offset | flags << 24, the address's low and high words, and offset | the twin's flags << 24), which the CPU writes
+// - the records (five words a built instance, in built order: its given instance's index, custom index | mask << 24,
+//   offset | flags << 24, the address's low and high words), which the CPU writes
 //   only when an instance's state other than its transform changes (rt_instance_of's, the same words);
 // - the moved instances' transforms (thirteen words each: the given index, then the transform), which MOVE scatters
 //   into the transforms kept on the GPU (twelve words a given instance), before the build's own pass reads them.
@@ -18,7 +18,7 @@ layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint MODE = 0u;
 
 // the upload (the scene's own, written by the CPU before the submission): four words (the moves' count, the built
-// instances' count, whether the twin is written, the moves' first word), the records from word 4, the moves at theirs
+// instances' count, 0 (reserved), the moves' first word), the records from word 4, the moves at theirs
 layout(set = 0, binding = 0, std430) readonly buffer Upload
 {
     uint words[];
@@ -28,15 +28,11 @@ layout(set = 0, binding = 1, std430) buffer Transforms
 {
     uint words[];
 } transforms;
-// the scene's instances, and its twin's (every object triangle a candidate: its own flags word)
+// the scene's instances
 layout(set = 0, binding = 2, std430) writeonly buffer Scene
 {
     uint words[];
 } scene;
-layout(set = 0, binding = 3, std430) writeonly buffer Twin
-{
-    uint words[];
-} twin;
 
 void main()
 {
@@ -53,24 +49,11 @@ void main()
     }
     if (index >= upload.words[1])
         return;
-    uint record = 4u + index * 6u, given = upload.words[record], out_at = index * 16u;
-    bool twinned = upload.words[2] != 0u;
+    uint record = 4u + index * 5u, given = upload.words[record], out_at = index * 16u;
     for (uint word = 0u; word < 12u; word++)
-    {
-        uint value = transforms.words[given * 12u + word];
-        scene.words[out_at + word] = value;
-        if (twinned)
-            twin.words[out_at + word] = value;
-    }
+        scene.words[out_at + word] = transforms.words[given * 12u + word];
     scene.words[out_at + 12u] = upload.words[record + 1u];
     scene.words[out_at + 13u] = upload.words[record + 2u];
     scene.words[out_at + 14u] = upload.words[record + 3u];
     scene.words[out_at + 15u] = upload.words[record + 4u];
-    if (twinned)
-    {
-        twin.words[out_at + 12u] = upload.words[record + 1u];
-        twin.words[out_at + 13u] = upload.words[record + 5u];
-        twin.words[out_at + 14u] = upload.words[record + 3u];
-        twin.words[out_at + 15u] = upload.words[record + 4u];
-    }
 }

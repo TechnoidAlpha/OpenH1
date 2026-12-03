@@ -12,7 +12,8 @@
 // Banerjee et al. 2005; alpha = sqrt(1 / (2 kappa)): lt2_sky_lobe's lobe) for the sky and the cone. Every water pixel
 // of the block gets the block's light (rgb the radiance, linear; a 1 where it met the scene or a sky not black), the
 // others 0. No reflection scale (the water's cube map is a picture of the sky the game draws, which a miss reads).
-// own: the layer's rectangle (the window's corners), x of block the block's side.
+// own: the layer's rectangle (the window's corners), x of block the block's side, y nonzero each texel taken
+// cleared (as the glass's).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN ivec4 rectangle; ivec4 block;
@@ -66,5 +67,8 @@ void main()
             uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
             bool water = !(words.x == 0u && words.y == 0u && words.z == 0u);
             imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), water ? light : vec4(0.0));
+            // (taken: cleared for the next draw, where the stream asks, as the glass's)
+            if (water && own.block.y != 0)
+                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
         }
 }

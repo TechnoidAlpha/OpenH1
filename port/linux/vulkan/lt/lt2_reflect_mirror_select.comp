@@ -1,0 +1,70 @@
+// LT2_REFLECT_MIRROR_SELECT.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's mirrors): where the lighting's resolution is below the output's (scale above
+// 1), the output's pixels whose reflection is a mirror's, its lobe narrower than what the upsample keeps: alpha (the
+// surface's own roughness and its normal's turn to the next output pixels: lt2_reflect_alpha2) at most the scale's
+// lighting pixel's angle there (own.sizes.z output pixels' angle). Their reflection the upsample would blur (the
+// lighting's texel stands for scale x scale output pixels of a sharp reflected image); a rough lobe's is already
+// wider than that texel. One thread an output pixel: the full mirrors' image cleared (a 0), and the mirrors (with a
+// specular lobe and a specular albedo past the lane's threshold, as the selection's) put in the mirrors' list, its
+// count and the mirror trace's groups counted by the GPU (LT2_REFLECT_MIRROR_HEADER).
+// own: the output's corners (its rays'); sizes x, y the output's size, z the scale, w the list's capacity; at x the
+// list's first word; rectangle the output's pixels within the window (the corners clamped to it).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define LT2_OWN ivec4 full_corners; uvec4 sizes; uvec4 at; ivec4 rectangle;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_pixel.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LIST lt2_buffers[LT2_BUFFER_OWN_REFLECT].words
+
+bool mirror(ivec2 pixel)
+{
+    Lt2ReflectPixel r;
+    if (!lt2_reflect_full_surface(pixel, own.full_corners, ivec2(own.sizes.xy), r))
+        return false;
+    if (((r.guide.z >> 24) & 255u) == 0u)
+        return false;
+    vec3 specular = lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, pixel).rgb;
+    if (lt2_luminance(specular) < uintBitsToFloat(pass.lane[LT2_LANE_REFLECT].x))
+        return false;
+    vec3 v;
+    vec3 normal = lt2_reflect_normal(r, v);
+    float limit = lt2_pixel_angle(r.width) * float(own.sizes.z);
+    return lt2_reflect_alpha2(r, normal) <= limit * limit;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
+    bool inside = all(lessThan(pixel, own.rectangle.zw)), chosen = false;
+    if (inside)
+    {
+        imageStore(lt2_float_out[LT2_REFLECT_FULL_MIRRORS], pixel, vec4(0.0));
+        chosen = mirror(pixel);
+    }
+    if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+    {
+        LIST[LT2_REFLECT_MIRROR_HEADER + 1u] = 1u;
+        LIST[LT2_REFLECT_MIRROR_HEADER + 2u] = 1u;
+    }
+    uvec4 ballot = subgroupBallot(chosen);
+    uint count = subgroupBallotBitCount(ballot);
+    if (count == 0u)
+        return;
+    uint base = 0u;
+    if (subgroupElect())
+    {
+        base = atomicAdd(LIST[LT2_REFLECT_MIRROR_HEADER + 3u], count);
+        atomicMax(LIST[LT2_REFLECT_MIRROR_HEADER], (min(base + count, own.sizes.w) + 63u) / 64u);
+    }
+    base = subgroupBroadcastFirst(base);
+    uint index = base + subgroupBallotExclusiveBitCount(ballot);
+    if (chosen && index < own.sizes.w)
+        LIST[own.at.x + index] = uint(pixel.x) | (uint(pixel.y) << 16);
+}

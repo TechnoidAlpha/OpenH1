@@ -269,3 +269,19 @@ void halo_lt2_effects_group(const void *vertices, short vertex_type, long vertex
 	if (count)
 		xgpu_backend_lt_effects(capture.quads, (unsigned long)count, eye);
 }
+
+/* ---------- the materials' names (port/linux/game/lt2_material_names.c) */
+
+_Static_assert(sizeof(struct xgpu_lt_material_name) == 256, "a material's name's size, as the game's side has it");
+
+/* count names (XGPU_STREAM_LT_MATERIAL_NAMES' form) sent, or (count 0)
+every name forgotten; with lt2 asked for (HALO_LT2=1) */
+void halo_lt2_material_names(const void *names, unsigned long count)
+{
+	static int wanted = -1;
+
+	if (wanted < 0)
+		wanted = getenv("HALO_LT2") && atoi(getenv("HALO_LT2")) > 0;
+	if (wanted)
+		xgpu_backend_lt_material_names(names, count);
+}

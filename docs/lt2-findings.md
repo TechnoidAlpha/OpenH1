@@ -175,3 +175,12 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 - **halo_replay doesn't link on rt2/lt2** (host_kernel_times): rt2_bench can't run on the branch. Given to lane A.
 - **rt2_bench has no lt2 view**: an lt2 light view and mask views in halo_replay's view_read. Given to lane C.
 - **The old pass is 3-6% under the reference in open shade**, 6.5% in the doorway, probably the radiance cache's under-delivery (#1713). Medium sure.
+
+## Round 4 (the new features), lanes A, F, I
+
+- **Auto exposure's key**: derived at first from sunlit ground alone (0.36), 3.3 stops above a b30 outdoor frame's metered light, which is half shade; now the meter's own median on b30's outdoor frames (0.036). The meter itself was right (checked against the picture). Whether dark rooms lift enough is the maintainer's call on the Beta (XGPU_HDR_CAMERA_STRENGTH 0.65; 0.75 if too dark).
+- **The stair-step on floors and ceilings** (the maintainer's find): a pixel lit by every light in its tile's merged list (the union of its pixels' 4-unit cells), so a light listed by one cell lit whole tiles. Now each pixel's own cell list, and a smooth trace weight instead of a cap and a drawn light. Fixed (lane F), confirmed by one picture.
+- **The door panels' orange, dim highlight**: the highlight reaches the screen through the reflection albedo (ratio x T_refl), small and tinted on those panels; any clamp or precision there tints and dims it. Not a table entry: given to lane H (the specular-pass albedo on its own path).
+- **Effects in reflections cost 0.32-0.37 ms** (0.12 the build, 0.19 the trace's candidate tests). Next: a per-ray cap of layers, or the effects' BLAS as one more instance of the scene's TLAS (one walk, one build fewer).
+- **The scene's TLAS build is 0.30 ms every frame**, and any AS build here has about 0.05-0.1 ms fixed; full barriers in outside work serialize early AS builds.
+- **run.sh's guard** `pgrep -f Applications/OpenH1/...` matched its own ssh command line; now `[A]pplications`.

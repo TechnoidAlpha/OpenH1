@@ -20,12 +20,12 @@
 #include "scene_records.glsl"
 
 // the instances' masks (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_*): the structure; the objects as the eye sees them
-// (every bit but the structure's, the first-person models', the viewer's own body in first person, which the raster
-// does not draw, and the glows, which no ray meets: an object, one that casts no shadow, and any class of object a
-// later bit names, 0x40 and 0x80, found without a change here); the first-person weapon and hands, in a view of their
-// own
+// (an object, one that casts no shadow, one classed still, 0x40: not the structure, the first-person models, the
+// viewer's own body in first person, which the raster does not draw, the glows, which no ray meets, nor the effects'
+// boxes, 0x80, lane I's: procedural, no triangle of the raster's); the first-person weapon and hands, in a view of
+// their own
 #define LT2_VIS_MASK_STRUCTURE 0x01u
-#define LT2_VIS_MASK_OBJECTS 0xD2u
+#define LT2_VIS_MASK_OBJECTS 0x52u
 #define LT2_VIS_MASK_FIRST_PERSON 0x04u
 
 // ---------- the alpha test (lt/e1.frag's alpha_passes, candidate_material, candidate_texel, cone_footprint)
