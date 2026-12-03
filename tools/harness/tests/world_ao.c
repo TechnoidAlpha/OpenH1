@@ -281,11 +281,6 @@ char const *halo_world_ao_ray_queries_missing(void)
 	return backend_ready && !ray_queries ? "none here" : NULL;
 }
 
-int halo_world_ao_lt2(void)
-{
-	return 0;
-}
-
 void platform_log(const char *format, ...)
 {
 	(void)format;

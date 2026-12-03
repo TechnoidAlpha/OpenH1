@@ -1003,11 +1003,6 @@ int halo_world_ao_ray_queries(void)
 	return xgpu_backend_capabilities.ray_queries != 0;
 }
 
-int halo_world_ao_lt2(void)
-{
-	return xgpu_backend_capabilities.lt2 != 0;
-}
-
 char const *halo_world_ao_ray_queries_missing(void)
 {
 	/* (said once the backend is ready: its capabilities are zeros before) */

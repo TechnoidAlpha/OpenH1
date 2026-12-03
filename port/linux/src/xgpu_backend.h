@@ -124,10 +124,6 @@ struct xgpu_backend_capabilities
 	display.temporal_aa technique, by a sequence of its guide's length
 	(port/linux/game/motion_vectors.c) */
 	BOOL ray_reconstruction;
-	/* the ray-traced lighting drawn by lt2 (docs/lt2.md), which reads the
-	window's objects' shapes (port/linux/game/world_ao.c's
-	world_ao_window_begin); the old light pass reads none of them */
-	BOOL lt2;
 };
 
 extern struct xgpu_backend_capabilities xgpu_backend_capabilities;

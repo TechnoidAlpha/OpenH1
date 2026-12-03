@@ -332,9 +332,6 @@ GPU's ray queries (FALSE until it has said: "world" is drawn), and why not
 where it has said it does not (NULL: it does, or has not said) */
 int halo_world_ao_ray_queries(void);
 char const *halo_world_ao_ray_queries_missing(void);
-/* the ray-traced lighting drawn by lt2, which reads the window's objects'
-shapes (xgpu_backend_capabilities' lt2; the old light pass reads none) */
-int halo_world_ao_lt2(void);
 /* ... its scene (port/linux/src/xgpu_stream.h's WORLD_AO_MESH, _INSTANCES):
 a mesh, count triangles of nine floats (id 0: every mesh let go of), and
 the frame's instances of the meshes (struct world_ao_instance, as
