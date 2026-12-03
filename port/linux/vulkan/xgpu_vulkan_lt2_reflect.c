@@ -51,6 +51,10 @@ light (1) adds about 1/255 or less, and is left out
 maxComputeWorkGroupCount[0], 65535 groups) */
 #define LT2_REFLECT_MOST (65535u * LT2_REFLECT_GROUP)
 
+/* (xgpu_vulkan_lt2_reflect_scale.c's) */
+void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_reflect_scale_prepare(void);
+
 static struct
 {
 	int read, debug, light_shadows;
@@ -130,6 +134,9 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 		reflect.list = list;
 		reflect.capacity = capacity;
 	}
+	/* (the materials' reflection scales: their buffer in its slot, made
+	again a bake at a time: xgpu_vulkan_lt2_reflect_scale.c) */
+	xgpu_vulkan_lt2_reflect_scale_frame(frame);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_REFLECT, reflect.image);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_REFLECT, reflect.list);
 	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_REFLECT, 0, LT2_REFLECT_LIST * 4u, 0);
@@ -156,6 +163,7 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 void xgpu_vulkan_lt2_reflect_prepare(void)
 {
+	xgpu_vulkan_lt2_reflect_scale_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");

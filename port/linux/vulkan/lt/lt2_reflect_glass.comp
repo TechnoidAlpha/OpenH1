@@ -9,6 +9,7 @@
 // reflections' are (lt2_reflect_ray). Into LT2_REFLECT_GLASS_LIGHT (RGBA16F, the layer's size): rgb the radiance, a 1
 // where the ray met the scene or a sky that is not black, 0 not (the glass's reflection stage reads it in its cube
 // map's texel's place: xgpu_spirv.c's lt_reflection_texel; Halo's mask, tint and Fresnel after it).
+// Its brightness the level's reflection scale (lt2_reflect_scale.glsl's default: glass's shader has no evaluation).
 // own: the layer's rectangle (its window's corners, which may be another size than lt2's frame: the window's, where
 // lt2 lights a reduced one) and its width in pixels for the rays' cone.
 #version 460
@@ -36,6 +37,6 @@ void main()
     // (the ray off the glass along itself: the glass is not in the scene, what is behind it is)
     float met;
     vec3 radiance = lt2_reflect_ray(p + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
-        vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met);
+        vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met) * lt2_reflect_scale_default();
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)), met));
 }

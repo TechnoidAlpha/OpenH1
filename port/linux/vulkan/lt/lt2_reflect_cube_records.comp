@@ -1,0 +1,31 @@
+// LT2_REFLECT_CUBE_RECORDS.COMP
+//
+// lt2, lane H (lt2_reflect_scale.glsl): one cube map's classic term at the measurement's samples whose material
+// reflects it: its faces in the lane's slots (LT2_SCALE_FACES), own.cube.x a material whose cube map it is (the
+// samples' materials with the same cube slot take it). One thread a sample.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 cube;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_scale.glsl"
+
+layout(local_size_x = 64) in;
+
+#define SCALE lt2_buffers[LT2_SCALE_BUFFER].words
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= LT2_SCALE_SAMPLES)
+        return;
+    uint at = LT2_SCALE_RECORDS + i * LT2_SCALE_RECORD_WORDS, material = SCALE[at];
+    if (material >= LT2_SCALE_MATERIALS)
+        return;
+    uint slot = table.words[LT2_EVAL_WORDS(own.cube.x) + LT2_EVAL_CUBE_SLOT];
+    uint eval = LT2_EVAL_WORDS(material);
+    if (slot == 0u || table.words[eval + LT2_EVAL_CUBE_SLOT] != slot)
+        return;
+    vec3 d = lt2_unfold(unpackSnorm2x16(SCALE[at + 1u]));
+    SCALE[at + 4u] = floatBitsToUint(max(lt2_scale_luminance(lt2_scale_classic_environment(d, eval)), 0.0));
+}
