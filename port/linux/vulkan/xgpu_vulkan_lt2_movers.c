@@ -257,7 +257,8 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
 	written[0] = LT2_IMAGE_MOVERS;
-	if (xgpu_vulkan_lt2_dispatch(frame, "lt2_movers.comp", groups, NULL, 0, written, 1))
+	if (xgpu_vulkan_lt2_dispatch(frame, movers.debug ? "lt2_movers_debug.comp" : "lt2_movers.comp", groups, NULL, 0,
+		written, 1))
 		frame->movers = movers.image;
 }
 
