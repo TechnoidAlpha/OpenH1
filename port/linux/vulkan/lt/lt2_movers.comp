@@ -259,10 +259,14 @@ void main()
     // else r 1 inside the box, g the share of its 8 probes filled for their cells, b the share of those in the open)
     // (=7: the structure's still light (in a, as the view shows it) and the objects' from the grid, each as a grey of
     // its decade: 0.1 under 0.01, 0.35 to 0.1, 0.65 to 1, 1 past)
-    if (pass.lane[LT2_LANE_MOVERS].z == 7u && kind != LT2_VIS_KIND_NONE)
+    // (=8: the same with the structure's light from the grid too, in place of its still light)
+    if ((pass.lane[LT2_LANE_MOVERS].z == 7u || pass.lane[LT2_LANE_MOVERS].z == 8u) && kind != LT2_VIS_KIND_NONE)
     {
-        float v = dot(kind == LT2_VIS_KIND_STRUCTURE ? lt2_fetch(LT2_IMAGE_STILL, pixel).rgb : result.rgb,
-            vec3(0.2126, 0.7152, 0.0722));
+        vec3 grid = vec3(0.0);
+        if (kind == LT2_VIS_KIND_STRUCTURE && pass.lane[LT2_LANE_MOVERS].z == 8u)
+            lt2_probe_at(p, shaded, grid);
+        float v = dot(kind != LT2_VIS_KIND_STRUCTURE ? result.rgb : pass.lane[LT2_LANE_MOVERS].z == 8u ? grid :
+            lt2_fetch(LT2_IMAGE_STILL, pixel).rgb, vec3(0.2126, 0.7152, 0.0722));
         float grey = v < 0.01 ? 0.1 : v < 0.1 ? 0.35 : v < 1.0 ? 0.65 : 1.0;
         result = vec4(vec3(grey), grey);
     }
