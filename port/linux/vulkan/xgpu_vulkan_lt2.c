@@ -1043,6 +1043,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_up.comp", groups, &up, sizeof(up), &written, 1))
 			return 0;
 	}
+	/* (the replay's views: the light at the lighting's resolution) */
+	xgpu_vulkan_lt2_view_keep(&frame, frame.scale > 1 ? lt2.light_low : lt2.final);
 	xgpu_vulkan_rt_bounce_set(lt2.final);
 	if (!lt2.said_drawn)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light drawn (%ux%u, lit at %ux%u: scale %d)", frame.full_width,

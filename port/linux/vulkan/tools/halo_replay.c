@@ -25,6 +25,7 @@ again at each "reload" request.
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_stream.h"
 
@@ -177,12 +178,17 @@ static const char *vulkan_view_setting(const char *name)
 		snprintf(guide, sizeof(guide), "HALO_LT_GUIDE_VIEW=%s", name + 6);
 		return guide;
 	}
+	/* (lt2's, HALO_LT2=1: nothing to turn on, a setting no code reads) */
+	if (name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_mask")))
+		return "HALO_LT2_VIEWS=1";
 	return name && (!strcmp(name, "denoise") || !strcmp(name, "sample") || !strcmp(name, "light")) ?
 		"HALO_LT_DENOISE_PROBE=1" : NULL;
 }
 
 /* "denoise": the denoiser's temporal stage (lt/denoise_temporal.frag's PROBE fields); "sample": the diffuse sample
-it took (rgb, a the bounce's count); "light": the denoised diffuse irradiance (rgb, a its deviation) */
+it took (rgb, a the bounce's count); "light": the denoised diffuse irradiance (rgb, a its deviation); with HALO_LT2=1,
+"lt2": lt2's diffuse light (rgb, E / pi) and "lt2_mask": r the vis's kind, g the suns' visibility, b the bake held
+(xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_view_read; tools/lt2_reference.py) */
 static int vulkan_view_read(const char *name, struct host_render_replay_view *view)
 {
 	int which = !vulkan_view_setting(name) ? -1 : !strcmp(name, "sample") ? 1 : !strcmp(name, "light") ? 2 : 0;
@@ -192,6 +198,16 @@ static int vulkan_view_read(const char *name, struct host_render_replay_view *vi
 	uint16_t *halves;
 
 	memset(view, 0, sizeof(*view));
+	if (name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_mask")))
+	{
+		if (!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask"), &view->values, &width, &height))
+			return 0;
+		view->width = width;
+		view->height = height;
+		view->fields = 4;
+		view->names = vulkan_light_view_names;
+		return 1;
+	}
 	/* (a guide: its texels as the pass drew them, r g b a) */
 	if (name && !strncmp(name, "guide_", 6))
 	{

@@ -362,6 +362,16 @@ int xgpu_vulkan_lt2_bake_ready(void);
 bake_changed region baked again): a reader of the bake that waits for a
 change's bake compares it with its value at the change */
 uint32_t xgpu_vulkan_lt2_bake_serial(void);
+/* the replay's views of lt2 (port/linux/vulkan/tools/halo_replay.c: rt_view
+"lt2" and "lt2_mask", tools/lt2_reference.py): the last frame's images kept
+by the frame (_view_keep: the light lt2_final drew, at the lighting's
+resolution, and the frame's vis, direct and still), then read back, four
+floats a pixel at the lighting's resolution into *values (malloc'd, the
+caller's): which 0 the diffuse light (E / pi, rgb; a 1), 1 the mask (r the
+vis's kind, LT2_VIS_KIND_*; g the suns' visibility, direct's a; b 1 where
+the bake holds the pixel, still's a; a 0). 0 none (no lt2 frame drawn) */
+void xgpu_vulkan_lt2_view_keep(const struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *light);
+int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32_t *height);
 /* an event: what is in the boxes (low, high pairs, world units) changed
 (a still light or object demoted, a door, a BSP switch): its texels baked
 again. The first form may bake all again */

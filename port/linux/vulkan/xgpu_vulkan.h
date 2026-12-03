@@ -474,6 +474,9 @@ int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uin
 first) into *words (malloc'd, the caller's to free), as read_halves; -1 if
 the image is not RGBA32Uint (HALO_LT_MATERIAL_CHECK's words) */
 int xgpu_vulkan_read_words(struct xgpu_vulkan_image *image, uint32_t layer, uint32_t **words);
+/* an RGBA32F image's layer as it is (four floats a pixel) into *floats, as
+read_words (-1 another format; lt2's light, the replay's views) */
+int xgpu_vulkan_read_floats(struct xgpu_vulkan_image *image, uint32_t layer, float **floats);
 /* a 2D colour image's bytes' digest (0: none), waiting for the GPU */
 uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image);
 /* a layer's first level copied, after the work recorded so far, into a
@@ -1092,6 +1095,14 @@ making's number (a new one: its texels undefined until cleared, the
 kept half too). shown 0: the hits read none of it (its header's mesh 0,
 checking), its texels kept */
 uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made);
+/* (the backend's own instance mask bit beside xgpu_stream.h's XGPU_WORLD_AO_
+INSTANCE_*, never sent: here, not there, so the recordings' key stands) an
+object instance whose facts class it still (XGPU_WORLD_RT_FACT_STILL:
+scenery that can never move) and that has not been seen to move, with its
+OBJECT bit: lt2's bake's rays take it as the still world (lt/lt2_bake.glsl's
+LT2_BAKE_MASK_STILL), every other ray as the object it is (xgpu_vulkan_rt.c's
+rt_instance_of) */
+#define XGPU_VULKAN_INSTANCE_STILL 64u
 /* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0

@@ -6503,6 +6503,19 @@ int xgpu_vulkan_read_words(struct xgpu_vulkan_image *image, uint32_t layer, uint
 	return 1;
 }
 
+int xgpu_vulkan_read_floats(struct xgpu_vulkan_image *image, uint32_t layer, float **floats)
+{
+	size_t size = (size_t)image->description.width * image->description.height * 16;
+
+	*floats = NULL;
+	if (image->description.format != XGPU_VULKAN_FORMAT_RGBA32F)
+		return -1;
+	if (!readback(image, layer, (VkDeviceSize)size) || !(*floats = malloc(size)))
+		return 0;
+	memcpy(*floats, vk.readback_mapped, size);
+	return 1;
+}
+
 int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, void *pixels, uint32_t bytes_per_row,
 	int tone_map)
 {

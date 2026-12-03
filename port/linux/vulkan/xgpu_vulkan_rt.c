@@ -2568,6 +2568,111 @@ uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, u
 	return found;
 }
 
+/* the still objects (XGPU_VULKAN_INSTANCE_STILL: rt_instance_of) as lt2's
+bake sees them: each one's signature (its mesh's triangles and vertices
+and its transform: not its mesh's id, the load's order) and its box (its
+mesh's bounding sphere placed, grown by twice its radius and 2 world units:
+the shadow, sky and bounce about it), sorted by signature, this call's and
+the last's. hash: the set's (the disk cache's key); the boxes of the still
+objects that came or went since the last call (a demoted one's at its
+place before) into boxes, their count (most + 1: more than most). reset:
+the set taken as it is, no change said. Declared in xgpu_vulkan_lt2_bake.c */
+#define RT_STILL_MOST XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM
+struct rt_still
+{
+	uint64_t signature;
+	float box[2][3];
+};
+static struct rt_still rt_still_sets[2][RT_STILL_MOST];
+static uint32_t rt_still_counts[2];
+static int rt_still_now, rt_still_said;
+
+int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most, int reset);
+static uint32_t rt_instance_flags(uint32_t given);
+
+static int rt_still_order(const void *a, const void *b)
+{
+	uint64_t x = ((const struct rt_still *)a)->signature, y = ((const struct rt_still *)b)->signature;
+
+	return x < y ? -1 : x > y;
+}
+
+static int rt_still_box(const struct rt_still *still, float (*boxes)[2][3], int found, int most)
+{
+	if (found < most)
+		memcpy(boxes[found], still->box, sizeof(still->box));
+	return found + 1;
+}
+
+int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most, int reset)
+{
+	struct rt_still *now = rt_still_sets[rt_still_now ^ 1], *before = rt_still_sets[rt_still_now];
+	uint32_t index, count = 0, a = 0, b = 0;
+	int found = 0;
+
+	hash[0] = 0xcbf29ce484222325ull;
+	hash[1] = 0x84222325cbf29ce4ull;
+	for (index = 0; index < rt.given_count && count < RT_STILL_MOST; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh = given->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[given->mesh] : NULL;
+		uint64_t signature[2] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+		uint32_t shape[2];
+		float scale = 0.0f, centre[3], reach;
+		int row, axis;
+
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT || !mesh || rt_instance_flags(index) != SCENE_INSTANCE_STILL_BIT)
+			continue;
+		shape[0] = mesh->count;
+		shape[1] = mesh->vertex_count;
+		rt_store_hash_words(signature, shape, 2u);
+		rt_store_hash_words(signature, (const uint32_t *)given->transform, 12u);
+		for (row = 0; row < 3; row++)
+		{
+			float length = sqrtf(given->transform[0][row] * given->transform[0][row] +
+				given->transform[1][row] * given->transform[1][row] + given->transform[2][row] * given->transform[2][row]);
+
+			scale = length > scale ? length : scale;
+			centre[row] = given->transform[row][0] * mesh->centre[0] + given->transform[row][1] * mesh->centre[1] +
+				given->transform[row][2] * mesh->centre[2] + given->transform[row][3];
+		}
+		reach = 3.0f * mesh->radius * scale + 2.0f;
+		if (!isfinite(reach))
+			continue;
+		now[count].signature = signature[0] ^ (signature[1] << 1);
+		for (axis = 0; axis < 3; axis++)
+		{
+			now[count].box[0][axis] = centre[axis] - reach;
+			now[count].box[1][axis] = centre[axis] + reach;
+		}
+		count++;
+	}
+	qsort(now, count, sizeof(*now), rt_still_order);
+	for (index = 0; index < count; index++)
+		rt_store_hash_words(hash, (const uint32_t *)&now[index].signature, 2u);
+	/* (the sorted sets' difference: what came, what went) */
+	while (!reset && (a < rt_still_counts[rt_still_now] || b < count))
+	{
+		if (b == count || (a < rt_still_counts[rt_still_now] && before[a].signature < now[b].signature))
+			found = rt_still_box(&before[a++], boxes, found, most);
+		else if (a == rt_still_counts[rt_still_now] || now[b].signature < before[a].signature)
+			found = rt_still_box(&now[b++], boxes, found, most);
+		else
+		{
+			a++;
+			b++;
+		}
+	}
+	if (count != rt_still_counts[rt_still_now] && rt_still_said < 8)
+	{
+		rt_still_said++;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %u still objects in the still world", count);
+	}
+	rt_still_now ^= 1;
+	rt_still_counts[rt_still_now] = count;
+	return found > most ? most + 1 : found;
+}
+
 /* count words of what the emitters' list is made from, after this
 frame's others (0: no room) */
 static int rt_emitter_sources_put(const void *words, uint32_t count)
@@ -6294,6 +6399,11 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	}
 	instance->instanceCustomIndex = given->owner;
 	instance->mask = given->kind;
+	/* (an object classed still and never seen to move: the still world's
+	bit too, lt2's bake's, XGPU_VULKAN_INSTANCE_STILL) */
+	if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && given >= rt.given && given < rt.given + rt.given_count &&
+		rt_instance_flags((uint32_t)(given - rt.given)) == SCENE_INSTANCE_STILL_BIT)
+		instance->mask |= XGPU_VULKAN_INSTANCE_STILL;
 	/* (its mesh, for the hit table: ray queries have no other use for it) */
 	instance->instanceShaderBindingTableRecordOffset = given->mesh;
 	/* (the structure's opaque geometry stops a ray at once, its

@@ -4,6 +4,12 @@ XGPU_VULKAN_LT2_BAKE.C
 lt2, lane C (xgpu_vulkan_lt2.h, docs/lt2.md): the bake of the still world's
 light on the structure's triangles, its disk cache, and the still image.
 
+THE STILL WORLD: the structure (with the static placements it holds) and
+the objects classed still (XGPU_VULKAN_INSTANCE_STILL: scenery that can
+never move, by the game's world_rt_source_still, not yet seen to move).
+Their set is in the cache's key; one that comes or goes later (a demoted
+one's place too) is baked again where it stands, as bake_changed's boxes.
+
 THE BAKE. The light store's lattice (xgpu_vulkan_rt.c's rt_store_*: each
 triangle of the level's structure a lattice of texels as fine as its
 lightmap texel, xgpu_vulkan_rt_store_lattice), its texels in lt2's own
@@ -72,10 +78,11 @@ uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
+int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most, int reset);
 
 /* the bake's version (a change of what a texel holds or how it is made:
 the disk cache's files of another are not read) */
-#define LT2_BAKE_VERSION 2u
+#define LT2_BAKE_VERSION 3u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 #define LT2_BAKE_SUNS 8
@@ -144,7 +151,7 @@ static struct
 	of what it is of */
 	uint64_t made;
 	uint32_t count, mesh, triangles;
-	uint64_t geometry[2];
+	uint64_t geometry[2], still_set[2];
 	/* the lamps: their words (xgpu_vulkan_lt2_bake.c's lamp_words), their
 	count, hash, and what they were made from (the emitters' set's number,
 	lane D's still lights' hash, the suns' hash) */
@@ -902,6 +909,27 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 			return;
 		}
 	}
+	/* (the still objects, XGPU_VULKAN_INSTANCE_STILL: their set in the
+	key; those that came or went since the last frame baked again, a
+	demoted one's place too; a set that changes before the bake begins
+	keeps it waiting) */
+	{
+		float still_boxes[LT2_BAKE_BOXES][2][3];
+		uint64_t before[2];
+		int changes;
+
+		memcpy(before, bake.still_set, sizeof(before));
+		changes = xgpu_vulkan_rt_store_still(bake.still_set, still_boxes, LT2_BAKE_BOXES, bake.state == LT2_BAKE_WAITING);
+		if (memcmp(before, bake.still_set, sizeof(before)))
+			bake.steady = 0.0f;
+		if (changes > LT2_BAKE_BOXES)
+		{
+			if (bake.state == LT2_BAKE_BAKING || bake.state == LT2_BAKE_WHOLE)
+				bake.boxes_all = 1;
+		}
+		else if (changes > 0)
+			xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])still_boxes, changes);
+	}
 	bake.waited += frame->delta > 0.0f ? frame->delta : 0.0f;
 	bake.steady += frame->delta > 0.0f ? frame->delta : 0.0f;
 	/* (the lamps made again where what they come from changed; the bake
@@ -954,6 +982,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		lt2_bake_hash(bake.key, settings, sizeof(settings));
 		lt2_bake_hash(bake.key, bake.geometry, sizeof(bake.geometry));
 		lt2_bake_hash(bake.key, bake.lights, sizeof(bake.lights));
+		lt2_bake_hash(bake.key, bake.still_set, sizeof(bake.still_set));
 		if (lt2_bake_load())
 		{
 			bake.state = LT2_BAKE_WHOLE;
@@ -1058,4 +1087,83 @@ void xgpu_vulkan_lt2_bake_changed(const float (*boxes)[2][3], int count)
 		}
 		memcpy(bake.boxes[bake.boxes_count++], boxes[index], sizeof(bake.boxes[0]));
 	}
+}
+
+/* ---------- the replay's views of lt2 (xgpu_vulkan_lt2.h's) */
+
+static struct
+{
+	struct xgpu_vulkan_image *light, *vis, *direct, *still;
+} lt2_view;
+
+void xgpu_vulkan_lt2_view_keep(const struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *light)
+{
+	lt2_view.light = light;
+	lt2_view.vis = frame->vis;
+	lt2_view.direct = frame->direct;
+	lt2_view.still = frame->still;
+}
+
+int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32_t *height)
+{
+	float *light = NULL;
+	uint32_t *vis = NULL;
+	uint16_t *direct = NULL, *still = NULL;
+	uint32_t w, h, x, y, light_width;
+	int ok = 0;
+
+	*values = NULL;
+	if (!lt2_view.light || !lt2_view.vis)
+		return 0;
+	w = xgpu_vulkan_image_description(lt2_view.vis)->width;
+	h = xgpu_vulkan_image_description(lt2_view.vis)->height;
+	light_width = xgpu_vulkan_image_description(lt2_view.light)->width;
+	if (light_width < 2u * w || xgpu_vulkan_image_description(lt2_view.light)->height < h)
+		return 0;
+	/* (the lanes' images at the vis's size, else left out) */
+	if (lt2_view.direct && (xgpu_vulkan_image_description(lt2_view.direct)->width != w ||
+		xgpu_vulkan_image_description(lt2_view.direct)->height != h))
+		lt2_view.direct = NULL;
+	if (lt2_view.still && (xgpu_vulkan_image_description(lt2_view.still)->width != w ||
+		xgpu_vulkan_image_description(lt2_view.still)->height != h))
+		lt2_view.still = NULL;
+	if (which == 0 ? xgpu_vulkan_read_floats(lt2_view.light, 0, &light) != 1 :
+		xgpu_vulkan_read_words(lt2_view.vis, 0, &vis) != 1 ||
+		(lt2_view.direct && xgpu_vulkan_read_halves(lt2_view.direct, 0, &direct) != 1) ||
+		(lt2_view.still && xgpu_vulkan_read_halves(lt2_view.still, 0, &still) != 1))
+		goto done;
+	*values = malloc((size_t)w * h * 4 * sizeof(float));
+	if (!*values)
+		goto done;
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+		{
+			size_t at = (size_t)y * w + x;
+			float *out = *values + at * 4;
+
+			if (which == 0)
+			{
+				memcpy(out, light + ((size_t)y * light_width + x) * 4, 3 * sizeof(float));
+				out[3] = 1.0f;
+				continue;
+			}
+			out[0] = vis[at * 4] == LT2_VIS_NONE ? (float)LT2_VIS_KIND_NONE : (float)(vis[at * 4 + 3] >> 24);
+			out[1] = direct ? lt2_bake_half(direct[at * 4 + 3]) : 0.0f;
+			out[2] = still && lt2_bake_half(still[at * 4 + 3]) > 0.0f ? 1.0f : 0.0f;
+			out[3] = 0.0f;
+		}
+	*width = w;
+	*height = h;
+	ok = 1;
+done:
+	if (!ok)
+	{
+		free(*values);
+		*values = NULL;
+	}
+	free(light);
+	free(vis);
+	free(direct);
+	free(still);
+	return ok;
 }

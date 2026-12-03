@@ -9,8 +9,9 @@
 // normals describe, Hanika 2021), at the triangle's interpolated normal:
 //   - the still lamps' direct light: RIS over LT2_BAKE_CANDIDATES lamps drawn by their power (the level's emissive
 //     triangles, each drawn by the solid angle it fills where that is well defined; lane D's still point, spot and
-//     panel lights, by lane D's own functions), one shadow ray through the still world (RT_MASK_STRUCTURE: the structure and the scenery that never
-//     moves), alpha-tested, tinted by the transparent surfaces it passes; its direction for the dominant direction;
+//     panel lights, by lane D's own functions), one shadow ray through the still world (LT2_BAKE_MASK_STILL: the
+//     structure and the scenery that never moves), alpha-tested, tinted by the transparent surfaces it passes; its
+//     direction for the dominant direction;
 //   - each sun's visibility (lane D's first LT2_BAKE_SUNS_HELD suns: one ray a sun, along its axis where its disk is
 //     sharp, else a point of its disk, as lane F's lt2_suns draws them), for the bounce and the bake's readers;
 //   - the gather: the sky's light and every bounce, two techniques by the balance heuristic: one cosine ray (at its
@@ -45,7 +46,11 @@
 #define LT2_BAKE_REACH 4096.0
 #define LT2_BAKE_PI 3.14159265358979323846
 
+// the still world the bake's rays meet: the structure (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_STRUCTURE, the static
+// placements it holds with it) and the objects classed still (XGPU_VULKAN_INSTANCE_STILL: scenery that can never
+// move, xgpu_vulkan_rt.c's rt_instance_of)
 #define RT_MASK_STRUCTURE 0x01u
+#define LT2_BAKE_MASK_STILL 0x41u
 
 // ---------- the work's texel
 
@@ -270,13 +275,13 @@ bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
     return false;
 }
 
-// the light the still world lets through the segment from origin along d for t_max: 0 where it is blocked, else the
-// product of the transparent surfaces' transmissions on it
+// the light the still world (its structure and still objects) lets through the segment from origin along d for
+// t_max: 0 where it is blocked, else the product of the transparent surfaces' transmissions on it
 vec3 lt2_bake_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
 {
     vec3 through = vec3(1.0);
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE, origin, 0.0,
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_BAKE_MASK_STILL, origin, 0.0,
         d, t_max))
     {
         vec3 let_through;
@@ -309,7 +314,7 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
     hit.through = vec3(1.0);
     hit.instance = 0u;
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, RT_MASK_STRUCTURE, origin, 0.0, d, t_max))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_STILL, origin, 0.0, d, t_max))
     {
         vec3 unused;
         if (lt2_bake_candidate(q, d, cone, unused))
@@ -323,7 +328,7 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
         hit.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     }
     rayQueryEXT again;
-    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, RT_MASK_STRUCTURE, origin, 0.0,
+    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_STILL, origin, 0.0,
         d, hit.t))
     {
         vec3 let_through;
