@@ -11,8 +11,10 @@
 //      albedo's luminance, so that the compose's product with it shows the colour itself
 // The lane's buffer (LT2_BUFFER_OWN_REFLECT): words 0 to 2 the trace's indirect dispatch (x the groups, y and z 1),
 // word 3 the list's count; words 4 to 7 the same of the mirrors' list (LT2_REFLECT_MIRROR_HEADER: the pixels at the
-// output's resolution whose lobe is narrower than the lighting's pixel, xgpu_vulkan_lt2_reflect.c's mirrors); from
-// word LT2_REFLECT_LIST the list (its capacity the lane row's y), then the mirrors' list: a pixel a word, x | y << 16.
+// output's resolution whose lobe is narrower than the lighting's pixel, xgpu_vulkan_lt2_reflect.c's mirrors); words 8
+// to 15 the mirrors' two tile lists' (LT2_REFLECT_TILE_HEADERS); from word LT2_REFLECT_LIST the list (its capacity the
+// lane row's y), then the mirrors' list (a pixel a word, x | y << 16), the two tile lists (a tile a word) and the
+// tiles' stamps.
 // Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
 // LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky).
 // The reflect image (LT2_IMAGE_REFLECT): rgb the reflected radiance, a 0 not traced, else 1 plus the narrow suns'
@@ -33,8 +35,13 @@
 #ifndef LT2_REFLECT_GLSL
 #define LT2_REFLECT_GLSL
 
-#define LT2_REFLECT_LIST 8u
+#define LT2_REFLECT_LIST 16u
 #define LT2_REFLECT_MIRROR_HEADER 4u
+// (the mirrors' tiles, 8 x 8 output pixels each, where the lighting's selection found a shining texel within one
+// texel: two lists in turn, this frame's and the last's (its tiles' mirrors cleared before this frame's are chosen),
+// their headers at words 8 and 12 as the others'; their places and the tiles' stamps given by the kernels' own)
+#define LT2_REFLECT_TILE_HEADERS 8u
+#define LT2_REFLECT_TILE 8
 // (the mirrors' reflection at the output's resolution, RGBA16F: rgb as the reflect image's, a 1 where traced)
 #define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)

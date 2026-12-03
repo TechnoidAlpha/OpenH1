@@ -39,7 +39,9 @@ light (1) adds about 1/255 or less, and is left out
 (HALO_LT2_REFLECT_LEAST, read once, for the checkpoints) */
 #define LT2_REFLECT_LEAST 0.004f
 /* (lt/lt2_reflect.glsl's) */
-#define LT2_REFLECT_LIST 8u
+#define LT2_REFLECT_LIST 16u
+#define LT2_REFLECT_TILE_HEADERS 8u
+#define LT2_REFLECT_TILE 8u
 #define LT2_REFLECT_MIRROR_HEADER 4u
 #define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
 #define LT2_REFLECT_GROUP 64u
@@ -62,6 +64,13 @@ static struct
 	int read, debug, light_shadows;
 	float least;
 	struct xgpu_vulkan_image *image, *mirrors;
+	/* (the mirrors' tiles: the list's region this frame (0 or 1, in turn
+	on the frames that draw mirrors), the tiles' stamp, the tiles across
+	and down; fresh: the full mirrors' image to clear whole, its tiles of a
+	frame before not known) */
+	uint32_t region, stamp, tiles_x, tiles_y, laid_capacity, laid_mirrors;
+	int fresh;
+	struct xgpu_vulkan_image *mirrors_cleared;
 	struct xgpu_vulkan_buffer *list;
 	uint32_t capacity;
 	/* forward glass's: this frame's lt2 frame kept (its slots and
@@ -128,6 +137,14 @@ there (lt/lt2_reflect_mirror_trace.comp) into the full mirrors' image
 (LT2_REFLECT_FULL_MIRRORS), which the upsample's reflections' half takes in
 place of the lighting's reflection there. Rough pixels stay on the lighting's
 path. Nothing at scale 1 (the slot empty: the upsample is not drawn). */
+/* the words of the mirrors' tiles in the lane's buffer (lt/lt2_reflect.glsl's
+layout), after the list (capacity) and the mirrors' list (mirrors): the tile
+list of region k, and the tiles' stamps */
+static uint32_t lt2_reflect_tile_list(uint32_t capacity, uint32_t mirrors, uint32_t tiles, uint32_t region)
+{
+	return LT2_REFLECT_LIST + capacity + mirrors + region * tiles;
+}
+
 static void lt2_reflect_mirrors(struct xgpu_vulkan_lt2_frame *frame, uint32_t capacity, uint32_t mirrors)
 {
 	struct
@@ -136,17 +153,25 @@ static void lt2_reflect_mirrors(struct xgpu_vulkan_lt2_frame *frame, uint32_t ca
 		uint32_t sizes[4];
 		uint32_t at[4];
 		int32_t rectangle[4];
+		uint32_t tiles[4];
 	} own;
-	uint32_t groups[3];
+	uint32_t groups[3], tiles = reflect.tiles_x * reflect.tiles_y, last = reflect.region ^ 1u;
 	int written[2];
 
 	xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_FULL_MIRRORS, NULL);
-	if (frame->scale <= 1 || !mirrors)
+	if (frame->scale <= 1 || !mirrors || !tiles)
 		return;
+	/* (any frame from here that does not clear the last frame's tiles: the
+	whole image cleared next, as its tiles' list is lost) */
 	reflect.mirrors = xgpu_vulkan_lt2_image(reflect.mirrors, XGPU_VULKAN_FORMAT_RGBA16F, frame->full_width,
 		frame->full_height);
 	if (!reflect.mirrors)
+	{
+		reflect.fresh = 1;
 		return;
+	}
+	if (reflect.mirrors != reflect.mirrors_cleared)
+		reflect.fresh = 1;
 	xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_FULL_MIRRORS, reflect.mirrors);
 	memset(&own, 0, sizeof(own));
 	memcpy(own.full_corners, frame->pass->corners, sizeof(own.full_corners));
@@ -156,17 +181,56 @@ static void lt2_reflect_mirrors(struct xgpu_vulkan_lt2_frame *frame, uint32_t ca
 	own.sizes[3] = mirrors;
 	own.at[0] = LT2_REFLECT_LIST + capacity;
 	memcpy(own.rectangle, frame->full_rectangle, sizeof(own.rectangle));
+	own.tiles[0] = reflect.tiles_x;
 	if (own.rectangle[2] <= own.rectangle[0] || own.rectangle[3] <= own.rectangle[1])
+	{
+		reflect.fresh = 1;
 		return;
-	groups[0] = (uint32_t)(own.rectangle[2] - own.rectangle[0] + 7) / 8;
-	groups[1] = (uint32_t)(own.rectangle[3] - own.rectangle[1] + 7) / 8;
-	groups[2] = 1;
+	}
 	written[0] = LT2_REFLECT_FULL_MIRRORS;
 	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_REFLECT);
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_mirror_select.comp", groups, &own, sizeof(own), written, 2))
+	/* (the mirrors of the last frame cleared: its tiles', or the whole
+	image where they are not known) */
+	if (reflect.fresh)
 	{
-		/* (nothing of ours read as mirrors: the upsample's stand-in, a 0) */
+		own.at[3] = 1;
+		groups[0] = (uint32_t)(own.rectangle[2] - own.rectangle[0] + 7) / 8;
+		groups[1] = (uint32_t)(own.rectangle[3] - own.rectangle[1] + 7) / 8;
+		groups[2] = 1;
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_mirror_clear.comp", groups, &own, sizeof(own), written, 1))
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_FULL_MIRRORS, NULL);
+			reflect.fresh = 1;
+			return;
+		}
+		reflect.fresh = 0;
+		reflect.mirrors_cleared = reflect.mirrors;
+	}
+	else
+	{
+		own.at[1] = lt2_reflect_tile_list(capacity, mirrors, tiles, last);
+		own.at[2] = LT2_REFLECT_TILE_HEADERS + 4u * last;
+		own.at[3] = 0;
+		if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_reflect_mirror_clear.comp", LT2_BUFFER_OWN_REFLECT,
+			own.at[2] * 4u, &own, sizeof(own), written, 1))
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_FULL_MIRRORS, NULL);
+			reflect.fresh = 1;
+			return;
+		}
+	}
+	/* (this frame's mirrors, in this frame's tiles alone) */
+	own.at[1] = lt2_reflect_tile_list(capacity, mirrors, tiles, reflect.region);
+	own.at[2] = LT2_REFLECT_TILE_HEADERS + 4u * reflect.region;
+	own.at[3] = 0;
+	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_REFLECT);
+	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_reflect_mirror_select.comp", LT2_BUFFER_OWN_REFLECT,
+		own.at[2] * 4u, &own, sizeof(own), written, 2))
+	{
+		/* (nothing of ours read as mirrors: the upsample's stand-in, a 0;
+		this frame's tiles not cleared after, so the whole image next) */
 		xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_FULL_MIRRORS, NULL);
+		reflect.fresh = 1;
 		return;
 	}
 	(void)xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_reflect_mirror_trace.comp", LT2_BUFFER_OWN_REFLECT,
@@ -178,11 +242,39 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 	uint32_t groups[3], capacity = frame->common->lane[LT2_LANE_REFLECT][1];
 	/* (the mirrors' list at the output's resolution, after the list: every
 	output pixel, up to one dispatch's most) */
-	uint32_t mirrors = frame->scale > 1 ? frame->full_width * frame->full_height : 0u;
+	uint32_t mirrors = frame->scale > 1 ? frame->full_width * frame->full_height : 0u, tiles = 0;
 	int written[2];
+	struct
+	{
+		uint32_t tiles[4];
+		uint32_t at[4];
+		int32_t rectangle[4];
+	} own;
 
 	if (mirrors > LT2_REFLECT_MOST)
 		mirrors = LT2_REFLECT_MOST;
+	/* (the mirrors' tiles of the output, 8 x 8 pixels: lt/lt2_reflect_select.comp
+	lists those about its shining texels, the mirrors' selection's groups) */
+	memset(&own, 0, sizeof(own));
+	if (mirrors && frame->full_rectangle[2] > frame->full_rectangle[0] &&
+		frame->full_rectangle[3] > frame->full_rectangle[1])
+	{
+		uint32_t across = ((uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0]) + LT2_REFLECT_TILE - 1u) /
+			LT2_REFLECT_TILE;
+		uint32_t down = ((uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1]) + LT2_REFLECT_TILE - 1u) /
+			LT2_REFLECT_TILE;
+
+		/* (another grid, or the lists before the tiles' another size: the
+		last frame's tile list not where it was, the mirrors cleared whole) */
+		if (across != reflect.tiles_x || down != reflect.tiles_y || capacity != reflect.laid_capacity ||
+			mirrors != reflect.laid_mirrors)
+			reflect.fresh = 1;
+		reflect.laid_capacity = capacity;
+		reflect.laid_mirrors = mirrors;
+		reflect.tiles_x = across;
+		reflect.tiles_y = down;
+		tiles = across * down;
+	}
 
 	reflect.image = xgpu_vulkan_lt2_image(reflect.image, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
 	if (!reflect.image)
@@ -190,28 +282,50 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 	/* (the list made larger as the frame grows; never smaller. The old one
 	is not freed: work in flight may still read it, and the backend has no
 	deferred release of a buffer) */
-	if (!reflect.list || reflect.capacity < capacity + mirrors)
+	if (!reflect.list || reflect.capacity < capacity + mirrors + 3u * tiles)
 	{
-		struct xgpu_vulkan_buffer *list = xgpu_vulkan_lt2_buffer(LT2_REFLECT_LIST * 4u + (capacity + mirrors) * 4u);
+		struct xgpu_vulkan_buffer *list = xgpu_vulkan_lt2_buffer(LT2_REFLECT_LIST * 4u +
+			(capacity + mirrors + 3u * tiles) * 4u);
 
 		if (!list)
 			return;
 		reflect.list = list;
-		reflect.capacity = capacity + mirrors;
+		reflect.capacity = capacity + mirrors + 3u * tiles;
+		/* (a new buffer's stamps 0, its tile lists none: the mirrors cleared
+		whole next) */
+		reflect.fresh = 1;
+		reflect.stamp = 0;
 	}
 	/* (the materials' reflection scales: their buffer in its slot, made
 	again a bake at a time: xgpu_vulkan_lt2_reflect_scale.c) */
 	xgpu_vulkan_lt2_reflect_scale_frame(frame);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_REFLECT, reflect.image);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_REFLECT, reflect.list);
-	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_REFLECT, 0, LT2_REFLECT_LIST * 4u, 0);
+	/* (the lists' headers; of the tile lists', this frame's alone: the
+	last frame's tiles are cleared of their mirrors by its) */
+	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_REFLECT, 0, LT2_REFLECT_TILE_HEADERS * 4u, 0);
+	if (tiles)
+	{
+		reflect.region ^= 1u;
+		reflect.stamp = reflect.stamp + 1u ? reflect.stamp + 1u : 1u;
+		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_REFLECT, (LT2_REFLECT_TILE_HEADERS + 4u * reflect.region) * 4u, 16u, 0);
+		own.tiles[0] = reflect.stamp;
+		own.tiles[1] = reflect.tiles_x;
+		own.tiles[2] = reflect.tiles_y;
+		own.tiles[3] = (uint32_t)frame->scale;
+		own.at[0] = lt2_reflect_tile_list(capacity, mirrors, tiles, reflect.region);
+		own.at[1] = LT2_REFLECT_TILE_HEADERS + 4u * reflect.region;
+		own.at[2] = lt2_reflect_tile_list(capacity, mirrors, tiles, 2u);
+		memcpy(own.rectangle, frame->full_rectangle, sizeof(own.rectangle));
+	}
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
 	written[0] = LT2_IMAGE_REFLECT;
 	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_REFLECT);
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_select.comp", groups, NULL, 0, written, 2))
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_select.comp", groups, &own, sizeof(own), written, 2))
 	{
+		reflect.fresh = 1;
 		/* (no image of ours in the slot: the final reads its stand-in, 0) */
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_REFLECT, NULL);
 		return;
@@ -234,6 +348,7 @@ void xgpu_vulkan_lt2_reflect_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_trace.comp");
 }

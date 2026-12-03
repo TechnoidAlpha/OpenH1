@@ -1,0 +1,34 @@
+// LT2_REFLECT_MIRROR_CLEAR.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's mirrors): the full mirrors' image (LT2_REFLECT_FULL_MIRRORS) cleared where
+// the last frame chose mirrors: one group a tile of the last frame's tile list (own.at.y its first word, own.at.z its
+// header's), one thread a pixel of it. The rest of the image is 0 already (cleared whole where it was made: own.at.w 1,
+// one thread a pixel of rectangle), so this frame's mirrors' selection, which clears its own tiles, leaves no
+// mirror of a frame before. own: as the mirrors' selection's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners; uvec4 sizes; uvec4 at; ivec4 rectangle; uvec4 tiles;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LIST lt2_buffers[LT2_BUFFER_OWN_REFLECT].words
+
+void main()
+{
+    ivec2 pixel;
+    if (own.at.w != 0u)
+        pixel = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy);
+    else
+    {
+        uint item = gl_WorkGroupID.x;
+        if (item >= LIST[own.at.z + 3u])
+            return;
+        uint tile = LIST[own.at.y + item];
+        pixel = own.rectangle.xy + ivec2(int(tile % own.tiles.x), int(tile / own.tiles.x)) * LT2_REFLECT_TILE +
+            ivec2(gl_LocalInvocationID.xy);
+    }
+    if (all(lessThan(pixel, own.rectangle.zw)))
+        imageStore(lt2_float_out[LT2_REFLECT_FULL_MIRRORS], pixel, vec4(0.0));
+}
