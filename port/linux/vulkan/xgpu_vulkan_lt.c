@@ -557,6 +557,7 @@ static struct
 } lt_named[LT_NAMED];
 
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count);
+static int lt_rq_proceed_first(void);
 
 /* (lt2's kernels, built in beside this pass's: tools/vulkan_lt_shaders.py's
 LT2_KERNELS, lt2_kernels[]; HALO_LT_SHADER_DIR's as this pass's) */
@@ -566,7 +567,8 @@ VkShaderModule xgpu_vulkan_lt2_kernel(const char *source)
 
 	for (k = 0; lt2_kernels[k].source; k++)
 		if (!strcmp(lt2_kernels[k].source, source))
-			return lt_shader(lt2_kernels[k].source, lt2_kernels[k].words, lt2_kernels[k].count);
+			return lt_rq_proceed_first() ? lt_shader(lt2_kernels[k].source, lt2_kernels[k].radv,
+				lt2_kernels[k].radv_count) : lt_shader(lt2_kernels[k].source, lt2_kernels[k].words, lt2_kernels[k].count);
 	return VK_NULL_HANDLE;
 }
 
