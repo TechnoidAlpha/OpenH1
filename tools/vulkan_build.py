@@ -299,8 +299,8 @@ def ffx_bridge(n: Writer, prefix: str, label: str, build: Path, vulkan_headers: 
     """libffx_vk_linux.so beside the game, built as its CMakeLists.txt builds it (C++20, its symbols hidden but the
     API's, its thunks made from vk.xml by its tools/gen_vk_thunks.py): its path. SPIRV-Tools linked in from its
     static archive where the computer has one (Ubuntu's, the release's), its symbols private (--exclude-libs, as
-    ffx-vk-linux's CMakeLists.txt does): a player needs no SPIRV-Tools; libcrypto, libdrm and libdrm_amdgpu the
-    system's (OpenSSL 3's libcrypto.so.3 where it is built on Ubuntu 22.04, as the release is)"""
+    ffx-vk-linux's CMakeLists.txt does), and libcrypto so too: built on Ubuntu 22.04, as the release is, it needs
+    only libdrm and libdrm_amdgpu (which AMD's Vulkan driver needs too), libstdc++ and glibc 2.34"""
     library = build / "libffx_vk_linux.so"
     obj_dir = build / "host" / "obj" / "ffx-vk-linux"
     thunks = obj_dir / "vk_thunks.inc"
@@ -322,10 +322,20 @@ def ffx_bridge(n: Writer, prefix: str, label: str, build: Path, vulkan_headers: 
         n.build(outputs=obj, rule=f"{prefix}_ffx_cxx", inputs=FFX_BRIDGE_DIR / "src" / source,
                 implicit=[thunks], variables={"cflags": cflags})
         objects.append(obj)
-    spirv_archive = _static_archive(cc, "SPIRV-Tools")
-    libraries = _pkg_config("--libs", *packages[:-1]) or ""
-    libraries += (f" {spirv_archive} -Wl,--exclude-libs,libSPIRV-Tools.a" if spirv_archive else
-                  f" {_pkg_config('--libs', packages[-1]) or ''}")
+    # (libcrypto, which checks AMD's DLLs' Authenticode signatures alone, and
+    # SPIRV-Tools linked in from their static archives where the computer has
+    # them, their symbols private; else the system's shared libraries)
+    libraries = _pkg_config("--libs", "libdrm", "libdrm_amdgpu") or ""
+    private = []
+    for package, name in (("libcrypto", "crypto"), (packages[-1], "SPIRV-Tools")):
+        archive = _static_archive(cc, name)
+        if archive:
+            libraries += f" {archive}"
+            private.append(f"lib{name}.a")
+        else:
+            libraries += f" {_pkg_config('--libs', package) or ''}"
+    if private:
+        libraries += f" -Wl,--exclude-libs,{':'.join(private)}"
     n.rule(name=f"{prefix}_ffx_link",
            command=f"${prefix}_cc -shared -o $out $in {libraries} -lstdc++ -lm -ldl -lpthread -Wl,--no-undefined",
            description=f"{label} LINK $out")
