@@ -238,6 +238,17 @@ static int exposure_make(void)
 	return 1;
 }
 
+/* an image that can tell the view's surfaces from its sky: of the view's
+size, one sample, that can be sampled */
+static int exposure_surfaces_usable(struct xgpu_vulkan_image *image,
+	const struct xgpu_vulkan_image_description *view)
+{
+	const struct xgpu_vulkan_image_description *of = xgpu_vulkan_image_description(image);
+
+	return of->samples <= 1 && (of->usage & XGPU_VULKAN_USAGE_SAMPLED) && of->width == view->width &&
+		of->height == view->height && xgpu_vulkan_image_view(image);
+}
+
 static double exposure_seconds(void)
 {
 	return host_load_trace_clock(CLOCK_MONOTONIC);
@@ -352,21 +363,23 @@ static void exposure_log(double now)
 
 		if (exposure.views[k].last <= 0.0 || now - exposure.views[k].last > 1.0)
 			continue;
-		host_logf(HOST_LOG_INFO, "vulkan: auto exposure: view %d (%dx%d): metered log2 %.2f (the key %.2f, log2 -1.47), "
+		host_logf(HOST_LOG_INFO, "vulkan: auto exposure: view %d (%dx%d): metered log2 %.2f (the key %.3f), "
 			"exposure %.3f (%+.2f stops, asked for %+.2f); surfaces %.0f%% of the pixels%s, black %.0f%% of them; "
 			"the centre's value %.4f %.4f %.4f (a surface's: %s)",
 			k, exposure.views[k].rectangle[2] - exposure.views[k].rectangle[0],
 			exposure.views[k].rectangle[3] - exposure.views[k].rectangle[1], view[1], (double)XGPU_HDR_CAMERA_KEY,
 			view[2], view[0], view[3], 100.0 * view[4],
-			exposure.views[k].surfaces ? "" : " (no material pass: every pixel)", 100.0 * view[5], view[8], view[9],
+			exposure.views[k].surfaces == 1 ? " (told by the material pass)" : exposure.views[k].surfaces == 2 ?
+			" (told by the depth)" : " (every pixel)", 100.0 * view[5], view[8], view[9],
 			view[10], view[11] >= 0.5f ? "yes" : "no");
 	}
 }
 
-int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t rectangle[4], VkBuffer uniforms,
-	VkDeviceSize offset)
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulkan_image *depth,
+	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
 {
 	struct xgpu_vulkan_image *materials[3], *surfaces = NULL;
+	int told = 0;
 	const struct xgpu_vulkan_image_description *description;
 	struct exposure_meter_push meter;
 	struct exposure_adapt_push adapt;
@@ -393,18 +406,19 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t re
 		rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1];
 	if (!metered && view->last <= 0.0)
 		return 0;
-	/* (the material pass's diffuse albedo tells the surfaces from the sky:
-	this frame's, of the view's size, one sample, that can be sampled; else
-	every pixel metered) */
-	if (xgpu_vulkan_stream_material_targets(materials))
-		surfaces = materials[0];
-	if (surfaces)
+	/* (what tells the surfaces from the sky: the material pass's diffuse
+	albedo, this frame's, else the view's depth (lt2's frames have no
+	material pass of the stream's), each of the view's size, one sample,
+	that can be sampled; else every pixel metered) */
+	if (xgpu_vulkan_stream_material_targets(materials) && exposure_surfaces_usable(materials[0], description))
 	{
-		const struct xgpu_vulkan_image_description *of = xgpu_vulkan_image_description(surfaces);
-
-		if (of->samples > 1 || !(of->usage & XGPU_VULKAN_USAGE_SAMPLED) || of->width != description->width ||
-			of->height != description->height || !xgpu_vulkan_image_view(surfaces))
-			surfaces = NULL;
+		surfaces = materials[0];
+		told = 1;
+	}
+	else if (depth && exposure_surfaces_usable(depth, description))
+	{
+		surfaces = depth;
+		told = 2;
 	}
 	set = metered ? exposure_set(view, xgpu_vulkan_image_view(image), surfaces ? xgpu_vulkan_image_view(surfaces) :
 		VK_NULL_HANDLE) : VK_NULL_HANDLE;
@@ -432,8 +446,8 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t re
 		meter.info[0] = step;
 		meter.info[1] = index * EXPOSURE_STRIDE;
 		meter.info[2] = XGPU_HDR_CAMERA_BINS;
-		meter.info[3] = surfaces != NULL;
-		view->surfaces = surfaces != NULL;
+		meter.info[3] = told;
+		view->surfaces = told;
 		meter.range[0] = XGPU_HDR_CAMERA_LOG_LEAST;
 		meter.range[1] = XGPU_HDR_CAMERA_LOG_MOST;
 		meter.range[2] = (float)index;

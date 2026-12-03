@@ -4,12 +4,11 @@
 // way of the view's rectangle, its light (the frame's value made linear, as the tone map's hdr_camera takes it) as
 // Rec. 709 luminance, counted into its view's histogram of log2 luminance: bin 0 black and what is under the range,
 // bins 1 to bins - 1 the range evenly, what is over it the last. A pixel counts 4 at the view's centre, down to 2 at its
-// edges and corners (the centre twice the edges). The sky is not metered: a pixel the material pass drew no surface
-// into (its diffuse albedo's alpha under 0.5, as the compose tells the pixels it lights: lt/compose.frag; Halo's sky is
-// art at a fixed brightness) is counted, with its weight, after the bins, for the share of surfaces alone (info.w 0: no
-// material pass this frame, every pixel a surface's). Not the depth: the window's depth is cleared for the first-person
-// weapon (and a vehicle's seat) before the tone map, so its far plane is the whole world but them. A group counts into
-// shared memory, then adds its counts to the view's.
+// edges and corners (the centre twice the edges). The sky is not metered (Halo's sky is art at a fixed brightness): a
+// pixel the material pass drew no surface into (info.w 1: surfaces its diffuse albedo, the alpha under 0.5, as the
+// compose tells the pixels it lights, lt/compose.frag), else one whose depth is the far plane's (info.w 2: surfaces the
+// view's depth) is counted, with its weight, after the bins, for the share of surfaces alone (info.w 0: every pixel a
+// surface's). A group counts into shared memory, then adds its counts to the view's.
 // Not one of lt2's kernels (its own layout): built with them, lt2_ by its name alone.
 #version 460
 
@@ -31,7 +30,7 @@ layout(push_constant) uniform Meter
 {
     // the rectangle metered (x0, y0, x1, y1: its pixels, the last ones excluded)
     ivec4 rect;
-    // the step, the view's histogram's first bin, the bins (its sky's count after them), 1 where surfaces is given
+    // the step, the view's histogram's first bin, the bins (its sky's count after them), what surfaces is (above)
     ivec4 info;
     // log2 of the range's least and most, the view
     vec4 range;
@@ -57,10 +56,11 @@ void main()
     if (all(lessThan(at, meter.rect.zw)))
     {
         vec3 value = texelFetch(view, at, 0).rgb;
+        vec4 surface = texelFetch(surfaces, at, 0);
         ivec2 middle = meter.rect.xy + (meter.rect.zw - meter.rect.xy) / 2 / meter.info.x * meter.info.x +
             meter.info.x / 2;
         if (at == middle)
-            state[3 * int(meter.range.z) + 2] = vec4(value, texelFetch(surfaces, at, 0).a);
+            state[3 * int(meter.range.z) + 2] = vec4(value, meter.info.w == 2 ? 1.0 - surface.r : surface.a);
         // (not a number, or infinite: not counted; the tone map shows them as 0 and its most)
         bool finite = !any(isnan(value)) && !any(isinf(value));
         float luminance = dot(linear_of(value), vec3(0.2126, 0.7152, 0.0722));
@@ -69,7 +69,7 @@ void main()
         uint weight = 2u + uint(2.0 * clamp(1.0 - dot(off, off), 0.0, 1.0) + 0.5);
         int bin = 0;
 
-        if (meter.info.w != 0 && texelFetch(surfaces, at, 0).a < 0.5)
+        if ((meter.info.w == 1 && surface.a < 0.5) || (meter.info.w == 2 && surface.r >= 1.0))
             bin = binned;
         else if (luminance > 0.0 && log2(luminance) >= meter.range.x)
             bin = clamp(1 + int((log2(luminance) - meter.range.x) / (meter.range.y - meter.range.x) *

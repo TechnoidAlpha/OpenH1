@@ -15,14 +15,15 @@ alone.
 
 /* (xgpu_vulkan_post_tone_map, before its draw) the view's light in the
 rectangle of view metered (its surfaces': not the sky, where the material
-pass drew none; every pixel without it), its exposure adapted, and the
+pass drew none, else where depth, the view's, is the far plane's; every
+pixel without either), its exposure adapted, and the
 exposure copied
 by the GPU into the float at offset of the buffer uniforms (the tone map's
 uniforms' window.y), all as work outside the passes before the tone map's
 draw. 0 where there is no exposure for it (none could be made or metered
 yet): the float left as the CPU wrote it, 1 */
-int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *view, const int32_t rectangle[4], VkBuffer uniforms,
-	VkDeviceSize offset);
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *view, struct xgpu_vulkan_image *depth,
+	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset);
 
 /* a cut (a map's start, a camera's jump): each view's next exposure the one
 its frame asks for, at once, not adapted toward it */
