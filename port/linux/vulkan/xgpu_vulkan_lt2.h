@@ -58,6 +58,8 @@ dispatch by kernel name in the game run (HALO_KERNEL_TIMES).
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
 
+struct xgpu_dynamic_lights_block;
+
 /* ---------- the switch (frame lane) */
 
 /* HALO_LT2=1 (read once): lt2 draws the frame's light in place of the old
