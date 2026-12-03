@@ -4,7 +4,15 @@
     agent-link [@host] say "text" [--choices yes,no] [--id ID] [--wait SECONDS]
     agent-link [@host] watch [--from-start]       the outbox's lines as they come (answers, F8 reports)
     agent-link [@host] where                      the games running with the link on, and which is used
-    options for each: --run LABEL (a goat-rig run's game), --data FOLDER (a data root or its agent/ folder)
+    agent-link [@host] set NAME=value -NAME ...   HALO_LT_* / HALO_LT2_* settings set or unset in the running game
+    agent-link [@host] ab --a "NAME=1 ..." --b "NAME=0 ..." [--c "..."] [--labels A,B,C] [--text "..."]
+                                                  an A/B: F5, F6, F7 each apply a set, the player flips between them
+    agent-link [@host] spv [--folder FOLDER]      the light passes' kernels compiled here (tools/vulkan_lt_shaders.py
+                                                  --spv) and copied into FOLDER on the host
+    agent-link [@host] reload [--folder FOLDER] [--built-in]
+                                                  the running game's kernels made again from FOLDER's .spv
+    options for each: --run LABEL (a goat-rig run's game), --data FOLDER (a data root or its agent/ folder);
+    FOLDER defaults to ~/Applications/OpenH1-Beta/lt-spv (the host's)
 
 A developer's tool: the game reads it only with debug.agent_link = true in its config.toml (or HALO_AGENT_LINK=1),
 and then through two files in its data root's agent/ folder (port/linux/src/agent_link.c): inbox.jsonl, a line
@@ -15,10 +23,16 @@ owner's install (~/Applications/OpenH1*) first, else the only one; --run or --da
 before the game started is not shown (it reads only what comes after it starts).
 
 say prints the message's id; with --wait it waits for its answer and prints the outbox's line (exit 1 if none came).
-watch never ends (Claude Code's Monitor tool runs it).
+watch never ends (Claude Code's Monitor tool runs it). set, ab and reload go through the same inbox: the game sends
+each to its renderer, which applies it between two frames (port/linux/vulkan/xgpu_vulkan_dev.c); set and reload
+print the outbox's line saying the game took it (--wait SECONDS, 10 by default). The edit loop: change a kernel in
+port/linux/vulkan/lt, `spv`, then `reload`; the game's log says which kernels came from files and which failed (their
+built-in ones kept). What needs a restart: HALO_LT2 itself (lt2 on or off), and settings a lane reads once at the map's
+start (the bake's, the materials table's file).
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -105,6 +119,23 @@ def follow(path, start_at_end, until=None, seconds=None):
         time.sleep(0.25)
     return None
 
+def command(folder, outbox, line, name, seconds):
+    """a command line into the inbox, and the outbox's line saying the game took it"""
+    start = os.path.getsize(outbox) if os.path.exists(outbox) else 0
+    with open(folder + "/inbox.jsonl", "a") as handle:
+        handle.write(json.dumps(line) + "\n")
+    def taken(text):
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            return False
+        return entry.get("event") == "cmd" and entry.get("cmd") == name
+    reply = follow_from(outbox, start, taken, seconds)
+    if reply is None:
+        say_err(f"the game took no {name} in {seconds:g} s (is it running, the link on?)")
+        sys.exit(1)
+    print(reply, flush=True)
+
 def main(args):
     folder = pick(args)
     if args["command"] == "where":
@@ -114,9 +145,24 @@ def main(args):
     if args["command"] == "watch":
         follow(outbox, not args.get("from_start"))
         return
+    if args["command"] == "set":
+        command(folder, outbox, {"cmd": "set", "env": " ".join(args["words"])}, "set", args.get("wait") or 10)
+        return
+    if args["command"] == "reload":
+        line = {"cmd": "reload"}
+        if not args.get("built_in"):
+            line["dir"] = os.path.expanduser(args.get("folder") or "~/Applications/OpenH1-Beta/lt-spv")
+        command(folder, outbox, line, "reload", args.get("wait") or 10)
+        return
     ident = args.get("id") or time.strftime("m%H%M%S-") + "%04x" % random.randrange(0x10000)
-    message = {"id": ident, "text": args["text"]}
-    if args.get("choices"):
+    if args["command"] == "ab":
+        sets = [args[key] for key in ("a", "b", "c") if args.get(key) is not None]
+        labels = args.get("choices") or ["A", "B", "C"][:len(sets)]
+        message = {"id": ident, "text": args.get("text") or "A/B: " + "   ".join(
+            f"{label}: {words}" for label, words in zip(labels, sets)), "choices": labels[:len(sets)], "sets": sets}
+    else:
+        message = {"id": ident, "text": args["text"]}
+    if args.get("choices") and args["command"] == "say":
         message["choices"] = args["choices"]
     start = os.path.getsize(outbox) if os.path.exists(outbox) else 0
     with open(folder + "/inbox.jsonl", "a") as handle:
@@ -162,6 +208,26 @@ def hosts():
     return table
 
 
+def spv(host, folder):
+    """the kernels compiled here into a temporary folder (tools/vulkan_lt_shaders.py --spv), then copied into folder
+    on the host (or here)"""
+    import tempfile
+    tree = Path(__file__).resolve().parent.parent.parent
+    with tempfile.TemporaryDirectory() as made:
+        if subprocess.run([sys.executable, str(tree / "tools/vulkan_lt_shaders.py"), "--spv", made]).returncode:
+            return 1
+        names = sorted(path.name for path in Path(made).glob("*.spv"))
+        packed = subprocess.run(["tar", "-C", made, "-cf", "-", *names], capture_output=True, check=True,
+                                env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout
+        script = f'folder={folder}; mkdir -p "$folder" && tar -xf - -C "$folder" && echo "$folder"'
+        argv = ["ssh", "-T", hosts().get(host, host), "sh", "-c", repr(script)] if host else ["sh", "-c", script]
+        status = subprocess.run(argv, input=packed).returncode
+    if not status:
+        print(f"agent-link: {len(names)} kernels in {folder}{' on ' + host if host else ''}: "
+              "`agent-link reload` applies them", file=sys.stderr)
+    return status
+
+
 def usage(problem=None):
     if problem:
         print("agent-link:", problem, file=sys.stderr)
@@ -177,15 +243,16 @@ def main():
     if not argv or argv[0] in ("-h", "--help", "help"):
         usage()
     args = {"command": argv[0]}
-    if args["command"] not in ("say", "watch", "where"):
-        usage(f"{argv[0]}: say, watch or where")
+    if args["command"] not in ("say", "watch", "where", "set", "ab", "reload", "spv"):
+        usage(f"{argv[0]}: say, watch, where, set, ab, reload or spv")
     rest = argv[1:]
     words = []
     while rest:
         word = rest.pop(0)
-        if word in ("--choices", "--id", "--wait", "--run", "--data") and rest:
+        if word in ("--choices", "--labels", "--id", "--wait", "--run", "--data", "--a", "--b", "--c", "--text",
+                    "--folder") and rest:
             value = rest.pop(0)
-            if word == "--choices":
+            if word in ("--choices", "--labels"):
                 args["choices"] = [choice.strip() for choice in value.split(",") if choice.strip()]
             elif word == "--wait":
                 args["wait"] = float(value)
@@ -193,7 +260,9 @@ def main():
                 args[word[2:]] = value
         elif word == "--from-start":
             args["from_start"] = True
-        elif word.startswith("--"):
+        elif word == "--built-in":
+            args["built_in"] = True
+        elif word.startswith("--") and not (args["command"] == "set" and word.startswith("-")):
             usage(f"{word}: not an option")
         else:
             words.append(word)
@@ -201,8 +270,17 @@ def main():
         if len(words) != 1:
             usage('say "text": one text, quoted')
         args["text"] = words[0]
+    elif args["command"] == "set":
+        if not words:
+            usage("set NAME=value -NAME ...: at least one")
+        args["words"] = words
+    elif args["command"] == "ab":
+        if words or not args.get("a") or not args.get("b"):
+            usage('ab --a "NAME=1 ..." --b "NAME=0 ..." [--c "..."]')
     elif words:
         usage(f"{args['command']} takes no text")
+    if args["command"] == "spv":
+        sys.exit(spv(host, args.get("folder") or "~/Applications/OpenH1-Beta/lt-spv"))
     program = REMOTE + "\nmain(json.loads(" + repr(json.dumps(args)) + "))\n"
     try:
         if host:
