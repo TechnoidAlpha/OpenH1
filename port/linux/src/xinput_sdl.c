@@ -1650,8 +1650,16 @@ practice keys' (port/linux/game/practice.c), which are not among the
 keyboard's actions (their bits are full) */
 int halo_named_binding_held(const char *setting)
 {
+	return halo_named_keys_held(config_player_string(0, setting));
+}
+
+/* whether keys named as a binding setting names them ("F5, Mouse 4") are
+held now, read at each call: the raw keyboard's, which the game's own key
+state (input_key_is_down) does not have outside a typed line or the console
+(XInputDebugGetKeystroke passes only those keystrokes) */
+int halo_named_keys_held(const char *text)
+{
 	struct platform_input_state input;
-	const char *text = config_player_string(0, setting);
 	int slot;
 
 	if (!text || !*text)
@@ -2456,7 +2464,10 @@ second (tools/scorecard). An event is "<start>[-<end>] <action>":
     gyro_calibrate       its calibration asked for at start, once
     key=<action>         a keyboard action held (its config.toml name,
                          controls.<action>: move_forward, walk), start
-                         to end, as its key would be (halo_keyboard_actions)
+                         to end, as its key would be (halo_keyboard_actions);
+                         or a key named as the bindings name them (key=F5),
+                         held on the raw keyboard start to end, as a person's
+                         would be (the agent link's choices' keys)
     up, down, left, right
                          the D-pad held, start to end (a menu's moves)
 
@@ -2488,8 +2499,9 @@ static struct test_script_event
 	/* (gyro=, tilt=: the rates or the direction in x, y and z) */
 	int gyro, tilt, gyro_button, stick_touch, gyro_calibrate;
 	float z;
-	/* (key=: the keyboard action held, plus one) */
-	int key;
+	/* (key=: the keyboard action held, plus one; or a key of the raw
+	keyboard's, its scancode plus one) */
+	int key, raw_key;
 	/* (p<n>: the controller's port, 0 for the first) */
 	int port;
 } test_script[TEST_SCRIPT_EVENTS];
@@ -2601,7 +2613,14 @@ static void test_script_parse(const char *script)
 			}
 			if (!event->key)
 			{
-				platform_log("test input: script: no keyboard action \"%s\": left out", action + 4);
+				int input = halo_input_from_name(action + 4);
+
+				if (input > 0 && input < SDL_SCANCODE_COUNT)
+					event->raw_key = input + 1;
+			}
+			if (!event->key && !event->raw_key)
+			{
+				platform_log("test input: script: no keyboard action or key \"%s\": left out", action + 4);
 				continue;
 			}
 		}
@@ -2845,11 +2864,49 @@ static void test_script_mouse(struct platform_input_state *state)
 /* (sdl_platform.c's platform_pump_events, its input lock held, after the
 window's events) the scripted mouse's own, as its events would bring them:
 its button held or let go, its motion */
-void halo_test_input_pump(struct platform_input_state *state, unsigned char *buttons_pressed)
+/* (halo_test_input_pump) the script's raw keys (key=F5) held on the keyboard
+from start to end, and let go of after, as a person's would be */
+static void test_script_raw_keys(struct platform_input_state *state, unsigned char *keys_pressed)
+{
+	static unsigned char held[SDL_SCANCODE_COUNT];
+	double t;
+	int index, scancode;
+
+	if (!test_script_on)
+		return;
+	t = sim_trace_scenario_seconds() + 1e-6;
+	for (scancode = 0; scancode < SDL_SCANCODE_COUNT; scancode++)
+		held[scancode] = held[scancode] ? 1 : 0;
+	for (index = 0; index < test_script_count; index++)
+	{
+		struct test_script_event const *event = &test_script[index];
+
+		if (!event->raw_key || t < event->start || t >= event->end)
+			continue;
+		scancode = event->raw_key - 1;
+		if (!held[scancode])
+		{
+			keys_pressed[scancode] = 1;
+			platform_log("test input: script: key %s down", SDL_GetScancodeName((SDL_Scancode)scancode));
+		}
+		state->keys[scancode] = 1;
+		held[scancode] = 2;
+	}
+	for (scancode = 0; scancode < SDL_SCANCODE_COUNT; scancode++)
+		if (held[scancode] == 1)
+		{
+			state->keys[scancode] = 0;
+			held[scancode] = 0;
+		}
+}
+
+void halo_test_input_pump(struct platform_input_state *state, unsigned char *buttons_pressed,
+	unsigned char *keys_pressed)
 {
 	int kind;
 
 	test_script_mouse(state);
+	test_script_raw_keys(state, keys_pressed);
 	if (test_latency.state < 0 || !test_latency_on())
 		return;
 	kind = test_latency_advance(SDL_GetTicksNS());
