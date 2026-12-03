@@ -120,6 +120,9 @@ vec3 lt2_offset_ray(vec3 p, vec3 n)
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
+// (the RADV form's, AMD's: the footprint as two dot products a diameter, fewer values live in the walk; the plain
+// form's, NVIDIA's, as it was, faster there)
+#ifdef LT_RQ_PROCEED_FIRST
 void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 du1, vec2 du2, out vec2 dx, out vec2 dy)
 {
     dx = dy = vec2(0.0);
@@ -138,6 +141,28 @@ void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 du1, vec2 du2
     dx = (dot(a0, k2) - s2 * p0) * du1 + (dot(a0, k1) - s1 * p0) * du2;
     dy = (dot(a1, k2) - s2 * p1) * du1 + (dot(a1, k1) - s1 * p1) * du2;
 }
+#else
+void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+{
+    dx = dy = vec2(0.0);
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane), facing = dot(d, plane);
+    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+        return;
+    vec3 across[2];
+    lt2_across(d, across[0], across[1]);
+    vec2 duv[2];
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 v = across[k] * wide;
+        v -= d * (dot(v, plane) / facing);
+        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
+        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+    }
+    dx = duv[0];
+    dy = duv[1];
+}
+#endif
 
 uint lt2_candidate_material(rayQueryEXT q)
 {
@@ -160,6 +185,7 @@ vec3 lt2_hit_vec3(uint at)
         uintBitsToFloat(table.words[at + 2u]));
 }
 
+#ifdef LT_RQ_PROCEED_FIRST
 vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 {
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
@@ -184,6 +210,33 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
+#else
+vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+    vec2 uv[3];
+    vec3 position[3];
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
+    }
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 dx, dy;
+    lt2_cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
+    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
+}
+#endif
 
 // a candidate taken (it blocks: opaque, or alpha-tested and its alpha passes), or not, and then the light it lets
 // through (a transparent one's tint, linear; 1 an alpha-tested one's cut-out)
@@ -275,6 +328,10 @@ struct Lt2Receiver
     // shadows the eye; a wall the gun clips into does not darken it), and the weapon and hands shadow it from its own
     // point (lt/e1.frag's from_eye, weapon_here)
     bool weapon;
+#ifndef LT_RQ_PROCEED_FIRST
+    // (kept, the plain form's: NVIDIA's; the RADV form makes them where used, fewer registers across the walks)
+    vec3 origin, weapon_start;
+#endif
 };
 
 // where its rays start (the eye at the weapon's pixels, else its point off its surface by its position's error) and
@@ -286,12 +343,20 @@ vec3 lt2_receiver_facing(Lt2Receiver r)
 
 vec3 lt2_receiver_origin(Lt2Receiver r)
 {
+#ifdef LT_RQ_PROCEED_FIRST
     return r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, lt2_receiver_facing(r));
+#else
+    return r.origin;
+#endif
 }
 
 vec3 lt2_receiver_weapon_start(Lt2Receiver r)
 {
+#ifdef LT_RQ_PROCEED_FIRST
     return r.p + lt2_receiver_facing(r) * (0.004 + 1.5 * lt2_pixel_wide(r.p));
+#else
+    return r.weapon_start;
+#endif
 }
 
 void lt2_receiver_origins(inout Lt2Receiver r)
@@ -301,6 +366,11 @@ void lt2_receiver_origins(inout Lt2Receiver r)
     r.weapon = false;
 #else
     r.weapon = lt2_first_person(r.owner);
+#endif
+#ifndef LT_RQ_PROCEED_FIRST
+    vec3 facing = dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
+    r.origin = r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, facing);
+    r.weapon_start = r.p + facing * (0.004 + 1.5 * lt2_pixel_wide(r.p));
 #endif
 }
 
@@ -331,6 +401,9 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
         all(lessThan(pixel, corners.zw));
 }
 
+// (the RADV form's, AMD's: one walk a call, its steps a rolled loop; the plain form's, NVIDIA's: the walks apart, as
+// they were, faster there)
+#ifdef LT_RQ_PROCEED_FIRST
 // the light one ray from the receiver's origin along the unit d for t_max lets through (lt2_through's two walks), and
 // at the weapon's pixels whether the weapon and hands leave the segment from its own point to weapon_end clear
 // (lt2_weapon_clear's): the three walks one ray query's, in one loop kept rolled, so a kernel inlines the walk and
@@ -410,6 +483,31 @@ vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
     return lt2_receiver_ray(r, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE),
         lt2_receiver_weapon_start(r) + d * LT2_SUN_REACH);
 }
+#else
+// the light through toward a point (target) or along a direction (sun: d, as far as LT2_SUN_REACH), from the
+// receiver's origin; short ends the segment that far before the target (an emitter's own body)
+vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
+{
+    vec3 ray = target - r.origin;
+    float length_to = length(ray);
+    if (!(length_to > short_by))
+        return vec3(1.0);
+    vec3 d = ray / length_to;
+    vec3 through = lt2_through(r.origin, d, length_to - short_by, mask, skip);
+    if (r.weapon && any(greaterThan(through, vec3(0.0))) && !lt2_weapon_clear(r.weapon_start, target))
+        through = vec3(0.0);
+    return through;
+}
+
+vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
+{
+    vec3 through = lt2_through(r.origin, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+    if (r.weapon && any(greaterThan(through, vec3(0.0))) &&
+        !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * LT2_SUN_REACH))
+        through = vec3(0.0);
+    return through;
+}
+#endif
 
 // ---------- the suns
 
@@ -475,6 +573,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         // (none of its disk above the surface's horizon)
         if (dot(r.n, f) <= -half_sin)
             continue;
+#ifdef LT_RQ_PROCEED_FIRST
         // (a sharp sun one ray to its middle, a wide one LT2_SUN_FILL_RAYS of the fixed pattern: one call of the ray,
         // its loop kept rolled)
         vec3 seen = vec3(0.0);
@@ -487,6 +586,25 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
                 seen += lt2_receiver_through_sun(r, d);
         }
         seen /= float(rays);
+#else
+        // (the plain form's, NVIDIA's: the sharp sun's ray and the fill's apart, as they were)
+        vec3 seen = vec3(0.0);
+        if (half_cos >= LT2_SUN_SHARP_COS)
+        {
+            if (dot(r.n, f) > 0.0)
+                seen = lt2_receiver_through_sun(r, f);
+        }
+        else
+        {
+            for (int k = 0; k < LT2_SUN_FILL_RAYS; k++)
+            {
+                vec3 d = lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
+                if (dot(r.n, d) > 0.0)
+                    seen += lt2_receiver_through_sun(r, d);
+            }
+            seen /= float(LT2_SUN_FILL_RAYS);
+        }
+#endif
         light += sun.colour.rgb * seen * axis;
         // (its highlight where lane H's sun shine has none: lt2_shine_wide_sun)
         if (alpha > 0.0 && lt2_shine_wide_sun(s, sun) && dot(normal, f) > 0.0)

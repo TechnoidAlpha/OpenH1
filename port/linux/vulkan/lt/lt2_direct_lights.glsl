@@ -48,12 +48,17 @@ void main()
 #ifdef LT2_DIRECT_NO_SHINE
     // (a tile none of whose pixels has a highlight: lt2_tiles.comp's test, lt2_shine_alpha 0 at each)
     float alpha = 0.0;
-#else
+#elif defined(LT_RQ_PROCEED_FIRST)
+    // (the RADV form's: the normal and view made again at each light, not kept across the walks)
     float alpha;
     {
         vec3 normal, v;
         alpha = lt2_shine_alpha(pixel, r, normal, v);
     }
+#else
+    // (the plain form's, NVIDIA's: made once, kept)
+    vec3 normal, v;
+    float alpha = lt2_shine_alpha(pixel, r, normal, v);
 #endif
     vec3 direct = vec3(0.0), shine = vec3(0.0);
 #ifdef LT2_DIRECT_WITH_SUNS
@@ -100,8 +105,10 @@ void main()
         float lobe = 0.0;
         if (alpha > 0.0)
         {
+#if defined(LT_RQ_PROCEED_FIRST) || defined(LT2_DIRECT_NO_SHINE)
             vec3 normal, v;
             lt2_shine_frame(r, normal, v);
+#endif
             lobe = lt2_shine_lobe(normal, v, normalize(to - r.p), alpha);
         }
         rest_light += e * (1.0 - t);
