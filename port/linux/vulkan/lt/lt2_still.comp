@@ -1,0 +1,16 @@
+// LT2_STILL.COMP
+//
+// lt2, lane C (xgpu_vulkan_lt2.h, docs/lt2.md): the still image (LT2_IMAGE_STILL): the bake's light at the structure's pixels. A stub until the lane writes it: none held.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    imageStore(lt2_float_out[LT2_IMAGE_STILL], pixel, vec4(0.0));
+}

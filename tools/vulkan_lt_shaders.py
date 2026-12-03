@@ -165,6 +165,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
 # Not KERNELS' (the workbench's reloads and their names are the plain set's)
 RADV_KERNELS = [(f"{name}_radv", source, [*defines, "LT_RQ_PROCEED_FIRST"]) for name, source, defines in KERNELS
                 if source == "e1.frag"]
+# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .rgen, found
+# by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
+# xgpu_vulkan_lt2_kernel looks up by its source's name)
+LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
+               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".rgen")]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -233,13 +238,18 @@ def text(glslang=None, validate=True) -> str:
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
-                             KERNELS + RADV_KERNELS))
-    for (name, _, _), words in zip(KERNELS + RADV_KERNELS, made):
+                             KERNELS + RADV_KERNELS + LT2_KERNELS))
+    for (name, _, _), words in zip(KERNELS + RADV_KERNELS + LT2_KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
             lines.append("\t" + ", ".join(f"0x{value:08x}" for value in values[start:start + 8]) + ",")
         lines += ["};", ""]
+    # (lt2's kernels by their sources' names: xgpu_vulkan_lt2.c's xgpu_vulkan_lt2_kernel)
+    lines.append("static const struct { const char *source; const uint32_t *words; size_t count; } lt2_kernels[] = {")
+    for name, source, _ in LT2_KERNELS:
+        lines.append(f'\t{{ "{source}", {name}, sizeof({name}) / sizeof(uint32_t) }},')
+    lines += ["\t{ NULL, NULL, 0 }", "};", ""]
     return "\n".join(lines)
 
 
@@ -248,7 +258,7 @@ def depfile_text(output: str) -> str:
     script (read when the build runs, so a new include is in the next build's list)"""
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
-    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".glsl"))
+    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".rgen", ".glsl"))
     # (the output as the build named it; the sources relative to where it runs, the checkout)
     return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, Path(__file__)]) + "\n"
 
@@ -283,7 +293,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         return 1
     if args.check:
-        print(f"{len(KERNELS)} light-transport kernels compile, and {len(RADV_KERNELS)} of their RADV set")
+        print(f"{len(KERNELS)} light-transport kernels compile, {len(RADV_KERNELS)} of their RADV set and {len(LT2_KERNELS)} lt2 kernels")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds

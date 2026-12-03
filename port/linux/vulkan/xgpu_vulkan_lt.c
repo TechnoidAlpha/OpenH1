@@ -46,6 +46,7 @@ read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_indirect.h"
 #include "xgpu_vulkan_lt_lights.h"
 
@@ -443,6 +444,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_table_halves(int32_t lights[4])
 
 int xgpu_vulkan_lt_live(void)
 {
+	/* (lt2 lights the level live always: no lightmap) */
+	if (xgpu_vulkan_lt2_on())
+		return xgpu_vulkan_lt_mode() != 0;
 	return xgpu_vulkan_lt_mode() && lt.live;
 }
 
@@ -546,6 +550,20 @@ static struct
 	VkShaderModule module;
 	const char *source;
 } lt_named[LT_NAMED];
+
+static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count);
+
+/* (lt2's kernels, built in beside this pass's: tools/vulkan_lt_shaders.py's
+LT2_KERNELS, lt2_kernels[]; HALO_LT_SHADER_DIR's as this pass's) */
+VkShaderModule xgpu_vulkan_lt2_kernel(const char *source)
+{
+	int k;
+
+	for (k = 0; lt2_kernels[k].source; k++)
+		if (!strcmp(lt2_kernels[k].source, source))
+			return lt_shader(lt2_kernels[k].source, lt2_kernels[k].words, lt2_kernels[k].count);
+	return VK_NULL_HANDLE;
+}
 
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count)
 {
@@ -820,6 +838,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_inputs_next(struct xgpu_vulkan_image *i
 {
 	struct xgpu_vulkan_image *next;
 
+	/* (lt2 keeps no frame before's inputs) */
+	if (xgpu_vulkan_lt2_on())
+		return inputs;
 	if (!lt.spare || lt.previous != inputs)
 		return inputs;
 	next = lt.spare;
@@ -3964,6 +3985,12 @@ void xgpu_vulkan_lt_prepare(void)
 {
 	int mode = lt_mode_drawn();
 
+	/* (lt2: its kernels in the old pass's place, xgpu_vulkan_lt2.c) */
+	if (mode && xgpu_vulkan_lt2_on())
+	{
+		xgpu_vulkan_lt2_prepare();
+		return;
+	}
 	if (mode && lt_shaders())
 		lt_prepare(mode);
 }
@@ -4838,6 +4865,9 @@ void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float draw
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
+	/* (lt2, HALO_LT2=1: the new pipeline's frame in this pass's place) */
+	if (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_on())
+		return xgpu_vulkan_lt2_draw(inputs, pass, cells, block);
 	int scale = inputs ? lt_scale_for(xgpu_vulkan_image_description(inputs)->width,
 		xgpu_vulkan_image_description(inputs)->height) : 1;
 

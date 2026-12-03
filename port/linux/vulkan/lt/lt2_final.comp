@@ -1,0 +1,63 @@
+// LT2_FINAL.COMP
+//
+// lt2, the frame lane (xgpu_vulkan_lt2.h, docs/lt2.md): the light image the compose and Halo's own shaders read
+// (LT2_IMAGE_FINAL: RGBA32F, twice the frame's width), as the old pass's FINAL writes it with the level lit live
+// (lt/e1.frag's FINAL with LIGHTS_REAL: no sun share taken off, alpha 1): its left half the diffuse light, E / pi;
+// its right half the reflections' radiance. The diffuse light is
+//   a structure pixel the bake holds: still x the share the objects leave (movers' a) + direct
+//   an object's pixel:                 the probes' still light (movers' rgb) + direct
+//   else:                              direct
+// HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec3 lt2_hue(uint h)
+{
+    h = (h ^ 61u) ^ (h >> 16); h *= 9u; h ^= h >> 4; h *= 0x27d4eb2du; h ^= h >> 15;
+    return vec3(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0;
+}
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    Lt2Vis v = lt2_vis_read(pixel);
+    vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel), direct = lt2_fetch(LT2_IMAGE_DIRECT, pixel);
+    vec4 movers = lt2_fetch(LT2_IMAGE_MOVERS, pixel), reflected = lt2_fetch(LT2_IMAGE_REFLECT, pixel);
+    vec3 diffuse = direct.rgb;
+    if (v.kind == LT2_VIS_KIND_STRUCTURE && still.a > 0.0)
+        diffuse += still.rgb * movers.a;
+    else if (v.kind != LT2_VIS_KIND_NONE)
+        diffuse += movers.rgb;
+    vec3 shine = reflected.a > 0.0 ? reflected.rgb : vec3(0.0);
+    switch (pass.size.z)
+    {
+    case LT2_VIEW_VIS:
+        diffuse = v.kind == LT2_VIS_KIND_NONE ? vec3(0.0) : lt2_hue(v.mesh * 7919u + v.triangle);
+        shine = vec3(0.0);
+        break;
+    case LT2_VIEW_STILL:
+        diffuse = still.rgb;
+        shine = vec3(0.0);
+        break;
+    case LT2_VIEW_DIRECT:
+    case LT2_VIEW_LIGHTS:
+        diffuse = direct.rgb;
+        shine = vec3(0.0);
+        break;
+    case LT2_VIEW_MOVERS:
+        diffuse = v.kind == LT2_VIS_KIND_STRUCTURE ? vec3(movers.a) : movers.rgb;
+        shine = vec3(0.0);
+        break;
+    case LT2_VIEW_REFLECT:
+        diffuse = vec3(0.0);
+        break;
+    }
+    diffuse = max(diffuse, vec3(0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)), 1.0));
+}

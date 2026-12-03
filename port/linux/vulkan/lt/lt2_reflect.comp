@@ -1,0 +1,16 @@
+// LT2_REFLECT.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2.h, docs/lt2.md): the reflect image (LT2_IMAGE_REFLECT): one reflection ray at the pixels that shine. A stub until the lane writes it: none.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(0.0));
+}

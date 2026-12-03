@@ -1650,6 +1650,11 @@ uint32_t xgpu_vulkan_rt_material_class(uint32_t material)
 }
 
 /* where this frame's animated values start in the hit table (words) */
+uint32_t xgpu_vulkan_rt_scene_records_at(void)
+{
+	return RT_HIT_SCENE;
+}
+
 uint32_t xgpu_vulkan_rt_eval_frame_at(void)
 {
 	return RT_HIT_EVAL_FRAME + rt.eval_frame * XGPU_WORLD_RT_MATERIALS * 8u;

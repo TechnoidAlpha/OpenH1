@@ -1,0 +1,16 @@
+// LT2_DIRECT.COMP
+//
+// lt2, lane F (xgpu_vulkan_lt2.h, docs/lt2.md): the direct image (LT2_IMAGE_DIRECT): the suns' and the changing lights' direct light. A stub until the lane writes it: none, the suns seen.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+}

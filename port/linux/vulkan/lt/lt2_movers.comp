@@ -1,0 +1,16 @@
+// LT2_MOVERS.COMP
+//
+// lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the movers image (LT2_IMAGE_MOVERS): the objects' still light, the objects' shadows on the still light. A stub until the lane writes it: no object light, nothing blocked.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+}

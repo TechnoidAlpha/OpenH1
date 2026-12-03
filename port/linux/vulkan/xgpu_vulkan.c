@@ -5487,6 +5487,22 @@ copies and a blit outside the passes, between barriers as wide as the
 replay's (inspect_after): what came before done, what comes after waiting.
 Its transfers take no numbers (the next frame's first barrier is the wide
 one) */
+/* (lt2's) the next outside work's name for the timings: its kernel's
+source (NULL: the pass owner's) */
+void xgpu_vulkan_outside_kernel(const char *name)
+{
+	outside_kernel = name;
+}
+
+/* (lt2's) the device its own pipelines and sets are made on, as the FSR's */
+void xgpu_vulkan_lt2_device(struct xgpu_vulkan_fsr_device *device)
+{
+	device->device = vk.device;
+	device->get_device_proc_addr = vkGetDeviceProcAddr;
+	device->memory = vk.memory_properties;
+	device->cache = vk.pipeline_cache;
+}
+
 VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
 	struct xgpu_vulkan_image *const *written, uint32_t written_count)
 {
@@ -6191,6 +6207,26 @@ static struct xgpu_vulkan_buffer *buffer_create(uint32_t size, int host)
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
 {
 	return buffer_create(size, BUFFER_HOST);
+}
+
+/* (lt2's, xgpu_vulkan_lt2.c) a buffer in the device's memory alone, which
+kernels write and indirect dispatches read; not mapped, its words as the GPU
+left them (lt2 clears it before its first read) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
+{
+	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
+
+	if (!buffer)
+		return NULL;
+	if (!buffer_make(size, BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, BUFFER_DEVICE, &buffer->buffer,
+		&buffer->memory, &buffer->mapped))
+	{
+		free(buffer);
+		return NULL;
+	}
+	buffer->host = BUFFER_DEVICE;
+	buffer->size = size;
+	return buffer;
 }
 
 /* (the mirror's segments, in bar memory where there is some: what the CPU

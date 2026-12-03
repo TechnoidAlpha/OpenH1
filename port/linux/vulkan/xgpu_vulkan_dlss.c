@@ -61,6 +61,7 @@ Render thread alone, as the core.
 */
 
 #include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_framegen.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -1258,7 +1259,7 @@ int xgpu_vulkan_dlss_lt_selected(void)
 		/* (by the GPU's vendor alone: NVIDIA's RTX GPUs Ray Reconstruction;
 		every other GPU our own denoiser. An NVIDIA GPU without it says why,
 		once) */
-		dlss.lt_selected = dlss.ready && dlss.rr_ready && dlss.lt_pack ? 1 : -1;
+		dlss.lt_selected = dlss.ready && dlss.rr_ready && dlss.lt_pack && !xgpu_vulkan_lt2_on() ? 1 : -1;
 		if (dlss.lt_selected > 0)
 			host_logf(HOST_LOG_INFO, "vulkan: ray-traced lighting: denoised and upscaled by NVIDIA DLSS Ray "
 				"Reconstruction (runtime %s); our denoiser not run", dlss.rr_version);

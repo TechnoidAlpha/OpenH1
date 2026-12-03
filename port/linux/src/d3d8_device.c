@@ -353,8 +353,10 @@ static double render_scale_output_pixels;
 #ifdef SUPERSAMPLING
 
 /* display.render_scale's 0 (a computer's default) while NVIDIA DLSS
-upscales the ray-traced lighting (display.temporal_aa "dlss", its Ray
-Reconstruction reconstructing the view: halo_motion_ray_reconstructed):
+upscales the ray-traced lighting (display.temporal_aa "dlss": its Ray
+Reconstruction reconstructing the view, halo_motion_ray_reconstructed, or
+its Super Resolution upscaling it, as with lt2's light, which needs no
+reconstruction: NVIDIA's Auto mode is both techniques'):
 NVIDIA's DLSS Auto mode, the default mode for the output's resolution
 (NVIDIA RTX UI Developer Guidelines, "Default DLSS Mode"; the DLSS
 Programming Guide 310.6.0, 3.2.1): below 1920x1080 none (1, DLAA here),
@@ -366,8 +368,7 @@ static float render_scale_dlss_auto(void)
 {
 	double pixels = render_scale_output_pixels;
 
-	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !halo_motion_ray_reconstructed() ||
-		!(pixels > 0.0))
+	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
 	{
 		return 0.0f;
 	}

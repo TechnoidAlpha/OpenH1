@@ -1044,6 +1044,9 @@ struct xgpu_world_rt_glow;
 void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count);
 uint32_t xgpu_vulkan_rt_instances_at(void);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
+/* where the scene's records start in the hit table (lt/scene_records.glsl's
+SCENE_RECORDS_AT: xgpu_vulkan_rt.c's RT_HIT_SCENE) */
+uint32_t xgpu_vulkan_rt_scene_records_at(void);
 /* an evaluated material's map's image (its record's slots: xgpu_stream.h's
 struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage
 reads it; NULL none (the material pass's draws: xgpu_vulkan_stream.c) */
@@ -1214,6 +1217,13 @@ first; _end: everything recorded after it waits for it */
 VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
 	struct xgpu_vulkan_image *const *written, uint32_t written_count);
 void xgpu_vulkan_outside_end(VkCommandBuffer commands);
+/* (lt2's: xgpu_vulkan_lt2.c) the next outside work's name for the timings
+(its kernel's source; NULL the pass owner's); the device lt2 makes its own
+pipelines and sets on; a buffer in the device's memory alone (storage,
+indirect, transfer; not mapped) */
+void xgpu_vulkan_outside_kernel(const char *name);
+void xgpu_vulkan_lt2_device(struct xgpu_vulkan_fsr_device *device);
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size);
 /* (the core's, for the work it does not record itself: the ray-traced
 scene's builds) while a frame is timed for a caller (xgpu_vulkan_timing_*),
 the work recorded into commands from now (after 0) to the call with after
