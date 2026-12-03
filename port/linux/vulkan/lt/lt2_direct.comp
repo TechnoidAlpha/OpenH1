@@ -46,6 +46,8 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
         return;
     }
+    // (the rays' start on the smooth surface: the shadow terminator)
+    lt2_receiver_smooth(pixel, r);
     // (the highlight's lobe: its alpha, 0 none)
 #ifdef LT_RQ_PROCEED_FIRST
     // (the RADV form's: the normal and view made again at each light, not kept across the walks)

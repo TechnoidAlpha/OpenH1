@@ -30,6 +30,15 @@ void main()
     Lt2Receiver r;
     vec4 suns = vec4(0.0, 0.0, 0.0, 1.0);
     if (lt2_receiver_full(pixel, own.full_corners, r))
+    {
+        // (the rays' start on the smooth surface: the shadow terminator, from the vis of the lighting texel under the
+        // pixel (lt2_scale_down.comp's choice), where the pixel's point is on its triangle)
+        vec2 screen = (vec2(pixel) + 0.5 - vec2(own.full_corners.xy)) * 2.0 /
+            vec2(own.full_corners.zw - own.full_corners.xy) - 1.0;
+        ivec2 texel = ivec2(floor(vec2(pass.corners.xy) + (screen + 1.0) * 0.5 * vec2(pass.corners.zw -
+            pass.corners.xy)));
+        lt2_receiver_smooth(clamp(texel, pass.rectangle.xy, pass.rectangle.zw - 1), r);
         suns = lt2_suns(r, pixel);
+    }
     imageStore(lt2_float_out[LT2_IMAGE_OWN_DIRECT], pixel, vec4(max(suns.rgb, vec3(0.0)), suns.a));
 }

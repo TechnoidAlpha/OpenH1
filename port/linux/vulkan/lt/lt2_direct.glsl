@@ -17,6 +17,9 @@
 #ifndef LT2_DIRECT_GLSL
 #define LT2_DIRECT_GLSL
 
+// (lane B's: the vis's triangle, its corners and vertex normals: the shadow terminator's smooth origin)
+#include "lt2_vis.glsl"
+
 // a loop kept rolled ([[dont_unroll]]) where the includer enables GL_EXT_control_flow_attributes and says so with
 // LT2_ROLLED: lane F's kernels in their RADV form alone (LT_RQ_PROCEED_FIRST), where the rolled loops cut AMD's
 // registers (strix1's direct 208 to 192 VGPRs, 4 to 5 waves); NVIDIA's plain form is faster unrolled (the 4090's
@@ -500,6 +503,74 @@ vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
     return through;
 }
 #endif
+
+// ---------- the shadow terminator: the rays' start on the smooth surface (Hanika, "Hacking the Shadow Terminator",
+// Ray Tracing Gems II, chapter 4)
+//
+// A surface shaded by its interpolated vertex normals is lit as if it were smooth, but the rays toward a light leave
+// its flat facets: at a low sun on gently curved terrain a ray from one facet clips the next facets of the same
+// surface, and the light falls in bands that follow the facets (b30's grass slopes and its beach in the evening sun;
+// at the output's resolution the jitter moved the points across them, so they flickered). The start is moved to the
+// smooth surface the vertex normals describe: at the point p, each corner's tangent plane (its position, its vertex
+// normal) gives p projected onto it, and those three, by p's barycentrics, are the curved surface's point above p.
+// Never inward (only where it lies outside the facet), zero where the corners' normals are the face's (flat ground:
+// no offset, contact shadows stay attached), as much as the curvature where the facets would shadow themselves.
+
+// the receiver's point moved onto the smooth surface of the vis's triangle (the lighting texel's, texel), its origins
+// with it; unchanged where the vis has no triangle, the point is not on it (another triangle's, at the output's
+// resolution), or a corner's normal faces away from the side the eye sees. Not at the weapon's pixels (their rays start
+// at the eye)
+void lt2_receiver_smooth(ivec2 texel, inout Lt2Receiver r)
+{
+    if (r.weapon)
+        return;
+    Lt2Vis v = lt2_vis_read(texel);
+    uvec3 index;
+    uint attributes, positions;
+    if (!lt2_vis_corners(v, index, attributes, positions))
+        return;
+    mat4x3 to_world = lt2_vis_to_world(v.instance);
+    vec3 c[3], vn[3];
+    for (int k = 0; k < 3; k++)
+    {
+        uint where = positions + index[k] * 3u;
+        c[k] = to_world * vec4(uintBitsToFloat(uvec3(table.words[where], table.words[where + 1u],
+            table.words[where + 2u])), 1.0);
+        vn[k] = normalize(mat3(to_world) * lt2_unfold(unpackSnorm2x16(table.words[attributes + index[k] * 6u + 2u])));
+    }
+    vec3 e1 = c[1] - c[0], e2 = c[2] - c[0], w = r.p - c[0], face = cross(e1, e2);
+    float area = dot(face, face);
+    if (!(area > 1.0e-12))
+        return;
+    vec3 out_ = dot(face, pass.camera[0].xyz - r.p) < 0.0 ? -face : face;
+    out_ *= inversesqrt(area);
+    // (the point on this triangle: near its plane, its barycentrics within it)
+    float distance = length(r.p - pass.camera[0].xyz);
+    if (abs(dot(w, out_)) > 0.002 * distance + 0.005)
+        return;
+    float d11 = dot(e1, e1), d12 = dot(e1, e2), d22 = dot(e2, e2), dw1 = dot(w, e1), dw2 = dot(w, e2);
+    float denominator = d11 * d22 - d12 * d12;
+    if (!(abs(denominator) > 0.0))
+        return;
+    float b1 = (d22 * dw1 - d12 * dw2) / denominator, b2 = (d11 * dw2 - d12 * dw1) / denominator;
+    vec3 b = vec3(1.0 - b1 - b2, b1, b2);
+    if (any(lessThan(b, vec3(-0.01))) || any(greaterThan(b, vec3(1.01))))
+        return;
+    b = clamp(b, 0.0, 1.0);
+    vec3 smooth_ = vec3(0.0);
+    for (int k = 0; k < 3; k++)
+    {
+        vec3 n = dot(vn[k], out_) < 0.0 ? -vn[k] : vn[k];
+        // (a corner's tangent plane: p projected onto it, at most p above it, never below: Hanika's min(0, ...))
+        smooth_ += b[k] * (r.p - min(dot(r.p - c[k], n), 0.0) * n);
+    }
+    // (only outward: the curved surface's point above the facet)
+    if (dot(smooth_ - r.p, out_) > 0.0 && !any(isnan(smooth_)))
+    {
+        r.p = smooth_;
+        lt2_receiver_origins(r);
+    }
+}
 
 // ---------- the suns
 

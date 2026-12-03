@@ -29,6 +29,8 @@ void main()
     vec3 shine = vec3(0.0), still_shine = vec3(0.0);
     if (lt2_receiver(pixel, r))
     {
+        // (the rays' start on the smooth surface: the shadow terminator)
+        lt2_receiver_smooth(pixel, r);
         // (the lobe's alpha found only where a highlight can be: a wide sun this frame, or the still lamps here)
         vec3 lamps, d, normal, v;
         float alpha = lt2_still_lamps_at(pixel, lamps, d) || lt2_shine_wide_suns_any() ?
