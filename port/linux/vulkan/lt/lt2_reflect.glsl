@@ -291,24 +291,32 @@ bool lt2_clear(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone)
 }
 
 // whether the segment from origin along d (unit) for t_max is clear, leaving out up to three instances (their custom
-// indices; 0 none: the structure is never left out): the light's owner and carrier, the hit's own object. An
-// object's opaque triangles stop a ray in the hardware, so a walk that leaves one out takes every triangle as a
-// candidate (gl_RayFlagsNoOpaqueEXT), as lane F's lt2_through
+// indices; 0 none: the structure is never left out): the light's owner and carrier, the hit's own object. As lane
+// F's lt2_through: the hardware's opaque path first, walked again with every triangle a candidate
+// (gl_RayFlagsNoOpaqueEXT) only where it ended on a left-out instance's opaque triangle
 bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, uvec3 skip)
 {
     bool skipping = any(notEqual(skip, uvec3(0u)));
     rayQueryEXT q;
     vec3 through;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
-        (skipping ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-        if (candidate != 0u && (candidate == skip.x || candidate == skip.y || candidate == skip.z))
-            continue;
-        if (lt2_candidate_taken(q, d, cone, false, through))
-            rayQueryConfirmIntersectionEXT(q);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+        {
+            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+            if (candidate != 0u && (candidate == skip.x || candidate == skip.y || candidate == skip.z))
+                continue;
+            if (lt2_candidate_taken(q, d, cone, false, through))
+                rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return true;
+        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+        if (walk == 1u || !skipping || hit == 0u || (hit != skip.x && hit != skip.y && hit != skip.z))
+            return false;
     }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    return false;
 }
 
 // the changing lights' light at a hit (point p, geometric normal n and shaded normal toward the ray's origin, its

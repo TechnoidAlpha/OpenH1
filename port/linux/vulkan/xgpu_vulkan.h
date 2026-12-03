@@ -888,8 +888,9 @@ found) */
 /* (and, where the device has ray queries, the ray-traced scene's top-level
 acceleration structure: xgpu_vulkan_rt_scene) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE 8
-/* (and its twin with every object triangle a candidate, which the
-light-transport pass walks again where a hit was an object it leaves out:
+/* (its twin with every object triangle a candidate, while HALO_RT_TWIN
+keeps it; no walk reads it now, they make it with gl_RayFlagsNoOpaqueEXT on
+the scene itself; the scene where it is not built:
 xgpu_vulkan_rt_scene_candidates) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES 15
 /* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask, which
@@ -1185,8 +1186,8 @@ picture of a map ready, the ray-traced scene settled before play */
 void xgpu_vulkan_rt_loading(int active, int ready);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
-/* the same scene with every object triangle a candidate (the scene itself
-where its objects are not opaque) */
+/* the scene's twin with every object triangle a candidate (HALO_RT_TWIN;
+the scene itself where it is not built) */
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void);
 int xgpu_vulkan_rt_ready(void);
 /* (the core's: at the device's making and end) */

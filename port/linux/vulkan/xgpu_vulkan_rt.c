@@ -6416,13 +6416,13 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	object's the same with the light-transport pass on, whose queries
 	leave a pixel's own object out exactly without its candidates: where
 	the hit a ray commits is one of the objects it leaves out, it is walked
-	again in the scene's twin, every object triangle a candidate there
-	(rt.candidates: lt/e1.frag's visible_through, lt/indirect.glsl's trace,
-	lt/light_tree.glsl's; xgpu_spirv.c's lt_forward_visible with
-	gl_RayFlagsNoOpaqueEXT). The other passes' queries (the ray-traced
-	shadows, occlusion, bounce: none of them drawn with it on) leave theirs
-	out by candidates alone, so with it off every object triangle is one,
-	as in the twin) */
+	again in this scene with every triangle a candidate
+	(gl_RayFlagsNoOpaqueEXT: lt/e1.frag's visible_through, lt/indirect.glsl's
+	trace, lt2_common.glsl's LT2_SKIP_WALK; xgpu_spirv.c's
+	lt_forward_visible), not in the twin (rt.candidates, HALO_RT_TWIN, which
+	no walk reads now). The other passes' queries (the ray-traced shadows,
+	occlusion, bounce: none of them drawn with it on) leave theirs out by
+	candidates alone, so with it off every object triangle is one) */
 	instance->flags = given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE ?
 		VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR :
 		(rt.objects_opaque ? 0 : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) |
