@@ -1,0 +1,40 @@
+// LT2_BAKE_PACK.COMP
+//
+// lt2, lane C: the whole bake packed for its disk cache (xgpu_vulkan_lt2_bake.c reads it back and writes the file):
+// each texel's means as 16 half floats, two texels of the RGBA32_UINT image in LT2_IMAGE_OWN_STILL (own.work.w wide,
+// texel t at 2t and 2t + 1 in rows from the first): the lamps' rgb and the share of its samples that met a back face
+// (1 where it has none), the lamps' direction, the suns', the gather's and its moment. own.work: x the first texel, y
+// the texels, z 0, w the image's width.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+uint lt2_bake_half2(float a, float b)
+{
+    return packHalf2x16(clamp(vec2(a, b), vec2(-65000.0), vec2(65000.0)));
+}
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, 0u, t))
+        return;
+    vec4 q0 = lt2_bake_quad(t, 0u), q1 = lt2_bake_quad(t, 1u), q2 = lt2_bake_quad(t, 2u), q3 = lt2_bake_quad(t, 3u),
+        q4 = lt2_bake_quad(t, 4u);
+    float count = max(q0.w, 1.0), gathered = max(q3.w, 1.0);
+    vec3 lamps = q0.rgb / count, direction = q1.xyz / count, suns = q2.rgb / count;
+    vec3 gather = q3.rgb / gathered, moment = q4.xyz / gathered;
+    float back = q0.w > 0.0 ? q1.w / q0.w : 1.0;
+    uvec4 a = uvec4(lt2_bake_half2(lamps.r, lamps.g), lt2_bake_half2(lamps.b, back),
+        lt2_bake_half2(direction.x, direction.y), lt2_bake_half2(direction.z, suns.r));
+    uvec4 b = uvec4(lt2_bake_half2(suns.g, suns.b), lt2_bake_half2(gather.r, gather.g),
+        lt2_bake_half2(gather.b, moment.x), lt2_bake_half2(moment.y, moment.z));
+    uint width = max(own.work.w, 2u), at = 2u * t;
+    imageStore(lt2_uint_out[LT2_IMAGE_OWN_STILL], ivec2(int(at % width), int(at / width)), a);
+    imageStore(lt2_uint_out[LT2_IMAGE_OWN_STILL], ivec2(int((at + 1u) % width), int((at + 1u) / width)), b);
+}

@@ -1,0 +1,21 @@
+// LT2_BAKE_CLEAR.COMP
+//
+// lt2, lane C: the work's texels emptied (lt/lt2_still.glsl's layout), its six vec4s zero: a texel the bake takes
+// again (xgpu_vulkan_lt2_bake_changed's, from its list). own.work as lt/lt2_bake.comp's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
+        return;
+    for (uint q = 0u; q < 6u; q++)
+        lt2_bake_put(t, q, vec4(0.0));
+}
