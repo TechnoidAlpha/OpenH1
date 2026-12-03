@@ -173,69 +173,64 @@ float up_luminance(vec3 c)
 }
 
 // the tent's 4 taps about at (base: its floor, f: the pixel's place in it): the tent-weighted light of those of the
-// pixel's surface, its weight 0 where none is
+// pixel's surface, its weight 0 where none is. A first walk tests them (cheapest first: another owner's; off the
+// plane; a normal unlike) and keeps what the weights need; a second reads the kept ones' light again (the group's
+// shared texels) and weighs it
 UpLight up_tent(ivec2 base, vec2 f)
 {
-    UpTexel t[4];
-    float plane[4], cs[4], tent[4];
-    bool kept[4];
-    bool even = true;
+    float plane[4], cs[4];
+    uint kept = 0u;
+    bool even = !g_mirror;
+    // (each half's and the highlight's least and most luminance among the kept: a flat interior's light alike)
+    vec3 low = vec3(1.0e30), high = vec3(-1.0e30);
     [[unroll]] for (int k = 0; k < 4; k++)
     {
-        ivec2 o = ivec2(k & 1, k >> 1);
-        vec2 d = vec2(o) - f;
-        tent[k] = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
-        t[k] = up_at(base + o);
-        kept[k] = false;
-        plane[k] = 1.0e9;
+        UpTexel t = up_at(base + ivec2(k & 1, k >> 1));
+        plane[k] = 0.0;
         cs[k] = 0.0;
-        // (cheapest first: another owner's; off the plane; a normal unlike)
-        if (t[k].owner == g_owner)
+        if (t.owner != g_owner)
         {
-            plane[k] = abs(dot(t[k].p - g_p, g_n)) / g_tolerance;
-            if (plane[k] <= 3.0 && dot(g_n, t[k].n) >= 0.9)
-            {
-                kept[k] = true;
-                cs[k] = dot(g_s, t[k].s);
-                even = even && plane[k] < 0.25 && dot(g_n, t[k].n) > 0.995 && cs[k] > 0.995;
-            }
+            even = false;
+            continue;
         }
-        even = even && kept[k];
-    }
-    // (a flat interior: its 4 texels' light alike within 3%, each half's and the highlight's; never a mirror's
-    // pixel, whose reflection is taken out exactly)
-    if (even && !g_mirror)
-    {
-        float l0 = up_luminance(t[0].left), r0 = up_luminance(t[0].right), h0 = up_luminance(t[0].highlight);
-        float spread_left = 0.0, spread_right = 0.0, spread_highlight = 0.0;
-        [[unroll]] for (int k = 1; k < 4; k++)
+        plane[k] = abs(dot(t.p - g_p, g_n)) / g_tolerance;
+        float cn = dot(g_n, t.n);
+        if (plane[k] > 3.0 || cn < 0.9)
         {
-            spread_left = max(spread_left, abs(up_luminance(t[k].left) - l0));
-            spread_right = max(spread_right, abs(up_luminance(t[k].right) - r0));
-            spread_highlight = max(spread_highlight, abs(up_luminance(t[k].highlight) - h0));
+            even = false;
+            continue;
         }
-        even = spread_left <= 0.03 * l0 + 1.0e-4 && spread_right <= 0.03 * r0 + 1.0e-4 &&
-            spread_highlight <= 0.03 * h0 + 1.0e-4;
+        cs[k] = dot(g_s, t.s);
+        kept |= 1u << k;
+        even = even && plane[k] < 0.25 && cn > 0.995 && cs[k] > 0.995;
+        vec3 lum = vec3(up_luminance(t.left), up_luminance(t.right), up_luminance(t.highlight));
+        low = min(low, lum);
+        high = max(high, lum);
     }
-    else
-        even = false;
+    // (a flat interior: its 4 texels' light alike within 3%, each half's and the highlight's)
+    even = even && all(lessThanEqual(high - low, 0.03 * low + 1.0e-4));
     UpLight a = up_none();
     [[unroll]] for (int k = 0; k < 4; k++)
     {
-        if (!kept[k])
+        if ((kept & (1u << k)) == 0u)
             continue;
-        float w = even ? tent[k] : tent[k] * exp(-plane[k] * plane[k]) * up_pow16(max(cs[k], 0.0));
-        up_add(a, w, t[k], g_mirror ? lt2_reflect_low(base + ivec2(k & 1, k >> 1)) : vec3(0.0));
+        ivec2 o = ivec2(k & 1, k >> 1);
+        vec2 d = vec2(o) - f;
+        float w = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+        if (!even)
+            w *= exp(-plane[k] * plane[k]) * up_pow16(max(cs[k], 0.0));
+        up_add(a, w, up_at(base + o), g_mirror ? lt2_reflect_low(base + o) : vec3(0.0));
     }
     return a;
 }
 
 // where the tent kept none: the 4 x 4 about it by a Gaussian under the same tests, else the most alike texel of the
-// pixel's owner (none: lonely)
+// pixel's owner (none: lonely), read again once found
 UpLight up_fallback(ivec2 base, vec2 f, out bool lonely)
 {
-    UpLight wide = up_none(), best_light = up_none();
+    UpLight wide = up_none();
     float best = -1.0e9;
+    int best_k = -1;
     [[dont_unroll]] for (int k = 0; k < 16; k++)
     {
         ivec2 o = ivec2(k % 4 - 1, k / 4 - 1);
@@ -244,21 +239,28 @@ UpLight up_fallback(ivec2 base, vec2 f, out bool lonely)
             continue;
         float cn = dot(g_n, t.n), cs = dot(g_s, t.s);
         float plane = abs(dot(t.p - g_p, g_n)) / g_tolerance;
-        vec3 reflection = g_mirror ? lt2_reflect_low(base + o) : vec3(0.0);
         float alike = cn + cs - 0.1 * min(plane, 10.0);
         if (alike > best)
         {
             best = alike;
-            best_light = up_none();
-            up_add(best_light, 1.0, t, reflection);
+            best_k = k;
         }
         if (cn < 0.9 || plane > 3.0)
             continue;
         vec2 d = vec2(o) - f;
-        up_add(wide, exp(-dot(d, d) * 0.5) * exp(-plane * plane) * up_pow16(max(cs, 0.0)), t, reflection);
+        up_add(wide, exp(-dot(d, d) * 0.5) * exp(-plane * plane) * up_pow16(max(cs, 0.0)), t,
+            g_mirror ? lt2_reflect_low(base + o) : vec3(0.0));
     }
     lonely = !(wide.weight > 1.0e-4);
-    return lonely ? best_light : up_scaled(wide, 1.0 / wide.weight);
+    if (!lonely)
+        return up_scaled(wide, 1.0 / wide.weight);
+    UpLight best_light = up_none();
+    if (best_k >= 0)
+    {
+        ivec2 o = ivec2(best_k % 4 - 1, best_k / 4 - 1);
+        up_add(best_light, 1.0, up_at(base + o), g_mirror ? lt2_reflect_low(base + o) : vec3(0.0));
+    }
+    return best_light;
 }
 
 // an output pixel's continuous place among the lighting's texels
