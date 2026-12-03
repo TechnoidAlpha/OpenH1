@@ -257,7 +257,16 @@ void main()
         result.rgb = lt2_harmonics_light(harmonics, shaded);
     // (HALO_LT2_MOVERS_DEBUG: an object's pixel shows the finer cascade's state about it: magenta the grid not read;
     // else r 1 inside the box, g the share of its 8 probes filled for their cells, b the share of those in the open)
-    if (pass.lane[LT2_LANE_MOVERS].z != 0u && kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_STRUCTURE)
+    // (=7: the structure's still light (in a, as the view shows it) and the objects' from the grid, each as a grey of
+    // its decade: 0.1 under 0.01, 0.35 to 0.1, 0.65 to 1, 1 past)
+    if (pass.lane[LT2_LANE_MOVERS].z == 7u && kind != LT2_VIS_KIND_NONE)
+    {
+        float v = dot(kind == LT2_VIS_KIND_STRUCTURE ? lt2_fetch(LT2_IMAGE_STILL, pixel).rgb : result.rgb,
+            vec3(0.2126, 0.7152, 0.0722));
+        float grey = v < 0.01 ? 0.1 : v < 0.1 ? 0.35 : v < 1.0 ? 0.65 : 1.0;
+        result = vec4(vec3(grey), grey);
+    }
+    else if (pass.lane[LT2_LANE_MOVERS].z != 0u && kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_STRUCTURE)
     {
         // (=4: the screen's quarters, left to right: the nearest probe's bake light at its hits, their albedo, the
         // sky where its rays left, and the pixel's light from the grid, each by its decade)
