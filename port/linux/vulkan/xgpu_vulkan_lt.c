@@ -46,6 +46,7 @@ read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_indirect.h"
@@ -4663,6 +4664,9 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	textures[6] = decals;
 	memset(&params, 0, sizeof(params));
 	params.sizes[0] = decals_alone != 0;
+	/* (lt2: the lights' highlight in the light's left half's alpha, at the
+	specular pass's albedo, lt/compose.frag; never the old pass's light) */
+	params.sizes[1] = xgpu_vulkan_lt2_on() ? 1 : 0;
 	memcpy(params.fog_screen_transforms, lt.fog_screen.transforms, sizeof(params.fog_screen_transforms));
 	memcpy(params.fog_screen_colours, lt.fog_screen.colours, sizeof(params.fog_screen_colours));
 	params.fog_screen_count[0] = lt.fog_screen.layers;

@@ -125,6 +125,17 @@ layout(location = 2) out vec4 emission;
 // pre-pass's twin wrote (xgpu_spirv.c's world_ao_inputs, lt_e1_guides): material_words
 layout(location = 3) out uvec4 inputs;
 layout(location = 4) out uvec4 guides;
+// (at an environment shader's pixel, which has no fog of its own here (the structure's fog is drawn after it by the
+// fog's own passes): the specular pass's albedo in its place, rgb linear, a -1 its mark (a model's fog's a is 0 to 1).
+// Classic's dynamic-light specular pass (rasterizer_xbox_environment.c's _rasterizer_environment_specular_light_draw)
+// weighs a light's highlight by the shader's specular colours (perpendicular c0, parallel c1 of stage 3, lerped by
+// the view as the reflection's tint), its specular brightness (stage 2's alpha, by the light's own brightness, which
+// is the light's: lt2's lane F), combiner 4's output doubled where the specular is overbright, the bump map's colour
+// where it is the specular mask, and the framebuffer's alpha, the mask M: so its albedo is
+// (clamp(S B o, 0, 1) M bump)^2.2. lt2's compose applies the changing lights' and the suns' highlight by it (the
+// light image's left half's alpha, lt/compose.frag), not by the reflection's albedo, whose tint and strength are
+// another pass's and leave a highlight orange and dim where the reflection's tint is (b30's door panels). Read by
+// lt2's compose alone (its sizes.y); the old pass's compose reads this target nowhere)
 // a model's fog (M3): its final combiner's fog as an affine map of its colour in Halo's gamma, applied by the compose
 // to the lit colour (lt/compose.frag: (1 - a) colour + rgb; lt/material.glsl's material_model_at); 0 none (the
 // structure's, whose fog is drawn after it by the fog's own passes)
@@ -428,6 +439,25 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = vec4(m.texture_result, m.mask);
+    // (the specular pass's albedo, in the fog's place: above)
+    {
+        uint bits = table.words[at + 1u];
+        float brightness = uintBitsToFloat(table.words[at + 24u]);
+        vec3 specular_pass = vec3(0.0);
+        if (brightness > 0.0)
+        {
+            float f = reg(dot(m.normal, -normalize(draw.material_view.xyz)));
+            f = reg(f * f);
+            f = reg(f * f);
+            vec3 tint = reg(mix(eval_color(table.words[at + 27u]).rgb, eval_color(table.words[at + 26u]).rgb, f));
+            vec3 x = clamp(tint * clamp(brightness, 0.0, 1.0) * ((bits & (1u << 16)) != 0u ? 2.0 : 1.0), 0.0, 1.0) *
+                m.mask;
+            if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
+                x *= bump_texel.rgb;
+            specular_pass = pow(clamp(x, 0.0, 1.0), vec3(2.2));
+        }
+        fog = vec4(specular_pass, -1.0);
+    }
     // (HALO_LT_MATERIAL_CHECK: the self-illumination S too, against classic's lightmap pass's r0,
     // xgpu_vulkan_stream.c's material_illumination_check)
     klass.gba = m.illumination;

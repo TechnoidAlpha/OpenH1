@@ -41,8 +41,8 @@ float lt2_reflect_alpha2(Lt2ReflectPixel r, vec3 normal)
 }
 
 // the pixel's reflected radiance (what the compose multiplies by the specular albedo); scale its material's
-// reflection scale (lt2_reflect_scale.glsl)
-vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale)
+// reflection scale (lt2_reflect_scale.glsl); shine the narrow suns' highlight, per unit of the specular pass's albedo
+vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
 {
     vec3 v;
     vec3 normal = lt2_reflect_normal(r, v), n = r.n;
@@ -73,16 +73,16 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale)
         lt2_material_reflection_scale(material, lt2_reflect_scale(material));
     vec3 radiance = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * scale;
 
-    // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above:
-    // classic's sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the
-    // reflection's, so it is taken by lt2_shine_albedo_ratio onto the reflection's albedo the compose multiplies by;
-    // none where the material has no specular pass, as classic draws none, or no reflection to carry it)
+    // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
+    // sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the reflection's: so
+    // apart from the reflected light, as radiance per unit of the specular pass's albedo with no hue (classic's
+    // specular passes take a light's brightness alone), which the compose multiplies by that albedo (lt/compose.frag;
+    // the reflect image's alpha past 1, lt2_final's). None where the compose finds no specular pass)
+    shine = 0.0;
     if ((flags & LT2_REFLECT_SHINE) != 0u)
     {
         float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, r.light_pixel).a, 0.0, 1.0);
-        vec3 ratio = visible > 0.0 ? max(lt2_shine_albedo_ratio(r.seen, normal,
-            normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz))), vec3(0.0)) : vec3(0.0);
-        int suns = lt2_luminance(ratio) > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
+        int suns = visible > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
         for (int k = 0; k < suns; k++)
         {
             Lt2Light sun = lt2_sun(k);
@@ -90,9 +90,11 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale)
             float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
             if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
                 continue;
-            radiance += sun.colour.rgb * ratio *
+            shine += lt2_luminance(sun.colour.rgb) *
                 (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
         }
+        if (isnan(shine) || isinf(shine))
+            shine = 0.0;
     }
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
 }

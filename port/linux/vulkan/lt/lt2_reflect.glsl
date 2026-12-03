@@ -15,6 +15,8 @@
 // word LT2_REFLECT_LIST the list (its capacity the lane row's y), then the mirrors' list: a pixel a word, x | y << 16.
 // Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
 // LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky).
+// The reflect image (LT2_IMAGE_REFLECT): rgb the reflected radiance, a 0 not traced, else 1 plus the narrow suns'
+// highlight at the pixel per unit of the specular pass's albedo (lt2_final takes it to the light's left half's alpha).
 //
 // A reflection's ray and the light its hit sends back, with no history, cache or second bounce:
 // - its hit's material: lt/material.glsl's evaluation (an environment or a model shader, at the ray cone's

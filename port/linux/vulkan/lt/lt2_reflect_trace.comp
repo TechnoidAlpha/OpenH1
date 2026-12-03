@@ -46,8 +46,8 @@ void main()
     r.seen = lt2_vis_read(pixel);
     r.width = float(pass.corners.z - pass.corners.x);
     r.light_pixel = pixel;
-    float scale;
-    vec3 radiance = lt2_reflect_pixel(r, scale);
+    float scale, shine;
+    vec3 radiance = lt2_reflect_pixel(r, scale, shine);
     uint debug = pass.lane[LT2_LANE_REFLECT].w;
     if (debug == LT2_REFLECT_DEBUG_SCALE)
     {
@@ -72,5 +72,7 @@ void main()
             lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
         return;
     }
-    imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(radiance, vec3(0.0)), 1.0));
+    // (a: 1 where traced, past it the narrow suns' highlight per unit of the specular pass's albedo, which lt2_final
+    // puts in the light's left half's alpha for the compose)
+    imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(radiance, vec3(0.0)), 1.0 + max(shine, 0.0)));
 }

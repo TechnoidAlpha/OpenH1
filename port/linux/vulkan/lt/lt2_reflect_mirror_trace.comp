@@ -26,8 +26,9 @@ void main()
     Lt2ReflectPixel r;
     if (!lt2_reflect_full_surface(pixel, own.full_corners, ivec2(own.sizes.xy), r))
         return;
-    float scale;
-    vec3 radiance = lt2_reflect_pixel(r, scale);
+    float scale, shine;
+    // (the suns' highlight is the lighting's, in the light's left half: not taken from here)
+    vec3 radiance = lt2_reflect_pixel(r, scale, shine);
     // (HALO_LT2_VIEW=reflect: as the trace's, the reflection itself over the specular albedo's luminance)
     if (pass.size.z == LT2_VIEW_REFLECT)
     {
