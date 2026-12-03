@@ -218,11 +218,9 @@ enum
 	as the diffuse); the frame lane scales it by the material's specular-pass
 	albedo and adds it to the light image's right half */
 	LT2_IMAGE_SHINE,
-	/* lane V (volume): RGBA16F at the lighting's size, the lit air between
-	the eye and the pixel's surface (or the sky): rgb the light it scatters
-	toward the eye (the display's unit, as the light image's), a the share of
-	the surface's light that reaches the eye through it; the frame lane
-	composes it over the 3D view as surface x a + rgb */
+	/* lane V (volume): reserved, unwritten. The lit air is the old pass's
+	light grid's fog layers instead (lane V's own slots), which the compose and
+	the transparents already read (xgpu_vulkan_lt2_volume_draw) */
 	LT2_IMAGE_VOLUME,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
@@ -471,16 +469,17 @@ void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame);
 
 /* ---------- lane V (volume): the lit air (xgpu_vulkan_lt2_volume.c, lt/lt2_volume*)
 
-LT2_IMAGE_VOLUME each frame, after the direct light (it may read
-LT2_IMAGE_DIRECT's suns' visibility and lane D's lights): the level's fog
-(the stream's fog record) lit by the suns through their shadows and by the
-still light, so that light shafts and shadowed haze show; 0 rgb and a 1
-where there is no fog. Returns 0 where it drew nothing (the frame lane then
-composes none). */
+Each frame after the movers: the level's fog (Halo's own: its colours,
+coverage and fog screen) lit by lane D's light in the air (the suns through
+their shadows, the still light, the changing lights), written as the old
+pass's light grid whole (lane D's light quarters, the fog's quarters and row)
+and bound with xgpu_vulkan_lt_grid_set, so the compose's fog and the
+transparents' read it as they read the old pass's. Returns 1 where it made
+and bound the grid, 0 where the window has no fog (lane D's grid stays). */
 int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* its kernels' pipelines, made with lt2's (xgpu_vulkan_lt2_prepare) */
 void xgpu_vulkan_lt2_volume_prepare(void);
-/* (the frame lane's) whether this frame drew the lit air, for the compose */
+/* (the frame lane's) whether this frame made the fog's grid */
 int xgpu_vulkan_lt2_volume_drawn(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */

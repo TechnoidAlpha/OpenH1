@@ -82,7 +82,7 @@ static struct
 	struct xgpu_vulkan_image *low[5], *light_low;
 	struct xgpu_vulkan_buffer *frame_buffer;
 	unsigned long frames;
-	/* the lit air drawn this frame (lane V's LT2_IMAGE_VOLUME holds it), for the compose */
+	/* lane V made and bound the fog grid this frame */
 	int volume;
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
@@ -1087,8 +1087,9 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	return drawn;
 }
 
-/* the lit air drawn this frame: LT2_IMAGE_VOLUME holds it (the compose's
-fog under lt2, lt/compose.frag); 0 none (no fog, or lt2 off) */
+/* whether this frame made lane V's fog grid (the light grid with its fog
+layers, bound for the compose and the transparents); 0 none (no fog, or lt2
+off) */
 int xgpu_vulkan_lt2_volume_drawn(void)
 {
 	return lt2.on && lt2.volume;
