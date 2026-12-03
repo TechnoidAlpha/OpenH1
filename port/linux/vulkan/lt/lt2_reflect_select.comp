@@ -26,6 +26,16 @@ bool shines(ivec2 pixel)
     bool lobe = ((lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z >> 24) & 255u) != 0u;
     vec3 specular = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
     bool strong = lt2_luminance(specular) >= uintBitsToFloat(pass.lane[LT2_LANE_REFLECT].x);
+    if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_SHINE)
+    {
+        vec3 view = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
+        vec3 ratio = lt2_shine_albedo_ratio(lt2_vis_read(pixel), shaded, view);
+        // (shown through the compose's product with the pixel's specular albedo, divided out: a flagged pixel's is 0,
+        // so the magenta shows only where a reflection's albedo is left, by the bump's colour, say)
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(ratio.r < 0.0 ? vec3(1.0, 0.0, 1.0) :
+            lt2_luminance(ratio) > 0.0 ? lt2_reflect_heat(lt2_luminance(ratio)) : vec3(0.0), specular));
+        return false;
+    }
     if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_SPECULAR)
     {
         imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(vec3(10.0 * lt2_luminance(specular)),

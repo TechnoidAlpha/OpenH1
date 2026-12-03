@@ -57,6 +57,9 @@
 // (the material's reflection scale, a heat map: lt2_reflect_scale.glsl; dark blue below 1, blue 1, then green, yellow,
 // red at 64 and past it)
 #define LT2_REFLECT_DEBUG_SCALE 8u
+// (lt2_shine_albedo_ratio's luminance at every pixel, the same heat map; magenta where the material has a specular
+// pass but no reflection, LT2_SHINE_NO_REFLECTION)
+#define LT2_REFLECT_DEBUG_SHINE 9u
 // (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
 vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
 
@@ -138,6 +141,61 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 #include "material.glsl"
 #include "lt2_reflect_scale.glsl"
+
+// ---------- the changing lights' highlight's albedo (the frame lane's: lt2_final.comp, LT2_IMAGE_SHINE)
+//
+// Classic's dynamic-light specular pass (rasterizer_xbox_environment.c's _rasterizer_environment_specular_light_draw:
+// drawn for an environment shader whose specular brightness is above 0, blended by the framebuffer's alpha, the mask
+// M) weighs a light's highlight by its constants: stage 2's alpha the light's brightness (the global
+// specular_light_brightness, set per light at _rasterizer_environment_specular_light_begin to
+// real_rgb_color_brightness(&light->color): the light's own, not the level's, so it belongs with the light's light,
+// lane F's, and is no term here) times the shader's specular brightness B_spec (eval word 24); stage 3's rgb the
+// specular colours, perpendicular c0 and parallel c1 (words 26 and 27), lerped by the view as the reflection's tint;
+// combiner 4's output doubled where the shader's specular is "overbright" (XGPU_WORLD_RT_EVAL_BIT_SPECULAR_OVERBRIGHT);
+// the bump map's colour where it is the specular mask, as the reflection's. So its albedo, as the compose's is the
+// reflection pass's (T_refl B_refl M)^2.2 (lt/material.glsl), is (S_spec B_spec o M)^2.2, and the ratio the right half
+// takes the highlight by is ((S_spec B_spec o) / (T_refl B_refl))^2.2, the mask and the bump's colour cancelling.
+// shader_model has no dynamic-light specular pass (rasterizer_xbox_models.c: the lights are its vertex light, the cube
+// its reflection; an environment shader drawn on a model, its reflection's constants alone): 0.
+#define LT2_EVAL_SPECULAR_OVERBRIGHT (1u << 16)
+#define LT2_EVAL_DYNAMIC_MIRROR (1u << 21)
+// (lt2_shine_albedo_ratio's flag: a specular pass and no reflection, the compose's albedo 0 there)
+#define LT2_SHINE_NO_REFLECTION vec3(-1.0)
+
+// the ratio at a pixel of the vis v (the eye's surface), n its shaded normal (unit), view the camera's forward axis
+// (unit: the material pass's view_axis, the reflection's f = dot(n, -view)^4 as lt/material.glsl takes it): per channel
+// ((S_spec B_spec o) / (T_refl B_refl))^2.2; 0 where the material has no specular pass (or none is known: no surface,
+// not evaluated, a model); LT2_SHINE_NO_REFLECTION (every channel -1) where it has one but no reflection to scale
+vec3 lt2_shine_albedo_ratio(Lt2Vis v, vec3 n, vec3 view)
+{
+    if (v.kind == LT2_VIS_KIND_NONE)
+        return vec3(0.0);
+    uint material = lt2_scale_material(v.mesh, v.triangle);
+    if (material >= LT2_SCALE_MATERIALS)
+        return vec3(0.0);
+    uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
+    float brightness = uintBitsToFloat(table.words[at + 24u]);
+    if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || !(brightness > 0.0))
+        return vec3(0.0);
+    // (the view's lerp, the combiners' registers clamped: lt/material.glsl's)
+    float f = clamp(dot(n, -view), 0.0, 1.0);
+    f = f * f;
+    f = f * f;
+    vec3 s = clamp(mix(lt2_scale_color(table.words[at + 27u]), lt2_scale_color(table.words[at + 26u]), f), 0.0, 1.0);
+    vec3 specular = clamp(s * clamp(brightness, 0.0, 1.0), 0.0, 1.0) *
+        ((bits & LT2_EVAL_SPECULAR_OVERBRIGHT) != 0u ? 2.0 : 1.0);
+    if ((bits & (LT2_EVAL_REFLECTION | LT2_EVAL_DYNAMIC_MIRROR)) == 0u)
+        return LT2_SHINE_NO_REFLECTION;
+    uint perpendicular = table.words[at + 22u], parallel = table.words[at + 23u];
+    vec4 tint = clamp(mix(vec4(lt2_scale_color(parallel), float(parallel >> 24) / 255.0),
+        vec4(lt2_scale_color(perpendicular), float(perpendicular >> 24) / 255.0), f), 0.0, 1.0);
+    vec3 reflection = clamp(tint.rgb * tint.a, 0.0, 1.0);
+    if (max(reflection.r, max(reflection.g, reflection.b)) < 1.0 / 255.0)
+        return LT2_SHINE_NO_REFLECTION;
+    // (a channel the reflection's albedo leaves at 0 cannot carry the highlight: 0 there)
+    return mix(vec3(0.0), pow(specular / max(reflection, vec3(1.0 / 255.0)), vec3(2.2)),
+        greaterThanEqual(reflection, vec3(1.0 / 255.0)));
+}
 
 // ---------- the pixel's cone and the rays' start (lt/e1.frag's pixel_angle, pixel_wide, ray_lift)
 
