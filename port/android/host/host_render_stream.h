@@ -215,6 +215,8 @@ struct host_render_backend
 	void (*visibility_rays)(void *context, const struct xgpu_stream_visibility_rays *record);
 	/* lt2's effects (xgpu_stream.h's LT_EFFECTS) */
 	void (*lt_effects)(void *context, const struct xgpu_stream_lt_effects *record);
+	/* the ray-traced lighting's materials' names (xgpu_stream.h's LT_MATERIAL_NAMES) */
+	void (*lt_material_names)(void *context, const struct xgpu_stream_lt_material_names *record);
 	void (*visibility_frame)(void *context);
 
 	void (*present)(void *context, uint32_t back_buffer);

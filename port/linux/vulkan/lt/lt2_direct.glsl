@@ -486,6 +486,9 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 #define LT2_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define LT2_EVAL_DYNAMIC_MIRROR (1u << 21)
 
+// (lane I's material table: a shader's curated roughness over the derived one)
+#include "lt2_material.glsl"
+
 // the pixel's highlight lobe: its alpha (0 none: no highlight there), and the normal and view it is taken about.
 // The roughness is the pixel's material's (the vis's triangle's environment record: lt/material.glsl's
 // environment_roughness), not the guides': the guides carry a roughness only where a material has an ORM map (255
@@ -493,7 +496,9 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 // exponent 8 (32 extra shiny) as GGX's alpha, widened by its bump map's variance within the pixel (the guides' low
 // byte, Toksvig's) and by how much the shaded normal turns to the next pixels (specular antialiasing, Kaplanyan et
 // al., as lane H's reflections). None elsewhere: classic draws the dynamic lights' specular pass on environment
-// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe)
+// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe). The
+// material table's roughness for the shader in the place of classic's exponent's where it sets one (lt2_material.glsl),
+// widened as that is
 float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
 {
     v = normalize(pass.camera[0].xyz - r.p);
@@ -506,7 +511,8 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     if (table.words[record + 1u] == 0u)
         return 0.0;
     uint word = table.words[table.words[record + 2u] + (seen.triangle >> 1)];
-    uint at = LT2_HIT_EVALS + ((word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu) * 32u;
+    uint material = (word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu;
+    uint at = LT2_HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_DYNAMIC_MIRROR) != 0u ||
         !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
@@ -517,6 +523,7 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     float variance = (bits & LT2_EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
     // (lt/material.glsl's roughness_of: the linear roughness, alpha its square)
     float roughness = clamp(sqrt(sqrt(phong * phong + 2.0 * variance)), 0.0, 1.0);
+    roughness = clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
     float alpha2 = roughness * roughness * roughness * roughness;
     ivec2 last = pass.rectangle.zw - 1;
     vec3 nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(1, 0), last)).x));

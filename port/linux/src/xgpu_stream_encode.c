@@ -2822,6 +2822,30 @@ void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long
 	record_body->pad = 0;
 }
 
+void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count)
+{
+	struct xgpu_stream_lt_material_names *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || (count && !names))
+		return;
+	/* (a record of at most XGPU_STREAM_LT_MATERIAL_NAMES_MOST at a time) */
+	if (count > XGPU_STREAM_LT_MATERIAL_NAMES_MOST)
+	{
+		xgpu_backend_lt_material_names(names, XGPU_STREAM_LT_MATERIAL_NAMES_MOST);
+		xgpu_backend_lt_material_names(names + XGPU_STREAM_LT_MATERIAL_NAMES_MOST,
+			count - XGPU_STREAM_LT_MATERIAL_NAMES_MOST);
+		return;
+	}
+	size = (uint32_t)(count * sizeof(names[0]));
+	record_body = record_data(XGPU_STREAM_LT_MATERIAL_NAMES, sizeof(*record_body), size ? carried_one(size) : 0,
+		&place);
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, names, size) : 0;
+}
+
 UINT xgpu_backend_visibility_result(unsigned long slot, unsigned long *test)
 {
 	*test = 0;
