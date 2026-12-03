@@ -10,11 +10,12 @@
 // where the ray met the scene or a sky that is not black, 0 not (the glass's reflection stage reads it in its cube
 // map's texel's place: xgpu_spirv.c's lt_reflection_texel; Halo's mask, tint and Fresnel after it).
 // Its brightness the level's reflection scale (lt2_reflect_scale.glsl's default: glass's shader has no evaluation).
-// own: the layer's rectangle (its window's corners, which may be another size than lt2's frame: the window's, where
+// own: block y nonzero, each texel taken cleared (the stream's glass_trace: its layer cleared whole once a
+// submission); the layer's rectangle (its window's corners, which may be another size than lt2's frame: the window's, where
 // lt2 lights a reduced one) and its width in pixels for the rays' cone.
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 rectangle;
+#define LT2_OWN ivec4 rectangle; ivec4 block;
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 
@@ -31,6 +32,10 @@ void main()
         imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(0.0));
         return;
     }
+    // (the layer's texel taken: cleared for the next glass's draw, where the stream asks, block.y: the layer then
+    // cleared whole once a submission, not at each draw)
+    if (own.block.y != 0)
+        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], pixel, uvec4(0u));
     vec3 p = uintBitsToFloat(words.xyz), l = lt2_unfold(unpackSnorm2x16(words.w));
     float width = float(own.rectangle.z - own.rectangle.x);
     float wide = lt2_pixel_angle(width) * length(p - pass.camera[0].xyz);
