@@ -514,7 +514,14 @@ static void effects_box(const struct xgpu_lt_effect *quad, VkAabbPositionsKHR *b
 		float extent;
 
 		if (kind == XGPU_LT_EFFECT_FACING)
-			extent = along + across;
+		{
+			/* (a sphere about the middle holding every corner however it
+			turns) */
+			float twist = fabsf(quad->along[0] * quad->across[0] + quad->along[1] * quad->across[1] +
+				quad->along[2] * quad->across[2]) * (1.0f + fabsf(quad->taper));
+
+			extent = sqrtf(along * along + across * across + 2.0f * twist);
+		}
 		else if (kind == XGPU_LT_EFFECT_AXIAL)
 		{
 			/* (a capsule about the axis: its radius across it) */

@@ -124,6 +124,17 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
     float taper = uintBitsToFloat(lt2_effects_word(quad, 7u));
     uint kind = flags & 3u;
 
+    // (first the sphere about its middle that holds it however it turns: most of the boxes' candidates miss it)
+    {
+        float wide = 1.0 + abs(taper), a2 = dot(along, along), b2 = dot(across, across) * wide * wide;
+        float radius2 = a2 + b2 + 2.0 * abs(dot(along, across)) * wide;
+        vec3 to = middle - origin;
+        float closest = dot(to, direction);
+        float radius = sqrt(radius2);
+        if (dot(to, to) - closest * closest > radius2 || closest + radius < t_min || closest - radius > t_max)
+            return false;
+    }
+
     // (turned toward this ray's origin as the game turned it toward its eye)
     vec3 eye_sight = middle - lt2_effects_eye(), ray_sight = middle - origin;
     if (kind == LT2_EFFECT_FACING)
