@@ -866,7 +866,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	frame.height = (frame.full_height + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	lt2_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
 	now = lt2_seconds();
-	if (!start || cut)
+	/* (the clock never goes back: from lt2's first frame, not each cut's) */
+	if (!start)
 		start = before = now;
 	frame.seconds = (float)(now - start);
 	frame.delta = (float)(now - before);

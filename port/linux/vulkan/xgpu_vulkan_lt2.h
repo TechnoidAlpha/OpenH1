@@ -133,8 +133,8 @@ struct xgpu_vulkan_lt2_frame
 	int scale;
 	uint32_t full_width, full_height;
 	int32_t full_rectangle[4];
-	/* the frame's seconds since the map's start and since the frame before
-	(the stream's clock; never ticks or frame counts) */
+	/* the frame's seconds since lt2's first frame (never set back, cuts
+	included) and since the frame before (never ticks or frame counts) */
 	float seconds, delta;
 	/* 1 on the first frame after a cut (a map's start, a BSP switch, a
 	reload, a camera jump): nothing of the frame before is valid */
