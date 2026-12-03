@@ -303,6 +303,21 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
                 rest_absorbed += 1.0 - through;
             }
         }
+        // (the kept layers' cap: where the nearest LT2_EFFECTS_KEPT already let through less than LT2_EFFECTS_OPAQUE
+        // together (their product: the same in any order), what lies past the farthest of them shows at most that
+        // share of itself; the walk ends there, its candidates past it culled. The rest met so far past it is weighed by
+        // that share as before)
+        if (kept_t[LT2_EFFECTS_KEPT - 1] < opaque)
+        {
+            float together = 1.0;
+            for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
+            {
+                float a = unpackHalf2x16(kept[k].y).y;
+                together *= clamp(a > 1.5 ? a - 2.0 : a, 0.0, 1.0);
+            }
+            if (together < LT2_EFFECTS_OPAQUE)
+                opaque = kept_t[LT2_EFFECTS_KEPT - 1];
+        }
         if (opaque < limit)
         {
             rayQueryGenerateIntersectionEXT(q, opaque);
