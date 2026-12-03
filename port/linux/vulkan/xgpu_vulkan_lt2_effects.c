@@ -100,6 +100,9 @@ struct effects_slot
 	struct effects_buffer inputs, bottom_storage, top_storage, scratch;
 	VkAccelerationStructureKHR bottom, top;
 	VkDeviceAddress bottom_address;
+	/* its top level built once (later frames update it: its one instance
+	the same bottom level, built again) */
+	int top_built;
 	/* the quads as its frame's rays read them (in the bar where there is
 	room, written as the slot is taken) */
 	struct xgpu_vulkan_buffer *quads;
@@ -442,6 +445,7 @@ static int effects_make(void)
 	effects.build_sizes(effects.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &most, &bottom_sizes);
 	effects_top_geometry(&geometry, 0);
 	effects_build_info(&info, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &geometry);
+	info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
 	memset(&top_sizes, 0, sizeof(top_sizes));
 	top_sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 	effects.build_sizes(effects.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &one, &top_sizes);
@@ -456,7 +460,8 @@ static int effects_make(void)
 			top_sizes.accelerationStructureSize);
 		if (!slot->bottom || !slot->top ||
 			!effects_buffer_make((bottom_sizes.buildScratchSize > top_sizes.buildScratchSize ?
-				bottom_sizes.buildScratchSize : top_sizes.buildScratchSize) + EFFECTS_SCRATCH_ALIGNMENT,
+				bottom_sizes.buildScratchSize : top_sizes.buildScratchSize) + top_sizes.updateScratchSize +
+				EFFECTS_SCRATCH_ALIGNMENT,
 				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &slot->scratch) ||
 			!effects_buffer_make(EFFECTS_BOXES * sizeof(VkAabbPositionsKHR) +
 				sizeof(VkAccelerationStructureInstanceKHR),
@@ -662,6 +667,13 @@ static void effects_build(struct effects_slot *slot, uint32_t box_count)
 	effects_build_info(&infos[1], VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &top_geometry);
 	infos[0].dstAccelerationStructure = slot->bottom;
 	infos[1].dstAccelerationStructure = slot->top;
+	infos[1].flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+	if (slot->top_built)
+	{
+		infos[1].mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+		infos[1].srcAccelerationStructure = slot->top;
+	}
+	slot->top_built = 1;
 	infos[0].scratchData.deviceAddress = infos[1].scratchData.deviceAddress =
 		(slot->scratch.address + EFFECTS_SCRATCH_ALIGNMENT - 1) & ~(VkDeviceAddress)(EFFECTS_SCRATCH_ALIGNMENT - 1);
 	memset(&bottom_range, 0, sizeof(bottom_range));
