@@ -13,10 +13,19 @@
 // The uniforms' corners are the lighting's; the output's come as own.
 // Each 8 x 8 group of output pixels first reads the lighting texels its taps can reach (a LT2_UP_CACHE square from
 // the group's first pixel's tent less one) into shared memory, once: each texel's owner, normals, point (its ray
-// rebuilt once) and both halves' light; a tap reads that, a texel outside the square (the lighting's corners rounded
-// so that a group reaches one further) is read as before.
+// rebuilt once), both halves' light and its highlight unpacked; every tap reads that.
+// What a pixel does, cheapest first:
+// - the tent's 4 taps, each rejected as soon as it can be (another owner, then off the plane, then a normal unlike);
+// - a flat interior (all 4 of its surface, on its plane within a quarter of the tolerance, normals and shaded normals
+//   alike within 0.995, their light and highlight alike within 3%, not a mirror's): the bilinear blend, no per-tap weight (they would all be
+//   between 0.87 and 1, over light that agrees: the same to 0.2%);
+// - else each kept tap weighted by its plane and shaded normal, as before;
+// - only where the tent kept none, the 4 x 4's Gaussian and the most alike texel (the lonely pixels' fallback): the
+//   tent's own sum there is the same 4 taps' and so also none, which the fallback need not form again.
+// Lane H's mirror pixels take the reflect image's light under the same weights in the same walk.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #define LT2_OWN ivec4 full_corners; ivec4 sizes;
 #include "lt2_common.glsl"
 #include "lt2_highlight.glsl"
@@ -46,165 +55,234 @@ vec3 screen_ray(vec2 screen, uint owner)
 // rest of the half (the changing lights' highlight) kept as upsampled)
 #define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
 
-vec4 lt2_reflect_low(ivec2 texel)
+vec3 lt2_reflect_low(ivec2 texel)
 {
     vec4 r = lt2_fetch(LT2_IMAGE_REFLECT, texel);
-    return vec4(r.a > 0.0 ? r.rgb : vec3(0.0), 1.0);
+    return r.a > 0.0 ? r.rgb : vec3(0.0);
 }
 
-// a lighting texel as the taps read it: its owner (LT2_UP_NONE: outside the lighting's rectangle, or no surface),
-// geometric and shaded normals, point, and its two halves' light
+// the group's square of lighting texels (from up_origin, LT2_UP_CACHE a side). It holds every texel a pixel of the
+// group taps: at scale 2 or more a group's 8 pixels a side are at most 3.5 texels apart (and 7 / the window's pixels
+// more, the lighting's corners rounded outward), so their tents' floors at most 4 apart; the taps reach one before
+// and two past them: 8 texels from the first pixel's floor less one, of the 10 (an index clamped to the square
+// besides, never out of it). Packed small, so the shared memory leaves room for more groups: its owner
+// (LT2_UP_NONE: outside the lighting's rectangle, or no surface), the normals as the pre-pass wrote them (octahedral,
+// two 16-bit halves), the point's three floats (its ray rebuilt once a texel, not once a tap), the light's halves and
+// the highlight (unpacked once a texel) as 9 half floats (a step of 0.05%, below any picture's)
 #define LT2_UP_NONE 0xffffffffu
-struct UpTexel
-{
-    uint owner;
-    vec3 n, s, p;
-    vec4 left, right;
-};
-
-UpTexel up_read(ivec2 texel)
-{
-    UpTexel t;
-    t.owner = LT2_UP_NONE;
-    t.n = t.s = t.p = vec3(0.0);
-    t.left = t.right = vec4(0.0);
-    if (any(lessThan(texel, pass.rectangle.xy)) || any(greaterThanEqual(texel, pass.rectangle.zw)))
-        return t;
-    uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, texel);
-    if ((w.y & LT2_INPUT_PRESENT) == 0u)
-        return t;
-    t.owner = w.w;
-    t.n = lt2_unfold(unpackSnorm2x16(w.x));
-    t.s = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, texel).x));
-    if (dot(t.s, t.s) < 0.5 || dot(t.s, t.n) < 0.0)
-        t.s = t.n;
-    t.p = screen_ray(to_screen(vec2(texel) + 0.5, pass.corners), w.w) * uintBitsToFloat(w.z);
-    t.left = lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel);
-    t.right = lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel + ivec2(pass.size.x, 0));
-    return t;
-}
-
-// the group's square of lighting texels (from up_origin, LT2_UP_CACHE a side)
 #define LT2_UP_CACHE 10
 #define LT2_UP_CACHED (LT2_UP_CACHE * LT2_UP_CACHE)
-shared uint up_owner[LT2_UP_CACHED];
-shared vec4 up_n[LT2_UP_CACHED], up_s[LT2_UP_CACHED], up_p[LT2_UP_CACHED];
-shared vec4 up_left[LT2_UP_CACHED], up_right[LT2_UP_CACHED];
+shared uint up_owner[LT2_UP_CACHED], up_n[LT2_UP_CACHED], up_s[LT2_UP_CACHED];
+shared float up_px[LT2_UP_CACHED], up_py[LT2_UP_CACHED], up_pz[LT2_UP_CACHED];
+shared uint up_light[LT2_UP_CACHED * 5];
 ivec2 up_origin;
 
-UpTexel up_at(ivec2 texel)
+// the square's entry i from the lighting texel at texel
+void up_fill(uint i, ivec2 texel)
 {
-    ivec2 k = texel - up_origin;
-    if (any(lessThan(k, ivec2(0))) || any(greaterThanEqual(k, ivec2(LT2_UP_CACHE))))
-        return up_read(texel);
-    int i = k.y * LT2_UP_CACHE + k.x;
-    UpTexel t;
-    t.owner = up_owner[i];
-    t.n = up_n[i].xyz;
-    t.s = up_s[i].xyz;
-    t.p = up_p[i].xyz;
-    t.left = up_left[i];
-    t.right = up_right[i];
-    return t;
+    up_owner[i] = LT2_UP_NONE;
+    if (any(lessThan(texel, pass.rectangle.xy)) || any(greaterThanEqual(texel, pass.rectangle.zw)))
+        return;
+    uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, texel);
+    if ((w.y & LT2_INPUT_PRESENT) == 0u)
+        return;
+    up_owner[i] = w.w;
+    up_n[i] = w.x;
+    up_s[i] = lt2_fetch_uint(LT2_IMAGE_GUIDES, texel).x;
+    vec3 p = screen_ray(to_screen(vec2(texel) + 0.5, pass.corners), w.w) * uintBitsToFloat(w.z);
+    up_px[i] = p.x;
+    up_py[i] = p.y;
+    up_pz[i] = p.z;
+    vec4 left = lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel);
+    vec3 right = lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel + ivec2(pass.size.x, 0)).rgb;
+    vec3 highlight = lt2_highlight_unpack(left.a);
+    up_light[i * 5u] = packHalf2x16(left.xy);
+    up_light[i * 5u + 1u] = packHalf2x16(vec2(left.z, right.x));
+    up_light[i * 5u + 2u] = packHalf2x16(right.yz);
+    up_light[i * 5u + 3u] = packHalf2x16(highlight.xy);
+    up_light[i * 5u + 4u] = packHalf2x16(vec2(highlight.z, 0.0));
 }
 
-// the pixel's surface, for its taps; the left half's highlight's sums beside the light's (the lights' highlight
-// packed in the left half's alpha, lt/lt2_highlight.glsl: each tap's unpacked and weighted as its light, by the same
-// tent, Gaussian or most alike texel, then packed again)
+uint up_index(ivec2 texel)
+{
+    ivec2 k = clamp(texel - up_origin, ivec2(0), ivec2(LT2_UP_CACHE - 1));
+    return uint(k.y * LT2_UP_CACHE + k.x);
+}
+
+vec3 up_point(uint i)
+{
+    return vec3(up_px[i], up_py[i], up_pz[i]);
+}
+
+vec3 up_normal(uint i)
+{
+    return lt2_unfold(unpackSnorm2x16(up_n[i]));
+}
+
+// the shaded normal (the geometric n where the guide has none, or one turned away: as lt2_surface)
+vec3 up_shaded(uint i, vec3 n)
+{
+    vec3 s = lt2_unfold(unpackSnorm2x16(up_s[i]));
+    return dot(s, s) < 0.5 || dot(s, n) < 0.0 ? n : s;
+}
+
+// the pixel's surface; whether it is a mirror's (the reflect image's light walked beside the others)
 uint g_owner;
 vec3 g_n, g_s, g_p;
-float g_distance;
+float g_tolerance;
+bool g_mirror;
 
-struct UpSums
+// x^16, by squaring
+float up_pow16(float x)
 {
-    vec4 sum_left, sum_right, wide_left, wide_right, best_left, best_right;
-    vec3 highlight_sum, highlight_wide, highlight_best;
-    float weights, wide_weights, best;
-};
-
-// one lighting texel at base + o (f: the pixel's place in the tent): its light into the tent's and the Gaussian's
-// sums where it is of the pixel's surface, and the most alike of the owner's texels; reflect: the reflect image's
-// light in the left's place (the mirror's case, the right half alone)
-void tap(ivec2 base, ivec2 o, vec2 f, bool reflect, inout UpSums u)
-{
-    ivec2 texel = base + o;
-    UpTexel t = up_at(texel);
-    if (t.owner == LT2_UP_NONE || t.owner != g_owner)
-        return;
-    float cn = dot(g_n, t.n), cs = dot(g_s, t.s);
-    float plane = abs(dot(t.p - g_p, g_n)) / (0.01 * g_distance + 1.0e-4);
-    vec4 left = reflect ? lt2_reflect_low(texel) : t.left;
-    vec3 highlight = reflect ? vec3(0.0) : lt2_highlight_unpack(t.left.a);
-    float alike = cn + cs - 0.1 * min(plane, 10.0);
-    if (alike > u.best)
-    {
-        u.best = alike;
-        u.best_left = left;
-        u.best_right = t.right;
-        u.highlight_best = highlight;
-    }
-    if (cn < 0.9 || plane > 3.0)
-        return;
-    vec2 d = vec2(o) - f;
-    float g = exp(-plane * plane) * pow(max(cs, 0.0), 16.0);
-    float tent = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
-    u.sum_left += tent * g * left;
-    u.sum_right += tent * g * t.right;
-    u.highlight_sum += tent * g * highlight;
-    u.weights += tent * g;
-    float gauss = exp(-dot(d, d) * 0.5) * g;
-    u.wide_left += gauss * left;
-    u.wide_right += gauss * t.right;
-    u.highlight_wide += gauss * highlight;
-    u.wide_weights += gauss;
+    x *= x;
+    x *= x;
+    x *= x;
+    return x * x;
 }
 
-// the light at the pixel's place at among the lighting's texels (its surface's: g_*), from its surface's texels, both
-// halves (reflect: the left's the reflect image's); lonely where none of its own surface's texels are near
-void upsample(vec2 at, bool reflect, out vec4 left, out vec4 right, out bool lonely, out vec3 highlight)
+// the light a pixel takes (its halves, the highlight, the mirror's reflection) and how much it weighs
+struct UpLight
 {
-    ivec2 base = ivec2(floor(at));
-    vec2 f = at - vec2(base);
-    UpSums u;
-    u.sum_left = u.sum_right = u.wide_left = u.wide_right = u.best_left = u.best_right = vec4(0.0);
-    u.highlight_sum = u.highlight_wide = u.highlight_best = vec3(0.0);
-    u.weights = u.wide_weights = 0.0;
-    u.best = -1.0e9;
-    lonely = false;
-    // (the tent's four first: most pixels have their surface there)
-    for (int k = 0; k < 4; k++)
-        tap(base, ivec2(k & 1, k >> 1), f, reflect, u);
-    if (u.weights > 1.0e-3)
+    vec3 left, right, highlight, reflection;
+    float weight;
+};
+
+UpLight up_none()
+{
+    UpLight a;
+    a.left = a.right = a.highlight = a.reflection = vec3(0.0);
+    a.weight = 0.0;
+    return a;
+}
+
+// texel's light (its square's entry i) into a, weighed w
+void up_add(inout UpLight a, float w, uint i, ivec2 texel)
+{
+    vec2 p = unpackHalf2x16(up_light[i * 5u]), q = unpackHalf2x16(up_light[i * 5u + 1u]);
+    vec2 r = unpackHalf2x16(up_light[i * 5u + 2u]), h = unpackHalf2x16(up_light[i * 5u + 3u]);
+    vec2 e = unpackHalf2x16(up_light[i * 5u + 4u]);
+    a.left += w * vec3(p, q.x);
+    a.right += w * vec3(q.y, r);
+    a.highlight += w * vec3(h, e.x);
+    if (g_mirror)
+        a.reflection += w * lt2_reflect_low(texel);
+    a.weight += w;
+}
+
+UpLight up_scaled(UpLight a, float k)
+{
+    a.left *= k;
+    a.right *= k;
+    a.highlight *= k;
+    a.reflection *= k;
+    return a;
+}
+
+// a texel's light's luminance, each half's and the highlight's (a flat interior's test)
+vec3 up_luminances(uint i)
+{
+    const vec3 y = vec3(0.2126, 0.7152, 0.0722);
+    vec2 p = unpackHalf2x16(up_light[i * 5u]), q = unpackHalf2x16(up_light[i * 5u + 1u]);
+    vec2 r = unpackHalf2x16(up_light[i * 5u + 2u]), h = unpackHalf2x16(up_light[i * 5u + 3u]);
+    vec2 e = unpackHalf2x16(up_light[i * 5u + 4u]);
+    return vec3(dot(vec3(p, q.x), y), dot(vec3(q.y, r), y), dot(vec3(h, e.x), y));
+}
+
+// the tent's 4 taps about at (base: its floor, f: the pixel's place in it): the tent-weighted light of those of the
+// pixel's surface, its weight 0 where none is. A first walk tests them (cheapest first: another owner's; off the
+// plane; a normal unlike) and keeps what the weights need; a second weighs the kept ones' light
+UpLight up_tent(ivec2 base, vec2 f)
+{
+    float plane[4], cs[4];
+    uint kept = 0u;
+    bool even = !g_mirror;
+    // (each half's and the highlight's least and most luminance among the kept: a flat interior's light alike)
+    vec3 low = vec3(1.0e30), high = vec3(-1.0e30);
+    [[unroll]] for (int k = 0; k < 4; k++)
     {
-        highlight = u.highlight_sum / u.weights;
-        left = u.sum_left / u.weights;
-        right = u.sum_right / u.weights;
-        return;
+        uint i = up_index(base + ivec2(k & 1, k >> 1));
+        plane[k] = 0.0;
+        cs[k] = 0.0;
+        if (up_owner[i] != g_owner)
+        {
+            even = false;
+            continue;
+        }
+        plane[k] = abs(dot(up_point(i) - g_p, g_n)) / g_tolerance;
+        if (plane[k] > 3.0)
+        {
+            even = false;
+            continue;
+        }
+        vec3 n = up_normal(i);
+        float cn = dot(g_n, n);
+        if (cn < 0.9)
+        {
+            even = false;
+            continue;
+        }
+        cs[k] = dot(g_s, up_shaded(i, n));
+        kept |= 1u << k;
+        even = even && plane[k] < 0.25 && cn > 0.995 && cs[k] > 0.995;
+        vec3 lum = up_luminances(i);
+        low = min(low, lum);
+        high = max(high, lum);
     }
-    u.sum_left = u.sum_right = u.wide_left = u.wide_right = vec4(0.0);
-    u.highlight_sum = u.highlight_wide = vec3(0.0);
-    u.weights = u.wide_weights = 0.0;
-    for (int k = 0; k < 16; k++)
-        tap(base, ivec2(k % 4 - 1, k / 4 - 1), f, reflect, u);
-    lonely = !(u.wide_weights > 1.0e-4);
-    if (u.weights > 1.0e-3)
+    // (a flat interior: its 4 texels' light alike within 3%, each half's and the highlight's)
+    even = even && all(lessThanEqual(high - low, 0.03 * low + 1.0e-4));
+    UpLight a = up_none();
+    [[unroll]] for (int k = 0; k < 4; k++)
     {
-        highlight = u.highlight_sum / u.weights;
-        left = u.sum_left / u.weights;
-        right = u.sum_right / u.weights;
+        if ((kept & (1u << k)) == 0u)
+            continue;
+        ivec2 o = ivec2(k & 1, k >> 1);
+        vec2 d = vec2(o) - f;
+        float w = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+        if (!even)
+            w *= exp(-plane[k] * plane[k]) * up_pow16(max(cs[k], 0.0));
+        up_add(a, w, up_index(base + o), base + o);
     }
-    else if (u.wide_weights > 1.0e-4)
+    return a;
+}
+
+// where the tent kept none: the 4 x 4 about it by a Gaussian under the same tests, else the most alike texel of the
+// pixel's owner (none: lonely), read again once found
+UpLight up_fallback(ivec2 base, vec2 f, out bool lonely)
+{
+    UpLight wide = up_none();
+    float best = -1.0e9;
+    int best_k = -1;
+    [[dont_unroll]] for (int k = 0; k < 16; k++)
     {
-        highlight = u.highlight_wide / u.wide_weights;
-        left = u.wide_left / u.wide_weights;
-        right = u.wide_right / u.wide_weights;
+        ivec2 o = ivec2(k % 4 - 1, k / 4 - 1);
+        uint i = up_index(base + o);
+        if (up_owner[i] != g_owner)
+            continue;
+        vec3 n = up_normal(i);
+        float cn = dot(g_n, n), cs = dot(g_s, up_shaded(i, n));
+        float plane = abs(dot(up_point(i) - g_p, g_n)) / g_tolerance;
+        float alike = cn + cs - 0.1 * min(plane, 10.0);
+        if (alike > best)
+        {
+            best = alike;
+            best_k = k;
+        }
+        if (cn < 0.9 || plane > 3.0)
+            continue;
+        vec2 d = vec2(o) - f;
+        up_add(wide, exp(-dot(d, d) * 0.5) * exp(-plane * plane) * up_pow16(max(cs, 0.0)), i, base + o);
     }
-    else
+    lonely = !(wide.weight > 1.0e-4);
+    if (!lonely)
+        return up_scaled(wide, 1.0 / wide.weight);
+    UpLight best_light = up_none();
+    if (best_k >= 0)
     {
-        highlight = u.highlight_best;
-        left = u.best_left;
-        right = u.best_right;
+        ivec2 o = ivec2(best_k % 4 - 1, best_k / 4 - 1);
+        up_add(best_light, 1.0, up_index(base + o), base + o);
     }
+    return best_light;
 }
 
 // an output pixel's continuous place among the lighting's texels
@@ -222,15 +300,7 @@ void main()
     // the group's square: from its first pixel's tent less one (its taps' least), each thread a texel or two of it
     up_origin = ivec2(floor(up_place(ivec2(gl_WorkGroupID.xy) * 8, full))) - 1;
     for (uint i = gl_LocalInvocationIndex; i < uint(LT2_UP_CACHED); i += 64u)
-    {
-        UpTexel t = up_read(up_origin + ivec2(int(i) % LT2_UP_CACHE, int(i) / LT2_UP_CACHE));
-        up_owner[i] = t.owner;
-        up_n[i] = vec4(t.n, 0.0);
-        up_s[i] = vec4(t.s, 0.0);
-        up_p[i] = vec4(t.p, 0.0);
-        up_left[i] = t.left;
-        up_right[i] = t.right;
-    }
+        up_fill(i, up_origin + ivec2(int(i) % LT2_UP_CACHE, int(i) / LT2_UP_CACHE));
     barrier();
 
     if (pixel.x >= width || pixel.y >= own.sizes.y)
@@ -247,35 +317,37 @@ void main()
     }
     g_owner = words.w;
     vec2 screen = to_screen(vec2(pixel) + 0.5, full);
-    g_distance = uintBitsToFloat(words.z);
+    float distance = uintBitsToFloat(words.z);
+    g_tolerance = 0.01 * distance + 1.0e-4;
     g_n = lt2_unfold(unpackSnorm2x16(words.x));
     g_s = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel).x));
     if (dot(g_s, g_s) < 0.5 || dot(g_s, g_n) < 0.0)
         g_s = g_n;
-    g_p = screen_ray(screen, g_owner) * g_distance;
-    vec2 at = from_screen(screen, pass.corners) - 0.5;
-    bool lonely;
-    vec3 highlight;
-    vec4 left, right;
-    upsample(at, false, left, right, lonely, highlight);
-    // (none of its own surface about it: counted, the frame lane's follow-up lights them at the output's)
-    if (lonely)
-        atomicAdd(lt2_buffers[LT2_BUFFER_FRAME].words[0], 1u);
-    // (a mirror's reflection at the output's resolution in the lighting's place: lane H's, above)
+    g_p = screen_ray(screen, g_owner) * distance;
     vec4 mirror = lt2_fetch(LT2_REFLECT_FULL_MIRRORS, pixel);
-    if (mirror.a > 0.0)
+    g_mirror = mirror.a > 0.0;
+    vec2 at = from_screen(screen, pass.corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    UpLight light = up_tent(base, f);
+    if (light.weight > 1.0e-3)
+        light = up_scaled(light, 1.0 / light.weight);
+    else
     {
-        vec4 lit_reflection, unused_right;
-        vec3 unused;
-        bool unused_lonely;
-        upsample(at, true, lit_reflection, unused_right, unused_lonely, unused);
-        right.rgb = max(right.rgb - lit_reflection.rgb, vec3(0.0)) + mirror.rgb;
+        bool lonely;
+        light = up_fallback(base, f, lonely);
+        // (none of its own surface about it: counted, the frame lane's follow-up lights them at the output's)
+        if (lonely)
+            atomicAdd(lt2_buffers[LT2_BUFFER_FRAME].words[0], 1u);
     }
+    // (a mirror's reflection at the output's resolution in the lighting's place: lane H's, above)
+    if (g_mirror)
+        light.right = max(light.right - light.reflection, vec3(0.0)) + mirror.rgb;
     // (lane F's suns at the output's resolution, where on: their light at this pixel, not upsampled)
     if (own.sizes.z == 1)
-        left.rgb += lt2_fetch(LT2_IMAGE_OWN_DIRECT, pixel).rgb;
+        light.left += lt2_fetch(LT2_IMAGE_OWN_DIRECT, pixel).rgb;
     // (the left half's alpha the lights' highlight, packed, upsampled with the light (lt2_final's, the compose's); the
     // right half's 1, the share Halo's own reflections read as the traced one's)
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(left.rgb, lt2_highlight_pack(max(highlight, vec3(0.0)))));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], right_at, vec4(right.rgb, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(light.left, lt2_highlight_pack(max(light.highlight, vec3(0.0)))));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], right_at, vec4(light.right, 1.0));
 }
