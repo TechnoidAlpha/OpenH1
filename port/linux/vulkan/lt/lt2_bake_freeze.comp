@@ -1,10 +1,14 @@
 // LT2_BAKE_FREEZE.COMP
 //
-// lt2, lane C: the end of one of the bake's rounds (xgpu_vulkan_lt2_bake.c): each of the work's texels' gather mean
-// kept in layer 5, the one the bake's own rays read at their hits from now on (lt/lt2_still.glsl), and (but with
-// LT2_BAKE_KEEP) its gather's sums started again, so the next round's are each one bounce over a whole estimate of
-// the light: no sample of the next round reads a mean still filling. With LT2_BAKE_KEEP: the copy alone (the
-// smoothing's input, lt/lt2_bake_smooth.comp). own.work as lt/lt2_bake.comp's.
+// lt2, lane C: layer 5 of each of the work's texels (lt/lt2_still.glsl) made from its sums now
+// (xgpu_vulkan_lt2_bake.c's steps). By default (a round's end) the texel's whole still light at its interpolated
+// normal, E / pi (the lamps', the suns' by their visibilities, the gather's), w 1 where the texel is held (0 not), the
+// light the bake's own rays read at their hits from now on, and its gather's sums started again: the next round's
+// samples are each one bounce over a whole estimate, and read only what this froze, never a mean still filling, so the
+// bake is the same however its passes were sliced over the frames. With LT2_BAKE_KEEP: the same, its sums kept (after
+// the bake's smoothing, or a bake read from the disk cache: what a later bake of a box's texels reads). With
+// LT2_BAKE_GATHER (and LT2_BAKE_KEEP): its gather's mean alone, the smoothing's input (lt/lt2_bake_smooth.comp).
+// own.work as lt/lt2_bake.comp's.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 work;
@@ -13,6 +17,7 @@
 #include "lt2_bake.glsl"
 
 #define LT2_BAKE_KEEP 2u
+#define LT2_BAKE_GATHER 4u
 
 layout(local_size_x = 64) in;
 
@@ -21,8 +26,31 @@ void main()
     uint t;
     if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
         return;
-    vec4 gather = lt2_bake_quad(t, 3u);
-    lt2_bake_put(t, 5u, gather.w > 0.0 ? vec4(gather.rgb / gather.w, 1.0) : vec4(0.0));
+    vec4 q0 = lt2_bake_quad(t, 0u), gather = lt2_bake_quad(t, 3u);
+    if ((own.work.z & LT2_BAKE_GATHER) != 0u)
+    {
+        lt2_bake_put(t, 5u, gather.w > 0.0 ? vec4(gather.rgb / gather.w, 1.0) : vec4(0.0));
+        return;
+    }
+    // (the texel's interpolated normal, its lattice point's: what its sums were taken for)
+    uint triangle, r, i, j;
+    vec4 frozen = vec4(0.0);
+    if (lt2_bake_point(t, triangle, r, i, j) && lt2_bake_held(t))
+    {
+        uint mesh = table.words[LT2_BAKE_HEADER + 1u], record = mesh << 2;
+        uint corners = table.words[record], attributes = table.words[record + 1u];
+        vec2 q = vec2(float(i), float(j)) / float(r);
+        vec3 w = vec3(1.0 - q.x - q.y, q.x, q.y), n = vec3(0.0);
+        for (int c = 0; c < 3; c++)
+            n += w[c] * lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * table.words[corners + triangle * 3u +
+                uint(c)] + 2u]));
+        n = dot(n, n) > 0.0 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+        vec3 whole = q0.rgb / q0.w + lt2_still_sun_light(lt2_bake_quad(t, 2u) / q0.w, n, n) +
+            (gather.w > 0.0 ? gather.rgb / gather.w : vec3(0.0));
+        if (!any(isnan(whole)) && !any(isinf(whole)))
+            frozen = vec4(whole, 1.0);
+    }
+    lt2_bake_put(t, 5u, frozen);
     if ((own.work.z & LT2_BAKE_KEEP) != 0u)
         return;
     lt2_bake_put(t, 3u, vec4(0.0));

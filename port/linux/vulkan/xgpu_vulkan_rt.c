@@ -2048,6 +2048,14 @@ void xgpu_vulkan_rt_store_checkpoints(int on)
 	rt_store_checkpoints = on != 0;
 }
 
+/* (lt2's bake's own timing, xgpu_vulkan_lt2_bake.c: a timestamp's
+nanoseconds on the queue, 0 none) */
+float xgpu_vulkan_rt_timestamp_period(void);
+float xgpu_vulkan_rt_timestamp_period(void)
+{
+	return rt.ready ? rt.timestamp_period : 0.0f;
+}
+
 int xgpu_vulkan_rt_checkpoints_on(void)
 {
 	return rt_store_checkpoints;
