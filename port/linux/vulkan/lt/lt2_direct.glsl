@@ -454,6 +454,22 @@ vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to,
     return lt2_light_unshadowed(light, more, to, r.p, r.n, r.shaded);
 }
 
+// whether a light's record alone shows it gives the receiver none, before the rest of its row is read (lt2_light_at
+// would give exactly 0: past its range, behind the receiver's geometric normal, behind a spot's or panel's face, a
+// sun's row). Not at the weapon's pixels, where the view's flashlight's middle is another point (lt2_light_centre)
+bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
+{
+    int shape = int(light.axis.w + 0.5);
+    if (shape == LT2_LIGHT_SUN)
+        return true;
+    if (r.weapon)
+        return false;
+    vec3 to = light.position.xyz - r.p;
+    float d2 = dot(to, to);
+    return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) || dot(r.n, to) <= 0.0 ||
+        ((shape == LT2_LIGHT_SPOT || shape == LT2_LIGHT_PANEL) && dot(light.axis.xyz, to) >= 0.0);
+}
+
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
     return lt2_receiver_through(r, to, short_by, LT2_MASK_SHADOW,
@@ -552,6 +568,11 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
 // their misses the sky map), so a lobe of it here would count it twice; a still lamp is a point no reflection ray
 // meets. 0 where the bake holds no lamp's light at the pixel (lane G: outdoors the direction is about 0, there being
 // no lamps)
+// (the lane's own slot it goes to, apart from the rest of the shine, so that the final can take the objects' shadows on
+// the still light (lane G's movers' a) off it as it does off the still light: RGBA16F at the lighting's size, rgb the
+// still lamps' highlight in LT2_IMAGE_SHINE's units, a 1; zeros where none)
+#define LT2_IMAGE_DIRECT_STILL_SHINE (LT2_IMAGE_OWN_DIRECT + 1)
+
 bool lt2_still_lamps_at(ivec2 pixel, out vec3 lamps, out vec3 d)
 {
     vec4 direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
