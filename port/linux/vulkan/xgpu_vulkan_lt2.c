@@ -383,8 +383,8 @@ static int lt2_kernel_index(const char *kernel, int make)
 }
 
 /* a reload's (xgpu_vulkan_lt_shaders_reloads, debug.agent_link's "reload"):
-every kernel's pipeline let go of, each made again from the reload's files
-as its next dispatch asks for it; and the ones let go of before destroyed
+each kernel's pipeline whose words changed let go of, made again from the
+reload's files as its next dispatch asks for it; and the ones let go of before destroyed
 once the GPU is done with them */
 static void lt2_kernels_reload(void)
 {
@@ -406,6 +406,11 @@ static void lt2_kernels_reload(void)
 	for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)
 	{
 		if (!lt2.kernels[k].pipeline)
+			continue;
+		/* (one whose words are the same kept: a module is the same for the
+		same words, xgpu_vulkan_shader; only what changed is compiled again,
+		never all of them in one frame) */
+		if (xgpu_vulkan_lt2_kernel(lt2.kernels[k].source) == lt2.kernels[k].module)
 			continue;
 		if (lt2.dropped_count < (int)(sizeof(lt2.dropped) / sizeof(lt2.dropped[0])))
 		{

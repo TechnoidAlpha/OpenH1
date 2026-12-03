@@ -4,20 +4,26 @@ XGPU_VULKAN_DEV.C
 debug.agent_link's commands to the renderer (port/linux/src/agent_link.c,
 tools/rig/agent-link): a developer tuning the ray-traced lighting while the
 game is played. They come in the render stream (xgpu_stream.h's
-DEV_COMMAND, sent by the guest only with the link on), so each is played on
-the render thread between two frames, in the stream's order:
+DEV_COMMAND, sent by the guest only with the link on), kept as they come and
+played on the render thread at the frame's end (xgpu_vulkan_dev_frame_end),
+so that no frame is drawn half with the settings before and half with the
+new ones:
   set NAME=value -NAME ...  the light passes' settings (names HALO_LT_* and
                             HALO_LT2_*; others refused) set or unset in this
                             process's environment, and read again from the
-                            next frame: the settings' generation raised
-                            (xgpu_vulkan_lt_shaders_reload with no folder, as
-                            the replay's rt_set)
+                            next frame (xgpu_vulkan_lt_settings_set): nothing
+                            else is let go of or made again (the game's light
+                            lists, the old pass's pipelines), so a step costs
+                            about a frame
   reload [folder]           the kernels made again from <folder>/<source>.spv
-                            (tools/vulkan_lt_shaders.py --spv <folder>): the
-                            old pass's and the compose at their next draw,
-                            lt2's at its next frame; no folder, the build's
-                            own. One line says which came from files and
-                            which failed (their built-in kernels kept)
+                            (tools/vulkan_lt_shaders.py --spv <folder>,
+                            xgpu_vulkan_lt_kernels_reload): lt2's and the
+                            compose's, each only where its words changed (the
+                            compose's before kept where the new one's pipeline
+                            cannot be made); the old pass's only where it is
+                            the one drawn; no folder, the build's own. One
+                            line says which came from files and which failed
+                            (their built-in kernels kept)
 Nothing here runs unless a command comes, which only the link sends.
 */
 
@@ -105,20 +111,37 @@ static void dev_set(char *words)
 	}
 	if (!changed)
 		return;
-	/* (read again from the next frame: the settings' generation raised, the
-	pass made again with its kernels as they were) */
-	xgpu_vulkan_lt_shaders_reload(NULL);
+	/* (read again from the next frame: the settings' generation raised) */
+	xgpu_vulkan_lt_settings_set();
 	host_logf(HOST_LOG_INFO, "vulkan: agent link: set %s", said);
 }
 
+/* the commands come, kept for the frame's end (the link sends one at a
+time, a person's; more past these are left out, said) */
+#define DEV_COMMANDS_KEPT 8
+static char dev_kept[DEV_COMMANDS_KEPT][DEV_COMMAND_MOST + 1];
+static int dev_kept_count;
+
 void xgpu_vulkan_dev_command(const char *text, uint32_t bytes)
 {
-	char command[DEV_COMMAND_MOST + 1], *rest;
-
 	if (!text || !bytes || bytes > DEV_COMMAND_MOST)
 		return;
-	memcpy(command, text, bytes);
-	command[bytes] = 0;
+	if (dev_kept_count >= DEV_COMMANDS_KEPT)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: agent link: a command left out (%d waiting for the frame's end)",
+			dev_kept_count);
+		return;
+	}
+	memcpy(dev_kept[dev_kept_count], text, bytes);
+	dev_kept[dev_kept_count][bytes] = 0;
+	dev_kept_count++;
+}
+
+static void dev_play(char *command)
+{
+	char *rest;
+	size_t bytes = strlen(command);
+
 	rest = strchr(command, ' ');
 	if (rest)
 		*rest++ = 0;
@@ -133,9 +156,18 @@ void xgpu_vulkan_dev_command(const char *text, uint32_t bytes)
 		while (end && end > rest && (end[-1] == ' ' || end[-1] == '\t'))
 			*--end = 0;
 		/* (no folder: the build's own kernels again) */
-		xgpu_vulkan_lt_shaders_reload(rest && *rest ? rest : "");
+		xgpu_vulkan_lt_kernels_reload(rest && *rest ? rest : "");
 		xgpu_vulkan_lt_shaders_report();
 	}
 	else
 		host_logf(HOST_LOG_WARN, "vulkan: agent link: %s: not a command (set, reload)", command);
+}
+
+void xgpu_vulkan_dev_frame_end(void)
+{
+	int k;
+
+	for (k = 0; k < dev_kept_count; k++)
+		dev_play(dev_kept[k]);
+	dev_kept_count = 0;
 }

@@ -156,6 +156,17 @@ xgpu_vulkan_denoise.h, which has Vulkan's types) */
 <source>.spv files (NULL: HALO_LT_SHADER_DIR's, or the last given), the
 built-in ones where a file is not there (the replay's "reload") */
 void xgpu_vulkan_lt_shaders_reload(const char *folder);
+/* debug.agent_link's "set": the settings read again from the next frame
+(the generation raised), nothing else let go of or made again */
+void xgpu_vulkan_lt_settings_set(void);
+/* debug.agent_link's "reload": the kernels read again from folder ("" the
+build's own); lt2's and the compose's pipelines made again only where their
+words changed, the old pass's only where it is drawn (not under lt2); the
+stream's lights kept */
+void xgpu_vulkan_lt_kernels_reload(const char *folder);
+/* the replay's reloads (xgpu_vulkan_lt_shaders_reload) alone: the stream's
+lights let go of as at its start when it changes */
+unsigned xgpu_vulkan_lt_restart_generation(void);
 /* the HALO_LT_* settings' generation, raised by each reload: the pass, the
 bounce and the denoiser read their settings again when it changes */
 unsigned xgpu_vulkan_lt_settings_generation(void);

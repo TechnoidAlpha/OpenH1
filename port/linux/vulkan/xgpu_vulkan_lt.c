@@ -331,6 +331,9 @@ static struct
 	struct xgpu_vulkan_pipeline_description scale_down, scale_up, scale_down_material;
 	/* (the compose, M3: its pipeline for the window's colour format last drawn) */
 	struct xgpu_vulkan_pipeline_description compose;
+	/* (the compose's kernel before a reload's: kept where the new one's pipeline
+	cannot be made) */
+	VkShaderModule compose_before;
 	/* (the fog screen the compose applies: xgpu_vulkan_lt_fog_screen) */
 	struct xgpu_vulkan_lt_fog_screen fog_screen;
 	/* (the material pass's targets at the lighting's pixels, and whether
@@ -527,6 +530,31 @@ static unsigned lt_kernels_reloads;
 /* (the HALO_LT_* settings' generation: a reload's, so that the pass, the
 bounce and the denoiser read them again; the replay's "rt_set") */
 static unsigned lt_settings_generation = 1;
+/* (the replay's reloads alone: the stream's lights let go of as at its
+start, xgpu_vulkan_lt_restart_generation; never a live tuning's) */
+static unsigned lt_restart_generation = 1;
+
+unsigned xgpu_vulkan_lt_restart_generation(void)
+{
+	return __atomic_load_n(&lt_restart_generation, __ATOMIC_ACQUIRE);
+}
+
+void xgpu_vulkan_lt_settings_set(void)
+{
+	__atomic_add_fetch(&lt_settings_generation, 1, __ATOMIC_ACQ_REL);
+}
+
+void xgpu_vulkan_lt_kernels_reload(const char *folder)
+{
+	snprintf(lt_shader_folder, sizeof(lt_shader_folder), "%s", folder ? folder : "");
+	lt_shader_folder_read = 1;
+	__atomic_add_fetch(&lt_kernels_reloads, 1, __ATOMIC_ACQ_REL);
+	/* (the old pass made again only where it is the one drawn: under lt2 its
+	pipelines are not, and remaking them stalls the frame for seconds; lt2's
+	kernels and the compose's are remade where their words changed) */
+	if (!xgpu_vulkan_lt2_on())
+		__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
+}
 
 unsigned xgpu_vulkan_lt_settings_generation(void)
 {
@@ -542,6 +570,7 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 		__atomic_add_fetch(&lt_kernels_reloads, 1, __ATOMIC_ACQ_REL);
 	}
 	__atomic_add_fetch(&lt_settings_generation, 1, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&lt_restart_generation, 1, __ATOMIC_ACQ_REL);
 	/* (the game's light lists let go too: until the stream's first list
 	comes again the pass is off, as it was at the start; otherwise the frames
 	before it, a menu's, are lit by the pass, and the histories it starts
@@ -4730,13 +4759,23 @@ static void lt_compose_described(uint8_t format)
 	the start; read for each window's format in turn, its file was opened
 	and the kernel hashed twice a frame, and a reload never took it) */
 	static VkShaderModule kernel;
-	static unsigned kernel_generation;
+	static unsigned kernel_generation, kernel_reloads;
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
 
-	if (kernel_generation != lt_generation)
+	if (kernel_generation != lt_generation || kernel_reloads != reloads)
 	{
-		kernel = xgpu_vulkan_lt_kernel("compose.frag");
+		VkShaderModule now = xgpu_vulkan_lt_kernel("compose.frag");
+
 		kernel_generation = lt_generation;
-		lt.compose.pixel_shader = VK_NULL_HANDLE;
+		kernel_reloads = reloads;
+		/* (its pipeline kept where the words are the same: modules are
+		the same for the same words, xgpu_vulkan_shader) */
+		if (now && now != kernel)
+		{
+			lt.compose_before = kernel;
+			kernel = now;
+			lt.compose.pixel_shader = VK_NULL_HANDLE;
+		}
 	}
 	if (lt.compose.pixel_shader && lt.compose.color_format == format)
 		return;
@@ -4780,8 +4819,19 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	/* (its pipeline made now and waited for where it is not yet: never a
 	frame without it; made at the map's preparation,
 	xgpu_vulkan_lt_compose_prepare) */
-	if (!lt.compose.pixel_shader || !xgpu_vulkan_pipeline(&lt.compose))
+	if (!lt.compose.pixel_shader)
 		return 0;
+	if (!xgpu_vulkan_pipeline(&lt.compose))
+	{
+		/* (a reload's kernel whose pipeline cannot be made: the one before
+		kept, never a frame without the compose) */
+		if (!lt.compose_before || lt.compose_before == lt.compose.pixel_shader)
+			return 0;
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: the reloaded compose's pipeline not made: the one before kept");
+		lt.compose.pixel_shader = lt.compose_before;
+		if (!xgpu_vulkan_pipeline(&lt.compose))
+			return 0;
+	}
 	textures[0] = light;
 	textures[1] = materials[0];
 	textures[2] = materials[1];
@@ -4798,13 +4848,13 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	times the specular pass's albedo alone, 2 that albedo, 3 the highlight,
 	in the compose's place: lt/compose.frag) */
 	{
-		static int read, view;
+		static unsigned seen;
+		static int view;
 
-		if (!read)
+		if (xgpu_vulkan_lt2_settings_fresh(&seen))
 		{
 			const char *given = getenv("HALO_LT2_HIGHLIGHT_VIEW");
 
-			read = 1;
 			view = given ? atoi(given) : 0;
 			if (view < 0 || view > 3)
 				view = 0;
