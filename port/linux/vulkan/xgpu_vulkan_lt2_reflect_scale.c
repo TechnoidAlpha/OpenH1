@@ -210,7 +210,10 @@ static void scale_log(void)
 		entries[j] = e;
 	}
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: reflection scales made (bake %u): %u materials, %u cube maps, %u reflecting "
-		"materials without their cube map (scale 1)", scale.serial, count, scale.cube_count, scale.missing);
+		"materials without their cube map (scale 1); the level's traced mean %.4f, geometric mean %.4f (the floor), "
+		"classic mean %.4f", scale.serial, count, scale.cube_count, scale.missing,
+		scale_half(halves[(2u * LT2_SCALE_MATERIALS - 1u) * 4u]), scale_half(halves[(2u * LT2_SCALE_MATERIALS - 1u) * 4u + 1u]),
+		scale_half(halves[(2u * LT2_SCALE_MATERIALS - 1u) * 4u + 2u]));
 	for (k = 0; k < count; k++)
 	{
 		const struct entry *e = &entries[k];

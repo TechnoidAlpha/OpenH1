@@ -3,12 +3,16 @@
 // lt2, lane H (lt2_reflect_scale.glsl): each material's reflection scale from the measurement, one group a material
 // (LT2_SCALE_MATERIALS groups; group 0 the level's too). Over every sample (each its triangle's area share w):
 //   the level's mean traced radiance  L = sum w lum(traced) / sum w   (every sample)
-//   an environment material's         s = mean(classic) / max(mean(traced), L)   (its own samples)
+//   their geometric mean              G = exp(sum w ln(traced) / sum w), over the samples that met any light
+//   an environment material's         s = mean(classic) / max(mean(traced), G)   (its own samples)
 //   a model material's, or an environment one with no samples (one on a model): its cube map's mean over the sphere / L
 //   the level's (forward glass's)     sum w classic / sum w, over the samples that have one, over L
-// The floor, L: a material whose surroundings are darker than the level's on average is scaled as the level's would
-// be, never more, so a dark room's reflections are not lifted to classic's brightness of a cube map that never knew
-// the room was dark; brighter surroundings take their own, smaller scale. No other number. Materials without a cube
+// The floor, G: a material whose surroundings are darker than the level's typical surroundings (the geometric mean,
+// which a level's few bright, wide outdoor surfaces do not dominate as they do the arithmetic mean: b30's interiors
+// trace 0.002 to 0.01 against its mean 0.015, its geometric mean between) is scaled as those would be, never more, so
+// a dark room's reflections are not lifted without bound to classic's brightness of a cube map that never knew the
+// room was dark; brighter surroundings take their own, smaller scale. No other number. (The first form floored at L:
+// every Forerunner interior material of b30 then came out near 2, its door-frame panels dark against classic's.) Materials without a cube
 // map (none, a dynamic mirror: classic's second view is the scene itself) keep 1. own.log.x: the log image's slot
 // (LT2_IMAGE_OWN_REFLECT + 7: a texel a material, r the scale, g the numerator, b the denominator, a its samples' weight).
 #version 460
@@ -22,7 +26,7 @@ layout(local_size_x = 256) in;
 #define SCALE lt2_buffers[LT2_SCALE_BUFFER].words
 #define LOG (LT2_IMAGE_OWN_REFLECT + 7)
 
-shared float sums[5][256];
+shared float sums[7][256];
 
 void main()
 {
@@ -42,7 +46,8 @@ void main()
     }
     // (every sample's: all w, all w traced; the ones with a classic term: w, w classic; this material's: w, w traced,
     // w classic, packed in five sums)
-    float all_w = 0.0, all_t = 0.0, with_w = 0.0, with_c = 0.0, own_w = 0.0, own_t = 0.0, own_c = 0.0;
+    float all_w = 0.0, all_t = 0.0, with_w = 0.0, with_c = 0.0, own_w = 0.0, own_t = 0.0, own_c = 0.0, lit_w = 0.0,
+        lit_log = 0.0;
     for (uint r = thread; r < LT2_SCALE_SAMPLES; r += 256u)
     {
         uint at = LT2_SCALE_RECORDS + r * LT2_SCALE_RECORD_WORDS, m = SCALE[at];
@@ -51,6 +56,11 @@ void main()
         float w = uintBitsToFloat(SCALE[at + 2u]), t = uintBitsToFloat(SCALE[at + 3u]), c = uintBitsToFloat(SCALE[at + 4u]);
         all_w += w;
         all_t += w * t;
+        if (t > 0.0)
+        {
+            lit_w += w;
+            lit_log += w * log(t);
+        }
         if (c > 0.0)
         {
             with_w += w;
@@ -70,17 +80,20 @@ void main()
     sums[2][thread] = with_w;
     sums[3][thread] = with_c;
     sums[4][thread] = own_w;
+    sums[5][thread] = lit_w;
+    sums[6][thread] = lit_log;
     barrier();
     for (uint half_width = 128u; half_width > 0u; half_width >>= 1)
     {
         if (thread < half_width)
-            for (int k = 0; k < 5; k++)
+            for (int k = 0; k < 7; k++)
                 sums[k][thread] += sums[k][thread + half_width];
         barrier();
     }
     level_mean = sums[0][0] > 0.0 ? sums[1][0] / sums[0][0] : 0.0;
     level_classic = sums[2][0] > 0.0 ? sums[3][0] / sums[2][0] : 0.0;
     float weight = sums[4][0];
+    float level_typical = sums[5][0] > 0.0 ? exp(sums[6][0] / sums[5][0]) : level_mean;
     barrier();
     sums[0][thread] = own_t;
     sums[1][thread] = own_c;
@@ -96,6 +109,9 @@ void main()
     }
     if (thread != 0u)
         return;
+    // (the level's terms for the log, in the last texel: the mean, the geometric mean, the classic mean)
+    if (material == 0u)
+        imageStore(lt2_float_out[LOG], ivec2(63, 127), vec4(level_mean, level_typical, level_classic, 0.0));
     if (material == 0u)
         SCALE[LT2_SCALE_DEFAULT] = floatBitsToUint(level_mean > 0.0 && level_classic > 0.0 ? level_classic / level_mean :
             1.0);
@@ -109,7 +125,7 @@ void main()
     if (environment && weight > 0.0)
     {
         numerator = sums[1][0] / weight;
-        denominator = max(sums[0][0] / weight, level_mean);
+        denominator = max(sums[0][0] / weight, level_typical);
     }
     else
     {
