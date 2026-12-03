@@ -166,3 +166,12 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 - **A b30 demo's playback parts from its recording at tick 1160 ("hud unit interface")**: lt2 on, off and the old pass alike, and master too, so not lt2's. The demo ends at 1186, when goat-rig quits the recording run; perhaps the HUD's state at the quit. Check, or say so in `docs/demos.md`.
 - AGENTS.md lists `tools/test_render_replay.py`, which does not exist.
 - omarchy's python3 has no pytest.
+
+## Checkpoint 2's reference check (lane C, b30 1814 frame 600)
+
+- **Verdict: lt2 is correct, not darker.** Against a converged one-bounce reference, all structure: lt2 +2.1%, old pass -2.0%. Sunlit ground +1.9% (neutral); the lamp-lit doorway +11.7% (multi-bounce over a one-bounce lower bound).
+- **The cool shade (the teal cast):** shaded ground blue +9.3%, red and green about -4%. About half is objects missing from the bake (scenery rocks and trees are object instances; the bake's rays see the structure alone). The other half is objects' warm bounce onto still ground (lt2's sun bounce in shade is 8-24% low), plus about 5% of blue unexplained. Fix: a STILL instance bit for scenery that never moves, which the bake's rays include (given to lane C); objects' bounce in the movers' term (asked of lane G).
+- **Scenery boulders black in lt2** (no light at all): the most visible error. Given to lane G.
+- **halo_replay doesn't link on rt2/lt2** (host_kernel_times): rt2_bench can't run on the branch. Given to lane A.
+- **rt2_bench has no lt2 view**: an lt2 light view and mask views in halo_replay's view_read. Given to lane C.
+- **The old pass is 3-6% under the reference in open shade**, 6.5% in the doorway, probably the radiance cache's under-delivery (#1713). Medium sure.
