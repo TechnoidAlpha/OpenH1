@@ -2,7 +2,8 @@
 infinity or a NaN, a box upside down, a structure BSP the scenario cannot have, a speed or a beam stage's duration of
 nothing) refuses the whole file, so no machine plays a broken map; a Glassed game reads Glassed's own file, and its own
 keys (a ring, its surges, the gulag's closing surge) beside a map config Royale's reader would make; Royale's b30 hashes
-as master's."""
+as master's; Glassed's beacons (up to eight, each placed inside the play bounds) read, Royale's reader skipping them,
+and Glassed's shipped b30, which has none, hashes as before they were read."""
 
 import re
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structure  # noqa: E402
 
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "glassed-file", "glassed-keys",
-         "royale-hash"]
+         "royale-hash", "beacons", "glassed-hash"]
 
 # a check taken out, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -40,12 +41,32 @@ NEGATIVE_CONTROLS = {
     "royale-hash-otherwise": (("for (index = 0; index < (unsigned long)sizeof(*config); index++)",
                                "for (index = 4; index < (unsigned long)sizeof(*config); index++)"), "royale-hash"),
     # a Glassed game's keys left out of its hash
-    "glassed-keys-unhashed": (("for (index = 0; index < (unsigned long)sizeof(*glassed); index++)",
-                               "for (index = 0; index < 0 * (unsigned long)sizeof(*glassed); index++)"), "royale-hash"),
+    "glassed-keys-unhashed": (("for (index = 0; index < size; index++)", "for (index = 0; index < 0 * size; index++)"),
+                              "royale-hash"),
+    # (the beacons) never read
+    "beacons-skipped": (('if (array && glassed && !strcmp(name, "beacon"))', "if (FALSE)"), "beacons"),
+    # a ninth beacon taken
+    "ninth-beacon-read": (("if (glassed->beacon_count >= ROYALE_GLASSED_MAXIMUM_BEACONS)",
+                           "if (glassed->beacon_count > ROYALE_GLASSED_MAXIMUM_BEACONS)"), "beacons"),
+    # a beacon outside the play bounds let through
+    "beacon-outside-read": (("beacon->x < config->bounds.minimum.x || beacon->x > config->bounds.maximum.x ||", ""),
+                            "beacons"),
+    # a beacon with no place let through
+    "beacon-unplaced-read": (("if (!beacon_placed[index] || ", "if ("), "beacons"),
+    # a beacon's place of the wrong kind let through
+    "beacon-malformed-read": (("if (!royale_config_point(&value, &glassed->beacons[glassed->beacon_count - 1]))",
+                               "if (!royale_config_point(&value, &glassed->beacons[glassed->beacon_count - 1]) && FALSE)"),
+                              "beacons"),
+    # the beacons hashed when there are none: every Glassed hash moves
+    "beacons-hashed-always": (("unsigned long size = glassed->beacon_count > 0 ?", "unsigned long size = TRUE ?"),
+                              "glassed-hash"),
+    # the beacons never hashed: a file's beacons moved, the hash not
+    "beacons-unhashed": (("unsigned long size = glassed->beacon_count > 0 ?", "unsigned long size = FALSE ?"),
+                         "glassed-hash"),
 }
 
 LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
-          "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES"]
+          "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_config",
               "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
@@ -62,7 +83,7 @@ def generated(fault=None):
     head += enum_with(royale, "ROYALE_BEAM_LINE = 0") + "\n"
     head += "\n".join(structure(royale, name) for name in STRUCTURES) + "\n"
     # (the built-in configs as the game has them: Royale's and Glassed's, tools/royale_maps.py's)
-    head += "#include <math.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
+    head += "#include <math.h>\n#include <stddef.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
     return (("royale_config.inc", head + body),)
 
 

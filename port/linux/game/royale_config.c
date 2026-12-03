@@ -67,11 +67,15 @@ are):
 	land_corners = [127.5, 113.5, 135.0, 116.0]  # its corners cut: the most x + y,
 	                              #   -x + y, -x - y and x - y on the land
 	surge_warning_seconds = 45    # the MOVE warning this long before a surge
+
+	[[beacon]]                    # up to eight, each inside the play bounds
+	position = [x, y, z]          #   (Royale's reader skips them too)
 */
 
 #include "cseries.h"
 #include "royale.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,7 +101,9 @@ enum
 	_section_pod,
 	_section_gulag,
 	_section_blocked,
-	_section_unknown
+	_section_unknown,
+	/* (Glassed's, read only with its keys) */
+	_section_beacon
 };
 
 struct royale_config_value
@@ -455,10 +461,12 @@ static boolean royale_config_set_glassed(
 
 /* Glassed's keys as a whole, with the stages read: a ring has its distance,
 the land's box is the right way up and its cut corners each leave its middle
-on it, each surge is a stage the file has, the gulag closes at a surge it has */
+on it, each surge is a stage the file has, the gulag closes at a surge it has,
+each beacon has a place (beacon_placed) inside the play bounds */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
-	struct royale_glassed_config const *glassed)
+	struct royale_glassed_config const *glassed,
+	boolean const *beacon_placed)
 {
 	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
 	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
@@ -486,6 +494,17 @@ static boolean royale_config_glassed_valid(
 			if (index >= config->beam_stage_count)
 				return FALSE;
 			surges++;
+		}
+	}
+	for (index = 0; index < glassed->beacon_count; index++)
+	{
+		real_point3d const *beacon = &glassed->beacons[index];
+
+		if (!beacon_placed[index] || beacon->x < config->bounds.minimum.x || beacon->x > config->bounds.maximum.x ||
+			beacon->y < config->bounds.minimum.y || beacon->y > config->bounds.maximum.y ||
+			beacon->z < config->bounds.minimum.z || beacon->z > config->bounds.maximum.z)
+		{
+			return FALSE;
 		}
 	}
 	return glassed->gulag_closes_at_surge <= surges;
@@ -562,6 +581,7 @@ static boolean royale_config_parse_text(
 {
 	short section = _section_root;
 	long line_number = 0;
+	boolean beacon_placed[ROYALE_GLASSED_MAXIMUM_BEACONS] = { FALSE };
 
 	csmemset(config, 0, sizeof(*config));
 	if (glassed)
@@ -587,6 +607,16 @@ static boolean royale_config_parse_text(
 			name[length] = 0;
 			if (*cursor != ']' || (array && cursor[1] != ']'))
 				goto fail;
+			/* (Glassed's beacons; Royale's reader skips them as a table it
+			does not know) */
+			if (array && glassed && !strcmp(name, "beacon"))
+			{
+				if (glassed->beacon_count >= ROYALE_GLASSED_MAXIMUM_BEACONS)
+					goto fail;
+				glassed->beacon_count++;
+				section = _section_beacon;
+				continue;
+			}
 			section = royale_config_section(config, name, array);
 			if (section == NONE)
 				goto fail;
@@ -618,11 +648,20 @@ static boolean royale_config_parse_text(
 				if (!royale_config_set_glassed(glassed, key, &value))
 					goto fail;
 			}
+			else if (section == _section_beacon)
+			{
+				if (!strcmp(key, "position"))
+				{
+					if (!royale_config_point(&value, &glassed->beacons[glassed->beacon_count - 1]))
+						goto fail;
+					beacon_placed[glassed->beacon_count - 1] = TRUE;
+				}
+			}
 			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
 				goto fail;
 		}
 	}
-	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed)))
+	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
@@ -757,10 +796,14 @@ unsigned long royale_glassed_config_hash(
 	struct royale_glassed_config const *glassed)
 {
 	byte const *bytes = (byte const *)glassed;
+	/* (the beacons, last, only when the file has some: a file with none
+	hashes as it did before they were read, so no hash moved with them) */
+	unsigned long size = glassed->beacon_count > 0 ? (unsigned long)sizeof(*glassed) :
+		(unsigned long)offsetof(struct royale_glassed_config, beacon_count);
 	unsigned long index;
 
 	/* (FNV-1a, on from the map config's) */
-	for (index = 0; index < (unsigned long)sizeof(*glassed); index++)
+	for (index = 0; index < size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	return hash;
 }

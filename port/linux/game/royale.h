@@ -139,6 +139,8 @@ boolean royale_squad_drew(short squad);
 #define ROYALE_MAXIMUM_LOOT_SPOTS 512
 #define ROYALE_MAXIMUM_POD_SPOTS 32
 #define ROYALE_MAXIMUM_BLOCKED_ENTRANCES 64
+/* (Glassed's) the beacons a file may place */
+#define ROYALE_GLASSED_MAXIMUM_BEACONS 8
 
 enum royale_side
 {
@@ -247,7 +249,8 @@ the play bounds (drawn round the island from the match's seed), the beam
 stages that are surges, the surge whose start closes the gulag, the land
 (a box round the island's shore with its corners cut: the ring's reach is
 measured over it, and its safe points kept on it), and how long before a
-surge its warning starts */
+surge its warning starts; and the beacons, the places a squadmate out of
+the fight may be called back to (none yet: nothing calls one) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -261,12 +264,20 @@ struct royale_glassed_config
 	none cut */
 	real land_corners[4];
 	real surge_warning_seconds; /* 0: Royale's */
+	/* (last: a file with none hashes as before they were read,
+	royale_glassed_config_hash) */
+	short beacon_count;
+	real_point3d beacons[ROYALE_GLASSED_MAXIMUM_BEACONS];
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
 struct royale_map_config const *royale_map_config_get(void);
 /* Glassed's keys of the map being played (NULL when not a Glassed game) */
 struct royale_glassed_config const *royale_glassed_config_get(void);
+/* (Glassed's) the island file's beacons: how many (0 when not a Glassed
+game), and the place of one (FALSE for none) */
+short royale_glassed_beacon_count(void);
+boolean royale_glassed_beacon(short index, real_point3d *position);
 /* reads port/assets/royale/<map_name>.toml into config: FALSE (config at its
 defaults) if there is none or it does not parse */
 boolean royale_map_config_load(char const *map_name, struct royale_map_config *config);

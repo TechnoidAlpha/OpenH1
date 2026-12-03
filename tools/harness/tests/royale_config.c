@@ -106,6 +106,25 @@ static boolean glassed_reads_with(char const *text, char const *before, char con
 	return royale_map_config_parse_glassed(changed, &read_config, &keys);
 }
 
+/* Glassed's b30 hashed (royale_glassed_config_hash on from its map config's)
+on glassed/dome-gulag, 9625022f4, before beacons were read: a file with none
+must hash so still */
+#define GLASSED_B30_HASH 0x958B1852UL
+
+/* Glassed's shipped b30 with extra appended: whether it reads with
+Glassed's keys (into beacon_config and beacon_keys) */
+static struct royale_map_config beacon_config;
+static struct royale_glassed_config beacon_keys;
+static boolean glassed_reads_beacons(char const *extra)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+
+	CHECK(base && strlen(base) + strlen(extra) < sizeof(text), "no Glassed b30");
+	snprintf(text, sizeof(text), "%s%s", base, extra);
+	return royale_map_config_parse_glassed(text, &beacon_config, &beacon_keys);
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -266,6 +285,78 @@ int main(int argc, char **argv)
 		CHECK(glassed_text && royale_map_config_parse_glassed(glassed_text, &config, &keys), "Glassed's b30 refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&config), &keys) != royale_map_config_hash(&config),
 			"Glassed's keys left out of a Glassed game's hash");
+		return 0;
+	}
+	/* Glassed's beacons: up to eight, each with a place inside the play
+	bounds, read beside its keys; a ninth, one outside, one with no place or
+	a place of the wrong kind refuses the file; Royale's reader skips them;
+	the shipped file has none (the places are the owner's to choose) */
+	CASE("beacons")
+	{
+		static struct royale_map_config royale_read;
+		static struct royale_map_config royale_plain;
+		static char eight[2048];
+		static char nine[2048];
+		char const *text = b30_text(TRUE);
+		short index;
+
+		CHECK(text && !strstr(text, "[[beacon]]"), "the shipped Glassed b30 places a beacon");
+		CHECK(glassed_reads_beacons("") && beacon_keys.beacon_count == 0, "the shipped file read with %d beacons",
+			beacon_keys.beacon_count);
+		CHECK(glassed_reads_beacons("\n[[beacon]]\nposition = [-56.5, 42.5, 1.0]\n"
+			"[[beacon]]\nposition = [68.0, 47.0, 0.7]\nlook = \"uplink\"\n") && beacon_keys.beacon_count == 2,
+			"two beacons read as %d", beacon_keys.beacon_count);
+		CHECK(beacon_keys.beacons[0].x == -56.5f && beacon_keys.beacons[0].y == 42.5f &&
+			beacon_keys.beacons[0].z == 1.0f && beacon_keys.beacons[1].x == 68.0f && beacon_keys.beacons[1].y == 47.0f &&
+			beacon_keys.beacons[1].z == 0.7f, "the beacons' places read otherwise");
+		/* (Royale's reader skips them: the map config as with none) */
+		CHECK(royale_map_config_parse(text, &royale_plain), "Glassed's b30 refused by Royale's reader");
+		{
+			static char both[64 * 1024];
+
+			snprintf(both, sizeof(both), "%s\n[[beacon]]\nposition = [-56.5, 42.5, 1.0]\n", text);
+			CHECK(royale_map_config_parse(both, &royale_read) && !memcmp(&royale_read, &royale_plain,
+				sizeof(royale_plain)), "a beacon changed the map config Royale's reader makes");
+		}
+		eight[0] = 0;
+		for (index = 0; index < 8; index++)
+			snprintf(eight + strlen(eight), sizeof(eight) - strlen(eight), "\n[[beacon]]\nposition = [%d.0, 1.0, 2.0]\n",
+				index);
+		snprintf(nine, sizeof(nine), "%s\n[[beacon]]\nposition = [9.0, 1.0, 2.0]\n", eight);
+		CHECK(glassed_reads_beacons(eight) && beacon_keys.beacon_count == 8 && beacon_keys.beacons[7].x == 7.0f,
+			"eight beacons refused or read otherwise");
+		CHECK(!glassed_reads_beacons(nine), "a ninth beacon read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [200.0, 0.0, 1.0]\n"), "a beacon east of the bounds read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [-96.0, 0.0, 1.0]\n"), "a beacon west of the bounds read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [0.0, -95.0, 1.0]\n"), "a beacon south of the bounds read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [0.0, 81.0, 1.0]\n"), "a beacon north of the bounds read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [0.0, 0.0, 130.0]\n"), "a beacon above the bounds read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [0.0, 0.0, -5.0]\n"), "a beacon below the bounds read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\n"), "a beacon with no place read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [1.0, 2.0, 3.0]\n[[beacon]]\nlook = \"uplink\"\n"),
+			"a second beacon with no place read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [1.0, 2.0]\n"), "a beacon's place of two numbers read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = \"north\"\n"), "a beacon's place of a string read");
+		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [1.0, 2.0, inf]\n"), "a beacon's place of an infinity read");
+		return 0;
+	}
+	/* Glassed's shipped b30, with no beacon, hashes as before beacons were
+	read; a file's beacons, and where they stand, move its hash */
+	CASE("glassed-hash")
+	{
+		unsigned long plain;
+		unsigned long one;
+
+		CHECK(glassed_reads_beacons(""), "Glassed's b30 refused");
+		plain = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(plain == GLASSED_B30_HASH, "Glassed's b30 hashes to %08lx, not %08lx as before beacons", plain,
+			(unsigned long)GLASSED_B30_HASH);
+		CHECK(glassed_reads_beacons("\n[[beacon]]\nposition = [-56.5, 42.5, 1.0]\n"), "a beacon refused");
+		one = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(one != plain, "a beacon left out of the hash");
+		CHECK(glassed_reads_beacons("\n[[beacon]]\nposition = [-56.5, 43.5, 1.0]\n"), "a beacon moved refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"a beacon moved hashes the same");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

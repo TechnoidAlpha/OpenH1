@@ -408,6 +408,22 @@ struct royale_glassed_config const *royale_glassed_config_get(
 	return royale_glassed() ? &royale.glassed : NULL;
 }
 
+short royale_glassed_beacon_count(
+	void)
+{
+	return royale_glassed() ? royale.glassed.beacon_count : 0;
+}
+
+boolean royale_glassed_beacon(
+	short index,
+	real_point3d *position)
+{
+	if (!VALID_INDEX(index, royale_glassed_beacon_count()))
+		return FALSE;
+	*position = royale.glassed.beacons[index];
+	return TRUE;
+}
+
 long royale_seconds_to_ticks(
 	real seconds)
 {
