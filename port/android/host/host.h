@@ -99,6 +99,7 @@ extern char host_astc_textures[16];
 /* debug.pass_times (HALO_PASS_TIMES): every how many frames the Vulkan
 backend times each of a frame's passes on the GPU; 0 never */
 extern int host_pass_times;
+extern int host_kernel_times;
 
 /* ---------- the guest's addresses
 

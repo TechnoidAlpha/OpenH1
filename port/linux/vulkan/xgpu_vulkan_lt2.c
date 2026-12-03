@@ -1014,10 +1014,15 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
-	int drawn = lt2_draw(inputs, pass, cells, block);
+	int drawn;
+
+	/* (its kernels' times under one owner: "LT2 lt2_x.comp") */
+	xgpu_vulkan_pass_owner("LT2");
+	drawn = lt2_draw(inputs, pass, cells, block);
 
 	/* (the frame's piece of outside work ended: the draws after it wait for
 	it, its full barrier) */
 	lt2_section_close();
+	xgpu_vulkan_pass_owner(NULL);
 	return drawn;
 }
