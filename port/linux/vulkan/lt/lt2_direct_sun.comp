@@ -5,6 +5,8 @@
 // pixel: the suns' rays alone, the wide suns' highlight by their visibility and the still lamps' highlight.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
 #define LT2_OWN uvec4 tiles; uvec4 lists;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"

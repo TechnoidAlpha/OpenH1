@@ -17,6 +17,14 @@
 #ifndef LT2_DIRECT_GLSL
 #define LT2_DIRECT_GLSL
 
+// a loop kept rolled ([[dont_unroll]]) where the includer enables GL_EXT_control_flow_attributes and says so with
+// LT2_ROLLED (lane F's kernels do); a plain loop elsewhere
+#ifdef LT2_ROLLED
+#define LT2_DONT_UNROLL [[dont_unroll]]
+#else
+#define LT2_DONT_UNROLL
+#endif
+
 // ---------- the layout (xgpu_vulkan_lt2_direct.c's, which must agree)
 
 #define LT2_TILE 16
@@ -289,28 +297,84 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
         all(lessThan(pixel, corners.zw));
 }
 
-// the light through toward a point (target) or along a direction (sun: d, as far as LT2_SUN_REACH), from the
-// receiver's origin; short ends the segment that far before the target (an emitter's own body)
+// the light one ray from the receiver's origin along the unit d for t_max lets through (lt2_through's two walks), and
+// at the weapon's pixels whether the weapon and hands leave the segment from its own point to weapon_end clear
+// (lt2_weapon_clear's): the three walks one ray query's, in one loop kept rolled, so a kernel inlines the walk and
+// its candidates' alpha test once a call, not once a walk (each copy the texel's footprint and its sampling: the
+// registers a kernel is given are its largest region's, and AMD's occupancy falls with them). The same rays, the same
+// results as the functions it stands for
+vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip, vec3 weapon_end)
+{
+    vec3 through = vec3(1.0);
+    if (!(t_max > 0.0))
+        return through;
+    bool skips = any(notEqual(skip, uvec3(0u)));
+    rayQueryEXT q;
+    // (walk 0 the opaque walk, 1 every triangle a candidate (a left-out instance's opaque surface ended walk 0), 2 the
+    // weapon's own)
+    uint walk = 0u;
+    LT2_DONT_UNROLL for (uint step = 0u; step < 3u; step++)
+    {
+        bool own = walk == 2u;
+        vec3 origin = r.origin, along = d;
+        float reach = t_max;
+        if (own)
+        {
+            origin = r.weapon_start;
+            vec3 to = weapon_end - origin;
+            reach = length(to);
+            if (!(reach > 0.0))
+                return through;
+            along = to / reach;
+        }
+        float wide = own ? 0.0 : lt2_pixel_wide(origin);
+        vec3 walked = vec3(1.0);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), own ? LT2_MASK_FIRST_PERSON : mask, origin, 0.0, along, reach))
+        {
+            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+            if (!own && candidate != 0u && any(equal(uvec3(candidate), skip)))
+                continue;
+            vec3 let_through;
+            if (lt2_candidate_taken(q, along, wide, let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else if (!own)
+                walked *= let_through;
+        }
+        bool clear = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+        if (own)
+            return clear ? through : vec3(0.0);
+        if (clear)
+        {
+            through = walked;
+            if (!r.weapon || !any(greaterThan(through, vec3(0.0))))
+                return through;
+            walk = 2u;
+            continue;
+        }
+        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+            return vec3(0.0);
+        walk = 1u;
+    }
+    return vec3(0.0);
+}
+
+// the light through toward a point (target), from the receiver's origin; short ends the segment that far before the
+// target (an emitter's own body)
 vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
 {
     vec3 ray = target - r.origin;
     float length_to = length(ray);
     if (!(length_to > short_by))
         return vec3(1.0);
-    vec3 d = ray / length_to;
-    vec3 through = lt2_through(r.origin, d, length_to - short_by, mask, skip);
-    if (r.weapon && any(greaterThan(through, vec3(0.0))) && !lt2_weapon_clear(r.weapon_start, target))
-        through = vec3(0.0);
-    return through;
+    return lt2_receiver_ray(r, ray / length_to, length_to - short_by, mask, skip, target);
 }
 
+// along a sun's direction d, as far as LT2_SUN_REACH
 vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
 {
-    vec3 through = lt2_through(r.origin, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-    if (r.weapon && any(greaterThan(through, vec3(0.0))) &&
-        !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * LT2_SUN_REACH))
-        through = vec3(0.0);
-    return through;
+    return lt2_receiver_ray(r, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE), r.weapon_start + d * LT2_SUN_REACH);
 }
 
 // ---------- the suns
@@ -363,7 +427,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
     vec3 light = vec3(0.0);
     float seen_sum = 0.0, weight = 0.0;
     int suns = lt2_sun_count();
-    for (int s = 0; s < suns; s++)
+    LT2_DONT_UNROLL for (int s = 0; s < suns; s++)
     {
         Lt2Light sun = lt2_sun(s);
         vec3 f = normalize(sun.axis.xyz);
@@ -377,22 +441,18 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         // (none of its disk above the surface's horizon)
         if (dot(r.n, f) <= -half_sin)
             continue;
+        // (a sharp sun one ray to its middle, a wide one LT2_SUN_FILL_RAYS of the fixed pattern: one call of the ray,
+        // its loop kept rolled)
         vec3 seen = vec3(0.0);
-        if (half_cos >= LT2_SUN_SHARP_COS)
+        bool sharp = half_cos >= LT2_SUN_SHARP_COS;
+        int rays = sharp ? 1 : LT2_SUN_FILL_RAYS;
+        LT2_DONT_UNROLL for (int k = 0; k < rays; k++)
         {
-            if (dot(r.n, f) > 0.0)
-                seen = lt2_receiver_through_sun(r, f);
+            vec3 d = sharp ? f : lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
+            if (dot(r.n, d) > 0.0)
+                seen += lt2_receiver_through_sun(r, d);
         }
-        else
-        {
-            for (int k = 0; k < LT2_SUN_FILL_RAYS; k++)
-            {
-                vec3 d = lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
-                if (dot(r.n, d) > 0.0)
-                    seen += lt2_receiver_through_sun(r, d);
-            }
-            seen /= float(LT2_SUN_FILL_RAYS);
-        }
+        seen /= float(rays);
         light += sun.colour.rgb * seen * axis;
         // (its highlight where lane H's sun shine has none: lt2_shine_wide_sun)
         if (alpha > 0.0 && lt2_shine_wide_sun(s, sun) && dot(normal, f) > 0.0)
