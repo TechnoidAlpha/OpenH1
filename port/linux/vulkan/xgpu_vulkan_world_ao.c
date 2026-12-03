@@ -61,14 +61,6 @@ static struct
 	a texel of 1) */
 	struct xgpu_vulkan_image *pixels, *pixels_stand_in;
 	struct xgpu_vulkan_range block_range;
-	/* the block's own buffer (written in the stream's order only when the
-	block changed: not the ring each submission, 20 KB a window), what it
-	holds and the handle the set last named (NULL buffer: the ring's, as
-	before) */
-	struct xgpu_vulkan_buffer *block_buffer;
-	struct xgpu_world_ao_block written;
-	int block_written, block_tried;
-	VkBuffer block_handle;
 	/* bumped whenever what the set names changes */
 	uint64_t number;
 } world_ao;
@@ -268,12 +260,6 @@ struct xgpu_vulkan_image *xgpu_vulkan_world_ao_cascades_image(void)
 
 void xgpu_vulkan_world_ao_window(const struct xgpu_world_ao_block *block)
 {
-	static const struct xgpu_world_ao_block none;
-
-	/* (the same block again, a window's each frame where nothing moved:
-	nothing changes) */
-	if (!memcmp(&world_ao.block, block ? block : &none, sizeof(world_ao.block)) && world_ao.block_buffer)
-		return;
 	if (block)
 		world_ao.block = *block;
 	else
@@ -334,36 +320,6 @@ VkSampler xgpu_vulkan_world_ao_sampler(void)
 
 int xgpu_vulkan_world_ao_block(uint64_t serial, VkDescriptorBufferInfo *info)
 {
-	if (!world_ao.block_buffer && !world_ao.block_tried)
-	{
-		world_ao.block_tried = 1;
-		world_ao.block_buffer = xgpu_vulkan_buffer_create((uint32_t)sizeof(world_ao.block));
-	}
-	if (world_ao.block_buffer)
-	{
-		VkBuffer handle;
-
-		/* (written where it changed, in the stream's order: the draws
-		recorded before read what it held) */
-		if (!world_ao.block_written || xgpu_vulkan_rt_checkpoints_on() ||
-			memcmp(&world_ao.written, &world_ao.block, sizeof(world_ao.block)))
-		{
-			xgpu_vulkan_buffer_write(world_ao.block_buffer, 0, &world_ao.block, (uint32_t)sizeof(world_ao.block), 0);
-			world_ao.written = world_ao.block;
-			world_ao.block_written = 1;
-		}
-		/* (a write may have renamed it: the set names the new one) */
-		handle = xgpu_vulkan_buffer_handle(world_ao.block_buffer);
-		if (handle != world_ao.block_handle)
-		{
-			world_ao.block_handle = handle;
-			world_ao.number++;
-		}
-		info->buffer = handle;
-		info->offset = 0;
-		info->range = sizeof(world_ao.block);
-		return 1;
-	}
 	if (world_ao.block_serial != serial)
 	{
 		void *bytes = xgpu_vulkan_upload(sizeof(world_ao.block), 256, &world_ao.block_range);
