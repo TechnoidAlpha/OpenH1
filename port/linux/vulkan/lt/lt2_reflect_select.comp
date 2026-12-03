@@ -6,10 +6,18 @@
 // strength at this view, its Fresnel and mask in) is at least the lane row's threshold in luminance is put in the
 // lane's list (lt2_reflect.glsl's layout), its count and the trace's dispatch (64 items a group) counted by the GPU.
 // The list's order: a subgroup's pixels together, as the 8 x 8 groups' (the trace's neighbours on screen together).
+// Where lt2 lights below the output's resolution: each shining texel's output tiles, dilated by a texel (the output's
+// pixels under it and its neighbours, any of which may be a mirror the lighting's sample did not see), put once a
+// frame in this frame's tile list (each tile's stamp exchanged: the first to find it appends it), whose count is the
+// mirrors' selection's groups (lt2_reflect_mirror_select.comp: only those tiles, not every output pixel).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+// own (where lt2 lights below the output's resolution, xgpu_vulkan_lt2_reflect.c's mirrors; tiles.y 0 none): tiles x
+// this frame's stamp, y and z the output's tiles across and down, w the scale; at x this frame's tile list's first
+// word, y its header's, z the tiles' stamps' first word; rectangle the output's pixels the tiles are of
+#define LT2_OWN uvec4 tiles; uvec4 at; ivec4 rectangle;
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 
@@ -64,6 +72,11 @@ void main()
     {
         LIST[1] = 1u;
         LIST[2] = 1u;
+        if (own.tiles.y != 0u)
+        {
+            LIST[own.at.y + 1u] = 1u;
+            LIST[own.at.y + 2u] = 1u;
+        }
     }
     // (one atomic a subgroup: its shiny pixels' places in the list)
     uvec4 ballot = subgroupBallot(shiny);
@@ -80,4 +93,22 @@ void main()
     uint index = base + subgroupBallotExclusiveBitCount(ballot);
     if (shiny && index < pass.lane[LT2_LANE_REFLECT].y)
         LIST[LT2_REFLECT_LIST + index] = uint(pixel.x) | (uint(pixel.y) << 16);
+    if (!shiny || own.tiles.y == 0u)
+        return;
+    int scale = int(own.tiles.w);
+    ivec2 low = (pixel - ivec2(1)) * scale - own.rectangle.xy, high = (pixel + ivec2(2)) * scale - 1 - own.rectangle.xy;
+    ivec2 first = clamp(low / LT2_REFLECT_TILE, ivec2(0), ivec2(own.tiles.yz) - 1);
+    ivec2 last = clamp(high / LT2_REFLECT_TILE, ivec2(0), ivec2(own.tiles.yz) - 1);
+    if (any(lessThan(high, ivec2(0))))
+        return;
+    for (int y = first.y; y <= last.y; y++)
+        for (int x = first.x; x <= last.x; x++)
+        {
+            uint tile = uint(y) * own.tiles.y + uint(x);
+            if (atomicExchange(LIST[own.at.z + tile], own.tiles.x) == own.tiles.x)
+                continue;
+            uint at = atomicAdd(LIST[own.at.y + 3u], 1u);
+            LIST[own.at.x + at] = tile;
+            atomicMax(LIST[own.at.y], at + 1u);
+        }
 }
