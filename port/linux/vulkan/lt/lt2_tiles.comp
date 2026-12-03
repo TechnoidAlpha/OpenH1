@@ -16,15 +16,16 @@
 
 layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
 
+#define LT2_RANGE_EMPTY 0xffffffffu
 #define WORDS lt2_buffers[LT2_BUFFER_OWN_DIRECT].words
 
 // the box's corners as ordered words (a float's order kept by its unsigned word)
 shared uint box_low[3], box_high[3];
 shared uint present_any;
-// the distinct cluster lists (their first, LT2_SKIP_NONE an empty slot; their count) and whether a pixel's list found
+// the distinct cluster lists (their first, LT2_RANGE_EMPTY an empty slot; their count) and whether a pixel's list found
 // no slot
 shared uint range_first[LT2_TILE_RANGES], range_count[LT2_TILE_RANGES];
-// the candidates: their index in lane D's list, their identity, their light at the box
+// the candidates: their row in lane D's lights, their identity, their light at the box
 shared uint candidate_count, kept_count;
 shared uint candidate_index[LT2_TILE_CANDIDATES], candidate_id[LT2_TILE_CANDIDATES];
 shared float candidate_score[LT2_TILE_CANDIDATES];
@@ -45,20 +46,18 @@ float unordered(uint u)
 // distance squared, the order the pixels take the tile's lights in)
 void candidate(uint index, vec3 low, vec3 high)
 {
-    Lt2Light light = lt2_light(index);
-    float range = lt2_light_range(light);
-    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || !(range > 0.0) || !(lt2_luminance(light.colour.rgb) > 0.0))
-        return;
-    vec3 nearest = clamp(light.position.xyz, low, high), v = light.position.xyz - nearest;
-    float d2 = dot(v, v);
-    if (d2 >= range * range)
+    uint row = lt2_light_row(index);
+    Lt2Light light = lt2_light_record(row);
+    float d2;
+    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || !(lt2_luminance(light.colour.rgb) > 0.0) ||
+        !lt2_light_reaches(light, low, high, d2))
         return;
     uint slot = atomicAdd(candidate_count, 1u);
     if (slot >= LT2_TILE_CANDIDATES)
         return;
     float radius = max(light.extent.x, 0.0);
-    candidate_index[slot] = index;
-    candidate_id[slot] = lt2_direct_id(index, light);
+    candidate_index[slot] = row;
+    candidate_id[slot] = lt2_light_more(row).id;
     candidate_score[slot] = lt2_luminance(light.colour.rgb) / max(d2, max(radius * radius, 1.0e-4));
 }
 
@@ -74,7 +73,7 @@ void main()
     }
     if (local < LT2_TILE_RANGES)
     {
-        range_first[local] = LT2_SKIP_NONE;
+        range_first[local] = LT2_RANGE_EMPTY;
         range_count[local] = 0u;
     }
     if (local == 0u)
@@ -104,10 +103,10 @@ void main()
             own_overflow = true;
             for (uint k = 0u; k < LT2_TILE_RANGES; k++)
             {
-                uint was = atomicCompSwap(range_first[k], LT2_SKIP_NONE, own_range.x);
-                if (was == LT2_SKIP_NONE)
+                uint was = atomicCompSwap(range_first[k], LT2_RANGE_EMPTY, own_range.x);
+                if (was == LT2_RANGE_EMPTY)
                     range_count[k] = own_range.y;
-                if (was == LT2_SKIP_NONE || was == own_range.x)
+                if (was == LT2_RANGE_EMPTY || was == own_range.x)
                 {
                     own_overflow = false;
                     break;
@@ -130,7 +129,7 @@ void main()
     for (uint k = 0u; k < LT2_TILE_RANGES; k++)
     {
         uint first = range_first[k], count = range_count[k];
-        if (first == LT2_SKIP_NONE)
+        if (first == LT2_RANGE_EMPTY)
             break;
         for (uint i = local; i < count; i += uint(LT2_TILE * LT2_TILE))
             candidate(first + i, low, high);
@@ -140,7 +139,7 @@ void main()
             candidate(own_range.x + i, low, high);
     barrier();
 
-    // a light in two lists kept once (its entry of the lowest index), then the kept ones ranked by their light (the
+    // a light in two lists kept once (one entry of its rows), then the kept ones ranked by their light (the
     // lowest identity first among equals: the order the same every frame, whatever the atomics' order)
     uint candidates = min(candidate_count, LT2_TILE_CANDIDATES);
     for (uint i = local; i < candidates; i += uint(LT2_TILE * LT2_TILE))
