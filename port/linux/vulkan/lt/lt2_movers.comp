@@ -3,9 +3,9 @@
 // lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the movers image (LT2_IMAGE_MOVERS).
 // - An object's pixel (vis's kind STILL, MOVING or FIRST_PERSON; until vis has a kind there, the pre-pass's owner:
 //   not 0): rgb its still light from the probe grid (lt2_movers.glsl) at its point and shaded normal, E / pi; a the
-//   share of it the other objects leave (the model below, about the probes' own dominant direction: their first
-//   band; the pixel's own object's shapes left out, by the pre-pass's owner slot). The first-person weapon's a is 1:
-//   the viewer's own shapes would shade it.
+//   share of it the other objects leave (the light from every side's model below; the pixel's own object's shapes
+//   left out, by the pre-pass's owner slot). The first-person weapon's a is 1: the viewer's own shapes would shade
+//   it.
 // - A structure pixel: rgb 0; a the share of the still light the objects leave, against the window's dynamic
 //   objects' proxies (the world AO's spheres, capsules, boxes and vehicles' fields as their boxes), analytic, no rays:
 //   the share the still light's dominant direction holds (lane C's still direction) darkened by each shape's soft
