@@ -34,11 +34,13 @@
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
 #define LT2_REFLECT_SUN_AT_HIT 1u
 #define LT2_REFLECT_SHINE 2u
-// the changing lights at a hit (lane D's list there, the first LT2_REFLECT_LIGHTS_MOST that light it), and their
-// shadow rays (one each; without: unshadowed)
+// the changing lights at a hit (lane D's list there, the first LT2_REFLECT_LIGHTS_MOST that light it), and a shadow
+// ray for the first LT2_REFLECT_LIGHTS_SHADOWED of them (the strongest: lane D's list is strongest first), the rest
+// unshadowed (a shadow ray each measured 0.15 ms more at b30's 1814 p50, past the lane's budget)
 #define LT2_REFLECT_LIGHTS 4u
 #define LT2_REFLECT_LIGHT_SHADOWS 8u
 #define LT2_REFLECT_LIGHTS_MOST 6
+#define LT2_REFLECT_LIGHTS_SHADOWED 1
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -240,8 +242,8 @@ bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, 
 // the changing lights' light at a hit (point p, geometric normal n and shaded normal toward the ray's origin, its
 // instance owner: the scene's custom index, 0 the structure), E / pi: the lights lane D lists at p (strongest first),
 // the first LT2_REFLECT_LIGHTS_MOST that light it (as lane F's cap), each unshadowed (lt2_light_unshadowed, its gel
-// in) at its emitter's middle, and where shadows is set, one shadow ray to it (its owner and carrier, and the hit's own
-// object, left out); a light's unlit instance gets none of it
+// in) at its emitter's middle, and where shadows is set, the first LT2_REFLECT_LIGHTS_SHADOWED a shadow ray to it (its
+// owner and carrier, and the hit's own object, left out); a light's unlit instance gets none of it
 vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows)
 {
     vec3 e = vec3(0.0);
@@ -260,7 +262,7 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
         if (!(lt2_luminance(light) > 0.0))
             continue;
         taken++;
-        if (shadows)
+        if (shadows && taken <= LT2_REFLECT_LIGHTS_SHADOWED)
         {
             vec3 to = q - origin;
             float d = length(to), t_max = d - max(l.extent.x, 0.0);
