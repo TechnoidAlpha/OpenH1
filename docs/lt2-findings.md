@@ -75,6 +75,21 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
     luminance alone, so a wide cone's ray (a probe's, a rough reflection's) point-samples the colour and aliases on a
     detailed sky. A small colour mip chain. Quality. Sure: medium.
 
+10e. **A device buffer written mid-frame is renamed: copied whole, its indirect use dropped** (lane C). `xgpu_vulkan.c`
+    buffer_rename from xgpu_vulkan_buffer_write: the new buffer has BUFFER_USAGE (no INDIRECT_BUFFER_BIT) and the old
+    one's bytes copied (lt2's bake texels: 192 MB). A bug for lt2's indirect dispatches. Given to lane A to fix now.
+10f. **The old store's kept half always allocated** (lane C). `xgpu_vulkan_rt.c` RT_STORE_TEXEL_BYTES * 2: the
+    workbench checkpoint's copy, 192 of 384 MB at 2M texels; only when the workbench asks. Sure: high.
+10g. **The old store's gather reads a store still filling** (lane C). `lt/store_bake.glsl`, STORE_GATHER_CLEAR in
+    `xgpu_vulkan_lt_indirect.c` indirect_store_frame: the half-way clear removes only part of the start-up bias; lt2's
+    frozen rounds avoid it. May explain part of b30's darker store. Sure: medium.
+10h. **The light tree's kernels every frame** (lane C). `xgpu_vulkan_lt_indirect.c` indirect_light_tree: TREE_EMIT,
+    MATERIALS, LEAVES and KEEP run when nothing changed; gate them on an animated value changing. 0.05-0.2 ms.
+    Sure: medium.
+10i. **lt_table rebuilt whole every frame** (lane C). `xgpu_vulkan_lt.c` lt_table: CPU, under 0.1 ms. Sure: high.
+10j. **No destroy for device buffers** (lanes C, F, H). lt2's bake is allocated at its most (192 MB texels, 8 MB list)
+    once; a deferred destroy sizes it per map and saves up to about 150 MB of video memory on small maps.
+
 ## lt2's own
 
 11. **Two full barriers around every lt2 dispatch** (lane H). `xgpu_vulkan_outside_begin` and `_end` drain the GPU
