@@ -147,7 +147,8 @@ int xgpu_vulkan_lt2_on(void)
 	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
 		const char *given = getenv("HALO_LT2"), *view = getenv("HALO_LT2_VIEW");
-		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume" };
+		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume",
+			"upsample" };
 		int k;
 
 		if (!lt2.read)

@@ -7,8 +7,13 @@
 //   - a joint upsample on the pixel's own surface: the 4 lighting texels of the bilinear tent about it, each kept only
 //     where it is of the pixel's owner, its point on the pixel's plane (within 3 tolerances: 1% of the distance) and its
 //     normal alike (0.9), weighed by the tent, its plane (exp(-plane^2)) and its shaded normal (cs^16); where the tent
-//     keeps none, the 4 x 4 about it by a Gaussian under the same tests; where those keep none, the most alike texel
-//     of the same owner (none: no light). Tested cheapest first (owner, plane, normal), and a flat interior (all 4 of
+//     keeps none, the 4 x 4 about it by a Gaussian under the same tests; where those keep none (a surface seen nearly
+//     edge-on, a thin one: few lighting texels of its own), the 8 x 8 about it under looser tests of the same surface
+//     (its owner, its plane within 6 tolerances, its normal within 0.7, its point near the pixel's: within 10% of the
+//     distance), by distance, plane, normal and nearness; where those keep none, the most alike texel of its owner
+//     that is near the pixel's point or not behind it (the light past a silhouette is never taken); none: no light,
+//     a pixel the C's follow-up at the output's resolution would have to light (docs/lt2-findings.md). Tested
+//     cheapest first (owner, plane, normal), and a flat interior (all 4 of
 //     the pixel's surface, within a quarter of a tolerance of its plane, normals and shaded normals alike within
 //     0.995, each half's and the highlight's luminance alike within 3%, not a mirror's pixel) takes the plain
 //     bilinear blend, the weights it skips between 0.87 and 1 over light that agrees: the same to 0.2%;
@@ -44,7 +49,10 @@
 // ---------- the parameters (the light image's row H, texels 0 to 7, each four floats, written by lt/lt2_final.comp)
 //   0  the lighting's window corners (the uniforms' corners at the lighting's resolution)
 //   1  the lighting's rectangle (the texels lit)
-//   2  x W (the lighting's width: the right half's offset), y the scale, z flags (LT2_READ_MIRRORS, LT2_READ_SUNS), w 0
+//   2  x W (the lighting's width: the right half's offset), y the scale, z flags (LT2_READ_MIRRORS, LT2_READ_SUNS), w 8
+//      (LT2_VIEW_UPSAMPLE) where each pixel is tinted by how its light was found (LT2_READ_CLASS_*), else 0: the tent's
+//      as it is (red where it is black), the 4 x 4's yellow, the 8 x 8's cyan, the most alike texel's blue, none
+//      magenta
 //   3  the output's window corners (the pixels a reader's gl_FragCoord counts)
 //   4 to 7  the camera (xgpu_world_ao_pass's camera[0..3]: lt/camera.glsl's, camera[2].w the first-person weapon's
 //           tangents)
@@ -64,6 +72,14 @@
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
 #define LT2_READ_FIRST_PERSON 65535u
+// (lt2_common.glsl's LT2_VIEW_UPSAMPLE: the parameters' texel 2's w, the pixels tinted by their class)
+#define LT2_READ_VIEW_UPSAMPLE 8
+// how a pixel's light was found (lt2_read_class, the view's tint)
+#define LT2_READ_CLASS_TENT 0
+#define LT2_READ_CLASS_GAUSSIAN 1
+#define LT2_READ_CLASS_WIDE 2
+#define LT2_READ_CLASS_BEST 3
+#define LT2_READ_CLASS_NONE 4
 
 #ifndef LT2_LIGHT_READ_DECLARED
 #ifndef LT2_LIGHT_READ_SET
@@ -83,7 +99,7 @@ layout(set = LT2_LIGHT_READ_SET, binding = 22) uniform sampler2D lt2_read_suns;
 struct Lt2Read
 {
     ivec4 corners, rectangle, full_corners;
-    int width, scale;
+    int width, scale, view;
     uint flags;
     vec4 camera[4];
 };
@@ -98,6 +114,7 @@ Lt2Read lt2_read_parameters()
     r.width = int(sizes.x);
     r.scale = int(sizes.y);
     r.flags = uint(sizes.z);
+    r.view = int(sizes.w);
     r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
     for (int k = 0; k < 4; k++)
         r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
@@ -267,44 +284,124 @@ Lt2ReadSum lt2_read_tent(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f)
     return a;
 }
 
-// where the tent kept none: the 4 x 4 about it by a Gaussian under the same tests, else the most alike texel of the
-// pixel's owner (none: no light). (The tent's own sum over the 4 x 4 is the same 4 taps', none, and is not formed)
-Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f)
+// a sum's light divided by its weight
+Lt2ReadSum lt2_read_normalized(Lt2ReadSum a)
+{
+    float k = 1.0 / a.weight;
+    a.left *= k;
+    a.right *= k;
+    a.highlight *= k;
+    a.reflection *= k;
+    return a;
+}
+
+// where the tent kept none: the 4 x 4 about it by a Gaussian under the same tests (cls GAUSSIAN); where those keep
+// none, the 8 x 8 about it under the looser tests of the same surface (WIDE: a surface seen nearly edge-on, or a thin
+// one, has few lighting texels of its own, and their normals and planes, rebuilt at the lighting's pixels, differ
+// more); else the most alike texel of the owner near the pixel's point or not behind it (BEST); else none (NONE).
+// (The tent's own sum over the 4 x 4 is the same 4 taps', none, and is not formed)
+Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, float distance, out int cls)
 {
     Lt2ReadSum wide = lt2_read_none();
-    float best = -1.0e9;
-    int best_k = -1;
     for (int k = 0; k < 16; k++)
     {
         ivec2 o = ivec2(k % 4 - 1, k / 4 - 1);
         float plane, cn;
         vec3 n;
-        if (!lt2_read_test(r, g, base + o, plane, cn, n))
+        if (!lt2_read_test(r, g, base + o, plane, cn, n) || cn < 0.9 || plane > 3.0)
             continue;
         float cs = lt2_read_cs(g, base + o, n);
-        float alike = cn + cs - 0.1 * min(plane, 10.0);
-        if (alike > best)
-        {
-            best = alike;
-            best_k = k;
-        }
-        if (cn < 0.9 || plane > 3.0)
-            continue;
         vec2 d = vec2(o) - f;
         lt2_read_add(r, g, base + o, exp(-dot(d, d) * 0.5) * exp(-plane * plane) * lt2_read_pow16(max(cs, 0.0)), wide);
     }
     if (wide.weight > 1.0e-4)
     {
-        float k = 1.0 / wide.weight;
-        wide.left *= k;
-        wide.right *= k;
-        wide.highlight *= k;
-        wide.reflection *= k;
-        return wide;
+        cls = LT2_READ_CLASS_GAUSSIAN;
+        return lt2_read_normalized(wide);
+    }
+#ifdef LT2_READ_OLD_FALLBACK
+    // (checking: the fallback before the 8 x 8, the most alike texel of the 4 x 4's of the owner, however far off)
+    {
+        float most = -1.0e9;
+        int most_k = -1;
+        for (int k = 0; k < 16; k++)
+        {
+            ivec2 o = ivec2(k % 4 - 1, k / 4 - 1);
+            float plane, cn;
+            vec3 n;
+            if (!lt2_read_test(r, g, base + o, plane, cn, n))
+                continue;
+            float alike = cn + lt2_read_cs(g, base + o, n) - 0.1 * min(plane, 10.0);
+            if (alike > most)
+            {
+                most = alike;
+                most_k = k;
+            }
+        }
+        Lt2ReadSum old = lt2_read_none();
+        cls = LT2_READ_CLASS_NONE;
+        if (most_k >= 0)
+        {
+            lt2_read_add(r, g, base + ivec2(most_k % 4 - 1, most_k / 4 - 1), 1.0, old);
+            cls = LT2_READ_CLASS_BEST;
+        }
+        return old;
+    }
+#endif
+    // (the 8 x 8: the surface's own texels a little further, each its owner's, on the pixel's plane within 6
+    // tolerances, its normal within 0.7 and its point within 10% of the distance of the pixel's (so neither a surface
+    // past the silhouette, on the plane's extension far behind, nor one across a crease is taken), weighed by its
+    // distance in texels, its plane, its normal and its nearness; the most alike texel kept meanwhile)
+    float near = 0.1 * distance + 1.0e-3;
+    float best = -1.0e9;
+    ivec2 best_texel = ivec2(0);
+    bool found = false;
+    for (int k = 0; k < 64; k++)
+    {
+        ivec2 o = ivec2(k % 8 - 3, k / 8 - 3);
+        ivec2 texel = base + o;
+        if (any(lessThan(texel, r.rectangle.xy)) || any(greaterThanEqual(texel, r.rectangle.zw)))
+            continue;
+        uvec4 w = texelFetch(lt2_read_inputs, texel, 0);
+        if ((w.y & LT2_READ_PRESENT) == 0u || w.w != g.owner)
+            continue;
+        float depth = uintBitsToFloat(w.z);
+        vec3 p = lt2_read_ray(r, lt2_read_to_screen(vec2(texel) + 0.5, r.corners), w.w) * depth;
+        vec3 n = lt2_read_unfold(unpackSnorm2x16(w.x));
+        float cn = dot(g.n, n);
+        float apart = length(p - g.p);
+        float plane = abs(dot(p - g.p, g.n)) / g.tolerance;
+        // (the most alike: near the pixel's point, or not behind it, the light past a silhouette never taken)
+        if (apart < 2.5 * near || depth <= distance * 1.02)
+        {
+            float alike = cn - apart / near - 0.05 * min(plane, 20.0);
+            if (alike > best)
+            {
+                best = alike;
+                best_texel = texel;
+                found = true;
+            }
+        }
+        if (cn < 0.7 || plane > 6.0 || apart > near)
+            continue;
+        vec2 d = vec2(o) - f;
+        float a = apart / near;
+        float cn2 = cn * cn;
+        lt2_read_add(r, g, texel, exp(-dot(d, d) * 0.125) * exp(-plane * plane * 0.25) * cn2 * cn2 * exp(-4.0 * a * a),
+            wide);
+    }
+    if (wide.weight > 1.0e-6)
+    {
+        cls = LT2_READ_CLASS_WIDE;
+        return lt2_read_normalized(wide);
     }
     Lt2ReadSum one = lt2_read_none();
-    if (best_k >= 0)
-        lt2_read_add(r, g, base + ivec2(best_k % 4 - 1, best_k / 4 - 1), 1.0, one);
+    cls = LT2_READ_CLASS_NONE;
+    if (found)
+    {
+        lt2_read_add(r, g, best_texel, 1.0, one);
+        cls = LT2_READ_CLASS_BEST;
+    }
     return one;
 }
 
@@ -343,16 +440,11 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
     ivec2 base = ivec2(floor(at));
     vec2 f = at - vec2(base);
     Lt2ReadSum a = lt2_read_tent(r, g, base, f);
+    int cls = LT2_READ_CLASS_TENT;
     if (a.weight > 1.0e-3)
-    {
-        float k = 1.0 / a.weight;
-        a.left *= k;
-        a.right *= k;
-        a.highlight *= k;
-        a.reflection *= k;
-    }
+        a = lt2_read_normalized(a);
     else
-        a = lt2_read_fallback(r, g, base, f);
+        a = lt2_read_fallback(r, g, base, f, distance, cls);
     // (a mirror's reflection at the output's resolution in the lighting's place)
     if (g.mirror)
         a.right = max(a.right - a.reflection, vec3(0.0)) + mirror.rgb;
@@ -361,6 +453,19 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
         a.left += texelFetch(lt2_read_suns, pixel, 0).rgb;
     left = vec4(a.left, lt2_highlight_pack(max(a.highlight, vec3(0.0))));
     right = vec4(a.right, 1.0);
+    // (the view "upsample": each pixel tinted by how its light was found; the tent's as it is, red where black)
+    if (r.view == LT2_READ_VIEW_UPSAMPLE)
+    {
+        vec3 tint = cls == LT2_READ_CLASS_GAUSSIAN ? vec3(2.0, 2.0, 0.0) : cls == LT2_READ_CLASS_WIDE ?
+            vec3(0.0, 2.0, 2.0) : cls == LT2_READ_CLASS_BEST ? vec3(0.0, 0.3, 3.0) : cls == LT2_READ_CLASS_NONE ?
+            vec3(3.0, 0.0, 3.0) : lt2_read_luminance(a.left) + lt2_read_luminance(a.right) < 1.0e-4 ?
+            vec3(3.0, 0.0, 0.0) : vec3(-1.0);
+        if (tint.x >= 0.0)
+        {
+            left = vec4(tint, lt2_highlight_pack(vec3(0.0)));
+            right = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+    }
 }
 
 vec4 lt2_light_at(ivec2 pixel, bool reflection_half)
