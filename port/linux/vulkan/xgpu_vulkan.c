@@ -1136,8 +1136,12 @@ struct xgpu_vulkan_buffer
 	that is reused or let go of while draws still read it */
 	uint8_t named_by_set;
 	/* the memory it is made in, buffer_make's host: BUFFER_HOST, or
-	BUFFER_MIRROR for the mirror's segments */
+	BUFFER_MIRROR for the mirror's segments, BUFFER_DEVICE for lt2's */
 	uint8_t host;
+	/* what it was made for (a buffer that takes its place, buffer_rename,
+	is made for the same: lt2's indirect dispatches read its device
+	buffers) */
+	VkBufferUsageFlags usage;
 };
 
 /* things let go of, freed once the GPU has passed their submission */
@@ -6752,6 +6756,7 @@ static struct xgpu_vulkan_buffer *buffer_create(uint32_t size, int host)
 		return NULL;
 	}
 	buffer->host = (uint8_t)host;
+	buffer->usage = BUFFER_USAGE;
 	buffer->size = size;
 	memset(buffer->mapped, 0, size);
 	return buffer;
@@ -6778,6 +6783,7 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 		return NULL;
 	}
 	buffer->host = BUFFER_DEVICE;
+	buffer->usage = BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 	buffer->size = size;
 	return buffer;
 }
@@ -6828,6 +6834,7 @@ struct buffer_spare
 	void *mapped;
 	uint32_t size;
 	uint8_t host;
+	VkBufferUsageFlags usage;
 	/* the last submission that may read it */
 	uint64_t serial;
 };
@@ -6844,14 +6851,15 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	for (index = 0; index < vk.spare_count; index++)
 	{
 		if (vk.spares[index].size == buffer->size && vk.spares[index].host == buffer->host &&
-			vk.spares[index].serial <= done)
+			vk.spares[index].usage == buffer->usage && vk.spares[index].serial <= done)
 		{
 			fresh = vk.spares[index];
 			vk.spares[index] = vk.spares[--vk.spare_count];
 			break;
 		}
 	}
-	if (!fresh.buffer && !buffer_make(buffer->size, BUFFER_USAGE, buffer->host, &fresh.buffer, &fresh.memory, &fresh.mapped))
+	if (!fresh.buffer && !buffer_make(buffer->size, buffer->usage, buffer->host, &fresh.buffer, &fresh.memory,
+		&fresh.mapped))
 		return 0;
 	if (vk.spare_count == vk.spare_capacity)
 	{
@@ -6878,6 +6886,7 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	old.mapped = buffer->mapped;
 	old.size = buffer->size;
 	old.host = buffer->host;
+	old.usage = buffer->usage;
 	old.serial = vk.serial;
 	commands = early_commands();
 	memset(&copy, 0, sizeof(copy));
@@ -6909,6 +6918,48 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	return 1;
 }
 
+/* (a buffer in the device's memory alone, lt2's) the write in the stream's
+order, never a rename: its bytes are the GPU's, which a rename would copy
+whole (lane C's texels are 192 MB), and what lt2 recorded before it reads
+the buffer as it was, what comes after as written. In pieces the upload
+ring holds, each after a barrier that has the work before it (a kernel's
+reads and writes, an indirect dispatch's, a fill) done, and before one that
+has the work after it wait for its copy (lt2's own barriers between its
+dispatches name transfer writes too). Not mapped: nothing to write on the
+CPU's side, "unused" or not */
+#define BUFFER_WRITE_PIECE (16u * 1024 * 1024)
+
+static void buffer_write_ordered(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size)
+{
+	while (size)
+	{
+		uint32_t piece = size < BUFFER_WRITE_PIECE ? size : BUFFER_WRITE_PIECE;
+		struct xgpu_vulkan_range range;
+		VkBufferCopy copy;
+		VkCommandBuffer commands;
+		void *staging = xgpu_vulkan_upload(piece, 16, &range);
+
+		/* (the commands after the upload's room: making room may submit) */
+		if (!staging)
+			return;
+		memcpy(staging, data, piece);
+		commands = main_commands();
+		barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		memset(&copy, 0, sizeof(copy));
+		copy.srcOffset = range.offset;
+		copy.dstOffset = offset;
+		copy.size = piece;
+		vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, 1, &copy);
+		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+		buffer->used = vk.serial;
+		data = (const unsigned char *)data + piece;
+		offset += piece;
+		size -= piece;
+	}
+}
+
 void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
 	int unused)
 {
@@ -6919,6 +6970,11 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 
 	if (!buffer || !size || (uint64_t)offset + size > buffer->size)
 		return;
+	if (buffer->host == BUFFER_DEVICE)
+	{
+		buffer_write_ordered(buffer, offset, data, size);
+		return;
+	}
 	/* (bytes no work reads, written as they are, but into a renamed buffer
 	whose copy is still to be made, after which they go: also after it) */
 	if (unused)

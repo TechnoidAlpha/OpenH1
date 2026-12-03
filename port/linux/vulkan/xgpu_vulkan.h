@@ -671,7 +671,8 @@ VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer);
 const void *xgpu_vulkan_buffer_contents(const struct xgpu_vulkan_buffer *buffer);
 /* writes into it: in the stream's order (draws recorded before it read the
 old bytes), or, unused (no work the GPU still has reads those bytes), at
-once */
+once. A device buffer's (xgpu_vulkan_buffer_create_device) always in the
+stream's order, outside the passes, unused or not: never renamed */
 void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
 	int unused);
 
