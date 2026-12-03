@@ -350,7 +350,7 @@ static struct xgpu_vulkan_image *fsr4_image(uint8_t format, uint32_t width, uint
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED | (storage ? XGPU_VULKAN_USAGE_STORAGE : 0);
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED | (storage ? XGPU_VULKAN_USAGE_COMPUTE : 0);
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;
@@ -594,8 +594,11 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 		dispatch.commandList = (void *)commands;
 		dispatch.color = fsr4_resource(color, FFX_API_RESOURCE_USAGE_READ_ONLY);
+		/* (with its stencil, where it has one: AMD's backend views it in its
+		own format then, D24S8's or D32S8's, not the depth's alone) */
 		dispatch.depth = fsr4_resource(depth, FFX_API_RESOURCE_USAGE_DEPTHTARGET |
-			(xgpu_vulkan_image_format(depth) == VK_FORMAT_D24_UNORM_S8_UINT ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0));
+			(xgpu_vulkan_image_format(depth) == VK_FORMAT_D24_UNORM_S8_UINT ||
+			xgpu_vulkan_image_format(depth) == VK_FORMAT_D32_SFLOAT_S8_UINT ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0));
 		dispatch.motionVectors = fsr4_resource(motion, FFX_API_RESOURCE_USAGE_READ_ONLY);
 		dispatch.output = fsr4_resource(context->output, FFX_API_RESOURCE_USAGE_UAV);
 		dispatch.jitterOffset.x = frame->jitter[0];
