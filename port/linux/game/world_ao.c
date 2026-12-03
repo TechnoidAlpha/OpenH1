@@ -72,9 +72,11 @@ static struct
 	long count, dynamic_count;
 	struct world_sdf_volume const *volume;
 	float fade;
-	/* the proxies' grid (world_ao_grid; its cells allocated once) */
+	/* the proxies' grid (world_ao_grid; its cells allocated once; whether
+	they are all empty, none made: world_ao_window_begin) */
 	float grid[2][4];
 	unsigned int (*cells)[4];
+	int cells_empty;
 	/* the distance-field scene's cascades as the window has them (each the
 	first voxel's centre and the voxel, 0 not ready) */
 	float cascades[WORLD_CASCADES][4];
@@ -634,10 +636,11 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	world_ao.fade = 0.0f;
 	if (!world_ao_test_window(camera_position))
 	{
-		/* (and with the ray-traced lighting on, whose mode here is 0: the new
-		lighting pipeline's objects' shadows on the still light read the
-		window's shapes, xgpu_vulkan_lt2_movers.c) */
-		if ((mode & WORLD_AO_PROXIES) || lt_lights_pass_on())
+		/* (and with the ray-traced lighting on, whose mode here is 0, where
+		lt2 draws it: the new lighting pipeline's objects' shadows on the
+		still light read the window's shapes, xgpu_vulkan_lt2_movers.c; the
+		old light pass reads none of them, so none are found for it) */
+		if ((mode & WORLD_AO_PROXIES) || (lt_lights_pass_on() && halo_world_ao_lt2()))
 			world_ao.count = world_proxies_window(camera_position, world_ao.proxies, world_ao.owners,
 				WORLD_PROXY_MAXIMUM_PER_WINDOW, &world_ao.dynamic_count);
 		/* (world_sdf_current's header is its volume's first member: the
@@ -697,12 +700,27 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	parameters[1][0] = WORLD_AO_REFERENCE_WEIGHT;
 	parameters[1][1] = (float)world_ao.dynamic_count;
 	/* (the proxies' grid about the camera: each pixel computes those that
-	can reach its cell alone. Its 16 KB of cells on the heap, made once) */
+	can reach its cell alone. Its 16 KB of cells on the heap, made once.
+	Only for this setting's own pass (its mode): with the ray-traced
+	lighting, whose mode is 0, no pass reads the grid (lt2 reads the shapes
+	alone, the old light pass none), so none is made: its cells empty, no
+	shape in any, its place 0) */
 	if (!world_ao.cells)
-		world_ao.cells = malloc(sizeof(unsigned int) * 4 * (WORLD_AO_GRID_CELLS / 2));
+		world_ao.cells = calloc(WORLD_AO_GRID_CELLS / 2, sizeof(unsigned int) * 4);
 	if (!world_ao.cells)
 		return;
-	world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
+	if (mode)
+	{
+		world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
+		world_ao.cells_empty = 0;
+	}
+	else
+	{
+		memset(world_ao.grid, 0, sizeof(world_ao.grid));
+		if (!world_ao.cells_empty)
+			memset(world_ao.cells, 0, sizeof(unsigned int) * 4 * (WORLD_AO_GRID_CELLS / 2));
+		world_ao.cells_empty = 1;
+	}
 	/* (and, in its first vector's unused w, the lightmap's indirect light
 	the occlusion takes: under a sky with an outdoor ambient, where the
 	bake holds the sun's direct light too, up to WORLD_AO_INDIRECT; 0, an

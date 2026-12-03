@@ -8494,6 +8494,9 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	its guide's) */
 	capabilities->ray_reconstruction = stream.capabilities.ray_reconstruction != 0;
 	capabilities->rt_budget = (uint8_t)(stream.capabilities.rt_budget / 8 > 255 ? 255 : stream.capabilities.rt_budget / 8);
+	/* (lt2 in the old light pass's place: the window's objects' shapes
+	sent, which it alone reads) */
+	capabilities->lt2 = stream.capabilities.ray_queries && xgpu_vulkan_lt2_on();
 	snprintf(capabilities->device, sizeof(capabilities->device), "%s", stream.capabilities.device);
 }
 

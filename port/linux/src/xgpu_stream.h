@@ -553,9 +553,14 @@ struct xgpu_stream_capabilities
 	game's jitter then the one its guide asks; the pad byte it was, 0 from
 	an older host) */
 	uint8_t ray_reconstruction;
+	/* the ray-traced lighting drawn by lt2 (HALO_LT2=1, docs/lt2.md:
+	xgpu_backend_capabilities' lt2), which reads the window's objects'
+	shapes; the old pass does not (the device's last byte it was: the size
+	and the version as they were) */
+	uint8_t lt2;
 	/* the GPU, its API and driver, in a few words (a report's:
 	port/linux/src/report.c), NUL terminated */
-	char device[96];
+	char device[95];
 };
 
 /* GPUS' answer: the usable devices the backend found as it started, in
