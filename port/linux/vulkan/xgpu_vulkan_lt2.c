@@ -126,7 +126,7 @@ int xgpu_vulkan_lt2_view(void)
 static int lt2_make(void)
 {
 	struct xgpu_vulkan_fsr_device device;
-	VkDescriptorSetLayoutBinding bindings[8];
+	VkDescriptorSetLayoutBinding bindings[9];
 	VkDescriptorSetLayoutCreateInfo layout_info;
 	VkDescriptorSetLayout layouts[2];
 	VkPipelineLayoutCreateInfo pipeline_info;
@@ -147,7 +147,7 @@ static int lt2_make(void)
 	if (!xgpu_vulkan_rt_hit_layout())
 		return 0;
 	memset(bindings, 0, sizeof(bindings));
-	for (k = 0; k < 8; k++)
+	for (k = 0; k < 9; k++)
 	{
 		bindings[k].binding = (uint32_t)k;
 		bindings[k].descriptorCount = 1;
@@ -168,9 +168,10 @@ static int lt2_make(void)
 	bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[6].descriptorCount = LT2_BUFFERS;
 	bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	bindings[8].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 	memset(&layout_info, 0, sizeof(layout_info));
 	layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout_info.bindingCount = 8;
+	layout_info.bindingCount = 9;
 	layout_info.pBindings = bindings;
 	if (lt2.vkCreateDescriptorSetLayout(lt2.device, &layout_info, NULL, &lt2.layout) != VK_SUCCESS)
 		return 0;
@@ -204,7 +205,7 @@ static int lt2_make(void)
 		sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		sizes[0].descriptorCount = LT2_POOL_SETS;
 		sizes[1].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		sizes[1].descriptorCount = LT2_POOL_SETS;
+		sizes[1].descriptorCount = LT2_POOL_SETS * 2;
 		sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 		sizes[2].descriptorCount = LT2_POOL_SETS * LT2_IMAGES * 2;
 		sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -237,7 +238,7 @@ static int lt2_make(void)
 		sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		sizes[0].descriptorCount = LT2_CACHE;
 		sizes[1].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		sizes[1].descriptorCount = LT2_CACHE;
+		sizes[1].descriptorCount = LT2_CACHE * 2;
 		sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 		sizes[2].descriptorCount = LT2_CACHE * LT2_IMAGES * 2;
 		sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -339,6 +340,11 @@ void xgpu_vulkan_lt2_set_image(struct xgpu_vulkan_lt2_frame *frame, int slot, st
 		internal->images[slot] = image;
 }
 
+void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure)
+{
+	frame->effects = structure;
+}
+
 void xgpu_vulkan_lt2_set_buffer(struct xgpu_vulkan_lt2_frame *frame, int slot, struct xgpu_vulkan_buffer *buffer)
 {
 	struct lt2_internal *internal = frame->internal;
@@ -392,7 +398,8 @@ static uint64_t lt2_key_add(uint64_t key, uint64_t value)
 	return key;
 }
 
-static uint64_t lt2_key(const struct lt2_internal *internal, VkAccelerationStructureKHR structure)
+static uint64_t lt2_key(const struct lt2_internal *internal, VkAccelerationStructureKHR structure,
+	VkAccelerationStructureKHR effects)
 {
 	uint64_t key = 0xcbf29ce484222325ull;
 	int k;
@@ -411,6 +418,7 @@ static uint64_t lt2_key(const struct lt2_internal *internal, VkAccelerationStruc
 			(uint64_t)(uintptr_t)xgpu_vulkan_buffer_handle(internal->buffers[k]) : 0);
 	key = lt2_key_add(key, (uint64_t)(uintptr_t)internal->uniforms.buffer);
 	key = lt2_key_add(key, (uint64_t)(uintptr_t)structure);
+	key = lt2_key_add(key, (uint64_t)(uintptr_t)effects);
 	return key ? key : 1;
 }
 
@@ -438,7 +446,7 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 
 	if (!structure || !internal->uniforms_ok)
 		return VK_NULL_HANDLE;
-	key = lt2_key(internal, structure);
+	key = lt2_key(internal, structure, frame->effects);
 	for (k = 0; k < LT2_CACHE; k++)
 		if (lt2.kept[k].key == key && lt2.kept[k].set)
 		{
@@ -536,8 +544,9 @@ static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet s
 	static VkDescriptorBufferInfo buffers[LT2_BUFFERS];
 	VkDescriptorBufferInfo uniforms;
 	VkDescriptorImageInfo sampler;
-	VkWriteDescriptorSetAccelerationStructureKHR structure_write;
-	VkWriteDescriptorSet writes[8];
+	VkWriteDescriptorSetAccelerationStructureKHR structure_write, effects_write;
+	VkAccelerationStructureKHR effects = frame->effects ? frame->effects : structure;
+	VkWriteDescriptorSet writes[9];
 	int k;
 
 	for (k = 0; k < LT2_IMAGES; k++)
@@ -569,8 +578,10 @@ static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet s
 	structure_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
 	structure_write.accelerationStructureCount = 1;
 	structure_write.pAccelerationStructures = &structure;
+	effects_write = structure_write;
+	effects_write.pAccelerationStructures = &effects;
 	memset(writes, 0, sizeof(writes));
-	for (k = 0; k < 8; k++)
+	for (k = 0; k < 9; k++)
 	{
 		writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[k].dstSet = set;
@@ -592,7 +603,10 @@ static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet s
 	writes[6].pBufferInfo = buffers;
 	writes[7].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	writes[7].pImageInfo = &sampler;
-	lt2.vkUpdateDescriptorSets(lt2.device, 8, writes, 0, NULL);
+	/* (the effects' structure, lane I's: the scene's where there is none) */
+	writes[8].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+	writes[8].pNext = &effects_write;
+	lt2.vkUpdateDescriptorSets(lt2.device, 9, writes, 0, NULL);
 }
 
 
@@ -743,6 +757,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	if (!xgpu_vulkan_lt2_on())
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
+	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_up.comp");
 	xgpu_vulkan_lt2_vis_prepare();
@@ -928,6 +943,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		frame.inputs = lt2.low[0];
 		memcpy(frame.materials, &lt2.low[2], sizeof(frame.materials));
 	}
+	xgpu_vulkan_lt2_effects_begin(&frame);
 	xgpu_vulkan_lt2_vis_begin(&frame);
 	xgpu_vulkan_lt2_bake_begin(&frame);
 	xgpu_vulkan_lt2_lights_begin(&frame);
@@ -956,7 +972,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			return 0;
 	}
 
-	/* the lanes in order: each puts its image in its slot */
+	/* the lanes in order: each puts its image in its slot (the effects'
+	structure first, which the reflections read) */
+	xgpu_vulkan_lt2_effects_draw(&frame);
 	xgpu_vulkan_lt2_vis_draw(&frame);
 	xgpu_vulkan_lt2_lights_draw(&frame);
 	xgpu_vulkan_lt2_still_draw(&frame);

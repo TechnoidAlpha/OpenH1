@@ -61,6 +61,7 @@
 #define LT2_IMAGE_FULL_SPECULAR_ALBEDO 67
 #define LT2_IMAGE_FULL_EMISSION 68
 #define LT2_IMAGE_LIGHT_LOW 69
+#define LT2_IMAGE_OWN_EFFECTS 72
 #define LT2_IMAGES 80
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
@@ -69,7 +70,8 @@
 #define LT2_BUFFER_OWN_DIRECT 9
 #define LT2_BUFFER_OWN_MOVERS 12
 #define LT2_BUFFER_OWN_REFLECT 14
-#define LT2_BUFFERS 16
+#define LT2_BUFFER_OWN_EFFECTS 16
+#define LT2_BUFFERS 20
 
 // (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)
 #define LT2_VIEW_NONE 0
@@ -91,7 +93,8 @@
 #define LT2_LANE_DIRECT 3
 #define LT2_LANE_MOVERS 4
 #define LT2_LANE_REFLECT 5
-#define LT2_LANES 6
+#define LT2_LANE_EFFECTS 6
+#define LT2_LANES 7
 
 // ---------- set 0: lt2's own
 // the frame's uniforms (xgpu_vulkan_lt2.h's struct xgpu_vulkan_lt2_common)
@@ -127,6 +130,8 @@ layout(set = 0, binding = 6, std430) buffer Lt2Buffer
     uint words[];
 } lt2_buffers[LT2_BUFFERS];
 layout(set = 0, binding = 7) uniform sampler lt2_linear;
+// the frame's effects (lane I: lt/lt2_effects.glsl reads it; the scene's in its place, its row's count 0, where none)
+layout(set = 0, binding = 8) uniform accelerationStructureEXT effects;
 // the dispatch's own (xgpu_vulkan_lt2_dispatch's own, at most LT2_OWN_BYTES); a kernel declares its own with
 // LT2_OWN(...) before it includes this: #define LT2_OWN vec4 a; uvec4 b;
 #ifdef LT2_OWN
