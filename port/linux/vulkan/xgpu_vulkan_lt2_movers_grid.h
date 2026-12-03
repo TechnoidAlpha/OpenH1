@@ -80,6 +80,8 @@ struct lt2_probes_grid
 void lt2_probes_grid_reset(struct lt2_probes_grid *grid);
 /* every probe made unread (a new generation): a map, a BSP, a new bake */
 void lt2_probes_grid_invalidate(struct lt2_probes_grid *grid);
+/* every probe filled again, each read as it was until then */
+void lt2_probes_grid_refill(struct lt2_probes_grid *grid);
 /* each box about the camera (world units); a box that moved walks again */
 void lt2_probes_grid_place(struct lt2_probes_grid *grid, const float camera[3]);
 /* the probes within margin of the box (low, high) filled again; they are

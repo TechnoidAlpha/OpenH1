@@ -58,8 +58,9 @@ float lt2_unorder(uint u)
 vec4 lt2_proxy_row(uint proxy, uint row)
 {
     uint at = BLOCK_PROXIES_AT + proxy * 12u + row * 4u;
-    return uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u],
-        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
+    return uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
 }
 
 // a proxy as one of two shapes: a capsule (a, b, radius: a sphere's a == b) or a box (centre, its unit axes, half

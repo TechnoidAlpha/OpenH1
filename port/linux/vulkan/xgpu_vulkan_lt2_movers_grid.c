@@ -60,14 +60,19 @@ void lt2_probes_grid_reset(struct lt2_probes_grid *grid)
 	grid->generation = 1;
 }
 
-void lt2_probes_grid_invalidate(struct lt2_probes_grid *grid)
+void lt2_probes_grid_refill(struct lt2_probes_grid *grid)
 {
 	int c;
 
-	grid->generation = grid->generation >= 65535u ? 1u : grid->generation + 1u;
 	memset(grid->keys, 0, sizeof(grid->keys));
 	for (c = 0; c < LT2_PROBES_CASCADES; c++)
 		grid->cursor[c] = 0;
+}
+
+void lt2_probes_grid_invalidate(struct lt2_probes_grid *grid)
+{
+	grid->generation = grid->generation >= 65535u ? 1u : grid->generation + 1u;
+	lt2_probes_grid_refill(grid);
 }
 
 void lt2_probes_grid_place(struct lt2_probes_grid *grid, const float camera[3])

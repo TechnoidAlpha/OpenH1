@@ -30,6 +30,10 @@ lights: xgpu_vulkan_lt2_movers_grid.h's words).
 #include <string.h>
 
 #define LT2_MOVERS_STATE_BYTES ((uint32_t)LT2_PROBES_WORDS * 4u)
+/* how long the probes wait for the sky map once the bake is whole (seconds):
+past it they are filled without it (a level whose sky is not in view: few
+of their rays leave the scene), and again once it comes */
+#define LT2_MOVERS_SKY_WAIT 2.0f
 /* a change's reach past its box, for the probes that see it (world units,
 and cells of a cascade's spacing) */
 #define LT2_MOVERS_CHANGE_MARGIN 2.0f
@@ -46,6 +50,10 @@ static struct
 	struct xgpu_vulkan_buffer *proxies, *state;
 	struct lt2_probes_grid grid;
 	int ready, live;
+	/* when the bake was last made whole (the frame's seconds), whether
+	probes were filled without the sky map, and whether it has been whole */
+	float ready_at;
+	int filled_skyless, sky_seen;
 	/* the still lights as last uploaded (their list and count), and the
 	generation they were uploaded in */
 	const struct xgpu_vulkan_lt2_light *lights;
@@ -101,8 +109,18 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 	filled again from it */
 	ready = xgpu_vulkan_lt2_bake_ready();
 	if (ready && !movers.ready)
+	{
 		lt2_probes_grid_invalidate(&movers.grid);
+		movers.ready_at = frame->seconds;
+		movers.filled_skyless = movers.sky_seen = 0;
+	}
 	movers.ready = ready;
+	if (frame->common->sky[0] && !movers.sky_seen)
+	{
+		movers.sky_seen = 1;
+		if (movers.filled_skyless)
+			lt2_probes_grid_refill(&movers.grid);
+	}
 	lt2_probes_grid_place(&movers.grid, frame->pass->camera[0]);
 	if (ready)
 	{
@@ -133,9 +151,14 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 	const struct xgpu_vulkan_lt2_light *lights = NULL;
 	int light_count = 0, c;
 
-	if (movers.live && frame->common->sky[0])
+	if (movers.live && (frame->common->sky[0] || frame->seconds - movers.ready_at > LT2_MOVERS_SKY_WAIT ||
+		frame->seconds < movers.ready_at))
+	{
 		count = lt2_probes_grid_schedule(&movers.grid, movers.fill, LT2_PROBES_FILL_MOST,
 			LT2_PROBES_FILL_FIRST_MOST);
+		if (count && !frame->common->sky[0] && !movers.sky_seen)
+			movers.filled_skyless = 1;
+	}
 	memset(header, 0, sizeof(header));
 	for (c = 0; c < LT2_PROBES_CASCADES; c++)
 	{

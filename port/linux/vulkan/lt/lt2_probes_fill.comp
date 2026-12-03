@@ -64,19 +64,12 @@ layout(local_size_x = 64) in;
 shared float sums[SUMS][RAYS];
 shared float totals[SUMS];
 
-// (the old pass's walk, RADV's order where the frame lane asks for it: lt/e1.frag's RAY_WALK)
-#ifdef LT_RQ_PROCEED_FIRST
-#define RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
-    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
-#else
-#define RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
-#endif
-
 // nothing of the structure between o and tmax along d (an alpha-tested or see-through triangle lets it by)
 bool lt2_probes_open(vec3 o, vec3 d, float tmax)
 {
     rayQueryEXT q;
-    RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE, o, 0.0, d, tmax))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE, o, 0.0, d,
+        tmax))
     {
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
@@ -217,7 +210,7 @@ void main()
     // the thread's ray
     vec3 d = lt2_probes_direction(i, turn);
     rayQueryEXT q;
-    RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, RT_MASK_STRUCTURE, probe, 0.0, d, FAR))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, RT_MASK_STRUCTURE, probe, 0.0, d, FAR))
     {
     }
     vec3 light;
