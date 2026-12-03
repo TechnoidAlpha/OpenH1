@@ -78,8 +78,8 @@ static struct
 	struct xgpu_vulkan_lt2_frame kept;
 	uint64_t kept_serial;
 	int kept_valid;
-	struct xgpu_vulkan_image *glass_light;
-	int said_glass, said_water;
+	struct xgpu_vulkan_image *glass_light, *refract_light;
+	int said_glass, said_water, said_refract;
 } reflect;
 
 static float lt2_reflect_least(void)
@@ -350,6 +350,7 @@ void xgpu_vulkan_lt2_reflect_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_refract.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_trace.comp");
@@ -376,8 +377,27 @@ int xgpu_vulkan_lt2_reflect_glass_ready(void)
 
 /* a layer's reflection (the glass's or the water's kernel): over rectangle,
 in blocks of block x block pixels (own's), into the lane's glass light */
+static struct xgpu_vulkan_image *lt2_reflect_layer_into(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
+	const char *kernel, uint32_t block, struct xgpu_vulkan_image **into);
+
 static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
 	const char *kernel, uint32_t block)
+{
+	const struct xgpu_vulkan_image_description *size;
+
+	if (!layer)
+		return NULL;
+	size = xgpu_vulkan_image_description(layer);
+	/* (made again at another size: never one the occlusion sets still name) */
+	if (reflect.glass_light && (xgpu_vulkan_image_description(reflect.glass_light)->width != size->width ||
+		xgpu_vulkan_image_description(reflect.glass_light)->height != size->height))
+		xgpu_vulkan_lt_glass_set(NULL);
+	return lt2_reflect_layer_into(layer, rectangle, kernel, block, &reflect.glass_light);
+}
+
+/* ... into an image of the caller's (the glass light, the water's refraction's) */
+static struct xgpu_vulkan_image *lt2_reflect_layer_into(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
+	const char *kernel, uint32_t block, struct xgpu_vulkan_image **into)
 {
 	const struct xgpu_vulkan_image_description *size;
 	uint32_t groups[3];
@@ -389,13 +409,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *lay
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return NULL;
 	size = xgpu_vulkan_image_description(layer);
-	/* (made again at another size: never one the occlusion sets still name) */
-	if (reflect.glass_light && (xgpu_vulkan_image_description(reflect.glass_light)->width != size->width ||
-		xgpu_vulkan_image_description(reflect.glass_light)->height != size->height))
-		xgpu_vulkan_lt_glass_set(NULL);
-	reflect.glass_light = xgpu_vulkan_lt2_image(reflect.glass_light, XGPU_VULKAN_FORMAT_RGBA16F, size->width,
-		size->height);
-	if (!reflect.glass_light)
+	*into = xgpu_vulkan_lt2_image(*into, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
+	if (!*into)
 		return NULL;
 	if (!block)
 		block = 1;
@@ -410,12 +425,12 @@ static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *lay
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + block * 8u - 1u) / (block * 8u);
 	groups[2] = 1;
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
-	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, reflect.glass_light);
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, *into);
 	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, kernel, groups, own, sizeof(own), written, own[5] ? 2 : 1);
 	/* (the slots as the frame left them: the next glass's layer is its own) */
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
-	return ok ? reflect.glass_light : NULL;
+	return ok ? *into : NULL;
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
@@ -482,5 +497,40 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the water's reflection traced, a ray a %ux%u block", block, block);
 	if (light)
 		reflect.said_water = 1;
+	return light;
+}
+
+/* ---------- the level's water's refraction (XGPU_RT_REFLECTION_REFRACTION:
+rasterizer_xbox_water.c's refraction pass, drawn before the water's own)
+
+What lies under the water, along the eye's ray bent by Snell's law at the
+rippled surface, traced (lt/lt2_reflect_refract.comp) from the refraction
+pass's layer (the glass's: its point and its reflection stage's vector,
+whose bump map's normal the bend is about), a ray a block of the lighting's
+resolution, as the water's reflection: not read from the screen as it was
+before the pass, which with the light pass holds every surface in front of
+the water too (the compose drew them before the transparents), so that the
+bend that landed on a ledge or the weapon in front took the unbent texel, a
+frozen, ledge-shaped patch of water. The pass reads it at its own pixel in
+the screen's place (xgpu_spirv.c's water_refraction with lt2, the stream's
+refraction_textures). */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_refract(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_refract(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
+{
+	uint32_t block = 1;
+	struct xgpu_vulkan_image *light;
+
+	if (layer && reflect.kept.width)
+	{
+		uint32_t window = xgpu_vulkan_image_description(layer)->width;
+
+		block = (window + reflect.kept.width / 2u) / reflect.kept.width;
+	}
+	light = lt2_reflect_layer_into(layer, rectangle, "lt2_reflect_refract.comp", block, &reflect.refract_light);
+	if (light && !reflect.said_refract)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the water's refraction traced, a ray a %ux%u block", block, block);
+	if (light)
+		reflect.said_refract = 1;
 	return light;
 }
