@@ -55,7 +55,7 @@ static struct
 {
 	int wanted;
 	struct xgpu_lt_effect quads[XGPU_STREAM_LT_EFFECTS_MOST];
-} capture = { -1 };
+} capture = { .wanted = -1 };
 
 static int lt2_effects_wanted(void)
 {
@@ -172,7 +172,8 @@ static int lt2_quad(int count, const struct lt2_effects_vertex *a, const struct 
 	if (fabsf(lt2_dot(normal, forward)) > LT2_FACING_COSINE * normal_length * lt2_length(forward) ||
 		(sight_length > 0.0f && fabsf(lt2_dot(normal, sight)) > LT2_FACING_COSINE * normal_length * sight_length))
 		kind = XGPU_LT_EFFECT_FACING;
-	else if ((sight_length > 0.0f && fabsf(lt2_dot(quad->across, sight)) < LT2_AXIAL_COSINE * across_length * sight_length) ||
+	else if ((sight_length > 0.0f &&
+		fabsf(lt2_dot(quad->across, sight)) < LT2_AXIAL_COSINE * across_length * sight_length) ||
 		fabsf(lt2_dot(quad->across, forward)) < LT2_AXIAL_COSINE * across_length * lt2_length(forward))
 		kind = XGPU_LT_EFFECT_AXIAL;
 	for (k = 0; k < 2; k++)

@@ -25,10 +25,10 @@
 //                         share is one channel)
 //   double multiply       lets through 2 src faded toward grey
 // in linear light (the 8-bit colours decoded by 2.2, as lt/fog.glsl's). A lit group's (a particle that is not
-// self-illuminated) light is its colour in the probes' still light at the meeting (lt2_movers.glsl), as the classic
-// look multiplies the light grid's in. The layers composite front to back: the LT2_EFFECTS_KEPT nearest along the ray
-// in order (a ray query reports its candidates in no order), any farther ones after them order-independently (their
-// light weighed by the share their absorbers leave: exact where they only add).
+// self-illuminated) light is its colour in the probes' still light (lt2_movers.glsl: once a ray, at its nearest lit
+// layer), as the classic look multiplies the light grid's in. The layers composite front to back: the
+// LT2_EFFECTS_KEPT nearest along the ray in order (a ray query reports its candidates in no order), any farther ones
+// after them order-independently (their light weighed by the share their absorbers leave: exact where they only add).
 
 #ifndef LT2_EFFECTS_GLSL
 #define LT2_EFFECTS_GLSL
@@ -56,7 +56,7 @@
 #define LT2_EFFECTS_ACROSS 16u
 #define LT2_EFFECTS_ATLAS 2048.0
 // the layers composited in order
-#define LT2_EFFECTS_KEPT 8
+#define LT2_EFFECTS_KEPT 4
 
 uint lt2_effects_word(uint quad, uint k)
 {
@@ -202,15 +202,13 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
         emitted = light * fade;
         break;
     }
-    // (a lit group's colour in the still light where it is: E / pi, white's radiance)
-    if ((flags & LT2_EFFECT_LIT) != 0u && any(notEqual(emitted, vec3(0.0))))
-    {
-        vec3 e;
-        if (lt2_probe_at(origin + direction * t, -direction, e))
-            emitted *= e;
-    }
+    // (a lit group's light: its colour, which the still light where it is multiplies, lt2_effects_along's; its
+    // share let through moved up by 2 to say so)
     layer = vec4(emitted, through);
-    return any(notEqual(emitted, vec3(0.0))) || through != 1.0;
+    bool met = any(notEqual(emitted, vec3(0.0))) || through != 1.0;
+    if ((flags & LT2_EFFECT_LIT) != 0u && any(notEqual(emitted, vec3(0.0))))
+        layer.a += 2.0;
+    return met;
 }
 
 // (pass.lane[LT2_LANE_EFFECTS].x: the effects in the structure this frame, 0 none)
@@ -219,7 +217,7 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
     if (pass.lane[LT2_LANE_EFFECTS].x == 0u || !(distance > 0.0))
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    // the nearest layers in order (t; the layer's rgb and a as halves), empty at an infinite t
+    // the nearest layers in order (t; the layer's rgb and a as halves, a past 2 a lit one's), empty at an infinite t
     float kept_t[LT2_EFFECTS_KEPT];
     uvec2 kept[LT2_EFFECTS_KEPT];
     for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
@@ -227,9 +225,10 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
         kept_t[k] = 1.0e30;
         kept[k] = uvec2(0u, packHalf2x16(vec2(0.0, 1.0)));
     }
-    // and the rest, after them: their light, the product of their shares let through, the sum of what they absorb
-    vec3 rest_light = vec3(0.0);
-    float rest_through = 1.0, rest_absorbed = 0.0;
+    // and the rest, after them: their light (the lit ones' apart), the product of their shares let through, the sum
+    // of what they absorb; and the nearest lit one of them
+    vec3 rest_light = vec3(0.0), rest_lit = vec3(0.0);
+    float rest_through = 1.0, rest_absorbed = 0.0, rest_lit_t = 1.0e30;
 
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, effects, gl_RayFlagsNoneEXT, LT2_EFFECTS_MASK, origin, 0.0, direction,
@@ -259,10 +258,31 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
         if (t < 1.0e29)
         {
             vec2 rg = unpackHalf2x16(item.x), ba = unpackHalf2x16(item.y);
-            rest_light += vec3(rg, ba.x);
-            rest_through *= clamp(ba.y, 0.0, 1.0);
-            rest_absorbed += 1.0 - clamp(ba.y, 0.0, 1.0);
+            bool lit = ba.y > 1.5;
+            float through = clamp(lit ? ba.y - 2.0 : ba.y, 0.0, 1.0);
+            if (lit)
+            {
+                rest_lit += vec3(rg, ba.x);
+                rest_lit_t = min(rest_lit_t, t);
+            }
+            else
+                rest_light += vec3(rg, ba.x);
+            rest_through *= through;
+            rest_absorbed += 1.0 - through;
         }
+    }
+
+    // (the lit ones' light: the probes' still light at the nearest of them, once a ray, toward the ray's origin)
+    float lit_t = rest_lit_t;
+    for (int k = LT2_EFFECTS_KEPT - 1; k >= 0; k--)
+        if (unpackHalf2x16(kept[k].y).y > 1.5)
+            lit_t = kept_t[k];
+    vec3 light = vec3(1.0);
+    if (lit_t < 1.0e29)
+    {
+        vec3 e;
+        if (lt2_probe_at(origin + direction * lit_t, -direction, e))
+            light = e;
     }
 
     vec3 seen = vec3(0.0);
@@ -270,9 +290,11 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
     for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
     {
         vec2 rg = unpackHalf2x16(kept[k].x), ba = unpackHalf2x16(kept[k].y);
-        seen += through * vec3(rg, ba.x);
-        through *= clamp(ba.y, 0.0, 1.0);
+        bool lit = ba.y > 1.5;
+        seen += through * vec3(rg, ba.x) * (lit ? light : vec3(1.0));
+        through *= clamp(lit ? ba.y - 2.0 : ba.y, 0.0, 1.0);
     }
+    rest_light += rest_lit * light;
     if (rest_absorbed > 1.0e-4)
         rest_light *= (1.0 - rest_through) / rest_absorbed;
     seen += through * rest_light;

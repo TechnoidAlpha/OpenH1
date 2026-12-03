@@ -52,9 +52,10 @@ The lane's row: x the quads (0 none), yzw the eye they were drawn for.
 #define EFFECTS_TILES (EFFECTS_ACROSS * EFFECTS_ACROSS)
 #define EFFECTS_TILE_NONE 0xFFFFu
 #define EFFECTS_TILES_A_FRAME 16
-/* the structure's inputs' buffers (boxes, then the instance): one a frame
-in flight and one more */
-#define EFFECTS_INPUTS 3
+/* the structures, each with its inputs (boxes, then the instance) and
+scratch: one a frame in flight and one more, so a build never waits for the
+rays of the frame before */
+#define EFFECTS_SLOTS 3
 #define EFFECTS_MASK 0x80u
 /* a scratch buffer's start (above every device's least alignment) */
 #define EFFECTS_SCRATCH_ALIGNMENT 256u
@@ -86,6 +87,15 @@ struct effects_buffer
 	void *mapped;
 };
 
+struct effects_slot
+{
+	struct effects_buffer inputs, bottom_storage, top_storage, scratch;
+	VkAccelerationStructureKHR bottom, top;
+	VkDeviceAddress bottom_address;
+	/* the submission that last built it */
+	uint64_t serial;
+};
+
 static struct
 {
 	int made, failed;
@@ -94,9 +104,9 @@ static struct
 	struct effects_set sets[2][EFFECTS_SETS];
 	int set_counts[2], current;
 	int waiting_set, waiting_group;
-	/* the frame's: its set (NULL none), its inputs' buffer */
+	/* the frame's: its set (NULL none), its structure's slot */
 	const struct effects_set *chosen;
-	int input;
+	int slot;
 	/* the quads as the frame's structure has them (their tiles filled) */
 	struct xgpu_lt_effect *frame_quads;
 	struct xgpu_vulkan_buffer *quads;
@@ -110,11 +120,7 @@ static struct
 	/* the structures and their buffers */
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memory;
-	struct effects_buffer bottom_storage, top_storage, scratch;
-	struct effects_buffer inputs[EFFECTS_INPUTS];
-	uint64_t input_serial[EFFECTS_INPUTS];
-	VkAccelerationStructureKHR bottom, top;
-	VkDeviceAddress bottom_address;
+	struct effects_slot slots[EFFECTS_SLOTS];
 	PFN_vkCreateBuffer create_buffer;
 	PFN_vkDestroyBuffer destroy_buffer;
 	PFN_vkGetBufferMemoryRequirements requirements;
@@ -129,7 +135,7 @@ static struct
 	PFN_vkGetAccelerationStructureDeviceAddressKHR structure_address;
 	PFN_vkCmdPipelineBarrier pipeline_barrier;
 	int said;
-} effects = { .waiting_set = -1, .waiting_group = -1, .input = -1 };
+} effects = { .waiting_set = -1, .waiting_group = -1, .slot = -1 };
 
 /* ---------- the capture */
 
@@ -414,26 +420,31 @@ static int effects_make(void)
 	top_sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 	effects.build_sizes(effects.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &one, &top_sizes);
 
-	effects.bottom = effects_structure_make(&effects.bottom_storage, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-		bottom_sizes.accelerationStructureSize);
-	effects.top = effects_structure_make(&effects.top_storage, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-		top_sizes.accelerationStructureSize);
-	if (!effects.bottom || !effects.top ||
-		!effects_buffer_make((bottom_sizes.buildScratchSize > top_sizes.buildScratchSize ? bottom_sizes.buildScratchSize :
-			top_sizes.buildScratchSize) + EFFECTS_SCRATCH_ALIGNMENT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
-			&effects.scratch))
-		return 0;
-	for (k = 0; k < EFFECTS_INPUTS; k++)
-		if (!effects_buffer_make(EFFECTS_MOST * sizeof(VkAabbPositionsKHR) + 64u,
-			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &effects.inputs[k]))
+	for (k = 0; k < EFFECTS_SLOTS; k++)
+	{
+		struct effects_slot *slot = &effects.slots[k];
+
+		slot->bottom = effects_structure_make(&slot->bottom_storage, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+			bottom_sizes.accelerationStructureSize);
+		slot->top = effects_structure_make(&slot->top_storage, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+			top_sizes.accelerationStructureSize);
+		if (!slot->bottom || !slot->top ||
+			!effects_buffer_make((bottom_sizes.buildScratchSize > top_sizes.buildScratchSize ?
+				bottom_sizes.buildScratchSize : top_sizes.buildScratchSize) + EFFECTS_SCRATCH_ALIGNMENT,
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &slot->scratch) ||
+			!effects_buffer_make(EFFECTS_MOST * sizeof(VkAabbPositionsKHR) + 64u,
+				VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &slot->inputs))
 			return 0;
-	memset(&address, 0, sizeof(address));
-	address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
-	address.accelerationStructure = effects.bottom;
-	effects.bottom_address = effects.structure_address(effects.device, &address);
+		memset(&address, 0, sizeof(address));
+		address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+		address.accelerationStructure = slot->bottom;
+		slot->bottom_address = effects.structure_address(effects.device, &address);
+		if (!slot->bottom_address)
+			return 0;
+	}
 	effects.quads = xgpu_vulkan_lt2_buffer(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 	effects.frame_quads = malloc(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
-	if (!effects.quads || !effects.frame_quads || !effects.bottom_address)
+	if (!effects.quads || !effects.frame_quads)
 		return 0;
 	effects.failed = 0;
 	effects.made = 1;
@@ -479,6 +490,64 @@ static void effects_box(const struct xgpu_lt_effect *quad, VkAabbPositionsKHR *b
 	box->maxZ = high[2];
 }
 
+/* the set's structure built into the slot, in the early commands (before
+the frame's draws, beside the scene's builds: no barrier in lt2's work) */
+static void effects_build(const struct effects_set *set, struct effects_slot *slot)
+{
+	VkAabbPositionsKHR *boxes = slot->inputs.mapped;
+	VkAccelerationStructureInstanceKHR *instance;
+	VkAccelerationStructureGeometryKHR bottom_geometry, top_geometry;
+	VkAccelerationStructureBuildGeometryInfoKHR infos[2];
+	VkAccelerationStructureBuildRangeInfoKHR bottom_range, top_range;
+	const VkAccelerationStructureBuildRangeInfoKHR *ranges;
+	VkMemoryBarrier barrier;
+	VkCommandBuffer commands;
+	uint32_t index;
+
+	for (index = 0; index < set->count; index++)
+		effects_box(&set->quads[index], &boxes[index]);
+	instance = (VkAccelerationStructureInstanceKHR *)((unsigned char *)slot->inputs.mapped +
+		EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
+	memset(instance, 0, sizeof(*instance));
+	instance->transform.matrix[0][0] = instance->transform.matrix[1][1] = instance->transform.matrix[2][2] = 1.0f;
+	instance->mask = EFFECTS_MASK;
+	instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+	instance->accelerationStructureReference = slot->bottom_address;
+
+	effects_bottom_geometry(&bottom_geometry, slot->inputs.address);
+	effects_top_geometry(&top_geometry, slot->inputs.address + EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
+	effects_build_info(&infos[0], VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &bottom_geometry);
+	effects_build_info(&infos[1], VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &top_geometry);
+	infos[0].dstAccelerationStructure = slot->bottom;
+	infos[1].dstAccelerationStructure = slot->top;
+	infos[0].scratchData.deviceAddress = infos[1].scratchData.deviceAddress =
+		(slot->scratch.address + EFFECTS_SCRATCH_ALIGNMENT - 1) & ~(VkDeviceAddress)(EFFECTS_SCRATCH_ALIGNMENT - 1);
+	memset(&bottom_range, 0, sizeof(bottom_range));
+	bottom_range.primitiveCount = set->count;
+	memset(&top_range, 0, sizeof(top_range));
+	top_range.primitiveCount = 1;
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+	commands = xgpu_vulkan_early_commands();
+	xgpu_vulkan_work_timed(commands, "lt2_effects_build", 0);
+	ranges = &bottom_range;
+	effects.build(commands, 1, &infos[0], &ranges);
+	/* (the top level reads the bottom; their scratch is the same) */
+	effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
+	ranges = &top_range;
+	effects.build(commands, 1, &infos[1], &ranges);
+	/* (built before the rays of the frame's work read it) */
+	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+	effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
+	slot->serial = xgpu_vulkan_serial();
+}
+
 void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_EFFECTS];
@@ -490,7 +559,7 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
 	effects.chosen = NULL;
-	effects.input = -1;
+	effects.slot = -1;
 	effects.frame_number++;
 	if (frame->cut || !effects_make())
 		return;
@@ -507,15 +576,16 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (!effects.chosen)
 		return;
-	/* (an inputs' buffer the GPU is done with) */
-	for (k = 0; k < EFFECTS_INPUTS && effects.input < 0; k++)
-		if (effects.input_serial[k] <= completed)
-			effects.input = k;
-	if (effects.input < 0)
+	/* (a structure the GPU is done with) */
+	for (k = 0; k < EFFECTS_SLOTS && effects.slot < 0; k++)
+		if (effects.slots[k].serial <= completed)
+			effects.slot = k;
+	if (effects.slot < 0)
 	{
 		effects.chosen = NULL;
 		return;
 	}
+	effects_build(effects.chosen, &effects.slots[effects.slot]);
 	row[0] = effects.chosen->count;
 	memcpy(&row[1], effects.chosen->eye, sizeof(float) * 3);
 }
@@ -568,23 +638,13 @@ static uint32_t effects_tile(struct xgpu_vulkan_lt2_frame *frame, const struct e
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	const struct effects_set *set = effects.chosen;
-	struct effects_buffer *inputs;
-	VkAabbPositionsKHR *boxes;
-	VkAccelerationStructureInstanceKHR *instance;
-	VkAccelerationStructureGeometryKHR bottom_geometry, top_geometry;
-	VkAccelerationStructureBuildGeometryInfoKHR infos[2];
-	VkAccelerationStructureBuildRangeInfoKHR bottom_range, top_range;
-	const VkAccelerationStructureBuildRangeInfoKHR *ranges;
-	VkMemoryBarrier barrier;
-	VkCommandBuffer commands;
 	uint32_t index, g, count, tiled = 0;
 	int made = 0;
 
 	xgpu_vulkan_lt2_set_effects_structure(frame, VK_NULL_HANDLE);
-	if (!set || effects.input < 0)
+	if (!set || effects.slot < 0)
 		return;
 	count = set->count;
-	inputs = &effects.inputs[effects.input];
 
 	/* the atlas, and each group's tile */
 	effects.atlas = xgpu_vulkan_lt2_image(effects.atlas, XGPU_VULKAN_FORMAT_RGBA8, EFFECTS_ACROSS * EFFECTS_TILE,
@@ -607,53 +667,11 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 	/* (the copies' source out of its slot: no later dispatch names it) */
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
 
-	/* the quads for the rays' hits; the boxes and the instance for the
-	structure */
+	/* the quads, for the rays' hits */
 	xgpu_vulkan_buffer_write(effects.quads, 0, effects.frame_quads, count * (uint32_t)sizeof(struct xgpu_lt_effect),
 		0);
-	boxes = inputs->mapped;
-	for (index = 0; index < count; index++)
-		effects_box(&effects.frame_quads[index], &boxes[index]);
-	instance = (VkAccelerationStructureInstanceKHR *)((unsigned char *)inputs->mapped +
-		EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
-	memset(instance, 0, sizeof(*instance));
-	instance->transform.matrix[0][0] = instance->transform.matrix[1][1] = instance->transform.matrix[2][2] = 1.0f;
-	instance->mask = EFFECTS_MASK;
-	instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-	instance->accelerationStructureReference = effects.bottom_address;
-	effects.input_serial[effects.input] = xgpu_vulkan_serial();
-
-	/* the structure: the bottom level, then the top */
-	effects_bottom_geometry(&bottom_geometry, inputs->address);
-	effects_top_geometry(&top_geometry, inputs->address + EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
-	effects_build_info(&infos[0], VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &bottom_geometry);
-	effects_build_info(&infos[1], VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &top_geometry);
-	infos[0].dstAccelerationStructure = effects.bottom;
-	infos[1].dstAccelerationStructure = effects.top;
-	infos[0].scratchData.deviceAddress = infos[1].scratchData.deviceAddress =
-		(effects.scratch.address + EFFECTS_SCRATCH_ALIGNMENT - 1) & ~(VkDeviceAddress)(EFFECTS_SCRATCH_ALIGNMENT - 1);
-	memset(&bottom_range, 0, sizeof(bottom_range));
-	bottom_range.primitiveCount = count;
-	memset(&top_range, 0, sizeof(top_range));
-	top_range.primitiveCount = 1;
-	memset(&barrier, 0, sizeof(barrier));
-	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-	xgpu_vulkan_outside_kernel("lt2_effects_build");
-	commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
-	ranges = &bottom_range;
-	effects.build(commands, 1, &infos[0], &ranges);
-	/* (the top level reads the bottom; its scratch is the same) */
-	effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
-	ranges = &top_range;
-	effects.build(commands, 1, &infos[1], &ranges);
-	xgpu_vulkan_outside_end(commands);
-	xgpu_vulkan_outside_kernel(NULL);
-
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, effects.quads);
-	xgpu_vulkan_lt2_set_effects_structure(frame, effects.top);
+	xgpu_vulkan_lt2_set_effects_structure(frame, effects.slots[effects.slot].top);
 	if (!effects.said || (effects_debug() && effects.frame_number % 600 == 0))
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads in %u groups (%u with their bitmap's tile), %d tiles "
 			"made", count, set->group_count, tiled, made);
