@@ -1862,6 +1862,27 @@ void royale_insertion_ride(long player_index, short reason)
 		return;
 	if (!insertion.started)
 		royale_insertion_start(royale_map_config_get());
+	/* (a rider an earlier ride still holds: killed aboard it and brought back
+	before its fly step saw them gone. That ride lets go, or the two would
+	both seat the new unit; its Pelican flies on empty) */
+	for (index = 0; index < ROYALE_INSERTION_MAXIMUM_RIDES; index++)
+	{
+		struct insertion_ride *held = &insertion.rides[index];
+
+		if (held->used && held->player_index == player_index)
+		{
+			long unit_index = insertion_ride_unit(player_index);
+
+			if (unit_index != NONE && held->pelican.object_index != NONE &&
+				object_get(unit_index)->object.parent_object_index == held->pelican.object_index)
+			{
+				unit_exit_seat_end(unit_index);
+			}
+			platform_log("royale insertion: slot %ld out of ride %d: taken by a new ride, match tick %ld",
+				DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, royale_match_time());
+			insertion_ride_release(held);
+		}
+	}
 	/* (the spot as a redeploy's, the same draws; a beacon's draws nothing) */
 	if (over_beacon)
 	{
