@@ -766,6 +766,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	if (!xgpu_vulkan_lt2_on())
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_up.comp");

@@ -88,6 +88,10 @@ fog's maximum distance, or 1 where the fog's atmosphere is dominant): 1
 says the atmosphere is dominant (lt/fog.glsl's fog_eye_share; the shader
 finds any other share from this frame's geometry) */
 void xgpu_vulkan_lt_fog_eye_share(float share);
+/* the window's fog now, for the eye given: fog[0..2] lt/fog.glsl's struct Fog,
+fog[3][0] the atmosphere dominant at the eye; 0 where the window has no fog
+(lt2's lane V, for recordings without the stream's fog record) */
+int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4]);
 /* the fog screen's depth ramp, which the grid's layout integrates (lt/fog.glsl's
 fog_screen_ramp, xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_fog_screen's ramp):
 its near and far view distances, its near density over its far and its

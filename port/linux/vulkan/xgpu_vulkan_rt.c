@@ -5963,6 +5963,11 @@ static void rt_demote(uint32_t object)
 		;
 	rt.demoted[at] = object;
 	rt.demoted_count++;
+	/* (the first few said: a scene whose still objects are demoted as it
+	starts has a class or a pose that moves them, lt2's bake's to know) */
+	if (rt.demoted_count <= 8u)
+		host_logf(HOST_LOG_INFO, "vulkan: ray-traced scene: object 0x%08x classed still seen to move: demoted (%u)",
+			object, rt.demoted_count);
 	/* (full: every object demoted from then on, rt_demoted) */
 	if (rt.demoted_count == RT_DEMOTED / 4u * 3u)
 		host_logf(HOST_LOG_INFO, "vulkan: ray-traced scene: %u objects demoted from still: none still from now",

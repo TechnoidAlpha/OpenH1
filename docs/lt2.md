@@ -56,6 +56,7 @@ writes it down in its report (what, where, why) and leaves it to the frame lane.
 | F direct | `xgpu_vulkan_lt2_direct.c`, `lt/lt2_direct*`, `lt/lt2_tiles*` |
 | G movers | `xgpu_vulkan_lt2_movers.c`, `lt/lt2_movers*`, `lt/lt2_probes*` |
 | H reflect | `xgpu_vulkan_lt2_reflect.c`, `lt/lt2_reflect*` |
+| V volume | `xgpu_vulkan_lt2_volume.c`, `lt/lt2_volume*` |
 | I effects | `xgpu_vulkan_lt2_effects.c`, `lt/lt2_effects*`; the capture of the effects' draws in `xgpu_vulkan_stream.c` and anything the game must send for it |
 
 New kernels need no list: `tools/vulkan_lt_shaders.py` builds every `lt/lt2_*.comp`, `.frag` and `.rgen` it finds,

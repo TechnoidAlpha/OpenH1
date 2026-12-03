@@ -195,9 +195,11 @@ void main()
         else if (suns)
             WORDS[own.lists.x + atomicAdd(WORDS[LT2_DIRECT_SUN_DISPATCH], 1u)] = tile;
     }
+    // (nothing to trace: no light, and the still lamps' highlight alone)
     if (lights == 0u && !suns && inside)
     {
-        imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+        vec3 shine = present ? lt2_still_shine_only(pixel, r) : vec3(0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(lt2_direct_debug_shine() ? shine : vec3(0.0), 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
     }
 }

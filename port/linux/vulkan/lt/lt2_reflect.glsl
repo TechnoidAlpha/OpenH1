@@ -92,9 +92,9 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // the suns whose shine the pixel takes: narrower than this (radians, the disk's angular diameter: lt/indirect.glsl's
 // SUN_SPEC_WIDEST), and the suns a hit takes along their axis alone: no wider than a half turn (lt/e1.frag's
 // DOME_DIAMETER, the sky's dome, which the bake's bounce and the sky map hold)
-#define LT2_SUN_SHINE_WIDEST 0.2
+#define LT2_SUN_SHINE_WIDEST LT2_SUN_SHINE_NARROWEST_SPLIT
 #define LT2_SUN_WIDEST 3.2
-#define LT2_SUNS_MOST 2
+#define LT2_SUNS_MOST LT2_SUN_SHINE_SUNS
 
 #include "lt2_still.glsl"
 #include "lt2_movers.glsl"

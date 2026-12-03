@@ -62,8 +62,14 @@
 #define LT2_IMAGE_FULL_EMISSION 68
 #define LT2_IMAGE_LIGHT_LOW 69
 #define LT2_IMAGE_SHINE 70
+// (the suns' highlight's split between lanes H and F: H's reflections take a sun narrower than this, of the first
+// LT2_SUN_SHINE_SUNS; F's direct light every other)
+#define LT2_SUN_SHINE_NARROWEST_SPLIT 0.2
+#define LT2_SUN_SHINE_SUNS 2
+#define LT2_IMAGE_VOLUME 71
 #define LT2_IMAGE_OWN_EFFECTS 72
-#define LT2_IMAGES 80
+#define LT2_IMAGE_OWN_VOLUME 80
+#define LT2_IMAGES 88
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
 #define LT2_BUFFER_OWN_STILL 3
@@ -95,7 +101,8 @@
 #define LT2_LANE_MOVERS 4
 #define LT2_LANE_REFLECT 5
 #define LT2_LANE_EFFECTS 6
-#define LT2_LANES 7
+#define LT2_LANE_VOLUME 7
+#define LT2_LANES 8
 
 // ---------- set 0: lt2's own
 // the frame's uniforms (xgpu_vulkan_lt2.h's struct xgpu_vulkan_lt2_common)
