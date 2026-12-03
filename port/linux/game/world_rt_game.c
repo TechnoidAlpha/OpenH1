@@ -2309,6 +2309,12 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 			record->lightmap_brightness_scale = *(real const *)(tag + 0x154);
 			record->reflection_perpendicular = world_rt_eval_rgb(perpendicular_tint);
 			record->reflection_parallel = world_rt_eval_rgb(parallel_tint);
+			/* (its reflection's cube map, for lt2's reflections to match
+			classic's brightness: xgpu_vulkan_lt2_reflect_scale.c; the
+			tag's reference's index, rasterizer_xbox_models.c's
+			reflection_cube_map at 0x170) */
+			eval->maps[6].bitmap = *(long const *)(tag + 0x170);
+			eval->maps[6].index = 0;
 		}
 		return 1;
 	}
@@ -2348,6 +2354,10 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 			record->lightmap_brightness_scale = environment->reflection.view_parallel_brightness;
 			record->reflection_perpendicular = world_rt_eval_rgb(&environment->specular.view_perpendicular_color);
 			record->reflection_parallel = world_rt_eval_rgb(&environment->specular.view_parallel_color);
+			/* (its reflection's cube map, as the model draw binds it:
+			rasterizer_xbox_models.c's environment shader on a model) */
+			eval->maps[6].bitmap = environment->reflection.cube_map.index;
+			eval->maps[6].index = 0;
 		}
 		return 1;
 	}
@@ -2388,12 +2398,18 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 			_world_rt_eval_usage_additive, permutation, &eval->maps[5], unused);
 	}
 	/* (the reflection pass, where it draws: its brightnesses and type; its
-	cube map no slot: the hit's slots are 2D textures only, and the
-	reflected light is the traced one, the design's R2) */
+	cube map no 2D slot (the reflected light is the traced one, the design's
+	R2), but a cube's below) */
 	if ((environment->reflection.view_perpendicular_brightness > 0.0f ||
 		environment->reflection.view_parallel_brightness > 0.0f) && environment->reflection.cube_map.index != NONE &&
 		environment->reflection.type >= 0 && environment->reflection.type <= 2)
+	{
 		record->class_bits |= (1u << 19) | ((unsigned int)environment->reflection.type << 14);
+		/* (the cube map in its own slot all the same, XGPU_WORLD_RT_EVAL_MAP_CUBE, as a cube: what lt2's
+		reflections measure classic's brightness by, xgpu_vulkan_lt2_reflect_scale.c; no hit reads it) */
+		eval->maps[6].bitmap = environment->reflection.cube_map.index;
+		eval->maps[6].index = 0;
+	}
 	/* (the mirror pass, where it draws: rasterizer_xbox_environment.c's
 	_reflection_mirror_draw, by the flag and a brightness, its cube map
 	none of its) */

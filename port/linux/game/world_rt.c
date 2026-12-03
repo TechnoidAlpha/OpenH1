@@ -809,8 +809,11 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
 		return;
 	eval.record.index = (unsigned int)index;
+	/* (the cube map's, XGPU_WORLD_RT_EVAL_MAP_CUBE: a cube's slot, as a
+	gel's) */
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
-		eval.record.slots[map] = eval.maps[map].bitmap != -1 ? world_rt_slot(&eval.maps[map], 0) : 0;
+		eval.record.slots[map] = eval.maps[map].bitmap == -1 ? 0 : map == 6 ? world_rt_gel_slot(eval.maps[map].bitmap) :
+			world_rt_slot(&eval.maps[map], 0);
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
 	if (!world_rt.eval_model)
