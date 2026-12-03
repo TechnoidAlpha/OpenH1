@@ -205,16 +205,28 @@ void xgpu_vulkan_lt2_effects_capture(const struct xgpu_stream_lt_effects *record
 	group->count += count;
 }
 
-void xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage)
+/* HALO_LT2_EFFECTS_DEBUG: 1 the debug view, 2 it with the game's effect
+draws left out */
+static int effects_debug(void)
+{
+	static int debug = -1;
+
+	if (debug < 0)
+		debug = getenv("HALO_LT2_EFFECTS_DEBUG") ? atoi(getenv("HALO_LT2_EFFECTS_DEBUG")) : 0;
+	return debug;
+}
+
+int xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage)
 {
 	struct effects_group *group;
 
 	if (effects.waiting_group < 0)
-		return;
+		return 0;
 	group = &effects.sets[effects.current][effects.waiting_set].groups[effects.waiting_group];
 	group->stage = *stage;
 	group->textured = stage->source != 0;
 	effects.waiting_set = effects.waiting_group = -1;
+	return effects_debug() == 2;
 }
 
 void xgpu_vulkan_lt2_effects_frame_end(void)
@@ -642,7 +654,7 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, effects.quads);
 	xgpu_vulkan_lt2_set_effects_structure(frame, effects.top);
-	if (!effects.said || (getenv("HALO_LT2_EFFECTS_DEBUG") && effects.frame_number % 600 == 0))
+	if (!effects.said || (effects_debug() && effects.frame_number % 600 == 0))
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads in %u groups (%u with their bitmap's tile), %d tiles "
 			"made", count, set->group_count, tiled, made);
 	effects.said = 1;
@@ -650,13 +662,10 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
 {
-	static int wanted = -1;
 	uint32_t groups[3];
 	int written = LT2_IMAGE_REFLECT;
 
-	if (wanted < 0)
-		wanted = getenv("HALO_LT2_EFFECTS_DEBUG") && atoi(getenv("HALO_LT2_EFFECTS_DEBUG")) > 0;
-	if (!wanted || !frame->reflect)
+	if (effects_debug() <= 0 || !frame->reflect)
 		return;
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
@@ -667,6 +676,6 @@ void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_effects_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_effects_atlas.comp");
-	if (getenv("HALO_LT2_EFFECTS_DEBUG"))
+	if (effects_debug() > 0)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_effects_debug.comp");
 }

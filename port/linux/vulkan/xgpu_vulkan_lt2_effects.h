@@ -18,8 +18,9 @@ struct xgpu_vulkan_lt2_frame;
 them at data), kept for the frame after this one (nothing without lt2) */
 void xgpu_vulkan_lt2_effects_capture(const struct xgpu_stream_lt_effects *record, const void *data);
 /* a draw: its stage 0 (the bitmap of the group captured just before it,
-where one waits for it) */
-void xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage);
+where one waits for it); nonzero where the draw is to be left out (an
+effect's, with HALO_LT2_EFFECTS_DEBUG=2: the debug view's effects alone) */
+int xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage);
 /* the frame's end: its effects are the next frame's */
 void xgpu_vulkan_lt2_effects_frame_end(void);
 /* (HALO_LT2_EFFECTS_DEBUG=1) the effects along each pixel's eye ray drawn

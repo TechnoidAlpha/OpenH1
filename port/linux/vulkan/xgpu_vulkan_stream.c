@@ -4182,8 +4182,10 @@ static void draw_input(const struct draw_input *input)
 	uint32_t walked;
 
 	/* (lt2's effects: an effect group's bitmap, the stage 0 of its draw,
-	which follows its LT_EFFECTS record) */
-	xgpu_vulkan_lt2_effects_drawn(&stream.stages[0].stage);
+	which follows its LT_EFFECTS record; the draw left out for the lane's
+	debug view alone) */
+	if (xgpu_vulkan_lt2_effects_drawn(&stream.stages[0].stage))
+		return;
 	/* (the sky drawn for the light alone: into the sky's faces, nothing
 	else; with the pass off, nothing) */
 	if (sky.category == SKY_LIGHT_CATEGORY)
