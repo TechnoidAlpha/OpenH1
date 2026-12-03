@@ -12,12 +12,14 @@
 // at the pixel (each's light by its weight): deterministic, no number drawn, no noise. Exact where the traced lights
 // are all seen or all blocked; a weak light's shadow is its stronger neighbours'.
 //
-// The kernel's body, in three kernels by what their tiles hold (lt2_tiles.comp sorts each tile into one list): the
-// plain one (lt2_direct.comp: no pixel of the first-person weapon, none with a highlight; LT2_DIRECT_NO_WEAPON,
+// The kernel's body. Where the RADV forms are taken (AMD's: xgpu_vulkan_lt2_direct.c's split), in three kernels by
+// what their tiles hold (lt2_tiles.comp sorts each tile into one list), after the suns' kernels' base: the plain one
+// (lt2_direct_plain.comp: no pixel of the first-person weapon, none with a highlight; LT2_DIRECT_NO_WEAPON,
 // LT2_DIRECT_NO_SHINE), the shine one (lt2_direct_shine.comp: no weapon's pixel) and the full one
-// (lt2_direct_full.comp: a tile with the weapon's pixels). The same light at every pixel whichever kernel lights it;
-// each leaves out the code its tiles cannot need, so its registers are fewer (AMD's waves: RDNA 3.5's 8 at 128 VGPRs).
-// The includer defines LT2_DIRECT_LIST, its list's first word.
+// (lt2_direct_full.comp: a tile with the weapon's pixels): each leaves out the code its tiles cannot need, so its
+// registers are fewer (RDNA 3.5's 8 waves at 128 VGPRs). Elsewhere (NVIDIA's, faster as one dispatch) one kernel,
+// lt2_direct.comp (LT2_DIRECT_WITH_SUNS), the suns and the changing lights at once. The same light at every pixel
+// whichever kernel lights it. The includer defines LT2_DIRECT_LIST, its list's first word.
 
 layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
 
@@ -29,11 +31,19 @@ void main()
     ivec2 pixel;
     if (!lt2_tile_pixel(tile, pixel))
         return;
-    // (the suns' kernel wrote the base here, before: the suns, the wide suns' and the still lamps' highlights; this one
-    // adds the changing lights alone, so it holds no sun's ray walk and fewer registers: AMD's waves)
+    // (the split kernels, AMD's: the suns' kernel wrote the base here, before (the suns, the wide suns' and the still
+    // lamps' highlights), and this one adds the changing lights alone, so it holds no sun's ray walk and fewer
+    // registers. The single kernel, NVIDIA's (LT2_DIRECT_WITH_SUNS): it makes the base itself, as one dispatch)
     Lt2Receiver r;
     if (!lt2_receiver(pixel, r))
+    {
+#ifdef LT2_DIRECT_WITH_SUNS
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
+#endif
         return;
+    }
     // (the lobe's alpha; its normal and view made again at each light, not kept across the walks)
 #ifdef LT2_DIRECT_NO_SHINE
     // (a tile none of whose pixels has a highlight: lt2_tiles.comp's test, lt2_shine_alpha 0 at each)
@@ -46,6 +56,10 @@ void main()
     }
 #endif
     vec3 direct = vec3(0.0), shine = vec3(0.0);
+#ifdef LT2_DIRECT_WITH_SUNS
+    vec3 base_shine, still_shine;
+    vec4 base = lt2_direct_base(pixel, r, alpha, base_shine, still_shine);
+#endif
     // (pass 1: the strongest light's unshadowed light at the pixel, the traced share's measure)
     uvec2 range = lt2_lights_at(r.p);
     float strongest = 0.0;
@@ -110,9 +124,17 @@ void main()
     shine = traced_shine + rest_shine * mean_seen;
     shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
     direct = any(isnan(direct)) || any(isinf(direct)) ? vec3(0.0) : max(direct, vec3(0.0));
-    // (onto the base: the direct light's, its suns' visibility kept; the shine's)
+#ifdef LT2_DIRECT_WITH_SUNS
+    // (the base and the changing lights at once)
+    if (lt2_direct_debug_shine())
+        base.rgb = base_shine + still_shine;
+    imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(base_shine + shine, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(still_shine, 1.0));
+#else
+    // (onto the base the suns' kernel wrote: the direct light's, its suns' visibility kept; the shine's)
     vec4 base = lt2_fetch(LT2_IMAGE_DIRECT, pixel);
     imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb + shine, 1.0));
+#endif
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel,
-        vec4(base.rgb + (lt2_direct_debug_shine() ? shine : direct), base.a));
+        vec4(max(base.rgb + (lt2_direct_debug_shine() ? shine : direct), vec3(0.0)), base.a));
 }

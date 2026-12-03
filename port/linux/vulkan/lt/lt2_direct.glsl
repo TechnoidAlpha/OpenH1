@@ -148,6 +148,18 @@ uint lt2_candidate_material(rayQueryEXT q)
     return HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
 }
 
+// the hit table's floats from word at
+vec2 lt2_hit_vec2(uint at)
+{
+    return vec2(uintBitsToFloat(table.words[at]), uintBitsToFloat(table.words[at + 1u]));
+}
+
+vec3 lt2_hit_vec3(uint at)
+{
+    return vec3(uintBitsToFloat(table.words[at]), uintBitsToFloat(table.words[at + 1u]),
+        uintBitsToFloat(table.words[at + 2u]));
+}
+
 vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 {
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
@@ -158,18 +170,12 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
     // (the triangle's two edges in the world: the object's 3 x 3 part on its object-space edges, the translation
     // cancelling, so fewer values are live inside the walk: AMD's registers)
     uint i0 = table.words[corners], i1 = table.words[corners + 1u], i2 = table.words[corners + 2u];
-    vec2 uv0 = vec2(uintBitsToFloat(table.words[attributes + i0 * 6u]), uintBitsToFloat(table.words[attributes + i0 * 6u + 1u]));
-    vec2 du1 = vec2(uintBitsToFloat(table.words[attributes + i1 * 6u]),
-        uintBitsToFloat(table.words[attributes + i1 * 6u + 1u])) - uv0;
-    vec2 du2 = vec2(uintBitsToFloat(table.words[attributes + i2 * 6u]),
-        uintBitsToFloat(table.words[attributes + i2 * 6u + 1u])) - uv0;
-    vec3 p0 = vec3(uintBitsToFloat(table.words[positions + i0 * 3u]), uintBitsToFloat(table.words[positions + i0 * 3u + 1u]),
-        uintBitsToFloat(table.words[positions + i0 * 3u + 2u]));
+    vec2 uv0 = lt2_hit_vec2(attributes + i0 * 6u);
+    vec2 du1 = lt2_hit_vec2(attributes + i1 * 6u) - uv0, du2 = lt2_hit_vec2(attributes + i2 * 6u) - uv0;
+    vec3 p0 = lt2_hit_vec3(positions + i0 * 3u);
     mat3 to_world = mat3(rayQueryGetIntersectionObjectToWorldEXT(q, false));
-    vec3 e1 = to_world * (vec3(uintBitsToFloat(table.words[positions + i1 * 3u]),
-        uintBitsToFloat(table.words[positions + i1 * 3u + 1u]), uintBitsToFloat(table.words[positions + i1 * 3u + 2u])) - p0);
-    vec3 e2 = to_world * (vec3(uintBitsToFloat(table.words[positions + i2 * 3u]),
-        uintBitsToFloat(table.words[positions + i2 * 3u + 1u]), uintBitsToFloat(table.words[positions + i2 * 3u + 2u])) - p0);
+    vec3 e1 = to_world * (lt2_hit_vec3(positions + i1 * 3u) - p0);
+    vec3 e2 = to_world * (lt2_hit_vec3(positions + i2 * 3u) - p0);
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
     vec2 st = (uv0 + du1 * b.x + du2 * b.y) * scale;
@@ -699,9 +705,35 @@ vec3 lt2_still_shine_only(ivec2 pixel, Lt2Receiver r)
 // direct image's rgb
 #define LT2_DIRECT_DEBUG_SHINE 1u
 
+// the lane's row's z: 1 where the split kernels run (the RADV forms', AMD's: xgpu_vulkan_lt2_direct.c), 0 the single
+// path (lt2_direct.comp the suns and the changing lights at once)
+bool lt2_direct_split()
+{
+    return pass.lane[LT2_LANE_DIRECT].z != 0u;
+}
+
 bool lt2_direct_debug_shine()
 {
     return pass.lane[LT2_LANE_DIRECT].y == LT2_DIRECT_DEBUG_SHINE;
+}
+
+// ---------- the direct image's base at a pixel with a surface: its suns' light (rgb) and visibility (a; none with the
+// suns at the output's resolution), the wide suns' highlight (shine) and the still lamps' (still_shine), at the lobe's
+// alpha (0 none). The suns' kernels write it, the single lights' kernel (lt2_direct.comp's, LT2_DIRECT_WITH_SUNS) makes
+// it too: the same base in both
+vec4 lt2_direct_base(ivec2 pixel, Lt2Receiver r, float alpha, out vec3 shine, out vec3 still_shine)
+{
+    vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 normal, v, lamps, d;
+    lt2_shine_frame(r, normal, v);
+    shine = still_shine = vec3(0.0);
+    if (!lt2_suns_full())
+        direct = lt2_suns_shine(r, pixel, alpha, normal, v, shine);
+    if (lt2_still_lamps_at(pixel, lamps, d))
+        still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
+    shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
+    still_shine = any(isnan(still_shine)) || any(isinf(still_shine)) ? vec3(0.0) : max(still_shine, vec3(0.0));
+    return direct;
 }
 
 // ---------- the tiles' records (not in lt2_direct_sun_full.comp, whose own is other)

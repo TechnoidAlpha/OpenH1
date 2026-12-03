@@ -1,6 +1,7 @@
 // LT2_DIRECT_SHINE.COMP
 //
-// lt2, lane F: the changing lights' kernel at the tiles with a highlight and no weapon's pixel (lt2_tiles.comp's shine list) (lt/lt2_direct_lights.glsl, its body).
+// lt2, lane F: the changing lights' kernel (the split, AMD's) at the tiles with a highlight and no weapon's pixel
+// (lt2_tiles.comp's shine list) (lt/lt2_direct_lights.glsl, its body).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)

@@ -1,6 +1,7 @@
-// LT2_DIRECT_SUN_WEAPON.COMP
+// LT2_DIRECT_SUN_PLAIN.COMP
 //
-// lt2, lane F: the direct image's base at the tiles with the first-person weapon's pixels (lt2_tiles.comp's weapon suns' list) (lt/lt2_direct_suns.glsl, its body).
+// lt2, lane F: the direct image's base (the split, AMD's) at the tiles with no pixel of the first-person weapon
+// (lt2_tiles.comp's suns' list) (lt/lt2_direct_suns.glsl, its body).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
@@ -8,8 +9,9 @@
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_ROLLED
 #endif
+#define LT2_DIRECT_NO_WEAPON
 #define LT2_OWN uvec4 tiles; uvec4 lists;
-#define LT2_DIRECT_SUN_LIST own.tiles.w
+#define LT2_DIRECT_SUN_LIST own.lists.x
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"

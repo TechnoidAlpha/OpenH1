@@ -1,6 +1,9 @@
 // LT2_DIRECT.COMP
 //
-// lt2, lane F: the changing lights' kernel at the tiles with no weapon's pixel and no highlight (lt2_tiles.comp's plain lights' list) (lt/lt2_direct_lights.glsl, its body).
+// lt2, lane F: the suns and the changing lights at once, at the tiles changing lights reach (lt2_tiles.comp's lights'
+// list), where the RADV forms are not taken (NVIDIA's: one dispatch is faster there than the split's;
+// lt2_direct_sun.comp lights the tiles with no changing light) (lt/lt2_direct_lights.glsl, its body,
+// LT2_DIRECT_WITH_SUNS).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
@@ -8,8 +11,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_ROLLED
 #endif
-#define LT2_DIRECT_NO_WEAPON
-#define LT2_DIRECT_NO_SHINE
+#define LT2_DIRECT_WITH_SUNS
 #define LT2_OWN uvec4 tiles; uvec4 lists;
 #define LT2_DIRECT_LIST own.lists.y
 #include "lt2_common.glsl"

@@ -111,7 +111,7 @@ void main()
     if (present)
     {
         atomicOr(present_any, 1u);
-        if (r.weapon)
+        if (lt2_direct_split() && r.weapon)
             atomicOr(weapon_present, 1u);
         for (int axis = 0; heat && axis < 3; axis++)
         {
@@ -122,10 +122,11 @@ void main()
         if (own_range.y > 0u)
         {
             atomicOr(lights_any, 1u);
-            if (r.weapon)
+            // (the split's tests alone: the single kernel needs neither)
+            if (lt2_direct_split() && r.weapon)
                 atomicOr(weapon_any, 1u);
             vec3 normal, v;
-            if (lt2_shine_alpha(pixel, r, normal, v) > 0.0)
+            if (lt2_direct_split() && lt2_shine_alpha(pixel, r, normal, v) > 0.0)
                 atomicOr(shine_any, 1u);
         }
         if (heat && own_range.y > 0u)
@@ -223,20 +224,30 @@ void main()
     bool suns = lt2_suns_any();
     if (local == 0u)
     {
-        // (the suns' kernel writes every tile with a sun or a light: the suns and the still lamps' highlight, the
-        // base the lights' kernel adds the changing lights to, after it)
-        if ((lights_any != 0u || suns) && weapon_present != 0u)
-            WORDS[own.tiles.w + atomicAdd(WORDS[LT2_DIRECT_SUN_WEAPON_DISPATCH], 1u)] = tile;
-        else if (lights_any != 0u || suns)
-            WORDS[own.lists.x + atomicAdd(WORDS[LT2_DIRECT_SUN_DISPATCH], 1u)] = tile;
-        // (the lights' kernel its pixels need: the full one where one is the weapon's, else the shine one where one
-        // has a highlight, else the plain one)
-        if (lights_any != 0u && weapon_any != 0u)
-            WORDS[own.tiles.z + atomicAdd(WORDS[LT2_DIRECT_FULL_DISPATCH], 1u)] = tile;
-        else if (lights_any != 0u && shine_any != 0u)
-            WORDS[own.lists.w + atomicAdd(WORDS[LT2_DIRECT_SHINE_DISPATCH], 1u)] = tile;
-        else if (lights_any != 0u)
-            WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
+        if (!lt2_direct_split())
+        {
+            // (the single path, NVIDIA's: the lights' tiles to lt2_direct.comp, which lights their suns too, the
+            // others a sun reaches to lt2_direct_sun.comp, through its list (the weapon suns' list's words))
+            if (lights_any != 0u)
+                WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
+            else if (suns)
+                WORDS[own.tiles.w + atomicAdd(WORDS[LT2_DIRECT_SUN_WEAPON_DISPATCH], 1u)] = tile;
+        }
+        else
+        {
+            // (the split, AMD's: the suns' kernel writes every tile with a sun or a light, the base the lights' kernel
+            // adds the changing lights to, after it; each kind of tile to the kernel its pixels need)
+            if ((lights_any != 0u || suns) && weapon_present != 0u)
+                WORDS[own.tiles.w + atomicAdd(WORDS[LT2_DIRECT_SUN_WEAPON_DISPATCH], 1u)] = tile;
+            else if (lights_any != 0u || suns)
+                WORDS[own.lists.x + atomicAdd(WORDS[LT2_DIRECT_SUN_DISPATCH], 1u)] = tile;
+            if (lights_any != 0u && weapon_any != 0u)
+                WORDS[own.tiles.z + atomicAdd(WORDS[LT2_DIRECT_FULL_DISPATCH], 1u)] = tile;
+            else if (lights_any != 0u && shine_any != 0u)
+                WORDS[own.lists.w + atomicAdd(WORDS[LT2_DIRECT_SHINE_DISPATCH], 1u)] = tile;
+            else if (lights_any != 0u)
+                WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
+        }
     }
     // (nothing to trace: no light, and the still lamps' highlight alone)
     if (lights_any == 0u && !suns && inside)

@@ -5,9 +5,9 @@
 // suns' rays (none with the suns at the output's resolution), the wide suns' highlight by their visibility and the
 // still lamps' highlight. The lights' kernels (lt/lt2_direct_lights.glsl) add the changing lights to it after, at the
 // tiles they reach.
-// The kernel's body, in two kernels: lt2_direct_sun.comp at the tiles with no pixel of the first-person weapon
-// (LT2_DIRECT_NO_WEAPON: none of its code, AMD's registers 160 to 128), lt2_direct_sun_weapon.comp at the others. The
-// includer defines LT2_DIRECT_SUN_LIST, its list's first word.
+// The kernel's body: lt2_direct_sun.comp (the weapon's code in it) and, where the RADV forms are taken (the split,
+// AMD's), lt2_direct_sun_plain.comp at the tiles with no pixel of the first-person weapon (LT2_DIRECT_NO_WEAPON: none
+// of its code, RDNA 3.5's registers 160 to 128). The includer defines LT2_DIRECT_SUN_LIST, its list's first word.
 
 layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
 
@@ -24,14 +24,9 @@ void main()
     {
         // (the lobe's alpha found only where a highlight can be: a wide sun this frame, or the still lamps here)
         vec3 lamps, d, normal, v;
-        bool lit = lt2_still_lamps_at(pixel, lamps, d);
-        float alpha = lit || lt2_shine_wide_suns_any() ? lt2_shine_alpha(pixel, r, normal, v) : 0.0;
-        if (!lt2_suns_full())
-            direct = lt2_suns_shine(r, pixel, alpha, normal, v, shine);
-        if (lit)
-            still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
-        shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
-        still_shine = any(isnan(still_shine)) || any(isinf(still_shine)) ? vec3(0.0) : max(still_shine, vec3(0.0));
+        float alpha = lt2_still_lamps_at(pixel, lamps, d) || lt2_shine_wide_suns_any() ?
+            lt2_shine_alpha(pixel, r, normal, v) : 0.0;
+        direct = lt2_direct_base(pixel, r, alpha, shine, still_shine);
     }
     if (lt2_direct_debug_shine())
         direct.rgb = shine + still_shine;
