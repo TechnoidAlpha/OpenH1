@@ -317,11 +317,11 @@ vec2 lt2_sun_pattern(ivec2 pixel, int k)
 // (lt2_reflect.glsl's LT2_SUN_SHINE_WIDEST, its first LT2_SUNS_MOST suns); a wider sun's (b30's 50 degree fill) is
 // nobody else's: H's misses read the sky map, the sky as the game draws it (its art), not the energy of the level's
 // sky-light tags, whose power the fill sun carries (lt_light_colour.h), so this is no double count of H's misses.
-// (These two must equal lt2_reflect.glsl's)
-#define LT2_SHINE_H_SUN_WIDEST 0.2
+// (the split: lt2_common.glsl's, shared with lt2_reflect.glsl)
+#define LT2_SHINE_H_SUN_WIDEST LT2_SUN_SHINE_NARROWEST_SPLIT
 // (the lobe: the highlight's section below)
 float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha);
-#define LT2_SHINE_H_SUNS 2
+#define LT2_SHINE_H_SUNS LT2_SUN_SHINE_SUNS
 
 bool lt2_shine_wide_sun(int index, Lt2Light sun)
 {
