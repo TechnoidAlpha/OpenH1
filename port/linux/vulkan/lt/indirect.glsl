@@ -316,9 +316,9 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     bool missed = false;
     rayQueryEXT q;
     // (an object's opaque geometry stops the ray in the hardware, as the structure's does: where the nearest hit is
-    // the skipped object's, the walk is made again in the scene's twin, every object triangle a candidate, the skipped
-    // one's passed over as they come (lt/e1.frag's visible_through); a nearest hit not the skipped object's is the
-    // walk's with them all candidates, as none of the skipped one's is nearer)
+    // the skipped object's, the walk is made again with every triangle a candidate (gl_RayFlagsNoOpaqueEXT: the one
+    // scene, no twin of it), the skipped one's passed over as they come (lt/e1.frag's visible_through); a nearest hit
+    // not the skipped object's is the walk's with them all candidates, as none of the skipped one's is nearer)
     for (uint walk = 0u; walk < 2u; walk++)
     {
         hit.through = vec3(1.0);
@@ -330,7 +330,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
         RAY_WALK(q, if (walk == 0u)
             rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
         else
-            rayQueryInitializeEXT(q, scene_candidates, 0u, mask, origin, 0.0, d, t_max))
+            rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, mask, origin, 0.0, d, t_max))
         {
             int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
             if (skip >= 0 && candidate != 0 && candidate == skip)
