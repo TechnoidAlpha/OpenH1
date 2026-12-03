@@ -152,7 +152,9 @@ void main()
                     marked |= air_bits(s - 1, s);
             }
         }
-        marked &= air_bits(0, seen_last);
+        // (and two slices past the hidden line: where the farthest surface about the column changes with the view's
+    // jitter (a leaf against the sea), the cells about it stay lit, not lit one frame and emptied the next)
+    marked &= air_bits(0, min(seen_last + 2, AIR_DEPTH - 1));
     }
     AIR_WORDS[at] = marked.x;
     AIR_WORDS[at + 1u] = marked.y;

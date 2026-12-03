@@ -68,8 +68,9 @@ bool air_sun_before(vec3 p, out vec3 through)
     if (pass.size.w != 0 || pass.history.x == 0.0 || own.air.x == 0u)
         return false;
     float along;
-    vec2 was = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, p - pass.previous[0].xyz,
-        1.0, along);
+    // (the previous camera's cells were found along its rays without the view's jitter, as this frame's: its axis)
+    vec2 was = camera_screen(camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz),
+        pass.previous[2].xyz, pass.previous[3].xyz, p - pass.previous[0].xyz, 1.0, along);
     float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
     if (!(along > pnear))
         return false;
@@ -118,42 +119,42 @@ void main()
     float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
     int column = texel.x, slice = texel.y / AIR_HEIGHT, row = texel.y - slice * AIR_HEIGHT;
     vec2 screen = (vec2(column, row) + 0.5) / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
-    // (camera[1] one unit along the eye's axis: the point at view distance z is the eye's plus ray z)
-    vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
+    // (the cell's ray along the view's axis, not camera[1]'s: the middle ray holds the view's jitter, which would move
+    // every cell's middle each frame though the camera is still; one unit along the axis, the point at view distance z
+    // is the eye's plus ray z)
+    vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     float z = air_distance(float(slice) + 0.5, near, far), length_ray = length(ray);
     vec3 eye = pass.camera[0].xyz, unit = ray / length_ray, p = eye + ray * z;
     {
-        ivec2 at = clamp(ivec2(low + (screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        float reach = length_ray * z, drawn = uintBitsToFloat(words.z);
-        if ((words.y & LT2_INPUT_PRESENT) != 0u && reach > drawn)
-            p = eye + unit * max(drawn - (0.05 + 0.002 * drawn), 0.0);
+        // (behind the surfaces drawn over the cell's middle and its half a cell about it: onto the farthest of them,
+        // in front. Their farthest, not the one pixel's: at a silhouette (a leaf against the sea) the pixel under the
+        // middle changes with the jitter and the motion, and the cell's point with it, the leaf's one frame and the
+        // air's the next; the farthest moves it only where every surface about it is in front)
+        float reach = length_ray * z, farthest = 0.0;
+        bool every = true;
+        for (int k = 0; k < 9; k++)
+        {
+            vec2 at_screen = screen + (vec2(float(k % 3), float(k / 3)) - 1.0) / vec2(AIR_WIDTH, AIR_HEIGHT);
+            ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
+            if ((words.y & LT2_INPUT_PRESENT) == 0u)
+                every = false;
+            else
+                farthest = max(farthest, uintBitsToFloat(words.z));
+        }
+        if (every && reach > farthest)
+            p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
     }
     vec3 e0 = vec3(0.0), e1 = vec3(0.0);
-    // (the suns: one ray each from a point of the cell, the cell's own each frame (a low-discrepancy sequence over
-    // the frames, turned by the cell's hash), the first sun's averaged with its history at the same place in the
-    // world: a cell's single point at its middle moved with the camera, and with the view's jitter when still, and its
-    // ray's visibility through a canopy flipped, whole cells blinking. The history follows the world point through the
-    // previous camera, so a still scene's shafts stay where they are and the camera's motion does not smear them;
-    // the other terms (the still light, the changing lights) are this frame's alone, never lagging)
+    // (the suns: one ray each from the cell's point, the first sun's averaged with its history at the same place in the
+    // world: as the camera moves the cell's point slides through a canopy and its ray's visibility flips, the whole
+    // cell blinking. The point is the same each frame for a still camera (no jitter of its own, none of the view's),
+    // so a still view is still; the history follows the world point through the previous camera, so the shafts stay
+    // where they are and the camera's motion does not smear them; the other terms (the still light, the changing
+    // lights) are this frame's alone, never lagging)
     vec3 q = p;
-    {
-        uvec4 h = pcg4d(uvec4(uvec2(texel), 0x41495253u, 0u));
-        float n = float(own.air.x % 1024u);
-        vec3 j = fract(vec3(n * 0.8191725, n * 0.6710436, n * 0.5497005) + vec3(h.xyz) * (1.0 / 4294967296.0)) - 0.5;
-        float z_low = air_distance(float(slice), near, far), z_high = air_distance(float(slice) + 1.0, near, far);
-        float zq = clamp(z + j.z * (z_high - z_low), z_low, z_high);
-        vec2 sq = screen + j.xy * 2.0 / vec2(AIR_WIDTH, AIR_HEIGHT);
-        vec3 rq = pass.camera[1].xyz + pass.camera[2].xyz * sq.x + pass.camera[3].xyz * sq.y;
-        float lq = length(rq);
-        ivec2 at = clamp(ivec2(low + (sq + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        float reach = lq * zq, drawn = uintBitsToFloat(words.z);
-        q = eye + rq * zq;
-        if ((words.y & LT2_INPUT_PRESENT) != 0u && reach > drawn)
-            q = eye + rq / lq * max(drawn - (0.05 + 0.002 * drawn), 0.0);
-    }
     for (int s = 0; s < lt2_sun_count(); s++)
     {
         Lt2Light sun = lt2_sun(s);
