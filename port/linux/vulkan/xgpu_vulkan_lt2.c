@@ -1023,6 +1023,7 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (the frame's piece of outside work ended: the draws after it wait for
 	it, its full barrier) */
 	lt2_section_close();
-	xgpu_vulkan_pass_owner(NULL);
+	/* (the pre-pass's end's own owner again: its caller's, xgpu_vulkan_stream.c's PASS_OWNER_AO) */
+	xgpu_vulkan_pass_owner("AO");
 	return drawn;
 }
