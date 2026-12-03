@@ -39,6 +39,8 @@
 // (lane D's still light: its index in lane D's still list, word 4; lt/lt2_lights.glsl evaluates it)
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_CANDIDATES 8
+// (lane D's still light's profile's floor where its emitter has no radius: 1 / d^2 no nearer than this, world units^2)
+#define LT2_BAKE_LAMP_NEAREST2 0.0025
 // (a dispatch's threads a row: its groups of 64 in x at most 16384, rows in y)
 #define LT2_BAKE_ROW (16384u * 64u)
 // the own words' flags: the work's texels are the list's (LT2_BAKE_LIST_BUFFER), not a run
@@ -511,7 +513,7 @@ float lt2_bake_triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inou
 // lamp k's light at p (n: the normal the light is taken for; flat: the surface's own, whose side a ray leaves from),
 // unshadowed, E / pi, for its point xi; its point (where the shadow ray ends) into y, and the density its point was
 // drawn with into density (over area, a triangle's; 1 lane D's light's: its chance alone)
-vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density)
+vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density, out float bound)
 {
     uint at = LT2_BAKE_LAMPS_AT + k * 16u;
     vec4 w0 = lt2_bake_vec4(at), w1 = lt2_bake_vec4(at + 4u), w2 = lt2_bake_vec4(at + 8u),
@@ -519,6 +521,9 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     uint kind = lt2_bake_word(at + 3u);
     y = w0.xyz;
     density = 1.0;
+    // (the most light, E / pi's luminance, the lamp can give a point: a triangle its radiance's, all of a point's
+    // hemisphere filled with it; lane D's its colour's by its profile's floor, 1 / max(d^2, r^2))
+    bound = lt2_luminance(w3.rgb);
     if (kind == LT2_BAKE_LAMP_TRIANGLE)
     {
         vec3 e1 = w1.xyz, e2 = w2.xyz;
@@ -545,6 +550,7 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     uint row = lt2_still_row(index);
     Lt2Light light = lt2_light_record(row);
     Lt2LightMore more = lt2_light_more(row);
+    bound = lt2_luminance(light.colour.rgb) / max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2);
     y = lt2_light_point(light, more, light.position.xyz, p, xi);
     vec3 to = y - p;
     if (!(dot(to, to) > 1.0e-8) || dot(flat_n, to) <= 0.0)
@@ -572,10 +578,14 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
             lt2_bake_word(alias_at + 2u * bucket + 1u);
         float chance = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         vec3 y;
-        float density;
-        vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density);
+        float density, bound;
+        vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
         float target = lt2_luminance(f), q = chance * density;
-        float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
+        // (a candidate's estimate of its lamp's light, target / density, never past the most that lamp can give a
+        // point (bound): one past it is the sampler's spike, not light (a point beside a lamp drawn by area, its
+        // 1 / d^2), which a texel's mean of hundreds keeps for good as a white speck. The light so is a hair low at
+        // worst, never bright)
+        float weight = q > 0.0 && target > 0.0 ? min(target / q, bound / chance) : 0.0;
         if (!(weight > 0.0) || isinf(weight))
             continue;
         sum += weight;
