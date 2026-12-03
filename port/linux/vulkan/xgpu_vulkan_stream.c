@@ -59,6 +59,7 @@ its swapchain.
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_contact_shadows.h"
 #include "xgpu_vulkan_effects.h"
+#include "xgpu_vulkan_lt2_effects.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
@@ -4180,6 +4181,11 @@ static void draw_input(const struct draw_input *input)
 	struct xgpu_vulkan_pipeline_description pipeline;
 	uint32_t walked;
 
+	/* (lt2's effects: an effect group's bitmap, the stage 0 of its draw,
+	which follows its LT_EFFECTS record; the draw left out for the lane's
+	debug view alone) */
+	if (xgpu_vulkan_lt2_effects_drawn(&stream.stages[0].stage))
+		return;
 	/* (the sky drawn for the light alone: into the sky's faces, nothing
 	else; with the pass off, nothing) */
 	if (sky.category == SKY_LIGHT_CATEGORY)
@@ -8299,6 +8305,13 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	stream.uniforms_dirty = 1;
 }
 
+/* lt2's effects (xgpu_vulkan_lt2_effects.c) */
+static void stream_lt_effects(void *context, const struct xgpu_stream_lt_effects *record)
+{
+	(void)context;
+	xgpu_vulkan_lt2_effects_capture(record, host_pointer(record->data));
+}
+
 static void stream_present(void *context, uint32_t back_buffer)
 {
 	(void)context;
@@ -8311,6 +8324,8 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	/* (lt2's effects: this frame's are the next one's) */
+	xgpu_vulkan_lt2_effects_frame_end();
 	material.walk_depth = 0;
 	decal_run_end();
 	world_make_some();
@@ -8641,6 +8656,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.visibility_begin = stream_visibility_begin;
 		backend.visibility_end = stream_visibility_end;
 		backend.visibility_rays = stream_visibility_rays;
+		backend.lt_effects = stream_lt_effects;
 		backend.present = stream_present;
 		backend.loading = xgpu_vulkan_loading;
 		backend.loading_owned = xgpu_vulkan_loading_owned;

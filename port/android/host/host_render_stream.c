@@ -291,6 +291,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_LT_INPUTS] = sizeof(struct xgpu_stream_lt_inputs),
 	[XGPU_STREAM_FOG] = sizeof(struct xgpu_stream_fog),
 	[XGPU_STREAM_VISIBILITY_RAYS] = sizeof(struct xgpu_stream_visibility_rays),
+	[XGPU_STREAM_LT_EFFECTS] = sizeof(struct xgpu_stream_lt_effects),
 	[XGPU_STREAM_PANINI] = sizeof(struct xgpu_stream_panini),
 	[XGPU_STREAM_WORLD_AO_WINDOW] = sizeof(struct xgpu_stream_world_ao_window),
 	[XGPU_STREAM_WORLD_AO_FIELD] = sizeof(struct xgpu_stream_world_ao_field),
@@ -1287,6 +1288,17 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			(uint64_t)rays->width * rays->height > XGPU_STREAM_VISIBILITY_RAYS_MOST)
 			return XGPU_STREAM_ERROR_ID;
 		CALL(visibility_rays, rays);
+		break;
+	}
+	case XGPU_STREAM_LT_EFFECTS:
+	{
+		const struct xgpu_stream_lt_effects *effects = (const void *)start;
+
+		if (!effects->count || effects->count > XGPU_STREAM_LT_EFFECTS_MOST ||
+			(uint64_t)effects->count * sizeof(struct xgpu_lt_effect) != effects->size ||
+			!data_inside(decoder, start, size, effects->data, effects->size))
+			return XGPU_STREAM_ERROR_BOUNDS;
+		CALL(lt_effects, effects);
 		break;
 	}
 	case XGPU_STREAM_VISIBILITY_FRAME:

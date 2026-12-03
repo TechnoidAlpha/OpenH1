@@ -1,0 +1,30 @@
+// LT2_EFFECTS_DEBUG.COMP
+//
+// lt2, lane I's view (HALO_LT2_EFFECTS_DEBUG=1, with HALO_LT2_VIEW=reflect: xgpu_vulkan_lt2_effects_debug, after lane
+// H's draw): lt2_effects_along along each pixel's own ray from the eye, up to its surface, into the reflect image, so
+// that the effects can be checked against where the game draws them. Their light as it is; what they absorb as blue
+// over black (the share they take away). Over the specular albedo's luminance, as lane H's debug views are, so the
+// compose's product with it shows the colour itself (a pixel with none shows nothing).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_effects.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    vec3 eye = pass.camera[0].xyz, p, n, shaded;
+    uint owner;
+    vec3 d = normalize(lt2_view_ray(pixel));
+    float distance = 4096.0;
+    if (lt2_surface(pixel, p, n, shaded, owner) && !lt2_first_person(owner))
+        distance = max(dot(p - eye, d), 0.0);
+    vec4 seen = lt2_effects_along(eye, d, distance);
+    vec3 shown = max(seen.rgb, vec3(0.0)) + vec3(0.0, 0.0, 0.5) * (1.0 - clamp(seen.a, 0.0, 1.0));
+    float specular = dot(lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, vec3(0.2126, 0.7152, 0.0722));
+    imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(shown / max(specular, 1.0e-3), 1.0));
+}

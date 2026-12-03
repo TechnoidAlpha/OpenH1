@@ -2131,7 +2131,70 @@ void rasterizer_transparent_geometry_group_draw(
 										!zsprite && TEST_FLAG(group->geometry_flags, _rasterizer_geometry_vr_thick_bit) ? 2 : 1);
 								}
 #endif
+								/* port: with the ray-traced lighting, lt2's effects in
+								reflections: the group's geometry in the world (its
+								view space's by the inverse above), its blend and its
+								map's addressing, sent before its draw, whose stage 0
+								is its bitmap; once a group (the pass that draws it
+								first). The renderer's alone: nothing of the game's
+								state is read but what is drawn
+								(port/linux/src/lt2_effects_capture.c) */
+								if (lt_lights_pass_on() &&
+									(pass == 0 ||
+										TEST_FLAG(shader_effect->flags,
+											_shader_effect_flags_dont_overdraw_first_person_weapon_bit)))
+								{
+									extern void halo_lt2_effects_group(void const *vertices, short vertex_type,
+										long vertex_count, short const *triangles, long triangle_count,
+										long vertices_per_primitive, short blend_function, unsigned long flags,
+										real const view_to_world[3][4], real const eye[3], real const forward[3]);
+									short peek_type = NONE;
+									long peek_vertex_count = 0;
+									long peek_triangle_count = 0;
+									void const *peek_vertices = rasterizer_dynamic_vertices_peek(
+										group->dynamic_vertex_buffer_index,
+										&peek_type,
+										&peek_vertex_count);
+									short const *peek_triangles = group->dynamic_triangle_buffer_index >= 0 ?
+										rasterizer_dynamic_triangles_peek(
+											group->dynamic_triangle_buffer_index,
+											&peek_triangle_count) :
+										NULL;
+									unsigned long lt2_flags =
+										(TEST_FLAG(group->geometry_flags, _rasterizer_geometry_lit_bit) ? 1 : 0) |
+										(TEST_FLAG(shader_effect->primary_map_flags, _shader_effect_map_u_clamp_bit) ?
+											2 : 0) |
+										(TEST_FLAG(shader_effect->primary_map_flags, _shader_effect_map_v_clamp_bit) ?
+											4 : 0) |
+										(TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) ?
+											8 : 0);
 
+									if (peek_triangles)
+									{
+										/* (the group's triangles alone, from its first) */
+										peek_triangles += 3 * group->first_triangle_index;
+										peek_triangle_count = MIN(peek_triangle_count - group->first_triangle_index,
+											group->triangle_count);
+									}
+									else
+									{
+										peek_triangle_count = group->triangle_count;
+									}
+									if (peek_vertices && group->dynamic_vertex_buffer_index != NONE)
+										halo_lt2_effects_group(
+											peek_vertices,
+											peek_type,
+											peek_vertex_count,
+											peek_triangles,
+											peek_triangle_count,
+											group->dynamic_triangle_buffer_index >= 0 ?
+												0 : -group->dynamic_triangle_buffer_index,
+											shader_effect->framebuffer_blend_function,
+											lt2_flags,
+											(real const (*)[4])vsh_constants__inverse,
+											&global_window_parameters.camera.position.x,
+											&global_window_parameters.camera.forward.i);
+								}
 							}
 							break;
 
