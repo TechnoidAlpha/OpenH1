@@ -1606,6 +1606,14 @@ static struct
 	} gpu_times[GPU_TIME_FRAMES];
 	uint32_t gpu_time_current;
 	int gpu_time_active, gpu_time_armed, gpu_time_failed;
+	/* (xgpu_vulkan_frame_end) the frame's interval ends in its first
+	present's submission, after the work it presents (present) */
+	int gpu_time_present;
+	/* (xgpu_vulkan_outside_current) the backend's work recorded so far (a
+	recording, a pass or work outside passes begun), and the count and the
+	commands of the last xgpu_vulkan_outside_begin */
+	uint64_t outside_work, outside_begun;
+	VkCommandBuffer outside_begun_commands;
 	/* the tag the interval ending next takes, and who is told each frame's
 	own time (xgpu_vulkan_gpu_time_tag) */
 	uint32_t gpu_time_tag;
@@ -2622,6 +2630,7 @@ static void recording_begin(void)
 	/* (without discards the main command buffer is recorded as drawn: its
 	timestamps written as it is, segments_play's otherwise) */
 	vk.direct_outside = 0;
+	vk.outside_work++;
 	kt_frame_begin();
 	if (!vk.deferred)
 	{
@@ -3307,6 +3316,7 @@ static void direct_outside_mark(void)
 /* the main command buffer, outside a pass */
 static VkCommandBuffer main_commands_from(const char *caller)
 {
+	vk.outside_work++;
 	recording_begin();
 	pass_end_from(caller);
 	/* (put aside only where it is a copy or an image's upload, whose images
@@ -3318,8 +3328,10 @@ static VkCommandBuffer main_commands_from(const char *caller)
 }
 
 /* A timestamp interval begins in the early buffer, before the frame's
-uploads, and ends after the main buffer's rendering and composition. The
-pair belongs to its final submission until that submission completes. */
+uploads, once the work before it is done, and ends after the work of the
+frame's first present (its last pass, encoding, frame generation and blit;
+xgpu_vulkan_frame_end). The pair belongs to its final submission until that
+submission completes. */
 void xgpu_vulkan_gpu_time_begin(void)
 {
 	if (vk.capabilities.gpu_timestamps && !vk.gpu_time_failed && !vk.gpu_time_active)
@@ -3354,31 +3366,40 @@ static void gpu_time_start(void)
 		;
 	if (index == GPU_TIME_FRAMES)
 		return;
-	/* (a timestamp is no work the main commands wait for) */
+	/* (a timestamp is no work the main commands wait for. At the bottom of
+	the pipeline: written once the work submitted before it is done, not as
+	the GPU's front end reaches it, which with frames queued one after
+	another is before the frame before has finished, its tail then counted
+	in this frame's time too) */
 	commands = early_commands_begun();
 	vkResetQueryPool(vk.device, vk.gpu_time_pool, index * 2, 2);
-	vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.gpu_time_pool, index * 2);
+	vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.gpu_time_pool, index * 2);
 	vk.gpu_times[index].used = 1;
 	vk.gpu_times[index].serial = 0;
 	vk.gpu_time_current = index;
 	vk.gpu_time_active = 1;
 }
 
-void xgpu_vulkan_gpu_time_end(void)
+/* the interval ended in commands, after the work recorded into them */
+static void gpu_time_end_into(VkCommandBuffer commands)
 {
-	VkCommandBuffer commands;
 	uint32_t index;
 
-	vk.gpu_time_armed = 0;
 	if (!vk.gpu_time_active)
 		return;
-	commands = main_commands();
 	index = vk.gpu_time_current;
 	/* Outside the multiview rendering scope: one query, not one per view. */
 	vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.gpu_time_pool, index * 2 + 1);
 	vk.gpu_times[index].serial = vk.serial;
 	vk.gpu_times[index].tag = vk.gpu_time_tag;
 	vk.gpu_time_active = 0;
+}
+
+void xgpu_vulkan_gpu_time_end(void)
+{
+	vk.gpu_time_armed = 0;
+	if (vk.gpu_time_active)
+		gpu_time_end_into(main_commands());
 }
 
 void xgpu_vulkan_gpu_time_tag(uint32_t tag, void (*listener)(uint32_t tag, uint64_t nanoseconds))
@@ -6026,6 +6047,8 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 	kt_naming(outside_kernel || vk.pass_owner);
 	commands = main_commands();
 	kt_naming(0);
+	vk.outside_begun = vk.outside_work;
+	vk.outside_begun_commands = commands;
 
 	for (index = 0; index < read_count + written_count; index++)
 	{
@@ -6045,6 +6068,17 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 	kernel launched, else by the setting that owns it) */
 	xgpu_vulkan_work_timed(commands, outside_kernel ? outside_kernel : vk.pass_owner, 0);
 	return commands;
+}
+
+int xgpu_vulkan_outside_current(VkCommandBuffer commands)
+{
+	if (!commands || !vk.recording || vk.pass_active || commands != vk.outside_begun_commands ||
+		vk.outside_work != vk.outside_begun)
+		return 0;
+	if (!vk.deferred)
+		return commands == vk.slot->main;
+	return vk.segment_open && vk.segment_count && !vk.segments[vk.segment_count - 1].pass &&
+		vk.segments[vk.segment_count - 1].commands == commands;
 }
 
 void xgpu_vulkan_outside_end(VkCommandBuffer commands)
@@ -8197,6 +8231,7 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		vk.pass_commands = vk.slot->main;
 	}
 	vk.pass_active = 1;
+	vk.outside_work++;
 	vk.pass_width = rendering.renderArea.extent.width;
 	vk.pass_height = rendering.renderArea.extent.height;
 	vk.statistics.passes++;
@@ -12371,6 +12406,11 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	transition.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL,
 		1, &transition);
+	if (vk.gpu_time_present)
+	{
+		vk.gpu_time_present = 0;
+		gpu_time_end_into(main_commands());
+	}
 	if (trace)
 		host_load_trace("vulkan.present.submit.begin", "");
 	serial = submit(acquired, vk.presentable[index]);
@@ -13149,8 +13189,10 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	/* VR arms its next interval before this frame's visibility maintenance.
 	Keep that arm for real rendering after the next runtime frame wait. */
 	vk.gpu_time_armed = 0;
-	if (vk.frame_timing)
-		xgpu_vulkan_gpu_time_end();
+	/* (the frame's GPU time to the end of its first present's submission:
+	its last pass, encoding, frame generation and blit inside it; a held or
+	repeated present's blit of the same frame not) */
+	vk.gpu_time_present = vk.frame_timing && vk.gpu_time_active;
 	draw_times_frame_end();
 	if (vk.queries && vk.queries->counter_count)
 		barrier(main_commands(), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -13181,8 +13223,19 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	if (!serial)
 	{
 		recording_begin();
+		/* (nothing presented: the interval ended in this submission) */
+		if (vk.gpu_time_present)
+			gpu_time_end_into(main_commands());
 		serial = submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
 	}
+	/* (a present that never submitted, its interval left open: given up,
+	never ended in a later frame's work) */
+	if (vk.gpu_time_present && vk.gpu_time_active)
+	{
+		vk.gpu_times[vk.gpu_time_current].used = 0;
+		vk.gpu_time_active = 0;
+	}
+	vk.gpu_time_present = 0;
 	vk.frame_ending = 0;
 	if (draw_times.pending && !draw_times.serial)
 		draw_times.serial = serial;
