@@ -1718,6 +1718,8 @@ static struct
 	struct xgpu_vulkan_image *lt_glass;
 	/* the sky map (xgpu_vulkan_lt_sky_set) */
 	struct xgpu_vulkan_image *lt_sky;
+	/* lt2's light's readers' images (xgpu_vulkan_lt2_read_set) */
+	struct xgpu_vulkan_image *lt2_read[XGPU_VULKAN_LT2_READS];
 	uint64_t occlusion_serial, occlusion_world_number;
 	/* the window's display (any thread, atomic: HDR on, its SDR white's
 	and its headroom's bits, and whether they changed since the render
@@ -8958,10 +8960,12 @@ static VkDescriptorSet input_set(void)
 	return vk.input_set;
 }
 
-/* the occlusion set's bindings (XGPU_VULKAN_SET_OCCLUSION): its twelve
-images and block, and where the device has ray queries the scene and its
-twin, every object triangle a candidate (the last two) */
-#define OCCLUSION_BINDINGS 14
+/* the occlusion set's bindings (XGPU_VULKAN_SET_OCCLUSION): its images and
+block (OCCLUSION_IMAGES: the twelve, then lt2's light's readers' images), and
+where the device has ray queries the scene and its twin, every object
+triangle a candidate (the last two) */
+#define OCCLUSION_IMAGES (12 + XGPU_VULKAN_LT2_READS)
+#define OCCLUSION_BINDINGS (OCCLUSION_IMAGES + 2)
 
 /* display.ambient_occlusion "world"'s set, as a draw that lights by the
 occlusion binds it: the last one, where it is of the same field and
@@ -8969,7 +8973,7 @@ submission, else one written now */
 static VkDescriptorSet occlusion_set(void)
 {
 	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
-	VkDescriptorImageInfo lt_table_image, lt_grid_image, lt_glass_image, lt_sky_image;
+	VkDescriptorImageInfo lt_table_image, lt_grid_image, lt_glass_image, lt_sky_image, lt2_read_images[XGPU_VULKAN_LT2_READS];
 	VkDescriptorBufferInfo block;
 	VkWriteDescriptorSet writes[OCCLUSION_BINDINGS];
 	VkWriteDescriptorSetAccelerationStructureKHR scene_write, candidates_write;
@@ -9016,6 +9020,13 @@ static VkDescriptorSet occlusion_set(void)
 	lt_grid->used = vk.serial;
 	lt_glass->used = vk.serial;
 	lt_sky->used = vk.serial;
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		struct xgpu_vulkan_image *read = vk.lt2_read[index] && vk.lt2_read[index]->sampled ? vk.lt2_read[index] :
+			vk.rt_bounce_stand_in;
+
+		read->used = vk.serial;
+	}
 	if (vk.occlusion_set && vk.occlusion_serial == vk.serial && vk.occlusion_world_number == xgpu_vulkan_world_ao_number())
 		return vk.occlusion_set;
 	vk.occlusion_set = set_allocate(vk.occlusion_layout);
@@ -9047,8 +9058,16 @@ static VkDescriptorSet occlusion_set(void)
 	lt_glass_image.imageView = lt_glass->sampled;
 	lt_sky_image = field_image;
 	lt_sky_image.imageView = lt_sky->sampled;
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		struct xgpu_vulkan_image *read = vk.lt2_read[index] && vk.lt2_read[index]->sampled ? vk.lt2_read[index] :
+			vk.rt_bounce_stand_in;
+
+		lt2_read_images[index] = field_image;
+		lt2_read_images[index].imageView = read->sampled;
+	}
 	memset(writes, 0, sizeof(writes));
-	for (index = 0; index < 12; index++)
+	for (index = 0; index < OCCLUSION_IMAGES; index++)
 	{
 		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[index].dstSet = vk.occlusion_set;
@@ -9080,23 +9099,28 @@ static VkDescriptorSet occlusion_set(void)
 	writes[10].pImageInfo = &lt_glass_image;
 	writes[11].dstBinding = XGPU_VULKAN_BINDING_LT_SKY;
 	writes[11].pImageInfo = &lt_sky_image;
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		writes[12 + index].dstBinding = XGPU_VULKAN_BINDING_LT2_READ + (uint32_t)index;
+		writes[12 + index].pImageInfo = &lt2_read_images[index];
+	}
 	if (scene)
 	{
 		memset(&scene_write, 0, sizeof(scene_write));
 		scene_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
 		scene_write.accelerationStructureCount = 1;
 		scene_write.pAccelerationStructures = &scene;
-		writes[12].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[12].pNext = &scene_write;
-		writes[12].dstSet = vk.occlusion_set;
-		writes[12].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		writes[12].descriptorCount = 1;
-		writes[12].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		writes[OCCLUSION_IMAGES].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[OCCLUSION_IMAGES].pNext = &scene_write;
+		writes[OCCLUSION_IMAGES].dstSet = vk.occlusion_set;
+		writes[OCCLUSION_IMAGES].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		writes[OCCLUSION_IMAGES].descriptorCount = 1;
+		writes[OCCLUSION_IMAGES].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 		candidates_write = scene_write;
 		candidates_write.pAccelerationStructures = &candidates;
-		writes[13] = writes[12];
-		writes[13].pNext = &candidates_write;
-		writes[13].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES;
+		writes[OCCLUSION_IMAGES + 1] = writes[OCCLUSION_IMAGES];
+		writes[OCCLUSION_IMAGES + 1].pNext = &candidates_write;
+		writes[OCCLUSION_IMAGES + 1].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES;
 	}
 	vkUpdateDescriptorSets(vk.device, scene ? OCCLUSION_BINDINGS : OCCLUSION_BINDINGS - 2, writes, 0, NULL);
 	return vk.occlusion_set;
@@ -9163,6 +9187,21 @@ void xgpu_vulkan_lt_glass_set(struct xgpu_vulkan_image *image)
 		return;
 	vk.lt_glass = image;
 	xgpu_vulkan_world_ao_touch();
+}
+
+void xgpu_vulkan_lt2_read_set(struct xgpu_vulkan_image *const images[XGPU_VULKAN_LT2_READS])
+{
+	int index, changed = 0;
+
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		struct xgpu_vulkan_image *image = images ? images[index] : NULL;
+
+		changed |= vk.lt2_read[index] != image;
+		vk.lt2_read[index] = image;
+	}
+	if (changed)
+		xgpu_vulkan_world_ao_touch();
 }
 
 void xgpu_vulkan_lt_sky_set(struct xgpu_vulkan_image *image)
@@ -15798,20 +15837,26 @@ static int layouts_make(void)
 	/* (and the sky map, the visible sky's light) */
 	textures[11] = textures[5];
 	textures[11].binding = XGPU_VULKAN_BINDING_LT_SKY;
+	/* (and lt2's light's readers' images, lt/lt2_light_read.glsl) */
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		textures[12 + index] = textures[5];
+		textures[12 + index].binding = XGPU_VULKAN_BINDING_LT2_READ + (uint32_t)index;
+	}
 	info.flags = 0;
-	info.bindingCount = 12;
+	info.bindingCount = OCCLUSION_IMAGES;
 	/* (and display.ambient_occlusion "ray_traced"'s scene, where the device
 	has ray queries) */
 	if (vk.capabilities.ray_queries)
 	{
-		textures[12].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		textures[12].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		textures[12].descriptorCount = 1;
-		textures[12].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-		textures[12].pImmutableSamplers = NULL;
+		textures[OCCLUSION_IMAGES].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		textures[OCCLUSION_IMAGES].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		textures[OCCLUSION_IMAGES].descriptorCount = 1;
+		textures[OCCLUSION_IMAGES].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		textures[OCCLUSION_IMAGES].pImmutableSamplers = NULL;
 		/* (and its twin, every object triangle a candidate) */
-		textures[13] = textures[12];
-		textures[13].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES;
+		textures[OCCLUSION_IMAGES + 1] = textures[OCCLUSION_IMAGES];
+		textures[OCCLUSION_IMAGES + 1].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES;
 		info.bindingCount = OCCLUSION_BINDINGS;
 	}
 	for (index = 0; index < (int)info.bindingCount; index++)

@@ -82,6 +82,28 @@ enum
 };
 int xgpu_vulkan_lt2_view(void);
 
+/* ---------- lt2's light as its readers read it (frame lane, lane B: lt/lt2_light_read.glsl)
+
+No light image at the output's resolution: a reader (the compose, Halo's own
+draws that read the light) reads the light at the lighting's resolution
+through lt2_light_read.glsl's lt2_light_at, the upsample at one pixel. What
+it binds, in the occlusion set (xgpu_vulkan.h's XGPU_VULKAN_BINDING_RT_BOUNCE
+and XGPU_VULKAN_BINDING_LT2_READ: the frame binds them there itself), this
+frame's: */
+struct xgpu_vulkan_lt2_light_read
+{
+	/* the light at the lighting's resolution (RT_BOUNCE): 2 W x (H + 1)
+	RGBA32F, its last row the reader's parameters */
+	struct xgpu_vulkan_image *light;
+	/* LT2_READ's, in order: the pre-pass's inputs and guides at the
+	lighting's resolution, its inputs and guides at the output's, lane H's
+	reflect image, its mirrors and lane F's suns at the output's (NULL: none,
+	the stand-in, not read) */
+	struct xgpu_vulkan_image *reads[XGPU_VULKAN_LT2_READS];
+};
+/* this frame's (0: lt2 drew no light) */
+int xgpu_vulkan_lt2_light_read(struct xgpu_vulkan_lt2_light_read *read);
+
 /* ---------- the frame (frame lane: xgpu_vulkan_lt2.c) */
 
 /* the light pass's arguments, as xgpu_vulkan_lt_draw has them; nonzero where
