@@ -119,6 +119,12 @@ level's emitters' set before it bakes without it (a level with none) */
 /* (and for its lamps to have stayed the same this long: lane D's still
 lights are found over a map's first frames) */
 #define LT2_BAKE_STEADY_SECONDS 1.0f
+/* how long a bake under way waits for a whole sky map before it bakes
+without the sky (a level whose sky is never drawn: an interior, putput's,
+ratrace's, chillout's), and baked again with it if one comes */
+#define LT2_BAKE_SKY_WAIT_SECONDS 4.0f
+/* (the key of a bake made without the sky: the one with it, so marked) */
+#define LT2_BAKE_SKYLESS 0x736b796c6573736bull
 /* the most dispatches of the bake's a frame (a list's few texels take
 many passes a frame; each dispatch a descriptor set of lt2's pool, 64 a
 frame for every lane) */
@@ -168,8 +174,13 @@ static struct
 	int have_emitters, lamps_uploaded, lamp_written;
 	uint64_t inputs;
 	float waited, steady;
-	/* the key (0: none) */
-	uint64_t key[2];
+	/* the key (0: none), and the key with the sky (the bake's without it
+	is that, LT2_BAKE_SKYLESS marked) */
+	uint64_t key[2], key_sky[2];
+	/* (baked without the sky: none whole when it waited LT2_BAKE_SKY_WAIT
+	_SECONDS; the seconds the bake under way has waited for it) */
+	int skyless;
+	float sky_waited;
 	/* the bake */
 	int state, ready, list_mode, save_pending, present;
 	/* (xgpu_vulkan_lt2_bake_serial: one more each bake made whole) */
@@ -726,6 +737,7 @@ static void lt2_bake_start(int list_mode)
 	bake.list_mode = list_mode;
 	bake.pass = bake.next = 0;
 	bake.frozen = 0;
+	bake.sky_waited = 0.0f;
 	bake.save_pending = 0;
 	if (!list_mode)
 		bake.ready = 0;
@@ -1029,10 +1041,11 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	if (bake.state == LT2_BAKE_WAITING && (bake.have_emitters || bake.waited >= LT2_BAKE_WAIT_SECONDS) &&
 		bake.steady >= LT2_BAKE_STEADY_SECONDS)
 	{
+		uint32_t settings[3];
+		int loaded;
+
 		/* (what changed before it begins is in it) */
 		bake.boxes_count = bake.boxes_all = 0;
-		uint32_t settings[3];
-
 		lt2_bake_hash_start(bake.key);
 		settings[0] = LT2_BAKE_VERSION;
 		settings[1] = bake.samples;
@@ -1042,7 +1055,19 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		lt2_bake_hash(bake.key, bake.lights, sizeof(bake.lights));
 		lt2_bake_hash(bake.key, bake.still_set, sizeof(bake.still_set));
 		lt2_bake_code(bake.key);
-		if (lt2_bake_load())
+		memcpy(bake.key_sky, bake.key, sizeof(bake.key));
+		bake.skyless = 0;
+		/* (the cache: the bake with the sky, or where there is no whole sky
+		map now, one made without it, a level whose sky is never drawn) */
+		loaded = lt2_bake_load();
+		if (!loaded && !frame->common->sky[0])
+		{
+			bake.key[0] ^= LT2_BAKE_SKYLESS;
+			loaded = bake.skyless = lt2_bake_load();
+			if (!loaded)
+				memcpy(bake.key, bake.key_sky, sizeof(bake.key));
+		}
+		if (loaded)
 		{
 			bake.state = LT2_BAKE_WHOLE;
 			bake.serial++;
@@ -1076,14 +1101,46 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 			xgpu_vulkan_lt2_bake_changed(boxes, changed);
 		if (bake.state == LT2_BAKE_STARTING)
 			lt2_bake_empty(frame);
+		/* (the sky: a bake made without it (none whole when it waited) made
+		again, all of it, once the sky map is whole) */
+		if (bake.skyless && frame->common->sky[0] &&
+			(bake.state == LT2_BAKE_BAKING || bake.state == LT2_BAKE_WHOLE) && !bake.list_mode)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the sky map whole: baked again with the sky");
+			bake.skyless = 0;
+			memcpy(bake.key, bake.key_sky, sizeof(bake.key));
+			lt2_bake_start(0);
+			lt2_bake_empty(frame);
+		}
 		if (bake.state == LT2_BAKE_BAKING)
 		{
-			if (frame->common->sky[0])
+			/* (samples only from frames whose sky map is whole (#1716); a
+			level whose sky never is, an interior's, baked without the sky
+			after LT2_BAKE_SKY_WAIT_SECONDS: its rays that leave the scene
+			read no sky (lt2_sky_made: the frame's whole bit), the light a
+			level with no visible sky has) */
+			if (frame->common->sky[0] || bake.skyless)
 				lt2_bake_slice(frame);
-			else if (!bake.said_waiting)
+			else
 			{
-				bake.said_waiting = 1;
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no samples until the sky map is whole");
+				bake.sky_waited += frame->delta > 0.0f ? frame->delta : 0.0f;
+				if (!bake.said_waiting)
+				{
+					bake.said_waiting = 1;
+					host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no samples until the sky map is whole (at most %.0f s)",
+						(double)LT2_BAKE_SKY_WAIT_SECONDS);
+				}
+				if (bake.sky_waited >= LT2_BAKE_SKY_WAIT_SECONDS && !bake.list_mode)
+				{
+					host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no whole sky map in %.0f s: baked without the sky",
+						(double)LT2_BAKE_SKY_WAIT_SECONDS);
+					bake.skyless = 1;
+					bake.key[0] = bake.key_sky[0] ^ LT2_BAKE_SKYLESS;
+					bake.key[1] = bake.key_sky[1];
+					lt2_bake_slice(frame);
+				}
+				else if (bake.sky_waited >= LT2_BAKE_SKY_WAIT_SECONDS)
+					lt2_bake_slice(frame);
 			}
 		}
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
