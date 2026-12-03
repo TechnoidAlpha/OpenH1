@@ -1,0 +1,117 @@
+# Findings for later
+
+What the lt2 lanes found in the engine, the renderer and the old light pass while building lt2 (docs/lt2.md): waste,
+or things that are wrong from first principles. None of it is fixed here; it is to be tackled after the ray-traced
+lighting lands. Each entry says where, what, why, a rough gain and how sure its finder was.
+
+## Ray tracing and the scene
+
+1. **The alpha test's cost per candidate** (lane B). `lt/e1.frag` candidate_texel, via alpha_passes; lt2's copy in
+   `lt/lt2_vis.glsl`. Every alpha-tested candidate reads 3 corner indices, 3 uvs and 3 positions, transforms them and
+   builds a cone footprint before its one textureGrad: about 20 dependent loads per candidate, on every ray that
+   crosses foliage or a grate. A per-triangle LOD constant (Akenine-Möller et al. 2021, ray cones' texel-to-area ratio)
+   gives textureLod from the barycentrics and uvs alone; opacity micromaps (`omm.comp` exists) remove most candidates.
+   Gain: large on foliage-heavy maps (a10's exterior, b30's trees). Sure: medium on the cost, high that the work is
+   redundant.
+2. **The front-face flag means different things on the structure and on objects** (lane B). `xgpu_vulkan_rt.c`
+   rt_instance_of: the structure gets CULL_DISABLE alone, objects get FLIP_FACING where rt.flip is set, so
+   rayQueryGetIntersectionFrontFaceEXT follows one convention on each. A kernel that culls or judges by facing across
+   both is wrong on one. Fixing it would let shadow and AO rays cull back faces safely. Sure: high on the
+   inconsistency, medium on whether a kernel is hurt today.
+3. **A second TLAS only to leave out the pixel's own object** (lane B). `xgpu_vulkan_rt.c`'s rt.candidates (the
+   scene's twin, every object triangle a candidate), read by `lt/e1.frag` visible_through and `lt/indirect.glsl`
+   trace. A spare mask bit for the receiver's instances (bits 6 and 7 are free), or gl_RayFlagsNoOpaqueEXT on rays
+   that start on an object, would do. Gain: one TLAS build a frame (about 0.05-0.2 ms at 1k instances) and a second
+   walk on object pixels. Sure: medium; how often the second walk runs is not measured.
+4. **The scene records written in full each build** (lane B). `xgpu_vulkan_rt.c` rt_scene_records writes all 16 words
+   of every instance's record, moved or not. Copy the unmoved ones on the GPU, or keep one copy plus a moved list.
+   Gain: small (about 64 KB uploaded a build at 1k instances). Sure: medium.
+5. **Normals by the plain matrix, not its inverse transpose** (lane B). `lt/material.glsl` hit_surface
+   (`mat3(to_world)`), and `lt/lt2_vis.glsl` lt2_vis_world. Right only while scale is uniform, which Halo's is. Gain:
+   none today. Sure: high that it is wrong in principle.
+
+## The old light pass
+
+6. **The eye's ray traced up to three times** (lane B). `lt/store.glsl` store_pixel, `lt/indirect.glsl`
+   reflection_strength (with a full material_hit for a roughness), `lt/e1.frag` guides_write. lt2's visibility image
+   replaces it; the old pass could read the same image while it stays as the reference, and a per-material roughness
+   constant would replace the material_hit. Gain: about 0.5-0.8 ms on b30. Sure: high.
+7. **pixel_angle recomputed per call** (lane B). `lt/e1.frag` pixel_angle: two lengths, camera_axis and a divide per
+   candidate inside alpha tests; a per-frame uniform. Gain: tiny. Sure: high.
+
+8. **Two rays for every reflection miss** (lane H). `lt/indirect.glsl` specular_main traces to SPECULAR_REACH (25
+   units), then a miss casts a second ray to 4096 to see whether it is open sky (sky_escaped). One ray to 4096, as
+   lt2 traces, decides both; traversal grows little with distance. Gain: a third to a half of the old pass's specular
+   ray time outdoors. Sure: high.
+
+8a. **Two shadow rays for every sun sample** (lane F). `lt/e1.frag` sun_share walks with RT_MASK_DYNAMIC, then
+   RT_MASK_STRUCTURE; one walk that classifies its candidates would halve the rays. Sure: from reading.
+8b. **RIS that doesn't scale with the lights** (lane F). `lt/e1.frag` other_light and ris: each candidate rescans the
+   cell's mask and computes light_estimate again, about 8 x N light evaluations a pixel (N up to 128). A compact list
+   a pixel, built once. Sure: from reading; the old pass only.
+
+## The renderer
+
+9. **A full-window pass for every glass draw** (lane H). `xgpu_vulkan_stream.c` glass_trace (and lt2's glass, which
+   keeps its shape): each glass draw clears the window-sized layer, draws it and runs a window-sized kernel, each with
+   full barriers. A screen rectangle per draw, or all glass layers gathered and traced in one compacted pass. Gain:
+   grows with the glass draws, several 0.1 ms on glass-heavy levels. Sure: of the structure; counts not measured.
+10. **No buffer can be freed once the GPU may read it** (lane H). `xgpu_vulkan.c` has no deferred
+    xgpu_vulkan_buffer_destroy, so a buffer that must grow (lt2's reflection list at a higher resolution) leaks the
+    old one: a few MB each time. Sure: high.
+
+10a. **Rays that leave out an object walk every triangle** (lane F). lt2's set has no scene_candidates (the old pass's
+    twin of the scene), so lt2's rays that must skip a light's owner or the receiver's own object walk with
+    gl_RayFlagsNoOpaqueEXT. Bind the twin to lt2, or (with finding 3) drop the twin and use a mask bit everywhere.
+    Sure: medium on the cost in object-heavy views.
+
+10b. **The world AO block re-uploaded whole each submission** (lane G). `xgpu_vulkan_world_ao.c`
+    xgpu_vulkan_world_ao_block: about 11.3 KB, 8 KB of it the proxies' cell masks, sent even when nothing moved. A
+    few KB a frame. Sure: high.
+10c. **No host getter for the structure's bounds or the world AO block** (lane G). `xgpu_vulkan_rt.c`,
+    `xgpu_vulkan_world_ao.c`: why lt2's probe grid follows the camera, not the level, and why its proxies are copied
+    on the GPU from the upload ring. A bounds getter allows a coarse whole-level cascade.
+10d. **The sky map's colour only at full resolution** (lane G). `lt/sky.glsl`, `xgpu_vulkan_lt_sky.c`: its pyramid is
+    luminance alone, so a wide cone's ray (a probe's, a rough reflection's) point-samples the colour and aliases on a
+    detailed sky. A small colour mip chain. Quality. Sure: medium.
+
+## lt2's own
+
+11. **Two full barriers around every lt2 dispatch** (lane H). `xgpu_vulkan_outside_begin` and `_end` drain the GPU
+    around each dispatch, even between independent ones; a dispatch's written slots allow one narrow compute barrier.
+    Most of lt2's dispatches depend on the one before, so the waste is between the independent ones: lane A's kernel
+    times show it at checkpoint 1, then the frame lane narrows them. Gain: up to 0.1-0.3 ms a frame (unmeasured).
+12. **A fresh descriptor set for every dispatch** (lane H). `xgpu_vulkan_lt2.c` lt2_set writes 4 x 80 images, 16
+    buffers and the rest each dispatch: CPU time on the render thread. One set kept per slot state, with the uniforms
+    a dynamic offset. Pools overflowing was a bug, fixed (9196dd1d8).
+13. **A whole outside section for a 16-byte clear** (lane H). `xgpu_vulkan_lt2_fill`: two full barriers for a counter;
+    clear it in the kernel before it, or ping-pong two headers. About 10 us. Sure: high.
+14. **Mirrors blurred by the upsample** (lane H). `lt/lt2_scale_up.comp` upsamples the reflections' half with the
+    diffuse light's surface filter; at scale 2 a mirror's view-dependent image smears. Trace mirror pixels at the
+    output's resolution (the FULL slots), or a narrower filter that weighs roughness. Quality; sure it shows on b30's
+    mirrors at native 4K.
+14a. **Every bound image counted as read** (lane F). `xgpu_vulkan_lt2.c` lt2_begin passes every slot to
+    xgpu_vulkan_outside_begin as read; a kernel's own reads would do. Small CPU time. Sure: medium.
+14b. **Counter resets as whole outside sections** (lane F). `xgpu_vulkan_lt2_direct.c` resets its indirect words with 3
+    fills (6 full barriers); one reset kernel, or the frame before's last kernel clearing them. A few us each.
+14c. **One indirect group a tile on x** (lane F). At 8K about 129,600 groups, past AMD's 65,535; fold the count into x
+    and y. Irrelevant at 4K. Sure: high.
+14d. **The bake without the suns' visibility** (lane G). Every reader of a bake hit (the probes' rays, the
+    reflections' hits) traces its own sun shadow ray; the still sun's visibility baked per texel makes a lookup the
+    whole still answer. About half the probe fill's rays outdoors, a ray a reflection hit. Asked of lane C.
+14e. **The clock set back by every cut** (lane G). `xgpu_vulkan_lt2.c`: fixed (it counts from lt2's first frame).
+14f. **Objects not shadowed by other objects** (lane G). The final applied the objects' proxy shadows at structure
+    pixels alone (a weapon under a Warthog fully lit). The contract now has the share at object pixels too.
+15. **Two narrow suns share one visibility in the reflections' highlight** (lane H). `lt/lt2_reflect_trace.comp`
+    reads the direct image's one a for every sun; per-sun visibility from lane F would separate them. Rare in Halo's
+    maps.
+
+## Measured by the frame lane
+
+16. **Pass times attribute a render pass to the owner current at its end** (#1717's ceiling test): the pre-pass and
+   about 3 ms of light-pass work were counted under the wrong labels. Lane A fixes it for lt2's kernel times.
+17. **The old upsampler's last fallback borrows light from another surface** (`lt/scale.frag` UP: "the nearest drawn"
+   of any owner), which leaks light across edges at thin objects. lt2's upsample never does, and counts the pixels
+   instead.
+18. **DLSS's Auto render scale applied only under Ray Reconstruction** (`d3d8_device.c` render_scale_dlss_auto): with
+    Super Resolution it drew native 4K. Fixed on rt2/lt2 for every DLSS upscale of the ray-traced view.
