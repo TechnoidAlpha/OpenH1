@@ -44,6 +44,8 @@
 #define LT2_REFLECT_DEBUG_DISTANCE 4u
 #define LT2_REFLECT_DEBUG_LIGHT 5u
 #define LT2_REFLECT_DEBUG_ALBEDO 6u
+// (the specular albedo's luminance times 10, grey, at every pixel)
+#define LT2_REFLECT_DEBUG_SPECULAR 7u
 // (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
 vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
 

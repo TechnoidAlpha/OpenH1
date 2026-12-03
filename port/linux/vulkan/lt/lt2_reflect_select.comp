@@ -26,6 +26,12 @@ bool shines(ivec2 pixel)
     bool lobe = ((lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z >> 24) & 255u) != 0u;
     vec3 specular = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
     bool strong = lt2_luminance(specular) >= uintBitsToFloat(pass.lane[LT2_LANE_REFLECT].x);
+    if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_SPECULAR)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(vec3(10.0 * lt2_luminance(specular)),
+            specular));
+        return false;
+    }
     if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_SELECT)
     {
         imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(lobe && strong ? vec3(0.0, 1.0, 0.0) :
