@@ -8,12 +8,18 @@
 //   an object's pixel:                 the probes' still light (movers' rgb) x the share other objects leave
 //                                      (movers' a) + direct
 //   else:                              direct
+// The right half: the reflection + the changing lights' highlight (lane F's LT2_IMAGE_SHINE, radiance per unit of
+// the specular pass's albedo, in the light's own colour: a departure from classic, whose pass took the light's
+// brightness alone) x lane H's ratio of the specular pass's albedo to the reflection's, which the compose multiplies
+// this half by. Where a specular pass has no reflection (LT2_SHINE_NO_REFLECTION) the compose's albedo is 0: no
+// highlight there yet (docs/lt2-findings.md).
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none)
 #define LT2_OWN vec4 preview;
 #include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -37,6 +43,19 @@ void main()
     else if (v.kind != LT2_VIS_KIND_NONE)
         diffuse += movers.rgb * movers.a;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
+    vec3 highlight = lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb;
+    if (any(greaterThan(highlight, vec3(0.0))))
+    {
+        vec3 p, n, shaded;
+        uint owner;
+        if (lt2_surface(pixel, p, n, shaded, owner))
+        {
+            vec3 ratio = lt2_shine_albedo_ratio(v, shaded,
+                normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)));
+            if (all(greaterThanEqual(ratio, vec3(0.0))))
+                shine += highlight * ratio;
+        }
+    }
     switch (pass.size.z)
     {
     case LT2_VIEW_VIS:
