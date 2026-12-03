@@ -27,11 +27,16 @@
 // under it, faded to it)
 #define LT2_AO_LEAST 0.04
 
-// each shape's light (lt2_movers_shapes.comp), two vec4s a shape after the block's words (sizeof the block / 4: its
-// size asserted by xgpu_vulkan_lt2_movers.c): the suns' light on it as its sun sees it (rgb: the first sun's colour,
-// E / pi, times the share of its disk the still world lets through to the shape), and the still light about it from
-// every side (the probes' zeroth band, E / pi)
+// each shape's record (lt2_movers_shapes.comp, once a frame), four vec4s a shape after the block's words (sizeof the
+// block / 4: its size asserted by xgpu_vulkan_lt2_movers.c), all a tile and a pixel read of it (lt2_record_*):
+//   0  its centre, its occlusion's reach (-1: no shape in the slot)
+//   1  a capsule's end a and radius; a box's half axis x (its unit axis times its half extent) and half extent z
+//   2  a capsule's end b and its bound; a box's half axis y and its bound negated (a box: the bound's sign)
+//   3  its object's owner slot, then as half floats its light: the first sun's on it (rgb: the sun's colour, E / pi,
+//      times whether the still world lets it through to the shape) and the still light about it from every side
+//      (the probes' zeroth band, E / pi)
 #define LT2_SHAPE_LIGHT_AT 4888u
+#define LT2_SHAPE_RECORD_ROWS 4u
 // the objects' diffuse albedo their bounce is sent with (one for all: a marine's, a warthog's paint)
 #define LT2_BOUNCE_ALBEDO 0.3
 
@@ -151,5 +156,71 @@ float lt2_shape_distance(Lt2Shape shape, vec3 x)
 }
 
 // the share of the cone (apex p, axis L, tangent k) the shape leaves
+
+// a record's row in the frame's records (record: its first word)
+vec4 lt2_record_row(uint record, uint row)
+{
+    uint at = record + row * 4u;
+    return uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
+}
+
+// a record's four rows from the shape and its light
+void lt2_record_make(Lt2Shape shape, vec3 sun, vec3 around, out vec4 rows[4])
+{
+    rows[0] = vec4(shape.centre, shape.reach);
+    if (shape.box)
+    {
+        rows[1] = vec4(shape.axes[0] * shape.extents.x, shape.extents.z);
+        rows[2] = vec4(shape.axes[1] * shape.extents.y, -shape.bound);
+    }
+    else
+    {
+        rows[1] = vec4(shape.a, shape.radius);
+        rows[2] = vec4(shape.b, shape.bound);
+    }
+    rows[3] = vec4(shape.owner, uintBitsToFloat(packHalf2x16(sun.rg)), uintBitsToFloat(packHalf2x16(vec2(sun.b,
+        around.r))), uintBitsToFloat(packHalf2x16(around.gb)));
+}
+
+// a record's shape (rows 0 to 2; its owner from row 3)
+Lt2Shape lt2_record_shape(vec4 r0, vec4 r1, vec4 r2, float owner)
+{
+    Lt2Shape shape;
+    shape.centre = r0.xyz;
+    shape.reach = r0.w;
+    shape.box = r2.w < 0.0;
+    shape.bound = abs(r2.w);
+    shape.owner = owner;
+    if (shape.box)
+    {
+        float x = length(r1.xyz), y = length(r2.xyz);
+        shape.axes[0] = r1.xyz / x;
+        shape.axes[1] = r2.xyz / y;
+        shape.axes[2] = cross(shape.axes[0], shape.axes[1]);
+        shape.extents = vec3(x, y, r1.w);
+        shape.a = shape.b = r0.xyz;
+        shape.radius = 0.0;
+    }
+    else
+    {
+        shape.a = r1.xyz;
+        shape.radius = r1.w;
+        shape.b = r2.xyz;
+        shape.axes = mat3(1.0);
+        shape.extents = vec3(0.0);
+    }
+    return shape;
+}
+
+// a record's light: the sun's on it (rgb), the light about it from every side
+void lt2_record_light(vec4 r3, out vec3 sun, out vec3 around)
+{
+    vec2 rg = unpackHalf2x16(floatBitsToUint(r3.y)), ba = unpackHalf2x16(floatBitsToUint(r3.z));
+    vec2 gb = unpackHalf2x16(floatBitsToUint(r3.w));
+    sun = vec3(rg, ba.x);
+    around = vec3(ba.y, gb);
+}
 
 #endif

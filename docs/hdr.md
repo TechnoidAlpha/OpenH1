@@ -257,17 +257,46 @@ headroom over paper white; 1 on an SDR display):
   lighting's tone map. While `display.ray_traced_lighting`'s pass is on, the
   frame is drawn in HDR even with `display.hdr` off or on an SDR display, so
   that the pass's physical light past white is kept, and the view takes this
-  mode in place of Faithful or Punchy. *L* is shown at the reference
-  viewing's exposure, 1: Halo's light is display-referred, and its player is
-  adapted to the TV in a dim surround (ITU-R BT.1886 / BT.2035), so the
-  pass's 1 is the display's reference white, with no scene metering, eye
-  adaptation or contrast curve. Each channel then goes under Punchy's shoulder (knee
-  min(1, 0.75 *P*)). On SDR, white from 0.75 up rolls off (white itself ends
-  at 0.875), so the flashlight's pool, an explosion and the sun on the sand
-  keep their detail. On HDR, everything under paper white stays as it is,
-  and the highlights reach toward the peak. The HUD is drawn after it, so
-  only the view is tone mapped. Why the exposure is the standard's is in
-  `xgpu_hdr.h` (`XGPU_HDR_MODE_CAMERA`).
+  mode in place of Faithful or Punchy. Halo's light is display-referred, and
+  its player is adapted to the TV in a dim surround (ITU-R BT.1886 /
+  BT.2035), so the pass's 1 is the display's reference white and a sunlit
+  outdoor frame, like those the levels were made for, is shown at exposure 1.
+  The light is then tone mapped by a published operator (Khronos PBR Neutral
+  on SDR, Gran Turismo 7's toward the peak on HDR: `xgpu_hdr.c`'s
+  `hdr_camera`). The HUD is drawn after it, so only the view is tone mapped.
+- **The camera's exposure** (`display.rt_auto_exposure`, on by default): the
+  pass's light is physical where the classic picture's was painted, so a
+  room the sun reaches only by bounces is darker than its lightmap made it.
+  The GPU meters each view before its tone map (`xgpu_vulkan_exposure.c`,
+  `lt/lt2_exposure_meter.comp`, `lt2_exposure_adapt.comp`; nothing read
+  back): each 4th pixel each way, its Rec. 709 luminance's log2 into 64
+  bins from 2^-14 to 2^7, the centre counted twice the edges, the sky's
+  pixels (where the material pass drew no surface, as the compose tells
+  them, else, in lt2's frames, where the depth is the far plane's: Halo's sky is art at a fixed brightness, and the eye adapts to the
+  surfaces it looks at) not at all; the frame's
+  light is the mean log2 of the surfaces' pixels between the 50th and 95th
+  percentiles, so the sun's glints and the black corners do not swing it.
+  A frame of under 5% surfaces (looking at the sky) keeps the exposure it
+  had. The stops asked for, d from that light to the key (0.036, log2 -4.8), are
+  0.65 (d - 0.5 tanh(d / 0.5)): a smooth dead zone of about half a stop
+  about the key, flat there (frames near daylight stay exactly classic: a
+  quarter stop off moves 0.012 stops), the 0.65 slope beyond it (three stops
+  under the key, 1.6 up), from -1 to +2 stops: partial adaptation, so a dark
+  corridor is lifted but stays darker than a bright beach and the levels'
+  moods are kept; more room up than down because the pass's interiors are
+  darker than the classic picture's, its bright frames not much brighter. 0.036 is the key: the
+  light the meter finds in b30's outdoor frames, which show at exposure 1
+  (measured, log2 -4.4 to -5.9 over them; their pictures agree; lane C's
+  structure's mean light, 0.12 with its shade, times the albedo, about 0.3). The shown
+  exposure's log2 follows the asked for's as exp(-t / tau), by the clock (the
+  frame and tick rates do not change it): tau 0.4 s where it falls (into the
+  light) and 1.5 s where it rises (into the dark), as eyes adapt. A view's
+  first frame, one after a pause of more than 0.25 s and one after a cut
+  (`xgpu_vulkan_exposure_cut`) are shown at once at what they ask for. The
+  exposure multiplies the light in `hdr_camera`, before the operator; the
+  upscalers run before the tone map, at exposure 1. Off, the exposure is 1.
+  The numbers, and why, are `xgpu_hdr.h`'s (`XGPU_HDR_CAMERA_KEY`). Metal has
+  no ray-traced lighting, so never this mode: its tone map is unchanged.
 
 The encoding, as the frame is presented (after the HUD), makes it linear,
 at most *P*, times paper white, in the display's encoding:

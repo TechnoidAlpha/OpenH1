@@ -1728,6 +1728,9 @@ static struct
 	encode. */
 	uint32_t window_hdr, window_sdr_white, window_headroom, window_hdr_changed;
 	int hdr_active, hdr_mode, hdr_paper_white_nits, hdr_paper_white, hdr_ui_nits;
+	/* (the camera's) display.rt_auto_exposure, as the front end sends it
+	(XGPU_HDR_MODE_AUTO_EXPOSURE) or HALO_RT_AUTO_EXPOSURE says */
+	int hdr_auto_exposure;
 	unsigned int surface_hdr;
 	int hdr_output;
 	int display_hdr_told, display_window_told;
@@ -11443,6 +11446,18 @@ static void hdr_metadata_set(int made);
 
 void xgpu_vulkan_hdr_state(int active, int mode, int paper_white_nits, int paper_white, int ui_nits)
 {
+	static int forced = -2;
+
+	/* (HALO_RT_AUTO_EXPOSURE=0 or 1, for an A/B: the setting's value
+	whatever the front end sends, a recording's too) */
+	if (forced == -2)
+	{
+		const char *given = getenv("HALO_RT_AUTO_EXPOSURE");
+
+		forced = given && *given ? atoi(given) != 0 : -1;
+	}
+	vk.hdr_auto_exposure = forced >= 0 ? forced : (mode & XGPU_HDR_MODE_AUTO_EXPOSURE) != 0;
+	mode &= ~XGPU_HDR_MODE_AUTO_EXPOSURE;
 	vk.hdr_active = active != 0;
 	vk.hdr_mode = mode == XGPU_HDR_MODE_PUNCHY || mode == XGPU_HDR_MODE_CAMERA ? mode : XGPU_HDR_MODE_FAITHFUL;
 	vk.hdr_paper_white_nits = paper_white_nits > 0 ? paper_white_nits : 0;
@@ -11512,6 +11527,7 @@ void xgpu_vulkan_hdr_frame(struct xgpu_hdr_frame *frame)
 
 	memset(frame, 0, sizeof(*frame));
 	frame->mode = vk.hdr_mode;
+	frame->auto_exposure = vk.hdr_mode == XGPU_HDR_MODE_CAMERA && vk.hdr_auto_exposure;
 	frame->output = XGPU_HDR_OUTPUT_SDR;
 	frame->paper_white = 1.0f;
 	frame->peak = 1.0f;
@@ -16345,7 +16361,10 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	/* (past its end, the constants' range's tail: a range of 192 registers
 	at the ring's end is read through the descriptor's 384: draw_set_make) */
 	if (!buffer_make(RING_SIZE + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+		/* (display.rt_auto_exposure's exposure, copied by the GPU into the
+		tone map's uniforms: xgpu_vulkan_exposure.c) */
+		VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
 		(void **)&vk.ring_mapped))
 		return 0;
 	memset(&queries, 0, sizeof(queries));

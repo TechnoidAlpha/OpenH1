@@ -2363,3 +2363,11 @@ int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4])
 	fog[3][0] = indirect.fog_dominant;
 	return fog[1][2] > 0.0f || fog[2][1] > 0.0f;
 }
+
+/* the fog screen's depth ramp now (xgpu_vulkan_lt_fog_screen_ramp's: near,
+far, the near density over the far, the colour; all zero none), for lt2's
+lane V */
+void xgpu_vulkan_lt_fog_screen_now(float ramp[4])
+{
+	memcpy(ramp, indirect.fog_screen, sizeof(indirect.fog_screen));
+}

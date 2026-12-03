@@ -384,9 +384,6 @@ layout(set = 1, binding = 3) uniform usampler2D guides;
 layout(set = 1, binding = 4) uniform sampler2D light_table;
 layout(set = 1, binding = 5) uniform sampler2D reservoirs;
 layout(set = 3, binding = 8) uniform accelerationStructureEXT scene;
-// (its twin, every object triangle a candidate: walked again where a hit was an object left out; xgpu_vulkan_rt.c's
-// rt.candidates)
-layout(set = 3, binding = 15) uniform accelerationStructureEXT scene_candidates;
 layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
@@ -639,9 +636,10 @@ bool candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool test, bool tint, flo
 // clear alone (visible_from's), the transparent surfaces' light not read
 // The objects' opaque geometry stops a ray in the hardware, as the structure's does (xgpu_vulkan_rt.c's
 // rt_instance_of), so the objects left out are left out after the walk: where the hit it ends on is one of theirs,
-// the walk is made again in the scene's twin, whose object triangles are every one a candidate (scene_candidates), each
-// left out or taken as it comes, which is what the walk was before. The first walk is exact where it ends on nothing (it met no opaque
-// surface, so no candidate was skipped but those left out) or on a surface taken (any blocks it).
+// the walk is made again with every triangle a candidate (gl_RayFlagsNoOpaqueEXT: the one scene, no twin of it), each
+// left out or taken as it comes (the structure's opaque ones taken at once). The first walk is exact where it ends on
+// nothing (it met no opaque surface, so no candidate was skipped but those left out) or on a surface taken (any blocks
+// it).
 float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
     bool tint, out vec3 through)
 {
@@ -654,7 +652,8 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
         RAY_WALK(q, if (walk == 0u)
             rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
         else
-            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
+            rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT, mask, origin, 0.0,
+                d, t_max))
         {
             int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
             bool taken = candidate == 0 ||

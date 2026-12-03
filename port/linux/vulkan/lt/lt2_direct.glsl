@@ -20,11 +20,16 @@
 // ---------- the layout (xgpu_vulkan_lt2_direct.c's, which must agree)
 
 #define LT2_TILE 16
-// the lights a tile keeps (its record's room); a pixel traces the first LT2_DIRECT_CAP of them that light it, one
-// ray each, and past that one more, drawn from the rest by its light
+// the lights a tile keeps (its record's room: the heat map's count; the pixels read their own cells' lists)
 #define LT2_TILE_MOST 63u
 #define LT2_TILE_WORDS 64u
+// the heat map's scale (its yellow)
 #define LT2_DIRECT_CAP 6
+// a changing light's ray at a pixel: none below LOW of the pixel's strongest light's unshadowed light, its own ray
+// wholly from HIGH, a smooth blend between (lt2_direct.comp); at most this many rays a pixel
+#define LT2_DIRECT_TRACE_LOW 0.1
+#define LT2_DIRECT_TRACE_HIGH 0.3
+#define LT2_DIRECT_TRACED_MOST 8
 // a tile's candidates before they are merged and culled; the distinct cluster lists a tile merges
 #define LT2_TILE_CANDIDATES 256u
 #define LT2_TILE_RANGES 16u
@@ -177,10 +182,13 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 
 // the light the segment from origin along the unit d for t_max lets through: 0 where something blocks it, else the
 // product of the transparent surfaces' tints. skip: up to three instances (their custom index) that do not block it
-// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). lt2 has no candidates' twin of
-// the scene (lt/e1.frag's scene_candidates), so a ray that leaves an instance out is walked with every triangle a
-// candidate (gl_RayFlagsNoOpaqueEXT), each opaque one taken unless it is left out; a ray that leaves none out keeps the
-// hardware's opaque path. The first surface taken ends the walk
+// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). One scene, its
+// opaque triangles opaque (xgpu_vulkan_rt.c: no candidates' twin): the walk keeps the hardware's opaque path, the
+// left-out instances' alpha-tested and transparent candidates passed over; it is exact where it ends on nothing or on
+// a surface taken. Only where the surface it ended on is a left-out instance's (an opaque triangle the hardware took
+// unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
+// (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
+// taken ends a walk
 vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
 {
     vec3 through = vec3(1.0);
@@ -189,21 +197,28 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
     bool skips = any(notEqual(skip, uvec3(0u)));
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
-        (skips ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-        if (candidate != 0u && any(equal(uvec3(candidate), skip)))
-            continue;
-        vec3 let_through;
-        if (lt2_candidate_taken(q, d, wide, let_through))
-            rayQueryConfirmIntersectionEXT(q);
-        else
-            through *= let_through;
+        through = vec3(1.0);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+        {
+            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+            if (candidate != 0u && any(equal(uvec3(candidate), skip)))
+                continue;
+            vec3 let_through;
+            if (lt2_candidate_taken(q, d, wide, let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                through *= let_through;
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return through;
+        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+            return vec3(0.0);
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec3(0.0);
-    return through;
+    return vec3(0.0);
 }
 
 // whether the first-person weapon and hands leave the segment from their point start toward end clear (their own
@@ -311,9 +326,39 @@ vec2 lt2_sun_pattern(ivec2 pixel, int k)
     return vec2((float(i) + 0.5) / n, float(bitfieldReverse(i)) * 2.3283064365386963e-10);
 }
 
+// the wide suns' highlight (the shine's units: the sun's power x the cosine at its axis x the share of its disk the
+// pixel's rays found clear (its visibility here, no ray of its own) x the GGX lobe toward its axis, the lobe widened
+// by half its angular diameter as lane H's narrow suns' is). Lane H's reflections give the narrow suns' highlight
+// (lt2_reflect.glsl's LT2_SUN_SHINE_WIDEST, its first LT2_SUNS_MOST suns); a wider sun's (b30's 50 degree fill) is
+// nobody else's: H's misses read the sky map, the sky as the game draws it (its art), not the energy of the level's
+// sky-light tags, whose power the fill sun carries (lt_light_colour.h), so this is no double count of H's misses.
+// (the split: lt2_common.glsl's, shared with lt2_reflect.glsl)
+#define LT2_SHINE_H_SUN_WIDEST LT2_SUN_SHINE_NARROWEST_SPLIT
+// (the lobe: the highlight's section below)
+float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha);
+#define LT2_SHINE_H_SUNS LT2_SUN_SHINE_SUNS
+
+bool lt2_shine_wide_sun(int index, Lt2Light sun)
+{
+    return index >= LT2_SHINE_H_SUNS || sun.extent.x >= LT2_SHINE_H_SUN_WIDEST;
+}
+
+// whether the frame has a sun whose highlight is lt2_suns_shine's
+bool lt2_shine_wide_suns_any()
+{
+    int suns = lt2_sun_count();
+    for (int s = 0; s < suns; s++)
+    {
+        Lt2Light sun = lt2_sun(s);
+        if (lt2_luminance(sun.colour.rgb) > 0.0 && sun.extent.x <= LT2_SUN_DOME_DIAMETER && lt2_shine_wide_sun(s, sun))
+            return true;
+    }
+    return false;
+}
+
 // the suns' direct light at the receiver (each its unblocked irradiance, power x the shaded cosine at its axis, by the
 // share of its disk the rays find clear: lt/e1.frag's sun_real), and their visibility (a), weighed by their light
-vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
+vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine)
 {
     vec3 light = vec3(0.0);
     float seen_sum = 0.0, weight = 0.0;
@@ -349,9 +394,20 @@ vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
             seen /= float(LT2_SUN_FILL_RAYS);
         }
         light += sun.colour.rgb * seen * axis;
+        // (its highlight where lane H's sun shine has none: lt2_shine_wide_sun)
+        if (alpha > 0.0 && lt2_shine_wide_sun(s, sun) && dot(normal, f) > 0.0)
+            shine += sun.colour.rgb * seen * (max(dot(normal, f), 0.0) *
+                lt2_shine_lobe(normal, v, f, min(alpha + 0.5 * max(sun.extent.x, 0.0), 1.0)));
         seen_sum += power * dot(seen, vec3(1.0 / 3.0));
     }
     return vec4(light, weight > 0.0 ? seen_sum / weight : 1.0);
+}
+
+// the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image)
+vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
+{
+    vec3 shine = vec3(0.0);
+    return lt2_suns_shine(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine);
 }
 
 // the lane's row of the uniforms (xgpu_vulkan_lt2_direct.c's): x 1 where the suns are traced at the output's
@@ -398,6 +454,22 @@ vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to,
     return lt2_light_unshadowed(light, more, to, r.p, r.n, r.shaded);
 }
 
+// whether a light's record alone shows it gives the receiver none, before the rest of its row is read (lt2_light_at
+// would give exactly 0: past its range, behind the receiver's geometric normal, behind a spot's or panel's face, a
+// sun's row). Not at the weapon's pixels, where the view's flashlight's middle is another point (lt2_light_centre)
+bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
+{
+    int shape = int(light.axis.w + 0.5);
+    if (shape == LT2_LIGHT_SUN)
+        return true;
+    if (r.weapon)
+        return false;
+    vec3 to = light.position.xyz - r.p;
+    float d2 = dot(to, to);
+    return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) || dot(r.n, to) <= 0.0 ||
+        ((shape == LT2_LIGHT_SPOT || shape == LT2_LIGHT_PANEL) && dot(light.axis.xyz, to) >= 0.0);
+}
+
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
     return lt2_receiver_through(r, to, short_by, LT2_MASK_SHADOW,
@@ -440,6 +512,9 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 #define LT2_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define LT2_EVAL_DYNAMIC_MIRROR (1u << 21)
 
+// (lane I's material table: a shader's curated roughness over the derived one)
+#include "lt2_material.glsl"
+
 // the pixel's highlight lobe: its alpha (0 none: no highlight there), and the normal and view it is taken about.
 // The roughness is the pixel's material's (the vis's triangle's environment record: lt/material.glsl's
 // environment_roughness), not the guides': the guides carry a roughness only where a material has an ORM map (255
@@ -447,7 +522,9 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 // exponent 8 (32 extra shiny) as GGX's alpha, widened by its bump map's variance within the pixel (the guides' low
 // byte, Toksvig's) and by how much the shaded normal turns to the next pixels (specular antialiasing, Kaplanyan et
 // al., as lane H's reflections). None elsewhere: classic draws the dynamic lights' specular pass on environment
-// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe)
+// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe). The
+// material table's roughness for the shader in the place of classic's exponent's where it sets one (lt2_material.glsl),
+// widened as that is
 float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
 {
     v = normalize(pass.camera[0].xyz - r.p);
@@ -460,7 +537,8 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     if (table.words[record + 1u] == 0u)
         return 0.0;
     uint word = table.words[table.words[record + 2u] + (seen.triangle >> 1)];
-    uint at = LT2_HIT_EVALS + ((word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu) * 32u;
+    uint material = (word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu;
+    uint at = LT2_HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_DYNAMIC_MIRROR) != 0u ||
         !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
@@ -471,6 +549,7 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     float variance = (bits & LT2_EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
     // (lt/material.glsl's roughness_of: the linear roughness, alpha its square)
     float roughness = clamp(sqrt(sqrt(phong * phong + 2.0 * variance)), 0.0, 1.0);
+    roughness = clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
     float alpha2 = roughness * roughness * roughness * roughness;
     ivec2 last = pass.rectangle.zw - 1;
     vec3 nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(1, 0), last)).x));
@@ -489,6 +568,11 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
 // their misses the sky map), so a lobe of it here would count it twice; a still lamp is a point no reflection ray
 // meets. 0 where the bake holds no lamp's light at the pixel (lane G: outdoors the direction is about 0, there being
 // no lamps)
+// (the lane's own slot it goes to, apart from the rest of the shine, so that the final can take the objects' shadows on
+// the still light (lane G's movers' a) off it as it does off the still light: RGBA16F at the lighting's size, rgb the
+// still lamps' highlight in LT2_IMAGE_SHINE's units, a 1; zeros where none)
+#define LT2_IMAGE_DIRECT_STILL_SHINE (LT2_IMAGE_OWN_DIRECT + 1)
+
 bool lt2_still_lamps_at(ivec2 pixel, out vec3 lamps, out vec3 d)
 {
     vec4 direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
