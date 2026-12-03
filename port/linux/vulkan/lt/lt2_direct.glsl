@@ -30,6 +30,18 @@
 #define LT2_DONT_UNROLL
 #endif
 
+// ---------- the leaves (lane G's foliage: XGPU_WORLD_AO_INPUT_CARDS, the inputs' word y)
+//
+// A leaf card lit from behind lets a share of the light through to the side the eye sees, as lane G's movers let the
+// still light through (lt/lt2_movers_main.glsl's LT2_FOLIAGE_TRANSMISSION, the same share: one constant both lanes
+// must keep alike until it is in lt2_common.glsl).
+#ifndef LT2_INPUT_CARDS
+#define LT2_INPUT_CARDS 0x800u
+#endif
+#ifndef LT2_FOLIAGE_TRANSMISSION
+#define LT2_FOLIAGE_TRANSMISSION 0.7
+#endif
+
 // ---------- the layout (xgpu_vulkan_lt2_direct.c's, which must agree)
 
 #define LT2_TILE 16
@@ -326,6 +338,8 @@ struct Lt2Receiver
     // shadows the eye; a wall the gun clips into does not darken it), and the weapon and hands shadow it from its own
     // point (lt/e1.frag's from_eye, weapon_here)
     bool weapon;
+    // a leaf card's pixel (the pre-pass's inputs' XGPU_WORLD_AO_INPUT_CARDS): its far side's sun let through
+    bool card;
 #ifndef LT_RQ_PROCEED_FIRST
     // (kept, the plain form's: NVIDIA's; the RADV form makes them where used, fewer registers across the walks)
     vec3 origin, weapon_start;
@@ -372,6 +386,7 @@ void lt2_receiver_origins(inout Lt2Receiver r)
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
 {
     bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
+    r.card = (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_CARDS) != 0u;
     lt2_receiver_origins(r);
     return present;
 }
@@ -386,6 +401,7 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
     if (dot(r.shaded, r.shaded) < 0.5 || dot(r.shaded, r.n) < 0.0)
         r.shaded = r.n;
     r.owner = words.w;
+    r.card = (words.y & LT2_INPUT_CARDS) != 0u;
     vec2 low = vec2(corners.xy), size = vec2(corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     float t = lt2_first_person(r.owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
@@ -633,6 +649,21 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         float half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
         float axis = max(dot(r.shaded, f), 0.0);
         weight += power;
+        // (a leaf card backlit, its whole disk behind the side the eye sees: the sun let through it, one ray from its
+        // far side; then no other light of this sun)
+        if (r.card && !r.weapon)
+        {
+            vec3 toward = dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
+            if (dot(toward, f) <= -half_sin)
+            {
+                vec3 shaded = dot(r.shaded, toward) < 0.0 ? -r.shaded : r.shaded;
+                float through = max(dot(-shaded, f), 0.0);
+                if (through > 0.0)
+                    light += LT2_FOLIAGE_TRANSMISSION * sun.colour.rgb * through *
+                        lt2_through(lt2_offset_ray(r.p, -toward), f, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                continue;
+            }
+        }
         // (none of its disk above the surface's horizon)
         if (dot(r.n, f) <= -half_sin)
             continue;
