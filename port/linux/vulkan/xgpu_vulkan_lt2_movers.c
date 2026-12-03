@@ -151,6 +151,12 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 	row[0] = (uint32_t)movers.live;
 	row[1] = movers.grid.generation;
 	row[2] = (uint32_t)movers.debug;
+	{
+		/* (HALO_LT2_MOVERS_SKIP, for measuring: 1 no shapes, 2 no probes read) */
+		const char *skip = getenv("HALO_LT2_MOVERS_SKIP");
+
+		row[3] = skip ? (uint32_t)atoi(skip) : 0u;
+	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PROBES, movers.probes);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS, movers.proxies);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 1, movers.state);

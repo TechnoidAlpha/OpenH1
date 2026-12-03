@@ -256,7 +256,7 @@ void main()
             direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
         else if (kind == LT2_VIS_KIND_STILL || kind == LT2_VIS_KIND_MOVING || kind == LT2_VIS_KIND_FIRST_PERSON)
         {
-            has_light = lt2_probe_harmonics(p, shaded, harmonics);
+            has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics(p, shaded, harmonics);
             if (has_light && kind != LT2_VIS_KIND_FIRST_PERSON)
                 direction = lt2_harmonics_direction(harmonics);
             // (the pre-pass's owner slot plus 2 in the low byte of its second word: xgpu.h's
@@ -266,7 +266,8 @@ void main()
     }
     // (the block's counts are floats: d3d8_device.c's halo_world_ao_window)
     uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
-    bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u;
+    bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u &&
+        (pass.lane[LT2_LANE_MOVERS].w & 1u) == 0u;
     bool directed = shadowed && direction.w > 0.0 && dot(direction.xyz, direction.xyz) > 0.25;
     if (shadowed)
         for (int axis = 0; axis < 3; axis++)
