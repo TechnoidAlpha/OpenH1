@@ -634,7 +634,10 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	world_ao.fade = 0.0f;
 	if (!world_ao_test_window(camera_position))
 	{
-		if (mode & WORLD_AO_PROXIES)
+		/* (and with the ray-traced lighting on, whose mode here is 0: the new
+		lighting pipeline's objects' shadows on the still light read the
+		window's shapes, xgpu_vulkan_lt2_movers.c) */
+		if ((mode & WORLD_AO_PROXIES) || lt_lights_pass_on())
 			world_ao.count = world_proxies_window(camera_position, world_ao.proxies, world_ao.owners,
 				WORLD_PROXY_MAXIMUM_PER_WINDOW, &world_ao.dynamic_count);
 		/* (world_sdf_current's header is its volume's first member: the
