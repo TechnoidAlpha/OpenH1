@@ -69,7 +69,10 @@ vec3 lt2_effects_vector(uint quad, uint k)
         lt2_effects_word(quad, k + 2u)));
 }
 
-// the eye the effects were drawn for (the lane's row: x the count, yzw the eye)
+// the lane's row: x the count (and LT2_EFFECTS_INSTANCED: each quad an instance of a unit box, its index the
+// instance's own), yzw the eye the effects were drawn for
+#define LT2_EFFECTS_COUNT 0x7FFFFFFFu
+#define LT2_EFFECTS_INSTANCED 0x80000000u
 vec3 lt2_effects_eye()
 {
     return uintBitsToFloat(pass.lane[LT2_LANE_EFFECTS].yzw);
@@ -211,11 +214,11 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
     return met;
 }
 
-// (pass.lane[LT2_LANE_EFFECTS].x: the effects in the structure this frame, 0 none)
 vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
 {
-    if (pass.lane[LT2_LANE_EFFECTS].x == 0u || !(distance > 0.0))
+    if ((pass.lane[LT2_LANE_EFFECTS].x & LT2_EFFECTS_COUNT) == 0u || !(distance > 0.0))
         return vec4(0.0, 0.0, 0.0, 1.0);
+    bool instanced = (pass.lane[LT2_LANE_EFFECTS].x & LT2_EFFECTS_INSTANCED) != 0u;
 
     // the nearest layers in order (t; the layer's rgb and a as halves, a past 2 a lit one's), empty at an infinite t
     float kept_t[LT2_EFFECTS_KEPT];
@@ -238,8 +241,9 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
             continue;
         float t;
         vec4 layer;
-        if (!lt2_effects_hit(uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)), origin, direction, 0.0,
-            distance, t, layer))
+        uint quad = uint(instanced ? rayQueryGetIntersectionInstanceCustomIndexEXT(q, false) :
+            rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        if (!lt2_effects_hit(quad, origin, direction, 0.0, distance, t, layer))
             continue;
         // (into the kept ones in order, the farthest of them out; constant indices, so the arrays stay in registers)
         uvec2 item = uvec2(packHalf2x16(layer.rg), packHalf2x16(layer.ba));

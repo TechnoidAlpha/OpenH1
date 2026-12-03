@@ -130,6 +130,12 @@ static struct
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memory;
 	struct effects_slot slots[EFFECTS_SLOTS];
+	/* (HALO_LT2_EFFECTS_INSTANCED=1) each quad an instance of one unit box
+	(its own structure, built once), the frame's build a top level alone */
+	int instanced, unit_built;
+	struct effects_buffer unit_storage, unit_scratch, unit_inputs;
+	VkAccelerationStructureKHR unit;
+	VkDeviceAddress unit_address;
 	PFN_vkCreateBuffer create_buffer;
 	PFN_vkDestroyBuffer destroy_buffer;
 	PFN_vkGetBufferMemoryRequirements requirements;
@@ -384,7 +390,8 @@ static int effects_make(void)
 	struct xgpu_vulkan_fsr_device device;
 	VkAccelerationStructureGeometryKHR geometry;
 	VkAccelerationStructureBuildGeometryInfoKHR info;
-	VkAccelerationStructureBuildSizesInfoKHR bottom_sizes, top_sizes;
+	VkAccelerationStructureBuildSizesInfoKHR bottom_sizes, top_sizes, unit_sizes;
+	VkDeviceSize scratch_bytes;
 	VkAccelerationStructureDeviceAddressInfoKHR address;
 	uint32_t most = EFFECTS_MOST, one = 1;
 	int k;
@@ -427,7 +434,37 @@ static int effects_make(void)
 	effects_build_info(&info, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &geometry);
 	memset(&top_sizes, 0, sizeof(top_sizes));
 	top_sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-	effects.build_sizes(effects.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &one, &top_sizes);
+	effects.instanced = getenv("HALO_LT2_EFFECTS_INSTANCED") && atoi(getenv("HALO_LT2_EFFECTS_INSTANCED")) > 0;
+	effects.build_sizes(effects.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info,
+		effects.instanced ? &most : &one, &top_sizes);
+	effects_bottom_geometry(&geometry, 0);
+	effects_build_info(&info, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &geometry);
+	memset(&unit_sizes, 0, sizeof(unit_sizes));
+	unit_sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+	effects.build_sizes(effects.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &one, &unit_sizes);
+	scratch_bytes = bottom_sizes.buildScratchSize > top_sizes.buildScratchSize ? bottom_sizes.buildScratchSize :
+		top_sizes.buildScratchSize;
+	if (effects.instanced)
+	{
+		VkAabbPositionsKHR *box;
+
+		effects.unit = effects_structure_make(&effects.unit_storage, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+			unit_sizes.accelerationStructureSize);
+		if (!effects.unit || !effects_buffer_make(unit_sizes.buildScratchSize + EFFECTS_SCRATCH_ALIGNMENT,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &effects.unit_scratch) ||
+			!effects_buffer_make(sizeof(VkAabbPositionsKHR),
+				VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &effects.unit_inputs))
+			return 0;
+		box = effects.unit_inputs.mapped;
+		box->minX = box->minY = box->minZ = -1.0f;
+		box->maxX = box->maxY = box->maxZ = 1.0f;
+		memset(&address, 0, sizeof(address));
+		address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+		address.accelerationStructure = effects.unit;
+		effects.unit_address = effects.structure_address(effects.device, &address);
+		if (!effects.unit_address)
+			return 0;
+	}
 
 	for (k = 0; k < EFFECTS_SLOTS; k++)
 	{
@@ -438,10 +475,9 @@ static int effects_make(void)
 		slot->top = effects_structure_make(&slot->top_storage, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
 			top_sizes.accelerationStructureSize);
 		if (!slot->bottom || !slot->top ||
-			!effects_buffer_make((bottom_sizes.buildScratchSize > top_sizes.buildScratchSize ?
-				bottom_sizes.buildScratchSize : top_sizes.buildScratchSize) + EFFECTS_SCRATCH_ALIGNMENT,
-				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &slot->scratch) ||
-			!effects_buffer_make(EFFECTS_MOST * sizeof(VkAabbPositionsKHR) + 64u,
+			!effects_buffer_make(scratch_bytes + EFFECTS_SCRATCH_ALIGNMENT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
+				&slot->scratch) ||
+			!effects_buffer_make(EFFECTS_MOST * (sizeof(VkAabbPositionsKHR) + sizeof(VkAccelerationStructureInstanceKHR)),
 				VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &slot->inputs))
 			return 0;
 		memset(&address, 0, sizeof(address));
@@ -553,15 +589,18 @@ static void effects_build(const struct effects_set *set, struct effects_slot *sl
 	VkCommandBuffer commands;
 	uint32_t index;
 
-	for (index = 0; index < set->count; index++)
-		effects_box(&set->quads[index], &boxes[index]);
-	instance = (VkAccelerationStructureInstanceKHR *)((unsigned char *)slot->inputs.mapped +
-		EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
-	memset(instance, 0, sizeof(*instance));
-	instance->transform.matrix[0][0] = instance->transform.matrix[1][1] = instance->transform.matrix[2][2] = 1.0f;
-	instance->mask = EFFECTS_MASK;
-	instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-	instance->accelerationStructureReference = slot->bottom_address;
+	if (!effects.instanced)
+	{
+		for (index = 0; index < set->count; index++)
+			effects_box(&set->quads[index], &boxes[index]);
+		instance = (VkAccelerationStructureInstanceKHR *)((unsigned char *)slot->inputs.mapped +
+			EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
+		memset(instance, 0, sizeof(*instance));
+		instance->transform.matrix[0][0] = instance->transform.matrix[1][1] = instance->transform.matrix[2][2] = 1.0f;
+		instance->mask = EFFECTS_MASK;
+		instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+		instance->accelerationStructureReference = slot->bottom_address;
+	}
 
 	effects_bottom_geometry(&bottom_geometry, slot->inputs.address);
 	effects_top_geometry(&top_geometry, slot->inputs.address + EFFECTS_MOST * sizeof(VkAabbPositionsKHR));
@@ -582,6 +621,62 @@ static void effects_build(const struct effects_set *set, struct effects_slot *sl
 
 	commands = xgpu_vulkan_early_commands();
 	xgpu_vulkan_work_timed(commands, "lt2_effects_build", 0);
+	if (effects.instanced)
+	{
+		/* (the unit box once; then each quad an instance of it, its box's
+		middle and half extents its transform, its index its own) */
+		VkAccelerationStructureInstanceKHR *instances = slot->inputs.mapped;
+
+		if (!effects.unit_built)
+		{
+			VkAccelerationStructureGeometryKHR unit_geometry;
+			VkAccelerationStructureBuildGeometryInfoKHR unit_info;
+			VkAccelerationStructureBuildRangeInfoKHR unit_range;
+
+			effects_bottom_geometry(&unit_geometry, effects.unit_inputs.address);
+			effects_build_info(&unit_info, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &unit_geometry);
+			unit_info.dstAccelerationStructure = effects.unit;
+			unit_info.scratchData.deviceAddress = (effects.unit_scratch.address + EFFECTS_SCRATCH_ALIGNMENT - 1) &
+				~(VkDeviceAddress)(EFFECTS_SCRATCH_ALIGNMENT - 1);
+			memset(&unit_range, 0, sizeof(unit_range));
+			unit_range.primitiveCount = 1;
+			ranges = &unit_range;
+			effects.build(commands, 1, &unit_info, &ranges);
+			effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+				VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
+			effects.unit_built = 1;
+		}
+		for (index = 0; index < set->count; index++)
+		{
+			VkAabbPositionsKHR box;
+			VkAccelerationStructureInstanceKHR *each = &instances[index];
+
+			effects_box(&set->quads[index], &box);
+			memset(each, 0, sizeof(*each));
+			each->transform.matrix[0][0] = 0.5f * (box.maxX - box.minX);
+			each->transform.matrix[1][1] = 0.5f * (box.maxY - box.minY);
+			each->transform.matrix[2][2] = 0.5f * (box.maxZ - box.minZ);
+			each->transform.matrix[0][3] = 0.5f * (box.maxX + box.minX);
+			each->transform.matrix[1][3] = 0.5f * (box.maxY + box.minY);
+			each->transform.matrix[2][3] = 0.5f * (box.maxZ + box.minZ);
+			each->instanceCustomIndex = index;
+			each->mask = EFFECTS_MASK;
+			each->accelerationStructureReference = effects.unit_address;
+		}
+		effects_top_geometry(&top_geometry, slot->inputs.address);
+		effects_build_info(&infos[1], VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &top_geometry);
+		infos[1].dstAccelerationStructure = slot->top;
+		infos[1].scratchData.deviceAddress = infos[0].scratchData.deviceAddress;
+		top_range.primitiveCount = set->count;
+		ranges = &top_range;
+		effects.build(commands, 1, &infos[1], &ranges);
+		barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+		effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+		xgpu_vulkan_work_timed(commands, NULL, 1);
+		slot->serial = xgpu_vulkan_serial();
+		return;
+	}
 	ranges = &bottom_range;
 	effects.build(commands, 1, &infos[0], &ranges);
 	/* (the top level reads the bottom; their scratch is the same) */
@@ -685,7 +780,7 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 		if (!rays)
 			return;
 	}
-	row[0] = effects.chosen->count;
+	row[0] = effects.chosen->count | (effects.instanced ? 0x80000000u : 0u);
 	memcpy(&row[1], effects.chosen->eye, sizeof(float) * 3);
 }
 
