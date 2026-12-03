@@ -1327,6 +1327,8 @@ xgpu_backend.h, XGPU_VISIBILITY_COUNT_MOST) */
 what was uploaded for an earlier one is not read by this one (the ring's
 bytes are reused once that one is done) */
 uint64_t xgpu_vulkan_serial(void);
+/* the frame being recorded's number (counted by xgpu_vulkan_frame_end) */
+uint64_t xgpu_vulkan_frame_number(void);
 
 /* ends the work recorded so far and submits it; returns its number, which
 grows */
