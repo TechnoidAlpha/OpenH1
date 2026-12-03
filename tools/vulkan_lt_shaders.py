@@ -260,13 +260,16 @@ def text(glslang=None, validate=True) -> str:
 
 
 def depfile_text(output: str) -> str:
-    """the output's sources, for ninja: every GLSL file of the kernels' folder (the includes among them) and this
-    script (read when the build runs, so a new include is in the next build's list)"""
+    """the output's sources, for ninja: every GLSL file of the kernels' folder (the includes among them), this script
+    (read when the build runs, so a new include is in the next build's list), and the folder itself: the lt2
+    kernels are found by name (LT2_KERNELS' glob), so a new lt/lt2_*.comp is no file of the last build's list, and only
+    the folder's own time, which a file added or removed changes, makes the next build run this again"""
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
     sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".rgen", ".glsl"))
     # (the output as the build named it; the sources relative to where it runs, the checkout)
-    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, Path(__file__)]) + "\n"
+    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, Path(__file__)]) + \
+        "\n"
 
 
 def main() -> int:
