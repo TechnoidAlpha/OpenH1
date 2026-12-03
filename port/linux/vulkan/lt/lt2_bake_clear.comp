@@ -1,13 +1,18 @@
 // LT2_BAKE_CLEAR.COMP
 //
 // lt2, lane C: the work's texels emptied (lt/lt2_still.glsl's layout), its six vec4s zero: a texel the bake takes
-// again (xgpu_vulkan_lt2_bake_changed's, from its list). own.work as lt/lt2_bake.comp's.
+// again (xgpu_vulkan_lt2_bake_changed's, from its list). With LT2_BAKE_SEED (a whole bake begun again over one that is
+// shown: other lights, another sky, the still set changed past its boxes) each texel's sums made its means as one
+// sample instead, its frozen light (layer 5) kept: the still image goes on showing it, the new bake's own samples soon
+// outweighing it, never a dark frame while it bakes again. own.work as lt/lt2_bake.comp's.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 work;
 #include "lt2_common.glsl"
 #include "lt2_still.glsl"
 #include "lt2_bake.glsl"
+
+#define LT2_BAKE_SEED 8u
 
 layout(local_size_x = 64) in;
 
@@ -16,6 +21,17 @@ void main()
     uint t;
     if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
         return;
+    if ((own.work.z & LT2_BAKE_SEED) != 0u)
+    {
+        vec4 q0 = lt2_bake_quad(t, 0u), q3 = lt2_bake_quad(t, 3u);
+        bool sampled = q0.w > 0.0, gathered = q3.w > 0.0;
+        lt2_bake_put(t, 0u, sampled ? vec4(q0.rgb / q0.w, 1.0) : vec4(0.0));
+        lt2_bake_put(t, 1u, sampled ? lt2_bake_quad(t, 1u) / q0.w : vec4(0.0));
+        lt2_bake_put(t, 2u, sampled ? lt2_bake_quad(t, 2u) / q0.w : vec4(0.0));
+        lt2_bake_put(t, 3u, gathered ? vec4(q3.rgb / q3.w, 1.0) : vec4(0.0));
+        lt2_bake_put(t, 4u, gathered ? vec4(lt2_bake_quad(t, 4u).xyz / q3.w, 0.0) : vec4(0.0));
+        return;
+    }
     for (uint q = 0u; q < 6u; q++)
         lt2_bake_put(t, q, vec4(0.0));
 }

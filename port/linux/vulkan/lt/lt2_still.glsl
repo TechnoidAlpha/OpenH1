@@ -28,8 +28,9 @@
 //
 // The lane's row of the uniforms (pass.lane[LT2_LANE_STILL]): x 1 once the bake is whole (xgpu_vulkan_lt2_bake_ready),
 // y its texels, z the structure's mesh it is of (the vis's and a hit's mesh record), w 1 while a whole bake is under way
-// and every texel has a sample: its means so far, which the still image shows till it is whole (lt2_still_shown; the
-// other readers wait for x).
+// (every texel sampled by the still image's dispatch: its first pass made in its first frame, or its start seeded from
+// the means shown) or a file is unpacked this frame: its means so far, which the still image shows till it is whole
+// (lt2_still_shown; the other readers wait for x).
 
 #ifndef LT2_STILL_GLSL
 #define LT2_STILL_GLSL
@@ -235,8 +236,8 @@ bool lt2_still_ready(uint mesh)
     return pass.lane[LT2_LANE_STILL].x != 0u && mesh == pass.lane[LT2_LANE_STILL].z && mesh != 0u;
 }
 
-// whether the still image shows the bake: whole, or (its preview) under way with every texel sampled, the means so far
-// (the lamps' at once, the bounces as its rounds add them): never a level left dark while its bake runs
+// whether the still image shows the bake: whole, or (its preview) under way, the means so far (the lamps' at once, the
+// bounces as its rounds add them): never a level dark a frame while its bake runs
 bool lt2_still_shown(uint mesh)
 {
     return (pass.lane[LT2_LANE_STILL].x != 0u || pass.lane[LT2_LANE_STILL].w != 0u) &&
