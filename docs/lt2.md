@@ -80,7 +80,7 @@ Only what is cheap. No game runs, no GPU timings, no picture work: those are the
 1. All lanes merged into `rt2/lt2`. One 4K game run on b30 and one picture of each view. Fix list, then one round of
    fixes, all lanes at once.
 2. The 4K runs on b30, a10 and a50 (p50, p90, per kernel), the workbench against the old pass and the one-bounce
-   reference, the determinism gates, the Windows build on bosgame.
+   reference, the determinism gates (no Windows run on bosgame: the omarchy Windows build is the check).
 3. Before the default changes: checkpoint 2 again, and a playtest.
 
 Any comparison with the classic look runs with `display.dynamic_lights` not `"enhanced"`.
