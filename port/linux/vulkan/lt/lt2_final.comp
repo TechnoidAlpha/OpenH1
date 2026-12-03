@@ -54,8 +54,12 @@ void main()
         int row = pass.size.y;
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), vec4(pass.corners));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), vec4(pass.rectangle));
+        // (w: LT2_VIEW_UPSAMPLE where the readers tint their pixels by how the upsample found their light: the view
+        // "upsample", or, for builds whose HALO_LT2_VIEW has no such name, HALO_LT2_REFLECT_PREVIEW at 1000 or more,
+        // which the reflections' preview then is less 1000; lt/lt2_light_read.glsl)
+        bool classes = pass.size.z == LT2_VIEW_UPSAMPLE || own.preview.x >= 1000.0;
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), vec4(float(pass.size.x), float(own.read.x),
-            float(own.read.y), 0.0));
+            float(own.read.y), classes ? float(LT2_VIEW_UPSAMPLE) : 0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), vec4(own.full_corners));
         for (int k = 0; k < 4; k++)
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
@@ -72,7 +76,9 @@ void main()
         diffuse += still.rgb * movers.a + movers.rgb; // (the objects' shadow on the still light, and their bounce)
     else if (object)
         diffuse += movers.rgb * movers.a;
-    float preview = own.preview.x > 0.0 ? own.preview.x : 1.0;
+    // (a preview of 1000 or more: lane B's upsample classes view on, the preview itself less 1000)
+    float preview = own.preview.x >= 1000.0 ? own.preview.x - 1000.0 : own.preview.x;
+    preview = preview > 0.0 ? preview : 1.0;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb * preview : vec3(0.0);
     // (the preview carried by both of lane H's reflections alike: the readers (lt2_light_read.glsl's) take a mirror's
     // pixel's right half as the half less the lighting's reflection (the reflect image's) plus the mirror's, so the
@@ -143,7 +149,7 @@ void main()
     }
     }
     diffuse = max(diffuse, vec3(0.0));
-    if (pass.size.z != LT2_VIEW_NONE)
+    if (pass.size.z != LT2_VIEW_NONE && pass.size.z != LT2_VIEW_UPSAMPLE)
         highlight = vec3(0.0);
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, lt2_highlight_pack(max(highlight, vec3(0.0)))));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)), 1.0));
