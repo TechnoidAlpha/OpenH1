@@ -380,6 +380,9 @@ int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
 /* changes since the frame before, for lane C's bake_changed: boxes of what a
 light's change reaches (count 0: none) */
 int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3]);
+/* the map's lights let go (its still set, its grid): where the scene lets the
+map go (xgpu_vulkan_rt.c, beside xgpu_vulkan_lt_lights_forget) */
+void xgpu_vulkan_lt2_lights_forget(void);
 
 /* ---------- lane F: direct (xgpu_vulkan_lt2_direct.c, lt/lt2_direct.frag, lt/lt2_tiles.comp)
 
