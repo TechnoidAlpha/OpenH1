@@ -294,8 +294,15 @@ static int effects_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int 
 		return 0;
 	}
 	effects.requirements(effects.device, buffer->buffer, &requirements);
-	type = effects_memory_type(requirements.memoryTypeBits, host ?
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	/* (the host's inputs in the device's memory the CPU writes through the
+	bar where there is room: the builds read them several times) */
+	type = host ? xgpu_vulkan_bar_type(requirements.size) : -1;
+	if (type >= 0 && !(requirements.memoryTypeBits & (1u << type)))
+		type = -1;
+	if (type < 0)
+		type = effects_memory_type(requirements.memoryTypeBits, host ?
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT :
+			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 	if (type < 0 && !host)
 		type = effects_memory_type(requirements.memoryTypeBits, 0);
 	memset(&flags, 0, sizeof(flags));
@@ -484,7 +491,9 @@ static int effects_make(void)
 		address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
 		address.accelerationStructure = slot->bottom;
 		slot->bottom_address = effects.structure_address(effects.device, &address);
-		slot->quads = xgpu_vulkan_buffer_create(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
+		/* (in the bar where there is room, as the mirror's segments: each
+		candidate a ray meets reads its quad) */
+		slot->quads = xgpu_vulkan_buffer_create_mirror(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 		if (!slot->bottom_address || !slot->quads)
 			return 0;
 	}
