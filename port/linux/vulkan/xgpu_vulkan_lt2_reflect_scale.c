@@ -149,11 +149,27 @@ static int scale_faces(struct xgpu_vulkan_image *cube)
 	return 1;
 }
 
-/* the log: the largest and smallest scales of the materials that have one */
+static float scale_half(uint16_t h)
+{
+	uint32_t sign = (uint32_t)(h >> 15) << 31, exponent = (h >> 10) & 31u, mantissa = h & 1023u, bits;
+	float value;
+
+	if (!exponent)
+		bits = sign; /* (no subnormals: a log's) */
+	else if (exponent == 31)
+		bits = sign | 0x7f800000u | (mantissa << 13);
+	else
+		bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
+	memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
+/* the log: the scales of the materials that have one, largest first (every
+structure material's; of the models', the largest and smallest ten) */
 static void scale_log(void)
 {
 	uint16_t *halves = NULL;
-	struct entry { uint32_t material; float scale, numerator, denominator, weight; } *entries;
+	struct entry { uint32_t material; float scale, numerator, denominator, weight, terms[4]; } *entries;
 	uint32_t count = 0, material, k;
 
 	if (!scale.log || xgpu_vulkan_read_halves(scale.log, 0, &halves) != 1 || !halves)
@@ -166,23 +182,13 @@ static void scale_log(void)
 	}
 	for (material = 0; material < LT2_SCALE_MATERIALS; material++)
 	{
-		float v[4];
+		float v[8];
 
-		for (k = 0; k < 4; k++)
-		{
-			uint16_t h = halves[material * 4u + k];
-			uint32_t sign = (uint32_t)(h >> 15) << 31, exponent = (h >> 10) & 31u, mantissa = h & 1023u, bits;
-
-			if (!exponent)
-				bits = sign; /* (no subnormals: a log's) */
-			else if (exponent == 31)
-				bits = sign | 0x7f800000u | (mantissa << 13);
-			else
-				bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
-			memcpy(&v[k], &bits, sizeof(v[k]));
-		}
+		for (k = 0; k < 8; k++)
+			v[k] = scale_half(halves[(k < 4 ? material : LT2_SCALE_MATERIALS + material) * 4u + (k & 3u)]);
 		if (!(v[1] > 0.0f))
 			continue;
+		memcpy(entries[count].terms, &v[4], sizeof(entries[count].terms));
 		entries[count].material = material;
 		entries[count].scale = v[0];
 		entries[count].numerator = v[1];
@@ -205,19 +211,17 @@ static void scale_log(void)
 	}
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: reflection scales made (bake %u): %u materials, %u cube maps, %u reflecting "
 		"materials without their cube map (scale 1)", scale.serial, count, scale.cube_count, scale.missing);
-	for (k = 0; k < count && k < 10; k++)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: reflection scale, largest %u: material %u (class %u) %.3f = classic %.4f "
-			"/ traced %.4f (samples' area %.1f)", k + 1, entries[k].material,
-			xgpu_vulkan_rt_material_class(entries[k].material) & 15u, entries[k].scale, entries[k].numerator,
-			entries[k].denominator, entries[k].weight);
-	/* (the smallest, past the largest ten) */
-	for (k = 0; count > 10 && k < 10 && count - 1 - k >= 10; k++)
+	for (k = 0; k < count; k++)
 	{
-		const struct entry *e = &entries[count - 1 - k];
+		const struct entry *e = &entries[k];
+		uint32_t kind = xgpu_vulkan_rt_material_class(e->material) & 15u;
 
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: reflection scale, smallest %u: material %u (class %u) %.3f = classic %.4f "
-			"/ traced %.4f (samples' area %.1f)", k + 1, e->material, xgpu_vulkan_rt_material_class(e->material) & 15u,
-			e->scale, e->numerator, e->denominator, e->weight);
+		if (kind != LT2_SCALE_CLASS_ENVIRONMENT && k >= 10 && k + 10 < count)
+			continue;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: reflection scale: material %u (class %u) %.3f = classic %.4f / traced "
+			"%.4f (unfloored %.4f; cube's sphere mean %.4f, tint %.3f, tint^2.2 %.4f; samples' area %.1f)",
+			e->material, kind, e->scale, e->numerator, e->denominator, e->terms[3], e->terms[0], e->terms[1],
+			e->terms[2], e->weight);
 	}
 	free(entries);
 	free(halves);
@@ -265,7 +269,7 @@ void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		if (scale.cube_next < scale.cube_count)
 			return;
-		scale.log = xgpu_vulkan_lt2_image(scale.log, XGPU_VULKAN_FORMAT_RGBA16F, 64, LT2_SCALE_MATERIALS / 64u);
+		scale.log = xgpu_vulkan_lt2_image(scale.log, XGPU_VULKAN_FORMAT_RGBA16F, 64, 2u * LT2_SCALE_MATERIALS / 64u);
 		if (!scale.log)
 			return;
 		xgpu_vulkan_lt2_set_image(frame, LT2_SCALE_LOG, scale.log);
