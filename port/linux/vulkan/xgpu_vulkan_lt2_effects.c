@@ -588,6 +588,15 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 		return;
 	}
 	effects_build(effects.chosen, &effects.slots[effects.slot]);
+	/* (HALO_LT2_EFFECTS_RAYS=0, measuring: built, but met by no ray) */
+	{
+		static int rays = -1;
+
+		if (rays < 0)
+			rays = !getenv("HALO_LT2_EFFECTS_RAYS") || atoi(getenv("HALO_LT2_EFFECTS_RAYS")) != 0;
+		if (!rays)
+			return;
+	}
 	row[0] = effects.chosen->count;
 	memcpy(&row[1], effects.chosen->eye, sizeof(float) * 3);
 }
