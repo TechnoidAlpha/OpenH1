@@ -89,8 +89,6 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // how far a reflection's ray and a sun's shadow ray go (world units): past any BSP, so one ray decides a hit or the
 // sky (lt/e1.frag's SUN_REACH)
 #define LT2_REFLECT_REACH 4096.0
-// the roughness up to which a reflection is its mirror ray (lt/indirect.glsl's MIRROR_ROUGHNESS)
-#define LT2_MIRROR_ROUGHNESS 0.1
 // the suns whose shine the pixel takes: narrower than this (radians, the disk's angular diameter: lt/indirect.glsl's
 // SUN_SPEC_WIDEST), and the suns a hit takes along their axis alone: no wider than a half turn (lt/e1.frag's
 // DOME_DIAMETER, the sky's dome, which the bake's bounce and the sky map hold)
@@ -364,6 +362,33 @@ vec3 lt2_sky_radiance(vec3 d)
     return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
 }
 
+// the sky along d as a GGX lobe of alpha about it sees it, with no ray more and no noise (a rough reflection's miss):
+// the lobe's reflected directions as a von Mises-Fisher lobe (GGX's normals about alpha^2 / 2 a slope's variance,
+// their reflection twice as wide: sharpness kappa = 1 / (2 alpha^2)), whose band l attenuates the sky's harmonics by
+// exp(-l (l + 1) / (2 kappa)) (the sky map's second-order harmonics of its radiance: lt/sky.glsl's sky_irradiance
+// reads the same, convolved with the cosine instead); what is past the second order, the sky's sharp detail, kept by
+// the third band's attenuation, exp(-12 alpha^2): a mirror's sky is the map's own, a wide lobe's its harmonics'
+vec3 lt2_sky_lobe(vec3 d, float alpha)
+{
+    vec3 sharp = lt2_sky_radiance(d);
+    if (alpha <= 1.0e-2 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return sharp;
+    float a2 = alpha * alpha;
+    vec3 smooth_sky = vec3(0.0);
+    vec3 u = normalize(d);
+    for (int i = 0; i < 9; i++)
+    {
+        float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+        smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+            sky_sh_basis(i, u);
+    }
+    float kept = exp(-12.0 * a2);
+    return max(mix(max(smooth_sky, vec3(0.0)), sharp, kept), vec3(0.0));
+}
+
+// the reflection's lobe for the miss's sky (lt2_reflect_ray_behind's): set by the trace before its ray, 0 a mirror
+float lt2_reflect_alpha = 0.0;
+
 // ---------- the hit's material where the material table has no evaluation (lt/indirect.glsl's
 // hit_material_approximate, copied: the base map at a fixed level, an environment's detail map's biased multiply, a
 // model's self-illumination by its multipurpose map, lit live)
@@ -471,7 +496,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
     {
-        vec3 sky = lt2_sky_radiance(d) * through;
+        vec3 sky = lt2_sky_lobe(d, lt2_reflect_alpha) * through;
         met = lt2_luminance(sky) > 0.0 ? 1.0 : 0.0;
         lt2_reflect_kind = met > 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0);
         return sky;
@@ -553,6 +578,42 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
+// ---------- a pixel's reflection lobe
+
+// the pixel's reflection roughness (linear; GGX alpha its square), from what the surface is, as lt/material.glsl's
+// environment_roughness and model_roughness have it, not from the guides alone: the guides carry a roughness only where
+// a material has an ORM map (lt_e1_guides; 255 elsewhere, every stock map), which wins where it is there. Else the
+// vis's triangle's material: an environment shader a dynamic mirror 0; with a specular highlight (word 24 above 0)
+// classic's Phong exponent (8, 32 extra shiny) as GGX's (phong_alpha), widened by its bump map's variance within the
+// pixel (the guides' low byte, Toksvig's; none where the bump map is the specular mask); with a reflection alone, its
+// cube map's mirror lookup widened by that variance alone; a model's a mirror where it reflects (model_roughness); a
+// surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight)
+float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
+{
+    uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+    uint byte = (guide.z >> 16) & 255u;
+    if (byte != 255u)
+        return float(byte) / 255.0;
+    if (v.kind == LT2_VIS_KIND_NONE)
+        return 0.0;
+    uint material = lt2_scale_material(v.mesh, v.triangle);
+    if (material >= LT2_SCALE_MATERIALS)
+        return 0.0;
+    uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
+    if ((bits & 15u) == LT2_EVAL_CLASS_MODEL)
+        return model_roughness(at);
+    if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT)
+        return 0.0;
+    if ((bits & EVAL_DYNAMIC_MIRROR) != 0u)
+        return 0.0;
+    float variance = (bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
+    if (uintBitsToFloat(table.words[at + 24u]) > 0.0)
+        return roughness_of(phong_alpha((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0), variance);
+    if ((bits & EVAL_REFLECTION) != 0u)
+        return roughness_of(0.0, variance);
+    return 1.0;
+}
+
 // ---------- the lobe (lt/indirect.glsl's, copied)
 
 void lt2_frame_about(vec3 n, out vec3 t, out vec3 b)
@@ -560,33 +621,6 @@ void lt2_frame_about(vec3 n, out vec3 t, out vec3 b)
     float s = n.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n.z), c = n.x * n.y * a;
     t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
     b = vec3(c, s + n.y * n.y * a, -n.y);
-}
-
-// a GGX normal of the visible ones from v (Heitz 2018), alpha = roughness^2
-vec3 lt2_ggx_visible_normal(vec3 v, vec3 n, float alpha, vec2 u)
-{
-    vec3 t, b;
-    lt2_frame_about(n, t, b);
-    vec3 ve = vec3(dot(v, t), dot(v, b), dot(v, n));
-    vec3 vh = normalize(vec3(alpha * ve.x, alpha * ve.y, ve.z));
-    float lensq = vh.x * vh.x + vh.y * vh.y;
-    vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
-    vec3 t2 = cross(vh, t1);
-    float r = sqrt(u.x), phi = 6.2831853 * u.y, a = r * cos(phi), c = r * sin(phi), s = 0.5 * (1.0 + vh.z);
-    c = (1.0 - s) * sqrt(max(1.0 - a * a, 0.0)) + s * c;
-    vec3 nh = a * t1 + c * t2 + sqrt(max(1.0 - a * a - c * c, 0.0)) * vh;
-    vec3 ne = normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 0.0)));
-    return normalize(t * ne.x + b * ne.y + n * ne.z);
-}
-
-// a visible-normal sample's weight, G2 / G1 (Smith's height-correlated)
-float lt2_ggx_sample_weight(vec3 n, vec3 v, vec3 l, float alpha)
-{
-    float nl = dot(n, l), nv = max(dot(n, v), 1.0e-4), a2 = alpha * alpha;
-    if (nl <= 0.0)
-        return 0.0;
-    float lv = sqrt(nv * nv * (1.0 - a2) + a2), ll = sqrt(nl * nl * (1.0 - a2) + a2);
-    return nl * (nv + lv) / (nv * ll + nl * lv);
 }
 
 // GGX's lobe toward l, pi D Vis: the radiance a light of E / pi (the pass's units) reflects is that light times this
@@ -597,21 +631,6 @@ float lt2_ggx_lobe(vec3 n, vec3 v, vec3 l, float alpha)
     float a2 = alpha * alpha, q = nh * nh * (a2 - 1.0) + 1.0;
     float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1.0e-7);
     return a2 / max(q * q, 1.0e-12) * vis;
-}
-
-// the pixel's fixed sample of the lobe: the 4 x 4 block's strata in a fixed order (each pixel of a block its own
-// stratum of the square, so a block's 16 rays cover the lobe), jittered within it by the pixel's hash; the same every
-// frame (no noise in time for DLSS Super Resolution to read as motion; its jitter moves the samples over the surface)
-vec2 lt2_lobe_sample(ivec2 pixel)
-{
-    // (a 4 x 4 Bayer order: neighbours' strata far apart in the square)
-    const uint bayer[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
-    uint stratum = bayer[(uint(pixel.y) & 3u) * 4u + (uint(pixel.x) & 3u)];
-    // (the block's own rotation of the strata, so that blocks do not repeat one pattern)
-    uvec4 h = pcg4d(uvec4(uvec2(pixel), 0x52454631u, 0u));
-    stratum = (stratum + (pcg4d(uvec4(uvec2(pixel) >> 2u, 0x52454632u, 0u)).x & 15u)) & 15u;
-    vec2 jitter = vec2(h.xy >> 8) * (1.0 / 16777216.0);
-    return (vec2(float(stratum & 3u), float(stratum >> 2)) + jitter) * 0.25;
 }
 
 #endif
