@@ -22,6 +22,19 @@ struct Lt2ReflectPixel
     ivec2 light_pixel;
 };
 
+// the pixel's vis as the reflection takes it: the first-person weapon's not (as none found): its vis is found
+// against the weapon's instances as last drawn, which a weapon that sways or bobs (the player moving) misses and one
+// held still finds, so its material, and with it its reflection's scale and roughness, came and went with the
+// camera's motion (the pistol dark while still, bright while moving). The weapon's reflection takes the level's scale
+// and a mirror's roughness (an ORM map's from the guides as ever), the same every frame
+Lt2Vis lt2_reflect_seen(Lt2ReflectPixel r)
+{
+    Lt2Vis v = r.seen;
+    if (lt2_first_person(r.owner))
+        v.kind = LT2_VIS_KIND_NONE;
+    return v;
+}
+
 // the normal the reflection is about (the shaded one where the eye sees it, else the geometric one) and the eye's
 // direction
 vec3 lt2_reflect_normal(Lt2ReflectPixel r, out vec3 v)
@@ -34,7 +47,7 @@ vec3 lt2_reflect_normal(Lt2ReflectPixel r, out vec3 v)
 // the next pixels (specular antialiasing, Kaplanyan et al.), that at most 0.5
 float lt2_reflect_alpha2(Lt2ReflectPixel r, vec3 normal)
 {
-    float roughness = lt2_reflect_roughness(r.guide, r.seen);
+    float roughness = lt2_reflect_roughness(r.guide, lt2_reflect_seen(r));
     float alpha2 = roughness * roughness * roughness * roughness;
     vec3 dx = dot(r.nx, r.nx) > 0.5 ? r.nx - normal : vec3(0.0), dy = dot(r.ny, r.ny) > 0.5 ? r.ny - normal : vec3(0.0);
     return alpha2 + min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
@@ -68,9 +81,10 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is its specular
     // passes', not the cube map's)
     // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
-    uint material = r.seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(r.seen.mesh, r.seen.triangle);
-    float derived = r.seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
-    scale = r.seen.kind == LT2_VIS_KIND_NONE ? derived : lt2_material_reflection_scale(material, derived);
+    Lt2Vis seen = lt2_reflect_seen(r);
+    uint material = seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(seen.mesh, seen.triangle);
+    float derived = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
+    scale = seen.kind == LT2_VIS_KIND_NONE ? derived : lt2_material_reflection_scale(material, derived);
     // (the derived scale lifts no higher than classic's brightest (lt2_reflect_scale_ceiling); the material table's,
     // where it sets one, is the maintainer's and taken as it is)
     vec3 traced = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met);
