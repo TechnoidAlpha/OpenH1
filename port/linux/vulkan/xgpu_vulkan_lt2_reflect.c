@@ -11,10 +11,10 @@ lane H, docs/lt2.md). Each frame:
           the GPU counting it and the trace's groups;
   trace   (lt/lt2_reflect_trace.comp, one thread an item of the list, its
           groups the GPU's count: xgpu_vulkan_lt2_dispatch_indirect) one ray
-          a pixel, the mirror's where the lobe is smooth, else the pixel's
-          fixed sample of it; its hit lit from the bake (the structure), the
-          probes (an object), the suns with one shadow ray each, the sky map
-          on a miss; no second bounce, no cache, no history.
+          a pixel along the mirror direction, the lobe (the surface's own
+          roughness) in its cone and a miss's sky; its hit lit from the bake
+          (the structure), the probes (an object), the suns, the changing
+          lights; no second bounce, no cache, no history.
 
 Forward glass's own reflection (xgpu_vulkan_lt2_reflect_glass, below): the
 same ray and hit, from the glass's layer, traced just before each glass draw

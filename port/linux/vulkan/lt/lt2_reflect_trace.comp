@@ -4,13 +4,15 @@
 // (lt2_reflect_select.comp's), launched by the count the GPU wrote (xgpu_vulkan_lt2_dispatch_indirect), its hit lit
 // from the bake (lt2_reflect.glsl's lt2_reflect_ray). Into the reflect image: rgb the reflected radiance (what the
 // compose multiplies by the specular albedo), a 1.
-// The ray: the mirror direction about the pixel's shaded normal where its lobe is this smooth (roughness at most
-// LT2_MIRROR_ROUGHNESS), else the pixel's fixed sample of its GGX lobe's visible normals (lt2_lobe_sample: the same
-// every frame), weighed G2 / G1. The lobe's alpha: the guides' roughness (255, none known: a mirror, as a model's
-// reflection with no roughness is, lt/material.glsl's model_roughness), widened by how much the shaded normal turns
-// to the next pixels (lt/indirect.glsl's specular antialiasing, Kaplanyan et al.).
+// The ray: the mirror direction about the pixel's shaded normal, at every roughness (one ray, nothing sampled: clean
+// under DLSS Super Resolution alone), its cone opened by the lobe (the hit's textures read at the lobe's footprint)
+// and a miss's sky the lobe's (lt2_reflect.glsl's lt2_sky_lobe). The lobe's alpha: the surface's own roughness
+// (lt2_reflect_roughness: an ORM map's from the guides, else its shader's, classic's specular exponent and its bump
+// map's variance), widened by how much the shaded normal turns to the next pixels (specular antialiasing, Kaplanyan
+// et al.).
 // The pixel's own shine of the narrow suns (LT2_REFLECT_SHINE): their GGX lobe toward each, its light by the suns'
-// visibility at the pixel (the direct image's a, lane F's: no ray of its own).
+// visibility at the pixel (the direct image's a, lane F's: no ray of its own), by the specular pass's albedo over the
+// reflection's (lt2_shine_albedo_ratio).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "lt2_common.glsl"
@@ -36,9 +38,10 @@ void main()
         n = -n;
     vec3 normal = dot(shaded, v) > 0.0 ? shaded : n;
 
-    // (the lobe: the guides' roughness, widened by the shaded normal's turn within the pixel, at most 0.5 in alpha^2)
-    uint byte = (lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z >> 16) & 255u;
-    float roughness = byte == 255u ? 0.0 : float(byte) / 255.0;
+    // (the lobe: the surface's own roughness, lt2_reflect_roughness, widened by the shaded normal's turn within the
+    // pixel, at most 0.5 in alpha^2)
+    Lt2Vis seen = lt2_vis_read(pixel);
+    float roughness = lt2_reflect_roughness(pixel, seen);
     float alpha2 = roughness * roughness * roughness * roughness;
     {
         ivec2 last = pass.rectangle.zw - 1;
@@ -48,23 +51,16 @@ void main()
         alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
     }
     float alpha = max(sqrt(alpha2), 1.0e-3);
-    bool mirror = sqrt(alpha) <= LT2_MIRROR_ROUGHNESS;
 
+    // (one ray, the mirror direction about the shaded normal, at every roughness: no sample of the lobe, so nothing
+    // that moves from frame to frame nor a fixed pattern of the lobe's strata for DLSS SR to keep. The lobe is in
+    // its cone, which opens by it (the hit's textures read at the lobe's footprint, lt/indirect.glsl's mirror ray
+    // that stands for a whole lobe), and in a miss's sky (lt2_sky_lobe). What a rough lobe's single ray does not
+    // blur is the reflected geometry's edges and its light's changes across the lobe)
     vec3 l = reflect(-v, normal);
-    float weight = 1.0;
-    if (!mirror)
-    {
-        vec3 sampled = reflect(-v, lt2_ggx_visible_normal(v, normal, alpha, lt2_lobe_sample(pixel)));
-        float w = lt2_ggx_sample_weight(normal, v, sampled, alpha);
-        // (a sample under the surface: the mirror's ray in its place, so no pixel of the lobe goes dark)
-        if (w > 0.0 && dot(sampled, n) > 0.0)
-        {
-            l = sampled;
-            weight = w;
-        }
-    }
     if (dot(l, n) <= 0.0)
         l = reflect(-v, n);
+    lt2_reflect_alpha = alpha;
 
     // (the ray's cone: the pixel's footprint, opening as the pixel's own and by the lobe it stands for)
     float width = float(pass.corners.z - pass.corners.x);
@@ -76,24 +72,29 @@ void main()
     // (the material's reflection scale, lt2_reflect_scale.glsl: classic's cube map's brightness over what the trace sees
     // on this level; the pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is
     // its specular passes', not the cube map's)
-    Lt2Vis seen = lt2_vis_read(pixel);
     float scale = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() :
         lt2_reflect_scale(lt2_scale_material(seen.mesh, seen.triangle));
-    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * (weight * scale);
+    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * scale;
 
-    // (the narrow suns' shine at the pixel, by their visibility here: the direct image's a)
+    // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
+    // sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the reflection's, so
+    // it is taken by lt2_shine_albedo_ratio onto the reflection's albedo the compose multiplies by; none where the
+    // material has no specular pass, as classic draws none, or no reflection to carry it)
     if ((flags & LT2_REFLECT_SHINE) != 0u)
     {
-        float seen = clamp(lt2_fetch(LT2_IMAGE_DIRECT, pixel).a, 0.0, 1.0);
-        int suns = min(lt2_sun_count(), LT2_SUNS_MOST);
-        for (int k = 0; k < suns && seen > 0.0; k++)
+        float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, pixel).a, 0.0, 1.0);
+        vec3 ratio = visible > 0.0 ? max(lt2_shine_albedo_ratio(seen, normal,
+            normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz))), vec3(0.0)) : vec3(0.0);
+        int suns = lt2_luminance(ratio) > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
+        for (int k = 0; k < suns; k++)
         {
             Lt2Light sun = lt2_sun(k);
             vec3 s = normalize(sun.position.xyz);
             float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
             if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
                 continue;
-            radiance += sun.colour.rgb * (cosine * seen * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
+            radiance += sun.colour.rgb * ratio *
+                (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
         }
     }
     if (any(isnan(radiance)) || any(isinf(radiance)))
