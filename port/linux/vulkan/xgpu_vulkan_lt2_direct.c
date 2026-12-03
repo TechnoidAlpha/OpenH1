@@ -16,6 +16,11 @@ kernels a frame:
                        light's highlight (LT2_IMAGE_SHINE, its GGX lobe at
                        the pixel's roughness, by the same ray's visibility)
 
+Every kernel adds the still lamps' highlight to LT2_IMAGE_SHINE where the
+bake holds lamps' light (lane C's still image and still direction: a lobe
+toward their dominant direction, no ray); lane H's reflections bring back
+the rest of the still light.
+
 The two lists' counts are the GPU's own (the tiles kernel counts them into
 the dispatches' words), so each list's kernel is launched by an indirect
 dispatch over its tiles only: a kernel a case, not one kernel that branches

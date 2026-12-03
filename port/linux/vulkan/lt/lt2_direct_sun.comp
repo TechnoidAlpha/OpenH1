@@ -2,7 +2,7 @@
 //
 // lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): the direct image at the tiles that the suns light and no
 // changing light reaches (lt2_tiles.comp's suns' list, launched by its indirect dispatch: a work group a tile). Each
-// pixel: the suns' rays alone.
+// pixel: the suns' rays alone, and the still lamps' highlight (lt2_still_shine_only).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 tiles; uvec4 lists;
@@ -20,11 +20,15 @@ void main()
         return;
     Lt2Receiver r;
     vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 shine = vec3(0.0);
     if (lt2_receiver(pixel, r))
+    {
         direct = lt2_suns(r, pixel);
+        shine = lt2_still_shine_only(pixel, r);
+    }
     if (lt2_direct_debug_shine())
-        direct.rgb = vec3(0.0);
+        direct.rgb = shine;
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
-    // (no changing light here: no highlight)
-    imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+    // (no changing light here: the still lamps' highlight alone)
+    imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
 }
