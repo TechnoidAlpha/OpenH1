@@ -176,8 +176,19 @@ void main()
     if (pass.sizes.y == 1)
     {
         vec4 specular_pass = texelFetch(specular_pass_albedo, pixel, 0);
+        vec3 highlight = lt2_highlight_unpack(diffuse_light.a), albedo_s = max(specular_pass.rgb, vec3(0.0));
         if (specular_pass.a < 0.0)
-            linear += lt2_highlight_unpack(diffuse_light.a) * max(specular_pass.rgb, vec3(0.0));
+            linear += highlight * albedo_s;
+        // (HALO_LT2_HIGHLIGHT_VIEW, sizes.z: 1 the highlight times the specular pass's albedo alone, 2 that albedo
+        // alone (by 10), 3 the highlight alone (its radiance per unit albedo); black where the pixel has no specular
+        // pass's albedo (not an environment shader's pixel: its a not -1))
+        if (pass.sizes.z != 0)
+        {
+            vec3 shown = specular_pass.a >= 0.0 ? vec3(0.0) : pass.sizes.z == 1 ? highlight * albedo_s :
+                pass.sizes.z == 2 ? 10.0 * albedo_s : highlight;
+            result = vec4(pow(max(shown, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+            return;
+        }
     }
     // (wide: twice the window's width, the reflections' radiance in its right half)
     int half_width = textureSize(diffuse_albedo, 0).x;
