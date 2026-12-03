@@ -79,6 +79,37 @@ float lt2_reflect_scale_default()
     return s > 0.0 && !isinf(s) && !isnan(s) ? s : 1.0;
 }
 
+// the brightest classic's reflection could be at a pixel of the material, per unit of the compose's albedo (the
+// reflection's, (T B M)^2.2): the cube map's texel at most white (C = 1). A model's reflection is linear in it
+// (rasterizer_xbox_models.c: C times the tint and strength): at most 1. An environment shader's is
+// lerp(C^8, C, T) B M, at most B M, so per unit of the albedo at most 1 / lum(T^2.2) (T the mean tint, as the
+// scale's numerator takes it). No material known: 1. The scale lifts a traced reflection toward classic's
+// brightness; past this, classic could never have been as bright, so the scale stops there (a sunlit view in a
+// first-person weapon's chrome, scaled by its model's 25 or so, went far past white)
+float lt2_reflect_scale_ceiling(uint material)
+{
+    if (material >= LT2_SCALE_MATERIALS)
+        return 1.0;
+    uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
+    if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT)
+        return 1.0;
+    vec3 t = 0.5 * (lt2_scale_color(table.words[at + 22u]) + lt2_scale_color(table.words[at + 23u]));
+    return 1.0 / max(lt2_scale_luminance(pow(t, vec3(2.2))), 1.0e-3);
+}
+
+// a traced reflection (its radiance per unit of the albedo) times its scale, the scale's lift no higher than the
+// ceiling (lt2_reflect_scale_ceiling): the scaled luminance min(scale L, ceiling), never below the traced L itself (a
+// reflection the trace finds brighter than the ceiling, the sun's, the sky's, is kept as found, unlifted); the hue
+// the traced one's
+vec3 lt2_reflect_scaled(vec3 traced, float scale, float ceiling)
+{
+    float l = lt2_scale_luminance(traced);
+    if (!(l > 0.0))
+        return traced * scale;
+    float lifted = max(l, min(scale * l, ceiling));
+    return traced * (lifted / l);
+}
+
 // a mesh's triangle's material (the hit table's: lt/material.glsl's hit_surface)
 uint lt2_scale_material(uint mesh, uint triangle)
 {

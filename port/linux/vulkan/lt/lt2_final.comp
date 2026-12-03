@@ -72,7 +72,33 @@ void main()
         diffuse += still.rgb * movers.a + movers.rgb; // (the objects' shadow on the still light, and their bounce)
     else if (object)
         diffuse += movers.rgb * movers.a;
-    vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
+    float preview = own.preview.x > 0.0 ? own.preview.x : 1.0;
+    vec3 shine = reflected.a > 0.0 ? reflected.rgb * preview : vec3(0.0);
+    // (the preview carried by both of lane H's reflections alike: the readers (lt2_light_read.glsl's) take a mirror's
+    // pixel's right half as the half less the lighting's reflection (the reflect image's) plus the mirror's, so the
+    // reflect image and the full mirrors' image hold the reflection times the preview too, scaled here in place (this
+    // pixel's, and the mirrors' at the output pixels under it, read.x the scale; read.y bit 1 the mirrors there). Else a
+    // preview below 1 left a mirror's pixel at full strength, one past it the lighting's tiles' at k, flickering as the
+    // mirrors' tiles moved)
+    if (preview != 1.0)
+    {
+        if (reflected.a > 0.0)
+            imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(reflected.rgb * preview, reflected.a));
+        if ((own.read.y & 1) != 0 && own.read.x > 1)
+        {
+            ivec2 size = textureSize(lt2_float[LT2_IMAGE_OWN_REFLECT + 3], 0);
+            for (int y = 0; y < own.read.x; y++)
+                for (int x = 0; x < own.read.x; x++)
+                {
+                    ivec2 at = pixel * own.read.x + ivec2(x, y);
+                    if (any(greaterThanEqual(at, size)))
+                        continue;
+                    vec4 mirror = lt2_fetch(LT2_IMAGE_OWN_REFLECT + 3, at);
+                    if (mirror.a > 0.0)
+                        imageStore(lt2_float_out[LT2_IMAGE_OWN_REFLECT + 3], at, vec4(mirror.rgb * preview, mirror.a));
+                }
+        }
+    }
     // (the lights' highlight, apart from the reflected light: lane F's changing lights' and wide suns'
     // (LT2_IMAGE_SHINE, rgb, the light's own hue), lane F's still lamps' in its own slot (LT2_IMAGE_OWN_DIRECT + 1),
     // which the objects' shadow on the still light darkens as it darkens the still light (movers' a, finding 13), and

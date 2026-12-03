@@ -69,9 +69,13 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // passes', not the cube map's)
     // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
     uint material = r.seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(r.seen.mesh, r.seen.triangle);
-    scale = r.seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() :
-        lt2_material_reflection_scale(material, lt2_reflect_scale(material));
-    vec3 radiance = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * scale;
+    float derived = r.seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
+    scale = r.seen.kind == LT2_VIS_KIND_NONE ? derived : lt2_material_reflection_scale(material, derived);
+    // (the derived scale lifts no higher than classic's brightest (lt2_reflect_scale_ceiling); the material table's,
+    // where it sets one, is the maintainer's and taken as it is)
+    vec3 traced = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met);
+    vec3 radiance = scale == derived ? lt2_reflect_scaled(traced, scale, lt2_reflect_scale_ceiling(material)) :
+        traced * scale;
 
     // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
     // sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the reflection's: so

@@ -42,6 +42,8 @@ void main()
     // (the ray off the glass along itself: the glass is not in the scene, what is behind it is)
     float met;
     vec3 radiance = lt2_reflect_ray(p + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
-        vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met) * lt2_reflect_scale_default();
+        vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met);
+    // (the level's scale, lifting no higher than a glass's cube map's white: lt2_reflect_scale_ceiling's 1)
+    radiance = lt2_reflect_scaled(radiance, lt2_reflect_scale_default(), 1.0);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)), met));
 }
