@@ -32,14 +32,6 @@
 #define LT2_REFLECT_SUN_AT_HIT 1u
 #define LT2_REFLECT_SHINE 2u
 
-// (lt/e1.frag's RAY_WALK, its RADV shape where a build asks for it)
-#ifdef LT_RQ_PROCEED_FIRST
-#define RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
-    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
-#else
-#define RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
-#endif
-
 // (lt/e1.frag's and lt/indirect.glsl's instance masks: xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_* as the instances'
 // masks) a reflection's rays from the world's pixels meet everything but the first-person weapon (the viewer's own
 // body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
@@ -186,7 +178,7 @@ bool lt2_clear(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone)
 {
     rayQueryEXT q;
     vec3 through;
-    RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
     {
         if (lt2_candidate_taken(q, d, cone, false, through))
             rayQueryConfirmIntersectionEXT(q);
@@ -277,7 +269,7 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     float t0 = 0.0, t1 = 0.0;
     int taken = 0;
     rayQueryEXT q;
-    RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, LT2_REFLECT_REACH))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, LT2_REFLECT_REACH))
     {
         vec3 let_through;
         if (lt2_candidate_taken(q, d, cone, true, let_through))
