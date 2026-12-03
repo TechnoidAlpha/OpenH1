@@ -1655,6 +1655,11 @@ uint32_t xgpu_vulkan_rt_scene_records_at(void)
 	return RT_HIT_SCENE;
 }
 
+uint32_t xgpu_vulkan_rt_scene_copy(void)
+{
+	return rt.current >= 0 ? (uint32_t)rt.current : 0u;
+}
+
 uint32_t xgpu_vulkan_rt_eval_frame_at(void)
 {
 	return RT_HIT_EVAL_FRAME + rt.eval_frame * XGPU_WORLD_RT_MATERIALS * 8u;
