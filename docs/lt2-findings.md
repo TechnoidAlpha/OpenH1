@@ -144,3 +144,11 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
    instead.
 18. **DLSS's Auto render scale applied only under Ray Reconstruction** (`d3d8_device.c` render_scale_dlss_auto): with
     Super Resolution it drew native 4K. Fixed on rt2/lt2 for every DLSS upscale of the ray-traced view.
+
+## Lane H, round 3 (the highlight's albedo ratio)
+
+- goat-rig run's private network (`unshare -rn`) hides `debug.telnet_console` from the host, and run.sh can't pass `--no-netns`. Classic's pass globals (`rasterizer_environment_*`) can't be switched in a headless A/B. Fix: a `debug.console_startup = "<commands>"` setting, which every lane's classic comparisons would use. Small.
+- lt2 has no counterpart of classic's specular lightmap pass. Outdoor metals get their highlights from it. LT2_IMAGE_STILL_DIRECTION already holds the dominant direction: a lobe toward it × still direct × the same albedo ratio would add it, with no rays. Queued.
+- Classic's highlight is the light's brightness × the shader's tint, with no light hue (`specular_light_brightness` is per light). Relayed to lane F.
+- The backend has no shader names, so material logs work by index only. Fix: a names record (index, tag path) from the game at load. Small.
+- Specular pass with no reflection: the compose's albedo is 0 there. Proposed fix: the material pass puts the specular-pass albedo in the specular-albedo target where the reflection albedo is 0, with one bit to say which it holds. Not built.
