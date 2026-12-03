@@ -110,25 +110,6 @@ Lt2LightMore lt2_light_more(uint row)
     return m;
 }
 
-// a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map, lt/e1.frag's concentric)
-vec2 lt2_lights_concentric(vec2 xi)
-{
-    vec2 o = xi * 2.0 - 1.0;
-    if (o.x == 0.0 && o.y == 0.0)
-        return vec2(0.0);
-    float r, theta;
-    if (abs(o.x) > abs(o.y))
-    {
-        r = o.x;
-        theta = 0.78539816 * (o.y / o.x);
-    }
-    else
-    {
-        r = o.y;
-        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
-    }
-    return r * vec2(cos(theta), sin(theta));
-}
 
 // ---------- the suns
 
@@ -149,7 +130,7 @@ vec3 lt2_sun_direction(int index, vec2 xi)
 {
     Lt2Light s = lt2_sun(index);
     Lt2LightMore m = lt2_light_more(uint(index));
-    vec2 disk = lt2_lights_concentric(xi);
+    vec2 disk = lt2_concentric(xi);
     float half_cos = cos(0.5 * s.extent.x), r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos);
     float sine = sqrt(max(1.0 - c * c, 0.0));
     vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
@@ -204,7 +185,7 @@ uint lt2_still_row(uint index)
 // ---------- a light's light at a point (the old pass's: lt/di.glsl's di_light, lt/e1.frag's helpers)
 
 // the range window: (1 - (d / range)^4)^2; 1 where the light has no range
-float lt2_lights_window(float d, float range)
+float lt2_range_window(float d, float range)
 {
     if (range <= 0.0)
         return 1.0;
@@ -213,7 +194,7 @@ float lt2_lights_window(float d, float range)
 }
 
 // a spot's cone at the emitter's cosine e (inner, outer: -1 none)
-float lt2_lights_cone_ramp(float e, float inner, float outer)
+float lt2_cone_ramp(float e, float inner, float outer)
 {
     if (outer <= -1.0)
         return 1.0;
@@ -223,7 +204,7 @@ float lt2_lights_cone_ramp(float e, float inner, float outer)
 }
 
 // the flashlight's cookie (the gel's brightness, gamma), bilinear, at a, b in -1 to 1 (each axis warped, xgpu.h)
-float lt2_lights_cookie_byte(int x, int y)
+float lt2_cookie_byte(int x, int y)
 {
     int k = y * LT2_COOKIE_SIZE + x, t = k >> 4;
     uvec4 words = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(t & (LT2_GRID_WIDTH - 1),
@@ -231,7 +212,7 @@ float lt2_lights_cookie_byte(int x, int y)
     return float((words[(k >> 2) & 3] >> uint((k & 3) * 8)) & 255u) / 255.0;
 }
 
-float lt2_lights_cookie(float a, float b)
+float lt2_cookie(float a, float b)
 {
     if (pass.lane[LT2_LANE_LIGHTS].w == 0u)
         return 1.0;
@@ -239,8 +220,8 @@ float lt2_lights_cookie(float a, float b)
     vec2 f = floor(xy), t = xy - f;
     ivec2 i0 = clamp(ivec2(f), ivec2(0), ivec2(LT2_COOKIE_SIZE - 1));
     ivec2 i1 = clamp(ivec2(f) + 1, ivec2(0), ivec2(LT2_COOKIE_SIZE - 1));
-    return mix(mix(lt2_lights_cookie_byte(i0.x, i0.y), lt2_lights_cookie_byte(i1.x, i0.y), t.x),
-        mix(lt2_lights_cookie_byte(i0.x, i1.y), lt2_lights_cookie_byte(i1.x, i1.y), t.x), t.y);
+    return mix(mix(lt2_cookie_byte(i0.x, i0.y), lt2_cookie_byte(i1.x, i0.y), t.x),
+        mix(lt2_cookie_byte(i0.x, i1.y), lt2_cookie_byte(i1.x, i1.y), t.x), t.y);
 }
 
 // the light's gel at p (linear: the old pass's pow(gel, 2.2)): 1 none; the cookie's from the gel's origin (0 outside
@@ -259,7 +240,7 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
         float a = dot(v, m.left) / (z * l.extent.z), b = dot(v, m.up) / (z * l.extent.z);
         if (abs(a) >= 1.0 || abs(b) >= 1.0)
             return vec3(0.0);
-        return vec3(pow(max(lt2_lights_cookie(a, b), 0.0), 2.2));
+        return vec3(pow(max(lt2_cookie(a, b), 0.0), 2.2));
     }
     vec3 v = p - l.position.xyz;
     vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
@@ -280,7 +261,7 @@ vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
 // a spot's and a panel's face their axis (the old pass's)
 vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 {
-    vec2 disk = lt2_lights_concentric(xi) * l.extent.x;
+    vec2 disk = lt2_concentric(xi) * l.extent.x;
     if (int(l.axis.w) == LT2_LIGHT_POINT)
     {
         vec3 w = normalize(p - centre);
@@ -298,7 +279,7 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     vec3 to = q - p;
     float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
     vec3 dir = to / d;
-    float window = lt2_lights_window(d, l.position.w);
+    float window = lt2_range_window(d, l.position.w);
     if (dot(n, dir) <= 0.0 || window <= 0.0)
         return vec3(0.0);
     int shape = int(l.axis.w);
@@ -307,7 +288,7 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = lt2_lights_cone_ramp(e, l.extent.w, l.colour.w) * e / max(d2, r2);
+        profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / max(d2, r2);
     }
     else if (shape == LT2_LIGHT_PANEL)
     {
