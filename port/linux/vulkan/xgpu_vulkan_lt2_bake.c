@@ -77,16 +77,15 @@ the disk cache's files of another are not read) */
 #define LT2_BAKE_SUNS 8
 #define LT2_BAKE_LAMPS_AT (4u + LT2_BAKE_SUNS * 16u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
-#define LT2_BAKE_LAMP_POINT 1u
-#define LT2_BAKE_LAMP_SPOT 2u
+#define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
 #define LT2_BAKE_KEEP 2u
 /* the most lamps: the level's emitters, the structure's self-illuminated
-triangles, lane D's still lights (a panel two triangles) */
+triangles, lane D's still lights */
 #define LT2_BAKE_SELF_LIT_MOST 8192
 #define LT2_BAKE_STILL_LIGHTS_MOST 1024
-#define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + 2 * LT2_BAKE_STILL_LIGHTS_MOST)
+#define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + LT2_BAKE_STILL_LIGHTS_MOST)
 #define LT2_BAKE_LAMP_WORDS (LT2_BAKE_LAMPS_AT + LT2_BAKE_LAMPS_MOST * 18u)
 /* the settings' defaults: the texels the lattice may take (the old store's
 2M: its density by the lightmap's texel, #1706), the samples a texel, the
@@ -100,6 +99,9 @@ level's emitters' set before it bakes without it (a level with none) */
 #define LT2_BAKE_SLICE_MOST (1u << 22)
 #define LT2_BAKE_FRAME_MS 25.0f
 #define LT2_BAKE_WAIT_SECONDS 3.0f
+/* (and for its lamps to have stayed the same this long: lane D's still
+lights are found over a map's first frames) */
+#define LT2_BAKE_STEADY_SECONDS 1.0f
 /* the most dispatches of the bake's a frame (a list's few texels take
 many passes a frame) */
 #define LT2_BAKE_DISPATCHES 96
@@ -145,7 +147,7 @@ static struct
 	uint64_t lights[2];
 	int have_emitters, lamps_uploaded, lamp_written;
 	uint64_t inputs;
-	float waited;
+	float waited, steady;
 	/* the key (0: none) */
 	uint64_t key[2];
 	/* the bake */
@@ -282,85 +284,31 @@ static void lt2_bake_sun(const float forward[3], const float up[3], const float 
 	lamp_words[1] = suns + 1u;
 }
 
-/* an orthonormal frame about a unit n (Duff et al.) */
-static void lt2_bake_frame(const float n[3], float t[3], float b[3])
-{
-	float s = n[2] >= 0.0f ? 1.0f : -1.0f, a = -1.0f / (s + n[2]), c = n[0] * n[1] * a;
-
-	t[0] = 1.0f + s * n[0] * n[0] * a;
-	t[1] = s * c;
-	t[2] = -s * n[0];
-	b[0] = c;
-	b[1] = s + n[1] * n[1] * a;
-	b[2] = -n[1];
-}
-
-/* lane D's still lights: point and spot lights as themselves, a panel as
-its two triangles, a sun (radius 0) among the suns; the count of suns it
-gave */
-static int lt2_bake_still_lights(void)
+/* lane D's still lights (point, spot and panel lights the game classed
+still and never seen to change): each a record naming its index in lane
+D's list, which the bake's kernel reads and evaluates with lane D's own
+functions (lt/lt2_lights.glsl: its units, falloff, cone, window and gel),
+drawn by its colour's luminance over the sphere */
+static void lt2_bake_still_lights(void)
 {
 	const struct xgpu_vulkan_lt2_light *lights = NULL;
-	int count = xgpu_vulkan_lt2_lights_still(&lights), index, suns = 0;
+	int count = xgpu_vulkan_lt2_lights_still(&lights), index;
 
 	if (count > LT2_BAKE_STILL_LIGHTS_MOST)
 		count = LT2_BAKE_STILL_LIGHTS_MOST;
-	for (index = 0; lights && index < count; index++)
+	for (index = 0; lights && index < count && bake.lamp_count < LT2_BAKE_LAMPS_MOST; index++)
 	{
-		const struct xgpu_vulkan_lt2_light *light = &lights[index];
-		int shape = (int)light->axis[3];
+		uint32_t at = LT2_BAKE_LAMPS_AT + bake.lamp_count * 16u;
+		float power = lt2_bake_luminance(lights[index].colour) * 4.0f * 3.14159265f;
 
-		if (shape == LT2_LIGHT_SUN || light->position[3] == 0.0f)
-		{
-			float t[3], b[3];
-
-			lt2_bake_frame(light->position, t, b);
-			lt2_bake_sun(light->position, t, b, light->extent[0] > 0.0f ? light->extent[0] : 0.0f, light->colour);
-			suns++;
+		if (!(power > 0.0f) || !isfinite(power))
 			continue;
-		}
-		if (shape == LT2_LIGHT_PANEL)
-		{
-			float t[3], b[3], c0[3], e1[3], e2[3], c2[3], m1[3], m2[3];
-			int k;
-
-			lt2_bake_frame(light->axis, t, b);
-			for (k = 0; k < 3; k++)
-			{
-				c0[k] = light->position[k] - t[k] * light->extent[0] - b[k] * light->extent[1];
-				e1[k] = 2.0f * t[k] * light->extent[0];
-				e2[k] = 2.0f * b[k] * light->extent[1];
-				c2[k] = c0[k] + e1[k] + e2[k];
-				m1[k] = -e1[k];
-				m2[k] = -e2[k];
-			}
-			/* (t x b is the axis: the lit side) */
-			(void)lt2_bake_triangle(c0, e1, e2, light->colour);
-			(void)lt2_bake_triangle(c2, m1, m2, light->colour);
-			continue;
-		}
-		if (bake.lamp_count < LT2_BAKE_LAMPS_MOST)
-		{
-			uint32_t at = LT2_BAKE_LAMPS_AT + bake.lamp_count * 16u, k;
-			float power = lt2_bake_luminance(light->colour) * 4.0f * 3.14159265f;
-
-			if (!(power > 0.0f) || !isfinite(power))
-				continue;
-			for (k = 0; k < 3; k++)
-			{
-				lt2_bake_put(at + k, light->position[k]);
-				lt2_bake_put(at + 4u + k, light->axis[k]);
-				lt2_bake_put(at + 8u + k, 0.0f);
-				lt2_bake_put(at + 12u + k, light->colour[k]);
-			}
-			lamp_words[at + 3u] = shape == LT2_LIGHT_SPOT ? LT2_BAKE_LAMP_SPOT : LT2_BAKE_LAMP_POINT;
-			lt2_bake_put(at + 7u, light->position[3] > 0.0f ? light->position[3] : 0.0f);
-			lt2_bake_put(at + 11u, shape == LT2_LIGHT_SPOT ? light->colour[3] : -1.0f);
-			lt2_bake_put(at + 15u, power);
-			bake.lamp_count++;
-		}
+		memset(&lamp_words[at], 0, sizeof(uint32_t) * 16u);
+		lamp_words[at + 3u] = LT2_BAKE_LAMP_STILL;
+		lamp_words[at + 4u] = (uint32_t)index;
+		lt2_bake_put(at + 15u, power);
+		bake.lamp_count++;
 	}
-	return suns;
 }
 
 /* the suns of the light list, as the old pass's sun rows take them
@@ -476,8 +424,8 @@ static void lt2_bake_lamps_make(void)
 	lit_count = xgpu_vulkan_rt_store_emitters(self_lit, LT2_BAKE_SELF_LIT_MOST);
 	for (index = 0; index < lit_count; index++)
 		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
-	if (!lt2_bake_still_lights())
-		lt2_bake_list_suns();
+	lt2_bake_still_lights();
+	lt2_bake_list_suns();
 	lamp_words[0] = bake.lamp_count;
 	lt2_bake_alias();
 	bake.lamp_used = LT2_BAKE_LAMPS_AT + bake.lamp_count * 18u;
@@ -935,7 +883,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.count = texels;
 		bake.state = LT2_BAKE_WAITING;
 		bake.ready = 0;
-		bake.waited = 0.0f;
+		bake.waited = bake.steady = 0.0f;
 		bake.inputs = 0;
 		bake.key[0] = bake.key[1] = 0;
 		bake.boxes_count = bake.boxes_all = 0;
@@ -947,6 +895,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		}
 	}
 	bake.waited += frame->delta > 0.0f ? frame->delta : 0.0f;
+	bake.steady += frame->delta > 0.0f ? frame->delta : 0.0f;
 	/* (the lamps made again where what they come from changed; the bake
 	again only where they did: a set sent again the same is the same) */
 	inputs = lt2_bake_inputs() ^ bake.made;
@@ -960,11 +909,18 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		if (!memcmp(before, bake.lights, sizeof(before)) && bake.lamp_written)
 			bake.lamps_uploaded = 1;
 		bake.lamp_written = 1;
-		if (bake.state != LT2_BAKE_WAITING && memcmp(before, bake.lights, sizeof(before)))
+		/* (a whole bake under way begun again; a whole one kept: what a
+		light's change reaches is lane D's boxes', baked again from them,
+		lt2_bake_boxes) */
+		if (memcmp(before, bake.lights, sizeof(before)))
 		{
-			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: baked again");
-			bake.state = LT2_BAKE_WAITING;
-			bake.ready = 0;
+			bake.steady = 0.0f;
+			if ((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) && !bake.list_mode)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed while it baked: begun again");
+				bake.state = LT2_BAKE_WAITING;
+				bake.ready = 0;
+			}
 		}
 	}
 	/* (the buffers' writes here, before the frame's dispatches name them:
@@ -976,8 +932,11 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	}
 	/* (waiting: for the level's emitters' set (a few frames' records), or a
 	while for a level with none; then the cache, else a bake) */
-	if (bake.state == LT2_BAKE_WAITING && (bake.have_emitters || bake.waited >= LT2_BAKE_WAIT_SECONDS))
+	if (bake.state == LT2_BAKE_WAITING && (bake.have_emitters || bake.waited >= LT2_BAKE_WAIT_SECONDS) &&
+		bake.steady >= LT2_BAKE_STEADY_SECONDS)
 	{
+		/* (what changed before it begins is in it) */
+		bake.boxes_count = bake.boxes_all = 0;
 		uint32_t settings[3];
 
 		lt2_bake_hash_start(bake.key);
@@ -1011,6 +970,13 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 	if (bake.present && bake.texels && bake.lamps && bake.list)
 	{
+		const float (*boxes)[2][3] = NULL;
+		int changed = xgpu_vulkan_lt2_lights_changed(&boxes);
+
+		/* (what lane D's lights' changes reach this frame: baked again
+		once the bake is whole, lt2_bake_boxes) */
+		if (changed > 0 && boxes)
+			xgpu_vulkan_lt2_bake_changed(boxes, changed);
 		if (bake.state == LT2_BAKE_STARTING)
 			lt2_bake_empty(frame);
 		if (bake.state == LT2_BAKE_BAKING)
@@ -1059,7 +1025,9 @@ void xgpu_vulkan_lt2_bake_changed(const float (*boxes)[2][3], int count)
 {
 	int index;
 
-	if (!boxes || count <= 0 || bake.state == LT2_BAKE_NONE)
+	/* (a bake not yet begun takes the world as it is when it begins) */
+	if (!boxes || count <= 0 || bake.state == LT2_BAKE_NONE || bake.state == LT2_BAKE_WAITING ||
+		(bake.state == LT2_BAKE_STARTING && !bake.list_mode))
 		return;
 	/* (kept until the bake under way is whole: then baked again, the
 	texels in them alone) */

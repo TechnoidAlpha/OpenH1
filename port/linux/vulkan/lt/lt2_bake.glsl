@@ -8,8 +8,8 @@
 // placement: a sub-triangle about the lattice point, the hat's density in it, moved onto the surface the vertex
 // normals describe, Hanika 2021), at the triangle's interpolated normal:
 //   - the still lamps' direct light: RIS over LT2_BAKE_CANDIDATES lamps drawn by their power (the level's emissive
-//     triangles, each drawn by the solid angle it fills where that is well defined; lane D's still point and spot
-//     lights), one shadow ray through the still world (RT_MASK_STRUCTURE: the structure and the scenery that never
+//     triangles, each drawn by the solid angle it fills where that is well defined; lane D's still point, spot and
+//     panel lights, by lane D's own functions), one shadow ray through the still world (RT_MASK_STRUCTURE: the structure and the scenery that never
 //     moves), alpha-tested, tinted by the transparent surfaces it passes; its direction for the dominant direction;
 //   - the suns' direct light (one ray a sun, its disk sampled), for the bounce only;
 //   - the gather: the sky's light and every bounce, two techniques by the balance heuristic: one cosine ray (at its
@@ -33,8 +33,8 @@
 #define LT2_BAKE_SUNS 8u
 #define LT2_BAKE_LAMPS_AT (4u + LT2_BAKE_SUNS * 16u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
-#define LT2_BAKE_LAMP_POINT 1u
-#define LT2_BAKE_LAMP_SPOT 2u
+// (lane D's still light: its index in lane D's still list, word 4; lt/lt2_lights.glsl evaluates it)
+#define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_CANDIDATES 8
 // (a dispatch's threads a row: its groups of 64 in x at most 16384, rows in y)
 #define LT2_BAKE_ROW (16384u * 64u)
@@ -213,6 +213,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 }
 
 #include "material.glsl"
+#include "lt2_lights.glsl"
 
 // (lt/e1.frag's: a transparent material's flag and transmission)
 #define LT2_MATERIAL_TRANSPARENT 4u
@@ -510,13 +511,13 @@ float lt2_bake_triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inou
 
 // lamp k's light at p (n: the normal the light is taken for; flat: the surface's own, whose side a ray leaves from),
 // unshadowed, E / pi, for its point xi; its point (where the shadow ray ends) into y, and the density its point was
-// drawn with into density (over area, a triangle's; 1 a point light's: its chance alone)
+// drawn with into density (over area, a triangle's; 1 lane D's light's: its chance alone)
 vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density)
 {
     uint at = LT2_BAKE_LAMPS_AT + k * 16u;
     vec4 w0 = lt2_bake_vec4(at), w1 = lt2_bake_vec4(at + 4u), w2 = lt2_bake_vec4(at + 8u),
         w3 = lt2_bake_vec4(at + 12u);
-    uint kind = floatBitsToUint(w0.w);
+    uint kind = lt2_bake_word(at + 3u);
     y = w0.xyz;
     density = 1.0;
     if (kind == LT2_BAKE_LAMP_TRIANGLE)
@@ -538,17 +539,18 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
         y = lt2_bake_offset(y, normal);
         return w3.rgb * (emitting * lit / (LT2_BAKE_PI * d2));
     }
-    // (a point or spot light: E / pi = colour x cos / d^2 within its range and cone)
+    // (lane D's still light, by its own functions: a point of its emitter, its light there; drawn by its chance alone)
+    uint index = lt2_bake_word(at + 4u);
+    if (index >= lt2_still_count())
+        return vec3(0.0);
+    uint row = lt2_still_row(index);
+    Lt2Light light = lt2_light_record(row);
+    Lt2LightMore more = lt2_light_more(row);
+    y = lt2_light_point(light, more, light.position.xyz, p, xi);
     vec3 to = y - p;
-    float d2 = dot(to, to);
-    if (!(d2 > 1.0e-8))
+    if (!(dot(to, to) > 1.0e-8) || dot(flat_n, to) <= 0.0)
         return vec3(0.0);
-    vec3 l = to * inversesqrt(d2);
-    float lit = dot(n, l);
-    if (lit <= 0.0 || dot(flat_n, l) <= 0.0 || (w1.w > 0.0 && d2 > w1.w * w1.w) ||
-        (kind == LT2_BAKE_LAMP_SPOT && dot(-l, w1.xyz) < w2.w))
-        return vec3(0.0);
-    return w3.rgb * (lit / d2);
+    return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 
 // the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn by their power, one by its unshadowed light's
