@@ -4,7 +4,8 @@
 // (LT2_IMAGE_FINAL: RGBA32F, twice the frame's width), as the old pass's FINAL writes it with the level lit live
 // (lt/e1.frag's FINAL with LIGHTS_REAL: no sun share taken off, alpha 1): its left half the diffuse light, E / pi;
 // its right half the reflections' radiance. The diffuse light is
-//   a structure pixel the bake holds: still x the share the objects leave (movers' a) + direct
+//   a structure pixel the bake holds: still x the share the objects leave (movers' a) + the objects' bounce
+//                                      (movers' rgb there) + direct
 //   an object's pixel:                 the probes' still light (movers' rgb) x the share other objects leave
 //                                      (movers' a) + direct
 //   else:                              direct
@@ -38,9 +39,13 @@ void main()
     vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel), direct = lt2_fetch(LT2_IMAGE_DIRECT, pixel);
     vec4 movers = lt2_fetch(LT2_IMAGE_MOVERS, pixel), reflected = lt2_fetch(LT2_IMAGE_REFLECT, pixel);
     vec3 diffuse = direct.rgb;
+    // (a pixel with no triangle found but a surface the pre-pass drew is an object's: lane G's grid lights it, as
+    // lane B's vis misses some scenery placements, docs/lt2-findings.md)
+    bool object = v.kind != LT2_VIS_KIND_NONE ||
+        (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_PRESENT) != 0u;
     if (v.kind == LT2_VIS_KIND_STRUCTURE && still.a > 0.0)
-        diffuse += still.rgb * movers.a;
-    else if (v.kind != LT2_VIS_KIND_NONE)
+        diffuse += still.rgb * movers.a + movers.rgb; // (the objects' shadow on the still light, and their bounce)
+    else if (object)
         diffuse += movers.rgb * movers.a;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
     vec3 highlight = lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb;
