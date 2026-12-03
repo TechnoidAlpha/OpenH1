@@ -29,7 +29,7 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 1
 /* the descriptor pools in turn: one a frame in flight and more, each reset
 once the GPU is done with the submission that last used it */
 #define LT2_POOLS 8
-#define LT2_POOL_SETS 64
+#define LT2_POOL_SETS 256
 #define LT2_KERNELS_MOST 64
 
 static struct
@@ -57,7 +57,7 @@ static struct
 	struct xgpu_vulkan_image *blank_float, *blank_uint;
 	struct xgpu_vulkan_buffer *blank_buffer;
 	struct xgpu_vulkan_image *final;
-	int said_none, said_drawn;
+	int said_none, said_drawn, said_full;
 	/* the lighting scale's: the lanes' inputs, guides and materials at the
 	lighting's resolution, the light there, the frame buffer (word 0 the
 	upsample's unmatched pixels) */
@@ -361,8 +361,26 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 	allocate.descriptorPool = lt2.pools[lt2.pool];
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts = &lt2.layout;
+	/* (a full pool: the next one the GPU is done with, its sets this
+	submission's from now; none free, the dispatch not drawn, said once) */
 	if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &set) != VK_SUCCESS)
-		return VK_NULL_HANDLE;
+	{
+		int next = (lt2.pool + 1) % LT2_POOLS;
+
+		if (lt2.pool_used[next] && xgpu_vulkan_completed() < lt2.pool_used[next])
+		{
+			if (!lt2.said_full)
+				host_logf(HOST_LOG_WARN, "vulkan: lt2: every descriptor pool in use: a dispatch not drawn");
+			lt2.said_full = 1;
+			return VK_NULL_HANDLE;
+		}
+		lt2.pool = next;
+		lt2.vkResetDescriptorPool(lt2.device, lt2.pools[lt2.pool], 0);
+		lt2.pool_used[lt2.pool] = xgpu_vulkan_serial();
+		allocate.descriptorPool = lt2.pools[lt2.pool];
+		if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &set) != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+	}
 	for (k = 0; k < LT2_IMAGES; k++)
 	{
 		struct xgpu_vulkan_image *image = internal->images[k];
