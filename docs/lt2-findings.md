@@ -152,3 +152,4 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 - Classic's highlight is the light's brightness × the shader's tint, with no light hue (`specular_light_brightness` is per light). Relayed to lane F.
 - The backend has no shader names, so material logs work by index only. Fix: a names record (index, tag path) from the game at load. Small.
 - Specular pass with no reflection: the compose's albedo is 0 there. Proposed fix: the material pass puts the specular-pass albedo in the specular-albedo target where the reflection albedo is 0, with one bit to say which it holds. Not built.
+- Decided (maintainer): the changing lights' highlight keeps the light's colour. Classic's specular pass uses only the light's brightness, an era limit (the combiner's two constants hold the material's specular colours). lt2 departs from classic here on purpose.
