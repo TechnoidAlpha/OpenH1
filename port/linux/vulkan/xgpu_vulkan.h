@@ -927,6 +927,16 @@ none: xgpu_vulkan_lt_glass_set) */
 kernels read: lt/sky.glsl's sky_map; the bounced light's stand-in, a 1x1 of
 zeros (no sky light), where there is none: xgpu_vulkan_lt_sky_set) */
 #define XGPU_VULKAN_BINDING_LT_SKY 14
+/* (and lt2's light as the output's pixels read it, with no light image at
+the output's resolution: lt/lt2_light_read.glsl. Its light at the lighting's
+resolution is the bounced light's binding (XGPU_VULKAN_BINDING_RT_BOUNCE);
+these XGPU_VULKAN_LT2_READS more, from XGPU_VULKAN_BINDING_LT2_READ: the
+pre-pass's inputs and guides at the lighting's resolution, its inputs and
+guides at the output's, lane H's reflect image, its mirrors at the output's
+resolution, lane F's suns at the output's; the bounced light's stand-in where
+none: xgpu_vulkan_lt2_read_set) */
+#define XGPU_VULKAN_BINDING_LT2_READ 16
+#define XGPU_VULKAN_LT2_READS 7
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
@@ -945,6 +955,9 @@ void xgpu_vulkan_lt_glass_set(struct xgpu_vulkan_image *image);
 /* the sky map the occlusion's sets name from now on
 (XGPU_VULKAN_BINDING_LT_SKY; NULL: the stand-in, none) */
 void xgpu_vulkan_lt_sky_set(struct xgpu_vulkan_image *image);
+/* lt2's light's readers' images the occlusion's sets name from now on, in
+XGPU_VULKAN_BINDING_LT2_READ's order (NULL each: the stand-in) */
+void xgpu_vulkan_lt2_read_set(struct xgpu_vulkan_image *const images[XGPU_VULKAN_LT2_READS]);
 int xgpu_vulkan_lt_grid_bound(const struct xgpu_vulkan_image *image);
 /* display.rt_bounce's passes (xgpu_vulkan_gi.c): the window's lights (the
 stream's RT_BOUNCE), the passes drawn after the pre-pass (its inputs and

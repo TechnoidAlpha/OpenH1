@@ -84,6 +84,10 @@ static struct
 	unsigned long frames;
 	/* lane V made and bound the fog grid this frame */
 	int volume;
+	/* lt2's light as its readers read it this frame (lt/lt2_light_read.glsl:
+	xgpu_vulkan_lt2_light_read), valid where read_valid */
+	struct xgpu_vulkan_lt2_light_read read;
+	int read_valid;
 	/* the slots a dispatch wrote whose image is no storage image, said
 	once each */
 	uint32_t said_unwritable[(LT2_IMAGES + 31) / 32];
@@ -1139,4 +1143,13 @@ off) */
 int xgpu_vulkan_lt2_volume_drawn(void)
 {
 	return lt2.on && lt2.volume;
+}
+
+int xgpu_vulkan_lt2_light_read(struct xgpu_vulkan_lt2_light_read *read)
+{
+	memset(read, 0, sizeof(*read));
+	if (!lt2.on || !lt2.read_valid)
+		return 0;
+	*read = lt2.read;
+	return read->light != NULL;
 }

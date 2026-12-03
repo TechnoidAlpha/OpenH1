@@ -1,0 +1,370 @@
+// LT2_LIGHT_READ.GLSL
+//
+// lt2's light as the output's pixels read it, with no light image at the output's resolution (docs/lt2.md, "option
+// B"): every reader of lt2's light (the compose, lt/compose.frag; Halo's own draws that read display.rt_bounce's
+// binding: forward glass and water, the models' reflections) reads the light at the lighting's resolution through
+// lt2_light_at, which does at one output pixel what lt/lt2_scale_up.comp did for the whole window:
+//   - a joint upsample on the pixel's own surface: the 4 lighting texels of the bilinear tent about it, each kept only
+//     where it is of the pixel's owner, its point on the pixel's plane (within 3 tolerances: 1% of the distance) and its
+//     normal alike (0.9), weighed by the tent, its plane (exp(-plane^2)) and its shaded normal (cs^16); where the tent
+//     keeps none, the 4 x 4 about it by a Gaussian under the same tests; where those keep none, the most alike texel
+//     of the same owner (none: no light). Tested cheapest first (owner, plane, normal), and a flat interior (all 4 of
+//     the pixel's surface, within a quarter of a tolerance of its plane, normals and shaded normals alike within
+//     0.995, each half's and the highlight's luminance alike within 3%, not a mirror's pixel) takes the plain
+//     bilinear blend, the weights it skips between 0.87 and 1 over light that agrees: the same to 0.2%;
+//   - the lights' highlight (the left half's alpha, lt/lt2_highlight.glsl) unpacked, weighed as the light, packed
+//     again;
+//   - lane H's mirrors at the output's resolution: at a mirror's pixel the lighting's reflection (the reflect image's,
+//     under the same weights) is taken out of the right half and the mirror's put in;
+//   - lane F's suns at the output's resolution (HALO_LT2_SUNS_FULL) added to the left half.
+// At lighting scale 1 the light is the output's: the texel at the pixel, read as it is.
+// The upsample's count of pixels with none of their surface near (lt2_scale_up's frame buffer word) is not kept: a
+// reader is a draw's fragment, with no buffer to count into.
+//
+// What it returns is what the old light image (LT2_IMAGE_FINAL at the output's resolution) held at the pixel: the left
+// half (reflection_half false) the diffuse light, E / pi, and the highlight packed in its alpha; the right half the
+// reflections' radiance and 1. lt2_light_both gives both at once (one walk of the taps).
+//
+// ---------- the bindings (the occlusion set, XGPU_VULKAN_SET_OCCLUSION; xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT2_*)
+// The includer that declares them itself defines LT2_LIGHT_READ_DECLARED first; else they are declared here, in set
+// LT2_LIGHT_READ_SET (3 where not defined):
+//   RT_BOUNCE (10)  lt2_read_light      sampler2D   the light at the lighting's resolution (lt2_final's): 2 W x (H + 1)
+//                                                   RGBA32F; texel (x, y) the left half, (x + W, y) the right; its row H
+//                                                   the reader's parameters (below)
+//   16              lt2_read_inputs     usampler2D  the pre-pass's inputs at the lighting's resolution
+//   17              lt2_read_guides     usampler2D  ... its guides
+//   18              lt2_read_full_inputs usampler2D the pre-pass's inputs at the output's resolution
+//   19              lt2_read_full_guides usampler2D ... its guides
+//   20              lt2_read_reflect    sampler2D   lane H's reflect image (the lighting's)
+//   21              lt2_read_mirrors    sampler2D   lane H's mirrors at the output's resolution (a > 0 a mirror's pixel)
+//   22              lt2_read_suns       sampler2D   lane F's suns at the output's resolution
+// Where a binding has nothing (no mirrors, no output-resolution suns), the parameters' flags say so and it is not
+// read. The host binds them all (xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_light_read, xgpu_vulkan.c's occlusion set).
+//
+// ---------- the parameters (the light image's row H, texels 0 to 7, each four floats, written by lt/lt2_final.comp)
+//   0  the lighting's window corners (the uniforms' corners at the lighting's resolution)
+//   1  the lighting's rectangle (the texels lit)
+//   2  x W (the lighting's width: the right half's offset), y the scale, z flags (LT2_READ_MIRRORS, LT2_READ_SUNS), w 0
+//   3  the output's window corners (the pixels a reader's gl_FragCoord counts)
+//   4 to 7  the camera (xgpu_world_ao_pass's camera[0..3]: lt/camera.glsl's, camera[2].w the first-person weapon's
+//           tangents)
+
+#ifndef LT2_LIGHT_READ_GLSL
+#define LT2_LIGHT_READ_GLSL
+
+#include "camera.glsl"
+#include "lt2_highlight.glsl"
+
+#define LT2_READ_MIRRORS 1u
+#define LT2_READ_SUNS 2u
+#define LT2_READ_PARAMETERS 8
+// (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
+#define LT2_READ_PRESENT 0x400u
+#define LT2_READ_FIRST_PERSON 65535u
+
+#ifndef LT2_LIGHT_READ_DECLARED
+#ifndef LT2_LIGHT_READ_SET
+#define LT2_LIGHT_READ_SET 3
+#endif
+layout(set = LT2_LIGHT_READ_SET, binding = 10) uniform sampler2D lt2_read_light;
+layout(set = LT2_LIGHT_READ_SET, binding = 16) uniform usampler2D lt2_read_inputs;
+layout(set = LT2_LIGHT_READ_SET, binding = 17) uniform usampler2D lt2_read_guides;
+layout(set = LT2_LIGHT_READ_SET, binding = 18) uniform usampler2D lt2_read_full_inputs;
+layout(set = LT2_LIGHT_READ_SET, binding = 19) uniform usampler2D lt2_read_full_guides;
+layout(set = LT2_LIGHT_READ_SET, binding = 20) uniform sampler2D lt2_read_reflect;
+layout(set = LT2_LIGHT_READ_SET, binding = 21) uniform sampler2D lt2_read_mirrors;
+layout(set = LT2_LIGHT_READ_SET, binding = 22) uniform sampler2D lt2_read_suns;
+#endif
+
+// ---------- the parameters, read once a pixel
+struct Lt2Read
+{
+    ivec4 corners, rectangle, full_corners;
+    int width, scale;
+    uint flags;
+    vec4 camera[4];
+};
+
+Lt2Read lt2_read_parameters()
+{
+    Lt2Read r;
+    int row = textureSize(lt2_read_light, 0).y - 1;
+    r.corners = ivec4(texelFetch(lt2_read_light, ivec2(0, row), 0));
+    r.rectangle = ivec4(texelFetch(lt2_read_light, ivec2(1, row), 0));
+    vec4 sizes = texelFetch(lt2_read_light, ivec2(2, row), 0);
+    r.width = int(sizes.x);
+    r.scale = int(sizes.y);
+    r.flags = uint(sizes.z);
+    r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
+    for (int k = 0; k < 4; k++)
+        r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
+    return r;
+}
+
+// ---------- the geometry
+
+vec3 lt2_read_unfold(vec2 e)
+{
+    vec2 a = abs(e);
+    float z = 1.0 - a.x - a.y;
+    float t = max(-z, 0.0);
+    vec2 f = e + vec2(e.x >= 0.0 ? -t : t, e.y >= 0.0 ? -t : t);
+    return normalize(vec3(f, z));
+}
+
+vec2 lt2_read_to_screen(vec2 at, ivec4 c)
+{
+    return (at - vec2(c.xy)) * 2.0 / vec2(c.zw - c.xy) - 1.0;
+}
+
+vec2 lt2_read_from_screen(vec2 screen, ivec4 c)
+{
+    return vec2(c.xy) + (screen + 1.0) * 0.5 * vec2(c.zw - c.xy);
+}
+
+// the unit ray through a screen point (-1 to 1 over corners), its owner's projection (the weapon's tangents its own)
+vec3 lt2_read_ray(Lt2Read r, vec2 screen, uint owner)
+{
+    float t = (owner & 0xFFFFu) == LT2_READ_FIRST_PERSON && r.camera[2].w > 0.0 ? r.camera[2].w : 1.0;
+    return normalize(camera_ray(r.camera[1].xyz, r.camera[2].xyz, r.camera[3].xyz, screen, t));
+}
+
+// the shaded normal from a guide's word, the geometric n where it has none or one turned away (as lt2_surface)
+vec3 lt2_read_shaded(uint word, vec3 n)
+{
+    vec3 s = lt2_read_unfold(unpackSnorm2x16(word));
+    return dot(s, s) < 0.5 || dot(s, n) < 0.0 ? n : s;
+}
+
+float lt2_read_pow16(float x)
+{
+    x *= x;
+    x *= x;
+    x *= x;
+    return x * x;
+}
+
+float lt2_read_luminance(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// ---------- the walk
+
+// the pixel's surface
+struct Lt2ReadPixel
+{
+    uint owner;
+    vec3 n, s, p;
+    float tolerance;
+    bool mirror;
+};
+
+// the light gathered: each half, the highlight, the mirror's lighting reflection; their weight
+struct Lt2ReadSum
+{
+    vec3 left, right, highlight, reflection;
+    float weight;
+};
+
+Lt2ReadSum lt2_read_none()
+{
+    Lt2ReadSum a;
+    a.left = a.right = a.highlight = a.reflection = vec3(0.0);
+    a.weight = 0.0;
+    return a;
+}
+
+// a lighting texel's light (its point's ray not read: the caller's tests have) into a, weighed w
+void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2ReadSum a)
+{
+    vec4 left = texelFetch(lt2_read_light, texel, 0);
+    a.left += w * left.rgb;
+    a.highlight += w * lt2_highlight_unpack(left.a);
+    a.right += w * texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).rgb;
+    if (g.mirror)
+    {
+        vec4 reflected = texelFetch(lt2_read_reflect, texel, 0);
+        a.reflection += w * (reflected.a > 0.0 ? reflected.rgb : vec3(0.0));
+    }
+    a.weight += w;
+}
+
+// a lighting texel's tests for the pixel, cheapest first: false where it is not of the pixel's owner, else its plane
+// distance (in tolerances), its normal and that normal's cosine with the pixel's
+bool lt2_read_test(Lt2Read r, Lt2ReadPixel g, ivec2 texel, out float plane, out float cn, out vec3 n)
+{
+    plane = 1.0e9;
+    cn = -1.0;
+    n = vec3(0.0, 0.0, 1.0);
+    if (any(lessThan(texel, r.rectangle.xy)) || any(greaterThanEqual(texel, r.rectangle.zw)))
+        return false;
+    uvec4 w = texelFetch(lt2_read_inputs, texel, 0);
+    if ((w.y & LT2_READ_PRESENT) == 0u || w.w != g.owner)
+        return false;
+    vec3 p = lt2_read_ray(r, lt2_read_to_screen(vec2(texel) + 0.5, r.corners), w.w) * uintBitsToFloat(w.z);
+    plane = abs(dot(p - g.p, g.n)) / g.tolerance;
+    n = lt2_read_unfold(unpackSnorm2x16(w.x));
+    cn = dot(g.n, n);
+    return true;
+}
+
+// ... and its shaded normal's cosine with the pixel's (read only where the cheaper tests leave it wanted)
+float lt2_read_cs(Lt2ReadPixel g, ivec2 texel, vec3 n)
+{
+    return dot(g.s, lt2_read_shaded(texelFetch(lt2_read_guides, texel, 0).x, n));
+}
+
+// the tent's 4 taps about at (base its floor, f the pixel's place in it); its weight 0 where none is kept
+Lt2ReadSum lt2_read_tent(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f)
+{
+    float plane[4], cs[4];
+    uint kept = 0u;
+    bool even = !g.mirror;
+    vec3 low = vec3(1.0e30), high = vec3(-1.0e30);
+    for (int k = 0; k < 4; k++)
+    {
+        ivec2 texel = base + ivec2(k & 1, k >> 1);
+        float cn;
+        vec3 n;
+        plane[k] = 0.0;
+        cs[k] = 0.0;
+        if (!lt2_read_test(r, g, texel, plane[k], cn, n) || plane[k] > 3.0 || cn < 0.9)
+        {
+            even = false;
+            continue;
+        }
+        cs[k] = lt2_read_cs(g, texel, n);
+        kept |= 1u << k;
+        even = even && plane[k] < 0.25 && cn > 0.995 && cs[k] > 0.995;
+        if (even)
+        {
+            vec4 left = texelFetch(lt2_read_light, texel, 0);
+            vec3 lum = vec3(lt2_read_luminance(left.rgb),
+                lt2_read_luminance(texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).rgb),
+                lt2_read_luminance(lt2_highlight_unpack(left.a)));
+            low = min(low, lum);
+            high = max(high, lum);
+        }
+    }
+    // (a flat interior: its 4 texels' light alike within 3%, each half's and the highlight's)
+    even = even && all(lessThanEqual(high - low, 0.03 * low + 1.0e-4));
+    Lt2ReadSum a = lt2_read_none();
+    for (int k = 0; k < 4; k++)
+    {
+        if ((kept & (1u << k)) == 0u)
+            continue;
+        ivec2 o = ivec2(k & 1, k >> 1);
+        vec2 d = vec2(o) - f;
+        float w = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+        if (!even)
+            w *= exp(-plane[k] * plane[k]) * lt2_read_pow16(max(cs[k], 0.0));
+        lt2_read_add(r, g, base + o, w, a);
+    }
+    return a;
+}
+
+// where the tent kept none: the 4 x 4 about it by a Gaussian under the same tests, else the most alike texel of the
+// pixel's owner (none: no light). (The tent's own sum over the 4 x 4 is the same 4 taps', none, and is not formed)
+Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f)
+{
+    Lt2ReadSum wide = lt2_read_none();
+    float best = -1.0e9;
+    int best_k = -1;
+    for (int k = 0; k < 16; k++)
+    {
+        ivec2 o = ivec2(k % 4 - 1, k / 4 - 1);
+        float plane, cn;
+        vec3 n;
+        if (!lt2_read_test(r, g, base + o, plane, cn, n))
+            continue;
+        float cs = lt2_read_cs(g, base + o, n);
+        float alike = cn + cs - 0.1 * min(plane, 10.0);
+        if (alike > best)
+        {
+            best = alike;
+            best_k = k;
+        }
+        if (cn < 0.9 || plane > 3.0)
+            continue;
+        vec2 d = vec2(o) - f;
+        lt2_read_add(r, g, base + o, exp(-dot(d, d) * 0.5) * exp(-plane * plane) * lt2_read_pow16(max(cs, 0.0)), wide);
+    }
+    if (wide.weight > 1.0e-4)
+    {
+        float k = 1.0 / wide.weight;
+        wide.left *= k;
+        wide.right *= k;
+        wide.highlight *= k;
+        wide.reflection *= k;
+        return wide;
+    }
+    Lt2ReadSum one = lt2_read_none();
+    if (best_k >= 0)
+        lt2_read_add(r, g, base + ivec2(best_k % 4 - 1, best_k / 4 - 1), 1.0, one);
+    return one;
+}
+
+// both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them
+void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
+{
+    Lt2Read r = lt2_read_parameters();
+    left = vec4(0.0, 0.0, 0.0, lt2_highlight_pack(vec3(0.0)));
+    right = vec4(0.0, 0.0, 0.0, 1.0);
+    if (any(lessThan(pixel, r.full_corners.xy)) || any(greaterThanEqual(pixel, r.full_corners.zw)))
+        return;
+    // (scale 1: the light is the output's, the texel at the pixel)
+    if (r.scale <= 1)
+    {
+        left = texelFetch(lt2_read_light, pixel, 0);
+        right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
+        return;
+    }
+    uvec4 words = texelFetch(lt2_read_full_inputs, pixel, 0);
+    if ((words.y & LT2_READ_PRESENT) == 0u)
+    {
+        left = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    Lt2ReadPixel g;
+    g.owner = words.w;
+    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+    float distance = uintBitsToFloat(words.z);
+    g.tolerance = 0.01 * distance + 1.0e-4;
+    g.n = lt2_read_unfold(unpackSnorm2x16(words.x));
+    g.s = lt2_read_shaded(texelFetch(lt2_read_full_guides, pixel, 0).x, g.n);
+    g.p = lt2_read_ray(r, screen, g.owner) * distance;
+    vec4 mirror = (r.flags & LT2_READ_MIRRORS) != 0u ? texelFetch(lt2_read_mirrors, pixel, 0) : vec4(0.0);
+    g.mirror = mirror.a > 0.0;
+    vec2 at = lt2_read_from_screen(screen, r.corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    Lt2ReadSum a = lt2_read_tent(r, g, base, f);
+    if (a.weight > 1.0e-3)
+    {
+        float k = 1.0 / a.weight;
+        a.left *= k;
+        a.right *= k;
+        a.highlight *= k;
+        a.reflection *= k;
+    }
+    else
+        a = lt2_read_fallback(r, g, base, f);
+    // (a mirror's reflection at the output's resolution in the lighting's place)
+    if (g.mirror)
+        a.right = max(a.right - a.reflection, vec3(0.0)) + mirror.rgb;
+    // (the suns at the output's resolution, where on: their light at this pixel, not upsampled)
+    if ((r.flags & LT2_READ_SUNS) != 0u)
+        a.left += texelFetch(lt2_read_suns, pixel, 0).rgb;
+    left = vec4(a.left, lt2_highlight_pack(max(a.highlight, vec3(0.0))));
+    right = vec4(a.right, 1.0);
+}
+
+vec4 lt2_light_at(ivec2 pixel, bool reflection_half)
+{
+    vec4 left, right;
+    lt2_light_both(pixel, left, right);
+    return reflection_half ? right : left;
+}
+
+#endif
