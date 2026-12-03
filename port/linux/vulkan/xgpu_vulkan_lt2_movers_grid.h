@@ -45,19 +45,14 @@ fastest: (slot's x * 8 + k, slot's y + side_y * (slot's z + side_z * cascade)) *
 /* the most slots a cascade's walk looks at a frame (a box that moved walks
 from its middle again, past the probes it still holds) */
 #define LT2_PROBES_WALK_MOST 32768
-/* the most still lights the probes take */
-#define LT2_PROBES_LIGHTS_MOST 1024
 /* the state buffer's words (LT2_BUFFER_OWN_MOVERS + 1): the header (each
-cascade's origin cell xyz and spacing, 4 words; then the still lights'
-count at word 8), each slot's stamp (2 words, cascade by cascade), the
-frame's fill list (a slot | its cascade << 20 a word), the still lights
-(16 words each, struct xgpu_vulkan_lt2_light) */
+cascade's origin cell xyz and spacing, 4 words), each slot's stamp (2
+words, cascade by cascade), the frame's fill list (a slot | its cascade <<
+20 a word) */
 #define LT2_PROBES_HEADER_WORDS 64
-#define LT2_PROBES_LIGHT_COUNT_WORD 8
 #define LT2_PROBES_STAMPS_AT LT2_PROBES_HEADER_WORDS
 #define LT2_PROBES_FILL_AT (LT2_PROBES_STAMPS_AT + 2 * LT2_PROBES_CASCADES * LT2_PROBES_PER_CASCADE)
-#define LT2_PROBES_LIGHTS_AT (LT2_PROBES_FILL_AT + LT2_PROBES_FILL_MOST)
-#define LT2_PROBES_WORDS (LT2_PROBES_LIGHTS_AT + LT2_PROBES_LIGHTS_MOST * 16)
+#define LT2_PROBES_WORDS (LT2_PROBES_FILL_AT + LT2_PROBES_FILL_MOST)
 #define LT2_PROBES_ENTRY_CASCADE_SHIFT 20
 
 struct lt2_probes_grid

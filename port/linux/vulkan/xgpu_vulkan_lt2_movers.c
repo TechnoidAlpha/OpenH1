@@ -19,8 +19,9 @@ leave, from the world AO's proxies, copied each frame from the window's block
 (xgpu_vulkan_world_ao_block's upload) into this lane's buffer.
 
 The buffers (LT2_BUFFER_OWN_MOVERS's two): the window's world AO block; the
-grid's state (its header, each slot's stamp, the frame's fill list, the still
-lights: xgpu_vulkan_lt2_movers_grid.h's words).
+grid's state (its header, each slot's stamp, the frame's fill list:
+xgpu_vulkan_lt2_movers_grid.h's words). The still lights the probes take
+are lane D's, read in the kernel (lt2_lights.glsl's lt2_still_row).
 */
 
 #include "xgpu_vulkan_lt2.h"
@@ -54,11 +55,6 @@ static struct
 	probes were filled without the sky map, and whether it has been whole */
 	float ready_at;
 	int filled_skyless, sky_seen;
-	/* the still lights as last uploaded (their list and count), and the
-	generation they were uploaded in */
-	const struct xgpu_vulkan_lt2_light *lights;
-	int light_count;
-	uint32_t lights_generation;
 	uint32_t fill[LT2_PROBES_FILL_MOST];
 } movers;
 
@@ -140,16 +136,15 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 1, movers.state);
 }
 
-/* the frame's uploads: the window's proxies, the grid's header, the still
-lights where they changed, the fill list (its count; 0 none) */
+/* the frame's uploads: the window's proxies, the grid's header, the fill
+list (its count; 0 none) */
 static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t header[LT2_PROBES_HEADER_WORDS], count = 0;
 	VkDescriptorBufferInfo block;
 	VkCommandBuffer commands;
 	VkBuffer state = xgpu_vulkan_buffer_handle(movers.state);
-	const struct xgpu_vulkan_lt2_light *lights = NULL;
-	int light_count = 0, c;
+	int c;
 
 	if (movers.live && (frame->common->sky[0] || frame->seconds - movers.ready_at > LT2_MOVERS_SKY_WAIT ||
 		frame->seconds < movers.ready_at))
@@ -165,15 +160,6 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 		memcpy(&header[c * 4], movers.grid.origin[c], 3 * sizeof(int32_t));
 		memcpy(&header[c * 4 + 3], &movers.grid.spacing[c], sizeof(float));
 	}
-	if (movers.live)
-	{
-		light_count = xgpu_vulkan_lt2_lights_still(&lights);
-		if (!lights || light_count < 0)
-			light_count = 0;
-		if (light_count > LT2_PROBES_LIGHTS_MOST)
-			light_count = LT2_PROBES_LIGHTS_MOST;
-	}
-	header[LT2_PROBES_LIGHT_COUNT_WORD] = (uint32_t)light_count;
 
 	xgpu_vulkan_outside_kernel("lt2 movers upload");
 	commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
@@ -191,15 +177,6 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 	else
 		movers.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(movers.proxies), 0, VK_WHOLE_SIZE, 0);
 	movers.vkCmdUpdateBuffer(commands, state, 0, sizeof(header), header);
-	if (light_count && (lights != movers.lights || light_count != movers.light_count ||
-		movers.lights_generation != movers.grid.generation))
-	{
-		movers.vkCmdUpdateBuffer(commands, state, (VkDeviceSize)LT2_PROBES_LIGHTS_AT * 4u,
-			(VkDeviceSize)light_count * sizeof(struct xgpu_vulkan_lt2_light), lights);
-		movers.lights = lights;
-		movers.light_count = light_count;
-		movers.lights_generation = movers.grid.generation;
-	}
 	if (count)
 		movers.vkCmdUpdateBuffer(commands, state, (VkDeviceSize)LT2_PROBES_FILL_AT * 4u, count * sizeof(uint32_t),
 			movers.fill);

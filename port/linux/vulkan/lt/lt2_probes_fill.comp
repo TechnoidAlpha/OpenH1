@@ -5,11 +5,11 @@
 // only what moves into the grid or what the bake changes). A work group a probe, a ray a thread: 64 rays over the
 // sphere (a spherical Fibonacci set, turned by a rotation the probe's cell alone decides: the same rays whenever it is
 // filled, no noise between frames, no pattern shared between neighbours). A ray that meets the structure's front
-// takes its light from the bake (lt2_still.glsl's lt2_still_at) and the suns' direct light there (a shadow ray each:
-// the bake leaves the suns' own direct light to the direct lane), times its diffuse albedo, plus its own light; one
-// that leaves the scene, the sky's (the sky map). The still lights' direct light at the probe (lane D's still lights,
-// a shadow ray each within their reach) is added as light from their direction. The probe's texels and its stamp:
-// lt2_probes.glsl.
+// takes its light from the bake (lt2_still.glsl's lt2_still_at) and the suns' direct light there (lane D's
+// lt2_light_irradiance, a shadow ray each: the bake leaves the suns' own direct light to the direct lane), times its
+// diffuse albedo, plus its own light; one that leaves the scene, the sky's (the sky map). The still lights' direct
+// light at the probe (lane D's still lights by the same function, a shadow ray each) is added as light from their
+// direction. The probe's texels and its stamp: lt2_probes.glsl.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // x the list's count, y the generation
@@ -142,49 +142,13 @@ vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, out bool back)
     for (int k = 0; k < lt2_sun_count(); k++)
     {
         Lt2Light sun = lt2_sun(k);
-        vec3 toward = normalize(sun.position.xyz);
-        float facing = dot(shaded, toward);
-        if (facing > 0.0 && dot(n, toward) > 0.0 && lt2_probes_open(at, toward, FAR))
-            e += sun.colour.rgb * (facing / PI);
+        vec3 toward = normalize(sun.axis.xyz);
+        // (lane D's light at a point, E / pi: a sun's colour already is)
+        if (dot(shaded, toward) > 0.0 && dot(n, toward) > 0.0 && lt2_probes_open(at, toward, FAR))
+            e += lt2_light_irradiance(sun, at, shaded);
     }
     vec3 albedo = m.known ? m.diffuse : vec3(0.3);
     return albedo * e + (m.known ? m.emission : vec3(0.0));
-}
-
-// a still light's irradiance at a surface facing it at the probe (E, not over pi); 0 past its reach. Its record as
-// lt2_lights.glsl's Lt2Light: colour the intensity, a smooth window to 0 at the radius, a spot's or panel's cone
-Lt2Light lt2_probes_still_light(uint index)
-{
-    uint at = LT2_PROBES_LIGHTS_AT + index * 16u;
-    vec4 v[4];
-    for (int k = 0; k < 4; k++)
-        v[k] = uintBitsToFloat(uvec4(lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u],
-            lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u + 1u],
-            lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u + 2u],
-            lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u + 3u]));
-    return Lt2Light(v[0], v[1], v[2], v[3]);
-}
-
-vec3 lt2_probes_light_irradiance(Lt2Light light, vec3 probe, out vec3 toward, out float distance)
-{
-    toward = vec3(0.0, 0.0, 1.0);
-    distance = 0.0;
-    float radius = light.position.w;
-    if (!(radius > 0.0) || int(light.axis.w) == LT2_LIGHT_SUN)
-        return vec3(0.0);
-    vec3 to = light.position.xyz - probe;
-    distance = length(to);
-    if (!(distance < radius) || distance < 1.0e-4)
-        return vec3(0.0);
-    toward = to / distance;
-    float x = distance / radius, window = 1.0 - x * x * x * x;
-    float falloff = window * window / max(distance * distance, 0.01);
-    if (light.colour.w > -1.0 && dot(light.axis.xyz, light.axis.xyz) > 0.0)
-    {
-        float along = dot(-toward, normalize(light.axis.xyz));
-        falloff *= smoothstep(light.colour.w, mix(light.colour.w, 1.0, 0.1), along);
-    }
-    return max(light.colour.rgb, vec3(0.0)) * falloff;
 }
 
 void main()
@@ -252,12 +216,20 @@ void main()
     local[SUM_BACK] = back ? 1.0 : 0.0;
 
     // the still lights' direct light at the probe, the lights shared out among the threads
-    uint lights = min(lt2_buffers[LT2_PROBES_STATE].words[LT2_PROBES_LIGHT_COUNT_WORD], 1024u);
+    uint lights = lt2_still_count();
     for (uint k = i; k < lights; k += uint(RAYS))
     {
-        vec3 toward;
-        float distance;
-        vec3 e = lt2_probes_light_irradiance(lt2_probes_still_light(k), probe, toward, distance);
+        uint row = lt2_still_row(k);
+        Lt2Light still = lt2_light_record(row);
+        if (int(still.axis.w) == LT2_LIGHT_SUN)
+            continue;
+        vec3 to = still.position.xyz - probe;
+        float distance = length(to);
+        if (!(distance > 1.0e-4))
+            continue;
+        vec3 toward = to / distance;
+        // (lane D's light at a point, E / pi, for a surface facing it, its gel with it; E for the harmonics)
+        vec3 e = lt2_light_irradiance(row, probe, toward) * PI;
         if (!(max(e.r, max(e.g, e.b)) > 1.0e-5) || !lt2_probes_open(probe, toward, max(distance - 0.01, 0.0)))
             continue;
         // (light from one direction: its harmonics are its irradiance times the basis there)

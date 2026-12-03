@@ -204,7 +204,6 @@ def test_glsl_numbers_agree():
     assert re.search(r"#define LT2_PROBES_PER_CASCADE (\d+)u", glsl).group(1) == str(PER)
     assert re.search(r"#define LT2_PROBES_TEXELS (\d+)", glsl).group(1) == c("LT2_PROBES_TEXELS")
     assert re.search(r"#define LT2_PROBES_HEADER_WORDS (\d+)u", glsl).group(1) == c("LT2_PROBES_HEADER_WORDS")
-    assert re.search(r"#define LT2_PROBES_LIGHT_COUNT_WORD (\d+)u", glsl).group(1) == c("LT2_PROBES_LIGHT_COUNT_WORD")
     assert re.search(r"#define LT2_PROBES_FILL_MOST (\d+)u", glsl).group(1) == c("LT2_PROBES_FILL_MOST")
     assert re.search(r"#define LT2_PROBES_ENTRY_CASCADE_SHIFT (\d+)", glsl).group(1) == \
         c("LT2_PROBES_ENTRY_CASCADE_SHIFT")
