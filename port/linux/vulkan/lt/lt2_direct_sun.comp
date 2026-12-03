@@ -20,7 +20,7 @@ void main()
         return;
     Lt2Receiver r;
     vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
-    vec3 shine = vec3(0.0);
+    vec3 shine = vec3(0.0), still_shine = vec3(0.0);
     if (lt2_receiver(pixel, r))
     {
         // (the lobe's alpha found only where a highlight can be: a wide sun this frame, or the still lamps here)
@@ -29,12 +29,14 @@ void main()
         float alpha = lit || lt2_shine_wide_suns_any() ? lt2_shine_alpha(pixel, r, normal, v) : 0.0;
         direct = lt2_suns_shine(r, pixel, alpha, normal, v, shine);
         if (lit)
-            shine += lt2_still_shine(lamps, d, r.n, normal, v, alpha);
+            still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
         shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
+        still_shine = any(isnan(still_shine)) || any(isinf(still_shine)) ? vec3(0.0) : max(still_shine, vec3(0.0));
     }
     if (lt2_direct_debug_shine())
-        direct.rgb = shine;
+        direct.rgb = shine + still_shine;
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
-    // (no changing light here: the still lamps' highlight alone)
+    // (no changing light here: the wide suns' highlight, and the still lamps' in their own slot)
     imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(still_shine, 1.0));
 }
