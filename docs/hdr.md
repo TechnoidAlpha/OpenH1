@@ -271,8 +271,9 @@ headroom over paper white; 1 on an SDR display):
   `lt/lt2_exposure_meter.comp`, `lt2_exposure_adapt.comp`; nothing read
   back): each 4th pixel each way, its Rec. 709 luminance's log2 into 64
   bins from 2^-14 to 2^7, the centre counted twice the edges, the sky's
-  pixels (where the material pass drew no surface, as the compose tells
-  them, else, in lt2's frames, where the depth is the far plane's: Halo's sky is art at a fixed brightness, and the eye adapts to the
+  pixels (where the pre-pass drew no surface, in lt2's frames, else where
+  the material pass drew none, as the compose tells them, else where the
+  depth is the far plane's: Halo's sky is art at a fixed brightness, and the eye adapts to the
   surfaces it looks at) not at all; the frame's
   light is the mean log2 of the surfaces' pixels between the 50th and 95th
   percentiles, so the sun's glints and the black corners do not swing it.

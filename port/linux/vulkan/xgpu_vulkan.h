@@ -1096,6 +1096,16 @@ making's number (a new one: its texels undefined until cleared, the
 kept half too). shown 0: the hits read none of it (its header's mesh 0,
 checking), its texels kept */
 uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made);
+/* (the replay's, before any store is made) the stores made with their kept
+half, the workbench's checkpoint's copy (lt/store.glsl's STORE_KEEP and
+STORE_PUT); without it a store is its live texels alone. Whether the store
+made has it */
+void xgpu_vulkan_rt_store_checkpoints(int on);
+int xgpu_vulkan_rt_store_kept_half(void);
+/* whether the replay asked for checkpoints (its frames played without
+their GPU work, the light pass's state put back: an upload kept by what
+was last sent may not be what the image holds, so every one is sent) */
+int xgpu_vulkan_rt_checkpoints_on(void);
 /* (the backend's own instance mask bit beside xgpu_stream.h's XGPU_WORLD_AO_
 INSTANCE_*, never sent: here, not there, so the recordings' key stands) an
 object instance whose facts class it still (XGPU_WORLD_RT_FACT_STILL:
@@ -1246,6 +1256,11 @@ indirect, transfer; not mapped) */
 void xgpu_vulkan_outside_kernel(const char *name);
 void xgpu_vulkan_lt2_device(struct xgpu_vulkan_fsr_device *device);
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size);
+/* a buffer let go of (any of the above: its memory freed once the GPU has
+passed the submission being recorded, the last that may name it); the
+caller forgets it now, and any descriptor set that names it is no longer
+used past this submission */
+void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer);
 /* (the core's, for the work it does not record itself: the ray-traced
 scene's builds) while a frame is timed for a caller (xgpu_vulkan_timing_*),
 the work recorded into commands from now (after 0) to the call with after
@@ -1327,6 +1342,8 @@ xgpu_backend.h, XGPU_VISIBILITY_COUNT_MOST) */
 what was uploaded for an earlier one is not read by this one (the ring's
 bytes are reused once that one is done) */
 uint64_t xgpu_vulkan_serial(void);
+/* the frame being recorded's number (counted by xgpu_vulkan_frame_end) */
+uint64_t xgpu_vulkan_frame_number(void);
 
 /* ends the work recorded so far and submits it; returns its number, which
 grows */
