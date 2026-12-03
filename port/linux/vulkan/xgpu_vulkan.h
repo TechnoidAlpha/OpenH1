@@ -1047,6 +1047,8 @@ uint32_t xgpu_vulkan_rt_eval_frame_at(void);
 /* where the scene's records start in the hit table (lt/scene_records.glsl's
 SCENE_RECORDS_AT: xgpu_vulkan_rt.c's RT_HIT_SCENE) */
 uint32_t xgpu_vulkan_rt_scene_records_at(void);
+/* the frame's scene copy (lt/scene_records.glsl's SCENE_INSTANCE copies) */
+uint32_t xgpu_vulkan_rt_scene_copy(void);
 /* an evaluated material's map's image (its record's slots: xgpu_stream.h's
 struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage
 reads it; NULL none (the material pass's draws: xgpu_vulkan_stream.c) */

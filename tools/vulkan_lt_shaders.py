@@ -170,6 +170,9 @@ RADV_KERNELS = [(f"{name}_radv", source, [*defines, "LT_RQ_PROCEED_FIRST"]) for 
 # xgpu_vulkan_lt2_kernel looks up by its source's name)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".rgen")]
+# (and each one's RADV form, <name>_radv: LT_RQ_PROCEED_FIRST, lt2_common.glsl's LT2_RAY_WALK, as the old pass's RADV set)
+LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, ["LT_RQ_PROCEED_FIRST"])
+                    for name, source, _ in LT2_KERNELS]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -238,18 +241,21 @@ def text(glslang=None, validate=True) -> str:
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
-                             KERNELS + RADV_KERNELS + LT2_KERNELS))
-    for (name, _, _), words in zip(KERNELS + RADV_KERNELS + LT2_KERNELS, made):
+                             KERNELS + RADV_KERNELS + LT2_KERNELS + LT2_RADV_KERNELS))
+    for (name, _, _), words in zip(KERNELS + RADV_KERNELS + LT2_KERNELS + LT2_RADV_KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
             lines.append("\t" + ", ".join(f"0x{value:08x}" for value in values[start:start + 8]) + ",")
         lines += ["};", ""]
     # (lt2's kernels by their sources' names: xgpu_vulkan_lt2.c's xgpu_vulkan_lt2_kernel)
-    lines.append("static const struct { const char *source; const uint32_t *words; size_t count; } lt2_kernels[] = {")
+    lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
+                 "lt2_kernels[] = {")
     for name, source, _ in LT2_KERNELS:
-        lines.append(f'\t{{ "{source}", {name}, sizeof({name}) / sizeof(uint32_t) }},')
-    lines += ["\t{ NULL, NULL, 0 }", "};", ""]
+        radv = name.replace("_spirv", "_radv_spirv")
+        lines.append(f'\t{{ "{source}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
+                     f'sizeof({radv}) / sizeof(uint32_t) }},')
+    lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
     return "\n".join(lines)
 
 

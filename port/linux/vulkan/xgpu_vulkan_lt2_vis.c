@@ -1,9 +1,14 @@
 /*
 XGPU_VULKAN_LT2_VIS.C
 
-lt2, lane B: the visibility image: each pixel's triangle, found once (xgpu_vulkan_lt2.h's lane B).
-A stub until the lane writes it (docs/lt2.md): it shows the contract's use,
-its image made, put in its slot and its kernel dispatched.
+lt2, lane B: the visibility image: each pixel's triangle, found once
+(xgpu_vulkan_lt2.h's lane B, docs/lt2.md), so that no later kernel traces the
+eye's ray again. One kernel, lt/lt2_vis.comp, a thread a pixel of the frame's
+rectangle: a short ray query along the pixel's own ray about the pre-pass's
+distance, among the instances of the pixel's owner (the structure, its
+object, the weapon in hand), its owner's hit taken. Its image (RGBA32_UINT)
+kept between frames, made again at another size; its readers' helpers are
+lt/lt2_vis.glsl's (a triangle's point and normal in the world).
 */
 
 #include "xgpu_vulkan_lt2.h"
@@ -15,7 +20,7 @@ static struct xgpu_vulkan_image *lt2_vis_image;
 
 void xgpu_vulkan_lt2_vis_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
-	/* (the lane's row of the common uniforms: lt/lt2_vis.glsl's reading of it) */
+	/* (the lane's row of the common uniforms: none used) */
 	memset(frame->common->lane[LT2_LANE_VIS], 0, sizeof(frame->common->lane[0]));
 }
 

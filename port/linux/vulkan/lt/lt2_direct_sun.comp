@@ -1,0 +1,26 @@
+// LT2_DIRECT_SUN.COMP
+//
+// lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): the direct image at the tiles that the suns light and no
+// changing light reaches (lt2_tiles.comp's suns' list, launched by its indirect dispatch: a work group a tile). Each
+// pixel: the suns' rays alone.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 tiles; uvec4 lists;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_direct.glsl"
+
+layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
+
+void main()
+{
+    uint tile = lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[own.lists.x + gl_WorkGroupID.x];
+    ivec2 pixel;
+    if (!lt2_tile_pixel(tile, pixel))
+        return;
+    Lt2Receiver r;
+    vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
+    if (lt2_receiver(pixel, r))
+        direct = lt2_suns(r, pixel);
+    imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
+}

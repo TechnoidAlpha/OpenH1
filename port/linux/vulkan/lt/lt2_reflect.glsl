@@ -1,0 +1,424 @@
+// LT2_REFLECT.GLSL
+//
+// lt2, lane H (xgpu_vulkan_lt2.h, docs/lt2.md): the reflections' shared parts. Included after lt2_common.glsl by the
+// lane's kernels (lt2_reflect_select.comp, lt2_reflect_trace.comp, lt2_reflect_glass.comp); no other lane reads it.
+//
+// The lane's row of the uniforms (pass.lane[LT2_LANE_REFLECT], xgpu_vulkan_lt2_reflect.c's):
+//   x  the selection's threshold: the least luminance of the specular albedo traced (float bits)
+//   y  the list's capacity (entries)
+//   z  LT2_REFLECT_* flags
+//   w  0
+// The lane's buffer (LT2_BUFFER_OWN_REFLECT): words 0 to 2 the trace's indirect dispatch (x the groups, y and z 1),
+// word 3 the list's count, from word LT2_REFLECT_LIST the list: a pixel a word, x | y << 16.
+// Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
+// LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky).
+//
+// A reflection's ray and the light its hit sends back, with no history, cache or second bounce:
+// - its hit's material: lt/material.glsl's evaluation (an environment or a model shader, at the ray cone's
+//   footprint), else the hit table's approximate reading (lt/indirect.glsl's hit_material_approximate, copied);
+// - its light: the bake's on the structure (lt2_still_at), the probes' on an object (lt2_probe_at; the structure's
+//   too where the bake holds none of it), the suns' direct light with one shadow ray each (the bake has every bounce
+//   but not the suns' own direct light), its emission and glow; the changing lights are not in a reflection's hit;
+// - a ray that meets nothing: the sky map's radiance along it (lt/sky.glsl's, read from LT2_IMAGE_SKY).
+// The transparent surfaces the ray passes tint what it brings back (lt/e1.frag's candidate_through).
+
+#ifndef LT2_REFLECT_GLSL
+#define LT2_REFLECT_GLSL
+
+#define LT2_REFLECT_LIST 4u
+#define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
+// the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
+#define LT2_REFLECT_SUN_AT_HIT 1u
+#define LT2_REFLECT_SHINE 2u
+
+// (lt/e1.frag's and lt/indirect.glsl's instance masks: xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_* as the instances'
+// masks) a reflection's rays from the world's pixels meet everything but the first-person weapon (the viewer's own
+// body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
+#define LT2_MASK_REFLECTIONS 0x1Bu
+#define LT2_MASK_AO 0x13u
+// (the suns' shadow rays: the structure, the objects, the viewer's body; not a shadowless object: RT_MASK_SUN)
+#define LT2_MASK_SUN 0x0Bu
+// how far a reflection's ray and a sun's shadow ray go (world units): past any BSP, so one ray decides a hit or the
+// sky (lt/e1.frag's SUN_REACH)
+#define LT2_REFLECT_REACH 4096.0
+// the roughness up to which a reflection is its mirror ray (lt/indirect.glsl's MIRROR_ROUGHNESS)
+#define LT2_MIRROR_ROUGHNESS 0.1
+// the suns whose shine the pixel takes: narrower than this (radians, the disk's angular diameter: lt/indirect.glsl's
+// SUN_SPEC_WIDEST), and the suns a hit takes along their axis alone: no wider than a half turn (lt/e1.frag's
+// DOME_DIAMETER, the sky's dome, which the bake's bounce and the sky map hold)
+#define LT2_SUN_SHINE_WIDEST 0.2
+#define LT2_SUN_WIDEST 3.2
+#define LT2_SUNS_MOST 2
+
+#include "lt2_still.glsl"
+#include "lt2_movers.glsl"
+#include "lt2_lights.glsl"
+// (the sky map's layout and its octahedral square; its texels read here from the slot, not its own binding)
+#include "sky.glsl"
+
+float lt2_luminance(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// ---------- what lt/material.glsl asks its includer for (lt/e1.frag's, copied)
+
+vec3 unfold(vec2 e)
+{
+    return lt2_unfold(e);
+}
+
+// a ray cone's footprint on a triangle (lt/e1.frag's cone_footprint)
+void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+{
+    dx = dy = vec2(0.0);
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane), facing = dot(d, plane);
+    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+        return;
+    float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
+    vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
+    vec2 duv[2];
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 v = across[k] * wide;
+        v -= d * (dot(v, plane) / facing);
+        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
+        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+    }
+    dx = duv[0];
+    dy = duv[1];
+}
+
+#include "material.glsl"
+
+// ---------- the pixel's cone and the rays' start (lt/e1.frag's pixel_angle, pixel_wide, ray_lift)
+
+// the angle a pixel spans at the view's middle, the view's width in pixels given
+float lt2_pixel_angle(float width)
+{
+    return 2.0 * length(pass.camera[2].xyz) /
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) * max(width, 1.0));
+}
+
+// how far a ray starts off a surface's point p (its pixel's footprint there wide): 1.5 footprints over a floor
+float lt2_ray_lift(float wide)
+{
+    return 0.004 + 1.5 * wide;
+}
+
+// ---------- the walk's candidates (lt/e1.frag's candidate_material, candidate_texel, candidate_taken, copied)
+
+#define LT2_MATERIAL_TRANSPARENT 4u
+#define LT2_TRANSMISSION_ALPHA 2u
+#define LT2_TRANSMISSION_MODE_SHIFT 24
+#define LT2_TRANSMISSION_SCALE 127.0
+
+uint lt2_candidate_material(rayQueryEXT q)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+    return HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+}
+
+vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+    vec2 uv[3];
+    vec3 position[3];
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
+    }
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 dx, dy;
+    cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
+        position[2] - position[0], uv, dx, dy);
+    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
+    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
+}
+
+// whether a candidate is taken (an opaque one, an alpha-tested one its alpha map passes; never a transparent one),
+// and where not, the light it lets through (tint false: not read)
+bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through)
+{
+    through = vec3(1.0);
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return true;
+    uint at = lt2_candidate_material(q);
+    bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
+    if (transparent && !tint)
+        return false;
+    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, cone, at) : vec4(1.0);
+    if (!transparent)
+        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    uint word = table.words[at + 15u];
+    vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
+    through = pow(max(let_through, vec3(0.0)), vec3(2.2));
+    return false;
+}
+
+// whether the segment from origin along d (unit) for t_max is clear of what mask takes (the suns' shadow rays: the
+// first surface taken ends it; the transparent ones block nothing)
+bool lt2_clear(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone)
+{
+    rayQueryEXT q;
+    vec3 through;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
+    {
+        if (lt2_candidate_taken(q, d, cone, false, through))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// ---------- the sky map (lt/sky.glsl's sky_radiance, from its slot)
+
+vec3 lt2_sky_radiance(vec3 d)
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return vec3(0.0);
+    vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = q - vec2(i);
+    ivec2 top = ivec2(SKY_SIZE - 1);
+    vec3 a = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i, ivec2(0), top), 0).rgb;
+    vec3 b = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 0), ivec2(0), top), 0).rgb;
+    vec3 c = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(0, 1), ivec2(0), top), 0).rgb;
+    vec3 e = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 1), ivec2(0), top), 0).rgb;
+    return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
+}
+
+// ---------- the hit's material where the material table has no evaluation (lt/indirect.glsl's
+// hit_material_approximate, copied: the base map at a fixed level, an environment's detail map's biased multiply, a
+// model's self-illumination by its multipurpose map, lit live)
+
+#define LT2_KIND_ENVIRONMENT 3u
+#define LT2_KIND_MODEL 4u
+#define LT2_HIT_LEVEL 1.0
+
+vec3 lt2_hit_texel(uint slot, vec2 st)
+{
+    return textureLod(hit_textures[nonuniformEXT(min(slot, HIT_TEXTURES - 1u))], st, LT2_HIT_LEVEL).rgb;
+}
+
+void lt2_material_approximate(uint at, vec2 st, out vec3 albedo, out vec3 glow)
+{
+    uint kind = table.words[at + 1u];
+    vec2 scale = kind == LT2_KIND_MODEL ?
+        vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u])) : vec2(1.0);
+    vec3 base = lt2_hit_texel(table.words[at + 7u], st * scale);
+    uint detail = table.words[at + 8u];
+    if (detail != 0u && kind == LT2_KIND_ENVIRONMENT)
+        base *= 2.0 * lt2_hit_texel(detail, st * uintBitsToFloat(table.words[at + 9u]));
+    albedo = pow(clamp(base, 0.0, 1.0), vec3(2.2));
+    glow = vec3(0.0);
+    uint word = table.words[at + 15u];
+    if (kind == LT2_KIND_MODEL && word != 0u)
+    {
+        float mask = lt2_hit_texel(table.words[at + 10u], st * scale).g;
+        glow = albedo * pow(clamp(unpackUnorm4x8(word).rgb * mask, 0.0, 1.0), vec3(2.2));
+    }
+}
+
+// ---------- the ray and its hit's light
+
+// the suns' direct light at a point (normal n geometric, shaded the bump's, both toward where the ray came from): one
+// shadow ray along each sun's axis (the same every frame), E / pi as the still and direct images hold it. A sun's
+// colour is its unblocked light on a surface facing it, in those units (lane D's lt2_lights.glsl)
+vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
+{
+    vec3 e = vec3(0.0);
+    vec3 origin = p + n * lt2_ray_lift(wide);
+    int suns = min(lt2_sun_count(), LT2_SUNS_MOST);
+    for (int k = 0; k < suns; k++)
+    {
+        Lt2Light sun = lt2_sun(k);
+        vec3 l = normalize(sun.position.xyz);
+        float cosine = max(dot(shaded, l), 0.0);
+        if (cosine <= 0.0 || dot(n, l) <= 0.0 || 2.0 * sun.extent.x > LT2_SUN_WIDEST || lt2_luminance(sun.colour.rgb) <= 0.0)
+            continue;
+        if (lt2_clear(origin, l, LT2_REFLECT_REACH, LT2_MASK_SUN, vec2(wide, 0.0)))
+            e += sun.colour.rgb * cosine;
+    }
+    return e;
+}
+
+// the radiance a ray from origin along d (unit) brings back (linear, the pass's units), mask the instances it meets,
+// cone its width at origin (x) and apex angle (y); met: 1 where it met the scene or a sky that is not black, else 0
+vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out float met)
+{
+    met = 0.0;
+    // (the transparent candidates' light, the first two kept with their distances: those past the hit found in the
+    // end tint nothing; past two, all of them taken)
+    vec3 through = vec3(1.0), through0 = vec3(1.0), through1 = vec3(1.0);
+    float t0 = 0.0, t1 = 0.0;
+    int taken = 0;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, LT2_REFLECT_REACH))
+    {
+        vec3 let_through;
+        if (lt2_candidate_taken(q, d, cone, true, let_through))
+            rayQueryConfirmIntersectionEXT(q);
+        else if (any(notEqual(let_through, vec3(1.0))))
+        {
+            float t = rayQueryGetIntersectionTEXT(q, false);
+            through *= let_through;
+            if (taken == 0)
+            {
+                t0 = t;
+                through0 = let_through;
+            }
+            else if (taken == 1)
+            {
+                t1 = t;
+                through1 = let_through;
+            }
+            taken++;
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        vec3 sky = lt2_sky_radiance(d) * through;
+        met = lt2_luminance(sky) > 0.0 ? 1.0 : 0.0;
+        return sky;
+    }
+    met = 1.0;
+    Committed c = hit_committed(q);
+    uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    if (taken > 0 && taken <= 2)
+        through = (t0 <= c.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= c.t ? through1 : vec3(1.0));
+
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(c, material, st, uv, position, tbn))
+        return vec3(0.0);
+    vec3 p = origin + d * c.t;
+    float wide = cone.x + cone.y * c.t;
+    vec3 n = normalize(cross(position[1] - position[0], position[2] - position[0]));
+    if (!(dot(n, n) > 0.5))
+        n = tbn[2];
+    float side = dot(n, d) > 0.0 ? -1.0 : 1.0;
+    n *= side;
+    vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
+
+    // (its material at the cone's footprint: the structure's or a model's evaluation, else the approximate reading)
+    vec2 dx, dy;
+    cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    Material m;
+    if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+    {
+        vec3 si, cc;
+        instance_colours(pass.owners.z, instance, material, si, cc);
+        m = material_model(material, st, dx, dy, tbn, d, si, cc);
+    }
+    else
+        m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
+    vec3 albedo, emission, shaded = interpolated;
+    if (m.known)
+    {
+        albedo = m.diffuse;
+        emission = m.emission;
+        vec3 bumped = m.normal * side;
+        if (dot(bumped, n) > 0.0)
+            shaded = bumped;
+    }
+    else
+        lt2_material_approximate(HIT_MATERIALS + (material << 4), st, albedo, emission);
+
+    // (its light: the bake on the structure (the custom index 0), else, or where the bake holds none, the probes)
+    vec3 e = vec3(0.0);
+    bool lit = false;
+    if (c.custom == 0)
+    {
+        uint mesh = c.sbt & (HIT_MESHES - 1u);
+        uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
+        lit = lt2_still_at(mesh, triangle, vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics), interpolated,
+            shaded, e);
+    }
+    if (!lit)
+        lit = lt2_probe_at(p + n * lt2_ray_lift(wide), shaded, e);
+    if (suns)
+        e += lt2_suns_at(p, n, shaded, wide);
+    vec3 radiance = (emission + albedo * max(e, vec3(0.0))) * through;
+    return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+}
+
+// ---------- the lobe (lt/indirect.glsl's, copied)
+
+void lt2_frame_about(vec3 n, out vec3 t, out vec3 b)
+{
+    float s = n.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n.z), c = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+// a GGX normal of the visible ones from v (Heitz 2018), alpha = roughness^2
+vec3 lt2_ggx_visible_normal(vec3 v, vec3 n, float alpha, vec2 u)
+{
+    vec3 t, b;
+    lt2_frame_about(n, t, b);
+    vec3 ve = vec3(dot(v, t), dot(v, b), dot(v, n));
+    vec3 vh = normalize(vec3(alpha * ve.x, alpha * ve.y, ve.z));
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 t2 = cross(vh, t1);
+    float r = sqrt(u.x), phi = 6.2831853 * u.y, a = r * cos(phi), c = r * sin(phi), s = 0.5 * (1.0 + vh.z);
+    c = (1.0 - s) * sqrt(max(1.0 - a * a, 0.0)) + s * c;
+    vec3 nh = a * t1 + c * t2 + sqrt(max(1.0 - a * a - c * c, 0.0)) * vh;
+    vec3 ne = normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 0.0)));
+    return normalize(t * ne.x + b * ne.y + n * ne.z);
+}
+
+// a visible-normal sample's weight, G2 / G1 (Smith's height-correlated)
+float lt2_ggx_sample_weight(vec3 n, vec3 v, vec3 l, float alpha)
+{
+    float nl = dot(n, l), nv = max(dot(n, v), 1.0e-4), a2 = alpha * alpha;
+    if (nl <= 0.0)
+        return 0.0;
+    float lv = sqrt(nv * nv * (1.0 - a2) + a2), ll = sqrt(nl * nl * (1.0 - a2) + a2);
+    return nl * (nv + lv) / (nv * ll + nl * lv);
+}
+
+// GGX's lobe toward l, pi D Vis: the radiance a light of E / pi (the pass's units) reflects is that light times this
+float lt2_ggx_lobe(vec3 n, vec3 v, vec3 l, float alpha)
+{
+    vec3 h = normalize(l + v);
+    float nl = max(dot(n, l), 0.0), nv = max(dot(n, v), 1.0e-4), nh = max(dot(n, h), 0.0);
+    float a2 = alpha * alpha, q = nh * nh * (a2 - 1.0) + 1.0;
+    float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1.0e-7);
+    return a2 / max(q * q, 1.0e-12) * vis;
+}
+
+// the pixel's fixed sample of the lobe: the 4 x 4 block's strata in a fixed order (each pixel of a block its own
+// stratum of the square, so a block's 16 rays cover the lobe), jittered within it by the pixel's hash; the same every
+// frame (no noise in time for DLSS Super Resolution to read as motion; its jitter moves the samples over the surface)
+vec2 lt2_lobe_sample(ivec2 pixel)
+{
+    // (a 4 x 4 Bayer order: neighbours' strata far apart in the square)
+    const uint bayer[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+    uint stratum = bayer[(uint(pixel.y) & 3u) * 4u + (uint(pixel.x) & 3u)];
+    // (the block's own rotation of the strata, so that blocks do not repeat one pattern)
+    uvec4 h = pcg4d(uvec4(uvec2(pixel), 0x52454631u, 0u));
+    stratum = (stratum + (pcg4d(uvec4(uvec2(pixel) >> 2u, 0x52454632u, 0u)).x & 15u)) & 15u;
+    vec2 jitter = vec2(h.xy >> 8) * (1.0 / 16777216.0);
+    return (vec2(float(stratum & 3u), float(stratum >> 2)) + jitter) * 0.25;
+}
+
+#endif

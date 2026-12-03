@@ -1,16 +1,261 @@
 // LT2_MOVERS.COMP
 //
-// lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the movers image (LT2_IMAGE_MOVERS): the objects' still light, the objects' shadows on the still light. A stub until the lane writes it: no object light, nothing blocked.
+// lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the movers image (LT2_IMAGE_MOVERS).
+// - An object's pixel (vis's kind STILL, MOVING or FIRST_PERSON; until vis has a kind there, the pre-pass's owner:
+//   not 0): rgb its still light from the probe grid (lt2_movers.glsl's lt2_probe_at) at its point and shaded normal,
+//   E / pi; a 1.
+// - A structure pixel: rgb 0; a the share of the still light the objects leave. The still light's dominant direction
+//   and its share there (lane C's still direction) against the window's dynamic objects' proxies (the world AO's
+//   spheres, capsules, boxes and vehicles' fields as their boxes): each a soft shadow of a cone about that direction,
+//   analytic, no rays (below), the share the direction holds darkened by their product.
+// The proxies are culled a tile at a time: the tile's structure points' box against each proxy's bound grown by the
+// shadow's reach, into a list the tile's threads read.
+//
+// A proxy's shadow: the cone from the point p along the light's direction L, of half angle whose tangent is k, against
+// the shape's distance field f: along the ray, at a few distances t about the shape's nearest approach, the cone's
+// cover min over t of saturate(1/2 + f(p + t L) / (2 k t)) (the share of the cone's disk the shape leaves, its
+// penumbra linear in the distance over the disk's radius: Quilez's soft shadows, one shape at a time), faded out past
+// LT2_SHADOW_REACH. A wide cone where the still light is spread (the share low), a narrow one where it is one light.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "lt2_common.glsl"
+#include "lt2_movers.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// (xgpu_stream.h's struct xgpu_world_ao_block, as words: the parameters' rows, the proxies')
+#define BLOCK_COUNT_WORD 11u
+#define BLOCK_DYNAMIC_WORD 13u
+#define BLOCK_PROXIES_AT 16u
+#define PROXIES_MOST 64u
+#define PROXY_SPHERE 1
+#define PROXY_CAPSULE 2
+#define PROXY_BOX 3
+#define PROXY_FIELD 4
+// how far past a shape its shadow reaches (world units), and the cone's tangents at no share and at all of it
+#define LT2_SHADOW_REACH 3.0
+#define LT2_SHADOW_WIDE 0.25
+#define LT2_SHADOW_NARROW 0.1
+// the nearest distance along the ray a shape is looked at (a receiver's own contact)
+#define LT2_SHADOW_NEAR 0.01
+
+shared uint tile_low[3], tile_high[3];
+shared uint tile_list[PROXIES_MOST];
+shared uint tile_count;
+
+// (floats ordered as unsigned words, for the tile's box by atomics)
+uint lt2_order(float x)
+{
+    uint u = floatBitsToUint(x);
+    return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u;
+}
+
+float lt2_unorder(uint u)
+{
+    return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
+}
+
+vec4 lt2_proxy_row(uint proxy, uint row)
+{
+    uint at = BLOCK_PROXIES_AT + proxy * 12u + row * 4u;
+    return uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
+}
+
+// a proxy as one of two shapes: a capsule (a, b, radius: a sphere's a == b) or a box (centre, its unit axes, half
+// extents); bound: its centre and the radius of a sphere about it. False where it is none (a field's other slots)
+struct Lt2Shape
+{
+    bool box;
+    vec3 a, b;
+    float radius;
+    mat3 axes;
+    vec3 extents;
+    vec3 centre;
+    float bound;
+};
+
+bool lt2_shape(uint proxy, out Lt2Shape shape)
+{
+    vec4 r0 = lt2_proxy_row(proxy, 0u), r1 = lt2_proxy_row(proxy, 1u), r2 = lt2_proxy_row(proxy, 2u);
+    int kind = int(r0.w + 0.5);
+    shape.box = false;
+    shape.a = shape.b = shape.centre = r0.xyz;
+    shape.radius = 0.0;
+    shape.axes = mat3(1.0);
+    shape.extents = vec3(0.0);
+    shape.bound = 0.0;
+    if (kind == PROXY_SPHERE || kind == PROXY_CAPSULE)
+    {
+        shape.b = kind == PROXY_CAPSULE ? r1.xyz : r0.xyz;
+        shape.radius = r2.x;
+        shape.centre = 0.5 * (shape.a + shape.b);
+        shape.bound = 0.5 * length(shape.b - shape.a) + shape.radius;
+        return shape.radius > 0.0;
+    }
+    if (kind == PROXY_BOX)
+    {
+        float x = length(r1.xyz), y = length(r2.xyz);
+        if (!(x > 0.0) || !(y > 0.0) || !(r2.w > 0.0))
+            return false;
+        shape.box = true;
+        shape.axes[0] = r1.xyz / x;
+        shape.axes[1] = r2.xyz / y;
+        shape.axes[2] = cross(shape.axes[0], shape.axes[1]);
+        shape.extents = vec3(x, y, r2.w);
+        shape.bound = length(shape.extents);
+        return true;
+    }
+    if (kind == PROXY_FIELD && proxy + 2u < PROXIES_MOST)
+    {
+        // (a vehicle's occlusion field, xgpu_stream.h's XGPU_WORLD_AO_PROXY_FIELD: the world to its voxels' place g =
+        // M p + t, M's rows a turn over one scale, so p = M^T (g - t) / scale^2; its geometry's box, half extents in
+        // voxels about the grid's middle)
+        vec4 s0 = lt2_proxy_row(proxy + 1u, 0u), s1 = lt2_proxy_row(proxy + 1u, 1u), s2 = lt2_proxy_row(proxy + 1u, 2u);
+        vec4 u2 = lt2_proxy_row(proxy + 2u, 2u);
+        mat3 rows = transpose(mat3(r1.xyz, s0.xyz, s1.xyz));
+        float scale = length(r1.xyz);
+        if (!(scale > 0.0) || !(u2.x > 0.0) || !(u2.y > 0.0) || !(u2.z > 0.0))
+            return false;
+        vec3 middle = 0.5 * s2.xyz;
+        shape.box = true;
+        shape.axes = mat3(r1.xyz / scale, s0.xyz / scale, s1.xyz / scale);
+        shape.centre = transpose(rows) * (middle - r2.xyz) / (scale * scale);
+        shape.extents = u2.xyz / scale;
+        shape.bound = length(shape.extents);
+        return true;
+    }
+    return false;
+}
+
+float lt2_shape_distance(Lt2Shape shape, vec3 x)
+{
+    if (shape.box)
+    {
+        vec3 local = transpose(shape.axes) * (x - shape.centre);
+        vec3 d = abs(local) - shape.extents;
+        return length(max(d, vec3(0.0))) + min(max(d.x, max(d.y, d.z)), 0.0);
+    }
+    vec3 ba = shape.b - shape.a, pa = x - shape.a;
+    float h = dot(ba, ba) > 0.0 ? clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0) : 0.0;
+    return length(pa - ba * h) - shape.radius;
+}
+
+// the share of the cone (apex p, axis L, tangent k) the shape leaves
+float lt2_shape_cover(Lt2Shape shape, vec3 p, vec3 L, float k)
+{
+    // (the ray's nearest approach to the shape: a capsule's segment's, a box's centre's)
+    float along;
+    if (shape.box || dot(shape.b - shape.a, shape.b - shape.a) < 1.0e-8)
+        along = dot(shape.centre - p, L);
+    else
+    {
+        vec3 u = shape.b - shape.a, w = p - shape.a;
+        float b = dot(L, u), c = dot(u, u), d = dot(L, w), e = dot(u, w), denominator = c - b * b;
+        float s = denominator > 1.0e-6 ? clamp((d * b - e) / denominator, 0.0, 1.0) : 0.5;
+        along = dot(shape.a + u * s - p, L);
+    }
+    if (along + shape.bound < LT2_SHADOW_NEAR || along - shape.bound > LT2_SHADOW_REACH)
+        return 1.0;
+    float cover = 1.0, at = along;
+    for (int k_step = -2; k_step <= 2; k_step++)
+    {
+        float t = along + float(k_step) * 0.5 * shape.bound;
+        if (t < LT2_SHADOW_NEAR || t > LT2_SHADOW_REACH)
+            continue;
+        float c = clamp(0.5 + 0.5 * lt2_shape_distance(shape, p + L * t) / (k * t), 0.0, 1.0);
+        if (c < cover)
+        {
+            cover = c;
+            at = t;
+        }
+    }
+    cover = smoothstep(0.0, 1.0, cover);
+    return mix(cover, 1.0, smoothstep(0.6 * LT2_SHADOW_REACH, LT2_SHADOW_REACH, at));
+}
+
 void main()
 {
+    uint thread = gl_LocalInvocationIndex;
+    if (thread == 0u)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            tile_low[axis] = 0xffffffffu;
+            tile_high[axis] = 0u;
+        }
+        tile_count = 0u;
+    }
+    barrier();
+
     ivec2 pixel;
-    if (!lt2_pixel(pixel))
+    bool inside = lt2_pixel(pixel);
+    vec3 p = vec3(0.0), n = vec3(0.0, 0.0, 1.0), shaded = n;
+    uint owner = 0u, kind = LT2_VIS_KIND_NONE;
+    vec4 direction = vec4(0.0);
+    if (inside)
+    {
+        bool present = lt2_surface(pixel, p, n, shaded, owner);
+        kind = lt2_vis_read(pixel).kind;
+        // (until vis has a kind at the pixel: the pre-pass's owner, 0 the structure)
+        if (kind == LT2_VIS_KIND_NONE && present)
+            kind = owner == 0u ? LT2_VIS_KIND_STRUCTURE : lt2_first_person(owner) ? LT2_VIS_KIND_FIRST_PERSON :
+                LT2_VIS_KIND_MOVING;
+        if (kind == LT2_VIS_KIND_STRUCTURE)
+            direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
+    }
+    uint count = min(min(lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_COUNT_WORD],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_DYNAMIC_WORD]), PROXIES_MOST);
+    bool shadowed = kind == LT2_VIS_KIND_STRUCTURE && direction.w > 0.0 && count > 0u &&
+        dot(direction.xyz, direction.xyz) > 0.25;
+    if (shadowed)
+        for (int axis = 0; axis < 3; axis++)
+        {
+            atomicMin(tile_low[axis], lt2_order(p[axis]));
+            atomicMax(tile_high[axis], lt2_order(p[axis]));
+        }
+    barrier();
+
+    // the tile's proxies: a thread a proxy, those whose bound grown by the shadow's reach meets the tile's box
+    if (tile_low[0] <= tile_high[0] && thread < count)
+    {
+        Lt2Shape shape;
+        if (lt2_shape(thread, shape))
+        {
+            vec3 low = vec3(lt2_unorder(tile_low[0]), lt2_unorder(tile_low[1]), lt2_unorder(tile_low[2]));
+            vec3 high = vec3(lt2_unorder(tile_high[0]), lt2_unorder(tile_high[1]), lt2_unorder(tile_high[2]));
+            vec3 nearest = clamp(shape.centre, low, high);
+            if (length(shape.centre - nearest) <= shape.bound + LT2_SHADOW_REACH)
+                tile_list[atomicAdd(tile_count, 1u)] = thread;
+        }
+    }
+    barrier();
+
+    if (!inside)
         return;
-    imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+    vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
+    if (kind == LT2_VIS_KIND_STILL || kind == LT2_VIS_KIND_MOVING || kind == LT2_VIS_KIND_FIRST_PERSON)
+    {
+        vec3 e;
+        if (lt2_probe_at(p, shaded, e))
+            result.rgb = e;
+    }
+    else if (shadowed)
+    {
+        vec3 L = normalize(direction.xyz);
+        float share = clamp(direction.w, 0.0, 1.0), k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
+        // (off the surface a little, so a shape resting on it is not inside the receiver's own point)
+        vec3 from = p + n * 0.005;
+        float left = 1.0;
+        uint listed = tile_count;
+        for (uint k_item = 0u; k_item < listed && left > 0.0; k_item++)
+        {
+            Lt2Shape shape;
+            if (lt2_shape(tile_list[k_item], shape))
+                left *= lt2_shape_cover(shape, from, L, k);
+        }
+        result.a = 1.0 - share * (1.0 - left);
+    }
+    imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
