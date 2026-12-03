@@ -2,7 +2,8 @@
 a player with a squadmate standing, a squadmate's held revive (and only theirs, and one let go starting over), a
 bleed-out credited to the downer, the gulag asked of every death, squads placed as they go out, the endgame, the
 last squad's win and the results' end; Glassed's draw (the last squads out on the same tick share the round, Royale's
-rule unchanged; a leave, a gulag death and a lane's word in the settlement's window; the endgame from the event)."""
+rule unchanged; a leave, a gulag death and a lane's word in the settlement's window; the endgame from the event);
+Glassed's bring-back (only a SPECTATING slot whose squad is in the fight, in PLAY or ENDGAME, with the setting)."""
 
 import re
 import sys
@@ -15,7 +16,7 @@ from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
          "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three",
-         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame"]
+         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -98,6 +99,21 @@ NEGATIVE_CONTROLS = {
                               "draw-endgame"),
     # the players past the limit left in, with no squad
     "past-limit-in": (("\t\trules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;", "\t\t;"), "solos-limit"),
+    # (Glassed's bring-back) Royale's settings bringing one back
+    "bring-back-setting-ignored": (("if (!settings->bring_back || !royale_rules_valid_slot(slot) ||",
+                                    "if (!royale_rules_valid_slot(slot) ||"), "bring-back"),
+    # any state brought back (the gulag's, the eliminated)
+    "bring-back-any-state": (("if (entry->state != ROYALE_RULES_SPECTATING || entry->squad == SLOT_NONE ||",
+                              "if (entry->squad == SLOT_NONE ||"), "bring-back"),
+    # any phase (the drop, the results)
+    "bring-back-any-phase": (("(rules->phase != ROYALE_RULES_PHASE_PLAY && rules->phase != ROYALE_RULES_PHASE_ENDGAME))\n"
+                              "\t{\n\t\treturn FALSE;\n\t}\n\tentry = &rules->slots[slot];",
+                              "FALSE)\n\t{\n\t\treturn FALSE;\n\t}\n\tentry = &rules->slots[slot];"), "bring-back"),
+    # a squad with no one in the fight
+    "bring-back-squad-unchecked": (("\t\t!royale_rules_squad_alive(rules, entry->squad))", "\t\tFALSE)"), "bring-back"),
+    # brought back standing, not aboard
+    "bring-back-standing": (("\tentry->state = ROYALE_RULES_IN_PELICAN;\n\tentry->downed_by = SLOT_NONE;",
+                             "\tentry->state = ROYALE_RULES_ALIVE;\n\tentry->downed_by = SLOT_NONE;"), "bring-back"),
 }
 
 

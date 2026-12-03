@@ -369,6 +369,36 @@ boolean royale_rules_lethal(
 	return TRUE;
 }
 
+boolean royale_rules_bring_back(
+	struct royale_rules *rules,
+	struct royale_rules_settings const *settings,
+	long slot)
+{
+	struct royale_rules_slot *entry;
+
+	if (!settings->bring_back || !royale_rules_valid_slot(slot) ||
+		(rules->phase != ROYALE_RULES_PHASE_PLAY && rules->phase != ROYALE_RULES_PHASE_ENDGAME))
+	{
+		return FALSE;
+	}
+	entry = &rules->slots[slot];
+	/* (a squad with a slot SPECTATING has someone in the fight, so it was
+	never placed and is counted alive: no place moves back, and the squads'
+	count stands. One whose last went out made its watchers ELIMINATED,
+	never brought back) */
+	if (entry->state != ROYALE_RULES_SPECTATING || entry->squad == SLOT_NONE ||
+		!royale_rules_squad_alive(rules, entry->squad))
+	{
+		return FALSE;
+	}
+	entry->state = ROYALE_RULES_IN_PELICAN;
+	entry->downed_by = SLOT_NONE;
+	entry->downed_ticks = 0;
+	entry->revive_ticks = 0;
+	entry->reviver = SLOT_NONE;
+	return TRUE;
+}
+
 void royale_rules_set_state(
 	struct royale_rules *rules,
 	struct royale_rules_settings const *settings,

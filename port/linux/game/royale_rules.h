@@ -77,6 +77,9 @@ struct royale_rules_settings
 	those that leave none alive share the round: a draw, no winner (the
 	places and the round settled at the tick after the events) */
 	boolean draws;
+	/* (Glassed's) a slot out watching its squadmate may be brought back
+	(royale_rules_bring_back) */
+	boolean bring_back;
 };
 
 struct royale_rules_slot
@@ -150,6 +153,12 @@ boolean royale_rules_can_be_downed(struct royale_rules const *rules, long slot);
 downed never comes back through a lane: only a revive stands the downed */
 void royale_rules_set_state(struct royale_rules *rules, struct royale_rules_settings const *settings, long slot,
 	byte state);
+/* (Glassed's) a slot out watching its squadmate back in the fight, aboard
+(IN_PELICAN: a ride brings them in): TRUE if so. Refused unless
+settings->bring_back, the slot SPECTATING, its squad with someone in the
+fight, and the phase PLAY or ENDGAME. Whether the slot's player is still in
+the game is the caller's to know */
+boolean royale_rules_bring_back(struct royale_rules *rules, struct royale_rules_settings const *settings, long slot);
 /* the slot's squadmate, NONE if none */
 long royale_rules_squadmate(struct royale_rules const *rules, long slot);
 /* the squad has a slot not out */

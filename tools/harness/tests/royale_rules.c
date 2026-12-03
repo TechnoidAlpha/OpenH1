@@ -788,6 +788,115 @@ static void case_take(void)
 		client.slots[a].downed_ticks, host.slots[a].downed_ticks);
 }
 
+/* (Glassed's) a slot out watching its squadmate brought back aboard: only
+SPECTATING, only with its squad in the fight, only in PLAY or ENDGAME, only
+with the setting; the squads' count, the endgame and the places right after
+(the squad was never placed, so nothing moves back), with and without
+Glassed's draws */
+static void case_bring_back(void)
+{
+	static byte const others[] = { ROYALE_RULES_IN_PELICAN, ROYALE_RULES_FALLING, ROYALE_RULES_ALIVE,
+		ROYALE_RULES_DOWNED, ROYALE_RULES_GULAG, ROYALE_RULES_ELIMINATED, ROYALE_RULES_NONE };
+	static byte const phases[] = { ROYALE_RULES_PHASE_LOBBY, ROYALE_RULES_PHASE_INSERTION,
+		ROYALE_RULES_PHASE_RESULTS, ROYALE_RULES_PHASE_OVER };
+	struct royale_rules_settings glassed = settings;
+	struct royale_rules copy;
+	long a = 0;
+	long mate;
+	long slot;
+	unsigned index;
+	int draws;
+
+	glassed.no_downs = TRUE;
+	glassed.bring_back = TRUE;
+	for (draws = 0; draws < 2; draws++)
+	{
+		short squad;
+		short other;
+
+		glassed.draws = draws != 0;
+		start(6, 3);
+		mate = royale_rules_squadmate(&rules, a);
+		squad = rules.slots[a].squad;
+		royale_rules_died(&rules, &glassed, a, enemy_of(a), gulag);
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.slots[a].state == ROYALE_RULES_SPECTATING && rules.squads_alive == 3 && !rules.placement[squad],
+			"after the death: state %d, %d squads alive, placed %d", rules.slots[a].state, rules.squads_alive,
+			rules.placement[squad]);
+		/* (Royale's settings never bring anyone back) */
+		copy = rules;
+		CHECK(!royale_rules_bring_back(&copy, &settings, a) && copy.slots[a].state == ROYALE_RULES_SPECTATING,
+			"brought back with Royale's settings");
+		/* (only SPECTATING) */
+		for (index = 0; index < sizeof(others); index++)
+		{
+			copy = rules;
+			copy.slots[a].state = others[index];
+			CHECK(!royale_rules_bring_back(&copy, &glassed, a) && copy.slots[a].state == others[index],
+				"a slot in state %d brought back", others[index]);
+		}
+		/* (only in PLAY or ENDGAME) */
+		for (index = 0; index < sizeof(phases); index++)
+		{
+			copy = rules;
+			copy.phase = phases[index];
+			CHECK(!royale_rules_bring_back(&copy, &glassed, a) && copy.slots[a].state == ROYALE_RULES_SPECTATING,
+				"brought back in phase %d", phases[index]);
+		}
+		copy = rules;
+		CHECK(!royale_rules_bring_back(&copy, &glassed, NONE) &&
+			!royale_rules_bring_back(&copy, &glassed, ROYALE_RULES_MAXIMUM_SLOTS), "a slot of none brought back");
+		/* (only with someone of the squad in the fight: the squadmate out too,
+		as no rule leaves it, refused) */
+		copy = rules;
+		copy.slots[mate].state = ROYALE_RULES_SPECTATING;
+		CHECK(!royale_rules_bring_back(&copy, &glassed, a), "brought back with no one of the squad in the fight");
+		/* (back aboard; the squads, the phase and the places as they were) */
+		CHECK(royale_rules_bring_back(&rules, &glassed, a), "a SPECTATING slot not brought back");
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.slots[a].state == ROYALE_RULES_IN_PELICAN, "state %d after coming back", rules.slots[a].state);
+		CHECK(rules.squads_alive == 3 && rules.phase == ROYALE_RULES_PHASE_PLAY, "%d squads alive, phase %d after it",
+			rules.squads_alive, rules.phase);
+		for (other = 0; other < rules.squad_count; other++)
+			CHECK(!rules.placement[other], "squad %d placed %d after it", other, rules.placement[other]);
+		/* (a second time: refused, they are in the fight) */
+		CHECK(!royale_rules_bring_back(&rules, &glassed, a), "brought back twice");
+		/* (in ENDGAME: another squad out; the one brought back plays on, and
+		the round ends right) */
+		royale_rules_set_state(&rules, &glassed, a, ROYALE_RULES_ALIVE);
+		for (slot = 0; slot < 6; slot++)
+		{
+			if (rules.slots[slot].squad != squad && rules.slots[slot].squad == rules.slots[enemy_of(a)].squad)
+				royale_rules_died(&rules, &glassed, slot, NONE, gulag);
+		}
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_ENDGAME && rules.squads_alive == 2, "phase %d, %d squads alive",
+			rules.phase, rules.squads_alive);
+		royale_rules_died(&rules, &glassed, a, NONE, gulag);
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.slots[a].state == ROYALE_RULES_SPECTATING, "state %d after a second death", rules.slots[a].state);
+		CHECK(royale_rules_bring_back(&rules, &glassed, a) && rules.slots[a].state == ROYALE_RULES_IN_PELICAN &&
+			rules.phase == ROYALE_RULES_PHASE_ENDGAME && rules.squads_alive == 2, "not brought back in ENDGAME");
+		/* (the squad then out: placed second, the other wins) */
+		royale_rules_died(&rules, &glassed, mate, NONE, gulag);
+		royale_rules_died(&rules, &glassed, a, NONE, gulag);
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.placement[squad] == 2 && rules.winner != squad &&
+			rules.winner != 0xFF && rules.placement[rules.winner] == 1, "phase %d, placed %d, winner %d",
+			rules.phase, rules.placement[squad], rules.winner);
+		/* (the squad wiped before a return: its watcher ELIMINATED, refused) */
+		start(6, 3);
+		mate = royale_rules_squadmate(&rules, a);
+		royale_rules_died(&rules, &glassed, a, NONE, gulag);
+		royale_rules_died(&rules, &glassed, mate, NONE, gulag);
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.slots[a].state == ROYALE_RULES_ELIMINATED && rules.placement[squad] == 3,
+			"the squad wiped: state %d, placed %d", rules.slots[a].state, rules.placement[squad]);
+		CHECK(!royale_rules_bring_back(&rules, &glassed, a) && rules.slots[a].state == ROYALE_RULES_ELIMINATED &&
+			rules.placement[squad] == 3 && rules.squads_alive == 2, "a wiped squad's watcher brought back");
+	}
+}
+
 int main(int argc, char **argv)
 {
 	char const *name = argc > 1 ? argv[1] : "";
@@ -830,6 +939,8 @@ int main(int argc, char **argv)
 		case_draw_set_state();
 	else if (!strcmp(name, "draw-endgame"))
 		case_draw_endgame();
+	else if (!strcmp(name, "bring-back"))
+		case_bring_back();
 	else
 		return 2;
 	return 0;
