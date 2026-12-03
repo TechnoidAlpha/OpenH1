@@ -18,12 +18,26 @@ The two lists' counts are the GPU's own (the tiles kernel counts them into
 the dispatches' words), so each list's kernel is launched by an indirect
 dispatch over its tiles only: a kernel a case, not one kernel that branches
 on the tile's kind.
+
+The suns at the output's resolution (the lighting scale above 1: native 4K
+lit at 1080p, whose upsampled sun shadows' edges are the lighting's): with
+xgpu_vulkan_lt2_direct_suns_full_set(1) (or HALO_LT2_SUNS_FULL=1) the
+lighting's kernels leave the suns out (the lane's row, x 1) and
+xgpu_vulkan_lt2_direct_suns_full, called by the frame lane once the full
+slots are set and before its upsample, traces them a ray an output pixel
+(lt2_direct_sun_full.comp) into LT2_IMAGE_OWN_DIRECT at the output's size,
+whose rgb the upsample adds to the diffuse light.
 */
 
 #include "xgpu_vulkan_lt2.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
+
+/* (the frame lane's to declare in xgpu_vulkan_lt2.h: lane F's report) */
+void xgpu_vulkan_lt2_direct_suns_full_set(int on);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt2_frame *frame);
 
 /* (lt/lt2_direct.glsl's LT2_TILE, LT2_TILE_WORDS) */
 #define LT2_DIRECT_TILE 16u
@@ -48,12 +62,62 @@ static struct
 	struct xgpu_vulkan_image *image;
 	struct xgpu_vulkan_buffer *buffer;
 	uint32_t room;
-} lt2_direct;
+	/* the suns at the output's resolution: asked for (-1 not yet read
+	from HALO_LT2_SUNS_FULL), and this frame */
+	int suns_full, suns_full_now;
+	struct xgpu_vulkan_image *full;
+} lt2_direct = { NULL, NULL, 0, -1, 0, NULL };
+
+void xgpu_vulkan_lt2_direct_suns_full_set(int on)
+{
+	lt2_direct.suns_full = on != 0;
+}
 
 void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
-	/* (no row of the uniforms: the kernels' own carry the layout) */
+	if (lt2_direct.suns_full < 0)
+	{
+		const char *given = getenv("HALO_LT2_SUNS_FULL");
+
+		lt2_direct.suns_full = given && atoi(given) > 0;
+	}
+	/* (the lane's row, lt/lt2_direct.glsl's: x 1 the suns traced at the
+	output's resolution, not by the lighting's kernels; the rest the
+	kernels' own) */
+	lt2_direct.suns_full_now = lt2_direct.suns_full && frame->scale > 1 &&
+		xgpu_vulkan_lt2_view() != LT2_VIEW_LIGHTS;
 	memset(frame->common->lane[LT2_LANE_DIRECT], 0, sizeof(frame->common->lane[0]));
+	frame->common->lane[LT2_LANE_DIRECT][0] = (uint32_t)lt2_direct.suns_full_now;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct
+	{
+		int32_t full_corners[4];
+		int32_t full_rectangle[4];
+	} own;
+	uint32_t groups[3];
+	int written = LT2_IMAGE_OWN_DIRECT;
+
+	if (!lt2_direct.suns_full_now)
+		return NULL;
+	lt2_direct.full = xgpu_vulkan_lt2_image(lt2_direct.full, XGPU_VULKAN_FORMAT_RGBA16F, frame->full_width,
+		frame->full_height);
+	if (!lt2_direct.full)
+		return NULL;
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_DIRECT, lt2_direct.full);
+	memcpy(own.full_corners, frame->pass->corners, sizeof(own.full_corners));
+	memcpy(own.full_rectangle, frame->full_rectangle, sizeof(own.full_rectangle));
+	groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8;
+	groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8;
+	groups[2] = 1;
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_direct_sun_full.comp", groups, &own, sizeof(own), &written, 1))
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_DIRECT, NULL);
+		return NULL;
+	}
+	return lt2_direct.full;
 }
 
 /* the buffer with room for tiles tiles */
@@ -136,4 +200,5 @@ void xgpu_vulkan_lt2_direct_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_tiles.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun_full.comp");
 }

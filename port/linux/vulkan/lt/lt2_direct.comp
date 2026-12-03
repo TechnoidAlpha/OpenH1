@@ -29,7 +29,7 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    vec4 direct = lt2_suns(r, pixel);
+    vec4 direct = lt2_suns_full() ? vec4(0.0, 0.0, 0.0, 1.0) : lt2_suns(r, pixel);
     uint record = lt2_tile_record(tile), lights = min(WORDS[record] & 0xffffu, LT2_TILE_MOST);
     int traced = 0;
     // (the rest: their unshadowed light's luminance and sum, and the one drawn)

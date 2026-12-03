@@ -243,9 +243,8 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
     bool skips = any(notEqual(skip, uvec3(LT2_SKIP_NONE)));
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | (skips ? gl_RayFlagsNoOpaqueEXT : 0u), mask,
-        origin, 0.0, d, t_max);
-    while (rayQueryProceedEXT(q))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+        (skips ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
     {
         uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
         if (candidate != 0u && any(equal(uvec3(candidate), skip)))
@@ -271,9 +270,8 @@ bool lt2_weapon_clear(vec3 start, vec3 end)
         return true;
     vec3 along = to / length_to;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_MASK_FIRST_PERSON, start, 0.0, along,
-        length_to);
-    while (rayQueryProceedEXT(q))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_MASK_FIRST_PERSON, start,
+        0.0, along, length_to))
     {
         vec3 let_through;
         if (lt2_candidate_taken(q, along, 0.0, let_through))
@@ -295,14 +293,39 @@ struct Lt2Receiver
     vec3 origin, weapon_start;
 };
 
-bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
+void lt2_receiver_origins(inout Lt2Receiver r)
 {
-    bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
     r.weapon = lt2_first_person(r.owner);
     vec3 facing = dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
     r.origin = r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, facing);
     r.weapon_start = r.p + facing * (0.004 + 1.5 * lt2_pixel_wide(r.p));
+}
+
+bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
+{
+    bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
+    lt2_receiver_origins(r);
     return present;
+}
+
+// the same at the output's resolution (the lighting scale's: the frame lane's full slots, the output's corners
+// given; lt2_direct_sun_full.comp's)
+bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
+{
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    r.n = lt2_unfold(unpackSnorm2x16(words.x));
+    r.shaded = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel).x));
+    if (dot(r.shaded, r.shaded) < 0.5 || dot(r.shaded, r.n) < 0.0)
+        r.shaded = r.n;
+    r.owner = words.w;
+    vec2 low = vec2(corners.xy), size = vec2(corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    float t = lt2_first_person(r.owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+    r.p = pass.camera[0].xyz + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen,
+        t)) * uintBitsToFloat(words.z);
+    lt2_receiver_origins(r);
+    return (words.y & LT2_INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, corners.xy)) &&
+        all(lessThan(pixel, corners.zw));
 }
 
 // the light through toward a point (target) or along a direction (sun: d, as far as LT2_SUN_REACH), from the
@@ -390,9 +413,18 @@ vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
     return vec4(light, weight > 0.0 ? seen_sum / weight : 1.0);
 }
 
-// whether the frame has a sun the kernels trace
+// the lane's row of the uniforms (xgpu_vulkan_lt2_direct.c's): x 1 where the suns are traced at the output's
+// resolution (lt2_direct_sun_full.comp) and not here
+bool lt2_suns_full()
+{
+    return pass.lane[LT2_LANE_DIRECT].x != 0u;
+}
+
+// whether the frame has a sun the lighting's kernels trace
 bool lt2_suns_any()
 {
+    if (lt2_suns_full())
+        return false;
     int suns = lt2_sun_count();
     for (int s = 0; s < suns; s++)
     {
@@ -468,7 +500,8 @@ vec3 lt2_light_shadow(uint index, Lt2Receiver r, vec3 to, float short_by)
         uvec3(owners.x, owners.y, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
 }
 
-// ---------- the tiles' records
+// ---------- the tiles' records (not in lt2_direct_sun_full.comp, whose own is other)
+#ifndef LT2_DIRECT_NO_TILES
 
 uint lt2_tile_record(uint tile)
 {
@@ -484,6 +517,8 @@ bool lt2_tile_pixel(uint tile, out ivec2 pixel)
 }
 
 // a heat colour for n lights: black none, then blue, green, yellow up to the cap, red past it, white at 4 x the cap
+#endif
+
 vec3 lt2_heat(uint n)
 {
     if (n == 0u)
