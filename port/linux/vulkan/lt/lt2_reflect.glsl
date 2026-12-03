@@ -19,10 +19,11 @@
 //   footprint), else the hit table's approximate reading (lt/indirect.glsl's hit_material_approximate, copied);
 // - its light: the bake's on the structure (lt2_still_whole_at: every bounce and the suns' direct light from its
 //   visibilities, no ray), the probes' on an object (lt2_probe_at; the structure's too where the bake holds none of
-//   it) with the suns' direct light by one shadow ray each, its emission and glow; the changing lights are not in a
-//   reflection's hit;
+//   it) with the suns' direct light by one shadow ray each, its emission and glow, and the changing lights lane D
+//   lists there (at most 6, a shadow ray each: lt2_changing_at);
 // - a ray that meets nothing: the sky map's radiance along it (lt/sky.glsl's, read from LT2_IMAGE_SKY).
-// The transparent surfaces the ray passes tint what it brings back (lt/e1.frag's candidate_through).
+// The transparent surfaces the ray passes tint what it brings back (lt/e1.frag's candidate_through), and the frame's
+// effects in front of it (lane I's lt2_effects_along) are composed over it.
 
 #ifndef LT2_REFLECT_GLSL
 #define LT2_REFLECT_GLSL
@@ -33,6 +34,11 @@
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
 #define LT2_REFLECT_SUN_AT_HIT 1u
 #define LT2_REFLECT_SHINE 2u
+// the changing lights at a hit (lane D's list there, the first LT2_REFLECT_LIGHTS_MOST that light it), and their
+// shadow rays (one each; without: unshadowed)
+#define LT2_REFLECT_LIGHTS 4u
+#define LT2_REFLECT_LIGHT_SHADOWS 8u
+#define LT2_REFLECT_LIGHTS_MOST 6
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -79,6 +85,7 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 #include "lt2_lights.glsl"
 // (the sky map's layout and its octahedral square; its texels read here from the slot, not its own binding)
 #include "sky.glsl"
+#include "lt2_effects.glsl"
 
 float lt2_luminance(vec3 c)
 {
@@ -209,6 +216,63 @@ bool lt2_clear(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone)
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
+// whether the segment from origin along d (unit) for t_max is clear, leaving out up to three instances (their custom
+// indices; 0 none: the structure is never left out): the light's owner and carrier, the hit's own object. An
+// object's opaque triangles stop a ray in the hardware, so a walk that leaves one out takes every triangle as a
+// candidate (gl_RayFlagsNoOpaqueEXT), as lane F's lt2_through
+bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, uvec3 skip)
+{
+    bool skipping = any(notEqual(skip, uvec3(0u)));
+    rayQueryEXT q;
+    vec3 through;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+        (skipping ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+    {
+        uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+        if (candidate != 0u && (candidate == skip.x || candidate == skip.y || candidate == skip.z))
+            continue;
+        if (lt2_candidate_taken(q, d, cone, false, through))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// the changing lights' light at a hit (point p, geometric normal n and shaded normal toward the ray's origin, its
+// instance owner: the scene's custom index, 0 the structure), E / pi: the lights lane D lists at p (strongest first),
+// the first LT2_REFLECT_LIGHTS_MOST that light it (as lane F's cap), each unshadowed (lt2_light_unshadowed, its gel
+// in) at its emitter's middle, and where shadows is set, one shadow ray to it (its owner and carrier, and the hit's own
+// object, left out); a light's unlit instance gets none of it
+vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows)
+{
+    vec3 e = vec3(0.0);
+    uvec2 range = lt2_lights_at(p);
+    int taken = 0;
+    vec3 origin = p + n * lt2_ray_lift(wide);
+    for (uint i = range.x; i < range.x + range.y && taken < LT2_REFLECT_LIGHTS_MOST; i++)
+    {
+        uint row = lt2_light_row(i);
+        Lt2Light l = lt2_light_record(row);
+        Lt2LightMore m = lt2_light_more(row);
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == owner))
+            continue;
+        vec3 q = lt2_light_point(l, m, lt2_light_centre(l, m, false), p, vec2(0.5));
+        vec3 light = lt2_light_unshadowed(l, m, q, p, n, shaded);
+        if (!(lt2_luminance(light) > 0.0))
+            continue;
+        taken++;
+        if (shadows)
+        {
+            vec3 to = q - origin;
+            float d = length(to), t_max = d - max(l.extent.x, 0.0);
+            if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, LT2_MASK_SUN, vec2(wide, 0.0),
+                uvec3(m.owner, m.carrier, owner)))
+                continue;
+        }
+        e += light;
+    }
+    return e;
+}
+
 // ---------- the sky map (lt/sky.glsl's sky_radiance, from its slot)
 
 vec3 lt2_sky_radiance(vec3 d)
@@ -283,8 +347,25 @@ vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
 
 // the radiance a ray from origin along d (unit) brings back (linear, the pass's units), mask the instances it meets,
 // cone its width at origin (x) and apex angle (y); met: 1 where it met the scene or a sky that is not black, else 0
-vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out float met)
+vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met, out float t_hit);
+
+// ... with the frame's effects along it in front of what it brings back (lane I's lt2_effects_along, to the hit, or
+// the reach where it meets nothing)
+vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met)
 {
+    float t_hit;
+    vec3 behind = lt2_reflect_ray_behind(origin, d, mask, cone, flags, met, t_hit);
+    vec4 effects = lt2_effects_along(origin, d, t_hit);
+    vec3 seen = effects.rgb + effects.a * behind;
+    if (lt2_luminance(effects.rgb) > 0.0)
+        met = 1.0;
+    return any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
+}
+
+vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met, out float t_hit)
+{
+    t_hit = LT2_REFLECT_REACH;
+    bool suns = (flags & LT2_REFLECT_SUN_AT_HIT) != 0u;
     met = 0.0;
     // (the transparent candidates' light, the first two kept with their distances: those past the hit found in the
     // end tint nothing; past two, all of them taken)
@@ -323,6 +404,7 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     }
     met = 1.0;
     Committed c = hit_committed(q);
+    t_hit = c.t;
     uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     if (taken > 0 && taken <= 2)
         through = (t0 <= c.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= c.t ? through1 : vec3(1.0));
@@ -387,6 +469,9 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     // (the bake's answer has the suns in it, from its visibilities, with no ray; elsewhere one shadow ray a sun)
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide);
+    // (the changing lights: the muzzle flashes, plasma, explosions, the flashlight)
+    if ((flags & LT2_REFLECT_LIGHTS) != 0u)
+        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u);
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;
     lt2_reflect_seen[2] = albedo;

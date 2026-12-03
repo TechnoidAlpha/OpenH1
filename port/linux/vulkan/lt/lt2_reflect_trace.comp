@@ -73,8 +73,7 @@ void main()
     uint mask = lt2_first_person(owner) ? LT2_MASK_AO : LT2_MASK_REFLECTIONS;
     uint flags = pass.lane[LT2_LANE_REFLECT].z;
     float met;
-    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, (flags & LT2_REFLECT_SUN_AT_HIT) != 0u,
-        met) * weight;
+    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, mask, cone, flags, met) * weight;
 
     // (the narrow suns' shine at the pixel, by their visibility here: the direct image's a)
     if ((flags & LT2_REFLECT_SHINE) != 0u)

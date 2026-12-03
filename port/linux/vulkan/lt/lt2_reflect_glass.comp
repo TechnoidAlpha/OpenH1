@@ -36,6 +36,6 @@ void main()
     // (the ray off the glass along itself: the glass is not in the scene, what is behind it is)
     float met;
     vec3 radiance = lt2_reflect_ray(p + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
-        vec2(wide, lt2_pixel_angle(width)), (pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_SUN_AT_HIT) != 0u, met);
+        vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)), met));
 }

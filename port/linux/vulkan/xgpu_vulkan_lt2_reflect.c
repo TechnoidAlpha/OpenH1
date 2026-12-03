@@ -43,6 +43,8 @@ light (1) adds about 1/255 or less, and is left out
 #define LT2_REFLECT_GROUP 64u
 #define LT2_REFLECT_SUN_AT_HIT 1u
 #define LT2_REFLECT_SHINE 2u
+#define LT2_REFLECT_LIGHTS 4u
+#define LT2_REFLECT_LIGHT_SHADOWS 8u
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
 /* the most items one indirect dispatch takes (Vulkan's least
@@ -51,7 +53,7 @@ maxComputeWorkGroupCount[0], 65535 groups) */
 
 static struct
 {
-	int read, debug;
+	int read, debug, light_shadows;
 	float least;
 	struct xgpu_vulkan_image *image;
 	struct xgpu_vulkan_buffer *list;
@@ -70,11 +72,12 @@ static float lt2_reflect_least(void)
 	if (!reflect.read)
 	{
 		const char *given = getenv("HALO_LT2_REFLECT_LEAST");
-
 		const char *debug = getenv("HALO_LT2_REFLECT_DEBUG");
+		const char *shadows = getenv("HALO_LT2_REFLECT_LIGHT_SHADOWS");
 
 		reflect.read = 1;
 		reflect.debug = debug ? atoi(debug) : 0;
+		reflect.light_shadows = !shadows || atoi(shadows) != 0;
 		reflect.least = LT2_REFLECT_LEAST;
 		if (given && *given)
 		{
@@ -99,7 +102,10 @@ void xgpu_vulkan_lt2_reflect_begin(struct xgpu_vulkan_lt2_frame *frame)
 		pixels = LT2_REFLECT_MOST;
 	memcpy(&row[0], &least, sizeof(least));
 	row[1] = pixels;
-	row[2] = LT2_REFLECT_SUN_AT_HIT | LT2_REFLECT_SHINE;
+	/* (the changing lights at a hit with a shadow ray each: HALO_LT2_REFLECT_LIGHT_SHADOWS=0 leaves the rays out, for
+	comparing their cost) */
+	row[2] = LT2_REFLECT_SUN_AT_HIT | LT2_REFLECT_SHINE | LT2_REFLECT_LIGHTS |
+		(reflect.light_shadows ? LT2_REFLECT_LIGHT_SHADOWS : 0u);
 	/* (HALO_LT2_REFLECT_DEBUG, checking: lt/lt2_reflect.glsl's LT2_REFLECT_DEBUG_*) */
 	row[3] = (uint32_t)reflect.debug;
 }
