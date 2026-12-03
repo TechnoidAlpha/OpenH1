@@ -780,7 +780,13 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	xgpu_vulkan_buffer_write(slot->quads, 0, effects.frame_quads, set->count * (uint32_t)sizeof(struct xgpu_lt_effect),
 		1);
 	if (!getenv("HALO_LT2_EFFECTS_NO_BUILD"))
-		effects_build(set, slot);
+	{
+		struct effects_set capped = *set;
+
+		if (getenv("HALO_LT2_EFFECTS_CAP") && capped.count > (uint32_t)atoi(getenv("HALO_LT2_EFFECTS_CAP")))
+			capped.count = (uint32_t)atoi(getenv("HALO_LT2_EFFECTS_CAP"));
+		effects_build(&capped, slot);
+	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS, effects.atlas);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, slot->quads);
 	xgpu_vulkan_lt2_set_effects_structure(frame, slot->top);
