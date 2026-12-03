@@ -49,6 +49,7 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_gpu.h"
 #include "xgpu_vulkan_galaxy.h"
+#include "xgpu_vulkan_kernel_times.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_pacing.h"
 #include "xgpu_vulkan_framegen.h"
@@ -1219,10 +1220,34 @@ struct pass_attachment
 	VkImageView resolve_view;
 };
 
+/* (debug.kernel_times) what the work being recorded into a command buffer
+is, for its timestamps' labels: nothing yet (a submission's start), the
+early commands, work outside passes, a pass begun (no draws yet), a pass's
+game draws (by the game renderer's category; a setting's whole), the
+backend's own draws of a kind (xgpu_vulkan_draw's), named work (a kernel
+launched, the scene's builds, a setting's: xgpu_vulkan_work_timed); its
+label's number (xgpu_vulkan_kernel_label), made as it is first recorded */
+enum { KT_NONE, KT_EARLY, KT_OUTSIDE, KT_PASS, KT_DRAWS, KT_DRAW_KIND, KT_NAMED };
+
+struct kt_key
+{
+	const char *owner, *named;
+	uint32_t category;
+	uint8_t place, kind[3];
+	/* (KT_DRAWS of a setting's) the pass draws into RGBA32_UINT */
+	uint8_t integer;
+	uint16_t label;
+};
+
 struct segment
 {
 	VkCommandBuffer commands;
 	int pass;
+	/* (debug.kernel_times) the work its commands end with; a pass's: its
+	last piece's timestamp written in it, as it ended (the one after its
+	stores then counts no more piece) */
+	struct kt_key kt_key;
+	int kt_ended;
 	/* (debug.pass_times) the function that ended the pass, and the setting
 	that owns it (xgpu_vulkan_pass_owner, as it began; NULL none) */
 	const char *ended_by;
@@ -2429,6 +2454,18 @@ static void timing_mark(VkCommandBuffer main, const struct segment *segment, int
 static void timing_outside_owner(const char *owner);
 static void timing_early(VkCommandBuffer early, int end);
 static int timing_on(void);
+static int kt_on(void);
+static void kt_frame_begin(void);
+static void kt_start(VkCommandBuffer commands);
+static void kt_outside(VkCommandBuffer commands);
+static void kt_early(VkCommandBuffer early);
+static void kt_pass_begin(VkCommandBuffer commands);
+static void kt_pass_end(void);
+static void kt_play(VkCommandBuffer main, const struct segment *segment);
+static void kt_submit_main(void);
+static void kt_submit_early(void);
+static void kt_measured(uint64_t serial, double milliseconds);
+static int pass_times_due(void);
 
 /* the barrier after a write to an image, or (vertex_read) to what a vertex
 stage reads */
@@ -2585,10 +2622,12 @@ static void recording_begin(void)
 	/* (without discards the main command buffer is recorded as drawn: its
 	timestamps written as it is, segments_play's otherwise) */
 	vk.direct_outside = 0;
+	kt_frame_begin();
 	if (!vk.deferred)
 	{
 		pass_times_mark(slot->main, NULL);
 		timing_mark(slot->main, NULL, 0, 0);
+		kt_start(slot->main);
 	}
 	gpu_time_start();
 }
@@ -2609,6 +2648,7 @@ static VkCommandBuffer early_commands_begun(void)
 			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 		vk.early_recording = 1;
 		timing_early(vk.slot->early, 0);
+		kt_start(vk.slot->early);
 	}
 	return vk.slot->early;
 }
@@ -2619,6 +2659,7 @@ static VkCommandBuffer early_commands(void)
 	VkCommandBuffer commands = early_commands_begun();
 
 	vk.early_work = 1;
+	kt_early(commands);
 	return commands;
 }
 
@@ -3162,6 +3203,7 @@ static void segments_play(void)
 	segment_close();
 	pass_times_mark(main, NULL);
 	timing_mark(main, NULL, 0, 0);
+	kt_start(main);
 	for (index = 0; index < vk.segment_count; index++)
 	{
 		struct segment *segment = &vk.segments[index];
@@ -3174,6 +3216,7 @@ static void segments_play(void)
 			pass_times_mark(main, segment->owner ? segment->owner : "outside passes");
 			timing_outside_owner(segment->owner);
 			timing_mark(main, NULL, 0, 1);
+			kt_play(main, segment);
 			continue;
 		}
 		if (segment->chain_last > index + 1)
@@ -3192,6 +3235,7 @@ static void segments_play(void)
 					vk.statistics.passes_aside++;
 					pass_times_mark_segment(main, aside, 1);
 					timing_mark(main, aside, 1, 0);
+					kt_play(main, aside);
 				}
 				else
 				{
@@ -3201,17 +3245,20 @@ static void segments_play(void)
 					pass_times_mark(main, aside->owner ? aside->owner : "outside passes");
 					timing_outside_owner(aside->owner);
 					timing_mark(main, NULL, 0, 1);
+					kt_play(main, aside);
 				}
 			}
 			pass_play(main, index, last);
 			pass_times_mark_segment(main, segment, 0);
 			timing_mark(main, segment, 0, 0);
+			kt_play(main, &vk.segments[last]);
 			index = last;
 			continue;
 		}
 		pass_play(main, index, index);
 		pass_times_mark_segment(main, segment, 0);
 		timing_mark(main, segment, 0, 0);
+		kt_play(main, segment);
 	}
 	vk.segment_count = 0;
 	soft_used = 0;
@@ -3229,14 +3276,19 @@ static VkCommandBuffer outside_commands(void)
 		if (!vk.direct_outside)
 			vk.direct_outside_owner = vk.pass_owner;
 		vk.direct_outside = 1;
+		kt_outside(vk.slot->main);
 		return vk.slot->main;
 	}
 	if (vk.segment_open)
+	{
+		kt_outside(vk.segments[vk.segment_count - 1].commands);
 		return vk.segments[vk.segment_count - 1].commands;
+	}
 	segment = segment_add();
 	segment->owner = vk.pass_owner;
 	segment->commands = secondary_begin(NULL);
 	vk.segment_open = 1;
+	kt_outside(segment->commands);
 	return segment->commands;
 }
 
@@ -3378,6 +3430,7 @@ int xgpu_vulkan_gpu_time_read_tagged(double *milliseconds, uint32_t *tag)
 	elapsed = (results[1][0] - results[0][0]) & mask;
 	*milliseconds = (double)elapsed * (double)vk.properties.limits.timestampPeriod * 1e-6;
 	*tag = vk.gpu_times[found].tag;
+	kt_measured(vk.gpu_times[found].serial, *milliseconds);
 	vk.gpu_times[found].used = 0;
 	return 1;
 }
@@ -3601,9 +3654,23 @@ static int pass_times_owned(const char *label)
 
 void xgpu_vulkan_pass_owner(const char *owner)
 {
-	/* (kept only while the passes are timed, by debug.pass_times or for a
-	caller: xgpu_vulkan_timing_*) */
-	if (host_pass_times || timing_on() || !owner)
+	/* (without discards, on a timed frame: the pass, or the work outside
+	passes, recorded so far timed as the owner's it was recorded under, and
+	what comes after as the new one's, not all of it as the one's that owned
+	it as it began) */
+	if (host_pass_times && !vk.deferred && vk.recording && owner != vk.pass_owner && pass_times_due())
+	{
+		if (vk.pass_active)
+		{
+			pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
+			vk.direct_pass.owner = owner;
+		}
+		else if (vk.direct_outside)
+			direct_outside_mark();
+	}
+	/* (kept only while the passes are timed, by debug.pass_times,
+	debug.kernel_times or for a caller: xgpu_vulkan_timing_*) */
+	if (host_pass_times || timing_on() || kt_on() || !owner)
 		vk.pass_owner = owner;
 }
 
@@ -3928,6 +3995,447 @@ static void pass_times_collect(void)
 	}
 }
 
+/* ---------- each kernel's GPU time (debug.kernel_times)
+
+Every HALO_KERNEL_TIMES frames (debug.kernel_times; 0 never), a timestamp
+wherever the work recorded into a command buffer changes what it is
+(struct kt_key): a kernel launched (lt2's named by its source, the old
+light pass's raygen kernels by theirs), a pass's draws of another kind or
+category, a setting's work begun or ended, the ray-traced scene's builds;
+and at each submission's start and end. A timestamp is written as the work
+after it is recorded, not as what is recorded changes, so that nothing is
+timed that has no work; it is labelled by the work recorded before it in its
+command buffer, so that a piece of work is counted under what recorded it:
+not, as debug.pass_times labels passes, under the setting that owned its
+pass as the pass began. The timestamps are written in the order the work
+is recorded, which is not the order it runs (with discards, a pass's draws
+are played at the submission, after the passes put aside before it, and
+the early commands run before the main ones begun before them): read back,
+they are sorted by their times (xgpu_vulkan_kernel_times.c), and each one's
+time since the one before it on the GPU is its label's. The time before a
+submission's first is the GPU's between submissions.
+
+The cost on a timed frame: a timestamp at the bottom of the pipeline at each
+change (some hundreds a frame), which waits for all the work before it, so
+that the work on either side of one no longer overlaps (each piece's time
+is its own; the timed frame is slower by the overlap it had); and, as the
+frame is recorded, a few comparisons a draw. On other frames, or off, a
+test of a flag. A multiview pass's draws are one piece (a timestamp in it
+would take a query a view; the VR mode times no frames at all). */
+
+#define KT_QUERIES 8192
+
+static struct
+{
+	int every, active, pending, full;
+	VkQueryPool pool;
+	/* the frame timed, its first submission and its last */
+	uint64_t frame, first_serial, serial;
+	uint32_t used;
+	uint16_t labels[KT_QUERIES];
+	uint8_t counted[KT_QUERIES];
+	/* the work recorded last into the main command buffer (without
+	discards; with them, each segment's) and into the early one */
+	struct kt_key main_key, early_key;
+	/* named work begun and not ended (xgpu_vulkan_work_timed), and the
+	command buffer it is recorded into; work outside passes about to be
+	named (outside_begin: not a piece of its own before its name) */
+	const char *named;
+	VkCommandBuffer named_commands;
+	int naming;
+	/* the timed frames' submissions (first, last), for their whole GPU
+	time (xgpu_vulkan_gpu_time_read_tagged's, read after them) */
+	uint64_t measured_first[4], measured_last[4];
+	uint32_t measured_next;
+} kt;
+
+static int kt_on(void)
+{
+	return kt.every > 0;
+}
+
+static void kt_create(void)
+{
+	const char *every = getenv("HALO_KERNEL_TIMES");
+	VkQueryPoolCreateInfo create;
+
+	kt.every = every && *every ? atoi(every) : 0;
+	if (kt.every <= 0 || !vk.capabilities.gpu_timestamps)
+	{
+		kt.every = 0;
+		return;
+	}
+	memset(&create, 0, sizeof(create));
+	create.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	create.queryType = VK_QUERY_TYPE_TIMESTAMP;
+	create.queryCount = KT_QUERIES;
+	if (!check(vkCreateQueryPool(vk.device, &create, NULL, &kt.pool), "vkCreateQueryPool (kernel times)"))
+	{
+		kt.every = 0;
+		return;
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: each kernel timed every %d frames (debug.kernel_times)", kt.every);
+}
+
+/* (a submission's recording begun: the frame timed from here, every
+kt.every frames, once the last timed frame was read back) */
+static void kt_frame_begin(void)
+{
+	if (!kt.every || kt.active || kt.pending || vk.frame % (uint64_t)kt.every)
+		return;
+	vkResetQueryPool(vk.device, kt.pool, 0, KT_QUERIES);
+	kt.used = 0;
+	kt.full = 0;
+	kt.active = 1;
+	kt.frame = vk.frame;
+	kt.first_serial = vk.serial;
+	kt.main_key.place = kt.early_key.place = KT_NONE;
+	kt.named = NULL;
+}
+
+static void kt_mark(VkCommandBuffer commands, uint16_t label, int counted)
+{
+	if (kt.used >= KT_QUERIES)
+	{
+		kt.full = 1;
+		return;
+	}
+	vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, kt.pool, kt.used);
+	kt.labels[kt.used] = label;
+	kt.counted[kt.used] = (uint8_t)counted;
+	kt.used++;
+}
+
+static int kt_same_text(const char *a, const char *b)
+{
+	return a == b || (a && b && !strcmp(a, b));
+}
+
+static int kt_same(const struct kt_key *a, const struct kt_key *b)
+{
+	return a->place == b->place && a->category == b->category && a->integer == b->integer &&
+		!memcmp(a->kind, b->kind, sizeof(a->kind)) && kt_same_text(a->owner, b->owner) &&
+		kt_same_text(a->named, b->named);
+}
+
+/* the work's label: the setting that owns it first (xgpu_vulkan_pass_owner's
+names, capitals), the game's own work as "game", named work by its name */
+static uint16_t kt_label(const struct kt_key *key)
+{
+	char text[XGPU_VULKAN_KERNEL_LABEL], kind[16];
+	const char *owner = key->owner;
+	const char *category = key->category && key->category - 1 <
+		sizeof(pass_times_categories) / sizeof(pass_times_categories[0]) ?
+		pass_times_categories[key->category - 1] : NULL;
+
+	switch (key->place)
+	{
+	case KT_EARLY:
+		snprintf(text, sizeof(text), "early commands");
+		break;
+	case KT_OUTSIDE:
+		snprintf(text, sizeof(text), "%s outside passes", owner ? owner : "game");
+		break;
+	case KT_PASS:
+	case KT_DRAWS:
+		/* (the light-transport pre-pass's owner, xgpu_vulkan_stream.c's
+		PASS_OWNER_AO, owns the pre-pass's draws, into its inputs, an
+		RGBA32_UINT image, and the material pass's, which the pre-pass draws
+		into the material's RGBA16F targets) */
+		if (key->place == KT_DRAWS && owner && !strcmp(owner, "AO"))
+			snprintf(text, sizeof(text), "AO %s", key->integer ? "pre-pass" : "material pass");
+		else if (owner)
+			snprintf(text, sizeof(text), "%s passes", owner);
+		else if (category)
+			snprintf(text, sizeof(text), "game %s", category);
+		else
+			snprintf(text, sizeof(text), "game passes");
+		break;
+	case KT_DRAW_KIND:
+		/* (xgpu_vulkan_lt.c's compose: LT_KIND, 'C') */
+		if (key->kind[0] == 0xfa && key->kind[1] == 'C')
+		{
+			snprintf(text, sizeof(text), "%s%scompose", owner ? owner : "", owner ? " " : "");
+			break;
+		}
+		if (key->kind[1] > ' ' && key->kind[1] < 0x7f)
+			snprintf(kind, sizeof(kind), "%02x %c", key->kind[0], key->kind[1]);
+		else
+			snprintf(kind, sizeof(kind), "%02x %02x", key->kind[0], key->kind[1]);
+		if (key->kind[2])
+			snprintf(kind + strlen(kind), sizeof(kind) - strlen(kind), " %u", key->kind[2]);
+		snprintf(text, sizeof(text), "%s%sdraw %s", owner ? owner : "", owner ? " " : "", kind);
+		break;
+	case KT_NAMED:
+		if (owner && strcmp(owner, key->named))
+			snprintf(text, sizeof(text), "%s %s", owner, key->named);
+		else
+			snprintf(text, sizeof(text), "%s", key->named);
+		break;
+	default:
+		return XGPU_VULKAN_KERNEL_GAP;
+	}
+	return xgpu_vulkan_kernel_label(text);
+}
+
+/* the work last recorded into these commands, where they are the timed
+frame's main or early command buffer, or the segment being recorded */
+static struct kt_key *kt_open(VkCommandBuffer commands)
+{
+	if (!kt.active || !vk.slot)
+		return NULL;
+	if (commands == vk.slot->early)
+		return &kt.early_key;
+	if (!vk.deferred)
+		return commands == vk.slot->main ? &kt.main_key : NULL;
+	if (vk.segment_count && vk.segments[vk.segment_count - 1].commands == commands)
+		return &vk.segments[vk.segment_count - 1].kt_key;
+	return NULL;
+}
+
+/* work about to be recorded into commands: a timestamp after the work
+before it, where that was something else (named work: each begun is a
+piece of its own, a kernel launched twice two) */
+static void kt_record(VkCommandBuffer commands, const struct kt_key *now)
+{
+	struct kt_key *open = kt_open(commands);
+
+	if (!open || (now->place != KT_NAMED && kt_same(open, now)))
+		return;
+	/* (named work goes on as its barriers and copies are recorded: it ends
+	at xgpu_vulkan_work_timed's end) */
+	if (kt.named && commands == kt.named_commands && now->place != KT_NAMED)
+		return;
+	if (vk.pass_active && commands == vk.pass_commands && vk.views > 1)
+		return;
+	/* (a pass's beginning, its loads and clears, is its first draws') */
+	if (open->place != KT_NONE && !(open->place == KT_PASS && (now->place == KT_DRAWS || now->place == KT_DRAW_KIND)))
+		kt_mark(commands, open->label, 1);
+	*open = *now;
+	open->label = kt_label(now);
+}
+
+static void kt_start(VkCommandBuffer commands)
+{
+	struct kt_key *open = kt_open(commands);
+
+	if (!open)
+		return;
+	kt_mark(commands, XGPU_VULKAN_KERNEL_GAP, 0);
+	open->place = KT_NONE;
+}
+
+static void kt_key_clear(struct kt_key *key, uint8_t place)
+{
+	memset(key, 0, sizeof(*key));
+	key->place = place;
+}
+
+static void kt_early(VkCommandBuffer early)
+{
+	struct kt_key key;
+
+	if (!kt.active)
+		return;
+	kt_key_clear(&key, KT_EARLY);
+	kt_record(early, &key);
+}
+
+static void kt_naming(int naming)
+{
+	kt.naming = naming;
+}
+
+static void kt_outside(VkCommandBuffer commands)
+{
+	struct kt_key key;
+
+	if (!kt.active || kt.naming)
+		return;
+	kt_key_clear(&key, KT_OUTSIDE);
+	key.owner = vk.pass_owner;
+	kt_record(commands, &key);
+}
+
+/* (as a pass begins: without discards, before its vkCmdBeginRendering) */
+static void kt_pass_begin(VkCommandBuffer commands)
+{
+	struct kt_key key;
+
+	if (!kt.active)
+		return;
+	kt_key_clear(&key, KT_PASS);
+	key.owner = vk.pass_owner;
+	key.category = vk.pass_owner ? 0 : vk.pass_category;
+	kt_record(commands, &key);
+}
+
+static void kt_draw(VkCommandBuffer commands, const struct xgpu_vulkan_draw *draw)
+{
+	struct kt_key key;
+
+	if (!kt.active)
+		return;
+	/* (the backend's own draws by their kind: the game's have
+	XGPU_VULKAN_DRAW_GAME, a few of the backend's none) */
+	if (!(draw->kind[3] & XGPU_VULKAN_DRAW_GAME) && draw->kind[0])
+	{
+		kt_key_clear(&key, KT_DRAW_KIND);
+		memcpy(key.kind, draw->kind, sizeof(key.kind));
+	}
+	else
+	{
+		kt_key_clear(&key, KT_DRAWS);
+		key.category = vk.pass_owner ? 0 : vk.pass_category;
+		key.integer = vk.pass_owner && vk.color && vk.color->description.format == XGPU_VULKAN_FORMAT_RGBA32_UINT;
+	}
+	key.owner = vk.pass_owner;
+	kt_record(commands, &key);
+}
+
+/* (xgpu_vulkan_work_timed) named work begun (named), or ended (after) */
+static void kt_named(VkCommandBuffer commands, const char *named, int after)
+{
+	struct kt_key key;
+
+	if (!kt.active)
+		return;
+	if (after)
+	{
+		if (commands == kt.named_commands)
+			kt.named = NULL;
+		return;
+	}
+	kt.named = NULL;
+	if (!named)
+		return;
+	kt_key_clear(&key, KT_NAMED);
+	/* (the early commands' work, the scene's builds, is no setting's) */
+	key.owner = vk.slot && commands == vk.slot->early ? NULL : vk.pass_owner;
+	key.named = named;
+	kt_record(commands, &key);
+	kt.named = named;
+	kt.named_commands = commands;
+}
+
+/* (with discards, a pass's commands ended) its last piece's timestamp, in
+them: it is played after the passes put aside before it */
+static void kt_pass_end(void)
+{
+	struct segment *segment;
+
+	if (!kt.active || !vk.segment_count || vk.views > 1)
+		return;
+	segment = &vk.segments[vk.segment_count - 1];
+	if (!segment->pass || segment->commands != vk.pass_commands || segment->kt_key.place == KT_NONE)
+		return;
+	kt_mark(vk.pass_commands, segment->kt_key.label, 1);
+	segment->kt_ended = 1;
+}
+
+/* (segments_play) a segment played: the timestamp after it, labelled by the
+work it ends with (a pass's: its stores, its last piece counted already) */
+static void kt_play(VkCommandBuffer main, const struct segment *segment)
+{
+	if (!kt.active)
+		return;
+	if (segment->kt_key.place == KT_NONE)
+		kt_mark(main, XGPU_VULKAN_KERNEL_GAP, 0);
+	else
+		kt_mark(main, segment->kt_key.label, !segment->kt_ended);
+}
+
+/* (a submission made) the main command buffer's last work, without
+discards (with them its last segment's, kt_play), and the early one's */
+static void kt_submit_main(void)
+{
+	if (!kt.active)
+		return;
+	kt.named = NULL;
+	if (vk.deferred)
+		return;
+	if (kt.main_key.place == KT_NONE)
+		kt_mark(vk.slot->main, XGPU_VULKAN_KERNEL_GAP, 0);
+	else
+		kt_mark(vk.slot->main, kt.main_key.label, 1);
+	kt.main_key.place = KT_NONE;
+}
+
+static void kt_submit_early(void)
+{
+	if (!kt.active || kt.early_key.place == KT_NONE)
+		return;
+	kt_mark(vk.slot->early, kt.early_key.label, 1);
+	kt.early_key.place = KT_NONE;
+}
+
+/* (the frame's last submission made) */
+static void kt_frame_end(uint64_t serial)
+{
+	if (!kt.active)
+		return;
+	kt.active = 0;
+	kt.pending = 1;
+	kt.serial = serial;
+	kt.measured_first[kt.measured_next] = kt.first_serial;
+	kt.measured_last[kt.measured_next] = serial;
+	kt.measured_next = (kt.measured_next + 1) % 4;
+}
+
+/* (xgpu_vulkan_gpu_time_read_tagged) a frame's GPU time read: a timed
+frame's for the summary */
+static void kt_measured(uint64_t serial, double milliseconds)
+{
+	uint32_t index;
+
+	for (index = 0; index < 4; index++)
+	{
+		if (kt.measured_last[index] && serial >= kt.measured_first[index] && serial <= kt.measured_last[index])
+		{
+			kt.measured_last[index] = 0;
+			xgpu_vulkan_kernel_measured(milliseconds);
+			return;
+		}
+	}
+}
+
+static void kt_collect(void)
+{
+	static uint64_t times[KT_QUERIES][2];
+	static struct xgpu_vulkan_kernel_mark marks[KT_QUERIES];
+	uint64_t mask = vk.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << vk.timestamp_bits) - 1;
+	uint32_t index;
+	VkResult result;
+
+	if (!kt.pending || kt.serial > completed_serial())
+		return;
+	kt.pending = 0;
+	if (kt.full)
+	{
+		xgpu_vulkan_kernel_dropped("more timestamps than the pool holds");
+		return;
+	}
+	if (!kt.used)
+		return;
+	/* (VK_NOT_READY: one never written, which the sums leave the frame out
+	for) */
+	result = vkGetQueryPoolResults(vk.device, kt.pool, 0, kt.used, sizeof(times[0]) * kt.used, times,
+		sizeof(times[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+	if (result != VK_SUCCESS && result != VK_NOT_READY)
+	{
+		xgpu_vulkan_kernel_dropped("its timestamps not read back");
+		return;
+	}
+	for (index = 0; index < kt.used; index++)
+	{
+		marks[index].ticks = times[index][0];
+		marks[index].available = times[index][1] != 0;
+		marks[index].label = kt.labels[index];
+		marks[index].counted = kt.counted[index];
+	}
+	xgpu_vulkan_kernel_frame(kt.frame, marks, kt.used, (double)vk.properties.limits.timestampPeriod * 1e-6, mask);
+}
+
 /* ---------- a frame's GPU time for a caller (xgpu_vulkan_timing_*)
 
 The replay's cost (port/tools/replay/host_render_replay.h): the frame
@@ -4083,6 +4591,7 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 
 void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after)
 {
+	kt_named(commands, name, after);
 	if (!timing.active)
 		return;
 	if (after)
@@ -5506,8 +6015,14 @@ void xgpu_vulkan_lt2_device(struct xgpu_vulkan_fsr_device *device)
 VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
 	struct xgpu_vulkan_image *const *written, uint32_t written_count)
 {
-	VkCommandBuffer commands = main_commands();
+	VkCommandBuffer commands;
 	uint32_t index;
+
+	/* (debug.kernel_times: the work before it timed as what it was where
+	this is named, below, not as work outside passes of its own) */
+	kt_naming(outside_kernel || vk.pass_owner);
+	commands = main_commands();
+	kt_naming(0);
 
 	for (index = 0; index < read_count + written_count; index++)
 	{
@@ -7658,12 +8173,16 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 			(stencil.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
 	}
 	if (vk.deferred)
+	{
 		pass_segment_begin(&rendering);
+		kt_pass_begin(vk.pass_commands);
+	}
 	else
 	{
 		/* (the pass's state as a segment's, for its timestamp's label; the
 		state bound before it stays bound in the main command buffer) */
 		direct_outside_mark();
+		kt_pass_begin(vk.slot->main);
 		memset(&vk.direct_pass, 0, sizeof(vk.direct_pass));
 		vk.direct_pass.pass = 1;
 		vk.direct_pass.owner = vk.pass_owner;
@@ -7718,6 +8237,7 @@ static void pass_end_body(void)
 	barrier after it, are made at the submission, segments_play) */
 	if (vk.deferred)
 	{
+		kt_pass_end();
 		if (!soft_of(vk.pass_commands))
 			check(vkEndCommandBuffer(vk.pass_commands), "vkEndCommandBuffer (pass)");
 	}
@@ -10239,6 +10759,7 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 			vk.bound.vertex_offsets[binding] = draw->vertices[index].offset;
 		}
 	}
+	kt_draw(commands, draw);
 	if (draw->indices.buffer)
 	{
 		if (vk.bound.indices != draw->indices.buffer || vk.bound.index_offset != draw->indices.offset)
@@ -10313,6 +10834,7 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 		segments_play();
 	else
 		direct_outside_mark();
+	kt_submit_main();
 	if (vk.early_recording)
 	{
 		/* (its transfers before the main commands' work: none, where it
@@ -10323,6 +10845,7 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 		if (vk.early_work && !vk.passes_recorded)
 			vk.vertex_barrier_unused = 1;
 		timing_early(vk.slot->early, 1);
+		kt_submit_early();
 		check(vkEndCommandBuffer(vk.slot->early), "vkEndCommandBuffer");
 		buffers[count++] = vk.slot->early;
 	}
@@ -12663,6 +13186,7 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	/* (after the present: its submission plays the frame's last passes) */
 	pass_times_frame_end();
 	timing_frame_end();
+	kt_frame_end(serial);
 	if (pass_times.pending && !pass_times.serial)
 		pass_times.serial = serial;
 	if (vk.queries)
@@ -12678,6 +13202,7 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	completed_serial();
 	draw_times_collect();
 	pass_times_collect();
+	kt_collect();
 	garbage_collect();
 	vk.gpu_time_armed = gpu_time_armed;
 	if (vk.frame_timing)
@@ -15648,6 +16173,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	vk.frame_timing = 1;
 	draw_times_create();
 	pass_times_create();
+	kt_create();
 #endif
 	vk.serial = 1;
 	memset(&pool, 0, sizeof(pool));
