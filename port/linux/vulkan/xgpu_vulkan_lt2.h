@@ -347,6 +347,10 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
+/* one more each time a bake is made whole (a whole bake, a cache's read, a
+bake_changed region baked again): a reader of the bake that waits for a
+change's bake compares it with its value at the change */
+uint32_t xgpu_vulkan_lt2_bake_serial(void);
 /* an event: what is in the boxes (low, high pairs, world units) changed
 (a still light or object demoted, a door, a BSP switch): its texels baked
 again. The first form may bake all again */

@@ -1029,7 +1029,6 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 made whole: a whole one (or read from the cache), or the texels of
 bake_changed's boxes baked again; a reader that saw a change compares it
 with the number it had then */
-uint32_t xgpu_vulkan_lt2_bake_serial(void);
 uint32_t xgpu_vulkan_lt2_bake_serial(void)
 {
 	return bake.serial;
