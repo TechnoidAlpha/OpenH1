@@ -364,6 +364,8 @@ void lt2_receiver_origins(inout Lt2Receiver r)
 #endif
 }
 
+// (its point on its own triangle at any lighting scale: the scaled inputs' distance is its own ray's to the vis's
+// triangle's plane, lt2_scale_snap.comp)
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
 {
     bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
