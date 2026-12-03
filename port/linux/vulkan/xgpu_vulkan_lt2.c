@@ -1031,6 +1031,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		if (preview < 0.0f)
 			preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
 		own[0] = preview > 0.0f ? preview : 1.0f;
+		/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
+		for the maintainer's choice; else in the light's own colour) */
+		own[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f : 0.0f;
 		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, own, sizeof(own), &written, 1))
 			return 0;
 	}
