@@ -49,7 +49,10 @@ void main()
     else if (object)
         diffuse += movers.rgb * movers.a;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
-    vec3 highlight = lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb;
+    // (the changing lights' and wide suns' highlight, and lane F's still lamps' highlight in its own slot, which the
+    // objects' shadow on the still light darkens as it darkens the still light: movers' a)
+    vec3 highlight = lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb +
+        lt2_fetch(LT2_IMAGE_OWN_DIRECT + 1, pixel).rgb * clamp(movers.a, 0.0, 1.0);
     if (any(greaterThan(highlight, vec3(0.0))))
     {
         vec3 p, n, shaded;
