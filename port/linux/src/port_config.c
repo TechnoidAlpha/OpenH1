@@ -3818,8 +3818,12 @@ static const struct config_setting config_settings[] =
 		"the player through agent/inbox.jsonl in the data root, shown as chat\n"
 		"lines of \"Claude\"; F5, F6 and F7 pick a message's choices, T types a\n"
 		"reply (in a network game's chat, a line starting \"@claude\"), and the\n"
-		"answers and F8's reports go to agent/outbox.jsonl. Files only: no\n"
-		"network (port/linux/src/agent_link.c)." },
+		"answers and F8's reports go to agent/outbox.jsonl. The script can also\n"
+		"tune the ray-traced lighting live: set or unset its HALO_LT_* and\n"
+		"HALO_LT2_* settings (read again from the next frame), offer an A/B\n"
+		"whose F5, F6 and F7 each apply a set of them, and reload the light\n"
+		"passes' kernels from a folder of SPIR-V (tools/rig/README.md). Files\n"
+		"only: no network (port/linux/src/agent_link.c)." },
 	{ "debug.timings", _config_boolean, "false", "HALO_TIMINGS", _environment_value, _platform_all,
 		"Time the game's CPU sections (the original's profile_enter sections\n"
 		"and the port's: input, AI, objects, effects, scripts, present...) from\n"

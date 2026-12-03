@@ -3280,6 +3280,18 @@ void xgpu_backend_loading_scene(const void *data, unsigned long bytes)
 		memcpy(body + 1, data, bytes);
 }
 
+void xgpu_backend_dev_command(const char *text)
+{
+	struct xgpu_stream_value *body;
+	size_t bytes = text ? strlen(text) : 0;
+
+	if (!stream.open || !bytes || bytes > XGPU_STREAM_DEV_COMMAND_MOST)
+		return;
+	body = record(XGPU_STREAM_DEV_COMMAND, sizeof(*body) + (uint32_t)bytes);
+	body->value = (uint32_t)bytes;
+	memcpy(body + 1, text, bytes);
+}
+
 void xgpu_backend_loading_progress(float progress)
 {
 	uint32_t bits;
