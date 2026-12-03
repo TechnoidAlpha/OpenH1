@@ -4018,7 +4018,7 @@ static void pass_times_collect(void)
 
 /* ---------- each kernel's GPU time (debug.kernel_times)
 
-Every HALO_KERNEL_TIMES frames (debug.kernel_times; 0 never), a timestamp
+Every debug.kernel_times frames (HALO_KERNEL_TIMES; 0 never), a timestamp
 wherever the work recorded into a command buffer changes what it is
 (struct kt_key): a kernel launched (lt2's named by its source, the old
 light pass's raygen kernels by theirs), a pass's draws of another kind or
@@ -4077,10 +4077,11 @@ static int kt_on(void)
 
 static void kt_create(void)
 {
-	const char *every = getenv("HALO_KERNEL_TIMES");
 	VkQueryPoolCreateInfo create;
 
-	kt.every = every && *every ? atoi(every) : 0;
+	/* (config.toml's, or HALO_KERNEL_TIMES: read by the host,
+	port/android/host/host_common.c) */
+	kt.every = host_kernel_times;
 	if (kt.every <= 0 || !vk.capabilities.gpu_timestamps)
 	{
 		kt.every = 0;
