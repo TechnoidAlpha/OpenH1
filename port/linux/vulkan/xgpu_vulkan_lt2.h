@@ -105,6 +105,11 @@ output pixel on its own surface (lt/lt2_scale_up.comp: a joint bilateral
 upsample by owner, plane and normals) before the compose. A lane never sees
 the difference: its frame's width, height, rectangle, its slots' images and
 the uniforms' corners are the lighting's. */
+/* (At a lighting scale above 1, lt2_scale_down makes only the inputs, the
+guides and the specular albedo at the lighting's resolution: no lane reads the
+diffuse albedo or the emission there, and those slots then hold the stand-in.
+A lane that comes to need them asks for them in xgpu_vulkan_lt2.c's scale-down
+dispatch.) */
 #define LT2_SCALE_PIXELS 2600000u
 
 /* what every lane's frame entry is given: the images are the lighting's
