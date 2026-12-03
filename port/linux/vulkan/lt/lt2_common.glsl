@@ -18,6 +18,16 @@
 #include "camera.glsl"
 #include "hash.glsl"
 
+// a ray query's walk (lt/e1.frag's RAY_WALK): RADV's set (LT_RQ_PROCEED_FIRST, the kernels' _radv forms that
+// xgpu_vulkan_lt2_kernel takes on RADV) proceeds ahead of the initialize, as Mesa's lowering needs. Every lt2 ray
+// query walks through it: LT2_RAY_WALK(q, rayQueryInitializeEXT(q, ...)) { candidates }
+#ifdef LT_RQ_PROCEED_FIRST
+#define LT2_RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
+    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
+#else
+#define LT2_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
+#endif
+
 #define HIT_MESHES 4096u
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 512u
@@ -45,7 +55,13 @@
 #define LT2_IMAGE_OWN_DIRECT 40
 #define LT2_IMAGE_OWN_MOVERS 48
 #define LT2_IMAGE_OWN_REFLECT 56
-#define LT2_IMAGES 64
+#define LT2_IMAGE_FULL_INPUTS 64
+#define LT2_IMAGE_FULL_GUIDES 65
+#define LT2_IMAGE_FULL_DIFFUSE_ALBEDO 66
+#define LT2_IMAGE_FULL_SPECULAR_ALBEDO 67
+#define LT2_IMAGE_FULL_EMISSION 68
+#define LT2_IMAGE_LIGHT_LOW 69
+#define LT2_IMAGES 80
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
 #define LT2_BUFFER_OWN_STILL 3
