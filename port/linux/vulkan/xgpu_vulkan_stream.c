@@ -4373,6 +4373,11 @@ static int glass_layer_draw(const struct draw_input *input)
 	return glass.entries[id].state == XGPU_STREAM_PIPELINE_MADE;
 }
 
+/* (lane H's, xgpu_vulkan_lt2_reflect.c: the level's water's reflection with
+lt2, as xgpu_vulkan_lt2_reflect_glass's; for xgpu_vulkan_lt2.h's lane H
+section) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+
 /* Just before a glass draw (the struct glass above): its layer drawn, its
 mirror rays traced into the light its reflection reads, by this frame's
 pass (xgpu_vulkan_lt_indirect_glass_ready: drawn since the frame's pre-pass
@@ -4442,8 +4447,12 @@ static void glass_trace(const struct draw_input *input)
 			xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
 				1.0f, 0);
+			/* (the level's water its own kernel: a ray a block of the
+			lighting's resolution, no reflection scale) */
 			if (glass_layer_draw(input))
-				light = xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle);
+				light = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes) == XGPU_RT_REFLECTION_WATER ?
+					xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle) :
+					xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle);
 		}
 		if (light)
 			xgpu_vulkan_lt_glass_set(light);
