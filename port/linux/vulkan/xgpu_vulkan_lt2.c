@@ -58,6 +58,12 @@ static struct
 	struct xgpu_vulkan_buffer *blank_buffer;
 	struct xgpu_vulkan_image *final;
 	int said_none, said_drawn;
+	/* the lighting scale's: the lanes' inputs, guides and materials at the
+	lighting's resolution, the light there, the frame buffer (word 0 the
+	upsample's unmatched pixels) */
+	struct xgpu_vulkan_image *low[5], *light_low;
+	struct xgpu_vulkan_buffer *frame_buffer;
+	unsigned long frames;
 } lt2;
 
 /* the frame lane's per-frame state (frame->internal) */
@@ -503,11 +509,66 @@ void xgpu_vulkan_lt2_prepare(void)
 	if (!xgpu_vulkan_lt2_on())
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_up.comp");
 	xgpu_vulkan_lt2_vis_prepare();
 	xgpu_vulkan_lt2_bake_prepare();
 	xgpu_vulkan_lt2_direct_prepare();
 	xgpu_vulkan_lt2_movers_prepare();
 	xgpu_vulkan_lt2_reflect_prepare();
+}
+
+/* the lighting scale (xgpu_vulkan_lt2.h): HALO_LT2_SCALE=N where given (1
+to 4), else the least whole number that brings the lighting within
+LT2_SCALE_PIXELS */
+static int lt2_scale_for(uint32_t width, uint32_t height)
+{
+	static int read, given;
+	int scale = 1;
+
+	if (!read)
+	{
+		const char *value = getenv("HALO_LT2_SCALE");
+
+		read = 1;
+		given = value && *value ? atoi(value) : 0;
+		given = given < 0 ? 0 : given > 4 ? 4 : given;
+	}
+	if (given)
+		return given;
+	while (scale < 4 && (uint64_t)(width / (uint32_t)scale) * (height / (uint32_t)scale) > LT2_SCALE_PIXELS)
+		scale++;
+	return scale;
+}
+
+/* a window's corners at the lighting's resolution: the low ones down, the
+high ones up, within its size */
+static void lt2_scale_corners(const int32_t from[4], int scale, uint32_t width, uint32_t height, int32_t to[4])
+{
+	int axis;
+
+	for (axis = 0; axis < 2; axis++)
+	{
+		int32_t extent = (int32_t)(axis ? height : width);
+		int32_t low = from[axis] < 0 ? 0 : from[axis] / scale;
+		int32_t high = from[axis + 2] < 0 ? 0 : (from[axis + 2] + scale - 1) / scale;
+
+		to[axis] = low > extent ? extent : low;
+		to[axis + 2] = high > extent ? extent : high;
+	}
+}
+
+/* every 600 frames, the upsample's pixels with none of their own surface
+near (its count in the frame buffer, read a few frames late: a figure) */
+static void lt2_unmatched_log(const struct xgpu_vulkan_lt2_frame *frame)
+{
+	const uint32_t *words;
+
+	lt2.frames++;
+	if (lt2.frames % 600 || !lt2.frame_buffer || !(words = xgpu_vulkan_buffer_contents(lt2.frame_buffer)))
+		return;
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: the upsample's pixels with none of their surface near: %u of %u", words[0],
+		frame->full_width * frame->full_height);
 }
 
 static double lt2_seconds(void)
@@ -552,8 +613,8 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	frame.pass = pass;
 	frame.cells = cells;
 	frame.block = block;
-	frame.width = size->width;
-	frame.height = size->height;
+	frame.full_width = size->width;
+	frame.full_height = size->height;
 	for (axis = 0; axis < 2; axis++)
 	{
 		int32_t extent = (int32_t)(axis ? size->height : size->width);
@@ -561,11 +622,17 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 		int32_t high = pass->corners[axis + 2] < low ? low : pass->corners[axis + 2] > extent ? extent :
 			pass->corners[axis + 2];
 
-		frame.rectangle[axis] = low;
-		frame.rectangle[axis + 2] = high;
+		frame.full_rectangle[axis] = low;
+		frame.full_rectangle[axis + 2] = high;
 	}
-	if (frame.rectangle[2] <= frame.rectangle[0] || frame.rectangle[3] <= frame.rectangle[1])
+	if (frame.full_rectangle[2] <= frame.full_rectangle[0] || frame.full_rectangle[3] <= frame.full_rectangle[1])
 		return 0;
+	/* (the lighting's resolution: the output's over the scale, its corners
+	the output's over it, the low ones down and the high ones up) */
+	frame.scale = lt2_scale_for(frame.full_width, frame.full_height);
+	frame.width = (frame.full_width + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
+	frame.height = (frame.full_height + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
+	lt2_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
 	now = lt2_seconds();
 	if (!start || cut)
 		start = before = now;
@@ -579,6 +646,8 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* the common uniforms; each lane's row in its _begin */
 	memset(&common, 0, sizeof(common));
 	common.pass = *pass;
+	lt2_scale_corners(pass->corners, frame.scale, frame.width, frame.height, common.pass.corners);
+	lt2_scale_corners(pass->previous_corners, frame.scale, frame.width, frame.height, common.pass.previous_corners);
 	common.size[0] = (int32_t)frame.width;
 	common.size[1] = (int32_t)frame.height;
 	common.size[2] = xgpu_vulkan_lt2_view();
@@ -588,14 +657,42 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	common.owners[2] = xgpu_vulkan_rt_instances_at();
 	common.owners[3] = xgpu_vulkan_rt_emitter_slots_at();
 	common.scene[0] = xgpu_vulkan_rt_scene_records_at();
+	common.scene[1] = xgpu_vulkan_rt_scene_copy();
 	common.time[0] = frame.seconds;
 	common.time[1] = frame.delta;
 	common.sky[0] = (uint32_t)sky_whole;
-	internal.images[LT2_IMAGE_INPUTS] = inputs;
-	internal.images[LT2_IMAGE_GUIDES] = xgpu_vulkan_lt_guides_image();
-	internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = frame.materials[0];
-	internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = frame.materials[1];
-	internal.images[LT2_IMAGE_EMISSION] = frame.materials[2];
+	/* (the output's images: the lanes' own where the scale is 1, else the
+	scale-down's sources) */
+	internal.images[LT2_IMAGE_FULL_INPUTS] = inputs;
+	internal.images[LT2_IMAGE_FULL_GUIDES] = xgpu_vulkan_lt_guides_image();
+	internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] = frame.materials[0];
+	internal.images[LT2_IMAGE_FULL_SPECULAR_ALBEDO] = frame.materials[1];
+	internal.images[LT2_IMAGE_FULL_EMISSION] = frame.materials[2];
+	if (frame.scale == 1)
+	{
+		internal.images[LT2_IMAGE_INPUTS] = internal.images[LT2_IMAGE_FULL_INPUTS];
+		internal.images[LT2_IMAGE_GUIDES] = internal.images[LT2_IMAGE_FULL_GUIDES];
+		internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO];
+		internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = internal.images[LT2_IMAGE_FULL_SPECULAR_ALBEDO];
+		internal.images[LT2_IMAGE_EMISSION] = internal.images[LT2_IMAGE_FULL_EMISSION];
+	}
+	else
+	{
+		lt2.low[0] = xgpu_vulkan_lt2_image(lt2.low[0], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
+		lt2.low[1] = xgpu_vulkan_lt2_image(lt2.low[1], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
+		for (axis = 2; axis < 5; axis++)
+			lt2.low[axis] = xgpu_vulkan_lt2_image(lt2.low[axis], XGPU_VULKAN_FORMAT_RGBA16F, frame.width, frame.height);
+		for (axis = 0; axis < 5; axis++)
+			if (!lt2.low[axis])
+				return 0;
+		internal.images[LT2_IMAGE_INPUTS] = lt2.low[0];
+		internal.images[LT2_IMAGE_GUIDES] = lt2.low[1];
+		internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = lt2.low[2];
+		internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = lt2.low[3];
+		internal.images[LT2_IMAGE_EMISSION] = lt2.low[4];
+		frame.inputs = lt2.low[0];
+		memcpy(frame.materials, &lt2.low[2], sizeof(frame.materials));
+	}
 	xgpu_vulkan_lt2_vis_begin(&frame);
 	xgpu_vulkan_lt2_bake_begin(&frame);
 	xgpu_vulkan_lt2_lights_begin(&frame);
@@ -608,6 +705,21 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 		return 0;
 	memcpy(bytes, &common, sizeof(common));
 	internal.uniforms_ok = 1;
+	groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
+	groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
+	groups[2] = 1;
+	/* (the scale's: the lanes' inputs at the lighting's resolution) */
+	if (frame.scale > 1)
+	{
+		int32_t full_corners[4];
+		int down[5] = { LT2_IMAGE_INPUTS, LT2_IMAGE_GUIDES, LT2_IMAGE_DIFFUSE_ALBEDO, LT2_IMAGE_SPECULAR_ALBEDO,
+			LT2_IMAGE_EMISSION };
+
+		memcpy(full_corners, pass->corners, sizeof(full_corners));
+		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_down.comp", groups, full_corners, sizeof(full_corners), down,
+			5))
+			return 0;
+	}
 
 	/* the lanes in order: each puts its image in its slot */
 	xgpu_vulkan_lt2_vis_draw(&frame);
@@ -617,20 +729,48 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	xgpu_vulkan_lt2_movers_draw(&frame);
 	xgpu_vulkan_lt2_reflect_draw(&frame);
 
-	/* the light image the compose reads, as the old pass's FINAL */
-	lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height);
-	if (!lt2.final)
+	/* the light image the compose reads, as the old pass's FINAL: drawn at
+	the lighting's resolution (into the low light where the scale is above
+	1), then taken to the output's pixels on their own surfaces */
+	lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.full_width * 2, frame.full_height);
+	if (frame.scale > 1)
+		lt2.light_low = xgpu_vulkan_lt2_image(lt2.light_low, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height);
+	if (!lt2.final || (frame.scale > 1 && !lt2.light_low))
 		return 0;
-	internal.images[LT2_IMAGE_FINAL] = lt2.final;
-	groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
-	groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
-	groups[2] = 1;
+	internal.images[LT2_IMAGE_FINAL] = frame.scale > 1 ? lt2.light_low : lt2.final;
 	written = LT2_IMAGE_FINAL;
 	if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, NULL, 0, &written, 1))
 		return 0;
+	if (frame.scale > 1)
+	{
+		struct
+		{
+			int32_t full_corners[4];
+			int32_t sizes[4];
+		} up;
+
+		memcpy(up.full_corners, pass->corners, sizeof(up.full_corners));
+		up.sizes[0] = (int32_t)frame.full_width;
+		up.sizes[1] = (int32_t)frame.full_height;
+		up.sizes[2] = up.sizes[3] = 0;
+		internal.images[LT2_IMAGE_LIGHT_LOW] = lt2.light_low;
+		internal.images[LT2_IMAGE_FINAL] = lt2.final;
+		/* (the pixels none of whose own surface's texels are near, counted:
+		the frame lane's follow-up, read back as a figure for the log) */
+		if (!lt2.frame_buffer)
+			lt2.frame_buffer = xgpu_vulkan_buffer_create(256);
+		internal.buffers[LT2_BUFFER_FRAME] = lt2.frame_buffer;
+		lt2_unmatched_log(&frame);
+		xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_FRAME, 0, 16, 0);
+		groups[0] = (frame.full_width * 2 + 7) / 8;
+		groups[1] = (frame.full_height + 7) / 8;
+		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_up.comp", groups, &up, sizeof(up), &written, 1))
+			return 0;
+	}
 	xgpu_vulkan_rt_bounce_set(lt2.final);
 	if (!lt2.said_drawn)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light drawn (%ux%u)", frame.width, frame.height);
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light drawn (%ux%u, lit at %ux%u: scale %d)", frame.full_width,
+			frame.full_height, frame.width, frame.height, frame.scale);
 	lt2.said_drawn = 1;
 	return 1;
 }
