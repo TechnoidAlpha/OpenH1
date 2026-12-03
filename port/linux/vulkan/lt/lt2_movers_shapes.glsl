@@ -31,7 +31,7 @@
 // size asserted by xgpu_vulkan_lt2_movers.c): the suns' light on it as its sun sees it (rgb: the first sun's colour,
 // E / pi, times the share of its disk the still world lets through to the shape), and the still light about it from
 // every side (the probes' zeroth band, E / pi)
-#define LT2_SHAPE_LIGHT_AT 2840u
+#define LT2_SHAPE_LIGHT_AT 4888u
 // the objects' diffuse albedo their bounce is sent with (one for all: a marine's, a warthog's paint)
 #define LT2_BOUNCE_ALBEDO 0.3
 
