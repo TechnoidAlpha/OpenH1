@@ -90,6 +90,10 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 10j. **No destroy for device buffers** (lanes C, F, H). lt2's bake is allocated at its most (192 MB texels, 8 MB list)
     once; a deferred destroy sizes it per map and saves up to about 150 MB of video memory on small maps.
 
+10k. **The objects' shapes built for the old pass too** (frame lane). `port/linux/game/world_ao.c` world_ao_window_begin
+    builds them whenever the ray-traced lighting is on, for lt2's movers; the old pass never reads them. Gate it on
+    lt2 (a capability the host sends) if the old pass stays. The world AO's CPU part a window.
+
 ## lt2's own
 
 11. **Two full barriers around every lt2 dispatch** (lane H). `xgpu_vulkan_outside_begin` and `_end` drain the GPU

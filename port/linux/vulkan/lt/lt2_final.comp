@@ -11,6 +11,8 @@
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
 #version 460
 #extension GL_GOOGLE_include_directive : require
+// (x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none)
+#define LT2_OWN vec4 preview;
 #include "lt2_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -34,7 +36,7 @@ void main()
         diffuse += still.rgb * movers.a;
     else if (v.kind != LT2_VIS_KIND_NONE)
         diffuse += movers.rgb * movers.a;
-    vec3 shine = reflected.a > 0.0 ? reflected.rgb : vec3(0.0);
+    vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
     switch (pass.size.z)
     {
     case LT2_VIEW_VIS:

@@ -143,6 +143,8 @@ struct xgpu_vulkan_lt2_frame
 	Lt2Uniforms); each lane fills its own lane row in its _begin entry,
 	before any lane dispatches */
 	struct xgpu_vulkan_lt2_common *common;
+	/* the effects' structure (lane I's; VK_NULL_HANDLE none) */
+	VkAccelerationStructureKHR effects;
 	/* the frame lane's state (the slots, the descriptor sets) */
 	void *internal;
 };
@@ -210,6 +212,7 @@ enum
 	LT2_IMAGE_FULL_SPECULAR_ALBEDO,
 	LT2_IMAGE_FULL_EMISSION,
 	LT2_IMAGE_LIGHT_LOW,
+	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGES = 80
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
@@ -222,7 +225,8 @@ enum
 	LT2_BUFFER_OWN_DIRECT = 9,   /* 3 */
 	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
-	LT2_BUFFERS = 16
+	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */
+	LT2_BUFFERS = 20
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */
@@ -234,6 +238,7 @@ enum
 	/* the lanes' slots in the uniforms' lane rows (each a uvec4 its lane
 	defines in its own GLSL header; the others read it only through that) */
 	LT2_LANE_VIS, LT2_LANE_STILL, LT2_LANE_LIGHTS, LT2_LANE_DIRECT, LT2_LANE_MOVERS, LT2_LANE_REFLECT,
+	LT2_LANE_EFFECTS,
 	LT2_LANES
 };
 /* the frame's uniforms (lt/lt2_common.glsl's Lt2Uniforms, std140: every
@@ -419,6 +424,26 @@ through lt/lt2_movers.glsl's lt2_probe_at (the reflections' hits on objects). */
 void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_movers_prepare(void);
+
+/* ---------- lane I: effects (xgpu_vulkan_lt2_effects.c, lt/lt2_effects*)
+
+The frame's effects (particles, contrails, beams, the bolts' and explosions'
+sprites, muzzle flashes: Halo's effect draws) as a medium a ray passes
+through: each frame lane I builds them into an acceleration structure of
+their own (set 0 binding 8, `effects`: the scene's own stands in where none,
+with lane I's row's count 0), and lt/lt2_effects.glsl's
+lt2_effects_along(origin, direction, distance) gives what the ray meets of
+them: the light they add toward the ray's origin and the share of what is
+behind that they let through. The reflections' rays (lane H), the glass's
+and the water's read it, so effects show in reflections. */
+void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame);
+/* builds the frame's effects' structure (before the lanes that read it:
+called first) */
+void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_effects_prepare(void);
+/* the effects' structure the dispatches bind at set 0 binding 8 from now
+(VK_NULL_HANDLE: the scene's in its place) */
+void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
 
 /* ---------- lane H: reflect (xgpu_vulkan_lt2_reflect.c, lt/lt2_reflect.frag)
 
