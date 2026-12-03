@@ -225,7 +225,8 @@ enum
 	composes it over the 3D view as surface x a + rgb */
 	LT2_IMAGE_VOLUME,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
-	LT2_IMAGES = 80
+	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
+	LT2_IMAGES = 88
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
 enum
