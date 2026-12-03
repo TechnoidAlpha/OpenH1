@@ -92,6 +92,9 @@ struct effects_slot
 	struct effects_buffer inputs, bottom_storage, top_storage, scratch;
 	VkAccelerationStructureKHR bottom, top;
 	VkDeviceAddress bottom_address;
+	/* the quads as its frame's rays read them (their tiles filled; the
+	host's memory, written as the slot is taken) */
+	struct xgpu_vulkan_buffer *quads;
 	/* the submission that last built it */
 	uint64_t serial;
 };
@@ -109,8 +112,14 @@ static struct
 	int slot;
 	/* the quads as the frame's structure has them (their tiles filled) */
 	struct xgpu_lt_effect *frame_quads;
-	struct xgpu_vulkan_buffer *quads;
 	struct xgpu_vulkan_image *atlas;
+	/* the tiles to make this frame (their textures, as found as it began) */
+	struct
+	{
+		uint32_t tile;
+		struct xgpu_vulkan_image *image;
+	} copies[EFFECTS_TILES_A_FRAME];
+	int copy_count;
 	struct
 	{
 		uint64_t stamp;
@@ -439,12 +448,12 @@ static int effects_make(void)
 		address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
 		address.accelerationStructure = slot->bottom;
 		slot->bottom_address = effects.structure_address(effects.device, &address);
-		if (!slot->bottom_address)
+		slot->quads = xgpu_vulkan_buffer_create(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
+		if (!slot->bottom_address || !slot->quads)
 			return 0;
 	}
-	effects.quads = xgpu_vulkan_lt2_buffer(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 	effects.frame_quads = malloc(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
-	if (!effects.quads || !effects.frame_quads)
+	if (!effects.frame_quads)
 		return 0;
 	effects.failed = 0;
 	effects.made = 1;
@@ -488,6 +497,46 @@ static void effects_box(const struct xgpu_lt_effect *quad, VkAabbPositionsKHR *b
 	box->maxX = high[0];
 	box->maxY = high[1];
 	box->maxZ = high[2];
+}
+
+/* the group's texture's tile (EFFECTS_TILE_NONE: none yet): kept by its
+texels' stamp, else the least recently used one taken and its copy into the
+atlas queued (for the frame's draw entry, at most EFFECTS_TILES_A_FRAME) */
+static uint32_t effects_tile(const struct effects_group *group)
+{
+	struct xgpu_vulkan_image *image;
+	const struct xgpu_vulkan_image_description *description;
+	uint64_t stamp;
+	uint32_t k, victim = EFFECTS_TILES;
+
+	if (!group->textured)
+		return EFFECTS_TILE_NONE;
+	image = xgpu_vulkan_textures_get(&group->stage);
+	description = image ? xgpu_vulkan_image_description(image) : NULL;
+	if (!description || description->type != XGPU_VULKAN_IMAGE_2D || description->depth_or_layers != 1)
+		return EFFECTS_TILE_NONE;
+	stamp = xgpu_vulkan_image_content(image);
+	for (k = 0; k < EFFECTS_TILES; k++)
+		if (effects.tiles[k].stamp == stamp)
+		{
+			effects.tiles[k].used = effects.frame_number;
+			return k;
+		}
+	if (effects.copy_count >= EFFECTS_TILES_A_FRAME)
+		return EFFECTS_TILE_NONE;
+	/* (the least recently used tile, not one of this frame's) */
+	for (k = 0; k < EFFECTS_TILES; k++)
+		if (effects.tiles[k].used != effects.frame_number &&
+			(victim == EFFECTS_TILES || effects.tiles[k].used < effects.tiles[victim].used))
+			victim = k;
+	if (victim == EFFECTS_TILES)
+		return EFFECTS_TILE_NONE;
+	effects.tiles[victim].stamp = stamp;
+	effects.tiles[victim].used = effects.frame_number;
+	effects.copies[effects.copy_count].tile = victim;
+	effects.copies[effects.copy_count].image = image;
+	effects.copy_count++;
+	return victim;
 }
 
 /* the set's structure built into the slot, in the early commands (before
@@ -557,9 +606,13 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	const float *eye = frame->pass->camera[0];
 	float nearest = EFFECTS_EYE_NEAREST * EFFECTS_EYE_NEAREST;
 	uint64_t completed = xgpu_vulkan_completed();
+	const struct effects_set *set;
+	struct effects_slot *slot;
+	uint32_t g, tiled = 0;
 	int k;
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
+	effects.copy_count = 0;
 	effects.chosen = NULL;
 	effects.slot = -1;
 	effects.frame_number++;
@@ -587,7 +640,42 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 		effects.chosen = NULL;
 		return;
 	}
-	effects_build(effects.chosen, &effects.slots[effects.slot]);
+	slot = &effects.slots[effects.slot];
+	set = effects.chosen;
+
+	/* the atlas (in its slot before any dispatch: lt2's work names it once),
+	each group's tile, the quads with their tiles into the slot's buffer */
+	effects.atlas = xgpu_vulkan_lt2_image(effects.atlas, XGPU_VULKAN_FORMAT_RGBA8, EFFECTS_ACROSS * EFFECTS_TILE,
+		EFFECTS_ACROSS * EFFECTS_TILE);
+	if (!effects.atlas)
+	{
+		effects.chosen = NULL;
+		return;
+	}
+	effects.copy_count = 0;
+	memcpy(effects.frame_quads, set->quads, set->count * sizeof(struct xgpu_lt_effect));
+	for (g = 0; g < set->group_count; g++)
+	{
+		const struct effects_group *group = &set->groups[g];
+		uint32_t tile = effects_tile(group), index;
+
+		for (index = group->first; index < group->first + group->count && index < set->count; index++)
+			effects.frame_quads[index].flags = (effects.frame_quads[index].flags & 0xFFFFu) |
+				tile << XGPU_LT_EFFECT_TILE_SHIFT;
+		if (tile != EFFECTS_TILE_NONE)
+			tiled += group->count;
+	}
+	/* (the slot's buffer no work reads now: written at once) */
+	xgpu_vulkan_buffer_write(slot->quads, 0, effects.frame_quads, set->count * (uint32_t)sizeof(struct xgpu_lt_effect),
+		1);
+	effects_build(set, slot);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS, effects.atlas);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, slot->quads);
+	xgpu_vulkan_lt2_set_effects_structure(frame, slot->top);
+	if (!effects.said || (effects_debug() && effects.frame_number % 600 == 0))
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads in %u groups (%u with their bitmap's tile), %d tiles "
+			"to make", set->count, set->group_count, tiled, effects.copy_count);
+	effects.said = 1;
 	/* (HALO_LT2_EFFECTS_RAYS=0, measuring: built, but met by no ray) */
 	{
 		static int rays = -1;
@@ -601,92 +689,27 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(&row[1], effects.chosen->eye, sizeof(float) * 3);
 }
 
-/* the group's texture's tile (EFFECTS_TILE_NONE: none yet), its copy into
-the atlas dispatched where it is new */
-static uint32_t effects_tile(struct xgpu_vulkan_lt2_frame *frame, const struct effects_group *group, int *made)
-{
-	struct xgpu_vulkan_image *image;
-	const struct xgpu_vulkan_image_description *description;
-	uint64_t stamp;
-	uint32_t tile, groups[3] = { EFFECTS_TILE / 8u, EFFECTS_TILE / 8u, 1u }, own[4];
-	int written = LT2_IMAGE_OWN_EFFECTS;
-	uint32_t k, victim = EFFECTS_TILES;
-
-	if (!group->textured)
-		return EFFECTS_TILE_NONE;
-	image = xgpu_vulkan_textures_get(&group->stage);
-	description = image ? xgpu_vulkan_image_description(image) : NULL;
-	if (!description || description->type != XGPU_VULKAN_IMAGE_2D || description->depth_or_layers != 1)
-		return EFFECTS_TILE_NONE;
-	stamp = xgpu_vulkan_image_content(image);
-	for (k = 0; k < EFFECTS_TILES; k++)
-		if (effects.tiles[k].stamp == stamp)
-		{
-			effects.tiles[k].used = effects.frame_number;
-			return k;
-		}
-	if (*made >= EFFECTS_TILES_A_FRAME)
-		return EFFECTS_TILE_NONE;
-	/* (the least recently used tile, not one of this frame's) */
-	for (k = 0; k < EFFECTS_TILES; k++)
-		if (effects.tiles[k].used != effects.frame_number &&
-			(victim == EFFECTS_TILES || effects.tiles[k].used < effects.tiles[victim].used))
-			victim = k;
-	if (victim == EFFECTS_TILES)
-		return EFFECTS_TILE_NONE;
-	tile = victim;
-	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS + 1, image);
-	memset(own, 0, sizeof(own));
-	own[0] = tile;
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_effects_atlas.comp", groups, own, sizeof(own), &written, 1))
-		return EFFECTS_TILE_NONE;
-	effects.tiles[tile].stamp = stamp;
-	effects.tiles[tile].used = effects.frame_number;
-	(*made)++;
-	return tile;
-}
-
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
-	const struct effects_set *set = effects.chosen;
-	uint32_t index, g, count, tiled = 0;
-	int made = 0;
+	uint32_t groups[3] = { EFFECTS_TILE / 8u, EFFECTS_TILE / 8u, 1u }, own[4];
+	int written = LT2_IMAGE_OWN_EFFECTS, k;
 
-	xgpu_vulkan_lt2_set_effects_structure(frame, VK_NULL_HANDLE);
-	if (!set || effects.slot < 0)
+	/* (the structure, the quads and the atlas in their slots since the
+	frame's begin; here the new tiles' copies alone, their source in the
+	slot after the atlas, then out of it) */
+	if (!effects.chosen || !effects.copy_count)
 		return;
-	count = set->count;
-
-	/* the atlas, and each group's tile */
-	effects.atlas = xgpu_vulkan_lt2_image(effects.atlas, XGPU_VULKAN_FORMAT_RGBA8, EFFECTS_ACROSS * EFFECTS_TILE,
-		EFFECTS_ACROSS * EFFECTS_TILE);
-	if (!effects.atlas)
-		return;
-	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS, effects.atlas);
-	memcpy(effects.frame_quads, set->quads, count * sizeof(struct xgpu_lt_effect));
-	for (g = 0; g < set->group_count; g++)
+	memset(own, 0, sizeof(own));
+	for (k = 0; k < effects.copy_count; k++)
 	{
-		const struct effects_group *group = &set->groups[g];
-		uint32_t tile = effects_tile(frame, group, &made);
-
-		for (index = group->first; index < group->first + group->count && index < count; index++)
-			effects.frame_quads[index].flags = (effects.frame_quads[index].flags & 0xFFFFu) |
-				tile << XGPU_LT_EFFECT_TILE_SHIFT;
-		if (tile != EFFECTS_TILE_NONE)
-			tiled += group->count;
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS + 1, effects.copies[k].image);
+		own[0] = effects.copies[k].tile;
+		/* (not made: met by nothing until a later frame makes it) */
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_effects_atlas.comp", groups, own, sizeof(own), &written, 1))
+			effects.tiles[effects.copies[k].tile].stamp = 0;
 	}
-	/* (the copies' source out of its slot: no later dispatch names it) */
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
-
-	/* the quads, for the rays' hits */
-	xgpu_vulkan_buffer_write(effects.quads, 0, effects.frame_quads, count * (uint32_t)sizeof(struct xgpu_lt_effect),
-		0);
-	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, effects.quads);
-	xgpu_vulkan_lt2_set_effects_structure(frame, effects.slots[effects.slot].top);
-	if (!effects.said || (effects_debug() && effects.frame_number % 600 == 0))
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads in %u groups (%u with their bitmap's tile), %d tiles "
-			"made", count, set->group_count, tiled, made);
-	effects.said = 1;
+	effects.copy_count = 0;
 }
 
 void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
