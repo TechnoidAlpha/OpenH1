@@ -34,7 +34,8 @@ void main()
     vec3 normal, v;
     float alpha = lt2_shine_alpha(pixel, r, normal, v);
     vec3 shine = vec3(0.0);
-    vec4 direct = lt2_suns_full() ? vec4(0.0, 0.0, 0.0, 1.0) : lt2_suns(r, pixel);
+    // (the suns, and the wide suns' highlight; with the suns at the output's resolution neither here)
+    vec4 direct = lt2_suns_full() ? vec4(0.0, 0.0, 0.0, 1.0) : lt2_suns_shine(r, pixel, alpha, normal, v, shine);
     uint record = lt2_tile_record(tile), lights = min(WORDS[record] & 0xffffu, LT2_TILE_MOST);
     int traced = 0;
     // (the rest: their unshadowed light's luminance and sum, and the one drawn)
