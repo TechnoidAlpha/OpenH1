@@ -8,8 +8,8 @@ pixels' log2 luminance and a state (its shown exposure's log2, its frame's
 light, the exposure, the stops asked for). As the tone map is about to be
 drawn over a view, one piece of work outside the passes, after everything
 drawn into the view: the meter (lt/lt2_exposure_meter.comp) over every
-XGPU_HDR_CAMERA_STEP-th pixel each way (the surfaces': the sky's, at the
-far plane of the view's depth, counted apart), then one group
+XGPU_HDR_CAMERA_STEP-th pixel each way (the surfaces': the sky's, where
+the material pass drew none, counted apart), then one group
 (lt/lt2_exposure_adapt.comp) that finds the frame's light, the exposure it
 asks for and the exposure shown, adapted by the seconds since the view's
 frame before, and empties the histogram; then the exposure copied into the
@@ -21,7 +21,8 @@ them), at exposure 1.
 Its cost: the pass that drew the view ends before the tone map, which
 begins another over the same target (about 0.1 ms at 4K: the view stored
 and loaded again; the tone map as a compute kernel after the meter would
-save it); the meter reads one pixel in 16, and its depth. Its
+save it); the meter reads one pixel in 16, and the material pass's
+albedo there. Its
 kernels are built with lt2's (tools/vulkan_lt_shaders.py builds every
 lt/lt2_*.comp), with a layout of their own. HALO_RT_EXPOSURE_DEBUG=1 logs
 each view's light and exposure once a second (the state as the GPU last
@@ -29,6 +30,7 @@ wrote it, a host-visible buffer).
 */
 
 #include "xgpu_vulkan_exposure.h"
+#include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -57,13 +59,14 @@ struct exposure_view
 	double last;
 	/* its sets (one may be in the GPU's hands while the other is written
 	for another image), the one in use, the images they name (the view's,
-	its depth's) and the last submission each was used in */
+	the material pass's albedo's) and the last submission each was used in */
 	VkDescriptorSet sets[2];
 	int set;
 	VkImageView named[2][2];
 	uint64_t used[2];
-	/* the next frame shown at once */
-	int snap;
+	/* the next frame shown at once; the last was metered with the material
+	pass's surfaces (debug's log) */
+	int snap, surfaces;
 };
 
 static struct
@@ -151,7 +154,7 @@ static int exposure_make(void)
 	EXPOSURE_FUNCTIONS(F)
 #undef F
 	memset(bindings, 0, sizeof(bindings));
-	/* (the view, the histograms, the states, the view's depth) */
+	/* (the view, the histograms, the states, the material pass's albedo) */
 	for (k = 0; k < 4; k++)
 	{
 		bindings[k].binding = (uint32_t)k;
@@ -217,9 +220,19 @@ static int exposure_make(void)
 		exposure.views[k].sets[1] = sets[2 * k + 1];
 	}
 	exposure.bins = xgpu_vulkan_buffer_create_device(EXPOSURE_VIEWS * EXPOSURE_STRIDE * sizeof(uint32_t));
-	exposure.state = xgpu_vulkan_buffer_create(EXPOSURE_VIEWS * 4 * sizeof(float));
+	exposure.state = xgpu_vulkan_buffer_create(EXPOSURE_VIEWS * 12 * sizeof(float));
 	if (!exposure.bins || !exposure.state)
 		return 0;
+	/* (each view's exposure 1 until its first frame's is found: a copy of
+	the state's before then is 1, never 0) */
+	{
+		float first[EXPOSURE_VIEWS * 12];
+
+		memset(first, 0, sizeof(first));
+		for (k = 0; k < EXPOSURE_VIEWS; k++)
+			first[12 * k + 2] = XGPU_HDR_CAMERA_EXPOSURE;
+		xgpu_vulkan_buffer_write(exposure.state, 0, first, sizeof(first), 1);
+	}
 	exposure.failed = 0;
 	exposure.made = 1;
 	return 1;
@@ -254,25 +267,25 @@ set the GPU no longer reads (waited for where a submission made may still
 read it); VK_NULL_HANDLE where the submission being recorded reads it (the
 view's image changed twice in it), which is never submitted early here:
 the tone map's uniforms are in this submission's part of the ring */
-static VkDescriptorSet exposure_set(struct exposure_view *view, VkImageView image, VkImageView depth)
+static VkDescriptorSet exposure_set(struct exposure_view *view, VkImageView image, VkImageView surfaces)
 {
 	VkDescriptorImageInfo pictures[2];
 	VkDescriptorBufferInfo buffers[2];
 	VkWriteDescriptorSet writes[4];
 	int other = view->set ^ 1, k;
 
-	if (view->named[view->set][0] == image && view->named[view->set][1] == depth)
+	if (view->named[view->set][0] == image && view->named[view->set][1] == surfaces)
 		return view->sets[view->set];
 	if (view->used[other] >= xgpu_vulkan_serial())
 		return VK_NULL_HANDLE;
 	if (view->used[other] && view->used[other] > xgpu_vulkan_completed())
 		xgpu_vulkan_wait(view->used[other]);
-	/* (no depth: the view's image in its place, never read) */
+	/* (no albedo: the view's image in its place, never read) */
 	memset(pictures, 0, sizeof(pictures));
 	for (k = 0; k < 2; k++)
 	{
 		pictures[k].sampler = exposure.sampler;
-		pictures[k].imageView = k && depth ? depth : image;
+		pictures[k].imageView = k && surfaces ? surfaces : image;
 		pictures[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
 	memset(buffers, 0, sizeof(buffers));
@@ -300,7 +313,7 @@ static VkDescriptorSet exposure_set(struct exposure_view *view, VkImageView imag
 	}
 	exposure.vkUpdateDescriptorSets(exposure.device, 4, writes, 0, NULL);
 	view->named[other][0] = image;
-	view->named[other][1] = depth;
+	view->named[other][1] = surfaces;
 	view->set = other;
 	return view->sets[other];
 }
@@ -323,6 +336,10 @@ static void exposure_log(double now)
 	const float *state;
 	int k;
 
+	/* (the first a second after the first frame: the state as the GPU has
+	written it, not as it was made) */
+	if (exposure.logged <= 0.0)
+		exposure.logged = now;
 	if (now - exposure.logged < 1.0)
 		return;
 	exposure.logged = now;
@@ -331,21 +348,25 @@ static void exposure_log(double now)
 		return;
 	for (k = 0; k < EXPOSURE_VIEWS; k++)
 	{
-		const float *view = state + 4 * k;
+		const float *view = state + 12 * k;
 
 		if (exposure.views[k].last <= 0.0 || now - exposure.views[k].last > 1.0)
 			continue;
-		host_logf(HOST_LOG_INFO, "vulkan: auto exposure: view %d (%dx%d): metered log2 %.2f (the key %.2f), "
-			"exposure %.3f (%+.2f stops, asked for %+.2f)", k,
-			exposure.views[k].rectangle[2] - exposure.views[k].rectangle[0],
-			exposure.views[k].rectangle[3] - exposure.views[k].rectangle[1], view[1], (double)XGPU_HDR_CAMERA_KEY, view[2],
-			view[0], view[3]);
+		host_logf(HOST_LOG_INFO, "vulkan: auto exposure: view %d (%dx%d): metered log2 %.2f (the key %.2f, log2 -1.47), "
+			"exposure %.3f (%+.2f stops, asked for %+.2f); surfaces %.0f%% of the pixels%s, black %.0f%% of them; "
+			"the centre's value %.4f %.4f %.4f (a surface's: %s)",
+			k, exposure.views[k].rectangle[2] - exposure.views[k].rectangle[0],
+			exposure.views[k].rectangle[3] - exposure.views[k].rectangle[1], view[1], (double)XGPU_HDR_CAMERA_KEY,
+			view[2], view[0], view[3], 100.0 * view[4],
+			exposure.views[k].surfaces ? "" : " (no material pass: every pixel)", 100.0 * view[5], view[8], view[9],
+			view[10], view[11] >= 0.5f ? "yes" : "no");
 	}
 }
 
-int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulkan_image *depth,
-	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t rectangle[4], VkBuffer uniforms,
+	VkDeviceSize offset)
 {
+	struct xgpu_vulkan_image *materials[3], *surfaces = NULL;
 	const struct xgpu_vulkan_image_description *description;
 	struct exposure_meter_push meter;
 	struct exposure_adapt_push adapt;
@@ -372,25 +393,28 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 		rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1];
 	if (!metered && view->last <= 0.0)
 		return 0;
-	/* (the depth tells the sky's pixels: one of one sample, of the view's
-	size, that can be sampled; else every pixel metered) */
-	if (depth)
+	/* (the material pass's diffuse albedo tells the surfaces from the sky:
+	this frame's, of the view's size, one sample, that can be sampled; else
+	every pixel metered) */
+	if (xgpu_vulkan_stream_material_targets(materials))
+		surfaces = materials[0];
+	if (surfaces)
 	{
-		const struct xgpu_vulkan_image_description *of = xgpu_vulkan_image_description(depth);
+		const struct xgpu_vulkan_image_description *of = xgpu_vulkan_image_description(surfaces);
 
 		if (of->samples > 1 || !(of->usage & XGPU_VULKAN_USAGE_SAMPLED) || of->width != description->width ||
-			of->height != description->height || !xgpu_vulkan_image_view(depth))
-			depth = NULL;
+			of->height != description->height || !xgpu_vulkan_image_view(surfaces))
+			surfaces = NULL;
 	}
-	set = metered ? exposure_set(view, xgpu_vulkan_image_view(image), depth ? xgpu_vulkan_image_view(depth) :
+	set = metered ? exposure_set(view, xgpu_vulkan_image_view(image), surfaces ? xgpu_vulkan_image_view(surfaces) :
 		VK_NULL_HANDLE) : VK_NULL_HANDLE;
 	metered = metered && set;
 	if (!metered && view->last <= 0.0)
 		return 0;
 	read[0] = image;
-	read[1] = depth;
+	read[1] = surfaces;
 	xgpu_vulkan_outside_kernel("auto exposure");
-	commands = xgpu_vulkan_outside_begin(read, depth ? 2 : 1, NULL, 0);
+	commands = xgpu_vulkan_outside_begin(read, surfaces ? 2 : 1, NULL, 0);
 	xgpu_vulkan_outside_kernel(NULL);
 	if (metered)
 	{
@@ -408,9 +432,11 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 		meter.info[0] = step;
 		meter.info[1] = index * EXPOSURE_STRIDE;
 		meter.info[2] = XGPU_HDR_CAMERA_BINS;
-		meter.info[3] = depth != NULL;
+		meter.info[3] = surfaces != NULL;
+		view->surfaces = surfaces != NULL;
 		meter.range[0] = XGPU_HDR_CAMERA_LOG_LEAST;
 		meter.range[1] = XGPU_HDR_CAMERA_LOG_MOST;
+		meter.range[2] = (float)index;
 		width = ((uint32_t)(rectangle[2] - rectangle[0]) + (uint32_t)step - 1) / (uint32_t)step;
 		height = ((uint32_t)(rectangle[3] - rectangle[1]) + (uint32_t)step - 1) / (uint32_t)step;
 		exposure.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, exposure.meter);
@@ -452,7 +478,7 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulk
 	it before the draw's read) */
 	state = xgpu_vulkan_buffer_handle(exposure.state);
 	memset(&copy, 0, sizeof(copy));
-	copy.srcOffset = (VkDeviceSize)index * 4 * sizeof(float) + 2 * sizeof(float);
+	copy.srcOffset = (VkDeviceSize)index * 12 * sizeof(float) + 2 * sizeof(float);
 	copy.dstOffset = offset;
 	copy.size = sizeof(float);
 	exposure.vkCmdCopyBuffer(commands, state, uniforms, 1, &copy);
