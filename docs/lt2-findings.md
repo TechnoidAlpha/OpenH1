@@ -39,12 +39,46 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 7. **pixel_angle recomputed per call** (lane B). `lt/e1.frag` pixel_angle: two lengths, camera_axis and a divide per
    candidate inside alpha tests; a per-frame uniform. Gain: tiny. Sure: high.
 
+8. **Two rays for every reflection miss** (lane H). `lt/indirect.glsl` specular_main traces to SPECULAR_REACH (25
+   units), then a miss casts a second ray to 4096 to see whether it is open sky (sky_escaped). One ray to 4096, as
+   lt2 traces, decides both; traversal grows little with distance. Gain: a third to a half of the old pass's specular
+   ray time outdoors. Sure: high.
+
+## The renderer
+
+9. **A full-window pass for every glass draw** (lane H). `xgpu_vulkan_stream.c` glass_trace (and lt2's glass, which
+   keeps its shape): each glass draw clears the window-sized layer, draws it and runs a window-sized kernel, each with
+   full barriers. A screen rectangle per draw, or all glass layers gathered and traced in one compacted pass. Gain:
+   grows with the glass draws, several 0.1 ms on glass-heavy levels. Sure: of the structure; counts not measured.
+10. **No buffer can be freed once the GPU may read it** (lane H). `xgpu_vulkan.c` has no deferred
+    xgpu_vulkan_buffer_destroy, so a buffer that must grow (lt2's reflection list at a higher resolution) leaks the
+    old one: a few MB each time. Sure: high.
+
+## lt2's own
+
+11. **Two full barriers around every lt2 dispatch** (lane H). `xgpu_vulkan_outside_begin` and `_end` drain the GPU
+    around each dispatch, even between independent ones; a dispatch's written slots allow one narrow compute barrier.
+    Most of lt2's dispatches depend on the one before, so the waste is between the independent ones: lane A's kernel
+    times show it at checkpoint 1, then the frame lane narrows them. Gain: up to 0.1-0.3 ms a frame (unmeasured).
+12. **A fresh descriptor set for every dispatch** (lane H). `xgpu_vulkan_lt2.c` lt2_set writes 4 x 80 images, 16
+    buffers and the rest each dispatch: CPU time on the render thread. One set kept per slot state, with the uniforms
+    a dynamic offset. Pools overflowing was a bug, fixed (9196dd1d8).
+13. **A whole outside section for a 16-byte clear** (lane H). `xgpu_vulkan_lt2_fill`: two full barriers for a counter;
+    clear it in the kernel before it, or ping-pong two headers. About 10 us. Sure: high.
+14. **Mirrors blurred by the upsample** (lane H). `lt/lt2_scale_up.comp` upsamples the reflections' half with the
+    diffuse light's surface filter; at scale 2 a mirror's view-dependent image smears. Trace mirror pixels at the
+    output's resolution (the FULL slots), or a narrower filter that weighs roughness. Quality; sure it shows on b30's
+    mirrors at native 4K.
+15. **Two narrow suns share one visibility in the reflections' highlight** (lane H). `lt/lt2_reflect_trace.comp`
+    reads the direct image's one a for every sun; per-sun visibility from lane F would separate them. Rare in Halo's
+    maps.
+
 ## Measured by the frame lane
 
-8. **Pass times attribute a render pass to the owner current at its end** (#1717's ceiling test): the pre-pass and
+16. **Pass times attribute a render pass to the owner current at its end** (#1717's ceiling test): the pre-pass and
    about 3 ms of light-pass work were counted under the wrong labels. Lane A fixes it for lt2's kernel times.
-9. **The old upsampler's last fallback borrows light from another surface** (`lt/scale.frag` UP: "the nearest drawn"
+17. **The old upsampler's last fallback borrows light from another surface** (`lt/scale.frag` UP: "the nearest drawn"
    of any owner), which leaks light across edges at thin objects. lt2's upsample never does, and counts the pixels
    instead.
-10. **DLSS's Auto render scale applied only under Ray Reconstruction** (`d3d8_device.c` render_scale_dlss_auto): with
+18. **DLSS's Auto render scale applied only under Ray Reconstruction** (`d3d8_device.c` render_scale_dlss_auto): with
     Super Resolution it drew native 4K. Fixed on rt2/lt2 for every DLSS upscale of the ray-traced view.
