@@ -540,10 +540,12 @@ static void effects_build(const struct effects_set *set, struct effects_slot *sl
 		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
 	ranges = &top_range;
 	effects.build(commands, 1, &infos[1], &ranges);
-	/* (built before the rays of the frame's work read it) */
+	/* (built before lt2's kernels' rays read it: the compute stage alone,
+	so the frame's draws before them, which read none of it, do not wait for
+	the builds, the scene's before it included) */
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
 	xgpu_vulkan_work_timed(commands, NULL, 1);
 	slot->serial = xgpu_vulkan_serial();
 }

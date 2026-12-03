@@ -143,6 +143,10 @@ static int lt2_quad(int count, const struct lt2_effects_vertex *a, const struct 
 
 	if (count >= (int)XGPU_STREAM_LT_EFFECTS_MOST)
 		return 0;
+	/* (a quad faded out at both ends is nothing under every
+	blend function: its vertices' alpha scales what it adds and takes) */
+	if (!(a->colour >> 24) && !(b->colour >> 24))
+		return 0;
 	lt2_world(view_to_world, a->point, pa);
 	lt2_world(view_to_world, b->point, pb);
 	lt2_world(view_to_world, c->point, pc);
