@@ -1852,6 +1852,9 @@ void royale_insertion_ride(long player_index, short reason)
 	struct insertion_player *state = insertion_player_get(player_index);
 	struct insertion_ride *ride;
 	real_point3d point;
+	real_point3d beacon;
+	/* (a beacon's ride: over the island file's first beacon, if it has one) */
+	boolean over_beacon = reason == ROYALE_INSERTION_RIDE_BEACON && royale_glassed_beacon(0, &beacon);
 	short spot;
 	short index;
 
@@ -1859,8 +1862,16 @@ void royale_insertion_ride(long player_index, short reason)
 		return;
 	if (!insertion.started)
 		royale_insertion_start(royale_map_config_get());
-	/* (the spot as a redeploy's, the same draws) */
-	spot = insertion_return_point(&point);
+	/* (the spot as a redeploy's, the same draws; a beacon's draws nothing) */
+	if (over_beacon)
+	{
+		point.x = beacon.x;
+		point.y = beacon.y;
+		point.z = insertion.height;
+		spot = NONE;
+	}
+	else
+		spot = insertion_return_point(&point);
 	/* (the spot for a riding bot's jump and fall, a fallback's too) */
 	state->ride_spot_known = TRUE;
 	state->ride_spot_x = point.x;
@@ -1871,8 +1882,9 @@ void royale_insertion_ride(long player_index, short reason)
 	{
 		long unit_index = insertion_player_unit(player_index);
 
-		platform_log("royale insertion: slot %ld falls over loot spot %d (%.1f, %.1f) instead (the rides' table full), "
-			"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), spot, point.x, point.y, royale_match_time());
+		platform_log("royale insertion: slot %ld falls over %s %d (%.1f, %.1f) instead (the rides' table full), "
+			"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), over_beacon ? "beacon" : "loot spot",
+			over_beacon ? 0 : spot, point.x, point.y, royale_match_time());
 		/* (with no unit yet, or a test's HALO_ROYALE_RIDE_STRAND: left for
 		insertion_ride_strays, once a unit comes) */
 		if (unit_index != NONE && insertion.debug_ride_strand == 0)
@@ -1900,9 +1912,10 @@ void royale_insertion_ride(long player_index, short reason)
 		ride->pelican.leave_ticks = 0;
 	}
 	state->ride = index;
-	platform_log("royale insertion: slot %ld rides back in ride %d (%s) over loot spot %d (%.1f, %.1f)%s, in from the %s "
+	platform_log("royale insertion: slot %ld rides back in ride %d (%s) over %s %d (%.1f, %.1f)%s, in from the %s "
 		"at (%.1f, %.1f), window %ld..%ld, match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index,
-		reason == ROYALE_INSERTION_RIDE_BEACON ? "a beacon" : "the gulag", spot, point.x, point.y,
+		reason == ROYALE_INSERTION_RIDE_BEACON ? "a beacon" : "the gulag", over_beacon ? "beacon" : "loot spot",
+		over_beacon ? 0 : spot, point.x, point.y,
 		spot != NONE && insertion.steady[spot] ? ", steady" : "", insertion_side_name(ride->side),
 		ride->pelican.path.start.x, ride->pelican.path.start.y, ride->pelican.enter_ticks, ride->pelican.leave_ticks,
 		royale_match_time());

@@ -30,7 +30,8 @@ What core does in the game:
 Tests (a network test's run alone: royale_test_setting): HALO_ROYALE_LOBBY_SECONDS
 and HALO_ROYALE_RESULTS_SECONDS shorten the lobby and the results,
 HALO_ROYALE_TEST_END ends the match early, HALO_ROYALE_MAP_CONFIG=<file>
-reads a map config from a file.
+reads a map config from a file, HALO_ROYALE_BRING_BACK brings a Glassed
+player out watching their squadmate back by a ride (royale_test_bring_back).
 */
 
 #include "cseries.h"
@@ -65,6 +66,7 @@ reads a map config from a file.
 #include "royale_cinema.h"
 #include "royale_fx.h"
 #include "royale_hud.h"
+#include "royale_insertion.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -106,6 +108,14 @@ static struct
 	boolean started;
 	boolean results_logged;
 	long test_end_ticks;
+	/* (a test's, the host's: royale_test_bring_back) the match tick a return
+	is asked from (0 never), the slot asked for (NONE: the first watching),
+	whether it has been asked, and the slot brought back until its landing's
+	kit is logged (NONE none) */
+	long test_bring_back_ticks;
+	long test_bring_back_slot;
+	boolean test_bring_back_asked;
+	long test_returned_slot;
 	/* this tick's: who holds action (players.c), who revives whom, the
 	rules' events */
 	boolean action_held[ROYALE_RULES_MAXIMUM_SLOTS];
@@ -492,6 +502,16 @@ static void royale_settings_build(
 		TICKS_PER_SECOND;
 	royale.settings.endgame_squads = ROYALE_ENDGAME_SQUADS;
 	royale.test_end_ticks = royale_debug_seconds("HALO_ROYALE_TEST_END", 0) * TICKS_PER_SECOND;
+	{
+		/* (<second>[:<slot>]) */
+		char const *value = royale_test_setting("HALO_ROYALE_BRING_BACK");
+		char const *slot = value ? strchr(value, ':') : NULL;
+
+		royale.test_bring_back_ticks = value ? MAX(atol(value), 0) * TICKS_PER_SECOND : 0;
+		royale.test_bring_back_slot = slot ? atol(slot + 1) : NONE;
+		royale.test_bring_back_asked = FALSE;
+		royale.test_returned_slot = NONE;
+	}
 	royale.settings.skip_insertion = !royale_insertion_running();
 	/* (Glassed's rules) */
 	royale.settings.no_downs = royale_glassed();
@@ -595,6 +615,10 @@ void royale_reset(
 	royale.started = FALSE;
 	royale.results_logged = FALSE;
 	royale.test_end_ticks = 0;
+	royale.test_bring_back_ticks = 0;
+	royale.test_bring_back_slot = NONE;
+	royale.test_bring_back_asked = FALSE;
+	royale.test_returned_slot = NONE;
 	royale.clock_bytes = 0;
 	royale.clock_taken = FALSE;
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
@@ -669,6 +693,86 @@ static void royale_find_revivers(
 	}
 }
 
+/* (a test's: HALO_ROYALE_BRING_BACK=<second>[:<slot>], a Glassed game's
+host) a player out watching their squadmate brought back by a ride, as a
+beacon's call is to do: from that match second on, the first slot SPECTATING
+whose player is still in the game, asked once a match; with a slot given,
+that slot alone, asked at that second whatever its state (to see the rules
+refuse). The rules decide; then the unit is asked for and a ride (a beacon's)
+started, over the island file's first beacon or a spot as a gulag winner's,
+which seats the rider once the unit comes. The landing's kit is logged */
+static void royale_test_bring_back(
+	void)
+{
+	long now = royale.rules.match_time;
+	long slot = royale.test_returned_slot;
+	long player_index;
+	struct player_datum *player;
+
+	if (!royale_glassed() || royale.test_bring_back_ticks <= 0)
+		return;
+	if (slot != NONE && royale.rules.slots[slot].state != ROYALE_RULES_IN_PELICAN &&
+		royale.rules.slots[slot].state != ROYALE_RULES_FALLING)
+	{
+		long unit_index = royale_living_unit(royale_player_of_slot(slot));
+		struct unit_datum *unit = unit_index != NONE ? unit_try_and_get(unit_index) : NULL;
+		short index;
+
+		royale.test_returned_slot = NONE;
+		platform_log("royale: slot %ld back from its return in state %d at match tick %ld%s", slot,
+			royale.rules.slots[slot].state, now, unit ? ", carrying:" : ", no unit");
+		for (index = 0; unit && index < MAXIMUM_WEAPONS_PER_UNIT; index++)
+		{
+			long weapon_index = unit->unit.weapon_object_indices[index];
+
+			if (weapon_index != NONE)
+				platform_log("royale:   weapon %d %s", index, tag_get_name(object_get(weapon_index)->definition_index));
+		}
+		for (index = 0; unit && index < NUMBER_OF_UNIT_GRENADE_TYPES; index++)
+			platform_log("royale:   grenades of kind %d: %d", index, unit->unit.grenade_counts[index]);
+	}
+	if (royale.test_bring_back_asked || now < royale.test_bring_back_ticks)
+		return;
+	slot = royale.test_bring_back_slot;
+	if (slot == NONE)
+	{
+		for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+		{
+			player_index = royale_player_of_slot(slot);
+			player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+			if (royale.rules.slots[slot].state == ROYALE_RULES_SPECTATING && player && !player->quit_out_of_game)
+				break;
+		}
+		if (slot >= ROYALE_RULES_MAXIMUM_SLOTS)
+		{
+			if (now == royale.test_bring_back_ticks)
+				platform_log("royale: a test's return at match tick %ld: no one watching yet (phase %d)", now,
+					royale.rules.phase);
+			return;
+		}
+	}
+	royale.test_bring_back_asked = TRUE;
+	player_index = VALID_INDEX(slot, ROYALE_RULES_MAXIMUM_SLOTS) ? royale_player_of_slot(slot) : NONE;
+	player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+	/* (the rules know nothing of who is still in the game: the caller's) */
+	if (!player || player->quit_out_of_game)
+	{
+		platform_log("royale: a test's return of slot %ld refused: not in the game, match tick %ld", slot, now);
+		return;
+	}
+	if (!royale_rules_bring_back(&royale.rules, &royale.settings, slot))
+	{
+		platform_log("royale: a test's return of slot %ld refused by the rules (state %d, phase %d), match tick %ld",
+			slot, royale.rules.slots[slot].state, royale.rules.phase, now);
+		return;
+	}
+	platform_log("royale: slot %ld returns by a beacon's ride (a test's HALO_ROYALE_BRING_BACK), match tick %ld", slot,
+		now);
+	royale_request_spawn(player_index);
+	royale_insertion_ride(player_index, ROYALE_INSERTION_RIDE_BEACON);
+	royale.test_returned_slot = slot;
+}
+
 static void royale_host_tick(
 	void)
 {
@@ -708,6 +812,7 @@ static void royale_host_tick(
 		}
 		platform_log("royale: test end");
 	}
+	royale_test_bring_back();
 	/* (a player in the fight with no unit for ROYALE_UNITLESS_SECONDS, once
 	the drop is over, is out: a unit lost without a death, or a seat never
 	taken, would keep their squad alive for ever. Not the gulag's, whose
