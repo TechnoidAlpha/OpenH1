@@ -159,37 +159,60 @@ void main()
 
     Lt2VisHit h;
     uint kind;
-    if (weapon)
+    // (twice where the first finds none: a surface seen nearly edge-on changes its distance fast across a texel, and
+    // the texel's ray meets it further from the drawn distance than the segment reaches (the scale-down's distance is
+    // measured again along the texel's ray to the drawn pixel's plane only within 10%; at scale 1 the raster's depth
+    // and the ray's differ too at a grazing angle); then the segment is widened by the distance a texel's width
+    // spans along the ray at the surface's angle (its normal the pre-pass's), at most half the distance, so that its
+    // pixels are not left with no triangle (b30's rock faces seen edge-on, left black))
+    vec3 drawn_normal = lt2_unfold(unpackSnorm2x16(words.x));
+    for (int attempt = 0; attempt < 2; attempt++)
     {
-        h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_FIRST_PERSON, false, LT2_VIS_ANY, 2u, cone);
-        kind = LT2_VIS_KIND_FIRST_PERSON;
-    }
-    else if (owner == 0u)
-    {
-        h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_STRUCTURE, false, LT2_VIS_ANY, 2u, cone);
-        if (h.found && !lt2_vis_facing(h, d))
+        if (attempt == 1)
         {
-            Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_STRUCTURE, true, LT2_VIS_ANY,
-                h.front ? 0u : 1u, cone);
-            if (again.found && lt2_vis_facing(again, d))
-                h = again;
+            float grazing = max(abs(dot(drawn_normal, d)), 0.02);
+            float wide = min(tolerance + distance * angle * 1.5 / grazing, 0.5 * distance);
+            if (!(wide > tolerance * 1.01))
+                break;
+            start = max(distance - wide, 0.0);
+            end = distance + wide;
+            cone = vec2(angle * start, angle);
         }
-        uint structure = lt2_vis_structure_mesh();
-        kind = structure == 0u || h.mesh == structure ? LT2_VIS_KIND_STRUCTURE : LT2_VIS_KIND_STILL;
-    }
-    else
-    {
-        h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, false, owner, 2u, cone);
-        if (h.found && !lt2_vis_owned(h.custom, h.mesh, h.instance, owner))
+        if (weapon)
         {
-            Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, true, owner, 2u, cone);
-            if (again.found)
-                h = again;
-            else if (abs(h.t - distance) > lt2_vis_tight(distance))
-                h.found = false;
+            h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_FIRST_PERSON, false, LT2_VIS_ANY, 2u, cone);
+            kind = LT2_VIS_KIND_FIRST_PERSON;
         }
-        kind = h.found && (h.custom == 0u || (table.words[lt2_vis_instance_at(h.instance) + SCENE_INSTANCE_FLAGS] &
-            SCENE_INSTANCE_STILL_BIT) != 0u) ? LT2_VIS_KIND_STILL : LT2_VIS_KIND_MOVING;
+        else if (owner == 0u)
+        {
+            h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_STRUCTURE, false, LT2_VIS_ANY, 2u, cone);
+            if (h.found && !lt2_vis_facing(h, d))
+            {
+                Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_STRUCTURE, true, LT2_VIS_ANY,
+                    h.front ? 0u : 1u, cone);
+                if (again.found && lt2_vis_facing(again, d))
+                    h = again;
+            }
+            uint structure = lt2_vis_structure_mesh();
+            kind = structure == 0u || h.mesh == structure ? LT2_VIS_KIND_STRUCTURE : LT2_VIS_KIND_STILL;
+        }
+        else
+        {
+            h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, false, owner, 2u, cone);
+            if (h.found && !lt2_vis_owned(h.custom, h.mesh, h.instance, owner))
+            {
+                Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, true, owner, 2u, cone);
+                if (again.found)
+                    h = again;
+                else if (abs(h.t - distance) > lt2_vis_tight(distance))
+                    h.found = false;
+            }
+            kind = h.found && (h.custom == 0u ||
+                (table.words[lt2_vis_instance_at(h.instance) + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u) ?
+                LT2_VIS_KIND_STILL : LT2_VIS_KIND_MOVING;
+        }
+        if (h.found)
+            break;
     }
     imageStore(lt2_uint_out[LT2_IMAGE_VIS], pixel, h.found && lt2_vis_recorded(h) ?
         lt2_vis_encode(h.mesh, h.triangle, h.bary, h.instance, kind) : none);
