@@ -164,8 +164,6 @@ of its own (which is no storage image). NULL where it cannot be: no lt2
 frame drawn in this submission, the kernel not made, no image. */
 
 /* (declared here until the frame lane puts them in xgpu_vulkan_lt2.h) */
-int xgpu_vulkan_lt2_reflect_glass_ready(void);
-struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
 
 int xgpu_vulkan_lt2_reflect_glass_ready(void)
 {

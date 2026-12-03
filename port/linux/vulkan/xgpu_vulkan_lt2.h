@@ -391,6 +391,14 @@ final read. */
 void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_direct_prepare(void);
+/* the suns at the output's resolution, for sharp shadow edges where the
+lighting's is lower (HALO_LT2_SUNS_FULL=1, or _set): then the lighting's
+kernels leave the suns out, and the frame lane calls _full after the lanes and
+before the upsample, which adds its image (LT2_IMAGE_OWN_DIRECT, the
+output's size: rgb the suns' light, E / pi) at each output pixel; NULL where
+off or not drawn */
+void xgpu_vulkan_lt2_direct_suns_full_set(int on);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt2_frame *frame);
 
 /* ---------- lane G: movers (xgpu_vulkan_lt2_movers.c, lt/lt2_movers*, lt/lt2_probes*)
 
@@ -412,5 +420,13 @@ a 1 where a reflection was traced, 0 not (the final then writes 0). */
 void xgpu_vulkan_lt2_reflect_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_prepare(void);
+/* forward glass's own reflection with lt2 (lt/lt2_reflect_glass.comp):
+whether an lt2 frame was drawn in this submission; and a glass draw's layer
+(RGBA32_UINT, xgpu_spirv.c's glass layer words, the window's size) traced over
+rectangle (the window's corners) with that frame's slots and uniforms into the
+lane's own light (RGBA16F, the layer's size: rgb the radiance, a 1 where the
+ray met the scene or a sky not black), returned; NULL where it cannot be */
+int xgpu_vulkan_lt2_reflect_glass_ready(void);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
 
 #endif

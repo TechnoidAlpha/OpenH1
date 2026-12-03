@@ -125,5 +125,8 @@ void main()
         if (!(wide_weights > 1.0e-4) && g_right == 0)
             atomicAdd(lt2_buffers[LT2_BUFFER_FRAME].words[0], 1u);
     }
+    // (lane F's suns at the output's resolution, where on: their light at this pixel, not upsampled)
+    if (own.sizes.z == 1 && g_right == 0)
+        light.rgb += lt2_fetch(LT2_IMAGE_OWN_DIRECT, pixel).rgb;
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], target, vec4(light.rgb, 1.0));
 }
