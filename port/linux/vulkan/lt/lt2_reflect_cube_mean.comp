@@ -1,0 +1,41 @@
+// LT2_REFLECT_CUBE_MEAN.COMP
+//
+// lt2, lane H (lt2_reflect_scale.glsl): one cube map's mean lum(C^2.2) over the sphere (a model's classic term: its
+// reflection is linear in the cube's texel), over 1024 directions of a Fibonacci sphere (equal solid angles), into
+// LT2_SCALE_CUBE_MEANS + its slot. Its faces in the lane's slots, own.cube.x a material whose cube map it is. One group.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 cube;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_scale.glsl"
+
+layout(local_size_x = 256) in;
+
+#define SCALE lt2_buffers[LT2_SCALE_BUFFER].words
+#define DIRECTIONS 1024u
+
+shared float sums[256];
+
+void main()
+{
+    uint thread = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint k = thread; k < DIRECTIONS; k += 256u)
+    {
+        float z = 1.0 - (2.0 * float(k) + 1.0) / float(DIRECTIONS), r = sqrt(max(1.0 - z * z, 0.0));
+        float phi = 2.39996323 * float(k);
+        sum += lt2_scale_luminance(pow(lt2_scale_cube(vec3(r * cos(phi), r * sin(phi), z)), vec3(2.2)));
+    }
+    sums[thread] = sum;
+    barrier();
+    for (uint half_width = 128u; half_width > 0u; half_width >>= 1)
+    {
+        if (thread < half_width)
+            sums[thread] += sums[thread + half_width];
+        barrier();
+    }
+    uint slot = table.words[LT2_EVAL_WORDS(own.cube.x) + LT2_EVAL_CUBE_SLOT];
+    if (thread == 0u && slot != 0u && slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS)
+        SCALE[LT2_SCALE_CUBE_MEANS + slot] = floatBitsToUint(sums[0] / float(DIRECTIONS));
+}

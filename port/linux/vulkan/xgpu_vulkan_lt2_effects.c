@@ -679,3 +679,8 @@ void xgpu_vulkan_lt2_effects_prepare(void)
 	if (effects_debug() > 0)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_effects_debug.comp");
 }
+
+void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
+{
+	(void)frame;
+}

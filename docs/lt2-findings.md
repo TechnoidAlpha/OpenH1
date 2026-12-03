@@ -94,6 +94,10 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
     builds them whenever the ray-traced lighting is on, for lt2's movers; the old pass never reads them. Gate it on
     lt2 (a capability the host sends) if the old pass stays. The world AO's CPU part a window.
 
+10l. **world_ao_grid built every window with the ray-traced lighting on** (lane G). `port/linux/game/world_ao.c`
+    world_ao_window_begin: nothing reads the grid under lt2 (only the shapes); skip it when world_ao_mode() is 0. Its
+    CPU time. Sure: medium on the size.
+
 ## lt2's own
 
 11. **Two full barriers around every lt2 dispatch** (lane H). `xgpu_vulkan_outside_begin` and `_end` drain the GPU
@@ -121,6 +125,12 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 14e. **The clock set back by every cut** (lane G). `xgpu_vulkan_lt2.c`: fixed (it counts from lt2's first frame).
 14f. **Objects not shadowed by other objects** (lane G). The final applied the objects' proxy shadows at structure
     pixels alone (a weapon under a Warthog fully lit). The contract now has the share at object pixels too.
+14g. **The movers view mixes two units** (lane G). `lt/lt2_final.comp`'s LT2_VIEW_MOVERS: objects as absolute light
+    times albedo, the structure as a 0-to-1 share, so shaded objects read black on white. Show both as light, or the
+    objects' over the bake's nearby. Sure: high.
+14h. **The bake's still direction is the lamps' alone** (lane G). Lane C's still direction is about 0 outdoors; the
+    gather's first moment (the bake's dominant direction) would give the sky's and the bounce's light a direction, so
+    objects cast directional soft shadows on it outdoors. The look. Sure: medium.
 15. **Two narrow suns share one visibility in the reflections' highlight** (lane H). `lt/lt2_reflect_trace.comp`
     reads the direct image's one a for every sun; per-sun visibility from lane F would separate them. Rare in Halo's
     maps.

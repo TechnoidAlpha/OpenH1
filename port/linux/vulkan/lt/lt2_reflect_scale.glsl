@@ -1,0 +1,133 @@
+// LT2_REFLECT_SCALE.GLSL
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect_scale.c): each material's reflection scale, so that a traced reflection is on
+// average as bright on this level as classic's cube-map reflection was, while it shows the real surroundings.
+//
+// Classic's reflection pass (rasterizer_xbox_environment.c's _rasterizer_environment_reflection_draw), its
+// combiners: stage 0 r1 = C C (C the cube map's texel along the reflected vector), stages 1 and 2 square it again (C^8),
+// stage 3 r0 = the tint T (the specular colours lerped by the view: c0 perpendicular, c1 parallel) and brightness,
+// stage 4 r0 = lerp(C^8, C, T), the final combiner r0 x brightness x the specular mask. So classic sends
+//   (lerp(C^8, C, T) B M)^2.2   (linear; Halo's gamma framebuffer's products are the linear light's)
+// where lt2 sends traced x (T B M)^2.2, the material pass's specular albedo (lt/material.glsl: the tint, brightness and
+// mask, linear in the reflected light). The radiance that stands for classic's, per unit of that albedo, is then
+//   classic(d) = lum(lerp(C^8, C, T)^2.2) / lum(T^2.2)
+// and a model's (rasterizer_xbox_models.c: the cube's texel times the tint and strength, linear in it) lum(C^2.2).
+// A material's scale is mean(classic) over the directions it reflects / mean(traced) over the same directions: the
+// numerator the classic term, the denominator what lt2's trace sees there, lit as the trace lights its hits.
+//
+// The buffer (LT2_BUFFER_OWN_REFLECT + 1), words:
+//   0 to 4095                       each material's scale (float; 1 where none: no cube map, a dynamic mirror)
+//   LT2_SCALE_DEFAULT               the level's scale (forward glass, whose shader has no evaluation)
+//   LT2_SCALE_CUBE_MEANS + slot     a cube map's mean lum(C^2.2) over the sphere (by its texture slot)
+//   LT2_SCALE_RECORDS + 6 r         the measurement's samples: material (LT2_SCALE_NONE none), direction
+//                                   (octahedral), weight (the triangle's area share), lum(traced), classic(d), 0
+
+#ifndef LT2_REFLECT_SCALE_GLSL
+#define LT2_REFLECT_SCALE_GLSL
+
+#define LT2_SCALE_MATERIALS 4096u
+#define LT2_SCALE_DEFAULT 4096u
+#define LT2_SCALE_CUBE_MEANS 4097u
+#define LT2_SCALE_RECORDS 8192u
+#define LT2_SCALE_RECORD_WORDS 6u
+#define LT2_SCALE_SAMPLES 262144u
+#define LT2_SCALE_PER_TRIANGLE 4u
+#define LT2_SCALE_NONE 0xFFFFFFFFu
+#define LT2_SCALE_BUFFER (LT2_BUFFER_OWN_REFLECT + 1)
+// (the cube map's faces, copied into 2D images: +X, -X, +Y, -Y, +Z, -Z, as Vulkan's and D3D's cube faces)
+#define LT2_SCALE_FACES (LT2_IMAGE_OWN_REFLECT + 1)
+
+// (xgpu_stream.h's struct xgpu_world_rt_material_eval in the hit table: words 22 and 23 the reflection's
+// perpendicular and parallel colours (D3DCOLOR: brightness in alpha, the tint in rgb), slot 6 the cube map's)
+#define LT2_EVAL_WORDS(material) (HIT_EVALS + (material) * 32u)
+#define LT2_EVAL_CUBE_SLOT 8u
+#define LT2_EVAL_CLASS_ENVIRONMENT 1u
+#define LT2_EVAL_CLASS_MODEL 2u
+#define LT2_EVAL_REFLECTION (1u << 19)
+
+float lt2_scale_luminance(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 lt2_scale_color(uint word)
+{
+    return vec3(float((word >> 16) & 255u), float((word >> 8) & 255u), float(word & 255u)) / 255.0;
+}
+
+// a unit direction octahedral (lt2_unfold's inverse)
+vec2 lt2_scale_fold(vec3 d)
+{
+    vec2 p = d.xy / (abs(d.x) + abs(d.y) + abs(d.z));
+    if (d.z < 0.0)
+        p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    return p;
+}
+
+// a material's scale (1 none)
+float lt2_reflect_scale(uint material)
+{
+    if (material >= LT2_SCALE_MATERIALS)
+        return 1.0;
+    float s = uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[material]);
+    return s > 0.0 && !isinf(s) && !isnan(s) ? s : 1.0;
+}
+
+float lt2_reflect_scale_default()
+{
+    float s = uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_DEFAULT]);
+    return s > 0.0 && !isinf(s) && !isnan(s) ? s : 1.0;
+}
+
+// a mesh's triangle's material (the hit table's: lt/material.glsl's hit_surface)
+uint lt2_scale_material(uint mesh, uint triangle)
+{
+    uint record = (mesh & (HIT_MESHES - 1u)) << 2;
+    if (table.words[record + 1u] == 0u)
+        return LT2_SCALE_NONE;
+    uint word = table.words[table.words[record + 2u] + (triangle >> 1)];
+    return (word >> ((triangle & 1u) << 4)) & 0xFFFFu;
+}
+
+// the cube map's texel along d from its faces' copies (the face by the major axis, its (s, t) as Vulkan's table)
+vec3 lt2_scale_cube(vec3 d)
+{
+    vec3 a = abs(d);
+    int face;
+    float sc, tc, ma;
+    if (a.x >= a.y && a.x >= a.z)
+    {
+        face = d.x >= 0.0 ? 0 : 1;
+        ma = a.x;
+        sc = d.x >= 0.0 ? -d.z : d.z;
+        tc = -d.y;
+    }
+    else if (a.y >= a.z)
+    {
+        face = d.y >= 0.0 ? 2 : 3;
+        ma = a.y;
+        sc = d.x;
+        tc = d.y >= 0.0 ? d.z : -d.z;
+    }
+    else
+    {
+        face = d.z >= 0.0 ? 4 : 5;
+        ma = a.z;
+        sc = d.z >= 0.0 ? d.x : -d.x;
+        tc = -d.y;
+    }
+    vec2 uv = 0.5 * (vec2(sc, tc) / max(ma, 1.0e-6) + 1.0);
+    return clamp(textureLod(sampler2D(lt2_float[nonuniformEXT(LT2_SCALE_FACES + face)], lt2_linear), uv, 0.0).rgb,
+        0.0, 1.0);
+}
+
+// classic's radiance along d per unit of the specular albedo, for an environment material of eval words at
+vec3 lt2_scale_classic_environment(vec3 d, uint at)
+{
+    vec3 c = lt2_scale_cube(d);
+    vec3 t = 0.5 * (lt2_scale_color(table.words[at + 22u]) + lt2_scale_color(table.words[at + 23u]));
+    vec3 c2 = c * c, c4 = c2 * c2;
+    return pow(mix(c4 * c4, c, t), vec3(2.2)) / max(lt2_scale_luminance(pow(t, vec3(2.2))), 1.0e-4);
+}
+
+#endif

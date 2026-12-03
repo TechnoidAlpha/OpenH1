@@ -13,8 +13,9 @@
 // view (Chebyshev's bound, as Majercik et al.'s irradiance fields, "Dynamic Diffuse Global Illumination with
 // Ray-Traced Irradiance Fields", JCGT 2019, with six directions in place of their octahedral map). Its texels in the
 // atlas (LT2_IMAGE_PROBES, RGBA16F): 0 (L0 rgb, validity), 1 to 3 (L1 x, y, z rgb, 0), 4 to 6 (x, y, z: the mean
-// and mean square toward + then -), 7 unused. A slot's stamp (the state buffer) names the cell and generation it
-// holds; a slot read for another cell is none.
+// and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, their mean albedo, the
+// sky's mean radiance, the share the bake lit plus 64 times the share not a number). A slot's stamp (the state
+// buffer) names the cell and generation it holds; a slot read for another cell is none.
 
 #ifndef LT2_PROBES_GLSL
 #define LT2_PROBES_GLSL
@@ -244,6 +245,34 @@ vec3 lt2_probes_debug(vec3 p, vec3 n)
             valid += 1.0;
     }
     return vec3(1.0, matched / 8.0, matched > 0.0 ? valid / matched : 0.0);
+}
+
+// (HALO_LT2_MOVERS_DEBUG=2: the nearest probe's record of its rays (texel 7), each 1 past 0.05: r the bake's mean light
+// at its hits (E / pi), g their mean albedo, b the sky's mean radiance where they left; =3: its zeroth band, x 4)
+vec3 lt2_probes_debug_probe(vec3 p, int mode)
+{
+    if (!lt2_probes_live())
+        return vec3(1.0, 0.0, 1.0);
+    float s = lt2_probes_spacing(0);
+    ivec3 cell = ivec3(floor(p / s - LT2_PROBES_OFFSET + 0.5));
+    uint slot = lt2_probes_slot(cell);
+    vec4 t = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(0, slot, mode == 2 ? 7 : 0));
+    return mode == 2 ? step(vec3(0.05), t.rgb) : t.rgb * 4.0;
+}
+
+// (the nearest probe's texel 7, its rays' record)
+vec4 lt2_probes_debug_record(vec3 p)
+{
+    float s = lt2_probes_spacing(0);
+    ivec3 cell = ivec3(floor(p / s - LT2_PROBES_OFFSET + 0.5));
+    return lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(0, lt2_probes_slot(cell), 7));
+}
+
+// (HALO_LT2_MOVERS_DEBUG=4: a value as a colour by its decade: blue under 0.01, green to 0.1, yellow to 1, red past)
+vec3 lt2_probes_decade(float v)
+{
+    return v < 0.01 ? vec3(0.0, 0.0, 1.0) : v < 0.1 ? vec3(0.0, 1.0, 0.0) : v < 1.0 ? vec3(1.0, 1.0, 0.0) :
+        vec3(1.0, 0.0, 0.0);
 }
 
 #endif
