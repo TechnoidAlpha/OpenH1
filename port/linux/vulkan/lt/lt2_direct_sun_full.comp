@@ -1,0 +1,30 @@
+// LT2_DIRECT_SUN_FULL.COMP
+//
+// lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): the suns at the output's resolution, for the lighting scale
+// (the 3D view drawn at native 4K, lit at 1080p): a thread an output pixel, its surface from the frame lane's full
+// slots (LT2_IMAGE_FULL_INPUTS, _GUIDES), its suns' rays as the lighting's kernels trace them (lt2_suns; a wide fill's
+// pattern then over the output's 4 x 4 blocks), written to the lane's own slot LT2_IMAGE_OWN_DIRECT (RGBA16F at the
+// output's size: rgb the suns' light as E / pi, a their visibility). Where it runs, the lighting's kernels leave the
+// suns out (the lane's row, lt2_suns_full) and the frame lane adds this image's rgb to the upsampled diffuse light.
+// own: the output's corners and rectangle.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners; ivec4 full_rectangle;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.full_rectangle.xy;
+    if (any(greaterThanEqual(pixel, own.full_rectangle.zw)))
+        return;
+    Lt2Receiver r;
+    vec4 suns = vec4(0.0, 0.0, 0.0, 1.0);
+    if (lt2_receiver_full(pixel, own.full_corners, r))
+        suns = lt2_suns(r, pixel);
+    imageStore(lt2_float_out[LT2_IMAGE_OWN_DIRECT], pixel, vec4(max(suns.rgb, vec3(0.0)), suns.a));
+}
