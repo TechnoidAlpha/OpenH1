@@ -63,6 +63,11 @@ const char *config_string(const char *name);
 /* (xgpu_stream_encode.c) the ray-traced scene's render geometry's budget
 for this GPU, in MB (0: the backend has none) */
 unsigned long halo_world_rt_budget(void);
+/* (lt2_material_names.c, lt2_material_names.h) lt2's material table: each
+material's shader named for the renderer */
+void lt2_material_names_forget(void);
+void lt2_material_named(long index, long shader_index);
+void lt2_material_names_send(void);
 void platform_log(const char *format, ...);
 /* (xbox_kernel.c) the monotonic clock */
 unsigned long long platform_shared_clock_microseconds(void);
@@ -804,6 +809,8 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		for (map = 0; map < WORLD_RT_MATERIALS; map++)
 			world_rt.eval_shaders[map] = -1;
 		world_rt.eval_count = 0;
+		/* (the map's first: the names of the map before forgotten) */
+		lt2_material_names_forget();
 	}
 	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
 		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
@@ -816,6 +823,7 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 			world_rt_slot(&eval.maps[map], 0);
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
+	lt2_material_named(index, source->shader);
 	if (!world_rt.eval_model)
 		world_rt.eval_model = calloc(WORLD_RT_MATERIALS, 1);
 	if (world_rt.eval_model)
@@ -843,6 +851,7 @@ static void world_rt_material_evals_send(void)
 {
 	if (!world_rt.eval_shaders || !world_rt.eval_count)
 		return;
+	lt2_material_names_send();
 	world_rt_textures_frame();
 	halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
 	world_rt.eval_count = 0;

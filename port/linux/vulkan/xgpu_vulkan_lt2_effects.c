@@ -39,6 +39,7 @@ The lane's row: x the quads (0 none), yzw the eye they were drawn for.
 
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_effects.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 
@@ -732,6 +733,8 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	int k;
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
+	/* (the material table's overrides, in lane I's third buffer slot) */
+	xgpu_vulkan_lt2_materials_frame(frame);
 	effects.copy_count = 0;
 	effects.chosen = NULL;
 	effects.slot = -1;

@@ -139,6 +139,8 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 #include "material.glsl"
 #include "lt2_reflect_scale.glsl"
+// (lane I's material table: a shader's curated roughness and reflection scale over the derived ones)
+#include "lt2_material.glsl"
 
 // ---------- the changing lights' highlight's albedo (the frame lane's: lt2_final.comp, LT2_IMAGE_SHINE)
 //
@@ -289,24 +291,32 @@ bool lt2_clear(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone)
 }
 
 // whether the segment from origin along d (unit) for t_max is clear, leaving out up to three instances (their custom
-// indices; 0 none: the structure is never left out): the light's owner and carrier, the hit's own object. An
-// object's opaque triangles stop a ray in the hardware, so a walk that leaves one out takes every triangle as a
-// candidate (gl_RayFlagsNoOpaqueEXT), as lane F's lt2_through
+// indices; 0 none: the structure is never left out): the light's owner and carrier, the hit's own object. As lane
+// F's lt2_through: the hardware's opaque path first, walked again with every triangle a candidate
+// (gl_RayFlagsNoOpaqueEXT) only where it ended on a left-out instance's opaque triangle
 bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, uvec3 skip)
 {
     bool skipping = any(notEqual(skip, uvec3(0u)));
     rayQueryEXT q;
     vec3 through;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
-        (skipping ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-        if (candidate != 0u && (candidate == skip.x || candidate == skip.y || candidate == skip.z))
-            continue;
-        if (lt2_candidate_taken(q, d, cone, false, through))
-            rayQueryConfirmIntersectionEXT(q);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+        {
+            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+            if (candidate != 0u && (candidate == skip.x || candidate == skip.y || candidate == skip.z))
+                continue;
+            if (lt2_candidate_taken(q, d, cone, false, through))
+                rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return true;
+        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+        if (walk == 1u || !skipping || hit == 0u || (hit != skip.x && hit != skip.y && hit != skip.z))
+            return false;
     }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    return false;
 }
 
 // the changing lights' light at a hit (point p, geometric normal n and shaded normal toward the ray's origin, its
@@ -587,8 +597,9 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
 // classic's Phong exponent (8, 32 extra shiny) as GGX's (phong_alpha), widened by its bump map's variance within the
 // pixel (the guides' low byte, Toksvig's; none where the bump map is the specular mask); with a reflection alone, its
 // cube map's mirror lookup widened by that variance alone; a model's a mirror where it reflects (model_roughness); a
-// surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight)
-float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
+// surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight.) The material table's
+// roughness for the material's shader in its place where it sets one (lt2_reflect_roughness, below)
+float lt2_reflect_roughness_derived(ivec2 pixel, Lt2Vis v)
 {
     uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
     uint byte = (guide.z >> 16) & 255u;
@@ -612,6 +623,14 @@ float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
     if ((bits & EVAL_REFLECTION) != 0u)
         return roughness_of(0.0, variance);
     return 1.0;
+}
+
+float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
+{
+    float derived = lt2_reflect_roughness_derived(pixel, v);
+    if (v.kind == LT2_VIS_KIND_NONE)
+        return derived;
+    return lt2_material_roughness(lt2_scale_material(v.mesh, v.triangle), derived);
 }
 
 // ---------- the lobe (lt/indirect.glsl's, copied)

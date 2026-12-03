@@ -33,12 +33,12 @@ are lane D's, read in the kernel (lt2_lights.glsl's lt2_still_row).
 #include <string.h>
 
 #define LT2_MOVERS_STATE_BYTES ((uint32_t)LT2_PROBES_WORDS * 4u)
-/* the first buffer: the window's block, then each shape's light (lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT:
-the block's words; two vec4s a shape) */
+/* the first buffer: the window's block, then each shape's record (lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT:
+the block's words; four vec4s a shape: its shape decoded and its light) */
 #define LT2_MOVERS_SHAPE_LIGHT_AT 4888u
 _Static_assert(sizeof(struct xgpu_world_ao_block) == LT2_MOVERS_SHAPE_LIGHT_AT * 4u,
 	"the block's words as lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT");
-#define LT2_MOVERS_PROXIES_BYTES ((uint32_t)sizeof(struct xgpu_world_ao_block) + XGPU_WORLD_AO_PROXIES_MAXIMUM * 32u)
+#define LT2_MOVERS_PROXIES_BYTES ((uint32_t)sizeof(struct xgpu_world_ao_block) + XGPU_WORLD_AO_PROXIES_MAXIMUM * 64u)
 /* how long the probes wait for the sky map once the bake is whole (seconds):
 past it they are filled without it (a level whose sky is not in view: few
 of their rays leave the scene), and again once it comes */
@@ -264,8 +264,8 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 		movers.said_whole = 1;
 	}
 
-	/* each shape's light (the objects' bounce onto the still ground), then the objects' still light and their
-	shadows and bounce on the structure's */
+	/* each shape's record (the shape decoded once, and its light for the objects' bounce onto the still ground),
+	then the objects' still light and their shadows and bounce on the structure's */
 	groups[0] = groups[1] = groups[2] = 1;
 	written[0] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_MOVERS);
 	(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_movers_shapes.comp", groups, NULL, 0, written, 1);

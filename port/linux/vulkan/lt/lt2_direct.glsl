@@ -20,11 +20,16 @@
 // ---------- the layout (xgpu_vulkan_lt2_direct.c's, which must agree)
 
 #define LT2_TILE 16
-// the lights a tile keeps (its record's room); a pixel traces the first LT2_DIRECT_CAP of them that light it, one
-// ray each, and past that one more, drawn from the rest by its light
+// the lights a tile keeps (its record's room: the heat map's count; the pixels read their own cells' lists)
 #define LT2_TILE_MOST 63u
 #define LT2_TILE_WORDS 64u
+// the heat map's scale (its yellow)
 #define LT2_DIRECT_CAP 6
+// a changing light's ray at a pixel: none below LOW of the pixel's strongest light's unshadowed light, its own ray
+// wholly from HIGH, a smooth blend between (lt2_direct.comp); at most this many rays a pixel
+#define LT2_DIRECT_TRACE_LOW 0.1
+#define LT2_DIRECT_TRACE_HIGH 0.3
+#define LT2_DIRECT_TRACED_MOST 8
 // a tile's candidates before they are merged and culled; the distinct cluster lists a tile merges
 #define LT2_TILE_CANDIDATES 256u
 #define LT2_TILE_RANGES 16u
@@ -177,10 +182,13 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 
 // the light the segment from origin along the unit d for t_max lets through: 0 where something blocks it, else the
 // product of the transparent surfaces' tints. skip: up to three instances (their custom index) that do not block it
-// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). lt2 has no candidates' twin of
-// the scene (lt/e1.frag's scene_candidates), so a ray that leaves an instance out is walked with every triangle a
-// candidate (gl_RayFlagsNoOpaqueEXT), each opaque one taken unless it is left out; a ray that leaves none out keeps the
-// hardware's opaque path. The first surface taken ends the walk
+// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). One scene, its
+// opaque triangles opaque (xgpu_vulkan_rt.c: no candidates' twin): the walk keeps the hardware's opaque path, the
+// left-out instances' alpha-tested and transparent candidates passed over; it is exact where it ends on nothing or on
+// a surface taken. Only where the surface it ended on is a left-out instance's (an opaque triangle the hardware took
+// unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
+// (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
+// taken ends a walk
 vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
 {
     vec3 through = vec3(1.0);
@@ -189,21 +197,28 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
     bool skips = any(notEqual(skip, uvec3(0u)));
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
-        (skips ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-        if (candidate != 0u && any(equal(uvec3(candidate), skip)))
-            continue;
-        vec3 let_through;
-        if (lt2_candidate_taken(q, d, wide, let_through))
-            rayQueryConfirmIntersectionEXT(q);
-        else
-            through *= let_through;
+        through = vec3(1.0);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
+        {
+            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+            if (candidate != 0u && any(equal(uvec3(candidate), skip)))
+                continue;
+            vec3 let_through;
+            if (lt2_candidate_taken(q, d, wide, let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                through *= let_through;
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return through;
+        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+            return vec3(0.0);
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec3(0.0);
-    return through;
+    return vec3(0.0);
 }
 
 // whether the first-person weapon and hands leave the segment from their point start toward end clear (their own
@@ -481,6 +496,9 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 #define LT2_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define LT2_EVAL_DYNAMIC_MIRROR (1u << 21)
 
+// (lane I's material table: a shader's curated roughness over the derived one)
+#include "lt2_material.glsl"
+
 // the pixel's highlight lobe: its alpha (0 none: no highlight there), and the normal and view it is taken about.
 // The roughness is the pixel's material's (the vis's triangle's environment record: lt/material.glsl's
 // environment_roughness), not the guides': the guides carry a roughness only where a material has an ORM map (255
@@ -488,7 +506,9 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 // exponent 8 (32 extra shiny) as GGX's alpha, widened by its bump map's variance within the pixel (the guides' low
 // byte, Toksvig's) and by how much the shaded normal turns to the next pixels (specular antialiasing, Kaplanyan et
 // al., as lane H's reflections). None elsewhere: classic draws the dynamic lights' specular pass on environment
-// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe)
+// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe). The
+// material table's roughness for the shader in the place of classic's exponent's where it sets one (lt2_material.glsl),
+// widened as that is
 float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
 {
     v = normalize(pass.camera[0].xyz - r.p);
@@ -501,7 +521,8 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     if (table.words[record + 1u] == 0u)
         return 0.0;
     uint word = table.words[table.words[record + 2u] + (seen.triangle >> 1)];
-    uint at = LT2_HIT_EVALS + ((word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu) * 32u;
+    uint material = (word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu;
+    uint at = LT2_HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_DYNAMIC_MIRROR) != 0u ||
         !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
@@ -512,6 +533,7 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     float variance = (bits & LT2_EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
     // (lt/material.glsl's roughness_of: the linear roughness, alpha its square)
     float roughness = clamp(sqrt(sqrt(phong * phong + 2.0 * variance)), 0.0, 1.0);
+    roughness = clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
     float alpha2 = roughness * roughness * roughness * roughness;
     ivec2 last = pass.rectangle.zw - 1;
     vec3 nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(1, 0), last)).x));
