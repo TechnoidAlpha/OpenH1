@@ -59,6 +59,13 @@ float lt2_unorder(uint u)
     return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
 }
 
+// one of the block's counts (a float's word: 0 where it is not a count)
+uint lt2_proxy_count(uint word)
+{
+    float count = uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[word]);
+    return count >= 0.0 && count <= 1.0e6 ? uint(count) : 0u;
+}
+
 vec4 lt2_proxy_row(uint proxy, uint row)
 {
     uint at = BLOCK_PROXIES_AT + proxy * 12u + row * 4u;
@@ -225,8 +232,8 @@ void main()
             own_slot = float(lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & 0xffu) - 2.0;
         }
     }
-    uint count = min(min(lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_COUNT_WORD],
-        lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_DYNAMIC_WORD]), PROXIES_MOST);
+    // (the block's counts are floats: d3d8_device.c's halo_world_ao_window)
+    uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
     bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u;
     if (shadowed)
         for (int axis = 0; axis < 3; axis++)
@@ -326,5 +333,9 @@ void main()
         }
         result.a = clamp(1.0 - share * (1.0 - left) - (1.0 - share) * (1.0 - open), 0.0, 1.0);
     }
+    // (=10: at the structure, the shapes: 1 none in the window, 0.65 none reaching the tile, 0.35 some, 0.1 the
+    // block's count past the most)
+    if (pass.lane[LT2_LANE_MOVERS].z == 10u && kind == LT2_VIS_KIND_STRUCTURE)
+        result.a = lt2_proxy_count(BLOCK_COUNT_WORD) > 64u ? 0.1 : count == 0u ? 1.0 : tile_count == 0u ? 0.65 : 0.35;
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
