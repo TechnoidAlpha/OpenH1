@@ -1,7 +1,9 @@
 // LT2_FINAL.COMP
 //
-// lt2, the frame lane (xgpu_vulkan_lt2.h, docs/lt2.md): the light image the compose and Halo's own shaders read
-// (LT2_IMAGE_FINAL: RGBA32F, twice the frame's width), as the old pass's FINAL writes it with the level lit live
+// lt2, the frame lane (xgpu_vulkan_lt2.h, docs/lt2.md): the light the compose and Halo's own shaders read, at the
+// lighting's resolution at every scale (LT2_IMAGE_FINAL: RGBA32F, twice the frame's width, a row more: its last the
+// readers' parameters, lt/lt2_light_read.glsl's, which take it to each output pixel), as the old pass's FINAL writes
+// it with the level lit live
 // (lt/e1.frag's FINAL with LIGHTS_REAL: no sun share taken off, alpha 1): its left half the diffuse light, E / pi;
 // its right half the reflections' radiance. The diffuse light is
 //   a structure pixel the bake holds: still x the share the objects leave (movers' a) + the objects' bounce
@@ -17,8 +19,10 @@
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// (x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none)
-#define LT2_OWN vec4 preview;
+// (preview x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none; y
+// HALO_LT2_STILL_SHINE. full_corners: the output's window corners; read: x the lighting scale, y the readers' flags,
+// lt/lt2_light_read.glsl's LT2_READ_*)
+#define LT2_OWN vec4 preview; ivec4 full_corners; ivec4 read;
 #include "lt2_common.glsl"
 #include "lt2_highlight.glsl"
 #include "lt2_reflect.glsl"
@@ -44,6 +48,18 @@ void main()
     ivec2 pixel;
     if (!lt2_pixel(pixel))
         return;
+    // (the readers' parameters, lt/lt2_light_read.glsl's: the last row, by the rectangle's first thread)
+    if (all(equal(pixel, pass.rectangle.xy)))
+    {
+        int row = pass.size.y;
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), vec4(pass.corners));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), vec4(pass.rectangle));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), vec4(float(pass.size.x), float(own.read.x),
+            float(own.read.y), 0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), vec4(own.full_corners));
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+    }
     Lt2Vis v = lt2_vis_read(pixel);
     vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel), direct = lt2_fetch(LT2_IMAGE_DIRECT, pixel);
     vec4 movers = lt2_fetch(LT2_IMAGE_MOVERS, pixel), reflected = lt2_fetch(LT2_IMAGE_REFLECT, pixel);

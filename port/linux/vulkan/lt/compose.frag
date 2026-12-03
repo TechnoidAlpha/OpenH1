@@ -22,6 +22,8 @@
 // layers' noise N at the pixel, fog_screen_noise, as its draws had it the frame before; its depth ramp R at the
 // pixel's view distance; its in-scattered light S_R, the grid's fourth quarter's g, b, a, by N), in front of the fog:
 //   linear'' = (1 - N R) linear' + N S_R
+// With lt2 (sizes.y 1) the light is read at the lighting's resolution, each half at the pixel's own surface
+// (lt/lt2_light_read.glsl's lt2_light_both, the upsample at one pixel): there is no light image at the output's.
 // The level's decals (deferred: xgpu_vulkan_stream.c's decal_draw) are drawn into the material pass's targets by their
 // own blends after this compose, and the light decals' light (Halo's light and alpha-tested layers, added to the light
 // before its diffuse texture multiplies it in) into the decals' light (rgb, a 1 where a decal drew). The compose is
@@ -33,6 +35,9 @@
 #include "camera.glsl"
 #include "fog.glsl"
 #include "lt2_highlight.glsl"
+// (lt2's light, sizes.y 1: read at the lighting's resolution, lt2_light_both, from the occlusion set's bindings)
+#define LT2_LIGHT_READ_HAS_CAMERA
+#include "lt2_light_read.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -168,7 +173,13 @@ void main()
     vec4 decal = texelFetch(decals, pixel, 0);
     if (pass.sizes.x == 1 && decal.a <= 0.0)
         discard;
-    vec4 diffuse_light = texelFetch(light, pixel, 0);
+    // (lt2, sizes.y 1: its light at the pixel from the lighting's resolution, both halves, lt/lt2_light_read.glsl; else
+    // the bound light at the pixel)
+    vec4 diffuse_light, reflected_light = vec4(0.0);
+    if (pass.sizes.y == 1)
+        lt2_light_both(pixel, diffuse_light, reflected_light);
+    else
+        diffuse_light = texelFetch(light, pixel, 0);
     vec3 linear = max(diffuse_light.rgb + decal.rgb, vec3(0.0)) * albedo.rgb + texelFetch(emission, pixel, 0).rgb;
     // (lt2, sizes.y 1: the lights' highlight, the light image's left half's alpha (lt2_final: rgb radiance per unit of
     // the specular pass's albedo in the light's own hue, packed: lt/lt2_highlight.glsl), times that albedo: classic's
@@ -190,9 +201,11 @@ void main()
             return;
         }
     }
-    // (wide: twice the window's width, the reflections' radiance in its right half)
+    // (wide: twice the window's width, the reflections' radiance in its right half; lt2's always, read with its left)
     int half_width = textureSize(diffuse_albedo, 0).x;
-    if (textureSize(light, 0).x >= 2 * half_width)
+    if (pass.sizes.y == 1)
+        linear += max(reflected_light.rgb, vec3(0.0)) * texelFetch(specular_albedo, pixel, 0).rgb;
+    else if (textureSize(light, 0).x >= 2 * half_width)
         linear += max(texelFetch(light, pixel + ivec2(half_width, 0), 0).rgb, vec3(0.0)) *
             texelFetch(specular_albedo, pixel, 0).rgb;
     result = vec4(pow(max(fogged(pixel, words, linear), vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
