@@ -124,8 +124,12 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         if (!(w[k] > 0.0) || !lt2_bake_held(at[k]))
             continue;
         vec4 q0 = lt2_bake_quad(at[k], 0u), q3 = lt2_bake_quad(at[k], 3u), frozen = lt2_bake_quad(at[k], 5u);
+        // (a texel whose sums went past floats' range, never shown: as one not held)
+        vec4 q1 = lt2_bake_quad(at[k], 1u);
+        if (any(isinf(q0)) || any(isnan(q0)) || any(isinf(q1)) || any(isnan(q1)) || any(isinf(q3)) || any(isnan(q3)))
+            continue;
         s.lamps += w[k] * q0.rgb / q0.w;
-        s.direction += w[k] * lt2_bake_quad(at[k], 1u).xyz / q0.w;
+        s.direction += w[k] * q1.xyz / q0.w;
         s.seen += w[k] * lt2_bake_quad(at[k], 2u) / q0.w;
         weights += w[k];
         if (bounce && frozen.w > 0.0)
@@ -165,7 +169,13 @@ vec3 lt2_still_shade(Lt2Still s, vec3 n, vec3 shaded, out vec3 lamps)
     vec3 across = s.moment - dot(s.moment, n) * n;
     vec3 gather = lum > 0.0 ? s.gather * max(dot(shaded, n) + (8.0 / 3.0) * dot(shaded, across) / lum, 0.0) :
         vec3(0.0);
-    return lamps + gather;
+    vec3 e = lamps + gather;
+    if (any(isnan(e)) || any(isinf(e)))
+    {
+        lamps = vec3(0.0);
+        return vec3(0.0);
+    }
+    return e;
 }
 
 // the suns' direct light at a receiver of geometric normal n and shaded normal shaded from the visibilities seen (lane
