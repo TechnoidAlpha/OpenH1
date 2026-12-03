@@ -478,6 +478,10 @@ still light, so that light shafts and shadowed haze show; 0 rgb and a 1
 where there is no fog. Returns 0 where it drew nothing (the frame lane then
 composes none). */
 int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame);
+/* its kernels' pipelines, made with lt2's (xgpu_vulkan_lt2_prepare) */
+void xgpu_vulkan_lt2_volume_prepare(void);
+/* (the frame lane's) whether this frame drew the lit air, for the compose */
+int xgpu_vulkan_lt2_volume_drawn(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);

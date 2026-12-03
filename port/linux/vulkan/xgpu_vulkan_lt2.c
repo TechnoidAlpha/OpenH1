@@ -81,6 +81,8 @@ static struct
 	struct xgpu_vulkan_image *low[5], *light_low;
 	struct xgpu_vulkan_buffer *frame_buffer;
 	unsigned long frames;
+	/* the lit air drawn this frame (lane V's LT2_IMAGE_VOLUME holds it), for the compose */
+	int volume;
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -767,6 +769,7 @@ void xgpu_vulkan_lt2_prepare(void)
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
+	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_up.comp");
@@ -990,6 +993,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	xgpu_vulkan_lt2_still_draw(&frame);
 	xgpu_vulkan_lt2_direct_draw(&frame);
 	xgpu_vulkan_lt2_movers_draw(&frame);
+	/* (the lit air: after the direct light and the probes it reads) */
+	lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
 	xgpu_vulkan_lt2_reflect_draw(&frame);
 	xgpu_vulkan_lt2_effects_debug(&frame);
 
@@ -1076,4 +1081,11 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (the pre-pass's end's own owner again: its caller's, xgpu_vulkan_stream.c's PASS_OWNER_AO) */
 	xgpu_vulkan_pass_owner("AO");
 	return drawn;
+}
+
+/* the lit air drawn this frame: LT2_IMAGE_VOLUME holds it (the compose's
+fog under lt2, lt/compose.frag); 0 none (no fog, or lt2 off) */
+int xgpu_vulkan_lt2_volume_drawn(void)
+{
+	return lt2.on && lt2.volume;
 }
