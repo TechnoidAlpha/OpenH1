@@ -106,6 +106,9 @@ struct effects_slot
 	/* the quads as its frame's rays read them (in the bar where there is
 	room, written as the slot is taken) */
 	struct xgpu_vulkan_buffer *quads;
+	/* and each quad's sphere (its middle, the square of the radius that
+	holds it however it turns: a candidate's first test, 16 bytes a quad) */
+	struct xgpu_vulkan_buffer *spheres;
 	/* the submission that last built it */
 	uint64_t serial;
 };
@@ -124,6 +127,7 @@ static struct
 	/* the quads with their tiles; their order (Morton code, index); the
 	quads in that order */
 	struct xgpu_lt_effect *frame_quads, *ordered;
+	float (*spheres)[4];
 	uint64_t *order;
 	struct xgpu_vulkan_image *atlas;
 	/* the tiles to make this frame (their textures, as found as it began) */
@@ -474,13 +478,15 @@ static int effects_make(void)
 		/* (in the bar where there is room, as the mirror's segments: each
 		candidate a ray meets reads its quads) */
 		slot->quads = xgpu_vulkan_buffer_create_mirror(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
-		if (!slot->bottom_address || !slot->quads)
+		slot->spheres = xgpu_vulkan_buffer_create_mirror(EFFECTS_MOST * 4u * sizeof(float));
+		if (!slot->bottom_address || !slot->quads || !slot->spheres)
 			return 0;
 	}
 	effects.frame_quads = malloc(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 	effects.ordered = malloc(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 	effects.order = malloc(EFFECTS_MOST * sizeof(uint64_t));
-	if (!effects.frame_quads || !effects.ordered || !effects.order)
+	effects.spheres = malloc(EFFECTS_MOST * sizeof(effects.spheres[0]));
+	if (!effects.frame_quads || !effects.ordered || !effects.order || !effects.spheres)
 		return 0;
 	effects.failed = 0;
 	effects.made = 1;
@@ -618,7 +624,17 @@ static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
 	}
 	qsort(effects.order, count, sizeof(effects.order[0]), effects_order_compare);
 	for (index = 0; index < count; index++)
-		effects.ordered[index] = effects.frame_quads[(uint32_t)effects.order[index]];
+	{
+		const struct xgpu_lt_effect *quad = &effects.frame_quads[(uint32_t)effects.order[index]];
+		float wide = 1.0f + fabsf(quad->taper), twist = fabsf(quad->along[0] * quad->across[0] +
+			quad->along[1] * quad->across[1] + quad->along[2] * quad->across[2]) * wide;
+
+		effects.ordered[index] = *quad;
+		memcpy(effects.spheres[index], quad->middle, sizeof(quad->middle));
+		effects.spheres[index][3] = quad->along[0] * quad->along[0] + quad->along[1] * quad->along[1] +
+			quad->along[2] * quad->along[2] + (quad->across[0] * quad->across[0] + quad->across[1] * quad->across[1] +
+			quad->across[2] * quad->across[2]) * wide * wide + 2.0f * twist;
+	}
 	for (index = 0; index < box_count; index++)
 	{
 		VkAabbPositionsKHR *box = &boxes[index], one;
@@ -765,9 +781,11 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	it now: written at once); the structure */
 	box_count = effects_cluster(set->count, slot->inputs.mapped);
 	xgpu_vulkan_buffer_write(slot->quads, 0, effects.ordered, set->count * (uint32_t)sizeof(struct xgpu_lt_effect), 1);
+	xgpu_vulkan_buffer_write(slot->spheres, 0, effects.spheres, set->count * (uint32_t)sizeof(effects.spheres[0]), 1);
 	effects_build(slot, box_count);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS, effects.atlas);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, slot->quads);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS + 1, slot->spheres);
 	xgpu_vulkan_lt2_set_effects_structure(frame, slot->top);
 	effects.chosen = set;
 	row[0] = set->count;

@@ -63,6 +63,9 @@
 // a layer that lets through less than this hides what is behind it
 #define LT2_EFFECTS_OPAQUE 0.02
 
+// each quad's sphere (xyz its middle, w the square of the radius that holds it however it turns)
+#define LT2_EFFECTS_SPHERES lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 1].words
+
 uint lt2_effects_word(uint quad, uint k)
 {
     return lt2_buffers[LT2_BUFFER_OWN_EFFECTS].words[quad * LT2_EFFECTS_WORDS + k];
@@ -125,17 +128,6 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
     vec3 across = lt2_effects_vector(quad, 8u);
     float taper = uintBitsToFloat(lt2_effects_word(quad, 7u));
     uint kind = flags & 3u;
-
-    // (first the sphere about its middle that holds it however it turns: most of the boxes' candidates miss it)
-    {
-        float wide = 1.0 + abs(taper), a2 = dot(along, along), b2 = dot(across, across) * wide * wide;
-        float radius2 = a2 + b2 + 2.0 * abs(dot(along, across)) * wide;
-        vec3 to = middle - origin;
-        float closest = dot(to, direction);
-        float radius = sqrt(radius2);
-        if (dot(to, to) - closest * closest > radius2 || closest + radius < t_min || closest - radius > t_max)
-            return false;
-    }
 
     // (turned toward this ray's origin as the game turned it toward its eye)
     vec3 eye_sight = middle - lt2_effects_eye(), ray_sight = middle - origin;
@@ -260,6 +252,13 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
         float opaque = limit;
         for (uint quad = first; quad < last; quad++)
         {
+            // (first the sphere about its middle that holds it however it turns: most candidates miss it)
+            vec4 sphere = uintBitsToFloat(uvec4(LT2_EFFECTS_SPHERES[quad * 4u], LT2_EFFECTS_SPHERES[quad * 4u + 1u],
+                LT2_EFFECTS_SPHERES[quad * 4u + 2u], LT2_EFFECTS_SPHERES[quad * 4u + 3u]));
+            vec3 to = sphere.xyz - origin;
+            float closest = dot(to, direction), radius = sqrt(sphere.w);
+            if (dot(to, to) - closest * closest > sphere.w || closest + radius < 0.0 || closest - radius > limit)
+                continue;
             float t;
             vec4 layer;
             if (!lt2_effects_hit(quad, origin, direction, 0.0, limit, t, layer))
