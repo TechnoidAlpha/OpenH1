@@ -14,14 +14,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 shared uint tile_low[3], tile_high[3];
 shared uint tile_count, tile_directed;
-// the tile's shapes, decoded once (lt2_shape_pack's six rows each, then their light's two: lt2_movers_shapes.comp's)
-#define TILE_SHAPE_ROWS 8u
-shared vec4 tile_shapes[PROXIES_MOST * TILE_SHAPE_ROWS];
-// each thread's point (and its object's slot) and normal (and kind), for its 2x2 quad's sharing of the shapes' work,
-// and its part of the quad's products
+// the tile's shapes: their records (lt2_movers_shapes.glsl's four rows each), copied from the frame's
+shared vec4 tile_shapes[PROXIES_MOST * LT2_SHAPE_RECORD_ROWS];
+// each thread's point (and its object's slot) and normal (and kind), for its 2x2 quad's sharing of the shapes' work;
+// then, once the quads have read them, its part of its quad's products (bounce, open; left)
 shared vec4 quad_point[64], quad_normal[64];
-shared float quad_open[64], quad_left[64];
-shared vec3 quad_bounce[64];
 
 // (floats ordered as unsigned words, for the tile's box by atomics)
 uint lt2_order(float x)
@@ -33,34 +30,6 @@ uint lt2_order(float x)
 float lt2_unorder(uint u)
 {
     return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
-}
-
-void lt2_shape_pack(uint at, Lt2Shape shape)
-{
-    tile_shapes[at] = vec4(shape.a, shape.radius);
-    tile_shapes[at + 1u] = vec4(shape.b, shape.box ? 1.0 : 0.0);
-    tile_shapes[at + 2u] = vec4(shape.axes[0], shape.extents.x);
-    tile_shapes[at + 3u] = vec4(shape.axes[1], shape.extents.y);
-    tile_shapes[at + 4u] = vec4(shape.centre, shape.extents.z);
-    tile_shapes[at + 5u] = vec4(shape.bound, shape.owner, shape.reach, 0.0);
-}
-
-Lt2Shape lt2_shape_unpack(uint at)
-{
-    Lt2Shape shape;
-    vec4 r0 = tile_shapes[at], r1 = tile_shapes[at + 1u], r2 = tile_shapes[at + 2u], r3 = tile_shapes[at + 3u];
-    vec4 r4 = tile_shapes[at + 4u], r5 = tile_shapes[at + 5u];
-    shape.a = r0.xyz;
-    shape.radius = r0.w;
-    shape.b = r1.xyz;
-    shape.box = r1.w > 0.5;
-    shape.axes = mat3(r2.xyz, r3.xyz, cross(r2.xyz, r3.xyz));
-    shape.extents = vec3(r2.w, r3.w, r4.w);
-    shape.centre = r4.xyz;
-    shape.bound = r5.x;
-    shape.owner = r5.y;
-    shape.reach = r5.z;
-    return shape;
 }
 
 float lt2_shape_cover(Lt2Shape shape, vec3 p, vec3 L, float k)
@@ -153,39 +122,39 @@ void main()
     bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u &&
         (pass.lane[LT2_LANE_MOVERS].w & 1u) == 0u;
     bool directed = shadowed && direction.w > 0.0 && dot(direction.xyz, direction.xyz) > 0.25;
-    if (shadowed)
-        for (int axis = 0; axis < 3; axis++)
+    // (the tile's box of its shadowed points: each subgroup's least and most first, one atomic a subgroup)
+    for (int axis = 0; axis < 3; axis++)
+    {
+        uint low = subgroupMin(shadowed ? lt2_order(p[axis]) : 0xffffffffu);
+        uint high = subgroupMax(shadowed ? lt2_order(p[axis]) : 0u);
+        if (subgroupElect())
         {
-            atomicMin(tile_low[axis], lt2_order(p[axis]));
-            atomicMax(tile_high[axis], lt2_order(p[axis]));
+            atomicMin(tile_low[axis], low);
+            atomicMax(tile_high[axis], high);
         }
-    if (directed)
+    }
+    if (subgroupAny(directed) && subgroupElect())
         atomicOr(tile_directed, 1u);
     quad_point[thread] = vec4(p, own_slot);
     quad_normal[thread] = vec4(n, shadowed && inside ? float(kind) : -1.0);
     barrier();
 
-    // the tile's proxies: a thread a proxy, those whose bound grown by the shadow's reach meets the tile's box
+    // the tile's shapes: a thread a shape, its record's centre and reach (the shadow's longer one where a pixel of the
+    // tile has a dominant direction) against the tile's box; those that meet it copied whole
     if (tile_low[0] <= tile_high[0] && thread < count)
     {
-        Lt2Shape shape;
-        if (lt2_shape(thread, shape))
+        uint record = LT2_SHAPE_LIGHT_AT + thread * LT2_SHAPE_RECORD_ROWS * 4u;
+        vec4 r0 = lt2_record_row(record, 0u);
+        float bound = abs(uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[record + 11u]));
+        float reach = max(r0.w, tile_directed != 0u ? bound + LT2_SHADOW_REACH : -1.0);
+        vec3 low = vec3(lt2_unorder(tile_low[0]), lt2_unorder(tile_low[1]), lt2_unorder(tile_low[2]));
+        vec3 high = vec3(lt2_unorder(tile_high[0]), lt2_unorder(tile_high[1]), lt2_unorder(tile_high[2]));
+        if (r0.w > 0.0 && length(r0.xyz - clamp(r0.xyz, low, high)) <= reach)
         {
-            vec3 low = vec3(lt2_unorder(tile_low[0]), lt2_unorder(tile_low[1]), lt2_unorder(tile_low[2]));
-            vec3 high = vec3(lt2_unorder(tile_high[0]), lt2_unorder(tile_high[1]), lt2_unorder(tile_high[2]));
-            vec3 nearest = clamp(shape.centre, low, high);
-            float reach = max(shape.reach, tile_directed != 0u ? shape.bound + LT2_SHADOW_REACH : 0.0);
-            if (length(shape.centre - nearest) <= reach)
-            {
-                uint at = atomicAdd(tile_count, 1u) * TILE_SHAPE_ROWS, light = LT2_SHAPE_LIGHT_AT + thread * 8u;
-                lt2_shape_pack(at, shape);
-                for (uint row = 0u; row < 2u; row++)
-                    tile_shapes[at + 6u + row] = uintBitsToFloat(uvec4(
-                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u],
-                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u + 1u],
-                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u + 2u],
-                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u + 3u]));
-            }
+            uint at = atomicAdd(tile_count, 1u) * LT2_SHAPE_RECORD_ROWS;
+            tile_shapes[at] = r0;
+            for (uint row = 1u; row < LT2_SHAPE_RECORD_ROWS; row++)
+                tile_shapes[at + row] = lt2_record_row(record, row);
         }
     }
     barrier();
@@ -224,20 +193,28 @@ void main()
         vec3 from = p + n * 0.005;
         bool receiver_object = kind != LT2_VIS_KIND_STRUCTURE || unbaked;
         uint listed = tile_count, step = split ? 4u : 1u;
+        float cover_reach = directed ? LT2_SHADOW_REACH : -1.0e9;
         for (uint k_item = split ? lane : 0u; k_item < listed && (left > 0.0 || open > 0.0); k_item += step)
         {
-            Lt2Shape shape = lt2_shape_unpack(k_item * TILE_SHAPE_ROWS);
-            if (shape.owner == own_slot)
+            // (the record's centre and reach first: most of a tile's shapes are past most of its pixels)
+            uint at = k_item * LT2_SHAPE_RECORD_ROWS;
+            vec4 r0 = tile_shapes[at], r2 = tile_shapes[at + 2u];
+            float away = length(r0.xyz - from);
+            bool occludes = away < r0.w, covers = away < abs(r2.w) + cover_reach;
+            if (!occludes && !covers)
                 continue;
+            vec4 r3 = tile_shapes[at + 3u];
+            if (r3.x == own_slot)
+                continue;
+            Lt2Shape shape = lt2_record_shape(r0, tile_shapes[at + 1u], r2, r3.x);
             // (at an object's pixel, a shape about the receiver's own point is its own, whatever its slot says: a
             // static placement's box of its collision geometry, a slot the pre-pass did not get)
             if (receiver_object && lt2_shape_distance(shape, from) < 0.02 + 0.05 * shape.bound)
                 continue;
-            if (directed)
+            if (directed && covers)
                 left *= lt2_shape_cover(shape, from, L, k);
             // (the light from every side: past the shape's reach none, faded to it over its last fifth)
-            float away = length(shape.centre - from);
-            if (away < shape.reach)
+            if (occludes)
             {
                 float occluded = (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
                     (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
@@ -247,26 +224,30 @@ void main()
                 {
                     // (the shape as a Lambertian sphere seen from the receiver: its disk's mean radiance at phase
                     // angle alpha, 2/3 of its albedo times the light's E / pi at full phase, by the Lambert sphere's
-                    // phase function (sin alpha + (pi - alpha) cos alpha) / pi; and the light from every side)
-                    uint at = k_item * TILE_SHAPE_ROWS;
-                    float alpha = acos(clamp(dot(sun_toward, normalize(from - shape.centre)), -1.0, 1.0));
-                    float phase = (sin(alpha) + (3.14159265 - alpha) * cos(alpha)) / 3.14159265;
-                    bounce += occluded * LT2_BOUNCE_ALBEDO *
-                        ((2.0 / 3.0) * phase * tile_shapes[at + 6u].rgb + tile_shapes[at + 7u].rgb);
+                    // phase function (sin a + (pi - a) cos a) / pi, here as the quadratic in c = cos a through its
+                    // ends and middle, 1/pi + c/2 + (1/2 - 1/pi) c^2 (within 0.008 of it); and the light from every
+                    // side)
+                    vec3 sun, around;
+                    lt2_record_light(r3, sun, around);
+                    float c = dot(sun_toward, (from - shape.centre) / max(away, 1.0e-6));
+                    float phase = max(0.31830989 + 0.5 * c + 0.18169011 * c * c, 0.0);
+                    bounce += occluded * LT2_BOUNCE_ALBEDO * ((2.0 / 3.0) * phase * sun + around);
                 }
             }
         }
     }
-    quad_open[thread] = open;
-    quad_left[thread] = left;
-    quad_bounce[thread] = bounce;
+    // (the quads' points and normals read: their slots take each thread's parts)
+    barrier();
+    quad_point[thread] = vec4(bounce, open);
+    quad_normal[thread].x = left;
     barrier();
     if (split)
     {
         uint at = quad << 2;
-        open = quad_open[at] * quad_open[at + 1u] * quad_open[at + 2u] * quad_open[at + 3u];
-        left = quad_left[at] * quad_left[at + 1u] * quad_left[at + 2u] * quad_left[at + 3u];
-        bounce = quad_bounce[at] + quad_bounce[at + 1u] + quad_bounce[at + 2u] + quad_bounce[at + 3u];
+        vec4 a0 = quad_point[at], a1 = quad_point[at + 1u], a2 = quad_point[at + 2u], a3 = quad_point[at + 3u];
+        open = a0.w * a1.w * a2.w * a3.w;
+        bounce = a0.rgb + a1.rgb + a2.rgb + a3.rgb;
+        left = quad_normal[at].x * quad_normal[at + 1u].x * quad_normal[at + 2u].x * quad_normal[at + 3u].x;
     }
 
     if (!inside)
