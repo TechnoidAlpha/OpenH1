@@ -11,7 +11,8 @@
 //     triangles, each drawn by the solid angle it fills where that is well defined; lane D's still point, spot and
 //     panel lights, by lane D's own functions), one shadow ray through the still world (RT_MASK_STRUCTURE: the structure and the scenery that never
 //     moves), alpha-tested, tinted by the transparent surfaces it passes; its direction for the dominant direction;
-//   - the suns' direct light (one ray a sun, its disk sampled), for the bounce only;
+//   - each sun's visibility (lane D's first LT2_BAKE_SUNS_HELD suns: one ray a sun, along its axis where its disk is
+//     sharp, else a point of its disk, as lane F's lt2_suns draws them), for the bounce and the bake's readers;
 //   - the gather: the sky's light and every bounce, two techniques by the balance heuristic: one cosine ray (at its
 //     hit the still world's light there, albedo times the bake's light at its texels, or at a hit of no texels its
 //     suns' and lamps' direct light; the sky's where it leaves the scene) and one ray drawn from the sky map by its
@@ -25,8 +26,8 @@
 #define LT2_BAKE_GLSL
 
 // the lamps' buffer (xgpu_vulkan_lt2_bake.c's): its header (the lamps' count, the suns', the lamps' total power, 0),
-// LT2_BAKE_SUNS suns of 16 words (the unit direction toward it and the cosine of its disk's half angle; its power, as
-// lt/indirect.glsl's sun rows: E / pi = power x the cosine at its axis; its disk's up and left), then the lamps (16
+// LT2_BAKE_SUNS suns of 16 words (the light list's, for the disk cache's key alone: the kernels read lane D's suns,
+// lt2_sun, so their visibilities are of lane F's suns in lane F's order), then the lamps (16
 // words each: lt2_bake_lamp), then their alias table (2 words each: the chance a bucket keeps its own lamp, its alias)
 #define LT2_BAKE_LAMPS_BUFFER (LT2_BUFFER_OWN_STILL + 1)
 #define LT2_BAKE_LIST_BUFFER (LT2_BUFFER_OWN_STILL + 2)
@@ -45,14 +46,6 @@
 #define LT2_BAKE_PI 3.14159265358979323846
 
 #define RT_MASK_STRUCTURE 0x01u
-
-// (lt/e1.frag's RAY_WALK: on RADV the proceed ahead of the initialize)
-#ifdef LT_RQ_PROCEED_FIRST
-#define LT2_RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
-    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
-#else
-#define LT2_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
-#endif
 
 // ---------- the work's texel
 
@@ -600,28 +593,29 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
     return e;
 }
 
-// the suns' direct light at p (one ray a sun, a point of its disk), E / pi at normal n (by its axis's cosine, as
-// lt/indirect.glsl's suns_rows)
-vec3 lt2_bake_suns(vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h)
+// (lane F's lt/lt2_direct.glsl: a sun whose disk is narrower than this is traced along its axis; a sun as wide as the
+// dome is no sun of its)
+#define LT2_BAKE_SUN_SHARP_COS 0.99939083
+#define LT2_BAKE_SUN_DOME_DIAMETER 3.2
+
+// the suns' visibility from origin (flat: the surface's own normal), one ray a sun: the share of light the still world
+// lets through along its axis (a sharp sun) or a point of its disk (lt2_sun_direction), 0 below the surface
+vec4 lt2_bake_suns_seen(vec3 origin, vec3 flat_n, vec2 cone, inout uint h)
 {
-    vec3 light = vec3(0.0);
-    uint suns = min(lt2_bake_word(1u), LT2_BAKE_SUNS);
-    for (uint s = 0u; s < suns; s++)
+    vec4 seen = vec4(0.0);
+    int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_HELD);
+    for (int s = 0; s < suns; s++)
     {
-        uint at = 4u + s * 16u;
-        vec4 f = lt2_bake_vec4(at), power = lt2_bake_vec4(at + 4u);
-        vec3 up = lt2_bake_vec4(at + 8u).xyz, left = lt2_bake_vec4(at + 12u).xyz;
-        float axis = max(dot(n, f.xyz), 0.0);
-        if (axis <= 0.0)
+        Lt2Light sun = lt2_sun(s);
+        if (!(lt2_luminance(sun.colour.rgb) > 0.0) || sun.extent.x > LT2_BAKE_SUN_DOME_DIAMETER)
             continue;
-        vec2 disk = lt2_bake_concentric(vec2(lt2_bake_random(h), lt2_bake_random(h)));
-        float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - f.w), sine = sqrt(max(1.0 - c * c, 0.0));
-        vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
-        vec3 d = normalize(f.xyz * c + (left * around.x + up * around.y) * sine);
+        float half_cos = cos(0.5 * max(sun.extent.x, 0.0));
+        vec2 xi = vec2(lt2_bake_random(h), lt2_bake_random(h));
+        vec3 d = half_cos >= LT2_BAKE_SUN_SHARP_COS ? normalize(sun.axis.xyz) : lt2_sun_direction(s, xi);
         if (dot(flat_n, d) > 0.0)
-            light += power.rgb * axis * lt2_bake_visible(origin, d, LT2_BAKE_REACH, cone);
+            seen[s] = dot(lt2_bake_visible(origin, d, LT2_BAKE_REACH, cone), vec3(1.0 / 3.0));
     }
-    return light;
+    return seen;
 }
 
 #endif

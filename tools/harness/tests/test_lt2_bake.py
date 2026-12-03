@@ -20,6 +20,8 @@ CONTROLS = {
                         "alias"),
     # the back share read from the suns' half
     "unpack-back": (("out[7] = h[3];", "out[7] = h[7];"), "unpack"),
+    # the suns' visibilities read from the wrong bytes
+    "unpack-suns": (("(packed[7] >> (8 * k))", "(packed[7] >> (8 * (3 - k)))"), "unpack"),
 }
 
 
@@ -48,7 +50,9 @@ def test_negative_control(control):
 def test_pack_order():
     """The pack kernel's halves in the order lt2_bake_unpack reads them."""
     kernel = read("port/linux/vulkan/lt/lt2_bake_pack.comp")
-    halves = re.findall(r"lt2_bake_half2\(([^,()]+), ([^,()]+)\)", kernel.split("void main()")[1])
+    body = kernel.split("void main()")[1]
+    halves = re.findall(r"lt2_bake_half2\(([^,()]+), ([^,()]+)\)", body)
     order = [name.strip() for pair in halves for name in pair]
-    assert order == ["lamps.r", "lamps.g", "lamps.b", "back", "direction.x", "direction.y", "direction.z", "suns.r",
-                     "suns.g", "suns.b", "gather.r", "gather.g", "gather.b", "moment.x", "moment.y", "moment.z"]
+    assert order == ["lamps.r", "lamps.g", "lamps.b", "back", "direction.x", "direction.y", "direction.z", "gather.r",
+                     "gather.g", "gather.b", "moment.x", "moment.y", "moment.z", "0.0"]
+    assert "packUnorm4x8(seen)" in body
