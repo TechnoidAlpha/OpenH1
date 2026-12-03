@@ -60,6 +60,7 @@ its swapchain.
 #include "xgpu_vulkan_contact_shadows.h"
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_lt2_effects.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
@@ -8366,6 +8367,13 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	stream.uniforms_dirty = 1;
 }
 
+/* lt2's materials' names (xgpu_vulkan_lt2_materials.c) */
+static void stream_lt_material_names(void *context, const struct xgpu_stream_lt_material_names *record)
+{
+	(void)context;
+	xgpu_vulkan_lt2_materials_names(record, record->size ? host_pointer(record->data) : NULL);
+}
+
 /* lt2's effects (xgpu_vulkan_lt2_effects.c) */
 static void stream_lt_effects(void *context, const struct xgpu_stream_lt_effects *record)
 {
@@ -8718,6 +8726,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.visibility_end = stream_visibility_end;
 		backend.visibility_rays = stream_visibility_rays;
 		backend.lt_effects = stream_lt_effects;
+		backend.lt_material_names = stream_lt_material_names;
 		backend.present = stream_present;
 		backend.loading = xgpu_vulkan_loading;
 		backend.loading_owned = xgpu_vulkan_loading_owned;

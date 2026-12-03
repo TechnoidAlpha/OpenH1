@@ -14,8 +14,9 @@ alone.
 #include "xgpu_vulkan.h"
 
 /* (xgpu_vulkan_post_tone_map, before its draw) the view's light in the
-rectangle of view metered (its surfaces': not where depth, the view's, is
-the far plane's, the sky; NULL every pixel), its exposure adapted, and the
+rectangle of view metered (its surfaces': not the sky, where the material
+pass drew none, else where depth, the view's, is the far plane's; every
+pixel without either), its exposure adapted, and the
 exposure copied
 by the GPU into the float at offset of the buffer uniforms (the tone map's
 uniforms' window.y), all as work outside the passes before the tone map's

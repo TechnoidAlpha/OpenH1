@@ -350,8 +350,10 @@ each way of the view, its luminance's log2 (Rec. 709's, of the light the
 tone map takes) into XGPU_HDR_CAMERA_BINS bins from 2^XGPU_HDR_CAMERA_LOG_LEAST
 to 2^XGPU_HDR_CAMERA_LOG_MOST (less, and black, the first bin), each pixel
 counted twice at the view's centre and once at its edges, the sky's not
-at all: a pixel whose depth is the far plane's (no surface drawn there)
-is Halo's sky, art at a fixed brightness, and the eye adapts to the
+at all: a pixel the material pass drew no surface into (its diffuse
+albedo's alpha under 0.5, as the compose tells them), else (lt2's frames,
+which have no material pass of the stream's) one whose depth is the far
+plane's, is Halo's sky, art at a fixed brightness, and the eye adapts to the
 surfaces it looks at, not to a painted backdrop, which would otherwise
 darken a sunlit outdoor frame away from Halo's look. The frame's light is
 the mean log2 of the surfaces' pixels between XGPU_HDR_CAMERA_PERCENTILE_LOW
@@ -363,15 +365,20 @@ asks for, in stops: STRENGTH times the stops d from the frame's light to
 KEY, less a smooth dead zone about the key, within -DARKER and +BRIGHTER,
 which the shown exposure follows in time.
 
-- KEY: the light, in the pass's units, of a frame the classic picture is
-  right for, shown at exposure 1. b30's sunlit outdoor: lane C measured the
-  structure's light about 0.94 on its sunlit ground (0.12 the whole
-  structure's mean, its shade included); times its ground's albedo, about
-  0.35 to 0.4 (Halo's sand and rock), a sunlit pixel's luminance is about
-  0.33 to 0.38. The brighter half of such a frame is that ground and the
-  sky, so its mean log2 lands there: 0.36, about one stop above the
-  photographer's middle grey of 0.18, as a sunlit frame's brighter half
-  is. One constant, set from that frame.
+- KEY: the light, in the pass's units, that the meter finds in a frame
+  the classic picture is right for, shown at exposure 1: b30's outdoor
+  frames (the 1814 demo, 4K, lt2), measured. The meter found log2 -4.4 to
+  -5.9 over them (median about -4.8) in two runs (checkpoint 3's, and
+  a-exp's, with every pixel metered), and the same frames' pictures agree:
+  frame 300's brighter half less its brightest twentieth, from its PNG made
+  linear and the exposure it was shown at taken off, is log2 -5.1. So
+  0.036, log2 -4.8. It is what lane C's numbers give too, once the frame is
+  seen whole: the structure's mean light, 0.12 with its shade (not its
+  sunlit ground's 0.94: a Halo outdoor frame is half shade, cliffs, the
+  structure's underside), times the albedo, about 0.3. (Taken first from
+  the sunlit ground's light, 0.36, it put every frame 3.5 stops under the
+  key and the exposure at its +2 bound.) One constant, set from those
+  frames.
 - STRENGTH: 0.65, the part of the way the eye goes beyond the dead zone.
   Full adaptation (1) would show every room as bright as the beach and
   erase the levels' moods.
@@ -397,7 +404,7 @@ which the shown exposure follows in time.
   one after a pause of more than XGPU_HDR_CAMERA_SNAP_SECONDS (a map's
   load, a menu) and one after a cut (xgpu_vulkan_exposure_cut) are shown
   at once at what they ask for. */
-#define XGPU_HDR_CAMERA_KEY 0.36f
+#define XGPU_HDR_CAMERA_KEY 0.036f
 #define XGPU_HDR_CAMERA_STRENGTH 0.65f
 #define XGPU_HDR_CAMERA_DEAD_ZONE 0.5f
 #define XGPU_HDR_CAMERA_SURFACES_LEAST 0.05f

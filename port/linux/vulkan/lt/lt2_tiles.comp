@@ -1,12 +1,12 @@
 // LT2_TILES.COMP
 //
-// lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): a work group a 16 x 16 tile of the frame. It finds the box of
-// the tile's surface points, gathers the changing lights that reach it from its pixels' cluster lists (lane D's
-// lt2_lights_at: the distinct lists merged, each light culled by its range against the box, a light in two lists
-// kept once), orders them by their light at the box and keeps at most LT2_TILE_MOST in the tile's record. Then the
-// tile is written here where nothing is to be traced (no surface; no sun and no light; the HALO_LT2_VIEW=lights view,
-// its count as a heat colour) or put in the suns' list or the lights' list, which the indirect dispatches of
-// lt2_direct_sun.comp and lt2_direct.comp launch.
+// lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): a work group a 16 x 16 tile of the frame. It sorts the tile
+// into a kernel's list: the lights' (lt2_direct.comp) where any of its pixels' own cell lists a changing light (lane
+// D's lt2_lights_at: the pixels read their own lists there, never the tile's), else the suns' (lt2_direct_sun.comp)
+// where the frame has a sun, else none: the tile written here (no surface; no sun and no light; the
+// HALO_LT2_VIEW=lights view). For that view it also gathers the tile's lights (its pixels' lists merged, each light
+// culled by its range against the box of the tile's surface points, a light in two lists kept once, at most
+// LT2_TILE_MOST) and writes their count as a heat colour.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 tiles; uvec4 lists;
@@ -21,7 +21,9 @@ layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
 
 // the box's corners as ordered words (a float's order kept by its unsigned word)
 shared uint box_low[3], box_high[3];
-shared uint present_any;
+// whether any pixel's own cell lists a changing light (the lights' list's test: what a pixel gets is its own cell's,
+// lt2_direct.comp)
+shared uint present_any, lights_any;
 // the distinct cluster lists (their first, LT2_RANGE_EMPTY an empty slot; their count) and whether a pixel's list found
 // no slot
 shared uint range_first[LT2_TILE_RANGES], range_count[LT2_TILE_RANGES];
@@ -79,6 +81,7 @@ void main()
     if (local == 0u)
     {
         present_any = 0u;
+        lights_any = 0u;
         candidate_count = 0u;
         kept_count = 0u;
     }
@@ -100,6 +103,7 @@ void main()
         own_range = lt2_lights_at(r.p);
         if (own_range.y > 0u)
         {
+            atomicOr(lights_any, 1u);
             own_overflow = true;
             for (uint k = 0u; k < LT2_TILE_RANGES; k++)
             {
@@ -122,6 +126,7 @@ void main()
         {
             imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
             imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
         }
         return;
     }
@@ -182,6 +187,7 @@ void main()
             vec3 heat = lt2_heat(kept_count) * (edge ? 0.6 : 1.0);
             imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(heat, 1.0));
             imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
         }
         return;
     }
@@ -190,16 +196,17 @@ void main()
     {
         // (the record: its lights, the total before the cap in the high half)
         WORDS[record] = lights | (min(kept_count, 0xffffu) << 16);
-        if (lights > 0u)
+        if (lights_any != 0u)
             WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
         else if (suns)
             WORDS[own.lists.x + atomicAdd(WORDS[LT2_DIRECT_SUN_DISPATCH], 1u)] = tile;
     }
     // (nothing to trace: no light, and the still lamps' highlight alone)
-    if (lights == 0u && !suns && inside)
+    if (lights_any == 0u && !suns && inside)
     {
         vec3 shine = present ? lt2_still_shine_only(pixel, r) : vec3(0.0);
         imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(lt2_direct_debug_shine() ? shine : vec3(0.0), 1.0));
-        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(shine, 1.0));
     }
 }

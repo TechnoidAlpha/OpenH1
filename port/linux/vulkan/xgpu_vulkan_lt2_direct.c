@@ -16,8 +16,9 @@ kernels a frame:
                        light's highlight (LT2_IMAGE_SHINE, its GGX lobe at
                        the pixel's roughness, by the same ray's visibility)
 
-Every kernel adds the still lamps' highlight to LT2_IMAGE_SHINE where the
-bake holds lamps' light (lane C's still image and still direction: a lobe
+Every kernel writes the still lamps' highlight, apart from LT2_IMAGE_SHINE
+in the lane's slot LT2_IMAGE_OWN_DIRECT + 1 (the final scales it by the
+movers' a), where the bake holds lamps' light (lane C's still image and still direction: a lobe
 toward their dominant direction, no ray); lane H's reflections bring back
 the rest of the still light.
 
@@ -74,7 +75,15 @@ static struct
 	read yet; LT2_DIRECT_DEBUG_*) */
 	struct xgpu_vulkan_image *shine;
 	int debug;
-} lt2_direct = { NULL, NULL, 0, -1, 0, NULL, NULL, -1 };
+	/* the still lamps' highlight apart (LT2_DIRECT_IMAGE_STILL_SHINE) */
+	struct xgpu_vulkan_image *still_shine;
+} lt2_direct = { NULL, NULL, 0, -1, 0, NULL, NULL, -1, NULL };
+
+/* the lane's own slot of the still lamps' highlight (lt/lt2_direct.glsl's
+LT2_IMAGE_DIRECT_STILL_SHINE): RGBA16F at the lighting's size, in
+LT2_IMAGE_SHINE's units, kept apart from it so that the final takes the
+objects' shadows on the still light (the movers' a) off it */
+#define LT2_DIRECT_IMAGE_STILL_SHINE (LT2_IMAGE_OWN_DIRECT + 1)
 
 /* HALO_LT2_DIRECT_DEBUG (lt/lt2_direct.glsl's LT2_DIRECT_DEBUG_*): "shine"
 the changing lights' highlight shown in the direct image's rgb (seen with
@@ -161,7 +170,7 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_direct_own own;
 	uint32_t groups[3], across, down, tiles;
-	int written[3];
+	int written[4];
 
 	frame->direct = NULL;
 	across = ((uint32_t)(frame->rectangle[2] - frame->rectangle[0]) + LT2_DIRECT_TILE - 1u) / LT2_DIRECT_TILE;
@@ -171,10 +180,13 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 		frame->height);
 	lt2_direct.shine = xgpu_vulkan_lt2_image(lt2_direct.shine, XGPU_VULKAN_FORMAT_RGBA16F, frame->width,
 		frame->height);
-	if (!lt2_direct.image || !lt2_direct.shine || !tiles || !lt2_direct_room(tiles))
+	lt2_direct.still_shine = xgpu_vulkan_lt2_image(lt2_direct.still_shine, XGPU_VULKAN_FORMAT_RGBA16F, frame->width,
+		frame->height);
+	if (!lt2_direct.image || !lt2_direct.shine || !lt2_direct.still_shine || !tiles || !lt2_direct_room(tiles))
 		return;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_DIRECT, lt2_direct.image);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SHINE, lt2_direct.shine);
+	xgpu_vulkan_lt2_set_image(frame, LT2_DIRECT_IMAGE_STILL_SHINE, lt2_direct.still_shine);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_DIRECT, lt2_direct.buffer);
 
 	memset(&own, 0, sizeof(own));
@@ -194,27 +206,30 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 	groups[2] = 1;
 	written[0] = LT2_IMAGE_DIRECT;
 	written[1] = LT2_IMAGE_SHINE;
-	written[2] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT);
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_tiles.comp", groups, &own, sizeof(own), written, 3))
+	written[2] = LT2_DIRECT_IMAGE_STILL_SHINE;
+	written[3] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT);
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_tiles.comp", groups, &own, sizeof(own), written, 4))
 	{
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_DIRECT, NULL);
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SHINE, NULL);
+		xgpu_vulkan_lt2_set_image(frame, LT2_DIRECT_IMAGE_STILL_SHINE, NULL);
 		return;
 	}
 	/* (the heat map's view is the tiles kernel's alone: it fills no list) */
 	if (xgpu_vulkan_lt2_view() != LT2_VIEW_LIGHTS)
 	{
 		int ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun.comp", LT2_BUFFER_OWN_DIRECT, 0, &own,
-			sizeof(own), written, 2);
+			sizeof(own), written, 3);
 
 		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct.comp", LT2_BUFFER_OWN_DIRECT, 16u, &own,
-			sizeof(own), written, 2) && ok;
+			sizeof(own), written, 3) && ok;
 		/* (a kernel not made yet leaves its tiles unwritten: the image not
 		read this frame) */
 		if (!ok)
 		{
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_DIRECT, NULL);
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SHINE, NULL);
+			xgpu_vulkan_lt2_set_image(frame, LT2_DIRECT_IMAGE_STILL_SHINE, NULL);
 			return;
 		}
 	}
