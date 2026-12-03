@@ -7,9 +7,9 @@
 // lt2_common.glsl.
 //
 // The effects are the game's effect draws of the frame before (xgpu_vulkan_lt2_effects.c: one frame late, in the
-// world, so the camera's move between the frames does not matter), each quad of them a procedural box in their own
-// structure (set 0 binding 8, instance mask LT2_EFFECTS_MASK; the scene stands in where there are none, and has
-// nothing of that mask). A quad as the game made it faces the eye it was drawn for; met by another ray it turns as the
+// world, so the camera's move between the frames does not matter), their quads in runs of LT2_EFFECTS_CLUSTER near
+// one another, each run a procedural box in their own structure (set 0 binding 8, instance mask LT2_EFFECTS_MASK; the
+// scene stands in where there are none, and has nothing of that mask). A quad as the game made it faces the eye it was drawn for; met by another ray it turns as the
 // line of sight to its middle turns (xgpu_stream.h's XGPU_LT_EFFECT_FACING: a camera-facing sprite, turned whole;
 // _AXIAL: a ribbon or a sprite locked to its direction, turned about that axis; _FIXED: one whose orientation is its
 // own), so a ray from the eye meets each exactly where the game drew it, and a reflection's ray meets it as a viewer
@@ -55,8 +55,16 @@
 #define LT2_EFFECTS_TILE 128.0
 #define LT2_EFFECTS_ACROSS 16u
 #define LT2_EFFECTS_ATLAS 2048.0
+// the quads a box of the structure holds (a run of them in the order of their middles' Morton codes, so near one
+// another: xgpu_vulkan_lt2_effects.c)
+#define LT2_EFFECTS_CLUSTER 8u
 // the layers composited in order
 #define LT2_EFFECTS_KEPT 4
+// a layer that lets through less than this hides what is behind it
+#define LT2_EFFECTS_OPAQUE 0.02
+
+// each quad's sphere (xyz its middle, w the square of the radius that holds it however it turns)
+#define LT2_EFFECTS_SPHERES lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 1].words
 
 uint lt2_effects_word(uint quad, uint k)
 {
@@ -69,10 +77,7 @@ vec3 lt2_effects_vector(uint quad, uint k)
         lt2_effects_word(quad, k + 2u)));
 }
 
-// the lane's row: x the count (and LT2_EFFECTS_INSTANCED: each quad an instance of a unit box, its index the
-// instance's own), yzw the eye the effects were drawn for
-#define LT2_EFFECTS_COUNT 0x3FFFFFFFu
-#define LT2_EFFECTS_INSTANCED 0x80000000u
+// the lane's row: x the quads, yzw the eye they were drawn for
 vec3 lt2_effects_eye()
 {
     return uintBitsToFloat(pass.lane[LT2_LANE_EFFECTS].yzw);
@@ -123,17 +128,6 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
     vec3 across = lt2_effects_vector(quad, 8u);
     float taper = uintBitsToFloat(lt2_effects_word(quad, 7u));
     uint kind = flags & 3u;
-
-    // (first the sphere about its middle that holds it however it turns: most of the boxes' candidates miss it)
-    {
-        float wide = 1.0 + abs(taper), a2 = dot(along, along), b2 = dot(across, across) * wide * wide;
-        float radius2 = a2 + b2 + 2.0 * abs(dot(along, across)) * wide;
-        vec3 to = middle - origin;
-        float closest = dot(to, direction);
-        float radius = sqrt(radius2);
-        if (dot(to, to) - closest * closest > radius2 || closest + radius < t_min || closest - radius > t_max)
-            return false;
-    }
 
     // (turned toward this ray's origin as the game turned it toward its eye)
     vec3 eye_sight = middle - lt2_effects_eye(), ray_sight = middle - origin;
@@ -227,9 +221,9 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
 
 vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
 {
-    if ((pass.lane[LT2_LANE_EFFECTS].x & LT2_EFFECTS_COUNT) == 0u || !(distance > 0.0))
+    uint count = pass.lane[LT2_LANE_EFFECTS].x;
+    if (count == 0u || !(distance > 0.0))
         return vec4(0.0, 0.0, 0.0, 1.0);
-    bool instanced = (pass.lane[LT2_LANE_EFFECTS].x & LT2_EFFECTS_INSTANCED) != 0u;
 
     // the nearest layers in order (t; the layer's rgb and a as halves, a past 2 a lit one's), empty at an infinite t
     float kept_t[LT2_EFFECTS_KEPT];
@@ -244,51 +238,75 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
     vec3 rest_light = vec3(0.0), rest_lit = vec3(0.0);
     float rest_through = 1.0, rest_absorbed = 0.0, rest_lit_t = 1.0e30;
 
+    // (an all but opaque layer ends the walk there: the query's candidates past it culled, its own met)
+    float limit = distance;
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, effects, gl_RayFlagsNoneEXT, LT2_EFFECTS_MASK, origin, 0.0, direction,
         distance))
     {
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionAABBEXT)
             continue;
-        float t;
-        vec4 layer;
-        uint quad = uint(instanced ? rayQueryGetIntersectionInstanceCustomIndexEXT(q, false) :
-            rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
-        if ((pass.lane[LT2_LANE_EFFECTS].x & 0x40000000u) != 0u)
+        // (a box holds a cluster's quads)
+        uint first = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) * LT2_EFFECTS_CLUSTER;
+        uint last = min(first + LT2_EFFECTS_CLUSTER, count);
+        float opaque = limit;
+        // (the run's spheres read at once, the ray tested against each: the quads it may meet, a bit each)
+        uint near = 0u;
+        for (uint k = 0u; k < LT2_EFFECTS_CLUSTER; k++)
         {
-            rest_light += vec3(1.0e-6);
-            continue;
+            uint at = min(first + k, count - 1u) * 4u;
+            vec4 sphere = uintBitsToFloat(uvec4(LT2_EFFECTS_SPHERES[at], LT2_EFFECTS_SPHERES[at + 1u],
+                LT2_EFFECTS_SPHERES[at + 2u], LT2_EFFECTS_SPHERES[at + 3u]));
+            vec3 to = sphere.xyz - origin;
+            float closest = dot(to, direction), radius = sqrt(sphere.w);
+            if (first + k < last && dot(to, to) - closest * closest <= sphere.w && closest + radius >= 0.0 &&
+                closest - radius <= limit)
+                near |= 1u << k;
         }
-        if (!lt2_effects_hit(quad, origin, direction, 0.0, distance, t, layer))
-            continue;
-        // (into the kept ones in order, the farthest of them out; constant indices, so the arrays stay in registers)
-        uvec2 item = uvec2(packHalf2x16(layer.rg), packHalf2x16(layer.ba));
-        for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
+        while (near != 0u)
         {
-            if (t < kept_t[k])
+            uint quad = first + uint(findLSB(near));
+            near &= near - 1u;
+            float t;
+            vec4 layer;
+            if (!lt2_effects_hit(quad, origin, direction, 0.0, limit, t, layer))
+                continue;
+            if (layer.a < LT2_EFFECTS_OPAQUE || (layer.a > 1.5 && layer.a - 2.0 < LT2_EFFECTS_OPAQUE))
+                opaque = min(opaque, t);
+            // (into the kept ones in order, the farthest of them out; constant indices: the arrays stay in registers)
+            uvec2 item = uvec2(packHalf2x16(layer.rg), packHalf2x16(layer.ba));
+            for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
             {
-                float swap_t = kept_t[k];
-                uvec2 swap = kept[k];
-                kept_t[k] = t;
-                kept[k] = item;
-                t = swap_t;
-                item = swap;
+                if (t < kept_t[k])
+                {
+                    float swap_t = kept_t[k];
+                    uvec2 swap = kept[k];
+                    kept_t[k] = t;
+                    kept[k] = item;
+                    t = swap_t;
+                    item = swap;
+                }
+            }
+            if (t < 1.0e29)
+            {
+                vec2 rg = unpackHalf2x16(item.x), ba = unpackHalf2x16(item.y);
+                bool lit = ba.y > 1.5;
+                float through = clamp(lit ? ba.y - 2.0 : ba.y, 0.0, 1.0);
+                if (lit)
+                {
+                    rest_lit += vec3(rg, ba.x);
+                    rest_lit_t = min(rest_lit_t, t);
+                }
+                else
+                    rest_light += vec3(rg, ba.x);
+                rest_through *= through;
+                rest_absorbed += 1.0 - through;
             }
         }
-        if (t < 1.0e29)
+        if (opaque < limit)
         {
-            vec2 rg = unpackHalf2x16(item.x), ba = unpackHalf2x16(item.y);
-            bool lit = ba.y > 1.5;
-            float through = clamp(lit ? ba.y - 2.0 : ba.y, 0.0, 1.0);
-            if (lit)
-            {
-                rest_lit += vec3(rg, ba.x);
-                rest_lit_t = min(rest_lit_t, t);
-            }
-            else
-                rest_light += vec3(rg, ba.x);
-            rest_through *= through;
-            rest_absorbed += 1.0 - through;
+            rayQueryGenerateIntersectionEXT(q, opaque);
+            limit = opaque;
         }
     }
 
