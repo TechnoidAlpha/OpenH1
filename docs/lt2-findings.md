@@ -184,3 +184,9 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 - **Effects in reflections cost 0.32-0.37 ms** (0.12 the build, 0.19 the trace's candidate tests). Next: a per-ray cap of layers, or the effects' BLAS as one more instance of the scene's TLAS (one walk, one build fewer).
 - **The scene's TLAS build is 0.30 ms every frame**, and any AS build here has about 0.05-0.1 ms fixed; full barriers in outside work serialize early AS builds.
 - **run.sh's guard** `pgrep -f Applications/OpenH1/...` matched its own ssh command line; now `[A]pplications`.
+
+## Overnight checkpoint (round 5)
+
+- **Findings 10k and 10l withdrawn** (lane D): the world AO grid's centre is the eye, and the pre-pass's distance word is measured from it (xgpu_spirv.c's world_ao_inputs), which lt2's lt2_surface and the old pass rebuild every point from. Zeroing the grid under the ray-traced lighting (40fcaf385) put every point at the world origin's distance: lt2's picture about 3x darker, caught by the checkpoint, bisected and reverted (3b185ac71). The cells and shapes also have readers (world-AO draws that compute their own occlusion). Any change here must keep grid[0].xyz = the camera.
+- **The still objects**: the facts reach the backend with every list (counts match), but the live game classes 0 objects still on b30, against the tag survey's ~97%. Lane C to find the run-time difference in world_rt_source_still.
+- **The old pass's pictures need longer runs**: the light store's fill (about 28 s) outlasts a 45 s run before frame 300.
