@@ -9,8 +9,9 @@
 #define LT2_MOVERS_OCCLUSION_GLSL
 
 #define LT2_OCCLUSION_PI 3.14159265358979
-// (a box past this many half diagonals: its faces as patches at their centres)
-#define LT2_OCCLUSION_FAR 6.0
+// (a box past this many half diagonals: its faces as patches at their centres. The reference's 6 keeps it within
+// 0.15/255 of the exact form; lt2's 2.5, for its budget, within about 2/255)
+#define LT2_OCCLUSION_FAR 2.5
 
 // a sphere's (Lagarde and de Rousiers' form, as Quilez gives it, with the horizon's clipping)
 float lt2_sphere_occlusion(vec3 centre, float radius, vec3 p, vec3 n)
