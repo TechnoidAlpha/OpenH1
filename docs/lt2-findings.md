@@ -199,3 +199,15 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 - **Fixed after the sweep**: indoor maps never baked (the sky map never whole; lane C: a 4 s bound, then a skyless bake with its own cache key); a first visit's reflections overbright (lane H's reflection scales measured in the frame a bake became whole, before the GPU saw it; lane C: the bake's ready and serial latched per frame); barriers recorded on submitted command buffers (lane G's movers upload, lane B's lt2 section close: an upload may submit); the micromaps' triangle arrays aligned to 256 (lane B). Validation on bloodgulch now shows only OpEntryPoint-08743 and vkCmdDraw-None-09600, both older.
 - **AMD round** (8060S, RADV): the per-tile direct-light split reached 128 VGPRs and 8 waves but was not faster (about 1.6 ms before, 1.7 after), so it was undone (cbcc7a621); the RADV-only register cuts stay (lt2_direct 208 to 176 VGPRs, a third fewer instructions). More waves did not hide the ray latency: AMD's direct cost is likely RADV's shader-code BVH walk, so fewer or shorter rays (the fill's 2 rays, the suns' 4096-unit reach) are the next levers, both picture-affecting. tools/radv_stats.py gives RADV's VGPRs, waves and spills offline on any Linux box with Mesa's drm-shim (~/radv on the 5900x).
 - **The upsample is bound by its output, not its arithmetic, on the 4090**: halving its instructions (lane B, 1299b7172: 4231 to 2114 on RADV, 96 to 64 VGPRs) left it at 0.65 ms at native 4K scale 2. It writes the light image, RGBA32F at twice the output's width: about 265 MB a frame at 4K. A narrower light image (RGBA16F, half the bytes) is the lever, but the image is the compose's and Halo's shaders' contract, and lane H's packed highlight uses the left half's 32-bit alpha. Weigh together, with the compose.
+
+## Option B: no light image at the output's resolution (2026-12-03, 08c7fa201)
+
+The compose reads lt2's light at the lighting's resolution and upsamples it at its own pixels
+(lt/lt2_light_read.glsl); lt2_scale_up and the 2W x H RGBA32F image at the output's resolution are gone.
+- Picture, the replay service at frame 600 of b30 held (exact: the new build twice identical): scale 1 bit for bit
+  the old build's; scale 2 within 2 of 255 on 0.85% of the pixels (the upsample's half-float tile gone).
+- 4090, 4K, b30 demo (75 s, interleaved): scale 2 p50 9.16 / 9.25 -> 8.88 / 8.88 ms, mean 9.41 -> 9.05; scale 1
+  5.86 -> 5.83 (none expected); the old pass 17.67 -> 17.66 and classic 4.08 -> 4.09, unchanged.
+- Radeon 8060S, 1440p, one 60 s run: p50 17.22 -> 16.91, mean 17.32 -> 17.09 (p90 18.57 -> 19.03, one run).
+  Kernels: scale_up's 1.51 ms gone, the compose's 1.36 -> 1.72 ms (it does the upsample's walk now). The frame
+  gains about a quarter of the kernel sum: scale_up overlapped other work.
