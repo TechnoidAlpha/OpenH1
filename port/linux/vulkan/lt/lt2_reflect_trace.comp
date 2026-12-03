@@ -93,11 +93,13 @@ void main()
     }
     if (any(isnan(radiance)) || any(isinf(radiance)))
         radiance = vec3(0.0);
-    if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_RAW || pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_HITS)
+    uint debug = pass.lane[LT2_LANE_REFLECT].w;
+    if (debug >= LT2_REFLECT_DEBUG_RAW && debug <= LT2_REFLECT_DEBUG_ALBEDO)
     {
-        vec3 specular = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
-        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(pass.lane[LT2_LANE_REFLECT].w ==
-            LT2_REFLECT_DEBUG_RAW ? radiance : lt2_reflect_kind, specular));
+        vec3 shown = debug == LT2_REFLECT_DEBUG_RAW ? radiance : debug == LT2_REFLECT_DEBUG_HITS ? lt2_reflect_kind :
+            lt2_reflect_seen[debug - LT2_REFLECT_DEBUG_DISTANCE];
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(shown,
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
         return;
     }
     imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(radiance, vec3(0.0)), 1.0));

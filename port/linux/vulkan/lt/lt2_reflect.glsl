@@ -40,8 +40,12 @@
 #define LT2_REFLECT_DEBUG_SELECT 1u
 #define LT2_REFLECT_DEBUG_RAW 2u
 #define LT2_REFLECT_DEBUG_HITS 3u
-// (DEBUG_HITS: the kind lt2_reflect_ray met)
-vec3 lt2_reflect_kind = vec3(0.0);
+// (and the hit's distance, a grey of t / 32 (red past 32 units); its light E / pi; its albedo)
+#define LT2_REFLECT_DEBUG_DISTANCE 4u
+#define LT2_REFLECT_DEBUG_LIGHT 5u
+#define LT2_REFLECT_DEBUG_ALBEDO 6u
+// (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
+vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
 
 // a debug colour as the compose shows it through the specular albedo
 vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
@@ -381,6 +385,9 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     // (the bake's answer has the suns in it, from its visibilities, with no ray; elsewhere one shadow ray a sun)
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide);
+    lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
+    lt2_reflect_seen[1] = e;
+    lt2_reflect_seen[2] = albedo;
     vec3 radiance = (emission + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
