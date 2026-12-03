@@ -27,7 +27,7 @@ struct Lt2ReflectPixel
 // held still finds, so its material, and with it its reflection's scale and roughness, came and went with the
 // camera's motion (the pistol dark while still, bright while moving). The weapon's reflection takes the level's scale
 // and a mirror's roughness (an ORM map's from the guides as ever), the same every frame
-Lt2Vis lt2_reflect_seen(Lt2ReflectPixel r)
+Lt2Vis lt2_reflect_vis(Lt2ReflectPixel r)
 {
     Lt2Vis v = r.seen;
     if (lt2_first_person(r.owner))
@@ -47,7 +47,7 @@ vec3 lt2_reflect_normal(Lt2ReflectPixel r, out vec3 v)
 // the next pixels (specular antialiasing, Kaplanyan et al.), that at most 0.5
 float lt2_reflect_alpha2(Lt2ReflectPixel r, vec3 normal)
 {
-    float roughness = lt2_reflect_roughness(r.guide, lt2_reflect_seen(r));
+    float roughness = lt2_reflect_roughness(r.guide, lt2_reflect_vis(r));
     float alpha2 = roughness * roughness * roughness * roughness;
     vec3 dx = dot(r.nx, r.nx) > 0.5 ? r.nx - normal : vec3(0.0), dy = dot(r.ny, r.ny) > 0.5 ? r.ny - normal : vec3(0.0);
     return alpha2 + min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
@@ -81,7 +81,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is its specular
     // passes', not the cube map's)
     // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
-    Lt2Vis seen = lt2_reflect_seen(r);
+    Lt2Vis seen = lt2_reflect_vis(r);
     uint material = seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(seen.mesh, seen.triangle);
     float derived = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
     scale = seen.kind == LT2_VIS_KIND_NONE ? derived : lt2_material_reflection_scale(material, derived);
