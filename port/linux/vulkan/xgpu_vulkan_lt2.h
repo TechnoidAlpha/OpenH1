@@ -497,5 +497,9 @@ lane's own light (RGBA16F, the layer's size: rgb the radiance, a 1 where the
 ray met the scene or a sky not black), returned; NULL where it cannot be */
 int xgpu_vulkan_lt2_reflect_glass_ready(void);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+/* water: the same layer, one reflection ray a block of the lighting's pixel's
+side, the block's ripples' spread as the lobe, no reflection scale (its cube
+map is the game's sky as it is) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
 
 #endif

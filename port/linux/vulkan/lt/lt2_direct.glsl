@@ -480,6 +480,43 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
     return clamp(sqrt(alpha2), 1.0e-2, 1.0);
 }
 
+// the still lamps' highlight at the pixel (classic's specular lightmap pass's counterpart for the lamps), in the
+// shine's units: the still lamps' E / pi at the pixel (the still image's light by the lamps' share of it, lane C's
+// still direction's w: its colour the still light's) x the lobe toward their dominant direction (the still direction's
+// xyz: the directional lightmap's, as classic's specular lightmap takes its highlight from the lightmap's incident
+// direction). No ray: the bake's shadows are the lamps'. Only the lamps: the rest of the still light (the gather: the
+// sky and every bounce) is the environment lane H's reflection rays bring back (their hits lit from the same bake,
+// their misses the sky map), so a lobe of it here would count it twice; a still lamp is a point no reflection ray
+// meets. 0 where the bake holds no lamp's light at the pixel (lane G: outdoors the direction is about 0, there being
+// no lamps)
+bool lt2_still_lamps_at(ivec2 pixel, out vec3 lamps, out vec3 d)
+{
+    vec4 direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
+    vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel);
+    lamps = still.rgb * clamp(direction.w, 0.0, 1.0);
+    d = direction.xyz;
+    return still.a > 0.0 && direction.w > 0.0 && dot(d, d) > 0.25 && lt2_luminance(lamps) > 0.0;
+}
+
+vec3 lt2_still_shine(vec3 lamps, vec3 d, vec3 n, vec3 normal, vec3 v, float alpha)
+{
+    d = normalize(d);
+    if (!(alpha > 0.0) || dot(n, d) <= 0.0 || dot(normal, d) <= 0.0)
+        return vec3(0.0);
+    return lamps * lt2_shine_lobe(normal, v, d, alpha);
+}
+
+// the still lamps' highlight alone (the kernels with no changing light: their alpha found only where there are lamps)
+vec3 lt2_still_shine_only(ivec2 pixel, Lt2Receiver r)
+{
+    vec3 lamps, d, normal, v;
+    if (!lt2_still_lamps_at(pixel, lamps, d))
+        return vec3(0.0);
+    float alpha = lt2_shine_alpha(pixel, r, normal, v);
+    vec3 shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
+    return any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
+}
+
 // the lane's row's y: HALO_LT2_DIRECT_DEBUG (xgpu_vulkan_lt2_direct.c's LT2_DIRECT_DEBUG_*): 1 the shine shown in the
 // direct image's rgb
 #define LT2_DIRECT_DEBUG_SHINE 1u
