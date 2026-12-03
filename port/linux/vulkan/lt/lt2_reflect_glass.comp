@@ -1,0 +1,41 @@
+// LT2_REFLECT_GLASS.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2.h, docs/lt2.md): forward glass's own reflection (Halo's glass, the level's water, a
+// model's blended pass: xgpu_vulkan_stream.c's glass_draw), traced just before each such draw, after lt2's frame,
+// with the frame's slots and uniforms (xgpu_vulkan_lt2_reflect_glass). The glass's layer (LT2_REFLECT_GLASS_LAYER,
+// RGBA32Uint, xgpu_spirv.c's glass layer words: xyz its world point's float bits, all 0 no glass; w the very vector
+// Halo looks its reflection's cube map up by, octahedral: its bump map's ripples in it) gives one mirror ray a pixel
+// (roughness 0: shader_transparent_glass has no highlight), the same every frame, its hit lit as the opaque
+// reflections' are (lt2_reflect_ray). Into LT2_REFLECT_GLASS_LIGHT (RGBA16F, the layer's size): rgb the radiance, a 1
+// where the ray met the scene or a sky that is not black, 0 not (the glass's reflection stage reads it in its cube
+// map's texel's place: xgpu_spirv.c's lt_reflection_texel; Halo's mask, tint and Fresnel after it).
+// own: the layer's rectangle (its window's corners, which may be another size than lt2's frame: the window's, where
+// lt2 lights a reduced one) and its width in pixels for the rays' cone.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rectangle;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
+    if (any(greaterThanEqual(pixel, own.rectangle.zw)))
+        return;
+    uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], pixel, 0);
+    if (words.x == 0u && words.y == 0u && words.z == 0u)
+    {
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(0.0));
+        return;
+    }
+    vec3 p = uintBitsToFloat(words.xyz), l = lt2_unfold(unpackSnorm2x16(words.w));
+    float width = float(own.rectangle.z - own.rectangle.x);
+    float wide = lt2_pixel_angle(width) * length(p - pass.camera[0].xyz);
+    // (the ray off the glass along itself: the glass is not in the scene, what is behind it is)
+    float met;
+    vec3 radiance = lt2_reflect_ray(p + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
+        vec2(wide, lt2_pixel_angle(width)), (pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_SUN_AT_HIT) != 0u, met);
+    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)), met));
+}

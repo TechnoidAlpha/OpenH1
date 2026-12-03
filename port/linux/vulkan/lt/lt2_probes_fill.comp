@@ -1,0 +1,318 @@
+// LT2_PROBES_FILL.COMP
+//
+// lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the probe grid filled, a frame's list of probes at a time
+// (xgpu_vulkan_lt2_movers.c: the camera's neighbourhood first, a few thousand a frame, until the grid is whole; then
+// only what moves into the grid or what the bake changes). A work group a probe, a ray a thread: 64 rays over the
+// sphere (a spherical Fibonacci set, turned by a rotation the probe's cell alone decides: the same rays whenever it is
+// filled, no noise between frames, no pattern shared between neighbours). A ray that meets the structure's front
+// takes its light from the bake (lt2_still.glsl's lt2_still_at) and the suns' direct light there (a shadow ray each:
+// the bake leaves the suns' own direct light to the direct lane), times its diffuse albedo, plus its own light; one
+// that leaves the scene, the sky's (the sky map). The still lights' direct light at the probe (lane D's still lights,
+// a shadow ray each within their reach) is added as light from their direction. The probe's texels and its stamp:
+// lt2_probes.glsl.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// x the list's count, y the generation
+#define LT2_OWN uvec4 fill;
+#include "lt2_common.glsl"
+
+vec3 unfold(vec2 e)
+{
+    return lt2_unfold(e);
+}
+
+// (lt/e1.frag's cone_footprint, which lt/material.glsl's hits read: a ray cone's footprint on a triangle)
+void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+{
+    dx = dy = vec2(0.0);
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane), facing = dot(d, plane);
+    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+        return;
+    float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
+    vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
+    vec2 duv[2];
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 v = across[k] * wide;
+        v -= d * (dot(v, plane) / facing);
+        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
+        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+    }
+    dx = duv[0];
+    dy = duv[1];
+}
+
+#include "material.glsl"
+#include "sky.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_still.glsl"
+#include "lt2_probes.glsl"
+
+layout(local_size_x = 64) in;
+
+#define RAYS 64
+#define PI 3.14159265358979
+// (lt/e1.frag's: the structure's instances)
+#define RT_MASK_STRUCTURE 0x01u
+#define FAR 4000.0
+// a thread's sums: the harmonics (4 x rgb), each side's weight, weighted distance and its square (6 x 3), back faces
+#define SUM_DEPTH 12
+#define SUM_BACK 30
+#define SUMS 31
+
+shared float sums[SUMS][RAYS];
+shared float totals[SUMS];
+
+// nothing of the structure between o and tmax along d (an alpha-tested or see-through triangle lets it by)
+bool lt2_probes_open(vec3 o, vec3 d, float tmax)
+{
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE, o, 0.0, d,
+        tmax))
+    {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// the sky map (lt/sky.glsl's sky_radiance and sky_light_on, from lt2's slot)
+vec3 lt2_probes_sky(vec3 d)
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE ||
+        !(texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE, SKY_SH_ROW), 0).a > 0.0))
+        return vec3(0.0);
+    vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = q - vec2(i);
+    ivec2 top = ivec2(SKY_SIZE - 1);
+    vec3 a = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i, ivec2(0), top), 0).rgb;
+    vec3 b = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 0), ivec2(0), top), 0).rgb;
+    vec3 c = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(0, 1), ivec2(0), top), 0).rgb;
+    vec3 e = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 1), ivec2(0), top), 0).rgb;
+    return mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
+}
+
+// the ray's direction: the i-th of a spherical Fibonacci set, turned by the probe's rotation
+vec3 lt2_probes_direction(uint i, mat3 turn)
+{
+    float z = 1.0 - (2.0 * float(i) + 1.0) / float(RAYS);
+    float r = sqrt(max(1.0 - z * z, 0.0)), phi = float(i) * 2.39996322972865;
+    return turn * vec3(r * cos(phi), r * sin(phi), z);
+}
+
+// a rotation from three numbers in [0, 1) (Arvo, "Fast Random Rotation Matrices", Graphics Gems III, 1992)
+mat3 lt2_probes_turn(vec3 u)
+{
+    float theta = 2.0 * PI * u.x, phi = 2.0 * PI * u.y, z = u.z;
+    mat3 about_z = mat3(cos(theta), sin(theta), 0.0, -sin(theta), cos(theta), 0.0, 0.0, 0.0, 1.0);
+    vec3 v = vec3(cos(phi) * sqrt(z), sin(phi) * sqrt(z), sqrt(1.0 - z));
+    return (2.0 * outerProduct(v, v) - mat3(1.0)) * about_z;
+}
+
+// the light a ray brings back from its committed hit (the structure's), back where it met a back face
+vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, out bool back)
+{
+    back = false;
+    Committed c = hit_committed(q);
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(c, material, st, uv, position, tbn))
+        return vec3(0.0);
+    vec3 n = tbn[2];
+    if (dot(n, d) > 0.0)
+    {
+        back = true;
+        return vec3(0.0);
+    }
+    // (the ray's cone: the solid angle a ray of the probe's stands for, lt/material.glsl's)
+    vec2 dx, dy;
+    cone_footprint(d, cone_spread(4.0 * PI / float(RAYS)) * t, position[1] - position[0], position[2] - position[0], uv,
+        dx, dy);
+    Material m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
+    vec3 shaded = m.known && dot(m.normal, m.normal) > 0.5 ? m.normal : n;
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
+    uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
+    vec3 bary = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics.x, c.barycentrics.y);
+    vec3 e;
+    if (!lt2_still_at(mesh, triangle, bary, n, shaded, e))
+        e = vec3(0.0);
+    vec3 at = position[0] * bary.x + position[1] * bary.y + position[2] * bary.z + n * 0.01;
+    for (int k = 0; k < lt2_sun_count(); k++)
+    {
+        Lt2Light sun = lt2_sun(k);
+        vec3 toward = normalize(sun.position.xyz);
+        float facing = dot(shaded, toward);
+        if (facing > 0.0 && dot(n, toward) > 0.0 && lt2_probes_open(at, toward, FAR))
+            e += sun.colour.rgb * (facing / PI);
+    }
+    vec3 albedo = m.known ? m.diffuse : vec3(0.3);
+    return albedo * e + (m.known ? m.emission : vec3(0.0));
+}
+
+// a still light's irradiance at a surface facing it at the probe (E, not over pi); 0 past its reach. Its record as
+// lt2_lights.glsl's Lt2Light: colour the intensity, a smooth window to 0 at the radius, a spot's or panel's cone
+Lt2Light lt2_probes_still_light(uint index)
+{
+    uint at = LT2_PROBES_LIGHTS_AT + index * 16u;
+    vec4 v[4];
+    for (int k = 0; k < 4; k++)
+        v[k] = uintBitsToFloat(uvec4(lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u],
+            lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u + 1u],
+            lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u + 2u],
+            lt2_buffers[LT2_PROBES_STATE].words[at + uint(k) * 4u + 3u]));
+    return Lt2Light(v[0], v[1], v[2], v[3]);
+}
+
+vec3 lt2_probes_light_irradiance(Lt2Light light, vec3 probe, out vec3 toward, out float distance)
+{
+    toward = vec3(0.0, 0.0, 1.0);
+    distance = 0.0;
+    float radius = light.position.w;
+    if (!(radius > 0.0) || int(light.axis.w) == LT2_LIGHT_SUN)
+        return vec3(0.0);
+    vec3 to = light.position.xyz - probe;
+    distance = length(to);
+    if (!(distance < radius) || distance < 1.0e-4)
+        return vec3(0.0);
+    toward = to / distance;
+    float x = distance / radius, window = 1.0 - x * x * x * x;
+    float falloff = window * window / max(distance * distance, 0.01);
+    if (light.colour.w > -1.0 && dot(light.axis.xyz, light.axis.xyz) > 0.0)
+    {
+        float along = dot(-toward, normalize(light.axis.xyz));
+        falloff *= smoothstep(light.colour.w, mix(light.colour.w, 1.0, 0.1), along);
+    }
+    return max(light.colour.rgb, vec3(0.0)) * falloff;
+}
+
+void main()
+{
+    uint item = gl_WorkGroupID.x, i = gl_LocalInvocationIndex;
+    if (item >= own.fill.x)
+        return;
+    uint entry = lt2_buffers[LT2_PROBES_STATE].words[LT2_PROBES_FILL_AT + item];
+    int cascade = int(entry >> LT2_PROBES_ENTRY_CASCADE_SHIFT);
+    uint slot = entry & ((1u << LT2_PROBES_ENTRY_CASCADE_SHIFT) - 1u);
+    if (cascade >= LT2_PROBES_CASCADES || slot >= LT2_PROBES_PER_CASCADE)
+        return;
+    float s = lt2_probes_spacing(cascade);
+    ivec3 cell = lt2_probes_cell(cascade, slot);
+    vec3 probe = lt2_probes_place(cell, s);
+    uvec4 h = pcg4d(uvec4(uvec3(cell), 0x50524f42u + uint(cascade)));
+    mat3 turn = lt2_probes_turn(vec3(h.xyz >> 8) / 16777216.0);
+
+    float local[SUMS];
+    for (int k = 0; k < SUMS; k++)
+        local[k] = 0.0;
+
+    // the thread's ray
+    vec3 d = lt2_probes_direction(i, turn);
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, RT_MASK_STRUCTURE, probe, 0.0, d, FAR))
+    {
+    }
+    vec3 light;
+    float t = FAR;
+    bool back = false, hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    if (hit)
+    {
+        t = rayQueryGetIntersectionTEXT(q, true);
+        light = lt2_probes_hit(q, d, t, back);
+    }
+    else
+        light = lt2_probes_sky(d);
+    light = max(light, vec3(0.0));
+    float share = 4.0 * PI / float(RAYS);
+    vec3 basis = LT2_PROBES_Y1 * d;
+    for (int k = 0; k < 3; k++)
+    {
+        local[k] = light[k] * LT2_PROBES_Y0 * share;
+        local[3 + k] = light[k] * basis.x * share;
+        local[6 + k] = light[k] * basis.y * share;
+        local[9 + k] = light[k] * basis.z * share;
+    }
+    // (its free distance in cells, toward each side it faces; a back face's shortened, so the probe's view ends
+    // before it)
+    float free = min(t / s, LT2_PROBES_DEPTH_CELLS) * (back ? 0.2 : 1.0);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        float plus = max(d[axis], 0.0), minus = max(-d[axis], 0.0);
+        plus *= plus;
+        minus *= minus;
+        int at = SUM_DEPTH + axis * 6;
+        local[at] = plus;
+        local[at + 1] = plus * free;
+        local[at + 2] = plus * free * free;
+        local[at + 3] = minus;
+        local[at + 4] = minus * free;
+        local[at + 5] = minus * free * free;
+    }
+    local[SUM_BACK] = back ? 1.0 : 0.0;
+
+    // the still lights' direct light at the probe, the lights shared out among the threads
+    uint lights = min(lt2_buffers[LT2_PROBES_STATE].words[LT2_PROBES_LIGHT_COUNT_WORD], 1024u);
+    for (uint k = i; k < lights; k += uint(RAYS))
+    {
+        vec3 toward;
+        float distance;
+        vec3 e = lt2_probes_light_irradiance(lt2_probes_still_light(k), probe, toward, distance);
+        if (!(max(e.r, max(e.g, e.b)) > 1.0e-5) || !lt2_probes_open(probe, toward, max(distance - 0.01, 0.0)))
+            continue;
+        // (light from one direction: its harmonics are its irradiance times the basis there)
+        vec3 lb = LT2_PROBES_Y1 * toward;
+        for (int c = 0; c < 3; c++)
+        {
+            local[c] += e[c] * LT2_PROBES_Y0;
+            local[3 + c] += e[c] * lb.x;
+            local[6 + c] += e[c] * lb.y;
+            local[9 + c] += e[c] * lb.z;
+        }
+    }
+
+    for (int k = 0; k < SUMS; k++)
+        sums[k][i] = local[k];
+    barrier();
+    if (i < uint(SUMS))
+    {
+        float total = 0.0;
+        for (int k = 0; k < RAYS; k++)
+            total += sums[i][k];
+        totals[i] = total;
+    }
+    barrier();
+
+    if (i < 7u)
+    {
+        vec4 texel;
+        if (i == 0u)
+        {
+            float backs = totals[SUM_BACK] / float(RAYS);
+            texel = vec4(totals[0], totals[1], totals[2], clamp((0.3 - backs) / 0.15, 0.0, 1.0));
+        }
+        else if (i < 4u)
+        {
+            uint at = i * 3u;
+            texel = vec4(totals[at], totals[at + 1u], totals[at + 2u], 0.0);
+        }
+        else
+        {
+            int at = SUM_DEPTH + int(i - 4u) * 6;
+            float wp = totals[at], wm = totals[at + 3];
+            float far = LT2_PROBES_DEPTH_CELLS;
+            texel = vec4(wp > 0.0 ? totals[at + 1] / wp : far, wp > 0.0 ? totals[at + 2] / wp : far * far,
+                wm > 0.0 ? totals[at + 4] / wm : far, wm > 0.0 ? totals[at + 5] / wm : far * far);
+        }
+        imageStore(lt2_float_out[LT2_IMAGE_PROBES], lt2_probes_texel(cascade, slot, int(i)), texel);
+    }
+    else if (i == 7u)
+        imageStore(lt2_float_out[LT2_IMAGE_PROBES], lt2_probes_texel(cascade, slot, 7), vec4(0.0));
+    else if (i == 8u)
+    {
+        uvec2 key = lt2_probes_key(cell, own.fill.y);
+        uint at = lt2_probes_stamp_at(cascade, slot);
+        lt2_buffers[LT2_PROBES_STATE].words[at] = key.x;
+        lt2_buffers[LT2_PROBES_STATE].words[at + 1u] = key.y;
+    }
+}

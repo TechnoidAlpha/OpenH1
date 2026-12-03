@@ -5,7 +5,8 @@
 // (lt/e1.frag's FINAL with LIGHTS_REAL: no sun share taken off, alpha 1): its left half the diffuse light, E / pi;
 // its right half the reflections' radiance. The diffuse light is
 //   a structure pixel the bake holds: still x the share the objects leave (movers' a) + direct
-//   an object's pixel:                 the probes' still light (movers' rgb) + direct
+//   an object's pixel:                 the probes' still light (movers' rgb) x the share other objects leave
+//                                      (movers' a) + direct
 //   else:                              direct
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
 #version 460
@@ -32,7 +33,7 @@ void main()
     if (v.kind == LT2_VIS_KIND_STRUCTURE && still.a > 0.0)
         diffuse += still.rgb * movers.a;
     else if (v.kind != LT2_VIS_KIND_NONE)
-        diffuse += movers.rgb;
+        diffuse += movers.rgb * movers.a;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb : vec3(0.0);
     switch (pass.size.z)
     {

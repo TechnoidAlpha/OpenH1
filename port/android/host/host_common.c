@@ -538,6 +538,8 @@ static void host_apply_priority(const char *mode)
 /* (display.astc_textures' default, as port_config.c's) */
 char host_astc_textures[16] = "auto";
 int host_pass_times;
+/* debug.kernel_times (xgpu_vulkan.c's kernel times) */
+int host_kernel_times;
 
 void host_apply_debug_settings(const char *path, const char *hashes_reason)
 {
@@ -555,6 +557,7 @@ void host_apply_debug_settings(const char *path, const char *hashes_reason)
 		toml_datum_t watch = toml_seek(result.toptab, "debug.memory_watch");
 		toml_datum_t astc = toml_seek(result.toptab, "display.astc_textures");
 		toml_datum_t pass_times = toml_seek(result.toptab, "debug.pass_times");
+		toml_datum_t kernel_times = toml_seek(result.toptab, "debug.kernel_times");
 		toml_datum_t stall = toml_seek(result.toptab, "debug.stall_ms");
 		toml_datum_t priority = toml_seek(result.toptab, "game.priority");
 
@@ -566,6 +569,8 @@ void host_apply_debug_settings(const char *path, const char *hashes_reason)
 			snprintf(host_astc_textures, sizeof(host_astc_textures), "%s", astc.u.s);
 		if (pass_times.type == TOML_INT64)
 			host_pass_times = (int)pass_times.u.int64;
+		if (kernel_times.type == TOML_INT64)
+			host_kernel_times = (int)kernel_times.u.int64;
 		if (stall.type == TOML_FP64 || stall.type == TOML_INT64)
 			stall_ms = stall.type == TOML_FP64 ? stall.u.fp64 : (double)stall.u.int64;
 		if (priority.type == TOML_STRING)
@@ -578,6 +583,8 @@ void host_apply_debug_settings(const char *path, const char *hashes_reason)
 	host's environment) */
 	if (getenv("HALO_PASS_TIMES") && *getenv("HALO_PASS_TIMES"))
 		host_pass_times = atoi(getenv("HALO_PASS_TIMES"));
+	if (getenv("HALO_KERNEL_TIMES") && *getenv("HALO_KERNEL_TIMES"))
+		host_kernel_times = atoi(getenv("HALO_KERNEL_TIMES"));
 	if (getenv("HALO_SAMPLE"))
 		sample_seconds = atof(getenv("HALO_SAMPLE"));
 	if (getenv("HALO_PRIORITY") && *getenv("HALO_PRIORITY"))

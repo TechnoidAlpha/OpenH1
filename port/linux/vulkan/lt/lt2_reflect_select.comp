@@ -1,0 +1,62 @@
+// LT2_REFLECT_SELECT.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2.h, docs/lt2.md): the reflections' pixels chosen. At every pixel of the frame the
+// reflect image is cleared (rgb 0, a 0: no reflection); a pixel whose surface has a specular lobe (the guides'
+// specular mask: its draw has a reflection stage) and whose specular albedo (the material pass's: the reflection's
+// strength at this view, its Fresnel and mask in) is at least the lane row's threshold in luminance is put in the
+// lane's list (lt2_reflect.glsl's layout), its count and the trace's dispatch (64 items a group) counted by the GPU.
+// The list's order: a subgroup's pixels together, as the 8 x 8 groups' (the trace's neighbours on screen together).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LIST lt2_buffers[LT2_BUFFER_OWN_REFLECT].words
+
+bool shines(ivec2 pixel)
+{
+    vec3 p, n, shaded;
+    uint owner;
+    if (!lt2_surface(pixel, p, n, shaded, owner))
+        return false;
+    uint material = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z;
+    if (((material >> 24) & 255u) == 0u)
+        return false;
+    vec3 specular = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
+    return lt2_luminance(specular) >= uintBitsToFloat(pass.lane[LT2_LANE_REFLECT].x);
+}
+
+void main()
+{
+    ivec2 pixel;
+    bool inside = lt2_pixel(pixel), shiny = false;
+    if (inside)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(0.0));
+        shiny = shines(pixel);
+    }
+    if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+    {
+        LIST[1] = 1u;
+        LIST[2] = 1u;
+    }
+    // (one atomic a subgroup: its shiny pixels' places in the list)
+    uvec4 ballot = subgroupBallot(shiny);
+    uint count = subgroupBallotBitCount(ballot);
+    if (count == 0u)
+        return;
+    uint base = 0u;
+    if (subgroupElect())
+    {
+        base = atomicAdd(LIST[3], count);
+        atomicMax(LIST[0], (base + count + 63u) / 64u);
+    }
+    base = subgroupBroadcastFirst(base);
+    uint index = base + subgroupBallotExclusiveBitCount(ballot);
+    if (shiny && index < pass.lane[LT2_LANE_REFLECT].y)
+        LIST[LT2_REFLECT_LIST + index] = uint(pixel.x) | (uint(pixel.y) << 16);
+}

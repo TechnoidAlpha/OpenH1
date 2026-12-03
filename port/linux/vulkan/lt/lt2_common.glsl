@@ -18,6 +18,16 @@
 #include "camera.glsl"
 #include "hash.glsl"
 
+// a ray query's walk (lt/e1.frag's RAY_WALK): RADV's set (LT_RQ_PROCEED_FIRST, the kernels' _radv forms that
+// xgpu_vulkan_lt2_kernel takes on RADV) proceeds ahead of the initialize, as Mesa's lowering needs. Every lt2 ray
+// query walks through it: LT2_RAY_WALK(q, rayQueryInitializeEXT(q, ...)) { candidates }
+#ifdef LT_RQ_PROCEED_FIRST
+#define LT2_RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
+    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
+#else
+#define LT2_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
+#endif
+
 #define HIT_MESHES 4096u
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 512u
@@ -45,7 +55,13 @@
 #define LT2_IMAGE_OWN_DIRECT 40
 #define LT2_IMAGE_OWN_MOVERS 48
 #define LT2_IMAGE_OWN_REFLECT 56
-#define LT2_IMAGES 64
+#define LT2_IMAGE_FULL_INPUTS 64
+#define LT2_IMAGE_FULL_GUIDES 65
+#define LT2_IMAGE_FULL_DIFFUSE_ALBEDO 66
+#define LT2_IMAGE_FULL_SPECULAR_ALBEDO 67
+#define LT2_IMAGE_FULL_EMISSION 68
+#define LT2_IMAGE_LIGHT_LOW 69
+#define LT2_IMAGES 80
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
 #define LT2_BUFFER_OWN_STILL 3
@@ -220,6 +236,27 @@ bool lt2_surface(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint 
     p = pass.camera[0].xyz + lt2_pixel_ray(pixel, owner) * uintBitsToFloat(words.z);
     return (words.y & LT2_INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
+}
+
+// a point of the unit disk from two uniform numbers, area-preserving (Shirley and Chiu's concentric map): lights'
+// and suns' disks
+vec2 lt2_concentric(vec2 xi)
+{
+    vec2 o = xi * 2.0 - 1.0;
+    if (o.x == 0.0 && o.y == 0.0)
+        return vec2(0.0);
+    float r, theta;
+    if (abs(o.x) > abs(o.y))
+    {
+        r = o.x;
+        theta = 0.78539816 * (o.y / o.x);
+    }
+    else
+    {
+        r = o.y;
+        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
+    }
+    return r * vec2(cos(theta), sin(theta));
 }
 
 // the pixel's ray through the window's view (lt/camera.glsl's, not a unit long). The first-person weapon's pixels have

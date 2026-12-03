@@ -1,0 +1,132 @@
+// LT2_SCALE_UP.COMP
+//
+// lt2, the frame lane (xgpu_vulkan_lt2.h's lighting scale): the light at the lighting's resolution
+// (LT2_IMAGE_LIGHT_LOW: lt2_final's image, its left half the diffuse light, its right the reflections') taken to each
+// output pixel (LT2_IMAGE_FINAL), one thread an output texel of the wide image. A joint upsample on the pixel's own
+// surface: the lighting texels about the pixel, weighted by the bilinear tent, kept only where a texel is of the
+// pixel's owner, its point on the pixel's plane and its normals alike; where the tent has none of them, the 4 x 4
+// about it by a Gaussian under the same tests; where those have none, the most alike texel of the same owner. Light
+// is never taken from another surface: a pixel none of whose surface's texels are near (a thin pole, an object smaller
+// than a texel) is lit by the most alike texel of its owner within 4 x 4, else left unlit and counted in the frame
+// buffer's word 0 (LT2_BUFFER_FRAME), for the frame lane's follow-up: those pixels lit at the output's resolution.
+// The uniforms' corners are the lighting's; the output's come as own.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners; ivec4 sizes;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec2 to_screen(vec2 at, ivec4 c)
+{
+    return (at - vec2(c.xy)) * 2.0 / vec2(c.zw - c.xy) - 1.0;
+}
+
+vec2 from_screen(vec2 screen, ivec4 c)
+{
+    return vec2(c.xy) + (screen + 1.0) * 0.5 * vec2(c.zw - c.xy);
+}
+
+vec3 screen_ray(vec2 screen, uint owner)
+{
+    float t = lt2_first_person(owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
+}
+
+// the pixel's surface, for its taps
+ivec2 g_size;
+int g_right;
+uint g_owner;
+vec3 g_n, g_s, g_p;
+float g_distance;
+
+// one lighting texel at base + o (f: the pixel's place in the tent): its light into the tent's and the Gaussian's
+// sums where it is of the pixel's surface, and the most alike of the owner's texels
+void tap(ivec2 base, ivec2 o, vec2 f, inout vec4 sum, inout float weights, inout vec4 wide, inout float wide_weights,
+    inout float best, inout vec4 best_light)
+{
+    ivec2 texel = base + o;
+    if (any(lessThan(texel, pass.rectangle.xy)) || any(greaterThanEqual(texel, pass.rectangle.zw)))
+        return;
+    uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, texel);
+    if ((w.y & LT2_INPUT_PRESENT) == 0u || w.w != g_owner)
+        return;
+    vec3 ln = lt2_unfold(unpackSnorm2x16(w.x)), ls = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES,
+        texel).x));
+    if (dot(ls, ls) < 0.5 || dot(ls, ln) < 0.0)
+        ls = ln;
+    float cn = dot(g_n, ln), cs = dot(g_s, ls);
+    vec3 lp = screen_ray(to_screen(vec2(texel) + 0.5, pass.corners), w.w) * uintBitsToFloat(w.z);
+    float plane = abs(dot(lp - g_p, g_n)) / (0.01 * g_distance + 1.0e-4);
+    vec4 light = lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel + ivec2(g_right * pass.size.x, 0));
+    float alike = cn + cs - 0.1 * min(plane, 10.0);
+    if (alike > best)
+    {
+        best = alike;
+        best_light = light;
+    }
+    if (cn < 0.9 || plane > 3.0)
+        return;
+    vec2 d = vec2(o) - f;
+    float g = exp(-plane * plane) * pow(max(cs, 0.0), 16.0);
+    float tent = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+    sum += tent * g * light;
+    weights += tent * g;
+    float gauss = exp(-dot(d, d) * 0.5) * g;
+    wide += gauss * light;
+    wide_weights += gauss;
+}
+
+void main()
+{
+    ivec2 target = ivec2(gl_GlobalInvocationID.xy);
+    ivec4 full = own.full_corners;
+    int width = own.sizes.x;
+    if (target.x >= 2 * width || target.y >= own.sizes.y)
+        return;
+    g_right = target.x >= width ? 1 : 0;
+    ivec2 pixel = target - ivec2(g_right * width, 0);
+    if (any(lessThan(pixel, full.xy)) || any(greaterThanEqual(pixel, full.zw)))
+        return;
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    if ((words.y & LT2_INPUT_PRESENT) == 0u)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], target, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    g_owner = words.w;
+    vec2 screen = to_screen(vec2(pixel) + 0.5, full);
+    g_distance = uintBitsToFloat(words.z);
+    g_n = lt2_unfold(unpackSnorm2x16(words.x));
+    g_s = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel).x));
+    if (dot(g_s, g_s) < 0.5 || dot(g_s, g_n) < 0.0)
+        g_s = g_n;
+    g_p = screen_ray(screen, g_owner) * g_distance;
+    // (the pixel's continuous place among the lighting's texels)
+    vec2 at = from_screen(screen, pass.corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    vec4 sum = vec4(0.0), wide = vec4(0.0), best_light = vec4(0.0);
+    float weights = 0.0, wide_weights = 0.0, best = -1.0e9;
+    // (the tent's four first: most pixels have their surface there)
+    for (int k = 0; k < 4; k++)
+        tap(base, ivec2(k & 1, k >> 1), f, sum, weights, wide, wide_weights, best, best_light);
+    vec4 light;
+    if (weights > 1.0e-3)
+        light = sum / weights;
+    else
+    {
+        sum = wide = vec4(0.0);
+        weights = wide_weights = 0.0;
+        for (int k = 0; k < 16; k++)
+            tap(base, ivec2(k % 4 - 1, k / 4 - 1), f, sum, weights, wide, wide_weights, best, best_light);
+        light = weights > 1.0e-3 ? sum / weights : wide_weights > 1.0e-4 ? wide / wide_weights : best_light;
+        // (none of its own surface about it: counted, the frame lane's follow-up lights them at the output's)
+        if (!(wide_weights > 1.0e-4) && g_right == 0)
+            atomicAdd(lt2_buffers[LT2_BUFFER_FRAME].words[0], 1u);
+    }
+    // (lane F's suns at the output's resolution, where on: their light at this pixel, not upsampled)
+    if (own.sizes.z == 1 && g_right == 0)
+        light.rgb += lt2_fetch(LT2_IMAGE_OWN_DIRECT, pixel).rgb;
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], target, vec4(light.rgb, 1.0));
+}
