@@ -20,7 +20,9 @@
 //   3  the gather: every bounce of the still world's light, the sky's whole light and the bounce of the suns and the
 //      lamps (E / pi at the interpolated normal), rgb its sum, w its count
 //   4  its first moment's sum (each gather sample's luminance times its direction), w 0
-//   5  the gather the bake's own rays read at their hits (a round's frozen mean, w 1; w 0 none: they read 3's)
+//   5  what the bake's own rays read at their hits: a round's frozen whole light at the texel's interpolated normal
+//      (lamps, suns, gather; w 1 where held then, 0 none: lt/lt2_bake_freeze.comp), or, in the bake's last step, its
+//      gather's mean (the smoothing's input)
 // A texel's light is its sums over their counts (one read from the disk cache has counts of 1). A texel whose samples
 // met a back face more than half the time is inside the sealed structure: never read.
 //
@@ -154,6 +156,34 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         s.gather /= gathered;
         s.moment /= gathered;
     }
+    return true;
+}
+
+// the bake's frozen light at a point of a triangle (layer 5: a round's whole still light at the texels' interpolated
+// normal, E / pi, lt/lt2_bake_freeze.comp), its texels interpolated over the ones it held when it froze; false none.
+// What the bake's own rays read at their hits: never a mean still filling, so the bake is the same however it is sliced
+bool lt2_bake_frozen(uint triangle, vec2 bary, out vec3 e)
+{
+    e = vec3(0.0);
+    uint table_at = table.words[LT2_BAKE_HEADER];
+    if (table_at == 0u || triangle >= table.words[LT2_BAKE_HEADER + 2u])
+        return false;
+    uint at[3];
+    vec3 w;
+    if (!lt2_bake_corners(table.words[table_at + triangle], bary, at, w))
+        return false;
+    float weights = 0.0;
+    for (int k = 0; k < 3; k++)
+    {
+        vec4 frozen = lt2_bake_quad(at[k], 5u);
+        if (!(w[k] > 0.0) || !(frozen.w > 0.0))
+            continue;
+        e += w[k] * frozen.rgb;
+        weights += w[k];
+    }
+    if (!(weights > 0.0))
+        return false;
+    e /= weights;
     return true;
 }
 

@@ -31,17 +31,22 @@ its readers' hits (lt/lt2_still.glsl's lt2_still_sun_at, _whole_at): a
 bake lookup is the whole still answer at a hit, with no ray.
 
 It converges before it is read (xgpu_vulkan_lt2_bake_ready), in slices: a
-number of texel samples a frame (the slice: made larger while the frames
-stay under LT2_BAKE_FRAME_MS, smaller where they do not), only in frames
-whose sky map is whole (#1716). Its passes give every texel one sample
-each, LT2_BAKE_SAMPLES of them, in three rounds: the first a tenth of
-them, its gather reading the texels' own means as they fill (every bounce
-at once, but its first samples read a bake still empty); then each round
-ends with its gather's mean frozen (layer 5) and its sums started again,
-so the next round's samples are each one bounce over a whole estimate
-(lt/lt2_bake_freeze.comp): no sample of the last round (seven tenths of
-them) reads light still filling. Last, the gather is smoothed over each
-texel's lattice neighbours (lt/lt2_bake_smooth.comp). Each sample's two
+number of texel samples a frame, made from the GPU time the frame may give
+it (LT2_BAKE_BUDGET_MS at least, more where the frame's GPU time leaves
+room under LT2_BAKE_FRAME_MS) at the rate its own timestamps measure, so a
+weaker GPU bakes over more frames, never dropping frames for it; only in
+frames whose sky map is whole (#1716), or after LT2_BAKE_SKY_WAIT_SECONDS
+without the sky. Its passes give every texel one sample each,
+LT2_BAKE_SAMPLES of them, in five rounds: four of a tenth of them each,
+then the rest. Each round ends with each texel's whole light frozen
+(layer 5, lt/lt2_bake_freeze.comp) and its gather's sums started again;
+the bake's own rays read only that frozen light at their hits, so each
+round's gather is one bounce over the last's whole light (the first's
+none: four bounces in all, past which an interior's albedos leave little)
+and no sample reads a mean still filling: the bake is the same however its
+passes are sliced over the frames, whatever the GPU's speed. Last, the
+gather is smoothed over each texel's lattice neighbours
+(lt/lt2_bake_smooth.comp). Each sample's two
 gather directions are the texel's own low-discrepancy sequence
 (lt/lt2_bake.glsl's R4), the lamps drawn by RIS: the noise left is well
 under a display step on the gather's smooth light.
@@ -85,6 +90,7 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
 int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most, int reset);
+float xgpu_vulkan_rt_timestamp_period(void);
 
 /* the bake's version (a change of what a texel holds or how it is made:
 the disk cache's files of another are not read) */
@@ -98,6 +104,7 @@ the disk cache's files of another are not read) */
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
 #define LT2_BAKE_KEEP 2u
+#define LT2_BAKE_GATHER 4u
 /* the most lamps: the level's emitters, the structure's self-illuminated
 triangles, lane D's still lights */
 #define LT2_BAKE_SELF_LIT_MOST 8192
@@ -111,10 +118,19 @@ slice is kept under while it bakes, and how long the bake waits for the
 level's emitters' set before it bakes without it (a level with none) */
 #define LT2_BAKE_TEXELS (1u << 21)
 #define LT2_BAKE_SAMPLES 640u
-#define LT2_BAKE_SLICE (1u << 19)
+#define LT2_BAKE_SLICE (1u << 18)
 #define LT2_BAKE_SLICE_LEAST (1u << 14)
-#define LT2_BAKE_SLICE_MOST (1u << 22)
-#define LT2_BAKE_FRAME_MS 25.0f
+#define LT2_BAKE_SLICE_MOST (1u << 23)
+#define LT2_BAKE_FRAME_MS 16.7f
+/* the GPU time a frame the bake takes at least (HALO_LT2_BAKE_MS), and at
+most where the frame leaves room under LT2_BAKE_FRAME_MS (HALO_LT2_BAKE_
+FRAME_MS): a GPU with room bakes in fewer frames, one without in more,
+never dropping frames for it. Measured by the bake's own timestamps (its
+slices' time over their samples), the slice made from it */
+#define LT2_BAKE_BUDGET_MS 1.25f
+#define LT2_BAKE_BUDGET_MOST_MS 8.0f
+/* (the timing's slots: a timestamp pair a frame, read a few frames later) */
+#define LT2_BAKE_TIMED 4
 #define LT2_BAKE_WAIT_SECONDS 3.0f
 /* (and for its lamps to have stayed the same this long: lane D's still
 lights are found over a map's first frames) */
@@ -157,7 +173,23 @@ static struct
 	uint32_t texels_most, samples, slice_least, slice_most;
 	/* (the texels' buffer's room: the lattice's texels it was made for) */
 	uint32_t room;
-	float frame_ms;
+	float frame_ms, budget_ms;
+	/* the bake's own GPU time (its slices' first and last timestamps, a
+	pair a slot, read once the GPU is past them): the slots' submission
+	and samples, the measured milliseconds a million samples (0: none yet),
+	the frames' GPU time as the backend counts it, the last frame's */
+	VkDevice device;
+	VkQueryPool queries;
+	PFN_vkCmdWriteTimestamp write_timestamp;
+	PFN_vkCmdResetQueryPool reset_queries;
+	PFN_vkGetQueryPoolResults query_results;
+	int timing_tried;
+	uint64_t timed_serial[LT2_BAKE_TIMED];
+	uint32_t timed_samples[LT2_BAKE_TIMED];
+	int timed_slot;
+	double ms_per_million;
+	uint64_t gpu_nanoseconds;
+	double frame_gpu_ms;
 	/* the buffers (the texels and the list the lattice's size, the lamps at their most) */
 	struct xgpu_vulkan_buffer *texels, *lamps, *list;
 	struct xgpu_vulkan_image *still, *direction;
@@ -191,6 +223,7 @@ static struct
 	int ready_shown;
 	uint32_t serial_shown;
 	uint32_t pass, next, list_count, frozen;
+	int end_step, refreeze;
 	float slice;
 	/* bake_changed's boxes kept while a bake is under way (all: too many) */
 	float boxes[LT2_BAKE_BOXES][2][3];
@@ -227,6 +260,8 @@ static void lt2_bake_settings(void)
 	bake.slice_most = LT2_BAKE_SLICE_MOST;
 	bake.slice = (float)lt2_bake_setting("HALO_LT2_BAKE_SLICE", LT2_BAKE_SLICE, LT2_BAKE_SLICE_LEAST,
 		LT2_BAKE_SLICE_MOST);
+	given = getenv("HALO_LT2_BAKE_MS");
+	bake.budget_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_BUDGET_MS;
 	given = getenv("HALO_LT2_BAKE_FRAME_MS");
 	bake.frame_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_FRAME_MS;
 }
@@ -742,6 +777,7 @@ static void lt2_bake_start(int list_mode)
 	bake.list_mode = list_mode;
 	bake.pass = bake.next = 0;
 	bake.frozen = 0;
+	bake.end_step = 0;
 	bake.sky_waited = 0.0f;
 	bake.save_pending = 0;
 	if (!list_mode)
@@ -855,27 +891,118 @@ static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
 		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: not written to %s", path);
 }
 
+/* the bake's timestamps' pool and functions, once (FALSE: no timing: the
+slice its least budget's at a guessed rate) */
+static int lt2_bake_timing(void)
+{
+	struct xgpu_vulkan_fsr_device device;
+	PFN_vkCreateQueryPool create;
+	VkQueryPoolCreateInfo info;
+
+	if (bake.queries || bake.timing_tried)
+		return bake.queries != VK_NULL_HANDLE;
+	bake.timing_tried = 1;
+	if (!(xgpu_vulkan_rt_timestamp_period() > 0.0f))
+		return 0;
+	xgpu_vulkan_lt2_device(&device);
+	bake.device = device.device;
+	create = (PFN_vkCreateQueryPool)device.get_device_proc_addr(device.device, "vkCreateQueryPool");
+	bake.write_timestamp = (PFN_vkCmdWriteTimestamp)device.get_device_proc_addr(device.device, "vkCmdWriteTimestamp");
+	bake.reset_queries = (PFN_vkCmdResetQueryPool)device.get_device_proc_addr(device.device, "vkCmdResetQueryPool");
+	bake.query_results = (PFN_vkGetQueryPoolResults)device.get_device_proc_addr(device.device,
+		"vkGetQueryPoolResults");
+	if (!create || !bake.write_timestamp || !bake.reset_queries || !bake.query_results)
+		return 0;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+	info.queryCount = 2u * LT2_BAKE_TIMED;
+	if (create(bake.device, &info, NULL, &bake.queries) != VK_SUCCESS)
+		bake.queries = VK_NULL_HANDLE;
+	return bake.queries != VK_NULL_HANDLE;
+}
+
+/* a timestamp of the slot's (0 its first, 1 its last), outside the passes,
+in the stream's order (the first resets the pair) */
+static void lt2_bake_stamp(int slot, int last)
+{
+	VkCommandBuffer commands;
+
+	xgpu_vulkan_outside_kernel("lt2 bake time");
+	commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
+	if (!last)
+		bake.reset_queries(commands, bake.queries, (uint32_t)(2 * slot), 2);
+	bake.write_timestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, bake.queries, (uint32_t)(2 * slot + last));
+	xgpu_vulkan_outside_end(commands);
+	xgpu_vulkan_outside_kernel(NULL);
+}
+
+/* the slots the GPU is past read: each one's milliseconds a million samples,
+the measure kept as a mean that follows the last few */
+static void lt2_bake_timing_read(void)
+{
+	uint64_t completed = xgpu_vulkan_completed();
+	int slot;
+
+	for (slot = 0; slot < LT2_BAKE_TIMED; slot++)
+	{
+		uint64_t stamps[2];
+		double ms;
+
+		if (!bake.timed_serial[slot] || bake.timed_serial[slot] > completed)
+			continue;
+		if (bake.query_results(bake.device, bake.queries, (uint32_t)(2 * slot), 2, sizeof(stamps), stamps,
+			sizeof(stamps[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && stamps[1] > stamps[0] &&
+			bake.timed_samples[slot])
+		{
+			ms = (double)(stamps[1] - stamps[0]) * (double)xgpu_vulkan_rt_timestamp_period() * 1.0e-6;
+			ms = ms * 1.0e6 / (double)bake.timed_samples[slot];
+			bake.ms_per_million = bake.ms_per_million > 0.0 ? 0.7 * bake.ms_per_million + 0.3 * ms : ms;
+		}
+		bake.timed_serial[slot] = 0;
+	}
+}
+
 /* this frame's slice of the bake: passes of one sample a texel, the
 rounds' freezes at their starts, the smoothing at the end */
 static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 {
-	uint32_t work = bake.list_mode ? bake.list_count : bake.count, first_round = bake.samples / 10u,
-		second_round = 3u * bake.samples / 10u;
-	uint32_t budget;
-	int dispatches = 0;
+	uint32_t work = bake.list_mode ? bake.list_count : bake.count, round = bake.samples / 10u;
+	uint32_t budget, done = 0;
+	int dispatches = 0, timed = lt2_bake_timing(), slot = bake.timed_slot;
+	uint64_t nanoseconds;
+	int measured;
 
-	/* (the slice kept under the frame time while it bakes; a frame with
-	no time, a cut's, says nothing) */
-	if (frame->delta > 0.0f)
+	/* (the slice from the GPU time it may take: its least budget, more
+	where the frame (the backend's GPU time a frame, less the bake's own)
+	leaves room under the frame's time; at the measured rate, the first
+	slices at a guessed one) */
+	if (timed)
+		lt2_bake_timing_read();
+	nanoseconds = xgpu_vulkan_gpu_nanoseconds(&measured);
+	if (measured && bake.gpu_nanoseconds && nanoseconds > bake.gpu_nanoseconds)
+		bake.frame_gpu_ms = (double)(nanoseconds - bake.gpu_nanoseconds) * 1.0e-6;
+	bake.gpu_nanoseconds = measured ? nanoseconds : 0;
+	if (bake.ms_per_million > 0.0)
 	{
-		if (frame->delta * 1000.0f > bake.frame_ms * 1.1f)
-			bake.slice *= 0.75f;
-		else if (frame->delta * 1000.0f < bake.frame_ms * 0.8f)
-			bake.slice *= 1.15f;
-		bake.slice = bake.slice < (float)bake.slice_least ? (float)bake.slice_least :
-			bake.slice > (float)bake.slice_most ? (float)bake.slice_most : bake.slice;
+		double own = bake.ms_per_million * bake.slice * 1.0e-6, room = bake.budget_ms;
+
+		if (bake.frame_gpu_ms > 0.0)
+		{
+			double rest = bake.frame_gpu_ms - own, spare = (double)bake.frame_ms - rest;
+
+			room = spare > room ? spare : room;
+			room = room > LT2_BAKE_BUDGET_MOST_MS ? LT2_BAKE_BUDGET_MOST_MS : room;
+		}
+		bake.slice = (float)(room / bake.ms_per_million * 1.0e6);
 	}
+	bake.slice = bake.slice < (float)bake.slice_least ? (float)bake.slice_least :
+		bake.slice > (float)bake.slice_most ? (float)bake.slice_most : bake.slice;
 	budget = (uint32_t)bake.slice;
+	if (timed && !bake.timed_serial[slot])
+		lt2_bake_stamp(slot, 0);
+	else
+		timed = 0;
 	if (!bake.said_baking)
 	{
 		bake.said_baking = 1;
@@ -890,10 +1017,17 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 		{
 			if (bake.pass == bake.samples)
 			{
-				/* (the gather's means copied, then smoothed from the copy:
-				both, or both again at the next frame) */
-				if (!lt2_bake_all(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP) ||
-					!lt2_bake_all(frame, "lt2_bake_smooth.comp", 0u))
+				/* (the gather's means copied, then smoothed from the copy,
+				then the whole light frozen from it for a later bake of
+				boxes to read: each step once, the next frame on from the
+				one not done) */
+				if (bake.end_step == 0 && lt2_bake_all(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP | LT2_BAKE_GATHER))
+					bake.end_step = 1;
+				if (bake.end_step == 1 && lt2_bake_all(frame, "lt2_bake_smooth.comp", 0u))
+					bake.end_step = 2;
+				if (bake.end_step == 2 && lt2_bake_all(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP))
+					bake.end_step = 3;
+				if (bake.end_step != 3)
 					break;
 				bake.state = LT2_BAKE_WHOLE;
 				bake.serial++;
@@ -903,7 +1037,10 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole");
 				break;
 			}
-			if (bake.pass && bake.frozen != bake.pass && (bake.pass == first_round || bake.pass == second_round))
+			/* (the rounds: four freezes, a tenth of the samples apart, each
+			round's gather one bounce over the last's whole light; the
+			first's reads none) */
+			if (bake.pass && round && bake.frozen != bake.pass && bake.pass % round == 0u && bake.pass <= 4u * round)
 			{
 				if (!lt2_bake_all(frame, "lt2_bake_freeze.comp", 0u))
 					break;
@@ -915,12 +1052,20 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
 			break;
 		budget -= n;
+		done += n;
 		bake.next += n;
 		if (bake.next == work)
 		{
 			bake.next = 0;
 			bake.pass++;
 		}
+	}
+	if (timed)
+	{
+		lt2_bake_stamp(slot, 1);
+		bake.timed_serial[slot] = xgpu_vulkan_serial();
+		bake.timed_samples[slot] = done;
+		bake.timed_slot = (slot + 1) % LT2_BAKE_TIMED;
 	}
 }
 
@@ -1075,6 +1220,9 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		}
 		if (loaded)
 		{
+			/* (its texels' whole light frozen from what was read, layer 5,
+			for a later bake of boxes to read: at the draw) */
+			bake.refreeze = 1;
 			bake.state = LT2_BAKE_WHOLE;
 			bake.serial++;
 			bake.ready = 1;
@@ -1107,6 +1255,9 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 		once the bake is whole, lt2_bake_boxes) */
 		if (changed > 0 && boxes)
 			xgpu_vulkan_lt2_bake_changed(boxes, changed);
+		if (bake.state == LT2_BAKE_WHOLE && bake.refreeze && !bake.list_mode &&
+			lt2_bake_all(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP))
+			bake.refreeze = 0;
 		if (bake.state == LT2_BAKE_STARTING)
 			lt2_bake_empty(frame);
 		/* (the sky: a bake made without it (none whole when it waited) made

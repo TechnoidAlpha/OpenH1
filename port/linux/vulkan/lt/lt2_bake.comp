@@ -60,9 +60,9 @@ float lt2_bake_lift(vec3 p)
 }
 
 // the still world's light a gather ray's hit sends back along it (the radiance): its own emission where it glows with
-// no lamp of the bake's for it, and E / pi times the hit's albedo: the bake's light at the structure's texels there (the
-// bounce's frozen layer where a round froze it), else (the scenery, a triangle of none) the suns' and lamps' direct
-// light at the hit; back where it met the structure's back face
+// no lamp of the bake's for it, and E / pi times the hit's albedo: the bake's frozen light at the structure's texels
+// there (the last round's whole light, lt2_bake_frozen: none in the first round), else (the scenery, a triangle of none)
+// the suns' and lamps' direct light at the hit; back where it met the structure's back face
 vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bool back)
 {
     back = false;
@@ -103,10 +103,10 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
     vec3 glow = lamp ? vec3(0.0) : max(m.emission, vec3(0.0));
     if (all(equal(m.diffuse, vec3(0.0))))
         return glow;
-    Lt2Still s;
+    vec3 frozen;
     uint triangle = hit.c.primitive + (hit.c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
-    if (structure && lt2_bake_read(triangle, hit.c.barycentrics, true, s))
-        return glow + m.diffuse * (s.lamps + lt2_still_sun_light(s.seen, n, n) + s.gather);
+    if (structure && lt2_bake_frozen(triangle, hit.c.barycentrics, frozen))
+        return glow + m.diffuse * frozen;
     vec3 w = vec3(1.0 - hit.c.barycentrics.x - hit.c.barycentrics.y, hit.c.barycentrics);
     vec3 p = w.x * position[0] + w.y * position[1] + w.z * position[2];
     vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
