@@ -103,8 +103,9 @@ level's emitters' set before it bakes without it (a level with none) */
 lights are found over a map's first frames) */
 #define LT2_BAKE_STEADY_SECONDS 1.0f
 /* the most dispatches of the bake's a frame (a list's few texels take
-many passes a frame) */
-#define LT2_BAKE_DISPATCHES 96
+many passes a frame; each dispatch a descriptor set of lt2's pool, 64 a
+frame for every lane) */
+#define LT2_BAKE_DISPATCHES 24
 /* the boxes bake_changed keeps while a bake is under way */
 #define LT2_BAKE_BOXES 64
 /* the cache's file: its magic and the pack image's width */
