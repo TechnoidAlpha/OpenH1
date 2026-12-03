@@ -264,6 +264,10 @@ this map, world_rt_material_of) */
 	int render_geometry, budgeted;
 	unsigned long long budget, render_bytes, skinned_bytes;
 	int past_logged;
+	/* (why the last definition_render made no mesh as drawn, and how many
+	such definitions were said: world_rt_definition's log) */
+	char const *render_why;
+	int undrawn_said;
 	/* (measuring: HALO_WORLD_AO_COUNTS) whether the first-person body's
 	pose moved, frames posed and moved, the last pose's first transforms */
 	long player_posed, player_moved;
@@ -1536,15 +1540,22 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 
 	memset(&mesh, 0, sizeof(mesh));
 	memset(&part, 0, sizeof(part));
+	world_rt.render_why = "its model gives no render mesh";
 	expected = world_rt_source_model_mesh(definition, entry->detail, &mesh, NULL);
+	if (expected > WORLD_RT_MESH_TRIANGLES)
+		world_rt.render_why = "its render mesh has too many triangles";
 	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh))
 		goto done;
+	world_rt.render_why = "its render mesh not read whole";
 	inverses = malloc(sizeof(*inverses) * WORLD_RT_NODES);
 	count = inverses ? world_rt_source_model_mesh(definition, entry->detail, &mesh, inverses) : 0;
 	/* (past the budget: its collision meshes; a skinned one's own is
 	counted as each object of it is posed) */
+	if (count == expected)
+		world_rt.render_why = "past the budget";
 	if (count != expected || (!world_rt_blended(mesh.vertices, mesh.vertex_count) && !world_rt_render_fits(count, 0)))
 		goto done;
+	world_rt.render_why = "no node's triangles made";
 	part.vertex_count = mesh.vertex_count;
 	part.triangle_count = mesh.triangle_count;
 	part.material_count = mesh.material_count;
@@ -1717,6 +1728,7 @@ static struct world_rt_definition *world_rt_definition(long definition, short de
 		entry->node_count = WORLD_RT_NODES;
 	/* (as drawn: its model's render mesh, a mesh for each node; its
 	collision meshes where it has none, or past the budget) */
+	world_rt.render_why = NULL;
 	if (entry->node_count > 0 && world_rt.render_geometry)
 		triangles = world_rt_definition_render(definition, entry);
 	any = triangles > 0;
@@ -1741,6 +1753,16 @@ static struct world_rt_definition *world_rt_definition(long definition, short de
 			world_rt.box = world_rt_mesh_send(12);
 		}
 		entry->boxed = world_rt.box != 0;
+	}
+	/* (one drawn but made of its collision geometry or a box, said: the
+	light pass's surfaces (lt2's vis, its bake's hits) have no record of
+	those, so its pixels go unlit there; why, as definition_render found) */
+	if (world_rt.render_geometry && entry->node_count > 0 && !entry->drawn && world_rt.undrawn_said < 64)
+	{
+		world_rt.undrawn_said++;
+		platform_log("world ao: the ray-traced scene's %s (detail %d): no mesh as drawn (%s): %s",
+			world_rt_source_name(definition), (int)detail, world_rt.render_why ? world_rt.render_why : "not asked",
+			entry->boxed ? "its box" : any ? "its collision geometry" : "nothing");
 	}
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -2544,6 +2566,7 @@ int world_rt_object_glows(long object_index)
 void world_rt_map_unloaded(void)
 {
 	world_rt_source_first_person_forget();
+	world_rt.undrawn_said = 0;
 	/* (the scene and its textures' slots let go of: the slots name the map's
 	textures and images, whose memory goes with the map) */
 	if (world_rt.sent || world_rt.slot_count)
