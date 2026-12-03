@@ -1100,7 +1100,15 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (the auto exposure meters only the pixels the pre-pass drew a surface at: the sky left out) */
 	if (inputs)
 		xgpu_vulkan_exposure_surfaces(inputs);
+	/* (the readers' light named only where this frame drew it: its images
+	let go of in the occlusion set where it did not) */
+	lt2.light_read_valid = 0;
 	drawn = lt2_draw(inputs, pass, cells, block);
+	if (!drawn || !lt2.light_read_valid)
+	{
+		lt2.light_read_valid = 0;
+		xgpu_vulkan_lt2_read_set(NULL);
+	}
 	if (lt2.cycle_hold)
 	{
 		if (lt2.cycle_frames % lt2.cycle_hold == 0)
