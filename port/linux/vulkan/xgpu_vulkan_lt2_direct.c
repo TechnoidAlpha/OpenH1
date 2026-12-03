@@ -12,20 +12,17 @@ The kernels a frame:
                        HALO_LT2_VIEW=lights heat map its alone)
   lt2_direct_sun.comp  the tiles a sun reaches and no changing light: the
                        base, each pixel's suns' rays, the wide suns'
-                       highlight and the still lamps' (lt/lt2_direct_suns.glsl)
+                       highlight and the still lamps'
   lt2_direct.comp      the tiles changing lights reach: the base and each
                        pixel's own cell's changing lights at once, a ray a
                        light by a smooth share, their highlight
                        (LT2_IMAGE_SHINE)
 
-That is the single path. Where the RADV forms are taken (AMD's), the split:
-the suns' base at every tile a sun or a light reaches
-(lt2_direct_sun_plain.comp, lt2_direct_sun.comp at the weapon's tiles), then
-the changing lights added onto it by a kernel for each kind of tile
-(lt2_direct_plain.comp: no weapon's pixel, no highlight; _shine: no
-weapon's pixel; _full), each with only the code it needs, so fewer
-registers (RDNA 3.5's 8 waves at 128 VGPRs; lt/lt2_direct_lights.glsl). The
-same light either way; NVIDIA is faster with one dispatch.
+The RADV forms (AMD's) of the two direct kernels hold fewer registers
+(their walks one rolled loop, the alpha test's footprint from two edges,
+the origins made where used: lt/lt2_direct.glsl); a kernel for each kind of
+tile, tried for AMD's occupancy, did not pay (its sorting cost more than
+the waves it won) and is gone.
 
 The still lamps' highlight goes apart from LT2_IMAGE_SHINE, in the lane's
 slot LT2_IMAGE_OWN_DIRECT + 1 (the final scales it by the movers' a), where
@@ -57,12 +54,10 @@ whose rgb the upsample adds to the diffuse light.
 /* (lt/lt2_direct.glsl's LT2_TILE, LT2_TILE_WORDS) */
 #define LT2_DIRECT_TILE 16u
 #define LT2_DIRECT_TILE_WORDS 64u
-/* the buffer's words: the five dispatches' (0-2 the suns', 4-6 the plain
-lights', 8-10 the shine lights', 12-14 the full lights', 16-18 the weapon
-suns'), then the suns' list, the plain lights' list, the tiles' records
-(the heat map's), the shine list, the full list and the weapon suns' list
-(a word a tile each but the records) */
-#define LT2_DIRECT_HEADER_WORDS 20u
+/* the buffer's words: the two dispatches' (0-2 the suns', 4-6 the
+lights'), then the suns' list, the lights' list (a word a tile each), then
+the tiles' records (the heat map's) */
+#define LT2_DIRECT_HEADER_WORDS 8u
 /* the tiles the buffer has room for at the least: a 4K frame's (the
 backend has no way to let a device buffer go, so a larger frame's
 replaces it and the old one is kept) */
@@ -109,20 +104,6 @@ void xgpu_vulkan_lt2_direct_suns_full_set(int on)
 	lt2_direct.suns_full = on != 0;
 }
 
-/* the split kernels (a kernel for each kind of tile, the suns' base apart:
-fewer registers, AMD's occupancy) where the RADV forms are taken, as
-xgpu_vulkan_lt2_kernel takes them (the capabilities' ray_query_proceed_first);
-elsewhere the single path (NVIDIA's: one dispatch faster, its registers
-plenty), lt2_direct.comp the suns and the changing lights at once. The same
-light either way (lt/lt2_direct_lights.glsl) */
-static int lt2_direct_split(void)
-{
-	struct xgpu_vulkan_capabilities capabilities;
-
-	xgpu_vulkan_capabilities(&capabilities);
-	return capabilities.ray_query_proceed_first != 0;
-}
-
 void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	if (lt2_direct.suns_full < 0)
@@ -139,14 +120,12 @@ void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	/* (the lane's row, lt/lt2_direct.glsl's: x 1 the suns traced at the
 	output's resolution, not by the lighting's kernels; the rest the
-	kernels' own; y the debug view, HALO_LT2_DIRECT_DEBUG; z 1 the split
-	kernels, lt2_direct_split) */
+	kernels' own; y the debug view, HALO_LT2_DIRECT_DEBUG) */
 	lt2_direct.suns_full_now = lt2_direct.suns_full && frame->scale > 1 &&
 		xgpu_vulkan_lt2_view() != LT2_VIEW_LIGHTS;
 	memset(frame->common->lane[LT2_LANE_DIRECT], 0, sizeof(frame->common->lane[0]));
 	frame->common->lane[LT2_LANE_DIRECT][0] = (uint32_t)lt2_direct.suns_full_now;
 	frame->common->lane[LT2_LANE_DIRECT][1] = (uint32_t)lt2_direct.debug;
-	frame->common->lane[LT2_LANE_DIRECT][2] = (uint32_t)lt2_direct_split();
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt2_frame *frame)
@@ -188,7 +167,7 @@ static int lt2_direct_room(uint32_t tiles)
 		return 1;
 	if (tiles < LT2_DIRECT_TILES_LEAST)
 		tiles = LT2_DIRECT_TILES_LEAST;
-	buffer = xgpu_vulkan_lt2_buffer((LT2_DIRECT_HEADER_WORDS + (5u + LT2_DIRECT_TILE_WORDS) * tiles) * 4u);
+	buffer = xgpu_vulkan_lt2_buffer((LT2_DIRECT_HEADER_WORDS + (2u + LT2_DIRECT_TILE_WORDS) * tiles) * 4u);
 	if (!buffer)
 		return 0;
 	lt2_direct.buffer = buffer;
@@ -225,13 +204,10 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.lists[0] = LT2_DIRECT_HEADER_WORDS;
 	own.lists[1] = LT2_DIRECT_HEADER_WORDS + tiles;
 	own.lists[2] = LT2_DIRECT_HEADER_WORDS + 2u * tiles;
-	own.lists[3] = LT2_DIRECT_HEADER_WORDS + (2u + LT2_DIRECT_TILE_WORDS) * tiles;
-	own.tiles[2] = LT2_DIRECT_HEADER_WORDS + (3u + LT2_DIRECT_TILE_WORDS) * tiles;
-	own.tiles[3] = LT2_DIRECT_HEADER_WORDS + (4u + LT2_DIRECT_TILE_WORDS) * tiles;
 
 	/* the dispatches' words: no tiles yet, 1 x 1 groups each */
 	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_DIRECT, 0, LT2_DIRECT_HEADER_WORDS * 4u, 1u);
-	for (list = 0; list < 5; list++)
+	for (list = 0; list < 2; list++)
 		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_DIRECT, (uint32_t)list * 16u, 4u, 0u);
 
 	groups[0] = across;
@@ -251,32 +227,13 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 	/* (the heat map's view is the tiles kernel's alone: it fills no list) */
 	if (xgpu_vulkan_lt2_view() != LT2_VIEW_LIGHTS)
 	{
-		int ok;
+		/* (the tiles a sun reaches and no changing light; the lights'
+		tiles, their suns with them) */
+		int ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun.comp", LT2_BUFFER_OWN_DIRECT, 0, &own,
+			sizeof(own), written, 3);
 
-		if (lt2_direct_split())
-		{
-			/* (the base, then the changing lights onto it, a kernel for each
-			kind of tile: lt/lt2_direct_lights.glsl) */
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun_plain.comp", LT2_BUFFER_OWN_DIRECT, 0, &own,
-				sizeof(own), written, 3);
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun.comp", LT2_BUFFER_OWN_DIRECT, 64u, &own,
-				sizeof(own), written, 3) && ok;
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_plain.comp", LT2_BUFFER_OWN_DIRECT, 16u, &own,
-				sizeof(own), written, 3) && ok;
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_shine.comp", LT2_BUFFER_OWN_DIRECT, 32u, &own,
-				sizeof(own), written, 3) && ok;
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_full.comp", LT2_BUFFER_OWN_DIRECT, 48u, &own,
-				sizeof(own), written, 3) && ok;
-		}
-		else
-		{
-			/* (the tiles a sun reaches and no changing light, through the
-			weapon suns' list's words; the lights' tiles, suns and all) */
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun.comp", LT2_BUFFER_OWN_DIRECT, 64u, &own,
-				sizeof(own), written, 3);
-			ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct.comp", LT2_BUFFER_OWN_DIRECT, 16u, &own,
-				sizeof(own), written, 3) && ok;
-		}
+		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct.comp", LT2_BUFFER_OWN_DIRECT, 16u, &own,
+			sizeof(own), written, 3) && ok;
 		/* (a kernel not made yet leaves its tiles unwritten: the image not
 		read this frame) */
 		if (!ok)
@@ -294,14 +251,6 @@ void xgpu_vulkan_lt2_direct_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_tiles.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun.comp");
-	if (lt2_direct_split())
-	{
-		xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun_plain.comp");
-		xgpu_vulkan_lt2_kernel_prepare("lt2_direct_plain.comp");
-		xgpu_vulkan_lt2_kernel_prepare("lt2_direct_shine.comp");
-		xgpu_vulkan_lt2_kernel_prepare("lt2_direct_full.comp");
-	}
-	else
-		xgpu_vulkan_lt2_kernel_prepare("lt2_direct.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_direct.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun_full.comp");
 }
