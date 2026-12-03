@@ -57,6 +57,8 @@
 #define LT2_EFFECTS_ATLAS 2048.0
 // the layers composited in order
 #define LT2_EFFECTS_KEPT 4
+// a layer that lets through less than this hides what is behind it
+#define LT2_EFFECTS_OPAQUE 0.02
 
 uint lt2_effects_word(uint quad, uint k)
 {
@@ -244,6 +246,8 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
     vec3 rest_light = vec3(0.0), rest_lit = vec3(0.0);
     float rest_through = 1.0, rest_absorbed = 0.0, rest_lit_t = 1.0e30;
 
+    // (an all but opaque layer ends the walk there: the query's candidates past it culled, its own met)
+    float limit = distance;
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, effects, gl_RayFlagsNoneEXT, LT2_EFFECTS_MASK, origin, 0.0, direction,
         distance))
@@ -259,8 +263,13 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
             rest_light += vec3(1.0e-6);
             continue;
         }
-        if (!lt2_effects_hit(quad, origin, direction, 0.0, distance, t, layer))
+        if (!lt2_effects_hit(quad, origin, direction, 0.0, limit, t, layer))
             continue;
+        if (layer.a < LT2_EFFECTS_OPAQUE || (layer.a > 1.5 && layer.a - 2.0 < LT2_EFFECTS_OPAQUE))
+        {
+            rayQueryGenerateIntersectionEXT(q, t);
+            limit = t;
+        }
         // (into the kept ones in order, the farthest of them out; constant indices, so the arrays stay in registers)
         uvec2 item = uvec2(packHalf2x16(layer.rg), packHalf2x16(layer.ba));
         for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
