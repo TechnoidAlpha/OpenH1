@@ -106,6 +106,10 @@ int halo_push_to_talk_held(void);
 settings name them) are held now: the practice keys' (game.practice_*_key),
 which are not keyboard actions */
 int halo_named_binding_held(const char *setting);
+/* whether keys named so ("F5", "F5, Mouse 4") are held now, from the raw
+keyboard (the game's input_key_is_down sees keys only while a line is typed
+or the console is up): the agent link's choices' F5 to F7 */
+int halo_named_keys_held(const char *names);
 /* whether the HUD's button prompts name the keyboard and mouse's bindings
 in place of the controller's buttons (input.button_prompts: "auto" follows
 the device the first player played with last); the first binding of an
