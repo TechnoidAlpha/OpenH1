@@ -594,6 +594,17 @@ static const struct config_setting config_settings[] =
 		"and a lower frame rate. Vulkan where the GPU has ray queries, with\n"
 		"display.dynamic_lights \"enhanced\"; off elsewhere. Off, nothing of it\n"
 		"runs (port/linux/game/lt_lights.h)." },
+	{ "display.rt_auto_exposure", _config_boolean, "true", "HALO_RT_AUTO_EXPOSURE", _environment_value, _platform_all,
+		"With display.ray_traced_lighting: the view's exposure follows its\n"
+		"light part of the way, as eyes adapt between a room and the outdoors,\n"
+		"metered on the GPU from the surfaces (not the sky): a sunlit outdoor\n"
+		"frame, and frames near it, as the classic picture shows them, a room\n"
+		"the sun reaches only by bounces up to two stops brighter, a\n"
+		"brighter frame up to one stop darker, still darker or brighter than\n"
+		"the other (the levels' moods kept); the light adapts in about 0.4 s\n"
+		"into the light, 1.5 s into the dark. false: exposure 1, the light as\n"
+		"the pass makes it. Nothing without the ray-traced lighting (xgpu_hdr.h's\n"
+		"XGPU_HDR_CAMERA_KEY)." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"

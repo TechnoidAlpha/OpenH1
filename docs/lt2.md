@@ -38,7 +38,7 @@ Rules every lane keeps:
   images, sparse work compacted into a list the GPU counts and launched with `xgpu_vulkan_lt2_dispatch_indirect`.
   A kernel per case, not one kernel branching on flags (NVIDIA's register cliff at 168/255).
 - Every lane's output can be seen alone: `HALO_LT2_VIEW=vis|still|direct|movers|reflect|lights`. `HALO_LT2_VIEW=cycle`
-  shows each in turn (none first), 32 frames each (`cycle:<n>`): one run's shots every 8 x 32 = 256 frames step one
+  shows each in turn (none first), 32 frames each (`cycle:<n>`): one run's shots every 9 x 32 = 288 frames (8 views) step one
   view a shot, so every view comes from a single run.
 
 ## Who owns what

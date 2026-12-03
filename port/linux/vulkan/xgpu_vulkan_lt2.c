@@ -9,6 +9,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt.h"
 #include "host.h"
 
@@ -81,6 +82,8 @@ static struct
 	struct xgpu_vulkan_image *low[5], *light_low;
 	struct xgpu_vulkan_buffer *frame_buffer;
 	unsigned long frames;
+	/* lane V made and bound the fog grid this frame */
+	int volume;
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -104,7 +107,7 @@ int xgpu_vulkan_lt2_on(void)
 	if (!lt2.read)
 	{
 		const char *given = getenv("HALO_LT2"), *view = getenv("HALO_LT2_VIEW");
-		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights" };
+		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume" };
 		int k;
 
 		lt2.read = 1;
@@ -126,7 +129,7 @@ int xgpu_vulkan_lt2_view(void)
 {
 	(void)xgpu_vulkan_lt2_on();
 	if (lt2.cycle_hold)
-		return (int)((lt2.cycle_frames / lt2.cycle_hold) % (LT2_VIEW_LIGHTS + 1));
+		return (int)((lt2.cycle_frames / lt2.cycle_hold) % (LT2_VIEW_VOLUME + 1));
 	return lt2.view;
 }
 
@@ -767,6 +770,7 @@ void xgpu_vulkan_lt2_prepare(void)
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
+	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_up.comp");
@@ -900,6 +904,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	frame.delta = (float)(now - before);
 	before = now;
 	frame.cut = cut;
+	/* (the exposure snaps on a cut, not adapting across it) */
+	if (cut)
+		xgpu_vulkan_exposure_cut();
 	if (xgpu_vulkan_stream_material_targets(materials))
 		memcpy(frame.materials, materials, sizeof(materials));
 
@@ -990,6 +997,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	xgpu_vulkan_lt2_still_draw(&frame);
 	xgpu_vulkan_lt2_direct_draw(&frame);
 	xgpu_vulkan_lt2_movers_draw(&frame);
+	/* (the lit air: after the direct light and the probes it reads) */
+	lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
 	xgpu_vulkan_lt2_reflect_draw(&frame);
 	xgpu_vulkan_lt2_effects_debug(&frame);
 
@@ -1076,4 +1085,12 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (the pre-pass's end's own owner again: its caller's, xgpu_vulkan_stream.c's PASS_OWNER_AO) */
 	xgpu_vulkan_pass_owner("AO");
 	return drawn;
+}
+
+/* whether this frame made lane V's fog grid (the light grid with its fog
+layers, bound for the compose and the transparents); 0 none (no fog, or lt2
+off) */
+int xgpu_vulkan_lt2_volume_drawn(void)
+{
+	return lt2.on && lt2.volume;
 }

@@ -1,0 +1,104 @@
+// LT2_VOLUME_GRID.COMP
+//
+// lt2, lane V (lt/lt2_volume.glsl): the light grid with the fog's layers, a thread a column (and one a texel of the
+// last row, past the columns): along the column's ray, slice by slice, lane D's light in the air copied (its e0, e1),
+// the fog's in-scattered light from the eye to each cell's middle and the transmittance there (lt/indirect.glsl's
+// grid_fog: a step from one cell's middle to the next, the first from the eye, its light the mean of the two cells'),
+// and the fog screen's (grid_fog_screen). A cell lane D left dark (hidden behind the surfaces, or no light at all)
+// carries the light of the one before it (the open air's, 1, before any), so that a seen point's trilinear read at a
+// surface's edge takes the air's light, not black.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners;
+#include "lt2_common.glsl"
+#include "lt2_volume.glsl"
+#include "lt2_lights.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// the light at a cell over the open air's, toward the eye along v (lt/lt2_volume.glsl), from lane D's e0 and e1;
+// false where D left it dark
+bool lt2_volume_light(vec4 a, vec4 b, vec3 v, vec3 open, out vec3 relative)
+{
+    vec3 e0 = max(a.rgb, vec3(0.0));
+    float lum = dot(e0, vec3(0.2126, 0.7152, 0.0722));
+    relative = vec3(1.0);
+    if (!(lum > 0.0))
+        return false;
+    float phase = max(1.0 + 1.5 * own.mode.z * dot(b.rgb, v) / lum, 0.0);
+    relative = e0 * phase / open;
+    return true;
+}
+
+void main()
+{
+    ivec2 column = ivec2(gl_GlobalInvocationID.xy);
+    if (column.x >= LT2_VOLUME_W || column.y > LT2_VOLUME_H)
+        return;
+    float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+    bool air = textureSize(lt2_float[LT2_VOLUME_AIR], 0).x == 2 * LT2_VOLUME_W;
+    // (the open air's light: the suns' P / 4 and the sky's mean)
+    vec3 open = lt2_volume_sky_mean();
+    for (int i = 0; i < lt2_sun_count(); i++)
+        open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
+    bool lit = own.mode.x > 0.5 && air && max(open.r, max(open.g, open.b)) > 1.0e-6;
+    open = max(open, vec3(1.0e-6));
+    Fog fog = lt2_volume_fog();
+    if (column.y == LT2_VOLUME_H)
+    {
+        // (the last row: its texel column.x of each quarter)
+        int row = LT2_VOLUME_ROWS - 1;
+        for (int q = 0; q < 4; q++)
+        {
+            int x = q * LT2_VOLUME_W + column.x;
+            vec4 value = x == 0 ? vec4(own.corners) : x == 1 ? vec4(near, far, 0.0, 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL ? own.plane : x == LT2_VOLUME_FOG_TEXEL + 1 ? own.atmospheric :
+                x == LT2_VOLUME_FOG_TEXEL + 2 ? own.planar : x == LT2_VOLUME_FOG_TEXEL + 3 ? vec4(open, own.mode.y) :
+                x == LT2_VOLUME_FOG_TEXEL + 4 ? own.screen : vec4(0.0);
+            imageStore(lt2_float_out[LT2_VOLUME_GRID], ivec2(x, row), value);
+        }
+        return;
+    }
+    vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
+    // (one unit along the eye's axis a unit of z: the point at view distance z is the eye's plus it by z)
+    vec3 eye = pass.camera[0].xyz;
+    vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
+    float share = fog_eye_share(fog, eye, own.mode.y);
+    vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
+    bool fogged = fog_present(fog), screened = own.screen.z > 0.0;
+    vec3 scattered = vec3(0.0), screen_scattered = vec3(0.0), light_before = vec3(1.0), carried = vec3(1.0);
+    vec2 before = vec2(0.0);
+    float screen_before = 0.0;
+    for (int s = 0; s < LT2_VOLUME_D; s++)
+    {
+        ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
+        vec4 a = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel, 0) : vec4(0.0);
+        vec4 b = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0) : vec4(0.0);
+        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
+        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
+        vec3 relative;
+        if (lit && lt2_volume_light(a, b, v, open, relative))
+            carried = relative;
+        vec3 light = lit ? carried : vec3(1.0);
+        vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
+        light_before = light;
+        float z = lt2_volume_z(float(s) + 0.5, near, far);
+        vec4 fogged_cell = vec4(0.0, 0.0, 0.0, 1.0);
+        if (fogged)
+        {
+            vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
+            vec2 change = fog_shares(after, share) - fog_shares(before, share);
+            scattered += (atmospheric * change.x + planar * change.y) * step_light;
+            before = after;
+            fogged_cell = vec4(scattered, (1.0 - after.x) * (1.0 - after.y));
+        }
+        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(2 * LT2_VOLUME_W, 0), fogged_cell);
+        if (screened)
+        {
+            float after = fog_screen_ramp(own.screen, z);
+            screen_scattered += screen_colour * (after - screen_before) * step_light;
+            screen_before = after;
+        }
+        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(0.0, screen_scattered));
+    }
+}

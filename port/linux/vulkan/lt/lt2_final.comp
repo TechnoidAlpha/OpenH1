@@ -21,6 +21,7 @@
 #define LT2_OWN vec4 preview;
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
+#include "lt2_volume_read.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -83,6 +84,13 @@ void main()
     case LT2_VIEW_REFLECT:
         diffuse = vec3(0.0);
         break;
+    case LT2_VIEW_VOLUME:
+    {
+        vec4 air = lt2_volume_at(pixel);
+        diffuse = air.rgb + vec3(1.0 - air.a);
+        shine = vec3(0.0);
+        break;
+    }
     }
     diffuse = max(diffuse, vec3(0.0));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 1.0));
