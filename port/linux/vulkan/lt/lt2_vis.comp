@@ -12,13 +12,18 @@
 // - the structure: its nearest hit, unless that one faces away from the eye (a one-sided face the raster culls, met in
 //   the segment before the drawn one): then walked again with every triangle a candidate and the faces turned as that
 //   one left out, the hit found there taken where it faces the eye;
-// - an object: its nearest hit where it is the owner's instance; else (an opaque triangle of another object in the
-//   segment, committed in the hardware unseen) walked again with every triangle a candidate and only the owner's
-//   taken; failing that the nearest hit where it lies at the drawn distance within a tight tolerance (an owner the
-//   scene names otherwise), else none (an object the scene does not hold: never the structure behind it);
+// - an object: its nearest hit where it is the owner's, among the objects and the structure's mask both: a static
+//   placement (a tree, a rock, a crate) is in the scene as the structure is (world_rt.c's world_rt_frame: owner 0,
+//   the structure's kind, its sun shadow the lightmap's), though the pre-pass names it by its object
+//   (world_ao.c's rays_owner), so a hit of custom index 0 on a mesh other than the structure's own (the light store's,
+//   lt/store.glsl's header) is the owner's too; else (an opaque triangle of another instance in the segment,
+//   committed in the hardware unseen) walked again with every triangle a candidate and only the owner's taken;
+//   failing that the nearest hit where it lies at the drawn distance within a tight tolerance (an owner the scene
+//   names otherwise), else none (an object the scene does not hold: never the structure behind it);
 // - the weapon in hand: its nearest hit.
-// A hit's mesh must have a record. The kind: the structure; a still object (its scene record's still bit, #1706); a
-// moving one; the weapon in hand. LT2_VIS_NONE where the pixel has no surface or none was found.
+// A hit's mesh must have a record. The kind: the structure (the structure's mesh, or any of owner 0's where the store
+// names none); a still object (a static placement, or its scene record's still bit, #1706); a moving one; the weapon
+// in hand. LT2_VIS_NONE where the pixel has no surface or none was found.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "lt2_common.glsl"
@@ -28,6 +33,28 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 // (any owner: a candidate of any instance under the mask taken)
 #define LT2_VIS_ANY 0xffffffffu
+// the objects as the eye sees them and the static placements, which are the structure's kind
+#define LT2_VIS_MASK_PLACED (LT2_VIS_MASK_OBJECTS | LT2_VIS_MASK_STRUCTURE)
+
+// the structure's own mesh (lt/store.glsl's header, STORE_HEADER + 1 in mesh 0's record; 0 none)
+uint lt2_vis_structure_mesh()
+{
+    return table.words[1u];
+}
+
+// an instance (custom index, mesh, its id in the scene copy) is a pixel's owner's: owner's own, or for an object's
+// pixel a static placement's: custom index 0 on a mesh not the structure's; where the store names no mesh
+// (HALO_LT_STORE=0, or not made yet) one whose scene record names an object (the structure's names none)
+bool lt2_vis_owned(uint custom, uint mesh, uint instance, uint owner)
+{
+    if (owner == LT2_VIS_ANY || custom == owner)
+        return true;
+    if (owner == 0u || custom != 0u)
+        return false;
+    uint structure = lt2_vis_structure_mesh();
+    return structure != 0u ? mesh != structure :
+        table.words[lt2_vis_instance_at(instance) + SCENE_INSTANCE_OBJECT] != 0xffffffffu;
+}
 
 // the segment's tolerance either side of the drawn distance (lt/store.glsl's store_pixel, lt/indirect.glsl's
 // reflection_strength), and the tight one an object's hit of another owner is taken within
@@ -61,7 +88,9 @@ Lt2VisHit lt2_vis_walk(vec3 eye, vec3 d, float start, float end, uint mask, bool
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, all ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsNoneEXT, mask,
         eye + d * start, 0.0, d, end - start))
     {
-        if (owner != LT2_VIS_ANY && uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)) != owner)
+        if (!lt2_vis_owned(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+            uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), owner))
             continue;
         if (turned != 2u && (rayQueryGetIntersectionFrontFaceEXT(q, false) ? 0u : 1u) == turned)
             continue;
@@ -145,21 +174,22 @@ void main()
             if (again.found && lt2_vis_facing(again, d))
                 h = again;
         }
-        kind = LT2_VIS_KIND_STRUCTURE;
+        uint structure = lt2_vis_structure_mesh();
+        kind = structure == 0u || h.mesh == structure ? LT2_VIS_KIND_STRUCTURE : LT2_VIS_KIND_STILL;
     }
     else
     {
-        h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_OBJECTS, false, owner, 2u, cone);
-        if (h.found && h.custom != owner)
+        h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, false, owner, 2u, cone);
+        if (h.found && !lt2_vis_owned(h.custom, h.mesh, h.instance, owner))
         {
-            Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_OBJECTS, true, owner, 2u, cone);
+            Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, true, owner, 2u, cone);
             if (again.found)
                 h = again;
             else if (abs(h.t - distance) > lt2_vis_tight(distance))
                 h.found = false;
         }
-        kind = h.found && (table.words[lt2_vis_instance_at(h.instance) + SCENE_INSTANCE_FLAGS] &
-            SCENE_INSTANCE_STILL_BIT) != 0u ? LT2_VIS_KIND_STILL : LT2_VIS_KIND_MOVING;
+        kind = h.found && (h.custom == 0u || (table.words[lt2_vis_instance_at(h.instance) + SCENE_INSTANCE_FLAGS] &
+            SCENE_INSTANCE_STILL_BIT) != 0u) ? LT2_VIS_KIND_STILL : LT2_VIS_KIND_MOVING;
     }
     imageStore(lt2_uint_out[LT2_IMAGE_VIS], pixel, h.found && lt2_vis_recorded(h) ?
         lt2_vis_encode(h.mesh, h.triangle, h.bary, h.instance, kind) : none);
