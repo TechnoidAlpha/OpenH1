@@ -32,6 +32,10 @@ shared uint tile_low[3], tile_high[3];
 shared uint tile_count, tile_directed;
 // the tile's shapes, decoded once (lt2_shape_pack's six rows each)
 shared vec4 tile_shapes[PROXIES_MOST * 6u];
+// each thread's point (and its object's slot) and normal (and kind), for its 2x2 quad's sharing of the shapes' work,
+// and its part of the quad's products
+shared vec4 quad_point[64], quad_normal[64];
+shared float quad_open[64], quad_left[64];
 
 // (floats ordered as unsigned words, for the tile's box by atomics)
 uint lt2_order(float x)
@@ -235,8 +239,11 @@ void main()
     }
     barrier();
 
-    ivec2 pixel;
-    bool inside = lt2_pixel(pixel);
+    // (the thread's pixel: four threads in a row a 2x2 quad, four quads a row, so a quad shares the shapes' work)
+    uint quad = thread >> 2, lane = thread & 3u;
+    ivec2 pixel = ivec2(gl_WorkGroupID.xy) * 8 + ivec2((quad & 3u) * 2u + (lane & 1u), (quad >> 2) * 2u + (lane >> 1)) +
+        pass.rectangle.xy;
+    bool inside = all(lessThan(pixel, pass.rectangle.zw));
     vec3 p = vec3(0.0), n = vec3(0.0, 0.0, 1.0), shaded = n;
     uint owner = 0u, kind = LT2_VIS_KIND_NONE;
     vec4 direction = vec4(0.0);
@@ -277,6 +284,8 @@ void main()
         }
     if (directed)
         atomicOr(tile_directed, 1u);
+    quad_point[thread] = vec4(p, own_slot);
+    quad_normal[thread] = vec4(n, shadowed && inside ? float(kind) : -1.0);
     barrier();
 
     // the tile's proxies: a thread a proxy, those whose bound grown by the shadow's reach meets the tile's box
@@ -295,11 +304,68 @@ void main()
     }
     barrier();
 
+    // the shapes' shadows: where the quad's four pixels are of one surface (one kind, one object, normals and points
+    // close), each of them takes a quarter of the shapes at its own point, and each pixel the product of the four
+    // (the occlusion is smooth over two pixels); else each pixel all of them
+    float distance = length(p - pass.camera[0].xyz);
+    bool split = shadowed && inside;
+    for (uint other = 0u; other < 4u && split; other++)
+    {
+        uint at = (quad << 2) | other;
+        split = quad_normal[at].w == float(kind) && quad_point[at].w == own_slot &&
+            dot(quad_normal[at].xyz, n) > 0.9 && length(quad_point[at].xyz - p) < 0.02 * distance + 0.02;
+    }
+    // (every pair of the quad: the four come to the same answer)
+    for (uint first = 0u; first < 4u && split; first++)
+        for (uint second = first + 1u; second < 4u && split; second++)
+        {
+            vec4 pa = quad_point[(quad << 2) | first], pb = quad_point[(quad << 2) | second];
+            vec4 na = quad_normal[(quad << 2) | first], nb = quad_normal[(quad << 2) | second];
+            split = na.w == nb.w && pa.w == pb.w && dot(na.xyz, nb.xyz) > 0.9 &&
+                length(pa.xyz - pb.xyz) < 0.02 * distance + 0.02;
+        }
+    vec3 L = directed ? normalize(direction.xyz) : n;
+    float share = directed ? clamp(direction.w, 0.0, 1.0) : 0.0, k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
+    float left = 1.0, open = 1.0;
+    if (shadowed && inside)
+    {
+        // (the share from the dominant direction: each shape's soft shadow about it; the rest, the light from every
+        // side: the share of the cosine-weighted hemisphere each shape leaves. Off the surface a little, so a shape
+        // resting on it is not inside the receiver's own point)
+        vec3 from = p + n * 0.005;
+        uint listed = tile_count, step = split ? 4u : 1u;
+        for (uint k_item = split ? lane : 0u; k_item < listed && (left > 0.0 || open > 0.0); k_item += step)
+        {
+            Lt2Shape shape = lt2_shape_unpack(k_item * 6u);
+            if (shape.owner == own_slot)
+                continue;
+            if (directed)
+                left *= lt2_shape_cover(shape, from, L, k);
+            // (the light from every side: past the shape's reach none, faded to it over its last fifth)
+            float away = length(shape.centre - from);
+            if (away < shape.reach)
+                open *= 1.0 - (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
+                    (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
+                    lt2_capsule_occlusion(shape.a, shape.b, shape.radius, from, n));
+        }
+    }
+    quad_open[thread] = open;
+    quad_left[thread] = left;
+    barrier();
+    if (split)
+    {
+        uint at = quad << 2;
+        open = quad_open[at] * quad_open[at + 1u] * quad_open[at + 2u] * quad_open[at + 3u];
+        left = quad_left[at] * quad_left[at + 1u] * quad_left[at + 2u] * quad_left[at + 3u];
+    }
+
     if (!inside)
         return;
     vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
     if (has_light)
         result.rgb = lt2_harmonics_light(harmonics, shaded);
+    if (shadowed)
+        result.a = clamp(1.0 - share * (1.0 - left) - (1.0 - share) * (1.0 - open), 0.0, 1.0);
 #ifdef LT2_MOVERS_DEBUG
     // (HALO_LT2_MOVERS_DEBUG: an object's pixel shows the finer cascade's state about it: magenta the grid not read;
     // else r 1 inside the box, g the share of its 8 probes filled for their cells, b the share of those in the open)
@@ -349,32 +415,6 @@ void main()
             result.rgb = mode == 1u ? lt2_probes_debug(p, shaded) : lt2_probes_debug_probe(p, int(mode));
     }
 #endif
-    if (shadowed)
-    {
-        // (the share from the dominant direction: each shape's soft shadow about it; the rest, the light from every
-        // side: the share of the cosine-weighted hemisphere each shape leaves)
-        vec3 L = directed ? normalize(direction.xyz) : n;
-        float share = directed ? clamp(direction.w, 0.0, 1.0) : 0.0, k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
-        // (off the surface a little, so a shape resting on it is not inside the receiver's own point)
-        vec3 from = p + n * 0.005;
-        float left = 1.0, open = 1.0;
-        uint listed = tile_count;
-        for (uint k_item = 0u; k_item < listed && (left > 0.0 || open > 0.0); k_item++)
-        {
-            Lt2Shape shape = lt2_shape_unpack(k_item * 6u);
-            if (shape.owner == own_slot)
-                continue;
-            if (directed)
-                left *= lt2_shape_cover(shape, from, L, k);
-            // (the light from every side: past the shape's reach none, faded to it over its last fifth)
-            float away = length(shape.centre - from);
-            if (away < shape.reach)
-                open *= 1.0 - (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
-                    (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
-                    lt2_capsule_occlusion(shape.a, shape.b, shape.radius, from, n));
-        }
-        result.a = clamp(1.0 - share * (1.0 - left) - (1.0 - share) * (1.0 - open), 0.0, 1.0);
-    }
 #ifdef LT2_MOVERS_DEBUG
     // (=10: at the structure, the shapes: 1 none in the window, 0.65 none reaching the tile, 0.35 some, 0.1 the
     // block's count past the most)
