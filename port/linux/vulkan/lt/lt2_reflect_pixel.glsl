@@ -22,6 +22,66 @@ struct Lt2ReflectPixel
     ivec2 light_pixel;
 };
 
+// ---------- an object's reflection scale against its own surroundings
+//
+// A structure material's scale is measured on its own triangles (lt2_reflect_measure.comp: classic's term over the
+// light it traces there). An object's is not: an object moves, and a model material's measured scale was its cube
+// map's mean over the level's mean traced light, about 27 on b30, whose interiors pull that mean down, so a Warthog or
+// a weapon in the sunlit outdoors reflected some 10 times classic (the maintainer's preview 0.1 over it). Here an
+// object's reflection is lifted by its cube map's mean (classic's typical reflection, per unit of the albedo) over the
+// mean light about the reflecting point (the probes' first harmonic there: the radiance's mean over the sphere, what a
+// mirror at the point would see on average): classic's typical brightness against the light that surrounds it. Its
+// material: the vis's hit's model material; on a miss (the vis misses a moving object, and is not taken for the
+// first-person weapon at all), the level's typical model cube map's mean (the mean of the cube maps' means, the
+// scale buffer's), the same every frame. The ceiling (lt2_reflect_scale_ceiling) as before.
+
+// the level's typical cube map's mean, worked out by each group at its start (lt2_reflect_typical_begin, every thread
+// before any returns): the mean of the cube maps' sphere means the scale buffer holds (LT2_SCALE_CUBE_MEANS, by slot)
+shared float lt2_reflect_typical_sums[64], lt2_reflect_typical_counts[64];
+float lt2_reflect_cube_typical = 0.0;
+// (the debug views': how the pixel's scale was found, LT2_REFLECT_SCALE_*)
+#define LT2_REFLECT_SCALE_STRUCTURE 0u
+#define LT2_REFLECT_SCALE_MODEL 1u
+#define LT2_REFLECT_SCALE_OBJECT_UNKNOWN 2u
+#define LT2_REFLECT_SCALE_STRUCTURE_UNKNOWN 3u
+#define LT2_REFLECT_SCALE_TABLE 4u
+uint lt2_reflect_scale_kind = 0u;
+
+void lt2_reflect_typical_begin()
+{
+    uint thread = gl_LocalInvocationIndex;
+    float sum = 0.0, count = 0.0;
+    for (uint slot = thread; slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS; slot += 64u)
+    {
+        float mean = uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_MEANS + slot]);
+        if (mean > 0.0 && !isinf(mean) && !isnan(mean))
+        {
+            sum += mean;
+            count += 1.0;
+        }
+    }
+    lt2_reflect_typical_sums[thread] = sum;
+    lt2_reflect_typical_counts[thread] = count;
+    barrier();
+    float all_sum = 0.0, all_count = 0.0;
+    for (uint k = 0u; k < 64u; k++)
+    {
+        all_sum += lt2_reflect_typical_sums[k];
+        all_count += lt2_reflect_typical_counts[k];
+    }
+    lt2_reflect_cube_typical = all_count > 0.0 ? all_sum / all_count : 0.0;
+}
+
+// the mean light about the point p (the probes' first harmonic's luminance, Y0 l0: the radiance's mean over the
+// sphere); 0 where the probes have none there
+float lt2_reflect_surroundings(vec3 p, vec3 n)
+{
+    Lt2Harmonics h;
+    if (!lt2_probe_harmonics(p, n, h))
+        return 0.0;
+    return max(lt2_luminance(LT2_PROBES_Y0 * h.l0), 0.0);
+}
+
 // the pixel's vis as the reflection takes it: the first-person weapon's not (as none found): its vis is found
 // against the weapon's instances as last drawn, which a weapon that sways or bobs (the player moving) misses and one
 // held still finds, so its material, and with it its reflection's scale and roughness, came and went with the
@@ -83,13 +143,40 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
     Lt2Vis seen = lt2_reflect_vis(r);
     uint material = seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(seen.mesh, seen.triangle);
-    float derived = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
-    scale = seen.kind == LT2_VIS_KIND_NONE ? derived : lt2_material_reflection_scale(material, derived);
-    // (the derived scale lifts no higher than classic's brightest (lt2_reflect_scale_ceiling); the material table's,
-    // where it sets one, is the maintainer's and taken as it is)
+    uint bits = material < LT2_SCALE_MATERIALS ? table.words[LT2_EVAL_WORDS(material) + 1u] : 0u;
+    bool object = r.owner != 0u;
     vec3 traced = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met);
+    float derived;
+    if (object && (material >= LT2_SCALE_MATERIALS || (bits & 15u) == LT2_EVAL_CLASS_MODEL))
+    {
+        // (an object's: its cube map's mean over the mean light about it, above)
+        uint slot = material < LT2_SCALE_MATERIALS ? table.words[LT2_EVAL_WORDS(material) + LT2_EVAL_CUBE_SLOT] : 0u;
+        float cube = slot != 0u && slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS ?
+            uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_MEANS + slot]) : 0.0;
+        lt2_reflect_scale_kind = cube > 0.0 ? LT2_REFLECT_SCALE_MODEL : LT2_REFLECT_SCALE_OBJECT_UNKNOWN;
+        if (!(cube > 0.0))
+            cube = lt2_reflect_cube_typical;
+        // (no probes there: the traced reflection's own luminance, the lift then classic's mean itself)
+        float about = lt2_reflect_surroundings(r.p + n * lt2_ray_lift(wide), n);
+        if (!(about > 0.0))
+            about = lt2_luminance(traced);
+        derived = cube > 0.0 && about > 0.0 ? cube / about : 1.0;
+    }
+    else
+    {
+        lt2_reflect_scale_kind = seen.kind == LT2_VIS_KIND_NONE ? LT2_REFLECT_SCALE_STRUCTURE_UNKNOWN :
+            LT2_REFLECT_SCALE_STRUCTURE;
+        derived = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
+    }
+    scale = material < LT2_SCALE_MATERIALS ? lt2_material_reflection_scale(material, derived) : derived;
+    if (scale != derived)
+        lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
+    // (the derived scale lifts no higher than classic's brightest (lt2_reflect_scale_ceiling); the material table's,
+    // where it sets one, is the maintainer's and taken as it is. scale out: the lift taken, for the views)
     vec3 radiance = scale == derived ? lt2_reflect_scaled(traced, scale, lt2_reflect_scale_ceiling(material)) :
         traced * scale;
+    if (lt2_luminance(traced) > 0.0)
+        scale = lt2_luminance(radiance) / lt2_luminance(traced);
 
     // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
     // sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the reflection's: so

@@ -77,6 +77,11 @@
 // (lt2_shine_albedo_ratio's luminance at every pixel, the same heat map; magenta where the material has a specular
 // pass but no reflection, LT2_SHINE_NO_REFLECTION)
 #define LT2_REFLECT_DEBUG_SHINE 9u
+// (how the reflection's scale was found: green an object's model material found by the vis (its cube map's mean
+// over the light about it), red an object the vis missed or the first-person weapon (the level's typical cube map's),
+// grey the structure's measured scale, yellow a structure pixel the vis missed (the level's), blue the material
+// table's; the effective lift is view 8's)
+#define LT2_REFLECT_DEBUG_SCALE_KIND 10u
 // (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
 vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
 

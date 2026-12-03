@@ -25,6 +25,8 @@ layout(local_size_x = 64) in;
 
 void main()
 {
+    // (every thread, before any returns: the level's typical cube map's mean, lt2_reflect_pixel.glsl's)
+    lt2_reflect_typical_begin();
     uint item = gl_GlobalInvocationID.x;
     if (item >= min(LIST[3], pass.lane[LT2_LANE_REFLECT].y))
         return;
@@ -49,6 +51,16 @@ void main()
     float scale, shine;
     vec3 radiance = lt2_reflect_pixel(r, scale, shine);
     uint debug = pass.lane[LT2_LANE_REFLECT].w;
+    if (debug == LT2_REFLECT_DEBUG_SCALE_KIND)
+    {
+        vec3 kind = lt2_reflect_scale_kind == LT2_REFLECT_SCALE_MODEL ? vec3(0.0, 1.0, 0.0) :
+            lt2_reflect_scale_kind == LT2_REFLECT_SCALE_OBJECT_UNKNOWN ? vec3(1.0, 0.0, 0.0) :
+            lt2_reflect_scale_kind == LT2_REFLECT_SCALE_STRUCTURE_UNKNOWN ? vec3(1.0, 1.0, 0.0) :
+            lt2_reflect_scale_kind == LT2_REFLECT_SCALE_TABLE ? vec3(0.0, 0.0, 1.0) : vec3(0.5);
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(kind,
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
     if (debug == LT2_REFLECT_DEBUG_SCALE)
     {
         imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(lt2_reflect_heat(scale),
