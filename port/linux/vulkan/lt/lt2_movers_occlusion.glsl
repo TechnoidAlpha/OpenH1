@@ -30,8 +30,8 @@ float lt2_sphere_occlusion(vec3 centre, float radius, vec3 p, vec3 n)
     return nl > 0.0 ? nl / h2 : 0.0;
 }
 
-// a capsule's (segment a to b, radius r): its tube as a line 2r wide above the tangent plane in closed form, plus its
-// caps' spheres by how much of each shows past the tube, never less than the sphere at the segment's nearest point
+// a capsule's (segment a to b, radius r): its tube as a line 2r wide above the tangent plane in closed form, never less
+// than the sphere at the segment's nearest point (the reference adds its caps' spheres too: below)
 float lt2_capsule_occlusion(vec3 a, vec3 b, float radius, vec3 p, vec3 n)
 {
     vec3 axis = b - a;
@@ -65,14 +65,10 @@ float lt2_capsule_occlusion(vec3 a, vec3 b, float radius, vec3 p, vec3 n)
             nu / (2.0 * (h2 + t1 * t1));
         line = 2.0 * radius * h / LT2_OCCLUSION_PI * (f1 - f0);
     }
-    vec3 to_a = p - a, to_b = p - b;
-    float la = length(to_a), lb = length(to_b);
-    float weight_a = la > 0.0 ? 0.5 * (1.0 - dot(axis, to_a) / la) : 0.5;
-    float weight_b = lb > 0.0 ? 0.5 * (1.0 + dot(axis, to_b) / lb) : 0.5;
-    float occlusion = line + weight_a * lt2_sphere_occlusion(a, radius, p, n) +
-        weight_b * lt2_sphere_occlusion(b, radius, p, n);
+    // (lt2's: the caps' spheres left out, the line and the nearest point's sphere alone: the caps are a small share
+    // of a limb's occlusion seen from the ground, at two thirds of the form's cost)
     vec3 closest = a + clamp(s0, 0.0, len) * axis;
-    return clamp(max(occlusion, lt2_sphere_occlusion(closest, radius, p, n)), 0.0, 1.0);
+    return clamp(max(line, lt2_sphere_occlusion(closest, radius, p, n)), 0.0, 1.0);
 }
 
 // an edge's term of a polygon's form factor at p (normal n): the angle it subtends times n . its plane's unit normal

@@ -26,7 +26,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define LT2_SHADOW_NEAR 0.01
 // the least occlusion of the light from every side worth computing (a shape is left out where its occlusion is
 // under it, faded to it)
-#define LT2_AO_LEAST 0.02
+#define LT2_AO_LEAST 0.04
 
 shared uint tile_low[3], tile_high[3];
 shared uint tile_count, tile_directed;
