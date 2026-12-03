@@ -238,6 +238,27 @@ bool lt2_surface(ivec2 pixel, out vec3 p, out vec3 n, out vec3 shaded, out uint 
         all(lessThan(pixel, pass.corners.zw));
 }
 
+// a point of the unit disk from two uniform numbers, area-preserving (Shirley and Chiu's concentric map): lights'
+// and suns' disks
+vec2 lt2_concentric(vec2 xi)
+{
+    vec2 o = xi * 2.0 - 1.0;
+    if (o.x == 0.0 && o.y == 0.0)
+        return vec2(0.0);
+    float r, theta;
+    if (abs(o.x) > abs(o.y))
+    {
+        r = o.x;
+        theta = 0.78539816 * (o.y / o.x);
+    }
+    else
+    {
+        r = o.y;
+        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
+    }
+    return r * vec2(cos(theta), sin(theta));
+}
+
 // the pixel's ray through the window's view (lt/camera.glsl's, not a unit long). The first-person weapon's pixels have
 // a projection of their own (lt/e1.frag's pixel_ray, its owner's): lane B's vis takes that into account; the other
 // lanes take the point from the vis's triangle, never from this ray

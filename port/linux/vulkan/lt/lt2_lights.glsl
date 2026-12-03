@@ -104,25 +104,6 @@ Lt2LightMore lt2_light_more(uint row)
     return m;
 }
 
-// a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map, lt/e1.frag's concentric)
-vec2 lt2_concentric(vec2 xi)
-{
-    vec2 o = xi * 2.0 - 1.0;
-    if (o.x == 0.0 && o.y == 0.0)
-        return vec2(0.0);
-    float r, theta;
-    if (abs(o.x) > abs(o.y))
-    {
-        r = o.x;
-        theta = 0.78539816 * (o.y / o.x);
-    }
-    else
-    {
-        r = o.y;
-        theta = 1.57079633 - 0.78539816 * (o.x / o.y);
-    }
-    return r * vec2(cos(theta), sin(theta));
-}
 
 // ---------- the suns
 
