@@ -3823,6 +3823,14 @@ static const struct config_setting config_settings[] =
 		"share of the GPU's time (the shares hold whatever clock the GPU runs\n"
 		"at); 0 never. The Vulkan builds; read by the host from the file\n"
 		"(port/android/host/host_common.c)." },
+	{ "debug.kernel_times", _config_integer, "0", "HALO_KERNEL_TIMES", _environment_value, _platform_all,
+		"Every this many frames, time each unit of the frame's GPU work on its\n"
+		"own (each kernel launched, a pass's draws of each kind or category,\n"
+		"the ray-traced scene's builds, each setting's work) and log, every 30\n"
+		"timed frames, each one's milliseconds and count a frame and their total\n"
+		"against the frame's GPU time (tools/kernel_times.py reads them); 0\n"
+		"never. The Vulkan builds, from the environment variable alone for now\n"
+		"(port/linux/vulkan/xgpu_vulkan.c's kt_create)." },
 	{ "debug.memory_watch", _config_boolean, "true", "HALO_MEMORY_WATCH", _environment_value, _platform_android | _platform_guest,
 		"Notice the game's writes to cached textures and vertices by page\n"
 		"protection; false compares page contents once a frame instead, which is\n"
