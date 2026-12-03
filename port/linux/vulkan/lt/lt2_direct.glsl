@@ -415,7 +415,11 @@ vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 // Fresnel term: the specular-pass albedo the frame lane multiplies by is the material's at the view already (its
 // perpendicular / parallel brightness by the view's angle, as classic's pass has it). The value: the light's E / pi
 // (lane D's lt2_light_unshadowed, the cosine at the shaded normal in it) x pi D Vis x the shadow ray's visibility:
-// radiance toward the eye per unit of that albedo.
+// radiance toward the eye per unit of that albedo. The light's full colour, not classic's: classic's pass weighs
+// the highlight by the light's brightness alone (_rasterizer_environment_specular_light_begin's
+// real_rgb_color_brightness), its rgb the shader's specular colours, as its combiners had no constant left for the
+// light's hue; an era's limit, not a look (the maintainers' decision), so a coloured light's highlight keeps its
+// colour here. Not clamped (classic clamps brightness x the specular brightness to 1, in gamma).
 
 // GGX's lobe toward l, pi D Vis (lane H's lt2_ggx_lobe, copied: lt2_reflect.glsl is not included here)
 float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
