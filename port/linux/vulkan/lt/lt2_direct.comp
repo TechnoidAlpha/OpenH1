@@ -36,21 +36,22 @@ void main()
     float rest_total = 0.0, rest_w = 0.0;
     vec3 rest_e = vec3(0.0), rest_to = vec3(0.0);
     float rest_short = 0.0;
-    uint rest_index = 0u;
+    uint rest_row = 0u;
     float u = float(pcg4d(uvec4(uvec2(pixel), 0x4c543246u, 0u)).x >> 8) * (1.0 / 16777216.0);
     for (uint i = 0u; i < lights; i++)
     {
-        uint index = WORDS[record + 1u + i];
-        Lt2Light light = lt2_light(index);
+        uint row = WORDS[record + 1u + i];
+        Lt2Light light = lt2_light_record(row);
+        Lt2LightMore more = lt2_light_more(row);
         vec3 to;
         float short_by;
-        vec3 e = lt2_light_at(index, light, r, to, short_by);
+        vec3 e = lt2_light_at(light, more, r, to, short_by);
         float w = lt2_luminance(e);
         if (!(w > 0.0) || any(isinf(e)) || any(isnan(e)))
             continue;
         if (traced < LT2_DIRECT_CAP)
         {
-            direct.rgb += e * lt2_light_shadow(index, r, to, short_by);
+            direct.rgb += e * lt2_light_shadow(more, r, to, short_by);
             traced++;
             continue;
         }
@@ -65,12 +66,13 @@ void main()
             rest_w = w;
             rest_to = to;
             rest_short = short_by;
-            rest_index = index;
+            rest_row = row;
         }
         else
             u = min((u - share) / (1.0 - share), 0.99999994);
     }
     if (rest_w > 0.0)
-        direct.rgb += rest_e * (rest_total / rest_w) * lt2_light_shadow(rest_index, r, rest_to, rest_short);
+        direct.rgb += rest_e * (rest_total / rest_w) *
+            lt2_light_shadow(lt2_light_more(rest_row), r, rest_to, rest_short);
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
 }

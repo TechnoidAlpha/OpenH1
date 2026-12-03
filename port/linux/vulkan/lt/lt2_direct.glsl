@@ -41,8 +41,8 @@
 // its middle
 #define LT2_SUN_FILL_RAYS 2
 #define LT2_SUN_SHARP_COS 0.99939083
-// a row wider than this half angle is the sky's dome (the bounce's: lt/e1.frag's DOME_DIAMETER / 2)
-#define LT2_SUN_DOME_COS -0.0291995
+// a row wider than this (its angular diameter, radians) is the sky's dome (the bounce's: lt/e1.frag's DOME_DIAMETER)
+#define LT2_SUN_DOME_DIAMETER 3.2
 
 // (lt/e1.frag's masks: the direct light's shadow rays meet the structure, the objects and the viewer's body; the suns'
 // leave out the objects that cast no shadow; the first-person weapon and hands alone)
@@ -50,29 +50,12 @@
 #define LT2_MASK_SUN 0x0Bu
 #define LT2_MASK_FIRST_PERSON 0x04u
 #define LT2_SUN_REACH 4096.0
-#define LT2_SKIP_NONE 0xffffffffu
+// (an instance a ray leaves out: none; the structure's is 0, which no ray leaves out)
+#define LT2_SKIP_NONE 0u
 
-// ---------- lane D's optional parts (lt2_lights.glsl): a light's gel and the instances its rays leave out. Until lane
-// D defines them, no gel, and nothing left out
-#ifdef LT2_LIGHTS_GEL
-#define lt2_direct_gel(index, light, p) lt2_light_gel(index, p)
-#else
-#define lt2_direct_gel(index, light, p) vec3(1.0)
-#endif
-// x the object it is on (its owner, the wearer of a flashlight), y the part of it the light is on (its carrier), z the
-// instance it leaves unlit ("don't light own object", a projectile's body); LT2_SKIP_NONE none
-#ifdef LT2_LIGHTS_OWNERS
-#define lt2_direct_owners(index) lt2_light_owners(index)
-#else
-#define lt2_direct_owners(index) uvec3(LT2_SKIP_NONE)
-#endif
-// a light's identity, the same in every cluster's list (the tiles' merging of lists); the place's bits until lane D
-// gives one
-#ifdef LT2_LIGHTS_ID
-#define lt2_direct_id(index, light) lt2_light_id(index)
-#else
-#define lt2_direct_id(index, light) (floatBitsToUint(light.position.x) ^ (floatBitsToUint(light.position.y) * 0x9E3779B1u) ^ (floatBitsToUint(light.position.z) * 0x85EBCA77u) ^ (floatBitsToUint(light.colour.g) * 0xC2B2AE3Du))
-#endif
+// ---------- lane D's interface (lt2_lights.glsl): lt2_light_row, _record, _more, _centre, _point, _unshadowed,
+// lt2_sun_direction and its helpers (lt2_range_window, lt2_cone_ramp) are the one source of the lights' falloff, cones,
+// gels and owners; the concentric map is lt2_common.glsl's
 
 // ---------- small helpers (lt/e1.frag's, copied: the old pass's GLSL is not edited)
 
@@ -80,7 +63,6 @@ float lt2_luminance(vec3 c)
 {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
-
 
 // two unit vectors across a unit vector (Duff et al.)
 void lt2_across(vec3 d, out vec3 a, out vec3 b)
@@ -109,14 +91,6 @@ vec3 lt2_offset_ray(vec3 p, vec3 n)
     return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
         abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
 }
-
-// the range window (1 - (d / r)^4)^2 (lt/e1.frag's)
-float lt2_direct_range_window(float d, float inverse_range)
-{
-    float x = d * inverse_range, w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
-    return w * w;
-}
-
 
 // ---------- the shadow rays' walk (lt/e1.frag's visible_through, the alpha tests and the transparent surfaces'
 // tint as it has them)
@@ -203,7 +177,7 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 
 // the light the segment from origin along the unit d for t_max lets through: 0 where something blocks it, else the
 // product of the transparent surfaces' tints. skip: up to three instances (their custom index) that do not block it
-// (the light's owner and carrier, the receiver's own object; never the structure, 0). lt2 has no candidates' twin of
+// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). lt2 has no candidates' twin of
 // the scene (lt/e1.frag's scene_candidates), so a ray that leaves an instance out is walked with every triangle a
 // candidate (gl_RayFlagsNoOpaqueEXT), each opaque one taken unless it is left out; a ray that leaves none out keeps the
 // hardware's opaque path. The first surface taken ends the walk
@@ -212,7 +186,7 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
     vec3 through = vec3(1.0);
     if (!(t_max > 0.0))
         return through;
-    bool skips = any(notEqual(skip, uvec3(LT2_SKIP_NONE)));
+    bool skips = any(notEqual(skip, uvec3(0u)));
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
@@ -347,10 +321,10 @@ vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
     for (int s = 0; s < suns; s++)
     {
         Lt2Light sun = lt2_sun(s);
-        vec3 f = normalize(sun.position.xyz);
-        float half_cos = sun.colour.w > -1.0 ? clamp(sun.colour.w, -1.0, 1.0) : 1.0;
+        vec3 f = normalize(sun.axis.xyz);
+        float half_cos = cos(0.5 * max(sun.extent.x, 0.0));
         float power = lt2_luminance(sun.colour.rgb);
-        if (!(power > 0.0) || half_cos < LT2_SUN_DOME_COS)
+        if (!(power > 0.0) || sun.extent.x > LT2_SUN_DOME_DIAMETER)
             continue;
         float half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
         float axis = max(dot(r.shaded, f), 0.0);
@@ -366,14 +340,9 @@ vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
         }
         else
         {
-            vec3 left, up;
-            lt2_across(f, left, up);
             for (int k = 0; k < LT2_SUN_FILL_RAYS; k++)
             {
-                vec2 disk = lt2_concentric(lt2_sun_pattern(pixel, k));
-                float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos), sine = sqrt(max(1.0 - c * c, 0.0));
-                vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
-                vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
+                vec3 d = lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
                 if (dot(r.n, d) > 0.0)
                     seen += lt2_receiver_through_sun(r, d);
             }
@@ -401,75 +370,38 @@ bool lt2_suns_any()
     for (int s = 0; s < suns; s++)
     {
         Lt2Light sun = lt2_sun(s);
-        if (lt2_luminance(sun.colour.rgb) > 0.0 && (sun.colour.w <= -1.0 || sun.colour.w >= LT2_SUN_DOME_COS))
+        if (lt2_luminance(sun.colour.rgb) > 0.0 && sun.extent.x <= LT2_SUN_DOME_DIAMETER)
             return true;
     }
     return false;
 }
 
-// ---------- the changing lights (lane D's records: lt/e1.frag's light_sample's units and falloffs, its emitter's
-// middle the shadow ray's end)
+// ---------- the changing lights (lane D's rows: its lt2_light_unshadowed is the old pass's light, units, falloff,
+// cone, range window and gel; one shadow ray to the emitter's middle)
 
-// the light's reach: its range (position.w), 0 none
-float lt2_light_range(Lt2Light light)
+// whether a light's range reaches the box (low, high); a light with no range (0) reaches everywhere
+bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 {
-    return max(light.position.w, 0.0);
+    vec3 nearest = clamp(light.position.xyz, low, high), v = light.position.xyz - nearest;
+    d2 = dot(v, v);
+    return !(light.position.w > 0.0) || d2 < light.position.w * light.position.w;
 }
 
-// a light's unshadowed light at the receiver (0 none), and its shadow ray's end (to) and how far short of it the
-// ray stops (its emitter's body)
-vec3 lt2_light_at(uint index, Lt2Light light, Lt2Receiver r, out vec3 to, out float short_by)
+// a light's (its row's) unshadowed light at the receiver (0 none), and its shadow ray's end (to: the emitter's
+// middle as the receiver sees it, lt2_light_centre) and how far short of it the ray stops (its emitter's body)
+vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to, out float short_by)
 {
-    int kind = int(light.axis.w + 0.5);
-    vec3 centre = light.position.xyz;
-    to = centre;
-    short_by = 0.0;
-    float range = lt2_light_range(light);
-    if (kind == LT2_LIGHT_SUN || !(range > 0.0))
+    to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
+    short_by = max(light.extent.x, 0.0);
+    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner))
         return vec3(0.0);
-    uvec3 owners = lt2_direct_owners(index);
-    if (owners.z != LT2_SKIP_NONE && owners.z == r.owner && r.owner != 0u)
-        return vec3(0.0);
-    vec3 v = centre - r.p;
-    float d2 = max(dot(v, v), 1.0e-8), d = sqrt(d2);
-    vec3 l = v / d;
-    float window = lt2_direct_range_window(d, 1.0 / range);
-    if (dot(r.n, l) <= 0.0 || window <= 0.0)
-        return vec3(0.0);
-    float lit = max(dot(r.shaded, l), 0.0);
-    if (lit <= 0.0)
-        return vec3(0.0);
-    float radius = max(light.extent.x, 0.0), r2 = radius * radius, profile;
-    vec3 f = normalize(light.axis.xyz);
-    float e = dot(f, -l);
-    if (kind == LT2_LIGHT_SPOT)
-    {
-        // (the cone: colour.w its outer cosine, extent.w its inner one where lane D gives one, else a hard edge)
-        if (e <= 0.0)
-            return vec3(0.0);
-        profile = lt2_cone_ramp(e, light.extent.w, light.colour.w) * e / max(d2, r2);
-    }
-    else if (kind == LT2_LIGHT_PANEL)
-    {
-        if (e <= 0.0)
-            return vec3(0.0);
-        profile = e * r2 / (r2 + d2);
-    }
-    else
-        profile = 1.0 / max(d2, r2);
-    vec3 power = light.colour.rgb;
-    if (profile <= 0.0 || all(lessThanEqual(power, vec3(0.0))))
-        return vec3(0.0);
-    power *= lt2_direct_gel(index, light, r.p);
-    short_by = radius;
-    return power * (profile * lit * window);
+    return lt2_light_unshadowed(light, more, to, r.p, r.n, r.shaded);
 }
 
-vec3 lt2_light_shadow(uint index, Lt2Receiver r, vec3 to, float short_by)
+vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
-    uvec3 owners = lt2_direct_owners(index);
     return lt2_receiver_through(r, to, short_by, LT2_MASK_SHADOW,
-        uvec3(owners.x, owners.y, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
+        uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
 }
 
 // ---------- the tiles' records (not in lt2_direct_sun_full.comp, whose own is other)

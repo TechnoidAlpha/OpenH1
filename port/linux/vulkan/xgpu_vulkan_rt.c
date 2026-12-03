@@ -86,6 +86,7 @@ Render thread alone, as the core.
 #define SCENE_RECORDS_AT RT_HIT_SCENE
 #include "lt/scene_records.glsl"
 #include "xgpu_vulkan_lt_lights.h"
+#include "xgpu_vulkan_lt2.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -6104,6 +6105,8 @@ static void rt_facts_forget(void)
 	rt.demoted_count = 0;
 	memset(rt.lightmap_sizes, 0, sizeof(rt.lightmap_sizes));
 	xgpu_vulkan_lt_lights_forget();
+	/* (lt2's lights too: their still set and grid, the map's) */
+	xgpu_vulkan_lt2_lights_forget();
 	rt.facts_known = 0;
 	rt.facts_next_count = -1;
 	if (rt.hit_words)

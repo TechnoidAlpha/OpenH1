@@ -18,14 +18,14 @@ Lt2Light), the rest lt2_lights.glsl's Lt2LightMore:
      the list's flux, lt_lights_build.c; the block's colour where the list has
      no record): power x profile x cosine x window is the light's E / pi at a
      point (a sun's: power x cosine); w the cone's outer cosine (a spot's; -1
-     none)
+     none; a sun's: the cosine of its disk's half angle)
   2  the axis (forward: a spot's or panel's, a sun's direction again); w the
      shape (LT2_SHAPE_*)
   3  x the emitter's radius (the disk the old pass samples; a sun: its angular
-     diameter, radians), y the cone's inner cosine (-1 none), z the gel's half
-     width (tan; 0 none), w the gel: 0 none, -1 the flashlight's cookie, k > 0
+     diameter, radians), y the gel: 0 none, -1 the flashlight's cookie, k > 0
      the hit set's gel cube k - 1 (xgpu_vulkan_rt_gels' entries, set 1
-     binding 4)
+     binding 4), z the gel's half width (tan; 0 none), w the cone's inner
+     cosine (-1 none; a hard edge where it is no more than the outer)
   4  up xyz (the gel's and the disk's frame); w the LT2_LIGHT_* flags (a
      float's bits)
   5  left xyz; w the instance the light leaves unlit (0 none: a projectile's

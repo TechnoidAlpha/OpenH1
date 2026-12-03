@@ -632,7 +632,9 @@ static VkCommandBuffer lt2_section(struct xgpu_vulkan_lt2_frame *frame)
 	struct lt2_internal *internal = frame->internal;
 	struct xgpu_vulkan_image *read[LT2_IMAGES], *wrote[LT2_IMAGES];
 	uint32_t reads = 0, writes = 0;
-	int k, all = lt2.open && lt2.section_serial == xgpu_vulkan_serial();
+	/* (the piece still the backend's outside work: nothing recorded through
+	it since, no pass begun; else begun again) */
+	int k, all = lt2.open && lt2.section_serial == xgpu_vulkan_serial() && xgpu_vulkan_outside_current(lt2.section);
 
 	for (k = 0; all && k < LT2_IMAGES; k++)
 		if (internal->images[k] && !lt2_named(internal->images[k]))

@@ -176,13 +176,15 @@ int main(void)
 	lt2_lights_frame(&lights, &input);
 	CHECK(lights.suns == 1);
 	CHECK(lights.rows[0][2][3] == (float)LT2_SHAPE_SUN && lights.rows[0][0][2] == 1.0f);
+	/* (the sun's disk: its half angle's cosine) */
+	CHECK(fabsf(lights.rows[0][1][3] - cosf(0.005f)) < 1.0e-6f);
 	CHECK(lights.still_count == 1 && lights.still_ids[0][0] == 1002u);
 	CHECK(lights.changing == 2);
 	/* (the still light's box and the suns' every place, for the bake) */
 	CHECK(lights.changed_count == 2);
 	/* the spot's power and cone as the record's */
 	CHECK(lights.rows[LT2_LIGHT_ROW_CHANGING + 1][2][3] == (float)LT2_SHAPE_SPOT);
-	CHECK(lights.rows[LT2_LIGHT_ROW_CHANGING + 1][1][3] == 0.7f && lights.rows[LT2_LIGHT_ROW_CHANGING + 1][3][1] == 0.9f);
+	CHECK(lights.rows[LT2_LIGHT_ROW_CHANGING + 1][1][3] == 0.7f && lights.rows[LT2_LIGHT_ROW_CHANGING + 1][3][3] == 0.9f);
 	/* the point light's own cell lists it; the still one's does not (the bake's) */
 	p[0] = 1.0f;
 	p[1] = 2.0f;
@@ -340,7 +342,31 @@ int main(void)
 	list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 5;
 	input_make(&input, 1, 1, 11);
 	lt2_lights_frame(&lights, &input);
-	CHECK(lights.changing == 1 && lights.gels[0] == 5u && lights.rows[LT2_LIGHT_ROW_CHANGING][3][3] == 1.0f);
+	CHECK(lights.changing == 1 && lights.gels[0] == 5u && lights.rows[LT2_LIGHT_ROW_CHANGING][3][1] == 1.0f);
+
+	/* the view's flashlight: its lamp ahead on the barrel, its gel from behind
+	the eye; the weapon's points behind the lamp still listed (lt2_light_centre) */
+	record(0, XGPU_LT_LIGHT_SPOT, 0, 0, 0, 20)->flags = XGPU_LT_LIGHT_FLASHLIGHT;
+	list[0].forward[0] = 1.0f;
+	list[0].forward[2] = 0.0f;
+	list[0].up[0] = 0.0f;
+	list[0].up[2] = 1.0f;
+	list[0].cone_outer = 0.8f;
+	list[0].cone_inner = 0.9f;
+	list[0].gel_slot = 0;
+	list[0].gel_width = 0.6f;
+	list[0].position[0] = -0.3f;
+	list[0].emitter[0] = 9.0f;
+	list[0].id[0] = 77u;
+	bits[0] = SCENE_LIGHT_NEW;
+	row_of(0, &list[0]);
+	input_make(&input, 1, 1, 12);
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.changing == 1 && lights.rows[LT2_LIGHT_ROW_CHANGING][3][1] == -1.0f);
+	p[0] = 1.0f;
+	p[1] = 0.0f;
+	p[2] = -0.5f;
+	CHECK(lt2_lights_at(&lights, p, slots) == 1);
 
 	if (failures)
 		printf("%d failures\n", failures);
