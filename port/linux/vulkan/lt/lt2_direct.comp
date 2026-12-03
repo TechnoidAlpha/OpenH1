@@ -27,8 +27,13 @@ void main()
     if (!lt2_receiver(pixel, r))
     {
         imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
         return;
     }
+    // (the highlight's lobe: 0 none, then no lobe evaluated)
+    vec3 normal, v;
+    float alpha = lt2_shine_alpha(pixel, r, normal, v);
+    vec3 shine = vec3(0.0);
     vec4 direct = lt2_suns_full() ? vec4(0.0, 0.0, 0.0, 1.0) : lt2_suns(r, pixel);
     uint record = lt2_tile_record(tile), lights = min(WORDS[record] & 0xffffu, LT2_TILE_MOST);
     int traced = 0;
@@ -51,7 +56,10 @@ void main()
             continue;
         if (traced < LT2_DIRECT_CAP)
         {
-            direct.rgb += e * lt2_light_shadow(more, r, to, short_by);
+            vec3 seen = lt2_light_shadow(more, r, to, short_by);
+            direct.rgb += e * seen;
+            if (alpha > 0.0)
+                shine += e * seen * lt2_shine_lobe(normal, v, normalize(to - r.p), alpha);
             traced++;
             continue;
         }
@@ -71,8 +79,18 @@ void main()
         else
             u = min((u - share) / (1.0 - share), 0.99999994);
     }
+    // (the rest's highlight by the same draw: e_k lobe_k V_k / P_k, P_k the draw's chance, its diffuse share)
     if (rest_w > 0.0)
-        direct.rgb += rest_e * (rest_total / rest_w) *
+    {
+        vec3 seen = rest_e * (rest_total / rest_w) *
             lt2_light_shadow(lt2_light_more(rest_row), r, rest_to, rest_short);
+        direct.rgb += seen;
+        if (alpha > 0.0)
+            shine += seen * lt2_shine_lobe(normal, v, normalize(rest_to - r.p), alpha);
+    }
+    shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
+    if (lt2_direct_debug_shine())
+        direct.rgb = shine;
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
 }
