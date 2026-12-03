@@ -398,6 +398,10 @@ enum
 	group's geometry in the world, before its draw, whose texture is that
 	draw's stage 0 (xgpu_backend_lt_effects) */
 	XGPU_STREAM_LT_EFFECTS,
+	/* the ray-traced lighting's materials' names: each evaluated
+	material's shader's tag path, as the material is made
+	(xgpu_backend_lt_material_names) */
+	XGPU_STREAM_LT_MATERIAL_NAMES,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -1549,6 +1553,32 @@ struct xgpu_stream_lt_effects
 /* (the guest's: xgpu_stream_encode.c) one LT_EFFECTS record */
 void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3]);
 
+/* LT_MATERIAL_NAMES: the ray-traced lighting's materials named (lt2's
+material table, port/assets/rt/materials.toml, is keyed by them, and the
+renderer's logs name a material so: xgpu_vulkan_lt2_materials.c). count
+names (struct xgpu_lt_material_name, at most
+XGPU_STREAM_LT_MATERIAL_NAMES_MOST) at data, sent as the materials are made
+(port/linux/game/lt2_material_names.c): each an evaluated material's index
+(struct xgpu_world_rt_material_eval's) and its shader's tag path, as the
+game names it (backslashes; cut to fit, NUL-terminated). count 0: every
+name forgotten (the map let go of). Nothing of the game's state is in it */
+#define XGPU_STREAM_LT_MATERIAL_NAMES_MOST 64u
+#define XGPU_LT_MATERIAL_NAME_BYTES 252u
+struct xgpu_lt_material_name
+{
+	uint32_t index;
+	char name[XGPU_LT_MATERIAL_NAME_BYTES];
+};
+struct xgpu_stream_lt_material_names
+{
+	uint32_t header;
+	uint32_t count;
+	uint32_t data, size;
+};
+/* (the guest's: xgpu_stream_encode.c) one LT_MATERIAL_NAMES record (count
+0: the forgetting) */
+void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count);
+
 struct xgpu_stream_visibility_end
 {
 	uint32_t header;
@@ -2451,6 +2481,8 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_stream, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertices, 12);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_lt_effect, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_effects, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_lt_material_name, 256);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_material_names, 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_immediate, 28);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_block, 6192);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_halos, 192);
