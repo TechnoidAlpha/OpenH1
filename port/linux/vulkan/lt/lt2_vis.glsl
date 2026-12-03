@@ -12,20 +12,12 @@
 // Both need the frame's scene copy (Lt2Uniforms' scene_at.y): the instance's transform is read from it.
 //
 // For lt2_vis.comp: the alpha test of a candidate (lt/e1.frag's alpha_passes, copied: e1.frag's bindings are not
-// lt2's), the ray walk (lt/e1.frag's RAY_WALK).
+// lt2's).
 
 #ifndef LT2_VIS_GLSL
 #define LT2_VIS_GLSL
 
 #include "scene_records.glsl"
-
-// ---------- the walk (lt/e1.frag's RAY_WALK: RADV's set has the proceed ahead of the initialize)
-#ifdef LT_RQ_PROCEED_FIRST
-#define LT2_RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
-    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
-#else
-#define LT2_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
-#endif
 
 // the instances' masks (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_*): the structure; the objects as the eye sees them
 // (an object, one that casts no shadow; not the viewer's own body in first person, which the raster does not draw,
