@@ -159,6 +159,12 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder);
 /* the HALO_LT_* settings' generation, raised by each reload: the pass, the
 bounce and the denoiser read their settings again when it changes */
 unsigned xgpu_vulkan_lt_settings_generation(void);
+/* the reloads that named a folder (or the built-in kernels: ""), raised as
+each is asked: lt2's kernels made again when it changes */
+unsigned xgpu_vulkan_lt_shaders_reloads(void);
+/* a reload's folder's kernels said in one line (which were read from it,
+which failed: their built-in ones kept): debug.agent_link's "reload" */
+void xgpu_vulkan_lt_shaders_report(void);
 /* every image of the light pass's that one frame leaves to the next (the
 pass's, its bounce's, its denoiser's; each named, where its pointer is),
 into out (at most most): their count. The replay's rt_state (digests) and

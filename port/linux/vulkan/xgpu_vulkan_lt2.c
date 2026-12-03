@@ -25,7 +25,7 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 1
 	F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
 	F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) F(vkUpdateDescriptorSets) F(vkCreateSampler) \
 	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) F(vkCmdDispatch) F(vkCmdDispatchIndirect) \
-	F(vkCmdFillBuffer) F(vkCmdPipelineBarrier) F(vkFreeDescriptorSets)
+	F(vkCmdFillBuffer) F(vkCmdPipelineBarrier) F(vkFreeDescriptorSets) F(vkDestroyPipeline)
 
 /* the descriptor pools in turn: one a frame in flight and more, each reset
 once the GPU is done with the submission that last used it */
@@ -57,6 +57,16 @@ static struct
 		VkShaderModule module;
 		VkPipeline pipeline;
 	} kernels[LT2_KERNELS_MOST];
+	/* a reload's (xgpu_vulkan_lt_shaders_reloads): the reloads seen, and
+	the pipelines it let go of, each destroyed once the GPU is done with
+	the submission it was last recorded in */
+	unsigned reloads_seen;
+	struct
+	{
+		VkPipeline pipeline;
+		uint64_t serial;
+	} dropped[LT2_KERNELS_MOST * 2];
+	int dropped_count;
 	/* the stand-ins of an empty slot, and the buffer's */
 	struct xgpu_vulkan_image *blank_float, *blank_uint;
 	struct xgpu_vulkan_buffer *blank_buffer;
@@ -106,16 +116,32 @@ struct lt2_internal
 	int uniforms_ok;
 };
 
+int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
+{
+	unsigned now = xgpu_vulkan_lt_settings_generation();
+
+	if (*seen == now)
+		return 0;
+	*seen = now;
+	return 1;
+}
+
 int xgpu_vulkan_lt2_on(void)
 {
-	if (!lt2.read)
+	static unsigned seen;
+
+	/* (HALO_LT2 once; the view each time the settings change) */
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
 		const char *given = getenv("HALO_LT2"), *view = getenv("HALO_LT2_VIEW");
 		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume" };
 		int k;
 
+		if (!lt2.read)
+			lt2.on = given && atoi(given) > 0;
 		lt2.read = 1;
-		lt2.on = given && atoi(given) > 0;
+		lt2.view = 0;
+		lt2.cycle_hold = 0;
 		for (k = 0; view && k < (int)(sizeof(views) / sizeof(views[0])); k++)
 			if (!strcmp(view, views[k]))
 				lt2.view = k;
@@ -335,12 +361,61 @@ static int lt2_kernel_index(const char *kernel, int make)
 		info.layout = lt2.pipeline_layout;
 		if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &lt2.kernels[k].pipeline) != VK_SUCCESS)
 		{
+			/* (a reload's file whose pipeline cannot be made: the build's
+			own kernel kept) */
+			VkShaderModule built_in = xgpu_vulkan_lt2_kernel_built_in(kernel);
+
+			lt2.kernels[k].pipeline = VK_NULL_HANDLE;
+			info.stage.module = built_in;
+			if (built_in && built_in != lt2.kernels[k].module &&
+				lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &lt2.kernels[k].pipeline) == VK_SUCCESS)
+			{
+				host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: built in", kernel);
+				lt2.kernels[k].module = built_in;
+				return k;
+			}
 			host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: its pipeline not made", kernel);
 			lt2.kernels[k].pipeline = VK_NULL_HANDLE;
 			return -1;
 		}
 	}
 	return lt2.kernels[k].pipeline ? k : -1;
+}
+
+/* a reload's (xgpu_vulkan_lt_shaders_reloads, debug.agent_link's "reload"):
+every kernel's pipeline let go of, each made again from the reload's files
+as its next dispatch asks for it; and the ones let go of before destroyed
+once the GPU is done with them */
+static void lt2_kernels_reload(void)
+{
+	uint64_t completed = xgpu_vulkan_completed();
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+	int k, kept = 0;
+
+	for (k = 0; k < lt2.dropped_count; k++)
+	{
+		if (lt2.dropped[k].serial <= completed && lt2.vkDestroyPipeline)
+			lt2.vkDestroyPipeline(lt2.device, lt2.dropped[k].pipeline, NULL);
+		else
+			lt2.dropped[kept++] = lt2.dropped[k];
+	}
+	lt2.dropped_count = kept;
+	if (lt2.reloads_seen == reloads)
+		return;
+	lt2.reloads_seen = reloads;
+	for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)
+	{
+		if (!lt2.kernels[k].pipeline)
+			continue;
+		if (lt2.dropped_count < (int)(sizeof(lt2.dropped) / sizeof(lt2.dropped[0])))
+		{
+			lt2.dropped[lt2.dropped_count].pipeline = lt2.kernels[k].pipeline;
+			lt2.dropped[lt2.dropped_count].serial = xgpu_vulkan_serial();
+			lt2.dropped_count++;
+		}
+		lt2.kernels[k].pipeline = VK_NULL_HANDLE;
+		lt2.kernels[k].module = VK_NULL_HANDLE;
+	}
 }
 
 void xgpu_vulkan_lt2_kernel_prepare(const char *kernel)
@@ -821,14 +896,14 @@ to 4), else the least whole number that brings the lighting within
 LT2_SCALE_PIXELS */
 static int lt2_scale_for(uint32_t width, uint32_t height)
 {
-	static int read, given;
+	static unsigned seen;
+	static int given;
 	int scale = 1;
 
-	if (!read)
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
 		const char *value = getenv("HALO_LT2_SCALE");
 
-		read = 1;
 		given = value && *value ? atoi(value) : 0;
 		given = given < 0 ? 0 : given > 4 ? 4 : given;
 	}
@@ -1055,9 +1130,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
 		look's preview, the maintainer's choice of their brightness) */
 		static float preview = -1.0f;
+		static unsigned preview_seen;
 
 		memset(&own, 0, sizeof(own));
-		if (preview < 0.0f)
+		if (xgpu_vulkan_lt2_settings_fresh(&preview_seen))
 			preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
 		own.preview[0] = preview > 0.0f ? preview : 1.0f;
 		/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
@@ -1100,6 +1176,8 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (the auto exposure meters only the pixels the pre-pass drew a surface at: the sky left out) */
 	if (inputs)
 		xgpu_vulkan_exposure_surfaces(inputs);
+	/* (a reload's kernels: made again from its files from this frame) */
+	lt2_kernels_reload();
 	/* (the readers' light named only where this frame drew it: its images
 	let go of in the occlusion set where it did not) */
 	lt2.light_read_valid = 0;

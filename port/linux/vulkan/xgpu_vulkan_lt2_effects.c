@@ -243,8 +243,9 @@ draws left out */
 static int effects_debug(void)
 {
 	static int debug = -1;
+	static unsigned seen;
 
-	if (debug < 0)
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 		debug = getenv("HALO_LT2_EFFECTS_DEBUG") ? atoi(getenv("HALO_LT2_EFFECTS_DEBUG")) : 0;
 	return debug;
 }

@@ -125,6 +125,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	uint32_t *lane = frame->common->lane[LT2_LANE_LIGHTS];
 	int window = xgpu_vulkan_lt_lights_window(), count = 0, index;
 	uint32_t emitters_new = 0;
+	static unsigned log_seen;
 
 	memset(lane, 0, sizeof(frame->common->lane[0]));
 	if (!lt2d.made)
@@ -132,7 +133,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		lt2_lights_reset(&lt2_lights);
 		lt2d.made = 1;
 	}
-	if (!lt2d.log_read)
+	if (xgpu_vulkan_lt2_settings_fresh(&log_seen))
 	{
 		const char *given = getenv("HALO_LT2_LIGHTS_LOG");
 
@@ -372,8 +373,9 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	float fog[4][4];
 	uint32_t groups[3];
 	int written[2], count, fresh;
+	static unsigned air_seen;
 
-	if (!lt2d.air_read)
+	if (xgpu_vulkan_lt2_settings_fresh(&air_seen))
 	{
 		const char *given = getenv("HALO_LT2_AIR");
 

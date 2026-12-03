@@ -233,6 +233,9 @@ struct host_render_backend
 	/* The menu's scene (loading_scene.h), unchecked bytes the backend
 	validates; copied before returning, none clears it. */
 	void (*loading_scene)(void *context, const void *data, uint32_t bytes);
+	/* debug.agent_link's command to the renderer (xgpu_stream.h's
+	DEV_COMMAND): its text, bytes long, not terminated, unchecked */
+	void (*dev_command)(void *context, const char *text, uint32_t bytes);
 	/* the load's progress, 0 to 1 (unchecked: the backend clamps it) */
 	void (*loading_progress)(void *context, float progress);
 	/* the sweep following the progress (1, the Xbox's) or looping (0) */

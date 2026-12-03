@@ -1130,6 +1130,13 @@ void xgpu_backend_loading_art(const unsigned char *rgba, const unsigned char *so
 /* The main menu's scene the loading screen draws (loading_scene.h), copied
 before returning; no bytes return to the picture. */
 void xgpu_backend_loading_scene(const void *data, unsigned long bytes);
+/* debug.agent_link: a developer's command to the host's renderer, played
+between frames in the stream's order (xgpu_stream.h's DEV_COMMAND): "set
+NAME=value -NAME ..." (the HALO_LT_* and HALO_LT2_* settings set or unset,
+read again from the next frame) or "reload <folder>" (the light passes'
+kernels read again from <folder>/<source>.spv). The backend's own: the
+Vulkan one's xgpu_vulkan_dev_command; none, nothing */
+void xgpu_backend_dev_command(const char *text);
 /* The load's progress (0 to 1), as the loading screen's sweep is drawn: the
 picture fades out as it completes, as the original's did. */
 void xgpu_backend_loading_progress(float progress);

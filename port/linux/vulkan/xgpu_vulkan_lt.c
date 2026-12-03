@@ -521,6 +521,9 @@ draw, its count started again. */
 
 static char lt_shader_folder[1024];
 static int lt_shader_folder_read, lt_reload_asked;
+/* (the reloads that named a folder, or the built-in kernels: lt2's kernels
+made again from them, xgpu_vulkan_lt_shaders_reloads) */
+static unsigned lt_kernels_reloads;
 /* (the HALO_LT_* settings' generation: a reload's, so that the pass, the
 bounce and the denoiser read them again; the replay's "rt_set") */
 static unsigned lt_settings_generation = 1;
@@ -536,6 +539,7 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	{
 		snprintf(lt_shader_folder, sizeof(lt_shader_folder), "%s", folder);
 		lt_shader_folder_read = 1;
+		__atomic_add_fetch(&lt_kernels_reloads, 1, __ATOMIC_ACQ_REL);
 	}
 	__atomic_add_fetch(&lt_settings_generation, 1, __ATOMIC_ACQ_REL);
 	/* (the game's light lists let go too: until the stream's first list
@@ -544,6 +548,11 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	with are theirs) */
 	xgpu_vulkan_lt_lights_reset();
 	__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
+}
+
+unsigned xgpu_vulkan_lt_shaders_reloads(void)
+{
+	return __atomic_load_n(&lt_kernels_reloads, __ATOMIC_ACQUIRE);
 }
 
 /* the kernels made and their sources' names (string constants), for
@@ -559,6 +568,7 @@ static struct
 } lt_named[LT_NAMED];
 
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count);
+static VkShaderModule lt_shader_from(const char *source, const uint32_t *words, size_t count, int folder);
 static int lt_rq_proceed_first(void);
 
 /* (lt2's kernels, built in beside this pass's: tools/vulkan_lt_shaders.py's
@@ -579,20 +589,88 @@ int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, siz
 	return 0;
 }
 
-VkShaderModule xgpu_vulkan_lt2_kernel(const char *source)
+static VkShaderModule lt2_kernel_from(const char *source, int folder)
 {
 	int k;
 
 	for (k = 0; lt2_kernels[k].source; k++)
 		if (!strcmp(lt2_kernels[k].source, source))
-			return lt_rq_proceed_first() ? lt_shader(lt2_kernels[k].source, lt2_kernels[k].radv,
-				lt2_kernels[k].radv_count) : lt_shader(lt2_kernels[k].source, lt2_kernels[k].words, lt2_kernels[k].count);
+			return lt_rq_proceed_first() ? lt_shader_from(lt2_kernels[k].source, lt2_kernels[k].radv,
+				lt2_kernels[k].radv_count, folder) :
+				lt_shader_from(lt2_kernels[k].source, lt2_kernels[k].words, lt2_kernels[k].count, folder);
 	return VK_NULL_HANDLE;
+}
+
+VkShaderModule xgpu_vulkan_lt2_kernel(const char *source)
+{
+	return lt2_kernel_from(source, 1);
+}
+
+VkShaderModule xgpu_vulkan_lt2_kernel_built_in(const char *source)
+{
+	return lt2_kernel_from(source, 0);
+}
+
+/* the kernels a reload's folder holds, said in one line (debug.agent_link's
+"reload"): lt2's and the compose's and the pass's main ones, each whose
+<source>.spv is there read and made into a module, or not (its built-in
+one kept); the rest built in */
+void xgpu_vulkan_lt_shaders_report(void)
+{
+	static const char *const own[] = { "compose.frag", "e1.frag", "e1.vert" };
+	char loaded[1024], failed[512];
+	int k, files = 0, failures = 0, total = 0;
+
+	loaded[0] = failed[0] = 0;
+	for (k = -(int)(sizeof(own) / sizeof(own[0])); k < 0 || lt2_kernels[k].source; k++)
+	{
+		const char *source = k < 0 ? own[k + (int)(sizeof(own) / sizeof(own[0]))] : lt2_kernels[k].source;
+		char path[1100];
+		uint32_t *words = NULL;
+		FILE *file;
+		long size;
+		VkShaderModule module = VK_NULL_HANDLE;
+
+		total++;
+		if (!*lt_shader_folder)
+			continue;
+		snprintf(path, sizeof(path), "%s/%s.spv", lt_shader_folder, source);
+		file = fopen(path, "rb");
+		if (!file)
+			continue;
+		if (!fseek(file, 0, SEEK_END) && (size = ftell(file)) >= 20 && !(size & 3) && !fseek(file, 0, SEEK_SET) &&
+			(words = malloc((size_t)size)) && fread(words, 1, (size_t)size, file) == (size_t)size &&
+			words[0] == 0x07230203u)
+			module = xgpu_vulkan_shader(words, (size_t)size / 4);
+		fclose(file);
+		free(words);
+		if (module)
+		{
+			files++;
+			snprintf(loaded + strlen(loaded), sizeof(loaded) - strlen(loaded), "%s%s", files > 1 ? ", " : "", source);
+		}
+		else
+		{
+			failures++;
+			snprintf(failed + strlen(failed), sizeof(failed) - strlen(failed), "%s%s", failures > 1 ? ", " : "", source);
+		}
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: kernels reloaded from %s: %d of %d from files%s%s%s; %d failed to load%s%s%s "
+		"(their built-in kernels kept); the rest built in", *lt_shader_folder ? lt_shader_folder : "(the build's own)",
+		files, total, files ? " (" : "", loaded, files ? ")" : "", failures, failures ? " (" : "", failed,
+		failures ? ")" : "");
 }
 
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count)
 {
+	return lt_shader_from(source, words, count, 1);
+}
+
+static VkShaderModule lt_shader_from(const char *source, const uint32_t *words, size_t count, int folder)
+{
 	VkShaderModule module;
+	const uint32_t *built_in = words;
+	size_t built_in_count = count;
 	uint32_t *read = NULL;
 	char path[1100];
 	FILE *file;
@@ -607,7 +685,7 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 		lt_shader_folder_read = 1;
 	}
 	snprintf(path, sizeof(path), "%s/%s.spv", lt_shader_folder, source);
-	file = *lt_shader_folder ? fopen(path, "rb") : NULL;
+	file = folder && *lt_shader_folder ? fopen(path, "rb") : NULL;
 	if (file && !fseek(file, 0, SEEK_END) && (size = ftell(file)) >= 20 && !(size & 3) && !fseek(file, 0, SEEK_SET) &&
 		(read = malloc((size_t)size)) && fread(read, 1, (size_t)size, file) == (size_t)size && read[0] == 0x07230203u)
 	{
@@ -615,11 +693,17 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 		count = (size_t)size / 4;
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: %s from %s (%zu words)", source, path, count);
 	}
-	else if (*lt_shader_folder)
+	else if (folder && *lt_shader_folder)
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: %s built in (no SPIR-V at %s)", source, path);
 	if (file)
 		fclose(file);
 	module = xgpu_vulkan_shader(words, count);
+	/* (a file's that cannot be made: the built-in one kept) */
+	if (!module && read)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: %s from %s failed to load: built in", source, path);
+		module = xgpu_vulkan_shader(built_in, built_in_count);
+	}
 	free(read);
 	/* (its name kept: xgpu_vulkan_lt_kernel_name) */
 	for (named = 0; module && named < LT_NAMED; named++)
@@ -4686,6 +4770,10 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
 	struct xgpu_vulkan_image *fog = xgpu_vulkan_stream_material_fog();
 
+	/* (a reload's kernels made again here too: with lt2 the pass's own
+	draw, which makes them, does not run) */
+	if (xgpu_vulkan_lt2_on())
+		(void)lt_shaders();
 	if (!lt.made || !light || !into || !inputs || !fog || !decals || !xgpu_vulkan_stream_material_targets(materials))
 		return 0;
 	lt_compose_described(format);
