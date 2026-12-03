@@ -53,7 +53,7 @@ from .guest_arch import ARM64_32, X32, GuestArch
 from .guest_toolchain import LLVM_VERSION, guest_toolchain
 from .ninja_syntax import Writer, escape
 from .vulkan_build import (VULKAN_DIR, dlss_addon, dlss_module, fetch_dlss_sdk, fetch_vulkan_headers,
-                           fetch_ffx_bridge_files, ffx_bridge, ffx_bridge_packages,
+                           fetch_ffx_bridge_files, ffx_bridge, ffx_bridge_packages, fetch_fsr4_dlls, fsr4_stage,
                            host_vulkan_renderer)
 
 # the desktop host's own files (its entry point, SDL's desktop functions, VR)
@@ -226,6 +226,14 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
         except (RuntimeError, OSError) as error:
             print(f"FSR 4's Linux bridge (ffx-vk-linux) not built: cannot fetch vk.xml or spirv.hpp11 ({error})")
             ffx_packages = None
+    # (and AMD's FSR 4 DLLs, which the bridge loads, beside the game: x86-64's alone)
+    fsr4_dlls = target.name == "linux_x86_64"
+    if fsr4_dlls:
+        try:
+            fetch_fsr4_dlls(third_party / "fsr4")
+        except (RuntimeError, OSError) as error:
+            print(f"AMD's FSR 4 DLLs not staged: cannot fetch them ({error})")
+            fsr4_dlls = False
     if vr:
         try:
             fetch_openxr_headers(openxr_dir)
@@ -426,8 +434,11 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
     if dlss:
         dlss_addon(n, prefix, "linux-x86_64", dlss_outputs, Path("build") / "dlss-addon")
     # (AMD FSR 4's bridge, beside the game: xgpu_vulkan_fsr4.c loads it)
-    ffx_outputs = ([ffx_bridge(n, prefix, label, build, vulkan_headers, third_party / "ffx-vk-linux", ffx_packages)]
-                   if ffx_packages is not None else [])
+    ffx_outputs = ([ffx_bridge(n, prefix, label, build, vulkan_headers, third_party / "ffx-vk-linux", ffx_packages,
+                               cc)] if ffx_packages is not None else [])
+    # (... and AMD's DLLs it loads, with their licence, in fsr4/)
+    if fsr4_dlls:
+        ffx_outputs += fsr4_stage(n, f"{prefix}_copy", build, third_party / "fsr4")
     n.build(outputs=target.name, rule="phony", inputs=[output, staged_sdl, sdl_license, brokers, masters, relays,
                                                          records, assets, *dlss_outputs, *ffx_outputs])
 

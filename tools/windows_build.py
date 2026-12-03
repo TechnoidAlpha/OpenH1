@@ -56,6 +56,7 @@ from .guest_arch import X32
 from .guest_toolchain import LLVM_VERSION, GuestToolchain, guest_toolchain
 from .ninja_syntax import Writer
 from .vulkan_build import (VULKAN_DIR, dlss_addon, dlss_module_windows, fetch_dlss_sdk, fetch_vulkan_headers,
+                           fetch_fsr4_dlls, fsr4_stage,
                            host_vulkan_renderer)
 from .windows_cross_build import cross_toolchain_prefix
 
@@ -414,8 +415,15 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
             dlss_addon(n, "windows", "windows-x64", dlss_outputs, Path("build") / "dlss-addon")
         except (RuntimeError, OSError) as error:
             print(f"Windows build: no DLSS module, cannot fetch NVIDIA's DLSS SDK ({error})", file=sys.stderr)
+    # AMD's FSR 4 DLLs and their licence in fsr4\ beside the game (xgpu_vulkan_fsr4.c's folder)
+    fsr4_outputs: List[Path] = []
+    try:
+        fetch_fsr4_dlls(THIRD_PARTY / "fsr4")
+        fsr4_outputs = fsr4_stage(n, "windows_copy", BUILD, THIRD_PARTY / "fsr4")
+    except (RuntimeError, OSError) as error:
+        print(f"Windows build: no FSR 4, cannot fetch AMD's DLLs ({error})", file=sys.stderr)
     n.build(outputs="windows", rule="phony",
-            inputs=[output, sdl_dll, brokers, masters, relays, records, assets, *dlss_outputs])
+            inputs=[output, sdl_dll, brokers, masters, relays, records, assets, *dlss_outputs, *fsr4_outputs])
 
     # the command stream's replay: the renderer and the render stream of the
     # host, with the POSIX functions they use, offscreen

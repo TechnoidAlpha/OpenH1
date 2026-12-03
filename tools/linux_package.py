@@ -12,6 +12,8 @@ anywhere and starts with bin/openh1:
     bin/openh1                                 the game
     bin/goath1                                 its command line's name (port/assets/linux/goath1: runs bin/openh1)
     lib/openh1/libSDL3.so.0                    its SDL (the rpath is $ORIGIN:$ORIGIN/../lib/openh1)
+    lib/openh1/libffx_vk_linux.so              ffx-vk-linux, AMD FSR 4's loader (x86-64, where the build made it)
+    lib/openh1/fsr4/                           AMD's FSR 4 DLLs and their licence (x86-64, as the build staged them)
     share/openh1/brokers.txt                   internet play's brokers (network.brokers_file)
     share/openh1/masters.txt                   the master servers (network.masters_file)
     share/openh1/prepared.records              the stock maps' preparations' records (prepared_shipped.h)
@@ -57,6 +59,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NAME = "openh1"  # install_layout.h's INSTALL_NAME
 
 DESKTOP_ENTRY = ROOT / "port/assets/linux/openh1.desktop"
+FFX_BRIDGE_LICENSE = ROOT / "port/third_party/ffx-vk-linux/ffx-vk-linux/LICENSE"
 ICONS = ROOT / "port/assets/icon/hicolor"  # openh1-<size>.png (tools/app_icon.py)
 BROKERS = ROOT / "port/assets/network/brokers.txt"
 MASTERS = ROOT / "port/assets/network/masters.txt"
@@ -181,6 +184,16 @@ def stage_tree(dist: Path, executable: Path, library: Optional[Path], notices: I
     _copy(COMMAND, dist / "bin" / COMMAND.name)
     if library:
         _copy(library, dist / "lib" / NAME / library.name)
+    # (AMD FSR 4: ffx-vk-linux and AMD's DLLs, where the build has them beside
+    # the executable: xgpu_vulkan_fsr4.c finds them in lib/openh1)
+    bridge = executable.parent / "libffx_vk_linux.so"
+    if bridge.is_file():
+        _copy(bridge, dist / "lib" / NAME / bridge.name)
+        _copy(FFX_BRIDGE_LICENSE, dist / "share/licenses" / NAME / "ffx-vk-linux-LICENSE.txt")
+    fsr4 = executable.parent / "fsr4"
+    if fsr4.is_dir():
+        for file in sorted(fsr4.iterdir()):
+            _copy(file, dist / "lib" / NAME / "fsr4" / file.name)
     _copy(BROKERS, dist / "share" / NAME / BROKERS.name)
     _copy(MASTERS, dist / "share" / NAME / MASTERS.name)
     _copy(RELAYS, dist / "share" / NAME / RELAYS.name)

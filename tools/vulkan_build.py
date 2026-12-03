@@ -261,13 +261,24 @@ def _pkg_config(*arguments: str) -> Optional[str]:
 
 
 def ffx_bridge_packages() -> Optional[List[str]]:
-    """the pkg-config packages ffx-vk-linux links, where this computer has them all; None where it has not"""
+    """the pkg-config packages ffx-vk-linux links, where this computer has them all; None where it has not (SPIRV-Tools
+    last: its static archive, where there is one, ffx_bridge's)"""
     packages = ["libcrypto", "libdrm", "libdrm_amdgpu"]
-    spirv = next((name for name in ("SPIRV-Tools-shared", "SPIRV-Tools") if _pkg_config("--exists", name) is not None),
+    spirv = next((name for name in ("SPIRV-Tools", "SPIRV-Tools-shared") if _pkg_config("--exists", name) is not None),
                  None)
     if spirv is None or _pkg_config("--exists", *packages) is None:
         return None
     return [*packages, spirv]
+
+
+def _static_archive(cc: str, name: str) -> Optional[str]:
+    """the compiler's path of a static library (lib<name>.a), where it finds one"""
+    try:
+        found = subprocess.run([cc, f"-print-file-name=lib{name}.a"], capture_output=True, text=True,
+                               check=False).stdout.strip()
+    except OSError:
+        return None
+    return found if os.path.isabs(found) and os.path.isfile(found) else None
 
 
 def fetch_ffx_bridge_files(folder: Path) -> None:
@@ -284,9 +295,12 @@ def fetch_ffx_bridge_files(folder: Path) -> None:
 
 
 def ffx_bridge(n: Writer, prefix: str, label: str, build: Path, vulkan_headers: Path, files: Path,
-               packages: List[str]) -> Path:
+               packages: List[str], cc: str = "clang") -> Path:
     """libffx_vk_linux.so beside the game, built as its CMakeLists.txt builds it (C++20, its symbols hidden but the
-    API's, its thunks made from vk.xml by its tools/gen_vk_thunks.py): its path"""
+    API's, its thunks made from vk.xml by its tools/gen_vk_thunks.py): its path. SPIRV-Tools linked in from its
+    static archive where the computer has one (Ubuntu's, the release's), its symbols private (--exclude-libs, as
+    ffx-vk-linux's CMakeLists.txt does): a player needs no SPIRV-Tools; libcrypto, libdrm and libdrm_amdgpu the
+    system's (OpenSSL 3's libcrypto.so.3 where it is built on Ubuntu 22.04, as the release is)"""
     library = build / "libffx_vk_linux.so"
     obj_dir = build / "host" / "obj" / "ffx-vk-linux"
     thunks = obj_dir / "vk_thunks.inc"
@@ -308,12 +322,55 @@ def ffx_bridge(n: Writer, prefix: str, label: str, build: Path, vulkan_headers: 
         n.build(outputs=obj, rule=f"{prefix}_ffx_cxx", inputs=FFX_BRIDGE_DIR / "src" / source,
                 implicit=[thunks], variables={"cflags": cflags})
         objects.append(obj)
+    spirv_archive = _static_archive(cc, "SPIRV-Tools")
+    libraries = _pkg_config("--libs", *packages[:-1]) or ""
+    libraries += (f" {spirv_archive} -Wl,--exclude-libs,libSPIRV-Tools.a" if spirv_archive else
+                  f" {_pkg_config('--libs', packages[-1]) or ''}")
     n.rule(name=f"{prefix}_ffx_link",
-           command=(f"${prefix}_cc -shared -o $out $in {_pkg_config('--libs', *packages) or ''} "
-                    "-lstdc++ -lm -ldl -lpthread -Wl,--no-undefined"),
+           command=f"${prefix}_cc -shared -o $out $in {libraries} -lstdc++ -lm -ldl -lpthread -Wl,--no-undefined",
            description=f"{label} LINK $out")
     n.build(outputs=library, rule=f"{prefix}_ffx_link", inputs=objects)
     return library
+
+
+# AMD's signed FSR 4 DLLs (the FidelityFX SDK v2.4.0's Kits/FidelityFX/signedbin, MIT by its docs/license.md), fetched
+# at configure time, never committed, and staged in fsr4/ beside the game with AMD's notice (port/assets/fsr4/
+# LICENSE.txt): xgpu_vulkan_fsr4.c's folder. The Linux x86-64 and Windows builds' (AMD's x86-64 Windows DLLs, which
+# Linux loads through ffx-vk-linux); none elsewhere
+FSR4_SDK_TAG = "v2.4.0"
+FSR4_DLL_URLS = [
+    "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/{tag}/Kits/FidelityFX/signedbin/{name}",
+    "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/{tag}/Kits/FidelityFX/signedbin/{name}",
+]
+FSR4_DLLS = {
+    "amd_fidelityfx_loader_vk.dll": "38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9",
+    "amd_fidelityfx_upscaler_vk.dll": "4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7",
+}
+FSR4_LICENSE = Path("port/assets/fsr4/LICENSE.txt")
+
+
+def fetch_fsr4_dlls(folder: Path) -> None:
+    """AMD's FSR 4 DLLs into folder (configure time, once; checked by their SHA-256)"""
+    for name, digest in FSR4_DLLS.items():
+        path = folder / name
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            continue
+        print(f"Downloading AMD's {name} (FidelityFX SDK {FSR4_SDK_TAG})")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = download([url.format(tag=FSR4_SDK_TAG, name=name) for url in FSR4_DLL_URLS], digest)
+        path.with_name(path.name + ".tmp").write_bytes(data)
+        path.with_name(path.name + ".tmp").replace(path)
+
+
+def fsr4_stage(n: Writer, copy_rule: str, build: Path, folder: Path) -> List[Path]:
+    """AMD's FSR 4 DLLs (fetched into folder) and their licence in build/fsr4: their paths"""
+    staged = []
+    for name in FSR4_DLLS:
+        n.build(outputs=build / "fsr4" / name, rule=copy_rule, inputs=folder / name)
+        staged.append(build / "fsr4" / name)
+    n.build(outputs=build / "fsr4" / "LICENSE.txt", rule=copy_rule, inputs=FSR4_LICENSE)
+    staged.append(build / "fsr4" / "LICENSE.txt")
+    return staged
 
 
 def fetch_vulkan_headers(vulkan_dir: Path) -> None:

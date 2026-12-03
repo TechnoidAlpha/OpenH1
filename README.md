@@ -194,6 +194,13 @@ punpckhdq/halo is under the AGPL 3.0 from 17 October 2026 and CC0 1.0
 before; bnunu/halo-1 is under CC0 1.0. Changes taken from GPL 3.0 projects
 keep that license.
 
+The Linux x86-64 and Windows releases carry AMD's FidelityFX SDK 2.4.0
+Vulkan DLLs, which give AMD FSR 4 (`fsr4/` beside the game; the Linux
+release's `lib/openh1/fsr4/`), unchanged, under the MIT license the SDK's
+`docs/license.md` gives them: Copyright (C) Advanced Micro Devices, Inc.;
+the notice is in [port/assets/fsr4/LICENSE.txt](port/assets/fsr4/LICENSE.txt),
+which ships beside them.
+
 GOAT H1 is an unofficial fan project, not endorsed by or affiliated with
 Microsoft, Xbox Game Studios, Halo Studios or Bungie. Halo is a trademark
 of Microsoft Corporation, and the license gives no rights in Halo or its
