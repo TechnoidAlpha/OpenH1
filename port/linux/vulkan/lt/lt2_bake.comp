@@ -95,7 +95,7 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
     Lt2Still s;
     uint triangle = hit.c.primitive + (hit.c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
     if (structure && lt2_bake_read(triangle, hit.c.barycentrics, true, s))
-        return m.diffuse * (s.lamps + s.suns + s.gather);
+        return m.diffuse * (s.lamps + lt2_still_sun_light(s.seen, n, n) + s.gather);
     vec3 w = vec3(1.0 - hit.c.barycentrics.x - hit.c.barycentrics.y, hit.c.barycentrics);
     vec3 p = w.x * position[0] + w.y * position[1] + w.z * position[2];
     vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
@@ -105,7 +105,7 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
     vec3 origin = p + flat_n * lt2_bake_lift(p), toward;
     vec2 cone = vec2(wide, 0.0);
     return m.diffuse * (lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward) +
-        lt2_bake_suns(origin, n, flat_n, cone, h));
+        lt2_still_sun_light(lt2_bake_suns_seen(origin, flat_n, cone, h), flat_n, n));
 }
 
 void main()
@@ -168,10 +168,10 @@ void main()
         distance(corner[2], corner[0])) / float(r);
     vec2 cone = vec2(wide, 0.0);
 
-    // the still lamps and the suns
+    // the still lamps and the suns' visibility
     vec3 toward;
     vec3 lamps = lt2_bake_lamps(lifted, origin, n, flat_n, cone, h, toward);
-    vec3 suns = lt2_bake_suns(origin, n, flat_n, cone, h);
+    vec4 seen = lt2_bake_suns_seen(origin, flat_n, cone, h);
 
     // the gather: a cosine ray and a sky ray, the balance heuristic between them
     vec3 gathered = vec3(0.0), moment = vec3(0.0);
@@ -209,13 +209,13 @@ void main()
     // sequence, never this one again)
     if (any(isnan(lamps)) || any(isinf(lamps)) || any(isnan(toward)) || any(isinf(toward)))
         lamps = toward = vec3(0.0);
-    if (any(isnan(suns)) || any(isinf(suns)))
-        suns = vec3(0.0);
+    if (any(isnan(seen)) || any(isinf(seen)))
+        seen = vec4(0.0);
     if (any(isnan(gathered)) || any(isinf(gathered)) || any(isnan(moment)) || any(isinf(moment)))
         gathered = moment = vec3(0.0);
     lt2_bake_put(t, 0u, q0 + vec4(lamps, 1.0));
     lt2_bake_put(t, 1u, lt2_bake_quad(t, 1u) + vec4(toward, back ? 1.0 : 0.0));
-    lt2_bake_put(t, 2u, lt2_bake_quad(t, 2u) + vec4(suns, 0.0));
+    lt2_bake_put(t, 2u, lt2_bake_quad(t, 2u) + seen);
     // (a sample whose gather met the structure's back is a point inside the sealed level: no sample of the open side's
     // gather, so not counted in it)
     lt2_bake_put(t, 3u, lt2_bake_quad(t, 3u) + vec4(gathered, back ? 0.0 : 1.0));

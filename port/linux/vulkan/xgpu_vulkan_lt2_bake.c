@@ -13,8 +13,11 @@ emissive triangles: xgpu_vulkan_lt_emitters' and the structure's
 self-illuminated shaders' with radiosity power; lane D's still lights),
 and every bounce of all the light the still world sends: the sky's light,
 the suns' bounce and the lamps' (lt/lt2_bake.glsl says what one sample
-takes). The suns' own direct light is lane F's, traced per pixel: the bake
-keeps it for its bounce alone.
+takes). The suns' own direct light is lane F's, traced per pixel; the bake
+keeps each sun's visibility from the still world (lane D's first four
+suns, drawn over the disk as lane F draws them), for its bounce and for
+its readers' hits (lt/lt2_still.glsl's lt2_still_sun_at, _whole_at): a
+bake lookup is the whole still answer at a hit, with no ray.
 
 It converges before it is read (xgpu_vulkan_lt2_bake_ready), in slices: a
 number of texel samples a frame (the slice: made larger while the frames
@@ -39,7 +42,8 @@ hash of the bake's version and settings, of what the structure is (its
 geometry, its triangles' materials' records and evaluations, the lattice)
 and of its lights (the lamps' records and the suns'): a later load of the
 same structure with the same lights reads it in place of baking. Its
-texels as 16 half floats each (lt/lt2_bake_pack.comp), read back once.
+texels as 14 half floats and the suns' four visibilities' bytes each
+(lt/lt2_bake_pack.comp), read back once.
 
 THE STILL IMAGE (lt/lt2_still.comp) and the still direction: the bake read
 at each pixel of the structure that the vis names, no rays.
@@ -71,7 +75,7 @@ uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, u
 
 /* the bake's version (a change of what a texel holds or how it is made:
 the disk cache's files of another are not read) */
-#define LT2_BAKE_VERSION 1u
+#define LT2_BAKE_VERSION 2u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 #define LT2_BAKE_SUNS 8
@@ -109,7 +113,7 @@ frame for every lane) */
 /* the boxes bake_changed keeps while a bake is under way */
 #define LT2_BAKE_BOXES 64
 /* the cache's file: its magic and the pack image's width */
-#define LT2_BAKE_MAGIC "LT2BAKE1"
+#define LT2_BAKE_MAGIC "LT2BAKE2"
 #define LT2_BAKE_PACK_WIDTH 2048u
 
 enum
@@ -153,6 +157,8 @@ static struct
 	uint64_t key[2];
 	/* the bake */
 	int state, ready, list_mode, save_pending, present;
+	/* (xgpu_vulkan_lt2_bake_serial: one more each bake made whole) */
+	uint32_t serial;
 	uint32_t pass, next, list_count, frozen;
 	float slice;
 	/* bake_changed's boxes kept while a bake is under way (all: too many) */
@@ -542,25 +548,26 @@ static float lt2_bake_half(uint16_t h)
 	return value;
 }
 
-/* a packed texel's 16 halves (lt/lt2_bake_pack.comp's) as the bake's 24
-words, counts 1 */
+/* a packed texel (lt/lt2_bake_pack.comp's: 14 half floats, the lamps,
+the back share, the direction, the gather, its moment, then the suns'
+four visibilities as unorm bytes) as the bake's 24 words, counts 1 */
 static void lt2_bake_unpack(const uint32_t packed[8], float out[24])
 {
-	float h[16];
+	float h[14];
 	int k;
 
-	for (k = 0; k < 8; k++)
+	for (k = 0; k < 7; k++)
 	{
 		h[2 * k] = lt2_bake_half((uint16_t)(packed[k] & 0xFFFFu));
 		h[2 * k + 1] = lt2_bake_half((uint16_t)(packed[k] >> 16));
 	}
-	for (k = 0; k < 16; k++)
+	for (k = 0; k < 14; k++)
 		if (!isfinite(h[k]))
 			h[k] = 0.0f;
 	memset(out, 0, sizeof(float) * 24);
 	/* (0 the lamps and a count of 1, 1 their direction and the back share,
-	2 the suns, 3 the gather and a count of 1, 4 its moment, 5 the gather
-	again, frozen: what a later bake of a box's texels reads) */
+	2 the suns' visibilities, 3 the gather and a count of 1, 4 its moment,
+	5 the gather again, frozen: what a later bake of a box's texels reads) */
 	out[0] = h[0];
 	out[1] = h[1];
 	out[2] = h[2];
@@ -569,19 +576,18 @@ static void lt2_bake_unpack(const uint32_t packed[8], float out[24])
 	out[5] = h[5];
 	out[6] = h[6];
 	out[7] = h[3];
-	out[8] = h[7];
-	out[9] = h[8];
-	out[10] = h[9];
-	out[12] = h[10];
-	out[13] = h[11];
-	out[14] = h[12];
+	for (k = 0; k < 4; k++)
+		out[8 + k] = (float)((packed[7] >> (8 * k)) & 0xFFu) / 255.0f;
+	out[12] = h[7];
+	out[13] = h[8];
+	out[14] = h[9];
 	out[15] = 1.0f;
-	out[16] = h[13];
-	out[17] = h[14];
-	out[18] = h[15];
-	out[20] = h[10];
-	out[21] = h[11];
-	out[22] = h[12];
+	out[16] = h[10];
+	out[17] = h[11];
+	out[18] = h[12];
+	out[20] = h[7];
+	out[21] = h[8];
+	out[22] = h[9];
 	out[23] = 1.0f;
 }
 
@@ -820,6 +826,7 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 					!lt2_bake_all(frame, "lt2_bake_smooth.comp", 0u))
 					break;
 				bake.state = LT2_BAKE_WHOLE;
+				bake.serial++;
 				bake.save_pending = !bake.list_mode;
 				bake.ready = 1;
 				bake.list_mode = 0;
@@ -950,6 +957,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		if (lt2_bake_load())
 		{
 			bake.state = LT2_BAKE_WHOLE;
+			bake.serial++;
 			bake.ready = 1;
 			bake.save_pending = 0;
 		}
@@ -1015,6 +1023,16 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_freeze.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_smooth.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_pack.comp");
+}
+
+/* (not yet in the contract's header: lane G's) one more each time a bake is
+made whole: a whole one (or read from the cache), or the texels of
+bake_changed's boxes baked again; a reader that saw a change compares it
+with the number it had then */
+uint32_t xgpu_vulkan_lt2_bake_serial(void);
+uint32_t xgpu_vulkan_lt2_bake_serial(void)
+{
+	return bake.serial;
 }
 
 int xgpu_vulkan_lt2_bake_ready(void)

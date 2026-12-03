@@ -69,24 +69,26 @@ static void case_half(void)
 	CHECK(lt2_bake_half(0x8000u) == 0.0f && signbit(lt2_bake_half(0x8000u)), "-0");
 }
 
-/* a texel packed as lt/lt2_bake_pack.comp packs it: the lamps, the back share, the direction, the suns, the gather,
-its moment, two halves a word, the first in the low bits */
+/* a texel packed as lt/lt2_bake_pack.comp packs it: the lamps, the back share, the direction, the gather, its moment
+(14 halves, two a word, the first in the low bits), then the suns' visibilities as unorm bytes */
 static void case_unpack(void)
 {
-	static const float h[16] = { 0.5f, 1.0f, 1.5f, 0.25f, -0.75f, 0.125f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,
-		-0.5f, 0.375f, 0.0625f };
+	static const float h[14] = { 0.5f, 1.0f, 1.5f, 0.25f, -0.75f, 0.125f, 2.0f, 6.0f, 7.0f, 8.0f, -0.5f, 0.375f,
+		0.0625f, 0.0f };
 	uint32_t packed[8];
 	float out[24];
 	int k;
 
-	for (k = 0; k < 8; k++)
+	for (k = 0; k < 7; k++)
 		packed[k] = (uint32_t)half_of(h[2 * k]) | (uint32_t)half_of(h[2 * k + 1]) << 16;
+	packed[7] = 255u | 0u << 8 | 51u << 16 | 102u << 24;
 	lt2_bake_unpack(packed, out);
-	/* (0 the lamps and a count of 1; 1 the direction and the back share; 2 the suns; 3 the gather, a count of 1;
-	4 its moment; 5 the gather again, frozen) */
+	/* (0 the lamps and a count of 1; 1 the direction and the back share; 2 the suns' visibilities; 3 the gather, a
+	count of 1; 4 its moment; 5 the gather again, frozen) */
 	CHECK(out[0] == 0.5f && out[1] == 1.0f && out[2] == 1.5f && out[3] == 1.0f, "the lamps");
 	CHECK(out[4] == -0.75f && out[5] == 0.125f && out[6] == 2.0f && out[7] == 0.25f, "the direction and back share");
-	CHECK(out[8] == 3.0f && out[9] == 4.0f && out[10] == 5.0f && out[11] == 0.0f, "the suns");
+	CHECK(out[8] == 1.0f && out[9] == 0.0f && fabsf(out[10] - 0.2f) < 1e-6f && fabsf(out[11] - 0.4f) < 1e-6f,
+		"the suns' visibilities %f %f %f %f", out[8], out[9], out[10], out[11]);
 	CHECK(out[12] == 6.0f && out[13] == 7.0f && out[14] == 8.0f && out[15] == 1.0f, "the gather");
 	CHECK(out[16] == -0.5f && out[17] == 0.375f && out[18] == 0.0625f && out[19] == 0.0f, "the moment");
 	CHECK(out[20] == 6.0f && out[21] == 7.0f && out[22] == 8.0f && out[23] == 1.0f, "the frozen gather");

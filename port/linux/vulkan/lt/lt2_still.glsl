@@ -13,8 +13,10 @@
 //      rgb its sum, w the samples' count
 //   1  its dominant direction's sum (each sample's luminance times its unit direction toward the light: the
 //      directional lightmap's), w the samples whose gather met a back face of the structure (a point inside a wall)
-//   2  the suns' direct light's sum (rgb; the bake's bounce reads it, the still image does not: lane F traces the
-//      suns' own per pixel), w 0
+//   2  the suns' visibility from the still world, one each of lane D's first LT2_BAKE_SUNS_HELD suns (lt2_sun's
+//      order), the share of the sun's disk the still world lets through, as lane F traces it per pixel: their sums. The
+//      suns' light is power x the cosine at the sun's axis x this (lt2_still_sun_light); the bake's bounce reads it,
+//      the still image does not (lane F traces the suns' own, with the objects' shadows and sharp edges)
 //   3  the gather: every bounce of the still world's light, the sky's whole light and the bounce of the suns and the
 //      lamps (E / pi at the interpolated normal), rgb its sum, w its count
 //   4  its first moment's sum (each gather sample's luminance times its direction), w 0
@@ -28,7 +30,10 @@
 #ifndef LT2_STILL_GLSL
 #define LT2_STILL_GLSL
 
+#include "lt2_lights.glsl"
+
 #define LT2_BAKE_HEADER 0u
+#define LT2_BAKE_SUNS_HELD 4
 #define LT2_BAKE_TEXEL_WORDS 24u
 #define LT2_BAKE_MOST_R 1023u
 
@@ -97,14 +102,15 @@ struct Lt2Still
 {
     vec3 lamps;
     vec3 direction;
-    vec3 suns;
+    vec4 seen;
     vec3 gather;
     vec3 moment;
 };
 
 bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
 {
-    s.lamps = s.direction = s.suns = s.gather = s.moment = vec3(0.0);
+    s.lamps = s.direction = s.gather = s.moment = vec3(0.0);
+    s.seen = vec4(0.0);
     uint table_at = table.words[LT2_BAKE_HEADER];
     if (table_at == 0u || triangle >= table.words[LT2_BAKE_HEADER + 2u])
         return false;
@@ -120,7 +126,7 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         vec4 q0 = lt2_bake_quad(at[k], 0u), q3 = lt2_bake_quad(at[k], 3u), frozen = lt2_bake_quad(at[k], 5u);
         s.lamps += w[k] * q0.rgb / q0.w;
         s.direction += w[k] * lt2_bake_quad(at[k], 1u).xyz / q0.w;
-        s.suns += w[k] * lt2_bake_quad(at[k], 2u).rgb / q0.w;
+        s.seen += w[k] * lt2_bake_quad(at[k], 2u) / q0.w;
         weights += w[k];
         if (bounce && frozen.w > 0.0)
         {
@@ -138,7 +144,7 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         return false;
     s.lamps /= weights;
     s.direction /= weights;
-    s.suns /= weights;
+    s.seen /= weights;
     if (gathered > 0.0)
     {
         s.gather /= gathered;
@@ -162,6 +168,25 @@ vec3 lt2_still_shade(Lt2Still s, vec3 n, vec3 shaded, out vec3 lamps)
     return lamps + gather;
 }
 
+// the suns' direct light at a receiver of geometric normal n and shaded normal shaded from the visibilities seen (lane
+// D's suns' first LT2_BAKE_SUNS_HELD; their light as lane F's lt2_suns has it: power x the shaded cosine at the axis x
+// the share seen, none where the whole disk is below n's horizon), E / pi
+vec3 lt2_still_sun_light(vec4 seen, vec3 n, vec3 shaded)
+{
+    vec3 light = vec3(0.0);
+    int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_HELD);
+    for (int s = 0; s < suns; s++)
+    {
+        Lt2Light sun = lt2_sun(s);
+        vec3 f = normalize(sun.axis.xyz);
+        float half_cos = cos(0.5 * max(sun.extent.x, 0.0)), half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
+        if (dot(n, f) <= -half_sin)
+            continue;
+        light += sun.colour.rgb * max(dot(shaded, f), 0.0) * seen[s];
+    }
+    return light;
+}
+
 // whether the bake is whole and of this mesh (a hit's or the vis's mesh record)
 bool lt2_still_ready(uint mesh)
 {
@@ -183,9 +208,8 @@ bool lt2_still_at(uint mesh, uint triangle, vec3 bary, vec3 n, vec3 s, out vec3 
     return true;
 }
 
-// the same with the suns' direct light the bake took for its bounce added (soft-edged, shadowed by the still world
-// alone, at the interpolated normal): the whole still light at a hit for which no sun's ray is traced (a probe's, a
-// far reflection's)
+// the same with the suns' direct light added from the baked visibilities (shadowed by the still world alone, at the
+// shaded normal): the whole still answer at a hit, with no ray (a probe's, a reflection's), E / pi
 bool lt2_still_whole_at(uint mesh, uint triangle, vec3 bary, vec3 n, vec3 s, out vec3 e)
 {
     e = vec3(0.0);
@@ -193,7 +217,21 @@ bool lt2_still_whole_at(uint mesh, uint triangle, vec3 bary, vec3 n, vec3 s, out
     if (!lt2_still_ready(mesh) || !lt2_bake_read(triangle, bary.yz, false, still))
         return false;
     vec3 lamps;
-    e = lt2_still_shade(still, n, s, lamps) + still.suns * max(dot(s, n), 0.0);
+    e = lt2_still_shade(still, n, s, lamps) + lt2_still_sun_light(still.seen, n, s);
+    return true;
+}
+
+// a sun's visibility from the still world at barycentrics bary of the structure's triangle (sun: lane D's lt2_sun
+// index): the share of its disk the still world lets through, as lane F traces it per pixel (not the objects' shadows);
+// false where the bake holds none of it (not whole, not the structure, past the suns it holds)
+bool lt2_still_sun_at(uint mesh, uint triangle, vec3 bary, int sun, out float visibility)
+{
+    visibility = 0.0;
+    Lt2Still still;
+    if (sun < 0 || sun >= LT2_BAKE_SUNS_HELD || sun >= lt2_sun_count() || !lt2_still_ready(mesh) ||
+        !lt2_bake_read(triangle, bary.yz, false, still))
+        return false;
+    visibility = clamp(still.seen[sun], 0.0, 1.0);
     return true;
 }
 
