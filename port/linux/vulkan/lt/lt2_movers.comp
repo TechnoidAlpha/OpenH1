@@ -255,6 +255,10 @@ void main()
     vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
     if (has_light)
         result.rgb = lt2_harmonics_light(harmonics, shaded);
+    // (HALO_LT2_MOVERS_DEBUG: an object's pixel shows the finer cascade's state about it: magenta the grid not read;
+    // else r 1 inside the box, g the share of its 8 probes filled for their cells, b the share of those in the open)
+    if (pass.lane[LT2_LANE_MOVERS].z != 0u && kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_STRUCTURE)
+        result = vec4(lt2_probes_debug(p, shaded), 1.0);
     if (shadowed)
     {
         vec3 L = normalize(direction.xyz);

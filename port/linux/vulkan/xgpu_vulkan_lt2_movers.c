@@ -26,8 +26,10 @@ are lane D's, read in the kernel (lt2_lights.glsl's lt2_still_row).
 
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_movers_grid.h"
+#include "host.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define LT2_MOVERS_STATE_BYTES ((uint32_t)LT2_PROBES_WORDS * 4u)
@@ -55,6 +57,9 @@ static struct
 	probes were filled without the sky map, and whether it has been whole */
 	float ready_at;
 	int filled_skyless, sky_seen;
+	/* HALO_LT2_MOVERS_DEBUG=1 (read once): the movers view shows the grid's
+	state at objects' pixels (lt/lt2_movers.comp); and what was said */
+	int debug_read, debug, said_live, said_fill, said_whole, said_failed;
 	uint32_t fill[LT2_PROBES_FILL_MOST];
 } movers;
 
@@ -107,6 +112,9 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 	if (ready && !movers.ready)
 	{
 		lt2_probes_grid_invalidate(&movers.grid);
+		if (movers.said_live)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the bake whole again: the grid filled again (generation %u)",
+				movers.grid.generation);
 		movers.ready_at = frame->seconds;
 		movers.filled_skyless = movers.sky_seen = 0;
 	}
@@ -129,8 +137,20 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 					LT2_MOVERS_CHANGE_MARGIN + LT2_MOVERS_CHANGE_CELLS * movers.grid.spacing[c]);
 	}
 	movers.live = ready && movers.grid.placed[0];
+	if (movers.live && !movers.said_live)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the bake whole: the probe grid read and filled (generation %u)",
+			movers.grid.generation);
+	movers.said_live = movers.live;
+	if (!movers.debug_read)
+	{
+		const char *given = getenv("HALO_LT2_MOVERS_DEBUG");
+
+		movers.debug_read = 1;
+		movers.debug = given && atoi(given) > 0;
+	}
 	row[0] = (uint32_t)movers.live;
 	row[1] = movers.grid.generation;
+	row[2] = (uint32_t)movers.debug;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PROBES, movers.probes);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS, movers.proxies);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 1, movers.state);
@@ -211,7 +231,25 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 		written[0] = LT2_IMAGE_PROBES;
 		written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_MOVERS + 1);
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_probes_fill.comp", groups, own, sizeof(own), written, 2))
+		{
 			lt2_probes_grid_unschedule(&movers.grid, movers.fill, count);
+			if (!movers.said_failed)
+				host_logf(HOST_LOG_WARN, "vulkan: lt2 movers: the probes' fill not dispatched (no pipeline yet)");
+			movers.said_failed = 1;
+		}
+		else if (!movers.said_fill)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the probes filled, %u in the first frame (sky map %s)",
+				count, frame->common->sky[0] ? "whole" : "not whole");
+			movers.said_fill = 1;
+		}
+	}
+	if (movers.live && !movers.said_whole && movers.grid.cursor[0] >= LT2_PROBES_PER_CASCADE &&
+		movers.grid.cursor[1] >= LT2_PROBES_PER_CASCADE)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the probe grid whole (%.1f s after the bake)",
+			frame->seconds - movers.ready_at);
+		movers.said_whole = 1;
 	}
 
 	/* the objects' still light and their shadows on the structure's */

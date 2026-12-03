@@ -218,4 +218,32 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out flo
     return true;
 }
 
+// (HALO_LT2_MOVERS_DEBUG's view of the finer cascade about p: magenta the grid not read; else r 1 inside the box, g
+// the share of the 8 probes whose stamps are their cells', b the share of those with a validity)
+vec3 lt2_probes_debug(vec3 p, vec3 n)
+{
+    if (!lt2_probes_live())
+        return vec3(1.0, 0.0, 1.0);
+    float s = lt2_probes_spacing(0);
+    ivec3 origin = lt2_probes_origin(0);
+    vec3 q = (p + n * (0.25 * s)) / s - LT2_PROBES_OFFSET;
+    ivec3 base = ivec3(floor(q));
+    if (!(s > 0.0) || any(lessThan(base, origin)) || any(greaterThan(base + 1, origin + LT2_PROBES_SIDE - 1)))
+        return vec3(0.0, 0.0, 0.0);
+    float matched = 0.0, valid = 0.0;
+    for (int corner = 0; corner < 8; corner++)
+    {
+        ivec3 cell = base + ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
+        uint slot = lt2_probes_slot(cell), stamp = lt2_probes_stamp_at(0, slot);
+        uvec2 key = lt2_probes_key(cell, lt2_probes_generation());
+        if (lt2_buffers[LT2_PROBES_STATE].words[stamp] != key.x ||
+            lt2_buffers[LT2_PROBES_STATE].words[stamp + 1u] != key.y)
+            continue;
+        matched += 1.0;
+        if (lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(0, slot, 0)).a > 0.0)
+            valid += 1.0;
+    }
+    return vec3(1.0, matched / 8.0, matched > 0.0 ? valid / matched : 0.0);
+}
+
 #endif
