@@ -7,7 +7,9 @@ compute passes are the SDK's own (port/third_party/fidelityfx-fsr3, as
 SPIR-V: xgpu_vulkan_fsr_shaders.c); what the SDK's host side does
 (ffx_fsr3upscaler.cpp's fsr3upscalerCreate and fsr3upscalerDispatch, and
 the reactive mask's ffxFsr3UpscalerContextGenerateReactiveMask) is here, in
-C, on the core's command buffer:
+C, on the core's command buffer (where AMD's own FSR 4 is here, its DLLs
+beside the game, it upscales instead: xgpu_vulkan_fsr4.c; this is then its
+fallback):
 
 - Each window (split screen's four) has its own history: the SDK's
   resources, made at its sizes (the source target's, the destination
@@ -36,6 +38,7 @@ Render thread alone, as the core.
 */
 
 #include "xgpu_vulkan_fsr.h"
+#include "xgpu_vulkan_fsr4.h"
 #include "xgpu_vulkan_fsr_shaders.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -885,7 +888,9 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
 int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 {
 	double started = host_pass_times > 0 ? host_load_trace_clock(CLOCK_MONOTONIC) : 0.0;
-	int done = upscale(window, frame);
+	/* (AMD's FSR 4 where it is here, xgpu_vulkan_fsr4.c; else, or where it
+	fails, ours, FSR 3.1) */
+	int done = xgpu_vulkan_fsr4_upscale(window, frame) || upscale(window, frame);
 
 	if (!done && frame->color && frame->destination)
 		fallback_blit(frame);
@@ -1217,6 +1222,7 @@ void xgpu_vulkan_fsr_destroy(void)
 {
 	int index, hdr;
 
+	xgpu_vulkan_fsr4_destroy();
 	if (!fsr.device || !fsr.vkDestroyImage)
 	{
 		memset(&fsr, 0, sizeof(fsr));

@@ -34,6 +34,9 @@ VULKAN_HEADERS_URLS = [
     "https://cdn.jsdelivr.net/gh/KhronosGroup/Vulkan-Headers@{tag}/include/{name}",
 ]
 VULKAN_HEADERS = {
+    # (vulkan.h: AMD's FidelityFX headers include it, xgpu_vulkan_fsr4.c's; no platform's header it names is
+    # included, VK_USE_PLATFORM_* defined nowhere)
+    "vulkan/vulkan.h": "096f50152d0b298d8df84a561a37d8190c8a60af34dff0e2cc8328b24491a640",
     "vulkan/vk_platform.h": "a2cd9085c66776845d2524c3b0e73ccf4827ba046aa6f676c4b8ddbed47d6552",
     "vulkan/vulkan_core.h": "2f64fd6c7c3f342b0e44f039f1c359b7f0e6cfcb71a7dca1cc5156282faa3b51",
     "vk_video/vulkan_video_codecs_common.h": "d2e7caa396c521d03d491a269572b1d31b925b5127d22fda14199951ebae89f8",
@@ -228,6 +231,89 @@ def dlss_addon(n: Writer, prefix: str, platform: str, outputs: List[Path], out: 
     n.build(outputs=target, rule="phony", inputs=[stamp])
     DLSS_ADDON_TARGETS.append(target)
     return target
+
+
+# AMD FSR 4 on Linux (port/linux/vulkan/xgpu_vulkan_fsr4.c): ffx-vk-linux (port/third_party/ffx-vk-linux), a loader
+# of AMD's signed Windows DLLs with no Wine, built beside the game as libffx_vk_linux.so where the computer has what it
+# links (OpenSSL's libcrypto, libdrm and libdrm_amdgpu, SPIRV-Tools: pkg-config's); else not, and the game's FSR is
+# FSR 3.1 alone. Its two files from Khronos the Vulkan headers do not have, fetched at the headers' tag: the registry
+# its thunks are made from, and SPIR-V's C++ header
+FFX_BRIDGE_DIR = Path("port/third_party/ffx-vk-linux/ffx-vk-linux")
+FFX_BRIDGE_SOURCES = ["pe.cpp", "teb.cpp", "win32.cpp", "win32_runtime.cpp", "win32_security.cpp", "adapter.cpp",
+                      "spirv_images.cpp", "vk_thunks.cpp", "ffxvk.cpp"]
+FFX_BRIDGE_FILES = {
+    "registry/vk.xml": (["https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/{tag}/registry/vk.xml",
+                         "https://cdn.jsdelivr.net/gh/KhronosGroup/Vulkan-Headers@{tag}/registry/vk.xml"],
+                        "55ec60950cfb18c3575dcf5fd52741b2bb70eb1e466408f803a91049973ee6fb"),
+    "spirv/unified1/spirv.hpp11": (
+        ["https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/{tag}/include/spirv/unified1/spirv.hpp11",
+         "https://cdn.jsdelivr.net/gh/KhronosGroup/SPIRV-Headers@{tag}/include/spirv/unified1/spirv.hpp11"],
+        "bdff1b16d20f84031b0684cf4fed621093c991f7c2583b0809c4193c50b626cf"),
+}
+
+
+def _pkg_config(*arguments: str) -> Optional[str]:
+    try:
+        made = subprocess.run(["pkg-config", *arguments], capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    return made.stdout.strip() if made.returncode == 0 else None
+
+
+def ffx_bridge_packages() -> Optional[List[str]]:
+    """the pkg-config packages ffx-vk-linux links, where this computer has them all; None where it has not"""
+    packages = ["libcrypto", "libdrm", "libdrm_amdgpu"]
+    spirv = next((name for name in ("SPIRV-Tools-shared", "SPIRV-Tools") if _pkg_config("--exists", name) is not None),
+                 None)
+    if spirv is None or _pkg_config("--exists", *packages) is None:
+        return None
+    return [*packages, spirv]
+
+
+def fetch_ffx_bridge_files(folder: Path) -> None:
+    """vk.xml and spirv.hpp11 into folder (configure time, once; checked by their SHA-256)"""
+    for name, (urls, digest) in FFX_BRIDGE_FILES.items():
+        path = folder / name
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            continue
+        print(f"Downloading {name} ({VULKAN_HEADERS_TAG}), for ffx-vk-linux")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = download([url.format(tag=VULKAN_HEADERS_TAG) for url in urls], digest)
+        path.with_name(path.name + ".tmp").write_bytes(data)
+        path.with_name(path.name + ".tmp").replace(path)
+
+
+def ffx_bridge(n: Writer, prefix: str, label: str, build: Path, vulkan_headers: Path, files: Path,
+               packages: List[str]) -> Path:
+    """libffx_vk_linux.so beside the game, built as its CMakeLists.txt builds it (C++20, its symbols hidden but the
+    API's, its thunks made from vk.xml by its tools/gen_vk_thunks.py): its path"""
+    library = build / "libffx_vk_linux.so"
+    obj_dir = build / "host" / "obj" / "ffx-vk-linux"
+    thunks = obj_dir / "vk_thunks.inc"
+    cflags = " ".join([
+        "-O2", "-g", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wno-attributes", "-Wno-deprecated-declarations",
+        f"-I{FFX_BRIDGE_DIR / 'include'}", f"-I{FFX_BRIDGE_DIR / 'third_party/ffx/api/include'}",
+        f"-I{FFX_BRIDGE_DIR / 'third_party/ffx/upscalers/include'}", f"-I{FFX_BRIDGE_DIR / 'src'}", f"-I{obj_dir}",
+        f"-I{vulkan_headers}", f"-I{files}", _pkg_config("--cflags", *packages) or ""])
+    n.rule(name=f"{prefix}_ffx_thunks", command=f"$python {FFX_BRIDGE_DIR / 'tools/gen_vk_thunks.py'} $in $out",
+           description=f"{label} GEN $out")
+    n.build(outputs=thunks, rule=f"{prefix}_ffx_thunks", inputs=files / "registry/vk.xml",
+            implicit=[FFX_BRIDGE_DIR / "tools/gen_vk_thunks.py"])
+    n.rule(name=f"{prefix}_ffx_cxx",
+           command=f"${prefix}_cc -x c++ -std=c++20 -MMD -MF $out.d $cflags -c $in -o $out",
+           description=f"{label} HOST CXX $out", depfile="$out.d", deps="gcc")
+    objects = []
+    for source in FFX_BRIDGE_SOURCES:
+        obj = obj_dir / (source + ".o")
+        n.build(outputs=obj, rule=f"{prefix}_ffx_cxx", inputs=FFX_BRIDGE_DIR / "src" / source,
+                implicit=[thunks], variables={"cflags": cflags})
+        objects.append(obj)
+    n.rule(name=f"{prefix}_ffx_link",
+           command=(f"${prefix}_cc -shared -o $out $in {_pkg_config('--libs', *packages) or ''} "
+                    "-lstdc++ -ldl -lpthread -Wl,--no-undefined"),
+           description=f"{label} LINK $out")
+    n.build(outputs=library, rule=f"{prefix}_ffx_link", inputs=objects)
+    return library
 
 
 def fetch_vulkan_headers(vulkan_dir: Path) -> None:
