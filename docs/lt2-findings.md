@@ -44,6 +44,12 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
    lt2 traces, decides both; traversal grows little with distance. Gain: a third to a half of the old pass's specular
    ray time outdoors. Sure: high.
 
+8a. **Two shadow rays for every sun sample** (lane F). `lt/e1.frag` sun_share walks with RT_MASK_DYNAMIC, then
+   RT_MASK_STRUCTURE; one walk that classifies its candidates would halve the rays. Sure: from reading.
+8b. **RIS that doesn't scale with the lights** (lane F). `lt/e1.frag` other_light and ris: each candidate rescans the
+   cell's mask and computes light_estimate again, about 8 x N light evaluations a pixel (N up to 128). A compact list
+   a pixel, built once. Sure: from reading; the old pass only.
+
 ## The renderer
 
 9. **A full-window pass for every glass draw** (lane H). `xgpu_vulkan_stream.c` glass_trace (and lt2's glass, which
@@ -53,6 +59,11 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 10. **No buffer can be freed once the GPU may read it** (lane H). `xgpu_vulkan.c` has no deferred
     xgpu_vulkan_buffer_destroy, so a buffer that must grow (lt2's reflection list at a higher resolution) leaks the
     old one: a few MB each time. Sure: high.
+
+10a. **Rays that leave out an object walk every triangle** (lane F). lt2's set has no scene_candidates (the old pass's
+    twin of the scene), so lt2's rays that must skip a light's owner or the receiver's own object walk with
+    gl_RayFlagsNoOpaqueEXT. Bind the twin to lt2, or (with finding 3) drop the twin and use a mask bit everywhere.
+    Sure: medium on the cost in object-heavy views.
 
 ## lt2's own
 
@@ -69,6 +80,12 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
     diffuse light's surface filter; at scale 2 a mirror's view-dependent image smears. Trace mirror pixels at the
     output's resolution (the FULL slots), or a narrower filter that weighs roughness. Quality; sure it shows on b30's
     mirrors at native 4K.
+14a. **Every bound image counted as read** (lane F). `xgpu_vulkan_lt2.c` lt2_begin passes every slot to
+    xgpu_vulkan_outside_begin as read; a kernel's own reads would do. Small CPU time. Sure: medium.
+14b. **Counter resets as whole outside sections** (lane F). `xgpu_vulkan_lt2_direct.c` resets its indirect words with 3
+    fills (6 full barriers); one reset kernel, or the frame before's last kernel clearing them. A few us each.
+14c. **One indirect group a tile on x** (lane F). At 8K about 129,600 groups, past AMD's 65,535; fold the count into x
+    and y. Irrelevant at 4K. Sure: high.
 15. **Two narrow suns share one visibility in the reflections' highlight** (lane H). `lt/lt2_reflect_trace.comp`
     reads the direct image's one a for every sun; per-sun visibility from lane F would separate them. Rare in Halo's
     maps.
