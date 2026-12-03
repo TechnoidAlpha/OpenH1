@@ -88,6 +88,12 @@ void main()
         if (alpha > 0.0)
             shine += seen * lt2_shine_lobe(normal, v, normalize(rest_to - r.p), alpha);
     }
+    // (the still lamps' highlight, toward their dominant direction)
+    {
+        vec3 lamps, d;
+        if (alpha > 0.0 && lt2_still_lamps_at(pixel, lamps, d))
+            shine += lt2_still_shine(lamps, d, r.n, normal, v, alpha);
+    }
     shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
     imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
     if (lt2_direct_debug_shine())
