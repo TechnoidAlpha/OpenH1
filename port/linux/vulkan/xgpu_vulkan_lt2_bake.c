@@ -185,6 +185,11 @@ static struct
 	int state, ready, list_mode, save_pending, present;
 	/* (xgpu_vulkan_lt2_bake_serial: one more each bake made whole) */
 	uint32_t serial;
+	/* the readiness and serial the frame's kernels see (the uniforms' row,
+	made in _begin), which the getters say: a bake made whole in a frame's
+	draw is the next frame's, for the C and the GPU alike */
+	int ready_shown;
+	uint32_t serial_shown;
 	uint32_t pass, next, list_count, frozen;
 	float slice;
 	/* bake_changed's boxes kept while a bake is under way (all: too many) */
@@ -929,6 +934,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
 	bake.present = 0;
+	bake.ready_shown = 0;
 	lt2_bake_settings();
 	if (sky)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY, sky);
@@ -1080,7 +1086,9 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	if (bake.state == LT2_BAKE_WHOLE && !bake.save_pending)
 		lt2_bake_boxes();
 	bake.present = bake.state != LT2_BAKE_NONE;
-	row[0] = (uint32_t)(bake.ready && bake.present);
+	bake.ready_shown = bake.ready && bake.present;
+	bake.serial_shown = bake.serial;
+	row[0] = (uint32_t)bake.ready_shown;
 	row[1] = bake.count;
 	row[2] = bake.mesh;
 }
@@ -1174,14 +1182,19 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 made whole: a whole one (or read from the cache), or the texels of
 bake_changed's boxes baked again; a reader that saw a change compares it
 with the number it had then */
+/* (as the frame's kernels see the bake: _begin's. A reader that starts work
+on the bake's readiness in its draw (lane H's reflection scales measured
+from it, lane G's probes filled) reads it with its kernels, whose uniforms'
+row was made in _begin: a bake made whole later in the frame (its last
+slice, in _still_draw) is no bake to them until the next frame's) */
 uint32_t xgpu_vulkan_lt2_bake_serial(void)
 {
-	return bake.serial;
+	return bake.serial_shown;
 }
 
 int xgpu_vulkan_lt2_bake_ready(void)
 {
-	return bake.ready && bake.present;
+	return bake.ready_shown;
 }
 
 void xgpu_vulkan_lt2_bake_changed(const float (*boxes)[2][3], int count)
