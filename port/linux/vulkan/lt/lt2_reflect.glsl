@@ -44,6 +44,8 @@
 #define LT2_REFLECT_TILE 8
 // (the mirrors' reflection at the output's resolution, RGBA16F: rgb as the reflect image's, a 1 where traced)
 #define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
+// (the upsample's reads of the reflections, lt2_reflect_mirror_at and lt2_reflect_low: lt2_reflect_mirror.glsl)
+#include "lt2_reflect_mirror.glsl"
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
