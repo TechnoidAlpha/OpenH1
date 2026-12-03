@@ -86,6 +86,7 @@ Render thread alone, as the core.
 #define SCENE_RECORDS_AT RT_HIT_SCENE
 #include "lt/scene_records.glsl"
 #include "xgpu_vulkan_lt_lights.h"
+#include "xgpu_vulkan_lt2.h"
 
 #include <math.h>
 #include <stddef.h>

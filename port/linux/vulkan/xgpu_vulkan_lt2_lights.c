@@ -217,7 +217,6 @@ int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3])
 changes. Not in the contract's header: for the frame lane to call where
 xgpu_vulkan_rt.c calls xgpu_vulkan_lt_lights_forget; without it, a map's
 change is seen from the light list, lt2_still_take) */
-void xgpu_vulkan_lt2_lights_forget(void);
 void xgpu_vulkan_lt2_lights_forget(void)
 {
 	if (lt2d.made)
