@@ -218,6 +218,12 @@ enum
 	as the diffuse); the frame lane scales it by the material's specular-pass
 	albedo and adds it to the light image's right half */
 	LT2_IMAGE_SHINE,
+	/* lane V (volume): RGBA16F at the lighting's size, the lit air between
+	the eye and the pixel's surface (or the sky): rgb the light it scatters
+	toward the eye (the display's unit, as the light image's), a the share of
+	the surface's light that reaches the eye through it; the frame lane
+	composes it over the 3D view as surface x a + rgb */
+	LT2_IMAGE_VOLUME,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGES = 80
 };
@@ -245,6 +251,7 @@ enum
 	defines in its own GLSL header; the others read it only through that) */
 	LT2_LANE_VIS, LT2_LANE_STILL, LT2_LANE_LIGHTS, LT2_LANE_DIRECT, LT2_LANE_MOVERS, LT2_LANE_REFLECT,
 	LT2_LANE_EFFECTS,
+	LT2_LANE_VOLUME,
 	LT2_LANES
 };
 /* the frame's uniforms (lt/lt2_common.glsl's Lt2Uniforms, std140: every
@@ -460,6 +467,16 @@ void xgpu_vulkan_lt2_effects_prepare(void);
 /* (HALO_LT2_EFFECTS_DEBUG=1) the effects along each pixel's eye ray drawn
 into the reflect slot's image, after lane H's draw (nothing where off) */
 void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame);
+
+/* ---------- lane V (volume): the lit air (xgpu_vulkan_lt2_volume.c, lt/lt2_volume*)
+
+LT2_IMAGE_VOLUME each frame, after the direct light (it may read
+LT2_IMAGE_DIRECT's suns' visibility and lane D's lights): the level's fog
+(the stream's fog record) lit by the suns through their shadows and by the
+still light, so that light shafts and shadowed haze show; 0 rgb and a 1
+where there is no fog. Returns 0 where it drew nothing (the frame lane then
+composes none). */
+int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
