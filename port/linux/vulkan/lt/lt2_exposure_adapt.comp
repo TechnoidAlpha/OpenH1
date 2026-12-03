@@ -1,12 +1,14 @@
 // LT2_EXPOSURE_ADAPT.COMP
 //
 // display.rt_auto_exposure's exposure (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY, xgpu_vulkan_exposure.c), one group a view: its
-// histogram's pixels between the low and high percentiles (their counts' share, a bin's in part where they cut it),
-// their mean log2 luminance the frame's light (each bin at its middle; bin 0, black, at the range's least); the stops it
-// asks for, strength times (log2 key less it), within the bounds; the shown exposure's log2 toward them by
-// exp(-delta / tau), tau the faster where it falls, or at once (a snap; a view's first frame). The histogram is emptied
-// for the next frame. The view's state (log2 exposure, the frame's light, the exposure, the stops asked for), read back
-// by nothing but debug's log; its exposure is copied into the tone map's uniforms. No pixels metered: kept as it was.
+// histogram's surfaces' pixels between the low and high percentiles (their counts' share, a bin's in part where they
+// cut it), their mean log2 luminance the frame's light (each bin at its middle; bin 0, black, at the range's least);
+// the stops it asks for, strength times the stops from it to the key less a smooth dead zone about the key
+// (d - dead tanh(d / dead): flat at the key, the strength's slope beyond it), within the bounds; the shown exposure's
+// log2 toward them by exp(-delta / tau), tau the faster where it falls, or at once (a snap; a view's first frame). The
+// histogram is emptied for the next frame. The view's state (log2 exposure, the frame's light, the exposure, the stops
+// asked for), read back by nothing but debug's log; its exposure is copied into the tone map's uniforms. Kept as it was
+// where nothing was metered, or the surfaces were fewer than the least share of the view (a frame of sky alone).
 #version 460
 
 layout(local_size_x = 64) in;
@@ -28,8 +30,10 @@ layout(push_constant) uniform Adapt
     vec4 time;
     // log2 of the range's least and most, the percentiles
     vec4 range;
-    // the view, its histogram's first bin, the bins
+    // the view, its histogram's first bin, the bins (its sky's count after them)
     ivec4 info;
+    // the dead zone's half width in stops, the least share of surfaces
+    vec4 shape;
 } adapt;
 
 shared float counts[64];
@@ -45,11 +49,13 @@ void main()
     barrier();
     if (local != 0u)
         return;
+    float sky = float(bins[first + binned]);
+    bins[first + binned] = 0u;
     float total = 0.0;
     for (int bin = 0; bin < binned; bin++)
         total += counts[bin];
     vec4 was = state[view];
-    if (total <= 0.0)
+    if (total <= 0.0 || total < adapt.shape.y * (total + sky))
         return;
     float low = adapt.range.z * total, high = adapt.range.w * total, below = 0.0, sum = 0.0, weight = 0.0;
     float width = (adapt.range.y - adapt.range.x) / float(binned - 1);
@@ -65,7 +71,8 @@ void main()
     if (weight <= 0.0)
         return;
     float light = sum / weight;
-    float asked = clamp(adapt.aim.y * (log2(adapt.aim.x) - light), adapt.aim.z, adapt.aim.w);
+    float stops = log2(adapt.aim.x) - light, dead = adapt.shape.x;
+    float asked = clamp(adapt.aim.y * (dead > 0.0 ? stops - dead * tanh(stops / dead) : stops), adapt.aim.z, adapt.aim.w);
     float shown = asked;
     if (adapt.time.y < 0.5)
     {

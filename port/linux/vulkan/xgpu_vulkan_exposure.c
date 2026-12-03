@@ -8,7 +8,8 @@ pixels' log2 luminance and a state (its shown exposure's log2, its frame's
 light, the exposure, the stops asked for). As the tone map is about to be
 drawn over a view, one piece of work outside the passes, after everything
 drawn into the view: the meter (lt/lt2_exposure_meter.comp) over every
-XGPU_HDR_CAMERA_STEP-th pixel each way, then one group
+XGPU_HDR_CAMERA_STEP-th pixel each way (the surfaces': the sky's, at the
+far plane of the view's depth, counted apart), then one group
 (lt/lt2_exposure_adapt.comp) that finds the frame's light, the exposure it
 asks for and the exposure shown, adapted by the seconds since the view's
 frame before, and empties the histogram; then the exposure copied into the
@@ -18,7 +19,9 @@ the GPU the rest. The upscalers have run by then (the tone map is after
 them), at exposure 1.
 
 Its cost: the pass that drew the view ends before the tone map, which
-begins another over the same target; the meter reads one pixel in 16. Its
+begins another over the same target (about 0.1 ms at 4K: the view stored
+and loaded again; the tone map as a compute kernel after the meter would
+save it); the meter reads one pixel in 16, and its depth. Its
 kernels are built with lt2's (tools/vulkan_lt_shaders.py builds every
 lt/lt2_*.comp), with a layout of their own. HALO_RT_EXPOSURE_DEBUG=1 logs
 each view's light and exposure once a second (the state as the GPU last
@@ -36,8 +39,10 @@ wrote it, a host-visible buffer).
 #include <string.h>
 #include <time.h>
 
-/* the views told apart (split screen's four) */
+/* the views told apart (split screen's four); a view's counts: its bins,
+then its sky's */
 #define EXPOSURE_VIEWS 4
+#define EXPOSURE_STRIDE (XGPU_HDR_CAMERA_BINS + 1)
 
 #define EXPOSURE_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
@@ -51,11 +56,11 @@ struct exposure_view
 	int32_t rectangle[4];
 	double last;
 	/* its sets (one may be in the GPU's hands while the other is written
-	for another image), the one in use, the images they name and the last
-	submission each was used in */
+	for another image), the one in use, the images they name (the view's,
+	its depth's) and the last submission each was used in */
 	VkDescriptorSet sets[2];
 	int set;
-	VkImageView named[2];
+	VkImageView named[2][2];
 	uint64_t used[2];
 	/* the next frame shown at once */
 	int snap;
@@ -95,6 +100,7 @@ struct exposure_adapt_push
 {
 	float aim[4], time[4], range[4];
 	int32_t info[4];
+	float shape[4];
 };
 
 static VkPipeline exposure_pipeline(const char *source)
@@ -120,7 +126,7 @@ static VkPipeline exposure_pipeline(const char *source)
 static int exposure_make(void)
 {
 	struct xgpu_vulkan_fsr_device device;
-	VkDescriptorSetLayoutBinding bindings[3];
+	VkDescriptorSetLayoutBinding bindings[4];
 	VkDescriptorSetLayoutCreateInfo layout_info;
 	VkPipelineLayoutCreateInfo pipeline_info;
 	VkPushConstantRange push;
@@ -145,16 +151,18 @@ static int exposure_make(void)
 	EXPOSURE_FUNCTIONS(F)
 #undef F
 	memset(bindings, 0, sizeof(bindings));
-	for (k = 0; k < 3; k++)
+	/* (the view, the histograms, the states, the view's depth) */
+	for (k = 0; k < 4; k++)
 	{
 		bindings[k].binding = (uint32_t)k;
 		bindings[k].descriptorCount = 1;
 		bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-		bindings[k].descriptorType = k ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		bindings[k].descriptorType = k == 1 || k == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	}
 	memset(&layout_info, 0, sizeof(layout_info));
 	layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout_info.bindingCount = 3;
+	layout_info.bindingCount = 4;
 	layout_info.pBindings = bindings;
 	if (exposure.vkCreateDescriptorSetLayout(exposure.device, &layout_info, NULL, &exposure.layout) != VK_SUCCESS)
 		return 0;
@@ -184,7 +192,7 @@ static int exposure_make(void)
 	if (exposure.vkCreateSampler(exposure.device, &sampler_info, NULL, &exposure.sampler) != VK_SUCCESS)
 		return 0;
 	sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[0].descriptorCount = 2 * EXPOSURE_VIEWS;
+	sizes[0].descriptorCount = 2 * 2 * EXPOSURE_VIEWS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[1].descriptorCount = 2 * 2 * EXPOSURE_VIEWS;
 	memset(&pool_info, 0, sizeof(pool_info));
@@ -208,7 +216,7 @@ static int exposure_make(void)
 		exposure.views[k].sets[0] = sets[2 * k];
 		exposure.views[k].sets[1] = sets[2 * k + 1];
 	}
-	exposure.bins = xgpu_vulkan_buffer_create_device(EXPOSURE_VIEWS * XGPU_HDR_CAMERA_BINS * sizeof(uint32_t));
+	exposure.bins = xgpu_vulkan_buffer_create_device(EXPOSURE_VIEWS * EXPOSURE_STRIDE * sizeof(uint32_t));
 	exposure.state = xgpu_vulkan_buffer_create(EXPOSURE_VIEWS * 4 * sizeof(float));
 	if (!exposure.bins || !exposure.state)
 		return 0;
@@ -246,43 +254,53 @@ set the GPU no longer reads (waited for where a submission made may still
 read it); VK_NULL_HANDLE where the submission being recorded reads it (the
 view's image changed twice in it), which is never submitted early here:
 the tone map's uniforms are in this submission's part of the ring */
-static VkDescriptorSet exposure_set(struct exposure_view *view, VkImageView image)
+static VkDescriptorSet exposure_set(struct exposure_view *view, VkImageView image, VkImageView depth)
 {
-	VkDescriptorImageInfo picture;
+	VkDescriptorImageInfo pictures[2];
 	VkDescriptorBufferInfo buffers[2];
-	VkWriteDescriptorSet writes[3];
+	VkWriteDescriptorSet writes[4];
 	int other = view->set ^ 1, k;
 
-	if (view->named[view->set] == image)
+	if (view->named[view->set][0] == image && view->named[view->set][1] == depth)
 		return view->sets[view->set];
 	if (view->used[other] >= xgpu_vulkan_serial())
 		return VK_NULL_HANDLE;
 	if (view->used[other] && view->used[other] > xgpu_vulkan_completed())
 		xgpu_vulkan_wait(view->used[other]);
-	memset(&picture, 0, sizeof(picture));
-	picture.sampler = exposure.sampler;
-	picture.imageView = image;
-	picture.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	/* (no depth: the view's image in its place, never read) */
+	memset(pictures, 0, sizeof(pictures));
+	for (k = 0; k < 2; k++)
+	{
+		pictures[k].sampler = exposure.sampler;
+		pictures[k].imageView = k && depth ? depth : image;
+		pictures[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	}
 	memset(buffers, 0, sizeof(buffers));
 	buffers[0].buffer = xgpu_vulkan_buffer_handle(exposure.bins);
 	buffers[0].range = VK_WHOLE_SIZE;
 	buffers[1].buffer = xgpu_vulkan_buffer_handle(exposure.state);
 	buffers[1].range = VK_WHOLE_SIZE;
 	memset(writes, 0, sizeof(writes));
-	for (k = 0; k < 3; k++)
+	for (k = 0; k < 4; k++)
 	{
 		writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[k].dstSet = view->sets[other];
 		writes[k].dstBinding = (uint32_t)k;
 		writes[k].descriptorCount = 1;
-		writes[k].descriptorType = k ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		if (k)
+		if (k == 1 || k == 2)
+		{
+			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			writes[k].pBufferInfo = &buffers[k - 1];
+		}
 		else
-			writes[k].pImageInfo = &picture;
+		{
+			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			writes[k].pImageInfo = &pictures[k ? 1 : 0];
+		}
 	}
-	exposure.vkUpdateDescriptorSets(exposure.device, 3, writes, 0, NULL);
-	view->named[other] = image;
+	exposure.vkUpdateDescriptorSets(exposure.device, 4, writes, 0, NULL);
+	view->named[other][0] = image;
+	view->named[other][1] = depth;
 	view->set = other;
 	return view->sets[other];
 }
@@ -325,14 +343,14 @@ static void exposure_log(double now)
 	}
 }
 
-int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t rectangle[4], VkBuffer uniforms,
-	VkDeviceSize offset)
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, struct xgpu_vulkan_image *depth,
+	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
 {
 	const struct xgpu_vulkan_image_description *description;
 	struct exposure_meter_push meter;
 	struct exposure_adapt_push adapt;
 	struct exposure_view *view;
-	struct xgpu_vulkan_image *read[1];
+	struct xgpu_vulkan_image *read[2];
 	VkCommandBuffer commands;
 	VkDescriptorSet set;
 	VkBufferCopy copy;
@@ -354,13 +372,25 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t re
 		rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1];
 	if (!metered && view->last <= 0.0)
 		return 0;
-	set = metered ? exposure_set(view, xgpu_vulkan_image_view(image)) : VK_NULL_HANDLE;
+	/* (the depth tells the sky's pixels: one of one sample, of the view's
+	size, that can be sampled; else every pixel metered) */
+	if (depth)
+	{
+		const struct xgpu_vulkan_image_description *of = xgpu_vulkan_image_description(depth);
+
+		if (of->samples > 1 || !(of->usage & XGPU_VULKAN_USAGE_SAMPLED) || of->width != description->width ||
+			of->height != description->height || !xgpu_vulkan_image_view(depth))
+			depth = NULL;
+	}
+	set = metered ? exposure_set(view, xgpu_vulkan_image_view(image), depth ? xgpu_vulkan_image_view(depth) :
+		VK_NULL_HANDLE) : VK_NULL_HANDLE;
 	metered = metered && set;
 	if (!metered && view->last <= 0.0)
 		return 0;
 	read[0] = image;
+	read[1] = depth;
 	xgpu_vulkan_outside_kernel("auto exposure");
-	commands = xgpu_vulkan_outside_begin(read, 1, NULL, 0);
+	commands = xgpu_vulkan_outside_begin(read, depth ? 2 : 1, NULL, 0);
 	xgpu_vulkan_outside_kernel(NULL);
 	if (metered)
 	{
@@ -376,8 +406,9 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t re
 		memset(&meter, 0, sizeof(meter));
 		memcpy(meter.rect, rectangle, sizeof(meter.rect));
 		meter.info[0] = step;
-		meter.info[1] = index * XGPU_HDR_CAMERA_BINS;
+		meter.info[1] = index * EXPOSURE_STRIDE;
 		meter.info[2] = XGPU_HDR_CAMERA_BINS;
+		meter.info[3] = depth != NULL;
 		meter.range[0] = XGPU_HDR_CAMERA_LOG_LEAST;
 		meter.range[1] = XGPU_HDR_CAMERA_LOG_MOST;
 		width = ((uint32_t)(rectangle[2] - rectangle[0]) + (uint32_t)step - 1) / (uint32_t)step;
@@ -403,8 +434,10 @@ int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *image, const int32_t re
 		adapt.range[2] = XGPU_HDR_CAMERA_PERCENTILE_LOW;
 		adapt.range[3] = XGPU_HDR_CAMERA_PERCENTILE_HIGH;
 		adapt.info[0] = index;
-		adapt.info[1] = index * XGPU_HDR_CAMERA_BINS;
+		adapt.info[1] = index * EXPOSURE_STRIDE;
 		adapt.info[2] = XGPU_HDR_CAMERA_BINS;
+		adapt.shape[0] = XGPU_HDR_CAMERA_DEAD_ZONE;
+		adapt.shape[1] = XGPU_HDR_CAMERA_SURFACES_LEAST;
 		exposure.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, exposure.adapt);
 		exposure.vkCmdPushConstants(commands, exposure.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(adapt),
 			&adapt);

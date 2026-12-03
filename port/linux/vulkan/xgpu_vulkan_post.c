@@ -876,7 +876,7 @@ void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vul
 		/* (the view as drawn, before the tone map: the pass that drew it
 		ends, and the draw below begins another over it) */
 		if (frame.auto_exposure)
-			(void)xgpu_vulkan_exposure_meter(target, rectangle, draw.uniforms.buffer, draw.uniforms.offset +
+			(void)xgpu_vulkan_exposure_meter(target, depth, rectangle, draw.uniforms.buffer, draw.uniforms.offset +
 				offsetof(struct xgpu_vulkan_post_uniforms, window) + sizeof(float));
 	}
 	memset(&dynamic, 0, sizeof(dynamic));

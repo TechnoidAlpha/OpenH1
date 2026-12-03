@@ -270,14 +270,20 @@ headroom over paper white; 1 on an SDR display):
   The GPU meters each view before its tone map (`xgpu_vulkan_exposure.c`,
   `lt/lt2_exposure_meter.comp`, `lt2_exposure_adapt.comp`; nothing read
   back): each 4th pixel each way, its Rec. 709 luminance's log2 into 64
-  bins from 2^-14 to 2^7, the centre counted twice the edges; the frame's
-  light is the mean log2 of the pixels between the 50th and 95th
-  percentiles, so the sky's and the sun's extremes and the black corners do
-  not swing it. The exposure asked for is 0.65 times (log2 0.36 less that
-  light), from -1 to +2 stops: partial adaptation, so a dark corridor is
-  lifted but stays darker than a bright beach and the levels' moods are kept;
-  more room up than down because the pass's interiors are darker than the
-  classic picture's, its bright frames not much brighter. 0.36 is the key: the
+  bins from 2^-14 to 2^7, the centre counted twice the edges, the sky's
+  pixels (depth at the far plane: Halo's sky is art at a fixed brightness,
+  and the eye adapts to the surfaces it looks at) not at all; the frame's
+  light is the mean log2 of the surfaces' pixels between the 50th and 95th
+  percentiles, so the sun's glints and the black corners do not swing it.
+  A frame of under 5% surfaces (looking at the sky) keeps the exposure it
+  had. The stops asked for, d from that light to the key (log2 0.36), are
+  0.65 (d - 0.5 tanh(d / 0.5)): a smooth dead zone of about half a stop
+  about the key, flat there (frames near daylight stay exactly classic: a
+  quarter stop off moves 0.012 stops), the 0.65 slope beyond it (three stops
+  under the key, 1.6 up), from -1 to +2 stops: partial adaptation, so a dark
+  corridor is lifted but stays darker than a bright beach and the levels'
+  moods are kept; more room up than down because the pass's interiors are
+  darker than the classic picture's, its bright frames not much brighter. 0.36 is the key: the
   light of b30's sunlit outdoor frame, which shows at exposure 1 (its sunlit
   ground's light about 0.94 times its albedo, 0.35 to 0.4). The shown
   exposure's log2 follows the asked for's as exp(-t / tau), by the clock (the

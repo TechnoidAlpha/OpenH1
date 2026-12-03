@@ -349,13 +349,19 @@ lt/lt2_exposure_*.comp), with no reading back. The meter: each 4th pixel
 each way of the view, its luminance's log2 (Rec. 709's, of the light the
 tone map takes) into XGPU_HDR_CAMERA_BINS bins from 2^XGPU_HDR_CAMERA_LOG_LEAST
 to 2^XGPU_HDR_CAMERA_LOG_MOST (less, and black, the first bin), each pixel
-counted twice at the view's centre and once at its edges; the frame's light
-the mean log2 of the pixels between XGPU_HDR_CAMERA_PERCENTILE_LOW and
-_HIGH of them (the brighter half, its brightest twentieth left out: the
-sky's and the sun's extremes and the black corners do not swing it). The
-exposure the frame asks for, in stops: STRENGTH times (log2 KEY less the
-frame's light), from -DARKER to +BRIGHTER, which the shown exposure
-follows in time.
+counted twice at the view's centre and once at its edges, the sky's not
+at all: a pixel whose depth is the far plane's (no surface drawn there)
+is Halo's sky, art at a fixed brightness, and the eye adapts to the
+surfaces it looks at, not to a painted backdrop, which would otherwise
+darken a sunlit outdoor frame away from Halo's look. The frame's light is
+the mean log2 of the surfaces' pixels between XGPU_HDR_CAMERA_PERCENTILE_LOW
+and _HIGH of them (the brighter half, its brightest twentieth left out:
+the sun's glints and the black corners do not swing it); a frame whose
+surfaces are fewer than XGPU_HDR_CAMERA_SURFACES_LEAST of its pixels
+(looking at the sky) keeps the exposure it had. The exposure the frame
+asks for, in stops: STRENGTH times the stops d from the frame's light to
+KEY, less a smooth dead zone about the key, within -DARKER and +BRIGHTER,
+which the shown exposure follows in time.
 
 - KEY: the light, in the pass's units, of a frame the classic picture is
   right for, shown at exposure 1. b30's sunlit outdoor: lane C measured the
@@ -366,11 +372,18 @@ follows in time.
   sky, so its mean log2 lands there: 0.36, about one stop above the
   photographer's middle grey of 0.18, as a sunlit frame's brighter half
   is. One constant, set from that frame.
-- STRENGTH: 0.65, the part of the way the eye goes. Full adaptation (1)
-  would show every room as bright as the beach and erase the levels'
-  moods; 0.65 brings a corridor three stops darker than the beach 1.95
-  stops up, the other stop kept as its mood (four stops darker: 2 up, the
-  bound below, 2 kept).
+- STRENGTH: 0.65, the part of the way the eye goes beyond the dead zone.
+  Full adaptation (1) would show every room as bright as the beach and
+  erase the levels' moods.
+- DEAD_ZONE: 0.5 stop. The stops asked for are STRENGTH (d - DEAD_ZONE
+  tanh(d / DEAD_ZONE)): a soft threshold, odd and smooth, whose slope is 0
+  at the key (d^3 / (3 DEAD_ZONE^2) near it) and tends to STRENGTH beyond
+  it, offset by DEAD_ZONE. So the frames about as bright as the key, the
+  daylight the levels were made for, stay as the classic picture shows
+  them (0.25 stop off: 0.012 stops; at the zone's edge, 0.5 stop off: 0.077),
+  and a dark room still comes up: three stops under the key, 1.6 stops up,
+  1.4 kept as its mood; four stops under, 2 (the bound), 2 kept. One stop
+  over (a white-hot moment) asks 0.33 down.
 - BRIGHTER 2, DARKER 1 (stops): the pass's interiors are darker than the
   classic picture painted them (a room lit only by bounces), so the
   camera may lift them further than it may dim a frame brighter than the
@@ -386,6 +399,8 @@ follows in time.
   at once at what they ask for. */
 #define XGPU_HDR_CAMERA_KEY 0.36f
 #define XGPU_HDR_CAMERA_STRENGTH 0.65f
+#define XGPU_HDR_CAMERA_DEAD_ZONE 0.5f
+#define XGPU_HDR_CAMERA_SURFACES_LEAST 0.05f
 #define XGPU_HDR_CAMERA_BRIGHTER 2.0f
 #define XGPU_HDR_CAMERA_DARKER 1.0f
 #define XGPU_HDR_CAMERA_ADAPT_DARKER_SECONDS 0.4f
