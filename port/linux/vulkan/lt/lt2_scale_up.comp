@@ -33,6 +33,20 @@ vec3 screen_ray(vec2 screen, uint owner)
     return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
 }
 
+// (lane H's, the reflections' half: the mirrors' reflection traced at the output's resolution, xgpu_vulkan_lt2_reflect.c's
+// lt2_reflect_mirrors: lt/lt2_reflect.glsl's LT2_REFLECT_FULL_MIRRORS, rgb as the reflect image's, a 1 where traced;
+// its stand-in a 0 where there are none. At such a pixel the lighting's reflection, upsampled by the same taps
+// (g_reflect: the reflect image's in the light's place), is taken out of the light's right half and the mirror's put
+// in, the rest of the half (the changing lights' highlight) kept as upsampled)
+#define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
+bool g_reflect = false;
+
+vec4 lt2_reflect_low(ivec2 texel)
+{
+    vec4 r = lt2_fetch(LT2_IMAGE_REFLECT, texel);
+    return vec4(r.a > 0.0 ? r.rgb : vec3(0.0), 1.0);
+}
+
 // the pixel's surface, for its taps
 ivec2 g_size;
 int g_right;
@@ -58,7 +72,7 @@ void tap(ivec2 base, ivec2 o, vec2 f, inout vec4 sum, inout float weights, inout
     float cn = dot(g_n, ln), cs = dot(g_s, ls);
     vec3 lp = screen_ray(to_screen(vec2(texel) + 0.5, pass.corners), w.w) * uintBitsToFloat(w.z);
     float plane = abs(dot(lp - g_p, g_n)) / (0.01 * g_distance + 1.0e-4);
-    vec4 light = lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel + ivec2(g_right * pass.size.x, 0));
+    vec4 light = g_reflect ? lt2_reflect_low(texel) : lt2_fetch(LT2_IMAGE_LIGHT_LOW, texel + ivec2(g_right * pass.size.x, 0));
     float alike = cn + cs - 0.1 * min(plane, 10.0);
     if (alike > best)
     {
@@ -75,6 +89,28 @@ void tap(ivec2 base, ivec2 o, vec2 f, inout vec4 sum, inout float weights, inout
     float gauss = exp(-dot(d, d) * 0.5) * g;
     wide += gauss * light;
     wide_weights += gauss;
+}
+
+// the light at the pixel's place at among the lighting's texels (its surface's: g_*), from its surface's texels;
+// lonely where none of its own surface's texels are near
+vec4 upsample(vec2 at, out bool lonely)
+{
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    vec4 sum = vec4(0.0), wide = vec4(0.0), best_light = vec4(0.0);
+    float weights = 0.0, wide_weights = 0.0, best = -1.0e9;
+    lonely = false;
+    // (the tent's four first: most pixels have their surface there)
+    for (int k = 0; k < 4; k++)
+        tap(base, ivec2(k & 1, k >> 1), f, sum, weights, wide, wide_weights, best, best_light);
+    if (weights > 1.0e-3)
+        return sum / weights;
+    sum = wide = vec4(0.0);
+    weights = wide_weights = 0.0;
+    for (int k = 0; k < 16; k++)
+        tap(base, ivec2(k % 4 - 1, k / 4 - 1), f, sum, weights, wide, wide_weights, best, best_light);
+    lonely = !(wide_weights > 1.0e-4);
+    return weights > 1.0e-3 ? sum / weights : wide_weights > 1.0e-4 ? wide / wide_weights : best_light;
 }
 
 void main()
@@ -104,26 +140,22 @@ void main()
     g_p = screen_ray(screen, g_owner) * g_distance;
     // (the pixel's continuous place among the lighting's texels)
     vec2 at = from_screen(screen, pass.corners) - 0.5;
-    ivec2 base = ivec2(floor(at));
-    vec2 f = at - vec2(base);
-    vec4 sum = vec4(0.0), wide = vec4(0.0), best_light = vec4(0.0);
-    float weights = 0.0, wide_weights = 0.0, best = -1.0e9;
-    // (the tent's four first: most pixels have their surface there)
-    for (int k = 0; k < 4; k++)
-        tap(base, ivec2(k & 1, k >> 1), f, sum, weights, wide, wide_weights, best, best_light);
-    vec4 light;
-    if (weights > 1.0e-3)
-        light = sum / weights;
-    else
+    bool lonely;
+    vec4 light = upsample(at, lonely);
+    // (none of its own surface about it: counted, the frame lane's follow-up lights them at the output's)
+    if (lonely && g_right == 0)
+        atomicAdd(lt2_buffers[LT2_BUFFER_FRAME].words[0], 1u);
+    // (a mirror's reflection at the output's resolution in the lighting's place: lane H's, above)
+    if (g_right == 1)
     {
-        sum = wide = vec4(0.0);
-        weights = wide_weights = 0.0;
-        for (int k = 0; k < 16; k++)
-            tap(base, ivec2(k % 4 - 1, k / 4 - 1), f, sum, weights, wide, wide_weights, best, best_light);
-        light = weights > 1.0e-3 ? sum / weights : wide_weights > 1.0e-4 ? wide / wide_weights : best_light;
-        // (none of its own surface about it: counted, the frame lane's follow-up lights them at the output's)
-        if (!(wide_weights > 1.0e-4) && g_right == 0)
-            atomicAdd(lt2_buffers[LT2_BUFFER_FRAME].words[0], 1u);
+        vec4 mirror = lt2_fetch(LT2_REFLECT_FULL_MIRRORS, pixel);
+        if (mirror.a > 0.0)
+        {
+            g_reflect = true;
+            vec4 lit_reflection = upsample(at, lonely);
+            g_reflect = false;
+            light.rgb = max(light.rgb - lit_reflection.rgb, vec3(0.0)) + mirror.rgb;
+        }
     }
     // (lane F's suns at the output's resolution, where on: their light at this pixel, not upsampled)
     if (own.sizes.z == 1 && g_right == 0)

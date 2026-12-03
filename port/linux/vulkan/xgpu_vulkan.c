@@ -11017,6 +11017,11 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	return serial;
 }
 
+uint64_t xgpu_vulkan_frame_number(void)
+{
+	return vk.frame;
+}
+
 uint64_t xgpu_vulkan_serial(void)
 {
 	return vk.serial;

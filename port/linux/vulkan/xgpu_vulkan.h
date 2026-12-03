@@ -888,8 +888,9 @@ found) */
 /* (and, where the device has ray queries, the ray-traced scene's top-level
 acceleration structure: xgpu_vulkan_rt_scene) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE 8
-/* (the scene again: once its twin with every object triangle a candidate,
-which the walks now make with gl_RayFlagsNoOpaqueEXT on the scene itself;
+/* (its twin with every object triangle a candidate, while HALO_RT_TWIN
+keeps it; no walk reads it now, they make it with gl_RayFlagsNoOpaqueEXT on
+the scene itself; the scene where it is not built:
 xgpu_vulkan_rt_scene_candidates) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES 15
 /* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask, which
@@ -1195,8 +1196,8 @@ picture of a map ready, the ray-traced scene settled before play */
 void xgpu_vulkan_rt_loading(int active, int ready);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
-/* the scene (once its twin with every object triangle a candidate: the
-walks leave an object out with gl_RayFlagsNoOpaqueEXT, one scene) */
+/* the scene's twin with every object triangle a candidate (HALO_RT_TWIN;
+the scene itself where it is not built) */
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void);
 int xgpu_vulkan_rt_ready(void);
 /* (the core's: at the device's making and end) */
@@ -1341,6 +1342,8 @@ xgpu_backend.h, XGPU_VISIBILITY_COUNT_MOST) */
 what was uploaded for an earlier one is not read by this one (the ring's
 bytes are reused once that one is done) */
 uint64_t xgpu_vulkan_serial(void);
+/* the frame being recorded's number (counted by xgpu_vulkan_frame_end) */
+uint64_t xgpu_vulkan_frame_number(void);
 
 /* ends the work recorded so far and submits it; returns its number, which
 grows */

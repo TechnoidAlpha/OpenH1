@@ -687,6 +687,10 @@ static struct
 	int making, said;
 	struct xgpu_vulkan_image *layer, *light;
 	int32_t corners[4];
+	/* (lt2's: the layer known all clear in the submission clean_serial,
+	every texel a draw wrote since taken and cleared by lt2's kernel) */
+	int clean;
+	uint64_t clean_serial;
 } glass;
 
 /* The level's water's refraction with the ray-traced lighting (xgpu.h's
@@ -4374,6 +4378,30 @@ static int glass_layer_draw(const struct draw_input *input)
 	return glass.entries[id].state == XGPU_STREAM_PIPELINE_MADE;
 }
 
+/* (lt2's glass layer: a target, sampled, and a storage image lt2's kernels
+write, each texel they take cleared, so that it is cleared whole once a
+submission, not at each glass or water draw: glass_trace's lt2 branch) */
+static struct xgpu_vulkan_image *glass_layer_image(struct xgpu_vulkan_image *image, uint32_t width, uint32_t height)
+{
+	struct xgpu_vulkan_image_description description;
+
+	if (image && xgpu_vulkan_image_description(image)->width == width &&
+		xgpu_vulkan_image_description(image)->height == height)
+		return image;
+	xgpu_vulkan_image_destroy(image);
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_STORAGE;
+	description.width = width;
+	description.height = height;
+	description.depth_or_layers = 1;
+	description.levels = 1;
+	image = xgpu_vulkan_image_create(&description);
+	/* (a device without storage on it: as before, a target alone) */
+	return image ? image : prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
+}
+
 /* Just before a glass draw (the struct glass above): its layer drawn, its
 mirror rays traced into the light its reflection reads, by this frame's
 pass (xgpu_vulkan_lt_indirect_glass_ready: drawn since the frame's pre-pass
@@ -4412,7 +4440,9 @@ static void glass_trace(const struct draw_input *input)
 	{
 		/* (never one the sets still name) */
 		xgpu_vulkan_lt_glass_set(NULL);
-		glass.layer = prepass_image(glass.layer, XGPU_VULKAN_FORMAT_RGBA32_UINT, size->width, size->height);
+		glass.layer = xgpu_vulkan_lt2_on() ? glass_layer_image(glass.layer, size->width, size->height) :
+			prepass_image(glass.layer, XGPU_VULKAN_FORMAT_RGBA32_UINT, size->width, size->height);
+		glass.clean = 0;
 		glass.light = prepass_image(glass.light, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
 	}
 	if (!glass.layer || !glass.light)
@@ -4436,19 +4466,46 @@ static void glass_trace(const struct draw_input *input)
 	if (xgpu_vulkan_lt2_on())
 	{
 		struct xgpu_vulkan_image *light = NULL;
+		int keeps_clean = xgpu_vulkan_image_storage(glass.layer);
 
+		/* (the draw's own scissor, where the game bounds it (halo_draw_bounds):
+		the layer cleared, drawn and traced there alone) */
+		if (stream.dynamic.scissor[2] > 0 && stream.dynamic.scissor[3] > 0)
+		{
+			int32_t bound[4];
+
+			bound[0] = stream.dynamic.scissor[0];
+			bound[1] = stream.dynamic.scissor[1];
+			bound[2] = stream.dynamic.scissor[0] + stream.dynamic.scissor[2];
+			bound[3] = stream.dynamic.scissor[1] + stream.dynamic.scissor[3];
+			for (axis = 0; axis < 2; axis++)
+			{
+				if (bound[axis] > rectangle[axis])
+					rectangle[axis] = bound[axis];
+				if (bound[axis + 2] < rectangle[axis + 2])
+					rectangle[axis + 2] = bound[axis + 2];
+			}
+		}
 		if (xgpu_vulkan_lt2_reflect_glass_ready() && depth && depth->image && !depth->multisampled &&
 			stream.samples <= 1 && stream.views <= 1 && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 		{
 			xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
-			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
-				1.0f, 0);
+			/* (cleared whole once a submission: after, lt2's kernel clears each
+			texel it takes, and a draw writes the layer nowhere else) */
+			if (!keeps_clean || !glass.clean || glass.clean_serial != xgpu_vulkan_serial())
+				xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
+					zero, 1.0f, 0);
+			glass.clean = 0;
 			/* (the level's water its own kernel: a ray a block of the
 			lighting's resolution, no reflection scale) */
 			if (glass_layer_draw(input))
 				light = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes) == XGPU_RT_REFLECTION_WATER ?
 					xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle) :
 					xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle);
+			/* (the kernel took and cleared what the draw wrote: the layer
+			clean for the next, in this submission) */
+			glass.clean = light && keeps_clean;
+			glass.clean_serial = xgpu_vulkan_serial();
 		}
 		if (light)
 			xgpu_vulkan_lt_glass_set(light);
