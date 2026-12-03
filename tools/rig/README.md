@@ -276,7 +276,8 @@ In a goat-rig run, pass `HALO_AGENT_LINK=1` after `--`.
 ### Live tuning of the ray-traced lighting
 
 The same link tunes the lighting while the game is played, through the same inbox (the game sends each command to
-its renderer in the render stream, which applies it between two frames: `port/linux/vulkan/xgpu_vulkan_dev.c`):
+its renderer in the render stream, which applies it at the frame's end, so the next frame is drawn with it whole:
+`port/linux/vulkan/xgpu_vulkan_dev.c`). A step costs about a frame: nothing it does waits for a compiler:
 ```sh
 tools/rig/agent-link @5900x set HALO_LT2_VIEW=vis -HALO_LT2_SCALE     # set or unset HALO_LT_* / HALO_LT2_* settings
 tools/rig/agent-link @5900x ab --a "HALO_LT2_VOLUME_G=0" --b "HALO_LT2_VOLUME_G=0.3" --labels flat,forward
@@ -286,17 +287,20 @@ tools/rig/agent-link @5900x reload --built-in         # the build's own kernels 
 ```
 - **set** writes `{"cmd":"set","env":"..."}`: each `NAME=value` set and each `-NAME` unset in the game's process
   (only `HALO_LT_*` and `HALO_LT2_*` names), then the settings' generation raised, so the old pass, lt2's frame and
-  its lanes read them again from the next frame (`HALO_LT2_VIEW`'s views among them). It prints the outbox's
-  `{"event":"cmd",...}` line once the game took it, or fails after `--wait` seconds (10).
+  its lanes read them again from the next frame (`HALO_LT2_VIEW`'s views among them). Nothing else is let go of or
+  made again (the game's light lists stay, no pipeline is built). It prints the outbox's `{"event":"cmd",...}` line
+  once the game took it, or fails after `--wait` seconds (10).
 - **ab** writes a message with a set of settings for each choice (`"sets"`): F5, F6 and F7 each apply one set and
   the message stays, so the player flips between them live (each flip a line in the outbox, `"applied":true`); a
   typed reply (T) ends it. `--labels` names the choices (A, B, C by default), `--text` the message.
 - **spv** compiles every light-pass kernel here (`tools/vulkan_lt_shaders.py --spv`, the plain forms) and copies
   them into `--folder` on the host (default `~/Applications/OpenH1-Beta/lt-spv`).
-- **reload** writes `{"cmd":"reload","dir":<folder>}`: the old pass's kernels and the compose at their next draw,
-  and lt2's at its next frame, made again from `<folder>/<source>.spv` (each file missing: the build's own). The
-  game's log says in one line which kernels came from files and which failed to load (their built-in kernels
-  kept); a kernel whose pipeline will not build from its file falls back to the built-in one too.
+- **reload** writes `{"cmd":"reload","dir":<folder>}`: the kernels read again from `<folder>/<source>.spv` (each
+  file missing: the build's own). Only the kernels whose words changed are made again: lt2's and the compose's
+  pipelines are compiled apart while the ones before keep drawing, and taken at a frame's start once all are made
+  (a line in the log says so, with how long they took); the old pass's only where it is the one drawn (not under
+  lt2). The game's log says in one line which kernels came from files and which failed to load (their built-in
+  kernels kept); a kernel whose pipeline will not build keeps the one before.
 
 The edit loop: change a kernel in `port/linux/vulkan/lt`, `spv`, `reload`, look. Needs a restart: `HALO_LT2` itself
 (lt2 on or off), settings read once as a map loads (lt2's bake folder, its materials table's file), the auto

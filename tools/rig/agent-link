@@ -24,7 +24,7 @@ before the game started is not shown (it reads only what comes after it starts).
 
 say prints the message's id; with --wait it waits for its answer and prints the outbox's line (exit 1 if none came).
 watch never ends (Claude Code's Monitor tool runs it). set, ab and reload go through the same inbox: the game sends
-each to its renderer, which applies it between two frames (port/linux/vulkan/xgpu_vulkan_dev.c); set and reload
+each to its renderer, which applies it at a frame's end (port/linux/vulkan/xgpu_vulkan_dev.c); set and reload
 print the outbox's line saying the game took it (--wait SECONDS, 10 by default). The edit loop: change a kernel in
 port/linux/vulkan/lt, `spv`, then `reload`; the game's log says which kernels came from files and which failed (their
 built-in ones kept). What needs a restart: HALO_LT2 itself (lt2 on or off), and settings a lane reads once at the map's
