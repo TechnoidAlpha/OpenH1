@@ -310,7 +310,7 @@ def ffx_bridge(n: Writer, prefix: str, label: str, build: Path, vulkan_headers: 
         objects.append(obj)
     n.rule(name=f"{prefix}_ffx_link",
            command=(f"${prefix}_cc -shared -o $out $in {_pkg_config('--libs', *packages) or ''} "
-                    "-lstdc++ -ldl -lpthread -Wl,--no-undefined"),
+                    "-lstdc++ -lm -ldl -lpthread -Wl,--no-undefined"),
            description=f"{label} LINK $out")
     n.build(outputs=library, rule=f"{prefix}_ffx_link", inputs=objects)
     return library
