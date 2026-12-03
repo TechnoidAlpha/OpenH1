@@ -649,7 +649,14 @@ static void lt2_section_close(void)
 {
 	if (!lt2.open)
 		return;
-	xgpu_vulkan_outside_end(lt2.section);
+	/* (not where the piece's commands were submitted since it began: an
+	upload a lane made while it was open (an image's, a buffer's) can submit
+	where the upload ring is short, and its command buffer is then another
+	submission's, no longer recording (VUID-vkCmdPipelineBarrier-
+	commandBuffer-recording: the end's barrier recorded into it). The
+	submission ended the piece: the next begins with its full barrier) */
+	if (lt2.section_serial == xgpu_vulkan_serial())
+		xgpu_vulkan_outside_end(lt2.section);
 	lt2.open = 0;
 	lt2.named_count = 0;
 }

@@ -219,6 +219,10 @@ is fewer), and the classifying kernel's sets in turn */
 #define RT_OMM_WANTED 1
 #define RT_OMM_MADE 2
 #define RT_OMM_LEVELS 13
+/* a micromap build's triangles' entries from a multiple of this many (256
+bytes: VkMicromapTriangleEXT is 8) */
+#define RT_OMM_TRIANGLES_ALIGN 32u
+_Static_assert(sizeof(VkMicromapTriangleEXT) * RT_OMM_TRIANGLES_ALIGN == 256, "a micromap's triangles at 256 bytes");
 #define RT_OMM_SETS 4
 
 /* a block of memory the smaller buffers are bound into (rt_buffer_make):
@@ -5595,7 +5599,7 @@ static void rt_omm_make(VkCommandBuffer commands)
 	VkDescriptorBufferInfo buffers[3];
 	VkWriteDescriptorSet writes[3];
 	VkMemoryBarrier barrier;
-	uint32_t *job_words, *job_set;
+	uint32_t *job_words, *job_set, triangle_at = 0, triangle_base = 0;
 	VkMicromapTriangleEXT *triangle_words;
 
 	memset(&windows, 0, sizeof(windows));
@@ -5661,8 +5665,8 @@ static void rt_omm_make(VkCommandBuffer commands)
 			&jobs) ||
 		!rt_buffer_make((VkDeviceSize)(window_words ? window_words : 1u) * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
 			&windows) ||
-		!rt_buffer_make((VkDeviceSize)job_count * sizeof(VkMicromapTriangleEXT),
-			VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, 1, &triangles)))
+		!rt_buffer_make(((VkDeviceSize)job_count + (VkDeviceSize)(mesh_count + 1u) * RT_OMM_TRIANGLES_ALIGN) *
+			sizeof(VkMicromapTriangleEXT), VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, 1, &triangles)))
 		goto done;
 	if (job_count)
 	{
@@ -5694,6 +5698,12 @@ static void rt_omm_make(VkCommandBuffer commands)
 		}
 	}
 	triangle_words = triangles.mapped;
+	/* (each mesh's triangles from an entry whose address is a multiple of
+	256, as a micromap's build asks (VUID-vkCmdBuildMicromapsEXT-pInfos-07515):
+	the first from the buffer's first such address) */
+	if (triangles.buffer)
+		triangle_base = triangle_at = (uint32_t)((((triangles.address + 255u) & ~(VkDeviceAddress)255u) -
+			triangles.address) / sizeof(VkMicromapTriangleEXT));
 	/* (each mesh's jobs, triangles and indices; its micromap) */
 	job_count = words = 0;
 	for (index = 0; index < mesh_count; index++)
@@ -5703,6 +5713,8 @@ static void rt_omm_make(VkCommandBuffer commands)
 		VkMicromapBuildSizesInfoEXT sizes;
 		VkMicromapCreateInfoEXT create;
 		VkMicromapBuildInfoEXT *info = &infos[index];
+		uint32_t triangle_first = triangle_base + ((triangle_at - triangle_base + RT_OMM_TRIANGLES_ALIGN - 1u) &
+			~(RT_OMM_TRIANGLES_ALIGN - 1u));
 
 		memset(mesh->micromap_usages, 0, sizeof(mesh->micromap_usages));
 		if (!rt_buffer_make((VkDeviceSize)alpha * 4u, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -5725,14 +5737,15 @@ static void rt_omm_make(VkCommandBuffer commands)
 			job_words[(job_count + 1u) * 4u + 2u] = level;
 			job_words[(job_count + 1u) * 4u + 3u] = words;
 			job_set[job_count] = (uint32_t)material_set[material];
-			triangle_words[job_count].dataOffset = words * 4u;
-			triangle_words[job_count].subdivisionLevel = (uint16_t)level;
-			triangle_words[job_count].format = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;
+			triangle_words[triangle_first + job_count - first].dataOffset = words * 4u;
+			triangle_words[triangle_first + job_count - first].subdivisionLevel = (uint16_t)level;
+			triangle_words[triangle_first + job_count - first].format = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;
 			indices[triangle - mesh->opaque_count] = job_count - first;
 			mesh->micromap_usages[level].count++;
 			job_count++;
 			words += ((1u << (2u * level)) * 2u + 31u) / 32u;
 		}
+		triangle_at = triangle_first + job_count - first;
 		for (level = 0; level < RT_OMM_LEVELS; level++)
 		{
 			if (!mesh->micromap_usages[level].count)
@@ -5752,7 +5765,8 @@ static void rt_omm_make(VkCommandBuffer commands)
 		info->usageCountsCount = usages;
 		info->pUsageCounts = mesh->micromap_usages;
 		info->data.deviceAddress = states.address;
-		info->triangleArray.deviceAddress = triangles.address + (VkDeviceAddress)first * sizeof(VkMicromapTriangleEXT);
+		info->triangleArray.deviceAddress = triangles.address + (VkDeviceAddress)triangle_first *
+			sizeof(VkMicromapTriangleEXT);
 		info->triangleArrayStride = sizeof(VkMicromapTriangleEXT);
 		memset(&sizes, 0, sizeof(sizes));
 		sizes.sType = VK_STRUCTURE_TYPE_MICROMAP_BUILD_SIZES_INFO_EXT;
