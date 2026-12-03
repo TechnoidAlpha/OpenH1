@@ -200,4 +200,13 @@ void lt2_lights_forget(struct lt2_lights *lights);
 lt2_lights.glsl's lt2_lights_at reads them (tests) */
 int lt2_lights_at(const struct lt2_lights *lights, const float p[3], int slots[LT2_CELL_CAP]);
 
+/* (xgpu_vulkan_lt2_lights.c) the stream's effects for the light in the air:
+an effect group's quads as it is drawn (xgpu_stream.h's LT_EFFECTS), and the
+frame's end, after which they are the next lt2 frame's (the cells they can
+touch are lit, lt/lt2_lights_air_mark.comp). Until a frame's end is given,
+every cell in front of the surfaces is lit, as before */
+struct xgpu_lt_effect;
+void xgpu_vulkan_lt2_lights_effects(const struct xgpu_lt_effect *quads, uint32_t count);
+void xgpu_vulkan_lt2_lights_effects_end(void);
+
 #endif
