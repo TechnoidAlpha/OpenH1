@@ -36,18 +36,11 @@
 #ifndef LT2_VOLUME_GLSL
 #define LT2_VOLUME_GLSL
 
-#include "fog.glsl"
+#include "lt2_volume_read.glsl"
 #include "sky.glsl"
 
-#define LT2_VOLUME_W 160
-#define LT2_VOLUME_H 90
-#define LT2_VOLUME_D 64
-#define LT2_VOLUME_ROWS (LT2_VOLUME_H * LT2_VOLUME_D + 1)
-// the last row's first fog texel (lt/compose.frag's GRID_FOG_TEXEL)
-#define LT2_VOLUME_FOG_TEXEL 2
-// lane V's grid (its own slot), and lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, its
-// e0 and e1; the stand-in where D drew none)
-#define LT2_VOLUME_GRID (LT2_IMAGE_OWN_VOLUME + 0)
+// lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, its e0 and e1; the stand-in where D
+// drew none)
 #define LT2_VOLUME_AIR (LT2_IMAGE_OWN_LIGHTS + 1)
 
 // the dispatch's own (xgpu_vulkan_lt2_volume.c's struct volume_own), which a kernel declares before it includes
@@ -63,12 +56,6 @@
 Fog lt2_volume_fog()
 {
     return Fog(own.plane, own.atmospheric, own.planar);
-}
-
-// slice s's view distance (s + 0.5: a cell's middle; lt/indirect.glsl's grid_distance)
-float lt2_volume_z(float s, float near, float far)
-{
-    return near * pow(far / near, s / float(LT2_VOLUME_D));
 }
 
 // the sky's mean radiance (lt/sky.glsl's sky_mean, read from LT2_IMAGE_SKY); 0 where the map is not made

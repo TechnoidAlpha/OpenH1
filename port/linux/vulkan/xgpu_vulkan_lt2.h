@@ -77,7 +77,8 @@ enum
 	LT2_VIEW_DIRECT,   /* direct's rgb */
 	LT2_VIEW_MOVERS,   /* movers: the objects' rgb, the structure's a as grey */
 	LT2_VIEW_REFLECT,  /* reflect's rgb */
-	LT2_VIEW_LIGHTS    /* the count of the tile's changing lights, as a heat map (lane F draws it into direct) */
+	LT2_VIEW_LIGHTS,   /* the count of the tile's changing lights, as a heat map (lane F draws it into direct) */
+	LT2_VIEW_VOLUME    /* the lit air: the fog's in-scattered light at the pixel, its coverage (1 - transmittance) added as grey */
 };
 int xgpu_vulkan_lt2_view(void);
 
