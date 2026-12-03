@@ -981,6 +981,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	xgpu_vulkan_lt2_direct_draw(&frame);
 	xgpu_vulkan_lt2_movers_draw(&frame);
 	xgpu_vulkan_lt2_reflect_draw(&frame);
+	xgpu_vulkan_lt2_effects_debug(&frame);
 
 	/* the light image the compose reads, as the old pass's FINAL: drawn at
 	the lighting's resolution (into the low light where the scale is above

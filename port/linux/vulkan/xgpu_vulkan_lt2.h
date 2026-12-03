@@ -441,6 +441,9 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame);
 called first) */
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_effects_prepare(void);
+/* (HALO_LT2_EFFECTS_DEBUG=1) the effects along each pixel's eye ray drawn
+into the reflect slot's image, after lane H's draw (nothing where off) */
+void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);

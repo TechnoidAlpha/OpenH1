@@ -24,3 +24,8 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_effects_prepare(void)
 {
 }
+
+void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
+{
+	(void)frame;
+}
