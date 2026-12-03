@@ -1,44 +1,17 @@
 // LT2_DIRECT_SUN.COMP
 //
-// lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): the direct image at the tiles that the suns light and no
-// changing light reaches (lt2_tiles.comp's suns' list, launched by its indirect dispatch: a work group a tile). Each
-// pixel: the suns' rays alone, the wide suns' highlight by their visibility and the still lamps' highlight.
+// lt2, lane F: the direct image's base at the tiles with no pixel of the first-person weapon (lt2_tiles.comp's suns' list) (lt/lt2_direct_suns.glsl, its body).
 #version 460
 #extension GL_GOOGLE_include_directive : require
+// (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
+#ifdef LT_RQ_PROCEED_FIRST
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_ROLLED
+#endif
+#define LT2_DIRECT_NO_WEAPON
 #define LT2_OWN uvec4 tiles; uvec4 lists;
+#define LT2_DIRECT_SUN_LIST own.lists.x
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
-
-layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
-
-void main()
-{
-    uint tile = lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[own.lists.x + gl_WorkGroupID.x];
-    ivec2 pixel;
-    if (!lt2_tile_pixel(tile, pixel))
-        return;
-    Lt2Receiver r;
-    vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
-    vec3 shine = vec3(0.0), still_shine = vec3(0.0);
-    if (lt2_receiver(pixel, r))
-    {
-        // (the lobe's alpha found only where a highlight can be: a wide sun this frame, or the still lamps here)
-        vec3 lamps, d, normal, v;
-        bool lit = lt2_still_lamps_at(pixel, lamps, d);
-        float alpha = lit || lt2_shine_wide_suns_any() ? lt2_shine_alpha(pixel, r, normal, v) : 0.0;
-        direct = lt2_suns_shine(r, pixel, alpha, normal, v, shine);
-        if (lit)
-            still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
-        shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));
-        still_shine = any(isnan(still_shine)) || any(isinf(still_shine)) ? vec3(0.0) : max(still_shine, vec3(0.0));
-    }
-    if (lt2_direct_debug_shine())
-        direct.rgb = shine + still_shine;
-    imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
-    // (no changing light here: the wide suns' highlight, and the still lamps' in their own slot)
-    imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
-    imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(still_shine, 1.0));
-}
+#include "lt2_direct_suns.glsl"

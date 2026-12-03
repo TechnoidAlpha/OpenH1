@@ -1,0 +1,16 @@
+// LT2_DIRECT_FULL.COMP
+//
+// lt2, lane F: the changing lights' kernel at the tiles with the first-person weapon's pixels (lt2_tiles.comp's full list) (lt/lt2_direct_lights.glsl, its body).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+#define LT2_OWN uvec4 tiles; uvec4 lists;
+#define LT2_DIRECT_LIST own.tiles.z
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_direct.glsl"
+#include "lt2_direct_lights.glsl"

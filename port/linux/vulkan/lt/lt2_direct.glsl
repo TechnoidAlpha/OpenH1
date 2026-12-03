@@ -18,7 +18,9 @@
 #define LT2_DIRECT_GLSL
 
 // a loop kept rolled ([[dont_unroll]]) where the includer enables GL_EXT_control_flow_attributes and says so with
-// LT2_ROLLED (lane F's kernels do); a plain loop elsewhere
+// LT2_ROLLED: lane F's kernels in their RADV form alone (LT_RQ_PROCEED_FIRST), where the rolled loops cut AMD's
+// registers (strix1's direct 208 to 192 VGPRs, 4 to 5 waves); NVIDIA's plain form is faster unrolled (the 4090's
+// direct 0.548 ms unrolled, 0.646 rolled). A plain loop elsewhere
 #ifdef LT2_ROLLED
 #define LT2_DONT_UNROLL [[dont_unroll]]
 #else
@@ -41,10 +43,15 @@
 // a tile's candidates before they are merged and culled; the distinct cluster lists a tile merges
 #define LT2_TILE_CANDIDATES 256u
 #define LT2_TILE_RANGES 16u
-// the buffer (LT2_BUFFER_OWN_DIRECT): words 0-2 the suns' list's dispatch (VkDispatchIndirectCommand), 4-6 the
-// lights' list's; own.lists.x the suns' list's first word, y the lights', z the tiles' records' first word
+// the buffer (LT2_BUFFER_OWN_DIRECT): words 0-2 the suns' list's dispatch (VkDispatchIndirectCommand), 4-6 the plain
+// lights' list's, 8-10 the shine list's, 12-14 the full list's; own.lists.x the suns' list's first word, y the plain
+// lights', z the tiles' records' (the heat map's), w the shine list's; own.tiles.z the full list's; words 16-18 the
+// weapon suns' list's dispatch, own.tiles.w its first word
 #define LT2_DIRECT_SUN_DISPATCH 0u
 #define LT2_DIRECT_LIGHT_DISPATCH 4u
+#define LT2_DIRECT_SHINE_DISPATCH 8u
+#define LT2_DIRECT_FULL_DISPATCH 12u
+#define LT2_DIRECT_SUN_WEAPON_DISPATCH 16u
 
 // the kernels' own (xgpu_vulkan_lt2_direct.c's struct lt2_direct_own), which each kernel declares before it includes
 // lt2_common.glsl: #define LT2_OWN uvec4 tiles; uvec4 lists; (tiles x, y the tiles across and down)
@@ -113,25 +120,23 @@ vec3 lt2_offset_ray(vec3 p, vec3 n)
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
-void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 du1, vec2 du2, out vec2 dx, out vec2 dy)
 {
     dx = dy = vec2(0.0);
     vec3 plane = cross(e1, e2);
     float area = dot(plane, plane), facing = dot(d, plane);
     if (area < 1.0e-24 || abs(facing) < 1.0e-20)
         return;
-    vec3 across[2];
-    lt2_across(d, across[0], across[1]);
-    vec2 duv[2];
-    for (int k = 0; k < 2; k++)
-    {
-        vec3 v = across[k] * wide;
-        v -= d * (dot(v, plane) / facing);
-        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
-        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
-    }
-    dx = duv[0];
-    dy = duv[1];
+    // (a diameter's vector v = wide (a - d (a . plane) / facing), a across d, laid onto the plane; its coordinates
+    // wy = (v x e2) . plane / area = v . (e2 x plane) / area, wz = (e1 x v) . plane / area = v . (plane x e1) / area:
+    // the same sums as two dot products a diameter, so only these few values are live inside the ray's walk)
+    vec3 k2 = cross(e2, plane) * (wide / area), k1 = cross(plane, e1) * (wide / area), toward = plane / facing;
+    float s2 = dot(d, k2), s1 = dot(d, k1);
+    vec3 a0, a1;
+    lt2_across(d, a0, a1);
+    float p0 = dot(a0, toward), p1 = dot(a1, toward);
+    dx = (dot(a0, k2) - s2 * p0) * du1 + (dot(a0, k1) - s1 * p0) * du2;
+    dy = (dot(a1, k2) - s2 * p1) * du1 + (dot(a1, k1) - s1 * p1) * du2;
 }
 
 uint lt2_candidate_material(rayQueryEXT q)
@@ -150,21 +155,26 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
     uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
-    vec2 uv[3];
-    vec3 position[3];
-    for (int corner = 0; corner < 3; corner++)
-    {
-        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
-        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
-            uintBitsToFloat(table.words[where + 2u]), 1.0);
-    }
+    // (the triangle's two edges in the world: the object's 3 x 3 part on its object-space edges, the translation
+    // cancelling, so fewer values are live inside the walk: AMD's registers)
+    uint i0 = table.words[corners], i1 = table.words[corners + 1u], i2 = table.words[corners + 2u];
+    vec2 uv0 = vec2(uintBitsToFloat(table.words[attributes + i0 * 6u]), uintBitsToFloat(table.words[attributes + i0 * 6u + 1u]));
+    vec2 du1 = vec2(uintBitsToFloat(table.words[attributes + i1 * 6u]),
+        uintBitsToFloat(table.words[attributes + i1 * 6u + 1u])) - uv0;
+    vec2 du2 = vec2(uintBitsToFloat(table.words[attributes + i2 * 6u]),
+        uintBitsToFloat(table.words[attributes + i2 * 6u + 1u])) - uv0;
+    vec3 p0 = vec3(uintBitsToFloat(table.words[positions + i0 * 3u]), uintBitsToFloat(table.words[positions + i0 * 3u + 1u]),
+        uintBitsToFloat(table.words[positions + i0 * 3u + 2u]));
+    mat3 to_world = mat3(rayQueryGetIntersectionObjectToWorldEXT(q, false));
+    vec3 e1 = to_world * (vec3(uintBitsToFloat(table.words[positions + i1 * 3u]),
+        uintBitsToFloat(table.words[positions + i1 * 3u + 1u]), uintBitsToFloat(table.words[positions + i1 * 3u + 2u])) - p0);
+    vec3 e2 = to_world * (vec3(uintBitsToFloat(table.words[positions + i2 * 3u]),
+        uintBitsToFloat(table.words[positions + i2 * 3u + 1u]), uintBitsToFloat(table.words[positions + i2 * 3u + 2u])) - p0);
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
-    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 st = (uv0 + du1 * b.x + du2 * b.y) * scale;
     vec2 dx, dy;
-    lt2_cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    lt2_cone_footprint(d, wide, e1, e2, du1, du2, dx, dy);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
@@ -259,15 +269,33 @@ struct Lt2Receiver
     // shadows the eye; a wall the gun clips into does not darken it), and the weapon and hands shadow it from its own
     // point (lt/e1.frag's from_eye, weapon_here)
     bool weapon;
-    vec3 origin, weapon_start;
 };
+
+// where its rays start (the eye at the weapon's pixels, else its point off its surface by its position's error) and
+// where the weapon's own walk starts: made where a ray needs them, not kept (AMD's registers across the walks)
+vec3 lt2_receiver_facing(Lt2Receiver r)
+{
+    return dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
+}
+
+vec3 lt2_receiver_origin(Lt2Receiver r)
+{
+    return r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, lt2_receiver_facing(r));
+}
+
+vec3 lt2_receiver_weapon_start(Lt2Receiver r)
+{
+    return r.p + lt2_receiver_facing(r) * (0.004 + 1.5 * lt2_pixel_wide(r.p));
+}
 
 void lt2_receiver_origins(inout Lt2Receiver r)
 {
+#ifdef LT2_DIRECT_NO_WEAPON
+    // (a kernel whose tiles hold no weapon's pixel: lt2_tiles.comp's test, and no weapon's code in it)
+    r.weapon = false;
+#else
     r.weapon = lt2_first_person(r.owner);
-    vec3 facing = dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
-    r.origin = r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, facing);
-    r.weapon_start = r.p + facing * (0.004 + 1.5 * lt2_pixel_wide(r.p));
+#endif
 }
 
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
@@ -316,11 +344,10 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
     LT2_DONT_UNROLL for (uint step = 0u; step < 3u; step++)
     {
         bool own = walk == 2u;
-        vec3 origin = r.origin, along = d;
+        vec3 origin = own ? lt2_receiver_weapon_start(r) : lt2_receiver_origin(r), along = d;
         float reach = t_max;
         if (own)
         {
-            origin = r.weapon_start;
             vec3 to = weapon_end - origin;
             reach = length(to);
             if (!(reach > 0.0))
@@ -364,7 +391,7 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
 // target (an emitter's own body)
 vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
 {
-    vec3 ray = target - r.origin;
+    vec3 ray = target - lt2_receiver_origin(r);
     float length_to = length(ray);
     if (!(length_to > short_by))
         return vec3(1.0);
@@ -374,7 +401,8 @@ vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask,
 // along a sun's direction d, as far as LT2_SUN_REACH
 vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
 {
-    return lt2_receiver_ray(r, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE), r.weapon_start + d * LT2_SUN_REACH);
+    return lt2_receiver_ray(r, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE),
+        lt2_receiver_weapon_start(r) + d * LT2_SUN_REACH);
 }
 
 // ---------- the suns
@@ -585,11 +613,17 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 // shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe). The
 // material table's roughness for the shader in the place of classic's exponent's where it sets one (lt2_material.glsl),
 // widened as that is
-float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
+// the lobe's normal and view at the receiver
+void lt2_shine_frame(Lt2Receiver r, out vec3 normal, out vec3 v)
 {
     v = normalize(pass.camera[0].xyz - r.p);
     vec3 n = dot(r.n, v) < 0.0 ? -r.n : r.n;
     normal = dot(r.shaded, v) > 0.0 ? r.shaded : n;
+}
+
+float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
+{
+    lt2_shine_frame(r, normal, v);
     Lt2Vis seen = lt2_vis_read(pixel);
     if (seen.kind != LT2_VIS_KIND_STRUCTURE && seen.kind != LT2_VIS_KIND_STILL && seen.kind != LT2_VIS_KIND_MOVING)
         return 0.0;

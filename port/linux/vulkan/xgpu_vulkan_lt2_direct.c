@@ -1,29 +1,36 @@
 /*
 XGPU_VULKAN_LT2_DIRECT.C
 
-lt2, lane F: the suns' and the changing lights' direct light
-(xgpu_vulkan_lt2.h's lane F, docs/lt2.md, lt/lt2_direct.glsl). Three
-kernels a frame:
+lt2, lane F: the suns' and the changing lights' direct light and their
+highlights (xgpu_vulkan_lt2.h's lane F, docs/lt2.md, lt/lt2_direct.glsl).
+The kernels a frame:
 
-  lt2_tiles.comp       a work group a 16 x 16 tile: the tile's lights (its
-                       pixels' cluster lists merged, culled against the box
-                       of its surface points, ordered by their light there);
-                       the tiles with nothing to trace written at once, the
-                       others put in the suns' list or the lights' list
-  lt2_direct_sun.comp  the suns' list's tiles: the suns' rays alone
-  lt2_direct.comp      the lights' list's tiles: the suns' rays and a ray a
-                       light up to the cap, one more past it; with each, the
-                       light's highlight (LT2_IMAGE_SHINE, its GGX lobe at
-                       the pixel's roughness, by the same ray's visibility)
+  lt2_tiles.comp       a work group a 16 x 16 tile: it sorts the tile into
+                       the suns' list (a sun or a changing light reaches it)
+                       and, where a pixel's own cell lists a changing light,
+                       one of the lights' three lists by what its pixels
+                       need; a tile with nothing to trace written at once
+                       (the HALO_LT2_VIEW=lights heat map its alone)
+  lt2_direct_sun.comp  the suns' list's tiles: the base, each pixel's suns'
+                       rays, the wide suns' highlight and the still lamps'
+                       (lt2_direct_sun_weapon.comp at the tiles with the
+                       first-person weapon's pixels: lt/lt2_direct_suns.glsl)
+  lt2_direct.comp      the lights' tiles, after it: each pixel's own cell's
+  lt2_direct_shine.comp  changing lights, a ray a light by a smooth share,
+  lt2_direct_full.comp   and their highlight (LT2_IMAGE_SHINE), added to the
+                       base; plain (no weapon's pixel, no highlight), shine
+                       (no weapon's pixel) and full: a kernel for each kind
+                       of tile, so each holds only the code it needs (AMD's
+                       registers: lt/lt2_direct_lights.glsl)
 
-Every kernel writes the still lamps' highlight, apart from LT2_IMAGE_SHINE
-in the lane's slot LT2_IMAGE_OWN_DIRECT + 1 (the final scales it by the
-movers' a), where the bake holds lamps' light (lane C's still image and still direction: a lobe
-toward their dominant direction, no ray); lane H's reflections bring back
-the rest of the still light.
+The still lamps' highlight goes apart from LT2_IMAGE_SHINE, in the lane's
+slot LT2_IMAGE_OWN_DIRECT + 1 (the final scales it by the movers' a), where
+the bake holds lamps' light (lane C's still image and still direction: a
+lobe toward their dominant direction, no ray); lane H's reflections bring
+back the rest of the still light.
 
-The two lists' counts are the GPU's own (the tiles kernel counts them into
-the dispatches' words), so each list's kernel is launched by an indirect
+The lists' counts are the GPU's own (the tiles kernel counts them into the
+dispatches' words), so each list's kernel is launched by an indirect
 dispatch over its tiles only: a kernel a case, not one kernel that branches
 on the tile's kind.
 
@@ -46,9 +53,12 @@ whose rgb the upsample adds to the diffuse light.
 /* (lt/lt2_direct.glsl's LT2_TILE, LT2_TILE_WORDS) */
 #define LT2_DIRECT_TILE 16u
 #define LT2_DIRECT_TILE_WORDS 64u
-/* the buffer's words: the two dispatches' (0-2, 4-6), then the suns'
-list, the lights' list (a word a tile each), then the tiles' records */
-#define LT2_DIRECT_HEADER_WORDS 8u
+/* the buffer's words: the five dispatches' (0-2 the suns', 4-6 the plain
+lights', 8-10 the shine lights', 12-14 the full lights', 16-18 the weapon
+suns'), then the suns' list, the plain lights' list, the tiles' records
+(the heat map's), the shine list, the full list and the weapon suns' list
+(a word a tile each but the records) */
+#define LT2_DIRECT_HEADER_WORDS 20u
 /* the tiles the buffer has room for at the least: a 4K frame's (the
 backend has no way to let a device buffer go, so a larger frame's
 replaces it and the old one is kept) */
@@ -158,7 +168,7 @@ static int lt2_direct_room(uint32_t tiles)
 		return 1;
 	if (tiles < LT2_DIRECT_TILES_LEAST)
 		tiles = LT2_DIRECT_TILES_LEAST;
-	buffer = xgpu_vulkan_lt2_buffer((LT2_DIRECT_HEADER_WORDS + (2u + LT2_DIRECT_TILE_WORDS) * tiles) * 4u);
+	buffer = xgpu_vulkan_lt2_buffer((LT2_DIRECT_HEADER_WORDS + (5u + LT2_DIRECT_TILE_WORDS) * tiles) * 4u);
 	if (!buffer)
 		return 0;
 	lt2_direct.buffer = buffer;
@@ -170,7 +180,7 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_direct_own own;
 	uint32_t groups[3], across, down, tiles;
-	int written[4];
+	int written[4], list;
 
 	frame->direct = NULL;
 	across = ((uint32_t)(frame->rectangle[2] - frame->rectangle[0]) + LT2_DIRECT_TILE - 1u) / LT2_DIRECT_TILE;
@@ -195,11 +205,14 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.lists[0] = LT2_DIRECT_HEADER_WORDS;
 	own.lists[1] = LT2_DIRECT_HEADER_WORDS + tiles;
 	own.lists[2] = LT2_DIRECT_HEADER_WORDS + 2u * tiles;
+	own.lists[3] = LT2_DIRECT_HEADER_WORDS + (2u + LT2_DIRECT_TILE_WORDS) * tiles;
+	own.tiles[2] = LT2_DIRECT_HEADER_WORDS + (3u + LT2_DIRECT_TILE_WORDS) * tiles;
+	own.tiles[3] = LT2_DIRECT_HEADER_WORDS + (4u + LT2_DIRECT_TILE_WORDS) * tiles;
 
 	/* the dispatches' words: no tiles yet, 1 x 1 groups each */
 	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_DIRECT, 0, LT2_DIRECT_HEADER_WORDS * 4u, 1u);
-	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_DIRECT, 0, 4u, 0u);
-	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_DIRECT, 16u, 4u, 0u);
+	for (list = 0; list < 5; list++)
+		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_DIRECT, (uint32_t)list * 16u, 4u, 0u);
 
 	groups[0] = across;
 	groups[1] = down;
@@ -221,7 +234,16 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 		int ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun.comp", LT2_BUFFER_OWN_DIRECT, 0, &own,
 			sizeof(own), written, 3);
 
+		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun_weapon.comp", LT2_BUFFER_OWN_DIRECT, 64u,
+			&own, sizeof(own), written, 3) && ok;
+
+		/* (the changing lights after the suns' base, a kernel for each kind
+		of tile: lt/lt2_direct_lights.glsl) */
 		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct.comp", LT2_BUFFER_OWN_DIRECT, 16u, &own,
+			sizeof(own), written, 3) && ok;
+		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_shine.comp", LT2_BUFFER_OWN_DIRECT, 32u, &own,
+			sizeof(own), written, 3) && ok;
+		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_full.comp", LT2_BUFFER_OWN_DIRECT, 48u, &own,
 			sizeof(own), written, 3) && ok;
 		/* (a kernel not made yet leaves its tiles unwritten: the image not
 		read this frame) */
@@ -240,6 +262,9 @@ void xgpu_vulkan_lt2_direct_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_tiles.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun_weapon.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_shine.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_full.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_direct_sun_full.comp");
 }

@@ -9,8 +9,11 @@
 // LT2_TILE_MOST) and writes their count as a heat colour.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+// (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
+#ifdef LT_RQ_PROCEED_FIRST
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_ROLLED
+#endif
 #define LT2_OWN uvec4 tiles; uvec4 lists;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
@@ -26,6 +29,11 @@ shared uint box_low[3], box_high[3];
 // whether any pixel's own cell lists a changing light (the lights' list's test: what a pixel gets is its own cell's,
 // lt2_direct.comp)
 shared uint present_any, lights_any;
+// whether a pixel with a changing light is the first-person weapon's, or has a highlight (lt2_shine_alpha above 0):
+// which of the lights' three kernels the tile takes (lt/lt2_direct_lights.glsl)
+shared uint weapon_any, shine_any;
+// (whether any of its pixels is the weapon's: the suns' kernel it takes)
+shared uint weapon_present;
 // the distinct cluster lists (their first, LT2_RANGE_EMPTY an empty slot; their count) and whether a pixel's list found
 // no slot
 shared uint range_first[LT2_TILE_RANGES], range_count[LT2_TILE_RANGES];
@@ -84,6 +92,9 @@ void main()
     {
         present_any = 0u;
         lights_any = 0u;
+        weapon_any = 0u;
+        shine_any = 0u;
+        weapon_present = 0u;
         candidate_count = 0u;
         kept_count = 0u;
     }
@@ -100,6 +111,8 @@ void main()
     if (present)
     {
         atomicOr(present_any, 1u);
+        if (r.weapon)
+            atomicOr(weapon_present, 1u);
         for (int axis = 0; heat && axis < 3; axis++)
         {
             atomicMin(box_low[axis], ordered(r.p[axis]));
@@ -107,7 +120,14 @@ void main()
         }
         own_range = lt2_lights_at(r.p);
         if (own_range.y > 0u)
+        {
             atomicOr(lights_any, 1u);
+            if (r.weapon)
+                atomicOr(weapon_any, 1u);
+            vec3 normal, v;
+            if (lt2_shine_alpha(pixel, r, normal, v) > 0.0)
+                atomicOr(shine_any, 1u);
+        }
         if (heat && own_range.y > 0u)
         {
             own_overflow = true;
@@ -203,10 +223,20 @@ void main()
     bool suns = lt2_suns_any();
     if (local == 0u)
     {
-        if (lights_any != 0u)
-            WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
-        else if (suns)
+        // (the suns' kernel writes every tile with a sun or a light: the suns and the still lamps' highlight, the
+        // base the lights' kernel adds the changing lights to, after it)
+        if ((lights_any != 0u || suns) && weapon_present != 0u)
+            WORDS[own.tiles.w + atomicAdd(WORDS[LT2_DIRECT_SUN_WEAPON_DISPATCH], 1u)] = tile;
+        else if (lights_any != 0u || suns)
             WORDS[own.lists.x + atomicAdd(WORDS[LT2_DIRECT_SUN_DISPATCH], 1u)] = tile;
+        // (the lights' kernel its pixels need: the full one where one is the weapon's, else the shine one where one
+        // has a highlight, else the plain one)
+        if (lights_any != 0u && weapon_any != 0u)
+            WORDS[own.tiles.z + atomicAdd(WORDS[LT2_DIRECT_FULL_DISPATCH], 1u)] = tile;
+        else if (lights_any != 0u && shine_any != 0u)
+            WORDS[own.lists.w + atomicAdd(WORDS[LT2_DIRECT_SHINE_DISPATCH], 1u)] = tile;
+        else if (lights_any != 0u)
+            WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
     }
     // (nothing to trace: no light, and the still lamps' highlight alone)
     if (lights_any == 0u && !suns && inside)
