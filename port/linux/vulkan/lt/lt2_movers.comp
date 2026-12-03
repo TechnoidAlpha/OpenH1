@@ -269,6 +269,12 @@ void main()
             float v = quarter == 3 ? dot(result.rgb, vec3(0.2126, 0.7152, 0.0722)) : t[quarter];
             result.rgb = lt2_probes_decade(v);
         }
+        // (=5: the pixel's light from the grid by its decade; =6: the nearest probe's light from every side, Y0 L0)
+        else if (mode == 5u)
+            result.rgb = lt2_probes_decade(dot(result.rgb, vec3(0.2126, 0.7152, 0.0722)));
+        else if (mode == 6u)
+            result.rgb = lt2_probes_decade(LT2_PROBES_Y0 * dot(lt2_probes_debug_probe(p, 3) * 0.25,
+                vec3(0.2126, 0.7152, 0.0722)));
         else
             result.rgb = mode == 1u ? lt2_probes_debug(p, shaded) : lt2_probes_debug_probe(p, int(mode));
     }
