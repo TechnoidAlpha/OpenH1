@@ -781,7 +781,8 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 		if (!rays)
 			return;
 	}
-	row[0] = effects.chosen->count | (effects.instanced ? 0x80000000u : 0u);
+	row[0] = effects.chosen->count | (effects.instanced ? 0x80000000u : 0u) |
+		(getenv("HALO_LT2_EFFECTS_WALK_ONLY") ? 0x40000000u : 0u);
 	memcpy(&row[1], effects.chosen->eye, sizeof(float) * 3);
 }
 

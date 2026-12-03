@@ -71,7 +71,7 @@ vec3 lt2_effects_vector(uint quad, uint k)
 
 // the lane's row: x the count (and LT2_EFFECTS_INSTANCED: each quad an instance of a unit box, its index the
 // instance's own), yzw the eye the effects were drawn for
-#define LT2_EFFECTS_COUNT 0x7FFFFFFFu
+#define LT2_EFFECTS_COUNT 0x3FFFFFFFu
 #define LT2_EFFECTS_INSTANCED 0x80000000u
 vec3 lt2_effects_eye()
 {
@@ -243,6 +243,11 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
         vec4 layer;
         uint quad = uint(instanced ? rayQueryGetIntersectionInstanceCustomIndexEXT(q, false) :
             rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        if ((pass.lane[LT2_LANE_EFFECTS].x & 0x40000000u) != 0u)
+        {
+            rest_light += vec3(1.0e-6);
+            continue;
+        }
         if (!lt2_effects_hit(quad, origin, direction, 0.0, distance, t, layer))
             continue;
         // (into the kept ones in order, the farthest of them out; constant indices, so the arrays stay in registers)
