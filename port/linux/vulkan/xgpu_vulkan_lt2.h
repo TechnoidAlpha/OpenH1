@@ -403,7 +403,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt
 /* ---------- lane G: movers (xgpu_vulkan_lt2_movers.c, lt/lt2_movers*, lt/lt2_probes*)
 
 movers: RGBA16F at the frame's size: at an object's pixel rgb its still
-light (E / pi at its shaded normal, from the probe grid), a 1; at a structure
+light (E / pi at its shaded normal, from the probe grid), a the share of it
+the other objects leave (their proxies; the pixel's own object left out); at a structure
 pixel rgb 0, a the share of the still light the objects leave (1 none
 blocked: the world AO's proxies against the bake's dominant direction).
 The probe grid (LT2_IMAGE_PROBES and lane G's buffers) is read by others only

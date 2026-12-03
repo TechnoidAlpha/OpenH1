@@ -65,6 +65,16 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
     gl_RayFlagsNoOpaqueEXT. Bind the twin to lt2, or (with finding 3) drop the twin and use a mask bit everywhere.
     Sure: medium on the cost in object-heavy views.
 
+10b. **The world AO block re-uploaded whole each submission** (lane G). `xgpu_vulkan_world_ao.c`
+    xgpu_vulkan_world_ao_block: about 11.3 KB, 8 KB of it the proxies' cell masks, sent even when nothing moved. A
+    few KB a frame. Sure: high.
+10c. **No host getter for the structure's bounds or the world AO block** (lane G). `xgpu_vulkan_rt.c`,
+    `xgpu_vulkan_world_ao.c`: why lt2's probe grid follows the camera, not the level, and why its proxies are copied
+    on the GPU from the upload ring. A bounds getter allows a coarse whole-level cascade.
+10d. **The sky map's colour only at full resolution** (lane G). `lt/sky.glsl`, `xgpu_vulkan_lt_sky.c`: its pyramid is
+    luminance alone, so a wide cone's ray (a probe's, a rough reflection's) point-samples the colour and aliases on a
+    detailed sky. A small colour mip chain. Quality. Sure: medium.
+
 ## lt2's own
 
 11. **Two full barriers around every lt2 dispatch** (lane H). `xgpu_vulkan_outside_begin` and `_end` drain the GPU
@@ -86,6 +96,12 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
     fills (6 full barriers); one reset kernel, or the frame before's last kernel clearing them. A few us each.
 14c. **One indirect group a tile on x** (lane F). At 8K about 129,600 groups, past AMD's 65,535; fold the count into x
     and y. Irrelevant at 4K. Sure: high.
+14d. **The bake without the suns' visibility** (lane G). Every reader of a bake hit (the probes' rays, the
+    reflections' hits) traces its own sun shadow ray; the still sun's visibility baked per texel makes a lookup the
+    whole still answer. About half the probe fill's rays outdoors, a ray a reflection hit. Asked of lane C.
+14e. **The clock set back by every cut** (lane G). `xgpu_vulkan_lt2.c`: fixed (it counts from lt2's first frame).
+14f. **Objects not shadowed by other objects** (lane G). The final applied the objects' proxy shadows at structure
+    pixels alone (a weapon under a Warthog fully lit). The contract now has the share at object pixels too.
 15. **Two narrow suns share one visibility in the reflections' highlight** (lane H). `lt/lt2_reflect_trace.comp`
     reads the direct image's one a for every sun; per-sun visibility from lane F would separate them. Rare in Halo's
     maps.
