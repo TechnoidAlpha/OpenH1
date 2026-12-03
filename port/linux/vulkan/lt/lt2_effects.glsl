@@ -250,15 +250,23 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
         uint first = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) * LT2_EFFECTS_CLUSTER;
         uint last = min(first + LT2_EFFECTS_CLUSTER, count);
         float opaque = limit;
-        for (uint quad = first; quad < last; quad++)
+        // (the run's spheres read at once, the ray tested against each: the quads it may meet, a bit each)
+        uint near = 0u;
+        for (uint k = 0u; k < LT2_EFFECTS_CLUSTER; k++)
         {
-            // (first the sphere about its middle that holds it however it turns: most candidates miss it)
-            vec4 sphere = uintBitsToFloat(uvec4(LT2_EFFECTS_SPHERES[quad * 4u], LT2_EFFECTS_SPHERES[quad * 4u + 1u],
-                LT2_EFFECTS_SPHERES[quad * 4u + 2u], LT2_EFFECTS_SPHERES[quad * 4u + 3u]));
+            uint at = min(first + k, count - 1u) * 4u;
+            vec4 sphere = uintBitsToFloat(uvec4(LT2_EFFECTS_SPHERES[at], LT2_EFFECTS_SPHERES[at + 1u],
+                LT2_EFFECTS_SPHERES[at + 2u], LT2_EFFECTS_SPHERES[at + 3u]));
             vec3 to = sphere.xyz - origin;
             float closest = dot(to, direction), radius = sqrt(sphere.w);
-            if (dot(to, to) - closest * closest > sphere.w || closest + radius < 0.0 || closest - radius > limit)
-                continue;
+            if (first + k < last && dot(to, to) - closest * closest <= sphere.w && closest + radius >= 0.0 &&
+                closest - radius <= limit)
+                near |= 1u << k;
+        }
+        while (near != 0u)
+        {
+            uint quad = first + uint(findLSB(near));
+            near &= near - 1u;
             float t;
             vec4 layer;
             if (!lt2_effects_hit(quad, origin, direction, 0.0, limit, t, layer))
