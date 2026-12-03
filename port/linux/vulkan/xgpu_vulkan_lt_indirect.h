@@ -92,6 +92,9 @@ void xgpu_vulkan_lt_fog_eye_share(float share);
 fog[3][0] the atmosphere dominant at the eye; 0 where the window has no fog
 (lt2's lane V, for recordings without the stream's fog record) */
 int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4]);
+/* the fog screen's depth ramp now (near, far, the near density over the far, the
+colour; all zero none), for lt2's lane V */
+void xgpu_vulkan_lt_fog_screen_now(float ramp[4]);
 /* the fog screen's depth ramp, which the grid's layout integrates (lt/fog.glsl's
 fog_screen_ramp, xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_fog_screen's ramp):
 its near and far view distances, its near density over its far and its
