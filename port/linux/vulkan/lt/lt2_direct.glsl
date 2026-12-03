@@ -404,6 +404,87 @@ vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
         uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
 }
 
+// ---------- the changing lights' highlight (LT2_IMAGE_SHINE: classic's dynamic-light specular pass,
+// rasterizer_xbox_environment.c's _rasterizer_environment_specular_light_draw)
+//
+// Classic draws each dynamic light's highlight on the environment shaders with a specular map, a Phong-like lobe whose
+// exponent is the shader's (8, 32 extra shiny), times the shader's specular colour and its perpendicular / parallel
+// brightness at the view. lt2's: GGX at the alpha lt/material.glsl's environment_roughness gives that exponent
+// (phong_alpha: sqrt(2 / (4 n + 2)), widened by the bump map's variance; lt2_shine_alpha below), with Smith's
+// height-correlated geometry term. No
+// Fresnel term: the specular-pass albedo the frame lane multiplies by is the material's at the view already (its
+// perpendicular / parallel brightness by the view's angle, as classic's pass has it). The value: the light's E / pi
+// (lane D's lt2_light_unshadowed, the cosine at the shaded normal in it) x pi D Vis x the shadow ray's visibility:
+// radiance toward the eye per unit of that albedo.
+
+// GGX's lobe toward l, pi D Vis (lane H's lt2_ggx_lobe, copied: lt2_reflect.glsl is not included here)
+float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
+{
+    vec3 h = normalize(l + v);
+    float nl = max(dot(n, l), 0.0), nv = max(dot(n, v), 1.0e-4), nh = max(dot(n, h), 0.0);
+    float a2 = alpha * alpha, q = nh * nh * (a2 - 1.0) + 1.0;
+    float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1.0e-7);
+    return a2 / max(q * q, 1.0e-12) * vis;
+}
+
+// (lt/material.glsl's: the material evaluation records, their class bits and flags. Its phong_alpha: classic's
+// exponent n a Phong one (about the reflected ray), its half-vector equivalent about 4 n, and that as GGX's alpha by
+// Walter et al.'s sqrt(2 / (4 n + 2)))
+#define LT2_HIT_EVALS (4096u * 4u + 4096u * 16u)
+#define LT2_EVAL_CLASS_ENVIRONMENT 1u
+#define LT2_EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
+#define LT2_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
+#define LT2_EVAL_DYNAMIC_MIRROR (1u << 21)
+
+// the pixel's highlight lobe: its alpha (0 none: no highlight there), and the normal and view it is taken about.
+// The roughness is the pixel's material's (the vis's triangle's environment record: lt/material.glsl's
+// environment_roughness), not the guides': the guides carry a roughness only where a material has an ORM map (255
+// elsewhere: every stock map). An environment shader with a specular brightness (word 24) has classic's highlight, its
+// exponent 8 (32 extra shiny) as GGX's alpha, widened by its bump map's variance within the pixel (the guides' low
+// byte, Toksvig's) and by how much the shaded normal turns to the next pixels (specular antialiasing, Kaplanyan et
+// al., as lane H's reflections). None elsewhere: classic draws the dynamic lights' specular pass on environment
+// shaders alone (a model's lights are its own, diffuse; a dynamic mirror reflects the light, it has no lobe)
+float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
+{
+    v = normalize(pass.camera[0].xyz - r.p);
+    vec3 n = dot(r.n, v) < 0.0 ? -r.n : r.n;
+    normal = dot(r.shaded, v) > 0.0 ? r.shaded : n;
+    Lt2Vis seen = lt2_vis_read(pixel);
+    if (seen.kind != LT2_VIS_KIND_STRUCTURE && seen.kind != LT2_VIS_KIND_STILL && seen.kind != LT2_VIS_KIND_MOVING)
+        return 0.0;
+    uint record = (seen.mesh & (HIT_MESHES - 1u)) << 2;
+    if (table.words[record + 1u] == 0u)
+        return 0.0;
+    uint word = table.words[table.words[record + 2u] + (seen.triangle >> 1)];
+    uint at = LT2_HIT_EVALS + ((word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu) * 32u;
+    uint bits = table.words[at + 1u];
+    if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_DYNAMIC_MIRROR) != 0u ||
+        !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
+        return 0.0;
+    uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+    float exponent = (bits & LT2_EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0;
+    float phong = sqrt(2.0 / (4.0 * exponent + 2.0));
+    float variance = (bits & LT2_EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
+    // (lt/material.glsl's roughness_of: the linear roughness, alpha its square)
+    float roughness = clamp(sqrt(sqrt(phong * phong + 2.0 * variance)), 0.0, 1.0);
+    float alpha2 = roughness * roughness * roughness * roughness;
+    ivec2 last = pass.rectangle.zw - 1;
+    vec3 nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(1, 0), last)).x));
+    vec3 ny = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(0, 1), last)).x));
+    vec3 dx = dot(nx, nx) > 0.5 ? nx - normal : vec3(0.0), dy = dot(ny, ny) > 0.5 ? ny - normal : vec3(0.0);
+    alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
+    return clamp(sqrt(alpha2), 1.0e-2, 1.0);
+}
+
+// the lane's row's y: HALO_LT2_DIRECT_DEBUG (xgpu_vulkan_lt2_direct.c's LT2_DIRECT_DEBUG_*): 1 the shine shown in the
+// direct image's rgb
+#define LT2_DIRECT_DEBUG_SHINE 1u
+
+bool lt2_direct_debug_shine()
+{
+    return pass.lane[LT2_LANE_DIRECT].y == LT2_DIRECT_DEBUG_SHINE;
+}
+
 // ---------- the tiles' records (not in lt2_direct_sun_full.comp, whose own is other)
 #ifndef LT2_DIRECT_NO_TILES
 

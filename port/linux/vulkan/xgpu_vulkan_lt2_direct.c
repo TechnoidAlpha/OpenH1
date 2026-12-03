@@ -12,7 +12,9 @@ kernels a frame:
                        others put in the suns' list or the lights' list
   lt2_direct_sun.comp  the suns' list's tiles: the suns' rays alone
   lt2_direct.comp      the lights' list's tiles: the suns' rays and a ray a
-                       light up to the cap, one more past it
+                       light up to the cap, one more past it; with each, the
+                       light's highlight (LT2_IMAGE_SHINE, its GGX lobe at
+                       the pixel's roughness, by the same ray's visibility)
 
 The two lists' counts are the GPU's own (the tiles kernel counts them into
 the dispatches' words), so each list's kernel is launched by an indirect
@@ -62,7 +64,17 @@ static struct
 	from HALO_LT2_SUNS_FULL), and this frame */
 	int suns_full, suns_full_now;
 	struct xgpu_vulkan_image *full;
-} lt2_direct = { NULL, NULL, 0, -1, 0, NULL };
+	/* the changing lights' highlight (LT2_IMAGE_SHINE, written by the
+	same kernels as the direct image); HALO_LT2_DIRECT_DEBUG's view (-1 not
+	read yet; LT2_DIRECT_DEBUG_*) */
+	struct xgpu_vulkan_image *shine;
+	int debug;
+} lt2_direct = { NULL, NULL, 0, -1, 0, NULL, NULL, -1 };
+
+/* HALO_LT2_DIRECT_DEBUG (lt/lt2_direct.glsl's LT2_DIRECT_DEBUG_*): "shine"
+the changing lights' highlight shown in the direct image's rgb (seen with
+HALO_LT2_VIEW=direct) */
+enum { LT2_DIRECT_DEBUG_NONE, LT2_DIRECT_DEBUG_SHINE };
 
 void xgpu_vulkan_lt2_direct_suns_full_set(int on)
 {
@@ -77,13 +89,20 @@ void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame)
 
 		lt2_direct.suns_full = given && atoi(given) > 0;
 	}
+	if (lt2_direct.debug < 0)
+	{
+		const char *given = getenv("HALO_LT2_DIRECT_DEBUG");
+
+		lt2_direct.debug = given && !strcmp(given, "shine") ? LT2_DIRECT_DEBUG_SHINE : LT2_DIRECT_DEBUG_NONE;
+	}
 	/* (the lane's row, lt/lt2_direct.glsl's: x 1 the suns traced at the
 	output's resolution, not by the lighting's kernels; the rest the
-	kernels' own) */
+	kernels' own; y the debug view, HALO_LT2_DIRECT_DEBUG) */
 	lt2_direct.suns_full_now = lt2_direct.suns_full && frame->scale > 1 &&
 		xgpu_vulkan_lt2_view() != LT2_VIEW_LIGHTS;
 	memset(frame->common->lane[LT2_LANE_DIRECT], 0, sizeof(frame->common->lane[0]));
 	frame->common->lane[LT2_LANE_DIRECT][0] = (uint32_t)lt2_direct.suns_full_now;
+	frame->common->lane[LT2_LANE_DIRECT][1] = (uint32_t)lt2_direct.debug;
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt2_frame *frame)
@@ -137,7 +156,7 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_direct_own own;
 	uint32_t groups[3], across, down, tiles;
-	int written[2];
+	int written[3];
 
 	frame->direct = NULL;
 	across = ((uint32_t)(frame->rectangle[2] - frame->rectangle[0]) + LT2_DIRECT_TILE - 1u) / LT2_DIRECT_TILE;
@@ -145,9 +164,12 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 	tiles = across * down;
 	lt2_direct.image = xgpu_vulkan_lt2_image(lt2_direct.image, XGPU_VULKAN_FORMAT_RGBA16F, frame->width,
 		frame->height);
-	if (!lt2_direct.image || !tiles || !lt2_direct_room(tiles))
+	lt2_direct.shine = xgpu_vulkan_lt2_image(lt2_direct.shine, XGPU_VULKAN_FORMAT_RGBA16F, frame->width,
+		frame->height);
+	if (!lt2_direct.image || !lt2_direct.shine || !tiles || !lt2_direct_room(tiles))
 		return;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_DIRECT, lt2_direct.image);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SHINE, lt2_direct.shine);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_DIRECT, lt2_direct.buffer);
 
 	memset(&own, 0, sizeof(own));
@@ -166,25 +188,28 @@ void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame)
 	groups[1] = down;
 	groups[2] = 1;
 	written[0] = LT2_IMAGE_DIRECT;
-	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT);
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_tiles.comp", groups, &own, sizeof(own), written, 2))
+	written[1] = LT2_IMAGE_SHINE;
+	written[2] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT);
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_tiles.comp", groups, &own, sizeof(own), written, 3))
 	{
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_DIRECT, NULL);
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SHINE, NULL);
 		return;
 	}
 	/* (the heat map's view is the tiles kernel's alone: it fills no list) */
 	if (xgpu_vulkan_lt2_view() != LT2_VIEW_LIGHTS)
 	{
 		int ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct_sun.comp", LT2_BUFFER_OWN_DIRECT, 0, &own,
-			sizeof(own), written, 1);
+			sizeof(own), written, 2);
 
 		ok = xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_direct.comp", LT2_BUFFER_OWN_DIRECT, 16u, &own,
-			sizeof(own), written, 1) && ok;
+			sizeof(own), written, 2) && ok;
 		/* (a kernel not made yet leaves its tiles unwritten: the image not
 		read this frame) */
 		if (!ok)
 		{
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_DIRECT, NULL);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SHINE, NULL);
 			return;
 		}
 	}

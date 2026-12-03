@@ -22,5 +22,9 @@ void main()
     vec4 direct = vec4(0.0, 0.0, 0.0, 1.0);
     if (lt2_receiver(pixel, r))
         direct = lt2_suns(r, pixel);
+    if (lt2_direct_debug_shine())
+        direct.rgb = vec3(0.0);
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(max(direct.rgb, vec3(0.0)), direct.a));
+    // (no changing light here: no highlight)
+    imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
 }
