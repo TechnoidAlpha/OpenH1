@@ -350,10 +350,10 @@ each way of the view, its luminance's log2 (Rec. 709's, of the light the
 tone map takes) into XGPU_HDR_CAMERA_BINS bins from 2^XGPU_HDR_CAMERA_LOG_LEAST
 to 2^XGPU_HDR_CAMERA_LOG_MOST (less, and black, the first bin), each pixel
 counted twice at the view's centre and once at its edges, the sky's not
-at all: a pixel the material pass drew no surface into (its diffuse
-albedo's alpha under 0.5, as the compose tells them), else (lt2's frames,
-which have no material pass of the stream's) one whose depth is the far
-plane's, is Halo's sky, art at a fixed brightness, and the eye adapts to the
+at all: a pixel the pre-pass drew no surface into (lt2's frames: its
+inputs without XGPU_WORLD_AO_INPUT_PRESENT, as the compose reads them),
+else one the material pass drew none into (its diffuse albedo's alpha
+under 0.5), else one whose depth is the far plane's, is Halo's sky, art at a fixed brightness, and the eye adapts to the
 surfaces it looks at, not to a painted backdrop, which would otherwise
 darken a sunlit outdoor frame away from Halo's look. The frame's light is
 the mean log2 of the surfaces' pixels between XGPU_HDR_CAMERA_PERCENTILE_LOW

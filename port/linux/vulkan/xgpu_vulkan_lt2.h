@@ -308,6 +308,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 /* a lane's buffer in the GPU's memory: storage, indirect, transfer (zeroed
 when made) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t size);
+/* a lane's buffer let go of (freed once the GPU is past the submission being
+recorded; no kept set names it after) */
+void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer);
 /* the buffer cleared (its words zero, or value) before the next dispatch */
 void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
 	uint32_t value);

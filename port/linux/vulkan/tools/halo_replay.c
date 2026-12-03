@@ -68,6 +68,8 @@ static int vulkan_initialize(int window, int width, int height)
 	options.statistics = 1;
 	if (!xgpu_vulkan_initialize(&options))
 		return 0;
+	/* (the workbench's checkpoints: the light store made with its kept half) */
+	xgpu_vulkan_rt_store_checkpoints(1);
 	xgpu_vulkan_window_resized((uint32_t)width, (uint32_t)height);
 	backend = *xgpu_vulkan_stream_backend();
 	/* (a world pipeline waited for, not its stand-in drawn: the frames
