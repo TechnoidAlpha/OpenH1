@@ -138,7 +138,11 @@ void main()
             direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
         else if (kind != LT2_VIS_KIND_NONE)
         {
-            has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics(p, shaded, harmonics);
+            // (the weapon in hand lit from the grid at the eye: its pixels' points are where its own projection puts
+            // them, which a wall the gun clips into can put behind the wall; the eye is always in the open, and moves
+            // smoothly through the grid, so the weapon's light is the player's place's and steady)
+            vec3 at = kind == LT2_VIS_KIND_FIRST_PERSON ? pass.camera[0].xyz : p;
+            has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics(at, shaded, harmonics);
             // (the pre-pass's owner slot plus 2 in the low byte of its second word: xgpu.h's
             // XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS)
             own_slot = float(lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & 0xffu) - 2.0;

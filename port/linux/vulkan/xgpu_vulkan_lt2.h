@@ -225,7 +225,8 @@ enum
 	composes it over the 3D view as surface x a + rgb */
 	LT2_IMAGE_VOLUME,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
-	LT2_IMAGES = 80
+	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
+	LT2_IMAGES = 88
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
 enum
@@ -497,5 +498,9 @@ lane's own light (RGBA16F, the layer's size: rgb the radiance, a 1 where the
 ray met the scene or a sky not black), returned; NULL where it cannot be */
 int xgpu_vulkan_lt2_reflect_glass_ready(void);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+/* water: the same layer, one reflection ray a block of the lighting's pixel's
+side, the block's ripples' spread as the lobe, no reflection scale (its cube
+map is the game's sky as it is) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
 
 #endif
