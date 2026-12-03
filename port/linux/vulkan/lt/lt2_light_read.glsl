@@ -52,7 +52,10 @@
 #ifndef LT2_LIGHT_READ_GLSL
 #define LT2_LIGHT_READ_GLSL
 
+// (camera.glsl has no guard of its own: an includer that has it already defines LT2_LIGHT_READ_HAS_CAMERA)
+#ifndef LT2_LIGHT_READ_HAS_CAMERA
 #include "camera.glsl"
+#endif
 #include "lt2_highlight.glsl"
 
 #define LT2_READ_MIRRORS 1u

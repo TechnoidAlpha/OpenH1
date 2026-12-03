@@ -77,11 +77,8 @@ static struct
 	int named_count;
 	uint64_t section_serial;
 	/* the lighting scale's: the lanes' inputs, guides and materials at the
-	lighting's resolution, the light there, the frame buffer (word 0 the
-	upsample's unmatched pixels) */
-	struct xgpu_vulkan_image *low[5], *light_low;
-	struct xgpu_vulkan_buffer *frame_buffer;
-	unsigned long frames;
+	lighting's resolution */
+	struct xgpu_vulkan_image *low[5];
 	/* lane V made and bound the fog grid this frame */
 	int volume;
 	/* lt2's light as its readers read it this frame (lt/lt2_light_read.glsl:
@@ -812,7 +809,6 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_up.comp");
 	xgpu_vulkan_lt2_vis_prepare();
 	xgpu_vulkan_lt2_bake_prepare();
 	xgpu_vulkan_lt2_direct_prepare();
@@ -858,19 +854,6 @@ static void lt2_scale_corners(const int32_t from[4], int scale, uint32_t width, 
 		to[axis] = low > extent ? extent : low;
 		to[axis + 2] = high > extent ? extent : high;
 	}
-}
-
-/* every 600 frames, the upsample's pixels with none of their own surface
-near (its count in the frame buffer, read a few frames late: a figure) */
-static void lt2_unmatched_log(const struct xgpu_vulkan_lt2_frame *frame)
-{
-	const uint32_t *words;
-
-	lt2.frames++;
-	if (lt2.frames % 600 || !lt2.frame_buffer || !(words = xgpu_vulkan_buffer_contents(lt2.frame_buffer)))
-		return;
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: the upsample's pixels with none of their surface near: %u of %u", words[0],
-		frame->full_width * frame->full_height);
 }
 
 static double lt2_seconds(void)
@@ -1044,64 +1027,61 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	xgpu_vulkan_lt2_reflect_draw(&frame);
 	xgpu_vulkan_lt2_effects_debug(&frame);
 
-	/* the light image the compose reads, as the old pass's FINAL: drawn at
-	the lighting's resolution (into the low light where the scale is above
-	1), then taken to the output's pixels on their own surfaces */
-	lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.full_width * 2, frame.full_height);
-	if (frame.scale > 1)
-		lt2.light_low = xgpu_vulkan_lt2_image(lt2.light_low, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height);
-	if (!lt2.final || (frame.scale > 1 && !lt2.light_low))
+	/* the light its readers read (lt/lt2_light_read.glsl), at the
+	lighting's resolution at every scale: no light image at the output's.
+	Its last row the readers' parameters, lt2_final's; the images they read
+	with it in the occlusion set (xgpu_vulkan_lt2_read_set): the lighting's
+	and the output's inputs and guides, lane H's reflect image and mirrors
+	(at the output's resolution, where it traced them), lane F's suns at the
+	output's (where on) */
+	lt2.light_read_valid = 0;
+	lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height + 1);
+	if (!lt2.final)
 		return 0;
-	internal.images[LT2_IMAGE_FINAL] = frame.scale > 1 ? lt2.light_low : lt2.final;
+	internal.images[LT2_IMAGE_FINAL] = lt2.final;
 	written = LT2_IMAGE_FINAL;
 	{
+		struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
+		struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
+		struct
+		{
+			/* x: HALO_LT2_REFLECT_PREVIEW; y: HALO_LT2_STILL_SHINE */
+			float preview[4];
+			/* the output's window corners; x the scale, y the readers'
+			flags (lt2_light_read.glsl's LT2_READ_*) */
+			int32_t full_corners[4];
+			int32_t read[4];
+		} own;
 		/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
 		look's preview, the maintainer's choice of their brightness) */
 		static float preview = -1.0f;
-		float own[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
 
+		memset(&own, 0, sizeof(own));
 		if (preview < 0.0f)
 			preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
-		own[0] = preview > 0.0f ? preview : 1.0f;
+		own.preview[0] = preview > 0.0f ? preview : 1.0f;
 		/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
 		for the maintainer's choice; else in the light's own colour) */
-		own[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
+		own.preview[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
 			getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
-		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, own, sizeof(own), &written, 1))
+		memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
+		own.read[0] = frame.scale;
+		own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0);
+		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), &written, 1))
 			return 0;
-	}
-	if (frame.scale > 1)
-	{
-		struct
-		{
-			int32_t full_corners[4];
-			int32_t sizes[4];
-		} up;
-
-		memcpy(up.full_corners, pass->corners, sizeof(up.full_corners));
-		up.sizes[0] = (int32_t)frame.full_width;
-		up.sizes[1] = (int32_t)frame.full_height;
-		/* (lane F's suns at the output's resolution, where on: added to the
-		upsampled light at each output pixel, LT2_IMAGE_OWN_DIRECT) */
-		up.sizes[2] = xgpu_vulkan_lt2_direct_suns_full(&frame) ? 1 : 0;
-		up.sizes[3] = 0;
-		internal.images[LT2_IMAGE_LIGHT_LOW] = lt2.light_low;
-		internal.images[LT2_IMAGE_FINAL] = lt2.final;
-		/* (the pixels none of whose own surface's texels are near, counted:
-		the frame lane's follow-up, read back as a figure for the log) */
-		if (!lt2.frame_buffer)
-			lt2.frame_buffer = xgpu_vulkan_buffer_create(256);
-		internal.buffers[LT2_BUFFER_FRAME] = lt2.frame_buffer;
-		lt2_unmatched_log(&frame);
-		xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_FRAME, 0, 16, 0);
-		/* (a thread an output pixel, both halves of the wide image) */
-		groups[0] = (frame.full_width + 7) / 8;
-		groups[1] = (frame.full_height + 7) / 8;
-		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_up.comp", groups, &up, sizeof(up), &written, 1))
-			return 0;
+		lt2.light_read.light = lt2.final;
+		lt2.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
+		lt2.light_read.reads[1] = internal.images[LT2_IMAGE_GUIDES];
+		lt2.light_read.reads[2] = internal.images[LT2_IMAGE_FULL_INPUTS];
+		lt2.light_read.reads[3] = internal.images[LT2_IMAGE_FULL_GUIDES];
+		lt2.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
+		lt2.light_read.reads[5] = mirrors;
+		lt2.light_read.reads[6] = suns;
+		lt2.light_read_valid = 1;
+		xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
 	}
 	/* (the replay's views: the light at the lighting's resolution) */
-	xgpu_vulkan_lt2_view_keep(&frame, frame.scale > 1 ? lt2.light_low : lt2.final);
+	xgpu_vulkan_lt2_view_keep(&frame, lt2.final);
 	xgpu_vulkan_rt_bounce_set(lt2.final);
 	if (!lt2.said_drawn)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light drawn (%ux%u, lit at %ux%u: scale %d)", frame.full_width,
