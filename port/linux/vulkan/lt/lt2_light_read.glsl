@@ -424,6 +424,9 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
     if ((words.y & LT2_READ_PRESENT) == 0u)
     {
         left = vec4(0.0, 0.0, 0.0, 1.0);
+        // (the view "upsample": a pixel the compose draws that the pre-pass did not, orange)
+        if (r.view == LT2_READ_VIEW_UPSAMPLE)
+            left = vec4(3.0, 1.0, 0.0, lt2_highlight_pack(vec3(0.0)));
         return;
     }
     Lt2ReadPixel g;
