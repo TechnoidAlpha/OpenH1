@@ -12,7 +12,6 @@ xgpu_vulkan_lt2.h's. On the render thread.
 
 struct xgpu_stream_lt_effects;
 struct xgpu_stream_texture_stage;
-struct xgpu_vulkan_lt2_frame;
 
 /* an effect group's quads (xgpu_stream.h's LT_EFFECTS: record's count of
 them at data), kept for the frame after this one (nothing without lt2) */
@@ -23,9 +22,5 @@ effect's, with HALO_LT2_EFFECTS_DEBUG=2: the debug view's effects alone) */
 int xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage);
 /* the frame's end: its effects are the next frame's */
 void xgpu_vulkan_lt2_effects_frame_end(void);
-/* (HALO_LT2_EFFECTS_DEBUG=1) the effects along each pixel's eye ray drawn
-into the reflect slot's image, after lane H's draw (nothing where off): the
-frame lane's call */
-void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame);
 
 #endif
