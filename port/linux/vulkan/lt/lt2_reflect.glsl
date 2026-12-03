@@ -7,7 +7,8 @@
 //   x  the selection's threshold: the least luminance of the specular albedo traced (float bits)
 //   y  the list's capacity (entries)
 //   z  LT2_REFLECT_* flags
-//   w  0
+//   w  HALO_LT2_REFLECT_DEBUG's view (checking; 0 none): LT2_REFLECT_DEBUG_*, each colour over the pixel's specular
+//      albedo's luminance, so that the compose's product with it shows the colour itself
 // The lane's buffer (LT2_BUFFER_OWN_REFLECT): words 0 to 2 the trace's indirect dispatch (x the groups, y and z 1),
 // word 3 the list's count, from word LT2_REFLECT_LIST the list: a pixel a word, x | y << 16.
 // Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
@@ -16,9 +17,10 @@
 // A reflection's ray and the light its hit sends back, with no history, cache or second bounce:
 // - its hit's material: lt/material.glsl's evaluation (an environment or a model shader, at the ray cone's
 //   footprint), else the hit table's approximate reading (lt/indirect.glsl's hit_material_approximate, copied);
-// - its light: the bake's on the structure (lt2_still_at), the probes' on an object (lt2_probe_at; the structure's
-//   too where the bake holds none of it), the suns' direct light with one shadow ray each (the bake has every bounce
-//   but not the suns' own direct light), its emission and glow; the changing lights are not in a reflection's hit;
+// - its light: the bake's on the structure (lt2_still_whole_at: every bounce and the suns' direct light from its
+//   visibilities, no ray), the probes' on an object (lt2_probe_at; the structure's too where the bake holds none of
+//   it) with the suns' direct light by one shadow ray each, its emission and glow; the changing lights are not in a
+//   reflection's hit;
 // - a ray that meets nothing: the sky map's radiance along it (lt/sky.glsl's, read from LT2_IMAGE_SKY).
 // The transparent surfaces the ray passes tint what it brings back (lt/e1.frag's candidate_through).
 
@@ -31,6 +33,21 @@
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
 #define LT2_REFLECT_SUN_AT_HIT 1u
 #define LT2_REFLECT_SHINE 2u
+// the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
+// lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
+// by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
+// miss with a black sky, white a hit with no attributes)
+#define LT2_REFLECT_DEBUG_SELECT 1u
+#define LT2_REFLECT_DEBUG_RAW 2u
+#define LT2_REFLECT_DEBUG_HITS 3u
+// (DEBUG_HITS: the kind lt2_reflect_ray met)
+vec3 lt2_reflect_kind = vec3(0.0);
+
+// a debug colour as the compose shows it through the specular albedo
+vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
+{
+    return vec4(colour / max(dot(specular, vec3(0.2126, 0.7152, 0.0722)), 1.0e-3), 1.0);
+}
 
 // (lt/e1.frag's and lt/indirect.glsl's instance masks: xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_* as the instances'
 // masks) a reflection's rays from the world's pixels meet everything but the first-person weapon (the viewer's own
@@ -295,6 +312,7 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     {
         vec3 sky = lt2_sky_radiance(d) * through;
         met = lt2_luminance(sky) > 0.0 ? 1.0 : 0.0;
+        lt2_reflect_kind = met > 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0);
         return sky;
     }
     met = 1.0;
@@ -307,6 +325,7 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     vec2 st, uv[3];
     vec3 position[3];
     mat3 tbn;
+    lt2_reflect_kind = vec3(1.0);
     if (!hit_surface(c, material, st, uv, position, tbn))
         return vec3(0.0);
     vec3 p = origin + d * c.t;
@@ -349,12 +368,18 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, bool suns, out f
     {
         uint mesh = c.sbt & (HIT_MESHES - 1u);
         uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
-        lit = lt2_still_at(mesh, triangle, vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics), interpolated,
+        lit = lt2_still_whole_at(mesh, triangle, vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics), interpolated,
             shaded, e);
     }
-    if (!lit)
-        lit = lt2_probe_at(p + n * lt2_ray_lift(wide), shaded, e);
-    if (suns)
+    bool baked = lit;
+    lt2_reflect_kind = c.custom == 0 ? (lit ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)) : vec3(1.0, 0.0, 1.0);
+    if (!lit && lt2_probe_at(p + n * lt2_ray_lift(wide), shaded, e))
+    {
+        lit = true;
+        lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
+    }
+    // (the bake's answer has the suns in it, from its visibilities, with no ray; elsewhere one shadow ray a sun)
+    if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide);
     vec3 radiance = (emission + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;

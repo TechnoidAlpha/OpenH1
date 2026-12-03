@@ -51,7 +51,7 @@ maxComputeWorkGroupCount[0], 65535 groups) */
 
 static struct
 {
-	int read;
+	int read, debug;
 	float least;
 	struct xgpu_vulkan_image *image;
 	struct xgpu_vulkan_buffer *list;
@@ -71,7 +71,10 @@ static float lt2_reflect_least(void)
 	{
 		const char *given = getenv("HALO_LT2_REFLECT_LEAST");
 
+		const char *debug = getenv("HALO_LT2_REFLECT_DEBUG");
+
 		reflect.read = 1;
+		reflect.debug = debug ? atoi(debug) : 0;
 		reflect.least = LT2_REFLECT_LEAST;
 		if (given && *given)
 		{
@@ -97,7 +100,8 @@ void xgpu_vulkan_lt2_reflect_begin(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(&row[0], &least, sizeof(least));
 	row[1] = pixels;
 	row[2] = LT2_REFLECT_SUN_AT_HIT | LT2_REFLECT_SHINE;
-	row[3] = 0;
+	/* (HALO_LT2_REFLECT_DEBUG, checking: lt/lt2_reflect.glsl's LT2_REFLECT_DEBUG_*) */
+	row[3] = (uint32_t)reflect.debug;
 }
 
 void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)

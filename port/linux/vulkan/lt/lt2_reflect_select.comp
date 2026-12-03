@@ -23,11 +23,16 @@ bool shines(ivec2 pixel)
     uint owner;
     if (!lt2_surface(pixel, p, n, shaded, owner))
         return false;
-    uint material = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z;
-    if (((material >> 24) & 255u) == 0u)
-        return false;
+    bool lobe = ((lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z >> 24) & 255u) != 0u;
     vec3 specular = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
-    return lt2_luminance(specular) >= uintBitsToFloat(pass.lane[LT2_LANE_REFLECT].x);
+    bool strong = lt2_luminance(specular) >= uintBitsToFloat(pass.lane[LT2_LANE_REFLECT].x);
+    if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_SELECT)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(lobe && strong ? vec3(0.0, 1.0, 0.0) :
+            lobe ? vec3(1.0, 0.0, 0.0) : lt2_luminance(specular) > 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0), specular));
+        return false;
+    }
+    return lobe && strong;
 }
 
 void main()
