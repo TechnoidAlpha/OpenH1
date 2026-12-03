@@ -974,8 +974,18 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	internal.images[LT2_IMAGE_FINAL] = frame.scale > 1 ? lt2.light_low : lt2.final;
 	written = LT2_IMAGE_FINAL;
-	if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, NULL, 0, &written, 1))
-		return 0;
+	{
+		/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
+		look's preview, the maintainer's choice of their brightness) */
+		static float preview = -1.0f;
+		float own[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+
+		if (preview < 0.0f)
+			preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
+		own[0] = preview > 0.0f ? preview : 1.0f;
+		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, own, sizeof(own), &written, 1))
+			return 0;
+	}
 	if (frame.scale > 1)
 	{
 		struct
