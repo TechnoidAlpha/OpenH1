@@ -159,3 +159,10 @@ lighting lands. Each entry says where, what, why, a rough gain and how sure its 
 - **Every stock surface reflects as a mirror** (lane F). `xgpu_spirv.c` lt_e1_guides writes the guides' roughness byte only from an ORM map, so it is 255 ("none known") on every stock map, and `lt/lt2_reflect_trace.comp` takes 255 as a mirror. The reflections are sharper than classic's and alias more. The fix: the material's own roughness (vis triangle, its eval record, environment_roughness), as lane F's highlight does, or the pre-pass writing environment_roughness into the guides. Sure about the 255; the size of the visual difference is not measured. Given to lane H.
 - **lt2_direct.comp is most of lane F's cost**: 0.6-0.85 ms at 1080p on b30, up to 7 shadow rays a pixel in light tiles, with NoOpaque walks where a light has an owner. Options: a cap of 4; half-resolution rays for lights whose shadow is soft at the pixel; the scene twin (finding 10a). Measured; the gain depends on the choice.
 - The highlight costs +0.014 ms (lane F's A/B, two pairs).
+
+## Checkpoint 2's gates (lane D)
+
+- Passed at 5541a8575: the Android build (its import check included); `tools/scorecard/identity.py --repeat` (6 scenarios bit-identical, twice); `tools/test_render_stream.py`.
+- **A b30 demo's playback parts from its recording at tick 1160 ("hud unit interface")**: lt2 on, off and the old pass alike, and master too, so not lt2's. The demo ends at 1186, when goat-rig quits the recording run; perhaps the HUD's state at the quit. Check, or say so in `docs/demos.md`.
+- AGENTS.md lists `tools/test_render_replay.py`, which does not exist.
+- omarchy's python3 has no pytest.
