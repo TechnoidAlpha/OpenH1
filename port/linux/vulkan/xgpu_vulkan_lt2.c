@@ -84,6 +84,9 @@ static struct
 	unsigned long frames;
 	/* lane V made and bound the fog grid this frame */
 	int volume;
+	/* the slots a dispatch wrote whose image is no storage image, said
+	once each */
+	uint32_t said_unwritable[(LT2_IMAGES + 31) / 32];
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -271,7 +274,7 @@ static int lt2_make(void)
 	/* (the stand-ins: 1x1, zeros, sampled and storage) */
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = description.height = 1;
 	description.depth_or_layers = description.levels = 1;
 	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
@@ -384,7 +387,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;
@@ -710,15 +713,30 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	int buffer_slot, uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count)
 {
 	struct lt2_internal *internal = frame->internal;
-	int k = lt2_kernel_index(kernel, 1);
+	int k = lt2_kernel_index(kernel, 1), w;
 	VkDescriptorSet sets[2];
 	VkCommandBuffer commands;
 	uint32_t dynamic;
 
-	(void)written;
-	(void)written_count;
 	if (k < 0 || !internal || own_bytes > LT2_OWN_BYTES)
 		return 0;
+	/* (a slot it writes whose image is no storage image: its writes go to
+	the stand-in, lost; said once a slot, as an AMD GPU's black world was
+	not: its images made without storage, xgpu_vulkan.h's
+	XGPU_VULKAN_USAGE_COMPUTE) */
+	for (w = 0; written && w < written_count; w++)
+	{
+		int slot = written[w];
+
+		if (slot >= 0 && slot < LT2_IMAGES && internal->images[slot] &&
+			!xgpu_vulkan_image_storage(internal->images[slot]) &&
+			!(lt2.said_unwritable[slot / 32] & (1u << (slot % 32))))
+		{
+			lt2.said_unwritable[slot / 32] |= 1u << (slot % 32);
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: %s writes slot %d, whose image is no storage image: its writes lost",
+				kernel, slot);
+		}
+	}
 	sets[0] = lt2_set(frame);
 	sets[1] = xgpu_vulkan_rt_hit_set();
 	if (!sets[0] || !sets[1])

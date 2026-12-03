@@ -5462,6 +5462,7 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 
 static void resolve_light_prepare(const struct xgpu_vulkan_image *multisampled);
 static int resolve_in_light(struct xgpu_vulkan_image *multisampled);
+static int format_has(VkFormat format, int buffer, VkFormatFeatureFlags features);
 
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
 {
@@ -5521,6 +5522,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	/* (or by a raygen kernel: xgpu_vulkan_trace) */
 	if ((description->usage & XGPU_VULKAN_USAGE_STORAGE) && vk.capabilities.ray_reorder)
+		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	/* (or by compute kernels, on every device: lt2's. Not by
+	XGPU_VULKAN_USAGE_STORAGE alone, which asks for it only where the device
+	has raygen kernels: an AMD GPU's lt2 images were made without it, every
+	write of lt2's then into the stand-ins, the world drawn black) */
+	if ((description->usage & XGPU_VULKAN_USAGE_COMPUTE) && format_has(info.format, 0,
+		VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	/* (with discards, where the device has lazily allocated memory: a
 	multisampled target is an attachment alone, transient) */

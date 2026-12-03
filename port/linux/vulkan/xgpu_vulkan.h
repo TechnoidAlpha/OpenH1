@@ -389,6 +389,9 @@ enum
 	/* written as a storage image by a ray-tracing pipeline's raygen shader
 	(xgpu_vulkan_trace), where the device has them (ray_reorder) */
 	XGPU_VULKAN_USAGE_STORAGE = 16,
+	/* written as a storage image by compute kernels (lt2's, every device's:
+	xgpu_vulkan_lt2_image), whatever the device's raygen kernels */
+	XGPU_VULKAN_USAGE_COMPUTE = 32,
 };
 
 struct xgpu_vulkan_image_description
