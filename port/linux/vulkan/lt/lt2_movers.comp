@@ -337,5 +337,19 @@ void main()
     // block's count past the most)
     if (pass.lane[LT2_LANE_MOVERS].z == 10u && kind == LT2_VIS_KIND_STRUCTURE)
         result.a = lt2_proxy_count(BLOCK_COUNT_WORD) > 64u ? 0.1 : count == 0u ? 1.0 : tile_count == 0u ? 0.65 : 0.35;
+    // (=11: at the structure, the distance to the nearest shape's centre over 8 world units; =12: the kinds' sum over
+    // 64, the shapes read)
+    if ((pass.lane[LT2_LANE_MOVERS].z == 11u || pass.lane[LT2_LANE_MOVERS].z == 12u) && kind == LT2_VIS_KIND_STRUCTURE)
+    {
+        float nearest = 1.0e9, kinds = 0.0;
+        for (uint k_item = 0u; k_item < count; k_item++)
+        {
+            Lt2Shape shape;
+            kinds += lt2_proxy_row(k_item, 0u).w;
+            if (lt2_shape(k_item, shape))
+                nearest = min(nearest, length(shape.centre - p));
+        }
+        result.a = pass.lane[LT2_LANE_MOVERS].z == 11u ? clamp(nearest / 8.0, 0.0, 1.0) : clamp(kinds / 64.0, 0.0, 1.0);
+    }
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
