@@ -160,5 +160,7 @@ void main()
     // (lane F's suns at the output's resolution, where on: their light at this pixel, not upsampled)
     if (own.sizes.z == 1 && g_right == 0)
         light.rgb += lt2_fetch(LT2_IMAGE_OWN_DIRECT, pixel).rgb;
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], target, vec4(light.rgb, 1.0));
+    // (the left half's alpha the lights' highlight, upsampled with the light (lt2_final's, the compose's); the right
+    // half's 1, the share Halo's own reflections read as the traced one's)
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], target, vec4(light.rgb, g_right == 0 ? max(light.a, 0.0) : 1.0));
 }
