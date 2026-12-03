@@ -63,7 +63,9 @@ static void volume_settings(void)
 {
 	const char *lit = getenv("HALO_LT2_VOLUME_LIT"), *g = getenv("HALO_LT2_VOLUME_G");
 
-	if (volume.read)
+	static unsigned seen;
+
+	if (!xgpu_vulkan_lt2_settings_fresh(&seen))
 		return;
 	volume.read = 1;
 	volume.lit = !(lit && lit[0] == '0');

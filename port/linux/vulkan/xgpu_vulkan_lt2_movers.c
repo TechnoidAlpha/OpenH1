@@ -100,6 +100,7 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 	uint32_t *row = frame->common->lane[LT2_LANE_MOVERS];
 	const struct xgpu_vulkan_image *had = movers.probes;
 	int ready;
+	static unsigned debug_seen;
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
 	movers.live = 0;
@@ -147,7 +148,7 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the bake whole: the probe grid read and filled (generation %u)",
 			movers.grid.generation);
 	movers.said_live = movers.live;
-	if (!movers.debug_read)
+	if (xgpu_vulkan_lt2_settings_fresh(&debug_seen))
 	{
 		const char *given = getenv("HALO_LT2_MOVERS_DEBUG");
 

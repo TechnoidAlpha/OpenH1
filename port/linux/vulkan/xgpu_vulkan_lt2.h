@@ -81,6 +81,13 @@ enum
 	LT2_VIEW_VOLUME    /* the lit air: the fog's in-scattered light at the pixel, its coverage (1 - transmittance) added as grey */
 };
 int xgpu_vulkan_lt2_view(void);
+/* whether the HALO_LT2_* settings may have changed since *seen: 1 at the
+first call and after each change of them (the light pass's settings
+generation, xgpu_vulkan_lt.h's xgpu_vulkan_lt_settings_generation: the
+replay's rt_set, debug.agent_link's "set"), *seen then the current one. A
+setting read once is read again where this says so. HALO_LT2 itself is read
+once (lt2 on or off needs a restart) */
+int xgpu_vulkan_lt2_settings_fresh(unsigned *seen);
 
 /* ---------- lt2's light as its readers read it (frame lane, lane B: lt/lt2_light_read.glsl)
 
@@ -313,6 +320,9 @@ HALO_LT_SHADER_DIR's .spv, as the old pass's kernels) */
 files are the caller's to read): what lane C's bake keys its disk cache by */
 int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, size_t *count);
 VkShaderModule xgpu_vulkan_lt2_kernel(const char *source);
+/* ... the build's own, whatever HALO_LT_SHADER_DIR or a reload names (the
+one kept where a file's will not make a pipeline) */
+VkShaderModule xgpu_vulkan_lt2_kernel_built_in(const char *source);
 /* an image or buffer in its slot for the dispatches from now on (until
 the frame's end, or another in the slot) */
 void xgpu_vulkan_lt2_set_image(struct xgpu_vulkan_lt2_frame *frame, int slot, struct xgpu_vulkan_image *image);

@@ -65,6 +65,7 @@ its swapchain.
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_dev.h"
 #include "xgpu_vulkan_lt_indirect.h"
 #include "xgpu_vulkan_denoise.h" /* (xgpu_vulkan_lt_kernel: the material pass) */
 #include "xgpu_vulkan_post.h"
@@ -8368,6 +8369,13 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	stream.uniforms_dirty = 1;
 }
 
+/* debug.agent_link's commands (xgpu_vulkan_dev.c) */
+static void stream_dev_command(void *context, const char *text, uint32_t bytes)
+{
+	(void)context;
+	xgpu_vulkan_dev_command(text, bytes);
+}
+
 /* lt2's materials' names (xgpu_vulkan_lt2_materials.c) */
 static void stream_lt_material_names(void *context, const struct xgpu_stream_lt_material_names *record)
 {
@@ -8737,6 +8745,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.loading_art = xgpu_vulkan_loading_art;
 		backend.loading_art_source = xgpu_vulkan_loading_art_source;
 		backend.loading_scene = xgpu_vulkan_loading_scene;
+		backend.dev_command = stream_dev_command;
 		backend.loading_progress = xgpu_vulkan_loading_progress;
 		backend.loading_mode = xgpu_vulkan_loading_mode;
 		backend.loading_caption = xgpu_vulkan_loading_caption;

@@ -50,6 +50,8 @@ light-transport pass's light list), which a host of 27 would refuse so. 29:
 COLOR_FILTER, which a host of 28 would not know */
 #define XGPU_STREAM_VERSION 29
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
+/* the longest DEV_COMMAND's text */
+#define XGPU_STREAM_DEV_COMMAND_MOST 4096u
 /* and the picture at its own size after it, where there is one (loading_art.h's LOADING_ART_SOURCE_BYTES) */
 #define XGPU_STREAM_LOADING_ART_SOURCE_BYTES (1600u * 1200u * 4u)
 
@@ -402,6 +404,11 @@ enum
 	material's shader's tag path, as the material is made
 	(xgpu_backend_lt_material_names) */
 	XGPU_STREAM_LT_MATERIAL_NAMES,
+	/* debug.agent_link's commands to the host's renderer, a developer's
+	(port/linux/src/agent_link.c; xgpu_backend_dev_command): value the
+	text's byte count, followed by the text ("set NAME=value -NAME ...",
+	"reload <folder>"); sent only with the link on */
+	XGPU_STREAM_DEV_COMMAND,
 	XGPU_STREAM_RECORD_TYPES,
 };
 

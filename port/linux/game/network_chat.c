@@ -3085,6 +3085,19 @@ void network_chat_agent_message(
 		terminal_printf(global_real_argb_white, "Claude: %s  (%s)", ascii, keys);
 }
 
+/* the agent link's note to the player (a command applied, an A/B choice
+shown): a line of the chat's notices */
+void network_chat_agent_note(
+	char const *text)
+{
+	char ascii[CHAT_AGENT_PARTS * CHAT_TEXT_SIZE + 8];
+
+	chat_agent_unstick();
+	chat_agent_ascii(ascii, text, (short)sizeof(ascii));
+	chat_agent_lines(ascii, NULL, _chat_color_notice, 2);
+	chat_agent_unstick();
+}
+
 void network_chat_agent_answered(
 	char const *text)
 {

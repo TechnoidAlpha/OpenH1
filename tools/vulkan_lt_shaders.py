@@ -277,6 +277,10 @@ def main() -> int:
     parser.add_argument("--glslang", help="the glslangValidator to compile with (default: GLSLANG_VALIDATOR, the "
                         "build's pinned one, the PATH's)")
     parser.add_argument("--check", action="store_true", help="only compile every kernel: fail on an error")
+    parser.add_argument("--spv", type=Path, metavar="FOLDER",
+                        help="instead write each kernel's SPIR-V as FOLDER/<its name>.spv, the files a reload reads "
+                             "(HALO_LT_SHADER_DIR, the replay's rt_reload, debug.agent_link's reload: the plain "
+                             "forms, not the RADV ones, which read the same names)")
     parser.add_argument("--missing", action="store_true",
                         help="(the build's rule when configure.py had no glslangValidator) say so and fail")
     args = parser.parse_args()
@@ -294,6 +298,18 @@ def main() -> int:
     if not shutil.which(glslang):
         print(f"tools/vulkan_lt_shaders.py: {glslang} not found", file=sys.stderr)
         return 1
+    if args.spv:
+        args.spv.mkdir(parents=True, exist_ok=True)
+        kernels = KERNELS + LT2_KERNELS
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+                made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), kernels))
+        except subprocess.CalledProcessError:
+            return 1
+        for (_, source, defines), words in zip(kernels, made):
+            (args.spv / f"{kernel_name(source, defines)}.spv").write_bytes(words)
+        print(f"{len(kernels)} kernels' SPIR-V in {args.spv}")
+        return 0
     try:
         made = text(glslang, validate=args.check)
     except subprocess.CalledProcessError:

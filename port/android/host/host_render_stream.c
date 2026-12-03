@@ -263,6 +263,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_LOADING_OWNED] = sizeof(struct xgpu_stream_reply_record),
 	[XGPU_STREAM_LOADING_ART] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_SCENE] = sizeof(struct xgpu_stream_value),
+	[XGPU_STREAM_DEV_COMMAND] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_PROGRESS] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_MODE] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_CAPTION] = sizeof(struct xgpu_stream_value),
@@ -699,6 +700,11 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			return XGPU_STREAM_ERROR_RECORD;
 		host_loading_scene_dump(start + sizeof(*value), value->value);
 		CALL(loading_scene, start + sizeof(*value), value->value);
+		break;
+	case XGPU_STREAM_DEV_COMMAND:
+		if (value->value > size - sizeof(*value) || value->value > XGPU_STREAM_DEV_COMMAND_MOST)
+			return XGPU_STREAM_ERROR_RECORD;
+		CALL(dev_command, (const char *)(start + sizeof(*value)), value->value);
 		break;
 	case XGPU_STREAM_LOADING_PROGRESS:
 	{

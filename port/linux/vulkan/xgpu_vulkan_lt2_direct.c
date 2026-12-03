@@ -106,13 +106,16 @@ void xgpu_vulkan_lt2_direct_suns_full_set(int on)
 
 void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
-	if (lt2_direct.suns_full < 0)
+	static unsigned seen;
+	int fresh = xgpu_vulkan_lt2_settings_fresh(&seen);
+
+	if (lt2_direct.suns_full < 0 || fresh)
 	{
 		const char *given = getenv("HALO_LT2_SUNS_FULL");
 
 		lt2_direct.suns_full = given && atoi(given) > 0;
 	}
-	if (lt2_direct.debug < 0)
+	if (lt2_direct.debug < 0 || fresh)
 	{
 		const char *given = getenv("HALO_LT2_DIRECT_DEBUG");
 

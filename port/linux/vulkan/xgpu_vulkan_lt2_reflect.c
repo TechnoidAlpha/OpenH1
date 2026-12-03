@@ -84,7 +84,9 @@ static struct
 
 static float lt2_reflect_least(void)
 {
-	if (!reflect.read)
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
 		const char *given = getenv("HALO_LT2_REFLECT_LEAST");
 		const char *debug = getenv("HALO_LT2_REFLECT_DEBUG");
@@ -452,15 +454,15 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
 {
-	static int read, given;
+	static int given;
+	static unsigned seen;
 	uint32_t block;
 	struct xgpu_vulkan_image *light;
 
-	if (!read)
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
 		const char *value = getenv("HALO_LT2_WATER_BLOCK");
 
-		read = 1;
 		given = value ? atoi(value) : 0;
 		if (given < 0 || given > 16)
 			given = 0;
