@@ -184,6 +184,10 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return NULL;
 	size = xgpu_vulkan_image_description(layer);
+	/* (made again at another size: never one the occlusion sets still name) */
+	if (reflect.glass_light && (xgpu_vulkan_image_description(reflect.glass_light)->width != size->width ||
+		xgpu_vulkan_image_description(reflect.glass_light)->height != size->height))
+		xgpu_vulkan_lt_glass_set(NULL);
 	reflect.glass_light = xgpu_vulkan_lt2_image(reflect.glass_light, XGPU_VULKAN_FORMAT_RGBA16F, size->width,
 		size->height);
 	if (!reflect.glass_light)
