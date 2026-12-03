@@ -190,25 +190,43 @@ bool lt2_bake_frozen(uint triangle, vec2 bary, out vec3 e)
     return true;
 }
 
+// the dominant direction's cosine below which a texel's lamps are taken as spread, not one light (about 87 degrees: past
+// it the light's own cosine at n is under a twentieth of its strength, less than the normal's own change across a
+// lattice cell, so its direction there is not the bake's to know)
+#define LT2_STILL_GRAZING 0.05
+
 // the still light at a receiver of interpolated normal n (the one the texels were lit for) and shaded (bump-mapped)
-// normal shaded, E / pi: the lamps' by their dominant direction (E dot(shaded, D) / dot(n, D): exact at n, and for one
-// lamp at every normal; lt/store.glsl's store_direct), the gather's by its first moment (the radiance's SH L1 fit,
-// e (s.n) + 8/3 m_t.s; lt/store.glsl's store_indirect). lamps: the lamps' part alone
-vec3 lt2_still_shade(Lt2Still s, vec3 n, vec3 shaded, out vec3 lamps)
+// normal shaded, E / pi, into e; lamps: the lamps' part alone; false where it is not a finite light (then e, lamps 0).
+// The lamps' by their dominant direction D (unit), as far as they are one light: their samples' luminance-weighted
+// directions' sum over their luminance, k = |D| / lum in [0, 1] (1 one light, 0 light from all about), is that share.
+// One light's irradiance at the shaded normal is E dot(shaded, D) / dot(n, D) (exact at n, and for one lamp at every
+// normal; lt/store.glsl's store_direct): at most E / dot(n, D), the light's own strength, its cosine at n floored at
+// LT2_STILL_GRAZING; the spread rest's is a hemisphere's about n seen by the tilted normal, E (1 + dot(shaded, n)) / 2.
+// The gather's by its first moment (the radiance's SH L1 fit, e (s.n) + 8/3 m_t.s; lt/store.glsl's store_indirect),
+// the moment at most the gather's luminance (each sample's luminance times a unit direction: the smoothing's gather,
+// its neighbours', may be less than the texel's own moment's)
+bool lt2_still_shaded(Lt2Still s, vec3 n, vec3 shaded, out vec3 e, out vec3 lamps)
 {
-    float facing = dot(n, s.direction);
-    lamps = facing > 0.0 ? s.lamps * (max(dot(shaded, s.direction), 0.0) / facing) : s.lamps;
+    float lamps_lum = dot(s.lamps, vec3(0.2126, 0.7152, 0.0722)), d = length(s.direction);
+    float one = lamps_lum > 0.0 ? clamp(d / lamps_lum, 0.0, 1.0) : 0.0;
+    vec3 toward = d > 0.0 ? s.direction / d : n;
+    float facing = dot(n, toward);
+    float directed = facing > 0.0 ? max(dot(shaded, toward), 0.0) / max(facing, LT2_STILL_GRAZING) : 1.0;
+    float spread = 0.5 * (1.0 + clamp(dot(shaded, n), -1.0, 1.0));
+    lamps = s.lamps * (one * directed + (1.0 - one) * spread);
     float lum = dot(s.gather, vec3(0.2126, 0.7152, 0.0722));
     vec3 across = s.moment - dot(s.moment, n) * n;
+    float reach = length(across);
+    across = reach > lum ? across * (lum / reach) : across;
     vec3 gather = lum > 0.0 ? s.gather * max(dot(shaded, n) + (8.0 / 3.0) * dot(shaded, across) / lum, 0.0) :
         vec3(0.0);
-    vec3 e = lamps + gather;
-    if (any(isnan(e)) || any(isinf(e)))
+    e = lamps + gather;
+    if (any(isnan(e)) || any(isinf(e)) || any(isnan(lamps)) || any(isinf(lamps)))
     {
-        lamps = vec3(0.0);
-        return vec3(0.0);
+        e = lamps = vec3(0.0);
+        return false;
     }
-    return e;
+    return true;
 }
 
 // the suns' direct light at a receiver of geometric normal n and shaded normal shaded from the visibilities seen (lane
@@ -255,8 +273,7 @@ bool lt2_still_at(uint mesh, uint triangle, vec3 bary, vec3 n, vec3 s, out vec3 
     if (!lt2_still_ready(mesh) || !lt2_bake_read(triangle, bary.yz, false, still))
         return false;
     vec3 lamps;
-    e = lt2_still_shade(still, n, s, lamps);
-    return true;
+    return lt2_still_shaded(still, n, s, e, lamps);
 }
 
 // the same with the suns' direct light added from the baked visibilities (shadowed by the still world alone, at the
@@ -268,7 +285,14 @@ bool lt2_still_whole_at(uint mesh, uint triangle, vec3 bary, vec3 n, vec3 s, out
     if (!lt2_still_ready(mesh) || !lt2_bake_read(triangle, bary.yz, false, still))
         return false;
     vec3 lamps;
-    e = lt2_still_shade(still, n, s, lamps) + lt2_still_sun_light(still.seen, n, s);
+    if (!lt2_still_shaded(still, n, s, e, lamps))
+        return false;
+    e += lt2_still_sun_light(still.seen, n, s);
+    if (any(isnan(e)) || any(isinf(e)))
+    {
+        e = vec3(0.0);
+        return false;
+    }
     return true;
 }
 

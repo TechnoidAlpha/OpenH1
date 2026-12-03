@@ -56,12 +56,15 @@ void main()
                 shaded = normalize(shaded);
             else
                 shaded = n;
-            vec3 lamps;
-            vec3 e = lt2_still_shade(s, n, shaded, lamps);
-            float total = dot(e, vec3(0.2126, 0.7152, 0.0722)), lit = dot(lamps, vec3(0.2126, 0.7152, 0.0722));
-            still = vec4(e, 1.0);
-            if (dot(s.direction, s.direction) > 0.0 && total > 0.0)
-                direction = vec4(normalize(s.direction), clamp(lit / total, 0.0, 1.0));
+            // (a light that is not finite: none, a 0, the final pass's other light there, never a black pixel)
+            vec3 lamps, e;
+            if (lt2_still_shaded(s, n, shaded, e, lamps))
+            {
+                float total = dot(e, vec3(0.2126, 0.7152, 0.0722)), lit = dot(lamps, vec3(0.2126, 0.7152, 0.0722));
+                still = vec4(e, 1.0);
+                if (dot(s.direction, s.direction) > 0.0 && total > 0.0)
+                    direction = vec4(normalize(s.direction), clamp(lit / total, 0.0, 1.0));
+            }
         }
     }
     imageStore(lt2_float_out[LT2_IMAGE_STILL], pixel, still);
