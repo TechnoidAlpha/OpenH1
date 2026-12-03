@@ -5,7 +5,7 @@
 // surface sends back; its right half, where it is wide, the reflections' radiance) times the surface's own material,
 // plus the light the surface gives of itself:
 //   linear = diffuse * diffuse_albedo + reflected * specular_albedo + emission
-// (with lt2, + highlight * specular_pass_albedo: the lights' highlight at classic's specular pass's own albedo)
+// (with lt2, + highlight * specular_pass_albedo: the lights' highlight, rgb, at classic's specular pass's own albedo)
 // then seen through the fog (lt/fog.glsl: the medium Halo's fog data describes, lit by the pass's light): the
 // transmittance T from the eye to the pixel's point, exact at its point, and the light the medium scatters toward the
 // eye in front of it, S (the light grid's fog layout, xgpu_vulkan_lt_indirect.c's indirect_grid, read at the pixel's place and view
@@ -32,6 +32,7 @@
 
 #include "camera.glsl"
 #include "fog.glsl"
+#include "lt2_highlight.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -169,14 +170,14 @@ void main()
         discard;
     vec4 diffuse_light = texelFetch(light, pixel, 0);
     vec3 linear = max(diffuse_light.rgb + decal.rgb, vec3(0.0)) * albedo.rgb + texelFetch(emission, pixel, 0).rgb;
-    // (lt2, sizes.y 1: the lights' highlight, the light image's left half's alpha (lt2_final: the radiance per unit of
-    // the specular pass's albedo, no hue, as classic's specular pass takes a light's brightness alone), times that
-    // albedo: classic's dynamic-light and sun specular, at its own albedo, not the reflection's)
+    // (lt2, sizes.y 1: the lights' highlight, the light image's left half's alpha (lt2_final: rgb radiance per unit of
+    // the specular pass's albedo in the light's own hue, packed: lt/lt2_highlight.glsl), times that albedo: classic's
+    // dynamic-light and sun specular, at its own albedo, not the reflection's)
     if (pass.sizes.y == 1)
     {
         vec4 specular_pass = texelFetch(specular_pass_albedo, pixel, 0);
         if (specular_pass.a < 0.0)
-            linear += max(diffuse_light.a, 0.0) * max(specular_pass.rgb, vec3(0.0));
+            linear += lt2_highlight_unpack(diffuse_light.a) * max(specular_pass.rgb, vec3(0.0));
     }
     // (wide: twice the window's width, the reflections' radiance in its right half)
     int half_width = textureSize(diffuse_albedo, 0).x;

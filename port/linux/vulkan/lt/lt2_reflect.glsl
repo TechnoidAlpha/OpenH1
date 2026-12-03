@@ -16,7 +16,8 @@
 // Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
 // LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky).
 // The reflect image (LT2_IMAGE_REFLECT): rgb the reflected radiance, a 0 not traced, else 1 plus the narrow suns'
-// highlight at the pixel per unit of the specular pass's albedo (lt2_final takes it to the light's left half's alpha).
+// highlight at the pixel per unit of the specular pass's albedo, its luminance (lt2_final takes it times the suns' hue,
+// lt2_reflect_sun_hue, to the light's left half's alpha: lt/lt2_highlight.glsl).
 //
 // A reflection's ray and the light its hit sends back, with no history, cache or second bounce:
 // - its hit's material: lt/material.glsl's evaluation (an environment or a model shader, at the ray cone's
@@ -593,6 +594,26 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     lt2_reflect_seen[2] = albedo;
     vec3 radiance = (emission + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+}
+
+// the narrow suns' hue for their highlight (the reflect image's alpha past 1 is their luminance's: lt2_final takes it
+// times this): the brightest narrow sun's colour over its luminance; white none
+vec3 lt2_reflect_sun_hue()
+{
+    vec3 hue = vec3(1.0);
+    float most = 0.0;
+    int suns = min(lt2_sun_count(), LT2_SUNS_MOST);
+    for (int k = 0; k < suns; k++)
+    {
+        Lt2Light sun = lt2_sun(k);
+        float luminance = lt2_luminance(sun.colour.rgb);
+        if (2.0 * sun.extent.x < LT2_SUN_SHINE_WIDEST && luminance > most)
+        {
+            most = luminance;
+            hue = sun.colour.rgb / luminance;
+        }
+    }
+    return hue;
 }
 
 // ---------- a pixel's reflection lobe

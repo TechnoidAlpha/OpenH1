@@ -75,9 +75,9 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
 
     // (the narrow suns' shine at the pixel, by their visibility here (the direct image's a), at the lobe above: classic's
     // sun highlight is its specular lightmap pass's, by the specular colours and brightness, not the reflection's: so
-    // apart from the reflected light, as radiance per unit of the specular pass's albedo with no hue (classic's
-    // specular passes take a light's brightness alone), which the compose multiplies by that albedo (lt/compose.frag;
-    // the reflect image's alpha past 1, lt2_final's). None where the compose finds no specular pass)
+    // apart from the reflected light, as radiance per unit of the specular pass's albedo, its luminance here (the
+    // reflect image's alpha past 1) and the suns' hue put back by lt2_final (lt2_reflect_sun_hue), which the compose
+    // multiplies by that albedo (lt/compose.frag). None where the compose finds no specular pass)
     shine = 0.0;
     if ((flags & LT2_REFLECT_SHINE) != 0u)
     {

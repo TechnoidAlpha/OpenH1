@@ -10,8 +10,8 @@
 //                                      (movers' a) + direct
 //   else:                              direct
 // The right half: the reflection. The left half's alpha: the lights' highlight, lane F's changing lights'
-// (LT2_IMAGE_SHINE) and lane H's narrow suns' (the reflect image's alpha past 1), radiance per unit of the specular
-// pass's albedo, with no hue (classic's specular passes take a light's brightness alone), which the compose multiplies
+// (LT2_IMAGE_SHINE) and lane H's narrow suns' (the reflect image's alpha past 1, by their hue), rgb radiance per unit
+// of the specular pass's albedo in the light's own hue, packed (lt/lt2_highlight.glsl), which the compose multiplies
 // by that albedo, the material pass's (lt/material_draw.frag's, in the models' fog's place at an environment pixel);
 // any specular pass's, with or without a reflection. 0 in the lanes' views.
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
@@ -20,6 +20,7 @@
 // (x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none)
 #define LT2_OWN vec4 preview;
 #include "lt2_common.glsl"
+#include "lt2_highlight.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_volume_read.glsl"
 
@@ -49,13 +50,13 @@ void main()
     else if (object)
         diffuse += movers.rgb * movers.a;
     vec3 shine = reflected.a > 0.0 ? reflected.rgb * (own.preview.x > 0.0 ? own.preview.x : 1.0) : vec3(0.0);
-    // (the lights' highlight, apart from the reflected light: lane F's changing lights' (LT2_IMAGE_SHINE) and lane H's
-    // narrow suns' (the reflect image's alpha past 1), each radiance per unit of the specular pass's albedo, with no hue
-    // (classic's specular passes take a light's brightness alone), in the left half's alpha, which the compose
-    // multiplies by that albedo (lt/compose.frag, lt/material_draw.frag's), not by the reflection's: the reflection's
-    // tint left the door panels' highlight orange and dim where classic's is white)
-    float highlight = dot(max(lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) +
-        (reflected.a > 1.0 ? reflected.a - 1.0 : 0.0);
+    // (the lights' highlight, apart from the reflected light: lane F's changing lights' (LT2_IMAGE_SHINE, rgb, the
+    // light's own hue) and lane H's narrow suns' (the reflect image's alpha past 1, their luminance, times their hue),
+    // each radiance per unit of the specular pass's albedo, packed in the left half's alpha (lt/lt2_highlight.glsl),
+    // which the compose multiplies by that albedo (lt/compose.frag, lt/material_draw.frag's), not by the reflection's:
+    // the reflection's tint left the door panels' highlight orange and dim where classic's is white)
+    vec3 highlight = max(lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb, vec3(0.0)) +
+        (reflected.a > 1.0 ? (reflected.a - 1.0) * lt2_reflect_sun_hue() : vec3(0.0));
     switch (pass.size.z)
     {
     case LT2_VIEW_VIS:
@@ -88,7 +89,7 @@ void main()
     }
     diffuse = max(diffuse, vec3(0.0));
     if (pass.size.z != LT2_VIEW_NONE)
-        highlight = 0.0;
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, max(highlight, 0.0)));
+        highlight = vec3(0.0);
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, lt2_highlight_pack(max(highlight, vec3(0.0)))));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)), 1.0));
 }
