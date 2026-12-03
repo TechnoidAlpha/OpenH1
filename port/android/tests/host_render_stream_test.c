@@ -952,6 +952,20 @@ static void test_dynamic_lights_halos(void *context, const struct xgpu_stream_dy
 		checksum(record->halos, (size_t)record->count * 32), checksum(record->camera_right, 43 * 4));
 }
 
+static void test_lt_effects(void *context, const struct xgpu_stream_lt_effects *record)
+{
+	(void)context;
+	text_printf(&actual, "lt effects %u %08x %.1f %.1f %.1f\n", record->count,
+		checksum(host_pointer(record->data), record->size), record->eye[0], record->eye[1], record->eye[2]);
+}
+
+static void test_lt_material_names(void *context, const struct xgpu_stream_lt_material_names *record)
+{
+	(void)context;
+	text_printf(&actual, "lt material names %u %08x\n", record->count,
+		record->size ? checksum(host_pointer(record->data), record->size) : 0u);
+}
+
 static int test_vr_supported(void *context)
 {
 	(void)context;
@@ -1016,6 +1030,8 @@ static const struct host_render_backend test_backend =
 	.dynamic_lights_upload = test_dynamic_lights_upload,
 	.dynamic_lights_change = test_dynamic_lights_change,
 	.dynamic_lights_halos = test_dynamic_lights_halos,
+	.lt_effects = test_lt_effects,
+	.lt_material_names = test_lt_material_names,
 	.vr_supported = test_vr_supported,
 	.vr_initialize = test_vr_initialize,
 	.vr_pass = test_vr_pass,
@@ -1733,8 +1749,25 @@ static void test_round_trip(void)
 		}
 		if (frame == 6)
 		{
+			struct xgpu_lt_effect *quads = calloc(70, sizeof(*quads));
+			struct xgpu_lt_material_name *names = calloc(70, sizeof(*names));
+			float eye[3] = { 1.5f, -2.0f, 3.0f };
+
 			xgpu_backend_flush();
 			text_printf(&expected, "flush\n");
+			/* (lt2's records: effects' quads, the materials' names, more than
+			a record holds in two, and the names' forgetting) */
+			random_bytes(quads, 70 * sizeof(*quads));
+			xgpu_backend_lt_effects(quads, 70, eye);
+			text_printf(&expected, "lt effects 70 %08x 1.5 -2.0 3.0\n", checksum(quads, 70 * sizeof(*quads)));
+			random_bytes(names, 70 * sizeof(*names));
+			xgpu_backend_lt_material_names(names, 70);
+			text_printf(&expected, "lt material names 64 %08x\n", checksum(names, 64 * sizeof(*names)));
+			text_printf(&expected, "lt material names 6 %08x\n", checksum(names + 64, 6 * sizeof(*names)));
+			xgpu_backend_lt_material_names(NULL, 0);
+			text_printf(&expected, "lt material names 0 00000000\n");
+			free(quads);
+			free(names);
 		}
 		if (frame == 7)
 		{

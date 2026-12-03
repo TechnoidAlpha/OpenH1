@@ -663,6 +663,21 @@ void world_rt_source_material_of_shader(long shader, struct world_rt_source_mate
 }
 
 /* (each evaluation's textures' slots in the stream before it) */
+/* (lt2's materials' names: lt2_material_names.c, not under test) */
+void lt2_material_names_forget(void)
+{
+}
+
+void lt2_material_named(long index, long shader_index)
+{
+	(void)index;
+	(void)shader_index;
+}
+
+void lt2_material_names_send(void)
+{
+}
+
 void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
 {
 	unsigned long index;

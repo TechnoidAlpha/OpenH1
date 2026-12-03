@@ -139,6 +139,8 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 #include "material.glsl"
 #include "lt2_reflect_scale.glsl"
+// (lane I's material table: a shader's curated roughness and reflection scale over the derived ones)
+#include "lt2_material.glsl"
 
 // ---------- the changing lights' highlight's albedo (the frame lane's: lt2_final.comp, LT2_IMAGE_SHINE)
 //
@@ -587,8 +589,9 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
 // classic's Phong exponent (8, 32 extra shiny) as GGX's (phong_alpha), widened by its bump map's variance within the
 // pixel (the guides' low byte, Toksvig's; none where the bump map is the specular mask); with a reflection alone, its
 // cube map's mirror lookup widened by that variance alone; a model's a mirror where it reflects (model_roughness); a
-// surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight)
-float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
+// surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight.) The material table's
+// roughness for the material's shader in its place where it sets one (lt2_reflect_roughness, below)
+float lt2_reflect_roughness_derived(ivec2 pixel, Lt2Vis v)
 {
     uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
     uint byte = (guide.z >> 16) & 255u;
@@ -612,6 +615,14 @@ float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
     if ((bits & EVAL_REFLECTION) != 0u)
         return roughness_of(0.0, variance);
     return 1.0;
+}
+
+float lt2_reflect_roughness(ivec2 pixel, Lt2Vis v)
+{
+    float derived = lt2_reflect_roughness_derived(pixel, v);
+    if (v.kind == LT2_VIS_KIND_NONE)
+        return derived;
+    return lt2_material_roughness(lt2_scale_material(v.mesh, v.triangle), derived);
 }
 
 // ---------- the lobe (lt/indirect.glsl's, copied)

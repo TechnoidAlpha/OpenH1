@@ -2,10 +2,14 @@
 //
 // lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): the direct image at the tiles that changing lights reach
 // (lt2_tiles.comp's lights' list, launched by its indirect dispatch: a work group a tile). Each pixel: the suns' rays,
-// then the tile's lights in the tile's order (the strongest at the tile first), one shadow ray each for the first
-// LT2_DIRECT_CAP that light the pixel; the rest one more ray, to one of them drawn by its unshadowed light at the
-// pixel (the pixel's own fixed number, the same every frame), its light the rest's whole unshadowed light by that
-// ray's visibility (one-sample MIS over the rest: exact where the rest are all seen or all blocked).
+// then the changing lights of its own cell's list (lane D's lt2_lights_at at its point: what a pixel gets depends on
+// where it is in the world, never on its tile, whose lights' union lit whole tiles in blocks before).
+// Which lights a pixel traces is a smooth weight of its own, not a rank: t = smoothstep over a light's unshadowed light
+// as a share of the pixel's strongest (LT2_DIRECT_TRACE_LOW to _HIGH), so a light's ray fades in and out with its
+// light, with no edge where it changes rank. A light traced (t above 0, at most LT2_DIRECT_TRACED_MOST a pixel) is
+// shadowed by its own ray in t's share; the rest of every light's light (1 - t) by the traced lights' mean visibility
+// at the pixel (each's light by its weight): deterministic, no number drawn, no noise. Exact where the traced lights
+// are all seen or all blocked; a weak light's shadow is its stronger neighbours'.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 tiles; uvec4 lists;
@@ -36,17 +40,26 @@ void main()
     vec3 shine = vec3(0.0);
     // (the suns, and the wide suns' highlight; with the suns at the output's resolution neither here)
     vec4 direct = lt2_suns_full() ? vec4(0.0, 0.0, 0.0, 1.0) : lt2_suns_shine(r, pixel, alpha, normal, v, shine);
-    uint record = lt2_tile_record(tile), lights = min(WORDS[record] & 0xffffu, LT2_TILE_MOST);
-    int traced = 0;
-    // (the rest: their unshadowed light's luminance and sum, and the one drawn)
-    float rest_total = 0.0, rest_w = 0.0;
-    vec3 rest_e = vec3(0.0), rest_to = vec3(0.0);
-    float rest_short = 0.0;
-    uint rest_row = 0u;
-    float u = float(pcg4d(uvec4(uvec2(pixel), 0x4c543246u, 0u)).x >> 8) * (1.0 / 16777216.0);
-    for (uint i = 0u; i < lights; i++)
+    // (pass 1: the strongest light's unshadowed light at the pixel, the traced share's measure)
+    uvec2 range = lt2_lights_at(r.p);
+    float strongest = 0.0;
+    for (uint i = range.x; i < range.x + range.y; i++)
     {
-        uint row = WORDS[record + 1u + i];
+        uint row = lt2_light_row(i);
+        vec3 to;
+        float short_by;
+        vec3 e = lt2_light_at(lt2_light_record(row), lt2_light_more(row), r, to, short_by);
+        float w = lt2_luminance(e);
+        if (w > strongest && !isinf(w))
+            strongest = w;
+    }
+    // (pass 2: each light's light and highlight, its traced share t by its own ray, the rest by the mean visibility)
+    vec3 traced_light = vec3(0.0), traced_weight = vec3(0.0), rest_light = vec3(0.0);
+    vec3 traced_shine = vec3(0.0), rest_shine = vec3(0.0);
+    int traced = 0;
+    for (uint i = range.x; strongest > 0.0 && i < range.x + range.y; i++)
+    {
+        uint row = lt2_light_row(i);
         Lt2Light light = lt2_light_record(row);
         Lt2LightMore more = lt2_light_more(row);
         vec3 to;
@@ -55,40 +68,27 @@ void main()
         float w = lt2_luminance(e);
         if (!(w > 0.0) || any(isinf(e)) || any(isnan(e)))
             continue;
-        if (traced < LT2_DIRECT_CAP)
+        float t = smoothstep(LT2_DIRECT_TRACE_LOW, LT2_DIRECT_TRACE_HIGH, w / strongest);
+        if (traced >= LT2_DIRECT_TRACED_MOST)
+            t = 0.0;
+        float lobe = alpha > 0.0 ? lt2_shine_lobe(normal, v, normalize(to - r.p), alpha) : 0.0;
+        if (t > 0.0)
         {
             vec3 seen = lt2_light_shadow(more, r, to, short_by);
-            direct.rgb += e * seen;
-            if (alpha > 0.0)
-                shine += e * seen * lt2_shine_lobe(normal, v, normalize(to - r.p), alpha);
             traced++;
-            continue;
+            traced_light += e * t * seen;
+            traced_weight += e * t;
+            traced_shine += e * (lobe * t) * seen;
         }
-        // (a stream's draw by one number: kept uniform for the next by stretching its part, so the draw is exactly
-        // by the lights' shares)
-        rest_total += w;
-        float share = w / rest_total;
-        if (u < share)
-        {
-            u = min(u / share, 0.99999994);
-            rest_e = e;
-            rest_w = w;
-            rest_to = to;
-            rest_short = short_by;
-            rest_row = row;
-        }
-        else
-            u = min((u - share) / (1.0 - share), 0.99999994);
+        rest_light += e * (1.0 - t);
+        rest_shine += e * (lobe * (1.0 - t));
     }
-    // (the rest's highlight by the same draw: e_k lobe_k V_k / P_k, P_k the draw's chance, its diffuse share)
-    if (rest_w > 0.0)
-    {
-        vec3 seen = rest_e * (rest_total / rest_w) *
-            lt2_light_shadow(lt2_light_more(rest_row), r, rest_to, rest_short);
-        direct.rgb += seen;
-        if (alpha > 0.0)
-            shine += seen * lt2_shine_lobe(normal, v, normalize(rest_to - r.p), alpha);
-    }
+    // (the traced lights' mean visibility, each channel's: their light seen over their light)
+    vec3 mean_seen = vec3(traced_weight.r > 0.0 ? traced_light.r / traced_weight.r : 1.0,
+        traced_weight.g > 0.0 ? traced_light.g / traced_weight.g : 1.0,
+        traced_weight.b > 0.0 ? traced_light.b / traced_weight.b : 1.0);
+    direct.rgb += traced_light + rest_light * mean_seen;
+    shine += traced_shine + rest_shine * mean_seen;
     // (the still lamps' highlight, toward their dominant direction)
     {
         vec3 lamps, d;
