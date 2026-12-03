@@ -1,0 +1,31 @@
+// LT2_VOLUME_TILES.COMP
+//
+// lt2, lane V (lt/lt2_volume.glsl): each column's tile's greatest view distance (along the view's axis) among its
+// pixels, the far where one has no surface (the sky), so that the cells behind every surface of the tile trace
+// nothing. A thread a column, 8 x 8 columns a group.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 range; vec4 mode;
+#include "lt2_common.glsl"
+#include "lt2_volume.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 column = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(column, ivec2(LT2_VOLUME_W, LT2_VOLUME_H))))
+        return;
+    vec2 size = vec2(pass.corners.zw - pass.corners.xy), cells = vec2(LT2_VOLUME_W, LT2_VOLUME_H);
+    ivec2 low = pass.corners.xy + ivec2(floor(vec2(column) * size / cells));
+    ivec2 high = min(pass.corners.xy + ivec2(floor(vec2(column + 1) * size / cells)), pass.corners.zw);
+    float far = 0.0;
+    for (int y = low.y; y < high.y; y++)
+        for (int x = low.x; x < high.x; x++)
+        {
+            float z;
+            vec3 p;
+            far = max(far, lt2_volume_pixel(ivec2(x, y), z, p) ? z : 1.0e30);
+        }
+    imageStore(lt2_float_out[LT2_VOLUME_TILES], column, vec4(far, 0.0, 0.0, 0.0));
+}
