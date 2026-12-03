@@ -151,6 +151,14 @@ void main()
     diffuse = max(diffuse, vec3(0.0));
     if (pass.size.z != LT2_VIEW_NONE && pass.size.z != LT2_VIEW_UPSAMPLE)
         highlight = vec3(0.0);
+    // (a structure's texel with no still light of its own once the bake is whole (its triangle's texels none it
+    // holds there, or the vis found no triangle at it): its light is not the surface's, near none; the right half's
+    // alpha 0 says so, and the readers take its surface's light about it instead (lt/lt2_light_read.glsl). 1 else)
+    uint inputs_w = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).w;
+    bool structure = v.kind == LT2_VIS_KIND_STRUCTURE || (v.kind == LT2_VIS_KIND_NONE && object && inputs_w == 0u);
+    bool own_light = !(structure && pass.lane[LT2_LANE_STILL].x != 0u && still.a <= 0.0) ||
+        (pass.size.z != LT2_VIEW_NONE && pass.size.z != LT2_VIEW_UPSAMPLE);
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, lt2_highlight_pack(max(highlight, vec3(0.0)))));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)), 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)),
+        own_light ? 1.0 : 0.0));
 }

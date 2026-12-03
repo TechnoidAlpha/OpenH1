@@ -26,6 +26,10 @@
 // The upsample's count of pixels with none of their surface near (lt2_scale_up's frame buffer word) is not kept: a
 // reader is a draw's fragment, with no buffer to count into.
 //
+// A texel whose light is not its surface's own (the right half's alpha 0, lt2_final's: a structure's texel with no
+// still light, its triangle's bake texels none it holds there or no triangle found) is as one of another surface: never
+// taken; at scale 1 a pixel of one is read as at a larger scale, from its surface about it.
+//
 // What it returns is what the old light image (LT2_IMAGE_FINAL at the output's resolution) held at the pixel: the left
 // half (reflection_half false) the diffuse light, E / pi, and the highlight packed in its alpha; the right half the
 // reflections' radiance and 1. lt2_light_both gives both at once (one walk of the taps).
@@ -210,6 +214,13 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     a.weight += w;
 }
 
+// whether a lighting texel's light is its surface's own (the right half's alpha 1; 0 where lt2_final found it none:
+// a structure's texel with no still light of its own, which is not the surface's light)
+bool lt2_read_own(Lt2Read r, ivec2 texel)
+{
+    return texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).a > 0.5;
+}
+
 // a lighting texel's tests for the pixel, cheapest first: false where it is not of the pixel's owner, else its plane
 // distance (in tolerances), its normal and that normal's cosine with the pixel's
 bool lt2_read_test(Lt2Read r, Lt2ReadPixel g, ivec2 texel, out float plane, out float cn, out vec3 n)
@@ -220,7 +231,7 @@ bool lt2_read_test(Lt2Read r, Lt2ReadPixel g, ivec2 texel, out float plane, out 
     if (any(lessThan(texel, r.rectangle.xy)) || any(greaterThanEqual(texel, r.rectangle.zw)))
         return false;
     uvec4 w = texelFetch(lt2_read_inputs, texel, 0);
-    if ((w.y & LT2_READ_PRESENT) == 0u || w.w != g.owner)
+    if ((w.y & LT2_READ_PRESENT) == 0u || w.w != g.owner || !lt2_read_own(r, texel))
         return false;
     vec3 p = lt2_read_ray(r, lt2_read_to_screen(vec2(texel) + 0.5, r.corners), w.w) * uintBitsToFloat(w.z);
     plane = abs(dot(p - g.p, g.n)) / g.tolerance;
@@ -363,7 +374,7 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
         if (any(lessThan(texel, r.rectangle.xy)) || any(greaterThanEqual(texel, r.rectangle.zw)))
             continue;
         uvec4 w = texelFetch(lt2_read_inputs, texel, 0);
-        if ((w.y & LT2_READ_PRESENT) == 0u || w.w != g.owner)
+        if ((w.y & LT2_READ_PRESENT) == 0u || w.w != g.owner || !lt2_read_own(r, texel))
             continue;
         float depth = uintBitsToFloat(w.z);
         vec3 p = lt2_read_ray(r, lt2_read_to_screen(vec2(texel) + 0.5, r.corners), w.w) * depth;
@@ -418,7 +429,11 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
     {
         left = texelFetch(lt2_read_light, pixel, 0);
         right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
-        return;
+        // (a texel whose light is not its surface's own: its surface's about it, as at a larger scale)
+        if (right.a > 0.5)
+            return;
+        left = vec4(0.0, 0.0, 0.0, lt2_highlight_pack(vec3(0.0)));
+        right = vec4(0.0, 0.0, 0.0, 1.0);
     }
     uvec4 words = texelFetch(lt2_read_full_inputs, pixel, 0);
     if ((words.y & LT2_READ_PRESENT) == 0u)
