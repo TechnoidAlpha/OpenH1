@@ -450,8 +450,9 @@ void main()
             f = reg(f * f);
             f = reg(f * f);
             vec3 tint = reg(mix(eval_color(table.words[at + 27u]).rgb, eval_color(table.words[at + 26u]).rgb, f));
-            vec3 x = clamp(tint * clamp(brightness, 0.0, 1.0) * ((bits & (1u << 16)) != 0u ? 2.0 : 1.0), 0.0, 1.0) *
-                m.mask;
+            // (the brightness not clamped alone: classic's stage 2 alpha is the light's brightness times it, clamped
+            // as a product; the light's is lane F's, so the product's clamp is the colour's below)
+            vec3 x = clamp(tint * brightness * ((bits & (1u << 16)) != 0u ? 2.0 : 1.0), 0.0, 1.0) * m.mask;
             if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
                 x *= bump_texel.rgb;
             specular_pass = pow(clamp(x, 0.0, 1.0), vec3(2.2));
