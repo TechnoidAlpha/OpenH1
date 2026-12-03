@@ -6,36 +6,22 @@
 #include "lt2_common.glsl"
 #include "lt2_movers.glsl"
 #include "lt2_movers_occlusion.glsl"
+#include "lt2_lights.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// (xgpu_stream.h's struct xgpu_world_ao_block, as words: the parameters' rows, the proxies')
-#define BLOCK_COUNT_WORD 11u
-#define BLOCK_DYNAMIC_WORD 13u
-#define BLOCK_PROXIES_AT 16u
-#define PROXIES_MOST 64u
-#define PROXY_SPHERE 1
-#define PROXY_CAPSULE 2
-#define PROXY_BOX 3
-#define PROXY_FIELD 4
-// how far past a shape its shadow reaches (world units), and the cone's tangents at no share and at all of it
-#define LT2_SHADOW_REACH 3.0
-#define LT2_SHADOW_WIDE 0.25
-#define LT2_SHADOW_NARROW 0.1
-// the nearest distance along the ray a shape is looked at (a receiver's own contact)
-#define LT2_SHADOW_NEAR 0.01
-// the least occlusion of the light from every side worth computing (a shape is left out where its occlusion is
-// under it, faded to it)
-#define LT2_AO_LEAST 0.04
+#include "lt2_movers_shapes.glsl"
 
 shared uint tile_low[3], tile_high[3];
 shared uint tile_count, tile_directed;
-// the tile's shapes, decoded once (lt2_shape_pack's six rows each)
-shared vec4 tile_shapes[PROXIES_MOST * 6u];
+// the tile's shapes, decoded once (lt2_shape_pack's six rows each, then their light's two: lt2_movers_shapes.comp's)
+#define TILE_SHAPE_ROWS 8u
+shared vec4 tile_shapes[PROXIES_MOST * TILE_SHAPE_ROWS];
 // each thread's point (and its object's slot) and normal (and kind), for its 2x2 quad's sharing of the shapes' work,
 // and its part of the quad's products
 shared vec4 quad_point[64], quad_normal[64];
 shared float quad_open[64], quad_left[64];
+shared vec3 quad_bounce[64];
 
 // (floats ordered as unsigned words, for the tile's box by atomics)
 uint lt2_order(float x)
@@ -47,107 +33,6 @@ uint lt2_order(float x)
 float lt2_unorder(uint u)
 {
     return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
-}
-
-// one of the block's counts (a float's word: 0 where it is not a count)
-uint lt2_proxy_count(uint word)
-{
-    float count = uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[word]);
-    return count >= 0.0 && count <= 1.0e6 ? uint(count) : 0u;
-}
-
-vec4 lt2_proxy_row(uint proxy, uint row)
-{
-    uint at = BLOCK_PROXIES_AT + proxy * 12u + row * 4u;
-    return uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at],
-        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u],
-        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
-}
-
-// a proxy as one of two shapes: a capsule (a, b, radius: a sphere's a == b) or a box (centre, its unit axes, half
-// extents); bound: its centre and the radius of a sphere about it. False where it is none (a field's other slots)
-// a box's reach (world_proxies.c's world_proxy_reach at LT2_AO_LEAST: its faces' areas seen from afar)
-float lt2_box_reach(vec3 e)
-{
-    float areas = length(vec3(e.y * e.z, e.x * e.z, e.x * e.y));
-    return length(e) + sqrt(4.0 / (3.14159265 * LT2_AO_LEAST) * areas);
-}
-
-struct Lt2Shape
-{
-    bool box;
-    vec3 a, b;
-    float radius;
-    mat3 axes;
-    vec3 extents;
-    vec3 centre;
-    float bound;
-    // its object's owner slot in the window (the world AO's: an object's own shapes do not shade it)
-    float owner;
-    // how far from its centre its occlusion of the light from every side is worth computing (under LT2_AO_LEAST)
-    float reach;
-};
-
-bool lt2_shape(uint proxy, out Lt2Shape shape)
-{
-    vec4 r0 = lt2_proxy_row(proxy, 0u), r1 = lt2_proxy_row(proxy, 1u), r2 = lt2_proxy_row(proxy, 2u);
-    int kind = int(r0.w + 0.5);
-    shape.box = false;
-    shape.a = shape.b = shape.centre = r0.xyz;
-    shape.radius = 0.0;
-    shape.axes = mat3(1.0);
-    shape.extents = vec3(0.0);
-    shape.bound = 0.0;
-    shape.owner = r1.w;
-    shape.reach = 0.0;
-    if (kind == PROXY_SPHERE || kind == PROXY_CAPSULE)
-    {
-        shape.b = kind == PROXY_CAPSULE ? r1.xyz : r0.xyz;
-        shape.radius = r2.x;
-        shape.centre = 0.5 * (shape.a + shape.b);
-        shape.bound = 0.5 * length(shape.b - shape.a) + shape.radius;
-        // (world_proxies.c's world_proxy_reach at LT2_AO_LEAST: (r / d)^2 for a sphere; a capsule as a sphere of its
-        // silhouette's area seen side on)
-        float len = length(shape.b - shape.a);
-        shape.reach = 0.5 * len + inversesqrt(LT2_AO_LEAST) *
-            sqrt(shape.radius * shape.radius + 2.0 * shape.radius * len / 3.14159265);
-        return shape.radius > 0.0;
-    }
-    if (kind == PROXY_BOX)
-    {
-        float x = length(r1.xyz), y = length(r2.xyz);
-        if (!(x > 0.0) || !(y > 0.0) || !(r2.w > 0.0))
-            return false;
-        shape.box = true;
-        shape.axes[0] = r1.xyz / x;
-        shape.axes[1] = r2.xyz / y;
-        shape.axes[2] = cross(shape.axes[0], shape.axes[1]);
-        shape.extents = vec3(x, y, r2.w);
-        shape.bound = length(shape.extents);
-        shape.reach = lt2_box_reach(shape.extents);
-        return true;
-    }
-    if (kind == PROXY_FIELD && proxy + 2u < PROXIES_MOST)
-    {
-        // (a vehicle's occlusion field, xgpu_stream.h's XGPU_WORLD_AO_PROXY_FIELD: the world to its voxels' place g =
-        // M p + t, M's rows a turn over one scale, so p = M^T (g - t) / scale^2; its geometry's box, half extents in
-        // voxels about the grid's middle)
-        vec4 s0 = lt2_proxy_row(proxy + 1u, 0u), s1 = lt2_proxy_row(proxy + 1u, 1u), s2 = lt2_proxy_row(proxy + 1u, 2u);
-        vec4 u2 = lt2_proxy_row(proxy + 2u, 2u);
-        mat3 rows = transpose(mat3(r1.xyz, s0.xyz, s1.xyz));
-        float scale = length(r1.xyz);
-        if (!(scale > 0.0) || !(u2.x > 0.0) || !(u2.y > 0.0) || !(u2.z > 0.0))
-            return false;
-        vec3 middle = 0.5 * s2.xyz;
-        shape.box = true;
-        shape.axes = mat3(r1.xyz / scale, s0.xyz / scale, s1.xyz / scale);
-        shape.centre = transpose(rows) * (middle - r2.xyz) / (scale * scale);
-        shape.extents = u2.xyz / scale;
-        shape.bound = length(shape.extents);
-        shape.reach = lt2_box_reach(shape.extents);
-        return true;
-    }
-    return false;
 }
 
 void lt2_shape_pack(uint at, Lt2Shape shape)
@@ -178,20 +63,6 @@ Lt2Shape lt2_shape_unpack(uint at)
     return shape;
 }
 
-float lt2_shape_distance(Lt2Shape shape, vec3 x)
-{
-    if (shape.box)
-    {
-        vec3 local = transpose(shape.axes) * (x - shape.centre);
-        vec3 d = abs(local) - shape.extents;
-        return length(max(d, vec3(0.0))) + min(max(d.x, max(d.y, d.z)), 0.0);
-    }
-    vec3 ba = shape.b - shape.a, pa = x - shape.a;
-    float h = dot(ba, ba) > 0.0 ? clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0) : 0.0;
-    return length(pa - ba * h) - shape.radius;
-}
-
-// the share of the cone (apex p, axis L, tangent k) the shape leaves
 float lt2_shape_cover(Lt2Shape shape, vec3 p, vec3 L, float k)
 {
     // (the ray's nearest approach to the shape: a capsule's segment's, a box's centre's)
@@ -251,6 +122,7 @@ void main()
     bool has_light = false;
     // (the structure's: no object's slot, so every shape shades it)
     float own_slot = -1000.0;
+    bool unbaked = false;
     if (inside)
     {
         bool present = lt2_surface(pixel, p, n, shaded, owner);
@@ -259,9 +131,12 @@ void main()
         if (kind == LT2_VIS_KIND_NONE && present)
             kind = owner == 0u ? LT2_VIS_KIND_STRUCTURE : lt2_first_person(owner) ? LT2_VIS_KIND_FIRST_PERSON :
                 LT2_VIS_KIND_MOVING;
-        if (kind == LT2_VIS_KIND_STRUCTURE)
+        // (a structure pixel the bake does not hold (a triangle with no texels, a static placement in the structure's
+        // instance): lit from the grid as an object is, the final reading movers' rgb there)
+        unbaked = kind == LT2_VIS_KIND_STRUCTURE && !(lt2_fetch(LT2_IMAGE_STILL, pixel).a > 0.0);
+        if (kind == LT2_VIS_KIND_STRUCTURE && !unbaked)
             direction = lt2_fetch(LT2_IMAGE_STILL_DIRECTION, pixel);
-        else if (kind == LT2_VIS_KIND_STILL || kind == LT2_VIS_KIND_MOVING || kind == LT2_VIS_KIND_FIRST_PERSON)
+        else if (kind != LT2_VIS_KIND_NONE)
         {
             has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics(p, shaded, harmonics);
             // (the pre-pass's owner slot plus 2 in the low byte of its second word: xgpu.h's
@@ -297,7 +172,16 @@ void main()
             vec3 nearest = clamp(shape.centre, low, high);
             float reach = max(shape.reach, tile_directed != 0u ? shape.bound + LT2_SHADOW_REACH : 0.0);
             if (length(shape.centre - nearest) <= reach)
-                lt2_shape_pack(atomicAdd(tile_count, 1u) * 6u, shape);
+            {
+                uint at = atomicAdd(tile_count, 1u) * TILE_SHAPE_ROWS, light = LT2_SHAPE_LIGHT_AT + thread * 8u;
+                lt2_shape_pack(at, shape);
+                for (uint row = 0u; row < 2u; row++)
+                    tile_shapes[at + 6u + row] = uintBitsToFloat(uvec4(
+                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u],
+                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u + 1u],
+                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u + 2u],
+                        lt2_buffers[LT2_MOVERS_PROXIES].words[light + row * 4u + 3u]));
+            }
         }
     }
     barrier();
@@ -325,36 +209,60 @@ void main()
     vec3 L = directed ? normalize(direction.xyz) : n;
     float share = directed ? clamp(direction.w, 0.0, 1.0) : 0.0, k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
     float left = 1.0, open = 1.0;
+    // (the objects' light they send onto the still ground: each shape's share of the receiver's hemisphere times its
+    // light toward it, E / pi; at the bake's structure alone)
+    vec3 bounce = vec3(0.0), sun_toward = lt2_sun_count() > 0 ? normalize(lt2_sun(0).axis.xyz) : vec3(0.0, 0.0, 1.0);
     if (shadowed && inside)
     {
         // (the share from the dominant direction: each shape's soft shadow about it; the rest, the light from every
         // side: the share of the cosine-weighted hemisphere each shape leaves. Off the surface a little, so a shape
         // resting on it is not inside the receiver's own point)
         vec3 from = p + n * 0.005;
+        bool receiver_object = kind != LT2_VIS_KIND_STRUCTURE || unbaked;
         uint listed = tile_count, step = split ? 4u : 1u;
         for (uint k_item = split ? lane : 0u; k_item < listed && (left > 0.0 || open > 0.0); k_item += step)
         {
-            Lt2Shape shape = lt2_shape_unpack(k_item * 6u);
+            Lt2Shape shape = lt2_shape_unpack(k_item * TILE_SHAPE_ROWS);
             if (shape.owner == own_slot)
+                continue;
+            // (at an object's pixel, a shape about the receiver's own point is its own, whatever its slot says: a
+            // static placement's box of its collision geometry, a slot the pre-pass did not get)
+            if (receiver_object && lt2_shape_distance(shape, from) < 0.02 + 0.05 * shape.bound)
                 continue;
             if (directed)
                 left *= lt2_shape_cover(shape, from, L, k);
             // (the light from every side: past the shape's reach none, faded to it over its last fifth)
             float away = length(shape.centre - from);
             if (away < shape.reach)
-                open *= 1.0 - (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
+            {
+                float occluded = (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
                     (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
                     lt2_capsule_occlusion(shape.a, shape.b, shape.radius, from, n));
+                open *= 1.0 - occluded;
+                if (!receiver_object && occluded > 0.0)
+                {
+                    // (the shape as a Lambertian sphere seen from the receiver: its disk's mean radiance at phase
+                    // angle alpha, 2/3 of its albedo times the light's E / pi at full phase, by the Lambert sphere's
+                    // phase function (sin alpha + (pi - alpha) cos alpha) / pi; and the light from every side)
+                    uint at = k_item * TILE_SHAPE_ROWS;
+                    float alpha = acos(clamp(dot(sun_toward, normalize(from - shape.centre)), -1.0, 1.0));
+                    float phase = (sin(alpha) + (3.14159265 - alpha) * cos(alpha)) / 3.14159265;
+                    bounce += occluded * LT2_BOUNCE_ALBEDO *
+                        ((2.0 / 3.0) * phase * tile_shapes[at + 6u].rgb + tile_shapes[at + 7u].rgb);
+                }
+            }
         }
     }
     quad_open[thread] = open;
     quad_left[thread] = left;
+    quad_bounce[thread] = bounce;
     barrier();
     if (split)
     {
         uint at = quad << 2;
         open = quad_open[at] * quad_open[at + 1u] * quad_open[at + 2u] * quad_open[at + 3u];
         left = quad_left[at] * quad_left[at + 1u] * quad_left[at + 2u] * quad_left[at + 3u];
+        bounce = quad_bounce[at] + quad_bounce[at + 1u] + quad_bounce[at + 2u] + quad_bounce[at + 3u];
     }
 
     if (!inside)
@@ -362,6 +270,9 @@ void main()
     vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
     if (has_light)
         result.rgb = lt2_harmonics_light(harmonics, shaded);
+    // (at the bake's structure: the objects' bounce, which the final adds to the still light)
+    else if (kind == LT2_VIS_KIND_STRUCTURE && !unbaked)
+        result.rgb = bounce;
     if (shadowed)
         result.a = clamp(1.0 - share * (1.0 - left) - (1.0 - share) * (1.0 - open), 0.0, 1.0);
 #ifdef LT2_MOVERS_DEBUG

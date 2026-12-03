@@ -1,0 +1,48 @@
+// LT2_MOVERS_SHAPES.COMP
+//
+// lt2, lane G: each of the window's shapes' light this frame, for the objects' bounce onto the still ground
+// (lt2_movers_main.glsl): a thread a shape, one work group. The first sun's light on it (its colour, E / pi, times
+// whether the still world lets it through to the shape: one shadow ray from its bound toward the sun's axis, against
+// the structure) and the still light about it from every side (the probe grid's zeroth band at its centre, E / pi).
+// Written after the block in the lane's first buffer (lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_movers.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_movers_shapes.glsl"
+
+layout(local_size_x = 64) in;
+
+#define RT_MASK_STRUCTURE 0x01u
+
+void main()
+{
+    uint index = gl_LocalInvocationIndex;
+    uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
+    vec3 sun = vec3(0.0), around = vec3(0.0);
+    Lt2Shape shape;
+    if (index < count && lt2_shape(index, shape))
+    {
+        Lt2Harmonics h;
+        if (lt2_probe_harmonics(shape.centre, vec3(0.0, 0.0, 1.0), h))
+            around = max(LT2_PROBES_Y0 * h.l0, vec3(0.0));
+        if (lt2_sun_count() > 0)
+        {
+            Lt2Light light = lt2_sun(0);
+            vec3 toward = normalize(light.axis.xyz);
+            rayQueryEXT q;
+            LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE,
+                shape.centre + toward * (shape.bound + 0.05), 0.0, toward, 4000.0))
+            {
+            }
+            if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                sun = max(light.colour.rgb, vec3(0.0));
+        }
+    }
+    uint at = LT2_SHAPE_LIGHT_AT + index * 8u;
+    vec4 rows[2] = vec4[2](vec4(sun, 0.0), vec4(around, 0.0));
+    for (int row = 0; row < 2; row++)
+        for (int k = 0; k < 4; k++)
+            lt2_buffers[LT2_MOVERS_PROXIES].words[at + uint(row) * 4u + uint(k)] = floatBitsToUint(rows[row][k]);
+}

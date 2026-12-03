@@ -33,6 +33,12 @@ are lane D's, read in the kernel (lt2_lights.glsl's lt2_still_row).
 #include <string.h>
 
 #define LT2_MOVERS_STATE_BYTES ((uint32_t)LT2_PROBES_WORDS * 4u)
+/* the first buffer: the window's block, then each shape's light (lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT:
+the block's words; two vec4s a shape) */
+#define LT2_MOVERS_SHAPE_LIGHT_AT 2840u
+_Static_assert(sizeof(struct xgpu_world_ao_block) == LT2_MOVERS_SHAPE_LIGHT_AT * 4u,
+	"the block's words as lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT");
+#define LT2_MOVERS_PROXIES_BYTES ((uint32_t)sizeof(struct xgpu_world_ao_block) + XGPU_WORLD_AO_PROXIES_MAXIMUM * 32u)
 /* how long the probes wait for the sky map once the bake is whole (seconds):
 past it they are filled without it (a level whose sky is not in view: few
 of their rays leave the scene), and again once it comes */
@@ -79,7 +85,7 @@ static int lt2_movers_make(void)
 	movers.vkCmdFillBuffer = (PFN_vkCmdFillBuffer)device.get_device_proc_addr(device.device, "vkCmdFillBuffer");
 	if (!movers.vkCmdUpdateBuffer || !movers.vkCmdCopyBuffer || !movers.vkCmdFillBuffer)
 		return 0;
-	movers.proxies = xgpu_vulkan_lt2_buffer((uint32_t)sizeof(struct xgpu_world_ao_block));
+	movers.proxies = xgpu_vulkan_lt2_buffer(LT2_MOVERS_PROXIES_BYTES);
 	movers.state = xgpu_vulkan_lt2_buffer(LT2_MOVERS_STATE_BYTES);
 	if (!movers.proxies || !movers.state)
 		return 0;
@@ -258,7 +264,11 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 		movers.said_whole = 1;
 	}
 
-	/* the objects' still light and their shadows on the structure's */
+	/* each shape's light (the objects' bounce onto the still ground), then the objects' still light and their
+	shadows and bounce on the structure's */
+	groups[0] = groups[1] = groups[2] = 1;
+	written[0] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_MOVERS);
+	(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_movers_shapes.comp", groups, NULL, 0, written, 1);
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
@@ -271,5 +281,6 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_movers_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_probes_fill.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_movers_shapes.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_movers.comp");
 }
