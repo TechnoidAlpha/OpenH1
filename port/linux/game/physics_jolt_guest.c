@@ -94,6 +94,11 @@ void physics_jolt_move(int body, float const position[3], float const rotation[4
 	host_jolt_move(body, position, rotation, dt);
 }
 
+void physics_jolt_place(int body, float const position[3], float const rotation[4])
+{
+	host_jolt_place(body, position, rotation);
+}
+
 void physics_jolt_optimize(void)
 {
 	host_jolt_optimize();

@@ -56,6 +56,7 @@ int host_jolt_add_moving_hull(const float *points, int point_count, float convex
 void host_jolt_remove_body(int body);
 void host_jolt_set_enabled(int body, int enabled);
 void host_jolt_move(int body, const float *position, const float *rotation, float dt);
+void host_jolt_place(int body, const float *position, const float *rotation);
 void host_jolt_optimize(void);
 void host_jolt_step(float dt, int collision_steps);
 void host_jolt_get_stats(struct physics_jolt_stats *stats);
