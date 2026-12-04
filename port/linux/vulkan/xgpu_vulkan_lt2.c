@@ -548,6 +548,12 @@ static void lt2_kernels_reload(void)
 	/* (a reload while one is being made: taken once that one is) */
 	if (lt2.reloads_seen == reloads)
 		return;
+	/* (and while a map's preparation's kernels are made on their threads
+	(lt2_prepare_batch): taken once they are, so a thread never makes a
+	pipeline from a module this reload let go of, nor one left with no module
+	named (its stamp then given from none, the reload's kernel never made) */
+	if (__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
+		return;
 	lt2.reloads_seen = reloads;
 	lt2.making_count = 0;
 	for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)

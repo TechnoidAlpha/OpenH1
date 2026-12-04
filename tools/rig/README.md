@@ -314,16 +314,19 @@ tools/rig/f8-moment make 5900x:Applications/OpenH1-Beta/reports/<stamp>.zip   # 
 tools/rig/f8-moment try build/moments/f8-<stamp> [--kernels <tree>] [--label sun-fix]
 ```
 - **make** fetches the report, finds the session's demo beside it (the newest in the Beta's `demos/` holding the
-  report's tick; one still being recorded is copied as it is, cut at its last whole block), mirrors the Beta's lt2
-  bake onto the rig (`~/goat-rig/moments/lt2-bake`, only what changed), and records the moment twice on omarchy with
-  `tools/demo_to_recording.py`: from about 5 s before the report's tick to 1 s after, with marks, at the player's
-  display settings (its settings.txt), classic (ray-traced lighting off) and lt2 (`HALO_LT2=1` and the player's bake).
-  Then the report's frame drawn from each recording by the replay: `build/moments/<name>/classic.png`, `lt2.png`,
-  `classic_lt2.png`, with the report and `moment.json` (the rig's recordings, the frames, the build's commit). The
-  recordings stay on the rig. `--demo`, `--tick`, `--build`, `--size` override; the build is
-  the Beta's (rt2/lt2-beta) by default, whose bake kernels are the player's, so the lt2 side reads the player's bake
-  file (its key hashes them; another build bakes anew in the seconds recorded, a picture of a bake under way); `--bake-from none`
-  draws without the player's bake.
+  report's tick; one still being recorded is copied as it is, cut at its last whole block), copies the player's lt2
+  bake beside it on the rig (`~/goat-rig/moments/lt2-bake`, only what is missing), and records the moment twice, both
+  at once, with `tools/demo_to_recording.py`: from about 2 s before the report's tick to 1 s after, with marks, at
+  the player's display settings (its settings.txt), classic (ray-traced lighting off) and lt2 (`HALO_LT2=1` and the
+  player's bake), on the 5900x where its owner is not playing (the report, demo and bake are there), else omarchy
+  (whose replays draw with its Radeon, not the 3090 beside it). The build is the report's own: its report.md's
+  commit, else its install's `share/openh1/BUILD_COMMIT` (tools/linux_package.py writes it), else rt2/lt2 with a
+  warning: the bake's key hashes its kernels' code, so only the player's build reads the player's bake (another
+  bakes anew in the seconds recorded). Then the report's frame drawn from each recording by the replay:
+  `build/moments/<name>/classic.png`, `lt2.png`, `classic_lt2.png`, with the report and `moment.json` (the rig's
+  recordings, the frames, the build's commit). The recordings stay on the rig. 1920x1080 by default; `--size full`
+  records at the report's own, for an issue of single pixels. `--demo`, `--tick`, `--build`, `--host` override;
+  `--bake-from none` draws without the player's bake.
 - **try** compiles a tree's kernels here (`tools/vulkan_lt_shaders.py --spv`, the RADV forms on a RADV rig), sends
   only those whose words differ from the build's own (so the bake's key, which hashes its kernels' code, stays the
   recording's and its file is read, not baked again), and draws the lt2 recording's frame with them

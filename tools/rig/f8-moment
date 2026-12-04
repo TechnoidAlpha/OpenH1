@@ -2,16 +2,19 @@
 """f8-moment: a play-tester's F8 report made into the moment it shows, classic beside lt2, then a kernel fix tried on
 it in seconds (tools/rig/README.md, "From an F8 to a fix").
 
-    f8-moment make <report> [--demo <demo>] [--tick N] [--build <ref>] [--host omarchy] [--size 3840x2160]
+    f8-moment make <report> [--demo <demo>] [--tick N] [--build <ref>] [--host auto] [--size 1920x1080|full]
         <report>: 5900x:<path>.zip (the Beta's reports folder), a local .zip, or an unzipped folder. The demo (the
         session's, found beside the report's install: the newest in its demos/ that holds the report's tick, copied
-        as it is, so one still being recorded is cut at its last whole block) played on --host from about 5 s before
-        the report's tick to 1 s after it, recorded with marks (HALO_RENDER_RECORD, HALO_RENDER_MARKS) twice, at the
-        player's display settings (its settings.txt): classic (ray-traced lighting off) and lt2 (HALO_LT2=1 with the
-        player's bake: the Beta's lt2-bake mirrored onto the rig). tools/demo_to_recording.py does each side. Then
-        the report's frame drawn from each recording by the replay, the overlay off: classic | lt2 in one picture.
-        Writes build/moments/<name>/ (the report, moment.json naming the rig's recordings, classic.png, lt2.png,
-        classic_lt2.png) and prints its path.
+        as it is, so one still being recorded is cut at its last whole block) played on the rig (the 5900x where
+        its owner is not playing, else omarchy) from about 2 s before the report's tick to 1 s after it, recorded
+        with marks (HALO_RENDER_RECORD, HALO_RENDER_MARKS) twice, both at once, at the player's display settings
+        (its settings.txt): classic (ray-traced lighting off) and lt2 (HALO_LT2=1 with a copy of the player's bake).
+        The build is the report's own (its report.md's commit, else its install's share/openh1/BUILD_COMMIT; else
+        rt2/lt2, said), so the bake's key is the player's and their bake file is read. tools/demo_to_recording.py
+        does each side. Then the report's frame drawn from each recording by the replay: classic | lt2 in one
+        picture. 1920x1080 by default (--size full: the report's own, for a pixel's). Writes build/moments/<name>/
+        (the report, moment.json naming the rig's recordings, classic.png, lt2.png, classic_lt2.png) and prints its
+        path.
     f8-moment try <folder> [--kernels <tree>] [--set VAR=value ...] [--label <word>]
         a kernel change tried on the moment, no game built or run: the lt kernels of <tree> (default this checkout)
         compiled here (tools/vulkan_lt_shaders.py --spv, in their RADV forms where the rig is RADV), sent to the rig
@@ -68,9 +71,12 @@ def target(host):
 
 
 def rig_is_radv(host):
-    """whether the rig's GPU is AMD's (RADV takes lt2's kernels in their RADV forms)"""
-    return "AMD" in ssh(host, "vulkaninfo --summary 2>/dev/null | grep -m1 deviceName || lspci | grep -m1 -i vga",
-                        check=False)
+    """whether the GPU the rig's replays draw with is AMD's (RADV takes lt2's kernels in their RADV forms):
+    omarchy's Radeon (replay_gpu), else the rig's only GPU"""
+    if host == "omarchy":
+        return True
+    return "AMD" in ssh(host, "vulkaninfo --summary 2>/dev/null | grep -m1 deviceName || lspci | grep -i vga",
+                        check=False).split("NVIDIA")[0]
 
 
 # ---------- make
@@ -124,6 +130,22 @@ def fetch_demo(machine, report_path, tick, folder):
     raise SystemExit(f"f8-moment: no demo in {machine}:{demos} holds tick {tick} (looked at {', '.join(names)})")
 
 
+def report_build(report, machine, report_path):
+    """the commit the report's game was built from: its report.md's ("commit <hex>", a CI build's), else its
+    install's share/openh1/BUILD_COMMIT (the Beta's tree, tools/linux_package.py); else rt2/lt2, said"""
+    found = re.search(r"commit ([0-9a-f]{7,40})", (report / "report.md").read_text())
+    if found:
+        return found.group(1)
+    if machine and report_path:
+        install = Path(report_path).parent.parent
+        text = ssh(machine, f"cat {shlex.quote(str(install))}/share/openh1/BUILD_COMMIT 2>/dev/null", check=False)
+        if re.fullmatch(r"[0-9a-f]{7,40}", text.strip()):
+            return text.strip()
+    say("f8-moment: WARNING: the report names no commit and its install no BUILD_COMMIT: built at rt2/lt2, whose "
+        "bake kernels may not be the player's, so the lt2 side may bake anew in the seconds recorded (--build <sha>)")
+    return "rt2/lt2"
+
+
 def mirror_bake(machine, host):
     """the Beta's lt2 bake mirrored onto the rig: the files it lacks (named by their key, so a file of the same name
     and size is the same bake) streamed through this machine, never stored here (the rigs reach each other only
@@ -134,6 +156,10 @@ def mirror_bake(machine, host):
         return dict(line.split() for line in text.splitlines() if len(line.split()) == 2)
 
     ssh(host, f"mkdir -p ~/{RIG_BAKE}")
+    if target(host) == target(machine):
+        # (the same machine: a copy beside the player's, never the player's own folder written by a run)
+        ssh(host, f"cp -an ~/{BETA}/lt2-bake/*.bin ~/{RIG_BAKE}/ 2>/dev/null; true")
+        return 0
     have, want = listing(host, RIG_BAKE), listing(machine, f"{BETA}/lt2-bake")
     missing = sorted(name for name, size in want.items() if have.get(name) != size)
     if not missing:
@@ -192,11 +218,13 @@ def cmd_make(argv):
     parser.add_argument("--demo", help="the session's demo (machine:path or a local file; default: found beside the "
                         "report)")
     parser.add_argument("--tick", type=int, help="the moment's tick (default the report's Time line)")
-    parser.add_argument("--build", default="rt2/lt2-beta", help="the game's and the replay's build (default "
-                        "rt2/lt2-beta, the Beta's: its bake kernels are the player's, so the lt2 side reads the "
-                        "player's bake file, whose key hashes them; another build bakes anew in the seconds recorded)")
-    parser.add_argument("--host", default="omarchy")
-    parser.add_argument("--size", default="3840x2160")
+    parser.add_argument("--build", help="the game's and the replay's build (default the report's own: its "
+                        "report.md's commit, else the install's share/openh1/BUILD_COMMIT; else rt2/lt2, said: "
+                        "the lt2 side then bakes anew, as the bake's key hashes its kernels' code)")
+    parser.add_argument("--host", default="auto", help="the rig that records (default the 5900x where its owner "
+                        "is not playing: the report, demo and bake are there, its GPU the fastest; else omarchy)")
+    parser.add_argument("--size", default="1920x1080", help="the recordings' size (default 1920x1080: most "
+                        "reports are about light; full: the report's own, for a pixel's)")
     parser.add_argument("--name", help="the moment's name (default f8-<the report's stamp>)")
     parser.add_argument("--bake-from", default=None, help="the machine whose Beta's lt2 bake the lt2 side draws "
                         "with (default the report's machine, else 5900x; none: no bake given)")
@@ -211,6 +239,15 @@ def cmd_make(argv):
     say(f"f8-moment: {name}: the report")
     machine, report_path = fetch_report(args.report, folder / "report")
     tick = args.tick or report_tick(folder / "report")
+    if args.host == "auto":
+        args.host = "omarchy" if rt2_clips.owner_playing("5900x") else "5900x"
+    if args.size == "full":
+        from PIL import Image
+        with Image.open(folder / "report" / "screenshot.png") as shot:
+            args.size = f"{shot.width}x{shot.height}"
+    if not args.build:
+        args.build = report_build(folder / "report", machine, report_path)
+    say(f"f8-moment: on {args.host}, built at {args.build}, {args.size}")
     if args.demo:
         if ":" in args.demo and not Path(args.demo).exists():
             where, path = args.demo.split(":", 1)
@@ -234,7 +271,7 @@ def cmd_make(argv):
         bake = [f"HALO_LT2_BAKE_CACHE={ssh(args.host, 'echo $HOME').strip()}/{RIG_BAKE}"]
     say(f"f8-moment: recording classic and lt2 on {args.host} (tools/demo_to_recording.py)")
     run([sys.executable, str(ROOT / "tools" / "demo_to_recording.py"), "--host", args.host, "--demo", str(demo),
-         "--report", str(folder / "report"), "--tick", str(tick), "--before", "5", "--after", "1", "--name", name,
+         "--report", str(folder / "report"), "--tick", str(tick), "--before", "2", "--after", "1", "--name", name,
          "--build", args.build, "--replay", args.build, "--size", args.size, "--set", "HALO_LT2=1",
          *[item for value in replay_gpu(args.host) for item in ("--replay-set", value)],
          *[item for value in bake + args.set for item in ("--set", value)]])
