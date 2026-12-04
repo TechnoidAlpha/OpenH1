@@ -72,6 +72,36 @@ int xgpu_vulkan_lt_mode(void)
 	return 0;
 }
 
+/* (the lighting's lights, kernels' times, exposure meter and frame
+generation, xgpu_vulkan_lt*.c's and the stream's: none here) */
+int host_kernel_times;
+void host_render_stream_frame_generated(void) {}
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *view, struct xgpu_vulkan_image *depth,
+	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
+{
+	(void)view; (void)depth; (void)rectangle; (void)uniforms; (void)offset;
+	return 0;
+}
+void xgpu_vulkan_kernel_dropped(const char *why) { (void)why; }
+void xgpu_vulkan_kernel_frame(uint64_t frame, struct xgpu_vulkan_kernel_mark *marks, uint32_t count,
+	double tick_milliseconds, uint64_t mask)
+{
+	(void)frame; (void)marks; (void)count; (void)tick_milliseconds; (void)mask;
+}
+uint16_t xgpu_vulkan_kernel_label(const char *text) { (void)text; return 0; }
+void xgpu_vulkan_kernel_measured(double milliseconds) { (void)milliseconds; }
+void xgpu_vulkan_lt2_kernels_stop(void) {}
+void xgpu_vulkan_lt2_lights_forget(void) {}
+const uint32_t *xgpu_vulkan_lt_light_changes(int window, int *count, uint32_t *frame, uint32_t *emitters_new)
+{
+	(void)window; (void)frame; (void)emitters_new;
+	*count = 0;
+	return NULL;
+}
+void xgpu_vulkan_lt_lights_forget(void) {}
+int xgpu_vulkan_lt_lights_window(void) { return 0; }
+void xgpu_vulkan_spirv_ray_query_proceed_first(int first) { (void)first; }
+
 /* the light transport's kernels (xgpu_vulkan_lt.c), the opacity
 micromaps' among them: none here */
 VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
