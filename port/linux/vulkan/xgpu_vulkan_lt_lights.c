@@ -72,6 +72,10 @@ static struct
 	/* (a window's list before this one, for the comparison) */
 	struct xgpu_stream_lt_light last[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
 	uint16_t slots[LT_SLOTS];
+	/* each window's last list's object lamps (its own frame's whole: lt2's
+	objects' glows, xgpu_vulkan_lt_object_lamps) */
+	struct xgpu_vulkan_lt_object_lamp lamps[4][XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
+	int lamp_counts[4];
 } lt_lights;
 
 /* a light source's triangle into the set (a new generation starts it again) */
@@ -300,6 +304,7 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 			memcpy(lt_lights.last, lt_lights.lights[window], (size_t)last_count * sizeof(lt_lights.last[0]));
 
 		lt_lights.has_default[window] = 0;
+		int lamps = 0;
 
 		for (index = 0; in && index < record->count; index++)
 		{
@@ -310,14 +315,29 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 				lt_lights.default_lighting[window] = in[index];
 				lt_lights.has_default[window] = 1;
 			}
-			/* (an object's lamp: the old light pass's alone, read by
-			nothing now; never among the lights) */
+			/* (an object's lamp: kept apart, never among the lights; lt2's
+			objects' glows read them, xgpu_vulkan_lt2_lights.c) */
 			else if (in[index].kind == XGPU_LT_LIGHT_OBJECT_EMITTER)
-				continue;
+			{
+				struct xgpu_vulkan_lt_object_lamp *out;
+
+				if (lamps >= XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM)
+					continue;
+				out = &lt_lights.lamps[window][lamps++];
+				memcpy(out->corners, in[index].position, sizeof(float) * 3);
+				memcpy(out->corners + 3, in[index].forward, sizeof(float) * 3);
+				memcpy(out->corners + 6, in[index].up, sizeof(float) * 3);
+				memcpy(out->radiance, in[index].power, sizeof(out->radiance));
+				out->owner = in[index].owner;
+				out->two_sided = (in[index].flags & XGPU_LT_LAMP_TWO_SIDED) != 0;
+				out->additive = (in[index].flags & XGPU_LT_LAMP_ADDITIVE) != 0;
+				out->id = in[index].id[0];
+			}
 			else
 				lt_lights.lights[window][kept++] = in[index];
 		}
 		lt_lights.counts[window] = kept;
+		lt_lights.lamp_counts[window] = lamps;
 		lt_changes_make(window, last_count);
 		lt_lights.fresh[window] = 0;
 	}
@@ -417,4 +437,15 @@ int xgpu_vulkan_lt_default_lighting(int window, float ambient[3], float color[2]
 	memcpy(color[1], record->power, sizeof(float) * 3);
 	memcpy(direction[1], record->up, sizeof(float) * 3);
 	return 1;
+}
+
+const struct xgpu_vulkan_lt_object_lamp *xgpu_vulkan_lt_object_lamps(int window, int *count)
+{
+	if (!lt_lights.on || window < 0 || window > 3)
+	{
+		*count = 0;
+		return NULL;
+	}
+	*count = lt_lights.lamp_counts[window];
+	return lt_lights.lamps[window];
 }
