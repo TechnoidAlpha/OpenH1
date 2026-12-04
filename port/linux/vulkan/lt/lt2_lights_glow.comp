@@ -31,6 +31,7 @@ layout(local_size_x = 64) in;
 #define GLOW_SUMMARY (GLOW_JOBS * GLOW_JOB_WORDS)
 #define GLOW_SUMMARY_WORDS 12u
 #define GLOW_ALL 0xFFFFFFFFu
+#define GLOW_SAMPLES 16u
 
 // ---------- what lt/material.glsl asks its includer for (lt/e1.frag's, copied)
 
@@ -266,33 +267,50 @@ void main()
                 break;
             vec3 e1 = position[1] - position[0], e2 = position[2] - position[0];
             float a = 0.5 * length(cross(e1, e2));
-            // (the footprint the whole triangle: its texture's mean)
-            vec2 dx = uv[1] - uv[0], dy = uv[2] - uv[0];
+            // (its mean radiance, linear: GLOW_SAMPLES points over it (a 4 x 4 grid folded onto the triangle), each
+            // read over its own share of the triangle and taken to linear light before the mean. One read over the
+            // whole triangle averaged the texture in Halo's gamma first: a needle's or a shield's sparse bright veins,
+            // 10% of the map at 1, came out 0.1^2.2 = 0.006 where their linear mean is 0.1)
+            vec2 dx = (uv[1] - uv[0]) * 0.25, dy = (uv[2] - uv[0]) * 0.25;
             vec3 radiance = vec3(0.0);
             float k = 0.25;
+            uint glow_at = 0xFFFFFFFFu;
+            vec3 si = vec3(0.0), cc = vec3(1.0);
             if (wanted == GLOW_ALL)
             {
                 // (a GLOW instance's: the glow of the triangle's material; an additive part shows both sides)
                 for (uint g = 0u; g < glow_count; g++)
-                {
-                    uint glow = glows + g * 96u;
-                    if (table.words[glow + 1u] != material)
-                        continue;
-                    radiance = pow(glow_run(glow, st, dx, dy), vec3(2.2));
-                    break;
-                }
+                    if (table.words[glows + g * 96u + 1u] == material)
+                    {
+                        glow_at = glows + g * 96u;
+                        break;
+                    }
                 k = 0.5;
             }
             else
             {
-                vec3 si, cc;
                 instance_colours(pass.owners.z, built, material, si, cc);
-                Material m = material_model(material, st, dx, dy, tbn, -tbn[2], si, cc);
-                if (m.known)
-                    radiance = max(m.emission, vec3(0.0));
                 if ((table.words[HIT_MATERIALS + (material << 4) + 2u] & 2u) != 0u)
                     k = 0.5;
             }
+            if (wanted == GLOW_ALL && glow_at == 0xFFFFFFFFu)
+                continue;
+            for (uint sample_ = 0u; sample_ < GLOW_SAMPLES; sample_++)
+            {
+                vec2 q = (vec2(float(sample_ & 3u), float(sample_ >> 2)) + 0.5) * 0.25;
+                if (q.x + q.y > 1.0)
+                    q = 1.0 - q;
+                vec2 at = (1.0 - q.x - q.y) * uv[0] + q.x * uv[1] + q.y * uv[2];
+                if (wanted == GLOW_ALL)
+                    radiance += pow(glow_run(glow_at, at, dx, dy), vec3(2.2));
+                else
+                {
+                    Material m = material_model(material, at, dx, dy, tbn, -tbn[2], si, cc);
+                    if (m.known)
+                        radiance += max(m.emission, vec3(0.0));
+                }
+            }
+            radiance /= float(GLOW_SAMPLES);
             radiance *= lt2_material_emission_scale(material);
             float glow = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
             if (!(glow > 0.0) || !(a > 0.0) || isinf(glow) || isinf(a))

@@ -47,7 +47,10 @@ frame or two later; the last read kept until a newer one is done), and taken
 by the lights' list as a light of its own (lt2_lamps: the strongest 16 at
 the eye, a point at the glow's light-weighted middle, its owner unlit by
 it). Said once a map: how many were taken and the strongest's power.
-HALO_LT2_GLOWS=0 (checking): none.
+Off by default (HALO_LT2_GLOWS=1 on): at their true power a needler's or a
+shield's glow lights a few percent of the night's light about it, for about
+0.3 ms a frame of the direct light's at 45 glowing objects (a50, 1080p,
+RTX 4090), and the replays with it on crashed at their exit (still open).
 
 HALO_LT2_LIGHTS_LOG=1 (checking): each second, the lights, the cells made, the
 cells past the cap and the longest list.
@@ -152,6 +155,58 @@ static struct
 	int glow_count, glows_on, glows_said;
 } lt2d;
 
+/* each owner's glow power smoothed over the reads (its summaries' sum,
+toward this read's by LT2_GLOW_SMOOTHING a read; a new owner's taken as it
+is): the kernel's 16 samples a triangle are fixed, but an animated glow's
+texture and a part turning to and from the eye change its sum each frame */
+#define LT2_GLOW_SMOOTHING 0.3f
+static void lt2d_glows_smooth(void)
+{
+	static uint32_t owners[LT2_GLOW_JOBS];
+	static float powers[LT2_GLOW_JOBS][3];
+	static int count;
+	uint32_t new_owners[LT2_GLOW_JOBS];
+	float new_powers[LT2_GLOW_JOBS][3];
+	int new_count = 0, index, k, axis;
+
+	for (index = 0; index < lt2d.glow_count; index++)
+	{
+		for (k = 0; k < new_count && new_owners[k] != lt2d.glows[index].owner; k++)
+			;
+		if (k == new_count)
+		{
+			new_owners[new_count] = lt2d.glows[index].owner;
+			memset(new_powers[new_count++], 0, sizeof(new_powers[0]));
+		}
+		for (axis = 0; axis < 3; axis++)
+			new_powers[k][axis] += lt2d.glows[index].power[axis];
+	}
+	for (k = 0; k < new_count; k++)
+	{
+		int was;
+		float now = new_powers[k][0] + new_powers[k][1] + new_powers[k][2], kept;
+
+		for (was = 0; was < count && owners[was] != new_owners[k]; was++)
+			;
+		if (was == count || !(now > 0.0f))
+			continue;
+		kept = 0.0f;
+		for (axis = 0; axis < 3; axis++)
+		{
+			new_powers[k][axis] = powers[was][axis] + LT2_GLOW_SMOOTHING * (new_powers[k][axis] - powers[was][axis]);
+			kept += new_powers[k][axis];
+		}
+		/* (each of the owner's summaries by the smoothed sum over this read's) */
+		for (index = 0; index < lt2d.glow_count; index++)
+			if (lt2d.glows[index].owner == new_owners[k])
+				for (axis = 0; axis < 3; axis++)
+					lt2d.glows[index].power[axis] *= kept / now;
+	}
+	memcpy(owners, new_owners, sizeof(new_owners[0]) * (size_t)new_count);
+	memcpy(powers, new_powers, sizeof(new_powers[0]) * (size_t)new_count);
+	count = new_count;
+}
+
 /* the newest summaries the GPU is done with, if newer than those read:
 each job's into lt2d.glows (the last read kept where none is newer) */
 static void lt2d_glows_read(void)
@@ -196,6 +251,7 @@ static void lt2d_glows_read(void)
 		glow->weight = v[7];
 		lt2d.glow_count++;
 	}
+	lt2d_glows_smooth();
 }
 
 /* the frame's glowing objects' jobs, and the kernel that sums them, in a
@@ -284,7 +340,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 
 		lt2d.log_read = 1;
 		lt2d.log = given && atoi(given) > 0;
-		lt2d.glows_on = !glows || atoi(glows) != 0;
+		lt2d.glows_on = glows && atoi(glows) != 0;
 		if (!lt2d.glows_on)
 			lt2d.glow_count = 0;
 	}
