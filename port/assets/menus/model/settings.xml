@@ -1838,7 +1838,13 @@
 			<choice shown="2X" value="2x"/>
 			<choice shown="3X" value="3x"/>
 		</row>
-		<section key="section_2" title="SCORING"/>
+		<section key="section_2" title="ALLIES"/>
+		<row key="ally_weapon_swap" kind="choice" setting="game.ally_weapon_swap" label="SWAP WEAPONS" crumb="INTERFACE › CAMPAIGN">
+			<help>On foot, facing an armed marine or other ally, hold the action button to trade the weapon in your hand for theirs, as in Halo 2. Online: the host's choice.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<section key="section_4" title="SCORING"/>
 		<row key="scoring" kind="choice" setting="campaign.scoring" label="SCORING" crumb="INTERFACE › CAMPAIGN">
 			<help>Points for your kills in the campaign, solo, split screen and co-op you host: Tab shows each player's score and the team's, and each level ends with a summary and your best. Online: the host's choice.</help>
 			<choice shown="ON" value="true"/>

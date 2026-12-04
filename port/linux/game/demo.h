@@ -101,6 +101,7 @@ enum
 	_demo_rule_walk_over_pickup_bit,
 	_demo_rule_simulation_fixes_bit,
 	_demo_rule_vehicle_hijack_bit,
+	_demo_rule_ally_weapon_swap_bit,
 };
 boolean demo_playback_rules(unsigned long *rules);
 /* ... and in a host's recording's playback the network game its host had

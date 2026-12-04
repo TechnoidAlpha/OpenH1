@@ -169,7 +169,9 @@
 		<row key="chat_style" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/interface_settings_screen"/>
 		<section key="section_4" title="BATTLES"/>
 		<row key="bigger_battles" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
-		<section key="section_5" title="SCORING"/>
+		<section key="section_5" title="ALLIES"/>
+		<row key="ally_weapon_swap" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
+		<section key="section_6" title="SCORING"/>
 		<row key="scoring" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
 		<row key="score_popups" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>
 		<row key="score_corner" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen"/>

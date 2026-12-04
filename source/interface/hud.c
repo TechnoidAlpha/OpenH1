@@ -684,6 +684,13 @@ static void hud_show_action_response(
 		hud_set_state_text(render.local_player_index, L"Hold %action to hijack");
 		return;
 
+	/* port: an ally's weapon, traded by holding the action button
+	(port/linux/game/ally_weapon_swap.c) */
+	case _player_action_result_swap_with_ally:
+		hud_enable_custom_state_message(render.local_player_index, TRUE);
+		hud_set_state_text(render.local_player_index, L"Hold %action to swap weapons");
+		return;
+
 	case _player_action_result_flip_vehicle:
 #ifdef HALO_VR
 		/* port: the VR mode's lift flips it (vr.vehicle_flip,

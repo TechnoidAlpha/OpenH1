@@ -105,7 +105,7 @@ takes it for a newer version and does not join. Raise it with any change to
 what a Standard game's machines send each other, and with every raise of
 HALO_PORT_NETWORK_VERSION: HALO_PORT_STANDARD_BASE_VERSION is the network
 version it was last raised for, and the build fails until they agree. */
-#define HALO_PORT_STANDARD_NETWORK_VERSION 40
+#define HALO_PORT_STANDARD_NETWORK_VERSION 41
 /* (1: the rate agreed; 2: the players' sub-steps sent, network_substeps.c;
 3: OpenCE players in the game, network_standard.c's mixed games; 4: a
 player moved to the other team by the host, network_host_controls.c; 5:
@@ -209,7 +209,10 @@ carries two more kinds of event, an assassination (15) and a driver's assist
 (16), which an older client refuses (network_campaign_score.c); 40: a host's
 marker down message carries a claim (kind 4): a second player's ping on an
 item another player's ping is on, shown as Claimed by them; an older peer
-ignores the kind (network_markers.c).
+ignores the kind (network_markers.c); 41: a co-op player swaps weapons with
+an ally by holding the action button (ally_weapon_swap.c), which the host
+decides as a pickup and an older client neither offers nor expects, and
+hijacking is the host's default (game.vehicle_hijack true).
 Legacy games, and what an OpenCE machine sees, are unchanged) */
 #define HALO_PORT_STANDARD_BASE_VERSION 44
 #define HALO_PORT_STANDARD_VERSION_BIT 0x8000
