@@ -654,6 +654,7 @@ static void add_instance(long id, long definition, float x, float y, float z)
 	fake.instances[index].id = id;
 	fake.instances[index].definition = definition;
 	fake.instances[index].baked = 0;
+	fake.instances[index].still = 0;
 	fake.instances[index].field_awaited = 0;
 	identity(&fake.frames[index][0], x, y, z);
 	fake.frame_counts[index] = 1;
@@ -963,6 +964,39 @@ static void baked_case(void)
 	count = world_proxies_window(camera, proxies, owners, 3, &dynamic_count);
 	CHECK(count == 3 && dynamic_count == 2 && owners[2] == 30, "three: %ld, %ld dynamic, the last %ld", count,
 		dynamic_count, owners[2]);
+}
+
+/* the objects that never move (world_rt_source_still): their shapes after
+the moving objects' and before the static scenery the field holds, among
+the dynamic objects' but not the moving ones' */
+static void still_case(void)
+{
+	float const camera[3] = { -5.0f, 0.0f, 1.0f };
+	struct world_proxy proxies[WORLD_PROXY_MAXIMUM_PER_WINDOW];
+	long owners[WORLD_PROXY_MAXIMUM_PER_WINDOW], count;
+
+	one_sphere_definition();
+	fake.frustum = 0;
+	/* (a still sphere nearest, a baked one, a moving one, a still one, a
+	moving one farthest) */
+	add_instance(40, 0, -4.0f, 0.0f, 1.0f);
+	fake.instances[0].still = 1;
+	add_instance(41, 0, -3.0f, 0.0f, 1.0f);
+	fake.instances[1].baked = 1;
+	fake.instances[1].still = 1;
+	add_instance(42, 0, -2.0f, 0.0f, 1.0f);
+	add_instance(43, 0, 0.0f, 0.0f, 1.0f);
+	fake.instances[3].still = 1;
+	add_instance(44, 0, 3.0f, 0.0f, 1.0f);
+	count = world_proxies_window(camera, proxies, owners, WORLD_PROXY_MAXIMUM_PER_WINDOW, &dynamic_count);
+	CHECK(count == 5 && dynamic_count == 4 && world_proxies_window_moving() == 2, "%ld shapes, %ld dynamic, %ld moving",
+		count, dynamic_count, world_proxies_window_moving());
+	CHECK(owners[0] == 42 && owners[1] == 44 && owners[2] == 40 && owners[3] == 43 && owners[4] == 41,
+		"the order %ld %ld %ld %ld %ld", owners[0], owners[1], owners[2], owners[3], owners[4]);
+	/* (a window too small for all: the moving objects' kept first) */
+	count = world_proxies_window(camera, proxies, owners, 2, &dynamic_count);
+	CHECK(count == 2 && world_proxies_window_moving() == 2 && owners[1] == 44, "two: %ld, %ld moving, the last %ld",
+		count, world_proxies_window_moving(), owners[1]);
 }
 
 /* a vehicle: a body box (node 0, 2 x 1 x 0.8) and a wheel (node 1) */
@@ -1323,6 +1357,8 @@ int main(int argc, char **argv)
 		owner_case();
 	else if (!strcmp(name, "baked"))
 		baked_case();
+	else if (!strcmp(name, "still"))
+		still_case();
 	else if (!strcmp(name, "field"))
 		field_case();
 	else if (!strcmp(name, "none"))

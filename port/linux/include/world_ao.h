@@ -239,7 +239,9 @@ page has a layer (reference, as the lightmap pass's draws give it, 0 or
 more), the dynamic proxies times scenery, the page's texel there), the
 parameters as the block's (xgpu_stream.h's struct xgpu_world_ao_block:
 parameters[1][1] is how many of the proxies are the dynamic objects', the
-static scenery's after them); a model's two-sided shader's cards (cards
+static scenery's after them; parameters[1][2] how many of those first are
+the objects' that can move, the ray-traced lighting's movers' alone, and
+parameters[1][3] 1: given); a model's two-sided shader's cards (cards
 TRUE) about their most open direction (world_ao_cards_occlusion) */
 float world_ao_occlusion(float const parameters[2][4], struct world_sdf_volume const *volume,
 	struct world_proxy const *proxies, long count, float const point[3], float const normal[3], float owner,

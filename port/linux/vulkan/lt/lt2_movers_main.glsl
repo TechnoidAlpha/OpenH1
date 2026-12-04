@@ -155,7 +155,7 @@ void main()
         }
     }
     // (the block's counts are floats: d3d8_device.c's halo_world_ao_window)
-    uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
+    uint count = lt2_proxy_moving_count();
     bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u &&
         (pass.lane[LT2_LANE_MOVERS].w & 1u) == 0u && !(cards && LT2_FOLIAGE_OCCLUSION == 0);
     bool directed = shadowed && direction.w > 0.0 && dot(direction.xyz, direction.xyz) > 0.25;
