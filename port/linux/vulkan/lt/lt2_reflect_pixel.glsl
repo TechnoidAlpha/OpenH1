@@ -149,18 +149,13 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     float derived;
     if (object && (material >= LT2_SCALE_MATERIALS || (bits & 15u) == LT2_EVAL_CLASS_MODEL))
     {
-        // (an object's: its cube map's mean over the mean light about it, above)
-        uint slot = material < LT2_SCALE_MATERIALS ? table.words[LT2_EVAL_WORDS(material) + LT2_EVAL_CUBE_SLOT] : 0u;
-        float cube = slot != 0u && slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS ?
-            uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_MEANS + slot]) : 0.0;
-        lt2_reflect_scale_kind = cube > 0.0 ? LT2_REFLECT_SCALE_MODEL : LT2_REFLECT_SCALE_OBJECT_UNKNOWN;
-        if (!(cube > 0.0))
-            cube = lt2_reflect_cube_typical;
-        // (no probes there: the traced reflection's own luminance, the lift then classic's mean itself)
-        float about = lt2_reflect_surroundings(r.p + n * lt2_ray_lift(wide), n);
-        if (!(about > 0.0))
-            about = lt2_luminance(traced);
-        derived = cube > 0.0 && about > 0.0 ? cube / about : 1.0;
+        // (an object's: the level's relation of classic's art to its traced light (lt2_reflect_scales.comp's
+        // default: the level's classic mean over its traced mean). Its own cube map is a generic one, not the
+        // level's, and its brightness over the mean light about the object compared one cube's brightness with
+        // another light's: a day cube over a night level's light, a hundred and more, every reflection lifted to its
+        // ceiling, the first-person sniper rifle chrome plated on a50)
+        lt2_reflect_scale_kind = LT2_REFLECT_SCALE_MODEL;
+        derived = lt2_reflect_scale_default();
     }
     else
     {
