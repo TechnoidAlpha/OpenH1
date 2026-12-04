@@ -696,9 +696,6 @@ static struct
 	struct stream_pipeline *drawing;
 	int making, said;
 	struct xgpu_vulkan_image *layer, *light;
-	/* (lt2's: the water's refraction traced for the refraction pass's draw
-	being drawn, refraction_textures's; NULL none) */
-	struct xgpu_vulkan_image *refraction;
 	int32_t corners[4];
 	/* (lt2's: the layer known all clear in the submission clean_serial,
 	every texel a draw wrote since taken and cleared by lt2's kernel) */
@@ -4344,10 +4341,6 @@ static int glass_draw(void)
 	if (reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR ||
 		reflection == XGPU_RT_REFLECTION_WATER)
 		return 1;
-	/* (the water's refraction pass too, its layer traced for what lies
-	under the water: glass_trace, refraction_textures) */
-	if (reflection == XGPU_RT_REFLECTION_REFRACTION)
-		return 1;
 	if (reflection != XGPU_RT_REFLECTION_MODEL)
 		return 0;
 	pixel_program_convert(&stream.definition->pixel_program, &pixel);
@@ -4417,11 +4410,6 @@ static struct xgpu_vulkan_image *glass_layer_image(struct xgpu_vulkan_image *ima
 	return image ? image : prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
 }
 
-/* (lane H's, xgpu_vulkan_lt2_reflect.c: the water's refraction traced for
-the refraction pass, as xgpu_vulkan_lt2_reflect_water's; for
-xgpu_vulkan_lt2.h's lane H section) */
-struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_refract(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
-
 /* Just before a glass draw (the struct glass above): its layer drawn, its
 mirror rays traced into the light its reflection reads, by lt2
 (xgpu_vulkan_lt2_reflect_glass_ready: drawn since the frame's pre-pass
@@ -4482,8 +4470,6 @@ static void glass_trace(const struct draw_input *input)
 	{
 		struct xgpu_vulkan_image *light = NULL;
 		int keeps_clean = xgpu_vulkan_image_storage(glass.layer);
-		int refracting = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes) ==
-			XGPU_RT_REFLECTION_REFRACTION;
 
 		/* (the draw's own scissor, where the game bounds it (halo_draw_bounds):
 		the layer cleared, drawn and traced there alone) */
@@ -4514,25 +4500,15 @@ static void glass_trace(const struct draw_input *input)
 					zero, 1.0f, 0);
 			glass.clean = 0;
 			/* (the level's water its own kernel: a ray a block of the
-			lighting's resolution, no reflection scale; its refraction pass's,
-			what lies under it, for refraction_textures) */
+			lighting's resolution, no reflection scale) */
 			if (glass_layer_draw(input))
-				light = refracting ? xgpu_vulkan_lt2_reflect_refract(glass.layer, rectangle) :
-					XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes) == XGPU_RT_REFLECTION_WATER ?
+				light = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes) == XGPU_RT_REFLECTION_WATER ?
 					xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle) :
 					xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle);
 			/* (the kernel took and cleared what the draw wrote: the layer
 			clean for the next, in this submission) */
 			glass.clean = light && keeps_clean;
 			glass.clean_serial = xgpu_vulkan_serial();
-		}
-		/* (the refraction pass's: its traced light for its draw, the glass's
-		light as it was) */
-		if (refracting)
-		{
-			glass.refraction = light;
-			targets_bind();
-			return;
 		}
 		if (light)
 			xgpu_vulkan_lt_glass_set(light);
@@ -4591,31 +4567,6 @@ static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_T
 	{
 		xgpu_vulkan_fail("water refraction: not drawn (pipeline %u): %s", (unsigned)stream.pipeline_id, why);
 		return 0;
-	}
-	/* (lt2: what lies under the water traced for this draw (glass_trace),
-	in the screen's place: xgpu_spirv.c's water_refraction reads it at the
-	pixel; none traced (lt2 not ready), the screen as it is, unbent) */
-	if (xgpu_vulkan_lt2_on() && glass.refraction)
-	{
-		memset(&sampler, 0, sizeof(sampler));
-		sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
-		sampler.anisotropy = 1;
-		sampler.mip = XGPU_VULKAN_MIP_NONE;
-		sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_POINT;
-		textures[REFRACTION_SCREEN_BINDING].kind = XGPU_VULKAN_IMAGE_2D;
-		textures[REFRACTION_SCREEN_BINDING].sampler = xgpu_vulkan_sampler(&sampler);
-		textures[REFRACTION_SCREEN_BINDING].image = glass.refraction;
-		textures[REFRACTION_DEPTH_BINDING].kind = XGPU_VULKAN_IMAGE_2D;
-		textures[REFRACTION_DEPTH_BINDING].sampler = xgpu_vulkan_sampler(&sampler);
-		textures[REFRACTION_DEPTH_BINDING].image = depth_copy;
-		glass.refraction = NULL;
-		if (!refraction.said)
-		{
-			refraction.said = 1;
-			host_logf(HOST_LOG_INFO, "vulkan: water refraction: what lies under the water traced along the bent ray (lt2, "
-				"pipeline %u first)", (unsigned)stream.pipeline_id);
-		}
-		return 1;
 	}
 	xgpu_vulkan_image_copy(color, 0, 0, refraction.screen, 0, 0);
 	memset(&sampler, 0, sizeof(sampler));

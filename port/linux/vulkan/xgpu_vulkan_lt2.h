@@ -353,8 +353,8 @@ int xgpu_vulkan_lt2_dispatch_indirect(struct xgpu_vulkan_lt2_frame *frame, const
 	uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count);
 /* the piece of outside work lt2's dispatches share (xgpu_vulkan_lt2.c's
 lt2_section) ended now, its barrier after the work recorded: by a caller that
-dispatches between the stream's draws (the glass, water and refraction
-traces, xgpu_vulkan_lt2_reflect.c), before the draws resume. Left open, the
+dispatches between the stream's draws (the glass and water traces,
+xgpu_vulkan_lt2_reflect.c), before the draws resume. Left open, the
 piece's end was recorded at the next dispatch, inside the render pass begun
 meanwhile (VUID-vkCmdPipelineBarrier-srcStageMask-09556) */
 void xgpu_vulkan_lt2_section_end(void);
