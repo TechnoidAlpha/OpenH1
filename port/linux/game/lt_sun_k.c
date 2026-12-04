@@ -51,7 +51,9 @@ does; a plain line in x gave b30 0.87 to 0.52 as the bound went from
   sun (a30's slope 1.44 without the sky term, 1.22 with it).
 With them the exports' k holds across the bounds 0.4, 0.6, 0.8 and 1
 (b30 1.05 1.09 1.05 1.00; a30 1.29 1.22 1.25 1.22; a50 0.18 0.18 0.20
-0.21), and twelve thousand points of eight sky rays give the same.
+0.21: sixty thousand points). In the game, LT_SUN_K_SAMPLES of them, eight sky
+rays each: twelve thousand left the lowest bound's fit too noisy (a50 0.157
++- 0.016 there) for the bounds' check.
 
 The answer is the fit over every point (the bound 1); the three lower
 bounds check it. Not taken, 1 kept and the reason logged, never an
@@ -97,7 +99,7 @@ unsigned long long SDL_GetTicksNS(void);
 
 /* ---------- constants */
 
-#define LT_SUN_K_SAMPLES 12000
+#define LT_SUN_K_SAMPLES 48000
 #define LT_SUN_K_SKY_RAYS 8
 /* the fills taken as terms at most */
 #define LT_SUN_K_FILLS 6
