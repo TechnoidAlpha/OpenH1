@@ -1834,13 +1834,13 @@ static const struct config_setting config_settings[] =
 		"host's, on every machine (a Legacy game's players turn)." GRAPHICS_CHOOSES },
 	/* (port/linux/game/ragdolls.c, in the builds whose host runs Jolt:
 	HALO_PORT_RAGDOLLS; Video Setup's Ragdolls. Live) */
-	{ "display.ragdolls", _config_boolean, "false", "HALO_RAGDOLLS", _environment_value, _platform_desktop,
+	{ "display.ragdolls", _config_boolean, "true", "HALO_RAGDOLLS", _environment_value, _platform_desktop,
 		"true: a character killed plays its death animation and falls limp\n"
 		"partway through it, as in Halo 2 and 3 (one thrown into the air by an\n"
 		"explosion or a melee blow flies in its airborne death animation and\n"
 		"goes limp where it lands; one a vehicle hits goes limp at once and\n"
 		"rolls over the hood or off the side), and comes to rest where it\n"
-		"lands (Jolt Physics). false (the default): its death\n"
+		"lands (Jolt Physics); the default. false: its death\n"
 		"animation, as on the Xbox. Drawing only: the body, hit boxes, saved\n"
 		"games and the network are as before, and each machine of a network\n"
 		"game has its own. The idea is from jojoxdk's Halo 1 MCC Box3D Physics\n"

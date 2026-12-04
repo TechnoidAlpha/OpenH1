@@ -1,7 +1,7 @@
 /*
 RAGDOLLS.C
 
-Ragdolls (display.ragdolls, off by default; Advanced Graphics' RAGDOLLS): a
+Ragdolls (display.ragdolls, on by default; Advanced Graphics' RAGDOLLS): a
 character killed goes limp and falls as a body falls - knocked by the blow
 that killed it, its arms and legs thrown apart by a grenade's blast - and
 comes to rest on the ground, the steps or the rocks it lands on, instead of
