@@ -347,6 +347,11 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model.frag", lt_material_draw_model_spirv,
 			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
+		/* (the same with the check's outputs: HALO_LT_MATERIAL_CHECK) */
+		{ "material_draw_check.frag", lt_material_draw_check_spirv,
+			sizeof(lt_material_draw_check_spirv) / sizeof(uint32_t) },
+		{ "material_draw_model_check.frag", lt_material_draw_model_check_spirv,
+			sizeof(lt_material_draw_model_check_spirv) / sizeof(uint32_t) },
 		/* (the light applied once: xgpu_vulkan_lt_compose) */
 		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
 		/* (the sky map: xgpu_vulkan_lt_sky.c) */

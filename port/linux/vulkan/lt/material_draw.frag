@@ -145,12 +145,19 @@ layout(location = 4) out uvec4 guides;
 // to the lit colour (lt/compose.frag: (1 - a) colour + rgb; lt/material.glsl's material_model_at); 0 none (the
 // structure's, whose fog is drawn after it by the fog's own passes)
 layout(location = 5) out vec4 fog;
-// (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
-// pass's, xgpu_vulkan_stream.c's check)
-layout(location = 6) out vec4 check;
+// (HALO_LT_MATERIAL_CHECK, the CHECK variants, whose pipelines alone have their attachments bound: the evaluation's
+// T and M, against classic's own texture pass's, xgpu_vulkan_stream.c's check)
 // (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
 // first-person weapon's; 0 none; gba the structure's self-illumination S, gamma)
+#ifdef CHECK
+layout(location = 6) out vec4 check;
 layout(location = 7) out vec4 klass;
+#else
+// (not checking: no attachment at 6 or 7, so no output there (a write to an output with no attachment is a
+// validation warning, the log's noise); written as plain values the compiler drops)
+vec4 check;
+vec4 klass;
+#endif
 
 #include "material.glsl"
 

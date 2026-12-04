@@ -591,6 +591,11 @@ static struct
 	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; the
 	one the draw being made takes) */
 	VkShaderModule fragment_model, fragment_drawn;
+	/* (the two with the check's outputs, lt/material_draw.frag's CHECK:
+	checking, the attachments at 6 and 7 bound; and whether the pipelines
+	made were made checking, check_made) */
+	VkShaderModule fragment_check, fragment_model_check;
+	int check_made;
 	/* the light pass's inputs and guides as the material draws write them
 	(lt/material_draw.frag's inputs and guides: RGBA32Uint, the pre-pass's
 	size), beside the twins' (HALO_LT_MATERIAL_CHECK compares them word for
@@ -7193,8 +7198,11 @@ static int material_draw(const struct draw_input *input)
 		material.check_definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_definitions));
 		material.fragment = xgpu_vulkan_lt_kernel("material_draw.frag");
 		material.fragment_model = xgpu_vulkan_lt_kernel("material_draw_model.frag");
+		material.fragment_check = xgpu_vulkan_lt_kernel("material_draw_check.frag");
+		material.fragment_model_check = xgpu_vulkan_lt_kernel("material_draw_model_check.frag");
+		material.check_made = material.check > 0;
 		if (!material.definitions || !material.entries || !material.check_entries || !material.check_definitions ||
-			!material.fragment || !material.fragment_model)
+			!material.fragment || !material.fragment_model || !material.fragment_check || !material.fragment_model_check)
 		{
 			material.failed = 1;
 			return 1;
@@ -7214,6 +7222,13 @@ static int material_draw(const struct draw_input *input)
 	takes it: no light left to its pixels; the evaluation reads none of it
 	but the check's reproduction) */
 	lit.key.pixel.per_pixel_lighting = lit.pixel_program.per_pixel_lighting = 0;
+	/* (the check turned on or off: every pipeline made again, with or
+	without the check's outputs) */
+	if (material.check_made != (material.check > 0))
+	{
+		material.check_made = material.check > 0;
+		memset(material.definitions, 0, XGPU_STREAM_PIPELINES * sizeof(*material.definitions));
+	}
 	entry = &material.entries[id];
 	if (memcmp(&lit, &material.definitions[id], sizeof(lit)))
 	{
@@ -7237,7 +7252,8 @@ static int material_draw(const struct draw_input *input)
 		material.check_definitions[id].pixel_program.per_pixel_lighting = 0;
 		material.check_definitions[id].key.pixel.texture_modes &= ~XGPU_TEXTURE_MODES_RT_REFLECTION;
 	}
-	material.fragment_drawn = model ? material.fragment_model : material.fragment;
+	material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
+		model ? material.fragment_model : material.fragment;
 	if (!stream.preparing)
 		material_bind(1);
 	if (!material.logged && !stream.preparing)

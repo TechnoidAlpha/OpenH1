@@ -49,6 +49,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (the engine's material pass: xgpu_vulkan_stream.c's material_draw, ~/dev/rt2-material-pass.md M1b)
            ("lt_material_draw_spirv", "material_draw.frag", []),
            ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"]),
+           # (and with the check's outputs, HALO_LT_MATERIAL_CHECK: its attachments bound)
+           ("lt_material_draw_check_spirv", "material_draw.frag", ["CHECK"]),
+           ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),
            # (the light applied once, M3: xgpu_vulkan_lt.c's xgpu_vulkan_lt_compose)
            ("lt_compose_spirv", "compose.frag", []),
            # (the sky map: xgpu_vulkan_lt_sky.c)
@@ -76,10 +79,14 @@ LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, ["LT_RQ_PROC
 
 def kernel_name(source: str, defines=()) -> str:
     """the kernel's name in the backend (xgpu_vulkan_lt_kernel's; a reload's <name>.spv): its source's, a variant's
-    with its define (material_draw.frag's MODEL: material_draw_model.frag)"""
+    with its defines (material_draw.frag's MODEL: material_draw_model.frag; CHECK: material_draw_check.frag; both:
+    material_draw_model_check.frag)"""
+    stem, dot, suffix = source.rpartition(".")
     if "MODEL" in defines:
-        return source.replace(".frag", "_model.frag")
-    return source
+        stem += "_model"
+    if "CHECK" in defines:
+        stem += "_check"
+    return stem + dot + suffix
 
 
 def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
