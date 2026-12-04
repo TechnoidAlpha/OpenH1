@@ -213,6 +213,10 @@ struct host_render_backend
 	void (*visibility_begin)(void *context);
 	void (*visibility_end)(void *context, const struct xgpu_stream_visibility_end *record);
 	void (*visibility_rays)(void *context, const struct xgpu_stream_visibility_rays *record);
+	/* lt2's effects (xgpu_stream.h's LT_EFFECTS) */
+	void (*lt_effects)(void *context, const struct xgpu_stream_lt_effects *record);
+	/* the ray-traced lighting's materials' names (xgpu_stream.h's LT_MATERIAL_NAMES) */
+	void (*lt_material_names)(void *context, const struct xgpu_stream_lt_material_names *record);
 	void (*visibility_frame)(void *context);
 
 	void (*present)(void *context, uint32_t back_buffer);
@@ -229,6 +233,9 @@ struct host_render_backend
 	/* The menu's scene (loading_scene.h), unchecked bytes the backend
 	validates; copied before returning, none clears it. */
 	void (*loading_scene)(void *context, const void *data, uint32_t bytes);
+	/* debug.agent_link's command to the renderer (xgpu_stream.h's
+	DEV_COMMAND): its text, bytes long, not terminated, unchecked */
+	void (*dev_command)(void *context, const char *text, uint32_t bytes);
 	/* the load's progress, 0 to 1 (unchecked: the backend clamps it) */
 	void (*loading_progress)(void *context, float progress);
 	/* the sweep following the progress (1, the Xbox's) or looping (0) */
@@ -236,6 +243,10 @@ struct host_render_backend
 	/* a line under the words: its coverage, width by height (checked;
 	copied before returning); NULL clears it */
 	void (*loading_caption)(void *context, const unsigned char *coverage, uint32_t width, uint32_t height);
+	/* while a map's preparation has compiled shaders for a while: how many
+	it has made of how many asked for so far (nonzero); 0 otherwise, or
+	NULL: no line of it (host_render_stream.c's preparation caption) */
+	int (*preparation_progress)(void *context, uint32_t *done, uint32_t *total);
 
 	/* nonzero if the block and cells are made */
 	int (*dynamic_lights_prepare)(void *context);

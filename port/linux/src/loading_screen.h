@@ -33,5 +33,9 @@ void halo_loading_screen_progress(float progress, char const *caption);
 
 /* Gives the screen back: the next picture the game draws is shown. */
 void halo_loading_screen_end(void);
+/* the pieces of the line the host shows while a map's preparation compiles
+shaders ("PREPARING SHADERS n OF m"), lettered and sent to it as the map's
+preparation begins (d3d8_device.c) */
+void halo_loading_glyphs_send(void);
 
 #endif

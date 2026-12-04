@@ -178,9 +178,16 @@ static boolean objects_made(void)
 
 	if (motion_vectors.objects)
 		return TRUE;
-	motion_vectors.objects = (struct motion_object *)calloc(MOTION_OBJECTS, sizeof(*motion_vectors.objects));
-	motion_vectors.nodes = (motion_node *)calloc((size_t)MOTION_OBJECTS * 2 * MOTION_NODES,
+	/* (malloc and a clear, not calloc: cseries.h makes malloc and free the
+	game's debug allocator but leaves calloc the C library's, and these are
+	freed below with that free) */
+	motion_vectors.objects = (struct motion_object *)malloc(MOTION_OBJECTS * sizeof(*motion_vectors.objects));
+	motion_vectors.nodes = (motion_node *)malloc((size_t)MOTION_OBJECTS * 2 * MOTION_NODES *
 		sizeof(*motion_vectors.nodes));
+	if (motion_vectors.objects)
+		memset(motion_vectors.objects, 0, MOTION_OBJECTS * sizeof(*motion_vectors.objects));
+	if (motion_vectors.nodes)
+		memset(motion_vectors.nodes, 0, (size_t)MOTION_OBJECTS * 2 * MOTION_NODES * sizeof(*motion_vectors.nodes));
 	if (!motion_vectors.objects || !motion_vectors.nodes)
 	{
 		free(motion_vectors.objects);

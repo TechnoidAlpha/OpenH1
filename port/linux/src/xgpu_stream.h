@@ -50,6 +50,8 @@ light-transport pass's light list), which a host of 27 would refuse so. 29:
 COLOR_FILTER, which a host of 28 would not know */
 #define XGPU_STREAM_VERSION 29
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
+/* the longest DEV_COMMAND's text */
+#define XGPU_STREAM_DEV_COMMAND_MOST 4096u
 /* and the picture at its own size after it, where there is one (loading_art.h's LOADING_ART_SOURCE_BYTES) */
 #define XGPU_STREAM_LOADING_ART_SOURCE_BYTES (1600u * 1200u * 4u)
 
@@ -394,7 +396,36 @@ enum
 	(xgpu_backend_visibility_rays) in place of BEGIN, the test's draws and
 	END */
 	XGPU_STREAM_VISIBILITY_RAYS,
+	/* lt2's effects (the ray-traced lighting on): an effect
+	group's geometry in the world, before its draw, whose texture is that
+	draw's stage 0 (xgpu_backend_lt_effects) */
+	XGPU_STREAM_LT_EFFECTS,
+	/* the ray-traced lighting's materials' names: each evaluated
+	material's shader's tag path, as the material is made
+	(xgpu_backend_lt_material_names) */
+	XGPU_STREAM_LT_MATERIAL_NAMES,
+	/* debug.agent_link's commands to the host's renderer, a developer's
+	(port/linux/src/agent_link.c; xgpu_backend_dev_command): value the
+	text's byte count, followed by the text ("set NAME=value -NAME ...",
+	"reload <folder>"); sent only with the link on */
+	XGPU_STREAM_DEV_COMMAND,
+	/* a piece of the loading screen's line of the shaders' preparation
+	(xgpu_backend_loading_glyph): value the byte count, followed by the
+	piece (XGPU_STREAM_GLYPH_*), a width and a height (uint32_t) and that
+	many bytes of its coverage, as a caption's; the host letters "PREPARING
+	SHADERS n OF m" from them while a map's preparation compiles
+	(host_render_stream.c's preparation caption) */
+	XGPU_STREAM_LOADING_GLYPH,
 	XGPU_STREAM_RECORD_TYPES,
+};
+/* the pieces: the words, the ten digits, "OF", and the line under it */
+enum
+{
+	XGPU_STREAM_GLYPH_PREPARING,
+	XGPU_STREAM_GLYPH_DIGIT_0,
+	XGPU_STREAM_GLYPH_OF = XGPU_STREAM_GLYPH_DIGIT_0 + 10,
+	XGPU_STREAM_GLYPH_FIRST_START,
+	XGPU_STREAM_GLYPHS
 };
 
 /* a record of no more than its header: SKIP, INVALIDATE, FLUSH,
@@ -1484,6 +1515,93 @@ struct xgpu_stream_visibility_rays
 	float eye[3], corner[3], across[3], down[3];
 };
 
+/* LT_EFFECTS: lt2's effects in reflections (xgpu_vulkan_lt2.h's lane I,
+port/linux/src/lt2_effects_capture.c). One effect group of the game's
+(rasterizer_xbox_transparent_geometry.c: a particle system's or a weapon's
+sprites, a contrail, lightning: a shader_effect's dynamic geometry), sent
+just before the group's draw, whose stage 0 is the group's bitmap: count
+quads (struct xgpu_lt_effect, at most XGPU_STREAM_LT_EFFECTS_MOST) at
+data, in the world's units; and the eye of the window it is drawn in. Read
+by the renderer alone; nothing of the game's state is in it. */
+#define XGPU_STREAM_LT_EFFECTS_MOST 4096u
+/* a quad (64 bytes, 16 words, as lt/lt2_effects.glsl reads it): its middle,
+its half axes along (s, -1 to 1) and across (t, -1 to 1: across at s is
+across x (1 + taper x s), a ribbon's segment widening along it), its map's
+coordinates at the middle and their change along s and t (half floats:
+uv = middle + s along + t across), its colour at s -1 and s 1 (RGBA8, the
+vertices' D3DCOLOR as drawn: red in bits 16 to 23, alpha 24 to 31), and
+its kind and the group's draw (XGPU_LT_EFFECT_*; bits 16 on the
+renderer's: its texture's tile) */
+struct xgpu_lt_effect
+{
+	float middle[3];
+	uint32_t flags;
+	float along[3];
+	float taper;
+	float across[3];
+	uint32_t uv_middle, uv_along, uv_across;
+	uint32_t colour[2];
+};
+/* the kind (flags' low 2 bits): how the quad turns for a ray from
+elsewhere than the eye it was made for (its orientation as the game makes
+it, each a function of that eye): FACING, a sprite parallel to the view's
+plane (or facing the eye), turned as a whole as the line of sight to its
+middle turns; AXIAL, a sprite or ribbon turned about its along axis toward
+the eye, turned about that axis as the line of sight does; FIXED, one
+whose orientation is its own (a sprite perpendicular to its direction, a
+flat ribbon) */
+#define XGPU_LT_EFFECT_FACING 0u
+#define XGPU_LT_EFFECT_AXIAL 1u
+#define XGPU_LT_EFFECT_FIXED 2u
+/* the group's framebuffer blend function (bits 2 to 4:
+_framebuffer_blend_function_*, 0 alpha blend .. 7 alpha multiply add) */
+#define XGPU_LT_EFFECT_BLEND_SHIFT 2u
+/* the game leaves its colour for the light to multiply (a particle that is
+not self-illuminated: _rasterizer_geometry_lit_bit) */
+#define XGPU_LT_EFFECT_LIT (1u << 5)
+/* the map's u, v clamped (else wrapped: the shader's primary map flags) */
+#define XGPU_LT_EFFECT_CLAMP_U (1u << 6)
+#define XGPU_LT_EFFECT_CLAMP_V (1u << 7)
+/* the first-person weapon's (a muzzle flash in the viewer's hand) */
+#define XGPU_LT_EFFECT_FIRST_PERSON (1u << 8)
+#define XGPU_LT_EFFECT_TILE_SHIFT 16u
+struct xgpu_stream_lt_effects
+{
+	uint32_t header;
+	uint32_t count;
+	uint32_t data, size;
+	float eye[3];
+	uint32_t pad;
+};
+/* (the guest's: xgpu_stream_encode.c) one LT_EFFECTS record */
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3]);
+
+/* LT_MATERIAL_NAMES: the ray-traced lighting's materials named (lt2's
+material table, port/assets/rt/materials.toml, is keyed by them, and the
+renderer's logs name a material so: xgpu_vulkan_lt2_materials.c). count
+names (struct xgpu_lt_material_name, at most
+XGPU_STREAM_LT_MATERIAL_NAMES_MOST) at data, sent as the materials are made
+(port/linux/game/lt2_material_names.c): each an evaluated material's index
+(struct xgpu_world_rt_material_eval's) and its shader's tag path, as the
+game names it (backslashes; cut to fit, NUL-terminated). count 0: every
+name forgotten (the map let go of). Nothing of the game's state is in it */
+#define XGPU_STREAM_LT_MATERIAL_NAMES_MOST 64u
+#define XGPU_LT_MATERIAL_NAME_BYTES 252u
+struct xgpu_lt_material_name
+{
+	uint32_t index;
+	char name[XGPU_LT_MATERIAL_NAME_BYTES];
+};
+struct xgpu_stream_lt_material_names
+{
+	uint32_t header;
+	uint32_t count;
+	uint32_t data, size;
+};
+/* (the guest's: xgpu_stream_encode.c) one LT_MATERIAL_NAMES record (count
+0: the forgetting) */
+void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count);
+
 struct xgpu_stream_visibility_end
 {
 	uint32_t header;
@@ -1615,8 +1733,7 @@ struct xgpu_stream_rt_bounce
 whose lt_lights.h has the game's copy of the light, the same: change both):
 count lights (0 to XGPU_STREAM_LT_LIGHTS_MAXIMUM, 144 bytes each) inline at
 lights (none: 0), the window (0 to 3) and the game's count of lists sent.
-A list turns the pass on (display.ray_traced_lighting, where HALO_LT_E1 does
-not say); window -1, with none, turns it off; window -2, with none, turns
+A list turns the ray-traced lighting on (display.ray_traced_lighting); window -1, with none, turns it off; window -2, with none, turns
 it on before its first list (as a map is prepared, so that its shaders are
 the pass's variant: lt_lights.c's lt_lights_announce) */
 #define XGPU_STREAM_LT_LIGHTS_MAXIMUM 1024
@@ -1634,6 +1751,10 @@ enum
 	world_rt_lamps), not a light: the backend takes the frame's whole
 	(xgpu_vulkan_lt_lights.c's xgpu_vulkan_lt_object_lamps) */
 	XGPU_LT_LIGHT_OBJECT_EMITTER,
+	/* the BSP's default lighting, not a light (lt_lights.h has its
+	members): the backend keeps the window's last (xgpu_vulkan_lt_lights.c's
+	xgpu_vulkan_lt_default_lighting) */
+	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
 };
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags: an additive part drawn
 from both sides, which glows toward both */
@@ -2001,7 +2122,7 @@ where nothing moved: the scene is built again only then) */
 /* (_GLOWS, id 0) the frame's glows (struct xgpu_world_rt_glow, count of
 them, at most XGPU_WORLD_RT_GLOWS, by their instances' order): each GLOW
 instance's additive material's draw as its object's draw sets it now, the
-light tree's evaluation of that glow's emission (lt/light_tree.glsl's
+light tree's evaluation of that glow's emission (the old light tree's
 tree_glow), sent as they change; a GLOW instance with none lights nothing */
 #define XGPU_WORLD_AO_MESH_GLOWS 10u
 /* (_INSTANCE_FACTS, id 0; with the ray-traced lighting, #1699) facts of
@@ -2081,7 +2202,7 @@ its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
 #define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
 #define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
 #define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
-/* (the light transport's reflections, lt/indirect.glsl: how much a
+/* (the light transport's reflections, the old light pass: how much a
 surface reflects, from its shader, in the flags' high bits: its specular
 mask the bump map's alpha (an environment's "bump map is specular mask"), or
 the multipurpose map's (a model's), else the base map's; and its reflection's
@@ -2240,7 +2361,7 @@ struct xgpu_world_rt_pose
 	uint32_t mesh, owner, node_count, key;
 	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 };
-/* a glow (384 bytes, 96 words, read so by lt/light_tree.glsl's tree_glow):
+/* a glow (384 bytes, 96 words, read so by the old light tree's tree_glow):
 a transparent generic or chicago shader drawn adding (an object's additive
 part: a Pelican's bay lights, a Banshee's exhaust) as its object's draw
 draws it this frame (rasterizer_xbox_transparent_geometry.c's
@@ -2384,6 +2505,10 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_element, 6);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_layout_define, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_stream, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertices, 12);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_lt_effect, 64);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_effects, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_lt_material_name, 256);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_material_names, 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_immediate, 28);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_block, 6192);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_halos, 192);

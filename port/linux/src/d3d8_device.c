@@ -32,6 +32,7 @@ Conventions carried over from the Xbox:
 #include "xgpu_images.h"
 #include "xgpu_manifest.h"
 #include "xgpu_stream.h"
+#include "loading_screen.h"
 #include "frame_pacing.h"
 #include "sdl_platform.h"
 #include "halo_ui_pointer.h"
@@ -353,8 +354,10 @@ static double render_scale_output_pixels;
 #ifdef SUPERSAMPLING
 
 /* display.render_scale's 0 (a computer's default) while NVIDIA DLSS
-upscales the ray-traced lighting (display.temporal_aa "dlss", its Ray
-Reconstruction reconstructing the view: halo_motion_ray_reconstructed):
+upscales the ray-traced lighting (display.temporal_aa "dlss": its Ray
+Reconstruction reconstructing the view, halo_motion_ray_reconstructed, or
+its Super Resolution upscaling it, as with lt2's light, which needs no
+reconstruction: NVIDIA's Auto mode is both techniques'):
 NVIDIA's DLSS Auto mode, the default mode for the output's resolution
 (NVIDIA RTX UI Developer Guidelines, "Default DLSS Mode"; the DLSS
 Programming Guide 310.6.0, 3.2.1): below 1920x1080 none (1, DLAA here),
@@ -366,8 +369,7 @@ static float render_scale_dlss_auto(void)
 {
 	double pixels = render_scale_output_pixels;
 
-	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !halo_motion_ray_reconstructed() ||
-		!(pixels > 0.0))
+	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
 	{
 		return 0.0f;
 	}
@@ -560,6 +562,9 @@ static struct
 	display.hdr_ui_nits as last sent to the backend (sent: once at least) */
 	BOOL active, sent;
 	int mode, paper_white_nits, paper_white, ui_nits;
+	/* (the camera's) display.rt_auto_exposure, as last sent (the mode's
+	XGPU_HDR_MODE_AUTO_EXPOSURE) */
+	int auto_exposure;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most; #1123) */
 	int boost;
@@ -3354,10 +3359,10 @@ static void hdr_read(void)
 	/* (the settings, read again as they change: config_changes; the
 	display is asked every frame) */
 	static unsigned long read_at = (unsigned long)-1;
-	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read;
+	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read, auto_exposure_read;
 	float headroom = 1.0f;
 	BOOL display = FALSE, active = FALSE;
-	int setting, paper_white, paper_white_nits, ui_nits, mode;
+	int setting, paper_white, paper_white_nits, ui_nits, mode, auto_exposure = 0;
 
 	if (read_at != config_changes())
 	{
@@ -3368,6 +3373,7 @@ static void hdr_read(void)
 		ui_nits_read = (int)config_integer("display.hdr_ui_nits");
 		mode_read = config_string("display.hdr_mode") && !strcmp(config_string("display.hdr_mode"), "punchy") ?
 			XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
+		auto_exposure_read = config_boolean("display.rt_auto_exposure") ? 1 : 0;
 		/* (display.hdr_highlight_boost: the draws' tags take it as they are
 		made, #1123) */
 		hdr.boost = (int)config_integer("display.hdr_highlight_boost");
@@ -3392,6 +3398,10 @@ static void hdr_read(void)
 		{
 			active = TRUE;
 			mode = XGPU_HDR_MODE_CAMERA;
+			/* (display.rt_auto_exposure: the camera's exposure metered and
+			adapted, xgpu_hdr.h's XGPU_HDR_CAMERA_KEY; the bit the backend
+			takes off the mode) */
+			auto_exposure = auto_exposure_read;
 		}
 	}
 #ifdef HALO_VR
@@ -3439,17 +3449,20 @@ static void hdr_read(void)
 	if (active != hdr.active)
 	{
 		platform_log("HDR: %s (display.hdr \"%s\", %s)", active ? "on" : "off", config_string("display.hdr"),
-			mode == XGPU_HDR_MODE_CAMERA ? "the ray-traced lighting's camera" : mode == XGPU_HDR_MODE_PUNCHY ?
+			mode == XGPU_HDR_MODE_CAMERA ? (auto_exposure ? "the ray-traced lighting's camera, its exposure adapting" :
+			"the ray-traced lighting's camera") : mode == XGPU_HDR_MODE_PUNCHY ?
 			"punchy" : "faithful");
 		hdr.active = active;
 		render_targets_evict();
 	}
-	if (!hdr.sent || mode != hdr.mode || paper_white_nits != hdr.paper_white_nits || paper_white != hdr.paper_white ||
-		ui_nits != hdr.ui_nits || active != hdr.active)
+	if (!hdr.sent || mode != hdr.mode || auto_exposure != hdr.auto_exposure || paper_white_nits != hdr.paper_white_nits ||
+		paper_white != hdr.paper_white || ui_nits != hdr.ui_nits || active != hdr.active)
 	{
-		xgpu_backend_hdr(active, mode, paper_white_nits, paper_white, ui_nits);
+		xgpu_backend_hdr(active, mode | (auto_exposure ? XGPU_HDR_MODE_AUTO_EXPOSURE : 0), paper_white_nits,
+			paper_white, ui_nits);
 		hdr.sent = TRUE;
 		hdr.mode = mode;
+		hdr.auto_exposure = auto_exposure;
 		hdr.paper_white_nits = paper_white_nits;
 		hdr.paper_white = paper_white;
 		hdr.ui_nits = ui_nits;
@@ -8308,6 +8321,9 @@ void halo_gpu_prepare(int new_map)
 	lt_lights_update();
 	if (device.gl_ready)
 	{
+		/* (the pieces of the loading screen's line while the preparation
+		compiles shaders: sdl_platform.c) */
+		halo_loading_glyphs_send();
 		xgpu_backend_prepare();
 		rt_shadows_prepare();
 	}
@@ -9608,7 +9624,7 @@ int halo_world_ao_prepass_found(void)
 }
 
 /* the pre-pass's structure lit by the compose (compose_left_out): the light
-pass on, as the backend has it (xgpu_vulkan_lt_mode: HALO_LT_E1, or the
+pass on, as the backend has it (xgpu_vulkan_lt_mode: the ray-traced lighting, or the
 game's light lists), its material draws in the twins' place (the backend's
 material_replacing: not HALO_LT_MATERIAL_CHECK=1), the lists sent as the
 pass says (no HALO_LT_LIGHTS) */

@@ -11127,12 +11127,34 @@ at that pixel, and the pixel's own (the straight ray's) is read. At total
 internal reflection (the eye under the water, past the critical angle) no
 light crosses the surface: none (refract's 0), the reflection Halo adds
 the whole of it. */
+/* whether the screen at the point at (a pixel's place, a vec2) shows what is
+under the water's plane from the eye (water_refraction's test): its depth
+copy's surface there beyond the plane through p, normal plane, from the eye
+(side_eye the eye's side), or nothing there (the far plane, a point at
+infinity) */
+static unsigned int refraction_under(struct module *m, struct pixel_state *state, unsigned int depth_image,
+	unsigned int last, const unsigned int columns[4], unsigned int at, unsigned int p, unsigned int plane,
+	unsigned int side_eye)
+{
+	unsigned int zero = constant_float(m, 0.0f), one = constant_float(m, 1.0f), at_pixel, there, g, side_there;
+
+	at_pixel = ext3(m, GLSL_S_CLAMP, m->t_iv2, op1(m, OP_CONVERT_F_TO_S, m->t_iv2, at),
+		op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 0), constant_int(m, 0) }), last);
+	there = refraction_depth_at(m, state, depth_image, at_pixel);
+	g = fadd(m, 4, fadd(m, 4, fadd(m, 4, fscale(m, 4, columns[0], extract(m, at, 0)), fscale(m, 4, columns[1],
+		extract(m, at, 1))), fscale(m, 4, columns[2], there)), columns[3]);
+	side_there = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, fsub(m, 3, effect_point(m, g), p), plane), zero);
+	return op2(m, OP_LOGICAL_OR, m->t_bool, op2(m, OP_LOGICAL_OR, m->t_bool,
+		compare(m, OP_F_ORD_GREATER_THAN_EQUAL, there, one), compare(m, OP_F_ORD_LESS_THAN_EQUAL, extract(m, g, 3), zero)),
+		op2(m, OP_LOGICAL_NOT_EQUAL, m->t_bool, side_there, side_eye));
+}
+
 static unsigned int water_refraction(struct module *m, struct pixel_state *state)
 {
 	unsigned int sampled_type = type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE);
 	unsigned int image_type = type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE);
 	unsigned int frag, p, eye, v, n, below, t, depth_image, screen, last, pixel, here, f, open, under_length, q, w;
-	unsigned int bent, bent_pixel, there, g, plane, side_eye, side_there, under, at, size, texel, colour;
+	unsigned int bent, plane, side_eye, under, at, size, texel, colour;
 	unsigned int columns[4], rows[4], operands[4], zero = constant_float(m, 0.0f), one = constant_float(m, 1.0f);
 	int index;
 
@@ -11186,19 +11208,40 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 	bent = fdiv(m, 2, xy(m, w), splat(m, 2, extract(m, w, 3)));
 	/* (what the screen shows there under the water's plane, beyond it from
 	the eye) */
-	bent_pixel = ext3(m, GLSL_S_CLAMP, m->t_iv2, op1(m, OP_CONVERT_F_TO_S, m->t_iv2, bent),
-		op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 0), constant_int(m, 0) }), last);
-	there = refraction_depth_at(m, state, depth_image, bent_pixel);
-	g = fadd(m, 4, fadd(m, 4, fadd(m, 4, fscale(m, 4, columns[0], extract(m, bent, 0)), fscale(m, 4, columns[1],
-		extract(m, bent, 1))), fscale(m, 4, columns[2], there)), columns[3]);
 	plane = ext2(m, GLSL_CROSS, m->t_v3, op1(m, OP_DPDX, m->t_v3, p), op1(m, OP_DPDY, m->t_v3, p));
 	side_eye = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, fsub(m, 3, eye, p), plane), zero);
-	side_there = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, fsub(m, 3, effect_point(m, g), p), plane), zero);
-	under = op2(m, OP_LOGICAL_OR, m->t_bool, op2(m, OP_LOGICAL_OR, m->t_bool,
-		compare(m, OP_F_ORD_GREATER_THAN_EQUAL, there, one), compare(m, OP_F_ORD_LESS_THAN_EQUAL, extract(m, g, 3), zero)),
-		op2(m, OP_LOGICAL_NOT_EQUAL, m->t_bool, side_there, side_eye));
+	under = refraction_under(m, state, depth_image, last, columns, bent, p, plane, side_eye);
 	under = op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN, extract(m, w, 3), zero), under);
-	at = select_n(m, 2, under, bent, xy(m, frag));
+	/* port: with the light pass, the first-person weapon is in the window's
+	colour and depth when the water draws (the compose lit it before the
+	transparents; classic draws it after them): a bent point on it took the
+	pixel's own unbent texel, a halo about the weapon where the water's
+	refraction stopped. The weapon is never what lies under the water, and
+	its pixels cannot be told in the depth copy (its stencil mark is not
+	copied), so where the bent point is not under the water the bend is
+	stepped back toward the pixel (3/4, 1/2, 1/4 of it) to the first point
+	that is, the unbent texel only where none is: the halo shrinks to where
+	the occluder covers the whole bend. Only the light pass's refraction
+	(lt_refraction); classic's water draws no refraction pass */
+	{
+		static const float shares[3] = { 0.25f, 0.5f, 0.75f };
+		unsigned int straight = xy(m, frag), offset = fsub(m, 2, bent, straight), w_valid;
+		int k;
+
+		w_valid = compare(m, OP_F_ORD_GREATER_THAN, extract(m, w, 3), zero);
+		at = straight;
+		/* (from the nearest to the pixel out: each farther one that is under
+		the water taken in its place) */
+		for (k = 0; k < 3; k++)
+		{
+			unsigned int point = fadd(m, 2, straight, fscale(m, 2, offset, constant_float(m, shares[k])));
+			unsigned int point_under = op2(m, OP_LOGICAL_AND, m->t_bool, w_valid,
+				refraction_under(m, state, depth_image, last, columns, point, p, plane, side_eye));
+
+			at = select_n(m, 2, point_under, point, at);
+		}
+		at = select_n(m, 2, under, bent, at);
+	}
 	/* the screen there */
 	{
 		unsigned int sampled = load(m, sampled_type, state->refract_screen);

@@ -171,7 +171,10 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_water.h"
 #include "rasterizer/xbox/shader_transparent_chicago_preprocessor.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
+#include "draw_bounds.h" /* port: port/linux/game/draw_bounds.c */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
+/* port: a static BSP glass or water group's bounds (below) */
+static boolean transparent_structure_bounds(struct transparent_geometry_group const *group, real bounds[2][3]);
 
 /* ---------- constants */
 
@@ -1246,6 +1249,9 @@ void rasterizer_transparent_geometry_group_draw(
 {
 	boolean success = TRUE;
 	boolean draw_active_camouflage_groups2 = FALSE;
+	/* port: the group's draws bounded (transparent_structure_bounds) */
+	boolean bounded = FALSE;
+	real bounds[2][3];
 
 	match_assert(
 		"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_transparent_geometry.c",
@@ -1683,6 +1689,27 @@ void rasterizer_transparent_geometry_group_draw(
 
 					/* port: (display.hdr's, until the group is drawn) */
 					halo_hdr_draw_kind(transparent_hdr_kind(group));
+					/* port: a static BSP glass or water group's draws bounded
+					by its vertices' box (draw_bounds.c): the same pixels, only
+					its draws' work narrowed (the ray-traced lighting's glass and
+					water layers, traced within the draw's scissor) */
+					if (!bounded && transparent_structure_bounds(group, bounds))
+					{
+						real low[3], high[3];
+						real_point3d middle;
+
+						middle.x = 0.5f * (bounds[0][0] + bounds[1][0]);
+						middle.y = 0.5f * (bounds[0][1] + bounds[1][1]);
+						middle.z = 0.5f * (bounds[0][2] + bounds[1][2]);
+						low[0] = bounds[0][0] - middle.x;
+						low[1] = bounds[0][1] - middle.y;
+						low[2] = bounds[0][2] - middle.z;
+						high[0] = bounds[1][0] - middle.x;
+						high[1] = bounds[1][1] - middle.y;
+						high[2] = bounds[1][2] - middle.z;
+						draw_bounds_box(&middle, global_forward3d, global_left3d, global_up3d, low, high);
+						bounded = TRUE;
+					}
 					/* port: debug.render_marks: the group's object, shader or
 					maker (port/linux/game/render_marks.c) */
 					render_marks_transparent(group, group->geometry_flags, group->object_index, group->shader,
@@ -2131,7 +2158,70 @@ void rasterizer_transparent_geometry_group_draw(
 										!zsprite && TEST_FLAG(group->geometry_flags, _rasterizer_geometry_vr_thick_bit) ? 2 : 1);
 								}
 #endif
+								/* port: with the ray-traced lighting, lt2's effects in
+								reflections: the group's geometry in the world (its
+								view space's by the inverse above), its blend and its
+								map's addressing, sent before its draw, whose stage 0
+								is its bitmap; once a group (the pass that draws it
+								first). The renderer's alone: nothing of the game's
+								state is read but what is drawn
+								(port/linux/src/lt2_effects_capture.c) */
+								if (lt_lights_pass_on() &&
+									(pass == 0 ||
+										TEST_FLAG(shader_effect->flags,
+											_shader_effect_flags_dont_overdraw_first_person_weapon_bit)))
+								{
+									extern void halo_lt2_effects_group(void const *vertices, short vertex_type,
+										long vertex_count, short const *triangles, long triangle_count,
+										long vertices_per_primitive, short blend_function, unsigned long flags,
+										real const view_to_world[3][4], real const eye[3], real const forward[3]);
+									short peek_type = NONE;
+									long peek_vertex_count = 0;
+									long peek_triangle_count = 0;
+									void const *peek_vertices = rasterizer_dynamic_vertices_peek(
+										group->dynamic_vertex_buffer_index,
+										&peek_type,
+										&peek_vertex_count);
+									short const *peek_triangles = group->dynamic_triangle_buffer_index >= 0 ?
+										rasterizer_dynamic_triangles_peek(
+											group->dynamic_triangle_buffer_index,
+											&peek_triangle_count) :
+										NULL;
+									unsigned long lt2_flags =
+										(TEST_FLAG(group->geometry_flags, _rasterizer_geometry_lit_bit) ? 1 : 0) |
+										(TEST_FLAG(shader_effect->primary_map_flags, _shader_effect_map_u_clamp_bit) ?
+											2 : 0) |
+										(TEST_FLAG(shader_effect->primary_map_flags, _shader_effect_map_v_clamp_bit) ?
+											4 : 0) |
+										(TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) ?
+											8 : 0);
 
+									if (peek_triangles)
+									{
+										/* (the group's triangles alone, from its first) */
+										peek_triangles += 3 * group->first_triangle_index;
+										peek_triangle_count = MIN(peek_triangle_count - group->first_triangle_index,
+											group->triangle_count);
+									}
+									else
+									{
+										peek_triangle_count = group->triangle_count;
+									}
+									if (peek_vertices && group->dynamic_vertex_buffer_index != NONE)
+										halo_lt2_effects_group(
+											peek_vertices,
+											peek_type,
+											peek_vertex_count,
+											peek_triangles,
+											peek_triangle_count,
+											group->dynamic_triangle_buffer_index >= 0 ?
+												0 : -group->dynamic_triangle_buffer_index,
+											shader_effect->framebuffer_blend_function,
+											lt2_flags,
+											(real const (*)[4])vsh_constants__inverse,
+											&global_window_parameters.camera.position.x,
+											&global_window_parameters.camera.forward.i);
+								}
 							}
 							break;
 
@@ -3856,6 +3946,12 @@ void rasterizer_transparent_geometry_group_draw(
 				}
 				/* port: (display.hdr's: the group is drawn) */
 				halo_hdr_draw_kind(HALO_HDR_KIND_NONE);
+				/* port: (its draws' bounds, where it had them, gone) */
+				if (bounded)
+				{
+					draw_bounds_none();
+					bounded = FALSE;
+				}
 
 				if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_no_zbuffer_bit) &&
 					global_window_parameters.rasterizer_target == 0)
@@ -3959,6 +4055,56 @@ static boolean transparent_planar_glass(struct transparent_geometry_group const 
 		length += normal[k] * normal[k];
 	}
 	return length > 0.998f && length < 1.002f;
+}
+
+/* port: a static BSP glass or water group's vertices as a box of the world
+   (all of its vertex buffer's: the triangles drawn are among them), whose
+   place in the view bounds its draws (draw_bounds.c); FALSE none, its draws
+   unbounded. Their positions are the world's as drawn: the structure's
+   vertices are not transformed, and neither glass's nor water's vertex
+   programs move them. */
+static boolean transparent_structure_bounds(struct transparent_geometry_group const *group, real bounds[2][3])
+{
+	struct vertex_buffer const *vertices = group->vertex_buffer;
+	byte *data = NULL;
+	long i, stride;
+	short k;
+	boolean valid = TRUE;
+
+	if (!group->shader || (group->shader->base.type != _shader_type_transparent_glass &&
+		group->shader->base.type != _shader_type_transparent_water) ||
+		group->object_index || group->source_object_index || group->node_matrix_count || group->effect_type ||
+		group->active_camouflage_transparent_source_object_index || group->cortana_hack ||
+		!group->triangle_buffer || !vertices || !vertices->hardware_format || vertices->offset ||
+		vertices->count <= 0 || vertices->count > UNSIGNED_SHORT_MAX ||
+		(vertices->type != _rasterizer_vertex_type_environment_uncompressed &&
+			vertices->type != _rasterizer_vertex_type_environment_compressed))
+	{
+		return FALSE;
+	}
+	stride = rasterizer_geometry_get_vertex_size(vertices->type);
+	IDirect3DVertexBuffer8_Lock(vertices->hardware_format, 0, 0, &data, D3DLOCK_READONLY);
+	if (!data)
+	{
+		return FALSE;
+	}
+	for (i = 0; valid && i < vertices->count; ++i)
+	{
+		real const *p = (real const *)(data + i * stride);
+
+		for (k = 0; k < 3; ++k)
+		{
+			if (!(p[k] > -1000000.0f && p[k] < 1000000.0f))
+			{
+				valid = FALSE;
+				break;
+			}
+			bounds[0][k] = i ? MIN(bounds[0][k], p[k]) : p[k];
+			bounds[1][k] = i ? MAX(bounds[1][k], p[k]) : p[k];
+		}
+	}
+	IDirect3DVertexBuffer8_Unlock(vertices->hardware_format);
+	return valid;
 }
 
 /* port: bound the actual skinned positions once per group, only when planar

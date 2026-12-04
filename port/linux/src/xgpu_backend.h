@@ -1130,6 +1130,13 @@ void xgpu_backend_loading_art(const unsigned char *rgba, const unsigned char *so
 /* The main menu's scene the loading screen draws (loading_scene.h), copied
 before returning; no bytes return to the picture. */
 void xgpu_backend_loading_scene(const void *data, unsigned long bytes);
+/* debug.agent_link: a developer's command to the host's renderer, played
+between frames in the stream's order (xgpu_stream.h's DEV_COMMAND): "set
+NAME=value -NAME ..." (the HALO_LT_* and HALO_LT2_* settings set or unset,
+read again from the next frame) or "reload <folder>" (the light passes'
+kernels read again from <folder>/<source>.spv). The backend's own: the
+Vulkan one's xgpu_vulkan_dev_command; none, nothing */
+void xgpu_backend_dev_command(const char *text);
 /* The load's progress (0 to 1), as the loading screen's sweep is drawn: the
 picture fades out as it completes, as the original's did. */
 void xgpu_backend_loading_progress(float progress);
@@ -1140,5 +1147,9 @@ void xgpu_backend_loading_mode(int follow_progress);
 /* A line under the loading screen's words: its coverage, width by height
 (a byte a pixel, set at four times the 480 lines' size); NULL: none. */
 void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned long width, unsigned long height);
+/* A piece of the line the host shows while a map's preparation compiles
+shaders (xgpu_stream.h's XGPU_STREAM_GLYPH_*): its coverage, as a caption's. */
+void xgpu_backend_loading_glyph(unsigned int piece, const unsigned char *coverage, unsigned long width,
+	unsigned long height);
 
 #endif

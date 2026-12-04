@@ -38,7 +38,6 @@ thread alone, as the core.
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_lt.h"
-#include "xgpu_vulkan_lt_indirect.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -407,11 +406,11 @@ void xgpu_vulkan_rt_bounce_draw(struct xgpu_vulkan_image *inputs, const struct x
 
 void xgpu_vulkan_rt_bounce_end(void)
 {
-	/* (HALO_LT_E1: the light transport's light kept bound past the window's
-	end, until its next draw (xgpu_vulkan_lt_draw unbinds it first): the
-	structure's reflection passes, drawn after the window, read its right
-	half, xgpu_vulkan_lt_indirect.c) */
-	if (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt_indirect_on())
+	/* (the ray-traced lighting's light kept bound past the window's end,
+	until lt2's next draw binds its own: the decals' compose drawn again at
+	the next pre-pass's begin reads it, decal_compose_again, as the
+	structure's passes after the window do) */
+	if (xgpu_vulkan_lt_mode())
 		return;
 	xgpu_vulkan_rt_bounce_set(NULL);
 }

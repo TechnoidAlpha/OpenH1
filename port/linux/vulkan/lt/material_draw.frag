@@ -99,21 +99,26 @@ vec2 projected(vec4 t)
 }
 
 // (the vertex program's: xgpu_spirv.h's XGPU_SPIRV_LOCATION_*)
-#ifdef MODEL
-// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength)
+// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength; and
+// the vertex's fog, the fog register's factor by draw.material.w's function: model_fog. Declared in the structure's
+// variant too, which reads none of them: every vertex shader of the stream hands them on (xgpu_spirv.c's xD0, xD1,
+// xFog), and an output no input takes is a validation warning)
 layout(location = 0) in vec4 d0;
 layout(location = 1) in vec4 d1;
-// (the vertex's fog, the fog register's factor by draw.material.w's function: model_fog)
 layout(location = 6) in float fog_in;
-#endif
 layout(location = 2) in vec4 t0;
 layout(location = 3) in vec4 t1;
 layout(location = 4) in vec4 t2;
 layout(location = 5) in vec4 t3;
 layout(location = 7) in vec4 world_normal;
 layout(location = 8) in vec3 world_position;
+#ifndef MODEL
+// (the structure's frame, which only the structure's vertex shader hands on (xgpu_spirv.c's environment lighting:
+// key.lighting XGPU_LIGHTING_ENVIRONMENT, xgpu_vulkan_stream.c's material_draw); a model's has none, so its variant
+// reads none: an input no output feeds is undefined (VUID-RuntimeSpirv-OpEntryPoint-08743))
 layout(location = 9) in vec3 world_binormal;
 layout(location = 10) in vec3 world_tangent;
+#endif
 // (the position this frame and the frame before, x, y and w as the screen's conversion has them)
 layout(location = 13) in vec3 motion_current;
 layout(location = 14) in vec3 motion_previous;
@@ -125,16 +130,34 @@ layout(location = 2) out vec4 emission;
 // pre-pass's twin wrote (xgpu_spirv.c's world_ao_inputs, lt_e1_guides): material_words
 layout(location = 3) out uvec4 inputs;
 layout(location = 4) out uvec4 guides;
+// (at an environment shader's pixel, which has no fog of its own here (the structure's fog is drawn after it by the
+// fog's own passes): the specular pass's albedo in its place, rgb linear, a -1 its mark (a model's fog's a is 0 to 1).
+// Classic's dynamic-light specular pass (rasterizer_xbox_environment.c's _rasterizer_environment_specular_light_draw)
+// weighs a light's highlight by the shader's specular colours (perpendicular c0, parallel c1 of stage 3, lerped by
+// the view as the reflection's tint), its specular brightness (stage 2's alpha, by the light's own brightness, which
+// is the light's: lt2's lane F), combiner 4's output doubled where the specular is overbright, the bump map's colour
+// where it is the specular mask, and the framebuffer's alpha, the mask M: so its albedo is
+// (clamp(S B o, 0, 1) M bump)^2.2. lt2's compose applies the changing lights' and the suns' highlight by it (the
+// light image's left half's alpha, lt/compose.frag), not by the reflection's albedo, whose tint and strength are
+// another pass's and leave a highlight orange and dim where the reflection's tint is (b30's door panels). Read by
+// lt2's compose alone (its sizes.y); the old pass's compose reads this target nowhere)
 // a model's fog (M3): its final combiner's fog as an affine map of its colour in Halo's gamma, applied by the compose
 // to the lit colour (lt/compose.frag: (1 - a) colour + rgb; lt/material.glsl's material_model_at); 0 none (the
 // structure's, whose fog is drawn after it by the fog's own passes)
 layout(location = 5) out vec4 fog;
-// (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
-// pass's, xgpu_vulkan_stream.c's check)
-layout(location = 6) out vec4 check;
+// (HALO_LT_MATERIAL_CHECK, the CHECK variants, whose pipelines alone have their attachments bound: the evaluation's
+// T and M, against classic's own texture pass's, xgpu_vulkan_stream.c's check)
 // (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
 // first-person weapon's; 0 none; gba the structure's self-illumination S, gamma)
+#ifdef CHECK
+layout(location = 6) out vec4 check;
 layout(location = 7) out vec4 klass;
+#else
+// (not checking: no attachment at 6 or 7, so no output there (a write to an output with no attachment is a
+// validation warning, the log's noise); written as plain values the compiler drops)
+vec4 check;
+vec4 klass;
+#endif
 
 #include "material.glsl"
 
@@ -428,6 +451,26 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     check = vec4(m.texture_result, m.mask);
+    // (the specular pass's albedo, in the fog's place: above)
+    {
+        uint bits = table.words[at + 1u];
+        float brightness = uintBitsToFloat(table.words[at + 24u]);
+        vec3 specular_pass = vec3(0.0);
+        if (brightness > 0.0)
+        {
+            float f = reg(dot(m.normal, -normalize(draw.material_view.xyz)));
+            f = reg(f * f);
+            f = reg(f * f);
+            vec3 tint = reg(mix(eval_color(table.words[at + 27u]).rgb, eval_color(table.words[at + 26u]).rgb, f));
+            // (the brightness not clamped alone: classic's stage 2 alpha is the light's brightness times it, clamped
+            // as a product; the light's is lane F's, so the product's clamp is the colour's below)
+            vec3 x = clamp(tint * brightness * ((bits & (1u << 16)) != 0u ? 2.0 : 1.0), 0.0, 1.0) * m.mask;
+            if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
+                x *= bump_texel.rgb;
+            specular_pass = pow(clamp(x, 0.0, 1.0), vec3(2.2));
+        }
+        fog = vec4(specular_pass, -1.0);
+    }
     // (HALO_LT_MATERIAL_CHECK: the self-illumination S too, against classic's lightmap pass's r0,
     // xgpu_vulkan_stream.c's material_illumination_check)
     klass.gba = m.illumination;

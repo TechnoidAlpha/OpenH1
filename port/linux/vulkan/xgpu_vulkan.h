@@ -274,15 +274,9 @@ struct xgpu_vulkan_capabilities
 	int ray_queries;
 	/* a shader adds floats to a storage buffer atomically
 	(VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the radiance
-	cache's update, xgpu_vulkan_lt_indirect.c), unless
+	cache's update, the old light pass), unless
 	HALO_VULKAN_NO_FLOAT_ATOMICS */
 	int float_atomics;
-	/* ray-tracing pipelines whose raygen shaders reorder their threads
-	(VK_KHR_ray_tracing_pipeline and VK_NV_ray_tracing_invocation_reorder,
-	the device reordering, not only taking the hint; storage images written
-	without a format): the bounce's raygen kernel, xgpu_vulkan_trace;
-	unless HALO_VULKAN_NO_REORDER */
-	int ray_reorder;
 	/* the driver is RADV (VK_DRIVER_ID_MESA_RADV): ray queries' walks
 	written with the proceed ahead of the initialize, the light pass's
 	kernels' RADV set and xgpu_spirv.c's ray_walk_begin (RADV, Mesa 26.3.1
@@ -303,7 +297,8 @@ struct xgpu_vulkan_capabilities
 	Windows): the game offers the add-on's download there (dlss_addon.c) */
 	int dlss_gpu;
 	/* ... and the ray-traced lighting's denoiser and upscaler NVIDIA DLSS
-	Ray Reconstruction (xgpu_vulkan_dlss_lt_selected, as DLSS is made) */
+	Ray Reconstruction: never now (lt2 has no denoiser), 0, kept for the
+	stream's capabilities' word (xgpu_stream.h's ray_reconstruction) */
 	int ray_reconstruction;
 	/* the ray-traced scene's render geometry's budget (MB) by the GPU's
 	class: its type and device-local memory (0 without ray queries) */
@@ -386,9 +381,9 @@ enum
 	game renders): with a target's, its memory is its own ("memory of its
 	own", xgpu_vulkan.c) */
 	XGPU_VULKAN_USAGE_COPIED = 8,
-	/* written as a storage image by a ray-tracing pipeline's raygen shader
-	(xgpu_vulkan_trace), where the device has them (ray_reorder) */
-	XGPU_VULKAN_USAGE_STORAGE = 16,
+	/* written as a storage image by compute kernels (lt2's, every device's:
+	xgpu_vulkan_lt2_image) */
+	XGPU_VULKAN_USAGE_COMPUTE = 32,
 };
 
 struct xgpu_vulkan_image_description
@@ -474,15 +469,18 @@ int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uin
 first) into *words (malloc'd, the caller's to free), as read_halves; -1 if
 the image is not RGBA32Uint (HALO_LT_MATERIAL_CHECK's words) */
 int xgpu_vulkan_read_words(struct xgpu_vulkan_image *image, uint32_t layer, uint32_t **words);
+/* an RGBA32F image's layer as it is (four floats a pixel) into *floats, as
+read_words (-1 another format; lt2's light, the replay's views) */
+int xgpu_vulkan_read_floats(struct xgpu_vulkan_image *image, uint32_t layer, float **floats);
 /* a 2D colour image's bytes' digest (0: none), waiting for the GPU */
 uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image);
 /* a layer's first level copied, after the work recorded so far, into a
 buffer of its own without waiting for the GPU (a screenshot's, a Save
 Report's: a 4K display.hdr frame read back and copied held the render
-thread, and the game, about 50 ms): NULL where it cannot be (a format other
-than BGRA8, RGBA16F or RGBA16, both buffers in use, no memory), for the
-caller to read it as before. *format: its pixels' (XGPU_VULKAN_FORMAT_*:
-one of those three). xgpu_vulkan_readback_wait, on any thread but the render
+thread, and the game, about 50 ms; lt2's bake for its disk cache): NULL
+where it cannot be (a format other than BGRA8, RGBA16F, RGBA16 or
+RGBA32_UINT, both buffers in use, no memory), for the caller to read it as
+before. *format: its pixels' (XGPU_VULKAN_FORMAT_*: one of those four). xgpu_vulkan_readback_wait, on any thread but the render
 thread's (whose submission it waits for), waits for the GPU to have copied
 it and gives its rows from the first, NULL if they never come (the device
 lost, the renderer shut down); xgpu_vulkan_readback_release, on any thread,
@@ -645,6 +643,13 @@ void xgpu_vulkan_pipeline_watch(void (*watch)(const struct xgpu_vulkan_pipeline_
 /* Render-owner callback while waiting for preparation queue space or results.
 It must not request another pipeline or access the pipeline cache. */
 void xgpu_vulkan_preparation_service(void (*service)(void));
+/* the preparation's service called now (a wait of its own: lt2's kernels made on threads) */
+void xgpu_vulkan_preparation_serve(void);
+/* while a map's preparation has made pipelines a while: how many of how many
+asked for (host_render_stream.h's preparation_progress); 0 otherwise */
+int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total);
+/* pipelines made in the pipeline cache besides the compilers' (lt2's kernels): the next save writes them */
+void xgpu_vulkan_pipeline_cache_grew(unsigned made);
 
 /* ---------- data the GPU reads */
 
@@ -671,7 +676,8 @@ VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer);
 const void *xgpu_vulkan_buffer_contents(const struct xgpu_vulkan_buffer *buffer);
 /* writes into it: in the stream's order (draws recorded before it read the
 old bytes), or, unused (no work the GPU still has reads those bytes), at
-once */
+once. A device buffer's (xgpu_vulkan_buffer_create_device) always in the
+stream's order, outside the passes, unused or not: never renamed */
 void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
 	int unused);
 
@@ -800,53 +806,6 @@ struct xgpu_vulkan_draw
 #define XGPU_VULKAN_DRAW_GAME 0x80
 void xgpu_vulkan_draw(const struct xgpu_vulkan_draw *draw);
 
-/* a draw's work as a ray-tracing pipeline's raygen kernel (capabilities'
-ray_reorder): a thread a texel of the rectangle width x height at origin of
-its outputs (the target, and the second and third outputs where the draw
-has them, else NULL: each made with XGPU_VULKAN_USAGE_STORAGE), with the
-draw's textures and uniforms (its constants the same range), the sets it
-would have (display.ambient_occlusion's and the hits' among them), and its
-outputs in set 5 (lt/e1.frag's raygen_out), its origin pushed. Outside the
-passes (xgpu_vulkan_outside_begin). The kernel's pipeline is made on a
-thread of its own the first time it is asked for; FALSE until it is made
-(or where it cannot be), and the caller draws the work as before. records:
-an RGBA32_UINT image it writes too (set 5's binding 1, lt/e1.frag's
-wave_records_out; NULL none), for a kernel whose outputs are records for
-the next one (xgpu_vulkan_lt.c's lt_di_wave): with it the outputs may all be
-NULL.
-list (XGPU_VULKAN_TRACE_*): a launch over the work lists (set 5's binding
-2, lt/e1.frag's work_list): MARK the rectangle's launch that writes them
-(their counts set to 0 first), FRONT and BACK a launch of one thread for
-each item of that list, its count the GPU's (vkCmdTraceRaysIndirectKHR:
-width and height not read); room the lists' items' room (the rectangle's
-texels), the same for a MARK and the launches over what it wrote. Only
-where xgpu_vulkan_trace_lists */
-enum
-{
-	XGPU_VULKAN_TRACE_RECTANGLE,
-	XGPU_VULKAN_TRACE_MARK,
-	XGPU_VULKAN_TRACE_FRONT,
-	XGPU_VULKAN_TRACE_BACK
-};
-struct xgpu_vulkan_trace
-{
-	VkShaderModule raygen;
-	struct xgpu_vulkan_range uniforms;
-	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
-	struct xgpu_vulkan_image *outputs[3], *records;
-	int32_t origin[2];
-	uint32_t width, height;
-	uint32_t list, room;
-};
-int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *trace);
-/* whether the device launches over work lists (xgpu_vulkan_trace's list):
-launches whose counts the GPU writes (the ray-tracing pipelines' indirect
-launch) and the raygen kernels' subgroups' ballots (their appends) */
-int xgpu_vulkan_trace_lists(void);
-/* whether the raygen kernel's pipeline is made (its making begun where it
-is not yet asked for): a caller whose work is two kernels in turn asks both
-first, so that it never draws the first without the second */
-int xgpu_vulkan_trace_ready(VkShaderModule raygen);
 
 /* display.ambient_occlusion "world" (xgpu_vulkan_world_ao.c, xgpu_stream.h's
 struct xgpu_world_ao_block), which the draws lighting by it read
@@ -884,9 +843,9 @@ found) */
 /* (and, where the device has ray queries, the ray-traced scene's top-level
 acceleration structure: xgpu_vulkan_rt_scene) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE 8
-/* (and its twin with every object triangle a candidate, which the
-light-transport pass walks again where a hit was an object it leaves out:
-xgpu_vulkan_rt_scene_candidates) */
+/* (the scene again, where its twin with every object triangle a candidate
+was: the walks leave an object out with gl_RayFlagsNoOpaqueEXT on the scene
+itself, and no shader declares it now; xgpu_vulkan_rt_scene_candidates) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES 15
 /* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask, which
 the surfaces found once a pixel read: a 2D image of four bytes, a channel a
@@ -901,11 +860,14 @@ XGPU_SPIRV_BINDING_FLASHLIGHT_SHADOW, xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_SH
 pixel add: a 2D image of four halves, read by texel, a 1x1 of none where
 none is traced; xgpu_spirv.h's XGPU_SPIRV_BINDING_RT_BOUNCE) */
 #define XGPU_VULKAN_BINDING_RT_BOUNCE 10
-/* (and the light-transport pass's light table, which the one light
-model's forward receivers read: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_TABLE;
-xgpu_vulkan_lt_table_image's, or the bounced light's image as a stand-in
-where the pass is off) */
+/* (and the light table the one light model's forward receivers read:
+xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_TABLE; lt2 has none, so always the
+empty table: XGPU_VULKAN_LT_TABLE_TEXELS across, one row of
+XGPU_VULKAN_LT_KIND_CLASSIC, xgpu_spirv.h's XGPU_SPIRV_LT_TABLE_TEXELS and
+XGPU_SPIRV_LT_KIND_CLASSIC) */
 #define XGPU_VULKAN_BINDING_LT_TABLE 11
+#define XGPU_VULKAN_LT_TABLE_TEXELS 8
+#define XGPU_VULKAN_LT_KIND_CLASSIC (-1)
 /* (and the ray-traced lighting's light grid, which its transparents and
 forward receivers read: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_GRID; the
 bounced light's stand-in, a 1x1 of zeros, where there is none:
@@ -920,14 +882,21 @@ none: xgpu_vulkan_lt_glass_set) */
 kernels read: lt/sky.glsl's sky_map; the bounced light's stand-in, a 1x1 of
 zeros (no sky light), where there is none: xgpu_vulkan_lt_sky_set) */
 #define XGPU_VULKAN_BINDING_LT_SKY 14
+/* (and lt2's light as the output's pixels read it, with no light image at
+the output's resolution: lt/lt2_light_read.glsl. Its light at the lighting's
+resolution is the bounced light's binding (XGPU_VULKAN_BINDING_RT_BOUNCE);
+these XGPU_VULKAN_LT2_READS more, from XGPU_VULKAN_BINDING_LT2_READ: the
+pre-pass's inputs and guides at the lighting's resolution, its inputs and
+guides at the output's, lane H's reflect image, its mirrors at the output's
+resolution, lane F's suns at the output's; the bounced light's stand-in where
+none: xgpu_vulkan_lt2_read_set) */
+#define XGPU_VULKAN_BINDING_LT2_READ 16
+#define XGPU_VULKAN_LT2_READS 7
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
 struct xgpu_vulkan_image *xgpu_vulkan_rt_bounce_image(void);
 int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image);
-/* the light-transport pass's light table the occlusion's sets name from now
-on (XGPU_VULKAN_BINDING_LT_TABLE; NULL: none) */
-void xgpu_vulkan_lt_table_set(struct xgpu_vulkan_image *image);
 /* the light grid the occlusion's sets name from now on
 (XGPU_VULKAN_BINDING_LT_GRID; NULL: the stand-in, none), and whether they
 name this one */
@@ -938,6 +907,9 @@ void xgpu_vulkan_lt_glass_set(struct xgpu_vulkan_image *image);
 /* the sky map the occlusion's sets name from now on
 (XGPU_VULKAN_BINDING_LT_SKY; NULL: the stand-in, none) */
 void xgpu_vulkan_lt_sky_set(struct xgpu_vulkan_image *image);
+/* lt2's light's readers' images the occlusion's sets name from now on, in
+XGPU_VULKAN_BINDING_LT2_READ's order (NULL each: the stand-in) */
+void xgpu_vulkan_lt2_read_set(struct xgpu_vulkan_image *const images[XGPU_VULKAN_LT2_READS]);
 int xgpu_vulkan_lt_grid_bound(const struct xgpu_vulkan_image *image);
 /* display.rt_bounce's passes (xgpu_vulkan_gi.c): the window's lights (the
 stream's RT_BOUNCE), the passes drawn after the pre-pass (its inputs and
@@ -1044,6 +1016,11 @@ struct xgpu_world_rt_glow;
 void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count);
 uint32_t xgpu_vulkan_rt_instances_at(void);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
+/* where the scene's records start in the hit table (lt/scene_records.glsl's
+SCENE_RECORDS_AT: xgpu_vulkan_rt.c's RT_HIT_SCENE) */
+uint32_t xgpu_vulkan_rt_scene_records_at(void);
+/* the frame's scene copy (lt/scene_records.glsl's SCENE_INSTANCE copies) */
+uint32_t xgpu_vulkan_rt_scene_copy(void);
 /* an evaluated material's map's image (its record's slots: xgpu_stream.h's
 struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage
 reads it; NULL none (the material pass's draws: xgpu_vulkan_stream.c) */
@@ -1059,56 +1036,40 @@ layout holds where the device has ray queries, and the set the draws that
 trace bind beside the occlusion's (its hit table and textures as they are
 now), read by the work recorded now */
 VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void);
-/* the radiance cache's storage buffer (xgpu_vulkan_lt_indirect.c's), the
-hit set's binding 2: made of bytes (its contents undefined until the
-cache's first clear), the same one kept where it is that size; 0 lets it
-go. Whether it is had */
-int xgpu_vulkan_rt_radiance_cache(uint64_t bytes);
-/* the radiance cache's open-air clipmap's storage buffer
-(xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's cache_air), the hit
-set's binding 6: made of at least bytes (its contents undefined until a
-clear), kept where it is so large; 0 lets it go. Its making's number (a
-buffer made again a new one), 0 where it is not had; its bytes in size */
-uint64_t xgpu_vulkan_rt_cache_air(uint64_t bytes, uint64_t *size);
-/* the light tree's storage buffer (xgpu_vulkan_lt_indirect.c's,
-lt/light_tree.glsl), the hit set's binding 3: made of at least bytes (its
-contents undefined until the tree's build), kept where it is so large; 0
-lets it go. Its making's number (a buffer made again a new one: its
-contents undefined again), 0 where it is not had */
-uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes);
-/* the light store of the level's structure (lt/store.glsl; the hit set's
-binding 7, its header and triangles' table in the hit table): made for
-the structure's mesh where it is new (or most changed), at most most
-texels, its texels' share of each triangle from the structure's
-lightmap layout (never their light). Its texels (0: none yet: no
-structure, or its lightmap pages' sizes not given yet); *made the
-making's number (a new one: its texels undefined until cleared, the
-kept half too). shown 0: the hits read none of it (its header's mesh 0,
-checking), its texels kept */
-uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made);
-/* the level's emitters' list (lt/light_tree.glsl's form) in the hit table,
+/* (the backend's own instance mask bit beside xgpu_stream.h's XGPU_WORLD_AO_
+INSTANCE_*, never sent: here, not there, so the recordings' key stands) an
+object instance whose facts class it still (XGPU_WORLD_RT_FACT_STILL:
+scenery that can never move) and that has not been seen to move, with its
+OBJECT bit: lt2's bake's rays take it as the still world (lt/lt2_bake.glsl's
+LT2_BAKE_MASK_STILL), every other ray as the object it is (xgpu_vulkan_rt.c's
+rt_instance_of) */
+#define XGPU_VULKAN_INSTANCE_STILL 64u
+/* the level's emitters' list (lt/emitters.comp's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0
 none) */
 uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count);
-/* whether the light tree's inputs from the list (xgpu_vulkan_rt_emitters')
-are as at the last call: its objects' entries' inputs the same (each
-slot's instance's transform, built id and glows, none skinned, the
-instances' colours not given again: #1699) and none of its materials'
-animated values (this frame's copy, xgpu_vulkan_rt_material_frame) changed
-since the last call. Called once a frame the tree is made (each call keeps what it
-found) */
-int xgpu_vulkan_rt_emitters_still(void);
-/* whether the hit sets' textures, as this submission's sets name them,
-are the images with the texels the last call found (each slot's image's
-xgpu_vulkan_image_content, compared whole: the same stamps, the same
-images and texels). Each call keeps what it found */
-int xgpu_vulkan_rt_textures_same(void);
 /* the light tree's model emitters' instances this frame (the current
 scene's copy in the hit table: each slot of the emitters' list its
 instance's transform, row-major 3x4, and its built id at word 12), made
 here; its word (0 none) */
 uint32_t xgpu_vulkan_rt_emitter_slots_at(void);
+/* (lt2's objects' glows: xgpu_vulkan_lt2_lights.c, lt/lt2_lights_glow.comp)
+the frame's glowing object instances, as the emitters' list finds them
+(rt_emitter_glows), without the list: a rigid object's material that glows
+on it (its self-illumination colour not black; a held weapon's, the body
+seen from in first person, one casting no shadow too), or a GLOW instance
+(an object's additive parts) with its glows this frame; the
+nearest the eye first, at most most. Each its words
+(XGPU_VULKAN_RT_GLOW_JOB_WORDS): its transform (row-major 3x4, floats'
+bits), its mesh's id (its hit record), its owner (the instance's custom
+index), its built id this frame, the material (XGPU_VULKAN_RT_GLOW_ALL: a
+GLOW instance's every triangle), a GLOW instance's glows' first word in the
+hit table and their count (0 0 another's); count of them. Nothing is kept
+in the hit table */
+#define XGPU_VULKAN_RT_GLOW_JOB_WORDS 20u
+#define XGPU_VULKAN_RT_GLOW_ALL 0xFFFFFFFFu
+int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
@@ -1121,7 +1082,7 @@ as the device is made */
 void xgpu_vulkan_spirv_ray_query_proceed_first(int first);
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
 /* the lights' gels the light pass projects (the hit set's binding 4, an
-array of cube maps: lt/e1.frag's gels): each entry's texture slot (the
+array of cube maps: the old light pass's gels): each entry's texture slot (the
 scene's, xgpu_stream.h's xgpu_world_rt_texture; 0 none, a white cube), set
 each frame before the pass; and whether a slot's cube map has been found */
 #define XGPU_VULKAN_RT_GELS 8u
@@ -1168,8 +1129,7 @@ picture of a map ready, the ray-traced scene settled before play */
 void xgpu_vulkan_rt_loading(int active, int ready);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
-/* the same scene with every object triangle a candidate (the scene itself
-where its objects are not opaque) */
+/* the scene (its binding once its twin's: one scene now) */
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void);
 int xgpu_vulkan_rt_ready(void);
 /* (the core's: at the device's making and end) */
@@ -1186,7 +1146,7 @@ struct xgpu_vulkan_rt_device
 	int micromaps;
 	uint32_t micromap_levels;
 	/* the stages its hits' set is read by besides the fragment and compute
-	ones (the raygen kernels', capabilities' ray_reorder) */
+	ones (none now: the raygen kernels' went with the old light pass) */
 	VkShaderStageFlags stages;
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);
@@ -1214,6 +1174,35 @@ first; _end: everything recorded after it waits for it */
 VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
 	struct xgpu_vulkan_image *const *written, uint32_t written_count);
 void xgpu_vulkan_outside_end(VkCommandBuffer commands);
+/* whether commands, an xgpu_vulkan_outside_begin's, may still take work
+outside passes now: the buffer such work is recorded into (the main command
+buffer, or with discards the open segment of it), no pass begun, and no
+other work recorded through the backend since that outside_begin (a pass,
+other work outside passes, a submission), which its barriers do not order
+it after: 0 where it must be begun again */
+int xgpu_vulkan_outside_current(VkCommandBuffer commands);
+/* whether commands are inside the render pass (a dynamic rendering
+instance) open now: no barrier of stages beyond the framebuffer's may be
+recorded into them */
+int xgpu_vulkan_inside_pass(VkCommandBuffer commands);
+/* a piece of outside work its maker keeps open across calls (lt2's
+dispatches, xgpu_vulkan_lt2.c's lt2_section): close, called once as the next
+render pass begins, before it, so that the piece's end (its barrier,
+xgpu_vulkan_outside_end) comes before the pass, never inside it, nor left
+out. NULL: none (the maker ended it itself) */
+void xgpu_vulkan_outside_close_before_pass(void (*close)(void));
+/* (lt2's: xgpu_vulkan_lt2.c) the next outside work's name for the timings
+(its kernel's source; NULL the pass owner's); the device lt2 makes its own
+pipelines and sets on; a buffer in the device's memory alone (storage,
+indirect, transfer; not mapped) */
+void xgpu_vulkan_outside_kernel(const char *name);
+void xgpu_vulkan_lt2_device(struct xgpu_vulkan_fsr_device *device);
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size);
+/* a buffer let go of (any of the above: its memory freed once the GPU has
+passed the submission being recorded, the last that may name it); the
+caller forgets it now, and any descriptor set that names it is no longer
+used past this submission */
+void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer);
 /* (the core's, for the work it does not record itself: the ray-traced
 scene's builds) while a frame is timed for a caller (xgpu_vulkan_timing_*),
 the work recorded into commands from now (after 0) to the call with after
@@ -1275,10 +1264,14 @@ the game is divided by; number: the game's number for the test, written
 with its count */
 void xgpu_vulkan_visibility_end(uint32_t slot, float area, uint32_t number);
 /* a counter of the frame's for a test of slot that the GPU counts itself
-(the light pass's rays, xgpu_vulkan_lt_indirect_rays): its word in the
+(a test counted by rays: none is traced now, xgpu_vulkan_stream.c's
+stream_visibility_rays): its word in the
 draw set's counts (binding 4, zero now), read with the frame's other
 counts and published with number, in the GPU's units (area 1); -1 none */
 int64_t xgpu_vulkan_visibility_counter_take(uint32_t slot, uint32_t number);
+/* (lt2's visibility rays: xgpu_vulkan_lt2_visibility.c) the buffer those
+words are in, as a kernel adds to them (NULL none) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_visibility_counts(void);
 /* where each slot's latest count is written, divided by its area (a count
 of the game's pixels, as the game reads it; any thread), then, after
 XGPU_VULKAN_VISIBILITY_SLOTS counts, the number of the test each count is
@@ -1295,6 +1288,8 @@ xgpu_backend.h, XGPU_VISIBILITY_COUNT_MOST) */
 what was uploaded for an earlier one is not read by this one (the ring's
 bytes are reused once that one is done) */
 uint64_t xgpu_vulkan_serial(void);
+/* the frame being recorded's number (counted by xgpu_vulkan_frame_end) */
+uint64_t xgpu_vulkan_frame_number(void);
 
 /* ends the work recorded so far and submits it; returns its number, which
 grows */

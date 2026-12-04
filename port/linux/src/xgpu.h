@@ -225,7 +225,7 @@ xgpu_spirv.c's glass_layer_words) */
 /* (glass with the ray-traced lighting, the level's and an object's, a
 dynamic mirror's among them (no mirror's window is drawn): its texel its
 own mirror ray's, traced from its own surface just before it is drawn,
-xgpu_spirv.c's glass_layer_words, lt/indirect.glsl's GLASS; the level's
+xgpu_spirv.c's glass_layer_words, the old light pass's GLASS; the level's
 glass of a recording made before this class, MIRROR, the same with the
 pass on) */
 #define XGPU_RT_REFLECTION_GLASS 5u
@@ -666,8 +666,8 @@ enum
 	XGPU_DYNAMIC_LIGHTS_GRID_LIT,
 };
 
-/* the ray-traced lighting's light grid (xgpu_vulkan_lt_indirect.c,
-lt/indirect.glsl's GRID; read by xgpu_spirv.c's lt_grid_light): the light
+/* the ray-traced lighting's light grid (the old light pass,
+the old light pass's GRID; read by xgpu_spirv.c's lt_grid_light): the light
 at points of the view's frustum, cells ("froxels") WIDTH x HEIGHT across
 the view's window and DEPTH slices of its view distance (the distance along
 its axis, 1 / gl_FragCoord.w), spaced evenly in its logarithm from the

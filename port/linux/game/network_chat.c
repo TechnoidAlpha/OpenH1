@@ -3085,6 +3085,19 @@ void network_chat_agent_message(
 		terminal_printf(global_real_argb_white, "Claude: %s  (%s)", ascii, keys);
 }
 
+/* the agent link's note to the player (a command applied, an A/B choice
+shown): a line of the chat's notices */
+void network_chat_agent_note(
+	char const *text)
+{
+	char ascii[CHAT_AGENT_PARTS * CHAT_TEXT_SIZE + 8];
+
+	chat_agent_unstick();
+	chat_agent_ascii(ascii, text, (short)sizeof(ascii));
+	chat_agent_lines(ascii, NULL, _chat_color_notice, 2);
+	chat_agent_unstick();
+}
+
 void network_chat_agent_answered(
 	char const *text)
 {
@@ -3178,7 +3191,10 @@ static boolean chat_agent_frame(
 		!console_is_active() && local_player_get_next(NONE) != NONE;
 	for (choice = 0; choice < CHAT_AGENT_CHOICES; choice++)
 	{
-		boolean down = free_to_answer && agent_link_choice(choice) && input_key_is_down((short)(_key_f5 + choice));
+		/* (the raw keyboard's: the game's own key state, input_key_is_down,
+		has keys only while a line is typed or the console is up) */
+		static char const *const choice_keys[CHAT_AGENT_CHOICES] = { "F5", "F6", "F7" };
+		boolean down = free_to_answer && agent_link_choice(choice) && halo_named_keys_held(choice_keys[choice]);
 
 		if (down && !keys_held[choice])
 			agent_link_reply(agent_link_choice(choice), "key", choice);

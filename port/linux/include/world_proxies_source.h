@@ -108,6 +108,11 @@ struct world_proxies_source_instance
 	/* a static scenery placement that the drawn field and its pages hold
 	(world_sdf_scenery_baked): its shapes after the dynamic objects' */
 	int baked;
+	/* an object that can never move (world_rt.h's world_rt_source_still:
+	the rule that puts it in the ray-traced lighting's still world, whose
+	bake has its light and shadows already): its shapes after the moving
+	objects' (world_proxies_window_moving) */
+	int still;
 	/* a vehicle whose occlusion field is on its way with the BSP's field
 	(world_sdf_object_awaited): its boxes left out until the field is
 	drawn, its wheels' spheres kept */

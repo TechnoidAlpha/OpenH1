@@ -16,6 +16,7 @@ and the debug keyboard that the game's console reads.
 #include "battery_saver.h"
 #include "frame_pacing.h"
 #include "xgpu_backend.h"
+#include "xgpu_stream.h"
 #include "load_trace.h"
 #include "loading_presentation.h"
 #include "loading_art.h"
@@ -220,6 +221,43 @@ void halo_loading_screen_progress(float progress, char const *caption)
 	}
 }
 
+/* the pieces of the loading screen's line of the shaders' preparation
+("PREPARING SHADERS n OF m", "FIRST START AFTER AN UPDATE"), lettered as the
+port's captions are, sent to the host as a map's preparation begins: the host
+letters the line from them while the game waits for the preparation
+(host_render_stream.c's preparation caption). Lettered once, sent each time
+(the stream may have begun again since) */
+void halo_loading_glyphs_send(void)
+{
+	static const char *const words[XGPU_STREAM_GLYPHS] =
+	{
+		"PREPARING SHADERS", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "OF", "FIRST START AFTER AN UPDATE"
+	};
+	static unsigned char *coverage[XGPU_STREAM_GLYPHS];
+	static int width[XGPU_STREAM_GLYPHS], height[XGPU_STREAM_GLYPHS], lettered;
+	unsigned piece;
+
+	if (!lettered)
+	{
+		for (piece = 0; piece < XGPU_STREAM_GLYPHS; piece++)
+			coverage[piece] = text_hires_line("pc\\heading", words[piece], 15.0f * LOADING_PRESENTATION_CAPTION_SCALE,
+				&width[piece], &height[piece]);
+		/* (none without the menus' heading font yet: tried again at the next map) */
+		lettered = coverage[XGPU_STREAM_GLYPH_PREPARING] != NULL;
+		if (!lettered)
+			for (piece = 0; piece < XGPU_STREAM_GLYPHS; piece++)
+			{
+				free(coverage[piece]);
+				coverage[piece] = NULL;
+			}
+	}
+	if (!lettered)
+		return;
+	for (piece = 0; piece < XGPU_STREAM_GLYPHS; piece++)
+		if (coverage[piece] && width[piece] > 0 && height[piece] > 0)
+			xgpu_backend_loading_glyph(piece, coverage[piece], (unsigned long)width[piece], (unsigned long)height[piece]);
+}
+
 void halo_loading_screen_end(void)
 {
 	if (loading_presentation_active != 3)
@@ -304,7 +342,8 @@ static unsigned long movie_skip_presses, movie_skip_presses_seen;
 #define INPUT_TRIGGER_PRESSED PLATFORM_GAMEPAD_TRIGGER_PRESSED
 /* port/linux/src/xinput_sdl.c: the scripted player's mouse, as its events
 would bring it (debug.test_input "latency:") */
-void halo_test_input_pump(struct platform_input_state *state, unsigned char *buttons_pressed);
+void halo_test_input_pump(struct platform_input_state *state, unsigned char *buttons_pressed,
+	unsigned char *keys_pressed);
 
 /* (under input_lock) each gamepad's buttons pressed and triggers pulled since
 the controller's last reading of it (platform_gamepad_presses_take), as
@@ -629,6 +668,11 @@ BOOL platform_sdl_initialize(void)
 	if (config_boolean("debug.hidden_window"))
 		SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
 #endif
+	/* (SIGTERM and SIGINT are a quit: SDL's own handlers, which the game
+keeps (only the dedicated server sets SDL_HINT_NO_SIGNAL_HANDLERS:
+server_mode.c), make them a quit event, which the game takes as the
+window's close, a clean exit whose host hook saves the pipeline cache: a
+Steam Deck's "Exit game" sends SIGTERM) */
 	if (!SDL_Init(flags))
 	{
 		/* (tried again by each caller that needs SDL, some of them every
@@ -4485,7 +4529,7 @@ void platform_pump_events(void)
 		int button;
 
 		memcpy(before, input_state.mouse_buttons, sizeof(before));
-		halo_test_input_pump(&input_state, mouse_buttons_pressed);
+		halo_test_input_pump(&input_state, mouse_buttons_pressed, keys_pressed);
 		for (button = 0; button < PLATFORM_MOUSE_BUTTON_COUNT; button++)
 		{
 			if (!before[button] && input_state.mouse_buttons[button])

@@ -44,9 +44,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .android_build import (GUEST_ARCH_SCRIPT, GUEST_TOOLCHAIN_SCRIPT, SDL_ANDROID_MOUSE_PATCH,
                             SDL_STEAMDECK_WATCHDOG_PATCH, SDL_TAG, SDL_WAYLAND_REFERENCE_PATCH, TOML_DIR, fetch_third_party, generate_guest_image, host_memory_sources)
-from .build_common import (MBEDTLS_DIR, MINIUPNPC_DEFINES, MINIUPNPC_DIR, OWN_CODE_ERRORS, REPLAY_DIR,
+from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES, JOLT_IMPORTS, JOLT_PROTOTYPES,
+                           MBEDTLS_DIR, MINIUPNPC_DEFINES, MINIUPNPC_DIR, OWN_CODE_ERRORS, REPLAY_DIR,
                            SDL_RPATH_LDFLAGS, compile_launcher, download, miniupnpc_sources, replay_build_label,
-                           sdl3_desktop_check, sdl3_rule, pgo_generate_defines, updater_defines)
+                           sdl3_desktop_check, sdl3_rule, pgo_generate_defines, updater_defines, jolt_object_name,
+                           jolt_sources)
 from .guest_arch import ARM64_32, X32, GuestArch
 from .guest_toolchain import LLVM_VERSION, guest_toolchain
 from .ninja_syntax import Writer, escape
@@ -222,7 +224,8 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
         raise RuntimeError(f"no LLVM {LLVM_VERSION} for the guest ({error})") from error
     guest_cc = toolchain.cc if toolchain else cc
     config: Dict[str, Any] = json.loads(config_path.read_text(encoding="utf-8"))
-    guest_defines = list(GUEST_DEFINES)
+    # (the ragdolls, whose physics the host runs: build_common.JOLT_DIR)
+    guest_defines = [*GUEST_DEFINES, *JOLT_GUEST_DEFINES]
     host_defines = list(HOST_DEFINES)
     if vr:
         guest_defines.append("-DHALO_VR=1")
@@ -248,9 +251,9 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
         environment="gnu", platform_defines=guest_defines,
         extra_runtime=[PORT_DIR / "guest_desktop.c", VULKAN_DIR / "guest_vulkan.c"],
         extra_imports=[PORT_DIR / "host_imports.list", *([PORT_DIR / "vr_imports.list"] if vr else []),
-                       VULKAN_DIR / "host_imports.list"],
+                       VULKAN_DIR / "host_imports.list", JOLT_IMPORTS],
         extra_prototypes=[PORT_DIR / "guest_desktop.c", *([LINUX_DIR / "src" / "vr_host.h"] if vr else []),
-                          VULKAN_DIR / "guest_vulkan.c"],
+                          VULKAN_DIR / "guest_vulkan.c", JOLT_PROTOTYPES],
         updater_cflags=updater_defines(getattr(sln, "port_release", False)),
         base_register=base_register)
 
@@ -299,6 +302,7 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
         # (where config.toml is, for the debugging settings host_main.c reads)
         LINUX_DIR / "src" / "install_layout.c",
         TOML_DIR / "tomlc17.c",
+        *JOLT_HOST_SOURCES,
     ]
     if vr:
         # OpenXR (port/linux/src/vr_host.h), with the runtime loaded at run time
@@ -315,6 +319,19 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
                               else source.name + ".o")
         n.build(outputs=obj, rule=host_cc, inputs=source,
                 variables={"cflags": miniupnpc_cflags + (" -w" if source.name != "posix_upnp.c" else "")})
+        host_objects.append(obj)
+    # the ragdolls' physics: Jolt and its C face (build_common.JOLT_DIR)
+    n.rule(
+        name=f"{host_cc}_cxx",
+        command=f"{compile_launcher(sln)}${prefix}_cc -x c++ -MMD -MF $out.d $cflags -c $in -o $out",
+        description=f"{label} HOST CXX $out",
+        depfile="$out.d",
+        deps="gcc",
+    )
+    jolt_cflags = " ".join(["-g", "-fno-omit-frame-pointer", "-fPIC", *JOLT_CXX_FLAGS])
+    for source in jolt_sources():
+        obj = host_obj_dir / "jolt" / jolt_object_name(source)
+        n.build(outputs=obj, rule=f"{host_cc}_cxx", inputs=source, variables={"cflags": jolt_cflags})
         host_objects.append(obj)
     # the self-updater's download (posix_update.c), with
     # port/third_party/mbedtls: with Mbed TLS's own locks, as built from its
@@ -361,6 +378,8 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
                  + " ".join(f"-l{lib}" for lib in HOST_LIBRARIES)
                  # (the SDL beside the executable, or in the release's lib/openh1)
                  + " " + " ".join(SDL_RPATH_LDFLAGS) + " -Wl,--no-undefined"
+                 # (Jolt's C++ library, linked in: a player's system needs none)
+                 + " -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -static-libgcc"
                  # (posix_trace_marker.c's, which the GPU driver's calls must reach)
                  + "".join(f" -Wl,--export-dynamic-symbol={name}" for name in ("open", "open64", "openat", "openat64"))),
         description=f"{label} LINK $out",

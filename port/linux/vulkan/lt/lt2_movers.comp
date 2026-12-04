@@ -1,0 +1,29 @@
+// LT2_MOVERS.COMP
+//
+// lt2, lane G (xgpu_vulkan_lt2.h, docs/lt2.md): the movers image (LT2_IMAGE_MOVERS).
+// - An object's pixel (vis's kind STILL, MOVING or FIRST_PERSON; until vis has a kind there, the pre-pass's owner:
+//   not 0): rgb its still light from the probe grid (lt2_movers.glsl) at its point and shaded normal, E / pi; a the
+//   share of it the other objects leave (the light from every side's model below; the pixel's own object's shapes
+//   left out, by the pre-pass's owner slot). The first-person weapon and hands are lit from the grid at the eye
+//   (their own projection puts their points where a wall the gun clips into can hide them), their a 1: the viewer's
+//   own shapes would shade them. Their suns, changing lights and reflections are lanes F's and H's.
+// - A structure pixel: rgb 0; a the share of the still light the objects leave, against the window's dynamic
+//   objects' proxies (the world AO's spheres, capsules, boxes and vehicles' fields as their boxes), analytic, no rays:
+//   the share the still light's dominant direction holds (lane C's still direction) darkened by each shape's soft
+//   shadow of a cone about it (below); the rest, the light from every side (the sky's, the bounce's), by the share of
+//   the cosine-weighted hemisphere each shape leaves (lt2_movers_occlusion.glsl: the world AO's exact forms).
+// The proxies are culled a tile at a time: the tile's points' box against each proxy's reach (its occlusion's, and
+// where a pixel of the tile has a dominant direction its bound grown by the shadow's), decoded once into the tile's
+// shared list, which its threads read. The body is lt2_movers_main.glsl (its debug views: lt2_movers_debug.comp).
+//
+// A proxy's shadow: the cone from the point p along the light's direction L, of half angle whose tangent is k, against
+// the shape's distance field f: along the ray, at a few distances t about the shape's nearest approach, the cone's
+// cover min over t of saturate(1/2 + f(p + t L) / (2 k t)) (the share of the cone's disk the shape leaves, its
+// penumbra linear in the distance over the disk's radius: Quilez's soft shadows, one shape at a time), faded out past
+// LT2_SHADOW_REACH. A wide cone where the still light is spread (the share low), a narrow one where it is one light.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "lt2_movers_main.glsl"

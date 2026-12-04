@@ -64,7 +64,6 @@ half floats, rows from the first.
 
 #include "host.h"
 #include "xgpu_vulkan.h"
-#include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_lt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,7 +86,7 @@ static const uint32_t sky_same_sides[SKY_SAME_STEPS] = { 64, 8, 1 };
 tables below them) */
 #define SKY_WIDTH 1024
 #define SKY_HEIGHT 1024
-/* (lt/e1.frag's LT_KIND: the draws' timing label) */
+/* (the old light pass's LT_KIND: the draws' timing label) */
 #define SKY_KIND 0xfa
 
 static struct
@@ -104,6 +103,8 @@ static struct
 	struct xgpu_vulkan_pipeline_description pass, radiance, copy;
 	unsigned generation;
 	int made, failed, dumped, said, light;
+	/* (the kernels' reloads its kernel was last read at: xgpu_vulkan_lt_shaders_reloads) */
+	unsigned reloads;
 	/* the stage the next frame draws (0 LOW: a snapshot), whether this
 	snapshot's stages watch SAME's texel */
 	int stage, watching;
@@ -148,8 +149,22 @@ static int sky_shaders(void)
 		sky.made = sky.failed = 0;
 		sky.generation = generation;
 	}
+	/* (a live reload (debug.agent_link's, which leaves the generation as it
+	was): its sky.frag drawn from now where its words changed, and the map
+	made again whole with it, so its fix is seen without a load) */
+	if (sky.made && sky.reloads != xgpu_vulkan_lt_shaders_reloads())
+	{
+		sky.reloads = xgpu_vulkan_lt_shaders_reloads();
+		if (xgpu_vulkan_lt_kernel("sky.frag") != sky.pass.pixel_shader)
+		{
+			sky.made = 0;
+			sky.light = -1;
+			host_logf(HOST_LOG_INFO, "vulkan: the sky map's kernel reloaded: the map made again with it");
+		}
+	}
 	if (sky.made)
 		return 1;
+	sky.reloads = xgpu_vulkan_lt_shaders_reloads();
 	if (sky.failed)
 		return 0;
 	memset(&sky.pass, 0, sizeof(sky.pass));
@@ -385,6 +400,11 @@ int xgpu_vulkan_lt_sky_frame(int light, int cut)
 	}
 	sky_dump();
 	return 1;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void)
+{
+	return sky.map && sky.light >= 0 ? sky.map : NULL;
 }
 
 void xgpu_vulkan_lt_sky_prepare(void)

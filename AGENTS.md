@@ -214,7 +214,9 @@ python -m pytest -q tools/test_menu_nodes.py                # the setup screens'
 python -m pytest -q tools/test_cabinet.py                   # Custom Edition's installer and Halo PC's CD read (made-up cabinets; cabextract checks them)
 python -m pytest -q tools/test_demo_files.py                # the demos' files: written and read back, a damaged block refused, retention
 python -m pytest -q tools/test_render_manifest.py tools/test_render_stream.py  # the renderer's manifest, the command stream
-python -m pytest -q tools/test_render_replay.py             # the replays' shared part: a CPU backend's recording served (no GPU)
+python3 tools/rt2_bench.py verify --moment <m> --build <ref>   # the replay against the game's own pictures, pixel for pixel
+                                                            # (tools/test_render_replay.py, its CPU backend's test, went
+                                                            # with #1239's trim, 3e782accf)
 python -m pytest -q tools/test_vulkan_passes.py tools/test_host_vr_vulkan.py  # the Vulkan backend, the VR host (a fake GPU)
 python -m pytest -q tools/test_vr_effects.py                # the VR effects: the thickness bake, the eyes' transforms, their SPIR-V
 python tools/render_enumerate_sweep.py --data <game data>  # every map's enumeration checked in play (offscreen)

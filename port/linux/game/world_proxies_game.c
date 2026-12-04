@@ -29,6 +29,7 @@ object's node matrices, read inside the frame's render_interpolation pose
 #include "object_mesh.h"
 #include "world_proxies.h"
 #include "world_proxies_source.h"
+#include "world_rt.h"
 #include "world_scene.h"
 #include "world_sdf.h"
 
@@ -401,6 +402,7 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 		instances[count].id = scene[index].id;
 		instances[count].definition = scene[index].definition;
 		instances[count].baked = object_baked(scene[index].id, scene[index].definition);
+		instances[count].still = world_rt_source_still(scene[index].id);
 		instances[count].field_awaited = world_sdf_object_awaited(scene[index].definition);
 		instances[count].holder = object_holder(scene[index].id);
 		instances[count].held = instances[count].holder != NONE;

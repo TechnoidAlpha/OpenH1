@@ -21,6 +21,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/section_5" x="28" y="190"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/op_sim_rate" x="28" y="210"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/op_enhanced_animations" x="28" y="231"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/op_ragdolls" x="28" y="252" platform="computer"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/button_bar" y="414"/>
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/button_bar" type="column_list" width="640" height="28" flags="pass_unhandled_to_focused_child left_right_tabs_items" source="tools/port_settings.py settings_files/_settings_page">
@@ -152,6 +153,22 @@
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/op_ragdolls" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" platform="computer" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_spinner" x="188"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_seg0" x="188" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_seg1" x="240" y="1"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/labels" string_index="8" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_seg1" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/ragdolls_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="ON|OFF" setting="display.ragdolls" values="true|false" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+		<on event="a" run="port setting segment"/>
+	</widget>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/labels">
 		<string text="MULTIPLAYER"/>
 		<string text="WEAPON PICKUP"/>
@@ -161,6 +178,7 @@
 		<string text="GAME"/>
 		<string text="TICK RATE"/>
 		<string text="ANIMATIONS"/>
+		<string text="RAGDOLLS"/>
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/help_strings">
 		<string text=""/>
@@ -172,5 +190,6 @@
 		<string text=""/>
 		<string text="How often the world updates each second, in games on this device (campaign, split screen, bots). 60 and 120 respond faster and take more of the processor. Online games play at their host's tick rate: a GOAT H1 game's (GOAT H1 60 Tick), a Legacy game's 30."/>
 		<string text="Enhanced: you turn with your aim in a jump and a grenade throw, and your legs keep moving as you throw. Classic moves as the Xbox did, so the AI plays as it did. Online: the host's choice."/>
+		<string text="A character killed plays its death animation, then falls limp and comes to rest where it lands, thrown by the blow that killed it. Off: the death animation alone, as on the Xbox. Only the picture: the game plays the same."/>
 	</strings>
 </menus>

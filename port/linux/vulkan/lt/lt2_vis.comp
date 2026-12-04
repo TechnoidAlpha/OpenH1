@@ -1,0 +1,219 @@
+// LT2_VIS.COMP
+//
+// lt2, lane B (xgpu_vulkan_lt2.h, docs/lt2.md): the visibility image (LT2_IMAGE_VIS): each pixel's triangle, found once,
+// so that no later kernel traces the eye's ray again.
+//
+// A pixel the pre-pass drew has its distance along its own ray (its owner's projection: the first-person weapon's
+// tangents its own) and its owner (0 the structure; else its object's instances' custom index, a held weapon's its
+// holder's: d3d8_device.c's rays_owner; the weapon in hand's). One short ray along that ray, over the segment about
+// the distance (lt/store.glsl's store_pixel's tolerance either side), finds the triangle there among the instances of
+// the owner's kind alone (the structure's mask, the objects', the weapon's), alpha-tested as the raster's alpha test is
+// (lt/e1.frag's alpha_passes at the pixel's cone). The raster drew the owner's surface, so the hit must be the owner's:
+// - the structure: its nearest hit, unless that one faces away from the eye (a one-sided face the raster culls, met in
+//   the segment before the drawn one): then walked again with every triangle a candidate and the faces turned as that
+//   one left out, the hit found there taken where it faces the eye;
+// - an object: its nearest hit where it is the owner's, among the objects and the structure's mask both: a static
+//   placement (a tree, a rock, a crate) is in the scene as the structure is (world_rt.c's world_rt_frame: owner 0,
+//   the structure's kind, its sun shadow the lightmap's), though the pre-pass names it by its object
+//   (world_ao.c's rays_owner), so a hit of custom index 0 on a mesh other than the structure's own (the light store's,
+//   lt/store.glsl's header) is the owner's too; else (an opaque triangle of another instance in the segment,
+//   committed in the hardware unseen) walked again with every triangle a candidate and only the owner's taken;
+//   failing that the nearest hit where it lies at the drawn distance within a tight tolerance (an owner the scene
+//   names otherwise), else none (an object the scene does not hold: never the structure behind it);
+// - the weapon in hand: its nearest hit.
+// A hit's mesh must have a record. The kind: the structure (the structure's mesh, or any of owner 0's where the store
+// names none); a still object (a static placement, or its scene record's still bit, #1706); a moving one; the weapon
+// in hand. LT2_VIS_NONE where the pixel has no surface or none was found.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_vis.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// (any owner: a candidate of any instance under the mask taken)
+#define LT2_VIS_ANY 0xffffffffu
+// the objects as the eye sees them and the static placements, which are the structure's kind
+#define LT2_VIS_MASK_PLACED (LT2_VIS_MASK_OBJECTS | LT2_VIS_MASK_STRUCTURE)
+
+// the structure's own mesh (lt/store.glsl's header, STORE_HEADER + 1 in mesh 0's record; 0 none)
+uint lt2_vis_structure_mesh()
+{
+    return table.words[1u];
+}
+
+// an instance (custom index, mesh, its id in the scene copy) is a pixel's owner's: owner's own, or for an object's
+// pixel a static placement's: custom index 0 on a mesh not the structure's; where the store names no mesh
+// (HALO_LT_STORE=0, or not made yet) one whose scene record names an object (the structure's names none)
+bool lt2_vis_owned(uint custom, uint mesh, uint instance, uint owner)
+{
+    if (owner == LT2_VIS_ANY || custom == owner)
+        return true;
+    if (owner == 0u || custom != 0u)
+        return false;
+    uint structure = lt2_vis_structure_mesh();
+    return structure != 0u ? mesh != structure :
+        table.words[lt2_vis_instance_at(instance) + SCENE_INSTANCE_OBJECT] != 0xffffffffu;
+}
+
+// the segment's tolerance either side of the drawn distance (lt/store.glsl's store_pixel, lt/indirect.glsl's
+// reflection_strength), and the tight one an object's hit of another owner is taken within
+float lt2_vis_tolerance(float distance)
+{
+    return 0.02 * distance + 0.02;
+}
+
+float lt2_vis_tight(float distance)
+{
+    return 0.002 * distance + 0.005;
+}
+
+struct Lt2VisHit
+{
+    bool found, front;
+    uint mesh, triangle, instance, custom;
+    vec2 bary;
+    float t;
+};
+
+// the nearest taken hit along d over [start, end] from the eye, among mask's instances: with all, every triangle a
+// candidate (the opaque ones too, so that the owner's and the facing's tests see them); of those, the owner's
+// (LT2_VIS_ANY any) whose facing is not turned (0 front, 1 back, 2 none left out), alpha-tested
+Lt2VisHit lt2_vis_walk(vec3 eye, vec3 d, float start, float end, uint mask, bool all, uint owner, uint turned,
+    vec2 cone)
+{
+    Lt2VisHit h;
+    h.found = false;
+    rayQueryEXT q;
+    // (lt2_common.glsl's walk again: every triangle a candidate in the one scene)
+    LT2_SKIP_WALK(q, all ? 1u : 0u, gl_RayFlagsNoneEXT, mask, eye + d * start, d, end - start)
+    {
+        if (!lt2_vis_owned(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+            uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), owner))
+            continue;
+        if (turned != 2u && (rayQueryGetIntersectionFrontFaceEXT(q, false) ? 0u : 1u) == turned)
+            continue;
+        if (lt2_vis_alpha_passes(q, d, cone))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return h;
+    h.found = true;
+    h.front = rayQueryGetIntersectionFrontFaceEXT(q, true);
+    h.mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    h.triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[(h.mesh << 2) + 3u] : 0u);
+    h.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    h.custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+    h.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    h.t = start + rayQueryGetIntersectionTEXT(q, true);
+    return h;
+}
+
+// the hit's mesh has a record (no mesh has id 0: xgpu_vulkan_rt_mesh_indexed)
+bool lt2_vis_recorded(Lt2VisHit h)
+{
+    return h.mesh != 0u && table.words[h.mesh << 2] != 0u && table.words[(h.mesh << 2) + 1u] != 0u;
+}
+
+// a structure hit's interpolated vertex normal faces the eye (lt/store.glsl's store_pixel's test: the structure's
+// instance is at the world's own place, its normals the world's)
+bool lt2_vis_facing(Lt2VisHit h, vec3 d)
+{
+    if (!lt2_vis_recorded(h))
+        return false;
+    uint record = h.mesh << 2, attributes = table.words[record + 1u], corners = table.words[record] + h.triangle * 3u;
+    vec3 w = vec3(1.0 - h.bary.x - h.bary.y, h.bary.x, h.bary.y), normal = vec3(0.0);
+    for (int corner = 0; corner < 3; corner++)
+        normal += w[corner] * lt2_unfold(unpackSnorm2x16(table.words[attributes +
+            table.words[corners + uint(corner)] * 6u + 2u]));
+    return dot(normal, d) < 0.0;
+}
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    uvec4 none = uvec4(LT2_VIS_NONE, 0u, 0u, 0u);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    float distance = uintBitsToFloat(words.z);
+    if ((words.y & LT2_INPUT_PRESENT) == 0u || any(lessThan(pixel, pass.corners.xy)) ||
+        any(greaterThanEqual(pixel, pass.corners.zw)) || !(distance > 0.0 && distance < 1.0e30))
+    {
+        imageStore(lt2_uint_out[LT2_IMAGE_VIS], pixel, none);
+        return;
+    }
+    uint owner = words.w;
+    bool weapon = lt2_first_person(owner);
+    vec3 eye = pass.camera[0].xyz, d = lt2_pixel_ray(pixel, owner);
+    float tolerance = lt2_vis_tolerance(distance), start = max(distance - tolerance, 0.0), end = distance + tolerance;
+    // (the pixel's cone: lt/e1.frag's pixel_angle, the weapon's own projection's tangents scaling it)
+    float angle = 2.0 * length(pass.camera[2].xyz) /
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) *
+        max(float(pass.corners.z - pass.corners.x), 1.0));
+    if (weapon && pass.camera[2].w > 0.0)
+        angle *= pass.camera[2].w;
+    vec2 cone = vec2(angle * start, angle);
+
+    Lt2VisHit h;
+    uint kind;
+    // (twice where the first finds none: a surface seen nearly edge-on changes its distance fast across a texel, and
+    // the texel's ray meets it further from the drawn distance than the segment reaches (the scale-down's distance is
+    // measured again along the texel's ray to the drawn pixel's plane only within 10%; at scale 1 the raster's depth
+    // and the ray's differ too at a grazing angle); then the segment is widened by the distance a texel's width
+    // spans along the ray at the surface's angle (its normal the pre-pass's), at most half the distance, so that its
+    // pixels are not left with no triangle (b30's rock faces seen edge-on, left black))
+    vec3 drawn_normal = lt2_unfold(unpackSnorm2x16(words.x));
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        if (attempt == 1)
+        {
+            float grazing = max(abs(dot(drawn_normal, d)), 0.02);
+            float wide = min(tolerance + distance * angle * 1.5 / grazing, 0.5 * distance);
+            if (!(wide > tolerance * 1.01))
+                break;
+            start = max(distance - wide, 0.0);
+            end = distance + wide;
+            cone = vec2(angle * start, angle);
+        }
+        if (weapon)
+        {
+            h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_FIRST_PERSON, false, LT2_VIS_ANY, 2u, cone);
+            kind = LT2_VIS_KIND_FIRST_PERSON;
+        }
+        else if (owner == 0u)
+        {
+            h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_STRUCTURE, false, LT2_VIS_ANY, 2u, cone);
+            if (h.found && !lt2_vis_facing(h, d))
+            {
+                Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_STRUCTURE, true, LT2_VIS_ANY,
+                    h.front ? 0u : 1u, cone);
+                if (again.found && lt2_vis_facing(again, d))
+                    h = again;
+            }
+            uint structure = lt2_vis_structure_mesh();
+            kind = structure == 0u || h.mesh == structure ? LT2_VIS_KIND_STRUCTURE : LT2_VIS_KIND_STILL;
+        }
+        else
+        {
+            h = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, false, owner, 2u, cone);
+            if (h.found && !lt2_vis_owned(h.custom, h.mesh, h.instance, owner))
+            {
+                Lt2VisHit again = lt2_vis_walk(eye, d, start, end, LT2_VIS_MASK_PLACED, true, owner, 2u, cone);
+                if (again.found)
+                    h = again;
+                else if (abs(h.t - distance) > lt2_vis_tight(distance))
+                    h.found = false;
+            }
+            kind = h.found && (h.custom == 0u ||
+                (table.words[lt2_vis_instance_at(h.instance) + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u) ?
+                LT2_VIS_KIND_STILL : LT2_VIS_KIND_MOVING;
+        }
+        if (h.found)
+            break;
+    }
+    imageStore(lt2_uint_out[LT2_IMAGE_VIS], pixel, h.found && lt2_vis_recorded(h) ?
+        lt2_vis_encode(h.mesh, h.triangle, h.bary, h.instance, kind) : none);
+}

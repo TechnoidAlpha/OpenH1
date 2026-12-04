@@ -1,0 +1,80 @@
+// LT2_REFLECT_MEASURE.COMP
+//
+// lt2, lane H (lt2_reflect_scale.glsl): the reflection scale's measurement, once the bake is whole (and again at each
+// bake): LT2_SCALE_PER_TRIANGLE fixed samples on each of the structure's triangles whose material reflects a cube map
+// (every triangle, or every few where they are more than LT2_SCALE_SAMPLES allow), each a point of fixed barycentrics
+// and a direction of a fixed cosine-weighted set about the triangle's normal, traced against the structure alone and
+// lit as the reflections' hits are (lt2_reflect.glsl's lt2_reflect_ray_behind: the bake, the sky; no changing light,
+// no effect: what the level is, not this frame). One thread a sample, LT2_SCALE_SAMPLES of them: its record (material,
+// direction, weight, lum(traced); the classic term after, lt2_reflect_cube_records.comp).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_scale.glsl"
+
+layout(local_size_x = 64) in;
+
+#define SCALE lt2_buffers[LT2_SCALE_BUFFER].words
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= LT2_SCALE_SAMPLES)
+        return;
+    uint at = LT2_SCALE_RECORDS + i * LT2_SCALE_RECORD_WORDS;
+    SCALE[at] = LT2_SCALE_NONE;
+    uint mesh = table.words[LT2_BAKE_HEADER + 1u], triangles = table.words[LT2_BAKE_HEADER + 2u];
+    if (mesh == 0u || triangles == 0u)
+        return;
+    uint per = LT2_SCALE_SAMPLES / LT2_SCALE_PER_TRIANGLE;
+    uint stride = (triangles + per - 1u) / per;
+    uint triangle = (i / LT2_SCALE_PER_TRIANGLE) * stride, k = i % LT2_SCALE_PER_TRIANGLE;
+    if (triangle >= triangles)
+        return;
+    uint material = lt2_scale_material(mesh, triangle);
+    if (material >= LT2_SCALE_MATERIALS)
+        return;
+    uint eval = LT2_EVAL_WORDS(material), bits = table.words[eval + 1u];
+    if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_REFLECTION) == 0u ||
+        table.words[eval + LT2_EVAL_CUBE_SLOT] == 0u)
+        return;
+    // (its corners, the structure's own positions and vertex normals: lt2_bake.comp's)
+    uint record = mesh << 2, corners = table.words[record], attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+    vec3 corner[3], normal = vec3(0.0);
+    for (int c = 0; c < 3; c++)
+    {
+        uint v = table.words[corners + triangle * 3u + uint(c)];
+        corner[c] = uintBitsToFloat(uvec3(table.words[positions + 3u * v], table.words[positions + 3u * v + 1u],
+            table.words[positions + 3u * v + 2u]));
+        normal += lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+    }
+    vec3 face = cross(corner[1] - corner[0], corner[2] - corner[0]);
+    float twice = length(face);
+    if (!(twice > 1.0e-8))
+        return;
+    vec3 n = face / twice;
+    if (dot(n, normal) < 0.0)
+        n = -n;
+    // (the samples' fixed barycentrics: the middle, then toward each corner)
+    const vec3 bary[4] = vec3[4](vec3(1.0 / 3.0), vec3(2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0),
+        vec3(1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0), vec3(1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0));
+    vec3 p = bary[k].x * corner[0] + bary[k].y * corner[1] + bary[k].z * corner[2];
+    // (a cosine-weighted direction of the R2 sequence's point i)
+    vec2 xi = fract(vec2(0.5) + float(i) * vec2(0.75487766624669276, 0.56984029099805327));
+    float r = sqrt(xi.x), phi = 6.2831853 * xi.y;
+    vec3 t, b;
+    lt2_frame_about(n, t, b);
+    vec3 d = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(1.0 - xi.x, 0.0)));
+    const float wide = 0.02;
+    float met, t_hit;
+    vec3 traced = lt2_reflect_ray_behind(p + n * lt2_ray_lift(wide), d, 0x01u, vec2(wide, 0.02), LT2_REFLECT_SUN_AT_HIT,
+        met, t_hit);
+    SCALE[at] = material;
+    SCALE[at + 1u] = packSnorm2x16(lt2_scale_fold(d));
+    SCALE[at + 2u] = floatBitsToUint(0.5 * twice * float(stride) / float(LT2_SCALE_PER_TRIANGLE));
+    SCALE[at + 3u] = floatBitsToUint(max(lt2_scale_luminance(traced), 0.0));
+    SCALE[at + 4u] = 0u;
+    SCALE[at + 5u] = 0u;
+}

@@ -51,7 +51,7 @@ truth export's lights.json, so the two agree at a tick):
   lt_light_colour.h), flagged LIGHTMAP_DIRECT.
 
 HALO_LT_LIGHTS: 1 builds and sends the list each frame, 0 never; unset, it
-is sent with the light-transport pass on (HALO_LT_E1 not off).
+is sent with the ray-traced lighting on (lt_lights_pass_on).
 HALO_LT_LIGHTS_DUMP=<folder> also writes each frame's list as one JSON line
 of <folder>/lt_lights.jsonl (its frame, tick, window and records), to check
 against the truth export's lights.json at the same tick.
@@ -87,6 +87,8 @@ against the truth export's lights.json at the same tick.
 #include "halo_dynamic_lights.h"
 #include "lt_lights.h"
 #include "lt_lights_inputs.h"
+#include "lt_sky_fill.h"
+#include "lt_sun_k.h"
 #include "world_rt.h"
 #include "lt_light_colour.h"
 
@@ -308,12 +310,6 @@ static int lt_switch(char const *name)
 
 int lt_lights_pass_chosen(int lighting, int enhanced)
 {
-	static int pass = -2;
-
-	if (pass == -2)
-		pass = lt_switch("HALO_LT_E1");
-	if (pass >= 0)
-		return pass;
 	return lighting && halo_world_ao_ray_queries() && halo_dynamic_lights_enhanced_chosen(enhanced);
 }
 
@@ -566,8 +562,53 @@ static void lt_gather_sky(struct lt_inputs *in)
 		out->diameter = light->diameter;
 		out->flags = (unsigned int)light->flags;
 	}
+	/* (each narrow sun at the strength the level's own bake shows it, the
+	others its fills: lt_sun_k.c; 1 where the bake does not tell) */
+	if (in->version)
+	{
+		float scales[LT_INPUTS_SKY_LIGHTS];
+
+		for (index = 0; index < in->sky_light_count; index++)
+		{
+			scales[index] = in->sky_lights[index].diameter < LT_SKY_FILL_NARROWEST && in->sky_lights[index].power > 0.0f ?
+				lt_sun_bake_k(sky_index, (int)index, in->sky_light_count, in->sky_lights) : 1.0f;
+		}
+		for (index = 0; index < in->sky_light_count; index++)
+			in->sky_lights[index].power *= scales[index];
+	}
 	memcpy(in->ambient_color, sky + LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET, sizeof(in->ambient_color));
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));
+}
+
+/* (object_lights.c) the game's default lighting of an object */
+extern struct render_lighting const default_object_lighting;
+
+/* the BSP's default lighting, as object_lights.c's lights_distant_lighting
+_at_point takes it where no lightmap is under an object: the BSP's own where
+its ambient's red is not 0, else the game's; its two distant lights */
+static void lt_gather_default(struct lt_inputs *in)
+{
+	struct structure_bsp *bsp = global_structure_bsp_get();
+	struct render_lighting const *lighting;
+	int light;
+
+	in->has_default = 0;
+	if (!bsp)
+		return;
+	lighting = bsp->default_lighting.ambient_color.red != 0.0f ? &bsp->default_lighting : &default_object_lighting;
+	in->has_default = 1;
+	in->default_ambient[0] = lighting->ambient_color.red;
+	in->default_ambient[1] = lighting->ambient_color.green;
+	in->default_ambient[2] = lighting->ambient_color.blue;
+	for (light = 0; light < 2; light++)
+	{
+		in->default_color[light][0] = lighting->distant_lights[light].color.red;
+		in->default_color[light][1] = lighting->distant_lights[light].color.green;
+		in->default_color[light][2] = lighting->distant_lights[light].color.blue;
+		in->default_direction[light][0] = lighting->distant_lights[light].direction.i;
+		in->default_direction[light][1] = lighting->distant_lights[light].direction.j;
+		in->default_direction[light][2] = lighting->distant_lights[light].direction.k;
+	}
 }
 
 /* (object_lights.c) whether a light's colour and power change only with its
@@ -1541,6 +1582,7 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
 	reading of the globals' texture) */
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
+	lt_gather_default(in);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
 	written = lt_lights_build_list(in, in_lights, lt.lights);
 	lt.frame++;
@@ -1574,7 +1616,7 @@ boolean lt_lights_sun_shadow(long object_index)
 	struct lt_sky_light const *sun = NULL;
 	real_vector3d toward, along;
 	real_point3d center;
-	real radius;
+	real radius, reach = 1024.0f;
 	long index;
 	struct collision_result collision;
 
@@ -1591,7 +1633,7 @@ boolean lt_lights_sun_shadow(long object_index)
 	if (lt_lights_real_sky())
 		return object_try_and_get(object_index) != NULL;
 	/* (only an object the ray-traced scene holds with a shape of its own,
-	which the pass's sun rays meet at any height (lt/e1.frag's sun_share):
+	which the pass's sun rays meet at any height (the old light pass's sun_share):
 	not scenery baked as the structure is, not an item's box, not what the
 	scene leaves out (a held weapon, a projectile); the others keep the
 	game's shadow) */
@@ -1618,8 +1660,26 @@ boolean lt_lights_sun_shadow(long object_index)
 	/* (the object's middle in the sun, the structure between them none) */
 	vector3d_from_euler_angles2d(&toward, &sun->direction);
 	object_get_bounding_sphere(object_index, &center, &radius);
-	along = toward;
-	scale_vector3d(&along, 1024.0f, &along);
-	return !collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
-		&center, &along, NONE, &collision);
+	/* (the structure's surfaces of no material are the sky's, which seal
+	the level: the sun comes through them, so the ray goes on past) */
+	for (index = 0; index < 8; index++)
+	{
+		along = toward;
+		scale_vector3d(&along, reach, &along);
+		if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+			&center, &along, NONE, &collision))
+		{
+			return TRUE;
+		}
+		if (collision.type != _collision_result_structure || collision.material_index >= 0)
+			return FALSE;
+		reach -= collision.t * reach + 0.01f;
+		if (reach <= 0.0f)
+			return TRUE;
+		center = collision.point;
+		center.x += 0.01f * toward.i;
+		center.y += 0.01f * toward.j;
+		center.z += 0.01f * toward.k;
+	}
+	return FALSE;
 }

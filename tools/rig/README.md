@@ -15,9 +15,7 @@ tools/rig/goat-rig fetch omarchy:look ~/Desktop/look  # pictures, video, logs ba
 ```
 
 Linux builds on an NVIDIA rig (the 5900X) and every Windows build are configured `--dlss`, and whatever targets a
-build asks for, the DLSS module and its runtimes are built beside the binaries (and copied into bosgame's VM). A
-`halo_replay` draws a recording with its own denoiser: one whose `game.log` beside it says Ray Reconstruction refuses
-to start without it (exit 6); `HALO_REPLAY_DENOISER=ours` draws it with ours on purpose (`any`: whatever it has).
+build asks for, the DLSS module and its runtimes are built beside the binaries (and copied into bosgame's VM).
 
 ## Recipes
 
@@ -175,7 +173,9 @@ edit to numbers 2.6 s). What feeds the inputs (`lt_lights.c`'s gather, `lt_emitt
 (`goat-rig build <ref> linux_replay`). The
 replay's own requests are `rt_set`, `rt_reload`, `rt_frames` and `rt_view` (docs/replay_protocol.md).
 
-Triage first: before changing anything, ask the bench which kind of problem it is.
+Triage first: before changing anything, ask the bench which kind of problem it is. (The workbench's triage, view and
+terms were the old light pass's and went with it (`docs/lt2.md`); its reference job is lt2's now
+(`HALO_LT2_REFERENCE`), as `tools/lt2_reference.py`'s. The recipe below is the old pass's, kept for the record.)
 ```sh
 python3 tools/rt2_bench.py record --moment a50_shields --build local/my-branch --at 46 --setting-off  # refused if one exists
 python3 tools/rt2_bench.py triage --moment a50_shields --build local/my-branch --classic auto \
@@ -273,12 +273,87 @@ owner's install (`~/Applications/OpenH1*`) first, else the only one; `--run <lab
 `--data <folder>` a folder by hand. It says which it used. A message sent before the game started is not shown.
 In a goat-rig run, pass `HALO_AGENT_LINK=1` after `--`.
 
+### Live tuning of the ray-traced lighting
+
+The same link tunes the lighting while the game is played, through the same inbox (the game sends each command to
+its renderer in the render stream, which applies it at the frame's end, so the next frame is drawn with it whole:
+`port/linux/vulkan/xgpu_vulkan_dev.c`). A step costs about a frame: nothing it does waits for a compiler:
+```sh
+tools/rig/agent-link @5900x set HALO_LT2_VIEW=vis -HALO_LT2_SCALE     # set or unset HALO_LT_* / HALO_LT2_* settings
+tools/rig/agent-link @5900x ab --a "HALO_LT2_VOLUME_G=0" --b "HALO_LT2_VOLUME_G=0.3" --labels flat,forward
+tools/rig/agent-link @5900x spv                       # the kernels compiled here, copied to the Beta's folder there
+tools/rig/agent-link @5900x reload                    # the running game's kernels made again from that folder
+tools/rig/agent-link @5900x reload --built-in         # the build's own kernels again
+```
+- **set** writes `{"cmd":"set","env":"..."}`: each `NAME=value` set and each `-NAME` unset in the game's process
+  (only `HALO_LT_*` and `HALO_LT2_*` names), then the settings' generation raised, so the old pass, lt2's frame and
+  its lanes read them again from the next frame (`HALO_LT2_VIEW`'s views among them). Nothing else is let go of or
+  made again (the game's light lists stay, no pipeline is built). It prints the outbox's `{"event":"cmd",...}` line
+  once the game took it, or fails after `--wait` seconds (10).
+- **ab** writes a message with a set of settings for each choice (`"sets"`): F5, F6 and F7 each apply one set and
+  the message stays, so the player flips between them live (each flip a line in the outbox, `"applied":true`); a
+  typed reply (T) ends it. `--labels` names the choices (A, B, C by default), `--text` the message.
+- **spv** compiles every light-pass kernel here (`tools/vulkan_lt_shaders.py --spv`, the plain forms) and copies
+  them into `--folder` on the host (default `~/Applications/OpenH1-Beta/lt-spv`).
+- **reload** writes `{"cmd":"reload","dir":<folder>}`: the kernels read again from `<folder>/<source>.spv` (each
+  file missing: the build's own). Only the kernels whose words changed are made again: lt2's and the compose's
+  pipelines are compiled apart while the ones before keep drawing, and taken at a frame's start once all are made
+  (a line in the log says so, with how long they took); the old pass's only where it is the one drawn (not under
+  lt2). The game's log says in one line which kernels came from files and which failed to load (their built-in
+  kernels kept); a kernel whose pipeline will not build keeps the one before.
+
+The edit loop: change a kernel in `port/linux/vulkan/lt`, `spv`, `reload`, look. Needs a restart: settings read once as a map loads (lt2's bake folder, its materials table's file), the auto
+exposure's kernels (not reloaded), and on RADV a reload reads the plain kernels in the RADV forms' place (the same
+file names). With `debug.agent_link` off nothing of this runs: the game sends no command.
+
+### From an F8 to a fix: f8-moment
+
+The lanes' default for a kernel-only fix (GLSL in `port/linux/vulkan/lt`): no game built or run per try.
+```sh
+tools/rig/f8-moment make 5900x:Applications/OpenH1-Beta/reports/<stamp>.zip   # the moment, classic | lt2
+tools/rig/f8-moment try build/moments/f8-<stamp> [--kernels <tree>] [--label sun-fix]
+```
+- **make** fetches the report, finds the session's demo beside it (the newest in the Beta's `demos/` holding the
+  report's tick; one still being recorded is copied as it is, cut at its last whole block), copies the player's lt2
+  bake beside it on the rig (`~/goat-rig/moments/lt2-bake`, only what is missing), and records the moment twice, both
+  at once, with `tools/demo_to_recording.py`: from about 2 s before the report's tick to 1 s after, with marks, at
+  the player's display settings (its settings.txt), classic (ray-traced lighting off) and lt2 (`HALO_LT2=1` and the
+  player's bake), on the 5900x where its owner is not playing (the report, demo and bake are there), else omarchy
+  (whose replays draw with its Radeon, not the 3090 beside it). The build is the report's own: its report.md's
+  commit, else its install's `share/openh1/BUILD_COMMIT` (tools/linux_package.py writes it), else rt2/lt2 with a
+  warning: the bake's key hashes its kernels' code, so only the player's build reads the player's bake (another
+  bakes anew in the seconds recorded). Then the report's frame drawn from each recording by the replay:
+  `build/moments/<name>/classic.png`, `lt2.png`, `classic_lt2.png`, with the report and `moment.json` (the rig's
+  recordings, the frames, the build's commit). The recordings stay on the rig. 1920x1080 by default; `--size full`
+  records at the report's own, for an issue of single pixels. `--demo`, `--tick`, `--build`, `--host` override;
+  `--bake-from none` draws without the player's bake.
+- **try** compiles a tree's kernels here (`tools/vulkan_lt_shaders.py --spv`, the RADV forms on a RADV rig), sends
+  only those whose words differ from the build's own (so the bake's key, which hashes its kernels' code, stays the
+  recording's and its file is read, not baked again), and draws the lt2 recording's frame with them
+  (`HALO_LT_SHADER_DIR`): `tries/<n>-<label>.png` and `tries/<n>-<label>-compare.png` (classic | lt2 before | after).
+  `--set VAR=value` adds a setting to the replay. Each step's seconds are printed.
+
+A load-time pass is made again when its own kernels are reloaded (a live `reload`, the replay's `rt_reload`): the
+movers' probes (`lt2_probes_fill.comp`), the bake (its six `lt2_bake*.comp`; begun again with its key over the new
+code), the reflections' scales (`lt2_reflect_measure`, `_scales`, `_cube_mean`, `_cube_records`), the sky map
+(`sky.frag`), the effects' atlas (`lt2_effects_atlas.comp`). Each keeps the stamp its kernels had
+(`xgpu_vulkan_lt2_kernels_stamp`); a reload of other kernels leaves it.
+
 ## What it does for you
 
 - **build** `<branch|sha|pr/N|local branch>` fetches `~/goat-rig/repo.git` (a bare clone of GitHub's
   OpenH1/goath1) and checks the commit out in `~/goat-rig/builds/<branch>`. It configures with the shared ccache
   (`--compiler-launcher ~/goat-rig/bin/rig-ccache`, 30 GB) and builds `halo` and `openh1.assets` under nice, with
-  all cores but 2 and at most 2 builds per machine. A new worktree copies `build/*/third_party` from another, so
+  all cores but 2 and at most 2 builds per machine (a waiter takes whichever slot frees first). A build whose log
+  has not grown for 10 minutes (a hung link: lld-link's PDB type merge once looped for 32 minutes on one object's
+  cyclic CodeView types) is killed with its process group and says "timed out"; its slot is let go. A build never changes a tree
+  under a run that plays from it (lane A's reference died, exit 5, when its tree was rebuilt mid-run): a run holds
+  its trees for its whole length, and a build that would change one (another commit checked out, or ninja with work
+  to do) waits for that tree's runs to end, while no new run of it starts; a build with nothing to do waits for
+  none. A replay launched by rt2_bench, demo_to_recording, lt2_reference or f8-moment (rt2_scorecard's
+  remote_script) holds its tree the same way (a kept replay, which outlives its commands, does not). A tree's game
+  and its replay are built together, whichever was asked for, once both have been: neither is left at another
+  commit than the tree's (a replay of a stale build refuses to start, exit 5). A new worktree copies `build/*/third_party` from another, so
   configure downloads nothing again. Never edit inside `builds/`: each build resets the worktree to its commit.
   For a branch that must stay off GitHub, push it to the mirror:
   `git push <user@omarchy>:goat-rig/repo.git HEAD:refs/heads/local/<name>`, then `goat-rig build local/<name>`.

@@ -139,6 +139,7 @@ the frame takes its view.
 #include "network_standard.h"
 #include "vehicle_riding.h" /* port: port/linux/game/vehicle_riding.c */
 #include "projectile_muzzle.h" /* port/linux/game/projectile_muzzle.c */
+#include "ragdolls.h" /* (a dead body's ragdoll's pose: ragdolls.c) */
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -154,6 +155,9 @@ boolean player_control_touch_look_late(short local_player_index, real *yaw, real
 /* ... and a controller's gyroscope's (port/linux/src/xinput_sdl.c), zoomed
 as the input turns the player by it */
 boolean player_control_gyro_look_late(short local_player_index, real *yaw, real *pitch);
+/* ... and the stick's: its turn this frame, at the rate the frame's input
+turned the player, over seconds more */
+boolean player_control_stick_look_late(short local_player_index, real seconds, real *yaw, real *pitch);
 /* view_fov.c: the mouse's turn zoomed (input.zoom_sensitivity) */
 real mouse_zoom_look_scale(short local_player_index, long unit_index, short zoom_level);
 /* port/linux/src/xinput_sdl.c: the mouse's motion come since the frame's
@@ -589,6 +593,11 @@ static struct
 static long interpolation_tick;
 static long interpolation_frame;
 static boolean interpolation_rendering;
+#ifdef HALO_PORT_RAGDOLLS
+/* between render_interpolation_frame_begin and _end, whether between ticks or
+not: a ragdoll is kept, and dead bodies may be drawn as their ragdolls lie */
+static boolean frame_ragdolls;
+#endif
 /* a frame is drawn (render_interpolation_frame_begin and _end), and whether
 between the ticks (interpolation_rendering then, but for a moment where the
 tick's own pose is read: render_interpolation_object_origin) */
@@ -1153,6 +1162,11 @@ void render_interpolation_tick(void)
 			record->nodes + record->latest * record->node_capacity,
 			object_get_node_matrices(iterator.index),
 			node_count * sizeof(real_matrix4x3));
+#ifdef HALO_PORT_RAGDOLLS
+		/* (a dead body's ragdoll: its pose drawn, blended as any, the
+		game's kept: ragdolls.c) */
+		ragdolls_pose(iterator.index, record->nodes + record->latest * record->node_capacity, node_count);
+#endif
 		record->rotations_valid[record->latest] = FALSE;
 		record->object_index = iterator.index;
 		record->node_count = node_count;
@@ -2247,12 +2261,23 @@ void render_interpolation_frame_begin(void)
 	boolean rendering = halo_interpolation_enabled();
 	short index;
 
+#ifdef HALO_PORT_RAGDOLLS
+	/* (the dead bodies drawn as their ragdolls lie: ragdolls.c) */
+	frame_ragdolls = ragdolls_frame_begin();
+#endif
 	/* (not drawn between the ticks until the local players' vehicles are
 	taken as their newest step left them, below) */
 	interpolation_rendering = FALSE;
 	interpolation_frame++;
 	interpolation_fraction = game_time_get_tick_fraction();
 	interpolation_step_age = game_time_get_step_age();
+	/* (what is drawn from the newest step, the local player's own view and
+	vehicle, carried on to when the frame is drawn, not when its time was
+	read: a frame that ran a step comes to its drawing that step's cost later
+	than one that ran none, and the view drawn for the frame's time moved
+	evenly from frame to frame while the frames were shown unevenly apart:
+	main_frame_lead_seconds) */
+	interpolation_step_age += main_frame_lead_seconds() * game_time_get_speed() * (real)TICKS_PER_SECOND;
 	/* (the sub-step drawn: at 30 the tick's one, as far as the fraction) */
 	interpolation_substep_count = sim_substep_count();
 	sim_substep_blend(interpolation_fraction, &interpolation_substep_index, &interpolation_substep_fraction);
@@ -2278,6 +2303,11 @@ void render_interpolation_frame_begin(void)
 
 void render_interpolation_frame_end(void)
 {
+#ifdef HALO_PORT_RAGDOLLS
+	if (frame_ragdolls)
+		ragdolls_frame_end();
+	frame_ragdolls = FALSE;
+#endif
 	interpolation_drawing = FALSE;
 	interpolation_rendering = FALSE;
 }
@@ -2514,7 +2544,24 @@ its own, and a local player's own shot moved toward where its weapon is seen
 (projectile_muzzle.c), at 30 too or with display.interpolation off */
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 {
-	real_matrix4x3 *nodes = render_interpolation_object_between(object_index);
+	real_matrix4x3 *nodes;
+
+#ifdef HALO_PORT_RAGDOLLS
+	/* (a dead body's ragdoll, drawn as it lies: between the ticks blended
+	from the snapshots, which hold its poses (ragdolls_pose), else its pose
+	as it is; with no ragdoll kept, as before ragdolls) */
+	if (frame_ragdolls && object_index != NONE)
+	{
+		real_matrix4x3 *ragdoll = ragdolls_drawn_pose(object_index);
+
+		if (ragdoll)
+		{
+			nodes = render_interpolation_object_between(object_index);
+			return nodes ? nodes : ragdoll;
+		}
+	}
+#endif
+	nodes = render_interpolation_object_between(object_index);
 
 	if (interpolation_drawing && (interpolation_rendering || !interpolation_drawing_between))
 		nodes = projectile_muzzle_nodes(object_index, nodes);
@@ -3132,6 +3179,14 @@ static boolean render_interpolation_look_late(
 		turned = TRUE;
 	}
 	if (player_control_gyro_look_late(local_player_index, &touch_yaw, &touch_pitch))
+	{
+		*yaw += touch_yaw;
+		*pitch += touch_pitch;
+		turned = TRUE;
+	}
+	/* (and the stick's turn, at the rate this frame's input turned the
+	player, on to when the frame is drawn: main_frame_lead_seconds) */
+	if (player_control_stick_look_late(local_player_index, main_frame_lead_seconds(), &touch_yaw, &touch_pitch))
 	{
 		*yaw += touch_yaw;
 		*pitch += touch_pitch;
@@ -4399,6 +4454,8 @@ struct observer_result const *render_interpolation_camera(
 		blended_views[local_player_index] = *blended;
 		drawn_views[local_player_index] = *direct;
 		drawn_views_valid[local_player_index] = TRUE;
+		/* (debug.network_test_view: as it is drawn) */
+		network_test_view_drawn(local_player_index, &direct->position, &direct->forward);
 	}
 	return direct;
 }

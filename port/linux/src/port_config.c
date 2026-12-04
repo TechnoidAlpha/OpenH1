@@ -589,11 +589,23 @@ static const struct config_setting config_settings[] =
 	{ "display.ray_traced_lighting", _config_boolean, "false", "HALO_RAY_TRACED_LIGHTING", _environment_value,
 		_platform_all,
 		"Experimental: the level's lights, the flashlight and the sun traced on\n"
-		"the GPU (one light-transport pass through a denoiser), with the enhanced\n"
-		"dynamic lights' newer light model. Still in progress: expect visual bugs\n"
-		"and a lower frame rate. Vulkan where the GPU has ray queries, with\n"
-		"display.dynamic_lights \"enhanced\"; off elsewhere. Off, nothing of it\n"
-		"runs (port/linux/game/lt_lights.h)." },
+		"the GPU, with the enhanced dynamic lights' newer light model: the still\n"
+		"world's light baked once as a level loads (kept in the cache folder for\n"
+		"its next load), what moves or changes traced each frame (docs/lt2.md).\n"
+		"Still in progress: expect visual bugs and a lower frame rate. Vulkan\n"
+		"where the GPU has ray queries, with display.dynamic_lights \"enhanced\";\n"
+		"off elsewhere. Off, nothing of it runs (port/linux/game/lt_lights.h)." },
+	{ "display.rt_auto_exposure", _config_boolean, "true", "HALO_RT_AUTO_EXPOSURE", _environment_value, _platform_all,
+		"With display.ray_traced_lighting: the view's exposure follows its\n"
+		"light part of the way, as eyes adapt between a room and the outdoors,\n"
+		"metered on the GPU from the surfaces (not the sky): a sunlit outdoor\n"
+		"frame, and frames near it, as the classic picture shows them, a room\n"
+		"the sun reaches only by bounces up to two stops brighter, a\n"
+		"brighter frame up to one stop darker, still darker or brighter than\n"
+		"the other (the levels' moods kept); the light adapts in about 0.4 s\n"
+		"into the light, 1.5 s into the dark. false: exposure 1, the light as\n"
+		"the pass makes it. Nothing without the ray-traced lighting (xgpu_hdr.h's\n"
+		"XGPU_HDR_CAMERA_KEY)." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"
@@ -1820,6 +1832,18 @@ static const struct config_setting config_settings[] =
 		"rider up, and the body, so the campaign's AI plays as on the Xbox. A\n"
 		"rule of the game, read as its map begins: in a GOAT H1 network game the\n"
 		"host's, on every machine (a Legacy game's players turn)." GRAPHICS_CHOOSES },
+	/* (port/linux/game/ragdolls.c, in the builds whose host runs Jolt:
+	HALO_PORT_RAGDOLLS; Video Setup's Ragdolls. Live) */
+	{ "display.ragdolls", _config_boolean, "false", "HALO_RAGDOLLS", _environment_value, _platform_desktop,
+		"true: a character killed plays its death animation and falls limp\n"
+		"partway through it, as in Halo 2 and 3 (one thrown into the air by an\n"
+		"explosion, a melee blow or a vehicle's hit flies in its airborne\n"
+		"death animation and goes limp where it lands), and comes to rest\n"
+		"where it lands (Jolt Physics). false (the default): its death\n"
+		"animation, as on the Xbox. Drawing only: the body, hit boxes, saved\n"
+		"games and the network are as before, and each machine of a network\n"
+		"game has its own. The idea is from jojoxdk's Halo 1 MCC Box3D Physics\n"
+		"Mod; the code from Chupathingy (ChupathingyCE)." },
 	{ "game.campaign_difficulty", _config_integer, "1", "HALO_CAMPAIGN_DIFFICULTY", _environment_value, _platform_all,
 		"The difficulty Choose Difficulty opens on: the one chosen last (0 Easy,\n"
 		"1 Normal, 2 Heroic, 3 Legendary). The campaign's menus write it." },
@@ -2902,6 +2926,12 @@ static const struct config_setting config_settings[] =
 		"With debug.network_test_vehicle: a second after the last player takes the\n"
 		"wheel, the first player is dropped onto the vehicle's top to ride it, and\n"
 		"each frame logs where their view and the vehicle are drawn." },
+	{ "debug.network_test_view", _config_boolean, "false", "HALO_NETWORK_TEST_VIEW", _environment_set_is_true,
+		_platform_all,
+		"With debug.network_test: each frame logs where the first local player's\n"
+		"view was drawn and which way it looked, with the clock's tick, the tick's\n"
+		"fraction and the newest step's age, to measure how evenly a machine's own\n"
+		"view moves and turns from frame to frame." },
 	{ "debug.network_test_hijack", _config_string, "\"\"", "HALO_NETWORK_TEST_HIJACK", _environment_value, _platform_all,
 		"\"<seconds>[:watch|:client][:empty][:moving][:vehicle=<name>]\", rounds\n"
 		"separated by \";\" (eight seconds apart at least): that many seconds into an automated test\n"
@@ -3293,6 +3323,11 @@ static const struct config_setting config_settings[] =
 		"A file to write a line a tick to: a hash of the game state, the random\n"
 		"seeds and every taker of a seed by its call site, to compare two runs\n"
 		"of the same input (tools/determinism_compare.py); empty for none." },
+	{ "debug.ragdolls", _config_integer, "0", "HALO_RAGDOLLS_DEBUG", _environment_value, _platform_desktop,
+		"1: a line in debug.txt each time a ragdoll starts, sleeps, wakes or is\n"
+		"let go, and their cost every ten seconds; 2: each one's rig too. Also\n"
+		"lets the console's ragdolls tests run in a local game\n"
+		"(port/linux/game/ragdolls.c). 0 for none." },
 	{ "debug.demo_seek", _config_string, "\"\"", "HALO_DEMO_SEEK", _environment_value, _platform_all,
 		"\"<at>,<by>\": the demo played seeks by seconds (negative: back) once it\n"
 		"reaches at seconds, for tests; empty none." },
@@ -3807,8 +3842,12 @@ static const struct config_setting config_settings[] =
 		"the player through agent/inbox.jsonl in the data root, shown as chat\n"
 		"lines of \"Claude\"; F5, F6 and F7 pick a message's choices, T types a\n"
 		"reply (in a network game's chat, a line starting \"@claude\"), and the\n"
-		"answers and F8's reports go to agent/outbox.jsonl. Files only: no\n"
-		"network (port/linux/src/agent_link.c)." },
+		"answers and F8's reports go to agent/outbox.jsonl. The script can also\n"
+		"tune the ray-traced lighting live: set or unset its HALO_LT_* and\n"
+		"HALO_LT2_* settings (read again from the next frame), offer an A/B\n"
+		"whose F5, F6 and F7 each apply a set of them, and reload the light\n"
+		"passes' kernels from a folder of SPIR-V (tools/rig/README.md). Files\n"
+		"only: no network (port/linux/src/agent_link.c)." },
 	{ "debug.timings", _config_boolean, "false", "HALO_TIMINGS", _environment_value, _platform_all,
 		"Time the game's CPU sections (the original's profile_enter sections\n"
 		"and the port's: input, AI, objects, effects, scripts, present...) from\n"
@@ -3822,6 +3861,14 @@ static const struct config_setting config_settings[] =
 		"log, every 30 timed frames, each kind of pass's milliseconds a frame and\n"
 		"share of the GPU's time (the shares hold whatever clock the GPU runs\n"
 		"at); 0 never. The Vulkan builds; read by the host from the file\n"
+		"(port/android/host/host_common.c)." },
+	{ "debug.kernel_times", _config_integer, "0", "HALO_KERNEL_TIMES", _environment_value, _platform_all,
+		"Every this many frames, time each unit of the frame's GPU work on its\n"
+		"own (each kernel launched, a pass's draws of each kind or category,\n"
+		"the ray-traced scene's builds, each setting's work) and log, every 30\n"
+		"timed frames, each one's milliseconds and count a frame and their total\n"
+		"against the frame's GPU time (tools/kernel_times.py reads them); 0\n"
+		"never. The Vulkan builds; read by the host from the file\n"
 		"(port/android/host/host_common.c)." },
 	{ "debug.memory_watch", _config_boolean, "true", "HALO_MEMORY_WATCH", _environment_value, _platform_android | _platform_guest,
 		"Notice the game's writes to cached textures and vertices by page\n"

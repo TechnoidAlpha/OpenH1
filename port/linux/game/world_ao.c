@@ -70,6 +70,9 @@ static struct
 	/* (the dynamic objects' first, dynamic_count of them; the static
 	scenery's the field and its pages hold after) */
 	long count, dynamic_count;
+	/* (of the dynamic objects', those that can move, first: the rest
+	never move, world_proxies_window_moving) */
+	long moving_count;
 	struct world_sdf_volume const *volume;
 	float fade;
 	/* the proxies' grid (world_ao_grid; its cells allocated once) */
@@ -629,14 +632,22 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 		world_sdf_frame_prepared();
 		return;
 	}
-	world_ao.count = world_ao.dynamic_count = 0;
+	world_ao.count = world_ao.dynamic_count = world_ao.moving_count = 0;
 	world_ao.volume = NULL;
 	world_ao.fade = 0.0f;
-	if (!world_ao_test_window(camera_position))
+	if (world_ao_test_window(camera_position))
+		world_ao.moving_count = WORLD_PROXY_MAXIMUM_PER_WINDOW;
+	else
 	{
-		if (mode & WORLD_AO_PROXIES)
+		/* (and with the ray-traced lighting on, whose mode here is 0: the new
+		lighting pipeline's objects' shadows on the still light read the
+		window's shapes, xgpu_vulkan_lt2_movers.c) */
+		if ((mode & WORLD_AO_PROXIES) || lt_lights_pass_on())
+		{
 			world_ao.count = world_proxies_window(camera_position, world_ao.proxies, world_ao.owners,
 				WORLD_PROXY_MAXIMUM_PER_WINDOW, &world_ao.dynamic_count);
+			world_ao.moving_count = world_proxies_window_moving();
+		}
 		/* (world_sdf_current's header is its volume's first member: the
 		volume itself, for the objects' references) */
 		if (mode & WORLD_AO_FIELD)
@@ -685,6 +696,8 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	/* (debug.world_ao_test's shapes: every one an object's) */
 	if (world_ao.dynamic_count <= 0 || world_ao.dynamic_count > world_ao.count)
 		world_ao.dynamic_count = world_ao.count;
+	if (world_ao.moving_count < 0 || world_ao.moving_count > world_ao.dynamic_count)
+		world_ao.moving_count = world_ao.dynamic_count;
 	world_ao_field_place(world_ao.volume ? &world_ao.volume->header : NULL, field);
 	memset(parameters, 0, sizeof(parameters));
 	parameters[0][0] = WORLD_AO_STRENGTH_OBJECTS;
@@ -693,6 +706,11 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	parameters[0][3] = (float)world_ao.count;
 	parameters[1][0] = WORLD_AO_REFERENCE_WEIGHT;
 	parameters[1][1] = (float)world_ao.dynamic_count;
+	/* (of those, the objects' that can move, first, and 1: given. The
+	ray-traced lighting's movers shade its bake with these alone, whose
+	still world has the rest: xgpu_vulkan_lt2_movers.c) */
+	parameters[1][2] = (float)world_ao.moving_count;
+	parameters[1][3] = 1.0f;
 	/* (the proxies' grid about the camera: each pixel computes those that
 	can reach its cell alone. Its 16 KB of cells on the heap, made once) */
 	if (!world_ao.cells)
@@ -753,7 +771,7 @@ void world_ao_prepass_end(short x0, short y0, short x1, short y1, float const ca
 
 	/* (the first-person weapon's projection, drawn in the walk by now, as
 	camera[2].w: its screen tangents over the view's, by which the pass
-	finds its pixels' places (lt/e1.frag's pixel_point); 1 the view's) */
+	finds its pixels' places (the old light pass's pixel_point); 1 the view's) */
 	memcpy(given, camera, sizeof(given));
 	given[2][3] = viewmodel_projection_tangent_scale();
 	/* (the previous frame's occlusion reprojected only where one window

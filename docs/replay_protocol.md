@@ -213,53 +213,29 @@ has `"reload"`.
 ### rt_set, rt_reload, rt_frames: the lighting workbench
 
 Debug requests for the ray-traced lighting's workbench (`tools/rt2_bench.py`), where `capabilities` has
-`"rt_set"` and `"rt_frames"`: a recording's frames drawn again with the light pass's kernels or settings
-changed, without the game, and measured.
+`"rt_set"` and `"rt_frames"`: a recording's frames drawn again with the ray-traced lighting's (lt2's) kernels or
+settings changed, without the game, and measured.
 
 ```json
-{"cmd": "rt_set", "env": "HALO_LT_SUN=0 HALO_LT_KIND_SCALE=sun=0.5 -HALO_LT_DROP"}
-{"ok": true, "set": ["HALO_LT_SUN=0", "HALO_LT_KIND_SCALE=sun=0.5", "-HALO_LT_DROP"], "dir": null}
-{"cmd": "rt_reload", "dir": "/abs/spv", "env": "HALO_LT_RESTIR=0"}
-{"ok": true, "set": ["HALO_LT_RESTIR=0"], "dir": "/abs/spv"}
+{"cmd": "rt_set", "env": "HALO_LT2_SUNS_FULL=1 -HALO_LT2_VIEW"}
+{"ok": true, "set": ["HALO_LT2_SUNS_FULL=1", "-HALO_LT2_VIEW"], "dir": null}
+{"cmd": "rt_reload", "dir": "/abs/spv", "env": "HALO_LT2_VIEW=direct"}
+{"ok": true, "set": ["HALO_LT2_VIEW=direct"], "dir": "/abs/spv"}
 ```
 
-`rt_set` sets the service's own environment (`VAR=value`; `-VAR` unsets it; separated by spaces), and the light
-pass, its bounce and its denoiser read their `HALO_LT_*` settings again (`xgpu_vulkan_lt_settings_generation`:
-those they read once and keep; a setting read only when the backend starts is not reached). `rt_reload` is that and
+`rt_set` sets the service's own environment (`VAR=value`; `-VAR` unsets it; separated by spaces), and lt2 reads its
+`HALO_LT2_*` settings again (`xgpu_vulkan_lt_settings_generation`, `xgpu_vulkan_lt2_settings_fresh`: those it reads
+once and keeps; a setting read only when the backend starts is not reached). `rt_reload` is that and
 `reload` at once: the kernels read again from `dir`'s SPIR-V, or the build's own where `dir` is left out or `""`
-(the reply's `dir` then `null`). Either begins the pass's histories again and lets go
+(the reply's `dir` then `null`). Either begins the lighting's state again and lets go
 of every picture kept, so the next frame is played from the recording's start. (`reload` itself now lets go of the
 pictures kept too.)
 
-A play from the recording's start begins all of the light pass's frame-to-frame state again, as at the stream's
-start (a reload's `xgpu_vulkan_lt_settings_generation`): the game's light lists (the pass is off until the first
-comes), the stream's dynamic lights' cells, block and world (the pass draws nothing until the first cells come, as
-in the game), the pre-pass's guides, the ray-traced scene's texture slots, the pass's images, tables and turns, the
-bounce's and the denoiser's. A fresh service's first play of a frame, every frame before played whole, is the
-game's frame bit for bit (a50_shields, 1280x720, `tools/rt2_bench.py verify`), and a later play from the start in
-the same service draws every frame of the level as the first did. (The menu's frames before the level still differ
-after a play of the level, with the pass off too: not the light pass's.)
-
-### rt_checkpoint: the light pass's state kept at a frame
-
-```json
-{"cmd": "rt_checkpoint", "n": 1299}
-{"ok": true, "n": 1299, "ms": 33012.4}
-{"cmd": "rt_frames", "n": 1360, "count": 1, "checkpoint": true, "last": 1, "inline": true}
-{"cmd": "rt_checkpoint", "drop": true}
-```
-
-`rt_checkpoint` plays the recording from its start to frame `n`, every frame whole, and keeps the light pass's
-whole state at its end (done at frame n + 1's pre-pass): every image the pass reads across frames
-(`xgpu_vulkan_lt_images`: the pass's means, inputs before, guides, light table and forward table, reservoirs and
-light; the bounce's, its cache's and its histories'; the denoiser's channels'; the pre-pass's occlusion's history),
-copied on the GPU, and the CPU histories (the pass's table rows and ids before, its turns, the light sources' tables
-and visibility; the bounce's turns and count; the denoiser's turns and frame before). `rt_frames` with
-`"checkpoint": true` then plays the recording from its start without the GPU work of the frames up to `n`, puts
-the state back at frame n + 1's pre-pass, and plays the frames from n + 1 whole (`warm` is ignored; `n` must be
-after the checkpoint's). With the kernels and settings unchanged its frames are the full play's bit for bit; after
-an `rt_reload` they are the new code's from the checkpoint on (the workbench's tries: `tools/rt2_bench.py run`).
-`"drop": true` lets the kept state go.
+A play from the recording's start begins the lighting's frame-to-frame state again, as at the stream's start (a
+reload's `xgpu_vulkan_lt_restart_generation`): the game's light lists (the lighting is off until the first comes),
+the stream's dynamic lights' cells, block and world, the pre-pass's guides and the ray-traced scene's texture slots.
+lt2's bake is made again as the frames play (its disk cache, `HALO_LT2_BAKE_CACHE`, read where it holds the level),
+and its exposure adapts again from the start.
 
 ```json
 {"cmd": "rt_frames", "n": 1331, "count": 30, "warm": 60, "last": 20, "regions": [600, 300, 64, 64], "inline": true}
@@ -286,48 +262,33 @@ p/100 x count); `regions` (`[x, y, w, h, ...]` in pixels from the top-left): eac
 mean (`std`) and that over its mean. Over a run of moving frames the deviation is the motion's as well as the
 noise's; a hold's is the noise's. No pixels are masked (the bench's moments hide the HUD).
 
-### rt_view: the light pass's internals (the workbench's views)
+### rt_view: lt2's light (the reference's views)
 
-Where `capabilities` has `"rt_view"`: `rt_frames`'s play and reply, then what the light pass's shortcuts did at the
-last play's frame, or the pass's light summed over the plays.
+Where `capabilities` has `"rt_view"`: `rt_frames`'s play and reply, then the backend's view of the last play's
+frame, or a view summed over the plays.
 
 ```json
-{"cmd": "rt_view", "view": "denoise", "show": "cut_share,history", "n": 1360, "count": 1, "warm": -1,
- "regions": [560, 400, 200, 80], "inline": true}
+{"cmd": "rt_view", "accumulate": "lt2,lt2_mask", "save": "/abs/folder", "n": 1360, "hold": 700, "last": 40}
 {"ok": true, ...rt_frames's..., "exact": true,
- "view": {"name": "denoise", "show": "cut_share,history", "fields": ["found", "cut", ...],
-          "whole": {"box": [0, 0, 1280, 720], "pixels": 921600, "drawn": 921600,
-                    "mean": {"found": 2.6, "cut": 0.60, ..., "cut_share": 0.63, "disocclusion": 0.001},
-                    "share": {"found": 0.999, "disoccluded": 0.001, "gradient_cut": 0.968, "sample_cut": 0.079,
-                              "bounce_hold": 0.009, "moving": 0.999, "relit": 0.94}},
-          "regions": [{...as whole...}],
-          "pictures": [{"show": "cut_share", "scale": 1, "png_base64": "..."}, ...]}}
-{"cmd": "rt_view", "accumulate": "sample,light", "save": "/abs/folder", "n": 1360, "hold": 2200, "last": 2000}
-{"ok": true, ...rt_frames's..., "exact": true,
- "accumulated": [{"view": "sample", "plays": 2000, "width": 1280, "height": 720, "batches": [250, ...],
-                  "f32": "/abs/folder/sample.f32"}, ...]}
+ "accumulated": [{"view": "lt2", "plays": 40, "width": 1280, "height": 720, "batches": [5, ...],
+                  "f32": "/abs/folder/lt2.f32"}, ...]}
 ```
 
-The backend's views (Vulkan's, `HALO_LT_DENOISE_PROBE=1`: drawn only with it, and the service sets it, a reload,
-where it is not already set, `"exact": false` then, as after `rt_set`; a service started with it is exact):
-
-- `denoise`: the denoiser's diffuse temporal stage drawn again from the same inputs (lt/denoise_temporal.frag built
-  with `PROBE`; the game's kernel is built without it and is unchanged), 16 fields a pixel: `found` (the history's
-  count found where it is the same surface), `cut` (the gradients' share cut, `changed()`), `kept` (the count after
-  both cuts), `count` (the count used this frame), `z_factor` and `z_score` (the pixel's own sample's cut, beyond 3
-  deviations), `bounce_hold` (the bounce's count the history was held to; -1 none), `footprint` (the bilinear
-  weights found), `flags`, `grad_before`/`grad_now` (the stochastic gradient's luminance about the pixel, weighted as
-  `changed()` weights them), `lit_before`/`lit_now` (the deterministic half's), `relit`, `cap`, `mean_luminance`.
-  `show` takes any field or `cut_share` (1 - kept / found), `disocclusion`, `history` (count), `grad_change`,
-  `lit_change` (relative), a comma between; each picture grey = value / `scale` (or the 99th percentile), dark
-  purple where there is no value. `share` is the drawn pixels' share with each flag.
-- `sample`: the diffuse sample the temporal stage took (the bounce folded in; a, the bounce's count). `light`: the
-  denoised diffuse irradiance (the a-trous passes' last).
+The backend's views (Vulkan's): `lt2`, lt2's diffuse light (rgb, E / pi: `lt2_final`'s diffuse half), and
+`lt2_mask` (r the vis's kind, g the suns' visibility, b the bake held), `xgpu_vulkan_lt2.h`'s
+`xgpu_vulkan_lt2_view_read`.
 
 `"accumulate"` (views, a comma between, at most 4): each one's rgb summed over the measured plays (the last `last`)
 and saved as `save/<view>.f32`, 13 float32 a pixel, rows from the top: the mean rgb, the mean luminance (Rec. 709),
 the luminance's deviation over the plays, and the mean luminance of each of 8 batches of the plays in turn (the
 mean's error, where the plays are correlated, is the batches' spread / sqrt(8)). No `show` with it: no view picture.
+
+`"converge": e` (with `"tile": s`, 128) ends the plays once the first view has converged, the hold then the most
+plays: from the 64th measured play, every 32nd, each square of s pixels a side has its mean luminance in each batch,
+and the 90th percentile over the squares of the mean's standard error over the mean (a square darker than 2% of the
+picture's mean taken as that) must be under e. Its batches then take the plays in turn (play k in batch k mod 8),
+for plays that are independent, as the reference's are. The reply adds `"converged"` and `"error"`, the error
+reached; each view's `"plays"` says how many were summed.
 
 ### The light-list unit: HALO_LT_UNIT
 

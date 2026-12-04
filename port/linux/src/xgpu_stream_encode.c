@@ -2798,6 +2798,54 @@ void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const 
 	memcpy(record_body->down, down, sizeof(record_body->down));
 }
 
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+{
+	struct xgpu_stream_lt_effects *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !effects || !count)
+		return;
+	/* (a record of at most XGPU_STREAM_LT_EFFECTS_MOST at a time) */
+	if (count > XGPU_STREAM_LT_EFFECTS_MOST)
+	{
+		xgpu_backend_lt_effects(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		xgpu_backend_lt_effects(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		return;
+	}
+	size = (uint32_t)(count * sizeof(effects[0]));
+	record_body = record_data(XGPU_STREAM_LT_EFFECTS, sizeof(*record_body), carried_one(size), &place);
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, effects, size);
+	memcpy(record_body->eye, eye, sizeof(record_body->eye));
+	record_body->pad = 0;
+}
+
+void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count)
+{
+	struct xgpu_stream_lt_material_names *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || (count && !names))
+		return;
+	/* (a record of at most XGPU_STREAM_LT_MATERIAL_NAMES_MOST at a time) */
+	if (count > XGPU_STREAM_LT_MATERIAL_NAMES_MOST)
+	{
+		xgpu_backend_lt_material_names(names, XGPU_STREAM_LT_MATERIAL_NAMES_MOST);
+		xgpu_backend_lt_material_names(names + XGPU_STREAM_LT_MATERIAL_NAMES_MOST,
+			count - XGPU_STREAM_LT_MATERIAL_NAMES_MOST);
+		return;
+	}
+	size = (uint32_t)(count * sizeof(names[0]));
+	record_body = record_data(XGPU_STREAM_LT_MATERIAL_NAMES, sizeof(*record_body), size ? carried_one(size) : 0,
+		&place);
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, names, size) : 0;
+}
+
 UINT xgpu_backend_visibility_result(unsigned long slot, unsigned long *test)
 {
 	*test = 0;
@@ -3232,6 +3280,18 @@ void xgpu_backend_loading_scene(const void *data, unsigned long bytes)
 		memcpy(body + 1, data, bytes);
 }
 
+void xgpu_backend_dev_command(const char *text)
+{
+	struct xgpu_stream_value *body;
+	size_t bytes = text ? strlen(text) : 0;
+
+	if (!stream.open || !bytes || bytes > XGPU_STREAM_DEV_COMMAND_MOST)
+		return;
+	body = record(XGPU_STREAM_DEV_COMMAND, sizeof(*body) + (uint32_t)bytes);
+	body->value = (uint32_t)bytes;
+	memcpy(body + 1, text, bytes);
+}
+
 void xgpu_backend_loading_progress(float progress)
 {
 	uint32_t bits;
@@ -3270,6 +3330,29 @@ void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned long w
 		memcpy(body + 1, size, sizeof(size));
 		memcpy((unsigned char *)(body + 1) + sizeof(size), coverage, width * height);
 	}
+}
+
+void xgpu_backend_loading_glyph(unsigned int piece, const unsigned char *coverage, unsigned long width,
+	unsigned long height)
+{
+	struct xgpu_stream_value *body;
+	uint32_t head[3], bytes;
+
+	if (!stream.open || piece >= XGPU_STREAM_GLYPHS || !coverage || !width || !height || width > 8192 ||
+		height > 256)
+	{
+		return;
+	}
+	bytes = (uint32_t)(sizeof(head) + width * height);
+	if (bytes > XGPU_STREAM_RECORD_MAXIMUM - sizeof(*body) - 64)
+		return;
+	body = record(XGPU_STREAM_LOADING_GLYPH, sizeof(*body) + bytes);
+	body->value = bytes;
+	head[0] = piece;
+	head[1] = (uint32_t)width;
+	head[2] = (uint32_t)height;
+	memcpy(body + 1, head, sizeof(head));
+	memcpy((unsigned char *)(body + 1) + sizeof(head), coverage, width * height);
 }
 
 void xgpu_backend_loading(int active)

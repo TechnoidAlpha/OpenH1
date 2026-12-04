@@ -140,6 +140,9 @@ def main():
                         help="this build traced (debug.trace), which must change nothing")
     parser.add_argument("--mutation", default="",
                         help="this build traced with a known bug (debug.trace_mutation), which the gate must catch")
+    parser.add_argument("--env", action="append", default=[], metavar="HALO_NAME=VALUE",
+                        help="a setting for this build's runs (each, --repeat's both), e.g. HALO_RAGDOLLS=true: one "
+                             "that must change nothing")
     args = parser.parse_args()
 
     reason = runner.can_build()
@@ -158,6 +161,9 @@ def main():
     trace = dict(HALO_TRACE="trace.txt", HALO_TRACE_MUTATION=args.mutation) if args.trace or args.mutation else None
     if args.repeat:
         trace = dict(trace or {}, HALO_DETERMINISM_DUMP=REPEAT_DUMP)
+    for setting in args.env:
+        name, _, value = setting.partition("=")
+        trace = dict(trace or {}, **{name: value})
     play_all(runner.GAME, work / "branch", maps, trace)
     if args.record:
         args.record.mkdir(parents=True, exist_ok=True)

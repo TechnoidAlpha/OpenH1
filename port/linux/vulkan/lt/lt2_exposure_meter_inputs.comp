@@ -1,0 +1,8 @@
+// LT2_EXPOSURE_METER_INPUTS.COMP
+//
+// display.rt_auto_exposure's meter, surfaces the pre-pass's inputs (lt2's frame: xgpu_vulkan_exposure_surfaces):
+// lt2_exposure_meter.glsl. Not one of lt2's kernels (its own layout): built with them, lt2_ by its name alone.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define METER_INPUTS
+#include "lt2_exposure_meter.glsl"

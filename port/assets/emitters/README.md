@@ -19,7 +19,7 @@ glowing shaders, the sky's lights and its outdoor ambient dome, and light tags' 
   under the whole open dome; a light tag's radiosity intensity, the irradiance a unit away on its axis.
 - **What the pass's numbers are.** The pass, like the lightmap, carries radiance: what a white diffuse surface shows
   is its irradiance / pi, and an area light's contribution is radiance x cos x cos' / d^2 / pi
-  (lt/e1.frag `emitter_light`). An emitter of exitance M has radiance M / pi.
+  (the old light pass `emitter_light`). An emitter of exitance M has radiance M / pi.
 - **So** every tool power becomes pass units by the same 1/pi: K_tool = 1/pi = 0.318. Nothing is fitted.
 - **Checked, not refitted:**
   - b30's bake (truth renderer, ~/dev/rt2-calibration.json `real_sky`): the sky's fitted k (fill and dome) 0.339
@@ -38,8 +38,8 @@ glowing shaders, the sky's lights and its outdoor ambient dome, and light tags' 
     radiant energy inside the reach; lt_lights_build.c's derivation). No fitted k.
   - Glows with no radiosity data (an object's self-illumination, an additive part) emit what they show, by 1: the
     same radiance whether a light sample reaches them (world_rt.c's lamps) or a bounce or reflection ray hits them
-    (lt/indirect.glsl `hit.glow`). No class factor and no least glow: a glow's radiance is what it shows. A rigid
-    object's glowing parts are the light tree's emitters (lt/light_tree.glsl), not lamps.
+    (the old light pass `hit.glow`). No class factor and no least glow: a glow's radiance is what it shows. A rigid
+    object's glowing parts are the light tree's emitters (the old light tree), not lamps.
 - **Colours.** Every designer colour is an on-screen colour, so its hue is c^2.2. The tool multiplies colour by
   power linearly, so its luminance is kept: c_lin = lum(c) x c^2.2 / lum(c^2.2) (`lt_light_colour_tool`). A colour
   as drawn (a glow, a runtime light's colour in the classic formula) is the screen's own light, c^2.2
@@ -215,7 +215,7 @@ The miss is in the texels it left out, and those are what the cameras look at:
   room goes dark: a10 bsp0 in game at x0.45/x0.35, black 33%. The cameras also show the related pattern in every variant at a50/d20:
   floor rows under the bake (x0.2-0.6), top rows over (x1.5-2.5). The bake's lamps send relatively more light far
   and down, and less to their grazing neighbors, than a cosine emitter. That needs an emission lobe the pass can
-  sample (fitted per BSP against the bake), which is the emitter sampling's job (lt/e1.frag, lt/indirect.glsl),
+  sample (fitted per BSP against the bake), which is the emitter sampling's job (the old light pass, the old light pass),
   not the scales'.
 - **Texels the bake clipped** (left out as "at least this"): 81% of the c20 library camera's view. There the
   traced light is x3.4 the clip, so the live floor is white where classic shows the texture at light 1.0.

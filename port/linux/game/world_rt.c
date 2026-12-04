@@ -63,6 +63,11 @@ const char *config_string(const char *name);
 /* (xgpu_stream_encode.c) the ray-traced scene's render geometry's budget
 for this GPU, in MB (0: the backend has none) */
 unsigned long halo_world_rt_budget(void);
+/* (lt2_material_names.c, lt2_material_names.h) lt2's material table: each
+material's shader named for the renderer */
+void lt2_material_names_forget(void);
+void lt2_material_named(long index, long shader_index);
+void lt2_material_names_send(void);
 void platform_log(const char *format, ...);
 /* (xbox_kernel.c) the monotonic clock */
 unsigned long long platform_shared_clock_microseconds(void);
@@ -87,11 +92,11 @@ enum
 
 /* an object's glow (display.ray_traced_lighting) is the backend's light
 tree's: its self-illuminated parts, rigid or skinned, each node's mesh's
-emitting triangles (lt/light_tree.glsl); its additive parts (transparent
+emitting triangles (the old light tree); its additive parts (transparent
 shaders drawn adding over it: a Pelican's bay lights) GLOW instances of
 emitter-only meshes, each of a node's triangles of one material, lit by the
 frame's glows (their shaders' draws as the object draws them now,
-halo_world_rt_glows: lt/light_tree.glsl's tree_glow). No object lamps are
+halo_world_rt_glows: the old light tree's tree_glow). No object lamps are
 made here (world_rt_lamps: none) */
 /* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
 #define WORLD_RT_UNEVALUATED 256
@@ -259,6 +264,13 @@ this map, world_rt_material_of) */
 	int render_geometry, budgeted;
 	unsigned long long budget, render_bytes, skinned_bytes;
 	int past_logged;
+	/* (said: the objects traced as their own permutations; the last said) */
+	int permuted_said;
+	long permuted_last;
+	/* (why the last definition_render made no mesh as drawn, and how many
+	such definitions were said: world_rt_definition's log) */
+	char const *render_why;
+	int undrawn_said;
 	/* (measuring: HALO_WORLD_AO_COUNTS) whether the first-person body's
 	pose moved, frames posed and moved, the last pose's first transforms */
 	long player_posed, player_moved;
@@ -804,15 +816,21 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		for (map = 0; map < WORLD_RT_MATERIALS; map++)
 			world_rt.eval_shaders[map] = -1;
 		world_rt.eval_count = 0;
+		/* (the map's first: the names of the map before forgotten) */
+		lt2_material_names_forget();
 	}
 	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
 		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
 		return;
 	eval.record.index = (unsigned int)index;
+	/* (the cube map's, XGPU_WORLD_RT_EVAL_MAP_CUBE: a cube's slot, as a
+	gel's) */
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
-		eval.record.slots[map] = eval.maps[map].bitmap != -1 ? world_rt_slot(&eval.maps[map], 0) : 0;
+		eval.record.slots[map] = eval.maps[map].bitmap == -1 ? 0 : map == 6 ? world_rt_gel_slot(eval.maps[map].bitmap) :
+			world_rt_slot(&eval.maps[map], 0);
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
+	lt2_material_named(index, source->shader);
 	if (!world_rt.eval_model)
 		world_rt.eval_model = calloc(WORLD_RT_MATERIALS, 1);
 	if (world_rt.eval_model)
@@ -840,6 +858,7 @@ static void world_rt_material_evals_send(void)
 {
 	if (!world_rt.eval_shaders || !world_rt.eval_count)
 		return;
+	lt2_material_names_send();
 	world_rt_textures_frame();
 	halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
 	world_rt.eval_count = 0;
@@ -1524,15 +1543,22 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 
 	memset(&mesh, 0, sizeof(mesh));
 	memset(&part, 0, sizeof(part));
+	world_rt.render_why = "its model gives no render mesh";
 	expected = world_rt_source_model_mesh(definition, entry->detail, &mesh, NULL);
+	if (expected > WORLD_RT_MESH_TRIANGLES)
+		world_rt.render_why = "its render mesh has too many triangles";
 	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh))
 		goto done;
+	world_rt.render_why = "its render mesh not read whole";
 	inverses = malloc(sizeof(*inverses) * WORLD_RT_NODES);
 	count = inverses ? world_rt_source_model_mesh(definition, entry->detail, &mesh, inverses) : 0;
 	/* (past the budget: its collision meshes; a skinned one's own is
 	counted as each object of it is posed) */
+	if (count == expected)
+		world_rt.render_why = "past the budget";
 	if (count != expected || (!world_rt_blended(mesh.vertices, mesh.vertex_count) && !world_rt_render_fits(count, 0)))
 		goto done;
+	world_rt.render_why = "no node's triangles made";
 	part.vertex_count = mesh.vertex_count;
 	part.triangle_count = mesh.triangle_count;
 	part.material_count = mesh.material_count;
@@ -1705,6 +1731,7 @@ static struct world_rt_definition *world_rt_definition(long definition, short de
 		entry->node_count = WORLD_RT_NODES;
 	/* (as drawn: its model's render mesh, a mesh for each node; its
 	collision meshes where it has none, or past the budget) */
+	world_rt.render_why = NULL;
 	if (entry->node_count > 0 && world_rt.render_geometry)
 		triangles = world_rt_definition_render(definition, entry);
 	any = triangles > 0;
@@ -1729,6 +1756,16 @@ static struct world_rt_definition *world_rt_definition(long definition, short de
 			world_rt.box = world_rt_mesh_send(12);
 		}
 		entry->boxed = world_rt.box != 0;
+	}
+	/* (one drawn but made of its collision geometry or a box, said: the
+	light pass's surfaces (lt2's vis, its bake's hits) have no record of
+	those, so its pixels go unlit there; why, as definition_render found) */
+	if (world_rt.render_geometry && entry->node_count > 0 && !entry->drawn && world_rt.undrawn_said < 64)
+	{
+		world_rt.undrawn_said++;
+		platform_log("world ao: the ray-traced scene's %s (detail %d): no mesh as drawn (%s): %s",
+			world_rt_source_name(definition), (int)detail, world_rt.render_why ? world_rt.render_why : "not asked",
+			entry->boxed ? "its box" : any ? "its collision geometry" : "nothing");
 	}
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -2157,6 +2194,9 @@ static void world_rt_preload(void)
 	world_rt.preloaded = 1;
 	if (!world_rt.render_geometry)
 		return;
+	/* (the placed objects' choices of permutations: each one's mesh made
+	here with the rest) */
+	world_rt_source_permutations_gather();
 	memset(&counted, 0, sizeof(counted));
 	count = world_rt_source_definitions(NULL, 0);
 	definitions = count > 0 ? malloc(sizeof(*definitions) * (size_t)count) : NULL;
@@ -2309,7 +2349,7 @@ void world_rt_frame(unsigned long frame)
 		field, which display.ambient_occlusion "off" has none of: the
 		lightmaps hold its sun shadow as the structure's, so the pass's sun
 		rays take it for the structure, never for a dynamic object whose
-		shadow the lightmap lacks (lt/e1.frag's sun_share: the sun's share
+		shadow the lightmap lacks (the old light pass's sun_share: the sun's share
 		taken off a lightmap already dark there, below 0 in a channel) */
 		int structure = object->baked || (lt_lights_pass_on() && world_proxies_source_lightmapped(object->id));
 		unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);
@@ -2317,19 +2357,35 @@ void world_rt_frame(unsigned long frame)
 		as drawn) */
 		unsigned int kind = structure ? WORLD_RT_STRUCTURE : object->first_person && world_rt.render_geometry ?
 			WORLD_RT_PLAYER : WORLD_RT_OBJECT;
-		/* (with the ray-traced lighting, one that casts no shadow, b30's
-		ring overhead: its own mask, which the pass's sun leaves out, as the
-		game draws it no shadow and the lightmap has none of it) */
-		if (kind == WORLD_RT_OBJECT && object->shadowless && lt_lights_pass_on())
-			kind = WORLD_RT_SHADOWLESS;
+
 		short node_count, node_index, permutation_count;
 		int fixture_lit;
 
 		/* (as drawn: at the detail it is drawn at, render_model's) */
-		definition = world_rt_definition(object->definition,
-			world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0);
+		{
+			short code = world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0;
+
+			definition = world_rt_definition(object->definition, code);
+			/* (said: an object of its own permutations' mesh, how it went in;
+			a few, once each) */
+			if (code >= WORLD_RT_DETAILS / WORLD_RT_DETAIL_PERMUTATIONS && world_rt.permuted_said < 16 &&
+				world_rt.permuted_last != object->id)
+			{
+				world_rt.permuted_said++;
+				world_rt.permuted_last = object->id;
+				platform_log("world rt: object %08lx (%s) traced as its own permutations (detail code %d), as %s",
+					(unsigned long)object->id, world_rt_source_name(object->definition), (int)code,
+					kind == WORLD_RT_STRUCTURE ? "the structure (owner 0)" : "an object");
+			}
+		}
 		if (!definition || definition->node_count <= 0)
 			continue;
+		/* port: an object whose definition says it casts no shadow (b30's
+		ring overhead, foliage and trees outside the lightmap's placements)
+		casts the ray-traced sun's all the same, the maintainer's choice: the
+		flag left such a shadow to the lightmap, which held it only where it
+		lightmapped them; lt2 traces the sun (WORLD_RT_SHADOWLESS no longer
+		given) */
 		world_rt.adding_object = object->id;
 		world_rt.adding_definition = definition->drawn ? object->definition : -1;
 		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
@@ -2394,12 +2450,14 @@ void world_rt_frame(unsigned long frame)
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+				definition->drawn)
 				world_rt.instance_glows[count - 1] = 1;
 			/* (its additive parts' glows, on their nodes as posed; none of a
 			light fixture lit live: its light is its spot, its lens's glow that
-			light seen) */
-			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
+			light seen. port: a held weapon's too, lt2's light of its own,
+			xgpu_vulkan_rt_glowing) */
+			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->shadowless &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
 				world_rt_glows_add(definition, object->id, owner, node_count, &count);
 			/* (measuring: whether the first-person body's nodes move) */
@@ -2432,14 +2490,17 @@ void world_rt_frame(unsigned long frame)
 					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
 				/* (else its glowing parts the light tree's emitters, as its
 				node's render mesh: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+					definition->drawn)
 					world_rt.instance_glows[count - 1] = 1;
 			}
 		}
 		/* (its additive parts' glows, on their nodes, moved with it; as
-		above, none of a light fixture lit live, nor of a held weapon: its
-		glow's light is the game's own lights' as before it was in the scene) */
-		if (definition->glow_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held &&
+		above, none of a light fixture lit live. A held weapon's too: lt2
+		takes each glowing object as a light of its own, a needler's in its
+		holder's hand lighting the ground about it (xgpu_vulkan_rt.c's
+		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
+		if (definition->glow_count > 0 && !object->shadowless && !fixture_lit &&
 			lt_lights_pass_on())
 			world_rt_glows_add(definition, object->id, owner, node_count, &count);
 	}
@@ -2532,6 +2593,7 @@ int world_rt_object_glows(long object_index)
 void world_rt_map_unloaded(void)
 {
 	world_rt_source_first_person_forget();
+	world_rt.undrawn_said = 0;
 	/* (the scene and its textures' slots let go of: the slots name the map's
 	textures and images, whose memory goes with the map) */
 	if (world_rt.sent || world_rt.slot_count)
@@ -2568,10 +2630,13 @@ void world_rt_map_unloaded(void)
 	world_rt.sent_colour_count = 0;
 	/* (the objects' classes are the map's: a handle may be another's in the next) */
 	world_rt_source_still_forget();
+	world_rt_source_permutations_forget();
 	world_rt.full_logged = 0;
 	world_rt.count_triangles = 0;
 	world_rt.render_bytes = world_rt.skinned_bytes = 0;
 	world_rt.past_logged = 0;
+	world_rt.permuted_said = 0;
+	world_rt.permuted_last = -1;
 	if (world_rt.definitions)
 	{
 		long index;

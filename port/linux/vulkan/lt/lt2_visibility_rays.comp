@@ -1,0 +1,60 @@
+// LT2_VISIBILITY_RAYS.COMP
+//
+// lt2, lane I (xgpu_vulkan_lt2_visibility.c): the frame's visibility tests counted by rays (xgpu_stream.h's
+// VISIBILITY_RAYS: the glows' and lens flares' occlusion tests with the ray-traced lighting,
+// rasterizer_widget_port_occlusion_rays), traced with lt2's walk. A work group's row a test, a thread a ray: from the eye
+// to its pixel's point (corner + across x i + down x j, i and j the ray's column and row of the test's rectangle),
+// counted (one added to the visibility counts' word) where nothing of the scene stops it before the point. The old
+// pass's TREE_RAYS (its light tree's tree_rays) as lt2 traces a shadow ray (lt2_direct.glsl's lt2_through, its two
+// walks): an opaque surface, or an alpha-tested one where its alpha passes, hides the point; a transparent one (the
+// level's glass, water) does not, as classic's depth test saw through what writes no depth; the eye's own body and the
+// first-person weapon are left out, as the old pass's MASK_AO.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+// (x the tests)
+#define LT2_OWN uvec4 tests;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+// (lt2_through alone: not the tiles' records, whose own is the direct kernels')
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+
+layout(local_size_x = 64) in;
+
+// (the tests, 16 words each (xgpu_vulkan_lt2_visibility.c's struct visibility_test): the eye and the rectangle's
+// width, the first point and the counts' word, a pixel's step across and the height, a pixel's step down)
+#define LT2_VISIBILITY_TESTS lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 1].words
+// (the visibility counts: the draw set's, xgpu_vulkan_visibility_counter_take's words)
+#define LT2_VISIBILITY_COUNTS lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
+// (the old pass's MASK_AO: the structure, the objects, the shadowless ones; not the eye's own body, nor the weapon)
+#define LT2_MASK_VISIBILITY 0x13u
+
+vec4 lt2_visibility_word4(uint at)
+{
+    return uintBitsToFloat(uvec4(LT2_VISIBILITY_TESTS[at], LT2_VISIBILITY_TESTS[at + 1u], LT2_VISIBILITY_TESTS[at + 2u],
+        LT2_VISIBILITY_TESTS[at + 3u]));
+}
+
+void main()
+{
+    uint test = gl_WorkGroupID.y, i = gl_GlobalInvocationID.x;
+    if (test >= own.tests.x)
+        return;
+    uint at = test * 16u;
+    vec4 eye = lt2_visibility_word4(at), corner = lt2_visibility_word4(at + 4u);
+    vec4 across = lt2_visibility_word4(at + 8u), down = lt2_visibility_word4(at + 12u);
+    uint width = floatBitsToUint(eye.w), height = floatBitsToUint(across.w);
+    if (width == 0u || i >= width * height)
+        return;
+    vec3 point = corner.xyz + across.xyz * float(i % width) + down.xyz * float(i / width);
+    vec3 to = point - eye.xyz;
+    float t = length(to);
+    if (!(t > 0.0))
+        return;
+    if (any(greaterThan(lt2_through(eye.xyz, to / t, t, LT2_MASK_VISIBILITY, uvec3(LT2_SKIP_NONE)), vec3(0.0))))
+        atomicAdd(LT2_VISIBILITY_COUNTS[floatBitsToUint(corner.w)], 1u);
+}

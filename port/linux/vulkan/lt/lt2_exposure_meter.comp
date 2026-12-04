@@ -1,0 +1,7 @@
+// LT2_EXPOSURE_METER.COMP
+//
+// display.rt_auto_exposure's meter, surfaces a float image (the material pass's albedo, the view's depth) or none:
+// lt2_exposure_meter.glsl. Not one of lt2's kernels (its own layout): built with them, lt2_ by its name alone.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_exposure_meter.glsl"

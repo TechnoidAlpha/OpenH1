@@ -842,6 +842,39 @@ short _rasterizer_dynamic_vertices_get_type(
 	return type;
 }
 
+/* port: a dynamic vertex buffer's vertices as its lock left them, and their
+type and count, for reading alone (lt2's effects in reflections,
+port/linux/src/lt2_effects_capture.c); NULL where it has none */
+void const *rasterizer_dynamic_vertices_peek(
+	long dynamic_vertex_buffer_index,
+	short *type,
+	long *count)
+{
+	struct dynamic_vertex_buffer const *buffer;
+
+	if (dynamic_vertex_buffer_index<0 || dynamic_vertex_buffer_index>=dynamic_vertices.buffer_count)
+		return NULL;
+	buffer = &dynamic_vertices.buffers[dynamic_vertex_buffer_index];
+	*type = buffer->type;
+	*count = buffer->vertex_count;
+	return buffer->vertices;
+}
+
+/* port: a dynamic triangle buffer's triangles (three indices each) as its
+lock left them, and their count (the same) */
+short const *rasterizer_dynamic_triangles_peek(
+	long dynamic_triangle_buffer_index,
+	long *count)
+{
+	struct dynamic_triangle_buffer const *buffer;
+
+	if (dynamic_triangle_buffer_index<0 || dynamic_triangle_buffer_index>=dynamic_triangles.buffer_count)
+		return NULL;
+	buffer = &dynamic_triangles.buffers[dynamic_triangle_buffer_index];
+	*count = buffer->triangle_count;
+	return buffer->triangles;
+}
+
 void *_rasterizer_dynamic_vertices_lock(
 	long dynamic_vertex_buffer_index)
 {

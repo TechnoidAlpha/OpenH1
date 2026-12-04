@@ -95,6 +95,7 @@ void determinism_log_tick_begin(void);
 void determinism_log_tick_end(long tick);
 void determinism_log_tick_pause(void);
 #include "demo.h" /* port: port/linux/game/demo.c */
+#include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
 
 /* port: the tick loop's steps, timed in the profiling build */
 PROFILE_SECTION(game_time_network_distributed_tick_section, "network_distributed_tick")
@@ -935,6 +936,13 @@ static boolean game_time_run_substep(
 	if (tick_ended)
 	{
 		sim_trace_step(game_time_globals->server_time, sim_substep_count() - 1, sim_substep_count()); /* port: debug.trace */
+#ifdef HALO_PORT_RAGDOLLS
+		/* port: the dead bodies' ragdolls a tick on, after the game's tick
+		and before its poses are kept for the frames (port/linux/game/
+		ragdolls.c: their own state only, none of the game's) */
+		if (!game_time_menu_scene())
+			ragdolls_tick();
+#endif
 		profile_scope(game_time_render_interpolation_tick_section, render_interpolation_tick();)
 		game_time_globals->server_time++;
 		game_time_globals->local_time++;
