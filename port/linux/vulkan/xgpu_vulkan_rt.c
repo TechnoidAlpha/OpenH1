@@ -2710,7 +2710,13 @@ static int rt_emitter_is(uint32_t given, uint32_t material)
 }
 
 /* room for a list of count words that no frame the GPU has still to
-finish reads (0 none) */
+finish reads (0 none). A list that outgrows its room takes new room in the
+hit table, which never gives words back: room twice its last, or a quarter
+more than asked, so that a list growing a little each frame (a cutscene's
+objects coming in, a co-op game's: about 170 skinned a frame) takes new room
+a few times, not each frame. Taken at the count alone, b30's co-op opening
+grew the table by 290 MB in a minute, to 512 MB, each growth a copy of the
+whole table (the 4090's swapchain stalled for 2 s, then the device was lost) */
 static uint32_t rt_emitter_list_room(uint32_t count)
 {
 	uint64_t done = xgpu_vulkan_completed();
@@ -2723,12 +2729,16 @@ static uint32_t rt_emitter_list_room(uint32_t count)
 			continue;
 		if (rt.emitter_lists[which].capacity < count)
 		{
-			uint32_t at = rt_hit_room(count);
+			uint64_t wanted = (uint64_t)count + count / 4u, twice = 2ull * rt.emitter_lists[which].capacity;
+			uint32_t capacity = (uint32_t)(wanted > twice ? wanted : twice), at;
 
+			if (capacity < 4096u)
+				capacity = 4096u;
+			at = rt_hit_room(capacity);
 			if (!at)
 				return 0;
 			rt.emitter_lists[which].at = at;
-			rt.emitter_lists[which].capacity = count;
+			rt.emitter_lists[which].capacity = capacity;
 		}
 		rt.emitter_list = which;
 		return rt.emitter_lists[which].at;
