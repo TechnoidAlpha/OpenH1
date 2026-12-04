@@ -43,6 +43,12 @@ NEGATIVE_CONTROLS = {
     # time up: the lower health picked
     "lower-health-wins": (("short winner = health[1] > health[0] ? 1 : 0;",
                            "short winner = health[1] < health[0] ? 1 : 0;"), "time-up"),
+    # time up on equal healths not marked as a tie (the HUD and the log would call the champion the healthier)
+    "tie-not-marked": (("event->tie = health[0] == health[1];", "event->tie = FALSE;"), "time-up",
+                       "the equal healths' time up marked as a tie"),
+    # every time up marked as a tie
+    "always-a-tie": (("event->tie = health[0] == health[1];", "event->tie = TRUE;"), "time-up",
+                     "the healthier's time up is no tie"),
     # time up: the whole event named, but the round left open (still FIGHT, the fighters kept, the clock back to its
     # start), so the loser's death the host then causes is decided as a kill: a second point
     "time-up-second-point": (("\t\t\tduel_rules_round_over(rules, rules->fighter[winner], rules->fighter[1 - winner], "

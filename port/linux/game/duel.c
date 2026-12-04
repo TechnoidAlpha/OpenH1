@@ -379,9 +379,17 @@ static void duel_act(
 		{
 			long loser_unit = duel_living_unit(duel_player_of_slot(event->loser));
 
-			platform_log("duel: round %ld: time up: player %ld healthier (%.3f against %.3f)", event->round,
-				event->winner, event->winner == event->fighter[0] ? health[0] : health[1],
-				event->winner == event->fighter[0] ? health[1] : health[0]);
+			if (event->tie)
+			{
+				platform_log("duel: round %ld: time up: a tie (%.3f each), the champion player %ld stays", event->round,
+					health[0], event->winner);
+			}
+			else
+			{
+				platform_log("duel: round %ld: time up: player %ld healthier (%.3f against %.3f)", event->round,
+					event->winner, event->winner == event->fighter[0] ? health[0] : health[1],
+					event->winner == event->fighter[0] ? health[1] : health[0]);
+			}
 			/* (the other dies, as the Reclaimer's time up: its death comes
 			in the round over, and scores nothing) */
 			if (loser_unit != NONE)
@@ -658,7 +666,10 @@ void duel_draw(
 		{
 			usnprintf(text, NUMBEROF(text) - 1, L"TIME UP");
 			duel_text(0, text, NUMBEROF(text), &gold);
-			usnprintf(text, NUMBEROF(text) - 1, L"%s WAS HEALTHIER", name);
+			if (end->tie)
+				usnprintf(text, NUMBEROF(text) - 1, L"A TIE: %s STAYS ON", name);
+			else
+				usnprintf(text, NUMBEROF(text) - 1, L"%s WAS HEALTHIER", name);
 			duel_text(1, text, NUMBEROF(text), &white);
 		}
 		else if (end->winner != NONE)

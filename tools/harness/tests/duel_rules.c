@@ -194,6 +194,7 @@ int main(int argc, char **argv)
 		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_TIME_UP,
 			"time up (event %d cause %d)", event.type, event.cause);
 		CHECK(event.winner == B && event.loser == A, "the healthier wins (%ld)", event.winner);
+		CHECK(!event.tie, "the healthier's time up is no tie");
 		CHECK(rules.phase == DUEL_RULES_PHASE_ROUND_OVER, "the round over in the same step");
 		/* (the host kills the loser: that death arrives after) */
 		duel_rules_died(&rules, A);
@@ -208,6 +209,7 @@ int main(int argc, char **argv)
 			event = step(TRUE, TRUE, 0.8f, 0.8f);
 		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.winner == B, "a tie goes to the champion (%ld)",
 			event.winner);
+		CHECK(event.tie, "the equal healths' time up marked as a tie");
 		CHECK(points[B] == 2 && point_events == 2, "one point for the tie's round");
 	}
 	else CASE("time-up-one-point")

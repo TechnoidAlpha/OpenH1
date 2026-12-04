@@ -86,6 +86,7 @@ static void duel_rules_event_clear(
 	event->fighter[1] = NONE;
 	event->winner = NONE;
 	event->loser = NONE;
+	event->tie = FALSE;
 }
 
 static void duel_rules_enter(
@@ -337,6 +338,7 @@ void duel_rules_step(
 
 			duel_rules_round_over(rules, rules->fighter[winner], rules->fighter[1 - winner], DUEL_RULES_CAUSE_TIME_UP,
 				event);
+			event->tie = health[0] == health[1];
 		}
 		break;
 	case DUEL_RULES_PHASE_ROUND_OVER:

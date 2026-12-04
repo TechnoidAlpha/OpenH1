@@ -74,6 +74,9 @@ struct duel_rules_event
 	long fighter[2];
 	long winner;
 	long loser;
+	/* time up with the two equally healthy: the champion stays on a tie,
+	not as the healthier */
+	boolean tie;
 };
 
 struct duel_rules
