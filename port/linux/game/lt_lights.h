@@ -46,6 +46,15 @@ enum
 	position, forward and up its corners (wound to glow toward their
 	normal); power its radiance (linear, the pass's units) */
 	XGPU_LT_LIGHT_OBJECT_EMITTER,
+	/* the BSP's default lighting (lt_lights_inputs.h's has_default), not a
+	light of the list, one a list at most: position its ambient, color and
+	forward its first distant light's colour and the direction its light
+	travels, power and up its second's; as the tag stores them
+	(display-encoded, the lightmap's units). What the game lights an object
+	with where no lightmap is under it: lt2 lights an object with it where
+	there is no bake (xgpu_vulkan_lt_lights.c's xgpu_vulkan_lt_default
+	_lighting) */
+	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
 };
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags (xgpu_stream.h's): an
 additive part drawn from both sides, which glows toward both */

@@ -412,6 +412,12 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
+/* 1 where the frame's scene has a structure the bake takes (a lattice: a
+structure instance at the world's place with lightmapped triangles), 0
+none (the menu's sky box): then lt2 has no still light anywhere, and an
+object's is the BSP's default lighting (lane G's movers); as _begin found
+it this frame */
+int xgpu_vulkan_lt2_bake_lattice(void);
 /* one more each time a bake is made whole (a whole bake, a cache's read, a
 bake_changed region baked again): a reader of the bake that waits for a
 change's bake compares it with its value at the change */

@@ -51,6 +51,10 @@ static struct
 	uint32_t emitter_generation;
 	int emitter_count, emitter_groups, emitter_solved, emitter_had_count, emitter_version, emitter_whole;
 	struct xgpu_vulkan_lt_emitter emitters[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
+	/* each window's last list's BSP default lighting (XGPU_LT_LIGHT_DEFAULT
+	_LIGHTING: its record as sent), whether it had one */
+	struct xgpu_stream_lt_light default_lighting[4];
+	int has_default[4];
 	unsigned char emitter_had[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
 	/* each window's last list's changes (SCENE_LIGHT_* bits, by the kept
 	lights' order), whether its list made the light sources' set whole
@@ -295,10 +299,17 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		if (last_count)
 			memcpy(lt_lights.last, lt_lights.lights[window], (size_t)last_count * sizeof(lt_lights.last[0]));
 
+		lt_lights.has_default[window] = 0;
+
 		for (index = 0; in && index < record->count; index++)
 		{
 			if (in[index].kind == XGPU_LT_LIGHT_EMITTER)
 				lt_emitter_take(&in[index]);
+			else if (in[index].kind == XGPU_LT_LIGHT_DEFAULT_LIGHTING)
+			{
+				lt_lights.default_lighting[window] = in[index];
+				lt_lights.has_default[window] = 1;
+			}
 			/* (an object's lamp: the old light pass's alone, read by
 			nothing now; never among the lights) */
 			else if (in[index].kind == XGPU_LT_LIGHT_OBJECT_EMITTER)
@@ -391,4 +402,19 @@ const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *gr
 	*solved = lt_lights.emitter_solved;
 	*version = lt_lights.emitter_version;
 	return lt_lights.emitters;
+}
+
+int xgpu_vulkan_lt_default_lighting(int window, float ambient[3], float color[2][3], float direction[2][3])
+{
+	const struct xgpu_stream_lt_light *record;
+
+	if (!lt_lights.on || window < 0 || window > 3 || !lt_lights.has_default[window])
+		return 0;
+	record = &lt_lights.default_lighting[window];
+	memcpy(ambient, record->position, sizeof(float) * 3);
+	memcpy(color[0], record->color, sizeof(float) * 3);
+	memcpy(direction[0], record->forward, sizeof(float) * 3);
+	memcpy(color[1], record->power, sizeof(float) * 3);
+	memcpy(direction[1], record->up, sizeof(float) * 3);
+	return 1;
 }
