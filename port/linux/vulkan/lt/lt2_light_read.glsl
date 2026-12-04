@@ -46,7 +46,7 @@
 // Where a binding has nothing (no mirrors, no output-resolution suns), the parameters' flags say so and it is not
 // read. The host binds them all (xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_light_read, xgpu_vulkan.c's occlusion set).
 //
-// ---------- the parameters (the light image's row H, texels 0 to 7, each four floats, written by lt/lt2_final.comp)
+// ---------- the parameters (the light image's row H, texels 0 to 8, each four floats, written by lt/lt2_final.comp)
 //   0  the lighting's window corners (the uniforms' corners at the lighting's resolution)
 //   1  the lighting's rectangle (the texels lit)
 //   2  x W (the lighting's width: the right half's offset), y the scale, z flags (LT2_READ_MIRRORS, LT2_READ_SUNS), w 8
@@ -56,6 +56,9 @@
 //   3  the output's window corners (the pixels a reader's gl_FragCoord counts)
 //   4 to 7  the camera (xgpu_world_ao_pass's camera[0..3]: lt/camera.glsl's, camera[2].w the first-person weapon's
 //           tangents)
+//   8  x the reflections' preview (HALO_LT2_REFLECT_PREVIEW, 1 none): the factor lane H's reflections are taken at here,
+//      the lighting's (the reflect image's, out of the right half) and the mirror's alike; lt2_final has scaled the
+//      right half's own by it already
 
 #ifndef LT2_LIGHT_READ_GLSL
 #define LT2_LIGHT_READ_GLSL
@@ -101,6 +104,7 @@ struct Lt2Read
     ivec4 corners, rectangle, full_corners;
     int width, scale, view;
     uint flags;
+    float preview;
     vec4 camera[4];
 };
 
@@ -118,6 +122,7 @@ Lt2Read lt2_read_parameters()
     r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
     for (int k = 0; k < 4; k++)
         r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
+    r.preview = texelFetch(lt2_read_light, ivec2(8, row), 0).x;
     return r;
 }
 
@@ -448,9 +453,10 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
         a = lt2_read_normalized(a);
     else
         a = lt2_read_fallback(r, g, base, f, distance, cls);
-    // (a mirror's reflection at the output's resolution in the lighting's place)
+    // (a mirror's reflection at the output's resolution in the lighting's place, both at the preview's factor: the
+    // right half holds the lighting's reflection times it, lt2_final's)
     if (g.mirror)
-        a.right = max(a.right - a.reflection, vec3(0.0)) + mirror.rgb;
+        a.right = max(a.right - r.preview * a.reflection, vec3(0.0)) + r.preview * mirror.rgb;
     // (the suns at the output's resolution, where on: their light at this pixel, not upsampled)
     if ((r.flags & LT2_READ_SUNS) != 0u)
         a.left += texelFetch(lt2_read_suns, pixel, 0).rgb;
