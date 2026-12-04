@@ -106,6 +106,9 @@ static struct
 	so too, and changed during a game by Host Controls
 	(network_standard_set_vehicle_hijack) */
 	boolean hosting_vehicle_hijack;
+	/* ... and whether its co-op players swap weapons with their allies
+	(game.ally_weapon_swap), read so too */
+	boolean hosting_ally_weapon_swap;
 	/* ... and whether it forbids its players' hit sounds (network.allow_hit_sounds
 	false: hit_sounds.c), read so too */
 	boolean hosting_no_hit_sounds;
@@ -160,6 +163,9 @@ static struct
 	record's then: network_hijack.c) */
 	boolean local_vehicle_hijack;
 	short vehicle_hijack_heard;
+	/* ... and whether its players swap weapons with their allies
+	(game.ally_weapon_swap) */
+	boolean local_ally_weapon_swap;
 	/* the rules a matchmaking playlist asks of the next server made
 	(network_standard_set_hosting_rules): an OpenH1 game at this rate (0:
 	the settings' kind and rate), and its players' views as with
@@ -237,6 +243,7 @@ void network_standard_server_created(
 	network_standard_globals.hosting_hold_to_pick_up = !config_boolean("game.auto_pickup");
 	network_standard_globals.hosting_classic_turning = !config_boolean("game.enhanced_animations");
 	network_standard_globals.hosting_vehicle_hijack = config_boolean("game.vehicle_hijack") != 0;
+	network_standard_globals.hosting_ally_weapon_swap = config_boolean("game.ally_weapon_swap") != 0;
 	network_standard_globals.hosting_no_hit_sounds = !config_boolean("network.allow_hit_sounds");
 	network_standard_globals.hosting_no_headshot_indicator = !config_boolean("network.allow_headshot_indicator");
 	network_standard_globals.hosting_spartan_link = config_boolean("game.spartan_link") != 0;
@@ -599,6 +606,7 @@ void network_standard_new_game(
 	network_standard_globals.local_auto_pickup = config_boolean("game.auto_pickup") != 0;
 	network_standard_globals.local_vehicle_hijack = config_boolean("game.vehicle_hijack") != 0;
 	network_standard_globals.vehicle_hijack_heard = NONE;
+	network_standard_globals.local_ally_weapon_swap = config_boolean("game.ally_weapon_swap") != 0;
 	csmemset(network_standard_globals.opence_players, 0, sizeof(network_standard_globals.opence_players));
 	network_standard_globals.opence_players_time = NONE;
 	csmemset(network_standard_globals.opence_players_heard, 0, sizeof(network_standard_globals.opence_players_heard));
@@ -752,6 +760,7 @@ void network_standard_stamp_game(
 			!config_boolean("game.auto_pickup");
 		network_standard_globals.hosting_classic_turning = !config_boolean("game.enhanced_animations");
 		network_standard_globals.hosting_vehicle_hijack = config_boolean("game.vehicle_hijack") != 0;
+		network_standard_globals.hosting_ally_weapon_swap = config_boolean("game.ally_weapon_swap") != 0;
 		network_standard_globals.hosting_no_hit_sounds = !config_boolean("network.allow_hit_sounds");
 		network_standard_globals.hosting_no_headshot_indicator =
 			!config_boolean("network.allow_headshot_indicator");
@@ -898,7 +907,32 @@ unsigned long network_standard_demo_rules(
 	SET_FLAG(rules, _demo_rule_walk_over_pickup_bit, network_standard_walk_over_pickup(NONE));
 	SET_FLAG(rules, _demo_rule_simulation_fixes_bit, network_standard_simulation_fixes());
 	SET_FLAG(rules, _demo_rule_vehicle_hijack_bit, network_standard_vehicle_hijack());
+	SET_FLAG(rules, _demo_rule_ally_weapon_swap_bit, network_standard_ally_weapon_swap());
 	return rules;
+}
+
+boolean network_standard_ally_weapon_swap(
+	void)
+{
+	unsigned long rules;
+
+	/* (a demo's playback: its recording's) */
+	if (demo_playback_rules(&rules))
+		return TEST_FLAG(rules, _demo_rule_ally_weapon_swap_bit);
+	switch (game_connection())
+	{
+	case _game_connection_network_server:
+		/* (a Legacy game's machines, OpenCE's among them, play none) */
+		return network_standard_globals.hosting && network_standard_globals.hosting_ally_weapon_swap;
+	case _game_connection_network_client:
+		/* (an OpenH1 host's word is its own, which the swap, its to decide,
+		follows; the record has no room for it, so a client offers the swap
+		in any OpenH1 game, and a host with it off lets the hold do nothing.
+		A Legacy host's game, none) */
+		return network_standard_globals.joined && network_game_get_game() != NULL;
+	default:
+		return network_standard_globals.local_ally_weapon_swap;
+	}
 }
 
 boolean network_standard_vehicle_hijack(

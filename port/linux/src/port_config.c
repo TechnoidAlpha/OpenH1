@@ -1524,7 +1524,7 @@ static const struct config_setting config_settings[] =
 		_environment_value, _platform_all,
 		"Host: whether the players of your games may see their headshot\n"
 		"indicator (display.headshot_indicator, each player's own). Off unless\n"
-		"the host turns it on, as vehicle hijacking is. true allows it, for\n"
+		"the host turns it on. true allows it, for\n"
 		"your players and an OpenH1 game's clients (the game's settings carry\n"
 		"it, read in the lobby). A Legacy host cannot say, so its clients\n"
 		"show none." },
@@ -1923,7 +1923,7 @@ static const struct config_setting config_settings[] =
 		"has it. A network game's host's decides, read in the lobby (the\n"
 		"lobby's and Host Controls' SPARTAN LINK change it); a Legacy game's\n"
 		"OpenCE players have none." },
-	{ "game.vehicle_hijack", _config_boolean, "false", "HALO_VEHICLE_HIJACK", _environment_value, _platform_all,
+	{ "game.vehicle_hijack", _config_boolean, "true", "HALO_VEHICLE_HIJACK", _environment_value, _platform_all,
 		"Halo 2's boarding: a player near an enemy's Ghost, Warthog or low or\n"
 		"hovering Banshee, standing or passing them, holds the action button to\n"
 		"leap at the seat, throw the rider out and take it; on the Scorpion they\n"
@@ -1932,7 +1932,16 @@ static const struct config_setting config_settings[] =
 		"at them). The campaign and multiplayer alike. A game of this\n"
 		"computer's reads it as its map begins; in a network game the host's\n"
 		"decides, read in the lobby (Host Controls' VEHICLE HIJACKING changes\n"
-		"it during a game); a Legacy game never hijacks (OpenCE's way)." },
+		"it during a game); a Legacy game never hijacks (OpenCE's way). On by\n"
+		"default; false turns it off." },
+	{ "game.ally_weapon_swap", _config_boolean, "true", "HALO_ALLY_WEAPON_SWAP", _environment_value, _platform_all,
+		"Halo 2's weapon swap with an ally, in the campaign: on foot, facing an\n"
+		"armed ally (a marine, the crew, Sergeant Johnson), hold the action\n"
+		"button to trade the weapon in your hand for theirs, rounds and all\n"
+		"(never an unarmed ally, one in a vehicle, or a flag or ball). A game of\n"
+		"this computer's reads it as its map begins; in a co-op game the host's\n"
+		"decides, read in the lobby; a Legacy game never swaps (OpenCE's way).\n"
+		"false turns it off." },
 	{ "game.royale", _config_boolean, "false", "HALO_ROYALE", _environment_value, _platform_all,
 		"Experimental and unfinished, for testing: an extra game type in the\n"
 		"menus. Leave it false." },

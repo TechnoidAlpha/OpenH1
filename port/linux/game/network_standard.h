@@ -124,6 +124,12 @@ OpenH1 clients; never in a Legacy game; this machine's setting as the map
 began in a game of its own; a demo's recording's in its playback (a host's:
 its record as each tick had it) */
 boolean network_standard_vehicle_hijack(void);
+/* whether the campaign's players swap weapons with their allies
+(ally_weapon_swap.c): an OpenH1 game's host's game.ally_weapon_swap as read
+in the lobby (a client, which the record cannot tell, offers it in any OpenH1
+game and its host decides); never in a Legacy game; this machine's setting
+as the map began in a game of its own; a demo's recording's in its playback */
+boolean network_standard_ally_weapon_swap(void);
 /* the host's own word on it (Host Controls' row), and its change (the
 host's, in an OpenH1 game, its clients told; a game of this machine's own):
 FALSE if this game has no such rule to change (a Legacy game, a client's) */

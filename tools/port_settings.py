@@ -2228,6 +2228,12 @@ PAGES = {
             # (port/linux/game/campaign_score.c: solo, split screen and a
             # co-op game this computer hosts (the lobby's SCORING too); its
             # pop-ups each player's own: campaign_score_hud.c)
+            # (port/linux/game/ally_weapon_swap.c: a co-op game's host's,
+            # network_standard.c's network_standard_ally_weapon_swap)
+            (SECTION, "ALLIES"),
+            ("SWAP WEAPONS", "game.ally_weapon_swap", ON_OFF,
+             "On foot, facing an armed marine or other ally, hold the action button to trade the weapon in your "
+             "hand for theirs, as in Halo 2. Online: the host's choice.", None),
             (SECTION, "SCORING"),
             ("SCORING", "campaign.scoring", ON_OFF,
              "Points for your kills in the campaign, solo, split screen and co-op you host: Tab shows each "

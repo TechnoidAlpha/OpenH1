@@ -41,6 +41,9 @@ enum player_action_result
 	/* port: an enemy's seat, taken by holding the action button
 	(port/linux/game/vehicle_hijack.c) */
 	_player_action_result_hijack_vehicle,
+	/* port: an ally's weapon, traded for the player's by holding the action
+	button (port/linux/game/ally_weapon_swap.c) */
+	_player_action_result_swap_with_ally,
 	NUMBER_OF_PLAYER_ACTION_RESULTS,
 };
 
