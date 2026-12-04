@@ -20,6 +20,10 @@ void xgpu_vulkan_lt2_effects_capture(const struct xgpu_stream_lt_effects *record
 where one waits for it); nonzero where the draw is to be left out (an
 effect's, with HALO_LT2_EFFECTS_DEBUG=2: the debug view's effects alone) */
 int xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage);
+/* lane I's buffer slots put in the frame (the quads, the spheres, the
+material table's) as its begin entry put them: after a dispatch that used
+one of them for its own */
+void xgpu_vulkan_lt2_effects_slots(struct xgpu_vulkan_lt2_frame *frame);
 /* the frame's end: its effects are the next frame's */
 void xgpu_vulkan_lt2_effects_frame_end(void);
 

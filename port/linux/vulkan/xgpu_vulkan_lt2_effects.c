@@ -801,6 +801,15 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	effects.said = 1;
 }
 
+void xgpu_vulkan_lt2_effects_slots(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct effects_slot *slot = effects.chosen && effects.slot >= 0 ? &effects.slots[effects.slot] : NULL;
+
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, slot ? slot->quads : NULL);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS + 1, slot ? slot->spheres : NULL);
+	xgpu_vulkan_lt2_materials_frame(frame);
+}
+
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t groups[3] = { EFFECTS_TILE / 8u, EFFECTS_TILE / 8u, 1u }, own[4];

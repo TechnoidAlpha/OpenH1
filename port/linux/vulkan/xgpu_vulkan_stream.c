@@ -8458,6 +8458,10 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	/* (lt2's visibility tests of the frame traced, before its counts are
+	read) */
+	if (xgpu_vulkan_lt2_visibility_flush())
+		targets_bind();
 	/* (lt2's effects: this frame's are the next one's) */
 	xgpu_vulkan_lt2_effects_frame_end();
 	xgpu_vulkan_lt2_lights_effects_end();
