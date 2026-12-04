@@ -15,6 +15,10 @@ exactly, then holding it:
   reference  lt2's reference (HALO_LT2_REFERENCE=--bounces: lt/lt2_reference.comp, a path-traced sample a play of
              the same two quantities, every light by its own ray, every bounce to --bounces, no bake), accumulated
              over --plays after 20
+  lt2 unscaled  lt2 again with its reflections before their materials' reflection scale (HALO_LT2_REFLECT_DEBUG=11:
+             the traced radiance, lt2's estimate of a physical mirror's), for the reflections alone: the reference's
+             mirror ray has no scale, so lt2's reflections against it are the estimator's error and the scale's lift
+             together, and against this the estimator's alone
 The numbers (numpy on the rig): each one's mean colour and luminance, and lt2's against the reference, on the
 structure's pixels (the vis's structure where the bake holds it), the sunlit ones (the suns' visibility above 0.75),
 the shaded ones (below 0.05), the reflections' pixels and the whole picture; the 8x8 blocks' median ratio. A picture
@@ -55,6 +59,8 @@ def resample(a, w, h):
     return a[(np.arange(h) * H // h).clip(0, H - 1)][:, (np.arange(w) * W // w).clip(0, W - 1)]
 v = {"lt2": load("lt2/lt2"), "mask": load("lt2/lt2_mask"), "lt2_reflect": load("lt2/lt2_reflect"),
      "reference": load("reference/lt2"), "reference_reflect": load("reference/lt2_reflect")}
+if os.path.exists(f"{base}/lt2_unscaled/lt2_reflect.f32"):
+    v["lt2_unscaled_reflect"] = load("lt2_unscaled/lt2_reflect")
 H, W = v["lt2"].shape[:2]
 v = {k: a if a.shape[:2] == (H, W) else resample(a, W, H) for k, a in v.items()}
 m = v["mask"]
@@ -72,6 +78,10 @@ r = {"pixels": int(shiny.sum())}
 r["lt2"] = [float(v["lt2_reflect"][:, :, c][shiny].mean()) if shiny.any() else 0.0 for c in range(4)]
 r["reference"] = [float(v["reference_reflect"][:, :, c][shiny].mean()) if shiny.any() else 0.0 for c in range(4)]
 out["regions"]["reflections"] = r
+if "lt2_unscaled_reflect" in v:
+    u = {"pixels": int(shiny.sum()), "reference": r["reference"]}
+    u["lt2"] = [float(v["lt2_unscaled_reflect"][:, :, c][shiny].mean()) if shiny.any() else 0.0 for c in range(4)]
+    out["regions"]["reflections before the scale"] = u
 batches = v["reference"][:, :, 5:][structure].mean(axis=0)
 out["reference_error"] = float(batches.std(ddof=1) / np.sqrt(len(batches)) / max(batches.mean(), 1e-12))
 def box(a, k=8):
@@ -133,6 +143,8 @@ def main():
     jobs = {
         "lt2": (BASE + args.set + args.lt2_set,
                 {"view": "lt2", "hold": args.lt2_hold, "last": 40, "accumulate": "lt2,lt2_reflect,lt2_mask"}),
+        "lt2_unscaled": (BASE + args.set + args.lt2_set + ["HALO_LT2_REFLECT_DEBUG=11"],
+                         {"view": "lt2", "hold": args.lt2_hold, "last": 40, "accumulate": "lt2_reflect"}),
         "reference": (BASE + args.set + [f"HALO_LT2_REFERENCE={args.bounces}"],
                       {"view": "lt2", "hold": args.plays + REFERENCE_WARM, "last": args.plays,
                        "accumulate": "lt2,lt2_reflect"}),

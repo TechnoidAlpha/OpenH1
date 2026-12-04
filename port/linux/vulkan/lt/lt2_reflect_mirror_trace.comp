@@ -38,5 +38,8 @@ void main()
             lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, pixel).rgb));
         return;
     }
+    // (HALO_LT2_REFLECT_DEBUG's unscaled reflection: the traced radiance before the material's scale, as the trace's)
+    if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_UNSCALED && scale > 0.0)
+        radiance /= scale;
     imageStore(lt2_float_out[LT2_REFLECT_FULL_MIRRORS], pixel, vec4(radiance, 1.0));
 }

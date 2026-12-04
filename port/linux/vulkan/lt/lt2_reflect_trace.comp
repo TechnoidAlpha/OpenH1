@@ -61,6 +61,12 @@ void main()
             lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
         return;
     }
+    if (debug == LT2_REFLECT_DEBUG_UNSCALED)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(scale > 0.0 ? radiance / scale : radiance,
+            vec3(0.0)), 1.0));
+        return;
+    }
     if (debug == LT2_REFLECT_DEBUG_SCALE)
     {
         imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(lt2_reflect_heat(scale),

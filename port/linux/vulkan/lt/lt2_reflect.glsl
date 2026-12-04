@@ -82,6 +82,10 @@
 // grey the structure's measured scale, yellow a structure pixel the vis missed (the level's), blue the material
 // table's; the effective lift is view 8's)
 #define LT2_REFLECT_DEBUG_SCALE_KIND 10u
+// (the reflection as everywhere (the reflect image's rgb, which lt2_final takes), but before its material's reflection
+// scale: the traced radiance, lt2's estimate of a physical mirror's, for tools/lt2_reference.py's comparison against
+// the reference's mirror ray, which has no scale)
+#define LT2_REFLECT_DEBUG_UNSCALED 11u
 // (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
 vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
 
