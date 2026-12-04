@@ -1162,6 +1162,12 @@ int xgpu_vulkan_outside_current(VkCommandBuffer commands);
 instance) open now: no barrier of stages beyond the framebuffer's may be
 recorded into them */
 int xgpu_vulkan_inside_pass(VkCommandBuffer commands);
+/* a piece of outside work its maker keeps open across calls (lt2's
+dispatches, xgpu_vulkan_lt2.c's lt2_section): close, called once as the next
+render pass begins, before it, so that the piece's end (its barrier,
+xgpu_vulkan_outside_end) comes before the pass, never inside it, nor left
+out. NULL: none (the maker ended it itself) */
+void xgpu_vulkan_outside_close_before_pass(void (*close)(void));
 /* (lt2's: xgpu_vulkan_lt2.c) the next outside work's name for the timings
 (its kernel's source; NULL the pass owner's); the device lt2 makes its own
 pipelines and sets on; a buffer in the device's memory alone (storage,

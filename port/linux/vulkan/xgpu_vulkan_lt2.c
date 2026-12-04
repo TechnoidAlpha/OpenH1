@@ -902,6 +902,7 @@ static void lt2_section_close(void)
 	}
 	lt2.open = 0;
 	lt2.named_count = 0;
+	xgpu_vulkan_outside_close_before_pass(NULL);
 }
 
 void xgpu_vulkan_lt2_section_end(void)
@@ -961,6 +962,9 @@ static VkCommandBuffer lt2_section(struct xgpu_vulkan_lt2_frame *frame)
 	lt2.section = xgpu_vulkan_outside_begin(read, reads, wrote, writes);
 	lt2.section_serial = xgpu_vulkan_serial();
 	lt2.open = 1;
+	/* (ended before the next pass begins, wherever the dispatches' caller
+	leaves it open: no pass inside it, none after it without its barrier) */
+	xgpu_vulkan_outside_close_before_pass(lt2_section_close);
 	return lt2.section;
 }
 
