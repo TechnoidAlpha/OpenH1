@@ -150,6 +150,12 @@ static void unit_get_camera_position(long index, real_point3d *position) { *posi
 struct interpolation_ghost { boolean in_use; long tick; long step; short substep_count; };
 static struct interpolation_ghost ghosts[64];
 static void render_interpolation_ghosts_tick(void) {}
+/* (the frame's lead past the newest step: none here; the game at its normal speed) */
+#ifndef TICKS_PER_SECOND
+#define TICKS_PER_SECOND 30
+#endif
+static float main_frame_lead_seconds(void) { return 0.0f; }
+static real game_time_get_speed(void) { return 1.0f; }
 
 #include "under_test.inc"
 
