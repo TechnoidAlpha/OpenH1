@@ -346,7 +346,11 @@ code), the reflections' scales (`lt2_reflect_measure`, `_scales`, `_cube_mean`, 
   (`--compiler-launcher ~/goat-rig/bin/rig-ccache`, 30 GB) and builds `halo` and `openh1.assets` under nice, with
   all cores but 2 and at most 2 builds per machine (a waiter takes whichever slot frees first). A build whose log
   has not grown for 10 minutes (a hung link: lld-link's PDB type merge once looped for 32 minutes on one object's
-  cyclic CodeView types) is killed with its process group and says "timed out"; its slot is let go. A new worktree copies `build/*/third_party` from another, so
+  cyclic CodeView types) is killed with its process group and says "timed out"; its slot is let go. A build never changes a tree
+  under a run that plays from it (lane A's reference died, exit 5, when its tree was rebuilt mid-run): a run holds
+  its trees for its whole length, and a build that would change one (another commit checked out, or ninja with work
+  to do) waits for that tree's runs to end, while no new run of it starts; a build with nothing to do waits for
+  none. A new worktree copies `build/*/third_party` from another, so
   configure downloads nothing again. Never edit inside `builds/`: each build resets the worktree to its commit.
   For a branch that must stay off GitHub, push it to the mirror:
   `git push <user@omarchy>:goat-rig/repo.git HEAD:refs/heads/local/<name>`, then `goat-rig build local/<name>`.

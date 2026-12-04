@@ -235,7 +235,18 @@ def cmd_build(argv):
     if args.windows:
         tree = tree.with_name(tree.name + ".win")
     BUILDS.mkdir(parents=True, exist_ok=True)
-    with locked(f"build-{tree.name}.lock", f"build {args.ref}", f"waiting for another build of {tree.name}"):
+    with locked(f"build-{tree.name}.lock", f"build {args.ref}", f"waiting for another build of {tree.name}"), \
+            contextlib.ExitStack() as pinned:
+        # (the runs using this tree waited for before anything of it changes: its checkout to another commit, its
+        # binaries rebuilt; a build that changes nothing waits for none. tree_runs: a run holds its trees)
+        def hold():
+            if not getattr(hold, "held", False):
+                pinned.enter_context(tree_exclusive(tree))
+                hold.held = True
+
+        ref_file = tree / ".rig-ref"
+        if not ref_file.exists() or ref_file.read_text().split()[-1:] != [sha]:
+            hold()
         with locked("mirror.lock", "worktree"):
             if not (tree / ".git").exists():
                 if tree.exists():
@@ -277,6 +288,9 @@ def cmd_build(argv):
             targets = targets + [t for t in dlss_targets(tree, "windows" if args.windows else "linux_x86_64")
                                  if t not in targets]
         start = time.monotonic()
+        if args.clean or subprocess.run(["ninja", "-n", *targets], cwd=tree, env=build_env(), capture_output=True,
+                                        text=True).stdout.strip().splitlines()[-1:] != ["ninja: no work to do."]:
+            hold()
         with build_slot():
             with open(tree / "build.log", "w") as log:
                 if args.clean:
@@ -343,6 +357,53 @@ def seed_third_party(tree):
             subprocess.run(["cp", "-a", "--reflink=auto", str(folder), str(target)])
         if found:
             return
+
+
+# ---------- a tree's runs and its builds (a build must not replace the binaries under a run that uses them: lane A's
+# reference died, exit 5, when its tree was rebuilt mid-run). A run holds each tree it plays from shared for its
+# whole length (tree_runs); a build that would change a tree holds it exclusive (tree_exclusive), so it waits for
+# that tree's runs to end, and while it waits no new run of that tree starts (the tree's pending lock), so a stream
+# of runs never starves it. Runs of other trees, and builds of other trees, go on.
+
+def _tree_lock(tree, kind):
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    return open(LOCKS / f"tree-{Path(tree).name}.{kind}", "a+")
+
+
+@contextlib.contextmanager
+def tree_exclusive(tree):
+    """the tree held for a build: no run of it going, none starting"""
+    pending, runs = _tree_lock(tree, "pending"), _tree_lock(tree, "runs")
+    try:
+        fcntl.flock(pending, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(runs, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"waiting for the runs that use {Path(tree).name} to end before changing it")
+            fcntl.flock(runs, fcntl.LOCK_EX)
+        yield
+    finally:
+        runs.close()
+        pending.close()
+
+
+@contextlib.contextmanager
+def tree_runs(trees):
+    """the trees a run plays from held shared for its length (a build of one waits for it)"""
+    handles = []
+    try:
+        for tree in sorted({str(t) for t in trees if t is not None}):
+            gate = _tree_lock(tree, "pending")
+            # (a build waiting for this tree goes first: wait for it, then let it be)
+            fcntl.flock(gate, fcntl.LOCK_SH)
+            runs = _tree_lock(tree, "runs")
+            fcntl.flock(runs, fcntl.LOCK_SH)
+            gate.close()
+            handles.append(runs)
+        yield
+    finally:
+        for handle in handles:
+            handle.close()
 
 
 # a build whose log has not grown for this long is stalled (a hung link: lld-link once spun 32 minutes on one
@@ -568,8 +629,10 @@ def cmd_run(argv):
     spec = {"folder": str(folder), "seconds": args.seconds, "delay": args.delay, "online": args.online,
             "netns": bool(netns), "instances": [], "video": args.video, "video_of": args.video_of,
             "size": [width, height], "menu": args.menu is not None}
+    run_trees = []
     for number, (name, ref) in enumerate(instances, start=1):
         binary, tree, is_opence = game_of(ref)
+        run_trees.append(tree)
         settings = args.env + (groups[number - 1] if number <= len(groups) else [])
         if tree and any(item.startswith("HALO_DEMO_PLAY=") for item in settings) and not release_tree(tree):
             # (a demo plays only on the build it was recorded for: a release's demo on a debug build never
@@ -616,14 +679,15 @@ def cmd_run(argv):
     (folder / "spec.json").write_text(json.dumps(spec, indent=1))
 
     started = time.monotonic()
-    if args.fast:
-        status = play(folder)
-    else:
-        with gpu_locked(args.label, args.shared):
-            who = owner_playing()
-            if who:
-                die("the machine's owner is playing; not starting:", who, status=3)
+    with tree_runs(run_trees):
+        if args.fast:
             status = play(folder)
+        else:
+            with gpu_locked(args.label, args.shared):
+                who = owner_playing()
+                if who:
+                    die("the machine's owner is playing; not starting:", who, status=3)
+                status = play(folder)
     summary, failed = collect(spec, args.keep)
     summary.append(f"run {args.label}: {time.monotonic() - started:.0f} s, in {folder}" +
                    (": FAILED (the render stream's error above)" if failed else ""))
