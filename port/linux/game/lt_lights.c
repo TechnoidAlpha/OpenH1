@@ -1584,7 +1584,7 @@ boolean lt_lights_sun_shadow(long object_index)
 	struct lt_sky_light const *sun = NULL;
 	real_vector3d toward, along;
 	real_point3d center;
-	real radius;
+	real radius, reach = 1024.0f;
 	long index;
 	struct collision_result collision;
 
@@ -1628,8 +1628,26 @@ boolean lt_lights_sun_shadow(long object_index)
 	/* (the object's middle in the sun, the structure between them none) */
 	vector3d_from_euler_angles2d(&toward, &sun->direction);
 	object_get_bounding_sphere(object_index, &center, &radius);
-	along = toward;
-	scale_vector3d(&along, 1024.0f, &along);
-	return !collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
-		&center, &along, NONE, &collision);
+	/* (the structure's surfaces of no material are the sky's, which seal
+	the level: the sun comes through them, so the ray goes on past) */
+	for (index = 0; index < 8; index++)
+	{
+		along = toward;
+		scale_vector3d(&along, reach, &along);
+		if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+			&center, &along, NONE, &collision))
+		{
+			return TRUE;
+		}
+		if (collision.type != _collision_result_structure || collision.material_index >= 0)
+			return FALSE;
+		reach -= collision.t * reach + 0.01f;
+		if (reach <= 0.0f)
+			return TRUE;
+		center = collision.point;
+		center.x += 0.01f * toward.i;
+		center.y += 0.01f * toward.j;
+		center.z += 0.01f * toward.k;
+	}
+	return FALSE;
 }
