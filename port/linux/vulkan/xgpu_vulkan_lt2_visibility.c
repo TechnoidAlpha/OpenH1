@@ -24,6 +24,7 @@ ones do not, the eye's own body and weapon are left out. The counts' buffer
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "host.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define VISIBILITY_COUNTS (LT2_BUFFER_OWN_EFFECTS + 3)
@@ -34,6 +35,8 @@ static struct
 	struct xgpu_vulkan_lt2_frame kept;
 	uint64_t kept_serial;
 	int kept_valid, said;
+	/* (HALO_LT2_VISIBILITY_LOG=1: each test logged; 0 not read yet) */
+	int log;
 } visibility;
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
@@ -50,6 +53,13 @@ int xgpu_vulkan_lt2_visibility_rays(const struct xgpu_stream_visibility_rays *ra
 	float own[4][4];
 	int written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS), drawn;
 
+	if (!visibility.log)
+		visibility.log = getenv("HALO_LT2_VISIBILITY_LOG") && atoi(getenv("HALO_LT2_VISIBILITY_LOG")) > 0 ? 1 : -1;
+	if (visibility.log > 0)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 visibility: slot %u test %u, %ux%u rays from %.2f %.2f %.2f to %.2f %.2f "
+			"%.2f (kept %d, its submission %s)", rays->slot, rays->test, rays->width, rays->height, rays->eye[0],
+			rays->eye[1], rays->eye[2], rays->corner[0], rays->corner[1], rays->corner[2], visibility.kept_valid,
+			visibility.kept_serial == xgpu_vulkan_serial() ? "this one" : "another");
 	if (!items || !counts || !visibility.kept_valid || visibility.kept_serial != xgpu_vulkan_serial())
 		return 0;
 	/* (the test, as lt2_visibility_rays.comp's own has it) */
