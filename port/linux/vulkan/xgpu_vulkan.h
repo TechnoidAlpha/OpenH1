@@ -643,6 +643,8 @@ void xgpu_vulkan_pipeline_watch(void (*watch)(const struct xgpu_vulkan_pipeline_
 /* Render-owner callback while waiting for preparation queue space or results.
 It must not request another pipeline or access the pipeline cache. */
 void xgpu_vulkan_preparation_service(void (*service)(void));
+/* the preparation's service called now (a wait of its own: lt2's kernels made on threads) */
+void xgpu_vulkan_preparation_serve(void);
 
 /* ---------- data the GPU reads */
 

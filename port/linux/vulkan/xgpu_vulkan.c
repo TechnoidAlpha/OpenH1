@@ -7525,6 +7525,15 @@ static void pipeline_wait(struct pipeline_entry *entry, int room)
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
 }
 
+/* the preparation's service (the loading screen's frames) called now, where
+one is set: for a wait of the preparation's own that is no pipeline
+compiler's (lt2's kernels made on threads: xgpu_vulkan_lt2.c) */
+void xgpu_vulkan_preparation_serve(void)
+{
+	if (pipeline_compiler.service)
+		pipeline_compiler.service();
+}
+
 void xgpu_vulkan_preparation_service(void (*service)(void))
 {
 	if (!service)

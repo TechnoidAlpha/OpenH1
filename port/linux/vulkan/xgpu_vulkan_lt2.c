@@ -18,6 +18,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(struct xgpu_world_ao_pass) == 15 * 16, "the world AO pass as lt2_common.glsl's rows");
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 16, "the uniforms as lt2_common.glsl's");
@@ -525,9 +526,131 @@ static void lt2_kernels_reload(void)
 	lt2_kernels_taken();
 }
 
+/* A map's preparation's kernels (xgpu_vulkan_lt2_prepare), made at once on
+threads of their own. Each kernel's pipeline was made where it was asked for,
+one after another on the stream's thread, with nothing else drawn meanwhile:
+lt2's kernels are large (ray queries, the bake's and the reflections' walks),
+and where the driver compiles them slowly and the caches hold none of them
+(a first start, or the first after an update changed them: RADV on a Steam
+Deck), the menu waited on them in turn with the loading screen stopped. Now
+the kernels' modules are made on the stream's thread (lt_named is not shared)
+and their pipelines on LT2_PREPARE_THREADS_MOST threads at most (one fewer
+than the processors), while the stream's thread draws the loading screen
+(xgpu_vulkan_preparation_serve). A pipeline cache is shared across threads
+(Vulkan synchronizes one not made externally synchronized); a kernel whose
+pipeline a thread could not make is made again in turn as before (its
+built-in one, or its warning). */
+#define LT2_PREPARE_THREADS_MOST 8
+
+static struct
+{
+	int batching;
+	int kernels[LT2_KERNELS_MOST];
+	int count;
+	int next, done;
+} lt2_prepare_batch;
+
+static void *lt2_prepare_worker(void *unused)
+{
+	(void)unused;
+	for (;;)
+	{
+		int index = __atomic_fetch_add(&lt2_prepare_batch.next, 1, __ATOMIC_ACQ_REL);
+		VkComputePipelineCreateInfo info;
+		VkPipeline pipeline = VK_NULL_HANDLE;
+		int k;
+
+		if (index >= lt2_prepare_batch.count)
+			break;
+		k = lt2_prepare_batch.kernels[index];
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		info.stage.module = lt2.kernels[k].module;
+		info.stage.pName = "main";
+		info.layout = lt2.pipeline_layout;
+		if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+			pipeline = VK_NULL_HANDLE;
+		/* (each kernel a thread's alone; the stream's thread reads it once all are done) */
+		lt2.kernels[k].pipeline = pipeline;
+		__atomic_add_fetch(&lt2_prepare_batch.done, 1, __ATOMIC_ACQ_REL);
+	}
+	return NULL;
+}
+
+/* the batch's kernels made, the loading screen drawn while they are */
+static void lt2_prepare_batch_make(void)
+{
+	pthread_t threads[LT2_PREPARE_THREADS_MOST];
+	struct timespec began, now;
+	long processors = sysconf(_SC_NPROCESSORS_ONLN);
+	int wanted = processors > 1 ? (int)processors - 1 : 1, started = 0, k;
+
+	if (!lt2_prepare_batch.count)
+		return;
+	if (wanted > LT2_PREPARE_THREADS_MOST)
+		wanted = LT2_PREPARE_THREADS_MOST;
+	if (wanted > lt2_prepare_batch.count)
+		wanted = lt2_prepare_batch.count;
+	clock_gettime(CLOCK_MONOTONIC, &began);
+	lt2_prepare_batch.next = lt2_prepare_batch.done = 0;
+	while (started < wanted && pthread_create(&threads[started], NULL, lt2_prepare_worker, NULL) == 0)
+		started++;
+	if (!started)
+		(void)lt2_prepare_worker(NULL);
+	while (__atomic_load_n(&lt2_prepare_batch.done, __ATOMIC_ACQUIRE) < lt2_prepare_batch.count)
+	{
+		struct timespec pause = { 0, 2000000 };
+
+		xgpu_vulkan_preparation_serve();
+		nanosleep(&pause, NULL);
+	}
+	for (k = 0; k < started; k++)
+		pthread_join(threads[k], NULL);
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: %d kernels made in %.2f s on %d threads", lt2_prepare_batch.count,
+		(double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1.0e9, started ? started : 1);
+	/* (one not made: in turn, as before, its built-in one tried and its warning said) */
+	for (k = 0; k < lt2_prepare_batch.count; k++)
+		if (!lt2.kernels[lt2_prepare_batch.kernels[k]].pipeline)
+			(void)lt2_kernel_index(lt2.kernels[lt2_prepare_batch.kernels[k]].source, 1);
+	lt2_prepare_batch.count = 0;
+}
+
 void xgpu_vulkan_lt2_kernel_prepare(const char *kernel)
 {
-	(void)lt2_kernel_index(kernel, 1);
+	int k;
+
+	if (!lt2_prepare_batch.batching || !lt2_make())
+	{
+		(void)lt2_kernel_index(kernel, 1);
+		return;
+	}
+	/* (a map's preparation's: its module now, its pipeline with the batch's) */
+	for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)
+		if (!strcmp(lt2.kernels[k].source, kernel))
+			break;
+	if (k == LT2_KERNELS_MOST)
+		return;
+	if (!lt2.kernels[k].source)
+		lt2.kernels[k].source = kernel;
+	if (lt2.kernels[k].pipeline)
+		return;
+	{
+		int queued;
+
+		for (queued = 0; queued < lt2_prepare_batch.count; queued++)
+			if (lt2_prepare_batch.kernels[queued] == k)
+				return;
+	}
+	lt2.kernels[k].module = xgpu_vulkan_lt2_kernel(kernel);
+	if (!lt2.kernels[k].module)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2: no kernel %s", kernel);
+		return;
+	}
+	lt2_prepare_batch.kernels[lt2_prepare_batch.count++] = k;
 }
 
 void xgpu_vulkan_lt2_set_image(struct xgpu_vulkan_lt2_frame *frame, int slot, struct xgpu_vulkan_image *image)
@@ -995,6 +1118,9 @@ void xgpu_vulkan_lt2_prepare(void)
 {
 	if (!xgpu_vulkan_lt2_on())
 		return;
+	/* (the kernels asked for below made together: lt2_prepare_batch) */
+	lt2_prepare_batch.batching = 1;
+	lt2_prepare_batch.count = 0;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
@@ -1007,6 +1133,8 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_direct_prepare();
 	xgpu_vulkan_lt2_movers_prepare();
 	xgpu_vulkan_lt2_reflect_prepare();
+	lt2_prepare_batch.batching = 0;
+	lt2_prepare_batch_make();
 }
 
 /* the lighting scale (xgpu_vulkan_lt2.h): HALO_LT2_SCALE=N where given (1
