@@ -8,9 +8,10 @@
 # changes.
 #
 # packages.txt is both jobs', packages-x86_64.txt the x86-64 job's alone
-# (its tests'). The jobs check that each is installed and install what is
-# not, so a branch that adds one builds with it before master publishes
-# the image that has it.
+# (its tests', and FSR 4's Linux bridge's libcrypto and SPIRV-Tools,
+# linked in from their static archives). The jobs check that each is
+# installed and install what is not, so a branch that adds one builds with
+# it before master publishes the image that has it.
 FROM ubuntu:22.04
 LABEL org.opencontainers.image.source=https://github.com/OpenH1/goath1
 LABEL org.opencontainers.image.description="OpenH1's Linux CI builds: Ubuntu 22.04 with their packages"

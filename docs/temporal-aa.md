@@ -54,6 +54,20 @@ renderer has it: Settings > Video > Frame Rate & Sync > Upscaler (`xgpu_backend_
 - **Host side.** `port/linux/vulkan/xgpu_vulkan_fsr.c` is the SDK's `ffx_fsr3upscaler.cpp` (create, dispatch, the
   generated reactive mask) in C, on the core's command buffer between wide barriers. Each window (split screen's four)
   has its own history, made at its sizes. A window not at the target's top left corner is copied there first.
+- **FSR 4.** Where AMD's own FSR 4 can run, it upscales in FSR 3.1's place (`port/linux/vulkan/xgpu_vulkan_fsr4.c`),
+  through AMD's FidelityFX API (SDK 2.4.0, its headers ffx-vk-linux's copy). Its code is AMD's signed Vulkan DLLs,
+  `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` (the SDK's `Kits/FidelityFX/signedbin`), which
+  the game does not carry: the folder `HALO_FSR4_DIR` names, else `fsr4` beside the executable, else the Linux
+  release's `lib/openh1/fsr4`. On Windows the loader DLL is loaded from there; on Linux through ffx-vk-linux
+  (`port/third_party/ffx-vk-linux`: a loader of Windows DLLs with no Wine, built beside the game as
+  `libffx_vk_linux.so` where the build computer has OpenSSL's libcrypto, libdrm_amdgpu and SPIRV-Tools). The device
+  is made with the features FSR 4's shaders use (16-bit floats, 8-bit integers, integer dot products, the subgroups'
+  size, compute shaders' derivatives, AMD's coherent memory, cooperative matrices, 8-bit floats: those the device has)
+  only on an AMD GPU with the DLLs found; every other device is made as before. The newest FSR 4 the DLLs offer the GPU
+  (`ffxQuery`'s versions) is taken; the log says which. None (a GPU AMD's FSR 4 does not take), the DLLs or the bridge
+  missing, or any failure (a context not made, a dispatch refused), and FSR 3.1 upscales, said once. The inputs are
+  FSR 3.1's; the SDR picture is told it has sRGB's curve; no reactive mask; RCAS as `display.temporal_aa_sharpness`
+  says. `HALO_VULKAN_NO_FSR4=1` as without the DLLs.
 - **Exposure.** Fixed at 1 (the SDK's default exposure, no pre-exposure). The frame time is fixed at 1/60 s: it only
   smooths FSR's own luminance.
 - **Frame order.** The window's 3D view is drawn at `display.render_scale`'s fraction of the screen's scale (the front

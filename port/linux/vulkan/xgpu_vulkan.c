@@ -47,6 +47,7 @@ options' gamma) first, where the setting is not 1.
 
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_fsr4.h"
 #include "xgpu_vulkan_gpu.h"
 #include "xgpu_vulkan_galaxy.h"
 #include "xgpu_vulkan_kernel_times.h"
@@ -1738,6 +1739,9 @@ static struct
 	/* (the camera's) display.rt_auto_exposure, as the front end sends it
 	(XGPU_HDR_MODE_AUTO_EXPOSURE) or HALO_RT_AUTO_EXPOSURE says */
 	int hdr_auto_exposure;
+	/* (display.temporal_aa "fsr" by AMD's FSR 4) the device made with the
+	cooperative matrices' conversions (device_make) */
+	int fsr4_conversions;
 	unsigned int surface_hdr;
 	int hdr_output;
 	int display_hdr_told, display_window_told;
@@ -14403,7 +14407,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkDriverId driver = driver_id();
 	VkDeviceQueueCreateInfo queue;
 	VkDeviceCreateInfo info;
-	const char *extensions[40];
+	const char *extensions[48];
 	uint32_t extension_count = 0;
 	float priority = 1.0f;
 	/* (display.temporal_aa "dlss": NVIDIA's NGX on an NVIDIA GPU, its
@@ -14460,6 +14464,34 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int float_atomics = device_has_extension(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) &&
 		!getenv("HALO_VULKAN_NO_FLOAT_ATOMICS");
 	VkPhysicalDeviceShaderAtomicFloatFeaturesEXT available_floats, float_features;
+	/* (display.temporal_aa "fsr" by AMD's FSR 4, xgpu_vulkan_fsr4.c: on an
+	AMD GPU with AMD's DLLs found alone, the features its shaders use, as
+	ffx-vk-linux's probe asks for them, those the device has: 16-bit floats
+	and 8-bit integers, their storage, integer dot products, the subgroups'
+	size, the memory model, compute shaders' derivatives, AMD's coherent
+	memory, cooperative matrices and 8-bit floats. Elsewhere none of it: the
+	device as it was) */
+	int fsr4 = xgpu_vulkan_fsr4_wanted(vk.properties.vendorID);
+	int fsr4_derivatives_have = fsr4 && device_has_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+	int fsr4_coherent_have = fsr4 && device_has_extension(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+	int fsr4_matrix_have = fsr4 && device_has_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+	int fsr4_float8_have = fsr4 && device_has_extension(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+	int fsr4_maintenance_have = fsr4_matrix_have &&
+		device_has_extension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
+	int fsr4_conversions = 0;
+	VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR available_derivatives, fsr4_derivatives;
+	VkPhysicalDeviceCoherentMemoryFeaturesAMD available_coherent, fsr4_coherent;
+	VkPhysicalDeviceCooperativeMatrixFeaturesKHR available_matrix, fsr4_matrix;
+	VkPhysicalDeviceShaderFloat8FeaturesEXT available_float8, fsr4_float8;
+	VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT available_maintenance, fsr4_maintenance;
+	VkPhysicalDeviceShaderFloat16Int8Features fsr4_float16;
+	VkPhysicalDevice16BitStorageFeatures fsr4_storage16;
+	VkPhysicalDevice8BitStorageFeatures fsr4_storage8;
+	VkPhysicalDeviceShaderIntegerDotProductFeatures fsr4_dot;
+	VkPhysicalDeviceSubgroupSizeControlFeatures fsr4_subgroups;
+	VkPhysicalDeviceVulkanMemoryModelFeatures fsr4_memory_model;
+	VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures fsr4_subgroup_types;
+	VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures fsr4_layouts;
 	VkPhysicalDeviceBufferDeviceAddressFeatures addresses;
 	VkPhysicalDeviceDescriptorIndexingFeatures indexing;
 	void **chain;
@@ -14550,6 +14582,42 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		*chain = &available_id;
 		available_id.pNext = &available_wait;
+		chain = &available_wait.pNext;
+	}
+	memset(&available_derivatives, 0, sizeof(available_derivatives));
+	available_derivatives.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+	memset(&available_coherent, 0, sizeof(available_coherent));
+	available_coherent.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD;
+	memset(&available_matrix, 0, sizeof(available_matrix));
+	available_matrix.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+	memset(&available_float8, 0, sizeof(available_float8));
+	available_float8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT;
+	memset(&available_maintenance, 0, sizeof(available_maintenance));
+	available_maintenance.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT;
+	if (fsr4_derivatives_have)
+	{
+		*chain = &available_derivatives;
+		chain = &available_derivatives.pNext;
+	}
+	if (fsr4_coherent_have)
+	{
+		*chain = &available_coherent;
+		chain = &available_coherent.pNext;
+	}
+	if (fsr4_matrix_have)
+	{
+		*chain = &available_matrix;
+		chain = &available_matrix.pNext;
+	}
+	if (fsr4_float8_have)
+	{
+		*chain = &available_float8;
+		chain = &available_float8.pNext;
+	}
+	if (fsr4_maintenance_have)
+	{
+		*chain = &available_maintenance;
+		chain = &available_maintenance.pNext;
 	}
 	vkGetPhysicalDeviceFeatures2(vk.physical, &available);
 	if (!required_features(&available, &available12, &available13) || !depth_format_choose())
@@ -14756,6 +14824,110 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			vk.micromaps = 1;
 		}
 	}
+	/* (display.temporal_aa "fsr" by AMD's FSR 4: above, "fsr4") */
+	if (fsr4)
+	{
+		features.features.shaderInt16 = available.features.shaderInt16;
+		features.features.shaderInt64 = available.features.shaderInt64;
+		memset(&fsr4_float16, 0, sizeof(fsr4_float16));
+		fsr4_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+		fsr4_float16.shaderFloat16 = available12.shaderFloat16;
+		fsr4_float16.shaderInt8 = available12.shaderInt8;
+		memset(&fsr4_storage16, 0, sizeof(fsr4_storage16));
+		fsr4_storage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+		fsr4_storage16.storageBuffer16BitAccess = available11.storageBuffer16BitAccess;
+		fsr4_storage16.uniformAndStorageBuffer16BitAccess = available11.uniformAndStorageBuffer16BitAccess;
+		fsr4_storage16.storagePushConstant16 = available11.storagePushConstant16;
+		memset(&fsr4_storage8, 0, sizeof(fsr4_storage8));
+		fsr4_storage8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+		fsr4_storage8.storageBuffer8BitAccess = available12.storageBuffer8BitAccess;
+		fsr4_storage8.uniformAndStorageBuffer8BitAccess = available12.uniformAndStorageBuffer8BitAccess;
+		fsr4_storage8.storagePushConstant8 = available12.storagePushConstant8;
+		memset(&fsr4_dot, 0, sizeof(fsr4_dot));
+		fsr4_dot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+		fsr4_dot.shaderIntegerDotProduct = available13.shaderIntegerDotProduct;
+		memset(&fsr4_subgroups, 0, sizeof(fsr4_subgroups));
+		fsr4_subgroups.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+		fsr4_subgroups.subgroupSizeControl = available13.subgroupSizeControl;
+		fsr4_subgroups.computeFullSubgroups = available13.computeFullSubgroups;
+		memset(&fsr4_memory_model, 0, sizeof(fsr4_memory_model));
+		fsr4_memory_model.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+		fsr4_memory_model.vulkanMemoryModel = available12.vulkanMemoryModel;
+		fsr4_memory_model.vulkanMemoryModelDeviceScope = available12.vulkanMemoryModelDeviceScope;
+		memset(&fsr4_subgroup_types, 0, sizeof(fsr4_subgroup_types));
+		fsr4_subgroup_types.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+		fsr4_subgroup_types.shaderSubgroupExtendedTypes = available12.shaderSubgroupExtendedTypes;
+		/* (AMD's backend's barriers of a depth with a stencil name its depth
+		alone; its descriptor set layouts' bindings are partially bound) */
+		memset(&fsr4_layouts, 0, sizeof(fsr4_layouts));
+		fsr4_layouts.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+		fsr4_layouts.separateDepthStencilLayouts = available12.separateDepthStencilLayouts;
+		fsr4_subgroup_types.pNext = &fsr4_layouts;
+		fsr4_float16.pNext = &fsr4_storage16;
+		fsr4_storage16.pNext = &fsr4_storage8;
+		fsr4_storage8.pNext = &fsr4_dot;
+		fsr4_dot.pNext = &fsr4_subgroups;
+		fsr4_subgroups.pNext = &fsr4_memory_model;
+		fsr4_memory_model.pNext = &fsr4_subgroup_types;
+		*chain = &fsr4_float16;
+		chain = &fsr4_layouts.pNext;
+		/* (the descriptor indexing the ray queries' hit set asks for, where
+		they are on, and partial binding with it; else that alone) */
+		if (vk.capabilities.ray_queries)
+			indexing.descriptorBindingPartiallyBound = available12.descriptorBindingPartiallyBound;
+		else
+		{
+			memset(&indexing, 0, sizeof(indexing));
+			indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+			indexing.descriptorBindingPartiallyBound = available12.descriptorBindingPartiallyBound;
+			*chain = &indexing;
+			chain = &indexing.pNext;
+		}
+		if (fsr4_derivatives_have)
+		{
+			fsr4_derivatives = available_derivatives;
+			fsr4_derivatives.pNext = NULL;
+			*chain = &fsr4_derivatives;
+			chain = &fsr4_derivatives.pNext;
+			extensions[extension_count++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+		}
+		if (fsr4_coherent_have && available_coherent.deviceCoherentMemory)
+		{
+			fsr4_coherent = available_coherent;
+			fsr4_coherent.pNext = NULL;
+			*chain = &fsr4_coherent;
+			chain = &fsr4_coherent.pNext;
+			extensions[extension_count++] = VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME;
+		}
+		if (fsr4_matrix_have && available_matrix.cooperativeMatrix)
+		{
+			fsr4_matrix = available_matrix;
+			fsr4_matrix.pNext = NULL;
+			*chain = &fsr4_matrix;
+			chain = &fsr4_matrix.pNext;
+			extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+			/* (its conversions: the bridge is told of them, as its probe does) */
+			if (fsr4_maintenance_have && available_maintenance.cooperativeMatrixConversions)
+			{
+				fsr4_maintenance = available_maintenance;
+				fsr4_maintenance.pNext = NULL;
+				*chain = &fsr4_maintenance;
+				chain = &fsr4_maintenance.pNext;
+				extensions[extension_count++] = VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME;
+				fsr4_conversions = 1;
+			}
+		}
+		if (fsr4_float8_have && available_float8.shaderFloat8)
+		{
+			fsr4_float8 = available_float8;
+			fsr4_float8.pNext = NULL;
+			*chain = &fsr4_float8;
+			chain = &fsr4_float8.pNext;
+			extensions[extension_count++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: AMD's FSR 4 DLLs found: the device made with the features it uses");
+	}
+	vk.fsr4_conversions = fsr4_conversions;
 	/* (HALO_VK_PIPELINE_STATS: pipeline_stats_log) */
 	memset(&executable_info, 0, sizeof(executable_info));
 	executable_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
@@ -14772,7 +14944,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	if (dlss)
 	{
 		extension_count = xgpu_vulkan_dlss_device_extensions(vk.instance, vk.physical, vkGetInstanceProcAddr, extensions,
-			extension_count, 40, device_has_extension);
+			extension_count, 48, device_has_extension);
 		if (!vk.capabilities.ray_queries && available12.bufferDeviceAddress)
 		{
 			memset(&addresses, 0, sizeof(addresses));
@@ -15822,6 +15994,9 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		device.memory = vk.memory_properties;
 		device.cache = vk.pipeline_cache;
 		vk.capabilities.temporal_fsr = xgpu_vulkan_fsr_create(&device);
+		/* (and AMD's FSR 4, where its DLLs are: xgpu_vulkan_fsr4.c) */
+		if (vk.capabilities.temporal_fsr)
+			xgpu_vulkan_fsr4_device(&device, vk.physical, vk.fsr4_conversions);
 	}
 	{
 		struct xgpu_vulkan_galaxy_device device;
