@@ -34,6 +34,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -212,8 +213,13 @@ class Service(rt2_stability.Service):
 
 
 def build_folder(ref):
-    """goat-rig's worktree name for a ref (builds/<name>)"""
-    return ref.replace("/", "-")
+    """goat-rig's worktree name for a ref (builds/<name>: goat-rig's tree_of): a commit's "sha-" and its first 10
+    hex digits (a branch is never named so here), a branch's or a path's its name with each run of other
+    characters a "-". (A commit given in fewer than 10 digits: goat-rig names it by its whole sha, which only the
+    mirror knows: give 10 or more)"""
+    if re.fullmatch(r"[0-9a-f]{10,40}", ref):
+        return "sha-" + ref[:10]
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", ref).strip("-") or "unnamed"
 
 
 def replay_path(ref):

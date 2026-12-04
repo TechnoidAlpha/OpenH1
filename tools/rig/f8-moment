@@ -139,7 +139,7 @@ def fetch_demo(machine, report_path, tick, folder):
 def report_build(report, machine, report_path):
     """the commit the report's game was built from: its report.md's ("commit <hex>", a CI build's), else its
     install's share/openh1/BUILD_COMMIT (the Beta's tree, tools/linux_package.py); else rt2/lt2, said"""
-    found = re.search(r"commit ([0-9a-f]{7,40})", (report / "report.md").read_text())
+    found = re.search(r"commit ([0-9a-f]{10,40})", (report / "report.md").read_text())
     if found:
         return found.group(1)
     if machine and report_path:
