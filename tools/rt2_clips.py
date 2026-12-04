@@ -229,22 +229,22 @@ MOMENTS = {
         "",
         "a50's gravity lift and its light cards, the ground below them and the hull above, a held camera"),
     # (a50 at night: the maintainer's F8 report of a boulder in the flashlight's cone with large angular dark patches
-    # (the ray scene tracing another permutation of the rock); the player put where the report stood, facing the rock,
-    # the flashlight on, a held view)
+    # (the ray scene tracing another permutation of the rock); after the opening's cutscene (skipped by playing it fast,
+    # undrawn), the player put where the report stood, facing the rock, the flashlight on, a held view)
     "a50_rock": (
-        "levels\\a50\\a50", 29, 31,
-        [(25, "ai_erase_all"), (25.5, "object_cannot_take_damage (players)"),
-         (26, 'debug_camera_set "20.486 -27.704 89.703 307 -30.5 0 70"'), (26.5, "cheat_teleport_to_camera"),
-         (27, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (27.5, 28)],
-        "27.2 aim=307,-30.5",
+        "levels\\a50\\a50", 43, 45,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_camera_set "20.486 -27.704 89.703 307 -30.5 0 70"'), (39.5, "cheat_teleport_to_camera"),
+         (40, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (41, 42)],
+        "40.5 aim=307,-30.5",
         "a50's boulder at night in the flashlight's cone, from the maintainer's report's spot, a held view"),
     # (the same session's second report: another boulder with whole facets black, at the flashlight's edge and past it)
     "a50_rock2": (
-        "levels\\a50\\a50", 29, 31,
-        [(25, "ai_erase_all"), (25.5, "object_cannot_take_damage (players)"),
-         (26, 'debug_camera_set "9.007 -15.016 90.050 70.7 8.5 0 70"'), (26.5, "cheat_teleport_to_camera"),
-         (27, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (27.5, 28)],
-        "27.2 aim=70.7,8.5",
+        "levels\\a50\\a50", 43, 45,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_camera_set "9.007 -15.016 90.050 70.7 8.5 0 70"'), (39.5, "cheat_teleport_to_camera"),
+         (40, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (41, 42)],
+        "40.5 aim=70.7,8.5",
         "a50's second boulder at night with black facets, at the flashlight's edge and past it, a held view"),
     "a10_cryo": (
         "levels\\a10\\a10", 12, 24,
