@@ -3,6 +3,7 @@
 #define HALO_DUEL_H
 
 struct game_engine;
+struct dead_camera;
 
 /* Duel is offered here: game.duel, an experimental setting (off by
 default), on. Off, no menu or gametype list has it */
@@ -21,6 +22,11 @@ boolean duel_should_spawn(long player_index);
 /* a player of a Duel game with no unit, waiting or out of the round, who
 watches (director.c's dead camera, dead_spectate.c) */
 boolean duel_player_waiting(long player_index);
+/* the dead camera of a player who watches with no unit to watch (director.c):
+in a Duel game, if it has no body to look at either, it looks at the
+round's first start (the host's) or the map's first Slayer start, not at
+the world's origin */
+void duel_dead_camera(struct dead_camera *camera);
 /* the message a death prints on the dead player's HUD
 (game_engine_player_killed): none for Duel's own end of a unit between
 rounds, which the game would print as a suicide; else message */

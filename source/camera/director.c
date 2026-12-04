@@ -890,6 +890,8 @@ static void director_choose_camera_game(
 				}
 				if (watched_unit_index != NONE)
 					coop_spectate_camera((struct dead_camera *)director->camera_data);
+				else /* port: Duel's line with no fighter to watch looks at a start (duel.c) */
+					duel_dead_camera((struct dead_camera *)director->camera_data);
 			}
 			else if (director->camera_proc == (director_camera_update_proc)dead_camera_update ||
 				director->camera_proc == (director_camera_update_proc)dead_spectate_camera_update)

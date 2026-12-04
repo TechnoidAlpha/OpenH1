@@ -39,6 +39,7 @@ are).
 */
 
 #include "cseries.h"
+#include "camera/dead_camera.h"
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "game/game_engine_slayer.h"
@@ -198,6 +199,32 @@ boolean duel_player_waiting(
 	/* (every player of a Duel game with no unit waits or is out of the
 	round: a client knows no line, so this is the same on every machine) */
 	return duel_active() && player && player->unit_index == NONE && !player->quit_out_of_game;
+}
+
+void duel_dead_camera(
+	struct dead_camera *camera)
+{
+	struct player_starting_location const *location = NULL;
+	short total;
+	short index;
+
+	if (!camera || !duel_active())
+		return;
+	/* (a body to look at, the player's own or the last fighter watched) */
+	if (camera->unit_index != NONE && object_try_and_get(camera->unit_index))
+		return;
+	if (duel_host() && duel.start[0] != NONE)
+		location = player_get_starting_location(duel.start[0]);
+	total = player_get_starting_location_count();
+	for (index = 0; !location && index < total; index++)
+	{
+		struct player_starting_location const *candidate = player_get_starting_location(index);
+
+		if (candidate && match_game_type(game_engine_slayer, 4, candidate->game_types))
+			location = candidate;
+	}
+	if (location)
+		camera->position = location->position;
 }
 
 boolean duel_should_spawn(
