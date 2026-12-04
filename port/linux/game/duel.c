@@ -32,7 +32,10 @@ round's end with its cause and the score, the match's end), so two runs of
 the same seed compare line by line.
 
 Tests (a network test's run alone, royale_test_setting): HALO_DUEL_FIGHT_SECONDS
-shortens the fight's clock (time up sooner).
+shortens the fight's clock (time up sooner); HALO_DUEL_HUD_LOG=true logs
+each multiplayer message the game prints on a local player's HUD, by its
+number (a line starting "duel hud: ", so the "duel: " lines stay as they
+are).
 */
 
 #include "cseries.h"
@@ -58,6 +61,7 @@ shortens the fight's clock (time up sooner).
 #include "royale.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* port/linux/src/port_config.c */
 int config_boolean(char const *name);
@@ -91,6 +95,8 @@ static struct
 	/* the last round's end, for the HUD */
 	struct duel_rules_event last_end;
 	boolean match_over_logged;
+	/* HALO_DUEL_HUD_LOG */
+	boolean hud_log;
 } duel;
 
 static char const *const duel_cause_names[] =
@@ -433,6 +439,11 @@ static boolean duel_initialize_for_new_map(
 	duel.timing.fight_ticks = duel_seconds("HALO_DUEL_FIGHT_SECONDS", DUEL_FIGHT_SECONDS) * TICKS_PER_SECOND;
 	duel.timing.spawn_wait_ticks = DUEL_SPAWN_WAIT_SECONDS * TICKS_PER_SECOND;
 	duel.timing.round_over_ticks = DUEL_ROUND_OVER_SECONDS * TICKS_PER_SECOND;
+	{
+		char const *value = royale_test_setting("HALO_DUEL_HUD_LOG");
+
+		duel.hud_log = value && strcmp(value, "false") != 0 && strcmp(value, "0") != 0;
+	}
 	/* (no lives: a player waiting in line is never out of them, so the game
 	ends at Slayer's score to win alone, which Duel keeps as the variant's) */
 	variant->universal_variant.lives = 0;
@@ -482,6 +493,26 @@ static real duel_starting_location_rating(
 	if (side == NONE || duel.start[side] == NONE)
 		return 1.0f;
 	return starting_location == player_get_starting_location(duel.start[side]) ? 1.0f : DUEL_OTHER_START_RATING;
+}
+
+/* a multiplayer message about to be printed on a local player's HUD: with
+HALO_DUEL_HUD_LOG, its number to the log (game_engine.c's enum
+game_engine_message: 1 a death by no one, 6 a suicide); the text is
+Slayer's, as before */
+static boolean duel_format_message(
+	long player_index,
+	long message,
+	long message_data,
+	wchar_t *buffer,
+	long buffer_size)
+{
+	if (duel.hud_log)
+	{
+		platform_log("duel hud: message %ld to player %ld (data %ld), round %ld, phase %d", message,
+			duel_slot(player_index), message_data, duel.rules.round, (int)duel.rules.phase);
+	}
+	return duel.slayer.format_message ?
+		duel.slayer.format_message(player_index, message, message_data, buffer, buffer_size) : FALSE;
 }
 
 static wchar_t *duel_format_score_name(
@@ -660,6 +691,7 @@ struct game_engine *duel_engine_get(
 	duel.engine.initialize_for_new_map = duel_initialize_for_new_map;
 	duel.engine.update = duel_update;
 	duel.engine.player_killed_player = duel_player_killed_player;
+	duel.engine.format_message = duel_format_message;
 	duel.engine.starting_location_rating = duel_starting_location_rating;
 	duel.engine.format_score_name = duel_format_score_name;
 	duel.engine.format_player_score = duel_format_player_score;
