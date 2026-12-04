@@ -25,8 +25,9 @@ display-encoded) as the tool lit it:
 x the sun's cosine at the triangle's normal where the tool's shadow
 casters let the sun through (0 where they do not, or the point faces
 away); xi each other sky light's (the fills', drawn as their middle
-direction); sky the share of the hemisphere about the normal that the
-casters leave open (LT_SUN_K_SKY_RAYS cosine-distributed rays: the dome's
+direction, where every render surface lets it through: the rays
+section); sky the share of the hemisphere about the normal that every
+surface leaves open (LT_SUN_K_SKY_RAYS cosine-distributed rays: the dome's
 light and much of the bounce go with it). k is s over the tag's
 luminance x power. Each term was a correction the exports asked for (the
 fit must give the same k whatever the cosine's bound, as a right model
@@ -522,12 +523,16 @@ static long lt_sun_k_triangles(struct structure_bsp const *structure_bsp, struct
 
 /* The tool's sun shadows are cast by the structure's render surfaces of
 opaque environment shaders: not water, not a transparent shader, not an
-alpha-tested card (b30's sea, a30's tree cards), and not the collision
-BSP's, which differs from them: it seals the level with the sky's
-surfaces (no material) and leaves out what cannot be reached, as a50's
-mothership's hull, whose shadow the lightmap shows. So the rays are cast
-here against the casters' own triangles, both faces, by a bounding volume
-hierarchy of their own. */
+alpha-tested card (b30's sea, a30's tree cards: the texels under them are
+sunlit). Its fills and its sky are cast by every render surface, those
+too (b30's seabed under its sea has the sun's light but not the dome's:
+with the sea letting the dome through, b30's k moved 1.03 to 0.76 over
+the bounds; with it casting, 1.04 to 0.99). Neither is the collision
+BSP, which seals the level with the sky's surfaces (no material) and
+leaves out what cannot be reached, as a50's mothership's hull, whose
+shadow the lightmap shows. So the rays are cast here against the
+surfaces' own triangles, both faces, by a bounding volume hierarchy for
+each set. */
 
 struct lt_sun_k_caster
 {
@@ -617,8 +622,9 @@ static long lt_sun_k_build(struct lt_sun_k_casters *casters, float const *centre
 	return index;
 }
 
-/* the casters of the loaded BSP (FALSE none) */
-static int lt_sun_k_casters_make(struct structure_bsp const *structure_bsp, struct lt_sun_k_casters *casters)
+/* the loaded BSP's render surfaces as casters: the opaque ones (the sun's),
+or all (the fills' and the sky's); FALSE none */
+static int lt_sun_k_casters_make(struct structure_bsp const *structure_bsp, int opaque, struct lt_sun_k_casters *casters)
 {
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
 	long lightmap_index, index;
@@ -648,7 +654,7 @@ static int lt_sun_k_casters_make(struct structure_bsp const *structure_bsp, stru
 			if (!vertices || vertex_count <= 0 || material->compressed_vertex_data.size < vertex_count * vertex_size ||
 				material->surface_count <= 0 || material->first_surface_index < 0 ||
 				material->first_surface_index > structure_bsp->surfaces.count - material->surface_count ||
-				!lt_sun_k_shader_casts(material->shader.index))
+				(opaque && !lt_sun_k_shader_casts(material->shader.index)))
 			{
 				continue;
 			}
@@ -1070,7 +1076,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 	struct lt_sun_k_triangle *triangles = NULL;
 	struct lt_sun_k_page *pages = NULL;
 	struct lt_sun_k_point *points = NULL;
-	struct lt_sun_k_casters casters;
+	struct lt_sun_k_casters casters, surfaces;
 	struct lt_sun_k_fit fits[LT_SUN_K_BOUNDS];
 	double *cumulative = NULL, total = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0;
 	long triangle_count, page_count = 0, sample, index, lit = 0, taken = 0;
@@ -1112,7 +1118,9 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 		points = malloc(sizeof(*points) * LT_SUN_K_SAMPLES);
 	}
 	memset(&casters, 0, sizeof(casters));
-	if (cumulative && pages && points && lt_sun_k_casters_make(structure_bsp, &casters))
+	memset(&surfaces, 0, sizeof(surfaces));
+	if (cumulative && pages && points && lt_sun_k_casters_make(structure_bsp, TRUE, &casters) &&
+		lt_sun_k_casters_make(structure_bsp, FALSE, &surfaces))
 	{
 		/* (each triangle's share by its area; a horizon's plane none) */
 		for (index = 0; index < triangle_count; index++)
@@ -1198,7 +1206,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 				float const *direction = fill < 0 ? sun->direction : lights[fill_lights[fill]].direction;
 				float cosine = t->normal[0] * direction[0] + t->normal[1] * direction[1] + t->normal[2] * direction[2];
 
-				if (cosine > 0.0f && lt_sun_k_open(&casters, point, t->normal, direction))
+				if (cosine > 0.0f && lt_sun_k_open(fill < 0 ? &casters : &surfaces, point, t->normal, direction))
 					out->terms[2 + fill] = cosine;
 			}
 			/* (the sky: cosine-distributed rays about the normal, on a
@@ -1231,7 +1239,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 					direction[a] = tangent[a] * radius * (float)cos(angle) + bitangent[a] * radius * (float)sin(angle) +
 						t->normal[a] * up;
 				}
-				if (lt_sun_k_open(&casters, point, t->normal, direction))
+				if (lt_sun_k_open(&surfaces, point, t->normal, direction))
 					open += 1.0f;
 			}
 			out->terms[2 + fill_count] = open / LT_SUN_K_SKY_RAYS;
@@ -1259,6 +1267,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 	free(cumulative);
 	free(triangles);
 	lt_sun_k_casters_free(&casters);
+	lt_sun_k_casters_free(&surfaces);
 
 	for (bound = 0; bound < LT_SUN_K_BOUNDS; bound++)
 	{
