@@ -568,8 +568,10 @@ static int lt_sun_k_open(struct structure_bsp const *structure_bsp, float const 
 		along.i = reach * direction[0];
 		along.j = reach * direction[1];
 		along.k = reach * direction[2];
-		if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
-			&start, &along, NONE, &collision))
+		/* (both faces: the tool's shadows are cast by a surface seen from
+		behind too, a50's mothership's hull from beneath it) */
+		if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
+			FLAG(_collision_test_back_facing_surfaces_bit), &start, &along, NONE, &collision))
 		{
 			return TRUE;
 		}
