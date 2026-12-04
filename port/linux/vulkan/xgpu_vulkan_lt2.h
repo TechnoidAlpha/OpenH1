@@ -484,6 +484,9 @@ int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3]);
 /* the map's lights let go (its still set, its grid): where the scene lets the
 map go (xgpu_vulkan_rt.c, beside xgpu_vulkan_lt_lights_forget) */
 void xgpu_vulkan_lt2_lights_forget(void);
+/* the lane's pipelines asked for as the map loads (its objects' glows',
+lt/lt2_lights_glow.comp), and the map's glows' log said again */
+void xgpu_vulkan_lt2_lights_prepare(void);
 
 /* ---------- lane F: direct (xgpu_vulkan_lt2_direct.c, lt/lt2_direct.frag, lt/lt2_tiles.comp)
 

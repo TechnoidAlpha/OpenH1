@@ -759,9 +759,40 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 	float rank[64];
 	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
 
-	if (!input->lamps || input->lamp_count <= 0 || room <= 0)
+	if (room <= 0)
 		return 0;
-	for (index = 0; index < input->lamp_count; index++)
+	for (index = 0; input->glows && index < input->glow_count; index++)
+	{
+		const struct lt2_glow_in *glow = &input->glows[index];
+		float luminance = 0.2126f * glow->power[0] + 0.7152f * glow->power[1] + 0.0722f * glow->power[2];
+		int group;
+
+		if (!(luminance > 0.0f) || !(luminance < 1.0e6f) || !(glow->weight > 0.0f) || !(glow->area > 0.0f) ||
+			!(glow->area < 1.0e6f) || !(glow->weight < 1.0e12f))
+			continue;
+		for (k = 0; k < 3 && glow->middle[k] == glow->middle[k] && fabsf(glow->middle[k]) < 1.0e6f; k++)
+			;
+		if (k < 3)
+			continue;
+		for (group = 0; group < count && groups[group].owner != glow->owner; group++)
+			;
+		if (group == count)
+		{
+			if (count == 64)
+				continue;
+			memset(&groups[group], 0, sizeof(groups[group]));
+			groups[group].owner = glow->owner;
+			count++;
+		}
+		for (k = 0; k < 3; k++)
+		{
+			groups[group].power[k] += glow->power[k];
+			groups[group].middle[k] += glow->weight * glow->middle[k];
+		}
+		groups[group].weight += glow->weight;
+		groups[group].area += glow->area;
+	}
+	for (index = 0; input->lamps && index < input->lamp_count; index++)
 	{
 		const struct lt2_lamp_in *lamp = &input->lamps[index];
 		const float *c = lamp->corners;
@@ -946,7 +977,17 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 
 	/* (the changing lights, in their slots) */
 	count = lt2_changing(lights, input, frame);
-	count += lt2_lamps(input, frame + count, LT2_LIGHTS_MOST - count);
+	lights->lamps_taken = lt2_lamps(input, frame + count, LT2_LIGHTS_MOST - count);
+	lights->lamps_strongest = 0.0f;
+	for (index = 0; index < lights->lamps_taken; index++)
+	{
+		const float *p = frame[count + index].t[1];
+		float luminance = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+
+		if (luminance > lights->lamps_strongest)
+			lights->lamps_strongest = luminance;
+	}
+	count += lights->lamps_taken;
 	lt2_slots(lights, frame, count, gone, &gone_count);
 	for (index = 0; index < gone_count; index++)
 	{
