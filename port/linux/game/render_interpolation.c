@@ -3027,6 +3027,19 @@ boolean render_interpolation_drawn_view_position(short local_player_index, real_
 	return TRUE;
 }
 
+/* the same with the way it looked (debug.network_test_view) */
+boolean render_interpolation_drawn_view(short local_player_index, real_point3d *position, real_vector3d *forward)
+{
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS ||
+		!drawn_views_valid[local_player_index])
+	{
+		return FALSE;
+	}
+	*position = drawn_views[local_player_index].position;
+	*forward = drawn_views[local_player_index].forward;
+	return TRUE;
+}
+
 /* the views display.direct_camera takes (render_interpolation_direct) */
 enum
 {
