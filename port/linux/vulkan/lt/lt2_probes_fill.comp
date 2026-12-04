@@ -4,10 +4,16 @@
 // (xgpu_vulkan_lt2_movers.c: the camera's neighbourhood first, a few thousand a frame, until the grid is whole; then
 // only what moves into the grid or what the bake changes). A work group a probe, a ray a thread: 64 rays over the
 // sphere (a spherical Fibonacci set, turned by a rotation the probe's cell alone decides: the same rays whenever it is
-// filled, no noise between frames, no pattern shared between neighbours). A ray that meets the structure's front
-// takes the bake's whole still light there (lt2_still.glsl's lt2_still_whole_at: the suns' direct light by their
-// visibility the bake holds, no ray), times its diffuse albedo, plus its own light; one that leaves the scene, the
-// sky's (the sky map). The still lights' direct light at the probe (lane D's still lights, lt2_lights.glsl's
+// filled, no noise between frames, no pattern shared between neighbours). The rays meet the still world, as the
+// bake's do (LT2_PROBES_MASK_STILL: the structure and the objects classed still, the rocks, trees and wrecks that
+// never move; alpha-tested surfaces where their alpha passes, never a transparent one): the probes stand for the
+// still world's light, so what never moves blocks the sky and sends back its own light; what moves (vehicles,
+// bipeds, the first-person models) has its own light from the probes and is not in them. A ray that meets the
+// structure's front takes the bake's whole still light there (lt2_still.glsl's lt2_still_whole_at: the suns' direct
+// light by their visibility the bake holds, no ray), times its diffuse albedo, plus its own light; one that meets a
+// still object, the light the bake's gather takes at a surface of no texels (lt/lt2_bake.comp's
+// lt2_bake_hit_light): its albedo times the suns' direct light, one shadow ray a sun along its axis, plus its own
+// light; one that leaves the scene, the sky's (the sky map). The still lights' direct light at the probe (lane D's still lights, lt2_lights.glsl's
 // lt2_light_irradiance, a shadow ray each) is added as light from their direction. The probe's texels and its stamp: lt2_probes.glsl.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -47,13 +53,18 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 #include "lt2_lights.glsl"
 #include "lt2_still.glsl"
 #include "lt2_probes.glsl"
+#include "lt2_vis.glsl"
 
 layout(local_size_x = 64) in;
 
 #define RAYS 64
 #define PI 3.14159265358979
-// (lt/e1.frag's: the structure's instances)
-#define RT_MASK_STRUCTURE 0x01u
+// the still world (lt/lt2_bake.glsl's LT2_BAKE_MASK_STILL: xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_STRUCTURE, the
+// static placements with it, and XGPU_VULKAN_INSTANCE_STILL, the objects classed still, xgpu_vulkan_rt.c's
+// rt_instance_of)
+#define LT2_PROBES_MASK_STILL 0x41u
+// (the suns the bake leaves to the sky map, lt/lt2_bake.glsl's)
+#define LT2_PROBES_SUN_DOME_DIAMETER 3.2
 #define FAR 4000.0
 // a thread's sums: the harmonics (4 x rgb), each side's weight, weighted distance and its square (6 x 3), back faces
 #define SUM_DEPTH 12
@@ -70,15 +81,45 @@ layout(local_size_x = 64) in;
 shared float sums[SUMS][RAYS];
 shared float totals[SUMS];
 
-// nothing of the structure between o and tmax along d (an alpha-tested or see-through triangle lets it by)
+// a ray's cone: none wide where it leaves, the solid angle a ray of the probe's stands for (lt/material.glsl's)
+vec2 lt2_probes_cone()
+{
+    return vec2(0.0, cone_spread(4.0 * PI / float(RAYS)));
+}
+
+// nothing of the still world between o and tmax along d (an alpha-tested triangle lets it by where its alpha fails, a
+// transparent one always)
 bool lt2_probes_open(vec3 o, vec3 d, float tmax)
 {
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE, o, 0.0, d,
-        tmax))
+    vec2 cone = lt2_probes_cone();
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_PROBES_MASK_STILL, o, 0.0,
+        d, tmax))
     {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            lt2_vis_alpha_passes(q, d, cone))
+            rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// the suns' direct light at a still object's point p (lt/lt2_bake.glsl's lt2_bake_suns_seen, without its draw: one
+// ray a sun, along its axis, so a probe's rays are the same whenever it is filled), E / pi
+vec3 lt2_probes_suns(vec3 p, vec3 flat_n, vec3 shaded)
+{
+    vec4 seen = vec4(0.0);
+    int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_HELD);
+    vec3 origin = p + flat_n * (0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z)));
+    for (int k = 0; k < suns; k++)
+    {
+        Lt2Light sun = lt2_sun(k);
+        vec3 f = normalize(sun.axis.xyz);
+        if (!(dot(sun.colour.rgb, vec3(1.0)) > 0.0) || sun.extent.x > LT2_PROBES_SUN_DOME_DIAMETER ||
+            dot(flat_n, f) <= 0.0)
+            continue;
+        seen[k] = lt2_probes_open(origin, f, FAR) ? 1.0 : 0.0;
+    }
+    return lt2_still_sun_light(seen, flat_n, shaded);
 }
 
 // the sky map (lt/sky.glsl's sky_radiance and sky_light_on, from lt2's slot)
@@ -115,7 +156,8 @@ mat3 lt2_probes_turn(vec3 u)
     return (2.0 * outerProduct(v, v) - mat3(1.0)) * about_z;
 }
 
-// the light a ray brings back from its committed hit (the structure's), back where it met a back face
+// the light a ray brings back from its committed hit (the structure's or a still object's), back where it met the
+// structure's back face (an object's back face is lit as its front: the cards of the foliage, the open models)
 vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, out bool back, out bool baked, out vec2 record)
 {
     back = false;
@@ -129,29 +171,53 @@ vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, out bool back, out bool bake
     if (!hit_surface(c, material, st, uv, position, tbn))
         return vec3(0.0);
     vec3 n = tbn[2];
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
+    bool structure = c.custom == 0;
     if (dot(n, d) > 0.0)
     {
-        back = true;
-        return vec3(0.0);
+        if (structure)
+        {
+            back = true;
+            return vec3(0.0);
+        }
+        n = -n;
+        tbn = mat3(tbn[0], -tbn[1], n);
     }
     // (the ray's cone: the solid angle a ray of the probe's stands for, lt/material.glsl's)
     vec2 dx, dy;
-    cone_footprint(d, cone_spread(4.0 * PI / float(RAYS)) * t, position[1] - position[0], position[2] - position[0], uv,
-        dx, dy);
-    Material m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
+    cone_footprint(d, lt2_probes_cone().y * t, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    Material m;
+    if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+    {
+        vec3 si, cc;
+        instance_colours(pass.owners.z, uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), material, si, cc);
+        m = material_model(material, st, dx, dy, tbn, d, si, cc);
+    }
+    else
+        m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
     vec3 shaded = m.known && dot(m.normal, m.normal) > 0.5 ? m.normal : n;
-    uint mesh = c.sbt & (HIT_MESHES - 1u);
-    uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
-    vec3 bary = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics.x, c.barycentrics.y);
-    vec3 e;
-    // (the bake's whole still light there: its lamps, every bounce, and the suns' direct light by their baked
-    // visibility from the still world)
-    baked = lt2_still_whole_at(mesh, triangle, bary, n, shaded, e);
-    if (!baked)
-        e = vec3(0.0);
     vec3 albedo = m.known ? m.diffuse : vec3(0.3);
-    record = vec2(dot(e, vec3(0.2126, 0.7152, 0.0722)), dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
-    return albedo * e + (m.known ? m.emission : vec3(0.0));
+    vec3 glow = m.known ? max(m.emission, vec3(0.0)) : vec3(0.0);
+    uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
+    vec3 w = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics.x, c.barycentrics.y);
+    vec3 e;
+    // (the bake's whole still light there, where the bake is whole and the hit is the structure's: its lamps, every
+    // bounce, and the suns' direct light by their baked visibility from the still world)
+    baked = lt2_still_whole_at(mesh, triangle, w, n, shaded, e);
+    if (baked)
+    {
+        record = vec2(dot(e, vec3(0.2126, 0.7152, 0.0722)), dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+        return albedo * e + glow;
+    }
+    // (elsewhere, a still object's or a placement's surface, or the structure's before the bake is whole: the bake's
+    // rule at a surface of no texels, the suns' direct light; the light it would take from the still lamps and the
+    // bounce, which the bake's gather leaves out there too, is not in it)
+    vec3 p = w.x * position[0] + w.y * position[1] + w.z * position[2];
+    vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
+    flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : n;
+    if (dot(flat_n, d) > 0.0)
+        flat_n = -flat_n;
+    return albedo * lt2_probes_suns(p, flat_n, shaded) + glow;
 }
 
 void main()
@@ -177,8 +243,11 @@ void main()
     // the thread's ray
     vec3 d = lt2_probes_direction(i, turn);
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, RT_MASK_STRUCTURE, probe, 0.0, d, FAR))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LT2_PROBES_MASK_STILL, probe, 0.0, d, FAR))
     {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            lt2_vis_alpha_passes(q, d, lt2_probes_cone()))
+            rayQueryConfirmIntersectionEXT(q);
     }
     vec3 light;
     float t = FAR;
