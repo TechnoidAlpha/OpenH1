@@ -87,6 +87,8 @@ against the truth export's lights.json at the same tick.
 #include "halo_dynamic_lights.h"
 #include "lt_lights.h"
 #include "lt_lights_inputs.h"
+#include "lt_sky_fill.h"
+#include "lt_sun_k.h"
 #include "world_rt.h"
 #include "lt_light_colour.h"
 
@@ -557,6 +559,10 @@ static void lt_gather_sky(struct lt_inputs *in)
 		out->color[1] = light->color.green;
 		out->color[2] = light->color.blue;
 		out->power = light->power;
+		/* (a narrow sun at the strength the level's own bake shows it:
+		lt_sun_k.c; 1 where the bake does not tell) */
+		if (light->diameter < LT_SKY_FILL_NARROWEST && light->power > 0.0f)
+			out->power = light->power * lt_sun_bake_k(sky_index, index, out->direction, out->color, light->power);
 		out->diameter = light->diameter;
 		out->flags = (unsigned int)light->flags;
 	}
