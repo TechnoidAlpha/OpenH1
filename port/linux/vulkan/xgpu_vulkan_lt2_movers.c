@@ -66,6 +66,8 @@ static struct
 	/* HALO_LT2_MOVERS_DEBUG=1 (read once): the movers view shows the grid's
 	state at objects' pixels (lt/lt2_movers.comp); and what was said */
 	int debug_read, debug, said_live, said_fill, said_whole, said_failed;
+	/* (the fill kernel's stamp the grid was last filled with: xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned fill_stamp;
 	uint32_t fill[LT2_PROBES_FILL_MOST];
 } movers;
 
@@ -131,6 +133,19 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 		movers.sky_seen = 1;
 		if (movers.filled_skyless)
 			lt2_probes_grid_refill(&movers.grid);
+	}
+	/* (a reload's fill kernel drawn from now: every probe filled again with
+	it, as the bake's whole again does, so its fix is seen without a load) */
+	{
+		static const char *const fill[] = { "lt2_probes_fill.comp" };
+		unsigned stamp = xgpu_vulkan_lt2_kernels_stamp(fill, 1);
+
+		if (stamp != movers.fill_stamp)
+		{
+			movers.fill_stamp = stamp;
+			lt2_probes_grid_refill(&movers.grid);
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the probes' fill kernel reloaded: the grid filled again");
+		}
 	}
 	lt2_probes_grid_place(&movers.grid, frame->pass->camera[0]);
 	if (ready)

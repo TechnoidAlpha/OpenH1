@@ -164,6 +164,8 @@ unsigned xgpu_vulkan_lt_settings_generation(void);
 /* the reloads that named a folder (or the built-in kernels: ""), raised as
 each is asked: lt2's kernels made again when it changes */
 unsigned xgpu_vulkan_lt_shaders_reloads(void);
+/* the folder the kernels are read from now ("" the build's own): HALO_LT_SHADER_DIR's, or the last reload's */
+const char *xgpu_vulkan_lt_shader_folder(void);
 /* a kernel built in (the build's SPIR-V of lt/: tools/vulkan_lt_shaders.py's
 KERNELS) by its source's name, or HALO_LT_SHADER_DIR's (a reload's folder)
 <source>.spv where that file is there; VK_NULL_HANDLE none */

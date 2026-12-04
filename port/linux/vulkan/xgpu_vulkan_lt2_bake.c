@@ -279,6 +279,8 @@ static struct
 	float boxes[LT2_BAKE_BOXES][2][3];
 	int boxes_count, boxes_all;
 	int said_waiting, said_baking;
+	/* the bake's kernels' stamp it was begun with (xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned kernels_stamp;
 } bake;
 
 static uint32_t lamp_words[LT2_BAKE_LAMP_WORDS];
@@ -627,17 +629,21 @@ static uint64_t lt2_bake_inputs(void)
 
 /* ---------- the disk cache */
 
+/* the bake's own kernels */
+static const char *const lt2_bake_kernels[] = { "lt2_bake.comp", "lt2_bake_clear.comp", "lt2_bake_freeze.comp",
+	"lt2_bake_smooth.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp" };
+
 /* the bake's kernels' code into the key: each one's SPIR-V as built in, or
-HALO_LT_SHADER_DIR's file of it where one is there (a replay's reloaded
-kernels), so a bake made by other code is never read back */
+the kernels' folder's file of it where one is there (HALO_LT_SHADER_DIR's,
+or a reload's: the replay's rt_reload, debug.agent_link's), so a bake made
+by other code is never read back */
 static void lt2_bake_code(uint64_t hash[2])
 {
-	static const char *const kernels[] = { "lt2_bake.comp", "lt2_bake_clear.comp", "lt2_bake_freeze.comp",
-		"lt2_bake_smooth.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp" };
-	const char *folder = getenv("HALO_LT_SHADER_DIR");
+	const char *const *kernels = lt2_bake_kernels;
+	const char *folder = xgpu_vulkan_lt_shader_folder();
 	size_t k;
 
-	for (k = 0; k < sizeof(kernels) / sizeof(kernels[0]); k++)
+	for (k = 0; k < sizeof(lt2_bake_kernels) / sizeof(lt2_bake_kernels[0]); k++)
 	{
 		const uint32_t *words;
 		size_t count;
@@ -1530,6 +1536,24 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the sky map whole: begun again with the sky");
 		bake.state = LT2_BAKE_WAITING;
+	}
+	/* (a reload's bake kernel drawn from now (the replay's rt_reload,
+	debug.agent_link's reload): the bake begun again with it, its key with
+	the new kernels' code, so its file is the new code's, never the old
+	bake read back; a reload of other kernels leaves it) */
+	{
+		unsigned stamp = xgpu_vulkan_lt2_kernels_stamp(lt2_bake_kernels,
+			(int)(sizeof(lt2_bake_kernels) / sizeof(lt2_bake_kernels[0])));
+
+		if (stamp != bake.kernels_stamp)
+		{
+			bake.kernels_stamp = stamp;
+			if (bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING || bake.state == LT2_BAKE_WHOLE)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: a bake kernel reloaded: begun again with it");
+				bake.state = LT2_BAKE_WAITING;
+			}
+		}
 	}
 	/* (a new lattice, or other lights or sky: a whole bake begun at once,
 	the lights as they are now, its file read beside it where there is

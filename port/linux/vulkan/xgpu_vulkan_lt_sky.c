@@ -103,6 +103,8 @@ static struct
 	struct xgpu_vulkan_pipeline_description pass, radiance, copy;
 	unsigned generation;
 	int made, failed, dumped, said, light;
+	/* (the kernels' reloads its kernel was last read at: xgpu_vulkan_lt_shaders_reloads) */
+	unsigned reloads;
 	/* the stage the next frame draws (0 LOW: a snapshot), whether this
 	snapshot's stages watch SAME's texel */
 	int stage, watching;
@@ -147,8 +149,22 @@ static int sky_shaders(void)
 		sky.made = sky.failed = 0;
 		sky.generation = generation;
 	}
+	/* (a live reload (debug.agent_link's, which leaves the generation as it
+	was): its sky.frag drawn from now where its words changed, and the map
+	made again whole with it, so its fix is seen without a load) */
+	if (sky.made && sky.reloads != xgpu_vulkan_lt_shaders_reloads())
+	{
+		sky.reloads = xgpu_vulkan_lt_shaders_reloads();
+		if (xgpu_vulkan_lt_kernel("sky.frag") != sky.pass.pixel_shader)
+		{
+			sky.made = 0;
+			sky.light = -1;
+			host_logf(HOST_LOG_INFO, "vulkan: the sky map's kernel reloaded: the map made again with it");
+		}
+	}
 	if (sky.made)
 		return 1;
+	sky.reloads = xgpu_vulkan_lt_shaders_reloads();
 	if (sky.failed)
 		return 0;
 	memset(&sky.pass, 0, sizeof(sky.pass));

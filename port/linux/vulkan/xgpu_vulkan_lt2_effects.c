@@ -144,6 +144,8 @@ static struct
 		uint64_t stamp;
 		uint64_t used;
 	} tiles[EFFECTS_TILES];
+	/* (the atlas kernel's stamp its tiles were copied with: xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned atlas_stamp;
 	uint64_t frame_number;
 	/* the structures and their buffers */
 	VkDevice device;
@@ -817,6 +819,19 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 	/* (the frame kept for the visibility tests' rays drawn after it) */
 	xgpu_vulkan_lt2_visibility_keep(frame);
+	/* (a reload's atlas kernel drawn from now: every tile copied again with
+	it, found again as its texture is next used) */
+	{
+		static const char *const atlas[] = { "lt2_effects_atlas.comp" };
+		unsigned stamp = xgpu_vulkan_lt2_kernels_stamp(atlas, 1);
+
+		if (stamp != effects.atlas_stamp)
+		{
+			effects.atlas_stamp = stamp;
+			for (k = 0; k < EFFECTS_TILES; k++)
+				effects.tiles[k].stamp = 0;
+		}
+	}
 	/* (the structure, the quads and the atlas in their slots since the
 	frame's begin; here the new tiles' copies alone, each its source in the
 	slot after the atlas, then out of it) */

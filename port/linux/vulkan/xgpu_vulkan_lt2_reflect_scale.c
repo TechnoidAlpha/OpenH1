@@ -59,6 +59,9 @@ static struct
 	uint32_t serial, done;
 	/* (the kernels' generation the scales under way, and the last made, were made with) */
 	unsigned kernels, kernels_done;
+	/* (and its kernels' stamp: a live reload of one of them, which leaves the
+	generation as it was: xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned stamp, stamp_done;
 	/* the cube maps to measure: each one's image and a material that
 	reflects it */
 	struct xgpu_vulkan_image *cubes[LT2_SCALE_MATERIALS];
@@ -68,6 +71,15 @@ static struct
 
 /* the trace's (xgpu_vulkan_lt2_reflect.c): the buffer in its slot, the
 scales' work this frame */
+/* the scales' kernels' stamp (xgpu_vulkan_lt2_kernels_stamp) */
+static unsigned scale_stamp(void)
+{
+	static const char *const kernels[] = { "lt2_reflect_measure.comp", "lt2_reflect_scales.comp",
+		"lt2_reflect_cube_mean.comp", "lt2_reflect_cube_records.comp" };
+
+	return xgpu_vulkan_lt2_kernels_stamp(kernels, (int)(sizeof(kernels) / sizeof(kernels[0])));
+}
+
 void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame);
 
 static int scale_buffer(struct xgpu_vulkan_lt2_frame *frame)
@@ -247,10 +259,11 @@ void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame)
 	{
 	case SCALE_IDLE:
 		if (!xgpu_vulkan_lt2_bake_ready() || (xgpu_vulkan_lt2_bake_serial() == scale.done &&
-			xgpu_vulkan_lt_kernels_generation() == scale.kernels_done))
+			xgpu_vulkan_lt_kernels_generation() == scale.kernels_done && scale_stamp() == scale.stamp_done))
 			return;
 		scale.serial = xgpu_vulkan_lt2_bake_serial();
 		scale.kernels = xgpu_vulkan_lt_kernels_generation();
+		scale.stamp = scale_stamp();
 		groups[0] = LT2_SCALE_SAMPLES / 64u;
 		groups[1] = groups[2] = 1;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_measure.comp", groups, NULL, 0, written, 1))
@@ -296,6 +309,7 @@ void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame)
 		scale_log();
 		scale.done = scale.serial;
 		scale.kernels_done = scale.kernels;
+		scale.stamp_done = scale.stamp;
 		scale.state = SCALE_IDLE;
 		return;
 	}

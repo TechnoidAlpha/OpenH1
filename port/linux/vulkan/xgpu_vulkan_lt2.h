@@ -90,6 +90,13 @@ generation, xgpu_vulkan_lt.h's xgpu_vulkan_lt_settings_generation: the
 replay's rt_set, debug.agent_link's "set"), *seen then the current one. A
 setting read once is read again where this says so */
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen);
+/* a stamp of the named lt2 kernels (count of them): it changes when any one's
+pipeline is drawn from other words than before (a reload's: the replay's
+rt_reload, debug.agent_link's reload), never at their first making. A pass
+made once a bake or a load (the movers' probes, the bake, the reflections'
+scales) keeps the stamp it ran with and runs again when it changes, so a
+reloaded kernel's fix is seen without a map's load */
+unsigned xgpu_vulkan_lt2_kernels_stamp(const char *const *sources, int count);
 
 /* ---------- lt2's light as its readers read it (frame lane, lane B: lt/lt2_light_read.glsl)
 

@@ -136,6 +136,18 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
 }
 
+const char *xgpu_vulkan_lt_shader_folder(void)
+{
+	if (!lt_shader_folder_read)
+	{
+		const char *given = getenv("HALO_LT_SHADER_DIR");
+
+		snprintf(lt_shader_folder, sizeof(lt_shader_folder), "%s", given ? given : "");
+		lt_shader_folder_read = 1;
+	}
+	return lt_shader_folder;
+}
+
 unsigned xgpu_vulkan_lt_shaders_reloads(void)
 {
 	return __atomic_load_n(&lt_kernels_reloads, __ATOMIC_ACQUIRE);

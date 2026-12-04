@@ -9057,13 +9057,30 @@ static VkDescriptorSet occlusion_set(void)
 	lt_glass_image.imageView = lt_glass->sampled;
 	lt_sky_image = field_image;
 	lt_sky_image.imageView = lt_sky->sampled;
-	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
 	{
-		struct xgpu_vulkan_image *read = vk.lt2_read[index] && vk.lt2_read[index]->sampled ? vk.lt2_read[index] :
-			vk.rt_bounce_stand_in;
+		/* (lt2's readers' images with a nearest sampler: lt/lt2_light_read.glsl
+		only fetches them, and some are integer images (the pre-pass's inputs
+		and guides, RGBA32_UINT), which a linear sampler may not name:
+		VUID-vkCmdDraw-magFilter-04553) */
+		struct xgpu_vulkan_sampler_description point;
+		VkSampler nearest;
 
-		lt2_read_images[index] = field_image;
-		lt2_read_images[index].imageView = read->sampled;
+		memset(&point, 0, sizeof(point));
+		point.minify = point.magnify = XGPU_VULKAN_FILTER_POINT;
+		point.mip = XGPU_VULKAN_MIP_NONE;
+		point.address[0] = point.address[1] = point.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
+		point.anisotropy = 1;
+		nearest = xgpu_vulkan_sampler(&point);
+		for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+		{
+			struct xgpu_vulkan_image *read = vk.lt2_read[index] && vk.lt2_read[index]->sampled ? vk.lt2_read[index] :
+				vk.rt_bounce_stand_in;
+
+			lt2_read_images[index] = field_image;
+			lt2_read_images[index].imageView = read->sampled;
+			if (nearest)
+				lt2_read_images[index].sampler = nearest;
+		}
 	}
 	memset(writes, 0, sizeof(writes));
 	for (index = 0; index < OCCLUSION_IMAGES; index++)

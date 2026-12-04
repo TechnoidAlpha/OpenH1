@@ -57,7 +57,13 @@ static struct
 		const char *source;
 		VkShaderModule module;
 		VkPipeline pipeline;
+		/* (the module its pipeline was last made from, and the stamp its
+		change to another was given: xgpu_vulkan_lt2_kernels_stamp) */
+		VkShaderModule drawn;
+		unsigned stamp;
 	} kernels[LT2_KERNELS_MOST];
+	/* the stamps given so far (xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned stamps;
 	/* a reload's (xgpu_vulkan_lt_shaders_reloads): the reloads seen, and
 	the pipelines it let go of, each destroyed once the GPU is done with
 	the submission it was last recorded in */
@@ -348,6 +354,27 @@ static int lt2_uint(const struct xgpu_vulkan_image *image)
 
 /* ---------- kernels */
 
+/* kernel k's pipeline made from module: a stamp given where it was made
+from another before (a reload's words drawn from now) */
+static void lt2_kernel_drawn(int k, VkShaderModule module)
+{
+	if (lt2.kernels[k].drawn && lt2.kernels[k].drawn != module)
+		lt2.kernels[k].stamp = ++lt2.stamps;
+	lt2.kernels[k].drawn = module;
+}
+
+unsigned xgpu_vulkan_lt2_kernels_stamp(const char *const *sources, int count)
+{
+	unsigned most = 0;
+	int k, s;
+
+	for (s = 0; s < count; s++)
+		for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)
+			if (!strcmp(lt2.kernels[k].source, sources[s]) && lt2.kernels[k].stamp > most)
+				most = lt2.kernels[k].stamp;
+	return most;
+}
+
 static int lt2_kernel_index(const char *kernel, int make)
 {
 	int k;
@@ -393,12 +420,14 @@ static int lt2_kernel_index(const char *kernel, int make)
 			{
 				host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: built in", kernel);
 				lt2.kernels[k].module = built_in;
+				lt2_kernel_drawn(k, built_in);
 				return k;
 			}
 			host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: its pipeline not made", kernel);
 			lt2.kernels[k].pipeline = VK_NULL_HANDLE;
 			return -1;
 		}
+		lt2_kernel_drawn(k, lt2.kernels[k].module);
 	}
 	return lt2.kernels[k].pipeline ? k : -1;
 }
@@ -455,6 +484,7 @@ static void lt2_kernels_taken(void)
 		}
 		lt2.kernels[index].pipeline = lt2.making[k].pipeline;
 		lt2.kernels[index].module = lt2.making[k].module;
+		lt2_kernel_drawn(index, lt2.making[k].module);
 		made++;
 	}
 	clock_gettime(CLOCK_MONOTONIC, &now);
