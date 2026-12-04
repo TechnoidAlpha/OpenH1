@@ -320,7 +320,9 @@ tools/rig/f8-moment try build/moments/f8-<stamp> [--kernels <tree>] [--label sun
   display settings (its settings.txt), classic (ray-traced lighting off) and lt2 (`HALO_LT2=1` and the player's bake).
   Then the report's frame drawn from each recording by the replay: `build/moments/<name>/classic.png`, `lt2.png`,
   `classic_lt2.png`, with the report and `moment.json` (the rig's recordings, the frames, the build's commit). The
-  recordings stay on the rig. `--demo`, `--tick`, `--build` (default rt2/lt2), `--size` override; `--bake-from none`
+  recordings stay on the rig. `--demo`, `--tick`, `--build`, `--size` override; the build is
+  the Beta's (rt2/lt2-beta) by default, whose bake kernels are the player's, so the lt2 side reads the player's bake
+  file (its key hashes them; another build bakes anew in the seconds recorded, a picture of a bake under way); `--bake-from none`
   draws without the player's bake.
 - **try** compiles a tree's kernels here (`tools/vulkan_lt_shaders.py --spv`, the RADV forms on a RADV rig), sends
   only those whose words differ from the build's own (so the bake's key, which hashes its kernels' code, stays the
