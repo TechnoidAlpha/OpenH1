@@ -853,11 +853,14 @@ XGPU_SPIRV_BINDING_FLASHLIGHT_SHADOW, xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_SH
 pixel add: a 2D image of four halves, read by texel, a 1x1 of none where
 none is traced; xgpu_spirv.h's XGPU_SPIRV_BINDING_RT_BOUNCE) */
 #define XGPU_VULKAN_BINDING_RT_BOUNCE 10
-/* (and the light-transport pass's light table, which the one light
-model's forward receivers read: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_TABLE;
-xgpu_vulkan_lt_table_image's, or the bounced light's image as a stand-in
-where the pass is off) */
+/* (and the light table the one light model's forward receivers read:
+xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_TABLE; lt2 has none, so always the
+empty table: XGPU_VULKAN_LT_TABLE_TEXELS across, one row of
+XGPU_VULKAN_LT_KIND_CLASSIC, xgpu_spirv.h's XGPU_SPIRV_LT_TABLE_TEXELS and
+XGPU_SPIRV_LT_KIND_CLASSIC) */
 #define XGPU_VULKAN_BINDING_LT_TABLE 11
+#define XGPU_VULKAN_LT_TABLE_TEXELS 8
+#define XGPU_VULKAN_LT_KIND_CLASSIC (-1)
 /* (and the ray-traced lighting's light grid, which its transparents and
 forward receivers read: xgpu_spirv.h's XGPU_SPIRV_BINDING_LT_GRID; the
 bounced light's stand-in, a 1x1 of zeros, where there is none:

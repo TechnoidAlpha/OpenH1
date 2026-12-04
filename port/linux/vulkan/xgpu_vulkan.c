@@ -1706,6 +1706,9 @@ static struct
 	/* display.rt_bounce: the bounced light the occlusion's sets name (NULL:
 	the stand-in, a 1x1 of none: xgpu_vulkan_rt_bounce_set) */
 	struct xgpu_vulkan_image *rt_bounce, *rt_bounce_stand_in;
+	/* the forward receivers' light table (xgpu_spirv.c's lt_table_*): an
+	empty one, a table of no light, since lt2 has none */
+	struct xgpu_vulkan_image *lt_table_stand_in;
 	/* the ray-traced lighting's light grid the occlusion's sets name (NULL:
 	the bounced light's stand-in, a 1x1 of zeros: no light, nothing lit
 	live) */
@@ -8978,11 +8981,10 @@ static VkDescriptorSet occlusion_set(void)
 	struct xgpu_vulkan_image *pixels = xgpu_vulkan_world_ao_pixels_image();
 	struct xgpu_vulkan_image *shadows = vk.light_shadows ? vk.light_shadows : vk.light_shadows_stand_in;
 	struct xgpu_vulkan_image *bounce = vk.rt_bounce ? vk.rt_bounce : vk.rt_bounce_stand_in;
-	/* (the old light pass's light table's binding, which the shader
-	emitter's forward receivers still read with the ray-traced lighting on
-	(xgpu_spirv.c's lt_table_*): the bounced light's image in its place, as
-	since that pass made none) */
-	struct xgpu_vulkan_image *lt_table = bounce;
+	/* (the forward receivers' light table: the empty table, never another
+	image read as one: lt2's light, the bounced light's image here before, was
+	decoded as light rows by them) */
+	struct xgpu_vulkan_image *lt_table = vk.lt_table_stand_in;
 	struct xgpu_vulkan_image *lt_grid = vk.lt_grid && vk.lt_grid->sampled ? vk.lt_grid : vk.rt_bounce_stand_in;
 	struct xgpu_vulkan_image *lt_glass = vk.lt_glass && vk.lt_glass->sampled ? vk.lt_glass : vk.rt_bounce_stand_in;
 	struct xgpu_vulkan_image *lt_sky = vk.lt_sky && vk.lt_sky->sampled ? vk.lt_sky : vk.rt_bounce_stand_in;
@@ -8991,7 +8993,7 @@ static VkDescriptorSet occlusion_set(void)
 
 	if (!field || !field->sampled || !table || !table->sampled || !scenery || !scenery->sampled ||
 		!objects || !objects->sampled || !pixels || !pixels->sampled || !shadows || !shadows->sampled ||
-		!bounce || !bounce->sampled || !lt_grid || !lt_grid->sampled || !lt_glass || !lt_glass->sampled ||
+		!bounce || !bounce->sampled || !lt_table || !lt_table->sampled || !lt_grid || !lt_grid->sampled || !lt_glass || !lt_glass->sampled ||
 		!lt_sky || !lt_sky->sampled || !vk.occlusion_layout)
 		return VK_NULL_HANDLE;
 	/* (display.ambient_occlusion "world"'s block in this submission's ring) */
@@ -9219,6 +9221,38 @@ static int rt_bounce_stand_in_make(void)
 	if (!vk.rt_bounce_stand_in)
 		return 0;
 	xgpu_vulkan_image_upload(vk.rt_bounce_stand_in, 0, 0, 0, 0, 0, 1, 1, 1, none, 4, 4);
+	return 1;
+}
+
+/* the light table where the pass gives none (xgpu_vulkan.h's
+XGPU_VULKAN_BINDING_LT_TABLE): one row (the table's height, its rows to the
+forward receivers) of XGPU_VULKAN_LT_KIND_CLASSIC, a light the pass does not
+light. So a forward receiver reads no light of the pass's: no row past it
+(the suns', the flashlight's, the lamps' rows are past the height), and the
+block's first light, the one row, is the classic sum's as every other
+light is; its lights are the game's dynamic lights' classic sum (diffuse
+where the light grid has no light, and the highlights) and the light
+grid's (lt2's light in the air with lt2, xgpu_vulkan_lt2_lights.c) */
+static int lt_table_stand_in_make(void)
+{
+	float row[XGPU_VULKAN_LT_TABLE_TEXELS][4];
+	struct xgpu_vulkan_image_description description;
+	int texel;
+
+	memset(row, 0, sizeof(row));
+	for (texel = 0; texel < XGPU_VULKAN_LT_TABLE_TEXELS; texel++)
+		row[texel][3] = (float)XGPU_VULKAN_LT_KIND_CLASSIC;
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA32F;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED;
+	description.width = XGPU_VULKAN_LT_TABLE_TEXELS;
+	description.height = description.depth_or_layers = description.levels = 1;
+	vk.lt_table_stand_in = xgpu_vulkan_image_create(&description);
+	if (!vk.lt_table_stand_in)
+		return 0;
+	xgpu_vulkan_image_upload(vk.lt_table_stand_in, 0, 0, 0, 0, 0, XGPU_VULKAN_LT_TABLE_TEXELS, 1, 1, row,
+		sizeof(row), sizeof(row));
 	return 1;
 }
 
@@ -15338,6 +15372,9 @@ static int stand_ins_make(void)
 		return 0;
 	/* (display.rt_bounce's none) */
 	if (!rt_bounce_stand_in_make())
+		return 0;
+	/* (the light-transport pass's table's none) */
+	if (!lt_table_stand_in_make())
 		return 0;
 	(void)sampler;
 	return 1;
