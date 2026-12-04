@@ -155,6 +155,10 @@ def main() -> int:
                         help="instead write each kernel's SPIR-V as FOLDER/<its name>.spv, the files a reload reads "
                              "(HALO_LT_SHADER_DIR, the replay's rt_reload, debug.agent_link's reload: the plain "
                              "forms, not the RADV ones, which read the same names)")
+    parser.add_argument("--radv", action="store_true",
+                        help="with --spv: lt2's kernels in their RADV forms (LT_RQ_PROCEED_FIRST) under the plain "
+                             "names, for a reload on a RADV device (its build takes the RADV forms; the plain ones' "
+                             "ray queries crash its pipeline compilers)")
     parser.add_argument("--missing", action="store_true",
                         help="(the build's rule when configure.py had no glslangValidator) say so and fail")
     args = parser.parse_args()
@@ -174,7 +178,7 @@ def main() -> int:
         return 1
     if args.spv:
         args.spv.mkdir(parents=True, exist_ok=True)
-        kernels = KERNELS + LT2_KERNELS
+        kernels = KERNELS + (LT2_RADV_KERNELS if args.radv else LT2_KERNELS)
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
                 made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), kernels))
