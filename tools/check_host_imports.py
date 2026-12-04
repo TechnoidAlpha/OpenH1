@@ -67,6 +67,7 @@ IMPORT_LISTS = [
     Path("port/linux/host/vr_imports.list"),
     Path("port/linux/vulkan/host_imports.list"),
     Path("port/windows/host/host_imports.list"),
+    Path("port/linux/host/jolt_imports.list"),
 ]
 LISTED_DECLARATIONS = [
     Path("port/android/guest/runtime/guest_host.h"),
@@ -75,6 +76,7 @@ LISTED_DECLARATIONS = [
     Path("port/linux/src/xgpu.h"),
     Path("port/linux/vulkan/guest_vulkan.c"),
     Path("port/windows/host/guest_windows.c"),
+    Path("port/linux/src/jolt_host.h"),
 ]
 # where else the guest declares host functions (their declarations must agree)
 DECLARATION_FOLDERS = [

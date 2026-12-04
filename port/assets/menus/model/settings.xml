@@ -1821,6 +1821,11 @@
 			<choice shown="CLASSIC" value="false"/>
 			<choice shown="ENHANCED" value="true"/>
 		</row>
+		<row key="ragdolls" kind="choice" setting="display.ragdolls" label="RAGDOLLS" crumb="ONLINE › GAMEPLAY" when="computer">
+			<help>A character killed plays its death animation, then falls limp and comes to rest where it lands, thrown by the blow that killed it. Off: the death animation alone, as on the Xbox. Only the picture: the game plays the same.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>

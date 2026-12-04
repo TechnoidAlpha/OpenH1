@@ -171,6 +171,50 @@ def astc_encoder_sources() -> List[Path]:
     return sorted(source for source in ASTC_ENCODER_DIR.glob("astcenc_*.cpp"))
 
 
+# the ragdolls' physics (display.ragdolls: port/linux/game/ragdolls.c in the
+# guest), in the desktop hosts (Linux, Windows, macOS; not Android): Jolt
+# Physics (port/third_party/jolt, MIT, C++17) and its C face
+# (port/linux/host/physics_jolt.cpp), which the guest reaches through
+# port/linux/host/jolt_imports.list (host_jolt.c). Every unit Jolt's own build
+# lists (Jolt/Jolt.cmake), with its defaults: no debug renderer, profiler,
+# object streams or asserts, and one thread (JobSystemSingleThreaded, the C
+# face's); not its thread pool or state recorder, which nothing uses. The
+# guest is built with HALO_JOLT (JOLT_GUEST_DEFINES), which turns the
+# ragdolls on (HALO_PORT_RAGDOLLS, halo_linux_prefix.h). Only the picture:
+# nothing Jolt computes reaches the game's state, so its maths (the host's)
+# never reaches the simulation
+JOLT_DIR = Path("port/third_party/jolt")
+JOLT_LEFT_OUT = ("Core/JobSystemThreadPool.cpp", "Physics/StateRecorderImpl.cpp")
+JOLT_HOST_SOURCES = [Path("port/linux/host/host_jolt.c")]
+JOLT_IMPORTS = Path("port/linux/host/jolt_imports.list")
+JOLT_PROTOTYPES = Path("port/linux/src/jolt_host.h")
+JOLT_GUEST_DEFINES = ["-DHALO_JOLT=1"]
+# (C++17, no exceptions or run-time types, as Jolt builds; no fused
+# multiply-adds, as the rest)
+JOLT_CXX_FLAGS = ["-std=c++17", "-O2", "-fno-rtti", "-fno-exceptions", "-ffp-contract=off", "-fno-strict-aliasing",
+                  "-DNDEBUG", f"-I{JOLT_DIR}", "-w"]
+
+
+def jolt_sources() -> List[Path]:
+    """Jolt's units as its own build lists them (Jolt/Jolt.cmake's
+    JOLT_PHYSICS_SRC_FILES), and the C face"""
+    text = (JOLT_DIR / "Jolt" / "Jolt.cmake").read_text(encoding="utf-8")
+    block = text[text.index("set(JOLT_PHYSICS_SRC_FILES"):]
+    block = block[:block.index("\n)")]
+    units = [line.strip().replace("${JOLT_PHYSICS_ROOT}/", "") for line in block.splitlines()
+             if line.strip().endswith(".cpp")]
+    return ([JOLT_DIR / "Jolt" / unit for unit in units if unit not in JOLT_LEFT_OUT]
+            + [Path("port/linux/host/physics_jolt.cpp")])
+
+
+def jolt_object_name(source: Path) -> str:
+    """a Jolt unit's object's name, unique (Jolt has units of one name in
+    several folders)"""
+    if JOLT_DIR in source.parents:
+        return "jolt_" + "_".join(source.relative_to(JOLT_DIR / "Jolt").with_suffix("").parts) + ".o"
+    return source.name + ".o"
+
+
 def build_repository() -> str:
     """the GitHub repository a build is made from, owner/name, which a client
     tells the servers it joins (network_distributed.c): CI's
