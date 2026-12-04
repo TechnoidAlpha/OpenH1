@@ -100,6 +100,11 @@ void host_jolt_move(int body, const float *position, const float *rotation, floa
 	physics_jolt_move(body, position, rotation, dt);
 }
 
+void host_jolt_place(int body, const float *position, const float *rotation)
+{
+	physics_jolt_place(body, position, rotation);
+}
+
 void host_jolt_optimize(void)
 {
 	physics_jolt_optimize();

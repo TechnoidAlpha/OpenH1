@@ -63,9 +63,13 @@ first (the one the game picks for the blow's direction and the part hit, as
 ever) and goes limp partway through it. unit_died (not a feigned one) names
 the body, and each tick after that its animation is watched for the moment
 the ragdoll takes over:
-- a body that a blow (an explosion, a melee blow, a vehicle's hit or a shot
-  that pushes harder than 4 m/s) throws into the air, or that dies in the
-  air, flies on the game's own path playing the game's airborne death
+- a body a vehicle hits goes limp the tick of the hit, moving as the game
+  threw it, and the vehicle's hull in the world, moved each tick from
+  where the vehicle was to where it is (at its own velocity, so it pushes
+  what it meets), strikes it: it rolls up the hood and over, or off the
+  side, and the vehicle drives on through;
+- a body that a blow (an explosion, a melee blow, or a shot that pushes
+  harder than 4 m/s) throws into the air, or that dies in the air, flies on the game's own path playing the game's airborne death
   ("airborne-dead"), and the ragdoll takes over as it meets the ground or a
   wall (any joint of it about to pass into the level the next tick), or
   when the game lands it (in place of "landing-dead");
@@ -115,7 +119,9 @@ headshot|backshot|punch|kill [count] [range] [name]" (a grenade's blast
 beside, a rifle bullet - at the chest, the head, or from behind -, a melee
 blow or a plain kill of the nearest living characters, those whose tag's
 name holds name, or other players' with "players"), "ragdolls ram [count]
-[range] [name]" (a Warthog driven into them), "ragdolls spawn [count]
+[range] [name]" (a Warthog, empty, sent into them), "ragdolls drive" (a
+Warthog where the player stands, the player driving it: debug.test_input's
+move drives it into those "ragdolls spawn" stood), "ragdolls spawn [count]
 [distance]" (characters of the player's own kind stood in front of it),
 "ragdolls cam <distance> <yaw> <pitch>" (the debug camera looking at the
 last body to die), "ragdolls shot" (a screenshot).
@@ -336,6 +342,14 @@ as the animation had it when the ragdoll takes over */
 (world units: 0.6 m; one further off, stopped by a wall, is left alone) */
 #define RAGDOLL_DRIVE_WEIGHT 0.5f
 #define RAGDOLL_DRIVE_REACH 0.2f
+/* a vehicle's hit: the share of the body's height, from its lowest part,
+that the bumper meets (the legs) */
+#define RAGDOLL_STRUCK_SHARE 0.4f
+/* a vehicle's hull, as the ragdolls meet it, cut back above its bumper (that
+share of its height from its lowest point) to a ramp, that many metres back
+for each metre up (1.7: 30 degrees; ragdoll_vehicle_ramp) */
+#define RAGDOLL_STRUCK_BUMPER 0.35f
+#define RAGDOLL_STRUCK_RAMP 1.7f
 /* a ragdoll this far from its body's root node is let go (world units:
 150 m; only a body put elsewhere) */
 #define RAGDOLL_TETHER 50.0f
@@ -458,6 +472,8 @@ struct ragdoll
 	real_point3d body;
 	/* the tick it started on (ragdoll_ticks) */
 	unsigned long started_tick;
+	/* started by a vehicle's hit (debug.ragdolls 2: its first three seconds traced) */
+	boolean struck;
 	/* the cluster its middle is in (NONE: none): the render finds it there */
 	short drawn_cluster;
 	/* the frame it was last drawn in (ragdoll_frames) */
@@ -627,6 +643,9 @@ static struct
 		long object_index;
 		int body;
 		boolean seen;
+		/* the tick its hull was last put or moved where the game had the
+		vehicle (a move from there the next tick is its real motion) */
+		unsigned long at_tick;
 	} vehicles[RAGDOLL_WORLD_VEHICLES];
 	struct
 	{
@@ -2083,6 +2102,7 @@ static int ragdoll_object_points(long object_index, float *points, int most)
 	real_vector3d left;
 	short node_index, bsp_index;
 	int count = 0;
+	long total = 0, step;
 
 	if (!object)
 		return 0;
@@ -2091,6 +2111,19 @@ static int ragdoll_object_points(long object_index, float *points, int most)
 		return 0;
 	model = collision_model_definition_get(definition->object.collision_model.index);
 	ragdoll_cross(&object->object.up, &object->object.forward, &left);
+	/* (every node's vertices sampled alike, one in step: the first nodes do
+	not take all most and leave the last ones none - a Warthog's right front
+	tyre) */
+	for (node_index = 0; node_index < model->nodes.count; node_index++)
+	{
+		struct collision_node const *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, node_index, struct collision_node);
+
+		if (!object_has_node(object_index, node_index))
+			continue;
+		for (bsp_index = 0; bsp_index < node->bsps.count; bsp_index++)
+			total += TAG_BLOCK_GET_ELEMENT(&node->bsps, bsp_index, struct collision_bsp)->vertices.count;
+	}
+	step = MAX(1, (total + most - 1) / MAX(1, most));
 	for (node_index = 0; node_index < model->nodes.count; node_index++)
 	{
 		struct collision_node const *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, node_index, struct collision_node);
@@ -2102,7 +2135,7 @@ static int ragdoll_object_points(long object_index, float *points, int most)
 		for (bsp_index = 0; bsp_index < node->bsps.count; bsp_index++)
 		{
 			struct collision_bsp const *bsp = TAG_BLOCK_GET_ELEMENT(&node->bsps, bsp_index, struct collision_bsp);
-			long vertex_index, step = MAX(1, bsp->vertices.count / MAX(1, most / 2));
+			long vertex_index;
 
 			for (vertex_index = 0; vertex_index < bsp->vertices.count && count < most; vertex_index += step)
 			{
@@ -2123,9 +2156,50 @@ static int ragdoll_object_points(long object_index, float *points, int most)
 	return count;
 }
 
-/* the vehicles where the game has them (a hull each, not moved by a body) */
+/* a vehicle's hull as the ragdolls meet it (points in its frame, metres):
+its front above the bumper cut back to a ramp. The vehicle's own shape
+meets a body where its nose reaches furthest, a Warthog's at a body's
+middle, with the face below it sloping back to the wheels, and knocks it
+down and under; a ramp from the bumper's front edge (RAGDOLL_STRUCK_BUMPER
+of the vehicle's height from its lowest point), RAGDOLL_STRUCK_RAMP metres
+back for each metre up, sweeps a body's legs and carries it up the hood,
+over or off the side, as a car's front does. Each point above the bumper
+further forward than the ramp is put back onto it */
+static void ragdoll_vehicle_ramp(
+	float *points,
+	int count)
+{
+	float low = 1e9f, high = -1e9f, bumper, front = -1e9f;
+	int point;
+
+	for (point = 0; point < count; point++)
+	{
+		low = MIN(low, points[3 * point + 2]);
+		high = MAX(high, points[3 * point + 2]);
+	}
+	bumper = low + RAGDOLL_STRUCK_BUMPER * (high - low);
+	for (point = 0; point < count; point++)
+	{
+		if (points[3 * point + 2] <= bumper)
+			front = MAX(front, points[3 * point + 0]);
+	}
+	for (point = 0; point < count; point++)
+	{
+		float up = points[3 * point + 2] - bumper;
+		float most = front - up * RAGDOLL_STRUCK_RAMP;
+
+		if (up > 0.f && points[3 * point + 0] > most)
+			points[3 * point + 0] = most;
+	}
+}
+
+/* the vehicles where the game has them (a hull each, not moved by a body),
+kept up every tick the world is: a step's tick (stepping) moves each from
+where it was the tick before to where it is now at the velocity that takes
+it there, so a hull that strikes a body pushes it as the vehicle moved (a
+body run over rolls up the hood); a tick with no step puts it there, still */
 static void ragdoll_world_vehicles(
-	void)
+	boolean stepping)
 {
 	static float points[3 * RAGDOLL_WORLD_HULL_POINTS];
 	struct object_iterator iterator;
@@ -2160,6 +2234,7 @@ static void ragdoll_world_vehicles(
 			count = ragdoll_object_points(iterator.index, points, RAGDOLL_WORLD_HULL_POINTS);
 			if (count < 4)
 				continue;
+			ragdoll_vehicle_ramp(points, count);
 			slot = free_slot;
 			ragdoll_world.vehicles[slot].object_index = iterator.index;
 			ragdoll_world.vehicles[slot].body = physics_jolt_add_moving_hull(points, count, 0.05f, position, rotation);
@@ -2167,8 +2242,14 @@ static void ragdoll_world_vehicles(
 		else
 		{
 			physics_jolt_set_enabled(ragdoll_world.vehicles[slot].body, TRUE);
-			physics_jolt_move(ragdoll_world.vehicles[slot].body, position, rotation, 1.f / TICKS_PER_SECOND);
+			/* (moved from the tick before; one out of the world, or not kept
+			up, put there) */
+			if (stepping && ragdoll_world.vehicles[slot].at_tick == ragdoll_ticks - 1)
+				physics_jolt_move(ragdoll_world.vehicles[slot].body, position, rotation, 1.f / TICKS_PER_SECOND);
+			else
+				physics_jolt_place(ragdoll_world.vehicles[slot].body, position, rotation);
 		}
+		ragdoll_world.vehicles[slot].at_tick = ragdoll_ticks;
 		ragdoll_world.vehicles[slot].seen = TRUE;
 	}
 	/* (gone, or ridden by another: out of the world) */
@@ -2286,7 +2367,7 @@ static boolean ragdoll_world_ready(
 	ragdoll_world.built = TRUE;
 	ragdoll_world.generation = ragdoll_generation;
 	ragdoll_level_mesh();
-	ragdoll_world_vehicles();
+	ragdoll_world_vehicles(FALSE);
 	ragdoll_world_machines();
 	physics_jolt_optimize();
 	{
@@ -2299,6 +2380,14 @@ static boolean ragdoll_world_ready(
 			(double)stats.bytes_now / 1048576.0);
 	}
 	return TRUE;
+}
+
+/* whether this game state's world is there, its vehicles kept up each tick
+(ragdoll_world_vehicles) */
+static boolean ragdoll_world_kept_up(
+	void)
+{
+	return ragdoll_world.built && ragdoll_world.generation == ragdoll_generation && physics_jolt_exists();
 }
 
 /* a tick with a ragdoll awake, before the step: what moves in the world
@@ -2316,7 +2405,7 @@ static void ragdoll_world_update(
 			ragdoll_world.panes[index] = NONE;
 		}
 	}
-	ragdoll_world_vehicles();
+	ragdoll_world_vehicles(TRUE);
 	ragdoll_world_machines();
 }
 
@@ -2795,6 +2884,31 @@ to that; or, from a death animation that played a tick at least (from),
 from its pose the tick before, each part moving and turning as the
 animation moved it, so that this tick's step lands it on the pose the game
 has now */
+/* the vehicle a body that a vehicle's hit killed was struck by: the
+nearest whose bounding sphere reaches it (NULL: none) */
+static struct object_datum const *ragdoll_hit_vehicle(
+	struct object_datum const *object)
+{
+	struct object_iterator iterator;
+	struct object_datum *vehicle;
+	struct object_datum const *nearest = NULL;
+	real nearest_distance = REAL_MAX;
+
+	object_iterator_new(&iterator, _object_mask_vehicle, 0);
+	while ((vehicle = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		real distance = ragdoll_distance(&vehicle->object.bounding_sphere_center, &object->object.bounding_sphere_center);
+
+		if (distance < vehicle->object.bounding_sphere_radius + object->object.bounding_sphere_radius + 0.5f &&
+			distance < nearest_distance)
+		{
+			nearest_distance = distance;
+			nearest = vehicle;
+		}
+	}
+	return nearest;
+}
+
 static boolean ragdoll_start(
 	long object_index,
 	struct object_datum *object,
@@ -2814,6 +2928,10 @@ static boolean ragdoll_start(
 	real_vector3d velocity = object->object.translational_velocity;
 	unsigned int started = ragdoll_now();
 	boolean made;
+	/* (a vehicle's hit: the vehicle that struck it) */
+	struct object_datum const *struck_by = from && from->handoff == _ragdoll_handoff_vehicle ?
+		ragdoll_hit_vehicle(object) : NULL;
+	real struck_low = REAL_MAX, struck_high = -REAL_MAX;
 
 	if (!VALID_INDEX(absolute_index, MAXIMUM_OBJECTS_PER_MAP) || ragdoll_of_object(object_index) || !ragdoll_world_ready())
 		return FALSE;
@@ -2823,8 +2941,10 @@ static boolean ragdoll_start(
 	ragdoll = &ragdolls[slot];
 	rig = &ragdoll_rigs[slot];
 	/* (one that took over from the death animation: the blow that killed
-	it was long before, and its throw is in the animation) */
-	if (from && RAGDOLL_HANDOFF_ANIMATED(from->handoff))
+	it was long before, and its throw is in the animation; a vehicle's hit:
+	the body moving as the game threw it, the vehicle's hull, moving as the
+	vehicle moves, the rest of the blow) */
+	if (from && (RAGDOLL_HANDOFF_ANIMATED(from->handoff) || from->handoff == _ragdoll_handoff_vehicle))
 		note = NULL;
 	/* (a body whose root its pose leaves in solid structure - a grunt dead
 	against a wall - is none) */
@@ -2865,6 +2985,12 @@ static boolean ragdoll_start(
 				velocity.k = from->motion.k * RAGDOLL_ANIMATED_SPEED / speed;
 			}
 		}
+		/* (the body's height as it is struck) */
+		for (index = 0; index < ragdoll->particle_count; index++)
+		{
+			struck_low = MIN(struck_low, ragdoll->particles[index].position.z);
+			struck_high = MAX(struck_high, ragdoll->particles[index].position.z);
+		}
 		for (index = 0; index < ragdoll->particle_count; index++)
 		{
 			struct ragdoll_particle *particle = &ragdoll->particles[index];
@@ -2888,6 +3014,26 @@ static boolean ragdoll_start(
 					moved.k *= scale;
 				}
 				ragdoll_spin(&from->previous[node_index], &live[node_index], ragdoll->spin[index]);
+			}
+			/* (a vehicle's hit: not the game's throw, which flings the body
+			ahead faster than the vehicle, clear of its hull. The parts the
+			bumper meets - the body's lowest RAGDOLL_STRUCK_SHARE, its legs -
+			move as the vehicle moves where they are, the rest stays where it
+			was: the legs swept from under the body, which turns over onto
+			the vehicle's ramp (ragdoll_vehicle_ramp), up it and over) */
+			if (struck_by)
+			{
+				real_vector3d arm, turn;
+
+				moved = *global_zero_vector3d;
+				if (particle->position.z < struck_low + RAGDOLL_STRUCK_SHARE * (struck_high - struck_low))
+				{
+					ragdoll_between(&struck_by->object.position, &particle->position, &arm);
+					ragdoll_cross(&struck_by->object.angular_velocity, &arm, &turn);
+					moved.i = struck_by->object.translational_velocity.i + turn.i;
+					moved.j = struck_by->object.translational_velocity.j + turn.j;
+					moved.k = struck_by->object.translational_velocity.k + turn.k;
+				}
 			}
 			particle->previous.x = particle->position.x - moved.i / RAGDOLL_SUBSTEPS;
 			particle->previous.y = particle->position.y - moved.j / RAGDOLL_SUBSTEPS;
@@ -2915,6 +3061,7 @@ static boolean ragdoll_start(
 	ragdoll->started = ragdoll->woken = ++ragdoll_sequence;
 	ragdoll->body = object->object.position;
 	ragdoll->started_tick = ragdoll_ticks;
+	ragdoll->struck = from && from->handoff == _ragdoll_handoff_vehicle;
 	ragdoll->drawn_frame = ragdoll_frames;
 	ragdoll_pose_make(ragdoll);
 	ragdoll_slot_by_object[absolute_index] = (unsigned char)(slot + 1);
@@ -2925,7 +3072,8 @@ static boolean ragdoll_start(
 		platform_log("ragdolls: %08lx (%s) started in slot %d: %d bodies; %s %.3f wu/tick; %s%s",
 			(unsigned long)object_index, ragdoll_object_name(object_index), (int)slot, (int)ragdoll->particle_count,
 			note ? (note->vehicle ? "a vehicle's hit" : note->explosion ? "an explosion" : note->melee ? "a melee blow" :
-			"a blow") : "no blow", note ? (double)note->speed : 0.0, !animated ? "from its pose now" :
+			"a blow") : from && from->handoff == _ragdoll_handoff_vehicle ? "a vehicle's hull" : "no blow",
+			note ? (double)note->speed : 0.0, !animated ? "from its pose now" :
 			same_animation ? "from its death animation's last tick, moving as it moved" :
 			"from its pose the tick before, moving as it last moved",
 			ragdoll->drive_ticks ? ", pulled toward the animation" : "");
@@ -2983,6 +3131,38 @@ static boolean ragdoll_step(
 		return FALSE;
 	}
 	ragdoll_pose_make(ragdoll);
+	/* (debug.ragdolls 2: a vehicle's hit's first three seconds, the body
+	against the nearest vehicle) */
+	if (ragdoll->struck && ragdoll->age < 3 * TICKS_PER_SECOND && ragdolls_debug() >= 2)
+	{
+		struct object_iterator vehicles;
+		struct object_datum *vehicle, *nearest = NULL;
+		real low = REAL_MAX, high = -REAL_MAX, nearest_distance = REAL_MAX;
+
+		for (index = 0; index < ragdoll->particle_count; index++)
+		{
+			low = MIN(low, ragdoll->particles[index].position.z);
+			high = MAX(high, ragdoll->particles[index].position.z);
+		}
+		object_iterator_new(&vehicles, _object_mask_vehicle, 0);
+		while ((vehicle = (struct object_datum *)object_iterator_next(&vehicles)) != NULL)
+		{
+			real distance = ragdoll_distance(&vehicle->object.position, &ragdoll->particles[0].position);
+
+			if (distance < nearest_distance)
+			{
+				nearest_distance = distance;
+				nearest = vehicle;
+			}
+		}
+		platform_log("ragdolls: %08lx struck, tick %d: root %.2f %.2f %.2f, parts %.2f to %.2f high, moved %.3f; "
+			"vehicle %.2f %.2f %.2f moving %.3f", (unsigned long)ragdoll->object_index, (int)ragdoll->age,
+			(double)ragdoll->particles[0].position.x, (double)ragdoll->particles[0].position.y,
+			(double)ragdoll->particles[0].position.z, (double)low, (double)high, (double)most,
+			nearest ? (double)nearest->object.position.x : 0.0, nearest ? (double)nearest->object.position.y : 0.0,
+			nearest ? (double)nearest->object.position.z : 0.0,
+			nearest ? (double)ragdoll_length(&nearest->object.translational_velocity) : 0.0);
+	}
 	ragdoll->body = object->object.position;
 	ragdoll->age++;
 	ragdoll->awake_ticks++;
@@ -3286,6 +3466,12 @@ static void ragdoll_watch(
 
 	if (node_count < 1 || node_count > RAGDOLL_MAXIMUM_NODES)
 		handoff = _ragdoll_handoff_no_animation;
+	/* (a vehicle's hit: limp the tick of the hit, the vehicle's hull in the
+	world moving as the vehicle moves, so the body is struck by it - over
+	the hood, or off the side - rather than flown clear of it on the game's
+	path first) */
+	else if (blow == _ragdoll_handoff_vehicle && !pending->flying && object->object.parent_object_index == NONE)
+		handoff = _ragdoll_handoff_vehicle;
 	else if (pending->flying)
 		handoff = ragdoll_flight(pending, object, live, node_count);
 	/* (a big blow, or a death in the air: flying, its airborne death
@@ -3621,11 +3807,15 @@ void ragdolls_tick(
 		ragdoll_world_ready();
 	if (ragdolls_out_of_memory())
 		return;
-	/* (nothing to do) */
+	/* (nothing to do but keep the vehicles where the game has them) */
 	for (slot = 0; slot < RAGDOLL_SLOTS && ragdolls[slot].state == _ragdoll_free; slot++)
 		;
 	if (slot == RAGDOLL_SLOTS && !ragdoll_pending_count)
+	{
+		if (ragdoll_world_kept_up())
+			ragdoll_world_vehicles(FALSE);
 		return;
+	}
 	started = ragdoll_now();
 
 	/* (the bodies that died, in the order they died: each started once on
@@ -3724,6 +3914,8 @@ void ragdolls_tick(
 		physics_jolt_step(1.f / TICKS_PER_SECOND, 2);
 		step_ms = ragdoll_ms_since(stepped);
 	}
+	else if (ragdoll_world_kept_up())
+		ragdoll_world_vehicles(FALSE);
 
 	/* (a ragdoll asleep that something moving struck is woken by Jolt: kept
 	awake only with room among the awake) */
@@ -4134,6 +4326,52 @@ static void ragdoll_test_ram(
 		ragdoll_object_name(target_index), (unsigned long)made);
 }
 
+/* (the tests) a Warthog where the player stands, facing its way, and the
+player in its driver's seat: debug.test_input's move then drives it into
+what "ragdolls spawn" stood in front (a vehicle's hit as one comes in play,
+driven, not coasting: an empty vehicle on its wheels brakes) */
+static void ragdoll_test_drive(
+	void)
+{
+	long player_index = local_player_get_player_index(0);
+	struct player_datum *player = player_index != NONE ? player_get(player_index) : NULL;
+	struct object_datum *unit = player && player->unit_index != NONE ? object_try_and_get(player->unit_index) : NULL;
+	struct object_placement_data data;
+	struct tag_iterator tags;
+	long tag_index, vehicle = NONE, made;
+	struct object_datum *driven;
+
+	tag_iterator_new(&tags, VEHICLE_DEFINITION_TAG);
+	while ((tag_index = tag_iterator_next(&tags)) != NONE)
+	{
+		if (strstr(tag_get_name(tag_index), "warthog") && !strstr(tag_get_name(tag_index), "rocket"))
+		{
+			vehicle = tag_index;
+			break;
+		}
+	}
+	if (!unit || vehicle == NONE)
+	{
+		platform_log("ragdolls test: no player or no Warthog to drive");
+		return;
+	}
+	object_placement_data_new(&data, vehicle, NONE);
+	data.position = unit->object.position;
+	data.position.z += 0.3f;
+	data.forward = unit->object.forward;
+	data.forward.k = 0.f;
+	if (ragdoll_normalize(&data.forward) < 1e-5f)
+		data.forward = *global_forward3d;
+	data.up = *global_up3d;
+	made = object_new(&data);
+	if (made == NONE)
+		return;
+	unit_scripting_enter_vehicle(player->unit_index, made, "W-driver");
+	driven = object_try_and_get(player->unit_index);
+	platform_log("ragdolls test: %s %08lx, the player %s", tag_get_name(vehicle), (unsigned long)made,
+		driven && driven->object.parent_object_index == made ? "driving it" : "not in it");
+}
+
 /* (the tests) count characters of the player's own kind stood in a row, 3 m apart,
 distance world units in front of the player, facing it */
 static void ragdoll_test_spawn(
@@ -4360,6 +4598,11 @@ boolean ragdolls_command(
 	if (!strcmp(word, "spawn"))
 	{
 		ragdoll_test_spawn((short)a, b);
+		return TRUE;
+	}
+	if (!strcmp(word, "drive"))
+	{
+		ragdoll_test_drive();
 		return TRUE;
 	}
 	if (!strcmp(word, "cam"))

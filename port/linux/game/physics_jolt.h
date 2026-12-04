@@ -76,8 +76,14 @@ int physics_jolt_add_moving_hull(float const *points, int point_count, float con
 void physics_jolt_remove_body(int body);
 /* a moving body in the world or out of it (a vehicle ridden or gone) */
 void physics_jolt_set_enabled(int body, int enabled);
-/* a moving body to where the game has it now, in dt seconds */
+/* a moving body to where the game has it now, in dt seconds: moved there
+over the next step at the velocity that takes it there, pushing what it
+meets */
 void physics_jolt_move(int body, float const position[3], float const rotation[4], float dt);
+/* a moving body put where the game has it now, still (no step between: its
+pose kept up while no ragdoll is awake, so the next step's move starts from
+the tick before, not from wherever it was last) */
+void physics_jolt_place(int body, float const position[3], float const rotation[4]);
 /* (after the level and its first moving bodies are in) */
 void physics_jolt_optimize(void);
 

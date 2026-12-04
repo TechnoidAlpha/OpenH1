@@ -14,6 +14,7 @@ host_jolt_add_moving_hull
 host_jolt_remove_body
 host_jolt_set_enabled
 host_jolt_move
+host_jolt_place
 host_jolt_optimize
 host_jolt_step
 host_jolt_get_stats

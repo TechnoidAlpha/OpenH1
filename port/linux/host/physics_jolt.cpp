@@ -279,6 +279,8 @@ public:
 /* (a part against the level: its own friction with the level's, the square
 root of the product, and no bounce) */
 const float LEVEL_FRICTION = 0.6f;
+/* a vehicle's hull's own friction (physics_jolt_add_moving_hull) */
+const float VEHICLE_HULL_FRICTION = 0.05f;
 
 class contacts final : public ContactListener
 {
@@ -721,7 +723,16 @@ int physics_jolt_add_moving_hull(float const *points, int point_count, float con
 		trace("hull: %s", shape.GetError().c_str());
 		return -1;
 	}
-	return add_moving(shape.Get(), position, rotation);
+	int body = add_moving(shape.Get(), position, rotation);
+	/* (a vehicle's hull slippery: a body thrown onto it slides off the back
+	or the side as the vehicle drives on and turns, not carried along as
+	if stuck to it; Jolt's combined friction is the square root of the
+	product of the two bodies') */
+	if (body >= 0)
+	{
+		the_world->system.GetBodyInterfaceNoLock().SetFriction(body_id(body), VEHICLE_HULL_FRICTION);
+	}
+	return body;
 }
 
 void physics_jolt_remove_body(int body)
@@ -769,6 +780,25 @@ void physics_jolt_move(int body, float const position[3], float const rotation[4
 		return;
 	}
 	bodies.MoveKinematic(id, to, turn, dt);
+}
+
+void physics_jolt_place(int body, float const position[3], float const rotation[4])
+{
+	BodyID id = body_id(body);
+	if (id.IsInvalid() || !the_world->added[body])
+		return;
+	BodyInterface &bodies = the_world->system.GetBodyInterfaceNoLock();
+	RVec3 to(vec(position)), at;
+	Quat turn = quat(rotation), was;
+
+	/* (still: no velocity left from a move, which the next step would carry
+	on with) */
+	if (bodies.IsActive(id))
+		bodies.SetLinearAndAngularVelocity(id, Vec3::sZero(), Vec3::sZero());
+	bodies.GetPositionAndRotation(id, at, was);
+	if (Vec3(at - to).LengthSq() < 0.002f * 0.002f && was.IsClose(turn, 1e-6f))
+		return;
+	bodies.SetPositionAndRotation(id, to, turn, EActivation::DontActivate);
 }
 
 void physics_jolt_optimize(void)
