@@ -869,6 +869,9 @@ static void uploads_test(void)
 	vk.ring_mapped = ring;
 	buffer.size = sizeof(ring);
 	buffer.buffer = (VkBuffer)(uintptr_t)3;
+	/* (a host buffer's writes: a device buffer's, BUFFER_DEVICE, the 0 kind,
+	are written in the stream's order instead) */
+	buffer.host = BUFFER_HOST;
 	vkCmdCopyBuffer = fake_copy_buffer;
 	barriers = copies = 0;
 	xgpu_vulkan_buffer_write(&buffer, 0, data, sizeof(data), 0);
