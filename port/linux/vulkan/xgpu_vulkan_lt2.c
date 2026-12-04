@@ -39,7 +39,7 @@ before's): each made once, freed once the GPU is done with it */
 
 static struct
 {
-	int read, on, view;
+	int on, view;
 	int made, failed;
 	VkDevice device;
 	VkPipelineCache cache;
@@ -143,17 +143,19 @@ int xgpu_vulkan_lt2_on(void)
 {
 	static unsigned seen;
 
-	/* (HALO_LT2 once; the view each time the settings change) */
-	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	int on = xgpu_vulkan_lt_mode() != 0;
+
+	/* (the ray-traced lighting is lt2: on while the game sends its light
+	lists, xgpu_vulkan_lt_mode; the view read again each time the settings
+	change, and said with the lighting's turning on) */
+	if (xgpu_vulkan_lt2_settings_fresh(&seen) || on != lt2.on)
 	{
-		const char *given = getenv("HALO_LT2"), *view = getenv("HALO_LT2_VIEW");
+		const char *view = getenv("HALO_LT2_VIEW");
 		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume",
 			"upsample" };
 		int k;
 
-		if (!lt2.read)
-			lt2.on = given && atoi(given) > 0;
-		lt2.read = 1;
+		lt2.on = on;
 		lt2.view = 0;
 		lt2.cycle_hold = 0;
 		for (k = 0; view && k < (int)(sizeof(views) / sizeof(views[0])); k++)
@@ -163,7 +165,7 @@ int xgpu_vulkan_lt2_on(void)
 		if (view && !strncmp(view, "cycle", 5))
 			lt2.cycle_hold = view[5] == ':' && atoi(view + 6) > 0 ? (unsigned)atoi(view + 6) : 32u;
 		if (lt2.on)
-			host_logf(HOST_LOG_INFO, "vulkan: lt2: the new lighting pipeline (HALO_LT2=1)%s%s%s", lt2.view ? ", view " : "",
+			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced lighting (lt2)%s%s%s", lt2.view ? ", view " : "",
 				lt2.view ? views[lt2.view] : "", lt2.cycle_hold ? ", every view in turn" : "");
 	}
 	return lt2.on;

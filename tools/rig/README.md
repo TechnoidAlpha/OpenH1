@@ -302,8 +302,7 @@ tools/rig/agent-link @5900x reload --built-in         # the build's own kernels 
   lt2). The game's log says in one line which kernels came from files and which failed to load (their built-in
   kernels kept); a kernel whose pipeline will not build keeps the one before.
 
-The edit loop: change a kernel in `port/linux/vulkan/lt`, `spv`, `reload`, look. Needs a restart: `HALO_LT2` itself
-(lt2 on or off), settings read once as a map loads (lt2's bake folder, its materials table's file), the auto
+The edit loop: change a kernel in `port/linux/vulkan/lt`, `spv`, `reload`, look. Needs a restart: settings read once as a map loads (lt2's bake folder, its materials table's file), the auto
 exposure's kernels (not reloaded), and on RADV a reload reads the plain kernels in the RADV forms' place (the same
 file names). With `debug.agent_link` off nothing of this runs: the game sends no command.
 

@@ -459,30 +459,9 @@ int xgpu_vulkan_lt_live(void)
 
 int xgpu_vulkan_lt_mode(void)
 {
-	/* (-1 not read; -2 not given: the stream's, the game's light lists) */
-	if (lt.mode == -1)
-	{
-		const char *given = getenv("HALO_LT_E1");
-
-		lt.mode = -2;
-		if (given && *given)
-		{
-			lt.mode = XGPU_VULKAN_LT_OFF;
-			if (strcmp(given, "off") && strcmp(given, "0") && strcmp(given, "false"))
-				lt.mode = !strcmp(given, "raw") ? XGPU_VULKAN_LT_RAW : !strcmp(given, "accumulate") ?
-					XGPU_VULKAN_LT_ACCUMULATE : !strcmp(given, "denoise") ? XGPU_VULKAN_LT_DENOISE : XGPU_VULKAN_LT_E2;
-			if (lt.mode)
-				host_logf(HOST_LOG_INFO, "vulkan: light transport E1: \"%s\" (the flashlight's direct light traced, %s)",
-					given, lt.mode == XGPU_VULKAN_LT_RAW ? "1 spp, no history" : lt.mode == XGPU_VULKAN_LT_DENOISE ?
-					"1 spp, through the denoiser (xgpu_vulkan_denoise.c)" : lt.mode == XGPU_VULKAN_LT_E2 ?
-					"1 spp, counted up to 64 frames" : "counted up to 2^20 frames");
-		}
-	}
-	/* (not given: display.ray_traced_lighting's, as the game's light lists
-	say, the shipping configuration: the denoised pass) */
-	if (lt.mode == -2)
-		return xgpu_vulkan_lt_lights_on() ? XGPU_VULKAN_LT_DENOISE : XGPU_VULKAN_LT_OFF;
-	return lt.mode;
+	/* (display.ray_traced_lighting's, as the game's light lists say: lt2,
+	xgpu_vulkan_lt2_on) */
+	return xgpu_vulkan_lt_lights_on() ? XGPU_VULKAN_LT_DENOISE : XGPU_VULKAN_LT_OFF;
 }
 
 /* HALO_LT_E1_DUMP's frames, read once */
@@ -5103,7 +5082,7 @@ void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float draw
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
-	/* (lt2, HALO_LT2=1: the new pipeline's frame in this pass's place) */
+	/* (lt2, the ray-traced lighting: its frame in this pass's place) */
 	if (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_on())
 		return xgpu_vulkan_lt2_draw(inputs, pass, cells, block);
 	int scale = inputs ? lt_scale_for(xgpu_vulkan_image_description(inputs)->width,

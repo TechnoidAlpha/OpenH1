@@ -7,7 +7,7 @@ check of checkpoint 2 (docs/lt2.md), in one command.
 
 Three replays of the recording (rt2_scorecard's service, the GPU's shared lock), each playing every frame to --frame
 exactly, then holding it:
-  lt2        HALO_LT2=1 (and --lt2-set: HALO_LT2_BAKE_CACHE, say); its light (lt2_final's diffuse half, E / pi) and its
+  lt2        the ray-traced lighting (and --lt2-set: HALO_LT2_BAKE_CACHE, say); its light (lt2_final's diffuse half, E / pi) and its
              mask (the vis's kind, the suns' visibility, the bake held) accumulated over the last 40 of --lt2-hold
              plays (halo_replay's "lt2" and "lt2_mask" views): the hold leaves a bake not in the cache time to finish
   old        the old pass's light as its denoiser gives it (the "light" view), the last 100 of 160 plays
@@ -121,7 +121,7 @@ def main():
                    check=True, capture_output=True)
     home = ssh(args.host, "echo $HOME").strip()
     jobs = {
-        "lt2": (BASE + args.set + ["HALO_LT2=1"] + args.lt2_set,
+        "lt2": (BASE + args.set + args.lt2_set,
                 {"view": "lt2", "hold": args.lt2_hold, "last": 40, "accumulate": "lt2,lt2_mask"}),
         "old": (BASE + args.set, {"view": "denoise", "hold": 160, "last": 100, "accumulate": "light"}),
         "reference": (BASE + args.set + rt2_bench.REFERENCE_ENV,

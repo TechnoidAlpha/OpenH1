@@ -14,9 +14,8 @@ and sent as an LT_EFFECTS record; the renderer takes the group's bitmap from
 the draw that follows (its stage 0). Only what is drawn is read: nothing of
 the game's state, so the simulation and the demos are as they were.
 
-Sent with the ray-traced lighting on (the caller's lt_lights_pass_on) and
-lt2 asked for (HALO_LT2=1, as the renderer reads it; HALO_LT2_EFFECTS=0
-sends none).
+Sent with the ray-traced lighting on (the caller's lt_lights_pass_on;
+HALO_LT2_EFFECTS=0 sends none).
 */
 
 #include <math.h>
@@ -64,9 +63,9 @@ static int lt2_effects_wanted(void)
 {
 	if (capture.wanted < 0)
 	{
-		const char *lt2 = getenv("HALO_LT2"), *effects = getenv("HALO_LT2_EFFECTS");
+		const char *effects = getenv("HALO_LT2_EFFECTS");
 
-		capture.wanted = lt2 && atoi(lt2) > 0 && !(effects && *effects && atoi(effects) == 0);
+		capture.wanted = !(effects && *effects && atoi(effects) == 0);
 	}
 	return capture.wanted;
 }
@@ -275,13 +274,9 @@ void halo_lt2_effects_group(const void *vertices, short vertex_type, long vertex
 _Static_assert(sizeof(struct xgpu_lt_material_name) == 256, "a material's name's size, as the game's side has it");
 
 /* count names (XGPU_STREAM_LT_MATERIAL_NAMES' form) sent, or (count 0)
-every name forgotten; with lt2 asked for (HALO_LT2=1) */
+every name forgotten: with the materials' evaluations, whatever the
+lighting (the ray-traced lighting turned on later in a map finds them) */
 void halo_lt2_material_names(const void *names, unsigned long count)
 {
-	static int wanted = -1;
-
-	if (wanted < 0)
-		wanted = getenv("HALO_LT2") && atoi(getenv("HALO_LT2")) > 0;
-	if (wanted)
-		xgpu_backend_lt_material_names(names, count);
+	xgpu_backend_lt_material_names(names, count);
 }

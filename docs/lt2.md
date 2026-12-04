@@ -1,7 +1,7 @@
 # lt2: the new ray-traced lighting pipeline
 
-lt2 replaces the old light pass's frame (`port/linux/vulkan/xgpu_vulkan_lt.c`'s `xgpu_vulkan_lt_draw`) behind
-`HALO_LT2=1`. Everything around it stays shared: the pre-pass and its inputs, the material pass, the ray-traced scene,
+lt2 is the ray-traced lighting (`display.ray_traced_lighting`): it draws the frame's light in the old light pass's
+place (`port/linux/vulkan/xgpu_vulkan_lt.c`'s `xgpu_vulkan_lt_draw`). Everything around it stays shared: the pre-pass and its inputs, the material pass, the ray-traced scene,
 the sky map, the compose, DLSS. lt2 writes the same light image the old pass's FINAL writes, so the compose and Halo's
 own shaders read it unchanged.
 
@@ -122,7 +122,7 @@ GLSL's include graph from every kernel; each `getenv` name's files.
 | `port/linux/vulkan/tools/halo_replay.c` | | split | `shaders_reload`, `lt_lights_take` lt2; `lt_work`, `lt_guide_view_read`, `denoise_probe_read`, the checkpoints old |
 | `port/linux/src/xgpu_spirv.c` | | split | the forward receivers' light table (`lt_table_declare`, `lt_table_*`, `lt_forward_add`) old: lt2 binds the stand-in there (no rows, no light); the water's refraction by lt2 (`HALO_LT2`), the light grid, glass and sky reads lt2 |
 | `port/linux/game/lt_lights.c`, `lt_lights_build.c`, `lt_emitters.c`, `lt_sky_fill.h`, `rt_lights_materials.c` | | lt2 | the light list, the level's emitters and suns the host's list and lt2's bake read; `HALO_LT_E1`'s guest switch goes with step 2 |
-| `port/linux/src/lt2_effects_capture.c` | | lt2 | reads `HALO_LT2` (step 2) |
+| `port/linux/src/lt2_effects_capture.c` | | lt2 | the effects' capture and the materials' names |
 
 ### `xgpu_vulkan_lt.c`'s functions
 
@@ -200,7 +200,7 @@ knobs are environment variables:
 | --- | --- |
 | `HALO_LT_E1` (host: the mode; guest: `lt_lights.c`'s switch), `_E1_DUMP`, `_E1_DUMP_DIR`, `_E1_DUMP_EVERY`, `_E1_DUMP_FINAL`, `_E1_DUMP_REACH`, `_E1_UNSHADOWED`, `HALO_LT_DI`, `_DOME`, `_DROP`, `_GRID`, `_GRID_LIST`, `_GUIDES`, `_GUIDE_VIEW`, `_HEROES`, `_INDIRECT`, `_KIND_OFF`, `_MASK`, `_MATERIAL_RAYS`, `_ONLY`, `_RESTIR`, `_REUSE`, `_SCALE`, `_SPECULAR`, `_SPECULAR_DUMP`, `_STATE_EVERY`, `_STATE_FROM`, `_STATE_LOG`, `_STORE`, `_TABLE_LOG`, `_SKY_DUMP`, `HALO_LT_DENOISE_*` (9), `HALO_LT_SHINE_VIEW` | old |
 | `HALO_LT_SHADER_DIR`, `HALO_LT_SKY_LIGHT` (also lt2's bake), `HALO_LT_SUN`, `_SUN_ANGLES`, `_REAL_SKY`, `_LIGHTS`, `_LIGHTS_DUMP`, `_LIGHTS_RECEIVED`, `_INPUTS`, `_EMITTERS`, `_MATERIAL_CHECK`, `_MATERIAL_CHECK_REPORT`, `_MASKING_DRAWN`, `_TWINS_LOG`, `_GRID_LOG`, `_GRID_VIEW`, `_SEND_COMPOSED`, `HALO_LT_UNIT` | lt2 (the list, the sky, the material pass, the kernels' folder, the replay's unit) |
-| `HALO_LT2` (read once), `HALO_LT2_VIEW`, `HALO_LT2_*` (lt2's own) | lt2; `HALO_LT2` itself goes in step 2 |
+| `HALO_LT2_VIEW`, `HALO_LT2_*` (lt2's own) | lt2 (`HALO_LT2` itself is gone: the ray-traced lighting is lt2) |
 | `HALO_RT_BOUNCE_*`, `HALO_RT_REFLECTIONS_VIEW`, `HALO_RT_EMITTERS_CPU`, `HALO_RT_EXPOSURE_*` | other / lt2 |
 
 ### Tools

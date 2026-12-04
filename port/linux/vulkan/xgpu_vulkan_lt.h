@@ -36,9 +36,9 @@ enum
 	XGPU_VULKAN_LT_DENOISE,
 };
 
-/* the mode: HALO_LT_E1 where given (read once; debug), else the game's:
-DENOISE while it sends its light lists (display.ray_traced_lighting:
-xgpu_vulkan_lt_lights_on), OFF until it does and once it says it is off */
+/* the ray-traced lighting's: DENOISE while the game sends its light lists
+(display.ray_traced_lighting: xgpu_vulkan_lt_lights_on), which lt2 draws
+(xgpu_vulkan_lt2_on), OFF until it does and once it says it is off */
 int xgpu_vulkan_lt_mode(void);
 /* the sky map, the visible sky as the scene's sky light
 (xgpu_vulkan_lt_sky.c): the faces the sky was drawn into this frame and

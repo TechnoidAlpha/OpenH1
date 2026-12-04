@@ -1,12 +1,12 @@
 /*
 XGPU_VULKAN_LT2.H
 
-The new ray-traced lighting pipeline, lt2 (docs/lt2.md): a second lighting
-path beside the light pass of xgpu_vulkan_lt.c, built from the 8.33 ms frame
-down (#1717's ceiling test: the old pass cannot reach it by cuts). HALO_LT2=1
-turns it on in place of the old pass's frame; everything else of the
-ray-traced lighting (the pre-pass and its inputs, the material pass, the
-scene, the sky map, the compose, DLSS) is shared and unchanged.
+The ray-traced lighting, lt2 (docs/lt2.md), built from the 8.33 ms frame
+down (#1717's ceiling test: the old light pass could not reach it by cuts).
+It draws the frame's light in the old pass's place (xgpu_vulkan_lt.c)
+whenever the ray-traced lighting is on; everything else of it (the
+pre-pass and its inputs, the material pass, the scene, the sky map, the
+compose, DLSS) is shared.
 
 THE CONTRACT. This header and lt/lt2_common.glsl are the one interface
 between the lanes that build lt2. A lane edits only the files it owns (the
@@ -62,8 +62,9 @@ struct xgpu_dynamic_lights_block;
 
 /* ---------- the switch (frame lane) */
 
-/* HALO_LT2=1 (read once): lt2 draws the frame's light in place of the old
-pass (xgpu_vulkan_lt_draw's body), and DLSS Super Resolution takes Ray
+/* whether the ray-traced lighting is on (display.ray_traced_lighting, as the
+game's light lists say: xgpu_vulkan_lt_mode): lt2 then draws the frame's
+light (in xgpu_vulkan_lt_draw's place), and DLSS Super Resolution takes Ray
 Reconstruction's place */
 int xgpu_vulkan_lt2_on(void);
 /* HALO_LT2_VIEW (read once): the final light shows one lane's output alone,
@@ -87,8 +88,7 @@ int xgpu_vulkan_lt2_view(void);
 first call and after each change of them (the light pass's settings
 generation, xgpu_vulkan_lt.h's xgpu_vulkan_lt_settings_generation: the
 replay's rt_set, debug.agent_link's "set"), *seen then the current one. A
-setting read once is read again where this says so. HALO_LT2 itself is read
-once (lt2 on or off needs a restart) */
+setting read once is read again where this says so */
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen);
 
 /* ---------- lt2's light as its readers read it (frame lane, lane B: lt/lt2_light_read.glsl)

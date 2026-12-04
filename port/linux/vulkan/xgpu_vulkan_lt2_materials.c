@@ -226,7 +226,10 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	const struct xgpu_lt_material_name *names = data;
 	uint32_t k, low = MATERIALS_MOST, high = 0;
 
-	if (!xgpu_vulkan_lt2_on() || !record)
+	/* (kept whatever the lighting now: the names come as the map's
+	materials are made, before the game's first light list turns the
+	ray-traced lighting on) */
+	if (!record)
 		return;
 	materials_read();
 	if (!materials.buffer)

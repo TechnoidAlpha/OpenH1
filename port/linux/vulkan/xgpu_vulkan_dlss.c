@@ -1256,19 +1256,10 @@ int xgpu_vulkan_dlss_lt_selected(void)
 {
 	if (!dlss.lt_selected)
 	{
-		/* (by the GPU's vendor alone: NVIDIA's RTX GPUs Ray Reconstruction;
-		every other GPU our own denoiser. An NVIDIA GPU without it says why,
-		once) */
-		dlss.lt_selected = dlss.ready && dlss.rr_ready && dlss.lt_pack && !xgpu_vulkan_lt2_on() ? 1 : -1;
-		if (dlss.lt_selected > 0)
-			host_logf(HOST_LOG_INFO, "vulkan: ray-traced lighting: denoised and upscaled by NVIDIA DLSS Ray "
-				"Reconstruction (runtime %s); our denoiser not run", dlss.rr_version);
-		else if (rr_gpu_vendor == 0x10de)
-			host_logf(HOST_LOG_WARN, "vulkan: ray-traced lighting: this NVIDIA GPU has no DLSS Ray Reconstruction "
-				"(%s): our denoiser", lt_why_not());
-		else
-			host_logf(HOST_LOG_INFO, "vulkan: ray-traced lighting: GPU vendor 0x%04x has no vendor ray denoiser "
-				"here: our denoiser", (unsigned)rr_gpu_vendor);
+		/* (never: the ray-traced lighting is lt2, which has no denoiser and
+		takes Super Resolution in Ray Reconstruction's place. Asked as DLSS
+		is made, before the game has said whether the lighting is on) */
+		dlss.lt_selected = -1;
 	}
 	return dlss.lt_selected > 0;
 }

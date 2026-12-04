@@ -180,7 +180,7 @@ static const char *vulkan_view_setting(const char *name)
 		snprintf(guide, sizeof(guide), "HALO_LT_GUIDE_VIEW=%s", name + 6);
 		return guide;
 	}
-	/* (lt2's, HALO_LT2=1: nothing to turn on, a setting no code reads) */
+	/* (lt2's, the ray-traced lighting's: nothing to turn on, a setting no code reads) */
 	if (name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_mask")))
 		return "HALO_LT2_VIEWS=1";
 	return name && (!strcmp(name, "denoise") || !strcmp(name, "sample") || !strcmp(name, "light")) ?
@@ -188,7 +188,7 @@ static const char *vulkan_view_setting(const char *name)
 }
 
 /* "denoise": the denoiser's temporal stage (lt/denoise_temporal.frag's PROBE fields); "sample": the diffuse sample
-it took (rgb, a the bounce's count); "light": the denoised diffuse irradiance (rgb, a its deviation); with HALO_LT2=1,
+it took (rgb, a the bounce's count); "light": the denoised diffuse irradiance (rgb, a its deviation); with the ray-traced lighting,
 "lt2": lt2's diffuse light (rgb, E / pi) and "lt2_mask": r the vis's kind, g the suns' visibility, b the bake held
 (xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_view_read; tools/lt2_reference.py) */
 static int vulkan_view_read(const char *name, struct host_render_replay_view *view)

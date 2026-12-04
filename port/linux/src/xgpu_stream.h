@@ -396,7 +396,7 @@ enum
 	(xgpu_backend_visibility_rays) in place of BEGIN, the test's draws and
 	END */
 	XGPU_STREAM_VISIBILITY_RAYS,
-	/* lt2's effects (HALO_LT2=1, the ray-traced lighting on): an effect
+	/* lt2's effects (the ray-traced lighting on): an effect
 	group's geometry in the world, before its draw, whose texture is that
 	draw's stage 0 (xgpu_backend_lt_effects) */
 	XGPU_STREAM_LT_EFFECTS,

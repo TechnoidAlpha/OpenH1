@@ -195,7 +195,7 @@ void lt_lights_particles_new_map(void);
 
 /* whether the ray-traced lighting (the light-transport pass) is on:
 display.ray_traced_lighting where the GPU has ray queries and the dynamic
-lights are enhanced; HALO_LT_E1, where given, overrides it (debug). Off,
+lights are enhanced. Off,
 nothing of the pass or of the light model it brings runs: the dynamic
 lights, the flashlight and the surfaces are master's */
 int lt_lights_pass_on(void);

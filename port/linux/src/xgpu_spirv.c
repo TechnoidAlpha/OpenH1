@@ -11127,15 +11127,11 @@ at that pixel, and the pixel's own (the straight ray's) is read. At total
 internal reflection (the eye under the water, past the critical angle) no
 light crosses the surface: none (refract's 0), the reflection Halo adds
 the whole of it. */
-/* lt2 (HALO_LT2=1, read once): the water's refraction traced by lt2's
-reflections (water_refraction) */
+/* the ray-traced lighting's (lt2's): the water's refraction traced by
+lt2's reflections (water_refraction) */
 static int lt2_traced_refraction(void)
 {
-	static int on = -1;
-
-	if (on < 0)
-		on = getenv("HALO_LT2") && atoi(getenv("HALO_LT2")) > 0;
-	return on;
+	return lt_shader_on;
 }
 
 /* whether the screen at the point at (a pixel's place, a vec2) shows what is
@@ -11189,7 +11185,7 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 		rows[index] = uniform(m, U_EFFECT_UNPROJECT, 4 + index);
 	}
 	frag = load(m, m->t_v4, state->frag_coord);
-	/* port: lt2 (HALO_LT2=1): what lies under the water traced along the bent
+	/* port: the ray-traced lighting (lt2): what lies under the water traced along the bent
 	ray (port/linux/vulkan/lt/lt2_reflect_refract.comp: the stream binds it
 	at texture 1 in the screen's place, linear radiance at the window's
 	pixels), read at the pixel itself and taken to Halo's gamma: the screen
