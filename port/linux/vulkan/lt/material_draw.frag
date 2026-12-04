@@ -99,13 +99,13 @@ vec2 projected(vec4 t)
 }
 
 // (the vertex program's: xgpu_spirv.h's XGPU_SPIRV_LOCATION_*)
-#ifdef MODEL
-// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength)
+// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength; and
+// the vertex's fog, the fog register's factor by draw.material.w's function: model_fog. Declared in the structure's
+// variant too, which reads none of them: every vertex shader of the stream hands them on (xgpu_spirv.c's xD0, xD1,
+// xFog), and an output no input takes is a validation warning)
 layout(location = 0) in vec4 d0;
 layout(location = 1) in vec4 d1;
-// (the vertex's fog, the fog register's factor by draw.material.w's function: model_fog)
 layout(location = 6) in float fog_in;
-#endif
 layout(location = 2) in vec4 t0;
 layout(location = 3) in vec4 t1;
 layout(location = 4) in vec4 t2;
