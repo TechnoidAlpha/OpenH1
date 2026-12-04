@@ -37,6 +37,21 @@ the rest not live (the draws' classic light there). Where it is not made (no
 pipeline yet), none is bound and the draws keep the classic light.
 HALO_LT2_AIR=0 (checking): none made.
 
+THE OBJECTS' GLOWS (lt/lt2_lights_glow.comp): each glowing object near the
+eye (xgpu_vulkan_rt_glowing: a rigid object's model material whose
+self-illumination colour is not black, a GLOW instance's additive parts, a
+held weapon's too) summed on the GPU over its glowing triangles, each as a
+ray meeting it sees it (its emission alone: no light it receives), into a
+summary of fixed size in host memory, read once the GPU is done with it (a
+frame or two later; the last read kept until a newer one is done), and taken
+by the lights' list as a light of its own (lt2_lamps: the strongest 16 at
+the eye, a point at the glow's light-weighted middle, its owner unlit by
+it). Said once a map: how many were taken and the strongest's power.
+Off by default (HALO_LT2_GLOWS=1 on): at their true power a needler's or a
+shield's glow lights a few percent of the night's light about it, for about
+0.3 ms a frame of the direct light's at 45 glowing objects (a50, 1080p,
+RTX 4090), and the replays with it on crashed at their exit (still open).
+
 HALO_LT2_LIGHTS_LOG=1 (checking): each second, the lights, the cells made, the
 cells past the cap and the longest list.
 */
@@ -95,6 +110,27 @@ struct lt2_air_mark_own
 	int32_t corners[4];
 };
 
+/* the objects' glows (lt/lt2_lights_glow.comp): its buffer slot, the jobs a
+frame at most (xgpu_vulkan_rt_glowing's), each job's summary's words after
+the jobs, the buffers in turn (host memory: written by the CPU, the
+summaries by the GPU, read once it is done) */
+#define LT2_GLOW_KERNEL "lt2_lights_glow.comp"
+#define LT2_GLOW_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
+#define LT2_GLOW_JOBS 64
+#define LT2_GLOW_SUMMARY (LT2_GLOW_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
+#define LT2_GLOW_SUMMARY_WORDS 12u
+#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_JOBS * LT2_GLOW_SUMMARY_WORDS))
+#define LT2_GLOW_TURNS 4
+struct lt2_glow_turn
+{
+	struct xgpu_vulkan_buffer *buffer;
+	/* the submission its summaries are made in (0 none yet), its jobs'
+	count and owners, whether it was read */
+	uint64_t serial;
+	int count, read;
+	uint32_t owners[LT2_GLOW_JOBS];
+};
+
 static struct lt2_lights lt2_lights;
 
 static struct
@@ -112,7 +148,163 @@ static struct
 	int still_count, cookie;
 	float said_at;
 	int said_gels, said_range;
+	/* the objects' glows: the buffers in turn, the last summaries read,
+	whether on (HALO_LT2_GLOWS), whether the map's were said */
+	struct lt2_glow_turn glow_turns[LT2_GLOW_TURNS];
+	struct lt2_glow_in glows[LT2_GLOW_JOBS];
+	int glow_count, glows_on, glows_said;
 } lt2d;
+
+/* each owner's glow power smoothed over the reads (its summaries' sum,
+toward this read's by LT2_GLOW_SMOOTHING a read; a new owner's taken as it
+is): the kernel's 16 samples a triangle are fixed, but an animated glow's
+texture and a part turning to and from the eye change its sum each frame */
+#define LT2_GLOW_SMOOTHING 0.3f
+static void lt2d_glows_smooth(void)
+{
+	static uint32_t owners[LT2_GLOW_JOBS];
+	static float powers[LT2_GLOW_JOBS][3];
+	static int count;
+	uint32_t new_owners[LT2_GLOW_JOBS];
+	float new_powers[LT2_GLOW_JOBS][3];
+	int new_count = 0, index, k, axis;
+
+	for (index = 0; index < lt2d.glow_count; index++)
+	{
+		for (k = 0; k < new_count && new_owners[k] != lt2d.glows[index].owner; k++)
+			;
+		if (k == new_count)
+		{
+			new_owners[new_count] = lt2d.glows[index].owner;
+			memset(new_powers[new_count++], 0, sizeof(new_powers[0]));
+		}
+		for (axis = 0; axis < 3; axis++)
+			new_powers[k][axis] += lt2d.glows[index].power[axis];
+	}
+	for (k = 0; k < new_count; k++)
+	{
+		int was;
+		float now = new_powers[k][0] + new_powers[k][1] + new_powers[k][2], kept;
+
+		for (was = 0; was < count && owners[was] != new_owners[k]; was++)
+			;
+		if (was == count || !(now > 0.0f))
+			continue;
+		kept = 0.0f;
+		for (axis = 0; axis < 3; axis++)
+		{
+			new_powers[k][axis] = powers[was][axis] + LT2_GLOW_SMOOTHING * (new_powers[k][axis] - powers[was][axis]);
+			kept += new_powers[k][axis];
+		}
+		/* (each of the owner's summaries by the smoothed sum over this read's) */
+		for (index = 0; index < lt2d.glow_count; index++)
+			if (lt2d.glows[index].owner == new_owners[k])
+				for (axis = 0; axis < 3; axis++)
+					lt2d.glows[index].power[axis] *= kept / now;
+	}
+	memcpy(owners, new_owners, sizeof(new_owners[0]) * (size_t)new_count);
+	memcpy(powers, new_powers, sizeof(new_powers[0]) * (size_t)new_count);
+	count = new_count;
+}
+
+/* the newest summaries the GPU is done with, if newer than those read:
+each job's into lt2d.glows (the last read kept where none is newer) */
+static void lt2d_glows_read(void)
+{
+	uint64_t done = xgpu_vulkan_completed(), newest = 0;
+	const struct lt2_glow_turn *turn;
+	const uint32_t *words;
+	int which = -1, k;
+
+	for (k = 0; k < LT2_GLOW_TURNS; k++)
+	{
+		const struct lt2_glow_turn *t = &lt2d.glow_turns[k];
+
+		if (t->buffer && t->serial && !t->read && t->serial <= done && t->serial > newest)
+		{
+			newest = t->serial;
+			which = k;
+		}
+	}
+	if (which < 0)
+		return;
+	for (k = 0; k < LT2_GLOW_TURNS; k++)
+		if (lt2d.glow_turns[k].serial && lt2d.glow_turns[k].serial <= newest)
+			lt2d.glow_turns[k].read = 1;
+	turn = &lt2d.glow_turns[which];
+	words = turn->count ? xgpu_vulkan_buffer_contents(turn->buffer) : NULL;
+	lt2d.glow_count = 0;
+	for (k = 0; words && k < turn->count && k < LT2_GLOW_JOBS; k++)
+	{
+		struct lt2_glow_in *glow = &lt2d.glows[lt2d.glow_count];
+		float v[LT2_GLOW_SUMMARY_WORDS];
+		int axis;
+
+		memcpy(v, words + LT2_GLOW_SUMMARY + (uint32_t)k * LT2_GLOW_SUMMARY_WORDS, sizeof(v));
+		if (!(v[7] > 0.0f) || !(v[8] > 0.0f))
+			continue;
+		glow->owner = turn->owners[k];
+		memcpy(glow->power, v, sizeof(glow->power));
+		glow->area = v[3];
+		for (axis = 0; axis < 3; axis++)
+			glow->middle[axis] = v[4 + axis] / v[7];
+		glow->weight = v[7];
+		lt2d.glow_count++;
+	}
+	lt2d_glows_smooth();
+}
+
+/* the frame's glowing objects' jobs, and the kernel that sums them, in a
+buffer the GPU is done with (none free: none this frame, the last read kept) */
+static void lt2d_glows(struct xgpu_vulkan_lt2_frame *frame)
+{
+	static uint32_t jobs[LT2_GLOW_JOBS][XGPU_VULKAN_RT_GLOW_JOB_WORDS];
+	struct { uint32_t jobs[4]; } own;
+	struct lt2_glow_turn *turn = NULL;
+	uint64_t done = xgpu_vulkan_completed();
+	uint32_t groups[3];
+	int count, k, written;
+
+	if (!lt2d.glows_on)
+		return;
+	for (k = 0; k < LT2_GLOW_TURNS && !turn; k++)
+	{
+		struct lt2_glow_turn *t = &lt2d.glow_turns[k];
+
+		if (!t->serial || (t->serial <= done && t->read))
+			turn = t;
+	}
+	if (!turn)
+		return;
+	if (!turn->buffer && !(turn->buffer = xgpu_vulkan_buffer_create(LT2_GLOW_BYTES)))
+		return;
+	count = xgpu_vulkan_rt_glowing(frame->pass->camera[0], jobs, LT2_GLOW_JOBS);
+	turn->serial = xgpu_vulkan_serial();
+	turn->read = 0;
+	turn->count = 0;
+	if (count <= 0)
+		return;
+	for (k = 0; k < count; k++)
+		turn->owners[k] = jobs[k][13];
+	xgpu_vulkan_buffer_write(turn->buffer, 0, jobs, (uint32_t)count * XGPU_VULKAN_RT_GLOW_JOB_WORDS * 4u, 1);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_GLOW_SLOT, turn->buffer);
+	memset(&own, 0, sizeof(own));
+	own.jobs[0] = (uint32_t)count;
+	groups[0] = (uint32_t)count;
+	groups[1] = groups[2] = 1;
+	written = LT2_WRITES_BUFFER(LT2_GLOW_SLOT);
+	if (xgpu_vulkan_lt2_dispatch(frame, LT2_GLOW_KERNEL, groups, &own, sizeof(own), &written, 1))
+		turn->count = count;
+	/* (the submission the dispatch was recorded in: read once it is done) */
+	turn->serial = xgpu_vulkan_serial();
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_GLOW_SLOT, NULL);
+}
+
+void xgpu_vulkan_lt2_lights_prepare(void)
+{
+	xgpu_vulkan_lt2_kernel_prepare(LT2_GLOW_KERNEL);
+	lt2d.glows_said = 0;
+}
 
 /* a texel past the cells' grid (xgpu_vulkan_lt.c's lt_texel) */
 static const unsigned char *lt2d_texel(const unsigned char *cells, int index)
@@ -144,10 +336,13 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (xgpu_vulkan_lt2_settings_fresh(&log_seen))
 	{
-		const char *given = getenv("HALO_LT2_LIGHTS_LOG");
+		const char *given = getenv("HALO_LT2_LIGHTS_LOG"), *glows = getenv("HALO_LT2_GLOWS");
 
 		lt2d.log_read = 1;
 		lt2d.log = given && atoi(given) > 0;
+		lt2d.glows_on = glows && atoi(glows) != 0;
+		if (!lt2d.glows_on)
+			lt2d.glow_count = 0;
 	}
 	memset(&input, 0, sizeof(input));
 	input.list = window >= 0 ? xgpu_vulkan_lt_lights(window, &input.listed, &input.list_frame) : NULL;
@@ -176,7 +371,38 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(input.camera, frame->pass->camera[0], sizeof(input.camera));
 	input.cut = frame->cut;
 	input.gel_found = lt2d_gel_found;
+	/* (the objects' glows: the window's object lamps, xgpu_vulkan_lt_object_lamps) */
+	if (window >= 0)
+	{
+		static struct lt2_lamp_in lamps[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
+		int lamp_count = 0, k;
+		const struct xgpu_vulkan_lt_object_lamp *given = xgpu_vulkan_lt_object_lamps(window, &lamp_count);
+
+		for (k = 0; given && k < lamp_count && k < XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM; k++)
+		{
+			memcpy(lamps[k].corners, given[k].corners, sizeof(lamps[k].corners));
+			memcpy(lamps[k].radiance, given[k].radiance, sizeof(lamps[k].radiance));
+			lamps[k].owner = given[k].owner;
+			lamps[k].both_sides = given[k].two_sided || given[k].additive;
+		}
+		input.lamps = given ? lamps : NULL;
+		input.lamp_count = given ? k : 0;
+	}
+	/* (the objects' glows summed on the GPU, the newest done) */
+	if (lt2d.glows_on)
+	{
+		lt2d_glows_read();
+		input.glows = lt2d.glow_count ? lt2d.glows : NULL;
+		input.glow_count = lt2d.glow_count;
+	}
 	lt2_lights_frame(&lt2_lights, &input);
+	if (lt2_lights.lamps_taken > 0 && !lt2d.glows_said)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the objects' glows: %d taken as lights (of %d glowing objects), the "
+			"strongest's power %.4g (E / pi units, its reach %.1f)", lt2_lights.lamps_taken, lt2d.glow_count,
+			(double)lt2_lights.lamps_strongest, sqrt((double)lt2_lights.lamps_strongest / LT2_LAMP_LEAST));
+		lt2d.glows_said = 1;
+	}
 	/* (the gels named, in the hit set before any of the frame's kernels) */
 	xgpu_vulkan_rt_gels(lt2_lights.gels);
 
@@ -519,6 +745,7 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 	frame->lights = lt2d.lights;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_LIGHTS, lt2d.lights);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_LIGHTS, lt2d.grid);
+	lt2d_glows(frame);
 	lt2d_air(frame);
 }
 

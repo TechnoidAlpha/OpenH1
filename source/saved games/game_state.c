@@ -137,6 +137,7 @@ void determinism_log_game_state_allocation(char const *name, void const *address
 #include "demo.h" /* port: port/linux/game/demo.c */
 #include "campaign_score.h" /* port: port/linux/game/campaign_score.c */
 #include "../../port/linux/src/saved_game_writer.h" /* port: a co-op host's saved game's copy */
+#include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
 
 /* port: riding taken from the settings after every load (bipeds.c) */
 void bipeds_riding_latch(void);
@@ -234,6 +235,11 @@ static game_state_before_load_proc before_load_procs[] =
 	where the loaded state has them, not blended in from there
 	(render_interpolation.c; drawing only) */
 	render_interpolation_reset,
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: the ragdolls let go: their bodies are not these
+	(port/linux/game/ragdolls.c) */
+	ragdolls_reset,
+#endif
 };
 
 static game_state_after_load_proc after_load_procs[] =

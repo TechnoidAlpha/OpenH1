@@ -17,7 +17,7 @@ set -euo pipefail
 host=${1:?usage: tools/rig/install.sh <omarchy|5900x|user@host> [--windows]}
 windows=${2:-no}
 case $host in
-  omarchy|5900x) target=$(awk -v n="$host" '$1 == n { print $2 }' ~/.config/goat-rig/hosts 2>/dev/null); target=${target:-$host.fabric} ;;
+  omarchy|5900x) target=$(awk -v n="$host" '$1 == n { print $2 }' ~/.config/goat-rig/hosts 2>/dev/null || true); target=${target:-$host.fabric} ;;
   *) target=$host ;;
 esac
 root=$(cd "$(dirname "$0")/../.." && pwd)

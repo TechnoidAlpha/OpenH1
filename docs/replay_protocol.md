@@ -283,6 +283,13 @@ and saved as `save/<view>.f32`, 13 float32 a pixel, rows from the top: the mean 
 the luminance's deviation over the plays, and the mean luminance of each of 8 batches of the plays in turn (the
 mean's error, where the plays are correlated, is the batches' spread / sqrt(8)). No `show` with it: no view picture.
 
+`"converge": e` (with `"tile": s`, 128) ends the plays once the first view has converged, the hold then the most
+plays: from the 64th measured play, every 32nd, each square of s pixels a side has its mean luminance in each batch,
+and the 90th percentile over the squares of the mean's standard error over the mean (a square darker than 2% of the
+picture's mean taken as that) must be under e. Its batches then take the plays in turn (play k in batch k mod 8),
+for plays that are independent, as the reference's are. The reply adds `"converged"` and `"error"`, the error
+reached; each view's `"plays"` says how many were summed.
+
 ### The light-list unit: HALO_LT_UNIT
 
 A recording made by a build with the light list's inputs (`xgpu_stream.h`'s `LT_INPUTS`, sent before each

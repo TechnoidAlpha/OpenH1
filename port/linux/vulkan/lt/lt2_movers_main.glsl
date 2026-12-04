@@ -3,6 +3,10 @@
 // lt2, lane G: the movers kernel's body (lt2_movers.comp, and with LT2_MOVERS_DEBUG its debug views'
 // lt2_movers_debug.comp: HALO_LT2_MOVERS_DEBUG). What it does: lt2_movers.comp's comment.
 
+// the dispatch's own: the BSP's default lighting where the scene has no bake (xgpu_vulkan_lt2_movers.c), as the tag
+// stores it: its ambient (w 1 on, 0 none), its two distant lights' colours and the directions their light travels
+#define LT2_OWN vec4 default_ambient; vec4 default_color0; vec4 default_direction0; vec4 default_color1; \
+    vec4 default_direction1;
 #include "lt2_common.glsl"
 #include "lt2_movers.glsl"
 #include "lt2_movers_occlusion.glsl"
@@ -71,6 +75,18 @@ float lt2_shape_cover(Lt2Shape shape, vec3 p, vec3 L, float k)
     }
     cover = smoothstep(0.0, 1.0, cover);
     return mix(cover, 1.0, smoothstep(0.6 * LT2_SHADOW_REACH, LT2_SHADOW_REACH, at));
+}
+
+// an object's light from the BSP's default lighting at normal s, E / pi: the game's object lighting where no lightmap is
+// under it (object_lights.c's lights_distant_lighting_at_point, the model shader's): the ambient and each distant
+// light by the cosine to where it comes from, as the vertex shader sums them into its colour, which holds 0 to 1; in
+// the lightmap's units, display-encoded, so linearised as the lightmap is (the bake's light is the page's ^2.2)
+vec3 lt2_default_light(vec3 s)
+{
+    vec3 light = own.default_ambient.rgb +
+        own.default_color0.rgb * max(dot(s, -own.default_direction0.xyz), 0.0) +
+        own.default_color1.rgb * max(dot(s, -own.default_direction1.xyz), 0.0);
+    return pow(clamp(light, vec3(0.0), vec3(1.0)), vec3(2.2));
 }
 
 void main()
@@ -274,7 +290,16 @@ void main()
     if (!inside)
         return;
     vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
-    if (has_light)
+    // (a scene with no bake (no structure it takes: the menu's sky box), so none of its still light in the probes:
+    // an object's light the BSP's default lighting, the game's light for an object with no lightmap under it; a
+    // level's objects have the bake's, over the void too)
+    if (own.default_ambient.w > 0.0 && kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_STRUCTURE)
+    {
+        result.rgb = lt2_default_light(shaded);
+        if (cards)
+            result.rgb += LT2_FOLIAGE_TRANSMISSION * lt2_default_light(-shaded);
+    }
+    else if (has_light)
     {
         result.rgb = lt2_harmonics_light(harmonics, shaded);
         // (a leaf: the light from its far side its blade lets through, as much again as it reflects times
@@ -285,6 +310,7 @@ void main()
     // (at the bake's structure: the objects' bounce, which the final adds to the still light)
     else if (kind == LT2_VIS_KIND_STRUCTURE && !unbaked)
         result.rgb = bounce;
+
     if (shadowed)
         result.a = clamp(1.0 - share * (1.0 - left) - (1.0 - share) * (1.0 - open), 0.0, 1.0);
 #ifdef LT2_MOVERS_DEBUG

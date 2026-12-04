@@ -17,6 +17,7 @@ anywhere and starts with bin/openh1:
     share/openh1/prepared.records              the stock maps' preparations' records (prepared_shipped.h)
     share/openh1/openh1.assets                 the textures', fonts' and menus' bytes (embedded_assets.h)
     share/openh1/relays.txt                    the relays offered (network.relays_file)
+    share/openh1/BUILD_COMMIT                  the commit it was built from (tools/rig/f8-moment builds at it)
     share/openh1/vr                            only in the VR build's (--vr): install.sh's sign of it
     share/openh1/steam/<kind>.png              Steam's library artwork, which install.sh gives its shortcut
                                                (port/assets/steam, tools/steam_art.py; the VR build's OpenH1 VR's)
@@ -43,6 +44,7 @@ import argparse
 import platform
 import shutil
 import stat
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -186,6 +188,11 @@ def stage_tree(dist: Path, executable: Path, library: Optional[Path], notices: I
     # (the textures', fonts' and menus' bytes, beside the build's executable:
     # port/linux/src/embedded_assets.h)
     _copy(executable.parent / ASSETS, dist / "share" / NAME / ASSETS)
+    # (the commit the tree was built from, where the checkout says: tools/rig/f8-moment builds a report's moment
+    # at it, so the recording's bake key is the player's and their bake file is read)
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+    if commit.returncode == 0 and commit.stdout.strip():
+        (dist / "share" / NAME / "BUILD_COMMIT").write_text(commit.stdout.strip() + "\n")
     if vr:
         (dist / "share" / NAME / "vr").write_text(
             "The VR build (HALO_VR). install.sh installs it in ~/Applications/OpenH1-VR, beside the other build.\n")

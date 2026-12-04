@@ -90,6 +90,13 @@ generation, xgpu_vulkan_lt.h's xgpu_vulkan_lt_settings_generation: the
 replay's rt_set, debug.agent_link's "set"), *seen then the current one. A
 setting read once is read again where this says so */
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen);
+/* a stamp of the named lt2 kernels (count of them): it changes when any one's
+pipeline is drawn from other words than before (a reload's: the replay's
+rt_reload, debug.agent_link's reload), never at their first making. A pass
+made once a bake or a load (the movers' probes, the bake, the reflections'
+scales) keeps the stamp it ran with and runs again when it changes, so a
+reloaded kernel's fix is seen without a map's load */
+unsigned xgpu_vulkan_lt2_kernels_stamp(const char *const *sources, int count);
 
 /* ---------- lt2's light as its readers read it (frame lane, lane B: lt/lt2_light_read.glsl)
 
@@ -344,6 +351,13 @@ int xgpu_vulkan_lt2_dispatch(struct xgpu_vulkan_lt2_frame *frame, const char *ke
 as an earlier kernel wrote them (VkDispatchIndirectCommand) */
 int xgpu_vulkan_lt2_dispatch_indirect(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, int buffer_slot,
 	uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count);
+/* the piece of outside work lt2's dispatches share (xgpu_vulkan_lt2.c's
+lt2_section) ended now, its barrier after the work recorded: by a caller that
+dispatches between the stream's draws (the glass and water traces,
+xgpu_vulkan_lt2_reflect.c), before the draws resume. Left open, the
+piece's end was recorded at the next dispatch, inside the render pass begun
+meanwhile (VUID-vkCmdPipelineBarrier-srcStageMask-09556) */
+void xgpu_vulkan_lt2_section_end(void);
 /* the kernel's pipeline made now, on the pipeline thread (as the map loads) */
 void xgpu_vulkan_lt2_kernel_prepare(const char *kernel);
 /* a lane's image at the frame's size: sampled and a storage image, made
@@ -415,6 +429,12 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
+/* 1 where the frame's scene has a structure the bake takes (a lattice: a
+structure instance at the world's place with lightmapped triangles), 0
+none (the menu's sky box): then lt2 has no still light anywhere, and an
+object's is the BSP's default lighting (lane G's movers); as _begin found
+it this frame */
+int xgpu_vulkan_lt2_bake_lattice(void);
 /* one more each time a bake is made whole (a whole bake, a cache's read, a
 bake_changed region baked again): a reader of the bake that waits for a
 change's bake compares it with its value at the change */
@@ -467,6 +487,9 @@ int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3]);
 /* the map's lights let go (its still set, its grid): where the scene lets the
 map go (xgpu_vulkan_rt.c, beside xgpu_vulkan_lt_lights_forget) */
 void xgpu_vulkan_lt2_lights_forget(void);
+/* the lane's pipelines asked for as the map loads (its objects' glows',
+lt/lt2_lights_glow.comp), and the map's glows' log said again */
+void xgpu_vulkan_lt2_lights_prepare(void);
 
 /* ---------- lane F: direct (xgpu_vulkan_lt2_direct.c, lt/lt2_direct.frag, lt/lt2_tiles.comp)
 

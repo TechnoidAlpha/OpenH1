@@ -99,21 +99,26 @@ vec2 projected(vec4 t)
 }
 
 // (the vertex program's: xgpu_spirv.h's XGPU_SPIRV_LOCATION_*)
-#ifdef MODEL
-// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength)
+// (a model's vertex colours: the light, its alpha the planar fog's share; the reflection's tint and strength; and
+// the vertex's fog, the fog register's factor by draw.material.w's function: model_fog. Declared in the structure's
+// variant too, which reads none of them: every vertex shader of the stream hands them on (xgpu_spirv.c's xD0, xD1,
+// xFog), and an output no input takes is a validation warning)
 layout(location = 0) in vec4 d0;
 layout(location = 1) in vec4 d1;
-// (the vertex's fog, the fog register's factor by draw.material.w's function: model_fog)
 layout(location = 6) in float fog_in;
-#endif
 layout(location = 2) in vec4 t0;
 layout(location = 3) in vec4 t1;
 layout(location = 4) in vec4 t2;
 layout(location = 5) in vec4 t3;
 layout(location = 7) in vec4 world_normal;
 layout(location = 8) in vec3 world_position;
+#ifndef MODEL
+// (the structure's frame, which only the structure's vertex shader hands on (xgpu_spirv.c's environment lighting:
+// key.lighting XGPU_LIGHTING_ENVIRONMENT, xgpu_vulkan_stream.c's material_draw); a model's has none, so its variant
+// reads none: an input no output feeds is undefined (VUID-RuntimeSpirv-OpEntryPoint-08743))
 layout(location = 9) in vec3 world_binormal;
 layout(location = 10) in vec3 world_tangent;
+#endif
 // (the position this frame and the frame before, x, y and w as the screen's conversion has them)
 layout(location = 13) in vec3 motion_current;
 layout(location = 14) in vec3 motion_previous;
@@ -140,12 +145,19 @@ layout(location = 4) out uvec4 guides;
 // to the lit colour (lt/compose.frag: (1 - a) colour + rgb; lt/material.glsl's material_model_at); 0 none (the
 // structure's, whose fog is drawn after it by the fog's own passes)
 layout(location = 5) out vec4 fog;
-// (HALO_LT_MATERIAL_CHECK, where its attachment is bound: the evaluation's T and M, against classic's own texture
-// pass's, xgpu_vulkan_stream.c's check)
-layout(location = 6) out vec4 check;
+// (HALO_LT_MATERIAL_CHECK, the CHECK variants, whose pipelines alone have their attachments bound: the evaluation's
+// T and M, against classic's own texture pass's, xgpu_vulkan_stream.c's check)
 // (HALO_LT_MATERIAL_CHECK: the pixel's class, the check's coverage: 0.25 the structure's, 0.5 a model's, 0.75 the
 // first-person weapon's; 0 none; gba the structure's self-illumination S, gamma)
+#ifdef CHECK
+layout(location = 6) out vec4 check;
 layout(location = 7) out vec4 klass;
+#else
+// (not checking: no attachment at 6 or 7, so no output there (a write to an output with no attachment is a
+// validation warning, the log's noise); written as plain values the compiler drops)
+vec4 check;
+vec4 klass;
+#endif
 
 #include "material.glsl"
 

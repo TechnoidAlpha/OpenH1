@@ -87,6 +87,8 @@ against the truth export's lights.json at the same tick.
 #include "halo_dynamic_lights.h"
 #include "lt_lights.h"
 #include "lt_lights_inputs.h"
+#include "lt_sky_fill.h"
+#include "lt_sun_k.h"
 #include "world_rt.h"
 #include "lt_light_colour.h"
 
@@ -560,8 +562,53 @@ static void lt_gather_sky(struct lt_inputs *in)
 		out->diameter = light->diameter;
 		out->flags = (unsigned int)light->flags;
 	}
+	/* (each narrow sun at the strength the level's own bake shows it, the
+	others its fills: lt_sun_k.c; 1 where the bake does not tell) */
+	if (in->version)
+	{
+		float scales[LT_INPUTS_SKY_LIGHTS];
+
+		for (index = 0; index < in->sky_light_count; index++)
+		{
+			scales[index] = in->sky_lights[index].diameter < LT_SKY_FILL_NARROWEST && in->sky_lights[index].power > 0.0f ?
+				lt_sun_bake_k(sky_index, (int)index, in->sky_light_count, in->sky_lights) : 1.0f;
+		}
+		for (index = 0; index < in->sky_light_count; index++)
+			in->sky_lights[index].power *= scales[index];
+	}
 	memcpy(in->ambient_color, sky + LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET, sizeof(in->ambient_color));
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));
+}
+
+/* (object_lights.c) the game's default lighting of an object */
+extern struct render_lighting const default_object_lighting;
+
+/* the BSP's default lighting, as object_lights.c's lights_distant_lighting
+_at_point takes it where no lightmap is under an object: the BSP's own where
+its ambient's red is not 0, else the game's; its two distant lights */
+static void lt_gather_default(struct lt_inputs *in)
+{
+	struct structure_bsp *bsp = global_structure_bsp_get();
+	struct render_lighting const *lighting;
+	int light;
+
+	in->has_default = 0;
+	if (!bsp)
+		return;
+	lighting = bsp->default_lighting.ambient_color.red != 0.0f ? &bsp->default_lighting : &default_object_lighting;
+	in->has_default = 1;
+	in->default_ambient[0] = lighting->ambient_color.red;
+	in->default_ambient[1] = lighting->ambient_color.green;
+	in->default_ambient[2] = lighting->ambient_color.blue;
+	for (light = 0; light < 2; light++)
+	{
+		in->default_color[light][0] = lighting->distant_lights[light].color.red;
+		in->default_color[light][1] = lighting->distant_lights[light].color.green;
+		in->default_color[light][2] = lighting->distant_lights[light].color.blue;
+		in->default_direction[light][0] = lighting->distant_lights[light].direction.i;
+		in->default_direction[light][1] = lighting->distant_lights[light].direction.j;
+		in->default_direction[light][2] = lighting->distant_lights[light].direction.k;
+	}
 }
 
 /* (object_lights.c) whether a light's colour and power change only with its
@@ -1535,6 +1582,7 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
 	reading of the globals' texture) */
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
+	lt_gather_default(in);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
 	written = lt_lights_build_list(in, in_lights, lt.lights);
 	lt.frame++;

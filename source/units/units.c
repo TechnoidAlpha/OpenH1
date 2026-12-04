@@ -703,6 +703,7 @@ symbols in this file:
 #include "demo.h" /* port: port/linux/game/demo.c */
 #include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
 #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
+#include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
 
 /* port: the control and animation impulses the host's actors give their
 units go to the clients' copies (port/linux/game/network_actors.c) */
@@ -2879,6 +2880,11 @@ void unit_died(
 		}
 
 		unit->unit.time_of_death = game_time_get();
+#ifdef HALO_PORT_RAGDOLLS
+		/* port: the body may go limp, a ragdoll's pose drawn for it from the
+		next tick (port/linux/game/ragdolls.c; only the picture) */
+		ragdolls_unit_died(unit_index);
+#endif
 	}
 
 	unit->unit.flags &= ~(

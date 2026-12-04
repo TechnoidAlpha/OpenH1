@@ -58,7 +58,13 @@ static struct
 		const char *source;
 		VkShaderModule module;
 		VkPipeline pipeline;
+		/* (the module its pipeline was last made from, and the stamp its
+		change to another was given: xgpu_vulkan_lt2_kernels_stamp) */
+		VkShaderModule drawn;
+		unsigned stamp;
 	} kernels[LT2_KERNELS_MOST];
+	/* the stamps given so far (xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned stamps;
 	/* a reload's (xgpu_vulkan_lt_shaders_reloads): the reloads seen, and
 	the pipelines it let go of, each destroyed once the GPU is done with
 	the submission it was last recorded in */
@@ -112,6 +118,11 @@ static struct
 	/* the slots a dispatch wrote whose image is no storage image, said
 	once each */
 	uint32_t said_unwritable[(LT2_IMAGES + 31) / 32];
+	/* a piece of dispatches found left open into a pass, said once
+	(lt2_section_close) */
+	int said_unended;
+	/* the kernel the piece's last dispatch ran (said with it) */
+	const char *section_kernel;
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -344,6 +355,27 @@ static int lt2_uint(const struct xgpu_vulkan_image *image)
 
 /* ---------- kernels */
 
+/* kernel k's pipeline made from module: a stamp given where it was made
+from another before (a reload's words drawn from now) */
+static void lt2_kernel_drawn(int k, VkShaderModule module)
+{
+	if (lt2.kernels[k].drawn && lt2.kernels[k].drawn != module)
+		lt2.kernels[k].stamp = ++lt2.stamps;
+	lt2.kernels[k].drawn = module;
+}
+
+unsigned xgpu_vulkan_lt2_kernels_stamp(const char *const *sources, int count)
+{
+	unsigned most = 0;
+	int k, s;
+
+	for (s = 0; s < count; s++)
+		for (k = 0; k < LT2_KERNELS_MOST && lt2.kernels[k].source; k++)
+			if (!strcmp(lt2.kernels[k].source, sources[s]) && lt2.kernels[k].stamp > most)
+				most = lt2.kernels[k].stamp;
+	return most;
+}
+
 /* a map's preparation's kernels being made on threads of their own
 (xgpu_vulkan_lt2_kernel_prepare, below) */
 #define LT2_PREPARE_THREADS_MOST 8
@@ -412,12 +444,14 @@ static int lt2_kernel_index(const char *kernel, int make)
 			{
 				host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: built in", kernel);
 				lt2.kernels[k].module = built_in;
+				lt2_kernel_drawn(k, built_in);
 				return k;
 			}
 			host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: its pipeline not made", kernel);
 			lt2.kernels[k].pipeline = VK_NULL_HANDLE;
 			return -1;
 		}
+		lt2_kernel_drawn(k, lt2.kernels[k].module);
 	}
 	return lt2.kernels[k].pipeline ? k : -1;
 }
@@ -474,6 +508,7 @@ static void lt2_kernels_taken(void)
 		}
 		lt2.kernels[index].pipeline = lt2.making[k].pipeline;
 		lt2.kernels[index].module = lt2.making[k].module;
+		lt2_kernel_drawn(index, lt2.making[k].module);
 		made++;
 	}
 	clock_gettime(CLOCK_MONOTONIC, &now);
@@ -512,6 +547,12 @@ static void lt2_kernels_reload(void)
 	}
 	/* (a reload while one is being made: taken once that one is) */
 	if (lt2.reloads_seen == reloads)
+		return;
+	/* (and while a map's preparation's kernels are made on their threads
+	(lt2_prepare_batch): taken once they are, so a thread never makes a
+	pipeline from a module this reload let go of, nor one left with no module
+	named (its stamp then given from none, the reload's kernel never made) */
+	if (__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
 		return;
 	lt2.reloads_seen = reloads;
 	lt2.making_count = 0;
@@ -631,7 +672,7 @@ so); wait: until they are, drawing the loading screen meanwhile */
 static int lt2_prepare_batch_finish(int wait)
 {
 	struct timespec now;
-	int k, made;
+	int k, made, threads;
 
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) && !lt2_prepare_batch.count)
 		return 1;
@@ -647,19 +688,28 @@ static int lt2_prepare_batch_finish(int wait)
 	}
 	for (k = 0; k < lt2_prepare_batch.started; k++)
 		pthread_join(lt2_prepare_batch.threads[k], NULL);
+	threads = lt2_prepare_batch.started;
 	lt2_prepare_batch.started = 0;
 	__atomic_store_n(&lt2_prepare_batch.running, 0, __ATOMIC_RELEASE);
 	made = 0;
 	for (k = 0; k < lt2_prepare_batch.count; k++)
 	{
-		lt2_prepare_queued[lt2_prepare_batch.kernels[k]] = 0;
-		made += lt2.kernels[lt2_prepare_batch.kernels[k]].pipeline != VK_NULL_HANDLE;
+		int index = lt2_prepare_batch.kernels[k];
+
+		lt2_prepare_queued[index] = 0;
+		/* (its stamp given here, on the stream's thread, as where a pipeline
+		is made in turn: lt2_kernel_drawn) */
+		if (lt2.kernels[index].pipeline != VK_NULL_HANDLE)
+		{
+			lt2_kernel_drawn(index, lt2.kernels[index].module);
+			made++;
+		}
 	}
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: %d of %d kernels made in %.2f s on %d threads%s", made,
 		lt2_prepare_batch.count, (double)(now.tv_sec - lt2_prepare_batch.began.tv_sec) +
 		(double)(now.tv_nsec - lt2_prepare_batch.began.tv_nsec) / 1.0e9,
-		lt2_prepare_batch.started ? lt2_prepare_batch.started : 1,
+		threads ? threads : 1,
 		lt2_prepare_batch.stop ? " (stopped)" : wait ? "" : ", lt2 drawn from now");
 	/* (the pipeline cache's next save writes them: a map's preparation's, which
 	saves only where pipelines are new, and the exit's) */
@@ -1041,9 +1091,30 @@ static void lt2_section_close(void)
 	commandBuffer-recording: the end's barrier recorded into it). The
 	submission ended the piece: the next begins with its full barrier) */
 	if (lt2.section_serial == xgpu_vulkan_serial())
-		xgpu_vulkan_outside_end(lt2.section);
+	{
+		/* (but not into a pass begun since in the same command buffer (a
+		draw after a dispatch made between draws, the piece not ended there:
+		xgpu_vulkan_lt2_section_end): a dynamic rendering instance, where a
+		barrier of every stage is undefined (VUID-vkCmdPipelineBarrier-
+		srcStageMask-09556, an NVIDIA GPU's device lost). Said once: a caller
+		that should end its piece) */
+		if (!xgpu_vulkan_inside_pass(lt2.section))
+			xgpu_vulkan_outside_end(lt2.section);
+		else if (!lt2.said_unended)
+		{
+			lt2.said_unended = 1;
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: a piece of dispatches left open into a pass begun since, its last "
+				"%s: its end's barrier not recorded there", lt2.section_kernel ? lt2.section_kernel : "(none)");
+		}
+	}
 	lt2.open = 0;
 	lt2.named_count = 0;
+	xgpu_vulkan_outside_close_before_pass(NULL);
+}
+
+void xgpu_vulkan_lt2_section_end(void)
+{
+	lt2_section_close();
 }
 
 static int lt2_named(const struct xgpu_vulkan_image *image)
@@ -1098,6 +1169,9 @@ static VkCommandBuffer lt2_section(struct xgpu_vulkan_lt2_frame *frame)
 	lt2.section = xgpu_vulkan_outside_begin(read, reads, wrote, writes);
 	lt2.section_serial = xgpu_vulkan_serial();
 	lt2.open = 1;
+	/* (ended before the next pass begins, wherever the dispatches' caller
+	leaves it open: no pass inside it, none after it without its barrier) */
+	xgpu_vulkan_outside_close_before_pass(lt2_section_close);
 	return lt2.section;
 }
 
@@ -1134,6 +1208,7 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	if (!sets[0] || !sets[1])
 		return 0;
 	commands = lt2_section(frame);
+	lt2.section_kernel = kernel;
 	dynamic = (uint32_t)internal->uniforms.offset;
 	xgpu_vulkan_work_timed(commands, kernel, 0);
 	lt2.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k].pipeline);
@@ -1178,6 +1253,7 @@ void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, 
 		return;
 	/* (in the frame's piece, its barrier before the work after it) */
 	commands = lt2_section(frame);
+	lt2.section_kernel = "a buffer's fill";
 	lt2.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(buffer), offset, size ? size : VK_WHOLE_SIZE, value);
 }
 
@@ -1195,6 +1271,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
+	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_scale_down.comp");

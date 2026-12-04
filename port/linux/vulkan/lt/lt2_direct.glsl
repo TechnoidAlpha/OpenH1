@@ -51,9 +51,13 @@
 // the heat map's scale (its yellow)
 #define LT2_DIRECT_CAP 6
 // a changing light's ray at a pixel: none below LOW of the pixel's strongest light's unshadowed light, its own ray
-// wholly from HIGH, a smooth blend between (lt2_direct.comp); at most this many rays a pixel
-#define LT2_DIRECT_TRACE_LOW 0.1
-#define LT2_DIRECT_TRACE_HIGH 0.3
+// wholly from HIGH, a smooth blend between (lt2_direct.comp); at most this many rays a pixel. Low, so that every light
+// that matters has its own ray: the untraced share is shadowed by the traced lights' mean visibility, and where the
+// strongest light is the one a wall blocks (a point under an overhang), that mean is 0 and a weaker light that does
+// reach the point was dropped with it (lane A's reference, every light by its own ray, kept it: b30's structure
+// shade). The cap (the cell's list strongest first) bounds the cost
+#define LT2_DIRECT_TRACE_LOW 0.01
+#define LT2_DIRECT_TRACE_HIGH 0.03
 #define LT2_DIRECT_TRACED_MOST 8
 // a tile's candidates before they are merged and culled; the distinct cluster lists a tile merges
 #define LT2_TILE_CANDIDATES 256u

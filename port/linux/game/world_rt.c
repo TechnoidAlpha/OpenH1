@@ -264,6 +264,9 @@ this map, world_rt_material_of) */
 	int render_geometry, budgeted;
 	unsigned long long budget, render_bytes, skinned_bytes;
 	int past_logged;
+	/* (said: the objects traced as their own permutations; the last said) */
+	int permuted_said;
+	long permuted_last;
 	/* (why the last definition_render made no mesh as drawn, and how many
 	such definitions were said: world_rt_definition's log) */
 	char const *render_why;
@@ -2191,6 +2194,9 @@ static void world_rt_preload(void)
 	world_rt.preloaded = 1;
 	if (!world_rt.render_geometry)
 		return;
+	/* (the placed objects' choices of permutations: each one's mesh made
+	here with the rest) */
+	world_rt_source_permutations_gather();
 	memset(&counted, 0, sizeof(counted));
 	count = world_rt_source_definitions(NULL, 0);
 	definitions = count > 0 ? malloc(sizeof(*definitions) * (size_t)count) : NULL;
@@ -2351,19 +2357,35 @@ void world_rt_frame(unsigned long frame)
 		as drawn) */
 		unsigned int kind = structure ? WORLD_RT_STRUCTURE : object->first_person && world_rt.render_geometry ?
 			WORLD_RT_PLAYER : WORLD_RT_OBJECT;
-		/* (with the ray-traced lighting, one that casts no shadow, b30's
-		ring overhead: its own mask, which the pass's sun leaves out, as the
-		game draws it no shadow and the lightmap has none of it) */
-		if (kind == WORLD_RT_OBJECT && object->shadowless && lt_lights_pass_on())
-			kind = WORLD_RT_SHADOWLESS;
+
 		short node_count, node_index, permutation_count;
 		int fixture_lit;
 
 		/* (as drawn: at the detail it is drawn at, render_model's) */
-		definition = world_rt_definition(object->definition,
-			world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0);
+		{
+			short code = world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0;
+
+			definition = world_rt_definition(object->definition, code);
+			/* (said: an object of its own permutations' mesh, how it went in;
+			a few, once each) */
+			if (code >= WORLD_RT_DETAILS / WORLD_RT_DETAIL_PERMUTATIONS && world_rt.permuted_said < 16 &&
+				world_rt.permuted_last != object->id)
+			{
+				world_rt.permuted_said++;
+				world_rt.permuted_last = object->id;
+				platform_log("world rt: object %08lx (%s) traced as its own permutations (detail code %d), as %s",
+					(unsigned long)object->id, world_rt_source_name(object->definition), (int)code,
+					kind == WORLD_RT_STRUCTURE ? "the structure (owner 0)" : "an object");
+			}
+		}
 		if (!definition || definition->node_count <= 0)
 			continue;
+		/* port: an object whose definition says it casts no shadow (b30's
+		ring overhead, foliage and trees outside the lightmap's placements)
+		casts the ray-traced sun's all the same, the maintainer's choice: the
+		flag left such a shadow to the lightmap, which held it only where it
+		lightmapped them; lt2 traces the sun (WORLD_RT_SHADOWLESS no longer
+		given) */
 		world_rt.adding_object = object->id;
 		world_rt.adding_definition = definition->drawn ? object->definition : -1;
 		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
@@ -2428,12 +2450,14 @@ void world_rt_frame(unsigned long frame)
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+				definition->drawn)
 				world_rt.instance_glows[count - 1] = 1;
 			/* (its additive parts' glows, on their nodes as posed; none of a
 			light fixture lit live: its light is its spot, its lens's glow that
-			light seen) */
-			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
+			light seen. port: a held weapon's too, lt2's light of its own,
+			xgpu_vulkan_rt_glowing) */
+			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->shadowless &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
 				world_rt_glows_add(definition, object->id, owner, node_count, &count);
 			/* (measuring: whether the first-person body's nodes move) */
@@ -2466,14 +2490,17 @@ void world_rt_frame(unsigned long frame)
 					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
 				/* (else its glowing parts the light tree's emitters, as its
 				node's render mesh: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+					definition->drawn)
 					world_rt.instance_glows[count - 1] = 1;
 			}
 		}
 		/* (its additive parts' glows, on their nodes, moved with it; as
-		above, none of a light fixture lit live, nor of a held weapon: its
-		glow's light is the game's own lights' as before it was in the scene) */
-		if (definition->glow_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held &&
+		above, none of a light fixture lit live. A held weapon's too: lt2
+		takes each glowing object as a light of its own, a needler's in its
+		holder's hand lighting the ground about it (xgpu_vulkan_rt.c's
+		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
+		if (definition->glow_count > 0 && !object->shadowless && !fixture_lit &&
 			lt_lights_pass_on())
 			world_rt_glows_add(definition, object->id, owner, node_count, &count);
 	}
@@ -2603,10 +2630,13 @@ void world_rt_map_unloaded(void)
 	world_rt.sent_colour_count = 0;
 	/* (the objects' classes are the map's: a handle may be another's in the next) */
 	world_rt_source_still_forget();
+	world_rt_source_permutations_forget();
 	world_rt.full_logged = 0;
 	world_rt.count_triangles = 0;
 	world_rt.render_bytes = world_rt.skinned_bytes = 0;
 	world_rt.past_logged = 0;
+	world_rt.permuted_said = 0;
+	world_rt.permuted_last = -1;
 	if (world_rt.definitions)
 	{
 		long index;

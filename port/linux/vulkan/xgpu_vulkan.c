@@ -1620,6 +1620,9 @@ static struct
 	recording, a pass or work outside passes begun), and the count and the
 	commands of the last xgpu_vulkan_outside_begin */
 	uint64_t outside_work, outside_begun;
+	/* the open piece's close, before the next pass
+	(xgpu_vulkan_outside_close_before_pass) */
+	void (*outside_close)(void);
 	VkCommandBuffer outside_begun_commands;
 	/* the tag the interval ending next takes, and who is told each frame's
 	own time (xgpu_vulkan_gpu_time_tag) */
@@ -6097,6 +6100,16 @@ int xgpu_vulkan_outside_current(VkCommandBuffer commands)
 		vk.segments[vk.segment_count - 1].commands == commands;
 }
 
+void xgpu_vulkan_outside_close_before_pass(void (*close)(void))
+{
+	vk.outside_close = close;
+}
+
+int xgpu_vulkan_inside_pass(VkCommandBuffer commands)
+{
+	return commands && vk.recording && vk.pass_active && commands == vk.pass_commands;
+}
+
 void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 {
 	xgpu_vulkan_work_timed(commands, NULL, 1);
@@ -8278,6 +8291,15 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 	if (!size_of)
 		return 0;
 	recording_begin();
+	/* (a piece of outside work kept open by its maker ended first: its
+	barrier before the pass, as the pass's draws may read what it wrote) */
+	if (vk.outside_close)
+	{
+		void (*close)(void) = vk.outside_close;
+
+		vk.outside_close = NULL;
+		close();
+	}
 	memset(&rendering, 0, sizeof(rendering));
 	rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
 	rendering.renderArea.extent.width = size_of->description.width;
@@ -9118,13 +9140,30 @@ static VkDescriptorSet occlusion_set(void)
 	lt_glass_image.imageView = lt_glass->sampled;
 	lt_sky_image = field_image;
 	lt_sky_image.imageView = lt_sky->sampled;
-	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
 	{
-		struct xgpu_vulkan_image *read = vk.lt2_read[index] && vk.lt2_read[index]->sampled ? vk.lt2_read[index] :
-			vk.rt_bounce_stand_in;
+		/* (lt2's readers' images with a nearest sampler: lt/lt2_light_read.glsl
+		only fetches them, and some are integer images (the pre-pass's inputs
+		and guides, RGBA32_UINT), which a linear sampler may not name:
+		VUID-vkCmdDraw-magFilter-04553) */
+		struct xgpu_vulkan_sampler_description point;
+		VkSampler nearest;
 
-		lt2_read_images[index] = field_image;
-		lt2_read_images[index].imageView = read->sampled;
+		memset(&point, 0, sizeof(point));
+		point.minify = point.magnify = XGPU_VULKAN_FILTER_POINT;
+		point.mip = XGPU_VULKAN_MIP_NONE;
+		point.address[0] = point.address[1] = point.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
+		point.anisotropy = 1;
+		nearest = xgpu_vulkan_sampler(&point);
+		for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+		{
+			struct xgpu_vulkan_image *read = vk.lt2_read[index] && vk.lt2_read[index]->sampled ? vk.lt2_read[index] :
+				vk.rt_bounce_stand_in;
+
+			lt2_read_images[index] = field_image;
+			lt2_read_images[index].imageView = read->sampled;
+			if (nearest)
+				lt2_read_images[index].sampler = nearest;
+		}
 	}
 	memset(writes, 0, sizeof(writes));
 	for (index = 0; index < OCCLUSION_IMAGES; index++)

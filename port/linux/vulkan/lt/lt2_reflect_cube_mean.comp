@@ -2,7 +2,19 @@
 //
 // lt2, lane H (lt2_reflect_scale.glsl): one cube map's mean lum(C^2.2) over the sphere (a model's classic term: its
 // reflection is linear in the cube's texel), over 1024 directions of a Fibonacci sphere (equal solid angles), into
-// LT2_SCALE_CUBE_MEANS + its slot. Its faces in the lane's slots, own.cube.x a material whose cube map it is. One group.
+// LT2_SCALE_CUBE_MEANS + its slot; and the cube's own blur, into LT2_SCALE_CUBE_BLURS + its slot. Its faces in the
+// lane's slots, own.cube.x a material whose cube map it is. One group.
+//
+// The blur: classic's reflection is a mirror lookup into this cube map, so the sharpest a reflection of its art ever
+// showed is the cube's own detail. A cube painted soft, or made from a blurred capture, or no larger than a few
+// texels a face, gave a dull sheen; a crisp one a mirror. Measured as the cube's angular correlation: its luminance
+// (as stored: as seen) at each direction against the direction turned by an angle t across it, the mean squared
+// difference S(t) for t from 0.01 to 1.28 radians, doubling; with the luminance's variance s2 (S at angles past the
+// correlation: 2 s2), the angle where S first reaches s2 is the correlation angle tc. A field blurred by a Gaussian of
+// angular deviation w has S(t) = 2 s2 (1 - exp(-t^2 / 4 w^2)): S = s2 at t = 2 w sqrt(ln 2), so w = tc / 1.665. A GGX
+// lobe of alpha spreads its reflected directions by about sqrt(2) alpha each way (twice its half vector's alpha /
+// sqrt(2)), so alpha = w / sqrt(2), and the linear roughness lt2 keeps is sqrt(alpha). A cube of no detail at all (a
+// flat colour: no variance) showed no reflection's detail: the widest, 1.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 cube;
@@ -14,28 +26,86 @@ layout(local_size_x = 256) in;
 
 #define SCALE lt2_buffers[LT2_SCALE_BUFFER].words
 #define DIRECTIONS 1024u
+#define ANGLES 8
+#define ANGLE_FIRST 0.01
 
 shared float sums[256];
+shared float structure[ANGLES][256];
+shared float moments[2][256];
 
 void main()
 {
     uint thread = gl_LocalInvocationID.x;
-    float sum = 0.0;
+    float sum = 0.0, first = 0.0, second = 0.0;
+    float differences[ANGLES];
+    for (int a = 0; a < ANGLES; a++)
+        differences[a] = 0.0;
     for (uint k = thread; k < DIRECTIONS; k += 256u)
     {
         float z = 1.0 - (2.0 * float(k) + 1.0) / float(DIRECTIONS), r = sqrt(max(1.0 - z * z, 0.0));
         float phi = 2.39996323 * float(k);
-        sum += lt2_scale_luminance(pow(lt2_scale_cube(vec3(r * cos(phi), r * sin(phi), z)), vec3(2.2)));
+        vec3 d = vec3(r * cos(phi), r * sin(phi), z);
+        vec3 c = lt2_scale_cube(d);
+        sum += lt2_scale_luminance(pow(c, vec3(2.2)));
+        float seen = lt2_scale_luminance(c);
+        first += seen;
+        second += seen * seen;
+        // (a direction across d, turned about d by the direction's own angle: every way across over the sphere)
+        vec3 a0 = normalize(abs(d.z) < 0.9 ? cross(d, vec3(0.0, 0.0, 1.0)) : cross(d, vec3(1.0, 0.0, 0.0)));
+        vec3 b0 = cross(d, a0);
+        float turn = 0.7548777 * float(k) * 6.2831853;
+        vec3 across = a0 * cos(turn) + b0 * sin(turn);
+        for (int a = 0; a < ANGLES; a++)
+        {
+            float t = ANGLE_FIRST * exp2(float(a));
+            float there = lt2_scale_luminance(lt2_scale_cube(d * cos(t) + across * sin(t)));
+            differences[a] += (seen - there) * (seen - there);
+        }
     }
     sums[thread] = sum;
+    moments[0][thread] = first;
+    moments[1][thread] = second;
+    for (int a = 0; a < ANGLES; a++)
+        structure[a][thread] = differences[a];
     barrier();
     for (uint half_width = 128u; half_width > 0u; half_width >>= 1)
     {
         if (thread < half_width)
+        {
             sums[thread] += sums[thread + half_width];
+            moments[0][thread] += moments[0][thread + half_width];
+            moments[1][thread] += moments[1][thread + half_width];
+            for (int a = 0; a < ANGLES; a++)
+                structure[a][thread] += structure[a][thread + half_width];
+        }
         barrier();
     }
     uint slot = table.words[LT2_EVAL_WORDS(own.cube.x) + LT2_EVAL_CUBE_SLOT];
-    if (thread == 0u && slot != 0u && slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS)
-        SCALE[LT2_SCALE_CUBE_MEANS + slot] = floatBitsToUint(sums[0] / float(DIRECTIONS));
+    if (thread != 0u || slot == 0u || slot >= LT2_SCALE_CUBE_SLOTS)
+        return;
+    SCALE[LT2_SCALE_CUBE_MEANS + slot] = floatBitsToUint(sums[0] / float(DIRECTIONS));
+    // (the correlation angle: where S first reaches the variance, between the angles about it in log t)
+    float mean = moments[0][0] / float(DIRECTIONS);
+    float variance = max(moments[1][0] / float(DIRECTIONS) - mean * mean, 0.0);
+    float angle = ANGLE_FIRST * exp2(float(ANGLES - 1));
+    if (variance > 1.0e-6)
+    {
+        float before = 0.0, before_t = 0.0;
+        for (int a = 0; a < ANGLES; a++)
+        {
+            float s = structure[a][0] / float(DIRECTIONS), t = ANGLE_FIRST * exp2(float(a));
+            if (s >= variance)
+            {
+                angle = a == 0 ? t : exp2(mix(log2(before_t), log2(t), clamp((variance - before) /
+                    max(s - before, 1.0e-12), 0.0, 1.0)));
+                break;
+            }
+            before = s;
+            before_t = t;
+        }
+    }
+    float alpha = angle / 1.665 / 1.41421356;
+    float roughness = variance > 1.0e-6 ? clamp(sqrt(alpha), 0.0, 1.0) : 1.0;
+    // (0 is "not measured": a measured mirror is the least above it)
+    SCALE[LT2_SCALE_CUBE_BLURS + slot] = floatBitsToUint(max(roughness, 1.0e-3));
 }

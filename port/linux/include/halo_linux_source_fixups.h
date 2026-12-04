@@ -109,6 +109,12 @@ void render_interpolation_object_origin(long object_index, union real_point3d *o
 void render_interpolation_unit_camera_position(long unit_index, union real_point3d *position);
 /* where the last frame drew a local player's view from, if it drew one */
 unsigned char render_interpolation_drawn_view_position(short local_player_index, union real_point3d *position);
+/* how long ago this frame's time was read: what the frame draws from now is
+carried on by it (source/main/main.c) */
+float main_frame_lead_seconds(void);
+/* debug.network_test_view: a local player's view as a frame takes it to draw (port/linux/game/network_test.c) */
+void network_test_view_drawn(short local_player_index, union real_point3d const *position,
+	union real_vector3d const *forward);
 /* debug.network_test_elevator's frames (port/linux/game/network_test.c) */
 void network_test_elevator_frame(void);
 /* a widget's shape (an antenna's chain, a cloth flag's grid), stepped in the

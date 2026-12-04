@@ -1751,6 +1751,10 @@ enum
 	world_rt_lamps), not a light: the backend takes the frame's whole
 	(xgpu_vulkan_lt_lights.c's xgpu_vulkan_lt_object_lamps) */
 	XGPU_LT_LIGHT_OBJECT_EMITTER,
+	/* the BSP's default lighting, not a light (lt_lights.h has its
+	members): the backend keeps the window's last (xgpu_vulkan_lt_lights.c's
+	xgpu_vulkan_lt_default_lighting) */
+	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
 };
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags: an additive part drawn
 from both sides, which glows toward both */

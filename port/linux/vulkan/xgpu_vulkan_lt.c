@@ -136,6 +136,18 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
 }
 
+const char *xgpu_vulkan_lt_shader_folder(void)
+{
+	if (!lt_shader_folder_read)
+	{
+		const char *given = getenv("HALO_LT_SHADER_DIR");
+
+		snprintf(lt_shader_folder, sizeof(lt_shader_folder), "%s", given ? given : "");
+		lt_shader_folder_read = 1;
+	}
+	return lt_shader_folder;
+}
+
 unsigned xgpu_vulkan_lt_shaders_reloads(void)
 {
 	return __atomic_load_n(&lt_kernels_reloads, __ATOMIC_ACQUIRE);
@@ -335,6 +347,11 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model.frag", lt_material_draw_model_spirv,
 			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
+		/* (the same with the check's outputs: HALO_LT_MATERIAL_CHECK) */
+		{ "material_draw_check.frag", lt_material_draw_check_spirv,
+			sizeof(lt_material_draw_check_spirv) / sizeof(uint32_t) },
+		{ "material_draw_model_check.frag", lt_material_draw_model_check_spirv,
+			sizeof(lt_material_draw_model_check_spirv) / sizeof(uint32_t) },
 		/* (the light applied once: xgpu_vulkan_lt_compose) */
 		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
 		/* (the sky map: xgpu_vulkan_lt_sky.c) */

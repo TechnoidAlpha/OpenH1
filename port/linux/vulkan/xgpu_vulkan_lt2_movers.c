@@ -26,6 +26,7 @@ are lane D's, read in the kernel (lt2_lights.glsl's lt2_still_row).
 
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_movers_grid.h"
+#include "xgpu_vulkan_lt_lights.h"
 #include "host.h"
 
 #include <stddef.h>
@@ -65,7 +66,9 @@ static struct
 	int filled_skyless, sky_seen;
 	/* HALO_LT2_MOVERS_DEBUG=1 (read once): the movers view shows the grid's
 	state at objects' pixels (lt/lt2_movers.comp); and what was said */
-	int debug_read, debug, said_live, said_fill, said_whole, said_failed;
+	int debug_read, debug, said_live, said_fill, said_whole, said_failed, said_default;
+	/* (the fill kernel's stamp the grid was last filled with: xgpu_vulkan_lt2_kernels_stamp) */
+	unsigned fill_stamp;
 	uint32_t fill[LT2_PROBES_FILL_MOST];
 } movers;
 
@@ -131,6 +134,19 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 		movers.sky_seen = 1;
 		if (movers.filled_skyless)
 			lt2_probes_grid_refill(&movers.grid);
+	}
+	/* (a reload's fill kernel drawn from now: every probe filled again with
+	it, as the bake's whole again does, so its fix is seen without a load) */
+	{
+		static const char *const fill[] = { "lt2_probes_fill.comp" };
+		unsigned stamp = xgpu_vulkan_lt2_kernels_stamp(fill, 1);
+
+		if (stamp != movers.fill_stamp)
+		{
+			movers.fill_stamp = stamp;
+			lt2_probes_grid_refill(&movers.grid);
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: the probes' fill kernel reloaded: the grid filled again");
+		}
 	}
 	lt2_probes_grid_place(&movers.grid, frame->pass->camera[0]);
 	if (ready)
@@ -283,9 +299,37 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
 	written[0] = LT2_IMAGE_MOVERS;
-	if (xgpu_vulkan_lt2_dispatch(frame, movers.debug ? "lt2_movers_debug.comp" : "lt2_movers.comp", groups, NULL, 0,
-		written, 1))
-		frame->movers = movers.image;
+	/* (a scene with no structure the bake takes (no lattice: the menu's sky
+	box), so no still light anywhere: an object's is the BSP's default
+	lighting, the light the game gives an object with no lightmap under it,
+	lt2_movers_main.glsl's. A level's objects, over the void too, have the
+	bake's: its lattice is there from the structure's first frame) */
+	{
+		float defaults[5][4], color[2][3], direction[2][3];
+
+		memset(defaults, 0, sizeof(defaults));
+		if (!xgpu_vulkan_lt2_bake_lattice() &&
+			xgpu_vulkan_lt_default_lighting(xgpu_vulkan_lt_lights_window(), defaults[0], color, direction))
+		{
+			defaults[0][3] = 1.0f;
+			memcpy(defaults[1], color[0], sizeof(color[0]));
+			memcpy(defaults[2], direction[0], sizeof(direction[0]));
+			memcpy(defaults[3], color[1], sizeof(color[1]));
+			memcpy(defaults[4], direction[1], sizeof(direction[1]));
+			if (!movers.said_default)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 movers: no bake: the objects lit by the BSP's default lighting "
+					"(ambient %.3f %.3f %.3f; %.3f %.3f %.3f toward %.2f %.2f %.2f; %.3f %.3f %.3f toward %.2f %.2f %.2f)",
+					defaults[0][0], defaults[0][1], defaults[0][2], color[0][0], color[0][1], color[0][2],
+					direction[0][0], direction[0][1], direction[0][2], color[1][0], color[1][1], color[1][2],
+					direction[1][0], direction[1][1], direction[1][2]);
+				movers.said_default = 1;
+			}
+		}
+		if (xgpu_vulkan_lt2_dispatch(frame, movers.debug ? "lt2_movers_debug.comp" : "lt2_movers.comp", groups,
+			defaults, sizeof(defaults), written, 1))
+			frame->movers = movers.image;
+	}
 }
 
 void xgpu_vulkan_lt2_movers_prepare(void)

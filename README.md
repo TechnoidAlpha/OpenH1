@@ -172,6 +172,10 @@ GOAT H1 stands on the work of many people, and we are grateful to them:
   [punpckhdq/halo](https://github.com/punpckhdq/halo), the decompilation
   OpenCE starts from, of the Xbox build 2342 (`cachebeta.exe`, SHA-256
   `4cc87b45f721270392a96f1674ed2b5cd4a7bb4355faeab4531d1cf1884d9520`).
+- Chupathingy's ragdolls (`display.ragdolls`: BirchWoodGod's
+  `ragdolls.c` and `physics_jolt.cpp`, GPL-3.0-or-later), on Jorrit Rouwe's
+  Jolt Physics (MIT), from an idea of jojoxdk's Halo 1 MCC Box3D Physics
+  Mod (MIT; none of its code is used).
 - ChupathingyCE's reader for Custom Edition's installer, Viktor Chlumsky's
   msdfgen for the high-res text, and the other third-party code, fonts and
   art in `port/third_party` and `port/assets`, each under its own license.

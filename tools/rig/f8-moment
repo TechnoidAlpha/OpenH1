@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""f8-moment: a play-tester's F8 report made into the moment it shows, classic beside lt2, then a kernel fix tried on
+it in seconds (tools/rig/README.md, "From an F8 to a fix").
+
+    f8-moment make <report> [--demo <demo>] [--tick N] [--build <ref>] [--host auto] [--size 1920x1080|full]
+        <report>: 5900x:<path>.zip (the Beta's reports folder), a local .zip, or an unzipped folder. The demo (the
+        session's, found beside the report's install: the newest in its demos/ that holds the report's tick, copied
+        as it is, so one still being recorded is cut at its last whole block) played on the rig (the 5900x where
+        its owner is not playing, else omarchy) from about 2 s before the report's tick to 1 s after it, recorded
+        with marks (HALO_RENDER_RECORD, HALO_RENDER_MARKS) twice, both at once, at the player's display settings
+        (its settings.txt): classic (ray-traced lighting off) and lt2 (HALO_LT2=1 with a copy of the player's bake).
+        The build is the report's own (its report.md's commit, else its install's share/openh1/BUILD_COMMIT; else
+        rt2/lt2, said), so the bake's key is the player's and their bake file is read. tools/demo_to_recording.py
+        does each side. Then the report's frame drawn from each recording by the replay: classic | lt2 in one
+        picture. 1920x1080 by default (--size full: the report's own, for a pixel's). Writes build/moments/<name>/
+        (the report, moment.json naming the rig's recordings, classic.png, lt2.png, classic_lt2.png) and prints its
+        path.
+    f8-moment try <folder> [--kernels <tree>] [--set VAR=value ...] [--label <word>]
+        a kernel change tried on the moment, no game built or run: the lt kernels of <tree> (default this checkout)
+        compiled here (tools/vulkan_lt_shaders.py --spv, in their RADV forms where the rig is RADV), sent to the rig
+        and drawn by the replay on the lt2 recording (HALO_LT_SHADER_DIR: the build's own kernels where a file is
+        not there); the frame written as tries/<n>-<label>.png, and classic | before | after as
+        tries/<n>-<label>-compare.png. Prints both paths and the seconds it took.
+
+The recordings hold the game's art: they stay on the rig (~/goat-rig/rt2-bench/<name>, <name>-classic). Each
+command says how long each step took.
+"""
+
+import argparse
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import rt2_clips  # noqa: E402
+import rt2_scorecard  # noqa: E402
+
+MOMENTS = ROOT / "build" / "moments"
+# the Beta's install on the play-test machine: its reports, demos and bake
+BETA = "Applications/OpenH1-Beta"
+# the rig's copy of the player's bake (lt2's HALO_LT2_BAKE_CACHE): the lt2 side and every try draw with it, so the
+# still light is the player's, not one baked again from a cold start in the few seconds recorded
+RIG_BAKE = "goat-rig/moments/lt2-bake"
+TICKS_PER_SECOND = 30
+STARTED = time.monotonic()
+
+
+def say(text):
+    print(f"[{time.monotonic() - STARTED:6.1f} s] {text}", flush=True)
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, check=True, **kwargs)
+
+
+def ssh(host, script, check=True):
+    """script run by bash on host (any login shell); its output"""
+    return rt2_clips.ssh(host, script, check=check).stdout or ""
+
+
+def target(host):
+    return rt2_clips.rig_target(host)
+
+
+def rig_is_radv(host):
+    """whether the GPU the rig's replays draw with is AMD's (RADV takes lt2's kernels in their RADV forms):
+    omarchy's Radeon (replay_gpu), else the rig's only GPU"""
+    if host == "omarchy":
+        return True
+    return "AMD" in ssh(host, "vulkaninfo --summary 2>/dev/null | grep -m1 deviceName || lspci | grep -i vga",
+                        check=False).split("NVIDIA")[0]
+
+
+# ---------- make
+
+def fetch_report(report, folder):
+    """the report into folder (unzipped); (its machine, its path there) where it came from a machine"""
+    folder.mkdir(parents=True, exist_ok=True)
+    machine, path = (report.split(":", 1) if re.match(r"^[\w.-]+:", report) and not Path(report).exists()
+                     else (None, report))
+    if machine:
+        local = folder / Path(path).name
+        run(["scp", "-q", f"{target(machine)}:{path}", str(local)])
+        path = str(local)
+    if Path(path).is_dir():
+        for item in Path(path).iterdir():
+            if item.is_file():
+                shutil.copy2(item, folder / item.name)
+    else:
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(folder)
+    return machine, (report.split(":", 1)[1] if machine else None)
+
+
+def report_tick(folder):
+    found = re.search(r"Time: (\d+) ticks", (folder / "report.md").read_text())
+    if not found:
+        raise SystemExit("f8-moment: the report has no Time line: give --tick")
+    return int(found.group(1))
+
+
+def demo_span(path):
+    """(first tick, last tick) of a demo, read by tools/demo_info.py; None where it cannot be read"""
+    result = subprocess.run([sys.executable, str(ROOT / "tools" / "demo_info.py"), str(path)], capture_output=True,
+                            text=True)
+    found = re.search(r"ticks (\d+) to (\d+)", result.stdout)
+    count = re.search(r"(\d+) ticks \(", result.stdout)
+    if not found:
+        return None
+    # (a demo's last tick: its "to", or its first plus its count where that is more: a demo whose end its
+    # header never had written (one still recorded, or a session's own file) says "to" its first)
+    first, last = int(found.group(1)), int(found.group(2))
+    return first, max(last, first + int(count.group(1)) - 1 if count else last)
+
+
+def fetch_demo(machine, report_path, tick, folder):
+    """the session's demo holding tick, copied from beside the report's install into folder"""
+    demos = f"{Path(report_path).parent.parent}/demos"
+    names = ssh(machine, f"command ls -t {shlex.quote(demos)} 2>/dev/null | grep '\\.demo$' | head -6",
+                check=False).split()
+    for name in names:
+        local = folder / name
+        run(["scp", "-q", f"{target(machine)}:{demos}/{name}", str(local)])
+        span = demo_span(local)
+        if span and span[0] <= tick <= span[1]:
+            return local
+        local.unlink()
+    raise SystemExit(f"f8-moment: no demo in {machine}:{demos} holds tick {tick} (looked at {', '.join(names)})")
+
+
+def report_build(report, machine, report_path):
+    """the commit the report's game was built from: its report.md's ("commit <hex>", a CI build's), else its
+    install's share/openh1/BUILD_COMMIT (the Beta's tree, tools/linux_package.py); else rt2/lt2, said"""
+    found = re.search(r"commit ([0-9a-f]{10,40})", (report / "report.md").read_text())
+    if found:
+        return found.group(1)
+    if machine and report_path:
+        install = Path(report_path).parent.parent
+        text = ssh(machine, f"cat {shlex.quote(str(install))}/share/openh1/BUILD_COMMIT 2>/dev/null", check=False)
+        if re.fullmatch(r"[0-9a-f]{7,40}", text.strip()):
+            return text.strip()
+    say("f8-moment: WARNING: the report names no commit and its install no BUILD_COMMIT: built at rt2/lt2, whose "
+        "bake kernels may not be the player's, so the lt2 side may bake anew in the seconds recorded (--build <sha>)")
+    return "rt2/lt2"
+
+
+def mirror_bake(machine, host):
+    """the Beta's lt2 bake mirrored onto the rig: the files it lacks (named by their key, so a file of the same name
+    and size is the same bake) streamed through this machine, never stored here (the rigs reach each other only
+    slowly, and this machine's disk may be full)"""
+    def listing(where, folder):
+        text = ssh(where, f"cd ~/{folder} 2>/dev/null && find . -maxdepth 1 -name '*.bin' -printf '%f %s\\n'",
+                   check=False)
+        return dict(line.split() for line in text.splitlines() if len(line.split()) == 2)
+
+    ssh(host, f"mkdir -p ~/{RIG_BAKE}")
+    if target(host) == target(machine):
+        # (the same machine: a copy beside the player's, never the player's own folder written by a run)
+        ssh(host, f"cp -an ~/{BETA}/lt2-bake/*.bin ~/{RIG_BAKE}/ 2>/dev/null; true")
+        return 0
+    have, want = listing(host, RIG_BAKE), listing(machine, f"{BETA}/lt2-bake")
+    missing = sorted(name for name, size in want.items() if have.get(name) != size)
+    if not missing:
+        return 0
+    send = subprocess.Popen(["ssh", target(machine), f"cd {BETA}/lt2-bake && tar -cf - {' '.join(missing)}"],
+                            stdout=subprocess.PIPE)
+    run(["ssh", target(host), f"cd {RIG_BAKE} && tar -xf -"], stdin=send.stdout)
+    send.wait()
+    return len(missing)
+
+
+def replay_gpu(host):
+    """the replay's GPU setting on a rig whose games draw with another GPU than an offscreen replay would take
+    (omarchy: its games the Radeon, the only one that presents; a replay the RTX 3090 beside it, discrete first,
+    whose memory the machine's other work holds): the games' GPU, so the recording is replayed where it was made"""
+    return ["VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json"] if host == "omarchy" else []
+
+
+def draw_frame(host, ref, recording, frame, env, into, local):
+    """recording's frame drawn by the replay on the rig into local (a PNG); the replay's seconds"""
+    replay = rt2_scorecard.replay_path(ref)
+    started = time.monotonic()
+    pin = "; ".join(rt2_scorecard.tree_pin_lines(replay, "shared"))
+    script = (f"set -e; mkdir -p ~/goat-rig/locks; {pin}; rm -rf ~/{into}; mkdir -p ~/{into}; "
+              f"cd ~/{Path(recording).parent}; "
+              f"env {' '.join(shlex.quote(e) for e in replay_gpu(host) + list(env))} ~/{replay} {Path(recording).name} --unpaced --quiet "
+              f"--shots ~/{into} --shot-frames {frame} > ~/{into}/replay.log 2>&1 || "
+              f"{{ tail -5 ~/{into}/replay.log; exit 1; }}; ls ~/{into}/frame_*.png")
+    shot = ssh(host, script).split()[-1]
+    run(["scp", "-q", f"{target(host)}:{shot}", str(local)])
+    return time.monotonic() - started
+
+
+def side_by_side(pictures, labels, out):
+    """the pictures in a row, each labelled, at most 1920 wide each"""
+    from PIL import Image, ImageDraw
+    images = [Image.open(p).convert("RGB") for p in pictures]
+    width = min(1920, images[0].width)
+    height = images[0].height * width // images[0].width
+    sheet = Image.new("RGB", (width * len(images), height + 40), "black")
+    draw = ImageDraw.Draw(sheet)
+    for index, (image, label) in enumerate(zip(images, labels)):
+        sheet.paste(image.resize((width, height)), (index * width, 40))
+        draw.text((index * width + 12, 12), label, fill="white")
+    sheet.save(out)
+
+
+def lt2_env(meta_settings):
+    """the lt2 side's settings a replay of it needs (the lighting's own: the replay reads them from its
+    environment, not from the recording)"""
+    keep = ("HALO_LT2", "HALO_LT_", "HALO_RAY_TRACED_LIGHTING")
+    return [e for e in meta_settings if e.split("=", 1)[0].startswith(keep)]
+
+
+def cmd_make(argv):
+    parser = argparse.ArgumentParser(prog="f8-moment make")
+    parser.add_argument("report")
+    parser.add_argument("--demo", help="the session's demo (machine:path or a local file; default: found beside the "
+                        "report)")
+    parser.add_argument("--tick", type=int, help="the moment's tick (default the report's Time line)")
+    parser.add_argument("--build", help="the game's and the replay's build (default the report's own: its "
+                        "report.md's commit, else the install's share/openh1/BUILD_COMMIT; else rt2/lt2, said: "
+                        "the lt2 side then bakes anew, as the bake's key hashes its kernels' code)")
+    parser.add_argument("--host", default="auto", help="the rig that records (default the 5900x where its owner "
+                        "is not playing: the report, demo and bake are there, its GPU the fastest; else omarchy)")
+    parser.add_argument("--size", default="1920x1080", help="the recordings' size (default 1920x1080: most "
+                        "reports are about light; full: the report's own, for a pixel's)")
+    parser.add_argument("--name", help="the moment's name (default f8-<the report's stamp>)")
+    parser.add_argument("--bake-from", default=None, help="the machine whose Beta's lt2 bake the lt2 side draws "
+                        "with (default the report's machine, else 5900x; none: no bake given)")
+    parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
+    args = parser.parse_args(argv)
+
+    stem = Path(args.report.split(":", 1)[-1]).stem
+    name = args.name or "f8-" + re.sub(r"[^\w.-]", "-", stem)
+    folder = MOMENTS / name
+    if folder.exists():
+        shutil.rmtree(folder)
+    say(f"f8-moment: {name}: the report")
+    machine, report_path = fetch_report(args.report, folder / "report")
+    tick = args.tick or report_tick(folder / "report")
+    if args.host == "auto":
+        args.host = "omarchy" if rt2_clips.owner_playing("5900x") else "5900x"
+    if args.size == "full":
+        from PIL import Image
+        with Image.open(folder / "report" / "screenshot.png") as shot:
+            args.size = f"{shot.width}x{shot.height}"
+    if not args.build:
+        args.build = report_build(folder / "report", machine, report_path)
+    say(f"f8-moment: on {args.host}, built at {args.build}, {args.size}")
+    if args.demo:
+        if ":" in args.demo and not Path(args.demo).exists():
+            where, path = args.demo.split(":", 1)
+            demo = folder / Path(path).name
+            run(["scp", "-q", f"{target(where)}:{path}", str(demo)])
+        else:
+            demo = folder / Path(args.demo).name
+            shutil.copy2(args.demo, demo)
+    elif machine:
+        demo = fetch_demo(machine, report_path, tick, folder)
+    else:
+        raise SystemExit("f8-moment: a local report needs --demo")
+    span = demo_span(demo)
+    say(f"f8-moment: the demo {demo.name}: ticks {span[0] if span else '?'} to {span[1] if span else '?'}; "
+        f"the moment at tick {tick}")
+    bake = []
+    bake_from = args.bake_from or machine or "5900x"
+    if bake_from != "none":
+        sent = mirror_bake(bake_from, args.host)
+        say(f"f8-moment: the player's lt2 bake ({bake_from}) on the rig: {sent} files sent")
+        bake = [f"HALO_LT2_BAKE_CACHE={ssh(args.host, 'echo $HOME').strip()}/{RIG_BAKE}"]
+    say(f"f8-moment: recording classic and lt2 on {args.host} (tools/demo_to_recording.py)")
+    run([sys.executable, str(ROOT / "tools" / "demo_to_recording.py"), "--host", args.host, "--demo", str(demo),
+         "--report", str(folder / "report"), "--tick", str(tick), "--before", "2", "--after", "1", "--name", name,
+         "--build", args.build, "--replay", args.build, "--size", args.size, "--set", "HALO_LT2=1",
+         *[item for value in replay_gpu(args.host) for item in ("--replay-set", value)],
+         *[item for value in bake + args.set for item in ("--set", value)]])
+    metas = {side: json.loads(ssh(args.host, f"cat ~/goat-rig/rt2-bench/{recording}/meta.json"))
+             for side, recording in (("lt2", name), ("classic", name + "-classic"))}
+    sha = ssh(args.host, f"git -C ~/goat-rig/builds/{rt2_scorecard.build_folder(args.build)} rev-parse HEAD").strip()
+    moment = {"name": name, "host": args.host, "build": args.build, "sha": sha, "tick": tick, "size": args.size,
+              "recordings": {"lt2": f"goat-rig/rt2-bench/{name}/moment.hrpl",
+                             "classic": f"goat-rig/rt2-bench/{name}-classic/moment.hrpl"},
+              "frames": {side: meta["frame"] for side, meta in metas.items()},
+              "lt2_env": lt2_env(metas["lt2"]["settings"]), "report": report_path or args.report}
+    (folder / "moment.json").write_text(json.dumps(moment, indent=1) + "\n")
+    say("f8-moment: the report's frame drawn from each recording")
+    for side in ("classic", "lt2"):
+        env = moment["lt2_env"] if side == "lt2" else []
+        seconds = draw_frame(args.host, args.build, moment["recordings"][side], moment["frames"][side], env,
+                             f"goat-rig/rt2-bench/{name}/shots-{side}", folder / f"{side}.png")
+        say(f"f8-moment: {side}: frame {moment['frames'][side]} in {seconds:.1f} s")
+    side_by_side([folder / "classic.png", folder / "lt2.png"], ["classic", "lt2"], folder / "classic_lt2.png")
+    say(f"f8-moment: ready: {folder}")
+    print(folder)
+    return 0
+
+
+# ---------- try
+
+def compile_kernels(tree, into, radv):
+    """tree's lt kernels as SPIR-V files in into (this checkout's tools/vulkan_lt_shaders.py, which may know more
+    than the tree's: --radv)"""
+    script = tree / "tools" / "vulkan_lt_shaders.py"
+    if tree.resolve() != ROOT:
+        shutil.copy2(ROOT / "tools" / "vulkan_lt_shaders.py", script)
+    command = [sys.executable, str(script), "--spv", str(into)] + (["--radv"] if radv else [])
+    run(command, stdout=subprocess.DEVNULL)
+
+
+def base_kernels(sha, radv):
+    """the build's own kernels (the commit's port/linux/vulkan/lt, compiled here once and kept)"""
+    import hashlib
+    script = hashlib.sha256((ROOT / "tools" / "vulkan_lt_shaders.py").read_bytes()).hexdigest()[:12]
+    # (by the commit and this checkout's compiling script, which may name more kernels than an older one did)
+    folder = MOMENTS / ".spv" / f"{sha}-{script}{'-radv' if radv else ''}"
+    if folder.is_dir() and any(folder.glob("*.spv")):
+        return folder
+    run(["git", "-C", str(ROOT), "fetch", "-q", "origin"])
+    with tempfile.TemporaryDirectory() as tree:
+        files = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", sha, "tools/"], check=True,
+                               capture_output=True, text=True).stdout.split()
+        archive = subprocess.run(["git", "-C", str(ROOT), "archive", sha, "port/linux/vulkan/lt",
+                                  *[f for f in files if f.endswith(".py")]], check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", tree], input=archive, check=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        compile_kernels(Path(tree), folder, radv)
+    return folder
+
+
+def cmd_try(argv):
+    parser = argparse.ArgumentParser(prog="f8-moment try")
+    parser.add_argument("folder")
+    parser.add_argument("--kernels", default=str(ROOT), help="the tree whose port/linux/vulkan/lt is compiled "
+                        "(default this checkout)")
+    parser.add_argument("--set", action="append", default=[], help="VAR=value for the replay, again for more")
+    parser.add_argument("--label", default="try")
+    args = parser.parse_args(argv)
+    folder = Path(args.folder).resolve()
+    moment = json.loads((folder / "moment.json").read_text())
+    host, name = moment["host"], moment["name"]
+    tries = folder / "tries"
+    tries.mkdir(exist_ok=True)
+    number = len(list(tries.glob("*-compare.png"))) + 1
+    label = re.sub(r"[^\w.-]", "-", args.label)
+    stem = f"{number:02d}-{label}"
+    say(f"f8-moment try: {stem}: the kernels of {args.kernels}")
+    radv = rig_is_radv(host)
+    base = base_kernels(moment["sha"], radv)
+    with tempfile.TemporaryDirectory() as spv:
+        compile_kernels(Path(args.kernels), Path(spv), radv)
+        # (only the kernels whose words differ from the build's own: every other one stays the build's, so the
+        # bake's key (its kernels' code) is the recording's and its file is read, not baked again)
+        changed = [p for p in sorted(Path(spv).glob("*.spv"))
+                   if not (base / p.name).exists() or (base / p.name).read_bytes() != p.read_bytes()]
+        say(f"f8-moment try: {len(changed)} kernels differ from {moment['sha']}'s: "
+            + (", ".join(p.stem for p in changed) or "none (the build's own drawn)"))
+        remote = f"goat-rig/rt2-bench/{name}/tries/{stem}"
+        ssh(host, f"rm -rf ~/{remote} && mkdir -p ~/{remote}/spv")
+        if changed:
+            run(["scp", "-q", *[str(p) for p in changed], f"{target(host)}:{remote}/spv/"])
+    say("f8-moment try: drawn by the replay")
+    home = ssh(host, "echo $HOME").strip()
+    env = moment["lt2_env"] + [f"HALO_LT_SHADER_DIR={home}/{remote}/spv"] + args.set
+    seconds = draw_frame(host, moment["build"], moment["recordings"]["lt2"], moment["frames"]["lt2"], env,
+                         f"{remote}/shots", tries / f"{stem}.png")
+    side_by_side([folder / "classic.png", folder / "lt2.png", tries / f"{stem}.png"],
+                 ["classic", "lt2 before", f"lt2 {args.label}"], tries / f"{stem}-compare.png")
+    say(f"f8-moment try: the replay took {seconds:.1f} s")
+    print(tries / f"{stem}.png")
+    print(tries / f"{stem}-compare.png")
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("make", "try"):
+        print(__doc__)
+        return 2
+    return {"make": cmd_make, "try": cmd_try}[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

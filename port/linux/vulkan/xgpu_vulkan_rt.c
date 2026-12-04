@@ -3771,6 +3771,91 @@ static void rt_emitter_slot_words(uint32_t *words)
 	}
 }
 
+int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most)
+{
+	static float distances[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	uint32_t index;
+	int count = 0, k;
+
+	if (!rt.ready || !rt.hit_words || most <= 0)
+		return 0;
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh;
+		uint32_t job[XGPU_VULKAN_RT_GLOW_JOB_WORDS], first, number, entry;
+		float d2 = 0.0f;
+
+		/* (a rigid object's, a held weapon's or the body seen from in first
+		person, one casting no shadow, or a GLOW instance, built this frame;
+		not a light fixture lit live, whose light is its own (rt_emitters_mesh's
+		rule); not a skinned one, whose corners are the skinning's output, nor
+		the first-person weapon, which is its view's alone: its object, held,
+		is in the world too) */
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT && given->kind != XGPU_WORLD_AO_INSTANCE_PLAYER &&
+			given->kind != XGPU_WORLD_AO_INSTANCE_SHADOWLESS && given->kind != XGPU_WORLD_AO_INSTANCE_GLOW)
+			continue;
+		if (given->mesh >= XGPU_STREAM_WORLD_AO_MESHES || !(mesh = rt.meshes[given->mesh]) || !mesh->indexed ||
+			mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
+			continue;
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
+			continue;
+		memset(job, 0, sizeof(job));
+		memcpy(job, given->transform, sizeof(given->transform));
+		job[12] = given->mesh;
+		job[13] = given->owner;
+		job[14] = rt.built_of[index];
+		for (k = 0; k < 3; k++)
+			d2 += (given->transform[k][3] - eye[k]) * (given->transform[k][3] - eye[k]);
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+		{
+			if (!rt.glow_count[index])
+				continue;
+			job[15] = XGPU_VULKAN_RT_GLOW_ALL;
+			job[16] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
+			job[17] = rt.glow_count[index];
+			first = number = 0;
+		}
+		else
+		{
+			if (!rt.colours || rt.colour_count < rt.given_count * 2u)
+				continue;
+			first = rt.colours[2u * index];
+			number = rt.colours[2u * index + 1u];
+		}
+		for (entry = 0; entry <= number; entry++)
+		{
+			int at = count, worst = -1;
+
+			if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW)
+			{
+				uint32_t word = rt.given_count * 2u + 3u * (first + entry);
+
+				if (entry == number || word + 2u >= rt.colour_count || !rt_emitter_glows(index, rt.colours[word]))
+					continue;
+				job[15] = rt.colours[word];
+			}
+			else if (entry > 0)
+				break;
+			/* (past the most: in the place of the farthest, where this is nearer) */
+			if (count == most)
+			{
+				for (k = 0; k < count; k++)
+					if (worst < 0 || distances[k] > distances[worst])
+						worst = k;
+				if (worst < 0 || distances[worst] <= d2)
+					continue;
+				at = worst;
+			}
+			else
+				count++;
+			memcpy(jobs[at], job, sizeof(job));
+			distances[at] = d2;
+		}
+	}
+	return count;
+}
+
 uint32_t xgpu_vulkan_rt_emitter_slots_at(void)
 {
 	static uint32_t words[RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS];
