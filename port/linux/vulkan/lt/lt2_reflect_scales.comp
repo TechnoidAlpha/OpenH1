@@ -5,8 +5,15 @@
 //   the level's mean traced radiance  L = sum w lum(traced) / sum w   (every sample)
 //   their geometric mean              G = exp(sum w ln(traced) / sum w), over the samples that met any light
 //   an environment material's         s = mean(classic) / max(mean(traced), G)   (its own samples)
-//   a model material's, or an environment one with no samples (one on a model): its cube map's mean over the sphere / L
 //   the level's (forward glass's)     sum w classic / sum w, over the samples that have one, over L
+//   a model material's, or an environment one with no samples (one on a model): the level's
+// A scale says how much brighter classic's art for this level is than the traced light of this level, so it is made
+// only from what shows both: a material's own samples, or the level's. A model's cube map is a generic one, not the
+// level's (a50's pelican and every object there reflect a day cube, its sphere's mean 0.42, on a night level whose
+// traced mean is 0.0031): its mean over the level's traced mean compared one cube's brightness with another light's,
+// 135 there, and the reflection, lifted to its ceiling, was a chrome mirror of every lamp. A material with no samples of
+// its own has no evidence of its own, so it takes the level's relation (9 on a50; 1 on a level with no cube maps of
+// its own: the traced light as it is).
 // The floor, G: a material whose surroundings are darker than the level's typical surroundings (the geometric mean,
 // which a level's few bright, wide outdoor surfaces do not dominate as they do the arithmetic mean: b30's interiors
 // trace 0.002 to 0.01 against its mean 0.015, its geometric mean between) is scaled as those would be, never more, so
@@ -129,8 +136,7 @@ void main()
     }
     else
     {
-        numerator = slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS ? uintBitsToFloat(SCALE[LT2_SCALE_CUBE_MEANS + slot]) :
-            0.0;
+        numerator = level_classic;
         denominator = level_mean;
     }
     float scale = numerator > 0.0 && denominator > 0.0 ? numerator / denominator : 1.0;
