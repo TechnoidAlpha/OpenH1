@@ -875,7 +875,12 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 	if (triangle_count > 0 && page_count > 0)
 	{
 		cumulative = malloc(sizeof(*cumulative) * (size_t)triangle_count);
-		pages = calloc((size_t)page_count, sizeof(*pages));
+		/* (malloc and a clear, not calloc: cseries.h makes malloc and free
+		the game's debug allocator but leaves calloc the C library's, and
+		these are freed with that free) */
+		pages = malloc(sizeof(*pages) * (size_t)page_count);
+		if (pages)
+			memset(pages, 0, sizeof(*pages) * (size_t)page_count);
 		points = malloc(sizeof(*points) * LT_SUN_K_SAMPLES);
 	}
 	if (cumulative && pages && points)
