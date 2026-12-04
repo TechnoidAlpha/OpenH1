@@ -11380,8 +11380,9 @@ boolean game_engine_get_state_message(
 		}
 
 		/* port: Royale's players with no unit have its own lines (down,
-		the gulag, spectating, eliminated: royale.c), never a respawn's */
-		if (player->unit_index == NONE && royale_active())
+		the gulag, spectating, eliminated: royale.c), never a respawn's; and
+		Duel's, waiting in line (duel.c) */
+		if (player->unit_index == NONE && (royale_active() || duel_active()))
 			return FALSE;
 		if (player->unit_index == NONE)
 		{
@@ -11502,6 +11503,11 @@ boolean game_engine_should_spawn_player(
 		else if (royale_active())
 		{
 			return royale_should_spawn(player_index);
+		}
+		/* port: and Duel's, a round's two fighters alone (duel.c) */
+		else if (duel_active())
+		{
+			return duel_should_spawn(player_index);
 		}
 		else if (player->statistics.deaths == 0)
 		{

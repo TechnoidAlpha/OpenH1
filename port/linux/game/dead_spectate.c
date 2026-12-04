@@ -56,6 +56,7 @@ teammate from behind (coop_spectate.c), as before.
 #include "units/unit_definitions.h"
 
 #include "dead_spectate.h"
+#include "duel.h"
 #include "royale.h"
 #include "network_coop.h"
 
@@ -143,8 +144,8 @@ static long dead_spectate_watched[MAXIMUM_LOCAL_PLAYERS] = { NONE, NONE, NONE, N
 static boolean spectate_teammates(
 	void)
 {
-	/* (Royale: always, royale.c) */
-	if (royale_active())
+	/* (Royale: always, royale.c; Duel too, duel.c) */
+	if (royale_active() || duel_active())
 		return TRUE;
 	return strcmp(config_string("game.spectate_on_death"), "off") != 0;
 }
@@ -158,6 +159,9 @@ static boolean spectate_game(
 		return TRUE;
 	/* (Royale: the eliminated always watch their squadmate, royale.c) */
 	if (royale_active() && game_connection() != _game_connection_film_playback)
+		return TRUE;
+	/* (Duel: the line and the round's loser watch the fight, duel.c) */
+	if (duel_active() && game_connection() != _game_connection_film_playback)
 		return TRUE;
 	if (!spectate_teammates() || game_connection() == _game_connection_film_playback)
 		return FALSE;
@@ -190,6 +194,9 @@ static boolean spectate_teammate(
 			royale_player_state(self) == ROYALE_PLAYER_NONE) &&
 			(state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || state == ROYALE_PLAYER_FALLING);
 	}
+	/* (Duel: either fighter, the only players with a unit, duel.c) */
+	if (duel_active())
+		return TRUE;
 	return !game_engine_running() || player->team_index == player_get(self)->team_index;
 }
 
