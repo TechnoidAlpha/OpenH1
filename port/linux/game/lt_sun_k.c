@@ -35,7 +35,12 @@ does; a plain line in x gave b30 0.87 to 0.52 as the bound went from
 - the casters: the tool's sun shadows are cast by the structure's opaque
   environment shaders alone. Water, waves and alpha-tested foliage cards
   (b30's sea, a30's tree fillers) let it through: their texels are lit
-  in the lightmap. A ray that meets another surface goes on past it.
+  in the lightmap. The rays are cast against those surfaces' own
+  triangles, both faces (the rays section), not the collision BSP,
+  which seals the level with the sky's surfaces and leaves out what
+  cannot be reached (a50's mothership's hull, whose shadow the lightmap
+  shows: through the collision BSP a50's k drifted 0.14 to 0.21 over
+  the bounds).
 - the clipping: the 8-bit pages saturate: most of a day level's sunlit
   texels have a channel at 255 (b30's 84% above a cosine of 0.3). Such a
   texel says only that y is at least what it shows, so the fit is a
@@ -60,10 +65,10 @@ the error and the bounds' k.
 
 Measured once a BSP and light at its first use (a level's load: its pages
 read from the map as rt_export.c reads them, about a hundred thousand
-collision rays; the log says how long), then kept until the BSP changes.
+rays; the log says how long), then kept until the BSP changes.
 Deterministic from the map's own data, so the bake's disk cache (its key
 holds the suns' powers) stays its own. Render-only: the structure's
-collision and the map's pages read, nothing the simulation keeps.
+render geometry and the map's pages read, nothing the simulation keeps.
 */
 
 #include "cseries.h"
@@ -71,7 +76,6 @@ collision and the map's pages read, nothing the simulation keeps.
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
 #include "cache/cache_files.h"
-#include "physics/collisions.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "scenario/scenario.h"
 #include "shaders/shader_definitions.h"
@@ -113,9 +117,8 @@ unsigned long long SDL_GetTicksNS(void);
 /* a triangle left out: a horizon's plane */
 #define LT_SUN_K_AREA_MOST 400.0f
 #define LT_SUN_K_REACH_MOST 600.0f
-/* a ray's reach, and the surfaces it goes on past at most */
+/* a ray's reach */
 #define LT_SUN_K_REACH 1024.0f
-#define LT_SUN_K_PAST_MOST 8
 /* the measurements kept (a BSP's suns) */
 #define LT_SUN_K_KEPT 16
 
@@ -513,79 +516,291 @@ static long lt_sun_k_triangles(struct structure_bsp const *structure_bsp, struct
 	return count;
 }
 
-/* ---------- the rays */
+/* ---------- the rays: the tool's shadow casters */
 
-/* whether the structure's surface a ray met casts the tool's sun shadows:
-an opaque environment shader's (not water, not a transparent one, not an
-alpha-tested card, not the sky's surfaces of no material that seal the
-level); one whose shader is not known casts */
-static int lt_sun_k_casts(struct structure_bsp const *structure_bsp, struct collision_result const *collision)
+/* The tool's sun shadows are cast by the structure's render surfaces of
+opaque environment shaders: not water, not a transparent shader, not an
+alpha-tested card (b30's sea, a30's tree cards), and not the collision
+BSP's, which differs from them: it seals the level with the sky's
+surfaces (no material) and leaves out what cannot be reached, as a50's
+mothership's hull, whose shadow the lightmap shows. So the rays are cast
+here against the casters' own triangles, both faces, by a bounding volume
+hierarchy of their own. */
+
+struct lt_sun_k_caster
 {
-	struct structure_collision_material const *material;
+	float corner[3], edge1[3], edge2[3];
+};
+
+struct lt_sun_k_node
+{
+	float low[3], high[3];
+	long first, count;
+	long right;
+};
+
+struct lt_sun_k_casters
+{
+	struct lt_sun_k_caster *triangles;
+	long *order;
+	struct lt_sun_k_node *nodes;
+	long count, node_count;
+};
+
+static float const *lt_sun_k_sort_centres;
+static int lt_sun_k_sort_axis;
+
+static int lt_sun_k_compare(void const *a, void const *b)
+{
+	float x = lt_sun_k_sort_centres[*(long const *)a * 3 + lt_sun_k_sort_axis];
+	float y = lt_sun_k_sort_centres[*(long const *)b * 3 + lt_sun_k_sort_axis];
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* whether a shader casts the tool's sun shadows */
+static int lt_sun_k_shader_casts(long shader_index)
+{
 	struct shader const *shader;
 
-	/* (the structure's surfaces of no material: the sky's, which seal the
-	level: the sun comes through them) */
-	if (collision->type == _collision_result_structure && collision->material_index < 0)
+	if (shader_index == NONE || !tag_index_is_group(shader_index, SHADER_DEFINITION_TAG))
 		return FALSE;
-	if (collision->type != _collision_result_structure ||
-		collision->material_index >= structure_bsp->collision_materials.count ||
-		!structure_bsp->collision_materials.address)
-	{
-		return TRUE;
-	}
-	material = TAG_BLOCK_GET_ELEMENT(&structure_bsp->collision_materials, collision->material_index,
-		struct structure_collision_material);
-	if (material->shader.index == NONE || !tag_index_is_group(material->shader.index, SHADER_DEFINITION_TAG))
-		return TRUE;
-	shader = shader_definition_get(material->shader.index);
-	if (!shader)
-		return TRUE;
-	if (shader->base.type != _lt_sun_k_shader_type_environment)
+	shader = shader_definition_get(shader_index);
+	if (!shader || shader->base.type != _lt_sun_k_shader_type_environment)
 		return FALSE;
 	return !TEST_FLAG(((struct lt_sun_k_shader_environment const *)shader)->flags,
 		_lt_sun_k_shader_environment_alpha_tested_bit);
 }
 
-/* whether the tool's casters leave the way from point along direction open
-to the sky (a surface that does not cast gone on past) */
-static int lt_sun_k_open(struct structure_bsp const *structure_bsp, float const point[3], float const normal[3],
-	float const direction[3])
+/* the node of first .. first + count - 1 (of order), its children after it */
+static long lt_sun_k_build(struct lt_sun_k_casters *casters, float const *centres, long first, long count)
 {
-	real_point3d start;
-	float reach = LT_SUN_K_REACH;
-	int past;
+	long index = casters->node_count++, at, middle;
+	struct lt_sun_k_node *node = &casters->nodes[index];
+	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
+	int axis, a, corner;
 
-	/* (just off the surface, toward the sky) */
-	start.x = point[0] + 0.02f * normal[0] + 0.01f * direction[0];
-	start.y = point[1] + 0.02f * normal[1] + 0.01f * direction[1];
-	start.z = point[2] + 0.02f * normal[2] + 0.01f * direction[2];
-	for (past = 0; past <= LT_SUN_K_PAST_MOST; past++)
+	for (at = first; at < first + count; at++)
 	{
-		struct collision_result collision;
-		real_vector3d along;
+		struct lt_sun_k_caster const *t = &casters->triangles[casters->order[at]];
 
-		along.i = reach * direction[0];
-		along.j = reach * direction[1];
-		along.k = reach * direction[2];
-		/* (both faces: the tool's shadows are cast by a surface seen from
-		behind too, a50's mothership's hull from beneath it) */
-		if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
-			FLAG(_collision_test_back_facing_surfaces_bit), &start, &along, NONE, &collision))
+		for (corner = 0; corner < 3; corner++)
 		{
-			return TRUE;
+			for (a = 0; a < 3; a++)
+			{
+				float v = t->corner[a] + (corner == 1 ? t->edge1[a] : corner == 2 ? t->edge2[a] : 0.0f);
+
+				low[a] = MIN(low[a], v);
+				high[a] = MAX(high[a], v);
+			}
 		}
-		if (lt_sun_k_casts(structure_bsp, &collision))
-			return FALSE;
-		/* (on past it) */
-		reach -= collision.t * reach + 0.01f;
-		if (reach <= 0.0f)
-			return TRUE;
-		start.x = collision.point.x + 0.01f * direction[0];
-		start.y = collision.point.y + 0.01f * direction[1];
-		start.z = collision.point.z + 0.01f * direction[2];
+	}
+	memcpy(node->low, low, sizeof(low));
+	memcpy(node->high, high, sizeof(high));
+	node->first = first;
+	node->count = count;
+	node->right = 0;
+	if (count <= 4)
+		return index;
+	/* (split at the median of the widest axis) */
+	axis = high[0] - low[0] >= high[1] - low[1] && high[0] - low[0] >= high[2] - low[2] ? 0 :
+		high[1] - low[1] >= high[2] - low[2] ? 1 : 2;
+	lt_sun_k_sort_centres = centres;
+	lt_sun_k_sort_axis = axis;
+	qsort(casters->order + first, (size_t)count, sizeof(long), lt_sun_k_compare);
+	middle = count / 2;
+	node->count = 0;
+	lt_sun_k_build(casters, centres, first, middle);
+	casters->nodes[index].right = lt_sun_k_build(casters, centres, first + middle, count - middle);
+	return index;
+}
+
+/* the casters of the loaded BSP (FALSE none) */
+static int lt_sun_k_casters_make(struct structure_bsp const *structure_bsp, struct lt_sun_k_casters *casters)
+{
+	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
+	long lightmap_index, index;
+	float *centres;
+
+	memset(casters, 0, sizeof(*casters));
+	if (!structure_bsp->lightmaps.address || !structure_bsp->surfaces.address || structure_bsp->surfaces.count <= 0)
+		return FALSE;
+	casters->triangles = malloc(sizeof(*casters->triangles) * (size_t)structure_bsp->surfaces.count);
+	if (!casters->triangles)
+		return FALSE;
+	for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
+	{
+		struct structure_lightmap const *lightmap = TAG_BLOCK_GET_ELEMENT(&structure_bsp->lightmaps, lightmap_index,
+			struct structure_lightmap);
+		long material_number;
+
+		if (!lightmap->materials.address)
+			continue;
+		for (material_number = 0; material_number < lightmap->materials.count; material_number++)
+		{
+			struct structure_material const *material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials, material_number,
+				struct structure_material);
+			byte const *vertices = (byte const *)material->compressed_vertex_data.address;
+			long vertex_count = material->vertices.count, surface_index;
+
+			if (!vertices || vertex_count <= 0 || material->compressed_vertex_data.size < vertex_count * vertex_size ||
+				material->surface_count <= 0 || material->first_surface_index < 0 ||
+				material->first_surface_index > structure_bsp->surfaces.count - material->surface_count ||
+				!lt_sun_k_shader_casts(material->shader.index))
+			{
+				continue;
+			}
+			for (surface_index = 0; surface_index < material->surface_count &&
+				casters->count < structure_bsp->surfaces.count; surface_index++)
+			{
+				struct structure_surface const *surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->surfaces,
+					material->first_surface_index + surface_index, struct structure_surface);
+				struct lt_sun_k_caster *t = &casters->triangles[casters->count];
+				struct lt_sun_k_vertex const *v[3];
+				int a, corner;
+
+				if (surface->vertex_indices[0] >= vertex_count || surface->vertex_indices[1] >= vertex_count ||
+					surface->vertex_indices[2] >= vertex_count)
+				{
+					continue;
+				}
+				for (corner = 0; corner < 3; corner++)
+					v[corner] = (void const *)(vertices + surface->vertex_indices[corner] * vertex_size);
+				t->corner[0] = v[0]->position.x;
+				t->corner[1] = v[0]->position.y;
+				t->corner[2] = v[0]->position.z;
+				t->edge1[0] = v[1]->position.x - v[0]->position.x;
+				t->edge1[1] = v[1]->position.y - v[0]->position.y;
+				t->edge1[2] = v[1]->position.z - v[0]->position.z;
+				t->edge2[0] = v[2]->position.x - v[0]->position.x;
+				t->edge2[1] = v[2]->position.y - v[0]->position.y;
+				t->edge2[2] = v[2]->position.z - v[0]->position.z;
+				for (a = 0; a < 3; a++)
+				{
+					if (!(fabs(t->corner[a]) < 1.0e6f && fabs(t->edge1[a]) < 1.0e6f && fabs(t->edge2[a]) < 1.0e6f))
+						break;
+				}
+				if (a == 3)
+					casters->count++;
+			}
+		}
+	}
+	casters->order = malloc(sizeof(*casters->order) * (size_t)MAX(casters->count, 1));
+	casters->nodes = malloc(sizeof(*casters->nodes) * (size_t)MAX(2 * casters->count, 1));
+	centres = malloc(sizeof(float) * 3 * (size_t)MAX(casters->count, 1));
+	if (!casters->order || !casters->nodes || !centres || casters->count <= 0)
+	{
+		free(centres);
+		return FALSE;
+	}
+	for (index = 0; index < casters->count; index++)
+	{
+		struct lt_sun_k_caster const *t = &casters->triangles[index];
+		int a;
+
+		casters->order[index] = index;
+		for (a = 0; a < 3; a++)
+			centres[index * 3 + a] = t->corner[a] + (t->edge1[a] + t->edge2[a]) / 3.0f;
+	}
+	lt_sun_k_build(casters, centres, 0, casters->count);
+	free(centres);
+	return TRUE;
+}
+
+static void lt_sun_k_casters_free(struct lt_sun_k_casters *casters)
+{
+	free(casters->triangles);
+	free(casters->order);
+	free(casters->nodes);
+	memset(casters, 0, sizeof(*casters));
+}
+
+/* whether a ray from origin along direction (unit) meets a caster within
+reach (either face; Moller and Trumbore's test) */
+static int lt_sun_k_blocked(struct lt_sun_k_casters const *casters, float const origin[3], float const direction[3],
+	float reach)
+{
+	long stack[96];
+	int depth = 0, a;
+	float inverse[3];
+
+	for (a = 0; a < 3; a++)
+		inverse[a] = fabs(direction[a]) > 1.0e-12f ? 1.0f / direction[a] : (direction[a] < 0.0f ? -1.0e12f : 1.0e12f);
+	stack[depth++] = 0;
+	while (depth > 0)
+	{
+		struct lt_sun_k_node const *node = &casters->nodes[stack[--depth]];
+		float near = 0.0f, far = reach;
+
+		for (a = 0; a < 3; a++)
+		{
+			float t0 = (node->low[a] - origin[a]) * inverse[a], t1 = (node->high[a] - origin[a]) * inverse[a];
+
+			if (t0 > t1)
+			{
+				float swap = t0;
+
+				t0 = t1;
+				t1 = swap;
+			}
+			near = MAX(near, t0);
+			far = MIN(far, t1);
+		}
+		if (near > far)
+			continue;
+		if (node->count)
+		{
+			long at;
+
+			for (at = node->first; at < node->first + node->count; at++)
+			{
+				struct lt_sun_k_caster const *t = &casters->triangles[casters->order[at]];
+				float p[3], q[3], s[3], determinant, inverse_determinant, u, v, distance;
+
+				p[0] = direction[1] * t->edge2[2] - direction[2] * t->edge2[1];
+				p[1] = direction[2] * t->edge2[0] - direction[0] * t->edge2[2];
+				p[2] = direction[0] * t->edge2[1] - direction[1] * t->edge2[0];
+				determinant = t->edge1[0] * p[0] + t->edge1[1] * p[1] + t->edge1[2] * p[2];
+				if (fabs(determinant) < 1.0e-12f)
+					continue;
+				inverse_determinant = 1.0f / determinant;
+				for (a = 0; a < 3; a++)
+					s[a] = origin[a] - t->corner[a];
+				u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inverse_determinant;
+				if (u < 0.0f || u > 1.0f)
+					continue;
+				q[0] = s[1] * t->edge1[2] - s[2] * t->edge1[1];
+				q[1] = s[2] * t->edge1[0] - s[0] * t->edge1[2];
+				q[2] = s[0] * t->edge1[1] - s[1] * t->edge1[0];
+				v = (direction[0] * q[0] + direction[1] * q[1] + direction[2] * q[2]) * inverse_determinant;
+				if (v < 0.0f || u + v > 1.0f)
+					continue;
+				distance = (t->edge2[0] * q[0] + t->edge2[1] * q[1] + t->edge2[2] * q[2]) * inverse_determinant;
+				if (distance > 0.0f && distance < reach)
+					return TRUE;
+			}
+		}
+		else if (depth + 2 <= (int)(sizeof(stack) / sizeof(stack[0])))
+		{
+			stack[depth++] = node->right;
+			stack[depth++] = (long)(node - casters->nodes) + 1;
+		}
 	}
 	return FALSE;
+}
+
+/* whether the casters leave the way from a point of a surface along
+direction open to the sky */
+static int lt_sun_k_open(struct lt_sun_k_casters const *casters, float const point[3], float const normal[3],
+	float const direction[3])
+{
+	float start[3];
+	int a;
+
+	/* (just off the surface, toward the sky) */
+	for (a = 0; a < 3; a++)
+		start[a] = point[a] + 0.01f * normal[a] + 0.01f * direction[a];
+	return !lt_sun_k_blocked(casters, start, direction, LT_SUN_K_REACH);
 }
 
 /* (a sequence of the measurement's own: xorshift32) */
@@ -853,6 +1068,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 	struct lt_sun_k_triangle *triangles = NULL;
 	struct lt_sun_k_page *pages = NULL;
 	struct lt_sun_k_point *points = NULL;
+	struct lt_sun_k_casters casters;
 	struct lt_sun_k_fit fits[LT_SUN_K_BOUNDS];
 	double *cumulative = NULL, total = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0;
 	long triangle_count, page_count = 0, sample, index, lit = 0, taken = 0;
@@ -893,7 +1109,8 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 			memset(pages, 0, sizeof(*pages) * (size_t)page_count);
 		points = malloc(sizeof(*points) * LT_SUN_K_SAMPLES);
 	}
-	if (cumulative && pages && points)
+	memset(&casters, 0, sizeof(casters));
+	if (cumulative && pages && points && lt_sun_k_casters_make(structure_bsp, &casters))
 	{
 		/* (each triangle's share by its area; a horizon's plane none) */
 		for (index = 0; index < triangle_count; index++)
@@ -979,7 +1196,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 				float const *direction = fill < 0 ? sun->direction : lights[fill_lights[fill]].direction;
 				float cosine = t->normal[0] * direction[0] + t->normal[1] * direction[1] + t->normal[2] * direction[2];
 
-				if (cosine > 0.0f && lt_sun_k_open(structure_bsp, point, t->normal, direction))
+				if (cosine > 0.0f && lt_sun_k_open(&casters, point, t->normal, direction))
 					out->terms[2 + fill] = cosine;
 			}
 			/* (the sky: cosine-distributed rays about the normal, on a
@@ -1012,7 +1229,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 					direction[a] = tangent[a] * radius * (float)cos(angle) + bitangent[a] * radius * (float)sin(angle) +
 						t->normal[a] * up;
 				}
-				if (lt_sun_k_open(structure_bsp, point, t->normal, direction))
+				if (lt_sun_k_open(&casters, point, t->normal, direction))
 					open += 1.0f;
 			}
 			out->terms[2 + fill_count] = open / LT_SUN_K_SKY_RAYS;
@@ -1039,6 +1256,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 	free(pages);
 	free(cumulative);
 	free(triangles);
+	lt_sun_k_casters_free(&casters);
 
 	for (bound = 0; bound < LT_SUN_K_BOUNDS; bound++)
 	{
