@@ -10,10 +10,11 @@ collision_models.c) and its bounding sphere. As drawn (debug.rt_render_geometry,
 the render meshes too (docs/rt-plan/1-geometry.md): the structure's, its
 lightmaps' materials' surfaces over their compressed environment vertices,
 sorted by the material's shader into opaque, alpha-tested and transparent
-ones; and a definition's model's, its regions' first permutations at one
-level of detail for every view, read from the vertex and index buffers the
-game draws them from (as object_mesh.c reads them), each vertex with its
-nodes. Read only; render-only.
+ones; and a definition's model's, its regions' permutations (the first, or
+the object's where one region's differ) at one level of detail for every
+view, read from the vertex and index buffers the game draws them from (as
+object_mesh.c reads them), each vertex with its nodes. Read only;
+render-only.
 */
 
 #include "cseries.h"
@@ -1216,23 +1217,96 @@ static void model_detail_drawn(struct model const *model, real pixels, short *le
 	*rules = model_detail_rules(model, pixels);
 }
 
-/* the geometry a model's region draws (its first permutation) at a detail
-(world_rt.h's world_rt_source_detail: level + levels x rules) */
+/* a detail's code (world_rt.h's world_rt_source_detail): its level plus
+the levels' count times the rules (a base below this stride), plus the stride
+times a permutation (WORLD_RT_DETAIL_PERMUTATIONS of them) */
+#define WORLD_RT_DETAIL_STRIDE (_world_rt_model_detail_levels * (_model_detail_rules_close_up + 1))
+
+/* the one region of a model whose permutations differ (the only one with
+more than one: a scenery rock's variants), whose permutation an object's
+mesh is of; NONE where none or more than one region has them (their meshes
+the first permutations', as before: one permutation for several regions
+would not be the object's) */
+static short model_varying_region(struct model const *model)
+{
+	short region_index, varying = NONE;
+
+	for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
+	{
+		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
+
+		if (region->permutations.count > 1)
+		{
+			if (varying != NONE)
+				return NONE;
+			varying = region_index;
+		}
+	}
+	return varying;
+}
+
+/* the geometry a model's region draws at a detail's code: its permutation
+the code's (where the region has it; else its last), its level and rules the
+base's */
 static short model_detail_region_geometry(struct model const *model, struct model_region const *region, short detail)
 {
 	struct model_region_permutation const *permutation;
+	short base = (short)(detail % WORLD_RT_DETAIL_STRIDE), index = (short)(detail / WORLD_RT_DETAIL_STRIDE);
 
 	if (region->permutations.count <= 0 || !region->permutations.address)
 		return NONE;
-	permutation = TAG_BLOCK_GET_ELEMENT(&region->permutations, 0, struct model_region_permutation);
-	return model_detail_geometry_index(model, permutation, (short)(detail % _world_rt_model_detail_levels),
-		(short)(detail / _world_rt_model_detail_levels));
+	if (index >= region->permutations.count)
+		index = (short)(region->permutations.count - 1);
+	permutation = TAG_BLOCK_GET_ELEMENT(&region->permutations, index, struct model_region_permutation);
+	return model_detail_geometry_index(model, permutation, (short)(base % _world_rt_model_detail_levels),
+		(short)(base / _world_rt_model_detail_levels));
 }
 
+/* the code of the mesh a base detail and a permutation draw: the first base
+that draws the same geometry in every region at that permutation (one mesh
+for the levels and rules that draw the same), then the first permutation of
+the varying region that draws the same there (one mesh for the permutations
+that share their geometry) */
+static short model_detail_key(struct model const *model, short varying, short detail, short permutation)
+{
+	short other, region_index, offset = (short)(WORLD_RT_DETAIL_STRIDE * permutation);
+	struct model_region const *region;
+
+	for (other = 0; other < detail; other++)
+	{
+		for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
+		{
+			region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
+			if (model_detail_region_geometry(model, region, (short)(other + offset)) !=
+				model_detail_region_geometry(model, region, (short)(detail + offset)))
+				break;
+		}
+		if (region_index >= MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT))
+		{
+			detail = other;
+			break;
+		}
+	}
+	if (varying == NONE || permutation <= 0)
+		return detail;
+	region = TAG_BLOCK_GET_ELEMENT(&model->regions, varying, struct model_region);
+	for (other = 0; other < permutation; other++)
+		if (model_detail_region_geometry(model, region, (short)(detail + WORLD_RT_DETAIL_STRIDE * other)) ==
+			model_detail_region_geometry(model, region, (short)(detail + offset)))
+			return (short)(detail + WORLD_RT_DETAIL_STRIDE * other);
+	return (short)(detail + offset);
+}
+
+/* port: the ray-traced scene's mesh of an object is of its own permutation.
+It was its regions' first permutation's for every object of a definition, so
+a scenery rock placed as another variant (a50's boulders) was traced as a
+differently shaped rock in its place; a lightmapped placement is entered as
+the structure (never left out of a shadow ray), and the flashlight's rays
+from the drawn rock met the other variant's facets: large angular shadows */
 short world_rt_source_detail(long definition, long object_index)
 {
 	struct model const *model = definition_model(definition);
-	short level, rules, detail, other, region_index;
+	short level, rules, varying, permutation = 0;
 
 	if (!model || !model->regions.address || !model->geometries.address)
 		return 0;
@@ -1240,54 +1314,46 @@ short world_rt_source_detail(long definition, long object_index)
 	first_person_weapons.c draws it) */
 	model_detail_drawn(model, object_index != NONE ? render_objects_port_level_of_detail_pixels(object_index) : 0.0f,
 		&level, &rules);
-	detail = (short)(level + _world_rt_model_detail_levels * rules);
-	/* (the first detail that draws the same geometry in every region: one
-	mesh for the levels and rules that draw the same) */
-	for (other = 0; other < detail; other++)
+	/* (the varying region's permutation the object's, as render_model draws
+	it: its region_permutations) */
+	varying = model_varying_region(model);
+	if (varying != NONE && object_index != NONE)
 	{
-		for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
-		{
-			struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index,
-				struct model_region);
+		struct object_datum *object = object_try_and_get(object_index);
 
-			if (model_detail_region_geometry(model, region, other) != model_detail_region_geometry(model, region, detail))
-				break;
-		}
-		if (region_index >= MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT))
-			return other;
+		if (object)
+			permutation = (short)object->object.region_permutations[varying];
+		if (permutation < 0 || permutation >= WORLD_RT_DETAIL_PERMUTATIONS)
+			permutation = 0;
 	}
-	return detail;
+	return model_detail_key(model, varying, (short)(level + _world_rt_model_detail_levels * rules), permutation);
 }
 
 short world_rt_source_details(long definition, short *details, short maximum)
 {
 	struct model const *model = definition_model(definition);
-	short detail, other, region_index, count = 0;
+	short detail, permutation, permutations = 1, varying, key, index, count = 0;
 
 	if (!model || !model->regions.address || !model->geometries.address)
 		return 0;
-	/* (each level and rules' detail that draws other geometry than every
-	one before it: world_rt_source_detail's first of the same) */
-	for (detail = 0; detail < _world_rt_model_detail_levels * (_model_detail_rules_close_up + 1) && count < maximum;
-		detail++)
+	varying = model_varying_region(model);
+	if (varying != NONE)
 	{
-		for (other = 0; other < detail; other++)
-		{
-			for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
-			{
-				struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index,
-					struct model_region);
+		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, varying, struct model_region);
 
-				if (model_detail_region_geometry(model, region, other) !=
-					model_detail_region_geometry(model, region, detail))
-					break;
-			}
-			if (region_index >= MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT))
-				break;
-		}
-		if (other == detail)
-			details[count++] = detail;
+		permutations = (short)MIN(region->permutations.count, WORLD_RT_DETAIL_PERMUTATIONS);
 	}
+	/* (each code world_rt_source_detail can give: each level and rules' and
+	each permutation's, the first of the same geometry) */
+	for (permutation = 0; permutation < permutations; permutation++)
+		for (detail = 0; detail < WORLD_RT_DETAIL_STRIDE && count < maximum; detail++)
+		{
+			key = model_detail_key(model, varying, detail, permutation);
+			for (index = 0; index < count && details[index] != key; index++)
+				;
+			if (index == count)
+				details[count++] = key;
+		}
 	return count;
 }
 
