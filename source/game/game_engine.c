@@ -614,6 +614,7 @@ struct network_game *network_game_server_get_game(struct network_game_server *se
 #include "touch_postgame.h" /* port: port/linux/game/touch_postgame.c */
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
+#include "duel.h" /* port: port/linux/game/duel.c */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -10983,8 +10984,8 @@ static void game_engine_update_item_spawn(
 	long equipment_index;
 
 	/* port: Royale has no stock netgame items: the loot lane's are its own
-	(port/linux/game/royale.c) */
-	if (royale_active())
+	(port/linux/game/royale.c); nor has Duel, for now (duel.c) */
+	if (royale_active() || duel_active())
 		return;
 
 	/* a client of the distributed netcode has the host's items

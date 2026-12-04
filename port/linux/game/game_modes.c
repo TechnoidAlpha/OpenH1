@@ -556,6 +556,8 @@ struct game_engine *game_modes_engine(
 	case _game_mode_royale:
 	case _game_mode_glassed:
 		return royale_engine_get(engine);
+	case _game_mode_duel:
+		return duel_engine_get(engine);
 	}
 	return engine;
 }

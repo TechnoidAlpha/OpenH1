@@ -2,6 +2,8 @@
 #ifndef HALO_DUEL_H
 #define HALO_DUEL_H
 
+struct game_engine;
+
 /* Duel is offered here: game.duel, an experimental setting (off by
 default), on. Off, no menu or gametype list has it */
 boolean duel_enabled(void);
@@ -9,5 +11,15 @@ boolean duel_enabled(void);
 this machine alone) whose host has game.duel on (a client and a film take
 the host's game as it is) */
 boolean duel_allowed(void);
+/* the game being played is Duel's */
+boolean duel_active(void);
+/* Slayer's engine with Duel's rules (game_modes_engine) */
+struct game_engine *duel_engine_get(struct game_engine const *slayer);
+/* whether the host spawns a player now (game_engine_should_spawn_player):
+only a round's two fighters, once each, in the fight */
+boolean duel_should_spawn(long player_index);
+/* a player of a Duel game with no unit, waiting or out of the round, who
+watches (director.c's dead camera, dead_spectate.c) */
+boolean duel_player_waiting(long player_index);
 
 #endif
