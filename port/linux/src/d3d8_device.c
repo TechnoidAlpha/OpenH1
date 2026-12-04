@@ -32,6 +32,7 @@ Conventions carried over from the Xbox:
 #include "xgpu_images.h"
 #include "xgpu_manifest.h"
 #include "xgpu_stream.h"
+#include "loading_screen.h"
 #include "frame_pacing.h"
 #include "sdl_platform.h"
 #include "halo_ui_pointer.h"
@@ -8320,6 +8321,9 @@ void halo_gpu_prepare(int new_map)
 	lt_lights_update();
 	if (device.gl_ready)
 	{
+		/* (the pieces of the loading screen's line while the preparation
+		compiles shaders: sdl_platform.c) */
+		halo_loading_glyphs_send();
 		xgpu_backend_prepare();
 		rt_shadows_prepare();
 	}

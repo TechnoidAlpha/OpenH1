@@ -3332,6 +3332,29 @@ void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned long w
 	}
 }
 
+void xgpu_backend_loading_glyph(unsigned int piece, const unsigned char *coverage, unsigned long width,
+	unsigned long height)
+{
+	struct xgpu_stream_value *body;
+	uint32_t head[3], bytes;
+
+	if (!stream.open || piece >= XGPU_STREAM_GLYPHS || !coverage || !width || !height || width > 8192 ||
+		height > 256)
+	{
+		return;
+	}
+	bytes = (uint32_t)(sizeof(head) + width * height);
+	if (bytes > XGPU_STREAM_RECORD_MAXIMUM - sizeof(*body) - 64)
+		return;
+	body = record(XGPU_STREAM_LOADING_GLYPH, sizeof(*body) + bytes);
+	body->value = bytes;
+	head[0] = piece;
+	head[1] = (uint32_t)width;
+	head[2] = (uint32_t)height;
+	memcpy(body + 1, head, sizeof(head));
+	memcpy((unsigned char *)(body + 1) + sizeof(head), coverage, width * height);
+}
+
 void xgpu_backend_loading(int active)
 {
 	if (!stream.open)

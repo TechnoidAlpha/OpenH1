@@ -122,6 +122,9 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
 /* the map's pipelines asked for as it loads (xgpu_vulkan_lt_prepare's) */
 void xgpu_vulkan_lt2_prepare(void);
+/* the threads making a preparation's kernels stopped between kernels and
+joined (the backend's shutdown, before it saves the pipeline cache) */
+void xgpu_vulkan_lt2_kernels_stop(void);
 
 /* THE LIGHTING SCALE. The game draws the 3D view at its render scale's
 resolution (native 4K, or 1080p for DLSS to upscale); lt2 lights it at that
