@@ -67,13 +67,11 @@ def failures():
             found.append(f"{file}: {TOOL_FUNCTIONS[file]} not found (renamed? update this test)")
         if file in CONVERTERS and "lt_light_colour" not in text:
             found.append(f"{file}: lt_light_colour.h unused")
-    for path in [*(GAME / f for f in SOURCES), ROOT / "port/linux/vulkan/lt/indirect.glsl",
+    # (indirect.glsl, the old light pass's, went with it: c4b466ba0)
+    for path in [*(GAME / f for f in SOURCES),
                  ROOT / "port/linux/src/xgpu_hdr.h", ROOT / "port/linux/vulkan/xgpu_vulkan_stream.c"]:
         text = code(path.read_text())
         found += [f"{path.name}: a per-source k is back: {k.strip()}" for k in GONE if k in text]
-    glow = re.search(r"hit\.glow\s*=\s*([^;]*);", code((ROOT / "port/linux/vulkan/lt/indirect.glsl").read_text()))
-    if not glow or not glow.group(1).strip().startswith("hit.albedo * pow("):
-        found.append("indirect.glsl: a model's glow hit not its drawn radiance by 1 (world_rt.c's lamps')")
     return found
 
 

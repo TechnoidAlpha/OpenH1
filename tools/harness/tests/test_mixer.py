@@ -160,8 +160,9 @@ NEGATIVE_CONTROLS = {
     # silent, a sound behind not mirrored ahead (the HRTF's duller behind), a 2D voice to the center alone skipped
     "surround-split-linear": (("share = 0.5f + (1.0f - fabsf(elevation) / 90.0f) * (fabsf(azimuth) / 90.0f - 1.0f);",
                                "share = fabsf(azimuth) / 180.0f;"), "surround"),
-    # (the SSE2 frames' back pair: hrtf_run's own, the scalar loop's only with hrtf_simd 0)
-    "surround-hrtf-front-only": (("_mm_mul_ps(sound, _mm_set1_ps(now.pair[1]))", "_mm_mul_ps(sound, _mm_set1_ps(0.0f))"),
+    # (the SSE2 frames' back pair: the held parameters' four frames at a time, hrtf_run_held_sse's, which the
+    # case's steady voice takes; the scalar loop's only with hrtf_simd 0)
+    "surround-hrtf-front-only": (("pair1 = _mm_set1_ps(now->pair[1]);", "pair1 = _mm_set1_ps(0.0f);"),
                                  "surround"),
     "surround-pan-front-only": (("gains[0][4] = left * pair[1];", "gains[0][4] = 0.0f * pair[1];"), "surround"),
     "surround-not-mirrored": (("output_channels == 6 ? fabsf(ahead) : ahead, distance", "ahead, distance"), "surround"),
