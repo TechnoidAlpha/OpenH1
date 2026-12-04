@@ -122,6 +122,10 @@ vec3 lt2_reference_radiance(vec3 origin, vec3 d, vec2 cone, int bounces, bool mi
             break;
         vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
         flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
+        // (its front the side its interpolated normal is on: the triangles' winding does not say it (the structure's
+        // is the other way round), and tested so every structure hit was taken for its back, the path ended, no
+        // bounce off the structure at all; the bake's test, lt/lt2_bake.comp's, and lt2_still.comp's front)
+        flat_n = dot(flat_n, tbn[2]) < 0.0 ? -flat_n : flat_n;
         // (the structure seen from behind: a point inside the sealed level, no light)
         uint mesh = hit.c.sbt & (HIT_MESHES - 1u);
         bool structure = mesh == table.words[LT2_BAKE_HEADER + 1u];
