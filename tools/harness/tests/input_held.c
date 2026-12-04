@@ -142,6 +142,7 @@ int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
 	char *text;
+	int index;
 
 	focus();
 	pump();
@@ -158,6 +159,12 @@ int main(int argc, char **argv)
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
 		pump();
+		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
+		/* (logged once it has been so a while: a shorter while is a release
+		on its way) */
+		CHECK(!strstr(logged, "its release never came"), "logged at once: %s", logged);
+		for (index = 0; index < 40; index++)
+			pump();
 		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
 		CHECK(strstr(logged, "input: D held by its events, but the X server's state has it up: its release never came"),
 			"log: %s", logged);

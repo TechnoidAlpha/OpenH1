@@ -4045,11 +4045,16 @@ static struct input_trust
 /* (input_lock) each key and mouse button: as its events left it (for the
 trace), pressed (down, no repeat) since the last take, ignored until let go
 of (down as the focus came), and whether its events and the layer read
-disagreed at the last take */
+disagreed at the last take (1; 2 once logged) and since when */
 static unsigned char keys_by_events[SDL_SCANCODE_COUNT], keys_fresh[SDL_SCANCODE_COUNT],
 	keys_ignored[SDL_SCANCODE_COUNT], keys_disagreed[SDL_SCANCODE_COUNT];
 static unsigned char buttons_by_events[PLATFORM_MOUSE_BUTTON_COUNT], buttons_fresh[PLATFORM_MOUSE_BUTTON_COUNT],
 	buttons_ignored[PLATFORM_MOUSE_BUTTON_COUNT], buttons_disagreed[PLATFORM_MOUSE_BUTTON_COUNT];
+static Uint64 keys_disagreed_ms[SDL_SCANCODE_COUNT], buttons_disagreed_ms[PLATFORM_MOUSE_BUTTON_COUNT];
+/* a key its events hold but the layer read has up this long is logged: its
+release never came (a shorter while is its release on its way, or a press
+read before its event) */
+#define INPUT_STUCK_LOG_MS 500
 /* (input_lock) the window has taken the focus since the last take (and as
 it starts): what is down then is ignored until let go of */
 static BOOL input_focus_came = TRUE;
@@ -4113,17 +4118,21 @@ static int input_source_read(struct input_trust *trust, int buttons, unsigned in
 /* (input_lock) a key's or button's events and the layer read: traced
 where they begin or end disagreeing, and a release that never came logged
 (with the trace's last seconds, once a minute) */
-static void input_held_compare(int input, int source, int events_held, int held, unsigned char *disagreed)
+static void input_held_compare(int input, int source, int events_held, int held, unsigned char *disagreed,
+	Uint64 *since_ms)
 {
 	int disagree = (events_held != 0) != (held != 0);
 	char name[64];
 
-	if (disagree == *disagreed)
+	if (disagree != (*disagreed != 0))
+	{
+		*disagreed = (unsigned char)disagree;
+		*since_ms = SDL_GetTicks();
+		input_trace_disagree(input, source, events_held, held);
+	}
+	if (*disagreed != 1 || !events_held || SDL_GetTicks() - *since_ms < INPUT_STUCK_LOG_MS)
 		return;
-	*disagreed = (unsigned char)disagree;
-	input_trace_disagree(input, source, events_held, held);
-	if (!disagree || !events_held)
-		return;
+	*disagreed = 2;
 	halo_input_name(input, name, sizeof(name));
 	platform_log("input: %s held by its events, but %s state has it up: its release never came", name,
 		input_source_name(source));
@@ -4198,7 +4207,8 @@ static void input_held_take(const unsigned char *keys, const unsigned char *butt
 		}
 		input_state.keys[scancode] = (unsigned char)(input_state.focused && down && !keys_ignored[scancode]);
 		if (input_state.focused && !keys_ignored[scancode])
-			input_held_compare(scancode, source, keys_by_events[scancode], down, &keys_disagreed[scancode]);
+			input_held_compare(scancode, source, keys_by_events[scancode], down, &keys_disagreed[scancode],
+				&keys_disagreed_ms[scancode]);
 		keys_fresh[scancode] = 0;
 	}
 	source = input_source_read(&input_trust[1], 1, button_sources);
@@ -4218,7 +4228,8 @@ static void input_held_take(const unsigned char *keys, const unsigned char *butt
 		input_state.mouse_buttons[button] = (unsigned char)(input_state.focused && game && down &&
 			!buttons_ignored[button]);
 		if (input_state.focused && game && !buttons_ignored[button])
-			input_held_compare(INPUT_MOUSE + button, read, buttons_by_events[button], down, &buttons_disagreed[button]);
+			input_held_compare(INPUT_MOUSE + button, read, buttons_by_events[button], down, &buttons_disagreed[button],
+				&buttons_disagreed_ms[button]);
 		/* (the menus' drag: platform_ui_pointer_read) */
 		if (!input_menus_scripted())
 			mouse_buttons_down = down ? mouse_buttons_down | 1u << button : mouse_buttons_down & ~(1u << button);
