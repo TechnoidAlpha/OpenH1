@@ -214,7 +214,8 @@ def cmd_make(argv):
          *[item for value in bake + args.set for item in ("--set", value)]])
     metas = {side: json.loads(ssh(args.host, f"cat ~/goat-rig/rt2-bench/{recording}/meta.json"))
              for side, recording in (("lt2", name), ("classic", name + "-classic"))}
-    moment = {"name": name, "host": args.host, "build": args.build, "tick": tick, "size": args.size,
+    sha = ssh(args.host, f"git -C ~/goat-rig/builds/{rt2_scorecard.build_folder(args.build)} rev-parse HEAD").strip()
+    moment = {"name": name, "host": args.host, "build": args.build, "sha": sha, "tick": tick, "size": args.size,
               "recordings": {"lt2": f"goat-rig/rt2-bench/{name}/moment.hrpl",
                              "classic": f"goat-rig/rt2-bench/{name}-classic/moment.hrpl"},
               "frames": {side: meta["frame"] for side, meta in metas.items()},
@@ -234,6 +235,33 @@ def cmd_make(argv):
 
 # ---------- try
 
+def compile_kernels(tree, into, radv):
+    """tree's lt kernels as SPIR-V files in into (this checkout's tools/vulkan_lt_shaders.py, which may know more
+    than the tree's: --radv)"""
+    script = tree / "tools" / "vulkan_lt_shaders.py"
+    if tree.resolve() != ROOT:
+        shutil.copy2(ROOT / "tools" / "vulkan_lt_shaders.py", script)
+    command = [sys.executable, str(script), "--spv", str(into)] + (["--radv"] if radv else [])
+    run(command, stdout=subprocess.DEVNULL)
+
+
+def base_kernels(sha, radv):
+    """the build's own kernels (the commit's port/linux/vulkan/lt, compiled here once and kept)"""
+    folder = MOMENTS / ".spv" / f"{sha}{'-radv' if radv else ''}"
+    if folder.is_dir() and any(folder.glob("*.spv")):
+        return folder
+    run(["git", "-C", str(ROOT), "fetch", "-q", "origin"])
+    with tempfile.TemporaryDirectory() as tree:
+        files = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", sha, "tools/"], check=True,
+                               capture_output=True, text=True).stdout.split()
+        archive = subprocess.run(["git", "-C", str(ROOT), "archive", sha, "port/linux/vulkan/lt",
+                                  *[f for f in files if f.endswith(".py")]], check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", tree], input=archive, check=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        compile_kernels(Path(tree), folder, radv)
+    return folder
+
+
 def cmd_try(argv):
     parser = argparse.ArgumentParser(prog="f8-moment try")
     parser.add_argument("folder")
@@ -251,14 +279,20 @@ def cmd_try(argv):
     label = re.sub(r"[^\w.-]", "-", args.label)
     stem = f"{number:02d}-{label}"
     say(f"f8-moment try: {stem}: the kernels of {args.kernels}")
+    radv = rig_is_radv(host)
+    base = base_kernels(moment["sha"], radv)
     with tempfile.TemporaryDirectory() as spv:
-        compile_command = [sys.executable, str(Path(args.kernels) / "tools" / "vulkan_lt_shaders.py"), "--spv", spv]
-        if rig_is_radv(host):
-            compile_command.append("--radv")
-        run(compile_command, stdout=subprocess.DEVNULL)
+        compile_kernels(Path(args.kernels), Path(spv), radv)
+        # (only the kernels whose words differ from the build's own: every other one stays the build's, so the
+        # bake's key (its kernels' code) is the recording's and its file is read, not baked again)
+        changed = [p for p in sorted(Path(spv).glob("*.spv"))
+                   if not (base / p.name).exists() or (base / p.name).read_bytes() != p.read_bytes()]
+        say(f"f8-moment try: {len(changed)} kernels differ from {moment['sha']}'s: "
+            + (", ".join(p.stem for p in changed) or "none (the build's own drawn)"))
         remote = f"goat-rig/rt2-bench/{name}/tries/{stem}"
         ssh(host, f"rm -rf ~/{remote} && mkdir -p ~/{remote}/spv")
-        run(["scp", "-q", "-r", *[str(p) for p in Path(spv).glob("*.spv")], f"{target(host)}:{remote}/spv/"])
+        if changed:
+            run(["scp", "-q", *[str(p) for p in changed], f"{target(host)}:{remote}/spv/"])
     say("f8-moment try: drawn by the replay")
     home = ssh(host, "echo $HOME").strip()
     env = moment["lt2_env"] + [f"HALO_LT_SHADER_DIR={home}/{remote}/spv"] + args.set
