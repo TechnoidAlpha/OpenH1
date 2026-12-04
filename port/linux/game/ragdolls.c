@@ -122,7 +122,8 @@ name holds name, or other players' with "players"), "ragdolls ram [count]
 [range] [name]" (a Warthog, empty, sent into them), "ragdolls drive" (a
 Warthog where the player stands, the player driving it: debug.test_input's
 move drives it into those "ragdolls spawn" stood), "ragdolls spawn [count]
-[distance]" (characters of the player's own kind stood in front of it),
+[distance] [kind]" (characters of the player's own kind, or of the biped
+whose tag's name holds kind, stood in front of it),
 "ragdolls cam <distance> <yaw> <pitch>" (the debug camera looking at the
 last body to die), "ragdolls shot" (a screenshot).
 
@@ -4372,20 +4373,45 @@ static void ragdoll_test_drive(
 		driven && driven->object.parent_object_index == made ? "driving it" : "not in it");
 }
 
-/* (the tests) count characters of the player's own kind stood in a row, 3 m apart,
-distance world units in front of the player, facing it */
+/* (the tests) count characters of the player's own kind (or, with kind,
+the first biped whose tag's name holds it: "grunt") stood in a row, 3 m
+apart, distance world units in front of the player, facing it */
 static void ragdoll_test_spawn(
 	short count,
-	real distance)
+	real distance,
+	char const *kind)
 {
 	long player_index = local_player_get_player_index(0);
 	struct player_datum *player = player_index != NONE ? player_get(player_index) : NULL;
 	struct object_datum *unit = player && player->unit_index != NONE ? object_try_and_get(player->unit_index) : NULL;
 	real_vector3d forward, side;
 	short index;
+	long definition_index;
 
 	if (!unit)
 		return;
+	definition_index = unit->definition_index;
+	if (kind && *kind)
+	{
+		struct tag_iterator tags;
+		long tag_index;
+
+		definition_index = NONE;
+		tag_iterator_new(&tags, BIPED_DEFINITION_TAG);
+		while ((tag_index = tag_iterator_next(&tags)) != NONE)
+		{
+			if (strstr(tag_get_name(tag_index), kind))
+			{
+				definition_index = tag_index;
+				break;
+			}
+		}
+		if (definition_index == NONE)
+		{
+			platform_log("ragdolls test: no \"%s\" biped in this map", kind);
+			return;
+		}
+	}
 	forward = unit->object.forward;
 	forward.k = 0.f;
 	if (ragdoll_normalize(&forward) < 1e-5f)
@@ -4398,7 +4424,7 @@ static void ragdoll_test_spawn(
 		struct object_placement_data data;
 		long made;
 
-		object_placement_data_new(&data, unit->definition_index, NONE);
+		object_placement_data_new(&data, definition_index, NONE);
 		data.position = unit->object.position;
 		ragdoll_move(&data.position, &forward, distance);
 		ragdoll_move(&data.position, &side, (index - (count - 1) * 0.5f) * 1.0f);
@@ -4408,7 +4434,7 @@ static void ragdoll_test_spawn(
 		data.forward.k = 0.f;
 		data.up = *global_up3d;
 		made = object_new(&data);
-		platform_log("ragdolls test: %s stood up: %08lx", ragdoll_object_name(player->unit_index), (unsigned long)made);
+		platform_log("ragdolls test: %s stood up: %08lx", tag_get_name(definition_index), (unsigned long)made);
 	}
 }
 
@@ -4597,7 +4623,7 @@ boolean ragdolls_command(
 	}
 	if (!strcmp(word, "spawn"))
 	{
-		ragdoll_test_spawn((short)a, b);
+		ragdoll_test_spawn((short)a, b, filter);
 		return TRUE;
 	}
 	if (!strcmp(word, "drive"))
