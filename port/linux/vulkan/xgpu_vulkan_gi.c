@@ -406,5 +406,11 @@ void xgpu_vulkan_rt_bounce_draw(struct xgpu_vulkan_image *inputs, const struct x
 
 void xgpu_vulkan_rt_bounce_end(void)
 {
+	/* (the ray-traced lighting's light kept bound past the window's end,
+	until lt2's next draw binds its own: the decals' compose drawn again at
+	the next pre-pass's begin reads it, decal_compose_again, as the
+	structure's passes after the window do) */
+	if (xgpu_vulkan_lt_mode())
+		return;
 	xgpu_vulkan_rt_bounce_set(NULL);
 }
