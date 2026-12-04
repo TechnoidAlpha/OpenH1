@@ -59,7 +59,8 @@ def run(command, **kwargs):
 
 
 def ssh(host, script, check=True):
-    return rt2_clips.ssh(host, script, check=check)
+    """script run by bash on host (any login shell); its output"""
+    return rt2_clips.ssh(host, script, check=check).stdout or ""
 
 
 def target(host):
@@ -124,9 +125,31 @@ def fetch_demo(machine, report_path, tick, folder):
 
 
 def mirror_bake(machine, host):
-    """the Beta's lt2 bake mirrored onto the rig, the rig copying it from the machine (only what changed)"""
-    ssh(host, f"mkdir -p ~/{RIG_BAKE} && rsync -a --delete {shlex.quote(target(machine))}:{BETA}/lt2-bake/ "
-              f"~/{RIG_BAKE}/")
+    """the Beta's lt2 bake mirrored onto the rig: the files it lacks (named by their key, so a file of the same name
+    and size is the same bake) streamed through this machine, never stored here (the rigs reach each other only
+    slowly, and this machine's disk may be full)"""
+    def listing(where, folder):
+        text = ssh(where, f"cd ~/{folder} 2>/dev/null && find . -maxdepth 1 -name '*.bin' -printf '%f %s\\n'",
+                   check=False)
+        return dict(line.split() for line in text.splitlines() if len(line.split()) == 2)
+
+    ssh(host, f"mkdir -p ~/{RIG_BAKE}")
+    have, want = listing(host, RIG_BAKE), listing(machine, f"{BETA}/lt2-bake")
+    missing = sorted(name for name, size in want.items() if have.get(name) != size)
+    if not missing:
+        return 0
+    send = subprocess.Popen(["ssh", target(machine), f"cd {BETA}/lt2-bake && tar -cf - {' '.join(missing)}"],
+                            stdout=subprocess.PIPE)
+    run(["ssh", target(host), f"cd {RIG_BAKE} && tar -xf -"], stdin=send.stdout)
+    send.wait()
+    return len(missing)
+
+
+def replay_gpu(host):
+    """the replay's GPU setting on a rig whose games draw with another GPU than an offscreen replay would take
+    (omarchy: its games the Radeon, the only one that presents; a replay the RTX 3090 beside it, discrete first,
+    whose memory the machine's other work holds): the games' GPU, so the recording is replayed where it was made"""
+    return ["VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json"] if host == "omarchy" else []
 
 
 def draw_frame(host, ref, recording, frame, env, into, local):
@@ -134,7 +157,7 @@ def draw_frame(host, ref, recording, frame, env, into, local):
     replay = rt2_scorecard.replay_path(ref)
     started = time.monotonic()
     script = (f"set -e; rm -rf ~/{into}; mkdir -p ~/{into}; cd ~/{Path(recording).parent}; "
-              f"env {' '.join(shlex.quote(e) for e in env)} ~/{replay} {Path(recording).name} --unpaced --quiet "
+              f"env {' '.join(shlex.quote(e) for e in replay_gpu(host) + list(env))} ~/{replay} {Path(recording).name} --unpaced --quiet "
               f"--shots ~/{into} --shot-frames {frame} > ~/{into}/replay.log 2>&1 || "
               f"{{ tail -5 ~/{into}/replay.log; exit 1; }}; ls ~/{into}/frame_*.png")
     shot = ssh(host, script).split()[-1]
@@ -204,13 +227,14 @@ def cmd_make(argv):
     bake = []
     bake_from = args.bake_from or machine or "5900x"
     if bake_from != "none":
-        say(f"f8-moment: the player's lt2 bake ({bake_from}) mirrored onto the rig")
-        mirror_bake(bake_from, args.host)
+        sent = mirror_bake(bake_from, args.host)
+        say(f"f8-moment: the player's lt2 bake ({bake_from}) on the rig: {sent} files sent")
         bake = [f"HALO_LT2_BAKE_CACHE={ssh(args.host, 'echo $HOME').strip()}/{RIG_BAKE}"]
     say(f"f8-moment: recording classic and lt2 on {args.host} (tools/demo_to_recording.py)")
     run([sys.executable, str(ROOT / "tools" / "demo_to_recording.py"), "--host", args.host, "--demo", str(demo),
          "--report", str(folder / "report"), "--tick", str(tick), "--before", "5", "--after", "1", "--name", name,
          "--build", args.build, "--replay", args.build, "--size", args.size, "--set", "HALO_LT2=1",
+         *[item for value in replay_gpu(args.host) for item in ("--replay-set", value)],
          *[item for value in bake + args.set for item in ("--set", value)]])
     metas = {side: json.loads(ssh(args.host, f"cat ~/goat-rig/rt2-bench/{recording}/meta.json"))
              for side, recording in (("lt2", name), ("classic", name + "-classic"))}
