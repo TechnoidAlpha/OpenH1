@@ -1,0 +1,424 @@
+/*
+DUEL_RULES.C (test)
+
+The real Duel rules (port/linux/game/duel_rules.c): one life a round,
+winner stays on, the loser to the back of the line; every point named by
+the step alone (a double death none, time up one, a death outside the
+fight none); a fighter who leaves voids the round; the fight's clock from
+both fighters' units; the pair of starts nearest a band.
+test_duel_rules.py takes the code (under_test.inc).
+*/
+
+#include "harness.h"
+
+#include "under_test.inc"
+
+#define A 1
+#define B 2
+#define C 3
+#define D 4
+#define E 5
+
+static struct duel_rules_timing const timing =
+{
+	3, /* countdown_ticks */
+	10, /* fight_ticks */
+	5, /* spawn_wait_ticks */
+	2, /* round_over_ticks */
+};
+
+static struct duel_rules rules;
+static long points[DUEL_RULES_MAXIMUM_SLOTS];
+static int point_events;
+
+/* one step: alive and health of the champion and the challenger; a point
+for each winner the step names, as duel.c gives it */
+static struct duel_rules_event step(boolean alive0, boolean alive1, real health0, real health1)
+{
+	struct duel_rules_event event;
+	boolean alive[2];
+	real health[2];
+
+	alive[0] = alive0;
+	alive[1] = alive1;
+	health[0] = health0;
+	health[1] = health1;
+	duel_rules_step(&rules, &timing, alive, health, &event);
+	if (event.type == DUEL_RULES_EVENT_ROUND_OVER && event.winner != NONE)
+	{
+		points[event.winner]++;
+		point_events++;
+	}
+	return event;
+}
+
+static struct duel_rules_event idle(void)
+{
+	return step(FALSE, FALSE, 0.0f, 0.0f);
+}
+
+static void start(void)
+{
+	memset(points, 0, sizeof(points));
+	point_events = 0;
+	duel_rules_reset(&rules);
+}
+
+/* steps until an event of the type (with no units), at most limit; the event */
+static struct duel_rules_event until(short type, int limit)
+{
+	struct duel_rules_event event;
+	int count;
+
+	for (count = 0; count < limit; count++)
+	{
+		event = idle();
+		if (event.type == type)
+			return event;
+	}
+	event.type = DUEL_RULES_EVENT_NONE;
+	return event;
+}
+
+/* to a round's fight with both fighters spawned and the clock running:
+the round's COUNTDOWN event (as it was, if the countdown is on already) */
+static struct duel_rules_event to_fight(void)
+{
+	struct duel_rules_event countdown;
+	struct duel_rules_event event;
+	int count;
+
+	if (rules.phase == DUEL_RULES_PHASE_COUNTDOWN)
+	{
+		countdown.type = DUEL_RULES_EVENT_COUNTDOWN;
+		countdown.round = rules.round;
+		countdown.fighter[0] = rules.fighter[0];
+		countdown.fighter[1] = rules.fighter[1];
+	}
+	else
+		countdown = until(DUEL_RULES_EVENT_COUNTDOWN, 20);
+	CHECK(countdown.type == DUEL_RULES_EVENT_COUNTDOWN, "no round began");
+	for (count = 0; count < 10 && rules.phase != DUEL_RULES_PHASE_FIGHT; count++)
+		idle();
+	CHECK(rules.phase == DUEL_RULES_PHASE_FIGHT, "no fight (phase %d)", rules.phase);
+	event = step(TRUE, TRUE, 1.0f, 1.0f);
+	CHECK(event.type == DUEL_RULES_EVENT_FIGHT, "the clock did not start with both units (event %d)", event.type);
+	return countdown;
+}
+
+static void fighters_are(long champion, long challenger)
+{
+	CHECK(rules.fighter[0] == champion && rules.fighter[1] == challenger, "fighters %ld vs %ld, not %ld vs %ld",
+		rules.fighter[0], rules.fighter[1], champion, challenger);
+}
+
+int main(int argc, char **argv)
+{
+	const char *case_name = argc > 1 ? argv[1] : "";
+
+	CASE("winner-stays")
+	{
+		struct duel_rules_event event;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		event = to_fight();
+		CHECK(event.round == 1 && event.fighter[0] == A && event.fighter[1] == B, "round %ld: %ld vs %ld", event.round,
+			event.fighter[0], event.fighter[1]);
+		CHECK(duel_rules_waiting_place(&rules, C) == 0, "C next");
+		duel_rules_died(&rules, B);
+		event = step(TRUE, FALSE, 1.0f, 0.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.winner == A && event.loser == B &&
+			event.cause == DUEL_RULES_CAUSE_KILL, "A beat B (event %d winner %ld cause %d)", event.type, event.winner,
+			event.cause);
+		CHECK(points[A] == 1 && point_events == 1, "one point to A");
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == A && event.fighter[1] == C && event.round == 2, "next A vs C, not %ld vs %ld",
+			event.fighter[0], event.fighter[1]);
+		CHECK(duel_rules_waiting_place(&rules, B) == 0 && rules.line_count == 1, "B at the back");
+		CHECK(duel_rules_fighter_side(&rules, A) == 0 && duel_rules_fighter_side(&rules, C) == 1 &&
+			duel_rules_fighter_side(&rules, B) == NONE, "the sides");
+	}
+	else CASE("challenger-wins")
+	{
+		struct duel_rules_event event;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, C);
+		duel_rules_join(&rules, B);
+		to_fight();
+		duel_rules_died(&rules, A);
+		event = step(FALSE, TRUE, 0.0f, 1.0f);
+		CHECK(event.winner == C && event.loser == A, "C beat A");
+		CHECK(rules.last_winner == C, "the last winner");
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == C && event.fighter[1] == B, "next C vs B, not %ld vs %ld", event.fighter[0],
+			event.fighter[1]);
+		CHECK(duel_rules_waiting_place(&rules, A) == 0, "A at the back");
+	}
+	else CASE("two-players")
+	{
+		int round;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		for (round = 0; round < 4; round++)
+		{
+			struct duel_rules_event event = to_fight();
+
+			CHECK((event.fighter[0] == A && event.fighter[1] == B) || (event.fighter[0] == B && event.fighter[1] == A),
+				"round %d: always A and B (%ld vs %ld)", round, event.fighter[0], event.fighter[1]);
+			duel_rules_died(&rules, round % 2 ? A : B);
+			event = step(TRUE, TRUE, 1.0f, 1.0f);
+			CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER, "round %d over", round);
+		}
+		CHECK(points[A] + points[B] == 4, "a point a round");
+	}
+	else CASE("time-up")
+	{
+		struct duel_rules_event event;
+		int count;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		to_fight();
+		/* (the clock runs fight_ticks from the FIGHT event) */
+		for (count = 1; count < timing.fight_ticks; count++)
+			CHECK(step(TRUE, TRUE, 0.5f, 1.2f).type == DUEL_RULES_EVENT_NONE, "nothing at tick %d", count);
+		event = step(TRUE, TRUE, 0.5f, 1.2f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_TIME_UP,
+			"time up (event %d cause %d)", event.type, event.cause);
+		CHECK(event.winner == B && event.loser == A, "the healthier wins (%ld)", event.winner);
+		CHECK(rules.phase == DUEL_RULES_PHASE_ROUND_OVER, "the round over in the same step");
+		/* (the host kills the loser: that death arrives after) */
+		duel_rules_died(&rules, A);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(points[B] == 1 && points[A] == 0 && point_events == 1, "exactly one point (B %ld, A %ld, %d given)",
+			points[B], points[A], point_events);
+		/* (a tie: the champion, now B) */
+		CHECK(event.fighter[0] == B && event.fighter[1] == A, "B the champion (%ld vs %ld)", event.fighter[0],
+			event.fighter[1]);
+		to_fight();
+		for (count = 0; count < timing.fight_ticks && event.type != DUEL_RULES_EVENT_ROUND_OVER; count++)
+			event = step(TRUE, TRUE, 0.8f, 0.8f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.winner == B, "a tie goes to the champion (%ld)",
+			event.winner);
+		CHECK(points[B] == 2 && point_events == 2, "one point for the tie's round");
+	}
+	else CASE("both-die")
+	{
+		struct duel_rules_event event;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		to_fight();
+		/* (the engine reports each death in turn, then the step) */
+		duel_rules_died(&rules, A);
+		duel_rules_died(&rules, B);
+		event = step(FALSE, FALSE, 0.0f, 0.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_BOTH_DIED &&
+			event.winner == NONE, "both died (cause %d winner %ld)", event.cause, event.winner);
+		CHECK(point_events == 0 && points[A] == 0 && points[B] == 0, "no point (A %ld B %ld)", points[A], points[B]);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == A && event.fighter[1] == C, "the champion stays: %ld vs %ld", event.fighter[0],
+			event.fighter[1]);
+		CHECK(duel_rules_waiting_place(&rules, B) == 0, "the challenger at the back");
+	}
+	else CASE("leave-fighter")
+	{
+		struct duel_rules_event event;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		to_fight();
+		duel_rules_leave(&rules, B);
+		event = step(TRUE, FALSE, 1.0f, 0.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_LEFT &&
+			event.winner == NONE, "void (cause %d winner %ld)", event.cause, event.winner);
+		CHECK(point_events == 0, "no point");
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == A && event.fighter[1] == C, "the one left stays: %ld vs %ld", event.fighter[0],
+			event.fighter[1]);
+		CHECK(duel_rules_waiting_place(&rules, B) == NONE, "B gone");
+		/* (the champion leaves in the countdown: the challenger alone, waiting) */
+		duel_rules_leave(&rules, A);
+		event = idle();
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_LEFT &&
+			event.winner == NONE, "void in the countdown");
+		fighters_are(C, NONE);
+		event = until(DUEL_RULES_EVENT_WAITING, 10);
+		CHECK(event.type == DUEL_RULES_EVENT_WAITING && rules.phase == DUEL_RULES_PHASE_WAITING, "alone: waiting");
+		CHECK(point_events == 0, "still no point");
+	}
+	else CASE("leave-waiting")
+	{
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		duel_rules_join(&rules, D);
+		duel_rules_join(&rules, E);
+		to_fight();
+		duel_rules_leave(&rules, D);
+		CHECK(rules.line_count == 2 && duel_rules_waiting_place(&rules, C) == 0 &&
+			duel_rules_waiting_place(&rules, E) == 1, "C then E (count %d, C %d, E %d)", rules.line_count,
+			duel_rules_waiting_place(&rules, C), duel_rules_waiting_place(&rules, E));
+		CHECK(rules.phase == DUEL_RULES_PHASE_FIGHT && !rules.left, "the fight goes on");
+		fighters_are(A, B);
+	}
+	else CASE("join")
+	{
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		to_fight();
+		duel_rules_join(&rules, D);
+		CHECK(duel_rules_waiting_place(&rules, C) == 0 && duel_rules_waiting_place(&rules, D) == 1, "D at the back");
+		duel_rules_join(&rules, C);
+		duel_rules_join(&rules, A);
+		CHECK(rules.line_count == 2, "no one twice, no fighter in line (%d)", rules.line_count);
+		duel_rules_join(&rules, DUEL_RULES_MAXIMUM_SLOTS);
+		duel_rules_join(&rules, NONE);
+		CHECK(rules.line_count == 2, "a slot out of range");
+	}
+	else CASE("outside-fight")
+	{
+		struct duel_rules_event event;
+		int count;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		/* (a death in the countdown: a unit left from the round before) */
+		duel_rules_died(&rules, A);
+		for (count = 0; count < 10 && rules.phase != DUEL_RULES_PHASE_FIGHT; count++)
+			idle();
+		event = step(TRUE, TRUE, 1.0f, 1.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_FIGHT, "the fight starts (event %d)", event.type);
+		duel_rules_died(&rules, B);
+		event = step(TRUE, FALSE, 1.0f, 0.0f);
+		CHECK(event.winner == A && point_events == 1, "A's point");
+		/* (the survivor ended at the round's end: a death in ROUND_OVER) */
+		duel_rules_died(&rules, A);
+		event = to_fight();
+		for (count = 0; count < 3; count++)
+			CHECK(step(TRUE, TRUE, 1.0f, 1.0f).type == DUEL_RULES_EVENT_NONE, "the fight goes on at %d", count);
+		CHECK(point_events == 1 && points[A] == 1 && points[B] == 0, "no point outside the fight (%d given)",
+			point_events);
+	}
+	else CASE("late-spawn")
+	{
+		struct duel_rules_event event;
+		int count;
+		int ticks;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		for (count = 0; count < 10 && rules.phase != DUEL_RULES_PHASE_FIGHT; count++)
+			idle();
+		CHECK(rules.phase == DUEL_RULES_PHASE_FIGHT, "the fight");
+		/* (the challenger's spawn waits three ticks) */
+		for (count = 0; count < 3; count++)
+			CHECK(step(TRUE, FALSE, 1.0f, 0.0f).type == DUEL_RULES_EVENT_NONE, "nothing while one has no unit");
+		event = step(TRUE, TRUE, 1.0f, 1.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_FIGHT, "the clock starts with both units (event %d)", event.type);
+		for (ticks = 1; ticks <= 2 * timing.fight_ticks; ticks++)
+		{
+			event = step(TRUE, TRUE, 1.0f, 1.0f);
+			if (event.type == DUEL_RULES_EVENT_ROUND_OVER)
+				break;
+		}
+		CHECK(event.cause == DUEL_RULES_CAUSE_TIME_UP && ticks == timing.fight_ticks,
+			"time up %d ticks after both had a unit, not %ld", ticks, timing.fight_ticks);
+		/* (no unit in time: void, no point, the one without to the back) */
+		until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		fighters_are(A, B);
+		for (count = 0; count < 10 && rules.phase != DUEL_RULES_PHASE_FIGHT; count++)
+			idle();
+		for (count = 0; count < 2 * timing.spawn_wait_ticks; count++)
+		{
+			event = step(FALSE, TRUE, 0.0f, 1.0f);
+			if (event.type != DUEL_RULES_EVENT_NONE)
+				break;
+		}
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_NO_SPAWN &&
+			event.winner == NONE, "void with no unit in time (event %d cause %d)", event.type, event.cause);
+		CHECK(count + 1 == timing.spawn_wait_ticks, "after the wait (%d)", count + 1);
+		fighters_are(B, NONE);
+		CHECK(duel_rules_waiting_place(&rules, A) == 0 && point_events == 1, "A to the back, no point for the void");
+	}
+	else CASE("spawn-rule")
+	{
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(!duel_rules_fighter_may_spawn(&rules, A), "not in the countdown");
+		while (rules.phase != DUEL_RULES_PHASE_FIGHT)
+			idle();
+		CHECK(duel_rules_fighter_may_spawn(&rules, A) && duel_rules_fighter_may_spawn(&rules, B), "the fighters spawn");
+		CHECK(!duel_rules_fighter_may_spawn(&rules, C), "not one waiting");
+		/* (the champion falls to their death before the challenger spawns: no
+		second life before the step decides) */
+		step(TRUE, FALSE, 1.0f, 0.0f);
+		duel_rules_died(&rules, A);
+		CHECK(!duel_rules_fighter_may_spawn(&rules, A), "a fighter dead this round");
+		CHECK(step(FALSE, TRUE, 0.0f, 1.0f).winner == B, "B wins");
+		CHECK(!duel_rules_fighter_may_spawn(&rules, B), "not once the round is over");
+		to_fight();
+		CHECK(!duel_rules_fighter_may_spawn(&rules, B) && !duel_rules_fighter_may_spawn(&rules, C),
+			"not once the clock runs");
+	}
+	else CASE("start-pair")
+	{
+		/* along x: pairs 10, 30, 100, 20, 90, 70 apart; 30 and 20 in the band */
+		static real const line[] = { 0, 0, 0, 10, 0, 0, 30, 0, 0, 100, 0, 0 };
+		/* none in the band: 5 (13 short) is nearer than 95 (55 past) */
+		static real const spread[] = { 0, 0, 0, 5, 0, 0, 100, 0, 0 };
+		short a;
+		short b;
+		boolean seen[2] = { FALSE, FALSE };
+		unsigned long seed;
+		long round;
+
+		for (seed = 1; seed < 6; seed++)
+		{
+			for (round = 1; round < 6; round++)
+			{
+				short again_a;
+				short again_b;
+				real distance;
+
+				CHECK(duel_rules_pick_starts(line, 4, 18.0f, 40.0f, seed, round, &a, &b), "a pair");
+				distance = line[a * 3] > line[b * 3] ? line[a * 3] - line[b * 3] : line[b * 3] - line[a * 3];
+				CHECK(a != b && distance >= 18.0f && distance <= 40.0f, "seed %lu round %ld: %d and %d, %.1f apart",
+					seed, round, a, b, distance);
+				seen[distance == 30.0f ? 0 : 1] = TRUE;
+				duel_rules_pick_starts(line, 4, 18.0f, 40.0f, seed, round, &again_a, &again_b);
+				CHECK(again_a == a && again_b == b, "the same seed and round, the same pair");
+			}
+		}
+		CHECK(seen[0] && seen[1], "both pairs in the band drawn");
+		CHECK(duel_rules_pick_starts(spread, 3, 18.0f, 40.0f, 7, 1, &a, &b), "a pair");
+		CHECK((a == 0 && b == 1) || (a == 1 && b == 0), "the nearest to the band: %d and %d", a, b);
+		CHECK(!duel_rules_pick_starts(spread, 1, 18.0f, 40.0f, 7, 1, &a, &b) && a == NONE && b == NONE,
+			"one start: none");
+	}
+	else
+		return 2;
+	return 0;
+}

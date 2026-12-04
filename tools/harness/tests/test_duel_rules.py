@@ -1,0 +1,123 @@
+"""The real duel_rules_* (port/linux/game/duel_rules.c): Duel's rounds and line. Winner stays on and the loser goes to
+the back; the challenger who wins becomes the champion; two players fight every round; every point is named by the
+step alone (time up gives exactly one, to the healthier or on a tie the champion; a double death on one tick none; a
+death outside the fight none); a fighter who leaves voids the round; a waiting player who leaves keeps the line in
+order and a new one goes to the back; the fight's clock runs from both fighters' units, and no unit in time voids the
+round; a dead fighter does not spawn again before the step; the pair of starts nearest the band."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
+
+CASES = ["winner-stays", "challenger-wins", "two-players", "time-up", "both-die", "leave-fighter", "leave-waiting",
+         "join", "outside-fight", "late-spawn", "spawn-rule", "start-pair"]
+
+# the interface the cases call, and the helpers it calls
+FUNCTIONS = ["duel_rules_reset", "duel_rules_join", "duel_rules_leave", "duel_rules_died", "duel_rules_step",
+             "duel_rules_waiting_place", "duel_rules_fighter_side", "duel_rules_fighter_may_spawn",
+             "duel_rules_pick_starts"]
+HELPERS = ["duel_rules_valid_slot", "duel_rules_line_remove", "duel_rules_line_append", "duel_rules_line_take",
+           "duel_rules_event_clear", "duel_rules_enter", "duel_rules_next_round", "duel_rules_round_over",
+           "duel_rules_root"]
+
+# a fault in each rule, and the case that must catch it
+NEGATIVE_CONTROLS = {
+    # the winner sent to the back instead of the loser
+    "winner-to-back": (("duel_rules_round_over(rules, rules->fighter[1 - loser], rules->fighter[loser], "
+                        "DUEL_RULES_CAUSE_KILL,",
+                        "duel_rules_round_over(rules, rules->fighter[1 - loser], rules->fighter[1 - loser], "
+                        "DUEL_RULES_CAUSE_KILL,"), "winner-stays"),
+    # the champion kept after losing
+    "champion-kept": (("\t\t\trules->fighter[0] = rules->fighter[1];\n\t\t\trules->fighter[1] = NONE;\n\t\t}\n"
+                       "\t\telse if (rules->fighter[1] == to_back)",
+                       "\t\t\trules->fighter[1] = NONE;\n\t\t}\n\t\telse if (rules->fighter[1] == to_back)"),
+                      "challenger-wins"),
+    # the line emptied after a round
+    "line-emptied": (("\t\tduel_rules_line_append(rules, to_back);\n\t}", "\t\trules->line_count = 0;\n\t}"),
+                     "two-players"),
+    # time up: the lower health picked
+    "lower-health-wins": (("short winner = health[1] > health[0] ? 1 : 0;",
+                           "short winner = health[1] < health[0] ? 1 : 0;"), "time-up"),
+    # time up named in the step but the round left in FIGHT: the loser's death the host causes is a second point
+    "time-up-second-point": (("\t\t\tduel_rules_round_over(rules, rules->fighter[winner], rules->fighter[1 - winner], "
+                              "DUEL_RULES_CAUSE_TIME_UP,\n\t\t\t\tevent);",
+                              "\t\t\t{\n\t\t\t\tevent->type = DUEL_RULES_EVENT_ROUND_OVER;\n"
+                              "\t\t\t\tevent->cause = DUEL_RULES_CAUSE_TIME_UP;\n"
+                              "\t\t\t\tevent->winner = rules->fighter[winner];\n\t\t\t}"), "time-up"),
+    # the round decided at the first recorded death: the second of the tick's deaths counts for nothing
+    "first-death-decides": (("\trules->died[side] = TRUE;", "\trules->died[side] = !rules->died[1 - side];"),
+                            "both-die"),
+    # the one left given a point
+    "leaver-point": (("if (rules->left)\n\t\t\tduel_rules_round_over(rules, NONE, NONE, DUEL_RULES_CAUSE_LEFT, event);"
+                      "\n\t\telse if (rules->died[0] && rules->died[1])",
+                      "if (rules->left)\n\t\t\tduel_rules_round_over(rules, rules->fighter[0], NONE, "
+                      "DUEL_RULES_CAUSE_LEFT, event);\n\t\telse if (rules->died[0] && rules->died[1])"),
+                     "leave-fighter"),
+    # the line reversed on a leave
+    "line-reversed": (("\tif (place != NONE)\n\t\tduel_rules_line_remove(rules, place);",
+                       "\tif (place != NONE)\n\t{\n\t\tshort at;\n\n\t\tduel_rules_line_remove(rules, place);\n"
+                       "\t\tfor (at = 0; at < rules->line_count / 2; at++)\n\t\t{\n"
+                       "\t\t\tlong swap = rules->line[at];\n\n"
+                       "\t\t\trules->line[at] = rules->line[rules->line_count - 1 - at];\n"
+                       "\t\t\trules->line[rules->line_count - 1 - at] = swap;\n\t\t}\n\t}"), "leave-waiting"),
+    # a new player joined at the front
+    "joined-at-front": (("\t\treturn;\n\t}\n\tduel_rules_line_append(rules, slot);\n}",
+                         "\t\treturn;\n\t}\n\t{\n\t\tshort at;\n\n"
+                         "\t\tfor (at = rules->line_count++; at > 0; at--)\n"
+                         "\t\t\trules->line[at] = rules->line[at - 1];\n\t\trules->line[0] = slot;\n\t}\n}"), "join"),
+    # a death recorded in any phase
+    "phase-test-removed": (("if (side == NONE || rules->phase != DUEL_RULES_PHASE_FIGHT)", "if (side == NONE)"),
+                           "outside-fight"),
+    # the clock started on entering FIGHT, not at both fighters' units
+    "clock-at-fight-entry": (("\t\telse if (rules->phase_ticks >= timing->countdown_ticks)\n"
+                              "\t\t\tduel_rules_enter(rules, DUEL_RULES_PHASE_FIGHT);",
+                              "\t\telse if (rules->phase_ticks >= timing->countdown_ticks)\n"
+                              "\t\t{\n\t\t\tduel_rules_enter(rules, DUEL_RULES_PHASE_FIGHT);\n"
+                              "\t\t\trules->clock_started = TRUE;\n\t\t}"), "late-spawn"),
+    # a fighter dead this round spawned again before the step decides
+    "dead-fighter-spawns": ((" && !rules->died[side] &&", " &&"), "spawn-rule"),
+    # the band ignored: the first two starts
+    "band-ignored": (("if (gap == best_gap && tie++ == pick)", "if (TRUE)"), "start-pair"),
+}
+
+
+def generated(fault=None):
+    header = read("port/linux/game/duel_rules.h")
+    source = read("port/linux/game/duel_rules.c")
+    code = "\n".join(function(source, name) for name in HELPERS + FUNCTIONS)
+    if fault:
+        code = mutated(code, *fault)
+    return (("under_test.inc", header + "\n" + code),)
+
+
+def test_every_function_called_by_a_case():
+    """each function of the interface is called by the cases (tests/duel_rules.c), not only compiled"""
+    cases = read("tools/harness/tests/duel_rules.c")
+    missing = [name for name in FUNCTIONS if not re.search(r"\b" + name + r"\(", cases)]
+    assert not missing, f"not called by any case: {missing}"
+
+
+def test_every_function_taken():
+    """every function duel_rules.c defines is taken, so a new rule cannot go untested"""
+    source = read("port/linux/game/duel_rules.c")
+    defined = set(re.findall(r"^(?:static )?\w[\w *]*?\b(duel_rules_\w+)\(\s*$", source, re.M))
+    assert defined == set(FUNCTIONS + HELPERS), f"defined but not taken, or taken but gone: {defined ^ set(FUNCTIONS + HELPERS)}"
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    status, output = run(build("duel_rules", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    fault, case = NEGATIVE_CONTROLS[control]
+    status, output = run(build("duel_rules", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"duel_rules with a fault ({control}) passed '{case}': the test cannot see it"
