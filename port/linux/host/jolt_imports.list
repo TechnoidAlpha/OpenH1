@@ -1,0 +1,28 @@
+# Host functions the guest imports where the host runs the ragdolls' physics
+# (HALO_JOLT: Linux, Windows, macOS): declared in port/linux/src/jolt_host.h,
+# defined in host_jolt.c (Jolt Physics, physics_jolt.cpp).
+host_jolt_create
+host_jolt_destroy
+host_jolt_exists
+host_jolt_generation
+host_jolt_forget_meshes
+host_jolt_out_of_memory
+host_jolt_refuse_allocations_after
+host_jolt_add_mesh
+host_jolt_add_moving_mesh
+host_jolt_add_moving_hull
+host_jolt_remove_body
+host_jolt_set_enabled
+host_jolt_move
+host_jolt_place
+host_jolt_optimize
+host_jolt_step
+host_jolt_get_stats
+host_jolt_clock_us
+host_jolt_rig_create
+host_jolt_rig_destroy
+host_jolt_rig_get_body
+host_jolt_rig_add_velocity
+host_jolt_rig_drive
+host_jolt_rig_active
+host_jolt_rig_set_active

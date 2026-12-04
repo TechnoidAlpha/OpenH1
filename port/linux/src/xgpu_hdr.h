@@ -102,6 +102,11 @@ enum
 	front end's, while the light-transport pass is on; below) */
 	XGPU_HDR_MODE_CAMERA,
 };
+/* (the mode the front end sends, xgpu_backend_hdr's: the camera's with
+display.rt_auto_exposure on has this bit too; the backends that know it
+take it off, xgpu_hdr_frame.auto_exposure, and the others' modes never
+were the camera's) */
+#define XGPU_HDR_MODE_AUTO_EXPOSURE 0x100
 
 /* display.hdr_paper_white_nits: paper white in nits, these at most and
 least (0: the system's SDR white); display.hdr_paper_white, its percent of
@@ -304,15 +309,22 @@ pass's light past white kept, xgpu_hdr_classify's XGPU_HDR_LIGHTS), and
 the 3D view goes through this instead of Faithful or Punchy. Its light (the
 frame's values made linear: the pass's unit, the light a white surface
 shows) is
-- exposed as the player sees it: Halo's light is display-referred (its
+- exposed as the player sees it. Halo's light is display-referred: its
   levels' moods, a dark corridor or a bright beach, were made as pictures on
-  a TV), and its player is adapted to the TV in its viewing environment, not
-  to the scene: the reference viewing of ITU-R BT.1886 / BT.2035 (an SDR
-  reference display in a dim surround), the eye's adaptation the display's,
-  fixed. So the pass's unit 1 is the display's reference white, the exposure
-  that standard's, 1 (XGPU_HDR_CAMERA_EXPOSURE): no scene metering, no eye
-  adaptation, no contrast curve. The light's power is the tags'
-  (lt_light_colour.h), and nothing here changes it.
+  a TV, and its player is adapted to the TV in its viewing environment (the
+  reference viewing of ITU-R BT.1886 / BT.2035: an SDR reference display in
+  a dim surround), not to the scene. So the pass's unit 1 is the display's
+  reference white, and a frame like the ones the levels were made for (a
+  sunlit outdoor frame) is shown at exposure 1, as the classic picture is.
+  But the pass's light is physical where the classic picture's was painted:
+  an interior the sun reaches only by bounces is darker than the artists'
+  lightmap made it, a sunlit beach as bright. With display.rt_auto_exposure
+  (on by default) the camera meters the view and adapts part of the way, as
+  eyes do between a room and the outdoors (XGPU_HDR_CAMERA_KEY below): a
+  dark corridor brighter than its raw light but still darker than the
+  beach, the levels' moods kept. Off, the exposure is 1
+  (XGPU_HDR_CAMERA_EXPOSURE). No contrast curve either way. The light's
+  power is the tags' (lt_light_colour.h), and nothing here changes it.
 - tone mapped by a published operator, none of its numbers ours
   (xgpu_hdr.c's hdr_camera): on an SDR frame Khronos PBR Neutral (Khronos
   3D Formats Working Group, 2024: made for reference white 1.0, base colours
@@ -326,9 +338,88 @@ shows) is
   cd/m^2) the SDR one.
 The HUD is drawn after it, over the tone mapped view, and the encoding
 then shows the frame for the display as it shows every frame. The
-upscalers are told the same exposure, 1 (DLSS's no exposure texture and
-pre-exposure 1, openh1_dlss.c; FSR's default exposure, xgpu_vulkan_fsr.c). */
+upscalers run before the tone map and see the light as the pass made it,
+exposure 1 (DLSS's no exposure texture and pre-exposure 1, openh1_dlss.c;
+FSR's default exposure, xgpu_vulkan_fsr.c). */
 #define XGPU_HDR_CAMERA_EXPOSURE 1.0f
+
+/* display.rt_auto_exposure: the camera's exposure from the view's light,
+metered and adapted on the GPU (port/linux/vulkan/xgpu_vulkan_exposure.c,
+lt/lt2_exposure_*.comp), with no reading back. The meter: each 4th pixel
+each way of the view, its luminance's log2 (Rec. 709's, of the light the
+tone map takes) into XGPU_HDR_CAMERA_BINS bins from 2^XGPU_HDR_CAMERA_LOG_LEAST
+to 2^XGPU_HDR_CAMERA_LOG_MOST (less, and black, the first bin), each pixel
+counted twice at the view's centre and once at its edges, the sky's not
+at all: a pixel the pre-pass drew no surface into (lt2's frames: its
+inputs without XGPU_WORLD_AO_INPUT_PRESENT, as the compose reads them),
+else one the material pass drew none into (its diffuse albedo's alpha
+under 0.5), else one whose depth is the far plane's, is Halo's sky, art at a fixed brightness, and the eye adapts to the
+surfaces it looks at, not to a painted backdrop, which would otherwise
+darken a sunlit outdoor frame away from Halo's look. The frame's light is
+the mean log2 of the surfaces' pixels between XGPU_HDR_CAMERA_PERCENTILE_LOW
+and _HIGH of them (the brighter half, its brightest twentieth left out:
+the sun's glints and the black corners do not swing it); a frame whose
+surfaces are fewer than XGPU_HDR_CAMERA_SURFACES_LEAST of its pixels
+(looking at the sky) keeps the exposure it had. The exposure the frame
+asks for, in stops: STRENGTH times the stops d from the frame's light to
+KEY, less a smooth dead zone about the key, within -DARKER and +BRIGHTER,
+which the shown exposure follows in time.
+
+- KEY: the light, in the pass's units, that the meter finds in a frame
+  the classic picture is right for, shown at exposure 1: b30's outdoor
+  frames (the 1814 demo, 4K, lt2), measured. The meter found log2 -4.4 to
+  -5.9 over them (median about -4.8) in two runs (checkpoint 3's, and
+  a-exp's, with every pixel metered), and the same frames' pictures agree:
+  frame 300's brighter half less its brightest twentieth, from its PNG made
+  linear and the exposure it was shown at taken off, is log2 -5.1. So
+  0.036, log2 -4.8. It is what lane C's numbers give too, once the frame is
+  seen whole: the structure's mean light, 0.12 with its shade (not its
+  sunlit ground's 0.94: a Halo outdoor frame is half shade, cliffs, the
+  structure's underside), times the albedo, about 0.3. (Taken first from
+  the sunlit ground's light, 0.36, it put every frame 3.5 stops under the
+  key and the exposure at its +2 bound.) One constant, set from those
+  frames.
+- STRENGTH: 0.65, the part of the way the eye goes beyond the dead zone.
+  Full adaptation (1) would show every room as bright as the beach and
+  erase the levels' moods.
+- DEAD_ZONE: 0.5 stop. The stops asked for are STRENGTH (d - DEAD_ZONE
+  tanh(d / DEAD_ZONE)): a soft threshold, odd and smooth, whose slope is 0
+  at the key (d^3 / (3 DEAD_ZONE^2) near it) and tends to STRENGTH beyond
+  it, offset by DEAD_ZONE. So the frames about as bright as the key, the
+  daylight the levels were made for, stay as the classic picture shows
+  them (0.25 stop off: 0.012 stops; at the zone's edge, 0.5 stop off: 0.077),
+  and a dark room still comes up: three stops under the key, 1.6 stops up,
+  1.4 kept as its mood; four stops under, 2 (the bound), 2 kept. One stop
+  over (a white-hot moment) asks 0.33 down.
+- BRIGHTER 2, DARKER 1 (stops): the pass's interiors are darker than the
+  classic picture painted them (a room lit only by bounces), so the
+  camera may lift them further than it may dim a frame brighter than the
+  key, which the classic picture never was by much (a white-hot moment, an
+  explosion's flash: kept bright, as they were made).
+- Time (in seconds, never frames: the tick rate and the frame rate do not
+  change it): the shown exposure's log2 approaches the asked for's as
+  exp(-t / tau), tau ADAPT_DARKER_SECONDS (0.4) where it falls (into the
+  light: the eye's light adaptation is fast) and ADAPT_BRIGHTER_SECONDS
+  (1.5) where it rises (into the dark: slow). The first frame of a view,
+  one after a pause of more than XGPU_HDR_CAMERA_SNAP_SECONDS (a map's
+  load, a menu) and one after a cut (xgpu_vulkan_exposure_cut) are shown
+  at once at what they ask for. */
+#define XGPU_HDR_CAMERA_KEY 0.036f
+#define XGPU_HDR_CAMERA_STRENGTH 0.65f
+#define XGPU_HDR_CAMERA_DEAD_ZONE 0.5f
+#define XGPU_HDR_CAMERA_SURFACES_LEAST 0.05f
+#define XGPU_HDR_CAMERA_BRIGHTER 2.0f
+#define XGPU_HDR_CAMERA_DARKER 1.0f
+#define XGPU_HDR_CAMERA_ADAPT_DARKER_SECONDS 0.4f
+#define XGPU_HDR_CAMERA_ADAPT_BRIGHTER_SECONDS 1.5f
+#define XGPU_HDR_CAMERA_SNAP_SECONDS 0.25f
+#define XGPU_HDR_CAMERA_BINS 64
+#define XGPU_HDR_CAMERA_LOG_LEAST -14.0f
+#define XGPU_HDR_CAMERA_LOG_MOST 7.0f
+#define XGPU_HDR_CAMERA_PERCENTILE_LOW 0.5f
+#define XGPU_HDR_CAMERA_PERCENTILE_HIGH 0.95f
+/* (each XGPU_HDR_CAMERA_STEP-th pixel each way metered) */
+#define XGPU_HDR_CAMERA_STEP 4
 /* (an SDR frame's paper white: BT.1886's reference white, cd/m^2) */
 #define XGPU_HDR_CAMERA_WHITE_NITS 100.0f
 
@@ -379,6 +470,9 @@ struct xgpu_hdr_frame
 	(xgpu_hdr_gamut_target's: -1 sRGB's, 0 P3's, 1 BT.2020's) */
 	int gamut;
 	float gamut_target;
+	/* (the camera's) display.rt_auto_exposure: the exposure metered and
+	adapted (XGPU_HDR_CAMERA_KEY); 0, 1 (XGPU_HDR_CAMERA_EXPOSURE) */
+	int auto_exposure;
 };
 
 /* display.hdr_gamut "expanded" (#1124): what is past paper white (from
@@ -996,6 +1090,14 @@ particle, a glow, a sun's lens flare and its glow; ... the first-person
 weapon's (its effects: a muzzle flash), toward the weapon's ceiling */
 #define HALO_HDR_KIND_EMITTER 128
 #define HALO_HDR_KIND_EMITTER_FIRST_PERSON (1 << 16)
+/* with the ray-traced lighting, a surface whose colour the game leaves
+without the light its classic look multiplies in (the lightmap's under it,
+or the lightmap tool's baked into it): a particle that is not
+self-illuminated, a particle system's alpha-blended sprites, a detail
+object (grass). The light grid's light at its place multiplies it instead
+(xgpu_manifest.c's xgpu_draw_lt_grid, XGPU_DYNAMIC_LIGHTS_GRID_LIT),
+whatever its blend */
+#define HALO_HDR_KIND_LIT (1 << 17)
 #endif
 
 /* ---------- the display, as the menus and the log show it (xgpu_hdr.c) */

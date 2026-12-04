@@ -65,6 +65,59 @@ struct xgpu_vulkan_image *xgpu_vulkan_textures_header(uint32_t header)
 	return NULL;
 }
 
+/* the light transport's mode (xgpu_vulkan_lt.c), which the ray-traced
+scene's objects' opacity follows: off here */
+int xgpu_vulkan_lt_mode(void)
+{
+	return 0;
+}
+
+/* (the lighting's lights, kernels' times, exposure meter and frame
+generation, xgpu_vulkan_lt*.c's and the stream's: none here) */
+int host_kernel_times;
+void host_render_stream_frame_generated(void) {}
+int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *view, struct xgpu_vulkan_image *depth,
+	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
+{
+	(void)view; (void)depth; (void)rectangle; (void)uniforms; (void)offset;
+	return 0;
+}
+void xgpu_vulkan_kernel_dropped(const char *why) { (void)why; }
+void xgpu_vulkan_kernel_frame(uint64_t frame, struct xgpu_vulkan_kernel_mark *marks, uint32_t count,
+	double tick_milliseconds, uint64_t mask)
+{
+	(void)frame; (void)marks; (void)count; (void)tick_milliseconds; (void)mask;
+}
+uint16_t xgpu_vulkan_kernel_label(const char *text) { (void)text; return 0; }
+void xgpu_vulkan_kernel_measured(double milliseconds) { (void)milliseconds; }
+void xgpu_vulkan_lt2_kernels_stop(void) {}
+void xgpu_vulkan_lt2_lights_forget(void) {}
+const uint32_t *xgpu_vulkan_lt_light_changes(int window, int *count, uint32_t *frame, uint32_t *emitters_new)
+{
+	(void)window; (void)frame; (void)emitters_new;
+	*count = 0;
+	return NULL;
+}
+void xgpu_vulkan_lt_lights_forget(void) {}
+int xgpu_vulkan_lt_lights_window(void) { return 0; }
+void xgpu_vulkan_spirv_ray_query_proceed_first(int first) { (void)first; }
+
+/* the light transport's kernels (xgpu_vulkan_lt.c), the opacity
+micromaps' among them: none here */
+VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
+{
+	(void)source;
+	return VK_NULL_HANDLE;
+}
+
+/* a kernel's source's name (xgpu_vulkan_lt.c, HALO_VK_PIPELINE_STATS'
+lines): none made here */
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
+{
+	(void)module;
+	return NULL;
+}
+
 /* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
 here, no skinned object traced */
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
@@ -84,6 +137,14 @@ int xgpu_vulkan_fsr_create(const struct xgpu_vulkan_fsr_device *device)
 
 void xgpu_vulkan_fsr_destroy(void)
 {
+}
+
+/* display.temporal_aa "fsr" by AMD's FSR 4 (xgpu_vulkan_fsr4.c): never
+wanted over the fake device, which is made as before */
+int xgpu_vulkan_fsr4_wanted(uint32_t vendor)
+{
+	(void)vendor;
+	return 0;
 }
 
 /* display.temporal_aa "dlss" (xgpu_vulkan_dlss.c): its module never loaded
@@ -128,6 +189,22 @@ void xgpu_vulkan_dlss_destroy(void)
 void xgpu_vulkan_dlss_gpu(uint32_t vendor)
 {
 	(void)vendor;
+}
+
+/* display.frame_generation (xgpu_vulkan_framegen.c): its generator, DLSS's,
+never available over the fake device */
+#include "../xgpu_vulkan_framegen.c"
+
+int xgpu_vulkan_dlss_fg_available(void)
+{
+	return 0;
+}
+
+int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *inputs, struct xgpu_vulkan_image *output)
+{
+	(void)inputs;
+	(void)output;
+	return 0;
 }
 
 void host_render_stream_variable_latency(int least)
@@ -800,6 +877,9 @@ static void uploads_test(void)
 	vk.ring_mapped = ring;
 	buffer.size = sizeof(ring);
 	buffer.buffer = (VkBuffer)(uintptr_t)3;
+	/* (a host buffer's writes: a device buffer's, BUFFER_DEVICE, the 0 kind,
+	are written in the stream's order instead) */
+	buffer.host = BUFFER_HOST;
 	vkCmdCopyBuffer = fake_copy_buffer;
 	barriers = copies = 0;
 	xgpu_vulkan_buffer_write(&buffer, 0, data, sizeof(data), 0);
@@ -1926,7 +2006,7 @@ static struct xgpu_vulkan_image *window_rotate(struct xgpu_vulkan_image *image, 
 static uint64_t window_present_frame(void)
 {
 	window_blit_source = VK_NULL_HANDLE;
-	return present(&window_frame, 1);
+	return present(&window_frame, 1, 0);
 }
 
 static void window_reset(void)

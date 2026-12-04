@@ -53,6 +53,85 @@ COMMON = [
     MCC_IMPORT,
 ]
 
+# True classic: every classic side (a moment's, a play-test recording's) is the art direction's reference, so it is
+# drawn as the Xbox drew, not as one player's enhanced settings with the menu's ray-traced lighting alone turned off:
+# ray-traced lighting off and every enhanced drawing option at its classic value (display.graphics "classic"'s
+# drawing settings, the ray-tracing family, the enhanced lights and effects, the temporal technique), as config.toml's
+# [display] keys and their values there. The game's simulation settings (game.*) are left as they are, so a demo
+# plays the same frames (display.graphics itself too: its "classic" would change game.enhanced_animations).
+TRUE_CLASSIC = {
+    "ray_traced_lighting": "false",
+    "ray_tracing": '"off"',
+    "dynamic_lights": '"classic"',
+    "shadows": '"classic"',
+    "ambient_occlusion": '"off"',
+    "contact_shadows": "false",
+    "rt_reflections": "false",
+    "rt_bounce": "false",
+    "dynamic_light_bounce": "false",
+    "shield_glow": "false",
+    "hd_effects": "false",
+    "temporal_aa": '"off"',
+    "anti_aliasing": '"off"',
+    "anisotropic_filtering": "0",
+    "shadow_resolution": "128",
+    "per_pixel_lighting": "false",
+    "model_detail": '"auto"',
+    "soft_particles": "false",
+    "alpha_coverage": "false",
+    "smooth_lightmaps": "false",
+}
+TRUE_CLASSIC_PROFILE = "true classic"
+# (the game's log lines a true classic run never has: the enhanced passes it turns off)
+NOT_CLASSIC_LOG = (r'vulkan: light transport|display\.shadows "ray_traced"|display\.ambient_occlusion "|'
+                   r'display\.temporal_aa "(dlss|fsr)": a |anti-aliasing: off \(display\.temporal_aa')
+
+
+def true_classic_env():
+    """TRUE_CLASSIC as the game's environment (HALO_<KEY>=value: each of these settings' variable is its key's), the
+    menu setting's own (HALO_RAY_TRACED_LIGHTING, every side's) left out"""
+    return [f"HALO_{key.upper()}={value.strip(chr(34))}" for key, value in TRUE_CLASSIC.items()
+            if key != "ray_traced_lighting"]
+
+
+def true_classic_config(lines):
+    """config.toml's lines with TRUE_CLASSIC's keys set in [display] (replaced where there, added where not)"""
+    out, section, done = [], None, set()
+
+    def missing():
+        return [f"{k} = {v}" for k, v in TRUE_CLASSIC.items() if k not in done]
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            if section == "display":
+                out += missing()
+                done = set(TRUE_CLASSIC)
+            section = stripped.strip("[]").strip()
+        key = stripped.split("=", 1)[0].strip() if "=" in stripped and not stripped.startswith("#") else None
+        if section == "display" and key in TRUE_CLASSIC:
+            out.append(f"{key} = {TRUE_CLASSIC[key]}")
+            done.add(key)
+            continue
+        out.append(line)
+    if section == "display":
+        out += missing()
+    elif len(done) < len(TRUE_CLASSIC):
+        out += ["[display]", *missing()]
+    return out
+
+
+def true_classic_check(config_text):
+    """the TRUE_CLASSIC keys a config.toml (the one a run read) does not hold at their classic value: [] when all do"""
+    held, section = {}, None
+    for line in config_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.strip("[]").strip()
+        elif section == "display" and "=" in stripped and not stripped.startswith("#"):
+            key, value = (part.strip() for part in stripped.split("=", 1))
+            held[key] = value
+    return [f"{k} {held.get(k, 'unset')} (not {v})" for k, v in TRUE_CLASSIC.items() if held.get(k) != v]
+
 
 def cam(x, y, z, yaw, pitch, seconds=0):
     """a debug_camera_set line: the script's camera at a place (degrees, 70 degrees across), moved there over the
@@ -139,6 +218,34 @@ MOMENTS = {
          (34, cam(-340.98, 43.52, 44.32, 285, -9, 6))],
         "",
         "a30's BSP 1: a lamp-lit room (the emitter screen's spot 1), a slow pan"),
+    # (a50's Covenant ship's gravity lift (levels\\a50\\shaders\\grav lift energy, a glowing tube from the pad to the
+    # hull) and the two big light cards about its middle (c10light inv2bluish, flat at z 115.7, facing up at the hull:
+    # the ground 16 wu below is their back side), a held camera from the south (early, at the level's first checkpoint: a 1080p ray-traced recording must end inside
+    # a run's 120 s), the pad, the cards and the hull in view)
+    "a50_gravlift": (
+        "levels\\a50\\a50", 27, 30.5,
+        [(26, "ai_erase_all"), (26.5, 'debug_camera_set "24.5 -8 119 90 -12 0 80"'),
+         (27.5, 'debug_camera_set "24.5 -8 119 90 -12 0 80"')],
+        "",
+        "a50's gravity lift and its light cards, the ground below them and the hull above, a held camera"),
+    # (a50 at night: the maintainer's F8 report of a boulder in the flashlight's cone with large angular dark patches
+    # (the ray scene tracing another permutation of the rock); after the opening's cutscene (skipped by playing it fast,
+    # undrawn), the player put where the report stood, facing the rock, the flashlight on, a held view)
+    "a50_rock": (
+        "levels\\a50\\a50", 43, 45,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_camera_set "20.486 -27.704 89.703 307 -30.5 0 70"'), (39.5, "cheat_teleport_to_camera"),
+         (40, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (41, 42)],
+        "40.5 aim=307,-30.5",
+        "a50's boulder at night in the flashlight's cone, from the maintainer's report's spot, a held view"),
+    # (the same session's second report: another boulder with whole facets black, at the flashlight's edge and past it)
+    "a50_rock2": (
+        "levels\\a50\\a50", 43, 45,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_camera_set "9.007 -15.016 90.050 70.7 8.5 0 70"'), (39.5, "cheat_teleport_to_camera"),
+         (40, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (41, 42)],
+        "40.5 aim=70.7,8.5",
+        "a50's second boulder at night with black facets, at the flashlight's edge and past it, a held view"),
     "a10_cryo": (
         "levels\\a10\\a10", 12, 24,
         [(11.5, cam(-52.0, 0.0, 0.6, 180, -12)),
@@ -337,6 +444,8 @@ def settings(moment, lighting):
     ]
     if script:
         env.append(f"HALO_TEST_INPUT=script:{script}")
+    if not lighting:
+        env += true_classic_env()
     return env
 
 

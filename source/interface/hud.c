@@ -93,6 +93,7 @@ symbols in this file:
 #include "interface/hud_unit.h"
 #include "interface/hud_weapon.h"
 #include "interface/interface.h"
+#include "interface/ui_widget.h"
 #include "interface/motion_sensor.h"
 #include "interface/weapon_hud_interface_definition.h"
 #include "items/weapon_definitions.h"
@@ -119,6 +120,7 @@ symbols in this file:
 #include "basic_training.h" /* port: port/linux/game/basic_training.c */
 #include "halo_keyboard.h" /* port: port/linux/src/xinput_sdl.c */
 #include "input_display.h" /* port: port/linux/game/input_display.c */
+#include "campaign_score_hud.h" /* port: port/linux/game/campaign_score_hud.c */
 #include "practice.h" /* port: port/linux/game/practice.c */
 #include "text/font_group.h"
 #include "text/text_group.h"
@@ -680,6 +682,13 @@ static void hud_show_action_response(
 	case _player_action_result_hijack_vehicle:
 		hud_enable_custom_state_message(render.local_player_index, TRUE);
 		hud_set_state_text(render.local_player_index, L"Hold %action to hijack");
+		return;
+
+	/* port: an ally's weapon, traded by holding the action button
+	(port/linux/game/ally_weapon_swap.c) */
+	case _player_action_result_swap_with_ally:
+		hud_enable_custom_state_message(render.local_player_index, TRUE);
+		hud_set_state_text(render.local_player_index, L"Hold %action to swap weapons");
 		return;
 
 	case _player_action_result_flip_vehicle:
@@ -1660,11 +1669,12 @@ static boolean hud_shown(
 
 /* whether this view draws the clock: the match's in multiplayer, the
 mission's in the campaign and co-op; none in a cinematic or with the HUD
-hidden */
+hidden, nor on the main menu, whose background is a game of its own (ui.map)
+with a player and a running clock, but no match */
 static boolean hud_match_timer_shown(
 	void)
 {
-	return hud_match_timer_setting() && !cinematic_in_progress() && hud_shown();
+	return hud_match_timer_setting() && !main_menu_is_active() && !cinematic_in_progress() && hud_shown();
 }
 
 static void hud_draw_match_timer(
@@ -1787,9 +1797,14 @@ void hud_draw_screen(
 		/* port: the match clock, in multiplayer; the mission's timer in the
 		campaign and co-op */
 		hud_draw_match_timer();
-		/* port: the player's input (display.input_display), hidden with the
-		HUD and in a cinematic */
+		/* port: campaign scoring's score corner (display.score_corner), with
+		the HUD, over the timer when it shows */
 		if (hud_shown() && !cinematic_in_progress())
+			campaign_score_hud_draw_corner(render.local_player_index, hud_match_timer_shown());
+		/* port: the player's input (display.input_display), hidden with the
+		HUD, in a cinematic and on the main menu (no match there, as the
+		clock's) */
+		if (hud_shown() && !cinematic_in_progress() && !main_menu_is_active())
 			input_display_draw(render.local_player_index, player_index,
 				interface_get_tag_index(_interface_font_terminal));
 		/* port: the PRACTICE mark, which Hide HUD does not hide

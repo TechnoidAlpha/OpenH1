@@ -87,6 +87,10 @@ int posix_mcc_preview_read(const char *root, const char *relative, void *buffer,
  * are the user's own), and an atomic directory publication that never
  * replaces an existing destination. */
 int posix_mcc_share_path_safe(const char *path);
+/* The mcc_maps folder kept elsewhere (paths.mcc_maps), whatever its name: the
+ * checks start at it, as at a folder named mcc_maps (the folders above it are
+ * the user's own). Empty: none. */
+void posix_mcc_share_trust_folder(const char *folder);
 int posix_mcc_share_publish(const char *from, const char *to);
 /* Native path reads return an OS descriptor, never a host FILE across Android's
  * ABI boundary. The game/guest wraps it with its own fdopen and owns the stream. */

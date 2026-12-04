@@ -31,7 +31,7 @@ host_sdl_create_window
 host_sdl_window_size_in_pixels
 host_sdl_set_relative_mouse
 host_sdl_poll_event
-host_sdl_input_held
+host_sdl_input_state
 host_sdl_set_clipboard_text
 host_sdl_get_clipboard_text
 host_sdl_show_toast
@@ -66,7 +66,11 @@ host_sdl_audio_stream_timing
 host_render_stream_open
 host_render_stream_submit
 host_render_stream_wait
+host_render_stream_step
+host_render_stream_step_woken
+host_render_stream_step_wait
 host_render_stream_close
+host_render_stream_frames_generated
 host_audio_headphones
 host_caches
 host_https_request

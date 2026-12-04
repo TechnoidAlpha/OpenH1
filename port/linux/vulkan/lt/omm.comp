@@ -1,0 +1,183 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// The alpha-tested triangles' opacity micromaps (VK_EXT_opacity_micromap, 4-state: xgpu_vulkan_rt.c's rt_omm_*), made
+// once a mesh's alpha maps are found: each triangle cut into 4^level micro-triangles, each one's state what the pass's
+// alpha test (the old light pass's candidate_taken, alpha_passes: its map's alpha at the ray cone's footprint over its
+// reference) gives anywhere in it, at any footprint:
+// - opaque (1): every texel any filtered read inside it can touch passes; the hardware takes the hit, no shader
+// - transparent (0): every such texel fails; the hardware passes it by, no shader (a failing alpha-tested candidate
+//   is passed over and lets all its light through: candidate_taken's through 1)
+// - unknown-opaque (3): some pass and some fail; a candidate, its map read as before
+// Exact by the filter: the map is read with textureGrad, trilinear, no anisotropy (xgpu_vulkan_rt.c's rt.sampler),
+// so a read is a convex combination of two mip levels' bilinear reads, each one of the four texels about its point
+// (floor(p - 0.5) and the next, wrapped), all within [their least, their most]: where every texel those reads can touch
+// passes at every level, so does every read, and the same where every one fails. The texels a level's reads can touch
+// inside the micro-triangle are those about its corners' box in that level's texels, one more each way for the filter's
+// sub-texel rounding (its weights' fixed point, at most 1/256 texel off, and the coordinates' float rounding, far less).
+// Its corners on the micro-triangle by the curve the extension orders them by (the "bird" curve: index2bary).
+// The texels are not read here: lt/omm_windows.comp has found, once for each map and alpha reference the build's
+// triangles use, for each texel of each level whether any of the 4x4 texels from it (wrapped) passes and whether any
+// fails. A level's box (at least 4 texels each way, or the whole map where the map is narrower) is the union of the
+// windows from its first texel every 4 and from its last but 3, so its answer is theirs: the same texels compared
+// with the same reference, each read once for the map instead of once for each micro-triangle and level (the
+// main menu's 1728 triangles: 92 million micro-triangles, each reading every level).
+// The mesh's alpha-tested triangles that are transparent materials (glass, water: tinted, candidate_through) are not
+// made here: their special index keeps them candidates (FULLY_UNKNOWN_OPAQUE).
+
+layout(local_size_x = 64) in;
+
+// (xgpu.h, xgpu_spirv.h: the old light pass's)
+#define HIT_MATERIALS (4096u * 4u)
+#define HIT_TEXTURES 512u
+
+layout(set = 0, binding = 0, std430) buffer States
+{
+    uint words[];
+} states;
+// the first four words the jobs' count, the groups a row of the dispatch has, the windows' sets' count and the word
+// their records start at; then each job four words: the mesh's record (its id << 2), the triangle (the mesh's own
+// index), its level, its states' first word; then each job's windows' set (a word each); then each set's record:
+// a material of it (its map and alpha reference the set's), its first word in the windows, its words, 0
+layout(set = 0, binding = 1, std430) readonly buffer Jobs
+{
+    uint words[];
+} jobs;
+// each set's windows, level after level: two bits a texel (row-major, 16 to a word, the first low): any of the
+// window's texels passes (1), any fails (2)
+layout(set = 0, binding = 2, std430) readonly buffer Windows
+{
+    uint words[];
+} windows;
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+
+uint even_bits(uint x)
+{
+    x &= 0x55555555u;
+    x = (x | (x >> 1)) & 0x33333333u;
+    x = (x | (x >> 2)) & 0x0f0f0f0fu;
+    x = (x | (x >> 4)) & 0x00ff00ffu;
+    x = (x | (x >> 8)) & 0x0000ffffu;
+    return x;
+}
+
+uint prefix_xor(uint x)
+{
+    x ^= x >> 1;
+    x ^= x >> 2;
+    x ^= x >> 4;
+    x ^= x >> 8;
+    return x;
+}
+
+// the micro-triangle index's corners at level in the triangle's barycentrics (b1, b2) (the extension's curve: the
+// OptiX SDK's index2dbary and index2bary)
+void index2bary(uint index, uint level, out vec2 c0, out vec2 c1, out vec2 c2)
+{
+    if (level == 0u)
+    {
+        c0 = vec2(0.0, 0.0);
+        c1 = vec2(1.0, 0.0);
+        c2 = vec2(0.0, 1.0);
+        return;
+    }
+    uint b0 = even_bits(index), b1 = even_bits(index >> 1);
+    uint fx = prefix_xor(b0), fy = prefix_xor(b0 & ~b1), t = fy ^ b1;
+    uint iu = (fx & ~t) | (b0 & ~t) | (~b0 & ~fx & t);
+    uint iv = fy ^ b0;
+    uint iw = (~fx & ~t) | (b0 & ~t) | (~b0 & fx & t);
+    uint keep = (1u << level) - 1u;
+    iu &= keep;
+    iv &= keep;
+    iw &= keep;
+    bool upright = ((iu & 1u) ^ (iv & 1u) ^ (iw & 1u)) != 0u;
+    if (!upright)
+    {
+        iu += 1u;
+        iv += 1u;
+    }
+    float scale = 1.0 / float(1u << level), d = upright ? scale : -scale;
+    vec2 at = vec2(float(iu), float(iv)) * scale;
+    c0 = at;
+    c1 = at + vec2(d, 0.0);
+    c2 = at + vec2(0.0, d);
+}
+
+// (a level's windows' answer for the window from its texel (x, y), wrapped) found into passes and fails
+void window_read(uint first, ivec2 size, int x, int y, inout bool passes, inout bool fails)
+{
+    uint texel = uint(((y % size.y) + size.y) % size.y) * uint(size.x) + uint(((x % size.x) + size.x) % size.x);
+    uint bits = (windows.words[first + (texel >> 4)] >> ((texel & 15u) * 2u)) & 3u;
+    passes = passes || (bits & 1u) != 0u;
+    fails = fails || (bits & 2u) != 0u;
+}
+
+void main()
+{
+    uint job_count = jobs.words[0], row = jobs.words[1];
+    uint job = gl_WorkGroupID.y * row + gl_WorkGroupID.x;
+    if (job >= job_count)
+        return;
+    uvec4 given = uvec4(jobs.words[4u + job * 4u], jobs.words[5u + job * 4u], jobs.words[6u + job * 4u],
+        jobs.words[7u + job * 4u]);
+    uint set = jobs.words[4u + job_count * 4u + job];
+    uint windows_first = jobs.words[jobs.words[3] + set * 4u + 1u];
+    uint record = given.x, primitive = given.y, level = given.z, first = given.w;
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+    uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
+    vec2 uv[3];
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint first_word = attributes + table.words[corners + uint(corner)] * 6u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first_word]), uintBitsToFloat(table.words[first_word + 1u])) *
+            scale;
+    }
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    uint micro_count = 1u << (2u * level);
+    for (uint micro = gl_LocalInvocationID.x; micro < micro_count; micro += 64u)
+    {
+        vec2 c[3];
+        index2bary(micro, level, c[0], c[1], c[2]);
+        // (its corners in the map's coordinates, as the pass interpolates a hit's: uv0 + (uv1 - uv0) b1 + (uv2 - uv0) b2)
+        vec2 st[3];
+        for (int k = 0; k < 3; k++)
+            st[k] = uv[0] + (uv[1] - uv[0]) * c[k].x + (uv[2] - uv[0]) * c[k].y;
+        vec2 low = min(st[0], min(st[1], st[2])), high = max(st[0], max(st[1], st[2]));
+        bool passes = false, fails = false;
+        uint level_first = windows_first;
+        for (int lod = 0; lod < levels && !(passes && fails); lod++)
+        {
+            ivec2 size = textureSize(hit_textures[nonuniformEXT(slot)], lod);
+            // (the bilinear reads' texels about the box, floor(p - 0.5) and the next, one more each way)
+            ivec2 from = ivec2(floor(low * vec2(size) - 0.5)) - 1, to = ivec2(floor(high * vec2(size) - 0.5)) + 2;
+            // (a box wider than the map: every texel)
+            to = min(to, from + size - 1);
+            // (the windows from its first texel every 4, then from its last but 3; a map narrower than 4: the
+            // one window from its first, which is the whole map that way, as the box is)
+            for (int y = from.y; !(passes && fails); y += 4)
+            {
+                int wy = size.y < 4 ? from.y : min(y, to.y - 3);
+                for (int x = from.x; !(passes && fails); x += 4)
+                {
+                    int wx = size.x < 4 ? from.x : min(x, to.x - 3);
+                    window_read(level_first, size, wx, wy, passes, fails);
+                    if (size.x < 4 || wx == to.x - 3)
+                        break;
+                }
+                if (size.y < 4 || wy == to.y - 3)
+                    break;
+            }
+            level_first += (uint(size.x) * uint(size.y) + 15u) >> 4;
+        }
+        uint state = passes && fails ? 3u : passes ? 1u : 0u;
+        uint bit = micro * 2u;
+        atomicOr(states.words[first + (bit >> 5)], state << (bit & 31u));
+    }
+}

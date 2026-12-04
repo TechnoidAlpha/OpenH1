@@ -7,4 +7,6 @@ short mcc_menu_preview_index(long bitmap_tag, short frame);
 boolean mcc_menu_preview_draw(short index, union rectangle2d const *bounds, union rectangle2d const *clip,
     unsigned long color, struct rasterizer_dynamic_screen_geometry_parameters *parameters);
 void mcc_menu_preview_clear(void);
+/* whether the catalog's map `index` has a preview picture of its own (read once, kept with the drawn ones) */
+boolean mcc_menu_preview_found(short index);
 #endif

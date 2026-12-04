@@ -53,6 +53,7 @@ nothing here is read by the simulation.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "profile_sections.h"
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -795,7 +796,7 @@ void world_scene_bsp_switched(short bsp_index)
 
 /* ---------- the frame */
 
-void world_scene_frame_begin(void)
+static void world_scene_frame_begin_timed(void)
 {
 	world_scene.frame++;
 	world_scene.instance_count = 0;
@@ -807,6 +808,14 @@ void world_scene_frame_begin(void)
 	world_scene_dynamic_lights();
 	world_scene_fixtures();
 	world_scene_log();
+}
+
+/* (the profiling build's section around it: profile_sections.h) */
+PROFILE_SECTION(world_scene_frame_begin_section, "world_scene_frame_begin")
+
+void world_scene_frame_begin(void)
+{
+	profile_scope(world_scene_frame_begin_section, world_scene_frame_begin_timed();)
 }
 
 long world_scene_instance_count(void)

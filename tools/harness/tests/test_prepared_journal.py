@@ -163,6 +163,8 @@ KEPT_ELSEWHERE = {
     'halo_gpu_preparation_loaded': "the preparation's texture budget",
     'halo_screen_commit': "the screen's size and the settings taken up between frames: the record's derivation",
     'd3d8_viewport_depth_range': "the viewport's depth range: dynamic state, and the journal's viewport",
+    'd3d8_visibility_rays': "a visibility test counted by rays: the tests' number (as D3DDevice_EndVisibilityTest "
+                            "counts it), its record traced by the light pass, no draw's",
     'halo_model_bounds': "the model's bounds: the cut-out prepass and the lights' reach, decided as each frame draws; "
                          "a map's preparation draws both (draw_indexed_cutout) and journal_restore lights its models",
     'halo_gpu_prepare': "the preparation's own bookkeeping",

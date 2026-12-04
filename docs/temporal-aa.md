@@ -12,8 +12,8 @@ uploads are as before.
   is taken away before the tone map, so the HUD and menus are never jittered.
 - **Texture LOD bias.** While the window's 3D view is upscaled, its draws into the screen's targets sample their
   textures' mip levels with the upscaler's bias added to the game's, so the render fetches the display's detail:
-  FSR's log2(render / display) - 1 (AMD's: -1 at the native scale, -1.58 at 0.67), DLSS's and MetalFX's
-  log2(render / display) (0 at DLAA). Vulkan's samplers have it (`mipLodBias`), Metal's lookups (`texture_lod_bias`).
+  FSR's and DLSS's log2(render / display) - 1 (AMD's, and NVIDIA's DLSS Programming Guide 310.6.0, 3.5, its epsilon
+  0: -1 at the native scale and DLAA, -1.58 at 0.67, -2 at DLSS Performance), MetalFX's log2(render / display). Vulkan's samplers have it (`mipLodBias`), Metal's lookups (`texture_lod_bias`).
   Not the HUD, menus, shadow maps or mirrors; off, nothing changes (`d3d8_device.c`'s `draw_lod_bias`).
 - **Motion.** The value is the previous position less the current one, as a fraction of the view (x right, y down),
   with the jitter left out. It is written to RGBA16F, the target's size; the backend's `motion.motion` is the
@@ -54,6 +54,20 @@ renderer has it: Settings > Video > Frame Rate & Sync > Upscaler (`xgpu_backend_
 - **Host side.** `port/linux/vulkan/xgpu_vulkan_fsr.c` is the SDK's `ffx_fsr3upscaler.cpp` (create, dispatch, the
   generated reactive mask) in C, on the core's command buffer between wide barriers. Each window (split screen's four)
   has its own history, made at its sizes. A window not at the target's top left corner is copied there first.
+- **FSR 4.** Where AMD's own FSR 4 can run, it upscales in FSR 3.1's place (`port/linux/vulkan/xgpu_vulkan_fsr4.c`),
+  through AMD's FidelityFX API (SDK 2.4.0, its headers ffx-vk-linux's copy). Its code is AMD's signed Vulkan DLLs,
+  `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` (the SDK's `Kits/FidelityFX/signedbin`), which
+  the game does not carry: the folder `HALO_FSR4_DIR` names, else `fsr4` beside the executable, else the Linux
+  release's `lib/openh1/fsr4`. On Windows the loader DLL is loaded from there; on Linux through ffx-vk-linux
+  (`port/third_party/ffx-vk-linux`: a loader of Windows DLLs with no Wine, built beside the game as
+  `libffx_vk_linux.so` where the build computer has OpenSSL's libcrypto, libdrm_amdgpu and SPIRV-Tools). The device
+  is made with the features FSR 4's shaders use (16-bit floats, 8-bit integers, integer dot products, the subgroups'
+  size, compute shaders' derivatives, AMD's coherent memory, cooperative matrices, 8-bit floats: those the device has)
+  only on an AMD GPU with the DLLs found; every other device is made as before. The newest FSR 4 the DLLs offer the GPU
+  (`ffxQuery`'s versions) is taken; the log says which. None (a GPU AMD's FSR 4 does not take), the DLLs or the bridge
+  missing, or any failure (a context not made, a dispatch refused), and FSR 3.1 upscales, said once. The inputs are
+  FSR 3.1's; the SDR picture is told it has sRGB's curve; no reactive mask; RCAS as `display.temporal_aa_sharpness`
+  says. `HALO_VULKAN_NO_FSR4=1` as without the DLLs.
 - **Exposure.** Fixed at 1 (the SDK's default exposure, no pre-exposure). The frame time is fixed at 1/60 s: it only
   smooths FSR's own luminance.
 - **Frame order.** The window's 3D view is drawn at `display.render_scale`'s fraction of the screen's scale (the front
@@ -108,19 +122,10 @@ no jitter (`motion_vectors_technique`).
   made subject to an open-source license, NVIDIA's attribution is required (splash, credits) and NVIDIA is to be
   told before a commercial release. The repository holds none of the SDK.
 - **Ray Reconstruction.** The module's second feature (its ABI 2; an ABI 1 module still gives Super Resolution): NGX's
-  DLSS-D, the ray-traced passes' denoiser and upscaler on RTX (docs/rt-plan/4-path-tracing.md, "Denoising"). The SDK's
-  310.9.16 has its runtime, `libnvidia-ngx-dlssd.so.310.9.16` / `nvngx_dlssd.dll`, staged and packed beside Super
-  Resolution's. With ray-traced lighting on an RTX GPU it is the lighting's denoiser and upscaler
-  (`xgpu_vulkan_dlss_lt_*`), chosen by the GPU's vendor (every other GPU keeps our denoiser, and the log says which
-  runs and, on NVIDIA without RR, why). It runs where NVIDIA's DLSS-RR Integration Guide puts it, before the tone
-  map: in Super Resolution's (or FSR's) place when the window has a temporal technique, else at the tone map, 1:1.
-  It reads the lit picture as it is and the guides a compute pass (`tools/vulkan_dlss_shaders.py`'s `LT_PACK`)
-  packs at its pixels: the material pass's diffuse and specular albedo, the shaded normals with the roughness in w
-  and the motion (C1), the depth of the camera's matrices, the reflection rays' hit distance; the sky's the guide's
-  defaults. The light pass then runs at 1 spp with no history and no denoiser of ours.
-  `xgpu_vulkan_dlss_reconstruct` (the shared denoiser's inputs) is the smoke test's: `HALO_DLSS_RR_SMOKE=1` (with
-  `"dlss"`) runs it once on a synthetic noisy frame and logs the result and the runtime's version (read from NGX's
-  log of its loading).
+  DLSS-D. The SDK's 310.9.16 has its runtime, `libnvidia-ngx-dlssd.so.310.9.16` / `nvngx_dlssd.dll`, staged and packed
+  beside Super Resolution's, and the add-on keeps the feature, but the game uses none of it: it was the old light
+  pass's denoiser and upscaler on RTX, and the ray-traced lighting (lt2, `docs/lt2.md`) has no denoiser, Super
+  Resolution upscaling its frame as any other.
 
 ### The add-on
 
@@ -129,7 +134,8 @@ The game's packages hold none of NVIDIA's files (`tools/dlss_addon.py check-pack
 
 - **Package.** `configure.py --dlss` then `ninja dlss_addon` writes `build/dlss-addon/`:
   `openh1-dlss-<platform>-<version>.zip` (linux-x86_64: `libopenh1_dlss.so`, `libnvidia-ngx-dlss.so.310.9.16`,
-  `libnvidia-ngx-dlssd.so.310.9.16`; windows-x64: `openh1_dlss.dll`, `nvngx_dlss.dll`, `nvngx_dlssd.dll`; and `NVIDIA-DLSS-LICENSE.txt`, `OPENH1-DLSS-LICENSE.txt`), its
+  `libnvidia-ngx-dlssd.so.310.9.16`, `libnvidia-ngx-dlssg.so.310.9.16`; windows-x64: `openh1_dlss.dll`,
+  `nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`; and `NVIDIA-DLSS-LICENSE.txt`, `OPENH1-DLSS-LICENSE.txt`), its
   manifest (`.json`: version, platform, size, SHA-256, each file's) and `openh1-dlss-license-<version>.txt`. The
   version is the SDK's and the module's source's (`310.9.16-<8 hex>`). The same inputs make the same bytes.
   `openh1_dlss.c` is MIT licensed (its header; the interface it includes, `xgpu_vulkan_dlss.h`, may be used so too):
@@ -162,6 +168,58 @@ The game's packages hold none of NVIDIA's files (`tools/dlss_addon.py check-pack
   each `openh1-dlss-*` file beside them, the very bytes pinned. Other runs build none of it and keep the committed pin.
   DLSS never holds a release back: a platform whose add-on fails is left out of the pin, and with no pin the game keeps
   the committed one and the release publishes no add-on.
+
+### Frame generation: `display.frame_generation`
+
+A frame generated between each two the game draws, presented between them: up to twice the frames on screen, on top
+of the frames the game really draws (their input and their own latency), never in their place. Off by default.
+`"dlss"` is NVIDIA DLSS Frame Generation (Settings > Video > Frame Rate & Sync > Frame Generation, shown where it can
+run); AMD FSR's frame generation is to come as another of the same generators (`xgpu_vulkan_framegen.h`'s
+`struct xgpu_vulkan_framegen_generator`, the same inputs and the same presenting).
+
+- **NVIDIA's way.** NGX's DLSS-G feature, straight from the DLSS SDK the add-on already pins (v310.9.16: its
+  `nvsdk_ngx_defs_dlssg.h`, and the runtime `libnvidia-ngx-dlssg.so.310.9.16` / `nvngx_dlssg.dll`, redistributable
+  under the same NVIDIA RTX SDKs license as Super Resolution's), not Streamline: NGX has it on Vulkan on Linux and
+  Windows alike (NVIDIA's DLSS-FG Programming Guide 310.7.0, "Getting Started": `libnvidia-ngx-dlssg.so.<ver>` on
+  Linux). The guide recommends Streamline but documents NGX's own integration; Streamline is Windows-only. An RTX 40
+  or later (an RTX 50's multi-frame counts are left for later: one frame between two, 2x). The add-on's module
+  (`openh1_dlss.c`, its ABI 3) asks NGX for Frame Generation's instance and device extensions beside Super
+  Resolution's, so an add-on installed before this needs the newer add-on.
+- **Inputs** (`xgpu_vulkan_framegen.c`): the frame drawn whole (its HUD too), the same frame before its HUD (the
+  back buffer copied as soon as the 3D view is upscaled into it, again after the Panini pass: the guide's "HUD-less"
+  colour, so the HUD is never warped), and the view's depth (reversed) and motion at the render's size with their
+  rectangle, copied at the upscale. So it runs with `display.temporal_aa` on (its motion). The camera: the view's
+  projection from its near and far planes and field of view, and the motion resolve's reprojection (clip to the
+  frame before's clip), the depth reversed as the depth buffer's; no jitter (the motion has none). An SDR frame is
+  generated before the frame's last pass (the gamma curve, the dither), which then goes over each frame alike.
+- **HDR.** The guide's "HDR" wants the display-ready signal, HDR10's PQ in RGB10A2 (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`)
+  recommended, never scRGB or scene-referred linear light; `DLSSG.ColorBuffersHDR` marks it. Our `display.hdr` back
+  buffer is linear light (RGBA16F) until the frame's last pass (`xgpu_vulkan_post_encode`: the PQ encoding), and the
+  view's tone map comes before the HUD. So an HDR frame is generated from its encoding: the frame before its HUD is
+  taken again after the tone map (the HUD's light is then all that differs), and both it and the frame drawn go
+  through the frame's last pass as the present draws it (`xgpu_vulkan.c`'s `frame_encoded`, at the picture's size)
+  into images of their own; the generated frame and the encoded drawn one are presented as they are. scRGB's output
+  (Windows' HDR swapchain where HDR10's is not offered) is linear light: none generated there, the log says so. An
+  `display.hdr` frame on an SDR display is generated from its SDR encoding the same way.
+- **Not generated:** split screen's windows, battery saver's intervals and VR: their frames are presented as before,
+  and the log says why once.
+- **Presenting** (`xgpu_vulkan.c`'s `frame_present`). The generated frame is presented as soon as it is drawn,
+  through the usual present (its last pass, its letterbox). The drawn frame is recorded and submitted at once too,
+  into a swapchain image of its own (the swapchain has one image more), and its present is left to a thread of
+  `xgpu_vulkan_framegen.c`: it waits for the generated frame's work (on screen then, with no vsync), then for half the
+  drawn frames' interval (the average of the last eight), then presents it. The render thread goes on with the next
+  frame meanwhile and presents nothing more until that present is done, so the order on screen is generated, drawn,
+  generated, drawn. With vsync each one takes a refresh of its own. The queue's and swapchain's calls are one at a
+  time between the two threads.
+- **Latency.** The drawn frame reaches the screen about half a drawn frame later than without it (the guide's
+  "Maintaining the correct sequence and spacing inherently introduces a degree of latency"), plus the generation's
+  own GPU time (1.35 ms at 1080p to 2.77 ms at 4K on an RTX 4090, the guide's table). NVIDIA pairs it with Reflex;
+  the game has `display.low_latency`'s pacing of its own, which stays on with it. NGX's frame generation itself needs
+  no Reflex.
+- **Measured.** Every 5 seconds the log says the frames drawn and shown a second and how long after the generated
+  frame the drawn one was presented. `HALO_FRAME_GENERATION_SHOTS=<folder>` writes the generated frame and the drawn
+  one after it as PPM every 300th generated frame (`HALO_FRAME_GENERATION_SHOT_EVERY`), four at most (an HDR10
+  frame's PQ codes as they are, 10 bits): the game's own screenshots read the drawn frame.
 
 ## Milestone 4: Metal's motion and `"metalfx"` (macOS, iOS)
 

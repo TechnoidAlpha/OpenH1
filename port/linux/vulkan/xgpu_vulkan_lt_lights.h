@@ -51,8 +51,8 @@ world_rt_lamps: an object's self-illuminated triangles where they glow,
 this frame's place): each its corners (wound to glow toward their normal),
 radiance (linear), its object's ray-traced owner and whether it glows
 toward both sides (an additive part drawn from both), and its id (its index
-among every lamp in the world, lt_lights_build.c's: the same lamp's from one
-frame to the next whichever of them the list carries); count of them */
+among every lamp in the world, lt_lights_build.c's); count of them. lt2's
+objects' glows (xgpu_vulkan_lt2_lights.c) */
 #define XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM 512
 struct xgpu_vulkan_lt_object_lamp
 {
@@ -60,5 +60,29 @@ struct xgpu_vulkan_lt_object_lamp
 	uint32_t owner, two_sided, additive, id;
 };
 const struct xgpu_vulkan_lt_object_lamp *xgpu_vulkan_lt_object_lamps(int window, int *count);
+
+/* the window's last list's BSP default lighting (xgpu_stream.h's XGPU_LT
+_LIGHT_DEFAULT_LIGHTING): its ambient, its two distant lights' colours and
+the directions their light travels, as the tag stores them (display-encoded,
+the lightmap's units); FALSE none */
+int xgpu_vulkan_lt_default_lighting(int window, float ambient[3], float color[2][3], float direction[2][3]);
+
+/* (#1699; lt/scene_records.glsl, ~/dev/rt2-scene-records.md) a window's (0 to
+3) last list's changes against the list before it, one word a light in
+xgpu_vulkan_lt_lights' order (count of them; NULL none): SCENE_LIGHT_NEW (its
+id not in the list before), _POWER (its power, colour, kind or gel
+changed), _PLACE (its position, frame, emitter, cone or range changed),
+_STILL (the game classed it still, XGPU_LT_LIGHT_STILL, and it has not been
+seen to change this map) or _DEMOTED (classed still, seen to change: sticky
+for the map). Also the list's frame (the game's count of lists), and whether
+the level's light sources' set was made whole again since the window's list
+before (a new BSP's: every emitter new). Lights in the list before and not in
+this one are gone. Render thread */
+const uint32_t *xgpu_vulkan_lt_light_changes(int window, int *count, uint32_t *frame, uint32_t *emitters_new);
+/* whether a window's light (its index in xgpu_vulkan_lt_lights' list) is
+still: classed so and never seen to change */
+int xgpu_vulkan_lt_light_still(int window, int index);
+/* a map let go of (xgpu_vulkan_rt.c's): the lights demoted from still forgotten */
+void xgpu_vulkan_lt_lights_forget(void);
 
 #endif

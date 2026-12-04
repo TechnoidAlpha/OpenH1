@@ -674,7 +674,7 @@ static char const *const screen_binding_names[] =
 	"lobby.card.party", "lobby.card.note", "lobby.card.facts", "lobby.card.friend",
 	"lobby.card.mutable", "lobby.card.mute", "lobby.card.kick", "lobby.friends", "lobby.friends.count",
 	"lobby.friend", "lobby.friend.where", "lobby.friends.said", "lobby.map.picture", "lobby.description",
-	"lobby.where", "lobby.lineup", "lobby.lineup.names", "add.count", "add.title", "add.profile", "add.color", "add.help",
+	"lobby.where", "lobby.author", "lobby.lineup", "lobby.lineup.names", "add.count", "add.title", "add.profile", "add.color", "add.help",
 	"add.done", "pause.friendly_fire", "pause.host_controls", "pause.end_game",
 	"pause.chapters", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
 	"benchmark.failure", "benchmark.verdict", "benchmark.held", "benchmark.pacing",

@@ -244,6 +244,7 @@ symbols in this file:
 #include "demo.h" /* port: port/linux/game/demo.c */
 #include "input_display.h" /* port: port/linux/game/input_display.c */
 #include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
+#include "ally_weapon_swap.h" /* port: port/linux/game/ally_weapon_swap.c */
 #include "server_team_switch.h" /* port: port/linux/game/server_team_switch.c */
 #include "cutscene/cinematics.h" /* port: network co-op's first spawns */
 #include "editor/editor_stubs.h"
@@ -4596,6 +4597,25 @@ static boolean player_handle_weapon_swap(
 		return result;
 	switch (player->action_result)
 	{
+	/* port: an ally's weapon for the player's, the action button held out
+	on it (port/linux/game/ally_weapon_swap.c) */
+	case _player_action_result_swap_with_ally:
+	{
+		long taken = ally_weapon_swap_held(player_index, player->action_object_index);
+
+		if (taken != NONE)
+		{
+			weapon = weapon_get(taken);
+			hud_picked_up_weapon(
+				player->local_player_index,
+				weapon->definition_index);
+			player_network_picked_up(player, player_index, _network_pickup_weapon, weapon->definition_index, 0);
+			player_control_unzoom(player->unit_index);
+		}
+		result = TRUE;
+		break;
+	}
+
 	case _player_action_result_swap_for_weapon:
 		if (unit_drop_selected_weapon(player->unit_index) &&
 			unit_add_weapon_to_inventory(
@@ -4863,6 +4883,17 @@ static void player_set_action_result(
 	{
 		set_action = TRUE;
 	}
+	/* port: a swap with an ally is the least of the actions on offer: any
+	other takes its place, and it takes no other's but a reload's
+	(port/linux/game/ally_weapon_swap.c) */
+	else if (action_result == _player_action_result_swap_with_ally && action_result != player->action_result)
+	{
+		set_action = player->action_result == _player_action_result_reload;
+	}
+	else if (player->action_result == _player_action_result_swap_with_ally && action_result != player->action_result)
+	{
+		set_action = TRUE;
+	}
 	else if (action_result == player->action_result)
 	{
 		unit_position = &object_get(player->unit_index)->object.position;
@@ -4905,6 +4936,10 @@ static void player_examine_nearby_unit(
 	short seat_index;
 	if (mcc_seat_nearby(player_index, unit_index, &seat_index))
 		player_set_action_result(player_index, _player_action_result_enter_vehicle, unit_index, seat_index);
+	/* port: an armed ally faced, its weapon swapped for the player's by
+	holding the action button (port/linux/game/ally_weapon_swap.c) */
+	else if (ally_weapon_swap_offered(player_index, unit_index))
+		player_set_action_result(player_index, _player_action_result_swap_with_ally, unit_index, NONE);
 	return;
 }
 

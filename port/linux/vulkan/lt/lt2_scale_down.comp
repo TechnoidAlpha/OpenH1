@@ -1,0 +1,60 @@
+// LT2_SCALE_DOWN.COMP
+//
+// lt2, the frame lane (xgpu_vulkan_lt2.h's lighting scale): the pre-pass's inputs and guides and the material pass's
+// specular albedo (the one of its targets a lane reads there) at the lighting's resolution, one texel each, for every
+// lane to work on. A texel takes the output pixel under
+// its middle, the same one every frame (so a still view lights the same surface points each frame), and its distance
+// measured again along its own ray to that pixel's plane, so that the point a lane finds from the texel's ray
+// (lt2_surface) lies on the surface. The uniforms' corners are the lighting's; the output's come as own.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec2 to_screen(vec2 at, ivec4 c)
+{
+    return (at - vec2(c.xy)) * 2.0 / vec2(c.zw - c.xy) - 1.0;
+}
+
+vec2 from_screen(vec2 screen, ivec4 c)
+{
+    return vec2(c.xy) + (screen + 1.0) * 0.5 * vec2(c.zw - c.xy);
+}
+
+vec3 screen_ray(vec2 screen, uint owner)
+{
+    float t = lt2_first_person(owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
+}
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    ivec4 full = own.full_corners;
+    vec2 screen = to_screen(vec2(pixel) + 0.5, pass.corners);
+    ivec2 at = clamp(ivec2(floor(from_screen(screen, full))), full.xy, full.zw - 1);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
+    // (of the material pass's targets the specular albedo alone: no lane reads the others at the lighting's resolution,
+    // xgpu_vulkan_lt2.c's frame says so)
+    imageStore(lt2_float_out[LT2_IMAGE_SPECULAR_ALBEDO], pixel, lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, at));
+    imageStore(lt2_uint_out[LT2_IMAGE_GUIDES], pixel, lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, at));
+    if ((words.y & LT2_INPUT_PRESENT) != 0u)
+    {
+        // (the output pixel's point on its own ray; then where this texel's ray meets its plane, where that is near)
+        float distance = uintBitsToFloat(words.z);
+        vec3 n = lt2_unfold(unpackSnorm2x16(words.x));
+        vec3 p = screen_ray(to_screen(vec2(at) + 0.5, full), words.w) * distance, r = screen_ray(screen, words.w);
+        float facing = dot(r, n);
+        if (abs(facing) > 1.0e-4)
+        {
+            float t = dot(p, n) / facing;
+            if (t > 0.9 * distance && t < 1.1 * distance)
+                words.z = floatBitsToUint(t);
+        }
+    }
+    imageStore(lt2_uint_out[LT2_IMAGE_INPUTS], pixel, words);
+}

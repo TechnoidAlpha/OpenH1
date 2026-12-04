@@ -109,6 +109,12 @@ void render_interpolation_object_origin(long object_index, union real_point3d *o
 void render_interpolation_unit_camera_position(long unit_index, union real_point3d *position);
 /* where the last frame drew a local player's view from, if it drew one */
 unsigned char render_interpolation_drawn_view_position(short local_player_index, union real_point3d *position);
+/* how long ago this frame's time was read: what the frame draws from now is
+carried on by it (source/main/main.c) */
+float main_frame_lead_seconds(void);
+/* debug.network_test_view: a local player's view as a frame takes it to draw (port/linux/game/network_test.c) */
+void network_test_view_drawn(short local_player_index, union real_point3d const *position,
+	union real_vector3d const *forward);
 /* debug.network_test_elevator's frames (port/linux/game/network_test.c) */
 void network_test_elevator_frame(void);
 /* a widget's shape (an antenna's chain, a cloth flag's grid), stepped in the
@@ -301,6 +307,16 @@ float halo_screen_scale(void);
 0: none), which D3DDevice_GetVisibilityTestResult gives as the time stamp
 of the test a slot's count is of (port/linux/src/d3d8_device.c) */
 unsigned long d3d8_visibility_test_number(void);
+/* a visibility test of slot index counted by rays from eye to width x
+height points (corner + across x i + down x j) through the ray-traced
+scene, in place of a test's draws (xgpu_backend_visibility_rays): numbered
+as a test that ends is (d3d8_visibility_test_number); FALSE where it cannot
+be (no renderer, no ray queries) (port/linux/src/d3d8_device.c) */
+int d3d8_visibility_rays(unsigned long index, float const eye[3], float const corner[3], float const across[3],
+	float const down[3], unsigned long width, unsigned long height);
+/* whether the light-transport pass lights the frame (display.ray_traced_
+lighting with ray queries: port/linux/game/lt_lights.c) */
+int lt_lights_pass_on(void);
 /* the viewport's depth range (D3DVIEWPORT8's MinZ and MaxZ), the rest of
 it kept, and the range it had in previous (NULL: not wanted): a range in
 the last step before 1 draws behind everything drawn, still clipped at the
@@ -404,16 +420,31 @@ enum
 {
 	/* the shadow atlas's chain of passes (rasterizer_xbox_shadows.c) */
 	HALO_TIMING_SHADOW_BLUR = 29,
+	/* the sky drawn for the ray-traced lighting's sky light alone, not to
+	the screen (halo_sky_light_only) */
+	HALO_TIMING_SKY_LIGHT = 30,
 };
 void halo_timing_category(int category);
+/* (display.ray_traced_lighting) the sky's draws from now on (on) are for
+the light pass's sky map alone: sent as HALO_TIMING_SKY_LIGHT, which the
+backend draws into the sky's capture and never to the screen
+(render_sky.c, where the view sees no sky; port/linux/src/d3d8_device.c) */
+void halo_sky_light_only(int on);
+/* (display.ray_traced_lighting) the sky render_sky draws for the light
+pass's sky light where the view sees none (lt_lights.c: the level's sky,
+the one its light list's suns are of), NONE where none is (the pass off,
+no sky) */
+short lt_lights_sky_for_light(void);
 void halo_hdr_draw_kind(int kind);
 /* display.rt_reflections (port/linux/src/d3d8_device.c, xgpu.h's
 XGPU_RT_REFLECTION_*): the draws from now on, where their texture 3 is the
 reflection's cube map, trace it: HALO_RT_REFLECTION_STRUCTURE (the level's
 reflection pass), _MODEL (a model's shader), _MIRROR (the level's glass),
-_WATER (the level's water), _DYNAMIC_MIRROR (the level's dynamic mirror
-glass with the ray-traced lighting: the pass's traced reflection at the
-pixel), or _NONE (as drawn). Nothing changes with the setting off */
+_WATER (the level's water), _GLASS (glass with the ray-traced lighting, the
+level's and an object's: its own mirror ray, traced from its surface),
+_REFRACTION (the level's water's refraction pass with the ray-traced
+lighting, rasterizer_xbox_water.c: the screen under it, bent by its
+ripples), or _NONE (as drawn). Nothing changes with the setting off */
 enum
 {
 	HALO_RT_REFLECTION_NONE = 0,
@@ -421,7 +452,8 @@ enum
 	HALO_RT_REFLECTION_MODEL = 2,
 	HALO_RT_REFLECTION_MIRROR = 3,
 	HALO_RT_REFLECTION_WATER = 4,
-	HALO_RT_REFLECTION_DYNAMIC_MIRROR = 5,
+	HALO_RT_REFLECTION_GLASS = 5,
+	HALO_RT_REFLECTION_REFRACTION = 6,
 };
 void halo_rt_reflection(int reflection);
 /* the game's small targets sized for the Xbox's 640x480 screen, at the
@@ -461,6 +493,9 @@ int halo_temporal_upscale_drawn(void);
 /* display.temporal_aa "dlss": the renderer upscales with NVIDIA DLSS (its
 module beside the game, an NVIDIA GPU: port/linux/src/d3d8_device.c) */
 int halo_temporal_dlss_drawn(void);
+/* display.frame_generation "dlss": the renderer generates frames with NVIDIA
+DLSS Frame Generation (port/linux/src/d3d8_device.c) */
+int halo_frame_generation_dlss_drawn(void);
 /* the GPU an NVIDIA one on Vulkan, where the DLSS add-on could run
 (port/linux/src/dlss_addon.c offers its download) */
 int halo_dlss_gpu(void);
@@ -482,6 +517,7 @@ int lt_lights_pass_chosen(int lighting, int enhanced);
 #define HALO_HDR_KIND_SELF_ILLUMINATION_STAGES(stages) ((stages) << 8)
 #define HALO_HDR_KIND_EMITTER 128
 #define HALO_HDR_KIND_EMITTER_FIRST_PERSON (1 << 16)
+#define HALO_HDR_KIND_LIT (1 << 17)
 #endif
 /* a run whose frames nobody sees (debug.null_renderer, a dedicated server,
 no display: port/linux/src/d3d8_device.c): main.c draws none, and paces its

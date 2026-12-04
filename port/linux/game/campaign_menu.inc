@@ -18,7 +18,9 @@ campaign_levels_read), a level started as the PC version's lists start it
   ("port campaign restart ask"), then plays CONTINUE's mission from its
   start.
 - Choose Mission ("port campaign missions init", "missions update"): HALO's
-  ten levels or the custom_maps folder's campaign maps (CUSTOM: LB and RB,
+  ten levels, the custom_maps folder's campaign maps (CUSTOM) or the mcc_maps
+  folder's, its packages' (campaign mods in its folders) among them (MCC: the
+  catalog mcc_maps.c finds; LB and RB,
   "tab previous" and "tab next", or a click on a tab, "tab"), three cards at
   a time, the chosen one larger, outlined and in the middle (but at the
   row's ends: mission_cards_first, mission_cards_place). Left and right
@@ -38,6 +40,19 @@ campaign_levels_read), a level started as the PC version's lists start it
   touchscreen or SELECT ("choose") opens the difficulties, or goes on with
   the saved game (RESUME). On the saved game's card, Y (F on the keyboard)
   or RESTART ("missions restart") asks first, then plays it from its start.
+  MCC's tab first shows its mods, a card each (mcc_maps.c's browser, as
+  Create Game's MCC list has them: a package, Workshop item or folder in
+  mcc_maps, or a Workshop collection; a map loose in mcc_maps a mission card
+  of its own): its title, its first mission's picture, where it is from, its
+  Workshop author and how many missions it has. A on a mod shows its
+  missions alone, in its own order (CampaignInfo.json's); B ("missions
+  back") goes back to the mods, that mod still chosen. A mod of one mission
+  opens its difficulties at once, as its mission's card would: a row of one
+  card would only ask for the same A again. CUSTOM's maps are not grouped:
+  custom_maps is one flat folder, its maps' names their identities, with
+  nothing that makes packs of them. Choose Mission made again on the way
+  back (from Choose Difficulty, CONTINUE FROM...) keeps its tab, and MCC's
+  open mod; opened anew ("port campaign init", "missions") it shows HALO's.
 - The question before a restart ("restart update"): "Restart <mission>?
   Your progress in it will be lost.", CANCEL (with the focus, and B) and
   RESTART ("restart": campaign_restart).
@@ -115,18 +130,31 @@ their opacity */
 chosen's kept checkpoints) */
 static boolean checkpoint_menu_open(short controller, short level);
 
+/* Choose Mission's sources, its tabs' order (port_settings.py's
+MISSION_SOURCE_TABS) */
+enum
+{
+	CAMPAIGN_SOURCE_HALO,
+	/* the custom_maps folder's campaign maps */
+	CAMPAIGN_SOURCE_CUSTOM,
+	/* the mcc_maps folder's campaign maps (mcc_maps.c's catalog) */
+	CAMPAIGN_SOURCE_MCC,
+	NUMBER_OF_CAMPAIGN_SOURCES
+};
+
 /* ---------- globals */
 
 static struct
 {
-	/* CUSTOM's missions (the custom_maps folder's campaign maps), else HALO's */
-	boolean custom;
+	/* the missions shown: HALO's, CUSTOM's or MCC's (CAMPAIGN_SOURCE_...) */
+	short source;
 	/* the mission chosen, the first of the three shown */
 	short chosen;
 	short first;
 	/* the mission Choose Mission opens on (the saved game's, else the one
 	played last), and the difficulty screen's mission: a level, or a Custom
-	Edition map's display index */
+	Edition map's display index, or an MCC map's
+	(MCC_MAPS_FIRST_DISPLAY_INDEX and up) */
 	short opening_level;
 	short difficulty_level;
 	short difficulty_display_index;
@@ -142,6 +170,17 @@ static struct
 	/* CONTINUE FROM...: the profile has kept checkpoints (checkpoint_menu.inc) */
 	boolean history;
 } campaign_cards = { FALSE, 0, 0, 0, NONE, NONE, 1, NONE, 0.0f, 0, FALSE };
+
+/* MCC's tab's rows (a card each): its mods, or the open mod's missions
+(mcc_maps.c's browser, its own copy); the catalog's look it was opened on
+(mcc_maps_generation), its rows stale after another */
+static struct mcc_map_browser campaign_mcc_browser;
+static unsigned campaign_mcc_generation;
+static boolean campaign_mcc_opened = FALSE;
+/* Choose Mission opened anew (the Campaign menu's CHOOSE MISSION, SOLO,
+co-op's HOST: "port campaign init", "missions"), not made again on the way
+back from a screen it opened */
+static boolean campaign_missions_fresh = TRUE;
 
 /* the mission the question asks about (the saved game's), else NONE */
 static short campaign_restart_level = NONE;
@@ -383,25 +422,152 @@ static void campaign_badges_show(struct widget_instance *parent, char const *bad
 	}
 }
 
+/* whether the source shown is a folder's maps (CUSTOM's, MCC's), not HALO's */
+static boolean campaign_source_maps(void)
+{
+	return campaign_cards.source != CAMPAIGN_SOURCE_HALO;
+}
+
+/* MCC's rows, opened again (its open mod and chosen row kept by their
+names: mcc_map_browser_select, each update) when the maps folders have
+been looked through again since */
+static struct mcc_map_browser *campaign_mcc(void)
+{
+	unsigned generation = mcc_maps_generation();
+
+	if (!campaign_mcc_opened || generation != campaign_mcc_generation)
+	{
+		mcc_map_browser_open(&campaign_mcc_browser, TRUE);
+		if (campaign_mcc_opened && campaign_cards.source == CAMPAIGN_SOURCE_MCC)
+		{
+			campaign_cards.chosen = campaign_mcc_browser.chosen;
+			campaign_cards.shown_first = NONE;
+		}
+		campaign_mcc_generation = generation;
+		campaign_mcc_opened = TRUE;
+	}
+	return &campaign_mcc_browser;
+}
+
+/* MCC's rows back at its mods, none chosen (Choose Mission opened anew) */
+static void campaign_mcc_reset(void)
+{
+	csmemset(&campaign_mcc_browser, 0, sizeof(campaign_mcc_browser));
+	campaign_mcc_opened = FALSE;
+}
+
+/* whether a card of the source shown is MCC's mod (a folder row), not a mission */
+static boolean campaign_mcc_mod(short row)
+{
+	struct mcc_map_browser *browser;
+
+	if (campaign_cards.source != CAMPAIGN_SOURCE_MCC)
+		return FALSE;
+	browser = campaign_mcc();
+	return row >= 0 && row < browser->count && browser->folders[row];
+}
+
 /* the missions of the source shown */
 static short campaign_mission_count(void)
 {
-	return campaign_cards.custom ? custom_edition_maps_count(TRUE) : NUMBER_OF_SINGLE_PLAYER_LEVELS;
+	if (campaign_cards.source == CAMPAIGN_SOURCE_MCC)
+		return campaign_mcc()->count;
+	return campaign_cards.source == CAMPAIGN_SOURCE_CUSTOM ? custom_edition_maps_count(TRUE) :
+		NUMBER_OF_SINGLE_PLAYER_LEVELS;
 }
 
-/* a Custom Edition campaign map's display index, by its place in CUSTOM */
+/* a folder's campaign map's display index, by its place in its tab: a
+Custom Edition map's, or an MCC map's (MCC_MAPS_FIRST_DISPLAY_INDEX and up,
+which the level pictures' frames draw its preview by: mcc_menu_preview.c) */
 static short campaign_custom_display_index(short mission)
 {
+	if (campaign_cards.source == CAMPAIGN_SOURCE_MCC)
+	{
+		struct mcc_map_browser *browser = campaign_mcc();
+		/* (a mod's: its first mission's, whose picture it shows) */
+		short index = mission >= 0 && mission < browser->count ? browser->entries[mission] : NONE;
+
+		return index == NONE ? NONE : (short)(MCC_MAPS_FIRST_DISPLAY_INDEX + index);
+	}
 	return custom_edition_maps_display_index_of(TRUE, mission);
 }
 
-/* whether a Custom Edition map has its own picture */
+/* an MCC map's catalog index by its display index, else NONE (a Custom
+Edition map's) */
+static short campaign_mcc_index(short display_index)
+{
+	return display_index >= MCC_MAPS_FIRST_DISPLAY_INDEX &&
+		display_index < MCC_MAPS_FIRST_DISPLAY_INDEX + MCC_MAPS_MAXIMUM ?
+		(short)(display_index - MCC_MAPS_FIRST_DISPLAY_INDEX) : NONE;
+}
+
+/* a folder's map's name, description and level name, by its display index */
+static wchar_t const *campaign_custom_name(short display_index)
+{
+	short index = campaign_mcc_index(display_index);
+
+	return index != NONE ? mcc_maps_name(index) : custom_edition_maps_name(display_index);
+}
+
+static wchar_t const *campaign_custom_description(short display_index)
+{
+	short index = campaign_mcc_index(display_index);
+
+	return index != NONE ? mcc_maps_description(index) : custom_edition_maps_description(display_index);
+}
+
+static char const *campaign_custom_level_name(short display_index)
+{
+	short index = campaign_mcc_index(display_index);
+
+	return index != NONE ? mcc_maps_level_name(index) : custom_edition_maps_level_name(display_index);
+}
+
+/* whether a Custom Edition map, or an MCC map, has its own picture */
 static boolean campaign_custom_picture(short display_index)
 {
 	long pictures = tag_loaded('bitm', MISSION_CUSTOM_PICTURES);
 	short frame = display_index;
 
+	if (campaign_mcc_index(display_index) != NONE)
+		return pictures != NONE && mcc_menu_preview_found(campaign_mcc_index(display_index));
 	return pictures != NONE && display_index != NONE && custom_edition_maps_picture(pictures, &frame) != NULL;
+}
+
+/* an MCC mod's title (its row's, mcc_map_browser_title) */
+static void campaign_mcc_mod_title(short row, wchar_t *text, short size)
+{
+	wchar_t title[64];
+
+	mcc_map_browser_title(campaign_mcc(), row, title);
+	ustrncpy(text, title, size - 1);
+	text[size - 1] = 0;
+}
+
+/* an MCC mod's words, a line each: where it is from, its Workshop item's
+author (once Steam has said: workshop_authors.h), how many missions it has,
+`between` them */
+static void campaign_mcc_mod_words(short row, wchar_t const *between, wchar_t *text, short size)
+{
+	struct mcc_map_browser *browser = campaign_mcc();
+	short count = mcc_map_browser_folder_count(browser, row);
+	char const *item_id = browser->groups[row] == NONE ? mcc_maps_item_id(browser->entries[row]) : "";
+	char author[WORKSHOP_AUTHORS_NAME_SIZE], line[48];
+	wchar_t wide[WORKSHOP_AUTHORS_NAME_SIZE];
+
+	campaign_widen(browser->groups[row] != NONE ? "Workshop collection" : item_id[0] ? "Steam Workshop" :
+		"Your mcc_maps folder", text, size);
+	if (item_id[0] && workshop_authors_get(item_id, author, sizeof(author)) && author[0])
+	{
+		ustrncat(text, between, size - 1 - (long)ustrlen(text));
+		ustrncat(text, L"By ", size - 1 - (long)ustrlen(text));
+		friends_wide_utf8(author, wide, NUMBEROF(wide));
+		ustrncat(text, wide, size - 1 - (long)ustrlen(text));
+	}
+	snprintf(line, sizeof(line), "%d %s", count, count == 1 ? "mission" : "missions");
+	campaign_widen(line, wide, NUMBEROF(wide));
+	ustrncat(text, between, size - 1 - (long)ustrlen(text));
+	ustrncat(text, wide, size - 1 - (long)ustrlen(text));
 }
 
 /* ---------- the Campaign menu */
@@ -420,6 +586,9 @@ static short campaign_opening_level(struct player_profile const *profile)
 static boolean campaign_screen_initialize(short controller)
 {
 	struct player_profile profile;
+
+	/* (Choose Mission, opened from here, opened anew: HALO's missions) */
+	campaign_missions_fresh = TRUE;
 
 	if (campaign_profile(controller, &profile))
 	{
@@ -643,9 +812,18 @@ static boolean campaign_missions_initialize(struct widget_instance *list, short 
 		campaign_levels_read(&profile);
 		campaign_cards.opening_level = campaign_opening_level(&profile);
 	}
-	campaign_cards.custom = FALSE;
+	/* (opened anew: HALO's missions, MCC's mods; made again on the way back
+	from a screen it opened, the tab shown kept, and a folder's chosen
+	mission, MCC's open mod) */
+	if (campaign_missions_fresh)
+	{
+		campaign_cards.source = CAMPAIGN_SOURCE_HALO;
+		campaign_mcc_reset();
+	}
+	campaign_missions_fresh = FALSE;
 	campaign_cards.shown_first = NONE;
-	campaign_cards.chosen = campaign_cards.opening_level;
+	if (!campaign_source_maps())
+		campaign_cards.chosen = campaign_cards.opening_level;
 	/* (a split screen's game keeps none: checkpoint_history.c) */
 	campaign_cards.history = player_spawn_count < 2 && checkpoint_history_any();
 	campaign_cards.first = mission_cards_first(campaign_cards.chosen, campaign_mission_count());
@@ -727,6 +905,26 @@ static void mission_card_foot_show(struct widget_instance *card, char const *kin
 		menu_text_box_fit(named(card, name, 0), text, 0);
 }
 
+/* the tall layout's card's words right under its name, of one line or two
+(the card's widgets shared by every tab: placed for each) */
+static void mission_card_objective_place(struct widget_instance *card, char const *kind)
+{
+	char name[48];
+	wchar_t const *letter;
+	boolean one_line = TRUE;
+
+	snprintf(name, sizeof(name), "card_title_%s", kind);
+	for (letter = named(card, name, 0) ? named(card, name, 0)->parameters.text_box.text : NULL; letter && *letter;
+		letter++)
+	{
+		if (*letter == L'\n')
+			one_line = FALSE;
+	}
+	snprintf(name, sizeof(name), "card_objective_%s", kind);
+	if (named(card, name, 0))
+		named(card, name, 0)->vertical_offset = (short)(menu_engine_looks() && one_line ? -MISSION_TALL_NAME_LINE : 0);
+}
+
 /* a card's parts for a mission: its picture (a title card for a Custom
 Edition map without one), number, name, badges and RESUME */
 static void mission_card_show(struct widget_instance *card, short mission, boolean chosen)
@@ -738,24 +936,29 @@ static void mission_card_show(struct widget_instance *card, short mission, boole
 		named(card, "card_custom_art_big", 0) : named(card, "card_custom_art_small", 0);
 	char const *kind = named(card, "card_art_big", 0) ? "big" : "small";
 	char name[48];
-	boolean one_line = TRUE;
-	wchar_t const *letter;
 	boolean reached = TRUE;
 
-	if (campaign_cards.custom)
+	if (campaign_source_maps())
 	{
 		short display_index = campaign_custom_display_index(mission);
 		boolean picture = campaign_custom_picture(display_index);
-		wchar_t const *map_name = custom_edition_maps_name(display_index);
+		wchar_t const *map_name = campaign_custom_name(display_index);
+		boolean mcc = campaign_cards.source == CAMPAIGN_SOURCE_MCC;
+		/* (MCC's mod: its title, its first mission's picture, its words, no badges) */
+		boolean mod = campaign_mcc_mod(mission);
 
 		visible_set(art, FALSE);
 		visible_set(custom_art, picture);
 		if (custom_art)
 			custom_art->animation.current_frame_index = display_index;
-		ustrncpy(text, map_name ? map_name : L"", MISSION_TEXT_LENGTH - 1);
+		if (mod)
+			campaign_mcc_mod_title(mission, text, MISSION_TEXT_LENGTH);
+		else
+			ustrncpy(text, map_name ? map_name : L"", MISSION_TEXT_LENGTH - 1);
 		text[MISSION_TEXT_LENGTH - 1] = 0;
 		snprintf(name, sizeof(name), "card_card_tag_%s", kind);
 		visible_set(named(card, name, 0), !picture);
+		campaign_text_set_ascii(named(card, name, 0), mcc ? "MCC" : "CUSTOM");
 		snprintf(name, sizeof(name), "card_card_title_%s", kind);
 		visible_set(named(card, name, 0), !picture);
 		menu_text_box_fit(named(card, name, 0), text, 0);
@@ -763,9 +966,18 @@ static void mission_card_show(struct widget_instance *card, short mission, boole
 		menu_text_box_wrap(named(card, name, 0), text, 2);
 		snprintf(name, sizeof(name), "card_number_%s", kind);
 		{
-			static char const *const wordings[] = { "CUSTOM MISSION", "CUSTOM" };
+			static char const *const custom_wordings[] = { "CUSTOM MISSION", "CUSTOM" };
+			static char const *const mcc_wordings[] = { "MCC MISSION", "MCC" };
+			static char const *const mod_wordings[] = { "MCC MOD", "MOD" };
+			static char const *const collection_wordings[] = { "COLLECTION", "MCC" };
+			boolean collection = mod && campaign_mcc()->groups[mission] != NONE;
 
-			campaign_label_fit(named(card, name, 0), wordings, NUMBEROF(wordings));
+			if (mod)
+				campaign_label_fit(named(card, name, 0), collection ? collection_wordings : mod_wordings,
+					collection ? NUMBEROF(collection_wordings) : NUMBEROF(mod_wordings));
+			else
+				campaign_label_fit(named(card, name, 0), mcc ? mcc_wordings : custom_wordings,
+					mcc ? NUMBEROF(mcc_wordings) : NUMBEROF(custom_wordings));
 		}
 		snprintf(name, sizeof(name), "card_resume_%s", kind);
 		visible_set(named(card, name, 0), FALSE);
@@ -778,15 +990,24 @@ static void mission_card_show(struct widget_instance *card, short mission, boole
 		}
 		snprintf(name, sizeof(name), "card_unbeaten_%s", kind);
 		visible_set(named(card, name, 0), FALSE);
-		/* (the tall layout's: the map's description under its name, no badges) */
+		/* (the tall layout's: the map's description under its name, no badges;
+		a mod's words) */
+		mission_card_objective_place(card, kind);
 		snprintf(name, sizeof(name), "card_objective_%s", kind);
 		visible_set(named(card, name, 0), menu_engine_looks());
 		if (menu_engine_looks())
 		{
-			wchar_t const *words = custom_edition_maps_description(display_index);
+			wchar_t const *words = campaign_custom_description(display_index);
 
+			if (mod)
+			{
+				campaign_mcc_mod_words(mission, L"\r\n", text, MISSION_TEXT_LENGTH);
+				words = text;
+			}
 			menu_text_box_wrap(named(card, name, 0), words ? words : L"", MISSION_TALL_OBJECTIVE_LINES);
-			mission_card_foot_show(card, kind, 0);
+			/* (a mod is not beaten on a difficulty: its badges' row gone) */
+			if (!mod)
+				mission_card_foot_show(card, kind, 0);
 		}
 		card->animation.current_frame_index = chosen ? MISSION_CARD_CHOSEN : MISSION_CARD_RESTING;
 		return;
@@ -813,18 +1034,9 @@ static void mission_card_show(struct widget_instance *card, short mission, boole
 	snprintf(name, sizeof(name), "card_title_%s", kind);
 	campaign_level_title(mission, reached, text, MISSION_TEXT_LENGTH);
 	menu_text_box_wrap(named(card, name, 0), text, 2);
-	/* (the tall layout's: its objective right under its name, of one line or two) */
-	snprintf(name, sizeof(name), "card_title_%s", kind);
-	for (letter = named(card, name, 0) ? named(card, name, 0)->parameters.text_box.text : NULL; letter && *letter;
-		letter++)
-	{
-		if (*letter == L'\n')
-			one_line = FALSE;
-	}
+	mission_card_objective_place(card, kind);
 	snprintf(name, sizeof(name), "card_objective_%s", kind);
 	visible_set(named(card, name, 0), menu_engine_looks());
-	if (named(card, name, 0))
-		named(card, name, 0)->vertical_offset = (short)(menu_engine_looks() && one_line ? -MISSION_TALL_NAME_LINE : 0);
 	if (menu_engine_looks())
 	{
 		campaign_string("pc\\main_menu\\solo_level_select\\map_data", reached ? mission : LEVEL_UNAVAILABLE, text,
@@ -866,15 +1078,28 @@ static void mission_panel_show(struct widget_instance *panel, short mission, sho
 	visible_set(panel, count > 0);
 	if (count <= 0)
 		return;
-	if (campaign_cards.custom)
+	if (campaign_mcc_mod(mission))
+	{
+		/* (MCC's mod: its title, its words, no badges) */
+		campaign_mcc_mod_title(mission, text, MISSION_TEXT_LENGTH);
+		menu_text_box_fit(named(panel, "detail_title", 0), text, 0);
+		campaign_mcc_mod_words(mission, L"  \x00B7  ", text, MISSION_TEXT_LENGTH);
+		menu_text_box_wrap(named(panel, "detail_objective", 0), text, MISSION_OBJECTIVE_LINES);
+		menu_text_box_fit(named(panel, "detail_status", 0), L"SELECT shows its missions.", 0);
+		visible_set(named(panel, "detail_status", 0), TRUE);
+		visible_set(named(panel, "detail_status_new", 0), FALSE);
+		campaign_badges_show(panel, "detail_badge", "detail_badge_shape", MISSION_PANEL_BADGE_FAINT, 0, FALSE);
+	}
+	else if (campaign_source_maps())
 	{
 		short display_index = campaign_custom_display_index(mission);
-		wchar_t const *words = custom_edition_maps_name(display_index);
+		wchar_t const *words = campaign_custom_name(display_index);
 
 		menu_text_box_fit(named(panel, "detail_title", 0), words ? words : L"", 0);
-		words = custom_edition_maps_description(display_index);
+		words = campaign_custom_description(display_index);
 		menu_text_box_wrap(named(panel, "detail_objective", 0), words ? words : L"", MISSION_OBJECTIVE_LINES);
-		menu_text_box_fit(named(panel, "detail_status", 0), L"From your custom_maps folder.", 0);
+		menu_text_box_fit(named(panel, "detail_status", 0), campaign_cards.source == CAMPAIGN_SOURCE_MCC ?
+			L"From your mcc_maps folder." : L"From your custom_maps folder.", 0);
 		visible_set(named(panel, "detail_status", 0), TRUE);
 		visible_set(named(panel, "detail_status_new", 0), FALSE);
 		campaign_badges_show(panel, "detail_badge", "detail_badge_shape", MISSION_PANEL_BADGE_FAINT, 0, TRUE);
@@ -927,7 +1152,7 @@ static void campaign_missions_update(struct widget_instance *list)
 	short focused_slot = mission_card_slot(list->focused_child);
 	/* (the new engine's tall layout: port_settings.py's _missions_tall_widgets) */
 	boolean tall = menu_engine_looks();
-	boolean resume_shown = !campaign_cards.custom && campaign.saved_level != NONE && count > 0;
+	boolean resume_shown = !campaign_source_maps() && campaign.saved_level != NONE && count > 0;
 	short cards_top = resume_shown ? (short)(MISSION_RESUME_CARDS_TOP - mission_resume_raise(TRUE)) :
 		MISSION_TALL_TOP;
 	/* (CONTINUE, shown, has the focus: set with it, below) */
@@ -955,6 +1180,10 @@ static void campaign_missions_update(struct widget_instance *list)
 		campaign_cards.chosen = (short)(campaign_cards.first + focused_slot);
 	}
 	campaign_cards.chosen = (short)PIN(campaign_cards.chosen, 0, MAX(count - 1, 0));
+	/* (MCC's chosen row kept by its name, to be found again after the folders
+	are looked through again) */
+	if (campaign_cards.source == CAMPAIGN_SOURCE_MCC)
+		mcc_map_browser_select(campaign_mcc(), campaign_cards.chosen);
 	campaign_cards.first = tall ? mission_cards_window(campaign_cards.first, campaign_cards.chosen, count) :
 		mission_cards_first(campaign_cards.chosen, count);
 	shown = (short)MIN(count, MISSION_SLOTS);
@@ -1070,12 +1299,14 @@ static void campaign_missions_update(struct widget_instance *list)
 		visible_set(list->parameters.list.extended_description, FALSE);
 	if (count <= 0)
 	{
-		campaign_widen("Put Custom Edition campaign maps in your custom_maps folder to play them here.", text,
+		campaign_widen(campaign_cards.source == CAMPAIGN_SOURCE_MCC ?
+			"Put MCC campaign maps or mods in your mcc_maps folder to play them here." :
+			"Put Custom Edition campaign maps in your custom_maps folder to play them here.", text,
 			MISSION_TEXT_LENGTH);
 		menu_text_box_wrap(named(screen, "mission_empty", 0), text, 3);
 	}
 	visible_set(named(screen, "mission_empty", 0), count <= 0);
-	menu_tabs_show(named(screen, "source_tabs", 0), campaign_cards.custom ? 1 : 0);
+	menu_tabs_show(named(screen, "source_tabs", 0), campaign_cards.source);
 	/* (the tall layout's CONTINUE over the row, with a saved game: its
 	picture, mission and difficulty; the cards under it lower; the focus on it
 	as the screen opens; lit while it has the focus) */
@@ -1133,11 +1364,11 @@ static void campaign_missions_update(struct widget_instance *list)
 	/* (RESTART on the saved game's card; in the tall layout, while CONTINUE
 	has the focus, the saved game's to restart, and on no card) */
 	visible_set(named(screen, "prompt_restart", 0), count > 0 && (tall ? resume_focused :
-		campaign_restart_offered(campaign.saved_level, campaign_cards.custom, campaign_cards.chosen)));
+		campaign_restart_offered(campaign.saved_level, campaign_source_maps(), campaign_cards.chosen)));
 	/* (CONTINUE FROM..., while the profile has kept checkpoints) */
 	visible_set(named(screen, "prompt_history", 0), campaign_cards.history);
 	campaign_text_set_ascii(named(screen, "prompt_select", 0),
-		!campaign_cards.custom && count > 0 && (tall ? resume_focused : campaign_cards.chosen == campaign.saved_level) ?
+		!campaign_source_maps() && count > 0 && (tall ? resume_focused : campaign_cards.chosen == campaign.saved_level) ?
 		"%a-button RESUME" : "%a-button SELECT");
 	profile_name_show(screen);
 }
@@ -1181,18 +1412,68 @@ static boolean campaign_missions_up_down(struct widget_instance *widget, boolean
 	return TRUE;
 }
 
-/* "port campaign tab", "tab previous", "tab next": HALO's missions or CUSTOM's */
+/* "port campaign tab", "tab previous", "tab next": HALO's missions, CUSTOM's
+or MCC's (the one before or after the shown, from either end round to the
+other) */
 static boolean campaign_missions_source(struct widget_instance *widget, char const *how)
 {
-	boolean custom = !strcmp(how, "tab") ? sibling_index(widget) == 1 : !campaign_cards.custom;
+	short source = campaign_cards.source;
 
-	if (custom == campaign_cards.custom)
+	if (!strcmp(how, "tab"))
+		source = sibling_index(widget);
+	else
+		source = (short)((source + (!strcmp(how, "tab previous") ? NUMBER_OF_CAMPAIGN_SOURCES - 1 : 1)) %
+			NUMBER_OF_CAMPAIGN_SOURCES);
+	if (source < 0 || source >= NUMBER_OF_CAMPAIGN_SOURCES || source == campaign_cards.source)
 		return TRUE;
-	campaign_cards.custom = custom;
+	campaign_cards.source = source;
 	campaign_cards.shown_first = NONE;
-	campaign_cards.chosen = custom ? 0 : campaign_cards.opening_level;
+	campaign_cards.chosen = campaign_source_maps() ? 0 : campaign_cards.opening_level;
+	/* (MCC's mods, the one chosen or opened last chosen) */
+	if (source == CAMPAIGN_SOURCE_MCC)
+	{
+		struct mcc_map_browser *browser = campaign_mcc();
+
+		mcc_map_browser_back(browser);
+		campaign_cards.chosen = browser->chosen;
+	}
 	campaign_cards.first = mission_cards_first(campaign_cards.chosen, campaign_mission_count());
 	ui_play_audio_feedback_sound(SOUND_CURSOR);
+	return TRUE;
+}
+
+/* MCC's rows changed (a mod's missions shown, or its mods again): the row
+chosen, laid out about it at once (no slide from the rows before), the
+focus given back to the cards */
+static void campaign_mcc_shown(struct widget_instance *widget)
+{
+	struct mcc_map_browser *browser = campaign_mcc();
+	struct widget_instance *list = named(screen_of(widget), "mission_cards", 0);
+
+	campaign_cards.chosen = browser->chosen;
+	campaign_cards.first = mission_cards_first(campaign_cards.chosen, browser->count);
+	campaign_cards.shown_first = NONE;
+	if (list)
+	{
+		list->focused_child = NULL;
+		if (list->parent)
+			list->parent->focused_child = list;
+	}
+}
+
+/* "port campaign missions back" (B, Esc): out of MCC's open mod to its
+mods, that mod chosen; else back from Choose Mission */
+static boolean campaign_missions_back(struct widget_instance *widget, boolean *widget_deleted)
+{
+	if (campaign_cards.source == CAMPAIGN_SOURCE_MCC && mcc_map_browser_back(campaign_mcc()))
+	{
+		campaign_mcc_shown(widget);
+		ui_play_audio_feedback_sound(SOUND_BACK);
+		return TRUE;
+	}
+	ui_play_audio_feedback_sound(SOUND_BACK);
+	ui_widget_port_go_back(widget);
+	*widget_deleted = TRUE;
 	return TRUE;
 }
 
@@ -1223,10 +1504,20 @@ static boolean campaign_missions_choose(struct widget_instance *widget, short co
 	mission = campaign_cards.chosen;
 	if (mission < 0 || mission >= count)
 		return campaign_fail();
-	if (campaign_cards.custom)
+	/* (MCC's mod: its missions shown, not opened; failing, so that the
+	difficulties do not open. A mod of one mission opens it, as its card would) */
+	if (campaign_mcc_mod(mission) && mcc_map_browser_folder_count(campaign_mcc(), mission) != 1)
+	{
+		if (!mcc_map_browser_enter(campaign_mcc(), mission))
+			return campaign_fail();
+		campaign_mcc_shown(widget);
+		ui_play_audio_feedback_sound(SOUND_FORWARD);
+		return FALSE;
+	}
+	if (campaign_source_maps())
 	{
 		short display_index = campaign_custom_display_index(mission);
-		char const *map_name = custom_edition_maps_level_name(display_index);
+		char const *map_name = campaign_custom_level_name(display_index);
 
 		if (!map_name)
 			return campaign_fail();
@@ -1265,7 +1556,8 @@ static boolean campaign_difficulty_initialize(struct widget_instance *list, shor
 
 	if (campaign_profile(controller, &profile))
 		campaign_levels_read(&profile);
-	if (campaign_cards.difficulty_display_index == NONE || !custom_edition_maps_level_campaign(main_get_map_name()))
+	if (campaign_cards.difficulty_display_index == NONE || (!custom_edition_maps_level_campaign(main_get_map_name()) &&
+		!mcc_maps_level_campaign(main_get_map_name())))
 	{
 		campaign_cards.difficulty_display_index = NONE;
 		campaign_cards.difficulty_level = level != NONE ? level : 0;
@@ -1326,9 +1618,10 @@ static void campaign_difficulty_update(struct widget_instance *list)
 
 	if (campaign_cards.difficulty_display_index != NONE)
 	{
-		wchar_t const *map_name = custom_edition_maps_name(campaign_cards.difficulty_display_index);
+		wchar_t const *map_name = campaign_custom_name(campaign_cards.difficulty_display_index);
 
-		campaign_widen("CUSTOM MISSION: ", text, MISSION_TEXT_LENGTH);
+		campaign_widen(campaign_mcc_index(campaign_cards.difficulty_display_index) != NONE ? "MCC MISSION: " :
+			"CUSTOM MISSION: ", text, MISSION_TEXT_LENGTH);
 		ustrncat(text, map_name ? map_name : L"", MISSION_TEXT_LENGTH - 1 - (long)ustrlen(text));
 	}
 	else if (level >= 0 && level < NUMBER_OF_SINGLE_PLAYER_LEVELS)
@@ -1406,7 +1699,7 @@ card): the question opens for the saved game's mission (TRUE); else it
 does not (FALSE) */
 static boolean campaign_restart_ask(short chosen)
 {
-	if (!campaign_restart_offered(campaign.saved_level, campaign_cards.custom, chosen))
+	if (!campaign_restart_offered(campaign.saved_level, campaign_source_maps(), chosen))
 	{
 		campaign_restart_level = NONE;
 		return FALSE;
@@ -1471,7 +1764,10 @@ static boolean campaign_menu_event(struct widget_instance *widget, char const *n
 	if (!strcmp(name, "continue"))
 		return campaign_continue(controller);
 	if (!strcmp(name, "missions"))
+	{
+		campaign_missions_fresh = TRUE;
 		return TRUE;
+	}
 	if (!strcmp(name, "missions init"))
 		return campaign_missions_initialize(widget, controller);
 	if (!strcmp(name, "previous"))
@@ -1514,7 +1810,7 @@ static boolean campaign_menu_event(struct widget_instance *widget, char const *n
 	/* (Choose Mission's CONTINUE FROM...: checkpoint_menu.inc) */
 	if (!strcmp(name, "history"))
 		return campaign_cards.history && checkpoint_menu_open(controller,
-			campaign_cards.custom ? NONE : campaign_cards.chosen);
+			campaign_source_maps() ? NONE : campaign_cards.chosen);
 	return FALSE;
 }
 

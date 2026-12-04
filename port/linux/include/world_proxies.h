@@ -96,6 +96,12 @@ first, *dynamic_count of them; the static scenery's that the drawn field
 and its pages hold after (world_sdf.h's world_sdf_scenery_baked) */
 long world_proxies_window(float const camera_position[3], struct world_proxy *proxies, long *owners,
 	long maximum, long *dynamic_count);
+/* of the last window's dynamic objects' shapes, those of the objects that
+can move, which come first: the rest are of objects that never move
+(world_proxies_source_instance's still), whose light and shadows the
+ray-traced lighting's bake has (xgpu_vulkan_lt2_movers.c's movers take
+these alone) */
+long world_proxies_window_moving(void);
 /* the scene's shapes about the camera (the distance-field scene's objects,
 world_cascades.h): every drawn instance's within reach of it, in the world,
 whatever the window sees, but for the static scenery the field holds and
@@ -121,6 +127,11 @@ definition has collision geometry, which the bake folds in (world_sdf.c's
 sdf_scenery_copy). A shrub's or a fern's has none: the field does not hold
 it (port/linux/game/world_proxies_game.c) */
 int world_proxies_source_solid(long id);
+/* the object whose instances in the ray-traced scene an object's pixels
+leave out: a held weapon's or equipment's holder (its parent: they are one
+in that scene, world_proxies_source_instance's holder), else the object
+itself (port/linux/game/world_proxies_game.c) */
+long world_proxies_source_rays_object(long id);
 struct world_proxies_frame;
 /* a definition's shapes placed on these nodes (world space; at most
 maximum): how many. The static scenery's, baked where it stands */

@@ -209,6 +209,10 @@ static void rasterizer_water_fog_beyond_world(
 	struct transparent_geometry_group const *group,
 	short vertex_type,
 	short permutation_index);
+static void rasterizer_water_refraction(
+	struct transparent_geometry_group const *group,
+	short vertex_type,
+	short permutation_index);
 
 /* ---------- globals */
 
@@ -705,6 +709,12 @@ void rasterizer_water_draw(
 					water_needs_update_flag = FALSE;
 			}
 
+			/* port: with the ray-traced lighting, the screen under the water
+			bent by its ripples first, before its own passes take their colour
+			over it (rasterizer_water_refraction) */
+			if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) && lt_lights_pass_on())
+				rasterizer_water_refraction(group, vertex_type, permutation_index);
+
 			if (TEST_FLAG(water->flags, _shader_transparent_water_base_map_alpha_modulates_reflection_bit))
 			{
 				rasterizer_set_texture(
@@ -1042,6 +1052,14 @@ void rasterizer_water_draw(
 				tint_color.blue = (1.0f - reflection_amount) * water->view_parallel_tint_color.blue +
 					reflection_amount * water->view_perpendicular_tint_color.blue;
 				pixel_shader.constant_0[0] = real_rgb_color_to_pixel32(&tint_color);
+				/* port: the two tints themselves, in the second combiner's own
+				constants (which it does not read: unique per stage), so the
+				ray-traced lighting's reflection weighs them by each pixel's
+				view of its rippled surface (xgpu_spirv.c's water_fresnel), not
+				by the camera's forward axis */
+				pixel_shader.combiner_count |= 1 << 12 | 1 << 16;
+				pixel_shader.constant_0[1] = real_rgb_color_to_pixel32(&water->view_perpendicular_tint_color.rgb);
+				pixel_shader.constant_1[1] = real_rgb_color_to_pixel32(&water->view_parallel_tint_color.rgb);
 			}
 			else
 			{
@@ -1177,6 +1195,112 @@ static void rasterizer_water_fog_beyond_world(
 	d3d8_viewport_depth_range(1.0f - 1.0f / 16777216.0f, 1.0f, depth_range);
 	rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
 	d3d8_viewport_depth_range(depth_range[0], depth_range[1], NULL);
+
+	return;
+}
+
+/* port: the water's refraction with the ray-traced lighting. Halo draws
+what is under the water as it is, straight through the surface, and
+multiplies it by the base map (base_map_color_modulates_background); the
+ripples bend only the reflection. Light that crosses the surface is bent
+too, by Snell's law at the rippled normal. So, before the water's own
+passes, one pass of its reflection pass's stages (the ripples' bump map in
+texture 0, its DOT_REFLECT_SPECULAR lookup of the reflection's cube map in
+texture 3: the very normal and eye vector the reflection is looked up by),
+tagged HALO_RT_REFLECTION_REFRACTION: the backend copies the screen and
+the depth just before it, and the pass writes at each pixel the screen as
+it was where the eye's ray, refracted into the water there, meets what is
+under it (port/linux/src/xgpu_spirv.c's water_refraction). The base map's
+multiply and the reflection then run over that unchanged, as Halo draws
+them. The pass blends to nothing (none of its colour, all of the screen's)
+as sent, so a backend that does not take the tag (the pass off as a record
+plays) leaves the screen as it was. No depth written: the water's own
+passes write it */
+static void rasterizer_water_refraction(
+	struct transparent_geometry_group const *group,
+	short vertex_type,
+	short permutation_index)
+{
+	struct shader_transparent_water_definition *water = SHADER_GET_TRANSPARENT_WATER(group->shader);
+	union
+	{
+		real value;
+		unsigned long bits;
+	} mipmap_lod_bias;
+	real vertex_constants[3][4] =
+	{
+		{
+			water->ripple_scale,
+			water->ripple_scale,
+			(real)cos(water->ripple_animation_angle) *
+				water->ripple_animation_velocity * global_frame_parameters.game_time_sec,
+			(real)sin(water->ripple_animation_angle) *
+				water->ripple_animation_velocity * global_frame_parameters.game_time_sec
+		},
+		{ 0.0f, 0.0f, 0.0f, 0.0f },
+		{ 0.0f, 0.0f, 0.0f, 0.0f }
+	};
+	int stage;
+
+	/* the reflection pass's textures: the ripples' bump map and the cube map
+	(whose lookup carries the tag: d3d8_device.c's rt_reflection_modes) */
+	rasterizer_set_target_as_texture(
+		0,
+		_rasterizer_target_water_bumpmap,
+		MIN(water->ripple_mipmap_levels, NUMBER_OF_WATER_RIPPLES));
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
+	rasterizer_set_texture(
+		3,
+		2,
+		0,
+		water->reflection_map.index,
+		group->shader_permutation_index);
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 3, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 3, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 3, D3DTSS_ADDRESSW, D3DTADDRESS_CLAMP);
+	for (stage = 0; stage < 4; stage += 3)
+	{
+		IDirect3DDevice8_SetTextureStageState(global_d3d_device, stage, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+		IDirect3DDevice8_SetTextureStageState(global_d3d_device, stage, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+		IDirect3DDevice8_SetTextureStageState(global_d3d_device, stage, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+	}
+	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_CULLMODE, D3DCULL_NONE);
+	SetRenderStateSmart(
+		D3DRS_COLORWRITEENABLE,
+		D3DCOLORWRITEENABLE_RED |
+		D3DCOLORWRITEENABLE_GREEN |
+		D3DCOLORWRITEENABLE_BLUE);
+	SetRenderStateSmart(D3DRS_ALPHABLENDENABLE, TRUE);
+	SetRenderStateSmart(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+	SetRenderStateSmart(D3DRS_DESTBLEND, D3DBLEND_ONE);
+	SetRenderStateSmart(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	SetRenderStateSmart(D3DRS_ALPHATESTENABLE, FALSE);
+	SetRenderStateSmart(D3DRS_ZENABLE, TRUE);
+	SetRenderStateSmart(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	SetRenderStateSmart(D3DRS_ZWRITEENABLE, FALSE);
+	rasterizer_set_vertex_shader_permutation(
+		_vertex_shader_transparent_water_reflection,
+		vertex_type,
+		permutation_index);
+	IDirect3DDevice8_SetVertexShaderConstant(global_d3d_device, -84, vertex_constants, 3);
+
+	/* the reflection pass's stages (its texture modes and dot mapping), one
+	combiner, no colour of its own: the backend writes the bent screen */
+	csmemset(&pixel_shader, 0, sizeof(pixel_shader));
+	pixel_shader.texture_modes = 0x64621;
+	pixel_shader.dot_mapping = 0x111;
+	pixel_shader.combiner_count = 1;
+	rasterizer_set_pixel_shader(&pixel_shader);
+
+	/* (the ripples' mip bias as the reflection's, so that its normal is the
+	reflection's) */
+	mipmap_lod_bias.value = -water->ripple_mipmap_lod_bias;
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_MIPMAPLODBIAS, mipmap_lod_bias.bits);
+	halo_rt_reflection(HALO_RT_REFLECTION_REFRACTION);
+	rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+	halo_rt_reflection(HALO_RT_REFLECTION_NONE);
+	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_MIPMAPLODBIAS, 0);
 
 	return;
 }

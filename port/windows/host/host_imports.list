@@ -5,3 +5,4 @@
 # --host-abi sysv, the host's thunks.
 host_windows_hardware_id
 host_windows_sleep_until
+host_windows_steam_roots

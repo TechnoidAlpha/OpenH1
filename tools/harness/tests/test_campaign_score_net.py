@@ -1,6 +1,6 @@
 """Campaign scoring's network message (network_campaign_score.c, _distributed_message_campaign_score): a message
 packed and read back whole, its bytes as the wire has them (a format older builds must keep reading), the largest
-message, counts kept to a word, the assassination's and driver assist's kinds, and what a client refuses (another format, a wrong size, too many records, a player or
+message, counts kept to a word, the assassination's, driver assist's and teabag's kinds, and what a client refuses (another format, a wrong size, too many records, a player or
 an event kind out of range)."""
 import re
 import sys

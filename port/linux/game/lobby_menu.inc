@@ -1945,6 +1945,30 @@ static boolean menu_host_scoring_toggle(void)
 	return TRUE;
 }
 
+/* the author of the next game's MCC map from the Steam Workshop, once Steam
+has said (workshop_authors.c; Steam's name, checked UTF-8 without control
+characters, as a binding's value): the item the host's game names in the map
+name's tail (mcc_workshop.h), which a joiner still downloading the map has
+too, else this machine's copy's (mcc_maps.c). Nonzero if it has one */
+static int lobby_author(char const map_name[128], char *value, unsigned long size)
+{
+	struct mcc_workshop_item item;
+	char const *item_id = item.id;
+
+	value[0] = 0;
+	if (!mcc_level_name(map_name))
+		return 0;
+	if (!mcc_workshop_wire_unpack(map_name, &item))
+	{
+		short index = mcc_maps_find(map_name);
+
+		if (index == NONE)
+			return 0;
+		item_id = mcc_maps_item_id(index);
+	}
+	return workshop_authors_get(item_id, value, (int)MIN(size, 0x7FFFUL));
+}
+
 /* text (UTF-16) as a binding's value, UTF-8: nonzero if it has any */
 static int lobby_screen_words(wchar_t const *text, char *value, unsigned long size)
 {
@@ -2048,6 +2072,8 @@ int pc_menu_lobby_value(char const *name, char *value, unsigned long size)
 		lobby_lineup(model, !strcmp(name, "lobby.lineup.names"), value, size);
 		return value[0] != 0;
 	}
+	else if (!strcmp(name, "lobby.author"))
+		return model->game && lobby_author(model->game->map.name, value, size);
 	else if (!strcmp(name, "lobby.gametype"))
 		return lobby_screen_words(model->gametype, value, size);
 	else if (!strcmp(name, "lobby.map"))

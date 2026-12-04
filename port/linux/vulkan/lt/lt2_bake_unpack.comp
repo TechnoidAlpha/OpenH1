@@ -1,0 +1,53 @@
+// LT2_BAKE_UNPACK.COMP
+//
+// lt2, lane C: a bake read from its disk cache (xgpu_vulkan_lt2_bake.c uploads the file's packed texels into the
+// RGBA32_UINT image in LT2_IMAGE_OWN_STILL, lt/lt2_bake_pack.comp's layout: texel t at 2t and 2t + 1 in rows of
+// own.work.w) made the bake's texels again (lt/lt2_still.glsl's layout), their counts 1: 0 the lamps and a count of 1,
+// 1 their direction and the back share, 2 the suns' visibilities, 3 the gather and a count of 1, 4 its moment, 5 the
+// gather again (xgpu_vulkan_lt2_bake.c freezes the whole light from them next). A half that is not finite reads 0.
+// own.work: x the first texel, y the texels, z 0, w the image's width.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+vec2 lt2_bake_unhalf2(uint word)
+{
+    vec2 v = unpackHalf2x16(word);
+    return vec2(isnan(v.x) || isinf(v.x) ? 0.0 : v.x, isnan(v.y) || isinf(v.y) ? 0.0 : v.y);
+}
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, 0u, t))
+        return;
+    uint width = max(own.work.w, 2u), at = 2u * t;
+    uvec4 a = lt2_fetch_uint(LT2_IMAGE_OWN_STILL, ivec2(int(at % width), int(at / width)));
+    uvec4 b = lt2_fetch_uint(LT2_IMAGE_OWN_STILL, ivec2(int((at + 1u) % width), int((at + 1u) / width)));
+    // (the halves in lt/lt2_bake_pack.comp's order: the lamps' rgb and the back share, the direction, the gather, its
+    // moment)
+    float h[14];
+    for (int k = 0; k < 4; k++)
+    {
+        vec2 v = lt2_bake_unhalf2(a[k]);
+        h[2 * k] = v.x;
+        h[2 * k + 1] = v.y;
+    }
+    for (int k = 0; k < 3; k++)
+    {
+        vec2 v = lt2_bake_unhalf2(b[k]);
+        h[8 + 2 * k] = v.x;
+        h[8 + 2 * k + 1] = v.y;
+    }
+    lt2_bake_put(t, 0u, vec4(h[0], h[1], h[2], 1.0));
+    lt2_bake_put(t, 1u, vec4(h[4], h[5], h[6], h[3]));
+    lt2_bake_put(t, 2u, unpackUnorm4x8(b.w));
+    lt2_bake_put(t, 3u, vec4(h[7], h[8], h[9], 1.0));
+    lt2_bake_put(t, 4u, vec4(h[10], h[11], h[12], 0.0));
+    lt2_bake_put(t, 5u, vec4(h[7], h[8], h[9], 1.0));
+}

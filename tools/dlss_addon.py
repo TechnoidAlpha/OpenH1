@@ -4,6 +4,7 @@ game, apart from the game's own package, which holds none of NVIDIA's files.
     python3 tools/dlss_addon.py pack --platform linux-x86_64 --module build/linux_x86_64/libopenh1_dlss.so \\
         --runtime build/linux_x86_64/libnvidia-ngx-dlss.so.310.9.16 \\
         --runtime build/linux_x86_64/libnvidia-ngx-dlssd.so.310.9.16 \\
+        --runtime build/linux_x86_64/libnvidia-ngx-dlssg.so.310.9.16 \\
         --license build/linux_x86_64/NVIDIA-DLSS-LICENSE.txt --out build/dlss-addon
     python3 tools/dlss_addon.py pin --tag build-1400 build/dlss-addon/openh1-dlss-*.json
     python3 tools/dlss_addon.py check-package dist/halo-linux-x86_64-release
@@ -12,7 +13,8 @@ pack writes, into --out, for one platform (linux-x86_64, windows-x64):
 
 - openh1-dlss-<platform>-<version>.zip: the module (libopenh1_dlss.so, openh1_dlss.dll: port/linux/vulkan/dlss/
   openh1_dlss.c, MIT licensed, its license OPENH1-DLSS-LICENSE.txt), NVIDIA's DLSS runtimes (Super Resolution's,
-  the first --runtime, which the game requires; Ray Reconstruction's, libnvidia-ngx-dlssd / nvngx_dlssd, optional)
+  the first --runtime, which the game requires; Ray Reconstruction's, libnvidia-ngx-dlssd / nvngx_dlssd, and Frame
+  Generation's, libnvidia-ngx-dlssg / nvngx_dlssg, optional, each known by its name)
   and NVIDIA's license (NVIDIA-DLSS-LICENSE.txt), each stored at the archive's top, its date fixed, in name order: the same inputs make
   the same bytes;
 - openh1-dlss-<platform>-<version>.json: its manifest (the version, platform, file, size and SHA-256, and each
@@ -46,8 +48,10 @@ REPOSITORY = "OpenH1/goath1"
 URL = "https://github.com/{repository}/releases/download/{tag}/{file}"
 PLATFORMS = {
     "linux-x86_64": {"module": "libopenh1_dlss.so", "runtime": "libnvidia-ngx-dlss.so.",
-                     "rr_runtime": "libnvidia-ngx-dlssd.so.", "macro": "LINUX_X86_64"},
+                     "rr_runtime": "libnvidia-ngx-dlssd.so.", "fg_runtime": "libnvidia-ngx-dlssg.so.",
+                     "macro": "LINUX_X86_64"},
     "windows-x64": {"module": "openh1_dlss.dll", "runtime": "nvngx_dlss.dll", "rr_runtime": "nvngx_dlssd.dll",
+                    "fg_runtime": "nvngx_dlssg.dll",
                     "macro": "WINDOWS_X64"},
 }
 NVIDIA_LICENSE = "NVIDIA-DLSS-LICENSE.txt"
@@ -129,22 +133,27 @@ def write_archive(output: Path, files: Dict[str, bytes]) -> None:
 
 
 def pack(platform: str, module: Path, runtime: Path, license_path: Path, out: Path,
-         addon_version: str = "", rr_runtime: Optional[Path] = None) -> Path:
-    """the add-on's archive, manifest and license in out (with Ray Reconstruction's runtime too, if given); the
-    manifest's path"""
+         addon_version: str = "", rr_runtime: Optional[Path] = None, fg_runtime: Optional[Path] = None) -> Path:
+    """the add-on's archive, manifest and license in out (with Ray Reconstruction's and Frame Generation's
+    runtimes too, if given); the manifest's path"""
     names = PLATFORMS[platform]
     if module.name != names["module"]:
         raise ValueError(f"{platform}'s module is {names['module']}, not {module.name}")
-    if not runtime.name.startswith(names["runtime"]) or runtime.name.startswith(names["rr_runtime"]):
+    if not runtime.name.startswith(names["runtime"]) or runtime.name.startswith(names["rr_runtime"]) or \
+            runtime.name.startswith(names["fg_runtime"]):
         raise ValueError(f"{platform}'s DLSS runtime is {names['runtime']}..., not {runtime.name}")
     if rr_runtime and not rr_runtime.name.startswith(names["rr_runtime"]):
         raise ValueError(f"{platform}'s Ray Reconstruction runtime is {names['rr_runtime']}..., not {rr_runtime.name}")
+    if fg_runtime and not fg_runtime.name.startswith(names["fg_runtime"]):
+        raise ValueError(f"{platform}'s Frame Generation runtime is {names['fg_runtime']}..., not {fg_runtime.name}")
     addon_version = addon_version or version()
     license_text = license_path.read_bytes()
     files = {module.name: module.read_bytes(), runtime.name: runtime.read_bytes(), NVIDIA_LICENSE: license_text,
              MODULE_LICENSE: MODULE_LICENSE_TEXT.encode()}
     if rr_runtime:
         files[rr_runtime.name] = rr_runtime.read_bytes()
+    if fg_runtime:
+        files[fg_runtime.name] = fg_runtime.read_bytes()
     out.mkdir(parents=True, exist_ok=True)
     archive = out / archive_name(platform, addon_version)
     temporary = archive.with_name(archive.name + ".tmp")
@@ -156,6 +165,7 @@ def pack(platform: str, module: Path, runtime: Path, license_path: Path, out: Pa
         "name": "openh1-dlss", "version": addon_version, "platform": platform, "file": archive.name,
         "size": len(data), "sha256": sha256(data), "module": module.name, "runtime": runtime.name,
         "rr_runtime": rr_runtime.name if rr_runtime else "",
+        "fg_runtime": fg_runtime.name if fg_runtime else "",
         "license": {"file": license_name(addon_version), "size": len(license_text), "sha256": sha256(license_text)},
         "files": [{"name": name, "size": len(files[name]), "sha256": sha256(files[name])} for name in sorted(files)],
     }
@@ -250,7 +260,8 @@ def main() -> int:
     pack_command.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
     pack_command.add_argument("--module", type=Path, required=True)
     pack_command.add_argument("--runtime", type=Path, action="append", required=True,
-                              help="Super Resolution's runtime, then (optional) Ray Reconstruction's")
+                              help="Super Resolution's runtime, then (optional) Ray Reconstruction's and "
+                                   "Frame Generation's (each known by its name)")
     pack_command.add_argument("--license", type=Path, required=True)
     pack_command.add_argument("--out", type=Path, required=True)
     pack_command.add_argument("--stamp", type=Path, help="a file written once it is done (ninja's output)")
@@ -266,10 +277,15 @@ def main() -> int:
     commands.add_parser("version", help="the add-on's version")
     args = parser.parse_args()
     if args.command == "pack":
-        if len(args.runtime) > 2:
-            parser.error("--runtime: Super Resolution's and Ray Reconstruction's, at most")
+        names = PLATFORMS[args.platform]
+        rr_runtimes = [path for path in args.runtime[1:] if path.name.startswith(names["rr_runtime"])]
+        fg_runtimes = [path for path in args.runtime[1:] if path.name.startswith(names["fg_runtime"])]
+        if len(args.runtime) > 3 or len(rr_runtimes) > 1 or len(fg_runtimes) > 1 or \
+                len(rr_runtimes) + len(fg_runtimes) != len(args.runtime) - 1:
+            parser.error("--runtime: Super Resolution's, then Ray Reconstruction's and Frame Generation's, at most")
         manifest = pack(args.platform, args.module, args.runtime[0], args.license, args.out,
-                        rr_runtime=args.runtime[1] if len(args.runtime) > 1 else None)
+                        rr_runtime=rr_runtimes[0] if rr_runtimes else None,
+                        fg_runtime=fg_runtimes[0] if fg_runtimes else None)
         if args.stamp:
             args.stamp.write_text(f"{manifest.name}\n", encoding="utf-8")
     elif args.command == "verify":

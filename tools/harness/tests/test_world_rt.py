@@ -3,7 +3,8 @@ docs/world-ao.md "Hardware ray queries"): a mesh's triangles turned to face out,
 and owners; a fake world's frames: the meshes made once a map as they are first needed, the instances on the objects'
 nodes, the static scenery as the structure is, everything let go of at the map's end; debug.rt_render_geometry's render mesh
 in the collision mesh's place from the frame after (its opaque triangles, then its alpha-tested ones, with their
-materials and textures' slots), the collision mesh let go of then; each BSP's meshes kept by index."""
+materials and textures' slots), the collision mesh let go of then; each BSP's meshes kept by index; the material
+pass's evaluations (and their textures' slots) in the stream before the draws naming them, from the first frame."""
 import sys
 from pathlib import Path
 
@@ -12,9 +13,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation"]
+CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order"]
 GAME = "port/linux/game/world_rt.c"
 CONTROLS = [
+    # a material a draw makes sent with the next frame's, after the draw naming it (a stream's first frame composed
+    # with surfaces the renderer has no material for)
+    ("\tif (material)\n\t\tworld_rt_material_evals_send();\n", "", "order"),
+    # ... or its textures' slots after it
+    ("\tworld_rt_textures_frame();\n\thalo_world_rt_material_evals(", "\thalo_world_rt_material_evals(", "order"),
     # every node's collision mesh its first permutation's, whatever the object has (a dead Jackal's shield, #1311)
     ("\t\t\tint permutation = node_index < permutation_count ? world_rt.permutations[node_index] : 0;\n",
      "\t\t\tint permutation = 0;\n", "permutation"),
@@ -25,13 +31,14 @@ CONTROLS = [
     # the box's centre left at the node's origin
     ("\t\t\tposition += frame->axes[column][row] * sphere[column];\n", "", "arithmetic"),
     # the static scenery the field and its pages hold traced as an object (its occlusion twice)
-    ("unsigned long owner = structure ? 0 : world_rt_owner(object->id);",
-     "unsigned long owner = world_rt_owner(object->id);", "frame"),
+    ("unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);",
+     "unsigned long owner = world_rt_owner(object->held ? object->holder : object->id);", "frame"),
     # ... or left out (rays through the trees and rocks)
-    ("\t\tdefinition = world_rt_definition(object->definition);\n",
-     "\t\tif (object->baked)\n\t\t\tcontinue;\n\t\tdefinition = world_rt_definition(object->definition);\n", "frame"),
+    ("\t\t\tdefinition = world_rt_definition(object->definition, code);\n",
+     "\t\t\tif (object->baked)\n\t\t\t\tcontinue;\n\t\t\tdefinition = world_rt_definition(object->definition, code);\n",
+     "frame"),
     # a definition's meshes made again each time it is drawn
-    ("\t\tif (entry->definition == definition)\n\t\t\treturn entry;\n", "", "frame"),
+    ("\t\tif (entry->definition == definition && entry->detail == detail)\n\t\t\treturn entry;\n", "", "frame"),
     # the structure's mesh not made again for another BSP
     ("\tif (bsp_index == world_rt.bsp_index)\n\t{", "\tif (world_rt.structure)\n\t{", "frame"),
     # a box for anything with no collision geometry (an emitter's, the sky's ring's sphere)
@@ -43,9 +50,10 @@ CONTROLS = [
     # debug.rt_render_geometry's render mesh made with the switch off
     ("\tif (world_rt.render_geometry)\n\t{\n\t\tif (world_rt.bsps[bsp_index].render)",
      "\tif (1)\n\t{\n\t\tif (world_rt.bsps[bsp_index].render)", "frame"),
-    # ... or in the same frame as the collision mesh (a load waits for it)
-    ("\tworld_rt.collision_count = count;\n",
-     "\tworld_rt.collision_count = count;\n\tif (world_rt.render_due)\n\t\tworld_rt_structure_render();\n", "render"),
+    # ... or not at the map's load (its first frame), the collision mesh made first
+    ("\t\tworld_rt_structure_render();\n\t\tif (world_rt.structure)\n\t\t\treturn;\n", "", "render"),
+    # ... or its collision mesh made beside it
+    ("\t\tif (world_rt.structure)\n\t\t\treturn;\n", "", "render"),
     # ... or its materials carried again by another BSP's mesh (the renderer has them)
     ("\t\tif (!memcmp(&world_rt.materials[index], &key, sizeof(key)))", "\t\tif (0)", "render"),
     # ... or its textures sent every frame, or not again as one loads
@@ -60,20 +68,22 @@ CONTROLS = [
     # its collision meshes made beside them
     ("\tif (!any)\n\t\ttriangles = world_rt_collision_meshes(",
      "\tif (1)\n\t\ttriangles += world_rt_collision_meshes(", "model"),
-    # a skinned model split by node (its joints torn), or its pose without its nodes' default inverses, or not
-    # into its first node's space, or its instance not naming its pose (the backend refits nothing)
+    # a skinned model split by node (its joints torn), or its mesh without its nodes' default inverses, or its pose
+    # not its nodes' own frames, or its instance not naming its pose (the backend refits nothing), or a still pose
+    # handed again
     ("\tif (world_rt_blended(mesh.vertices, mesh.vertex_count))", "\tif (0)", "skin"),
-    ("\t\tworld_rt_compose(node, definition->inverses[node_index], node);\n", "", "skin"),
-    ("\t\tworld_rt_compose(inverse, node, pose->transforms[node_index]);",
-     "\t\tmemcpy(pose->transforms[node_index], node, sizeof(node));", "skin"),
-    ("\t\t\tinstance->pad = (unsigned int)++pose_count;\n\t\t\t/* (its lamps",
-     "\t\t\t++pose_count;\n\t\t\t/* (its lamps", "skin"),
+    ("\tmemcpy(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8 + 4, inverses,",
+     "\tmemset(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8 + 4, 0,", "skin"),
+    ("\t\tworld_rt_transform(&world_rt.frames[node_index], pose->transforms[node_index]);",
+     "\t\tworld_rt_transform(&world_rt.frames[0], pose->transforms[node_index]);", "skin"),
+    ("\t\t\tinstance->pad = (unsigned int)object->id;\n", "", "skin"),
+    ("\t\t\tcontinue;\n\t\tmemcpy(&world_rt.pose_changes[changes]", "\t\t\t;\n\t\tmemcpy(&world_rt.pose_changes[changes]",
+     "skin"),
+    # the whole list handed again where nothing changed but a move, or a move left out
+    ("\t\twhole = now->mesh != was->mesh", "\t\twhole = 1 || now->mesh != was->mesh", "frame"),
+    ("\t\t\tworld_rt.moves[moves].index = (unsigned int)index;\n", "\t\t\tworld_rt.moves[moves].index = 0;\n", "frame"),
     # the octahedral map's lower half not folded
     ("\tif (vector[2] < 0.0f)\n", "\tif (0)\n", "arithmetic"),
-    # ... or not made again for another BSP
-    ("\t\tworld_rt.render_due = 1;", "\t\tworld_rt.render_due = world_rt.next_mesh <= 2;", "render"),
-    # ... or its collision mesh kept beside it
-    ("\t\thalo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);", "", "render"),
     # a BSP switched back to made again (a10's start: 0, 7, 0)
     ("\tif (world_rt.bsps[bsp_index].collision)\n\t{", "\tif (0)\n\t{", "frame"),
     ("\t\tif (world_rt.bsps[bsp_index].render)\n", "\t\tif (0)\n", "render"),

@@ -44,7 +44,8 @@ CONTROLS = [
     ("\t\tif (mode & WORLD_AO_RAYS)\n\t\t{\n\t\t\tworld_ao_scene_release();",
      "\t\tif (mode & WORLD_AO_RAYS)\n\t\t{\n\t\t\tworld_ao_scene_update(camera_position, world_ao.cascades);", "rays"),
     # an object's own instances not left out of its rays
-    ("\t\t\trays_owner = world_rt_owner(object_index);", "\t\t\trays_owner = 0;", "rays"),
+    ("\t\t\trays_owner = world_rt_owner(world_proxies_source_rays_object(object_index));", "\t\t\trays_owner = 0;",
+     "rays"),
     # the scene kept past the map's end
     ("\tworld_rt_map_unloaded();\n\tworld_ao_scene_release();", "\tworld_ao_scene_release();", "rays"),
     # a window given while a map's pipelines are prepared (the world's then made in the load)

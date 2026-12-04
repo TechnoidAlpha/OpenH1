@@ -119,6 +119,7 @@ symbols in this file:
 #include "contact_shadows.h" /* port: port/linux/game/contact_shadows.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
+#include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
 
 /* ---------- constants */
 
@@ -630,6 +631,16 @@ static void find_rendered_objects(
 		object_unmarked_function,
 		object_mark_function);
 
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: the dead bodies' ragdolls, found in the clusters they lie in,
+	wherever the game has their bodies (port/linux/game/ragdolls.c) */
+	render_object_globals.rendered_object_count += ragdolls_find_rendered(
+		&render_object_globals.rendered_object_indices[render_object_globals.rendered_object_count],
+		MAXIMUM_RENDERED_OBJECTS - render_object_globals.rendered_object_count,
+		object_unmarked_function,
+		object_mark_function);
+#endif
+
 	object_marker_end();
 
 	/* port: not the menus' Spartans, which are drawn in a view of their own
@@ -691,6 +702,15 @@ static real object_get_level_of_detail_pixels(
 		return panini_scale != 1.0f ? pixels * panini_scale : pixels;
 	}
 #endif
+}
+
+/* port: an object's size on the screen as its level of detail is chosen
+(the ray-traced scene's models at the level drawn: port/linux/game/
+world_rt_game.c) */
+real render_objects_port_level_of_detail_pixels(
+	long object_index)
+{
+	return object_get_level_of_detail_pixels(object_index);
 }
 
 static void render_object_list(

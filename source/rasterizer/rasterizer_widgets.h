@@ -99,6 +99,13 @@ long _rasterizer_widget_submit_occlusion_test(
 	long index);
 long _rasterizer_widget_get_occlusion_test_result(
 	long index);
+/* port: whether the occlusion tests submitted now are counted by rays from
+the eye through the ray-traced scene (each of the test's pixels a ray to
+its point at the tested depth: it sees through what the scene leaves out,
+glass) in place of their draws' depth test: the lens flares' with the
+ray-traced lighting on, not the first-person weapon's (drawn in a view of
+its own, not in the scene) (rasterizer_lights.c, rasterizer_xbox_widgets.c) */
+extern boolean rasterizer_widget_port_occlusion_rays;
 /* port: a slot's latest count, and in test the number of the test it is of
 (d3d8_visibility_test_number's; 0: none yet): the count is of that test or
 a later one of the slot (rasterizer_xbox_widgets.c) */

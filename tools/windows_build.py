@@ -49,12 +49,14 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .android_build import TOML_DIR, fetch_third_party, generate_guest_image
-from .build_common import (MINIUPNPC_DIR, OPTIMISATION, OWN_CODE_ERRORS, REPLAY_DIR, compile_launcher, lto_flags,
+from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES, JOLT_IMPORTS, JOLT_PROTOTYPES,
+                           jolt_object_name, jolt_sources, MINIUPNPC_DIR, OPTIMISATION, OWN_CODE_ERRORS, REPLAY_DIR, compile_launcher, lto_flags,
                            configuration_defines, miniupnpc_sources, replay_build_label, updater_defines)
 from .guest_arch import X32
 from .guest_toolchain import LLVM_VERSION, GuestToolchain, guest_toolchain
 from .ninja_syntax import Writer
 from .vulkan_build import (VULKAN_DIR, dlss_addon, dlss_module_windows, fetch_dlss_sdk, fetch_vulkan_headers,
+                           fetch_fsr4_dlls, fsr4_stage,
                            host_vulkan_renderer)
 from .windows_cross_build import cross_toolchain_prefix
 
@@ -94,7 +96,8 @@ SHARED_HOST_SOURCES = ["host_audio_route.c", "host_common.c", "host_https.c", "h
                        "host_watch_hash.c"]
 # the posix.h and update.h functions the guest's platform layer calls, on
 # Windows (port/windows/src)
-WIN32_HOST_SOURCES = ["win32_files.c", "win32_net.c", "win32_p2p.c", "win32_update.c", "win32_upnp.c"]
+WIN32_HOST_SOURCES = ["win32_files.c", "win32_net.c", "win32_p2p.c", "win32_steam_workshop.c", "win32_update.c",
+                      "win32_upnp.c"]
 # the host's libraries (with SDL3.lib and delayimp.lib, for the delay-loaded
 # SDL3.dll): Winsock and its helpers, the random number generator, timers,
 # WaitOnAddress (synchronization), the window's and registry's functions,
@@ -210,12 +213,14 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
     guest = generate_guest_image(
         n, sln, config, arch=X32, prefix="windows", label="WINDOWS", build=BUILD, third_party=THIRD_PARTY,
         guest_cc=toolchain.cc, ar=toolchain.ar, ld=toolchain.ld,
-        objdump=toolchain.objdump, builtins_cc="", environment="gnu", platform_defines=WINDOWS_GUEST_DEFINES,
+        objdump=toolchain.objdump, builtins_cc="", environment="gnu",
+        # (the ragdolls, whose physics the host runs: build_common.JOLT_DIR)
+        platform_defines=[*WINDOWS_GUEST_DEFINES, *JOLT_GUEST_DEFINES],
         extra_runtime=[LINUX_HOST_DIR / "guest_desktop.c", VULKAN_DIR / "guest_vulkan.c", PORT_DIR / "guest_windows.c"],
         extra_imports=[LINUX_HOST_DIR / "host_imports.list", VULKAN_DIR / "host_imports.list",
-                       PORT_DIR / "host_imports.list"],
+                       PORT_DIR / "host_imports.list", JOLT_IMPORTS],
         extra_prototypes=[LINUX_HOST_DIR / "guest_desktop.c", VULKAN_DIR / "guest_vulkan.c",
-                          PORT_DIR / "guest_windows.c"],
+                          PORT_DIR / "guest_windows.c", JOLT_PROTOTYPES],
         updater_cflags=updater_defines(getattr(sln, "port_release", False)),
         host_abi="sysv")
     n.build(outputs="windows_guest", rule="phony", inputs=[guest["image"], guest["checked"]])
@@ -313,6 +318,17 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
     for name in SHARED_HOST_SOURCES:
         add(ANDROID_DIR / "host" / name, host_cflags)
     add(LINUX_HOST_DIR / "host_desktop.c", host_cflags)
+    # the ragdolls' physics: Jolt and its C face (build_common.JOLT_DIR), C++
+    # with the C runtime's own C++ library, without exceptions
+    for source in JOLT_HOST_SOURCES:
+        add(source, host_cflags)
+    jolt_cflags = " ".join(["-x c++", *(flag for flag in base_cflags if flag not in ("-std=gnu11", "-Wall")),
+                            "-D_HAS_EXCEPTIONS=0",
+                            # (the runner's Visual Studio's C++ library may be newer than its clang: it asks for
+                            # the clang it was made with, STL1000, unless told this mismatch is meant)
+                            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", *JOLT_CXX_FLAGS])
+    for source in jolt_sources():
+        add(source, jolt_cflags, name=f"jolt/{jolt_object_name(source)}")
     add(TOML_DIR / "tomlc17.c", " ".join([*base_cflags, "-w"]))
     for name in WIN32_HOST_SOURCES:
         cflags = win32_cflags
@@ -399,8 +415,15 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
             dlss_addon(n, "windows", "windows-x64", dlss_outputs, Path("build") / "dlss-addon")
         except (RuntimeError, OSError) as error:
             print(f"Windows build: no DLSS module, cannot fetch NVIDIA's DLSS SDK ({error})", file=sys.stderr)
+    # AMD's FSR 4 DLLs and their licence in fsr4\ beside the game (xgpu_vulkan_fsr4.c's folder)
+    fsr4_outputs: List[Path] = []
+    try:
+        fetch_fsr4_dlls(THIRD_PARTY / "fsr4")
+        fsr4_outputs = fsr4_stage(n, "windows_copy", BUILD, THIRD_PARTY / "fsr4")
+    except (RuntimeError, OSError) as error:
+        print(f"Windows build: no FSR 4, cannot fetch AMD's DLLs ({error})", file=sys.stderr)
     n.build(outputs="windows", rule="phony",
-            inputs=[output, sdl_dll, brokers, masters, relays, records, assets, *dlss_outputs])
+            inputs=[output, sdl_dll, brokers, masters, relays, records, assets, *dlss_outputs, *fsr4_outputs])
 
     # the command stream's replay: the renderer and the render stream of the
     # host, with the POSIX functions they use, offscreen
@@ -422,5 +445,7 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
     replay = BUILD / "halo_replay.exe"
     n.build(outputs=replay, rule="windows_link", inputs=replay_objects,
             variables={"ldflags": " ".join(replay_ldflags), "libs": libs})
-    n.build(outputs="windows_replay", rule="phony", inputs=[replay, sdl_dll])
+    # (the DLSS module beside the replay too, where the build has it: a recording made with Ray Reconstruction
+    # draws with it)
+    n.build(outputs="windows_replay", rule="phony", inputs=[replay, sdl_dll, *dlss_outputs])
     n.newline()

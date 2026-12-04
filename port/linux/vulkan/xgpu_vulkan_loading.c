@@ -55,6 +55,9 @@ uint64_t xgpu_vulkan_loading(void *context, const struct loading_presentation_fr
 	uint64_t period = host_vulkan_display_period();
 
 	(void)context;
+	/* (the ray-traced scene made whole while the screen is up, the game's
+	first picture's meshes and maps given) */
+	xgpu_vulkan_rt_loading(frame->active, frame->ready);
 	if (frame->ready)
 		return period;
 	if (!frame->active)

@@ -2856,6 +2856,8 @@ symbols in this file:
 #include "mcc_script_parameters.h" /* port: port/linux/game/mcc_script_parameters.h */
 #include "mcc_syntax.h" /* port: port/linux/game/mcc_syntax.h */
 #include "mcc_scripts.h" /* port: port/linux/game/mcc_scripts.c */
+#include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
+#include "ally_weapon_swap.h" /* port: port/linux/game/ally_weapon_swap.c */
 
 /* ---------- constants */
 
@@ -15844,6 +15846,25 @@ static boolean hs_compile_and_evaluate_command(
 	(players.c; a client is told it is the host's) */
 	if (hs_host_player_command(expression, "bringto"))
 		return players_coop_bring_to_host();
+	/* port: a test of the weapon swap with an ally: the first player stood
+	beside the nearest armed one (port/linux/game/ally_weapon_swap.c) */
+	{
+		char const *text = hs_host_player_command(expression, "ally_swap_test");
+
+		if (text)
+			return ally_weapon_swap_test(text);
+	}
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: the ragdolls' commands ("ragdolls stats", and with
+	debug.ragdolls the tests': port/linux/game/ragdolls.c), which are no
+	script's */
+	{
+		char const *text = hs_host_player_command(expression, "ragdolls");
+
+		if (text)
+			return ragdolls_command(text);
+	}
+#endif
 	/* port: the players' vote to kick a player ("votekick <player name>",
 	or the name's start: Tab completes it), on any machine of a network
 	game: the host counts (network_votekick.c) */

@@ -1,0 +1,72 @@
+// LT2_STILL.COMP
+//
+// lt2, lane C (xgpu_vulkan_lt2.h, docs/lt2.md): the still image (LT2_IMAGE_STILL) and the still direction
+// (LT2_IMAGE_STILL_DIRECTION): at each pixel whose vis is a triangle of the bake's structure, the bake's light there
+// (lt/lt2_still.glsl): its texels about the vis's barycentrics, at the triangle's interpolated normal (the one they
+// were lit for) and the pixel's shaded normal (the guides': the bump's tilt by the lamps' dominant direction and the
+// gather's first moment), E / pi, a 1; the still lamps' dominant direction (unit, toward the light) and their share
+// of the still light. While a whole bake is under way, once every texel has a sample, its means so far (lt2_still_shown:
+// the lamps' light at once, the bounces as its rounds add them). Elsewhere (an object, the sky, a triangle with no
+// texels, no bake to show) zeros: a 0. No rays: a few reads of the hit table and of nine texels' words a pixel.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    vec4 still = vec4(0.0), direction = vec4(0.0);
+    Lt2Vis vis = lt2_vis_read(pixel);
+    Lt2Still s;
+    if (vis.kind == LT2_VIS_KIND_STRUCTURE && lt2_still_shown(vis.mesh) &&
+        lt2_bake_read(vis.triangle, vis.bary.yz, false, s))
+    {
+        // (the triangle's interpolated normal and point, from the hit table: the structure's instance is at the
+        // world's own place, xgpu_vulkan_rt.c's rt_store_structure, so its normals and positions are the world's)
+        uint triangles = table.words[LT2_BAKE_HEADER + 2u], record = vis.mesh << 2;
+        uint corners = table.words[record], attributes = table.words[record + 1u];
+        uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+        vec3 n = vec3(0.0), point = vec3(0.0), at[3];
+        for (int c = 0; c < 3; c++)
+        {
+            uint v = table.words[corners + vis.triangle * 3u + uint(c)];
+            n += vis.bary[c] * lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+            at[c] = vec3(uintBitsToFloat(table.words[positions + 3u * v]),
+                uintBitsToFloat(table.words[positions + 3u * v + 1u]),
+                uintBitsToFloat(table.words[positions + 3u * v + 2u]));
+            point += vis.bary[c] * at[c];
+        }
+        // (the texels are of the triangle's front: a pixel of its back holds none. Its front is the side of its plane
+        // its interpolated normal is on, tested with the plane's normal, not the interpolated one: near a silhouette
+        // a smooth surface's interpolated normal turns away from the camera while the triangle still faces it, and
+        // tested so those pixels, a band along every edge-on silhouette, were left black (b30's rock faces))
+        vec3 face = cross(at[1] - at[0], at[2] - at[0]);
+        face = dot(face, n) < 0.0 ? -face : face;
+        if (dot(n, n) > 0.0 && dot(face, face) > 0.0 && dot(face, pass.camera[0].xyz - point) > 0.0)
+        {
+            n = normalize(n);
+            vec3 p, geometric, shaded = n;
+            uint owner;
+            if (lt2_surface(pixel, p, geometric, shaded, owner) && owner == 0u && dot(shaded, n) > 0.0)
+                shaded = normalize(shaded);
+            else
+                shaded = n;
+            // (a light that is not finite: none, a 0, the final pass's other light there, never a black pixel)
+            vec3 lamps, e;
+            if (lt2_still_shaded(s, n, shaded, e, lamps))
+            {
+                float total = dot(e, vec3(0.2126, 0.7152, 0.0722)), lit = dot(lamps, vec3(0.2126, 0.7152, 0.0722));
+                still = vec4(e, 1.0);
+                if (dot(s.direction, s.direction) > 0.0 && total > 0.0)
+                    direction = vec4(normalize(s.direction), clamp(lit / total, 0.0, 1.0));
+            }
+        }
+    }
+    imageStore(lt2_float_out[LT2_IMAGE_STILL], pixel, still);
+    imageStore(lt2_float_out[LT2_IMAGE_STILL_DIRECTION], pixel, direction);
+}

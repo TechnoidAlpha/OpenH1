@@ -92,6 +92,7 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "tag_files/tag_files.h"
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
 
 /* ---------- constants */
 
@@ -201,6 +202,17 @@ real const ground_error = 0.05f;
 static real const seconds_per_tick = 1.0f/TICKS_PER_SECOND;
 struct data_array *particle_systems;
 struct data_array *system_particles;
+
+/* port: the sprites' build flags: a state the classic look lights
+(alpha-blended, framebuffer blend function 0: system->lighting multiplies
+its colour) is lit by the light grid where it is drawn with the ray-traced
+lighting instead (render_sprite.h's _build_sprites_lit_bit; tagged whatever
+the setting, which the backend reads, so a map's preparation makes both) */
+unsigned long particle_system_sprites_lit(
+	struct shader_effect_definition const *shader)
+{
+	return shader && !shader->framebuffer_blend_function ? FLAG(_build_sprites_lit_bit) : 0;
+}
 
 /* ---------- public code */
 
@@ -428,7 +440,13 @@ long particle_system_new_unattached(
 		system->scale = scale;
 		SET_FLAG(system->flags, _particle_system_active_bit, TRUE);
 
-		light_particle(&system->position, &system->lighting, &diffuse, FALSE);
+		/* port: with the ray-traced lighting, no lightmap: its alpha-blended
+		sprites are lit by the light grid where they are drawn
+		(_build_sprites_lit_bit) */
+		if (lt_lights_pass_on())
+			system->lighting = *global_real_rgb_white;
+		else
+			light_particle(&system->position, &system->lighting, &diffuse, FALSE);
 
 		if (!particle_system_initialize(system_index))
 		{
@@ -1616,7 +1634,7 @@ static void particle_system_render(
 							2,
 							state_definition->bitmaps.index,
 							shader,
-							0);
+							particle_system_sprites_lit(shader));
 						if (type_definition->complex_sprite_render_mode ==
 							_particle_system_type_complex_sprite_render_mode_rotational)
 						{
@@ -1677,7 +1695,7 @@ static void particle_system_render(
 							2,
 							transition_state_definition->bitmaps.index,
 							transition_shader,
-							0);
+							particle_system_sprites_lit(transition_shader));
 						position_viewer_space.z += 0.001f;
 						if (type_definition->complex_sprite_render_mode ==
 							_particle_system_type_complex_sprite_render_mode_rotational)

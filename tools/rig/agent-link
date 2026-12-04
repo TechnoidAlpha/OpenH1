@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""agent-link: message the person playing GOAT H1 on a test machine, and read the answers (tools/rig/README.md).
+
+    agent-link [@host] say "text" [--choices yes,no] [--id ID] [--wait SECONDS]
+    agent-link [@host] watch [--from-start]       the outbox's lines as they come (answers, F8 reports)
+    agent-link [@host] where                      the games running with the link on, and which is used
+    agent-link [@host] set NAME=value -NAME ...   HALO_LT_* / HALO_LT2_* settings set or unset in the running game
+    agent-link [@host] ab --a "NAME=1 ..." --b "NAME=0 ..." [--c "..."] [--labels A,B,C] [--text "..."]
+                                                  an A/B: F5, F6, F7 each apply a set, the player flips between them
+    agent-link [@host] spv [--folder FOLDER]      the light passes' kernels compiled here (tools/vulkan_lt_shaders.py
+                                                  --spv) and copied into FOLDER on the host
+    agent-link [@host] reload [--folder FOLDER] [--built-in]
+                                                  the running game's kernels made again from FOLDER's .spv
+    options for each: --run LABEL (a goat-rig run's game), --data FOLDER (a data root or its agent/ folder);
+    FOLDER defaults to ~/Applications/OpenH1-Beta/lt-spv (the host's)
+
+A developer's tool: the game reads it only with debug.agent_link = true in its config.toml (or HALO_AGENT_LINK=1),
+and then through two files in its data root's agent/ folder (port/linux/src/agent_link.c): inbox.jsonl, a line
+appended for each message, and outbox.jsonl, a line for each answer and event. Nothing goes over a network but this
+script's ssh. @host is omarchy, 5900x or any ssh target (~/.config/goat-rig/hosts as goat-rig); with none, this
+machine. The game is found by the file each one with the link on writes, /tmp/openh1-agent-link-<user>/<pid>: the
+owner's install (~/Applications/OpenH1*) first, else the only one; --run or --data picks another. A message written
+before the game started is not shown (it reads only what comes after it starts).
+
+say prints the message's id; with --wait it waits for its answer and prints the outbox's line (exit 1 if none came).
+watch never ends (Claude Code's Monitor tool runs it). set, ab and reload go through the same inbox: the game sends
+each to its renderer, which applies it at a frame's end (port/linux/vulkan/xgpu_vulkan_dev.c); set and reload
+print the outbox's line saying the game took it (--wait SECONDS, 10 by default). The edit loop: change a kernel in
+port/linux/vulkan/lt, `spv`, then `reload`; the game's log says which kernels came from files and which failed (their
+built-in ones kept). What needs a restart: settings a lane reads once at the map's start (the bake's, the materials table's file).
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# (run on the machine with the game: the arguments baked in, as JSON, by main below)
+REMOTE = r'''
+import glob, json, os, random, sys, time
+
+def say_err(*words):
+    print("agent-link:", *words, file=sys.stderr, flush=True)
+
+def games():
+    """the games running with the link on: (pid, agent folder, what it is)"""
+    found = []
+    home = os.path.expanduser("~")
+    for beacon in glob.glob("/tmp/openh1-agent-link-*/*"):
+        pid = os.path.basename(beacon)
+        if not pid.isdigit() or not os.path.exists(f"/proc/{pid}"):
+            continue
+        try:
+            folder = open(beacon).read().strip()
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if exe.startswith(home + "/Applications/OpenH1"):
+            kind = "install " + exe[len(home) + 1:].split("/")[1]
+        elif "/goat-rig/runs/" in folder:
+            kind = "goat-rig run " + "/".join(folder.split("/goat-rig/runs/")[1].split("/")[:2])
+        else:
+            kind = "game " + exe
+        found.append((int(pid), folder, kind))
+    return found
+
+def pick(args):
+    if args.get("data"):
+        folder = args["data"].rstrip("/")
+        if os.path.isdir(folder + "/agent"):
+            folder += "/agent"
+        if not os.path.isdir(folder):
+            say_err(folder, "is not a folder")
+            sys.exit(2)
+        say_err("using", folder, "(as given)")
+        return folder
+    found = games()
+    if args.get("run"):
+        found = [entry for entry in found if f"/goat-rig/runs/{args['run']}/" in entry[1] + "/"]
+    installs = [entry for entry in found if entry[2].startswith("install ")]
+    chosen = installs[:1] if installs and not args.get("run") else found
+    if len(chosen) != 1:
+        say_err("no game with the agent link on" if not chosen else "several games: pick one with --run or --data")
+        for pid, folder, kind in found:
+            say_err(f"  pid {pid}: {kind}: {folder}")
+        if not found:
+            say_err("  (the link is on with debug.agent_link = true in config.toml, or HALO_AGENT_LINK=1)")
+        sys.exit(2)
+    pid, folder, kind = chosen[0]
+    say_err(f"using pid {pid}: {kind}: {folder}")
+    return folder
+
+def follow(path, start_at_end, until=None, seconds=None):
+    """the file's new lines as they come; until: stop at the first line it accepts (returned)"""
+    deadline = time.monotonic() + seconds if seconds else None
+    offset = os.path.getsize(path) if start_at_end and os.path.exists(path) else 0
+    partial = b""
+    while deadline is None or time.monotonic() < deadline:
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        if size < offset:
+            offset, partial = 0, b""
+        if size > offset:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read(size - offset)
+            offset += len(data)
+            lines = (partial + data).split(b"\n")
+            partial = lines.pop()
+            for line in lines:
+                text = line.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                if until is None:
+                    print(text, flush=True)
+                elif until(text):
+                    return text
+        time.sleep(0.25)
+    return None
+
+def command(folder, outbox, line, name, seconds):
+    """a command line into the inbox, and the outbox's line saying the game took it"""
+    start = os.path.getsize(outbox) if os.path.exists(outbox) else 0
+    with open(folder + "/inbox.jsonl", "a") as handle:
+        handle.write(json.dumps(line) + "\n")
+    def taken(text):
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            return False
+        return entry.get("event") == "cmd" and entry.get("cmd") == name
+    reply = follow_from(outbox, start, taken, seconds)
+    if reply is None:
+        say_err(f"the game took no {name} in {seconds:g} s (is it running, the link on?)")
+        sys.exit(1)
+    print(reply, flush=True)
+
+def main(args):
+    folder = pick(args)
+    if args["command"] == "where":
+        print(folder)
+        return
+    outbox = folder + "/outbox.jsonl"
+    if args["command"] == "watch":
+        follow(outbox, not args.get("from_start"))
+        return
+    if args["command"] == "set":
+        command(folder, outbox, {"cmd": "set", "env": " ".join(args["words"])}, "set", args.get("wait") or 10)
+        return
+    if args["command"] == "reload":
+        line = {"cmd": "reload"}
+        if not args.get("built_in"):
+            line["dir"] = os.path.expanduser(args.get("folder") or "~/Applications/OpenH1-Beta/lt-spv")
+        command(folder, outbox, line, "reload", args.get("wait") or 10)
+        return
+    ident = args.get("id") or time.strftime("m%H%M%S-") + "%04x" % random.randrange(0x10000)
+    if args["command"] == "ab":
+        sets = [args[key] for key in ("a", "b", "c") if args.get(key) is not None]
+        labels = args.get("choices") or ["A", "B", "C"][:len(sets)]
+        message = {"id": ident, "text": args.get("text") or "A/B: " + "   ".join(
+            f"{label}: {words}" for label, words in zip(labels, sets)), "choices": labels[:len(sets)], "sets": sets}
+    else:
+        message = {"id": ident, "text": args["text"]}
+    if args.get("choices") and args["command"] == "say":
+        message["choices"] = args["choices"]
+    start = os.path.getsize(outbox) if os.path.exists(outbox) else 0
+    with open(folder + "/inbox.jsonl", "a") as handle:
+        handle.write(json.dumps(message) + "\n")
+    print(ident, flush=True)
+    if not args.get("wait"):
+        return
+    def answers(text):
+        try:
+            return json.loads(text).get("id") == ident
+        except ValueError:
+            return False
+    # (from the outbox's size before the message went in)
+    reply = follow_from(outbox, start, answers, args["wait"])
+    if reply is None:
+        say_err(f"no answer in {args['wait']:g} s")
+        sys.exit(1)
+    print(reply, flush=True)
+
+def follow_from(path, offset, until, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if os.path.exists(path) and os.path.getsize(path) > offset:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                for line in handle.read().decode("utf-8", "replace").splitlines():
+                    if line.strip() and until(line.strip()):
+                        return line.strip()
+        time.sleep(0.25)
+    return None
+'''
+
+
+def hosts():
+    """the machines' ssh targets, as goat-rig has them"""
+    table = {"omarchy": "omarchy.fabric", "5900x": "5900x.fabric"}
+    try:
+        for line in (Path.home() / ".config/goat-rig/hosts").read_text().splitlines():
+            if len(line.split()) == 2 and not line.startswith("#"):
+                table[line.split()[0]] = line.split()[1]
+    except OSError:
+        pass
+    return table
+
+
+def spv(host, folder):
+    """the kernels compiled here into a temporary folder (tools/vulkan_lt_shaders.py --spv), then copied into folder
+    on the host (or here)"""
+    import tempfile
+    tree = Path(__file__).resolve().parent.parent.parent
+    with tempfile.TemporaryDirectory() as made:
+        if subprocess.run([sys.executable, str(tree / "tools/vulkan_lt_shaders.py"), "--spv", made]).returncode:
+            return 1
+        names = sorted(path.name for path in Path(made).glob("*.spv"))
+        packed = subprocess.run(["tar", "-C", made, "-cf", "-", *names], capture_output=True, check=True,
+                                env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout
+        script = f'folder={folder}; mkdir -p "$folder" && tar -xf - -C "$folder" && echo "$folder"'
+        argv = ["ssh", "-T", hosts().get(host, host), "sh", "-c", repr(script)] if host else ["sh", "-c", script]
+        status = subprocess.run(argv, input=packed).returncode
+    if not status:
+        print(f"agent-link: {len(names)} kernels in {folder}{' on ' + host if host else ''}: "
+              "`agent-link reload` applies them", file=sys.stderr)
+    return status
+
+
+def usage(problem=None):
+    if problem:
+        print("agent-link:", problem, file=sys.stderr)
+    print(__doc__, file=sys.stderr if problem else sys.stdout)
+    sys.exit(2 if problem else 0)
+
+
+def main():
+    argv = sys.argv[1:]
+    host = None
+    if argv and argv[0].startswith("@"):
+        host, argv = argv[0][1:], argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+    args = {"command": argv[0]}
+    if args["command"] not in ("say", "watch", "where", "set", "ab", "reload", "spv"):
+        usage(f"{argv[0]}: say, watch, where, set, ab, reload or spv")
+    rest = argv[1:]
+    words = []
+    while rest:
+        word = rest.pop(0)
+        if word in ("--choices", "--labels", "--id", "--wait", "--run", "--data", "--a", "--b", "--c", "--text",
+                    "--folder") and rest:
+            value = rest.pop(0)
+            if word in ("--choices", "--labels"):
+                args["choices"] = [choice.strip() for choice in value.split(",") if choice.strip()]
+            elif word == "--wait":
+                args["wait"] = float(value)
+            else:
+                args[word[2:]] = value
+        elif word == "--from-start":
+            args["from_start"] = True
+        elif word == "--built-in":
+            args["built_in"] = True
+        elif word.startswith("--") and not (args["command"] == "set" and word.startswith("-")):
+            usage(f"{word}: not an option")
+        else:
+            words.append(word)
+    if args["command"] == "say":
+        if len(words) != 1:
+            usage('say "text": one text, quoted')
+        args["text"] = words[0]
+    elif args["command"] == "set":
+        if not words:
+            usage("set NAME=value -NAME ...: at least one")
+        args["words"] = words
+    elif args["command"] == "ab":
+        if words or not args.get("a") or not args.get("b"):
+            usage('ab --a "NAME=1 ..." --b "NAME=0 ..." [--c "..."]')
+    elif words:
+        usage(f"{args['command']} takes no text")
+    if args["command"] == "spv":
+        sys.exit(spv(host, args.get("folder") or "~/Applications/OpenH1-Beta/lt-spv"))
+    program = REMOTE + "\nmain(json.loads(" + repr(json.dumps(args)) + "))\n"
+    try:
+        if host:
+            # (python3 reads the program from its input: the login shell, fish on the 5900X, parses only this)
+            status = subprocess.run(["ssh", "-T", hosts().get(host, host), "python3", "-u", "-"], input=program,
+                                    text=True).returncode
+        else:
+            status = subprocess.run([sys.executable, "-u", "-"], input=program, text=True).returncode
+    except KeyboardInterrupt:
+        status = 130
+    sys.exit(status)
+
+
+if __name__ == "__main__":
+    main()

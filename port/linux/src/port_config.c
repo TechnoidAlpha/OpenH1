@@ -192,15 +192,12 @@ display), whose rate then follows the frames (config_default_of) */
 #else
 #define VSYNC_DEFAULT "true"
 #endif
-/* display.render_scale's: the device's on the phones and tablets
-(port/android/host/host_main.c, port/ios/host_app.m) and the Mac's (lower
-while MetalFX upscales: d3d8_device.c's render_scale_configured), all the
-display's pixels on another computer */
-#if defined(HALO_ANDROID) || defined(HALO_MACOS)
+/* display.render_scale's: 0, the device's on the phones and tablets
+(port/android/host/host_main.c, port/ios/host_app.m), the Mac's (lower
+while MetalFX upscales) and another computer's (NVIDIA DLSS's Auto mode
+while DLSS upscales the ray-traced lighting, else all the display's pixels:
+d3d8_device.c's render_scale_configured) */
 #define RENDER_SCALE_DEFAULT "0.0"
-#else
-#define RENDER_SCALE_DEFAULT "1.0"
-#endif
 /* display.temporal_aa's: off; "metalfx" on a Mac or an iPhone or iPad
 whose GPU has MetalFX's temporal scaler (config_default_of) */
 #define TEMPORAL_AA_DEFAULT "\"off\""
@@ -254,7 +251,11 @@ static const struct config_setting config_settings[] =
 		"an iPad. Without it: 1.0 on a Mac, 0.67 on an iPhone of 3x pixels, 0.8\n"
 		"on another iPhone, 1.0 on an iPad; on Android 0.8, or about 1080 rows\n"
 		"where 0.8 would draw more. Read at start on a phone or tablet. On a\n"
-		"computer 1.0 (or 0, but a Mac's) draws all the display's pixels; the\n"
+		"computer 1.0 draws all the display's pixels, and so does 0 but on a Mac\n"
+		"and while NVIDIA DLSS upscales the ray-traced lighting (display.temporal_aa\n"
+		"\"dlss\"): then 0 is NVIDIA's Auto mode, by the output's resolution: 1.0\n"
+		"below 1920x1080, 0.67 (Quality) to 2560x1440, 0.5 (Performance) to\n"
+		"3840x2160, 0.33 (Ultra Performance) above. The\n"
 		"HUD and menus are drawn at the display's always. Vulkan scales up\n"
 		"sharply (whole multiples of the pixels, then smoothed), and it\n"
 		"multiplies display.supersampling." },
@@ -308,6 +309,13 @@ static const struct config_setting config_settings[] =
 		"refresh rate, -1 for no limit (which can hang some Intel graphics). On\n"
 		"Linux, the display's refresh rate or a whole fraction of it (60 at\n"
 		"60 Hz, 30) shows the frames in step with the display, as vsync does." },
+	{ "display.step_in_wait", _config_boolean, "false", "HALO_STEP_IN_WAIT", _environment_value, _platform_all,
+		"Run a tick of the game that falls due while a frame waits for its time\n"
+		"(display.max_fps, display.vrr's cap, or with vsync and display.low_latency\n"
+		"the display) in that wait, in every game, so that the frame after it\n"
+		"does not carry the tick and starts later, its input fresher. Its input\n"
+		"is read no earlier than the frame would have read it. false: only in an\n"
+		"OpenH1 network game, and only in display.max_fps's wait, as before." },
 	{ "display.menu_max_fps", _config_integer, "0", "HALO_MENU_MAX_FPS", _environment_value, _platform_desktop,
 		"While the main menu's map is up (the main menu, its menus and the\n"
 		"lobby, over no game), the most frames a second, with vsync on or off:\n"
@@ -318,8 +326,9 @@ static const struct config_setting config_settings[] =
 	{ "display.stats_log", _config_boolean, "false", "HALO_STATS_LOG", _environment_value, _platform_all,
 		"A line a second in the log with the frame rate, the mode, the map, the\n"
 		"renderer and the size of the 3D view, so a graphics bug's report or two\n"
-		"builds compared say which of them was running and at what frame rate.\n"
-		"Nothing is sent anywhere; off by default." },
+		"builds compared say which of them was running and at what frame rate\n"
+		"(with frame generation, the frames shown a second too: shown=). Nothing\n"
+		"is sent anywhere; off by default." },
 	{ "display.mcc_texture_prepare_mb", _config_integer, "0", "HALO_MCC_TEXTURE_PREPARE_MB", _environment_value, _platform_desktop,
 		"MCC only: prepare large non-paletted textures during loading, within\n"
 		"this estimated GPU memory budget in MiB (0 disables, maximum 512).\n"
@@ -356,6 +365,16 @@ static const struct config_setting config_settings[] =
 		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
 		"VR (docs/temporal-aa.md). Commented out: \"metalfx\" where the GPU has\n"
 		"MetalFX's temporal scaler (Apple silicon, an A14 or later), else \"off\"." },
+	{ "display.frame_generation", _config_string, "\"off\"", "HALO_FRAME_GENERATION", _environment_value,
+		_platform_desktop,
+		"A frame generated between each two the game draws, shown between them,\n"
+		"for up to twice the frames on screen: \"off\", or \"dlss\", NVIDIA DLSS\n"
+		"Frame Generation (Vulkan, an RTX 40 or later, with the DLSS add-on).\n"
+		"It needs display.temporal_aa on (its motion). The game's own frames,\n"
+		"their input and their latency stay as they were, plus about half a\n"
+		"frame; best where the game already runs at 60 or more. With\n"
+		"display.hdr too (HDR10). Not in split screen or VR\n"
+		"(docs/temporal-aa.md)." },
 	{ "display.temporal_aa_sharpness", _config_real, "0.8", "HALO_TEMPORAL_AA_SHARPNESS", _environment_value,
 		_platform_all,
 		"How much display.temporal_aa \"fsr\" or \"metalfx\" sharpens its\n"
@@ -508,6 +527,11 @@ static const struct config_setting config_settings[] =
 		"grouped (one \"+150 Triple Kill\"), small at the view's right for a\n"
 		"moment (campaign_score_hud.c); false: none, the scoreboard still has the\n"
 		"scores. Each player profile's own.", _scope_player },
+	{ "display.score_corner", _config_boolean, "true", "HALO_SCORE_CORNER", _environment_value, _platform_all,
+		"Campaign scoring's score corner (campaign.scoring): at the HUD's bottom\n"
+		"right, as a multiplayer HUD shows scores, your score and the leader's\n"
+		"(or the next's, if you lead) over bars, counting up as points land\n"
+		"(campaign_score_hud.c); false: none. Each player profile's own.", _scope_player },
 	{ "display.spartan_link_shown", _config_boolean, "false", "HALO_SPARTAN_LINK_SHOWN", _environment_value, _platform_all,
 		"Whether the Spartan link is shown (display.spartan_link): the key\n"
 		"turns it on and off and it stays so from game to game, each player\n"
@@ -565,11 +589,23 @@ static const struct config_setting config_settings[] =
 	{ "display.ray_traced_lighting", _config_boolean, "false", "HALO_RAY_TRACED_LIGHTING", _environment_value,
 		_platform_all,
 		"Experimental: the level's lights, the flashlight and the sun traced on\n"
-		"the GPU (one light-transport pass through a denoiser), with the enhanced\n"
-		"dynamic lights' newer light model. Still in progress: expect visual bugs\n"
-		"and a lower frame rate. Vulkan where the GPU has ray queries, with\n"
-		"display.dynamic_lights \"enhanced\"; off elsewhere. Off, nothing of it\n"
-		"runs (port/linux/game/lt_lights.h)." },
+		"the GPU, with the enhanced dynamic lights' newer light model: the still\n"
+		"world's light baked once as a level loads (kept in the cache folder for\n"
+		"its next load), what moves or changes traced each frame (docs/lt2.md).\n"
+		"Still in progress: expect visual bugs and a lower frame rate. Vulkan\n"
+		"where the GPU has ray queries, with display.dynamic_lights \"enhanced\";\n"
+		"off elsewhere. Off, nothing of it runs (port/linux/game/lt_lights.h)." },
+	{ "display.rt_auto_exposure", _config_boolean, "true", "HALO_RT_AUTO_EXPOSURE", _environment_value, _platform_all,
+		"With display.ray_traced_lighting: the view's exposure follows its\n"
+		"light part of the way, as eyes adapt between a room and the outdoors,\n"
+		"metered on the GPU from the surfaces (not the sky): a sunlit outdoor\n"
+		"frame, and frames near it, as the classic picture shows them, a room\n"
+		"the sun reaches only by bounces up to two stops brighter, a\n"
+		"brighter frame up to one stop darker, still darker or brighter than\n"
+		"the other (the levels' moods kept); the light adapts in about 0.4 s\n"
+		"into the light, 1.5 s into the dark. false: exposure 1, the light as\n"
+		"the pass makes it. Nothing without the ray-traced lighting (xgpu_hdr.h's\n"
+		"XGPU_HDR_CAMERA_KEY)." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"
@@ -674,9 +710,11 @@ static const struct config_setting config_settings[] =
 		"Show the campaign's dialogue (the radio, the cutscenes, the Marines'\n"
 		"conversations) as subtitles at the bottom of the screen while each line\n"
 		"plays, with its speaker where the sound's name gives it. The lines are\n"
-		"read from your own copy of Halo: The Master Chief Collection, installed\n"
-		"with Steam (paths.steam finds another library); without it none are\n"
-		"shown. Nothing of MCC's comes with the game." },
+		"read from your own copy of Halo: The Master Chief Collection: its\n"
+		"halo1/prebuild/paks/initial_textures.s3dpak, found in the install\n"
+		"paths.mcc names, in the mcc_maps folder's prebuild/paks, or in Steam's\n"
+		"libraries (paths.steam's first); without it none are shown. Nothing\n"
+		"of MCC's comes with the game." },
 	{ "display.subtitles_language", _config_string, "\"game\"", "HALO_SUBTITLES_LANGUAGE", _environment_value,
 		_platform_all,
 		"The subtitles' language: \"game\" (game.language's, English for\n"
@@ -691,12 +729,13 @@ static const struct config_setting config_settings[] =
 	{ "display.perf_overlay", _config_string, "\"off\"", "HALO_PERF_OVERLAY", _environment_value, _platform_all,
 		"The performance overlay, in display.perf_overlay_corner's corner: \"off\";\n"
 		"\"simple\", the frame rate averaged over half a second, green at 30 and\n"
-		"over (the console's display_framerate draws it too); or \"detailed\", with the\n"
-		"frame's time, the 1% low over the last 10 seconds, and a frame's\n"
-		"milliseconds on the GPU (as the backend measures it), the renderer's\n"
-		"thread, waiting for the display and on the game's thread. An older\n"
-		"version's display.show_fps or display.show_frame_rate = true reads as\n"
-		"\"simple\"." },
+		"over (the console's display_framerate draws it too), and with frame\n"
+		"generation the frames shown as well (\"54 drawn / 108 shown\"); or\n"
+		"\"detailed\", with the frame's time, the 1% low over the last 10\n"
+		"seconds, and a frame's milliseconds on the GPU (as the backend measures\n"
+		"it), the renderer's thread, waiting for the display and on the game's\n"
+		"thread. An older version's display.show_fps or display.show_frame_rate\n"
+		"= true reads as \"simple\"." },
 	{ "display.perf_overlay_corner", _config_string, "\"bottom_right\"", "HALO_PERF_OVERLAY_CORNER",
 		_environment_value, _platform_all,
 		"The performance overlay's corner: \"bottom_right\" (the console's\n"
@@ -1485,7 +1524,7 @@ static const struct config_setting config_settings[] =
 		_environment_value, _platform_all,
 		"Host: whether the players of your games may see their headshot\n"
 		"indicator (display.headshot_indicator, each player's own). Off unless\n"
-		"the host turns it on, as vehicle hijacking is. true allows it, for\n"
+		"the host turns it on. true allows it, for\n"
 		"your players and an OpenH1 game's clients (the game's settings carry\n"
 		"it, read in the lobby). A Legacy host cannot say, so its clients\n"
 		"show none." },
@@ -1793,6 +1832,19 @@ static const struct config_setting config_settings[] =
 		"rider up, and the body, so the campaign's AI plays as on the Xbox. A\n"
 		"rule of the game, read as its map begins: in a GOAT H1 network game the\n"
 		"host's, on every machine (a Legacy game's players turn)." GRAPHICS_CHOOSES },
+	/* (port/linux/game/ragdolls.c, in the builds whose host runs Jolt:
+	HALO_PORT_RAGDOLLS; Video Setup's Ragdolls. Live) */
+	{ "display.ragdolls", _config_boolean, "true", "HALO_RAGDOLLS", _environment_value, _platform_desktop,
+		"true: a character killed plays its death animation and falls limp\n"
+		"partway through it, as in Halo 2 and 3 (one thrown into the air by an\n"
+		"explosion or a melee blow flies in its airborne death animation and\n"
+		"goes limp where it lands; one a vehicle hits goes limp at once and\n"
+		"rolls over the hood or off the side), and comes to rest where it\n"
+		"lands (Jolt Physics); the default. false: its death\n"
+		"animation, as on the Xbox. Drawing only: the body, hit boxes, saved\n"
+		"games and the network are as before, and each machine of a network\n"
+		"game has its own. The idea is from jojoxdk's Halo 1 MCC Box3D Physics\n"
+		"Mod; the code from Chupathingy (ChupathingyCE)." },
 	{ "game.campaign_difficulty", _config_integer, "1", "HALO_CAMPAIGN_DIFFICULTY", _environment_value, _platform_all,
 		"The difficulty Choose Difficulty opens on: the one chosen last (0 Easy,\n"
 		"1 Normal, 2 Heroic, 3 Legendary). The campaign's menus write it." },
@@ -1871,7 +1923,7 @@ static const struct config_setting config_settings[] =
 		"has it. A network game's host's decides, read in the lobby (the\n"
 		"lobby's and Host Controls' SPARTAN LINK change it); a Legacy game's\n"
 		"OpenCE players have none." },
-	{ "game.vehicle_hijack", _config_boolean, "false", "HALO_VEHICLE_HIJACK", _environment_value, _platform_all,
+	{ "game.vehicle_hijack", _config_boolean, "true", "HALO_VEHICLE_HIJACK", _environment_value, _platform_all,
 		"Halo 2's boarding: a player near an enemy's Ghost, Warthog or low or\n"
 		"hovering Banshee, standing or passing them, holds the action button to\n"
 		"leap at the seat, throw the rider out and take it; on the Scorpion they\n"
@@ -1880,7 +1932,16 @@ static const struct config_setting config_settings[] =
 		"at them). The campaign and multiplayer alike. A game of this\n"
 		"computer's reads it as its map begins; in a network game the host's\n"
 		"decides, read in the lobby (Host Controls' VEHICLE HIJACKING changes\n"
-		"it during a game); a Legacy game never hijacks (OpenCE's way)." },
+		"it during a game); a Legacy game never hijacks (OpenCE's way). On by\n"
+		"default; false turns it off." },
+	{ "game.ally_weapon_swap", _config_boolean, "true", "HALO_ALLY_WEAPON_SWAP", _environment_value, _platform_all,
+		"Halo 2's weapon swap with an ally, in the campaign: on foot, facing an\n"
+		"armed ally (a marine, the crew, Sergeant Johnson), hold the action\n"
+		"button to trade the weapon in your hand for theirs, rounds and all\n"
+		"(never an unarmed ally, one in a vehicle, or a flag or ball). A game of\n"
+		"this computer's reads it as its map begins; in a co-op game the host's\n"
+		"decides, read in the lobby; a Legacy game never swaps (OpenCE's way).\n"
+		"false turns it off." },
 	{ "game.royale", _config_boolean, "false", "HALO_ROYALE", _environment_value, _platform_all,
 		"Experimental and unfinished, for testing: an extra game type in the\n"
 		"menus. Leave it false." },
@@ -2108,6 +2169,10 @@ static const struct config_setting config_settings[] =
 	{ "paths.custom_maps", _config_string, "\"\"", "HALO_CUSTOM_MAPS_ROOT", _environment_value, _platform_desktop,
 		"The custom_maps folder (Custom Edition maps, and their bitmaps.map,\n"
 		"sounds.map and loc.map); empty for the one in the data folder." },
+	{ "paths.mcc_maps", _config_string, "\"\"", "HALO_MCC_MAPS_ROOT", _environment_value, _platform_desktop,
+		"The mcc_maps folder (Halo 1 MCC maps and packages, campaign mods in\n"
+		"their own folders); empty for the one in the data folder. Downloaded\n"
+		"packages are staged in an mcc_staging folder beside it." },
 	{ "paths.steam", _config_string, "\"\"", "HALO_STEAM_ROOT", _environment_value, _platform_desktop,
 		"A Steam folder (or Steam library) to check first for subscribed Halo CE\n"
 		"Workshop items. Empty uses automatic discovery: Windows registry, Linux\n"
@@ -2874,6 +2939,12 @@ static const struct config_setting config_settings[] =
 		"With debug.network_test_vehicle: a second after the last player takes the\n"
 		"wheel, the first player is dropped onto the vehicle's top to ride it, and\n"
 		"each frame logs where their view and the vehicle are drawn." },
+	{ "debug.network_test_view", _config_boolean, "false", "HALO_NETWORK_TEST_VIEW", _environment_set_is_true,
+		_platform_all,
+		"With debug.network_test: each frame logs where the first local player's\n"
+		"view was drawn and which way it looked, with the clock's tick, the tick's\n"
+		"fraction and the newest step's age, to measure how evenly a machine's own\n"
+		"view moves and turns from frame to frame." },
 	{ "debug.network_test_hijack", _config_string, "\"\"", "HALO_NETWORK_TEST_HIJACK", _environment_value, _platform_all,
 		"\"<seconds>[:watch|:client][:empty][:moving][:vehicle=<name>]\", rounds\n"
 		"separated by \";\" (eight seconds apart at least): that many seconds into an automated test\n"
@@ -3233,6 +3304,11 @@ static const struct config_setting config_settings[] =
 		"what the game read of them, over the last 30 seconds; a problem\n"
 		"report has it always, input.txt) to the log each time the window\n"
 		"loses the focus." },
+	{ "debug.drop_key_releases", _config_boolean, "false", "HALO_DROP_KEY_RELEASES", _environment_set_is_true,
+		_platform_all,
+		"Drop every key's release event before the game sees it, as a release\n"
+		"lost on its way would be, to test that the keys held follow the\n"
+		"system's own state (a key let go of is not held)." },
 	{ "debug.voice_test", _config_boolean, "false", "HALO_VOICE_TEST", _environment_set_is_true, _platform_all,
 		"Voice chat's automated tests: a tone instead of the microphone, and\n"
 		"each voice heard logged once a second." },
@@ -3265,6 +3341,11 @@ static const struct config_setting config_settings[] =
 		"A file to write a line a tick to: a hash of the game state, the random\n"
 		"seeds and every taker of a seed by its call site, to compare two runs\n"
 		"of the same input (tools/determinism_compare.py); empty for none." },
+	{ "debug.ragdolls", _config_integer, "0", "HALO_RAGDOLLS_DEBUG", _environment_value, _platform_desktop,
+		"1: a line in debug.txt each time a ragdoll starts, sleeps, wakes or is\n"
+		"let go, and their cost every ten seconds; 2: each one's rig too. Also\n"
+		"lets the console's ragdolls tests run in a local game\n"
+		"(port/linux/game/ragdolls.c). 0 for none." },
 	{ "debug.demo_seek", _config_string, "\"\"", "HALO_DEMO_SEEK", _environment_value, _platform_all,
 		"\"<at>,<by>\": the demo played seeks by seconds (negative: back) once it\n"
 		"reaches at seconds, for tests; empty none." },
@@ -3321,8 +3402,10 @@ static const struct config_setting config_settings[] =
 		"A file to write a line to for each frame presented once the scenario's\n"
 		"simulation has started: its seconds, then microseconds of the frame,\n"
 		"the GPU's (-1 not measured), the render thread's, the game's waits for\n"
-		"the renderer and the display, and the game thread's CPU (a benchmark's:\n"
-		"tools/bench.py; port/linux/src/report.c). Empty: none." },
+		"the renderer and the display, the game thread's CPU, the pacing's part\n"
+		"of the waits and the frames frame generation presented since the frame\n"
+		"before (a benchmark's: tools/bench.py; port/linux/src/report.c). Empty:\n"
+		"none." },
 	{ "debug.frame_log_seconds", _config_real, "0.0", "HALO_FRAME_LOG_SECONDS", _environment_value, _platform_all,
 		"With debug.frame_log, quit once the scenario has run this many seconds\n"
 		"of simulation; 0 never." },
@@ -3772,6 +3855,17 @@ static const struct config_setting config_settings[] =
 		"summary every 10 seconds (the average, 1% and 0.1% lows). The demo\n"
 		"itself is unchanged (port/linux/src/report.c; tools/demo_info.py\n"
 		"--perf joins them)." },
+	{ "debug.agent_link", _config_boolean, "false", "HALO_AGENT_LINK", _environment_set_is_true, _platform_desktop,
+		"Developers: a script on this machine (tools/rig/agent-link) messages\n"
+		"the player through agent/inbox.jsonl in the data root, shown as chat\n"
+		"lines of \"Claude\"; F5, F6 and F7 pick a message's choices, T types a\n"
+		"reply (in a network game's chat, a line starting \"@claude\"), and the\n"
+		"answers and F8's reports go to agent/outbox.jsonl. The script can also\n"
+		"tune the ray-traced lighting live: set or unset its HALO_LT_* and\n"
+		"HALO_LT2_* settings (read again from the next frame), offer an A/B\n"
+		"whose F5, F6 and F7 each apply a set of them, and reload the light\n"
+		"passes' kernels from a folder of SPIR-V (tools/rig/README.md). Files\n"
+		"only: no network (port/linux/src/agent_link.c)." },
 	{ "debug.timings", _config_boolean, "false", "HALO_TIMINGS", _environment_value, _platform_all,
 		"Time the game's CPU sections (the original's profile_enter sections\n"
 		"and the port's: input, AI, objects, effects, scripts, present...) from\n"
@@ -3785,6 +3879,14 @@ static const struct config_setting config_settings[] =
 		"log, every 30 timed frames, each kind of pass's milliseconds a frame and\n"
 		"share of the GPU's time (the shares hold whatever clock the GPU runs\n"
 		"at); 0 never. The Vulkan builds; read by the host from the file\n"
+		"(port/android/host/host_common.c)." },
+	{ "debug.kernel_times", _config_integer, "0", "HALO_KERNEL_TIMES", _environment_value, _platform_all,
+		"Every this many frames, time each unit of the frame's GPU work on its\n"
+		"own (each kernel launched, a pass's draws of each kind or category,\n"
+		"the ray-traced scene's builds, each setting's work) and log, every 30\n"
+		"timed frames, each one's milliseconds and count a frame and their total\n"
+		"against the frame's GPU time (tools/kernel_times.py reads them); 0\n"
+		"never. The Vulkan builds; read by the host from the file\n"
 		"(port/android/host/host_common.c)." },
 	{ "debug.memory_watch", _config_boolean, "true", "HALO_MEMORY_WATCH", _environment_value, _platform_android | _platform_guest,
 		"Notice the game's writes to cached textures and vertices by page\n"
@@ -5670,6 +5772,14 @@ static int config_skip_line(char *text, int line_number, const char *message)
 		{
 			snprintf(hint, sizeof(hint), ": text needs quotes, %s = \"%.*s\"", key, (int)(value_end - value), value);
 		}
+		/* (a Windows path in double quotes: its backslashes are escapes
+		there, "C:\Steam" a bad one; in single quotes they are the text) */
+		else if (value_end - value > 2 && *value == '"' && value_end[-1] == '"' &&
+			memchr(value, '\\', (size_t)(value_end - value)))
+		{
+			snprintf(hint, sizeof(hint), ": a Windows path goes in single quotes, %s = '%.*s'", key,
+				(int)(value_end - value - 2), value + 1);
+		}
 	}
 	platform_log("config.toml line %d cannot be read (%s), so it is skipped%s", line_number, reason, hint);
 	memset(line, ' ', (size_t)(end - line));
@@ -5738,6 +5848,7 @@ static const struct
 	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
 	{ "display.temporal_aa", { "off", "fsr", "dlss", "metalfx", NULL }, "off" },
+	{ "display.frame_generation", { "off", "dlss", NULL }, "off" },
 	{ "display.safe_graphics_offer", { "ask", "off", NULL }, "off" },
 	{ "display.shadows", { "classic", "ray_traced", NULL }, "classic" },
 	{ "debug.rt_render_geometry", { "auto", "on", "off", NULL }, "auto" },

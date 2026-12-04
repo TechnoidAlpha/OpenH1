@@ -1849,6 +1849,10 @@ then draws as it would theirs */
 HDR tag makes a pipeline of their own): a self-illuminated particle's, a
 glow's (render_particles.c, glow.c) */
 static boolean effect_sprite_emitter = FALSE;
+/* ... and those the ray-traced lighting's light grid lights
+(render_sprite.h's _build_sprites_lit_bit): a particle that is not
+self-illuminated, a particle system's alpha-blended state */
+static boolean effect_sprite_lit = FALSE;
 /* the bitmaps of an effect's bitmap group drawn, at most (a multiple of 32) */
 #define EFFECT_BITMAPS_MOST 1024
 
@@ -1857,7 +1861,8 @@ static void effect_sprite(long bitmap_group_index, struct shader_effect_definiti
 	/* (not on the screen: its sprites' vertices are the dynamic screen
 	type's, which has no buffer in a map: render_sprite.c) */
 	unsigned long flags = (pass_part() == _part_first_person ? FLAG(_build_sprites_first_person_bit) : 0) |
-		(effect_sprite_emitter ? FLAG(_build_sprites_emitter_bit) : 0);
+		(effect_sprite_emitter ? FLAG(_build_sprites_emitter_bit) : 0) |
+		(effect_sprite_lit ? FLAG(_build_sprites_lit_bit) : 0);
 	real_argb_color color = { 1.0f, 1.0f, 1.0f, 1.0f };
 	struct build_sprite_data data;
 	real_point3d origin;
@@ -1993,12 +1998,17 @@ void render_enumerate_effects(void)
 
 		/* (particles.c's _particle_definition_self_illuminated_bit, 9) */
 		effect_sprite_emitter = TEST_FLAG(definition->flags, 9);
+		effect_sprite_lit = !effect_sprite_emitter;
 		effect_sprite(definition->bitmap.index, &definition->shader);
 	}
+	effect_sprite_lit = FALSE;
 	effect_sprite_emitter = TRUE;
 	glow_port_enumerate(effect_sprite);
 	effect_sprite_emitter = FALSE;
+	/* (rain and snow: lit by the light grid, weather_particle_systems.c) */
+	effect_sprite_lit = TRUE;
 	weather_particle_systems_port_enumerate(effect_sprite);
+	effect_sprite_lit = FALSE;
 	/* (a contrail's shader is drawn as an effect's: rasterizer_xbox_transparent_geometry.c) */
 	tag_iterator_new(&iterator, CONTRAIL_DEFINITION_TAG);
 	while ((tag_index = tag_iterator_next(&iterator)) != NONE)
@@ -2023,7 +2033,9 @@ void render_enumerate_effects(void)
 				struct particle_system_type_particle_state *state = TAG_BLOCK_GET_ELEMENT(&type->particle_states,
 					state_index, struct particle_system_type_particle_state);
 
+				effect_sprite_lit = particle_system_sprites_lit(&state->shader) != 0;
 				effect_sprite(state->bitmaps.index, &state->shader);
+				effect_sprite_lit = FALSE;
 			}
 		}
 	}

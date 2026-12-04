@@ -766,6 +766,15 @@ DRAW_DISTANCES = Slider(1024, 10000, 1, 1024, 10000, whole=True,
 RENDER_RESOLUTIONS = [("XBOX 640X480", "original")] + \
     [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (0.25, 0.5, 0.75)] + [("FULL", "1")] + \
     [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (1.25, 1.5, 1.75, 2)]
+# (Vulkan with NVIDIA DLSS: AUTO first, display.render_scale's 0, a
+# computer's default: NVIDIA's DLSS Auto mode while DLSS upscales the
+# ray-traced lighting, else Full; and NVIDIA's quality modes' ratios, named
+# (Ultra Performance 1/3, Performance 1/2, Balanced 0.58, Quality 2/3;
+# DLAA is Full): d3d8_device.c's render_scale_dlss_auto)
+RENDER_RESOLUTIONS_DLSS = [("AUTO", "0"), ("XBOX 640X480", "original"), ("25%", "0.25"),
+                           ("ULTRA PERF 33%", "0.333"), ("PERF 50%", "0.5"), ("BALANCED 58%", "0.58"),
+                           ("QUALITY 67%", "0.667"), ("75%", "0.75"), ("FULL", "1")] + \
+    [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (1.25, 1.5, 1.75, 2)]
 # (Best: a computer's SMAA, as good as MSAA's samples at a fraction of their
 # cost there, and its Upscaler's better still; MSAA 2x on a phone's tile GPU,
 # and in the headset, whose eyes have no pass over the view: port_config.c's
@@ -1089,7 +1098,7 @@ PAGES = {
             (SECTION, "SUBTITLES"),
             ("SUBTITLES", "display.subtitles", ON_OFF,
              "Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.|Read from "
-             "your own Halo: The Master Chief Collection installed with Steam: without it, this is off.", None),
+             "your own Halo: The Master Chief Collection (its install or mcc_maps): without it, this is off.", None),
             ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
              "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
              "is shown in English.", None),
@@ -1444,6 +1453,12 @@ PAGES = {
              "resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, "
              "scaled down. Xbox draws 640x480. The HUD and menus are always sharp.",
              "computer", "render_resolution_metalfx"),
+            # (Vulkan with NVIDIA DLSS: its own row in the same place, AUTO
+            # first and NVIDIA's modes named: RENDER_RESOLUTIONS_DLSS)
+            ("RENDER RESOLUTION", "display.render_resolution", RENDER_RESOLUTIONS_DLSS,
+             "Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, "
+             "Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.",
+             "computer", "render_resolution_dlss"),
             # (the best choice marked: a computer's SMAA; MSAA 2x on the
             # phones and in the headset, a row of its own in the same place:
             # SETTINGS_ROW_WHEN; ANTI_ALIASING_HELP)
@@ -1653,6 +1668,13 @@ PAGES = {
              "How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
              "Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.",
              "desktop android"),
+            # (display.frame_generation: where NVIDIA DLSS Frame Generation can
+            # run, an RTX 40 or later with the DLSS add-on: SETTINGS_ROW_WHEN,
+            # settings_condition_term's frame_generation_dlss)
+            ("FRAME GENERATION", "display.frame_generation", [("OFF", "off"), ("NVIDIA DLSS", "dlss")],
+             "NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the "
+             "frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an "
+             "Upscaler on; best at 60 frames a second or more.", "desktop"),
             # (display.dynamic_resolution: d3d8_device.c's
             # dynamic_resolution_update, port/linux/src/dynamic_resolution.h)
             ("DYNAMIC RESOLUTION", "display.dynamic_resolution", ON_OFF,
@@ -2182,6 +2204,14 @@ PAGES = {
             ("ANIMATIONS", "game.enhanced_animations", [("CLASSIC", "false"), ("ENHANCED", "true")],
              "Enhanced: you turn with your aim in a jump and a grenade throw, and your legs keep moving as you "
              "throw. Classic moves as the Xbox did, so the AI plays as it did. Online: the host's choice.", None),
+            # (port/linux/game/ragdolls.c: the builds whose host runs Jolt
+            # Physics, HALO_PORT_RAGDOLLS, the computers'; drawing only, each
+            # machine its own, not the host's. Beside ANIMATIONS: Advanced
+            # Graphics has no room)
+            ("RAGDOLLS", "display.ragdolls", ON_OFF,
+             "A character killed plays its death animation, then falls limp and comes to rest where it lands, "
+             "thrown by the blow that killed it. Off: the death animation alone, as on the Xbox. Only the "
+             "picture: the game plays the same.", "computer"),
         ],
     },
     CAMPAIGN_PAGE[0]: {
@@ -2198,6 +2228,12 @@ PAGES = {
             # (port/linux/game/campaign_score.c: solo, split screen and a
             # co-op game this computer hosts (the lobby's SCORING too); its
             # pop-ups each player's own: campaign_score_hud.c)
+            # (port/linux/game/ally_weapon_swap.c: a co-op game's host's,
+            # network_standard.c's network_standard_ally_weapon_swap)
+            (SECTION, "ALLIES"),
+            ("SWAP WEAPONS", "game.ally_weapon_swap", ON_OFF,
+             "On foot, facing an armed marine or other ally, hold the action button to trade the weapon in your "
+             "hand for theirs, as in Halo 2. Online: the host's choice.", None),
             (SECTION, "SCORING"),
             ("SCORING", "campaign.scoring", ON_OFF,
              "Points for your kills in the campaign, solo, split screen and co-op you host: Tab shows each "
@@ -2206,6 +2242,9 @@ PAGES = {
             ("SCORE POP-UPS", "display.score_popups", ON_OFF,
              "The small points that come up at the right of the screen as you score, such as "
              "+150 Triple Kill. Off hides them; Tab still shows the scores.", None),
+            ("SCORE CORNER", "display.score_corner", ON_OFF,
+             "Your score and the leader's at the bottom right of the HUD, as in multiplayer, counting up as "
+             "you score. Off hides them; Tab still shows the scores.", None),
         ],
     },
     SPARTAN_LINK[0]: {
@@ -3003,7 +3042,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "render_resolution_dlss", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -3049,7 +3088,9 @@ SETTINGS_ROW_WHEN = {
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
     # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
-    "render_resolution": "!temporal_metalfx", "render_resolution_metalfx": "temporal_metalfx",
+    # (... and AUTO with NVIDIA's modes where Vulkan has DLSS: temporal_dlss)
+    "render_resolution": "!temporal_metalfx+!temporal_dlss", "render_resolution_metalfx": "temporal_metalfx",
+    "render_resolution_dlss": "temporal_dlss+!temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
@@ -3083,6 +3124,9 @@ SETTINGS_ROW_WHEN = {
     "temporal_aa_dlss_get": "temporal_upscale+dlss_addon_offer+!temporal_dlss+!vr",
     "dlss_addon": "dlss_addon_installed+!vr",
     "temporal_aa_sharpness": "temporal_upscale+!vr temporal_metalfx+!vr",
+    # (display.frame_generation: where DLSS Frame Generation can run,
+    # settings_condition_term's frame_generation_dlss; not in the headset)
+    "frame_generation": "frame_generation_dlss+!vr",
     # (the renderer has ray queries: settings_condition_term's ray_queries)
     "shadows": "ray_queries", "ray_traced_lighting": "ray_queries", "experimental": "ray_queries",
     # (the renderer draws display.contact_shadows: settings_condition_term's contact_drawn)
@@ -8999,7 +9043,7 @@ def _touch_host_controls() -> tuple:
 # the mission it would play), CHOOSE MISSION the missions as cards in a row
 # (the Xbox's level select, modernized: three shown, the one chosen larger and
 # outlined, arrows and a dot for each mission, the mission's details under
-# them; HALO's missions or the custom_maps folder's campaign maps, LB and RB
+# them; HALO's missions, the custom_maps folder's or the mcc_maps folder's campaign maps, LB and RB
 # or a click), and a mission chosen the difficulties as four cards. Their
 # pictures are the player's ui.map's (sp_levels, difficulty_options and
 # difficulty_options_small, drawn scaled: <frame map=...>); nothing of the
@@ -9500,12 +9544,16 @@ def _mission_card(size: tuple, slot: int, kind: str = None) -> list:
 # _missions_tall_widgets with _MISSIONS_TALL set; its title's words, a <strings> of their own
 MISSIONS_TALL_TITLES = f"{CAMPAIGN}/tall_titles"
 _MISSIONS_TALL = False
+# Choose Mission's sources, a tab each, in campaign_menu.inc's order (CAMPAIGN_SOURCE_HALO, _CUSTOM, _MCC): the
+# game's missions, the custom_maps folder's campaign maps, the mcc_maps folder's (its packages' too)
+MISSION_SOURCE_TABS = (("tab_halo", "HALO"), ("tab_custom", "CUSTOM"), ("tab_mcc", "MCC"))
+MISSION_SOURCES = len(MISSION_SOURCE_TABS)
 
 
 def _missions_tall_widgets() -> list:
     """Choose Mission's widgets in the tall layout, each that it has otherwise, as <widget> elements' lines
     (tall_widgets): the tall background (its band and footer line edge to edge), its title as words in the band,
-    the HALO and CUSTOM tabs in the band at the right, and the footer's prompts on the bottom line, BACK at the
+    the HALO, CUSTOM and MCC tabs in the band at the right, and the footer's prompts on the bottom line, BACK at the
     left and SELECT (and RESTART beside it) at the right"""
     global _MISSIONS_TALL
 
@@ -9525,7 +9573,7 @@ def _missions_tall_widgets() -> list:
     tall_foot(tall)
     # (past 16:9, the footer's prompts and the band's tabs to the screen's edges, as the title is)
     for name, dx in ((f"{CAMPAIGN}/prompt_back", -PAST_HALF), (f"{CAMPAIGN}/prompt_play", PAST_HALF),
-                     (f"{CAMPAIGN}/tab_halo", PAST_HALF), (f"{CAMPAIGN}/tab_custom", PAST_HALF),
+                     *((f"{CAMPAIGN}/{name}", PAST_HALF) for name, _ in MISSION_SOURCE_TABS),
                      (f"{CAMPAIGN}/source_prompt_previous", PAST_HALF), (f"{CAMPAIGN}/source_prompt_next", PAST_HALF),
                      (f"{CAMPAIGN}/difficulty_mission", -PAST_HALF)):
         if name in tall:
@@ -9584,7 +9632,7 @@ def _mission_resume() -> list:
 
 
 def _missions() -> list:
-    """Choose Mission: HALO's or CUSTOM's missions (LB and RB, Q and E, or a
+    """Choose Mission: HALO's, CUSTOM's or MCC's missions (LB and RB, Q and E, or a
     click on its chip), three cards of them in a row between their arrows
     (left and right, the stick, A and D, the arrows, the mouse's wheel, a card
     a notch, or a pointer over a card choose one: menu_functions.c lays the row out, the one chosen larger), a
@@ -9605,7 +9653,9 @@ def _missions() -> list:
     lines = _widget(f"{base}/mission_screen", [("width", 640), ("height", 480),
                                                ("flags", "pass_unhandled_to_focused_child"),
                                                ("bitmap", TALL_BACKGROUND if tall else "bitmaps/gradient")],
-                    ['<on event="b" back="true"/>', '<on event="back" back="true"/>',
+                    # (B: out of MCC's open mod to its mods first, campaign_menu.inc's campaign_missions_back)
+                    ['<on event="b" run="port campaign missions back"/>',
+                     '<on event="back" run="port campaign missions back"/>',
                      # (left and right, the arrows, A and D, the stick: the row's, whatever has the focus, the
                      # footer's prompts or the tabs the pointer passed over; up and down none)
                      *(f'<on event="{event}" run="port campaign previous"/>' for event in ("left", "stick_left")),
@@ -9621,7 +9671,8 @@ def _missions() -> list:
                      f'<child widget="{base}/header_missions"/>',
                      f'<child widget="{base}/source_prompt_previous"/>',
                      f'<child widget="{base}/source_prompt_next"/>',
-                     f'<child widget="{base}/source_tabs" x="{640 - 28 - 2 * SETTINGS_TAB_STEP - 26}" y="{tabs_y}"/>',
+                     f'<child widget="{base}/source_tabs" x="{640 - 28 - MISSION_SOURCES * SETTINGS_TAB_STEP - 26}" '
+                     f'y="{tabs_y}"/>',
                      *(f'<child widget="{base}/mission_dot_{index}"/>' for index in range(MISSION_DOTS)),
                      f'<child widget="{base}/mission_empty"/>',
                      f'<child widget="{base}/mission_resume_row" x="{(640 - MISSION_RESUME[0]) // 2}" '
@@ -9635,18 +9686,18 @@ def _missions() -> list:
                                                      ("height", 59), ("bitmap", f"{base}/header_missions"),
                                                      ("wide", WIDE_LEFT)], [])
         lines += _strings(MISSIONS_TALL_TITLES, [TITLES[f"{base}/header_missions"], "CHOOSE DIFFICULTY"])
-    tabs_x = 640 - 28 - 2 * SETTINGS_TAB_STEP - 26
+    tabs_x = 640 - 28 - MISSION_SOURCES * SETTINGS_TAB_STEP - 26
     for name, icon, x in (("previous", "white", tabs_x - SETTINGS_TAB_PROMPT_WIDTH),
-                          ("next", "black", tabs_x + SETTINGS_TAB_STEP + SETTINGS_TAB_LAID + 4)):
+                          ("next", "black", tabs_x + (MISSION_SOURCES - 1) * SETTINGS_TAB_STEP + SETTINGS_TAB_LAID + 4)):
         lines += _campaign_text(f"{base}/source_prompt_{name}", x, tabs_y, SETTINGS_TAB_PROMPT_WIDTH, SETTINGS_TAB_HEIGHT,
                                 "ui\\small_ui", SETTINGS_BLUE, words=f"%{icon}-button", wide_layout=WIDE_RIGHT,
                                 text_y=caps_text_y(SETTINGS_TAB_HEIGHT))
-    lines += _widget(f"{base}/source_tabs", [("type", "column_list"), ("width", 2 * SETTINGS_TAB_STEP),
+    lines += _widget(f"{base}/source_tabs", [("type", "column_list"), ("width", MISSION_SOURCES * SETTINGS_TAB_STEP),
                                              ("height", SETTINGS_TAB_HEIGHT),
                                              ("flags", "pass_unhandled_to_focused_child left_right_tabs_items")],
                      [f'<child widget="{base}/{name}" x="{index * SETTINGS_TAB_STEP}"/>'
-                      for index, name in enumerate(("tab_halo", "tab_custom"))])
-    for name, words in (("tab_halo", "HALO"), ("tab_custom", "CUSTOM")):
+                      for index, name in enumerate(name for name, _ in MISSION_SOURCE_TABS)])
+    for name, words in MISSION_SOURCE_TABS:
         lines += _widget(f"{base}/{name}", [("type", "text"), ("controller", 1), ("width", SETTINGS_TAB_LAID),
                                             ("height", SETTINGS_TAB_HEIGHT), ("flags", "keep_ends"),
                                             ("wide", WIDE_RIGHT), ("bitmap", PARTS_TAB), ("text", words),

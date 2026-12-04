@@ -1,0 +1,226 @@
+// LT2_TILES.COMP
+//
+// lt2, lane F (lt/lt2_direct.glsl, xgpu_vulkan_lt2.h): a work group a 16 x 16 tile of the frame. It sorts the tile
+// into a kernel's list: the lights' (lt2_direct.comp) where any of its pixels' own cell lists a changing light (lane
+// D's lt2_lights_at: the pixels read their own lists there, never the tile's), else the suns' (lt2_direct_sun.comp)
+// where the frame has a sun, else none: the tile written here (no surface; no sun and no light; the
+// HALO_LT2_VIEW=lights view). For that view it also gathers the tile's lights (its pixels' lists merged, each light
+// culled by its range against the box of the tile's surface points, a light in two lists kept once, at most
+// LT2_TILE_MOST) and writes their count as a heat colour.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+#define LT2_OWN uvec4 tiles; uvec4 lists;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_direct.glsl"
+
+layout(local_size_x = LT2_TILE, local_size_y = LT2_TILE) in;
+
+#define LT2_RANGE_EMPTY 0xffffffffu
+#define WORDS lt2_buffers[LT2_BUFFER_OWN_DIRECT].words
+
+// the box's corners as ordered words (a float's order kept by its unsigned word)
+shared uint box_low[3], box_high[3];
+// whether any pixel's own cell lists a changing light (the lights' list's test: what a pixel gets is its own cell's,
+// lt2_direct.comp)
+shared uint present_any, lights_any;
+// the distinct cluster lists (their first, LT2_RANGE_EMPTY an empty slot; their count) and whether a pixel's list found
+// no slot
+shared uint range_first[LT2_TILE_RANGES], range_count[LT2_TILE_RANGES];
+// the candidates: their row in lane D's lights, their identity, their light at the box
+shared uint candidate_count, kept_count;
+shared uint candidate_index[LT2_TILE_CANDIDATES], candidate_id[LT2_TILE_CANDIDATES];
+shared float candidate_score[LT2_TILE_CANDIDATES];
+shared bool candidate_kept[LT2_TILE_CANDIDATES];
+
+uint ordered(float f)
+{
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u;
+}
+
+float unordered(uint u)
+{
+    return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
+}
+
+// a light's place in the candidates where its range reaches the box (its light there, by its power over its nearest
+// distance squared, the order the pixels take the tile's lights in)
+void candidate(uint index, vec3 low, vec3 high)
+{
+    uint row = lt2_light_row(index);
+    Lt2Light light = lt2_light_record(row);
+    float d2;
+    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || !(lt2_luminance(light.colour.rgb) > 0.0) ||
+        !lt2_light_reaches(light, low, high, d2))
+        return;
+    uint slot = atomicAdd(candidate_count, 1u);
+    if (slot >= LT2_TILE_CANDIDATES)
+        return;
+    float radius = max(light.extent.x, 0.0);
+    candidate_index[slot] = row;
+    candidate_id[slot] = lt2_light_more(row).id;
+    candidate_score[slot] = lt2_luminance(light.colour.rgb) / max(d2, max(radius * radius, 1.0e-4));
+}
+
+void main()
+{
+    uint local = gl_LocalInvocationIndex, tile = gl_WorkGroupID.y * own.tiles.x + gl_WorkGroupID.x;
+    ivec2 pixel = pass.rectangle.xy + ivec2(gl_WorkGroupID.xy) * LT2_TILE + ivec2(gl_LocalInvocationID.xy);
+    bool inside = all(lessThan(pixel, pass.rectangle.zw));
+    if (local < 3u)
+    {
+        box_low[local] = 0xffffffffu;
+        box_high[local] = 0u;
+    }
+    if (local < LT2_TILE_RANGES)
+    {
+        range_first[local] = LT2_RANGE_EMPTY;
+        range_count[local] = 0u;
+    }
+    if (local == 0u)
+    {
+        present_any = 0u;
+        lights_any = 0u;
+        candidate_count = 0u;
+        kept_count = 0u;
+    }
+    barrier();
+
+    // (the merged list below is the heat map's alone: other frames only sort the tile, from its pixels' own lists)
+    bool heat = pass.size.z == LT2_VIEW_LIGHTS;
+
+    // the tile's surface points' box, and each pixel's cluster list among the distinct ones (the heat map's)
+    Lt2Receiver r;
+    bool present = inside && lt2_receiver(pixel, r);
+    uvec2 own_range = uvec2(0u);
+    bool own_overflow = false;
+    if (present)
+    {
+        atomicOr(present_any, 1u);
+        for (int axis = 0; heat && axis < 3; axis++)
+        {
+            atomicMin(box_low[axis], ordered(r.p[axis]));
+            atomicMax(box_high[axis], ordered(r.p[axis]));
+        }
+        own_range = lt2_lights_at(r.p);
+        if (own_range.y > 0u)
+        {
+            atomicOr(lights_any, 1u);
+        }
+        if (heat && own_range.y > 0u)
+        {
+            own_overflow = true;
+            for (uint k = 0u; k < LT2_TILE_RANGES; k++)
+            {
+                uint was = atomicCompSwap(range_first[k], LT2_RANGE_EMPTY, own_range.x);
+                if (was == LT2_RANGE_EMPTY)
+                    range_count[k] = own_range.y;
+                if (was == LT2_RANGE_EMPTY || was == own_range.x)
+                {
+                    own_overflow = false;
+                    break;
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (present_any == 0u)
+    {
+        if (inside)
+        {
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
+        }
+        return;
+    }
+
+    // HALO_LT2_VIEW=lights: the tile's merged list, its count as a heat colour, and nothing else
+    if (heat)
+    {
+        // the lights of every distinct list, culled against the box (a pixel whose list found no slot adds its own)
+        vec3 low = vec3(unordered(box_low[0]), unordered(box_low[1]), unordered(box_low[2]));
+        vec3 high = vec3(unordered(box_high[0]), unordered(box_high[1]), unordered(box_high[2]));
+        for (uint k = 0u; k < LT2_TILE_RANGES; k++)
+        {
+            uint first = range_first[k], count = range_count[k];
+            if (first == LT2_RANGE_EMPTY)
+                break;
+            for (uint i = local; i < count; i += uint(LT2_TILE * LT2_TILE))
+                candidate(first + i, low, high);
+        }
+        if (own_overflow)
+            for (uint i = 0u; i < own_range.y; i++)
+                candidate(own_range.x + i, low, high);
+        barrier();
+
+        // a light in two lists kept once (one entry of its rows), then the kept ones ranked by their light (the
+        // lowest identity first among equals: the order the same every frame, whatever the atomics' order)
+        uint candidates = min(candidate_count, LT2_TILE_CANDIDATES);
+        for (uint i = local; i < candidates; i += uint(LT2_TILE * LT2_TILE))
+        {
+            bool kept = true;
+            for (uint j = 0u; j < candidates && kept; j++)
+                if (j != i && candidate_id[j] == candidate_id[i] && candidate_index[j] < candidate_index[i])
+                    kept = false;
+            candidate_kept[i] = kept;
+            if (kept)
+                atomicAdd(kept_count, 1u);
+        }
+        barrier();
+        uint record = lt2_tile_record(tile);
+        for (uint i = local; i < candidates; i += uint(LT2_TILE * LT2_TILE))
+        {
+            if (!candidate_kept[i])
+                continue;
+            uint rank = 0u;
+            float score = candidate_score[i];
+            for (uint j = 0u; j < candidates; j++)
+                if (j != i && candidate_kept[j] && (candidate_score[j] > score ||
+                    (candidate_score[j] == score && candidate_id[j] < candidate_id[i]) ||
+                    (candidate_score[j] == score && candidate_id[j] == candidate_id[i] && j < i)))
+                    rank++;
+            if (rank < LT2_TILE_MOST)
+                WORDS[record + 1u + rank] = candidate_index[i];
+        }
+        uint lights = min(kept_count, LT2_TILE_MOST);
+
+        if (local == 0u)
+            WORDS[record] = lights | (min(kept_count, 0xffffu) << 16);
+        if (inside)
+        {
+            // (the tile's edge darker, so the tiles read apart)
+            bool edge = any(equal(gl_LocalInvocationID.xy, uvec2(0u)));
+            vec3 colour = lt2_heat(kept_count) * (edge ? 0.6 : 1.0);
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(colour, 1.0));
+            imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
+        }
+        return;
+    }
+    bool suns = lt2_suns_any();
+    if (local == 0u)
+    {
+        // (the lights' tiles to lt2_direct.comp, which lights their suns too; the others a sun reaches to
+        // lt2_direct_sun.comp)
+        if (lights_any != 0u)
+            WORDS[own.lists.y + atomicAdd(WORDS[LT2_DIRECT_LIGHT_DISPATCH], 1u)] = tile;
+        else if (suns)
+            WORDS[own.lists.x + atomicAdd(WORDS[LT2_DIRECT_SUN_DISPATCH], 1u)] = tile;
+    }
+    // (nothing to trace: no light, and the still lamps' highlight alone)
+    if (lights_any == 0u && !suns && inside)
+    {
+        vec3 shine = present ? lt2_still_shine_only(pixel, r) : vec3(0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(lt2_direct_debug_shine() ? shine : vec3(0.0), 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(shine, 1.0));
+    }
+}

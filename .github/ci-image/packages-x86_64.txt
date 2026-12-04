@@ -2,3 +2,5 @@ python3-pytest
 python3-pytest-xdist
 gcc-multilib
 binutils
+libssl-dev
+spirv-tools

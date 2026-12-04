@@ -94,6 +94,7 @@ on the render thread, as report_write is); a log line a copy into the ring.
 #include "xgpu_backend.h"
 #include "frame_gpu.h"
 #include "demo_files.h"
+#include "agent_link.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -172,6 +173,9 @@ static struct
 	/* the backend's counts at the last frame, and whether the GPU's was */
 	struct xgpu_backend_frame_times last;
 	int gpu_last_known;
+	/* (display.frame_generation) the backend's count of the frames it
+	generated and presented, at the last frame (xgpu_backend_frames_generated) */
+	unsigned long generated;
 	struct frame_gpu_hold held;
 } report_frames;
 
@@ -255,8 +259,12 @@ A line for each frame presented once the scenario's simulation has started
 (sim_trace_scenario_seconds: the clock of debug.test_input's scripts), for a
 benchmark (tools/bench.py): the scenario's seconds, then microseconds of the
 frame's time, the GPU's on that frame (-1 not measured), the render thread's
-playing its records, the game's waits for the renderer and the display, and
-the game thread's CPU (CLOCK_THREAD_CPUTIME_ID, -1 not known). A frame's
+playing its records, the game's waits for the renderer and the display, the
+game thread's CPU (CLOCK_THREAD_CPUTIME_ID, -1 not known) and of the waits
+the pacing's; then (format 4) the frames display.frame_generation generated
+and presented since the frame before (0 with it off: the frames shown are
+the lines and these). A reader of format 3 reads the first seven as it did.
+A frame's
 line is written once its GPU time has come, a few frames on (frame_gpu.h:
 report_frames_settle), so the lines are in order but a few frames behind.
 With debug.frame_log_seconds the game quits once the line of the scenario's
@@ -274,6 +282,7 @@ static struct
 {
 	double seconds;
 	long long cpu;
+	unsigned long generated;
 } frame_log_held[FRAME_GPU_ROWS];
 
 /* port/linux/game/sim_trace.c's */
@@ -301,8 +310,8 @@ static void report_frame_log_at_exit(void)
 }
 
 /* a frame presented, its line held (index: report_frames'; micros < 0: no
-line) */
-static void report_frame_log_hold(unsigned long index, long long micros)
+line; generated, the frames generated presented since the frame before) */
+static void report_frame_log_hold(unsigned long index, long long micros, unsigned long generated)
 {
 	long long cpu_ns;
 
@@ -318,7 +327,7 @@ static void report_frame_log_hold(unsigned long index, long long micros)
 			if (frame_log)
 				atexit(report_frame_log_at_exit);
 			if (frame_log)
-				fprintf(frame_log, "# frame log 3: seconds frame gpu render waited cpu paced (microseconds; gpu the frame's own; paced the part of waited the frame cap or vsync asked for)\n");
+				fprintf(frame_log, "# frame log 4: seconds frame gpu render waited cpu paced generated (microseconds; gpu the frame's own; paced the part of waited the frame cap or vsync asked for; generated the frames frame generation presented since the frame before)\n");
 			else
 				platform_log("debug.frame_log: cannot write %s", path);
 		}
@@ -330,6 +339,7 @@ static void report_frame_log_hold(unsigned long index, long long micros)
 		(cpu_ns - frame_log_cpu_ns) / 1000 : -1;
 	frame_log_cpu_ns = cpu_ns;
 	frame_log_held[index % FRAME_GPU_ROWS].seconds = micros < 0 ? -1.0 : sim_trace_scenario_seconds();
+	frame_log_held[index % FRAME_GPU_ROWS].generated = generated;
 }
 
 /* a held frame's line, its GPU time come (or given up) */
@@ -339,9 +349,10 @@ static void report_frame_log(unsigned long index, long long micros, const struct
 
 	if (!frame_log || seconds < 0.0)
 		return;
-	fprintf(frame_log, "%.6f %lld %ld %lu %lu %lld %lu\n", seconds, micros,
+	fprintf(frame_log, "%.6f %lld %ld %lu %lu %lld %lu %lu\n", seconds, micros,
 		work->gpu == REPORT_GPU_UNKNOWN ? -1L : (long)work->gpu, (unsigned long)work->render,
-		(unsigned long)work->waited, frame_log_held[index % FRAME_GPU_ROWS].cpu, (unsigned long)work->paced);
+		(unsigned long)work->waited, frame_log_held[index % FRAME_GPU_ROWS].cpu, (unsigned long)work->paced,
+		frame_log_held[index % FRAME_GPU_ROWS].generated);
 	if (frame_log_seconds > 0.0 && seconds >= frame_log_seconds - 1e-9)
 	{
 		fclose(frame_log);
@@ -631,6 +642,7 @@ void report_frame_presented(void)
 	long long now = report_now_ns();
 	struct xgpu_backend_frame_times times = {0};
 	int gpu_known = xgpu_backend_frame_times(&times);
+	unsigned long generated = xgpu_backend_frames_generated();
 
 	/* (the issues of reports asked for in a game, once the menus are up:
 	not the game's end, its loading screens, the next level's) */
@@ -667,7 +679,8 @@ void report_frame_presented(void)
 			demo.gpu = REPORT_GPU_UNKNOWN;
 		frame_gpu_hold_add(&report_frames.held, (uint32_t)xgpu_backend_frame_number(), gpu_known,
 			report_frames.count);
-		report_frame_log_hold(report_frames.count, micros);
+		report_frame_log_hold(report_frames.count, micros,
+			(unsigned long)(uint32_t)(generated - report_frames.generated));
 		report_frames.count++;
 		demo_perf_frame(micros, &demo, now);
 		/* (HALO_BSP3D_CELLS's measures: source/physics/bsp3d.c) */
@@ -678,6 +691,7 @@ void report_frame_presented(void)
 	report_frames.last_ns = now;
 	report_frames.last = times;
 	report_frames.gpu_last_known = gpu_known;
+	report_frames.generated = generated;
 	/* (the frames held whose GPU times have come: theirs kept, their lines
 	written, in order) */
 	report_frames_settle(0);
@@ -2823,6 +2837,10 @@ static void *report_job_write(void *unused)
 	return NULL;
 }
 
+/* (the note typed with the report being written: debug.agent_link's
+outbox has it, agent_link.c) */
+static char report_agent_note[512];
+
 /* (the game's thread) the job's zip written: the player told, its issue
 opened or held for the menus */
 static void report_finish_done(void)
@@ -2875,6 +2893,17 @@ static void report_finish_done(void)
 	/* (the crash reported: not asked of again) */
 	if (report_job.crash)
 		report_crash_forget();
+	else
+		agent_link_report_saved(path, report_agent_note, report_exiting);
+	/* (debug.agent_link on: the report is the agent's, which its outbox
+	has told: no issue opened, no browser or folder over the game) */
+	if (report_job.url && !report_job.crash && agent_link_on())
+	{
+		free(report_job.url);
+		report_job.url = NULL;
+		snprintf(message, sizeof(message), "Report saved: reports/%s.zip, sent to the agent link", report_job.name);
+		platform_log("report: debug.agent_link on: no issue opened");
+	}
 	if (report_job.url && !report_game_menus())
 	{
 		/* (in a game, nothing opened over it: the issue waits for the
@@ -2995,6 +3024,7 @@ static void report_finish(const char *note, int wait)
 	report_job.time = (unsigned short)(local.tm_hour << 11 | local.tm_min << 5 | local.tm_sec / 2);
 	report_job.date = (unsigned short)((local.tm_year - 80) << 9 | (local.tm_mon + 1) << 5 | local.tm_mday);
 	report_job.noted = note && note[0];
+	snprintf(report_agent_note, sizeof(report_agent_note), "%s", note ? note : "");
 	issue = report_issue_text(name, note, report_capture.text, report_capture.crash);
 	report_job.issue = issue;
 	free(report_capture.text);

@@ -76,10 +76,10 @@ unsigned int host_sdl_create_window(const char *title, int width, int height, lo
 void host_sdl_window_size_in_pixels(unsigned int window, int *width, int *height);
 int host_sdl_set_relative_mouse(unsigned int window, int enabled);
 int host_sdl_poll_event(void *event);
-/* the keys SDL holds now (keys[scancode]: bit 0; bit 1, the system has
-had it up a while though SDL holds it), and its mouse buttons (low 16 bits,
-SDL_BUTTON_MASK; high 16, the system has had them up a while): host_sdl.c */
-unsigned int host_sdl_input_held(unsigned char *keys, int count);
+/* the keys and mouse buttons held now, as SDL and the system each say
+(keys[scancode], buttons[button]: a bit each layer, host_input.h), the
+layers read and the buttons the system's can say anything of: host_sdl.c */
+unsigned int host_sdl_input_state(unsigned char *keys, int count, unsigned char *buttons, int button_count);
 int host_sdl_set_clipboard_text(const char *text);
 void host_sdl_get_clipboard_text(char *buffer, unsigned int size);
 int host_sdl_open_url(const char *url);
@@ -161,7 +161,18 @@ the host has released up to position; the stream ended */
 int host_render_stream_open(unsigned int ring);
 void host_render_stream_submit(unsigned int flags);
 void host_render_stream_wait(unsigned int position);
+/* (display.step_in_wait) a step of the game's clock the next wait for the
+display may wake for: due left microseconds from now, its frame whole
+microseconds long and cost of them beside the step (cost 0: none);
+whether the last wait woke for it (once); the rest of the wait after a
+frame woken so, and whether it woke again */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 void host_render_stream_close(void);
+/* (display.frame_generation) the frames the host generated and presented
+between those the game drew, a running count modulo 2^32 */
+unsigned int host_render_stream_frames_generated(void);
 
 /* ---------- Android (android_imports.list) */
 

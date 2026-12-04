@@ -4727,6 +4727,50 @@ limiter left nothing to do on the LFE */
 #endif
 		return 0;
 	}
+	/* "render-hrtf": hrtf_run's calls as hrtf-simd makes them (held, ramped,
+	crossfading, stereo and 5.1, noise and silence long enough for the low
+	passes to come to rest), each call's output, parameters, lines and low
+	passes, as floats: to compare with another dsound_sdl.c's (MIXER_SOURCE) */
+	CASE("render-hrtf")
+	{
+		static float signal[HRTF_SIMD_FRAMES], out[HRTF_SIMD_FRAMES * 6];
+		static float kept[2][HRTF_FRAMES], bands[HRTF_BANDS - 1][2];
+		struct hrtf_parameters current, place[4];
+		int call, frame;
+
+		hrtf_initialize();
+		hrtf_place(0.6f, 0.1f, 0.8f, 100.0f, FALSE, &place[0]);
+		hrtf_place(-0.4f, 0.0f, 0.9f, 3.0f, FALSE, &place[1]);
+		hrtf_place(0.0f, 0.9f, -0.2f, 1.0f, TRUE, &place[2]);
+		hrtf_place(-0.9f, -0.3f, 0.1f, 20.0f, TRUE, &place[3]);
+		place[0].pair[0] = 0.7f; place[0].pair[1] = 0.3f;
+		place[1].pair[0] = 0.2f; place[1].pair[1] = 0.9f;
+		place[2].pair[0] = 1.0f; place[2].pair[1] = 0.0f;
+		place[3].pair[0] = 0.5f; place[3].pair[1] = 0.5f;
+		current = place[0];
+		for (call = 0; call < 400; call++)
+		{
+			unsigned long frames = call % 7 == 3 ? 37 : call % 13 == 6 ? 2 : HRTF_SIMD_FRAMES;
+			unsigned long ramp = call % 5 == 0 ? 0 : call % 5 == 1 ? frames / 3 : call % 5 == 2 ? frames * 2 : frames;
+			float mix = call % 9 == 4 ? 0.2f : 1.0f, ramp_mix = call % 9 == 4 ? 0.01f : 0.0f;
+
+			output_channels = call % 11 < 6 ? 2 : 6;
+			random_state = 900 + call;
+			if (call % 50 < 30)
+				for (frame = 0; frame < (int)frames; frame++)
+					signal[frame] = 0.25f * (float)random_uniform();
+			else
+				memset(signal, 0, sizeof(signal));
+			memset(out, 0, sizeof(out));
+			hrtf_run(&current, kept, bands, signal, out, frames, ramp, &place[call % 4], mix, ramp_mix, 1.0f);
+			fwrite(out, sizeof(float), frames * output_channels, stdout);
+			fwrite(&current, sizeof(current), 1, stdout);
+			fwrite(kept, sizeof(kept), 1, stdout);
+			fwrite(bands, sizeof(bands), 1, stdout);
+		}
+		output_channels = 2;
+		return 0;
+	}
 	/* "bench [voices] [out of earshot] [indoor|outdoor] [hrtf] [spread|mixed]":
 	through the HRTF, the 3D voices'; spread or mixed, placed stereo voices */
 	CASE("bench")

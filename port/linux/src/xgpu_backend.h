@@ -149,6 +149,10 @@ struct xgpu_backend_frame_times
 };
 
 int xgpu_backend_frame_times(struct xgpu_backend_frame_times *times);
+/* (display.frame_generation) the frames the backend generated and presented
+between those the game drew, a running count modulo 2^32 (0 where it
+generates none): the frames shown are the game's presented and these */
+unsigned long xgpu_backend_frames_generated(void);
 /* the number of the last frame handed to the backend (xgpu_backend_frame_end:
 the stream's frames_submitted; 0 none), and each recent frame's own GPU
 time by its number (NULL while the backend has no stream): the running
@@ -256,6 +260,20 @@ begun (XGPU_WORLD_AO_PREPASS_BEGIN), and ended (_END, pass), nonzero where
 it is played again (0: drawn as the pre-pass's alone, the surfaces to be
 walked again) */
 int xgpu_backend_world_ao_walk(int phase, xgpu_target target, const struct xgpu_world_ao_pass *pass);
+/* the ray-traced lighting's compose (the backend's material pass, M3): the
+structure's passes it lights (xgpu_stream.h's XGPU_WORLD_RT_PASS_*, the draw
+uniforms' material[1]) are left out of the window it composed, so the game
+need not send them. lit: the pre-pass about to begin (or begun) is one the
+compose lights (the light pass on, its material draws in the twins' place:
+the backend's material.replaces); told before its BEGIN. Then, as the
+backend decides it: a structure pass's draw into color left out of the
+walk (the pre-pass's: a lightmap draw whose material draw is drawn in its
+place, never played again as the surfaces'), or after it (the window's
+owner the compose: the backend's material.owned, kept until another
+colour is drawn into) */
+void xgpu_backend_compose_lit(int lit);
+int xgpu_backend_compose_walk_leaves_out(xgpu_target color);
+int xgpu_backend_compose_leaves_out(xgpu_target color);
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): a window's objects
 begun or ended (XGPU_MOTION_OBJECTS_BEGIN, _END), and the window's motion
 resolved (_RESOLVE, pass) */
@@ -289,8 +307,9 @@ struct xgpu_backend_rt_texture
 	unsigned int image;
 };
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size);
-/* ... a skinned mesh (the same, its vertices' skinning after it), and the
-frame's poses (xgpu_stream.h's struct xgpu_world_rt_pose) */
+/* ... a skinned mesh (the same, its vertices' skinning and its nodes'
+default inverses after it), and the poses that changed this frame
+(xgpu_stream.h's struct xgpu_world_rt_pose) */
 struct xgpu_world_rt_pose;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
@@ -302,6 +321,16 @@ void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_ev
 void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count);
 /* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_COLOURS: words) */
 void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count);
+/* the frame's glows (xgpu_stream.h's WORLD_AO_MESH _GLOWS) */
+struct xgpu_world_rt_glow;
+void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigned long count);
+/* the instances that moved since the last instances or moves sent
+(xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
+struct xgpu_world_ao_instance_move;
+void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count);
+/* facts for the ray-traced scene, count pairs of words (xgpu_stream.h's
+WORLD_AO_MESH _INSTANCE_FACTS or _TEXTURE_FACTS, kind) */
+void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, unsigned long count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */
@@ -833,6 +862,11 @@ void xgpu_backend_visibility_begin(void);
 /* test: the front end's number for the test (never 0, one more each test,
 modulo 2^32), which the count is published with */
 void xgpu_backend_visibility_end(unsigned long slot, float area, int views, int samples, unsigned long test);
+/* a visibility test of slot counted by rays instead of drawn (xgpu_stream.h's
+VISIBILITY_RAYS: its count in rays, published with test), where the backend
+has ray queries (xgpu_backend_capabilities' ray_queries) */
+void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const float eye[3], const float corner[3],
+	const float across[3], const float down[3], unsigned long width, unsigned long height);
 /* the latest count known for the slot (0: none yet; at most
 XGPU_VISIBILITY_COUNT_MOST), and in test the number of the test it is of
 (0: none yet): the count is of that test or a later one of the slot.
@@ -852,6 +886,19 @@ void xgpu_backend_present(xgpu_target back_buffer);
 /* after either present: textures, streamed data and counters for the
 next frame */
 void xgpu_backend_frame_end(void);
+/* (display.step_in_wait) the game's step of its clock that the host's wait
+for the display, in xgpu_backend_frame_end's submit, may wake for: lead
+(main.c's main_frame_step_lead) gives when it falls due, microseconds from
+now, the whole time of the frame that runs it and that frame's work beside
+the step, each with its margin, or FALSE for none; whether the last wait
+woke for it (the frame's time still to come: sdl_platform.c's
+platform_video_swap waits no more, and a frame of the game's runs the
+step); and the rest of that wait, after such a frame, TRUE where a step
+woke it again */
+void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds));
+int xgpu_backend_frame_woken_for_step(void);
+int xgpu_backend_frame_step_wait(void);
 
 /* ---------- enhanced dynamic lights (display.dynamic_lights)
 
@@ -973,6 +1020,9 @@ void xgpu_backend_rt_bounce(const struct xgpu_rt_bounce *bounce);
 lights, xgpu_stream.h's struct xgpu_stream_lt_light each (at most
 XGPU_STREAM_LT_LIGHTS_MAXIMUM), and the game's count of lists sent; copied */
 void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned int frame);
+/* a window's fog for the light pass's medium (xgpu_stream.h's FOG: its
+plane, atmospheric, planar and colours rows), before the window's draws */
+void xgpu_backend_fog(const float values[5][4]);
 /* the list's inputs (port/linux/game/lt_lights_inputs.h: bytes of them),
 sent before window's list of frame while the frames are recorded, for the
 replay to build the list again; copied */
@@ -1080,6 +1130,13 @@ void xgpu_backend_loading_art(const unsigned char *rgba, const unsigned char *so
 /* The main menu's scene the loading screen draws (loading_scene.h), copied
 before returning; no bytes return to the picture. */
 void xgpu_backend_loading_scene(const void *data, unsigned long bytes);
+/* debug.agent_link: a developer's command to the host's renderer, played
+between frames in the stream's order (xgpu_stream.h's DEV_COMMAND): "set
+NAME=value -NAME ..." (the HALO_LT_* and HALO_LT2_* settings set or unset,
+read again from the next frame) or "reload <folder>" (the light passes'
+kernels read again from <folder>/<source>.spv). The backend's own: the
+Vulkan one's xgpu_vulkan_dev_command; none, nothing */
+void xgpu_backend_dev_command(const char *text);
 /* The load's progress (0 to 1), as the loading screen's sweep is drawn: the
 picture fades out as it completes, as the original's did. */
 void xgpu_backend_loading_progress(float progress);
@@ -1090,5 +1147,9 @@ void xgpu_backend_loading_mode(int follow_progress);
 /* A line under the loading screen's words: its coverage, width by height
 (a byte a pixel, set at four times the 480 lines' size); NULL: none. */
 void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned long width, unsigned long height);
+/* A piece of the line the host shows while a map's preparation compiles
+shaders (xgpu_stream.h's XGPU_STREAM_GLYPH_*): its coverage, as a caption's. */
+void xgpu_backend_loading_glyph(unsigned int piece, const unsigned char *coverage, unsigned long width,
+	unsigned long height);
 
 #endif

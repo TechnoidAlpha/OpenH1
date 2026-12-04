@@ -46,7 +46,8 @@ completion-record limits. Fork-specific Modern and Xbox-style menus are not
 part of this upstream contribution.
 
 Put the map in the game data root's `mcc_maps` directory, beside `maps` and
-`custom_maps`. For example:
+`custom_maps` (or in the folder `paths.mcc_maps` names, as `paths.custom_maps`
+moves `custom_maps`). For example:
 
 ```text
 maps/                 Xbox game data
@@ -129,10 +130,13 @@ complete map/required resource contents must match the host. Optional
 required.
 
 A package from the Steam Workshop can say which item it is, so a joiner who
-cannot match the host's map is told what to do. The item is the package folder
-when Steam's own name (the item id, all digits) is kept, or a `workshop_id.txt`
-in the folder: the id on the first line and, optionally, the title on the
-second. The host sends the id and title in the map name's reserved tail
+cannot match the host's map is told what to do. The item is a `workshop_id.txt`
+in the folder (the id on the first line and, optionally, the title on the
+second), or the package folder when Steam's own name (the item id, all digits)
+is kept, or else the `ModIdentifier.HostedModIds.SteamWorkshopId` that MCC's
+tools write into the package's `ModInfo.json` (a number or a string, not 0, with
+`Title.Neutral` as its title), so a package copied in under a name of its own
+is still known. The host sends the id and title in the map name's reserved tail
 (`mcc_workshop.c`). The original fork introduced this advisory extension under
 MCC protocol 64. The upstream contribution uses one shared OpenCE protocol, 42,
 including MCC content/metadata digests and checkpoint lifetime fencing; see the
@@ -285,7 +289,8 @@ holds a fixed, curated set of Halo CE collections as data: a name and the ids of
 its items. It does not query current Steam collection membership.
 `game.mcc_collections` (`HALO_MCC_COLLECTIONS=1`) enables these groups by
 default. Reopen the map list after changing it. Imported packages can identify
-their collection through `workshop_id.txt`, without Steam. At the
+their collection through `workshop_id.txt` or their `ModInfo.json`'s Workshop
+id, without Steam. At the
 top of the MCC map menus a collection the player has an item of is a folder
 (`[PRO EDITION]`), before the package folders; it holds the maps of the
 player's items that are in it, by their Workshop titles. An item that is in two
@@ -325,6 +330,12 @@ to gametypes. Split-screen multiplayer skips **MCC SINGLEPLAYER**, just as
 it skips the existing singleplayer categories. These
 are menu routes in the implementation; multiplayer interoperability and
 complete campaigns require gameplay testing.
+
+In the new menus, the campaign's Choose Mission (alone, and co-op's HOST)
+has an **MCC** tab beside **HALO** and **CUSTOM**: the campaign maps of
+`mcc_maps` and of its package folders (campaign mods), each a card with its
+preview, name and description, then the difficulties. A co-op game hosted
+from it is set up as the network host map screen sets one up.
 Without campaign metadata enabled, each selected MCC campaign map remains an
 independent scenario. **CAMPAIGN MISSIONS** under Settings > Network Setup >
 MCC Packages (`game.mcc_campaigns`) is enabled by default to discover Workshop

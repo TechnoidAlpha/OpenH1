@@ -642,7 +642,13 @@ static void weather_particle_system_render(
 			}
 
 			render_marks_next(RENDER_MARK_WEATHER, type_definition->bitmap.index); /* port: debug.render_marks */
-			build_sprites_begin(&sprite_data, type->particle_count, type_definition->bitmap.index, &type_definition->shader, 0);
+			/* port: lit by the ray-traced lighting's light grid where it is
+			drawn, as a particle that is not self-illuminated is (render_sprite.h's
+			_build_sprites_lit_bit: rain and snow are no light of their own, and
+			the classic look draws them in their tint alone, unlit; tagged
+			whatever the setting, which the backend reads) */
+			build_sprites_begin(&sprite_data, type->particle_count, type_definition->bitmap.index, &type_definition->shader,
+				FLAG(_build_sprites_lit_bit));
 
 			for (particle_index = type->first_particle_index; particle_index!=NONE; particle_index = particle->next_particle_index)
 			{

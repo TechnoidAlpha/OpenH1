@@ -98,17 +98,30 @@ void render_sky(
 	struct model *model;
 	struct animation_graph *animation_graph;
 	short i;
+	/* port: display.ray_traced_lighting: where the view sees no sky (an
+	interior), the level's sky drawn all the same, for the light pass's sky
+	map alone (its sky light, from the first frame), never to the screen:
+	halo_sky_light_only; nor its lens flares */
+	short sky_index = render.visible_sky_index;
+	boolean light_only = FALSE;
 
-	if (render.visible_sky_model)
+	if (!render.visible_sky_model)
+	{
+		sky_index = lt_lights_sky_for_light();
+		sky = sky_index != NONE ? scenario_get_sky(sky_index) : NULL;
+		light_only = sky && sky->model.index != NONE;
+	}
+
+	if (render.visible_sky_model || light_only)
 	{
 		match_assert(
 			"c:\\halo\\SOURCE\\render\\render_sky.c",
 			0x26,
 			!render.visible_sky_model || scenario_get_sky(render.visible_sky_index));
 
-		if (render.visible_sky_model)
+		if (render.visible_sky_model || light_only)
 		{
-			sky = scenario_get_sky(render.visible_sky_index);
+			sky = scenario_get_sky(sky_index);
 			model = model_definition_get(sky->model.index);
 			model_get_node_orientations(model, node_orientations);
 
@@ -185,7 +198,7 @@ void render_sky(
 				region_scales[i] = 1.f;
 			}
 
-			for (i = 0; i < sky->lights.count; i++)
+			for (i = 0; !light_only && i < sky->lights.count; i++)
 			{
 				struct sky_light *light = TAG_BLOCK_GET_ELEMENT(
 					&sky->lights,
@@ -273,6 +286,7 @@ void render_sky(
 				vr_render_sky(TRUE);
 			}
 #endif
+			halo_sky_light_only(light_only); /* port */
 			rasterizer_models_begin(TRUE);
 			csmemset(&render_model_lighting, 0, sizeof(render_model_lighting));
 			render_model_lighting.ambient_color = *global_real_rgb_white;
@@ -291,6 +305,7 @@ void render_sky(
 				0,
 				TRUE);
 			rasterizer_models_end();
+			halo_sky_light_only(FALSE); /* port */
 #ifdef HALO_VR
 			{
 				extern void vr_render_sky(boolean sky);

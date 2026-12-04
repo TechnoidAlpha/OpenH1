@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""Build the light-transport kernels for Vulkan (port/linux/vulkan/xgpu_vulkan_lt.c).
+"""Build the ray-traced lighting's kernels for Vulkan (port/linux/vulkan/xgpu_vulkan_lt.c, xgpu_vulkan_lt2.c).
 
 The build makes port/linux/vulkan/lt's SPIR-V (tools/vulkan_build.py: build/<build>/host/shared/lt/
 xgpu_vulkan_lt_shaders.inc, which xgpu_vulkan_lt.c includes: the game needs no shader compiler), so the file is not
 kept in the tree and parallel changes to the GLSL never clash on it:
     python3 tools/vulkan_lt_shaders.py --out <file> [--depfile <file>] [--glslang <glslangValidator>]
     python3 tools/vulkan_lt_shaders.py --check      # every kernel compiles (and passes spirv-val, when it is here)
-glslangValidator is the PATH's unless --glslang (configure.py's: the PATH's, else a pinned release it downloads,
-tools/vulkan_build.py's glslang_validator); spirv-val checks each kernel when it is on the PATH.
+The build compiles with its one pinned glslang (--glslang: tools/vulkan_build.py's, made from its source by the build
+on Linux and macOS, never the computer's own). Run by hand, the compiler is GLSLANG_VALIDATOR, else that pinned one
+when a build has made it, else the PATH's glslangValidator. --check also has spirv-val check each kernel when it is on
+the PATH (the build does not: an older spirv-val than the pinned glslang refuses newer SPIR-V).
 
-The lighting at a reduced resolution (xgpu_vulkan_lt.c's lt_scaled): lt/scale.frag's DOWN and UP.
-E1/E2 (the flashlight's direct light, accumulated by count): lt/e1.vert, a triangle over the window, and lt/e1.frag.
-W3, the denoiser (xgpu_vulkan_denoise.c): lt/denoise_gradient.frag, denoise_temporal.frag, denoise_guide.frag (and
-its FOLD) and denoise_atrous.frag (and its PAIR and FINAL, lt/denoise_pair.glsl),
-with lt/denoise_common.glsl and lt/gradient_pixel.glsl included.
-The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again with LT_INDIRECT (its lights' functions,
-lt/indirect.glsl's main, lt/indirect_cache.glsl's cells), and with LT_PART_GRID, _BOUNCE, _SPECULAR, _CACHE each of
-its modes that light hits alone (e1_indirect_<part>.frag).
-The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
+The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp and .frag, found by name
+(LT2_KERNELS). Around it (xgpu_vulkan_lt.c): the material pass's lt/material_draw.frag, the compose's lt/compose.frag
+over lt/e1.vert's triangle, and the sky map's lt/sky.frag (xgpu_vulkan_lt_sky.c).
+The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp and its windows' lt/omm_windows.comp,
+compute kernels.
+The ray-traced scene's instances written on the GPU (xgpu_vulkan_rt.c): lt/instances.comp, a compute kernel.
+The emitters' list (xgpu_vulkan_rt.c's rt_emitters_gpu_make; lt2's bake): lt/emitters.comp, a compute kernel.
 """
 
 from __future__ import annotations
@@ -38,75 +38,76 @@ FOLDER = ROOT / "port/linux/vulkan/lt"
 # xgpu_vulkan_lt.c's quoted include finds first)
 STALE = FOLDER / "xgpu_vulkan_lt_shaders.inc"
 DEFAULT_OUTPUT = ROOT / "build/lt/xgpu_vulkan_lt_shaders.inc"
-# (the compiler: --glslang, else GLSLANG_VALIDATOR, else the PATH's)
-GLSLANG = os.environ.get("GLSLANG_VALIDATOR") or "glslangValidator"
+# (the compiler: --glslang, else GLSLANG_VALIDATOR, else the build's pinned one (tools/vulkan_build.py's
+# GLSLANG_BINARY) when it is made, else the PATH's)
+sys.path.insert(0, str(ROOT))
+from tools.vulkan_build import GLSLANG_BINARY  # noqa: E402
+PINNED = ROOT / GLSLANG_BINARY
+GLSLANG = os.environ.get("GLSLANG_VALIDATOR") or (str(PINNED) if PINNED.is_file() else "glslangValidator")
 # (the array's name, the source, its defines)
-KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", []),
-           ("lt_denoise_gradient_spirv", "denoise_gradient.frag", []),
-           ("lt_denoise_temporal_spirv", "denoise_temporal.frag", []),
-           # (the workbench's view of the temporal stage: xgpu_vulkan_denoise.c's HALO_LT_DENOISE_PROBE)
-           ("lt_denoise_temporal_probe_spirv", "denoise_temporal.frag", ["PROBE"]),
-           ("lt_denoise_atrous_spirv", "denoise_atrous.frag", []),
-           ("lt_denoise_atrous_pair_spirv", "denoise_atrous.frag", ["PAIR"]),
-           ("lt_denoise_atrous_final_spirv", "denoise_atrous.frag", ["FINAL"]), ("lt_denoise_guide_spirv", "denoise_guide.frag", []),
-           ("lt_denoise_guide_fold_spirv", "denoise_guide.frag", ["FOLD"]),
-           ("lt_indirect_spirv", "e1.frag", ["LT_INDIRECT"]),
-           # (its parts that light hits, a kernel each: lt/indirect.glsl's LT_PART_*, xgpu_vulkan_lt_indirect.c's
-           # indirect_kernel)
-           ("lt_indirect_grid_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID"]),
-           ("lt_indirect_bounce_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE"]),
-           ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
-           ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
-           # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
-           ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
-           # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
-           ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
-           # (the material pass's targets at the lighting's pixels: lt_scaled)
-           ("lt_scale_down_material_spirv", "scale.frag", ["DOWN", "MATERIAL"]),
+KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (the engine's material pass: xgpu_vulkan_stream.c's material_draw, ~/dev/rt2-material-pass.md M1b)
            ("lt_material_draw_spirv", "material_draw.frag", []),
            ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"]),
+           # (and with the check's outputs, HALO_LT_MATERIAL_CHECK: its attachments bound)
+           ("lt_material_draw_check_spirv", "material_draw.frag", ["CHECK"]),
+           ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),
            # (the light applied once, M3: xgpu_vulkan_lt.c's xgpu_vulkan_lt_compose)
-           ("lt_compose_spirv", "compose.frag", [])]
+           ("lt_compose_spirv", "compose.frag", []),
+           # (the sky map: xgpu_vulkan_lt_sky.c)
+           ("lt_sky_spirv", "sky.frag", []),
+           # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
+           ("lt_omm_spirv", "omm.comp", []),
+           # (its windows, found once for each map and alpha reference: lt/omm_windows.comp)
+           ("lt_omm_windows_spirv", "omm_windows.comp", []),
+           # (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*)
+           ("lt_instances_spirv", "instances.comp", []),
+           # (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
+           ("lt_emitters_spirv", "emitters.comp", [])]
+# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag and .comp, found
+# by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
+# xgpu_vulkan_lt2_kernel looks up by its source's name)
+LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
+               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp")]
+# (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
+# (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
+# radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
+# the plain set's)
+LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, ["LT_RQ_PROCEED_FIRST"])
+                    for name, source, _ in LT2_KERNELS]
 
 
 def kernel_name(source: str, defines=()) -> str:
     """the kernel's name in the backend (xgpu_vulkan_lt_kernel's; a reload's <name>.spv): its source's, a variant's
-    with its define (e1.frag's LT_INDIRECT: e1_indirect.frag)"""
-    if "LT_INDIRECT" in defines:
-        for define in defines:
-            if define.startswith("LT_PART_"):
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}.frag")
-        return source.replace(".frag", "_indirect.frag")
-    if "LT_DI" in defines:
-        return source.replace(".frag", "_di.frag")
+    with its defines (material_draw.frag's MODEL: material_draw_model.frag; CHECK: material_draw_check.frag; both:
+    material_draw_model_check.frag)"""
+    stem, dot, suffix = source.rpartition(".")
     if "MODEL" in defines:
-        return source.replace(".frag", "_model.frag")
-    if "MATERIAL" in defines:
-        return source.replace(".frag", "_down_material.frag")
-    for define in ("FOLD", "PAIR", "FINAL", "PROBE", "DOWN", "UP"):
-        if define in defines:
-            return source.replace(".frag", f"_{define.lower()}.frag")
-    return source
+        stem += "_model"
+    if "CHECK" in defines:
+        stem += "_check"
+    return stem + dot + suffix
 
 
-def spirv(source: Path, defines=(), glslang=None) -> bytes:
-    """the kernel's SPIR-V; a GLSL error prints glslang's lines and raises CalledProcessError"""
+def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
+    """the kernel's SPIR-V (checked by spirv-val when validate and it is on the PATH); a GLSL error prints
+    glslang's lines and raises CalledProcessError"""
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
-        made = subprocess.run([glslang or GLSLANG, "-V", "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
+        stage = []
+        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
                                "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)
         if made.returncode:
             sys.stderr.write(made.stdout)
             raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
-        if shutil.which("spirv-val"):
+        if validate and shutil.which("spirv-val"):
             subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(output)], check=True)
         return output.read_bytes()
 
 
-def text(glslang=None) -> str:
+def text(glslang=None, validate=True) -> str:
     lines = [
         "/*",
         "XGPU_VULKAN_LT_SHADERS.INC",
@@ -117,24 +118,36 @@ def text(glslang=None) -> str:
         "",
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), KERNELS))
-    for (name, _, _), words in zip(KERNELS, made):
+        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
+                             KERNELS + LT2_KERNELS + LT2_RADV_KERNELS))
+    for (name, _, _), words in zip(KERNELS + LT2_KERNELS + LT2_RADV_KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
             lines.append("\t" + ", ".join(f"0x{value:08x}" for value in values[start:start + 8]) + ",")
         lines += ["};", ""]
+    # (lt2's kernels by their sources' names: xgpu_vulkan_lt2.c's xgpu_vulkan_lt2_kernel)
+    lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
+                 "lt2_kernels[] = {")
+    for name, source, _ in LT2_KERNELS:
+        radv = name.replace("_spirv", "_radv_spirv")
+        lines.append(f'\t{{ "{source}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
+                     f'sizeof({radv}) / sizeof(uint32_t) }},')
+    lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
     return "\n".join(lines)
 
 
 def depfile_text(output: str) -> str:
-    """the output's sources, for ninja: every GLSL file of the kernels' folder (the includes among them) and this
-    script (read when the build runs, so a new include is in the next build's list)"""
+    """the output's sources, for ninja: every GLSL file of the kernels' folder (the includes among them), this script
+    (read when the build runs, so a new include is in the next build's list), and the folder itself: the lt2
+    kernels are found by name (LT2_KERNELS' glob), so a new lt/lt2_*.comp is no file of the last build's list, and only
+    the folder's own time, which a file added or removed changes, makes the next build run this again"""
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
-    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".glsl"))
+    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".glsl"))
     # (the output as the build named it; the sources relative to where it runs, the checkout)
-    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, Path(__file__)]) + "\n"
+    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, Path(__file__)]) + \
+        "\n"
 
 
 def main() -> int:
@@ -142,15 +155,24 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT,
                         help=f"the file to write (default {DEFAULT_OUTPUT.relative_to(ROOT)})")
     parser.add_argument("--depfile", type=Path, help="also write the output's sources there, for ninja")
-    parser.add_argument("--glslang", help="the glslangValidator to compile with (default: the PATH's)")
+    parser.add_argument("--glslang", help="the glslangValidator to compile with (default: GLSLANG_VALIDATOR, the "
+                        "build's pinned one, the PATH's)")
     parser.add_argument("--check", action="store_true", help="only compile every kernel: fail on an error")
+    parser.add_argument("--spv", type=Path, metavar="FOLDER",
+                        help="instead write each kernel's SPIR-V as FOLDER/<its name>.spv, the files a reload reads "
+                             "(HALO_LT_SHADER_DIR, the replay's rt_reload, debug.agent_link's reload: the plain "
+                             "forms, not the RADV ones, which read the same names)")
+    parser.add_argument("--radv", action="store_true",
+                        help="with --spv: lt2's kernels in their RADV forms (LT_RQ_PROCEED_FIRST) under the plain "
+                             "names, for a reload on a RADV device (its build takes the RADV forms; the plain ones' "
+                             "ray queries crash its pipeline compilers)")
     parser.add_argument("--missing", action="store_true",
                         help="(the build's rule when configure.py had no glslangValidator) say so and fail")
     args = parser.parse_args()
     if args.missing:
-        print("tools/vulkan_lt_shaders.py: no glslangValidator for the light-transport kernels: install glslang "
-              "(apt glslang-tools, brew glslang), or let configure.py download its pinned release (it needs to be "
-              "online once), then run configure.py again", file=sys.stderr)
+        print("tools/vulkan_lt_shaders.py: no glslang for the light-transport kernels: configure.py fetches its "
+              "pinned one (tools/vulkan_build.py; it needs to be online once, and git, CMake and a C++ compiler "
+              "outside Windows): run configure.py again", file=sys.stderr)
         return 1
     if STALE.exists():
         print(f"tools/vulkan_lt_shaders.py: {STALE.relative_to(ROOT)} is made by the build now and not kept in the "
@@ -161,12 +183,24 @@ def main() -> int:
     if not shutil.which(glslang):
         print(f"tools/vulkan_lt_shaders.py: {glslang} not found", file=sys.stderr)
         return 1
+    if args.spv:
+        args.spv.mkdir(parents=True, exist_ok=True)
+        kernels = KERNELS + (LT2_RADV_KERNELS if args.radv else LT2_KERNELS)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+                made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), kernels))
+        except subprocess.CalledProcessError:
+            return 1
+        for (_, source, defines), words in zip(kernels, made):
+            (args.spv / f"{kernel_name(source, defines)}.spv").write_bytes(words)
+        print(f"{len(kernels)} kernels' SPIR-V in {args.spv}")
+        return 0
     try:
-        made = text(glslang)
+        made = text(glslang, validate=args.check)
     except subprocess.CalledProcessError:
         return 1
     if args.check:
-        print(f"{len(KERNELS)} light-transport kernels compile")
+        print(f"{len(KERNELS)} kernels and {len(LT2_KERNELS)} lt2 kernels compile (and lt2's RADV set)")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds

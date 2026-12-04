@@ -50,6 +50,8 @@ static struct
 	boolean scanned;
 	boolean workshop_enabled, campaigns_enabled;
 	short count;
+	/* how many times the folders have been looked through (mcc_maps_generation) */
+	unsigned generation;
 	struct mcc_menu_map maps[MCC_MAPS_MAXIMUM];
 } mcc_menu_catalog;
 
@@ -367,6 +369,7 @@ static void mcc_maps_scan(void)
     mcc_menu_catalog.workshop_enabled = workshop;
     mcc_menu_catalog.campaigns_enabled = campaigns;
     mcc_menu_catalog.scanned=TRUE;
+    mcc_menu_catalog.generation++;
     mcc_menu_catalog.count=0;
     mcc_maps_scan_directory("",FALSE);
     /* The subscribed Steam Workshop items: each map is the level mcc_maps\<item id>\<map name>. */
@@ -480,6 +483,12 @@ short mcc_maps_type_index(short row, boolean campaign)
 	return NONE;
 }
 
+unsigned mcc_maps_generation(void)
+{
+	mcc_maps_scan();
+	return mcc_menu_catalog.generation;
+}
+
 short mcc_maps_find(char const *level_name)
 {
 	short index;
@@ -512,6 +521,12 @@ wchar_t const *mcc_maps_description(short index)
 {
 	mcc_maps_scan();
 	return index >= 0 && index < mcc_menu_catalog.count ? mcc_menu_catalog.maps[index].description : L"";
+}
+
+char const *mcc_maps_item_id(short index)
+{
+	mcc_maps_scan();
+	return index >= 0 && index < mcc_menu_catalog.count ? mcc_menu_catalog.maps[index].item_id : "";
 }
 
 boolean mcc_maps_campaign(short index)
@@ -738,7 +753,35 @@ short mcc_map_browser_index(struct mcc_map_browser const *browser, short row)
 	return row >= 0 && row < browser->count && !browser->folders[row] ? browser->entries[row] : NONE;
 }
 
-void mcc_map_browser_text(struct mcc_map_browser const *browser, short row, wchar_t text[64])
+/* Whether map `index` is in the folder of folder row `row` (as mcc_map_browser_enter opens it). */
+static boolean mcc_map_browser_in_folder(struct mcc_map_browser const *browser, short row, short index)
+{
+	char package[64], other[64];
+
+	if (mcc_menu_catalog.maps[index].campaign != browser->campaign)
+		return FALSE;
+	if (browser->groups[row] != NONE)
+		return mcc_map_in_collection(index, browser->groups[row]);
+	mcc_map_package(browser->entries[row], package);
+	mcc_map_package(index, other);
+	return !csstrcasecmp(package, other) && !mcc_map_in_a_collection(index);
+}
+
+short mcc_map_browser_folder_count(struct mcc_map_browser const *browser, short row)
+{
+	short index, count = 0;
+
+	if (row < 0 || row >= browser->count || !browser->folders[row])
+		return 0;
+	for (index = 0; index < mcc_menu_catalog.count; index++)
+	{
+		if (mcc_map_browser_in_folder(browser, row, index))
+			count++;
+	}
+	return count;
+}
+
+void mcc_map_browser_title(struct mcc_map_browser const *browser, short row, wchar_t text[64])
 {
 	short used = 0, index;
 	char package[64];
@@ -752,7 +795,6 @@ void mcc_map_browser_text(struct mcc_map_browser const *browser, short row, wcha
 	if (browser->folders[row])
 	{
 		mcc_map_folder_name(browser, row, package);
-		text[used++] = '[';
 		if (browser->groups[row] == NONE && mcc_map_package_is_item(package))
 		{
 			char title[STEAM_WORKSHOP_TITLE_SIZE];
@@ -767,12 +809,11 @@ void mcc_map_browser_text(struct mcc_map_browser const *browser, short row, wcha
 			snprintf(package, sizeof(package), "%s", mcc_menu_catalog.maps[index].package_title);
 		else if (browser->groups[row] == NONE && mcc_map_package_is_item(package))
 			snprintf(package, sizeof(package), "MCC package");
-		for (length = 0; package[length] && used < 62; length++)
+		for (length = 0; package[length] && used < 63; length++)
 		{
 			unsigned char c = (unsigned char)package[length];
 			text[used++] = c >= 32 && c < 127 ? c : '?';
 		}
-		text[used++] = ']';
 	}
 	else
 	{
@@ -787,6 +828,25 @@ void mcc_map_browser_text(struct mcc_map_browser const *browser, short row, wcha
 			used++;
 		}
 	}
+	text[used] = 0;
+}
+
+void mcc_map_browser_text(struct mcc_map_browser const *browser, short row, wchar_t text[64])
+{
+	wchar_t title[64];
+	short used = 0, at;
+
+	mcc_map_browser_title(browser, row, title);
+	if (row < 0 || row >= browser->count || !browser->folders[row])
+	{
+		memcpy(text, title, sizeof(title));
+		return;
+	}
+	/* a folder's row: its title in brackets */
+	text[used++] = '[';
+	for (at = 0; title[at] && used < 62; at++)
+		text[used++] = title[at];
+	text[used++] = ']';
 	text[used] = 0;
 }
 

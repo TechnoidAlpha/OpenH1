@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["sphere", "capsule", "box", "reach", "bound", "far", "culling", "skeleton", "permutation", "owner", "baked", "field", "none", "drawn"]
+CASES = ["sphere", "capsule", "box", "reach", "bound", "far", "culling", "skeleton", "permutation", "owner", "baked", "still", "field", "none", "drawn"]
 HEADER = "port/linux/include/world_proxies.h"
 SOURCE = "port/linux/include/world_proxies_source.h"
 GAME = "port/linux/game/world_proxies.c"
@@ -22,8 +22,11 @@ CONTROLS = [
     # a vehicle whose field is on its way shaded by its boxes meanwhile (six times an Apple M2's frame, #651)
     ("boxless = fielded && instance->field_awaited;", "boxless = 0;", "field"),
     # the static scenery's shapes taken among the dynamic objects' by their distance alone
-    ("return baked != candidate->baked ? !baked : distance < candidate->distance;",
+    ("return rank != candidate->rank ? rank < candidate->rank : distance < candidate->distance;",
      "return distance < candidate->distance;", "baked"),
+    # the objects that never move taken among the moving ones' (the ray-traced lighting's movers would shade its bake
+    # with them again)
+    ("return instance->baked ? 2 : instance->still ? 1 : 0;", "return instance->baked ? 2 : 0;", "still"),
     # the sphere's horizon left out
     ("if (k2 > 0.001f)", "if (k2 > 1.0f)", "sphere"),
     # the capsule's tube half as wide

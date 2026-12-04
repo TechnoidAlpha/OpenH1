@@ -501,8 +501,37 @@ struct mcc_subtitles *mcc_subtitles_read_file(const char *path, const char *lang
 	return subtitles;
 }
 
-int mcc_subtitles_pak_path(char *path, unsigned long size)
+/* whether a host path names a file to be read (the platform layer's fopen
+takes host paths; the game's takes Xbox paths) */
+static int pak_readable(const char *path)
 {
+	FILE *file = fopen(path, "rb");
+
+	if (!file)
+		return 0;
+	fclose(file);
+	return 1;
+}
+
+int mcc_subtitles_pak_path(const char *install, const char *maps_pak, char *path, unsigned long size)
+{
+	if (install && install[0])
+	{
+		size_t length = strlen(install);
+		int written;
+
+		/* (the setting's own separator at its end dropped: C:\MCC\, /mnt/mcc/) */
+		while (length > 1 && (install[length - 1] == '/' || install[length - 1] == '\\'))
+			length--;
+		written = snprintf(path, size, "%.*s/%s", (int)length, install, PAK_FILE);
+		if (written > 0 && (unsigned long)written < size && pak_readable(path))
+			return 1;
+	}
+	if (maps_pak && maps_pak[0] && strlen(maps_pak) < size && pak_readable(maps_pak))
+	{
+		snprintf(path, size, "%s", maps_pak);
+		return 1;
+	}
 	return steam_workshop_mcc_file(PAK_FILE, path, size);
 }
 

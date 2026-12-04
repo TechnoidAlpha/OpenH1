@@ -157,6 +157,14 @@ static boolean rasterizer_widget_project_billboard(
 	real radius,
 	real_point3d *projected_center,
 	real_vector2d *projected_axes);
+/* port: (an occlusion test counted by rays) */
+static boolean rasterizer_widget_occlusion_rays(
+	real_point3d const *point,
+	short x0,
+	short y0,
+	short x1,
+	short y1,
+	long index);
 
 /* ---------- globals */
 
@@ -1018,7 +1026,12 @@ long _rasterizer_widget_submit_occlusion_test(
 				32767.0f)));
 
 			pixel_count = MAX(0, (x1 - x0) * (y1 - y0));
-			if (pixel_count > 0)
+			/* port: its pixels counted by rays (rasterizer_widget_port_occlusion_rays) */
+			if (pixel_count > 0 && rasterizer_widget_port_occlusion_rays &&
+				rasterizer_widget_occlusion_rays(point, x0, y0, x1, y1, index))
+			{
+			}
+			else if (pixel_count > 0)
 			{
 				IDirect3DDevice8_BeginVisibilityTest(global_d3d_device);
 				IDirect3DDevice8_Begin(
@@ -1085,6 +1098,89 @@ long _rasterizer_widget_submit_occlusion_test(
 }
 
 /* ---------- private code */
+
+boolean rasterizer_widget_port_occlusion_rays = FALSE;
+
+/* port: a screen point (sx, sy: the window's pixels, as
+rasterizer_widget_project_billboard places them) at the view depth of
+view_point, in the world: its view x and y solved from the projection at
+that depth (exact: the projection is linear in them there) */
+static boolean rasterizer_widget_screen_to_world(
+	real_point3d const *view_point,
+	real sx,
+	real sy,
+	real_point3d *world_point)
+{
+	real const (*p)[4] = global_window_parameters.frustum.projection_matrix;
+	real width = (real)(global_window_parameters.camera.viewport_bounds.x1 -
+		global_window_parameters.camera.viewport_bounds.x0);
+	real height = (real)(global_window_parameters.camera.viewport_bounds.y1 -
+		global_window_parameters.camera.viewport_bounds.y0);
+	real ndc_x, ndc_y, a, b, c, d, e, f, determinant;
+	real_point3d view;
+
+	if (width <= 0.0f || height <= 0.0f)
+		return FALSE;
+	/* (projected_center's inverse: sx = ((x / w + 1) width - 1) / 2,
+	sy = ((1 - y / w) height - 1) / 2) */
+	ndc_x = (2.0f * sx + 1.0f) / width - 1.0f;
+	ndc_y = 1.0f - (2.0f * sy + 1.0f) / height;
+	/* (x = ndc_x w, y = ndc_y w, linear in the view's x and y at its z) */
+	a = p[0][0] - ndc_x * p[0][3];
+	b = p[1][0] - ndc_x * p[1][3];
+	c = ndc_x * (p[2][3] * view_point->z + p[3][3]) - p[2][0] * view_point->z - p[3][0];
+	d = p[0][1] - ndc_y * p[0][3];
+	e = p[1][1] - ndc_y * p[1][3];
+	f = ndc_y * (p[2][3] * view_point->z + p[3][3]) - p[2][1] * view_point->z - p[3][1];
+	determinant = a * e - b * d;
+	if (!(fabs(determinant) > 1.0e-12))
+		return FALSE;
+	view.x = (c * e - b * f) / determinant;
+	view.y = (a * f - c * d) / determinant;
+	view.z = view_point->z;
+	matrix4x3_transform_point(&global_window_parameters.frustum.view_to_world, &view, world_point);
+	return TRUE;
+}
+
+/* port: an occlusion test's pixels x0 to x1, y0 to y1 counted by rays from
+the eye, each to the pixel's point on the view's plane through point
+(pixel centres at whole coordinates, the rectangle's left and top ones
+in it: as its draw covers them), through the ray-traced scene
+(d3d8_visibility_rays); FALSE where it cannot be, and the test is drawn */
+static boolean rasterizer_widget_occlusion_rays(
+	real_point3d const *point,
+	short x0,
+	short y0,
+	short x1,
+	short y1,
+	long index)
+{
+	real_point3d view_point, origin = { 0.0f, 0.0f, 0.0f }, eye, corner, right, below;
+	float eye_words[3], corner_words[3], across[3], down[3];
+
+	matrix4x3_transform_point(&global_window_parameters.frustum.world_to_view, point, &view_point);
+	matrix4x3_transform_point(&global_window_parameters.frustum.view_to_world, &origin, &eye);
+	if (!rasterizer_widget_screen_to_world(&view_point, (real)x0, (real)y0, &corner) ||
+		!rasterizer_widget_screen_to_world(&view_point, (real)x0 + 1.0f, (real)y0, &right) ||
+		!rasterizer_widget_screen_to_world(&view_point, (real)x0, (real)y0 + 1.0f, &below))
+	{
+		return FALSE;
+	}
+	eye_words[0] = eye.x;
+	eye_words[1] = eye.y;
+	eye_words[2] = eye.z;
+	corner_words[0] = corner.x;
+	corner_words[1] = corner.y;
+	corner_words[2] = corner.z;
+	across[0] = right.x - corner.x;
+	across[1] = right.y - corner.y;
+	across[2] = right.z - corner.z;
+	down[0] = below.x - corner.x;
+	down[1] = below.y - corner.y;
+	down[2] = below.z - corner.z;
+	return d3d8_visibility_rays((unsigned long)index, eye_words, corner_words, across, down,
+		(unsigned long)(x1 - x0), (unsigned long)(y1 - y0)) != 0;
+}
 
 static boolean rasterizer_widget_project_billboard(
 	real_point3d const *point,

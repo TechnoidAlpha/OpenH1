@@ -73,6 +73,12 @@ static struct preview_entry *picture(short index)
     return entry;
 }
 
+boolean mcc_menu_preview_found(short index)
+{
+    struct preview_entry *entry=picture(index);
+    return entry && entry->bitmap;
+}
+
 boolean mcc_menu_preview_draw(short index, rectangle2d const *box, rectangle2d const *parent_clip,
     pixel32 color, struct rasterizer_dynamic_screen_geometry_parameters *parameters)
 {

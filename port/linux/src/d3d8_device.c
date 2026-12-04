@@ -32,6 +32,7 @@ Conventions carried over from the Xbox:
 #include "xgpu_images.h"
 #include "xgpu_manifest.h"
 #include "xgpu_stream.h"
+#include "loading_screen.h"
 #include "frame_pacing.h"
 #include "sdl_platform.h"
 #include "halo_ui_pointer.h"
@@ -347,6 +348,35 @@ MetalFX (off, or a GPU without it) 0 is 1, all the display's pixels */
 the setting's: 1 while it is off */
 static float render_scale_dynamic = 1.0f;
 #endif
+/* the upscaler's output, in pixels (the display's times its supersampling:
+screen_mode_choose), for render_scale_dlss_auto */
+static double render_scale_output_pixels;
+#ifdef SUPERSAMPLING
+
+/* display.render_scale's 0 (a computer's default) while NVIDIA DLSS
+upscales the ray-traced lighting (display.temporal_aa "dlss": its Ray
+Reconstruction reconstructing the view, halo_motion_ray_reconstructed, or
+its Super Resolution upscaling it, as with lt2's light, which needs no
+reconstruction: NVIDIA's Auto mode is both techniques'):
+NVIDIA's DLSS Auto mode, the default mode for the output's resolution
+(NVIDIA RTX UI Developer Guidelines, "Default DLSS Mode"; the DLSS
+Programming Guide 310.6.0, 3.2.1): below 1920x1080 none (1, DLAA here),
+up to 2560x1440 Quality (2/3 each way), up to 3840x2160 Performance (1/2),
+above it Ultra Performance (1/3). The quality mode NGX then runs is the one
+whose range holds the ratio (openh1_dlss.c's mode_choose). 0 where it does
+not apply */
+static float render_scale_dlss_auto(void)
+{
+	double pixels = render_scale_output_pixels;
+
+	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
+	{
+		return 0.0f;
+	}
+	return pixels < 1920.0 * 1080.0 ? 1.0f : pixels <= 2560.0 * 1440.0 ? 2.0f / 3.0f :
+		pixels <= 3840.0 * 2160.0 ? 0.5f : 1.0f / 3.0f;
+}
+#endif
 
 /* display.render_scale's fraction, the setting's alone */
 static float render_scale_configured(void)
@@ -370,6 +400,25 @@ static float render_scale_configured(void)
 			else
 				platform_log("render scale: %g", factor);
 		}
+	}
+	/* (0, a computer's default: NVIDIA's DLSS Auto mode while DLSS
+	upscales the ray-traced lighting, as it comes and goes with the
+	settings and the output's size) */
+	if (setting == 0.0f)
+	{
+		static float said = -1.0f;
+		float automatic = render_scale_dlss_auto();
+
+		if (automatic != said)
+		{
+			said = automatic;
+			if (automatic > 0.0f)
+				platform_log("render scale: %.2f (NVIDIA DLSS's Auto mode: %s at %.0f pixels)", automatic,
+					automatic >= 1.0f ? "DLAA" : automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
+					"Ultra Performance", render_scale_output_pixels);
+		}
+		if (automatic > 0.0f)
+			return automatic;
 	}
 #ifdef HALO_MACOS
 	/* (0, the Mac's default: the lower scale while MetalFX upscales, as it
@@ -455,6 +504,11 @@ struct draw_inputs
 	/* the sky being drawn (halo_gpu_preparation_sky), and a visibility test
 	(an occlusion query) around the draws */
 	uint32_t sky, visibility;
+	/* (display.ray_traced_lighting) the sky's draws are for the light
+	pass's sky map alone (halo_sky_light_only): sent as
+	HALO_TIMING_SKY_LIGHT, which the backend captures and never draws to
+	the screen (category_send), so the draw's output depends on it */
+	int32_t sky_light_only;
 	/* display.ambient_occlusion "world": the window's span as the game draws
 	it (WORLD_AO_SPAN_*: halo_world_ao_span), whatever the setting */
 	int32_t world_span;
@@ -508,6 +562,9 @@ static struct
 	display.hdr_ui_nits as last sent to the backend (sent: once at least) */
 	BOOL active, sent;
 	int mode, paper_white_nits, paper_white, ui_nits;
+	/* (the camera's) display.rt_auto_exposure, as last sent (the mode's
+	XGPU_HDR_MODE_AUTO_EXPOSURE) */
+	int auto_exposure;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most; #1123) */
 	int boost;
@@ -619,7 +676,7 @@ static int rt_reflections_wanted(void)
 void halo_rt_reflection(int reflection)
 {
 	/* (the draw's input whatever the setting: draw_inputs' rt_reflection) */
-	inputs.rt_reflection = reflection > 0 && reflection <= HALO_RT_REFLECTION_DYNAMIC_MIRROR ? (uint32_t)reflection : 0;
+	inputs.rt_reflection = reflection > 0 && reflection <= HALO_RT_REFLECTION_REFRACTION ? (uint32_t)reflection : 0;
 }
 
 /* the class the draw traces its reflection as (xgpu.h's
@@ -643,11 +700,20 @@ static DWORD rt_reflection_modes(DWORD texture_modes)
 	return ((DWORD)tag << XGPU_TEXTURE_MODES_RT_REFLECTION_SHIFT) & XGPU_TEXTURE_MODES_RT_REFLECTION;
 }
 
+/* (halo_sky_light_only) the sky's draws for the light pass's sky map
+alone (draw_inputs' sky_light_only) */
+void halo_sky_light_only(int on)
+{
+	inputs.sky_light_only = on != 0;
+}
+
 /* the game's renderer's category, for the backend's timing
-(xgpu_backend_category) */
+(xgpu_backend_category); the sky's (rasterizer.h's
+_rasterizer_profile_model_sky, 1) HALO_TIMING_SKY_LIGHT while it is drawn
+for the light alone */
 static void category_send(int category)
 {
-	xgpu_backend_category(category);
+	xgpu_backend_category(inputs.sky_light_only && category == 1 ? HALO_TIMING_SKY_LIGHT : category);
 }
 
 /* ---------- display.ambient_occlusion "world" (port/linux/game/world_ao.c,
@@ -753,16 +819,18 @@ static struct
 
 /* display.temporal_aa: the upscaler's texture LOD bias at the render
 scale (its fraction of the display's pixels each way), each vendor's: AMD
-FSR's log2 of it less 1 (-1 at the native scale, -1.58 at 0.67), NVIDIA
-DLSS's and Apple MetalFX's log2 of it (0 at the native scale); 0 where the
-window is not upscaled */
+FSR's and NVIDIA DLSS's log2 of it less 1 (-1 at the native scale, -1.58 at
+0.67, -2 at DLSS's Performance 0.5: the DLSS Programming Guide 310.6.0, 3.5,
+its epsilon 0), Apple MetalFX's log2 of it (0 at the native scale); 0 where
+the window is not upscaled */
 static float temporal_lod_bias(void)
 {
 	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
+	int technique = motion_vectors_technique();
 
 	if (!temporal_upscaling() || !(fraction > 0.0f))
 		return 0.0f;
-	return log2f(fraction) - (motion_vectors_technique() == 1 ? 1.0f : 0.0f);
+	return log2f(fraction) - (technique == 1 || technique == 2 ? 1.0f : 0.0f);
 }
 
 /* the draw takes the world's light where its window is given: one of the
@@ -963,6 +1031,9 @@ _Static_assert(sizeof(struct world_rt_mesh_header) == sizeof(struct xgpu_world_r
 	WORLD_RT_MATERIAL_ALPHA_TESTED == XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED &&
 	WORLD_RT_MATERIAL_TWO_SIDED == XGPU_WORLD_RT_MATERIAL_TWO_SIDED &&
 	WORLD_RT_MATERIAL_TRANSPARENT == XGPU_WORLD_RT_MATERIAL_TRANSPARENT &&
+	WORLD_RT_TRANSMISSION_COLOUR == XGPU_WORLD_RT_TRANSMISSION_COLOUR &&
+	WORLD_RT_TRANSMISSION_ALPHA == XGPU_WORLD_RT_TRANSMISSION_ALPHA &&
+	WORLD_RT_TRANSMISSION_MODE_SHIFT == XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT &&
 	WORLD_RT_MATERIAL_MASK_BUMP == XGPU_WORLD_RT_MATERIAL_MASK_BUMP &&
 	WORLD_RT_MATERIAL_MASK_MULTIPURPOSE == XGPU_WORLD_RT_MATERIAL_MASK_MULTIPURPOSE &&
 	WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT == XGPU_WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT &&
@@ -1017,6 +1088,14 @@ void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, 
 }
 
 _Static_assert(WORLD_RT_INSTANCE_COLOUR_ENTRIES == XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES, "the instances' colours");
+_Static_assert(sizeof(struct world_rt_glow) == sizeof(struct xgpu_world_rt_glow) && WORLD_RT_GLOWS == XGPU_WORLD_RT_GLOWS &&
+	WORLD_RT_GLOW == XGPU_WORLD_AO_INSTANCE_GLOW, "the glows");
+
+void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_glows((struct xgpu_world_rt_glow const *)glows, count);
+}
 
 void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
 {
@@ -1024,10 +1103,30 @@ void halo_world_rt_instance_colours(unsigned int const *words, unsigned long cou
 		xgpu_backend_world_rt_instance_colours(words, count);
 }
 
+_Static_assert(WORLD_RT_FACTS_INSTANCES == XGPU_WORLD_AO_MESH_INSTANCE_FACTS &&
+	WORLD_RT_FACTS_TEXTURES == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && WORLD_RT_FACT_STILL == XGPU_WORLD_RT_FACT_STILL,
+	"the renderer's facts");
+
+void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_facts(kind, pairs, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)
 		xgpu_backend_world_ao_mesh_release(id);
+}
+
+_Static_assert(sizeof(struct world_ao_instance_move) == sizeof(struct xgpu_world_ao_instance_move) &&
+	offsetof(struct world_ao_instance_move, index) == offsetof(struct xgpu_world_ao_instance_move, index),
+	"the instances' moves");
+
+void halo_world_rt_instance_moves(struct world_ao_instance_move const *moves, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_instance_moves((struct xgpu_world_ao_instance_move const *)moves, count);
 }
 
 void halo_world_ao_instances(struct world_ao_instance const *instances, unsigned long count)
@@ -1242,6 +1341,8 @@ static void screen_mode_choose(long *width, float scale[2])
 
 			if (factor < panini)
 				factor = panini;
+			/* (the upscaler's output: render_scale_dlss_auto's) */
+			render_scale_output_pixels = (double)display_width * display_height * factor * factor;
 			temporal.factor = render_scale_wanted();
 			screen_supersampling_asked = factor;
 			if (*width * scale[0] * factor > (float)xgpu_backend_capabilities.largest_target)
@@ -2136,6 +2237,8 @@ static struct
 	unsigned long draws, immediate_draws, clears, presents;
 	unsigned long skipped_no_program, skipped_no_target, skipped_link;
 	unsigned long target_changes;
+	/* the structure's draws the compose lights, not sent (compose_left_out) */
+	unsigned long compose_left_out;
 	/* vertex and index bytes drawn from the mirror, and streamed */
 	unsigned long mirrored_bytes, streamed_bytes;
 } stats;
@@ -3256,10 +3359,10 @@ static void hdr_read(void)
 	/* (the settings, read again as they change: config_changes; the
 	display is asked every frame) */
 	static unsigned long read_at = (unsigned long)-1;
-	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read;
+	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read, auto_exposure_read;
 	float headroom = 1.0f;
 	BOOL display = FALSE, active = FALSE;
-	int setting, paper_white, paper_white_nits, ui_nits, mode;
+	int setting, paper_white, paper_white_nits, ui_nits, mode, auto_exposure = 0;
 
 	if (read_at != config_changes())
 	{
@@ -3270,6 +3373,7 @@ static void hdr_read(void)
 		ui_nits_read = (int)config_integer("display.hdr_ui_nits");
 		mode_read = config_string("display.hdr_mode") && !strcmp(config_string("display.hdr_mode"), "punchy") ?
 			XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
+		auto_exposure_read = config_boolean("display.rt_auto_exposure") ? 1 : 0;
 		/* (display.hdr_highlight_boost: the draws' tags take it as they are
 		made, #1123) */
 		hdr.boost = (int)config_integer("display.hdr_highlight_boost");
@@ -3294,6 +3398,10 @@ static void hdr_read(void)
 		{
 			active = TRUE;
 			mode = XGPU_HDR_MODE_CAMERA;
+			/* (display.rt_auto_exposure: the camera's exposure metered and
+			adapted, xgpu_hdr.h's XGPU_HDR_CAMERA_KEY; the bit the backend
+			takes off the mode) */
+			auto_exposure = auto_exposure_read;
 		}
 	}
 #ifdef HALO_VR
@@ -3341,17 +3449,20 @@ static void hdr_read(void)
 	if (active != hdr.active)
 	{
 		platform_log("HDR: %s (display.hdr \"%s\", %s)", active ? "on" : "off", config_string("display.hdr"),
-			mode == XGPU_HDR_MODE_CAMERA ? "the ray-traced lighting's camera" : mode == XGPU_HDR_MODE_PUNCHY ?
+			mode == XGPU_HDR_MODE_CAMERA ? (auto_exposure ? "the ray-traced lighting's camera, its exposure adapting" :
+			"the ray-traced lighting's camera") : mode == XGPU_HDR_MODE_PUNCHY ?
 			"punchy" : "faithful");
 		hdr.active = active;
 		render_targets_evict();
 	}
-	if (!hdr.sent || mode != hdr.mode || paper_white_nits != hdr.paper_white_nits || paper_white != hdr.paper_white ||
-		ui_nits != hdr.ui_nits || active != hdr.active)
+	if (!hdr.sent || mode != hdr.mode || auto_exposure != hdr.auto_exposure || paper_white_nits != hdr.paper_white_nits ||
+		paper_white != hdr.paper_white || ui_nits != hdr.ui_nits || active != hdr.active)
 	{
-		xgpu_backend_hdr(active, mode, paper_white_nits, paper_white, ui_nits);
+		xgpu_backend_hdr(active, mode | (auto_exposure ? XGPU_HDR_MODE_AUTO_EXPOSURE : 0), paper_white_nits,
+			paper_white, ui_nits);
 		hdr.sent = TRUE;
 		hdr.mode = mode;
+		hdr.auto_exposure = auto_exposure;
 		hdr.paper_white_nits = paper_white_nits;
 		hdr.paper_white = paper_white;
 		hdr.ui_nits = ui_nits;
@@ -3742,6 +3853,21 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 	xgpu_backend_visibility_end(index % XGPU_VISIBILITY_TEST_SLOTS, target_scale[0] * target_scale[1], views,
 		target_samples, device.visibility_test_number);
 	return S_OK;
+}
+
+int d3d8_visibility_rays(unsigned long index, float const eye[3], float const corner[3], float const across[3],
+	float const down[3], unsigned long width, unsigned long height)
+{
+	if (!device.gl_ready || inputs.visibility || !xgpu_backend_capabilities.ray_queries || !width || !height ||
+		(unsigned long long)width * height > XGPU_STREAM_VISIBILITY_RAYS_MOST)
+		return FALSE;
+	/* (numbered as D3DDevice_EndVisibilityTest numbers a test) */
+	device.visibility_test_number = (device.visibility_test_number + 1) & 0xffffffffUL;
+	if (!device.visibility_test_number)
+		device.visibility_test_number = 1;
+	xgpu_backend_visibility_rays(index % XGPU_VISIBILITY_TEST_SLOTS, device.visibility_test_number, eye, corner, across,
+		down, width, height);
+	return TRUE;
 }
 
 /* The latest count known for the slot, never pending (the Xbox's waited
@@ -6304,8 +6430,11 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	BOOL light_model = lt_lights_pass_on() != 0;
 
 	inputs.lights_count = 0;
-	dynamic_lights.reach_count = 0;
-	dynamic_lights.model_reach_count = 0;
+	/* (the lights' reach, for the draws parted by it, lights_reach_parted:
+	none found with the ray-traced lighting's light model, whose draws are
+	never parted; -1, as not known) */
+	dynamic_lights.reach_count = light_model ? -1 : 0;
+	dynamic_lights.model_reach_count = light_model ? -1 : 0;
 	dynamic_lights.model_unreached = FALSE;
 	halos->count = 0;
 	if (!halo_dynamic_lights_walked())
@@ -6354,9 +6483,12 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 
 		if (!(light->radius > 0.0f))
 			continue;
-		memcpy(dynamic_lights.model_reach[dynamic_lights.model_reach_count], light->position, 3 * sizeof(float));
-		dynamic_lights.model_reach[dynamic_lights.model_reach_count++][3] = LIGHT_REACH(light->radius);
-		if (!(light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+		if (!light_model)
+		{
+			memcpy(dynamic_lights.model_reach[dynamic_lights.model_reach_count], light->position, 3 * sizeof(float));
+			dynamic_lights.model_reach[dynamic_lights.model_reach_count++][3] = LIGHT_REACH(light->radius);
+		}
+		if (!light_model && !(light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
 		{
 			float *reach = dynamic_lights.reach[dynamic_lights.reach_count];
 
@@ -6740,6 +6872,14 @@ int halo_temporal_dlss_drawn(void)
 	return xgpu_backend_capabilities.temporal_dlss != 0;
 }
 
+/* display.frame_generation "dlss": the renderer generates frames with
+NVIDIA DLSS Frame Generation (the stream's capabilities' temporal_dlss's
+bit 2: xgpu_vulkan_stream.c) */
+int halo_frame_generation_dlss_drawn(void)
+{
+	return (xgpu_backend_capabilities.temporal_dlss & 2) != 0;
+}
+
 int halo_dlss_gpu(void)
 {
 	return xgpu_backend_capabilities.dlss_gpu != 0;
@@ -7042,7 +7182,7 @@ static void manifest_note_basis(const struct vertex_shader_object *program, cons
 	context.environment = inputs.lights_environment ? 1 : 0;
 	context.hdr_category = (uint8_t)inputs.hdr_category;
 	context.hdr_view = inputs.hdr_view ? 1 : 0;
-	context.hdr_kind = (uint16_t)inputs.hdr_kind;
+	context.hdr_kind = (uint32_t)inputs.hdr_kind;
 	/* (display.ambient_occlusion "world"'s, as with it on: its window's
 	span as the game draws it, whatever the setting, as the journal notes
 	it) */
@@ -7147,6 +7287,55 @@ was last prepared */
 static BOOL draw_state_kept_asked;
 static unsigned long prepare_draw_count;
 static unsigned long plain_prepared_count = ~0UL;
+
+/* ---------- the structure's passes the ray-traced lighting's compose lights
+
+With the light pass on, the backend lights the window's structure once (its
+material pass and compose, xgpu_vulkan_stream.c's material.owned and
+compose_skips) and leaves out every draw of the structure's passes whose
+light that applies (the draw uniforms' material[1], XGPU_WORLD_RT_PASS_*:
+the lightmaps, diffuse textures, dynamic lights, specular lightmaps,
+reflections' masks and reflections), and in the pre-pass's walk the
+lightmap draws whose material draw is drawn in their place (their twins,
+never played again as the surfaces'). Those draws are not prepared or sent
+at all: the game's draws would come to the backend only to be dropped. A
+draw left out changes nothing a later draw is drawn with: its state is the
+device's and is prepared at the next draw sent (prepare_draw), as it would
+have been; the target it would have drawn into is still counted as drawn
+into (bind_targets: a later copy of it made again). The compose's own
+rules (xgpu_backend_compose_leaves_out) are the encoder's, as the backend
+applies them. HALO_LT_SEND_COMPOSED=1 sends them all the same (as before). */
+static BOOL compose_left_out(void)
+{
+	static int send = -1;
+	struct render_target_entry *color;
+	int pass = (int)(draw_material[1] + 0.5f), tagged = draw_material[0] >= 0.5f;
+	BOOL out;
+
+	if (pass < (int)XGPU_WORLD_RT_PASS_LIGHTMAP || pass > (int)XGPU_WORLD_RT_PASS_REFLECTION || !device.gl_ready ||
+		preparation.active || journal_recording || journal_playing || xgpu_manifest_recording() ||
+		device.immediate_active)
+		return FALSE;
+	if (send < 0)
+		send = getenv("HALO_LT_SEND_COMPOSED") && atoi(getenv("HALO_LT_SEND_COMPOSED")) == 1;
+	if (send)
+		return FALSE;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return FALSE;
+	/* (the pre-pass's walk: a tagged lightmap draw, MATERIAL_KIND_LIGHTMAP;
+	after it: any of the passes) */
+	out = world_ao.prepass ? tagged && (int)(draw_material[2] + 0.5f) == 3 &&
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number);
+	if (!out)
+		return FALSE;
+	color->last_rendered = device.frame + 1;
+	color->target.written = ++render_target_write_serial;
+	plain_prepared_count = ~0UL;
+	stats.compose_left_out++;
+	return TRUE;
+}
 static BOOL plain_drawing;
 
 void d3d8_draw_state_kept(int kept)
@@ -8132,6 +8321,9 @@ void halo_gpu_prepare(int new_map)
 	lt_lights_update();
 	if (device.gl_ready)
 	{
+		/* (the pieces of the loading screen's line while the preparation
+		compiles shaders: sdl_platform.c) */
+		halo_loading_glyphs_send();
 		xgpu_backend_prepare();
 		rt_shadows_prepare();
 	}
@@ -8742,7 +8934,7 @@ void WINAPI D3DDevice_SetIndices(D3DIndexBuffer *index_data, UINT base_vertex_in
 
 void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_vertex, UINT vertex_count)
 {
-	if (!vertex_count || !prepare_draw(FALSE, primitive_type))
+	if (!vertex_count || compose_left_out() || !prepare_draw(FALSE, primitive_type))
 		return;
 	trace_draw("draw", primitive_type, vertex_count, NULL);
 	setup_streams(start_vertex, vertex_count);
@@ -8956,6 +9148,8 @@ void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT 
 	WORD *reached, *unreached;
 	unsigned long reached_count, unreached_count;
 
+	if (vertex_count && index_data && compose_left_out())
+		return;
 	if (!inputs.lights_environment || !vertex_count || !index_data || dynamic_lights.reach_count < 0 ||
 		!lights_reach_parted())
 	{
@@ -9429,6 +9623,24 @@ int halo_world_ao_prepass_found(void)
 	return device.render_target == &device.back_buffer && device.depth_stencil == &device.depth_buffer;
 }
 
+/* the pre-pass's structure lit by the compose (compose_left_out): the light
+pass on, as the backend has it (xgpu_vulkan_lt_mode: the ray-traced lighting, or the
+game's light lists), its material draws in the twins' place (the backend's
+material_replacing: not HALO_LT_MATERIAL_CHECK=1), the lists sent as the
+pass says (no HALO_LT_LIGHTS) */
+static BOOL compose_lights(void)
+{
+	static int asked = -1;
+
+	if (asked < 0)
+	{
+		const char *check = getenv("HALO_LT_MATERIAL_CHECK"), *lights = getenv("HALO_LT_LIGHTS");
+
+		asked = (check && atoi(check) == 1) || (lights && *lights);
+	}
+	return !asked && xgpu_backend_capabilities.ray_queries && lt_lights_pass_on();
+}
+
 int halo_world_ao_prepass_begin(void)
 {
 	struct render_target_entry *target;
@@ -9437,6 +9649,8 @@ int halo_world_ao_prepass_begin(void)
 		device.depth_stencil != &device.depth_buffer || !(target = render_target_get(&device.back_buffer)))
 		return FALSE;
 	world_ao.prepass = world_ao.sampled = TRUE;
+	/* (whether the compose lights it: compose_left_out) */
+	xgpu_backend_compose_lit(compose_lights());
 	/* (the window's surfaces walked once, played twice; with
 	HALO_WORLD_AO_NO_REPLAY=1, for measuring, walked twice as before) */
 	{
@@ -10497,6 +10711,19 @@ uint64_t d3d_frame_input_time(void)
 	return frame_input_time;
 }
 
+/* the next frame's input read now, not at the last present: a frame woken
+for a step of the game's clock waited on to the next frame's time after
+it (sdl_platform.c's platform_frame_wait), and the frame drawn then reads
+its input at its own start. Else its cost (the pacing's budget) and its
+latency would be counted from the step frame's start, its wait in them */
+void d3d_frame_input_now(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	frame_input_time = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
 /* now, in that clock (debug.latency_log's, game/latency_log.c) */
 uint64_t d3d_frame_clock_now(void)
 {
@@ -10693,15 +10920,17 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	inputs.hdr_view = FALSE;
 	inputs.hdr_category = -1;
 	inputs.hdr_kind = 0;
+	inputs.sky_light_only = FALSE;
 	/* (display.soft_particles: a group cut short leaves the next frame hard) */
 	inputs.soft_group = FALSE;
 	inputs.rt_reflection = 0;
 	if (debug_settings.statistics && device.frame % 60 == 0)
 	{
 		platform_log("frame %lu: %lu draws, %lu immediate, %lu clears, %lu target changes; skipped %lu no program, %lu no target, %lu link; "
-			"%lu KB mirrored, %lu KB streamed",
+			"%lu composed not sent; %lu KB mirrored, %lu KB streamed",
 			device.frame, stats.draws / stats.presents, stats.immediate_draws / stats.presents, stats.clears / stats.presents,
 			stats.target_changes / stats.presents, stats.skipped_no_program, stats.skipped_no_target, stats.skipped_link,
+			stats.compose_left_out / stats.presents,
 			stats.mirrored_bytes / stats.presents / 1024, stats.streamed_bytes / stats.presents / 1024);
 		memset(&stats, 0, sizeof(stats));
 	}

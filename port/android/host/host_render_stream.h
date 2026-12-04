@@ -146,6 +146,8 @@ struct host_render_backend
 	the stream checked); none in the backends (the replay's light-list unit
 	takes them) */
 	void (*lt_inputs)(void *context, const struct xgpu_stream_lt_inputs *record);
+	/* the light pass's fog (xgpu_stream.h's FOG); none: not kept */
+	void (*fog)(void *context, const struct xgpu_stream_fog *record);
 	void (*world_ao_cascades)(void *context, const struct xgpu_stream_world_ao_cascades *record);
 	/* display.ambient_occlusion "ray_traced" (xgpu_stream.h's WORLD_AO_MESH,
 	_INSTANCES: the decoder has checked their sizes, not the instances'
@@ -210,6 +212,11 @@ struct host_render_backend
 
 	void (*visibility_begin)(void *context);
 	void (*visibility_end)(void *context, const struct xgpu_stream_visibility_end *record);
+	void (*visibility_rays)(void *context, const struct xgpu_stream_visibility_rays *record);
+	/* lt2's effects (xgpu_stream.h's LT_EFFECTS) */
+	void (*lt_effects)(void *context, const struct xgpu_stream_lt_effects *record);
+	/* the ray-traced lighting's materials' names (xgpu_stream.h's LT_MATERIAL_NAMES) */
+	void (*lt_material_names)(void *context, const struct xgpu_stream_lt_material_names *record);
 	void (*visibility_frame)(void *context);
 
 	void (*present)(void *context, uint32_t back_buffer);
@@ -226,6 +233,9 @@ struct host_render_backend
 	/* The menu's scene (loading_scene.h), unchecked bytes the backend
 	validates; copied before returning, none clears it. */
 	void (*loading_scene)(void *context, const void *data, uint32_t bytes);
+	/* debug.agent_link's command to the renderer (xgpu_stream.h's
+	DEV_COMMAND): its text, bytes long, not terminated, unchecked */
+	void (*dev_command)(void *context, const char *text, uint32_t bytes);
 	/* the load's progress, 0 to 1 (unchecked: the backend clamps it) */
 	void (*loading_progress)(void *context, float progress);
 	/* the sweep following the progress (1, the Xbox's) or looping (0) */
@@ -233,6 +243,10 @@ struct host_render_backend
 	/* a line under the words: its coverage, width by height (checked;
 	copied before returning); NULL clears it */
 	void (*loading_caption)(void *context, const unsigned char *coverage, uint32_t width, uint32_t height);
+	/* while a map's preparation has compiled shaders for a while: how many
+	it has made of how many asked for so far (nonzero); 0 otherwise, or
+	NULL: no line of it (host_render_stream.c's preparation caption) */
+	int (*preparation_progress)(void *context, uint32_t *done, uint32_t *total);
 
 	/* nonzero if the block and cells are made */
 	int (*dynamic_lights_prepare)(void *context);
@@ -360,6 +374,13 @@ int host_render_stream_open(uint32_t ring);
 void host_render_stream_submit(uint32_t flags);
 /* returns once the host has released up to position */
 void host_render_stream_wait(uint32_t position);
+/* (display.step_in_wait) a step of the game's clock the next wait for the
+display may wake for (cost 0: none); whether the last wait woke for it,
+once; the rest of the wait after a frame woken so, whether it woke again
+(host_render_stream.c) */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 /* ends the render thread after the records submitted (at exit) */
 void host_render_stream_close(void);
 /* tells the backend the process is ending (host_exit) */
@@ -401,6 +422,13 @@ recording's, whose memory after the pipelines' states may be no table) */
 uint32_t host_render_stream_frame_playing(void);
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds);
 void host_render_stream_gpu_frames(int on);
+/* (display.frame_generation) a frame the backend generated presented
+(render thread, or its presenting thread), and the guest's read of the
+running count of them, modulo 2^32 (guest_host.h's import): the frames
+shown that the game did not draw, for its frame rates (the performance
+overlay, display.stats_log, debug.frame_log) */
+void host_render_stream_frame_generated(void);
+unsigned int host_render_stream_frames_generated(void);
 
 /* ---------- pacing by the display (frame_pacing.h)
 

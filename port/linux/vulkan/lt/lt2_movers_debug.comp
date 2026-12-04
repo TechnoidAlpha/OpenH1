@@ -1,0 +1,24 @@
+// LT2_MOVERS_DEBUG.COMP
+//
+// lt2, lane G: lt2_movers.comp with its debug views (HALO_LT2_MOVERS_DEBUG=N, xgpu_vulkan_lt2_movers.c takes it in
+// its place), so that the kernel the frame runs carries none of them:
+//   1  at an object's pixel, the finer cascade about it: magenta the grid not read; else r 1 inside the box, g the
+//      share of its 8 probes filled for their cells, b the share of those in the open
+//   2  the nearest probe's record of its rays (its texel 7), each 1 past 0.05: r the bake's mean light at its hits,
+//      g their mean albedo, b the sky's mean radiance where they left
+//   3  the nearest probe's zeroth band, x 4
+//   4  the screen's quarters: the nearest probe's record's three, and the pixel's light from the grid, by decade
+//   5  the pixel's light from the grid by decade; 6 the nearest probe's light from every side by decade
+//   7  the structure's still light (in a) and the objects' from the grid as greys of their decades; 8 the same with
+//      the structure lit from the grid too
+//   9  at the structure, the grid's light against the bake's (a 0.5 the same, 0 four times darker, 1 four brighter)
+//  10  at the structure, the shapes: 1 none in the window, 0.65 none reaching the tile, 0.35 some
+//  11  at the structure, the nearest shape's centre's distance over 8 world units; 12 the shapes' kinds read
+//  13  as 11, the boxes alone (a vehicle's boxes, or its occlusion field as its box)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define LT2_MOVERS_DEBUG
+#include "lt2_movers_main.glsl"

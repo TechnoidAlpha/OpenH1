@@ -505,6 +505,28 @@ static void effect_programs(void)
 	}
 }
 
+/* the level's water's refraction with the ray-traced lighting: the
+reflection pass's stages, the screen read where the eye's ray bent by the
+ripples meets under the surface (xgpu_spirv.c's water_refraction) */
+static void refraction_programs(void)
+{
+	struct xgpu_pixel_program program;
+	struct xgpu_spirv_options options;
+	struct xgpu_spirv_module module;
+
+	synthetic_base(&program);
+	synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+	synthetic_stage(&program, 1, XGPU_TEXTURE_DOT_PRODUCT, _xgpu_sampler_none);
+	synthetic_stage(&program, 2, XGPU_TEXTURE_DOT_PRODUCT, _xgpu_sampler_none);
+	synthetic_stage(&program, 3, XGPU_TEXTURE_DOT_REFLECT_SPECULAR, _xgpu_sampler_cube);
+	program.rt_reflection = XGPU_RT_REFLECTION_REFRACTION;
+	memset(&options, 0, sizeof(options));
+	options.input_samples = 1;
+	options.light_transport = TRUE;
+	emit("lt-water-refraction", "the ray-traced lighting's water refraction", xgpu_spirv_pixel_shader(&program, &options,
+		&module), &module);
+}
+
 /* anti-aliasing's passes: their vertex shader, FXAA and SMAA's three (as
 tools/vulkan_post_shaders.py checked them, made again here with the rest) */
 /* display.hdr's tags (xgpu_hdr.h), as the front end gives them
@@ -617,6 +639,40 @@ static void hdr_programs(void)
 		emit(name, "the ray-traced lighting's light grid's transparent", xgpu_spirv_pixel_shader(&program, &options,
 			&module), &module);
 	}
+	/* (the level's water's reflection with the ray-traced lighting: its
+mirror ray's texel, and its tints weighed by each pixel's view of its
+ripples, handed over in the second combiner's unique constants, or not:
+xgpu_spirv.c's water_fresnel) */
+	for (tag = 0; tag < 2; tag++)
+	{
+		synthetic_base(&program);
+		synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+		synthetic_stage(&program, 1, XGPU_TEXTURE_DOT_PRODUCT, _xgpu_sampler_none);
+		synthetic_stage(&program, 2, XGPU_TEXTURE_DOT_PRODUCT, _xgpu_sampler_none);
+		synthetic_stage(&program, 3, XGPU_TEXTURE_DOT_REFLECT_SPECULAR, _xgpu_sampler_cube);
+		program.combiners[0].portions[0].inputs[2].reg = XGPU_REGISTER_C0;
+		program.combiner_count = 2;
+		program.combiners[1] = program.combiners[0];
+		program.combiners[1].c0 = program.combiners[1].c1 = (unsigned char)tag;
+		program.rt_reflection = XGPU_RT_REFLECTION_WATER;
+		memset(&options, 0, sizeof(options));
+		options.input_samples = 1;
+		options.light_transport = TRUE;
+		snprintf(name, sizeof(name), "lt-water%u", tag);
+		emit(name, "the ray-traced lighting's water reflection", xgpu_spirv_pixel_shader(&program, &options, &module),
+			&module);
+	}
+	/* (display.rt_reflections' traced texel, its ray's candidates taken
+where their alpha passes and never a transparent one: xgpu_spirv.c's
+rt_candidate_commits) */
+	synthetic_base(&program);
+	synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+	synthetic_stage(&program, 3, XGPU_TEXTURE_CUBEMAP, _xgpu_sampler_cube);
+	program.rt_reflection = XGPU_RT_REFLECTION_STRUCTURE;
+	memset(&options, 0, sizeof(options));
+	options.input_samples = 1;
+	emit("rt-reflection", "display.rt_reflections' traced texel", xgpu_spirv_pixel_shader(&program, &options, &module),
+		&module);
 }
 
 static void post_programs(void)
@@ -698,6 +754,7 @@ int main(int argc, char **argv)
 	synthetic_vertex_programs(synthetic_vertex);
 	halo_programs();
 	effect_programs();
+	refraction_programs();
 	hdr_programs();
 	post_programs();
 	fclose(index_file);

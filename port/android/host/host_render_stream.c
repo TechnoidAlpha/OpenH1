@@ -81,6 +81,151 @@ static struct
 	int servicing, ready;
 } loading;
 
+/* The line the loading screen shows while a map's preparation compiles
+shaders, "PREPARING SHADERS n OF m" and under it "FIRST START AFTER AN
+UPDATE": lettered here from the pieces the game lettered as the map's
+preparation began (xgpu_stream.h's LOADING_GLYPH: the game waits for the
+preparation's end meanwhile, so it cannot letter the counts itself), the
+counts the backend's (preparation_progress), shown only while the shaders
+take a while to make (their caches did not hold them), and taken away as
+the preparation ends. */
+static struct
+{
+	unsigned char *coverage[XGPU_STREAM_GLYPHS];
+	uint32_t width[XGPU_STREAM_GLYPHS], height[XGPU_STREAM_GLYPHS];
+	uint32_t done, total;
+	int shown;
+} preparation_caption;
+
+static void preparation_caption_piece(unsigned piece, const unsigned char *coverage, uint32_t width,
+	uint32_t height)
+{
+	unsigned char *copy = malloc((size_t)width * height);
+
+	if (!copy)
+		return;
+	memcpy(copy, coverage, (size_t)width * height);
+	free(preparation_caption.coverage[piece]);
+	preparation_caption.coverage[piece] = copy;
+	preparation_caption.width[piece] = width;
+	preparation_caption.height[piece] = height;
+}
+
+/* a piece put on a line at x (its rows from the line's top), the width it took */
+static uint32_t preparation_caption_put(unsigned char *line, uint32_t line_width, uint32_t line_height, uint32_t x,
+	unsigned piece)
+{
+	uint32_t row, height = preparation_caption.height[piece], width = preparation_caption.width[piece];
+
+	if (!preparation_caption.coverage[piece])
+		return 0;
+	for (row = 0; row < height && row < line_height; row++)
+	{
+		uint32_t count = x + width <= line_width ? width : x < line_width ? line_width - x : 0;
+
+		memcpy(line + (size_t)row * line_width + x, preparation_caption.coverage[piece] + (size_t)row * width, count);
+	}
+	return width;
+}
+
+/* the digits of a count, most significant first, as pieces */
+static int preparation_caption_digits(uint32_t value, unsigned pieces[10])
+{
+	unsigned reversed[10];
+	int count = 0, index;
+
+	do
+	{
+		reversed[count++] = XGPU_STREAM_GLYPH_DIGIT_0 + value % 10u;
+		value /= 10u;
+	} while (value && count < 10);
+	for (index = 0; index < count; index++)
+		pieces[index] = reversed[count - 1 - index];
+	return count;
+}
+
+/* the line lettered for these counts and shown (the loading screen's caption) */
+static void preparation_caption_show(const struct host_render_backend *backend, uint32_t done, uint32_t total)
+{
+	unsigned pieces[32];
+	int count = 0, index;
+	uint32_t gap, width = 0, height = 0, second_width, second_height, x, rows;
+	unsigned char *coverage;
+
+	if (!preparation_caption.coverage[XGPU_STREAM_GLYPH_PREPARING] ||
+		!preparation_caption.coverage[XGPU_STREAM_GLYPH_OF])
+	{
+		return;
+	}
+	pieces[count++] = XGPU_STREAM_GLYPH_PREPARING;
+	count += preparation_caption_digits(done, pieces + count);
+	pieces[count++] = XGPU_STREAM_GLYPH_OF;
+	count += preparation_caption_digits(total, pieces + count);
+	for (index = 0; index < count; index++)
+		if (!preparation_caption.coverage[pieces[index]])
+			return;
+	/* (a word's gap: half a digit's width) */
+	gap = preparation_caption.width[XGPU_STREAM_GLYPH_DIGIT_0] / 2;
+	for (index = 0; index < count; index++)
+	{
+		width += preparation_caption.width[pieces[index]];
+		if (preparation_caption.height[pieces[index]] > height)
+			height = preparation_caption.height[pieces[index]];
+	}
+	/* (the gaps: after the words, around "OF") */
+	width += 3 * gap;
+	second_width = preparation_caption.coverage[XGPU_STREAM_GLYPH_FIRST_START] ?
+		preparation_caption.width[XGPU_STREAM_GLYPH_FIRST_START] : 0;
+	second_height = second_width ? preparation_caption.height[XGPU_STREAM_GLYPH_FIRST_START] : 0;
+	rows = height + (second_height ? height / 3 + second_height : 0);
+	if (second_width > width)
+		width = second_width;
+	if (!width || !rows || width > 8192 || rows > 512)
+		return;
+	coverage = calloc((size_t)width * rows, 1);
+	if (!coverage)
+		return;
+	x = 0;
+	for (index = 0; index < count; index++)
+	{
+		x += preparation_caption_put(coverage, width, rows, x, pieces[index]);
+		/* (the gaps: after the words, before and after "OF") */
+		if (pieces[index] == XGPU_STREAM_GLYPH_PREPARING || pieces[index] == XGPU_STREAM_GLYPH_OF ||
+			(index + 1 < count && pieces[index + 1] == XGPU_STREAM_GLYPH_OF))
+		{
+			x += gap;
+		}
+	}
+	if (second_width)
+		(void)preparation_caption_put(coverage + (size_t)(height + height / 3) * width, width,
+			rows - (height + height / 3), (width - second_width) / 2, XGPU_STREAM_GLYPH_FIRST_START);
+	backend->loading_caption(backend->context, coverage, width, rows);
+	free(coverage);
+	preparation_caption.shown = 1;
+	preparation_caption.done = done;
+	preparation_caption.total = total;
+}
+
+/* (as the loading screen is drawn) the line shown, changed or taken away */
+static void preparation_caption_update(const struct host_render_backend *backend)
+{
+	uint32_t done = 0, total = 0;
+
+	if (!backend || !backend->loading_caption || !backend->preparation_progress)
+		return;
+	if (!backend->preparation_progress(backend->context, &done, &total))
+	{
+		if (preparation_caption.shown)
+		{
+			backend->loading_caption(backend->context, NULL, 0, 0);
+			preparation_caption.shown = 0;
+		}
+		return;
+	}
+	if (!preparation_caption.shown || done != preparation_caption.done || total != preparation_caption.total)
+		preparation_caption_show(backend, done, total);
+}
+
 /* The loading picture covers the stream's work while the game waits for
 it, so it never makes the game wait: it is drawn when the guest waits for
 nothing the render thread has yet to do and the stream is played to its
@@ -112,6 +257,7 @@ void host_render_stream_loading_service(void)
 	if (loading_stream_waits() && now - loading.drawn < LOADING_DEFERRED_MOST_NS)
 		return;
 	loading.servicing = 1;
+	preparation_caption_update(loading.backend);
 	loading.frame.elapsed_ns = now - loading.frame.started_ns;
 	loading.frame.serial++;
 	loading_presentation_build(&loading.frame);
@@ -263,9 +409,11 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_LOADING_OWNED] = sizeof(struct xgpu_stream_reply_record),
 	[XGPU_STREAM_LOADING_ART] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_SCENE] = sizeof(struct xgpu_stream_value),
+	[XGPU_STREAM_DEV_COMMAND] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_PROGRESS] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_MODE] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_CAPTION] = sizeof(struct xgpu_stream_value),
+	[XGPU_STREAM_LOADING_GLYPH] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_SKIP] = sizeof(struct xgpu_stream_record),
 	[XGPU_STREAM_INITIALIZE] = sizeof(struct xgpu_stream_reply_record),
 	[XGPU_STREAM_INVALIDATE] = sizeof(struct xgpu_stream_record),
@@ -289,6 +437,10 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_RT_BOUNCE] = sizeof(struct xgpu_stream_rt_bounce),
 	[XGPU_STREAM_LT_LIGHTS] = sizeof(struct xgpu_stream_lt_lights),
 	[XGPU_STREAM_LT_INPUTS] = sizeof(struct xgpu_stream_lt_inputs),
+	[XGPU_STREAM_FOG] = sizeof(struct xgpu_stream_fog),
+	[XGPU_STREAM_VISIBILITY_RAYS] = sizeof(struct xgpu_stream_visibility_rays),
+	[XGPU_STREAM_LT_EFFECTS] = sizeof(struct xgpu_stream_lt_effects),
+	[XGPU_STREAM_LT_MATERIAL_NAMES] = sizeof(struct xgpu_stream_lt_material_names),
 	[XGPU_STREAM_PANINI] = sizeof(struct xgpu_stream_panini),
 	[XGPU_STREAM_WORLD_AO_WINDOW] = sizeof(struct xgpu_stream_world_ao_window),
 	[XGPU_STREAM_WORLD_AO_FIELD] = sizeof(struct xgpu_stream_world_ao_field),
@@ -696,6 +848,11 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		host_loading_scene_dump(start + sizeof(*value), value->value);
 		CALL(loading_scene, start + sizeof(*value), value->value);
 		break;
+	case XGPU_STREAM_DEV_COMMAND:
+		if (value->value > size - sizeof(*value) || value->value > XGPU_STREAM_DEV_COMMAND_MOST)
+			return XGPU_STREAM_ERROR_RECORD;
+		CALL(dev_command, (const char *)(start + sizeof(*value)), value->value);
+		break;
 	case XGPU_STREAM_LOADING_PROGRESS:
 	{
 		float progress;
@@ -726,6 +883,25 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				return XGPU_STREAM_ERROR_RECORD;
 		}
 		CALL(loading_caption, value->value ? start + sizeof(*value) + sizeof(extent) : NULL, extent[0], extent[1]);
+		break;
+	}
+	case XGPU_STREAM_LOADING_GLYPH:
+	{
+		uint32_t head[3];
+
+		/* (the record padded to its alignment: a piece of any width) */
+		if (value->value < sizeof(head) || value->value > size - sizeof(*value) ||
+			size - sizeof(*value) - value->value >= XGPU_STREAM_RECORD_ALIGNMENT)
+		{
+			return XGPU_STREAM_ERROR_RECORD;
+		}
+		memcpy(head, start + sizeof(*value), sizeof(head));
+		if (head[0] >= XGPU_STREAM_GLYPHS || !head[1] || !head[2] || head[1] > 8192 || head[2] > 256 ||
+			(uint64_t)head[1] * head[2] != value->value - sizeof(head))
+		{
+			return XGPU_STREAM_ERROR_RECORD;
+		}
+		preparation_caption_piece(head[0], start + sizeof(*value) + sizeof(head), head[1], head[2]);
 		break;
 	}
 	case XGPU_STREAM_LOADING_OWNED:
@@ -884,6 +1060,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		CALL(lt_lights, list);
 		break;
 	}
+	case XGPU_STREAM_FOG:
+		CALL(fog, (const void *)start);
+		break;
 	case XGPU_STREAM_LT_INPUTS:
 	{
 		const struct xgpu_stream_lt_inputs *inputs = (const void *)start;
@@ -937,11 +1116,14 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 	{
 		const struct xgpu_stream_world_ao_mesh *mesh = (const void *)start;
 
-		/* (id 0's own kinds: the textures' slots, the poses, and the
-		materials' evaluations and animated values) */
+		/* (id 0's own kinds: the textures' slots, the poses, the
+		materials' evaluations and animated values, the instances' colours
+		and moves, the glows, the facts) */
 		int whole_map = mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_MATERIALS || mesh->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME ||
-			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS;
+			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES ||
+			mesh->kind == XGPU_WORLD_AO_MESH_GLOWS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS ||
+			mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
 			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
@@ -961,7 +1143,15 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				mesh->size < sizeof(struct xgpu_world_rt_mesh)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_POSES &&
 				(mesh->count > XGPU_WORLD_RT_POSES || (uint64_t)mesh->count * sizeof(struct xgpu_world_rt_pose) != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_INSTANCE_COLOURS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES && (mesh->count > XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_ao_instance_move) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_GLOWS && (mesh->count > XGPU_WORLD_RT_GLOWS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_glow) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS && (mesh->count > XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM ||
+				(uint64_t)mesh->count * 8u != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && (mesh->count > XGPU_WORLD_RT_TEXTURES ||
+				(uint64_t)mesh->count * 8u != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_TEXTURE_FACTS ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);
@@ -1263,6 +1453,38 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			return XGPU_STREAM_ERROR_ID;
 		CALL(visibility_end, (const void *)start);
 		break;
+	case XGPU_STREAM_VISIBILITY_RAYS:
+	{
+		const struct xgpu_stream_visibility_rays *rays = (const void *)start;
+
+		if (rays->slot >= XGPU_STREAM_VISIBILITY_SLOTS || !rays->width || !rays->height ||
+			(uint64_t)rays->width * rays->height > XGPU_STREAM_VISIBILITY_RAYS_MOST)
+			return XGPU_STREAM_ERROR_ID;
+		CALL(visibility_rays, rays);
+		break;
+	}
+	case XGPU_STREAM_LT_EFFECTS:
+	{
+		const struct xgpu_stream_lt_effects *effects = (const void *)start;
+
+		if (!effects->count || effects->count > XGPU_STREAM_LT_EFFECTS_MOST ||
+			(uint64_t)effects->count * sizeof(struct xgpu_lt_effect) != effects->size ||
+			!data_inside(decoder, start, size, effects->data, effects->size))
+			return XGPU_STREAM_ERROR_BOUNDS;
+		CALL(lt_effects, effects);
+		break;
+	}
+	case XGPU_STREAM_LT_MATERIAL_NAMES:
+	{
+		const struct xgpu_stream_lt_material_names *names = (const void *)start;
+
+		if (names->count > XGPU_STREAM_LT_MATERIAL_NAMES_MOST ||
+			(uint64_t)names->count * sizeof(struct xgpu_lt_material_name) != names->size ||
+			!data_inside(decoder, start, size, names->data, names->size))
+			return XGPU_STREAM_ERROR_BOUNDS;
+		CALL(lt_material_names, names);
+		break;
+	}
 	case XGPU_STREAM_VISIBILITY_FRAME:
 		CALL0(visibility_frame);
 		break;
@@ -1624,6 +1846,16 @@ static struct
 	void *call_argument;
 	uint32_t call_position;
 	uint64_t calls_run;
+	/* (display.step_in_wait; the game's thread only, under render.lock) a
+	step of the game's clock the next display_wait may wake for, told by
+	host_render_stream_step (due 0: none; taken by the wait that reads
+	it), and whether the last wait woke for it (host_render_stream_step_woken
+	reads it once) */
+	struct
+	{
+		uint64_t due, whole, cost;
+	} step;
+	int step_woken;
 } render =
 {
 	.variable_last = 1,
@@ -2379,7 +2611,12 @@ static void display_wait(uint64_t *start)
 	writes the next frame meanwhile) */
 	uint32_t queued = render.display_paced == HOST_RENDER_DISPLAY_VARIABLE ? FRAME_PACING_VARIABLE_QUEUED :
 		FRAME_PACING_QUEUED;
+	/* (display.step_in_wait: the step told for this wait, taken by it;
+	frame_pacing_step_wake) */
+	uint64_t step_due = render.step.due, step_whole = render.step.whole, step_cost = render.step.cost, wake;
 
+	render.step.due = 0;
+	render.step_woken = 0;
 	if (!render.display_paced)
 		return;
 	clock_gettime(CLOCK_REALTIME, &until);
@@ -2451,9 +2688,14 @@ static void display_wait(uint64_t *start)
 				*start = now;
 				render.ring->waits++;
 			}
+			/* (or until a step of the game's clock falls due first: the
+			game runs it in a frame that draws nothing, then waits on,
+			host_render_stream_step_wait) */
+			wake = frame_pacing_step_wake(now, start_time, step_due, step_whole, step_cost);
 			pthread_mutex_unlock(&render.lock);
-			sleep_until(start_time);
+			sleep_until(wake ? wake : start_time);
 			pthread_mutex_lock(&render.lock);
+			render.step_woken = wake != 0;
 		}
 		return;
 	}
@@ -2483,10 +2725,73 @@ static void display_wait(uint64_t *start)
 			*start = now;
 			render.ring->waits++;
 		}
+		/* (or until a step falls due first, as above) */
+		wake = frame_pacing_step_wake(now, start_time, step_due, step_whole, step_cost);
 		pthread_mutex_unlock(&render.lock);
-		sleep_until(start_time);
+		sleep_until(wake ? wake : start_time);
 		pthread_mutex_lock(&render.lock);
+		render.step_woken = wake != 0;
 	}
+}
+
+static void guest_waited(uint64_t start);
+
+/* (display.step_in_wait, the game's thread) a step of the game's clock
+that the next wait for the display (this frame's submit's, or
+host_render_stream_step_wait's) may wake for: due left microseconds from
+now (0 or less: due already), the frame that runs it whole microseconds
+long and cost of them beside the step, each with its margin (main.c's
+main_frame_step_lead); cost 0: none. The guest tells it before each wait,
+as it has none to tell or one */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds)
+{
+	uint64_t now = monotonic_nanoseconds();
+
+	pthread_mutex_lock(&render.lock);
+	render.step.due = !cost_microseconds ? 0 : left_microseconds > 0 ?
+		now + (uint64_t)left_microseconds * 1000ull : now;
+	render.step.whole = (uint64_t)whole_microseconds * 1000ull;
+	render.step.cost = (uint64_t)cost_microseconds * 1000ull;
+	pthread_mutex_unlock(&render.lock);
+}
+
+/* whether the last wait for the display woke for a step before the frame's
+start, once */
+int host_render_stream_step_woken(void)
+{
+	int woken;
+
+	pthread_mutex_lock(&render.lock);
+	woken = render.step_woken;
+	render.step_woken = 0;
+	pthread_mutex_unlock(&render.lock);
+	return woken;
+}
+
+/* (a frame woken for a step, which drew nothing) the rest of the wait for
+the display, to the next frame's start, which a step told first
+(host_render_stream_step) may wake again: whether it did */
+int host_render_stream_step_wait(void)
+{
+	uint64_t start = 0, paced;
+	int woken;
+
+	if (!render.running)
+		return 0;
+	pthread_mutex_lock(&render.lock);
+	paced = render.display_paced ? monotonic_nanoseconds() : 0;
+	display_wait(&start);
+	if (paced)
+	{
+		render.paced_nanoseconds += monotonic_nanoseconds() - paced;
+		__atomic_store_n(&render.ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u),
+			__ATOMIC_RELEASE);
+	}
+	guest_waited(start);
+	woken = render.step_woken;
+	render.step_woken = 0;
+	pthread_mutex_unlock(&render.lock);
+	return woken;
 }
 
 /* whether the game waits for the render thread, or will: a guest waiting,
@@ -2661,6 +2966,20 @@ void host_render_stream_gpu_time(uint64_t nanoseconds)
 	render.gpu_nanoseconds = nanoseconds;
 	__atomic_store_n(&ring->gpu_microseconds, (uint32_t)(nanoseconds / 1000u), __ATOMIC_RELEASE);
 	__atomic_store_n(&ring->gpu_measured, 1u, __ATOMIC_RELEASE);
+}
+
+/* (display.frame_generation) the frames generated presented: a running
+count, read by the guest at any time */
+static uint32_t frames_generated;
+
+void host_render_stream_frame_generated(void)
+{
+	__atomic_add_fetch(&frames_generated, 1u, __ATOMIC_RELEASE);
+}
+
+unsigned int host_render_stream_frames_generated(void)
+{
+	return __atomic_load_n(&frames_generated, __ATOMIC_ACQUIRE);
 }
 
 uint32_t host_render_stream_frame_playing(void)

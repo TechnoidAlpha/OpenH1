@@ -1,0 +1,82 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// The opacity micromaps' windows (lt/omm.comp's; xgpu_vulkan_rt.c's rt_omm_make): for each map and alpha reference a
+// build's alpha-tested triangles use (a set), for each texel of each of the map's levels, whether any of the 4x4
+// texels from it (wrapped, as lt/omm.comp wraps them) passes the alpha test (its alpha over the reference: 1) and
+// whether any fails (2). lt/omm.comp answers each micro-triangle's box at each level from them, so that each texel
+// is read once for each set instead of once for each micro-triangle and level. An invocation a word of a set's: 16
+// texels in turn, row-major, level after level.
+
+layout(local_size_x = 64) in;
+
+// (xgpu.h, xgpu_spirv.h: the old light pass's)
+#define HIT_MATERIALS (4096u * 4u)
+#define HIT_TEXTURES 512u
+
+// (lt/omm.comp's: the jobs, then each job's set, then each set's record: a material of it, its first word in the
+// windows, its words, 0)
+layout(set = 0, binding = 1, std430) readonly buffer Jobs
+{
+    uint words[];
+} jobs;
+layout(set = 0, binding = 2, std430) writeonly buffer Windows
+{
+    uint words[];
+} windows;
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+
+void main()
+{
+    uint set = gl_WorkGroupID.y;
+    uint record = jobs.words[3] + set * 4u;
+    uint material = jobs.words[record], first = jobs.words[record + 1u], words = jobs.words[record + 2u];
+    uint word = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (word >= words)
+        return;
+    uint at = HIT_MATERIALS + (material << 4);
+    float reference = uintBitsToFloat(table.words[at + 3u]);
+    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    // (its level, and its word in that level's)
+    uint level_word = word;
+    int lod = 0;
+    ivec2 size = ivec2(1);
+    for (; lod < levels; lod++)
+    {
+        size = textureSize(hit_textures[nonuniformEXT(slot)], lod);
+        uint level_words = (uint(size.x) * uint(size.y) + 15u) >> 4;
+        if (level_word < level_words)
+            break;
+        level_word -= level_words;
+    }
+    if (lod >= levels)
+        return;
+    uint texels = uint(size.x) * uint(size.y), bits = 0u;
+    for (uint k = 0u; k < 16u; k++)
+    {
+        uint texel = level_word * 16u + k;
+        if (texel >= texels)
+            break;
+        int x = int(texel % uint(size.x)), y = int(texel / uint(size.x));
+        bool passes = false, fails = false;
+        for (int j = 0; j < 4 && !(passes && fails); j++)
+        {
+            for (int i = 0; i < 4 && !(passes && fails); i++)
+            {
+                float alpha = texelFetch(hit_textures[nonuniformEXT(slot)], ivec2((x + i) % size.x, (y + j) % size.y),
+                    lod).a;
+                if (alpha > reference)
+                    passes = true;
+                else
+                    fails = true;
+            }
+        }
+        bits |= ((passes ? 1u : 0u) | (fails ? 2u : 0u)) << (k * 2u);
+    }
+    windows.words[first + word] = bits;
+}

@@ -591,7 +591,17 @@ int texture_cache_port_identify(
 {
 	struct data_array *array = xbox_texture_cache_globals.textures;
 	struct xbox_texture_cache_texture const *cached;
+	struct bitmap_data const *mcc_bitmap;
 	unsigned long offset;
+
+	/* port: an MCC map's texture, a header of its own (mcc_texture_cache.c),
+	kept by its bitmap as the cache's are; texture_cache_port_load gives it
+	back */
+	if ((mcc_bitmap = mcc_texture_cache_bitmap(texture)) != NULL)
+	{
+		*tag_index = (unsigned long)mcc_bitmap->tag_index;
+		return texture_cache_bitmap_index(mcc_bitmap, bitmap_index);
+	}
 
 	/* (the datum whose texture it is: its array's, and in use) */
 	if (!array || !array->data || array->size <= 0 ||
@@ -614,6 +624,8 @@ int texture_cache_port_identify(
 
 	return texture_cache_bitmap_index(cached->bitmap, bitmap_index);
 }
+
+unsigned long texture_cache_port_evictions;
 
 void *texture_cache_port_load(
 	unsigned long tag_index,
@@ -897,6 +909,8 @@ static void texture_cache_delete_block_proc(
 	datum_delete(
 		xbox_texture_cache_globals.textures,
 		block_index);
+	/* port: counted (texture_cache_port_evictions) */
+	texture_cache_port_evictions++;
 
 	return;
 }

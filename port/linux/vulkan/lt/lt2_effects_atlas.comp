@@ -1,0 +1,31 @@
+// LT2_EFFECTS_ATLAS.COMP
+//
+// lt2, lane I (xgpu_vulkan_lt2_effects.c, lt2_effects.glsl): an effect's bitmap (the texture its draw's stage 0
+// samples, in the slot after the atlas: its view's channels as the draw reads them) into one tile of the atlas
+// (LT2_IMAGE_OWN_EFFECTS, RGBA8: LT2_EFFECTS_TILE texels a side), from its level nearest the tile's size, filtered.
+// One thread a texel of the tile.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// (x the tile)
+#define LT2_OWN uvec4 tile;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_EFFECTS_TILE_TEXELS 128u
+#define LT2_EFFECTS_ACROSS 16u
+
+void main()
+{
+    uvec2 texel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(texel, uvec2(LT2_EFFECTS_TILE_TEXELS))))
+        return;
+    ivec2 size = textureSize(lt2_float[LT2_IMAGE_OWN_EFFECTS + 1], 0);
+    int levels = textureQueryLevels(lt2_float[LT2_IMAGE_OWN_EFFECTS + 1]);
+    float lod = clamp(log2(float(max(max(size.x, size.y), 1)) / float(LT2_EFFECTS_TILE_TEXELS)), 0.0,
+        float(max(levels - 1, 0)));
+    vec2 uv = (vec2(texel) + 0.5) / float(LT2_EFFECTS_TILE_TEXELS);
+    vec4 colour = textureLod(sampler2D(lt2_float[LT2_IMAGE_OWN_EFFECTS + 1], lt2_linear), uv, lod);
+    uvec2 at = uvec2(own.tile.x % LT2_EFFECTS_ACROSS, own.tile.x / LT2_EFFECTS_ACROSS) * LT2_EFFECTS_TILE_TEXELS;
+    imageStore(lt2_float_out[LT2_IMAGE_OWN_EFFECTS], ivec2(at + texel), clamp(colour, 0.0, 1.0));
+}

@@ -76,6 +76,13 @@ their count */
 short perf_overlay_cells(struct perf_overlay_cell cells[PERF_OVERLAY_CELLS]);
 /* debug.timings (off by default), read again when it changes */
 int perf_overlay_timings(void);
+/* (display.frame_generation) the frames the renderer generated and presented
+between those the game drew, a running count modulo 2^32 (0 with it off) */
+unsigned long perf_overlay_frames_generated(void);
+/* the counter's text: the frames the game drew a second, and where more
+were shown (frame generation's between them), both ("54 drawn / 108
+shown") */
+void perf_overlay_counter_text(long drawn, long shown, char *text, short size);
 
 /* a CPU section's name (profile_enter's, PROFILE_SECTION's) as the overlay
 shows it: a short label in capitals, the developer console's name kept */

@@ -46,6 +46,15 @@ enum
 	position, forward and up its corners (wound to glow toward their
 	normal); power its radiance (linear, the pass's units) */
 	XGPU_LT_LIGHT_OBJECT_EMITTER,
+	/* the BSP's default lighting (lt_lights_inputs.h's has_default), not a
+	light of the list, one a list at most: position its ambient, color and
+	forward its first distant light's colour and the direction its light
+	travels, power and up its second's; as the tag stores them
+	(display-encoded, the lightmap's units). What the game lights an object
+	with where no lightmap is under it: lt2 lights an object with it where
+	there is no bake (xgpu_vulkan_lt_lights.c's xgpu_vulkan_lt_default
+	_lighting) */
+	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
 };
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags (xgpu_stream.h's): an
 additive part drawn from both sides, which glows toward both */
@@ -84,6 +93,8 @@ enum
 	XGPU_LT_LIGHT_SKY_DOME = 1 << 16,
 	/* (an EMITTER's: its set solved from the lightmap, the level lit live) */
 	XGPU_LT_LIGHT_EMITTER_SOLVED = 1 << 17,
+	/* (xgpu_stream.h's: it can never change, from its tags, #1699) */
+	XGPU_LT_LIGHT_STILL = 1 << 18,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as
@@ -99,6 +110,11 @@ enum
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,   /* a light fixture's (dynamic_lights.c): low word its object's handle */
 };
 
+/* a gel_slot from here on: the gel's cube map, the ray-traced scene's
+texture slot gel_slot - XGPU_LT_GEL_TEXTURE (world_rt.c's world_rt_gel_slot),
+projected by the pass as the game's gel pass projects it */
+#define XGPU_LT_GEL_TEXTURE 0x10000
+
 /* 144 bytes. Positions in world units; directions unit length. */
 struct xgpu_stream_lt_light
 {
@@ -111,8 +127,9 @@ struct xgpu_stream_lt_light
 	leave it out; 0 none) */
 	unsigned int object, owner;
 	/* the gel: its slot in the backend's flashlight table (xgpu.h's
-	XGPU_DYNAMIC_LIGHTS_FLASHLIGHT, the cells' cookie; -1 none), its bitmap
-	tag (-1 none) */
+	XGPU_DYNAMIC_LIGHTS_FLASHLIGHT, the cells' cookie), else its cube map's
+	texture slot plus XGPU_LT_GEL_TEXTURE (-1 none); its bitmap tag (-1
+	none) */
 	int gel_slot, gel_tag;
 	/* where it is drawn (a gel's projection origin), and its emitter's
 	radius (world units) */
@@ -145,21 +162,21 @@ typedef char lt_light_size_assert[sizeof(struct xgpu_stream_lt_light) == 144 ? 1
 enhanced lights, after lights_preprocess_scene): its lights as drawn
 (count of them, the first game_count the rasterizer's, then its copies and
 its own), each one's key, object, owner and whether it is baked. Builds the
-list when it is wanted (HALO_LT_LIGHTS, or the light-transport pass on:
-HALO_LT_E1), sends it, and dumps it (HALO_LT_LIGHTS_DUMP) */
+list when it is wanted (HALO_LT_LIGHTS, or the ray-traced lighting on:
+lt_lights_pass_on), sends it, and dumps it (HALO_LT_LIGHTS_DUMP) */
 struct halo_dynamic_light;
 void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
 	unsigned long const *owners, unsigned char const *baked, long game_count, long count);
 
 /* whether the light-transport pass draws an object's sun shadow, so that
 the game's own (render_objects.c's projected shadow) is not drawn too: the
-pass on with its suns (HALO_LT_E1, HALO_LT_SUN not 0), the object not
+pass on with its suns (the ray-traced lighting, HALO_LT_SUN not 0), the object not
 scenery, its middle in the sky's sun (no structure toward it). Render-only:
 a collision test, nothing changed */
 boolean lt_lights_sun_shadow(long object_index);
 
-/* whether the list is sent (HALO_LT_LIGHTS, or the light-transport pass on:
-HALO_LT_E1): the frame before's registers are then kept for the pre-pass's
+/* whether the list is sent (HALO_LT_LIGHTS, or the ray-traced lighting on:
+lt_lights_pass_on): the frame before's registers are then kept for the pre-pass's
 twins' motion too (motion_vectors.c) */
 boolean lt_lights_sent(void);
 
@@ -173,13 +190,29 @@ visible_radius) */
 long lt_lights_effect_making(long effect_index);
 void lt_lights_effect_light(long light_index);
 void lt_lights_effect_particle(long particle_index);
+/* whether an effect has a glowing particle alive (one the light pass lights
+by as a lamp: lt_lights.c's glowing particles), with the pass on: its light
+is then its particles' own (light_sources.c leaves the effect be) */
+int lt_lights_effect_glows(long effect_index);
+/* whether an object has a glow of its own the pass lights by: a glowing
+particle, particle system or contrail on it, or a lamp of its (world_rt.c's
+object lamps, on its top parent), with the pass on (light_sources.c leaves
+its hand-made lights of it be) */
+int lt_lights_object_glows(long object_index);
+/* a new map: the glowing particles' sprites' means found again */
+void lt_lights_particles_new_map(void);
 
 /* whether the ray-traced lighting (the light-transport pass) is on:
 display.ray_traced_lighting where the GPU has ray queries and the dynamic
-lights are enhanced; HALO_LT_E1, where given, overrides it (debug). Off,
+lights are enhanced. Off,
 nothing of the pass or of the light model it brings runs: the dynamic
 lights, the flashlight and the surfaces are master's */
 int lt_lights_pass_on(void);
+/* (render.c's render_frame) a frame's drawing begun (TRUE) or ended (FALSE):
+between them lt_lights_pass_on is decided once, at the begin, not by a
+setting's lookup at each of its many calls a frame (every object, draw and
+light asks it); outside them, as it is now */
+void lt_lights_pass_frame(int begun);
 /* ... were display.ray_traced_lighting on (lighting) and display.dynamic_lights
 "enhanced" (enhanced 1, 0 not, -1 as the front end took it up): the same
 decision for the menus' choices before they are kept (menu_functions.c's

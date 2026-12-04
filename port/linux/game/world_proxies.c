@@ -70,8 +70,9 @@ struct world_proxies_candidate
 	short slots;
 	long owner;
 	float distance;
-	/* (a static scenery placement the field and its pages hold) */
-	int baked;
+	/* its order (candidate_rank): 0 an object that can move, 1 one that
+	never moves, 2 a static scenery placement the field and its pages hold */
+	int rank;
 };
 
 /* ---------- globals */
@@ -91,6 +92,8 @@ static struct
 	signed char permutations[WORLD_PROXIES_SOURCE_MAXIMUM_NODES];
 	struct world_proxies_candidate candidates[WORLD_PROXY_MAXIMUM_PER_WINDOW];
 	long candidate_count, candidate_slots;
+	/* (the last window's shapes of the objects that can move) */
+	long moving_count;
 } world_proxies;
 
 /* ---------- vectors */
@@ -1279,34 +1282,41 @@ static void view_proxy(struct world_proxy const *proxy)
 	}
 }
 
-/* whether a shape goes before a candidate kept: the dynamic objects'
-first, then the nearer */
-static int candidate_before(int baked, float distance, struct world_proxies_candidate const *candidate)
+/* an instance's candidates' order: the objects that can move first, then
+those that never move, then the static scenery the field holds */
+static int candidate_rank(struct world_proxies_source_instance const *instance)
 {
-	return baked != candidate->baked ? !baked : distance < candidate->distance;
+	return instance->baked ? 2 : instance->still ? 1 : 0;
 }
 
-/* a candidate kept, nearest first (the dynamic objects' first), the
+/* whether a shape goes before a candidate kept: the lower rank first, then
+the nearer */
+static int candidate_before(int rank, float distance, struct world_proxies_candidate const *candidate)
+{
+	return rank != candidate->rank ? rank < candidate->rank : distance < candidate->distance;
+}
+
+/* a candidate kept, nearest first (by rank first: candidate_rank), the
 farthest dropped while the window's slots are short; FALSE if it is not */
-static int candidate_add(struct world_proxy const *proxies, short slots, long owner, float distance, int baked,
+static int candidate_add(struct world_proxy const *proxies, short slots, long owner, float distance, int rank,
 	long maximum)
 {
 	long i;
 
 	while (world_proxies.candidate_slots + slots > maximum && world_proxies.candidate_count > 0 &&
-		candidate_before(baked, distance, &world_proxies.candidates[world_proxies.candidate_count - 1]))
+		candidate_before(rank, distance, &world_proxies.candidates[world_proxies.candidate_count - 1]))
 	{
 		world_proxies.candidate_slots -= world_proxies.candidates[--world_proxies.candidate_count].slots;
 	}
 	if (world_proxies.candidate_slots + slots > maximum || world_proxies.candidate_count >= WORLD_PROXY_MAXIMUM_PER_WINDOW)
 		return 0;
-	for (i = world_proxies.candidate_count; i > 0 && candidate_before(baked, distance, &world_proxies.candidates[i - 1]); i--)
+	for (i = world_proxies.candidate_count; i > 0 && candidate_before(rank, distance, &world_proxies.candidates[i - 1]); i--)
 		world_proxies.candidates[i] = world_proxies.candidates[i - 1];
 	memcpy(world_proxies.candidates[i].proxies, proxies, sizeof(*proxies) * (size_t)slots);
 	world_proxies.candidates[i].slots = slots;
 	world_proxies.candidates[i].owner = owner;
 	world_proxies.candidates[i].distance = distance;
-	world_proxies.candidates[i].baked = baked;
+	world_proxies.candidates[i].rank = rank;
 	world_proxies.candidate_count++;
 	world_proxies.candidate_slots += slots;
 	return 1;
@@ -1426,8 +1436,9 @@ long world_proxies_scene(float const camera_position[3], float reach, struct wor
 		short node_count, shape_index, permutation_count;
 		int fielded = 0;
 
-		/* (a static placement the field holds is the structure's) */
-		if (!set || instance->baked)
+		/* (a static placement the field holds is the structure's; a held
+		weapon its holder's shapes cover) */
+		if (!set || instance->baked || instance->held)
 			continue;
 		node_count = world_proxies_source_nodes(instance->id, world_proxies.frames, WORLD_PROXIES_SOURCE_MAXIMUM_NODES);
 		if (node_count <= 0)
@@ -1469,6 +1480,7 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 	if (maximum > WORLD_PROXY_MAXIMUM_PER_WINDOW)
 		maximum = WORLD_PROXY_MAXIMUM_PER_WINDOW;
 	*dynamic_count = 0;
+	world_proxies.moving_count = 0;
 	if (maximum <= 0 || !proxies || !owners)
 		return 0;
 	frustum = world_proxies_source_frustum(planes);
@@ -1488,7 +1500,9 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 		it comes, faded in) */
 		int fielded = 0, boxless;
 
-		if (!set)
+		/* (nor a held weapon: its holder's shapes cover it, and it would
+		shade the hands holding it) */
+		if (!set || instance->held)
 			continue;
 		node_count = world_proxies_source_nodes(instance->id, world_proxies.frames, WORLD_PROXIES_SOURCE_MAXIMUM_NODES);
 		if (node_count <= 0)
@@ -1532,13 +1546,15 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 			}
 			if (!seen)
 				continue;
-			/* the nearest kept, nearest first: the dynamic objects' first, the
-			static scenery's the field holds after them (world_sdf_scenery_baked:
+			/* the nearest kept, nearest first: the objects' that can move
+			first, then those that never move (the ray-traced lighting's bake
+			has theirs), the static scenery's the field holds after them
+			(world_sdf_scenery_baked:
 			the lightmap pass reads its pages, the objects the field, and only
 			a page without a layer walks them) */
 			sub3(centre, camera_position, offset);
 			distance = length3(offset);
-			candidate_add(placed, slot_count, instance->id, distance, instance->baked, maximum);
+			candidate_add(placed, slot_count, instance->id, distance, candidate_rank(instance), maximum);
 		}
 	}
 	for (c = 0; c < world_proxies.candidate_count; c++)
@@ -1549,7 +1565,8 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 		{
 			proxies[count] = candidate->proxies[j];
 			owners[count] = candidate->owner;
-			*dynamic_count += !candidate->baked;
+			*dynamic_count += candidate->rank < 2;
+			world_proxies.moving_count += candidate->rank == 0;
 		}
 	}
 	/* each owner's slot: the order its first shape has in the window (so
@@ -1568,4 +1585,10 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 			view_proxy(&proxies[i]);
 	}
 	return count;
+}
+
+/* (world_proxies.h) */
+long world_proxies_window_moving(void)
+{
+	return world_proxies.moving_count;
 }

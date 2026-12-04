@@ -51,8 +51,12 @@ the game simulates, nothing sent between machines.
 #include "items/weapon_definitions.h"
 #include "light_sources.h"
 
-/* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
+/* (port/linux/game/lt_lights.c: the ray-traced lighting on; an effect's
+glowing particles, which light as lamps then) */
 int lt_lights_pass_on(void);
+int lt_lights_effect_glows(long effect_index);
+int lt_lights_object_glows(long object_index);
+void lt_lights_particles_new_map(void);
 
 #include <math.h>
 #include <stdlib.h>
@@ -293,6 +297,7 @@ void light_sources_new_map(
 	void)
 {
 	light_sources.found = FALSE;
+	lt_lights_particles_new_map();
 }
 
 static void light_sources_find(
@@ -479,6 +484,10 @@ static void light_sources_effects(
 		struct light_source_effect const *entry;
 
 		if (row < 0)
+			continue;
+		/* (with the ray-traced lighting, an effect whose particles glow
+		lights by them, its real source: lt_lights.c's glowing particles) */
+		if (lt_lights_effect_glows(effect_index))
 			continue;
 		entry = &light_source_effects[row];
 		light_sources_effect_position(object_index, &position);
@@ -674,6 +683,11 @@ static void light_sources_objects(
 			real_point3d position;
 
 			if (light_sources.object_definitions[row] != object->definition_index)
+				continue;
+			/* (with the ray-traced lighting, an object that glows lights by
+			its glow, its real source: lt_lights.c's lamps, the light tree's
+			emitters) */
+			if (lt_lights_object_glows(iterator.index))
 				continue;
 			if (TEST_FLAG(_object_mask_unit, object->object.type) && !(object->object.body_vitality > 0.0f))
 				continue;

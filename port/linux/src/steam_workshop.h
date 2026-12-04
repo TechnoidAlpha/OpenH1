@@ -49,6 +49,10 @@ struct steam_workshop_map
 struct steam_workshop_item_text
 {
 	char title[STEAM_WORKSHOP_TITLE_SIZE];
+	/* ModIdentifier.HostedModIds.SteamWorkshopId, which MCC's tools write when the package is published: 1 to 20
+	decimal digits, not all zeros (a number's text kept as written, past a double's precision, or a string); "" if
+	it has none */
+	char workshop_id[STEAM_WORKSHOP_ID_SIZE];
 	/* Engine is "Halo1" */
 	int halo1;
 	int has_campaign;
@@ -78,8 +82,9 @@ int steam_workshop_read_libraries(const char *text, int length, char (*paths)[ST
 
 /* ---------- the catalog */
 
-#ifdef _WIN32
-/* Windows-only registry reader; keeps Windows SDK headers out of Xbox-facing units. */
+#if defined(_WIN32) || defined(HALO_WINDOWS)
+/* the Steam folders the Windows registry names: port/windows/src/win32_steam_workshop.c, which keeps the Windows
+SDK's headers out of the game's units (the Windows build's guest asks its host for it: port/windows/host) */
 int steam_workshop_windows_roots(char (*paths)[STEAM_WORKSHOP_PATH_SIZE], int maximum);
 #endif
 
@@ -93,8 +98,9 @@ const struct steam_workshop_map *steam_workshop_map(int index);
 if no scanned map belongs to that id */
 int steam_workshop_package_folder(const char *item_id, char *folder, unsigned long size);
 /* Resolve an MCC-relative package/shared resource in place; zero keeps the existing path.
- * Explicit data-root packages/files and beside-level resources retain precedence. */
-int steam_workshop_resource_path(const char *request, const char *data_root, char *path, unsigned long size);
+ * Explicit mcc_maps packages/files and beside-level resources retain precedence. mcc_maps_root is
+ * the mcc_maps folder itself (the data root's, or paths.mcc_maps). */
+int steam_workshop_resource_path(const char *request, const char *mcc_maps_root, char *path, unsigned long size);
 /* the item's title; 1 if some scanned map belongs to the id (the title may still be "") */
 int steam_workshop_item_title(const char *item_id, char *title, unsigned long size);
 /* a file of the MCC install (relative: '/' separators, under its folder, e.g. halo1/prebuild/paks/...) in the

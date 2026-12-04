@@ -148,7 +148,13 @@ def gpu_locked(label, shared):
                     handle.truncate()
                     handle.close()
                 return
-            time.sleep(2)
+            # (every slot taken: said to an idle kept workbench replay holding one, which then gives it up,
+            # tools/rt2_bench_keep.py). The shared hold on gpu.lock is let go while it waits: a slot's owner
+            # about to measure waits for gpu.lock alone, and a waiter holding it shared would never let it
+            (LOCKS / "gpu-wanted").touch()
+            fcntl.flock(gpu, fcntl.LOCK_UN)
+            time.sleep(1)
+            fcntl.flock(gpu, fcntl.LOCK_SH)
 
 
 def git(*arguments, check=True, capture=True, cwd=None):
@@ -208,6 +214,11 @@ def build_env():
     return env
 
 
+def nvidia_rig():
+    """whether this machine's GPU is NVIDIA's (its kernel driver loaded): its builds carry the DLSS add-on"""
+    return Path("/proc/driver/nvidia/version").exists()
+
+
 def cmd_build(argv):
     parser = argparse.ArgumentParser(prog="goat-rig build")
     parser.add_argument("ref", help="a branch, a branch pushed to the mirror, pr/N or a sha")
@@ -224,7 +235,18 @@ def cmd_build(argv):
     if args.windows:
         tree = tree.with_name(tree.name + ".win")
     BUILDS.mkdir(parents=True, exist_ok=True)
-    with locked(f"build-{tree.name}.lock", f"build {args.ref}", f"waiting for another build of {tree.name}"):
+    with locked(f"build-{tree.name}.lock", f"build {args.ref}", f"waiting for another build of {tree.name}"), \
+            contextlib.ExitStack() as pinned:
+        # (the runs using this tree waited for before anything of it changes: its checkout to another commit, its
+        # binaries rebuilt; a build that changes nothing waits for none. tree_runs: a run holds its trees)
+        def hold():
+            if not getattr(hold, "held", False):
+                pinned.enter_context(tree_exclusive(tree))
+                hold.held = True
+
+        ref_file = tree / ".rig-ref"
+        if not ref_file.exists() or ref_file.read_text().split()[-1:] != [sha]:
+            hold()
         with locked("mirror.lock", "worktree"):
             if not (tree / ".git").exists():
                 if tree.exists():
@@ -239,9 +261,18 @@ def cmd_build(argv):
         if args.windows:
             options += windows_cross_options()
         options += shlex.split(args.configure)
+        # (an NVIDIA rig's Linux builds, and every Windows build (bosgame's GPU is NVIDIA's), always with the DLSS
+        # add-on: a recording made with Ray Reconstruction is replayed with it, and a build without it would replay
+        # it with our denoiser, unlike the player's picture)
+        if (args.windows or nvidia_rig()) and "--dlss" not in options:
+            options.append("--dlss")
         configured = tree / "build.ninja"
         stamp = tree / "build" / ".rig-configure"
-        if not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options):
+        # (also when ninja cannot read the build.ninja an earlier commit wrote: it would stop on it before its own
+        # rule could run configure.py again)
+        if (not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options)
+                or subprocess.run(["ninja", "-t", "query", "build.ninja"], cwd=tree, env=build_env(),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
             say(f"configuring {tree.name}")
             with open(tree / "configure.log", "w") as log:
                 if subprocess.run([sys.executable, "configure.py", *options], cwd=tree, env=build_env(),
@@ -251,14 +282,37 @@ def cmd_build(argv):
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(" ".join(options))
         targets = args.targets or (["windows"] if args.windows else DEFAULT_TARGETS)
+        # (a tree whose replay was built keeps it built from the tree's commit: a build of the game alone left it
+        # stale, and every replay of that tree then refused to start, exit 5, until someone built it again)
+        for target, binary in REPLAYS.items():
+            if (tree / binary).exists() and target not in targets and binary not in targets and \
+                    target.startswith("windows") == bool(args.windows):
+                targets = targets + [target]
+        # (and its game with it, where a replay alone was asked for: the game a run plays is the tree's commit's)
+        if not args.windows and (tree / DEFAULT_TARGETS[0]).exists():
+            targets = targets + [t for t in DEFAULT_TARGETS if t not in targets]
+        # (configured --dlss: the DLSS module, its runtimes and license staged beside the binaries whatever the
+        # targets, so a game or a replay built alone never lacks them)
+        if "--dlss" in options:
+            targets = targets + [t for t in dlss_targets(tree, "windows" if args.windows else "linux_x86_64")
+                                 if t not in targets]
         start = time.monotonic()
+        if args.clean or subprocess.run(["ninja", "-n", *targets], cwd=tree, env=build_env(), capture_output=True,
+                                        text=True).stdout.strip().splitlines()[-1:] != ["ninja: no work to do."]:
+            hold()
         with build_slot():
             with open(tree / "build.log", "w") as log:
                 if args.clean:
                     subprocess.run(["ninja", "-t", "clean"], cwd=tree, env=build_env(), stdout=log)
-                status = subprocess.run(["nice", "-n", "10", "ninja", "-j", str(args.jobs), *targets], cwd=tree,
-                                        env=build_env(), stdout=log, stderr=subprocess.STDOUT).returncode
+                status = run_watched(["nice", "-n", "10", "ninja", "-j", str(args.jobs), *targets], tree, log,
+                                     tree / "build.log")
         seconds = time.monotonic() - start
+        if status == BUILD_STALLED:
+            text = (tree / "build.log").read_text(errors="replace").splitlines()
+            print("\n".join(text[-5:]))
+            die(f"build of {args.ref} ({sha[:10]}) timed out: no progress for {BUILD_STALL_SECONDS // 60} minutes "
+                f"(its last step above, killed with its process group; the slot let go): {tree / 'build.log'}",
+                status=1)
         if status:
             text = (tree / "build.log").read_text(errors="replace").splitlines()
             print("\n".join([line for line in text if "error:" in line or "FAILED" in line][:40] or text[-30:]))
@@ -269,6 +323,24 @@ def cmd_build(argv):
     say(f"built {args.ref} ({sha[:10]}) in {seconds:.0f} s")
     print(tree / "build" / ("windows/halo.exe" if args.windows else "linux_x86_64/halo"))
     return tree, sha, seconds
+
+
+# the DLSS add-on's files beside a build's binaries (tools/vulkan_build.py's dlss_module and dlss_module_windows)
+DLSS_FILES = re.compile(r"^build (build/(?:linux_x86_64|windows)/(?:libopenh1_dlss\.so|openh1_dlss\.dll|"
+                        r"libnvidia-ngx-dlss[dg]?\.so\.[0-9.]+|nvngx_dlss[dg]?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
+                        re.MULTILINE)
+# (... a Windows build's, which go into bosgame's VM beside halo.exe and halo_replay.exe: every Windows build has them)
+WINDOWS_DLSS_FILES = ["openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll"]
+
+
+def dlss_targets(tree, folder):
+    """the ninja targets of the DLSS module, its runtimes and license beside build/<folder>'s binaries, read from
+    the tree's build.ninja (any commit's); refused where a tree configured --dlss builds no module there"""
+    files = [f for f in DLSS_FILES.findall((tree / "build.ninja").read_text()) if f.startswith(f"build/{folder}/")]
+    if not any(Path(f).name in ("libopenh1_dlss.so", "openh1_dlss.dll") for f in files):
+        die(f"{tree.name} was configured --dlss but builds no DLSS module in build/{folder} ({tree / 'configure.log'}):"
+            " its replay would draw a Ray Reconstruction recording with our denoiser", status=1)
+    return files
 
 
 def windows_cross_options():
@@ -296,28 +368,111 @@ def seed_third_party(tree):
             return
 
 
-@contextlib.contextmanager
-def build_slot():
-    """at most BUILD_SLOTS builds at a time on this machine"""
+# ---------- a tree's runs and its builds (a build must not replace the binaries under a run that uses them: lane A's
+# reference died, exit 5, when its tree was rebuilt mid-run). A run holds each tree it plays from shared for its
+# whole length (tree_runs); a build that would change a tree holds it exclusive (tree_exclusive), so it waits for
+# that tree's runs to end, and while it waits no new run of that tree starts (the tree's pending lock), so a stream
+# of runs never starves it. Runs of other trees, and builds of other trees, go on.
+
+def _tree_lock(tree, kind):
     LOCKS.mkdir(parents=True, exist_ok=True)
+    return open(LOCKS / f"tree-{Path(tree).name}.{kind}", "a+")
+
+
+@contextlib.contextmanager
+def tree_exclusive(tree):
+    """the tree held for a build: no run of it going, none starting"""
+    pending, runs = _tree_lock(tree, "pending"), _tree_lock(tree, "runs")
+    try:
+        fcntl.flock(pending, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(runs, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"waiting for the runs that use {Path(tree).name} to end before changing it")
+            fcntl.flock(runs, fcntl.LOCK_EX)
+        yield
+    finally:
+        runs.close()
+        pending.close()
+
+
+@contextlib.contextmanager
+def tree_runs(trees):
+    """the trees a run plays from held shared for its length (a build of one waits for it)"""
     handles = []
     try:
-        for slot in range(BUILD_SLOTS):
-            handle = open(LOCKS / f"build-slot-{slot}.lock", "a+")
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                handles.append(handle)
-                break
-            except BlockingIOError:
-                handle.close()
-        if not handles:
-            say(f"waiting for a build slot ({BUILD_SLOTS} builds running)")
-            handle = open(LOCKS / "build-slot-0.lock", "a+")
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            handles.append(handle)
+        for tree in sorted({str(t) for t in trees if t is not None}):
+            gate = _tree_lock(tree, "pending")
+            # (a build waiting for this tree goes first: wait for it, then let it be)
+            fcntl.flock(gate, fcntl.LOCK_SH)
+            runs = _tree_lock(tree, "runs")
+            fcntl.flock(runs, fcntl.LOCK_SH)
+            gate.close()
+            handles.append(runs)
         yield
     finally:
         for handle in handles:
+            handle.close()
+
+
+# a build whose log has not grown for this long is stalled (a hung link: lld-link once spun 32 minutes on one
+# thread, holding a slot while every lane's build queued behind it): killed with its process group, the slot let go
+BUILD_STALL_SECONDS = 600
+BUILD_STALLED = -999
+
+
+def run_watched(command, tree, log, log_path):
+    """command in its own process group, its output into log; its exit status, or BUILD_STALLED once log_path has
+    not grown for BUILD_STALL_SECONDS (the group killed)"""
+    process = subprocess.Popen(command, cwd=tree, env=build_env(), stdout=log, stderr=subprocess.STDOUT,
+                               start_new_session=True)
+    size, changed = -1, time.monotonic()
+    while True:
+        try:
+            return process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        now = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+        if now != size:
+            size, changed = now, time.monotonic()
+        elif time.monotonic() - changed > BUILD_STALL_SECONDS:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            return BUILD_STALLED
+
+
+@contextlib.contextmanager
+def build_slot():
+    """at most BUILD_SLOTS builds at a time on this machine: the first slot free taken, looked for again every
+    few seconds while all are held (a waiter once blocked on slot 0 alone, behind a hung build there, while
+    slot 1 was free)"""
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    handle = None
+    said = False
+    try:
+        while handle is None:
+            for slot in range(BUILD_SLOTS):
+                candidate = open(LOCKS / f"build-slot-{slot}.lock", "a+")
+                try:
+                    fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    handle = candidate
+                    break
+                except BlockingIOError:
+                    candidate.close()
+            if handle is None:
+                if not said:
+                    say(f"waiting for a build slot ({BUILD_SLOTS} builds running)")
+                    said = True
+                time.sleep(3)
+        yield
+    finally:
+        if handle is not None:
             handle.close()
 
 
@@ -326,6 +481,14 @@ def cmd_path(argv):
     parser.add_argument("ref")
     args = parser.parse_args(argv)
     print(game_of(args.ref)[0])
+
+
+def release_tree(tree):
+    """whether a built tree is a release build (configure.py --release writes HALO_RELEASE into build.ninja)"""
+    try:
+        return b"HALO_RELEASE" in (Path(tree) / "build.ninja").read_bytes()
+    except OSError:
+        return False
 
 
 def game_of(ref):
@@ -475,8 +638,15 @@ def cmd_run(argv):
     spec = {"folder": str(folder), "seconds": args.seconds, "delay": args.delay, "online": args.online,
             "netns": bool(netns), "instances": [], "video": args.video, "video_of": args.video_of,
             "size": [width, height], "menu": args.menu is not None}
+    run_trees = []
     for number, (name, ref) in enumerate(instances, start=1):
         binary, tree, is_opence = game_of(ref)
+        run_trees.append(tree)
+        settings = args.env + (groups[number - 1] if number <= len(groups) else [])
+        if tree and any(item.startswith("HALO_DEMO_PLAY=") for item in settings) and not release_tree(tree):
+            # (a demo plays only on the build it was recorded for: a release's demo on a debug build never
+            # starts, and the run times nothing)
+            die(f"{ref} is a debug build and the run plays a demo: goat-rig build {ref} --release")
         address = f"127.0.0.{199 + number}"
         peers = [f"127.0.0.{199 + n}" for n in range(1, len(instances) + 1) if n != number]
         # (the peers too: a socket bound to its own 127.0.0.x hears no datagram sent to 127.255.255.255)
@@ -518,14 +688,15 @@ def cmd_run(argv):
     (folder / "spec.json").write_text(json.dumps(spec, indent=1))
 
     started = time.monotonic()
-    if args.fast:
-        status = play(folder)
-    else:
-        with gpu_locked(args.label, args.shared):
-            who = owner_playing()
-            if who:
-                die("the machine's owner is playing; not starting:", who, status=3)
+    with tree_runs(run_trees):
+        if args.fast:
             status = play(folder)
+        else:
+            with gpu_locked(args.label, args.shared):
+                who = owner_playing()
+                if who:
+                    die("the machine's owner is playing; not starting:", who, status=3)
+                status = play(folder)
     summary, failed = collect(spec, args.keep)
     summary.append(f"run {args.label}: {time.monotonic() - started:.0f} s, in {folder}" +
                    (": FAILED (the render stream's error above)" if failed else ""))
@@ -850,7 +1021,7 @@ BOSGAME = os.environ.get("GOAT_RIG_BOSGAME", "bosgame.fabric")
 BOSGAME_BUILDER = "omarchy"
 # what the Windows build's folder in the VM needs (ci_build.py's package, less the licences)
 WINDOWS_FILES = ["halo.exe", "SDL3.dll", "openh1.assets", "prepared.records", "brokers.txt", "masters.txt",
-                 "relays.txt"]
+                 "relays.txt", *WINDOWS_DLSS_FILES]
 # the run's settings in the VM (winvm's run.ps1 adds HALO_DATA_ROOT, HALO_NET_ADDRESS=127.0.0.1, the dummy audio
 # driver, a 1280x720 window, HALO_GPU_STATS and no vsync): muted, loopback only, port 25150, no updates or services
 BOSGAME_ENV = {

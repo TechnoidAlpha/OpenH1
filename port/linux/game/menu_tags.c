@@ -660,6 +660,8 @@ static char const *const port_function_names[] =
 	"port campaign restart cancel",
 	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints, checkpoint_menu.inc) */
 	"port campaign history",
+	/* (Choose Mission's B: out of MCC's open mod first, campaign_menu.inc's campaign_missions_back) */
+	"port campaign missions back",
 	/* (the main menu's 2V2 browser: doubles_browser.inc) */
 	"port doubles init", "port doubles dispose", "port doubles host", "port doubles find", "port doubles friend",
 	"port doubles join", "port doubles invite", "port doubles x",

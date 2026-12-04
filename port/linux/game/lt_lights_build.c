@@ -37,6 +37,8 @@ void lt_musl_qsort(void *base, size_t count, size_t width, int (*compare)(void c
 
 /* (the one colour rule and the tool's unit, with the unit's powf) */
 #include "lt_light_colour.h"
+/* (a sky light's sun or fill bound, the pass's too) */
+#include "lt_sky_fill.h"
 
 #ifndef NONE
 #define NONE -1
@@ -44,7 +46,65 @@ void lt_musl_qsort(void *base, size_t count, size_t width, int (*compare)(void c
 
 /* (the suns' and the sky's power: the radiosity tool's units, lt_light_colour.h's
 LT_TOOL_K, a level lit live or not (HALO_LT_REAL_SKY=0, checking): the sky
-tag's, never a share fitted to the lightmap) */
+tag's, never a share fitted to the lightmap; the sky's own lights (the narrow
+sun, a wide fill, the dome) by their own readings below) */
+
+/* LT_SKY_SUN_K: the narrow sun's power in the pass's unit, 1, not
+LT_TOOL_K's 1 / pi. Measured per texel on b30's bake (BSP0, 235k texels, the
+tag's sun traced): the lightmap pages are display-encoded, so the bake's light
+is page^2.2. The sun's k by cosine bin, (lit median - blocked median) /
+(luminance x power x cos), below the clip (at most 16% of texels clipped):
+read as page^2.2, 0.88 / 0.88 / 1.00 at cos 0.10 / 0.20 / 0.30, a line
+through the origin with slope about 1; read as page^1, 2.17 / 1.42 / 1.37, no
+line. Above cos 0.45, 66-87% of the sunlit texels clip, which is why the older
+whole-map fits came out near 0.6. So a white surface facing the sun shows
+1 x the tag's power x colour x cos: the tool's sun power is already the light
+it shows, and 1 / pi left the sun about 3x too dark (1747's sunlit sand 0.41x
+the bake). Per-texel R^2 below the clip is weak (the bounce varies under each
+texel); the bin medians carry the decision.
+The wide fill and the dome: their tool powers are RADIANCES, measured on two
+maps' bakes (b30 and a30, the same per-texel method). A fill's power is the
+radiance of its disk, so a white surface facing it shows power x
+sin^2(diameter / 2) (the irradiance of a uniform disk of that half angle,
+over pi): its scale is sin^2(diameter / 2), 0.179 at b30's 50 degrees (b30's
+shade texels fit 0.195 x the fill's power), where 1 / pi was 1.78x too
+bright. The dome's power is the uniform sky's radiance, which the old light pass's
+dome_radiance takes as it is: scale 1, where 1 / pi was about 3.1x too dark.
+The split between the two readings is measured, not tuned: on the bakes, a
+sky light 20 degrees wide or wider reads as its cone's radiance (c10's 20
+degrees, b30's and a30's 50), a narrower one as an irradiance like the sun
+(d20's 10 and 15 degree lights, k about 1; the 0.2-0.4 degree suns). So the
+bound is 20 degrees (lt_sky_fill.h's LT_SKY_FILL_NARROWEST, which the pass's
+kinds share), less 0.1 degree so that a tag's
+20 degrees stored a float's hair under it still counts as a fill; anywhere
+between 15 and 20 degrees fits every bake measured. (Not the old light pass's
+SUN_SPEC_WIDEST, 11.5 degrees, the reflections' split: it would read d20's
+15 degree lights as radiances, about 25x too dark.) (In lt_sky_fill.h, not
+lt_light_colour.h: both its readers are the replay's side, so the
+recordings keep their key.) */
+#define LT_SKY_SUN_K 1.0f
+#define LT_SKY_DOME_K 1.0f
+
+/* a sky light's power in the pass's unit: the narrow sun's an irradiance
+(LT_SKY_SUN_K), a wide fill's its disk's radiance (sin^2 of its half angle:
+above) */
+static float lt_sky_light_scale(float diameter)
+{
+	double half = 0.5 * diameter, square, sine;
+
+	if (diameter < LT_SKY_FILL_NARROWEST)
+		return LT_SKY_SUN_K;
+	/* (sin by its series to x^17 on [0, pi / 2], exact to the float: plain
+	arithmetic, so the game and the replay's unit agree bit for bit without
+	a C library's sin) */
+	if (half > 1.57079632679489662)
+		half = 1.57079632679489662;
+	square = half * half;
+	sine = half * (1.0 - square / 6.0 * (1.0 - square / 20.0 * (1.0 - square / 42.0 * (1.0 - square / 72.0 *
+		(1.0 - square / 110.0 * (1.0 - square / 156.0 * (1.0 - square / 210.0 * (1.0 - square / 272.0))))))));
+	return (float)(sine * sine);
+}
+
 /* the steps of each piece of the integrals below (Simpson's rule, even):
 the integrands are smooth on each piece, so this is exact to the float */
 #define LT_INTEGRAL_STEPS 64
@@ -138,7 +198,8 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		out->id[0] = ((unsigned int)sky_index << 8) | (unsigned int)(index & 0xff);
 		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_SUN << 24;
 		out->kind = XGPU_LT_LIGHT_DIRECTIONAL;
-		out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT;
+		/* (the sky tag's: never changes, #1699) */
+		out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT | XGPU_LT_LIGHT_STILL;
 		out->object = 0xffffffffu;
 		out->gel_slot = -1;
 		out->gel_tag = -1;
@@ -147,9 +208,11 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		lt_left(out);
 		out->cone_inner = out->cone_outer = -1.0f;
 		/* (the colour linearized keeping the tool's luminance: lt_light_colour.h;
-		the tool's irradiance, colour x power, in the pass's unit, LT_TOOL_K) */
+		the tool's irradiance, colour x power, in the pass's unit: the narrow
+		sun's by LT_SKY_SUN_K (1: the bake's pages, display-encoded, show it
+		so), a wide fill's by sin^2 of its half angle (a radiance); above) */
 		lt_light_colour_tool(light->color, colour);
-		out->power_scale = LT_TOOL_K;
+		out->power_scale = lt_sky_light_scale(light->diameter);
 		if (live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		lt_copy3(out->color, light->color[0], light->color[1], light->color[2]);
@@ -174,7 +237,8 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 			out->id[0] = ((unsigned int)sky_index << 8) | 0xffu;
 			out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_SUN << 24;
 			out->kind = XGPU_LT_LIGHT_DIRECTIONAL;
-			out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT | XGPU_LT_LIGHT_REAL_SKY | XGPU_LT_LIGHT_SKY_DOME;
+			out->flags = XGPU_LT_LIGHT_LIGHTMAP_DIRECT | XGPU_LT_LIGHT_REAL_SKY | XGPU_LT_LIGHT_SKY_DOME |
+				XGPU_LT_LIGHT_STILL;
 			out->object = 0xffffffffu;
 			out->gel_slot = -1;
 			out->gel_tag = -1;
@@ -182,11 +246,12 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 			lt_copy3(out->up, 1.0f, 0.0f, 0.0f);
 			lt_left(out);
 			out->cone_inner = out->cone_outer = -1.0f;
-			out->power_scale = LT_TOOL_K;
+			/* (the sky's radiance as it is: LT_SKY_DOME_K, above) */
+			out->power_scale = LT_SKY_DOME_K;
 			lt_copy3(out->color, color[0], color[1], color[2]);
 			lt_light_colour_tool(color, colour);
-			lt_copy3(out->power, colour[0] * power * LT_TOOL_K, colour[1] * power * LT_TOOL_K,
-				colour[2] * power * LT_TOOL_K);
+			lt_copy3(out->power, colour[0] * power * LT_SKY_DOME_K, colour[1] * power * LT_SKY_DOME_K,
+				colour[2] * power * LT_SKY_DOME_K);
 			out->angular_diameter = 3.14159265358979323846f * 2.0f;
 			count++;
 		}
@@ -209,7 +274,7 @@ over the speed of light, u = E / c0, for a point source (its light one way
 at each place). The game's: U = (4 pi / c0) c^2.2 integral_0^r d^2
 A(d / r)^2.2 dd = (4 pi r^3 / c0) c^2.2 J, J = integral_0^1 x^2 A(x)^2.2
 dx. The pass lights a point source of intensity I as I / d^2 times its
-range window W(d / r) = (1 - (d / r)^4)^2 (lt/e1.frag's range_window: the
+range window W(d / r) = (1 - (d / r)^4)^2 (the old light pass's range_window: the
 light ends at the game's reach, smoothly), so the energy it holds inside the
 reach is U = (4 pi / c0) I integral_0^r W(d / r) dd = (4 pi / c0) I r w,
 w = integral_0^1 W(x) dx = 1 - 2/5 + 1/9 = 32/45 = 0.711. So I = r^2 c^2.2 J / w: the
@@ -261,7 +326,7 @@ static float lt_reach_energy(struct lt_inputs const *in)
 	return sum;
 }
 
-/* w = integral_0^1 W(x) dx, W the pass's range window (lt/e1.frag's
+/* w = integral_0^1 W(x) dx, W the pass's range window (the old light pass's
 range_window, (1 - x^4)^2), Simpson's rule (above) */
 static float lt_window_energy(void)
 {
@@ -278,7 +343,7 @@ static float lt_window_energy(void)
 	return sum / (3.0f * (float)LT_INTEGRAL_STEPS);
 }
 
-/* the pass's cone ramp (lt/e1.frag's cone_ramp) */
+/* the pass's cone ramp (the old light pass's cone_ramp) */
 static float lt_cone_ramp(float e, float inner, float outer)
 {
 	if (inner <= outer)
@@ -409,6 +474,9 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_COPY << 24) | number;
 		}
 		out->flags |= light->flags & 0x1fu;
+		/* (from its tags: lt_lights.c's lt_light_still, #1699) */
+		if (light->still)
+			out->flags |= XGPU_LT_LIGHT_STILL;
 		if (light->baked)
 			out->flags |= XGPU_LT_LIGHT_BAKED;
 		out->object = light->object != NONE ? (unsigned int)light->object : 0xffffffffu;
@@ -429,7 +497,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		alone). dynamic_lights.c records one only with ray-traced shadows,
 		and none for its own lights, the ammo counter's in its holder's
 		hands among them. The pass's rays leave the owner out, and its
-		lights never light the owner's own surfaces (lt/indirect.glsl's
+		lights never light the owner's own surfaces (the old light pass's
 		direct_one): a light on its carrier's model would light that model
 		from a few centimetres) */
 		out->owner = light->owner;
@@ -492,6 +560,10 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 				if (light->object != NONE && light->has_lamp)
 					lt_copy3(out->emitter, light->lamp[0], light->lamp[1], light->lamp[2]);
 			}
+			/* (every other gel, a lamp's, an alarm's turning beams: its cube
+			map itself, in this frame) */
+			else if (light->gel_texture_slot)
+				out->gel_slot = (int)(XGPU_LT_GEL_TEXTURE + light->gel_texture_slot);
 		}
 		else
 			lt_left(out);
@@ -520,6 +592,26 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		written++;
 	}
 	written = lt_suns(in, records, written);
+	/* (the BSP's default lighting, as the tag stores it: lt_lights.h's
+	XGPU_LT_LIGHT_DEFAULT_LIGHTING) */
+	if (in->has_default && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM)
+	{
+		struct xgpu_stream_lt_light *out = &records[written];
+
+		memset(out, 0, sizeof(*out));
+		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_SUN << 24;
+		out->id[0] = 0xfffffffeu;
+		out->kind = XGPU_LT_LIGHT_DEFAULT_LIGHTING;
+		out->object = 0xffffffffu;
+		out->gel_slot = -1;
+		out->gel_tag = -1;
+		lt_copy3(out->position, in->default_ambient[0], in->default_ambient[1], in->default_ambient[2]);
+		lt_copy3(out->color, in->default_color[0][0], in->default_color[0][1], in->default_color[0][2]);
+		lt_copy3(out->forward, in->default_direction[0][0], in->default_direction[0][1], in->default_direction[0][2]);
+		lt_copy3(out->power, in->default_color[1][0], in->default_color[1][1], in->default_color[1][2]);
+		lt_copy3(out->up, in->default_direction[1][0], in->default_direction[1][1], in->default_direction[1][2]);
+		written++;
+	}
 	/* (every float finite: none not a number or infinite reaches the pass) */
 	{
 		int word;

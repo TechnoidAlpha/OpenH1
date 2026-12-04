@@ -85,6 +85,14 @@ level an alpha map is sampled at) */
 #define XGPU_SPIRV_RT_HIT_MESHES 4096u
 #define XGPU_SPIRV_RT_HIT_MATERIALS (4096u * 4u)
 #define XGPU_SPIRV_RT_HIT_TEXTURES 512u
+/* (a material's flags' transparent bit, its third word's: xgpu_stream.h's
+XGPU_WORLD_RT_MATERIAL_TRANSPARENT, a candidate never taken) */
+#define XGPU_SPIRV_RT_HIT_TRANSPARENT 4u
+/* the light pass's gels in the hit set: an array of XGPU_SPIRV_RT_GELS cube
+maps, each a light's gel (xgpu_vulkan.h's XGPU_VULKAN_RT_GELS; the light
+table's texel 6's z its entry plus 1) */
+#define XGPU_SPIRV_BINDING_RT_GELS 4
+#define XGPU_SPIRV_RT_GELS 8u
 /* (then each material's evaluation, 32 words, and its animated values, 8
 words: xgpu_stream.h's struct xgpu_world_rt_material_eval and _frame,
 lt/material.glsl's) */
@@ -296,12 +304,78 @@ struct xgpu_spirv_options
 	(xgpu_spirv_vertex_world_position), for a pixel shader that traces its
 	reflection (xgpu_shader.h's rt_reflection) */
 	BOOL world_position_input;
+	/* ... or, where neither does (glass on an object, its vertices in its
+	nodes' frames), the point the program projects (the game's projection
+	rows take the world point: xgpu_vertex_program_depth_rows' operand) */
+	BOOL world_position_projected;
+	/* forward glass with the ray-traced lighting (xgpu.h's
+	XGPU_RT_REFLECTION_GLASS): its layer's variant, drawn before the glass
+	itself, whose colour is the glass's surface at the pixel for its own
+	mirror ray (port/linux/vulkan/lt/indirect.glsl's GLASS): RGBA32Uint, xyz
+	its world point's float bits, w the reflection's vector (the one texture
+	3 is looked up by) octahedral, packSnorm2x16 */
+	BOOL glass_layer;
 	/* the ray-traced lighting's light grid (xgpu.h's XGPU_DYNAMIC_LIGHTS_GRID):
 	the draw's vertex program lights its diffuse colour (v0) by the game's
 	model lighting (xgpu_spirv_vertex_light), so the light grid's light is
 	its light input; and it hands on the normal that lighting lit by
 	(XGPU_SPIRV_LOCATION_WORLD_NORMAL) */
 	BOOL lt_vertex_light, lt_vertex_normal;
+	/* ... or the draw is one the game left unlit for it
+	(XGPU_DYNAMIC_LIGHTS_GRID_LIT): v0's rgb its own colour, which the light
+	grid's light multiplies as the classic light did */
+	BOOL lt_lit_colour;
+	/* the ray-traced lighting's volumetric fog (port/linux/vulkan/lt/fog.glsl):
+	the draw's fog register is the light grid's medium (xgpu_spirv.c's
+	lt_fog_register), the grid's sets bound (the occlusion's) */
+	BOOL lt_fog;
+	/* the ray-traced lighting's deferred decals (port/linux/vulkan/
+	xgpu_vulkan_stream.c's decal_draw): a structure decal drawn into the
+	material pass's targets before the compose lights them, its colour C and
+	alpha a (Halo's, its framebuffer's gamma) turned into what its blend
+	does to each (XGPU_SPIRV_DECAL_*; 0 none): location 0 the diffuse
+	albedo, 1 the emission, 2 the specular albedo, 3 the decals' light (rgb,
+	added to the light the compose multiplies the albedo by; a 1 where a
+	decal drew) */
+	int decal_gbuffer;
+};
+
+/* a decal's blend on the material pass's targets (xgpu_spirv_options'
+decal_gbuffer), from Halo's framebuffer blend dst' = dst S + K (rasterizer_
+xbox.c's rasterizer_set_framebuffer_blend_function), each term in its own
+light (linear: x^2.2): a decal after the diffuse texture pass (primary,
+secondary) acts on the lit surface, one before it (light, alpha-tested) on
+its light, so on the albedo the texture multiplies it into, or on the light.
+- MULTIPLY (DESTCOLOR, ZERO): albedo and emission x C^2.2, the specular x a
+  (the reflection's mask, the framebuffer's alpha, which Halo's multiply
+  writes); before the texture pass, the specular left (the texture pass
+  writes the mask)
+- DOUBLE_MULTIPLY (DESTCOLOR, SRCCOLOR): x (2C)^2.2, the specular x 2a
+- UNDER (alpha blend before the texture pass): the light lerp(1, C, a), so
+  the albedo and emission x lerp(1, C, a)^2.2
+- OVER (alpha blend after it): the albedo lerp(albedo, C^2.2, a), the
+  emission x (1 - a): the decal's colour its albedo, lit by the surface's
+  light (a white light: Halo's picture)
+- EMISSION (add, reverse subtract after it): the emission +- C^2.2
+- PREMULTIPLIED (alpha multiply add after it): the albedo x (1 - a), the
+  emission x (1 - a) + C^2.2
+- LIGHT, LIGHT_SUBTRACT (add, reverse subtract before it): the decals'
+  light +- C^2.2
+- PREMULTIPLIED_LIGHT (alpha multiply add before it): the albedo and
+  emission x (1 - a), the decals' light + C^2.2
+MIN and MAX are not affine: no decal of them is drawn so. */
+enum
+{
+	XGPU_SPIRV_DECAL_NONE,
+	XGPU_SPIRV_DECAL_MULTIPLY,
+	XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY,
+	XGPU_SPIRV_DECAL_UNDER,
+	XGPU_SPIRV_DECAL_OVER,
+	XGPU_SPIRV_DECAL_EMISSION,
+	XGPU_SPIRV_DECAL_PREMULTIPLIED,
+	XGPU_SPIRV_DECAL_LIGHT,
+	XGPU_SPIRV_DECAL_LIGHT_SUBTRACT,
+	XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT
 };
 
 /* ---------- the VR mode's effects
@@ -415,6 +489,13 @@ or the alpha); -1 not affine, why says how. light_stage: the lightmap's
 stage, or -1. */
 int xgpu_spirv_pixel_light(const struct xgpu_pixel_program *program, int *light_stage, const char **why);
 
+/* with the light-transport pass, whether a model's draw is one the
+pre-pass drew (the occlusion sampled, with the dynamic lights), whose
+reflection is the pass's at its pixel; else (a blended pass of a model) its
+reflection is its own mirror ray, as forward glass's
+(xgpu_vulkan_stream.c's glass_trace) */
+BOOL xgpu_spirv_lt_reflection_pass_model(const struct xgpu_pixel_program *program);
+
 /* the pixel program (xgpu_shader.h) as a fragment shader, entry point
 "main". FALSE if out of memory. */
 BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const struct xgpu_spirv_options *options,
@@ -434,6 +515,14 @@ enum
 	XGPU_SPIRV_WORLD_AO_OCCLUSION,
 };
 BOOL xgpu_spirv_world_ao_pass(int pass, const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module);
+
+/* the device's driver is RADV (the Vulkan backend's, as its device is
+made): every ray query's walk the shaders make from then on is written with
+its proceed ahead of its initialize (xgpu_spirv.c's ray_walk_begin), as
+RADV's lowering reads a freed initialize otherwise (Mesa 26.3.1 and its
+main: radv_nir_lower_ray_queries.c's lower_rq_proceed). FALSE (the plain
+walk) until told */
+void xgpu_spirv_ray_query_proceed_first(BOOL first);
 
 /* display.shadows "ray_traced" (xgpu_backend.h's xgpu_backend_rt_shadows):
 its pass's pixel shader, drawn with world_ao_pass's vertex shader (the
@@ -555,6 +644,23 @@ RGBA32F image, a 1x1 of zeros where there is none: no light, nothing lit
 live), read by the draws XGPU_DYNAMIC_LIGHTS_GRID lights and the forward
 receivers (xgpu_spirv.c's lt_grid_light) */
 #define XGPU_SPIRV_BINDING_LT_GRID 12
+/* forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS): the
+glass draw's layer's mirror rays at each pixel (lt/indirect.glsl's GLASS:
+RGBA16F, rgb the radiance, a the hits' share), traced just before the
+draw; a 1x1 of zeros where none is (nothing reflected) */
+#define XGPU_SPIRV_BINDING_LT_GLASS 13
+/* the sky map, the visible sky's light (port/linux/vulkan/lt/sky.glsl's
+layout: RGBA32F, its harmonics' nine at row XGPU_SPIRV_LT_SKY_SH_ROW from
+x XGPU_SPIRV_LT_SKY_SH_X); a 1x1 of zeros where none is (no sky light) */
+#define XGPU_SPIRV_BINDING_LT_SKY 14
+/* lt2's light as the output's pixels read it (port/linux/vulkan/lt/
+lt2_light_read.glsl): the light at the lighting's resolution in
+XGPU_SPIRV_BINDING_RT_BOUNCE, and XGPU_SPIRV_LT2_READS more from this one,
+in xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT2_READ's order */
+#define XGPU_SPIRV_BINDING_LT2_READ 16
+#define XGPU_SPIRV_LT2_READS 7
+#define XGPU_SPIRV_LT_SKY_SH_X 512
+#define XGPU_SPIRV_LT_SKY_SH_ROW 511
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8
 #define XGPU_SPIRV_LT_SUN_ROW 128
 #define XGPU_SPIRV_LT_SUNS 8

@@ -42,6 +42,10 @@ void texture_cache_preparation_begin(void);
 (its tag and index) and its texture again, loaded */
 int texture_cache_port_identify(void const *texture, unsigned long *tag_index, unsigned long *bitmap_index);
 void *texture_cache_port_load(unsigned long tag_index, unsigned long bitmap_index);
+/* port: the textures let go of so far (each cache block deleted: a count
+that only grows), whose loaded headers hold until it changes
+(port/linux/game/world_rt.c's texture slots) */
+extern unsigned long texture_cache_port_evictions;
 /* port: the bitmap's read begun and not waited for (a prepared record's
 read ahead: port/linux/src/d3d8_device.c); the bytes begun, 0 if the cache
 holds it already (touched) or none was begun */

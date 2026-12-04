@@ -176,7 +176,7 @@
 		<section key="section_0" title="SUBTITLES"/>
 		<row key="subtitles" kind="choice" setting="display.subtitles" label="SUBTITLES" crumb="AUDIO › SUBTITLES &amp; MORE" enabled="mcc_subtitles">
 			<help>Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.</help>
-			<note>Read from your own Halo: The Master Chief Collection installed with Steam: without it, this is off.</note>
+			<note>Read from your own Halo: The Master Chief Collection (its install or mcc_maps): without it, this is off.</note>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
@@ -590,7 +590,7 @@
 		<button key="button_cancel" kind="cancel" run="port settings cancel" help="Leaves Settings without keeping any change."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen" kind="settings" layout="page" geometry="tall" title="ADVANCED GRAPHICS">
-		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx">
+		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx+!temporal_dlss">
 			<help>Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up sharply: a steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. Xbox draws 640x480.</help>
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
@@ -608,6 +608,22 @@
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
 			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="FULL" value="1"/>
+			<choice shown="125%" value="1.25"/>
+			<choice shown="150%" value="1.5"/>
+			<choice shown="175%" value="1.75"/>
+			<choice shown="200%" value="2"/>
+		</row>
+		<row key="render_resolution_dlss" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 ultra perf balanced quality full" when="computer+temporal_dlss+!temporal_metalfx" same_place="true">
+			<help>Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.</help>
+			<choice shown="AUTO" value="0"/>
+			<choice shown="XBOX 640X480" value="original"/>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="ULTRA PERF 33%" value="0.333"/>
+			<choice shown="PERF 50%" value="0.5"/>
+			<choice shown="BALANCED 58%" value="0.58"/>
+			<choice shown="QUALITY 67%" value="0.667"/>
 			<choice shown="75%" value="0.75"/>
 			<choice shown="FULL" value="1"/>
 			<choice shown="125%" value="1.25"/>
@@ -669,7 +685,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_10" title="LIGHTING"/>
+		<section key="section_11" title="LIGHTING"/>
 		<row key="shadow_resolution" kind="choice" setting="display.shadow_resolution" label="SHADOW QUALITY" crumb="VIDEO › ADVANCED GRAPHICS" search="shadows" search_choices="xbox medium high ultra">
 			<help>How sharp the shadows of characters, vehicles and weapons are. Xbox is the original's soft, blocky shadow; each step up is crisper, and costs a little more of the graphics card.</help>
 			<choice shown="XBOX" value="128"/>
@@ -953,12 +969,17 @@
 			<stop shown="0.9" value="0.9"/>
 			<stop shown="1" value="1"/>
 		</row>
+		<row key="frame_generation" kind="choice" setting="display.frame_generation" label="FRAME GENERATION" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="nvidia dlss" when="desktop+frame_generation_dlss+!vr">
+			<help>NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an Upscaler on; best at 60 frames a second or more.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="NVIDIA DLSS" value="dlss"/>
+		</row>
 		<row key="dynamic_resolution" kind="choice" setting="display.dynamic_resolution" label="DYNAMIC RESOLUTION" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop">
 			<help>Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_15" title="RAY TRACING"/>
+		<section key="section_16" title="RAY TRACING"/>
 		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries" enabled="!rt_lighting_on">
 			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
 			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>
@@ -1800,6 +1821,11 @@
 			<choice shown="CLASSIC" value="false"/>
 			<choice shown="ENHANCED" value="true"/>
 		</row>
+		<row key="ragdolls" kind="choice" setting="display.ragdolls" label="RAGDOLLS" crumb="ONLINE › GAMEPLAY" when="computer">
+			<help>A character killed plays its death animation, then falls limp and comes to rest where it lands, thrown by the blow that killed it. Off: the death animation alone, as on the Xbox. Only the picture: the game plays the same.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
@@ -1812,7 +1838,13 @@
 			<choice shown="2X" value="2x"/>
 			<choice shown="3X" value="3x"/>
 		</row>
-		<section key="section_2" title="SCORING"/>
+		<section key="section_2" title="ALLIES"/>
+		<row key="ally_weapon_swap" kind="choice" setting="game.ally_weapon_swap" label="SWAP WEAPONS" crumb="INTERFACE › CAMPAIGN">
+			<help>On foot, facing an armed marine or other ally, hold the action button to trade the weapon in your hand for theirs, as in Halo 2. Online: the host's choice.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<section key="section_4" title="SCORING"/>
 		<row key="scoring" kind="choice" setting="campaign.scoring" label="SCORING" crumb="INTERFACE › CAMPAIGN">
 			<help>Points for your kills in the campaign, solo, split screen and co-op you host: Tab shows each player's score and the team's, and each level ends with a summary and your best. Online: the host's choice.</help>
 			<choice shown="ON" value="true"/>
@@ -1820,6 +1852,11 @@
 		</row>
 		<row key="score_popups" kind="choice" setting="display.score_popups" label="SCORE POP-UPS" crumb="INTERFACE › CAMPAIGN">
 			<help>The small points that come up at the right of the screen as you score, such as +150 Triple Kill. Off hides them; Tab still shows the scores.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="score_corner" kind="choice" setting="display.score_corner" label="SCORE CORNER" crumb="INTERFACE › CAMPAIGN">
+			<help>Your score and the leader's at the bottom right of the HUD, as in multiplayer, counting up as you score. Off hides them; Tab still shows the scores.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>

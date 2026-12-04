@@ -54,8 +54,8 @@
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</behaviour>
 	<behaviour name="main_menu/campaign/mission_screen" flags="pass_unhandled_to_focused_child">
-		<on event="b" back="true"/>
-		<on event="back" back="true"/>
+		<on event="b" run="port campaign missions back"/>
+		<on event="back" run="port campaign missions back"/>
 		<on event="left" run="port campaign previous"/>
 		<on event="stick_left" run="port campaign previous"/>
 		<on event="right" run="port campaign next"/>
@@ -82,6 +82,11 @@
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</behaviour>
 	<behaviour name="main_menu/campaign/tab_custom">
+		<on event="a" run="port campaign tab"/>
+		<on event="start" run="port campaign tab"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</behaviour>
+	<behaviour name="main_menu/campaign/tab_mcc">
 		<on event="a" run="port campaign tab"/>
 		<on event="start" run="port campaign tab"/>
 		<on event="left_mouse" run="mouse emit accept event"/>

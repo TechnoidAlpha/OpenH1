@@ -74,6 +74,7 @@ pattern). Its pipelines are made at the start
 #include "xgpu_vulkan_post.h"
 #include "host.h"
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_post_shaders.h"
 #include "../src/xgpu_hdr.h"
 #include "../src/xgpu_stream.h"
@@ -861,9 +862,23 @@ void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vul
 	uniforms->metrics[2] = (float)description->width;
 	uniforms->metrics[3] = (float)description->height;
 	memcpy(uniforms->hdr, hdr, sizeof(uniforms->hdr));
-	/* (the camera's: paper white's nits, xgpu_hdr.c's hdr_camera) */
+	/* (the camera's: paper white's nits, xgpu_hdr.c's hdr_camera; its
+	exposure 1, or display.rt_auto_exposure's, which the GPU's meter writes
+	over this one, xgpu_vulkan_exposure.c) */
 	uniforms->window[0] = paper_nits;
+	uniforms->window[1] = XGPU_HDR_CAMERA_EXPOSURE;
 	draw.constants = draw.uniforms;
+	if (hdr[0] == (float)XGPU_HDR_MODE_CAMERA)
+	{
+		struct xgpu_hdr_frame frame;
+
+		xgpu_vulkan_hdr_frame(&frame);
+		/* (the view as drawn, before the tone map: the pass that drew it
+		ends, and the draw below begins another over it) */
+		if (frame.auto_exposure)
+			(void)xgpu_vulkan_exposure_meter(target, depth, rectangle, draw.uniforms.buffer, draw.uniforms.offset +
+				offsetof(struct xgpu_vulkan_post_uniforms, window) + sizeof(float));
+	}
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
 	dynamic.viewport[1] = dynamic.scissor[1] = rectangle[1];

@@ -58,6 +58,10 @@ int host_render_stream_open(unsigned int ring);
 void host_render_stream_submit(unsigned int flags);
 void host_render_stream_wait(unsigned int position);
 void host_render_stream_close(void);
+unsigned int host_render_stream_frames_generated(void);
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 
 void xgpu_stream_encode_close(void);
 #ifndef XGPU_STREAM_TEST
@@ -97,10 +101,9 @@ void *xgpu_stream_test_allocate(size_t alignment, size_t size);
 #define stream_free free
 #endif
 
-/* the ring: 32 MB (a busy frame writes a few, most of it vertices), two
-frames in flight */
+/* the ring: 32 MB (a busy frame writes a few, most of it vertices); its
+frames in flight xgpu_stream.h's XGPU_STREAM_FRAMES_IN_FLIGHT */
 #define RING_SIZE_DEFAULT (32u << 20)
-#define FRAMES_IN_FLIGHT_DEFAULT 2u
 #define TARGET_MAXIMUM 4096
 #define ASIDE_MAXIMUM 64
 /* a map's preparation's records handed to the render thread this often
@@ -634,7 +637,7 @@ void xgpu_backend_initialize(void)
 	if (!stream.ring_size)
 		stream.ring_size = RING_SIZE_DEFAULT;
 	if (!stream.frames_in_flight)
-		stream.frames_in_flight = FRAMES_IN_FLIGHT_DEFAULT;
+		stream.frames_in_flight = XGPU_STREAM_FRAMES_IN_FLIGHT;
 	ring = stream_allocate(64, sizeof(*ring));
 	stream.buffer = stream_allocate(XGPU_STREAM_RING_ALIGNMENT, stream.ring_size);
 	/* (the counts, then the numbers of the tests they are of) */
@@ -770,6 +773,11 @@ int xgpu_backend_frame_times(struct xgpu_backend_frame_times *times)
 		return 0;
 	times->gpu = load_acquire(&stream.ring->gpu_microseconds);
 	return 1;
+}
+
+unsigned long xgpu_backend_frames_generated(void)
+{
+	return stream.open ? host_render_stream_frames_generated() : 0;
 }
 
 unsigned long xgpu_backend_frame_number(void)
@@ -1182,6 +1190,58 @@ static struct
 	uint32_t batch;
 } walk;
 
+/* the compose's ownership of the window as the backend will decide it
+(xgpu_backend_compose_leaves_out): the colour last drawn into (the
+backend's stream.color, which another clears owned); lit, as the game told
+it; the pre-pass's walk begun (walking) with color at its BEGIN
+(begin_color), and another colour drawn into since (walk_moved: its replay
+then sets the targets apart, which clears owned); owned after its END */
+static struct
+{
+	xgpu_target color, begin_color;
+	BOOL lit, walking, walk_moved, owned;
+} compose;
+
+void xgpu_backend_compose_lit(int lit)
+{
+	compose.lit = lit != 0;
+}
+
+int xgpu_backend_compose_walk_leaves_out(xgpu_target color)
+{
+	return stream.open && compose.walking && compose.lit && !compose.walk_moved && color &&
+		color == compose.begin_color && color == compose.color;
+}
+
+int xgpu_backend_compose_leaves_out(xgpu_target color)
+{
+	return stream.open && !compose.walking && compose.owned && color && color == compose.color;
+}
+
+/* (a WORLD_AO_PREPASS record: the compose's ownership as the backend sets
+it, stream_world_ao_prepass; replay, the walk played again from its BEGIN's
+targets) */
+static void compose_prepass(int phase, BOOL replay)
+{
+	if (phase == XGPU_WORLD_AO_PREPASS_BEGIN)
+	{
+		compose.owned = FALSE;
+		compose.walking = TRUE;
+		compose.walk_moved = FALSE;
+		compose.begin_color = compose.color;
+	}
+	else if (phase == XGPU_WORLD_AO_PREPASS_END && compose.walking)
+	{
+		compose.walking = FALSE;
+		compose.owned = compose.lit && (!replay || (!compose.walk_moved && compose.begin_color == compose.color));
+	}
+	else if (phase == XGPU_WORLD_AO_PREPASS_NONE)
+	{
+		/* (the backend's pre-pass no longer active: its walk none) */
+		compose.walking = FALSE;
+	}
+}
+
 /* (ending: a walk's END, played again where the walk is in the same submit
 as it, the record's room made first, which may submit) */
 static BOOL world_ao_prepass_record(int phase, xgpu_target target, const struct xgpu_world_ao_pass *pass,
@@ -1196,6 +1256,7 @@ static BOOL world_ao_prepass_record(int phase, xgpu_target target, const struct 
 	record_body->phase = (uint32_t)phase;
 	record_body->target = (uint32_t)target;
 	record_body->replay = replay ? 1 : 0;
+	compose_prepass(phase, replay);
 	if (pass)
 	{
 		record_body->pass = *pass;
@@ -1277,7 +1338,8 @@ void xgpu_backend_world_ao_mesh(unsigned long id, unsigned long count, const flo
 }
 
 /* (WORLD_AO_MESH, id 0) count records of size bytes each of a kind */
-static void world_rt_records(const void *records, unsigned long count, uint32_t each, uint32_t kind)
+static void world_rt_records(const void *records, unsigned long count, uint32_t each, uint32_t kind,
+	unsigned long most)
 {
 	struct xgpu_stream_world_ao_mesh *record_body;
 	unsigned char *place;
@@ -1285,8 +1347,8 @@ static void world_rt_records(const void *records, unsigned long count, uint32_t 
 
 	if (!stream.open || !records || !count)
 		return;
-	if (count > XGPU_WORLD_RT_MATERIALS)
-		count = XGPU_WORLD_RT_MATERIALS;
+	if (count > most)
+		count = most;
 	size = (uint32_t)count * each;
 	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
 	record_body->id = 0;
@@ -1299,17 +1361,38 @@ static void world_rt_records(const void *records, unsigned long count, uint32_t 
 
 void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count)
 {
-	world_rt_records(evals, count, (uint32_t)sizeof(*evals), XGPU_WORLD_AO_MESH_MATERIALS);
+	world_rt_records(evals, count, (uint32_t)sizeof(*evals), XGPU_WORLD_AO_MESH_MATERIALS, XGPU_WORLD_RT_MATERIALS);
 }
 
 void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count)
 {
-	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME);
+	world_rt_records(frames, count, (uint32_t)sizeof(*frames), XGPU_WORLD_AO_MESH_MATERIAL_FRAME,
+		XGPU_WORLD_RT_MATERIALS);
 }
 
 void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count)
 {
-	world_rt_records(words, count, (uint32_t)sizeof(*words), XGPU_WORLD_AO_MESH_INSTANCE_COLOURS);
+	world_rt_records(words, count, (uint32_t)sizeof(*words), XGPU_WORLD_AO_MESH_INSTANCE_COLOURS,
+		2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES);
+}
+
+void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigned long count)
+{
+	world_rt_records(glows, count, (uint32_t)sizeof(*glows), XGPU_WORLD_AO_MESH_GLOWS, XGPU_WORLD_RT_GLOWS);
+}
+
+void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count)
+{
+	world_rt_records(moves, count, (uint32_t)sizeof(*moves), XGPU_WORLD_AO_MESH_INSTANCE_MOVES,
+		XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM);
+}
+
+void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, unsigned long count)
+{
+	if (kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS)
+		world_rt_records(pairs, count, 8u, kind, XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM);
+	else if (kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS)
+		world_rt_records(pairs, count, 8u, kind, XGPU_WORLD_RT_TEXTURES);
 }
 
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
@@ -1555,6 +1638,14 @@ void xgpu_backend_set_targets(xgpu_target color, int hud_group, xgpu_target dept
 	if (!stream.open)
 		return;
 	preparation_commit();
+	/* (another colour: the compose's ownership let go of, as the backend's) */
+	if (color != compose.color)
+	{
+		compose.owned = FALSE;
+		if (compose.walking)
+			compose.walk_moved = TRUE;
+	}
+	compose.color = color;
 	record_body = record(XGPU_STREAM_SET_TARGETS, sizeof(*record_body));
 	record_body->color = color;
 	record_body->depth = depth;
@@ -2688,6 +2779,73 @@ void xgpu_backend_visibility_end(unsigned long slot, float area, int views, int 
 	record_body->test = (uint32_t)test;
 }
 
+void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const float eye[3], const float corner[3],
+	const float across[3], const float down[3], unsigned long width, unsigned long height)
+{
+	struct xgpu_stream_visibility_rays *record_body;
+
+	if (!stream.open || slot >= XGPU_STREAM_VISIBILITY_SLOTS || !width || !height ||
+		(unsigned long long)width * height > XGPU_STREAM_VISIBILITY_RAYS_MOST)
+		return;
+	record_body = record(XGPU_STREAM_VISIBILITY_RAYS, sizeof(*record_body));
+	record_body->slot = (uint32_t)slot;
+	record_body->test = (uint32_t)test;
+	record_body->width = (uint32_t)width;
+	record_body->height = (uint32_t)height;
+	memcpy(record_body->eye, eye, sizeof(record_body->eye));
+	memcpy(record_body->corner, corner, sizeof(record_body->corner));
+	memcpy(record_body->across, across, sizeof(record_body->across));
+	memcpy(record_body->down, down, sizeof(record_body->down));
+}
+
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+{
+	struct xgpu_stream_lt_effects *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !effects || !count)
+		return;
+	/* (a record of at most XGPU_STREAM_LT_EFFECTS_MOST at a time) */
+	if (count > XGPU_STREAM_LT_EFFECTS_MOST)
+	{
+		xgpu_backend_lt_effects(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		xgpu_backend_lt_effects(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		return;
+	}
+	size = (uint32_t)(count * sizeof(effects[0]));
+	record_body = record_data(XGPU_STREAM_LT_EFFECTS, sizeof(*record_body), carried_one(size), &place);
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, effects, size);
+	memcpy(record_body->eye, eye, sizeof(record_body->eye));
+	record_body->pad = 0;
+}
+
+void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count)
+{
+	struct xgpu_stream_lt_material_names *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || (count && !names))
+		return;
+	/* (a record of at most XGPU_STREAM_LT_MATERIAL_NAMES_MOST at a time) */
+	if (count > XGPU_STREAM_LT_MATERIAL_NAMES_MOST)
+	{
+		xgpu_backend_lt_material_names(names, XGPU_STREAM_LT_MATERIAL_NAMES_MOST);
+		xgpu_backend_lt_material_names(names + XGPU_STREAM_LT_MATERIAL_NAMES_MOST,
+			count - XGPU_STREAM_LT_MATERIAL_NAMES_MOST);
+		return;
+	}
+	size = (uint32_t)(count * sizeof(names[0]));
+	record_body = record_data(XGPU_STREAM_LT_MATERIAL_NAMES, sizeof(*record_body), size ? carried_one(size) : 0,
+		&place);
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, names, size) : 0;
+}
+
 UINT xgpu_backend_visibility_result(unsigned long slot, unsigned long *test)
 {
 	*test = 0;
@@ -2712,6 +2870,48 @@ void xgpu_backend_present(xgpu_target back_buffer)
 		record_value(XGPU_STREAM_PRESENT, back_buffer);
 }
 
+/* (display.step_in_wait) the game's step that the host's wait for the
+display may wake for (main.c's main_frame_step_lead: FALSE, none), told
+before each wait; and whether the last wait woke for it */
+static int (*frame_step_lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds);
+static int frame_step_woken;
+
+void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds))
+{
+	frame_step_lead = lead;
+}
+
+static void frame_step_tell(void)
+{
+	int left = 0;
+	unsigned int whole = 0, cost = 0;
+
+	if (!frame_step_lead || !frame_step_lead(&left, &whole, &cost))
+	{
+		left = 0;
+		whole = 0;
+		cost = 0;
+	}
+	host_render_stream_step(left, whole, cost);
+}
+
+int xgpu_backend_frame_woken_for_step(void)
+{
+	return frame_step_woken;
+}
+
+int xgpu_backend_frame_step_wait(void)
+{
+	frame_step_woken = 0;
+	if (!stream.open)
+		return 0;
+	frame_step_tell();
+	frame_step_woken = host_render_stream_step_wait() != 0;
+	return frame_step_woken;
+}
+
 void xgpu_backend_frame_end(void)
 {
 	struct xgpu_stream_frame_end *record_body;
@@ -2734,7 +2934,11 @@ void xgpu_backend_frame_end(void)
 	if (network_latency_trace_on)
 		network_latency_trace_frame_committed();
 #endif
+	/* (a step that falls due in the host's wait for the display run then:
+	xgpu_backend_frame_woken_for_step) */
+	frame_step_tell();
 	commit(XGPU_STREAM_SUBMIT_FRAME);
+	frame_step_woken = host_render_stream_step_woken() != 0;
 #ifndef XGPU_STREAM_TEST
 	/* (the deleted images' pixels freed once no frame in flight reads them) */
 	xgpu_images_frame_end();
@@ -2985,6 +3189,21 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 	record_body->lights = bytes ? carry_one(&place, lights, bytes) : 0;
 }
 
+void xgpu_backend_fog(const float values[5][4])
+{
+	struct xgpu_stream_fog *record_body;
+
+	if (!stream.open)
+		return;
+	record_body = record(XGPU_STREAM_FOG, sizeof(*record_body));
+	memset(record_body->pad, 0, sizeof(record_body->pad));
+	memcpy(record_body->plane, values[0], sizeof(record_body->plane));
+	memcpy(record_body->atmospheric, values[1], sizeof(record_body->atmospheric));
+	memcpy(record_body->planar, values[2], sizeof(record_body->planar));
+	memcpy(record_body->colours, values[3], sizeof(record_body->colours));
+	stream_finite(record_body->plane, 20, "fog value", 0);
+}
+
 void xgpu_backend_lt_inputs(const void *inputs, unsigned int bytes, int window, unsigned int frame)
 {
 	struct xgpu_stream_lt_inputs *record_body;
@@ -3061,6 +3280,18 @@ void xgpu_backend_loading_scene(const void *data, unsigned long bytes)
 		memcpy(body + 1, data, bytes);
 }
 
+void xgpu_backend_dev_command(const char *text)
+{
+	struct xgpu_stream_value *body;
+	size_t bytes = text ? strlen(text) : 0;
+
+	if (!stream.open || !bytes || bytes > XGPU_STREAM_DEV_COMMAND_MOST)
+		return;
+	body = record(XGPU_STREAM_DEV_COMMAND, sizeof(*body) + (uint32_t)bytes);
+	body->value = (uint32_t)bytes;
+	memcpy(body + 1, text, bytes);
+}
+
 void xgpu_backend_loading_progress(float progress)
 {
 	uint32_t bits;
@@ -3099,6 +3330,29 @@ void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned long w
 		memcpy(body + 1, size, sizeof(size));
 		memcpy((unsigned char *)(body + 1) + sizeof(size), coverage, width * height);
 	}
+}
+
+void xgpu_backend_loading_glyph(unsigned int piece, const unsigned char *coverage, unsigned long width,
+	unsigned long height)
+{
+	struct xgpu_stream_value *body;
+	uint32_t head[3], bytes;
+
+	if (!stream.open || piece >= XGPU_STREAM_GLYPHS || !coverage || !width || !height || width > 8192 ||
+		height > 256)
+	{
+		return;
+	}
+	bytes = (uint32_t)(sizeof(head) + width * height);
+	if (bytes > XGPU_STREAM_RECORD_MAXIMUM - sizeof(*body) - 64)
+		return;
+	body = record(XGPU_STREAM_LOADING_GLYPH, sizeof(*body) + bytes);
+	body->value = bytes;
+	head[0] = piece;
+	head[1] = (uint32_t)width;
+	head[2] = (uint32_t)height;
+	memcpy(body + 1, head, sizeof(head));
+	memcpy((unsigned char *)(body + 1) + sizeof(head), coverage, width * height);
 }
 
 void xgpu_backend_loading(int active)

@@ -121,9 +121,12 @@ their handlers open opens.
 #include "mcc_maps.h"
 #include "mcc_progress.h"
 #include "mcc_menu_text.h"
+#include "mcc_menu_preview.h"
 #include "mcc_share.h"
 #include "mcc_share_menu.h"
 #include "mcc_cache.h"
+#include "mcc_workshop.h"
+#include "../src/workshop_authors.h" /* port: a Workshop map's author, lobby_menu.inc's lobby.author */
 #include "custom_edition_maps.h"
 #include "game_modes.h"
 #include "royale.h"
@@ -572,7 +575,10 @@ display.supersampling's (1, the screen's pixels, to 2); written as all three
 (render_resolution_write), the other factor 1. Where Metal has MetalFX
 (its own row, AUTO first: tools/port_settings.py's render_resolution_metalfx)
 "0" too, display.render_scale's 0, the Mac's default: 2/3 while MetalFX
-upscales, else the screen's pixels (d3d8_device.c's render_scale_configured) */
+upscales, else the screen's pixels; and where Vulkan has NVIDIA DLSS (its
+row render_resolution_dlss, AUTO and NVIDIA's mode ratios) a computer's
+default: NVIDIA's Auto mode while DLSS upscales the ray-traced lighting,
+else the screen's pixels (d3d8_device.c's render_scale_configured) */
 
 #define RENDER_RESOLUTION_SETTING "display.render_resolution"
 
@@ -598,8 +604,8 @@ static boolean render_resolution_text(char *text, unsigned int size, boolean def
 		{
 			if (below > 0.0 && below < 1.0)
 				return TRUE;
-			/* (AUTO, where its row is) */
-			if (below == 0.0 && halo_temporal_metalfx_drawn())
+			/* (AUTO, where its row is: MetalFX's, DLSS's) */
+			if (below == 0.0 && (halo_temporal_metalfx_drawn() || halo_temporal_dlss_drawn()))
 			{
 				snprintf(text, size, "%s", "0");
 				return TRUE;
@@ -3305,6 +3311,10 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (... NVIDIA DLSS too: where its module and an NVIDIA GPU are) */
 	if (!strcmp(name, "temporal_dlss"))
 		return halo_temporal_dlss_drawn() != 0;
+	/* (display.frame_generation "dlss": DLSS Frame Generation can run, an
+	RTX 40 or later with the add-on's module) */
+	if (!strcmp(name, "frame_generation_dlss"))
+		return halo_frame_generation_dlss_drawn() != 0;
 	/* (the DLSS add-on's download offered: an NVIDIA GPU with Vulkan, an
 	add-on this build pins; and the add-on installed: dlss_addon.c) */
 	if (!strcmp(name, "dlss_addon_offer"))
@@ -3352,7 +3362,8 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (the renderer draws display.contact_shadows: Vulkan's) */
 	if (!strcmp(name, "contact_drawn"))
 		return halo_contact_shadows_drawn() != 0;
-	/* (MCC's install found, whose subtitles display.subtitles shows) */
+	/* (MCC's pack of subtitles found, in paths.mcc, mcc_maps or Steam, whose
+	lines display.subtitles shows) */
 	if (!strcmp(name, "mcc_subtitles"))
 		return subtitles_available();
 	if (!strcmp(name, "gyro"))
@@ -17033,6 +17044,9 @@ boolean pc_menu_event_function_invoke(
 			coop_join_dispose();
 			return TRUE;
 		}
+		/* (B on Choose Mission: out of MCC's open mod first) */
+		if (!strcmp(name, "port campaign missions back"))
+			return campaign_missions_back(widget, widget_deleted);
 		if (!strncmp(name, "port campaign ", 14))
 			return campaign_menu_event(widget, name + 14, controller);
 		if (!strcmp(name, "main menu quit game"))

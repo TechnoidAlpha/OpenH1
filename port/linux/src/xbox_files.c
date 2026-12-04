@@ -317,17 +317,38 @@ static BOOL names_match(const char *a, const char *b, unsigned long length)
 	return TRUE;
 }
 
-/* mcc_maps\<Workshop item id>\... where the data root has no such package folder: the item's maps folder in the
-player's Steam library (steam_workshop.h). The rest of the path after the id in rest */
+/* the mcc_maps folder on the host: paths.mcc_maps when it is set, else the
+data root's (its own spelling of the name, mcc_maps if it has none) */
+static void mcc_maps_folder(char *folder, unsigned long size)
+{
+	const char *setting = config_string("paths.mcc_maps");
+	char local_name[256];
+
+	if (setting[0])
+		snprintf(folder, size, "%s", setting);
+	else if (posix_find_entry_case_insensitive(platform_data_root(), "mcc_maps", local_name, sizeof(local_name)))
+		snprintf(folder, size, "%s/%s", platform_data_root(), local_name);
+	else
+		snprintf(folder, size, "%s/mcc_maps", platform_data_root());
+	trim_separators(folder);
+	/* (the MCC code's checks against links start at this folder, whatever
+	its name: posix_mcc_share.c) */
+	if (setting[0])
+		posix_mcc_share_trust_folder(folder);
+}
+
+/* mcc_maps\<Workshop item id>\... where the mcc_maps folder has no such package folder: the item's maps folder in
+the player's Steam library (steam_workshop.h). The rest of the path after the id in rest */
 static int translate_workshop(const char *cursor, char *resolved, unsigned long size, const char **rest)
 {
-	char id[STEAM_WORKSHOP_ID_SIZE], package[1024], data_folder[1100], local_name[256];
+	char id[STEAM_WORKSHOP_ID_SIZE], package[1024], maps_folder[1024], local_name[256];
 	unsigned long length = 0;
 
 	while (*cursor == '\\' || *cursor == '/')
 		cursor++;
+	mcc_maps_folder(maps_folder, sizeof(maps_folder));
 	/* MCC-owned local layout resolution is independent of Steam discovery. */
-	if (mcc_local_package_path(cursor, platform_data_root(), resolved, size))
+	if (mcc_local_package_path(cursor, maps_folder, resolved, size))
 	{
 		*rest = cursor + strlen(cursor);
 		return 1;
@@ -336,7 +357,7 @@ static int translate_workshop(const char *cursor, char *resolved, unsigned long 
 		return 0;
 	cursor += 9;
 	/* MCC-owned resource discovery also serves the virtual fopen path. */
-	if (steam_workshop_resource_path(cursor, platform_data_root(), resolved, size))
+	if (steam_workshop_resource_path(cursor, maps_folder, resolved, size))
 	{
 		*rest = cursor + strlen(cursor);
 		return 1;
@@ -349,13 +370,9 @@ static int translate_workshop(const char *cursor, char *resolved, unsigned long 
 	id[length] = 0;
 	if (!length || (cursor[length] && cursor[length] != '\\' && cursor[length] != '/'))
 		return 0;
-	/* a package folder of that name in the data root wins */
-	if (posix_find_entry_case_insensitive(platform_data_root(), "mcc_maps", local_name, sizeof(local_name)))
-	{
-		snprintf(data_folder, sizeof(data_folder), "%s/%s", platform_data_root(), local_name);
-		if (posix_find_entry_case_insensitive(data_folder, id, local_name, sizeof(local_name)))
-			return 0;
-	}
+	/* a package folder of that name in the mcc_maps folder wins */
+	if (posix_find_entry_case_insensitive(maps_folder, id, local_name, sizeof(local_name)))
+		return 0;
 	if (!steam_workshop_package_folder(id, package, sizeof(package)) ||
 		strlen(package) >= size)
 		return 0;
@@ -365,9 +382,50 @@ static int translate_workshop(const char *cursor, char *resolved, unsigned long 
 	return 1;
 }
 
+/* the MCC paths: a Workshop item's (translate_workshop), else, with
+paths.mcc_maps set, the mcc_maps folder kept there. The rest of the path
+after them in rest */
+static int translate_mcc_maps(const char *cursor, char *resolved, unsigned long size, const char **rest)
+{
+	const char *setting = config_string("paths.mcc_maps");
+
+	while (*cursor == '\\' || *cursor == '/')
+		cursor++;
+	if (translate_workshop(cursor, resolved, size, rest))
+		return 1;
+	if (!setting[0])
+		return 0;
+	if (names_match(cursor, "mcc_maps", 8) && (!cursor[8] || cursor[8] == '\\' || cursor[8] == '/'))
+	{
+		mcc_maps_folder(resolved, size);
+		*rest = cursor + 8;
+		return 1;
+	}
+	/* (the downloads' staging folder beside it, as beside the data root's:
+	a package is moved into mcc_maps whole, which one disk alone can do) */
+	if (names_match(cursor, "mcc_staging", 11) && (!cursor[11] || cursor[11] == '\\' || cursor[11] == '/'))
+	{
+		char *separator;
+
+		mcc_maps_folder(resolved, size);
+		separator = strrchr(resolved, '/');
+		if (strrchr(resolved, '\\') > separator)
+			separator = strrchr(resolved, '\\');
+		if (separator && separator != resolved)
+			*separator = 0;
+		else if (separator)
+			separator[1] = 0;
+		else
+			snprintf(resolved, size, ".");
+		*rest = cursor;
+		return 1;
+	}
+	return 0;
+}
+
 /* the data root's files and folders kept elsewhere when the settings say
-(paths.logs, paths.custom_maps): a read-only data root, a dedicated
-server's maps mounted so. The rest of the path after them in rest */
+(paths.logs, paths.custom_maps, paths.mcc_maps): a read-only data root, a
+dedicated server's maps mounted so. The rest of the path after them in rest */
 static int translate_elsewhere(const char *cursor, char *resolved, unsigned long size, const char **rest)
 {
 	static const char *const logs[] = { "debug.txt", "bans.txt", "cheaters.txt" };
@@ -377,7 +435,7 @@ static int translate_elsewhere(const char *cursor, char *resolved, unsigned long
 
 	while (*cursor == '\\' || *cursor == '/')
 		cursor++;
-	if (translate_workshop(cursor, resolved, size, rest))
+	if (translate_mcc_maps(cursor, resolved, size, rest))
 		return 1;
 	for (index = 0; logs_folder[0] && index < sizeof(logs) / sizeof(logs[0]); index++)
 	{
@@ -434,7 +492,7 @@ void platform_translate_path(const char *xbox_path, char *host_path, unsigned lo
 	else
 	{
 		/* (a path without a drive, as the package resources are named) */
-		translate_workshop(cursor, resolved, sizeof(resolved), &cursor);
+		translate_mcc_maps(cursor, resolved, sizeof(resolved), &cursor);
 	}
 
 	while (*cursor)

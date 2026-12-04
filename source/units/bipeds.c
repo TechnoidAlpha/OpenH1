@@ -290,6 +290,7 @@ void machine_elevator_carried_forget(void);
 #include "mcc_seats.h" /* port: port/linux/game/mcc_seats.c */
 #include "mcc_script_effects.h" /* port: MCC campaign effects and host-owned possession */
 #include "mcc_movement.h" /* port: MCC weapon-authored movement penalties */
+#include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
 
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
 objects on the host's word alone) */
@@ -966,9 +967,12 @@ static void biped_falling_damage(
 		&scenario_get_game_globals()->falling_damage,
 		0,
 		struct game_globals_falling_damage);
+	/* port: (nor a jacker on a hijack's vault, whose arc is placed, not
+	fallen: port/linux/game/vehicle_hijack.c) */
 	boolean immune =
 		TEST_FLAG(biped->unit.flags, _unit_no_falling_damage_bit) ||
-		TEST_FLAG(definition->biped.flags, _biped_immune_to_falling_damage_bit);
+		TEST_FLAG(definition->biped.flags, _biped_immune_to_falling_damage_bit) ||
+		vehicle_hijack_unit_carried(biped_index, NONE);
 	/* port: relative to the deck while riding or falling from it (vehicle_riding.c) */
 	real falling_velocity = biped_riding_falling_velocity(biped);
 

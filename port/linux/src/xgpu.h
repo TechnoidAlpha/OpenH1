@@ -218,18 +218,31 @@ lighting's world position). Without the bits the draw is as it was */
 #define XGPU_RT_REFLECTION_MODEL 2u
 #define XGPU_RT_REFLECTION_MIRROR 3u
 /* (water: level, so a ray its waves turn below the horizon would meet the
-water itself, and keeps the cube map's lower half, as the game drew it) */
+water itself: without the light pass it keeps the cube map's lower half, as
+the game drew it; with the pass, glass's own mirror ray, its z mirrored up,
+xgpu_spirv.c's glass_layer_words) */
 #define XGPU_RT_REFLECTION_WATER 4u
-/* (the level's dynamic mirror glass with the ray-traced lighting, drawn in
-the place of the mirror's window: its texel the pass's traced reflection
-at the pixel, xgpu_spirv.c's lt_reflection_traced) */
-#define XGPU_RT_REFLECTION_DYNAMIC_MIRROR 5u
+/* (glass with the ray-traced lighting, the level's and an object's, a
+dynamic mirror's among them (no mirror's window is drawn): its texel its
+own mirror ray's, traced from its own surface just before it is drawn,
+xgpu_spirv.c's glass_layer_words, the old light pass's GLASS; the level's
+glass of a recording made before this class, MIRROR, the same with the
+pass on) */
+#define XGPU_RT_REFLECTION_GLASS 5u
+/* (the level's water's refraction with the ray-traced lighting: a pass of
+the water's reflection pass's stages drawn first, before its own passes,
+whose texel is the screen as it was just before it, at the point the
+pixel's eye ray, bent by the rippled surface by Snell's law, meets under
+it (xgpu_spirv.c's water_refraction; the screen's and the depth's copies:
+xgpu_vulkan_stream.c's refraction_textures). Unhandled (the pass off), its
+draw blends to nothing, as the game sends it) */
+#define XGPU_RT_REFLECTION_REFRACTION 6u
 #define XGPU_RT_REFLECTION_OF(texture_modes) \
 	(((unsigned long)(texture_modes) & XGPU_TEXTURE_MODES_RT_REFLECTION) >> XGPU_TEXTURE_MODES_RT_REFLECTION_SHIFT)
 /* (its class's vertices are in the world) */
 #define XGPU_RT_REFLECTION_WORLD_VERTICES(reflection) \
 	((reflection) == XGPU_RT_REFLECTION_STRUCTURE || (reflection) == XGPU_RT_REFLECTION_MIRROR || \
-	(reflection) == XGPU_RT_REFLECTION_WATER || (reflection) == XGPU_RT_REFLECTION_DYNAMIC_MIRROR)
+	(reflection) == XGPU_RT_REFLECTION_WATER || (reflection) == XGPU_RT_REFLECTION_REFRACTION)
 /* (the stages' own bits) */
 #define XGPU_TEXTURE_MODES_STAGES 0x000fffffu
 /* display.soft_particles: a first-person weapon's effect drawn over the
@@ -647,10 +660,14 @@ enum
 	(none of the enhanced dynamic lights' own: not "lit by the dynamic
 	lights" anywhere else) */
 	XGPU_DYNAMIC_LIGHTS_GRID,
+	/* ... a draw the game left unlit for it (HALO_HDR_KIND_LIT: a particle,
+	a detail object), any blend, its colour (v0's rgb) its own: the light
+	there multiplies it as the classic light did */
+	XGPU_DYNAMIC_LIGHTS_GRID_LIT,
 };
 
-/* the ray-traced lighting's light grid (xgpu_vulkan_lt_indirect.c,
-lt/indirect.glsl's GRID; read by xgpu_spirv.c's lt_grid_light): the light
+/* the ray-traced lighting's light grid (the old light pass,
+the old light pass's GRID; read by xgpu_spirv.c's lt_grid_light): the light
 at points of the view's frustum, cells ("froxels") WIDTH x HEIGHT across
 the view's window and DEPTH slices of its view distance (the distance along
 its axis, 1 / gl_FragCoord.w), spaced evenly in its logarithm from the
@@ -790,8 +807,10 @@ the host's texture cache reads texels from. Each has a header of its own
 address, and is drawn as an image (xgpu_images.h) in its place: its first
 level decoded to RGBA as it is first bound, or as the map loads
 (xgpu_mcc_texture_prepare), and the levels past it made by the host
-(xbox_textures.c). A cube map or a volume has no image (images are 2D), nor
-does a P8 texture bound with no palette, and is not drawn. */
+(xbox_textures.c). A cube map, a volume or a P8 texture has no image
+(images are 2D, and a P8 texture's texels are read with the stage's
+palette): its texels are copied into contiguous memory as it is registered,
+its Data is their physical address, and it is drawn as any Xbox texture. */
 #define XGPU_MCC_TEXTURE_DATA 0xffffffffUL
 
 /* (mcc_texture_bridge.c) for an MCC texture's header: its description (a

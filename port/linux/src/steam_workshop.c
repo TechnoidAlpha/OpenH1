@@ -99,6 +99,31 @@ static void neutral_title(struct server_json_document const *document, char *out
 		copy_text(out, STEAM_WORKSHOP_TITLE_SIZE, text);
 }
 
+/* ModIdentifier.HostedModIds.SteamWorkshopId into out (STEAM_WORKSHOP_ID_SIZE): "" unless it is 1 to 20 digits, not
+all zeros. MCC writes a number, whose text is kept (an id may pass a double's precision); hand-made ones a string */
+static void workshop_id(struct server_json_document const *document, char *out)
+{
+	int token = server_json_member(document, server_json_member(document, server_json_member(document, 0,
+		"ModIdentifier"), "HostedModIds"), "SteamWorkshopId");
+	int length;
+
+	out[0] = 0;
+	if (token < 0)
+		return;
+	if (!server_json_get_string(document, token, out, STEAM_WORKSHOP_ID_SIZE))
+	{
+		length = document->tokens[token].end - document->tokens[token].start;
+		out[0] = 0;
+		if (document->tokens[token].type != _server_json_primitive || length <= 0 || length >= STEAM_WORKSHOP_ID_SIZE)
+			return;
+		memcpy(out, document->text + document->tokens[token].start, (size_t)length);
+		out[length] = 0;
+	}
+	length = (int)strlen(out);
+	if (length < 1 || length > 20 || strspn(out, "0123456789") != (size_t)length || strspn(out, "0") == (size_t)length)
+		out[0] = 0;
+}
+
 int steam_workshop_read_item(const char *text, int length, struct steam_workshop_item_text *item)
 {
 	struct server_json_document document;
@@ -109,6 +134,7 @@ int steam_workshop_read_item(const char *text, int length, struct steam_workshop
 	if (!parse(&document, text, length))
 		return 0;
 	neutral_title(&document, item->title);
+	workshop_id(&document, item->workshop_id);
 	if (server_json_get_string(&document, server_json_member(&document, 0, "Engine"), engine, (int)sizeof(engine)))
 		item->halo1 = !strcmp(engine, "Halo1");
 	server_json_get_boolean(&document, server_json_member(&document,
@@ -422,7 +448,8 @@ static void scan_library(const char *library)
 	posix_directory_close(directory);
 }
 
-#ifndef _WIN32
+/* (the Windows build's guest is built as Linux code with HALO_WINDOWS, not _WIN32: Windows's discovery is its own) */
+#if !defined(_WIN32) && !defined(HALO_WINDOWS)
 static int linux_root(char *path, const char *base, const char *suffix)
 {
 	int written;
@@ -473,7 +500,7 @@ static int libraries(char (*paths)[STEAM_WORKSHOP_PATH_SIZE], int maximum)
 
 	if (setting && setting[0])
 		snprintf(roots[root_count++], STEAM_WORKSHOP_PATH_SIZE, "%s", setting);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(HALO_WINDOWS)
 	{
 		const char *program_files[] = { getenv("ProgramFiles(x86)"), getenv("ProgramFiles") };
 
@@ -585,7 +612,7 @@ int steam_workshop_package_folder(const char *item_id, char *folder, unsigned lo
 
 /* Only the two resource names in MCC package/shared namespaces are redirected.
  * Keep validation, complete-reference matching and fingerprints in mcc_resources.c. */
-int steam_workshop_resource_path(const char *request, const char *data_root, char *path, unsigned long size)
+int steam_workshop_resource_path(const char *request, const char *mcc_maps_root, char *path, unsigned long size)
 {
 	char relative[128], local[160], package[STEAM_WORKSHOP_PATH_SIZE];
 	char found[STEAM_WORKSHOP_PATH_SIZE], resource[64], *separator;
@@ -595,7 +622,7 @@ int steam_workshop_resource_path(const char *request, const char *data_root, cha
 	int count, library, result = 0;
 
 	if (!discovery_enabled() || strlen(request) >= sizeof(relative) ||
-		strlen(data_root) >= STEAM_WORKSHOP_PATH_SIZE)
+		strlen(mcc_maps_root) >= STEAM_WORKSHOP_PATH_SIZE)
 		return 0;
 	for (index = 0; request[index]; index++)
 	{
@@ -612,8 +639,8 @@ int steam_workshop_resource_path(const char *request, const char *data_root, cha
 	{
 		/* A manually installed package, or any beside-level resource entry,
 		 * stays authoritative even when incomplete, invalid or unreadable. */
-		snprintf(local, sizeof(local), "mcc_maps/%s", relative);
-		if (resolve(data_root, local, found, sizeof(found)) ||
+		snprintf(local, sizeof(local), "%s", relative);
+		if (resolve(mcc_maps_root, local, found, sizeof(found)) ||
 			!steam_workshop_package_folder(relative, package, sizeof(package)) ||
 			resolve(package, resource, found, sizeof(found)))
 			return 0;
@@ -630,8 +657,8 @@ int steam_workshop_resource_path(const char *request, const char *data_root, cha
 		installed = "steamapps/common/Halo The Master Chief Collection/halo1/maps/custom_edition";
 	else
 		return 0;
-	snprintf(local, sizeof(local), "mcc_maps/%s/%s", relative, resource);
-	if (resolve(data_root, local, found, sizeof(found)))
+	snprintf(local, sizeof(local), "%s/%s", relative, resource);
+	if (resolve(mcc_maps_root, local, found, sizeof(found)))
 		return 0;
 	/* The same ordered Steam libraries as map discovery. An explicit local
 	 * shared file wins; no other Workshop item's resources are searched. */

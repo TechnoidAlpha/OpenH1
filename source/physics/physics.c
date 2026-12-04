@@ -119,6 +119,7 @@ symbols in this file:
 #include "units/vehicles.h"
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
 #include "vehicle_riding.h" /* port: port/linux/game/vehicle_riding.c */
+#include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
 
 /* ---------- constants */
 
@@ -1216,7 +1217,14 @@ static boolean physics_compute_biped_collision(
 		/* port: a biped standing on this vehicle, just off it or in the air
 		over it (vehicle_riding.c: a touch the vehicle does not hit is
 		recorded for the biped's own tick) */
-		short riding = biped_riding_collision(biped_index, instance->object_index,
+		short riding;
+
+		/* port: (the jacker its hijack carries, placed on the vault's arc
+		beside or over it each tick, is neither pushed, fixed nor hurt, nor
+		its touch kept for its own tick: port/linux/game/vehicle_hijack.c) */
+		if (vehicle_hijack_unit_carried(biped_index, instance->object_index))
+			return collision;
+		riding = biped_riding_collision(biped_index, instance->object_index,
 			have_contact_normal ? &contact_normal : NULL, &base, height);
 
 		/* port: (the vehicle it stands on, and a touch its own tick resolves,

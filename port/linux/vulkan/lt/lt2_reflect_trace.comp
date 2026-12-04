@@ -1,0 +1,96 @@
+// LT2_REFLECT_TRACE.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2.h, docs/lt2.md): one reflection ray at each pixel of the lane's list
+// (lt2_reflect_select.comp's), launched by the count the GPU wrote (xgpu_vulkan_lt2_dispatch_indirect), its hit lit
+// from the bake (lt2_reflect.glsl's lt2_reflect_ray). Into the reflect image: rgb the reflected radiance (what the
+// compose multiplies by the specular albedo), a 1.
+// The ray: the mirror direction about the pixel's shaded normal, at every roughness (one ray, nothing sampled: clean
+// under DLSS Super Resolution alone), its cone opened by the lobe (the hit's textures read at the lobe's footprint)
+// and a miss's sky the lobe's (lt2_reflect.glsl's lt2_sky_lobe). The lobe's alpha: the surface's own roughness
+// (lt2_reflect_roughness: an ORM map's from the guides, else its shader's, classic's specular exponent and its bump
+// map's variance), widened by how much the shaded normal turns to the next pixels (specular antialiasing, Kaplanyan
+// et al.).
+// The pixel's own shine of the narrow suns (LT2_REFLECT_SHINE): their GGX lobe toward each, its light by the suns'
+// visibility at the pixel (the direct image's a, lane F's: no ray of its own), by the specular pass's albedo over the
+// reflection's (lt2_shine_albedo_ratio).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_pixel.glsl"
+
+layout(local_size_x = 64) in;
+
+#define LIST lt2_buffers[LT2_BUFFER_OWN_REFLECT].words
+
+void main()
+{
+    // (every thread, before any returns: the level's typical cube map's mean, lt2_reflect_pixel.glsl's)
+    lt2_reflect_typical_begin();
+    uint item = gl_GlobalInvocationID.x;
+    if (item >= min(LIST[3], pass.lane[LT2_LANE_REFLECT].y))
+        return;
+    uint packed = LIST[LT2_REFLECT_LIST + item];
+    ivec2 pixel = ivec2(packed & 0xFFFFu, packed >> 16);
+    vec3 p, n, shaded;
+    uint owner;
+    if (!lt2_surface(pixel, p, n, shaded, owner))
+        return;
+    Lt2ReflectPixel r;
+    r.p = p;
+    r.n = dot(n, pass.camera[0].xyz - p) < 0.0 ? -n : n;
+    r.shaded = shaded;
+    r.owner = owner;
+    r.guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+    ivec2 last = pass.rectangle.zw - 1;
+    r.nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(1, 0), last)).x));
+    r.ny = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, min(pixel + ivec2(0, 1), last)).x));
+    r.seen = lt2_vis_read(pixel);
+    r.width = float(pass.corners.z - pass.corners.x);
+    r.light_pixel = pixel;
+    float scale, shine;
+    vec3 radiance = lt2_reflect_pixel(r, scale, shine);
+    uint debug = pass.lane[LT2_LANE_REFLECT].w;
+    if (debug == LT2_REFLECT_DEBUG_SCALE_KIND)
+    {
+        vec3 kind = lt2_reflect_scale_kind == LT2_REFLECT_SCALE_MODEL ? vec3(0.0, 1.0, 0.0) :
+            lt2_reflect_scale_kind == LT2_REFLECT_SCALE_OBJECT_UNKNOWN ? vec3(1.0, 0.0, 0.0) :
+            lt2_reflect_scale_kind == LT2_REFLECT_SCALE_STRUCTURE_UNKNOWN ? vec3(1.0, 1.0, 0.0) :
+            lt2_reflect_scale_kind == LT2_REFLECT_SCALE_TABLE ? vec3(0.0, 0.0, 1.0) : vec3(0.5);
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(kind,
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
+    if (debug == LT2_REFLECT_DEBUG_UNSCALED)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(scale > 0.0 ? radiance / scale : radiance,
+            vec3(0.0)), 1.0));
+        return;
+    }
+    if (debug == LT2_REFLECT_DEBUG_SCALE)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(lt2_reflect_heat(scale),
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
+    if (debug >= LT2_REFLECT_DEBUG_RAW && debug <= LT2_REFLECT_DEBUG_ALBEDO)
+    {
+        vec3 shown = debug == LT2_REFLECT_DEBUG_RAW ? radiance : debug == LT2_REFLECT_DEBUG_HITS ? lt2_reflect_kind :
+            lt2_reflect_seen[debug - LT2_REFLECT_DEBUG_DISTANCE];
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(shown,
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
+    // (HALO_LT2_VIEW=reflect: the reflection itself, over the specular albedo's luminance, so that the compose's product
+    // with it shows the reflected radiance, not the small share of it the surface sends: Halo's specular albedos are
+    // mostly 0.01 to 0.1, which left the view all but black)
+    if (pass.size.z == LT2_VIEW_REFLECT)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(max(radiance, vec3(0.0)),
+            lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
+    // (a: 1 where traced, past it the narrow suns' highlight per unit of the specular pass's albedo, which lt2_final
+    // puts in the light's left half's alpha for the compose)
+    imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(radiance, vec3(0.0)), 1.0 + max(shine, 0.0)));
+}

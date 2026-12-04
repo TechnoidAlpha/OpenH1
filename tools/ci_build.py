@@ -351,6 +351,12 @@ def main() -> int:
         # halo.exe (port/linux/src/cli_install.c)
         shutil.copy2(WINDOWS_COMMAND, dist)
         print(f"{WINDOWS_COMMAND.relative_to(ROOT)} -> {dist.relative_to(ROOT)}", flush=True)
+        # AMD's FSR 4 DLLs and their licence in fsr4\ beside it, where the
+        # build staged them (tools/vulkan_build.py's fsr4_stage)
+        fsr4 = ROOT / "build/windows/fsr4"
+        if fsr4.is_dir():
+            shutil.copytree(fsr4, dist / "fsr4")
+            print(f"{fsr4.relative_to(ROOT)} -> {dist.relative_to(ROOT)}/fsr4", flush=True)
     if args.platform == "windows":
         # the symbols of halo.exe and SDL3.dll, and the guest image, apart
         # (players do not need them): the workflow uploads them to Sentry,

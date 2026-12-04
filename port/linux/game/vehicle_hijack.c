@@ -42,7 +42,12 @@ rate, VEHICLE_HIJACK_*_TICKS), and nothing new is drawn:
    inside a vehicle is crushed by it (physics.c's vehicle collision damage),
    so it is never begun. The jacker is set on the arc at each tick's end,
    moving along it between, airborne (the biped's own airborne pose), with
-   its controls held, and lands there.
+   its controls held, and lands there. The arc is placed, quicker than the
+   level's gravity (its last steps down as fast as a fall of some twenty
+   units, from over a Ghost to beside it), so while the sequence carries
+   the jacker it takes no falling damage (bipeds.c) and the vehicle it
+   boards neither pushes nor runs it over (physics.c):
+   vehicle_hijack_unit_carried.
 2. The blow, as they come down: the melee's action (the third person's
    overlay, the first person's melee of the weapon in hand), which deals
    no damage: no melee's timer is started.
@@ -1708,6 +1713,28 @@ boolean vehicle_hijack_unit_held(
 	{
 		if (vehicle_hijack_globals.thrown[index].unit_index == unit_index)
 			return TRUE;
+	}
+	return FALSE;
+}
+
+boolean vehicle_hijack_unit_carried(
+	long unit_index,
+	long vehicle_index)
+{
+	short index;
+
+	vehicle_hijack_ready();
+	if (unit_index == NONE)
+		return FALSE;
+	for (index = 0; index < MAXIMUM_VEHICLE_HIJACKS; index++)
+	{
+		struct vehicle_hijack_sequence const *sequence = &vehicle_hijack_globals.sequences[index];
+
+		if (sequence->jacker_unit_index == unit_index &&
+			(vehicle_index == NONE || sequence->vehicle_index == vehicle_index))
+		{
+			return TRUE;
+		}
 	}
 	return FALSE;
 }

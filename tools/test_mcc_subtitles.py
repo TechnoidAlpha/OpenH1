@@ -35,7 +35,13 @@ int main(int argc, char **argv) {
  struct mcc_subtitles *lines;
  int i;
  if (argc < 3) return 2;
- lines = mcc_subtitles_read_file(argv[1], argv[2], reason);
+ if (!strcmp(argv[1], "--find")) {
+  char path[1024];
+  if (argc < 4) return 2;
+  printf("%s\n", mcc_subtitles_pak_path(argv[2], argv[3], path, sizeof(path)) ? path : "(none)");
+  return 0;
+ }
+ lines =mcc_subtitles_read_file(argv[1], argv[2], reason);
  if (!lines) { printf("ERR %s\n", reason); return 0; }
  printf("%d\n", mcc_subtitles_count(lines));
  for (i = 3; i < argc; i++) {
@@ -172,3 +178,29 @@ def test_refuses_what_is_not_the_layout(reader):
         ["ERR the language's list is not a string list"]
     assert read(reader, pak([("strings_English", 14, string_list("UI_ACCEPT\t\"Accept\"\r\n"))]), "english") == \
         ["ERR the language's list has no dialogue lines"]
+
+
+def test_finds_the_pack_outside_steam(reader, tmp_path):
+    # (#1565: the paths.mcc install's and the mcc_maps folder's packs are
+    # host paths, checked by the platform layer, not the game's Xbox-path
+    # fopen; Steam, stubbed here, has none)
+    exe, _ = reader
+
+    def find(install, maps_pak):
+        result = subprocess.run([str(exe), "--find", str(install), str(maps_pak)], capture_output=True,
+                                text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    install, maps_pak = tmp_path / "MCC", tmp_path / "mcc_maps/prebuild/paks/initial_textures.s3dpak"
+    installed = install / "halo1/prebuild/paks/initial_textures.s3dpak"
+    assert find(install, maps_pak) == "(none)"
+    maps_pak.parent.mkdir(parents=True)
+    maps_pak.write_bytes(good_pak())
+    assert Path(find(install, maps_pak)) == maps_pak
+    assert Path(find("", maps_pak)) == maps_pak
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(good_pak())
+    # (the install first, its setting's own trailing separator or not)
+    assert Path(find(install, maps_pak)) == installed
+    assert Path(find(str(install) + os.sep, "")) == installed

@@ -34,12 +34,13 @@ the recording's config.toml beside it, and meta.json's "config".
 
 The recording's meta.json names its source (the demo, kept beside it, the tick, the span played: "span", the seek's
 and the stop's seconds, and every setting), so tools/rt2_bench_remake.py makes it again from them when a replay of
-a newer stream version refuses it (<name>-s<stream>). A game build that refuses the demo itself (another build's
+a newer stream version refuses it (<stem>-r<game-side key>). A game build that refuses the demo itself (another build's
 layout) is said so plainly: that moment needs a fresh F8 on a current build.
 """
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -54,7 +55,7 @@ import rt2_scorecard  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "goat-rig/rt2-bench"
 TICKS_PER_SECOND = 30
-SECONDS = 360  # (a run's limit in real seconds: a safety cap only, debug.demo_stop ends the game; a 4K
+SECONDS = float(os.environ.get("RT2_RECORD_SECONDS", "360"))  # (RT2_RECORD_SECONDS: another cap, for a slow build) (a run's limit in real seconds: a safety cap only, debug.demo_stop ends the game; a 4K
 # ray-traced side with the bounce takes over 115 s)
 # (the game's log lines saying it will not play a demo: demo.c's demo_open)
 DEMO_REFUSED = r"does not play|recorded by another build|is not a demo|damaged header|cannot open"
@@ -195,6 +196,9 @@ def main():
     parser.add_argument("--no-classic", action="store_true",
                         help="no classic pair (<name>-classic: the menu setting off, the art direction's reference)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
+    parser.add_argument("--replay-set", action="append", default=[],
+                        help="VAR=value for the replay that finds the frame (VK_DRIVER_FILES=<its ICD>: a rig whose offscreen "
+                        "replay would take another GPU than its games, omarchy's 3090), again for more")
     args = parser.parse_args()
 
     host, folder = args.host, f"{REMOTE}/{args.name}"
@@ -224,7 +228,7 @@ def main():
     else:
         subprocess.run(["scp", "-q", args.demo, f"{rt2_clips.rig_target(host)}:{folder}/{demo_name}"], check=True)
 
-    for ref, extra in ((args.build, ["--release"]), (args.replay, ["linux_replay"])):
+    for ref, extra in ((args.build, ["--release"]), (args.replay, ["--release", "linux_replay"] if args.replay == args.build else ["linux_replay"])):
         result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "build", ref, *extra],
                                 capture_output=True, text=True)
         if result.returncode:
@@ -252,26 +256,49 @@ def main():
     sides = [("ray traced", folder, "1")] + ([] if args.no_classic else [("classic", folder + "-classic", "0")])
     # (the light pass checked for on the ray-traced side when the player had it on, or no report said)
     expect_pass = ray_traced_on(settings_text) if report else True
-    for lighting, into, switch in sides:
-        record(args, host, home, into, lighting, [f"HALO_RAY_TRACED_LIGHTING={switch}"] + env, tick, common,
-               config=config, expect_pass=expect_pass and switch == "1")
+    # (both sides at once: goat-rig run --shared lets two games draw together, and the classic side's GPU work is
+    # light beside the ray-traced one's)
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sides)) as pool:
+        jobs = [pool.submit(record, args, host, home, into, lighting, [f"HALO_RAY_TRACED_LIGHTING={switch}"] + env,
+                            tick, common, config=config, expect_pass=expect_pass and switch == "1")
+                for lighting, into, switch in sides]
+        for job in jobs:
+            job.result()
     return 0
 
 
 def record(args, host, home, folder, lighting, env, tick, common, config=(), expect_pass=False):
     """one side (the menu setting on or off) played and recorded into folder (env the run's settings, config the
     player's as config.toml lines), checked (the module's doc), its frame found, meta.json written"""
-    ssh(host, f"mkdir -p ~/{folder} && rm -f ~/{folder}/moment.hrpl ~/{folder}/meta.json")
+    ssh(host, f"mkdir -p ~/{folder} && rm -f ~/{folder}/moment.hrpl ~/{folder}/meta.json ~/{folder}/config.used.toml")
+    classic = lighting == "classic"
+    if classic:
+        # (true classic, rt2_clips.TRUE_CLASSIC: the player's config.toml with every enhanced drawing option at its
+        # classic value; an environment setting of one of them, which would win over the file, dropped)
+        config = rt2_clips.true_classic_config(list(config))
+        names = {f"HALO_{key.upper()}" for key in rt2_clips.TRUE_CLASSIC} - {"HALO_RAY_TRACED_LIGHTING"}
+        env = [e for e in env if e.lstrip("-").split("=", 1)[0] not in names]
     if config:
         ssh(host, f"cat > ~/{folder}/config.toml <<'EOF'\n" + "\n".join(config) + "\nEOF\n")
     env = [f"HALO_RENDER_RECORD={home}/{folder}/moment.hrpl"] + env + config_items(config, "report-settings")
     label = f"d2i-{Path(folder).name}"[:80]
     started = time.monotonic()
     result = subprocess.run([sys.executable, str(rt2_clips.RIG), f"@{host}", "run", label, "--build", args.build,
-                             "--shared", "--size", args.size, "--seconds", str(args.seconds), "--",
+                             "--shared", *(["--keep"] if classic else []), "--size", args.size, "--seconds", str(args.seconds), "--",
                              *env], capture_output=True, text=True)
+    # (the settings file the game read, as it left it: config.used.toml, checked below for a classic side)
     ssh(host, f"cp ~/goat-rig/runs/{label}/game/halo.log ~/{folder}/game.log 2>/dev/null; "
+        f"cp ~/goat-rig/runs/{label}/game/data/report-settings.toml ~/{folder}/config.used.toml 2>/dev/null; "
         f"cp ~/goat-rig/runs/{label}/summary.txt ~/{folder}/ 2>/dev/null; rm -rf ~/goat-rig/runs/{label}", check=False)
+    if classic:
+        used = ssh(host, f"cat ~/{folder}/config.used.toml 2>/dev/null || true", check=False)
+        wrong = rt2_clips.true_classic_check(used) if used.strip() else ["no settings file left by the run"]
+        enhanced = ssh(host, f"grep -m3 -E {shlex.quote(rt2_clips.NOT_CLASSIC_LOG)} ~/{folder}/game.log || true",
+                       check=False).strip()
+        if wrong or enhanced:
+            raise SystemExit(f"demo_to_recording: the classic run was not true classic ({host}:~/{folder}): "
+                             + "; ".join(wrong) + (f"\nits log: {enhanced}" if enhanced else ""))
     demo_lines = ssh(host, f"grep -E '^demos: |parted from|refused' ~/{folder}/game.log || true").strip()
     say(demo_lines)
     refused = [line for line in demo_lines.splitlines() if re.search(DEMO_REFUSED, line)]
@@ -298,22 +325,35 @@ def record(args, host, home, folder, lighting, env, tick, common, config=(), exp
                          "\n".join((result.stdout + result.stderr).strip().splitlines()[-12:]))
 
     # (the report's frame: the first frame whose marks' tick reaches the moment's)
-    service = rt2_scorecard.Service(host, rt2_scorecard.replay_path(args.replay), f"{folder}/moment.hrpl", [],
-                                    "shared")
+    service = rt2_scorecard.Service(host, rt2_scorecard.replay_path(args.replay), f"{folder}/moment.hrpl",
+                                    list(args.replay_set), "shared")
     try:
         frames = service.ask({"cmd": "info"})["frames"]
 
         def tick_of(n):
             return (service.ask({"cmd": "draws", "n": n}).get("frame") or {}).get("tick") or -1
 
-        low, high = 0, frames - 1
-        while low < high:
-            middle = (low + high) // 2
-            if tick_of(middle) >= tick:
-                high = middle
-            else:
-                low = middle + 1
-        frame = low
+        # (forward only where it can: the replay plays on from the frame it holds, and goes back only by playing
+        # from the recording's start, a whole replay of a 4K recording each time. The frames are FPS a second of
+        # game time, TICKS_PER_SECOND ticks: the frame estimated from the first's tick, a little before, then
+        # stepped forward to the first at or past the moment; a binary search only where the estimate overshot)
+        first_tick = tick_of(0)
+        guess = 0 if first_tick < 0 else max(0, min(frames - 1, (tick - first_tick) * FPS // TICKS_PER_SECOND - 6))
+        frame = None
+        if guess and tick_of(guess) < tick:
+            for n in range(guess + 1, frames):
+                if tick_of(n) >= tick:
+                    frame = n
+                    break
+        if frame is None:
+            low, high = 0, frames - 1
+            while low < high:
+                middle = (low + high) // 2
+                if tick_of(middle) >= tick:
+                    high = middle
+                else:
+                    low = middle + 1
+            frame = low
         last_tick = tick_of(frames - 1)
     finally:
         service.close()
@@ -323,6 +363,8 @@ def record(args, host, home, folder, lighting, env, tick, common, config=(), exp
                          f"{tick} (the run's limit, --seconds {args.seconds:g}, reached?): not the report's moment")
     meta = dict(common, lighting=lighting, frame=frame, frames=frames, settings=env, config=list(config),
                 parted="parted from" in demo_lines, recorded=time.strftime("%Y-%m-%d %H:%M"))
+    if classic:
+        meta["config_profile"] = rt2_clips.TRUE_CLASSIC_PROFILE
     size = ssh(host, f"cat > ~/{folder}/meta.json <<'EOF'\n{json.dumps(meta, indent=1)}\nEOF\n"
                f"du -sh ~/{folder}/moment.hrpl | cut -f1").strip()
     say(f"demo_to_recording: {lighting}: {frames} frames ({size}) in {time.monotonic() - started:.0f} s; the "

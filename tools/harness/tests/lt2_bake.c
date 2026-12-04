@@ -1,0 +1,109 @@
+/* lt2's bake (port/linux/vulkan/xgpu_vulkan_lt2_bake.c): the lamps' alias table (each lamp drawn by its share of the
+power), the half floats its views read, the rounds' ends, and the key's hash. (The disk cache's packed texel read back
+on the GPU, lt/lt2_bake_unpack.comp, in the order lt/lt2_bake_pack.comp packs it: test_lt2_bake.py's.) */
+
+#include "harness.h"
+
+#include <math.h>
+#include <stdint.h>
+
+#include "decls.inc"
+
+#define LAMP_WORDS (LT2_BAKE_LAMPS_AT + 64u * 18u)
+static struct
+{
+	uint32_t lamp_count, samples;
+} bake;
+static uint32_t lamp_words[LAMP_WORDS];
+
+#include "under_test.inc"
+
+/* the lamps' chances as the alias table draws them: a bucket uniformly, then its own lamp or its alias */
+static void case_alias(void)
+{
+	static const float powers[7] = { 1.0f, 0.25f, 9.0f, 3.0f, 0.0625f, 3.0f, 12.5f };
+	uint32_t count = 7, k, alias_at = LT2_BAKE_LAMPS_AT + count * 16u;
+	double chance[7] = { 0 }, total = 0.0;
+
+	memset(lamp_words, 0, sizeof(lamp_words));
+	for (k = 0; k < count; k++)
+	{
+		lt2_bake_put(LT2_BAKE_LAMPS_AT + k * 16u + 15u, powers[k]);
+		total += powers[k];
+	}
+	bake.lamp_count = count;
+	lt2_bake_alias();
+	CHECK(fabs(lt2_bake_get(2u) - total) < 1e-4, "total %f, not %f", lt2_bake_get(2u), total);
+	for (k = 0; k < count; k++)
+	{
+		float keep = lt2_bake_get(alias_at + 2u * k);
+		uint32_t alias = lamp_words[alias_at + 2u * k + 1u];
+
+		CHECK(keep >= 0.0f && keep <= 1.0f + 1e-6f && alias < count, "bucket %u: %f, alias %u", k, keep, alias);
+		chance[k] += keep / count;
+		chance[alias] += (1.0 - keep) / count;
+	}
+	for (k = 0; k < count; k++)
+		CHECK(fabs(chance[k] - powers[k] / total) < 1e-5, "lamp %u drawn %f, its share %f", k, chance[k],
+			powers[k] / total);
+}
+
+static void case_half(void)
+{
+	CHECK(lt2_bake_half(0x3C00u) == 1.0f, "1");
+	CHECK(lt2_bake_half(0xC000u) == -2.0f, "-2");
+	CHECK(lt2_bake_half(0x0001u) == ldexpf(1.0f, -24), "the least subnormal");
+	CHECK(lt2_bake_half(0x7BFFu) == 65504.0f, "the largest");
+	CHECK(isinf(lt2_bake_half(0x7C00u)), "infinity");
+	CHECK(lt2_bake_half(0x8000u) == 0.0f && signbit(lt2_bake_half(0x8000u)), "-0");
+}
+
+/* the rounds' ends: 640 samples' at 8, 24, 56 and 120 (each round twice the last), none past; a few samples' each
+pass from the first */
+static void case_rounds(void)
+{
+	static const uint32_t ends[4] = { 8u, 24u, 56u, 120u };
+	uint32_t pass, found = 0;
+
+	bake.samples = 640u;
+	for (pass = 0; pass <= 640u; pass++)
+		if (lt2_bake_round_end(pass))
+		{
+			CHECK(found < 4u && pass == ends[found], "a round ends at %u", pass);
+			found++;
+		}
+	CHECK(found == 4u, "%u rounds' ends", found);
+	bake.samples = 16u;
+	CHECK(lt2_bake_round_end(1u) && lt2_bake_round_end(3u) && lt2_bake_round_end(7u) && lt2_bake_round_end(15u) &&
+		!lt2_bake_round_end(16u) && !lt2_bake_round_end(0u), "16 samples' rounds");
+}
+
+/* FNV-1a's 64 bits over "a" (its published value) from the first base; the second its own */
+static void case_hash(void)
+{
+	uint64_t hash[2], again[2];
+
+	lt2_bake_hash_start(hash);
+	lt2_bake_hash(hash, "a", 1);
+	CHECK(hash[0] == 0xaf63dc4c8601ec8cull, "%016llx", (unsigned long long)hash[0]);
+	lt2_bake_hash_start(again);
+	lt2_bake_hash(again, "b", 1);
+	CHECK(again[0] != hash[0] && again[1] != hash[1], "a and b alike");
+}
+
+int main(int argc, char **argv)
+{
+	if (argc < 2)
+		return 2;
+	if (!strcmp(argv[1], "alias"))
+		case_alias();
+	else if (!strcmp(argv[1], "half"))
+		case_half();
+	else if (!strcmp(argv[1], "rounds"))
+		case_rounds();
+	else if (!strcmp(argv[1], "hash"))
+		case_hash();
+	else
+		return 2;
+	return 0;
+}

@@ -65,6 +65,10 @@ uintptr_t host_guest_base;
 void (*host_memory_remapped)(uint32_t address, uint32_t size);
 /* (debug.pass_times: off) */
 int host_pass_times;
+/* (debug.kernel_times, xgpu_vulkan.c's: HALO_KERNEL_TIMES, the replay
+having no config.toml; the replay's own frames timed by kernel as the
+game's are) */
+int host_kernel_times;
 int host_render_replay_verbose;
 
 void host_logf(int priority, const char *format, ...)
@@ -125,17 +129,48 @@ size_t host_page_size(void)
 	return page_size;
 }
 
+/* ranges found readable: a page is never taken back once put back
+(pages_mark), so a range readable once stays readable, and the answer is
+kept (address and size in one word, 0 none: no range at address 0 is
+readable). The textures ask of each stage of each draw, its whole image's
+range, which was a tenth of the render thread's time looked at page by
+page. A range not found here is looked at as before, eight pages a word */
+#define READABLE_KEPT 1024
+static _Atomic uint64_t readable_kept[READABLE_KEPT];
+
 static int pages_readable(uint32_t address, uint32_t size)
 {
 	uint64_t page, last = ((uint64_t)address + size + page_size - 1) / page_size;
+	uint64_t key = (uint64_t)address | (uint64_t)size << 32;
+	_Atomic uint64_t *kept = &readable_kept[(uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 54) % READABLE_KEPT];
 
 	if (!address)
 		return 0;
-	for (page = address / page_size; page < last; page++)
+	if (atomic_load_explicit(kept, memory_order_relaxed) == key)
+		return 1;
+	/* (a page past the low 4 GB: not readable, as the walk below found) */
+	if (last > 0x100000000ull / page_size)
+		return 0;
+	page = address / page_size;
+	for (; page < last && (page & 7); page++)
 	{
-		if (page >= 0x100000000ull / page_size || !pages_restored[page])
+		if (!pages_restored[page])
 			return 0;
 	}
+	for (; page + 8 <= last; page += 8)
+	{
+		uint64_t eight;
+
+		memcpy(&eight, pages_restored + page, sizeof(eight));
+		if (eight != 0x0101010101010101ull)
+			return 0;
+	}
+	for (; page < last; page++)
+	{
+		if (!pages_restored[page])
+			return 0;
+	}
+	atomic_store_explicit(kept, key, memory_order_relaxed);
 	return 1;
 }
 
@@ -1757,6 +1792,13 @@ static void hold_patch(unsigned char *bytes, const struct record *record)
 
 /* the records written to (not including) last; those before skip that
 draw or clear left out (a SKIP in their place, which restore knows) */
+/* within a map's preparation (its PREPARE to its PREPARED): its draws and
+clears are its pipelines' requests, never skipped, so that a play that
+skips its way to a frame has the map's pipelines made as the game had them
+(a skipped preparation left every pipeline to its first frame drawn whole,
+each said as one the preparation missed) */
+static int play_preparing;
+
 static void play_to_skipping(uint32_t last, uint32_t skip)
 {
 	uint32_t mask = ring->size - 1;
@@ -1766,7 +1808,11 @@ static void play_to_skipping(uint32_t last, uint32_t skip)
 		const struct record *record = &recording.records[next_record];
 		uint32_t at = record->position + play.offset;
 
-		if (next_record < skip && left_out(record->type))
+		if (record->type == XGPU_STREAM_PREPARE)
+			play_preparing = 1;
+		else if (record->type == XGPU_STREAM_PREPARED)
+			play_preparing = 0;
+		if (next_record < skip && !play_preparing && left_out(record->type))
 		{
 			skip_write(at, record->size);
 			continue;
@@ -1775,7 +1821,7 @@ static void play_to_skipping(uint32_t last, uint32_t skip)
 		memcpy((unsigned char *)host_pointer(ring->buffer) + (at & mask), record->data, record->bytes);
 		if (hold.active)
 			hold_patch((unsigned char *)host_pointer(ring->buffer) + (at & mask), record);
-		if (next_record < skip && record->type == XGPU_STREAM_DRAW_IMMEDIATE &&
+		if (next_record < skip && !play_preparing && record->type == XGPU_STREAM_DRAW_IMMEDIATE &&
 			record->bytes >= sizeof(struct xgpu_stream_draw_immediate))
 		{
 			struct xgpu_stream_draw_immediate *draw = (void *)((unsigned char *)host_pointer(ring->buffer) + (at & mask));
@@ -1834,6 +1880,7 @@ static void play_again(void)
 	play.offset = start - recording.records[0].position;
 	play.index = 0;
 	next_record = 0;
+	play_preparing = 0;
 	/* (the backend's temporal passes begun again, as at the stream's start:
 	their histories are the frames played since, as the game's were; the
 	light-list unit's inputs with them) */
@@ -2999,16 +3046,17 @@ static int inspected_take(uint32_t n)
 
 /* nonzero once the backend can no longer draw what the records ask
 (platform->failed): said once on stderr as a replay error */
+static char backend_why[256];
+
 static int backend_failed(void)
 {
 	static int said;
-	char why[256];
 
-	if (!platform->failed || !platform->failed(why, sizeof(why)))
+	if (!platform->failed || !platform->failed(backend_why, sizeof(backend_why)))
 		return 0;
 	if (!said)
 		fprintf(stderr, "halo_replay: error: the backend cannot draw what the recording asks (%s): every picture "
-			"from here on is wrong\n", why);
+			"from here on is wrong\n", backend_why);
 	said = 1;
 	return 1;
 }
@@ -3356,8 +3404,6 @@ static void serve_info(struct text *text)
 		TEXT(text, ",\"rt_frames\"");
 	if (platform->view_read && platform->read_target)
 		TEXT(text, ",\"rt_view\"");
-	if (platform->lt_checkpoint && platform->read_target)
-		TEXT(text, ",\"rt_checkpoint\"");
 	TEXT(text, "]");
 	/* (the kinds of the driver's calls cost's "cpu" counts, if any) */
 	if (platform->calls_watch && platform->call_kinds && platform->call_kinds <= CPU_KINDS_MOST)
@@ -3828,7 +3874,9 @@ static const char *environment_set(const char *given, struct text *said)
 
 /* {"cmd":"rt_set","env":"HALO_LT_SUN=0 -HALO_LT_DROP"} and {"cmd":"rt_reload","dir":"<folder>","env":"..."}: the
 light pass's settings (its HALO_LT_* environment) changed and read again, and with rt_reload its kernels read again
-from the folder's SPIR-V (reload's); the next frame is played from the start */
+from the folder's SPIR-V (reload's), or the build's own where it names none ("dir" left out or ""): a reload naming
+no folder kept the last folder's kernels, so a try that asked for the build's own drew another try's; the next frame
+is played from the start */
 static void serve_rt_set(struct text *text, const struct request *request, int kernels)
 {
 	const char *directory = request_string(request, "dir"), *error;
@@ -3845,13 +3893,13 @@ static void serve_rt_set(struct text *text, const struct request *request, int k
 		reply_error(text, error);
 		return;
 	}
-	platform->shaders_reload(kernels ? directory : NULL);
+	platform->shaders_reload(kernels ? (directory ? directory : "") : NULL);
 	pictures_forget();
 	TEXT(text, "{\"ok\":true,\"set\":[");
 	if (said.used)
 		text_add(text, said.data, said.used);
 	TEXT(text, "],\"dir\":");
-	if (kernels && directory)
+	if (kernels && directory && *directory)
 		text_string(text, directory);
 	else
 		TEXT(text, "null");
@@ -3989,89 +4037,9 @@ static void rt_measure_json(struct text *text, const struct rt_measure *measure,
 	free(relative);
 }
 
-/* (rt_view's accumulation: called after each measured play, k of plays, with the measured plays' first) */
-static void (*rt_frames_each)(uint32_t k, uint32_t first, uint32_t plays);
-/* the light pass's checkpoint (rt_checkpoint): the frame it was kept at
-the end of (UINT32_MAX: none) */
-static uint32_t checkpoint_frame = UINT32_MAX;
-
-/* the recording played from its start to frame "after"'s start, every frame
-up to it without its GPU work (play_to_skipping), and the light pass's state
-at that point put back from the checkpoint (kept at the end of the frame
-before): the frames from there are then drawn as the play that kept it
-drew them. NULL, or why not */
-static const char *checkpoint_play_to(uint32_t after)
-{
-	uint32_t index;
-
-	play_again();
-	for (index = 0; index < RECENT; index++)
-		recent[index].frame = UINT32_MAX;
-	play_to_skipping(recording.frames[after].first, recording.frames[after].first);
-	sync_all();
-	platform->lt_checkpoint(2);
-	play_inexact = 0;
-	return NULL;
-}
-
-/* {"cmd":"rt_checkpoint","n":F}: the recording played from its start, every
-frame whole (the game's), to frame F, and the light pass's whole state kept
-at its end (its images, its bounce's and denoiser's, the pre-pass's
-occlusion's; their CPU histories): an rt_frames with "checkpoint" then plays
-from there. {"cmd":"rt_checkpoint","drop":true} lets it go */
-static void serve_rt_checkpoint(struct text *text, const struct request *request)
-{
-	double number, started = seconds_now();
-	const char *error;
-	uint32_t n;
-	int state;
-
-	if (!platform->lt_checkpoint)
-	{
-		reply_error(text, "this backend has no light pass to keep");
-		return;
-	}
-	if (request_true(request, "drop"))
-	{
-		platform->lt_checkpoint(3);
-		checkpoint_frame = UINT32_MAX;
-		/* (done at the next frame's pre-pass: played from the start) */
-		play_inexact = 1;
-		TEXT(text, "{\"ok\":true}");
-		return;
-	}
-	if (!request_number(request, "n", &number) || number < 0 || number + 1 >= recording.frame_count)
-	{
-		reply_error(text, "no frame (n), or the recording's last");
-		return;
-	}
-	n = (uint32_t)number;
-	seek_whole = UINT32_MAX;
-	play_inexact = 1;
-	error = frame_play_as(n, 0, 0, 1);
-	seek_whole = SEEK_WHOLE_FRAMES;
-	if (error)
-	{
-		reply_error(text, error);
-		return;
-	}
-	/* (kept at the next frame's pre-pass: that frame's records played) */
-	platform->lt_checkpoint(1);
-	play_to(recording.frames[n + 1].end);
-	sync_all();
-	play_inexact = 1;
-	state = platform->lt_checkpoint(0);
-	if (state != 1)
-	{
-		platform->lt_checkpoint(3);
-		checkpoint_frame = UINT32_MAX;
-		reply_error(text, (state & 2) ? "frame n + 1 has no light pass to keep it at" : "the checkpoint was not kept");
-		return;
-	}
-	checkpoint_frame = n;
-	text_printf(text, "{\"ok\":true,\"n\":%u,\"ms\":%.1f}", n, (seconds_now() - started) * 1000.0);
-}
-
+/* (rt_view's accumulation: called after each measured play, k of plays, with the measured plays' first; TRUE ends
+the plays there) */
+static int (*rt_frames_each)(uint32_t k, uint32_t first, uint32_t plays);
 /* {"cmd":"rt_frames","n":N,"count":30,"warm":8,"last":20,"regions":[x,y,w,h,...],"dir":"<folder>"} and, held,
 {"cmd":"rt_frames","n":N,"hold":120,...}: the frames n to n+count-1 played exactly, as recorded (the world, the
 camera and the lights moving as they did; the temporal passes' histories as the game's), from the recording's start,
@@ -4119,26 +4087,6 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	hold.active = 0;
 	/* (always from the start: the histories the game's, whatever was played before) */
 	play_inexact = 1;
-	/* ("checkpoint": the frames before the checkpoint's end without their GPU work, the light pass's state put
-	back there, the frames after it whole: rt_checkpoint) */
-	if (request_true(request, "checkpoint"))
-	{
-		if (checkpoint_frame == UINT32_MAX || !platform->lt_checkpoint || !(platform->lt_checkpoint(0) & 1))
-		{
-			reply_error(text, "no checkpoint (rt_checkpoint first)");
-			seek_whole = SEEK_WHOLE_FRAMES;
-			return;
-		}
-		if (n <= checkpoint_frame)
-		{
-			reply_error(text, "n must be after the checkpoint's frame");
-			seek_whole = SEEK_WHOLE_FRAMES;
-			return;
-		}
-		checkpoint_play_to(checkpoint_frame + 1);
-		seek_whole = UINT32_MAX;
-		warm = (double)(n - checkpoint_frame - 1);
-	}
 	text_printf(text, "{\"ok\":true,\"n\":%u,\"mode\":\"%s\",\"plays\":%u,\"warm\":%d", n, held ? "hold" : "frames",
 		plays, warm < 0 ? -1 : (int)warm);
 	TEXT(text, ",\"pictures\":[");
@@ -4178,8 +4126,8 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 				error = "a play's picture was not read";
 			continue;
 		}
-		if (measured && rt_frames_each)
-			rt_frames_each(k, measured_from, plays);
+		if (measured && rt_frames_each && rt_frames_each(k, measured_from, plays))
+			plays = k;
 		if (measured && !rt_measure_add(&measure, pixels, width, height, k))
 			error = "the plays' pictures differ in size";
 		if (wanted)
@@ -4207,17 +4155,6 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	seek_whole = SEEK_WHOLE_FRAMES;
 	if (held)
 		play_inexact = 1;
-	if (request_true(request, "checkpoint"))
-	{
-		/* (the frames after it are not the recording's own play: the next frame asked for is played from the
-		start) */
-		play_inexact = 1;
-		if (!error && (platform->lt_checkpoint(0) & 2))
-		{
-			platform->lt_checkpoint(0);
-			error = "the checkpoint was not put back (no light pass at the frame after it)";
-		}
-	}
 	if (error)
 	{
 		free(measure.sum);
@@ -4349,7 +4286,12 @@ static void rt_view_box_json(struct text *text, const struct host_render_replay_
 /* rt_view's "accumulate": each listed view's fields summed over the measured plays (its first three as a colour,
 the luminance of them) and saved: <save>/<view>.f32, 13 floats a pixel, rows from the top: the mean colour, the
 mean luminance, the luminance's deviation over the plays, then the mean luminance of each of 8 batches of the plays
-in turn (their spread the mean's error where the plays are correlated) */
+in turn (their spread the mean's error where the plays are correlated).
+With "converge": the plays end once the first view's error is under it: every 32 plays after 64, the mean
+luminance of each square of "tile" pixels (128) a side in each batch, and over the squares (those dark below 2% of
+the picture's mean counted as that) the 90th percentile of their means' standard error over their means; the
+batches then the plays in turn (play k in batch k mod 8: the plays independent, as the reference's are), the hold
+the most plays. Its reply says "converged" and the error reached */
 #define RT_ACCUMULATED 4
 #define RT_BATCHES 8
 static struct
@@ -4359,12 +4301,81 @@ static struct
 	double *sums[RT_ACCUMULATED];
 	uint32_t width[RT_ACCUMULATED], height[RT_ACCUMULATED], plays[RT_ACCUMULATED], batch_plays[RT_BATCHES];
 	const char *error;
+	double converge, error_reached;
+	uint32_t tile;
+	int converged;
 } rt_accumulated;
 
-static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
+static int rt_accumulate_compare(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* the first view's error as "converge" reads it (see rt_accumulated); a negative one when it has no squares */
+static double rt_accumulate_error(void)
+{
+	uint32_t width = rt_accumulated.width[0], height = rt_accumulated.height[0], size = rt_accumulated.tile;
+	uint32_t across = width / size, down = height / size, tx, ty, x, y, batch, squares = 0;
+	double *errors, *means, total = 0.0, floor, result;
+
+	if (!rt_accumulated.sums[0] || !across || !down)
+		return -1.0;
+	errors = malloc(sizeof(double) * across * down);
+	means = malloc(sizeof(double) * across * down * RT_BATCHES);
+	if (!errors || !means)
+	{
+		free(errors);
+		free(means);
+		return -1.0;
+	}
+	for (ty = 0; ty < down; ty++)
+		for (tx = 0; tx < across; tx++)
+		{
+			double *mean = &means[(ty * across + tx) * RT_BATCHES];
+
+			for (batch = 0; batch < RT_BATCHES; batch++)
+				mean[batch] = 0.0;
+			for (y = ty * size; y < (ty + 1) * size; y++)
+				for (x = tx * size; x < (tx + 1) * size; x++)
+				{
+					const double *sum = &rt_accumulated.sums[0][((size_t)y * width + x) * (5 + RT_BATCHES)];
+
+					for (batch = 0; batch < RT_BATCHES; batch++)
+						mean[batch] += sum[5 + batch];
+				}
+			for (batch = 0; batch < RT_BATCHES; batch++)
+			{
+				mean[batch] /= (double)size * size * rt_accumulated.batch_plays[batch];
+				total += mean[batch];
+			}
+		}
+	floor = 0.02 * total / ((double)across * down * RT_BATCHES);
+	for (ty = 0; ty < down; ty++)
+		for (tx = 0; tx < across; tx++)
+		{
+			const double *mean = &means[(ty * across + tx) * RT_BATCHES];
+			double average = 0.0, spread = 0.0;
+
+			for (batch = 0; batch < RT_BATCHES; batch++)
+				average += mean[batch] / RT_BATCHES;
+			for (batch = 0; batch < RT_BATCHES; batch++)
+				spread += (mean[batch] - average) * (mean[batch] - average);
+			errors[squares++] = sqrt(spread / (RT_BATCHES - 1) / RT_BATCHES) / (average > floor ? average : floor);
+		}
+	qsort(errors, squares, sizeof(double), rt_accumulate_compare);
+	result = errors[(squares * 9) / 10 < squares ? (squares * 9) / 10 : squares - 1];
+	free(errors);
+	free(means);
+	return result;
+}
+
+static int rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 {
 	int index;
-	uint32_t batch = (uint32_t)((uint64_t)(k - first) * RT_BATCHES / (plays - first + 1));
+	uint32_t batch = rt_accumulated.converge > 0 ? (k - first) % RT_BATCHES :
+		(uint32_t)((uint64_t)(k - first) * RT_BATCHES / (plays - first + 1));
 
 	if (batch >= RT_BATCHES)
 		batch = RT_BATCHES - 1;
@@ -4377,7 +4388,7 @@ static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 		{
 			free(view.values);
 			rt_accumulated.error = "a view to accumulate was not drawn";
-			return;
+			return 1;
 		}
 		count = (size_t)view.width * view.height;
 		if (!rt_accumulated.sums[index])
@@ -4391,7 +4402,7 @@ static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 		{
 			free(view.values);
 			rt_accumulated.error = "a view's size changed";
-			return;
+			return 1;
 		}
 		for (pixel = 0; pixel < count; pixel++)
 		{
@@ -4411,6 +4422,16 @@ static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 		free(view.values);
 	}
 	rt_accumulated.batch_plays[batch]++;
+	if (rt_accumulated.converge > 0 && k - first + 1 >= 64 && (k - first + 1) % 32 == 0)
+	{
+		rt_accumulated.error_reached = rt_accumulate_error();
+		if (rt_accumulated.error_reached >= 0 && rt_accumulated.error_reached < rt_accumulated.converge)
+		{
+			rt_accumulated.converged = 1;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* the sums saved (see rt_accumulated) and let go of; their files listed in the reply */
@@ -4418,6 +4439,9 @@ static void rt_accumulate_save(struct text *text, const char *directory)
 {
 	int index;
 
+	if (rt_accumulated.converge > 0)
+		text_printf(text, ",\"converged\":%s,\"error\":%.3g", rt_accumulated.converged ? "true" : "false",
+			rt_accumulated.error_reached);
 	TEXT(text, ",\"accumulated\":[");
 	for (index = 0; index < rt_accumulated.count; index++)
 	{
@@ -4527,7 +4551,15 @@ static void serve_rt_view(struct text *text, const struct request *request)
 			list += length + (list[length] == ',');
 		}
 		if (rt_accumulated.count)
+		{
+			double tile = 128;
+
+			request_number(request, "converge", &rt_accumulated.converge);
+			request_number(request, "tile", &tile);
+			rt_accumulated.tile = tile >= 1 ? (uint32_t)tile : 128;
+			rt_accumulated.error_reached = -1.0;
 			rt_frames_each = rt_accumulate_play;
+		}
 	}
 	serve_rt_frames(&frames, request);
 	rt_frames_each = NULL;
@@ -4568,7 +4600,7 @@ static void serve_rt_view(struct text *text, const struct request *request)
 	if (!platform->view_read(name, &view))
 	{
 		free(frames.data);
-		reply_error(text, "the view was not drawn (the light pass and its denoiser off at this frame?)");
+		reply_error(text, "the view was not drawn (the ray-traced lighting off at this frame?)");
 		return;
 	}
 	text_add(text, frames.data, frames.used - 1);
@@ -4990,7 +5022,7 @@ static const char *const record_type_names[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_HDR_PEAK_NITS] = "hdr_peak_nits",
 	[XGPU_STREAM_HDR_GAMUT] = "hdr_gamut",
 	[XGPU_STREAM_PASS_TIMES] = "pass_times", [XGPU_STREAM_MOTION] = "motion", [XGPU_STREAM_RT_SHADOWS] = "rt_shadows",
-	[XGPU_STREAM_CONTACT_SHADOWS] = "contact_shadows", [XGPU_STREAM_GPUS] = "gpus", [XGPU_STREAM_RT_BOUNCE] = "rt_bounce", [XGPU_STREAM_LT_LIGHTS] = "lt_lights", [XGPU_STREAM_LT_INPUTS] = "lt_inputs",
+	[XGPU_STREAM_CONTACT_SHADOWS] = "contact_shadows", [XGPU_STREAM_GPUS] = "gpus", [XGPU_STREAM_RT_BOUNCE] = "rt_bounce", [XGPU_STREAM_LT_LIGHTS] = "lt_lights", [XGPU_STREAM_LT_INPUTS] = "lt_inputs", [XGPU_STREAM_FOG] = "fog", [XGPU_STREAM_VISIBILITY_RAYS] = "visibility_rays", [XGPU_STREAM_LT_EFFECTS] = "lt_effects", [XGPU_STREAM_LT_MATERIAL_NAMES] = "lt_material_names",
 	[XGPU_STREAM_WORLD_AO_WINDOW] = "world_ao_window", [XGPU_STREAM_WORLD_AO_FIELD] = "world_ao_field",
 	[XGPU_STREAM_PIPELINE_STAND_IN] = "pipeline_stand_in", [XGPU_STREAM_CATEGORY] = "category",
 	[XGPU_STREAM_DYNAMIC_LIGHTS_WORLD] = "dynamic_lights_world", [XGPU_STREAM_WORLD_AO_PREPASS] = "world_ao_prepass",
@@ -5742,8 +5774,6 @@ static int serve(void)
 			serve_rt_frames(&reply, request);
 		else if (!strcmp(command, "rt_view"))
 			serve_rt_view(&reply, request);
-		else if (!strcmp(command, "rt_checkpoint"))
-			serve_rt_checkpoint(&reply, request);
 		else if (!strcmp(command, "quit"))
 			break;
 		else
@@ -5755,7 +5785,12 @@ static int serve(void)
 		}
 		else if (backend_failed())
 		{
-			reply_error(&reply, "the backend failed (out of the device's memory?): its pictures are wrong");
+			char said[384];
+
+			/* (its own reason: an image or buffer not made for want of
+			memory, a pipeline not made, a pass that could not draw) */
+			snprintf(said, sizeof(said), "the backend failed (%s): its pictures are wrong", backend_why);
+			reply_error(&reply, said);
 		}
 		text_add(&reply, "\n", 1);
 		fwrite(reply.data, 1, reply.used, stdout);
@@ -5787,6 +5822,8 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	double started;
 
 	platform = given;
+	if (getenv("HALO_KERNEL_TIMES") && *getenv("HALO_KERNEL_TIMES"))
+		host_kernel_times = atoi(getenv("HALO_KERNEL_TIMES"));
 	if (argc == 4 && !strcmp(argv[1], "--compare"))
 		return compare(argv[2], argv[3]);
 	play.loops = 1;

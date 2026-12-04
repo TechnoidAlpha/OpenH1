@@ -51,9 +51,14 @@ struct mcc_subtitles *mcc_subtitles_read(const unsigned char *data, size_t size,
 /* ... from the pack at a host path */
 struct mcc_subtitles *mcc_subtitles_read_file(const char *path, const char *language,
 	char reason[MCC_SUBTITLES_REASON_SIZE]);
-/* the pack in the MCC Steam install (steam_workshop_mcc_file): 1 and its host
-path, or 0 */
-int mcc_subtitles_pak_path(char *path, unsigned long size);
+/* the pack: in the MCC install at the host path install names (paths.mcc;
+its halo1/prebuild/paks), else at maps_pak (the mcc_maps folder's
+prebuild/paks pack, a host path), else in the MCC Steam install
+(steam_workshop_mcc_file). install and maps_pak may be NULL or empty. 1 and
+its host path, or 0. Checked here in the platform layer because the game's
+fopen takes Xbox paths (port/linux/include/stdio.h) and would translate a
+host path a second time, never finding it (#1565) */
+int mcc_subtitles_pak_path(const char *install, const char *maps_pak, char *path, unsigned long size);
 void mcc_subtitles_free(struct mcc_subtitles *subtitles);
 
 int mcc_subtitles_count(const struct mcc_subtitles *subtitles);

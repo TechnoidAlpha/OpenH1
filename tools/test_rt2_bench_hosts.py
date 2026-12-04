@@ -163,8 +163,10 @@ class HostChoice(unittest.TestCase):
     def test_no_copy_when_the_holder_has_room(self):
         self.assertEqual(self.pick([state("5900x", replays=1, util=40, have=["R"]), state("omarchy")]), "5900x")
 
-    def test_the_vm_cannot_be_given_a_linux_recording(self):
-        self.assertEqual(self.pick([state("5900x", replays=16, util=100, have=["R"]), state("bosgame")]), "5900x")
+    def test_the_vm_given_a_copy_only_when_that_beats_waiting(self):
+        # (the copy into the VM, through omarchy, costs more than one rig to another: a busy 5900X still wins)
+        self.assertEqual(self.pick([state("5900x", replays=8, util=100, have=["R"]), state("bosgame")]), "5900x")
+        self.assertEqual(self.pick([state("5900x", replays=40, util=100, have=["R"]), state("bosgame")]), "bosgame")
 
     def test_none_eligible(self):
         with self.assertRaises(SystemExit):

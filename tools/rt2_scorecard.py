@@ -34,6 +34,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -153,6 +154,20 @@ def target(host):
     return rt2_stability.ssh_target(host)
 
 
+def tree_pin_lines(replay, lock):
+    """bash lines that hold the replay's goat-rig tree for the replay's length, as goat-rig run holds a run's
+    (goat-rig's tree_runs: the tree's runs lock shared, after its pending gate, so a build of it waits for the replay
+    and a waiting build goes first): a build never replaces the binary under a replay (lane A's reference died, exit 5,
+    when its tree was rebuilt mid-play). Taken after replay_check, which may build the replay itself. Not for a kept
+    replay (rt2_bench_keep.py), which outlives its commands and ends itself when its replay is rebuilt"""
+    tree = re.match(r"goat-rig/builds/([^/]+)/", replay or "")
+    if not tree or lock == "kept":
+        return []
+    name = shlex.quote(tree.group(1))
+    return [f'exec 7>>~/goat-rig/locks/tree-{name}.pending', 'flock -s 7',
+            f'exec 6>>~/goat-rig/locks/tree-{name}.runs', 'flock -s 6', 'exec 7>&-']
+
+
 def remote_script(command, lock, replay=None):
     """a bash script on a rig: the replay (when given) built from its tree's commit (replay_check), the owner's own
     game not running, the GPU lock as goat-rig takes it ("shared": gpu.lock shared and one of its 3 picture slots;
@@ -161,10 +176,11 @@ def remote_script(command, lock, replay=None):
     lines = ['set -e', *rt2_stability.replay_check(replay),
              f'if pgrep -f "{rt2_stability.OWNER_GAME}" >/dev/null; then '
              'echo "the machine owner is playing" >&2; exit 3; fi', 'mkdir -p ~/goat-rig/locks']
+    lines += tree_pin_lines(replay, lock)
     if lock == "shared":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock', 'flock -s 9',
                   'while :; do for s in 0 1 2; do exec 8>>~/goat-rig/locks/gpu-shared-$s.lock; '
-                  'if flock -n 8; then break 2; fi; done; sleep 0.5; done']
+                  'if flock -n 8; then break 2; fi; done; touch ~/goat-rig/locks/gpu-wanted; sleep 0.5; done']
     elif lock == "alone":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock',
                   'flock -w 120 9 || { echo "the GPU lock is busy (2 minutes)" >&2; exit 4; }']
@@ -212,8 +228,13 @@ class Service(rt2_stability.Service):
 
 
 def build_folder(ref):
-    """goat-rig's worktree name for a ref (builds/<name>)"""
-    return ref.replace("/", "-")
+    """goat-rig's worktree name for a ref (builds/<name>: goat-rig's tree_of): a commit's "sha-" and its first 10
+    hex digits (a branch is never named so here), a branch's or a path's its name with each run of other
+    characters a "-". (A commit given in fewer than 10 digits: goat-rig names it by its whole sha, which only the
+    mirror knows: give 10 or more)"""
+    if re.fullmatch(r"[0-9a-f]{10,40}", ref):
+        return "sha-" + ref[:10]
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", ref).strip("-") or "unnamed"
 
 
 def replay_path(ref):

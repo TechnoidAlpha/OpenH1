@@ -1,0 +1,47 @@
+// LT2_BAKE_SMOOTH.COMP
+//
+// lt2, lane C: the bake's last step (xgpu_vulkan_lt2_bake.c), after lt/lt2_bake_freeze.comp's copy of every texel's
+// gather mean into layer 5: each of the work's texels' gather made the mean of its own (twice) and its held lattice
+// neighbours' in its triangle (the six about it whose gather is known), its counts made 1. The gather is the light
+// from all about the point, smooth over a texel's spacing but for what the hat basis already interpolates; this takes
+// out its samples' last noise (about a third of its variance) without moving a shadow's edge (the lamps' and the
+// suns' layers are untouched). own.work as lt/lt2_bake.comp's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
+        return;
+    vec4 gather = lt2_bake_quad(t, 3u), own_mean = lt2_bake_quad(t, 5u);
+    if (!(gather.w > 0.0) || !(own_mean.w > 0.0))
+        return;
+    uint triangle, r, i, j;
+    if (!lt2_bake_point(t, triangle, r, i, j))
+        return;
+    uint first = t - lt2_bake_index(i, j, r);
+    const ivec2 steps[6] = ivec2[6](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 1));
+    vec3 sum = 2.0 * own_mean.rgb;
+    float weights = 2.0;
+    for (int k = 0; k < 6; k++)
+    {
+        ivec2 at = ivec2(int(i), int(j)) + steps[k];
+        if (at.x < 0 || at.y < 0 || at.x + at.y > int(r))
+            continue;
+        uint neighbour = first + lt2_bake_index(uint(at.x), uint(at.y), r);
+        vec4 mean = lt2_bake_quad(neighbour, 5u);
+        if (!(mean.w > 0.0) || !lt2_bake_held(neighbour))
+            continue;
+        sum += mean.rgb;
+        weights += 1.0;
+    }
+    lt2_bake_put(t, 3u, vec4(sum / weights, 1.0));
+    lt2_bake_put(t, 4u, vec4(lt2_bake_quad(t, 4u).xyz / gather.w, 0.0));
+}

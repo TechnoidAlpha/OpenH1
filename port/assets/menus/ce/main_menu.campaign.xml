@@ -141,8 +141,8 @@
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
 	<widget name="main_menu/campaign/mission_screen" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="bitmaps/gradient" source="tools/port_settings.py campaign_files/_missions">
-		<on event="b" back="true"/>
-		<on event="back" back="true"/>
+		<on event="b" run="port campaign missions back"/>
+		<on event="back" run="port campaign missions back"/>
 		<on event="left" run="port campaign previous"/>
 		<on event="stick_left" run="port campaign previous"/>
 		<on event="right" run="port campaign next"/>
@@ -159,7 +159,7 @@
 		<child widget="main_menu/campaign/header_missions"/>
 		<child widget="main_menu/campaign/source_prompt_previous"/>
 		<child widget="main_menu/campaign/source_prompt_next"/>
-		<child widget="main_menu/campaign/source_tabs" x="410" y="44"/>
+		<child widget="main_menu/campaign/source_tabs" x="322" y="44"/>
 		<child widget="main_menu/campaign/mission_dot_0"/>
 		<child widget="main_menu/campaign/mission_dot_1"/>
 		<child widget="main_menu/campaign/mission_dot_2"/>
@@ -222,13 +222,14 @@
 		<string text="CHOOSE MISSION"/>
 		<string text="CHOOSE DIFFICULTY"/>
 	</strings>
-	<widget name="main_menu/campaign/source_prompt_previous" type="text" controller="1" left="380" top="44" width="30" height="22" font="ui\small_ui" color="#FF2896FF" wide="106 0" text_y="2" text="%white-button" text_flags="no_focus_test" source="tools/port_settings.py campaign_files/_missions/_campaign_text">
+	<widget name="main_menu/campaign/source_prompt_previous" type="text" controller="1" left="292" top="44" width="30" height="22" font="ui\small_ui" color="#FF2896FF" wide="106 0" text_y="2" text="%white-button" text_flags="no_focus_test" source="tools/port_settings.py campaign_files/_missions/_campaign_text">
 	</widget>
 	<widget name="main_menu/campaign/source_prompt_next" type="text" controller="1" left="588" top="44" width="30" height="22" font="ui\small_ui" color="#FF2896FF" wide="106 0" text_y="2" text="%black-button" text_flags="no_focus_test" source="tools/port_settings.py campaign_files/_missions/_campaign_text">
 	</widget>
-	<widget name="main_menu/campaign/source_tabs" type="column_list" width="176" height="22" flags="pass_unhandled_to_focused_child left_right_tabs_items" source="tools/port_settings.py campaign_files/_missions">
+	<widget name="main_menu/campaign/source_tabs" type="column_list" width="264" height="22" flags="pass_unhandled_to_focused_child left_right_tabs_items" source="tools/port_settings.py campaign_files/_missions">
 		<child widget="main_menu/campaign/tab_halo" x="0"/>
 		<child widget="main_menu/campaign/tab_custom" x="88"/>
+		<child widget="main_menu/campaign/tab_mcc" x="176"/>
 	</widget>
 	<widget name="main_menu/campaign/tab_halo" type="text" controller="1" width="86" height="22" flags="keep_ends" wide="106 0" bitmap="main_menu/parts/tab" text="HALO" font="ui\small_ui" color="#FF2896FF" align="center" text_y="2" source="tools/port_settings.py campaign_files/_missions">
 		<on event="a" run="port campaign tab"/>
@@ -236,6 +237,11 @@
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
 	<widget name="main_menu/campaign/tab_custom" type="text" controller="1" width="86" height="22" flags="keep_ends" wide="106 0" bitmap="main_menu/parts/tab" text="CUSTOM" font="ui\small_ui" color="#FF2896FF" align="center" text_y="2" source="tools/port_settings.py campaign_files/_missions">
+		<on event="a" run="port campaign tab"/>
+		<on event="start" run="port campaign tab"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<widget name="main_menu/campaign/tab_mcc" type="text" controller="1" width="86" height="22" flags="keep_ends" wide="106 0" bitmap="main_menu/parts/tab" text="MCC" font="ui\small_ui" color="#FF2896FF" align="center" text_y="2" source="tools/port_settings.py campaign_files/_missions">
 		<on event="a" run="port campaign tab"/>
 		<on event="start" run="port campaign tab"/>
 		<on event="left_mouse" run="mouse emit accept event"/>

@@ -32,13 +32,16 @@ enum
 	NUMBER_OF_INPUT_TRACE_WINDOW_EVENTS
 };
 
-/* who let go of a held key or button its events left held
-(input_trace_release) */
-enum
-{
-	INPUT_TRACE_RELEASED_BY_SDL = 1,
-	INPUT_TRACE_RELEASED_BY_SYSTEM
-};
+/* the layers that say which keys and mouse buttons are held, a bit each
+(sdl_platform.c: input_held_take; the host's port/android/host/host_input.h,
+whose HOST_INPUT_* they are): SDL's own state, made from its events; macOS's
+HID system's and session's (CGEventSourceKeyState); the X server's
+(XQueryKeymap); Windows's (GetAsyncKeyState) */
+#define INPUT_SOURCE_SDL 1
+#define INPUT_SOURCE_HID 2
+#define INPUT_SOURCE_SESSION 4
+#define INPUT_SOURCE_X11 8
+#define INPUT_SOURCE_WINDOWS 16
 
 /* a reading's flags (input_trace_reading) */
 #define INPUT_TRACE_READING_MENUS 1
@@ -55,9 +58,20 @@ void input_trace_gamepad_button(unsigned long long event_ns, unsigned int id, in
 void input_trace_gamepad_axis(unsigned long long event_ns, unsigned int id, int axis, int value);
 void input_trace_gamepad_device(unsigned long long event_ns, unsigned int id, int added);
 void input_trace_window(unsigned long long event_ns, int what);
-/* a key (a scancode) or a mouse button (INPUT_MOUSE + its number) its
-events left held, let go of because SDL, or the system, says it is up */
-void input_trace_release(int input, int by);
+/* a key (a scancode) or a mouse button (INPUT_MOUSE + its number) whose
+events and the layer it is read from (INPUT_SOURCE_*) disagree, or agree
+again (events_held == held): what its events left it, and what the layer
+says */
+void input_trace_disagree(int input, int source, int events_held, int held);
+/* a key or button down as the window took the focus (or as the mouse came
+back to the game from the menus), ignored until it is let go of */
+void input_trace_ignored(int input);
+/* the layer the keys (buttons: the mouse's buttons) are read from now;
+refused, a layer that is no longer read: it did not hold the presses SDL
+held */
+void input_trace_source(int buttons, int source, int refused);
+/* a layer's name, for the log and the trace ("the X server's") */
+const char *input_source_name(int source);
 
 /* the controller's reading of the keyboard and mouse (xinput_sdl.c's
 XInputGetState), as the game takes it: the keys and buttons held, those
