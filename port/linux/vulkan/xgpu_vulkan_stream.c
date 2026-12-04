@@ -8625,9 +8625,9 @@ static uint32_t stream_prepared(void *context)
 	prepass.twins = 0;
 	motion.preparing = 0;
 	/* (the pipelines just made kept, where they are new: Android seldom
-	lets the app exit cleanly, which also saves them) */
-	if (xgpu_vulkan_pipeline_count() != stream.prepare_pipelines)
-		xgpu_vulkan_pipeline_cache_save();
+	lets the app exit cleanly, which also saves them; lt2's kernels too,
+	which are no compiler's: the save writes nothing where none are new) */
+	xgpu_vulkan_pipeline_cache_save();
 	return started >= 0.0 && finished >= started ? (uint32_t)((finished - started) * 1000.0) : 0;
 }
 

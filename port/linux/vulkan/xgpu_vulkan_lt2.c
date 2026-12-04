@@ -611,6 +611,9 @@ static void lt2_prepare_batch_make(void)
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: %d kernels made in %.2f s on %d threads", lt2_prepare_batch.count,
 		(double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1.0e9, started ? started : 1);
+	/* (the pipeline cache's next save writes them: the map's preparation's,
+	which saves only where the compilers made pipelines, and the exit's) */
+	xgpu_vulkan_pipeline_cache_grew((unsigned)lt2_prepare_batch.count);
 	/* (one not made: in turn, as before, its built-in one tried and its warning said) */
 	for (k = 0; k < lt2_prepare_batch.count; k++)
 		if (!lt2.kernels[lt2_prepare_batch.kernels[k]].pipeline)

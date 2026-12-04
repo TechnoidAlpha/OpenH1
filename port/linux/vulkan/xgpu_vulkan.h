@@ -645,6 +645,8 @@ It must not request another pipeline or access the pipeline cache. */
 void xgpu_vulkan_preparation_service(void (*service)(void));
 /* the preparation's service called now (a wait of its own: lt2's kernels made on threads) */
 void xgpu_vulkan_preparation_serve(void);
+/* pipelines made in the pipeline cache besides the compilers' (lt2's kernels): the next save writes them */
+void xgpu_vulkan_pipeline_cache_grew(unsigned made);
 
 /* ---------- data the GPU reads */
 

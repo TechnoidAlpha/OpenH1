@@ -1484,6 +1484,9 @@ static struct
 	/* the pipelines made (their compilation finished), and their count
 	when the cache was last written */
 	uint64_t pipelines_made, pipelines_saved;
+	/* pipelines made in the pipeline cache besides the compilers' (lt2's
+	kernels: xgpu_vulkan_pipeline_cache_grew), unsaved */
+	uint64_t pipelines_other;
 	char cache_path[1024];
 	struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
 	/* the pipelines last found, as the render owner looks them up
@@ -15433,6 +15436,11 @@ static void pipeline_cache_make(const char *path)
 	free(data);
 }
 
+void xgpu_vulkan_pipeline_cache_grew(unsigned made)
+{
+	vk.pipelines_other += made;
+}
+
 void xgpu_vulkan_pipeline_cache_save(void)
 {
 	size_t size = 0;
@@ -15445,7 +15453,7 @@ void xgpu_vulkan_pipeline_cache_save(void)
 		return;
 	/* (with the compilers' pipelines in it: those a draw in play asked for) */
 	pipeline_wait(NULL, 0);
-	if (vk.pipelines_saved == vk.pipelines_made)
+	if (vk.pipelines_saved == vk.pipelines_made && !vk.pipelines_other)
 		return;
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
 		return;
@@ -15472,6 +15480,7 @@ void xgpu_vulkan_pipeline_cache_save(void)
 	if (saved)
 	{
 		vk.pipelines_saved = vk.pipelines_made;
+		vk.pipelines_other = 0;
 		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes written to %s", (unsigned long)size,
 			vk.cache_path);
 	}
