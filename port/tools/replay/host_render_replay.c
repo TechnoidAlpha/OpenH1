@@ -4037,8 +4037,9 @@ static void rt_measure_json(struct text *text, const struct rt_measure *measure,
 	free(relative);
 }
 
-/* (rt_view's accumulation: called after each measured play, k of plays, with the measured plays' first) */
-static void (*rt_frames_each)(uint32_t k, uint32_t first, uint32_t plays);
+/* (rt_view's accumulation: called after each measured play, k of plays, with the measured plays' first; TRUE ends
+the plays there) */
+static int (*rt_frames_each)(uint32_t k, uint32_t first, uint32_t plays);
 /* {"cmd":"rt_frames","n":N,"count":30,"warm":8,"last":20,"regions":[x,y,w,h,...],"dir":"<folder>"} and, held,
 {"cmd":"rt_frames","n":N,"hold":120,...}: the frames n to n+count-1 played exactly, as recorded (the world, the
 camera and the lights moving as they did; the temporal passes' histories as the game's), from the recording's start,
@@ -4125,8 +4126,8 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 				error = "a play's picture was not read";
 			continue;
 		}
-		if (measured && rt_frames_each)
-			rt_frames_each(k, measured_from, plays);
+		if (measured && rt_frames_each && rt_frames_each(k, measured_from, plays))
+			plays = k;
 		if (measured && !rt_measure_add(&measure, pixels, width, height, k))
 			error = "the plays' pictures differ in size";
 		if (wanted)
@@ -4285,7 +4286,12 @@ static void rt_view_box_json(struct text *text, const struct host_render_replay_
 /* rt_view's "accumulate": each listed view's fields summed over the measured plays (its first three as a colour,
 the luminance of them) and saved: <save>/<view>.f32, 13 floats a pixel, rows from the top: the mean colour, the
 mean luminance, the luminance's deviation over the plays, then the mean luminance of each of 8 batches of the plays
-in turn (their spread the mean's error where the plays are correlated) */
+in turn (their spread the mean's error where the plays are correlated).
+With "converge": the plays end once the first view's error is under it: every 32 plays after 64, the mean
+luminance of each square of "tile" pixels (128) a side in each batch, and over the squares (those dark below 2% of
+the picture's mean counted as that) the 90th percentile of their means' standard error over their means; the
+batches then the plays in turn (play k in batch k mod 8: the plays independent, as the reference's are), the hold
+the most plays. Its reply says "converged" and the error reached */
 #define RT_ACCUMULATED 4
 #define RT_BATCHES 8
 static struct
@@ -4295,12 +4301,81 @@ static struct
 	double *sums[RT_ACCUMULATED];
 	uint32_t width[RT_ACCUMULATED], height[RT_ACCUMULATED], plays[RT_ACCUMULATED], batch_plays[RT_BATCHES];
 	const char *error;
+	double converge, error_reached;
+	uint32_t tile;
+	int converged;
 } rt_accumulated;
 
-static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
+static int rt_accumulate_compare(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* the first view's error as "converge" reads it (see rt_accumulated); a negative one when it has no squares */
+static double rt_accumulate_error(void)
+{
+	uint32_t width = rt_accumulated.width[0], height = rt_accumulated.height[0], size = rt_accumulated.tile;
+	uint32_t across = width / size, down = height / size, tx, ty, x, y, batch, squares = 0;
+	double *errors, *means, total = 0.0, floor, result;
+
+	if (!rt_accumulated.sums[0] || !across || !down)
+		return -1.0;
+	errors = malloc(sizeof(double) * across * down);
+	means = malloc(sizeof(double) * across * down * RT_BATCHES);
+	if (!errors || !means)
+	{
+		free(errors);
+		free(means);
+		return -1.0;
+	}
+	for (ty = 0; ty < down; ty++)
+		for (tx = 0; tx < across; tx++)
+		{
+			double *mean = &means[(ty * across + tx) * RT_BATCHES];
+
+			for (batch = 0; batch < RT_BATCHES; batch++)
+				mean[batch] = 0.0;
+			for (y = ty * size; y < (ty + 1) * size; y++)
+				for (x = tx * size; x < (tx + 1) * size; x++)
+				{
+					const double *sum = &rt_accumulated.sums[0][((size_t)y * width + x) * (5 + RT_BATCHES)];
+
+					for (batch = 0; batch < RT_BATCHES; batch++)
+						mean[batch] += sum[5 + batch];
+				}
+			for (batch = 0; batch < RT_BATCHES; batch++)
+			{
+				mean[batch] /= (double)size * size * rt_accumulated.batch_plays[batch];
+				total += mean[batch];
+			}
+		}
+	floor = 0.02 * total / ((double)across * down * RT_BATCHES);
+	for (ty = 0; ty < down; ty++)
+		for (tx = 0; tx < across; tx++)
+		{
+			const double *mean = &means[(ty * across + tx) * RT_BATCHES];
+			double average = 0.0, spread = 0.0;
+
+			for (batch = 0; batch < RT_BATCHES; batch++)
+				average += mean[batch] / RT_BATCHES;
+			for (batch = 0; batch < RT_BATCHES; batch++)
+				spread += (mean[batch] - average) * (mean[batch] - average);
+			errors[squares++] = sqrt(spread / (RT_BATCHES - 1) / RT_BATCHES) / (average > floor ? average : floor);
+		}
+	qsort(errors, squares, sizeof(double), rt_accumulate_compare);
+	result = errors[(squares * 9) / 10 < squares ? (squares * 9) / 10 : squares - 1];
+	free(errors);
+	free(means);
+	return result;
+}
+
+static int rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 {
 	int index;
-	uint32_t batch = (uint32_t)((uint64_t)(k - first) * RT_BATCHES / (plays - first + 1));
+	uint32_t batch = rt_accumulated.converge > 0 ? (k - first) % RT_BATCHES :
+		(uint32_t)((uint64_t)(k - first) * RT_BATCHES / (plays - first + 1));
 
 	if (batch >= RT_BATCHES)
 		batch = RT_BATCHES - 1;
@@ -4313,7 +4388,7 @@ static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 		{
 			free(view.values);
 			rt_accumulated.error = "a view to accumulate was not drawn";
-			return;
+			return 1;
 		}
 		count = (size_t)view.width * view.height;
 		if (!rt_accumulated.sums[index])
@@ -4327,7 +4402,7 @@ static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 		{
 			free(view.values);
 			rt_accumulated.error = "a view's size changed";
-			return;
+			return 1;
 		}
 		for (pixel = 0; pixel < count; pixel++)
 		{
@@ -4347,6 +4422,16 @@ static void rt_accumulate_play(uint32_t k, uint32_t first, uint32_t plays)
 		free(view.values);
 	}
 	rt_accumulated.batch_plays[batch]++;
+	if (rt_accumulated.converge > 0 && k - first + 1 >= 64 && (k - first + 1) % 32 == 0)
+	{
+		rt_accumulated.error_reached = rt_accumulate_error();
+		if (rt_accumulated.error_reached >= 0 && rt_accumulated.error_reached < rt_accumulated.converge)
+		{
+			rt_accumulated.converged = 1;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* the sums saved (see rt_accumulated) and let go of; their files listed in the reply */
@@ -4354,6 +4439,9 @@ static void rt_accumulate_save(struct text *text, const char *directory)
 {
 	int index;
 
+	if (rt_accumulated.converge > 0)
+		text_printf(text, ",\"converged\":%s,\"error\":%.3g", rt_accumulated.converged ? "true" : "false",
+			rt_accumulated.error_reached);
 	TEXT(text, ",\"accumulated\":[");
 	for (index = 0; index < rt_accumulated.count; index++)
 	{
@@ -4463,7 +4551,15 @@ static void serve_rt_view(struct text *text, const struct request *request)
 			list += length + (list[length] == ',');
 		}
 		if (rt_accumulated.count)
+		{
+			double tile = 128;
+
+			request_number(request, "converge", &rt_accumulated.converge);
+			request_number(request, "tile", &tile);
+			rt_accumulated.tile = tile >= 1 ? (uint32_t)tile : 128;
+			rt_accumulated.error_reached = -1.0;
 			rt_frames_each = rt_accumulate_play;
+		}
 	}
 	serve_rt_frames(&frames, request);
 	rt_frames_each = NULL;
