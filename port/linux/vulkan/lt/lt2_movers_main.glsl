@@ -356,6 +356,10 @@ void main()
         }
         result.a = pass.lane[LT2_LANE_MOVERS].z != 12u ? clamp(nearest / 8.0, 0.0, 1.0) : clamp(kinds / 64.0, 0.0, 1.0);
     }
+    // (=14: at the structure, the shadow's parts as rgb: the light from every side the shapes leave (open), the
+    // dominant direction's (left), and the dominant direction's share; a as without it)
+    if (pass.lane[LT2_LANE_MOVERS].z == 14u && kind == LT2_VIS_KIND_STRUCTURE)
+        result.rgb = vec3(open, left, share);
 #endif
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
