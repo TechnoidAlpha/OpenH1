@@ -644,7 +644,23 @@ vec3 lt2_reflect_sun_hue()
 // pixel (the guides' low byte, Toksvig's; none where the bump map is the specular mask); with a reflection alone, its
 // cube map's mirror lookup widened by that variance alone; a model's a mirror where it reflects (model_roughness); a
 // surface with neither, 1. (lane F's lt2_shine_alpha takes the same rule for its highlight.) The material table's
-// roughness for the material's shader in its place where it sets one (lt2_reflect_roughness, below)
+// roughness for the material's shader in its place where it sets one (lt2_reflect_roughness, below).
+// The reflection's lobe is also no narrower than its cube map's own blur (lt2_reflect_cube_alpha): classic's
+// reflection was a mirror lookup into that cube, so the sharpest reflection the art ever showed is the cube's own
+// detail; a model's (a mirror before: a gun reflected the ground's texture crisply where classic's soft generic cube
+// gave a dull sheen) takes it, and an environment's reflection the wider of it and its own.
+
+// a material's cube map's own blur as GGX's alpha (lt2_reflect_cube_mean.comp's measure: its roughness squared); 0
+// where it has none or it is not measured yet
+float lt2_reflect_cube_alpha(uint at)
+{
+    uint slot = table.words[at + LT2_EVAL_CUBE_SLOT];
+    if (slot == 0u || slot >= LT2_SCALE_CUBE_SLOTS)
+        return 0.0;
+    float roughness = uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_BLURS + slot]);
+    return roughness > 0.0 && roughness <= 1.0 ? roughness * roughness : 0.0;
+}
+
 float lt2_reflect_roughness_derived(uvec4 guide, Lt2Vis v)
 {
     uint byte = (guide.z >> 16) & 255u;
@@ -657,16 +673,17 @@ float lt2_reflect_roughness_derived(uvec4 guide, Lt2Vis v)
         return 0.0;
     uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
     if ((bits & 15u) == LT2_EVAL_CLASS_MODEL)
-        return model_roughness(at);
+        return model_roughness(at) > 0.0 ? 1.0 : sqrt(lt2_reflect_cube_alpha(at));
     if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT)
         return 0.0;
     if ((bits & EVAL_DYNAMIC_MIRROR) != 0u)
         return 0.0;
     float variance = (bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
+    float cube = lt2_reflect_cube_alpha(at);
     if (uintBitsToFloat(table.words[at + 24u]) > 0.0)
-        return roughness_of(phong_alpha((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0), variance);
+        return roughness_of(max(phong_alpha((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0), cube), variance);
     if ((bits & EVAL_REFLECTION) != 0u)
-        return roughness_of(0.0, variance);
+        return roughness_of(cube, variance);
     return 1.0;
 }
 

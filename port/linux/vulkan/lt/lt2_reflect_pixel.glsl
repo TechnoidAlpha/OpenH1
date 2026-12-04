@@ -149,13 +149,13 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     float derived;
     if (object && (material >= LT2_SCALE_MATERIALS || (bits & 15u) == LT2_EVAL_CLASS_MODEL))
     {
-        // (an object's: the level's relation of classic's art to its traced light (lt2_reflect_scales.comp's
-        // default: the level's classic mean over its traced mean). Its own cube map is a generic one, not the
-        // level's, and its brightness over the mean light about the object compared one cube's brightness with
-        // another light's: a day cube over a night level's light, a hundred and more, every reflection lifted to its
-        // ceiling, the first-person sniper rifle chrome plated on a50)
+        // (an object's: none, the traced light as it is. Its specular albedo is classic's reflectance exactly (the
+        // multipurpose map's red by lerp(parallel, perpendicular, (N.V)^4)'s tint and brightness: material_draw.frag),
+        // and the traced radiance the light that truly reaches it. Classic's cube was the stand-in for that light, a
+        // generic map no level's light: a scale toward its brightness lifted the traced light 8.8 times on a50 at
+        // night, the sniper rifle a mirror of the lit rock, where classic's cube shows a dark ground)
         lt2_reflect_scale_kind = LT2_REFLECT_SCALE_MODEL;
-        derived = lt2_reflect_scale_default();
+        derived = 1.0;
     }
     else
     {

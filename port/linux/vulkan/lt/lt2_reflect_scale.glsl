@@ -18,7 +18,10 @@
 // The buffer (LT2_BUFFER_OWN_REFLECT + 1), words:
 //   0 to 4095                       each material's scale (float; 1 where none: no cube map, a dynamic mirror)
 //   LT2_SCALE_DEFAULT               the level's scale (forward glass, whose shader has no evaluation)
-//   LT2_SCALE_CUBE_MEANS + slot     a cube map's mean lum(C^2.2) over the sphere (by its texture slot)
+//   LT2_SCALE_CUBE_MEANS + slot     a cube map's mean lum(C^2.2) over the sphere (by its texture slot, below
+//                                   LT2_SCALE_CUBE_SLOTS)
+//   LT2_SCALE_CUBE_BLURS + slot     a cube map's own blur: the reflection lobe's roughness its art shows
+//                                   (lt2_reflect_cube_mean.comp; 0 not measured)
 //   LT2_SCALE_RECORDS + 6 r         the measurement's samples: material (LT2_SCALE_NONE none), direction
 //                                   (octahedral), weight (the triangle's area share), lum(traced), classic(d), 0
 
@@ -28,6 +31,8 @@
 #define LT2_SCALE_MATERIALS 4096u
 #define LT2_SCALE_DEFAULT 4096u
 #define LT2_SCALE_CUBE_MEANS 4097u
+#define LT2_SCALE_CUBE_SLOTS 2048u
+#define LT2_SCALE_CUBE_BLURS (LT2_SCALE_CUBE_MEANS + LT2_SCALE_CUBE_SLOTS)
 #define LT2_SCALE_RECORDS 8192u
 #define LT2_SCALE_RECORD_WORDS 6u
 #define LT2_SCALE_SAMPLES 262144u
