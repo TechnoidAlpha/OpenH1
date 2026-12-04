@@ -6094,6 +6094,11 @@ int xgpu_vulkan_outside_current(VkCommandBuffer commands)
 		vk.segments[vk.segment_count - 1].commands == commands;
 }
 
+int xgpu_vulkan_inside_pass(VkCommandBuffer commands)
+{
+	return commands && vk.recording && vk.pass_active && commands == vk.pass_commands;
+}
+
 void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 {
 	xgpu_vulkan_work_timed(commands, NULL, 1);

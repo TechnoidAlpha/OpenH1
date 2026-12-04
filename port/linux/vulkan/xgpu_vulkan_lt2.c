@@ -111,7 +111,7 @@ static struct
 	/* the slots a dispatch wrote whose image is no storage image, said
 	once each */
 	uint32_t said_unwritable[(LT2_IMAGES + 31) / 32];
-	/* a piece of dispatches found left open past a pass, said once
+	/* a piece of dispatches found left open into a pass, said once
 	(lt2_section_close) */
 	int said_unended;
 	/* the kernel the piece's last dispatch ran (said with it) */
@@ -855,19 +855,18 @@ static void lt2_section_close(void)
 	submission ended the piece: the next begins with its full barrier) */
 	if (lt2.section_serial == xgpu_vulkan_serial())
 	{
-		/* (and only while the piece is still the backend's outside work: a
-		pass begun since (a draw after a dispatch made between draws, the
-		piece not ended there: xgpu_vulkan_lt2_section_end) is a dynamic
-		rendering instance, where a barrier of every stage is undefined
-		(VUID-vkCmdPipelineBarrier-srcStageMask-09556, an NVIDIA GPU's
-		device lost); other outside work begun since began with its own full
-		barrier. Said once: a caller that should end its piece) */
-		if (xgpu_vulkan_outside_current(lt2.section))
+		/* (but not into a pass begun since in the same command buffer (a
+		draw after a dispatch made between draws, the piece not ended there:
+		xgpu_vulkan_lt2_section_end): a dynamic rendering instance, where a
+		barrier of every stage is undefined (VUID-vkCmdPipelineBarrier-
+		srcStageMask-09556, an NVIDIA GPU's device lost). Said once: a caller
+		that should end its piece) */
+		if (!xgpu_vulkan_inside_pass(lt2.section))
 			xgpu_vulkan_outside_end(lt2.section);
 		else if (!lt2.said_unended)
 		{
 			lt2.said_unended = 1;
-			host_logf(HOST_LOG_WARN, "vulkan: lt2: a piece of dispatches left open past other work (a pass), its last "
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: a piece of dispatches left open into a pass begun since, its last "
 				"%s: its end's barrier not recorded there", lt2.section_kernel ? lt2.section_kernel : "(none)");
 		}
 	}
