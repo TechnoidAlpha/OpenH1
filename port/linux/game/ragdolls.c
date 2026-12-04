@@ -185,8 +185,9 @@ void model_get_node_matrices(struct model const *model, real_matrix4x3 *node_mat
 	real_vector3d const *forward, real_vector3d const *up);
 /* damage.c */
 void damage_kill_object_for_player(long object_index, long player_index);
-/* director.c's: the debug camera put somewhere (the tests' "ragdolls cam") */
-void director_set_flying_camera(short local_player_index, real_point3d const *position, real_vector3d const *forward);
+/* camera_pose.c's: the camera put at a pose, as debug_camera_set puts it
+(the tests' "ragdolls cam") */
+void camera_pose_set(char const *pose);
 /* (the double versions throughout: sin, cos, asin and atan2 are
 halo_math.h's, the same on every port) */
 
@@ -4314,7 +4315,16 @@ static void ragdoll_test_camera(
 	position.z = center.z + distance * (real)sin(up);
 	ragdoll_between(&position, &center, &forward);
 	ragdoll_normalize(&forward);
-	director_set_flying_camera(local_player_get_next(NONE), &position, &forward);
+	/* (debug_camera_set's pose: x y z, yaw, pitch and roll in degrees, the
+	field of view) */
+	{
+		char pose[128];
+
+		sprintf(pose, "%.3f %.3f %.3f %.3f %.3f 0 70", (double)position.x, (double)position.y, (double)position.z,
+			atan2(forward.j, forward.i) * 180.0 / 3.14159265358979,
+			asin(forward.k < -1.f ? -1.0 : forward.k > 1.f ? 1.0 : (double)forward.k) * 180.0 / 3.14159265358979);
+		camera_pose_set(pose);
+	}
 	platform_log("ragdolls cam: %08lx (%s) from %.2f %.2f %.2f", (unsigned long)shown,
 		ragdoll_object_name(shown), (double)position.x, (double)position.y, (double)position.z);
 }
