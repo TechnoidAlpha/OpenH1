@@ -21,6 +21,26 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
+
+def host_platform(tmp_path):
+    """port/linux/src's headers beside the host's platform.h (xgpu_vulkan_platform.h), not the game's, as
+    tools/vulkan_build.py copies them for the Vulkan backend's sources: a quoted include looks beside its file first"""
+    folder = tmp_path / "host_platform"
+    folder.mkdir(exist_ok=True)
+    for header in (ROOT / "port/linux/src").glob("*.h"):
+        shutil.copyfile(header, folder / header.name)
+    shutil.copyfile(ROOT / "port/linux/vulkan/xgpu_vulkan_platform.h", folder / "platform.h")
+    # (its xdk_enums.h, the build's xdk-enums step: xdk_pdb.h's enumerations and xdk_d3d8.h's D3D formats' and
+    # sizes' defines)
+    xdk = ROOT / "port/include/xdk"
+    pdb = (xdk / "xdk_pdb.h").read_text().splitlines()
+    start = next(i for i, line in enumerate(pdb) if line.startswith("/* ---------- enumerations"))
+    end = next(i for i, line in enumerate(pdb) if line.startswith("/* ---------- structures and unions"))
+    d3d8 = [line for line in (xdk / "xdk_d3d8.h").read_text().splitlines()
+            if re.match(r"#define D3D(FORMAT|SIZE|TEXTURE)_", line)]
+    (folder / "xdk_enums.h").write_text("\n".join(pdb[start:end] + d3d8) + "\n")
+    return folder
+
 def test_vulkan_passes(tmp_path):
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
     if not cc or not sys.platform.startswith("linux"):
@@ -33,7 +53,7 @@ def test_vulkan_passes(tmp_path):
     binary = tmp_path / "vulkan_passes"
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-        f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
+        f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
         f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/passes_test.c"), "-o", str(binary), "-ldl", "-lm", "-pthread",
     ], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True)
@@ -57,7 +77,7 @@ def test_pacing_presents_before_the_display_answers(tmp_path):
     binary = tmp_path / "pacing"
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-        f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
+        f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
         f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/pacing_test.c"), "-o", str(binary),
         "-pthread",
     ], check=True)
