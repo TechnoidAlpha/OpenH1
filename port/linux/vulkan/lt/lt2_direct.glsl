@@ -79,6 +79,10 @@
 #define LT2_MASK_SHADOW 0x1Bu
 #define LT2_MASK_SUN 0x0Bu
 #define LT2_MASK_FIRST_PERSON 0x04u
+// (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_PLAYER: the viewer's own body in first person, which the raster does not
+// draw. Its shadow falls on the world, but the first-person weapon's rays leave it out: they start at the eye, which
+// is inside its head, so every one of them would meet it from within and the weapon would never see a light)
+#define LT2_MASK_PLAYER 0x08u
 #define LT2_SUN_REACH 4096.0
 // (an instance a ray leaves out: none; the structure's is 0, which no ray leaves out)
 #define LT2_SKIP_NONE 0u
@@ -381,6 +385,13 @@ void lt2_receiver_origins(inout Lt2Receiver r)
 #endif
 }
 
+// the instances a receiver's rays toward a light meet: mask, without the viewer's own body at the first-person weapon's
+// pixels (LT2_MASK_PLAYER)
+uint lt2_receiver_mask(Lt2Receiver r, uint mask)
+{
+    return r.weapon ? mask & ~LT2_MASK_PLAYER : mask;
+}
+
 // (its point on its own triangle at any lighting scale: the scaled inputs' distance is its own ray's to the vis's
 // triangle's plane, lt2_scale_snap.comp)
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
@@ -491,7 +502,7 @@ vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask,
 // along a sun's direction d, as far as LT2_SUN_REACH
 vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
 {
-    return lt2_receiver_ray(r, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE),
+    return lt2_receiver_ray(r, d, LT2_SUN_REACH, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE),
         lt2_receiver_weapon_start(r) + d * LT2_SUN_REACH);
 }
 #else
@@ -512,7 +523,7 @@ vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask,
 
 vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
 {
-    vec3 through = lt2_through(r.origin, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+    vec3 through = lt2_through(r.origin, d, LT2_SUN_REACH, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE));
     if (r.weapon && any(greaterThan(through, vec3(0.0))) &&
         !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * LT2_SUN_REACH))
         through = vec3(0.0);
@@ -778,7 +789,7 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
 
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
-    return lt2_receiver_through(r, to, short_by, LT2_MASK_SHADOW,
+    return lt2_receiver_through(r, to, short_by, lt2_receiver_mask(r, LT2_MASK_SHADOW),
         uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
 }
 

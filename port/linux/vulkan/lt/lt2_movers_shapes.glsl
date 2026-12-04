@@ -11,6 +11,10 @@
 // (xgpu_stream.h's struct xgpu_world_ao_block, as words: the parameters' rows, the proxies')
 #define BLOCK_COUNT_WORD 11u
 #define BLOCK_DYNAMIC_WORD 13u
+// (of the dynamic objects', the moving ones', first, and 1 where given: world_ao.c's parameters[1][2] and [1][3]; a
+// recording made before has neither)
+#define BLOCK_MOVING_WORD 14u
+#define BLOCK_MOVING_GIVEN_WORD 15u
 #define BLOCK_PROXIES_AT 16u
 #define PROXIES_MOST 64u
 #define PROXY_SPHERE 1
@@ -45,6 +49,17 @@ uint lt2_proxy_count(uint word)
 {
     float count = uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[word]);
     return count >= 0.0 && count <= 1.0e6 ? uint(count) : 0u;
+}
+
+// the shapes the movers take: the objects' that can move (world_proxies_window_moving). The others never move: the
+// bake traced them in its still world (LT2_BAKE_MASK_STILL, the same rule, world_rt_source_still), so their shadow and
+// bounce on the still light are in it already, and the probes' rays meet them. Where the block does not say (a
+// recording made before), the dynamic objects' all, as then
+uint lt2_proxy_moving_count()
+{
+    uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
+    return uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[BLOCK_MOVING_GIVEN_WORD]) == 1.0 ?
+        min(count, lt2_proxy_count(BLOCK_MOVING_WORD)) : count;
 }
 
 vec4 lt2_proxy_row(uint proxy, uint row)

@@ -20,7 +20,7 @@ layout(local_size_x = 64) in;
 void main()
 {
     uint index = gl_LocalInvocationIndex;
-    uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
+    uint count = lt2_proxy_moving_count();
     vec3 sun = vec3(0.0), around = vec3(0.0);
     Lt2Shape shape;
     if (index < count && lt2_shape(index, shape))

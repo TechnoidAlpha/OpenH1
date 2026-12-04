@@ -186,6 +186,12 @@ signed char world_sdf_encode(float distance, float range)
 	return distance > 0.0f ? 1 : -1;
 }
 
+/* (every one of the three's object can move) */
+long world_proxies_window_moving(void)
+{
+	return 3;
+}
+
 /* three shapes: two of object 100 (slot 0), one of object 200 (slot 1) */
 long world_proxies_window(float const camera_position[3], struct world_proxy *proxies, long *owners, long maximum,
 	long *dynamic_count)

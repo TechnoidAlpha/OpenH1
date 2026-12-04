@@ -96,6 +96,12 @@ first, *dynamic_count of them; the static scenery's that the drawn field
 and its pages hold after (world_sdf.h's world_sdf_scenery_baked) */
 long world_proxies_window(float const camera_position[3], struct world_proxy *proxies, long *owners,
 	long maximum, long *dynamic_count);
+/* of the last window's dynamic objects' shapes, those of the objects that
+can move, which come first: the rest are of objects that never move
+(world_proxies_source_instance's still), whose light and shadows the
+ray-traced lighting's bake has (xgpu_vulkan_lt2_movers.c's movers take
+these alone) */
+long world_proxies_window_moving(void);
 /* the scene's shapes about the camera (the distance-field scene's objects,
 world_cascades.h): every drawn instance's within reach of it, in the world,
 whatever the window sees, but for the static scenery the field holds and

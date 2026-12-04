@@ -118,8 +118,11 @@ float xgpu_vulkan_rt_timestamp_period(void);
 the disk cache's files of another are not read). 6: the ray scene's objects
 traced as their own permutations (world_rt_game.c), so a bake made with a
 placed rock's other variant in its place is made again, not read; the still
-set's signatures alone (a mesh's counts) need not tell two variants apart */
-#define LT2_BAKE_VERSION 6u
+set's signatures alone (a mesh's counts) need not tell two variants apart.
+7: a gather ray's hit on a surface of no texels (a still object's) takes
+the sky and the bounce by one cosine ray more, not its direct light alone
+(lt/lt2_bake.comp's lt2_bake_hit_light) */
+#define LT2_BAKE_VERSION 7u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 #define LT2_BAKE_SUNS 8
