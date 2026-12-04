@@ -666,7 +666,7 @@ so); wait: until they are, drawing the loading screen meanwhile */
 static int lt2_prepare_batch_finish(int wait)
 {
 	struct timespec now;
-	int k, made;
+	int k, made, threads;
 
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) && !lt2_prepare_batch.count)
 		return 1;
@@ -682,6 +682,7 @@ static int lt2_prepare_batch_finish(int wait)
 	}
 	for (k = 0; k < lt2_prepare_batch.started; k++)
 		pthread_join(lt2_prepare_batch.threads[k], NULL);
+	threads = lt2_prepare_batch.started;
 	lt2_prepare_batch.started = 0;
 	__atomic_store_n(&lt2_prepare_batch.running, 0, __ATOMIC_RELEASE);
 	made = 0;
@@ -702,7 +703,7 @@ static int lt2_prepare_batch_finish(int wait)
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: %d of %d kernels made in %.2f s on %d threads%s", made,
 		lt2_prepare_batch.count, (double)(now.tv_sec - lt2_prepare_batch.began.tv_sec) +
 		(double)(now.tv_nsec - lt2_prepare_batch.began.tv_nsec) / 1.0e9,
-		lt2_prepare_batch.started ? lt2_prepare_batch.started : 1,
+		threads ? threads : 1,
 		lt2_prepare_batch.stop ? " (stopped)" : wait ? "" : ", lt2 drawn from now");
 	/* (the pipeline cache's next save writes them: a map's preparation's, which
 	saves only where pipelines are new, and the exit's) */
