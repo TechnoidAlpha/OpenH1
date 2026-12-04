@@ -408,6 +408,30 @@ int main(int argc, char **argv)
 		CHECK(!duel_rules_fighter_may_spawn(&rules, B) && !duel_rules_fighter_may_spawn(&rules, C),
 			"not once the clock runs");
 	}
+	else CASE("early-death")
+	{
+		struct duel_rules_event event;
+
+		/* (the rule as it stands, a choice still open: a death in FIGHT
+		before the clock starts scores for the other fighter, though the
+		other has no unit yet) */
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		while (rules.phase != DUEL_RULES_PHASE_FIGHT)
+			idle();
+		step(TRUE, FALSE, 1.0f, 0.0f);
+		duel_rules_died(&rules, A);
+		event = step(FALSE, FALSE, 0.0f, 0.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_KILL && event.winner == B &&
+			point_events == 1 && points[B] == 1, "a death before the clock scores for the other (event %d cause %d "
+			"winner %ld, %d given)", event.type, event.cause, event.winner, point_events);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == B && event.fighter[1] == C && duel_rules_waiting_place(&rules, A) == 0,
+			"B vs C next, A at the back (%ld vs %ld)", event.fighter[0], event.fighter[1]);
+	}
 	else CASE("start-pair")
 	{
 		/* along x: pairs 10, 30, 100, 20, 90, 70 apart; 30 and 20 in the band */

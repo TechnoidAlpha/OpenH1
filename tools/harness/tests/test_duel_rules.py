@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["winner-stays", "challenger-wins", "two-players", "time-up", "time-up-one-point", "both-die", "leave-fighter",
-         "leave-waiting", "join", "outside-fight", "late-spawn", "spawn-rule", "start-pair"]
+         "leave-waiting", "join", "outside-fight", "late-spawn", "spawn-rule", "early-death", "start-pair"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["duel_rules_reset", "duel_rules_join", "duel_rules_leave", "duel_rules_died", "duel_rules_step",
@@ -88,6 +88,13 @@ NEGATIVE_CONTROLS = {
                               "\t\t\trules->clock_started = TRUE;\n\t\t}"), "late-spawn"),
     # a fighter dead this round spawned again before the step decides
     "dead-fighter-spawns": ((" && !rules->died[side] &&", " &&"), "spawn-rule"),
+    # the other choice for a death before the clock starts: the round void, no point, the dead fighter to the back
+    "early-death-void": (("\t\telse if (rules->died[0] || rules->died[1])\n\t\t{",
+                          "\t\telse if (!rules->clock_started && (rules->died[0] || rules->died[1]))\n"
+                          "\t\t\tduel_rules_round_over(rules, NONE, rules->died[0] ? rules->fighter[0] : "
+                          "rules->fighter[1], DUEL_RULES_CAUSE_NO_SPAWN, event);\n"
+                          "\t\telse if (rules->died[0] || rules->died[1])\n\t\t{"), "early-death",
+                         "a death before the clock scores for the other"),
     # the band ignored: the first two starts
     "band-ignored": (("if (gap == best_gap && tie++ == pick)", "if (TRUE)"), "start-pair"),
 }

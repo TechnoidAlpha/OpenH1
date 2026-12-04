@@ -20,7 +20,11 @@ Duel's rounds and line as a state machine of plain data (duel_rules.h):
 Every point is named in one place: the step's ROUND_OVER event. A death
 (duel_rules_died) is only recorded, and only in FIGHT; the step after it
 decides the round from what was recorded. Both fighters dead on the same
-tick is no point, the champion staying; one dead, the other wins. The loser
+tick is no point, the champion staying; one dead, the other wins. That
+holds from the moment FIGHT begins, before the clock starts: a fighter who
+dies before the other has spawned gives the other the point, though the
+other never had a unit (a choice still open: voiding such a round is the
+other way). The loser
 goes to the back of the line and the winner stays as the champion. A
 fighter who leaves voids the round (no point; the one left stays as the
 champion); a waiting player who leaves is taken out of the line, its order
