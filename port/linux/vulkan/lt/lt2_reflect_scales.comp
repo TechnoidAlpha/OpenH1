@@ -148,7 +148,7 @@ void main()
     // (and below, the terms: the cube's mean over the sphere, the mean tint's luminance and its linear's, the traced
     // mean before the floor)
     vec3 tint = 0.5 * (lt2_scale_color(table.words[eval + 22u]) + lt2_scale_color(table.words[eval + 23u]));
-    float cube_mean = slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS ?
+    float cube_mean = slot < LT2_SCALE_CUBE_SLOTS ?
         uintBitsToFloat(SCALE[LT2_SCALE_CUBE_MEANS + slot]) : 0.0;
     imageStore(lt2_float_out[LOG], ivec2(int(material % 64u), int(64u + material / 64u)),
         vec4(cube_mean, lt2_scale_luminance(tint), lt2_scale_luminance(pow(tint, vec3(2.2))),
