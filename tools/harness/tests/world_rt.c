@@ -601,6 +601,16 @@ void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned lo
 			slot_sent[textures[index].slot] = 1;
 }
 
+/* (the engine's permutations of the placed objects, world_rt_game.c's: the
+meshes here have none to gather) */
+void world_rt_source_permutations_gather(void)
+{
+}
+
+void world_rt_source_permutations_forget(void)
+{
+}
+
 /* (the engine's material evaluation, ~/dev/rt2-material-pass.md: with
 eval_on, every shader's, its base map bitmap 200 and its second map its
 own, 1000 plus the shader; without, no shader of these meshes' has one,

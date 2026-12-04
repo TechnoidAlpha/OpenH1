@@ -34,8 +34,9 @@ CONTROLS = [
     ("unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);",
      "unsigned long owner = world_rt_owner(object->held ? object->holder : object->id);", "frame"),
     # ... or left out (rays through the trees and rocks)
-    ("\t\tdefinition = world_rt_definition(object->definition,\n",
-     "\t\tif (object->baked)\n\t\t\tcontinue;\n\t\tdefinition = world_rt_definition(object->definition,\n", "frame"),
+    ("\t\t\tdefinition = world_rt_definition(object->definition, code);\n",
+     "\t\t\tif (object->baked)\n\t\t\t\tcontinue;\n\t\t\tdefinition = world_rt_definition(object->definition, code);\n",
+     "frame"),
     # a definition's meshes made again each time it is drawn
     ("\t\tif (entry->definition == definition && entry->detail == detail)\n\t\t\treturn entry;\n", "", "frame"),
     # the structure's mesh not made again for another BSP
