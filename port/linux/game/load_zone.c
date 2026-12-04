@@ -19,6 +19,7 @@ Only the frames' times change: the switch is made where it was.
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
 #include "load_zone.h"
+#include "lt_lights.h"
 
 /* the platform layer's */
 void xgpu_backend_frame_extra(unsigned long microseconds);
@@ -80,4 +81,8 @@ void load_zone_structure_bsp_switched(
 			d3d8_mirror_rewritten((unsigned long)reference->base_address, (unsigned long)reference->file_size);
 		halo_load_trace("bsp.mirror.end", NULL);
 	}
+	/* (the ray-traced lighting's suns measured against the new bsp's bake
+	while it loads, not at its first frame: lt_sun_k.c) */
+	lt_lights_structure_bsp_loaded();
+	halo_load_trace("bsp.sun_k.end", NULL);
 }

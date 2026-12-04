@@ -175,6 +175,10 @@ scenery, its middle in the sky's sun (no structure toward it). Render-only:
 a collision test, nothing changed */
 boolean lt_lights_sun_shadow(long object_index);
 
+/* (load_zone.c) a BSP loaded: its narrow suns' strength measured from its
+bake now, behind the loading (lt_sun_k.c), not at the first frame */
+void lt_lights_structure_bsp_loaded(void);
+
 /* whether the list is sent (HALO_LT_LIGHTS, or the ray-traced lighting on:
 lt_lights_pass_on): the frame before's registers are then kept for the pre-pass's
 twins' motion too (motion_vectors.c) */
