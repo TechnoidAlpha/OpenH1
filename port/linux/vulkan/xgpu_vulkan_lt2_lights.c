@@ -176,6 +176,23 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(input.camera, frame->pass->camera[0], sizeof(input.camera));
 	input.cut = frame->cut;
 	input.gel_found = lt2d_gel_found;
+	/* (the objects' glows: the window's object lamps, xgpu_vulkan_lt_object_lamps) */
+	if (window >= 0)
+	{
+		static struct lt2_lamp_in lamps[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
+		int lamp_count = 0, k;
+		const struct xgpu_vulkan_lt_object_lamp *given = xgpu_vulkan_lt_object_lamps(window, &lamp_count);
+
+		for (k = 0; given && k < lamp_count && k < XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM; k++)
+		{
+			memcpy(lamps[k].corners, given[k].corners, sizeof(lamps[k].corners));
+			memcpy(lamps[k].radiance, given[k].radiance, sizeof(lamps[k].radiance));
+			lamps[k].owner = given[k].owner;
+			lamps[k].both_sides = given[k].two_sided || given[k].additive;
+		}
+		input.lamps = given ? lamps : NULL;
+		input.lamp_count = given ? k : 0;
+	}
 	lt2_lights_frame(&lt2_lights, &input);
 	/* (the gels named, in the hit set before any of the frame's kernels) */
 	xgpu_vulkan_rt_gels(lt2_lights.gels);

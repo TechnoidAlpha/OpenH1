@@ -738,6 +738,119 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 	return count;
 }
 
+/* the objects' glows as changing lights (the needler's crystals, plasma, a
+glowing weapon dropped): each object's self-illuminated triangles one point
+light at their light's middle, its disk of their whole area, its owner the
+object's (its shadow rays and its own surfaces leave the object out: the
+light is inside it, as a projectile's is). Its power from the triangles'
+own: a triangle of radiance L and area A sends L A cos into its hemisphere,
+L A / 4 over the whole sphere (L A / 2 glowing both ways), so in lt2's units
+(E / pi = P / d^2) P = sum L A k / pi, k a quarter or a half. Its reach where
+its light falls under the display's least step (LT2_LAMP_LEAST). The
+strongest LT2_LAMP_LIGHTS at the eye (P over the larger of its distance's
+square and its disk's) taken; the count added to out */
+static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_light *out, int room)
+{
+	struct
+	{
+		uint32_t owner;
+		float power[3], middle[3], weight, area;
+	} groups[64];
+	float rank[64];
+	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
+
+	if (!input->lamps || input->lamp_count <= 0 || room <= 0)
+		return 0;
+	for (index = 0; index < input->lamp_count; index++)
+	{
+		const struct lt2_lamp_in *lamp = &input->lamps[index];
+		const float *c = lamp->corners;
+		float e1[3], e2[3], cross[3], area, share, glow;
+		int group;
+
+		for (k = 0; k < 3; k++)
+		{
+			e1[k] = c[3 + k] - c[k];
+			e2[k] = c[6 + k] - c[k];
+		}
+		cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+		share = (lamp->both_sides ? 0.5f : 0.25f) * area / 3.14159265f;
+		glow = 0.2126f * lamp->radiance[0] + 0.7152f * lamp->radiance[1] + 0.0722f * lamp->radiance[2];
+		if (!(area > 0.0f) || !(glow > 0.0f) || !(area < 1.0e6f) || !(glow < 1.0e6f))
+			continue;
+		for (group = 0; group < count && groups[group].owner != lamp->owner; group++)
+			;
+		if (group == count)
+		{
+			if (count == 64)
+				continue;
+			memset(&groups[group], 0, sizeof(groups[group]));
+			groups[group].owner = lamp->owner;
+			count++;
+		}
+		for (k = 0; k < 3; k++)
+		{
+			groups[group].power[k] += lamp->radiance[k] * share;
+			groups[group].middle[k] += glow * area * (c[k] + c[3 + k] + c[6 + k]) / 3.0f;
+		}
+		groups[group].weight += glow * area;
+		groups[group].area += area;
+	}
+	/* (the strongest at the eye) */
+	for (index = 0; index < count; index++)
+	{
+		float d2 = 0.0f, r2 = groups[index].area / 3.14159265f, p = 0.2126f * groups[index].power[0] +
+			0.7152f * groups[index].power[1] + 0.0722f * groups[index].power[2];
+
+		for (k = 0; k < 3; k++)
+		{
+			groups[index].middle[k] /= groups[index].weight;
+			d2 += (groups[index].middle[k] - input->camera[k]) * (groups[index].middle[k] - input->camera[k]);
+		}
+		rank[index] = p / (d2 > r2 ? d2 : r2);
+	}
+	for (taken = 0; taken < LT2_LAMP_LIGHTS && taken < room; taken++)
+	{
+		int best = -1;
+
+		for (index = 0; index < count; index++)
+		{
+			for (k = 0; k < taken && chosen[k] != index; k++)
+				;
+			if (k == taken && (best < 0 || rank[index] > rank[best]))
+				best = index;
+		}
+		if (best < 0)
+			break;
+		chosen[taken] = best;
+	}
+	for (index = 0; index < taken; index++)
+	{
+		const float *p = groups[chosen[index]].power, *m = groups[chosen[index]].middle;
+		struct lt2_frame_light *light = &out[index];
+		float luminance = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+		float reach = sqrtf(luminance / LT2_LAMP_LEAST), owner = (float)groups[chosen[index]].owner;
+
+		memset(light->t, 0, sizeof(light->t));
+		lt2_set(light->t[0], m[0], m[1], m[2], reach);
+		lt2_set(light->t[1], p[0], p[1], p[2], -1.0f);
+		lt2_set(light->t[2], 0.0f, 0.0f, 1.0f, (float)LT2_SHAPE_POINT);
+		lt2_set(light->t[3], sqrtf(groups[chosen[index]].area / 3.14159265f), 0.0f, 0.0f, -1.0f);
+		lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_PROJECTILE));
+		lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, owner);
+		lt2_set(light->t[6], m[0], m[1], m[2], owner);
+		lt2_set(light->t[7], 0.0f, (float)((groups[chosen[index]].owner * 0x9e3779b9u) & 0xFFFFFu), 0.0f, 0.0f);
+		light->id[0] = groups[chosen[index]].owner;
+		light->id[1] = 0x4c414d50u;
+		light->identified = 1;
+		light->slot = -1;
+	}
+	return taken;
+}
+
 /* the frame's lights given their slots: the same light's (its id; a light
 without one, the same place, shape and reach) where it had one, else a free
 one */
@@ -833,6 +946,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 
 	/* (the changing lights, in their slots) */
 	count = lt2_changing(lights, input, frame);
+	count += lt2_lamps(input, frame + count, LT2_LIGHTS_MOST - count);
 	lt2_slots(lights, frame, count, gone, &gone_count);
 	for (index = 0; index < gone_count; index++)
 	{
