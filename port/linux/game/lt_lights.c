@@ -1604,20 +1604,6 @@ void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long
 	profile_scope(lt_lights_frame_section, lt_lights_frame_timed(lights, keys, objects, owners, baked, game_count, count);)
 }
 
-/* the level's narrow suns measured against its bake as a BSP loads, behind
-its loading, not at its first frame (lt_sun_k.c: some hundreds of
-milliseconds, kept a BSP): the sky's part gathered once, its k kept */
-void lt_lights_structure_bsp_loaded(void)
-{
-	static struct lt_inputs in;
-
-	if (!lt_lights_wanted())
-		return;
-	memset(&in, 0, sizeof(in));
-	in.version = LT_INPUTS_VERSION;
-	lt_gather_sky(&in);
-}
-
 /* ---------- the objects' sun shadows */
 
 boolean lt_lights_sun_shadow(long object_index)
