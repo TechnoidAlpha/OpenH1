@@ -63,9 +63,11 @@ float lt2_bake_lift(vec3 p)
 // no lamp of the bake's for it, and E / pi times the hit's albedo: the bake's frozen light at the structure's texels
 // there (the last round's whole light, lt2_bake_frozen: none in the first round), else (the scenery, a triangle of none)
 // the suns' and lamps' direct light at the hit; back where it met the structure's back face
-vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bool back)
+vec3 lt2_bake_hit_light_at(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bool back, out vec3 albedo,
+    out vec3 from, out vec3 facing)
 {
     back = false;
+    albedo = from = facing = vec3(0.0);
     uint material;
     vec2 st, uv[3];
     vec3 position[3];
@@ -115,8 +117,42 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
         flat_n = -flat_n;
     vec3 origin = p + flat_n * lt2_bake_lift(p), toward;
     vec2 cone = vec2(wide, 0.0);
+    albedo = m.diffuse;
+    from = origin;
+    facing = flat_n;
     return glow + m.diffuse * (lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward) +
         lt2_still_sun_light(lt2_bake_suns_seen(origin, flat_n, cone, h), flat_n, n));
+}
+
+// the same with a surface of no texels' light from every side (a still object's: a rock's, a tree's, the Pelican's):
+// the sky and the bounce it takes, as a texel's gather takes them, by one cosine ray from its point (its E / pi's
+// estimate, the cosine's density cancelling the cosine over pi), the next surface's light there by the rule above
+// with no ray more, the sky's where it leaves the scene; drawn from the sample's own sequence (h), so the bake is the
+// same every time it is made. Without it a still object sent back the suns' and lamps' direct light alone: its shaded
+// faces black, the warm bounce of the sunlit ones short
+vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bool back)
+{
+    vec3 albedo, from, facing;
+    vec3 light = lt2_bake_hit_light_at(hit, d, wide, h, back, albedo, from, facing);
+    if (!any(greaterThan(albedo, vec3(0.0))))
+        return light;
+    vec3 g = lt2_bake_cosine(facing, vec2(lt2_bake_random(h), lt2_bake_random(h)));
+    float cosine = max(dot(facing, g), 0.0) / LT2_BAKE_PI;
+    if (!(cosine > 0.0))
+        return light;
+    float spread = cone_spread(1.0 / max(cosine, 1.0e-3));
+    Lt2BakeHit next = lt2_bake_trace(from, g, LT2_BAKE_REACH, vec2(wide, spread));
+    vec3 arriving;
+    if (!next.hit)
+        arriving = next.through * lt2_sky_light(g);
+    else
+    {
+        bool next_back;
+        vec3 next_albedo, next_from, next_facing;
+        arriving = next.through * lt2_bake_hit_light_at(next, g, wide + spread * next.t, h, next_back, next_albedo,
+            next_from, next_facing);
+    }
+    return light + albedo * arriving;
 }
 
 void main()

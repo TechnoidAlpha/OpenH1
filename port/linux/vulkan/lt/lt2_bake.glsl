@@ -17,7 +17,8 @@
 //   - the gather: the sky's light, the glowing surfaces' (their emission as drawn, where no lamp of the bake's is
 //     theirs) and every bounce, two techniques by the balance heuristic: one cosine ray (at its hit the still world's
 //     light there, albedo times the bake's light at its texels, or at a hit of no texels its
-//     suns' and lamps' direct light; the sky's where it leaves the scene) and one ray drawn from the sky map by its
+//     suns' and lamps' direct light and one cosine ray's light more, the sky's or the next surface's: lt2_bake.comp's
+//     lt2_bake_hit_light; the sky's where it leaves the scene) and one ray drawn from the sky map by its
 //     luminance (lt/sky.glsl's tables). The two directions are the sample's R4 point (Roberts' generalized golden
 //     ratio, a start of the texel's own): the texel's samples are a low-discrepancy set over its hemisphere, so its
 //     error falls faster than a random set's.
