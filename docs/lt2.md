@@ -233,10 +233,9 @@ knobs are environment variables:
 ### Found while mapping (lt2 today)
 
 - The game's ray-counted visibility tests (`XGPU_STREAM_VISIBILITY_RAYS`: the glows' and lens flares' occlusion,
-  `rasterizer_widget_port_occlusion_rays`, on whenever the ray-traced lighting is) are traced only by the old pass's
-  light-tree kernel, and only once its indirect pass drew that frame. Under lt2 none is traced and each counts 0,
-  so those glows read as hidden. Retiring the old pass keeps that (the picture unchanged); lt2 needs its own small
-  kernel, or the game to draw those tests as classic does.
+  `rasterizer_widget_port_occlusion_rays`) were traced only by the old pass's light-tree kernel; under lt2 none was,
+  each counting 0. Lane I's `lt/lt2_visibility_rays.comp` (`xgpu_vulkan_lt2_visibility.c`) traces them now, whenever
+  the ray-traced lighting is on.
 - `xgpu_vulkan_rt_prepare` and `xgpu_vulkan_lt_sky_prepare` run only in the old pass's map preparation: under lt2
   the scene's own kernels and the sky's pipeline are made at their first use.
 - The compose's kernels come from `lt_shaders`, which makes every old kernel too and restarts the old pass's state;
