@@ -96,8 +96,11 @@ enum
 	WORLD_RT_MATERIALS = 4096,
 	WORLD_RT_TEXTURES = 512,
 	/* a model's details (world_rt_source_detail's: its levels, models.c's
-	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules) */
-	WORLD_RT_DETAILS = 5 * 3,
+	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules, by
+	the choices of permutations its objects use, at most
+	WORLD_RT_DETAIL_PERMUTATIONS: more taken as every region's first) */
+	WORLD_RT_DETAIL_PERMUTATIONS = 16,
+	WORLD_RT_DETAILS = 5 * 3 * WORLD_RT_DETAIL_PERMUTATIONS,
 	/* a material's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_*) */
 	WORLD_RT_MATERIAL_ALPHA_TESTED = 1,
 	WORLD_RT_MATERIAL_TWO_SIDED = 2,
@@ -395,8 +398,10 @@ long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's
 rules): its level plus the levels' count times the rules, the first such
-that draws the same geometry in every region (0 for a definition without a
-model) */
+that draws the same geometry in every region, plus the levels' and rules'
+count times the index of the object's choice of permutations among its
+definition's (world_rt_source_permutations_gather; the first that draws the
+same; 0 for a definition without a model) */
 short world_rt_source_detail(long definition, long object_index);
 /* a definition's details that draw geometry of their own (each as
 world_rt_source_detail could give it: the first detail of the same
@@ -407,8 +412,9 @@ or a group of it), at most maximum (definitions NULL: none written); their
 count */
 long world_rt_source_definitions(long *definitions, long maximum);
 /* a definition's model's render mesh, its model's space (its default pose),
-each vertex with its nodes: its regions' first permutations at a detail
-(world_rt_source_detail's: the geometry drawn), the opaque parts first, then
+each vertex with its nodes: its regions' permutations (the detail's code's
+choice) at a detail (world_rt_source_detail's: the geometry
+drawn), the opaque parts first, then
 the alpha-tested ones, the transparent ones counted (left_out). Its counts,
 then (arrays given) its data; with inverses (room for WORLD_RT_NODES), each
 node's default inverse, the model's space into the node's (a row-major
@@ -440,6 +446,11 @@ renderer demotes what it sees move); answered once an object handle, until
 world_rt_source_still_forget (a map unloaded). Read only */
 int world_rt_source_still(long object_index);
 void world_rt_source_still_forget(void);
+/* the map's objects' choices of permutations kept, each a definition's,
+for world_rt_source_detail and world_rt_source_details (an object's other
+choice kept as it is first drawn); forgotten as the map unloads */
+void world_rt_source_permutations_gather(void);
+void world_rt_source_permutations_forget(void);
 /* the engine's one material evaluation (~/dev/rt2-material-pass.md): a
 shader's (its tag index) evaluation as drawn with the permutation, from its
 tag (0: not a class the evaluation has yet, eval's class NONE); and its

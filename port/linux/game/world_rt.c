@@ -264,6 +264,9 @@ this map, world_rt_material_of) */
 	int render_geometry, budgeted;
 	unsigned long long budget, render_bytes, skinned_bytes;
 	int past_logged;
+	/* (said: the objects traced as their own permutations; the last said) */
+	int permuted_said;
+	long permuted_last;
 	/* (why the last definition_render made no mesh as drawn, and how many
 	such definitions were said: world_rt_definition's log) */
 	char const *render_why;
@@ -2191,6 +2194,9 @@ static void world_rt_preload(void)
 	world_rt.preloaded = 1;
 	if (!world_rt.render_geometry)
 		return;
+	/* (the placed objects' choices of permutations: each one's mesh made
+	here with the rest) */
+	world_rt_source_permutations_gather();
 	memset(&counted, 0, sizeof(counted));
 	count = world_rt_source_definitions(NULL, 0);
 	definitions = count > 0 ? malloc(sizeof(*definitions) * (size_t)count) : NULL;
@@ -2360,8 +2366,22 @@ void world_rt_frame(unsigned long frame)
 		int fixture_lit;
 
 		/* (as drawn: at the detail it is drawn at, render_model's) */
-		definition = world_rt_definition(object->definition,
-			world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0);
+		{
+			short code = world_rt.render_geometry ? world_rt_source_detail(object->definition, object->id) : 0;
+
+			definition = world_rt_definition(object->definition, code);
+			/* (said: an object of its own permutations' mesh, how it went in;
+			a few, once each) */
+			if (code >= WORLD_RT_DETAILS / WORLD_RT_DETAIL_PERMUTATIONS && world_rt.permuted_said < 16 &&
+				world_rt.permuted_last != object->id)
+			{
+				world_rt.permuted_said++;
+				world_rt.permuted_last = object->id;
+				platform_log("world rt: object %08lx (%s) traced as its own permutations (detail code %d), as %s",
+					(unsigned long)object->id, world_rt_source_name(object->definition), (int)code,
+					kind == WORLD_RT_STRUCTURE ? "the structure (owner 0)" : "an object");
+			}
+		}
 		if (!definition || definition->node_count <= 0)
 			continue;
 		world_rt.adding_object = object->id;
@@ -2603,10 +2623,13 @@ void world_rt_map_unloaded(void)
 	world_rt.sent_colour_count = 0;
 	/* (the objects' classes are the map's: a handle may be another's in the next) */
 	world_rt_source_still_forget();
+	world_rt_source_permutations_forget();
 	world_rt.full_logged = 0;
 	world_rt.count_triangles = 0;
 	world_rt.render_bytes = world_rt.skinned_bytes = 0;
 	world_rt.past_logged = 0;
+	world_rt.permuted_said = 0;
+	world_rt.permuted_last = -1;
 	if (world_rt.definitions)
 	{
 		long index;

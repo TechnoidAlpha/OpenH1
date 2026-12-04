@@ -115,8 +115,11 @@ int xgpu_vulkan_rt_store_still_entries(uint64_t *signatures, float (*boxes)[2][3
 float xgpu_vulkan_rt_timestamp_period(void);
 
 /* the bake's version (a change of what a texel holds or how it is made:
-the disk cache's files of another are not read) */
-#define LT2_BAKE_VERSION 5u
+the disk cache's files of another are not read). 6: the ray scene's objects
+traced as their own permutations (world_rt_game.c), so a bake made with a
+placed rock's other variant in its place is made again, not read; the still
+set's signatures alone (a mesh's counts) need not tell two variants apart */
+#define LT2_BAKE_VERSION 6u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 #define LT2_BAKE_SUNS 8
