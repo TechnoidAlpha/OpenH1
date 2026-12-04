@@ -322,7 +322,10 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
     for source in JOLT_HOST_SOURCES:
         add(source, host_cflags)
     jolt_cflags = " ".join(["-x c++", *(flag for flag in base_cflags if flag not in ("-std=gnu11", "-Wall")),
-                            "-D_HAS_EXCEPTIONS=0", *JOLT_CXX_FLAGS])
+                            "-D_HAS_EXCEPTIONS=0",
+                            # (the runner's Visual Studio's C++ library may be newer than its clang: it asks for
+                            # the clang it was made with, STL1000, unless told this mismatch is meant)
+                            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", *JOLT_CXX_FLAGS])
     for source in jolt_sources():
         add(source, jolt_cflags, name=f"jolt/{jolt_object_name(source)}")
     add(TOML_DIR / "tomlc17.c", " ".join([*base_cflags, "-w"]))
