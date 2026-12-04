@@ -114,6 +114,8 @@ static struct
 	/* a piece of dispatches found left open past a pass, said once
 	(lt2_section_close) */
 	int said_unended;
+	/* the kernel the piece's last dispatch ran (said with it) */
+	const char *section_kernel;
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -865,8 +867,8 @@ static void lt2_section_close(void)
 		else if (!lt2.said_unended)
 		{
 			lt2.said_unended = 1;
-			host_logf(HOST_LOG_WARN, "vulkan: lt2: a piece of dispatches left open past other work (a pass): its "
-				"end's barrier not recorded there");
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: a piece of dispatches left open past other work (a pass), its last "
+				"%s: its end's barrier not recorded there", lt2.section_kernel ? lt2.section_kernel : "(none)");
 		}
 	}
 	lt2.open = 0;
@@ -966,6 +968,7 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	if (!sets[0] || !sets[1])
 		return 0;
 	commands = lt2_section(frame);
+	lt2.section_kernel = kernel;
 	dynamic = (uint32_t)internal->uniforms.offset;
 	xgpu_vulkan_work_timed(commands, kernel, 0);
 	lt2.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k].pipeline);
@@ -1010,6 +1013,7 @@ void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, 
 		return;
 	/* (in the frame's piece, its barrier before the work after it) */
 	commands = lt2_section(frame);
+	lt2.section_kernel = "a buffer's fill";
 	lt2.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(buffer), offset, size ? size : VK_WHOLE_SIZE, value);
 }
 
