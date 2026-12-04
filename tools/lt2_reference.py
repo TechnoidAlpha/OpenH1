@@ -4,7 +4,8 @@
 
     python3 tools/lt2_reference.py --host 5900x --build rt2/lt2 [--name playtest-b30-1814-grid2-r15139c2-r1080]
         [--frame 600] [--converge 1e-3] [--plays 4000] [--bounces 8] [--fresh] [--lt2-hold 60] [--bake-hold 1600]
-        [--set VAR=value ...] [--lt2-set VAR=value ...] [--out DIR]
+        [--lt2-last 16] [--warm 30] [--set VAR=value ...] [--lt2-set VAR=value ...] [--reference-set VAR=value ...]
+        [--out DIR]
 
 The build is pinned to the commit its ref names when the run starts (goat-rig's sha-<commit> tree): another lane's
 push or build cannot change it under the run. Each phase's time is printed. Replays of the recording (rt2_scorecard's
@@ -14,17 +15,17 @@ service, the GPU's shared lock), each playing every frame to --frame exactly, th
              after 20 plays until it has converged (the replay's "converge": the 90th percentile over squares of
              --tile pixels of their means' standard error over their means under --converge; --plays at most).
              Kept beside the recording (<recording>/lt2-reference/<key>), the key the recording, the frame, the
-             reference kernel (a HALO_LT_SHADER_DIR's SPIR-V in --set, else the commit's lt2_reference.comp and what
-             it includes), the bounces, the convergence and --set: a later run with the same key reads it, and only
-             a change of the reference's kernel computes it again (--fresh: computed again anyway, say after a change
-             to the light lists the kernel reads)
+             reference kernel (a HALO_LT_SHADER_DIR's SPIR-V in --set or --reference-set, else the commit's
+             lt2_reference.comp and what it includes), the bounces, the convergence and the settings: a later run
+             with the same key reads it, and only a change of the reference's kernel computes it again (--fresh:
+             computed again anyway, say after a change to the light lists the kernel reads)
   lt2        the ray-traced lighting (and --lt2-set), its bake read from the rig's bake cache (HALO_LT2_BAKE_CACHE,
              f8-moment's ~/goat-rig/moments/lt2-bake unless --lt2-set gives another); its light (lt2_final's diffuse
              half, E / pi), its reflections (the right half) and its mask (the vis's kind, the suns' visibility, the
-             bake held) accumulated over the last 40 of --lt2-hold plays (halo_replay's "lt2", "lt2_reflect" and
-             "lt2_mask" views). Where the cache does not hold the bake whole (the mask's bake held on less of the
-             structure), lt2 is played again held --bake-hold plays, which bakes it and writes it to the cache, and
-             says so
+             bake held) accumulated over the last --lt2-last of --lt2-hold plays, the --warm frames before the
+             frame played whole (halo_replay's "lt2", "lt2_reflect" and "lt2_mask" views). Where the cache does
+             not hold the bake whole (the mask's bake held on less of the structure), lt2 is played again held
+             --bake-hold plays, which bakes it and writes it to the cache, and says so
   lt2 unscaled  lt2 again with its reflections before their materials' reflection scale (HALO_LT2_REFLECT_DEBUG=11:
              the traced radiance, lt2's estimate of a physical mirror's), for the reflections alone: the reference's
              mirror ray has no scale, so lt2's reflections against it are the estimator's error and the scale's lift
@@ -40,6 +41,7 @@ pair (lt2 | reference, each its diffuse light, sqrt-toned to the reference's 98t
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -174,7 +176,7 @@ def build(args):
 def kernel_key(args):
     """what the reference's kernel is: a HALO_LT_SHADER_DIR's lt2_reference.comp.spv where --set gives one, else the
     commit's lt2_reference.comp and every file it includes (its SPIR-V's source, the same compiler for every build)"""
-    for setting in args.set:
+    for setting in args.set + args.reference_set:
         if setting.startswith("HALO_LT_SHADER_DIR="):
             folder = setting.split("=", 1)[1]
             spv = ssh(args.host, f"sha256sum {shlex.quote(folder)}/lt2_reference.comp.spv 2>/dev/null").split()
@@ -207,6 +209,8 @@ def job(args, replay, env, steps, clock=None):
             replies.append(service.ask({"cmd": "rt_view", "n": args.frame, "warm": -1,
                                         "save": f"{args.home}/{folder}", "inline": True, "compress": True,
                                         **request}))
+            if os.environ.get("LT2_REFERENCE_TIMES"):
+                print(f"lt2_reference: (the play {replies[-1].get('ms', 0) / 1000:.1f} s of the step)", flush=True)
             if clock and what:
                 clock.phase(what() if callable(what) else what)
     finally:
@@ -245,10 +249,15 @@ def main():
     parser.add_argument("--bounces", type=int, default=8, help="the reference's bounces (HALO_LT2_REFERENCE)")
     parser.add_argument("--fresh", action="store_true", help="the reference computed again, not read from its cache")
     parser.add_argument("--lt2-hold", type=int, default=60, help="lt2's held plays, its bake read from the cache")
+    parser.add_argument("--lt2-last", type=int, default=16, help="lt2's last held plays accumulated")
     parser.add_argument("--bake-hold", type=int, default=1600,
                         help="lt2's held plays when the cache does not hold its whole bake (the bake then written)")
+    parser.add_argument("--warm", type=int, default=30,
+                        help="lt2's frames before the frame played whole (the rest without their GPU work; -1 all)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for every replay")
     parser.add_argument("--lt2-set", action="append", default=[], help="VAR=value for lt2's alone")
+    parser.add_argument("--reference-set", action="append", default=[],
+                        help="VAR=value for the reference's alone (HALO_LT_SHADER_DIR: a kernel try of it, say)")
     parser.add_argument("--out", default="build/lt2_reference")
     args = parser.parse_args()
     clock = Clock()
@@ -265,14 +274,14 @@ def main():
     recording = ssh(args.host, f"stat -c '%s %Y' ~/{rt2_bench.REMOTE}/{args.name}/moment.hrpl").strip()
     key_text = json.dumps({"recording": [args.name, recording], "frame": args.frame, "kernel": kernel_key(args),
                            "bounces": args.bounces, "plays": args.plays, "converge": args.converge,
-                           "tile": args.tile, "set": sorted(args.set)}, sort_keys=True)
+                           "tile": args.tile, "set": sorted(args.set + args.reference_set)}, sort_keys=True)
     key = hashlib.sha256(key_text.encode()).hexdigest()[:16]
     cached = f"{rt2_bench.REMOTE}/{args.name}/lt2-reference/{key}"
     have = ssh(args.host, f"test -f ~/{cached}/key.json && echo yes").strip() == "yes"
     if have and not args.fresh:
         clock.phase(f"the reference read from its cache ({cached})")
     else:
-        reply = job(args, replay, BASE + args.set + [f"HALO_LT2_REFERENCE={args.bounces}"],
+        reply = job(args, replay, BASE + args.set + args.reference_set + [f"HALO_LT2_REFERENCE={args.bounces}"],
                     [(cached, {"view": "lt2", "hold": args.plays + REFERENCE_WARM, "last": args.plays,
                                "accumulate": "lt2,lt2_reflect", "converge": args.converge, "tile": args.tile},
                       None, None)])[0]
@@ -285,8 +294,10 @@ def main():
 
     # lt2: its bake from the cache, held only as long as the bake is not whole there; then, in the same service,
     # its reflections before the scale (rt_set: lt2 reads its settings again, the play from the recording's start)
-    lt2 = {"view": "lt2", "hold": args.lt2_hold, "last": min(40, args.lt2_hold), "accumulate": "lt2,lt2_reflect,lt2_mask"}
-    unscaled = {"view": "lt2", "hold": args.lt2_hold, "last": min(40, args.lt2_hold), "accumulate": "lt2_reflect"}
+    last = min(args.lt2_last, args.lt2_hold)
+    lt2 = {"view": "lt2", "warm": args.warm, "hold": args.lt2_hold, "last": last,
+           "accumulate": "lt2,lt2_reflect,lt2_mask"}
+    unscaled = {"view": "lt2", "warm": args.warm, "hold": args.lt2_hold, "last": last, "accumulate": "lt2_reflect"}
     state = {}
 
     def lt2_done():
