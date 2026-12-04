@@ -1832,6 +1832,18 @@ static const struct config_setting config_settings[] =
 		"rider up, and the body, so the campaign's AI plays as on the Xbox. A\n"
 		"rule of the game, read as its map begins: in a GOAT H1 network game the\n"
 		"host's, on every machine (a Legacy game's players turn)." GRAPHICS_CHOOSES },
+	/* (port/linux/game/ragdolls.c, in the builds whose host runs Jolt:
+	HALO_PORT_RAGDOLLS; Video Setup's Ragdolls. Live) */
+	{ "display.ragdolls", _config_boolean, "false", "HALO_RAGDOLLS", _environment_value, _platform_desktop,
+		"true: a character killed plays its death animation and falls limp\n"
+		"partway through it, as in Halo 2 and 3 (one thrown into the air by an\n"
+		"explosion, a melee blow or a vehicle's hit flies in its airborne\n"
+		"death animation and goes limp where it lands), and comes to rest\n"
+		"where it lands (Jolt Physics). false (the default): its death\n"
+		"animation, as on the Xbox. Drawing only: the body, hit boxes, saved\n"
+		"games and the network are as before, and each machine of a network\n"
+		"game has its own. The idea is from jojoxdk's Halo 1 MCC Box3D Physics\n"
+		"Mod; the code from Chupathingy (ChupathingyCE)." },
 	{ "game.campaign_difficulty", _config_integer, "1", "HALO_CAMPAIGN_DIFFICULTY", _environment_value, _platform_all,
 		"The difficulty Choose Difficulty opens on: the one chosen last (0 Easy,\n"
 		"1 Normal, 2 Heroic, 3 Legendary). The campaign's menus write it." },
@@ -3311,6 +3323,11 @@ static const struct config_setting config_settings[] =
 		"A file to write a line a tick to: a hash of the game state, the random\n"
 		"seeds and every taker of a seed by its call site, to compare two runs\n"
 		"of the same input (tools/determinism_compare.py); empty for none." },
+	{ "debug.ragdolls", _config_integer, "0", "HALO_RAGDOLLS_DEBUG", _environment_value, _platform_desktop,
+		"1: a line in debug.txt each time a ragdoll starts, sleeps, wakes or is\n"
+		"let go, and their cost every ten seconds; 2: each one's rig too. Also\n"
+		"lets the console's ragdolls tests run in a local game\n"
+		"(port/linux/game/ragdolls.c). 0 for none." },
 	{ "debug.demo_seek", _config_string, "\"\"", "HALO_DEMO_SEEK", _environment_value, _platform_all,
 		"\"<at>,<by>\": the demo played seeks by seconds (negative: back) once it\n"
 		"reaches at seconds, for tests; empty none." },

@@ -39,7 +39,8 @@ from typing import Any, Dict, List, Optional, Set
 from .linux_package import ROOT as REPO_ROOT, notices as release_notices
 from .android_build import (GUEST_ARCH_SCRIPT, GUEST_TOOLCHAIN_SCRIPT, SDL_TAG,
                             TOML_DIR, fetch_third_party, generate_guest_image)
-from .build_common import (ASTC_CXX_FLAGS, ASTC_DIR, ASTC_HOST_CXX_SOURCES, ASTC_HOST_SOURCES, MBEDTLS_DIR, MINIUPNPC_DEFINES,
+from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES, JOLT_IMPORTS, JOLT_PROTOTYPES,
+                           jolt_object_name, jolt_sources, ASTC_CXX_FLAGS, ASTC_DIR, ASTC_HOST_CXX_SOURCES, ASTC_HOST_SOURCES, MBEDTLS_DIR, MINIUPNPC_DEFINES,
                            MINIUPNPC_DIR, OWN_CODE_ERRORS, REPLAY_DIR, astc_encoder_sources, compile_launcher, download,
                            miniupnpc_sources, pgo_generate_defines, replay_build_label)
 from .guest_arch import ARM64_32
@@ -283,11 +284,13 @@ def generate_apple_build(n: Writer, sln: Any, target: ApplePlatform) -> Optional
         guest_cc=guest_cc, ar=ar, ld=ld, objdump=objdump,
         # (no runtime library: Apple's clang has none for an ELF image, and
         # the guest needs none of it)
-        builtins_cc="", environment="gnu", platform_defines=MACOS_GUEST_DEFINES + target.guest_defines,
+        builtins_cc="", environment="gnu",
+        # (the ragdolls, whose physics the host runs: build_common.JOLT_DIR)
+        platform_defines=MACOS_GUEST_DEFINES + target.guest_defines + JOLT_GUEST_DEFINES,
         extra_runtime=[LINUX_HOST_DIR / "guest_desktop.c", PORT_DIR / "guest_metal.c"],
         extra_imports=[LINUX_HOST_DIR / "host_imports.list", PORT_DIR / "host_imports.list",
-                       *(target.guest_imports or [])],
-        extra_prototypes=[LINUX_HOST_DIR / "guest_desktop.c", PORT_DIR / "guest_metal.c"],
+                       *(target.guest_imports or []), JOLT_IMPORTS],
+        extra_prototypes=[LINUX_HOST_DIR / "guest_desktop.c", PORT_DIR / "guest_metal.c", JOLT_PROTOTYPES],
         base_register=True)
 
     # ---------- SDL3, built from the same source as the guest's headers
@@ -340,6 +343,7 @@ def generate_apple_build(n: Writer, sln: Any, target: ApplePlatform) -> Optional
         # the MCC packages' previews and sharing (posix.h's posix_mcc_*)
         LINUX_DIR / "src" / "posix_mcc_preview.c", LINUX_DIR / "src" / "posix_mcc_share.c",
         TOML_DIR / "tomlc17.c",
+        *JOLT_HOST_SOURCES,
     ]
     host_objects: List[Path] = []
     for source in host_sources:
@@ -411,6 +415,13 @@ def generate_apple_build(n: Writer, sln: Any, target: ApplePlatform) -> Optional
         n.build(outputs=obj, rule=f"{name}_host_cxx", inputs=source, variables={"cflags": f"{astc_cxx_flags} -w"})
         shared_objects.append(obj)
     host_objects += shared_objects
+    # the ragdolls' physics: Jolt and its C face (build_common.JOLT_DIR), in
+    # the app (not the Metal tests)
+    jolt_cflags = " ".join(["-g", target.target_flags, *JOLT_CXX_FLAGS])
+    for source in jolt_sources():
+        obj = host_obj_dir / "jolt" / jolt_object_name(source)
+        n.build(outputs=obj, rule=f"{name}_host_cxx", inputs=source, variables={"cflags": jolt_cflags})
+        host_objects.append(obj)
     # the Metal renderer and the window's presentation (Objective-C)
     metal_objects: List[Path] = []
     for source in sorted(PORT_DIR.glob("*.m")):

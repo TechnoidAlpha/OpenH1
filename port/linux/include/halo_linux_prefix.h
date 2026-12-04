@@ -93,6 +93,16 @@ HALO_ARM64_GUEST, the guest's name before, is HALO_GUEST on AArch64. */
 #error HALO_GUEST_MACHO is a guest build's
 #endif
 
+/* ---------- ragdolls
+
+display.ragdolls (port/linux/game/ragdolls.c): a dead body's pose drawn
+from a rigid body ragdoll on Jolt Physics, which the host runs
+(port/linux/src/jolt_host.h). The builds whose host has Jolt (HALO_JOLT:
+Linux, Windows, macOS; not Android) */
+#if defined(HALO_JOLT) && !defined(HALO_PORT_RAGDOLLS)
+#define HALO_PORT_RAGDOLLS 1
+#endif
+
 /* ---------- multiplayer session limits of the native builds */
 
 #include "halo_port_limits.h"

@@ -2204,6 +2204,14 @@ PAGES = {
             ("ANIMATIONS", "game.enhanced_animations", [("CLASSIC", "false"), ("ENHANCED", "true")],
              "Enhanced: you turn with your aim in a jump and a grenade throw, and your legs keep moving as you "
              "throw. Classic moves as the Xbox did, so the AI plays as it did. Online: the host's choice.", None),
+            # (port/linux/game/ragdolls.c: the builds whose host runs Jolt
+            # Physics, HALO_PORT_RAGDOLLS, the computers'; drawing only, each
+            # machine its own, not the host's. Beside ANIMATIONS: Advanced
+            # Graphics has no room)
+            ("RAGDOLLS", "display.ragdolls", ON_OFF,
+             "A character killed plays its death animation, then falls limp and comes to rest where it lands, "
+             "thrown by the blow that killed it. Off: the death animation alone, as on the Xbox. Only the "
+             "picture: the game plays the same.", "computer"),
         ],
     },
     CAMPAIGN_PAGE[0]: {

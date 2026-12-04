@@ -49,7 +49,8 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .android_build import TOML_DIR, fetch_third_party, generate_guest_image
-from .build_common import (MINIUPNPC_DIR, OPTIMISATION, OWN_CODE_ERRORS, REPLAY_DIR, compile_launcher, lto_flags,
+from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES, JOLT_IMPORTS, JOLT_PROTOTYPES,
+                           jolt_object_name, jolt_sources, MINIUPNPC_DIR, OPTIMISATION, OWN_CODE_ERRORS, REPLAY_DIR, compile_launcher, lto_flags,
                            configuration_defines, miniupnpc_sources, replay_build_label, updater_defines)
 from .guest_arch import X32
 from .guest_toolchain import LLVM_VERSION, GuestToolchain, guest_toolchain
@@ -211,12 +212,14 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
     guest = generate_guest_image(
         n, sln, config, arch=X32, prefix="windows", label="WINDOWS", build=BUILD, third_party=THIRD_PARTY,
         guest_cc=toolchain.cc, ar=toolchain.ar, ld=toolchain.ld,
-        objdump=toolchain.objdump, builtins_cc="", environment="gnu", platform_defines=WINDOWS_GUEST_DEFINES,
+        objdump=toolchain.objdump, builtins_cc="", environment="gnu",
+        # (the ragdolls, whose physics the host runs: build_common.JOLT_DIR)
+        platform_defines=[*WINDOWS_GUEST_DEFINES, *JOLT_GUEST_DEFINES],
         extra_runtime=[LINUX_HOST_DIR / "guest_desktop.c", VULKAN_DIR / "guest_vulkan.c", PORT_DIR / "guest_windows.c"],
         extra_imports=[LINUX_HOST_DIR / "host_imports.list", VULKAN_DIR / "host_imports.list",
-                       PORT_DIR / "host_imports.list"],
+                       PORT_DIR / "host_imports.list", JOLT_IMPORTS],
         extra_prototypes=[LINUX_HOST_DIR / "guest_desktop.c", VULKAN_DIR / "guest_vulkan.c",
-                          PORT_DIR / "guest_windows.c"],
+                          PORT_DIR / "guest_windows.c", JOLT_PROTOTYPES],
         updater_cflags=updater_defines(getattr(sln, "port_release", False)),
         host_abi="sysv")
     n.build(outputs="windows_guest", rule="phony", inputs=[guest["image"], guest["checked"]])
@@ -314,6 +317,14 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
     for name in SHARED_HOST_SOURCES:
         add(ANDROID_DIR / "host" / name, host_cflags)
     add(LINUX_HOST_DIR / "host_desktop.c", host_cflags)
+    # the ragdolls' physics: Jolt and its C face (build_common.JOLT_DIR), C++
+    # with the C runtime's own C++ library, without exceptions
+    for source in JOLT_HOST_SOURCES:
+        add(source, host_cflags)
+    jolt_cflags = " ".join(["-x c++", *(flag for flag in base_cflags if flag not in ("-std=gnu11", "-Wall")),
+                            "-D_HAS_EXCEPTIONS=0", *JOLT_CXX_FLAGS])
+    for source in jolt_sources():
+        add(source, jolt_cflags, name=f"jolt/{jolt_object_name(source)}")
     add(TOML_DIR / "tomlc17.c", " ".join([*base_cflags, "-w"]))
     for name in WIN32_HOST_SOURCES:
         cflags = win32_cflags

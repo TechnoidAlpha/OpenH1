@@ -139,6 +139,7 @@ the frame takes its view.
 #include "network_standard.h"
 #include "vehicle_riding.h" /* port: port/linux/game/vehicle_riding.c */
 #include "projectile_muzzle.h" /* port/linux/game/projectile_muzzle.c */
+#include "ragdolls.h" /* (a dead body's ragdoll's pose: ragdolls.c) */
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -592,6 +593,11 @@ static struct
 static long interpolation_tick;
 static long interpolation_frame;
 static boolean interpolation_rendering;
+#ifdef HALO_PORT_RAGDOLLS
+/* between render_interpolation_frame_begin and _end, whether between ticks or
+not: a ragdoll is kept, and dead bodies may be drawn as their ragdolls lie */
+static boolean frame_ragdolls;
+#endif
 /* a frame is drawn (render_interpolation_frame_begin and _end), and whether
 between the ticks (interpolation_rendering then, but for a moment where the
 tick's own pose is read: render_interpolation_object_origin) */
@@ -1156,6 +1162,11 @@ void render_interpolation_tick(void)
 			record->nodes + record->latest * record->node_capacity,
 			object_get_node_matrices(iterator.index),
 			node_count * sizeof(real_matrix4x3));
+#ifdef HALO_PORT_RAGDOLLS
+		/* (a dead body's ragdoll: its pose drawn, blended as any, the
+		game's kept: ragdolls.c) */
+		ragdolls_pose(iterator.index, record->nodes + record->latest * record->node_capacity, node_count);
+#endif
 		record->rotations_valid[record->latest] = FALSE;
 		record->object_index = iterator.index;
 		record->node_count = node_count;
@@ -2250,6 +2261,10 @@ void render_interpolation_frame_begin(void)
 	boolean rendering = halo_interpolation_enabled();
 	short index;
 
+#ifdef HALO_PORT_RAGDOLLS
+	/* (the dead bodies drawn as their ragdolls lie: ragdolls.c) */
+	frame_ragdolls = ragdolls_frame_begin();
+#endif
 	/* (not drawn between the ticks until the local players' vehicles are
 	taken as their newest step left them, below) */
 	interpolation_rendering = FALSE;
@@ -2288,6 +2303,11 @@ void render_interpolation_frame_begin(void)
 
 void render_interpolation_frame_end(void)
 {
+#ifdef HALO_PORT_RAGDOLLS
+	if (frame_ragdolls)
+		ragdolls_frame_end();
+	frame_ragdolls = FALSE;
+#endif
 	interpolation_drawing = FALSE;
 	interpolation_rendering = FALSE;
 }
@@ -2524,7 +2544,24 @@ its own, and a local player's own shot moved toward where its weapon is seen
 (projectile_muzzle.c), at 30 too or with display.interpolation off */
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 {
-	real_matrix4x3 *nodes = render_interpolation_object_between(object_index);
+	real_matrix4x3 *nodes;
+
+#ifdef HALO_PORT_RAGDOLLS
+	/* (a dead body's ragdoll, drawn as it lies: between the ticks blended
+	from the snapshots, which hold its poses (ragdolls_pose), else its pose
+	as it is; with no ragdoll kept, as before ragdolls) */
+	if (frame_ragdolls && object_index != NONE)
+	{
+		real_matrix4x3 *ragdoll = ragdolls_drawn_pose(object_index);
+
+		if (ragdoll)
+		{
+			nodes = render_interpolation_object_between(object_index);
+			return nodes ? nodes : ragdoll;
+		}
+	}
+#endif
+	nodes = render_interpolation_object_between(object_index);
 
 	if (interpolation_drawing && (interpolation_rendering || !interpolation_drawing_between))
 		nodes = projectile_muzzle_nodes(object_index, nodes);
