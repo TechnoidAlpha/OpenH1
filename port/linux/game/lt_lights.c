@@ -559,12 +559,22 @@ static void lt_gather_sky(struct lt_inputs *in)
 		out->color[1] = light->color.green;
 		out->color[2] = light->color.blue;
 		out->power = light->power;
-		/* (a narrow sun at the strength the level's own bake shows it:
-		lt_sun_k.c; 1 where the bake does not tell) */
-		if (light->diameter < LT_SKY_FILL_NARROWEST && light->power > 0.0f)
-			out->power = light->power * lt_sun_bake_k(sky_index, index, out->direction, out->color, light->power);
 		out->diameter = light->diameter;
 		out->flags = (unsigned int)light->flags;
+	}
+	/* (each narrow sun at the strength the level's own bake shows it, the
+	others its fills: lt_sun_k.c; 1 where the bake does not tell) */
+	if (in->version)
+	{
+		float scales[LT_INPUTS_SKY_LIGHTS];
+
+		for (index = 0; index < in->sky_light_count; index++)
+		{
+			scales[index] = in->sky_lights[index].diameter < LT_SKY_FILL_NARROWEST && in->sky_lights[index].power > 0.0f ?
+				lt_sun_bake_k(sky_index, (int)index, in->sky_light_count, in->sky_lights) : 1.0f;
+		}
+		for (index = 0; index < in->sky_light_count; index++)
+			in->sky_lights[index].power *= scales[index];
 	}
 	memcpy(in->ambient_color, sky + LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET, sizeof(in->ambient_color));
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));

@@ -11,11 +11,13 @@ lightmap pages and the structure's collision, nothing the simulation keeps.
 #ifndef LT_SUN_K_H
 #define LT_SUN_K_H
 
-/* the narrow sky light light_index of sky sky_index (toward it: direction;
-its tag colour and power) as the loaded BSP's lightmap shows it: k, by which
-its power is taken; 1 where the bake does not tell (a weak fit, no
-lightmap: logged once, never extrapolated). Measured once a BSP and light,
-then kept */
-float lt_sun_bake_k(long sky_index, long light_index, float const direction[3], float const color[3], float power);
+struct lt_input_sky_light;
+
+/* the narrow sky light which of a sky's count lights (lt_lights_inputs.h's:
+the others its fills) as the loaded BSP's lightmap shows it: k, by which
+its power is taken; 1 where the bake does not tell (a weak fit, a model
+that does not hold, no lightmap: logged, never extrapolated). Measured once
+a BSP and light, then kept */
+float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_light const *lights);
 
 #endif

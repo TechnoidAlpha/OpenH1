@@ -6,40 +6,64 @@ gave them (lt_sun_k.h).
 
 Why. A sky light's power is the lightmap tool's input (its colour x power
 the irradiance on a surface facing it: lt_light_colour.h,
-lt_lights_build.c's LT_SKY_SUN_K), and that reading was measured on one
-level, b30, where it holds (k about 0.9 there, a30's about 0.8). It does not
-on every level: a50's moon (grey 0.51, power 0.4) shows in a50's own
-lightmap at about 0.2 of it, measured on the bake the same way (lt2 lit a50
-2.2 stops over the classic picture). Nothing in the tag says why. The
-lightmap is the tool's answer key, so the strength is taken from it, level
-by level, with no constant fitted to any one level.
+lt_lights_build.c's LT_SKY_SUN_K), a reading checked on b30. It does not
+hold on every level: a50's moon (grey 0.51, power 0.4) shows in a50's own
+lightmap at about 0.2 of it (lt2 lit a50 2.2 stops over the classic
+picture), and nothing in the tag says why. The lightmap is the tool's
+answer key, so the strength is taken from it, level by level, with no
+constant fitted to any one level.
 
-How (the per-texel reading that set LT_SKY_SUN_K on b30, made general):
-LT_SUN_K_SAMPLES points of the loaded BSP's lightmapped triangles, drawn by
-area (a deterministic sequence of its own: the game's random seeds
-untouched), each its lightmap texel (the page's, made linear by lt_light_colour.h's
-lt_image_linear, as the bake's pages are display-encoded) and x, the sun's cosine at the triangle's
-normal where the structure's collision does not block the sun (0 where it
-does, or the point faces away). The texels' luminance is a straight line in
-x, its slope the sun's irradiance per unit cosine in the bake's light; k is
-that slope over the tag's luminance x power. Only x under LT_SUN_K_X_MOST
-and texels under LT_SUN_K_TEXEL_MOST, where the 8-bit pages do not clip a
-sunlit texel (b30's do above about 0.45 of cosine). A horizon's plane
-(hundreds of units across) is left out. The rest of the light (the sky's,
-the lamps', every bounce) is the line's intercept and its scatter: the fit
-is weak where little of the level faces the sun unblocked, so k is taken
-only with at least LT_SUN_K_LIT_LEAST sunlit points, a correlation of
-LT_SUN_K_R_LEAST and the slope's standard error under LT_SUN_K_ERROR_MOST
-of it, and k within (0, LT_SUN_K_MOST]; else 1, today's reading, never an
-extrapolation (an interior level such as d20 or b40, which shows little of
-its sun). And 1 where the fit cannot tell k from it: 1 within
-LT_SUN_K_ERRORS of the slope's standard errors (as k). Logged with n, the
-sunlit points, r and the error.
+The model. LT_SUN_K_SAMPLES points of the loaded BSP's lightmapped
+triangles, drawn by area (a deterministic sequence of its own: the game's
+random seeds untouched; a horizon's plane, hundreds of units across, left
+out), each its lightmap texel's luminance y (made linear by
+lt_light_colour.h's lt_image_linear, as the bake's pages are
+display-encoded) as the tool lit it:
 
-Measured once a BSP and light at its first use (a level's load: some tens
-of milliseconds, its pages read from the map as rt_export.c reads them),
-then kept until the BSP changes. Deterministic from the map's own data, so
-the bake's disk cache (its key holds the suns' powers) stays its own.
+  y = a + s x + f1 x1 + ... + c sky + noise
+
+x the sun's cosine at the triangle's normal where the tool's shadow
+casters let the sun through (0 where they do not, or the point faces
+away); xi each other sky light's (the fills', drawn as their middle
+direction); sky the share of the hemisphere about the normal that the
+casters leave open (LT_SUN_K_SKY_RAYS cosine-distributed rays: the dome's
+light and much of the bounce go with it). k is s over the tag's
+luminance x power. Each term was a correction the exports asked for (the
+fit must give the same k whatever the cosine's bound, as a right model
+does; a plain line in x gave b30 0.87 to 0.52 as the bound went from
+0.25 to 1):
+- the casters: the tool's sun shadows are cast by the structure's opaque
+  environment shaders alone. Water, waves and alpha-tested foliage cards
+  (b30's sea, a30's tree fillers) let it through: their texels are lit
+  in the lightmap. A ray that meets another surface goes on past it.
+- the clipping: the 8-bit pages saturate: most of a day level's sunlit
+  texels have a channel at 255 (b30's 84% above a cosine of 0.3). Such a
+  texel says only that y is at least what it shows, so the fit is a
+  censored one (a Tobit model: those texels' likelihood that the line's
+  value is above them), not a line through the clipped values, which
+  bent the slope down the higher the bound.
+- the sky and the fills: they rise with x where the open places face the
+  sun (a30's slope 1.44 without the sky term, 1.22 with it).
+With them the exports' k holds across the bounds 0.4, 0.6, 0.8 and 1
+(b30 1.05 1.09 1.05 1.00; a30 1.29 1.22 1.25 1.22; a50 0.18 0.18 0.20
+0.21), and twelve thousand points of eight sky rays give the same.
+
+The answer is the fit over every point (the bound 1); the three lower
+bounds check it. Not taken, 1 kept and the reason logged, never an
+extrapolation: fewer than LT_SUN_K_LIT_LEAST sunlit points, a correlation
+under LT_SUN_K_R_LEAST, a slope's standard error over LT_SUN_K_ERROR_MOST
+of it, a k out of (0, LT_SUN_K_MOST], or the bounds' k apart by more than
+LT_SUN_K_SPREAD_MOST (the model does not hold there: d40's low sun gives
+0.46 to 1.02); and 1 where the fit cannot tell k from it (within
+LT_SUN_K_ERRORS standard errors). Logged with n, the sunlit points, r,
+the error and the bounds' k.
+
+Measured once a BSP and light at its first use (a level's load: its pages
+read from the map as rt_export.c reads them, about a hundred thousand
+collision rays; the log says how long), then kept until the BSP changes.
+Deterministic from the map's own data, so the bake's disk cache (its key
+holds the suns' powers) stays its own. Render-only: the structure's
+collision and the map's pages read, nothing the simulation keeps.
 */
 
 #include "cseries.h"
@@ -50,11 +74,13 @@ the bake's disk cache (its key holds the suns' powers) stays its own.
 #include "physics/collisions.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "scenario/scenario.h"
+#include "shaders/shader_definitions.h"
 #include "structures/structure_bsp_definitions.h"
 #include "structures/structures.h"
 #include "tag_files/tag_groups.h"
 
 #include "lt_light_colour.h"
+#include "lt_lights_inputs.h"
 #include "lt_sun_k.h"
 
 #include <math.h>
@@ -63,21 +89,33 @@ the bake's disk cache (its key holds the suns' powers) stays its own.
 
 void platform_log(const char *format, ...);
 boolean tag_index_is_group(long tag_index, long group_tag);
+unsigned long long SDL_GetTicksNS(void);
 
 /* ---------- constants */
 
-#define LT_SUN_K_SAMPLES 24000
-#define LT_SUN_K_X_MOST 0.4f
-#define LT_SUN_K_TEXEL_MOST 0.95f
+#define LT_SUN_K_SAMPLES 12000
+#define LT_SUN_K_SKY_RAYS 8
+/* the fills taken as terms at most */
+#define LT_SUN_K_FILLS 6
+/* the terms: 1, x, the fills, sky */
+#define LT_SUN_K_TERMS (3 + LT_SUN_K_FILLS)
+/* a texel clipped: a channel at its page's top */
+#define LT_SUN_K_CLIPPED 253
+#define LT_SUN_K_BOUNDS 4
 #define LT_SUN_K_LIT_LEAST 400
 #define LT_SUN_K_R_LEAST 0.1f
 #define LT_SUN_K_ERROR_MOST 0.25f
 #define LT_SUN_K_MOST 2.0f
+/* the bounds' k apart at most (their largest over their least) */
+#define LT_SUN_K_SPREAD_MOST 1.35f
 /* the standard errors within which the tag's reading (k 1) stands */
 #define LT_SUN_K_ERRORS 2.0f
 /* a triangle left out: a horizon's plane */
 #define LT_SUN_K_AREA_MOST 400.0f
 #define LT_SUN_K_REACH_MOST 600.0f
+/* a ray's reach, and the surfaces it goes on past at most */
+#define LT_SUN_K_REACH 1024.0f
+#define LT_SUN_K_PAST_MOST 8
 /* the measurements kept (a BSP's suns) */
 #define LT_SUN_K_KEPT 16
 
@@ -97,6 +135,9 @@ enum
 	_lt_sun_k_dxt3,
 	_lt_sun_k_dxt5,
 	_lt_sun_k_swizzled_bit = 3,
+	/* (world_rt_game.c's: a shader's type, shader_environment's flags) */
+	_lt_sun_k_shader_type_environment = 3,
+	_lt_sun_k_shader_environment_alpha_tested_bit = 0,
 };
 
 /* ---------- structures */
@@ -110,6 +151,13 @@ struct lt_sun_k_vertex
 };
 
 typedef char lt_sun_k_vertex_size_assert[sizeof(struct lt_sun_k_vertex) == 32 ? 1 : -1];
+
+/* (world_rt_game.c's world_rt_shader_environment: its flags) */
+struct lt_sun_k_shader_environment
+{
+	struct shader shader;
+	word flags;
+};
 
 /* a lightmapped triangle: its corners, its corners' lightmap coordinates,
 its normal (the vertices' side), its page */
@@ -125,6 +173,21 @@ struct lt_sun_k_page
 {
 	byte *rgb;
 	long width, height;
+};
+
+/* a point: its texel's luminance, whether clipped, its terms */
+struct lt_sun_k_point
+{
+	float y;
+	int clipped;
+	float terms[LT_SUN_K_TERMS];
+};
+
+/* a fit's answer */
+struct lt_sun_k_fit
+{
+	int ok;
+	double slope, error;
 };
 
 static struct
@@ -450,7 +513,73 @@ static long lt_sun_k_triangles(struct structure_bsp const *structure_bsp, struct
 	return count;
 }
 
-/* ---------- the measurement */
+/* ---------- the rays */
+
+/* whether the structure's surface a ray met casts the tool's sun shadows:
+an opaque environment shader's (not water, not a transparent one, not an
+alpha-tested card); one whose shader is not known casts */
+static int lt_sun_k_casts(struct structure_bsp const *structure_bsp, struct collision_result const *collision)
+{
+	struct structure_collision_material const *material;
+	struct shader const *shader;
+
+	if (collision->type != _collision_result_structure || collision->material_index < 0 ||
+		collision->material_index >= structure_bsp->collision_materials.count ||
+		!structure_bsp->collision_materials.address)
+	{
+		return TRUE;
+	}
+	material = TAG_BLOCK_GET_ELEMENT(&structure_bsp->collision_materials, collision->material_index,
+		struct structure_collision_material);
+	if (material->shader.index == NONE || !tag_index_is_group(material->shader.index, SHADER_DEFINITION_TAG))
+		return TRUE;
+	shader = shader_definition_get(material->shader.index);
+	if (!shader)
+		return TRUE;
+	if (shader->base.type != _lt_sun_k_shader_type_environment)
+		return FALSE;
+	return !TEST_FLAG(((struct lt_sun_k_shader_environment const *)shader)->flags,
+		_lt_sun_k_shader_environment_alpha_tested_bit);
+}
+
+/* whether the tool's casters leave the way from point along direction open
+to the sky (a surface that does not cast gone on past) */
+static int lt_sun_k_open(struct structure_bsp const *structure_bsp, float const point[3], float const normal[3],
+	float const direction[3])
+{
+	real_point3d start;
+	float reach = LT_SUN_K_REACH;
+	int past;
+
+	/* (just off the surface, toward the sky) */
+	start.x = point[0] + 0.02f * normal[0] + 0.01f * direction[0];
+	start.y = point[1] + 0.02f * normal[1] + 0.01f * direction[1];
+	start.z = point[2] + 0.02f * normal[2] + 0.01f * direction[2];
+	for (past = 0; past <= LT_SUN_K_PAST_MOST; past++)
+	{
+		struct collision_result collision;
+		real_vector3d along;
+
+		along.i = reach * direction[0];
+		along.j = reach * direction[1];
+		along.k = reach * direction[2];
+		if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+			&start, &along, NONE, &collision))
+		{
+			return TRUE;
+		}
+		if (lt_sun_k_casts(structure_bsp, &collision))
+			return FALSE;
+		/* (on past it) */
+		reach -= collision.t * reach + 0.01f;
+		if (reach <= 0.0f)
+			return TRUE;
+		start.x = collision.point.x + 0.01f * direction[0];
+		start.y = collision.point.y + 0.01f * direction[1];
+		start.z = collision.point.z + 0.01f * direction[2];
+	}
+	return FALSE;
+}
 
 /* (a sequence of the measurement's own: xorshift32) */
 static float lt_sun_k_uniform(unsigned long *state)
@@ -464,35 +593,292 @@ static float lt_sun_k_uniform(unsigned long *state)
 	return (float)((*state >> 8) & 0xFFFFFF) / 16777216.0f;
 }
 
-static float lt_sun_k_measure(long sky_index, long light_index, float const direction[3], float const color[3],
-	float power)
+/* ---------- the censored fit */
+
+/* log Phi(z) and phi(z) / Phi(z), the normal distribution's, both held
+where Phi(z) is too small for a double (erfc by its Chebyshev fit, a
+fractional error under 1.2e-7: Numerical Recipes' erfcc, whose exp(-u^2)
+cancels against phi's) */
+static void lt_sun_k_normal(double z, double *log_cdf, double *ratio)
 {
+	double u = fabs(z) / 1.4142135623730951, t = 1.0 / (1.0 + 0.5 * u);
+	double p = -1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 +
+		t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+
+	if (z < 0.0)
+	{
+		/* (Phi(z) = erfc(u) / 2 = t exp(-u^2 + p) / 2, phi(z) = exp(-u^2) / sqrt(2 pi)) */
+		*log_cdf = log(0.5 * t) - u * u + p;
+		*ratio = 0.7978845608028654 / t * exp(-p);
+	}
+	else
+	{
+		double upper = 0.5 * t * exp(-u * u + p), cdf = 1.0 - upper;
+
+		*log_cdf = log(cdf);
+		*ratio = 0.3989422804014327 * exp(-0.5 * z * z) / cdf;
+	}
+}
+
+/* solve a (terms x terms, row-major) x = b in place (Gauss-Jordan, partial
+pivoting); FALSE singular */
+static int lt_sun_k_solve(double *a, double *b, int terms)
+{
+	int column, row, other;
+
+	for (column = 0; column < terms; column++)
+	{
+		int pivot = column;
+		double scale;
+
+		for (row = column + 1; row < terms; row++)
+		{
+			if (fabs(a[row * terms + column]) > fabs(a[pivot * terms + column]))
+				pivot = row;
+		}
+		if (!(fabs(a[pivot * terms + column]) > 1.0e-12))
+			return FALSE;
+		if (pivot != column)
+		{
+			for (other = 0; other < terms; other++)
+			{
+				double swap = a[column * terms + other];
+
+				a[column * terms + other] = a[pivot * terms + other];
+				a[pivot * terms + other] = swap;
+			}
+			scale = b[column];
+			b[column] = b[pivot];
+			b[pivot] = scale;
+		}
+		for (row = 0; row < terms; row++)
+		{
+			if (row == column)
+				continue;
+			scale = a[row * terms + column] / a[column * terms + column];
+			for (other = column; other < terms; other++)
+				a[row * terms + other] -= scale * a[column * terms + other];
+			b[row] -= scale * b[column];
+		}
+	}
+	for (row = 0; row < terms; row++)
+		b[row] /= a[row * terms + row];
+	return TRUE;
+}
+
+/* the censored model's log-likelihood over the points under the bound, and
+(where wanted) its gradient and Hessian, in Olsen's terms (theta = beta /
+sigma, h = 1 / sigma: concave, so Newton's steps hold); the parameters
+theta[0 .. terms - 1], h last */
+static double lt_sun_k_likelihood(struct lt_sun_k_point const *points, long count, float bound, int terms,
+	double const *parameters, double *gradient, double *hessian)
+{
+	int size = terms + 1, a, b;
+	double h = parameters[terms], total = 0.0;
+	long index;
+
+	if (gradient)
+	{
+		memset(gradient, 0, sizeof(double) * size);
+		memset(hessian, 0, sizeof(double) * size * size);
+	}
+	for (index = 0; index < count; index++)
+	{
+		struct lt_sun_k_point const *point = &points[index];
+		double mean = 0.0, x[LT_SUN_K_TERMS + 1];
+
+		if (!(point->terms[1] < bound))
+			continue;
+		for (a = 0; a < terms; a++)
+		{
+			x[a] = point->terms[a];
+			mean += parameters[a] * x[a];
+		}
+		if (!point->clipped)
+		{
+			double e = h * point->y - mean;
+
+			total += log(h) - 0.5 * e * e;
+			if (gradient)
+			{
+				x[terms] = -point->y;
+				for (a = 0; a < terms; a++)
+					gradient[a] += e * x[a];
+				gradient[terms] += 1.0 / h - e * point->y;
+				for (a = 0; a < size; a++)
+				{
+					for (b = 0; b < size; b++)
+						hessian[a * size + b] -= x[a] * x[b];
+				}
+				hessian[terms * size + terms] -= 1.0 / (h * h);
+			}
+		}
+		else
+		{
+			/* (the line's value above the texel's: Phi(mean - h y)) */
+			double z = mean - h * point->y, log_cdf, ratio, curve;
+
+			lt_sun_k_normal(z, &log_cdf, &ratio);
+			total += log_cdf;
+			if (gradient)
+			{
+				x[terms] = -point->y;
+				curve = -ratio * (z + ratio);
+				for (a = 0; a < size; a++)
+				{
+					gradient[a] += ratio * x[a];
+					for (b = 0; b < size; b++)
+						hessian[a * size + b] += curve * x[a] * x[b];
+				}
+			}
+		}
+	}
+	return total;
+}
+
+/* the censored fit of the points whose x is under bound: the slope of x
+(beta's, in y's units) and its standard error */
+static struct lt_sun_k_fit lt_sun_k_censored(struct lt_sun_k_point const *points, long count, float bound, int terms)
+{
+	struct lt_sun_k_fit fit = { FALSE, 0.0, 0.0 };
+	int size = terms + 1, a, b, step;
+	double normal[LT_SUN_K_TERMS * LT_SUN_K_TERMS], right[LT_SUN_K_TERMS], parameters[LT_SUN_K_TERMS + 1];
+	double gradient[LT_SUN_K_TERMS + 1], hessian[(LT_SUN_K_TERMS + 1) * (LT_SUN_K_TERMS + 1)];
+	double residual = 0.0, unclipped = 0.0, last;
+	long index;
+
+	/* (a start: least squares over the unclipped texels) */
+	memset(normal, 0, sizeof(normal));
+	memset(right, 0, sizeof(right));
+	for (index = 0; index < count; index++)
+	{
+		struct lt_sun_k_point const *point = &points[index];
+
+		if (point->clipped || !(point->terms[1] < bound))
+			continue;
+		for (a = 0; a < terms; a++)
+		{
+			right[a] += point->terms[a] * point->y;
+			for (b = 0; b < terms; b++)
+				normal[a * terms + b] += point->terms[a] * point->terms[b];
+		}
+		unclipped += 1.0;
+	}
+	if (unclipped < (double)(terms + 2) || !lt_sun_k_solve(normal, right, terms))
+		return fit;
+	for (index = 0; index < count; index++)
+	{
+		struct lt_sun_k_point const *point = &points[index];
+		double e = point->y;
+
+		if (point->clipped || !(point->terms[1] < bound))
+			continue;
+		for (a = 0; a < terms; a++)
+			e -= right[a] * point->terms[a];
+		residual += e * e;
+	}
+	parameters[terms] = 1.0 / MAX(sqrt(residual / unclipped), 1.0e-4);
+	for (a = 0; a < terms; a++)
+		parameters[a] = right[a] * parameters[terms];
+	/* (Newton's steps, each halved till the likelihood rises) */
+	last = lt_sun_k_likelihood(points, count, bound, terms, parameters, NULL, NULL);
+	for (step = 0; step < 50; step++)
+	{
+		double change[LT_SUN_K_TERMS + 1], tried[LT_SUN_K_TERMS + 1], negated[(LT_SUN_K_TERMS + 1) * (LT_SUN_K_TERMS + 1)];
+		double scale = 1.0, now = last;
+		int halving;
+
+		lt_sun_k_likelihood(points, count, bound, terms, parameters, gradient, hessian);
+		for (a = 0; a < size * size; a++)
+			negated[a] = -hessian[a];
+		memcpy(change, gradient, sizeof(double) * size);
+		if (!lt_sun_k_solve(negated, change, size))
+			return fit;
+		for (halving = 0; halving < 30; halving++, scale *= 0.5)
+		{
+			for (a = 0; a < size; a++)
+				tried[a] = parameters[a] + scale * change[a];
+			if (tried[terms] > 0.0 && (now = lt_sun_k_likelihood(points, count, bound, terms, tried, NULL, NULL)) >= last)
+				break;
+		}
+		if (halving == 30)
+			break;
+		memcpy(parameters, tried, sizeof(double) * size);
+		if (now - last < 1.0e-9 * (1.0 + fabs(last)))
+		{
+			last = now;
+			break;
+		}
+		last = now;
+	}
+	/* (beta's slope theta_x / h, its variance by the inverse of the
+	information at the optimum, through the ratio's gradient) */
+	{
+		double information[(LT_SUN_K_TERMS + 1) * (LT_SUN_K_TERMS + 1)], g[LT_SUN_K_TERMS + 1], v[LT_SUN_K_TERMS + 1];
+		double h = parameters[terms], variance = 0.0;
+
+		lt_sun_k_likelihood(points, count, bound, terms, parameters, gradient, hessian);
+		for (a = 0; a < size * size; a++)
+			information[a] = -hessian[a];
+		memset(g, 0, sizeof(g));
+		g[1] = 1.0 / h;
+		g[terms] = -parameters[1] / (h * h);
+		memcpy(v, g, sizeof(double) * size);
+		if (!lt_sun_k_solve(information, v, size))
+			return fit;
+		for (a = 0; a < size; a++)
+			variance += g[a] * v[a];
+		fit.ok = variance >= 0.0;
+		fit.slope = parameters[1] / h;
+		fit.error = sqrt(MAX(variance, 0.0));
+	}
+	return fit;
+}
+
+/* ---------- the measurement */
+
+static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_input_sky_light const *lights)
+{
+	static float const bounds[LT_SUN_K_BOUNDS] = { 0.4f, 0.6f, 0.8f, 1.01f };
 	struct structure_bsp const *structure_bsp = global_structure_bsp_get();
 	long group = structure_bsp ? structure_bsp->lightmap_group.index : NONE;
+	struct lt_input_sky_light const *sun = &lights[which];
 	struct lt_sun_k_triangle *triangles = NULL;
 	struct lt_sun_k_page *pages = NULL;
-	double *cumulative = NULL, n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0, total = 0.0;
-	long triangle_count, page_count = 0, sample, index, lit = 0;
-	unsigned long state = 0x9E3779B9UL ^ (unsigned long)(sky_index * 31 + light_index);
-	float luminance = lt_light_luminance(color), k = 1.0f;
+	struct lt_sun_k_point *points = NULL;
+	struct lt_sun_k_fit fits[LT_SUN_K_BOUNDS];
+	double *cumulative = NULL, total = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0;
+	long triangle_count, page_count = 0, sample, index, lit = 0, taken = 0;
+	unsigned long state = 0x9E3779B9UL ^ (unsigned long)(sky_index * 31 + which);
+	unsigned long long started = SDL_GetTicksNS();
+	float luminance = lt_light_luminance(sun->color), k = 1.0f, ks[LT_SUN_K_BOUNDS], least = 0.0f, most = 0.0f;
+	int fill_lights[LT_SUN_K_FILLS], fill_count = 0, terms, bound;
 	char const *why = NULL;
-	double slope = 0.0, r = 0.0, error = 0.0;
+	double r = 0.0, error_k = 0.0;
 
 	if (!structure_bsp || group == NONE || !tag_index_is_group(group, BITMAP_GROUP_TAG))
 	{
-		platform_log("lt lights: sun %ld of sky %ld: no lightmap to measure it on: its power as the tag's (k 1)",
-			light_index, sky_index);
+		platform_log("lt lights: sun %d of sky %ld: no lightmap to measure it on: its power as the tag's (k 1)",
+			which, sky_index);
 		return 1.0f;
 	}
-	if (!(luminance * power > 0.0f))
+	if (!(luminance * sun->power > 0.0f))
 		return 1.0f;
+	/* (the other sky lights with power: the fills' terms) */
+	for (index = 0; index < count && fill_count < LT_SUN_K_FILLS; index++)
+	{
+		if (index != which && lights[index].power > 0.0f)
+			fill_lights[fill_count++] = (int)index;
+	}
+	terms = 3 + fill_count;
 	triangle_count = lt_sun_k_triangles(structure_bsp, &triangles, &page_count);
 	if (triangle_count > 0 && page_count > 0)
 	{
 		cumulative = malloc(sizeof(*cumulative) * (size_t)triangle_count);
 		pages = calloc((size_t)page_count, sizeof(*pages));
+		points = malloc(sizeof(*points) * LT_SUN_K_SAMPLES);
 	}
-	if (cumulative && pages)
+	if (cumulative && pages && points)
 	{
 		/* (each triangle's share by its area; a horizon's plane none) */
 		for (index = 0; index < triangle_count; index++)
@@ -522,12 +908,13 @@ static float lt_sun_k_measure(long sky_index, long light_index, float const dire
 		for (sample = 0; total > 0.0 && sample < LT_SUN_K_SAMPLES; sample++)
 		{
 			double pick = lt_sun_k_uniform(&state) * total;
-			float r1 = lt_sun_k_uniform(&state), r2 = lt_sun_k_uniform(&state), root, bary[3], uv[2], point[3], cosine;
-			float x = 0.0f, y, linear[3];
+			float r1 = lt_sun_k_uniform(&state), r2 = lt_sun_k_uniform(&state), root, bary[3], uv[2], point[3];
+			float linear[3], tangent[3], bitangent[3], length, open = 0.0f;
 			long low = 0, high = triangle_count - 1, at, column, row;
 			struct lt_sun_k_triangle const *t;
 			struct lt_sun_k_page *page;
-			int a;
+			struct lt_sun_k_point *out = &points[taken];
+			int a, ray, fill, clipped = FALSE;
 
 			while (low < high)
 			{
@@ -562,38 +949,71 @@ static float lt_sun_k_measure(long sky_index, long light_index, float const dire
 			row = PIN(row, 0, page->height - 1);
 			at = (row * page->width + column) * 3;
 			for (a = 0; a < 3; a++)
-				linear[a] = lt_image_linear(page->rgb[at + a] / 255.0f);
-			y = lt_light_luminance(linear);
-			cosine = t->normal[0] * direction[0] + t->normal[1] * direction[1] + t->normal[2] * direction[2];
-			if (cosine > 0.0f)
 			{
-				struct collision_result collision;
-				real_point3d start;
-				real_vector3d along;
-
-				/* (just off the surface, toward the sun, as far as the sky) */
-				start.x = point[0] + 0.02f * t->normal[0];
-				start.y = point[1] + 0.02f * t->normal[1];
-				start.z = point[2] + 0.02f * t->normal[2];
-				along.i = 1024.0f * direction[0];
-				along.j = 1024.0f * direction[1];
-				along.k = 1024.0f * direction[2];
-				if (!collision_test_vector(FLAG(_collision_test_structure_bit) |
-					FLAG(_collision_test_front_facing_surfaces_bit), &start, &along, NONE, &collision))
-				{
-					x = cosine;
-				}
+				linear[a] = lt_image_linear(page->rgb[at + a] / 255.0f);
+				if (page->rgb[at + a] >= LT_SUN_K_CLIPPED)
+					clipped = TRUE;
 			}
-			if (x >= LT_SUN_K_X_MOST || y >= LT_SUN_K_TEXEL_MOST)
-				continue;
-			if (x > 0.05f)
-				lit++;
-			n += 1.0;
-			sx += x;
-			sy += y;
-			sxx += (double)x * x;
-			sxy += (double)x * y;
-			syy += (double)y * y;
+			out->y = lt_light_luminance(linear);
+			out->clipped = clipped;
+			/* (the terms: 1, the sun's, the fills', the sky's) */
+			memset(out->terms, 0, sizeof(out->terms));
+			out->terms[0] = 1.0f;
+			for (fill = -1; fill < fill_count; fill++)
+			{
+				float const *direction = fill < 0 ? sun->direction : lights[fill_lights[fill]].direction;
+				float cosine = t->normal[0] * direction[0] + t->normal[1] * direction[1] + t->normal[2] * direction[2];
+
+				if (cosine > 0.0f && lt_sun_k_open(structure_bsp, point, t->normal, direction))
+					out->terms[2 + fill] = cosine;
+			}
+			/* (the sky: cosine-distributed rays about the normal, on a
+			basis of the normal's) */
+			if (fabs(t->normal[2]) < 0.9f)
+			{
+				tangent[0] = -t->normal[1];
+				tangent[1] = t->normal[0];
+				tangent[2] = 0.0f;
+			}
+			else
+			{
+				tangent[0] = 0.0f;
+				tangent[1] = -t->normal[2];
+				tangent[2] = t->normal[1];
+			}
+			length = (float)sqrt(tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2]);
+			for (a = 0; a < 3; a++)
+				tangent[a] /= length;
+			bitangent[0] = t->normal[1] * tangent[2] - t->normal[2] * tangent[1];
+			bitangent[1] = t->normal[2] * tangent[0] - t->normal[0] * tangent[2];
+			bitangent[2] = t->normal[0] * tangent[1] - t->normal[1] * tangent[0];
+			for (ray = 0; ray < LT_SUN_K_SKY_RAYS; ray++)
+			{
+				float u1 = lt_sun_k_uniform(&state), u2 = lt_sun_k_uniform(&state), radius = (float)sqrt(u1);
+				float angle = 6.2831853f * u2, up = (float)sqrt(MAX(1.0f - u1, 0.0f)), direction[3];
+
+				for (a = 0; a < 3; a++)
+				{
+					direction[a] = tangent[a] * radius * (float)cos(angle) + bitangent[a] * radius * (float)sin(angle) +
+						t->normal[a] * up;
+				}
+				if (lt_sun_k_open(structure_bsp, point, t->normal, direction))
+					open += 1.0f;
+			}
+			out->terms[2 + fill_count] = open / LT_SUN_K_SKY_RAYS;
+			/* (the sun's term second: the fills' after it, the sky last) */
+			{
+				float x = out->terms[1];
+
+				if (x > 0.05f)
+					lit++;
+				sx += x;
+				sy += out->y;
+				sxx += (double)x * x;
+				sxy += (double)x * out->y;
+				syy += (double)out->y * out->y;
+			}
+			taken++;
 		}
 	}
 	if (pages)
@@ -605,61 +1025,77 @@ static float lt_sun_k_measure(long sky_index, long light_index, float const dire
 	free(cumulative);
 	free(triangles);
 
-	if (n < 3.0)
+	for (bound = 0; bound < LT_SUN_K_BOUNDS; bound++)
+	{
+		fits[bound].ok = FALSE;
+		ks[bound] = 0.0f;
+	}
+	if (taken < 3 * LT_SUN_K_TERMS)
 		why = "no lightmapped points";
 	else
 	{
-		double vxx = n * sxx - sx * sx, vxy = n * sxy - sx * sy, vyy = n * syy - sy * sy;
+		double n = (double)taken, vxx = n * sxx - sx * sx, vyy = n * syy - sy * sy;
 
-		if (!(vxx > 0.0) || !(vyy > 0.0))
-			why = "no spread in its light";
-		else
+		r = vxx > 0.0 && vyy > 0.0 ? (n * sxy - sx * sy) / sqrt(vxx * vyy) : 0.0;
+		for (bound = 0; bound < LT_SUN_K_BOUNDS; bound++)
 		{
-			double intercept, residual;
-
-			slope = vxy / vxx;
-			r = vxy / sqrt(vxx * vyy);
-			intercept = (sy - slope * sx) / n;
-			residual = syy - 2.0 * intercept * sy - 2.0 * slope * sxy + n * intercept * intercept +
-				2.0 * intercept * slope * sx + slope * slope * sxx;
-			error = sqrt(MAX(residual, 0.0) / (n - 2.0)) / sqrt(vxx / n);
-			k = (float)(slope / (luminance * power));
-			if (lit < LT_SUN_K_LIT_LEAST)
-				why = "too few sunlit points";
-			else if (r < LT_SUN_K_R_LEAST)
-				why = "too weak a correlation";
-			else if (!(slope > 0.0) || error > LT_SUN_K_ERROR_MOST * slope)
-				why = "too uncertain a slope";
-			else if (!(k > 0.0f) || k > LT_SUN_K_MOST)
-				why = "a k out of its range";
+			fits[bound] = lt_sun_k_censored(points, taken, bounds[bound], terms);
+			ks[bound] = fits[bound].ok ? (float)(fits[bound].slope / (luminance * sun->power)) : 0.0f;
+			if (bound == 0 || ks[bound] < least)
+				least = ks[bound];
+			if (bound == 0 || ks[bound] > most)
+				most = ks[bound];
 		}
+		k = ks[LT_SUN_K_BOUNDS - 1];
+		error_k = fits[LT_SUN_K_BOUNDS - 1].error / (luminance * sun->power);
+		if (lit < LT_SUN_K_LIT_LEAST)
+			why = "too few sunlit points";
+		else if (!fits[LT_SUN_K_BOUNDS - 1].ok)
+			why = "no fit";
+		else if (r < LT_SUN_K_R_LEAST)
+			why = "too weak a correlation";
+		else if (!(fits[LT_SUN_K_BOUNDS - 1].slope > 0.0) ||
+			fits[LT_SUN_K_BOUNDS - 1].error > LT_SUN_K_ERROR_MOST * fits[LT_SUN_K_BOUNDS - 1].slope)
+		{
+			why = "too uncertain a slope";
+		}
+		else if (!(k > 0.0f) || k > LT_SUN_K_MOST)
+			why = "a k out of its range";
+		else if (!(least > 0.0f) || most > LT_SUN_K_SPREAD_MOST * least)
+			why = "the model does not hold: k moves with the cosine's bound";
 	}
+	free(points);
 	if (why)
 	{
-		platform_log("lt lights: sun %ld of sky %ld: the bake's strength not taken (%s: n %.0f, %ld sunlit, r %.2f, "
-			"k %.3f): its power as the tag's (k 1)", light_index, sky_index, why, n, lit, r, k);
+		platform_log("lt lights: sun %d of sky %ld: the bake's strength not taken (%s: n %ld, %ld sunlit, r %.2f, "
+			"k %.3f, by the cosine's bounds 0.4 0.6 0.8 1: %.3f %.3f %.3f %.3f; %.0f ms): its power as the tag's (k 1)",
+			which, sky_index, why, taken, lit, r, k, ks[0], ks[1], ks[2], ks[3],
+			(double)(SDL_GetTicksNS() - started) / 1.0e6);
 		return 1.0f;
 	}
-	if (fabs(k - 1.0f) < LT_SUN_K_ERRORS * error / (luminance * power))
+	if (fabs(k - 1.0f) < LT_SUN_K_ERRORS * error_k)
 	{
-		platform_log("lt lights: sun %ld of sky %ld: the level's bake shows k %.3f of its tag's power (n %.0f, %ld "
-			"sunlit, r %.2f, the slope's error %.0f%%), within %.0f of its errors of the tag's reading: the tag's (k 1)",
-			light_index, sky_index, k, n, lit, r, 100.0 * error / slope, LT_SUN_K_ERRORS);
+		platform_log("lt lights: sun %d of sky %ld: the level's bake shows k %.3f of its tag's power (error %.3f, n %ld, "
+			"%ld sunlit, r %.2f, by the cosine's bounds %.3f %.3f %.3f %.3f; %.0f ms), within %.0f of its errors of the "
+			"tag's reading: the tag's (k 1)", which, sky_index, k, error_k, taken, lit, r, ks[0], ks[1], ks[2], ks[3],
+			(double)(SDL_GetTicksNS() - started) / 1.0e6, LT_SUN_K_ERRORS);
 		return 1.0f;
 	}
-	platform_log("lt lights: sun %ld of sky %ld: k %.3f, the share of its tag's power the level's bake shows (n %.0f, "
-		"%ld sunlit, r %.2f, the slope's error %.0f%%)", light_index, sky_index, k, n, lit, r,
-		100.0 * error / slope);
+	platform_log("lt lights: sun %d of sky %ld: k %.3f, the share of its tag's power the level's bake shows (error %.3f, "
+		"n %ld, %ld sunlit, r %.2f, by the cosine's bounds 0.4 0.6 0.8 1: %.3f %.3f %.3f %.3f; %.0f ms)", which,
+		sky_index, k, error_k, taken, lit, r, ks[0], ks[1], ks[2], ks[3], (double)(SDL_GetTicksNS() - started) / 1.0e6);
 	return k;
 }
 
-float lt_sun_bake_k(long sky_index, long light_index, float const direction[3], float const color[3], float power)
+float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_light const *lights)
 {
 	void const *structure_bsp = global_structure_bsp_get();
+	struct lt_input_sky_light const *sun;
 	int index;
 
-	if (!structure_bsp)
+	if (!structure_bsp || which < 0 || which >= count)
 		return 1.0f;
+	sun = &lights[which];
 	/* (a BSP's own: a switch measures its suns again) */
 	if (structure_bsp != lt_sun_k.structure_bsp)
 	{
@@ -668,20 +1104,20 @@ float lt_sun_bake_k(long sky_index, long light_index, float const direction[3], 
 	}
 	for (index = 0; index < lt_sun_k.count; index++)
 	{
-		if (lt_sun_k.kept[index].sky_index == sky_index && lt_sun_k.kept[index].light_index == light_index &&
-			!memcmp(lt_sun_k.kept[index].direction, direction, sizeof(lt_sun_k.kept[index].direction)) &&
-			!memcmp(lt_sun_k.kept[index].color, color, sizeof(lt_sun_k.kept[index].color)) &&
-			lt_sun_k.kept[index].power == power)
+		if (lt_sun_k.kept[index].sky_index == sky_index && lt_sun_k.kept[index].light_index == which &&
+			!memcmp(lt_sun_k.kept[index].direction, sun->direction, sizeof(lt_sun_k.kept[index].direction)) &&
+			!memcmp(lt_sun_k.kept[index].color, sun->color, sizeof(lt_sun_k.kept[index].color)) &&
+			lt_sun_k.kept[index].power == sun->power)
 		{
 			return lt_sun_k.kept[index].k;
 		}
 	}
 	index = lt_sun_k.count < LT_SUN_K_KEPT ? lt_sun_k.count++ : LT_SUN_K_KEPT - 1;
 	lt_sun_k.kept[index].sky_index = sky_index;
-	lt_sun_k.kept[index].light_index = light_index;
-	memcpy(lt_sun_k.kept[index].direction, direction, sizeof(lt_sun_k.kept[index].direction));
-	memcpy(lt_sun_k.kept[index].color, color, sizeof(lt_sun_k.kept[index].color));
-	lt_sun_k.kept[index].power = power;
-	lt_sun_k.kept[index].k = lt_sun_k_measure(sky_index, light_index, direction, color, power);
+	lt_sun_k.kept[index].light_index = which;
+	memcpy(lt_sun_k.kept[index].direction, sun->direction, sizeof(lt_sun_k.kept[index].direction));
+	memcpy(lt_sun_k.kept[index].color, sun->color, sizeof(lt_sun_k.kept[index].color));
+	lt_sun_k.kept[index].power = sun->power;
+	lt_sun_k.kept[index].k = lt_sun_k_measure(sky_index, which, count, lights);
 	return lt_sun_k.kept[index].k;
 }
