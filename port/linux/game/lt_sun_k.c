@@ -32,12 +32,9 @@ only with at least LT_SUN_K_LIT_LEAST sunlit points, a correlation of
 LT_SUN_K_R_LEAST and the slope's standard error under LT_SUN_K_ERROR_MOST
 of it, and k within (0, LT_SUN_K_MOST]; else 1, today's reading, never an
 extrapolation (an interior level such as d20 or b40, which shows little of
-its sun). And only where it departs from the tag's reading by more than
-the method's own resolution, a stop (LT_SUN_K_RESOLUTION): the day
-levels' readings (b30's, a30's) spread over most of one with the cosine's
-bound, where they agree with the tag's, so they keep 1 and the levels the tag's
-reading was checked on are as they were. Logged with n, the sunlit points, r
-and the error.
+its sun). And 1 where the fit cannot tell k from it: 1 within
+LT_SUN_K_ERRORS of the slope's standard errors (as k). Logged with n, the
+sunlit points, r and the error.
 
 Measured once a BSP and light at its first use (a level's load: some tens
 of milliseconds, its pages read from the map as rt_export.c reads them),
@@ -76,11 +73,8 @@ boolean tag_index_is_group(long tag_index, long group_tag);
 #define LT_SUN_K_R_LEAST 0.1f
 #define LT_SUN_K_ERROR_MOST 0.25f
 #define LT_SUN_K_MOST 2.0f
-/* the method's resolution: within a stop of the tag's reading, the
-tag's (the spread of its readings on the day levels it agrees with: b30's
-0.74 to 0.87, a30's 0.63 to 0.81, by the cosine's bound, where the
-per-texel medians that set LT_SKY_SUN_K read 0.88 to 1.00) */
-#define LT_SUN_K_RESOLUTION 0.5f
+/* the standard errors within which the tag's reading (k 1) stands */
+#define LT_SUN_K_ERRORS 2.0f
 /* a triangle left out: a horizon's plane */
 #define LT_SUN_K_AREA_MOST 400.0f
 #define LT_SUN_K_REACH_MOST 600.0f
@@ -646,11 +640,11 @@ static float lt_sun_k_measure(long sky_index, long light_index, float const dire
 			"k %.3f): its power as the tag's (k 1)", light_index, sky_index, why, n, lit, r, k);
 		return 1.0f;
 	}
-	if (k > LT_SUN_K_RESOLUTION && k < 1.0f / LT_SUN_K_RESOLUTION)
+	if (fabs(k - 1.0f) < LT_SUN_K_ERRORS * error / (luminance * power))
 	{
 		platform_log("lt lights: sun %ld of sky %ld: the level's bake shows k %.3f of its tag's power (n %.0f, %ld "
-			"sunlit, r %.2f, the slope's error %.0f%%), within the method's stop of the tag's reading: the tag's "
-			"(k 1)", light_index, sky_index, k, n, lit, r, 100.0 * error / slope);
+			"sunlit, r %.2f, the slope's error %.0f%%), within %.0f of its errors of the tag's reading: the tag's (k 1)",
+			light_index, sky_index, k, n, lit, r, 100.0 * error / slope, LT_SUN_K_ERRORS);
 		return 1.0f;
 	}
 	platform_log("lt lights: sun %ld of sky %ld: k %.3f, the share of its tag's power the level's bake shows (n %.0f, "
