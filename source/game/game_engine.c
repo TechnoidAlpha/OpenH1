@@ -7065,6 +7065,8 @@ void game_engine_player_killed(
 			message =
 				_game_engine_message_killed_by_player + (friendly_fire != FALSE);
 
+		/* port: Duel's own end of a unit between rounds says nothing (duel.c) */
+		message = duel_death_message(dead_player_index, killing_player_index, killing_object_index, message);
 		game_show_score_extended(
 			dead_player_index,
 			message,

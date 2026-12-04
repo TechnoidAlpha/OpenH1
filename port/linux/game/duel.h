@@ -21,6 +21,10 @@ boolean duel_should_spawn(long player_index);
 /* a player of a Duel game with no unit, waiting or out of the round, who
 watches (director.c's dead camera, dead_spectate.c) */
 boolean duel_player_waiting(long player_index);
+/* the message a death prints on the dead player's HUD
+(game_engine_player_killed): none for Duel's own end of a unit between
+rounds, which the game would print as a suicide; else message */
+long duel_death_message(long dead_player_index, long killing_player_index, long killing_object_index, long message);
 /* each local player's HUD (hud.c): the round, the opponent, the place in
 line, the round's end (the host's local players) */
 void duel_draw(short local_player_index);

@@ -97,6 +97,9 @@ static struct
 	boolean match_over_logged;
 	/* HALO_DUEL_HUD_LOG */
 	boolean hud_log;
+	/* each slot's unit duel_end_units ended, NONE: its death says nothing
+	(duel_death_message) */
+	long ended_unit[DUEL_RULES_MAXIMUM_SLOTS];
 } duel;
 
 static char const *const duel_cause_names[] =
@@ -303,7 +306,10 @@ static void duel_pick_starts(
 }
 
 /* every unit left in the game ended silently and outside the statistics (a
-countdown's or the wait's: the last round's survivor) */
+countdown's or the wait's: the last round's survivor). The no-statistics
+death still runs game_engine_player_killed as the player's suicide, whose
+line the HUD would print: the unit is noted, and duel_death_message drops
+that line (as mcc_ui_teams.c's team change makes its own death no one's) */
 static void duel_end_units(
 	void)
 {
@@ -314,6 +320,7 @@ static void duel_end_units(
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
 	{
 		long unit_index = duel_living_unit(iterator.datum_index);
+		long slot = duel_slot(iterator.datum_index);
 
 		if (unit_index != NONE)
 		{
@@ -321,8 +328,32 @@ static void duel_end_units(
 
 			SET_FLAG(unit->object.damage_flags, _object_die_act_of_god_silent_bit, TRUE);
 			SET_FLAG(unit->object.damage_flags, _object_die_act_of_god_no_statistics_bit, TRUE);
+			if (slot >= 0 && slot < DUEL_RULES_MAXIMUM_SLOTS)
+				duel.ended_unit[slot] = unit_index;
 		}
 	}
+}
+
+long duel_death_message(
+	long dead_player_index,
+	long killing_player_index,
+	long killing_object_index,
+	long message)
+{
+	long slot = duel_slot(dead_player_index);
+	long unit_index;
+
+	if (!duel_active() || slot < 0 || slot >= DUEL_RULES_MAXIMUM_SLOTS || duel.ended_unit[slot] == NONE)
+		return message;
+	unit_index = duel.ended_unit[slot];
+	duel.ended_unit[slot] = NONE;
+	/* (only the death of the unit ended, as its own suicide: another's
+	kill, come first, keeps its line) */
+	if (killing_player_index != dead_player_index || killing_object_index != unit_index)
+		return message;
+	if (duel.hud_log)
+		platform_log("duel hud: player %ld's unit ended between rounds, message %ld dropped", slot, message);
+	return NONE;
 }
 
 static void duel_act(
@@ -427,6 +458,7 @@ static boolean duel_initialize_for_new_map(
 	void)
 {
 	struct game_variant *variant = game_engine_get_variant();
+	long slot;
 
 	duel_rules_reset(&duel.rules);
 	csmemset(duel.in_game, 0, sizeof(duel.in_game));
@@ -435,6 +467,8 @@ static boolean duel_initialize_for_new_map(
 	csmemset(&duel.last_end, 0, sizeof(duel.last_end));
 	duel.last_end.winner = NONE;
 	duel.match_over_logged = FALSE;
+	for (slot = 0; slot < DUEL_RULES_MAXIMUM_SLOTS; slot++)
+		duel.ended_unit[slot] = NONE;
 	duel.timing.countdown_ticks = DUEL_COUNTDOWN_SECONDS * TICKS_PER_SECOND;
 	duel.timing.fight_ticks = duel_seconds("HALO_DUEL_FIGHT_SECONDS", DUEL_FIGHT_SECONDS) * TICKS_PER_SECOND;
 	duel.timing.spawn_wait_ticks = DUEL_SPAWN_WAIT_SECONDS * TICKS_PER_SECOND;
