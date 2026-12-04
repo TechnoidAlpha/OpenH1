@@ -2914,6 +2914,12 @@ static const struct config_setting config_settings[] =
 		"With debug.network_test_vehicle: a second after the last player takes the\n"
 		"wheel, the first player is dropped onto the vehicle's top to ride it, and\n"
 		"each frame logs where their view and the vehicle are drawn." },
+	{ "debug.network_test_view", _config_boolean, "false", "HALO_NETWORK_TEST_VIEW", _environment_set_is_true,
+		_platform_all,
+		"With debug.network_test: each frame logs where the first local player's\n"
+		"view was drawn and which way it looked, with the clock's tick, the tick's\n"
+		"fraction and the newest step's age, to measure how evenly a machine's own\n"
+		"view moves and turns from frame to frame." },
 	{ "debug.network_test_hijack", _config_string, "\"\"", "HALO_NETWORK_TEST_HIJACK", _environment_value, _platform_all,
 		"\"<seconds>[:watch|:client][:empty][:moving][:vehicle=<name>]\", rounds\n"
 		"separated by \";\" (eight seconds apart at least): that many seconds into an automated test\n"

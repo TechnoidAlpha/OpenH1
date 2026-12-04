@@ -391,6 +391,10 @@ static void player_control_substep(
 
 /* ---------- globals */
 
+/* port: the rate the stick turned each local player this frame (radians a
+second): player_control_stick_look_late */
+static real_euler_angles2d player_control_stick_rates[MAXIMUM_LOCAL_PLAYERS];
+
 boolean player_autoaim_flag = TRUE;
 boolean player_magnetism_flag = TRUE;
 boolean controls_swapped = TRUE;
@@ -1729,6 +1733,34 @@ boolean player_control_touch_look_late(
 	return TRUE;
 }
 
+/* port: the stick's turn at the rate this frame's input turned the player
+(player_control_stick_rates), over seconds more: the drawn view's turn on
+from the frame's time to when it is drawn (render_interpolation.c's
+render_interpolation_look_late, main_frame_lead_seconds). FALSE, and
+nothing, while the camera takes no input or the stick turns nothing */
+boolean player_control_stick_look_late(
+	short local_player_index,
+	real seconds,
+	real *yaw,
+	real *pitch)
+{
+	real_euler_angles2d const *rate;
+
+	*yaw = 0.f;
+	*pitch = 0.f;
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS || !(seconds > 0.f) ||
+		!player_control_camera_control_is_active())
+	{
+		return FALSE;
+	}
+	rate = &player_control_stick_rates[local_player_index];
+	if (rate->yaw == 0.f && rate->pitch == 0.f)
+		return FALSE;
+	*yaw = rate->yaw * seconds;
+	*pitch = rate->pitch * seconds;
+	return TRUE;
+}
+
 /* port: the gyroscope's turn come since this frame's input took it, for the
 drawn view's own late reading (port/linux/game/render_interpolation.c,
 display.direct_camera): radians of yaw and pitch, zoomed as the input turns
@@ -1779,6 +1811,12 @@ static void get_local_player_input_blob(
 		short gamepad_index = player->local_player_index;
 		boolean is_primary_player = gamepad_index == debug_input_target;
 
+		/* port: none turned until the stick's input below (player_control_stick_rates) */
+		if (local_player_index >= 0 && local_player_index < MAXIMUM_LOCAL_PLAYERS)
+		{
+			player_control_stick_rates[local_player_index].yaw = 0.f;
+			player_control_stick_rates[local_player_index].pitch = 0.f;
+		}
 		if (gamepad_index != NONE && input_has_gamepad(gamepad_index))
 		{
 			struct game_globals_player_control *constants = TAG_BLOCK_GET_ELEMENT(
@@ -1923,6 +1961,12 @@ static void get_local_player_input_blob(
 
 						input->facing_delta.yaw = facing_scale * look_delta.yaw;
 						input->facing_delta.pitch = facing_scale * look_delta.pitch;
+						/* port: the rate the stick (and the touch controls'
+						swipe) turned the player this frame, radians a second,
+						for the drawn view's turn on to when it is drawn
+						(player_control_stick_look_late) */
+						player_control_stick_rates[local_player_index].yaw = look_delta.yaw * TICKS_PER_SECOND;
+						player_control_stick_rates[local_player_index].pitch = look_delta.pitch * TICKS_PER_SECOND;
 					}
 					{
 						/* direct mouse aim (port/linux/src/xinput_sdl.c) */
