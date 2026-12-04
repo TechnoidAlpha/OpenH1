@@ -193,7 +193,7 @@ struct lt_sun_k_fit
 static struct
 {
 	void const *structure_bsp;
-	int count;
+	int count, told;
 	struct
 	{
 		long sky_index, light_index;
@@ -517,13 +517,18 @@ static long lt_sun_k_triangles(struct structure_bsp const *structure_bsp, struct
 
 /* whether the structure's surface a ray met casts the tool's sun shadows:
 an opaque environment shader's (not water, not a transparent one, not an
-alpha-tested card); one whose shader is not known casts */
+alpha-tested card, not the sky's surfaces of no material that seal the
+level); one whose shader is not known casts */
 static int lt_sun_k_casts(struct structure_bsp const *structure_bsp, struct collision_result const *collision)
 {
 	struct structure_collision_material const *material;
 	struct shader const *shader;
 
-	if (collision->type != _collision_result_structure || collision->material_index < 0 ||
+	/* (the structure's surfaces of no material: the sky's, which seal the
+	level: the sun comes through them) */
+	if (collision->type == _collision_result_structure && collision->material_index < 0)
+		return FALSE;
+	if (collision->type != _collision_result_structure ||
 		collision->material_index >= structure_bsp->collision_materials.count ||
 		!structure_bsp->collision_materials.address)
 	{
@@ -858,9 +863,14 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 
 	if (!structure_bsp || group == NONE || !tag_index_is_group(group, BITMAP_GROUP_TAG))
 	{
-		platform_log("lt lights: sun %d of sky %ld: no lightmap to measure it on: its power as the tag's (k 1)",
-			which, sky_index);
-		return 1.0f;
+		/* (not kept: tried again at the next gather, told once a BSP) */
+		if (!lt_sun_k.told)
+		{
+			platform_log("lt lights: sun %d of sky %ld: no lightmap to measure it on yet (its bitmap %08lx): its power "
+				"as the tag's (k 1) till there is", which, sky_index, (unsigned long)group);
+			lt_sun_k.told = TRUE;
+		}
+		return -1.0f;
 	}
 	if (!(luminance * sun->power > 0.0f))
 		return 1.0f;
@@ -875,9 +885,7 @@ static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_in
 	if (triangle_count > 0 && page_count > 0)
 	{
 		cumulative = malloc(sizeof(*cumulative) * (size_t)triangle_count);
-		/* (malloc and a clear, not calloc: cseries.h makes malloc and free
-		the game's debug allocator but leaves calloc the C library's, and
-		these are freed with that free) */
+		/* (the game's malloc and free are its debug memory's: no calloc) */
 		pages = malloc(sizeof(*pages) * (size_t)page_count);
 		if (pages)
 			memset(pages, 0, sizeof(*pages) * (size_t)page_count);
@@ -1106,6 +1114,7 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 	{
 		lt_sun_k.structure_bsp = structure_bsp;
 		lt_sun_k.count = 0;
+		lt_sun_k.told = FALSE;
 	}
 	for (index = 0; index < lt_sun_k.count; index++)
 	{
@@ -1124,5 +1133,13 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 	memcpy(lt_sun_k.kept[index].color, sun->color, sizeof(lt_sun_k.kept[index].color));
 	lt_sun_k.kept[index].power = sun->power;
 	lt_sun_k.kept[index].k = lt_sun_k_measure(sky_index, which, count, lights);
+	if (lt_sun_k.kept[index].k < 0.0f)
+	{
+		/* (nothing to measure on yet: not kept) */
+		lt_sun_k.kept[index].sky_index = NONE;
+		if (index == lt_sun_k.count - 1)
+			lt_sun_k.count--;
+		return 1.0f;
+	}
 	return lt_sun_k.kept[index].k;
 }
