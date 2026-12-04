@@ -210,6 +210,31 @@ int main(int argc, char **argv)
 			event.winner);
 		CHECK(points[B] == 2 && point_events == 2, "one point for the tie's round");
 	}
+	else CASE("time-up-one-point")
+	{
+		struct duel_rules_event event;
+		int count;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		to_fight();
+		event.type = DUEL_RULES_EVENT_NONE;
+		for (count = 0; count < timing.fight_ticks && event.type != DUEL_RULES_EVENT_ROUND_OVER; count++)
+			event = step(TRUE, TRUE, 0.5f, 1.2f);
+		/* (the host kills the loser after the time up: its death, then the
+		next step, when the loser has no unit; the point count is checked
+		first) */
+		duel_rules_died(&rules, A);
+		step(FALSE, TRUE, 0.0f, 1.2f);
+		CHECK(point_events == 1 && points[B] == 1 && points[A] == 0,
+			"exactly one point for a time up (B %ld, A %ld, %d given)", points[B], points[A], point_events);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(point_events == 1, "still one point at the next round (%d given)", point_events);
+		CHECK(event.fighter[0] == B && event.fighter[1] == C && duel_rules_waiting_place(&rules, A) == 0,
+			"B vs C next, A at the back (%ld vs %ld)", event.fighter[0], event.fighter[1]);
+	}
 	else CASE("both-die")
 	{
 		struct duel_rules_event event;

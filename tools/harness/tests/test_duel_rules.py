@@ -14,8 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["winner-stays", "challenger-wins", "two-players", "time-up", "both-die", "leave-fighter", "leave-waiting",
-         "join", "outside-fight", "late-spawn", "spawn-rule", "start-pair"]
+CASES = ["winner-stays", "challenger-wins", "two-players", "time-up", "time-up-one-point", "both-die", "leave-fighter",
+         "leave-waiting", "join", "outside-fight", "late-spawn", "spawn-rule", "start-pair"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["duel_rules_reset", "duel_rules_join", "duel_rules_leave", "duel_rules_died", "duel_rules_step",
@@ -43,12 +43,19 @@ NEGATIVE_CONTROLS = {
     # time up: the lower health picked
     "lower-health-wins": (("short winner = health[1] > health[0] ? 1 : 0;",
                            "short winner = health[1] < health[0] ? 1 : 0;"), "time-up"),
-    # time up named in the step but the round left in FIGHT: the loser's death the host causes is a second point
+    # time up: the whole event named, but the round left open (still FIGHT, the fighters kept, the clock back to its
+    # start), so the loser's death the host then causes is decided as a kill: a second point
     "time-up-second-point": (("\t\t\tduel_rules_round_over(rules, rules->fighter[winner], rules->fighter[1 - winner], "
                               "DUEL_RULES_CAUSE_TIME_UP,\n\t\t\t\tevent);",
                               "\t\t\t{\n\t\t\t\tevent->type = DUEL_RULES_EVENT_ROUND_OVER;\n"
                               "\t\t\t\tevent->cause = DUEL_RULES_CAUSE_TIME_UP;\n"
-                              "\t\t\t\tevent->winner = rules->fighter[winner];\n\t\t\t}"), "time-up"),
+                              "\t\t\t\tevent->round = rules->round;\n"
+                              "\t\t\t\tevent->fighter[0] = rules->round_fighter[0];\n"
+                              "\t\t\t\tevent->fighter[1] = rules->round_fighter[1];\n"
+                              "\t\t\t\tevent->winner = rules->fighter[winner];\n"
+                              "\t\t\t\tevent->loser = rules->fighter[1 - winner];\n"
+                              "\t\t\t\trules->clock_ticks = 0;\n\t\t\t}"), "time-up-one-point",
+                             "exactly one point for a time up"),
     # the round decided at the first recorded death: the second of the tick's deaths counts for nothing
     "first-death-decides": (("\trules->died[side] = TRUE;", "\trules->died[side] = !rules->died[1 - side];"),
                             "both-die"),
@@ -117,7 +124,11 @@ def test_case(case):
 
 @pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
 def test_negative_control(control):
-    fault, case = NEGATIVE_CONTROLS[control]
+    """each fault fails its case; where a control names its check's message, it fails at that check, not at another
+    the fault happens to break first"""
+    fault, case, *message = NEGATIVE_CONTROLS[control]
     status, output = run(build("duel_rules", generated(fault)), case)
     assert status == CHECK_FAILED, \
         f"duel_rules with a fault ({control}) passed '{case}': the test cannot see it"
+    assert not message or message[0] in output, \
+        f"duel_rules with a fault ({control}) failed '{case}' at another check, not '{message[0]}': {output}"
