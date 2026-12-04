@@ -350,7 +350,10 @@ code), the reflections' scales (`lt2_reflect_measure`, `_scales`, `_cube_mean`, 
   under a run that plays from it (lane A's reference died, exit 5, when its tree was rebuilt mid-run): a run holds
   its trees for its whole length, and a build that would change one (another commit checked out, or ninja with work
   to do) waits for that tree's runs to end, while no new run of it starts; a build with nothing to do waits for
-  none. A new worktree copies `build/*/third_party` from another, so
+  none. A replay launched by rt2_bench, demo_to_recording, lt2_reference or f8-moment (rt2_scorecard's
+  remote_script) holds its tree the same way (a kept replay, which outlives its commands, does not). A tree's game
+  and its replay are built together, whichever was asked for, once both have been: neither is left at another
+  commit than the tree's (a replay of a stale build refuses to start, exit 5). A new worktree copies `build/*/third_party` from another, so
   configure downloads nothing again. Never edit inside `builds/`: each build resets the worktree to its commit.
   For a branch that must stay off GitHub, push it to the mirror:
   `git push <user@omarchy>:goat-rig/repo.git HEAD:refs/heads/local/<name>`, then `goat-rig build local/<name>`.

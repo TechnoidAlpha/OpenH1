@@ -282,6 +282,15 @@ def cmd_build(argv):
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(" ".join(options))
         targets = args.targets or (["windows"] if args.windows else DEFAULT_TARGETS)
+        # (a tree whose replay was built keeps it built from the tree's commit: a build of the game alone left it
+        # stale, and every replay of that tree then refused to start, exit 5, until someone built it again)
+        for target, binary in REPLAYS.items():
+            if (tree / binary).exists() and target not in targets and binary not in targets and \
+                    target.startswith("windows") == bool(args.windows):
+                targets = targets + [target]
+        # (and its game with it, where a replay alone was asked for: the game a run plays is the tree's commit's)
+        if not args.windows and (tree / DEFAULT_TARGETS[0]).exists():
+            targets = targets + [t for t in DEFAULT_TARGETS if t not in targets]
         # (configured --dlss: the DLSS module, its runtimes and license staged beside the binaries whatever the
         # targets, so a game or a replay built alone never lacks them)
         if "--dlss" in options:

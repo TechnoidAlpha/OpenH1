@@ -188,7 +188,9 @@ def draw_frame(host, ref, recording, frame, env, into, local):
     """recording's frame drawn by the replay on the rig into local (a PNG); the replay's seconds"""
     replay = rt2_scorecard.replay_path(ref)
     started = time.monotonic()
-    script = (f"set -e; rm -rf ~/{into}; mkdir -p ~/{into}; cd ~/{Path(recording).parent}; "
+    pin = "; ".join(rt2_scorecard.tree_pin_lines(replay, "shared"))
+    script = (f"set -e; mkdir -p ~/goat-rig/locks; {pin}; rm -rf ~/{into}; mkdir -p ~/{into}; "
+              f"cd ~/{Path(recording).parent}; "
               f"env {' '.join(shlex.quote(e) for e in replay_gpu(host) + list(env))} ~/{replay} {Path(recording).name} --unpaced --quiet "
               f"--shots ~/{into} --shot-frames {frame} > ~/{into}/replay.log 2>&1 || "
               f"{{ tail -5 ~/{into}/replay.log; exit 1; }}; ls ~/{into}/frame_*.png")

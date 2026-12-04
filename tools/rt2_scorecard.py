@@ -154,6 +154,20 @@ def target(host):
     return rt2_stability.ssh_target(host)
 
 
+def tree_pin_lines(replay, lock):
+    """bash lines that hold the replay's goat-rig tree for the replay's length, as goat-rig run holds a run's
+    (goat-rig's tree_runs: the tree's runs lock shared, after its pending gate, so a build of it waits for the replay
+    and a waiting build goes first): a build never replaces the binary under a replay (lane A's reference died, exit 5,
+    when its tree was rebuilt mid-play). Taken after replay_check, which may build the replay itself. Not for a kept
+    replay (rt2_bench_keep.py), which outlives its commands and ends itself when its replay is rebuilt"""
+    tree = re.match(r"goat-rig/builds/([^/]+)/", replay or "")
+    if not tree or lock == "kept":
+        return []
+    name = shlex.quote(tree.group(1))
+    return [f'exec 7>>~/goat-rig/locks/tree-{name}.pending', 'flock -s 7',
+            f'exec 6>>~/goat-rig/locks/tree-{name}.runs', 'flock -s 6', 'exec 7>&-']
+
+
 def remote_script(command, lock, replay=None):
     """a bash script on a rig: the replay (when given) built from its tree's commit (replay_check), the owner's own
     game not running, the GPU lock as goat-rig takes it ("shared": gpu.lock shared and one of its 3 picture slots;
@@ -162,6 +176,7 @@ def remote_script(command, lock, replay=None):
     lines = ['set -e', *rt2_stability.replay_check(replay),
              f'if pgrep -f "{rt2_stability.OWNER_GAME}" >/dev/null; then '
              'echo "the machine owner is playing" >&2; exit 3; fi', 'mkdir -p ~/goat-rig/locks']
+    lines += tree_pin_lines(replay, lock)
     if lock == "shared":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock', 'flock -s 9',
                   'while :; do for s in 0 1 2; do exec 8>>~/goat-rig/locks/gpu-shared-$s.lock; '
