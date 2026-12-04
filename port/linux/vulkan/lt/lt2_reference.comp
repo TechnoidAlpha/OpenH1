@@ -19,9 +19,15 @@
 #extension GL_GOOGLE_include_directive : require
 // (seed: x the frame's number, each frame's samples new; y the bounces)
 #define LT2_OWN uvec4 seed;
-// (every ray through the whole scene: lt2_bake.glsl's walks' mask)
-#define LT2_BAKE_MASK_TRACED 0xFFu
+// (every ray through the whole scene: lt2_bake.glsl's walks' mask; at the first-person weapon's pixels all but the
+// viewer's own body, main's)
+#define LT2_BAKE_MASK_TRACED lt2_reference_mask
 #include "lt2_common.glsl"
+// (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_PLAYER: the viewer's own body in first person, which the raster does not
+// draw: it shades the world, but the first-person weapon's points are where its own projection puts them, about the eye
+// and so inside that body, whose every ray would meet it; lt2_direct.glsl's LT2_MASK_PLAYER, the same rule)
+#define LT2_REFERENCE_PLAYER 0x08u
+uint lt2_reference_mask = 0xFFu;
 #include "lt2_still.glsl"
 #include "lt2_bake.glsl"
 
@@ -190,6 +196,8 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
+    if (lt2_first_person(owner))
+        lt2_reference_mask = 0xFFu & ~LT2_REFERENCE_PLAYER;
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x52454631u)).x;
     int bounces = max(int(own.seed.y), 1);
     vec3 view = normalize(pass.camera[0].xyz - p);

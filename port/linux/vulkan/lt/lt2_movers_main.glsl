@@ -155,7 +155,7 @@ void main()
         }
     }
     // (the block's counts are floats: d3d8_device.c's halo_world_ao_window)
-    uint count = min(min(lt2_proxy_count(BLOCK_COUNT_WORD), lt2_proxy_count(BLOCK_DYNAMIC_WORD)), PROXIES_MOST);
+    uint count = lt2_proxy_moving_count();
     bool shadowed = kind != LT2_VIS_KIND_NONE && kind != LT2_VIS_KIND_FIRST_PERSON && count > 0u &&
         (pass.lane[LT2_LANE_MOVERS].w & 1u) == 0u && !(cards && LT2_FOLIAGE_OCCLUSION == 0);
     bool directed = shadowed && direction.w > 0.0 && dot(direction.xyz, direction.xyz) > 0.25;
@@ -382,6 +382,10 @@ void main()
         }
         result.a = pass.lane[LT2_LANE_MOVERS].z != 12u ? clamp(nearest / 8.0, 0.0, 1.0) : clamp(kinds / 64.0, 0.0, 1.0);
     }
+    // (=14, 15, 16: at the structure, the shadow's parts in a, as the view shows it: the light from every side the
+    // shapes leave (open), the dominant direction's (left), the dominant direction's share)
+    if (pass.lane[LT2_LANE_MOVERS].z >= 14u && pass.lane[LT2_LANE_MOVERS].z <= 16u && kind == LT2_VIS_KIND_STRUCTURE)
+        result.a = pass.lane[LT2_LANE_MOVERS].z == 14u ? open : pass.lane[LT2_LANE_MOVERS].z == 15u ? left : share;
 #endif
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
