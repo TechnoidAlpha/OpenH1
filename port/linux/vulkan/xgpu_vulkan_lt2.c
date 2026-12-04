@@ -111,6 +111,9 @@ static struct
 	/* the slots a dispatch wrote whose image is no storage image, said
 	once each */
 	uint32_t said_unwritable[(LT2_IMAGES + 31) / 32];
+	/* a piece of dispatches found left open past a pass, said once
+	(lt2_section_close) */
+	int said_unended;
 	/* HALO_LT2_VIEW=cycle: every view in one run, each held cycle_hold frames
 	(so DLSS's history settles), in views[]' order from none; 0 off */
 	unsigned cycle_hold;
@@ -849,9 +852,30 @@ static void lt2_section_close(void)
 	commandBuffer-recording: the end's barrier recorded into it). The
 	submission ended the piece: the next begins with its full barrier) */
 	if (lt2.section_serial == xgpu_vulkan_serial())
-		xgpu_vulkan_outside_end(lt2.section);
+	{
+		/* (and only while the piece is still the backend's outside work: a
+		pass begun since (a draw after a dispatch made between draws, the
+		piece not ended there: xgpu_vulkan_lt2_section_end) is a dynamic
+		rendering instance, where a barrier of every stage is undefined
+		(VUID-vkCmdPipelineBarrier-srcStageMask-09556, an NVIDIA GPU's
+		device lost); other outside work begun since began with its own full
+		barrier. Said once: a caller that should end its piece) */
+		if (xgpu_vulkan_outside_current(lt2.section))
+			xgpu_vulkan_outside_end(lt2.section);
+		else if (!lt2.said_unended)
+		{
+			lt2.said_unended = 1;
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: a piece of dispatches left open past other work (a pass): its "
+				"end's barrier not recorded there");
+		}
+	}
 	lt2.open = 0;
 	lt2.named_count = 0;
+}
+
+void xgpu_vulkan_lt2_section_end(void)
+{
+	lt2_section_close();
 }
 
 static int lt2_named(const struct xgpu_vulkan_image *image)

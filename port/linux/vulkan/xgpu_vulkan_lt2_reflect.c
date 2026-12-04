@@ -427,6 +427,11 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_into(struct xgpu_vulkan_image
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, *into);
 	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, kernel, groups, own, sizeof(own), written, own[5] ? 2 : 1);
+	/* (made between the stream's draws: the piece of outside work ended here,
+	its barrier before the draws resume (the glass's, the water's, the
+	refraction pass's, which read what this wrote), not at lt2's next
+	dispatch, inside the pass begun meanwhile) */
+	xgpu_vulkan_lt2_section_end();
 	/* (the slots as the frame left them: the next glass's layer is its own) */
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
