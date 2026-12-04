@@ -47,10 +47,26 @@ frame or two later; the last read kept until a newer one is done), and taken
 by the lights' list as a light of its own (lt2_lamps: the strongest 16 at
 the eye, a point at the glow's light-weighted middle, its owner unlit by
 it). Said once a map: how many were taken and the strongest's power.
-Off by default (HALO_LT2_GLOWS=1 on): at their true power a needler's or a
-shield's glow lights a few percent of the night's light about it, for about
-0.3 ms a frame of the direct light's at 45 glowing objects (a50, 1080p,
-RTX 4090), and the replays with it on crashed at their exit (still open).
+Off by default (HALO_LT2_GLOWS=1 on): at their true power a needler's
+glow lights 3 to 5% of the night's light about it (a50's report at tick
+17455), for about 0.65 ms a frame at 45 glowing objects (a50, 1080p,
+RTX 4090: the kernel's 16 samples a triangle 0.39 ms, lt2_direct's 16 more
+lights 0.26 ms; the samples could be spread over frames, the smoothing
+already spans them).
+
+OPEN, with it on: the replay (halo_replay, the needler's moment, 87fba3af1
+and 014c96254) dies at its exit about one run in three, glibc's "double
+free or corruption" or "corrupted size vs. prev_size", or SIGSEGV in
+NVIDIA's SPIR-V compiler thread during exit(); none in six runs with it off.
+The game's own run of the moment exited 0. Bisected with switches (four
+runs each, none crashed): the jobs and kernel without the CPU's read; the
+read without the kernel; no jobs: it seems to need the summaries taken as
+lights, though four runs at one in three is weak. An ASan and UBSan fuzz of
+xgpu_vulkan_lt2_lights_grid.c (3000 frames, 0 to 64 glows, owners and
+places to 200 units off, powers to 30) is clean. Next: more runs of the
+bisect, or an ASan build of the replay. The summaries' buffers are never
+freed, as no lane's are: xgpu_vulkan_shutdown destroys no device, and
+xgpu_vulkan_buffer_destroy only queues them.
 
 HALO_LT2_LIGHTS_LOG=1 (checking): each second, the lights, the cells made, the
 cells past the cap and the longest list.
