@@ -9620,7 +9620,7 @@ int halo_world_ao_prepass_found(void)
 }
 
 /* the pre-pass's structure lit by the compose (compose_left_out): the light
-pass on, as the backend has it (xgpu_vulkan_lt_mode: HALO_LT_E1, or the
+pass on, as the backend has it (xgpu_vulkan_lt_mode: the ray-traced lighting, or the
 game's light lists), its material draws in the twins' place (the backend's
 material_replacing: not HALO_LT_MATERIAL_CHECK=1), the lists sent as the
 pass says (no HALO_LT_LIGHTS) */

@@ -1585,7 +1585,7 @@ boolean lt_lights_sun_shadow(long object_index)
 	if (lt_lights_real_sky())
 		return object_try_and_get(object_index) != NULL;
 	/* (only an object the ray-traced scene holds with a shape of its own,
-	which the pass's sun rays meet at any height (lt/e1.frag's sun_share):
+	which the pass's sun rays meet at any height (the old light pass's sun_share):
 	not scenery baked as the structure is, not an item's box, not what the
 	scene leaves out (a held weapon, a projectile); the others keep the
 	game's shadow) */

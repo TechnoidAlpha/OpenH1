@@ -150,7 +150,7 @@ it drew none (a reader then takes its stand-in: zero light, no triangle) */
 struct xgpu_vulkan_lt2_frame
 {
 	/* the pre-pass's inputs (RGBA32_UINT, xgpu.h's XGPU_WORLD_AO_INPUT_*:
-	lt/e1.frag's surface_at decodes them), the frame before's (NULL none) */
+	the old light pass's surface_at decodes them), the frame before's (NULL none) */
 	struct xgpu_vulkan_image *inputs, *previous_inputs;
 	/* the material pass's targets (diffuse albedo, specular albedo,
 	emission: RGBA16F; NULL none: xgpu_vulkan_stream_material_targets) */
@@ -367,7 +367,7 @@ The visibility image: RGBA32_UINT at the frame's size, one texel a pixel:
      no surface the scene holds (the sky, an effect, a pixel the pre-pass did
      not draw)
   y  the triangle in that mesh (the primitive, plus the second geometry's
-     first where the hit is in it: as lt/store.glsl's store_pixel)
+     first where the hit is in it: as the old light store's store_pixel)
   z  the barycentrics (b.y, b.z) as packUnorm2x16
   w  the scene instance (its index in the frame's scene copy) in the low 24
      bits; the kind in the high 8 (LT2_VIS_KIND_*)

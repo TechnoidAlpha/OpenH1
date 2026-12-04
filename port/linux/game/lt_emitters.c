@@ -4,7 +4,7 @@ LT_EMITTERS.C
 The level's static light sources for the light-transport pass (lt_lights.h's
 lt_emitters_*; ~/dev/rt2-realtime-design.md section 11): its glowing
 surfaces as area lights, each a group of triangles of one radiance, which the
-pass samples by power and traces live (lt/e1.frag's emitter_sample), so the
+pass samples by power and traces live (the old light pass's emitter_sample), so the
 lightmap is no longer the static light where they are known.
 
 Where they come from, for the loaded BSP: ONE rule on every map (campaign
@@ -20,7 +20,7 @@ a50's and b30's bakes show no light behind a glowing card); the
 strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power when there are more,
 grouped by shader and 12 wu cell. A surface whose material's evaluation
 emits (an environment shader with a self-illumination map) is the
-backend's light tree's instead (lt/light_tree.glsl: its self-illumination
+backend's light tree's instead (the old light tree: its self-illumination
 pattern at its material record's intensity), so the rule leaves it out:
 the rule keeps the transparents' and the shaders' with no
 self-illumination map. Every BSP is lit live with the pass on

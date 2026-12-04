@@ -3389,12 +3389,6 @@ static void serve_info(struct text *text)
 			"\"as_recorded\":%u}", unit.build ? "true" : "false", unit.rebuilt, unit.same, unit.differ, unit.first_differ,
 			unit.as_recorded);
 	}
-	/* (the light pass's denoiser: "rr" or "ours: <why>") */
-	if (platform->denoiser)
-	{
-		TEXT(text, ",\"denoiser\":");
-		text_string(text, platform->denoiser());
-	}
 	/* (what this service does: the requests beyond version 1's, and what a
 	backend may lack) */
 	TEXT(text, ",\"capabilities\":[\"frame\",\"draws\",\"thumbs\"");
@@ -3410,8 +3404,6 @@ static void serve_info(struct text *text)
 		TEXT(text, ",\"rt_frames\"");
 	if (platform->view_read && platform->read_target)
 		TEXT(text, ",\"rt_view\"");
-	if (platform->lt_checkpoint && platform->read_target)
-		TEXT(text, ",\"rt_checkpoint\"");
 	TEXT(text, "]");
 	/* (the kinds of the driver's calls cost's "cpu" counts, if any) */
 	if (platform->calls_watch && platform->call_kinds && platform->call_kinds <= CPU_KINDS_MOST)
@@ -4047,87 +4039,6 @@ static void rt_measure_json(struct text *text, const struct rt_measure *measure,
 
 /* (rt_view's accumulation: called after each measured play, k of plays, with the measured plays' first) */
 static void (*rt_frames_each)(uint32_t k, uint32_t first, uint32_t plays);
-/* the light pass's checkpoint (rt_checkpoint): the frame it was kept at
-the end of (UINT32_MAX: none) */
-static uint32_t checkpoint_frame = UINT32_MAX;
-
-/* the recording played from its start to frame "after"'s start, every frame
-up to it without its GPU work (play_to_skipping), and the light pass's state
-at that point put back from the checkpoint (kept at the end of the frame
-before): the frames from there are then drawn as the play that kept it
-drew them. NULL, or why not */
-static const char *checkpoint_play_to(uint32_t after)
-{
-	uint32_t index;
-
-	play_again();
-	for (index = 0; index < RECENT; index++)
-		recent[index].frame = UINT32_MAX;
-	play_to_skipping(recording.frames[after].first, recording.frames[after].first);
-	sync_all();
-	platform->lt_checkpoint(2);
-	play_inexact = 0;
-	return NULL;
-}
-
-/* {"cmd":"rt_checkpoint","n":F}: the recording played from its start, every
-frame whole (the game's), to frame F, and the light pass's whole state kept
-at its end (its images, its bounce's and denoiser's, the pre-pass's
-occlusion's; their CPU histories): an rt_frames with "checkpoint" then plays
-from there. {"cmd":"rt_checkpoint","drop":true} lets it go */
-static void serve_rt_checkpoint(struct text *text, const struct request *request)
-{
-	double number, started = seconds_now();
-	const char *error;
-	uint32_t n;
-	int state;
-
-	if (!platform->lt_checkpoint)
-	{
-		reply_error(text, "this backend has no light pass to keep");
-		return;
-	}
-	if (request_true(request, "drop"))
-	{
-		platform->lt_checkpoint(3);
-		checkpoint_frame = UINT32_MAX;
-		/* (done at the next frame's pre-pass: played from the start) */
-		play_inexact = 1;
-		TEXT(text, "{\"ok\":true}");
-		return;
-	}
-	if (!request_number(request, "n", &number) || number < 0 || number + 1 >= recording.frame_count)
-	{
-		reply_error(text, "no frame (n), or the recording's last");
-		return;
-	}
-	n = (uint32_t)number;
-	seek_whole = UINT32_MAX;
-	play_inexact = 1;
-	error = frame_play_as(n, 0, 0, 1);
-	seek_whole = SEEK_WHOLE_FRAMES;
-	if (error)
-	{
-		reply_error(text, error);
-		return;
-	}
-	/* (kept at the next frame's pre-pass: that frame's records played) */
-	platform->lt_checkpoint(1);
-	play_to(recording.frames[n + 1].end);
-	sync_all();
-	play_inexact = 1;
-	state = platform->lt_checkpoint(0);
-	if (state != 1)
-	{
-		platform->lt_checkpoint(3);
-		checkpoint_frame = UINT32_MAX;
-		reply_error(text, (state & 2) ? "frame n + 1 has no light pass to keep it at" : "the checkpoint was not kept");
-		return;
-	}
-	checkpoint_frame = n;
-	text_printf(text, "{\"ok\":true,\"n\":%u,\"ms\":%.1f}", n, (seconds_now() - started) * 1000.0);
-}
-
 /* {"cmd":"rt_frames","n":N,"count":30,"warm":8,"last":20,"regions":[x,y,w,h,...],"dir":"<folder>"} and, held,
 {"cmd":"rt_frames","n":N,"hold":120,...}: the frames n to n+count-1 played exactly, as recorded (the world, the
 camera and the lights moving as they did; the temporal passes' histories as the game's), from the recording's start,
@@ -4175,26 +4086,6 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	hold.active = 0;
 	/* (always from the start: the histories the game's, whatever was played before) */
 	play_inexact = 1;
-	/* ("checkpoint": the frames before the checkpoint's end without their GPU work, the light pass's state put
-	back there, the frames after it whole: rt_checkpoint) */
-	if (request_true(request, "checkpoint"))
-	{
-		if (checkpoint_frame == UINT32_MAX || !platform->lt_checkpoint || !(platform->lt_checkpoint(0) & 1))
-		{
-			reply_error(text, "no checkpoint (rt_checkpoint first)");
-			seek_whole = SEEK_WHOLE_FRAMES;
-			return;
-		}
-		if (n <= checkpoint_frame)
-		{
-			reply_error(text, "n must be after the checkpoint's frame");
-			seek_whole = SEEK_WHOLE_FRAMES;
-			return;
-		}
-		checkpoint_play_to(checkpoint_frame + 1);
-		seek_whole = UINT32_MAX;
-		warm = (double)(n - checkpoint_frame - 1);
-	}
 	text_printf(text, "{\"ok\":true,\"n\":%u,\"mode\":\"%s\",\"plays\":%u,\"warm\":%d", n, held ? "hold" : "frames",
 		plays, warm < 0 ? -1 : (int)warm);
 	TEXT(text, ",\"pictures\":[");
@@ -4263,17 +4154,6 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	seek_whole = SEEK_WHOLE_FRAMES;
 	if (held)
 		play_inexact = 1;
-	if (request_true(request, "checkpoint"))
-	{
-		/* (the frames after it are not the recording's own play: the next frame asked for is played from the
-		start) */
-		play_inexact = 1;
-		if (!error && (platform->lt_checkpoint(0) & 2))
-		{
-			platform->lt_checkpoint(0);
-			error = "the checkpoint was not put back (no light pass at the frame after it)";
-		}
-	}
 	if (error)
 	{
 		free(measure.sum);
@@ -4284,12 +4164,6 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	}
 	TEXT(text, "]");
 	rt_measure_json(text, &measure, request);
-	/* (the light pass's work in the last frame played: tools/rt2_reload_check.py) */
-	if (platform->lt_work && request_true(request, "work"))
-	{
-		TEXT(text, ",\"work\":");
-		text_string(text, platform->lt_work());
-	}
 	text_printf(text, ",\"width\":%u,\"height\":%u,\"ms\":%.1f}", measure.width, measure.height,
 		(seconds_now() - started) * 1000.0);
 	free(measure.sum);
@@ -4630,7 +4504,7 @@ static void serve_rt_view(struct text *text, const struct request *request)
 	if (!platform->view_read(name, &view))
 	{
 		free(frames.data);
-		reply_error(text, "the view was not drawn (the light pass and its denoiser off at this frame?)");
+		reply_error(text, "the view was not drawn (the ray-traced lighting off at this frame?)");
 		return;
 	}
 	text_add(text, frames.data, frames.used - 1);
@@ -5804,8 +5678,6 @@ static int serve(void)
 			serve_rt_frames(&reply, request);
 		else if (!strcmp(command, "rt_view"))
 			serve_rt_view(&reply, request);
-		else if (!strcmp(command, "rt_checkpoint"))
-			serve_rt_checkpoint(&reply, request);
 		else if (!strcmp(command, "quit"))
 			break;
 		else
@@ -5837,54 +5709,6 @@ static int serve(void)
 }
 
 /* ---------- main */
-
-/* the denoiser the recording's game drew with, by the game's log beside it
-(game.log, as tools/rt2_bench.py and tools/demo_to_recording.py keep it, or
-a run folder's halo.log): "rr" where it says DLSS Ray Reconstruction
-denoised the ray-traced lighting (xgpu_vulkan_dlss.c), "" where the log
-says nothing of it, NULL where there is no log beside the recording */
-static const char *recorded_denoiser(const char *path)
-{
-	static const char said[] = "denoised and upscaled by NVIDIA DLSS Ray Reconstruction";
-	static const char *const names[] = {"game.log", "halo.log"};
-	const size_t length = sizeof(said) - 1;
-	char log_path[4096], buffer[65536];
-	size_t folder = 0, index, name;
-
-	for (index = 0; path[index]; index++)
-	{
-		if (path[index] == '/' || path[index] == '\\')
-			folder = index + 1;
-	}
-	if (folder + 16 > sizeof(log_path))
-		return NULL;
-	for (name = 0; name < sizeof(names) / sizeof(*names); name++)
-	{
-		size_t kept = 0, got, at;
-		FILE *file;
-		int found = 0;
-
-		memcpy(log_path, path, folder);
-		strcpy(log_path + folder, names[name]);
-		if (!(file = fopen(log_path, "rb")))
-			continue;
-		/* (read in pieces, each piece's last bytes kept for a line across two) */
-		while (!found && (got = fread(buffer + kept, 1, sizeof(buffer) - kept, file)) > 0)
-		{
-			kept += got;
-			for (at = 0; at + length <= kept && !found; at++)
-				found = buffer[at] == said[0] && !memcmp(buffer + at, said, length);
-			if (kept >= length)
-			{
-				memmove(buffer, buffer + kept - (length - 1), length - 1);
-				kept = length - 1;
-			}
-		}
-		fclose(file);
-		return found ? "rr" : "";
-	}
-	return NULL;
-}
 
 static void usage(void)
 {
@@ -5998,32 +5822,6 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 		{
 			fprintf(stderr, "halo_replay: no %s device\n", platform->backend);
 			return 2;
-		}
-		/* (the light pass's denoiser said, and refused where it is not the
-		recording's: a recording whose game drew with Ray Reconstruction (its
-		log beside it says so) is never drawn with ours. HALO_REPLAY_DENOISER
-		asks for one instead: "rr", "ours" (the workbench's jobs that
-		measure the undenoised sample, tools/rt2_bench_hosts.py's
-		JOB_MEASURES) or "any") */
-		if (platform->denoiser)
-		{
-			const char *denoiser = platform->denoiser(), *wanted = getenv("HALO_REPLAY_DENOISER");
-			const char *recorded = recorded_denoiser(path);
-			int asked = wanted && *wanted;
-
-			fprintf(stderr, "halo_replay: denoiser: %s\n", denoiser);
-			fprintf(stderr, "halo_replay: the recording's denoiser: %s%s\n",
-				!recorded ? "unknown (no game log beside it)" : *recorded ? "rr (its game log)" :
-				"ours or none (its game log)", asked ? "; HALO_REPLAY_DENOISER asks instead" : "");
-			if (!asked)
-				wanted = recorded;
-			if (wanted && *wanted && strcmp(wanted, "any") && strncmp(denoiser, wanted, strlen(wanted)))
-			{
-				fprintf(stderr, "halo_replay: error: the recording asks for the %s denoiser (%s), this replay has %s"
-					"%s\n", wanted, asked ? "HALO_REPLAY_DENOISER" : "its game log", denoiser,
-					asked ? "" : "; HALO_REPLAY_DENOISER=ours draws it with ours on purpose");
-				return 6;
-			}
 		}
 	}
 	outer_install();

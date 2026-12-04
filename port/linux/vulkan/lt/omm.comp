@@ -3,7 +3,7 @@
 
 // The alpha-tested triangles' opacity micromaps (VK_EXT_opacity_micromap, 4-state: xgpu_vulkan_rt.c's rt_omm_*), made
 // once a mesh's alpha maps are found: each triangle cut into 4^level micro-triangles, each one's state what the pass's
-// alpha test (lt/e1.frag's candidate_taken, alpha_passes: its map's alpha at the ray cone's footprint over its
+// alpha test (the old light pass's candidate_taken, alpha_passes: its map's alpha at the ray cone's footprint over its
 // reference) gives anywhere in it, at any footprint:
 // - opaque (1): every texel any filtered read inside it can touch passes; the hardware takes the hit, no shader
 // - transparent (0): every such texel fails; the hardware passes it by, no shader (a failing alpha-tested candidate
@@ -27,7 +27,7 @@
 
 layout(local_size_x = 64) in;
 
-// (xgpu.h, xgpu_spirv.h: lt/e1.frag's)
+// (xgpu.h, xgpu_spirv.h: the old light pass's)
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 512u
 

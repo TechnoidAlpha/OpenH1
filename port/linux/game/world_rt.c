@@ -92,11 +92,11 @@ enum
 
 /* an object's glow (display.ray_traced_lighting) is the backend's light
 tree's: its self-illuminated parts, rigid or skinned, each node's mesh's
-emitting triangles (lt/light_tree.glsl); its additive parts (transparent
+emitting triangles (the old light tree); its additive parts (transparent
 shaders drawn adding over it: a Pelican's bay lights) GLOW instances of
 emitter-only meshes, each of a node's triangles of one material, lit by the
 frame's glows (their shaders' draws as the object draws them now,
-halo_world_rt_glows: lt/light_tree.glsl's tree_glow). No object lamps are
+halo_world_rt_glows: the old light tree's tree_glow). No object lamps are
 made here (world_rt_lamps: none) */
 /* (the shaders without an evaluation a map keeps apart: world_rt_material_of) */
 #define WORLD_RT_UNEVALUATED 256
@@ -2343,7 +2343,7 @@ void world_rt_frame(unsigned long frame)
 		field, which display.ambient_occlusion "off" has none of: the
 		lightmaps hold its sun shadow as the structure's, so the pass's sun
 		rays take it for the structure, never for a dynamic object whose
-		shadow the lightmap lacks (lt/e1.frag's sun_share: the sun's share
+		shadow the lightmap lacks (the old light pass's sun_share: the sun's share
 		taken off a lightmap already dark there, below 0 in a channel) */
 		int structure = object->baked || (lt_lights_pass_on() && world_proxies_source_lightmapped(object->id));
 		unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);

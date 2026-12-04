@@ -216,33 +216,16 @@ struct host_render_replay_platform
 	void (*calls_watch)(uint64_t *ticks, uint64_t *counts);
 	/* Debug (NULL: none): the backend's own kernels read again from a
 	folder's files before the next frame it plays (the service's "reload":
-	Vulkan's light-transport pass, HALO_LT_SHADER_DIR); folder NULL: the
+	Vulkan's ray-traced lighting, HALO_LT_SHADER_DIR); folder NULL: the
 	one it reads from already */
 	void (*shaders_reload)(const char *folder);
 	/* Debug (NULL: none): the backend's named view of the last frame it
-	played (the service's "rt_view": Vulkan's "denoise", the denoiser's
-	temporal stage, HALO_LT_DENOISE_PROBE); 1 on success. view_setting:
+	played (the service's "rt_view": Vulkan's "lt2", lt2's light, and
+	"lt2_mask"); 1 on success. view_setting:
 	the VAR=value that turns that view on (it is drawn only then); NULL if
 	the backend has no such view */
 	int (*view_read)(const char *name, struct host_render_replay_view *view);
 	const char *(*view_setting)(const char *name);
-	/* Debug (NULL: none): the light pass's checkpoint (the service's
-	rt_checkpoint): what 1 keeps its state, 2 puts it back, 3 lets it go, at
-	the next frame's pre-pass; 0 asks nothing. Returns whether one is still
-	asked (2) and whether one is kept (1) */
-	int (*lt_checkpoint)(int what);
-	/* Debug (NULL: none): the light pass's work in the last whole frame it
-	played (its draws' kernels, targets, rectangles and control words, a
-	line each): rt_frames's "work", which a reload must leave as a fresh
-	start has it (tools/rt2_reload_check.py) */
-	const char *(*lt_work)(void);
-	/* NULL: none. The light pass's denoiser, as the device was made: "rr"
-	(NVIDIA DLSS Ray Reconstruction) or "ours: <why>". Said at the start;
-	the replay refuses to start (exit 6) on another than the recording's:
-	one whose game log beside it says Ray Reconstruction needs "rr" (not
-	the player's picture otherwise). HALO_REPLAY_DENOISER=rr|ours|any asks
-	instead (ours: tools/rt2_bench.py's jobs that measure the sample) */
-	const char *(*denoiser)(void);
 	/* Debug (NULL: none): a light list (xgpu_stream.h's LT_LIGHTS records,
 	count of them, for window, the game's count of lists sent) handed to the
 	backend as though the stream had it: the light-list unit's

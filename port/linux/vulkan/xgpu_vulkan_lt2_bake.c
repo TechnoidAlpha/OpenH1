@@ -422,7 +422,7 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 }
 
 /* a sun (its unit direction toward it, its disk's angular diameter, its
-power: lt/indirect.glsl's sun rows), into the header's next */
+power: the old light pass's sun rows), into the header's next */
 static void lt2_bake_sun(const float forward[3], const float up[3], const float left[3], float diameter,
 	const float power[3])
 {

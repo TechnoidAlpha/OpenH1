@@ -545,7 +545,7 @@ static boolean material_transmission(struct shader const *shader, struct world_r
 }
 
 /* ---------- its reflection (the light transport's: where a reflection
-ray is worth its cost, lt/indirect.glsl): shader_environment's specular and
+ray is worth its cost, the old light pass): shader_environment's specular and
 reflection blocks (rt_lights_materials.c's rtlm_environment_specular,
 _reflection: the specular brightness at 0x290, its tint head-on and at
 grazing view at 0x2A8, 0x2B4; the reflection's brightness head-on and at
@@ -726,7 +726,7 @@ static void material_describe(long shader_index, struct world_rt_source_material
 			material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
 		/* (its self-illumination's colour, the middle of its animation's
 		bounds, RGBA8 with alpha 255 where it glows: masked by the
-		multipurpose map's green, lt/indirect.glsl's glow) */
+		multipurpose map's green, the old light pass's glow) */
 		{
 			real_rgb_color const *lower = &model->self_illumination_lower, *upper = &model->self_illumination_upper;
 			float rgb[3];

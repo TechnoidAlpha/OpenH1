@@ -10,7 +10,7 @@
 
 layout(local_size_x = 64) in;
 
-// (xgpu.h, xgpu_spirv.h: lt/e1.frag's)
+// (xgpu.h, xgpu_spirv.h: the old light pass's)
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 512u
 

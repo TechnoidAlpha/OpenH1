@@ -64,7 +64,6 @@ half floats, rows from the first.
 
 #include "host.h"
 #include "xgpu_vulkan.h"
-#include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_lt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,7 +86,7 @@ static const uint32_t sky_same_sides[SKY_SAME_STEPS] = { 64, 8, 1 };
 tables below them) */
 #define SKY_WIDTH 1024
 #define SKY_HEIGHT 1024
-/* (lt/e1.frag's LT_KIND: the draws' timing label) */
+/* (the old light pass's LT_KIND: the draws' timing label) */
 #define SKY_KIND 0xfa
 
 static struct

@@ -1706,10 +1706,6 @@ static struct
 	/* display.rt_bounce: the bounced light the occlusion's sets name (NULL:
 	the stand-in, a 1x1 of none: xgpu_vulkan_rt_bounce_set) */
 	struct xgpu_vulkan_image *rt_bounce, *rt_bounce_stand_in;
-	/* the light-transport pass's light table the occlusion's sets name
-	(NULL: the bounced light's image stands in, never read: the forward
-	receivers are made only with the pass on, xgpu_vulkan_lt_table_set) */
-	struct xgpu_vulkan_image *lt_table;
 	/* the ray-traced lighting's light grid the occlusion's sets name (NULL:
 	the bounced light's stand-in, a 1x1 of zeros: no light, nothing lit
 	live) */
@@ -3103,7 +3099,7 @@ static void pass_barrier(VkCommandBuffer commands)
 {
 	/* (with fragment stores, its shaders' writes too: a storage buffer a
 	pass's fragments write, the light transport's radiance cache
-	(xgpu_vulkan_lt_indirect.c), read and written by the passes after it.
+	(the old light pass), read and written by the passes after it.
 	The stages are as before: the fragment stage is earlier than the
 	attachments' output, so only what is made visible grows) */
 	if (vk.capabilities.fragment_stores)
@@ -5666,13 +5662,11 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 	one of them still named it was read through, and had its views made in,
 	after it was freed, and a new image made at its address was taken for
 	it; a reload's or a checkpoint's images, xgpu_vulkan_lt.c) */
-	if (vk.rt_bounce == image || vk.lt_table == image || vk.lt_grid == image || vk.lt_glass == image ||
+	if (vk.rt_bounce == image || vk.lt_grid == image || vk.lt_glass == image ||
 		vk.lt_sky == image || vk.light_shadows == image)
 	{
 		if (vk.rt_bounce == image)
 			vk.rt_bounce = NULL;
-		if (vk.lt_table == image)
-			vk.lt_table = NULL;
 		if (vk.lt_grid == image)
 			vk.lt_grid = NULL;
 		if (vk.lt_glass == image)
@@ -8991,7 +8985,11 @@ static VkDescriptorSet occlusion_set(void)
 	struct xgpu_vulkan_image *pixels = xgpu_vulkan_world_ao_pixels_image();
 	struct xgpu_vulkan_image *shadows = vk.light_shadows ? vk.light_shadows : vk.light_shadows_stand_in;
 	struct xgpu_vulkan_image *bounce = vk.rt_bounce ? vk.rt_bounce : vk.rt_bounce_stand_in;
-	struct xgpu_vulkan_image *lt_table = vk.lt_table && vk.lt_table->sampled ? vk.lt_table : bounce;
+	/* (the old light pass's light table's binding, which the shader
+	emitter's forward receivers still read with the ray-traced lighting on
+	(xgpu_spirv.c's lt_table_*): the bounced light's image in its place, as
+	since that pass made none) */
+	struct xgpu_vulkan_image *lt_table = bounce;
 	struct xgpu_vulkan_image *lt_grid = vk.lt_grid && vk.lt_grid->sampled ? vk.lt_grid : vk.rt_bounce_stand_in;
 	struct xgpu_vulkan_image *lt_glass = vk.lt_glass && vk.lt_glass->sampled ? vk.lt_glass : vk.rt_bounce_stand_in;
 	struct xgpu_vulkan_image *lt_sky = vk.lt_sky && vk.lt_sky->sampled ? vk.lt_sky : vk.rt_bounce_stand_in;
@@ -9167,16 +9165,6 @@ int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image)
 struct xgpu_vulkan_image *xgpu_vulkan_rt_bounce_image(void)
 {
 	return vk.rt_bounce;
-}
-
-/* the light-transport pass's light table the occlusion's sets name from
-now on (xgpu_vulkan_lt.c; NULL: none) */
-void xgpu_vulkan_lt_table_set(struct xgpu_vulkan_image *image)
-{
-	if (vk.lt_table == image)
-		return;
-	vk.lt_table = image;
-	xgpu_vulkan_world_ao_touch();
 }
 
 void xgpu_vulkan_lt_grid_set(struct xgpu_vulkan_image *image)
@@ -9988,7 +9976,7 @@ uint32_t *xgpu_vulkan_inspect_read(struct xgpu_vulkan_image *image, uint32_t *wi
 
 A raygen shader can reorder its threads (VK_NV_ray_tracing_invocation_reorder's
 reorderThreadNV): a fragment shader cannot. The bounce's kernel is one
-(lt/indirect.glsl's LT_RAYGEN): its rays' hits meet any material of the
+(the old light pass's LT_RAYGEN): its rays' hits meet any material of the
 scene, and reordered by them the threads that shade one material run its
 code together. It binds the draws' own sets (the same layouts, which the
 raygen stage reads too where the device has them: layouts_make), and its
@@ -10049,7 +10037,7 @@ static struct
 		uint64_t serial;
 	} pools[TRACE_POOLS];
 	int pool;
-	/* the work lists (xgpu_vulkan_trace's list, lt/e1.frag's work_list:
+	/* the work lists (xgpu_vulkan_trace's list, the old light pass's work_list:
 	TRACE_LIST_HEAD words of the two lists' launches, then room items),
 	made at the first MARK (else a stand-in of the head alone, which set 5's
 	binding 2 names for the kernels that read no list), its address */
@@ -10065,7 +10053,7 @@ stage's subgroups' ballots: xgpu_vulkan_trace_lists) */
 static int trace_indirect_enabled, trace_raygen_ballots;
 
 /* (the work lists' head: the front list's launch, VkTraceRaysIndirectCommandKHR
-in words 0-2, the back list's in 4-6; lt/e1.frag's WORK_LIST_ITEMS) */
+in words 0-2, the back list's in 4-6; the old light pass's WORK_LIST_ITEMS) */
 #define TRACE_LIST_HEAD 8u
 
 /* (device creation's) the functions and the pipelines' properties; FALSE
@@ -15664,7 +15652,7 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 		properties11.pNext = &properties12;
 		vkGetPhysicalDeviceProperties2(vk.physical, &properties);
 		vk.capabilities.multiview_views = available11.multiview ? properties11.maxMultiviewViewCount : 0;
-		/* (the work lists' appends: lt/indirect.glsl's work_list_append) */
+		/* (the work lists' appends: the old light pass's work_list_append) */
 		trace_raygen_ballots = (properties11.subgroupSupportedStages & VK_SHADER_STAGE_RAYGEN_BIT_KHR) &&
 			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
 			!getenv("HALO_VULKAN_NO_SUBGROUPS");
@@ -16479,8 +16467,6 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	HALO_VULKAN_NO_DLSS) */
 	vk.capabilities.dlss_gpu = vk.properties.vendorID == 0x10de && !getenv("HALO_VULKAN_NO_DLSS");
 #endif
-	/* (the ray-traced lighting's denoiser follows the GPU's vendor) */
-	xgpu_vulkan_dlss_gpu(vk.properties.vendorID);
 	if (vk.properties.vendorID == 0x10de && xgpu_vulkan_dlss_load())
 	{
 		struct xgpu_vulkan_dlss_device device;
@@ -16502,9 +16488,6 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		vk.capabilities.temporal_dlss = xgpu_vulkan_dlss_create(&device);
 		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": NVIDIA DLSS %s",
 			vk.capabilities.temporal_dlss ? "available" : "not available");
-		/* (the ray-traced lighting's denoiser chosen now that DLSS is
-		made: the game jitters its windows for Ray Reconstruction) */
-		vk.capabilities.ray_reconstruction = xgpu_vulkan_dlss_lt_selected();
 	}
 	/* (the frame's last pass's pipelines made now, as the loading screen's
 	presentation may draw it while a map is prepared) */

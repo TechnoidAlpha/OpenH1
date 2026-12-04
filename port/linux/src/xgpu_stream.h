@@ -1717,8 +1717,7 @@ struct xgpu_stream_rt_bounce
 whose lt_lights.h has the game's copy of the light, the same: change both):
 count lights (0 to XGPU_STREAM_LT_LIGHTS_MAXIMUM, 144 bytes each) inline at
 lights (none: 0), the window (0 to 3) and the game's count of lists sent.
-A list turns the pass on (display.ray_traced_lighting, where HALO_LT_E1 does
-not say); window -1, with none, turns it off; window -2, with none, turns
+A list turns the ray-traced lighting on (display.ray_traced_lighting); window -1, with none, turns it off; window -2, with none, turns
 it on before its first list (as a map is prepared, so that its shaders are
 the pass's variant: lt_lights.c's lt_lights_announce) */
 #define XGPU_STREAM_LT_LIGHTS_MAXIMUM 1024
@@ -2103,7 +2102,7 @@ where nothing moved: the scene is built again only then) */
 /* (_GLOWS, id 0) the frame's glows (struct xgpu_world_rt_glow, count of
 them, at most XGPU_WORLD_RT_GLOWS, by their instances' order): each GLOW
 instance's additive material's draw as its object's draw sets it now, the
-light tree's evaluation of that glow's emission (lt/light_tree.glsl's
+light tree's evaluation of that glow's emission (the old light tree's
 tree_glow), sent as they change; a GLOW instance with none lights nothing */
 #define XGPU_WORLD_AO_MESH_GLOWS 10u
 /* (_INSTANCE_FACTS, id 0; with the ray-traced lighting, #1699) facts of
@@ -2183,7 +2182,7 @@ its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
 #define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
 #define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
 #define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
-/* (the light transport's reflections, lt/indirect.glsl: how much a
+/* (the light transport's reflections, the old light pass: how much a
 surface reflects, from its shader, in the flags' high bits: its specular
 mask the bump map's alpha (an environment's "bump map is specular mask"), or
 the multipurpose map's (a model's), else the base map's; and its reflection's
@@ -2342,7 +2341,7 @@ struct xgpu_world_rt_pose
 	uint32_t mesh, owner, node_count, key;
 	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 };
-/* a glow (384 bytes, 96 words, read so by lt/light_tree.glsl's tree_glow):
+/* a glow (384 bytes, 96 words, read so by the old light tree's tree_glow):
 a transparent generic or chicago shader drawn adding (an object's additive
 part: a Pelican's bay lights, a Banshee's exhaust) as its object's draw
 draws it this frame (rasterizer_xbox_transparent_geometry.c's

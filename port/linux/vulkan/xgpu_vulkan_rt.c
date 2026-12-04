@@ -78,7 +78,7 @@ Render thread alone, as the core.
 
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
-#include "xgpu_vulkan_denoise.h"
+#include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -140,14 +140,14 @@ scene: RT_EMITTER_SLOT_WORDS a slot of the emitters' list, its instance's
 transform (row-major 3x4), its built instance's id, a skinned one's
 positions' word in the skinning's output (RT_NOT_BUILT a rigid one's), and
 a GLOW instance's glows' first word and count (0 another's):
-lt/light_tree.glsl's tree_corner, tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
+the old light tree's tree_corner, tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 #define RT_EMITTER_SLOT_WORDS 16u
 #define RT_EMITTER_SLOTS XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM
 #define RT_HIT_EMITTER_SLOTS (RT_HIT_INSTANCES + RT_SCENES * RT_INSTANCE_WORDS)
 /* (the frame's glows, a copy each time they are given, RT_EVAL_FRAMES in
 turn (the GPU may still read the last's): xgpu_stream.h's struct
 xgpu_world_rt_glow, by their instances' order; a GLOW instance's slot's
-words 14 and 15 its glows' first word and count, lt/light_tree.glsl's
+words 14 and 15 its glows' first word and count, the old light tree's
 tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 #define RT_GLOW_COPY (XGPU_WORLD_RT_GLOWS * XGPU_WORLD_RT_GLOW_WORDS)
 #define RT_HIT_GLOWS (RT_HIT_EMITTER_SLOTS + RT_SCENES * RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS)
@@ -430,34 +430,15 @@ static struct
 	uint32_t *hit_words;
 	uint32_t hit_used, hit_capacity;
 	struct rt_buffer hit_buffer;
-	/* the radiance cache's storage (xgpu_vulkan_lt_indirect.c's; the hit
-	set's binding 2: the hit table in its place where it has none) */
-	struct rt_buffer radiance_cache;
-	/* the radiance cache's open-air clipmap (xgpu_vulkan_rt_cache_air; the
-	hit set's binding 6: the hit table in its place where it has none) */
-	struct rt_buffer cache_air;
-	/* the light store (xgpu_vulkan_rt_store; the hit set's binding 7: the
-	hit table in its place where it has none): its texels' buffer (the live
-	texels, then the kept half where the replay's checkpoints want it), the
-	structure's mesh it is of (0 none), its texels and the most it was made
-	for */
-	struct rt_buffer store;
+	/* lt2's bake's lattice (xgpu_vulkan_rt_store_lattice): the structure's
+	mesh it is of (0 none), its texels and the most it was made for */
 	uint32_t store_mesh, store_texels, store_most;
 	/* (its share by the lightmap's texel: every lit triangle's page size
 	known when it was made; else one spacing, made again once they are) */
 	int store_by_lightmap;
-	/* (lt2's bake: its lattice alone, its texels lt2's own buffer,
-	xgpu_vulkan_rt_store_lattice; no buffer here) */
-	int store_lattice;
-	/* (its buffer's halves: 2 with the kept half, the workbench's) */
-	int store_halves;
-	/* the light tree's storage buffer (xgpu_vulkan_rt_light_tree); the
-	level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
+	/* the level's emitters' list in the hit table (xgpu_vulkan_rt_emitters): its
 	word, its count, its generation; the materials' evaluations' changes */
-	struct rt_buffer light_tree;
 	uint32_t emitters_at, emitters_count, emitters_generation;
-	/* (the list's objects' entries: xgpu_vulkan_rt_emitters_still) */
-	uint32_t emitters_objects;
 	uint64_t evals_serial;
 	/* (what the list is made from, as words: this frame's and those it was
 	last made from, their counts (made: 0 none), compared:
@@ -519,9 +500,6 @@ static struct
 	one, so writing a set again writes only the slots changed since its
 	own version, rt_texture_changed, xgpu_vulkan_rt_hit_set) */
 	uint64_t texture_versions[RT_TEXTURE_SLOTS], textures_all_version;
-	/* (each slot's image's texels' stamp as the sets name it, 0 none:
-	rt_textures_find, xgpu_vulkan_rt_textures_same) */
-	uint64_t texture_stamps[RT_TEXTURE_SLOTS];
 	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none),
 	the gels the light pass projects this frame (their slots, 0 none:
 	xgpu_vulkan_rt_gels) and their stand-in, a white cube */
@@ -1166,7 +1144,7 @@ static void rt_meshes_release(void)
 	rt.hit_version++;
 	/* (the emitters' list was in it: made again, a new generation, from the
 	next map's) */
-	rt.emitters_at = rt.emitters_count = rt.emitters_objects = 0;
+	rt.emitters_at = rt.emitters_count = 0;
 	rt.emitters_gpu = 0;
 	if (rt.emitters_jobs.buffer)
 		rt_garbage_add(&rt.emitters_jobs, VK_NULL_HANDLE);
@@ -1861,7 +1839,6 @@ static void rt_textures_find(void)
 		struct xgpu_vulkan_image *image = NULL;
 		VkImageView view;
 
-		rt.texture_stamps[slot] = 0;
 		if (stage->source == XGPU_STREAM_SOURCE_NONE)
 			continue;
 		/* (under the loading screen every alpha map: rt_settle) */
@@ -1894,22 +1871,7 @@ static void rt_textures_find(void)
 			rt.texture_views[slot] = view;
 			rt.hit_version++;
 		}
-		rt.texture_stamps[slot] = xgpu_vulkan_image_content(image);
 	}
-}
-
-int xgpu_vulkan_rt_textures_same(void)
-{
-	/* (the stamps the last call found) */
-	static uint64_t kept[RT_TEXTURE_SLOTS];
-	int same;
-
-	if (!rt.ready)
-		return 0;
-	rt_textures_find();
-	same = !memcmp(kept, rt.texture_stamps, sizeof(kept));
-	memcpy(kept, rt.texture_stamps, sizeof(kept));
-	return same;
 }
 
 void xgpu_vulkan_rt_textures_again(void)
@@ -1920,89 +1882,14 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.textures, 0, sizeof(rt.textures));
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
 	rt.textures_all_version = rt.hit_version + 1u;
-	memset(rt.texture_stamps, 0, sizeof(rt.texture_stamps));
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
 	memset(rt.gels, 0, sizeof(rt.gels));
 	rt.textures_serial = 0;
 	rt.hit_version++;
 }
 
-int xgpu_vulkan_rt_radiance_cache(uint64_t bytes)
-{
-	struct rt_buffer buffer;
-
-	if (!rt.ready)
-		return 0;
-	if (bytes && rt.radiance_cache.buffer && rt.radiance_cache.size == bytes)
-		return 1;
-	/* (the old let go of once the GPU is done with it; the sets named
-	again) */
-	if (rt.radiance_cache.buffer)
-		rt_garbage_add(&rt.radiance_cache, VK_NULL_HANDLE);
-	memset(&rt.radiance_cache, 0, sizeof(rt.radiance_cache));
-	rt.hit_version++;
-	if (!bytes)
-		return 0;
-	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
-		return 0;
-	rt.radiance_cache = buffer;
-	return 1;
-}
-
-/* (the open-air clipmaps made: xgpu_vulkan_rt_cache_air's number, kept past
-a shutdown, so a buffer made again is never taken for the one before) */
-static uint64_t rt_cache_air_made;
-
-uint64_t xgpu_vulkan_rt_cache_air(uint64_t bytes, uint64_t *size)
-{
-	struct rt_buffer buffer;
-
-	*size = 0;
-	if (!rt.ready)
-		return 0;
-	if (bytes && rt.cache_air.buffer && rt.cache_air.size >= bytes)
-	{
-		*size = rt.cache_air.size;
-		return rt_cache_air_made;
-	}
-	if (rt.cache_air.buffer)
-		rt_garbage_add(&rt.cache_air, VK_NULL_HANDLE);
-	memset(&rt.cache_air, 0, sizeof(rt.cache_air));
-	rt.hit_version++;
-	if (!bytes)
-		return 0;
-	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
-		return 0;
-	rt.cache_air = buffer;
-	*size = buffer.size;
-	return ++rt_cache_air_made;
-}
-
-/* (the light tree's buffers made: xgpu_vulkan_rt_light_tree's stamp, kept
-past a shutdown, so a buffer made again is never taken for the one before) */
-static uint64_t rt_light_tree_made;
-
-uint64_t xgpu_vulkan_rt_light_tree(uint64_t bytes)
-{
-	struct rt_buffer buffer;
-
-	if (!rt.ready)
-		return 0;
-	if (bytes && rt.light_tree.buffer && rt.light_tree.size >= bytes)
-		return rt_light_tree_made;
-	if (rt.light_tree.buffer)
-		rt_garbage_add(&rt.light_tree, VK_NULL_HANDLE);
-	memset(&rt.light_tree, 0, sizeof(rt.light_tree));
-	rt.hit_version++;
-	if (!bytes)
-		return 0;
-	if (!rt_buffer_make((VkDeviceSize)bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer))
-		return 0;
-	rt.light_tree = buffer;
-	return ++rt_light_tree_made;
-}
-
-/* ---------- the light store (lt/store.glsl; ~/dev/rt2-live-bake-design.md)
+/* ---------- the store's lattice (lt2's bake: xgpu_vulkan_lt2_bake.c,
+lt/lt2_bake.glsl; ~/dev/rt2-live-bake-design.md)
 
 The still world's light on the level's structure, a lattice of texels on
 each of its triangles whose material has a lightmap page (the surfaces
@@ -2011,7 +1898,7 @@ level's makers shared their lightmap's texels: each triangle's spacing
 the same scale lambda of its own lightmap texel's side (its area over
 its texels on its page: its UV area times the page's width and height,
 the sizes the engine sends, xgpu_vulkan_rt_lightmap_size), lambda the
-least whose texels fit the store's (xgpu_vulkan_rt_store). So b30's ocean
+least whose texels fit the bake's (xgpu_vulkan_rt_store_lattice). So b30's ocean
 backdrop (125 m a lightmap texel) stays coarse and its island (2-4 m)
 and a10's rooms (under 1.5 m) take the texels. Where a page's size is not
 known (a recording made before the engine sent them), one world spacing
@@ -2020,16 +1907,12 @@ RT_STORE_BACKDROP_R (the backdrop's few vast triangles: b30's 53 ocean
 ones, ~1.3 km a side, a coarse lattice), made again by the sizes once
 they come */
 
-/* the store's header in the hit table: mesh 0's record (no mesh has id 0,
+/* the lattice's header in the hit table: mesh 0's record (no mesh has id 0,
 xgpu_vulkan_rt_mesh_indexed): the triangles' table's word, the mesh, its
-triangles, its texels (lt/store.glsl's STORE_HEADER) */
+triangles, its texels (lt/lt2_bake.glsl's) */
 #define RT_STORE_HEADER (RT_HIT_MESH + 0u)
-/* a texel's bytes (six vec4s: its sums, its squares and back faces, its
-direct layer's light and direction, its gather layer's light and moment:
-lt/store.glsl), and
-the most subdivisions a triangle's side takes (its table word's low 10
+/* the most subdivisions a triangle's side takes (its table word's low 10
 bits; its first texel the 22 above, so 4M texels at most) */
-#define RT_STORE_TEXEL_BYTES 96u
 #define RT_STORE_MOST_R 1023u
 #define RT_STORE_MOST_TEXELS (1u << 22)
 /* (one world spacing, the lightmap's sizes not known) the most
@@ -2039,15 +1922,6 @@ triangles at the spacings the budget gives (b30: under ~0.6 m a texel
 where a triangle is under ~40 m) */
 #define RT_STORE_BACKDROP_R 64u
 
-/* (the replay's: the workbench's checkpoints wanted, so each store made
-with its kept half) */
-static int rt_store_checkpoints;
-
-void xgpu_vulkan_rt_store_checkpoints(int on)
-{
-	rt_store_checkpoints = on != 0;
-}
-
 /* (lt2's bake's own timing, xgpu_vulkan_lt2_bake.c: a timestamp's
 nanoseconds on the queue, 0 none) */
 float xgpu_vulkan_rt_timestamp_period(void);
@@ -2056,29 +1930,15 @@ float xgpu_vulkan_rt_timestamp_period(void)
 	return rt.ready ? rt.timestamp_period : 0.0f;
 }
 
-int xgpu_vulkan_rt_checkpoints_on(void)
-{
-	return rt_store_checkpoints;
-}
-
-int xgpu_vulkan_rt_store_kept_half(void)
-{
-	return rt.store.buffer && rt.store_halves == 2;
-}
-
-/* the store let go of (its structure's mesh gone, the map's end): its
-header says none, its buffer (the GPU may still read it) freed after */
+/* the lattice let go of (its structure's mesh gone, the map's end): its
+header says none */
 static void rt_store_forget(void)
 {
 	static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
 
 	if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
 		rt_hit_write(RT_STORE_HEADER, none, 4u);
-	if (rt.store.buffer)
-		rt_garbage_add(&rt.store, VK_NULL_HANDLE);
-	memset(&rt.store, 0, sizeof(rt.store));
 	rt.store_mesh = rt.store_texels = rt.store_most = 0;
-	rt.store_lattice = 0;
 	rt.hit_version++;
 }
 
@@ -2223,9 +2083,9 @@ static int rt_store_sizes_known(uint32_t id)
 	return 1;
 }
 
-/* the store made (xgpu_vulkan_rt_store), or its lattice alone (lattice:
-lt2's bake, whose texels are its own buffer's, xgpu_vulkan_rt_store_lattice) */
-static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *made)
+/* the lattice made for at most most texels (xgpu_vulkan_rt_store_lattice:
+lt2's bake, whose texels are its own buffer's) */
+static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 {
 	static uint64_t making;
 	uint32_t id, count, t, *words, header[4];
@@ -2252,18 +2112,12 @@ static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *m
 	/* (made by one spacing while the lightmap's sizes were not known: made
 	again by them once they are, the page of the first lit material's the
 	sign) */
-	if (id == rt.store_mesh && (rt.store.buffer || rt.store_lattice) && most == rt.store_most &&
-		!rt.store_by_lightmap && rt_store_sizes_known(id))
+	if (id == rt.store_mesh && most == rt.store_most && !rt.store_by_lightmap && rt_store_sizes_known(id))
 		rt_store_forget();
-	if (id == rt.store_mesh && (lattice ? rt.store_lattice : rt.store.buffer != VK_NULL_HANDLE) &&
-		most == rt.store_most)
+	if (id == rt.store_mesh && most == rt.store_most)
 	{
-		/* (shown or not: HALO_LT_STORE=0's hits read the cache alone, the
-		store's mesh 0 in its header; its texels kept) */
-		uint32_t mesh = shown ? id : 0u;
-
-		if (rt.hit_words[RT_STORE_HEADER + 1u] != mesh)
-			rt_hit_write(RT_STORE_HEADER + 1u, &mesh, 1u);
+		if (rt.hit_words[RT_STORE_HEADER + 1u] != id)
+			rt_hit_write(RT_STORE_HEADER + 1u, &id, 1u);
 		return rt.store_texels;
 	}
 	if (rt.store_mesh)
@@ -2307,19 +2161,14 @@ static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *m
 	free(longest);
 	free(texel);
 	header[0] = first && first <= most ? rt_hit_room(count) : 0u;
-	/* (the kept half, the workbench's checkpoint's copy, only where the
-	replay asks for checkpoints: xgpu_vulkan_rt_store_checkpoints) */
-	if (!header[0] || (!lattice && !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES *
-		(rt_store_checkpoints ? 2u : 1u),
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.store)))
+	if (!header[0])
 	{
 		free(words);
-		memset(&rt.store, 0, sizeof(rt.store));
 		return 0;
 	}
 	rt_hit_write(header[0], words, count);
 	free(words);
-	header[1] = shown ? id : 0u;
+	header[1] = id;
 	header[2] = count;
 	header[3] = (uint32_t)first;
 	rt_hit_write(RT_STORE_HEADER, header, 4u);
@@ -2327,30 +2176,12 @@ static uint32_t rt_store_make(uint32_t most, int shown, int lattice, uint64_t *m
 	rt.store_texels = (uint32_t)first;
 	rt.store_most = most;
 	rt.store_by_lightmap = by_lightmap;
-	rt.store_lattice = lattice;
-	rt.store_halves = lattice ? 0 : rt_store_checkpoints ? 2 : 1;
 	rt.hit_version++;
 	*made = ++making;
-	if (lattice)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: lattice of mesh %u, %u triangles, %u texels, %.4f %s", id, count,
-			rt.store_texels, high, by_lightmap ? "of each triangle's lightmap texel's side" :
-			"world units a texel (the lightmap's sizes not known)");
-	else
-		host_logf(HOST_LOG_INFO, "vulkan: light store: mesh %u, %u triangles, %u texels (%.1f MB), "
-			"%.4f %s", id, count, rt.store_texels,
-			(double)rt.store_texels * RT_STORE_TEXEL_BYTES * (rt_store_checkpoints ? 2.0 : 1.0) / 1048576.0,
-			high, by_lightmap ? "of each triangle's lightmap texel's side" :
-			"world units a texel (the lightmap's sizes not known)");
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: lattice of mesh %u, %u triangles, %u texels, %.4f %s", id, count,
+		rt.store_texels, high, by_lightmap ? "of each triangle's lightmap texel's side" :
+		"world units a texel (the lightmap's sizes not known)");
 	return rt.store_texels;
-}
-
-uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
-{
-	/* (the old pass's store: a lattice lt2 made let go of first, so the
-	two never share one) */
-	if (rt.store_lattice && most)
-		rt_store_forget();
-	return rt_store_make(most, shown, 0, made);
 }
 
 
@@ -2367,7 +2198,7 @@ uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, u
 
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made)
 {
-	return rt_store_make(most, 1, 1, made);
+	return rt_store_make(most, made);
 }
 
 /* (FNV-1a, 64 bits, over words: two of them from two bases, the key's) */
@@ -2401,7 +2232,7 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 
 	hash[0] = 0xcbf29ce484222325ull;
 	hash[1] = 0x84222325cbf29ce4ull;
-	if (!rt.hit_words || !rt.store_mesh || !rt.store_lattice || !rt.meshes[rt.store_mesh])
+	if (!rt.hit_words || !rt.store_mesh || !rt.meshes[rt.store_mesh])
 		return 0;
 	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
 	count = rt.meshes[rt.store_mesh]->count;
@@ -2445,7 +2276,7 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 	return 1;
 }
 
-/* an octahedral normal's unit vector (lt/e1.frag's unfold) */
+/* an octahedral normal's unit vector (the old light pass's unfold) */
 static void rt_store_unfold(uint32_t packed, float n[3])
 {
 	float e[2], a[2], z, t, length;
@@ -2558,7 +2389,7 @@ uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, u
 	const uint32_t *record;
 	uint32_t triangles, corners, materials, positions, table, t, found = 0;
 
-	if (!rt.hit_words || !rt.store_mesh || !rt.store_lattice || !rt.meshes[rt.store_mesh] || count <= 0)
+	if (!rt.hit_words || !rt.store_mesh || !rt.meshes[rt.store_mesh] || count <= 0)
 		return 0;
 	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
 	triangles = rt.meshes[rt.store_mesh]->count;
@@ -2764,7 +2595,7 @@ static int rt_emitter_sources_put(const void *words, uint32_t count)
 structure's, an object's additive parts' (a GLOW instance's), a rigid
 object's (its node's mesh) whose glow's light is not a light of its own (XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a light fixture lit
 live), and a skinned object's (its pad its key, no such bit: its corners
-the skinning's output this frame, its slot's, lt/light_tree.glsl's
+the skinning's output this frame, its slot's, the old light tree's
 tree_entry_corner) */
 static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instance *given)
 {
@@ -2786,14 +2617,14 @@ static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instanc
 	return given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT) ? NULL : mesh;
 }
 
-/* an emitter's words in the list (lt/light_tree.glsl's TREE_EMITTER_WORDS):
+/* an emitter's words in the list (the old light tree's TREE_EMITTER_WORDS):
 its corners (the structure's in the world, a model's in its mesh's space),
 mesh, triangle, material, owner (the instance's custom index: 0 the
 structure), slot (a model's instance's among the frame's slots,
 RT_NOT_BUILT the structure's), whether it is a glow's (a GLOW instance's:
-its emission its glow's, lt/light_tree.glsl's tree_glow, and no ray meets
+its emission its glow's, the old light tree's tree_glow, and no ray meets
 it), and 1 where its material has an object's entries in the list (its
-range's evaluation then made every frame: lt/light_tree.glsl's tree_still) */
+range's evaluation then made every frame: the old light tree's tree_still) */
 #define RT_EMITTER_WORDS 16u
 
 /* the list's instances by mesh, then owner (the structure's 0), then
@@ -3003,7 +2834,7 @@ by triangle; a source's triangles of one material all emit or none do (the
 answer is the source's and the material's). So the list is the same, word
 for word, in the same order (the corners' arithmetic is the CPU's,
 lt/emitters.comp says how). The header and the materials' ranges are the
-CPU's as before (xgpu_vulkan_rt_emitters_still reads them back); the box's
+CPU's as before; the box's
 words are the kernel's. Where the kernel cannot be had, the CPU makes the
 list as before. */
 
@@ -3420,7 +3251,7 @@ static int rt_emitters_gpu_make(uint32_t ordered, uint32_t *made_at, uint32_t *m
 		return -1;
 	}
 	/* (each material's first place, and its range after the entries, as
-	the CPU's: lt/light_tree.glsl's TREE_MATERIALS) */
+	the CPU's: the old light tree's TREE_MATERIALS) */
 	range_words = malloc((size_t)(total ? total : 1u) * 3u * 4u);
 	for (material = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
 	{
@@ -3646,7 +3477,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 		}
 	}
 	/* (counted, then written straight into place, a material's together: 8 words, then RT_EMITTER_WORDS an
-	emitter, then each material's range (material, first, count; header word 7 their number), lt/light_tree.glsl's
+	emitter, then each material's range (material, first, count; header word 7 their number), the old light tree's
 	form: every triangle of the structure whose material's evaluation can emit, an environment shader's with its
 	self-illumination, and every triangle of an object's emitting material (its keys); the objects' slots, an
 	(owner, mesh) pair each, by owner and mesh. Within a material by mesh, owner and triangle (tree_emitter_of's
@@ -3818,7 +3649,7 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 					break;
 				}
 				/* (each material's first place, and its range after the
-				entries: the shader's normalization, lt/light_tree.glsl's
+				entries: the shader's normalization, the old light tree's
 				TREE_MATERIALS) */
 				for (material = 0; material < XGPU_WORLD_RT_MATERIALS; material++)
 				{
@@ -3875,79 +3706,13 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	rt.emitters_count = written;
 	memcpy(rt.emitter_sources_made, rt.emitter_sources_now, rt.emitter_sources_count * sizeof(uint32_t));
 	rt.emitter_sources_made_count = rt.emitter_sources_count;
-	rt.emitters_objects = objects_written;
+	(void)objects_written;
 	rt.emitter_lists[rt.emitter_list].used = xgpu_vulkan_serial();
 	if (!++rt.emitters_generation)
 		rt.emitters_generation = 1;
 	*at = list;
 	*count = written;
 	return rt.emitters_generation;
-}
-
-static void rt_emitter_slot_words(uint32_t *words);
-
-/* (xgpu_vulkan_rt_emitters_still, #1699) whether the list's objects'
-entries' inputs are as at the last call: each slot's words this frame (its
-instance's transform and built id, a glow's copy and count, a skinned one's
-positions' word) the same, none skinned (its pose moves its triangles in
-the same transform), and the instances' colours not given again (an
-object's emission takes its instance's colours). Each call keeps what it
-found; none kept, not still */
-static int rt_emitter_objects_still(void)
-{
-	static uint32_t words[RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS], kept[RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS];
-	static uint32_t kept_count;
-	static uint64_t kept_colours;
-	static int kept_valid;
-	uint32_t count = rt.emitter_slot_count, index;
-	int still;
-
-	if (rt.current < 0 || !count || count > RT_EMITTER_SLOTS)
-	{
-		kept_valid = 0;
-		return 0;
-	}
-	rt_emitter_slot_words(words);
-	still = kept_valid && count == kept_count && rt.colours_version == kept_colours &&
-		!memcmp(words, kept, (size_t)count * RT_EMITTER_SLOT_WORDS * 4u);
-	for (index = 0; still && index < count; index++)
-		still = words[index * RT_EMITTER_SLOT_WORDS + 13u] == RT_NOT_BUILT;
-	memcpy(kept, words, (size_t)count * RT_EMITTER_SLOT_WORDS * 4u);
-	kept_count = count;
-	kept_colours = rt.colours_version;
-	kept_valid = 1;
-	return still;
-}
-
-int xgpu_vulkan_rt_emitters_still(void)
-{
-	/* (each material's animated values as the last call found them in its
-	frame's copy: xgpu_vulkan_rt_material_frame's 8 words) */
-	static uint32_t kept[XGPU_WORLD_RT_MATERIALS][8];
-	uint32_t ranges, range, material, frame = xgpu_vulkan_rt_eval_frame_at();
-	int still = 1;
-
-	if (!rt.ready || !rt.hit_words || !rt.emitters_count)
-		return 0;
-	/* (each of the list's materials' ranges: material, first, count, after
-	its entries; header word 7 their number) */
-	ranges = rt.hit_words[rt.emitters_at + 7u];
-	for (range = 0; range < ranges; range++)
-	{
-		material = rt.hit_words[rt.emitters_at + 8u + rt.emitters_count * RT_EMITTER_WORDS + range * 3u];
-		if (material >= XGPU_WORLD_RT_MATERIALS)
-			continue;
-		if (memcmp(kept[material], rt.hit_words + frame + material * 8u, sizeof(kept[material])))
-		{
-			memcpy(kept[material], rt.hit_words + frame + material * 8u, sizeof(kept[material]));
-			still = 0;
-		}
-	}
-	/* (the objects' entries: still where their inputs are the last call's,
-#1699; asked whether or not the materials were, so each call keeps them) */
-	if (rt.emitters_objects && !rt_emitter_objects_still())
-		still = 0;
-	return still;
 }
 
 /* the emitters' list's slots' words this frame (xgpu_vulkan_rt_emitter_slots_at's,
@@ -4016,11 +3781,11 @@ VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
-	VkDescriptorBufferInfo table, cache, tree, outs, air, store;
+	VkDescriptorBufferInfo table;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
 	/* (the buffers' and the gels' writes, then a run of changed texture
 	slots each: at most every other slot) */
-	VkWriteDescriptorSet writes[7 + (RT_TEXTURE_SLOTS + 1u) / 2u];
+	VkWriteDescriptorSet writes[2 + (RT_TEXTURE_SLOTS + 1u) / 2u];
 	uint64_t serial = xgpu_vulkan_serial(), done, since;
 	uint32_t which, slot, count;
 	VkImageView stand_in, cube_stand_in;
@@ -4090,21 +3855,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	writes[0].descriptorCount = 1;
 	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[0].pBufferInfo = &table;
-	/* (the radiance cache, else the table: a binding no draw then writes) */
-	memset(&cache, 0, sizeof(cache));
-	cache.buffer = rt.radiance_cache.buffer ? rt.radiance_cache.buffer : rt.hit_buffer.buffer;
-	cache.range = VK_WHOLE_SIZE;
-	writes[1] = writes[0];
-	writes[1].dstBinding = 2;
-	writes[1].pBufferInfo = &cache;
-	/* (the light tree, else the table: a binding no draw then writes) */
-	memset(&tree, 0, sizeof(tree));
-	tree.buffer = rt.light_tree.buffer ? rt.light_tree.buffer : rt.hit_buffer.buffer;
-	tree.range = VK_WHOLE_SIZE;
-	writes[2] = writes[0];
-	writes[2].dstBinding = 3;
-	writes[2].pBufferInfo = &tree;
-	/* (the gels the light pass projects: lt/e1.frag's gels) */
+	/* (the gels the lights project: lt/lt2_lights.glsl's lt2_gel_cubes) */
 	for (slot = 0; slot < XGPU_VULKAN_RT_GELS; slot++)
 	{
 		uint32_t texture = rt.gels[slot];
@@ -4114,37 +3865,13 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 			rt.cube_views[texture] : cube_stand_in;
 		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
-	writes[3] = writes[0];
-	writes[3].dstBinding = 4;
-	writes[3].descriptorCount = XGPU_VULKAN_RT_GELS;
-	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[3].pBufferInfo = NULL;
-	writes[3].pImageInfo = gels;
-	/* (the skinning's output, else the table: the light tree's skinned
-	emitters' corners, lt/light_tree.glsl's skin_out) */
-	memset(&outs, 0, sizeof(outs));
-	outs.buffer = rt.outs.buffer ? rt.outs.buffer : rt.hit_buffer.buffer;
-	outs.range = VK_WHOLE_SIZE;
-	writes[4] = writes[0];
-	writes[4].dstBinding = 5;
-	writes[4].pBufferInfo = &outs;
-	/* (the radiance cache's open-air clipmap, else the table: a binding no
-	draw then reads or writes, lt/indirect_cache.glsl's cache_air) */
-	memset(&air, 0, sizeof(air));
-	air.buffer = rt.cache_air.buffer ? rt.cache_air.buffer : rt.hit_buffer.buffer;
-	air.range = VK_WHOLE_SIZE;
-	writes[5] = writes[0];
-	writes[5].dstBinding = 6;
-	writes[5].pBufferInfo = &air;
-	/* (the light store's texels, else the table: a binding no draw then
-	reads (its header in the table says there is no store), lt/store.glsl) */
-	memset(&store, 0, sizeof(store));
-	store.buffer = rt.store.buffer ? rt.store.buffer : rt.hit_buffer.buffer;
-	store.range = VK_WHOLE_SIZE;
-	writes[6] = writes[0];
-	writes[6].dstBinding = 7;
-	writes[6].pBufferInfo = &store;
-	count = 7;
+	writes[1] = writes[0];
+	writes[1].dstBinding = 4;
+	writes[1].descriptorCount = XGPU_VULKAN_RT_GELS;
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[1].pBufferInfo = NULL;
+	writes[1].pImageInfo = gels;
+	count = 2;
 	/* (the textures' array: only the slots whose view changed since this
 	set was last written, each run of them one write; a set never written
 	(version 0), or written before every slot changed, all of them. The
@@ -4157,12 +3884,12 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 		images[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		if (since && since >= rt.textures_all_version && since >= rt.texture_versions[slot])
 			continue;
-		if (count > 7 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
+		if (count > 2 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
 		{
 			writes[count - 1].descriptorCount++;
 			continue;
 		}
-		writes[count] = writes[3];
+		writes[count] = writes[1];
 		writes[count].dstBinding = 1;
 		writes[count].dstArrayElement = slot;
 		writes[count].descriptorCount = 1;
@@ -4179,7 +3906,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[8];
+	VkDescriptorSetLayoutBinding bindings[3];
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool;
@@ -4200,29 +3927,13 @@ static int rt_hit_sets_make(void)
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	bindings[1].descriptorCount = RT_TEXTURE_SLOTS;
 	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
-	/* (the radiance cache: lt/indirect_cache.glsl's) */
-	bindings[2] = bindings[0];
-	bindings[2].binding = 2;
-	/* (the light tree: lt/light_tree.glsl's) */
-	bindings[3] = bindings[0];
-	bindings[3].binding = 3;
-	/* (the gels: lt/e1.frag's) */
-	bindings[4] = bindings[1];
-	bindings[4].binding = 4;
-	bindings[4].descriptorCount = XGPU_VULKAN_RT_GELS;
-	/* (the skinning's output: lt/light_tree.glsl's skin_out) */
-	bindings[5] = bindings[0];
-	bindings[5].binding = 5;
-	/* (the radiance cache's open-air clipmap: lt/indirect_cache.glsl's
-	cache_air) */
-	bindings[6] = bindings[0];
-	bindings[6].binding = 6;
-	/* (the light store's texels: lt/store.glsl's store) */
-	bindings[7] = bindings[0];
-	bindings[7].binding = 7;
+	/* (the gels: lt/lt2_lights.glsl's) */
+	bindings[2] = bindings[1];
+	bindings[2].binding = 4;
+	bindings[2].descriptorCount = XGPU_VULKAN_RT_GELS;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 8;
+	layout.bindingCount = 3;
 	layout.pBindings = bindings;
 	if (rt.create_layout(rt.device, &layout, NULL, &rt.hit_layout) != VK_SUCCESS)
 	{
@@ -4230,7 +3941,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = 6 * RT_HIT_SETS;
+	sizes[0].descriptorCount = RT_HIT_SETS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[1].descriptorCount = RT_HIT_SETS * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
@@ -4966,7 +4677,7 @@ static void rt_skin(VkCommandBuffer commands)
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	/* (and before the light pass's draws read them: the light tree's
-	skinned emitters, lt/light_tree.glsl's skin_out) */
+	skinned emitters, the old light tree's skin_out) */
 	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
 		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
 	rt.build(commands, jobs, infos, range_pointers);
@@ -5344,7 +5055,7 @@ static void rt_meshes_compact(VkCommandBuffer commands)
 /* ---------- opacity micromaps (VK_EXT_opacity_micromap)
 
 An indexed mesh's alpha-tested triangles (its geometry 1) are candidates:
-the pass reads each one's alpha map where a ray meets it (lt/e1.frag's
+the pass reads each one's alpha map where a ray meets it (the old light pass's
 candidate_taken). Where the device has opacity micromaps, once the maps of
 a mesh's alpha-tested triangles are found, each triangle is cut into
 micro-triangles (4^level, a micro-triangle about a texel of the map's
@@ -6513,7 +6224,7 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	leave a pixel's own object out exactly without its candidates: where
 	the hit a ray commits is one of the objects it leaves out, it is walked
 	again in this scene with every triangle a candidate
-	(gl_RayFlagsNoOpaqueEXT: lt/e1.frag's visible_through, lt/indirect.glsl's
+	(gl_RayFlagsNoOpaqueEXT: the old light pass's visible_through, the old light pass's
 	trace, lt2_common.glsl's LT2_SKIP_WALK; xgpu_spirv.c's
 	lt_forward_visible): one scene, no twin of it. The other passes'
 	queries (the ray-traced shadows, occlusion, bounce: none of them drawn
@@ -7596,10 +7307,6 @@ void xgpu_vulkan_rt_destroy(void)
 		xgpu_vulkan_image_destroy(rt.stand_in);
 	if (rt.cube_stand_in)
 		xgpu_vulkan_image_destroy(rt.cube_stand_in);
-	rt_buffer_free(&rt.radiance_cache);
-	rt_buffer_free(&rt.cache_air);
-	rt_buffer_free(&rt.store);
-	rt_buffer_free(&rt.light_tree);
 	if (rt.hit_pool)
 		rt.destroy_pool(rt.device, rt.hit_pool, NULL);
 	if (rt.hit_layout)

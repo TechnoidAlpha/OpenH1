@@ -22,7 +22,7 @@ and the folder each shader module is written into as it is made, as
 <name>.spv (NULL or empty: none; the string is kept) */
 void xgpu_vulkan_stream_debug(int statistics, const char *shader_folder);
 /* (the replay, port/linux/vulkan/tools/halo_replay.c: its checks
-deterministic) with HALO_LT_E1, a world pipeline or a twin not made yet made
+deterministic) with the ray-traced lighting, a world pipeline or a twin not made yet made
 and waited for as it is drawn, not its stand-in drawn (the game never waits) */
 void xgpu_vulkan_stream_wait_world(int wait);
 

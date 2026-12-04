@@ -15,7 +15,7 @@
 // combiners compute it; the outputs linear (each product's ^2.2: the gamma framebuffer's products are the linear
 // light's products), what the denoisers' guides hold (xgpu_vulkan_lt.h).
 //
-// The includer defines HIT_TEXTURES, table (the hit table's words) and hit_textures, as lt/e1.frag does.
+// The includer defines HIT_TEXTURES, table (the hit table's words) and hit_textures, as the old light pass does.
 
 #define HIT_EVALS (4096u * 4u + 4096u * 16u)
 // (xgpu_stream.h's XGPU_WORLD_RT_EVAL_*)
@@ -49,7 +49,7 @@ struct Material
     vec3 normal;
     // the linear roughness of its specular lobe (GGX alpha = roughness^2), its bump map's spread within the footprint
     // in (material_roughness): the one value the guides carry (Ray Reconstruction's, our denoiser's) and the
-    // reflections' lobe takes (lt/indirect.glsl)
+    // reflections' lobe takes (the old light pass)
     float roughness;
 };
 
@@ -503,7 +503,7 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
 
 #ifndef MATERIAL_NO_HITS
 // a ray query's committed hit, read out of it (hit_committed): what its triangle's surface is found from. Plain values,
-// so that a hit can be carried where the query cannot (lt/indirect.glsl's trace: past the reorder of a ray-tracing
+// so that a hit can be carried where the query cannot (the old light pass's trace: past the reorder of a ray-tracing
 // pipeline's threads, which carries a thread's values, not its ray queries)
 struct Committed
 {
@@ -616,7 +616,7 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
     return material_environment(material, st, duv[0], duv[1], tbn, view_axis, frame_at);
 }
 
-// ---------- the secondary rays' hits (lt/indirect.glsl's trace: the bounce, reflections, radiance cache, light grid)
+// ---------- the secondary rays' hits (the old light pass's trace: the bounce, reflections, radiance cache, light grid)
 //
 // Their footprint is their ray cone's (Akenine-Moller et al., "Texture Level of Detail Strategies for Real-Time Ray
 // Tracing", 2019, and "Improved Shader and Texture Level of Detail Using Ray Cones", 2021): the cone's width at the
@@ -650,7 +650,7 @@ Material material_hit_cone(Committed c, vec3 d, float wide, vec3 view_axis, uint
     mat3 tbn;
     if (!hit_surface(c, material, st, uv, position, tbn))
         return m;
-    // (lt/e1.frag's cone_footprint, as its alpha test reads the same hit)
+    // (the old light pass's cone_footprint, as its alpha test reads the same hit)
     vec2 dx, dy;
     cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
     return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
