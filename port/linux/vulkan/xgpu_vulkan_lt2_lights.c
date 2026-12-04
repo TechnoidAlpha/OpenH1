@@ -44,7 +44,7 @@ cells past the cap and the longest list.
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_lights_grid.h"
 #include "xgpu_vulkan_lt_lights.h"
-#include "xgpu_vulkan_lt_indirect.h"
+#include "xgpu_vulkan_lt.h"
 #include "host.h"
 #include "xgpu.h"
 

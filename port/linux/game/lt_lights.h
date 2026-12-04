@@ -153,21 +153,21 @@ typedef char lt_light_size_assert[sizeof(struct xgpu_stream_lt_light) == 144 ? 1
 enhanced lights, after lights_preprocess_scene): its lights as drawn
 (count of them, the first game_count the rasterizer's, then its copies and
 its own), each one's key, object, owner and whether it is baked. Builds the
-list when it is wanted (HALO_LT_LIGHTS, or the light-transport pass on:
-HALO_LT_E1), sends it, and dumps it (HALO_LT_LIGHTS_DUMP) */
+list when it is wanted (HALO_LT_LIGHTS, or the ray-traced lighting on:
+lt_lights_pass_on), sends it, and dumps it (HALO_LT_LIGHTS_DUMP) */
 struct halo_dynamic_light;
 void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
 	unsigned long const *owners, unsigned char const *baked, long game_count, long count);
 
 /* whether the light-transport pass draws an object's sun shadow, so that
 the game's own (render_objects.c's projected shadow) is not drawn too: the
-pass on with its suns (HALO_LT_E1, HALO_LT_SUN not 0), the object not
+pass on with its suns (the ray-traced lighting, HALO_LT_SUN not 0), the object not
 scenery, its middle in the sky's sun (no structure toward it). Render-only:
 a collision test, nothing changed */
 boolean lt_lights_sun_shadow(long object_index);
 
-/* whether the list is sent (HALO_LT_LIGHTS, or the light-transport pass on:
-HALO_LT_E1): the frame before's registers are then kept for the pre-pass's
+/* whether the list is sent (HALO_LT_LIGHTS, or the ray-traced lighting on:
+lt_lights_pass_on): the frame before's registers are then kept for the pre-pass's
 twins' motion too (motion_vectors.c) */
 boolean lt_lights_sent(void);
 
@@ -195,7 +195,7 @@ void lt_lights_particles_new_map(void);
 
 /* whether the ray-traced lighting (the light-transport pass) is on:
 display.ray_traced_lighting where the GPU has ray queries and the dynamic
-lights are enhanced; HALO_LT_E1, where given, overrides it (debug). Off,
+lights are enhanced. Off,
 nothing of the pass or of the light model it brings runs: the dynamic
 lights, the flashlight and the surfaces are master's */
 int lt_lights_pass_on(void);

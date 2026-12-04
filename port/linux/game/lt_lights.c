@@ -51,7 +51,7 @@ truth export's lights.json, so the two agree at a tick):
   lt_light_colour.h), flagged LIGHTMAP_DIRECT.
 
 HALO_LT_LIGHTS: 1 builds and sends the list each frame, 0 never; unset, it
-is sent with the light-transport pass on (HALO_LT_E1 not off).
+is sent with the ray-traced lighting on (lt_lights_pass_on).
 HALO_LT_LIGHTS_DUMP=<folder> also writes each frame's list as one JSON line
 of <folder>/lt_lights.jsonl (its frame, tick, window and records), to check
 against the truth export's lights.json at the same tick.
@@ -308,12 +308,6 @@ static int lt_switch(char const *name)
 
 int lt_lights_pass_chosen(int lighting, int enhanced)
 {
-	static int pass = -2;
-
-	if (pass == -2)
-		pass = lt_switch("HALO_LT_E1");
-	if (pass >= 0)
-		return pass;
 	return lighting && halo_world_ao_ray_queries() && halo_dynamic_lights_enhanced_chosen(enhanced);
 }
 
@@ -1591,7 +1585,7 @@ boolean lt_lights_sun_shadow(long object_index)
 	if (lt_lights_real_sky())
 		return object_try_and_get(object_index) != NULL;
 	/* (only an object the ray-traced scene holds with a shape of its own,
-	which the pass's sun rays meet at any height (lt/e1.frag's sun_share):
+	which the pass's sun rays meet at any height (the old light pass's sun_share):
 	not scenery baked as the structure is, not an item's box, not what the
 	scene leaves out (a held weapon, a projectile); the others keep the
 	game's shadow) */

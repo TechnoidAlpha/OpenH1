@@ -5,7 +5,7 @@
 // rasterizer_widget_port_occlusion_rays), traced with lt2's walk. A work group's row a test, a thread a ray: from the eye
 // to its pixel's point (corner + across x i + down x j, i and j the ray's column and row of the test's rectangle),
 // counted (one added to the visibility counts' word) where nothing of the scene stops it before the point. The old
-// pass's TREE_RAYS (lt/light_tree.glsl's tree_rays) as lt2 traces a shadow ray (lt2_direct.glsl's lt2_through, its two
+// pass's TREE_RAYS (its light tree's tree_rays) as lt2 traces a shadow ray (lt2_direct.glsl's lt2_through, its two
 // walks): an opaque surface, or an alpha-tested one where its alpha passes, hides the point; a transparent one (the
 // level's glass, water) does not, as classic's depth test saw through what writes no depth; the eye's own body and the
 // first-person weapon are left out, as the old pass's MASK_AO.
@@ -30,7 +30,7 @@ layout(local_size_x = 64) in;
 #define LT2_VISIBILITY_TESTS lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 1].words
 // (the visibility counts: the draw set's, xgpu_vulkan_visibility_counter_take's words)
 #define LT2_VISIBILITY_COUNTS lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
-// (lt/e1.frag's MASK_AO: the structure, the objects, the shadowless ones; not the eye's own body, nor the weapon)
+// (the old pass's MASK_AO: the structure, the objects, the shadowless ones; not the eye's own body, nor the weapon)
 #define LT2_MASK_VISIBILITY 0x13u
 
 vec4 lt2_visibility_word4(uint at)

@@ -12,9 +12,9 @@ functions (tools/windows_build.py), as build/windows/halo_replay.exe.
 
 The pipeline cache is <file>.vkpipelines (HALO_VULKAN_PIPELINE_CACHE names
 another file, or none: empty); HALO_VULKAN_VALIDATION=1 turns on the
-validation layers. HALO_LT_SHADER_DIR (debug) reads the light-transport
-pass's kernels from that folder's SPIR-V (tools/rt2_scorecard.py shader),
-again at each "reload" request.
+validation layers. HALO_LT_SHADER_DIR (debug) reads the ray-traced
+lighting's kernels from that folder's SPIR-V (tools/vulkan_lt_shaders.py
+--spv), again at each "reload" request.
 */
 
 #include "host.h"
@@ -23,7 +23,6 @@ again at each "reload" request.
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_dlss.h"
-#include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt_lights.h"
@@ -68,17 +67,14 @@ static int vulkan_initialize(int window, int width, int height)
 	options.statistics = 1;
 	if (!xgpu_vulkan_initialize(&options))
 		return 0;
-	/* (the workbench's checkpoints: the light store made with its kept half) */
-	xgpu_vulkan_rt_store_checkpoints(1);
 	xgpu_vulkan_window_resized((uint32_t)width, (uint32_t)height);
 	backend = *xgpu_vulkan_stream_backend();
 	/* (a world pipeline waited for, not its stand-in drawn: the frames
 	played from the start have no map preparation's pipelines) */
 	xgpu_vulkan_stream_wait_world(1);
-	/* (and every pipeline a draw is skipped without, the light pass's: its
-	first frames drew less while their compilers ran, so a fresh start and a
-	play after a reload, its pipelines made, drew different frames: the
-	unified light's grid a frame's parity apart, tools/rt2_reload_check.py) */
+	/* (and every pipeline a draw is skipped without: the first frames drew
+	less while their compilers ran, so a fresh start and a play after a
+	reload, its pipelines made, drew different frames) */
 	xgpu_vulkan_pipelines_waited(1);
 	host_render_stream_set_backend(&backend);
 	host_render_record_set_shooter(xgpu_vulkan_stream_shot);
@@ -145,109 +141,35 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 	xgpu_vulkan_calls_watch(ticks, counts, ticks ? host_render_replay_ticks : NULL);
 }
 
-/* ---------- debug: the light pass's views (the service's rt_view) */
+/* ---------- debug: lt2's views (the service's rt_view) */
 
-/* lt/denoise_temporal.frag's PROBE fields, its four windows' in turn */
-static const char *const vulkan_denoise_view_names[16] = {
-	"found", "cut", "kept", "count", "z_factor", "bounce_hold", "footprint", "flags",
-	"grad_before", "grad_now", "lit_before", "lit_now", "relit", "cap", "z_score", "mean_luminance" };
-
-static float vulkan_half(uint16_t half)
-{
-	uint32_t sign = (uint32_t)(half >> 15) << 31, exponent = (half >> 10) & 31, mantissa = half & 1023, bits;
-	float value;
-
-	if (!exponent)
-	{
-		value = (float)mantissa * (1.0f / 16777216.0f);
-		return sign ? -value : value;
-	}
-	bits = sign | (exponent == 31 ? 0x7f800000u | (mantissa << 13) : ((exponent + 112) << 23) | (mantissa << 13));
-	memcpy(&value, &bits, sizeof(value));
-	return value;
-}
-
-/* the "sample" and "light" views' fields */
+/* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
-/* "guide_<name>[.a]": a guide of the light pass's (xgpu_vulkan_lt.h), shown by HALO_LT_GUIDE_VIEW, its raw texels */
+/* "lt2", "lt2_reflect" and "lt2_mask": nothing to turn on, a setting no code reads */
 static const char *vulkan_view_setting(const char *name)
 {
-	static char guide[96];
-
-	if (name && !strncmp(name, "guide_", 6) && name[6] && strlen(name) < sizeof(guide) - 20)
-	{
-		snprintf(guide, sizeof(guide), "HALO_LT_GUIDE_VIEW=%s", name + 6);
-		return guide;
-	}
-	/* (lt2's, HALO_LT2=1: nothing to turn on, a setting no code reads) */
-	if (name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_mask")))
-		return "HALO_LT2_VIEWS=1";
-	return name && (!strcmp(name, "denoise") || !strcmp(name, "sample") || !strcmp(name, "light")) ?
-		"HALO_LT_DENOISE_PROBE=1" : NULL;
+	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_reflect") || !strcmp(name, "lt2_mask")) ?
+		"HALO_LT2_VIEWS=1" : NULL;
 }
 
-/* "denoise": the denoiser's temporal stage (lt/denoise_temporal.frag's PROBE fields); "sample": the diffuse sample
-it took (rgb, a the bounce's count); "light": the denoised diffuse irradiance (rgb, a its deviation); with HALO_LT2=1,
-"lt2": lt2's diffuse light (rgb, E / pi) and "lt2_mask": r the vis's kind, g the suns' visibility, b the bake held
-(xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_view_read; tools/lt2_reference.py) */
+/* "lt2": lt2's diffuse light (rgb, E / pi), "lt2_reflect" its reflections' radiance, and "lt2_mask": r the vis's kind,
+g the suns' visibility, b the bake held (xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_view_read; tools/lt2_reference.py; with
+HALO_LT2_REFERENCE, the reference's in lt2's place) */
 static int vulkan_view_read(const char *name, struct host_render_replay_view *view)
 {
-	int which = !vulkan_view_setting(name) ? -1 : !strcmp(name, "sample") ? 1 : !strcmp(name, "light") ? 2 : 0;
-	/* (the sample: the probe's fifth window) */
-	uint32_t width, height, x, y, field, fields = which ? 4 : 16, windows = which == 2 ? 1 : 5;
-	uint32_t from = which == 1 ? 16 : 0;
-	uint16_t *halves;
+	uint32_t width, height;
 
 	memset(view, 0, sizeof(*view));
-	if (name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_mask")))
-	{
-		if (!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask"), &view->values, &width, &height))
-			return 0;
-		view->width = width;
-		view->height = height;
-		view->fields = 4;
-		view->names = vulkan_light_view_names;
-		return 1;
-	}
-	/* (a guide: its texels as the pass drew them, r g b a) */
-	if (name && !strncmp(name, "guide_", 6))
-	{
-		if (!xgpu_vulkan_lt_guide_view_read(&view->values, &width, &height))
-			return 0;
-		view->width = width;
-		view->height = height;
-		view->fields = 4;
-		view->names = vulkan_light_view_names;
-		return 1;
-	}
-	if (which < 0 || !xgpu_vulkan_denoise_probe_read(which, &halves, &width, &height))
+	if (!vulkan_view_setting(name) ||
+		!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask") ? 1 : !strcmp(name, "lt2_reflect") ? 2 : 0, &view->values,
+			&width, &height))
 		return 0;
-	view->values = malloc((size_t)width * height * fields * sizeof(float));
-	if (!view->values)
-	{
-		free(halves);
-		return 0;
-	}
-	for (y = 0; y < height; y++)
-		for (x = 0; x < width; x++)
-			for (field = 0; field < fields; field++)
-				view->values[((size_t)y * width + x) * fields + field] =
-					vulkan_half(halves[(((size_t)y * windows * width) + ((from + field) / 4) * width + x) * 4 +
-						(from + field) % 4]);
-	free(halves);
 	view->width = width;
 	view->height = height;
-	view->fields = fields;
-	view->names = which ? vulkan_light_view_names : vulkan_denoise_view_names;
+	view->fields = 4;
+	view->names = vulkan_light_view_names;
 	return 1;
-}
-
-static int vulkan_lt_checkpoint(int what)
-{
-	if (what)
-		xgpu_vulkan_lt_checkpoint_ask(what);
-	return (xgpu_vulkan_lt_checkpoint_pending() ? 2 : 0) | (xgpu_vulkan_lt_checkpoint_valid() ? 1 : 0);
 }
 
 static const struct host_render_replay_platform vulkan_platform =
@@ -268,15 +190,12 @@ static const struct host_render_replay_platform vulkan_platform =
 	.call_kinds = XGPU_VULKAN_CALL_KINDS,
 	.call_kind_names = xgpu_vulkan_call_kind_names,
 	.calls_watch = vulkan_calls_watch,
-	/* (debug: the light-transport pass's kernels from HALO_LT_SHADER_DIR's
+	/* (debug: the ray-traced lighting's kernels from HALO_LT_SHADER_DIR's
 	SPIR-V, read again on "reload") */
 	.shaders_reload = xgpu_vulkan_lt_shaders_reload,
-	/* (debug: the light pass's views, rt_view) */
+	/* (debug: lt2's views, rt_view) */
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,
-	.lt_checkpoint = vulkan_lt_checkpoint,
-	.lt_work = xgpu_vulkan_lt_work,
-	.denoiser = xgpu_vulkan_dlss_lt_denoiser,
 	/* (debug: the light list built again by the light-list unit) */
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
 	/* (an image or buffer the device had no memory for: the replay fails) */

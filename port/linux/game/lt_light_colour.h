@@ -28,7 +28,7 @@ irradiance facing it, colour x power; the sky's outdoor ambient the
 irradiance under the whole open dome; a light tag's intensity, the
 irradiance at a unit's distance on its axis). The pass and the lightmap
 carry radiance: the light a white diffuse surface shows is its irradiance
-over pi (lt/e1.frag's emitter_light: radiance x cos x cos' / d^2 / pi), and
+over pi (the old light pass's emitter_light: radiance x cos x cos' / d^2 / pi), and
 an emitter's radiance its exitance over pi. So every tool power is taken
 to the pass's units by 1 / pi; nothing is fitted. Checked, not refitted,
 against b30's bake (the truth renderer, ~/dev/rt2-calibration.json's
@@ -42,7 +42,7 @@ curve carries it)
 A glowing surface with no radiosity data (an object's self-illumination,
 an additive part) emits what it shows: its drawn colour is its radiance,
 by 1, the same whether a light sample reaches it (world_rt.c's lamps) or a
-ray hits it (lt/indirect.glsl's hit.glow).
+ray hits it (the old light pass's hit.glow).
 
 Plain C (gnu89), no game headers: lt_lights_build.c's light-list unit
 includes it too (with its powf, the game's own).

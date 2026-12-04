@@ -19,30 +19,11 @@ changed and its frames drawn again by the replay in seconds, with numbers, witho
         picture (lossless PNG) in --out. --watch: again on each saved change of the GLSL or of --settings (VAR=value
         lines: the light pass's HALO_LT_* settings), until Ctrl-C. --repeat 2: unchanged code twice, compared
 
-    python3 tools/rt2_bench.py view cut_share,history,disocclusion --moment a50_shields --build local/my-branch
-        [--region x,y,w,h] [--hold 60 | --count 30] [--warm N] [--set ...]
-        the shortcuts' internals at the moment's frame (the replay's rt_view): the denoiser's temporal stage drawn
-        again from the same inputs (lt/denoise_temporal.frag's PROBE, HALO_LT_DENOISE_PROBE=1), what it decided at
-        each pixel. Pictures (grey = value / --scale, or the 99th percentile; dark purple: not drawn or no value)
-        of any of: found (the history's count found where it is the same surface), cut (the gradients' share cut,
-        changed()), kept (the count after both cuts), count (the count used this frame: the history length),
-        cut_share (1 - kept / found: the history cut), disocclusion, z_factor / z_score (the sample's own cut),
-        bounce_hold, footprint, grad_before / grad_now / grad_change (the stochastic gradient's inputs about the
-        pixel), lit_before / lit_now / lit_change (the deterministic half's), relit, cap, mean_luminance; and each
-        --region's means and the shares of its pixels found, disoccluded, cut by the gradients, by the sample, held
-        by the bounce, moving, relit. guide_<name> (any of the light pass's guides, xgpu_vulkan_lt.h's: direct_diffuse,
-        diffuse_albedo, specular_albedo, emission, ...): that guide's raw texels, a picture per channel
-        (view_guide_<name>_<r|g|b|a>.png), instead of the denoiser's internals
-
-    python3 tools/rt2_bench.py reference|terms|triage --moment a50_shields --build local/my-branch --region x,y,w,h
-        [--classic NAME] [--plays 2000] [--term-plays 600]
-        reference: the same kernels on the held frame with the real-time shortcuts off (REFERENCE_ENV: no ReSTIR
-        reuse, the bounce traced without the radiance cache; the denoiser bypassed, its input sample accumulated),
-        converged when the mean's error from 8 batches is under 1%, against the real-time frame: error = bias (the
-        held real-time mean less the reference) + motion (as recorded less held), and the held noise. terms: the
-        reference's light by source (TERMS: each with the others masked, less all masked) and the bounce. triage:
-        both, the denoiser's history cut, and the reference against the classic look (a record --setting-off
-        recording): estimator problem or data/look problem, per region
+    python3 tools/rt2_bench.py reference --moment a50_shields --build local/my-branch --region x,y,w,h [--plays 2000]
+        lt2's ground truth on the held frame (REFERENCE_ENV: lt/lt2_reference.comp's path-traced sample a play,
+        every light by its own ray, every bounce, no bake; accumulated), converged when the mean's error from 8
+        batches is under 1%, against the real-time frame: error = bias (the held real-time mean less it) + motion (as
+        recorded less held), and the held noise. (The old light pass's view, terms and triage went with it.)
 
 What is drawn is the game's frame sequence as recorded: the camera, the objects and the lights moving as they did,
 the light pass's histories (the denoiser's, the radiance cache's, the reservoirs') made by the same frames as in the
@@ -541,11 +522,10 @@ def denoiser_said(host, folders):
 # triage); a replay of the job's own only on bosgame (no replay kept there) or for a classic recording
 
 def kept_wanted(host, request):
-    """a job's frames from the kept replay's checkpoint: a Linux rig, an exact play asked (warm -1 or none), and a
-    frame far enough in for the checkpoint"""
-    warm = request.get("warm")
-    return (not rt2_clips.windows(host) and (warm is None or warm < 0) and
-            request["n"] - CHECKPOINT_FRAMES - 1 >= 0)
+    """a job's frames from the kept replay's checkpoint: never now. The replay's rt_checkpoint kept the old light
+    pass's state (its histories, its denoiser's); the ray-traced lighting is lt2, whose state (its bake, its
+    exposure) the replay keeps none of, so every job plays its frames from the recording's start"""
+    return False
 
 
 def kept_request(request):
@@ -718,12 +698,6 @@ def verify(args):
         same, lines = compare(args.host, replay, f"{folder}/{VERIFY}/warm{warm}", f"{folder}/{VERIFY}/exact1")
         say(f"rt2_bench: warm {warm} ({seconds:.1f} s): {lines[0] if lines else '?'}; mean "
             f"{reply['stats']['mean']:.6f}")
-    # 4. checkpoints: restore plus k frames, unchanged code, against the exact frame (bit for bit)
-    if args.checkpoint > 0:
-        ok &= checkpoint_check(args, folder, replay, last)
-    # 5. a change's reach from a checkpoint: the change's exact frames against a try's, by the frames since it
-    if args.change:
-        checkpoint_reach(args, folder, replay, last)
     # 6. the light-list unit (--unit): every list it built the recorded one, and a second play from the start in the
     # same replay too (none of the first play's inputs reaching the second's lists)
     if args.unit:
@@ -750,78 +724,6 @@ def frames_named(host, folder):
             moves.append(f"mv {name} frame_{int(match.group(1)) + int(match.group(2)) - 1:05d}.png")
     if moves:
         ssh(host, f"cd ~/{folder} && " + " && ".join(moves))
-
-
-def checkpoint_check(args, folder, replay, last):
-    """the moment's frame from a checkpoint args.checkpoint frames before it, unchanged code, in the replay that
-    kept it, after a play of the whole: the same picture as the exact one, bit for bit"""
-    k = args.checkpoint
-    out = f"{folder}/{VERIFY}/checkpoint"
-    ssh(args.host, f"mkdir -p ~/{out}")
-    service = open_service(args.host, args.build, folder)
-    try:
-        if "rt_checkpoint" not in service.ask({"cmd": "info"}).get("capabilities", []):
-            say("rt2_bench: CHECKPOINT: this replay has none")
-            return False
-        started = time.monotonic()
-        service.ask({"cmd": "rt_checkpoint", "n": last - k - 1})
-        kept = time.monotonic() - started
-        seconds = []
-        for _ in range(2):
-            started = time.monotonic()
-            service.ask({"cmd": "rt_frames", "n": last, "count": 1, "last": 1, "checkpoint": True,
-                         "dir": f"{service_home(args.host)}/{out}"})
-            seconds.append(time.monotonic() - started)
-    finally:
-        service.close()
-    frames_named(args.host, out)
-    same, lines = compare(args.host, replay, out, f"{folder}/{VERIFY}/exact1")
-    say(f"rt2_bench: CHECKPOINT (frame {last} from a checkpoint {k} frames before, unchanged code, against the "
-        f"exact frame): {lines[-1] if lines else '?'}; kept in {kept:.1f} s, tries "
-        f"{', '.join(f'{x:.1f}' for x in seconds)} s")
-    return same
-
-
-def checkpoint_reach(args, folder, replay, last):
-    """how far a try from a checkpoint strays with a change (args.change: VAR=value settings, the stand-in for an
-    edit): the change's exact frames (a fresh replay, every frame whole) against a try's from a checkpoint kept with
-    the build's code --span frames before, frame by frame: the error by the frames since the checkpoint"""
-    span = args.span
-    first = last - span + 1
-    change = " ".join(args.change)
-    out = f"{folder}/{VERIFY}/reach"
-    ssh(args.host, f"rm -rf ~/{out} && mkdir -p ~/{out}/exact ~/{out}/try")
-    home = service_home(args.host)
-    every = max(1, span // 24)
-    started = time.monotonic()
-    draw_once(args.host, args.build, folder, {"cmd": "rt_frames", "n": first, "count": span, "warm": -1,
-                                               "last": 1, "every": every}, env=args.change, out=f"{out}/exact")
-    exact_seconds = time.monotonic() - started
-    service = open_service(args.host, args.build, folder)
-    try:
-        service.ask({"cmd": "rt_checkpoint", "n": first - 1})
-        service.ask({"cmd": "rt_reload", "env": change})
-        started = time.monotonic()
-        service.ask({"cmd": "rt_frames", "n": first, "count": span, "last": 1, "every": every, "checkpoint": True,
-                     "dir": f"{home}/{out}/try"})
-        try_seconds = time.monotonic() - started
-    finally:
-        service.close()
-    for side in ("exact", "try"):
-        frames_named(args.host, f"{out}/{side}")
-    _, lines = compare(args.host, replay, f"{out}/try", f"{out}/exact")
-    # (the change's own effect: its exact frame against the build's, so that a change that does nothing shows)
-    ssh(args.host, f"mkdir -p ~/{out}/own && cp ~/{out}/exact/frame_{last:05d}.png ~/{out}/own/")
-    _, own = compare(args.host, replay, f"{out}/own", f"{folder}/{VERIFY}/exact1")
-    say(f"rt2_bench: REACH of {change} from a checkpoint (the build's code before it): the try against the "
-        f"change's exact frames (exact {exact_seconds:.1f} s, the try's {span} frames {try_seconds:.1f} s); the "
-        f"change itself at frame {last}: {own[0] if own else '?'}")
-    for line in lines:
-        match = re.match(r"frame_(\d+)\.png: \w+ \((\d+) of (\d+) pixels differ, by at most (\d+)\)", line)
-        if match:
-            n, differ, pixels, most = (int(g) for g in match.groups())
-            say(f"    k {n - first + 1:4d} (frame {n}): {100.0 * differ / pixels:6.2f}% of pixels differ, "
-                f"at most {most}")
 
 
 _homes = {}
@@ -1237,90 +1139,6 @@ def run(args):
         scratch.cleanup()
 
 
-# ---------- view: the shortcuts' internals
-
-VIEW_SHARES = ("found", "disoccluded", "gradient_cut", "sample_cut", "bounce_hold", "moving", "relit")
-VIEW_MEANS = ("count", "found", "cut_share", "cut", "z_factor", "grad_before", "grad_now", "grad_change", "lit_before",
-              "lit_now", "lit_change", "relit")
-
-
-def view_lines(box, label):
-    mean, share = box["mean"], box["share"]
-
-    def number(value):
-        return "-" if value is None else f"{value:.4g}"
-
-    return [f"{label}: {box['drawn']} of {box['pixels']} px drawn",
-            "    share: " + ", ".join(f"{k} {share[k] * 100:.1f}%" for k in VIEW_SHARES),
-            "    mean:  " + ", ".join(f"{k} {number(mean.get(k))}" for k in VIEW_MEANS)]
-
-
-def view_guides(args, guides, folder, frame, out):
-    """view guide_<name>,...: each guide's raw texels at the frame (the replay's rt_view of that guide, its
-    HALO_LT_GUIDE_VIEW), a picture of each channel"""
-    env = [f"{k}={v}" for k, v in settings_from(args.settings, args.set).items()]
-    started = time.monotonic()
-    for guide in guides:
-        request = {"cmd": "rt_view", "view": guide, "show": "r,g,b,a", "n": frame, "warm": args.warm, "last": 1,
-                   "inline": True, "compress": True, "scale": args.scale}
-        request.update({"hold": args.hold} if args.hold else {"count": args.count or 1})
-        reply, _ = job_reply(args.host, args.build, folder, env, request)
-        (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
-        for picture in reply["view"]["pictures"]:
-            path = out / f"view_{guide}_{picture['show']}.png"
-            path.write_bytes(base64.b64decode(picture["png_base64"]))
-            say(f"    {guide} {picture['show']}: {path} (white = {picture['scale']:.4g})")
-    say(f"rt2_bench: the guides at frame {frame} in {time.monotonic() - started:.1f} s ("
-        f"{denoiser_said(args.host, [folder])}); the frame itself: {out / 'view_frame.png'}")
-    return 0
-
-
-def view(args):
-    folder = f"{REMOTE}/{name_of(args)}"
-    meta = meta_of(args.host, folder)
-    frame = args.frame if args.frame is not None else meta["frame"]
-    if args.count and not args.hold and args.frame is None:
-        frame = max(0, meta["frame"] - args.count + 1)
-    out = Path(args.out).expanduser()
-    out_size(out, meta.get("size", "?"), folder)
-    regions = regions_scaled([float(v) for r in args.region for v in r.split(",")], meta)
-    shows = args.show or "cut_share,history,disocclusion,cut"
-    guides = [s for s in shows.split(",") if s.startswith("guide_")]
-    if guides:
-        if len(guides) != len(shows.split(",")):
-            raise SystemExit("rt2_bench: view: guide_<name> views alone, or the denoiser's alone")
-        return view_guides(args, guides, folder, frame, out)
-    request = {"cmd": "rt_view", "view": "denoise", "show": shows, "n": frame, "warm": args.warm, "last": 1,
-               "inline": True, "compress": True, "scale": args.scale}
-    request.update({"hold": args.hold} if args.hold else {"count": args.count})
-    if regions:
-        request["regions"] = regions
-    env = [f"{k}={v}" for k, v in settings_from(args.settings, args.set).items()] + ["HALO_LT_DENOISE_PROBE=1"]
-    started = time.monotonic()
-    reply, kept = job_reply(args.host, args.build, folder, env, request)
-    seconds = time.monotonic() - started
-    last = reply["pictures"][-1]["frame"]
-    (out / "view_frame.png").write_bytes(base64.b64decode(reply["pictures"][-1]["png_base64"]))
-    how = (f"from the kept replay's checkpoint ({CHECKPOINT_FRAMES}+ frames before, played whole)" if kept else
-           "exact" if (args.warm is None or args.warm < 0) and reply.get("exact") else f"warm {args.warm}")
-    say(f"rt2_bench: the denoiser at frame {last} ({'held ' + str(args.hold) if args.hold else 'as recorded'}; "
-        f"{how}; {denoiser_said(args.host, [folder])}) in {seconds:.1f} s")
-    for picture in reply["view"]["pictures"]:
-        path = out / f"view_{picture['show']}.png"
-        path.write_bytes(base64.b64decode(picture["png_base64"]))
-        say(f"    {picture['show']}: {path} (white = {picture['scale']:.4g})")
-    say(f"    the frame itself: {out / 'view_frame.png'}")
-    for line in view_lines(reply["view"]["whole"], "whole picture"):
-        say(line)
-    for i, box in enumerate(reply["view"]["regions"]):
-        for line in view_lines(box, f"region {i + 1} {','.join(f'{v:g}' for v in box['box'])}"):
-            say(line)
-    if args.json:
-        with open(out / "view.json", "w") as f:
-            json.dump({"frame": last, "view": {k: v for k, v in reply["view"].items() if k != "pictures"},
-                       "seconds": seconds}, f, indent=1)
-    return 0
-
 # ---------- the results' cache: a replay's accumulated views and replies kept by everything they depend on
 
 # What a replay's result depends on, each part hashed on the rig (FINGERPRINT): the recording (moment.hrpl's
@@ -1451,38 +1269,12 @@ class Cache:
                 f"{self.seconds:.1f} s)")
 
 
-# ---------- reference, terms, triage: the shortcuts against the converged picture, the light by term
+# ---------- the ground truth: lt2 against its converged estimate
 
-# the real-time shortcuts the reference turns off (the same kernels, the same frame; docs: tools/rig/README.md, recipe 12)
-REFERENCE_ENV = ["HALO_LT_REUSE=0",           # no ReSTIR reuse: RIS alone each frame, no reservoirs kept (the lights,
-                                              # the level's lamps)
-                 "HALO_LT_INDIRECT=nocache"]  # the bounce traced: no radiance-cache lookups at its hits
-# what each term keeps (the rest masked: HALO_LT_KIND_OFF's table kinds, HALO_LT_MASK's lamps, HALO_LT_DROP's
-# flashlight); every direct term with the bounce off, the bounce the whole less the direct
-_NONE = "HALO_LT_KIND_OFF=point,spot,panel,sun,fill,dome"
-TERMS = {
-    "all": [],
-    "direct": ["HALO_LT_INDIRECT=0"],
-    # (a level lit live: its sky rows' own real k scaled by the kind's where given; the sun a narrow sky light, the
-    # sky the wide ones, the dome the outdoor ambient dome)
-    "sun": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,fill,dome",
-            "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "sky": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,sun,dome",
-            "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "dome": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=point,spot,panel,sun,fill",
-             "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-    "lights": ["HALO_LT_INDIRECT=0", "HALO_LT_KIND_OFF=sun,fill,dome", "HALO_LT_MASK=emitters,objects",
-               "HALO_LT_DROP=flashlight"],
-    "flashlight": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=emitters,objects"],
-    "solved_lamps": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=objects", "HALO_LT_DROP=flashlight"],
-    "object_lamps": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=emitters", "HALO_LT_DROP=flashlight"],
-    # (every source masked: what no mask reaches, each term's run less it)
-    "none": ["HALO_LT_INDIRECT=0", _NONE, "HALO_LT_MASK=emitters,objects", "HALO_LT_DROP=flashlight"],
-}
-TERM_ORDER = ["sun", "sky", "dome", "lights", "flashlight", "solved_lamps", "object_lamps", "bounce", "unmasked"]
-TERM_RUNS = ["sun", "sky", "dome", "lights", "flashlight", "solved_lamps", "object_lamps", "none", "all", "direct"]
+# the reference: lt2's own (lt/lt2_reference.comp: a path-traced sample a play of lt2's light, every light by its own
+# ray, every bounce to the number given, no bake), the same held frame; tools/lt2_reference.py's
+REFERENCE_ENV = ["HALO_LT2_REFERENCE=8"]
 
-# run on the rig (numpy there): the saved views' numbers by region, and small pictures
 ANALYSE = r"""
 import json, sys, zlib, struct
 import numpy as np
@@ -1536,7 +1328,7 @@ print(json.dumps(out))
 """
 
 
-PROBE = "HALO_LT_DENOISE_PROBE=1"  # (the views' passes: only the workbench sets it)
+PROBE = "HALO_LT2_VIEWS=1"  # (lt2's views: a setting no code reads, halo_replay's view_setting's)
 
 
 def accumulate(args, folder, env, request, save):
@@ -1586,24 +1378,19 @@ def regions_of(args):
     return regions
 
 
-def realtime_and_reference(args, folder, meta, save, terms=(), cache=None):
+def realtime_and_reference(args, folder, meta, save, cache=None):
     """the game's light at the moment's frame (as recorded, exact), the same frame held (its noise and its mean), the
-    reference (the shortcuts off, held, accumulated), and each term's reference: their saved files and seconds"""
+    reference (lt2's, held, accumulated): their saved files and seconds"""
     frame = args.frame if args.frame is not None else meta["frame"]
     held = args.hold or 120
     plays = args.plays
     skip = args.skip
     jobs = {
-        "realtime": ([*args.set], {"n": frame, "count": 1, "warm": -1, "last": 1, "accumulate": "light"}),
-        "held": ([*args.set], {"n": frame, "hold": held, "warm": -1, "last": held - 20, "accumulate": "light"}),
+        "realtime": ([*args.set], {"n": frame, "count": 1, "warm": -1, "last": 1, "accumulate": "lt2"}),
+        "held": ([*args.set], {"n": frame, "hold": held, "warm": -1, "last": held - 20, "accumulate": "lt2"}),
         "reference": ([*args.set, *REFERENCE_ENV], {"n": frame, "hold": plays + skip, "warm": -1, "last": plays,
-                                                    "accumulate": "sample"}),
+                                                    "accumulate": "lt2"}),
     }
-    for term in terms:
-        if term in TERMS:
-            jobs[f"term_{term}"] = ([*args.set, *REFERENCE_ENV, *TERMS[term]],
-                                    {"n": frame, "hold": args.term_plays + skip, "warm": -1,
-                                     "last": args.term_plays, "accumulate": "sample"})
     files, seconds = {}, {}
     cache = cache or Cache(args, [folder], args.set)
     keys = {name: cache.key(folder, [*env, PROBE], as_drawn(args.host, request)) for name, (env, request) in jobs.items()}
@@ -1672,7 +1459,7 @@ def reference(args):
     finally:
         ssh(args.host, f"rm -rf ~/{save}", check=False)
     say(f"rt2_bench: reference at frame {frame}: {args.plays} plays (after {args.skip}) with "
-        f"{' '.join(REFERENCE_ENV)}, the denoiser bypassed (its input sample accumulated); total "
+        f"{' '.join(REFERENCE_ENV)} (lt2's reference, its sample accumulated); total "
         f"{time.monotonic() - started:.0f} s ({', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; "
         f"{cache.summary()}; {denoiser_said(args.host, [folder])})")
     for name in pictures:
@@ -1694,181 +1481,6 @@ def reference_line(r, label):
             f"{(held['mean'] / base - 1) * 100:+.1f}% (the held frame's mean against the reference) + motion "
             f"{(rt['mean'] - held['mean']) / base * 100:+.1f}% (as recorded against held); noise "
             f"{held['noise'] / base * 100:.1f}% (each pixel's deviation over the held plays)")
-
-
-def terms(args):
-    folder = f"{REMOTE}/{name_of(args)}"
-    meta = meta_of(args.host, folder)
-    save = f"goat-rig/rt2-bench-views/{name_of(args)}-{os.getpid()}"
-    out = Path(args.out).expanduser()
-    regions = regions_of(args)
-    started = time.monotonic()
-    try:
-        cache = Cache(args, [folder], args.set)
-        files, seconds, frame = realtime_and_reference(args, folder, meta, save, TERM_RUNS, cache)
-        white = args.scale or 0.05
-        pictures = {f"term_{t}": ["light", f"term_{t}", white] for t in TERM_RUNS}
-        result = analyse(args, files, regions, pictures, save, out)
-    finally:
-        ssh(args.host, f"rm -rf ~/{save}", check=False)
-    say(f"rt2_bench: light by term at frame {frame} (each the reference's, {args.term_plays} plays, the others "
-        f"masked, less the run with every source masked; bounce = all less direct, the sky's dome through the bounce included; unmasked = what no mask reaches); "
-        f"{time.monotonic() - started:.0f} s; {cache.summary()}; {denoiser_said(args.host, [folder])}")
-    for i, r in enumerate(result["regions"]):
-        say(terms_line(r, "whole picture" if i == 0 else f"region {i} {','.join(f'{v:g}' for v in r['box'])}"))
-    for name in pictures:
-        say(f"    {name}: {out / (name + '.png')}")
-    if args.json:
-        (out / "terms.json").write_text(json.dumps({"frame": frame, "seconds": seconds, **result}, indent=1))
-    return 0
-
-
-def term_means(r):
-    """each source's light: its run (the others masked, no bounce) less the run with every source masked; the
-    bounce, the whole less the direct; unmasked, what no mask reaches (the run with every source masked)"""
-    none = r["term_none"]["mean"]
-    means = {t: r[f"term_{t}"]["mean"] - none for t in TERM_ORDER if t in TERMS}
-    means["bounce"] = r["term_all"]["mean"] - r["term_direct"]["mean"]
-    means["unmasked"] = none
-    return means
-
-
-def terms_line(r, label):
-    means = term_means(r)
-    total = r["term_all"]["mean"] or 1e-12
-    parts = sorted(means.items(), key=lambda kv: -abs(kv[1]))
-    summed = sum(means.values())
-    return (f"{label}: all {number(total)} (the terms sum to {summed / total * 100:.0f}%)\n    " +
-            ", ".join(f"{k} {number(v)} ({v / total * 100:.0f}%)" for k, v in parts))
-
-
-def triage(args):
-    """the first step: estimator (realtime against reference) or data/look (reference against classic)?"""
-    folder = f"{REMOTE}/{name_of(args)}"
-    meta = meta_of(args.host, folder)
-    save = f"goat-rig/rt2-bench-views/{name_of(args)}-{os.getpid()}"
-    out = Path(args.out).expanduser()
-    regions = regions_of(args)
-    if not regions:
-        raise SystemExit("rt2_bench: triage --region x,y,w,h (one or more)")
-    started = time.monotonic()
-    frame = args.frame if args.frame is not None else meta["frame"]
-    view_reply = {}
-    classic_folder = f"{REMOTE}/{args.classic}" if args.classic else None
-    cache = Cache(args, [folder] + ([classic_folder] if classic_folder else []), args.set)
-
-    def kept(where, env, request, draw):
-        """a replay's reply, from the cache or drawn (and kept)"""
-        key = cache.key(where, env, request)
-        reply = cache.get(where, key, "reply")
-        if reply is None:
-            reply = draw()
-            cache.put(where, key, None, reply, inputs={"env": sorted(env), "request": request})
-        return reply
-
-    def denoiser():
-        env = [*args.set, PROBE]
-        request = {"cmd": "rt_view", "view": "denoise", "show": "cut_share", "n": frame, "count": 1, "warm": -1,
-                   "last": 1, "regions": sum(regions, []), "inline": True, "compress": True}
-
-        def draw():
-            reply, _ = job_reply(args.host, args.build, folder, env, request)
-            # (the numbers kept, not the pictures)
-            return {"view": {k: v for k, v in reply["view"].items() if k != "pictures"}}
-
-        view_reply["denoiser"] = kept(folder, env, as_drawn(args.host, request), draw)
-
-    def presented(where, env, n=None):
-        request = {"cmd": "rt_frames", "n": frame if n is None else n, "count": 1, "warm": -1, "last": 1, "inline": True,
-                   "compress": True, "regions": sum(regions, [])}
-
-        # (the classic recording: no light pass to keep a checkpoint of, so a replay of its own, exact)
-        classic = where == classic_folder
-
-        def draw():
-            if classic:
-                return {"stats": draw_once(args.host, args.build, where, request, env)["stats"]}
-            reply, _ = job_reply(args.host, args.build, where, env, request)
-            return {"stats": reply["stats"]}
-
-        return kept(where, env, request if classic else as_drawn(args.host, request), draw)["stats"]["regions"]
-
-    def side():
-        """the exact frames beside the accumulations: the denoiser's view, the classic and the game's pictures"""
-        took = {}
-        t = time.monotonic()
-        denoiser()
-        took["denoiser"] = time.monotonic() - t
-        if args.classic:
-            t = time.monotonic()
-            # (the classic recording's frame at the same game second: both end at the moment's --at, 1/60 s a
-            # frame, but the setting's loading draws a different number of frames first, so counted from the end)
-            view_reply["classic_frame"] = frame - (meta["frames"] - meta_of(args.host, classic_folder)["frames"])
-            view_reply["classic"] = presented(classic_folder, [], view_reply["classic_frame"])
-            view_reply["game"] = presented(folder, list(args.set))
-            took["classic"] = time.monotonic() - t
-        return took
-
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as aside:
-            beside = aside.submit(side)
-            files, seconds, _ = realtime_and_reference(args, folder, meta, save, TERM_RUNS, cache)
-            seconds.update(beside.result())
-        classic, game = view_reply.get("classic"), view_reply.get("game")
-        classic_frame = view_reply.get("classic_frame")
-        white = args.scale or 0.05
-        pictures = {"reference": ["light", "reference", white], "error": ["error", "realtime", "reference",
-                                                                          white * 0.02]}
-        result = analyse(args, files, regions, pictures, save, out)
-    finally:
-        ssh(args.host, f"rm -rf ~/{save}", check=False)
-    say(f"rt2_bench: TRIAGE at frame {frame} ({time.monotonic() - started:.0f} s: "
-        f"{', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; {cache.summary()}; {denoiser_said(args.host, [folder] + ([classic_folder] if classic_folder else []))})")
-    report = []
-    for i, r in enumerate(result["regions"][1:]):
-        ref, rt = r["reference"]["mean"] or 1e-12, r["realtime"]["mean"]
-        held = r["held"]
-        means = term_means(r)
-        total = r["term_all"]["mean"] or 1e-12
-        top = sorted(means.items(), key=lambda kv: -abs(kv[1]))[:3]
-        d = view_reply["denoiser"]["view"]["regions"][i]
-        estimator = rt / ref - 1
-        lines = [f"region {i + 1} {','.join(f'{v:g}' for v in r['box'])}:",
-                 f"    ESTIMATOR (realtime against reference): {estimator * 100:+.1f}% "
-                 f"(bias {(held['mean'] / ref - 1) * 100:+.1f}%, motion {(rt - held['mean']) / ref * 100:+.1f}%, "
-                 f"noise {held['noise'] / ref * 100:.1f}%; the reference +- {number(r['reference']['stderr'], 2)})",
-                 "    the reference's light by term: " +
-                 ", ".join(f"{k} {v / total * 100:.0f}%" for k, v in top),
-                 f"    DENOISER: history cut {d['mean'].get('cut_share') or 0:.2f} of what was found "
-                 f"(gradients cut {d['share']['gradient_cut'] * 100:.0f}% of pixels, the sample's test "
-                 f"{d['share']['sample_cut'] * 100:.0f}%, disoccluded {d['share']['disoccluded'] * 100:.0f}%); "
-                 f"history used {number(d['mean'].get('count'), 3)} frames"]
-        data = None
-        if classic:
-            c, g = classic[i]["mean"], game[i]["mean"]
-            # (the presented pictures, sRGB decoded: the game's with the setting on and off; the reference's own
-            # presented picture estimated as the game's scaled by reference / realtime irradiance there; none
-            # where either is black)
-            data = (g * ref / rt) / c - 1 if rt > 0 and c > 0 else None
-            lines.append(f"    DATA/LOOK (reference against classic, presented): "
-                         f"{'-' if data is None else f'{data * 100:+.1f}%'}"
-                         f" (the game's {'-' if c <= 0 else f'{(g / c - 1) * 100:+.1f}%'}; classic {c:.4f}, "
-                         f"setting on {g:.4f})")
-        verdict = ("estimator" if abs(estimator) > 0.1 else "data/look" if data is not None and
-                   abs(data) > 0.1 else "neither beyond 10%")
-        lines.append(f"    FIRST LOOK AT: {verdict}")
-        report += lines
-    for line in report:
-        say(line)
-    say(f"    pictures: {out / 'reference.png'}, {out / 'error.png'} (grey 128 = no error, white +100%)")
-    if args.json:
-        (out / "triage.json").write_text(json.dumps({"frame": frame, "seconds": seconds, **result,
-                                                     "denoiser": view_reply["denoiser"]["view"]["regions"],
-                                                     "classic": classic, "game": game if classic else None,
-                                                     "classic_frame": classic_frame if classic else None,
-                                                     "cache": {"kept": len(cache.hits), "drawn": len(cache.misses)}},
-                                                    indent=1))
-    return 0
 
 
 def remake_missing(args, missing):
@@ -1899,8 +1511,7 @@ def remake_missing(args, missing):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["record", "verify", "run", "view", "reference", "terms", "triage", "copy"])
-    parser.add_argument("show", nargs="?", help="view: the pictures, a comma between (see above)")
+    parser.add_argument("what", choices=["record", "verify", "run", "reference", "copy"])
     parser.add_argument("--moment", choices=list(rt2_clips.MOMENTS), help="tools/rt2_clips.py's (all but copy)")
     parser.add_argument("--build", help="the build (goat-rig build's ref: a branch, local/<name>) (all but copy)")
     parser.add_argument("--from", dest="source", default="5900x", choices=rt2_bench_copy.SOURCES,
@@ -1926,10 +1537,6 @@ def main():
     parser.add_argument("--pictures", type=int, default=3, help="verify: the game's pictures compared (the last)")
     parser.add_argument("--converge", default="30,120,300,600",
                         help="verify: the warms whose frame is compared with the exact one (the fast tries' error)")
-    parser.add_argument("--change", action="append", default=[],
-                        help="verify: VAR=value, a setting standing in for an edit: its reach from a checkpoint, by "
-                             "the frames since (again)")
-    parser.add_argument("--span", type=int, default=240, help="verify --change: the frames after the checkpoint")
     parser.add_argument("--frame", type=int, help="run: the frame (default the moment's, record's)")
     parser.add_argument("--count", type=int, default=30, help="run: the frames played as recorded, to the moment's")
     parser.add_argument("--hold", type=int, default=0, help="run: the moment's frame held this many plays instead")
@@ -1953,11 +1560,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=1, help="run: unchanged code drawn this many times, compared")
     parser.add_argument("--json", action="store_true", help="run: each version's numbers into OUT/versions.jsonl")
     parser.add_argument("--plays", type=int, default=2000, help="reference/triage: the reference's plays accumulated")
-    parser.add_argument("--term-plays", type=int, default=600, help="terms/triage: each term's reference plays")
     parser.add_argument("--skip", type=int, default=200,
                         help="reference: the held plays first left out (the bounce's own history filling)")
-    parser.add_argument("--classic", help="triage: the classic recording: auto (the moment's shared --setting-off recording for this "
-                             "game side) or a name")
     parser.add_argument("--scale", type=float, default=0, help="view: white's value (0: the 99th percentile)")
     parser.add_argument("--full", action="store_true",
                         help="run/verify/view: a play-test recording at its own size (4K), for final looks and "
@@ -2001,12 +1605,11 @@ def main():
     choose_size(args)
     # (the recordings as used, every link resolved: their stored key against the build's, else refused)
     rt2_bench_hosts.refuse_mismatch(args)
-    if args.what in ("view", "reference", "terms", "triage"):
+    if args.what == "reference":
         args.set = [*args.set, *edited_kernels(args)]
-    if args.what in ("verify", "run", "view", "reference", "terms", "triage"):
+    if args.what in ("verify", "run", "reference"):
         args.set = [*args.set, *unit_env(args)]
-    return {"record": record, "verify": verify, "run": run, "view": view, "reference": reference, "terms": terms,
-            "triage": triage}[args.what](args)
+    return {"record": record, "verify": verify, "run": run, "reference": reference}[args.what](args)
 
 
 if __name__ == "__main__":

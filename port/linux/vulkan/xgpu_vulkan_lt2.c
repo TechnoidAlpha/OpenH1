@@ -39,7 +39,7 @@ before's): each made once, freed once the GPU is done with it */
 
 static struct
 {
-	int read, on, view;
+	int on, view;
 	int made, failed;
 	VkDevice device;
 	VkPipelineCache cache;
@@ -143,17 +143,19 @@ int xgpu_vulkan_lt2_on(void)
 {
 	static unsigned seen;
 
-	/* (HALO_LT2 once; the view each time the settings change) */
-	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	int on = xgpu_vulkan_lt_mode() != 0;
+
+	/* (the ray-traced lighting is lt2: on while the game sends its light
+	lists, xgpu_vulkan_lt_mode; the view read again each time the settings
+	change, and said with the lighting's turning on) */
+	if (xgpu_vulkan_lt2_settings_fresh(&seen) || on != lt2.on)
 	{
-		const char *given = getenv("HALO_LT2"), *view = getenv("HALO_LT2_VIEW");
+		const char *view = getenv("HALO_LT2_VIEW");
 		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume",
 			"upsample" };
 		int k;
 
-		if (!lt2.read)
-			lt2.on = given && atoi(given) > 0;
-		lt2.read = 1;
+		lt2.on = on;
 		lt2.view = 0;
 		lt2.cycle_hold = 0;
 		for (k = 0; view && k < (int)(sizeof(views) / sizeof(views[0])); k++)
@@ -163,7 +165,7 @@ int xgpu_vulkan_lt2_on(void)
 		if (view && !strncmp(view, "cycle", 5))
 			lt2.cycle_hold = view[5] == ':' && atoi(view + 6) > 0 ? (unsigned)atoi(view + 6) : 32u;
 		if (lt2.on)
-			host_logf(HOST_LOG_INFO, "vulkan: lt2: the new lighting pipeline (HALO_LT2=1)%s%s%s", lt2.view ? ", view " : "",
+			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced lighting (lt2)%s%s%s", lt2.view ? ", view " : "",
 				lt2.view ? views[lt2.view] : "", lt2.cycle_hold ? ", every view in turn" : "");
 	}
 	return lt2.on;
@@ -315,7 +317,7 @@ static int lt2_make(void)
 	/* (the stand-ins: 1x1, zeros, sampled and storage) */
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = description.height = 1;
 	description.depth_or_layers = description.levels = 1;
 	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
@@ -568,7 +570,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;
@@ -1281,6 +1283,37 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		lt2.light_read.reads[6] = suns;
 		lt2.light_read_valid = 1;
 		xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
+	}
+	/* (HALO_LT2_REFERENCE=<bounces>, the replay's reference,
+	tools/lt2_reference.py: lt/lt2_reference.comp's path-traced sample of
+	the light, every light by its own ray and every bounce to the number
+	given, no bake, written over lt2_final's, a new sample each frame: the
+	views' sum over a held frame's plays is the converged light) */
+	{
+		static int bounces;
+		static unsigned bounces_seen;
+		static uint32_t number;
+		struct
+		{
+			/* x the frame's number, y the bounces */
+			uint32_t seed[4];
+		} reference;
+
+		if (xgpu_vulkan_lt2_settings_fresh(&bounces_seen))
+		{
+			bounces = getenv("HALO_LT2_REFERENCE") ? atoi(getenv("HALO_LT2_REFERENCE")) : 0;
+			if (bounces > 0)
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: the reference, %d bounces, in the light's place "
+					"(HALO_LT2_REFERENCE)", bounces);
+		}
+		if (bounces > 0)
+		{
+			memset(&reference, 0, sizeof(reference));
+			reference.seed[0] = number++;
+			reference.seed[1] = (uint32_t)bounces;
+			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_reference.comp", groups, &reference, sizeof(reference),
+				&written, 1);
+		}
 	}
 	/* (the replay's views: the light at the lighting's resolution) */
 	xgpu_vulkan_lt2_view_keep(&frame, lt2.final);

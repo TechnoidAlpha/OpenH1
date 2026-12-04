@@ -3,7 +3,7 @@
 // tag's lights, #1559), over every direction, as an equal-area octahedral map (PBRT-v4's EqualAreaSquareToSphere:
 // every texel the same solid angle, 4 pi / SKY_SIZE^2), the pyramid of its luminance (the means of 2^k x 2^k blocks),
 // the alias tables that draw a texel by its luminance and the second-order spherical harmonics of its radiance. The scene's sky light: what a ray that leaves the scene
-// sees (a reflection's, glass's, a bounce's) and the light the pass samples from the sky (lt/e1.frag's sky_direct).
+// sees (a reflection's, glass's, a bounce's) and the light the pass samples from the sky (the old light pass's sky_direct).
 // The sky tag's dome and wide fills, the lightmap tool's stand-ins for it, are no light of the pass's
 // (xgpu_vulkan_lt.c's lt_sky_stand_in); its narrow suns stay analytic rows (the sky draws its sun as a disk of at
 // most 1, not its light).
@@ -257,7 +257,7 @@ vec3 sky_irradiance(vec3 n)
 
 // multiple importance sampling at a pixel's surface (geometric normal n), the balance heuristic over its two
 // techniques of the sky's direct light, one sample each: the bounce's cosine ray about the normal (its density
-// max(n.d, 0) / pi; a ray that leaves the scene) and the sky's own sample (sky_pdf: lt/e1.frag's sky_direct).
+// max(n.d, 0) / pi; a ray that leaves the scene) and the sky's own sample (sky_pdf: the old light pass's sky_direct).
 // The cosine ray's share of the light along d; the sky sample's is the rest. The weights sum to 1 at every
 // direction, so the estimate is unbiased; the balance is the variance's
 float sky_cosine_share(vec3 n, vec3 d)

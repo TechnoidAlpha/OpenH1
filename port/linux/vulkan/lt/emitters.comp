@@ -1,6 +1,6 @@
 #version 460
 
-// The level's emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, lt/light_tree.glsl's form) written on the
+// The level's emitters' list (xgpu_vulkan_rt.c's xgpu_vulkan_rt_emitters, the old light tree's form) written on the
 // GPU where its inputs already are (rt_emitters_gpu_make): every triangle of the list's sources (the structure's instances
 // and the objects' keys' (mesh, owner) pairs, in the list's order) whose material emits on its source, its 16 words at
 // its place. The CPU works out each place from the meshes' material counts alone (rt_emitter_statics, made once a

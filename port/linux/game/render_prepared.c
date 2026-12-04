@@ -415,15 +415,15 @@ static uint64_t prepared_derivation_at(int32_t screen)
 		hash = prepared_hash_string(prepared_settings[index], hash);
 		hash = prepared_hash_string(value, hash);
 	}
-	/* (and the light-transport pass, display.ray_traced_lighting or
-	HALO_LT_E1, whose surfaces and pre-pass twins differ: counted only where
-	it is on, so a record made under the defaults keeps its derivation) */
+	/* (and the ray-traced lighting, display.ray_traced_lighting, whose
+	surfaces and pre-pass twins differ: counted only where it is on, so a
+	record made under the defaults keeps its derivation; the words its
+	records were made with, the old light pass's variable and mode, kept so
+	that they stay valid) */
 	if (lt_lights_pass_on())
 	{
-		char const *mode = getenv("HALO_LT_E1");
-
 		hash = prepared_hash_string("HALO_LT_E1", hash);
-		hash = prepared_hash_string(mode && *mode ? mode : "denoise", hash);
+		hash = prepared_hash_string("denoise", hash);
 	}
 	return hash;
 }

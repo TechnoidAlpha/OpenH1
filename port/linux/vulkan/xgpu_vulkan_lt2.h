@@ -1,12 +1,12 @@
 /*
 XGPU_VULKAN_LT2.H
 
-The new ray-traced lighting pipeline, lt2 (docs/lt2.md): a second lighting
-path beside the light pass of xgpu_vulkan_lt.c, built from the 8.33 ms frame
-down (#1717's ceiling test: the old pass cannot reach it by cuts). HALO_LT2=1
-turns it on in place of the old pass's frame; everything else of the
-ray-traced lighting (the pre-pass and its inputs, the material pass, the
-scene, the sky map, the compose, DLSS) is shared and unchanged.
+The ray-traced lighting, lt2 (docs/lt2.md), built from the 8.33 ms frame
+down (#1717's ceiling test: the old light pass could not reach it by cuts).
+It draws the frame's light in the old pass's place (xgpu_vulkan_lt.c)
+whenever the ray-traced lighting is on; everything else of it (the
+pre-pass and its inputs, the material pass, the scene, the sky map, the
+compose, DLSS) is shared.
 
 THE CONTRACT. This header and lt/lt2_common.glsl are the one interface
 between the lanes that build lt2. A lane edits only the files it owns (the
@@ -62,8 +62,9 @@ struct xgpu_dynamic_lights_block;
 
 /* ---------- the switch (frame lane) */
 
-/* HALO_LT2=1 (read once): lt2 draws the frame's light in place of the old
-pass (xgpu_vulkan_lt_draw's body), and DLSS Super Resolution takes Ray
+/* whether the ray-traced lighting is on (display.ray_traced_lighting, as the
+game's light lists say: xgpu_vulkan_lt_mode): lt2 then draws the frame's
+light (in xgpu_vulkan_lt_draw's place), and DLSS Super Resolution takes Ray
 Reconstruction's place */
 int xgpu_vulkan_lt2_on(void);
 /* HALO_LT2_VIEW (read once): the final light shows one lane's output alone,
@@ -87,8 +88,7 @@ int xgpu_vulkan_lt2_view(void);
 first call and after each change of them (the light pass's settings
 generation, xgpu_vulkan_lt.h's xgpu_vulkan_lt_settings_generation: the
 replay's rt_set, debug.agent_link's "set"), *seen then the current one. A
-setting read once is read again where this says so. HALO_LT2 itself is read
-once (lt2 on or off needs a restart) */
+setting read once is read again where this says so */
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen);
 
 /* ---------- lt2's light as its readers read it (frame lane, lane B: lt/lt2_light_read.glsl)
@@ -150,7 +150,7 @@ it drew none (a reader then takes its stand-in: zero light, no triangle) */
 struct xgpu_vulkan_lt2_frame
 {
 	/* the pre-pass's inputs (RGBA32_UINT, xgpu.h's XGPU_WORLD_AO_INPUT_*:
-	lt/e1.frag's surface_at decodes them), the frame before's (NULL none) */
+	the old light pass's surface_at decodes them), the frame before's (NULL none) */
 	struct xgpu_vulkan_image *inputs, *previous_inputs;
 	/* the material pass's targets (diffuse albedo, specular albedo,
 	emission: RGBA16F; NULL none: xgpu_vulkan_stream_material_targets) */
@@ -207,8 +207,8 @@ them by name (lt2_common.glsl's LT2_IMAGE_*). A slot with nothing in it reads
 as a stand-in (zero). Indirect dispatches take their counts from a buffer
 the GPU wrote: a sparse pass compacts its pixels into a list and launches one
 thread an item (no lane waits on another lane's tracing threads). Ray queries
-in compute; a kernel that would gain from shader execution reordering (a
-raygen kernel) asks the frame lane for that path. */
+in compute (the raygen pipelines and their reordering went with the old light
+pass). */
 
 /* the image slots (lt2_common.glsl's): shared ones, then 8 a lane for its own */
 enum
@@ -367,7 +367,7 @@ The visibility image: RGBA32_UINT at the frame's size, one texel a pixel:
      no surface the scene holds (the sky, an effect, a pixel the pre-pass did
      not draw)
   y  the triangle in that mesh (the primitive, plus the second geometry's
-     first where the hit is in it: as lt/store.glsl's store_pixel)
+     first where the hit is in it: as the old light store's store_pixel)
   z  the barycentrics (b.y, b.z) as packUnorm2x16
   w  the scene instance (its index in the frame's scene copy) in the low 24
      bits; the kind in the high 8 (LT2_VIS_KIND_*)
@@ -417,13 +417,15 @@ bake_changed region baked again): a reader of the bake that waits for a
 change's bake compares it with its value at the change */
 uint32_t xgpu_vulkan_lt2_bake_serial(void);
 /* the replay's views of lt2 (port/linux/vulkan/tools/halo_replay.c: rt_view
-"lt2" and "lt2_mask", tools/lt2_reference.py): the last frame's images kept
+"lt2", "lt2_reflect" and "lt2_mask", tools/lt2_reference.py): the last frame's images kept
 by the frame (_view_keep: the light lt2_final drew, at the lighting's
 resolution, and the frame's vis, direct and still), then read back, four
 floats a pixel at the lighting's resolution into *values (malloc'd, the
 caller's): which 0 the diffuse light (E / pi, rgb; a 1), 1 the mask (r the
 vis's kind, LT2_VIS_KIND_*; g the suns' visibility, direct's a; b 1 where
-the bake holds the pixel, still's a; a 0). 0 none (no lt2 frame drawn) */
+the bake holds the pixel, still's a; a 0), 2 the reflections' radiance (rgb;
+a 1). With HALO_LT2_REFERENCE the light is the reference's
+(lt/lt2_reference.comp). 0 none (no lt2 frame drawn) */
 void xgpu_vulkan_lt2_view_keep(const struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *light);
 int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32_t *height);
 /* an event: what is in the boxes (low, high pairs, world units) changed

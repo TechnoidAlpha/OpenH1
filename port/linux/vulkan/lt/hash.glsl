@@ -1,5 +1,5 @@
-// The light pass's hash (lt/e1.frag's sample numbers, the bounce's blocks) and the bounce's 2x2 blocks' traced pixels
-// (lt/indirect.glsl's BOUNCE, its upsampling, and lt/denoise_guide.frag's FOLD, which must agree on them).
+// The light pass's hash (the old light pass's sample numbers, the bounce's blocks) and the bounce's 2x2 blocks' traced pixels
+// (the old light pass's BOUNCE, its upsampling, and the old denoiser's FOLD, which must agree on them).
 
 // a hash of four words, each output bit depending on every input's (Jarzynski and Olano, "Hash Functions for GPU
 // Rendering", JCGT 2020: pcg4d, the paper DLSS Ray Reconstruction's guide points to). A sample's numbers come from

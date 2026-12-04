@@ -68,7 +68,7 @@ radiance of its disk, so a white surface facing it shows power x
 sin^2(diameter / 2) (the irradiance of a uniform disk of that half angle,
 over pi): its scale is sin^2(diameter / 2), 0.179 at b30's 50 degrees (b30's
 shade texels fit 0.195 x the fill's power), where 1 / pi was 1.78x too
-bright. The dome's power is the uniform sky's radiance, which lt/indirect.glsl's
+bright. The dome's power is the uniform sky's radiance, which the old light pass's
 dome_radiance takes as it is: scale 1, where 1 / pi was about 3.1x too dark.
 The split between the two readings is measured, not tuned: on the bakes, a
 sky light 20 degrees wide or wider reads as its cone's radiance (c10's 20
@@ -77,7 +77,7 @@ degrees, b30's and a30's 50), a narrower one as an irradiance like the sun
 bound is 20 degrees (lt_sky_fill.h's LT_SKY_FILL_NARROWEST, which the pass's
 kinds share), less 0.1 degree so that a tag's
 20 degrees stored a float's hair under it still counts as a fill; anywhere
-between 15 and 20 degrees fits every bake measured. (Not lt/indirect.glsl's
+between 15 and 20 degrees fits every bake measured. (Not the old light pass's
 SUN_SPEC_WIDEST, 11.5 degrees, the reflections' split: it would read d20's
 15 degree lights as radiances, about 25x too dark.) (In lt_sky_fill.h, not
 lt_light_colour.h: both its readers are the replay's side, so the
@@ -274,7 +274,7 @@ over the speed of light, u = E / c0, for a point source (its light one way
 at each place). The game's: U = (4 pi / c0) c^2.2 integral_0^r d^2
 A(d / r)^2.2 dd = (4 pi r^3 / c0) c^2.2 J, J = integral_0^1 x^2 A(x)^2.2
 dx. The pass lights a point source of intensity I as I / d^2 times its
-range window W(d / r) = (1 - (d / r)^4)^2 (lt/e1.frag's range_window: the
+range window W(d / r) = (1 - (d / r)^4)^2 (the old light pass's range_window: the
 light ends at the game's reach, smoothly), so the energy it holds inside the
 reach is U = (4 pi / c0) I integral_0^r W(d / r) dd = (4 pi / c0) I r w,
 w = integral_0^1 W(x) dx = 1 - 2/5 + 1/9 = 32/45 = 0.711. So I = r^2 c^2.2 J / w: the
@@ -326,7 +326,7 @@ static float lt_reach_energy(struct lt_inputs const *in)
 	return sum;
 }
 
-/* w = integral_0^1 W(x) dx, W the pass's range window (lt/e1.frag's
+/* w = integral_0^1 W(x) dx, W the pass's range window (the old light pass's
 range_window, (1 - x^4)^2), Simpson's rule (above) */
 static float lt_window_energy(void)
 {
@@ -343,7 +343,7 @@ static float lt_window_energy(void)
 	return sum / (3.0f * (float)LT_INTEGRAL_STEPS);
 }
 
-/* the pass's cone ramp (lt/e1.frag's cone_ramp) */
+/* the pass's cone ramp (the old light pass's cone_ramp) */
 static float lt_cone_ramp(float e, float inner, float outer)
 {
 	if (inner <= outer)
@@ -497,7 +497,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		alone). dynamic_lights.c records one only with ray-traced shadows,
 		and none for its own lights, the ammo counter's in its holder's
 		hands among them. The pass's rays leave the owner out, and its
-		lights never light the owner's own surfaces (lt/indirect.glsl's
+		lights never light the owner's own surfaces (the old light pass's
 		direct_one): a light on its carrier's model would light that model
 		from a few centimetres) */
 		out->owner = light->owner;

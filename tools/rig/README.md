@@ -15,9 +15,7 @@ tools/rig/goat-rig fetch omarchy:look ~/Desktop/look  # pictures, video, logs ba
 ```
 
 Linux builds on an NVIDIA rig (the 5900X) and every Windows build are configured `--dlss`, and whatever targets a
-build asks for, the DLSS module and its runtimes are built beside the binaries (and copied into bosgame's VM). A
-`halo_replay` draws a recording with its own denoiser: one whose `game.log` beside it says Ray Reconstruction refuses
-to start without it (exit 6); `HALO_REPLAY_DENOISER=ours` draws it with ours on purpose (`any`: whatever it has).
+build asks for, the DLSS module and its runtimes are built beside the binaries (and copied into bosgame's VM).
 
 ## Recipes
 
@@ -175,7 +173,9 @@ edit to numbers 2.6 s). What feeds the inputs (`lt_lights.c`'s gather, `lt_emitt
 (`goat-rig build <ref> linux_replay`). The
 replay's own requests are `rt_set`, `rt_reload`, `rt_frames` and `rt_view` (docs/replay_protocol.md).
 
-Triage first: before changing anything, ask the bench which kind of problem it is.
+Triage first: before changing anything, ask the bench which kind of problem it is. (The workbench's triage, view and
+terms were the old light pass's and went with it (`docs/lt2.md`); its reference job is lt2's now
+(`HALO_LT2_REFERENCE`), as `tools/lt2_reference.py`'s. The recipe below is the old pass's, kept for the record.)
 ```sh
 python3 tools/rt2_bench.py record --moment a50_shields --build local/my-branch --at 46 --setting-off  # refused if one exists
 python3 tools/rt2_bench.py triage --moment a50_shields --build local/my-branch --classic auto \
@@ -302,8 +302,7 @@ tools/rig/agent-link @5900x reload --built-in         # the build's own kernels 
   lt2). The game's log says in one line which kernels came from files and which failed to load (their built-in
   kernels kept); a kernel whose pipeline will not build keeps the one before.
 
-The edit loop: change a kernel in `port/linux/vulkan/lt`, `spv`, `reload`, look. Needs a restart: `HALO_LT2` itself
-(lt2 on or off), settings read once as a map loads (lt2's bake folder, its materials table's file), the auto
+The edit loop: change a kernel in `port/linux/vulkan/lt`, `spv`, `reload`, look. Needs a restart: settings read once as a map loads (lt2's bake folder, its materials table's file), the auto
 exposure's kernels (not reloaded), and on RADV a reload reads the plain kernels in the RADV forms' place (the same
 file names). With `debug.agent_link` off nothing of this runs: the game sends no command.
 

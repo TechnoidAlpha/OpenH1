@@ -21,7 +21,7 @@ lane D's grid stays bound (its narrow image reads as no fog).
 */
 
 #include "xgpu_vulkan_lt2.h"
-#include "xgpu_vulkan_lt_indirect.h"
+#include "xgpu_vulkan_lt.h"
 #include "host.h"
 #include "xgpu.h"
 

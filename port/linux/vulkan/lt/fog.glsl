@@ -1,11 +1,11 @@
-// Halo's fog as a participating medium lit by the pass's light (the volumetric fog: lt/indirect.glsl's GRID_COPY
+// Halo's fog as a participating medium lit by the pass's light (the volumetric fog: the old light pass's GRID_COPY
 // integrates it over the light grid's cells, lt/compose.frag applies it to the surfaces the material pass drew).
 //
 // The medium is the one Halo's own fog data describes, read exactly, with no knob of ours:
 // - the data: each window's fog (render.c's render_fog: the sky tag's atmospheric fog, its colour, maximum density
 //   D_a, start s and opaque distance o; the camera's cluster's planar fog from the BSP's fog palette, its plane, colour,
 //   maximum density D_p, maximum distance Z and maximum depth H), as rasterizer_xbox.c's window fog constants and
-//   the fog pass's combiner constants hand it to the backend (xgpu_vulkan_lt_indirect.c's xgpu_vulkan_lt_fog_given).
+//   the fog pass's combiner constants hand it to the backend (the old light pass's xgpu_vulkan_lt_fog_given).
 // - what Halo draws with it (rasterizer_xbox_environment_fog.c's fog pass, its combiners decoded): a seen point's
 //   colour c becomes c (1 - f_a) (1 - f_p) + A f_a (1 - (1 - e_a) f_p) + P f_p (1 - e_a f_a) (A, P the atmospheric
 //   and planar colours, e_a the atmospheric eye share: fog_shares, fog_eye_share), where f_a = D_a ramp((z - s) / (o - s)) (z the
@@ -26,7 +26,7 @@
 //   hue). It is the colour of open air in the sky's light. So a step's in-scattered light is the colour x (e0 there /
 //   e0_sky) x (T before - T after), e0 there with the bounce left out (fog_cell_light: the same quantity as e0_sky; the
 //   tag's lit colour already holds all that open air receives), e0_sky the open-air, unshadowed e0 the sky's own light gives (xgpu_vulkan_lt.c's
-//   lt_fog_sky: the suns' rows' power / 4; and the drawn sky's, the sky map's mean radiance, lt/indirect.glsl's
+//   lt_fog_sky: the suns' rows' power / 4; and the drawn sky's, the sky map's mean radiance, the old light pass's
 //   fog_reference; with HALO_LT_SKY_LIGHT=0 the tag's fills' power / 4 and dome's / 2 in its place): relative light. Open sunlit air at full
 //   coverage shows exactly the tag's colour, shadowed air and interiors less, lamps add. colour / e0_sky is no
 //   albedo: it tops 1 on several maps (b30's blue 1.5, b40 2.1, blood gulch 2.0), as the air is also lit by the
@@ -37,7 +37,7 @@
 // - not modelled, as Halo's medium is camera-relative: the medium's own shadow toward the lights, and light scattered
 //   more than once within it (the light it scatters is the scene's light: the suns', the lamps', the bounce's).
 
-// the fog's twelve numbers (the light grid's view row's texels 2-4, xgpu_vulkan_lt_indirect.c's indirect_grid; the GRID_COPY
+// the fog's twelve numbers (the light grid's view row's texels 2-4, the old light pass's indirect_grid; the GRID_COPY
 // draw's pass.indirect[0..2]): plane (n, d) with n . x = d on the fog plane; atmospheric (s, o, D_a, H); planar
 // (Z, D_p, the atmospheric colour, the planar colour: each its 8-bit r, g, b as r 65536 + g 256 + b, exact in a float)
 struct Fog
@@ -100,7 +100,7 @@ float fog_transmittance(Fog fog, vec3 eye, vec3 p, float z)
 // the atmospheric fog's share in front of the planar fog where both cover a point: Halo's atmospheric eye density
 // (rasterizer_xbox_environment_fog.c's _rasterizer_environment_fog_begin: the eye's height above the fog plane over
 // the atmospheric fog's maximum distance, clamped to [0, 1]), this frame's; 1 where the fog's atmosphere is dominant
-// (dominant: the backend's word from the game's fog pass, xgpu_vulkan_lt_indirect.c's fog_dominant)
+// (dominant: the backend's word from the game's fog pass, the old light pass's fog_dominant)
 float fog_eye_share(Fog fog, vec3 eye, float dominant)
 {
     if (dominant > 0.5)
@@ -131,7 +131,7 @@ vec2 fog_shares(vec2 f, float e)
 // transmittance 1 - N R(z) (where the densities are equal no ramp is drawn: R is 1 from the eye on, the layers
 // blended over the whole window as a layer at the eye). Its colour is a lit colour as the fog's (relative to the
 // sky's light, fog_step_scatter), its in-scattered light N times the ramp's, each step C (e0 there / e0_sky)
-// (R after - R before) (lt/indirect.glsl's grid_fog_screen). It is in front of the fog, as Halo draws it over the
+// (R after - R before) (the old light pass's grid_fog_screen). It is in front of the fog, as Halo draws it over the
 // fogged picture: linear' = (1 - N R)(T linear + S) + N S_R.
 // the fog screen's share of its coverage before view distance z (screen: near, far, r, the colour; r 0 none)
 float fog_screen_ramp(vec4 screen, float z)
@@ -144,7 +144,7 @@ float fog_screen_ramp(vec4 screen, float z)
 
 // a cell's light as the fog's colour is relative to it (fog_step_scatter): its e0 less the bounce, the same quantity
 // as e0_sky (the lights' direct light by their visibility there, the lamps, the dome where it is open). The cell keeps
-// that share's luminance, sky (lt/indirect.glsl's grid_main); its colour is taken as e0's
+// that share's luminance, sky (the old light pass's grid_main); its colour is taken as e0's
 vec3 fog_cell_light(vec3 e0, float sky)
 {
     float whole = dot(e0, vec3(0.2126, 0.7152, 0.0722));

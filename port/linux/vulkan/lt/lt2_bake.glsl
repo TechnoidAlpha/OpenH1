@@ -54,6 +54,11 @@
 // move, xgpu_vulkan_rt.c's rt_instance_of)
 #define RT_MASK_STRUCTURE 0x01u
 #define LT2_BAKE_MASK_STILL 0x41u
+// (the instances the walks below meet: the still world's, but where an includer names others first: lt2's reference,
+// lt/lt2_reference.comp, the whole scene's)
+#ifndef LT2_BAKE_MASK_TRACED
+#define LT2_BAKE_MASK_TRACED LT2_BAKE_MASK_STILL
+#endif
 
 // ---------- the work's texel
 
@@ -284,7 +289,7 @@ vec3 lt2_bake_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
 {
     vec3 through = vec3(1.0);
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_BAKE_MASK_STILL, origin, 0.0,
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
         d, t_max))
     {
         vec3 let_through;
@@ -317,7 +322,7 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
     hit.through = vec3(1.0);
     hit.instance = 0u;
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_STILL, origin, 0.0, d, t_max))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_TRACED, origin, 0.0, d, t_max))
     {
         vec3 unused;
         if (lt2_bake_candidate(q, d, cone, unused))
@@ -331,7 +336,7 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
         hit.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     }
     rayQueryEXT again;
-    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_STILL, origin, 0.0,
+    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
         d, hit.t))
     {
         vec3 let_through;

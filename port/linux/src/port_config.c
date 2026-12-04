@@ -589,11 +589,12 @@ static const struct config_setting config_settings[] =
 	{ "display.ray_traced_lighting", _config_boolean, "false", "HALO_RAY_TRACED_LIGHTING", _environment_value,
 		_platform_all,
 		"Experimental: the level's lights, the flashlight and the sun traced on\n"
-		"the GPU (one light-transport pass through a denoiser), with the enhanced\n"
-		"dynamic lights' newer light model. Still in progress: expect visual bugs\n"
-		"and a lower frame rate. Vulkan where the GPU has ray queries, with\n"
-		"display.dynamic_lights \"enhanced\"; off elsewhere. Off, nothing of it\n"
-		"runs (port/linux/game/lt_lights.h)." },
+		"the GPU, with the enhanced dynamic lights' newer light model: the still\n"
+		"world's light baked once as a level loads (kept in the cache folder for\n"
+		"its next load), what moves or changes traced each frame (docs/lt2.md).\n"
+		"Still in progress: expect visual bugs and a lower frame rate. Vulkan\n"
+		"where the GPU has ray queries, with display.dynamic_lights \"enhanced\";\n"
+		"off elsewhere. Off, nothing of it runs (port/linux/game/lt_lights.h)." },
 	{ "display.rt_auto_exposure", _config_boolean, "true", "HALO_RT_AUTO_EXPOSURE", _environment_value, _platform_all,
 		"With display.ray_traced_lighting: the view's exposure follows its\n"
 		"light part of the way, as eyes adapt between a room and the outdoors,\n"

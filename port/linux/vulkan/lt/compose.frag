@@ -8,7 +8,7 @@
 // (with lt2, + highlight * specular_pass_albedo: the lights' highlight, rgb, at classic's specular pass's own albedo)
 // then seen through the fog (lt/fog.glsl: the medium Halo's fog data describes, lit by the pass's light): the
 // transmittance T from the eye to the pixel's point, exact at its point, and the light the medium scatters toward the
-// eye in front of it, S (the light grid's fog layout, xgpu_vulkan_lt_indirect.c's indirect_grid, read at the pixel's place and view
+// eye in front of it, S (the light grid's fog layout, the old light pass's indirect_grid, read at the pixel's place and view
 // distance as the transparents read the grid):
 //   linear' = T linear + S
 // written as the window's colour in Halo's gamma (its framebuffer's 1 / 2.2: what the passes it replaces wrote, the
@@ -80,7 +80,7 @@ layout(location = 0) out vec4 result;
 #define GRID_HEIGHT 90
 #define GRID_DEPTH 64
 #define GRID_FOG_TEXEL 2
-// (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON: the first-person weapon's projection is its own, lt/e1.frag's)
+// (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON: the first-person weapon's projection is its own, the old light pass's)
 #define RECEIVER_FIRST_PERSON 65535u
 
 // the light grid's quarter at view distance z, trilinear between the 8 cells about the pixel's place

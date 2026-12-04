@@ -344,7 +344,7 @@ unsigned int world_rt_gel_slot(long bitmap_group);
 /* the first-person weapon's and hands' owner, as a ray-traced lighting
 pixel's receiver: none of the instances' (an object's datum index is far
 below 0xFFFE, the game's object pool's), nor the structure's 0, and the
-same in the low 16 bits the denoiser's guides keep (lt/e1.frag's
+same in the low 16 bits the denoiser's guides keep (the old light pass's
 RECEIVER_FIRST_PERSON: its pixels are found by the weapon's own projection
 and lit from the eye) */
 #define WORLD_RT_OWNER_FIRST_PERSON 0xFFFFul

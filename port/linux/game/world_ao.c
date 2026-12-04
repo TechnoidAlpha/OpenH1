@@ -756,7 +756,7 @@ void world_ao_prepass_end(short x0, short y0, short x1, short y1, float const ca
 
 	/* (the first-person weapon's projection, drawn in the walk by now, as
 	camera[2].w: its screen tangents over the view's, by which the pass
-	finds its pixels' places (lt/e1.frag's pixel_point); 1 the view's) */
+	finds its pixels' places (the old light pass's pixel_point); 1 the view's) */
 	memcpy(given, camera, sizeof(given));
 	given[2][3] = viewmodel_projection_tangent_scale();
 	/* (the previous frame's occlusion reprojected only where one window
