@@ -139,6 +139,14 @@ void xgpu_vulkan_fsr_destroy(void)
 {
 }
 
+/* display.temporal_aa "fsr" by AMD's FSR 4 (xgpu_vulkan_fsr4.c): never
+wanted over the fake device, which is made as before */
+int xgpu_vulkan_fsr4_wanted(uint32_t vendor)
+{
+	(void)vendor;
+	return 0;
+}
+
 /* display.temporal_aa "dlss" (xgpu_vulkan_dlss.c): its module never loaded
 over the fake device */
 int xgpu_vulkan_dlss_load(void)
