@@ -62,6 +62,7 @@ its swapchain.
 #include "xgpu_vulkan_lt2_effects.h"
 #include "xgpu_vulkan_lt2_lights_grid.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
@@ -8414,7 +8415,10 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	counter = xgpu_vulkan_visibility_counter_take(record->slot, record->test);
 	if (counter < 0)
 		return;
-	if (xgpu_vulkan_lt_indirect_rays(record, (uint32_t)counter))
+	/* (with lt2, its own kernel: the old pass draws no light to trace them
+	with) */
+	if (xgpu_vulkan_lt2_on() ? xgpu_vulkan_lt2_visibility_rays(record, (uint32_t)counter) :
+		xgpu_vulkan_lt_indirect_rays(record, (uint32_t)counter))
 		targets_bind();
 	stream.uniforms_dirty = 1;
 }

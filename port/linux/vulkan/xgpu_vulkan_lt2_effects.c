@@ -40,6 +40,7 @@ The lane's row: x the quads (0 none), yzw the eye they were drawn for.
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_effects.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 
@@ -805,6 +806,8 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 	uint32_t groups[3] = { EFFECTS_TILE / 8u, EFFECTS_TILE / 8u, 1u }, own[4];
 	int written = LT2_IMAGE_OWN_EFFECTS, k;
 
+	/* (the frame kept for the visibility tests' rays drawn after it) */
+	xgpu_vulkan_lt2_visibility_keep(frame);
 	/* (the structure, the quads and the atlas in their slots since the
 	frame's begin; here the new tiles' copies alone, each its source in the
 	slot after the atlas, then out of it) */
@@ -839,6 +842,7 @@ void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_effects_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_effects_atlas.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_visibility_rays.comp");
 	if (effects_debug() > 0)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_effects_debug.comp");
 }

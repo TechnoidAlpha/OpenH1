@@ -1340,6 +1340,9 @@ void xgpu_vulkan_visibility_end(uint32_t slot, float area, uint32_t number);
 draw set's counts (binding 4, zero now), read with the frame's other
 counts and published with number, in the GPU's units (area 1); -1 none */
 int64_t xgpu_vulkan_visibility_counter_take(uint32_t slot, uint32_t number);
+/* (lt2's visibility rays: xgpu_vulkan_lt2_visibility.c) the buffer those
+words are in, as a kernel adds to them (NULL none) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_visibility_counts(void);
 /* where each slot's latest count is written, divided by its area (a count
 of the game's pixels, as the game reads it; any thread), then, after
 XGPU_VULKAN_VISIBILITY_SLOTS counts, the number of the test each count is

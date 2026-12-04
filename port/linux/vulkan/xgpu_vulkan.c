@@ -5210,6 +5210,11 @@ int64_t xgpu_vulkan_visibility_counter_take(uint32_t slot, uint32_t number)
 	return (int64_t)word;
 }
 
+struct xgpu_vulkan_buffer *xgpu_vulkan_visibility_counts(void)
+{
+	return vk.samples;
+}
+
 void xgpu_vulkan_visibility_begin(void)
 {
 	vk.test_active = 1;
