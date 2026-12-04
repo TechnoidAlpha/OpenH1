@@ -12,6 +12,7 @@ so the audio callback is handed to a thread that has one.
 */
 
 #include "host.h"
+#include "host_input.h"
 
 #include <SDL3/SDL.h>
 #include <pthread.h>
@@ -33,25 +34,6 @@ int host_app_audio_output_latency(void);
 #ifdef __ANDROID__
 /* host_main.c: the fraction of the screen's pixels the game draws at */
 float host_app_render_scale(void);
-#endif
-#if defined(__APPLE__) && !TARGET_OS_IPHONE
-/* the system's own state of the keys and mouse buttons
-(host_sdl_input_held) */
-#define HOST_SYSTEM_KEYS 1
-/* CoreGraphics's (CGEventSource.h, whose headers host.h's names collide
-with): the session's state of a key, by its key code, and of a mouse
-button */
-typedef uint16_t CGKeyCode;
-typedef uint32_t CGMouseButton;
-typedef int32_t CGEventSourceStateID;
-#define kCGEventSourceStateCombinedSessionState 0
-#define kCGMouseButtonLeft 0
-#define kCGMouseButtonRight 1
-#define kCGMouseButtonCenter 2
-extern bool CGEventSourceKeyState(CGEventSourceStateID state, CGKeyCode key);
-extern bool CGEventSourceButtonState(CGEventSourceStateID state, CGMouseButton button);
-/* each scancode's key code (its event's raw code), as last seen down */
-static uint16_t system_key_codes[SDL_SCANCODE_COUNT];
 #endif
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
 /* port/macos/host_app.m: the updater's (weak: the Metal tests and the
@@ -525,129 +507,34 @@ int host_sdl_poll_event(void *event)
 		}
 	}
 #endif
-#ifdef HOST_SYSTEM_KEYS
-	/* (each key's place on the keyboard, as the system's state names it:
-	host_sdl_input_held) */
-	if (host_event.type == SDL_EVENT_KEY_DOWN && host_event.key.scancode < SDL_SCANCODE_COUNT)
-		system_key_codes[host_event.key.scancode] = host_event.key.raw;
-#endif
 	guest_event_from_host(event, &host_event);
 	return 1;
 }
 
 /* ---------- the keys and buttons held */
 
-#ifdef HOST_SYSTEM_KEYS
-/* the system's own state of a key, by its place on the keyboard (the
-key's raw code in SDL's events, a modifier's from the table: SDL's events
-of the modifiers carry none); -1 where it is not known (an ISO keyboard's
-two keys whose codes SDL exchanges, a key not seen down) */
-static int system_key_held(int scancode)
+/* the keys and mouse buttons held now, as each layer says (host_input.h: a
+bit each), for the guest's reading of its input (sdl_platform.c:
+input_held_take): SDL's state (SDL_GetKeyboardState, SDL_GetMouseState),
+made from its events, and the system's own (host_keys_read: macOS's,
+Windows's, the X server's), which a lost event does not leave held.
+keys[scancode] for count scancodes, buttons[button] by SDL's numbers for
+button_count; returns the layers read for the keys (bits 0-7), for the
+buttons (8-15), and the buttons the system's layers can say anything of
+(16-23, the left's bit 0). Read on the window's thread, as SDL is. */
+uint32_t host_sdl_input_state(uint8_t *keys, int count, uint8_t *buttons, int button_count)
 {
-	int code;
-
-	switch (scancode)
-	{
-	case SDL_SCANCODE_LSHIFT: code = 56; break;
-	case SDL_SCANCODE_RSHIFT: code = 60; break;
-	case SDL_SCANCODE_LCTRL: code = 59; break;
-	case SDL_SCANCODE_RCTRL: code = 62; break;
-	case SDL_SCANCODE_LALT: code = 58; break;
-	case SDL_SCANCODE_RALT: code = 61; break;
-	case SDL_SCANCODE_LGUI: code = 55; break;
-	case SDL_SCANCODE_RGUI: code = 54; break;
-	default:
-		code = system_key_codes[scancode];
-		if (!code || code == 10 || code == 50 || code > 127)
-			return -1;
-		break;
-	}
-	return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)code) ? 1 : 0;
-}
-
-/* the system's own state of a mouse button (SDL's numbering), -1 where it
-is not known */
-static int system_button_held(int button)
-{
-	static const int buttons[] = { -1, kCGMouseButtonLeft, kCGMouseButtonCenter, kCGMouseButtonRight, 3, 4 };
-
-	if (button <= 0 || button >= (int)(sizeof(buttons) / sizeof(buttons[0])))
-		return -1;
-	return CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, (CGMouseButton)buttons[button]) ? 1 : 0;
-}
-
-/* how long SDL may hold what the system has let go of before it counts as
-let go: its event can be that long on the way on a loaded machine (it then
-lets go as it comes, and nothing is lost) */
-#define SYSTEM_RELEASE_NS 250000000ull
-#endif
-
-/* what SDL holds now (SDL_GetKeyboardState, SDL_GetMouseState), for the
-game's held keys and buttons, which its events alone could leave held when
-an event is lost (sdl_platform.c: platform_pump_events): keys[scancode],
-for count scancodes, bit 0 when SDL holds the key, bit 1 when the system
-has had it up for SYSTEM_RELEASE_NS though SDL holds it (macOS, whose key
-up can fail to come); the mouse buttons SDL holds (SDL_BUTTON_MASK) in the
-low 16 bits returned, those the system has had up so long in the high 16.
-The system's state of a key (or a button) counts only once it has been
-seen to agree with SDL's that it is held: where the app may not read it, it
-says every key is up, and nothing is let go of. */
-uint32_t host_sdl_input_held(uint8_t *keys, int count)
-{
-	int numkeys = 0, scancode;
+	int numkeys = 0, scancode, button;
 	const bool *state = SDL_GetKeyboardState(&numkeys);
-	uint32_t buttons = (uint32_t)SDL_GetMouseState(NULL, NULL) & 0xffffu;
-#ifdef HOST_SYSTEM_KEYS
-	static uint64_t key_up_since[SDL_SCANCODE_COUNT], button_up_since[16];
-	static uint8_t key_readable[SDL_SCANCODE_COUNT], button_readable[16];
-	uint64_t now = SDL_GetTicksNS();
-	int button;
-#endif
+	SDL_MouseButtonFlags held = SDL_GetMouseState(NULL, NULL);
 
 	if (count > SDL_SCANCODE_COUNT)
 		count = SDL_SCANCODE_COUNT;
 	for (scancode = 0; scancode < count; scancode++)
-	{
-		keys[scancode] = scancode < numkeys && state && state[scancode] ? 1 : 0;
-#ifdef HOST_SYSTEM_KEYS
-		if (keys[scancode])
-		{
-			int system = system_key_held(scancode);
-
-			if (system == 1)
-				key_readable[scancode] = 1;
-			if (system != 0)
-				key_up_since[scancode] = 0;
-			else if (!key_up_since[scancode])
-				key_up_since[scancode] = now;
-			else if (key_readable[scancode] && now - key_up_since[scancode] >= SYSTEM_RELEASE_NS)
-				keys[scancode] |= 2;
-		}
-		else
-			key_up_since[scancode] = 0;
-#endif
-	}
-#ifdef HOST_SYSTEM_KEYS
-	for (button = 1; button < 16; button++)
-	{
-		if (buttons & SDL_BUTTON_MASK(button))
-		{
-			int system = system_button_held(button);
-
-			if (system == 1)
-				button_readable[button] = 1;
-			if (system != 0)
-				button_up_since[button] = 0;
-			else if (!button_up_since[button])
-				button_up_since[button] = now;
-			else if (button_readable[button] && now - button_up_since[button] >= SYSTEM_RELEASE_NS)
-				buttons |= (uint32_t)SDL_BUTTON_MASK(button) << 16;
-		}
-		else
-			button_up_since[button] = 0;
-	}
-#endif
-	return buttons;
+		keys[scancode] = scancode < numkeys && state && state[scancode] ? HOST_INPUT_SDL : 0;
+	for (button = 0; button < button_count; button++)
+		buttons[button] = button >= 1 && button <= 32 && (held & SDL_BUTTON_MASK(button)) ? HOST_INPUT_SDL : 0;
+	return (host_keys_read(keys, count, buttons, button_count) | HOST_INPUT_SDL | HOST_INPUT_SDL << 8);
 }
 
 /* ---------- gamepads */

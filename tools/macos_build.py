@@ -89,8 +89,9 @@ MACOS_BUNDLE_ID = "com.openh1.openh1"
 # mouse's own counts (host_raw_mouse.m: GameController),
 # the output device's kind (port/android/host/host_audio_route.c: CoreAudio),
 # the sound's output unit (port/macos/host_audio_output.c: AudioToolbox), and
-# the keys' and mouse buttons' state (port/android/host/host_sdl.c: CoreGraphics)
-MACOS_FRAMEWORKS = "-framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreGraphics -framework ImageIO -framework GameController -framework CoreAudio -framework AudioToolbox -lcompression"
+# the keys' and mouse buttons' state (port/android/host/host_keys.c:
+# CoreGraphics, and Carbon's HIToolbox for the keyboard's kind)
+MACOS_FRAMEWORKS = "-framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreGraphics -framework Carbon -framework ImageIO -framework GameController -framework CoreAudio -framework AudioToolbox -lcompression"
 
 # (port/android/host's: those of the Android app alone, the fixed low
 # memory and Linux's system calls, which port/macos and host_memory_base.c

@@ -2329,6 +2329,10 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 	/* (the events are read on this thread, the main one: on macOS also
 	the window's own, without which it never comes on screen) */
 	platform_event_thread = SDL_GetCurrentThreadID();
+	/* (whether it has the focus already: else its event says so) */
+	pthread_mutex_lock(&input_lock);
+	input_state.focused = (SDL_GetWindowFlags(platform_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+	pthread_mutex_unlock(&input_lock);
 	platform_mouse_capture(TRUE);
 	return TRUE;
 }
@@ -3281,11 +3285,9 @@ static void queue_test_keystroke(BYTE virtual_key, CHAR ascii)
 	}
 }
 
-/* (input_lock) Return held by test_menu_keys, and the mouse buttons held by
-the scripted player's mouse (halo_test_input_pump, a bit each), which no
-events hold (input_held_reconcile leaves them) */
+/* (input_lock) Return held by test_menu_keys, which no keyboard holds: held
+again after each take of the keys held (input_held_take) */
 static int test_enter_held;
-static unsigned int test_buttons_held;
 
 /* (input_lock) debug.test_input "menu:...": its "type:" and "enter"
 (platform_test_menu_keys), as the keyboard would type them: the letters'
@@ -3309,11 +3311,9 @@ static void test_menu_keys(void)
 		if (enter)
 			queue_test_keystroke(0x0d, '\r');
 	}
-	if (enter != test_enter_held)
-	{
-		test_enter_held = enter;
-		input_state.keys[SDL_SCANCODE_RETURN] = (unsigned char)enter;
-	}
+	test_enter_held = enter;
+	if (test_enter_held)
+		input_state.keys[SDL_SCANCODE_RETURN] = 1;
 }
 
 #ifndef HALO_ANDROID
@@ -3916,9 +3916,9 @@ static void orientation_apply(void)
 #endif
 
 #ifdef HALO_GUEST
-/* port/android/guest/runtime/guest_host.h: the keys and mouse buttons SDL
-holds, and those the system has had up a while (host_sdl.c) */
-unsigned int host_sdl_input_held(unsigned char *keys, int count);
+/* port/android/guest/runtime/guest_host.h: the keys and mouse buttons held
+now, as SDL and the system each say (host_sdl.c) */
+unsigned int host_sdl_input_state(unsigned char *keys, int count, unsigned char *buttons, int button_count);
 #endif
 
 /* (the input trace's clock: input_trace.c) */
@@ -3986,77 +3986,347 @@ static void input_trace_event(const SDL_Event *event)
 	}
 }
 
-/* (input_lock, once a window's events are taken) The keys and mouse
-buttons held are what the events left held, and an event can be lost on
-its way (SDL's queue full, which drops its events but keeps its state; a
-loop that takes the events and drops them, as a download's window does:
-updater.c), or never come (macOS lets a key's release go astray: the
-system's state has the key up, SDL's still down). A key or button held
-counts only while SDL (host_sdl_input_held: SDL_GetKeyboardState,
-SDL_GetMouseState) holds it too, and, on macOS, while the system has not
-had it up for a while; what is let go of here is traced, logged, and the
-last seconds of the trace logged with it (once a minute). Only what is held
-is let go of: a key's press still counts once, latched (keys_pressed), and
-nothing is held that its events did not hold. What a scripted run holds
-(test_enter_held, test_buttons_held) stays. */
-static void input_held_reconcile(void)
+/* ---------- the keys and mouse buttons held
+
+The keys and mouse buttons the game holds are those the system holds as it
+takes its input (input_held_take, at the end of each pump of the window's
+events, which each reading of the input follows: xinput_sdl.c), not those
+the events left held: an event lost on its way (SDL's queue full; a loop
+that takes the events and drops them) or never sent (macOS's release of a
+key, which leaves SDL's own state held too) leaves nothing held. The
+events bring the presses alone: a key pressed and let go of between two
+takes still counts once, latched (keys_pressed), and a press counts at the
+reading that follows its event, as before.
+
+Each system's state is read beside SDL's (host_sdl_input_state; host_keys.c
+says how): macOS's HID system's and session's, the X server's (Linux under
+X11 and Xwayland: the Steam Deck's), Windows's. A layer is read once it has
+been seen to hold a press SDL holds (a press of a key other than a
+modifier, still held at the take), and no longer once it has not held
+INPUT_SOURCE_MISSES of them running: macOS lets no app without Input
+Monitoring read its state (it says every key is up), and the HID system's
+does not see the keys a remote desktop posts. Until then, and where there
+is no such layer (native Wayland, whose compositor sends the keys held as
+the window takes the focus; Android; iOS), the keys held are SDL's own
+state, which its events make. Each change of the layer read is logged and
+traced.
+
+Nothing is held while the window lacks the focus, and a key or button
+already down as it takes the focus (pressed in another window) is ignored
+until it is let go of; the mouse's buttons likewise as they come back to
+the game from the menus' pointer (the click that closes a menu fires
+nothing). Where a key's events and the layer read disagree is traced
+(input_trace.c), and a release that never came is logged with the trace's
+last seconds: that is how a key would have stuck. */
+
+/* the system's layers (host_input.h's), in the order they are read: the
+HID system's (macOS: the keyboards themselves), the X server's, Windows's,
+then the session's (macOS: with the events programs post, read only for
+the keys SDL holds) */
+static const int input_sources[] =
 {
-	static unsigned char held[SDL_SCANCODE_COUNT];
-	static Uint64 logged_ms;
-	unsigned int buttons;
-	int scancode, button, released = 0;
+	INPUT_SOURCE_HID, INPUT_SOURCE_X11, INPUT_SOURCE_WINDOWS, INPUT_SOURCE_SESSION,
+};
+#define INPUT_SOURCE_COUNT ((int)(sizeof(input_sources) / sizeof(input_sources[0])))
+/* a layer that has not held this many presses SDL held, running, is not
+read */
+#define INPUT_SOURCE_MISSES 4
 
-#ifdef HALO_GUEST
-	buttons = host_sdl_input_held(held, SDL_SCANCODE_COUNT);
-#else
+/* (input_lock) the keys' [0] and the mouse's buttons' [1] layers: each
+seen to hold a press SDL held (1), not to hold them (-1) or neither yet (0),
+the presses each has not held running, and the layer read */
+static struct input_trust
+{
+	signed char trusted[INPUT_SOURCE_COUNT];
+	unsigned char misses[INPUT_SOURCE_COUNT];
+	int read;
+} input_trust[2] = { { { 0 }, { 0 }, INPUT_SOURCE_SDL }, { { 0 }, { 0 }, INPUT_SOURCE_SDL } };
+
+/* (input_lock) each key and mouse button: as its events left it (for the
+trace), pressed (down, no repeat) since the last take, ignored until let go
+of (down as the focus came), and whether its events and the layer read
+disagreed at the last take (1; 2 once logged) and since when */
+static unsigned char keys_by_events[SDL_SCANCODE_COUNT], keys_fresh[SDL_SCANCODE_COUNT],
+	keys_ignored[SDL_SCANCODE_COUNT], keys_disagreed[SDL_SCANCODE_COUNT];
+static unsigned char buttons_by_events[PLATFORM_MOUSE_BUTTON_COUNT], buttons_fresh[PLATFORM_MOUSE_BUTTON_COUNT],
+	buttons_ignored[PLATFORM_MOUSE_BUTTON_COUNT], buttons_disagreed[PLATFORM_MOUSE_BUTTON_COUNT];
+static Uint64 keys_disagreed_ms[SDL_SCANCODE_COUNT], buttons_disagreed_ms[PLATFORM_MOUSE_BUTTON_COUNT];
+/* a key its events hold but the layer read has up this long is logged: its
+release never came (a shorter while is its release on its way, or a press
+read before its event) */
+#define INPUT_STUCK_LOG_MS 500
+/* (input_lock) the window has taken the focus since the last take (and as
+it starts): what is down then is ignored until let go of */
+static BOOL input_focus_came = TRUE;
+/* (input_lock) the mouse's buttons were the game's at the last take */
+static BOOL input_buttons_were_game;
+/* when a release that never came was last logged with the trace */
+static Uint64 input_stuck_logged_ms;
+
+/* (input_lock) a press SDL holds at the take: whether each layer read
+(sources) holds it too (layers) */
+static void input_source_saw(struct input_trust *trust, int buttons, unsigned int sources, unsigned int layers)
+{
+	int index;
+
+	for (index = 0; index < INPUT_SOURCE_COUNT; index++)
 	{
-		int count = 0;
-		const bool *state = SDL_GetKeyboardState(&count);
+		int source = input_sources[index];
 
-		for (scancode = 0; scancode < SDL_SCANCODE_COUNT; scancode++)
-			held[scancode] = scancode < count && state && state[scancode] ? 1 : 0;
-		buttons = (unsigned int)SDL_GetMouseState(NULL, NULL) & 0xffffu;
+		if (!(sources & (unsigned int)source))
+			continue;
+		if (layers & (unsigned int)source)
+		{
+			trust->misses[index] = 0;
+			trust->trusted[index] = 1;
+		}
+		else if (trust->misses[index] < INPUT_SOURCE_MISSES && ++trust->misses[index] == INPUT_SOURCE_MISSES &&
+			trust->trusted[index] >= 0)
+		{
+			trust->trusted[index] = -1;
+			input_trace_source(buttons, source, 1);
+			platform_log("input: %s state of the %s did not hold %d presses SDL held: not read", input_source_name(source),
+				buttons ? "mouse's buttons" : "keys", INPUT_SOURCE_MISSES);
+		}
 	}
-#endif
-	for (scancode = 0; scancode < SDL_SCANCODE_COUNT; scancode++)
-	{
-		int by;
+}
 
-		if (!input_state.keys[scancode] || ((held[scancode] & 1) && !(held[scancode] & 2)))
-			continue;
-		if (scancode == SDL_SCANCODE_RETURN && test_enter_held)
-			continue;
-		by = held[scancode] & 1 ? INPUT_TRACE_RELEASED_BY_SYSTEM : INPUT_TRACE_RELEASED_BY_SDL;
-		input_state.keys[scancode] = 0;
-		input_trace_release(scancode, by);
-		platform_log("input: %s held by its events, but %s; let go of", SDL_GetScancodeName((SDL_Scancode)scancode),
-			by == INPUT_TRACE_RELEASED_BY_SYSTEM ? "the system has it up" : "SDL has it up");
-		released++;
+/* (input_lock) the layer the keys (or buttons) held are read from: the
+first trusted of those there are (sources), else SDL's */
+static int input_source_read(struct input_trust *trust, int buttons, unsigned int sources)
+{
+	int index, read = INPUT_SOURCE_SDL;
+
+	for (index = 0; index < INPUT_SOURCE_COUNT; index++)
+	{
+		if ((sources & (unsigned int)input_sources[index]) && trust->trusted[index] > 0)
+		{
+			read = input_sources[index];
+			break;
+		}
+	}
+	if (read != trust->read)
+	{
+		trust->read = read;
+		input_trace_source(buttons, read, 0);
+		platform_log("input: the %s held are read from %s state", buttons ? "mouse's buttons" : "keys",
+			input_source_name(read));
+	}
+	return read;
+}
+
+/* (input_lock) a key's or button's events and the layer read: traced
+where they begin or end disagreeing, and a release that never came logged
+(with the trace's last seconds, once a minute) */
+static void input_held_compare(int input, int source, int events_held, int held, unsigned char *disagreed,
+	Uint64 *since_ms)
+{
+	int disagree = (events_held != 0) != (held != 0);
+	char name[64];
+
+	if (disagree != (*disagreed != 0))
+	{
+		*disagreed = (unsigned char)disagree;
+		*since_ms = SDL_GetTicks();
+		input_trace_disagree(input, source, events_held, held);
+	}
+	if (*disagreed != 1 || !events_held || SDL_GetTicks() - *since_ms < INPUT_STUCK_LOG_MS)
+		return;
+	*disagreed = 2;
+	halo_input_name(input, name, sizeof(name));
+	platform_log("input: %s held by its events, but %s state has it up: its release never came", name,
+		input_source_name(source));
+	if (!input_stuck_logged_ms || SDL_GetTicks() - input_stuck_logged_ms >= 60000)
+	{
+		input_stuck_logged_ms = SDL_GetTicks();
+		input_trace_log("a key or button its events left held is up", 10);
+	}
+}
+
+/* whether this is a scripted run of the menus, which takes its own clicks
+alone (test_menu_mouse) */
+static BOOL input_menus_scripted(void)
+{
+#ifndef HALO_ANDROID
+	return test_menu_run();
+#else
+	return FALSE;
+#endif
+}
+
+/* whether the mouse's buttons are the game's: not the menus' pointer's,
+the scoreboard's, or a scripted run's of the menus */
+static BOOL input_buttons_game(void)
+{
+	return !input_state.ui_pointer && !scoreboard_pointer_active && !input_menus_scripted();
+}
+
+/* (input_lock) the keys and mouse buttons held, from what each layer says
+holds them now (keys[scancode] and buttons[button]: INPUT_SOURCE_* bits;
+sources: host_sdl_input_state's) */
+static void input_held_take(const unsigned char *keys, const unsigned char *buttons, unsigned int sources)
+{
+	unsigned int key_sources = sources & 0xffu, button_sources = (sources >> 8) & 0xffu;
+	unsigned int buttons_covered = (sources >> 16) & 0xffu;
+	BOOL game = input_buttons_game();
+	BOOL buttons_came = input_focus_came || (game && !input_buttons_were_game);
+	int scancode, button, source;
+
+	/* (the presses SDL holds, which tell whether a layer can be read; a
+	modifier's say nothing of the others: macOS's may be read where the
+	other keys' are not) */
+	for (scancode = 0; scancode < SDL_SCANCODE_LCTRL; scancode++)
+	{
+		if (keys_fresh[scancode] && (keys[scancode] & INPUT_SOURCE_SDL))
+			input_source_saw(&input_trust[0], 0, key_sources, keys[scancode]);
 	}
 	for (button = 1; button < PLATFORM_MOUSE_BUTTON_COUNT; button++)
 	{
-		unsigned int mask = SDL_BUTTON_MASK(button);
-		int by;
-
-		if (!input_state.mouse_buttons[button])
-			test_buttons_held &= ~(1u << button);
-		if (!input_state.mouse_buttons[button] || ((buttons & mask) && !(buttons & (mask << 16))) ||
-			(test_buttons_held & (1u << button)))
+		if (buttons_fresh[button] && (buttons[button] & INPUT_SOURCE_SDL) &&
+			(buttons_covered & SDL_BUTTON_MASK(button)))
 		{
-			continue;
+			input_source_saw(&input_trust[1], 1, button_sources, buttons[button]);
 		}
-		by = buttons & mask ? INPUT_TRACE_RELEASED_BY_SYSTEM : INPUT_TRACE_RELEASED_BY_SDL;
-		input_state.mouse_buttons[button] = 0;
-		input_trace_release(INPUT_MOUSE + button, by);
-		platform_log("input: mouse button %d held by its events, but %s; let go of", button,
-			by == INPUT_TRACE_RELEASED_BY_SYSTEM ? "the system has it up" : "SDL has it up");
-		released++;
 	}
-	if (released && (!logged_ms || SDL_GetTicks() - logged_ms >= 60000))
+	source = input_source_read(&input_trust[0], 0, key_sources);
+	for (scancode = 0; scancode < SDL_SCANCODE_COUNT; scancode++)
 	{
-		logged_ms = SDL_GetTicks();
-		input_trace_log("a key or button its events left held was let go of", 10);
+		int down = (keys[scancode] & source) != 0;
+
+		if (!down)
+			keys_ignored[scancode] = 0;
+		/* (down as the focus came: pressed elsewhere, unless its press came
+		after the focus did; SDL's own presses of the modifiers held as the
+		focus comes, on X11, are no presses) */
+		else if (input_focus_came && !keys_ignored[scancode] &&
+			!(keys_fresh[scancode] && scancode < SDL_SCANCODE_LCTRL))
+		{
+			keys_ignored[scancode] = 1;
+			keys_pressed[scancode] = 0;
+			input_trace_ignored(scancode);
+		}
+		input_state.keys[scancode] = (unsigned char)(input_state.focused && down && !keys_ignored[scancode]);
+		if (input_state.focused && !keys_ignored[scancode])
+			input_held_compare(scancode, source, keys_by_events[scancode], down, &keys_disagreed[scancode],
+				&keys_disagreed_ms[scancode]);
+		keys_fresh[scancode] = 0;
 	}
+	source = input_source_read(&input_trust[1], 1, button_sources);
+	for (button = 1; button < PLATFORM_MOUSE_BUTTON_COUNT; button++)
+	{
+		int read = buttons_covered & SDL_BUTTON_MASK(button) ? source : INPUT_SOURCE_SDL;
+		int down = (buttons[button] & read) != 0;
+
+		if (!down)
+			buttons_ignored[button] = 0;
+		else if (buttons_came && !buttons_ignored[button] && !(input_focus_came && buttons_fresh[button]))
+		{
+			buttons_ignored[button] = 1;
+			mouse_buttons_pressed[button] = 0;
+			input_trace_ignored(INPUT_MOUSE + button);
+		}
+		input_state.mouse_buttons[button] = (unsigned char)(input_state.focused && game && down &&
+			!buttons_ignored[button]);
+		if (input_state.focused && game && !buttons_ignored[button])
+			input_held_compare(INPUT_MOUSE + button, read, buttons_by_events[button], down, &buttons_disagreed[button],
+				&buttons_disagreed_ms[button]);
+		/* (the menus' drag: platform_ui_pointer_read) */
+		if (!input_menus_scripted())
+			mouse_buttons_down = down ? mouse_buttons_down | 1u << button : mouse_buttons_down & ~(1u << button);
+		buttons_fresh[button] = 0;
+	}
+	input_buttons_were_game = game;
+	if (input_state.focused)
+		input_focus_came = FALSE;
+}
+
+/* (input_lock, the focus lost) nothing is held, pressed or ignored until
+it comes back */
+static void input_held_forget(void)
+{
+	memset(keys_by_events, 0, sizeof(keys_by_events));
+	memset(keys_fresh, 0, sizeof(keys_fresh));
+	memset(keys_ignored, 0, sizeof(keys_ignored));
+	memset(buttons_by_events, 0, sizeof(buttons_by_events));
+	memset(buttons_fresh, 0, sizeof(buttons_fresh));
+	memset(buttons_ignored, 0, sizeof(buttons_ignored));
+}
+
+/* (input_lock) a key's event: what its events say (for the trace), and a
+press, which counts once at the next reading whatever the keys held say
+then (keys_pressed); a key let go of is no longer ignored */
+static void input_held_key_event(int scancode, int down, int repeat)
+{
+	if (scancode < 0 || scancode >= SDL_SCANCODE_COUNT)
+		return;
+	keys_by_events[scancode] = (unsigned char)(down != 0);
+	if (!down)
+		keys_ignored[scancode] = 0;
+	else if (!keys_ignored[scancode])
+	{
+		keys_pressed[scancode] = 1;
+		if (!repeat)
+			keys_fresh[scancode] = 1;
+	}
+}
+
+/* (input_lock) a mouse button's event, wherever it goes (the menus' pointer
+too): a press tells whether the system's state of the buttons can be read,
+a release ends a button's being ignored */
+static void input_held_button_event(int button, int down)
+{
+	if (button < 0 || button >= PLATFORM_MOUSE_BUTTON_COUNT)
+		return;
+	if (!down)
+		buttons_ignored[button] = 0;
+	else
+		buttons_fresh[button] = 1;
+}
+
+/* (input_lock) a mouse button's event the game takes: what its events say,
+and a press, latched as a key's */
+static void input_held_button_game_event(int button, int down)
+{
+	if (button < 0 || button >= PLATFORM_MOUSE_BUTTON_COUNT)
+		return;
+	buttons_by_events[button] = (unsigned char)(down != 0);
+	if (down && !buttons_ignored[button])
+		mouse_buttons_pressed[button] = 1;
+}
+
+/* (input_lock) the window took the focus: what is down at the next take
+was pressed elsewhere, unless its press comes after this */
+static void input_held_focus_gained(void)
+{
+	input_focus_came = TRUE;
+	memset(keys_fresh, 0, sizeof(keys_fresh));
+	memset(buttons_fresh, 0, sizeof(buttons_fresh));
+}
+
+/* (input_lock, the window's events taken) the keys and buttons held, as
+the layers say now */
+static void input_held_read(void)
+{
+	static unsigned char keys[SDL_SCANCODE_COUNT];
+	unsigned char buttons[PLATFORM_MOUSE_BUTTON_COUNT];
+	unsigned int sources;
+
+#ifdef HALO_GUEST
+	sources = host_sdl_input_state(keys, SDL_SCANCODE_COUNT, buttons, PLATFORM_MOUSE_BUTTON_COUNT);
+#else
+	{
+		int count = 0, scancode, button;
+		const bool *state = SDL_GetKeyboardState(&count);
+		SDL_MouseButtonFlags held = SDL_GetMouseState(NULL, NULL);
+
+		for (scancode = 0; scancode < SDL_SCANCODE_COUNT; scancode++)
+			keys[scancode] = scancode < count && state && state[scancode] ? INPUT_SOURCE_SDL : 0;
+		for (button = 0; button < PLATFORM_MOUSE_BUTTON_COUNT; button++)
+			buttons[button] = button && (held & SDL_BUTTON_MASK(button)) ? INPUT_SOURCE_SDL : 0;
+		sources = INPUT_SOURCE_SDL | INPUT_SOURCE_SDL << 8;
+	}
+#endif
+	input_held_take(keys, buttons, sources);
 }
 
 /* (atexit, debug.input_trace) the trace as the game ends */
@@ -4125,6 +4395,9 @@ void platform_pump_events(void)
 #endif
 	while (SDL_PollEvent(&event))
 	{
+		/* (debug.drop_key_releases: each key's release lost on its way) */
+		if (event.type == SDL_EVENT_KEY_UP && config_boolean("debug.drop_key_releases"))
+			continue;
 		input_trace_event(&event);
 		switch (event.type)
 		{
@@ -4137,12 +4410,7 @@ void platform_pump_events(void)
 			if (event.key.down && !event.key.repeat && event.key.scancode != SDL_SCANCODE_F11 &&
 				event.key.scancode != SDL_SCANCODE_F12)
 				movie_skip_presses++;
-			if (event.key.scancode < SDL_SCANCODE_COUNT)
-			{
-				input_state.keys[event.key.scancode] = event.key.down;
-				if (event.key.down)
-					keys_pressed[event.key.scancode] = 1;
-			}
+			input_held_key_event((int)event.key.scancode, event.key.down, event.key.repeat);
 			if (binding_capture == _binding_capture_waiting && event.key.down && !event.key.repeat &&
 				event.key.scancode != SDL_SCANCODE_F11 && event.key.scancode != SDL_SCANCODE_F12)
 			{
@@ -4271,6 +4539,7 @@ void platform_pump_events(void)
 				else
 					mouse_buttons_down &= ~(1u << event.button.button);
 			}
+			input_held_button_event(event.button.button, event.button.down);
 			if (binding_capture == _binding_capture_waiting && event.button.down &&
 				event.button.button < PLATFORM_MOUSE_BUTTON_COUNT)
 			{
@@ -4329,12 +4598,7 @@ void platform_pump_events(void)
 				break;
 			}
 #endif
-			if (event.button.button < PLATFORM_MOUSE_BUTTON_COUNT)
-			{
-				input_state.mouse_buttons[event.button.button] = event.button.down;
-				if (event.button.down)
-					mouse_buttons_pressed[event.button.button] = 1;
-			}
+			input_held_button_game_event(event.button.button, event.button.down);
 			break;
 		/* (the system's on-screen keyboard's text, while a text field has it
 		up: its letters with a mark, which no key types) */
@@ -4400,6 +4664,7 @@ void platform_pump_events(void)
 			memset(keys_pressed, 0, sizeof(keys_pressed));
 			memset(input_state.mouse_buttons, 0, sizeof(input_state.mouse_buttons));
 			memset(mouse_buttons_pressed, 0, sizeof(mouse_buttons_pressed));
+			input_held_forget();
 			gamepad_presses_clear();
 			input_state.menu_back = FALSE;
 #ifndef HALO_ANDROID
@@ -4423,6 +4688,7 @@ void platform_pump_events(void)
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			input_state.focused = TRUE;
+			input_held_focus_gained();
 			look_at_clipboard = TRUE;
 			/* (Android drops the pointer capture when the app leaves the
 			foreground; take it back, as the desktop builds do) */
@@ -4522,20 +4788,11 @@ void platform_pump_events(void)
 		}
 	}
 #endif
-	input_held_reconcile();
+	input_held_read();
+	/* (a scripted run's keys and buttons, over the take: no keyboard holds
+	them) */
 	test_menu_keys();
-	{
-		unsigned char before[PLATFORM_MOUSE_BUTTON_COUNT];
-		int button;
-
-		memcpy(before, input_state.mouse_buttons, sizeof(before));
-		halo_test_input_pump(&input_state, mouse_buttons_pressed, keys_pressed);
-		for (button = 0; button < PLATFORM_MOUSE_BUTTON_COUNT; button++)
-		{
-			if (!before[button] && input_state.mouse_buttons[button])
-				test_buttons_held |= 1u << button;
-		}
-	}
+	halo_test_input_pump(&input_state, mouse_buttons_pressed, keys_pressed);
 	pthread_mutex_unlock(&input_lock);
 	looked_at_clipboard = TRUE;
 	platform_invite_clipboard(look_at_clipboard);

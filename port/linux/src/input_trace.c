@@ -12,9 +12,12 @@ from the report the player sends (F8: input.txt, report.c) or the log
     gamepads' buttons, their sticks and triggers as they cross a quarter of
     their range, gamepads coming and going, and the window's focus,
     visibility, fullscreen and the mouse entering and leaving it;
-  - each key or button the events left held that SDL (its state) or the
-    system (macOS's) says is up, and so is let go of (sdl_platform.c:
-    input_held_reconcile);
+  - each key or button whose events disagree with the layer the keys
+    held are read from (SDL's state, or the system's own: sdl_platform.c,
+    input_held_take), as it begins and ends: a release that never came
+    (its events hold it, the system has it up) is here; each key down as
+    the window took the focus, ignored until let go of; the layer read, as
+    it changes;
   - the controller's readings, as the game takes them: the keys and
     buttons held and those latched (pressed and let go of since the last
     reading, counted in it), what the first controller then reads (its
@@ -58,7 +61,9 @@ enum
 	_trace_gamepad_axis,
 	_trace_gamepad_device,
 	_trace_window,
-	_trace_release,
+	_trace_disagree,
+	_trace_ignored,
+	_trace_source,
 	_trace_reading,
 	_trace_latched,
 	_trace_pad,
@@ -184,9 +189,32 @@ void input_trace_window(unsigned long long event_ns, int what)
 	trace_put(_trace_window, event_ns, what, 0, 0, 0);
 }
 
-void input_trace_release(int input, int by)
+void input_trace_disagree(int input, int source, int events_held, int held)
 {
-	trace_put(_trace_release, 0, by, input, 0, 0);
+	trace_put(_trace_disagree, 0, source, input, events_held != 0, held != 0);
+}
+
+void input_trace_ignored(int input)
+{
+	trace_put(_trace_ignored, 0, 0, input, 0, 0);
+}
+
+void input_trace_source(int buttons, int source, int refused)
+{
+	trace_put(_trace_source, 0, source, buttons != 0, refused, 0);
+}
+
+const char *input_source_name(int source)
+{
+	switch (source)
+	{
+	case INPUT_SOURCE_SDL: return "SDL's";
+	case INPUT_SOURCE_HID: return "the HID system's";
+	case INPUT_SOURCE_SESSION: return "the session's";
+	case INPUT_SOURCE_X11: return "the X server's";
+	case INPUT_SOURCE_WINDOWS: return "Windows's";
+	default: return "?";
+	}
 }
 
 void input_trace_reading(const unsigned char *keys, int key_count, const unsigned char *buttons, int button_count,
@@ -369,12 +397,28 @@ static void text_record(struct trace_text *text, const struct input_trace_record
 	case _trace_window:
 		text_add(text, "window: %s", record->a < NUMBER_OF_INPUT_TRACE_WINDOW_EVENTS ? window_events[record->a] : "?");
 		break;
-	case _trace_release:
-		text_add(text, "let go of ");
+	case _trace_disagree:
 		text_input_name(text, record->b);
-		text_add(text, ", which its events left held: %s",
-			record->a == INPUT_TRACE_RELEASED_BY_SYSTEM ? "the system has it up (SDL missed its release)" :
-			"SDL has it up (its release was lost on the way)");
+		if (record->c == record->d)
+			text_add(text, ": its events and %s state agree again (%s)", input_source_name(record->a),
+				record->d ? "held" : "up");
+		else if (record->c)
+			text_add(text, ": its events hold it, %s state has it up (its release never came)",
+				input_source_name(record->a));
+		else
+			text_add(text, ": %s state holds it, its events have it up", input_source_name(record->a));
+		break;
+	case _trace_ignored:
+		text_input_name(text, record->b);
+		text_add(text, " ignored until let go of: down as the focus came");
+		break;
+	case _trace_source:
+		if (record->c)
+			text_add(text, "%s state refused for the %s: it did not hold the presses SDL held",
+				input_source_name(record->a), record->b ? "mouse's buttons" : "keys");
+		else
+			text_add(text, "the %s held are read from %s state", record->b ? "mouse's buttons" : "keys",
+				input_source_name(record->a));
 		break;
 	case _trace_reading:
 		text_add(text, "read: keys");
