@@ -1158,6 +1158,10 @@ other work recorded through the backend since that outside_begin (a pass,
 other work outside passes, a submission), which its barriers do not order
 it after: 0 where it must be begun again */
 int xgpu_vulkan_outside_current(VkCommandBuffer commands);
+/* whether commands are inside the render pass (a dynamic rendering
+instance) open now: no barrier of stages beyond the framebuffer's may be
+recorded into them */
+int xgpu_vulkan_inside_pass(VkCommandBuffer commands);
 /* (lt2's: xgpu_vulkan_lt2.c) the next outside work's name for the timings
 (its kernel's source; NULL the pass owner's); the device lt2 makes its own
 pipelines and sets on; a buffer in the device's memory alone (storage,
