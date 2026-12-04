@@ -47,6 +47,7 @@ limit.
 #include "text/unicode.h"
 #include "units/units.h"
 #include "game_modes.h"
+#include "duel.h"
 #include "gun_game.h"
 #include "infection.h"
 #include "royale.h"
@@ -71,6 +72,12 @@ enum
 	PRO_DOUBLES_RESPAWN_SECONDS = 5
 };
 
+/* Duel's built-in gametype: the rounds won that win the match */
+enum
+{
+	DUEL_SCORE_TO_WIN = 3
+};
+
 /* Infection's options when a gametype has none (game_modes_options_sanitize) */
 enum
 {
@@ -92,6 +99,7 @@ enum
 	_gametype_hardcore_king,
 	_gametype_royale,
 	_gametype_glassed,
+	_gametype_duel,
 	NUMBER_OF_GAMETYPES
 };
 
@@ -115,6 +123,7 @@ static struct
 	{ "hardcore_king", L"Hardcore King", L"HC King" },
 	{ "royale", L"Royale", L"Royale" },
 	{ "glassed", L"Glassed", L"Glassed" },
+	{ "duel", L"Duel", L"Duel" },
 };
 
 /* the kill being recorded is a melee's (game_modes_kill_by_melee) */
@@ -122,8 +131,8 @@ static boolean game_modes_melee_kill;
 
 /* ---- the built-in gametypes */
 
-/* (Royale's and Glassed's, the last, each only with its own hidden setting
-on: royale_enabled, royale_glassed_enabled) */
+/* (Royale's, Glassed's and Duel's, the last, each only with its own hidden
+setting on: royale_enabled, royale_glassed_enabled, duel_enabled) */
 static boolean game_modes_gametype_offered(
 	short index)
 {
@@ -133,6 +142,8 @@ static boolean game_modes_gametype_offered(
 		return royale_enabled();
 	case _gametype_glassed:
 		return royale_glassed_enabled();
+	case _gametype_duel:
+		return duel_enabled();
 	}
 	return TRUE;
 }
@@ -202,6 +213,7 @@ static void game_modes_gametype_build(
 	case _gametype_gun_game:
 	case _gametype_royale:
 	case _gametype_glassed:
+	case _gametype_duel:
 		*variant = *build_game_variant_slayer(&temporary);
 		break;
 	default:
@@ -252,6 +264,26 @@ static void game_modes_gametype_build(
 		options->friendly_fire = _friendly_fire_off;
 		options->radar_players = _radar_players_none;
 		SET_FLAG(variant->universal_variant.flags, _game_variant_draw_object_in_motion_sensor_bit, FALSE);
+		break;
+	case _gametype_duel:
+		/* (free for all: a round's two fight, the rest wait; no respawn
+		timer, lives or time limit, the rounds are Duel's own; a round won a
+		point, to 3; a pistol each and nothing else, as the Reclaimer's
+		kit) */
+		options->mode = _game_mode_duel;
+		variant->universal_variant.vehicle_set = VEHICLE_SET_NONE;
+		variant->universal_variant.respawn_time = 0;
+		variant->universal_variant.suicide_penalty = 0;
+		variant->universal_variant.lives = 0;
+		variant->universal_variant.score_to_win = DUEL_SCORE_TO_WIN;
+		variant->universal_variant.weapon_set = WEAPON_SET_NO_GRENADES;
+		options->time_limit = 0;
+		options->radar_players = _radar_players_none;
+		SET_FLAG(variant->universal_variant.flags, _game_variant_draw_object_in_motion_sensor_bit, FALSE);
+		options->loadout = _loadout_custom;
+		options->primary_weapon = _loadout_weapon_pistol;
+		options->secondary_weapon = _loadout_weapon_none;
+		options->no_map_weapons = TRUE;
 		break;
 	default:
 		options->hardcore = TRUE;
@@ -426,6 +458,9 @@ short game_modes_variant_mode(
 	/* (as Royale's, by its own setting) */
 	case _game_mode_glassed:
 		return !variant->universal_variant.teams && royale_glassed_allowed() ? _game_mode_glassed : _game_mode_none;
+	/* (as Royale's, by its own setting; free for all only, for now) */
+	case _game_mode_duel:
+		return !variant->universal_variant.teams && duel_allowed() ? _game_mode_duel : _game_mode_none;
 	}
 	return _game_mode_none;
 }
@@ -452,6 +487,7 @@ wchar_t const *game_modes_kind_name(
 		{ { L"GUN GAME", L"GUN GAME" }, { L"HARDCORE GUN GAME", L"HC GUN GAME" } },
 		{ { L"ROYALE", L"ROYALE" }, { L"HARDCORE ROYALE", L"HC ROYALE" } },
 		{ { L"GLASSED", L"GLASSED" }, { L"HARDCORE GLASSED", L"HC GLASSED" } },
+		{ { L"DUEL", L"DUEL" }, { L"HARDCORE DUEL", L"HC DUEL" } },
 	};
 	static wchar_t const *const hardcore_names[][2] =
 	{

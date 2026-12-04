@@ -36,10 +36,11 @@ def generated(fault=None):
     gun_game = read('port/linux/game/gun_game.c')
     defaults = re.search(r'/\* Infection\'s options when a gametype has none.*?\};', modes, re.S).group(0)
     pro = re.search(r'/\* Pro Doubles\' \(game_modes_pro_doubles\).*?\};', modes, re.S).group(0)
+    duel = re.search(r"/\* Duel's built-in gametype.*?\};", modes, re.S).group(0)
     order = re.search(r'static byte const gun_game_strongest_first\[\] =.*?\};', gun_game, re.S).group(0)
     gametypes = re.search(r'static struct\s*\{\s*/\* debug\.network_test\'s \*/.*?\};', modes, re.S).group(0)
     code = '\n'.join([
-        defaults, pro, enum_with(modes, 'GOAL_RADAR_NAV_POINT = 1'),
+        defaults, pro, duel, enum_with(modes, 'GOAL_RADAR_NAV_POINT = 1'),
         enum_with(modes, '_gametype_swat = 0'), gametypes, function(modes, 'game_modes_gametype_offered'),
         function(modes, 'game_modes_gametype_listed'), function(modes, 'game_modes_gametype_count'),
         function(modes, 'game_modes_gametype_name'),
@@ -61,7 +62,7 @@ def generated(fault=None):
         '#define build_game_variant_team_oddball build_game_variant_team_slayer',
         '#define build_game_variant_team_king build_game_variant_team_slayer',
         function(modes, 'game_modes_no_motion_sensor'), function(modes, 'game_modes_gametype_build'),
-        function(modes, 'game_modes_gametype')])
+        function(modes, 'game_modes_gametype'), function(modes, 'game_modes_gametype_by_name')])
     if fault:
         code = mutated(code, *fault)
     return (('enums.inc', enums), ('structures.inc', structures), ('under_test.inc', code))
@@ -69,7 +70,8 @@ def generated(fault=None):
 
 CASES = ['options_default', 'hardcore_restore', 'hardcore_no_restore', 'sanitize_defaults', 'sanitize_range',
          'sanitize_keeps', 'variant_mode', 'round_result', 'state_valid', 'gun_game_order', 'gun_game_missing',
-         'gun_game_random', 'kind', 'kind_untrusted', 'pro_doubles', 'gametype_list', 'gametype_build']
+         'gun_game_random', 'kind', 'kind_untrusted', 'pro_doubles', 'gametype_list', 'gametype_build',
+         'duel_build']
 
 
 @pytest.mark.parametrize('case', CASES)
@@ -86,6 +88,9 @@ def test_case(case):
      'variant_mode'),
     (('&& royale_game_allowed()', ''), 'variant_mode'),
     (('&& royale_glassed_allowed()', ''), 'variant_mode'),
+    # (Duel where it is not allowed, or on teams)
+    (('&& duel_allowed()', ''), 'variant_mode'),
+    (('return !variant->universal_variant.teams && duel_allowed()', 'return duel_allowed()'), 'variant_mode'),
     # (Glassed's squad left as given: 255 players, or solos lost)
     (('options->glassed_squad = options->glassed_squad == 1 ? 1 : 0;', ''),
      'sanitize_range'),
@@ -95,6 +100,13 @@ def test_case(case):
      'sanitize_keeps'),
     # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
     (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),
+    # (Duel offered without game.duel)
+    (('return duel_enabled();', 'return TRUE;'), 'gametype_list'),
+    # (Duel's built-in gametype: another score to win, a second weapon, Slayer's mode)
+    (('DUEL_SCORE_TO_WIN = 3', 'DUEL_SCORE_TO_WIN = 5'), 'duel_build'),
+    (('options->secondary_weapon = _loadout_weapon_none;',
+      'options->secondary_weapon = _loadout_weapon_assault_rifle;'), 'duel_build'),
+    (('options->mode = _game_mode_duel;', 'options->mode = _game_mode_none;'), 'duel_build'),
     (('count += game_modes_gametype_offered(index) ? 1 : 0;', 'count++;'), 'gametype_list'),
     (('if (game_modes_gametype_offered(index) && place-- == 0)', 'if (place-- == 0)'), 'gametype_list'),
     # (a place in the list built as the table's index: Glassed's place builds Royale's)
