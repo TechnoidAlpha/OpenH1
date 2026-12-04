@@ -414,6 +414,52 @@ int main(void)
 			lights.rows[LT2_LIGHT_ROW_CHANGING + found][0][2] == 2.0f);
 	}
 
+	/* the objects' glows summed on the GPU (lt/lt2_lights_glow.comp): one
+	object's summary a light at its middle with its power, merged with its
+	triangles given as lamps (the same owner: one light); the strongest said */
+	{
+		static struct lt2_glow_in glows[2];
+		int found = -1;
+
+		memset(glows, 0, sizeof(glows));
+		glows[0].owner = 4u;
+		glows[0].power[0] = glows[0].power[1] = glows[0].power[2] = 0.5f;
+		glows[0].middle[0] = 3.0f;
+		glows[0].middle[1] = 0.0f;
+		glows[0].middle[2] = 2.0f;
+		glows[0].weight = 1.0e-9f;
+		glows[0].area = 0.25f;
+		/* (no light: no weight) */
+		glows[1].owner = 11u;
+		glows[1].power[0] = 1.0f;
+		glows[1].area = 1.0f;
+		input.glows = glows;
+		input.glow_count = 2;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == 2 && lights.lamps_taken == 2);
+		for (index = 0; index < lights.top; index++)
+			if (lights.slots[index].used && lights.slots[index].id[0] == 4u)
+				found = index;
+		CHECK(found >= 0);
+		if (found >= 0)
+		{
+			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			float power = 0.5f + 2.0f * 2.0f * 0.5f * 0.25f / 3.14159265f;
+
+			CHECK(fabsf(t[1][0] - power) < 1.0e-5f);
+			CHECK(fabsf(lights.lamps_strongest - power) < 1.0e-4f);
+		}
+		/* (the summaries alone, no lamps) */
+		input.lamps = NULL;
+		input.lamp_count = 0;
+		glows[0].weight = 1.0f;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == 1 && lights.lamps_taken == 1);
+		CHECK(found >= 0 && lights.slots[found].used && lights.slots[found].id[0] == 4u &&
+			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][0][0] - 3.0f) < 1.0e-5f &&
+			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] - 0.5f) < 1.0e-6f);
+	}
+
 	if (failures)
 		printf("%d failures\n", failures);
 	else

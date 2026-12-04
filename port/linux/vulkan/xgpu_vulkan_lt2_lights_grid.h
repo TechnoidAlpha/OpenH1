@@ -123,6 +123,15 @@ struct lt2_lamp_in
 	uint32_t owner;
 	int both_sides;
 };
+/* an object's glow summed on the GPU (lt/lt2_lights_glow.comp, a frame or
+two late): its owner, its power (sum of L A k / pi), the light-weighted
+middle of its glowing triangles and that weight (sum of luminance(L) A),
+its glowing area */
+struct lt2_glow_in
+{
+	uint32_t owner;
+	float power[3], middle[3], weight, area;
+};
 /* the objects' glows taken as changing lights a frame, at most (the
 strongest at the view), and the least light (E / pi) a glow's reach goes
 to: the display's least step in linear light, (1 / 255)^2.2, past which its
@@ -154,6 +163,9 @@ struct lt2_lights_input
 	/* the objects' self-illuminated triangles (count of them; NULL none) */
 	const struct lt2_lamp_in *lamps;
 	int lamp_count;
+	/* the objects' glows summed on the GPU (count of them; NULL none) */
+	const struct lt2_glow_in *glows;
+	int glow_count;
 };
 
 /* an upload: texels x to x + width of rows y to y + height */
@@ -205,6 +217,10 @@ struct lt2_lights
 	/* (this frame's counts: lights listed, cells made, cells past the cap, the
 	longest list) */
 	int changing, cells_made, cells_over, longest;
+	/* the objects' glows taken this frame and the strongest one's power's
+	luminance (E / pi units) */
+	int lamps_taken;
+	float lamps_strongest;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;
 };

@@ -2452,8 +2452,9 @@ void world_rt_frame(unsigned long frame)
 				world_rt.instance_glows[count - 1] = 1;
 			/* (its additive parts' glows, on their nodes as posed; none of a
 			light fixture lit live: its light is its spot, its lens's glow that
-			light seen) */
-			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
+			light seen. port: a held weapon's too, lt2's light of its own,
+			xgpu_vulkan_rt_glowing) */
+			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
 				world_rt_glows_add(definition, object->id, owner, node_count, &count);
 			/* (measuring: whether the first-person body's nodes move) */
@@ -2491,9 +2492,11 @@ void world_rt_frame(unsigned long frame)
 			}
 		}
 		/* (its additive parts' glows, on their nodes, moved with it; as
-		above, none of a light fixture lit live, nor of a held weapon: its
-		glow's light is the game's own lights' as before it was in the scene) */
-		if (definition->glow_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held &&
+		above, none of a light fixture lit live. A held weapon's too: lt2
+		takes each glowing object as a light of its own, a needler's in its
+		holder's hand lighting the ground about it (xgpu_vulkan_rt.c's
+		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
+		if (definition->glow_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit &&
 			lt_lights_pass_on())
 			world_rt_glows_add(definition, object->id, owner, node_count, &count);
 	}

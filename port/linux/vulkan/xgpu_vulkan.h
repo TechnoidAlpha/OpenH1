@@ -1047,6 +1047,22 @@ scene's copy in the hit table: each slot of the emitters' list its
 instance's transform, row-major 3x4, and its built id at word 12), made
 here; its word (0 none) */
 uint32_t xgpu_vulkan_rt_emitter_slots_at(void);
+/* (lt2's objects' glows: xgpu_vulkan_lt2_lights.c, lt/lt2_lights_glow.comp)
+the frame's glowing object instances, as the emitters' list finds them
+(rt_emitter_glows), without the list: a rigid object's material that glows
+on it (its self-illumination colour not black; a held weapon's, the body
+seen from in first person, one casting no shadow too), or a GLOW instance
+(an object's additive parts) with its glows this frame; the
+nearest the eye first, at most most. Each its words
+(XGPU_VULKAN_RT_GLOW_JOB_WORDS): its transform (row-major 3x4, floats'
+bits), its mesh's id (its hit record), its owner (the instance's custom
+index), its built id this frame, the material (XGPU_VULKAN_RT_GLOW_ALL: a
+GLOW instance's every triangle), a GLOW instance's glows' first word in the
+hit table and their count (0 0 another's); count of them. Nothing is kept
+in the hit table */
+#define XGPU_VULKAN_RT_GLOW_JOB_WORDS 20u
+#define XGPU_VULKAN_RT_GLOW_ALL 0xFFFFFFFFu
+int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
