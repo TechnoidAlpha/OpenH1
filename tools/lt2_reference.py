@@ -193,15 +193,25 @@ def kernel_key(args):
     return "source " + digest.hexdigest()
 
 
-def job(args, replay, folder, env, request):
-    """one replay of the recording (its own service), its views accumulated into folder (under $HOME); its reply"""
-    ssh(args.host, f"rm -rf ~/{folder} && mkdir -p ~/{folder}")
+def job(args, replay, env, steps, clock=None):
+    """the recording replayed by one service, a step a play: (folder, request, settings, what) each, its views
+    accumulated into folder (under $HOME) after rt_set's settings when given (lt2 reads them again), the step's time
+    printed as what when given; the replies"""
+    ssh(args.host, " && ".join(f"rm -rf ~/{folder} && mkdir -p ~/{folder}" for folder, _, _, _ in steps))
     service = rt2_scorecard.Service(args.host, replay, f"{rt2_bench.REMOTE}/{args.name}/moment.hrpl", env, "shared")
+    replies = []
     try:
-        return service.ask({"cmd": "rt_view", "n": args.frame, "warm": -1, "save": f"{args.home}/{folder}",
-                            "inline": True, "compress": True, **request})
+        for folder, request, settings, what in steps:
+            if settings:
+                service.ask({"cmd": "rt_set", "env": settings})
+            replies.append(service.ask({"cmd": "rt_view", "n": args.frame, "warm": -1,
+                                        "save": f"{args.home}/{folder}", "inline": True, "compress": True,
+                                        **request}))
+            if clock and what:
+                clock.phase(what() if callable(what) else what)
     finally:
         service.close()
+    return replies
 
 
 HELD = r"""
@@ -262,9 +272,10 @@ def main():
     if have and not args.fresh:
         clock.phase(f"the reference read from its cache ({cached})")
     else:
-        reply = job(args, replay, cached, BASE + args.set + [f"HALO_LT2_REFERENCE={args.bounces}"],
-                    {"view": "lt2", "hold": args.plays + REFERENCE_WARM, "last": args.plays,
-                     "accumulate": "lt2,lt2_reflect", "converge": args.converge, "tile": args.tile})
+        reply = job(args, replay, BASE + args.set + [f"HALO_LT2_REFERENCE={args.bounces}"],
+                    [(cached, {"view": "lt2", "hold": args.plays + REFERENCE_WARM, "last": args.plays,
+                               "accumulate": "lt2,lt2_reflect", "converge": args.converge, "tile": args.tile},
+                      None, None)])[0]
         plays = reply["accumulated"][0]["plays"] if reply.get("accumulated") else 0
         state = (f"converged to {reply.get('error', 0):.2g}" if reply.get("converged") else
                  f"not converged (error {reply.get('error', -1):.2g}, under {args.converge:g} wanted)")
@@ -272,21 +283,25 @@ def main():
         clock.phase(f"the reference: {plays} plays, {state}; kept in {cached}")
     ssh(args.host, f"mkdir -p ~/{save} && ln -sfn ~/{cached} ~/{save}/reference")
 
-    # lt2: its bake from the cache, held only as long as the bake is not whole there
-    job(args, replay, f"{save}/lt2", lt2_env,
-        {"view": "lt2", "hold": args.lt2_hold, "last": min(40, args.lt2_hold), "accumulate": "lt2,lt2_reflect,lt2_mask"})
-    held = bake_held(args, f"{save}/lt2")
-    clock.phase(f"lt2 ({args.lt2_hold} plays held; its bake {held * 100:.1f}% whole from the cache)")
-    if held < 0.995:
+    # lt2: its bake from the cache, held only as long as the bake is not whole there; then, in the same service,
+    # its reflections before the scale (rt_set: lt2 reads its settings again, the play from the recording's start)
+    lt2 = {"view": "lt2", "hold": args.lt2_hold, "last": min(40, args.lt2_hold), "accumulate": "lt2,lt2_reflect,lt2_mask"}
+    unscaled = {"view": "lt2", "hold": args.lt2_hold, "last": min(40, args.lt2_hold), "accumulate": "lt2_reflect"}
+    state = {}
+
+    def lt2_done():
+        state["held"] = bake_held(args, f"{save}/lt2")
+        return f"lt2 ({args.lt2_hold} plays held; its bake {state['held'] * 100:.1f}% whole from the cache)"
+
+    job(args, replay, lt2_env, [(f"{save}/lt2", lt2, None, lt2_done),
+                                (f"{save}/lt2_unscaled", unscaled, "HALO_LT2_REFLECT_DEBUG=11",
+                                 "lt2's reflections before the scale")], clock)
+    if state["held"] < 0.995:
         print(f"lt2_reference: the bake cache does not hold this bake whole: held {args.bake_hold} plays to bake "
               f"it (written to the cache for the next run)", flush=True)
-        job(args, replay, f"{save}/lt2", lt2_env,
-            {"view": "lt2", "hold": args.bake_hold, "last": 40, "accumulate": "lt2,lt2_reflect,lt2_mask"})
-        held = bake_held(args, f"{save}/lt2")
-        clock.phase(f"lt2 baked ({held * 100:.1f}% whole)")
-    job(args, replay, f"{save}/lt2_unscaled", lt2_env + ["HALO_LT2_REFLECT_DEBUG=11"],
-        {"view": "lt2", "hold": args.lt2_hold, "last": min(40, args.lt2_hold), "accumulate": "lt2_reflect"})
-    clock.phase("lt2's reflections before the scale")
+        job(args, replay, lt2_env, [(f"{save}/lt2", dict(lt2, hold=args.bake_hold, last=40), None, lt2_done),
+                                    (f"{save}/lt2_unscaled", unscaled, "HALO_LT2_REFLECT_DEBUG=11",
+                                     "lt2's reflections before the scale")], clock)
 
     result = json.loads(ssh(args.host, f"python3 - {shlex.quote(args.home + '/' + save)} <<'PY'\n{ANALYSE}\nPY\n")
                         .strip().splitlines()[-1])
