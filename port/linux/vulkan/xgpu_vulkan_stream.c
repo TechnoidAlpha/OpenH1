@@ -4266,18 +4266,20 @@ static void draw_input(const struct draw_input *input)
 	pass's medium in their place, fog_screen_take; nor prepared) */
 	if ((material.owned && fog_screen_take()) || (material_preparing() && fog_screen_layers_draw(stream.definition)))
 		return;
-	/* (M3: a model's draw the compose lit, drawn without its colour, made
-	now and waited for where it is not yet: never its forward colour in
-	the compose's place; the map's preparation makes it, draw_walk) */
+	/* (M3: a model's draw the compose lit, drawn without its colour: never
+	its forward colour in the compose's place; the map's preparation makes
+	it, draw_walk. One it did not (a model first lit by a variant of the
+	dynamic lights in play) is made on the compilers and the draw left out
+	until it is, a frame or two, as every missed pipeline: made now and
+	waited for, a burst of them stopped b30's play for a second (13 at 80
+	ms). Waited for only where frames are fixed: a replay's, exact) */
 	if (compose_model())
 	{
 		decal_run_end();
 		if (masking_left_out(walked))
 			return;
 		material.masking = 1;
-		stream.world_now = 1;
 		(void)draw_pipeline(input, 0);
-		stream.world_now = 0;
 		material.masking = 0;
 		return;
 	}
@@ -7235,10 +7237,13 @@ static int material_draw(const struct draw_input *input)
 	material.drawing = entry;
 	material.making = 1;
 	stream.definition = &material.definitions[id];
-	/* (its pipeline made now and waited for where it is not yet, never
-	left out: a frame without its materials would be a frame with other
-	guides; the map's preparation makes them first, as the rest) */
-	stream.world_now = !stream.preparing;
+	/* (the map's preparation makes its pipeline first, as the rest; one it
+	did not (a model first lit by a variant of the dynamic lights in play)
+	made on the compilers and the draw left out until it is, a frame or
+	two: a frame of other guides for that model costs less than the frame
+	a compile on the render thread stops (80 ms each, a burst of them a
+	second on b30). Waited for only where frames are fixed: a replay's,
+	exact) */
 	(void)draw_pipeline(input, 0);
 	material.drawing = NULL;
 	material.making = 0;
