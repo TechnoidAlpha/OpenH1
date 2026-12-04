@@ -3301,6 +3301,11 @@ static const struct config_setting config_settings[] =
 		"what the game read of them, over the last 30 seconds; a problem\n"
 		"report has it always, input.txt) to the log each time the window\n"
 		"loses the focus." },
+	{ "debug.drop_key_releases", _config_boolean, "false", "HALO_DROP_KEY_RELEASES", _environment_set_is_true,
+		_platform_all,
+		"Drop every key's release event before the game sees it, as a release\n"
+		"lost on its way would be, to test that the keys held follow the\n"
+		"system's own state (a key let go of is not held)." },
 	{ "debug.voice_test", _config_boolean, "false", "HALO_VOICE_TEST", _environment_set_is_true, _platform_all,
 		"Voice chat's automated tests: a tone instead of the microphone, and\n"
 		"each voice heard logged once a second." },
