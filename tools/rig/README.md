@@ -173,10 +173,9 @@ edit to numbers 2.6 s). What feeds the inputs (`lt_lights.c`'s gather, `lt_emitt
 (`goat-rig build <ref> linux_replay`). The
 replay's own requests are `rt_set`, `rt_reload`, `rt_frames` and `rt_view` (docs/replay_protocol.md).
 
-Triage first: before changing anything, ask the bench which kind of problem it is. (The workbench's triage, view,
-terms and reference were made for the old light pass, retired since (`docs/lt2.md`): its denoiser's views, its
-shortcuts' settings and its reference are gone, and these jobs need reworking for lt2; `tools/lt2_reference.py` is
-lt2's reference.)
+Triage first: before changing anything, ask the bench which kind of problem it is. (The workbench's triage, view and
+terms were the old light pass's and went with it (`docs/lt2.md`); its reference job is lt2's now
+(`HALO_LT2_REFERENCE`), as `tools/lt2_reference.py`'s. The recipe below is the old pass's, kept for the record.)
 ```sh
 python3 tools/rt2_bench.py record --moment a50_shields --build local/my-branch --at 46 --setting-off  # refused if one exists
 python3 tools/rt2_bench.py triage --moment a50_shields --build local/my-branch --classic auto \
