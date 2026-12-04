@@ -2895,6 +2895,15 @@ static void report_finish_done(void)
 		report_crash_forget();
 	else
 		agent_link_report_saved(path, report_agent_note, report_exiting);
+	/* (debug.agent_link on: the report is the agent's, which its outbox
+	has told: no issue opened, no browser or folder over the game) */
+	if (report_job.url && !report_job.crash && agent_link_on())
+	{
+		free(report_job.url);
+		report_job.url = NULL;
+		snprintf(message, sizeof(message), "Report saved: reports/%s.zip, sent to the agent link", report_job.name);
+		platform_log("report: debug.agent_link on: no issue opened");
+	}
 	if (report_job.url && !report_game_menus())
 	{
 		/* (in a game, nothing opened over it: the issue waits for the

@@ -5,7 +5,9 @@ lt2, lane H: each material's reflection scale (lt/lt2_reflect_scale.glsl:
 the rule and its source in classic's reflection pass), so that a traced
 reflection is on average as bright on this level as classic's cube-map
 reflection was. Made once the bake is whole and again at each bake
-(xgpu_vulkan_lt2_bake_serial), over a few frames, never per frame:
+(xgpu_vulkan_lt2_bake_serial) and at each reload of the kernels
+(xgpu_vulkan_lt_kernels_generation: a changed scales kernel seen without a
+map's load), over a few frames, never per frame:
 
   measure  lt/lt2_reflect_measure.comp: fixed samples on the structure's
            reflecting triangles, each traced and lit as a reflection's hit;
@@ -23,6 +25,7 @@ The scales stay as they were until the next are whole: a new bake changes
 them at once, on one frame.
 */
 
+#include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
 #include "host.h"
 
@@ -54,6 +57,8 @@ static struct
 	struct xgpu_vulkan_image *faces[6], *log;
 	int state, said;
 	uint32_t serial, done;
+	/* (the kernels' generation the scales under way, and the last made, were made with) */
+	unsigned kernels, kernels_done;
 	/* the cube maps to measure: each one's image and a material that
 	reflects it */
 	struct xgpu_vulkan_image *cubes[LT2_SCALE_MATERIALS];
@@ -241,9 +246,11 @@ void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame)
 	switch (scale.state)
 	{
 	case SCALE_IDLE:
-		if (!xgpu_vulkan_lt2_bake_ready() || xgpu_vulkan_lt2_bake_serial() == scale.done)
+		if (!xgpu_vulkan_lt2_bake_ready() || (xgpu_vulkan_lt2_bake_serial() == scale.done &&
+			xgpu_vulkan_lt_kernels_generation() == scale.kernels_done))
 			return;
 		scale.serial = xgpu_vulkan_lt2_bake_serial();
+		scale.kernels = xgpu_vulkan_lt_kernels_generation();
 		groups[0] = LT2_SCALE_SAMPLES / 64u;
 		groups[1] = groups[2] = 1;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_measure.comp", groups, NULL, 0, written, 1))
@@ -288,6 +295,7 @@ void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame)
 		/* (a frame later: the scales' work submitted with the frame before) */
 		scale_log();
 		scale.done = scale.serial;
+		scale.kernels_done = scale.kernels;
 		scale.state = SCALE_IDLE;
 		return;
 	}

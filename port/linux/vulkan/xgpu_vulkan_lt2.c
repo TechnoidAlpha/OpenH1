@@ -1137,7 +1137,13 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	memcpy(common.rectangle, frame.rectangle, sizeof(common.rectangle));
 	common.owners[1] = xgpu_vulkan_rt_eval_frame_at();
 	common.owners[2] = xgpu_vulkan_rt_instances_at();
-	common.owners[3] = xgpu_vulkan_rt_emitter_slots_at();
+	/* (owners[3], the old pass's emitters' slots, 0: no lt2 kernel reads the
+	light tree's emitters' list, and asking for its slots made the list each
+	frame, every object's glowing triangles ever seen in the level kept in it,
+	each larger list new room in the hit table, which never gives words back:
+	b30's co-op opening grew the table to 512 MB in a minute, each growth a
+	copy of the whole table, before the 4090's device was lost) */
+	common.owners[3] = 0u;
 	common.scene[0] = xgpu_vulkan_rt_scene_records_at();
 	common.scene[1] = xgpu_vulkan_rt_scene_copy();
 	common.time[0] = frame.seconds;
