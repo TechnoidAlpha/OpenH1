@@ -112,7 +112,13 @@ def demo_span(path):
     result = subprocess.run([sys.executable, str(ROOT / "tools" / "demo_info.py"), str(path)], capture_output=True,
                             text=True)
     found = re.search(r"ticks (\d+) to (\d+)", result.stdout)
-    return (int(found.group(1)), int(found.group(2))) if found else None
+    count = re.search(r"(\d+) ticks \(", result.stdout)
+    if not found:
+        return None
+    # (a demo's last tick: its "to", or its first plus its count where that is more: a demo whose end its
+    # header never had written (one still recorded, or a session's own file) says "to" its first)
+    first, last = int(found.group(1)), int(found.group(2))
+    return first, max(last, first + int(count.group(1)) - 1 if count else last)
 
 
 def fetch_demo(machine, report_path, tick, folder):
@@ -310,7 +316,10 @@ def compile_kernels(tree, into, radv):
 
 def base_kernels(sha, radv):
     """the build's own kernels (the commit's port/linux/vulkan/lt, compiled here once and kept)"""
-    folder = MOMENTS / ".spv" / f"{sha}{'-radv' if radv else ''}"
+    import hashlib
+    script = hashlib.sha256((ROOT / "tools" / "vulkan_lt_shaders.py").read_bytes()).hexdigest()[:12]
+    # (by the commit and this checkout's compiling script, which may name more kernels than an older one did)
+    folder = MOMENTS / ".spv" / f"{sha}-{script}{'-radv' if radv else ''}"
     if folder.is_dir() and any(folder.glob("*.spv")):
         return folder
     run(["git", "-C", str(ROOT), "fetch", "-q", "origin"])
