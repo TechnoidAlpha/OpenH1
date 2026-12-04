@@ -517,13 +517,18 @@ static long lt_sun_k_triangles(struct structure_bsp const *structure_bsp, struct
 
 /* whether the structure's surface a ray met casts the tool's sun shadows:
 an opaque environment shader's (not water, not a transparent one, not an
-alpha-tested card); one whose shader is not known casts */
+alpha-tested card, not the sky's surfaces of no material that seal the
+level); one whose shader is not known casts */
 static int lt_sun_k_casts(struct structure_bsp const *structure_bsp, struct collision_result const *collision)
 {
 	struct structure_collision_material const *material;
 	struct shader const *shader;
 
-	if (collision->type != _collision_result_structure || collision->material_index < 0 ||
+	/* (the structure's surfaces of no material: the sky's, which seal the
+	level: the sun comes through them) */
+	if (collision->type == _collision_result_structure && collision->material_index < 0)
+		return FALSE;
+	if (collision->type != _collision_result_structure ||
 		collision->material_index >= structure_bsp->collision_materials.count ||
 		!structure_bsp->collision_materials.address)
 	{
