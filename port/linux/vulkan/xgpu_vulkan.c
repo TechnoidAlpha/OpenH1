@@ -1617,6 +1617,9 @@ static struct
 	recording, a pass or work outside passes begun), and the count and the
 	commands of the last xgpu_vulkan_outside_begin */
 	uint64_t outside_work, outside_begun;
+	/* the open piece's close, before the next pass
+	(xgpu_vulkan_outside_close_before_pass) */
+	void (*outside_close)(void);
 	VkCommandBuffer outside_begun_commands;
 	/* the tag the interval ending next takes, and who is told each frame's
 	own time (xgpu_vulkan_gpu_time_tag) */
@@ -6094,6 +6097,11 @@ int xgpu_vulkan_outside_current(VkCommandBuffer commands)
 		vk.segments[vk.segment_count - 1].commands == commands;
 }
 
+void xgpu_vulkan_outside_close_before_pass(void (*close)(void))
+{
+	vk.outside_close = close;
+}
+
 int xgpu_vulkan_inside_pass(VkCommandBuffer commands)
 {
 	return commands && vk.recording && vk.pass_active && commands == vk.pass_commands;
@@ -8222,6 +8230,15 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 	if (!size_of)
 		return 0;
 	recording_begin();
+	/* (a piece of outside work kept open by its maker ended first: its
+	barrier before the pass, as the pass's draws may read what it wrote) */
+	if (vk.outside_close)
+	{
+		void (*close)(void) = vk.outside_close;
+
+		vk.outside_close = NULL;
+		close();
+	}
 	memset(&rendering, 0, sizeof(rendering));
 	rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
 	rendering.renderArea.extent.width = size_of->description.width;
