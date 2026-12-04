@@ -196,6 +196,9 @@ def main():
     parser.add_argument("--no-classic", action="store_true",
                         help="no classic pair (<name>-classic: the menu setting off, the art direction's reference)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
+    parser.add_argument("--replay-set", action="append", default=[],
+                        help="VAR=value for the replay that finds the frame (VK_DRIVER_FILES=<its ICD>: a rig whose offscreen "
+                        "replay would take another GPU than its games, omarchy's 3090), again for more")
     args = parser.parse_args()
 
     host, folder = args.host, f"{REMOTE}/{args.name}"
@@ -253,9 +256,15 @@ def main():
     sides = [("ray traced", folder, "1")] + ([] if args.no_classic else [("classic", folder + "-classic", "0")])
     # (the light pass checked for on the ray-traced side when the player had it on, or no report said)
     expect_pass = ray_traced_on(settings_text) if report else True
-    for lighting, into, switch in sides:
-        record(args, host, home, into, lighting, [f"HALO_RAY_TRACED_LIGHTING={switch}"] + env, tick, common,
-               config=config, expect_pass=expect_pass and switch == "1")
+    # (both sides at once: goat-rig run --shared lets two games draw together, and the classic side's GPU work is
+    # light beside the ray-traced one's)
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sides)) as pool:
+        jobs = [pool.submit(record, args, host, home, into, lighting, [f"HALO_RAY_TRACED_LIGHTING={switch}"] + env,
+                            tick, common, config=config, expect_pass=expect_pass and switch == "1")
+                for lighting, into, switch in sides]
+        for job in jobs:
+            job.result()
     return 0
 
 
@@ -316,22 +325,35 @@ def record(args, host, home, folder, lighting, env, tick, common, config=(), exp
                          "\n".join((result.stdout + result.stderr).strip().splitlines()[-12:]))
 
     # (the report's frame: the first frame whose marks' tick reaches the moment's)
-    service = rt2_scorecard.Service(host, rt2_scorecard.replay_path(args.replay), f"{folder}/moment.hrpl", [],
-                                    "shared")
+    service = rt2_scorecard.Service(host, rt2_scorecard.replay_path(args.replay), f"{folder}/moment.hrpl",
+                                    list(args.replay_set), "shared")
     try:
         frames = service.ask({"cmd": "info"})["frames"]
 
         def tick_of(n):
             return (service.ask({"cmd": "draws", "n": n}).get("frame") or {}).get("tick") or -1
 
-        low, high = 0, frames - 1
-        while low < high:
-            middle = (low + high) // 2
-            if tick_of(middle) >= tick:
-                high = middle
-            else:
-                low = middle + 1
-        frame = low
+        # (forward only where it can: the replay plays on from the frame it holds, and goes back only by playing
+        # from the recording's start, a whole replay of a 4K recording each time. The frames are FPS a second of
+        # game time, TICKS_PER_SECOND ticks: the frame estimated from the first's tick, a little before, then
+        # stepped forward to the first at or past the moment; a binary search only where the estimate overshot)
+        first_tick = tick_of(0)
+        guess = 0 if first_tick < 0 else max(0, min(frames - 1, (tick - first_tick) * FPS // TICKS_PER_SECOND - 6))
+        frame = None
+        if guess and tick_of(guess) < tick:
+            for n in range(guess + 1, frames):
+                if tick_of(n) >= tick:
+                    frame = n
+                    break
+        if frame is None:
+            low, high = 0, frames - 1
+            while low < high:
+                middle = (low + high) // 2
+                if tick_of(middle) >= tick:
+                    high = middle
+                else:
+                    low = middle + 1
+            frame = low
         last_tick = tick_of(frames - 1)
     finally:
         service.close()
