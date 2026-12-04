@@ -23,10 +23,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def host_platform(tmp_path):
-    """The host's platform.h, before the game's (port/linux/src): xgpu_vulkan_platform.h, as tools/vulkan_build.py
-    copies it for the Vulkan backend's sources"""
+    """port/linux/src's headers beside the host's platform.h (xgpu_vulkan_platform.h), not the game's, as
+    tools/vulkan_build.py copies them for the Vulkan backend's sources: a quoted include looks beside its file first"""
     folder = tmp_path / "host_platform"
     folder.mkdir(exist_ok=True)
+    for header in (ROOT / "port/linux/src").glob("*.h"):
+        shutil.copyfile(header, folder / header.name)
     shutil.copyfile(ROOT / "port/linux/vulkan/xgpu_vulkan_platform.h", folder / "platform.h")
     return folder
 
