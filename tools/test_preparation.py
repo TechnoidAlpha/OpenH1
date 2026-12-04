@@ -22,10 +22,14 @@ def test_loading_scheduler_keeps_deadlines_and_work_after_slow_callbacks(tmp_pat
     source = r'''
 #include <assert.h>
 #include <string.h>
+#include <stdlib.h>
 #include "loading_presentation.h"
+#include "xgpu_stream.h"
 struct host_render_backend {
     void *context;
     uint64_t (*loading)(void *, const struct loading_presentation_frame *);
+    void (*loading_caption)(void *, const unsigned char *, uint32_t, uint32_t);
+    int (*preparation_progress)(void *, uint32_t *, uint32_t *);
 };
 static uint64_t clock_now = 100000000, duration, interval = 16000000;
 static unsigned calls;
@@ -43,8 +47,9 @@ static uint64_t callback(void *context, const struct loading_presentation_frame 
 /* the stream is played to its end: the picture waits only for its interval */
 static int loading_stream_waits(void) { return 0; }
 int main(void) {
-    struct host_render_backend backend = {0, callback};
+    struct host_render_backend backend = {0, callback, 0, 0};
     uint64_t start;
+    (void)preparation_caption_piece; /* (the shaders' caption: no backend's progress here) */
     duration = 2000000;
     start = clock_now;
     loading_set(&backend, 1);
@@ -99,6 +104,7 @@ def test_loading_retirement_repeats_inside_one_epoch(tmp_path):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_stream.h"
 static int platform_window = 1, loading_presentation_active;
 static int epochs, retired, borrowed, storage;
 static int xgpu_backend_loading_owned(void) { return 0; }
@@ -120,6 +126,9 @@ static void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned
     assert(!coverage == !width && !width == !height); captions += coverage != NULL;
 }
 static void platform_loading_chant(int playing, float progress) { (void)progress; chanting = playing; }
+/* (the shaders' line's pieces, halo_loading_glyphs_send's: not sent here) */
+static void xgpu_backend_loading_glyph(unsigned piece, const unsigned char *coverage, unsigned long width,
+    unsigned long height) { (void)piece; (void)coverage; (void)width; (void)height; }
 static int flushes;
 static void xgpu_backend_flush(void) { flushes++; }
 static unsigned long long SDL_GetTicksNS(void) { return 0; }
@@ -387,6 +396,9 @@ def test_pipeline_worker_presents_during_compile_and_joins(tmp_path):
     # pipeline_build, is the pipelines' own, which the probe does not use)
     code = text[text.index("/* Preparation queues owned native descriptions."):
                 text.index("\n}\n", text.index("static void pipeline_compiler_stop(")) + 3]
+    # (less the pipelines' statistics, HALO_VK_PIPELINE_STATS's diagnostic: the driver's, none here)
+    stats = code.index("/* HALO_VK_PIPELINE_STATS=1")
+    code = code[:stats] + code[code.index("\n}\n", code.index("static void pipeline_stats_log(")) + 3:]
     entries = text[text.index("struct pipeline_entry\n"):text.index("struct shader_entry\n")]
     accessors = text[text.index("static struct pipeline_entry *pipeline_find_apart("):
                      text.index("uint64_t xgpu_vulkan_pipeline_count(")]
