@@ -21,5 +21,8 @@ boolean duel_should_spawn(long player_index);
 /* a player of a Duel game with no unit, waiting or out of the round, who
 watches (director.c's dead camera, dead_spectate.c) */
 boolean duel_player_waiting(long player_index);
+/* each local player's HUD (hud.c): the round, the opponent, the place in
+line, the round's end (the host's local players) */
+void duel_draw(short local_player_index);
 
 #endif

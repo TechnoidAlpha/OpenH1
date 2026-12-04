@@ -128,6 +128,7 @@ symbols in this file:
 #include "units/units.h"
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
+#include "duel.h" /* port: port/linux/game/duel.c */
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
 /* port/linux/game/vr_render.c: the marks over the world (the teammates'
@@ -1869,6 +1870,8 @@ void hud_draw_screen(
 		basic_training_draw(render.local_player_index);
 		/* port: Royale's HUD and its lanes' (port/linux/game/royale.c) */
 		royale_draw(render.local_player_index);
+		/* port: Duel's lines (port/linux/game/duel.c) */
+		duel_draw(render.local_player_index);
 		mcc_hud_view_end(); /* port: no frame choice leaks to another view */
 	}
 

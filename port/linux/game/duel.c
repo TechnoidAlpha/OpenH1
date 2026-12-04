@@ -41,10 +41,14 @@ shortens the fight's clock (time up sooner).
 #include "game/game_engine_slayer.h"
 #include "game/players.h"
 #include "game/players_runtime.h"
+#include "interface/hud_messaging.h"
 #include "memory/data.h"
 #include "networking/network_game_globals.h"
 #include "objects/objects.h"
+#include "rasterizer/rasterizer.h"
+#include "render/render.h"
 #include "scenario/scenario_definitions.h"
+#include "text/draw_string.h"
 #include "text/unicode.h"
 #include "units/units.h"
 #include "duel.h"
@@ -495,6 +499,157 @@ static wchar_t *duel_format_player_score(
 
 	usprintf(text, L"%ld", score);
 	return text;
+}
+
+/* ---- the HUD */
+
+/* a player's name, for the HUD */
+static void duel_name(
+	long slot,
+	wchar_t *name,
+	short count)
+{
+	long player_index = duel_player_of_slot(slot);
+	struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+	short index;
+
+	for (index = 0; player && index < (short)NUMBEROF(player->name) && index < count - 1 && player->name[index]; index++)
+		name[index] = player->name[index];
+	name[index] = 0;
+}
+
+/* a line of the HUD's top rows (royale.c's rows, the Reclaimer's look):
+centred, in the HUD's font */
+static void duel_text(
+	short row,
+	wchar_t *text,
+	short count,
+	real_argb_color const *color)
+{
+	long font_index = hud_get_font_index();
+	rectangle2d bounds = render.camera.window_bounds;
+
+	text[count - 1] = 0;
+	if (font_index == NONE)
+		return;
+	offset_rectangle2d(&bounds, (short)-render.camera.viewport_bounds.x0, (short)-render.camera.viewport_bounds.y0);
+	royale_hud_row(row, &bounds.y0, &bounds.y1);
+	/* draw mode 2: centred */
+	draw_string_set_draw_mode(font_index, NONE, 2, 0, color);
+	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
+}
+
+static wchar_t const *duel_ordinal(
+	long number)
+{
+	if (number % 100 >= 11 && number % 100 <= 13)
+		return L"TH";
+	switch (number % 10)
+	{
+	case 1:
+		return L"ST";
+	case 2:
+		return L"ND";
+	case 3:
+		return L"RD";
+	}
+	return L"TH";
+}
+
+void duel_draw(
+	short local_player_index)
+{
+	long player_index = local_player_get_player_index(local_player_index);
+	long slot = duel_slot(player_index);
+	short side;
+	short place;
+	wchar_t text[96];
+	wchar_t name[16];
+	wchar_t other[16];
+	real_argb_color gold;
+	real_argb_color white;
+	struct duel_rules const *rules = &duel.rules;
+
+	/* (the Reclaimer's: gold, then white) */
+	gold.alpha = 1.0f;
+	gold.red = 1.0f;
+	gold.green = 0.85f;
+	gold.blue = 0.4f;
+	white.alpha = 1.0f;
+	white.red = 1.0f;
+	white.green = 1.0f;
+	white.blue = 1.0f;
+	/* (the host's local players: a client has none of the rules yet) */
+	if (!duel_host() || player_index == NONE || !game_engine_in_play())
+		return;
+	side = duel_rules_fighter_side(rules, slot);
+	place = duel_rules_waiting_place(rules, slot);
+	if (rules->phase == DUEL_RULES_PHASE_ROUND_OVER)
+	{
+		struct duel_rules_event const *end = &duel.last_end;
+
+		duel_name(end->winner, name, NUMBEROF(name));
+		if (end->cause == DUEL_RULES_CAUSE_TIME_UP)
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"TIME UP");
+			duel_text(0, text, NUMBEROF(text), &gold);
+			usnprintf(text, NUMBEROF(text) - 1, L"%s WAS HEALTHIER", name);
+			duel_text(1, text, NUMBEROF(text), &white);
+		}
+		else if (end->winner != NONE)
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"%s WINS THE ROUND", name);
+			duel_text(0, text, NUMBEROF(text), &gold);
+			usnprintf(text, NUMBEROF(text) - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
+			duel_text(1, text, NUMBEROF(text), &white);
+		}
+		else
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"NO POINT");
+			duel_text(0, text, NUMBEROF(text), &gold);
+			usnprintf(text, NUMBEROF(text) - 1, L"%s", end->cause == DUEL_RULES_CAUSE_BOTH_DIED ? L"BOTH FIGHTERS DOWN" :
+				end->cause == DUEL_RULES_CAUSE_LEFT ? L"A FIGHTER LEFT" : L"A FIGHTER NEVER SPAWNED");
+			duel_text(1, text, NUMBEROF(text), &white);
+		}
+		return;
+	}
+	if (rules->phase == DUEL_RULES_PHASE_WAITING)
+	{
+		usnprintf(text, NUMBEROF(text) - 1, L"WAITING FOR AN OPPONENT");
+		duel_text(0, text, NUMBEROF(text), &gold);
+		return;
+	}
+	if (side != NONE)
+	{
+		long seconds;
+
+		if (rules->phase == DUEL_RULES_PHASE_COUNTDOWN)
+		{
+			seconds = (duel.timing.countdown_ticks - rules->phase_ticks + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
+			usnprintf(text, NUMBEROF(text) - 1, L"DUEL  ROUND %ld  -  FIGHT IN %ld", rules->round, MAX(seconds, 1L));
+		}
+		else
+		{
+			seconds = (duel.timing.fight_ticks - (rules->clock_started ? rules->clock_ticks : 0)) / TICKS_PER_SECOND;
+			usnprintf(text, NUMBEROF(text) - 1, L"DUEL  ROUND %ld   %ld", rules->round, MAX(seconds, 0L));
+		}
+		duel_text(0, text, NUMBEROF(text), &gold);
+		duel_name(rules->fighter[1 - side], name, NUMBEROF(name));
+		usnprintf(text, NUMBEROF(text) - 1, L"VS %s", name);
+		duel_text(1, text, NUMBEROF(text), &white);
+		return;
+	}
+	if (place == 0)
+		usnprintf(text, NUMBEROF(text) - 1, L"YOU FIGHT NEXT");
+	else if (place != NONE)
+		usnprintf(text, NUMBEROF(text) - 1, L"%ld%s IN LINE", (long)place + 1, duel_ordinal((long)place + 1));
+	else
+		return;
+	duel_text(0, text, NUMBEROF(text), &gold);
+	duel_name(rules->fighter[0], name, NUMBEROF(name));
+	duel_name(rules->fighter[1], other, NUMBEROF(other));
+	usnprintf(text, NUMBEROF(text) - 1, L"WATCHING %s VS %s", name, other);
+	duel_text(1, text, NUMBEROF(text), &white);
 }
 
 struct game_engine *duel_engine_get(
