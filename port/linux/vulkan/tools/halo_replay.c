@@ -146,21 +146,24 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 /* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
-/* "lt2" and "lt2_mask": nothing to turn on, a setting no code reads */
+/* "lt2", "lt2_reflect" and "lt2_mask": nothing to turn on, a setting no code reads */
 static const char *vulkan_view_setting(const char *name)
 {
-	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_mask")) ? "HALO_LT2_VIEWS=1" : NULL;
+	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_reflect") || !strcmp(name, "lt2_mask")) ?
+		"HALO_LT2_VIEWS=1" : NULL;
 }
 
-/* "lt2": lt2's diffuse light (rgb, E / pi) and "lt2_mask": r the vis's kind, g the suns' visibility, b the bake held
-(xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_view_read; tools/lt2_reference.py) */
+/* "lt2": lt2's diffuse light (rgb, E / pi), "lt2_reflect" its reflections' radiance, and "lt2_mask": r the vis's kind,
+g the suns' visibility, b the bake held (xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_view_read; tools/lt2_reference.py; with
+HALO_LT2_REFERENCE, the reference's in lt2's place) */
 static int vulkan_view_read(const char *name, struct host_render_replay_view *view)
 {
 	uint32_t width, height;
 
 	memset(view, 0, sizeof(*view));
 	if (!vulkan_view_setting(name) ||
-		!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask"), &view->values, &width, &height))
+		!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask") ? 1 : !strcmp(name, "lt2_reflect") ? 2 : 0, &view->values,
+			&width, &height))
 		return 0;
 	view->width = width;
 	view->height = height;

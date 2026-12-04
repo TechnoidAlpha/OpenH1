@@ -36,8 +36,8 @@ changed and its frames drawn again by the replay in seconds, with numbers, witho
 
     python3 tools/rt2_bench.py reference|terms|triage --moment a50_shields --build local/my-branch --region x,y,w,h
         [--classic NAME] [--plays 2000] [--term-plays 600]
-        reference: the same kernels on the held frame with the real-time shortcuts off (REFERENCE_ENV: no ReSTIR
-        reuse, the bounce traced without the radiance cache; the denoiser bypassed, its input sample accumulated),
+        reference: lt2's reference on the held frame (REFERENCE_ENV: lt/lt2_reference.comp's path-traced sample a play,
+        every light by its own ray, every bounce, no bake; accumulated),
         converged when the mean's error from 8 batches is under 1%, against the real-time frame: error = bias (the
         held real-time mean less the reference) + motion (as recorded less held), and the held noise. terms: the
         reference's light by source (TERMS: each with the others masked, less all masked) and the bounce. triage:
@@ -1452,10 +1452,9 @@ class Cache:
 
 # ---------- reference, terms, triage: the shortcuts against the converged picture, the light by term
 
-# the real-time shortcuts the reference turns off (the same kernels, the same frame; docs: tools/rig/README.md, recipe 12)
-REFERENCE_ENV = ["HALO_LT_REUSE=0",           # no ReSTIR reuse: RIS alone each frame, no reservoirs kept (the lights,
-                                              # the level's lamps)
-                 "HALO_LT_INDIRECT=nocache"]  # the bounce traced: no radiance-cache lookups at its hits
+# the reference: lt2's own (lt/lt2_reference.comp: a path-traced sample a play of lt2's light, every light by its own
+# ray, every bounce to the number given, no bake), the same held frame; tools/lt2_reference.py's
+REFERENCE_ENV = ["HALO_LT2_REFERENCE=8"]
 # what each term keeps (the rest masked: HALO_LT_KIND_OFF's table kinds, HALO_LT_MASK's lamps, HALO_LT_DROP's
 # flashlight); every direct term with the bounce off, the bounce the whole less the direct
 _NONE = "HALO_LT_KIND_OFF=point,spot,panel,sun,fill,dome"
@@ -1535,7 +1534,7 @@ print(json.dumps(out))
 """
 
 
-PROBE = "HALO_LT_DENOISE_PROBE=1"  # (the views' passes: only the workbench sets it)
+PROBE = "HALO_LT2_VIEWS=1"  # (lt2's views: a setting no code reads, halo_replay's view_setting's)
 
 
 def accumulate(args, folder, env, request, save):
@@ -1593,10 +1592,10 @@ def realtime_and_reference(args, folder, meta, save, terms=(), cache=None):
     plays = args.plays
     skip = args.skip
     jobs = {
-        "realtime": ([*args.set], {"n": frame, "count": 1, "warm": -1, "last": 1, "accumulate": "light"}),
-        "held": ([*args.set], {"n": frame, "hold": held, "warm": -1, "last": held - 20, "accumulate": "light"}),
+        "realtime": ([*args.set], {"n": frame, "count": 1, "warm": -1, "last": 1, "accumulate": "lt2"}),
+        "held": ([*args.set], {"n": frame, "hold": held, "warm": -1, "last": held - 20, "accumulate": "lt2"}),
         "reference": ([*args.set, *REFERENCE_ENV], {"n": frame, "hold": plays + skip, "warm": -1, "last": plays,
-                                                    "accumulate": "sample"}),
+                                                    "accumulate": "lt2"}),
     }
     for term in terms:
         if term in TERMS:
@@ -1671,7 +1670,7 @@ def reference(args):
     finally:
         ssh(args.host, f"rm -rf ~/{save}", check=False)
     say(f"rt2_bench: reference at frame {frame}: {args.plays} plays (after {args.skip}) with "
-        f"{' '.join(REFERENCE_ENV)}, the denoiser bypassed (its input sample accumulated); total "
+        f"{' '.join(REFERENCE_ENV)} (lt2's reference, its sample accumulated); total "
         f"{time.monotonic() - started:.0f} s ({', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; "
         f"{cache.summary()}; {denoiser_said(args.host, [folder])})")
     for name in pictures:

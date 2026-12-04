@@ -1,0 +1,210 @@
+// LT2_REFERENCE.COMP
+//
+// lt2's ground truth (HALO_LT2_REFERENCE=<bounces>, the replay's reference: tools/lt2_reference.py; docs/lt2.md):
+// at each pixel, one path-traced sample a frame of what lt2's light image holds there, written over it after lt2_final
+// (LT2_IMAGE_FINAL: its left half's rgb the diffuse light, E / pi at the shaded normal; its right half's rgb the
+// reflection's radiance, at the pixels lane H traced). The replay's view of that image summed over many plays of a
+// held frame is the converged estimate: no bake, no probes, no tiles' lists, no mean visibility, no cap on lights or
+// bounces but the one given, every ray through the whole scene (the objects as well as the still world).
+//
+// E / pi at a point (lt2's units) = its direct light + one cosine ray's radiance (the cosine's density cancels the
+// cosine over pi): the direct light of every light, each by an unbiased estimate with its own shadow ray: the still
+// lamps (the level's emitting triangles and lane D's still lights) by the bake's RIS (lt2_bake_lamps), each sun by
+// one ray to a point of its disk (lt2_bake_suns_seen, lt2_still_sun_light), and every changing light lane D lists at
+// the point by one ray to a point of its emitter. A ray's radiance: the sky where it meets nothing; at a hit, the
+// surface's own emission (where no still lamp is its, as the bake takes it) plus its albedo times its E / pi, the
+// same estimate again, to the bounces given (a path, its throughput the albedos and the transparent surfaces it
+// passes). The reflection: the mirror direction about the pixel's shaded normal, its radiance so.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// (seed: x the frame's number, each frame's samples new; y the bounces)
+#define LT2_OWN uvec4 seed;
+// (every ray through the whole scene: lt2_bake.glsl's walks' mask)
+#define LT2_BAKE_MASK_TRACED 0xFFu
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// a ray's lift off a surface at p (lt2_bake.comp's)
+float lt2_reference_lift(vec3 p)
+{
+    return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
+}
+
+// the light the scene lets through from origin along d for t_max, the instances skip leaves out (a light's owner
+// and carrier, the receiver's own object; lt2_common.glsl's LT2_SKIP_WALK): 0 where blocked, else the transparent
+// surfaces' transmissions on it
+vec3 lt2_reference_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip)
+{
+    vec3 through = vec3(1.0);
+    rayQueryEXT q;
+    for (uint walk = 0u; walk < 2u; walk++)
+    {
+        through = vec3(1.0);
+        LT2_SKIP_WALK(q, walk, gl_RayFlagsTerminateOnFirstHitEXT, LT2_BAKE_MASK_TRACED, origin, d, t_max)
+        {
+            if (lt2_walk_skipped(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), skip))
+                continue;
+            vec3 let_through;
+            if (lt2_bake_candidate(q, d, cone, let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                through *= let_through;
+        }
+        if (lt2_walk_final(q, walk, skip))
+            break;
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ? vec3(0.0) : through;
+}
+
+// every changing light lane D lists at p, E / pi: one point of its emitter each, its own shadow ray
+vec3 lt2_reference_changing(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, uint owner, inout uint h)
+{
+    vec3 e = vec3(0.0);
+    uvec2 range = lt2_lights_at(p);
+    for (uint i = range.x; i < range.x + range.y; i++)
+    {
+        uint row = lt2_light_row(i);
+        Lt2Light l = lt2_light_record(row);
+        Lt2LightMore m = lt2_light_more(row);
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == owner))
+            continue;
+        vec3 q = lt2_light_point(l, m, lt2_light_centre(l, m, false), p,
+            vec2(lt2_bake_random(h), lt2_bake_random(h)));
+        if (dot(flat_n, q - p) <= 0.0)
+            continue;
+        vec3 light = lt2_light_unshadowed(l, m, q, p, flat_n, n);
+        if (!(lt2_luminance(light) > 0.0) || any(isinf(light)))
+            continue;
+        vec3 to = q - origin;
+        float d = length(to), t_max = d - max(l.extent.x, 0.0);
+        if (t_max > 0.0)
+            light *= lt2_reference_visible(origin, to / d, t_max, cone, uvec3(m.owner, m.carrier, owner));
+        e += light;
+    }
+    return e;
+}
+
+// the direct light at a point (p on its surface, origin its rays' start, n its shaded normal, flat_n its geometric
+// one, both toward where the eye or the ray came from), E / pi
+vec3 lt2_reference_direct(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, uint owner, inout uint h)
+{
+    vec3 toward;
+    vec3 e = lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward);
+    e += lt2_still_sun_light(lt2_bake_suns_seen(origin, flat_n, cone, h), flat_n, n);
+    e += lt2_reference_changing(p, origin, n, flat_n, cone, owner, h);
+    return e;
+}
+
+// the radiance a path from origin along d (unit) brings back, to bounces hits
+vec3 lt2_reference_radiance(vec3 origin, vec3 d, vec2 cone, int bounces, inout uint h)
+{
+    vec3 sum = vec3(0.0), weight = vec3(1.0);
+    for (int b = 0; b < bounces; b++)
+    {
+        Lt2BakeHit hit = lt2_bake_trace(origin, d, LT2_BAKE_REACH, cone);
+        weight *= hit.through;
+        if (!hit.hit)
+        {
+            sum += weight * lt2_sky_light(d);
+            break;
+        }
+        uint material;
+        vec2 st, uv[3];
+        vec3 position[3];
+        mat3 tbn;
+        if (!hit_surface(hit.c, material, st, uv, position, tbn))
+            break;
+        vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
+        flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
+        // (the structure seen from behind: a point inside the sealed level, no light)
+        uint mesh = hit.c.sbt & (HIT_MESHES - 1u);
+        bool structure = mesh == table.words[LT2_BAKE_HEADER + 1u];
+        if (dot(flat_n, d) > 0.0)
+        {
+            if (structure)
+                break;
+            flat_n = -flat_n;
+        }
+        vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
+        float wide = cone.x + cone.y * hit.t;
+        vec2 dx, dy;
+        cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+        Material m;
+        if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+        {
+            vec3 si, cc;
+            instance_colours(pass.owners.z, hit.instance, material, si, cc);
+            m = material_model(material, st, dx, dy, tbn, d, si, cc);
+        }
+        else
+            m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
+        if (!m.known)
+            break;
+        // (its own emission, but a still lamp's: those the direct light takes, lt2_bake_lamps)
+        bool lamp = structure && uintBitsToFloat(table.words[HIT_EVALS + material * 32u + 31u]) > 0.0;
+        if (!lamp)
+            sum += weight * max(m.emission, vec3(0.0));
+        if (all(equal(m.diffuse, vec3(0.0))))
+            break;
+        vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
+        if (dot(bumped, bumped) > 0.5)
+            n = normalize(bumped);
+        vec3 w = vec3(1.0 - hit.c.barycentrics.x - hit.c.barycentrics.y, hit.c.barycentrics);
+        vec3 p = w.x * position[0] + w.y * position[1] + w.z * position[2];
+        vec3 next = p + flat_n * lt2_reference_lift(p);
+        vec2 at_hit = vec2(wide, 0.0);
+        weight *= m.diffuse;
+        sum += weight * lt2_reference_direct(p, next, n, flat_n, at_hit, uint(hit.c.custom), h);
+        if (max(max(weight.r, weight.g), weight.b) < 1.0e-4)
+            break;
+        d = lt2_bake_cosine(n, vec2(lt2_bake_random(h), lt2_bake_random(h)));
+        if (dot(d, flat_n) <= 0.0)
+            break;
+        origin = next;
+        cone = vec2(wide, cone_spread(1.0 / max(max(dot(n, d), 0.0) / LT2_BAKE_PI, 1.0e-3)));
+    }
+    return any(isnan(sum)) || any(isinf(sum)) ? vec3(0.0) : sum;
+}
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    vec3 p, n, shaded;
+    uint owner;
+    if (!lt2_surface(pixel, p, n, shaded, owner))
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x52454631u)).x;
+    int bounces = max(int(own.seed.y), 1);
+    vec3 view = normalize(pass.camera[0].xyz - p);
+    vec3 flat_n = dot(n, view) < 0.0 ? -n : n;
+    vec3 normal = dot(shaded, flat_n) < 0.0 ? flat_n : shaded;
+    vec3 origin = p + flat_n * lt2_reference_lift(p);
+    float wide = max(length(pass.camera[0].xyz - p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
+    vec2 cone = vec2(wide, 0.0);
+    // the diffuse light: the direct light and one cosine ray's radiance
+    vec3 diffuse = lt2_reference_direct(p, origin, normal, flat_n, cone, owner, h);
+    vec3 d = lt2_bake_cosine(normal, vec2(lt2_bake_random(h), lt2_bake_random(h)));
+    if (dot(d, flat_n) > 0.0)
+        diffuse += lt2_reference_radiance(origin, d, vec2(wide, cone_spread(1.0 / max(max(dot(normal, d), 0.0) /
+            LT2_BAKE_PI, 1.0e-3))), bounces, h);
+    // the reflection, where lane H traced one: the mirror direction's radiance
+    vec3 reflection = vec3(0.0);
+    if (lt2_fetch(LT2_IMAGE_REFLECT, pixel).a > 0.0)
+    {
+        vec3 r = reflect(-view, normal);
+        if (dot(r, flat_n) > 0.0)
+            reflection = lt2_reference_radiance(origin, r, cone, bounces, h);
+    }
+    diffuse = any(isnan(diffuse)) || any(isinf(diffuse)) ? vec3(0.0) : max(diffuse, vec3(0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(reflection, vec3(0.0)), 1.0));
+}

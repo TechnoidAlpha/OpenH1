@@ -1284,6 +1284,37 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		lt2.light_read_valid = 1;
 		xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
 	}
+	/* (HALO_LT2_REFERENCE=<bounces>, the replay's reference,
+	tools/lt2_reference.py: lt/lt2_reference.comp's path-traced sample of
+	the light, every light by its own ray and every bounce to the number
+	given, no bake, written over lt2_final's, a new sample each frame: the
+	views' sum over a held frame's plays is the converged light) */
+	{
+		static int bounces;
+		static unsigned bounces_seen;
+		static uint32_t number;
+		struct
+		{
+			/* x the frame's number, y the bounces */
+			uint32_t seed[4];
+		} reference;
+
+		if (xgpu_vulkan_lt2_settings_fresh(&bounces_seen))
+		{
+			bounces = getenv("HALO_LT2_REFERENCE") ? atoi(getenv("HALO_LT2_REFERENCE")) : 0;
+			if (bounces > 0)
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: the reference, %d bounces, in the light's place "
+					"(HALO_LT2_REFERENCE)", bounces);
+		}
+		if (bounces > 0)
+		{
+			memset(&reference, 0, sizeof(reference));
+			reference.seed[0] = number++;
+			reference.seed[1] = (uint32_t)bounces;
+			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_reference.comp", groups, &reference, sizeof(reference),
+				&written, 1);
+		}
+	}
 	/* (the replay's views: the light at the lighting's resolution) */
 	xgpu_vulkan_lt2_view_keep(&frame, lt2.final);
 	xgpu_vulkan_rt_bounce_set(lt2.final);
