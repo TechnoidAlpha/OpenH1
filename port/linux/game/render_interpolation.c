@@ -154,6 +154,9 @@ boolean player_control_touch_look_late(short local_player_index, real *yaw, real
 /* ... and a controller's gyroscope's (port/linux/src/xinput_sdl.c), zoomed
 as the input turns the player by it */
 boolean player_control_gyro_look_late(short local_player_index, real *yaw, real *pitch);
+/* ... and the stick's: its turn this frame, at the rate the frame's input
+turned the player, over seconds more */
+boolean player_control_stick_look_late(short local_player_index, real seconds, real *yaw, real *pitch);
 /* view_fov.c: the mouse's turn zoomed (input.zoom_sensitivity) */
 real mouse_zoom_look_scale(short local_player_index, long unit_index, short zoom_level);
 /* port/linux/src/xinput_sdl.c: the mouse's motion come since the frame's
@@ -2253,6 +2256,13 @@ void render_interpolation_frame_begin(void)
 	interpolation_frame++;
 	interpolation_fraction = game_time_get_tick_fraction();
 	interpolation_step_age = game_time_get_step_age();
+	/* (what is drawn from the newest step, the local player's own view and
+	vehicle, carried on to when the frame is drawn, not when its time was
+	read: a frame that ran a step comes to its drawing that step's cost later
+	than one that ran none, and the view drawn for the frame's time moved
+	evenly from frame to frame while the frames were shown unevenly apart:
+	main_frame_lead_seconds) */
+	interpolation_step_age += main_frame_lead_seconds() * game_time_get_speed() * (real)TICKS_PER_SECOND;
 	/* (the sub-step drawn: at 30 the tick's one, as far as the fraction) */
 	interpolation_substep_count = sim_substep_count();
 	sim_substep_blend(interpolation_fraction, &interpolation_substep_index, &interpolation_substep_fraction);
@@ -3132,6 +3142,14 @@ static boolean render_interpolation_look_late(
 		turned = TRUE;
 	}
 	if (player_control_gyro_look_late(local_player_index, &touch_yaw, &touch_pitch))
+	{
+		*yaw += touch_yaw;
+		*pitch += touch_pitch;
+		turned = TRUE;
+	}
+	/* (and the stick's turn, at the rate this frame's input turned the
+	player, on to when the frame is drawn: main_frame_lead_seconds) */
+	if (player_control_stick_look_late(local_player_index, main_frame_lead_seconds(), &touch_yaw, &touch_pitch))
 	{
 		*yaw += touch_yaw;
 		*pitch += touch_pitch;

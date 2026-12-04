@@ -747,6 +747,8 @@ void platform_frame_wait(void);
 void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
 	unsigned int *cost_microseconds));
 unsigned long long SDL_GetTicksNS(void);
+/* port: port/linux/src (the clock the frames' lead is timed by: main_frame_lead_seconds) */
+unsigned long long platform_shared_clock_microseconds(void);
 void platform_delay_nanoseconds(unsigned long long nanoseconds);
 unsigned long long frame_step_wake(unsigned long long now, unsigned long long frame_due, long long left,
 	unsigned long long cost);
@@ -3102,6 +3104,10 @@ the frame is timed with the performance counter. */
 /* (the last frame's time read: main_frame_step_due times the clock's next
 step from it) */
 static LARGE_INTEGER previous_counter;
+/* port: when this frame's time was read (platform_shared_clock_microseconds),
+and whether its time is the computer's (main_frame_lead_seconds); 0 none */
+static unsigned long long main_frame_read_microseconds;
+static boolean main_frame_time_real;
 
 static void main_update_time_unthrottled(
 	void)
@@ -3117,6 +3123,8 @@ static void main_update_time_unthrottled(
 
 	QueryPerformanceCounter(&counter);
 	QueryPerformanceFrequency(&frequency);
+	main_frame_read_microseconds = platform_shared_clock_microseconds();
+	main_frame_time_real = FALSE;
 	if (previous_counter.QuadPart && frequency.QuadPart)
 	{
 		seconds_elapsed = (real)((double)(counter.QuadPart - previous_counter.QuadPart) /
@@ -3157,13 +3165,45 @@ static void main_update_time_unthrottled(
 			else
 				seconds_elapsed = CEILING(seconds_elapsed, 0.06666667014360428f);
 		}
+		/* port: the frame's time the computer's (main_frame_lead_seconds) */
+		main_frame_time_real = TRUE;
 	}
+#ifdef HALO_VR
+	/* (VR's frames are posed for their display by the runtime) */
+	if (vr_paced)
+		main_frame_time_real = FALSE;
+#endif
 
 	main_globals.frame_start_milliseconds = system_milliseconds();
 	main_globals.seconds_elapsed = seconds_elapsed;
 	profile_seconds_elapsed(seconds_elapsed);
 	main_globals.rasterizer_initial_index =
 		rasterizer_globals.frame_and_vertical_blank_index;
+}
+
+/* port: how long ago (seconds) this frame's time was read: the frame is
+drawn that much later than the time its game time and input stand for, by
+the steps and the work it ran first. A frame that runs a step takes a
+step's cost longer to come to its drawing than one that runs none, so frames
+whose times are evenly apart are drawn unevenly apart (a client at 75 frames
+a second in a 60 tick game, its steps a few milliseconds each, runs a step
+in four frames of five). What the frame draws from now, the local player's
+own view and turn (render_interpolation.c's newest step, its stick's turn),
+is carried on by it, so that what is shown moves as the frames are shown.
+0 where the frame's time is not the computer's (debug.frame_time, a movie,
+debug.fixed_step, VR's paced frames) or not read (display.interpolation off) */
+real main_frame_lead_seconds(
+	void)
+{
+	unsigned long long now;
+
+	if (!main_frame_time_real || !main_frame_read_microseconds)
+		return 0.0f;
+	now = platform_shared_clock_microseconds();
+	if (now <= main_frame_read_microseconds)
+		return 0.0f;
+	/* (a frame held up past a tenth of a second is a hitch, not carried on) */
+	return (real)MIN((double)(now - main_frame_read_microseconds) * 1.0e-6, 0.1);
 }
 
 static void main_update_time(
