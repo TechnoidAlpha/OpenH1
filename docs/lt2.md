@@ -59,7 +59,7 @@ writes it down in its report (what, where, why) and leaves it to the frame lane.
 | V volume | `xgpu_vulkan_lt2_volume.c`, `lt/lt2_volume*` |
 | I effects | `xgpu_vulkan_lt2_effects.c`, `lt/lt2_effects*`; the capture of the effects' draws in `xgpu_vulkan_stream.c` and anything the game must send for it |
 
-New kernels need no list: `tools/vulkan_lt_shaders.py` builds every `lt/lt2_*.comp`, `.frag` and `.rgen` it finds,
+New kernels need no list: `tools/vulkan_lt_shaders.py` builds every `lt/lt2_*.comp` and `.frag` it finds,
 and `xgpu_vulkan_lt2_kernel("lt2_<name>.comp")` finds them. New C files in `port/linux/vulkan` are built by every
 Vulkan build (the folder is globbed), so a new file must build for Linux, Windows and Android.
 
@@ -260,8 +260,11 @@ denoiser's check; the old pass's tools and tests (`rt2_effect_k.py`, `rt2_reload
 `test_rt2_cache_layout.py`, `test_rt2_bench_denoiser.py`, `test_rt2_bench_keep.py`). `xgpu_vulkan_lt_prepare` now
 prepares the sky map's and the scene's own kernels with lt2's.
 
-Kept, each for a decision of its own: the raygen pipelines (`xgpu_vulkan_trace`, the shader binding table and the
-reorder: no user now); the shader emitter's forward receivers' light table (above); the guest's object lamps in the
+The raygen pipelines (`xgpu_vulkan_trace`, the shader binding table, the work lists and the reorder) went too, the
+maintainer's decision, in a commit of their own: the device no longer asks for VK_KHR_ray_tracing_pipeline and
+VK_NV_ray_tracing_invocation_reorder (NVIDIA's), and `XGPU_VULKAN_USAGE_STORAGE`, which only those devices honoured,
+is gone (lt2's glass layer asks `XGPU_VULKAN_USAGE_COMPUTE`, a storage image on every device). Kept, each for a
+decision of its own: the shader emitter's forward receivers' light table (above); the guest's object lamps in the
 light list (the stream's format, read by nothing); `rt2_bench.py`'s triage, view, terms and reference (the old
 pass's workbench, which wants reworking for lt2: its checkpoints are off, every job a replay from the start).
 

@@ -11,7 +11,7 @@ on Linux and macOS, never the computer's own). Run by hand, the compiler is GLSL
 when a build has made it, else the PATH's glslangValidator. --check also has spirv-val check each kernel when it is on
 the PATH (the build does not: an older spirv-val than the pinned glslang refuses newer SPIR-V).
 
-The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp, .frag and .rgen, found by name
+The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp and .frag, found by name
 (LT2_KERNELS). Around it (xgpu_vulkan_lt.c): the material pass's lt/material_draw.frag, the compose's lt/compose.frag
 over lt/e1.vert's triangle, and the sky map's lt/sky.frag (xgpu_vulkan_lt_sky.c).
 The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp and its windows' lt/omm_windows.comp,
@@ -61,11 +61,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_instances_spirv", "instances.comp", []),
            # (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
            ("lt_emitters_spirv", "emitters.comp", [])]
-# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .rgen, found
+# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag and .comp, found
 # by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
 # xgpu_vulkan_lt2_kernel looks up by its source's name)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
-               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".rgen")]
+               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp")]
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
@@ -137,7 +137,7 @@ def depfile_text(output: str) -> str:
     the folder's own time, which a file added or removed changes, makes the next build run this again"""
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
-    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".rgen", ".glsl"))
+    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".glsl"))
     # (the output as the build named it; the sources relative to where it runs, the checkout)
     return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, Path(__file__)]) + \
         "\n"

@@ -317,7 +317,7 @@ static int lt2_make(void)
 	/* (the stand-ins: 1x1, zeros, sampled and storage) */
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = description.height = 1;
 	description.depth_or_layers = description.levels = 1;
 	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
@@ -570,7 +570,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_STORAGE | XGPU_VULKAN_USAGE_COMPUTE;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;

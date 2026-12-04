@@ -277,12 +277,6 @@ struct xgpu_vulkan_capabilities
 	cache's update, the old light pass), unless
 	HALO_VULKAN_NO_FLOAT_ATOMICS */
 	int float_atomics;
-	/* ray-tracing pipelines whose raygen shaders reorder their threads
-	(VK_KHR_ray_tracing_pipeline and VK_NV_ray_tracing_invocation_reorder,
-	the device reordering, not only taking the hint; storage images written
-	without a format): the bounce's raygen kernel, xgpu_vulkan_trace;
-	unless HALO_VULKAN_NO_REORDER */
-	int ray_reorder;
 	/* the driver is RADV (VK_DRIVER_ID_MESA_RADV): ray queries' walks
 	written with the proceed ahead of the initialize, the light pass's
 	kernels' RADV set and xgpu_spirv.c's ray_walk_begin (RADV, Mesa 26.3.1
@@ -387,11 +381,8 @@ enum
 	game renders): with a target's, its memory is its own ("memory of its
 	own", xgpu_vulkan.c) */
 	XGPU_VULKAN_USAGE_COPIED = 8,
-	/* written as a storage image by a ray-tracing pipeline's raygen shader
-	(xgpu_vulkan_trace), where the device has them (ray_reorder) */
-	XGPU_VULKAN_USAGE_STORAGE = 16,
 	/* written as a storage image by compute kernels (lt2's, every device's:
-	xgpu_vulkan_lt2_image), whatever the device's raygen kernels */
+	xgpu_vulkan_lt2_image) */
 	XGPU_VULKAN_USAGE_COMPUTE = 32,
 };
 
@@ -808,53 +799,6 @@ struct xgpu_vulkan_draw
 #define XGPU_VULKAN_DRAW_GAME 0x80
 void xgpu_vulkan_draw(const struct xgpu_vulkan_draw *draw);
 
-/* a draw's work as a ray-tracing pipeline's raygen kernel (capabilities'
-ray_reorder): a thread a texel of the rectangle width x height at origin of
-its outputs (the target, and the second and third outputs where the draw
-has them, else NULL: each made with XGPU_VULKAN_USAGE_STORAGE), with the
-draw's textures and uniforms (its constants the same range), the sets it
-would have (display.ambient_occlusion's and the hits' among them), and its
-outputs in set 5 (the old light pass's raygen_out), its origin pushed. Outside the
-passes (xgpu_vulkan_outside_begin). The kernel's pipeline is made on a
-thread of its own the first time it is asked for; FALSE until it is made
-(or where it cannot be), and the caller draws the work as before. records:
-an RGBA32_UINT image it writes too (set 5's binding 1, the old light pass's
-wave_records_out; NULL none), for a kernel whose outputs are records for
-the next one (xgpu_vulkan_lt.c's lt_di_wave): with it the outputs may all be
-NULL.
-list (XGPU_VULKAN_TRACE_*): a launch over the work lists (set 5's binding
-2, the old light pass's work_list): MARK the rectangle's launch that writes them
-(their counts set to 0 first), FRONT and BACK a launch of one thread for
-each item of that list, its count the GPU's (vkCmdTraceRaysIndirectKHR:
-width and height not read); room the lists' items' room (the rectangle's
-texels), the same for a MARK and the launches over what it wrote. Only
-where xgpu_vulkan_trace_lists */
-enum
-{
-	XGPU_VULKAN_TRACE_RECTANGLE,
-	XGPU_VULKAN_TRACE_MARK,
-	XGPU_VULKAN_TRACE_FRONT,
-	XGPU_VULKAN_TRACE_BACK
-};
-struct xgpu_vulkan_trace
-{
-	VkShaderModule raygen;
-	struct xgpu_vulkan_range uniforms;
-	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
-	struct xgpu_vulkan_image *outputs[3], *records;
-	int32_t origin[2];
-	uint32_t width, height;
-	uint32_t list, room;
-};
-int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *trace);
-/* whether the device launches over work lists (xgpu_vulkan_trace's list):
-launches whose counts the GPU writes (the ray-tracing pipelines' indirect
-launch) and the raygen kernels' subgroups' ballots (their appends) */
-int xgpu_vulkan_trace_lists(void);
-/* whether the raygen kernel's pipeline is made (its making begun where it
-is not yet asked for): a caller whose work is two kernels in turn asks both
-first, so that it never draws the first without the second */
-int xgpu_vulkan_trace_ready(VkShaderModule raygen);
 
 /* display.ambient_occlusion "world" (xgpu_vulkan_world_ao.c, xgpu_stream.h's
 struct xgpu_world_ao_block), which the draws lighting by it read
@@ -1176,7 +1120,7 @@ struct xgpu_vulkan_rt_device
 	int micromaps;
 	uint32_t micromap_levels;
 	/* the stages its hits' set is read by besides the fragment and compute
-	ones (the raygen kernels', capabilities' ray_reorder) */
+	ones (none now: the raygen kernels' went with the old light pass) */
 	VkShaderStageFlags stages;
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);

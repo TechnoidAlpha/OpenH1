@@ -207,8 +207,8 @@ them by name (lt2_common.glsl's LT2_IMAGE_*). A slot with nothing in it reads
 as a stand-in (zero). Indirect dispatches take their counts from a buffer
 the GPU wrote: a sparse pass compacts its pixels into a list and launches one
 thread an item (no lane waits on another lane's tracing threads). Ray queries
-in compute; a kernel that would gain from shader execution reordering (a
-raygen kernel) asks the frame lane for that path. */
+in compute (the raygen pipelines and their reordering went with the old light
+pass). */
 
 /* the image slots (lt2_common.glsl's): shared ones, then 8 a lane for its own */
 enum
