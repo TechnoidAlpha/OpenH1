@@ -2357,11 +2357,7 @@ void world_rt_frame(unsigned long frame)
 		as drawn) */
 		unsigned int kind = structure ? WORLD_RT_STRUCTURE : object->first_person && world_rt.render_geometry ?
 			WORLD_RT_PLAYER : WORLD_RT_OBJECT;
-		/* (with the ray-traced lighting, one that casts no shadow and is of
-		the sky's size, b30's ring overhead: its own mask, which lt2's sun
-		leaves out, as the game draws it no shadow and the lightmap has none
-		of it; below, once its definition's size is known) */
-		int sky_shadowless = kind == WORLD_RT_OBJECT && object->shadowless && lt_lights_pass_on();
+
 		short node_count, node_index, permutation_count;
 		int fixture_lit;
 
@@ -2384,15 +2380,12 @@ void world_rt_frame(unsigned long frame)
 		}
 		if (!definition || definition->node_count <= 0)
 			continue;
-		/* port: an object whose definition says it casts no shadow casts the
-		ray-traced sun's all the same unless it is of the sky's size (its
-		bounding sphere's radius past WORLD_RT_SKY_RADIUS: b30's ring). The
-		flag kept the game's own shadow off foliage and trees whose shadow
-		the lightmap held only where it lightmapped them; lt2 traces the sun,
-		so b30's trees outside the lightmap's placements cast no shadow at all
-		(the converged reference, every instance in its rays, cast them) */
-		if (sky_shadowless && definition->sphere[3] > WORLD_RT_SKY_RADIUS)
-			kind = WORLD_RT_SHADOWLESS;
+		/* port: an object whose definition says it casts no shadow (b30's
+		ring overhead, foliage and trees outside the lightmap's placements)
+		casts the ray-traced sun's all the same, the maintainer's choice: the
+		flag left such a shadow to the lightmap, which held it only where it
+		lightmapped them; lt2 traces the sun (WORLD_RT_SHADOWLESS no longer
+		given) */
 		world_rt.adding_object = object->id;
 		world_rt.adding_definition = definition->drawn ? object->definition : -1;
 		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
@@ -2457,12 +2450,13 @@ void world_rt_frame(unsigned long frame)
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+				definition->drawn)
 				world_rt.instance_glows[count - 1] = 1;
 			/* (its additive parts' glows, on their nodes as posed; none of a
 			light fixture lit live: its light is its spot, its lens's glow that
 			light seen) */
-			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->held &&
+			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->shadowless && !object->held &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
 				world_rt_glows_add(definition, object->id, owner, node_count, &count);
 			/* (measuring: whether the first-person body's nodes move) */
@@ -2495,14 +2489,15 @@ void world_rt_frame(unsigned long frame)
 					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
 				/* (else its glowing parts the light tree's emitters, as its
 				node's render mesh: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && definition->drawn)
+				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+					definition->drawn)
 					world_rt.instance_glows[count - 1] = 1;
 			}
 		}
 		/* (its additive parts' glows, on their nodes, moved with it; as
 		above, none of a light fixture lit live, nor of a held weapon: its
 		glow's light is the game's own lights' as before it was in the scene) */
-		if (definition->glow_count > 0 && kind != WORLD_RT_SHADOWLESS && !fixture_lit && !object->held &&
+		if (definition->glow_count > 0 && !object->shadowless && !fixture_lit && !object->held &&
 			lt_lights_pass_on())
 			world_rt_glows_add(definition, object->id, owner, node_count, &count);
 	}

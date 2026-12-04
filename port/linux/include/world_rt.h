@@ -52,15 +52,10 @@ enum
 	first person (its own: it casts shadows, and nothing else sees it) */
 	WORLD_RT_FIRST_PERSON = 4,
 	WORLD_RT_PLAYER = 8,
-	/* (with the ray-traced lighting) an object that casts no shadow
-	(world_proxies_source_instance's shadowless) and is of the sky's size
-	(its bounding sphere's radius past WORLD_RT_SKY_RADIUS: b30's ring): its
-	own mask, which every ray takes but the sun's; one of a lesser size is
-	an object as any other, its sun shadow traced */
+	/* (no longer given: every object casts lt2's traced sun shadow, its
+	definition's "does not cast shadow" or not; world_rt.c) an object that
+	casts no shadow's mask, which every ray took but the sun's */
 	WORLD_RT_SHADOWLESS = 16,
-	/* the radius (world units) past which an object is of the sky's size: a
-	Halo BSP is well under a kilometre across */
-	WORLD_RT_SKY_RADIUS = 512,
 	/* (with the ray-traced lighting) an object's additive parts, the light
 	tree's emitters alone (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLOW: no ray
 	meets them), lit by the frame's glows (halo_world_rt_glows) */
