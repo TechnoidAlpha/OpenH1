@@ -541,11 +541,10 @@ def denoiser_said(host, folders):
 # triage); a replay of the job's own only on bosgame (no replay kept there) or for a classic recording
 
 def kept_wanted(host, request):
-    """a job's frames from the kept replay's checkpoint: a Linux rig, an exact play asked (warm -1 or none), and a
-    frame far enough in for the checkpoint"""
-    warm = request.get("warm")
-    return (not rt2_clips.windows(host) and (warm is None or warm < 0) and
-            request["n"] - CHECKPOINT_FRAMES - 1 >= 0)
+    """a job's frames from the kept replay's checkpoint: never now. The replay's rt_checkpoint kept the old light
+    pass's state (its histories, its denoiser's); the ray-traced lighting is lt2, whose state (its bake, its
+    exposure) the replay keeps none of, so every job plays its frames from the recording's start"""
+    return False
 
 
 def kept_request(request):

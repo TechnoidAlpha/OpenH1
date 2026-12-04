@@ -63,8 +63,8 @@ New kernels need no list: `tools/vulkan_lt_shaders.py` builds every `lt/lt2_*.co
 and `xgpu_vulkan_lt2_kernel("lt2_<name>.comp")` finds them. New C files in `port/linux/vulkan` are built by every
 Vulkan build (the folder is globbed), so a new file must build for Linux, Windows and Android.
 
-The old pass's GLSL (`lt/*.glsl` without the `lt2_` prefix) may be included read-only. Copy what needs changing into
-your own `lt2_` file instead of editing it. The old pass stays as it is, as the reference.
+The shared GLSL (`lt/*.glsl` without the `lt2_` prefix: the camera, the fog, the hash, the materials, the scene's
+records, the sky) may be included read-only. Copy what needs changing into your own `lt2_` file instead of editing it.
 
 ## Checks between checkpoints
 
@@ -151,12 +151,13 @@ GLSL's include graph from every kernel; each `getenv` name's files.
 | `xgpu_vulkan_lt_fog_given`, `_fog_record`, `_fog_colours`, `_fog_eye_share`, `_fog_screen_ramp`, `_fog_now`, `_fog_screen_now`, `indirect_fog`, `indirect_fog_colour` | lt2 | the fog's state the stream records and `lt2d_air` and `xgpu_vulkan_lt2_volume_draw` read (`xgpu_vulkan_lt_fog_now`, `_fog_screen_now`) |
 | every other function of `_lt_indirect.c` (the grid, bounce, specular, cache, store frames, light tree pass, `xgpu_vulkan_lt_indirect_glass*`, `_indirect_rays`, `_indirect_on`, `xgpu_vulkan_lt_fog_sky`) | old | reached from `lt_draw_at`/`lt_prepare`, or from stream branches lt2 returns before (the glass: `xgpu_vulkan_stream.c` returns after lt2's glass); `_indirect_on` is read by `xgpu_vulkan_gi.c` only to keep the old light bound |
 | `rt_store_make`, `xgpu_vulkan_rt_store_lattice`, `_store_info`, `_store_emitters`, `_store_texels_in`, `rt_store_hash_words` | lt2 | lt2's bake's lattice (`xgpu_vulkan_lt2_bake.c`) |
-| `xgpu_vulkan_rt_store`, `_store_kept_half`, `_store_checkpoints`, `_checkpoints_on`, `_radiance_cache`, `_cache_air`, `_light_tree`, `_textures_same`, `_emitters_still`, `rt_emitter_objects_still`, `_changes` | old | called only from the old pass's files or by nothing (`_changes`) |
+| `xgpu_vulkan_rt_store`, `_store_kept_half`, `_store_checkpoints`, `_checkpoints_on`, `_radiance_cache`, `_cache_air`, `_light_tree`, `_textures_same`, `_emitters_still`, `rt_emitter_objects_still` | old | called only from the old pass's files |
+| `xgpu_vulkan_rt_changes` | kept | no caller, but the scene's changes (#1699) are lt2's, not the old pass's |
 | `xgpu_vulkan_rt_prepare`, `_ready` | lt2 (unused today) | only `lt_prepare` calls them: under lt2 the scene's own kernels (instances, emitters, skinning, micromaps) are not made at the map's preparation but at first use. Keep and call from lt2's prepare |
 | the rest of `xgpu_vulkan_rt.c` (meshes, hit set, emitters' list on the GPU, skinning, micromaps, scene records, instances) | lt2, other | lt2's kernels trace the scene; the world AO, ray-traced shadows and reflections use it in classic |
 | `xgpu_vulkan_lt_lights`, `_lights_window`, `_light_changes`, `_lights_forget`, `_lights_receive`, `_lights_take`, `_lights_reset`, `_lights_on`, `_emitters`, and their statics | lt2 | lt2's lights and bake, the replay's light-list unit, the switch |
 | `xgpu_vulkan_lt_object_lamps` | old | only `xgpu_vulkan_lt.c`'s lamp rows; the list still carries them (the stream's format unchanged) |
-| `xgpu_vulkan_lt_light_still` | old | no caller |
+| `xgpu_vulkan_lt_light_still` | kept | no caller, but the lights' still class (#1699) is lt2's, not the old pass's |
 | `xgpu_vulkan_lt_sky_*`, `sky_*` | lt2 | `lt2_draw` and the bake; `xgpu_vulkan_lt_sky_prepare` is only called by `lt_prepare`, so lt2 never prepares the sky's pipeline: call it from lt2's prepare |
 
 ### Kernels (`port/linux/vulkan/lt`; `tools/vulkan_lt_shaders.py`'s `KERNELS`)
@@ -180,12 +181,13 @@ GLSL's include graph from every kernel; each `getenv` name's files.
 | Item | Class | Evidence |
 | --- | --- | --- |
 | `XGPU_VULKAN_BINDING_RT_BOUNCE` (10) | lt2, other | lt2's light (`xgpu_vulkan_rt_bounce_set(lt2.final)`), `display.rt_bounce`'s |
-| `XGPU_VULKAN_BINDING_LT_TABLE` (11), `xgpu_vulkan_lt_table_set` | old | the forward receivers' light table: set only by `lt_table`; under lt2 the stand-in |
+| `XGPU_VULKAN_BINDING_LT_TABLE` (11), `xgpu_vulkan_lt_table_set` | old (the setter) | the forward receivers' light table: set only by `lt_table`. Under lt2 the binding names the bounced light's image, lt2's light (below) |
 | `XGPU_VULKAN_BINDING_LT_GRID` (12), `xgpu_vulkan_lt_grid_set`, `_grid_bound` | lt2 | lt2's lit air and volume bind it |
 | `XGPU_VULKAN_BINDING_LT_GLASS` (13), `xgpu_vulkan_lt_glass_set` | lt2 | lt2's glass |
 | `XGPU_VULKAN_BINDING_LT_SKY` (14), `xgpu_vulkan_lt_sky_set` | lt2 | the sky map |
 | `XGPU_VULKAN_BINDING_LT2_READ` (16 on) | lt2 | |
-| `XGPU_VULKAN_BINDING_STORE` and the store's set | old | the light store's texels |
+| the hit set's bindings 2, 3, 5, 6, 7 (the radiance cache, the light tree, the skinning's output for it, the cache's open air, the light store's texels) | old | read only by `e1.frag`'s includes; lt2 reads the hit set's 0, 1 and 4 |
+| `XGPU_VULKAN_BINDING_STORE` | other | the interlocked draws' store image (not the light store) |
 | `XGPU_STREAM_LT_LIGHTS`, `_LT_INPUTS`, `_FOG`, `_LT_EFFECTS`, `_LT_MATERIAL_NAMES` | lt2 | |
 | `XGPU_STREAM_VISIBILITY_RAYS` | old (its tracing) | traced only by the old pass's light-tree kernel; under lt2 a test counts 0 (below). The record stays: the game sends it |
 | `XGPU_STREAM_RT_BOUNCE` | other | `display.rt_bounce` |
@@ -241,3 +243,26 @@ knobs are environment variables:
   under lt2 the compose calls it each frame (for a reload).
 - `display.ray_traced_lighting` has no row in `port/linux/README.md`'s settings table, and its text still says "one
   light-transport pass through a denoiser".
+- Halo's forward receivers (the shader emitter's one light model's: a lit draw with no pass light of its own,
+  `xgpu_spirv.c`'s `lt_forward_*`) read the old pass's light table at `XGPU_VULKAN_BINDING_LT_TABLE`. The old pass
+  bound its table there; with lt2 nothing does, and the binding names the bounced light's image in its place, which
+  is lt2's light: the receivers read its texels as light rows (as many as the image is high). Kept as it is when the
+  old pass goes (the picture unchanged); it wants its own change, the receivers lit by lt2 or classic again.
+
+### Retired (`rt2/lt2-retire`)
+
+The old pass is gone: `xgpu_vulkan_denoise.c`, `xgpu_vulkan_lt_indirect.c` (its fog's state kept as
+`xgpu_vulkan_lt_fog.c`), the old frame of `xgpu_vulkan_lt.c` (the file is the shared base alone now, 600 lines of
+5,400), `e1.frag` and its includes, the denoiser's kernels, `scale.frag`; in `xgpu_vulkan_rt.c` the radiance cache,
+the light tree, the light store's texels and the checkpoints (the lattice kept for the bake), and the hit set's
+bindings only they read; DLSS Ray Reconstruction's host side (`xgpu_vulkan_dlss.c`; the add-on's module keeps the
+feature, its ABI unchanged) with `tools/vulkan_dlss_shaders.py`; the replay's `rt_checkpoint`, its `work` and its
+denoiser's check; the old pass's tools and tests (`rt2_effect_k.py`, `rt2_reload_check.py`,
+`test_rt2_cache_layout.py`, `test_rt2_bench_denoiser.py`, `test_rt2_bench_keep.py`). `xgpu_vulkan_lt_prepare` now
+prepares the sky map's and the scene's own kernels with lt2's.
+
+Kept, each for a decision of its own: the raygen pipelines (`xgpu_vulkan_trace`, the shader binding table and the
+reorder: no user now); the shader emitter's forward receivers' light table (above); the guest's object lamps in the
+light list (the stream's format, read by nothing); `rt2_bench.py`'s triage, view, terms and reference (the old
+pass's workbench, which wants reworking for lt2: its checkpoints are off, every job a replay from the start).
+
