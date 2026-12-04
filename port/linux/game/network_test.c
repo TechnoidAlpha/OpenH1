@@ -1465,15 +1465,16 @@ static void network_test_deck_frame(
 		biped && biped->biped.riding_object_index == network_test.deck_vehicle ? " riding" : "");
 }
 
-/* debug.network_test_view: (each frame) where the first local player's view
-was drawn the frame before and which way it looked (yaw and pitch, degrees),
-with the clock's tick, its fraction and its newest step's age */
-static void network_test_view_frame(
-	void)
+/* debug.network_test_view: the first local player's view as each frame
+takes it to draw (render_interpolation.c): where, which way (yaw and pitch,
+degrees), with the clock's tick, its fraction and its newest step's age, at
+the moment it is taken */
+void network_test_view_drawn(
+	short local_player_index,
+	real_point3d const *position,
+	real_vector3d const *forward)
 {
 	static int read, on;
-	real_point3d camera;
-	real_vector3d forward;
 	real yaw, pitch;
 
 	if (!read)
@@ -1481,16 +1482,13 @@ static void network_test_view_frame(
 		read = 1;
 		on = config_boolean("debug.network_test_view") != 0;
 	}
-	if (!on || !game_in_progress() || config_boolean("debug.null_renderer") ||
-		!render_interpolation_drawn_view(0, &camera, &forward))
-	{
+	if (!on || local_player_index != 0 || !game_in_progress())
 		return;
-	}
-	yaw = (real)atan2(forward.j, forward.i) * (180.0f / 3.14159265f);
-	pitch = (real)asin(forward.k < -1.0f ? -1.0f : forward.k > 1.0f ? 1.0f : forward.k) * (180.0f / 3.14159265f);
+	yaw = (real)atan2(forward->j, forward->i) * (180.0f / 3.14159265f);
+	pitch = (real)asin(PIN(forward->k, -1.0f, 1.0f)) * (180.0f / 3.14159265f);
 	platform_log("network test: view frame %llu tick %ld f%.4f age %.4f view %.5f %.5f %.5f yaw %.4f pitch %.4f",
 		network_test_microseconds(), game_time_get(), game_time_get_tick_fraction(), game_time_get_step_age(),
-		camera.x, camera.y, camera.z, yaw, pitch);
+		position->x, position->y, position->z, yaw, pitch);
 }
 
 /* debug.network_test_coop_continue_from: the host's co-op game goes on from
@@ -3104,7 +3102,6 @@ void network_test_elevator_frame(
 	long local_unit;
 
 	network_test_deck_frame();
-	network_test_view_frame();
 	if (network_test.elevator_index == NONE || !game_in_progress() || !object_try_and_get(network_test.elevator_index))
 		return;
 	node = network_test_elevator_node(network_test.elevator_index);
