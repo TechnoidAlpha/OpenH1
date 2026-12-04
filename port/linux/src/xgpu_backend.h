@@ -1147,5 +1147,9 @@ void xgpu_backend_loading_mode(int follow_progress);
 /* A line under the loading screen's words: its coverage, width by height
 (a byte a pixel, set at four times the 480 lines' size); NULL: none. */
 void xgpu_backend_loading_caption(const unsigned char *coverage, unsigned long width, unsigned long height);
+/* A piece of the line the host shows while a map's preparation compiles
+shaders (xgpu_stream.h's XGPU_STREAM_GLYPH_*): its coverage, as a caption's. */
+void xgpu_backend_loading_glyph(unsigned int piece, const unsigned char *coverage, unsigned long width,
+	unsigned long height);
 
 #endif

@@ -81,6 +81,151 @@ static struct
 	int servicing, ready;
 } loading;
 
+/* The line the loading screen shows while a map's preparation compiles
+shaders, "PREPARING SHADERS n OF m" and under it "FIRST START AFTER AN
+UPDATE": lettered here from the pieces the game lettered as the map's
+preparation began (xgpu_stream.h's LOADING_GLYPH: the game waits for the
+preparation's end meanwhile, so it cannot letter the counts itself), the
+counts the backend's (preparation_progress), shown only while the shaders
+take a while to make (their caches did not hold them), and taken away as
+the preparation ends. */
+static struct
+{
+	unsigned char *coverage[XGPU_STREAM_GLYPHS];
+	uint32_t width[XGPU_STREAM_GLYPHS], height[XGPU_STREAM_GLYPHS];
+	uint32_t done, total;
+	int shown;
+} preparation_caption;
+
+static void preparation_caption_piece(unsigned piece, const unsigned char *coverage, uint32_t width,
+	uint32_t height)
+{
+	unsigned char *copy = malloc((size_t)width * height);
+
+	if (!copy)
+		return;
+	memcpy(copy, coverage, (size_t)width * height);
+	free(preparation_caption.coverage[piece]);
+	preparation_caption.coverage[piece] = copy;
+	preparation_caption.width[piece] = width;
+	preparation_caption.height[piece] = height;
+}
+
+/* a piece put on a line at x (its rows from the line's top), the width it took */
+static uint32_t preparation_caption_put(unsigned char *line, uint32_t line_width, uint32_t line_height, uint32_t x,
+	unsigned piece)
+{
+	uint32_t row, height = preparation_caption.height[piece], width = preparation_caption.width[piece];
+
+	if (!preparation_caption.coverage[piece])
+		return 0;
+	for (row = 0; row < height && row < line_height; row++)
+	{
+		uint32_t count = x + width <= line_width ? width : x < line_width ? line_width - x : 0;
+
+		memcpy(line + (size_t)row * line_width + x, preparation_caption.coverage[piece] + (size_t)row * width, count);
+	}
+	return width;
+}
+
+/* the digits of a count, most significant first, as pieces */
+static int preparation_caption_digits(uint32_t value, unsigned pieces[10])
+{
+	unsigned reversed[10];
+	int count = 0, index;
+
+	do
+	{
+		reversed[count++] = XGPU_STREAM_GLYPH_DIGIT_0 + value % 10u;
+		value /= 10u;
+	} while (value && count < 10);
+	for (index = 0; index < count; index++)
+		pieces[index] = reversed[count - 1 - index];
+	return count;
+}
+
+/* the line lettered for these counts and shown (the loading screen's caption) */
+static void preparation_caption_show(const struct host_render_backend *backend, uint32_t done, uint32_t total)
+{
+	unsigned pieces[32];
+	int count = 0, index;
+	uint32_t gap, width = 0, height = 0, second_width, second_height, x, rows;
+	unsigned char *coverage;
+
+	if (!preparation_caption.coverage[XGPU_STREAM_GLYPH_PREPARING] ||
+		!preparation_caption.coverage[XGPU_STREAM_GLYPH_OF])
+	{
+		return;
+	}
+	pieces[count++] = XGPU_STREAM_GLYPH_PREPARING;
+	count += preparation_caption_digits(done, pieces + count);
+	pieces[count++] = XGPU_STREAM_GLYPH_OF;
+	count += preparation_caption_digits(total, pieces + count);
+	for (index = 0; index < count; index++)
+		if (!preparation_caption.coverage[pieces[index]])
+			return;
+	/* (a word's gap: half a digit's width) */
+	gap = preparation_caption.width[XGPU_STREAM_GLYPH_DIGIT_0] / 2;
+	for (index = 0; index < count; index++)
+	{
+		width += preparation_caption.width[pieces[index]];
+		if (preparation_caption.height[pieces[index]] > height)
+			height = preparation_caption.height[pieces[index]];
+	}
+	/* (the gaps: after the words, around "OF") */
+	width += 3 * gap;
+	second_width = preparation_caption.coverage[XGPU_STREAM_GLYPH_FIRST_START] ?
+		preparation_caption.width[XGPU_STREAM_GLYPH_FIRST_START] : 0;
+	second_height = second_width ? preparation_caption.height[XGPU_STREAM_GLYPH_FIRST_START] : 0;
+	rows = height + (second_height ? height / 3 + second_height : 0);
+	if (second_width > width)
+		width = second_width;
+	if (!width || !rows || width > 8192 || rows > 512)
+		return;
+	coverage = calloc((size_t)width * rows, 1);
+	if (!coverage)
+		return;
+	x = 0;
+	for (index = 0; index < count; index++)
+	{
+		x += preparation_caption_put(coverage, width, rows, x, pieces[index]);
+		/* (the gaps: after the words, before and after "OF") */
+		if (pieces[index] == XGPU_STREAM_GLYPH_PREPARING || pieces[index] == XGPU_STREAM_GLYPH_OF ||
+			(index + 1 < count && pieces[index + 1] == XGPU_STREAM_GLYPH_OF))
+		{
+			x += gap;
+		}
+	}
+	if (second_width)
+		(void)preparation_caption_put(coverage + (size_t)(height + height / 3) * width, width,
+			rows - (height + height / 3), (width - second_width) / 2, XGPU_STREAM_GLYPH_FIRST_START);
+	backend->loading_caption(backend->context, coverage, width, rows);
+	free(coverage);
+	preparation_caption.shown = 1;
+	preparation_caption.done = done;
+	preparation_caption.total = total;
+}
+
+/* (as the loading screen is drawn) the line shown, changed or taken away */
+static void preparation_caption_update(const struct host_render_backend *backend)
+{
+	uint32_t done = 0, total = 0;
+
+	if (!backend || !backend->loading_caption || !backend->preparation_progress)
+		return;
+	if (!backend->preparation_progress(backend->context, &done, &total))
+	{
+		if (preparation_caption.shown)
+		{
+			backend->loading_caption(backend->context, NULL, 0, 0);
+			preparation_caption.shown = 0;
+		}
+		return;
+	}
+	if (!preparation_caption.shown || done != preparation_caption.done || total != preparation_caption.total)
+		preparation_caption_show(backend, done, total);
+}
+
 /* The loading picture covers the stream's work while the game waits for
 it, so it never makes the game wait: it is drawn when the guest waits for
 nothing the render thread has yet to do and the stream is played to its
@@ -112,6 +257,7 @@ void host_render_stream_loading_service(void)
 	if (loading_stream_waits() && now - loading.drawn < LOADING_DEFERRED_MOST_NS)
 		return;
 	loading.servicing = 1;
+	preparation_caption_update(loading.backend);
 	loading.frame.elapsed_ns = now - loading.frame.started_ns;
 	loading.frame.serial++;
 	loading_presentation_build(&loading.frame);
@@ -267,6 +413,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_LOADING_PROGRESS] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_MODE] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_CAPTION] = sizeof(struct xgpu_stream_value),
+	[XGPU_STREAM_LOADING_GLYPH] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_SKIP] = sizeof(struct xgpu_stream_record),
 	[XGPU_STREAM_INITIALIZE] = sizeof(struct xgpu_stream_reply_record),
 	[XGPU_STREAM_INVALIDATE] = sizeof(struct xgpu_stream_record),
@@ -736,6 +883,25 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				return XGPU_STREAM_ERROR_RECORD;
 		}
 		CALL(loading_caption, value->value ? start + sizeof(*value) + sizeof(extent) : NULL, extent[0], extent[1]);
+		break;
+	}
+	case XGPU_STREAM_LOADING_GLYPH:
+	{
+		uint32_t head[3];
+
+		/* (the record padded to its alignment: a piece of any width) */
+		if (value->value < sizeof(head) || value->value > size - sizeof(*value) ||
+			size - sizeof(*value) - value->value >= XGPU_STREAM_RECORD_ALIGNMENT)
+		{
+			return XGPU_STREAM_ERROR_RECORD;
+		}
+		memcpy(head, start + sizeof(*value), sizeof(head));
+		if (head[0] >= XGPU_STREAM_GLYPHS || !head[1] || !head[2] || head[1] > 8192 || head[2] > 256 ||
+			(uint64_t)head[1] * head[2] != value->value - sizeof(head))
+		{
+			return XGPU_STREAM_ERROR_RECORD;
+		}
+		preparation_caption_piece(head[0], start + sizeof(*value) + sizeof(head), head[1], head[2]);
 		break;
 	}
 	case XGPU_STREAM_LOADING_OWNED:

@@ -409,7 +409,23 @@ enum
 	text's byte count, followed by the text ("set NAME=value -NAME ...",
 	"reload <folder>"); sent only with the link on */
 	XGPU_STREAM_DEV_COMMAND,
+	/* a piece of the loading screen's line of the shaders' preparation
+	(xgpu_backend_loading_glyph): value the byte count, followed by the
+	piece (XGPU_STREAM_GLYPH_*), a width and a height (uint32_t) and that
+	many bytes of its coverage, as a caption's; the host letters "PREPARING
+	SHADERS n OF m" from them while a map's preparation compiles
+	(host_render_stream.c's preparation caption) */
+	XGPU_STREAM_LOADING_GLYPH,
 	XGPU_STREAM_RECORD_TYPES,
+};
+/* the pieces: the words, the ten digits, "OF", and the line under it */
+enum
+{
+	XGPU_STREAM_GLYPH_PREPARING,
+	XGPU_STREAM_GLYPH_DIGIT_0,
+	XGPU_STREAM_GLYPH_OF = XGPU_STREAM_GLYPH_DIGIT_0 + 10,
+	XGPU_STREAM_GLYPH_FIRST_START,
+	XGPU_STREAM_GLYPHS
 };
 
 /* a record of no more than its header: SKIP, INVALIDATE, FLUSH,

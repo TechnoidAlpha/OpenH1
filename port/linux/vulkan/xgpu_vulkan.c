@@ -7550,11 +7550,60 @@ void xgpu_vulkan_preparation_serve(void)
 		pipeline_compiler.service();
 }
 
+/* a map's preparation's pipelines (xgpu_vulkan_preparation_service sets
+it going and ends it): the compilers' jobs at its start and when it began */
+static struct
+{
+	int active;
+	uint64_t submitted, finished;
+	struct timespec began;
+} preparation_counts;
+
 void xgpu_vulkan_preparation_service(void (*service)(void))
 {
 	if (!service)
 		pipeline_wait(NULL, 0);
 	pipeline_compiler.service = service;
+	pthread_mutex_lock(&pipeline_compiler.mutex);
+	preparation_counts.active = service != NULL;
+	preparation_counts.submitted = pipeline_compiler.submitted;
+	preparation_counts.finished = pipeline_compiler.finished;
+	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	clock_gettime(CLOCK_MONOTONIC, &preparation_counts.began);
+}
+
+/* The preparation's pipelines made of those asked for so far, while it has
+made them for PREPARATION_PROGRESS_AFTER seconds or more (so slowly, the
+caches holding none of them: a first start, or the first after an update
+changed them; a preparation the caches serve ends sooner, and shows no
+line); 0 otherwise. The loading screen's line (host_render_stream.c's
+preparation caption) */
+#define PREPARATION_PROGRESS_AFTER 1.0
+
+int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total)
+{
+	struct timespec now;
+	uint64_t submitted, finished;
+
+	(void)context;
+	*done = *total = 0;
+	if (!preparation_counts.active)
+		return 0;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if ((double)(now.tv_sec - preparation_counts.began.tv_sec) +
+		(double)(now.tv_nsec - preparation_counts.began.tv_nsec) / 1.0e9 < PREPARATION_PROGRESS_AFTER)
+	{
+		return 0;
+	}
+	pthread_mutex_lock(&pipeline_compiler.mutex);
+	submitted = pipeline_compiler.submitted - preparation_counts.submitted;
+	finished = pipeline_compiler.finished - preparation_counts.finished;
+	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	if (!submitted)
+		return 0;
+	*done = (uint32_t)(finished < submitted ? finished : submitted);
+	*total = (uint32_t)submitted;
+	return 1;
 }
 
 /* the compilers started (where they are not yet) */
@@ -15848,9 +15897,15 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	return 1;
 }
 
+/* (xgpu_vulkan_lt2.c) */
+void xgpu_vulkan_lt2_kernels_stop(void);
+
 void xgpu_vulkan_shutdown(void)
 {
 	pipeline_compiler_stop();
+	/* (lt2's kernels' threads too: none compiling as the device goes, those
+	made saved with the cache below) */
+	xgpu_vulkan_lt2_kernels_stop();
 	watcher_stop();
 	if (!vk.device)
 		return;

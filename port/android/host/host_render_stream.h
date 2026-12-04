@@ -243,6 +243,10 @@ struct host_render_backend
 	/* a line under the words: its coverage, width by height (checked;
 	copied before returning); NULL clears it */
 	void (*loading_caption)(void *context, const unsigned char *coverage, uint32_t width, uint32_t height);
+	/* while a map's preparation has compiled shaders for a while: how many
+	it has made of how many asked for so far (nonzero); 0 otherwise, or
+	NULL: no line of it (host_render_stream.c's preparation caption) */
+	int (*preparation_progress)(void *context, uint32_t *done, uint32_t *total);
 
 	/* nonzero if the block and cells are made */
 	int (*dynamic_lights_prepare)(void *context);

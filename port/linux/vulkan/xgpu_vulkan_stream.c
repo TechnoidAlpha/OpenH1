@@ -8714,6 +8714,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.loading_progress = xgpu_vulkan_loading_progress;
 		backend.loading_mode = xgpu_vulkan_loading_mode;
 		backend.loading_caption = xgpu_vulkan_loading_caption;
+		backend.preparation_progress = xgpu_vulkan_preparation_progress;
 		backend.frame_end = stream_frame_end;
 		backend.prepare = stream_prepare;
 		backend.prepared = stream_prepared;
