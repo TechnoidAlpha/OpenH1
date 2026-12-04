@@ -19,7 +19,7 @@ light_count struct lt_input_light, then lamp_count struct lt_input_lamp.
 
 /* the layout's version: raised when a member changes (an older recording's
 inputs are then not taken) */
-#define LT_INPUTS_VERSION 4
+#define LT_INPUTS_VERSION 5
 /* the sky's lights taken (the sky tag's block) */
 #define LT_INPUTS_SKY_LIGHTS 64
 /* the frame's lights taken (dynamic_lights_submit's count; more, and the
@@ -122,6 +122,14 @@ struct lt_inputs
 	reading of it; has_falloff 0 not read */
 	int has_falloff;
 	float falloff[LT_INPUTS_FALLOFF];
+	/* the BSP's default lighting: what the game lights an object with where
+	no lightmap is under it (object_lights.c's lights_distant_lighting_at
+	_point: the BSP's own where its ambient's red is not 0, else the game's
+	default_object_lighting), as the tag stores it (display-encoded, the
+	lightmap's units): its ambient, its two distant lights' colours and the
+	directions their light travels; has_default 0 none */
+	int has_default;
+	float default_ambient[3], default_color[2][3], default_direction[2][3];
 };
 
 /* (lt_lights_build.c) the lights' records and the suns' after them, every

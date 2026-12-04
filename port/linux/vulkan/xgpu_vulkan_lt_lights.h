@@ -46,6 +46,11 @@ struct xgpu_vulkan_lt_emitter
 };
 const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *groups, int *solved, int *version);
 
+/* the window's last list's BSP default lighting (xgpu_stream.h's XGPU_LT
+_LIGHT_DEFAULT_LIGHTING): its ambient, its two distant lights' colours and
+the directions their light travels, as the tag stores them (display-encoded,
+the lightmap's units); FALSE none */
+int xgpu_vulkan_lt_default_lighting(int window, float ambient[3], float color[2][3], float direction[2][3]);
 
 /* (#1699; lt/scene_records.glsl, ~/dev/rt2-scene-records.md) a window's (0 to
 3) last list's changes against the list before it, one word a light in

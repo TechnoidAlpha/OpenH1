@@ -1713,6 +1713,11 @@ uint32_t xgpu_vulkan_lt2_bake_serial(void)
 	return bake.serial_shown;
 }
 
+int xgpu_vulkan_lt2_bake_lattice(void)
+{
+	return bake.present;
+}
+
 int xgpu_vulkan_lt2_bake_ready(void)
 {
 	return bake.ready_shown;

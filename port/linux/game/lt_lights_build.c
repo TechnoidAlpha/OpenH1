@@ -592,6 +592,26 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		written++;
 	}
 	written = lt_suns(in, records, written);
+	/* (the BSP's default lighting, as the tag stores it: lt_lights.h's
+	XGPU_LT_LIGHT_DEFAULT_LIGHTING) */
+	if (in->has_default && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM)
+	{
+		struct xgpu_stream_lt_light *out = &records[written];
+
+		memset(out, 0, sizeof(*out));
+		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_SUN << 24;
+		out->id[0] = 0xfffffffeu;
+		out->kind = XGPU_LT_LIGHT_DEFAULT_LIGHTING;
+		out->object = 0xffffffffu;
+		out->gel_slot = -1;
+		out->gel_tag = -1;
+		lt_copy3(out->position, in->default_ambient[0], in->default_ambient[1], in->default_ambient[2]);
+		lt_copy3(out->color, in->default_color[0][0], in->default_color[0][1], in->default_color[0][2]);
+		lt_copy3(out->forward, in->default_direction[0][0], in->default_direction[0][1], in->default_direction[0][2]);
+		lt_copy3(out->power, in->default_color[1][0], in->default_color[1][1], in->default_color[1][2]);
+		lt_copy3(out->up, in->default_direction[1][0], in->default_direction[1][1], in->default_direction[1][2]);
+		written++;
+	}
 	/* (every float finite: none not a number or infinite reaches the pass) */
 	{
 		int word;
