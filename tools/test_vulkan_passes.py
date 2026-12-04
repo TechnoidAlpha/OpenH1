@@ -21,6 +21,15 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
+
+def host_platform(tmp_path):
+    """The host's platform.h, before the game's (port/linux/src): xgpu_vulkan_platform.h, as tools/vulkan_build.py
+    copies it for the Vulkan backend's sources"""
+    folder = tmp_path / "host_platform"
+    folder.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "port/linux/vulkan/xgpu_vulkan_platform.h", folder / "platform.h")
+    return folder
+
 def test_vulkan_passes(tmp_path):
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
     if not cc or not sys.platform.startswith("linux"):
@@ -33,7 +42,7 @@ def test_vulkan_passes(tmp_path):
     binary = tmp_path / "vulkan_passes"
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-        f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
+        f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
         f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/passes_test.c"), "-o", str(binary), "-ldl", "-lm", "-pthread",
     ], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True)
@@ -57,7 +66,7 @@ def test_pacing_presents_before_the_display_answers(tmp_path):
     binary = tmp_path / "pacing"
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-        f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
+        f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
         f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/pacing_test.c"), "-o", str(binary),
         "-pthread",
     ], check=True)
