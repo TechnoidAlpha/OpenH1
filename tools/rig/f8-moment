@@ -192,7 +192,9 @@ def cmd_make(argv):
     parser.add_argument("--demo", help="the session's demo (machine:path or a local file; default: found beside the "
                         "report)")
     parser.add_argument("--tick", type=int, help="the moment's tick (default the report's Time line)")
-    parser.add_argument("--build", default="rt2/lt2", help="the game's and the replay's build (default rt2/lt2)")
+    parser.add_argument("--build", default="rt2/lt2-beta", help="the game's and the replay's build (default "
+                        "rt2/lt2-beta, the Beta's: its bake kernels are the player's, so the lt2 side reads the "
+                        "player's bake file, whose key hashes them; another build bakes anew in the seconds recorded)")
     parser.add_argument("--host", default="omarchy")
     parser.add_argument("--size", default="3840x2160")
     parser.add_argument("--name", help="the moment's name (default f8-<the report's stamp>)")
