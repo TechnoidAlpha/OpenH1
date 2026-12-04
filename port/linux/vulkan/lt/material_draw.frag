@@ -112,8 +112,13 @@ layout(location = 4) in vec4 t2;
 layout(location = 5) in vec4 t3;
 layout(location = 7) in vec4 world_normal;
 layout(location = 8) in vec3 world_position;
+#ifndef MODEL
+// (the structure's frame, which only the structure's vertex shader hands on (xgpu_spirv.c's environment lighting:
+// key.lighting XGPU_LIGHTING_ENVIRONMENT, xgpu_vulkan_stream.c's material_draw); a model's has none, so its variant
+// reads none: an input no output feeds is undefined (VUID-RuntimeSpirv-OpEntryPoint-08743))
 layout(location = 9) in vec3 world_binormal;
 layout(location = 10) in vec3 world_tangent;
+#endif
 // (the position this frame and the frame before, x, y and w as the screen's conversion has them)
 layout(location = 13) in vec3 motion_current;
 layout(location = 14) in vec3 motion_previous;
