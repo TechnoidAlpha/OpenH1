@@ -24,8 +24,8 @@ watches (director.c's dead camera, dead_spectate.c) */
 boolean duel_player_waiting(long player_index);
 /* the dead camera of a player who watches with no unit to watch (director.c):
 in a Duel game, if it has no body to look at either, it looks at the
-round's first start (the host's) or the map's first Slayer start, not at
-the world's origin */
+round's first start (the host's) or the map's first Slayer start, at the
+height of a standing body's middle, not at the world's origin */
 void duel_dead_camera(struct dead_camera *camera);
 /* the message a death prints on the dead player's HUD
 (game_engine_player_killed): none for Duel's own end of a unit between

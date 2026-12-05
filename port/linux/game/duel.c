@@ -82,6 +82,9 @@ blocked still spawns somewhere */
 #define DUEL_OTHER_START_RATING 0.001f
 /* the most starts a map's round is drawn from */
 #define DUEL_MAXIMUM_STARTS 256
+/* how far above a start a standing body's middle is: half a Spartan's
+height (0.7 world units), for the waiting camera's aim */
+#define DUEL_BODY_MIDDLE_HEIGHT 0.35f
 
 static struct
 {
@@ -223,8 +226,13 @@ void duel_dead_camera(
 		if (candidate && match_game_type(game_engine_slayer, 4, candidate->game_types))
 			location = candidate;
 	}
+	/* (the start is a point on the floor: the camera aims where a body
+	standing there would have its middle, as it aims at a fighter's) */
 	if (location)
+	{
 		camera->position = location->position;
+		camera->position.z += DUEL_BODY_MIDDLE_HEIGHT;
+	}
 }
 
 boolean duel_should_spawn(
