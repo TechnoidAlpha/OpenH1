@@ -24,14 +24,15 @@ over the current safe area (outside the glassed part, from the beam's front),
 FALLING. Host/simulation, once per gulag win. */
 void royale_insertion_redeploy(long player_index);
 /* (gulag, Glassed's in play) a player back to the island by Pelican: the spot
-picked as the redeploy picks it (a beacon's ride: over the island file's first
-beacon, if it has one; an earlier ride that still holds the player lets go
-of them first), a Pelican flown in from the nearest side the
+picked as the redeploy picks it (a beacon's ride: over the island file's
+beacon of that index; with none, NONE, or a gulag's ride, a spot as the
+redeploy's; an earlier ride that still holds the player lets go of them
+first), a Pelican flown in from the nearest side the
 next tick and the player seated (IN_PELICAN, set by the caller), who jumps
 when they like over the island or is put out over the spot. With no ride to
 be had (the table full, no Pelican, no seat) they fall over the spot as a
 redeploy's do. Host/simulation, once per ride */
-void royale_insertion_ride(long player_index, short reason);
+void royale_insertion_ride(long player_index, short reason, short beacon);
 
 /* (bots) an IN_PELICAN player jumps at the next tick over the play area (as
 jump pressed); FALSE if they are not aboard a Pelican */

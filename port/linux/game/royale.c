@@ -93,6 +93,8 @@ unsigned long game_options_random_seed(void);
 #define ROYALE_NO_SCORE_TO_WIN 30000
 /* a player in the fight with no unit this long after the drop is out */
 #define ROYALE_UNITLESS_SECONDS 5
+/* (a test's) the latest match second a test's switch may name: a day */
+#define ROYALE_TEST_MAXIMUM_SECOND 86400
 
 static struct
 {
@@ -110,10 +112,12 @@ static struct
 	long test_end_ticks;
 	/* (a test's, the host's: royale_test_bring_back) the match tick a return
 	is asked from (0 never), the slot asked for (NONE: the first watching),
-	whether it has been asked, and the slot brought back until its landing's
-	kit is logged (NONE none) */
+	the beacon flown over (NONE: the file's first, if it has one), whether it
+	has been asked, and the slot brought back until its landing's kit is
+	logged (NONE none) */
 	long test_bring_back_ticks;
 	long test_bring_back_slot;
+	long test_bring_back_beacon;
 	boolean test_bring_back_asked;
 	long test_returned_slot;
 	/* this tick's: who holds action (players.c), who revives whom, the
@@ -486,6 +490,53 @@ static long royale_debug_seconds(
 	return value ? MAX(atol(value), 0) : fallback;
 }
 
+/* (a test's: HALO_ROYALE_BRING_BACK) "<second>[:<slot>[:<beacon>]]" read
+strictly: each part whole digits and no more than its limit (a match second,
+a player's slot, a beacon a file may have), the slot and the beacon NONE when
+not named. FALSE, nothing written, for anything else ("70:", "70:abc",
+"70:-1", "70:200") */
+static boolean royale_test_bring_back_parse(
+	char const *value,
+	long *second,
+	long *slot,
+	long *beacon)
+{
+	long const limits[3] = { ROYALE_TEST_MAXIMUM_SECOND, ROYALE_RULES_MAXIMUM_SLOTS - 1,
+		ROYALE_GLASSED_MAXIMUM_BEACONS - 1 };
+	long numbers[3] = { 0, NONE, NONE };
+	char const *cursor = value;
+	short count = 0;
+
+	while (cursor && count < 3)
+	{
+		long number = 0;
+		short digits = 0;
+
+		while (*cursor >= '0' && *cursor <= '9' && digits < 9)
+		{
+			number = number * 10 + (*cursor - '0');
+			cursor++;
+			digits++;
+		}
+		if (digits == 0 || number > limits[count])
+			return FALSE;
+		numbers[count++] = number;
+		if (*cursor == ':')
+			cursor++;
+		else if (*cursor == 0)
+			cursor = NULL;
+		else
+			return FALSE;
+	}
+	/* (a fourth part) */
+	if (cursor)
+		return FALSE;
+	*second = numbers[0];
+	*slot = numbers[1];
+	*beacon = numbers[2];
+	return TRUE;
+}
+
 static void royale_settings_build(
 	void)
 {
@@ -503,12 +554,21 @@ static void royale_settings_build(
 	royale.settings.endgame_squads = ROYALE_ENDGAME_SQUADS;
 	royale.test_end_ticks = royale_debug_seconds("HALO_ROYALE_TEST_END", 0) * TICKS_PER_SECOND;
 	{
-		/* (<second>[:<slot>]) */
+		/* (<second>[:<slot>[:<beacon>]]; a beacon past the file's count is
+		refused once the file is read, royale_initialize_for_new_map) */
 		char const *value = royale_test_setting("HALO_ROYALE_BRING_BACK");
-		char const *slot = value ? strchr(value, ':') : NULL;
+		long second = 0;
 
-		royale.test_bring_back_ticks = value ? MAX(atol(value), 0) * TICKS_PER_SECOND : 0;
-		royale.test_bring_back_slot = slot ? atol(slot + 1) : NONE;
+		royale.test_bring_back_slot = NONE;
+		royale.test_bring_back_beacon = NONE;
+		if (value && !royale_test_bring_back_parse(value, &second, &royale.test_bring_back_slot,
+			&royale.test_bring_back_beacon))
+		{
+			platform_log("royale: HALO_ROYALE_BRING_BACK=%s refused: not <second>[:<slot>[:<beacon>]] in whole numbers "
+				"(a slot below %d, a beacon below %d); the return is off", value, ROYALE_RULES_MAXIMUM_SLOTS,
+				ROYALE_GLASSED_MAXIMUM_BEACONS);
+		}
+		royale.test_bring_back_ticks = second * TICKS_PER_SECOND;
 		royale.test_bring_back_asked = FALSE;
 		royale.test_returned_slot = NONE;
 	}
@@ -568,6 +628,15 @@ static boolean royale_initialize_for_new_map(
 		royale.config_loaded = royale_map_config_load_glassed(royale_map_short_name(), &royale.config,
 			&royale.glassed);
 		royale.config_hash = royale_glassed_config_hash(royale_map_config_hash(&royale.config), &royale.glassed);
+		/* (a test's return over a beacon the file has not: refused, the
+		return off) */
+		if (royale.test_bring_back_ticks > 0 && royale.test_bring_back_beacon != NONE &&
+			royale.test_bring_back_beacon >= royale.glassed.beacon_count)
+		{
+			platform_log("royale: HALO_ROYALE_BRING_BACK refused: beacon %ld, and the island file has %d; the return is off",
+				royale.test_bring_back_beacon, royale.glassed.beacon_count);
+			royale.test_bring_back_ticks = 0;
+		}
 	}
 	else
 	{
@@ -617,6 +686,7 @@ void royale_reset(
 	royale.test_end_ticks = 0;
 	royale.test_bring_back_ticks = 0;
 	royale.test_bring_back_slot = NONE;
+	royale.test_bring_back_beacon = NONE;
 	royale.test_bring_back_asked = FALSE;
 	royale.test_returned_slot = NONE;
 	royale.clock_bytes = 0;
@@ -693,14 +763,15 @@ static void royale_find_revivers(
 	}
 }
 
-/* (a test's: HALO_ROYALE_BRING_BACK=<second>[:<slot>], a Glassed game's
-host) a player out watching their squadmate brought back by a ride, as a
-beacon's call is to do: from that match second on, the first slot SPECTATING
-whose player is still in the game, asked once a match; with a slot given,
-that slot alone, asked at that second whatever its state (to see the rules
-refuse). The rules decide; then the unit is asked for and a ride (a beacon's)
-started, over the island file's first beacon or a spot as a gulag winner's,
-which seats the rider once the unit comes. The landing's kit is logged */
+/* (a test's: HALO_ROYALE_BRING_BACK=<second>[:<slot>[:<beacon>]], a Glassed
+game's host) a player out watching their squadmate brought back by a ride, as
+a beacon's call is to do: from that match second on, the first slot
+SPECTATING whose player is still in the game, asked once a match; with a slot
+given, that slot alone, asked at that second whatever its state (to see the
+rules refuse). The rules decide; then the unit is asked for and a ride (a
+beacon's) started, over the beacon given, else the island file's first, else
+a spot as a gulag winner's, which seats the rider once the unit comes. The
+landing's kit is logged */
 static void royale_test_bring_back(
 	void)
 {
@@ -769,7 +840,8 @@ static void royale_test_bring_back(
 	platform_log("royale: slot %ld returns by a beacon's ride (a test's HALO_ROYALE_BRING_BACK), match tick %ld", slot,
 		now);
 	royale_request_spawn(player_index);
-	royale_insertion_ride(player_index, ROYALE_INSERTION_RIDE_BEACON);
+	royale_insertion_ride(player_index, ROYALE_INSERTION_RIDE_BEACON, royale.test_bring_back_beacon != NONE ?
+		(short)royale.test_bring_back_beacon : royale_glassed_beacon_count() > 0 ? 0 : NONE);
 	royale.test_returned_slot = slot;
 }
 

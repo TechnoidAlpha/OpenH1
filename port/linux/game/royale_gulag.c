@@ -455,7 +455,7 @@ static void royale_gulag_win(
 	{
 		royale_set_player_state(player_index, ROYALE_PLAYER_IN_PELICAN);
 		if (royale_gulag_host())
-			royale_insertion_ride(player_index, ROYALE_INSERTION_RIDE_GULAG);
+			royale_insertion_ride(player_index, ROYALE_INSERTION_RIDE_GULAG, NONE);
 		return;
 	}
 	royale_set_player_state(player_index, ROYALE_PLAYER_ALIVE);
