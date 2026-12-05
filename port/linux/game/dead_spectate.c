@@ -587,7 +587,9 @@ void dead_spectate_draw(
 		hint = L"\r\nYou come back beside them once it is safe";
 	else
 		hint = L"\r\nYou join them when they're on foot";
+	/* (Duel has no teams: the next is the other fighter, duel.c) */
 	usnprintf(text, NUMBEROF(text) - 1, L"WATCHING %.12s   %s: NEXT %s%s", player->name, button,
+		duel_active() ? L"FIGHTER" :
 		royale_active() && royale_squadmate_of(local_player_get_player_index(local_player_index)) != watched ?
 			L"PLAYER" : L"TEAMMATE", hint);
 	text[NUMBEROF(text) - 1] = 0;

@@ -759,7 +759,8 @@ void duel_draw(
 	duel_text(0, text, NUMBEROF(text), &gold);
 	duel_name(rules->fighter[0], name, NUMBEROF(name));
 	duel_name(rules->fighter[1], other, NUMBEROF(other));
-	usnprintf(text, NUMBEROF(text) - 1, L"WATCHING %s VS %s", name, other);
+	/* (the game's own bottom line says WATCHING, dead_spectate.c) */
+	usnprintf(text, NUMBEROF(text) - 1, L"%s VS %s", name, other);
 	duel_text(1, text, NUMBEROF(text), &white);
 }
 
