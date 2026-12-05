@@ -196,7 +196,7 @@ int main(int argc, char **argv)
 		CHECK(event.winner == B && event.loser == A, "the healthier wins (%ld)", event.winner);
 		CHECK(!event.tie, "the healthier's time up is no tie");
 		CHECK(rules.phase == DUEL_RULES_PHASE_ROUND_OVER, "the round over in the same step");
-		/* (the host kills the loser: that death arrives after) */
+		/* (the host ends the loser's unit: that death arrives after) */
 		duel_rules_died(&rules, A);
 		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
 		CHECK(points[B] == 1 && points[A] == 0 && point_events == 1, "exactly one point (B %ld, A %ld, %d given)",
