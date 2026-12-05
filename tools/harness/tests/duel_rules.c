@@ -225,7 +225,9 @@ int main(int argc, char **argv)
 		event.type = DUEL_RULES_EVENT_NONE;
 		for (count = 0; count < timing.fight_ticks && event.type != DUEL_RULES_EVENT_ROUND_OVER; count++)
 			event = step(TRUE, TRUE, 0.5f, 1.2f);
-		/* (the host kills the loser after the time up: its death, then the
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_TIME_UP && event.winner == B,
+			"the fight ended in a time up for B (event %d cause %d winner %ld)", event.type, event.cause, event.winner);
+		/* (the host ends the loser's unit after the time up: its death, then the
 		next step, when the loser has no unit; the point count is checked
 		first) */
 		duel_rules_died(&rules, A);

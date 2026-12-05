@@ -25,24 +25,26 @@ HELPERS = ["duel_rules_valid_slot", "duel_rules_line_remove", "duel_rules_line_a
            "duel_rules_event_clear", "duel_rules_enter", "duel_rules_next_round", "duel_rules_round_over",
            "duel_rules_root"]
 
-# a fault in each rule, and the case that must catch it
+# a fault in each rule, the case that must catch it, and the message of the check it must fail at
 NEGATIVE_CONTROLS = {
-    # the winner sent to the back instead of the loser
-    "winner-to-back": (("duel_rules_round_over(rules, rules->fighter[1 - loser], rules->fighter[loser], "
-                        "DUEL_RULES_CAUSE_KILL,",
-                        "duel_rules_round_over(rules, rules->fighter[1 - loser], rules->fighter[1 - loser], "
-                        "DUEL_RULES_CAUSE_KILL,"), "winner-stays"),
+    # the winner sent to the back instead of the loser (the round's event still names the winner and the loser
+    # rightly, so the fault is seen in the next round's pair, not in the event)
+    "winner-to-back": (("\tif (to_back != NONE)\n\t{\n\t\tif (rules->fighter[0] == to_back)",
+                        "\tif (winner != NONE && to_back != NONE)\n\t\tto_back = winner;\n"
+                        "\tif (to_back != NONE)\n\t{\n\t\tif (rules->fighter[0] == to_back)"), "winner-stays",
+                       "next A vs C"),
     # the champion kept after losing
     "champion-kept": (("\t\t\trules->fighter[0] = rules->fighter[1];\n\t\t\trules->fighter[1] = NONE;\n\t\t}\n"
                        "\t\telse if (rules->fighter[1] == to_back)",
                        "\t\t\trules->fighter[1] = NONE;\n\t\t}\n\t\telse if (rules->fighter[1] == to_back)"),
-                      "challenger-wins"),
+                      "challenger-wins", "next C vs B"),
     # the line emptied after a round
     "line-emptied": (("\t\tduel_rules_line_append(rules, to_back);\n\t}", "\t\trules->line_count = 0;\n\t}"),
-                     "two-players"),
+                     "two-players", "no round began"),
     # time up: the lower health picked
     "lower-health-wins": (("short winner = health[1] > health[0] ? 1 : 0;",
-                           "short winner = health[1] < health[0] ? 1 : 0;"), "time-up"),
+                           "short winner = health[1] < health[0] ? 1 : 0;"), "time-up",
+                          "the healthier wins"),
     # time up on equal healths not marked as a tie (the HUD and the log would call the champion the healthier)
     "tie-not-marked": (("event->tie = health[0] == health[1];", "event->tie = FALSE;"), "time-up",
                        "the equal healths' time up marked as a tie"),
@@ -64,36 +66,39 @@ NEGATIVE_CONTROLS = {
                              "exactly one point for a time up"),
     # the round decided at the first recorded death: the second of the tick's deaths counts for nothing
     "first-death-decides": (("\trules->died[side] = TRUE;", "\trules->died[side] = !rules->died[1 - side];"),
-                            "both-die"),
+                            "both-die", "both died"),
     # the one left given a point
     "leaver-point": (("if (rules->left)\n\t\t\tduel_rules_round_over(rules, NONE, NONE, DUEL_RULES_CAUSE_LEFT, event);"
                       "\n\t\telse if (rules->died[0] && rules->died[1])",
                       "if (rules->left)\n\t\t\tduel_rules_round_over(rules, rules->fighter[0], NONE, "
                       "DUEL_RULES_CAUSE_LEFT, event);\n\t\telse if (rules->died[0] && rules->died[1])"),
-                     "leave-fighter"),
+                     "leave-fighter", "void (cause"),
     # the line reversed on a leave
     "line-reversed": (("\tif (place != NONE)\n\t\tduel_rules_line_remove(rules, place);",
                        "\tif (place != NONE)\n\t{\n\t\tshort at;\n\n\t\tduel_rules_line_remove(rules, place);\n"
                        "\t\tfor (at = 0; at < rules->line_count / 2; at++)\n\t\t{\n"
                        "\t\t\tlong swap = rules->line[at];\n\n"
                        "\t\t\trules->line[at] = rules->line[rules->line_count - 1 - at];\n"
-                       "\t\t\trules->line[rules->line_count - 1 - at] = swap;\n\t\t}\n\t}"), "leave-waiting"),
+                       "\t\t\trules->line[rules->line_count - 1 - at] = swap;\n\t\t}\n\t}"), "leave-waiting",
+                      "C then E"),
     # a new player joined at the front
     "joined-at-front": (("\t\treturn;\n\t}\n\tduel_rules_line_append(rules, slot);\n}",
                          "\t\treturn;\n\t}\n\t{\n\t\tshort at;\n\n"
                          "\t\tfor (at = rules->line_count++; at > 0; at--)\n"
-                         "\t\t\trules->line[at] = rules->line[at - 1];\n\t\trules->line[0] = slot;\n\t}\n}"), "join"),
+                         "\t\t\trules->line[at] = rules->line[at - 1];\n\t\trules->line[0] = slot;\n\t}\n}"), "join",
+                        "D at the back"),
     # a death recorded in any phase
     "phase-test-removed": (("if (side == NONE || rules->phase != DUEL_RULES_PHASE_FIGHT)", "if (side == NONE)"),
-                           "outside-fight"),
+                           "outside-fight", "the fight starts"),
     # the clock started on entering FIGHT, not at both fighters' units
     "clock-at-fight-entry": (("\t\telse if (rules->phase_ticks >= timing->countdown_ticks)\n"
                               "\t\t\tduel_rules_enter(rules, DUEL_RULES_PHASE_FIGHT);",
                               "\t\telse if (rules->phase_ticks >= timing->countdown_ticks)\n"
                               "\t\t{\n\t\t\tduel_rules_enter(rules, DUEL_RULES_PHASE_FIGHT);\n"
-                              "\t\t\trules->clock_started = TRUE;\n\t\t}"), "late-spawn"),
+                              "\t\t\trules->clock_started = TRUE;\n\t\t}"), "late-spawn",
+                             "the clock starts with both units"),
     # a fighter dead this round spawned again before the step decides
-    "dead-fighter-spawns": ((" && !rules->died[side] &&", " &&"), "spawn-rule"),
+    "dead-fighter-spawns": ((" && !rules->died[side] &&", " &&"), "spawn-rule", "a fighter dead this round"),
     # the other choice for a death before the clock starts: the round void, no point, the dead fighter to the back
     "early-death-void": (("\t\telse if (rules->died[0] || rules->died[1])\n\t\t{",
                           "\t\telse if (!rules->clock_started && (rules->died[0] || rules->died[1]))\n"
@@ -102,7 +107,7 @@ NEGATIVE_CONTROLS = {
                           "\t\telse if (rules->died[0] || rules->died[1])\n\t\t{"), "early-death",
                          "a death before the clock scores for the other"),
     # the band ignored: the first two starts
-    "band-ignored": (("if (gap == best_gap && tie++ == pick)", "if (TRUE)"), "start-pair"),
+    "band-ignored": (("if (gap == best_gap && tie++ == pick)", "if (TRUE)"), "start-pair", "apart"),
 }
 
 
@@ -137,11 +142,10 @@ def test_case(case):
 
 @pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
 def test_negative_control(control):
-    """each fault fails its case; where a control names its check's message, it fails at that check, not at another
-    the fault happens to break first"""
-    fault, case, *message = NEGATIVE_CONTROLS[control]
+    """each fault fails its case at the check its control names, not at another the fault happens to break first"""
+    fault, case, message = NEGATIVE_CONTROLS[control]
     status, output = run(build("duel_rules", generated(fault)), case)
     assert status == CHECK_FAILED, \
         f"duel_rules with a fault ({control}) passed '{case}': the test cannot see it"
-    assert not message or message[0] in output, \
-        f"duel_rules with a fault ({control}) failed '{case}' at another check, not '{message[0]}': {output}"
+    assert message in output, \
+        f"duel_rules with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"
