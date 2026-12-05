@@ -1,7 +1,8 @@
 """The bots' Royale rules (port/linux/game/bots_royale_rules.c), apart from the game: the beam's margins and the way
 in from behind it, the squads' jump points and landings, the free fall's steering, and what a bot puts first in play
-(the beam before a fight, a revive only when calm, its squadmate, the gulag). Each rule is checked with a case it must
-refuse beside the one it must take; and the rules built with a planted fault (a fight put before the beam:
+(the beam before a fight, a revive only when calm, its squadmate, the gulag), and the tally of who went out how (each
+player once, a Glassed player brought back and out again too). Each rule is checked with a case it must refuse beside
+the one it must take; and the rules built with a planted fault (a fight put before the beam:
 BOTS_ROYALE_RULES_MUTATION) must fail the checks, so that they are seen to catch one. Needs clang."""
 
 import subprocess
@@ -231,6 +232,22 @@ int main(void)
 	CHECK("tier_rises", tries == 3);
 	CHECK("tier_legendary_pistol_beats_common_rifle", 7 + bots_royale_tier_value(3) > 6 + bots_royale_tier_value(0));
 
+	/* the tally: each player counted once, by their last way out (a Glassed
+	player brought back and out again moves, never counts twice) */
+	{
+		signed char way[3] = { _bots_royale_out_none, _bots_royale_out_none, _bots_royale_out_none };
+		long beam = 0, combat = 0;
+
+		bots_royale_count_out(&way[0], 0, &beam, &combat);
+		bots_royale_count_out(&way[1], 1, &beam, &combat);
+		CHECK("tally_each_once", beam == 1 && combat == 1);
+		bots_royale_count_out(&way[0], 1, &beam, &combat);
+		CHECK("tally_returned_once", beam + combat == 2);
+		CHECK("tally_last_way", beam == 2 && combat == 0);
+		bots_royale_count_out(&way[2], 0, &beam, &combat);
+		CHECK("tally_another", beam == 2 && combat == 1);
+	}
+
 	printf("failures %d\n", failures);
 	return failures ? 1 : 0;
 }
@@ -296,3 +313,20 @@ def test_bots_royale_rules_catch_ring_faults(tmp_path):
         (tmp_path / name).mkdir()
         code, output = _run(tmp_path / name, False, fault)
         assert code != 0 and f"FAIL {check}" in output, f"the ring's fault {name} went unseen:\n{output}"
+
+
+# (the tally) a fault planted in the rules' text, and the check that must catch it
+TALLY_FAULTS = {
+    # a player brought back and out again counted twice, as the tally did before
+    "tally-counted-twice": (("\tif (*way == _bots_royale_out_beam)\n\t\t(*out_by_beam)--;\n"
+                             "\telse if (*way == _bots_royale_out_combat)\n\t\t(*out_by_combat)--;\n", ""),
+                            "tally_returned_once"),
+}
+
+
+def test_bots_royale_rules_catch_tally_faults(tmp_path):
+    """negative controls: each fault planted in the tally fails its check"""
+    for name, (fault, check) in TALLY_FAULTS.items():
+        (tmp_path / name).mkdir()
+        code, output = _run(tmp_path / name, False, fault)
+        assert code != 0 and f"FAIL {check}" in output, f"the tally's fault {name} went unseen:\n{output}"

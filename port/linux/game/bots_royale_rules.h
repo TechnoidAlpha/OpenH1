@@ -170,4 +170,18 @@ int bots_royale_decision_in_fight(short decision);
 enum royale_loot_tier, NONE: not loot), in bots.c's weapon values */
 short bots_royale_tier_value(short tier);
 
+/* the tally's ways out (a player's mark, kept by bots_royale.c from the
+match's start at 0) */
+enum
+{
+	_bots_royale_out_none = 0,
+	_bots_royale_out_beam,
+	_bots_royale_out_combat,
+};
+/* a player out (in the beam, or not) in the tally of who went out how:
+each player counted once, by their last way out. One brought back and out
+again (Glassed's return) moves from their first way to the new one rather
+than being counted twice. way is that player's mark */
+void bots_royale_count_out(signed char *way, int by_beam, long *out_by_beam, long *out_by_combat);
+
 #endif

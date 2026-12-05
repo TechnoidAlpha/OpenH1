@@ -468,3 +468,22 @@ short bots_royale_tier_value(short tier)
 	match) */
 	return tier < 0 ? (short)0 : (short)(2 * tier);
 }
+
+void bots_royale_count_out(signed char *way, int by_beam, long *out_by_beam, long *out_by_combat)
+{
+	/* (counted before, and brought back since: that way taken back) */
+	if (*way == _bots_royale_out_beam)
+		(*out_by_beam)--;
+	else if (*way == _bots_royale_out_combat)
+		(*out_by_combat)--;
+	if (by_beam)
+	{
+		(*out_by_beam)++;
+		*way = _bots_royale_out_beam;
+	}
+	else
+	{
+		(*out_by_combat)++;
+		*way = _bots_royale_out_combat;
+	}
+}

@@ -107,6 +107,8 @@ static struct
 	tally of who is out by fire taken from the fire's own deaths
 	(royale_beam_fire_death_tick): a death by fire leaves no unit to see */
 	long alive_since[ROYALE_MAXIMUM_PLAYERS * 2];
+	/* each player's way out as counted (bots_royale_count_out: once each) */
+	signed char out_way[ROYALE_MAXIMUM_PLAYERS * 2];
 	long out_by_beam, out_by_combat;
 	boolean reported;
 	/* each loot kind's tier, as the ground's items told it (the loot lane
@@ -269,10 +271,8 @@ void royale_bots_tick(void)
 			if ((state == ROYALE_PLAYER_SPECTATING || state == ROYALE_PLAYER_ELIMINATED) &&
 				last != ROYALE_PLAYER_SPECTATING && last != ROYALE_PLAYER_ELIMINATED)
 			{
-				if (bots_royale.down_in_beam[slot])
-					bots_royale.out_by_beam++;
-				else
-					bots_royale.out_by_combat++;
+				bots_royale_count_out(&bots_royale.out_way[slot], bots_royale.down_in_beam[slot],
+					&bots_royale.out_by_beam, &bots_royale.out_by_combat);
 				platform_log("royale bots: player %ld out (%s) at %.1fs, squads alive %d",
 					slot, bots_royale.down_in_beam[slot] ? "beam" : "combat",
 					bots_royale_seconds(royale_match_time()), (int)royale_squads_alive());
