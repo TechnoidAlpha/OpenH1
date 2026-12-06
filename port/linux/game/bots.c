@@ -52,7 +52,8 @@ What a bot does each tick, in a player's terms:
   player starting locations, the weapon and item spawns), most often to the
   place nearest where an enemy it knows of was (bots_knowledge.h: what it
   and, a callout's delay later, its team saw; no motion tracker of others'
-  places), now and then near a teammate; it goes for the power weapons and
+  places, but in Duel its opponent's, told it once a second, and it goes to
+  the ground the opponent stands on), now and then near a teammate; it goes for the power weapons and
   powerups, timing their spawns by the game's clock as a player does and
   believing an item is there as it last saw the spawn; now and then it
   picks up a better weapon lying near (the action button, as a player holds
@@ -3265,7 +3266,8 @@ static void bots_set_goal(struct bots_bot *bot, short kind, real_point3d const *
 towards an enemy it knows of (the roaming place nearest where the one seen
 last was, by itself or, bots.share_sightings, its team: bots_knowledge.h;
 never where an enemy it does not know of is, which no motion tracker would
-show of a crouched or walking player); else anywhere */
+show of a crouched or walking player; in Duel, the ground under its
+opponent, whom it is told of); else anywhere */
 static void bots_pick_roam_goal(struct bots_bot *bot, real_point3d const *position)
 {
 	long tries;
@@ -3280,6 +3282,31 @@ static void bots_pick_roam_goal(struct bots_bot *bot, real_point3d const *positi
 			(surface_index = bots_royale_ground(&point, &ground)) != NONE)
 		{
 			bot->hunting = FALSE;
+			bot->roam_index = NONE;
+			bots_set_goal(bot, _bots_goal_roam, &ground, surface_index);
+			return;
+		}
+	}
+	/* (Duel: the ground under its opponent, whom bots_duel_tell makes known;
+	not when it is there already, nor the ground it has just given up) */
+	if (duel_active() && bot != &bots_globals.player_bot)
+	{
+		struct bots_known_enemy known[BOTS_KNOWLEDGE_MAXIMUM_KNOWN];
+		short count = bots_knowledge_known(bot->index, known, BOTS_KNOWLEDGE_MAXIMUM_KNOWN), index, latest = NONE;
+		real_point3d ground;
+		long surface_index;
+
+		for (index = 0; index < count; index++)
+		{
+			if (latest == NONE || known[index].tick > known[latest].tick)
+				latest = index;
+		}
+		if (latest != NONE && (surface_index = bots_surface_below(&known[latest].position, &ground)) != NONE &&
+			bots_distance2d(&ground, position) >= 1.5f &&
+			!(bot->goal_kind == _bots_goal_none && bot->goal_surface_index == surface_index &&
+				bots_distance3d(&bot->goal_point, &ground) < 1.5f))
+		{
+			bot->hunting = TRUE;
 			bot->roam_index = NONE;
 			bots_set_goal(bot, _bots_goal_roam, &ground, surface_index);
 			return;
@@ -3340,7 +3367,7 @@ static void bots_pick_roam_goal(struct bots_bot *bot, real_point3d const *positi
 			}
 		}
 	}
-	if (bots_random_real(bot) < 0.65f && bot != &bots_globals.player_bot)
+	if ((duel_active() || bots_random_real(bot) < 0.65f) && bot != &bots_globals.player_bot)
 	{
 		struct bots_known_enemy known[BOTS_KNOWLEDGE_MAXIMUM_KNOWN];
 		short count = bots_knowledge_known(bot->index, known, BOTS_KNOWLEDGE_MAXIMUM_KNOWN), index, latest = NONE;
@@ -4071,6 +4098,7 @@ static void bots_choose_goal(struct bots_bot *bot, long player_index, real_point
 	short tactic;
 	real_point3d tactic_point;
 	struct bots_objective objective;
+	struct bots_known_enemy known[1];
 	boolean has_objective = bots_bot_objective(bot, player_index, position, &objective);
 
 	if (!has_objective)
@@ -4247,8 +4275,10 @@ static void bots_choose_goal(struct bots_bot *bot, long player_index, real_point
 	{
 		return;
 	}
+	/* (Duel: a goal picked before its opponent was known, given up once it is) */
 	if (bot->goal_kind != _bots_goal_roam || bots_distance2d(&bot->goal_point, position) < 1.5f ||
-		now - bot->goal_tick > TICKS_PER_SECOND * (bot->hunting ? 12 : 40))
+		now - bot->goal_tick > TICKS_PER_SECOND * (bot->hunting ? 12 : 40) ||
+		(duel_active() && !bot->hunting && bots_knowledge_known(bot->index, known, 1) > 0))
 	{
 		bots_pick_roam_goal(bot, position);
 	}

@@ -60,6 +60,11 @@ int bots_machine_is_bot(long machine_index);
 /* a player (its datum) is a bot: on any machine of the game, as its machine
 says (an OpenH1 machine's scores tag it) */
 int bots_player_is_bot(long player_index);
+/* (Duel, duel.c, once a second of a fight) a bot fighter's knowledge told
+where its opponent's unit is now, as a callout: not its own sight, which
+still decides whether it fires; nothing for a player not a bot, or where
+the bots' tick does not run */
+void bots_duel_tell(long bot_player_index, long other_player_index);
 /* the network player for bot number `bot_index` (0 up): its machine,
 controller, name and no team or colour yet */
 void bots_network_player(long bot_index, struct network_player *player);

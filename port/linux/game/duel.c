@@ -56,6 +56,7 @@ are).
 #include "text/draw_string.h"
 #include "text/unicode.h"
 #include "units/units.h"
+#include "bots.h"
 #include "duel.h"
 #include "duel_rules.h"
 #include "game_modes.h"
@@ -498,6 +499,20 @@ static void duel_host_update(
 	}
 	duel_rules_step(&duel.rules, &duel.timing, alive, health, &event);
 	duel_act(&event, health);
+	/* (once a second of the fight, from its first tick, each bot fighter
+	told where its opponent is: bots_duel_tell) */
+	if (duel.rules.phase == DUEL_RULES_PHASE_FIGHT && duel.rules.clock_started &&
+		duel.rules.clock_ticks % TICKS_PER_SECOND == 0)
+	{
+		for (side = 0; side < 2; side++)
+		{
+			long fighter = duel_player_of_slot(duel.rules.fighter[side]);
+			long other = duel_player_of_slot(duel.rules.fighter[1 - side]);
+
+			if (duel_living_unit(fighter) != NONE && duel_living_unit(other) != NONE)
+				bots_duel_tell(fighter, other);
+		}
+	}
 	/* (a unit left as the fight begins would start its clock early) */
 	if (phase == DUEL_RULES_PHASE_COUNTDOWN && duel.rules.phase == DUEL_RULES_PHASE_FIGHT)
 	{

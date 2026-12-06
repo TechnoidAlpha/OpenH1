@@ -545,6 +545,32 @@ void bots_knowledge_saw(long bot_index, long player_index, real_point3d const *p
 	}
 }
 
+void bots_duel_tell(long bot_player_index, long other_player_index)
+{
+	struct player_datum *bot_player, *other;
+	struct bots_knowledge_slot *slot;
+	struct bots_knowledge_sighting sighting;
+	long bot_index;
+
+	if (!duel_active() || !bots_player_is_bot(bot_player_index))
+		return;
+	other = other_player_index != NONE ? player_try_and_get(other_player_index) : NULL;
+	if (!other || other->unit_index == NONE)
+		return;
+	/* (its slot, given its player only in the bots' tick: none elsewhere) */
+	bot_player = player_get(bot_player_index);
+	bot_index = bot_player->network_player_data.machine_index - BOTS_FIRST_MACHINE;
+	if (bot_index < 0 || bot_index >= BOTS_MAXIMUM)
+		return;
+	slot = &bots_knowledge.slots[bot_index];
+	if (slot->player_index != bot_player_index)
+		return;
+	/* (not its own sight: not counted in sightings, and no team's) */
+	bots_knowledge_sighting_new(&sighting, other_player_index, &object_get(other->unit_index)->object.position,
+		slot->player_index);
+	bots_knowledge_remember(slot->seen, BOTS_KNOWLEDGE_BOT_MEMORY, &sighting);
+}
+
 void bots_knowledge_saw_item(long bot_index, long item_index, boolean present)
 {
 	struct bots_knowledge_slot *slot;

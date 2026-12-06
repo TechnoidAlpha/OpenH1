@@ -10,7 +10,8 @@ that it comes back at the spawn's next turn. bots.c goes and looks where it
 knows enemies were, and goes for the items it believes are there or about
 to be; it aims and fires only at what its own sight test sees now. Nothing
 here is a motion tracker: a bot knows of no enemy it (or its team) did not
-see.
+see, but in Duel, whose bot fighters are told where their opponent is once
+a second (bots_duel_tell, from duel.c).
 
 Everything is the host's, in the tick that runs the bots, from the game
 state at the tick: two runs of the same input know the same. Bot numbers are

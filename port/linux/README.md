@@ -1187,7 +1187,9 @@ A bot knows only what a player in its place could (`game/bots_knowledge.c`):
 the enemies its own sight saw and, with `bots.share_sightings`, those its
 teammates saw, a callout's delay later (`bots.share_delay`); it goes and
 looks where they were, but has no motion tracker of others' places and fires
-only at what it sees. It knows the map's item spawns and times them by the
+only at what it sees. In Duel a bot fighter is told where its opponent is
+once a second and goes to the ground they stand on; it still fires only at
+what it sees, and believes in no item spawns, since Duel puts out none. It knows the map's item spawns and times them by the
 game's clock as a player can, and believes an item is there as it last saw
 the spawn. So it backs off to cover to let its shield come back when a fight
 goes against it, goes for a health pack when hurt, goes for the power
