@@ -1187,21 +1187,22 @@ A bot knows only what a player in its place could (`game/bots_knowledge.c`):
 the enemies its own sight saw and, with `bots.share_sightings`, those its
 teammates saw, a callout's delay later (`bots.share_delay`); it goes and
 looks where they were, but has no motion tracker of others' places and fires
-only at what it sees. In Duel a bot fighter is told where its opponent is
-once a second and goes to the ground they stand on; it still fires only at
-what it sees, and believes in no item spawns, since Duel puts out none. It knows the map's item spawns and times them by the
+only at what it sees. It knows the map's item spawns and times them by the
 game's clock as a player can, and believes an item is there as it last saw
 the spawn. So it backs off to cover to let its shield come back when a fight
 goes against it, goes for a health pack when hurt, goes for the power
 weapons and powerups (and waits at a spawn for one about to come back,
 leaving it to a teammate who goes for it), swaps to the weapon better for
 the range, keeps near its teammates now and then, and looks towards an
-enemy it knows of as it walks. With `bots.tactics` (off by default) a team's
-bots also play together (`game/bots_tactics.c`): spacing, crossfire, focus
-fire, trading for a fallen teammate, closing in and falling back together,
-and sharing out the power items and the escort of a human teammate. Measured
-on Team Slayer with bots alone, the team play slowed the fights and did not
-win more, so it is a choice, not the default.
+enemy it knows of as it walks. In Duel a bot fighter is told where its
+opponent is once a second, goes to the ground they stand on and looks their
+way, through a wall too; it still fires only at what it sees, and believes
+in no item spawns, since Duel puts out none. With `bots.tactics` (off by
+default) a team's bots also play together (`game/bots_tactics.c`): spacing,
+crossfire, focus fire, trading for a fallen teammate, closing in and falling
+back together, and sharing out the power items and the escort of a human
+teammate. Measured on Team Slayer with bots alone, the team play slowed the
+fights and did not win more, so it is a choice, not the default.
 On maps with open ground (four of their roaming places under the open sky at
 least, the places spanning 80 units: Blood Gulch, Sidewinder, not Damnation)
 the bots use the vehicles (`bots.vehicles`, `game/bots_vehicles.c`):

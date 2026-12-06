@@ -53,9 +53,10 @@ What a bot does each tick, in a player's terms:
   place nearest where an enemy it knows of was (bots_knowledge.h: what it
   and, a callout's delay later, its team saw; no motion tracker of others'
   places, but in Duel its opponent's, told it once a second, and it goes to
-  the ground the opponent stands on), now and then near a teammate; it goes for the power weapons and
-  powerups, timing their spawns by the game's clock as a player does and
-  believing an item is there as it last saw the spawn; now and then it
+  the ground the opponent stands on), now and then near a teammate; it goes
+  for the power weapons and powerups, timing their spawns by the game's
+  clock as a player does and believing an item is there as it last saw
+  the spawn; now and then it
   picks up a better weapon lying near (the action button, as a player holds
   it), swaps to the weapon better for the range in a fight, and to its
   other weapon when this one is empty. With bots.tactics a team's bots
@@ -3288,7 +3289,9 @@ static void bots_pick_roam_goal(struct bots_bot *bot, real_point3d const *positi
 		}
 	}
 	/* (Duel: the ground under its opponent, whom bots_duel_tell makes known;
-	not when it is there already, nor the ground it has just given up) */
+	not when it is there already, nor the spot it has just given up. A goal
+	given up is known by its point, so once the opponent has moved on, ground
+	on the same ledge may be given again) */
 	if (duel_active() && bot != &bots_globals.player_bot)
 	{
 		struct bots_known_enemy known[BOTS_KNOWLEDGE_MAXIMUM_KNOWN];
@@ -5041,7 +5044,8 @@ static void bots_bot_look(struct bots_bot *bot, struct bots_tick *tick)
 }
 
 /* the way to where the enemy it knows of that was seen last
-(bots_knowledge_known: by itself, or by its team, a callout's while late)
+(bots_knowledge_known: by itself, or by its team, a callout's while late,
+or in Duel its opponent as bots_duel_tell told it, through a wall too)
 was, seen within four seconds and within its sight's reach, while it has
 none in sight: it looks that way, as a player turns to a callout. Its aim
 is its own sight's: nothing here fires. FALSE for none */

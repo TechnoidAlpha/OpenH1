@@ -10,8 +10,8 @@ that it comes back at the spawn's next turn. bots.c goes and looks where it
 knows enemies were, and goes for the items it believes are there or about
 to be; it aims and fires only at what its own sight test sees now. Nothing
 here is a motion tracker: a bot knows of no enemy it (or its team) did not
-see, but in Duel, whose bot fighters are told where their opponent is once
-a second (bots_duel_tell, from duel.c).
+see, except in Duel, whose bot fighters are told where their opponent is
+once a second (bots_duel_tell, from duel.c).
 
 Everything is the host's, in the tick that runs the bots, from the game
 state at the tick: two runs of the same input know the same. Bot numbers are
@@ -72,7 +72,8 @@ struct bots_known_enemy
 	long tick;
 	real_point3d position;
 	real heading;
-	/* the bot saw it itself (else its team's report told it) */
+	/* the bot saw it itself, or in Duel was told it (bots_duel_tell); else
+	its team's report told it */
 	boolean own;
 };
 
@@ -91,7 +92,8 @@ void bots_knowledge_saw_item(long bot_index, long item_index, boolean present);
 
 /* the enemies the bot knows of now: those it saw itself and
 (bots.share_sightings) those its teammates saw, each known to it
-bots.share_delay after it was seen; the latest of each, within
+bots.share_delay after it was seen, and in Duel its opponent as
+bots_duel_tell told it; the latest of each, within
 BOTS_KNOWLEDGE_SEEN_MEMORY_TICKS, alive in the life seen. How many (at most
 maximum) */
 short bots_knowledge_known(long bot_index, struct bots_known_enemy *known, short maximum);

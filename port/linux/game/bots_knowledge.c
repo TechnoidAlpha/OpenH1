@@ -18,7 +18,10 @@ next waits, then goes with the last sighting there is, so an enemy kept in
 sight is known to the team a delay late, a delay apart. What a bot knows is
 its own sightings and the reports that reached it (bots_knowledge_known):
 it goes and looks there; its aim is its own sight's alone, never through a
-wall. With sharing off a bot knows only what it saw itself.
+wall. With sharing off a bot knows only what it saw itself. In Duel a bot
+fighter is also told where its opponent is once a second (bots_duel_tell),
+as by a callout: it goes there and looks that way, even through a wall,
+but still fires only at what it sees.
 
 The items: the map's netgame equipment of this game's type, each with its
 period as game_engine_update_item_spawn has it (an item comes back at every
