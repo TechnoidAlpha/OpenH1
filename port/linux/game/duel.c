@@ -17,8 +17,9 @@ What the step says, the host does:
   game_engine_should_spawn_player), once each;
 - the round over: a point of Slayer's score to its winner, if it has one
   (game_engine_slayer_adjust_score), so Slayer's own end at the score to
-  win ends the match; at time up the other fighter's unit is ended as the
-  round's survivor's is (below), so it counts as no death;
+  win ends the match; at time up the other fighter's unit is ended outside
+  the statistics as the round's survivor's is (below), so it counts as no
+  death, but not silently: it falls with its death's animation and sound;
 - while a countdown or the wait for players is on, any unit left (the last
   round's survivor) is ended silently and outside the statistics, so every
   round starts fresh.
@@ -340,23 +341,27 @@ static void duel_pick_starts(
 	}
 }
 
-/* a player's unit ended silently and outside the statistics (the last
-round's survivor in a countdown or the wait, the loser at a time up). The
-no-statistics death still runs game_engine_player_killed as the player's
+/* a player's unit ended outside the statistics (the last round's survivor
+in a countdown or the wait, silent; the loser at a time up, with the death's
+animation and sound, as the line watches it fall). The no-statistics death
+still runs game_engine_player_killed as the player's
 suicide, whose line the HUD would print: the unit is noted, and
 duel_death_message drops that line (as mcc_ui_teams.c's team change makes
 its own death no one's) */
 static void duel_end_unit(
 	long player_index,
-	long unit_index)
+	long unit_index,
+	boolean silent)
 {
 	struct unit_datum *unit = unit_get(unit_index);
 	long slot = duel_slot(player_index);
 
 	/* (the unit dies by the same act of god as unit_kill's, in the same
-	object update (damage.c), with the silent and no-statistics flags
-	added to that damage) */
-	SET_FLAG(unit->object.damage_flags, _object_die_act_of_god_silent_bit, TRUE);
+	object update (damage.c), with the no-statistics flag, and for a
+	survivor the silent one, added to that damage. Silent skips the death's
+	animation and sound (units.c)) */
+	if (silent)
+		SET_FLAG(unit->object.damage_flags, _object_die_act_of_god_silent_bit, TRUE);
 	SET_FLAG(unit->object.damage_flags, _object_die_act_of_god_no_statistics_bit, TRUE);
 	if (slot >= 0 && slot < DUEL_RULES_MAXIMUM_SLOTS)
 		duel.ended_unit[slot] = unit_index;
@@ -374,7 +379,7 @@ static void duel_end_units(
 		long unit_index = duel_living_unit(iterator.datum_index);
 
 		if (unit_index != NONE)
-			duel_end_unit(iterator.datum_index, unit_index);
+			duel_end_unit(iterator.datum_index, unit_index, TRUE);
 	}
 }
 
@@ -436,12 +441,13 @@ static void duel_act(
 					event->winner, event->winner == event->fighter[0] ? health[0] : health[1],
 					event->winner == event->fighter[0] ? health[1] : health[0]);
 			}
-			/* (the other's unit is ended as the round's survivor is, silent
-			and outside the statistics: a time up is no death in the carnage
-			report, and its suicide line is dropped. Its end comes in the
-			round over, and scores nothing) */
+			/* (the other's unit is ended outside the statistics, as the
+			round's survivor is but not silent: a time up is no death in the
+			carnage report, and its suicide line is dropped, but it falls as
+			a death does. Its end comes in the round over, and scores
+			nothing) */
 			if (loser_unit != NONE)
-				duel_end_unit(loser, loser_unit);
+				duel_end_unit(loser, loser_unit, FALSE);
 		}
 		if (event->winner != NONE)
 			game_engine_slayer_adjust_score(duel_player_of_slot(event->winner), 1);
