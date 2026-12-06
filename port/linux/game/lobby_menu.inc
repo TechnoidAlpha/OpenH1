@@ -1402,19 +1402,10 @@ static void lobby_gametype_description(struct network_game const *game, wchar_t 
 	else if (mode == _game_mode_swat)
 		words = teams ? L"No shields, no radar, one headshot kills. The team with the most kills wins." :
 			L"No shields, no radar, one headshot kills. The most kills wins.";
-	/* (Duel: its rounds, to Slayer's score to win, duel.c) */
+	/* (Duel: the rounds to win are on the limits line above, "N rounds";
+	with them here too the words outran the panel's two lines) */
 	else if (mode == _game_mode_duel)
-	{
-		long score = game->variant.universal_variant.score_to_win;
-
 		words = L"Two fight, one life a round. The winner stays on.";
-		if (score > 0)
-		{
-			usnprintf(text, size - 1, score == 1 ? L"%s First to 1 round." : L"%s First to %ld rounds.", words, score);
-			text[size - 1] = 0;
-			return;
-		}
-	}
 	usnprintf(text, size - 1, L"%s", words);
 	text[size - 1] = 0;
 }
