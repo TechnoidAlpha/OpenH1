@@ -146,6 +146,7 @@ and each bot's kills and deaths; debug.bot_trace logs each bot's state.
 #include "bots_vehicles.h"
 #include "bots_objectives.h"
 #include "royale.h"
+#include "duel.h"
 #include "bots_royale.h"
 #include "bots_command.h"
 

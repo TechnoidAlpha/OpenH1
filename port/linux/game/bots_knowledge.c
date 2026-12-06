@@ -47,6 +47,7 @@ orders from outside are not here.)
 
 #include "bots.h"
 #include "bots_knowledge.h"
+#include "duel.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -253,7 +254,9 @@ static void bots_knowledge_prepare_spawns(void)
 	bots_knowledge.spawn_count = 0;
 	if (!scenario || !game_engine)
 		return;
-	for (index = 0; index < scenario->netgame_equipment.count && bots_knowledge.spawn_count < BOTS_KNOWLEDGE_MAXIMUM_ITEMS;
+	/* (none in Duel, which puts out no items: game_engine.c) */
+	for (index = duel_active() ? scenario->netgame_equipment.count : 0;
+		index < scenario->netgame_equipment.count && bots_knowledge.spawn_count < BOTS_KNOWLEDGE_MAXIMUM_ITEMS;
 		index++)
 	{
 		struct scenario_netgame_equipment *equipment =
