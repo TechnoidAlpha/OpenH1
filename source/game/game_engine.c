@@ -614,6 +614,7 @@ struct network_game *network_game_server_get_game(struct network_game_server *se
 #include "touch_postgame.h" /* port: port/linux/game/touch_postgame.c */
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
+#include "duel.h" /* port: port/linux/game/duel.c */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -7064,6 +7065,8 @@ void game_engine_player_killed(
 			message =
 				_game_engine_message_killed_by_player + (friendly_fire != FALSE);
 
+		/* port: Duel's own end of a unit between rounds says nothing (duel.c) */
+		message = duel_death_message(dead_player_index, killing_player_index, killing_object_index, message);
 		game_show_score_extended(
 			dead_player_index,
 			message,
@@ -10983,8 +10986,8 @@ static void game_engine_update_item_spawn(
 	long equipment_index;
 
 	/* port: Royale has no stock netgame items: the loot lane's are its own
-	(port/linux/game/royale.c) */
-	if (royale_active())
+	(port/linux/game/royale.c); nor has Duel, for now (duel.c) */
+	if (royale_active() || duel_active())
 		return;
 
 	/* a client of the distributed netcode has the host's items
@@ -11379,8 +11382,9 @@ boolean game_engine_get_state_message(
 		}
 
 		/* port: Royale's players with no unit have its own lines (down,
-		the gulag, spectating, eliminated: royale.c), never a respawn's */
-		if (player->unit_index == NONE && royale_active())
+		the gulag, spectating, eliminated: royale.c), never a respawn's; and
+		Duel's, waiting in line (duel.c) */
+		if (player->unit_index == NONE && (royale_active() || duel_active()))
 			return FALSE;
 		if (player->unit_index == NONE)
 		{
@@ -11501,6 +11505,11 @@ boolean game_engine_should_spawn_player(
 		else if (royale_active())
 		{
 			return royale_should_spawn(player_index);
+		}
+		/* port: and Duel's, a round's two fighters alone (duel.c) */
+		else if (duel_active())
+		{
+			return duel_should_spawn(player_index);
 		}
 		else if (player->statistics.deaths == 0)
 		{

@@ -459,6 +459,10 @@ static void lobby_board_limits_text(struct network_game const *game, wchar_t *te
 	case _game_mode_gun_game:
 		usnprintf(text, size - 1, L"A kill with each weapon");
 		break;
+	/* (Duel: Slayer's score to win counts rounds, duel.c) */
+	case _game_mode_duel:
+		usnprintf(text, size - 1, score == 1 ? L"1 round" : L"%ld rounds", score);
+		break;
 	default:
 		switch (variant->game_engine_index)
 		{
@@ -1398,6 +1402,10 @@ static void lobby_gametype_description(struct network_game const *game, wchar_t 
 	else if (mode == _game_mode_swat)
 		words = teams ? L"No shields, no radar, one headshot kills. The team with the most kills wins." :
 			L"No shields, no radar, one headshot kills. The most kills wins.";
+	/* (Duel: the rounds to win are on the limits line above, "N rounds";
+	with them here too the words outran the panel's two lines) */
+	else if (mode == _game_mode_duel)
+		words = L"Two fight, one life a round. The winner stays on.";
 	usnprintf(text, size - 1, L"%s", words);
 	text[size - 1] = 0;
 }

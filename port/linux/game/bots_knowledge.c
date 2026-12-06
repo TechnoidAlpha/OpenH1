@@ -18,7 +18,10 @@ next waits, then goes with the last sighting there is, so an enemy kept in
 sight is known to the team a delay late, a delay apart. What a bot knows is
 its own sightings and the reports that reached it (bots_knowledge_known):
 it goes and looks there; its aim is its own sight's alone, never through a
-wall. With sharing off a bot knows only what it saw itself.
+wall. With sharing off a bot knows only what it saw itself. In Duel a bot
+fighter is also told where its opponent is once a second (bots_duel_tell),
+as by a callout: it goes there and looks that way, even through a wall,
+but still fires only at what it sees.
 
 The items: the map's netgame equipment of this game's type, each with its
 period as game_engine_update_item_spawn has it (an item comes back at every
@@ -47,6 +50,7 @@ orders from outside are not here.)
 
 #include "bots.h"
 #include "bots_knowledge.h"
+#include "duel.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -253,7 +257,9 @@ static void bots_knowledge_prepare_spawns(void)
 	bots_knowledge.spawn_count = 0;
 	if (!scenario || !game_engine)
 		return;
-	for (index = 0; index < scenario->netgame_equipment.count && bots_knowledge.spawn_count < BOTS_KNOWLEDGE_MAXIMUM_ITEMS;
+	/* (none in Duel, which puts out no items: game_engine.c) */
+	for (index = duel_active() ? scenario->netgame_equipment.count : 0;
+		index < scenario->netgame_equipment.count && bots_knowledge.spawn_count < BOTS_KNOWLEDGE_MAXIMUM_ITEMS;
 		index++)
 	{
 		struct scenario_netgame_equipment *equipment =
@@ -540,6 +546,32 @@ void bots_knowledge_saw(long bot_index, long player_index, real_point3d const *p
 		bots_knowledge_team_note(bots_knowledge.team_seen[team], BOTS_KNOWLEDGE_TEAM_MEMORY, &sighting, game_time_get(),
 			bots_knowledge.share_delay_ticks);
 	}
+}
+
+void bots_duel_tell(long bot_player_index, long other_player_index)
+{
+	struct player_datum *bot_player, *other;
+	struct bots_knowledge_slot *slot;
+	struct bots_knowledge_sighting sighting;
+	long bot_index;
+
+	if (!duel_active() || !bots_player_is_bot(bot_player_index))
+		return;
+	other = other_player_index != NONE ? player_try_and_get(other_player_index) : NULL;
+	if (!other || other->unit_index == NONE)
+		return;
+	/* (its slot, given its player only in the bots' tick: none elsewhere) */
+	bot_player = player_get(bot_player_index);
+	bot_index = bot_player->network_player_data.machine_index - BOTS_FIRST_MACHINE;
+	if (bot_index < 0 || bot_index >= BOTS_MAXIMUM)
+		return;
+	slot = &bots_knowledge.slots[bot_index];
+	if (slot->player_index != bot_player_index)
+		return;
+	/* (not its own sight: not counted in sightings, and no team's) */
+	bots_knowledge_sighting_new(&sighting, other_player_index, &object_get(other->unit_index)->object.position,
+		slot->player_index);
+	bots_knowledge_remember(slot->seen, BOTS_KNOWLEDGE_BOT_MEMORY, &sighting);
 }
 
 void bots_knowledge_saw_item(long bot_index, long item_index, boolean present)

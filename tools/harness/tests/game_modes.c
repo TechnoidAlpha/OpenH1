@@ -57,6 +57,10 @@ static boolean royale_glassed_allowed(void){return glassed_allowed;}
 static boolean royale_on,glassed_on;
 static boolean royale_enabled(void){return royale_on;}
 static boolean royale_glassed_enabled(void){return glassed_on;}
+/* Duel's (duel.h): offered with game.duel, allowed where the host has it */
+static boolean duel_on,duel_may;
+static boolean duel_enabled(void){return duel_on;}
+static boolean duel_allowed(void){return duel_may;}
 #include "under_test.inc"
 
 static void wounded_killer(real body,real shield)
@@ -186,6 +190,13 @@ int main(int argc,char **argv)
   CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_glassed,"Glassed without Royale allowed");
   variant.universal_variant.teams=TRUE;
   CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"no Glassed on teams");
+  /* (Duel by its own setting, free for all only) */
+  options.mode=_game_mode_duel;variant.universal_variant.teams=FALSE;duel_may=FALSE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"no Duel where it is not allowed");
+  duel_may=TRUE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_duel,"Duel, free for all, allowed");
+  variant.universal_variant.teams=TRUE;
+  CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"no Duel on teams");
   variant.universal_variant.teams=FALSE;variant.game_engine_index=game_engine_ctf;
   CHECK(game_modes_variant_mode(&variant,&options)==_game_mode_none,"Slayer's modes only");
   CHECK(game_modes_variant_mode(NULL,&options)==_game_mode_none&&game_modes_variant_mode(&variant,NULL)==_game_mode_none,
@@ -305,32 +316,37 @@ int main(int argc,char **argv)
   CHECK(!memcmp(variant.human_readable_game_description,name,sizeof(name)),"named Pro Doubles");
  } else CASE("gametype_list") {
   /* the hidden gametypes, each offered only with its own setting on, in all
-  four ways: the list the profiles are written from (playlist_profile.c) */
-  static struct { boolean royale,glassed; short count; wchar_t const *last; } const ways[]={
-   {FALSE,FALSE,7,L"Hardcore King"},{TRUE,FALSE,8,L"Royale"},{FALSE,TRUE,8,L"Glassed"},{TRUE,TRUE,9,L"Glassed"}};
-  for(int way=0;way<4;way++) {
-   short count,index;
-   boolean royale_seen=FALSE,glassed_seen=FALSE;
-   royale_on=ways[way].royale;glassed_on=ways[way].glassed;
+  eight ways: the list the profiles are written from (playlist_profile.c) */
+  for(int way=0;way<8;way++) {
+   short count,index,expected;
+   boolean royale_seen=FALSE,glassed_seen=FALSE,duel_seen=FALSE;
+   wchar_t const *last;
+   royale_on=(way&1)!=0;glassed_on=(way&2)!=0;duel_on=(way&4)!=0;
+   expected=(short)(7+royale_on+glassed_on+duel_on);
+   last=duel_on?L"Duel":glassed_on?L"Glassed":royale_on?L"Royale":L"Hardcore King";
    count=game_modes_gametype_count();
-   CHECK(count==ways[way].count,"Royale %d Glassed %d: %d gametypes",royale_on,glassed_on,count);
-   CHECK(!wcscmp(game_modes_gametype_name((short)(count-1)),ways[way].last),"Royale %d Glassed %d: the last is %ls",
-    royale_on,glassed_on,game_modes_gametype_name((short)(count-1)));
+   CHECK(count==expected,"Royale %d Glassed %d Duel %d: %d gametypes",royale_on,glassed_on,duel_on,count);
+   CHECK(!wcscmp(game_modes_gametype_name((short)(count-1)),last),"Royale %d Glassed %d Duel %d: the last is %ls",
+    royale_on,glassed_on,duel_on,game_modes_gametype_name((short)(count-1)));
    CHECK(!wcscmp(game_modes_gametype_name(count),L""),"a name past the list");
    CHECK(!wcscmp(game_modes_gametype_name(0),L"SWAT"),"the first");
    for(index=0;index<count;index++) {
     royale_seen|=!wcscmp(game_modes_gametype_name(index),L"Royale");
     glassed_seen|=!wcscmp(game_modes_gametype_name(index),L"Glassed");
+    duel_seen|=!wcscmp(game_modes_gametype_name(index),L"Duel");
    }
-   CHECK(royale_seen==royale_on&&glassed_seen==glassed_on,"Royale %d Glassed %d: Royale listed %d, Glassed %d",
-    royale_on,glassed_on,royale_seen,glassed_seen);
+   CHECK(royale_seen==royale_on&&glassed_seen==glassed_on&&duel_seen==duel_on,
+    "Royale %d Glassed %d Duel %d: Royale listed %d, Glassed %d, Duel %d",
+    royale_on,glassed_on,duel_on,royale_seen,glassed_seen,duel_seen);
   }
+  duel_on=FALSE;
  } else CASE("gametype_build") {
   /* the gametype built at the place that shows its name (playlist_profile.c's
   default profiles): Glassed's where "Glassed" shows, whichever is offered */
   static struct { boolean royale,glassed; short place; byte mode; } const ways[]={
    {FALSE,TRUE,7,_game_mode_glassed},{TRUE,FALSE,7,_game_mode_royale},{TRUE,TRUE,7,_game_mode_royale},
    {TRUE,TRUE,8,_game_mode_glassed},{FALSE,FALSE,0,_game_mode_swat}};
+  duel_on=FALSE;
   for(int way=0;way<5;way++) {
    struct game_variant variant;
    royale_on=ways[way].royale;glassed_on=ways[way].glassed;
@@ -341,6 +357,40 @@ int main(int argc,char **argv)
    if(options.mode==_game_mode_glassed||options.mode==_game_mode_royale)
     CHECK(!variant.universal_variant.teams&&options.glassed_squad==0,"free for all, squads of two");
   }
+ } else CASE("duel_build") {
+  /* Duel's built-in gametype at its place in the list, whichever others are
+  offered, and by its name: free for all, a round's rules its own, a pistol
+  each and nothing else */
+  static struct { boolean royale,glassed; short place; } const ways[]={
+   {FALSE,FALSE,7},{TRUE,FALSE,8},{FALSE,TRUE,8},{TRUE,TRUE,9}};
+  for(int way=0;way<5;way++) {
+   struct game_variant variant;
+   memset(&variant,0xAA,sizeof(variant));memset(&options,0xAA,sizeof(options));
+   duel_on=TRUE;
+   if(way<4) {
+    royale_on=ways[way].royale;glassed_on=ways[way].glassed;
+    CHECK(!wcscmp(game_modes_gametype_name(ways[way].place),L"Duel"),"way %d: Duel at place %d",way,ways[way].place);
+    game_modes_gametype(ways[way].place,&variant,&options);
+   } else {
+    /* (by its name, offered or not: debug.network_test's) */
+    duel_on=FALSE;
+    CHECK(game_modes_gametype_by_name("duel",&variant,&options),"found by its name");
+   }
+   CHECK(options.mode==_game_mode_duel,"way %d: mode %d",way,options.mode);
+   CHECK(variant.game_engine_index==game_engine_slayer&&!variant.universal_variant.teams,"free for all Slayer");
+   CHECK(variant.universal_variant.lives==0&&variant.universal_variant.respawn_time==0&&
+    variant.universal_variant.suicide_penalty==0&&options.time_limit==0,"no lives, respawn timer or time limit");
+   CHECK(variant.universal_variant.score_to_win==3,"to 3 rounds (%ld)",(long)variant.universal_variant.score_to_win);
+   CHECK(variant.universal_variant.vehicle_set==_game_engine_vehicles_none&&options.vehicle_set[0]==_game_engine_vehicles_none,
+    "no vehicles");
+   CHECK(options.loadout==_loadout_custom&&options.primary_weapon==_loadout_weapon_pistol&&
+    options.secondary_weapon==_loadout_weapon_none&&options.no_map_weapons,"a pistol, nothing else, no map weapons");
+   CHECK(variant.universal_variant.weapon_set==_game_engine_weapons_no_grenades,"no grenades");
+   CHECK(options.radar_players==_radar_players_none&&
+    !TEST_FLAG(variant.universal_variant.flags,_game_variant_draw_object_in_motion_sensor_bit),"no motion sensor");
+   CHECK(!options.hardcore,"not Hardcore");
+  }
+  duel_on=FALSE;royale_on=FALSE;glassed_on=FALSE;
  } else return 2;
  return 0;
 }

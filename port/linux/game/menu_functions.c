@@ -8461,6 +8461,9 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 		else
 			usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
 		break;
+	case _game_mode_duel:
+		usnprintf(text, size - 1, L"%s\r\nFree for all\r\nWinner stays on", kind);
+		break;
 	default:
 		usnprintf(text, size - 1, L"%s\r\n%s\r\nScore to win: %ld", kind ? kind : engine_names[engine],
 			variant.universal_variant.teams ? L"Teams" : L"Free for all", variant.universal_variant.score_to_win);

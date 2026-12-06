@@ -237,6 +237,9 @@ enum
 	/* GOAT H1's Glassed (port/linux/game/royale.c's royale_glassed):
 	Royale's parts with rules of its own */
 	_game_mode_glassed,
+	/* GOAT H1's Duel (port/linux/game/duel.c): free for all Slayer's
+	engine, one life a round, winner stays on, the rest wait in line */
+	_game_mode_duel,
 	NUMBER_OF_GAME_MODES
 };
 
