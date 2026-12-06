@@ -17,7 +17,7 @@ from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structur
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "glassed-file", "glassed-keys",
          "royale-hash", "beacons", "glassed-hash"]
 
-# a check taken out, and the case that must catch it
+# a check taken out, the case that must catch it, and (where given) the check's message it must fail at
 NEGATIVE_CONTROLS = {
     "infinity-read": (("number - number != 0.0 || ", ""), "not-finite"),
     "upside-down-read": (("return bounds->minimum.x <= bounds->maximum.x && bounds->minimum.y <= bounds->maximum.y &&\n"
@@ -45,12 +45,19 @@ NEGATIVE_CONTROLS = {
                               "royale-hash"),
     # (the beacons) never read
     "beacons-skipped": (('if (array && glassed && !strcmp(name, "beacon"))', "if (FALSE)"), "beacons"),
-    # a ninth beacon taken
-    "ninth-beacon-read": (("if (glassed->beacon_count >= ROYALE_GLASSED_MAXIMUM_BEACONS)",
-                           "if (glassed->beacon_count > ROYALE_GLASSED_MAXIMUM_BEACONS)"), "beacons"),
-    # a beacon outside the play bounds let through
+    # a ninth beacon taken: the file read past the count, the ninth table skipped as one not known (a fault that
+    # writes nothing past the eight, so the case fails at its count check, not by what lies past the arrays)
+    "ninth-beacon-read": (("if (glassed->beacon_count >= ROYALE_GLASSED_MAXIMUM_BEACONS)\n\t\t\t\t\tgoto fail;",
+                           "if (glassed->beacon_count >= ROYALE_GLASSED_MAXIMUM_BEACONS)\n\t\t\t\t{\n"
+                           "\t\t\t\t\tsection = _section_unknown;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
+                          "beacons", "a ninth beacon read"),
+    # a beacon outside the play bounds let through: east or west, south or north, above or below
     "beacon-outside-read": (("beacon->x < config->bounds.minimum.x || beacon->x > config->bounds.maximum.x ||", ""),
-                            "beacons"),
+                            "beacons", "a beacon east of the bounds read"),
+    "beacon-outside-y-read": (("beacon->y < config->bounds.minimum.y || beacon->y > config->bounds.maximum.y ||", ""),
+                              "beacons", "a beacon south of the bounds read"),
+    "beacon-outside-z-read": (("beacon->z < config->bounds.minimum.z || beacon->z > config->bounds.maximum.z)", "FALSE)"),
+                              "beacons", "a beacon above the bounds read"),
     # a beacon with no place let through
     "beacon-unplaced-read": (("if (!beacon_placed[index] || ", "if ("), "beacons"),
     # a beacon's place of the wrong kind let through
@@ -95,7 +102,9 @@ def test_case(case):
 
 @pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
 def test_negative_control(control):
-    fault, case = NEGATIVE_CONTROLS[control]
+    fault, case, *message = NEGATIVE_CONTROLS[control]
     status, output = run(build("royale_config", generated(fault)), case)
     assert status == CHECK_FAILED, \
         f"royale_config with a fault ({control}) passed '{case}': the test cannot see it"
+    assert not message or message[0] in output, \
+        f"royale_config with a fault ({control}) failed '{case}' at another check than {message[0]!r}:\n{output}"
